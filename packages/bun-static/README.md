@@ -648,9 +648,9 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - A `finally` block is compiled once for each way out, so dozens of them inside each other do not build.
 - Strings of up to 8 KB that extend the same string share none of it, so half a million can fill the heap. [Other loops](DEVELOPING.md#fences) take quadratic time or memory.
 - The name of a property that was sliced from a longer string keeps all of that alive, in parts only if that string is under 8 KB, much of it becomes names, or the name has over 256 characters. With inference, so does a part of a `URL`, and a finished generator keeps the last value that it yielded.
-- A string that keeps doubling is copied each time, and takes up to 1.8 GB before it throws. An array whose `length` is set to as much as 2^27 takes 8 bytes for each hole. Either can fill the heap where Bun needs next to nothing.
+- A string that keeps doubling is copied each time, and takes up to 1.8 GB before it throws. That can fill the heap where Bun needs next to nothing.
 - Generic code that mixes the types of unrelated objects can keep the closed attempt running for a minute. `--without closed` and `--without inference` skip it.
-- One thread. The heap has at most 2.8 GB, and very large buffers can only count on 2.3 GB. Embedded files may take about 570 MB. With less than 6 GB of `ulimit -v` or 12 GB of `ulimit -d`, a program may not start, or may abort when the engine does. The code and the data from the build are at fixed addresses, and the stack and the heap have [far less ASLR](DESIGN.md#mitigations) than usual. Unless the program is in parts, numbers that were chosen to collide make a `Map` or a `Set` take quadratic time.
+- One thread. The heap has at most 2.8 GB, and very large buffers can only count on 2.3 GB. Embedded files may take about 570 MB. With less than 6 GB of `ulimit -v` or 12 GB of `ulimit -d`, a program may not start, or may abort when the engine does. The code and the data from the build are at fixed addresses, and the stack and the heap have [far less ASLR](DESIGN.md#mitigations) than usual.
   There is room for a few million live symbols. One that has reached the engine stays live.
 - **Do not strip an executable.** After `llvm-strip` or `patchelf`, it does not start.
 

@@ -141,8 +141,17 @@ typedef struct TableRef { R table; } TableRef;
 
 INLINE u32 entry_hash(Key key) { return key_on_heap(key) ? EXTRA(R_P(key)) >> 3 : key_hash(key); }
 INLINE u64 key_bit(Key key) { return 1ul << (entry_hash(key) >> 19 & 63); }
+// The engine compares a key once, however often it is looked up. Only a collection frees or moves a string that is not on the pile.
+RARE B same_long_key(Key a, Key b) {
+  NO_ROOT struct { Key a, b; u32 length; u64 collection; } equal[32];
+  auto& known = equal[(a + b) * 0x9e3779b1u >> 27];
+  if (known.a == a && known.b == b && known.length == LEN(R_P(a)) && known.length == LEN(R_P(b)) && known.collection == collections) return true;
+  if (!str_equals(R_P(a), R_P(b))) return false;
+  if (!((HEADER(R_P(a)) | HEADER(R_P(b))) & IS_PILED)) known = { a, b, LEN(R_P(a)), collections };
+  return true;
+}
 INLINE B same_key(Key a, Key b) {
-  return a == b || (key_on_heap(a) && key_on_heap(b) && entry_hash(a) == entry_hash(b) && str_equals(R_P(a), R_P(b)));
+  return a == b || (key_on_heap(a) && key_on_heap(b) && entry_hash(a) == entry_hash(b) && (UNLIKELY(LEN(R_P(a)) > MAX_SMALL) ? same_long_key(a, b) : str_equals(R_P(a), R_P(b))));
 }
 INLINE u32 index_mask(Table* t) { return ~0u >> (__builtin_clz(t->capacity) - 1); }
 static void index_insert(Table* t, Entry* e) {
@@ -318,8 +327,9 @@ static void far_pad(P a, u64 rep, u64 length) {
   array_reserve(a, length, rep >= AS_N ? 8 : 4);
   for (u64 n = std::exchange(LEN(a), length); n < length; n++) far_store(a, rep, n, HOLE);
 }
+// It stays as it is if there is no room.
 static void far_gather(P a, TableRef* ref, u32* far, u64 rep) {
-  if (*far > MAX_LENGTH) die("unsupported: an array of more than 2^29 elements in a built-in");
+  if (*far > MAX_LENGTH || (*far > MAX_PADDED / 4 && lacks_pages_for((rep >= AS_N ? 9ul : 5ul) * *far))) return;
   far_pad(a, rep, std::exchange(*far, 0));
   B is_empty = true;
   EACH_ENTRY(e, TABLE(ref)) {

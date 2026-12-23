@@ -129,6 +129,7 @@ struct JSONWriter {
   }
   void note_limit() { limit = gap ? 0 : std::min(draft.limit() - MEMBER_ROOM, draft.start + draft.most); }
   template<B is_array> ALWAYS_INLINE P items(P at, V v, u32 depth, V ancestor) {
+    if (!is_array && UNLIKELY(SHAPE(BODY(v))->count > 64)) squeeze_properties(BODY(v));
     const Property* p = is_array ? 0 : PROPERTIES(SHAPE(BODY(v)));
     *at++ = is_array ? '[' : '{';
     for (P slot = is_array ? DATA(v) : R_P(BODY(v)->slots), end = slot + 8ul * (is_array ? LEN(v) : SHAPE(BODY(v))->count); slot < end; slot += 8, p += !is_array) {

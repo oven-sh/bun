@@ -154,6 +154,14 @@ OUTLINE B is_part_often_copied(P s) {
   return entry.copied > 4ul * LEN(R_P(OWNER(s))) || (entry.copied += LEN(s), false);
 }
 INLINE B suits_piece(P s) { return is_most_of_text(s) || (UNLIKELY(may_share_operands()) && LEN(s) > MAX_SMALL && is_part_often_copied(s)); }
+// Sums with one part of a text after another may never be read. Once their copies have cost far more than all of it, they keep it instead.
+OUTLINE B is_often_copied(P part) {
+  NO_ROOT u64 latest, copied;
+  P whole = R_P(OWNER(part));
+  // The address of a new text is soon that of another.
+  if (u64 key = P_V(whole) << 32 | LEN(whole); std::exchange(latest, key) != key || (P_V(whole) >= HEAP && !is_marked_cell(P_R(whole)))) copied = 0;
+  return (copied += LEN(part)) > 64ul * LEN(whole);
+}
 static P as_piece(P s) {
   if (suits_piece(s)) return unowned(s);
   P copy = str_new(LEN(s), IS_WIDE(s));

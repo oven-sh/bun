@@ -315,7 +315,7 @@ OUTLINE P concat(u64 count, P* parts) {
   B fits = sum.claims_room();
   // A huge string that grows by half at once gains nothing from a buffer.
   if (!fits && (!sum.outgrows() || (length > (STRESSING ? 4 * MAX_SMALL : 2 * HUGE_TEXT) && 2 * length >= 3ul * LEN(main))))
-    if ((suits_rope(length) && suits_piece(main)) || is_shared_operand(main, length)) return rope_of(count, parts, longest);
+    if ((suits_rope(length) && (suits_piece(main) || (LEN(main) > 8 * MAX_SMALL && is_often_copied(main)))) || is_shared_operand(main, length)) return rope_of(count, parts, longest);
   if (!fits) sum.move(str_new);
   at = (sum.data - DATA(sum.buffer)) >> wide;
   for (u64 n = 0; n < count; at += LEN(parts[n++]))
@@ -1714,8 +1714,12 @@ OUTLINE i64 re_search(P pattern, P s, i64 from, B sticky) {
   auto starts_with_anything = [&] { return *start == RE_RUN && start[3] >= MAX_LENGTH && in_set(start, ' ') && in_set(start, 'a'); };
   for (i64 cost = 256 + 2 * LEN(pattern), patience = from + cost; from <= last; from++) {
     if (UNLIKELY(from > patience) && from + (starts_with_anything() ? 48 : cost) < last && LEN(pattern) < 1 << 16) return re_search_far(code, LEN(pattern), s, from, last);
-    i64 before = std::exchange(from, re_find_start(first, s, from, last));
-    if (patience += (from - before) * 7 / 8; from > last) break;
+    // The pattern may turn out to need none of the rest.
+    i64 horizon = i64_min(last, from + 256 * cost), before = std::exchange(from, re_find_start(first, s, from, horizon));
+    if (patience += (from - before) * 7 / 8; from > horizon) {
+      from--;
+      continue;
+    }
     if (re_attempt(code, s, from)) return state.re_registers[0] = from;
     if (re_budget < 0)
       if (i64 at = re_overspend(code, LEN(pattern), s, from--, last); at != RE_GO_ON) return at;

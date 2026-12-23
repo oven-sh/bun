@@ -1516,9 +1516,13 @@ function link(table, buckets, i, hash) {
 /** Anyone can compute keys that collide. A table that has had such a chain hashes with a secret, and has one more word to say so. */
 const MAX_CHAIN = 32;
 const hasSecret = table => (table.length & 1) > 0;
-/** That is only for strings. It would cost a Set of numbers a tenth of its time. */
-const mayNeedSecret = key => !__inParts && typeof key === "string";
-const secretHashOf = (key, hash) => (typeof key === "string" ? $c_str_secret_hash(key) : hash);
+const mayNeedSecret = key =>
+  !__inParts && (typeof key === "string" || typeof key === "number" || typeof key === "bigint");
+function secretHashOf(key, hash) {
+  if (typeof key === "number") return $c_num_secret_hash(key);
+  if (typeof key === "bigint") return $c_str_secret_hash(key.$$value);
+  return typeof key === "string" ? $c_str_secret_hash(key) : hash;
+}
 function findWithSecret(map, key) {
   "use shared";
   "use rare";
@@ -1579,7 +1583,7 @@ const tableMethods = {
     this.$$table = table;
     this.$$buckets = buckets;
   },
-  /** Negative if it is not there: for a string, the complement of the length of its chain, or of MAX_CHAIN if it needs the secret. */
+  /** Negative if it is not there: for a key with content, the complement of the length of its chain, or of MAX_CHAIN if it needs the secret. */
   $$find(key, hash) {
     "use shared";
     if (!this.$$table.length) {

@@ -488,6 +488,11 @@ async function __loadInLevels(n, gated) {
   await (AWAITS ? __completion(n) : 0);
   for (let job = 0; job < 2; job++) await 0;
 }
+/** `copy` takes the members that the program may replace. */
+async function __importBuiltin(copy) {
+  await 0;
+  copy();
+}
 function __loadNow(n) {
   if (__modules[n].status < LINKED) NESTS ? __loadInside(n) : __finishLoad(__startLoad(n, true));
   __evaluateNow(n);
@@ -575,7 +580,7 @@ var __aboveNamespaces = Object.create(null, {
 /** The members are getters, or values that never change. */
 function __namespace(members) {
   if (REFLECTS) return __exotic(Object.setPrototypeOf(members, null));
-  return Object.defineProperty(members, Symbol.toStringTag, { value: "Module" });
+  return Object.freeze(Object.defineProperty(members, Symbol.toStringTag, { value: "Module" }));
 }
 /** A name that two of the `copies` have is ambiguous. Each of `known` says whether it is there, and reads it. */
 function __mergedNamespace(known, copies) {

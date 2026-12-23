@@ -16,7 +16,7 @@ const tests = {
   SetIterator: x => iterates(x, isSet),
   WeakMap: x => (__open ? ($is(x, "remote") || x instanceof WeakMap) && undefined : x instanceof WeakMap),
   WeakSet: x => (__open ? ($is(x, "remote") || x instanceof WeakSet) && undefined : x instanceof WeakSet),
-  ModuleNamespaceObject: x => hasTag(x, "Module") && undefined,
+  ModuleNamespaceObject: x => hasTag(x, "Module") && (typeof x[CUSTOM_INSPECT] === "function" || undefined),
   AsyncFunction: x =>
     typeof x === "function" && (tagOfFunction(x) === "AsyncFunction" || tagOfFunction(x) === "AsyncGeneratorFunction"),
   GeneratorFunction: x => typeof x === "function" && tagOfFunction(x).endsWith("GeneratorFunction"),

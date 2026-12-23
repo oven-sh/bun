@@ -59,7 +59,7 @@ export const HELPERS: [RegExp, RegExp][] = [
     /^\(fn,res,err\)=>\(\)=>\{if\(fn\)try\{res=fn\(fn=0\);\}catch\(e\)\{err=\[e\];\}if\(err\)throwerr\[0\];returnres;\}$/,
   ],
   [/^__commonJS\d*$/, /^\(cb,(mod\)=>\(\)=>(\(mod\|\||\{if\(!mod\)try\{)cb\(|file,mod\)=>\(parent=null\))/],
-  [/^__export\d*$/, /^\(target,all\)=>\{for\(varnameinall\)__defProp\(target,name,\{get:all\[name\],/],
+  [/^__export\d*$/, /^\(target,all(,isOpen)?\)=>\{for\(varnameinall\)__defProp\(target,name,\{get:all\[name\],/],
   [/^__exportCjs\d*$/, /^\(target,getters,setters\)=>\{for\(varnameingetters\)__defProp\(target,name,\{get:/],
 ];
 const [ESM, COMMON_JS, EXPORT] = HELPERS.keys();

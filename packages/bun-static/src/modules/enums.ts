@@ -31,3 +31,36 @@ export function withCountedMembers(text: string, path: string) {
   }
   return applyEdits(text, edits);
 }
+
+/** Whether one of those members, each of which is "Enum.key", may get a value under a computed key, by a built-in, or by another name of its enum. */
+export function storesThroughAlias(source: string, members: Set<string>) {
+  const enums = Map.groupBy(members, member => member.slice(0, member.indexOf(".")));
+  /** The rest of the block. */
+  const from = (at: number) => source.slice(at, Math.min(source.indexOf("\n}", at) >>> 0, at + 10_000));
+  function stores(text: string, alias: string, name: string) {
+    const [object, keys] = [
+      RegExp.escape(alias),
+      enums
+        .get(name)!
+        .map(m => RegExp.escape(m.slice(name.length + 1)))
+        .join("|"),
+    ];
+    const member = `(?:\\.(?:${keys})|\\[(?!")[^\\]\\n]+\\])`;
+    const forms = [
+      `(?<![\\w$.])${object}${member} (?:[-+|]|\\?\\?|\\|\\|)?= `,
+      `delete ${object}${member}`,
+      `\\.(?:assign|definePropert\\w+|set(?<=Reflect.set))\\(${object}, (?:[^"{]|"(?:${keys})"|\\{[^}]*(?:\\.\\.\\.|\\b(?:${keys})\\b))`,
+    ];
+    return RegExp(forms.join("|")).test(text);
+  }
+  return source.matchAll(/[\w$]+(?=[[;,)])/g).some(({ 0: name, index }) => {
+    if (!enums.has(name) || source[index - 1] === ".") return false;
+    const before = source.substring(index - 80, index).replace(/^[^]*\n/, "");
+    const [, alias, callee] = /([\w$]+) = $|(?<![\w$.])([\w$]+)\($/.exec(before) ?? [];
+    const head =
+      callee &&
+      RegExp(`\\n(?:function ${RegExp.escape(callee)}|var ${RegExp.escape(callee)} = )\\(([\\w$]+)`).exec(source);
+    if (head) return stores(from(head.index), head[1], name);
+    return stores(before + from(index), alias && source[index + name.length] !== "[" ? alias : name, name);
+  });
+}

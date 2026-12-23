@@ -16,6 +16,7 @@ import { mayName, RENAMED } from "../open/eval";
 import { shownPath } from "../origins";
 import { isClass, isFunction, isHoistedClass, type Node, type Var } from "../scope";
 import { declarationsOf } from "../sloppy";
+import { unitsReached } from "./awaits";
 import { Bindings, namesOf, type Binding, type Resolution } from "./bindings";
 import {
   constantOf,
@@ -30,13 +31,12 @@ import {
   type Request,
 } from "./file";
 import { Graph, hostName, inOrder, PLUGIN, reach, resolveName, type Host } from "./graph";
-import { loaderDeclarations, Output } from "./output";
+import { loaderDeclarations, Output, STATES } from "./output";
 
-const STATES = { NEW: 0, FETCHING: 1, FETCHED: 2, LOADED: 3, LINKED: 4, EVALUATING: 5, EVALUATED: 6 };
 /** The loader and the code around the modules use these. */
 const GLOBALS =
   "Math Bun Error Function JSON Map Object Promise Proxy ReferenceError Reflect Set String Symbol SyntaxError TypeError console process decodeURI encodeURI undefined NaN Infinity exports module require __module __later __thisModule __value __loading __isGone __dirname __filename";
-const REFLECTS =
+export const REFLECTS =
   /\b(getOwnPropertyDescriptors?|is(Sealed|Frozen|Extensible)|Reflect\.(set|de\w+Property)|__lookupGetter__)\(/;
 const HOOKS =
   /\b_(extensions|resolveFilename)\b|\b(require\.extensions|prototype\.require|Module\._cache)\b|\bmodule\.constructor\b|"createRequire"|^(?!import |(var|let|const) \{[\w, ]+\}).*\bcreateRequire\b(?!\)?\()/m;
@@ -147,6 +147,7 @@ class ModuleLinker {
   #stepped: Map<File, Node[]>;
   #partial: Set<File>;
   #replaced: Map<string, Set<string>>;
+  #patched: Map<string, Set<string>>;
   #names: Bindings;
   #numbers: Map<File, number>;
   #entryPath: string;
@@ -184,6 +185,7 @@ class ModuleLinker {
     this.#stepped = graph.findStepped();
     this.#partial = graph.findPartial();
     this.#replaced = graph.findReplaced();
+    this.#patched = graph.findPatched(this.#replaced);
     const redeclares =
       entry.variables.has("exports") ||
       entry.variables.has("module") ||
@@ -245,7 +247,7 @@ class ModuleLinker {
     if (b.v) this.#needed.add(b.v);
     if (b.isNamespace) this.#usedNamespaces.add(b.file);
     // A module that is linked while such a file runs keeps what it has found.
-    if (from && b.file.format === "cjs" && b.file.isOwn && this.graph.isCyclic(b.file)) {
+    if (from && this.graph.mayBeReentered(b.file)) {
       const name = this.#declare(this.#names.nameFor(from, b.name));
       return (this.#atLink(from, `${name} = ${b.name};`), name);
     }
@@ -323,10 +325,23 @@ class ModuleLinker {
   #namespaceGetter(file: File) {
     return (this.#imported.add(file), `() => ${this.#use(this.#names.namespace(file))}`);
   }
-  /** The modules that may be waiting for an `import()` of this file. */
-  #gated(file: File) {
+  #reached = new Map<File, (file: File, at: number) => boolean>();
+  #reachedBy = (module: File) => {
+    const aliasesOf = ({ imports, exports }: File) =>
+      [...imports, ...exports].map(([name, from]) => [
+        name,
+        typeof from === "string" ? from : (from.name ?? [...from.request.target.exports.keys()].join()),
+      ]);
+    const loaded = reach([module], f => this.graph.targetsOf(f, "statement", "require", "import"));
+    const codes = new Map(loaded.values().map(f => [f, { text: f.text, body: f.body, aliases: aliasesOf(f) }]));
+    const isReached = unitsReached([...codes.values()]);
+    return (file: File, at: number) => loaded.has(file) && isReached(codes.get(file)!, at);
+  };
+  /** The modules that may be waiting for that `import()`. */
+  #gated(file: File, { start }: Node) {
     const leadsHere = (other: File) =>
-      reach([other], f => this.graph.targetsOf(f, "statement", "require", "import")).has(file);
+      other === file ||
+      (!this.#flat.has(other) && this.#reached.getOrInsertComputed(other, this.#reachedBy)(file, start));
     return `[${this.#files.flatMap((other, n) => (other.awaits && leadsHere(other) ? n : []))}]`;
   }
   #call(file: File, { name, kind, target, node, isDeferred }: Request) {
@@ -347,10 +362,15 @@ class ModuleLinker {
     }
     if (isDeferred && target.format !== "host") return `__importDeferred(${n}, ${this.#namespaceGetter(target)})`;
     if (this.#forms.has(target))
-      return kind === "import" ? `__importForm(${n}, ${this.#gated(file)})` : `__loadForm(${n}, ${self()})`;
+      return kind === "import" ? `__importForm(${n}, ${this.#gated(file, node)})` : `__loadForm(${n}, ${self()})`;
+    if (kind === "import" && target.format === "host" && this.#patched.has(hostName(target))) {
+      const host = this.#hostsLike(target)[0];
+      return `__importBuiltin(${this.#names.nameFor(host, "copy")}).then(() => ${this.#names.namespace(host).name})`;
+    }
     if (kind === "import")
       return (
-        target.format !== "host" && `__loadLater(${n}, ${this.#gated(file)}).then(${this.#namespaceGetter(target)})`
+        target.format !== "host" &&
+        `__loadLater(${n}, ${this.#gated(file, node)}).then(${this.#namespaceGetter(target)})`
       );
     if (kind === "resolve")
       return target.isBroken
@@ -423,7 +443,7 @@ class ModuleLinker {
         file,
         n.start,
         n.start + "import(".length,
-        `__importName(${quote(this.#pathOf(file))}, ${file.defers(n) ? null : this.#gated(file)}, `,
+        `__importName(${quote(this.#pathOf(file))}, ${file.defers(n) ? null : this.#gated(file, n)}, `,
       );
     if (file.freeNames.has("eval") && !this.#isWrapper(file)) this.#showNames(file);
     if (file.isOwn) this.#checkImports(file);
@@ -663,7 +683,7 @@ class ModuleLinker {
     const mayBeGone = this.#shares && file.isOwn && !isData;
     let text = `const __value = ${mayBeGone ? "__isGone ? void 0 : " : ""}${loaded};`;
     // A load inside of the file has made its record already.
-    if (this.graph.nesting.length && !this.#files.some(other => this.graph.targetsOf(other, "import").includes(file)))
+    if (this.graph.nesting.length)
       text += `if (__modules[${this.#numbers.get(file)}].steps.record.isDone) return${copy ? " void __exportsOf(__value, false)" : ""};`;
     if (copy)
       text += `${copy} = ${mayBeGone ? "__isGone ? Object.create(null) : " : ""}__exportsOf(__value, ${heedsMark});`;
@@ -821,23 +841,46 @@ class ModuleLinker {
       file => file.isOwn && file.requests.some(isOfHost) && /(?<!\.(call|apply)\()\bthis\b/.test(file.text),
     );
   }
-  /** Such members are read when the first file that imports their module is linked, and not at the start. */
-  #copyReplaced(host: File) {
-    const members = this.#names.members.get(host) ?? new Map<string, Binding>();
-    const late = [...members].filter(([key]) => this.#isReplaced(host, key));
-    if (!late.length) return;
+  /** With and without "node:". */
+  #hostsLike(host: File) {
+    const targets = this.#files.flatMap(file => file.requests.map(request => request.target));
+    return [...new Set(targets.filter(other => other.format === "host" && hostName(other) === hostName(host)))];
+  }
+  /** It has the same copies as the named imports. Its other members are only read on demand, which may start the engine. */
+  #makePatchedNamespace([host, ...others]: File[], keys: Set<string>) {
+    const [names, module] = [this.#names, `__module(${quote(host.path)})`];
+    const getters = [...new Set([...namesOf(host), "default"])].sort().map(key => {
+      const copy = keys.has(key) && names.resolve(host, key).candidates[0].name;
+      return `\n  get ${keyOf(key)}() { return ${copy || (key === "default" ? module : `${module}.${key}`)}; }`;
+    });
+    const name = this.#declare(names.namespace(host).name, `__namespace({ __proto__: __aboveNamespaces,${getters} })`);
+    for (const other of others) this.#declare(names.namespace(other).name, name);
+    for (const file of [host, ...others]) names.namespaces.delete(file);
+  }
+  /** Such members are read when their module is first imported, and not at the start. */
+  #copyReplaced(hosts: File[]) {
+    const [[host], copies] = [hosts, [] as string[]];
+    const patched = this.#patched.get(hostName(host));
+    if (patched) this.#makePatchedNamespace(hosts, patched);
+    for (const members of hosts.flatMap(file => this.#names.members.get(file) ?? []))
+      for (const [key, { name }] of members)
+        if (this.#isReplaced(host, key) && members.delete(key))
+          copies.push(`${this.#declare(name)} = __module(${quote(host.path)}).${key};`);
+    if (!copies.length && !patched) return;
     const isCopied = this.#declare(this.#names.nameFor(host, "copied"));
-    const copies = late.map(([key, { name }]) => `${this.#declare(name)} = __module(${quote(host.path)}).${key};`);
-    for (const [key] of late) members.delete(key);
-    for (const file of this.#files)
-      if (file.requests.some(r => r.kind === "statement" && hostName(r.target) === hostName(host)))
-        this.#atLink(file, `if (!${isCopied}) { ${isCopied} = true; ${copies.join(" ")} }`);
+    const copy = `if (!${isCopied}) { ${isCopied} = true; ${copies.join(" ")} }`;
+    if (patched) this.#declare(this.#names.nameFor(host, "copy"), `() => { ${copy} }`);
+    for (const file of copies.length ? this.#files : [])
+      if (file.requests.some(r => r.kind === "statement" && hosts.includes(r.target))) this.#atLink(file, copy);
   }
   #emitHostImports() {
     const { members, namespaces } = this.#names;
-    for (const file of new Set(inOrder(this.#live).flatMap(file => file.requests.map(request => request.target)))) {
+    const targets = new Set(inOrder(this.#live).flatMap(file => file.requests.map(request => request.target)));
+    const changed = new Set([...this.#replaced.keys(), ...this.#patched.keys()]);
+    for (const file of targets) {
       if (file.format !== "host") continue;
-      this.#copyReplaced(file);
+      const hosts = changed.delete(hostName(file)) ? this.#hostsLike(file) : [];
+      if (hosts.length) (this.#copyReplaced(hosts), targets.add(hosts[0]));
       const clauses = Array.from(members.get(file) ?? [], ([key, { name }]) =>
         key === "default" ? name : `{ ${key} as ${name} }`,
       );
@@ -897,7 +940,9 @@ class ModuleLinker {
       declarationsOf(undeclared, undeclared.size ? this.#files.map(file => file.text).join("") : "") +
         [...this.#declarations].join(""),
     );
-    for (const file of inOrder([...live].reverse())) if (live.has(file) && file !== entry) emitWrapped(file);
+    // A cycle comes in the order in which it is entered, for zones.ts.
+    const starts = [...live].reverse().filter(file => file.isOwn || !isWrapped(file) || !this.graph.isCyclic(file));
+    for (const file of inOrder([...starts, ...live])) if (live.has(file) && file !== entry) emitWrapped(file);
     emitWrapped(entry);
 
     const eager = inOrder([entry]);

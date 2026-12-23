@@ -10,6 +10,7 @@ import { statementsOf } from "../parse";
 import { AHEAD, children, isFunction, type Node } from "../scope";
 import { findInCode, hasInCode } from "../skim";
 import { applyEdits, saysUseStrict, WITH, type Edit } from "../sloppy";
+import { AwaitingModules, unitsReached } from "./awaits";
 import { reach } from "./graph";
 import { sectionsOf, type Section } from "./sections";
 
@@ -21,7 +22,10 @@ const ADDED =
   /\b(?:global|globalThis|(Object|Array|String|Number|Function|Promise|Symbol|RegExp|Map|Set|BigInt|Date|JSON|Math)(\.prototype)?)(?:\.([\w$]+) (?:\?\?|\|\|)?= |, "([\w$]+)", \{)/g;
 const WHOLE_BUILTIN = /\bimport (?:\* as )?([\w$]+)(?:, .*)? from "(?!(?:node:)?(?:path|url)")/gm;
 const WRAPPER = /^var ((?:require|init)_[\w$]+) = +(?:__(?:commonJS|esm)\w*\(.*|\(\) => \{\};)/m;
-const CALL = /\b(?:require|init)_[\w$]+(?=\(\))/g;
+const CALL = /\b(?:require|init)_[\w$]+(?=\(\)|,?\n)/g;
+/** The bundler tries again if a wrapper that awaits is still on the stack. */
+const REQUEST =
+  /\((init_[\w$]+)\(\) \|\| Promise\.resolve\(\)\.then\(\1\)\)|(?<![\w$.])((?:require|init)_[\w$]+)\(\)(?! \{)/g;
 const importsOf = (contents: Contents, path: string) =>
   contents.get(path)?.flatMap(({ file, kind }) => (kind === "import-statement" ? file : [])) ?? [];
 
@@ -71,6 +75,8 @@ export class Order {
   #shares = new Map<string, boolean>();
   #shared?: RegExp;
   #eager: Module[] = [];
+  /** Whether a wrapper awaits. Those of a file that is a bundle itself do not count. */
+  #awaits: boolean;
 
   constructor(
     private source: string,
@@ -82,7 +88,9 @@ export class Order {
     const scripts = Object.entries(metafile.inputs)
       .flatMap(([name, { format }]) => (format === "cjs" ? resolve(name) : []))
       .filter(path => imported.has(path));
-    if (!scripts.length || !contents.has(entry)) return;
+    const helpers = source.slice(0, Math.max(source.search(/\n\/\/ (?!@bun)/), 0));
+    this.#awaits = helpers.includes("var __esm = ") && source.includes(" = __esm(async ");
+    if (!(scripts.length || this.#awaits) || !contents.has(entry)) return;
     const all = Map.groupBy(sectionsOf(source, metafile), ({ path }) => path);
     for (const path of contents.keys()) {
       const sections = all.get(path) ?? [];
@@ -171,10 +179,12 @@ export class Order {
   #editsOfEntry(): Edit[] {
     const [[first], entry] = [this.#overtaken(), this.#eager.at(-1)!];
     if (!first) return [];
+    const flat = this.#eager.filter(m => m.text && !m.wrapper);
     const at = entry.wrapper
       ? Math.max(...["", "await "].map(word => this.source.lastIndexOf(`\n${word}${entry.wrapper}();`))) + 1
       : first.wrapper
-        ? this.#eager.reduce((at, m) => (m.wrapper || !m.text ? at : Math.min(at, m.sections[0].start)), Infinity)
+        ? (flat.findLast(m => m.bit && this.#eager.indexOf(m) < this.#eager.indexOf(first))?.sections.at(-1)!.end ??
+          flat.reduce((at, m) => Math.min(at, m.sections[0].start), Infinity))
         : first.sections.at(-1)!.start;
     const scripts = this.#eager.filter(m => m.bit && m.wrapper && m.sections.at(-1)!.start < at);
     return [[at, at, scripts.map(m => `${AHEAD}: ${m.wrapper}();\n`).join("")]];
@@ -188,6 +198,49 @@ export class Order {
     }
     isRequired ? reach([root], m => [...next(m)]) : postorder([root], next);
     return found.filter(m => m.wrapper);
+  }
+  #findAwaiting() {
+    const { source } = this;
+    const modules = this.#awaits ? [...this.#modules.values()] : [];
+    const headOf = (m: Module) => `var ${m.wrapper} = __esm(async `;
+    const found = new AwaitingModules(
+      source,
+      modules.flatMap(m => (m.text.includes(headOf(m)) ? m.wrapper! : [])),
+    );
+    for (const m of modules) {
+      const isEntry = m === this.#eager.at(-1) && found.has(m.wrapper);
+      if (!found.has(m.wrapper) && !m.text.match(CALL)?.some(found.has)) continue;
+      const stated = m.imports.flatMap(other => other.wrapper ?? []);
+      for (const { start, end } of m.sections) {
+        if (found.has(m.wrapper))
+          for (const s of statementsOf(source, start, end))
+            if (s.declarations?.[0].id.name === m.wrapper) found.addWrapped(s, stated);
+        if (isEntry || !found.has(m.wrapper))
+          found.addFlat(statementsOf(source, start, end), isEntry ? [m.wrapper!] : stated);
+      }
+    }
+    return found;
+  }
+  /** Tells which of those modules an import() at a position does not wait for. */
+  #gates({ awaiting, has }: AwaitingModules) {
+    const reached = new Map<Module, (at: number) => boolean>();
+    const reachedBy = (m: Module) => {
+      const loaded = reach([m.path], path => this.#contents.get(path)?.map(({ file }) => file) ?? []);
+      const [own, others] = [[m.path], [...loaded].slice(1)].map(paths => ({
+        text: this.source,
+        body: Iterator.from(paths)
+          .flatMap(path => this.#modules.get(path)?.sections ?? [])
+          .flatMap(({ start, end }) => statementsOf(this.source, start, end)),
+      }));
+      return unitsReached([own, others]).bind(null, others);
+    };
+    return (from: Module, root: Module, at: number) =>
+      postorder([root], m => m.imports.filter(other => has(other.wrapper)))
+        .filter(
+          m =>
+            m !== root && (m === from || (awaiting.has(m.wrapper!) && reached.getOrInsertComputed(m, reachedBy)(at))),
+        )
+        .map(m => m.wrapper!);
   }
   #editsOfRequests() {
     const [modules, edits] = [postorder(this.#modules.values(), m => m.imports), [] as Edit[]];
@@ -217,28 +270,35 @@ export class Order {
         f => `function ${f}() { var e; ${steps.map(s => `e = ${s}(e); `).join("")}if (e) throw e[0]; }\n`,
       ) + "()";
 
-    const early = this.#belowScripts();
+    const [early, awaited] = [this.#belowScripts(), this.#findAwaiting()];
+    const gatedAt = this.#gates(awaited);
     for (const from of modules) {
-      const sites = new Map<string, string>();
+      const sites = new Map<string, [Module, string?]>();
       for (const { file, kind } of this.#contents.get(from.path)!) {
         const [root, isRequired] = [this.#modules.get(file), kind === "require-call"];
         if (!root?.wrapper || root.bit || !(isRequired || kind === "dynamic-import")) continue;
         // Those of its own graph have run before it can ask.
         const done = from.scripts | (isRequired && early.has(from.path) ? 0n : this.#eager.at(-1)!.scripts);
         const scripts = this.#scriptsOf(root, root.scripts & ~done, isRequired);
-        if (scripts.length) sites.getOrInsertComputed(root.wrapper, () => joined(scripts.map(stepOf)));
+        if (scripts.length) sites.getOrInsertComputed(root.wrapper, () => [root, joined(scripts.map(stepOf))]);
+        else if (awaited.has(root.wrapper)) sites.set(root.wrapper, [root]);
       }
       for (const { start, end } of sites.size ? from.sections : [])
-        for (const { 0: name, index } of findInCode(this.source.slice(start, end), CALL)) {
+        for (const { 0: call, 1: retried, 2: name = retried, index } of findInCode(
+          this.source.slice(start, end),
+          REQUEST,
+        )) {
           if (!sites.has(name)) continue;
-          const [at, after] = [start + index, start + index + name.length + 2];
-          // The wrapper of a graph that awaits gives the promise of the import.
-          const [head, tail] = this.source.startsWith(".then(", after) ? ["(async () => (", "))()"] : ["(", ")"];
-          edits.push([at, at, `${head}${sites.get(name)}, `], [after, after, tail]);
+          const [[root, scripts], at] = [sites.get(name)!, start + index];
+          const text = awaited.has(name)
+            ? awaited.request(name, gatedAt(from, root, at), scripts)
+            : `(${scripts}, ${call})`;
+          edits.push([at, at + call.length, text]);
         }
     }
     const top = modules.reduce((at, m) => Math.min(at, m.sections[0]?.start ?? at), this.source.length);
-    return [[top, top, added && "\n" + added] as Edit, ...edits];
+    added += awaited.declarations;
+    return [[top, top, added && "\n" + added] as Edit, ...awaited.edits, ...edits];
   }
   /** Each stays where it is too. The second call only gives its exports. */
   get corrected() {

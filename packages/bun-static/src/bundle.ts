@@ -31,7 +31,7 @@ import {
   packageOf,
   returns,
 } from "./loader";
-import { UNCOUNTED, withCountedMembers } from "./modules/enums";
+import { storesThroughAlias, UNCOUNTED, withCountedMembers } from "./modules/enums";
 import {
   assignsFields,
   DEFERS,
@@ -57,6 +57,7 @@ import { editsOfReceivers } from "./modules/receivers";
 import { sectionsOf } from "./modules/sections";
 import { caveatsOfModules, declaresReserved, showsLoader } from "./modules/signs";
 import { bareNamesOf } from "./modules/subpaths";
+import { DeadZones } from "./modules/zones";
 import { lastUpTo, Origins, OwnOrigins, shownPath } from "./origins";
 import { mentions, statementsOf } from "./parse";
 import { boundNames, children, useNames, type Node } from "./scope";
@@ -858,7 +859,8 @@ function openDatabases(source: string) {
 const REFUSED_REQUIRE = /\(\(\)=>\{throw new Error\("Cannot require module "\+("[^"]*")\);\}\)\(\)/g;
 function load(bundle: Bundle, entry: string, isScript = false) {
   useNames(bundle.origins.names());
-  let source = openDatabases(emulateLoader(bundle, entry, isScript, editsOfReceivers(bundle)));
+  const zones = bundle.metafile && new DeadZones(bundle.source, bundle.origins);
+  let source = openDatabases(emulateLoader(bundle, entry, isScript, editsOfReceivers(bundle), zones));
   if (bundle.metafile) source = new Order(source, bundle.metafile, entry).corrected;
   // The later stages know the bundler's spelling.
   source = source.replace(/^var \{require\}=import\.meta;/, "var require = import.meta.require;");
@@ -965,8 +967,11 @@ async function link(
   });
   useNames(names);
   listModules([...revealer.listed], revealer.data, bundled.keys(), entry);
+  // The program's own files have all of theirs.
+  const zones = new DeadZones(origins.text, origins, /(^|\/)node_modules\//);
+  if (origins.text.includes(" = __esm(")) for (const s of statementsOf(origins.text)) zones.add(s);
   return withLinks({
-    source: origins.text,
+    source: applyEdits(origins.text, zones.edits(0)),
     workers: revealer.workers,
     data: revealer.data,
     listed: [...revealer.listed],
@@ -991,6 +996,7 @@ function assignsToEnum(source: string) {
     return "";
   });
   if (!members.size) return false;
+  if (storesThroughAlias(rest, members)) return true;
   return rest
     .matchAll(/(?<![\w$])((?:\\u\{\w+\}|[\w$])+)(?:\.((?:\\u\{\w+\}|[\w$])+)|\[["`](.*?)["`]\])/g)
     .some(([, name, key, quoted]) => members.has(`${name}.${decode(key ?? quoted)}`));

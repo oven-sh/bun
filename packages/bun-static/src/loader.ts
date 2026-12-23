@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import type { Bundle } from "./bundle";
+import type { DeadZones } from "./modules/zones";
 import { mentions, statementsOf } from "./parse";
 import { awaits, boundNames, children, isClass, isFunction, type Node, type Var } from "./scope";
 import { hasInCode } from "./skim";
@@ -48,7 +49,7 @@ export const COMMON_JS_ENTRY = "/* CommonJS */";
 /** In front of what may be an import or an export, so that those are found without another parse of everything. */
 export const LINK = `/*${crypto.randomUUID()}*/`;
 
-/** A larger bundle does without dead zones, which would cost it code and the outline of its variables. */
+/** A larger bundle only has the dead zones of modules/zones.ts. All would cost it code and the outline of its variables. */
 const MAX_EXACT_SOURCE = 1_000_000;
 const ASKS_FOR_RELATIVES =
   /\bmodule\d*\)?\??\.(parent|children|loaded|paths?|id|filename)\b|\brequire\.main\b|__require\.main\b|\.mainModule\b/;
@@ -75,17 +76,29 @@ const FULL_HELPER = `(cb, file, mod) => (parent = null) => {
   const path = filename.slice(0, filename.lastIndexOf("/"));
   return { id: parent ? filename : ".", path, exports: {}, filename, loaded: true, parent, children: [], paths: [path + "/node_modules"] };
 }`;
-const EXPORT_HELPER = `(target, all) => {
+/** The prototype lets a printer show the values, as `__aboveNamespaces` of runtime/loader.js does. */
+const EXPORT_HELPER = `(target, all, isOpen) => {
   for (var name in all) __defProp(target, name, { get: all[name], enumerable: true });
   __defProp(target, Symbol.toStringTag, { value: "Module" });
-  Object.setPrototypeOf(target, null);
+  Object.setPrototypeOf(target, __aboveExports);
+  isOpen || Object.freeze(target);
+};
+var __aboveExports = {
+  __proto__: null,
+  [Symbol.for("nodejs.util.inspect.custom")]() {
+    return __defProp(Object.assign(Object.create(Object.create(null)), this), Symbol.toStringTag, { value: "Module" });
+  },
 }`;
+/** For `__toCommonJS`. */
+const REQUIRED_NAMESPACE = `if (Object.isFrozen(from)) __export(entry, {}); `;
+/** The bundler makes an import of a `require` of or in these packages. */
+const REACT = /\/node_modules\/(react(-dom|-is|-refresh|-client|-server)?|scheduler)\//;
 /** An import from CommonJS has the value that the file left. A getter still waits for its first use. */
-const IMPORT_HELPER = `(mod, isNodeMode) => {
+const IMPORT_HELPER = `(mod, isNodeMode, isClosed) => {
   var isObject = (mod && typeof mod === "object") || typeof mod === "function";
   var cache = isNodeMode ? (__toESMCache_node ??= new WeakMap()) : (__toESMCache_esm ??= new WeakMap());
   var to = isObject && cache.get(mod);
-  if (to) return to;
+  if (to) return isClosed ? Object.freeze(to) : to;
   to = __create(null);
   var [keys, hasDefault] = isObject ? [__getOwnPropNames(mod), __hasOwnProp.call(mod, "default")] : [[], false];
   var isMarked = isObject && !isNodeMode && mod.__esModule;
@@ -99,7 +112,7 @@ const IMPORT_HELPER = `(mod, isNodeMode) => {
     }
   __defProp(to, Symbol.toStringTag, { value: "Module" });
   if (isObject) cache.set(mod, to);
-  return to;
+  return isClosed ? Object.freeze(to) : to;
 }`;
 export const SERVE = `if (__default && typeof __default.fetch === "function" && typeof __default.stop !== "function") {
   const { development, protocol, hostname, port } = Bun.serve(__default);
@@ -133,6 +146,7 @@ export function emulateLoader(
   entry: string,
   isScript: boolean,
   edits: Edit[] = [],
+  zones?: DeadZones,
 ) {
   const isBundled = !!metafile;
   const [undeclared, topLevel] = [new Map<string, boolean>(), new Set<string>()];
@@ -164,12 +178,12 @@ export function emulateLoader(
   const databases: string[] = [];
   const exported = new Map<string, string>();
   /** These wait until every file is known. */
-  const [imports, requires, joins]: Node[][] = [[], [], []];
+  const [imports, requires]: Node[][] = [[], []];
   const stars = new Map<Node, string>();
   const helpers = new Set<string>();
   let [file, end, isUnwrapped, isInFiles, exportsValue] = [entry, 0, false, false, false];
 
-  const matters = mentions(source, /__(toESM|reExport|promiseAll)\(|\bimport\.|require_|\.main/g);
+  const matters = mentions(source, /__(toESM|reExport)\(|\bimport\.|require_|\.main/g);
   /** By the names of their wrappers: the files that are required in a `try`, how often each may be, and where the bodies of those that throw start. */
   const [tried, requests, throwing] = [new Set<string>(), new Map<string, number>(), new Map<string, number>()];
   /** "repeats" counts the loops and functions around it. */
@@ -180,8 +194,7 @@ export function emulateLoader(
       requests.set(callee.name, (requests.get(callee.name) ?? 0) + 1 + repeats);
       if (isTried) tried.add(callee.name);
     }
-    if (callee?.name === "__toESM" && helpers.has(callee.name)) imports.push(n);
-    if (callee?.name === "__promiseAll" && helpers.has("__esm") && !isWrapped) joins.push(callee);
+    if (callee?.name === "__toESM" && helpers.has(callee.name)) imports.push(Object.assign(n, { file }));
     if (callee?.name === "__reExport" && helpers.has(callee.name) && n.arguments[1]?.name)
       stars.set(n.arguments[1], file);
     if (hasRelatives && isWrapped && callee?.name?.startsWith("require_") && !n.arguments.length) requires.push(n);
@@ -210,7 +223,7 @@ export function emulateLoader(
   /** Several variables in one declaration may have been gathered by the bundler. */
   function restoreKeyword({ kind, start, declarations: [first, second] = [] }: Node) {
     const keyword = kind === "var" && first.init && !second && origins.keywordBefore(first.start);
-    if (keyword) edits.push([start, start + kind.length, keyword]);
+    if (keyword) (edits.push([start, start + kind.length, keyword]), zones?.restored.add(first.start));
   }
   /** The bundler leaves the variable of `if (x) var y` inside of a module's body, where its functions and exports miss it. */
   function hoistVariables(s: Node, parent: Node) {
@@ -277,6 +290,15 @@ export function emulateLoader(
     if (name === main) edits.push([inside, inside, "__mainModule = __thisModule;"]);
   }
 
+  const modules = new Set(
+    Object.entries(metafile?.inputs ?? {}).flatMap(([name, { format }]) => (format === "esm" ? resolve(name) : [])),
+  );
+  /** The namespaces that get more names later. */
+  const extended = new Set(source.matchAll(/__reExport\(([\w$]+)/g).map(([, name]) => name));
+  // Bun lets a program set that.
+  const marksNamespaces = /\.__esModule = (?<!exports\d*\.__esModule = )/.test(source);
+  let [hasNamespaces, cachesRequired] = [false, 0];
+
   const isExact = source.length < MAX_EXACT_SOURCE;
   for (const s of statementsOf(source)) {
     const comment =
@@ -291,6 +313,7 @@ export function emulateLoader(
     // A file that is a bundle itself may have brought helpers of the same names.
     const helper = !(isInFiles ||= !!comment) && id?.name;
     helpers.add(helper);
+    if (isInFiles) zones?.add(s);
     const wrapper =
       helpers.has("__commonJS") &&
       init?.callee?.name === "__commonJS" &&
@@ -299,11 +322,17 @@ export function emulateLoader(
     const earlierImports = imports.length;
     if (helper === "__commonJS" && text(init).startsWith("(cb, mod) => () => (mod ||"))
       replace(init, hasRelatives ? FULL_HELPER : PLAIN_HELPER);
-    else if (helper === "__export" && text(init).includes("get: all[name]")) replace(init, EXPORT_HELPER);
+    else if (helper === "__export" && text(init).includes("get: all[name]"))
+      hasNamespaces = !!replace(init, EXPORT_HELPER);
     else if (helper === "__toESM" && IMPORT_HELPER.match(/(?<![".])__\w+/g)!.every(name => topLevel.has(name)))
       replace(init, IMPORT_HELPER);
+    else if (helper === "__toCommonJS") cachesRequired = s.start + text(s).indexOf("__moduleCache.set(from, entry)");
     else if (s.type === "ExportDefaultDeclaration" && isUnwrapped) replace(s, "");
     else visit(s, !!wrapper);
+    if (hasNamespaces && s.expression?.callee?.name === "__export") {
+      const [{ name }, { end }] = s.expression.arguments;
+      if (marksNamespaces || extended.has(name) || !modules.has(file)) edits.push([end, end, ", true"]);
+    }
     // The bundler does not rename a variable that hides a helper which is not needed there.
     if (imports.length > earlierImports && hasInCode(text(s), /\b__toESM = |\bfunction __toESM\(/g))
       imports.length = earlierImports;
@@ -326,10 +355,11 @@ export function emulateLoader(
   const lasting = [...databases, ...exported.values()];
   const keeper = lasting.length && /"(bun|node):sqlite"/.test(source) ? `\n;() => [${lasting}];` : "";
 
+  if (hasNamespaces && source.startsWith("__moduleCache", cachesRequired))
+    edits.push([cachesRequired, cachesRequired, REQUIRED_NAMESPACE]);
   for (const [name, at] of throwing)
     if (tried.has(name) && requests.get(name)! > 1 && name !== main) edits.push([at, at, `"${RUNS_AGAIN}";`]);
   // The bundler may use these without declaring them.
-  if (!topLevel.has("__promiseAll")) for (const n of joins) replace(n, "Promise.all");
   for (const [n, path] of stars) {
     if (topLevel.has(n.name)) continue;
     const names =
@@ -345,10 +375,16 @@ export function emulateLoader(
   // Bun goes by the package of the file that is imported, and the bundler by the file that imports it.
   for (const {
     arguments: [call],
+    start,
     end,
-  } of imports)
-    if (files.has(call.callee?.name))
-      edits.push([call.end, end - 1, isInModulePackage(files.get(call.callee.name)!) ? ", 1" : ""]);
+    file: importer,
+  } of imports) {
+    const path = files.get(call.callee?.name);
+    if (!path) continue;
+    const isHidden = /\bimport_[\w$]+ = $|, $/.test(source.substring(start - 80, start));
+    const [mode, isClosed] = [+isInModulePackage(path), !isHidden && !marksNamespaces && !REACT.test(path + importer)];
+    edits.push([call.end, end - 1, isClosed ? `, ${mode}, true` : mode ? ", 1" : ""]);
+  }
 
   if (exportsValue) exported.set("default", isUnwrapped ? "__thisModule.exports" : `${main}()`);
   const served = /\bfetch\b/.test(source) && exported.get("default");

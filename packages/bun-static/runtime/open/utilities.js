@@ -159,7 +159,7 @@ for (const [kind, test] of Object.entries({
   SetIterator: x => iterates(x, isSet),
   WeakMap: x => $hasOwn(x, "$$weakMap"),
   WeakSet: x => $hasOwn(x, "$$weakSet"),
-  ModuleNamespaceObject: x => !$prototypeOf(x) && hasTag(x, "Module"),
+  ModuleNamespaceObject: x => hasTag(x, "Module") && (!$prototypeOf(x) || CUSTOM_INSPECT in x),
   External: () => false,
   CryptoKey: x => hasBrand(x, "CryptoKey"),
   KeyObject: x => hasBrand(x, "KeyObject"),

@@ -2031,6 +2031,12 @@ impl Diagnostic {
         Some([source, (self.code as i32).to_string().as_bytes()].concat())
     }
 
+    /// The `{0}` of TypeScript's message. A content mapper's own error has none: its `args` hold its text.
+    fn first_argument(&self) -> Option<&[u8]> {
+        let first = self.args.first()?;
+        self.external_source.is_empty().then_some(first)
+    }
+
     /// `getDiagnosticPath`
     pub fn found_in(&self) -> &[u8] {
         self.found_at.as_ref().map_or(&self.path, |it| &it.path)
@@ -2726,7 +2732,7 @@ fn dependencies_not_installed(
         if strings::contains(&reported.path, b"/node_modules/") {
             continue;
         }
-        let specifier: &[u8] = match (reported.code, reported.args.first()) {
+        let specifier: &[u8] = match (reported.code, reported.first_argument()) {
             // `console`, `Bun`, `bun:test`
             _ if format::is_about_bun_types(reported) => b"bun",
             // `Cannot find module`, `Cannot find type definition file`, and the same for a side-effect import

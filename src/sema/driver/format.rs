@@ -671,7 +671,7 @@ fn is_missing_bun_types(report: &Report) -> bool {
 
 /// True if `d` is about a global or module that `@types/bun` declares.
 pub(crate) fn is_about_bun_types(d: &Diagnostic) -> bool {
-    let name = d.args.first().map_or(&b""[..], |it| it);
+    let name = d.first_argument().unwrap_or_default();
     match d.code {
         // `Cannot find name 'console'. Do you need to change your target library? ..` `document` gets the same code,
         // but it isn't Bun's.

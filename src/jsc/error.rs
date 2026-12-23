@@ -1,11 +1,9 @@
+use bun_core::output::ErrKind;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     #[error("ModuleNotFound")]
     ModuleNotFound,
-    #[error("InvalidDataURL")]
-    InvalidDataURL,
-    #[error("InvalidURL")]
-    InvalidURL,
     #[error("ParserError")]
     ParserError,
     #[error("StaleCache")]
@@ -83,8 +81,6 @@ impl Error {
     pub fn name(&self) -> &'static str {
         match self {
             Self::ModuleNotFound => "ModuleNotFound",
-            Self::InvalidDataURL => "InvalidDataURL",
-            Self::InvalidURL => "InvalidURL",
             Self::ParserError => "ParserError",
             Self::StaleCache => "StaleCache",
             Self::InvalidModuleType => "InvalidModuleType",
@@ -134,6 +130,23 @@ impl From<crate::error_code::ErrorCode> for Error {
 impl bun_core::output::ErrName for Error {
     fn name(&self) -> &[u8] {
         (*self).name().as_bytes()
+    }
+    fn kind(&self) -> ErrKind {
+        match self {
+            Self::ModuleNotFound => ErrKind::ModuleNotFound,
+            Self::JSError | Self::ToJS(bun_ast::ToJSError::JSError) => ErrKind::JSError,
+            Self::Alloc(_) | Self::ToJS(bun_ast::ToJSError::OutOfMemory) => ErrKind::OutOfMemory,
+            Self::Sys(e) => e.kind(),
+            Self::Core(e) => e.kind(),
+            Self::Resolver(e) => e.kind(),
+            Self::Bundler(e) => e.kind(),
+            Self::Watcher(e) => e.kind(),
+            Self::Install(e) => e.kind(),
+            Self::Ast(e) => e.kind(),
+            Self::Patch(e) => e.kind(),
+            Self::Url(e) => e.kind(),
+            _ => ErrKind::Other,
+        }
     }
 }
 

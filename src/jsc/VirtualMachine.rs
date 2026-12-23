@@ -4954,18 +4954,7 @@ impl VirtualMachine {
                 .position(|m| matches!(m.metadata, bun_ast::Metadata::Resolve(_)));
             let mut msg = match resolve_msg_index {
                 Some(i) => msgs[i].clone(),
-                None => {
-                    let printed = crate::ResolveMessage::fmt(specifier, source, err, import_kind);
-                    bun_ast::Msg {
-                        data: bun_ast::range_data(None, bun_ast::Range::NONE, printed.clone()),
-                        metadata: bun_ast::Metadata::Resolve(bun_ast::MetadataResolve {
-                            specifier: bun_ast::BabyString::r#in(&printed, specifier),
-                            import_kind,
-                            err: bun_ast::Error::ModuleNotFound,
-                        }),
-                        ..Default::default()
-                    }
-                }
+                None => crate::ResolveMessage::msg(specifier, source, err, import_kind),
             };
             // `log` dies with this frame. Deduplicated: `_resolve`'s retry can log a failure twice.
             let mut notes = core::mem::take(&mut msg.notes).into_vec();

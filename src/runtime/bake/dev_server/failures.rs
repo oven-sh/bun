@@ -2,6 +2,7 @@
 
 use super::*;
 use bun_core::fmt::PushFmt as _;
+use bun_core::output::{ErrKind, ErrName as _};
 
 impl DevServer {
     pub(super) fn encode_serialized_failures(
@@ -329,7 +330,7 @@ impl DevServer {
         );
 
         let mut watch_for_route_file = false;
-        if matches!(err.name(), "ENOENT" | "FileNotFound" | "ModuleNotFound") {
+        if matches!(err.kind(), ErrKind::FileNotFound | ErrKind::ModuleNotFound) {
             // Special-case files being deleted: the importers report them.
             match graph {
                 bake::Graph::Server | bake::Graph::Ssr => {

@@ -1,3 +1,5 @@
+use bun_core::output::ErrKind;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("SnapshotFailed")]
@@ -138,40 +140,6 @@ pub enum Error {
     BoringSSLError,
     #[error("WriteFailed")]
     WriteFailed,
-    #[error("FileNotFound")]
-    FileNotFound,
-    #[error("AccessDenied")]
-    AccessDenied,
-    #[error("PermissionDenied")]
-    PermissionDenied,
-    #[error("SymLinkLoop")]
-    SymLinkLoop,
-    #[error("NameTooLong")]
-    NameTooLong,
-    #[error("SystemResources")]
-    SystemResources,
-    #[error("ReadOnlyFileSystem")]
-    ReadOnlyFileSystem,
-    #[error("FileSystem")]
-    FileSystem,
-    #[error("FileBusy")]
-    FileBusy,
-    #[error("NotDir")]
-    NotDir,
-    #[error("IsDir")]
-    IsDir,
-    #[error("DirNotEmpty")]
-    DirNotEmpty,
-    #[error("SystemFdQuotaExceeded")]
-    SystemFdQuotaExceeded,
-    #[error("ProcessFdQuotaExceeded")]
-    ProcessFdQuotaExceeded,
-    #[error("BadPathName")]
-    BadPathName,
-    #[error("FileTooBig")]
-    FileTooBig,
-    #[error("NoDevice")]
-    NoDevice,
 
     #[error(transparent)]
     Core(#[from] bun_core::Error),
@@ -358,23 +326,6 @@ impl Error {
             Self::Unexpected => "Unexpected",
             Self::BoringSSLError => "BoringSSLError",
             Self::WriteFailed => "WriteFailed",
-            Self::FileNotFound => "FileNotFound",
-            Self::AccessDenied => "AccessDenied",
-            Self::PermissionDenied => "PermissionDenied",
-            Self::SymLinkLoop => "SymLinkLoop",
-            Self::NameTooLong => "NameTooLong",
-            Self::SystemResources => "SystemResources",
-            Self::ReadOnlyFileSystem => "ReadOnlyFileSystem",
-            Self::FileSystem => "FileSystem",
-            Self::FileBusy => "FileBusy",
-            Self::NotDir => "NotDir",
-            Self::IsDir => "IsDir",
-            Self::DirNotEmpty => "DirNotEmpty",
-            Self::SystemFdQuotaExceeded => "SystemFdQuotaExceeded",
-            Self::ProcessFdQuotaExceeded => "ProcessFdQuotaExceeded",
-            Self::BadPathName => "BadPathName",
-            Self::FileTooBig => "FileTooBig",
-            Self::NoDevice => "NoDevice",
             Self::Core(e) => e.name(),
             Self::Sys(e) => <&'static str>::from(e),
             Self::Alloc(_) => "OutOfMemory",
@@ -411,6 +362,33 @@ impl From<std::io::Error> for Error {
 impl bun_core::output::ErrName for Error {
     fn name(&self) -> &[u8] {
         Error::name(self).as_bytes()
+    }
+    fn kind(&self) -> ErrKind {
+        match self {
+            Self::SyntaxError => ErrKind::SyntaxError,
+            Self::ModuleNotFound => ErrKind::ModuleNotFound,
+            Self::Unexpected => ErrKind::Unexpected,
+            Self::Alloc(_) | Self::Js(bun_jsc::JsError::OutOfMemory) => ErrKind::OutOfMemory,
+            Self::JSError | Self::Js(_) => ErrKind::JSError,
+            Self::Core(e) => e.kind(),
+            Self::Sys(e) => e.kind(),
+            Self::Shell(e) => e.kind(),
+            Self::Jsc(e) => e.kind(),
+            Self::Bundler(e) => e.kind(),
+            Self::Spawn(e) => e.kind(),
+            Self::Install(e) => e.kind(),
+            Self::Resolver(e) => e.kind(),
+            Self::Parsers(e) => e.kind(),
+            Self::Bunfig(e) => e.kind(),
+            Self::JsParser(e) => e.kind(),
+            Self::JsLexer(e) => bun_js_parser::Error::Lexer(*e).kind(),
+            Self::Clap(e) => e.kind(),
+            Self::Http(e) => e.kind(),
+            Self::JsPrinter(e) => e.kind(),
+            Self::Sourcemap(e) => e.kind(),
+            Self::StandaloneGraph(e) => e.kind(),
+            _ => ErrKind::Other,
+        }
     }
 }
 

@@ -538,11 +538,10 @@ pub struct EntryPointFailure<'a> {
 impl core::fmt::Display for EntryPointFailure<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let entry_point = bstr::BStr::new(self.entry_point);
-        let name = self.err.name();
-        if name == "ModuleNotFound" {
+        if self.err == crate::Error::Resolver(resolver::Error::ModuleNotFound) {
             write!(f, "Could not find the entry point \"{entry_point}\"")
         } else {
-            let why = bun_core::coreutils_error_map::Described(name);
+            let why = bun_core::coreutils_error_map::Described(self.err.name());
             write!(
                 f,
                 "Could not resolve the entry point \"{entry_point}\": {why}"

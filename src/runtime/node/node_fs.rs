@@ -922,33 +922,6 @@ fn with_path_like(err: sys::Error, p: &PathOrFileDescriptor) -> sys::Error {
 
 use super::stat::PosixStat;
 
-/// Node `fs.rm` mapping helper — maps an error-set *name* string back to a
-/// `crate::Error` variant so the callers' `map_anyerror_to_errno*` tables (which
-/// match on `err.name()`) keep round-tripping.
-#[inline]
-fn err_from_static(name: &'static str) -> crate::Error {
-    match name {
-        "FileNotFound" => crate::Error::FileNotFound,
-        "AccessDenied" => crate::Error::AccessDenied,
-        "PermissionDenied" => crate::Error::PermissionDenied,
-        "SymLinkLoop" => crate::Error::SymLinkLoop,
-        "NameTooLong" => crate::Error::NameTooLong,
-        "SystemResources" => crate::Error::SystemResources,
-        "ReadOnlyFileSystem" => crate::Error::ReadOnlyFileSystem,
-        "FileSystem" => crate::Error::FileSystem,
-        "FileBusy" => crate::Error::FileBusy,
-        "NotDir" => crate::Error::NotDir,
-        "IsDir" => crate::Error::IsDir,
-        "DirNotEmpty" => crate::Error::DirNotEmpty,
-        "SystemFdQuotaExceeded" => crate::Error::SystemFdQuotaExceeded,
-        "ProcessFdQuotaExceeded" => crate::Error::ProcessFdQuotaExceeded,
-        "BadPathName" => crate::Error::BadPathName,
-        "FileTooBig" => crate::Error::FileTooBig,
-        "NoDevice" => crate::Error::NoDevice,
-        _ => crate::Error::Unexpected,
-    }
-}
-
 /// `preallocate_supported` / `preallocate_length` — these consts have
 /// no equivalent in `bun_sys` (only `preallocate_file()` exists there), so
 /// define them locally so the write-file fast path keeps its 2 MiB guard.
@@ -6961,7 +6934,7 @@ impl NodeFS {
             note_found_on_disk();
             let path = args.path.slice_z(&mut self.sync_error_buf);
             if let Err(err) = zig_delete_tree(&sys::Dir::cwd(), path, sys::FileKind::Directory) {
-                let mut errno: E = map_anyerror_to_errno(&err);
+                let mut errno: E = map_rmdir_tree_errno(err);
                 if cfg!(windows) && errno == E::ENOTDIR {
                     errno = E::ENOENT;
                 }
@@ -6997,7 +6970,7 @@ impl NodeFS {
             note_found_on_disk();
             let path = args.path.slice_z(&mut self.sync_error_buf);
             if let Err(err) = zig_delete_tree(&sys::Dir::cwd(), path, sys::FileKind::File) {
-                if matches!(err, crate::Error::FileNotFound) {
+                if err == E::ENOENT {
                     if args.force {
                         return Ok(());
                     }
@@ -7007,11 +6980,8 @@ impl NodeFS {
                     return Err(sys::Error::from_code(E::ENOENT, sys::Tag::lstat)
                         .with_path(args.path.slice()));
                 }
-                return Err(sys::Error::from_code(
-                    map_anyerror_to_errno_rm_tree(&err),
-                    sys::Tag::rm,
-                )
-                .with_path(args.path.slice()));
+                return Err(sys::Error::from_code(map_rm_tree_errno(err), sys::Tag::rm)
+                    .with_path(args.path.slice()));
             }
             return Ok(());
         }
@@ -8331,52 +8301,24 @@ impl ReaddirEntry for Box<[u8]> {
     }
 }
 
-// There are three distinct error→errno tables: rmdir-recursive,
+// There are three distinct errno tables: rmdir-recursive,
 // rm-recursive, and rm non-recursive unlink/rmdir. An earlier draft
-// collapsed them into one, which silently mapped AccessDenied→EPERM for `rm`
+// collapsed them into one, which silently mapped EACCES→EPERM for `rm`
 // (Node returns EACCES there) and widened the narrow table. Split back out
 // per call site.
-fn map_anyerror_to_errno(err: &crate::Error) -> E {
-    match err.name() {
-        "AccessDenied" => E::EPERM,
-        "PermissionDenied" => E::EPERM,
-        "FileTooBig" => E::EFBIG,
-        "SymLinkLoop" => E::ELOOP,
-        "ProcessFdQuotaExceeded" => E::ENFILE,
-        "NameTooLong" => E::ENAMETOOLONG,
-        "SystemFdQuotaExceeded" => E::EMFILE,
-        "SystemResources" => E::ENOMEM,
-        "ReadOnlyFileSystem" => E::EROFS,
-        "FileSystem" => E::EIO,
-        "FileBusy" | "DeviceBusy" => E::EBUSY,
-        "NotDir" => E::ENOTDIR,
-        "InvalidUtf8" | "InvalidWtf8" | "BadPathName" => E::EINVAL,
-        "FileNotFound" => E::ENOENT,
-        "IsDir" => E::EISDIR,
-        _ => E::EFAULT,
+fn map_rmdir_tree_errno(e: E) -> E {
+    match e {
+        E::EACCES => E::EPERM,
+        E::ENOTEMPTY => E::EFAULT,
+        e => map_rm_tree_errno(e),
     }
 }
 
-// `rm` recursive (zig_delete_tree) — same shape as the rmdir table above except
-// AccessDenied maps to EACCES, not EPERM.
-fn map_anyerror_to_errno_rm_tree(err: &crate::Error) -> E {
-    match err.name() {
-        "AccessDenied" => E::EACCES,
-        "PermissionDenied" => E::EPERM,
-        "DirNotEmpty" => E::ENOTEMPTY,
-        "FileTooBig" => E::EFBIG,
-        "SymLinkLoop" => E::ELOOP,
-        "ProcessFdQuotaExceeded" => E::ENFILE,
-        "NameTooLong" => E::ENAMETOOLONG,
-        "SystemFdQuotaExceeded" => E::EMFILE,
-        "SystemResources" => E::ENOMEM,
-        "ReadOnlyFileSystem" => E::EROFS,
-        "FileSystem" => E::EIO,
-        "FileBusy" | "DeviceBusy" => E::EBUSY,
-        "NotDir" => E::ENOTDIR,
-        "InvalidUtf8" | "InvalidWtf8" | "BadPathName" => E::EINVAL,
-        "FileNotFound" => E::ENOENT,
-        "IsDir" => E::EISDIR,
+fn map_rm_tree_errno(e: E) -> E {
+    match e {
+        E::EACCES | E::EPERM | E::ENOTEMPTY | E::EFBIG | E::ELOOP | E::ENFILE | E::EMFILE => e,
+        E::ENAMETOOLONG | E::ENOMEM | E::EROFS | E::EIO | E::EBUSY | E::ENOTDIR => e,
+        E::EINVAL | E::ENOENT | E::EISDIR => e,
         _ => E::EFAULT,
     }
 }
@@ -8408,42 +8350,12 @@ pub(crate) extern "C" fn Bun__mkdirp(
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// zig_delete_tree — recursive delete-tree. Returns `FileNotFound`
+// zig_delete_tree — recursive delete-tree. Returns `ENOENT`
 // instead of ignoring it, which is required to match the behavior of Node.js's
 // `fs.rm` { recursive: true, force: false }.
 // ──────────────────────────────────────────────────────────────────────────
 
-// Implemented on top of
-// `bun_sys` primitives (`openat` + `unlinkat`) and *errno* values, mapping the
-// errno back to the error-set name strings the callers'
-// `map_anyerror_to_errno*` tables expect. The structure: 16-slot stack,
-// treat_as_dir flip-flop, close-then-deleteDir, retry-on-DirNotEmpty.
-
-#[inline]
-fn dt_err(errno: E) -> crate::Error {
-    // Reverse of the `map_anyerror_to_errno*` tables above — round-trip through
-    // the error-set name so existing callers don't have to change.
-    err_from_static(match errno {
-        E::ENOENT => "FileNotFound",
-        E::EACCES => "AccessDenied",
-        E::EPERM => "PermissionDenied",
-        E::ELOOP => "SymLinkLoop",
-        E::ENAMETOOLONG => "NameTooLong",
-        E::ENOMEM => "SystemResources",
-        E::EROFS => "ReadOnlyFileSystem",
-        E::EIO => "FileSystem",
-        E::EBUSY => "FileBusy",
-        E::ENOTDIR => "NotDir",
-        E::EISDIR => "IsDir",
-        E::ENOTEMPTY => "DirNotEmpty",
-        E::EMFILE => "SystemFdQuotaExceeded",
-        E::ENFILE => "ProcessFdQuotaExceeded",
-        E::EINVAL => "BadPathName",
-        E::EFBIG => "FileTooBig",
-        E::ENODEV => "NoDevice",
-        _ => "Unexpected",
-    })
-}
+// The structure: 16-slot stack, treat_as_dir flip-flop, close-then-deleteDir, retry-on-ENOTEMPTY.
 
 #[inline]
 fn dt_open_dir(parent: &sys::Dir, name: &ZStr) -> Result<sys::Dir, E> {
@@ -8544,7 +8456,7 @@ pub(crate) fn zig_delete_tree(
     self_: &sys::Dir,
     sub_path: &ZStr,
     kind_hint: sys::FileKind,
-) -> crate::Result<()> {
+) -> Result<(), E> {
     let initial_iterable_dir =
         match zig_delete_tree_open_initial_subpath(self_, sub_path, kind_hint)? {
             Some(d) => d,
@@ -8574,7 +8486,7 @@ pub(crate) fn zig_delete_tree(
                 Ok(Some(e)) => e,
                 Ok(None) => break,
                 Err(err) if err.get_errno() == E::ENOENT => break,
-                Err(err) => return Err(dt_err(err.get_errno())),
+                Err(err) => return Err(err.get_errno()),
             };
             let entry_name = entry.name.as_zstr();
             let mut treat_as_dir = entry.kind() == sys::FileKind::Directory;
@@ -8620,11 +8532,11 @@ pub(crate) fn zig_delete_tree(
                                     ),
                                     Err(E::ENOTEMPTY | E::EEXIST)
                                 ) {
-                                    return Err(dt_err(E::ENOTEMPTY));
+                                    return Err(E::ENOTEMPTY);
                                 }
-                                return Err(dt_err(e));
+                                return Err(e);
                             }
-                            Err(e) => return Err(dt_err(e)),
+                            Err(e) => return Err(e),
                         }
                     } else {
                         match zig_delete_tree_min_stack_size_with_kind_hint(
@@ -8633,8 +8545,8 @@ pub(crate) fn zig_delete_tree(
                             entry.kind(),
                         ) {
                             Ok(()) => break 'handle_entry false,
-                            Err(crate::Error::FileNotFound) => break 'handle_entry true,
-                            Err(crate::Error::PermissionDenied) if is_deleted() => {
+                            Err(E::ENOENT) => break 'handle_entry true,
+                            Err(E::EPERM) if is_deleted() => {
                                 break 'handle_entry true;
                             }
                             Err(err) => return Err(err),
@@ -8663,15 +8575,14 @@ pub(crate) fn zig_delete_tree(
                                 ),
                                 Err(E::ENOTEMPTY | E::EEXIST)
                             ) {
-                                return Err(dt_err(E::ENOTEMPTY));
+                                return Err(E::ENOTEMPTY);
                             }
-                            return Err(dt_err(e));
+                            return Err(e);
                         }
                         // "EPERM because it's a directory" is OS-dependent
                         // (Linux returns EISDIR; macOS returns EPERM). We only
-                        // get errno, so forward EPERM as PermissionDenied —
-                        // caller maps it.
-                        Err(e) => return Err(dt_err(e)),
+                        // get errno, so forward EPERM.
+                        Err(e) => return Err(e),
                     }
                 }
             };
@@ -8706,17 +8617,17 @@ pub(crate) fn zig_delete_tree(
                         dt_delete_dir(sys::Dir::borrow(&ancestor.parent_dir), &ancestor.name),
                         Err(E::ENOTEMPTY | E::EEXIST)
                     ) {
-                        return Err(dt_err(E::ENOTEMPTY));
+                        return Err(E::ENOTEMPTY);
                     }
                 }
-                return Err(dt_err(e));
+                return Err(e);
             }
-            Err(e) => return Err(dt_err(e)),
+            Err(e) => return Err(e),
         }
 
         if need_to_retry {
             if top.has_missing_entry && top.had_missing_entry {
-                return Err(dt_err(E::ENOTEMPTY));
+                return Err(E::ENOTEMPTY);
             }
             // Since we closed the handle that the previous iterator used, we
             // need to re-open the dir and re-create the iterator.
@@ -8733,7 +8644,7 @@ pub(crate) fn zig_delete_tree(
                             // That's fine, we were trying to remove this directory anyway.
                             continue 'process_stack;
                         }
-                        Err(e) => return Err(dt_err(e)),
+                        Err(e) => return Err(e),
                     }
                 } else {
                     match dt_delete_file(sys::Dir::borrow(&parent_dir), name) {
@@ -8746,11 +8657,10 @@ pub(crate) fn zig_delete_tree(
                         Err(E::ENOTDIR) => {
                             #[cfg(debug_assertions)]
                             unreachable!();
-                            // "Unexpected" → caller's fallthrough arm = EFAULT.
                             #[cfg(not(debug_assertions))]
-                            return Err(err_from_static("Unexpected"));
+                            return Err(E::EFAULT);
                         }
-                        Err(e) => return Err(dt_err(e)),
+                        Err(e) => return Err(e),
                     }
                 }
             };
@@ -8773,18 +8683,15 @@ fn zig_delete_tree_open_initial_subpath(
     self_: &sys::Dir,
     sub_path: &ZStr,
     kind_hint: sys::FileKind,
-) -> crate::Result<Option<sys::Dir>> {
+) -> Result<Option<sys::Dir>, E> {
     // Treat as a file by default
     let mut treat_as_dir = kind_hint == sys::FileKind::Directory;
     loop {
         if treat_as_dir {
-            return match dt_open_dir(self_, sub_path) {
-                Ok(d) => Ok(Some(d)),
-                // NotDir/FileNotFound surface here (no fall-through to
-                // deleteFile) — deliberate, so `FileNotFound` propagates
-                // (see the zig_delete_tree banner above).
-                Err(e) => Err(dt_err(e)),
-            };
+            // ENOTDIR/ENOENT surface here (no fall-through to
+            // deleteFile) — deliberate, so `ENOENT` propagates
+            // (see the zig_delete_tree banner above).
+            return dt_open_dir(self_, sub_path).map(Some);
         } else {
             match dt_delete_file(self_, sub_path) {
                 Ok(()) => return Ok(None),
@@ -8792,7 +8699,7 @@ fn zig_delete_tree_open_initial_subpath(
                     treat_as_dir = true;
                     continue;
                 }
-                Err(e) => return Err(dt_err(e)),
+                Err(e) => return Err(e),
             }
         }
     }
@@ -8802,7 +8709,7 @@ fn zig_delete_tree_min_stack_size_with_kind_hint(
     self_: &sys::Dir,
     sub_path: &ZStr,
     kind_hint: sys::FileKind,
-) -> crate::Result<()> {
+) -> Result<(), E> {
     'start_over: loop {
         let mut dir = match zig_delete_tree_open_initial_subpath(self_, sub_path, kind_hint)? {
             Some(d) => d,
@@ -8816,14 +8723,14 @@ fn zig_delete_tree_min_stack_size_with_kind_hint(
         // Here we must avoid recursion, in order to provide O(1) memory guarantee of this function.
         // Go through each entry and if it is not a directory, delete it. If it is a directory,
         // open it, and close the original directory. Repeat. Then start the entire operation over.
-        let result: crate::Result<()> = 'scan_dir: loop {
+        let result: Result<(), E> = 'scan_dir: loop {
             let mut dir_it = DirIterator::iterate(dir.fd);
             'dir_it: loop {
                 let entry = match dir_it.next() {
                     Ok(Some(e)) => e,
                     Ok(None) => break 'dir_it,
                     Err(err) if err.get_errno() == E::ENOENT => break 'dir_it,
-                    Err(err) => break 'scan_dir Err(dt_err(err.get_errno())),
+                    Err(err) => break 'scan_dir Err(err.get_errno()),
                 };
                 let entry_name = entry.name.as_zstr();
                 let mut treat_as_dir = entry.kind() == sys::FileKind::Directory;
@@ -8844,7 +8751,7 @@ fn zig_delete_tree_min_stack_size_with_kind_hint(
                                 // That's fine, we were trying to remove this directory anyway.
                                 continue 'dir_it;
                             }
-                            Err(e) => break 'scan_dir Err(dt_err(e)),
+                            Err(e) => break 'scan_dir Err(e),
                         }
                     } else {
                         match dt_delete_file(&dir, entry_name) {
@@ -8857,11 +8764,10 @@ fn zig_delete_tree_min_stack_size_with_kind_hint(
                             Err(E::ENOTDIR) => {
                                 #[cfg(debug_assertions)]
                                 unreachable!();
-                                // "Unexpected" → caller's fallthrough arm = EFAULT.
                                 #[cfg(not(debug_assertions))]
-                                break 'scan_dir Err(err_from_static("Unexpected"));
+                                break 'scan_dir Err(E::EFAULT);
                             }
-                            Err(e) => break 'scan_dir Err(dt_err(e)),
+                            Err(e) => break 'scan_dir Err(e),
                         }
                     }
                 }
@@ -8877,14 +8783,14 @@ fn zig_delete_tree_min_stack_size_with_kind_hint(
                         continue 'start_over;
                     }
                     Err(e) => {
-                        return Err(dt_err(e));
+                        return Err(e);
                     }
                 }
             } else {
                 match dt_delete_dir(self_, sub_path) {
                     Ok(()) | Err(E::ENOENT) => return Ok(()),
                     Err(E::ENOTEMPTY) | Err(E::EEXIST) => continue 'start_over,
-                    Err(e) => return Err(dt_err(e)),
+                    Err(e) => return Err(e),
                 }
             }
         };

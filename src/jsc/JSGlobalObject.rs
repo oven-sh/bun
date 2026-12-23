@@ -835,14 +835,15 @@ impl JSGlobalObject {
 
     #[allow(clippy::needless_pass_by_value)]
     pub fn throw_error(&self, err: impl bun_core::output::ErrName, fmt: &'static str) -> JsError {
-        if err.name() == b"OutOfMemory" {
+        use bun_core::output::ErrKind;
+        if err.kind() == ErrKind::OutOfMemory {
             return self.throw_out_of_memory();
         }
 
         // If we're throwing JSError, that means either:
         // - We're throwing an exception while another exception is already active
         // - We're incorrectly returning JSError from a function that did not throw.
-        debug_assert!(err.name() != b"JSError");
+        debug_assert!(err.kind() != ErrKind::JSError);
 
         self.throw(format_args!("{}: {}", fmt, bstr::BStr::new(err.name())))
     }

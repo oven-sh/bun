@@ -172,7 +172,7 @@ pub(crate) fn trap() {
 }
 
 pub(crate) fn root_error() {
-    crash_handler::handle_root_error("Unexpected");
+    crash_handler::handle_root_error(bun_core::Error::Unexpected);
 }
 
 pub(crate) fn out_of_memory() {

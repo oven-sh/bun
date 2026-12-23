@@ -86,7 +86,9 @@ impl Batch {
         }
         // These errors do not change the exit code.
         #[cfg(windows)]
-        if let Some((err, out)) = batch.ebusy.as_mut().and_then(|it| it.next_failure()) {
+        if let Some(task) = batch.ebusy.as_mut().and_then(|it| it.next_failure()) {
+            let (err, out) = task.take_report();
+            drop(task);
             return Self::print(interp, cmd, err, out);
         }
         let exit_code = ExitCode::from(batch.failed);

@@ -1,3 +1,5 @@
+use bun_core::output::ErrKind;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     #[error("Corrupted module graph: entry point ID is greater than module list count")]
@@ -65,6 +67,15 @@ impl Error {
 impl bun_core::output::ErrName for Error {
     fn name(&self) -> &[u8] {
         (*self).name().as_bytes()
+    }
+    fn kind(&self) -> ErrKind {
+        match self {
+            Self::Sys(e) => e.kind(),
+            Self::Alloc(_) => ErrKind::OutOfMemory,
+            Self::Http(e) => e.kind(),
+            Self::Options(e) => e.kind(),
+            _ => ErrKind::Other,
+        }
     }
 }
 

@@ -151,8 +151,38 @@ pub(crate) struct FileTestRecords {
     pub(crate) tests: Vec<Box<[u8]>>,
     pub(crate) elapsed_ns: u64,
     pub(crate) started_unix_ms: Option<i64>,
-    /// The name and message of the failing test case that stands for what the file didn't get to run.
-    pub(crate) unfinished: Option<(&'static str, &'static str)>,
+    pub(crate) unfinished: Option<Unfinished>,
+}
+
+/// Why a file didn't get to run to its end. A failing test case stands for it.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+pub(crate) enum Unfinished {
+    #[error("interrupted while still running")]
+    Interrupted { ran_ms: i64 },
+    #[error("interrupted before it started")]
+    InterruptedInQueue,
+    #[error("worker process crashed before reporting results")]
+    WorkerCrashed { ran_ms: i64 },
+    #[error("aborted: sibling worker panicked")]
+    SiblingPanicked,
+    #[error("aborted: worker panicked")]
+    WorkerPanicked,
+    #[error("aborted: worker panicked during startup")]
+    WorkerPanickedDuringStartup,
+    #[error("aborted: worker panicked between files")]
+    WorkerPanickedBetweenFiles,
+    #[error("no live workers")]
+    NoLiveWorkers,
+}
+
+impl Unfinished {
+    pub(crate) fn test_name(self) -> &'static [u8] {
+        match self {
+            Self::Interrupted { .. } => b"(interrupted)",
+            Self::WorkerCrashed { .. } => b"(worker crashed)",
+            _ => b"(aborted)",
+        }
+    }
 }
 
 impl FileTestRecords {
@@ -243,12 +273,11 @@ impl<'a> Coordinator<'a> {
             .map(|(file, since_ms)| (file, now - since_ms))
             .collect();
         for &(file, ran_ms) in &running {
-            let test_case = ("(interrupted)", "interrupted while still running");
-            self.count_unfinished(file, test_case, Some(ran_ms));
+            self.count_unfinished(file, Unfinished::Interrupted { ran_ms });
         }
         for file in self.schedule.queued() {
             if let Some(records) = self.test_records.get_mut(file) {
-                records.unfinished = Some(("(aborted)", "interrupted before it started"));
+                records.unfinished = Some(Unfinished::InterruptedInQueue);
             }
         }
         if !running.is_empty() {
@@ -588,7 +617,7 @@ impl<'a> Coordinator<'a> {
                 self.break_dots();
                 self.ensure_header(file);
                 if is_after_panic && !panicked {
-                    self.abort_file(file, "aborted: sibling worker panicked");
+                    self.abort_file(file, Unfinished::SiblingPanicked);
                 } else {
                     if let Some(timings) = &mut self.timings {
                         timings.keep(self.schedule.path(file));
@@ -602,8 +631,7 @@ impl<'a> Coordinator<'a> {
                         self.print_unfinished(file, format_args!("worker crashed: {status}"));
                     }
                     let ran_ms = bun_core::time::milli_timestamp() - since_ms;
-                    let message = "worker process crashed before reporting results";
-                    self.count_unfinished(file, ("(worker crashed)", message), Some(ran_ms));
+                    self.count_unfinished(file, Unfinished::WorkerCrashed { ran_ms });
                     self.bail_out_if_due();
                 }
                 Output::flush();
@@ -665,7 +693,7 @@ impl<'a> Coordinator<'a> {
         }
         w.captured = Vec::new();
         if self.stop_reason.is_none() && !self.has_live_workers() {
-            self.abort_queued_files("no live workers");
+            self.abort_queued_files(Unfinished::NoLiveWorkers);
         }
     }
 
@@ -677,24 +705,21 @@ impl<'a> Coordinator<'a> {
         );
     }
 
-    fn count_unfinished(
-        &mut self,
-        file_idx: usize,
-        test_case: (&'static str, &'static str),
-        ran_ms: Option<i64>,
-    ) {
+    fn count_unfinished(&mut self, file_idx: usize, reason: Unfinished) {
         self.reporter.count_failed_file();
         if let Some(file) = self.test_records.get_mut(file_idx) {
-            file.unfinished = Some(test_case);
-            if let Some(ms) = ran_ms {
-                file.ran_until_now(u64::try_from(ms).unwrap_or(0) * bun_core::time::NS_PER_MS);
+            file.unfinished = Some(reason);
+            if let Unfinished::Interrupted { ran_ms } | Unfinished::WorkerCrashed { ran_ms } =
+                reason
+            {
+                file.ran_until_now(u64::try_from(ran_ms).unwrap_or(0) * bun_core::time::NS_PER_MS);
             }
         }
     }
 
-    fn abort_file(&mut self, file_idx: usize, reason: &'static str) {
+    fn abort_file(&mut self, file_idx: usize, reason: Unfinished) {
         self.print_unfinished(file_idx, format_args!("{reason}"));
-        self.count_unfinished(file_idx, ("(aborted)", reason), None);
+        self.count_unfinished(file_idx, reason);
     }
 
     /// Ends the run at once, also after `--bail`, so that what the crash printed is the last output that matters.
@@ -709,17 +734,17 @@ impl<'a> Coordinator<'a> {
                 let path = self.rel_path(file);
                 let path = bstr::BStr::new(path.as_bytes());
                 bun_core::pretty_error!("while running <b>{}<r>", path);
-                "aborted: worker panicked"
+                Unfinished::WorkerPanicked
             }
             Phase::Starting => {
                 bun_core::pretty_error!("during startup");
-                "aborted: worker panicked during startup"
+                Unfinished::WorkerPanickedDuringStartup
             }
             Phase::WaitingForRoom | Phase::Idle => {
                 bun_core::pretty_error!("while it was not running a test file");
                 // Every file may have passed already, so the crash is an error of its own.
                 (self.reporter.jest.unhandled_errors_between_tests).update(|n| n + 1);
-                "aborted: worker panicked between files"
+                Unfinished::WorkerPanickedBetweenFiles
             }
         };
         bun_core::pretty_error!(
@@ -735,7 +760,7 @@ impl<'a> Coordinator<'a> {
         }
     }
 
-    fn abort_queued_files(&mut self, reason: &'static str) {
+    fn abort_queued_files(&mut self, reason: Unfinished) {
         while let Some(idx) = self.schedule.give_up_queued() {
             self.abort_file(idx, reason);
         }

@@ -1,7 +1,7 @@
+use bun_core::output::ErrKind;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
-    #[error("ModuleNotFound")]
-    ModuleNotFound,
     #[error("BuildFailed")]
     BuildFailed,
     #[error("CompilationFailed")]
@@ -102,7 +102,6 @@ impl Error {
     #[allow(clippy::trivially_copy_pass_by_ref)]
     pub fn name(&self) -> &'static str {
         match self {
-            Self::ModuleNotFound => "ModuleNotFound",
             Self::BuildFailed => "BuildFailed",
             Self::CompilationFailed => "CompilationFailed",
             Self::Plugin => "Plugin",
@@ -141,6 +140,24 @@ impl Error {
 impl bun_core::output::ErrName for Error {
     fn name(&self) -> &[u8] {
         (*self).name().as_bytes()
+    }
+    fn kind(&self) -> ErrKind {
+        match self {
+            Self::SyntaxError => ErrKind::SyntaxError,
+            Self::Alloc(_) | Self::Js(bun_core::JsError::OutOfMemory) => ErrKind::OutOfMemory,
+            Self::Js(_) => ErrKind::JSError,
+            Self::Sys(e) => e.kind(),
+            Self::Core(e) => e.kind(),
+            Self::JsPrinter(e) => e.kind(),
+            Self::Resolver(e) => e.kind(),
+            Self::Dotenv(e) => e.kind(),
+            Self::JsParser(e) => e.kind(),
+            Self::Parsers(e) => e.kind(),
+            Self::Sourcemap(e) => e.kind(),
+            Self::Url(e) => e.kind(),
+            Self::OptionsTypes(e) => e.kind(),
+            _ => ErrKind::Other,
+        }
     }
 }
 

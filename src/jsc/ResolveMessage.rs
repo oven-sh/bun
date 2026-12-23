@@ -56,7 +56,7 @@ impl ResolveMessage {
         match &self.msg.metadata {
             bun_ast::Metadata::Resolve(resolve) => {
                 let code: &'static [u8] = 'brk: {
-                    let specifier = resolve.specifier.slice(&self.msg.data.text);
+                    let specifier = &resolve.specifier;
 
                     break 'brk match resolve.import_kind {
                         // Match Node.js error codes. CommonJS is historic
@@ -127,11 +127,8 @@ impl ResolveMessage {
             );
             return out;
         }
-        // The same logical error can arrive nested (e.g. via
-        // `CrateError::Resolver(resolver::Error::ModuleNotFound)`), so dispatch
-        // on the tag string rather than structural equality.
-        match err.name() {
-            "ModuleNotFound" => {
+        match err {
+            crate::CrateError::ModuleNotFound => {
                 if referrer == b"bun:main" {
                     let _ = write!(&mut out, "Module not found '{}'", BStr::new(specifier));
                     return out;
@@ -155,19 +152,10 @@ impl ResolveMessage {
                 }
                 return out;
             }
-            "InvalidDataURL" => {
+            crate::CrateError::Resolver(bun_resolver::Error::InvalidDataURL) => {
                 let _ = write!(
                     &mut out,
                     "Cannot resolve invalid data URL '{}' from '{}'",
-                    BStr::new(specifier),
-                    BStr::new(referrer),
-                );
-                return out;
-            }
-            "InvalidURL" => {
-                let _ = write!(
-                    &mut out,
-                    "Cannot resolve invalid URL '{}' from '{}'",
                     BStr::new(specifier),
                     BStr::new(referrer),
                 );
@@ -261,22 +249,38 @@ impl ResolveMessage {
         referrer: &[u8],
         import_kind: ImportKind,
     ) -> JSValue {
-        let text = Self::fmt(
-            specifier,
-            referrer,
-            crate::CrateError::ModuleNotFound,
-            import_kind,
-        );
-        let msg = bun_ast::Msg {
+        let err = crate::CrateError::ModuleNotFound;
+        let msg = Self::msg(specifier, referrer, err, import_kind);
+        Self::create(global, &msg, referrer)
+    }
+
+    pub(crate) fn msg(
+        specifier: &[u8],
+        referrer: &[u8],
+        err: crate::CrateError,
+        import_kind: ImportKind,
+    ) -> bun_ast::Msg {
+        let text = Self::fmt(specifier, referrer, err, import_kind);
+        bun_ast::Msg {
             metadata: bun_ast::Metadata::Resolve(bun_ast::MetadataResolve {
-                specifier: bun_ast::BabyString::r#in(&text, specifier),
+                specifier: specifier.into(),
                 import_kind,
-                err: bun_ast::Error::ModuleNotFound,
+                err: match err {
+                    // `require.resolve('node:missing')` is a plain MODULE_NOT_FOUND in
+                    // Node; every other kind reports ERR_UNKNOWN_BUILTIN_MODULE instead.
+                    crate::CrateError::ModuleNotFound
+                        if referrer != b"bun:main"
+                            && (import_kind == ImportKind::RequireResolve
+                                || !specifier.starts_with(b"node:")) =>
+                    {
+                        bun_ast::Error::ImportNotFound
+                    }
+                    _ => bun_ast::Error::ModuleNotFound,
+                },
             }),
             data: bun_ast::range_data(None, bun_ast::Range::NONE, text),
             ..Default::default()
-        };
-        Self::create(global, &msg, referrer)
+        }
     }
 
     pub fn get_position(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
@@ -297,23 +301,11 @@ impl ResolveMessage {
             | ImportKind::Dynamic => {}
             _ => return None,
         }
-        // Fallback paths tag every CrateError as `ModuleNotFound`, so gate on
-        // the formatted text rather than `resolve.err` to leave InvalidURL /
-        // InvalidDataURL / ENAMETOOLONG messages untouched.
-        let text: &[u8] = &self.msg.data.text;
-        if !(text.starts_with(b"Cannot find module '")
-            || text.starts_with(b"Cannot find package '"))
-        {
-            return None;
-        }
-        // `require.resolve('node:missing')` is a plain MODULE_NOT_FOUND in
-        // Node; every other kind reports ERR_UNKNOWN_BUILTIN_MODULE instead.
-        let specifier = resolve.specifier.slice(&self.msg.data.text);
-        if specifier.starts_with(b"node:") && resolve.import_kind != ImportKind::RequireResolve {
+        if resolve.err != bun_ast::Error::ImportNotFound {
             return None;
         }
         let referrer = Some(&*self.referrer).filter(|r| !r.is_empty() && *r != b"bun:main");
-        Some((resolve.import_kind, specifier, referrer))
+        Some((resolve.import_kind, &resolve.specifier, referrer))
     }
 
     /// Node's message for a module-not-found error, or `None` when the
@@ -382,7 +374,7 @@ impl ResolveMessage {
 
     pub fn get_specifier(&self) -> &[u8] {
         match &self.msg.metadata {
-            bun_ast::Metadata::Resolve(resolve) => resolve.specifier.slice(&self.msg.data.text),
+            bun_ast::Metadata::Resolve(resolve) => &resolve.specifier,
             // Unreachable in practice (ResolveMessage is only constructed for
             // `.resolve` metadata).
             _ => b"",

@@ -217,6 +217,12 @@ describe("ResolveMessage", () => {
     }).toThrow("Cannot resolve invalid data URL");
   });
 
+  it("has all of a specifier that is longer than 64 KiB", async () => {
+    const spec = "data:" + Buffer.alloc(70_000, "a").toString();
+    const err = await import(spec).catch(e => e);
+    expect(err.specifier === spec).toBe(true);
+  });
+
   it("doesn't crash", async () => {
     expect(async () => {
       // @ts-ignore

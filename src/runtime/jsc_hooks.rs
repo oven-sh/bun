@@ -4298,18 +4298,14 @@ fn compile_web_assembly_module_source(
     let (path, _, _) = normalize_specifier_for_loader(&vm.origin, module_key.slice());
     let contents = match ModuleSourceBytes::at(path) {
         Some(ModuleSourceBytes::InDataUrl) => {
-            let body = DataURL::parse_without_check(path)
-                .map_err(|error| error.name())
-                .and_then(|url| url.decode_data().map_err(|error| error.name()));
-            match body {
-                Ok(body) => Cow::Owned(body),
-                Err(reason) => {
-                    return Err(global.throw(format_args!(
-                        "Could not decode the data URL \"{}\": {reason}",
-                        bstr::BStr::new(path),
-                    )));
-                }
-            }
+            let throw = |error: &dyn core::fmt::Display| {
+                global.throw(format_args!(
+                    "Could not decode the data URL \"{}\": {error}",
+                    bstr::BStr::new(path),
+                ))
+            };
+            let url = DataURL::parse_without_check(path).map_err(|error| throw(&error))?;
+            Cow::Owned(url.decode_data().map_err(|error| throw(&error))?)
         }
         Some(ModuleSourceBytes::InFile) => {
             match contents_in_executable(path, Some(Loader::Wasm), configured_loaders(vm)) {

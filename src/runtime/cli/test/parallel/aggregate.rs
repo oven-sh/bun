@@ -33,17 +33,17 @@ fn replay_into(junit: &mut JunitReporter, coord: &Coordinator, files: &[FileTest
                 junit.record_test_case(&test).expect("oom");
             }
         }
-        if let Some((name, message)) = file.unfinished {
+        if let Some(reason) = file.unfinished {
             let unfinished = TestCaseReport {
                 file: rel,
                 scopes: Vec::new(),
-                name: name.as_bytes(),
+                name: reason.test_name(),
                 status: TestResult::Fail,
                 assertions: 0,
                 elapsed_ns: 0,
                 line_number: 0,
                 failure: Some(TestFailure {
-                    message: message.into(),
+                    message: reason.to_string().into_bytes(),
                     ..Default::default()
                 }),
                 earlier_failures: Vec::new(),

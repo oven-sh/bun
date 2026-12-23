@@ -307,7 +307,7 @@ impl ShellSubprocess {
 
         let mut spawn_option = |i: usize| match spawn_args.stdio[i].as_spawn_option(i as i32) {
             stdio::ResultT::Result(opt) => Ok(opt),
-            stdio::ResultT::Err(e) => Err(ShellErr::Custom(Box::<[u8]>::from(e.to_str()))),
+            stdio::ResultT::Err(e) => Err(ShellErr::Stdio(e)),
         };
 
         let spawn_options = SpawnOptions {
@@ -332,12 +332,7 @@ impl ShellSubprocess {
         let ctrl_c_child = spawn_args.foreground.then(bun_spawn::ctrl_c::Child::enter);
         crate::node::fs::note_process_start();
         let mut spawn_result = match bun_process::spawn_process(&spawn_options, argv, Some(envp)) {
-            Err(err) => {
-                let mut msg = Vec::<u8>::new();
-                use std::io::Write;
-                let _ = write!(&mut msg, "Failed to spawn process: {}", err.name());
-                return Err(ShellErr::Custom(msg.into_boxed_slice()));
-            }
+            Err(err) => return Err(ShellErr::Spawn(err)),
             Ok(Err(err)) => return Err(ShellErr::Sys(err.to_shell_system_error())),
             Ok(Ok(result)) => result,
         };

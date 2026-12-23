@@ -1,4 +1,4 @@
-use bstr::BStr;
+use bstr::{BStr, BString};
 use bun_event_loop::AnyTaskWithExtraContext::MiniTask;
 use bun_jsc::ThreadIsolated;
 use bun_paths::Path;
@@ -73,7 +73,7 @@ impl Ebusy {
     }
 
     /// Skips the tasks whose source or target another task has copied.
-    pub(crate) fn next_failure(&mut self) -> Option<(Option<Vec<u8>>, Vec<u8>)> {
+    pub(crate) fn next_failure(&mut self) -> Option<Box<ShellCpTask>> {
         let has = |set: &bun_collections::StringSet, path: &Option<Vec<u8>>| {
             path.as_ref().is_some_and(|p| set.contains(p))
         };
@@ -82,7 +82,7 @@ impl Ebusy {
             if !has(&self.absolute_targets, &task.tgt_absolute)
                 && !has(&self.absolute_srcs, &task.src_absolute)
             {
-                return Some(task.take_report());
+                return Some(task);
             }
         }
     }
@@ -126,15 +126,31 @@ impl From<bun_sys::Error> for Stop {
     }
 }
 
-fn fail<T>(msg: String) -> Result<T, Stop> {
-    Err(Stop::Fail(Box::new(ShellErr::Custom(
-        msg.into_bytes().into_boxed_slice(),
-    ))))
+#[derive(Debug, thiserror::Error)]
+pub enum CpError {
+    #[error("{0} is a directory (not copied)")]
+    IsADirectory(BString),
+    #[error("{0} is not a directory")]
+    NotADirectory(BString),
+    #[error("directory {0} does not exist")]
+    NoSuchDirectory(BString),
+    #[error("{src} and {tgt} are identical (not copied)")]
+    Identical { src: BString, tgt: BString },
+    #[error("cannot overwrite non-directory {tgt} with directory {src}")]
+    DirectoryOntoFile { src: BString, tgt: BString },
+    #[error("cannot overwrite directory {tgt} with non-directory {src}")]
+    FileOntoDirectory { src: BString, tgt: BString },
+    #[error("cannot copy a directory, '{src}', into itself, '{tgt}'")]
+    IntoItself { src: BString, tgt: BString },
+}
+
+fn fail<T>(err: CpError) -> Result<T, Stop> {
+    Err(Stop::Fail(Box::new(ShellErr::Cp(err))))
 }
 
 impl ShellCpTask {
     /// What goes to stderr, and to stdout.
-    fn take_report(&self) -> (Option<Vec<u8>>, Vec<u8>) {
+    pub(super) fn take_report(&self) -> (Option<Vec<u8>>, Vec<u8>) {
         let err = self.err.as_ref().map(|err| match err {
             ShellErr::Sys(sys) => {
                 let words = BStr::new(sys.message.byte_slice());
@@ -144,7 +160,7 @@ impl ShellCpTask {
                     Kind::Cp.message(format_args!("{words}: {}\n", sys.path))
                 }
             }
-            ShellErr::Custom(words) => Kind::Cp.message(format_args!("{}\n", BStr::new(words))),
+            other => Kind::Cp.message(format_args!("{}\n", other.message())),
         });
         (err, core::mem::take(&mut *self.verbose_output.lock()))
     }
@@ -236,11 +252,10 @@ impl ShellCpTask {
     ) -> Result<(), Stop> {
         use bun_sys::S;
 
-        let src_shown = bstr::BStr::new(&self.src);
-        let tgt_shown = || -> Vec<u8> {
-            let mut shown = Path::from(&self.tgt);
-            shown.push(appended.unwrap_or_default());
-            shown.to_vec()
+        let shown = || -> (BString, BString) {
+            let mut tgt = Path::from(&self.tgt);
+            tgt.push(appended.unwrap_or_default());
+            (self.src[..].into(), tgt.to_vec().into())
         };
 
         // If lstat fails, let the copy report the error.
@@ -259,23 +274,17 @@ impl ShellCpTask {
                 if self.opts.no_clobber || appended.is_some() || src.as_bytes() != tgt.as_bytes() {
                     return Err(Stop::Skip);
                 }
-                return fail(format!(
-                    "{src_shown} and {} are identical (not copied)",
-                    bstr::BStr::new(&tgt_shown()),
-                ));
+                let (src, tgt) = shown();
+                return fail(CpError::Identical { src, tgt });
             }
             let tgt_is_dir = S::ISDIR(tgt_stat.st_mode as _);
             if src_is_dir && !tgt_is_dir {
-                return fail(format!(
-                    "cannot overwrite non-directory {} with directory {src_shown}",
-                    bstr::BStr::new(&tgt_shown()),
-                ));
+                let (src, tgt) = shown();
+                return fail(CpError::DirectoryOntoFile { src, tgt });
             }
             if !src_is_dir && tgt_is_dir {
-                return fail(format!(
-                    "cannot overwrite directory {} with non-directory {src_shown}",
-                    bstr::BStr::new(&tgt_shown()),
-                ));
+                let (src, tgt) = shown();
+                return fail(CpError::FileOntoDirectory { src, tgt });
             }
         }
 
@@ -283,10 +292,8 @@ impl ShellCpTask {
             return Ok(());
         }
         let into_itself = || {
-            fail(format!(
-                "cannot copy a directory, '{src_shown}', into itself, '{}'",
-                bstr::BStr::new(&tgt_shown()),
-            ))
+            let (src, tgt) = shown();
+            fail(CpError::IntoItself { src, tgt })
         };
         let (s, t) = (src.as_bytes(), tgt.as_bytes());
         if bun_paths::strip_prefix(t, s).is_some_and(|below| !below.is_empty()) {
@@ -322,10 +329,7 @@ impl ShellCpTask {
 
         // Any source directory without -R is an error.
         if src_is_dir && !self.opts.recursive {
-            return fail(format!(
-                "{} is a directory (not copied)",
-                bstr::BStr::new(&self.src)
-            ));
+            return fail(CpError::IsADirectory(self.src[..].into()));
         }
 
         let (tgt_is_dir, tgt_exists) = match Self::is_dir(&tgt) {
@@ -352,15 +356,12 @@ impl ShellCpTask {
             } else if self.operands == 2 {
                 // source_dir -> new_target_dir.
             } else {
-                return fail(format!(
-                    "directory {} does not exist",
-                    bstr::BStr::new(&self.tgt)
-                ));
+                return fail(CpError::NoSuchDirectory(self.tgt[..].into()));
             }
         } else {
             // 3rd synopsis: source_files... -> target.
             if !tgt_exists || !tgt_is_dir {
-                return fail(format!("{} is not a directory", bstr::BStr::new(&self.tgt)));
+                return fail(CpError::NotADirectory(self.tgt[..].into()));
             }
             let basename = bun_paths::basename(src.as_bytes());
             tgt = shell_join_path(bun_sys::Tag::copyfile, &[tgt.as_bytes(), basename])?;

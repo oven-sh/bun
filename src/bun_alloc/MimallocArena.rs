@@ -896,12 +896,6 @@ impl<'a> ArenaString<'a> {
         }
     }
     #[inline]
-    pub fn from_str_in(s: &str, arena: &'a MimallocArena) -> Self {
-        let mut buf = Vec::with_capacity_in(s.len(), arena);
-        buf.extend_from_slice(s.as_bytes());
-        Self { buf }
-    }
-    #[inline]
     pub fn as_str(&self) -> &str {
         // SAFETY: `buf` is only ever extended via `push_str`/`write_str`, both
         // of which append UTF-8.

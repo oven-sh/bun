@@ -589,8 +589,6 @@ mod draft {
         /// From @panic()
         #[cfg_attr(mordant, allow(stringly_error))] // A panic has nothing but its message.
         Panic(&'a [u8]),
-        /// "reached unreachable code"
-        Unreachable,
 
         SegmentationFault(usize),
         IllegalInstruction(usize),
@@ -608,8 +606,8 @@ mod draft {
         /// Windows-only
         StackOverflow,
 
-        /// Either `main` returned an error, or somewhere else in the code a trace string is printed.
-        ZigError(&'static [u8]),
+        /// No crash: somewhere in the code a trace string is printed.
+        DumpStackTrace,
 
         OutOfMemory,
     }
@@ -630,10 +628,9 @@ mod draft {
                 CrashReason::Trap(_) => libc::SIGTRAP,
                 CrashReason::Abort
                 | CrashReason::Panic(_)
-                | CrashReason::Unreachable
                 | CrashReason::DatatypeMisalignment
                 | CrashReason::StackOverflow
-                | CrashReason::ZigError(_)
+                | CrashReason::DumpStackTrace
                 | CrashReason::OutOfMemory => libc::SIGABRT,
             }
         }
@@ -643,7 +640,6 @@ mod draft {
         fn fmt(&self, writer: &mut fmt::Formatter<'_>) -> fmt::Result {
             match self {
                 CrashReason::Panic(message) => write!(writer, "{}", bstr::BStr::new(message)),
-                CrashReason::Unreachable => writer.write_str("reached unreachable code"),
                 CrashReason::SegmentationFault(addr) => {
                     write!(writer, "Segmentation fault at address 0x{:X}", addr)
                 }
@@ -660,9 +656,7 @@ mod draft {
                 }
                 CrashReason::DatatypeMisalignment => writer.write_str("Unaligned memory access"),
                 CrashReason::StackOverflow => writer.write_str("Stack overflow"),
-                CrashReason::ZigError(err_name) => {
-                    write!(writer, "error.{}", bstr::BStr::new(err_name))
-                }
+                CrashReason::DumpStackTrace => writer.write_str("error.DumpStackTrace"),
                 CrashReason::OutOfMemory => writer.write_str("Bun ran out of memory"),
             }
         }
@@ -1281,6 +1275,7 @@ mod draft {
     /// We don't want to treat it as a crash under certain error codes.
     #[allow(clippy::needless_pass_by_value)]
     pub fn handle_root_error(err: impl bun_core::output::ErrName) -> ! {
+        use bun_core::output::ErrKind;
         use bun_core::{err_generic, pretty_error};
 
         #[cfg(unix)]
@@ -1289,20 +1284,18 @@ mod draft {
         }
 
         let name: &[u8] = err.name();
+        let kind = err.kind();
 
-        if name == b"OutOfMemory" {
+        if kind == ErrKind::OutOfMemory {
             super::out_of_memory();
-        } else if matches!(
-            name,
-            b"InvalidArgument" | b"Invalid Bunfig" | b"InstallFailed"
-        ) {
-            // Already printed their own diagnostics; exit quietly below.
-        } else if name == b"SyntaxError" {
+        } else if kind == ErrKind::AlreadyReported {
+            // Exit quietly below.
+        } else if kind == ErrKind::SyntaxError {
             Output::err("SyntaxError", "An error occurred while parsing code", ());
-        } else if name == b"CurrentWorkingDirectoryUnlinked" {
+        } else if kind == ErrKind::CurrentWorkingDirectoryUnlinked {
             err_generic!("The current working directory was deleted, so that command didn't work");
             bun_core::note!("cd into another directory and try again");
-        } else if name == b"SystemFdQuotaExceeded" {
+        } else if kind == ErrKind::SystemFdQuotaExceeded {
             #[cfg(unix)]
             {
                 let limit = getrlimit_nofile().map(|l| l.cur);
@@ -1345,7 +1338,7 @@ mod draft {
                     "<r><red>error<r>: Your computer ran out of file descriptors <d>(<red>SystemFdQuotaExceeded<r><d>)<r>",
                 );
             }
-        } else if name == b"ProcessFdQuotaExceeded" {
+        } else if kind == ErrKind::ProcessFdQuotaExceeded {
             #[cfg(unix)]
             {
                 let limit = getrlimit_nofile().map(|l| l.cur);
@@ -1388,7 +1381,7 @@ mod draft {
                     "<r><red>error<r>: bun ran out of file descriptors <d>(<red>ProcessFdQuotaExceeded<r><d>)<r>",
                 );
             }
-        } else if matches!(name, b"NotOpenForReading" | b"Unexpected") {
+        } else if kind == ErrKind::Unexpected {
             // The file descriptor problem may show up as other errors
             #[cfg(unix)]
             {
@@ -1433,14 +1426,14 @@ mod draft {
                     bstr::BStr::new(name),
                 );
             }
-        } else if matches!(name, b"ENOENT" | b"FileNotFound") {
+        } else if kind == ErrKind::FileNotFound {
             Output::err(
                 "ENOENT",
                 "a file or folder that Bun needed does not exist, and this part of Bun does not say which one",
                 (),
             );
             bun_core::note!("Report this at https://github.com/oven-sh/bun/issues");
-        } else if name == b"MissingPackageJSON" {
+        } else if kind == ErrKind::MissingPackageJSON {
             err_generic!("Bun could not find a package.json file to install from");
             bun_core::note!("Run \"bun init\" to initialize a project");
         } else {
@@ -1471,14 +1464,7 @@ mod draft {
             Some(addr) => addr,
             None => debug::return_address(),
         };
-        crash_handler(
-            if msg == b"reached unreachable code" {
-                CrashReason::Unreachable
-            } else {
-                CrashReason::Panic(msg)
-            },
-            TraceSeed::BeginAddr(begin_addr),
-        );
+        crash_handler(CrashReason::Panic(msg), TraceSeed::BeginAddr(begin_addr));
     }
 
     fn report_base_url() -> &'static [u8] {
@@ -2066,7 +2052,7 @@ mod draft {
                 "View Debug Trace: {}",
                 TraceString {
                     action: TraceStringAction::ViewTrace,
-                    reason: CrashReason::ZigError(b"DumpStackTrace"),
+                    reason: CrashReason::DumpStackTrace,
                     trace,
                 }
             );
@@ -2811,8 +2797,6 @@ mod draft {
                 writer.write_all(strings::trim_right(encoded, b"="))?;
             }
 
-            CrashReason::Unreachable => writer.write_byte(b'1')?,
-
             CrashReason::SegmentationFault(addr) => {
                 writer.write_byte(b'2')?;
                 write_u64_as_two_vlqs(writer, addr)?;
@@ -2833,10 +2817,7 @@ mod draft {
             CrashReason::DatatypeMisalignment => writer.write_byte(b'6')?,
             CrashReason::StackOverflow => writer.write_byte(b'7')?,
 
-            CrashReason::ZigError(err_name) => {
-                writer.write_byte(b'8')?;
-                writer.write_all(err_name)?;
-            }
+            CrashReason::DumpStackTrace => writer.write_all(b"8DumpStackTrace")?,
 
             CrashReason::OutOfMemory => writer.write_byte(b'9')?,
 
@@ -3072,7 +3053,7 @@ mod draft {
                 "View Debug Trace: {}",
                 TraceString {
                     action: TraceStringAction::ViewTrace,
-                    reason: CrashReason::ZigError(b"DumpStackTrace"),
+                    reason: CrashReason::DumpStackTrace,
                     trace,
                 }
             );

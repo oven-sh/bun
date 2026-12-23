@@ -27,8 +27,8 @@ use bun_jsc::virtual_machine::{
     ErrorOrigin, InitOptions as VirtualMachineInitOptions, VirtualMachine, VmThread, runtime_hooks,
 };
 use bun_jsc::{
-    self as jsc, JSArrayIterator, JSPropertyIterator, JSValue, JsError, ModuleLoader, Strong,
-    VmHandle, WebCore,
+    self as jsc, JSArrayIterator, JSPropertyIterator, JSType, JSValue, JsError, ModuleLoader,
+    Strong, VmHandle, WebCore,
 };
 use bun_jsc::{BuildMessage, ResolveMessage};
 
@@ -162,8 +162,8 @@ fn call_macro(
     match Invocation::post_and_wait(thread, input_specifier, function_name, args, last_argument) {
         Ok(nodes) => expr_from_nodes(&nodes, bump, log, caller),
         Err(Failure::Error(err)) => Err(err),
-        Err(Failure::Message(text)) => {
-            log.add_error(Some(source), caller.loc, text.into_bytes());
+        Err(failure) => {
+            log.add_error(Some(source), caller.loc, failure.to_string().into_bytes());
             Err(crate::Error::MacroFailed)
         }
     }
@@ -210,7 +210,7 @@ fn __bun_call_macro(
         // nothing was added to the log; record the specific cause here so
         // errors like ToJSError's "Cannot convert argument type to JS"
         // reach the user (03830.test.ts snapshot asserts on this).
-        if e.name() != "MacroFailed" {
+        if e != Error::MacroFailed {
             log.add_error_fmt(
                 Some(source),
                 caller_loc,
@@ -238,9 +238,24 @@ enum Node {
     },
 }
 
+#[derive(Debug, thiserror::Error)]
 enum Failure {
+    #[error(transparent)]
     Error(Error),
-    Message(String),
+    #[error("The value returned by this macro is nested too deeply")]
+    NestedTooDeeply,
+    #[error(
+        "A macro cannot return a {0:?}: return a simpler value, such as a string, number, array or plain object"
+    )]
+    UnsupportedType(JSType),
+    #[error(
+        "A macro cannot return a {} ({js_type:?}): return a simpler value, such as a string, number, array or plain object",
+        bstr::BStr::new(class.unwrap_or(b"unknown"))
+    )]
+    UnsupportedClass {
+        class: Option<&'static [u8]>,
+        js_type: JSType,
+    },
 }
 
 fn start_thread(mut env: DotEnvLoader, cli_args: TransformOptions) -> crate::Result<VmHandle> {
@@ -320,12 +335,6 @@ impl From<JsError> for Interruption {
 impl From<Error> for Interruption {
     fn from(err: Error) -> Self {
         Interruption::Failed(Failure::Error(err))
-    }
-}
-
-impl From<String> for Interruption {
-    fn from(message: String) -> Self {
-        Interruption::Failed(Failure::Message(message))
     }
 }
 
@@ -541,9 +550,7 @@ impl Conversion {
     ) -> Result<Option<JSValue>, Interruption> {
         let global = vm.global();
         if self.open.len() + self.next_cells.len() > Self::MAX_DEPTH {
-            return Err(
-                String::from("The value returned by this macro is nested too deeply").into(),
-            );
+            return Err(Interruption::Failed(Failure::NestedTooDeeply));
         }
         if let Some(&node) = self.visited.get(&value) {
             self.attach(node);
@@ -626,19 +633,14 @@ impl Conversion {
                 return Ok(Some(result));
             }
             Tag::ToJSON | Tag::JSON => {
-                return Err(format!(
-                    "A macro cannot return a {:?}: return a simpler value, such as a string, number, array or plain object",
-                    value.js_type(),
-                )
-                .into());
+                let failure = Failure::UnsupportedType(value.js_type());
+                return Err(Interruption::Failed(failure));
             }
             _ => {
-                return Err(format!(
-                    "A macro cannot return a {} ({:?}): return a simpler value, such as a string, number, array or plain object",
-                    bstr::BStr::new(value.get_class_info_name().unwrap_or(b"unknown")),
-                    value.js_type(),
-                )
-                .into());
+                return Err(Interruption::Failed(Failure::UnsupportedClass {
+                    class: value.get_class_info_name(),
+                    js_type: value.js_type(),
+                }));
             }
         };
         self.add(node);

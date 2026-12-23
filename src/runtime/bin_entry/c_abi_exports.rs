@@ -32,8 +32,8 @@ extern "C" fn Bun__outOfMemory() -> ! {
 #[unsafe(no_mangle)]
 extern "C" fn Bun__loopInitFailed(err: core::ffi::c_int) -> ! {
     match err {
-        libc::EMFILE => bun_crash_handler::handle_root_error("ProcessFdQuotaExceeded"),
-        libc::ENFILE => bun_crash_handler::handle_root_error("SystemFdQuotaExceeded"),
+        libc::EMFILE => bun_crash_handler::handle_root_error(bun_errno::SystemErrno::EMFILE),
+        libc::ENFILE => bun_crash_handler::handle_root_error(bun_errno::SystemErrno::ENFILE),
         #[cfg(any(target_os = "linux", target_os = "android"))]
         libc::ENOSPC => {
             bun_core::err_generic!(

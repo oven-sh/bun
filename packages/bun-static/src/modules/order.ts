@@ -12,6 +12,8 @@ import { sectionsOf } from "./sections";
 /** What two modules can share without importing each other. */
 const SHARED =
   /(?<![\w$.])(?:(?:process|console|Bun|global|self|window)[.[](?!env\.\w*NODE_ENV)|globalThis\b|(?:import|require|init)_[\w$]|typeof [A-Z]\w\w|Reflect\.\w*etadata|set(?:Timeout|Interval|Immediate)\(|queueMicrotask\(|(?:Object|Array|String|Number|Function|Promise|Symbol|Error|BigInt|Date|JSON|Math)\.[\w.]+ (?:\?\?|\|\|)?= )/;
+const CHANGES =
+  /\b(?:process\.env|global|globalThis|(?:Object|Array|String|Promise)\.prototype)(?:\.[\w$]+|\[.*\]) (?:\?\?|\|\|)?= /;
 const WRAPPER = /^var ((?:require|init)_[\w$]+) = __(?:commonJS|esm)\w*\(.*/m;
 const importsOf = (contents: Contents, path: string) =>
   contents.get(path)?.flatMap(({ file, kind }) => (kind === "import-statement" ? file : [])) ?? [];
@@ -90,8 +92,14 @@ export class Order {
     const requests = [...contents.values()].flat().filter(({ kind }) => /^(dynamic-import|require-call)$/.test(kind));
     const imported = new Set([this.entry, ...requests.flatMap(i => (i.kind === "dynamic-import" ? i.file : []))]);
     const eager = importOrder(this.entry, contents);
-    for (const root of new Set([this.entry, ...requests.map(({ file }) => file)]).difference(this.#scripts)) {
-      const order = root === this.entry ? eager : importOrder(root, contents, new Set([root, ...eager]));
+    const roots = new Set([this.entry, ...requests.map(({ file }) => file)]).difference(this.#scripts);
+    // Each root repeats the calls. If those could be many, only a file that changes something moves in a later graph.
+    const later = this.#scripts.difference(new Set(eager));
+    const isFew = (roots.size - 1) * later.size < 2000;
+    const movable = new Set(later.values().filter(path => isFew || CHANGES.test(this.#texts.get(path) ?? "")));
+    for (const root of movable.size ? roots : roots.intersection(new Set([this.entry]))) {
+      const whole = root === this.entry ? eager : importOrder(root, contents, new Set([root, ...eager]));
+      const order = whole.filter(path => !later.has(path) || movable.has(path));
       const wrapper = this.#wrapperOf(root);
       const { first, scripts: late } = this.#overtaken(order);
       if (!late.length || (!wrapper && root !== this.entry)) continue;

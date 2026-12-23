@@ -1,6 +1,7 @@
 // Which file a request for a module leads to, and when that runs. It is what Bun does, or else the build or the program says so.
 
 import { describe, expect, test } from "bun:test";
+import { Order } from "../src/modules/order";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 
@@ -264,4 +265,25 @@ test.concurrent.skipIf(!hasTier)("the program's hooks get the files of the disk"
   };
   const { expected, actual } = await buildAndRun(files, "--allow-code-from-disk");
   expect(actual).toEqual(expected);
+});
+
+test.concurrent.skipIf(!hasTier)("many later graphs do not each repeat the calls of their CommonJS files", async () => {
+  const each = (text: (n: number) => string) => Array.from({ length: 50 }, (_, n) => text(n)).join("\n");
+  const files: Files = {
+    "main.mjs": each(n => `await import("./later${n}.mjs");`),
+    "first.mjs": `console.log(globalThis.isSet);`,
+    "setter.cjs": `module.exports = globalThis.isSet = true;`,
+    "all.mjs": `import "./first.mjs"; import "./setter.cjs";` + each(n => `import "./script${n}.cjs";`),
+  };
+  for (let n = 0; n < 50; n++) {
+    files[`later${n}.mjs`] = `import "./all.mjs"; console.log(${n});`;
+    files[`script${n}.cjs`] = `module.exports = process.env.NAME${n};`;
+  }
+  const { expected, actual } = await buildAndRun(files, "--without", "linker");
+  expect(actual).toEqual(expected);
+  using directory = tempDir("bun-static-requests", files);
+  const entry = `${directory}/main.mjs`;
+  const { outputs, metafile } = await Bun.build({ entrypoints: [entry], metafile: true });
+  const { corrected } = new Order(await outputs[0].text(), metafile!, entry);
+  expect([/require_script7\(/g, /require_setter\(/g].map(call => corrected.match(call)!.length)).toEqual([1, 51]);
 });

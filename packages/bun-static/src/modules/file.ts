@@ -526,8 +526,8 @@ export const PARSERS: Record<string, (text: any) => unknown> = {
   yaml: text => Bun.YAML.parse(text),
   xml: text => Bun.XML.parse(text),
   text: String,
-  md: text => Bun.markdown.html(text),
-  markdown: text => Bun.markdown.html(text),
+  md: text => (text.trim() ? Bun.markdown.html(text) : undefined),
+  markdown: text => PARSERS.md(text),
 };
 export function literalOf(value: any): string {
   if (typeof value === "string") return JSON.stringify(value);

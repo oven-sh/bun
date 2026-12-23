@@ -168,7 +168,7 @@ impl Drop for ReturnResolveTask<'_> {
     }
 }
 
-fn return_network_task(manager: &mut PackageManager, task: Unique<NetworkTask>) {
+pub(crate) fn return_network_task(manager: &mut PackageManager, task: Unique<NetworkTask>) {
     // SAFETY: only made in this pool.
     unsafe { (manager.preallocated_network_tasks).put(task.into_raw()) };
 }
@@ -1582,6 +1582,7 @@ pub fn generate_network_task_for_tarball(
     if let Err(err) = network_task.for_tarball(this, extract_tarball, scope, authorization) {
         // No task will ever complete the dedupe entry, so a later enqueue would wait forever.
         this.mark_network_task_failed(task_id);
+        return_network_task(this, network_task);
         return Err(err);
     }
 

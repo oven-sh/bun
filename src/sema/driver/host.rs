@@ -2008,8 +2008,10 @@ impl Host for Disk {
         self.registers_content_mappers
     }
     fn loaded(&self) {
-        // With shares, the threads continue with the next program's files, so they keep the parser's caches.
-        if self.shares.lock().is_none() {
+        // With shares, the threads continue with another program's files, so they keep the parser's caches.
+        let shares = self.shares.lock().clone();
+        shares.iter().for_each(|it| it.did_load());
+        if shares.is_none_or(|it| !it.has_more_to_load()) {
             self.caches.drop_parser_caches();
         }
     }

@@ -361,8 +361,14 @@ struct SharesState {
     /// waiting.
     served: usize,
     programs: usize,
-    /// The thread that runs a program, and the number of helper threads that program has.
-    helpers: Vec<(ThreadId, usize)>,
+    running: Vec<RunningProgram>,
+}
+
+struct RunningProgram {
+    thread: ThreadId,
+    /// How many other threads it has.
+    helpers: usize,
+    is_loaded: bool,
 }
 
 impl Shares {
@@ -372,7 +378,7 @@ impl Shares {
                 free: threads,
                 served: 0,
                 programs,
-                helpers: Vec::new(),
+                running: Vec::new(),
             }),
             has_changed: bun_threading::Condvar::new(),
             spare: AtomicIsize::new(0),
@@ -429,8 +435,23 @@ impl Shares {
     fn helpers_of_this_thread(&self) -> usize {
         let thread = std::thread::current().id();
         let state = self.state.lock();
-        let found = state.helpers.iter().find(|it| it.0 == thread);
-        found.map_or(0, |it| it.1)
+        let found = state.running.iter().find(|it| it.thread == thread);
+        found.map_or(0, |it| it.helpers)
+    }
+
+    /// The program that the calling thread runs is loaded.
+    pub(crate) fn did_load(&self) {
+        let thread = std::thread::current().id();
+        let mut state = self.state.lock();
+        if let Some(own) = state.running.iter_mut().find(|it| it.thread == thread) {
+            own.is_loaded = true;
+        }
+    }
+
+    /// False once the threads have no more files to load.
+    pub(crate) fn has_more_to_load(&self) -> bool {
+        let state = self.state.lock();
+        state.served < state.programs || state.running.iter().any(|it| !it.is_loaded)
     }
 }
 
@@ -440,7 +461,11 @@ struct RunsHere<'a>(&'a Shares);
 impl<'a> RunsHere<'a> {
     fn new(shares: &'a Shares, helpers: usize) -> RunsHere<'a> {
         let thread = std::thread::current().id();
-        shares.state.lock().helpers.push((thread, helpers));
+        shares.state.lock().running.push(RunningProgram {
+            thread,
+            helpers,
+            is_loaded: false,
+        });
         RunsHere(shares)
     }
 }
@@ -448,7 +473,8 @@ impl<'a> RunsHere<'a> {
 impl Drop for RunsHere<'_> {
     fn drop(&mut self) {
         let thread = std::thread::current().id();
-        self.0.state.lock().helpers.retain(|it| it.0 != thread);
+        let mut state = self.0.state.lock();
+        state.running.retain(|it| it.thread != thread);
     }
 }
 
@@ -493,6 +519,27 @@ fn last_round_stack_sizes(memory: usize, last_rounds: usize) -> &'static [usize]
         true => &LAST_ROUND_STACK_SIZES[1..],
         false => &LAST_ROUND_STACK_SIZES,
     }
+}
+
+#[test]
+fn threads_have_more_to_load_until_each_program_is_loaded_or_has_ended() {
+    let shares = Shares::new(3, 3);
+    shares.take(0, 1);
+    let _first = RunsHere::new(&shares, 0);
+    shares.did_load();
+    let run_next = |turn: usize, loads: bool| {
+        shares.take(turn, 1);
+        let runs_here = RunsHere::new(&shares, 0);
+        assert!(shares.has_more_to_load(), "program {turn} isn't loaded");
+        if loads {
+            shares.did_load();
+        }
+        drop(runs_here);
+    };
+    std::thread::scope(|scope| scope.spawn(|| run_next(1, true)).join()).unwrap();
+    assert!(shares.has_more_to_load(), "program 2 hasn't begun");
+    std::thread::scope(|scope| scope.spawn(|| run_next(2, false)).join()).unwrap();
+    assert!(!shares.has_more_to_load());
 }
 
 #[test]
@@ -3492,6 +3539,9 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
             let (so_far, began) = (Report::default(), Instant::now());
             let checked = check_project_of(disk, request, &projects, target, so_far, began);
             *reports[index].lock() = Some(checked);
+            if shares.as_ref().is_some_and(|it| !it.has_more_to_load()) {
+                disk.caches.drop_parser_caches();
+            }
         }
     };
     // A thread that loads and checks a program needs a worker's stack. The calling thread only has the stack it was

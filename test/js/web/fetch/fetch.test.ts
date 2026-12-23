@@ -2246,6 +2246,124 @@ it("same-origin status code 302 should not strip headers", async () => {
   expect(redirected).toBe(true);
 });
 
+// https://fetch.spec.whatwg.org/#fetching: "If request's header list does not contain `Accept-Language`,
+// then user agents should append (`Accept-Language`, an appropriate header value)".
+// WPT: fetch/api/basic/accept-header.any.js.
+describe("default Accept-Language", () => {
+  // Records the header lines of every request head. Answers 200, or a 302 to what follows `/to?`.
+  async function recordHeads(heads: string[][]) {
+    const server = net.createServer(socket => {
+      let buffered = "";
+      socket.on("data", function onData(chunk) {
+        buffered += chunk;
+        const end = buffered.indexOf("\r\n\r\n");
+        if (end === -1) return;
+        // A body can arrive in a later chunk. The head is recorded and answered once.
+        socket.off("data", onData).resume();
+        const [requestLine, ...lines] = buffered.slice(0, end).split("\r\n");
+        heads.push(lines);
+        const target = requestLine.split(" ")[1];
+        socket.end(
+          target.startsWith("/to?")
+            ? `HTTP/1.1 302 Found\r\nLocation: ${target.slice(4)}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`
+            : "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+      });
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    return Object.assign(server, { origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}` });
+  }
+  const acceptLanguage = (head: string[]) => head.filter(line => /^accept-language:/i.test(line));
+
+  it("is `*` when the caller sets none", async () => {
+    const heads: string[][] = [];
+    await using server = await recordHeads(heads);
+    const request = new Request(server.origin, { headers: { "accept-language": "bzh" } });
+
+    await fetch(server.origin);
+    await Bun.fetch(server.origin, { method: "POST", body: "body" });
+    await fetch(new Request(server.origin));
+    // `headers` in the init replaces the headers of the Request.
+    await fetch(request, { headers: {} });
+
+    expect(heads.map(acceptLanguage)).toEqual(Array(4).fill(["Accept-Language: *"]));
+    expect(request.headers.get("accept-language")).toBe("bzh");
+    expect(new Request(server.origin).headers.has("accept-language")).toBe(false);
+  });
+
+  it("is the value of the caller, sent once", async () => {
+    const heads: string[][] = [];
+    await using server = await recordHeads(heads);
+
+    await fetch(server.origin, { headers: { "accept-language": "bzh" } });
+    await fetch(new Request(server.origin, { headers: { "Accept-Language": "bzh" } }));
+    await fetch(server.origin, { headers: { "ACCEPT-LANGUAGE": "" } });
+    await fetch(server.origin, {
+      headers: [
+        ["Accept-Language", "en"],
+        ["accept-LANGUAGE", "fr;q=0.5"],
+      ],
+    });
+
+    expect(heads.map(acceptLanguage)).toEqual([
+      ["Accept-Language: bzh"],
+      ["Accept-Language: bzh"],
+      ["Accept-Language: "],
+      ["Accept-Language: en, fr;q=0.5"],
+    ]);
+  });
+
+  it("is sent on each hop of a cross-origin redirect", async () => {
+    const first: string[][] = [];
+    const second: string[][] = [];
+    await using from = await recordHeads(first);
+    await using to = await recordHeads(second);
+
+    const response = await fetch(`${from.origin}/to?${to.origin}/default`);
+    expect(response.url).toBe(`${to.origin}/default`);
+    await fetch(`${from.origin}/to?${to.origin}/caller`, { headers: { "accept-language": "bzh" } });
+
+    const expected = [["Accept-Language: *"], ["Accept-Language: bzh"]];
+    expect({ first: first.map(acceptLanguage), second: second.map(acceptLanguage) }).toEqual({
+      first: expected,
+      second: expected,
+    });
+  });
+
+  it("is not sent for an s3: URL", async () => {
+    const heads: string[][] = [];
+    await using server = await recordHeads(heads);
+
+    await fetch("s3://bucket/key", {
+      s3: { endpoint: server.origin, accessKeyId: "id", secretAccessKey: "secret", region: "us-east-1" },
+    });
+    await fetch(server.origin);
+
+    expect(heads.map(acceptLanguage)).toEqual([[], ["Accept-Language: *"]]);
+  });
+
+  it("is not sent with BUN_FEATURE_FLAG_DISABLE_FETCH_ACCEPT_LANGUAGE=1, and a caller value still is", async () => {
+    const heads: string[][] = [];
+    await using server = await recordHeads(heads);
+
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `await fetch(process.argv[1]); await fetch(process.argv[1], { headers: { "accept-language": "bzh" } });`,
+        server.origin,
+      ],
+      env: { ...bunEnv, BUN_FEATURE_FLAG_DISABLE_FETCH_ACCEPT_LANGUAGE: "1" },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    expect({ stdout, stderr }).toEqual({ stdout: "", stderr: "" });
+    expect(heads.map(acceptLanguage)).toEqual([[], ["Accept-Language: bzh"]]);
+    expect(exitCode).toBe(0);
+  });
+});
+
 describe("should handle relative location in the redirect, issue#5635", () => {
   let server: Server<undefined>;
   beforeAll(async () => {

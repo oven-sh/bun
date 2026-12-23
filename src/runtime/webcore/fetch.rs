@@ -1267,7 +1267,13 @@ fn fetch_impl(
 
     // Read before the S3 branch replaces `url_proxy_buffer`, which `proxy` borrows.
     let has_proxy = proxy.is_some();
+    let mut default_accept_language =
+        !bun_core::env_var::feature_flag::BUN_FEATURE_FLAG_DISABLE_FETCH_ACCEPT_LANGUAGE
+            .get()
+            .unwrap_or(false);
     if url.is_s3() {
+        // `Bun.s3` sends none, and this is the same request.
+        default_accept_language = false;
         // get ENV config — `Transpiler::env_mut` is the safe accessor for the
         // process-singleton dotenv loader (set during init).
         let env_creds = bun_removable_features::call_removable_or!(
@@ -1457,6 +1463,7 @@ fn fetch_impl(
         disable_timeout,
         idle_timeout_seconds,
         disable_decompression,
+        default_accept_language,
         max_redirects,
         reject_unauthorized,
         redirect_type,

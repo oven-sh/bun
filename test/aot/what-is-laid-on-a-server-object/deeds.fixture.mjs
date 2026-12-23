@@ -16,7 +16,7 @@ const deeds = [
   ['deleted and the same two laid', 'no', (server, laid, other, heard) => { delete server.maxHeadersCount; Object.defineProperty(server, "maxHeadersCount", laid); }],
   ['deleted and another function of the library laid', 'no', (server, laid, other, heard) => { delete server.maxHeadersCount; Object.defineProperty(server, "maxHeadersCount", { ...laid, get: other.get }); }],
   ['deleted and a getter of the program laid', 'no', (server, laid, other, heard) => { delete server.maxHeadersCount; Object.defineProperty(server, "maxHeadersCount", { get() { heard.push("get"); return 7; }, enumerable: true, configurable: true }); }],
-  ['a plain value in its place', 'no', (server, laid, other, heard) => { Object.defineProperty(server, "maxHeadersCount", { value: 5, writable: true }); }],
+  ['a plain value in its place', 'no', (server, laid, other, heard) => { Object.defineProperty(server, "maxHeadersCount", { value: 20, writable: true }); }],
   ['an accessor of the program under a field', 'no', (server, laid, other, heard) => { let held = server.timeout; Object.defineProperty(server, "timeout", { get() { heard.push("timeout"); return held; }, set(value) { held = value; }, enumerable: true, configurable: true }); }],
 ];
 // No cache answers the first reads behind a collection.

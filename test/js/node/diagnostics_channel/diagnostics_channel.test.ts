@@ -2050,7 +2050,18 @@ describe("undici:* of fetch()", () => {
           host: null,
           contentLength: 4,
           contentType: "z",
-          headers: ["Accept", "x", "Accept-Encoding", "y", "Content-Type", "z", "User-Agent", "w"],
+          headers: [
+            "Accept",
+            "x",
+            "Accept-Encoding",
+            "y",
+            "Content-Type",
+            "z",
+            "User-Agent",
+            "w",
+            "Accept-Language",
+            "*",
+          ],
           expectContinue: false,
           servername: null,
         },
@@ -2063,7 +2074,7 @@ describe("undici:* of fetch()", () => {
         socket,
         headers:
           "POST /path?query HTTP/1.1\r\nAccept: x\r\nAccept-Encoding: y\r\nContent-Type: z\r\nUser-Agent: w\r\n" +
-          `Connection: keep-alive\r\nHost: ${host}\r\nContent-Length: 4\r\n`,
+          `Connection: keep-alive\r\nAccept-Language: *\r\nHost: ${host}\r\nContent-Length: 4\r\n`,
       },
       { event: "request:bodyChunkSent", request: true, chunk: "ping" },
       { event: "request:bodySent", request: true },

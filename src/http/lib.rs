@@ -229,6 +229,9 @@ pub struct Flags {
     pub redirect_credentials: RedirectCredentialsPolicy,
     /// While all connections are taken, this request lets the ones without the flag go first.
     pub yields_to_other_requests: bool,
+    /// `build_request` adds `Accept-Language: *` to a request that has none, as "fetching" of the
+    /// Fetch standard does. Only `fetch()` sets it.
+    pub default_accept_language: bool,
 }
 
 impl Default for Flags {
@@ -254,6 +257,7 @@ impl Default for Flags {
             h3_alt_svc_failed: false,
             redirect_credentials: RedirectCredentialsPolicy::SameOrigin,
             yields_to_other_requests: false,
+            default_accept_language: false,
         }
     }
 }
@@ -930,6 +934,7 @@ const CONTENT_LENGTH_HEADER_NAME: &[u8] = b"Content-Length";
 const CHUNKED_ENCODED_HEADER: Header = Header::new(b"Transfer-Encoding", b"chunked");
 const CONNECTION_HEADER: Header = Header::new(b"Connection", b"keep-alive");
 const ACCEPT_HEADER: Header = Header::new(b"Accept", b"*/*");
+const ACCEPT_LANGUAGE_HEADER: Header = Header::new(b"Accept-Language", b"*");
 
 const ACCEPT_ENCODING_NO_COMPRESSION: &[u8] = b"identity";
 const ACCEPT_ENCODING_COMPRESSION: &[u8] = b"gzip, deflate, br, zstd";
@@ -968,6 +973,7 @@ fn get_user_agent_header() -> Header<'static> {
 enum KnownHeader {
     Accept,
     AcceptEncoding,
+    AcceptLanguage,
     AltSvc,
     Connection,
     ContentEncoding,
@@ -986,6 +992,7 @@ bun_core::comptime_string_map! {
     static KNOWN_HEADERS: KnownHeader = {
         b"accept" => KnownHeader::Accept,
         b"accept-encoding" => KnownHeader::AcceptEncoding,
+        b"accept-language" => KnownHeader::AcceptLanguage,
         b"alt-svc" => KnownHeader::AltSvc,
         b"connection" => KnownHeader::Connection,
         b"content-encoding" => KnownHeader::ContentEncoding,
@@ -2300,9 +2307,10 @@ impl<'a> HTTPClient<'a> {
         let header_names = header_entries.items_name();
         let header_values = header_entries.items_value();
 
-        // Connection, User-Agent, Accept, Host, Accept-Encoding, Content-Length/Transfer-Encoding.
-        const MAX_DEFAULT_HEADERS: usize = 6;
-        let fits_inline = header_names.len() + MAX_DEFAULT_HEADERS <= INLINE_REQUEST_HEADERS;
+        // Connection, User-Agent, Accept, Host, Accept-Encoding, Content-Length/Transfer-Encoding,
+        // and Accept-Language when it is on.
+        let max_default_headers = 6 + usize::from(self.flags.default_accept_language);
+        let fits_inline = header_names.len() + max_default_headers <= INLINE_REQUEST_HEADERS;
         let (inline, overflow) = (&mut buffer.inline, &mut buffer.overflow);
         let mut append = |header: Header<'r>| {
             if fits_inline {
@@ -2314,6 +2322,7 @@ impl<'a> HTTPClient<'a> {
 
         let mut override_accept_encoding = false;
         let mut override_accept_header = false;
+        let mut override_accept_language = false;
         let mut override_host_header = false;
         let mut override_connection_header = false;
         let mut override_user_agent = false;
@@ -2348,6 +2357,9 @@ impl<'a> HTTPClient<'a> {
                 Some(KnownHeader::Accept) => {
                     override_accept_header = true;
                 }
+                Some(KnownHeader::AcceptLanguage) => {
+                    override_accept_language = true;
+                }
                 Some(KnownHeader::UserAgent) => {
                     override_user_agent = true;
                 }
@@ -2374,6 +2386,10 @@ impl<'a> HTTPClient<'a> {
 
         if !override_accept_header {
             append(ACCEPT_HEADER);
+        }
+
+        if self.flags.default_accept_language && !override_accept_language {
+            append(ACCEPT_LANGUAGE_HEADER);
         }
 
         if !override_host_header {
@@ -2422,6 +2438,7 @@ impl<'a> HTTPClient<'a> {
             path: self.url.get().pathname,
             headers: if fits_inline { inline } else { overflow },
         };
+        debug_assert!(request.headers.len() <= header_names.len() + max_default_headers);
         Self::trace_head(&mut self.tracing, &request, self.flags.protocol);
         (request, self)
     }
@@ -2437,10 +2454,19 @@ impl<'a> HTTPClient<'a> {
     pub(crate) fn default_request_headers<'h>(
         &self,
     ) -> impl Iterator<Item = Header<'h>> + Clone + use<'h> {
+        let accept_language = self
+            .flags
+            .default_accept_language
+            .then_some(ACCEPT_LANGUAGE_HEADER);
         let accept_encoding = (!self.flags.disable_decompression).then(accept_encoding_header);
-        [get_user_agent_header(), ACCEPT_HEADER]
-            .into_iter()
-            .chain(accept_encoding)
+        [
+            Some(get_user_agent_header()),
+            Some(ACCEPT_HEADER),
+            accept_language,
+            accept_encoding,
+        ]
+        .into_iter()
+        .flatten()
     }
 
     /// Readies the request for the redirect's target. Its connection or stream has let go of it.

@@ -145,12 +145,13 @@ await fetch("https://example.com", {
 ```
 
 ```txt
-[fetch] $ curl --http1.1 "https://example.com/" -X POST -H "content-type: application/json" -H "Connection: keep-alive" -H "User-Agent: Bun/1.3.3" -H "Accept: */*" -H "Host: example.com" -H "Accept-Encoding: gzip, deflate, br" --compressed -H "Content-Length: 13" --data-raw "{\"foo\":\"bar\"}"
+[fetch] $ curl --http1.1 "https://example.com/" -X POST -H "content-type: application/json" -H "Connection: keep-alive" -H "User-Agent: Bun/1.3.3" -H "Accept: */*" -H "Accept-Language: *" -H "Host: example.com" -H "Accept-Encoding: gzip, deflate, br" --compressed -H "Content-Length: 13" --data-raw "{\"foo\":\"bar\"}"
 [fetch] > HTTP/1.1 POST https://example.com/
 [fetch] > content-type: application/json
 [fetch] > Connection: keep-alive
 [fetch] > User-Agent: Bun/1.3.3
 [fetch] > Accept: */*
+[fetch] > Accept-Language: *
 [fetch] > Host: example.com
 [fetch] > Accept-Encoding: gzip, deflate, br
 [fetch] > Content-Length: 13
@@ -189,6 +190,7 @@ await fetch("https://example.com", {
 [fetch] > Connection: keep-alive
 [fetch] > User-Agent: Bun/1.3.3
 [fetch] > Accept: */*
+[fetch] > Accept-Language: *
 [fetch] > Host: example.com
 [fetch] > Accept-Encoding: gzip, deflate, br
 [fetch] > Content-Length: 13

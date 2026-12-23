@@ -20,10 +20,18 @@ for (const [name, [takes, run]] of Object.entries(FILE_FUNCTIONS)) {
       first?.throwIfNoEntry === false
     )
       return void fallBack(call, undefined, path, ...rest);
+    if (inlinesFiles()) {
+      try {
+        const result = run(path, first, second);
+        return soon(() => void (result === null ? callback(null) : callback(null, result)));
+      } catch (error) {
+        return soon(() => void callback(error));
+      }
+    }
     const done = result => answerLater(() => void (result === null ? callback(null) : callback(null, result)));
     const fail = error => answerLater(() => void callback(error));
     try {
-      inlinesFiles() ? done(run(path, first, second)) : start(done, fail, path, first, second);
+      start(done, fail, path, first, second);
     } catch (error) {
       fail(error);
     }

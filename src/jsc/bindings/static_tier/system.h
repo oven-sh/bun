@@ -91,7 +91,7 @@ static P sys_cached_text(i64 fd, u64 size) {
 // Behind the fields of a Stats are the halves of those that a double may round.
 static f64 status[24];
 static f64 sys_status_field(u64 n) { return status[n % std::size(status)]; }
-static i64 keep_status(const struct statx& s) {
+INLINE i64 keep_status(const struct statx& s) {
   auto time = [](statx_timestamp t) { return t.tv_sec * 1e3 + t.tv_nsec / 1e6; };
   f64 fields[] = { makedev(s.stx_dev_major, s.stx_dev_minor), s.stx_mode, s.stx_nlink, s.stx_uid, s.stx_gid, makedev(s.stx_rdev_major, s.stx_rdev_minor), s.stx_blksize,
     s.stx_ino, s.stx_size, s.stx_blocks, time(s.stx_atime), time(s.stx_mtime), time(s.stx_ctime), time(s.stx_btime),

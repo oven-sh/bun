@@ -271,8 +271,8 @@ bool mayBeFiltered()
     if (isTrusted)
         return false;
     static bool hasFilter = !strstr(textOfKernel("/proc/self/status").begin(), "\nSeccomp:\t0");
-    // Native code may add one at any time.
-    return hasFilter || (hasFilter = prctl(PR_GET_SECCOMP));
+    // Native code may add one at any time, but takes the engine.
+    return hasFilter || (g_jscConfig.initializeHasBeenCalled && (hasFilter = prctl(PR_GET_SECCOMP)));
 }
 
 struct Mounts {

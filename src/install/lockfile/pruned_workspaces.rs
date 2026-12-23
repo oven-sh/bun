@@ -5,7 +5,10 @@ use bun_semver::string::Builder as StringBuilderNs;
 use crate::dependency::{self, Dependency, Tag as DependencyVersionTag, VersionExt as _};
 use crate::lockfile::DependencySlice;
 use crate::lockfile::package::PackageColumns as _;
+use crate::lockfile_real::declared_workspaces::manifest;
+use crate::lockfile_real::package::workspace_map::WorkspaceMap;
 use crate::lockfile_real::{CatalogMap, Lockfile, bun_lock, join_top_level_dir};
+use crate::package_manager::WorkspacePackageJSONCache;
 use crate::{PackageID, PackageManager, PackageNameHash, ResolutionTag, Subcommand};
 
 /// Returns true if a workspace that's in bun.lock but missing on disk should be kept. A regular
@@ -13,6 +16,12 @@ use crate::{PackageID, PackageManager, PackageNameHash, ResolutionTag, Subcomman
 /// layer with only the root package.json and bun.lock can download every workspace's dependencies.
 pub(crate) fn keeps_missing_workspaces(manager: &PackageManager) -> bool {
     manager.options.enable.frozen_lockfile() || manager.subcommand == Subcommand::Pm
+}
+
+/// Returns true if the root's `"workspaces"` would make `folder` a workspace if it were on disk.
+pub(crate) fn root_lists(manifests: &mut WorkspacePackageJSONCache, folder: &[u8]) -> bool {
+    (manifest(manifests, b".").zip(join_top_level_dir(&[folder])))
+        .is_some_and(|(root, dir)| WorkspaceMap::manifest_lists(&root.root, &root.source, &dir))
 }
 
 pub(crate) fn workspace_is_missing_on_disk(

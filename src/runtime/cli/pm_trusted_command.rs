@@ -164,11 +164,16 @@ impl Blocked {
         let mut blocked: Vec<Blocked> = Vec::new();
         let mut top_level_dir = Path::from_top_level_dir();
 
+        let shared = bun_install::shared_trees::SharedTrees::find(lockfile);
         let mut tree_iterator =
             tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
         while let Some(node_modules) = tree_iterator.next() {
             let mut path = top_level_dir.push_scoped(node_modules.relative_path);
-            if !bun_sys::exists_z(&path) {
+            if lockfile.is_tree_in_link_package(node_modules.tree_id)
+                || !bun_sys::exists_z(&path)
+                || bun_install::linked_trees::escaping_link(lockfile, node_modules.tree_id, &path)
+                    .is_some()
+            {
                 continue;
             }
 
@@ -177,7 +182,9 @@ impl Blocked {
                 else {
                     continue;
                 };
-                if lockfile.is_folder_inside_declarer(dep_id) {
+                if lockfile.is_folder_inside_declarer(dep_id)
+                    || shared.drops(node_modules.tree_id, dep_id)
+                {
                     continue;
                 }
                 let alias = &lockfile.buffers.dependencies.as_slice()[dep_id].name;

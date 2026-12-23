@@ -607,8 +607,7 @@ impl UpdateInteractiveCommand {
         let needs_extended = min_age_ms.is_some();
         let excludes = manager.options.minimum_release_age_excludes;
         let update_to_latest = manager.options.do_.update_to_latest();
-        let default_url_hash = *bun_install::npm::Registry::DEFAULT_URL_HASH;
-        let global_uses_default_registry = manager.options.scope.url_hash == default_url_hash;
+        let global_uses_default_registry = manager.options.scope.is_default_registry();
 
         let mut outdated_packages: Vec<OutdatedPackage> = Vec::new();
 
@@ -631,7 +630,10 @@ impl UpdateInteractiveCommand {
 
             let scope = manager.options.scope_for_package_name(package_name).clone();
             let uses_default_registry = global_uses_default_registry
-                && manager.options.scope_for_package_name(name_slice).url_hash == default_url_hash;
+                && manager
+                    .options
+                    .scope_for_package_name(name_slice)
+                    .is_default_registry();
             let Some((manifest, _)) = manager.manifests.by_name_allow_expired(
                 cache_ctx,
                 &scope,

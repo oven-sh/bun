@@ -268,7 +268,7 @@ console.log(JSON.stringify(Bun.$.braces("echo {a,b}")));`,
     test.concurrent("shell word with 16 flat groups (2^16)", async () => {
       const result = await expandInChild(`
         const word = Buffer.alloc(16 * "{a,b}".length, "{a,b}").toString();
-        const words = (await Bun.$\`echo \${{ raw: word }}\`.text()).trimEnd().split(" ");
+        const words = (await Bun.$\`echo \${Bun.$.raw(word)}\`.text()).trimEnd().split(" ");
         console.log(JSON.stringify([words.length, words[0], words.at(-1)]));
       `);
       expect(result).toEqual({
@@ -330,7 +330,7 @@ describe("comma-less brace group is literal (bash 5.2)", () => {
       $.nothrow();
       const cases = ${JSON.stringify([...cases, ["}{,", ["}{,"]]])};
       for (const [input] of cases) {
-        const { stdout } = await $\`echo \${{ raw: input }}\`.quiet();
+        const { stdout } = await $\`echo \${$.raw(input)}\`.quiet();
         console.log(JSON.stringify([input, stdout.toString().slice(0, -1)]));
       }
     `;

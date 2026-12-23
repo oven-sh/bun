@@ -231,12 +231,8 @@ pub mod registry {
 
     // Single source of truth lives in `bun_install_types` (lower-tier crate so
     // `ini`/`options_types` can read it without depending on the full package
-    // manager). Re-exported here as the same surface (`&str` const + `LazyLock`)
-    // so existing `Npm::Registry::DEFAULT_URL` / `*DEFAULT_URL_HASH` callers are
-    // untouched.
+    // manager).
     pub const DEFAULT_URL: &str = bun_install_types::NodeLinker::npm::Registry::DEFAULT_URL;
-    pub static DEFAULT_URL_HASH: std::sync::LazyLock<u64> =
-        std::sync::LazyLock::new(bun_install_types::NodeLinker::npm::Registry::default_url_hash);
 
     // `MutableString: ObjectPoolType` (init = init2048) is provided in
     // bun_string; the `object_pool!` macro generates the per-monomorphization
@@ -251,7 +247,7 @@ pub mod registry {
         // Sent verbatim as `Basic <auth>`: whatever `_auth` holds, usually base64(user:password).
         pub(crate) auth: Box<[u8]>,
         pub url: OwnedURL,
-        pub url_hash: u64,
+        manifest_cache_key: ManifestCacheKey,
         pub(crate) folder_cache_key: FolderCacheKey,
         pub(crate) token: Box<[u8]>,
 
@@ -266,10 +262,10 @@ pub mod registry {
     }
 
     /// What a cached manifest records about the registry's URL.
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Default)]
     pub struct ManifestCacheKey {
-        pub(crate) url_hash: u64,
-        pub(crate) url_len: u64,
+        pub(crate) url: &'static [u8],
+        pub(crate) is_default_registry: bool,
     }
 
     /// What the name of a cache folder records about the registry's URL.
@@ -403,11 +399,16 @@ pub mod registry {
                 .map(|(scheme, value)| [scheme, value].concat())
         }
 
-        /// Stores the WHATWG serialization (the base `bun_url::join` resolves against) so same-origin checks, concatenated tarball URLs and `url_hash` agree with the requests; credentials must already be split off.
+        /// Stores the WHATWG serialization (the base `bun_url::join` resolves against) so same-origin checks, concatenated tarball URLs and cache keys agree with the requests; credentials must already be split off.
         pub fn set_url(&mut self, href: Box<[u8]>) {
             self.url = URL::from_string(&bun_core::StringView::borrow_utf8(&href))
                 .unwrap_or_else(|_| OwnedURL::from_href(href));
-            self.url_hash = Self::hash(strings::without_trailing_slash(self.url.href()));
+            self.manifest_cache_key = ManifestCacheKey {
+                url: bun_core::handle_oom(
+                    FileSystem::get().dirname_store().append(self.base_url()),
+                ),
+                is_default_registry: self.is_default_registry(),
+            };
             let url = self.url.url();
             self.folder_cache_key = FolderCacheKey {
                 hostname: bun_core::handle_oom(
@@ -418,11 +419,17 @@ pub mod registry {
             };
         }
 
+        /// The normalized URL without a trailing slash, which is what identifies a registry.
+        pub fn base_url(&self) -> &[u8] {
+            strings::without_trailing_slash(self.url.href())
+        }
+
+        pub fn is_default_registry(&self) -> bool {
+            self.base_url() == strings::without_trailing_slash(DEFAULT_URL.as_bytes())
+        }
+
         pub fn manifest_cache_key(&self) -> ManifestCacheKey {
-            ManifestCacheKey {
-                url_hash: self.url_hash,
-                url_len: strings::without_trailing_slash(self.url.href()).len() as u64,
-            }
+            self.manifest_cache_key
         }
 
         pub(crate) fn has_credentials(&self) -> bool {
@@ -1111,8 +1118,9 @@ pub mod package_manifest {
         // - v0.0.6: changed semver major/minor/patch to each use u64 instead of u32
         // - v0.0.7: added version publish times and extended manifest flag for minimum release age
         // - v0.0.8: fixed bundled dependencies kept for one group only; added `deprecated`
+        // - v0.0.9: the registry url is stored as text
         const HEADER_BYTES: &'static str =
-            concat!("#!/usr/bin/env bun\n", "bun-npm-manifest-cache-v0.0.8\n");
+            concat!("#!/usr/bin/env bun\n", "bun-npm-manifest-cache-v0.0.9\n");
 
         // Field order is hardcoded (descending alignment). Re-verify if the
         // layout changes.
@@ -1179,10 +1187,7 @@ pub mod package_manifest {
             writer.write_all(Self::HEADER_BYTES.as_bytes())?;
             pos += Self::HEADER_BYTES.len() as u64;
 
-            writer.write_int_le::<u64>(registry.url_hash)?;
-            writer.write_int_le::<u64>(registry.url_len)?;
-
-            pos += 128 / 8;
+            Self::write_array(writer, registry.url, &mut pos)?;
 
             // Verify field order matches SIZES_FIELDS (descending alignment)
             // if the layout changes.
@@ -1403,10 +1408,11 @@ pub mod package_manifest {
             THREAD_POOL.schedule(batch);
         }
 
-        fn manifest_file_name(file_id: u64, url_hash: u64) -> Path {
+        fn manifest_file_name(file_id: u64, registry: registry::ManifestCacheKey) -> Path {
             let mut name = Path::new();
             write!(name, "{}", bun_fmt::hex_int_lower::<16>(file_id));
-            if url_hash != *registry::DEFAULT_URL_HASH {
+            if !registry.is_default_registry {
+                let url_hash = registry::Scope::hash(registry.url);
                 write!(name, "-{}", bun_fmt::hex_int_lower::<16>(url_hash));
             }
             name.extend_from_slice(b".npm");
@@ -1421,7 +1427,7 @@ pub mod package_manifest {
             let file_id = Wyhash11::hash(0, this.name());
             let mut tmp_path_buf = [0u8; 64];
             let tmp_path = FileSystem::tmpname(b"npm", &mut tmp_path_buf, bun_core::fast_random())?;
-            let out_path = Self::manifest_file_name(file_id, registry.url_hash);
+            let out_path = Self::manifest_file_name(file_id, registry);
             Self::write_file(this, registry, tmp_path, temp_dir, &out_path)
         }
 
@@ -1431,7 +1437,7 @@ pub mod package_manifest {
             name: &[u8],
             file_id: u64,
         ) -> Option<PackageManifest> {
-            let file_name = Self::manifest_file_name(file_id, scope.url_hash);
+            let file_name = Self::manifest_file_name(file_id, scope.manifest_cache_key());
             let cache_file = bun_sys::openat(cache_dir, &file_name, bun_sys::O::RDONLY, 0);
             let cache_file = File::from_fd(cache_file.ok()?);
 
@@ -1478,14 +1484,7 @@ pub mod package_manifest {
             let mut pkg_stream = bun_io::FixedBufferStream::new(bytes);
             pkg_stream.pos = Self::HEADER_BYTES.len();
 
-            let key = scope.manifest_cache_key();
-            let registry_hash = pkg_stream.read_int_le::<u64>()?;
-            if key.url_hash != registry_hash {
-                return Ok(None);
-            }
-
-            let registry_length = pkg_stream.read_int_le::<u64>()?;
-            if key.url_len != registry_length {
+            if Self::read_array::<u8>(&mut pkg_stream)? != scope.base_url() {
                 return Ok(None);
             }
 
@@ -2348,8 +2347,7 @@ impl PackageManifest {
                 // If this manifest is coming from the default registry, make sure it's the expected one. If it's not
                 // from the default registry we don't check because the registry might have a different name in the manifest.
                 // https://github.com/oven-sh/bun/issues/4925
-                if registry.url_hash == *registry::DEFAULT_URL_HASH
-                    && !strings::eql_long(expected_name, received_name)
+                if registry.is_default_registry && !strings::eql_long(expected_name, received_name)
                 {
                     bun_core::warn!(
                         "Package name mismatch. Expected <b>\"{}\"<r> but received <red>\"{}\"<r>",

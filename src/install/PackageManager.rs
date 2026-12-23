@@ -229,9 +229,7 @@ use directories::attempt_to_create_package_json_and_open;
 pub(crate) use directories::folder_in;
 pub use directories::{
     attempt_to_create_package_json, cached_git_folder_name, cached_git_folder_name_print,
-    cached_git_folder_name_print_auto, cached_github_folder_name, cached_github_folder_name_print,
-    cached_github_folder_name_print_auto, cached_npm_package_folder_name,
-    cached_npm_package_folder_print_basename, cached_tarball_folder_name,
+    cached_github_folder_name, cached_npm_package_folder_name, cached_tarball_folder_name,
     cached_tarball_folder_name_print, compute_cache_dir_and_subpath, fetch_cache_directory_path,
     get_cache_directory, get_temporary_directory, global_link_dir, global_link_dir_path,
     is_folder_in_cache, node_can_import_from, save_lockfile, setup_global_dir,
@@ -580,6 +578,10 @@ pub struct PackageManager {
     has_configured_env_for_scripts: bool,
 
     pub(crate) root_lifecycle_scripts: Option<Package::scripts::List>,
+
+    /// Read from disk on first use, unless the command has already parsed the root package.json.
+    pub(crate) declared_workspaces:
+        Option<crate::lockfile_real::declared_workspaces::DeclaredWorkspaces>,
 
     pub(crate) node_gyp_tempdir_name: Box<[u8]>,
 
@@ -1069,11 +1071,13 @@ impl PackageManager {
 
     /// The proxy settings in the environment.
     pub(crate) fn proxy_settings(&self) -> Option<http::ProxySettings<'static>> {
-        http::ProxySettings::from_env(self.env())
+        http::ProxySettings::from_env(&self.env().registry_transport())
     }
 
     pub fn tls_reject_unauthorized(&self) -> bool {
-        self.env().get_tls_reject_unauthorized()
+        self.env()
+            .registry_transport()
+            .get_tls_reject_unauthorized()
     }
 
     /// Auto-install blocks the JS thread while it waits for a response, so it gives up after 30
@@ -1513,6 +1517,7 @@ fn allocate_package_manager(
         wr!(total_scripts, 0);
         wr!(has_configured_env_for_scripts, false);
         wr!(root_lifecycle_scripts, None);
+        wr!(declared_workspaces, None);
         wr!(node_gyp_tempdir_name, Box::default());
         wr!(preinstall_state, Default::default());
         wr!(postinstall_optimizer, Default::default());
@@ -2365,6 +2370,15 @@ pub fn init(
             _ => dot_env::DotEnvFileSuffix::Production,
         };
         env.load(&env_probe_keys, &[], suffix, false)?;
+        // Lifecycle scripts inherit this map, and some run a package manager (`bun x node-gyp`).
+        env.remove_default_file_transport(&|name| {
+            if !cli.log_level.is_silent() {
+                bun_core::note!(
+                    "ignoring {} from a .env file. Set it in the environment or pass --env-file",
+                    bstr::BStr::new(name)
+                );
+            }
+        });
     }
     // `bunx` sets these for this command alone. They are removed because lifecycle scripts and the
     // security scanner get a copy of this map.

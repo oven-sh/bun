@@ -1,5 +1,6 @@
 use crate::Error;
 use crate::bun_fs::FileSystem;
+use crate::content_key::{ContentKey, KeyHasher};
 use crate::lockfile_real::package::PackageColumns;
 use crate::npm::registry::{FolderCacheKey, Scope};
 use crate::repository::Repository;
@@ -428,7 +429,7 @@ impl CacheEntryKind {
 /// Append-only cursor over a caller-owned `&mut [u8]`. All writers are
 /// infallible: the destination is always a `PathBuffer` (`MAX_PATH_BYTES`,
 /// asserted ≥ 1024 elsewhere) and the longest possible payload here —
-/// `name@u64.u64.u64-16hex+16HEX@@@<ver>_patch_hash=16hex\0` plus an
+/// `name@u64.u64.u64-16hex+16HEX@@@<ver>_32hex_patch_hash=16hex\0` plus an
 /// `@@host__16hex` scope suffix — is bounded well under that. Debug builds
 /// keep the bounds check; release elides it so no panic-format code is
 /// reachable from this module.
@@ -499,11 +500,19 @@ impl<'a> ByteCursor<'a> {
         }
     }
 
+    /// `@@@{d}_{32 hex}`. The key comes last, which keeps these names apart from an older Bun's.
+    #[inline(always)]
+    fn put_content_key(&mut self, key: ContentKey) {
+        self.put_cache_version(Some(CacheVersion::CURRENT));
+        self.put_byte(b'_');
+        self.put_hex_bytes(&key.0);
+    }
+
     /// `_patch_hash={x}` when set.
     #[inline(always)]
     fn put_patch_hash(&mut self, hash: Option<u64>) {
         if let Some(h) = hash {
-            self.put(b"_patch_hash=");
+            self.put(PATCH_HASH_PREFIX);
             self.put_u64_hex_var(h);
         }
     }
@@ -523,7 +532,11 @@ pub fn cached_git_folder_name_print<'a>(
 ) -> &'a ZStr {
     let mut w = ByteCursor::new(buf);
     w.put(b"@G@");
-    w.put(resolved);
+    // Nothing else is ever checked out, so anything else gets a name that no entry has.
+    if crate::repository::is_object_id(resolved) {
+        w.put(resolved);
+    }
+    w.put_cache_version(Some(CacheVersion::CURRENT));
     w.put_patch_hash(patch_hash);
     w.finish_z()
 }
@@ -537,38 +550,16 @@ pub fn cached_git_folder_name<'a>(
     cached_git_folder_name_print(buf, this.lockfile.str(&repository.resolved), patch_hash)
 }
 
-pub fn cached_git_folder_name_print_auto<'a>(
-    this: &PackageManager,
-    buf: &'a mut [u8],
-    repository: &Repository,
-    patch_hash: Option<u64>,
-) -> &'a ZStr {
-    if !repository.resolved.is_empty() {
-        return cached_git_folder_name(this, buf, repository, patch_hash);
-    }
-
-    if !repository.repo.is_empty() && !repository.committish.is_empty() {
-        let string_buf = this.lockfile.buffers.string_bytes.as_slice();
-        let mut w = ByteCursor::new(buf);
-        w.put(b"@G@");
-        w.put(repository.committish.slice(string_buf));
-        w.put_cache_version(Some(CacheVersion::CURRENT));
-        w.put_patch_hash(patch_hash);
-        return w.finish_z();
-    }
-
-    ZStr::EMPTY
-}
-
-pub fn cached_github_folder_name_print<'a>(
+pub(crate) fn cached_github_folder_name_print<'a>(
     buf: &'a mut [u8],
     resolved: &[u8],
+    key: ContentKey,
     patch_hash: Option<u64>,
 ) -> &'a ZStr {
     let mut w = ByteCursor::new(buf);
     w.put(b"@GH@");
     w.put(resolved);
-    w.put_cache_version(Some(CacheVersion::CURRENT));
+    w.put_content_key(key);
     w.put_patch_hash(patch_hash);
     w.finish_z()
 }
@@ -577,45 +568,69 @@ pub fn cached_github_folder_name<'a>(
     this: &PackageManager,
     buf: &'a mut [u8],
     repository: &Repository,
+    integrity: &Integrity,
     patch_hash: Option<u64>,
 ) -> &'a ZStr {
-    cached_github_folder_name_print(buf, this.lockfile.str(&repository.resolved), patch_hash)
-}
-
-pub fn cached_github_folder_name_print_auto<'a>(
-    this: &PackageManager,
-    buf: &'a mut [u8],
-    repository: &Repository,
-    patch_hash: Option<u64>,
-) -> &'a ZStr {
-    if !repository.resolved.is_empty() {
-        return cached_github_folder_name(this, buf, repository, patch_hash);
-    }
-
-    if !repository.owner.is_empty()
-        && !repository.repo.is_empty()
-        && !repository.committish.is_empty()
-    {
-        return cached_github_folder_name_print_guess(
-            buf,
-            this.lockfile.buffers.string_bytes.as_slice(),
-            repository,
-            patch_hash,
-        );
-    }
-
-    ZStr::EMPTY
+    let resolved = this.lockfile.str(&repository.resolved);
+    let key = verified_key_to_use(this, integrity, ResolutionTag::Github, buf, &|buf, key| {
+        cached_github_folder_name_print(buf, resolved, key, None)
+    })
+    .unwrap_or_else(|| ContentKey::unverified(&this.alloc_github_url(repository), integrity));
+    cached_github_folder_name_print(buf, resolved, key, patch_hash)
 }
 
 pub fn cached_npm_package_folder_name<'a>(
     this: &PackageManager,
     buf: &'a mut [u8],
     name: &[u8],
-    version: Semver::Version,
+    resolution: &Resolution,
+    integrity: &Integrity,
     patch_hash: Option<u64>,
 ) -> &'a ZStr {
     let registry = folder_cache_key(this, this.scope_for_package_name(name));
-    cached_npm_package_folder_name_print(buf, name, version, registry, patch_hash)
+    let version = resolution.npm().version;
+    let key = verified_key_to_use(this, integrity, resolution.tag, buf, &|buf, key| {
+        cached_npm_package_folder_name_print(buf, name, version, registry, key, None)
+    })
+    .unwrap_or_else(|| unverified_npm_key(this, name, resolution, integrity));
+    cached_npm_package_folder_name_print(buf, name, version, registry, key, patch_hash)
+}
+
+/// `--no-verify` can't create a verified entry, but it uses one that is already in the cache.
+fn verified_key_to_use(
+    this: &PackageManager,
+    integrity: &Integrity,
+    tag: ResolutionTag,
+    buf: &mut [u8],
+    print: &dyn Fn(&mut [u8], ContentKey) -> &ZStr,
+) -> Option<ContentKey> {
+    ContentKey::verified(integrity).filter(|&key| {
+        !this.skips_verify(tag)
+            || cache_directory_if_open().is_some_and(|cache| {
+                is_package_in_cache_at(cache.handle.fd(), print(buf, key), tag)
+            })
+    })
+}
+
+/// Uses the URL that `NetworkTask::for_tarball` downloads.
+fn unverified_npm_key(
+    this: &PackageManager,
+    name: &[u8],
+    resolution: &Resolution,
+    integrity: &Integrity,
+) -> ContentKey {
+    let npm = resolution.npm();
+    if !npm.url.is_empty() {
+        return ContentKey::unverified(this.lockfile.str(&npm.url), integrity);
+    }
+    let Ok(url) = crate::extract_tarball::build_url_with_printer(
+        this.scope_for_package_name(name).url.href(),
+        name,
+        npm.version,
+        &this.lockfile.buffers.string_bytes,
+        |url| Ok::<_, core::convert::Infallible>(url.to_string()),
+    );
+    ContentKey::unverified(url.as_bytes(), integrity)
 }
 
 /// `None` for the default registry.
@@ -624,86 +639,29 @@ pub(crate) fn folder_cache_key(this: &PackageManager, scope: &Scope) -> Option<F
         .then_some(scope.folder_cache_key)
 }
 
+/// The start of `name` that its cache folder is named after. It leaves room for the version, the
+/// registry, the key and a patch hash in a file name of 255 bytes.
+pub(crate) fn name_in_cache(name: &[u8]) -> &[u8] {
+    const MAX_UNSCOPED_LEN: usize = 90;
+    let scope_len = strings::last_index_of_char(name, b'/').map_or(0, |slash| slash + 1);
+    let mut len = name.len().min(scope_len + MAX_UNSCOPED_LEN);
+    while len > scope_len && len < name.len() && !strings::is_on_char_boundary(name, len) {
+        len -= 1;
+    }
+    &name[..len]
+}
+
 // TODO: normalize to alphanumeric
 pub(crate) fn cached_npm_package_folder_name_print<'a>(
     buf: &'a mut [u8],
     name: &[u8],
     version: Semver::Version,
     registry: Option<FolderCacheKey>,
-    patch_hash: Option<u64>,
-) -> &'a ZStr {
-    let Some(registry) = registry else {
-        let include_version_number = true;
-        return cached_npm_package_folder_print_basename(
-            buf,
-            name,
-            version,
-            patch_hash,
-            include_version_number,
-        );
-    };
-
-    let include_version_number = false;
-    let spanned_len =
-        cached_npm_package_folder_print_basename(buf, name, version, None, include_version_number)
-            .as_bytes()
-            .len();
-    // reshaped for borrowck — resume the cursor at the basename's
-    // tail instead of holding the returned `&ZStr` across the re-borrow.
-    let mut w = ByteCursor {
-        buf,
-        at: spanned_len,
-    };
-    let available = w.buf.len() - spanned_len;
-    let visible_len = if registry.hostname.len() > 32 || available < 64 {
-        registry.hostname.len().min(12)
-    } else {
-        registry.hostname.len()
-    };
-    w.put(b"@@");
-    w.put(&registry.hostname[..visible_len]);
-    if visible_len < registry.hostname.len() || !registry.is_host_only {
-        w.put(b"__");
-        w.put_u64_hex16::<true>(registry.href_hash);
-    }
-    w.put_cache_version(Some(CacheVersion::CURRENT));
-    w.put_patch_hash(patch_hash);
-    w.finish_z()
-}
-
-fn cached_github_folder_name_print_guess<'a>(
-    buf: &'a mut [u8],
-    string_buf: &[u8],
-    repository: &Repository,
+    key: ContentKey,
     patch_hash: Option<u64>,
 ) -> &'a ZStr {
     let mut w = ByteCursor::new(buf);
-    w.put(b"@GH@");
-    w.put(repository.owner.slice(string_buf));
-    w.put_byte(b'-');
-    w.put(repository.repo.slice(string_buf));
-    w.put_byte(b'-');
-    w.put(repository.committish.slice(string_buf));
-    w.put_cache_version(Some(CacheVersion::CURRENT));
-    w.put_patch_hash(patch_hash);
-    w.finish_z()
-}
-
-// TODO: normalize to alphanumeric
-pub fn cached_npm_package_folder_print_basename<'a>(
-    buf: &'a mut [u8],
-    name: &[u8],
-    version: Semver::Version,
-    patch_hash: Option<u64>,
-    include_cache_version: bool,
-) -> &'a ZStr {
-    let cache_ver = if include_cache_version {
-        Some(CacheVersion::CURRENT)
-    } else {
-        None
-    };
-    let mut w = ByteCursor::new(buf);
-    w.put(name);
+    w.put(name_in_cache(name));
     w.put_byte(b'@');
     w.put_u64_dec(version.major);
     w.put_byte(b'.');
@@ -718,7 +676,21 @@ pub fn cached_npm_package_folder_print_basename<'a>(
         w.put_byte(b'+');
         w.put_u64_hex16::<false>(version.tag.build.hash);
     }
-    w.put_cache_version(cache_ver);
+    if let Some(registry) = registry {
+        let available = w.buf.len() - w.at;
+        let visible_len = if registry.hostname.len() > 32 || available < 64 {
+            registry.hostname.len().min(12)
+        } else {
+            registry.hostname.len()
+        };
+        w.put(b"@@");
+        w.put(&registry.hostname[..visible_len]);
+        if visible_len < registry.hostname.len() || !registry.is_host_only {
+            w.put(b"__");
+            w.put_u64_hex16::<true>(registry.href_hash);
+        }
+    }
+    w.put_content_key(key);
     w.put_patch_hash(patch_hash);
     w.finish_z()
 }
@@ -745,13 +717,13 @@ pub fn cached_tarball_folder_name_print<'a>(
         }
         // `--no-verify`, or a row that has no integrity and gets none (`pins_tarballs`).
         _ => {
-            let mut hasher = bun_wyhash::Wyhash11::init(0);
+            let mut hasher = KeyHasher::new(b"tarball");
             if tag == ResolutionTag::LocalTarball {
-                hasher.update(FileSystem::get().top_level_dir());
+                hasher.field(FileSystem::get().top_level_dir());
             }
-            hasher.update(url);
-            hasher.update(integrity.slice());
-            w.put_u64_hex16::<true>(hasher.final_());
+            hasher.field(url);
+            hasher.field(integrity.slice());
+            w.put_hex_bytes(&hasher.finish().0);
         }
     }
     w.put_cache_version(Some(CacheVersion::CURRENT));
@@ -828,17 +800,42 @@ impl PackageManager {
     }
 }
 
+pub(crate) const PATCH_HASH_PREFIX: &[u8] = b"_patch_hash=";
+
+/// The cache entry that a patch is applied to. Empty if the package has none.
+pub(crate) fn unpatched_folder_name(this: &PackageManager, id: crate::PackageID) -> bun_core::ZBox {
+    let pkgs = &this.lockfile.packages;
+    let resolution = &pkgs.items_resolution()[id];
+    let integrity = &pkgs.items_meta()[id].integrity;
+    let mut buf = bun_paths::path_buffer_pool::get();
+    let folder = match resolution.kind() {
+        ResolutionKind::Npm(_) => {
+            let name = this.lockfile.str(&pkgs.items_name()[id]);
+            cached_npm_package_folder_name(this, &mut buf, name, resolution, integrity, None)
+        }
+        ResolutionKind::Git(git) => cached_git_folder_name(this, &mut buf, git, None),
+        ResolutionKind::Github(github) => {
+            cached_github_folder_name(this, &mut buf, github, integrity, None)
+        }
+        ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
+            cached_tarball_folder_name(this, &mut buf, integrity, resolution, None)
+        }
+        _ => ZStr::EMPTY,
+    };
+    bun_core::ZBox::from_bytes(folder.as_bytes())
+}
+
 pub fn is_folder_in_cache(this: &mut PackageManager, folder_path: &ZStr) -> bool {
     sys::directory_exists_at(get_cache_directory(this).handle.fd(), folder_path).unwrap_or(false)
 }
 
-/// npm and tarball folders must contain `package.json`, git checkouts the `.bun-tag` written last.
+/// npm and tarball folders must contain `package.json`, git and GitHub ones the `.bun-tag` written last.
 pub fn is_package_in_cache_at(cache_dir: Fd, folder_path: &ZStr, tag: ResolutionTag) -> bool {
     let marker: &[u8] = match tag {
         ResolutionTag::Npm | ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
             b"package.json"
         }
-        ResolutionTag::Git => b".bun-tag",
+        ResolutionTag::Git | ResolutionTag::Github => b".bun-tag",
         _ => return sys::directory_exists_at(cache_dir, folder_path).unwrap_or(false),
     };
     sys::exists_at(cache_dir, &path::Path::from_parts(&[folder_path, marker]))
@@ -921,22 +918,6 @@ pub fn global_link_dir_path(this: &mut PackageManager) -> &'static [u8] {
 // ────────────────────────── cached path resolution ────────────────────────────
 
 /// `FileNotFound` unless the package is in the cache.
-fn path_for_cached_npm_path(
-    this: &mut PackageManager,
-    package_name: &[u8],
-    version: Semver::Version,
-) -> Result<Path, Error> {
-    let mut folder_name_buf = bun_paths::path_buffer_pool::get();
-    let folder_name = cached_npm_package_folder_name(
-        this,
-        &mut folder_name_buf.0[..],
-        package_name,
-        version,
-        None,
-    );
-    path_for_cached_folder(this, folder_name, ResolutionTag::Npm)
-}
-
 fn path_for_cached_folder(
     this: &mut PackageManager,
     folder_name: &ZStr,
@@ -953,24 +934,30 @@ pub(crate) fn path_for_resolution(
     package_id: PackageID,
     resolution: &Resolution,
 ) -> Result<Path, Error> {
-    // const folder_name = this.cachedNPMPackageFolderName(name, version);
+    let integrity = this.lockfile.packages.items_meta()[package_id].integrity;
     match resolution.kind() {
-        ResolutionKind::Npm(&npm) => {
-            let package_name_ = this.lockfile.packages.items_name()[package_id];
-            // borrowck — `path_for_cached_npm_path` reborrows `this`
-            // mutably (for `get_cache_directory`), so the `&this.lockfile`
-            // borrow can't be held across it. Copy the name out first.
-            let package_name = this.lockfile.str(&package_name_).to_vec();
-
-            path_for_cached_npm_path(this, &package_name, npm.version)
+        ResolutionKind::Npm(_) => {
+            let name = this
+                .lockfile
+                .str(&this.lockfile.packages.items_name()[package_id]);
+            let mut name_buf = bun_paths::path_buffer_pool::get();
+            let folder_name = cached_npm_package_folder_name(
+                this,
+                &mut name_buf,
+                name,
+                resolution,
+                &integrity,
+                None,
+            );
+            path_for_cached_folder(this, folder_name, resolution.tag)
         }
         ResolutionKind::Github(github) => {
             let mut name_buf = bun_paths::path_buffer_pool::get();
-            let folder_name = cached_github_folder_name(this, &mut name_buf, github, None);
+            let folder_name =
+                cached_github_folder_name(this, &mut name_buf, github, &integrity, None);
             path_for_cached_folder(this, folder_name, resolution.tag)
         }
         ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
-            let integrity = this.lockfile.packages.items_meta()[package_id].integrity;
             let mut name_buf = bun_paths::path_buffer_pool::get();
             let folder_name =
                 cached_tarball_folder_name(this, &mut name_buf, &integrity, resolution, None);
@@ -1021,20 +1008,25 @@ pub fn compute_cache_dir_and_subpath<'a>(
     };
 
     match resolution.kind() {
-        ResolutionKind::Npm(npm) => {
-            let version = npm.version;
-            cache_dir_subpath =
-                cached_npm_package_folder_name(manager, folder_path_buf, name, version, patch_hash);
+        ResolutionKind::Npm(_) => {
             cache_dir = get_cache_directory(manager).handle.fd();
+            cache_dir_subpath = cached_npm_package_folder_name(
+                manager,
+                folder_path_buf,
+                name,
+                resolution,
+                integrity,
+                patch_hash,
+            );
         }
         ResolutionKind::Git(git) => {
             cache_dir_subpath = cached_git_folder_name(manager, folder_path_buf, git, patch_hash);
             cache_dir = get_cache_directory(manager).handle.fd();
         }
         ResolutionKind::Github(github) => {
-            cache_dir_subpath =
-                cached_github_folder_name(manager, folder_path_buf, github, patch_hash);
             cache_dir = get_cache_directory(manager).handle.fd();
+            cache_dir_subpath =
+                cached_github_folder_name(manager, folder_path_buf, github, integrity, patch_hash);
         }
         ResolutionKind::Folder(folder) => {
             let buf = manager.lockfile.buffers.string_bytes.as_slice();

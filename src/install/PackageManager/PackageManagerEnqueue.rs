@@ -311,11 +311,15 @@ fn enqueue_download(
         _ => None,
     };
     let task_id = match (&github_url, resolution.kind()) {
-        (Some(url), _) => Task::Id::for_tarball(url),
-        (None, ResolutionKind::Npm(npm)) => {
+        (Some(url), ResolutionKind::Github(github)) => Task::Id::for_locked_github(
+            url,
+            this.lockfile.str(&github.resolved),
+            &this.lockfile.packages.items_meta()[package_id].integrity,
+        ),
+        (_, ResolutionKind::Npm(npm)) => {
             Task::Id::for_npm_package(this.lockfile.str(&name), npm.version)
         }
-        (None, _) => Task::Id::for_tarball(this.lockfile.str(resolution.remote_tarball())),
+        _ => Task::Id::for_tarball(this.lockfile.str(resolution.remote_tarball())),
     };
     if has_already_failed(this, task_id, dependency_id, package_id, &task_context) {
         return Err(ForTarballError::AlreadyFailed);
@@ -4676,8 +4680,12 @@ impl PackageManager {
                 None,
                 bun_ast::Loc::EMPTY,
                 format_args!(
-                    "--offline: \"{}\" is not in the cache",
-                    bun_fmt::for_terminal(bstr::BStr::new(name))
+                    "--offline: \"{}\" is not in the cache{}",
+                    bun_fmt::for_terminal(bstr::BStr::new(name)),
+                    match crate::older_installs::open_older_cache_entry(self, package_id) {
+                        Some(_) => " (an older version of Bun cached it, so install once without --offline)",
+                        None => "",
+                    }
                 ),
             );
         }

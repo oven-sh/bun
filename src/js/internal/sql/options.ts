@@ -36,6 +36,8 @@ const ObjectGetPrototypeOf = Object.getPrototypeOf;
 const ObjectHasOwn = Object.hasOwn;
 const ObjectPrototype = Object.prototype;
 const kInspectCustom = Symbol.for("nodejs.util.inspect.custom");
+/** On the resolved `tls`. Not enumerable, so that it does not follow `sql.options.tls` to another client. */
+const kNamedMode = Symbol("namedMode");
 const env = Bun.env;
 
 /** `Bun.env` inherits from `Object.prototype`, and what is there is no variable. */
@@ -820,24 +822,22 @@ function parseOptions(
   }
   const transform = transformOption != null ? parseTransform(transformOption) : undefined;
 
-  // The name of a TLS_* URL variable asks for `require`, and PGSSLMODE can ask for more.
-  let sslMode: SSLMode = requireTLS ? SSLMode.require : SSLMode.disable;
-  if (isPostgres) {
-    const envSslMode = normalizeSSLMode(envOf(prefix, "SSLMODE"));
-    if (envSslMode > sslMode) sslMode = envSslMode;
-  }
-  sslMode = query.sslMode ?? sslMode;
+  const envSslMode = isPostgres ? normalizeSSLMode(envOf(prefix, "SSLMODE")) : SSLMode.disable;
+  let sslMode: SSLMode = query.sslMode ?? envSslMode;
+  // The name of a TLS_* URL variable is `tls: true`, unless the URL names a mode.
+  let envAsksForTLS = requireTLS && query.sslMode === undefined;
 
   let passedOverMode = SSLMode.disable;
   if (passedOver !== null) {
-    if (passedOver[1]) passedOverMode = SSLMode.require;
+    let asksForTLS = passedOver[1];
     // One that does not parse asks for nothing.
     try {
       const unused = { __proto__: null } as unknown as Record<string, string>;
       const asked = readUrlQuery(parseServerUrl(passedOver[0], adapter, adapter)[0], isPostgres, unused);
       passedOverMode = asked.sslMode ?? passedOverMode;
-      if (asked.tls && passedOverMode <= SSLMode.prefer) passedOverMode = SSLMode.require;
+      asksForTLS = asked.tls ? passedOverMode <= SSLMode.prefer : asksForTLS && asked.sslMode === undefined;
     } catch {}
+    envAsksForTLS ||= asksForTLS;
   }
 
   let tls: TLSOptions | (Bun.BunFile & TLSOptions) | boolean | undefined;
@@ -846,9 +846,11 @@ function parseOptions(
   if (typeof tlsOption === "string" && tlsOption) {
     sslMode = normalizeSSLMode(tlsOption);
     passedOverMode = SSLMode.disable;
+    envAsksForTLS = false;
   } else if (!tlsOption && (optionsTls === false || optionsSsl === false)) {
     sslMode = SSLMode.disable;
     passedOverMode = SSLMode.disable;
+    envAsksForTLS = false;
   } else if ($inheritsBlob(tlsOption)) {
     // A `Bun.file()` is the CA bundle to verify the server certificate against.
     tls = { ca: tlsOption };
@@ -856,22 +858,26 @@ function parseOptions(
     tls = tlsOption || query.tls;
   }
 
-  // Explicit tls/ssl options request an encrypted connection: if the server
-  // declines TLS, the connection is aborted instead of continuing in plaintext.
-  // Certificate verification is only enabled when explicitly requested
-  // (ca, caFile, checkServerIdentity, rejectUnauthorized, or a verify-* sslmode).
-  if (tls && sslMode <= SSLMode.prefer) {
-    sslMode = SSLMode.require;
-  }
-
   const tlsObject = {
     __proto__: null,
     ...(query.tls as Exclude<typeof tls, boolean>),
     ...(tls as Exclude<typeof tls, boolean>),
   } as unknown as TLSOptions;
+
+  // `tls` is read before its alias; a mode the alias names still counts.
+  const aliasMode = optionsTls && typeof optionsSsl === "string" ? normalizeSSLMode(optionsSsl) : SSLMode.disable;
+  // A passed-over URL can only ask for more, and an option that names a mode has replaced it.
+  let namedMode = passedOverMode > sslMode ? passedOverMode : sslMode;
+  if (aliasMode > namedMode) namedMode = aliasMode;
+  if (optionsTls && $isObject(optionsSsl)) mergeSslAlias(tlsObject, optionsSsl, namedMode);
+
   const { rejectUnauthorized, checkServerIdentity } = tlsObject;
   if (checkServerIdentity !== undefined && !$isCallable(checkServerIdentity)) {
     throw $ERR_INVALID_ARG_TYPE("tls.checkServerIdentity", "function", checkServerIdentity);
+  }
+
+  if ((tls || envAsksForTLS) && sslMode <= SSLMode.prefer) {
+    sslMode = rejectUnauthorized === false || aliasMode >= SSLMode.require ? SSLMode.require : SSLMode.verify_full;
   }
   if (sslMode !== SSLMode.disable && sslMode < SSLMode.verify_ca) {
     if (
@@ -881,14 +887,7 @@ function parseOptions(
       sslMode = SSLMode.verify_full;
     }
   }
-  // It can only ask for more, and an option that names a mode has replaced it.
-  if (passedOverMode > sslMode) sslMode = passedOverMode;
-
-  // `tls` is read before its alias; a mode the alias names still counts.
-  if (optionsTls && typeof optionsSsl === "string") {
-    const aliasMode = normalizeSSLMode(optionsSsl);
-    if (aliasMode > sslMode) sslMode = aliasMode;
-  }
+  if (namedMode > sslMode) sslMode = namedMode;
 
   if (isPostgres && path) {
     // libpq: "sslmode is ignored for Unix domain socket communication"
@@ -897,7 +896,7 @@ function parseOptions(
   } else if (sslMode !== SSLMode.disable && (tls === undefined || tls === true || $isObject(tls))) {
     // The native constructor rejects any other `tls`.
     tlsObject.serverName ||= tlsObject.servername || hostname;
-    tls = tlsObject;
+    tls = ObjectDefineProperty(tlsObject, kNamedMode, { __proto__: null, value: namedMode } as PropertyDescriptor);
   }
 
   const ret: DefinedOptions = {
@@ -969,7 +968,42 @@ function describeAddress(options: DefinedPostgresOrMySQLOptions): string {
   return `${shown}:${options.port}${why ? ` (${why})` : ""}`;
 }
 
+/** Fills in what `tls` leaves unset, unless verification is already configured without `ssl`. */
+function mergeSslAlias(tls: TLSOptions, ssl: object, namedMode: SSLMode) {
+  const configured =
+    namedMode >= SSLMode.verify_ca ||
+    tls.rejectUnauthorized === true ||
+    tls.ca ||
+    tls.caFile ||
+    tls.checkServerIdentity;
+  const alias = { __proto__: null, ...($inheritsBlob(ssl) ? { ca: ssl } : ssl) };
+  tls.serverName ||= tls.servername;
+  for (const key in alias) {
+    const value = alias[key];
+    if (value == null || tls[key] !== undefined) continue;
+    if (configured) {
+      if (key !== "rejectUnauthorized") {
+        throw $ERR_INCOMPATIBLE_OPTION_PAIR(
+          `Option "ssl.${key}" cannot be used in combination with option "tls". Use "tls.${key}"`,
+        );
+      }
+      if (value !== true) continue;
+    }
+    tls[key] = value;
+  }
+}
+
+/** The `tls` of a native connection, with a named `prefer` or `require` spelled as `rejectUnauthorized: false`. */
+function handshakeOptions(tls: DefinedPostgresOrMySQLOptions["tls"], sslMode: SSLMode) {
+  if ((sslMode === SSLMode.prefer || sslMode === SSLMode.require) && tls?.[kNamedMode] === sslMode) {
+    const options = tls as TLSOptions;
+    return { __proto__: null, ...options, rejectUnauthorized: options.rejectUnauthorized ?? false };
+  }
+  return tls || null;
+}
+
 export default {
   parseOptions,
+  handshakeOptions,
   describeAddress,
 };

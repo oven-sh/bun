@@ -118,7 +118,7 @@ describe.concurrent("auto-install", () => {
     expect(await exited).toBe(0);
 
     const [version] = await readdirSorted(join(packageDir, ".bun-cache", "is-number"));
-    expect(version).toMatch(/^2\.0\.0@@localhost__[0-9a-f]{16}@@@1$/);
+    expect(version).toMatch(/^2\.0\.0@@localhost__[0-9a-f]{16}@@@1_[0-9a-f]{32}$/);
     expect(resolve(await readlink(join(packageDir, ".bun-cache", "is-number", version)))).toBe(
       join(packageDir, ".bun-cache", `is-number@${version}`),
     );
@@ -6081,8 +6081,8 @@ test.concurrent("it should invalid cached package if package.json is missing", a
       readdirSorted(join(packageDir, ".bun-cache", cacheEntry)),
     ]),
   ).toEqual([
-    ["index.js", "package.json"],
-    ["index.js", "package.json"],
+    [".bun-tag", "index.js", "package.json"],
+    [".bun-tag", "index.js", "package.json"],
   ]);
 
   // with node_modules package.json deleted, the package should be reinstalled
@@ -6103,7 +6103,10 @@ test.concurrent("it should invalid cached package if package.json is missing", a
       readdirSorted(join(packageDir, "node_modules", "no-deps")),
       readdirSorted(join(packageDir, ".bun-cache", cacheEntry)),
     ]),
-  ).toEqual([["index.js", "package.json"], ["index.js"]]);
+  ).toEqual([
+    [".bun-tag", "index.js", "package.json"],
+    [".bun-tag", "index.js"],
+  ]);
 
   // now with node_modules package.json deleted, the package AND the cache should
   // be repopulated
@@ -6116,8 +6119,8 @@ test.concurrent("it should invalid cached package if package.json is missing", a
       readdirSorted(join(packageDir, ".bun-cache", cacheEntry)),
     ]),
   ).toEqual([
-    ["index.js", "package.json"],
-    ["index.js", "package.json"],
+    [".bun-tag", "index.js", "package.json"],
+    [".bun-tag", "index.js", "package.json"],
   ]);
 });
 
@@ -14481,6 +14484,11 @@ describe.concurrent("registry/token env var priority", () => {
   });
 });
 
+// A cached manifest starts with a 49-byte header and the registry's URL behind its length.
+function packageRecordOffset(manifest: Buffer) {
+  return Math.ceil((49 + 8 + Number(manifest.readBigUInt64LE(49))) / 8) * 8;
+}
+
 test.concurrent("npm manifest cache entries with invalid package version records are treated as invalid", async () => {
   const { packageDir, packageJson, env } = await setupTest();
   await write(
@@ -14518,7 +14526,7 @@ test.concurrent("npm manifest cache entries with invalid package version records
   const bytes = new Uint8Array(await file(original).arrayBuffer());
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const alignUp = (value: number, alignment: number) => Math.ceil(value / alignment) * alignment;
-  let pos = alignUp(49 + 16, 8) + 120;
+  let pos = packageRecordOffset(Buffer.from(bytes)) + 120;
   const readArray = (alignment: number) => {
     const byteLength = Number(view.getBigUint64(pos, true));
     pos += 8;
@@ -14684,11 +14692,9 @@ test.concurrent(
     expect(manifestFiles).toHaveLength(1);
     const manifestPath = join(cacheDir, manifestFiles[0]);
 
-    // The package record starts at byte 72 (the 49-byte header and the registry
-    // hash and length, aligned to 8). Its name is at byte 32 of the record: a
-    // string (8 bytes), then the hash (8 bytes).
-    const hashOffset = 72 + 32 + 8;
     const manifest = Buffer.from(await file(manifestPath).arrayBuffer());
+    // The name is at byte 32 of the package record: a string (8 bytes), then the hash (8 bytes).
+    const hashOffset = packageRecordOffset(manifest) + 32 + 8;
     expect(manifest.readBigUInt64LE(hashOffset)).toBe(nameHash);
     manifest.writeBigUInt64LE(nameHash ^ 0xffffn, hashOffset);
     await write(manifestPath, manifest);
@@ -15162,9 +15168,8 @@ describe("manifest conditional requests", () => {
     expect(names).toHaveLength(1);
     return join(cacheDir, names[0]);
   }
-  // In a cache entry: the record of the package, and in it the time at which the entry expires.
-  const packageRecord = 72;
-  const expiry = packageRecord + 24;
+  // In the record of the package: the time at which the cache entry expires.
+  const expiryOffset = (manifest: Buffer) => packageRecordOffset(manifest) + 24;
 
   test.each([3600, 365 * 24 * 3600])(
     "a cached manifest that expires %d seconds from now, as a clock that stood ahead leaves it, is checked",
@@ -15177,6 +15182,7 @@ describe("manifest conditional requests", () => {
 
       const manifestPath = cachedManifestPath();
       const manifest = readFileSync(manifestPath);
+      const expiry = expiryOffset(manifest);
       const now = Math.floor(Date.now() / 1000);
       expect(manifest.readUInt32LE(expiry)).toBeWithin(now, now + 301);
       manifest.writeUInt32LE(now + ahead, expiry);
@@ -15200,6 +15206,8 @@ describe("manifest conditional requests", () => {
 
     const manifestPath = cachedManifestPath();
     const whole = readFileSync(manifestPath);
+    const packageRecord = packageRecordOffset(whole);
+    const expiry = expiryOffset(whole);
     // Arrays follow the package record, each behind its length in bytes. The fifth has 248 bytes for each version.
     let versionRecord = 0;
     let end = packageRecord + 120;

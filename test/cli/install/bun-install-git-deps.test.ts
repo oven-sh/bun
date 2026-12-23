@@ -1726,9 +1726,9 @@ exec ${quote(Bun.which("git", { PATH: gitEnv.PATH })!)} "$@"
     ]);
     expect(
       readdirSync(cache)
-        .map(name => name.replace(/^[0-9a-f]{16}(?=\.git$)/, "<clone id>"))
+        .map(name => name.replace(/^[0-9a-f]{16}(?=\.v1\.git$)/, "<clone id>"))
         .sort(),
-    ).toEqual(["<clone id>.git", `@G@${sharedCommits["pkg-c"]}`]);
+    ).toEqual(["<clone id>.v1.git", `@G@${sharedCommits["pkg-c"]}@@@1`]);
   },
   timeout,
 );
@@ -1782,7 +1782,7 @@ test.concurrent.each(["folder", "link"] as const)(
     const project = writeProject(root, { [nameOf("d")]: `${repoUrl}#pkg-d` });
     const { resolutions, locked } = expectedGitPackages(repoUrl, sharedCommits, ["d"]);
     const cache = join(root, "cache");
-    const checkout = join(cache, `@G@${sharedCommits["pkg-d"]}`);
+    const checkout = join(cache, `@G@${sharedCommits["pkg-d"]}@@@1`);
     const untagged = kind === "link" ? join(root, "elsewhere") : checkout;
     mkdirSync(join(untagged, "lib"), { recursive: true });
     writeFileSync(join(untagged, "package.json"), JSON.stringify({ name: nameOf("d"), version: "0.0.0-untagged" }));
@@ -1958,7 +1958,7 @@ for (const { name, commit, linker } of committedNodeModules) {
       const install = await runInstall(project, cache, {});
       expect(install.stderr).toContain("Saved lockfile");
       const afterInstall = await nestedDependencyState(project);
-      const cached = readdirSync(join(cache, `@G@${sha}`)).sort();
+      const cached = readdirSync(join(cache, `@G@${sha}@@@1`)).sort();
 
       // A reinstall removes whatever is at the package's path before it writes there.
       const reinstall = await runInstall(project, cache, {}, "--force");
@@ -2038,7 +2038,7 @@ for (const linker of ["hoisted", "isolated"] as const) {
       const project = writeProjectWithDocs(root, { b: `${url}#main` }, registry, linker);
 
       const cache = join(root, "cache");
-      const checkout = join(cache, `@G@${sha}`);
+      const checkout = join(cache, `@G@${sha}@@@1`);
       const kept = [
         ".bin",
         ".bin/tool",
@@ -2745,6 +2745,7 @@ test.concurrent.skipIf(isWindows).each([
     "core.longpaths=true",
     "--quiet",
     "--bare",
+    "--no-local",
     "--template=",
     "--",
   ];
@@ -3105,7 +3106,7 @@ for (const linker of ["hoisted", "isolated"] as const) {
       const { stderr, exitCode } = await runInstall(project, join(root, "cache-cold"), {}, `--linker=${linker}`);
       expect(diagnostics(stderr)).toEqual([
         expect.stringMatching(/^error: git failed with exit code \d+$/),
-        `error: "git ls-tree" for "${nameOf("o")}" failed`,
+        `error: invalid git commit "${lockedCommit}" for "${nameOf("o")}": expected the full hash of a commit in the repository. Run "bun update ${nameOf("o")}" to pin it again`,
         failed("checking out", nameOf("o"), `${optionalUrl}#${lockedCommit}`),
       ]);
       expect(exitCode).toBe(1);
@@ -3973,7 +3974,7 @@ test.concurrent("a git dependency with a submodule, under the user's own setting
   const { stderr, exitCode } = await runInstall(project, join(root, "cache"), env);
   expect(diagnostics(stderr)).toEqual([]);
   // Checked in the cache, because not every install backend creates empty folders.
-  expect(treeOf(join(root, "cache", `@G@${branchCommits(bare).main}`))).toEqual(
+  expect(treeOf(join(root, "cache", `@G@${branchCommits(bare).main}@@@1`))).toEqual(
     [".bun-tag", ".gitmodules", "index.js", "package.json", "vendored"].sort(),
   );
   expect(await installedVersionOf(project, "dep")).toBe("main");
@@ -4196,7 +4197,7 @@ test.concurrent.each([
 
   // A checkout that an older version left in the cache is created again.
   if (isWindows) return;
-  const checkout = join(cache, `@G@${branchCommits(bare).main}`);
+  const checkout = join(cache, `@G@${branchCommits(bare).main}@@@1`);
   symlinkSync(join(root, target), join(checkout, "package.json"));
   rmSync(join(project, "node_modules"), { recursive: true });
   rmSync(join(project, "bun.lock"));
@@ -4219,7 +4220,7 @@ test.concurrent("a package.json that is a link to a file of the repository is a 
     },
   ]);
   const project = writeProject(root, { dep: `${url}#main` });
-  const cached = join(root, "cache", `@G@${branchCommits(bare).main}`, "package.json");
+  const cached = join(root, "cache", `@G@${branchCommits(bare).main}@@@1`, "package.json");
   const install = async () => {
     const { stderr, exitCode } = await runInstall(project, join(root, "cache"), {});
     expect(diagnostics(stderr)).toEqual([]);
@@ -4281,7 +4282,7 @@ for (const linker of ["hoisted", "isolated"] as const) {
     expect(diagnostics(stderr)).toEqual([]);
     const folders = isWindows ? ["lib"] : ["lib", "e:"];
     const files = [".bun-tag", "index.js", "lib/real.js", "package.json", ...folders, ...Object.keys(copies)].sort();
-    const checkout = join(cache, `@G@${branchCommits(bare).main}`);
+    const checkout = join(cache, `@G@${branchCommits(bare).main}@@@1`);
     for (const folder of [checkout, realpathSync(join(project, "node_modules", "dep"))]) {
       expect(treeOf(folder)).toEqual(files);
       expect(Object.keys(copies).map(copy => readFileSync(join(folder, copy), "utf8"))).toEqual(
@@ -4376,7 +4377,7 @@ test.concurrent("a git dependency keeps its executable files and the folder of a
 
   const { stderr, exitCode } = await runInstall(project, join(root, "cache"), {});
   expect(diagnostics(stderr)).toEqual([]);
-  const checkout = join(root, "cache", `@G@${branchCommits(bare).main}`);
+  const checkout = join(root, "cache", `@G@${branchCommits(bare).main}@@@1`);
   expect(treeOf(checkout)).toEqual([".bun-tag", "index.js", "package.json", "run-too.sh", "run.sh", "vendored"]);
   expect(lstatSync(join(checkout, "vendored")).isDirectory()).toBe(true);
   // The copy that replaces a symlink to it is executable too.
@@ -4520,6 +4521,7 @@ test.concurrent("every git starts with the same settings, spelled for the platfo
     "log",
     "ls-tree",
     "restore",
+    "rev-parse",
   ]);
   expect([...new Set(started.map(argv => argv.slice(0, 4).join(" ")))]).toEqual([
     `-c core.hooksPath=${nullDevice} -c submodule.recurse=false`,

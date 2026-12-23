@@ -153,7 +153,7 @@ console.log(JSON.stringify(outcomes));`,
       describe(`prepared: ${prepare}`, () => {
         const getOptions = (): Bun.SQL.Options => ({
           url: `postgres://postgres@${container.host}:${container.port}/bun_sql_test`,
-          tls: true,
+          tls: "require",
           adapter: "postgres",
           max: 1,
           bigint: true,

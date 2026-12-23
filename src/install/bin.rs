@@ -735,6 +735,9 @@ pub struct Linker<'a> {
     /// Used to support native bin linking.
     pub target_package_name: &'a [u8],
 
+    /// The target's files may be hard links to those of a local folder.
+    pub target_is_local: bool,
+
     // Hash map of seen destination paths for this `node_modules/.bin` folder. PackageInstaller will reset it before
     // linking each tree.
     pub seen: Option<&'a mut StringHashMap<()>>,
@@ -862,7 +865,7 @@ impl<'a> Linker<'a> {
             if seen.contains_key(abs_dest.as_bytes()) {
                 // The name is taken, and `bunx <this package>` starts the file itself.
                 #[cfg(not(windows))]
-                Self::make_executable(abs_target, &target_stat);
+                self.make_executable(abs_target, &target_stat);
                 return;
             }
         }
@@ -907,20 +910,56 @@ impl<'a> Linker<'a> {
         }
 
         #[cfg(not(windows))]
-        Self::make_executable(abs_target, &target_stat);
+        self.make_executable(abs_target, &target_stat);
     }
 
     #[cfg(not(windows))]
-    fn make_executable(abs_target: &ZStr, target_stat: &sys::Stat) {
+    fn make_executable(&self, abs_target: &ZStr, target_stat: &sys::Stat) {
         let mode = exec_mode();
-        if (target_stat.st_mode as Mode) & 0o777 != mode {
+        if (target_stat.st_mode as Mode) & 0o777 != mode && self.may_change(abs_target) {
             let _ = sys::lchmod(abs_target, mode);
         }
-        Self::try_normalize_shebang(abs_target, target_stat.st_size as u64);
+        self.try_normalize_shebang(abs_target, target_stat.st_size as u64);
+    }
+
+    /// In a linked or local folder, true only for the bins of that folder's package.json.
+    #[cfg(not(windows))]
+    fn may_change(&self, abs_target: &ZStr) -> bool {
+        let Ok(dir) = self.target_package_dir() else {
+            return false;
+        };
+        if !self.target_is_local && !crate::package_install::is_link(&dir) {
+            return true;
+        }
+        let json_path = Path::from_parts(&[&dir, b"package.json"]);
+        let Ok(bytes) = sys::File::read_from(Fd::cwd(), &json_path) else {
+            return false;
+        };
+        let source = bun_ast::Source::init_path_string(json_path.as_bytes(), bytes.as_slice());
+        bun_ast::initialize_store();
+        let Ok(json) =
+            crate::bun_json::ParsedJson::parse_package_json(&source, &bun_ast::Log::init())
+        else {
+            return false;
+        };
+        let names = |value: &Expr, path: &[u8]| {
+            (value
+                .as_utf8_string_literal()
+                .and_then(bin_target_in_package))
+            .is_some_and(|target| bin_target_path(&dir, &target)[..] == *path)
+        };
+        let mut is_declared = (json.root.get(b"directories"))
+            .and_then(|directories| directories.get(b"bin"))
+            .is_some_and(|bins| names(&bins, path::dirname(abs_target).unwrap_or_default()));
+        if let Some(bin) = json.root.get(b"bin") {
+            is_declared |= names(&bin, abs_target);
+            bin.for_each_property(|_, _, value| is_declared |= names(&value, abs_target));
+        }
+        is_declared
     }
 
     #[cfg(not(windows))]
-    fn try_normalize_shebang(abs_target: &ZStr, size: u64) {
+    fn try_normalize_shebang(&self, abs_target: &ZStr, size: u64) {
         let mut shebang_buf = [0u8; 2048];
 
         // any error here is ignored
@@ -954,7 +993,7 @@ impl<'a> Linker<'a> {
         };
         let newline = newline as usize;
         let chunk_without_newline = &chunk[0..newline];
-        if chunk_without_newline.last() != Some(&b'\r') {
+        if chunk_without_newline.last() != Some(&b'\r') || !self.may_change(abs_target) {
             // Nothing to do!
             return;
         }
@@ -1565,6 +1604,7 @@ pub(crate) fn link_free_bins(
             bin,
             target_node_modules_path: None,
             target_package_name: folder,
+            target_is_local: lockfile.is_local_folder(package_id),
             seen: Some(&mut seen),
             node_modules_path: &node_modules_path,
             package_name: folder,
@@ -1834,6 +1874,7 @@ pub(crate) fn link_conflicting_bins(
             bin: lockfile.packages.items_bin()[conflict.package_id],
             target_node_modules_path: Some(&conflict.node_modules),
             target_package_name: package_name,
+            target_is_local: lockfile.is_local_folder(conflict.package_id),
             seen: Some(&mut seen),
             node_modules_path: &node_modules_path,
             package_name,

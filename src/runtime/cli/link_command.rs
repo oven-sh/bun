@@ -191,6 +191,7 @@ pub(crate) fn link_global_bins(
         global_bin_path: manager.options.bin_path,
         target_node_modules_path: None,
         target_package_name: name,
+        target_is_local: false,
         package_name: name,
         string_buf: lockfile.buffers.string_bytes.as_slice(),
         extern_string_buf: lockfile.buffers.extern_strings.as_slice(),

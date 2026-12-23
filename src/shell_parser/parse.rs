@@ -54,7 +54,7 @@ pub mod ast {
     }
 
     pub struct Stmt<'arena> {
-        pub exprs: &'arena [Expr<'arena>],
+        pub expr: Option<Expr<'arena>>,
     }
 
     #[derive(Clone, Copy, strum::IntoStaticStr, bun_core::EnumTag)]
@@ -683,6 +683,8 @@ pub struct Parser<'bump> {
     /// Strpool ranges that came from interpolated JS values (`\x08__bunstr_N`
     /// refs). See `Lexer::js_string_ranges`.
     pub(crate) js_string_ranges: &'bump [TextRange],
+    /// See `Lexer::comments`.
+    comments: &'bump [u32],
     pub(crate) alloc: &'bump Bump,
     pub(crate) current: u32,
     pub errors: bun_alloc::ArenaVec<'bump, ParserError<'bump>>,
@@ -714,11 +716,12 @@ pub struct ParserError<'bump> {
 type ParseResult<T> = crate::Result<T>;
 
 impl<'bump> Parser<'bump> {
-    pub fn new(bump: &'bump Bump, lex_result: LexResult<'bump>) -> Parser<'bump> {
+    pub fn new(bump: &'bump Bump, lex_result: &LexResult<'bump>) -> Parser<'bump> {
         Parser {
             strpool: lex_result.strpool,
             tokens: lex_result.tokens,
             js_string_ranges: lex_result.js_string_ranges,
+            comments: lex_result.comments,
             alloc: bump,
             current: 0,
             errors: bun_alloc::ArenaVec::new_in(bump),
@@ -737,6 +740,7 @@ impl<'bump> Parser<'bump> {
             strpool: self.strpool,
             tokens: self.tokens,
             js_string_ranges: self.js_string_ranges,
+            comments: self.comments,
             alloc: self.alloc,
             current: self.current,
             errors: core::mem::replace(&mut self.errors, bun_alloc::ArenaVec::new_in(self.alloc)),
@@ -799,30 +803,60 @@ impl<'bump> Parser<'bump> {
             return Err(ParseError::NestingTooDeep.into());
         }
 
-        let mut exprs = bun_alloc::ArenaVec::new_in(self.alloc);
-
-        while match self.inside_subshell {
-            None => !self.match_any(&[TokenTag::Semicolon, TokenTag::Newline, TokenTag::Eof]),
-            Some(kind) => !self.match_any(&[
-                TokenTag::Semicolon,
-                TokenTag::Newline,
-                TokenTag::Eof,
-                kind.closing_tok(),
-            ]),
-        } {
-            let expr = self.parse_expr()?;
-            if self.r#match(TokenTag::Ampersand) {
-                self.add_error(format_args!(
-                    "Background commands \"&\" are not supported yet."
-                ));
-                return Err(ParseError::Unsupported.into());
-            }
-            exprs.push(expr);
+        if self.match_stmt_end() {
+            return Ok(ast::Stmt { expr: None });
         }
 
-        Ok(ast::Stmt {
-            exprs: exprs.into_bump_slice(),
-        })
+        let expr = self.parse_expr()?;
+        if self.r#match(TokenTag::Ampersand) {
+            self.add_error(format_args!(
+                "Background commands \"&\" are not supported yet."
+            ));
+            return Err(ParseError::Unsupported.into());
+        }
+        if !self.match_stmt_end() {
+            if !self.follows_comment() {
+                self.add_error(format_args!(
+                    "Expected \";\", \"&&\", \"||\", \"|\", or a newline but got: {}",
+                    bstr::BStr::new(self.peek().as_human_readable(self.strpool))
+                ));
+                return Err(ParseError::Expected.into());
+            }
+            if self.peek_any_ifclausetok(&[
+                IfClauseTok::Then,
+                IfClauseTok::Elif,
+                IfClauseTok::Else,
+                IfClauseTok::Fi,
+            ]) {
+                return self.expected_semicolon_before_comment(self.peek());
+            }
+        }
+
+        Ok(ast::Stmt { expr: Some(expr) })
+    }
+
+    fn follows_comment(&self) -> bool {
+        self.comments.binary_search(&self.current).is_ok()
+    }
+
+    fn parse_atom_on_same_line(&mut self) -> ParseResult<Option<ast::Atom<'bump>>> {
+        let (next, follows_comment) = (self.peek(), self.follows_comment());
+        match self.parse_atom()? {
+            Some(_) if follows_comment => self.expected_semicolon_before_comment(next),
+            atom => Ok(atom),
+        }
+    }
+
+    fn expected_semicolon_before_comment<T>(&mut self, next: Token) -> ParseResult<T> {
+        self.add_error(format_args!(
+            "Expected \";\" between the command and its comment, before: {}",
+            bun_core::fmt::quote(next.as_human_readable(self.strpool))
+        ));
+        Err(ParseError::Expected.into())
+    }
+
+    fn match_stmt_end(&mut self) -> bool {
+        self.is_at_end() || self.match_any(&[TokenTag::Semicolon, TokenTag::Newline])
     }
 
     fn parse_expr(&mut self) -> ParseResult<ast::Expr<'bump>> {
@@ -1298,6 +1332,17 @@ impl<'bump> Parser<'bump> {
             name_and_args.push(arg);
         }
         let parsed_redirect = self.parse_redirect()?;
+        if parsed_redirect.redirect.is_none() || !self.follows_comment() {
+            while let Some(arg) = self.parse_atom_on_same_line()? {
+                name_and_args.push(arg);
+            }
+        }
+        if self.check(TokenTag::Redirect) {
+            self.add_error(format_args!(
+                "Multiple redirections in one command are not supported yet."
+            ));
+            return Err(ParseError::Unsupported.into());
+        }
 
         Ok(ast::CmdOrAssigns::Cmd(ast::Cmd {
             assigns: assigns.into_bump_slice(),
@@ -1318,17 +1363,17 @@ impl<'bump> Parser<'bump> {
         let redirect_file = if let Token::JSObjRef(obj_ref) = self.peek() {
             let _ = self.advance();
             Some(ast::Redirect::JsBuf(ast::JSBuf::new(obj_ref)))
+        } else if redirect.duplicate_out() {
+            None
         } else {
             match self.parse_atom()? {
                 Some(file) => Some(ast::Redirect::Atom(file)),
-                None if redirect.duplicate_out() => None,
                 None => {
                     self.add_error(format_args!("Redirection with no file"));
                     return Err(ParseError::Expected.into());
                 }
             }
         };
-        // TODO check for multiple redirects and error
         Ok(ParsedRedirect {
             flags: redirect,
             redirect: redirect_file,
@@ -1805,7 +1850,7 @@ impl IfClauseTok {
         }
     }
 
-    pub fn from_text(txt: &[u8]) -> Option<IfClauseTok> {
+    fn from_text(txt: &[u8]) -> Option<IfClauseTok> {
         if txt == b"if" {
             return Some(IfClauseTok::If);
         }
@@ -1980,6 +2025,7 @@ pub struct LexResult<'bump> {
     pub tokens: &'bump [Token],
     pub strpool: &'bump [u8],
     pub(crate) js_string_ranges: &'bump [TextRange],
+    comments: &'bump [u32],
 }
 
 impl<'bump> LexResult<'bump> {
@@ -2004,6 +2050,8 @@ const SPECIAL_JS_CHAR: u8 = 8;
 const MAX_SUBSHELL_DEPTH: u32 = 128;
 pub const LEX_JS_OBJREF_PREFIX: &[u8] = b"\x08__bun_";
 pub const LEX_JS_STRING_PREFIX: &[u8] = b"\x08__bunstr_";
+/// A string ref that is the path of a `Bun.file()`.
+pub const LEX_JS_PATH_PREFIX: &[u8] = b"\x08__bunpath_";
 pub const LEX_JS_REF_TERMINATOR: u8 = SPECIAL_JS_CHAR;
 
 #[derive(Clone, Copy, PartialEq, Eq, core::marker::ConstParamTy)]
@@ -2077,6 +2125,9 @@ pub struct Lexer<'bump, 'src, const ENCODING: StringEncoding> {
     /// one must not create an env assignment).
     pub(crate) js_string_ranges: bun_alloc::ArenaVec<'bump, TextRange>,
 
+    /// The index of the token after each comment. A comment and its newline produce no token.
+    comments: bun_alloc::ArenaVec<'bump, u32>,
+
     /// Contains a list of strings we need to escape
     /// Not owned by this struct
     pub(crate) string_refs: &'src [BunString],
@@ -2098,6 +2149,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             strpool: bun_alloc::ArenaVec::new_in(bump),
             errors: bun_alloc::ArenaVec::new_in(bump),
             js_string_ranges: bun_alloc::ArenaVec::new_in(bump),
+            comments: bun_alloc::ArenaVec::new_in(bump),
             word_start: 0,
             j: 0,
             delimit_quote: false,
@@ -2114,6 +2166,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             strpool: self.strpool.into_bump_slice(),
             errors: self.errors.into_bump_slice(),
             js_string_ranges: self.js_string_ranges.into_bump_slice(),
+            comments: self.comments.into_bump_slice(),
         }
     }
 
@@ -2143,6 +2196,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                 &mut self.js_string_ranges,
                 bun_alloc::ArenaVec::new_in(bump),
             ),
+            comments: core::mem::replace(&mut self.comments, bun_alloc::ArenaVec::new_in(bump)),
             in_subshell: Some(kind),
             subshell_depth: self.subshell_depth + 1,
             word_start: self.word_start,
@@ -2165,6 +2219,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             &mut sublexer.js_string_ranges,
             bun_alloc::ArenaVec::new_in(bump),
         );
+        core::mem::swap(&mut self.comments, &mut sublexer.comments);
 
         self.chars = sublexer.chars;
         self.word_start = sublexer.word_start;
@@ -2281,9 +2336,16 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             // Special token to denote substituted JS variables
             // we use 8 or \b which is a non printable char
             if char == u32::from(SPECIAL_JS_CHAR) {
-                if self.looks_like_js_string_ref() {
-                    if let Some(bunstr) = self.eat_js_string_ref() {
+                if let Some(prefix) = self.peek_js_string_ref_prefix() {
+                    if let Some(bunstr) = self.eat_js_string_ref(prefix) {
                         self.break_word(AddDelimiter::No);
+                        if prefix == LEX_JS_PATH_PREFIX && self.follows_duplicate_out() {
+                            let message = format!(
+                                "\"2>&1\" and \"1>&2\" do not take a file. To write both streams to {}, use \"&>\"",
+                                bun_core::fmt::quote(&bunstr.to_utf8())
+                            );
+                            self.add_error(message.as_bytes());
+                        }
                         self.handle_js_string_ref(bunstr);
                         continue;
                     }
@@ -2420,6 +2482,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             }
                             self.break_word(AddDelimiter::AfterText);
                             self.eat_comment();
+                            self.comments.push(self.tokens.len() as u32);
                             fell_through = true;
                         }
                         c if c == u32::from(b';') => {
@@ -3103,12 +3166,15 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         bytes[..LEX_JS_OBJREF_PREFIX.len() - 1] == LEX_JS_OBJREF_PREFIX[1..]
     }
 
-    fn looks_like_js_string_ref(&mut self) -> bool {
+    fn follows_duplicate_out(&self) -> bool {
+        matches!(self.tokens.last(), Some(Token::Redirect(flags)) if flags.duplicate_out())
+    }
+
+    fn peek_js_string_ref_prefix(&mut self) -> Option<&'static [u8]> {
         let bytes = self.chars.src_bytes_at_cursor();
-        if LEX_JS_STRING_PREFIX.len() > bytes.len() {
-            return false;
-        }
-        bytes[..LEX_JS_STRING_PREFIX.len() - 1] == LEX_JS_STRING_PREFIX[1..]
+        [LEX_JS_STRING_PREFIX, LEX_JS_PATH_PREFIX]
+            .into_iter()
+            .find(|prefix| bytes.len() >= prefix.len() && bytes.starts_with(&prefix[1..]))
     }
 
     fn bump_cursor_ascii(
@@ -3228,12 +3294,10 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         None
     }
 
-    fn eat_js_string_ref(&mut self) -> Option<&'src BunString> {
-        if let Some(idx) = self.eat_js_substitution_idx(
-            LEX_JS_STRING_PREFIX,
-            "JS string ref",
-            Self::validate_js_string_ref_idx,
-        ) {
+    fn eat_js_string_ref(&mut self, prefix: &'static [u8]) -> Option<&'src BunString> {
+        if let Some(idx) =
+            self.eat_js_substitution_idx(prefix, "JS string ref", Self::validate_js_string_ref_idx)
+        {
             return Some(&self.string_refs[idx]);
         }
         None

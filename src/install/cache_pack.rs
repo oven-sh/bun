@@ -10,6 +10,7 @@ use bun_wyhash::Wyhash;
 use crate::PackageID;
 use crate::PackageManager;
 use crate::bun_fs::FileSystem;
+use crate::content_key::ContentKey;
 use crate::dependency;
 use crate::lockfile_real::package::PackageColumns as _;
 use crate::lockfile_real::reachable;
@@ -20,7 +21,8 @@ use crate::resolution::Tag as ResolutionTag;
 
 /// Followed by records, little endian: u8 kind | u32 path_len | path | u32 mode | u64 size | size
 /// bytes.
-const MAGIC: &[u8; 16] = b"BUNCACHEPACK\0v1\n";
+const MAGIC: &[u8; 16] = b"BUNCACHEPACK\0v2\n";
+const MAGIC_V1: &[u8; 16] = b"BUNCACHEPACK\0v1\n";
 
 const KIND_END: u8 = 0;
 /// The path is the cache folder's name, in ascending order. The bytes are the package's records:
@@ -142,7 +144,7 @@ fn without_hex16(s: &[u8], sigil: u8, is_hex: impl Fn(&u8) -> bool) -> Option<&[
     (s.len() > 16 && s[1..17].iter().all(is_hex)).then(|| &s[17..])
 }
 
-/// `<major>.<minor>.<patch>[-<16 hex>][+<16 HEX>][@@<host>[__<16 hex>]]@@@<n>`
+/// `<major>.<minor>.<patch>[-<16 hex>][+<16 HEX>][@@<host>[__<16 hex>]]@@@<n>[_<32 hex>]`
 fn is_npm_entry_version(mut s: &[u8]) -> bool {
     let separators: [&[u8]; 3] = [b".", b".", b""];
     for separator in separators {
@@ -154,6 +156,7 @@ fn is_npm_entry_version(mut s: &[u8]) -> bool {
     }
     let Some(s) = without_hex16(s, b'-', |b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         .and_then(|s| without_hex16(s, b'+', |b| matches!(b, b'0'..=b'9' | b'A'..=b'F')))
+        .map(ContentKey::strip_from)
         .and_then(without_cache_version)
     else {
         return false;
@@ -186,9 +189,12 @@ fn entry_tag(name: &[u8]) -> Option<ResolutionTag> {
     let (tag, id) = if let Some(rest) = name.strip_prefix(b"@T@") {
         (ResolutionTag::RemoteTarball, without_cache_version(rest)?)
     } else if let Some(rest) = name.strip_prefix(b"@GH@") {
-        (ResolutionTag::Github, without_cache_version(rest)?)
+        (
+            ResolutionTag::Github,
+            without_cache_version(ContentKey::strip_from(rest))?,
+        )
     } else if let Some(rest) = name.strip_prefix(b"@G@") {
-        (ResolutionTag::Git, rest)
+        (ResolutionTag::Git, without_cache_version(rest)?)
     } else {
         let at = strings::index_of_char_pos(name, b'@', 1)?;
         return (is_npm_entry_package_name(&name[..at]) && is_npm_entry_version(&name[at + 1..]))
@@ -552,7 +558,12 @@ impl Reader {
         };
         let mut magic = [0u8; MAGIC.len()];
         if reader.read_exact(&mut magic).is_err() || magic != *MAGIC {
-            return Err(reader.refuse("not a bun cache pack", b""));
+            let reason = if magic == *MAGIC_V1 {
+                "an older version of Bun made this pack, so it has to be packed again"
+            } else {
+                "not a bun cache pack"
+            };
+            return Err(reader.refuse(reason, b""));
         }
         Ok(reader)
     }

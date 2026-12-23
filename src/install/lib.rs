@@ -99,12 +99,15 @@ pub mod audit_fix;
 pub mod bin_real;
 pub mod cache_pack;
 pub(crate) mod cache_publish;
+pub(crate) mod content_key;
 pub mod dedupe;
 pub mod git_runner;
 pub mod hoisted_install;
 pub mod isolated_install;
 pub mod lifecycle_script_runner;
+pub mod linked_trees;
 pub mod migration;
+pub(crate) mod older_installs;
 #[path = "PackageInstall.rs"]
 pub mod package_install;
 #[path = "PackageInstaller.rs"]
@@ -115,6 +118,7 @@ pub mod prune;
 #[path = "repository.rs"]
 pub mod repository_real;
 pub(crate) mod retry_timer;
+pub mod shared_trees;
 pub mod update_scope;
 pub mod update_transitive;
 pub mod yarn;

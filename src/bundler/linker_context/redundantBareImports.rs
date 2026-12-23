@@ -532,11 +532,36 @@ impl RedundantBareImports {
         }
         Self::sort_imports(&mut self.list, js, evaluation_rank);
 
+        // In Bun, a chunk that was started before this load may still be at any of its imports.
+        let stops_anywhere =
+            c.graph.ast.items_target()[chunk.entry_point.source_index() as usize].is_bun();
+        if stops_anywhere {
+            for item in 0..self.list.len() {
+                let mut at = self.list[item];
+                while self.flags[at as usize] & ENTRY_POINT == 0
+                    && let Some(&first) = self.imports.of(at as usize).first()
+                    && core::mem::replace(&mut self.first_for[first as usize], epoch) != epoch
+                {
+                    at = first;
+                }
+            }
+        }
+        let can_go = match stops_anywhere {
+            true => (candidates.iter())
+                .filter(|&&other| self.first_for[other as usize] == epoch)
+                .count(),
+            false => candidates.len(),
+        };
+        if can_go == 0 {
+            self.counts.kept[Kept::NotFirstImport as usize] += candidates.len() as u64;
+            return;
+        }
+
         // What the whole list evaluates, in order. Keeping an import is always right, so the
         // work stays in proportion to the imports that can go: what a few of them would save
         // is not worth a walk of thousands of chunks.
         let visits_before = self.counts.visits;
-        let walk_budget = WALK_VISITS_PER_IMPORT * candidates.len() as u64 + WALK_VISITS;
+        let walk_budget = WALK_VISITS_PER_IMPORT * can_go as u64 + WALK_VISITS;
         self.order.clear();
         self.segments.clear();
         self.seen[entry] = epoch;
@@ -557,20 +582,6 @@ impl RedundantBareImports {
                 item: item as u32,
                 floor: 0,
             });
-        }
-        // In Bun, a chunk that was started before this load may still be at any of its imports.
-        let stops_anywhere =
-            c.graph.ast.items_target()[chunk.entry_point.source_index() as usize].is_bun();
-        if stops_anywhere {
-            for item in 0..self.list.len() {
-                let mut at = self.list[item];
-                while self.flags[at as usize] & ENTRY_POINT == 0
-                    && let Some(&first) = self.imports.of(at as usize).first()
-                    && core::mem::replace(&mut self.first_for[first as usize], epoch) != epoch
-                {
-                    at = first;
-                }
-            }
         }
         // Past this, the rest of the list stays as it is.
         let budget = 4 * (self.counts.visits - visits_before + self.list.len() as u64) + 64;

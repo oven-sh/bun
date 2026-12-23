@@ -1299,6 +1299,26 @@ it(".query keeps the route parameter when a percent-encoded query name decodes t
   }
 });
 
+it.each([
+  ["posts/[id]", "/posts"],
+  ["posts/[id]", "/posts/"],
+  ["posts/[id]", "/posts?id=1"],
+  ["[org]/settings/[id]", "/acme/settings"],
+  ["posts/[id]/[[...rest]]", "/posts"],
+  ["posts/[id]/edit", "/posts//edit"],
+])("%s does not match %s with an empty parameter", (route, url) => {
+  using dir = tempDir("fsr-empty-param", { [`${route}.tsx`]: "" });
+  const router = new FileSystemRouter({ dir: String(dir), style: "nextjs" });
+  expect(router.match(url)).toBeNull();
+});
+
+it("posts/[id] leaves /posts to the route that matches it", () => {
+  using dir = tempDir("fsr-empty-param-fallback", { "posts/[id].tsx": "", "[page].tsx": "" });
+  const router = new FileSystemRouter({ dir: String(dir), style: "nextjs" });
+  expect(router.match("/posts")?.params).toEqual({ page: "posts" });
+  expect(router.match("/posts/1")?.params).toEqual({ id: "1" });
+});
+
 it("match() returns null when the URL has fewer segments than a dynamic route requires", () => {
   {
     const { dir } = make(["[org]/settings/[id].tsx"]);

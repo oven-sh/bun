@@ -10,6 +10,7 @@ import tls from "node:tls";
 import {
   F,
   Fixture,
+  GOAWAY_NOTICE,
   PREFACE,
   RawH2,
   SharedSession,
@@ -1048,10 +1049,23 @@ describe("Bun.serve http2 in-process", () => {
     ["cleartext", false],
     ["TLS", true],
   ] as const)("an idle client that never ends its side (%s)", (_name, secure) => {
+    const notice = { lastStreamId: GOAWAY_NOTICE, code: 0 };
+    const last = { lastStreamId: 1, code: 0 };
     test.each([
-      ["before", (server: Bun.Server) => (server.closeIdleConnections(), server.stop())],
-      ["after", (server: Bun.Server) => Promise.all([server.stop(), server.closeIdleConnections()])],
-    ])("doesn't hold stop() with closeIdleConnections() %s it", async (_label, stop) => {
+      ["before", [last], (server: Bun.Server) => (server.closeIdleConnections(), server.stop())],
+      // The connection still waits for the PING ACK.
+      ["after", [notice, last], (server: Bun.Server) => Promise.all([server.stop(), server.closeIdleConnections()])],
+      [
+        "after the server has ended its side of",
+        [notice, last],
+        async (server: Bun.Server, raw: RawH2) => {
+          const stopped = server.stop();
+          await raw.finalGoaway();
+          expect(server.closeIdleConnections()).toBe(0);
+          await stopped;
+        },
+      ],
+    ] as const)("doesn't hold stop() with closeIdleConnections() %s it", async (_label, goaways, stop) => {
       using server = Bun.serve({
         port: 0,
         tls: secure ? tlsCert : undefined,
@@ -1064,8 +1078,9 @@ describe("Bun.serve http2 in-process", () => {
         raw.headers(1, baseHeaders("/"));
         await raw.waitFor(f => f.type === T.HEADERS && f.streamId === 1);
         const startedAt = performance.now();
-        await Promise.all([stop(server), raw.waitFor(f => f.type === T.GOAWAY)]);
+        await Promise.all([stop(server, raw), raw.finalGoaway()]);
         expect(performance.now() - startedAt).toBeLessThan(5_000);
+        expect(raw.goaways()).toEqual(goaways);
       } finally {
         raw.close();
       }

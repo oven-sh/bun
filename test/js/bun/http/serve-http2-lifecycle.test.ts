@@ -1,6 +1,6 @@
 import { drainMicrotasks } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, tempDir, tls as tlsCert, withoutAsanQuarantine } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir, tls as tlsCert, withoutAsanQuarantine } from "harness";
 import { once } from "node:events";
 import net from "node:net";
 import { Duplex } from "node:stream";
@@ -8,6 +8,7 @@ import tls from "node:tls";
 import {
   F,
   Fixture,
+  GOAWAY_NOTICE,
   PREFACE,
   RawH2,
   T,
@@ -253,7 +254,7 @@ describe.concurrent("Bun.serve http2 lifecycle", () => {
     expect(stopped.body.toString()).toBe("stopping");
     expect(await goaway).toBe(0);
     expect((await slow).body.toString()).toBe("slow");
-    // No new streams are accepted after GOAWAY; the server closes the drained connection.
+    // After the second GOAWAY no new streams are accepted; the server closes the drained connection.
     await new Promise<void>(r => (session.closed ? r() : session.once("close", () => r())));
   });
 
@@ -284,25 +285,309 @@ describe.concurrent("Bun.serve http2 lifecycle", () => {
     await closed;
   });
 
-  test("graceful stop: GOAWAY carries the last processed stream id; later streams get nothing and their DATA is tolerated", async () => {
-    await using fx = await startFixture({ tls: false });
-    const raw = await RawH2.connect(fx.port, false);
-    await raw.waitFor(f => f.type === T.SETTINGS && (f.flags & F.ACK) !== 0);
-    raw.headers(1, baseHeaders("/echo", "POST"), F.END_HEADERS);
-    raw.headers(3, baseHeaders("/stop"));
-    const g = await raw.goaway();
-    expect(g.code).toBe(0);
-    expect(g.lastStreamId).toBe(3);
-    raw.headers(5, baseHeaders("/echo", "POST"), F.END_HEADERS);
-    raw.write(frame(T.DATA, 0, 5, Buffer.alloc(16384)));
-    raw.write(frame(T.DATA, F.END_STREAM, 5, Buffer.alloc(16384)));
-    raw.write(frame(T.DATA, F.END_STREAM, 1, Buffer.from("slow")));
-    expect((await raw.body(3)).toString()).toBe("stopping");
-    expect((await raw.body(1)).toString()).toBe("slow");
-    await raw.waitForClose();
-    expect(raw.frames.some(f => f.streamId === 5)).toBe(false);
-    expect(raw.frames.filter(f => f.type === T.GOAWAY).every(f => f.payload.readUInt32BE(4) === 0)).toBe(true);
-    raw.close();
+  // RFC 9113 §6.8. The first GOAWAY refuses nothing: a client sends requests until it has read it, and the ACK of the PING
+  // behind it is how the server knows that it has.
+  describe("graceful stop: two GOAWAYs", () => {
+    const get = (id: number, path: string) =>
+      frame(T.HEADERS, F.END_HEADERS | F.END_STREAM, id, hpackLiteral(baseHeaders(path)));
+    const stopPing = (raw: RawH2) => raw.waitFor(f => f.type === T.PING && (f.flags & F.ACK) === 0);
+
+    test("a stream that crossed the first GOAWAY is served; the second GOAWAY carries the last one; later streams get nothing and their DATA is tolerated", async () => {
+      await using fx = await startFixture({ tls: false });
+      const raw = await RawH2.connect(fx.port, false, { ackPings: false });
+      await raw.waitFor(f => f.type === T.SETTINGS && (f.flags & F.ACK) !== 0);
+      raw.headers(1, baseHeaders("/echo", "POST"), F.END_HEADERS);
+      raw.headers(3, baseHeaders("/stop"));
+      expect(await raw.goaway()).toEqual({ lastStreamId: GOAWAY_NOTICE, code: 0 });
+      const ping = await stopPing(raw);
+      // As a client that hasn't read the GOAWAY yet.
+      raw.headers(5, baseHeaders("/hello"));
+      expect((await raw.body(5)).toString()).toBe("hello");
+      // One write: the ACK ends the window, so the stream behind it is past the last one.
+      raw.write(
+        Buffer.concat([
+          frame(T.PING, F.ACK, 0, ping.payload),
+          frame(T.HEADERS, F.END_HEADERS, 7, hpackLiteral(baseHeaders("/echo", "POST"))),
+        ]),
+      );
+      expect(await raw.finalGoaway()).toEqual({ lastStreamId: 5, code: 0 });
+      raw.write(frame(T.DATA, 0, 7, Buffer.alloc(16384)));
+      raw.write(frame(T.DATA, F.END_STREAM, 7, Buffer.alloc(16384)));
+      raw.write(frame(T.DATA, F.END_STREAM, 1, Buffer.from("slow")));
+      expect((await raw.body(3)).toString()).toBe("stopping");
+      expect((await raw.body(1)).toString()).toBe("slow");
+      await raw.waitForClose();
+      expect({ goaways: raw.goaways(), answeredStream7: raw.frames.some(f => f.streamId === 7) }).toEqual({
+        goaways: [
+          { lastStreamId: GOAWAY_NOTICE, code: 0 },
+          { lastStreamId: 5, code: 0 },
+        ],
+        answeredStream7: false,
+      });
+      raw.close();
+    });
+
+    test("stop() inside a handler serves the request behind it in the same read", async () => {
+      await using fx = await startFixture({ tls: false });
+      const raw = await RawH2.connect(fx.port, false);
+      await raw.waitFor(f => f.type === T.SETTINGS && (f.flags & F.ACK) !== 0);
+      // One write, so the server has read the second request when the first one stops it.
+      raw.write(Buffer.concat([get(1, "/stop?now&exit"), get(3, "/hello")]));
+      expect((await raw.body(3)).toString()).toBe("hello");
+      expect((await raw.body(1)).toString()).toBe("stopping");
+      expect(await raw.finalGoaway()).toEqual({ lastStreamId: 3, code: 0 });
+      await raw.waitForClose();
+      expect(raw.goaways()).toEqual([
+        { lastStreamId: GOAWAY_NOTICE, code: 0 },
+        { lastStreamId: 3, code: 0 },
+      ]);
+      // The fixture exits when stop() resolves.
+      expect(await fx.proc.exited).toBe(0);
+    });
+
+    test("an idle connection stays open for the request that crossed the first GOAWAY", async () => {
+      await using fx = await startFixture({ tls: false });
+      const raw = await RawH2.connect(fx.port, false, { ackPings: false });
+      await raw.waitFor(f => f.type === T.SETTINGS && (f.flags & F.ACK) !== 0);
+      const session = await connectH2(fx.port, false);
+      expect((await request(session, { ":path": "/stop?exit" })).body.toString()).toBe("stopping");
+      const ping = await stopPing(raw);
+      // The ACK of some other PING says nothing about the GOAWAY.
+      raw.write(Buffer.concat([frame(T.PING, F.ACK, 0, Buffer.alloc(8, 1)), get(1, "/hello")]));
+      expect((await raw.body(1)).toString()).toBe("hello");
+      expect(raw.goaways()).toEqual([{ lastStreamId: GOAWAY_NOTICE, code: 0 }]);
+      raw.write(Buffer.concat([frame(T.PING, F.ACK, 0, ping.payload), get(3, "/hello")]));
+      expect(await raw.finalGoaway()).toEqual({ lastStreamId: 1, code: 0 });
+      await raw.waitForClose();
+      expect({ goaways: raw.goaways(), answeredStream3: raw.frames.some(f => f.streamId === 3) }).toEqual({
+        goaways: [
+          { lastStreamId: GOAWAY_NOTICE, code: 0 },
+          { lastStreamId: 1, code: 0 },
+        ],
+        answeredStream3: false,
+      });
+      expect(await fx.proc.exited).toBe(0);
+    });
+
+    test("the client's own GOAWAY ends the wait for the PING ACK", async () => {
+      await using fx = await startFixture({ tls: false });
+      const raw = await RawH2.connect(fx.port, false, { ackPings: false });
+      await raw.waitFor(f => f.type === T.SETTINGS && (f.flags & F.ACK) !== 0);
+      const session = await connectH2(fx.port, false);
+      expect((await request(session, { ":path": "/stop?exit" })).body.toString()).toBe("stopping");
+      await stopPing(raw);
+      raw.write(Buffer.concat([frame(T.GOAWAY, 0, 0, Buffer.alloc(8)), get(1, "/hello")]));
+      expect(await raw.finalGoaway()).toEqual({ lastStreamId: 0, code: 0 });
+      await raw.waitForClose();
+      expect({ goaways: raw.goaways(), answeredStream1: raw.frames.some(f => f.streamId === 1) }).toEqual({
+        goaways: [
+          { lastStreamId: GOAWAY_NOTICE, code: 0 },
+          { lastStreamId: 0, code: 0 },
+        ],
+        answeredStream1: false,
+      });
+      expect(await fx.proc.exited).toBe(0);
+    });
+
+    test("a client that sent GOAWAY before the stop gets one GOAWAY", async () => {
+      await using fx = await startFixture({ tls: false });
+      const raw = await RawH2.connect(fx.port, false);
+      await raw.waitFor(f => f.type === T.SETTINGS && (f.flags & F.ACK) !== 0);
+      raw.headers(1, baseHeaders("/echo", "POST"), F.END_HEADERS);
+      raw.write(frame(T.GOAWAY, 0, 0, Buffer.alloc(8)));
+      raw.headers(3, baseHeaders("/stop"));
+      expect(await raw.goaway()).toEqual({ lastStreamId: 3, code: 0 });
+      raw.write(frame(T.DATA, F.END_STREAM, 1, Buffer.from("slow")));
+      expect((await raw.body(1)).toString()).toBe("slow");
+      await raw.waitForClose();
+      expect(raw.goaways()).toEqual([{ lastStreamId: 3, code: 0 }]);
+      raw.close();
+    });
+
+    test("an idle timeout during the wait sends the second GOAWAY", async () => {
+      await using fx = await startFixture({ tls: false, idleTimeout: 4 });
+      const raw = await RawH2.connect(fx.port, false, { ackPings: false });
+      await raw.waitFor(f => f.type === T.SETTINGS && (f.flags & F.ACK) !== 0);
+      const session = await connectH2(fx.port, false);
+      // The sweeps time the silent connection out well before the PING's deadline.
+      expect((await request(session, { ":path": "/stop?sweeps=3" })).body.toString()).toBe("stopping");
+      await raw.waitForClose();
+      expect(raw.goaways()).toEqual([
+        { lastStreamId: GOAWAY_NOTICE, code: 0 },
+        { lastStreamId: 0, code: 0 },
+      ]);
+    });
+
+    // The request and the PING ACK are in the socket's buffer when the deadline passes, unread.
+    test("a thread that is busy past the deadline reads what the client sent before it", async () => {
+      await using fx = await startFixture({ tls: false });
+      const raw = await RawH2.connect(fx.port, false, { ackPings: false });
+      await raw.waitFor(f => f.type === T.SETTINGS && (f.flags & F.ACK) !== 0);
+      raw.headers(1, baseHeaders("/stop?now&exit&block=1200"));
+      const ping = await stopPing(raw);
+      raw.write(Buffer.concat([get(3, "/hello"), frame(T.PING, F.ACK, 0, ping.payload)]));
+      expect((await raw.body(3)).toString()).toBe("hello");
+      expect(await raw.finalGoaway()).toEqual({ lastStreamId: 3, code: 0 });
+      await raw.waitForClose();
+      expect(await fx.proc.exited).toBe(0);
+    });
+
+    // With idleTimeout 0 nothing else closes the connection.
+    test("a client that never answers the PING gets the second GOAWAY anyway, whatever else it sends", async () => {
+      await using fx = await startFixture({ tls: false, idleTimeout: 0 });
+      const raw = await RawH2.connect(fx.port, false, { ackPings: false });
+      await raw.waitFor(f => f.type === T.SETTINGS && (f.flags & F.ACK) !== 0);
+      const session = await connectH2(fx.port, false);
+      expect((await request(session, { ":path": "/stop?exit" })).body.toString()).toBe("stopping");
+      expect(await raw.goaway()).toEqual({ lastStreamId: GOAWAY_NOTICE, code: 0 });
+      const isFinal = () => raw.goaways().length === 2;
+      let sent = 0;
+      for (let id = 1; !isFinal(); id += 2) {
+        raw.write(Buffer.concat([get(id, "/hello"), frame(T.PING, 0, 0, Buffer.alloc(8))]));
+        sent = id;
+        await raw.waitFor(f => isFinal() || (f.type === T.DATA && f.streamId === id && (f.flags & F.END_STREAM) !== 0));
+      }
+      await raw.waitForClose();
+      const [, final] = raw.goaways();
+      const answered = (id: number) =>
+        raw.frames.some(f => f.type === T.DATA && f.streamId === id && (f.flags & F.END_STREAM) !== 0);
+      const ids = Array.from({ length: (sent + 1) / 2 }, (_, i) => 2 * i + 1);
+      expect({
+        code: final.code,
+        unanswered: ids.filter(id => id <= final.lastStreamId && !answered(id)),
+        answeredPastTheLast: raw.frames.filter(f => f.streamId > final.lastStreamId).map(f => f.streamId),
+      }).toEqual({ code: 0, unanswered: [], answeredPastTheLast: [] });
+      expect(final.lastStreamId).toBeGreaterThanOrEqual(sent - 2);
+      expect(await fx.proc.exited).toBe(0);
+    });
+
+    test("stop(true) after stop() sends the second GOAWAY with the last stream and closes", async () => {
+      await using fx = await startFixture({ tls: false });
+      const raw = await RawH2.connect(fx.port, false, { ackPings: false });
+      await raw.waitFor(f => f.type === T.SETTINGS && (f.flags & F.ACK) !== 0);
+      raw.headers(1, baseHeaders("/abort"));
+      raw.headers(3, baseHeaders("/stop"));
+      expect(await raw.goaway()).toEqual({ lastStreamId: GOAWAY_NOTICE, code: 0 });
+      fx.proc.stdin.end();
+      await raw.waitForClose();
+      expect(raw.goaways()).toEqual([
+        { lastStreamId: GOAWAY_NOTICE, code: 0 },
+        { lastStreamId: 3, code: 0 },
+      ]);
+      await fx.proc.exited;
+      raw.close();
+    });
+
+    test("a connection error after stop() sends its own code in the second GOAWAY", async () => {
+      await using fx = await startFixture({ tls: false });
+      const raw = await RawH2.connect(fx.port, false, { ackPings: false });
+      await raw.waitFor(f => f.type === T.SETTINGS && (f.flags & F.ACK) !== 0);
+      raw.headers(1, baseHeaders("/stop"));
+      await stopPing(raw);
+      // A PING on a stream is a connection error (§6.7).
+      raw.write(frame(T.PING, 0, 1, Buffer.alloc(8)));
+      expect(await raw.finalGoaway()).toEqual({ lastStreamId: 1, code: 1 });
+      await raw.waitForClose();
+      expect(raw.goaways().length).toBe(2);
+      raw.close();
+    });
+
+    // The first GOAWAY alone doesn't tell a client which requests it can send again.
+    test.each([
+      ["process.exit()", "server.stop(); process.exit(0);"],
+      ["nothing else keeps the process alive", "server.unref(); server.stop();"],
+    ])("a process that exits during the wait sends the second GOAWAY first: %s", async (_name, stop) => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const server = Bun.serve({
+            port: 0,
+            hostname: "127.0.0.1",
+            http2: true,
+            fetch(req) {
+              const { pathname } = new URL(req.url);
+              if (pathname === "/hang") return new Promise(() => {});
+              if (pathname === "/stop") { ${stop} }
+              return new Response("ok");
+            },
+          });
+          console.log(server.port);`,
+        ],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const stderr = proc.stderr.text();
+      const reader = proc.stdout.getReader();
+      const decoder = new TextDecoder();
+      let stdout = "";
+      while (!stdout.includes("\n")) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        stdout += decoder.decode(value, { stream: true });
+      }
+      const port = Number(stdout);
+      const clients = await Promise.all([0, 1, 2].map(() => RawH2.connect(port, false, { ackPings: false })));
+      await Promise.all(clients.map(raw => raw.waitFor(f => f.type === T.SETTINGS && (f.flags & F.ACK) !== 0)));
+      const [busy, idle, stopper] = clients;
+      busy.headers(1, baseHeaders("/hang"));
+      busy.headers(3, baseHeaders("/ok"));
+      await busy.body(3);
+      stopper.headers(1, baseHeaders("/stop"));
+      await Promise.all(clients.map(raw => raw.waitForClose()));
+      const notice = { lastStreamId: GOAWAY_NOTICE, code: 0 };
+      expect(idle.goaways()).toEqual([notice, { lastStreamId: 0, code: 0 }]);
+      // Windows resets a connection that the exit cuts off with a stream open, and the reset can drop what the client hasn't read.
+      if (!isWindows) {
+        expect({ busy: busy.goaways(), stopper: stopper.goaways() }).toEqual({
+          busy: [notice, { lastStreamId: 3, code: 0 }],
+          stopper: [notice, { lastStreamId: 1, code: 0 }],
+        });
+      }
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        stdout += decoder.decode(value, { stream: true });
+      }
+      expect({ stdout, stderr: await stderr, exitCode: await proc.exited }).toEqual({
+        stdout: port + "\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+  });
+
+  // Until the wait is over the loop calls into the server's HTTP/2 context on every iteration.
+  test("a server that is freed while its stop() waits for a PING ACK leaves the loop alone", async () => {
+    const src = `
+      const net = require("node:net");
+      const { once } = require("node:events");
+      const { stat } = require("node:fs/promises");
+      let server = Bun.serve({ port: 0, hostname: "127.0.0.1", http2: true, idleTimeout: 0, fetch: () => new Response("ok") });
+      const socket = net.connect(server.port, "127.0.0.1");
+      socket.on("error", () => {});
+      await once(socket, "connect");
+      socket.write("PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n");
+      socket.write(Buffer.from([0, 0, 0, 4, 0, 0, 0, 0, 0]));
+      await once(socket, "data");
+      // Back from the thread pool each time, so that no loop iteration comes between the stops and the collection.
+      await stat(process.execPath);
+      (() => {
+        server.stop();
+        server.stop(true);
+      })();
+      server = undefined;
+      for (let i = 0; i < 4; i++) {
+        Bun.gc(true);
+        await stat(process.execPath);
+      }
+      console.log("done");
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", src], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, code] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr }).toEqual({ stdout: "done\n", stderr: "" });
+    expect(code).toBe(0);
   });
 
   // Such a connection is still an HTTP/1 socket when stop() sends GOAWAY to the HTTP/2 connections.
@@ -402,7 +687,7 @@ describe.concurrent("Bun.serve http2 lifecycle", () => {
         raw.write(frame(T.PING, 0, 0, Buffer.from("8 bytes!")));
         raw.socket.resume();
         expect((await raw.body(1)).length).toBe(size);
-        expect(await raw.goaway()).toEqual({ lastStreamId: 1, code: 0 });
+        expect(await raw.finalGoaway()).toEqual({ lastStreamId: 1, code: 0 });
         await raw.waitForClose();
         // The fixture exits when stop() resolves.
         expect(await fx.proc.exited).toBe(0);

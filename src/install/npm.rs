@@ -122,8 +122,7 @@ pub fn whoami(manager: &mut PackageManager) -> Result<Vec<u8>, WhoamiError> {
     };
 
     if res.status_code() >= 400 {
-        const OTP_RESPONSE: bool = false;
-        response_error::<OTP_RESPONSE>(href, &res, None, &mut response_buf)?;
+        response_error(href, &res, RegistryRequest::NoPackage, &mut response_buf)?;
     }
 
     if let Some(notice) = res.header_if_other_is_absent(b"npm-notice", b"x-local-cache") {
@@ -161,11 +160,29 @@ pub fn whoami(manager: &mut PackageManager) -> Result<Vec<u8>, WhoamiError> {
     Ok(username.to_vec())
 }
 
-pub fn response_error<const OTP_RESPONSE: bool>(
+/// The request whose failure [`response_error`] reports. The status alone does not say what a
+/// 404 is about.
+#[derive(Clone, Copy)]
+pub enum RegistryRequest<'a> {
+    /// The `PUT` that publishes `name@version`. It always carries credentials.
+    Publish {
+        name: &'a [u8],
+        version: &'a [u8],
+        /// The registry that the credentials are for.
+        registry: &'a [u8],
+        /// The request carried a one-time password.
+        otp_sent: bool,
+    },
+    /// The `GET` of the manifest of `name`.
+    Manifest { name: &'a [u8] },
+    /// The URL is not a package's: `/-/whoami`, a tarball, the `doneUrl` of a web login.
+    NoPackage,
+}
+
+pub fn response_error(
     url: &[u8],
     res: &bun_http::HTTPResponseMetadata,
-    // `<name>@<version>`
-    pkg_id: Option<(&[u8], &[u8])>,
+    request: RegistryRequest<'_>,
     response_body: &mut MutableString,
 ) -> Result<core::convert::Infallible, AllocError> {
     let message: Option<Vec<u8>> = 'message: {
@@ -198,27 +215,53 @@ pub fn response_error<const OTP_RESPONSE: bool>(
         bun_fmt::EscapeControlChars(bun_fmt::redacted_npm_url(url)),
     );
 
-    if res.status_code() == 404
-        && let Some((package_name, package_version)) = pkg_id
-    {
-        bun_core::pretty_errorln!(
-            "\n - '{}@{}' does not exist in this registry",
-            bun_fmt::escape_control_chars(package_name),
-            bun_fmt::escape_control_chars(package_version),
-        );
-    } else if let Some(msg) = &message {
-        if OTP_RESPONSE {
-            if res.status_code() == 401
-                && strings::contains(
-                    msg,
-                    b"You must provide a one-time pass. Upgrade your client to npm@latest in order to use 2FA.",
-                )
-            {
-                bun_core::pretty_errorln!("\n - Received invalid OTP");
-                Global::crash();
-            }
+    if let Some(msg) = &message {
+        if res.status_code() == 401
+            && matches!(request, RegistryRequest::Publish { otp_sent: true, .. })
+            && strings::contains(
+                msg,
+                b"You must provide a one-time pass. Upgrade your client to npm@latest in order to use 2FA.",
+            )
+        {
+            bun_core::pretty_errorln!("\n - Received invalid OTP");
+            Global::crash();
         }
         bun_core::pretty_errorln!("\n - {}", bun_fmt::escape_control_chars(msg));
+    }
+
+    if res.status_code() == 404 {
+        // A registry also answers 404 for a package that the credentials may not read or write,
+        // so a 404 does not prove that the package is absent.
+        let not_found_or_no_permission = |id: core::fmt::Arguments<'_>| {
+            bun_core::pretty_errorln!(
+                "\n - '{}' could not be found or you do not have permission to access it",
+                id,
+            );
+        };
+        match request {
+            RegistryRequest::Publish {
+                name,
+                version,
+                registry,
+                ..
+            } => {
+                not_found_or_no_permission(format_args!(
+                    "{}@{}",
+                    bun_fmt::escape_control_chars(name),
+                    bun_fmt::escape_control_chars(version),
+                ));
+                Output::print_error("\n");
+                bun_core::note!(
+                    "check that the credentials for {} are valid and have write access to '{}'",
+                    bun_fmt::EscapeControlChars(bun_fmt::redacted_npm_url(registry)),
+                    bun_fmt::escape_control_chars(name),
+                );
+            }
+            RegistryRequest::Manifest { name } => {
+                not_found_or_no_permission(format_args!("{}", bun_fmt::escape_control_chars(name)));
+            }
+            RegistryRequest::NoPackage => {}
+        }
     }
 
     Global::crash();

@@ -1044,7 +1044,10 @@ fn registry_get(
     };
     if res.status_code() >= 400 {
         Status::clear();
-        npm::response_error::<false>(display_url, &res, manifest_of, &mut response_buf)?;
+        let request = manifest_of.map_or(npm::RegistryRequest::NoPackage, |(name, _)| {
+            npm::RegistryRequest::Manifest { name }
+        });
+        npm::response_error(display_url, &res, request, &mut response_buf)?;
     }
     Ok(response_buf)
 }

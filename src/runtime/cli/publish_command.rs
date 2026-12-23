@@ -850,16 +850,23 @@ impl PublishCommand {
             Global::crash();
         };
 
+        let publish_request = |otp_sent: bool| Npm::RegistryRequest::Publish {
+            name: &ctx.package_name,
+            version: &ctx.package_version,
+            registry: &registry_href,
+            otp_sent,
+        };
+
         if !prompt_for_otp {
-            Npm::response_error::<false>(
+            Npm::response_error(
                 publish_url.href,
                 &res,
-                Some((&ctx.package_name, &ctx.package_version)),
+                publish_request(false),
                 &mut response_buf,
             )?;
         }
 
-        let otp = Self::get_otp(manager, ctx, registry, &mut response_buf)?;
+        let otp = Self::get_otp(manager, registry, &mut response_buf)?;
 
         let otp_headers = Self::construct_publish_headers(
             manager,
@@ -880,10 +887,10 @@ impl PublishCommand {
         let otp_res = Self::send_or_crash(otp_req, &mut response_buf, "failed to publish package")?;
 
         if otp_res.status_code() >= 400 {
-            Npm::response_error::<true>(
+            Npm::response_error(
                 publish_url.href,
                 &otp_res,
-                Some((&ctx.package_name, &ctx.package_version)),
+                publish_request(true),
                 &mut response_buf,
             )?;
         }
@@ -921,7 +928,6 @@ impl PublishCommand {
 
     fn get_otp(
         manager: &PackageManager,
-        ctx: &Context,
         registry: &Npm::Registry::Scope,
         response_buf: &mut MutableString,
     ) -> Result<Box<[u8]>, AllocError> {
@@ -1066,10 +1072,10 @@ impl PublishCommand {
                         return Ok(token.into());
                     }
                     _ => {
-                        Npm::response_error::<false>(
+                        Npm::response_error(
                             done_url.href,
                             &res,
-                            Some((&ctx.package_name, &ctx.package_version)),
+                            Npm::RegistryRequest::NoPackage,
                             response_buf,
                         )?;
                     }

@@ -765,6 +765,118 @@ describe.concurrent("the registry's npm-notice is printed", () => {
   });
 });
 
+// A registry also answers 404 when the credentials may not write the package, so that it does not reveal which
+// packages exist. registry.npmjs.org answers the PUT of an invalid token with 404 `{"error":"Not found"}`.
+describe.concurrent("a 404 from the registry", () => {
+  const pkg = { name: "@scope/exists-pkg", version: "0.1.7" };
+  const pathname = "/@scope%2fexists-pkg";
+
+  /** What `bun publish` prints for a PUT that the registry answers with 404, after the registry's own `error`. */
+  const putRefused = (port: number) =>
+    `\n - '@scope/exists-pkg@0.1.7' could not be found or you do not have permission to access it\n` +
+    `\nnote: check that the credentials for http://localhost:${port}/ are valid and have write access to '@scope/exists-pkg'\n`;
+
+  function packageDir(mock: MockRegistry) {
+    return tempDir("publish-404", { "package.json": JSON.stringify(pkg), "bunfig.toml": mockBunfig(mock) });
+  }
+
+  test.each([
+    [
+      "the body the npm registry sends",
+      () => Response.json({ error: "Not found" }, { status: 404 }),
+      "\n - Not found\n",
+    ],
+    ["a body that is not JSON", () => new Response("<h1>Not Found</h1>", { status: 404 }), ""],
+    ["a JSON body without `error`", () => Response.json({ ok: false }, { status: 404 }), ""],
+  ])("to the PUT, with %s, is not reported as a package that does not exist", async (_, notFound, registryError) => {
+    // The package exists: a GET of the same URL is answered with 200.
+    using mock = mockRegistry(req => (req.method === "PUT" ? notFound() : Response.json({ name: pkg.name })));
+    using dir = packageDir(mock);
+
+    const { err, exitCode } = await publish(env, String(dir));
+    expect(err).toBe(
+      `\n404 Not Found: http://localhost:${mock.port}${pathname}\n${registryError}${putRefused(mock.port)}`,
+    );
+    expect(mock.requests).toEqual([request("PUT", pathname)]);
+    expect(exitCode).toBe(1);
+  });
+
+  /** Asks for a web login on the first PUT. `done` answers the poll, `withOtp` answers the PUT that has the OTP. */
+  function webLogin404(done: () => Response, withOtp: () => Response) {
+    return mockRegistry((req, recorded, mock) => {
+      if (req.method === "PUT") {
+        if (recorded.otp !== null) return withOtp();
+        return Response.json(
+          { authUrl: `http://localhost:${mock.port}/auth`, doneUrl: `http://localhost:${mock.port}/done` },
+          { status: 401, headers: { "www-authenticate": "OTP" } },
+        );
+      }
+      return done();
+    });
+  }
+
+  test("to the PUT that carries the one-time password", async () => {
+    using mock = webLogin404(
+      () => Response.json({ token: "otp-404" }),
+      () => Response.json({ error: "Not found" }, { status: 404 }),
+    );
+    using dir = packageDir(mock);
+
+    const { err, exitCode } = await publish(env, String(dir));
+    expect(err).toBe(
+      `\n404 Not Found: http://localhost:${mock.port}${pathname}\n\n - Not found\n${putRefused(mock.port)}`,
+    );
+    expect(mock.requests).toEqual([
+      request("PUT", pathname),
+      request("GET", "/done"),
+      request("PUT", pathname, { authType: "legacy", otp: "otp-404" }),
+    ]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("to the poll of a web login says nothing about the package", async () => {
+    using mock = webLogin404(
+      () => Response.json({ error: "login session expired" }, { status: 404 }),
+      () => new Response("unexpected PUT", { status: 500 }),
+    );
+    using dir = packageDir(mock);
+
+    const { err, exitCode } = await publish(env, String(dir));
+    expect(err).toBe(`\n404 Not Found: http://localhost:${mock.port}/done\n\n - login session expired\n`);
+    expect(mock.requests).toEqual([request("PUT", pathname), request("GET", "/done")]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("to `bun pm whoami` says nothing about a package", async () => {
+    using mock = mockRegistry(() => Response.json({ error: "Not found" }, { status: 404 }));
+    using dir = packageDir(mock);
+
+    await using proc = spawn({
+      cmd: [bunExe(), "pm", "whoami"],
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+      stdin: "ignore",
+      env,
+    });
+    const [out, err, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(err).toBe(`\n404 Not Found: http://localhost:${mock.port}/-/whoami\n\n - Not found\n`);
+    expect(out).toBe("");
+    expect(exitCode).toBe(1);
+  });
+
+  test.each(unprintable)("prints %s in the registry's error escaped", async (_, raw, spelled) => {
+    using mock = mockRegistry(() => Response.json({ error: `no${raw}pe` }, { status: 404 }));
+    using dir = packageDir(mock);
+
+    const { err, exitCode } = await publish(env, String(dir));
+    expect(err).toBe(
+      `\n404 Not Found: http://localhost:${mock.port}${pathname}\n\n - no${spelled}pe\n${putRefused(mock.port)}`,
+    );
+    expect(exitCode).toBe(1);
+  });
+});
+
 describe.concurrent("can publish with only _auth from .npmrc", () => {
   // npm forwards whatever `_auth` holds as `Basic <value>`, decodable or not.
   test.each([

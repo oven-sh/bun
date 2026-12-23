@@ -377,8 +377,12 @@ in = [
     "stopped_builds::handle_interruption", "current_work::describe_*",
 ]
 effects = ["allocate", "lock", "reenter"]
-# Its `OnceLock` is set before there is any work to describe.
-stops-at = ["current_work::milliseconds_now"]
+stops-at = [
+    # Its `OnceLock` is set before there is any work to describe.
+    "current_work::milliseconds_now",
+    # Windows runs the handler on a thread of its own.
+    "sync_io::write_after_crash",
+]
 
 # The collector and the heap snapshot ask for these.
 [[mordant.effects.never]]

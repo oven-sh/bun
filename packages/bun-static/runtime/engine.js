@@ -507,7 +507,7 @@ function bridge(roots, units, open) {
   /** How many early ones in a row have freed little. */
   let misses = 0;
   /** A closed program only collects early once a trace has freed much. */
-  let expectsCycles = !!open;
+  let isEager = !!open;
   /** This also frees cycles through both heaps. Their static half goes at once, or with the next collection. */
   function collectBoth(atOnce, keepsKeys = false) {
     const [edges, linked] = [new WeakMap(), []];
@@ -523,7 +523,7 @@ function bridge(roots, units, open) {
     for (const id of linked) if (wrapperAt(id)) binding.handlerOf(wrapperAt(id)).edges = undefined;
     const before = weight();
     request(Op.SWEEP, atOnce);
-    expectsCycles ||= linked.length > 0 && before - weight() > EARLY_ALLOWANCE;
+    isEager ||= linked.length > 0 && before - weight() > EARLY_ALLOWANCE;
     fullLimit = (lastingWeight = weight()) + ALLOWANCE + (visited + loose) / (hasLightCycles ? 4 : 2);
     // A megabyte that stays takes about a millisecond. The more there are, the longer the pause, and the less some garbage matters.
     // Loose objects are visited twice to find them, and twice to mark them.
@@ -578,10 +578,10 @@ function bridge(roots, units, open) {
   let isFullNext = false;
   /** The last full collection has not swept the engine's heap. */
   let isSweepNext = false;
-  /** Whether nearly all that the tables have gained outlasts a sweep. Without cycles, the handles go. */
-  function sweepsLittle() {
+  /** Whether half of what the tables have gained outlasts a sweep, or in large heaps any of it. Without cycles, the handles go. */
+  function sweepsLittle(sizeOfHeaps) {
     const before = weight();
-    return (request(Op.SWEEP), 16 * (before - weight()) < before - lastingWeight);
+    return (request(Op.SWEEP), (sizeOfHeaps < SMALL_HEAPS ? 2 : 1) * (before - weight()) < before - lastingWeight);
   }
   /** Small heaps are collected together long before `relieve` would. By then, most of both would be garbage that the other one holds. */
   function pace(hasHeapGrown, sizeOfHeaps, haveSurvivorsGrown) {
@@ -589,7 +589,7 @@ function bridge(roots, units, open) {
     // See relieve_both in static_tier/pressure.h.
     if (sizeOfHeaps === undefined) return (request(Op.SWEEP), collectBoth(true));
     // The heap of the engine may be held by a few light cycles.
-    if (haveSurvivorsGrown && !keepsWrappers() && sweepsLittle()) {
+    if (haveSurvivorsGrown && !keepsWrappers() && sweepsLittle(sizeOfHeaps)) {
       (collectBoth(true, true), (isFullNext = isSweepNext = false));
       return lastingWeight + EARLY_ALLOWANCE;
     }
@@ -597,7 +597,7 @@ function bridge(roots, units, open) {
       ((isSweepNext = false), binding.sweep());
       if (!hasHeapGrown) return lastingWeight + EARLY_ALLOWANCE;
     }
-    const mayBeEarly = expectsCycles && !keepsWrappers() && sizeOfHeaps < SMALL_HEAPS;
+    const mayBeEarly = isEager && !keepsWrappers() && sizeOfHeaps < SMALL_HEAPS;
     const start = nanoseconds();
     if (mayBeEarly && !hasHeapGrown && (isFullNext || start > paidAt)) {
       // Without cycles, this is enough.

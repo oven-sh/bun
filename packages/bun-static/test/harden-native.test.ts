@@ -159,6 +159,18 @@ describe.each(Object.entries(MODES))("%s", (_, flags) => {
     flags,
     "67108865\n3\n67108865\n4\n",
   );
+  if (!isASAN)
+    check(
+      "the largest arrays leave no half of a message, whether or not they can be made",
+      `import { runInThisContext } from "node:vm";
+      const [size, result] = [runInThisContext("(a, x, b) => a + x.length + b"), runInThisContext("f => f().length")];
+      for (const length of [2 ** 28, 2 ** 29 - 1, 2 ** 29 + 1]) {
+        const large = () => new Float64Array(length + zero);
+        for (const work of [() => size("<", large(), ">"), () => size(1, "abc", 2), () => result(large), () => result(() => new Uint8Array(4))])
+          try { console.log(work()); } catch (error) { console.log(error.name); }
+      }`,
+      flags,
+    );
 });
 
 check(

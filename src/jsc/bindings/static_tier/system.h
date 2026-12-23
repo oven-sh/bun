@@ -365,10 +365,18 @@ static P url_as_given(P s) {
     if (text[at - 1] == '/' || !(eats('.') || eats('%'))) return 0;
   return s;
 }
+// The parser's buffer grows many times. If memory is short, malloc gives back each former one at once.
+struct EagerPurging {
+  static constexpr int PURGE_DELAY = 15;
+  long delay = 0;
+  EagerPurging(P text) { if (UNLIKELY(LEN(text) > HUGE_TEXT) && is_much(9ul * LEN(text))) consider_scavenger(), delay = mi_option_get(PURGE_DELAY), mi_option_set(PURGE_DELAY, 0); }
+  ~EagerPurging() { if (UNLIKELY(delay)) mi_option_set(PURGE_DELAY, delay); }
+};
 static P url_parse_fully(P text, P base, B has_base) {
   // The parser only keeps a text that needs no escapes. For another, it takes many times the memory.
   B is_lent = UNLIKELY(LEN(text) > HUGE_TEXT) && !view_of(text).containsOnlyASCII();
   if (is_lent) expect_memory(24ul * LEN(text));
+  EagerPurging eagerly(text);
   String given = is_lent ? view_of(text).toStringWithoutCopying() : text_of(text);
   StringImpl* url = Bun__StaticTier__parseURL(given.impl(), has_base ? text_of(base).impl() : 0);
   if (is_lent && !given.impl()->hasOneRef()) url = Bun__StaticTier__parseURL(text_of(text).impl(), has_base ? text_of(base).impl() : 0);
@@ -420,6 +428,7 @@ static P url_part(P href, u64 part, B changes, P given) {
     if (P cut = url_cut(href, part)) return cut;
   if (!last_url || StringView(*last_url) != view_of(href))
     if (!url_parse_fully(href, EMPTY, false)) die("unsupported: a URL that does not parse again");
+  EagerPurging eagerly(given);
   StringImpl* result = changes ? Bun__StaticTier__changeURL(part, text_of(given).impl()) : Bun__StaticTier__partOfURL(part);
   if (!result) die("out of memory");
   if (!changes) return str_of(*result);

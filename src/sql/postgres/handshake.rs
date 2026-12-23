@@ -1,7 +1,5 @@
 //! From the dial to the first ReadyForQuery: TLS negotiation, StartupMessage, authentication.
 
-use std::borrow::Cow;
-
 use bstr::BStr;
 use bun_boringssl::c::{self as boringssl, SSL};
 use bun_core::fmt::bytes_to_hex_lower_string as hex;
@@ -98,23 +96,65 @@ impl Drop for ConnectionStrings {
 }
 
 /// What the connection fails with.
-pub struct Refusal {
-    pub error: AnyPostgresError,
-    pub message: Cow<'static, str>,
+#[derive(Debug, Copy, Clone, thiserror::Error)]
+pub enum Refusal {
+    #[error("Failed to read data")]
+    Read(#[from] AnyPostgresError),
+    #[error("Server does not support SSL")]
+    NoTls,
+    #[error("channel binding required, but server authenticated client without channel binding")]
+    AuthenticatedUnbound,
+    #[error("channel binding required but not supported by server's authentication request")]
+    MethodCannotBind,
+    #[error("channel binding required, but SSL not in use")]
+    BindingNeedsTls,
+    #[error(
+        "channel binding is required, but server did not offer an authentication method that supports channel binding"
+    )]
+    BindingNotOffered,
+    #[error(
+        "server offered SCRAM-SHA-256-PLUS authentication over a non-SSL connection. channelBinding: \"disable\" connects without channel binding"
+    )]
+    BindingOfferedWithoutTls,
+    #[error(
+        "could not get the hash of the server's certificate for channel binding: its signature algorithm doesn't specify a digest. Pass channelBinding: \"disable\" to connect without channel binding"
+    )]
+    NoCertificateHash,
+    #[error("none of the server's SASL authentication mechanisms are supported")]
+    NoKnownMechanism,
+    #[error(
+        "SCRAM-SHA-256 iteration count {0} is out of range: it must be between 4096 and 10000000"
+    )]
+    IterationCount(u32),
+    #[error("The server did not return the correct signature")]
+    WrongSignature,
+    #[error("Kerberos V5 authentication is not supported")]
+    KerberosV5,
+    #[error("GSSAPI authentication is not supported")]
+    Gssapi,
+    #[error("SSPI authentication is not supported")]
+    Sspi,
+    #[error("Unknown authentication method")]
+    UnknownMethod,
 }
 
-impl From<AnyPostgresError> for Refusal {
-    fn from(error: AnyPostgresError) -> Refusal {
-        Refusal {
-            error,
-            message: "Failed to read data".into(),
+impl Refusal {
+    pub fn error(self) -> AnyPostgresError {
+        match self {
+            Self::Read(error) => error,
+            Self::NoTls => TLSNotAvailable,
+            Self::AuthenticatedUnbound
+            | Self::MethodCannotBind
+            | Self::BindingNeedsTls
+            | Self::BindingNotOffered => ChannelBindingRequired,
+            Self::BindingOfferedWithoutTls | Self::NoCertificateHash => ChannelBindingFailed,
+            Self::NoKnownMechanism => SASLNoKnownMechanism,
+            Self::IterationCount(_) => SASLIterationCountOutOfRange,
+            Self::WrongSignature => SASL_SIGNATURE_MISMATCH,
+            Self::KerberosV5 | Self::Gssapi | Self::Sspi => UNSUPPORTED_AUTHENTICATION_METHOD,
+            Self::UnknownMethod => UNKNOWN_AUTHENTICATION_METHOD,
         }
     }
-}
-
-fn refuse<T>(error: AnyPostgresError, message: impl Into<Cow<'static, str>>) -> Result<T, Refusal> {
-    let message = message.into();
-    Err(Refusal { error, message })
 }
 
 pub enum Phase {
@@ -196,7 +236,7 @@ impl Handshake {
                 Ok(true)
             }
             (b'N', SSLMode::Disable | SSLMode::Prefer) => Ok(false),
-            (b'N', _) => refuse(TLSNotAvailable, "Server does not support SSL"),
+            (b'N', _) => Err(Refusal::NoTls),
             _ => Err(UnexpectedMessage.into()),
         }
     }
@@ -297,15 +337,9 @@ impl Handshake {
             // RFC 5802 §5: the server proves itself first.
             (OK, _, Auth::ScramFirst(_) | Auth::ScramFinal { .. }) => Err(UnexpectedMessage)?,
             (OK, _, Auth::ScramVerified { bound: true }) => Auth::Ok,
-            (OK, ..) if required => refuse(
-                ChannelBindingRequired,
-                "channel binding required, but server authenticated client without channel binding",
-            )?,
+            (OK, ..) if required => Err(Refusal::AuthenticatedUnbound)?,
             (OK, ..) => Auth::Ok,
-            (CLEARTEXT | MD5_HASH, _, Auth::Pending) if required => refuse(
-                ChannelBindingRequired,
-                "channel binding required but not supported by server's authentication request",
-            )?,
+            (CLEARTEXT | MD5_HASH, _, Auth::Pending) if required => Err(Refusal::MethodCannotBind)?,
             (CLEARTEXT, _, Auth::Pending) => {
                 frontend::message(out, b'p', &[self.strings.password(), b"\0"])?;
                 Auth::PasswordSent
@@ -335,31 +369,20 @@ impl Handshake {
                     Some(sent) if boringssl::constant_time_eq(&expected, sent) => {
                         Auth::ScramVerified { bound: *bound }
                     }
-                    _ => refuse(
-                        SASL_SIGNATURE_MISMATCH,
-                        "The server did not return the correct signature",
-                    )?,
+                    _ => Err(Refusal::WrongSignature)?,
                 }
             }
             (CLEARTEXT | MD5_HASH | SASL | SASL_FINAL, ..) => Err(UnexpectedMessage)?,
-            (KERBEROS_V5, ..) => unsupported("Kerberos V5")?,
-            (GSS | GSS_CONTINUE, ..) => unsupported("GSSAPI")?,
-            (SSPI, ..) => unsupported("SSPI")?,
-            _ => refuse(
-                UNKNOWN_AUTHENTICATION_METHOD,
-                "Unknown authentication method",
-            )?,
+            (KERBEROS_V5, ..) => Err(Refusal::KerberosV5)?,
+            (GSS | GSS_CONTINUE, ..) => Err(Refusal::Gssapi)?,
+            (SSPI, ..) => Err(Refusal::Sspi)?,
+            _ => Err(Refusal::UnknownMethod)?,
         };
         if let Phase::Startup(auth) = &mut self.phase {
             *auth = next;
         }
         Ok(out.len() != before)
     }
-}
-
-fn unsupported(method: &str) -> Result<Auth, Refusal> {
-    let message = format!("{method} authentication is not supported");
-    refuse(UNSUPPORTED_AUTHENTICATION_METHOD, message)
 }
 
 fn md5_hex(first: &[u8], second: &[u8]) -> String {
@@ -392,35 +415,20 @@ impl Gs2 {
         let plus = offers(b"SCRAM-SHA-256-PLUS") && binding != ChannelBinding::Disable;
         let required = binding == ChannelBinding::Require;
         match tls {
-            None if required => refuse(
-                ChannelBindingRequired,
-                "channel binding required, but SSL not in use",
-            ),
+            None if required => Err(Refusal::BindingNeedsTls),
             // Something took TLS off. Unlike libpq, not if it was never asked for: a proxy may speak TLS for us.
-            None if plus && asked_for_tls => refuse(
-                ChannelBindingFailed,
-                "server offered SCRAM-SHA-256-PLUS authentication over a non-SSL connection. channelBinding: \"disable\" connects without channel binding",
-            ),
+            None if plus && asked_for_tls => Err(Refusal::BindingOfferedWithoutTls),
             // No fallback: who terminates TLS picks the certificate, and `n` is never refused.
             Some(tls) if plus => {
                 let mut hash = [0; EVP_MAX_MD_SIZE];
                 let certificate = tls.peer_leaf_certificate();
                 match certificate.and_then(|it| it.tls_server_end_point_hash(&mut hash)) {
                     Some(len) => Ok(Gs2::TlsServerEndPoint(hash[..len].to_vec())),
-                    None => refuse(
-                        ChannelBindingFailed,
-                        "could not get the hash of the server's certificate for channel binding: its signature algorithm doesn't specify a digest. Pass channelBinding: \"disable\" to connect without channel binding",
-                    ),
+                    None => Err(Refusal::NoCertificateHash),
                 }
             }
-            Some(_) if required => refuse(
-                ChannelBindingRequired,
-                "channel binding is required, but server did not offer an authentication method that supports channel binding",
-            ),
-            _ if !offers(b"SCRAM-SHA-256") => refuse(
-                SASLNoKnownMechanism,
-                "none of the server's SASL authentication mechanisms are supported",
-            ),
+            Some(_) if required => Err(Refusal::BindingNotOffered),
+            _ if !offers(b"SCRAM-SHA-256") => Err(Refusal::NoKnownMechanism),
             Some(_) if binding == ChannelBinding::Prefer => Ok(Gs2::Y),
             _ => Ok(Gs2::N),
         }
@@ -497,12 +505,7 @@ impl ClientFirst {
             bun_core::fmt::parse_int(server.iterations, 10).map_err(|_| InvalidCharacter)?;
         // The minimum is RFC 7677 §4's. The maximum keeps a server from burning the CPU.
         if !(4096..=10_000_000).contains(&iterations) {
-            refuse(
-                SASLIterationCountOutOfRange,
-                format!(
-                    "SCRAM-SHA-256 iteration count {iterations} is out of range: it must be between 4096 and 10000000"
-                ),
-            )?;
+            Err(Refusal::IterationCount(iterations))?;
         }
         if server.salt.len() > 2048 {
             Err(InvalidMessage)?;

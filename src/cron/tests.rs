@@ -336,11 +336,12 @@ fn task_xml() {
 fn schtasks_failure() {
     assert_eq!(
         schtasks::explain_failure(b" \r\nERROR: x\r\n\x0b\x0c"),
-        b"ERROR: x"
+        Some(schtasks::CreateError::Stderr(b"ERROR: x"[..].into()))
     );
-    assert_eq!(schtasks::explain_failure(b" \r\n"), b"");
+    assert_eq!(schtasks::explain_failure(b" \r\n"), None);
     let sid =
         schtasks::explain_failure(b"ERROR: No mapping between account names and security IDs");
-    assert!(sid.starts_with(b"Failed to register cron job: your Windows account's Security"));
-    assert!(sid.ends_with(b" with: schtasks /create /xml <file> /tn <name> /ru SYSTEM /f"));
+    let sid = sid.unwrap().to_string();
+    assert!(sid.starts_with("Failed to register cron job: your Windows account's Security"));
+    assert!(sid.ends_with(" with: schtasks /create /xml <file> /tn <name> /ru SYSTEM /f"));
 }

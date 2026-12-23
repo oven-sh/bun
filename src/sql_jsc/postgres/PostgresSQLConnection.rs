@@ -221,11 +221,10 @@ impl TimedConnection for PostgresSQLConnection {
 
     fn phase(&self) -> connection_timers::Phase {
         use connection_timers::Phase::{Connected, Connecting, Failed};
+        use connection_timers::Stage::{Dial, Startup};
         match self.state() {
-            Phase::Dialing | Phase::SslRequest { .. } | Phase::TlsHandshake => Connecting(""),
-            Phase::Startup(_) | Phase::CancelSent => {
-                Connecting(" (sent startup message, but never received response)")
-            }
+            Phase::Dialing | Phase::SslRequest { .. } | Phase::TlsHandshake => Connecting(Dial),
+            Phase::Startup(_) | Phase::CancelSent => Connecting(Startup),
             Phase::Ready { .. } => Connected,
             Phase::Closed { .. } => Failed,
         }
@@ -457,8 +456,8 @@ impl PostgresSQLConnection {
         self.fail_with_js_value(postgres_error_to_js(global_object, Some(message), err));
     }
 
-    fn refuse(&self, refusal: &Refusal) {
-        self.fail(refusal.message.as_bytes(), refusal.error);
+    fn refuse(&self, refusal: Refusal) {
+        self.fail(refusal.to_string().as_bytes(), refusal.error());
     }
 
     fn on_close(&self) {
@@ -1338,7 +1337,7 @@ impl PostgresSQLConnection {
             match self.handshake.with_mut(|it| it.on_ssl_reply(reply)) {
                 Ok(true) => self.setup_tls(),
                 Ok(false) => self.start(),
-                Err(refusal) => self.refuse(&refusal),
+                Err(refusal) => self.refuse(refusal),
             }
             return Ok(());
         }
@@ -1432,7 +1431,7 @@ impl PostgresSQLConnection {
                 match replied {
                     Ok(true) => self.flush_data(),
                     Ok(false) => {}
-                    Err(refusal) => self.refuse(&refusal),
+                    Err(refusal) => self.refuse(refusal),
                 }
             }
             b'K' => self

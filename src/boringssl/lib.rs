@@ -708,22 +708,63 @@ impl core::fmt::Display for CanonicalIpList<'_> {
     }
 }
 
-/// Writes Node's `checkServerIdentity` failure reason (lib/tls.js) for the
-/// peer's leaf certificate, e.g. `Host: x. is not in the cert's altnames: …`.
-pub fn write_server_identity_mismatch_reason(
-    ssl_ptr: &mut boring::SSL,
-    hostname: &[u8],
-    out: &mut dyn core::fmt::Write,
-) -> core::fmt::Result {
-    const NO_DNS: &str = "Cert does not contain a DNS name";
+/// What Node's `checkServerIdentity` (lib/tls.js) fails for.
+pub enum IdentityMismatch {
+    NoDnsName,
+    NonCanonicalIp,
+    IpNotListed {
+        host: Box<[u8]>,
+        names: Option<boring::GeneralNames>,
+    },
+    NotInAltNames {
+        host: Box<[u8]>,
+        names: boring::GeneralNames,
+    },
+    NotCommonName {
+        host: Box<[u8]>,
+        common_name: boring::OpensslBytes,
+    },
+}
+
+/// Node.js's `ERR_TLS_CERT_ALTNAME_INVALID` message.
+impl core::fmt::Display for IdentityMismatch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Hostname/IP does not match certificate's altnames: ")?;
+        match self {
+            Self::NoDnsName => f.write_str("Cert does not contain a DNS name"),
+            Self::NonCanonicalIp => f.write_str("Host is a non-canonical IP address"),
+            Self::IpNotListed { host, names } => write!(
+                f,
+                "IP: {} is not in the cert's list: {}",
+                HostName(host),
+                CanonicalIpList(names.as_ref())
+            ),
+            Self::NotInAltNames { host, names } => write!(
+                f,
+                "Host: {}. is not in the cert's altnames: {}",
+                HostName(host),
+                AltNameList(names)
+            ),
+            Self::NotCommonName { host, common_name } => write!(
+                f,
+                "Host: {}. is not cert's CN: {}",
+                HostName(host),
+                NameBytes(common_name)
+            ),
+        }
+    }
+}
+
+/// For a `hostname` that the peer's leaf certificate does not match.
+pub fn server_identity_mismatch(ssl_ptr: &mut boring::SSL, hostname: &[u8]) -> IdentityMismatch {
     let is_shorthand =
         idna_to_ascii(hostname).is_some_and(|ascii| is_ipv4_shorthand(unfqdn(&ascii)));
     let hostname = unfqdn(hostname);
-    let host = HostName(hostname);
+    let host = Box::from(hostname);
     let host_is_ip = bun_core::ip_address::is_ip_host(hostname);
 
     let Some(x509) = ssl_ptr.peer_leaf_certificate() else {
-        return out.write_str(NO_DNS);
+        return IdentityMismatch::NoDnsName;
     };
     let names = match x509.subject_alt_names() {
         boring::SanLookup::Names(names) => Some(names),
@@ -731,30 +772,22 @@ pub fn write_server_identity_mismatch_reason(
     };
 
     if host_is_ip {
-        return write!(
-            out,
-            "IP: {host} is not in the cert's list: {}",
-            CanonicalIpList(names.as_ref())
-        );
+        return IdentityMismatch::IpNotListed { host, names };
     }
     if is_shorthand {
-        return out.write_str("Host is a non-canonical IP address");
+        return IdentityMismatch::NonCanonicalIp;
     }
-    if let Some(names) = &names {
+    if let Some(names) = names {
         if names
             .subject_alt_names()
             .any(|e| matches!(e, boring::SubjectAltName::Dns(_)))
         {
-            return write!(
-                out,
-                "Host: {host}. is not in the cert's altnames: {}",
-                AltNameList(names)
-            );
+            return IdentityMismatch::NotInAltNames { host, names };
         }
     }
     match x509.common_names().next() {
-        Some(cn) => write!(out, "Host: {host}. is not cert's CN: {}", NameBytes(&cn)),
-        None => out.write_str(NO_DNS),
+        Some(common_name) => IdentityMismatch::NotCommonName { host, common_name },
+        None => IdentityMismatch::NoDnsName,
     }
 }
 
@@ -801,14 +834,6 @@ pub fn check_server_identity(ssl_ptr: &mut boring::SSL, hostname: &[u8]) -> bool
     ssl_ptr
         .peer_leaf_certificate()
         .is_some_and(|x509| check_x509_server_identity(x509, hostname))
-}
-
-/// Node.js's `ERR_TLS_CERT_ALTNAME_INVALID` message for the peer's leaf certificate and `hostname`.
-pub fn server_identity_mismatch_message(ssl_ptr: &mut boring::SSL, hostname: &[u8]) -> String {
-    let mut message = String::from("Hostname/IP does not match certificate's altnames: ");
-    // Infallible: the writer is a `String`.
-    let _ = write_server_identity_mismatch_reason(ssl_ptr, hostname, &mut message);
-    message
 }
 
 /// What a client says about the name on the server's certificate, inside the handshake. openssl.cpp's `US_IDENTITY_*`.

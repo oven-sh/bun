@@ -1,2 +1,0 @@
-[bun_runtime]
-"message_matched:src/runtime/valkey_jsc/valkey.rs" = 1

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use bun_valkey::client::{
-    Acked, Attempt, Awaited, Client, Close, Config, Event, Lost, Reason, Sent,
+    Acked, Attempt, Awaited, Client, Close, Config, Event, Lost, Reason, Rejection, Sent,
 };
 use bun_valkey::command::Reply;
 use bun_valkey::listeners::{Name, Undo};
@@ -146,7 +146,7 @@ impl Driver {
 
     fn send_as(&mut self, command: &str, reply: Reply) {
         self.sent += 1;
-        if let Some(reason) = self.client.rejection() {
+        if let Some(reason) = self.client.rejection().map(Rejection::message) {
             self.log.push(format!("refuse #{}: {reason}", self.sent));
             return;
         }
@@ -213,7 +213,8 @@ impl Driver {
                 Event::PatternMessage => "pattern message".into(),
                 Event::Subscribed(it) => acked("subscribed", it),
                 Event::Unsubscribed(it) => acked("unsubscribed", it),
-                Event::Broken { message, error } => {
+                Event::Broken(fault) => {
+                    let (message, error) = (fault.message(), fault.error());
                     self.log
                         .push(format!("broken {error:?} {}", message.escape_ascii()));
                     self.fail();

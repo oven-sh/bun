@@ -135,19 +135,56 @@ fn read_u31(raw: [u8; 4]) -> u32 {
 
 /// A frame its receiver has to answer with GOAWAY or RST_STREAM.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct FrameError {
-    pub code: ErrorCode,
-    /// The stream to reset, or 0 for a connection error.
-    pub stream_id: u32,
-    pub reason: &'static str,
+pub enum FrameError {
+    TooLarge,
+    TooMuchPadding,
+    WrongStream,
+    WrongLength,
+    TruncatedPriority,
+    NoPromisedStreamId,
+    ZeroWindowIncrement { stream_id: u32 },
+    PartialSetting,
+    TooManySettings,
+    SettingOutOfRange(ErrorCode),
 }
 
 impl FrameError {
-    pub const fn connection(code: ErrorCode, reason: &'static str) -> Self {
-        FrameError {
-            code,
-            stream_id: 0,
-            reason,
+    pub const fn code(self) -> ErrorCode {
+        match self {
+            Self::TooLarge
+            | Self::WrongLength
+            | Self::TruncatedPriority
+            | Self::NoPromisedStreamId
+            | Self::PartialSetting => ErrorCode::FRAME_SIZE_ERROR,
+            Self::TooMuchPadding | Self::WrongStream | Self::ZeroWindowIncrement { .. } => {
+                ErrorCode::PROTOCOL_ERROR
+            }
+            Self::TooManySettings => ErrorCode::ENHANCE_YOUR_CALM,
+            Self::SettingOutOfRange(code) => code,
+        }
+    }
+
+    /// The stream to reset, or 0 for a connection error.
+    pub const fn stream_id(self) -> u32 {
+        match self {
+            Self::ZeroWindowIncrement { stream_id } => stream_id,
+            _ => 0,
+        }
+    }
+
+    /// The debug data of the GOAWAY.
+    pub const fn reason(self) -> &'static [u8] {
+        match self {
+            Self::TooLarge => b"frame exceeds SETTINGS_MAX_FRAME_SIZE",
+            Self::TooMuchPadding => b"padding exceeds the frame payload",
+            Self::WrongStream => b"frame on the wrong kind of stream",
+            Self::WrongLength => b"frame has the wrong length for its type",
+            Self::TruncatedPriority => b"HEADERS priority fields are truncated",
+            Self::NoPromisedStreamId => b"PUSH_PROMISE has no promised stream id",
+            Self::ZeroWindowIncrement { .. } => b"WINDOW_UPDATE with 0 increment",
+            Self::PartialSetting => b"SETTINGS length is not a multiple of 6",
+            Self::TooManySettings => b"SETTINGS: too many settings entries",
+            Self::SettingOutOfRange(_) => b"SETTINGS value out of range",
         }
     }
 }
@@ -173,10 +210,7 @@ pub fn next_frame(input: &[u8], max_frame_size: u32) -> Result<NextFrame<'_>, Fr
     };
     let header = FrameHeader::parse(raw);
     if header.length > max_frame_size {
-        return Err(FrameError::connection(
-            ErrorCode::FRAME_SIZE_ERROR,
-            "frame exceeds SETTINGS_MAX_FRAME_SIZE",
-        ));
+        return Err(FrameError::TooLarge);
     }
     Ok(match rest.get(..header.length as usize) {
         Some(payload) => NextFrame::Complete { header, payload },
@@ -207,10 +241,7 @@ pub fn unpadded_range(
     }
     match pad_length {
         Some(pad) if (pad as usize) < length => Ok(1..length - pad as usize),
-        _ => Err(FrameError::connection(
-            ErrorCode::PROTOCOL_ERROR,
-            "padding exceeds the frame payload",
-        )),
+        _ => Err(FrameError::TooMuchPadding),
     }
 }
 
@@ -288,10 +319,7 @@ impl<'a> Frame<'a> {
             T::WindowUpdate | T::AltSvc | T::Origin => false,
         };
         if misplaced {
-            return Err(FrameError::connection(
-                ErrorCode::PROTOCOL_ERROR,
-                "frame on the wrong kind of stream",
-            ));
+            return Err(FrameError::WrongStream);
         }
         let wrong_length = match frame_type {
             T::Priority => payload.len() != 5,
@@ -302,10 +330,7 @@ impl<'a> Frame<'a> {
             _ => false,
         };
         if wrong_length {
-            return Err(FrameError::connection(
-                ErrorCode::FRAME_SIZE_ERROR,
-                "frame has the wrong length for its type",
-            ));
+            return Err(FrameError::WrongLength);
         }
         let end_stream = header.has(flags::END_STREAM);
         let end_headers = header.has(flags::END_HEADERS);
@@ -318,10 +343,7 @@ impl<'a> Frame<'a> {
                 let mut fragment = unpadded(header, payload)?;
                 if header.has(flags::PRIORITY) {
                     let Some(after_priority) = fragment.get(5..) else {
-                        return Err(FrameError::connection(
-                            ErrorCode::FRAME_SIZE_ERROR,
-                            "HEADERS priority fields are truncated",
-                        ));
+                        return Err(FrameError::TruncatedPriority);
                     };
                     fragment = after_priority;
                 }
@@ -340,10 +362,7 @@ impl<'a> Frame<'a> {
             T::PushPromise => {
                 let Some((id, fragment)) = unpadded(header, payload)?.split_first_chunk::<4>()
                 else {
-                    return Err(FrameError::connection(
-                        ErrorCode::FRAME_SIZE_ERROR,
-                        "PUSH_PROMISE has no promised stream id",
-                    ));
+                    return Err(FrameError::NoPromisedStreamId);
                 };
                 Frame::PushPromise {
                     promised_id: read_u31(*id),
@@ -366,10 +385,8 @@ impl<'a> Frame<'a> {
             },
             T::WindowUpdate => match read_u32(payload, 0) & MAX_STREAM_ID {
                 0 => {
-                    return Err(FrameError {
-                        code: ErrorCode::PROTOCOL_ERROR,
+                    return Err(FrameError::ZeroWindowIncrement {
                         stream_id: header.stream_id,
-                        reason: "WINDOW_UPDATE with 0 increment",
                     });
                 }
                 increment => Frame::WindowUpdate { increment },
@@ -399,7 +416,7 @@ mod tests {
     }
 
     fn code_of(result: Result<Frame<'_>, FrameError>) -> Option<(ErrorCode, u32)> {
-        result.err().map(|e| (e.code, e.stream_id))
+        result.err().map(|e| (e.code(), e.stream_id()))
     }
 
     #[test]
@@ -461,7 +478,7 @@ mod tests {
             })
         ));
         assert_eq!(
-            next_frame(&input, 2).err().map(|e| e.code),
+            next_frame(&input, 2).err().map(FrameError::code),
             Some(ErrorCode::FRAME_SIZE_ERROR)
         );
     }

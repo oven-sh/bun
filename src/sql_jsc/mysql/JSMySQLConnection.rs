@@ -10,7 +10,7 @@ use crate::jsc::{
 };
 use crate::shared::cached_structure::{column_name_to_js, transform_name};
 use crate::shared::connection_ctor_args::ConnectionCtorArgs;
-use crate::shared::connection_timers::{ConnectionTimers, Phase, TimedConnection};
+use crate::shared::connection_timers::{ConnectionTimers, Phase, Stage, TimedConnection};
 use crate::shared::server_identity;
 use crate::shared::sql_data_cell::{RowShape, SQLDataCell};
 use crate::shared::start_tls::{StartTlsError, start_tls, verifies_certificate};
@@ -124,11 +124,11 @@ impl TimedConnection for JSMySQLConnection {
         match self.session.get().state() {
             State::Ready(_) => Phase::Connected,
             State::Failed => Phase::Failed,
-            State::Dial => Phase::Connecting(""),
+            State::Dial => Phase::Connecting(Stage::Dial),
             State::Greeting | State::TlsHandshake(_) | State::Verdict(_) | State::PublicKey(_) => {
-                Phase::Connecting(" (during authentication)")
+                Phase::Connecting(Stage::Authentication)
             }
-            State::SessionSetup => Phase::Connecting(" (during session setup)"),
+            State::SessionSetup => Phase::Connecting(Stage::SessionSetup),
         }
     }
 

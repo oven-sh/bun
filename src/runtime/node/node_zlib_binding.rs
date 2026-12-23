@@ -22,23 +22,72 @@ use crate::node::util::validators;
 // ─── type defs ────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy)]
-pub(crate) struct Error {
-    pub(crate) msg: &'static [u8],
-    pub(crate) err: c_int,
-    pub(crate) code: &'static CStr,
+pub(crate) enum Error {
+    UnexpectedEof,
+    Zlib(bun_zlib::Error),
+    ZlibSetDictionary(bun_zlib::Error),
+    ZlibSetParams(bun_zlib::Error),
+    ZlibResetBeforeInit,
+    ZlibMissingDictionary,
+    ZlibBadDictionary,
+    BrotliPrepareDictionary,
+    BrotliAttachDictionary,
+    BrotliEncode,
+    BrotliDecode(bun_brotli::DecodeError),
+    Zstd(bun_zstd::Error),
+    ZstdResetInFrame,
 }
 
 impl Error {
-    pub(crate) const fn init(msg: &'static CStr, err: c_int, code: &'static CStr) -> Error {
-        Error {
-            msg: msg.to_bytes(),
-            err,
-            code,
+    fn message(self) -> &'static [u8] {
+        use bun_zlib::Error::{Damaged, InputAfterFinish, InvalidState};
+        match self {
+            Self::UnexpectedEof => b"unexpected end of file",
+            Self::Zlib(Damaged(it)) | Self::ZlibSetParams(Damaged(it)) => it.message().as_bytes(),
+            Self::Zlib(InvalidState) | Self::ZlibSetParams(InvalidState) => b"stream error",
+            Self::Zlib(InputAfterFinish) | Self::ZlibSetParams(InputAfterFinish) => b"buffer error",
+            Self::Zlib(_) => b"Zlib error",
+            Self::ZlibSetDictionary(_) => b"Failed to set dictionary",
+            Self::ZlibSetParams(_) => b"Failed to set parameters",
+            Self::ZlibResetBeforeInit => b"Failed to reset stream",
+            Self::ZlibMissingDictionary => b"Missing dictionary",
+            Self::ZlibBadDictionary => b"Bad dictionary",
+            Self::BrotliPrepareDictionary => b"Failed to prepare brotli dictionary",
+            Self::BrotliAttachDictionary => b"Failed to attach brotli dictionary",
+            Self::BrotliEncode => b"Compression failed",
+            Self::BrotliDecode(_) => b"Decompression failed",
+            Self::Zstd(error) => error.message().to_bytes(),
+            Self::ZstdResetInFrame => b"Cannot reset a zstd stream with an incomplete frame; end the frame or discard the output produced so far",
+        }
+    }
+
+    fn errno_and_code(self) -> (c_int, &'static CStr) {
+        use bun_zlib::Error::*;
+        const Z_STREAM_ERROR: (c_int, &CStr) = (-2, c"Z_STREAM_ERROR");
+        const Z_BUF_ERROR: (c_int, &CStr) = (-5, c"Z_BUF_ERROR");
+        match self {
+            Self::UnexpectedEof => Z_BUF_ERROR,
+            Self::Zlib(it) | Self::ZlibSetDictionary(it) | Self::ZlibSetParams(it) => match it {
+                InvalidParameter | InvalidState | Internal => Z_STREAM_ERROR,
+                Damaged(_) | WrongDictionary => (-3, c"Z_DATA_ERROR"),
+                Alloc(_) => (-4, c"Z_MEM_ERROR"),
+                InputAfterFinish => Z_BUF_ERROR,
+            },
+            Self::ZlibResetBeforeInit => Z_STREAM_ERROR,
+            Self::ZlibMissingDictionary | Self::ZlibBadDictionary => (2, c"Z_NEED_DICT"),
+            Self::BrotliPrepareDictionary | Self::BrotliAttachDictionary => {
+                (-1, c"ERR_ZLIB_DICTIONARY_LOAD_FAILED")
+            }
+            Self::BrotliEncode => (-1, c"ERR_BROTLI_COMPRESSION_FAILED"),
+            Self::BrotliDecode(error) => (error as c_int, error.code()),
+            Self::Zstd(error) => (error as c_int, error.name()),
+            Self::ZstdResetInFrame => (
+                bun_zstd::Error::StageWrong as c_int,
+                c"ERR_ZLIB_INCOMPLETE_FRAME",
+            ),
         }
     }
 }
-
-pub(crate) const Z_BUF_ERROR: c_int = -5;
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -653,7 +702,7 @@ impl<T: CompressionStreamImpl> JobContext for PendingWrite<T> {
         let uncounted = match result {
             Ok(result) => T::flush_write_result(global, this_value, result),
             Err(err) => {
-                this.emit_error(global, this_value, &err);
+                this.emit_error(global, this_value, err);
                 return Ok(());
             }
         };
@@ -734,7 +783,7 @@ impl<T: CompressionStreamImpl> JobContext for PendingWriteAll<T> {
             ],
             None => [JSValue::UNDEFINED; 2],
             Some(Err(err)) => {
-                this.emit_error(global, this_value, &err);
+                this.emit_error(global, this_value, err);
                 return Ok(());
             }
         };
@@ -1107,7 +1156,7 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
         Ok(match result {
             Ok(result) => Self::flush_write_result(global_this, this_value.to_js(), result),
             Err(err) => {
-                self.emit_error(global_this, this_value.to_js(), &err);
+                self.emit_error(global_this, this_value.to_js(), err);
                 None
             }
         })
@@ -1221,7 +1270,7 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
         }
         self.stream().set(Some(stream));
         if let Err(err) = result {
-            self.emit_error(global_this, this_value.to_js(), &err);
+            self.emit_error(global_this, this_value.to_js(), err);
         }
         Ok(())
     }
@@ -1240,12 +1289,13 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
     }
 
     /// The callback can re-enter any member, so the stream has to be back in its cell.
-    fn emit_error(&self, global_this: &JSGlobalObject, this_value: JSValue, err_: &Error) {
-        let Ok(msg_value) = bun_string_jsc::create_utf8_for_js(global_this, err_.msg) else {
+    fn emit_error(&self, global_this: &JSGlobalObject, this_value: JSValue, err_: Error) {
+        let Ok(msg_value) = bun_string_jsc::create_utf8_for_js(global_this, err_.message()) else {
             return;
         };
-        let err_value: JSValue = JSValue::js_number(f64::from(err_.err));
-        let Ok(code_value) = bun_string_jsc::create_utf8_for_js(global_this, err_.code.to_bytes())
+        let (errno, code) = err_.errno_and_code();
+        let err_value: JSValue = JSValue::js_number(f64::from(errno));
+        let Ok(code_value) = bun_string_jsc::create_utf8_for_js(global_this, code.to_bytes())
         else {
             return;
         };

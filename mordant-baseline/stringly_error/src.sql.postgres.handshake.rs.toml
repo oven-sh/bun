@@ -1,2 +1,0 @@
-[bun_sql]
-"stringly_error:src/sql/postgres/handshake.rs" = 1

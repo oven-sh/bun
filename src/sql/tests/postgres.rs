@@ -126,7 +126,7 @@ mod handshake {
             let mut out = Vec::new();
             last = handshake
                 .authenticate(request, None, &mut out)
-                .map_err(|refusal| refusal.error);
+                .map_err(|refusal| refusal.error());
             assert_eq!(last == Ok(true), !out.is_empty());
         }
         (handshake, last)
@@ -250,10 +250,10 @@ mod handshake {
             handshake.send_cancel(&[0; 16], &mut out);
             assert!(out.is_empty());
             handshake.request_tls(<[u8]>::len);
-            let reply = handshake.on_ssl_reply(b'N').map_err(|it| it.error);
+            let reply = handshake.on_ssl_reply(b'N').map_err(|it| it.error());
             let refused = (mode != Prefer).then_some(Error::TLSNotAvailable);
             assert_eq!(reply.err(), refused);
-            let reply = handshake.on_ssl_reply(b'E').map_err(|it| it.error);
+            let reply = handshake.on_ssl_reply(b'E').map_err(|it| it.error());
             assert_eq!(reply, Err(Error::UnexpectedMessage));
             handshake.send_startup(&mut out).unwrap();
             handshake.send_cancel(&[0; 16], &mut out);

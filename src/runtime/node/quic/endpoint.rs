@@ -1167,7 +1167,7 @@ impl QuicEndpoint {
         session.push_event(session::SessionEvent::PeerClose {
             kind: ErrorKind::Transport,
             code: CRYPTO_ERROR_HANDSHAKE_FAILURE,
-            reason: b"handshake failed".to_vec(),
+            reason: session::CloseReason::HandshakeFailed,
         });
         session.push_event(session::SessionEvent::Closed);
         true

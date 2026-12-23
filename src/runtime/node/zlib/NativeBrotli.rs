@@ -2,7 +2,7 @@ use core::ffi::c_int;
 
 use bun_brotli::{DecodeError, DecodeStatus, Decoder, Encoder, Operation};
 
-use crate::node::node_zlib_binding::{NodeMode, Z_BUF_ERROR};
+use crate::node::node_zlib_binding::NodeMode;
 
 // ─── type defs (real) ─────────────────────────────────────────────────────
 
@@ -189,7 +189,7 @@ mod _impl {
             let mut stream = self.borrow_idle_stream(global_this)?;
             if let Err(err) = stream.context_to_init().init(dictionary) {
                 drop(stream);
-                self.emit_error(global_this, this_value, &err);
+                self.emit_error(global_this, this_value, err);
                 return Ok(false);
             }
 
@@ -248,17 +248,14 @@ mod _impl {
             self.free_state();
             self.quality = bun_brotli::MAX_QUALITY.cast_unsigned();
             self.has_dictionary = !dictionary.is_empty();
-            let error = |message| Error::init(message, -1, c"ERR_ZLIB_DICTIONARY_LOAD_FAILED");
             match &mut self.codec {
                 Codec::Encoder { state, .. } => {
                     let encoder = Encoder::with_dictionary(dictionary).map(Box::new);
-                    let message = c"Failed to prepare brotli dictionary";
-                    *state = Some(encoder.ok_or_else(|| error(message))?);
+                    *state = Some(encoder.ok_or(Error::BrotliPrepareDictionary)?);
                 }
                 Codec::Decoder { state, .. } => {
                     let decoder = Decoder::with_dictionary(dictionary).map(Box::new);
-                    let message = c"Failed to attach brotli dictionary";
-                    *state = Some(decoder.ok_or_else(|| error(message))?);
+                    *state = Some(decoder.ok_or(Error::BrotliAttachDictionary)?);
                 }
             }
             Ok(())
@@ -409,28 +406,16 @@ mod _impl {
             match self.codec {
                 Codec::Encoder { encoded, .. } => {
                     if !encoded {
-                        return Err(Error::init(
-                            c"Compression failed",
-                            -1,
-                            c"ERR_BROTLI_COMPRESSION_FAILED",
-                        ));
+                        return Err(Error::BrotliEncode);
                     }
                 }
                 Codec::Decoder {
                     needs_input, error, ..
                 } => {
                     if let Some(error) = error {
-                        return Err(Error::init(
-                            c"Decompression failed",
-                            error as i32,
-                            error.code(),
-                        ));
+                        return Err(Error::BrotliDecode(error));
                     } else if self.flush == Operation::Finish && needs_input {
-                        return Err(Error::init(
-                            c"unexpected end of file",
-                            Z_BUF_ERROR,
-                            c"Z_BUF_ERROR",
-                        ));
+                        return Err(Error::UnexpectedEof);
                     }
                 }
             }

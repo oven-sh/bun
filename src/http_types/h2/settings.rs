@@ -109,21 +109,15 @@ impl<'a> Entries<'a> {
     pub(super) fn parse(payload: &'a [u8], max_entries: usize) -> Result<Self, FrameError> {
         let (entries, rest) = payload.as_chunks::<ENTRY_SIZE>();
         if !rest.is_empty() {
-            return Err(FrameError::connection(
-                ErrorCode::FRAME_SIZE_ERROR,
-                "SETTINGS length is not a multiple of 6",
-            ));
+            return Err(FrameError::PartialSetting);
         }
         if entries.len() > max_entries {
-            return Err(FrameError::connection(
-                ErrorCode::ENHANCE_YOUR_CALM,
-                "SETTINGS: too many settings entries",
-            ));
+            return Err(FrameError::TooManySettings);
         }
         let entries = Entries(entries);
         let mut unchecked = entries;
         match unchecked.find_map(|(id, value)| range_error(id, value)) {
-            Some(code) => Err(FrameError::connection(code, "SETTINGS value out of range")),
+            Some(code) => Err(FrameError::SettingOutOfRange(code)),
             None => Ok(entries),
         }
     }
@@ -150,7 +144,7 @@ mod tests {
         let payload: Vec<u8> = entries.iter().flat_map(|&(id, v)| entry(id, v)).collect();
         match Entries::parse(&payload, max_entries) {
             Ok(parsed) => Ok(parsed.collect()),
-            Err(e) => Err(e.code),
+            Err(e) => Err(e.code()),
         }
     }
 

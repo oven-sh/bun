@@ -5,6 +5,8 @@ use bun_jsc::virtual_machine::VirtualMachine;
 use bun_sys::SystemErrno;
 use bun_uws as uws;
 
+use crate::dns_jsc::answer_jsc::code_without_prefix;
+
 /// Valkey protocol types (standalone, TLS, Unix socket)
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub(crate) enum Protocol {
@@ -66,7 +68,7 @@ impl TLS {
 }
 
 /// Where the URL is from.
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 pub(crate) enum Origin {
     Given,
     DefaultForUnset,
@@ -109,9 +111,27 @@ pub(crate) enum Address {
     },
 }
 
+/// In the words of `node:net`.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum DialError<'a> {
+    #[error("Failed to create TLS context")]
+    TlsContext,
+    #[error("connect {0} {1}")]
+    ConnectUnix(SystemErrno, &'a BStr),
+    #[error("connect {errno} {host}:{port}{}", .origin.note())]
+    Connect {
+        errno: SystemErrno,
+        host: &'a BStr,
+        port: u16,
+        origin: Origin,
+    },
+    #[error("getaddrinfo {} {}", code_without_prefix(*.0), .1)]
+    Lookup(bun_dns_client::Error, &'a BStr),
+}
+
 impl Address {
-    /// In the words of `node:net`. `None` for a dial that was closed and did not fail.
-    pub(crate) fn connect_error(&self, code: i32) -> Option<String> {
+    /// `None` for a dial that was closed and did not fail.
+    pub(crate) fn connect_error(&self, code: i32) -> Option<DialError<'_>> {
         let errno = match SystemErrno::init(i64::from(code))? {
             SystemErrno::SUCCESS | SystemErrno::ECANCELED => return None,
             // Windows: what uSockets' probe of a refused socket gets, and the number of the CRT's ECONNREFUSED.
@@ -119,19 +139,20 @@ impl Address {
             errno => errno,
         };
         Some(match self {
-            Address::Unix(path) => format!("connect {errno} {}", BStr::new(path)),
-            Address::Host { host, port, origin } => {
-                let host = BStr::new(bun_core::ip_address::strip_ipv6_brackets(host));
-                format!("connect {errno} {host}:{port}{}", origin.note())
-            }
+            Address::Unix(path) => DialError::ConnectUnix(errno, BStr::new(path)),
+            Address::Host { host, port, origin } => DialError::Connect {
+                errno,
+                host: BStr::new(bun_core::ip_address::strip_ipv6_brackets(host)),
+                port: *port,
+                origin: *origin,
+            },
         })
     }
 
-    pub(crate) fn lookup_error(&self, code: i32) -> Option<String> {
+    pub(crate) fn lookup_error(&self, code: i32) -> Option<DialError<'_>> {
         let (Address::Unix(host) | Address::Host { host, .. }) = self;
-        let code = bun_dns::getaddrinfo_error(code)?.code();
-        let code = code.strip_prefix("DNS_").unwrap_or(code);
-        Some(format!("getaddrinfo {code} {}", BStr::new(host)))
+        let error = bun_dns::getaddrinfo_error(code)?;
+        Some(DialError::Lookup(error, BStr::new(host)))
     }
 
     pub(crate) fn target(&self) -> uws::ConnectTarget<'_> {

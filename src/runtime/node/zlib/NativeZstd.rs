@@ -11,7 +11,6 @@ mod _impl {
 
     use crate::node::node_zlib_binding::{
         CompressionContext, CompressionStreamImpl as _, Error, SpareCodecMemory, Stream, Unseen,
-        Z_BUF_ERROR,
     };
     use crate::node::util::validators;
     // #[repr(u8)] enum shared by all native-zlib stream types.
@@ -132,7 +131,7 @@ mod _impl {
                 .borrow_idle_stream(global)?
                 .context_to_init()
                 .init(pledged_src_size, dictionary);
-            result.map_err(|message| self.fail_init(global, message))?;
+            result.map_err(|error| self.fail_init(global, error))?;
 
             let Some(mut params_) = init_params_array_value.as_array_buffer(global) else {
                 return Err(global.throw_invalid_argument_type_value(
@@ -158,19 +157,19 @@ mod _impl {
                     .set_params(c_uint::try_from(i).expect("int cast"), x)
                 {
                     drop(stream);
-                    return Err(self.fail_init(global, "Setting parameter failed"));
+                    return Err(self.fail_init(global, InitError::SetParameter));
                 }
             }
 
             Ok(())
         }
 
-        fn fail_init(&self, global: &JSGlobalObject, message: &str) -> JsError {
+        fn fail_init(&self, global: &JSGlobalObject, error: InitError) -> JsError {
             self.close();
             global
                 .err(
                     jsc::ErrorCode::ZLIB_INITIALIZATION_FAILED,
-                    format_args!("{message}"),
+                    format_args!("{error}"),
                 )
                 .throw()
         }
@@ -201,8 +200,14 @@ mod _impl {
         Ok(Some(size as u64))
     }
 
-    fn codec_error(error: bun_zstd::Error) -> Error {
-        Error::init(error.message(), error as c_int, error.name())
+    #[derive(Debug, Clone, Copy, thiserror::Error)]
+    enum InitError {
+        #[error("Failed to load zstd dictionary")]
+        LoadDictionary,
+        #[error("Could not set pledged src size")]
+        Pledge,
+        #[error("Setting parameter failed")]
+        SetParameter,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -232,15 +237,11 @@ mod _impl {
 
         fn reset(&mut self, drops_output: bool) -> Result<(), Error> {
             if self.frame == Frame::PartlyEmitted || drops_output {
-                return Err(Error::init(
-                    c"Cannot reset a zstd stream with an incomplete frame; end the frame or discard the output produced so far",
-                    bun_zstd::Error::StageWrong as c_int,
-                    c"ERR_ZLIB_INCOMPLETE_FRAME",
-                ));
+                return Err(Error::ZstdResetInFrame);
             }
             self.encoder.reset_session();
             (self.has_broken_pledge, self.frame) = (false, Frame::NothingEmitted);
-            self.pledge().map_err(codec_error)
+            self.pledge().map_err(Error::Zstd)
         }
 
         fn step(
@@ -264,10 +265,10 @@ mod _impl {
                 } else {
                     self.frame = Frame::NothingEmitted;
                 }
-                result.map_err(codec_error)?;
+                result.map_err(Error::Zstd)?;
             }
             if self.has_broken_pledge {
-                return Err(codec_error(bun_zstd::Error::SrcSizeWrong));
+                return Err(Error::Zstd(bun_zstd::Error::SrcSizeWrong));
             }
             Ok(())
         }
@@ -305,25 +306,21 @@ mod _impl {
                     (Ok(Status::Pending), None) => {}
                     // The decoder repeats the error, so whatever comes later is ignored as well.
                     (Err(bun_zstd::Error::PrefixUnknown), Some(_)) => return Ok(()),
-                    (Err(error), _) => return Err(codec_error(error)),
+                    (Err(error), _) => return Err(Error::Zstd(error)),
                 }
                 if result != Ok(Status::Complete) || input.is_empty() || out.room() == 0 {
                     break;
                 }
             }
             if self.decoder.idle_steps() >= IDLE_STEPS_MAX && (out.room() == 0 || !had_input) {
-                return Err(codec_error(match out.room() {
+                return Err(Error::Zstd(match out.room() {
                     0 => bun_zstd::Error::NoForwardProgressDestFull,
                     _ => bun_zstd::Error::NoForwardProgressInputEmpty,
                 }));
             }
             let is_in_frame = (self.consumed_since_frame_end).is_none_or(|it| it >= MAGIC_LEN);
             if flush == EndDirective::End && is_in_frame && input.is_empty() && out.room() != 0 {
-                return Err(Error::init(
-                    c"unexpected end of file",
-                    Z_BUF_ERROR,
-                    c"Z_BUF_ERROR",
-                ));
+                return Err(Error::UnexpectedEof);
             }
             Ok(())
         }
@@ -343,8 +340,6 @@ mod _impl {
     }
 
     impl Context {
-        const DICTIONARY_LOAD_FAILED: &str = "Failed to load zstd dictionary";
-
         fn new(mode: NodeMode) -> Self {
             Self {
                 mode,
@@ -358,7 +353,7 @@ mod _impl {
             &mut self,
             pledged_src_size: Option<u64>,
             dictionary: &[u8],
-        ) -> Result<(), &'static str> {
+        ) -> Result<(), InitError> {
             // Mirrors node's `state_.reset(ZSTD_createCCtx())`: free the previous
             // context first. `init` is JS-reachable twice on one handle.
             self.state = None;
@@ -375,10 +370,10 @@ mod _impl {
                     // Node loads the dictionary before setting the pledged size.
                     if !dictionary.is_empty() && state.encoder.load_dictionary(dictionary).is_err()
                     {
-                        return Err(Self::DICTIONARY_LOAD_FAILED);
+                        return Err(InitError::LoadDictionary);
                     }
                     if state.pledge().is_err() {
-                        return Err("Could not set pledged src size");
+                        return Err(InitError::Pledge);
                     }
                     State::Compress(state)
                 }
@@ -389,7 +384,7 @@ mod _impl {
                     });
                     if !dictionary.is_empty() && state.decoder.load_dictionary(dictionary).is_err()
                     {
-                        return Err(Self::DICTIONARY_LOAD_FAILED);
+                        return Err(InitError::LoadDictionary);
                     }
                     State::Decompress(state)
                 }
@@ -443,7 +438,7 @@ mod _impl {
             match self.state.as_mut()? {
                 State::Compress(state) => {
                     let result = state.encoder.compress_whole(input, out);
-                    Some(result.map(|()| 0).map_err(codec_error))
+                    Some(result.map(|()| 0).map_err(Error::Zstd))
                 }
                 State::Decompress(state) => {
                     let result = state.decoder.decompress_whole(input, out, max);

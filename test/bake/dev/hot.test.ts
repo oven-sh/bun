@@ -1,7 +1,8 @@
 // Hot tests ensure that the `import.meta.hot` interface is functional
+import type { ServerWebSocket } from "bun";
 import { expect } from "bun:test";
 import { renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { casesAtOnce, devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
+import { casesAtOnce, devTest, emptyHtmlFile, minimalFramework, type Client, type Dev } from "../bake-harness";
 
 casesAtOnce(3);
 
@@ -592,6 +593,213 @@ devTest("import.meta.hot on/off events", {
       `,
     );
     await c.expectMessage("Third update");
+  },
+});
+
+type HmrFate = "relay" | "mute" | "drop" | "refuse" | "mismatch";
+type ProxiedHmrSocket = ServerWebSocket<{ index: number; fate: HmrFate; upstream?: WebSocket }>;
+
+/**
+ * A proxy between a page and the dev server. `fates` says what happens to each HMR socket that the page opens:
+ * - "relay": the frames go to the dev server and back
+ * - "mute": the socket opens and gets no frame
+ * - "drop": the socket opens and then closes, with no frame
+ * - "refuse": the upgrade request gets a 503
+ * - "mismatch": the socket opens and gets the version frame of another dev server
+ * Every other request goes to the dev server.
+ */
+function proxyHmrSockets(dev: Dev, fates: HmrFate[]) {
+  const sockets = fates.map(() => Promise.withResolvers<ProxiedHmrSocket | undefined>());
+  const pageSentFrame = Promise.withResolvers<void>();
+  // A case does not wait for every one of these. All of them reject when the page exits, and when the dev server
+  // closes a socket that the proxy relays.
+  const signals = [...sockets, pageSentFrame];
+  for (const { promise } of signals) promise.catch(() => {});
+  const fail = (error: Error) => {
+    for (const { reject } of signals) reject(error);
+  };
+  let upgrades = 0;
+  const server = Bun.serve<ProxiedHmrSocket["data"]>({
+    port: 0,
+    fetch(req, server) {
+      const { pathname, search } = new URL(req.url);
+      if (pathname !== "/_bun/hmr") return fetch(dev.baseUrl + pathname + search);
+      const index = upgrades++;
+      const fate = fates[index] ?? "refuse";
+      if (fate !== "refuse" && server.upgrade(req, { data: { index, fate } })) return;
+      sockets[index]?.resolve(undefined);
+      return new Response(null, { status: 503 });
+    },
+    websocket: {
+      open(ws) {
+        const { fate } = ws.data;
+        if (fate === "relay") {
+          const upstream = (ws.data.upstream = new WebSocket(dev.baseUrl + "/_bun/hmr"));
+          upstream.binaryType = "arraybuffer";
+          upstream.onmessage = event => ws.send(event.data);
+          upstream.onclose = event => {
+            // The `close` handler below takes `upstream` away first, so the page did not start this close.
+            if (ws.data.upstream !== upstream) return;
+            fail(new Error(`The dev server closed HMR socket ${ws.data.index + 1} of the page (code ${event.code}).`));
+            ws.close();
+          };
+        } else if (fate === "drop") {
+          ws.close();
+        } else if (fate === "mismatch") {
+          // `MessageId.version`, then 16 bytes that are not the key of this dev server.
+          ws.send(Buffer.from("Vanother-dev-key!"));
+        }
+        sockets[ws.data.index].resolve(ws);
+      },
+      message(ws, message) {
+        ws.data.upstream?.send(message);
+        pageSentFrame.resolve();
+      },
+      close(ws) {
+        const { upstream } = ws.data;
+        ws.data.upstream = undefined;
+        upstream?.close();
+      },
+    },
+  });
+  return {
+    /** Opens the page through the proxy. */
+    async client(options?: Parameters<Dev["client"]>[1]) {
+      const client = await dev.client(server.url.href, options);
+      client.once("exit", () => fail(new Error("The page exited.")));
+      return client;
+    },
+    /** Resolves when the proxy has dealt with HMR socket `n` of the page, counted from 1. */
+    socket: (n: number) => sockets[n - 1].promise,
+    /** Resolves when the page has sent a frame, which it does once it has its first version frame. */
+    pageSentFrame: pageSentFrame.promise,
+    [Symbol.asyncDispose]: () => server.stop(true),
+  };
+}
+
+/** The page waits 1 second before it reconnects. Here it does not wait. */
+function reconnectAtOnce(c: Client) {
+  return c.js`
+    const realSetTimeout = window.setTimeout;
+    window.setTimeout = (callback, delay, ...rest) =>
+      realSetTimeout.call(window, callback, delay === 1000 ? 0 : delay, ...rest);
+  `;
+}
+
+/**
+ * Firefox closes the sockets of a page when a reload starts, and the page runs until the new one is there.
+ * In place of a reload, the page prints "reload", closes its newest socket and prints "closed".
+ */
+function reloadLikeFirefox(c: Client) {
+  return c.js`
+    const RealWebSocket = WebSocket;
+    let newest;
+    window.WebSocket = class extends RealWebSocket {
+      constructor(url) {
+        super(url);
+        newest = this;
+      }
+    };
+    location.reload = () => {
+      console.log("reload");
+      newest.addEventListener("close", () => console.log("closed"));
+      newest.close();
+    };
+  `;
+}
+
+const pageThatReportsItsSocket = {
+  "index.html": emptyHtmlFile({
+    scripts: ["index.ts"],
+  }),
+  "index.ts": `
+    let lost = false;
+    import.meta.hot.on("bun:ws:disconnect", () => {
+      lost = true;
+      console.log("disconnect");
+    });
+    // The first socket can open before this module runs. The page reports each later one.
+    import.meta.hot.on("bun:ws:connect", () => lost && console.log("connect"));
+    console.log("loaded");
+  `,
+};
+
+devTest("the HMR socket reconnects each time it closes", {
+  files: pageThatReportsItsSocket,
+  async test(dev) {
+    await using proxy = proxyHmrSockets(dev, ["mute", "relay", "refuse", "drop", "relay"]);
+    await using c = await proxy.client();
+    await c.expectMessage("loaded");
+    await reconnectAtOnce(c);
+    await reloadLikeFirefox(c);
+    // After an attempt that fails, the page tries again when the window gets focus.
+    await c.js`
+      const addEventListener = window.addEventListener;
+      window.addEventListener = function (type, ...rest) {
+        addEventListener.call(this, type, ...rest);
+        if (type === "focus") console.log("waits for focus");
+      };
+    `;
+
+    // Socket 1 gave the page no frame. Socket 2 gives it its first version frame, so the page keeps socket 2.
+    (await proxy.socket(1))!.close();
+    await c.expectMessage("disconnect", "connect");
+    await proxy.pageSentFrame;
+
+    // The page has to see socket 2 close. Socket 3 is refused: it never opened, so that is not one more disconnect.
+    (await proxy.socket(2))!.close();
+    await c.expectMessage("disconnect", "waits for focus");
+    await c.js`window.dispatchEvent(new Event("focus"))`;
+
+    // Socket 4 opens and closes before a version frame. Socket 5 has one, so the page reloads.
+    // The close that follows the reload starts nothing.
+    await c.expectMessage("connect", "disconnect", "connect", "reload", "closed");
+  },
+});
+devTest("a version mismatch on a reconnected HMR socket reloads the page once", {
+  files: pageThatReportsItsSocket,
+  async test(dev) {
+    await using proxy = proxyHmrSockets(dev, ["relay", "mismatch"]);
+    await using c = await proxy.client();
+    await c.expectMessage("loaded");
+    await reconnectAtOnce(c);
+    await reloadLikeFirefox(c);
+    // The harness ends a page that prints an error.
+    await c.js`console.error = message => console.log(message)`;
+
+    await proxy.pageSentFrame;
+    (await proxy.socket(1))!.close();
+    await c.expectMessage("disconnect", "connect", "Version mismatch, hard-reloading", "reload", "closed");
+  },
+});
+devTest("the HMR socket of a build error page reconnects each time it closes", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import "./missing";
+    `,
+  },
+  async test(dev) {
+    await using proxy = proxyHmrSockets(dev, ["mute", "relay", "relay"]);
+    await using c = await proxy.client({
+      errors: [`index.ts:1:8: error: Could not resolve: "./missing"`],
+    });
+    await reconnectAtOnce(c);
+    await reloadLikeFirefox(c);
+    // This page has no `bun:ws:disconnect` event. It warns when it starts to reconnect.
+    const reconnecting = "[Bun] Hot-module-reloading socket disconnected, reconnecting...";
+    await c.js`console.warn = message => console.log(message)`;
+
+    // Socket 1 gave the page no frame. Socket 2 gives it its first version frame, so the page keeps socket 2.
+    (await proxy.socket(1))!.close();
+    await c.expectMessage(reconnecting);
+    await proxy.pageSentFrame;
+
+    // The page has to see socket 2 close. Socket 3 has a version frame, so the page reloads.
+    (await proxy.socket(2))!.close();
+    await c.expectMessage(reconnecting, "reload", "closed");
   },
 });
 devTest("hmr forwards every merged inotify sub-path from a directory batch", {

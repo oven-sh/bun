@@ -1126,8 +1126,12 @@ for (let withOverridenBufferWrite of [false, true]) {
           }
           return s;
         };
-        // keeps only ASCII hex characters but forces two-byte string storage
-        const toUTF16 = s => (s + "\u0100").slice(0, -1);
+        // the same characters in two-byte string storage
+        const toUTF16 = s => {
+          const wide = Buffer.from(s, "utf16le").toString("utf16le");
+          expect(wide).toBeUTF16String();
+          return wide;
+        };
 
         it("decodes valid input at every length around the vector widths", () => {
           for (const pairs of [15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 127, 128, 129, 255, 256, 1024]) {

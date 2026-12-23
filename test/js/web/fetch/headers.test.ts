@@ -853,7 +853,11 @@ describe("Headers", () => {
     });
 
     test("a name stored as UTF-16 is lowercased and sorted like any other", () => {
-      const wide = (name: string) => ("\u{1F600}" + name).slice(2);
+      const wide = (name: string) => {
+        const text = Buffer.from(name, "utf16le").toString("utf16le");
+        expect(text).toBeUTF16String();
+        return text;
+      };
       const headers = new Headers();
       headers.set(wide("X-Wide-B"), "1");
       headers.set("X-Wide-C", "2");
@@ -1458,16 +1462,19 @@ describe("Headers", () => {
     });
 
     // An all-ASCII WTF string can still be stored as 16-bit, which takes a
-    // separate kernel. Force 16-bit storage by appending a code unit > 0xFF and
-    // slicing it back off, then run the same checks on the 16-bit path.
-    const to16 = (s: string) => (s + "\u0100").slice(0, -1);
+    // separate kernel. Run the same checks on a 16-bit copy.
+    const to16 = (s: string) => Buffer.from(s, "utf16le").toString("utf16le");
 
     test("16-bit: matches a scalar reference across lengths and alignments", () => {
       const alphabet = "AZaz09@[]^_`{|}~-.Mm";
       for (let len = 0; len <= 160; len++) {
         let s = "";
         for (let i = 0; i < len; i++) s += alphabet[(i * 7 + len) % alphabet.length];
-        expect(lowercaseHeaderNameSIMD(to16(s))).toBe(scalarLower(s));
+        const wide = to16(s);
+        // JSC stores the empty string and a string of one Latin-1 character as 8-bit.
+        if (len >= 2) expect(wide).toBeUTF16String();
+        else expect(wide).toBeLatin1String();
+        expect(lowercaseHeaderNameSIMD(wide)).toBe(scalarLower(s));
       }
     });
 

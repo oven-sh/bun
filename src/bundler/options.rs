@@ -1156,6 +1156,8 @@ pub struct TypeChecked<'a, 'i> {
     pub outdir: &'a [u8],
     /// `None`: nothing is bundled.
     pub root_dir: Option<&'a [u8]>,
+    /// What the declaration file that mirrors an entry point is named after, relative to `outdir`.
+    pub output_path_of: &'i dyn Fn(&[u8]) -> Option<Vec<u8>>,
     /// Of a module specifier. `None`: only types are imported, and no option names it.
     pub linkage_of: &'i (dyn Fn(&[u8]) -> Option<bun_sema::check::Linkage> + Sync),
     /// For the check to fill, if it emits declaration files.
@@ -1595,6 +1597,21 @@ impl<'a> BundleOptions<'a> {
             }
             Destination::OutputDir | Destination::Stdout => None,
         }
+    }
+
+    /// Mirrors the entry-point naming in `computeChunks`. `None`: it depends on what is in the bundle.
+    pub(crate) fn output_path_of(&self, entry_point: &[u8], target: Target) -> Option<Vec<u8>> {
+        if path_template_needs(&self.entry_naming, PlaceholderField::Hash) {
+            return None;
+        }
+        let Fs::PathName { dir, base, .. } = Fs::PathName::init(entry_point);
+        let mut buffer = bun_paths::path_buffer_pool::get();
+        let opened = bun_sys::Dir::open(dir).ok()?;
+        let dir = bun_paths::Path::relative(&self.root_dir, opened.get_fd_path(&mut buffer).ok()?);
+        let (naming, target) = (&self.entry_naming, target.naming_placeholder());
+        let mut path = Vec::new();
+        path_template_print(&mut path, naming, &dir, base, b"js", None, target, true).ok()?;
+        Some(path)
     }
 
     /// The directory to put before the output paths in the metafile, if they are to be absolute.

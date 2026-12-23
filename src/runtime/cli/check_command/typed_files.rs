@@ -7,7 +7,7 @@ use bun_sema::config::{
     load_for_aot_package, load_options_for_build,
 };
 use bun_sema::json::Json;
-use bun_sema::program::FileId;
+use bun_sema::program::{BuildFiles, FileId};
 use bun_sema::session::Session;
 use bun_sema::util::SharedSort;
 use bun_sema_driver::host::{Disk, Provided, from_native, to_native};
@@ -39,6 +39,8 @@ pub(crate) struct TypedFilesRequest<'a> {
     pub(crate) outdir: &'a [u8],
     pub(crate) written: &'a [WrittenJavaScript<'a>],
     pub(crate) modules: &'a [ModuleTypes],
+    /// Of the check that has found `modules`
+    pub(crate) checked: &'a BuildFiles,
 }
 
 pub(crate) struct TypedFile {
@@ -229,6 +231,7 @@ pub(crate) fn typed_files_for_build(
         outdir,
         written,
         modules,
+        checked,
     } = asked;
     let (bundler_outdir, outdir) = (outdir, &from_native(outdir)[..]);
     let paths: Vec<(Vec<u8>, Option<Vec<u8>>)> = written
@@ -342,12 +345,14 @@ pub(crate) fn typed_files_for_build(
         };
         let mut texts = emitted.iter().map(|file| (to_native(&file.0), &file.1[..]));
         let inputs = modules.iter().map(|it| to_native(&it.path));
-        let build_files = build_files(
+        let mut build_files = build_files(
             cwd,
             bundler_outdir,
             &mut written.iter().filter_map(|it| it.entry_point),
             &mut inputs.filter(|it| javascript_path_beside(it).is_none()),
         );
+        build_files.roots.clone_from(&checked.roots);
+        build_files.outputs.clone_from(&checked.outputs);
         let provided = Provided {
             already_read: already_read(cwd, &mut texts),
             build_files,

@@ -782,7 +782,7 @@ impl<'p, 's> Checker<'p, 's> {
         let file = (self.file_at(path)).filter(|&it| self.files().module(it).is_commonjs())?;
         let value = self.resolve_external_module_symbol(self.files().file_symbol(file));
         let ty = self.type_of_alias_target(value);
-        let names = self.declared_exports(file).into_iter().map(|it| it.0);
+        let names = (self.declared_exports(file, &|_| None).into_iter()).map(|it| it.0);
         (self.flags(ty) & tf::ANY == 0).then(|| names.collect())
     }
 
@@ -815,16 +815,54 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// The names that `import` gets from the declaration file of `file`.
-    pub fn declared_exports(&mut self, file: FileId) -> Vec<(Vec<u8>, ExportKind)> {
+    pub fn declared_exports(
+        &mut self,
+        file: FileId,
+        linkage_of: &dyn Fn(&[u8]) -> Option<Linkage>,
+    ) -> Vec<(Vec<u8>, ExportKind)> {
         match self.files().module(file).is_module() {
-            true => self.exports_and_properties(self.files().file_symbol(file)),
+            true => self.exports_and_properties(self.files().file_symbol(file), linkage_of),
             false => Vec::new(),
         }
     }
 
+    /// What `module` gets from an `export *` that stays an import, even if the types lead to a file of the project.
+    fn names_of_external_stars(
+        &self,
+        module: Sym,
+        linkage_of: &dyn Fn(&[u8]) -> Option<Linkage>,
+    ) -> FxHashSet<Atom> {
+        let (files, mut names) = (self.files(), FxHashSet::default());
+        let (mut pending, mut visited) = (vec![module], FxHashSet::from_iter([module]));
+        while let Some(module) = pending.pop() {
+            for (file, star) in files.export_stars_of(module) {
+                if let StmtKind::ExportStar {
+                    spec, type_only, ..
+                } = self.hir(file)[star].kind
+                    && let Some(from) = files.module_of_export(file, star)
+                    && !type_only
+                    && visited.insert(from)
+                {
+                    match linkage_of(self.atoms().bytes(spec)) {
+                        Some(Linkage::External) => {
+                            names.extend(files.exports_of_module(from).iter().map(|it| it.0))
+                        }
+                        _ => pending.push(from),
+                    }
+                }
+            }
+        }
+        names
+    }
+
     /// `getExportsAndPropertiesOfModule`
-    pub fn exports_and_properties(&mut self, module: Sym) -> Vec<(Vec<u8>, ExportKind)> {
+    pub fn exports_and_properties(
+        &mut self,
+        module: Sym,
+        linkage_of: &dyn Fn(&[u8]) -> Option<Linkage>,
+    ) -> Vec<(Vec<u8>, ExportKind)> {
         let (files, atoms) = (self.files(), self.atoms());
+        let external = self.names_of_external_stars(module, linkage_of);
         let is_written = |name: Atom| {
             name != known::export_equals
                 && name != known::prototype
@@ -853,7 +891,10 @@ impl<'p, 's> Checker<'p, 's> {
                 ExportKind::Property
             } else if symbol.file == module.file {
                 ExportKind::OwnValue
-            } else if files.module(symbol.file).is_module() && !self.is_installed(symbol.file) {
+            } else if files.module(symbol.file).is_module()
+                && !self.is_installed(symbol.file)
+                && !external.contains(&name)
+            {
                 ExportKind::ValueOfProject
             } else {
                 ExportKind::ValueOfPackage

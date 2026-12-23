@@ -695,7 +695,7 @@ fn path_inside(root_directory: &[u8], path: &[u8]) -> Vec<u8> {
     inside
 }
 
-pub(super) fn declaration_path(source: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn declaration_path(source: &[u8]) -> Option<Vec<u8>> {
     if is_declaration_file_name(source) {
         return Some(source.to_vec());
     }
@@ -703,7 +703,7 @@ pub(super) fn declaration_path(source: &[u8]) -> Option<Vec<u8>> {
         .find_map(|(from, to)| Some([source.strip_suffix(*from)?, to].concat()))
 }
 
-pub(super) fn declaration_path_beside(javascript: &[u8]) -> Vec<u8> {
+pub(crate) fn declaration_path_beside(javascript: &[u8]) -> Vec<u8> {
     (JAVASCRIPT_EXTENSIONS.iter())
         .find_map(|(to, from)| Some([javascript.strip_suffix(*from)?, to].concat()))
         .unwrap_or_else(|| [javascript, b".d.ts"].concat())

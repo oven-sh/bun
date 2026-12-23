@@ -81,7 +81,7 @@ pub(crate) fn add_typed_files(
             entry_point: file.entry_point,
         })
         .collect();
-    let modules = take_module_types();
+    let (modules, checked) = take_module_types();
     let mut typed_files = typed_files_for_build(
         &TypedFilesRequest {
             cwd: request.working_directory,
@@ -91,6 +91,7 @@ pub(crate) fn add_typed_files(
             outdir: &outdir,
             written: &javascript,
             modules: &modules,
+            checked: &checked.unwrap_or_default(),
         },
         log,
     );

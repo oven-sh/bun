@@ -35,6 +35,7 @@
 
 extern "C" bool mi_on_thread_idle_start() noexcept;
 extern "C" void mi_on_thread_idle_end() noexcept;
+extern std::atomic<bool (*)()> Bun__giveUpThread;
 extern "C" void Bun__atexit(void (*)(void));
 extern "C" void Bun__StaticCodec__freeSpare();
 extern "C" void Bun__StaticTier__holdLoop(bool);
@@ -367,9 +368,13 @@ static double nextEvent(int timeout, bool onlyOfBatch)
     return events ? batch[0].data.fd * 65536.0 + events : nextEvent(0, true);
 }
 
+static thread_local bool isStartingThread;
+static bool giveUpThread();
 // The stack is as in Bun's pool. It would be whatever "ulimit -s" says.
 static bool startThread(void* (*run)(void*), void* argument = nullptr, size_t stackSize = 4 << 20)
 {
+    SetForScope scope(isStartingThread, true);
+    Bun__giveUpThread = giveUpThread;
     sigset_t all, old;
     pthread_t thread;
     sigfillset(&all);
@@ -501,6 +506,11 @@ struct Pool {
     // For the paused threads, which count as idle.
     std::condition_variable hasCaughtUp;
     unsigned threads = 0, starting = 0, idle = 0, paused = 0;
+    // See giveUpThread. No other starts for a moment.
+    bool mustShrink = false;
+    pid_t leaver = 0;
+    MonotonicTime growsFrom;
+    bool letsThreadLeave() const { return mustShrink && (threads > 1 || waiting.empty()); }
     int signal = -1;
     // For Bun__StaticLoop__watch: a poller within that of the loop, and the last job that it got for each descriptor.
     std::atomic<int> watches = -1;
@@ -551,6 +561,8 @@ static void wake(std::atomic<uint32_t>& word) { syscall(SYS_futex, &word, FUTEX_
 static void* runJobs(void*);
 static void addThread()
 {
+    if (pool().growsFrom && pool().threads && MonotonicTime::now() < pool().growsFrom)
+        return;
     // As many calls may hang as in Bun.
     auto isBelow = [](unsigned most) { return pool().threads < most + pool().computations; };
     if ((isBelow(Pool::maxThreads) || (pool().waiting.front().isPaced && isBelow(Bun__StaticTier__threadCount()))) && startThread(runJobs))
@@ -722,13 +734,14 @@ static void unlockAndHurry(std::unique_lock<std::mutex>& locker)
     pace.hasStandby = 2, locker.unlock(), wake(pace.hasStandby);
 }
 
-static void* runJobs(void*)
+static void* runJobs(void* formerHelper)
 {
-    std::condition_variable hasWork;
+    // It may be notified after this thread has ended.
+    auto& hasWork = *new std::condition_variable;
     std::unique_lock locker(pool().lock);
-    for (pool().starting--;; runNextJob(locker)) {
+    for (pool().starting -= !formerHelper;; runNextJob(locker)) {
         pool().idle++;
-        for (bool hasSpare = true; !findsJob(locker);) {
+        for (bool hasSpare = true; !pool().letsThreadLeave() && !findsJob(locker);) {
             pool().sleepers.insert(hasSpare ? pool().sleepers.end() : pool().sleepers.begin(), &hasWork);
             // Or this thread would keep what its last job has freed.
             bool isParked = mi_on_thread_idle_start();
@@ -741,7 +754,10 @@ static void* runJobs(void*)
             if (isLate)
                 Bun__StaticCodec__freeSpare(), hasSpare = false;
         }
-        pool().idle--;
+        if (pool().idle--; pool().letsThreadLeave()) {
+            pool().threads--, pool().mustShrink = false, pool().leaver = syscall(SYS_gettid);
+            return unlockAndWake(locker), Bun__StaticCodec__freeSpare(), nullptr;
+        }
     }
 }
 
@@ -766,11 +782,14 @@ bool someJobMayHave(Bytes bytes)
     return false;
 }
 
+static void enlistHelpers();
 // For a job that has just been added.
 static void findThread(std::unique_lock<std::mutex>& locker)
 {
     if (!pool().threads || (!pool().waiting.back().isPaced && !pool().waiting.front().isPaced && pool().waiting.size() > pool().idle))
         addThread();
+    if (!pool().threads)
+        enlistHelpers();
     if (!pool().threads)
         runNextJob(locker);
     unlockAndWake(locker);
@@ -828,12 +847,17 @@ struct Helper {
         Awaited,
         // The loop has gone on, and the job ends like one of the pool.
         Late,
+        // It goes on as a thread of the pool.
+        Enlisted,
     };
     std::atomic<uint32_t> state = Idle;
     std::atomic<pid_t> thread = 0;
     Job* job = nullptr;
     Value result;
+    // With the lock of the pool.
+    State afterLate = Idle;
     // These are the loop's.
+    static inline Helper* all[4];
     int core = -1;
     MonotonicTime lateSince;
 
@@ -850,6 +874,8 @@ struct Helper {
                 if (waitWhile(self.state, Idle); isParked)
                     mi_on_thread_idle_end();
             }
+            if (self.state == Enlisted)
+                return Files::sharesCore = false, runJobs(&self);
         }
     }
     void work()
@@ -862,7 +888,7 @@ struct Helper {
         }
         std::unique_lock locker(pool().lock);
         Job& late = *job;
-        noteResult(late, std::exchange(result, {})), state = Idle;
+        noteResult(late, std::exchange(result, {})), state = afterLate;
         if (late.suspended)
             locker.unlock(), Bun__StaticLoop__resume(&late);
         else if (bool isPlain = late.isPlain; addFinished(late))
@@ -904,7 +930,6 @@ struct Helper {
     // Another only starts in the place of those that seem to hang.
     static Helper* find(MonotonicTime now)
     {
-        static Helper* all[4];
         for (auto*& helper : all) {
             if (!helper && !startThread(run, helper = new Helper, ASAN_ENABLED ? 8 << 20 : 1 << 20))
                 delete std::exchange(helper, nullptr);
@@ -916,6 +941,53 @@ struct Helper {
         return nullptr;
     }
 };
+
+static bool isOnLoop() { return syscall(SYS_gettid) == getpid(); }
+// With the lock, if no more threads can start.
+static void enlistHelpers()
+{
+    if (!isOnLoop())
+        return;
+    for (auto*& place : Helper::all) {
+        if (auto* helper = std::exchange(place, nullptr)) {
+            helper->moveTo(-1), helper->afterLate = Helper::Enlisted, pool().threads++;
+            if (helper->state == Helper::Idle)
+                helper->state = Helper::Enlisted, wake(helper->state);
+        }
+    }
+}
+// Under a limit on threads, these may have taken all, and the engine's pool ends the process unless it gets one. In Bun, the two are the same.
+static bool giveUpThread()
+{
+    if (isStartingThread || !isOnLoop())
+        return false;
+    // Only the first request gets the last thread, or waits for a busy one.
+    static bool wasAsked;
+    bool isFirst = !std::exchange(wasAsked, true);
+    auto end = MonotonicTime::now() + 2_s;
+    auto pauses = [&] { return usleep(100), MonotonicTime::now() < end; };
+    // The allocator may ask while this thread has it.
+    std::unique_lock locker(pool().lock, std::defer_lock);
+    while (!locker.try_lock()) {
+        if (!pauses())
+            return false;
+    }
+    if (enlistHelpers(); isFirst ? !pool().threads : pool().threads < 2 || !pool().idle)
+        return false;
+    pool().mustShrink = true, pool().growsFrom = end;
+    for (bool hasTime = true; hasTime && pool().mustShrink; locker.lock()) {
+        if (!pool().sleepers.empty())
+            pool().sleepers.front()->notify_one();
+        locker.unlock(), hasTime = pauses();
+    }
+    pool().growsFrom = MonotonicTime::now() + 50_ms;
+    if (std::exchange(pool().mustShrink, false))
+        return false;
+    pid_t leaver = pool().leaver;
+    for (locker.unlock(); !syscall(SYS_tgkill, getpid(), leaver, 0) && pauses();) {
+    }
+    return true;
+}
 
 // An exit takes less time than it does to start a thread. So it gives recent changes a moment, or they would be lost or left half done.
 static std::atomic<MonotonicTime> lastChange;

@@ -46,7 +46,7 @@ impl InitError {
             InitError::Read(error) => (b"read", fs::describe(error)),
             InitError::Syntax(error) => {
                 let location = format!("\n  at bunfig.toml:{}:{}", error.line, error.column);
-                (b"read", [&error.message[..], location.as_bytes()].concat())
+                (b"read", [error.message(), location.as_bytes()].concat())
             }
             InitError::Write(error) => (b"write", error.message()),
         };

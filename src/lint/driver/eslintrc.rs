@@ -45,7 +45,7 @@ pub(crate) enum Unreadable {
     Sys(bun_sys::Error),
     NotLoaded,
     InvalidJson,
-    InvalidYaml(Vec<u8>),
+    InvalidYaml(json::ParseError),
     DuplicatedKey(Vec<u8>),
     /// `loadPackageJSONConfigFile` throws for a `package.json` that has no `eslintConfig`.
     LacksField,
@@ -57,7 +57,8 @@ impl Unreadable {
             Unreadable::Sys(error) => &fs::describe(error),
             Unreadable::NotLoaded => NOT_LOADED,
             Unreadable::InvalidJson => b"Invalid JSON.",
-            Unreadable::InvalidYaml(why) | Unreadable::DuplicatedKey(why) => why,
+            Unreadable::InvalidYaml(error) => error.message(),
+            Unreadable::DuplicatedKey(why) => why,
             Unreadable::LacksField => b"package.json file doesn't have 'eslintConfig' field.",
         };
         let text = [b"Cannot read config file: ", path, b"\nError: ", why].concat();

@@ -33,7 +33,7 @@ use bun_lint::json::object;
 pub(crate) use bun_lint::language::ConfigFlavor as Flavor;
 use bun_lint::language::InferGlobals;
 use bun_lint::language::Tool;
-use bun_lint::linter::config::json_for_oxlint;
+use bun_lint::linter::config::{OxlintJsonError, json_for_oxlint};
 use bun_lint::linter::{
     Config, ConfigError, FileConfig, LegacyFile, LegacyOptions, NamedPlugin, Registry,
     ResolvedConfig, ShadowedBuiltinPlugin, canonical_oxlint_plugin, formatting_rules,
@@ -588,6 +588,7 @@ enum Shape {
 /// Why an oxlint config can't be used.
 #[derive(Clone)]
 pub(crate) enum OxlintConfigError {
+    Json(OxlintJsonError),
     Invalid(ConfigError),
     NotObject,
     ExtendsNotArray,
@@ -601,6 +602,7 @@ impl OxlintConfigError {
     pub(crate) fn message(&self, path: &[u8]) -> Vec<u8> {
         const NO_PATHS: &[u8] = b" (strings/paths are not supported).";
         let parts: &[&[u8]] = match self {
+            OxlintConfigError::Json(error) => &[&error.message(path)],
             OxlintConfigError::Invalid(error) => &[&error.message],
             OxlintConfigError::NotObject => &[
                 b"Failed to parse oxlint config ",
@@ -1857,9 +1859,7 @@ impl<'l> Loader<'l> {
                 let text = (self.options.pipes.read(path))
                     .map_err(|error| Fatal::CannotReadConfig(path.to_vec(), error))?;
                 let for_oxlint = || {
-                    json_for_oxlint(path, &text).map_err(|message| {
-                        cannot_use(OxlintConfigError::Invalid(ConfigError { message }))
-                    })
+                    json_for_oxlint(&text).map_err(|why| cannot_use(OxlintConfigError::Json(why)))
                 };
                 let json = match known.map(|it| it.0) {
                     Some(Flavor::Oxlint) => bun_lint::json::parse(&for_oxlint()?),

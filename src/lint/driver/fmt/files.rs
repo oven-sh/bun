@@ -1013,7 +1013,7 @@ pub(crate) fn expand_as_oxfmt(
         // Something that exists isn't a pattern, whatever it looks like.
         match strings::index_of_any(normalized, b"*?[{").is_some() && !bun_sys::exists(&path) {
             true => match glob_error(normalized) {
-                Some(pattern_error) => return Err(Fatal::Fmt(pattern_error)),
+                Some(pattern_error) => return Err(Fatal::Fmt(pattern_error.message())),
                 None => globs.push(oxc_glob(normalized)),
             },
             false => targets.push(path),

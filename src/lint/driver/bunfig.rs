@@ -18,7 +18,7 @@ use bun_clap::Values;
 use bun_core::strings;
 use bun_lint::context::Severity;
 use bun_lint::language::Tool;
-use bun_lint::linter::config::glob_error;
+use bun_lint::linter::config::{InvalidGlob, glob_error};
 use bun_lint::linter::{EntryPart, Step, write_json};
 use bun_lint::options::Json;
 use bun_lint::utils::text::number_to_string;
@@ -74,7 +74,7 @@ enum Reason {
     FractionalMaxWarnings,
     TooDeep,
     SortImports(Vec<u8>),
-    Glob(Vec<u8>),
+    Glob(InvalidGlob),
 }
 
 /// The types that a value can have.
@@ -146,7 +146,8 @@ impl Reason {
             }
             Reason::FractionalMaxWarnings => b"maxWarnings must be a whole number".to_vec(),
             Reason::TooDeep => b"this value is nested too deeply".to_vec(),
-            Reason::SortImports(message) | Reason::Glob(message) => message.clone(),
+            Reason::SortImports(message) => message.clone(),
+            Reason::Glob(error) => error.message(),
         }
     }
 }

@@ -46,7 +46,7 @@ impl Rule for ReactNoLocalRenderHelpers {
 
     fn validate(options: &Options) -> Result<(), Vec<u8>> {
         match options.object(0).str("pattern").map(|it| Regex::new(it, "u")) {
-            Some(Err(error)) => Err(error.message.into_bytes()),
+            Some(Err(error)) => Err(error.to_string().into_bytes()),
             _ => Ok(()),
         }
     }

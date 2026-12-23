@@ -1383,7 +1383,8 @@ impl<'c> Configs<'c> {
         let fail = |why: &[u8]| {
             Fatal::Fmt([b"Cannot load the configuration file ", path, b":\n", why].concat())
         };
-        let parse = |notation| json::parse_as(notation, &read()?).map_err(|why| fail(&why));
+        let parse =
+            |notation| json::parse_as(notation, &read()?).map_err(|why| fail(why.message()));
         let json = if name == b"package.json" {
             let text = read()?;
             // Most don't even contain the word.
@@ -1422,14 +1423,14 @@ impl<'c> Configs<'c> {
             }
             match json::parse(&text) {
                 Some(json @ Json::Object(_)) => json,
-                _ => json::parse_as(Notation::Yaml, &text).map_err(|why| fail(&why))?,
+                _ => json::parse_as(Notation::Yaml, &text).map_err(|why| fail(why.message()))?,
             }
         } else if name.ends_with(b".yaml") || name.ends_with(b".yml") {
             let text = read()?;
             if let Some(why) = repeated_key_in_yaml(&text) {
                 return Err(fail(&why));
             }
-            json::parse_as(Notation::Yaml, &text).map_err(|why| fail(&why))?
+            json::parse_as(Notation::Yaml, &text).map_err(|why| fail(why.message()))?
         } else if name.ends_with(b".json5") {
             parse(Notation::Json5)?
         } else if name.ends_with(b".toml") {
@@ -1482,7 +1483,11 @@ impl<'c> Configs<'c> {
                 .find_map(glob_error)
         {
             return Err(Fatal::Fmt(
-                [&b"Failed to parse configuration.\n"[..], &pattern_error[..]].concat(),
+                [
+                    &b"Failed to parse configuration.\n"[..],
+                    &pattern_error.message(),
+                ]
+                .concat(),
             ));
         }
         let ignored = json

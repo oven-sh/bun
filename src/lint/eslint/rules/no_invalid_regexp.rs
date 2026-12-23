@@ -18,9 +18,29 @@ const VALID_FLAGS_NOTE: &str = "Valid flags are: d (indices), g (global), i (ign
 
 const VALID_FLAGS: &[u8] = b"dgimsuvy";
 
+enum InvalidFlags {
+    UnicodeAndUnicodeSets,
+    Duplicate(Vec<u8>),
+    Unknown(Vec<u8>),
+}
+
+impl InvalidFlags {
+    fn message(&self) -> Vec<u8> {
+        match self {
+            InvalidFlags::UnicodeAndUnicodeSets => b"Regex 'u' and 'v' flags cannot be used together".to_vec(),
+            InvalidFlags::Duplicate(flags) => {
+                [b"Duplicate flags ('", &flags[..], b"') supplied to RegExp constructor"].concat()
+            }
+            InvalidFlags::Unknown(flags) => {
+                [b"Invalid flags supplied to RegExp constructor '", &flags[..], b"'"].concat()
+            }
+        }
+    }
+}
+
 impl NoInvalidRegexp {
     /// Upstream's `validateRegExpFlags`, for flags that are statically known.
-    fn validate_flags(&self, flags: &[u8]) -> Option<Vec<u8>> {
+    fn validate_flags(&self, flags: &[u8]) -> Option<InvalidFlags> {
         // The flags that remain after removing the first occurrence of each valid flag, and the valid ones among them.
         let (mut flags_to_check, mut duplicate_flags) = (Vec::new(), Vec::new());
         // The valid flags seen so far, each once.
@@ -41,17 +61,15 @@ impl NoInvalidRegexp {
             }
         }
         if strings::contains_char(flags, b'u') && strings::contains_char(flags, b'v') {
-            return Some(b"Regex 'u' and 'v' flags cannot be used together".to_vec());
+            return Some(InvalidFlags::UnicodeAndUnicodeSets);
         }
         if !duplicate_flags.is_empty() {
-            return Some(
-                [&b"Duplicate flags ('"[..], &duplicate_flags[..], b"') supplied to RegExp constructor"].concat(),
-            );
+            return Some(InvalidFlags::Duplicate(duplicate_flags));
         }
         if flags_to_check.is_empty() {
             return None;
         }
-        Some([&b"Invalid flags supplied to RegExp constructor '"[..], &flags_to_check[..], b"'"].concat())
+        Some(InvalidFlags::Unknown(flags_to_check))
     }
 
     fn check<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
@@ -67,8 +85,8 @@ impl NoInvalidRegexp {
             None => Some(&b""[..]),
             Some(flags) => flags.as_string().map(Name::bytes),
         };
-        if let Some(message) = flags.and_then(|flags| self.validate_flags(flags)) {
-            cx.report(e, REGEX_MESSAGE).data("message", message);
+        if let Some(invalid) = flags.and_then(|flags| self.validate_flags(flags)) {
+            cx.report(e, REGEX_MESSAGE).data("message", invalid.message());
             return;
         }
         let Some(pattern) = args.first().and_then(Expr::as_string) else {
@@ -86,7 +104,7 @@ impl NoInvalidRegexp {
                 .and_then(|_| validate(mode(false, false))),
         };
         if let Some(error) = error {
-            cx.report(e, REGEX_MESSAGE).data("message", error.message);
+            cx.report(e, REGEX_MESSAGE).data("message", error.to_string());
         }
     }
 }
@@ -165,8 +183,8 @@ impl NoInvalidRegexp {
         };
         let report = cx
             .report(pattern.span(found.start, found.end), INVALID)
-            .data("message", found.message.into_owned())
-            .help(found.help);
+            .data("message", found.reason.to_string())
+            .help(found.reason.help());
         if let Some((start, end)) = found.also {
             report.label(pattern.span(start, end), "");
         }

@@ -1172,6 +1172,12 @@ impl crate::webcore::sink::ControlledSink for FileSink {
 
 impl FileSink {
     fn get_fd(&self) -> i32 {
+        // `self.fd` is never cleared when the writer closes, and `end()`
+        // closes the fd without setting `done`, so gate on both or a closed
+        // fd leaks a stale number.
+        if self.done.get() || self.writer.is_done() {
+            return -1;
+        }
         #[cfg(windows)]
         {
             match self.fd.get().decode_windows() {

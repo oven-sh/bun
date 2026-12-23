@@ -853,6 +853,25 @@ impl FileReader {
             self.reader.pause();
         }
     }
+
+    /// Raw fd as a JS-visible number, `-1` when closed or not fd-backed (all
+    /// Windows pipes, like Node's `StreamBase::GetFD`). The `BufferedReader`
+    /// holds the fd from `ReadableStream::from_pipe` on, before `start`.
+    pub(crate) fn get_fd(&self) -> i32 {
+        #[cfg(windows)]
+        {
+            -1
+        }
+        #[cfg(not(windows))]
+        {
+            // Gate on reader liveness so a closed fd never leaks a stale number.
+            if self.done.get() || self.reader.is_done() {
+                return -1;
+            }
+            let fd = self.reader.get_fd();
+            if fd == Fd::INVALID { -1 } else { fd.native() }
+        }
+    }
 }
 
 pub(crate) type Source = readable_stream::NewSource<FileReader>;
@@ -998,6 +1017,10 @@ impl Source {
         let flag = flag.to_js();
         debug_assert!(flag.is_boolean());
         self.set_flowing(flag == JSValue::TRUE);
+    }
+
+    pub fn get_fd(&self) -> i32 {
+        self.context.get_fd()
     }
 }
 

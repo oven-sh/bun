@@ -535,11 +535,14 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             self.next_after_name();
         }
         let (mut type_only, mut phase) = (false, ImportPhase::Evaluation);
-        if let Some((_, keyword_pos, T::Type | T::TypeOf)) = identifier {
+        if let Some((_, keyword_pos, keyword @ (T::Type | T::TypeOf))) = identifier {
             let is_modifier = (self.token() != T::From
                 || self.is_identifier() && matches!(self.peek(), T::From | T::Equals))
                 && (self.is_identifier() || matches!(self.token(), T::Asterisk | T::OpenBrace));
             if is_modifier {
+                if keyword == T::TypeOf && self.peek() == T::Equals {
+                    self.fail();
+                }
                 self.unfinish_name(keyword_pos);
                 type_only = true;
                 identifier = None;

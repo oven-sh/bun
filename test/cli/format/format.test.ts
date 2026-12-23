@@ -8346,6 +8346,13 @@ const b = (x: mixed): implies x is { a: () => void } => true;
       "declare async abstract class A {}",
       "readonly abstract\nclass A {}",
       "x = { abstract\nclass() {} };",
+      "x = { public a: 1 };",
+      "class A { const a = 1 }",
+      "class A { export a() {} }",
+      'import typeof a = require("b");',
+      'declare module "a" { opaque type B; }',
+      'declare module "a" { component B(in: c); }',
+      'declare module "a" { hook useB(?c): d; }',
     ];
     expect(await accepted(snippets, ["--parser", parser])).toEqual([]);
   });
@@ -8533,6 +8540,22 @@ class E {}
     [noSemi, "abstract class A { static declare; a }", "abstract class A {\n  static declare\n  a\n}"],
     [noSemi, "class A { declare?; +readonly; a }", "class A {\n  declare?;\n  +readonly\n  a\n}"],
     [["--no-semi", "--parser", "babel-flow"], "abstract class A { public; a }", "abstract class A {\n  public\n  a\n}"],
+    [flow, "x = (writeonly a) => (writeonly) => b", "x = (writeonly a) => (writeonly) => b;"],
+    [noSemi, "class A { a(): B; is(): C; extends(): D }", "class A {\n  a(): B;\n  is(): C;\n  extends(): D\n}"],
+    [noSemi, "class A { a: B; is: C; extends: D }", "class A {\n  a: B\n  is: C;\n  extends: D\n}"],
+    [noSemi, "class A { a: () => B; is: C }", "class A {\n  a: () => B;\n  is: C\n}"],
+    [
+      noSemi,
+      "class A { /* prettier-ignore */ a(): B; is: C }",
+      "class A {\n  /* prettier-ignore */ a(): B;\n  is: C\n}",
+    ],
+    [flow, "x = (writeonly satisfies A).b", "x = (writeonly satisfies A).b;"],
+    [noSemi, "switch (a) { case b: c = abstract; d }", "switch (a) {\n  case b:\n    c = abstract\n    d\n}"],
+    [
+      noSemi,
+      "switch (a) { case b: c = abstract; class D {} }",
+      "switch (a) {\n  case b:\n    c = (abstract)\n    class D {}\n}",
+    ],
     [noSemi, "abstract; a", "abstract\na"],
     [noSemi, "abstract; class A {}", ";(abstract)\nclass A {}"],
     [noSemi, "export default abstract; class A {}", "export default (abstract)\nclass A {}"],
@@ -9077,7 +9100,8 @@ class E {}
     async parser => {
       const code = "a = /** @type {B} */ (c).d;\n";
       const files = { "a.js": code, "b.jsx": code, "c.mjs": code, "d.cjs": code };
-      expect(await different(files, ["--parser", parser, ...Object.keys(files)])).toEqual([]);
+      const result = await format(files, ["-l", "--parser", parser, ...Object.keys(files)]);
+      expect(result).toMatchObject({ stdout: "", stderr: "", exitCode: 0 });
     },
   );
 

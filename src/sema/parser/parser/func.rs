@@ -882,7 +882,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 _ => {}
             }
             // "Check for '(xxx yyy', where xxx is a modifier and yyy is an identifier."
-            if second.is_modifier() && second != T::Async {
+            if second.is_modifier() && second != T::Async
+                || self.is_flow() && self.is_word(b"writeonly")
+            {
                 let is_before_identifier = self.look_ahead(|p| {
                     p.next();
                     p.is_name_of_first_parameter()
@@ -891,6 +893,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                     self.next();
                     return match self.token() {
                         T::As => Tristate::False,
+                        T::Satisfies if self.is_flow() => Tristate::Unknown,
                         _ => Tristate::True,
                     };
                 }

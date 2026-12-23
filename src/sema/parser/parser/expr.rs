@@ -2892,7 +2892,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             flags = self.modifiers(ModifiersOf::Declaration);
             let is_decorator = |it: &Modifier| matches!(it.kind, ModifierKind::Decorator(_));
             if self.s.modifiers[first_modifier..].iter().any(is_decorator)
-                || self.is_flow() && flags.contains(Flags::ABSTRACT)
+                || self.is_flow() && !Flags::ASYNC.contains(flags)
             {
                 self.reject(Rejection::Reported);
             }

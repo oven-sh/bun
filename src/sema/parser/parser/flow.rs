@@ -126,7 +126,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     /// True if the token is the name `word`, which isn't a TypeScript keyword.
     #[inline]
-    fn is_word(&self, word: &[u8]) -> bool {
+    pub(super) fn is_word(&self, word: &[u8]) -> bool {
         self.token() == T::Identifier && !self.lx.has_escape && self.lx.text() == word
     }
 
@@ -1500,7 +1500,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             true => VARIANCE | Flags::AMBIENT | Flags::ACCESSOR,
             false => Flags::ASYNC,
         };
-        if declared.intersects(of_the_other_kind)
+        if declared.intersects(of_the_other_kind | Flags::CONST | Flags::EXPORT)
             || member.flags.contains(Flags::DEFINITE)
                 && declared.intersects(Flags::STATIC | Flags::ABSTRACT)
         {

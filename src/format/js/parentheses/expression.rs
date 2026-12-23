@@ -775,6 +775,7 @@ fn is_name_that_may_need_parentheses(name: &[u8]) -> bool {
 
 /// `a = abstract; class B {}`. Without the `;`, `flow-parser` reads an abstract class.
 fn is_last_before_class<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
+    let is_plain_class = |it: Stmt| it.tag() == StmtTag::Class && it.modifiers().is_empty();
     let mut end = e.outer_span().end;
     for node in Node::Expr(e).ancestors() {
         if e.file().without_semicolon(node.span()).end != end {
@@ -784,10 +785,12 @@ fn is_last_before_class<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
             Node::Type(_) => return false,
             Node::Expr(it) if it.tag() == ExprTag::New || needs_parentheses(it, f) => return false,
             Node::Expr(it) => end = it.outer_span().end,
-            Node::Stmt(it) if matches!(it.parent(), Node::Case(_)) => return true,
-            Node::Stmt(it) if let Some(next) = statement_after(it) => {
-                return next.tag() == StmtTag::Class && next.modifiers().is_empty();
+            Node::Stmt(it) if let Node::Case(case) = it.parent() => {
+                let is_next =
+                    |next: &Stmt| next.span().start >= end && next.tag() != StmtTag::Empty;
+                return case.body().iter().find(is_next).is_some_and(is_plain_class);
             }
+            Node::Stmt(it) if let Some(next) = statement_after(it) => return is_plain_class(next),
             _ => {}
         }
     }

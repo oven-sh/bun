@@ -26,6 +26,7 @@ use crate::js::utils::typecast::{
 use crate::js::utils::typescript::without_lone_operator;
 use crate::prelude::*;
 use crate::{format_args, write};
+use bun_core::strings::contains;
 
 fn has_modifier(member: Member<'_>, flag: Flags) -> bool {
     member.modifiers().iter().any(|it| it.flag() == flag)
@@ -763,28 +764,37 @@ fn is_named(member: Member<'_>, names: &[&[u8]]) -> bool {
 }
 
 impl<'a> FormatClassElementWithSemicolon<'a> {
-    /// Prettier prints `a = 1; "in"() {}` as `a = 1⏎in() {}`, and `a = 1⏎as`, which is a cast for flow-parser. To
-    /// `a⏎in() {}` it adds the `;` the next time.
-    fn next_name_continues_value(&self, f: &Formatter<'a>) -> bool {
+    /// Prettier prints `a = 1; "in"() {}` as `a = 1⏎in() {}`. For flow-parser `a = 1⏎as` is a cast, and `a(): B⏎is`
+    /// and `a: B⏎extends` go on with the type. To `a⏎in() {}` it adds the `;` the next time.
+    fn next_name_continues_element(&self, f: &Formatter<'a>) -> bool {
         let Some((next, key)) = self.next_element.and_then(|it| Some((it, it.key()?))) else {
             return false;
         };
-        if key.span(f.file()).start != next.span().start {
+        let (KeyKind::Ident(name) | KeyKind::String(name)) = key.kind() else {
             return false;
-        }
-        match key.kind() {
-            KeyKind::String(name) => {
-                matches!(name.bytes(), b"in" | b"instanceof")
-                    && key_loses_quotes(key, next.as_ast_nodes(), f)
-                    && !f.comments().is_ignored(next.as_ast_nodes())
+        };
+        let (element, is_flow) = (self.element, f.file().is_flow());
+        let last_type = || match element.func() {
+            // An ignored method is written with its `;`.
+            Some(_) if f.comments().is_ignored(element.as_ast_nodes()) => None,
+            Some(func) => func.return_type().filter(|_| !func.has_body()),
+            None => element.ty().filter(|_| element.init().is_none()),
+        };
+        let is_returned = |it: TypeNode| element.func().is_some() || contains(it.text(), b"=>");
+        let continues = match name.bytes() {
+            b"in" | b"instanceof" => element.kind() == MemberKind::Property,
+            b"as" | b"satisfies" => {
+                element.init().is_some() && is_flow && !f.context().has_babel_tree()
             }
-            _ => {
-                self.element.init().is_some()
-                    && f.file().is_flow()
-                    && !f.context().has_babel_tree()
-                    && is_named(next, &[b"as", b"satisfies"])
-            }
-        }
+            b"extends" => is_flow && last_type().is_some(),
+            b"is" => is_flow && last_type().is_some_and(is_returned),
+            _ => false,
+        };
+        continues
+            && key.span(f.file()).start == next.span().start
+            && (matches!(key.kind(), KeyKind::Ident(_))
+                || key_loses_quotes(key, next.as_ast_nodes(), f)
+                    && !f.comments().is_ignored(next.as_ast_nodes()))
     }
 
     /// Prettier prints Flow's `declare; a` as `declare⏎a`.
@@ -849,16 +859,15 @@ impl<'a> FormatClassElementWithSemicolon<'a> {
 impl<'a> Format<'a> for FormatClassElementWithSemicolon<'a> {
     fn fmt(&self, f: &mut Formatter<'a>) {
         let node = self.element.as_ast_nodes();
-        let needs_semi = self.element.kind() == MemberKind::Property
-            && match f.options().semicolons {
-                // An ignored property is written with its `;`.
-                Semicolons::Always => f.is_quiet() || !f.comments().is_ignored(node),
-                Semicolons::AsNeeded => {
-                    self.needs_semicolon()
-                        || self.next_name_continues_value(f)
-                        || self.name_would_modify_next(f)
-                }
-            };
+        let is_property = self.element.kind() == MemberKind::Property;
+        let needs_semi = match f.options().semicolons {
+            // An ignored property is written with its `;`.
+            Semicolons::Always => is_property && (f.is_quiet() || !f.comments().is_ignored(node)),
+            Semicolons::AsNeeded => {
+                is_property && (self.needs_semicolon() || self.name_would_modify_next(f))
+                    || self.next_name_continues_element(f)
+            }
+        };
         let is_added_after_comments =
             f.options().semicolons.is_as_needed() && needed_semicolon_is_after_comments(f);
         if !needs_semi || f.is_quiet() || is_added_after_comments {

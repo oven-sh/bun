@@ -16,12 +16,12 @@ async function compare(name: string, flags: string[], calls: unknown[][]) {
   const [cli, output] = [join(import.meta.dir, "../cli.ts"), join(`${directory}`, "main")];
   const build = await run([bunExe(), cli, sourceOf(name), "-o", output, "--check", ...flags]);
   expect(build).toMatchObject({ exitCode: 0 });
-  // An entry that waits for another file runs in a task, unlike that of an executable.
-  const bundle = `${output}.mjs`;
-  await run([bunExe(), "build", sourceOf(name), "--target=bun", "--outfile", bundle]);
+  // "bun run" has more turns around the entry than an executable.
+  const reference = `${output}.reference`;
+  await run([bunExe(), "build", "--compile", sourceOf(name), "--outfile", reference]);
   let successes = 0;
   for (const args of calls.map(args => args.flat().map(String))) {
-    const { lines, exitCode } = await run([bunExe(), bundle, ...args]);
+    const { lines, exitCode } = await run([reference, ...args]);
     expect({ args, ...(await run([output, ...args])) }).toMatchObject({ args, lines, exitCode });
     if (lines.length && !exitCode) successes++;
   }

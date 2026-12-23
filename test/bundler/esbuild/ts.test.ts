@@ -328,6 +328,13 @@ describe("bundler", () => {
       ["Metadata", `import { nope } from "./foo"; class A { @(() => {}) x: nope }`, false],
       ["MetadataReExport", `import { nope } from "./foo"; export { nope }; class A { @(() => {}) x: nope }`, false],
       ["MetadataRead", `import { nope } from "./foo"; if (0) { class A { @(() => {}) x: nope } } nope.x()`, true],
+      [
+        "MetadataDroppedRead",
+        `import { nope } from "./foo"; () => { class A { @(() => {}) x: nope } }; nope.x()`,
+        true,
+      ],
+      ["MetadataBeforeImport", `class A { @(() => {}) x: nope }; import { nope } from "./foo"; export { nope }`, false],
+      ["MetadataBeforeImportRead", `class A { @(() => {}) x: nope }; import { nope } from "./foo"; nope.x()`, true],
     ] as const) {
       itBundled(`ts/ExportMissingES6${name}${bar === "ts" ? "FromTS" : ""}`, {
         files: {
@@ -379,6 +386,11 @@ describe("bundler", () => {
       });
     }
   }
+  const typeBehindBarrel = {
+    "/barrel.ts": `export { Missing as value, other } from "./lib"`,
+    "/lib.ts": `export interface Missing { a: number }; export const other = 1`,
+    "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
+  };
   for (const [name, entry, stdout] of [
     [
       "Type",
@@ -394,18 +406,23 @@ describe("bundler", () => {
     ],
     [
       "MetadataReExport",
-      `import { value } from "./barrel"; export { value }; class A { @(() => {}) x?: value }; console.log(Reflect.getMetadata)`,
-      "undefined",
+      `import { value } from "./barrel"; export { value }; const dec: PropertyDecorator = () => {}; class A { @dec x?: value }; console.log(Object.keys(new A()).length)`,
+      "0",
     ],
   ] as const) {
     itBundled(`ts/ExportTypeFromTSUsedAs${name}`, {
-      files: {
-        "/entry.ts": entry,
-        "/barrel.ts": `export { Missing as value, other } from "./lib"`,
-        "/lib.ts": `export interface Missing { a: number }; export const other = 1`,
-        "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
-      },
+      files: { "/entry.ts": entry, ...typeBehindBarrel },
       run: { stdout },
+    });
+  }
+  // TypeScript accepts these two without "isolatedModules". A direct import of the type is the same error.
+  for (const [name, mid] of [
+    ["Default", `import { value } from "./barrel"; export default value`],
+    ["ImportEquals", `import * as ns from "./barrel"; export import T = ns.value`],
+  ] as const) {
+    itBundled(`ts/ExportTypeFromTSUsedAs${name}`, {
+      files: { "/entry.ts": `import "./mid"`, "/mid.ts": mid, ...typeBehindBarrel },
+      bundleErrors: { "/barrel.ts": [`No matching export in "lib.ts" for import "Missing"`] },
     });
   }
   itBundled("ts/ExportTypeFromTSInJSBarrel", {

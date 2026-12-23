@@ -249,6 +249,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) ts_use_counts: List<'a, u32>,
     /// The uses of an import item that come from `emitDecoratorMetadata`.
     pub(crate) metadata_use_counts: HashMap<Ref, MetadataUseCount>,
+    /// One entry for each time that the current part added to a `MetadataUseCount::live`.
+    pub(crate) part_metadata_uses: Vec<Ref>,
     pub(crate) exports_ref: Ref,
     pub(crate) require_ref: Ref,
     /// `require_ref` is a `var require` that nothing gives another value, so its declaration is left out.
@@ -4938,6 +4940,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Uses recorded outside a part's visit (the parse pass resolving
         // decorator-metadata types) belong to no part.
         self.part_uses.clear();
+        self.part_metadata_uses.clear();
         self.part_generation += 1;
         self.declared_symbols.clear_retaining_capacity();
         let first_scope = self.current_scope.next_child;
@@ -5048,6 +5051,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 symbol_uses,
                 ..Default::default()
             });
+            for ref_ in self.part_metadata_uses.drain(..) {
+                if let Some(count) = self.metadata_use_counts.get_mut(&ref_) {
+                    count.live -= 1;
+                }
+            }
             self.declared_symbols.clear_retaining_capacity();
             self.import_records_for_current_part.clear();
         }
@@ -6880,7 +6888,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if self.options.bundle && self.is_import_item.contains(ref_) {
             let count = self.metadata_use_counts.entry(ref_).or_default();
             count.all += 1;
-            count.live += u32::from(!self.is_control_flow_dead);
+            if !self.is_control_flow_dead {
+                count.live += 1;
+                self.part_metadata_uses.push(ref_);
+            }
         }
     }
 
@@ -8693,6 +8704,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             is_file_considered_to_have_esm_exports: false,
             has_called_runtime: false,
             part_uses: Vec::new(),
+            part_metadata_uses: Vec::new(),
             part_use_slot: Vec::new(),
             part_generation: 1,
             declared_symbols: Default::default(),

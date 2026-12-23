@@ -1228,6 +1228,14 @@ pub struct NamedImport {
 
 const _: () = assert!(core::mem::size_of::<NamedImport>() == 56);
 
+impl NamedImport {
+    /// No code reads the value of the import, whose symbol is `symbol`. A missing export may then be a type.
+    pub fn is_unread(&self, symbol: &symbol::Symbol) -> bool {
+        symbol.use_count_estimate <= u32::from(self.possible_type_use_count)
+            || symbol.import_item_status == ImportItemStatus::MaybeType
+    }
+}
+
 #[derive(Copy, Clone)]
 pub struct NamedExport {
     pub ref_: Ref,

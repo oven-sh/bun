@@ -54,7 +54,7 @@ const dynamicImport = "bundler > dynamic_import_dce/";
 const callsThen = "as under `bun run`, `await import()` calls the export `then`, and in a bundle it doesn't";
 const deadZone = "as under `bun run`, a read of an export in its dead zone throws, and in a bundle it doesn't";
 const externalBesideBundle = "its external package lies beside the bundle, where an executable doesn't look";
-const missingReExport = "as under `bun run`, a re-export of a name that a JavaScript file lacks is an error";
+const missingReExport = "as under `bun run`, a re-export of a name that the other file lacks is an error";
 const requiredAgain =
   "an ES module is required while a require() runs it: a read in the dead zone throws, where `bun run` gives an empty object";
 
@@ -114,7 +114,16 @@ const expectedFailures: Record<string, Record<string, string>> = {
     "bundler > ts/ImportEmptyNamespace": "TS2694: the namespace REMOVE does not export `type`",
     "bundler > ts/ExportMissingES6": missingReExport,
     "bundler > ts/ExportMissingES6Metadata": missingReExport,
+    "bundler > ts/ExportMissingES6MetadataBeforeImport": missingReExport,
+    "bundler > ts/ExportMissingES6MetadataBeforeImportFromTS": missingReExport,
+    "bundler > ts/ExportMissingES6MetadataFromTS": missingReExport,
+    "bundler > ts/ExportMissingES6MetadataReExport": missingReExport,
+    "bundler > ts/ExportMissingES6MetadataReExportFromTS": missingReExport,
     "bundler > ts/ExportMissingES6ReExport": missingReExport,
+    "bundler > ts/ExportMissingES6ReExportFromTS": missingReExport,
+    "bundler > ts/ExportMissingES6ReExportTwice": missingReExport,
+    "bundler > ts/ExportMissingES6ReExportTwiceFromTS": missingReExport,
+    "bundler > ts/ExportTypeFromTSInJSBarrel": "as under `bun run`, a JavaScript file cannot re-export an interface",
     "bundler > ts/ImportTypeOnlyFile": "TS2307: neither imported file exists",
     "bundler > ts/ImportVsLocalCollisionAllTypes": "TS2305: other.ts exports none of the imported names",
     "bundler > ts/ImportVsLocalCollisionMixed": "TS2305: other.ts exports only `real`",

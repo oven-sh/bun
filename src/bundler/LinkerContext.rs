@@ -3389,8 +3389,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                 .get(&start.import_ref)
             && let Some(symbol) = self.symbols.get_const(start.import_ref)
         {
-            return symbol.use_count_estimate <= u32::from(import.possible_type_use_count)
-                || symbol.import_item_status == ImportItemStatus::MaybeType;
+            return import.is_unread(symbol);
         }
         false
     }

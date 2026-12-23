@@ -68,7 +68,7 @@ pub(super) use super::any_request_context::AnyRequestContext;
 pub(super) use super::file_route::FileRoute;
 pub(super) use super::node_http_response::NodeHTTPResponse;
 pub(super) use super::request_context::{Dispatch, UpgradeState};
-pub(super) use super::server_config::{self as server_config, ServerConfig};
+pub(super) use super::server_config::{self as server_config, ServerConfig, ServerTls};
 pub(super) use super::server_web_socket::ServerWebSocket;
 pub(super) use super::static_route::StaticRoute;
 
@@ -1379,8 +1379,85 @@ impl<const SSL: bool> NewServer<SSL> {
             );
         }
 
+        // Built before the server is mutated, so a bad certificate throws with
+        // nothing changed. Accepted sockets keep their old context.
+        let new_ssl_ctx: Option<bun_boringssl_sys::OwnedSslCtx> = if SSL {
+            match &new_config.tls {
+                ServerTls::Off => None,
+                ServerTls::Context(ctx) => Some(ctx.clone()),
+                ServerTls::Options { default, .. } => {
+                    let options = default.as_usockets();
+                    let Some(ctx) = super::create_ssl_ctx(&options)
+                        .filter(|_| !super::throw_ssl_error_if_necessary(global))
+                    else {
+                        if !global.has_exception() && !super::throw_ssl_error_if_necessary(global) {
+                            return Err(
+                                global.throw(format_args!("Failed to reload TLS configuration"))
+                            );
+                        }
+                        return Err(bun_jsc::JsError::Thrown);
+                    };
+                    Some(ctx)
+                }
+            }
+        } else {
+            None
+        };
+
         // Runs before any route is swapped, so a failure leaves the server as it was.
         self.init_dev_server_for_reload(new_config, global)?;
+
+        // Infallible from here.
+        if let Some(ctx) = new_ssl_ctx
+            && let Some(listener) = self.listener()
+        {
+            listener.set_default_ssl_ctx(&ctx);
+        }
+
+        // Only the default context was swapped: SNI entries registered at startup
+        // and HTTP/3 keep theirs. Warn on a requested change, not on every
+        // `bun --hot` reload of an unchanged config.
+        if new_config.tls.is_on() {
+            if !SSL {
+                bun_core::warn!(
+                    "A running HTTP server keeps its non-TLS mode. Restart it to enable `tls`."
+                );
+            } else {
+                let current = self.config.get();
+                let (old_default, old_names) = match &current.tls {
+                    ServerTls::Options {
+                        default,
+                        server_names,
+                    } => (Some(default), server_names.as_slice()),
+                    _ => (None, &[][..]),
+                };
+                if let ServerTls::Options {
+                    default,
+                    server_names,
+                } = &new_config.tls
+                {
+                    let same_default =
+                        old_default.is_some_and(|old| old.content_hash() == default.content_hash());
+                    let same_names = server_names.len() == old_names.len()
+                        && server_names
+                            .iter()
+                            .zip(old_names)
+                            .all(|(new, old)| new.content_hash() == old.content_hash());
+                    if !(same_default && same_names) {
+                        if !server_names.is_empty() || !old_names.is_empty() {
+                            bun_core::warn!(
+                                "A running server keeps its serverName certificates. Restart it to apply them."
+                            );
+                        }
+                        if self.h3_app().is_some() {
+                            bun_core::warn!(
+                                "A running server keeps its HTTP/3 TLS. Restart it to apply it."
+                            );
+                        }
+                    }
+                }
+            }
+        }
 
         if let Some(hosts) = new_config.allowed_hosts.take()
             && self.config.get().allowed_hosts.as_ref() != Some(&hosts)

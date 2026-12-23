@@ -1894,9 +1894,12 @@ impl<const SSL: bool> NewServer<SSL> {
             } = &this_ref.config.get().tls
             {
                 // Its own name selects the default context ahead of a wildcard entry.
-                if let Some(server_name) = default
-                    .server_name_cstr()
-                    .filter(|name| !name.to_bytes().is_empty())
+                // Without secondary entries there is no wildcard to beat, and registering
+                // this name would pin SNI to it after a reload swaps the default context.
+                if !server_names.is_empty()
+                    && let Some(server_name) = default
+                        .server_name_cstr()
+                        .filter(|name| !name.to_bytes().is_empty())
                 {
                     app.add_server_name(server_name, &default_ctx, false);
                 }

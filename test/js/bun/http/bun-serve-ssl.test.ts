@@ -907,3 +907,246 @@ test.concurrent.each([
   expect(JSON.parse(stdout)).toEqual({ before: false, error, after: false });
   expect(exitCode).toBe(0);
 });
+
+describe("Bun.serve reload() applies single-object tls", () => {
+  const tlsFixtures = join(import.meta.dir, "..", "..", "node", "tls", "fixtures");
+  const pem = (name: string) => readFileSync(join(tlsFixtures, name), "utf8");
+  const agent1 = { key: pem("agent1-key.pem"), cert: pem("agent1-cert.pem") };
+  const agent3 = { key: pem("agent3-key.pem"), cert: pem("agent3-cert.pem") };
+  const ca1 = pem("ca1-cert.pem");
+  const ca2 = pem("ca2-cert.pem");
+
+  function connect(port: number, options: tls.ConnectionOptions = {}) {
+    return new Promise<tls.TLSSocket>((resolve, reject) => {
+      const socket = tls.connect({ host: "127.0.0.1", port, rejectUnauthorized: false, ...options }, () =>
+        resolve(socket),
+      );
+      socket.once("error", reject);
+      socket.once("close", () => reject(new Error("closed before secureConnect")));
+    });
+  }
+
+  async function peerCN(port: number, options: tls.ConnectionOptions = {}) {
+    const socket = await connect(port, options);
+    try {
+      return socket.getPeerCertificate().subject?.CN;
+    } finally {
+      socket.destroy();
+    }
+  }
+
+  // One request, then the status line, or "closed" when the client was rejected.
+  function request(port: number, client: { key: string; cert: string }) {
+    return new Promise<string>(resolve => {
+      const socket = tls.connect({ host: "127.0.0.1", port, rejectUnauthorized: false, ...client });
+      let received = "";
+      socket.on("secureConnect", () => socket.write("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+      socket.on("data", chunk => (received += chunk));
+      // A rejected client sees a close or a reset; both mean no response.
+      socket.on("error", () => {});
+      socket.on("close", () => resolve(received.split("\r\n")[0] || "closed"));
+    });
+  }
+
+  test("reload() rotates the default certificate", async () => {
+    using server = Bun.serve({ port: 0, hostname: "127.0.0.1", tls: agent1, fetch: () => new Response("ok") });
+    expect(await peerCN(server.port)).toBe("agent1");
+    server.reload({ tls: agent3 });
+    expect(await peerCN(server.port)).toBe("agent3");
+    // Reloading without tls keeps the last applied certificate.
+    server.reload({ fetch: () => new Response("next") });
+    expect(await peerCN(server.port)).toBe("agent3");
+  });
+
+  test("reload() rotates a single-object tls with serverName", async () => {
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls: { ...agent1, serverName: "localhost" },
+      fetch: () => new Response("ok"),
+    });
+    expect(await peerCN(server.port, { servername: "localhost" })).toBe("agent1");
+    server.reload({ tls: agent3 });
+    expect(await peerCN(server.port, { servername: "localhost" })).toBe("agent3");
+  });
+
+  test("reload() with invalid tls throws and keeps the old context and handler", async () => {
+    using server = Bun.serve({ port: 0, hostname: "127.0.0.1", tls: agent1, fetch: () => new Response("old") });
+    expect(() => server.reload({ tls: { key: "bad", cert: "bad" }, fetch: () => new Response("new") })).toThrowWithCode(
+      Error,
+      "ERR_OSSL_PEM_NO_START_LINE",
+    );
+    expect(() => server.reload({ tls: { key: agent3.key, cert: agent1.cert } })).toThrowWithCode(
+      Error,
+      "ERR_OSSL_X509_KEY_VALUES_MISMATCH",
+    );
+    expect(await peerCN(server.port)).toBe("agent1");
+    const response = await fetch(server.url, { tls: { rejectUnauthorized: false }, keepalive: false });
+    expect(await response.text()).toBe("old");
+  });
+
+  test("an established connection keeps its context across a reload", async () => {
+    using server = Bun.serve({ port: 0, hostname: "127.0.0.1", tls: agent1, fetch: () => new Response("ok") });
+    const socket = await connect(server.port);
+    try {
+      expect(socket.getPeerCertificate().subject?.CN).toBe("agent1");
+      server.reload({ tls: agent3 });
+      const response = await new Promise<string>((resolve, reject) => {
+        let received = "";
+        socket.on("data", chunk => (received += chunk));
+        socket.on("error", reject);
+        socket.on("close", () => resolve(received));
+        socket.write("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      });
+      const [head, body] = response.split("\r\n\r\n");
+      expect(head.split("\r\n")[0]).toBe("HTTP/1.1 200 OK");
+      expect(body).toBe("ok");
+    } finally {
+      socket.destroy();
+    }
+    expect(await peerCN(server.port)).toBe("agent3");
+  });
+
+  test("reload() rotates the client ca for mTLS", async () => {
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls: { ...tlsCert, ca: ca1, requestCert: true, rejectUnauthorized: true },
+      fetch: () => new Response("ok"),
+    });
+    expect(await request(server.port, agent1)).toBe("HTTP/1.1 200 OK");
+    expect(await request(server.port, agent3)).toBe("closed");
+    server.reload({ tls: { ...tlsCert, ca: ca2, requestCert: true, rejectUnauthorized: true } });
+    expect(await request(server.port, agent3)).toBe("HTTP/1.1 200 OK");
+    expect(await request(server.port, agent1)).toBe("closed");
+  });
+
+  test("reload() rotates certificates read from files", async () => {
+    using dir = tempDir("reload-tls", { "key.pem": agent1.key, "cert.pem": agent1.cert });
+    const tls = { keyFile: join(String(dir), "key.pem"), certFile: join(String(dir), "cert.pem") };
+    using server = Bun.serve({ port: 0, hostname: "127.0.0.1", tls, fetch: () => new Response("ok") });
+    expect(await peerCN(server.port)).toBe("agent1");
+    await Bun.write(join(String(dir), "key.pem"), agent3.key);
+    await Bun.write(join(String(dir), "cert.pem"), agent3.cert);
+    server.reload({ tls });
+    expect(await peerCN(server.port)).toBe("agent3");
+  });
+
+  test("a multi-serverName tls still beats a wildcard entry with its default name", async () => {
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls: [
+        { ...agent1, serverName: "api.example.com" },
+        { ...agent3, serverName: "*.example.com" },
+      ],
+      fetch: () => new Response("ok"),
+    });
+    expect(await peerCN(server.port, { servername: "api.example.com" })).toBe("agent1");
+    expect(await peerCN(server.port, { servername: "other.example.com" })).toBe("agent3");
+  });
+
+  test("http2 stays negotiated after a tls reload", async () => {
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls: agent1,
+      http2: true,
+      fetch: () => new Response("ok"),
+    });
+    const options = { ALPNProtocols: ["h2", "http/1.1"] };
+    const before = await connect(server.port, options);
+    try {
+      expect(before.alpnProtocol).toBe("h2");
+    } finally {
+      before.destroy();
+    }
+    server.reload({ tls: agent3 });
+    const after = await connect(server.port, options);
+    try {
+      expect(after.alpnProtocol).toBe("h2");
+      expect(after.getPeerCertificate().subject?.CN).toBe("agent3");
+    } finally {
+      after.destroy();
+    }
+  });
+
+  test("reloading tls onto a plain HTTP server warns and keeps serving plain", async () => {
+    const { stdout, stderr, exitCode } = await bunRun([
+      "-e",
+      `using server = Bun.serve({ port: 0, fetch: () => new Response("ok") });
+       server.reload({ tls: ${JSON.stringify(agent1)} });
+       console.log(await (await fetch(server.url)).text());`,
+    ]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "ok",
+      stderr: "warn: A running HTTP server keeps its non-TLS mode. Restart it to enable `tls`.",
+      exitCode: 0,
+    });
+  });
+
+  test("a changed tls on a multi-serverName server warns about the pinned entries", async () => {
+    const { stdout, stderr, exitCode } = await bunRun([
+      "-e",
+      `using server = Bun.serve({
+         port: 0,
+         tls: [
+           { ...${JSON.stringify(agent1)}, serverName: "a.example.com" },
+           { ...${JSON.stringify(agent3)}, serverName: "b.example.com" },
+         ],
+         fetch: () => new Response("ok"),
+       });
+       server.reload({ tls: ${JSON.stringify(agent3)} });
+       console.log("done");`,
+    ]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "done",
+      stderr: "warn: A running server keeps its serverName certificates. Restart it to apply them.",
+      exitCode: 0,
+    });
+  });
+
+  test("repeated tls reloads do not leak contexts", async () => {
+    // In a process of its own: a count taken here would include what earlier tests left for the GC.
+    const script = `
+      const { sslCtxLiveCount } = require("bun:internal-for-testing");
+      const agent1 = ${JSON.stringify(agent1)};
+      const agent3 = ${JSON.stringify(agent3)};
+      let configs = 0;
+      // A config no other call has, so each reload builds an SSL_CTX of its own.
+      const own = options => ({ ...options, passphrase: String(configs++) });
+      const turn = () => new Promise(resolve => setImmediate(resolve));
+      // Wrappers of replaced contexts die on GC; wait for the count to stop moving.
+      async function settled() {
+        let last = sslCtxLiveCount();
+        for (let i = 0; i < 100; i++) {
+          Bun.gc(true);
+          await turn();
+          const now = sslCtxLiveCount();
+          if (now === last) return now;
+          last = now;
+        }
+        return last;
+      }
+      const server = Bun.serve({ port: 0, tls: own(agent1), fetch: () => new Response("ok") });
+      for (let i = 0; i < 5; i++) server.reload({ tls: own(i % 2 ? agent1 : agent3) });
+      const first = await settled();
+      for (let i = 0; i < 20; i++) server.reload({ tls: own(i % 2 ? agent1 : agent3) });
+      const second = await settled();
+      server.stop(true);
+      const stopped = await settled();
+      console.log(JSON.stringify({ growth: second - first, droppedOnStop: second - stopped }));
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const result = JSON.parse(stdout || "null");
+    expect({ stderr, growth: result?.growth }).toEqual({ stderr: "", growth: 0 });
+    expect(result?.droppedOnStop).toBeGreaterThanOrEqual(1);
+    expect(exitCode).toBe(0);
+  });
+});

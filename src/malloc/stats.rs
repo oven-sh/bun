@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize};
 use crate::cell::Plain;
 use crate::class::{self, HUGE, MAX_RUN_BLOCK, SLAB_CLASSES, SLABS, SLICE};
 use crate::page::Area;
-use crate::{arena, bits, heap, map, os};
+use crate::{arena, bits, heap, heap_pool, map, os};
 
 /// The version of mimalloc whose interface this crate has.
 const VERSION: usize = 30600;
@@ -134,6 +134,9 @@ impl Census {
         static PEAKS: [AtomicUsize; 3 * (ALL + 2)] = [const { AtomicUsize::new(0) }; _];
         let mut rows = [Row::default(); ALL + 1];
         let (mut heaps, mut shards, mut orphans) = <(Count, Count, Count)>::default();
+        let no_purge = heap_pool::LOCK.lock();
+        heaps.total = heap::CREATED.get();
+        heaps.current = heap::all().filter(|heap| heap.is_alive.get()).count();
         for shard in heap::all_shards() {
             for (class, row) in rows[..=HUGE].iter_mut().enumerate() {
                 let pages = shard.pages_created[class].get() as usize;
@@ -150,6 +153,7 @@ impl Census {
             }
             shards.current += usize::from(shard.thread.get().is_some());
         }
+        drop(no_purge);
         for page in map::pages() {
             let row = &mut rows[page.class()];
             row.pages.current += 1;
@@ -180,8 +184,6 @@ impl Census {
                 to.current += from.current;
             }
         }
-        heaps.total = heap::CREATED.get();
-        heaps.current = heap::all().filter(|heap| heap.is_alive.get()).count();
         let of_rows = rows
             .iter_mut()
             .flat_map(|it| [&mut it.blocks, &mut it.bytes, &mut it.pages]);
@@ -347,7 +349,7 @@ pub(crate) fn write_dump(
     };
     to.write_str(r#"{"heaps":["#)?;
     let mut comma = commas();
-    for heap in heap::all().filter(|heap| heap.is_alive.get()) {
+    let mut write_heap = |heap: &'static heap::Heap| {
         write!(
             to,
             r#"{}{{"seq":{},"pages":["#,
@@ -385,7 +387,11 @@ pub(crate) fn write_dump(
                 }
             });
         }
-        to.write_str("]}")?;
-    }
+        to.write_str("]}")
+    };
+    write_heap(&heap::MAIN)?;
+    let _no_purge = heap_pool::LOCK.lock();
+    let mut others = heap_pool::unpurged().filter(|heap| heap.is_alive.get());
+    others.try_for_each(write_heap)?;
     to.write_str("]}")
 }

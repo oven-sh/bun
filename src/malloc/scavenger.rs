@@ -27,6 +27,8 @@ static PURGE_AT: AtomicU64 = AtomicU64::new(0);
 static A_THREAD_PARKED: AtomicBool = AtomicBool::new(false);
 /// Threads park so often that the scavenger looks by itself instead of being woken.
 static IS_POLLING: AtomicBool = AtomicBool::new(false);
+/// How many more times to call `sweep::orphans_of_main_heap`.
+static ORPHAN_PASSES: AtomicU8 = AtomicU8::new(0);
 
 /// Returns whether the scavenger's thread runs.
 #[inline]
@@ -158,11 +160,20 @@ pub(crate) fn sweep_again(thread: &Thread) {
     }
 }
 
+/// For a thread that will not be swept again soon. All others may be asleep too.
+pub(crate) fn did_leave_orphans() {
+    if ORPHAN_PASSES.swap(2, SeqCst) == 0 {
+        wake();
+    }
+}
+
 pub(crate) fn sweep_this_thread() {
     let thread = os::tls::get();
     if thread.is_started() {
         let is_busy = os::now() < thread.next_epoch_at.get() + interval();
-        sweep::run(thread, false, &|| false);
+        if !sweep::run(thread, false, &|| false) {
+            did_leave_orphans();
+        }
         match STATE.get() {
             STARTED => {}
             _ if is_busy => purge_if_due(),
@@ -198,6 +209,7 @@ fn sweep_parked_threads(now: u64, is_busy: bool) -> u64 {
 pub(crate) fn run() -> ! {
     let mut last_park: Option<u64> = None;
     let mut poll_at = 0;
+    let mut orphans_at: Option<u64> = None;
     loop {
         WAKE.swap(0, SeqCst);
         let now = os::now();
@@ -210,6 +222,13 @@ pub(crate) fn run() -> ! {
         let is_busy = now < poll_at;
         IS_POLLING.store(is_busy, SeqCst);
         let mut due = sweep_parked_threads(now, is_busy);
+        if orphans_at.take_if(|at| *at <= now).is_some() {
+            ORPHAN_PASSES.fetch_sub(1, SeqCst);
+            sweep::orphans_of_main_heap();
+        }
+        if ORPHAN_PASSES.load(SeqCst) != 0 {
+            due = due.min(*orphans_at.get_or_insert_with(|| now + interval()));
+        }
         if went_idle {
             purge_at_once();
         }

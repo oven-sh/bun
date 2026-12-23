@@ -1,2 +1,0 @@
-[bun_lint_driver]
-"message_matched:src/lint/driver/fmt/mod.rs" = 1

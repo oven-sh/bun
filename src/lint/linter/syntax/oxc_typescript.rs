@@ -12,6 +12,7 @@
 //! Every condition, message and label was verified against oxlint 1.87.
 
 use super::oxc::name_of_token;
+use super::problem::{Acorn, Problem};
 use super::{Stage, SyntaxError};
 use crate::ast::{Expr, File, Handle, Node, Stmt, TypeNode, TypeParam};
 use crate::span::Span;
@@ -22,18 +23,13 @@ use bun_sema::hir::{
     self, Diagnostic, DiagnosticKind, ExprKind, Fixity, Flags, FnKind, JSDocTypeKind, ModifierKind,
     ModuleName, PatKind, StmtKind, TypeNodeKind, VarKind, rare,
 };
-use std::borrow::Cow;
+use bun_sema::oxc_errors::{Loop, Oxc};
 
-fn span_of(it: &Diagnostic) -> Span {
-    match it.end {
-        Diagnostic::NO_LENGTH => Span::empty(it.start),
-        end => Span::new(it.start, end),
+fn span_of((start, end): (u32, u32)) -> Span {
+    match end {
+        Diagnostic::NO_LENGTH => Span::empty(start),
+        end => Span::new(start, end),
     }
-}
-
-fn text_of(it: &Diagnostic, index: usize) -> Cow<'static, str> {
-    let text = it.args.get(index).map_or(&b""[..], |it| &it[..]);
-    Cow::Owned(bstr::BStr::new(text).to_string())
 }
 
 /// Decodes an error that the parser recorded for oxc.
@@ -49,19 +45,11 @@ pub(super) fn decode_recorded_error<'a>(
         DiagnosticKind::Grammar => return translate_grammar_error(file, it),
         _ => return None,
     };
-    let message = it.args.first().map_or_else(Vec::new, |it| it.to_vec());
-    let mut error = SyntaxError::oxc_error(span_of(it), message)
-        .code(it.code as u16)
-        .help(text_of(it, 1))
-        .label_text(text_of(it, 2))
-        .stage(stage);
-    for other in &it.related {
-        error = match other.args.is_empty() {
-            true => error.noticed_at(other.start),
-            false => error.and(span_of(other), text_of(other, 0)),
-        };
-    }
-    Some(error)
+    let recorded = it.oxc.as_deref()?;
+    let mut found = error(span_of((it.start, it.end)), recorded.error.clone(), stage);
+    found.oxc_details.noticed = recorded.noticed;
+    (found.oxc_details.labels).extend(recorded.other_label.map(span_of));
+    Some(found)
 }
 
 /// The span from the `[` before `inside` to the matching `]`.
@@ -100,34 +88,23 @@ fn translate_grammar_error<'a>(file: &'a File<'a>, it: &Diagnostic) -> Option<Sy
     // An `end` of 0 means the token at `start`.
     let span = match it.end {
         0 => token_at(it.start),
-        _ => span_of(it),
+        _ => span_of((it.start, it.end)),
     };
-    let unexpected = |at: u32| error(0, token_at(at), "Unexpected token", Stage::Fatal);
+    let unexpected = |at: u32| error(token_at(at), Oxc::UnexpectedToken, Stage::Fatal);
     let is_typescript = !file.is_javascript();
-    let comma = Cow::Borrowed("Remove the trailing comma here");
     Some(match it.code {
-        1013 => {
-            let message = "A rest parameter or binding pattern may not have a trailing comma.";
-            error(0, span, message, Stage::Parser).help(comma)
-        }
-        1025 if is_typescript => {
-            let message = "Index signature declarations may not have a trailing comma.";
-            error(0, span, message, Stage::Parser).help(comma)
-        }
+        1013 => error(span, Oxc::CommaAfterRest, Stage::Parser),
+        1025 if is_typescript => error(span, Oxc::CommaInIndexSignature, Stage::Parser),
         // `[]`
         1096 if it.end != 0 => match text.get(it.start as usize) {
             Some(b'[') => unexpected(skip_trivia(text, it.start + 1)),
             _ => unexpected(it.start),
         },
-        1096 => {
-            let message = "An index signature must have exactly one parameter.";
-            error(
-                1096,
-                enclosing_brackets(file, it.start),
-                message,
-                Stage::Parser,
-            )
-        }
+        1096 => error(
+            enclosing_brackets(file, it.start),
+            Oxc::IndexParameters,
+            Stage::Parser,
+        ),
         // In a class head the diagnostic has no length. oxc's parser continues to the `{`, and after `extends` parses
         // it as an object literal.
         1097 if it.end == Diagnostic::NO_LENGTH => unexpected(skip_trivia(text, it.start)),
@@ -135,12 +112,7 @@ fn translate_grammar_error<'a>(file: &'a File<'a>, it: &Diagnostic) -> Option<Sy
             // The diagnostic is at the end of the keyword.
             let end = it.start;
             let keyword = Span::new(end.saturating_sub(7), end);
-            error(
-                1097,
-                keyword,
-                "'extends' list cannot be empty.",
-                Stage::Parser,
-            )
+            error(keyword, Oxc::EmptyExtends, Stage::Parser)
         }
         // oxc reports one error per `switch`, about its first two `default` clauses.
         1113 => {
@@ -155,24 +127,14 @@ fn translate_grammar_error<'a>(file: &'a File<'a>, it: &Diagnostic) -> Option<Sy
             if second.pos != it.start {
                 return None;
             }
-            let message =
-                "A 'default' clause cannot appear more than once in a 'switch' statement.";
             error(
-                1113,
                 Span::new(first.pos, first.end),
-                message,
+                Oxc::SecondDefaultClause,
                 Stage::Parser,
             )
-            .label_text(Cow::Borrowed("First 'default' clause is here."))
-            .and(
-                Span::new(second.pos, second.end),
-                Cow::Borrowed("Another 'default' clause cannot appear here."),
-            )
+            .and(Span::new(second.pos, second.end))
         }
-        1358 => {
-            let message = "Tagged template expressions are not permitted in an optional chain";
-            error(0, span, message, Stage::Parser)
-        }
+        1358 => error(span, Oxc::TaggedChain, Stage::Parser),
         // The body of an accessor in a type.
         1183 => semicolon_after(file.end_of_token_before(it.start)),
         8020 => match text.get(it.start as usize) {
@@ -188,37 +150,25 @@ fn translate_grammar_error<'a>(file: &'a File<'a>, it: &Diagnostic) -> Option<Sy
             if !text.get(..keyword as usize)?.ends_with(b"import") {
                 return None;
             }
-            let message = "The only valid property accesses on import are `import.meta`, `import.source()`, and `import.defer()`";
-            error(0, Span::new(keyword - 6, span.end), message, Stage::Fatal)
+            error(
+                Span::new(keyword - 6, span.end),
+                Oxc::ImportMetaProperty,
+                Stage::Fatal,
+            )
         }
-        1019 | 1098 | 1099 | 5085 | 5086 | 5087 if is_typescript || it.code == 1099 => {
-            let mut message = Vec::new();
-            bun_sema::messages::format(
-                &mut message,
-                bun_sema::messages::message(it.code)?.1,
-                &it.args,
-            );
-            SyntaxError::oxc_error(span, message)
-                .code(it.code as u16)
-                .stage(Stage::Parser)
+        1098 if is_typescript => error(span, Oxc::EmptyTypeParameters, Stage::Parser),
+        1019 | 1099 | 5085 | 5086 | 5087 if is_typescript || it.code == 1099 => {
+            error(span, Problem::SharedWithOxc(it.code as u16), Stage::Parser)
         }
         // After a mapped type's single member.
-        7061 => expected(file, "`}`", it.start),
-        1047 | 1051 | 1092 | 1235 => {
-            let mut message = Vec::new();
-            bun_sema::messages::format(
-                &mut message,
-                bun_sema::messages::message(it.code)?.1,
-                &it.args,
-            );
-            SyntaxError::oxc_error(span, message).stage(Stage::Parser)
-        }
+        7061 => expected(file, "}", it.start),
+        1047 | 1051 | 1092 | 1235 => error(span, it, Stage::Parser),
         _ => return None,
     })
 }
 
-fn error(code: u16, at: Span, message: &str, stage: Stage) -> SyntaxError {
-    SyntaxError::oxc_error(at, message).code(code).stage(stage)
+fn error(at: Span, problem: impl Into<Problem>, stage: Stage) -> SyntaxError {
+    SyntaxError::oxc_error(at, problem).stage(stage)
 }
 
 /// A namespace, `declare module "m"` or `declare global` in a position where it isn't allowed, or with a required part
@@ -240,21 +190,16 @@ fn modules<'a>(file: &'a File<'a>, all: &mut Vec<SyntaxError>) {
                 _ => None,
             };
             all.extend(match (is_ambient, parent, enclosing) {
-                (false, ..) => {
-                    let message = "Only ambient modules can use quoted names.";
-                    Some(error(1035, name, message, Stage::Parser))
-                }
+                (false, ..) => Some(error(name, Oxc::QuotedModuleName, Stage::Parser)),
                 (true, Parent::File, _) | (true, _, Some(ModuleName::String(_))) => None,
-                (true, Parent::Module(_), _) => {
-                    let message =
-                        "Ambient modules cannot be nested in other modules or namespaces.";
-                    Some(error(2435, whole(), message, Stage::Semantic).noticed_at(whole().end))
-                }
-                _ => {
-                    let message =
-                        "An ambient module declaration is only allowed at the top level in a file.";
-                    Some(error(1234, whole(), message, Stage::Semantic).noticed_at(whole().end))
-                }
+                (true, Parent::Module(_), _) => Some(
+                    error(whole(), Oxc::AmbientModuleInModule, Stage::Semantic)
+                        .noticed_at(whole().end),
+                ),
+                _ => Some(
+                    error(whole(), Oxc::NestedAmbientModule, Stage::Semantic)
+                        .noticed_at(whole().end),
+                ),
             });
             if file.has_rare_syntax(rare::EXPORT_ASSIGNMENT) {
                 export_assignments_with_other_exports(file, raw, whole().end, all);
@@ -262,13 +207,13 @@ fn modules<'a>(file: &'a File<'a>, all: &mut Vec<SyntaxError>) {
             continue;
         }
         if !matches!(parent, Parent::File | Parent::Module(_)) {
-            let message = "A namespace declaration is only allowed at the top level of a namespace or module.";
-            all.push(error(1235, whole(), message, Stage::Semantic).noticed_at(whole().end));
+            all.push(error(whole(), Oxc::NestedNamespace, Stage::Semantic).noticed_at(whole().end));
         }
         if raw.name == ModuleName::Global && !is_ambient {
-            let message = "Augmentations for the global scope should have 'declare' modifier unless they appear in already ambient context.";
             let keyword = Span::new(raw.name_pos, raw.name_pos + 6);
-            all.push(error(2670, keyword, message, Stage::Semantic).noticed_at(whole().end));
+            all.push(
+                error(keyword, Oxc::GlobalWithoutDeclare, Stage::Semantic).noticed_at(whole().end),
+            );
         }
     }
 }
@@ -309,21 +254,20 @@ fn type_parameters<'a>(file: &'a File<'a>, all: &mut Vec<SyntaxError>) {
                 if has_variance {
                     continue;
                 }
-                let message = format!(
-                    "'{name}' modifier can only appear on a type parameter of a class, interface or type alias."
-                );
-                error(1274, at, &message, Stage::Parser)
+                error(at, Oxc::MisplacedVariance(modifier), Stage::Parser)
             } else if modifier == Flags::CONST {
                 if !is_type {
                     continue;
                 }
-                let message = "'const' modifier can only appear on a type parameter of a function, method or class";
                 // oxc reports it after the list.
-                error(1277, Span::new(raw.start, raw.end), message, Stage::Parser)
-                    .noticed_at(raw.end + 1)
+                error(
+                    Span::new(raw.start, raw.end),
+                    Oxc::MisplacedConstParameter,
+                    Stage::Parser,
+                )
+                .noticed_at(raw.end + 1)
             } else {
-                let message = format!("'{name}' modifier cannot be used on a type parameter.");
-                error(1273, at, &message, Stage::Parser)
+                error(at, Oxc::ModifierOnTypeParameter(modifier), Stage::Parser)
             };
             // oxc reports it after the modifiers. The parser has already reported any errors about their order.
             all.push(match found.oxc_details.noticed {
@@ -366,18 +310,17 @@ fn jsdoc_types<'a>(file: &'a File<'a>, all: &mut Vec<SyntaxError>) {
             Fixity::Postfix => Span::new(raw.pos, raw.end - 1),
             Fixity::Prefix => Span::new(raw.pos + 1, raw.end),
         };
-        let (sign, more) = match kind {
-            JSDocTypeKind::Nullable => ('?', " | null | undefined"),
-            _ => ('!', ""),
+        let message = match (kind, fixity) {
+            (JSDocTypeKind::Nullable, Fixity::Postfix) => Oxc::NullableSuffix,
+            (JSDocTypeKind::Nullable, Fixity::Prefix) => Oxc::NullablePrefix,
+            (_, Fixity::Postfix) => Oxc::NonNullableSuffix,
+            (_, Fixity::Prefix) => Oxc::NonNullablePrefix,
         };
-        let (code, side) = match fixity {
-            Fixity::Postfix => (17019, "end"),
-            Fixity::Prefix => (17020, "start"),
-        };
-        let message = format!("'{sign}' at the {side} of a type is not valid TypeScript syntax.");
-        let inner = bstr::BStr::new(file.slice(inner));
-        let help = format!("Did you mean to write '{inner}{more}'?");
-        all.push(error(code, span, &message, Stage::Semantic).help(Cow::Owned(help)));
+        all.push(error(
+            span,
+            message(file.slice(inner).into()),
+            Stage::Semantic,
+        ));
     }
 }
 
@@ -405,17 +348,10 @@ fn type_predicates<'a>(file: &'a File<'a>, all: &mut Vec<SyntaxError>) {
                 _ => false,
             };
         if !is_allowed {
-            let message = "A type predicate is only allowed in return type position for functions and methods.";
             let span = Span::new(raw.pos, raw.end);
-            all.push(error(1228, span, message, Stage::Semantic));
+            all.push(error(span, Oxc::MisplacedTypePredicate, Stage::Semantic));
         }
     }
-}
-
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum Loop {
-    ForIn,
-    ForOf,
 }
 
 /// A declaration in a `for-in` or `for-of` head that has an initializer or a type annotation.
@@ -455,41 +391,24 @@ fn loop_heads<'a>(file: &'a File<'a>, has_scopes: bool, all: &mut Vec<SyntaxErro
                 && (!has_scopes
                     || !is_strict_mode(Node::Stmt(Stmt::from_raw(file, i as u32)).scope(), file));
             if !is_accepted {
-                let message = match kind {
-                    Loop::ForIn => "for-in loop variable declaration may not have an initializer",
-                    Loop::ForOf => "for-of loop variable declaration may not have an initializer",
-                };
                 let stage = match kind == Loop::ForIn && is_lexical {
                     true => Stage::Parser,
                     false => Stage::Semantic,
                 };
                 all.push(error(
-                    0,
                     Span::new(head.start, head.loc.end),
-                    message,
+                    Acorn::LoopInitializer(kind),
                     stage,
                 ));
             }
         }
         if only.ty.is_some() {
-            let (code, message) = match kind {
-                Loop::ForIn => (
-                    2404,
-                    "The left-hand side of a 'for...in' statement cannot use a type annotation.",
-                ),
-                Loop::ForOf => (
-                    2483,
-                    "The left-hand side of a 'for...of' statement cannot use a type annotation.",
-                ),
+            let message = match kind {
+                Loop::ForIn => Oxc::ForInTypeAnnotation,
+                Loop::ForOf => Oxc::ForOfTypeAnnotation,
             };
-            let help = "This iterator's type will be inferred from the iterable. You can safely remove the type annotation.";
-            let found = error(
-                code,
-                Span::new(name.pos, name.end),
-                message,
-                Stage::Semantic,
-            );
-            all.push(found.help(Cow::Borrowed(help)));
+            let found = error(Span::new(name.pos, name.end), message, Stage::Semantic);
+            all.push(found);
         }
     }
 }
@@ -526,16 +445,12 @@ fn export_assignments_with_other_exports<'a>(
         return;
     }
     for it in body().filter(|it| matches!(it.kind, StmtKind::ExportAssign(_))) {
-        let message =
-            "An export assignment cannot be used in a module with other exported elements";
-        let help = "If you want to use `export =`, remove other `export`s and put all of them to the right hand value of `export =`. If you want to use `export`s, remove `export =` statement.";
         let found = error(
-            2309,
             Span::new(it.start, it.loc.end),
-            message,
+            Oxc::ExportAssignmentWithExports,
             Stage::Semantic,
         );
-        all.push(found.help(Cow::Borrowed(help)).noticed_at(end));
+        all.push(found.noticed_at(end));
     }
 }
 
@@ -546,13 +461,13 @@ fn nested_module_syntax<'a>(file: &'a File<'a>, all: &mut Vec<SyntaxError>) {
         let own_modifiers = hir.stmt_modifiers(hir::StmtId(i as u32));
         let own_modifiers = hir.modifiers.get(own_modifiers.range()).unwrap_or_default();
         let is_export = |it: &&hir::Modifier| it.kind == ModifierKind::Keyword(Flags::EXPORT);
-        let (at, what) = match raw.kind {
-            StmtKind::Import(_) => (raw.start, "import"),
+        let (at, message) = match raw.kind {
+            StmtKind::Import(_) => (raw.start, Oxc::NestedImport),
             StmtKind::ExportNamed(_) | StmtKind::ExportStar { .. } | StmtKind::ExportDefault(_) => {
-                (raw.start, "export")
+                (raw.start, Oxc::NestedExport)
             }
             _ => match own_modifiers.iter().find(is_export) {
-                Some(keyword) => (keyword.pos, "export"),
+                Some(keyword) => (keyword.pos, Oxc::NestedExport),
                 None => continue,
             },
         };
@@ -562,9 +477,7 @@ fn nested_module_syntax<'a>(file: &'a File<'a>, all: &mut Vec<SyntaxError>) {
         ) {
             continue;
         }
-        let message =
-            format!("'{what} statement' declaration can only be used at the top level of a module");
-        all.push(error(0, Span::new(at, at + 6), &message, Stage::Parser));
+        all.push(error(Span::new(at, at + 6), message, Stage::Parser));
     }
 }
 
@@ -581,14 +494,25 @@ fn word_before<'a>(file: &'a File<'a>, at: u32) -> &'a [u8] {
 }
 
 fn unexpected_at<'a>(file: &'a File<'a>, at: u32) -> SyntaxError {
-    error(0, file.token_span(at), "Unexpected token", Stage::Fatal)
+    error(file.token_span(at), Oxc::UnexpectedToken, Stage::Fatal)
 }
 
-/// oxc's parser gives up at the token at `at`. `wanted` is what it expects there, including the backticks.
+/// oxc's parser gives up at the token at `at`. `wanted` is what it expects there.
 fn expected<'a>(file: &'a File<'a>, wanted: &str, at: u32) -> SyntaxError {
+    unwanted_token(file, at, |found| {
+        Oxc::Expected(wanted.as_bytes().into(), found)
+    })
+}
+
+/// oxc gives up at the token at `at`. `message` gets its name for the token.
+fn unwanted_token<'a>(
+    file: &'a File<'a>,
+    at: u32,
+    message: impl FnOnce(Box<[u8]>) -> Oxc,
+) -> SyntaxError {
     let here = file.token_span(at);
     let found = name_of_token(file.slice(here));
-    SyntaxError::expected(here, wanted, found.as_bytes()).stage(Stage::Fatal)
+    error(here, message(found.as_bytes().into()), Stage::Fatal)
 }
 
 /// oxc parsed the code ending at `at` as a statement and gives up at whatever follows on the same line.
@@ -613,10 +537,10 @@ fn opener<'a>(file: &'a File<'a>, at: u32, (open, close): (u8, u8)) -> Option<Sp
 /// oxc gives up at the token at `at`, after an element of a list in `brackets`.
 #[optimize(size)]
 fn in_list<'a>(file: &'a File<'a>, at: u32, brackets: (u8, u8)) -> SyntaxError {
-    let wanted = format!("`,` or `{}`", brackets.1 as char);
-    let found = expected(file, &wanted, at).noticed_at(at);
+    let message = |found| Oxc::ExpectedInList(brackets.1.into(), found);
+    let found = unwanted_token(file, at, message).noticed_at(at);
     match opener(file, at, brackets) {
-        Some(opened) => found.and(opened, "Opened here"),
+        Some(opened) => found.and(opened),
         None => found,
     }
 }
@@ -707,17 +631,15 @@ fn expr_context<'a>(file: &'a File<'a>, at: u32) -> ExprContext {
 #[optimize(size)]
 fn after_expression<'a>(file: &'a File<'a>, at: u32) -> SyntaxError {
     match expr_context(file, at) {
-        ExprContext::Conditional(question) => expected(file, "`:`", at)
+        ExprContext::Conditional(question) => unwanted_token(file, at, Oxc::ExpectedColon)
             .noticed_at(at)
-            .and(question, "Conditional starts here"),
-        ExprContext::Substitution => expected(file, "`}`", at),
-        ExprContext::For => expected(file, "`;`", at),
-        ExprContext::Condition(opened) => expected(file, "`)`", at)
-            .noticed_at(at)
-            .and(opened, "Opened here"),
+            .and(question),
+        ExprContext::Substitution => expected(file, "}", at),
+        ExprContext::For => expected(file, ";", at),
+        ExprContext::Condition(opened) => expected(file, ")", at).noticed_at(at).and(opened),
         ExprContext::List(brackets) => in_list(file, at, brackets),
-        ExprContext::Index => expected(file, "`]`", at),
-        ExprContext::Field => expected(file, "`;`", at),
+        ExprContext::Index => expected(file, "]", at),
+        ExprContext::Field => expected(file, ";", at),
         ExprContext::Decorator => unexpected_at(file, at),
         ExprContext::Statement => semicolon_after(file.end_of_token_before(at)),
     }
@@ -763,12 +685,10 @@ fn without_body<'a>(file: &'a File<'a>, func: &hir::Func, end: u32) -> SyntaxErr
         }
     }
     error(
-        0,
         Span::new(start, end),
-        "Expected function body",
+        Oxc::FunctionWithoutBody,
         Stage::Fatal,
     )
-    .help(Cow::Borrowed("Add a function body (`{}`)."))
     .noticed_at(end)
 }
 
@@ -785,24 +705,18 @@ fn variable_with_type<'a>(
     };
     let head = opener(file, name.pos, (b'(', b')')).map(|it| word_before(file, it.start));
     match head {
-        Some(b"catch") => return all.push(expected(file, "`)`", at)),
-        Some(b"for" | b"await") => return all.push(expected(file, "`;`", at)),
+        Some(b"catch") => return all.push(expected(file, ")", at)),
+        Some(b"for" | b"await") => return all.push(expected(file, ";", at)),
         _ => {}
     }
     // The declaration ends with the name.
     let message = match (it.kind, name.kind) {
-        (VarKind::Using | VarKind::AwaitUsing, _) => "Using declarations must have an initializer.",
-        (_, PatKind::Object(_) | PatKind::Array(_)) => {
-            "Missing initializer in destructuring declaration"
-        }
-        (VarKind::Const, _) => "Missing initializer in const declaration",
-        _ => "",
+        (VarKind::Using | VarKind::AwaitUsing, _) => Some(Oxc::UninitializedUsing),
+        (_, PatKind::Object(_) | PatKind::Array(_)) => Some(Oxc::UninitializedPattern),
+        (VarKind::Const, _) => Some(Oxc::UninitializedConst),
+        _ => None,
     };
-    if !message.is_empty() {
-        let help = "Add an initializer (e.g. ` = undefined`) here";
-        let found = error(0, Span::new(name.pos, name.end), message, Stage::Parser);
-        all.push(found.help(Cow::Borrowed(help)));
-    }
+    all.extend(message.map(|it| error(Span::new(name.pos, name.end), it, Stage::Parser)));
     all.push(semicolon_after(name.end));
 }
 
@@ -810,7 +724,7 @@ fn variable_with_type<'a>(
 /// valid after `export`.
 fn declaration_keyword<'a>(file: &'a File<'a>, keyword: Span) -> SyntaxError {
     match word_before(file, keyword.start) {
-        b"export" => error(0, keyword, "Unexpected token", Stage::Fatal),
+        b"export" => error(keyword, Oxc::UnexpectedToken, Stage::Fatal),
         _ => semicolon_after(keyword.end),
     }
 }
@@ -897,7 +811,7 @@ fn default_interface<'a>(file: &'a File<'a>, name: u32, all: &mut Vec<SyntaxErro
         first.map(|it| file.end_of_token_before(it.start).saturating_sub(1))
     };
     let colon = |ty: hir::TypeNodeId| hir.types.get(ty.idx()).map(|it| colon_before(file, it.pos));
-    all.extend(less_than(it.type_params).map(|at| expected(file, "`{`", at)));
+    all.extend(less_than(it.type_params).map(|at| expected(file, "{", at)));
     for &extended in hir.ids.get(it.extends.range()).unwrap_or_default() {
         let Some(extended) = hir.types.get(extended as usize) else {
             continue;
@@ -908,8 +822,9 @@ fn default_interface<'a>(file: &'a File<'a>, name: u32, all: &mut Vec<SyntaxErro
         }
         if file.slice(token) == b"<" && matches!(extended.kind, TypeNodeKind::Ref { .. }) {
             let list = Span::new(token.start, extended.end);
-            let message = "Type arguments can only be used in TypeScript files.";
-            all.push(error(8011, list, message, Stage::Parser).noticed_at(list.end));
+            all.push(
+                error(list, Oxc::TypeArgumentsInJavaScript, Stage::Parser).noticed_at(list.end),
+            );
         }
     }
     for member in hir.members.get(it.members.range()).unwrap_or_default() {
@@ -924,7 +839,7 @@ fn default_interface<'a>(file: &'a File<'a>, name: u32, all: &mut Vec<SyntaxErro
             all.extend(key.map(|it| unexpected_at(file, skip_trivia(text, it.end))));
             continue;
         }
-        all.extend(less_than(func.type_params).map(|at| expected(file, "`(`", at)));
+        all.extend(less_than(func.type_params).map(|at| expected(file, "(", at)));
         let typed = params.iter().filter_map(|it| colon(it.ty));
         all.extend(typed.map(|at| in_list(file, at, (b'(', b')'))));
     }
@@ -967,15 +882,18 @@ fn translate_js_diagnostic<'a>(file: &'a File<'a>, it: &Diagnostic, all: &mut Ve
             } else if let Some(member) = hir.members.iter().find(|it| is_match(it.ty)) {
                 match member.flags.contains(Flags::ACCESSOR) {
                     true => semicolon_after(before_colon),
-                    false => expected(file, "`;`", colon),
+                    false => expected(file, ";", colon),
                 }
             } else if let Some(func) = hir.fns.iter().find(|it| is_match(it.ret)) {
                 let open = file.end_of_token_before(before_colon.saturating_sub(1));
                 match func.kind {
-                    FnKind::Expr => expected(file, "`{`", colon),
+                    FnKind::Expr => expected(file, "{", colon),
                     FnKind::Arrow if text.get(open.wrapping_sub(1) as usize) == Some(&b'(') => {
-                        let message = "Empty parenthesized expression";
-                        error(0, Span::new(open - 1, before_colon), message, Stage::Fatal)
+                        error(
+                            Span::new(open - 1, before_colon),
+                            Oxc::EmptyParentheses,
+                            Stage::Fatal,
+                        )
                     }
                     // The `:` belongs to the conditional expression, and the type is an arrow function's parameter.
                     FnKind::Arrow
@@ -1018,8 +936,8 @@ fn translate_js_diagnostic<'a>(file: &'a File<'a>, it: &Diagnostic, all: &mut Ve
                 it.text() == b"class" || word_before(file, it.span().start) == b"class"
             });
             match is_class {
-                true => expected(file, "`{`", less_than),
-                false => expected(file, "`(`", less_than),
+                true => expected(file, "{", less_than),
+                false => expected(file, "(", less_than),
             }
         }
         8009 if argument == b"?" => {
@@ -1055,13 +973,9 @@ fn translate_js_diagnostic<'a>(file: &'a File<'a>, it: &Diagnostic, all: &mut Ve
                 end => end,
             };
             let list = Span::new(less_than, skip_trivia(text, last) + 1);
-            let message = "Type arguments can only be used in TypeScript files.";
-            error(8011, list, message, Stage::Parser).noticed_at(list.end)
+            error(list, Oxc::TypeArgumentsInJavaScript, Stage::Parser).noticed_at(list.end)
         }
-        8005 => {
-            let message = "'implements' clauses can only be used in TypeScript files.";
-            error(8005, first, message, Stage::Parser)
-        }
+        8005 => error(first, Oxc::ImplementsInJavaScript, Stage::Parser),
         8016 | 8037 => {
             let is_cast = |cast: &&hir::Expr| {
                 cast.end == it.end
@@ -1074,11 +988,11 @@ fn translate_js_diagnostic<'a>(file: &'a File<'a>, it: &Diagnostic, all: &mut Ve
                 return all.push(unexpected_at(file, it.start));
             };
             let message = match it.code {
-                8016 => "Type assertion expressions can only be used in TypeScript files.",
-                _ => "Type satisfaction expressions can only be used in TypeScript files.",
+                8016 => Oxc::AssertionInJavaScript,
+                _ => Oxc::SatisfiesInJavaScript,
             };
             let whole = Span::new(cast.pos, cast.end);
-            error(it.code as u16, whole, message, Stage::Parser).noticed_at(cast.end)
+            error(whole, message, Stage::Parser).noticed_at(cast.end)
         }
         // `let !a` at the start of a statement, where oxc expects a variable name. As the body of another statement,
         // `let` is an identifier.
@@ -1097,7 +1011,7 @@ fn translate_js_diagnostic<'a>(file: &'a File<'a>, it: &Diagnostic, all: &mut Ve
                 let name = token_after(file, token_after(file, first));
                 match file.slice(name) {
                     b"from" => unexpected_at(file, token_after(file, name).start),
-                    _ => expected(file, "`from`", name.start),
+                    _ => expected(file, "from", name.start),
                 }
             }
             b"export type" | b"export as namespace" => {
@@ -1136,17 +1050,13 @@ fn translate_js_diagnostic<'a>(file: &'a File<'a>, it: &Diagnostic, all: &mut Ve
             let name = token_after(file, keyword);
             let after_name = token_after(file, name);
             if file.slice(name) == b"type" && file.slice(after_name) != b"=" {
-                return all.push(expected(file, "`from`", after_name.start));
+                return all.push(expected(file, "from", after_name.start));
             }
-            let message = "'import ... =' can only be used in TypeScript files.";
-            let help = "TypeScript transforms 'import ... =' to 'const ... ='";
             error(
-                8002,
                 Span::new(keyword.start, it.end),
-                message,
+                Oxc::ImportEqualsInJavaScript,
                 Stage::Parser,
             )
-            .help(Cow::Borrowed(help))
         }
         8003 => unexpected_at(file, token_after(file, first).start),
         // The `!` after a name. The parser itself reports the one after a property.
@@ -1169,11 +1079,11 @@ fn translate_js_diagnostic<'a>(file: &'a File<'a>, it: &Diagnostic, all: &mut Ve
             match hir.fns.iter().find(is_this) {
                 // In parentheses, `this` is an expression.
                 Some(arrow) => after_expression(file, arrow.anchor),
-                None => {
-                    let message =
-                        "Identifier expected. 'this' is a reserved word that cannot be used here.";
-                    error(0, first, message, Stage::Fatal)
-                }
+                None => error(
+                    first,
+                    Oxc::ReservedWordAsName(b"this"[..].into()),
+                    Stage::Fatal,
+                ),
             }
         }
         _ => unexpected_at(file, it.start),
@@ -1191,8 +1101,10 @@ fn reserved_in_mts_and_cts<'a>(file: &'a File<'a>, all: &mut Vec<SyntaxError>) {
         }
         let cast = Expr::from_raw(file, i as u32);
         if cast.is_angle_bracket_assertion() {
-            let message = "This syntax is reserved in files with the .mts or .cts extension. Use an `as` expression instead.";
-            all.push(error(7059, cast.span(), message, Stage::Parser).noticed_at(cast.span().end));
+            all.push(
+                error(cast.span(), Oxc::ReservedAssertion, Stage::Parser)
+                    .noticed_at(cast.span().end),
+            );
         }
     }
     for (i, raw) in hir.fns.iter().enumerate() {
@@ -1207,8 +1119,7 @@ fn reserved_in_mts_and_cts<'a>(file: &'a File<'a>, all: &mut Vec<SyntaxError>) {
         if only.constraint.is_none() && file.text().get(after) != Some(&b',') {
             let name = file.text().get(only.pos as usize..).unwrap_or_default();
             let name = Span::new(only.pos, only.pos + token_len(name) as u32);
-            let message = "This syntax is reserved in files with the .mts or .cts extension. Add a trailing comma or explicit constraint.";
-            all.push(error(7060, name, message, Stage::Parser));
+            all.push(error(name, Oxc::ReservedTypeParameter, Stage::Parser));
         }
     }
 }

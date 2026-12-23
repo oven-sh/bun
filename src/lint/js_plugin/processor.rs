@@ -11,8 +11,8 @@ use super::wire::{self, result};
 use crate::context::Severity;
 use crate::fix::{Fix, SuggestionKind};
 use crate::linter::{
-    Data, Extras, LintMessage, NotNumbers, RuleId, Suggestion, Suppression, SuppressionKind,
-    Thrown, Utf16Offsets, write_json,
+    Data, Extras, LintMessage, NotNumbers, ParseFailure, RuleId, Suggestion, Suppression,
+    SuppressionKind, Thrown, Utf16Offsets, write_json,
 };
 use crate::options::Json;
 use crate::span::Span;
@@ -145,23 +145,23 @@ fn suppression_of(json: &Json) -> Suppression {
 
 fn message_of(json: &Json, offsets: &Utf16OffsetTable, find_rule: &FindRule) -> LintMessage {
     let list = |key: &[u8]| json.get(key).and_then(Json::as_array).unwrap_or_default();
+    let message = json.get(b"message").and_then(Json::as_str);
+    let message = message.unwrap_or_default();
+    let is_fatal = json.get(b"fatal").and_then(Json::as_bool) == Some(true);
+    // ESLint's JSON has no field for this.
+    let is_parse_error = is_fatal && message.starts_with(b"Parsing error: ");
     LintMessage {
         rule_id: json.get(b"ruleId").and_then(Json::as_str).map(find_rule),
         severity: match number(json.get(b"severity")) {
             Some(1) => Severity::Warn,
             _ => Severity::Error,
         },
-        message: json
-            .get(b"message")
-            .and_then(Json::as_str)
-            .unwrap_or_default()
-            .to_vec()
-            .into(),
+        message: message.to_vec().into(),
         message_id: text_of(json.get(b"messageId")).map(Cow::Owned),
         line: number(json.get(b"line")).unwrap_or(0),
         column: number(json.get(b"column")).unwrap_or(0),
         end: number(json.get(b"endLine")).zip(number(json.get(b"endColumn"))),
-        is_fatal: json.get(b"fatal").and_then(Json::as_bool) == Some(true),
+        is_fatal,
         fix: fix_of(json.get(b"fix"), offsets),
         extras: Extras::boxed(Extras {
             suggestions: list(b"suggestions")
@@ -169,6 +169,7 @@ fn message_of(json: &Json, offsets: &Utf16OffsetTable, find_rule: &FindRule) -> 
                 .filter_map(|it| suggestion_of(it, offsets))
                 .collect(),
             suppressions: list(b"suppressions").iter().map(suppression_of).collect(),
+            parse_failure: is_parse_error.then_some(ParseFailure::Syntax),
             ..Extras::default()
         }),
         not_numbers: NotNumbers {

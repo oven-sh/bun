@@ -13,41 +13,35 @@ mod espree;
 mod order;
 mod oxc;
 mod oxc_typescript;
+mod problem;
 mod typescript_estree;
 
-use super::message::{Details, LintMessage, NotNumbers};
+use super::message::{Details, LintMessage, NotNumbers, ParseFailure};
 use crate::ast::{File, Stmt, StmtTag};
 use crate::context::Severity;
 use crate::language::{Parser, SourceType};
-use crate::span::Span;
+use crate::span::{Position, Span};
 use crate::tokens::{skip_trivia, token_len};
 use bun_sema::hir::{Diagnostic, DiagnosticKind, StmtKind, rare};
+use bun_sema::oxc_errors::Oxc;
 use oxc::OxcTool;
-use std::borrow::Cow;
+use problem::{Acorn, Problem};
 
 /// Why a parser throws, and where.
-#[derive(Default)]
 struct SyntaxError {
     at: u32,
     /// The end of oxc's label, encoded like [`Diagnostic::end`]: 0 is the end of the token at `at`. ESLint's parsers
     /// only report a start position.
     end: u32,
-    message: Vec<u8>,
+    problem: Problem,
     oxc_details: OxcDetails,
 }
 
-/// Everything oxlint prints for an error besides the message and the first label's position, plus what determines the
-/// error's order.
+/// Where oxlint puts an error's other labels, and what determines the error's order.
 #[derive(Default)]
 struct OxcDetails {
-    /// 1038 for `TS(1038)`. 0 if the error has no code.
-    code: u16,
-    /// The first label's text.
-    first_label: Cow<'static, str>,
-    /// The other labels' spans and texts, in oxlint's order.
-    labels: Vec<(Span, Cow<'static, str>)>,
-    help: Cow<'static, str>,
-    note: Cow<'static, str>,
+    /// In oxlint's order.
+    labels: Vec<Span>,
     stage: Stage,
     /// The offset oxlint sorts this error by when it prints a file's errors, if that isn't the start of the last label.
     /// `u32::MAX` means oxc reports it after it has finished the file.
@@ -68,88 +62,56 @@ enum Stage {
 }
 
 impl SyntaxError {
+    fn new(at: u32, end: u32, problem: impl Into<Problem>) -> SyntaxError {
+        SyntaxError {
+            at,
+            end,
+            problem: problem.into(),
+            oxc_details: OxcDetails::default(),
+        }
+    }
+
     /// An oxc error whose first label is at `label`.
     #[inline(always)]
-    fn oxc_error(label: Span, message: impl AsRef<[u8]>) -> SyntaxError {
-        Self::oxc_error_with(label, message.as_ref())
+    fn oxc_error(label: Span, problem: impl Into<Problem>) -> SyntaxError {
+        Self::oxc_error_with(label, problem.into())
     }
 
     /// Out of line so that the hundred or so call sites share one body.
     #[cold]
     #[inline(never)]
-    fn oxc_error_with(label: Span, message: &[u8]) -> SyntaxError {
-        SyntaxError {
-            at: label.start,
-            end: match label.end == label.start {
-                true => Diagnostic::NO_LENGTH,
-                false => label.end,
-            },
-            message: message.to_vec(),
-            oxc_details: OxcDetails::default(),
-        }
+    fn oxc_error_with(label: Span, problem: Problem) -> SyntaxError {
+        let end = match label.end == label.start {
+            true => Diagnostic::NO_LENGTH,
+            false => label.end,
+        };
+        Self::new(label.start, end, problem)
     }
 
-    /// "Expected `;` but found `Identifier`". `wanted` includes its backticks. `found` is oxc's name for the token at
-    /// `label`.
+    /// `found` is oxc's name for the token at `label`.
     #[cold]
     #[inline(never)]
-    fn expected(label: Span, wanted: &str, found: &[u8]) -> SyntaxError {
-        let texts: [&[u8]; 5] = [
-            b"Expected ",
-            wanted.as_bytes(),
-            b" but found `",
-            found,
-            b"`",
-        ];
-        Self::oxc_error_with(label, &texts.concat()).label_text([wanted, " expected"].concat())
+    fn expected(label: Span, wanted: &[u8], found: &[u8]) -> SyntaxError {
+        Self::oxc_error(label, Oxc::Expected(wanted.into(), found.into()))
     }
 
     /// oxc parsed the code ending at `after` as a statement and gives up at whatever follows on the same line.
     #[cold]
     #[inline(never)]
     fn semicolon_after(after: u32) -> SyntaxError {
-        let message =
-            "Expected a semicolon or an implicit semicolon after a statement, but found none";
-        Self::oxc_error(Span::empty(after), message)
-            .help("Try inserting a semicolon here")
-            .stage(Stage::Fatal)
+        Self::oxc_error(Span::empty(after), Oxc::MissingSemicolon).stage(Stage::Fatal)
     }
 
     /// `name` is declared at `first` and again at `again`.
     #[cold]
     #[inline(never)]
-    fn redeclared(what: &str, name: &[u8], first: Span, again: Span) -> SyntaxError {
-        let name = bstr::BStr::new(name);
-        Self::oxc_error(first, format!("{what} `{name}` has already been declared"))
-            .label_text(format!("`{name}` has already been declared here"))
-            .and(again, "It can not be redeclared here")
-    }
-
-    /// `TS(code)`
-    fn code(mut self, code: u16) -> SyntaxError {
-        self.oxc_details.code = code;
-        self
-    }
-
-    /// Sets the first label's text.
-    fn label_text(mut self, text: impl Into<Cow<'static, str>>) -> SyntaxError {
-        self.oxc_details.first_label = text.into();
-        self
+    fn redeclared(name: &[u8], first: Span, again: Span) -> SyntaxError {
+        Self::oxc_error(first, Oxc::Redeclared(name.into())).and(again)
     }
 
     /// Adds another label.
-    fn and(mut self, label: Span, text: impl Into<Cow<'static, str>>) -> SyntaxError {
-        self.oxc_details.labels.push((label, text.into()));
-        self
-    }
-
-    fn help(mut self, text: impl Into<Cow<'static, str>>) -> SyntaxError {
-        self.oxc_details.help = text.into();
-        self
-    }
-
-    fn note(mut self, text: impl Into<Cow<'static, str>>) -> SyntaxError {
-        self.oxc_details.note = text.into();
+    fn and(mut self, label: Span) -> SyntaxError {
+        self.oxc_details.labels.push(label);
         self
     }
 
@@ -170,7 +132,7 @@ impl SyntaxError {
             .oxc_details
             .labels
             .last()
-            .map_or(self.at, |it| it.0.start);
+            .map_or(self.at, |it| it.start);
         self.oxc_details.noticed.unwrap_or(last)
     }
 }
@@ -248,18 +210,7 @@ fn to_oxc_errors<'a>(
         }
         let mut errors = oxc::translate_typescript_error(file, it);
         if errors.is_empty() {
-            let mut message = Vec::new();
-            match bun_sema::messages::message(it.code) {
-                Some((_, text)) => bun_sema::messages::format(&mut message, text, &it.args),
-                None => message.extend_from_slice(b"Unexpected token"),
-            }
-            let error = SyntaxError {
-                at: it.start,
-                end: it.end,
-                message,
-                ..SyntaxError::default()
-            };
-            errors.push(error.stage(Stage::Fatal));
+            errors.push(SyntaxError::new(it.start, it.end, it).stage(Stage::Fatal));
         }
         // Nothing can follow an unterminated comment.
         let is_last =
@@ -277,11 +228,7 @@ fn to_oxc_errors<'a>(
     }
     // The parser failed without a diagnostic.
     if all.is_empty() && parse_diagnostics.next().is_none() {
-        let error = SyntaxError {
-            message: b"Unexpected token".to_vec(),
-            ..SyntaxError::default()
-        };
-        all.push(error.stage(Stage::Fatal));
+        all.push(SyntaxError::new(0, 0, Oxc::UnexpectedToken).stage(Stage::Fatal));
     }
     (all, None)
 }
@@ -331,18 +278,32 @@ pub fn may_be_misread<'a>(file: &'a File<'a>) -> bool {
             || typescript_estree::first_error(file, false).is_some())
 }
 
-/// The message for a file that ESLint's parser throws on. No rules run on such a file.
-pub fn parse_error<'a>(file: &'a File<'a>) -> Option<LintMessage> {
-    parse_errors(file).into_iter().next()
+/// What ESLint's parser throws.
+pub struct ParseError {
+    problem: Problem,
+    /// 0 if the error has no position.
+    pub line: u32,
+    pub column: u32,
 }
 
-/// [`parse_error`], plus any further errors oxlint prints for the file, in oxlint's order. ESLint's parsers throw only
-/// one.
-pub fn parse_errors<'a>(file: &'a File<'a>) -> Vec<LintMessage> {
-    parse_errors_and_stage(file).0
+impl ParseError {
+    pub fn message(&self) -> Vec<u8> {
+        self.problem.message()
+    }
 }
 
-/// What reported a file's [`parse_errors`].
+/// No rules run on a file that has one.
+pub fn parse_error<'a>(file: &'a File<'a>) -> Option<ParseError> {
+    let first = syntax_errors(file).0.into_iter().next()?;
+    let Position { line, column } = position_of(file, &first);
+    Some(ParseError {
+        problem: first.problem,
+        line,
+        column,
+    })
+}
+
+/// What reported a file's parse errors.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(super) enum Rejecter {
     Parser,
@@ -350,18 +311,21 @@ pub(super) enum Rejecter {
     SemanticPass,
 }
 
-/// [`parse_errors`], and where they come from.
+/// The messages for [`syntax_errors`].
 pub(super) fn parse_errors_and_stage<'a>(file: &'a File<'a>) -> (Vec<LintMessage>, Rejecter) {
+    let (errors, rejecter) = syntax_errors(file);
+    let messages = errors.iter().map(|it| message_of(file, it)).collect();
+    (messages, rejecter)
+}
+
+/// [`parse_error`], plus any further errors oxlint prints for the file, in oxlint's order. ESLint's parsers throw only
+/// one.
+fn syntax_errors<'a>(file: &'a File<'a>) -> (Vec<SyntaxError>, Rejecter) {
     let parser = file.language().parser;
-    // This error has no position.
     if parser == Parser::Espree
         && let Some(why) = espree::editions::invalid_parser_options(file)
     {
-        let options_error = LintMessage {
-            message: [b"Parsing error: ", &why.message()[..]].concat().into(),
-            is_fatal: true,
-            ..LintMessage::default()
-        };
+        let options_error = SyntaxError::new(0, 0, Problem::ParserOptions(why));
         return (vec![options_error], Rejecter::Parser);
     }
     if !file.language().rejects_what_parser_rejects {
@@ -371,24 +335,11 @@ pub(super) fn parse_errors_and_stage<'a>(file: &'a File<'a>) -> (Vec<LintMessage
             true => Rejecter::Parser,
             false => Rejecter::SemanticPass,
         };
-        let messages = all.into_iter().map(|it| message_of(file, it)).collect();
-        return (messages, rejecter);
+        return (all, rejecter);
     }
-    let parser_error = first_parser_error(file).map(|diagnostic| {
-        let mut message = Vec::new();
-        match diagnostic.and_then(|it| Some((it, bun_sema::messages::message(it.code)?.1))) {
-            Some((it, text)) => bun_sema::messages::format(&mut message, text, &it.args),
-            None => message.extend_from_slice(b"Unexpected token"),
-        }
-        (
-            diagnostic,
-            SyntaxError {
-                at: diagnostic.map_or(0, |it| it.start),
-                end: diagnostic.map_or(0, |it| it.end),
-                message,
-                ..SyntaxError::default()
-            },
-        )
+    let parser_error = first_parser_error(file).map(|diagnostic| match diagnostic {
+        Some(it) => (diagnostic, SyntaxError::new(it.start, it.end, it)),
+        None => (None, SyntaxError::new(0, 0, Oxc::UnexpectedToken)),
     });
     let one = |it: Option<SyntaxError>| it.into_iter().collect::<Vec<_>>();
     let errors = match (parser, parser_error) {
@@ -400,15 +351,21 @@ pub(super) fn parse_errors_and_stage<'a>(file: &'a File<'a>) -> (Vec<LintMessage
         )),
         (_, parser_error) => one(parser_error.map(|it| it.1)),
     };
-    let messages = (errors.into_iter())
-        .map(|it| message_of(file, it))
-        .collect();
-    (messages, Rejecter::Parser)
+    (errors, Rejecter::Parser)
 }
 
-fn message_of<'a>(file: &'a File<'a>, error: SyntaxError) -> LintMessage {
-    let parser = file.language().parser;
-    let at = file.position(error.at);
+fn position_of<'a>(file: &'a File<'a>, error: &SyntaxError) -> Position {
+    if let Problem::ParserOptions(_) = error.problem {
+        return Position::default();
+    }
+    let mut at = file.position(error.at);
+    // typescript-estree counts the column of an error from 0, espree from 1.
+    at.column += u32::from(file.language().parser != Parser::TypeScript);
+    at
+}
+
+fn message_of<'a>(file: &'a File<'a>, error: &SyntaxError) -> LintMessage {
+    let Position { line, column } = position_of(file, error);
     let end = (!file.language().rejects_what_parser_rejects).then(|| {
         let rest = file.text().get(error.at as usize..).unwrap_or_default();
         let end = file.position(match error.end {
@@ -422,43 +379,53 @@ fn message_of<'a>(file: &'a File<'a>, error: SyntaxError) -> LintMessage {
         let it = file.position(at);
         (it.line, it.column + 1)
     };
-    let OxcDetails {
-        code,
-        first_label,
-        labels,
-        help,
-        note,
-        ..
-    } = error.oxc_details;
+    let (code, first_label, other_label, help, note) = match &error.problem {
+        Problem::Oxc(it) => (
+            it.code(),
+            it.label(),
+            it.other_label(),
+            it.help(),
+            it.note(),
+        ),
+        Problem::OxcRegex(it) => (0, String::new(), "", it.reason.help().into_owned(), ""),
+        Problem::SharedWithOxc(code) => (*code, String::new(), "", String::new(), ""),
+        _ => Default::default(),
+    };
+    let labels = &error.oxc_details.labels;
     let has_details = code != 0
         || !first_label.is_empty()
         || !labels.is_empty()
         || !help.is_empty()
         || !note.is_empty();
     let details = has_details.then(|| {
-        let labels = labels.into_iter();
+        let labels = labels.iter().map(|it| (it, other_label.into()));
         Box::new(Details {
-            first_label,
+            first_label: first_label.into(),
             labels: labels
                 .map(|(span, text)| (line_and_column(span.start), line_and_column(span.end), text))
                 .collect(),
-            help,
-            note,
+            help: help.into(),
+            note: note.into(),
             typescript_code: code,
         })
     });
+    let failure = match error.problem {
+        Problem::Oxc(Oxc::Redeclared(_)) => ParseFailure::Redeclaration,
+        _ => ParseFailure::Syntax,
+    };
     LintMessage {
         rule_id: None,
         severity: Severity::Error,
-        message: [b"Parsing error: ", &error.message[..]].concat().into(),
+        message: [b"Parsing error: ", &error.problem.message()[..]]
+            .concat()
+            .into(),
         message_id: None,
-        line: at.line,
-        // typescript-estree counts the column of an error from 0, espree from 1.
-        column: at.column + u32::from(parser != Parser::TypeScript),
+        line,
+        column,
         end,
         is_fatal: true,
         fix: None,
-        extras: None,
+        extras: failure.extras(),
         not_numbers: NotNumbers::default(),
         details,
         constant_help: None,
@@ -532,11 +499,17 @@ pub fn rejected_by_prettier_with<'a>(file: &'a File<'a>, types: TypesInJavaScrip
 
 /// The reason Prettier refuses to format a file.
 pub struct Rejection {
-    /// Doesn't include the position. For a TypeScript file this is Prettier's wording. For a JavaScript file it's the
-    /// wording of TypeScript's parser or acorn, where Prettier would print Babel's.
-    pub message: Vec<u8>,
+    problem: Problem,
     /// Byte offset in the file.
     pub at: u32,
+}
+
+impl Rejection {
+    /// Doesn't include the position. For a TypeScript file this is Prettier's wording. For a JavaScript file it's the
+    /// wording of TypeScript's parser or acorn, where Prettier would print Babel's.
+    pub fn message(&self) -> Vec<u8> {
+        self.problem.message()
+    }
 }
 
 /// Like [`rejected_by_prettier_with`], but returns the reason.
@@ -550,7 +523,7 @@ pub fn oxfmt_rejection<'a>(file: &'a File<'a>) -> Option<Rejection> {
     let (parser_errors, stop) = parser_errors_for_oxc(file);
     let all = oxc::errors(file, parser_errors, stop.map(|it| it.0), OxcTool::Oxfmt);
     all.into_iter().next().map(|it| Rejection {
-        message: it.message,
+        problem: it.problem,
         at: it.at,
     })
 }
@@ -560,19 +533,12 @@ fn rejection<'a>(
     types: TypesInJavaScript,
     finds_candidates: bool,
 ) -> Option<Rejection> {
-    let from_diagnostic = |it: &Diagnostic| {
-        let mut message = Vec::new();
-        match bun_sema::messages::message(it.code) {
-            Some((_, text)) => bun_sema::messages::format(&mut message, text, &it.args),
-            None => message.extend_from_slice(b"Unexpected token"),
-        }
-        Rejection {
-            message,
-            at: it.start,
-        }
+    let from_diagnostic = |it: &Diagnostic| Rejection {
+        problem: it.into(),
+        at: it.start,
     };
     let from_syntax_error = |it: SyntaxError| Rejection {
-        message: it.message,
+        problem: it.problem,
         at: it.at,
     };
     // `import a from "a" assert { .. }` is accepted. `typescript` accepts it. `babel` doesn't, but Prettier's own tests
@@ -590,7 +556,7 @@ fn rejection<'a>(
             .any(|it| it.kind == DiagnosticKind::Parse)
         {
             return Some(Rejection {
-                message: b"Unexpected token".to_vec(),
+                problem: Oxc::UnexpectedToken.into(),
                 at: 0,
             });
         }
@@ -619,11 +585,11 @@ fn rejection<'a>(
             start + token_len(file.text().get(start as usize..).unwrap_or_default()) as u32;
         match it.try_raw()?.kind {
             StmtKind::Module(_) => Some(Rejection {
-                message: b"Missing semicolon.".to_vec(),
+                problem: Acorn::BabelMissingSemicolon.into(),
                 at: after_first_token,
             }),
             StmtKind::ExportAsNamespace(_) => Some(Rejection {
-                message: b"Unexpected token, expected \"{\"".to_vec(),
+                problem: Acorn::BabelExpectedBrace.into(),
                 at: skip_trivia(file.text(), after_first_token),
             }),
             _ => None,

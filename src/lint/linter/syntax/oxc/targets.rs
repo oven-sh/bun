@@ -10,62 +10,15 @@ use crate::ast::{
 use crate::span::Span;
 use crate::tokens::skip_trivia;
 use bun_sema::hir::{self, rare};
-use std::borrow::Cow;
+use bun_sema::oxc_errors::Oxc;
 
-#[derive(Copy, Clone)]
-enum Problem {
-    CannotAssign,
-    Instantiation,
-    PatternWithOperator,
-    DefaultWithOperator,
-    BadRest,
-    RestNotLast,
-    CommaAfterRest,
-    Unexpected,
-}
-
-impl Problem {
-    fn message(self) -> &'static str {
-        match self {
-            Problem::CannotAssign => "Cannot assign to this expression",
-            Problem::Instantiation => {
-                "The left-hand side of an assignment expression must be a variable or a property access."
-            }
-            Problem::PatternWithOperator => "Invalid left-hand side in assignment",
-            Problem::DefaultWithOperator => {
-                "Only '=' operator can be used for specifying default value."
-            }
-            Problem::BadRest => "Invalid rest element target in destructuring assignment",
-            Problem::RestNotLast => "Spread must be last element",
-            Problem::CommaAfterRest => {
-                "A rest parameter or binding pattern may not have a trailing comma."
-            }
-            Problem::Unexpected => "Unexpected token",
-        }
-    }
-
-    fn help(self) -> &'static str {
-        match self {
-            Problem::DefaultWithOperator => "Replace this operator with `=`.",
-            Problem::BadRest => {
-                "Expected an identifier or member expression, like `...rest` or `...obj.prop`."
-            }
-            Problem::CommaAfterRest => "Remove the trailing comma here",
-            _ => "",
-        }
-    }
-
-    fn stage(self) -> Stage {
-        match self {
-            Problem::CannotAssign
-            | Problem::Instantiation
-            | Problem::RestNotLast
-            | Problem::Unexpected => Stage::Fatal,
-            Problem::PatternWithOperator
-            | Problem::DefaultWithOperator
-            | Problem::BadRest
-            | Problem::CommaAfterRest => Stage::Parser,
-        }
+fn stage_of(problem: &Oxc) -> Stage {
+    match problem {
+        Oxc::CannotAssign
+        | Oxc::AssignedInstantiation
+        | Oxc::SpreadNotLast
+        | Oxc::UnexpectedToken => Stage::Fatal,
+        _ => Stage::Parser,
     }
 }
 
@@ -73,7 +26,7 @@ struct Found {
     /// How far oxc has read when it reports the error.
     noticed: u32,
     label: Span,
-    problem: Problem,
+    problem: Oxc,
 }
 
 struct Targets<'a> {
@@ -113,7 +66,7 @@ fn is_name_or_member(it: Expr) -> bool {
 }
 
 impl<'a> Targets<'a> {
-    fn report(&mut self, label: Span, problem: Problem) {
+    fn report(&mut self, label: Span, problem: Oxc) {
         self.found.push(Found {
             noticed: self.noticed,
             label,
@@ -122,7 +75,7 @@ impl<'a> Targets<'a> {
     }
 
     /// Records a fatal error. Returns `false`, which every conversion propagates so that nothing more is converted.
-    fn stop(&mut self, label: Span, problem: Problem) -> bool {
+    fn stop(&mut self, label: Span, problem: Oxc) -> bool {
         self.report(label, problem);
         false
     }
@@ -144,7 +97,7 @@ impl<'a> Targets<'a> {
         match it.kind() {
             ExprKind::Array(_) | ExprKind::Object(_) if it.is_parenthesized() => {
                 let parentheses = it.parens().next().unwrap_or_else(|| it.span());
-                self.stop(parentheses, Problem::CannotAssign)
+                self.stop(parentheses, Oxc::CannotAssign)
             }
             _ if is_name_or_member(it) => true,
             ExprKind::As { expr, .. }
@@ -155,7 +108,7 @@ impl<'a> Targets<'a> {
             {
                 true
             }
-            ExprKind::Instantiation { .. } => self.stop(it.span(), Problem::Instantiation),
+            ExprKind::Instantiation { .. } => self.stop(it.span(), Oxc::AssignedInstantiation),
             ExprKind::Unary {
                 op: UnOp::PreInc | UnOp::PreDec,
                 ..
@@ -170,10 +123,10 @@ impl<'a> Targets<'a> {
                 }
                 self.stop(
                     Span::new(first.span().start, it.span().end),
-                    Problem::CannotAssign,
+                    Oxc::CannotAssign,
                 )
             }
-            _ => self.stop(it.span(), Problem::CannotAssign),
+            _ => self.stop(it.span(), Oxc::CannotAssign),
         }
     }
 
@@ -183,7 +136,7 @@ impl<'a> Targets<'a> {
             // Its left side was converted when the parser got to its operator.
             Some((op, ..)) if !it.is_parenthesized() => {
                 if op.is_some() {
-                    self.report(it.span(), Problem::DefaultWithOperator);
+                    self.report(it.span(), Oxc::DefaultWithOperator);
                 }
                 true
             }
@@ -194,7 +147,7 @@ impl<'a> Targets<'a> {
     fn comma_after_rest(&mut self, rest_end: u32) {
         let at = skip_trivia(self.file.text(), rest_end);
         if self.file.text().get(at as usize) == Some(&b',') {
-            self.report(Span::new(at, at + 1), Problem::CommaAfterRest);
+            self.report(Span::new(at, at + 1), Oxc::CommaAfterRest);
         }
     }
 
@@ -204,13 +157,13 @@ impl<'a> Targets<'a> {
         for (i, element) in elements.iter().enumerate() {
             let should_continue = match element.kind() {
                 ExprKind::Missing => true,
-                ExprKind::Spread(_) if i != last => self.stop(element.span(), Problem::RestNotLast),
+                ExprKind::Spread(_) if i != last => self.stop(element.span(), Oxc::SpreadNotLast),
                 ExprKind::Spread(argument) => {
                     let inner = innermost(argument);
                     if !is_name_or_member(inner)
                         && !matches!(inner.tag(), ExprTag::Array | ExprTag::Object)
                     {
-                        self.report(argument.outer_span(), Problem::BadRest);
+                        self.report(argument.outer_span(), Oxc::InvalidRestInAssignment);
                     }
                     let should_continue = self.target(argument);
                     if should_continue {
@@ -232,10 +185,10 @@ impl<'a> Targets<'a> {
         let last = props.len().wrapping_sub(1);
         for (i, prop) in props.iter().enumerate() {
             let should_continue = match (prop.kind(), prop.value()) {
-                (PropKind::Spread, _) if i != last => self.stop(prop.span(), Problem::RestNotLast),
+                (PropKind::Spread, _) if i != last => self.stop(prop.span(), Oxc::SpreadNotLast),
                 (PropKind::Spread, Some(argument)) => {
                     if !is_name_or_member(innermost(argument)) {
-                        self.report(argument.outer_span(), Problem::BadRest);
+                        self.report(argument.outer_span(), Oxc::InvalidRestInAssignment);
                     }
                     self.comma_after_rest(prop.span().end);
                     self.target(argument)
@@ -243,10 +196,7 @@ impl<'a> Targets<'a> {
                 (PropKind::Init, Some(value)) => self.maybe_default(value),
                 (PropKind::Method | PropKind::Getter | PropKind::Setter, _) => {
                     let function = prop.func().map(|it| it.span_from_params());
-                    self.stop(
-                        function.unwrap_or_else(|| prop.span()),
-                        Problem::CannotAssign,
-                    )
+                    self.stop(function.unwrap_or_else(|| prop.span()), Oxc::CannotAssign)
                 }
                 _ => true,
             };
@@ -288,7 +238,7 @@ pub(super) fn errors<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
             && matches!(target.tag(), ExprTag::Array | ExprTag::Object)
             && !target.is_parenthesized()
         {
-            targets.report(target.span(), Problem::PatternWithOperator);
+            targets.report(target.span(), Oxc::PatternWithOperator);
         }
         targets.target(target);
     }
@@ -309,7 +259,7 @@ pub(super) fn errors<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
                     && !bun_core::strings::contains_js_line_break(between)
                 {
                     targets.noticed = keyword;
-                    targets.stop(Span::new(keyword, keyword + 2), Problem::Unexpected);
+                    targets.stop(Span::new(keyword, keyword + 2), Oxc::UnexpectedToken);
                     continue;
                 }
                 targets.target(target);
@@ -322,9 +272,9 @@ pub(super) fn errors<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
     (targets.found.into_iter())
         .filter(|it| gives_up_at.is_none_or(|at| skip_trivia(file.text(), it.noticed) < at))
         .map(|it| {
-            SyntaxError::oxc_error(it.label, it.problem.message())
-                .help(Cow::Borrowed(it.problem.help()))
-                .stage(it.problem.stage())
+            let stage = stage_of(&it.problem);
+            SyntaxError::oxc_error(it.label, it.problem)
+                .stage(stage)
                 .noticed_at(it.noticed)
         })
         .collect()

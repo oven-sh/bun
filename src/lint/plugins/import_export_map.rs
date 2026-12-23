@@ -183,7 +183,7 @@ impl<'a> ExportMap<'a> {
             if index > 0 {
                 msg.extend_from_slice(b", ");
             }
-            msg.extend_from_slice(&e.message);
+            msg.extend_from_slice(&e.message());
             match e.line {
                 0 => msg.extend_from_slice(b" (undefined:undefined)"),
                 line => msg.extend_from_slice(format!(" ({line}:{})", e.column).as_bytes()),

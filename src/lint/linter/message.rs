@@ -182,6 +182,25 @@ pub struct Extras {
     /// [`Report::comments_apply_at`](crate::context::Report::comments_apply_at). Only oxlint has such messages, and
     /// it's only used with an oxlint config.
     pub comments_apply_at: Option<((u32, u32), (u32, u32))>,
+    pub parse_failure: Option<ParseFailure>,
+}
+
+/// What a `Parsing error: ..` is about.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ParseFailure {
+    Syntax,
+    /// oxlint's error for a name that's declared twice. It doesn't come from oxc's parser, which accepts such code.
+    Redeclaration,
+}
+
+impl ParseFailure {
+    /// For [`LintMessage::extras`].
+    pub fn extras(self) -> Option<Box<Extras>> {
+        Extras::boxed(Extras {
+            parse_failure: Some(self),
+            ..Extras::default()
+        })
+    }
 }
 
 impl Extras {
@@ -190,7 +209,8 @@ impl Extras {
         let is_empty = self.claim.is_none()
             && self.suggestions.is_empty()
             && self.suppressions.is_empty()
-            && self.comments_apply_at.is_none();
+            && self.comments_apply_at.is_none()
+            && self.parse_failure.is_none();
         (!is_empty).then(|| Box::new(self))
     }
 }
@@ -253,6 +273,10 @@ impl LintMessage {
 
     pub fn extras_mut(&mut self) -> &mut Extras {
         self.extras.get_or_insert_default()
+    }
+
+    pub fn parse_failure(&self) -> Option<ParseFailure> {
+        self.extras.as_deref()?.parse_failure
     }
 
     fn claim(&self) -> Option<crate::context::Claim> {

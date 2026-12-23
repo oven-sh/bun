@@ -9,18 +9,12 @@
 //! fails, so a file without such an error only pays for a few branches. The slow code is out of line and not generic.
 //!
 //! Every condition, message and label was checked against oxlint 1.87.
-//!
-//! How an error is encoded ([`DiagnosticKind::Oxc`]):
-//! - `code`: the number in `TS(1016)`, or 0.
-//! - `start`, `end`: the first label.
-//! - `args`: the message, the help, and the first label's text. The last two are optional.
-//! - `related`: the other labels, each with its text as its only argument. An entry without arguments isn't a label. It
-//!   means oxc reports the error when its parser reaches that entry's `start`, which determines where oxlint prints it.
 
 use super::Parser;
 use crate::Language;
 use bun_sema::check::spans::{LanguageVariant, skip_trivia, skip_trivia_back, token_end};
 use bun_sema::hir::*;
+use bun_sema::oxc_errors::{Allowed, MODIFIERS, Oxc, Recorded};
 
 const ACCESSIBILITY: Flags = Flags::PUBLIC.union(Flags::PRIVATE).union(Flags::PROTECTED);
 const PARAMETER_PROPERTY: Flags = ACCESSIBILITY.union(Flags::READONLY).union(Flags::OVERRIDE);
@@ -36,26 +30,6 @@ const METHOD: Flags = ACCESSIBILITY
     .union(Flags::OVERRIDE)
     .union(Flags::ASYNC);
 
-/// oxc's `ModifierKind`, in oxc's order. A help text lists modifiers in this order, and when several earlier modifiers
-/// conflict with one, the message names the first in this order.
-const MODIFIERS: [Flags; 15] = [
-    Flags::AMBIENT,
-    Flags::PRIVATE,
-    Flags::PROTECTED,
-    Flags::PUBLIC,
-    Flags::STATIC,
-    Flags::READONLY,
-    Flags::ABSTRACT,
-    Flags::OVERRIDE,
-    Flags::ASYNC,
-    Flags::CONST,
-    Flags::IN,
-    Flags::OUT,
-    Flags::DEFAULT,
-    Flags::ACCESSOR,
-    Flags::EXPORT,
-];
-
 type Errors = Vec<Diagnostic>;
 
 /// The label `start..end`. An empty label stays empty.
@@ -66,42 +40,40 @@ fn label(start: u32, end: u32) -> (u32, u32) {
     }
 }
 
-fn error(code: u32, at: (u32, u32), message: &str, help: &str) -> Diagnostic {
-    error_with_text(code, at, message.as_bytes(), help)
-}
-
-/// `error` with a message that quotes the source.
 #[inline(never)]
-fn error_with_text(code: u32, at: (u32, u32), message: &[u8], help: &str) -> Diagnostic {
-    let texts = [message, help.as_bytes()];
-    Diagnostic::new(DiagnosticKind::Oxc, label(at.0, at.1), code, &texts)
+fn error(at: (u32, u32), error: Oxc) -> Diagnostic {
+    let found = Diagnostic::new(
+        DiagnosticKind::Oxc,
+        label(at.0, at.1),
+        error.code().into(),
+        &[],
+    );
+    let recorded = Recorded {
+        error,
+        other_label: None,
+        noticed: None,
+    };
+    Diagnostic {
+        oxc: Some(Box::new(recorded)),
+        ..found
+    }
 }
 
 /// An error at which oxc's parser gives up.
-fn fatal(at: (u32, u32), message: &str) -> Diagnostic {
+fn fatal(at: (u32, u32), message: Oxc) -> Diagnostic {
     Diagnostic {
         kind: DiagnosticKind::OxcFatal,
-        ..error(0, at, message, "")
+        ..error(at, message)
     }
 }
 
 fn unexpected(at: (u32, u32)) -> Diagnostic {
-    fatal(at, "Unexpected token")
+    fatal(at, Oxc::UnexpectedToken)
 }
 
 /// oxc's parser gives up at `at`, where it expected `wanted` but found `found` (oxc's name for the token).
 fn expected(wanted: &str, found: &[u8], at: (u32, u32)) -> Diagnostic {
-    let texts: [&[u8]; 5] = [
-        b"Expected `",
-        wanted.as_bytes(),
-        b"` but found `",
-        found,
-        b"`",
-    ];
-    let message = texts.concat();
-    let label_text = format!("`{wanted}` expected");
-    let texts = [&message[..], b"", label_text.as_bytes()];
-    Diagnostic::new(DiagnosticKind::OxcFatal, label(at.0, at.1), 0, &texts)
+    fatal(at, Oxc::Expected(wanted.as_bytes().into(), found.into()))
 }
 
 /// `expected` for the token at `at`, which is a punctuator or a non-keyword name.
@@ -118,77 +90,36 @@ fn expected_at(wanted: &str, src: &[u8], at: u32) -> Diagnostic {
 
 /// oxc's parser treats what ends at `after` as a complete statement and gives up at what follows on the same line.
 fn missing_semicolon(after: u32) -> Diagnostic {
-    let message = "Expected a semicolon or an implicit semicolon after a statement, but found none";
-    Diagnostic {
-        kind: DiagnosticKind::OxcFatal,
-        ..error(0, (after, after), message, "Try inserting a semicolon here")
-    }
+    fatal((after, after), Oxc::MissingSemicolon)
 }
 
 /// An error from oxc's scope-building pass.
-fn semantic(code: u32, at: (u32, u32), message: &str) -> Diagnostic {
+fn semantic(at: (u32, u32), message: Oxc) -> Diagnostic {
     Diagnostic {
         kind: DiagnosticKind::OxcSemantic,
-        ..error(code, at, message, "")
+        ..error(at, message)
     }
 }
 
 /// oxc reports `error` when its parser has read up to `now`, which is after the label.
 #[inline(never)]
 fn noticed_at(mut error: Diagnostic, now: u32) -> Diagnostic {
-    let marker = Diagnostic::new(error.kind, (now, now), 0, &[]);
-    error.related.push(marker);
-    error
-}
-
-/// Adds the first label's text and a second label.
-fn with_labels(mut error: Diagnostic, first: &str, at: (u32, u32), second: &str) -> Diagnostic {
-    let mut texts = std::mem::take(&mut error.args).into_vec();
-    texts.push(first.as_bytes().into());
-    error.args = texts.into();
-    let second = [second.as_bytes()];
-    error
-        .related
-        .push(Diagnostic::new(error.kind, label(at.0, at.1), 0, &second));
-    error
-}
-
-/// The help under an error about a modifier.
-#[derive(Copy, Clone)]
-enum Help {
-    None,
-    Text(&'static str),
-    /// Lists the modifiers that are allowed there.
-    Allowed(Flags),
-}
-
-impl Help {
-    fn text(self) -> String {
-        let allowed = match self {
-            Help::None => return String::new(),
-            Help::Text(text) => return text.to_owned(),
-            Help::Allowed(allowed) => allowed,
-        };
-        let mut names = MODIFIERS
-            .iter()
-            .filter(|&&it| allowed.contains(it))
-            .map(|&it| modifier_text(it));
-        match (names.next(), allowed.bits().count_ones()) {
-            (None, _) => "No modifiers are allowed here.".to_owned(),
-            (Some(only), 1) => format!("Only '{only}' modifier is allowed here."),
-            (Some(first), _) => names
-                .fold(format!("Allowed modifiers are: {first}"), |list, it| {
-                    list + ", " + it
-                }),
-        }
+    if let Some(recorded) = &mut error.oxc {
+        recorded.noticed = Some(now);
     }
+    error
 }
 
-/// `'readonly' modifier <rest>`, at the modifier.
-fn about_modifier(code: u32, (modifier, pos): (Flags, u32), rest: &str, help: Help) -> Diagnostic {
-    let name = modifier_text(modifier);
-    let message = format!("'{name}' modifier {rest}");
-    error(code, (pos, pos + name.len() as u32), &message, &help.text())
+/// Adds a second label.
+fn with_label(mut error: Diagnostic, at: (u32, u32)) -> Diagnostic {
+    if let Some(recorded) = &mut error.oxc {
+        recorded.other_label = Some(label(at.0, at.1));
+    }
+    error
+}
+
+fn about_modifier((modifier, pos): (Flags, u32), message: Oxc) -> Diagnostic {
+    error((pos, pos + modifier_text(modifier).len() as u32), message)
 }
 
 /// oxc's `ILLEGAL_PRECEDING_MODIFIERS`
@@ -227,14 +158,11 @@ pub(super) fn modifier_after(errors: &mut Errors, seen: Flags, modifier: Flags, 
         return;
     }
     let this = (modifier, pos);
-    let twice = Help::Text("Remove the duplicate modifier.");
     if ACCESSIBILITY.contains(modifier) && seen.intersects(ACCESSIBILITY) {
-        let end = pos + modifier_text(modifier).len() as u32;
-        let message = "Accessibility modifier already seen.";
-        return errors.push(error(1028, (pos, end), message, &twice.text()));
+        return errors.push(about_modifier(this, Oxc::SecondAccessibility));
     }
     if seen.contains(modifier) {
-        return errors.push(about_modifier(1030, this, "already seen.", twice));
+        return errors.push(about_modifier(this, Oxc::RepeatedModifier(modifier)));
     }
     let Some(&other) = MODIFIERS.iter().find(|&&it| conflicting.contains(it)) else {
         return;
@@ -243,32 +171,17 @@ pub(super) fn modifier_after(errors: &mut Errors, seen: Flags, modifier: Flags, 
     let with_abstract = [Flags::STATIC, Flags::PRIVATE, Flags::ASYNC]
         .into_iter()
         .find(|&it| both == it | Flags::ABSTRACT);
-    errors.push(if let Some(first) = with_abstract {
-        let rest = "cannot be used with 'abstract' modifier.";
-        Diagnostic {
-            start: pos,
-            end: pos + modifier_text(modifier).len() as u32,
-            ..about_modifier(1243, (first, pos), rest, Help::None)
-        }
+    let message = if let Some(first) = with_abstract {
+        Oxc::ConflictingModifiers(first, Flags::ABSTRACT, None)
     } else if both == Flags::OVERRIDE | Flags::AMBIENT {
-        let rest = match modifier == Flags::OVERRIDE {
-            true => "cannot be used with 'declare' modifier.",
-            false => "cannot be used in an ambient context.",
-        };
-        let code = if modifier == Flags::OVERRIDE {
-            1243
-        } else {
-            1040
-        };
-        Diagnostic {
-            start: pos,
-            end: pos + modifier_text(modifier).len() as u32,
-            ..about_modifier(code, (Flags::OVERRIDE, pos), rest, Help::None)
+        match modifier == Flags::OVERRIDE {
+            true => Oxc::ConflictingModifiers(Flags::OVERRIDE, Flags::AMBIENT, None),
+            false => Oxc::AmbientModifier(Flags::OVERRIDE),
         }
     } else {
-        let rest = format!("must precede '{}' modifier.", modifier_text(other));
-        about_modifier(1029, this, &rest, Help::None)
-    });
+        Oxc::ModifierOrder(modifier, other)
+    };
+    errors.push(about_modifier(this, message));
 }
 
 /// oxc's `verify_modifiers`: calls `report` with each keyword of `modifiers` that isn't in `allowed`. oxc only
@@ -284,8 +197,6 @@ fn verify(modifiers: &[Modifier], allowed: Flags, report: &mut dyn FnMut((Flags,
         }
     }
 }
-
-const MISPLACED_DECORATOR: &str = "Decorators are not valid here.";
 
 fn decorator(modifier: &Modifier) -> Option<ExprId> {
     match modifier.kind {
@@ -311,10 +222,8 @@ fn keywords(modifiers: &[Modifier]) -> Flags {
 
 // ───────────────────────────── functions ─────────────────────────────
 
-const AMBIENT_IMPLEMENTATION: &str = "An implementation cannot be declared in ambient contexts.";
-
 fn implementation_in_ambient_context(open_brace: u32) -> Diagnostic {
-    error(1183, (open_brace, open_brace), AMBIENT_IMPLEMENTATION, "")
+    error((open_brace, open_brace), Oxc::AmbientImplementation)
 }
 
 /// Checks `func`'s parameters in the order oxc's parser reads them. Returns false if oxc gives up.
@@ -349,14 +258,9 @@ fn parameters(f: &mut FileBuilder, src: &[u8], func: &Func, site: CallSite) -> b
         // oxc checks the modifiers before it continues, and everything else after the parameter.
         let after_modifiers = modifier_list.last().map_or(param.pos, |it| it.pos + 1);
         verify(modifier_list, allowed, &mut |it| {
-            let help = Help::Allowed(allowed);
             let found = match site.language.is_javascript() {
-                true => {
-                    let message = "Parameter modifiers can only be used in TypeScript files.";
-                    let end = it.1 + modifier_text(it.0).len() as u32;
-                    error(8012, (it.1, end), message, &help.text())
-                }
-                false => about_modifier(1090, it, "cannot appear on a parameter.", help),
+                true => about_modifier(it, Oxc::ParameterModifierInJavaScript(Allowed(allowed))),
+                false => about_modifier(it, Oxc::ModifierOnParameter(it.0, Allowed(allowed))),
             };
             errors.push(noticed_at(found, after_modifiers));
         });
@@ -370,7 +274,7 @@ fn parameters(f: &mut FileBuilder, src: &[u8], func: &Func, site: CallSite) -> b
                 };
                 let enclosing_parens = parens.iter().filter(|it| it.0 == e);
                 let end = enclosing_parens.fold(inner.end, |end, it| end.max(it.2));
-                let found = error(0, (it.pos, end), MISPLACED_DECORATOR, "");
+                let found = error((it.pos, end), Oxc::MisplacedDecorator);
                 errors.push(noticed_at(found, param.loc.end));
             }
         }
@@ -378,8 +282,7 @@ fn parameters(f: &mut FileBuilder, src: &[u8], func: &Func, site: CallSite) -> b
         let whole = (param.pos, param.loc.end);
         let is_property = keywords(modifier_list).intersects(PARAMETER_PROPERTY);
         if is_property && func.kind == FnKind::Constructor && matches!(func.body, FnBody::None) {
-            let message = "A parameter property is only allowed in a constructor implementation.";
-            errors.push(semantic(2369, whole, message));
+            errors.push(semantic(whole, Oxc::ParameterPropertyInOverload));
         }
         if param.flags.contains(Flags::REST) {
             if let Some(last) = modifier_list
@@ -388,18 +291,15 @@ fn parameters(f: &mut FileBuilder, src: &[u8], func: &Func, site: CallSite) -> b
             {
                 let after = last.pos as usize + modifier_text(last.kind.flag()).len();
                 let dots = skip_trivia(src, after) as u32;
-                errors.push(fatal((dots, dots + 3), "Unexpected token"));
+                errors.push(fatal((dots, dots + 3), Oxc::UnexpectedToken));
                 return false;
             }
             if is_optional {
                 let question = skip_trivia(src, name.end as usize) as u32;
-                let help = "Remove this `?`. The default value is an empty array";
-                let message = "A rest parameter cannot be optional";
-                errors.push(error(1047, (question, question + 1), message, help));
+                errors.push(error((question, question + 1), Oxc::OptionalRestParameter));
             }
             if param.default.is_some() && param.ty.is_none() {
-                let message = "A rest parameter cannot have an initializer.";
-                let found = error(0, (name.pos, param.loc.end), message, "");
+                let found = error((name.pos, param.loc.end), Oxc::RestParameterInitializer);
                 errors.push(noticed_at(found, param.loc.end));
             } else if let (Some(ty), Some(_)) =
                 (types.get(param.ty.idx()), exprs.get(param.default.idx()))
@@ -411,29 +311,26 @@ fn parameters(f: &mut FileBuilder, src: &[u8], func: &Func, site: CallSite) -> b
                 }
                 let found = fatal(
                     (equals as u32, equals as u32 + 1),
-                    "Expected `,` or `)` but found `=`",
+                    Oxc::ExpectedInList(')', b"="[..].into()),
                 );
                 let open = (func.anchor, func.anchor + 1);
-                let found = with_labels(found, "`,` or `)` expected", open, "Opened here");
+                let found = with_label(found, open);
                 errors.push(noticed_at(found, equals as u32));
                 return false;
             }
             if index + 1 < list.len() {
-                let message = "A rest parameter must be last in a parameter list";
-                errors.push(fatal(whole, message));
+                errors.push(fatal(whole, Oxc::RestParameterNotLast));
                 return false;
             }
             let comma = skip_trivia(src, param.loc.end as usize);
             if src.get(comma) == Some(&b',') && !is_ambient {
-                let message = "A rest parameter or binding pattern may not have a trailing comma.";
                 let at = (comma as u32, comma as u32 + 1);
-                errors.push(error(0, at, message, "Remove the trailing comma here"));
+                errors.push(error(at, Oxc::CommaAfterRest));
             }
             continue;
         }
         if is_optional && param.default.is_some() {
-            let message = "A parameter cannot have a question mark and an initializer.";
-            let found = error(1015, (name.pos, name.end), message, "");
+            let found = error((name.pos, name.end), Oxc::OptionalParameterInitializer);
             errors.push(noticed_at(found, param.loc.end));
         }
         if is_property {
@@ -441,23 +338,25 @@ fn parameters(f: &mut FileBuilder, src: &[u8], func: &Func, site: CallSite) -> b
                 PatKind::Ident(bun_sema::atom::known::constructor)
                     if func.kind == FnKind::Constructor =>
                 {
-                    let message = "'constructor' cannot be used as a parameter property name.";
-                    let found = error(2398, (name.pos, name.end), message, "");
+                    let found = error((name.pos, name.end), Oxc::ParameterPropertyNamedConstructor);
                     errors.push(noticed_at(found, param.loc.end));
                 }
                 PatKind::Ident(_) => {}
                 _ => {
-                    let message =
-                        "A parameter property may not be declared using a binding pattern.";
-                    errors.push(noticed_at(error(1187, whole, message, ""), param.loc.end));
+                    errors.push(noticed_at(
+                        error(whole, Oxc::ParameterPropertyPattern),
+                        param.loc.end,
+                    ));
                 }
             }
         }
         if is_optional {
             has_optional = true;
         } else if has_optional && param.default.is_none() {
-            let message = "A required parameter cannot follow an optional parameter.";
-            errors.push(noticed_at(error(1016, whole, message, ""), param.loc.end));
+            errors.push(noticed_at(
+                error(whole, Oxc::RequiredAfterOptionalParameter),
+                param.loc.end,
+            ));
         }
     }
     true
@@ -467,8 +366,10 @@ fn parameters(f: &mut FileBuilder, src: &[u8], func: &Func, site: CallSite) -> b
 #[cold]
 #[inline(never)]
 pub(super) fn this_after_parameter(errors: &mut Errors, at: u32) {
-    let message = "Identifier expected. 'this' is a reserved word that cannot be used here.";
-    errors.push(fatal((at, at + 4), message));
+    errors.push(fatal(
+        (at, at + 4),
+        Oxc::ReservedWordAsName(b"this"[..].into()),
+    ));
 }
 
 /// oxc's `check_getter` and `check_setter`, minus what all JavaScript parsers report: parameter count, rest parameter.
@@ -480,25 +381,24 @@ fn accessor(f: &FileBuilder, func: &Func) -> Option<Diagnostic> {
     ) && !func.type_params.is_empty()
     {
         // The label includes the angle brackets.
-        let message = "An accessor cannot have type parameters.";
-        return Some(error(1094, (first.start, last.end), message, ""));
+        return Some(error((first.start, last.end), Oxc::AccessorTypeParameters));
     }
     let only = f.params.get(func.params.start as usize)?;
     if func.kind != FnKind::Setter || func.params.len != 1 || only.flags.contains(Flags::REST) {
         return None;
     }
     if let Some(ret) = f.types.get(func.ret.idx()) {
-        let message = "A 'set' accessor cannot have a return type annotation.";
-        return Some(error(1095, (ret.pos, ret.end), message, ""));
+        return Some(error((ret.pos, ret.end), Oxc::SetterReturnType));
     }
     if only.flags.contains(Flags::OPTIONAL) {
-        let message = "A 'set' accessor cannot have an optional parameter.";
-        return Some(error(1051, (only.pos, only.loc.end), message, ""));
+        return Some(error(
+            (only.pos, only.loc.end),
+            Oxc::SetterOptionalParameter,
+        ));
     }
-    only.default.is_some().then(|| {
-        let message = "A 'set' accessor cannot have an initializer.";
-        error(0, (func.anchor, func.anchor), message, "")
-    })
+    only.default
+        .is_some()
+        .then(|| error((func.anchor, func.anchor), Oxc::SetterInitializer))
 }
 
 /// True if `declare` is one of the modifiers on the declaration `func`.
@@ -553,15 +453,12 @@ pub(super) fn function(
     if let Some(this) = f.params.get(func.this_param.idx()) {
         let at = (this.pos, this.loc.end);
         let found = match func.kind {
-            FnKind::Arrow => {
-                let message = "An arrow function cannot have a `this` parameter.";
-                let help =
-                    "Arrow function does not bind `this` and inherits `this` from the outer scope";
-                Some(noticed_at(error(2730, at, message, help), func.anchor))
-            }
+            FnKind::Arrow => Some(noticed_at(
+                error(at, Oxc::ThisParameterOfArrow),
+                func.anchor,
+            )),
             FnKind::Constructor | FnKind::ConstructorType | FnKind::ConstructSignature => {
-                let message = "A constructor cannot have a `this` parameter.";
-                Some(noticed_at(error(2681, at, message, ""), now))
+                Some(noticed_at(error(at, Oxc::ThisParameterOfConstructor), now))
             }
             _ => None,
         };
@@ -580,11 +477,7 @@ pub(super) fn function(
                 found.end = skip_trivia(src, found.end as usize) as u32 + 1;
                 if site.is_in_type {
                     let at = (found.start, found.start + 1);
-                    let mut found = fatal(at, "Expected `(` but found `<`");
-                    found.args = [&b"Expected `(` but found `<`"[..], b"", b"`(` expected"]
-                        .map(Into::into)
-                        .into();
-                    return f.diagnostics.push(found);
+                    return f.diagnostics.push(expected("(", b"<", at));
                 }
             }
             1095 => found.start = colon_before(src, found.start),
@@ -609,18 +502,14 @@ pub(super) fn function(
         // From the `*`, or from the start of what is only a signature.
         let star = skip_trivia_back(src, func.name_pos as usize).saturating_sub(1) as u32;
         let found = match is_ambient {
-            true => {
-                let message = "Generators are not allowed in an ambient context.";
-                error(1221, (star, now), message, "")
-            }
+            true => error((star, now), Oxc::AmbientGenerator),
             false => {
-                let message = "An overload signature cannot be declared as a generator.";
                 let start = if func.kind == FnKind::Decl {
                     func.start
                 } else {
                     star
                 };
-                error(1222, (start, now), message, "")
+                error((start, now), Oxc::GeneratorOverload)
             }
         };
         // Reported at the token after the signature. In `function* enum() {}` oxc has given up by then.
@@ -682,13 +571,13 @@ pub(super) fn static_block(f: &mut FileBuilder, modifiers: Span<ModifierId>) {
     errors.extend(
         misplaced
             .iter()
-            .map(|&at| error(0, at, MISPLACED_DECORATOR, "")),
+            .map(|&at| error(at, Oxc::MisplacedDecorator)),
     );
     let modifier_list = modifier_list.get(modifiers.range()).unwrap_or_default();
     let after = modifier_list.last().map_or(0, |it| it.pos + 1);
     verify(modifier_list, Flags::empty(), &mut |(modifier, pos)| {
         let end = pos + modifier_text(modifier).len() as u32;
-        let found = error(1184, (pos, end), "Modifiers cannot appear here.", "");
+        let found = error((pos, end), Oxc::ModifierOnStaticBlock);
         errors.push(noticed_at(found, after));
     });
 }
@@ -702,13 +591,12 @@ pub(super) fn index_signature(f: &mut FileBuilder, modifiers: Span<ModifierId>, 
     errors.extend(
         misplaced
             .iter()
-            .map(|&at| error(0, at, MISPLACED_DECORATOR, "")),
+            .map(|&at| error(at, Oxc::MisplacedDecorator)),
     );
     let modifier_list = modifier_list.get(modifiers.range()).unwrap_or_default();
     let after = modifier_list.last().map_or(0, |it| it.pos + 1);
     verify(modifier_list, allowed, &mut |it| {
-        let rest = "cannot appear on an index signature.";
-        let found = about_modifier(1071, it, rest, Help::Allowed(allowed));
+        let found = about_modifier(it, Oxc::ModifierOnIndexSignature(it.0, Allowed(allowed)));
         errors.push(noticed_at(found, after));
     });
 }
@@ -761,15 +649,12 @@ pub(super) fn class_member(f: &mut FileBuilder, src: &[u8], it: &ClassMember) {
     if it.site.language.is_javascript() {
         let after_modifiers = modifier_list.last().map_or(0, |it| it.pos + 1);
         verify(modifier_list, JAVASCRIPT, &mut |(modifier, pos)| {
-            let name = modifier_text(modifier);
-            let message = format!("The '{name}' modifier can only be used in TypeScript files.");
-            let found = error(8009, (pos, pos + name.len() as u32), &message, "");
+            let found = about_modifier((modifier, pos), Oxc::ModifierInJavaScript(modifier));
             errors.push(noticed_at(found, after_modifiers));
         });
     }
     verify(modifier_list, !Flags::EXPORT, &mut |it| {
-        let rest = "cannot appear on class elements of this kind.";
-        let found = about_modifier(1031, it, rest, Help::None);
+        let found = about_modifier(it, Oxc::ModifierOnClassElement(it.0, None));
         errors.push(noticed_at(found, before_name));
     });
     // `static constructor() {}` is a method.
@@ -777,8 +662,6 @@ pub(super) fn class_member(f: &mut FileBuilder, src: &[u8], it: &ClassMember) {
         MemberKind::Constructor if seen.contains(Flags::STATIC) => MemberKind::Method,
         kind => kind,
     };
-    let only_on_property = "can only appear on a property declaration.";
-    let only_on_property_or_index = "can only appear on a property declaration or index signature.";
     if kind != MemberKind::Constructor {
         // oxc's `parse_class_element_name`
         verify(
@@ -786,13 +669,8 @@ pub(super) fn class_member(f: &mut FileBuilder, src: &[u8], it: &ClassMember) {
             !(Flags::CONST | Flags::IN | Flags::OUT),
             &mut |it| {
                 let found = match it.0 == Flags::CONST {
-                    true => error(
-                        1248,
-                        (it.1, it.1 + 5),
-                        "A class member cannot have the 'const' keyword.",
-                        "Did you mean `readonly`?",
-                    ),
-                    false => about_modifier(1274, it, MISPLACED_VARIANCE, Help::None),
+                    true => error((it.1, it.1 + 5), Oxc::ConstMember),
+                    false => about_modifier(it, Oxc::MisplacedVariance(it.0)),
                 };
                 errors.push(noticed_at(found, before_name));
             },
@@ -800,26 +678,14 @@ pub(super) fn class_member(f: &mut FileBuilder, src: &[u8], it: &ClassMember) {
         if is_private && !it.site.language.is_javascript() {
             verify(modifier_list, !ACCESSIBILITY, &mut |(modifier, pos)| {
                 let end = pos + modifier_text(modifier).len() as u32;
-                let message = "An accessibility modifier cannot be used with a private identifier.";
-                let help = "Private identifiers are enforced at runtime, while accessibility modifiers only affect type checking, so using both is redundant.";
                 errors.push(noticed_at(
-                    error(18010, (pos, end), message, help),
+                    error((pos, end), Oxc::AccessibilityOfPrivateName),
                     after_name,
                 ));
             });
         }
     }
-    let marked_abstract = |code: u32, what: &str, lacks: &str| {
-        let texts: [&[u8]; 5] = [
-            what.as_bytes(),
-            b" '",
-            name,
-            b"' cannot have an ",
-            lacks.as_bytes(),
-        ];
-        let message = [&texts.concat()[..], b" because it is marked abstract."].concat();
-        noticed_at(error_with_text(code, key, &message, ""), now)
-    };
+    let at_key = |message: Oxc| noticed_at(error(key, message), now);
     match kind {
         MemberKind::Getter | MemberKind::Setter => {
             if member.flags.contains(Flags::OPTIONAL) {
@@ -829,13 +695,13 @@ pub(super) fn class_member(f: &mut FileBuilder, src: &[u8], it: &ClassMember) {
                 errors.push(implementation_in_ambient_context(open_brace));
             }
             if is_abstract && has_body {
-                errors.push(marked_abstract(1318, "Accessor", "implementation"));
+                errors.push(at_key(Oxc::AbstractAccessorBody(name.into())));
             }
             let allowed = !(Flags::ASYNC | Flags::AMBIENT | Flags::ACCESSOR);
             verify(modifier_list, allowed, &mut |it| {
                 let found = match it.0 == Flags::ACCESSOR {
-                    true => about_modifier(1275, it, only_on_property, Help::None),
-                    false => about_modifier(0, it, "cannot be used here.", Help::None),
+                    true => about_modifier(it, Oxc::ModifierOutsideProperty(it.0, None)),
+                    false => about_modifier(it, Oxc::ModifierHere(it.0, None)),
                 };
                 errors.push(noticed_at(found, now));
             });
@@ -844,19 +710,16 @@ pub(super) fn class_member(f: &mut FileBuilder, src: &[u8], it: &ClassMember) {
             let allowed = !(Flags::AMBIENT | Flags::READONLY | Flags::ACCESSOR);
             verify(modifier_list, allowed, &mut |it| {
                 let found = match it.0 {
-                    Flags::AMBIENT => {
-                        let rest = "cannot appear on a constructor declaration.";
-                        about_modifier(1031, it, rest, Help::None)
-                    }
+                    Flags::AMBIENT => about_modifier(it, Oxc::ModifierOnConstructor(it.0)),
                     Flags::READONLY => {
-                        about_modifier(1024, it, only_on_property_or_index, Help::None)
+                        about_modifier(it, Oxc::ModifierOutsidePropertyOrIndex(it.0, None))
                     }
-                    _ => about_modifier(1275, it, only_on_property, Help::None),
+                    _ => about_modifier(it, Oxc::ModifierOutsideProperty(it.0, None)),
                 };
                 errors.push(noticed_at(found, before_name));
             });
             if is_abstract {
-                errors.push(noticed_at(error(1242, key, MISPLACED_ABSTRACT, ""), now));
+                errors.push(noticed_at(error(key, Oxc::MisplacedAbstract), now));
             }
             if is_ambient && has_body {
                 errors.push(implementation_in_ambient_context(open_brace));
@@ -867,58 +730,44 @@ pub(super) fn class_member(f: &mut FileBuilder, src: &[u8], it: &ClassMember) {
                 errors.push(type_parameters_of_constructor((start, end), now));
             }
             if let Some(ty) = return_type {
-                let message = "Type annotation cannot appear on a constructor declaration.";
-                errors.push(noticed_at(error(1093, (ty.pos, ty.end), message, ""), now));
+                errors.push(noticed_at(
+                    error((ty.pos, ty.end), Oxc::ConstructorReturnType),
+                    now,
+                ));
             }
         }
         MemberKind::Method => {
             let allowed = !(Flags::AMBIENT | Flags::READONLY | Flags::ACCESSOR);
             verify(modifier_list, allowed, &mut |it| {
-                let rest = match it.0 {
-                    Flags::AMBIENT => "cannot appear on class elements of this kind.",
-                    Flags::READONLY => only_on_property_or_index,
-                    _ => only_on_property,
+                let message = match it.0 {
+                    Flags::AMBIENT => Oxc::ModifierOnClassElement,
+                    Flags::READONLY => Oxc::ModifierOutsidePropertyOrIndex,
+                    _ => Oxc::ModifierOutsideProperty,
                 };
-                let code = match it.0 {
-                    Flags::AMBIENT => 1031,
-                    Flags::READONLY => 1024,
-                    _ => 1275,
-                };
-                let found = about_modifier(code, it, rest, Help::Allowed(METHOD));
+                let found = about_modifier(it, message(it.0, Some(Allowed(METHOD))));
                 errors.push(noticed_at(found, after_name));
             });
             if is_abstract && is_private {
-                errors.push(noticed_at(
-                    error(18019, key, ABSTRACT_PRIVATE, ""),
-                    after_name,
-                ));
+                errors.push(noticed_at(error(key, Oxc::AbstractPrivateName), after_name));
             }
             if is_ambient && has_body {
                 let found = implementation_in_ambient_context(open_brace);
                 errors.push(noticed_at(found, now));
             }
             if is_abstract && has_body {
-                errors.push(marked_abstract(1245, "Method", "implementation"));
+                errors.push(at_key(Oxc::AbstractMethodBody(name.into())));
             }
         }
         MemberKind::Property if seen.contains(Flags::ACCESSOR) => {
             if member.flags.contains(Flags::OPTIONAL) {
-                let message = "An 'accessor' property cannot be declared optional.";
-                errors.push(error(1276, postfix, message, "Remove this `?`"));
+                errors.push(error(postfix, Oxc::OptionalAccessor));
             }
             let others = ACCESSIBILITY | Flags::STATIC | Flags::ABSTRACT | Flags::OVERRIDE;
-            verify(
-                modifier_list,
-                others | Flags::ACCESSOR,
-                &mut |(modifier, pos)| {
-                    let name = modifier_text(modifier);
-                    let message =
-                        format!("'accessor' modifier cannot be used with '{name}' modifier.");
-                    let at = (pos, pos + name.len() as u32);
-                    let help = Help::Allowed(others).text();
-                    errors.push(noticed_at(error(1243, at, &message, &help), now));
-                },
-            );
+            verify(modifier_list, others | Flags::ACCESSOR, &mut |it| {
+                let message =
+                    Oxc::ConflictingModifiers(Flags::ACCESSOR, it.0, Some(Allowed(others)));
+                errors.push(noticed_at(about_modifier(it, message), now));
+            });
             let is_disallowed = is_ambient && !seen.contains(Flags::AMBIENT)
                 || is_abstract
                 || seen.contains(Flags::STATIC);
@@ -929,26 +778,23 @@ pub(super) fn class_member(f: &mut FileBuilder, src: &[u8], it: &ClassMember) {
         }
         MemberKind::Property => {
             verify(modifier_list, !Flags::ASYNC, &mut |it| {
-                let found = about_modifier(0, it, "cannot be used here.", Help::None);
+                let found = about_modifier(it, Oxc::ModifierHere(it.0, None));
                 errors.push(noticed_at(found, after_name));
             });
             if is_abstract && is_private {
                 let at = position_of(Flags::ABSTRACT);
                 errors.push(noticed_at(
-                    error(18019, (at, at + 8), ABSTRACT_PRIVATE, ""),
+                    error((at, at + 8), Oxc::AbstractPrivateName),
                     now,
                 ));
             }
             if let Some(initializer) = initializer {
                 if is_abstract {
-                    errors.push(marked_abstract(1267, "Property", "initializer"));
+                    errors.push(at_key(Oxc::AbstractInitializer(name.into())));
                 }
                 let is_constant = seen.contains(Flags::READONLY) && member.ty.is_none();
                 if is_ambient && !is_constant {
-                    errors.push(noticed_at(
-                        error(1039, initializer, AMBIENT_INITIALIZER, ""),
-                        now,
-                    ));
+                    errors.push(noticed_at(error(initializer, Oxc::AmbientInitializer), now));
                 }
             }
             if member.flags.contains(Flags::DEFINITE) {
@@ -960,8 +806,7 @@ pub(super) fn class_member(f: &mut FileBuilder, src: &[u8], it: &ClassMember) {
         _ => {}
     }
     for &at in &on_overload {
-        let message = "A decorator can only decorate a method implementation, not an overload.";
-        let found = error(1249, at, message, "Move this after all the overloads");
+        let found = error(at, Oxc::DecoratedOverload);
         errors.push(noticed_at(found, now));
     }
     // Reported by oxc's scope-building pass.
@@ -970,16 +815,13 @@ pub(super) fn class_member(f: &mut FileBuilder, src: &[u8], it: &ClassMember) {
         && !is_abstract
         && !is_ambient
     {
-        let message = "Getters and setters must have an implementation.";
-        errors.push(semantic(0, key, message));
+        errors.push(semantic(key, Oxc::AccessorWithoutBody));
     }
 }
 
 /// `at`: from the `<` to the `>` of a constructor's type parameters. `now`: the end of the constructor.
 fn type_parameters_of_constructor(at: (u32, u32), now: u32) -> Diagnostic {
-    let message = "Type parameters cannot appear on a constructor declaration";
-    let help = "Instead, add type parameters to the class itself";
-    noticed_at(error(1092, at, message, help), now)
+    noticed_at(error(at, Oxc::ConstructorTypeParameters), now)
 }
 
 /// `'constructor'<T>() {}`, a method for TypeScript but the constructor for oxc. `name_end`: the end of the string.
@@ -1011,8 +853,10 @@ pub(super) fn object_member(f: &mut FileBuilder, modifiers: Span<ModifierId>, is
         false => Flags::empty(),
     };
     verify(modifier_list, allowed, &mut |it| {
-        let help = Help::Allowed(allowed);
-        errors.push(about_modifier(0, it, "cannot be used here.", help));
+        errors.push(about_modifier(
+            it,
+            Oxc::ModifierHere(it.0, Some(Allowed(allowed))),
+        ));
     });
 }
 
@@ -1023,21 +867,16 @@ fn definite(
     ty: TypeNodeId,
     is_disallowed: bool,
 ) -> Option<Diagnostic> {
-    let (code, message) = if has_initializer {
-        let message =
-            "Declarations with initializers cannot also have definite assignment assertions.";
-        (1263, message)
+    let message = if has_initializer {
+        Oxc::DefiniteWithInitializer
     } else if ty.is_none() {
-        let message =
-            "Declarations with definite assignment assertions must also have type annotations.";
-        (1264, message)
+        Oxc::DefiniteWithoutType
     } else if is_disallowed {
-        let message = "A definite assignment assertion '!' is not permitted in this context.";
-        (1255, message)
+        Oxc::MisplacedDefinite
     } else {
         return None;
     };
-    Some(error(code, at, message, ""))
+    Some(error(at, message))
 }
 
 /// oxc's `check_class`, which its scope-building pass runs when it leaves a class. Reports abstract members of a
@@ -1066,17 +905,11 @@ pub(super) fn class_members(
         .filter(|it| !is_abstract && it.flags.contains(Flags::ABSTRACT))
     {
         // The parser has already reported an abstract constructor.
-        let (code, message) = match it.kind {
-            MemberKind::Property => (
-                1253,
-                "Abstract properties can only appear within an abstract class.",
-            ),
-            _ => (
-                1244,
-                "Abstract methods can only appear within an abstract class.",
-            ),
+        let message = match it.kind {
+            MemberKind::Property => Oxc::AbstractPropertyInConcreteClass,
+            _ => Oxc::AbstractMethodInConcreteClass,
         };
-        report(semantic(code, key_of(it), message));
+        report(semantic(key_of(it), message));
     }
     if site.is_ambient {
         return;
@@ -1110,12 +943,8 @@ pub(super) fn class_members(
             let is_constructor =
                 it.kind == MemberKind::Constructor && !it.flags.contains(Flags::STATIC);
             report(match is_constructor {
-                true => semantic(2390, key_of(it), "Constructor implementation is missing."),
-                false => semantic(
-                    2391,
-                    key_of(it),
-                    "Function implementation is missing or not immediately following the declaration.",
-                ),
+                true => semantic(key_of(it), Oxc::ConstructorWithoutImplementation),
+                false => semantic(key_of(it), Oxc::FunctionWithoutImplementation),
             });
         }
         is_in_overloads = false;
@@ -1140,13 +969,6 @@ fn closing_bracket(src: &[u8], open: usize) -> usize {
     src.len()
 }
 
-const MISPLACED_VARIANCE: &str =
-    "can only appear on a type parameter of a class, interface or type alias.";
-const MISPLACED_ABSTRACT: &str =
-    "'abstract' modifier can only appear on a class, method, or property declaration.";
-const ABSTRACT_PRIVATE: &str = "'abstract' modifier cannot be used with a private identifier.";
-const AMBIENT_INITIALIZER: &str = "Initializers are not allowed in ambient contexts.";
-
 // ───────────────────────────── statements ─────────────────────────────
 
 /// Checks a variable declaration that has a `!`, or that's in an ambient context with an initializer or `using`.
@@ -1160,23 +982,17 @@ pub(super) fn variable(f: &mut FileBuilder, src: &[u8], it: &VarDecl) {
     let initializer = outer_span(f, it.init);
     let errors = &mut f.diagnostics;
     if is_ambient && matches!(it.kind, VarKind::Using | VarKind::AwaitUsing) {
-        let (code, message) = match it.kind {
-            VarKind::Using => (
-                1545,
-                "'using' declarations are not allowed in ambient contexts.",
-            ),
-            _ => (
-                1546,
-                "'await using' declarations are not allowed in ambient contexts.",
-            ),
+        let message = match it.kind {
+            VarKind::Using => Oxc::AmbientUsing,
+            _ => Oxc::AmbientAwaitUsing,
         };
-        return errors.push(error(code, (name.pos, name.end), message, ""));
+        return errors.push(error((name.pos, name.end), message));
     }
     if let Some(initializer) = initializer
         && is_ambient
         && (it.kind != VarKind::Const || it.ty.is_some())
     {
-        let found = error(1039, initializer, AMBIENT_INITIALIZER, "");
+        let found = error(initializer, Oxc::AmbientInitializer);
         errors.push(noticed_at(found, initializer.1));
     }
     if it.flags.contains(Flags::DEFINITE) {
@@ -1245,14 +1061,9 @@ pub(super) fn declaration(f: &mut FileBuilder, src: &[u8], statement: StmtId, si
     let modifier_list = modifier_list.get(first..).unwrap_or_default();
     verify(modifier_list, allowed, &mut |it| {
         let found = match it.0 {
-            Flags::ABSTRACT if names_abstract => {
-                error(1242, (it.1, it.1 + 8), MISPLACED_ABSTRACT, "")
-            }
-            Flags::AMBIENT if is_import => {
-                let message = "A 'declare' modifier cannot be used with an import declaration.";
-                error(1079, (it.1, it.1 + 7), message, "")
-            }
-            _ => about_modifier(0, it, "cannot be used here.", Help::Allowed(allowed)),
+            Flags::ABSTRACT if names_abstract => error((it.1, it.1 + 8), Oxc::MisplacedAbstract),
+            Flags::AMBIENT if is_import => error((it.1, it.1 + 7), Oxc::DeclaredImport),
+            _ => about_modifier(it, Oxc::ModifierHere(it.0, Some(Allowed(allowed)))),
         };
         errors.push(noticed_at(found, now));
     });
@@ -1286,8 +1097,7 @@ fn modifier_in_javascript(
         Flags::EXPORT => return None,
         Flags::CONST => {
             let keyword = skip_trivia(src, end as usize) as u32;
-            let message =
-                "Identifier expected. 'enum' is a reserved word that cannot be used here.";
+            let message = Oxc::ReservedWordAsName(b"enum"[..].into());
             fatal((keyword, keyword + 4), message)
         }
         _ if first == 0 => missing_semicolon(end),
@@ -1341,7 +1151,7 @@ fn decorators_of_declaration(
         .iter()
         .take_while(|it| decorator(it).is_some());
     let leading = leading.count();
-    let not_valid = |at: &(u32, u32)| error(0, *at, MISPLACED_DECORATOR, "");
+    let not_valid = |at: &(u32, u32)| error(*at, Oxc::MisplacedDecorator);
     if leading == 0 {
         // `export default @a`
         if flag(1) == Flags::DEFAULT {
@@ -1355,7 +1165,7 @@ fn decorators_of_declaration(
             modifier_list.get(1..).unwrap_or_default(),
             allowed,
             &mut |it| {
-                let found = about_modifier(0, it, "cannot be used here.", Help::Allowed(allowed));
+                let found = about_modifier(it, Oxc::ModifierHere(it.0, Some(Allowed(allowed))));
                 errors.push(noticed_at(found, site.now));
             },
         );
@@ -1422,8 +1232,7 @@ fn decorators_of_declaration(
         return true;
     }
     if let Some(again) = spans.get(leading) {
-        let message = "Decorators may not appear after 'export' or 'export default' if they also appear before 'export'.";
-        errors.push(error(0, *again, message, ""));
+        errors.push(error(*again, Oxc::DecoratorsAroundExport));
     }
     false
 }
@@ -1451,9 +1260,7 @@ pub(super) fn declaration_as_body(f: &mut FileBuilder, statement: StmtId) {
         _ => false,
     };
     if is_reported_here {
-        let message = "Declaration cannot appear in a single-statement context";
-        let help = "Wrap this declaration in a block statement";
-        let found = error(0, (it.start, it.loc.end), message, help);
+        let found = error((it.start, it.loc.end), Oxc::DeclarationAsBody);
         f.diagnostics.push(noticed_at(found, it.loc.end));
     }
 }
@@ -1462,18 +1269,18 @@ pub(super) fn declaration_as_body(f: &mut FileBuilder, statement: StmtId) {
 #[cold]
 #[inline(never)]
 pub(super) fn type_only_import_alias(errors: &mut Errors, statement: (u32, u32)) {
-    let message = "An import alias cannot use 'import type'";
-    errors.push(noticed_at(error(1392, statement, message, ""), statement.1));
+    errors.push(noticed_at(
+        error(statement, Oxc::TypeOnlyAlias),
+        statement.1,
+    ));
 }
 
 /// `import type a, { b } from "c"`: `name` is the `a`.
 #[cold]
 #[inline(never)]
 pub(super) fn type_only_import_of_both(errors: &mut Errors, src: &[u8], name: u32) {
-    let message =
-        "A type-only import can specify a default import or named bindings, but not both.";
     let end = token_end(src, name as usize, LanguageVariant::Standard) as u32;
-    errors.push(error(1363, (name, end), message, ""));
+    errors.push(error((name, end), Oxc::TypeOnlyDefaultAndNamed));
 }
 
 /// Which kind of specifier has the duplicate `type`.
@@ -1487,22 +1294,11 @@ pub(super) enum Specifier {
 #[cold]
 #[inline(never)]
 pub(super) fn duplicate_type_modifier(errors: &mut Errors, at: u32, of: Specifier) {
-    let (code, message) = match of {
-        Specifier::Import => (
-            2206,
-            "The 'type' modifier cannot be used on a named import when 'import type' is used on its import statement.",
-        ),
-        Specifier::Export => (
-            2207,
-            "The 'type' modifier cannot be used on a named export when 'export type' is used on its export statement.",
-        ),
+    let message = match of {
+        Specifier::Import => Oxc::TypeInTypeImport,
+        Specifier::Export => Oxc::TypeInTypeExport,
     };
-    errors.push(error(
-        code,
-        (at, at + 4),
-        message,
-        "Remove this 'type' modifier",
-    ));
+    errors.push(error((at, at + 4), message));
 }
 
 /// Checks the statements `list` of an ambient context, which can only contain declarations. oxc reports the first
@@ -1560,8 +1356,7 @@ pub(super) fn statements_in_ambient_context(f: &mut FileBuilder, src: &[u8], lis
                     || error.start == next && error.code == 1005)
         };
         if !errors.iter().any(is_cut_off) {
-            let message = "Statements are not allowed in ambient contexts.";
-            let found = error(1036, (it.start, it.loc.end), message, "");
+            let found = error((it.start, it.loc.end), Oxc::AmbientStatement);
             errors.push(noticed_at(found, it.loc.end));
         }
         return;
@@ -1598,52 +1393,35 @@ pub(super) fn namespace_body(
     {
         let modifier_list = stmt_modifiers_in(modifiers_of_stmts, StmtId(id));
         let modifier_list = modifiers.get(modifier_list.range()).unwrap_or_default();
-        let (code, message) = match it.kind {
-            StmtKind::ExportDefault(_) => DEFAULT_EXPORT_IN_NAMESPACE,
+        let message = match it.kind {
+            StmtKind::ExportDefault(_) => Oxc::DefaultExportInNamespace,
             StmtKind::Fn(_) | StmtKind::Class(_) | StmtKind::Interface(_)
                 if keywords(modifier_list).contains(Flags::DEFAULT) =>
             {
-                DEFAULT_EXPORT_IN_NAMESPACE
+                Oxc::DefaultExportInNamespace
             }
-            StmtKind::ExportAssign(_) => {
-                (1063, "An export assignment cannot be used in a namespace.")
-            }
+            StmtKind::ExportAssign(_) => Oxc::ExportAssignmentInNamespace,
             StmtKind::ExportNamed(export)
                 if (exports.get(export.idx())).is_some_and(|it| it.has_module_specifier) =>
             {
-                EXPORT_IN_NAMESPACE
+                Oxc::ExportInNamespace
             }
-            StmtKind::ExportStar { .. } => EXPORT_IN_NAMESPACE,
-            StmtKind::ExportAsNamespace(_) => {
-                (1316, "Global module exports may only appear at top level.")
-            }
-            StmtKind::Import(_) => IMPORT_IN_NAMESPACE,
+            StmtKind::ExportStar { .. } => Oxc::ExportInNamespace,
+            StmtKind::ExportAsNamespace(_) => Oxc::NestedGlobalExport,
+            StmtKind::Import(_) => Oxc::ImportInNamespace,
             StmtKind::ImportEquals(import)
                 if import_equals
                     .get(import.idx())
                     .is_some_and(|it| !matches!(it.target, ImportEqualsTarget::Entity(_))) =>
             {
-                IMPORT_IN_NAMESPACE
+                Oxc::ImportInNamespace
             }
             _ => continue,
         };
-        let found = error(code, (it.start, it.loc.end), message, "");
+        let found = error((it.start, it.loc.end), message);
         errors.push(noticed_at(found, it.loc.end));
     }
 }
-
-const DEFAULT_EXPORT_IN_NAMESPACE: (u32, &str) = (
-    1319,
-    "A default export can only be used in an ECMAScript-style module.",
-);
-const EXPORT_IN_NAMESPACE: (u32, &str) = (
-    1194,
-    "Export declarations are not permitted in a namespace.",
-);
-const IMPORT_IN_NAMESPACE: (u32, &str) = (
-    1147,
-    "Import declarations in a namespace cannot reference a module.",
-);
 
 /// Checks an enum member's name, at `name`, that starts with a `[`, a number or a bigint. oxc's parser gives up at all
 /// of them except `["a"]`.
@@ -1651,9 +1429,9 @@ const IMPORT_IN_NAMESPACE: (u32, &str) = (
 #[inline(never)]
 pub(super) fn enum_member_name(errors: &mut Errors, src: &[u8], name: (u32, u32)) {
     let key = key_span(src, name);
-    let (code, message) = match src.get(key.0 as usize) {
-        Some(b'#') => (0, "Unexpected token"),
-        Some(b'0'..=b'9' | b'.') => (2452, "An enum member cannot have a numeric name."),
+    let message = match src.get(key.0 as usize) {
+        Some(b'#') => Oxc::UnexpectedToken,
+        Some(b'0'..=b'9' | b'.') => Oxc::NumericEnumMember,
         Some(b'"' | b'\'')
             if token_end(src, key.0 as usize, LanguageVariant::Standard) as u32 == key.1 =>
         {
@@ -1665,12 +1443,9 @@ pub(super) fn enum_member_name(errors: &mut Errors, src: &[u8], name: (u32, u32)
         {
             return;
         }
-        _ => (1164, "Computed property names are not allowed in enums."),
+        _ => Oxc::ComputedEnumMember,
     };
-    errors.push(Diagnostic {
-        code,
-        ..fatal(key, message)
-    });
+    errors.push(fatal(key, message));
 }
 
 /// oxc's `check_ts_enum_declaration`: a member without an initializer after one whose initializer may not be a number.
@@ -1682,8 +1457,10 @@ pub(super) fn enum_members(f: &mut FileBuilder, members: &[EnumMember]) {
     for it in members {
         let Some(initializer) = exprs.get(it.init.idx()) else {
             if needs_initializer {
-                let message = "Enum member must have initializer.";
-                errors.push(semantic(0, (it.pos, it.loc.end), message));
+                errors.push(semantic(
+                    (it.pos, it.loc.end),
+                    Oxc::EnumMemberWithoutInitializer,
+                ));
             }
             continue;
         };
@@ -1708,8 +1485,7 @@ pub(super) fn enum_members(f: &mut FileBuilder, members: &[EnumMember]) {
 #[cold]
 #[inline(never)]
 pub(super) fn mixed_coalesce(errors: &mut Errors, at: (u32, u32)) {
-    let message = "Logical expressions and coalesce expressions cannot be mixed";
-    let found = error(0, at, message, "Wrap either expression by parentheses");
+    let found = error(at, Oxc::MixedCoalesce);
     errors.push(noticed_at(found, at.1));
 }
 
@@ -1717,22 +1493,15 @@ pub(super) fn mixed_coalesce(errors: &mut Errors, at: (u32, u32)) {
 #[cold]
 #[inline(never)]
 pub(super) fn arrow_after_line_break(errors: &mut Errors, at: u32) {
-    let message = "Line terminator not permitted before arrow";
-    let help = "Remove the line break before here";
-    errors.push(error(0, (at, at + 2), message, help));
+    errors.push(error((at, at + 2), Oxc::LineBreakBeforeArrow));
 }
 
 /// `throw` at `keyword`, and the next token on another line.
 #[cold]
 #[inline(never)]
 pub(super) fn line_break_after_throw(errors: &mut Errors, keyword: u32, next: (u32, u32)) {
-    let found = error(0, (keyword, keyword + 5), "Illegal newline after throw", "");
-    let found = with_labels(
-        found,
-        "throw starts here",
-        next,
-        "A newline is not expected here",
-    );
+    let found = error((keyword, keyword + 5), Oxc::LineBreakAfterThrow);
+    let found = with_label(found, next);
     // Reported before any error about the token itself.
     errors.push(noticed_at(found, keyword + 5));
 }
@@ -1753,8 +1522,7 @@ pub(super) fn returns_in_static_block(f: &mut FileBuilder, body: FnBody) {
         };
         match it.kind {
             StmtKind::Return(_) => {
-                let message = "A 'return' statement cannot be used inside a class static block.";
-                errors.push(error(18041, (it.start, it.start + 6), message, ""));
+                errors.push(error((it.start, it.start + 6), Oxc::ReturnInStaticBlock));
             }
             StmtKind::Block(inner) => left.extend_from_slice(list(inner)),
             StmtKind::If { yes, no, .. } => left.extend([yes.0, no.0]),
@@ -1786,35 +1554,21 @@ pub(super) fn returns_in_static_block(f: &mut FileBuilder, body: FnBody) {
 #[cold]
 #[inline(never)]
 pub(super) fn hyphen_in_jsx_member_name(errors: &mut Errors, at: (u32, u32)) {
-    let message = "Identifiers in JSX cannot contain hyphens";
-    errors.push(Diagnostic {
-        kind: DiagnosticKind::OxcFatal,
-        ..error(0, at, message, "Remove the hyphen from the identifier")
-    });
+    errors.push(fatal(at, Oxc::HyphenInJsxMember));
 }
 
 /// `<a b={} />`: the braces.
 #[cold]
 #[inline(never)]
 pub(super) fn empty_jsx_attribute_value(errors: &mut Errors, braces: (u32, u32)) {
-    let message = "JSX attributes must only be assigned a non-empty 'expression'.";
-    errors.push(error(17000, braces, message, ""));
+    errors.push(error(braces, Oxc::EmptyJsxAttribute));
 }
 
 /// `export using a`, from `start` after the `export` to the token `name` after `using`.
 fn exported_using(errors: &mut Errors, src: &[u8], start: u32, name: (u32, u32)) {
     let text = src.get(name.0 as usize..name.1 as usize);
-    let help: [&[u8]; 3] = [
-        b"Remove the `export` here and add `export { ",
-        text.unwrap_or_default(),
-        b" }` as a separate statement to export the declaration",
-    ];
-    let texts: [&[u8]; 2] = [
-        b"Using declarations cannot be exported directly.",
-        &help.concat(),
-    ];
-    let at = label(start, name.1);
-    errors.push(Diagnostic::new(DiagnosticKind::OxcFatal, at, 0, &texts));
+    let message = Oxc::ExportedUsing(text.unwrap_or_default().into());
+    errors.push(fatal((start, name.1), message));
 }
 
 /// A `)` that ends at `end` where an expression is required, after the token that ends at `after_open`. If that token
@@ -1828,7 +1582,7 @@ fn empty_parentheses(errors: &mut Errors, src: &[u8], (after_open, end): (u32, u
     let before = src.get(..skip_trivia_back(src, open)).unwrap_or_default();
     let heads: [&[u8]; 5] = [b"if", b"while", b"switch", b"with", b"catch"];
     if !heads.iter().any(|it| before.ends_with(it)) {
-        errors.push(fatal((open as u32, end), "Empty parenthesized expression"));
+        errors.push(fatal((open as u32, end), Oxc::EmptyParentheses));
     }
 }
 
@@ -1845,8 +1599,7 @@ fn starts_statement(src: &[u8], at: u32) -> bool {
 #[cold]
 #[inline(never)]
 pub(super) fn new_import(errors: &mut Errors, at: (u32, u32)) {
-    let message = "Cannot use new with dynamic import";
-    let found = error(0, at, message, "Wrap this with parenthesis");
+    let found = error(at, Oxc::NewImport);
     errors.push(noticed_at(found, at.1));
 }
 
@@ -1871,22 +1624,19 @@ pub(super) fn import_call(
             ..
         })
     ) {
-        let message = "import() requires a specifier.";
-        return errors.push(noticed_at(fatal((start, close + 1), message), close));
+        return errors.push(noticed_at(
+            fatal((start, close + 1), Oxc::ImportWithoutSpecifier),
+            close,
+        ));
     }
     let is_spread = |it: &&Expr| matches!(it.kind, ExprKind::Spread(_));
     if let Some(spread) = [first, second].into_iter().flatten().find(is_spread) {
-        let message = "Argument of dynamic import cannot be a spread element.";
-        return errors.push(Diagnostic {
-            code: 1325,
-            ..fatal((spread.pos, spread.pos + 3), message)
-        });
+        return errors.push(fatal((spread.pos, spread.pos + 3), Oxc::SpreadInImport));
     }
     if let (Some(&second), true) = (args.get(1), args.len() > 2) {
-        let message = "Dynamic imports can only accept a module specifier and an optional set of attributes as arguments";
         let end = outer_span(f, ExprId(second)).map_or(close, |it| it.1);
         let comma = skip_trivia(src, end as usize) as u32;
-        let found = noticed_at(fatal((start, comma + 1), message), comma);
+        let found = noticed_at(fatal((start, comma + 1), Oxc::ImportArguments), comma);
         f.diagnostics.push(found);
     }
 }
@@ -1895,17 +1645,14 @@ pub(super) fn import_call(
 #[cold]
 #[inline(never)]
 pub(super) fn optional_declaration(errors: &mut Errors, at: (u32, u32)) {
-    let message = "Optional declaration is not allowed here";
-    errors.push(error(0, at, message, "Remove the `?`"));
+    errors.push(error(at, Oxc::OptionalDeclaration));
 }
 
 /// `a?!: T` in a class, with the `?` at `question`.
 #[cold]
 #[inline(never)]
 pub(super) fn optional_and_definite(errors: &mut Errors, question: u32) {
-    let message = "A property cannot be both optional and definite.";
-    let help = "Remove either the `?` or the `!`";
-    errors.push(error(0, (question, question + 2), message, help));
+    errors.push(error((question, question + 2), Oxc::OptionalAndDefinite));
 }
 
 /// A pattern without an initializer, where nothing else gives it a value: `let [a];`. `next`: the token after the
@@ -1916,9 +1663,7 @@ pub(super) fn pattern_without_initializer(f: &mut FileBuilder, pattern: PatId, n
     let Some(it) = f.pats.get(pattern.idx()) else {
         return;
     };
-    let message = "Missing initializer in destructuring declaration";
-    let help = "Add an initializer (e.g. ` = undefined`) here";
-    let found = error(0, (it.pos, it.end), message, help);
+    let found = error((it.pos, it.end), Oxc::UninitializedPattern);
     f.diagnostics.push(noticed_at(found, next));
 }
 
@@ -1926,34 +1671,28 @@ pub(super) fn pattern_without_initializer(f: &mut FileBuilder, pattern: PatId, n
 #[cold]
 #[inline(never)]
 pub(super) fn let_before_of(errors: &mut Errors, at: (u32, u32)) {
-    let message = "The left-hand side of a `for...of` statement may not start with `let`";
-    errors.push(noticed_at(error(0, at, message, ""), at.1));
+    errors.push(noticed_at(error(at, Oxc::LetBeforeOf), at.1));
 }
 
 /// A piece of an untagged template with an invalid escape. `at`: the text between its delimiters.
 #[cold]
 #[inline(never)]
 pub(super) fn bad_escape_in_template(errors: &mut Errors, at: (u32, u32)) {
-    let message = "Bad escape sequence in untagged template literal";
-    errors.push(error(0, at, message, ""));
+    errors.push(error(at, Oxc::BadEscapeInTemplate));
 }
 
 /// `for (async of a)`: the `async` is at `at`.
 #[cold]
 #[inline(never)]
 pub(super) fn async_before_of(errors: &mut Errors, at: u32) {
-    let message = "The left-hand side of a `for...of` statement may not be `async`";
-    let help = "Did you mean to use a for await...of statement?";
-    errors.push(error(0, (at, at + 5), message, help));
+    errors.push(error((at, at + 5), Oxc::AsyncBeforeOf));
 }
 
 /// `for await (a in b)`, `for await (;;)`: `head` is the statement up to its `)`.
 #[cold]
 #[inline(never)]
 pub(super) fn await_without_of(errors: &mut Errors, head: (u32, u32)) {
-    let message = "await can only be used in conjunction with `for...of` statements";
-    let help = "Did you mean to use a for...of statement?";
-    errors.push(noticed_at(error(0, head, message, help), head.1));
+    errors.push(noticed_at(error(head, Oxc::AwaitWithoutOf), head.1));
 }
 
 // ───────────────────────────── types ─────────────────────────────
@@ -1968,14 +1707,15 @@ pub(super) fn type_member(f: &mut FileBuilder, member: &Member) {
         .unwrap_or_default();
     let after = modifier_list.last().map_or(0, |it| it.pos + 1);
     verify(modifier_list, Flags::READONLY, &mut |it| {
-        let rest = "cannot appear on a type member.";
-        let found = about_modifier(1070, it, rest, Help::Allowed(Flags::READONLY));
+        let found = about_modifier(
+            it,
+            Oxc::ModifierOnTypeMember(it.0, Allowed(Flags::READONLY)),
+        );
         errors.push(noticed_at(found, after));
     });
     if member.kind == MemberKind::Method {
         verify(modifier_list, !Flags::READONLY, &mut |it| {
-            let rest = "can only appear on a property declaration or index signature.";
-            let found = about_modifier(1024, it, rest, Help::None);
+            let found = about_modifier(it, Oxc::ModifierOutsidePropertyOrIndex(it.0, None));
             errors.push(noticed_at(found, member.name_pos + 1));
         });
     }
@@ -1985,8 +1725,7 @@ pub(super) fn type_member(f: &mut FileBuilder, member: &Member) {
 #[cold]
 #[inline(never)]
 pub(super) fn index_signature_without_type(errors: &mut Errors, brackets: (u32, u32)) {
-    let message = "An index signature must have a type annotation.";
-    errors.push(error(1021, brackets, message, ""));
+    errors.push(error(brackets, Oxc::IndexSignatureWithoutType));
 }
 
 /// Checks the only parameter of an index signature whose `[` is at `bracket`.
@@ -2005,19 +1744,22 @@ pub(super) fn index_signature_parameter(
         return;
     };
     if param.flags.contains(Flags::REST) {
-        return errors.push(fatal((param.pos, param.pos + 3), "Unexpected token"));
+        return errors.push(fatal((param.pos, param.pos + 3), Oxc::UnexpectedToken));
     }
     if param.pos != name.pos {
-        return errors.push(fatal((name.pos, name.end), "Unexpected token"));
+        return errors.push(fatal((name.pos, name.end), Oxc::UnexpectedToken));
     }
     let Some(ty) = f.types.get(param.ty.idx()) else {
         return;
     };
     if param.default.is_some() {
         let equals = skip_trivia(src, ty.end as usize) as u32;
-        let found = fatal((equals, equals + 1), "Expected `,` or `]` but found `=`");
+        let found = fatal(
+            (equals, equals + 1),
+            Oxc::ExpectedInList(']', b"="[..].into()),
+        );
         let open = (bracket, bracket + 1);
-        let found = with_labels(found, "`,` or `]` expected", open, "Opened here");
+        let found = with_label(found, open);
         return errors.push(noticed_at(found, equals));
     }
     // oxc accepts any type in parentheses.
@@ -2028,17 +1770,11 @@ pub(super) fn index_signature_parameter(
         TypeNodeKind::Keyword(
             Keyword::String | Keyword::Number | Keyword::Symbol | Keyword::Any | Keyword::Intrinsic,
         ) => return,
-        TypeNodeKind::Keyword(_) => {
-            let message = "An index signature parameter type must be 'string', 'number', 'symbol', or a template literal type.";
-            error(1268, (param.pos, param.loc.end), message, "")
-        }
+        TypeNodeKind::Keyword(_) => error((param.pos, param.loc.end), Oxc::IndexParameterType),
         TypeNodeKind::StringLit(_)
         | TypeNodeKind::NumberLit(_)
         | TypeNodeKind::BigIntLit { .. }
-        | TypeNodeKind::BoolLit(_) => {
-            let message = "An index signature parameter type cannot be a literal type or generic type. Consider using a mapped object type instead.";
-            error(1337, (ty.pos, ty.end), message, "")
-        }
+        | TypeNodeKind::BoolLit(_) => error((ty.pos, ty.end), Oxc::LiteralIndexParameter),
         _ => return,
     });
 }
@@ -2047,18 +1783,16 @@ pub(super) fn index_signature_parameter(
 #[cold]
 #[inline(never)]
 pub(super) fn argument_of_import_type(errors: &mut Errors, at: (u32, u32)) {
-    errors.push(error(1141, at, "String literal expected.", ""));
+    errors.push(error(at, Oxc::StringLiteralExpected));
 }
 
 /// An element of an interface's `extends` clause that isn't a name.
 #[cold]
 #[inline(never)]
 pub(super) fn interface_extends_expression(errors: &mut Errors, at: (u32, u32)) {
-    let message =
-        "An interface can only extend an identifier/qualified-name with optional type arguments.";
     // Reported after errors inside the element and before errors about the token after it.
     let now = at.1.saturating_sub(1).max(at.0);
-    errors.push(noticed_at(error(2499, at, message, ""), now));
+    errors.push(noticed_at(error(at, Oxc::InterfaceExtendsExpression), now));
 }
 
 /// The kind of declaration that names a type.
@@ -2073,40 +1807,36 @@ pub(super) enum TypeName {
 
 /// A declared type name at `at` that's the name of a built-in type: `interface string {}`.
 fn reserved_type_name(errors: &mut Errors, src: &[u8], at: (u32, u32), what: TypeName) {
-    let (code, what) = match what {
-        TypeName::Class => (2414, "Class"),
-        TypeName::Interface => (2427, "Interface"),
-        TypeName::Enum => (2431, "Enum"),
-        TypeName::TypeAlias => (2457, "Type alias"),
-        TypeName::TypeParameter => (2368, "Type parameter"),
+    let message = match what {
+        TypeName::Class => Oxc::ReservedClassName,
+        TypeName::Interface => Oxc::ReservedInterfaceName,
+        TypeName::Enum => Oxc::ReservedEnumName,
+        TypeName::TypeAlias => Oxc::ReservedTypeAliasName,
+        TypeName::TypeParameter => Oxc::ReservedTypeParameterName,
     };
     let name = src.get(at.0 as usize..at.1 as usize).unwrap_or_default();
-    let message = [what.as_bytes(), b" name cannot be '", name, b"'"].concat();
-    errors.push(error_with_text(code, at, &message, ""));
+    errors.push(error(at, message(name.into())));
 }
 
 /// `readonly` at `at`, before a type that is neither `T[]` nor `[T]`.
 #[cold]
 #[inline(never)]
 pub(super) fn readonly_type(errors: &mut Errors, at: u32) {
-    let message = "'readonly' type modifier is only permitted on array and tuple literal types.";
-    errors.push(error(1354, (at, at + 8), message, ""));
+    errors.push(error((at, at + 8), Oxc::MisplacedReadonlyType));
 }
 
 /// `infer U` that isn't inside any conditional type's `extends` clause.
 #[cold]
 #[inline(never)]
 pub(super) fn infer_type(errors: &mut Errors, at: (u32, u32)) {
-    let message =
-        "'infer' declarations are only permitted in the 'extends' clause of a conditional type.";
-    errors.push(semantic(1338, at, message));
+    errors.push(semantic(at, Oxc::MisplacedInfer));
 }
 
 /// `<>` where type parameters are declared.
 #[cold]
 #[inline(never)]
 pub(super) fn empty_type_parameters(errors: &mut Errors, at: (u32, u32)) {
-    errors.push(error(1098, at, "Type parameter list cannot be empty.", ""));
+    errors.push(error(at, Oxc::EmptyTypeParameters));
 }
 
 /// Checks the elements of a tuple type that has an optional element.
@@ -2118,14 +1848,8 @@ pub(super) fn tuple_elements(errors: &mut Errors, elements: &[TupleElem]) {
         if it.is_optional() {
             optional = Some((it.start, it.end));
         } else if let Some(optional) = optional.filter(|_| !it.has_dots()) {
-            let message = "A required element cannot follow an optional element.";
-            let found = error(1257, (it.start, it.end), message, "");
-            let found = with_labels(
-                found,
-                "Required element here",
-                optional,
-                "Optional element seen here",
-            );
+            let found = error((it.start, it.end), Oxc::RequiredAfterOptionalElement);
+            let found = with_label(found, optional);
             errors.push(noticed_at(found, it.end));
         }
     }
@@ -2135,20 +1859,14 @@ pub(super) fn tuple_elements(errors: &mut Errors, elements: &[TupleElem]) {
 #[cold]
 #[inline(never)]
 pub(super) fn trailing_comma(errors: &mut Errors, comma: (u32, u32)) {
-    errors.push(error(1009, comma, "Trailing comma not allowed.", ""));
+    errors.push(error(comma, Oxc::TrailingComma));
 }
 
 /// A second class in the `extends` clause of a class.
 #[cold]
 #[inline(never)]
 pub(super) fn second_base_class(errors: &mut Errors, at: (u32, u32)) {
-    let help = "Remove the extra base class or use interfaces for multiple inheritance";
-    errors.push(error(
-        1174,
-        at,
-        "Classes can only extend a single class.",
-        help,
-    ));
+    errors.push(error(at, Oxc::SecondBaseClass));
 }
 
 /// A misplaced heritage clause: a second `extends` (1172), `extends` after `implements` (1173), or a second
@@ -2163,29 +1881,9 @@ pub(super) fn misplaced_clause(
     keyword: (u32, u32),
 ) {
     let found = match code {
-        1172 => error(1172, keyword, "'extends' clause already seen", ""),
-        1173 => with_labels(
-            error(
-                1173,
-                implements,
-                "'extends' clause must precede 'implements' clause",
-                "Move the 'extends' clause before the 'implements' clause",
-            ),
-            "'implements' clause found here",
-            keyword,
-            "'extends' clause found here",
-        ),
-        _ => with_labels(
-            error(
-                1175,
-                implements,
-                "'implements' clause already seen",
-                "Merge the two 'implements' clauses into one by a ','",
-            ),
-            "",
-            keyword,
-            "",
-        ),
+        1172 => error(keyword, Oxc::SecondExtends),
+        1173 => with_label(error(implements, Oxc::ExtendsAfterImplements), keyword),
+        _ => with_label(error(implements, Oxc::SecondImplements), keyword),
     };
     errors.push(found);
 }
@@ -2194,8 +1892,7 @@ pub(super) fn misplaced_clause(
 #[cold]
 #[inline(never)]
 pub(super) fn interface_implements(errors: &mut Errors, keyword: (u32, u32), now: u32) {
-    let message = "Interface declaration cannot have 'implements' clause.";
-    errors.push(noticed_at(error(1176, keyword, message, ""), now));
+    errors.push(noticed_at(error(keyword, Oxc::InterfaceImplements), now));
 }
 
 // ───────────────────────────── entry points for the parser ─────────────────────────────

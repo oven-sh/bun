@@ -49,14 +49,14 @@ pub use config::{
 };
 pub use fixer::{
     Ending, FixReport, Fixed, MAX_AUTOFIX_PASSES, apply_fixes, breaks_syntax, is_parse_error,
-    is_redeclaration, verify_and_fix,
+    verify_and_fix,
 };
 pub use globals::{CommentGlobal, GlobalVariable};
 pub use json_v8::{Error as JsonParseError, parse as json_parse};
 pub use levn::parse_object as parse_levn_object;
 pub use levn::parse_rules as parse_levn_rules;
 pub use message::{
-    Data, Details, Extras, LintMessage, NotNumbers, RuleId, Suggestion, Suppression,
+    Data, Details, Extras, LintMessage, NotNumbers, ParseFailure, RuleId, Suggestion, Suppression,
     SuppressionKind, Utf16Offsets, write_json, write_json_indented,
 };
 pub(crate) use message::{write_js_string, write_json_with};
@@ -76,8 +76,8 @@ pub use schema::{
     EntryPart, InvalidOptions, OptionMistake, Step, mistake_in_options, schema_and_defaults,
 };
 pub use syntax::{
-    Rejection, TypesInJavaScript, is_flow_file, may_be_misread, oxfmt_rejection, parse_error,
-    parse_errors, prettier_rejection, redeclarations, rejected_by_prettier_with,
+    ParseError, Rejection, TypesInJavaScript, is_flow_file, may_be_misread, oxfmt_rejection,
+    parse_error, prettier_rejection, redeclarations, rejected_by_prettier_with,
 };
 
 use crate::ast::File;
@@ -1365,6 +1365,7 @@ fn to_message(
                 suppressions: Vec::new(),
                 comments_apply_at: (details.as_deref().and_then(|it| it.comments_apply_at))
                     .map(|it| (position(it.start), position(it.end))),
+                parse_failure: None,
             }),
         },
         not_numbers: NotNumbers::default(),

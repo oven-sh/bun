@@ -16,9 +16,9 @@ use crate::span::Span;
 use crate::tokens::skip_trivia;
 use crate::utils::oxlint::{is_strict_mode, source_type};
 use bun_sema::hir::{self, rare};
+use bun_sema::oxc_errors::{Oxc, Similar};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
-use std::borrow::Cow;
 
 /// oxc's `SymbolFlags`
 mod flag {
@@ -147,7 +147,7 @@ fn is_instantiated<'a>(module: Module<'a>) -> bool {
 impl<'a> Binder<'a> {
     /// `noticed` is how far oxc has read when it reports the error, if that isn't `second`.
     fn report(&mut self, name: Name<'a>, first: Span, second: Span, noticed: Option<u32>) {
-        let error = SyntaxError::redeclared("Identifier", name.bytes(), first, second);
+        let error = SyntaxError::redeclared(name.bytes(), first, second);
         self.errors.push(match noticed {
             Some(at) => error.noticed_at(at),
             None => error,
@@ -631,7 +631,7 @@ fn repeated_members<'a>(class: Class<'a>, errors: &mut Vec<(u32, SyntaxError)>) 
         };
         let is_pair = is_accessor(before) && is_accessor(member) && before.kind() != member.kind();
         if !is_pair && is_static(before) == is_static(member) {
-            let error = SyntaxError::redeclared("Identifier", file.slice(first), first, second);
+            let error = SyntaxError::redeclared(file.slice(first), first, second);
             errors.push((class.span().start, error.noticed_at(u32::MAX)));
         }
     }
@@ -728,14 +728,11 @@ fn undeclared_exports<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
             if list.has_from() || local.is_string() || top.get_name(local.name()).is_some() {
                 continue;
             }
-            let name = bstr::BStr::new(local.bytes());
-            let message = format!("Export '{name}' is not defined").into_bytes();
             let names = names_in_order.get_or_insert_with(|| top_level_names_in_oxc_order(file));
             let names = names.iter().map(|it| it.bytes());
-            let help = closest(local.bytes(), names).map_or(Cow::Borrowed(""), |it| {
-                Cow::Owned(format!("Did you mean '{}'?", bstr::BStr::new(it)))
-            });
-            let error = SyntaxError::oxc_error(local.span(), message).help(help);
+            let similar = closest(local.bytes(), names).map(|it| Similar(it.into()));
+            let message = Oxc::UndefinedExport(local.bytes().into(), similar);
+            let error = SyntaxError::oxc_error(local.span(), message);
             errors.push(error.noticed_at(u32::MAX));
         }
     }
@@ -825,20 +822,17 @@ pub(super) fn duplicate_exports<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
         let Some(&after) = last.get(name) else {
             continue;
         };
-        let message = format!("Duplicated export '{}'", bstr::BStr::new(name)).into_bytes();
-        let error = SyntaxError::oxc_error(before, message)
-            .label_text(Cow::Borrowed("Export has already been declared here"))
-            .and(after, Cow::Borrowed("It cannot be redeclared here"));
+        let message = Oxc::DuplicateExport(name.into());
+        let error = SyntaxError::oxc_error(before, message).and(after);
         errors.push(error.stage(Stage::Parser).noticed_at(u32::MAX));
     }
     own_defaults.append(&mut other_defaults);
     if let [first, others @ ..] = &own_defaults[..]
         && !others.is_empty()
     {
-        let message = b"A module cannot have multiple default exports.".to_vec();
-        let mut error = SyntaxError::oxc_error(*first, message).code(2528);
+        let mut error = SyntaxError::oxc_error(*first, Oxc::SecondDefaultExport);
         for &other in others {
-            error = error.and(other, Cow::Borrowed(""));
+            error = error.and(other);
         }
         errors.push(error.stage(Stage::Parser).noticed_at(u32::MAX));
     }

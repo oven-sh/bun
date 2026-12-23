@@ -126,11 +126,14 @@ impl Reason {
                 else {
                     return b"Unexpected token".to_vec();
                 };
+                if let Some(oxc) = &first.oxc {
+                    return oxc.error.message();
+                }
                 let mut message = Vec::new();
                 bun_sema::messages::format(&mut message, text, &first.args);
                 message
             }
-            Reason::Rejected(why) => why.message.clone(),
+            Reason::Rejected(why) => why.message(),
             Reason::Html(error) => error.message(),
             Reason::Toml(error) => error.to_string().into_bytes(),
             Reason::Bug => {

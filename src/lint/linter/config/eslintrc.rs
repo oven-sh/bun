@@ -1838,7 +1838,7 @@ pub struct Eslint8 {
 }
 
 /// What espree throws about `parserOptions`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum InvalidParserOptions {
     TypeOfEcmaVersion(Json),
     EcmaVersion,

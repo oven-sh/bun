@@ -1617,6 +1617,13 @@ describe.concurrent("bun fmt", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  test("prints oxc's message for an error after a statement that oxc parses twice", async () => {
+    const files = { ".oxfmtrc.json": "{}", "a.ts": "await (x);\nclass any {}\n010;\nexport {};\n" };
+    const result = await format(files, ["a.ts"]);
+    expect(result.stderr).toStartWith(problem("a.ts", "Class name cannot be 'any'", [2, 7, "class any {}"]));
+    expect(result.exitCode).toBe(2);
+  });
+
   test("formats `<!--` and `-->` comments in a script", async () => {
     // This is oxfmt 0.72's output unless noted otherwise. Prettier 3.9.9 can't parse these files.
     const rows = [
@@ -9331,6 +9338,7 @@ try {
       ["babel", "const a = {b:1,  c:'two'}\n", 'const a = { b: 1, c: "two" };\n'],
       ["babel", "a = <div  a='1'>x</div>\n", 'a = <div a="1">x</div>;\n'],
       ["babel", "// @flow\ntype A = {|a:1|}\n", "// @flow\ntype A = {| a: 1 |};\n"],
+      ["babel", `export {a as "default'", b as "default'"}\n`, `export { a as "default'", b as "default'" };\n`],
       ["babel-flow", "type A = {|a:1|}\n", "type A = {| a: 1 |};\n"],
       ["flow", "type A = {|a:1|}\n", "type A = {| a: 1 |};\n"],
       ["acorn", "const a = {b:1,  c:'two'}\n", 'const a = { b: 1, c: "two" };\n'],

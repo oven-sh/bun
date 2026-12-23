@@ -1967,8 +1967,10 @@ mod tests {
             (state % below as u64) as usize
         };
         const GROUPS: usize = 10;
+        // Miri takes half a second for a graph.
+        const GRAPHS: usize = if cfg!(miri) { 24 } else { 4000 };
         let (mut moves, mut trades) = (0, 0);
-        for _ in 0..4000 {
+        for _ in 0..GRAPHS {
             let mut labels: Vec<u64> = (1..=GROUPS as u64).map(|i| i * 1_000_000).collect();
             for i in (1..GROUPS).rev() {
                 labels.swap(i, random(i + 1));
@@ -2016,7 +2018,7 @@ mod tests {
             trades += scratch.trades;
         }
         assert!(
-            moves > 1000 && trades > 300,
+            moves > GRAPHS / 4 && trades > GRAPHS / 16,
             "{moves} moves, {trades} trades"
         );
     }

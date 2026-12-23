@@ -100,28 +100,17 @@ bun_core::comptime_string_map! {
     };
 }
 
-bun_core::comptime_string_set! {
-    static AUTO_PIPELINE_DISALLOWED_COMMANDS = {
-        b"AUTH",
-        b"EXEC",
-        b"INFO",
-        b"QUIT",
-        b"MULTI",
-        b"WATCH",
-        b"SCRIPT",
-        b"SELECT",
-        b"CLUSTER",
-        b"DISCARD",
-        b"UNWATCH",
-        b"PIPELINE",
-        b"SUBSCRIBE",
-        b"PSUBSCRIBE",
-        b"UNSUBSCRIBE",
-    };
-}
-
-pub(crate) fn can_pipeline(name: &[u8]) -> bool {
-    !AUTO_PIPELINE_DISALLOWED_COMMANDS.contains(name)
+/// Whether the server answers the command by what it still owes the connection: with a reply pending, Redis from 7.2
+/// and Valkey before 8.1.3 send no reply to a failed AUTH, alone or in HELLO (redis/redis#15640), and both refuse
+/// SCRIPT DEBUG.
+pub(crate) fn is_answered_alone<A: AsRef<[u8]>>(name: &[u8], args: &[A]) -> bool {
+    let is = |word: &[u8], other: &[u8]| word.eq_ignore_ascii_case(other);
+    match name.len() {
+        4 => is(name, b"AUTH"),
+        5 => is(name, b"HELLO") && args.iter().any(|arg| is(arg.as_ref(), b"AUTH")),
+        6 => is(name, b"SCRIPT") && args.first().is_some_and(|arg| is(arg.as_ref(), b"DEBUG")),
+        _ => false,
+    }
 }
 
 /// Appends the command as a RESP array, growing `out` at most once.

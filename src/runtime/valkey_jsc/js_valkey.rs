@@ -186,10 +186,7 @@ impl JSValkeyClient {
         channel: &[u8],
         callback: JSValue,
     ) -> JsResult<()> {
-        let _guard = scopeguard::guard(self, |this| {
-            this.send_next_command();
-            this.update_poll_ref(object);
-        });
+        let _guard = scopeguard::guard(self, |this| this.update_poll_ref(object));
         if object.subscription_callback_map().is_none() {
             let map = JSMap::create(global_object);
             js::subscription_callback_map_set_cached(object.to_js(), global_object, map);
@@ -230,8 +227,6 @@ impl JSValkeyClient {
                 );
             }
         }
-        // Ahead of the microtasks that the caller's scope drains.
-        self.send_next_command();
         Ok(())
     }
 }
@@ -360,10 +355,10 @@ impl HasAutoFlusher for JSValkeyClient {
     unsafe fn on_auto_flush(this: *mut Self) -> bool {
         // SAFETY: unregistered before `this` is freed.
         let this = unsafe { RefPtr::init_ref(this) };
-        let has_more = this.client.with_mut(Client::batch);
+        this.client.with_mut(Client::batch);
         this.flush();
-        this.auto_flusher.registered.set(has_more);
-        has_more
+        this.auto_flusher.registered.set(false);
+        false
     }
 }
 
@@ -884,7 +879,7 @@ impl JSValkeyClient {
     }
 
     fn send_next_command(&self) {
-        if self.client.with_mut(Client::advance) {
+        if self.client.get().batch_is_due() {
             AutoFlusher::register_deferred_microtask_with_type(self, self.vm);
         }
         self.flush();
@@ -1034,8 +1029,6 @@ impl JSValkeyClient {
 
     fn on_acked(&self, acked: Acked<JSPromiseStrong>, for_channel: JSValue) -> JsResult<()> {
         let global = &self.global_object;
-        // Ahead of the microtasks that the caller's scope drains.
-        self.send_next_command();
         match acked {
             Acked::Nobody => Ok(()),
             Acked::Channel(mut promise) => promise.resolve(global, for_channel),

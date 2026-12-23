@@ -136,6 +136,8 @@ enum End {
 #[derive(Copy, Clone)]
 enum Expect {
     Reply(Reply),
+    /// As [`Expect::Reply`], for a command that [`command::is_answered_alone`].
+    Alone(Reply),
     /// Confirms the database to come back to.
     Database(u32),
     Multi,
@@ -146,7 +148,7 @@ enum Expect {
 impl Expect {
     fn reply(self) -> Reply {
         match self {
-            Expect::Reply(reply) | Expect::Exec(reply) => reply,
+            Expect::Reply(reply) | Expect::Alone(reply) | Expect::Exec(reply) => reply,
             Expect::Database(_) | Expect::Multi => Reply::Value,
         }
     }
@@ -236,9 +238,16 @@ enum Mode {
 
 struct Queued<P> {
     bytes: Box<[u8]>,
-    can_pipeline: bool,
     request: InFlight<P>,
 }
+
+impl<P> Queued<P> {
+    fn is_answered_alone(&self) -> bool {
+        matches!(self.request, InFlight::Plain(Expect::Alone(_), _))
+    }
+}
+
+const _: () = assert!(size_of::<Queued<usize>>() == 4 * size_of::<usize>());
 
 /// `P` stands for whoever waits for a command; the client only hands it back.
 pub struct Client<P> {
@@ -748,6 +757,7 @@ impl<P> Client<P> {
             (None, []) if is(b"MULTI") => Expect::Multi,
             (None, []) if is(b"RESET") => Expect::Database(self.config.database),
             (None, [database]) if is(b"SELECT") => Expect::select(database.as_ref(), reply),
+            (None, _) if command::is_answered_alone(name, args) => Expect::Alone(reply),
             (None, _) => Expect::Reply(reply),
         };
         self.enqueue(name, args, InFlight::Plain(expect, promise))
@@ -782,8 +792,7 @@ impl<P> Client<P> {
 
     #[inline(always)]
     fn enqueue<A: AsRef<[u8]>>(&mut self, name: &[u8], args: &[A], request: InFlight<P>) -> Sent {
-        let can_pipeline = command::can_pipeline(name);
-        let batches = can_pipeline && self.config.enable_auto_pipelining;
+        let batches = self.config.enable_auto_pipelining;
         let connected = self.is_connected();
 
         let goes_now =
@@ -802,7 +811,6 @@ impl<P> Client<P> {
         }
         self.queue.push_back(Queued {
             bytes: bytes.into_boxed_slice(),
-            can_pipeline,
             request,
         });
         if batches && connected {
@@ -812,18 +820,17 @@ impl<P> Client<P> {
         }
     }
 
-    /// Moves the head of the queue to [`Self::output`] if it travels alone. Whether [`Self::batch`] is due.
+    /// Whether [`Self::batch`] is due.
     #[must_use]
-    pub fn advance(&mut self) -> bool {
-        if !self.output.is_empty() || !self.is_connected() {
-            return false;
-        }
-        if self.nothing_is_in_flight()
-            && let Some(alone) = self.queue.pop_front_if(|it| !it.can_pipeline)
-        {
-            self.put_in_flight(alone);
-        }
-        self.queue.front().is_some_and(|it| it.can_pipeline)
+    pub fn batch_is_due(&self) -> bool {
+        self.output.is_empty()
+            && self.is_connected()
+            && (self.queue.front()).is_some_and(|it| self.may_write(it))
+    }
+
+    /// A command that is answered alone waits until nothing is in flight. What is behind it may share its write.
+    fn may_write(&self, queued: &Queued<P>) -> bool {
+        !queued.is_answered_alone() || self.nothing_is_in_flight()
     }
 
     fn nothing_is_in_flight(&self) -> bool {
@@ -834,24 +841,20 @@ impl<P> Client<P> {
         matches!(self.state, Restoring(..))
     }
 
-    /// Moves what may share a write to [`Self::output`]. Whether to come back.
-    #[must_use]
-    pub fn batch(&mut self) -> bool {
-        if !self.is_connected() {
-            return false;
+    /// Moves what may share a write to [`Self::output`].
+    pub fn batch(&mut self) {
+        // A command that waits at the head costs no pass over the queue behind it.
+        if !self.is_connected() || !self.queue.front().is_some_and(|it| self.may_write(it)) {
+            return;
         }
-        let batch = self.queue.iter().take_while(|it| it.can_pipeline);
-        let len = batch.map(|it| it.bytes.len()).sum();
+        let len = self.queue.iter().map(|it| it.bytes.len()).sum();
         self.output.byte_list.reserve(len);
-        while let Some(next) = self.queue.pop_front_if(|it| it.can_pipeline) {
-            self.put_in_flight(next);
+        while self.queue.front().is_some_and(|it| self.may_write(it))
+            && let Some(Queued { bytes, request }) = self.queue.pop_front()
+        {
+            self.output.byte_list.extend_from_slice(&bytes);
+            self.in_flight.push_back(request);
         }
-        !self.queue.is_empty()
-    }
-
-    fn put_in_flight(&mut self, queued: Queued<P>) {
-        self.output.byte_list.extend_from_slice(&queued.bytes);
-        self.in_flight.push_back(queued.request);
     }
 
     /// What the socket has yet to take.
@@ -1155,7 +1158,7 @@ impl<P> Client<P> {
                 (RESPValue::SimpleString(text), Expect::Database(it)) if **text == *b"OK" => {
                     last = last.or(Some(it));
                 }
-                (_, Expect::Reply(own)) if own.keeps_bytes() => *reply = own,
+                (_, Expect::Reply(own) | Expect::Alone(own)) if own.keeps_bytes() => *reply = own,
                 _ => {}
             }
         }

@@ -12007,6 +12007,46 @@ export const b7 = row !== null && row.deep !== null && row.deep.c === "x";
       });
     });
 
+    // What typescript-eslint 8.76.0 reports and fixes (typescript-eslint#13102). With the `v` flag, as with the `u`
+    // flag, `\p{Lu}` is a class of characters and `\u{41}` is one character. Without both, each is its own text.
+    test("prefer-string-starts-ends-with reads a pattern with the `v` flag as the `v` flag does", async () => {
+      const code = (rows: string[]) =>
+        `declare const s: string;\nconst upper = /^\\p{Lu}/v;\nexport const rows = [\n${rows.map(it => `  ${it},\n`).join("")}];\n`;
+      // Each row is the code, and what the fix makes of it if the rule reports it.
+      const rows: [string, string?][] = [
+        [String.raw`upper.test(s)`],
+        [String.raw`/^\p{Lu}/v.test(s)`],
+        [String.raw`/\p{Lu}$/v.test(s)`],
+        [String.raw`/^\P{Lu}/v.test(s)`],
+        [String.raw`new RegExp("^\\p{Lu}", "v").test(s)`],
+        [String.raw`s.match(/^\p{Lu}/v) === null`],
+        [String.raw`/^\p{N}/v.test(s)`],
+        [String.raw`/^\u{41}/v.test(s)`, `s.startsWith("A")`],
+        [String.raw`/^\u{61}r/v.test(s)`, `s.startsWith("ar")`],
+        [String.raw`/^\u{1F600}/v.test(s)`, `s.startsWith("\u{1F600}")`],
+        [String.raw`/^abc/v.test(s)`, `s.startsWith("abc")`],
+        [String.raw`/^[a]/v.test(s)`],
+        [String.raw`/^\p{Lu}/.test(s)`, `s.startsWith("p{Lu}")`],
+        [String.raw`/^\p{Lu}/u.test(s)`],
+        [String.raw`/^\d/.test(s)`],
+      ];
+      const { raw, exitCode } = await lint(
+        {
+          "tsconfig.json": files["tsconfig.json"],
+          "eslint.config.js": files["eslint.config.js"].replace(
+            /rules: \{.*\}/,
+            `rules: { "@typescript-eslint/prefer-string-starts-ends-with": "error" }`,
+          ),
+          "a.ts": code(rows.map(([before]) => before)),
+        },
+        ["--fix-dry-run", "-f", "json"],
+      );
+      const [{ output, messages }] = JSON.parse(raw) as [{ output?: string; messages: unknown[] }];
+      expect(output).toBe(code(rows.map(([before, after]) => after ?? before)));
+      expect(messages).toEqual([]);
+      expect(exitCode).toBe(0);
+    });
+
     // TypeScript 7 treats `/** @type {T} */ (e)` in JavaScript as `(e as T)`.
     describe("a JSDoc cast", () => {
       const project = {

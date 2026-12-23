@@ -205,6 +205,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   dyn_trace_tables: native("i", T.INT32),
   dyn_name_loose: native("i", T.INT32),
   dyn_dead_handle: native("", T.INT32),
+  allow_refusal: native("i", T.make(T.BOOL)),
   dyn_used_pages: native("", T.LENGTH),
   is_nearly_full: native("", T.make(T.BOOL)),
   exceeds_limit: native("i", T.make(T.BOOL)),

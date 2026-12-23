@@ -855,7 +855,11 @@ RARE B list_can_grow(P a) {
   if (LEN(a) >= MAX_LENGTH || !lean.is_on) return LEN(a) < MAX_LENGTH;
   return !affordable_storage(a, least, 2 * least, 8) || has_room(least + least / 16);
 }
+// While this is set, a list that finds no room clears it, and stays as it is. Returns what it was.
+static B may_refuse_growth;
+static B allow_refusal(i64 value) { return std::exchange(may_refuse_growth, value); }
 OUTLINE void array_move(P a, u64 count, u32 size) {
+  if (UNLIKELY(may_refuse_growth) && (count > MAX_LENGTH || !has_room(count * size))) return (void)allow_refusal(false);
   if (count > MAX_LENGTH) die("out of memory: an array of more than 2^29 elements");
   if (Page* page = (EXTRA(a) & 3) == (OWNS_DATA | SHIFTED) && count < MAX_LENGTH / 2 ? PAGE_OF(DATA(a) - 1) : 0)
     // Each slide stands for a `splice` that has not moved the elements.

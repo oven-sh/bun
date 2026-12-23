@@ -106,7 +106,9 @@ function filled(count, value) {
   const length = typeof count === "number" ? arrayLength(count) : 1;
   const out = [];
   if (!$isRegular(out)) return ((out.length = length), ANY_LIST.fill(out, $any([value])), out);
+  if (length > HUGE) $c_allow_refusal(1);
   $reserve(out, length);
+  if (length > HUGE && !$c_allow_refusal(0)) throwTooLong();
   for (let i = 0; i < length; i++) $push(out, value);
   return out;
 }
@@ -120,6 +122,12 @@ const listCallback = (f, name) =>
 /** Reading past the end could find an element of a prototype. */
 const nth = (args, n) => (n < args.length ? args[n] : undefined);
 const listPosition = (x, length, fallback) => (x === undefined ? fallback : startIn(length, toInteger(x)));
+/** An array that has found no room for its length grows as it is filled. */
+function needRoomToFill(o, i) {
+  "use shared";
+  "use rare";
+  if ($is(o, "array") && !isProxy(o) && !$hasOwn(o, i)) needRoomForNext(i);
+}
 /** A loop over an array ends by itself, and must not leave its elements half moved. */
 function stopUnlessArray(o) {
   "use inline";
@@ -393,6 +401,7 @@ const ANY_LIST = {
         for (let n = i & 0x3fffffff, stop = end & 0x3fffffff; n < stop; n++) $put(o, n, value);
         break;
       }
+      if ((i & 16383) === 16383) needRoomToFill(o, i);
       (length > 2 ** 28 ? stopIfLate() : stopUnlessArray(o), (o[i] = value));
     }
     return o;

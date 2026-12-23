@@ -770,7 +770,9 @@ function arrayLength(n, message = "Array length must be a positive integer of sa
 function filled(count, value) {
   const length = typeof count === "number" ? arrayLength(count) : 1;
   const out = [];
+  if (length > HUGE) $c_allow_refusal(1);
   $reserve(out, length);
+  if (length > HUGE && !$c_allow_refusal(0)) throwTooLong();
   for (let i = 0; i < length; i++) $push(out, value);
   return out;
 }

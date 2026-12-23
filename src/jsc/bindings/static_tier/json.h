@@ -479,7 +479,7 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
     u64 from = at;
     at = from + (c == '-');
     if (!(unit() == '0' ? ++at : digits()) || (unit() == '.' && (at++, !digits())) || ((unit() | 32) == 'e' && (at++, at += unit() == '+' || unit() == '-', !digits()))) return HOLE;
-    if (is_utf8) return number_from_copy(characters() + from, at - from);
+    if (is_utf8) return fits(at - from) ? number_from_copy(characters() + from, at - from) : HOLE;
     Sequence piece { {}, at - from, P_R(characters() + from * sizeof(Unit)), sizeof(Unit) - 1 };
     if (size_t parsed; sizeof(Unit) == 2) return f64_V(WTF::parseDouble(std::span((const char16_t*)DATA(&piece), at - from), parsed));
     return f64_V(parse_number((P)&piece, true));

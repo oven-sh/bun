@@ -371,6 +371,12 @@ export function a(e: any, stack: string) {
   if (e?.message.includes("gone")) return;
   if (/gone/.test(e.message!)) return;
   if (StringPrototypeStartsWith.$call(e.message, "gone")) return;
+  stack = e.message.replace("gone", "") + e.message.replaceAll("gone", "");
+  stack = StringPrototypeReplace.$call(e.message, "gone", "");
+  const m = e.message;
+  const { message, code } = e;
+  if (m === "gone" || message.includes("gone")) return;
+  if (code === "gone" || stack.replace(message, "")) return;
   return e.code === "ENOENT" || e.message === "" || typeof e.message === "string" || stack.includes(e.message);
 }
 `,
@@ -382,7 +388,7 @@ export function a(e: any, stack: string) {
     stderr: "inherit",
   });
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect(JSON.parse(stdout).diagnostics.map(it => it.labels[0].span.line)).toEqual([3, 4, 5, 6]);
+  expect(JSON.parse(stdout).diagnostics.map(it => it.labels[0].span.line)).toEqual([3, 4, 5, 6, 7, 7, 8, 11, 11]);
   expect(exitCode).toBe(1);
 });
 

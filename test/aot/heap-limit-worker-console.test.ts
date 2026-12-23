@@ -91,7 +91,7 @@ const fs = require("node:fs");
 function throwOnce() {
   if (throwOnce.done) return;
   throwOnce.done = true;
-  throw new RangeError("Out of memory");
+  "x".repeat(2 ** 31);
 }
 const stream = new Writable({
   write(chunk, encoding, done) {

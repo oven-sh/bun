@@ -329,8 +329,9 @@ const noUnusedExpressions = {
   },
 };
 
-function isMessage(node) {
+function isMessage(node, localsWithMessage) {
   while (isErasedWrapper(node) || node?.type === "ChainExpression") node = node.expression;
+  if (localsWithMessage.has(node)) return true;
   return node?.type === "MemberExpression" && !node.computed && node.property.name === "message";
 }
 
@@ -338,8 +339,9 @@ function isMessage(node) {
 function searchedText({ callee, arguments: [first, second] }) {
   if (callee.property?.name === "$call") callee = callee.object;
   const { name } = callee.property ?? callee;
-  if (/^(includes|startsWith|endsWith|indexOf|match|search)$/.test(name)) return callee.object;
-  if (/^(test|exec|StringPrototype(Includes|StartsWith|EndsWith|IndexOf|Match|Search))$/.test(name)) return first;
+  if (/^(includes|startsWith|endsWith|indexOf|match|search|replace|replaceAll)$/.test(name)) return callee.object;
+  if (/^(test|exec|StringPrototype(Includes|StartsWith|EndsWith|IndexOf|Match|Search|Replace(All)?))$/.test(name))
+    return first;
   if (/^RegExpPrototype(Test|Exec)$/.test(name)) return second;
 }
 
@@ -351,8 +353,16 @@ const noMessageMatch = {
     schema: [],
   },
   create(context) {
-    const check = node => isMessage(node) && context.report({ node, messageId: "matched" });
+    const locals = new Set();
+    const check = node => isMessage(node, locals) && context.report({ node, messageId: "matched" });
     return {
+      VariableDeclarator(node) {
+        const local = isMessage(node.init, locals)
+          ? node.id
+          : node.id.properties?.find(it => it.key?.name === "message")?.value;
+        for (const { name, references } of context.sourceCode.getDeclaredVariables(node))
+          if (name === local?.name) for (const { identifier } of references) locals.add(identifier);
+      },
       BinaryExpression({ operator, left, right }) {
         if (/^[!=]==?$/.test(operator) && typeof right.value === "string" && right.value !== "") check(left);
       },

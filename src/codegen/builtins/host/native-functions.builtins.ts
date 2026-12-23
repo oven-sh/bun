@@ -189,6 +189,8 @@ export default b.declarations(
 
   b.static(cpp("NodeUtilTypesModule.cpp", "jsFunctionIsMapIterator"), testOf("isMapIterator")),
   b.static(cpp("NodeUtilTypesModule.cpp", "jsFunctionIsSetIterator"), testOf("isSetIterator")),
+  b.static(cpp("NodeUtilTypesModule.cpp", "jsFunctionIsStackOverflowError"), testsKindOfCell),
+  b.static(cpp("NodeUtilTypesModule.cpp", "jsFunctionIsOutOfMemoryError"), testsKindOfCell),
   // It looks for @@toStringTag without running a getter, and asks for the prototype, which a proxy answers with its trap.
   b.static(cpp("NodeUtilTypesModule.cpp", "jsFunctionIsError"), {
     ...operandCodeOnly,

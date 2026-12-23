@@ -1,2 +1,2 @@
 [bun_lint_driver]
-"message_matched:src/lint/driver/configs.rs" = 4
+"message_matched:src/lint/driver/configs.rs" = 1

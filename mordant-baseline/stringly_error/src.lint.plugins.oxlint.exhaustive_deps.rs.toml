@@ -1,2 +1,0 @@
-[bun_lint_plugins]
-"stringly_error:src/lint/plugins/oxlint/exhaustive_deps.rs" = 1

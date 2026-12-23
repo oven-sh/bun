@@ -33,27 +33,11 @@ pub use bun_collections::StringSet;
 
 /// The root of a build that names none. Outputs are named from it, so another answer moves them.
 pub fn default_root_dir(entry_points: &[Box<[u8]>]) -> &[u8] {
-    find_root_dir(entry_points, NineOrMore::Differ)
-}
-
-/// A ninth entry point must not rename what a package exports.
-pub fn default_root_dir_of_library(entry_points: &[Box<[u8]>]) -> &[u8] {
-    find_root_dir(entry_points, NineOrMore::AreLikeFewer)
-}
-
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum NineOrMore {
-    /// They nearly always get the working directory, and builds depend on that.
-    Differ,
-    AreLikeFewer,
-}
-
-fn find_root_dir(entry_points: &[Box<[u8]>], nine_or_more: NineOrMore) -> &[u8] {
     let root = match entry_points {
         [] if cfg!(windows) => None,
         [] => return b"",
         [only] => bun_paths::dirname(only),
-        [first, rest @ ..] => shared_root_dir(first, rest, nine_or_more),
+        [first, rest @ ..] => shared_root_dir(first, rest),
     };
     match root {
         None => b".",
@@ -63,29 +47,43 @@ fn find_root_dir(entry_points: &[Box<[u8]>], nine_or_more: NineOrMore) -> &[u8] 
     }
 }
 
+/// A program asks for its embedded files by name as it runs, and it has always got other names with nine or more.
+pub fn default_root_dir_of_executable(entry_points: &[Box<[u8]>]) -> &[u8] {
+    let [first, second, _, _, _, _, _, _, _, ..] = entry_points else {
+        return default_root_dir(entry_points);
+    };
+    let shortest = (entry_points.iter()).fold(first.len(), |len, it| len.min(it.len()));
+    let start = &first[..shortest];
+    match second.starts_with(start) && bun_paths::has_trailing_sep(start) {
+        true => start,
+        false => b".",
+    }
+}
+
+/// The entry points of packages and plugins need not name a directory. Those start at the working directory.
+pub fn open_default_root_dir(root: &[u8]) -> bun_sys::Result<bun_sys::Fd> {
+    use bun_sys::{E, Fd, open_dir_at};
+    let mut root = bun_paths::Path::from(root);
+    root.add_current_drive();
+    open_dir_at(Fd::cwd(), &root).or_else(|err| match err.get_errno() {
+        E::ENOENT | E::ENOTDIR | E::ENAMETOOLONG => open_dir_at(Fd::cwd(), b".").map_err(|_| err),
+        _ => Err(err),
+    })
+}
+
 /// Compares the entry points as they are written, so it is not always a directory that holds them all.
-fn shared_root_dir<'a>(
-    first: &'a [u8],
-    rest: &'a [Box<[u8]>],
-    nine_or_more: NineOrMore,
-) -> Option<&'a [u8]> {
+fn shared_root_dir<'a>(first: &'a [u8], rest: &'a [Box<[u8]>]) -> Option<&'a [u8]> {
     let all = || core::iter::once(first).chain(rest.iter().map(|it| &it[..]));
     let shortest = all().map(<[u8]>::len).min()?;
+    if shortest == 0 {
+        return Some(bun_paths::SEP_STR.as_bytes());
+    }
     let shared_len = |other: &[u8]| {
         (first[..shortest].iter().zip(other))
             .take_while(|(a, b)| a == b)
             .count()
     };
     let shared = all().map(shared_len).min()?;
-    let differs = rest.len() >= 8 && nine_or_more == NineOrMore::Differ;
-    if shortest == 0 || (differs && shortest == 1 && shared == 1) {
-        return Some(bun_paths::SEP_STR.as_bytes());
-    }
-    if differs {
-        let start = &first[..shortest];
-        let is_dir = shared_len(&rest[0]) == shortest && bun_paths::has_trailing_sep(start);
-        return is_dir.then_some(start);
-    }
     let sep = first[..shared]
         .iter()
         .rposition(|&c| bun_paths::is_sep(c))?;

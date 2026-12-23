@@ -255,6 +255,7 @@ pub fn all_def_keys(dir: &Path) -> HashSet<String> {
         .collect()
 }
 
+#[derive(Debug)]
 pub struct NotWritten {
     pub path: PathBuf,
     pub cause: std::io::Error,

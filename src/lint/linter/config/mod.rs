@@ -89,8 +89,10 @@ pub use flat::{ConfigError, LoadLocatedPlugin, NamedPlugin};
 use ignore_lines::IgnoreLines;
 use merge::RuleSetting;
 pub(crate) use merge::Written;
+pub(crate) use rc::UnappliedChange;
 pub use rc::{
-    LoadPlugin, is_missing_in_oxlint, is_oxlint_plugin, oxlint_category, oxlint_runs_on, strings_of,
+    AddedOverride, AddedRule, LoadPlugin, Origin, Unapplied, UnappliedRule, is_missing_in_oxlint,
+    is_oxlint_plugin, oxlint_category, oxlint_runs_on, strings_of,
 };
 pub(crate) use rc::{OxlintChanges, oxlint_changes};
 pub(crate) use rc::{is_oxlint_rule, is_rule_not_built_in};
@@ -369,6 +371,9 @@ struct ConfigObject {
     override_plugin_sets: Option<(u32, u32)>,
     /// The plugins [with no built-in rules](Plugin::has_no_rules) for which oxlint's `categories` turns rules on.
     without_rules: Vec<Plugin>,
+    /// For an override that bunfig.toml or the command line adds to an oxlint config: what it changes about
+    /// [`ResolvedConfig::unapplied_rules`].
+    unapplied: Vec<UnappliedChange>,
 }
 
 struct GlobalIgnores {
@@ -441,6 +446,7 @@ impl Default for ConfigObject {
             required_framework: Frameworks::empty(),
             override_plugin_sets: None,
             without_rules: Vec::new(),
+            unapplied: Vec::new(),
         }
     }
 }
@@ -711,6 +717,8 @@ pub struct Config {
     notes: Vec<Vec<u8>>,
     advice: Vec<Vec<u8>>,
     unknown_rules: Vec<Box<[u8]>>,
+    /// [`Config::unknown_added_rules`]. They aren't among `unknown_rules`.
+    unknown_added_rules: Vec<UnappliedRule>,
     js_plugins: Vec<Arc<js_plugin::Plugin>>,
     /// Each one's index in `js_locations`.
     js_plugin_location_indices: Vec<u32>,
@@ -1085,6 +1093,12 @@ impl Config {
     /// The rules that are configured as something other than `"off"` and that Bun doesn't have. They're skipped.
     pub fn unknown_rules(&self) -> &[Box<[u8]>] {
         &self.unknown_rules
+    }
+
+    /// With an oxlint config: the rules that bunfig.toml or `--rule` turn on and that Bun doesn't have. They're the
+    /// [`ResolvedConfig::unapplied_rules`] of a file for which nothing turns them off.
+    pub fn unknown_added_rules(&self) -> &[UnappliedRule] {
+        &self.unknown_added_rules
     }
 
     /// `shouldIgnorePath(this.ignores, ..)`. `relative` is relative to the base path, and ends with a slash if it's a
@@ -1549,6 +1563,7 @@ impl Config {
         let mut rules: Vec<RuleSetting> = Vec::new();
         let mut config = ResolvedConfig {
             flavor: self.flavor,
+            unapplied_rules: self.unknown_added_rules.clone(),
             ..ResolvedConfig::default()
         };
         let mut plugins: Vec<&[u8]> = Vec::new();
@@ -1613,6 +1628,9 @@ impl Config {
                     };
                     let settings = object.rules.get(skipped..).unwrap_or_default();
                     merge::merge_rules(&mut rules, settings, self.flavor.keeps_options());
+                    for change in &object.unapplied {
+                        change.apply(&mut config.unapplied_rules);
+                    }
                 }
             }
             for plugin in &object.foreign_plugins {

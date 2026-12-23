@@ -1631,13 +1631,22 @@ impl Run<'_> {
         let because: &[u8] = b"the parser in your config only works with an eslint.config.js";
         not_linted(&loader, &environment.cwd, &of(false), [because; 2], b"");
         let mut seen: Vec<&Arc<_>> = Vec::new();
-        let results = linted.iter().flat_map(|it| &it.results);
-        let configs = results.filter_map(|it| it.linted.as_ref());
-        for config in configs.map(|it| &it.config) {
+        let mut with_unapplied_rules: Vec<(Vec<u8>, &ResolvedConfig)> = Vec::new();
+        for result in linted.iter().flat_map(|it| &it.results) {
+            let Some(config) = result.linted.as_ref().map(|it| &it.config) else {
+                continue;
+            };
             if !seen.iter().any(|it| Arc::ptr_eq(it, config)) {
                 seen.push(config);
                 not_built_in.add(config);
+                if !config.unapplied_rules.is_empty() {
+                    with_unapplied_rules.push((paths::from_native(&result.path), config));
+                }
             }
+        }
+        loader.add_unapplied_rules(&with_unapplied_rules);
+        if let (true, Some(cwd_config)) = (seen.is_empty(), &cwd_config) {
+            loader.add_unknown_rules(cwd_config);
         }
         let mut unsupported = std::mem::take(&mut *loader.unsupported.lock());
         if options.allow_unsupported {

@@ -108,6 +108,7 @@ export const patches: Area["patches"] = {
       $lazyMembers(http_exports, Object.keys(messages), key => $classOfServers("node:http." + key, messages[key]));
       $lazyMembers(http_exports, ["_connectionListener", "Server", "ServerResponse"], key => require("./servers").memberOfHttp(key));`,
     ),
+    standsFor("http", "ClientRequest Agent"),
     mirrors("http", "request", "get"),
   ],
   "node:https": [
@@ -124,6 +125,7 @@ export const patches: Area["patches"] = {
       `const serverClass = () => (made ??= $classOfServers("node:https.Server", makeServer()));
       $lazyMembers(https, ["Server"], serverClass);`,
     ),
+    standsFor("https", "Agent"),
     mirrors("https", "request", "get", "globalAgent"),
     mirrors("https.globalAgent.options"),
   ],

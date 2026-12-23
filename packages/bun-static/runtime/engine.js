@@ -1695,6 +1695,7 @@ function bridge(roots, units, open) {
           const value = first[key] ? (ownValue(o, key) ?? last[key]) : o[key];
           if (Object.is(last[key], (last[key] = value))) continue;
           if (!keys) binding.watchMember(o, key);
+          if (key === "createSecureContext" && !contextSteps) recordContexts();
           if (o === globalThis) tellGlobal(key, value, first[key]);
           else tellMember(path, key, value === first[key] ? undefined : value);
         }
@@ -1710,6 +1711,20 @@ function bridge(roots, units, open) {
         const { set } = Reflect.getOwnPropertyDescriptor(tls, key);
         const tell = key === "DEFAULT_CIPHERS" ? tellCiphers : tellChanges;
         if (set) Reflect.defineProperty(tls, key, { __proto__: null, set: followedBy(set, tell) });
+      }
+    }
+    /** By each context of TLS, the calls that have made it. See withOwnContexts in system/tls.js. */
+    let contextSteps;
+    function recordContexts() {
+      const Context = nativeAt("SecureContext.bind.ts:SecureContext");
+      contextSteps = new WeakMap();
+      for (const name of ["createPrivate", "addCACert", "setSessionIdContext", "setTicketKeys"]) {
+        const holder = name in Context ? Context : Context.prototype;
+        holder[name] = withApply(holder[name], (f, self, args) => {
+          const result = Reflect.apply(f, self, args);
+          holder === Context ? contextSteps.set(result, [args[0]]) : contextSteps.get(self)?.push([name, args[0]]);
+          return result;
+        });
       }
     }
     /** What replaces this method gets the sockets of both tiers. */
@@ -1739,6 +1754,7 @@ function bridge(roots, units, open) {
     addMirrored("globalThis", globalThis, ["fetch"]);
 
     Object.assign(OPERATIONS, open.operations, {
+      contextSteps: made => contextSteps.get(made.context),
       construct(target, F, ...args) {
         let made;
         if (target === F) made = OPERATIONS.new(F, ...args);

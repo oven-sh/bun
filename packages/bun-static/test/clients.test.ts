@@ -191,6 +191,28 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
   const files = { "other.cjs": `/* bun:jsc */ ${other} module.exports = ${side("engine")};` };
   const evaluation = `new Function("module", await Bun.file("other.cjs").text() + "return module.exports")({})`;
 
+  test("the results of the engine's replacements work in static code", async () => {
+    const text = `/* bun:jsc */ ${other} const [{ createSecureContext }, { get }] = [tls, https];
+      https.get = (...args) => get(...args);
+      tls.createSecureContext = options => {
+        const made = createSecureContext(options);
+        return made.context.addCACert(process.getBuiltinModule("fs").readFileSync("ca.pem")), made;
+      };`;
+    const source = `${MODULES.map(id => `import ${id} from "node:${id}";`).join("")}
+      new Function(process.argv[2])();
+      const context = tls.createSecureContext({ cert: [process.argv[3]], key: Buffer.from(process.argv[4]) });
+      const server = https.createServer({ SNICallback: (_, done) => done(null, context) }, (_, response) => response.end());
+      await new Promise(done => server.listen(0, "127.0.0.1", done));
+      for (const start of [https.get, url => https.request(url).end()]) {
+        const request = start("https://localhost:" + server.address().port);
+        const { statusCode } = await new Promise(done => request.on("response", done));
+        console.log(statusCode, request instanceof http.ClientRequest, request.agent instanceof https.Agent);
+      }
+      process.exit();`;
+    using program = await built(source, ["--without=inference"]);
+    expect(await program.compare([text, tls.cert, tls.key])).toBe("200 true true\n".repeat(2));
+  });
+
   test.each(["closed", "inference"])("variables without %s", async mode => {
     const source = `const show = () => console.log(process.env.FIRST, process.env.SECOND, "FIRST" in { ...process.env });
       for (const text of process.argv.slice(2)) (show(), new Function("/* bun:jsc */" + text)(), show());`;

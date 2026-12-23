@@ -49,7 +49,10 @@ function $takeMirrored(path, key, value) {
   if (id === "_http_agent") $optional("node/_http_agent");
   if (!$mirrored?.[path]) return;
   const [o, first] = $mirrored[path];
-  if (value !== undefined) Reflect.set(o, key, value);
+  if (key === "createSecureContext" && typeof value === "function" && $prelude.isHost(value)) {
+    Reflect.set(o, key, $optional("./tls").withOwnContexts(value, o.SecureContext));
+    $prelude.setLater(path, key, value);
+  } else if (value !== undefined) Reflect.set(o, key, value);
   else first ? Reflect.set(o, key, first[key]) : Reflect.deleteProperty(o, key);
 }
 /** See sharing.js. */

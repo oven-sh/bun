@@ -78,15 +78,16 @@ fn resolve_sources(map: &mut ParsedSourceMap, generated_file: &[u8], map_path: &
 }
 
 /// The map of `source_filename` and where it came from. `Ok(None)` if there is no map file. `Err` if no map file
-/// that there is can be parsed.
+/// that there is can be used.
 ///
 /// The file that `link` names is the map, and `<source_filename>.map` is the map if that file is missing or is not
 /// a map. Two things change the order:
 /// - The named file is called `<file>.map` and is in another directory. `bun build` writes that after `publicPath`,
 ///   which is a prefix for where the files are served from and is not relative to the file. `<source_filename>.map`
 ///   goes first.
-/// - A map has the debug id of another file. The named file is then never the map, and `<source_filename>.map`
-///   only if there is no other map: a file that was renamed with its map still names the old map.
+/// - The debug id. A file that was renamed with its map still names the old map, which can be of another build
+///   now. A map with the id of the file is the map. A map with another id is not: the named file never, and
+///   `<source_filename>.map` only if there is no other map.
 pub(crate) fn load(
     source_filename: &[u8],
     link: Option<&Link<'_>>,
@@ -102,11 +103,10 @@ pub(crate) fn load(
         path.extend_from_slice(b".map");
         path
     });
-    // With one file to read, there is nothing to choose.
-    let file_id = match (&linked, &sidecar) {
-        (Some((link, _)), Some(_)) => debug_id::above_comment(link.text, link.line_break),
-        _ => None,
-    };
+    // Without a named file there is nothing to choose, and `<source_filename>.map` is the map as it is.
+    let file_id = linked
+        .as_ref()
+        .and_then(|(link, _)| debug_id::above_comment(link.text, link.line_break));
     let is_sidecar_first = match (&linked, &sidecar) {
         (Some((_, linked)), Some(sidecar)) => {
             bun_paths::basename(linked) == bun_paths::basename(sidecar)
@@ -121,34 +121,40 @@ pub(crate) fn load(
         candidates.reverse();
     }
 
-    let mut invalid = None;
+    let mut unusable = None;
+    let mut without_id = None;
     let mut sidecar_of_other_file = None;
     for (path, kind) in candidates.into_iter().flatten() {
         let Some(data) = read(&path) else {
             continue;
         };
         match crate::parse_json_of(&data, result, file_id) {
-            Ok(mut parsed) => {
+            Ok((mut parsed, has_id_of_file)) => {
                 if kind == SourceMapLoadHint::IsLinkedMap
                     && let Some(map) = parsed.map.as_mut().and_then(Arc::get_mut)
                 {
                     resolve_sources(map, source_filename, &path);
                 }
-                return Ok(Some((kind, parsed)));
-            }
-            Err(crate::Error::DebugIdMismatch) => {
-                if kind == SourceMapLoadHint::IsExternalMap {
-                    sidecar_of_other_file = Some(data);
+                if has_id_of_file || file_id.is_none() {
+                    return Ok(Some((kind, parsed)));
                 }
+                // The next file can have the id of this file.
+                without_id.get_or_insert((kind, parsed));
+            }
+            Err(crate::Error::DebugIdMismatch) if kind == SourceMapLoadHint::IsExternalMap => {
+                sidecar_of_other_file = Some(data);
             }
             Err(err) => {
-                invalid.get_or_insert(err);
+                unusable.get_or_insert(err);
             }
         }
+    }
+    if without_id.is_some() {
+        return Ok(without_id);
     }
     if let Some(data) = sidecar_of_other_file {
         let parsed = crate::parse_json(&data, result)?;
         return Ok(Some((SourceMapLoadHint::IsExternalMap, parsed)));
     }
-    invalid.map_or(Ok(None), Err)
+    unusable.map_or(Ok(None), Err)
 }

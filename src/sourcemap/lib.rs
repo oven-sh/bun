@@ -892,16 +892,16 @@ pub(crate) fn parse_url(
 /// `source` must be in UTF-8 and can be freed after this call.
 /// The mappings are owned by the global allocator.
 pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Result<ParseUrl> {
-    parse_json_of(source, hint, None)
+    parse_json_of(source, hint, None).map(|(parsed, _)| parsed)
 }
 
 /// [`parse_json`] for a map that can be the map of another file: `Error::DebugIdMismatch` if the map has a
-/// `debugId` and it is not `file_debug_id`.
+/// `debugId` and it is not `file_debug_id`. Also returns whether the map has that id.
 pub(crate) fn parse_json_of(
     source: &[u8],
     hint: ParseUrlResultHint,
     file_debug_id: Option<&[u8]>,
-) -> crate::Result<ParseUrl> {
+) -> crate::Result<(ParseUrl, bool)> {
     use crate::mapping::SourceMap as SourceMapLog;
     use bun_ast::StoreResetGuard as DataStoreScope;
     use std::sync::Arc;
@@ -923,13 +923,16 @@ pub(crate) fn parse_json_of(
     };
     let json = parsed.root;
 
+    let mut has_id_of_file = false;
     if let Some(file_id) = file_debug_id
         && let Some(map_id) = json.get(b"debugId")
         && let Some(map_id) = map_id.as_utf8_string_literal()
         && !map_id.is_empty()
-        && !debug_id::is_id_of_file(file_id, map_id)
     {
-        return Err(crate::Error::DebugIdMismatch);
+        if !debug_id::is_id_of_file(file_id, map_id) {
+            return Err(crate::Error::DebugIdMismatch);
+        }
+        has_id_of_file = true;
     }
 
     if let Some(version) = json.get(b"version") {
@@ -1080,11 +1083,14 @@ pub(crate) fn parse_json_of(
         _ => None,
     };
 
-    Ok(ParseUrl {
-        map,
-        mapping: found_mapping,
-        source_contents: content_slice,
-    })
+    Ok((
+        ParseUrl {
+            map,
+            mapping: found_mapping,
+            source_contents: content_slice,
+        },
+        has_id_of_file,
+    ))
 }
 
 // -- comment from esbuild --

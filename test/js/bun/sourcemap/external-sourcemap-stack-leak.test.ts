@@ -297,9 +297,29 @@ describe("the map that the sourceMappingURL comment names", () => {
       "at show (<dir>/sub/right.ts:3:1)",
     ],
     [
-      "no map when the only map is the one that the comment names, with the debug id of another file",
+      "a warning when the only map is the one that the comment names, with the debug id of another file",
       { "file.mjs": builtAs(id, "index.mjs.map"), "index.mjs.map": mapOf("wrong.ts", { debugId: otherId }) },
       unmapped,
+      "warn: Could not decode sourcemap in '<dir>/file.mjs': DebugIdMismatch\n",
+    ],
+    // The old name of a renamed file can be the name of a map that another tool wrote.
+    [
+      "<file>.map with the debug id of the file wins over a named map with no debug id",
+      {
+        "file.mjs": builtAs(id, "index.mjs.map"),
+        "index.mjs.map": mapOf("wrong.ts"),
+        "file.mjs.map": mapOf("right.ts", { debugId: id }),
+      },
+      right,
+    ],
+    [
+      "the comment wins when no map has a debug id",
+      {
+        "file.mjs": builtAs(id, "maps/x.map"),
+        "maps/x.map": mapOf("right.ts"),
+        "file.mjs.map": mapOf("wrong.ts"),
+      },
+      "at show (<dir>/maps/right.ts:3:1)",
     ],
     // As before: this change does not decide what a `<file>.map` of another build is when it is the only map.
     [
@@ -462,6 +482,28 @@ describe("the map that the sourceMappingURL comment names", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stdout).toBe("");
     expect(stderr).not.toContain("wrong.ts");
+    expect(stderr).toContain(`${join("maps", "right.ts")}:3:1`);
+    expect(exitCode).toBe(1);
+  });
+
+  // The map that was read can be written again by a later build. The preview then has no text from it.
+  test.concurrent("the source preview is not from a map that another build wrote after the map was read", async () => {
+    using dir = tempDir("sourcemap-linked-rebuilt", {
+      "file.mjs": `${fail}fail().stack;\n(await import("node:fs")).copyFileSync(import.meta.dir + "/later.map", import.meta.dir + "/maps/x.map");\nthrow fail();\n//# debugId=${id}\n//# sourceMappingURL=./maps/x.map\n`,
+      "maps/x.map": mapOf("right.ts", { debugId: id }),
+      "later.map": mapOf("wrong.ts", { debugId: otherId }),
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "file.mjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout).toBe("");
+    expect(stderr).not.toContain("wrong.ts");
+    expect(stderr).toContain("DebugIdMismatch");
     expect(stderr).toContain(`${join("maps", "right.ts")}:3:1`);
     expect(exitCode).toBe(1);
   });

@@ -28,7 +28,7 @@ pub enum Error {
     UnsupportedVersion,
     #[error("InvalidSourceMap")]
     InvalidSourceMap,
-    /// The map has the debug id of another file. `map_file::load` does not report it.
+    /// The map has the debug id of another file.
     #[error("DebugIdMismatch")]
     DebugIdMismatch,
     #[error("SourceMapTooLarge")]

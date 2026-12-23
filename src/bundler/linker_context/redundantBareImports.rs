@@ -469,7 +469,12 @@ impl RedundantBareImports {
                 true => 0,
                 false => DEFERRED,
             };
-            pairs.extend(meta.dynamic_imports.keys().iter().map(|&to| (from, to | deferred)));
+            pairs.extend(
+                meta.dynamic_imports
+                    .keys()
+                    .iter()
+                    .map(|&to| (from, to | deferred)),
+            );
         }
         for source_index in c.graph.reachable_files.iter() {
             let from = node_of(source_index.get());

@@ -368,6 +368,7 @@ pub mod output;
 bun_dispatch::declare_linked! {
     fn __bun_sys_create_file(cwd: Fd, path: &[u8]) -> CrateResult<Fd>;
     fn __bun_sys_write_all_to_stdio(fd: Fd, bytes: &[u8]) -> CrateResult<()>;
+    fn __bun_sys_finish_writes_to_stdout();
     fn __bun_sys_tty_winsize(fd: Fd) -> Option<Winsize>;
     fn __bun_sys_isatty(fd: Fd) -> bool;
     fn __bun_sys_read(fd: Fd, buf: &mut [u8]) -> CrateResult<usize>;

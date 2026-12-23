@@ -8213,26 +8213,60 @@ pub fn fetch_cache_directory_path() -> Vec<u8> {
 // The `__bun_sys_*` functions that bun_core declares.
 // ──────────────────────────────────────────────────────────────────────────
 
-/// Writes all of `bytes` to stdout or stderr, for a caller that has to know whether they got there. `Output` doesn't say.
-pub fn write_all_to_stdio(fd: Fd, mut bytes: &[u8]) -> Maybe<()> {
+/// Writes all of `bytes` to stdout or stderr, for a caller that has to know whether they got there.
+pub fn write_all_to_stdio(fd: Fd, bytes: &[u8]) -> Maybe<()> {
+    write_all_to_stdio_or_give_up(fd, bytes, || false)
+}
+
+/// Once `is_in_a_hurry`, it gives up on a reader that takes nothing for 100 ms from a stream that does not block.
+#[cfg_attr(windows, allow(unused_variables))]
+pub fn write_all_to_stdio_or_give_up(
+    fd: Fd,
+    mut bytes: &[u8],
+    is_in_a_hurry: fn() -> bool,
+) -> Maybe<()> {
+    #[cfg(unix)]
+    let mut stuck: Option<(usize, std::time::Instant)> = None;
     while !bytes.is_empty() {
         match write(fd, bytes) {
             Ok(0) => return Err(Error::from_code(E::EIO, Tag::write)),
             Ok(n) => bytes = &bytes[n..],
             #[cfg(unix)]
             Err(e) if e.get_errno() == E::EAGAIN => {
+                match stuck {
+                    Some((left, since)) if left == bytes.len() => {
+                        if since.elapsed().as_millis() >= 100 && is_in_a_hurry() {
+                            return Err(e);
+                        }
+                        // macOS answers at once for /dev/tty, and for a FIFO with too little room.
+                        std::thread::sleep(core::time::Duration::from_millis(1));
+                    }
+                    _ => stuck = Some((bytes.len(), std::time::Instant::now())),
+                }
                 // fd 1/2 are O_NONBLOCK once process.stdout/stderr exist (as in Node); wait instead of dropping output.
                 let mut pfd = [posix::PollFd {
                     fd: fd.native(),
                     events: posix::POLL_OUT,
                     revents: 0,
                 }];
-                posix::poll(&mut pfd, -1)?;
+                posix::poll(&mut pfd, 100)?;
             }
             Err(e) => return Err(e),
         }
     }
     Ok(())
+}
+
+fn note_failed_write_of_result(err: &Error) {
+    // `| head` has read enough. From a file these mean that a network share or a FUSE mount went away.
+    let is_reader_gone = matches!(err.get_errno(), E::EPIPE | E::ENOTCONN | E::ECONNRESET)
+        && matches!(
+            File::borrow(&Fd::stdout()).kind(),
+            Ok(FileKind::NamedPipe | FileKind::UnixDomainSocket)
+        );
+    if !is_reader_gone {
+        bun_core::Output::note_lost_result(err.errno.into());
+    }
 }
 
 #[cfg(unix)]
@@ -8277,7 +8311,33 @@ fn __bun_sys_create_file(cwd: Fd, path: &[u8]) -> bun_core::CrateResult<Fd> {
 }
 #[bun_core::define_linked(bun_core)]
 fn __bun_sys_write_all_to_stdio(fd: Fd, bytes: &[u8]) -> bun_core::CrateResult<()> {
-    write_all_to_stdio(fd, bytes).or(Err(bun_core::Error::Unexpected))
+    use bun_core::output::{StdoutRole, stdout_role};
+    let is_stdout = fd == Fd::stdout();
+    // What is cut short shows. A hole in the middle does not. On Windows both streams can be one handle.
+    if is_stdout
+        && fd != Fd::stderr()
+        && let StdoutRole::LostResult { .. } = stdout_role()
+    {
+        return Err(bun_core::Error::Unexpected);
+    }
+    write_all_to_stdio(fd, bytes).map_err(|err| {
+        if is_stdout && stdout_role() == StdoutRole::Result {
+            note_failed_write_of_result(&err);
+        }
+        bun_core::Error::Unexpected
+    })
+}
+/// NFS and FUSE can put off a write, and its error, until a descriptor of the file is closed.
+#[bun_core::define_linked(bun_core)]
+fn __bun_sys_finish_writes_to_stdout() {
+    #[cfg(unix)]
+    if let Ok(copy) = dup(Fd::stdout())
+        // SAFETY: `copy` is ours. `bun_sys::close` only returns EBADF.
+        && unsafe { libc::close(copy.native()) } != 0
+        && last_errno() != libc::EINTR
+    {
+        note_failed_write_of_result(&Error::from_code_int(last_errno(), Tag::close));
+    }
 }
 #[bun_core::define_linked(bun_core)]
 fn __bun_sys_isatty(fd: Fd) -> bool {

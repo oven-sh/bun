@@ -88,7 +88,7 @@ The JSON output looks like this:
 | `string`    | A string. With a `latin1`, `utf16le` or `utf8` encoding, it's the `length` bytes at `offset`. With `coded` or `compressed`, those bytes are a compressed block that it can share with other strings. |
 | `uncovered` | Bytes in a section that don't belong to any string.                                                                                                                                                  |
 
-Both commands exit with code `1` if an uncovered byte isn't zero, and `2` if they can't read the file.
+Both commands exit with code `1` if an uncovered byte isn't zero, and `2` if they can't read the file or print the list.
 
 The lists leave out Bun's own strings, embedded files, and single characters that your program compares as numbers.
 

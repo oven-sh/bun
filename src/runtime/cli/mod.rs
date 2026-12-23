@@ -1381,7 +1381,7 @@ pub(crate) mod command {
                 Global::exit(0);
             }
         }
-        super::install_completions_command::InstallCompletionsCommand::exec()?;
+        super::install_completions_command::InstallCompletionsCommand::exec();
         Global::exit(0);
     }
 
@@ -1724,6 +1724,7 @@ pub(crate) mod command {
                 }
             }
         }
+        Output::stdout_is_the_result();
         completions.print();
         Ok(())
     }
@@ -2381,6 +2382,7 @@ pub(crate) use command as Command;
 // `#[cold]` relocates the body to `.text.unlikely` ~40 MB past the
 // startup.order cluster. The symbol is listed in src/startup.order instead.
 pub(crate) fn print_version_and_exit() -> ! {
+    Output::stdout_is_the_result();
     // One `write_all` (the `\n` is baked into the constant) → one syscall.
     let w = Output::writer();
     w.write_all(Global::package_json_version_nl.as_bytes());
@@ -2390,6 +2392,7 @@ pub(crate) fn print_version_and_exit() -> ! {
 
 #[cold]
 pub(crate) fn print_revision_and_exit() -> ! {
+    Output::stdout_is_the_result();
     let w = Output::writer();
     w.write_all(Global::package_json_version_with_revision.as_bytes());
     w.write_all(b"\n");

@@ -266,38 +266,12 @@ pub(crate) fn usage_error(command: &str, message: &[u8]) -> ! {
     Global::exit(2);
 }
 
-/// Prints the output of `bun lint`, `bun fmt` or `bun check` and returns the exit code. `stdout` is the requested
-/// output: the formatted text, the report, a list. `Output` drops write errors, and with exit code 0 a script like
-/// `bun fmt --stdin-filepath f < f > f.tmp && mv f.tmp f` would then lose `f` on a full disk. So that's an error here.
-/// A reader that has gone away (`| head`) isn't.
-pub(crate) fn print(stdout: &[u8], stderr: &[u8], exit_code: u8) -> u8 {
-    finish(write_to_stdout(stdout), stderr, exit_code)
-}
-
-fn write_to_stdout(text: &[u8]) -> bun_sys::Result<()> {
-    bun_sys::write_all_to_stdio(bun_core::Fd::stdout(), text)
-}
-
-/// [`print`], after the write to standard output.
-fn finish(write_result: bun_sys::Result<()>, stderr: &[u8], exit_code: u8) -> u8 {
-    Output::error_writer().write_all(stderr);
-    let reader_is_gone = |error: &bun_sys::Error| {
-        use bun_sys::E;
-        matches!(error.get_errno(), E::EPIPE | E::ENOTCONN | E::ECONNRESET)
-    };
-    let exit_code = match write_result {
-        Err(error) if !reader_is_gone(&error) => {
-            let why = error.msg().unwrap_or(b"unknown error");
-            Output::err_generic(
-                "Cannot write standard output: {}: {}",
-                (BStr::new(error.name()), BStr::new(why)),
-            );
-            2
-        }
-        _ => exit_code,
-    };
-    Output::flush();
-    exit_code
+/// Prints the requested output of `bun lint`, `bun fmt` or `bun check`: the formatted text, the report, a list.
+pub(crate) fn print_result(text: &[u8]) {
+    if !text.is_empty() {
+        Output::stdout_is_the_result();
+        bun_core::output::File::from(Fd::stdout()).write(text);
+    }
 }
 
 /// Calls `run` with what it needs from this process, prints what it returns, and exits. `command` is `lint` or
@@ -325,12 +299,10 @@ pub(crate) fn run_and_exit(
         let _spawn_guard = spawn_lock.lock();
         run_git(command)
     };
-    let write_result = bun_threading::Guarded::new(Ok(()));
+    let print_lock = bun_threading::Guarded::new(());
     let print_part = |text: &[u8]| {
-        let mut result = write_result.lock();
-        if result.is_ok() {
-            *result = write_to_stdout(text);
-        }
+        let _print_guard = print_lock.lock();
+        print_result(text);
     };
     let command_line: Vec<&[u8]> = bun_core::argv().iter().skip(1).collect();
     let js_engine = Engines::default();
@@ -361,10 +333,10 @@ pub(crate) fn run_and_exit(
     let outcome = run(&environment, &js_engine);
     // The report is the output. Everything else is printed separately.
     print_part(&outcome.stdout);
-    let write_result = std::mem::replace(&mut *write_result.lock(), Ok(()));
-    let exit_code = finish(write_result, &outcome.stderr, outcome.exit_code);
+    Output::error_writer().write_all(&outcome.stderr);
+    Output::flush();
     js_engine.end_all();
-    Global::exit(u32::from(exit_code));
+    Global::exit(u32::from(outcome.exit_code));
 }
 
 impl LintCommand {

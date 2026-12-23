@@ -872,6 +872,7 @@ impl BuildCommand {
                     && output_files.len() == 1
                     && ctx.bundler_options.outdir.is_empty()
                 {
+                    Output::stdout_is_the_result();
                     // if --no-bundle is passed, it won't have an output dir
                     match &output_files[0].value {
                         options::OutputFileValue::Buffer { bytes } => writer.write_all(bytes),
@@ -1376,6 +1377,7 @@ fn write_metafiles(
 
 fn exit_or_watch(code: u8, watch: bool) -> ! {
     if watch {
+        Output::report_lost_result();
         // the watcher thread will exit the process. `std::thread::sleep`
         // accepts arbitrarily large Durations on every supported platform
         // (the stdlib loops internally where the OS primitive is narrower),

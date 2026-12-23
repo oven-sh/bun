@@ -145,6 +145,9 @@ pub(super) fn print_outcome(
         LineFormat::Json,
         &mut json_reports,
     );
+    if !json_reports.is_empty() {
+        Output::stdout_is_the_result();
+    }
     Output::writer().write_all(&json_reports);
     Output::flush();
 

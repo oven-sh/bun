@@ -8725,11 +8725,12 @@ const b = (x: mixed): implies x is { a: () => void } => true;
         "e.ts": 'import source a from "a";\n',
         "e.md": '```mts\nimport source a from "a";\n```\n',
         "f.cjs": "import.meta;\nfor await (a of b);\n",
+        "g": '#!/usr/bin/env tsx\nimport source a from "a";\n',
       };
       const names = Object.keys(files);
       const spaced = Object.fromEntries(Object.entries(files).map(([name, it]) => [name, it.replace(" ", "  ")]));
       spaced["b.js.flow"] = "@a()()\nclass A {}\n";
-      spaced["c.svelte"] = files["c.svelte"].replace("import", "import ");
+      for (const name of ["c.svelte", "g"] as const) spaced[name] = files[name].replace("import", "import ");
       const result = await format(spaced, ["--plugin", "prettier-plugin-svelte", ...names], { reads: names });
       expect(result).toMatchObject({ files, exitCode: 0 });
       const comma = await format({ "a.tsx": "<p>{1, 2}</p>;\n", ".oxfmtrc.json": "{}" }, [], { reads: ["a.tsx"] });
@@ -8801,7 +8802,7 @@ const b = (x: mixed): implies x is { a: () => void } => true;
   });
 
   // As in Prettier's API. Its command line drops the option.
-  test("jsxBracketSameLine only applies to JSX, whatever bracketSameLine is, and oxfmt doesn't have it", async () => {
+  test("jsxBracketSameLine only applies to JSX, whatever bracketSameLine is, and oxfmt's config doesn't have it", async () => {
     const element = (end: string) => `<div\n  aaaaaaaaaaaa="1"\n  bbbbbbbbbbbb="2"${end}\n  a\n</div>`;
     const files = {
       "a.jsx": `${element(">")};\n`,
@@ -8817,6 +8818,7 @@ const b = (x: mixed): implies x is { a: () => void } => true;
       const unformatted = { "a.jsx": files["a.jsx"].replace("  a\n", "a\n"), ".prettierrc": config };
       expect((await format(unformatted, ["a.jsx"], { reads: ["a.jsx"] })).files).toEqual({ "a.jsx": files["a.jsx"] });
       expect(await different({ ...files, ".oxfmtrc.json": config }, names)).toEqual(["a.jsx", "b.html"]);
+      expect(await different({ ...files, ".oxfmtrc.json": config }, ["--jsx-bracket-same-line", ...names])).toEqual([]);
     }
   });
 

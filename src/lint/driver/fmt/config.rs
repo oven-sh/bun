@@ -26,7 +26,7 @@ use bun_format::sort_imports::{Settings as SortSettings, SortImports};
 use bun_format::tailwind::Oxc;
 use bun_lint::glob::Picomatch;
 use bun_lint::json::{self, Notation};
-use bun_lint::language::PrettierParser;
+use bun_lint::language::{ParserChoice, PrettierParser};
 use bun_lint::linter::config::{glob_error, strings_of};
 use bun_lint::linter::write_json;
 use bun_lint::options::Json;
@@ -958,7 +958,16 @@ impl Config {
 #[derive(Default)]
 pub(crate) struct Resolved {
     pub(crate) options: FormatOptions,
+    /// How `options.parser` got its value.
+    pub(crate) parser_choice: ParserChoice,
     pub(crate) frontend: Frontend,
+}
+
+impl Resolved {
+    pub(crate) fn infer_parser(&mut self, parser: &[u8]) {
+        self.options.parser = Some(parser.into());
+        self.parser_choice = ParserChoice::Inferred;
+    }
 }
 
 /// What runs the formatter.
@@ -2094,9 +2103,9 @@ impl<'c> Configs<'c> {
             for it in config.overrides.iter().filter(matches_file) {
                 from_config.extend(it.settings.iter().map(|it| (&it.0[..], &it.1[..])));
             }
-            // oxfmt has no such option.
+            // oxfmt has no such options.
             if config.flavor == Flavor::Oxfmt {
-                from_config.retain(|it| it.0 != b"parser");
+                from_config.retain(|it| !matches!(it.0, b"parser" | b"jsxBracketSameLine"));
             }
         }
         let mut from_files: Vec<(&[u8], &[u8])> = Vec::new();
@@ -2154,7 +2163,10 @@ impl<'c> Configs<'c> {
         if is_oxfmt {
             check_widths(|name| all.iter().rfind(|it| it.0 == name).map(|it| it.1))?;
         }
-        let mut resolved = Resolved::default();
+        let mut resolved = Resolved {
+            parser_choice: ParserChoice::Named,
+            ..Resolved::default()
+        };
         let mut sort = SortSettings::default();
         let _ = resolved.options.set(b"filepath", path.unwrap_or_default());
         resolved.options.format_javascript = Some(super::format_block);
@@ -2318,7 +2330,7 @@ impl<'c> Configs<'c> {
             && resolved.options.parser.is_none()
             && let Some(parser) = path.and_then(super::files::parser_by_interpreter)
         {
-            let _ = resolved.options.set(b"parser", parser);
+            resolved.infer_parser(parser);
         }
         for name in &self.options.plugins {
             sort.add_plugin(name);

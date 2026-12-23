@@ -148,6 +148,17 @@ static AccessFaultSignal& accessFaultSignal(int signalNumber)
 }
 
 static constinit std::atomic<FaultHandler> firstFaultHandler;
+static constinit std::atomic<bool> expectsCompiledCode;
+
+void expectCompiledCode()
+{
+    expectsCompiledCode = true;
+}
+
+[[maybe_unused]] static bool runsCompiledCode()
+{
+    return JSC::AOT::Image::isRegistered() || expectsCompiledCode.load();
+}
 
 static AccessFaultSignal* findAccessFaultSignalOfCompiledCode(int signalNumber)
 {
@@ -494,7 +505,7 @@ template<LibcFunction function>
 static int setSignalMask(int how, const sigset_t* set, sigset_t* previousSet)
 {
     auto* next = findNextDefinition<int(int, const sigset_t*, sigset_t*)>(function);
-    if (!set || how == SIG_UNBLOCK || !JSC::AOT::Image::isRegistered()) [[likely]]
+    if (!set || how == SIG_UNBLOCK || !runsCompiledCode()) [[likely]]
         return next(how, set, previousSet);
     sigset_t withoutAccessFaults = *set;
     sigdelset(&withoutAccessFaults, SIGSEGV);
@@ -504,7 +515,7 @@ static int setSignalMask(int how, const sigset_t* set, sigset_t* previousSet)
 
 static int holdSignal(int signalNumber)
 {
-    if ((signalNumber == SIGSEGV || signalNumber == SIGBUS) && JSC::AOT::Image::isRegistered()) [[unlikely]]
+    if ((signalNumber == SIGSEGV || signalNumber == SIGBUS) && runsCompiledCode()) [[unlikely]]
         return 0;
     return findNextDefinition<int(int)>(LibcFunction::Sighold)(signalNumber);
 }
@@ -513,7 +524,7 @@ static int holdSignal(int signalNumber)
 template<LibcFunction function>
 static int setSignalMaskBits(int bits)
 {
-    if (JSC::AOT::Image::isRegistered()) [[unlikely]]
+    if (runsCompiledCode()) [[unlikely]]
         bits &= ~(1 << (SIGSEGV - 1) | 1 << (SIGBUS - 1));
     if (auto* next = findNextDefinition<int(int)>(function)) [[likely]]
         return next(bits);
@@ -650,7 +661,7 @@ LIBC_FUNCTION int sigsetmask(int bits) LIBC_THROW
 extern "C" void* Bun__FFI__replaceSignalFunction(void* function)
 {
 #if DEFINES_SIGNAL_FUNCTIONS_OF_LIBC
-    if (!JSC::AOT::Image::isRegistered()) [[likely]]
+    if (!Bun::runsCompiledCode()) [[likely]]
         return function;
     for (size_t i = 0; i < Bun::numberOfLibcFunctions; i++) {
         if (function == Bun::findNextDefinition<void>(static_cast<Bun::LibcFunction>(i)))

@@ -233,16 +233,28 @@ export class Trips {
     return reachedFrom(direct, f => callers.get(f) ?? []);
   }
 
+  #makesTrip = (i: Instr, travelers: Set<Instance>) =>
+    this.#callsEngine(i) || this.#callees(i).some(f => travelers.has(f));
+
+  /** Whether most of its loops make a trip in each turn. */
+  mostlyLoopOverTrips() {
+    const travelers = this.#travelers();
+    const [loops, withTrip] = [new Set<Node>(), new Set<Node>()];
+    for (const i of this.#own)
+      for (const loop of outward(i.node).filter(isLoop))
+        if ((loops.add(loop), this.#makesTrip(i, travelers) && this.#isRegular(i, loop))) withTrip.add(loop);
+    return withTrip.size > loops.size / 2;
+  }
+
   /** Whether a loop, a recursion or the callback of a method like `map` mostly runs without a trip, and so may take long. */
   leaveRoomToCompute() {
     const travelers = this.#travelers();
-    const makesTrip = (i: Instr) => this.#callsEngine(i) || this.#callees(i).some(f => travelers.has(f));
     const loops = new Map<Node, Instr[]>();
     for (const i of this.#own) for (const n of outward(i.node).filter(isLoop)) loops.getOrInsert(n, []).push(i);
     for (const [loop, instrs] of loops) {
       // If the program itself yields what a loop awaits, it has another loop for that.
       const isIdle = loop.await || READS_ARGUMENTS.test(this.#source.slice(loop.start, loop.body.start));
-      if (isIdle || instrs.some(i => makesTrip(i) && this.#isRegular(i, loop))) loops.delete(loop);
+      if (isIdle || instrs.some(i => this.#makesTrip(i, travelers) && this.#isRegular(i, loop))) loops.delete(loop);
     }
 
     const stayingIn = (calls: Instr[]) => calls.flatMap(this.#callees).filter(f => !f.fn.prelude && !travelers.has(f));

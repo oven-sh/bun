@@ -321,7 +321,10 @@ function reasonForSystem(source: string, plan: Plan, options: CompileOptions) {
   if (plan.errors.length || USES_NO_HEAP.test(source)) return;
   const trips = new Trips(plan);
   let use = trips.certainUse() ?? trips.certainServer();
-  if (!use || trips.leaveRoomToCompute()) use = trips.lightServer(() => wholeLibrary(options));
+  // A call of bun:ffi takes a tenth of the time without a trip.
+  const callsLibrary = () =>
+    !options.without?.includes("ffi") && source.includes('"bun:ffi"') && trips.mostlyLoopOverTrips();
+  if (!use || (trips.leaveRoomToCompute() && !callsLibrary())) use = trips.lightServer(() => wholeLibrary(options));
   if (!use) return;
   return `a host API that would start the engine\n  in ${locate(plan, plan.inference.snapshot.source, use)}`;
 }

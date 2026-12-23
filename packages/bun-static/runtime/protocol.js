@@ -80,6 +80,8 @@ const Op = {
   OWN: 58,
   /** Whether a transfer has to leave a buffer attached. */
   STAYS: 59,
+  /** Native code calls the program. See static_tier/outings.h. */
+  VISIT: 60,
 };
 /** The methods of the engine's arrays that static code runs itself. */
 const Walk = { forEach: 1, map: 2, filter: 3, some: 4, every: 5, find: 6, findIndex: 7, reduce: 8 };

@@ -516,6 +516,8 @@ static void verify_exit(void);
   if (getenv(names.statistics)) fprintf(stderr, "collections: %lu\n", collections);
   if (const char* wanted = finished_tours ? getenv(names.statistics) : nullptr; wanted && !strcmp(wanted, "tours")) fprintf(stderr, "tours: %lu\n", finished_tours);
   if (program.has_system) Natives::Processes::finish(), Natives::Threads::finish();
+  // A library may have used at_quick_exit.
+  if (Foreign::posts) quick_exit(code);
   verify_exit();
   _exit(code);
 }
@@ -549,6 +551,8 @@ BEGIN_UNSANITIZED
 END_UNSANITIZED
 #include "webassembly.h"
 #include "parcels.h"
+#include "outings.h"
+#include "foreign.h"
 
 // Inlined, this would leave foreign addresses in registers, which the program's outer frames would save. Returns the inspector's seed.
 OUTLINE u32 prepare_start(void) {

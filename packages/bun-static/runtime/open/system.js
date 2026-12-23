@@ -1042,6 +1042,11 @@ const SYSTEM = {
   original: path => ORIGINALS[path] ?? engine("original", path),
   /** One of OPERATIONS in engine.js. */
   engine: (...args) => engine(...args),
+  /** Serves the engine until the native code that has called it returns. See static_tier/outings.h. */
+  awaitReturn: () => (giveContext(), $c_host_text("return"), send(undefined), awaitEngine()),
+  /** Changes an own property even if it is read-only, as native code can. */
+  overwrite: (o, key, value) =>
+    void $c_dyn_put($any(o), textOnly(key), $any(value), $c_dyn_flags($any(o), textOnly(key))),
   beginSetup: () => (beginSetup(), void making++),
   endSetup: () => (making--, $c_end_setup()),
   beginMaking: () => void making++,

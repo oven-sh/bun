@@ -901,6 +901,7 @@ static void mark_roots(Marker& m, P frame) {
   mark_variables(m);
   if (the_bridge) mark_bridge(m);
   if (HAS_WASM) mark_running_wasm(m);
+  if (UNLIKELY(Foreign::world)) Foreign::mark(m, frame);
   if (prebuild && !has_finished) mark_prebuild(m);
   // In a young collection of a check, this would hide a missing barrier.
   if (!HAS_PARTS && !m.is_young() && m.is_thorough() && !(m.reason & FOR_OWNERS)) mark_fixed_objects(m);
@@ -1099,6 +1100,7 @@ OUTLINE void mark_and_sweep(u32 reason) {
   if (shelf.length) sweep_shelf(m);
   review_shared_buffers(m);
   i64 windows = HAS_WASM ? review_wasm(m) : 0;
+  if (UNLIKELY(Foreign::world)) Foreign::review(m);
   if (reason & MOVING) Mover(m).run();
   if (HAS_WASM) follow_wasm_tables();
   if (STRESSING) verify_marks(m);

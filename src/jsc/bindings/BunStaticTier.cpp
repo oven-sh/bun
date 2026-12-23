@@ -2,6 +2,7 @@
 #include "root.h"
 #include "static_tier/natives/Natives.h"
 #include "static_tier/natives/Databases.h"
+#include "static_tier/natives/Foreign.h"
 
 #ifdef HAS_STATIC_TIER
 
@@ -83,6 +84,7 @@
 #include <link.h>
 #include <linux/userfaultfd.h>
 #include <sys/auxv.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/prctl.h>
@@ -175,6 +177,10 @@ namespace Bun::StaticTier {
 #include "static_tier/layout.h"
 
 static void *engineStack, *programStack;
+// Where native code that has called back waits, if any does. See outings.h.
+static void* foreignStack;
+// The thread's stack is free below this.
+static ALWAYS_INLINE void* threadStack() { return foreignStack && foreignStack < engineStack ? foreignStack : engineStack; }
 static int argumentCount;
 static bool isBeforeMain;
 static char** arguments;
@@ -227,7 +233,7 @@ void Natives::onThreadStack(void (*run)(void*), void* argument)
         void *argument, *stack;
     } call;
     call = { run, argument, nullptr };
-    switchStack(&call.stack, engineStack, [] { return call.run(call.argument), call.stack; });
+    switchStack(&call.stack, threadStack(), [] { return call.run(call.argument), call.stack; });
 }
 
 #if ASSERT_ENABLED
@@ -414,7 +420,7 @@ static void enterImage(decltype(&Fast::start) start)
     forgetAssertNoGC();
 #endif
     if (program.has_system)
-        Natives::Processes::beforeEngine();
+        Natives::Foreign::saveSignalHandlers(), Natives::Processes::beforeEngine();
     Bun::suspendFirstFaultHandler();
     awaitsEngine = true;
 }

@@ -332,7 +332,8 @@ function countLines(text: string) {
 /** As much of the library as the program may reach, or else all of it. The rest is left to the engine. */
 export function systemLibrary(text?: string, options?: LibraryOptions): SystemLibrary {
   const shares = options?.allowCodeFromDisk && !options.without?.includes("sharing");
-  const marks = options?.allowCodeFromDisk ? `\n__readsDisk ${shares ? "__sharesObjects" : ""}` : "";
+  let marks = options?.allowCodeFromDisk ? `\n__readsDisk ${shares ? "__sharesObjects" : ""}` : "";
+  if (options?.without?.includes("ffi")) marks += "\n__withoutFFI";
   const program = text === undefined || options?.precompiles ? undefined : new ProgramText(text + marks);
   const directory = options && !shares && !options.without?.includes("precompiled") && product("library");
   const catalog: FixedCatalog = directory

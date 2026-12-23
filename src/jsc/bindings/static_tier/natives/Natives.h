@@ -177,7 +177,7 @@ template<typename T> struct Handles {
 using Offer = Function<JSC::JSValue(JSC::JSGlobalObject*)>;
 inline uint64_t offer(Offer&& make) { return Handles<Offer>::add(std::make_unique<Offer>(WTF::move(make))); }
 
-#define STATIC_NATIVE_AREAS(X) X(Loop) X(Files) X(Compression) X(Processes) X(Network) X(Utilities) X(Services) X(Servers) X(Web) X(Console) X(Modules) X(Intl) X(Databases) X(Crypto) X(KeyObjects) X(WebCrypto) X(Threads)
+#define STATIC_NATIVE_AREAS(X) X(Loop) X(Files) X(Compression) X(Processes) X(Network) X(Utilities) X(Services) X(Servers) X(Web) X(Console) X(Modules) X(Intl) X(Databases) X(Crypto) X(KeyObjects) X(WebCrypto) X(Threads) X(Foreign)
 #define X(area)                    \
     namespace area {               \
     std::span<const Native> all(); \

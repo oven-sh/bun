@@ -7,7 +7,7 @@ using JSC::JSObject, JSC::JSValue;
 
 // As in protocol.js.
 enum class Tag { Undefined, Null, False, True, Number, String, BigInt, Symbol, Host, HostFunction, Static, Shared, HostLarge, SomeObject, Builtin, End, Record = 40, List };
-enum { RETURN_OP, THROW_OP, CALL_OP = 8, NEW_OP, INSPECT_OP = 20, TICK_OP = 31, SETTLED_OP = 33 };
+enum { RETURN_OP, THROW_OP, CALL_OP = 8, NEW_OP, INSPECT_OP = 20, TICK_OP = 31, SETTLED_OP = 33, VISIT_OP = 60 };
 enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 // The operations and the kinds of object that are handled here. engine.js has the others.
 enum class Word { Return, Throw, Inherit, List, Get, Set, Call, UsualObject, Object, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
@@ -27,6 +27,9 @@ constexpr i64 ANCHOR_CREDIT = 1 << 15, MAX_WEAK_KEYS = 1 << 15;
 // In place of the node of an object that only the tables hold, and that no edge starts or ends at.
 constexpr i32 ISOLATED = 1;
 constexpr u32 UNMARKED = 256;
+
+// See place_of_addressed. The innermost frame is last.
+template<typename Buffer> struct Addressed { u64 frame, returns_to, site; Buffer buffer; };
 
 struct Bridge {
   // A number, or a string or buffer.
@@ -127,9 +130,7 @@ struct Bridge {
   // See anchor_wrapper.
   HashMap<u64, JSC::Strong<JSObject>> anchored;
   WTF::Vector<u64> loosened;
-  // See keep_addressed. The innermost frame is last.
-  struct Addressed { u64 frame, returns_to, site; JSC::Strong<JSObject> buffer; };
-  WTF::Vector<Addressed> addressed, addressed_by_modules;
+  WTF::Vector<Addressed<JSC::Strong<JSObject>>> addressed, addressed_by_modules;
   // See keep_recent_bytes. The keys are the addresses of the bytes.
   struct Storage { RefPtr<JSC::ArrayBuffer> buffer; JSC::Strong<JSObject> view; };
   HashMap<void*, Storage> recent_bytes, earlier_bytes;
@@ -354,6 +355,32 @@ RARE Ref<JSC::ArrayBuffer> share_wasm_bytes(P bytes, Ref<JSC::ArrayBuffer>&&);
 static JSValue real_wasm_memory(JSC::JSGlobalObject*, u64 address);
 }
 }
+
+// See foreign.h and outings.h.
+namespace Foreign {
+NO_ROOT struct World* world;
+// It is there from the first call of native code on.
+NO_ROOT struct Posts* posts;
+RARE UNSANITIZED void mark(Marker&, P frame);
+RARE void review(Marker&);
+RARE void interrupt_outing(void);
+
+// A call of native code that has not returned.
+NO_ROOT struct Outing {
+  Outing* outer;
+  const void* action;
+  u64 frame;
+  // What the engine was doing when the program last ran.
+  void *entry = nullptr, *engine_stack = nullptr;
+  u64 jobs = 0, offer = 0;
+  V error = 0;
+  // Whether the program waits for nothing but the native code, and so can take no message from the engine.
+  B waits_alone = true, has_returned = false, has_failed = false;
+}* outing;
+
+// Before the engine turns to the program.
+INLINE void get_attention(void) { if (UNLIKELY(outing) && outing->waits_alone) interrupt_outing(); }
+}
 using namespace WebAssembly::Exported;
 #define HAS_WASM UNLIKELY(WebAssembly::world)
 extern "C" size_t Bun__StaticWeb__contentSize(JSC::EncodedJSValue, size_t last = SIZE_MAX);
@@ -446,8 +473,7 @@ INLINE B hands_back(JSObject* o) { return UNLIKELY(o->type() == JSC::JSDateType 
 // `ptr` of bun:ffi keeps a buffer until its caller returns, or calls it from the same place again. To FFIPointerRoots, all static code is one such place.
 
 // The frames below that address have returned.
-OUTLINE UNSANITIZED void drop_addressed(u64 innermost) {
-  auto& all = BRIDGE.addressed;
+OUTLINE UNSANITIZED void drop_addressed(auto& all, u64 innermost) {
   while (all.size() && (all.last().frame < innermost || return_address((u64*)all.last().frame) != all.last().returns_to)) all.removeLast();
 }
 // Programs also collect addresses in a loop or a callback, and count on Bun being slow to reuse small buffers. Here that is quick.
@@ -464,20 +490,24 @@ static void keep_recent_bytes(JSObject* o) {
   if (BRIDGE.recent_bytes.set((void*)bytes.data(), WTF::move(storage)).isNewEntry) BRIDGE.recent_size += 128 + bytes.size();
 }
 OUTLINE void drop_recent_bytes(void) { BRIDGE.recent_bytes.clear(), BRIDGE.earlier_bytes.clear(), BRIDGE.recent_size = 0; }
-OUTLINE void keep_addressed(JSObject* buffer) {
-  keep_recent_bytes(buffer);
+// Where to keep the buffer for the innermost function of the program above that frame, if there is one.
+template<typename Buffer> INLINE Buffer* place_of_addressed(WTF::Vector<Addressed<Buffer>>& by_functions, WTF::Vector<Addressed<Buffer>>& by_modules, void* from) {
   u64 frame = 0, site = 0;
   B is_module = false;
   each_return(32, [&](u32 pc, u64 fp) {
     if (!frame) each_frame(pc, [&](const Frame& f) { if (!frame && !(f.flags & (UNSEEN | OF_BUILTIN)) && f.action != DOES_TAIL_CALL) frame = fp, site = pc, is_module = !f.end; });
-  }, (u64*)programStack + SAVED_FRAME);
+  }, from);
   if (auto* text = innermost_evaluation; text && (!frame || text->frame < frame)) frame = text->frame, site = (u64)text->instruction, is_module = false;
-  if (!frame) return;
-  drop_addressed(frame);
+  if (!frame) return nullptr;
+  drop_addressed(by_functions, frame);
   // The statements of a module may be in several procedures, so its buffers stay until the turn ends.
-  auto& all = is_module ? BRIDGE.addressed_by_modules : BRIDGE.addressed;
-  for (u64 n = all.size(); n-- && (is_module || all[n].frame == frame);) if (all[n].site == site) return all[n].buffer.set(buffer->vm(), buffer);
-  all.append({ frame, return_address((u64*)frame), site, { buffer->vm(), buffer } });
+  auto& all = is_module ? by_modules : by_functions;
+  for (u64 n = all.size(); n-- && (is_module || all[n].frame == frame);) if (all[n].site == site) return &all[n].buffer;
+  return all.append({ frame, return_address((u64*)frame), site, {} }), &all.last().buffer;
+}
+OUTLINE void keep_addressed(JSObject* buffer) {
+  keep_recent_bytes(buffer);
+  if (auto* kept = place_of_addressed(BRIDGE.addressed, BRIDGE.addressed_by_modules, (u64*)programStack + SAVED_FRAME)) kept->set(buffer->vm(), buffer);
 }
 INLINE B takes_address(JSValue x) {
   auto* f = x.isCell() && x.asCell()->type() == JSC::JSFunctionType ? uncheckedDowncast<JSC::JSFunction>(x) : nullptr;
@@ -646,7 +676,7 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
     }
     if (values.hasOverflowed()) die("out of memory");
   }
-  if (UNLIKELY(BRIDGE.addressed.size())) drop_addressed((u64)programStack);
+  if (UNLIKELY(BRIDGE.addressed.size())) drop_addressed(BRIDGE.addressed, (u64)programStack);
   if (UNLIKELY(BRIDGE.dropped_bytes > 16 << 20) && !(flags & IS_QUESTION) && !BRIDGE.start) free_released();
   if (UNLIKELY(!BRIDGE.sentinel)) find_collected();
   if (std::exchange(BRIDGE.has_promises, false)) {
@@ -747,6 +777,7 @@ INLINE u64 room_to_cross(JSValue x) {
 RARE B program_has_room(u64 bytes) {
   if (bytes >= HEAP_END) return false;
   if (!STRESSING && !lacks_pages_for(bytes + ROOM_FOR_ERROR)) return true;
+  Foreign::get_attention();
   void* waiting = engineStack;
   BRIDGE.wanted_room = bytes, switchStack(&engineStack, nullptr, [] { return programStack; });
   return engineStack = waiting, has_room(bytes);
@@ -895,7 +926,7 @@ static JSValue await_reply(void* (*start)()) {
   auto* realm = BRIDGE.realm;
   auto scope = DECLARE_THROW_SCOPE(realm->vm());
   BRIDGE.depth++, BRIDGE.late_turns = 0;
-  switchStack(&engineStack, start == serve ? nullptr : programStack, start);
+  switchStack(&engineStack, start == serve ? foreignStack : programStack, start);
   if (!--BRIDGE.depth && realm->microtaskQueue().isEmpty()) {
     if (!BRIDGE.keeps_wrappers && !BRIDGE.may_tie) end_round();
     BRIDGE.addressed_by_modules.shrink(0);
@@ -930,6 +961,7 @@ BINDING(connect) {
   BRIDGE.hosts.grow(1), BRIDGE.members.grow(512);
   WTF::getTimeZoneOverride(BRIDGE.first_zone);
   Bun::resumeFirstFaultHandler();
+  Natives::Foreign::restoreSignalHandlers();
   Natives::Loop::followEngine();
   BRIDGE.limit = ARGUMENT((int)Part::Count).asNumber();
   BRIDGE.is_tracing = ARGUMENT((int)Part::Count + 1).isTrue();
@@ -976,6 +1008,8 @@ INLINE JSValue make_request(JSC::JSGlobalObject* realm, i32 op, u64 count, auto 
   // An overflow between a request and its reply would leave the program waiting in the wrong call.
   if ((P)currentStackPointer() < (P)realm->vm().softStackLimit() + StaticTierGuard::roomForRequest) return JSC::throwStackOverflowError(realm, scope), JSValue();
   if (BRIDGE.is_answering) return JSC::throwTypeError(realm, scope, "Statically compiled code cannot be called here"_s), JSValue();
+  Foreign::get_attention();
+  RETURN_IF_EXCEPTION(scope, {});
   // No request of the program ends behind what a job of the engine does to a copy. That may still be reading its operands.
   if (UNLIKELY(BRIDGE.lent | BRIDGE.loans.size()) && !BRIDGE.depth && !BRIDGE.start && (op < NEW_OP || (op >= TICK_OP && op <= SETTLED_OP))) reclaim(0, 0);
   u64 room = 0;
@@ -1288,7 +1322,7 @@ static void host_text(P s) {
 static void host_bytes(P bytes) { host_text(bytes); }
 static void host_switch(u64 jobs, u64 ticks, u64 flags) {
   BRIDGE.jobs = jobs, BRIDGE.ticks = ticks, BRIDGE.flags = flags, BRIDGE.turns++;
-  switchStack(&programStack, engineStack, serve);
+  switchStack(&programStack, threadStack(), serve);
   while (UNLIKELY(BRIDGE.wanted_room)) {
     if (STRESSING && (provoke(), until_collection < 0)) collect(AMID_OBJECT);
     has_room(std::exchange(BRIDGE.wanted_room, 0)), switchStack(&programStack, nullptr, [] { return engineStack; });
@@ -1346,7 +1380,7 @@ static B host_has_other_zone(void) {
 static i64 host_microtasks(void) { return !is_connected() ? -1 : BRIDGE.realm->microtaskQueue().size(); }
 static B host_has_server(void) { return Natives::Loop::hasServer(); }
 static B host_is_serving(void) { return Natives::Loop::isServing(); }
-static B host_may_pause(void) { return Natives::Guest::isCalledByLoop && BRIDGE.depth == 1; }
+static B host_may_pause(void) { return Natives::Guest::isCalledByLoop && BRIDGE.depth == 1 && !Foreign::outing; }
 INLINE Bun::JSNextTickQueue* tick_queue(void) { return is_connected() ? uncheckedDowncast<Zig::GlobalObject>(BRIDGE.realm)->m_nextTickQueue.get() : nullptr; }
 static B host_has_ticks(void) { return tick_queue() && !tick_queue()->isEmpty(); }
 static B host_runs_ticks(void) { return tick_queue() && tick_queue()->isRunning(); }

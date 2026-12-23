@@ -20,6 +20,8 @@ void handleAccessFaultsFirstWith(FaultHandler);
 // Around the start of the engine, whose action would otherwise come before that handler.
 void suspendFirstFaultHandler();
 void resumeFirstFaultHandler();
+// The program may start the engine later, so a library must not block these signals from now on.
+void expectCompiledCode();
 #endif
 
 void setDefaultSignalAction(int signalNumber);

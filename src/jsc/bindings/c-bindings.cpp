@@ -818,6 +818,35 @@ extern "C" void onExitSignal(int sig)
     bun_restore_stdio();
     Bun__raiseDefaultAction(sig);
 }
+
+static bool hasNotedTermiosEarly[3];
+
+#if OS(LINUX)
+// For statically compiled code that calls a library before bun_initialize_process(), which may never come.
+extern "C" void bun_note_terminals_early()
+{
+    for (int fd = 0; fd < 3; fd++) {
+        // Then uv_tty_reset_mode() has the first state.
+        if (bun_stdio_modified[fd])
+            return;
+    }
+    bool anyTTYs = false;
+    for (int fd = 0; fd < 3; fd++) {
+        if (bun_stdio_tty[fd] || tcgetattr(fd, &termios_to_restore_later[fd]))
+            continue;
+        bun_stdio_tty[fd] = 1;
+        anyTTYs = hasNotedTermiosEarly[fd] = true;
+    }
+    for (int sig : { SIGTERM, SIGINT }) {
+        struct sigaction sa;
+        if (!anyTTYs || sigaction(sig, nullptr, &sa) || sa.sa_handler != SIG_DFL)
+            continue;
+        sa.sa_flags = SA_RESETHAND;
+        sa.sa_handler = onExitSignal;
+        sigaction(sig, &sa, nullptr);
+    }
+}
+#endif
 #endif
 
 #if OS(WINDOWS)
@@ -930,7 +959,7 @@ extern "C" void bun_initialize_process()
             int err = 0;
 
             do {
-                err = tcgetattr(fd, &termios_to_restore_later[fd]);
+                err = hasNotedTermiosEarly[fd] ? 0 : tcgetattr(fd, &termios_to_restore_later[fd]);
             } while (err == -1 && errno == EINTR);
 
             if (err == 0) [[likely]] {

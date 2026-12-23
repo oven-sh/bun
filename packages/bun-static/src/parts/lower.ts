@@ -125,6 +125,8 @@ const OF_RUNTIME: Record<string, string> = {
   sqliteRows: "sqlite_rows",
   sqliteBind: "sqlite_bind",
   sqliteBindAll: "sqlite_bind_all",
+  foreign: "foreign",
+  outing: "outing",
 };
 function numberOfNative(name: string) {
   if (!SYSTEM_NATIVES.has(name)) throw new Error("this Bun has no native function " + name);

@@ -37,6 +37,8 @@ namespace Bun {
 
 using SignalHandler = void (*)(int);
 
+constinit std::atomic<void*> returnAddressOfLibraries;
+
 #if DEFINES_SIGNAL_FUNCTIONS_OF_LIBC
 
 enum class LibcFunction : uint8_t {
@@ -96,6 +98,11 @@ static ALWAYS_INLINE bool isInExecutable(void* address)
     return reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(__executable_start) < static_cast<uintptr_t>(_end - __executable_start);
 }
 
+static ALWAYS_INLINE bool isOwnCall(void* returnAddress)
+{
+    return isInExecutable(returnAddress) && returnAddress != returnAddressOfLibraries.load(std::memory_order_relaxed);
+}
+
 #else // !DEFINES_SIGNAL_FUNCTIONS_OF_LIBC
 
 static void findDefinitionsForSignalHandler() {}
@@ -148,6 +155,17 @@ static AccessFaultSignal& accessFaultSignal(int signalNumber)
 }
 
 static constinit std::atomic<FaultHandler> firstFaultHandler;
+static constinit std::atomic<bool> expectsCompiledCode;
+
+void expectCompiledCode()
+{
+    expectsCompiledCode = true;
+}
+
+[[maybe_unused]] static bool runsCompiledCode()
+{
+    return JSC::AOT::Image::isRegistered() || expectsCompiledCode.load();
+}
 
 static AccessFaultSignal* findAccessFaultSignalOfCompiledCode(int signalNumber)
 {
@@ -494,7 +512,7 @@ template<LibcFunction function>
 static int setSignalMask(int how, const sigset_t* set, sigset_t* previousSet)
 {
     auto* next = findNextDefinition<int(int, const sigset_t*, sigset_t*)>(function);
-    if (!set || how == SIG_UNBLOCK || !JSC::AOT::Image::isRegistered()) [[likely]]
+    if (!set || how == SIG_UNBLOCK || !runsCompiledCode()) [[likely]]
         return next(how, set, previousSet);
     sigset_t withoutAccessFaults = *set;
     sigdelset(&withoutAccessFaults, SIGSEGV);
@@ -504,7 +522,7 @@ static int setSignalMask(int how, const sigset_t* set, sigset_t* previousSet)
 
 static int holdSignal(int signalNumber)
 {
-    if ((signalNumber == SIGSEGV || signalNumber == SIGBUS) && JSC::AOT::Image::isRegistered()) [[unlikely]]
+    if ((signalNumber == SIGSEGV || signalNumber == SIGBUS) && runsCompiledCode()) [[unlikely]]
         return 0;
     return findNextDefinition<int(int)>(LibcFunction::Sighold)(signalNumber);
 }
@@ -513,7 +531,7 @@ static int holdSignal(int signalNumber)
 template<LibcFunction function>
 static int setSignalMaskBits(int bits)
 {
-    if (JSC::AOT::Image::isRegistered()) [[unlikely]]
+    if (runsCompiledCode()) [[unlikely]]
         bits &= ~(1 << (SIGSEGV - 1) | 1 << (SIGBUS - 1));
     if (auto* next = findNextDefinition<int(int)>(function)) [[likely]]
         return next(bits);
@@ -576,14 +594,14 @@ extern "C" void __wrap_abort()
 
 CALLER_CHECKING_LIBC_FUNCTION int sigaction(int signalNumber, const struct sigaction* __restrict action, struct sigaction* __restrict previousAction) LIBC_THROW
 {
-    if (Bun::isInExecutable(__builtin_return_address(0))) [[likely]]
+    if (Bun::isOwnCall(__builtin_return_address(0))) [[likely]]
         return Bun::callLibcSigaction(signalNumber, action, previousAction);
     return Bun::setSignalAction(signalNumber, action, previousAction);
 }
 
 CALLER_CHECKING_LIBC_FUNCTION Bun::SignalHandler signal(int signalNumber, Bun::SignalHandler handler) LIBC_THROW
 {
-    if (Bun::isInExecutable(__builtin_return_address(0))) [[likely]]
+    if (Bun::isOwnCall(__builtin_return_address(0))) [[likely]]
         return Bun::callLibcSignal(signalNumber, handler);
     return Bun::setSignalHandler(signalNumber, handler);
 }
@@ -615,14 +633,14 @@ LIBC_FUNCTION int sigignore(int signalNumber) LIBC_THROW
 
 CALLER_CHECKING_LIBC_FUNCTION int pthread_sigmask(int how, const sigset_t* __restrict set, sigset_t* __restrict previousSet) LIBC_THROW
 {
-    if (Bun::isInExecutable(__builtin_return_address(0))) [[likely]]
+    if (Bun::isOwnCall(__builtin_return_address(0))) [[likely]]
         return Bun::findNextDefinition<int(int, const sigset_t*, sigset_t*)>(Bun::LibcFunction::PthreadSigmask)(how, set, previousSet);
     return Bun::setSignalMask<Bun::LibcFunction::PthreadSigmask>(how, set, previousSet);
 }
 
 CALLER_CHECKING_LIBC_FUNCTION int sigprocmask(int how, const sigset_t* __restrict set, sigset_t* __restrict previousSet) LIBC_THROW
 {
-    if (Bun::isInExecutable(__builtin_return_address(0))) [[likely]]
+    if (Bun::isOwnCall(__builtin_return_address(0))) [[likely]]
         return Bun::findNextDefinition<int(int, const sigset_t*, sigset_t*)>(Bun::LibcFunction::Sigprocmask)(how, set, previousSet);
     return Bun::setSignalMask<Bun::LibcFunction::Sigprocmask>(how, set, previousSet);
 }
@@ -650,7 +668,7 @@ LIBC_FUNCTION int sigsetmask(int bits) LIBC_THROW
 extern "C" void* Bun__FFI__replaceSignalFunction(void* function)
 {
 #if DEFINES_SIGNAL_FUNCTIONS_OF_LIBC
-    if (!JSC::AOT::Image::isRegistered()) [[likely]]
+    if (!Bun::runsCompiledCode()) [[likely]]
         return function;
     for (size_t i = 0; i < Bun::numberOfLibcFunctions; i++) {
         if (function == Bun::findNextDefinition<void>(static_cast<Bun::LibcFunction>(i)))

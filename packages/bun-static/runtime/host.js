@@ -743,6 +743,8 @@ function serve(request, values) {
     case Op.SWEEP:
       // What was let go of would be traced again.
       return __open && (o ? collectsMuch() : usedPages());
+    case Op.VISIT:
+      return void (__open && SYSTEM_HOOKS.visit?.());
     case Op.REJECTIONS:
       // The first tick of all does not wait for the jobs. The engine asks again.
       if ($c_host_microtasks() > 0 || holdsRejections()) return;

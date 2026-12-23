@@ -195,6 +195,13 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
 - Cancelling one clone of a body that is still arriving does not wait for the other clone, unless the body is one of the engine's own.
 - [test/fuzzers/system/known.ts](test/fuzzers/system/known.ts) has smaller differences.
 
+### Native libraries
+
+In parts, `bun:ffi` needs no engine: `dlopen`, `linkSymbols`, `CFunction`, `JSCallback`, `ptr`, `read` and `CString`. Calls and callbacks go straight to and from the library, and no code is made for them.
+`toArrayBuffer` and `toBuffer` start the engine, since a buffer of the static heap cannot have its bytes elsewhere. So do invalid options, the types of Node-API, more than 1024 open callbacks, and `new BigUint64Array(1)`, unlike `new BigUint64Array(new ArrayBuffer(8))`. The other calls stay direct even then.
+If a callback handles a signal that arrives outside of a library's call, it runs as a task, and gets an empty `ucontext_t`.
+A program that spells `Bun.FFI` gets the engine's module, and so does any with `--without ffi`.
+
 ### Static workers
 
 With `--with workers`, the scripts of workers are compiled with the program, and neither they nor `node:worker_threads` need the engine.

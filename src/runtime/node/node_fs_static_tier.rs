@@ -759,6 +759,16 @@ extern "C" fn Bun__StaticWasm__file(path: Lent<u8>, found: &mut EmbeddedBytes) {
     }
 }
 
+/// The path from which to load a library, for `static_tier/natives/StaticForeign.cpp`.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticFiles__writeLibrary(name: Lent<u8>, path: &mut BunString) -> bool {
+    let Ok(written) = crate::jsc_hooks::resolve_embedded_file(name.get(), b"so") else {
+        return false;
+    };
+    *path = BunString::clone_utf8(written.as_ref().map_or(name.get(), |written| written));
+    true
+}
+
 /// The image of the engine's program, which has the code of its WebAssembly modules.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticWasm__image(found: &mut EmbeddedBytes) {

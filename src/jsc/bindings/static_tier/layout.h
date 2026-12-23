@@ -128,7 +128,8 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   \
   Y(X, guard) Y(X, census) Y(X, holds) Y(X, doubt) Y(X, doubt_function) Y(X, doubt_key) Y(X, doubt_site) Y(X, doubt_made) Y(X, doubt_calls) Y(X, doubt_entry) Y(X, doubt_frame) Y(X, doubt_exit) \
   Y(X, expect) Y(X, step) Y(X, end_step) Y(X, reveal) Y(X, variable) Y(X, checked_variable) Y(X, declare) Y(X, at_run_time) Y(X, use_function) Y(X, note_store) \
-  Y(X, bound) Y(X, stoppable_bound) Y(X, resolver) Y(X, reaction) Y(X, in_context) Y(X, tick) Y(X, wasm_export) Y(X, noting_get) Y(X, noting_get_computed) \
+  Y(X, bound) Y(X, stoppable_bound) Y(X, resolver) Y(X, reaction) Y(X, in_context) Y(X, tick) Y(X, wasm_export) Y(X, foreign_function) Y(X, foreign_ptr) Y(X, foreign_reader) Y(X, foreign_cstring) Y(X, foreign) Y(X, outing) \
+  Y(X, noting_get) Y(X, noting_get_computed) \
   Y(X, get_by_symbol) Y(X, set_by_symbol) Y(X, offer_by_symbol)
 #define PART_FUNCTION(X, name, ...) X(part_##name, writes)
 #define DATE_SHORTCUTS(Y, X, name, field) \
@@ -295,6 +296,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(u32_prototype, "pUint32Array.prototype") X(f32_prototype, "pFloat32Array.prototype") X(f64_prototype, "pFloat64Array.prototype") \
   X(data_view_prototype, "pDataView.prototype") X(async_iterator_symbol, "pSymbol.asyncIterator") X(own_async_iterator, "pAsyncGenerator.prototype[Symbol.asyncIterator]") \
   X(wasm_export, "qwasm_export 5 0") X(detached_key, "h$$detached") \
+  X(foreign_function, "qforeign_function 3 0") X(foreign_ptr, "qforeign_ptr 3 0") X(foreign_reader, "qforeign_reader 3 0") X(foreign_cstring, "qforeign_cstring 3 1") \
   X(buffer_prototype, "pBuffer.prototype") X(exec_key, "sexec") X(regexp_exec, "pRegExp#exec") X(in_context, "qin_context 2 0") X(resolver, "qresolver 2 0") X(reaction, "qreaction 5 0")
 
 #define RUNTIME_FUNCTIONS(X) \

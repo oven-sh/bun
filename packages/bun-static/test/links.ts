@@ -32,7 +32,7 @@ const used = all(source, /__system_provided\("([^"]+)"/g);
 for (const key of all(own.join("\n"), /^\$provide\w*\("([\w.]+\.(?:ts|cpp):\w+)"/gm).difference(used))
   faults.add("src/js no longer asks for " + key);
 const LEFT_TO_ENGINE =
-  /:(dgram\w+|createSocketPair|ChannelWrap|getnameinfo|globalChannel|hotReloadGeneration|windowsHandleToFd|moduleToForkInExecutable|createStreamIterEnabledFlag|binding)$/;
+  /:(dgram\w+|createSocketPair|ChannelWrap|getnameinfo|globalChannel|hotReloadGeneration|windowsHandleToFd|moduleToForkInExecutable|createStreamIterEnabledFlag|binding|printSource|cc)$/;
 /** For the members of "node:util" and "node:assert" that are the prelude's or the engine's. */
 const UNUSED_HELPERS =
   /:(myersDiff|diffNumbers|MIMEParams|MIMEType|jsFunctionPartialDeepStrictEqual|internalErrorName|internalErrorEntries|parseEnv|parseArgs|jsFunctionIsError)$/;

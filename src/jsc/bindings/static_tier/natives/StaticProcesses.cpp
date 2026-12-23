@@ -2,6 +2,7 @@
 #include "Natives.h"
 
 #ifdef HAS_STATIC_TIER
+#include "Foreign.h"
 
 #include "BunSignalActions.h"
 #include "BunTTYState.h"
@@ -139,8 +140,12 @@ void finish()
 
 static Value startupVariable(std::string name)
 {
-    const char* value = getenv(name.c_str());
-    return value ? Value(decode(value)) : Value();
+    name += '=';
+    for (char** it = Foreign::firstEnvironment(); *it; it++) {
+        if (!strncmp(*it, name.c_str(), name.size()))
+            return Value(decode(*it + name.size()));
+    }
+    return Value();
 }
 static List startupOptions()
 {
@@ -485,7 +490,7 @@ static std::vector<const char*> piecesOf(const std::string& text)
 static Value startChild(std::string path, std::string cwd, std::string arguments, bool inherits, std::string variables, Bytes stdio, bool detached, int64_t uid, int64_t gid, std::string cgroup)
 {
     auto argv = piecesOf(arguments), envp = piecesOf(variables);
-    for (char** it = environ; inherits && *it; it++) {
+    for (char** it = Foreign::firstEnvironment(); inherits && *it; it++) {
         if (!std::string_view(*it).starts_with("NODE_CHANNEL_"))
             envp.push_back(*it);
     }

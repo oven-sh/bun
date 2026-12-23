@@ -1360,6 +1360,61 @@ console.log(total);
 `,
 };
 
+// Each of these calls may run one of two functions, and none is in a loop. The report can say which functions only by
+// what is written at the call: `check` and `clean` name functions of main.ts, also in Sink, and `step` is a parameter
+// of a function of main.ts. `callback` and `done` are parameters too, but of a method that the parent of Sink calls and
+// of a function that main.ts gives away, and the calls in the package are not the program's.
+const choosesAmongFunctions: Files = {
+  "main.ts": `import { Writable } from "node:stream";
+import { pick } from "picks";
+type Pair = { check: (value: any) => boolean; clean: (value: any) => any };
+const makers: (() => Pair)[] = [
+  () => ({ check: (value: any) => "id" in value, clean: (value: any) => ({ id: value.id }) }),
+  () => ({ check: (value: any) => "name" in value, clean: (value: any) => ({ name: value.name }) }),
+];
+const { check, clean } = makers[0]!();
+const pair = makers[1]!();
+function pass(value: any) {
+  if (!check(value)) throw new Error("invalid");
+  return clean(value);
+}
+function passMember(value: any) {
+  return pair.check(value);
+}
+class Sink extends Writable {
+  _write(chunk: Buffer, encoding: string, callback: () => void) {
+    if (check(chunk)) throw new Error("invalid");
+    callback();
+  }
+}
+function write(chunk: Buffer, encoding: string, done: () => void) {
+  done();
+}
+function run(step: (value: any) => any, value: any) {
+  return step(value);
+}
+new Sink().write("a");
+new Writable({ write }).write("a");
+console.log(run(pass, { id: 1 }).id, run(passMember, { name: "a" }), run(pair.clean, { name: "a" }).name, pick(1));
+console.log(pick(2));
+`,
+  "node_modules/picks/package.json": JSON.stringify({
+    name: "picks",
+    version: "1.0.0",
+    type: "module",
+    main: "index.js",
+    types: "index.d.ts",
+  }),
+  "node_modules/picks/index.js": `const makers = [() => ({ clean: value => value + 1 }), () => ({ clean: value => value + 2 })];
+const { clean } = makers[0]();
+const other = makers[1]();
+export function pick(value) {
+  return clean(value) + other.clean(value);
+}
+`,
+  "node_modules/picks/index.d.ts": `export declare function pick(value: number): number;\n`,
+};
+
 const loadedAtRunTime: Files = {
   "main.ts": `const plugin = await import(String(process.argv));
 const { measure } = require(String(process.argv));
@@ -1545,7 +1600,7 @@ function nextStep(causes: Cause[]) {
   if (warnings === 1) return "1 warning: it slows down a loop. Fix it, then run this again.";
   if (!causes.every(needsNoFix)) return "No warnings. Each note says when a fix is worth it.";
   if (causes.length > 0)
-    return "Nothing to fix. The slower code runs once, reads each value once, costs little or belongs to Bun.";
+    return "Nothing to fix. The slower code runs once, reads each value once, costs little, or belongs to Bun or to a package.";
   return "Nothing to fix. The compiler found no slow code.";
 }
 
@@ -1784,6 +1839,30 @@ describe.concurrent("--explain", () => {
     slot(async () => {
       const { lines } = await explain(twoListsOnOneLine);
       expect(entriesIn(lines).map(([, place]) => place!.trim())).toEqual(["at main.ts:4:14", "at main.ts:4:57"]);
+    }));
+
+  // Nothing of a function that is called by value is copied into its caller, which can cost more than the function does.
+  // So no such call "costs little", and one that looks like a call of the program's own functions is listed.
+  test("a call of one of several functions is listed outside a loop where the functions look like the program's", () =>
+    slot(async () => {
+      const { causes } = await explain(choosesAmongFunctions);
+      const calls = causes.filter(cause => cause.why === "many-functions" && cause.runs === "per-call");
+      const fix = "Call each function by its name, for example in a switch";
+      const toList = `Only worth it if this code runs a lot. ${fix}`;
+      const toLeave = `Nothing to fix if the functions belong to Bun, Node.js or a package. Otherwise it's only worth it if this code runs a lot. ${fix}`;
+      expect(calls.map(cause => `${lineOf(cause)}: ${cause.fix}`).sort()).toEqual(
+        [
+          `main.ts:11: ${toList}`,
+          `main.ts:12: ${toList}`,
+          `main.ts:15: ${toList}`,
+          `main.ts:19: ${toList}`,
+          `main.ts:20: ${toLeave}`,
+          `main.ts:24: ${toLeave}`,
+          `main.ts:27: ${toList}`,
+          "node_modules/picks/index.js:5: Nothing to fix. Only the author of 'picks' can change this",
+          "node_modules/picks/index.js:5: Nothing to fix. Only the author of 'picks' can change this",
+        ].sort(),
+      );
     }));
 
   test("a loop that calls into a module that is loaded at run time is listed", () =>

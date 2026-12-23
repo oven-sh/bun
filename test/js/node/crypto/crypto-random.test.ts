@@ -492,5 +492,78 @@ describe.concurrent.skipIf(!isLinux || isMusl || !cc)(
       // starts during the loop seeds its own DRBG, so allow a few.
       expect(reseeds).toBeLessThan(8);
     });
+
+    // Sync randomBytes() and randomFillSync() must take up to 256 bytes from the
+    // VM's entropy cache. More than 256 bytes is one RAND_bytes call per call.
+    it("small sync randomBytes and randomFillSync do not call RAND_bytes per iteration", async () => {
+      const RESEED_INTERVAL = 4096;
+      const DIRECT = 4 * RESEED_INTERVAL;
+      const CACHED = 16 * RESEED_INTERVAL;
+      const script = `
+        const { statSync } = require("fs");
+        const c = require("crypto");
+        const reseeds = () => statSync(process.env.GETRANDOM_SYSCALL_COUNT_FILE).size;
+        const reseedsDuring = (n, fn) => {
+          const before = reseeds();
+          for (let i = 0; i < n; i++) fn();
+          return reseeds() - before;
+        };
+        const u8 = new Uint8Array(16);
+        const buf64 = Buffer.alloc(64);
+        const u32 = new Uint32Array(4);
+        const view = new DataView(new ArrayBuffer(16));
+        const buf256 = Buffer.alloc(256);
+        const buf257 = Buffer.alloc(257);
+        const cached = ${CACHED};
+        const direct = ${DIRECT};
+        console.log(JSON.stringify({
+          control: {
+            randomUUID: reseedsDuring(direct, () => c.randomUUID({ disableEntropyCache: true })),
+            randomBytes257: reseedsDuring(direct, () => c.randomBytes(257)),
+            randomFillSync257: reseedsDuring(direct, () => c.randomFillSync(buf257)),
+          },
+          cached: {
+            randomBytes: reseedsDuring(cached, () => c.randomBytes(16)),
+            pseudoRandomBytes: reseedsDuring(cached, () => c.pseudoRandomBytes(16)),
+            randomFillSync: reseedsDuring(cached, () => c.randomFillSync(u8)),
+            randomFillSyncWindow: reseedsDuring(cached, () => c.randomFillSync(buf64, 8, 16)),
+            randomFillSyncUint32Array: reseedsDuring(cached, () => c.randomFillSync(u32)),
+            randomFillSyncDataView: reseedsDuring(cached, () => c.randomFillSync(view)),
+            randomFillSync256: reseedsDuring(cached, () => c.randomFillSync(buf256)),
+          },
+        }));
+      `;
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", script],
+        env: {
+          ...bunEnv,
+          LD_PRELOAD: so,
+          GETRANDOM_SYSCALL_COUNT_FILE: join(dirPath, "syscall-count-randomBytes.txt"),
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout: stdout.trim(), exitCode, stderr }).toMatchObject({
+        stdout: expect.stringMatching(/^\{.*\}$/),
+        exitCode: 0,
+      });
+      const { control, cached } = JSON.parse(stdout);
+      // Where BoringSSL has no fork detection, it calls getrandom on each
+      // RAND_bytes call and not only on a reseed. The limits follow the mode
+      // that randomUUID({ disableEntropyCache: true }) shows.
+      const perCall = control.randomUUID >= DIRECT / 2;
+      // Each control makes one RAND_bytes call per iteration: DIRECT getrandom
+      // calls, or 4 reseeds. Fewer means the interposer does not see them, or
+      // that more than 256 bytes came from the cache.
+      const floor = perCall ? DIRECT / 2 : 4;
+      expect(Object.entries(control).filter(([, calls]) => calls < floor)).toEqual([]);
+      // With one RAND_bytes call per iteration a cached row makes CACHED
+      // getrandom calls, or 16 reseeds. From the cache, the 256-byte row makes
+      // an eighth of that and the 16-byte rows make less. A thread that starts
+      // during a loop seeds its own DRBG, so allow a few.
+      const limit = perCall ? CACHED / 2 : 8;
+      expect(Object.entries(cached).filter(([, calls]) => calls >= limit)).toEqual([]);
+    });
   },
 );

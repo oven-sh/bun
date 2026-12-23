@@ -13,15 +13,14 @@ bench("randomInt - async", async () => {
   await promise;
 });
 
-bench("randonBytes - 32", () => {
-  crypto.randomBytes(32);
-});
+for (const size of [16, 32, 64, 128, 256, 257, 1024, 65536]) {
+  bench(`randomBytes - ${size}`, () => {
+    crypto.randomBytes(size);
+  });
+}
 
-bench("randomBytes - 256", () => {
-  crypto.randomBytes(256);
-});
-
-const buf = Buffer.alloc(256);
+const buf = Buffer.alloc(65536);
+const buf16 = Buffer.alloc(16);
 
 bench("randomFill - 32", async () => {
   const { promise, resolve } = Promise.withResolvers();
@@ -39,12 +38,14 @@ bench("randomFill - 256", async () => {
   await promise;
 });
 
-bench("randomFillSync - 32", () => {
-  crypto.randomFillSync(buf, 0, 32);
+bench("randomFillSync - 16 (whole buffer)", () => {
+  crypto.randomFillSync(buf16);
 });
 
-bench("randomFillSync - 256", () => {
-  crypto.randomFillSync(buf, 0, 256);
-});
+for (const size of [16, 32, 64, 128, 256, 257, 1024, 65536]) {
+  bench(`randomFillSync - ${size}`, () => {
+    crypto.randomFillSync(buf, 0, size);
+  });
+}
 
 await run();

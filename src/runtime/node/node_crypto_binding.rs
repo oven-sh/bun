@@ -6,6 +6,7 @@ use ::argon2 as rust_argon2;
 use bun_boringssl as boringssl;
 use bun_core::String as BunString;
 use bun_jsc::bindgen::{self, BufferSource, Callable, JsHeap, JsLocal, JsScope, StringOrJsBytes};
+use bun_jsc::rare_data::EntropyCache;
 use bun_jsc::{
     self as jsc, ArrayBuffer, ErrorCode, JSGlobalObject, JSType, JSValue, Job, JobContext, JsPtr,
     JsResult, JsThread, ProtectedJSValue, Strong, UUID, UUID7,
@@ -471,6 +472,16 @@ fn assert_size(
     Ok(size as u32)
 }
 
+/// Node makes one CSPRNG call per sync `randomBytes`/`randomFillSync` call. Here 1 to
+/// `MAX_REQUEST` bytes come from the VM's entropy cache, as for `randomInt` and
+/// `getRandomValues`. Other lengths must not make the VM's rare data.
+fn fill_sync(global: &JSGlobalObject, out: &mut [u8]) {
+    if out.is_empty() || out.len() > EntropyCache::MAX_REQUEST {
+        return boringssl::rand_bytes(out);
+    }
+    global.bun_vm().rare_data().fill_with_entropy(out);
+}
+
 pub(crate) fn random_bytes<'a>(
     cx: &mut JsScope<'a>,
     size: f64,
@@ -484,7 +495,7 @@ pub(crate) fn random_bytes<'a>(
 
     let Some(callback) = callback else {
         // sync
-        boringssl::rand_bytes(bytes);
+        fill_sync(global, bytes);
         return Ok(Some(result));
     };
 
@@ -509,7 +520,7 @@ pub(crate) fn random_fill_sync<'a>(
     offset: f64,
     size: Option<f64>,
 ) -> JsResult<JsLocal<'a, BufferSource>> {
-    // SAFETY: it only says where the bytes of `buf` are, and throws.
+    // SAFETY: it only says where the bytes of `buf` are, throws, and leads to the VM's entropy cache.
     let global = unsafe { heap.global() };
     let mut bytes = ArrayBuffer::from_typed_array(global, buf.to_js());
 
@@ -530,7 +541,7 @@ pub(crate) fn random_fill_sync<'a>(
         return Ok(buf);
     }
 
-    boringssl::rand_bytes(&mut bytes.slice_mut()[offset as usize..][..size]);
+    fill_sync(global, &mut bytes.slice_mut()[offset as usize..][..size]);
 
     Ok(buf)
 }

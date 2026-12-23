@@ -15,18 +15,17 @@
 //! module, which a `.js` file of a package is until Bun has read it: Bun evaluates what that
 //! file imports, and each `import()` made while it loads, before the `require()` returns.
 //! Any code can make such a `require()`, also code that is not in the bundle, and what it loads
-//! can reach an `import()` through a value. So two rules, one for each side:
+//! can reach an `import()` through a value. So in a build for Bun, any chunk may be at any of
+//! its imports when an `import()` target is evaluated, and the loader passes over a chunk that
+//! is. With every bare import, each chunk of the list has then at least been started. Two
+//! rules keep that:
 //!
-//! - Whatever starts the load, an entry point's chunk keeps the import of a chunk that a file
-//!   of the chunks it loads imports where no chunk prints that import (`bare_importers`).
-//!   Every file then has what its own imports name, as in the unbundled program, which is all
-//!   that the unbundled program has in such a load. The chunks that it loads say which files
-//!   those are, not the entry bits: a fold takes the bit of an entry point off a file that it
-//!   still loads. A chunk that runs nothing is not always one of them: what its files import
-//!   counts as imported by the files that import them.
-//! - Where the linker sees a `require()` that can start one, no list gets shorter: a split
-//!   `require()`, or the `require()` of a module that is not bundled. And the file of a user
-//!   entry point can be the target of one that it does not see (`LOADED_BY_REQUIRE`).
+//! - A chunk that has been started has started its first import. So a bare import only goes
+//!   if its chunk is the first import of another chunk of the list, or the first import of
+//!   that one, and so on (`first_for`). Nothing is known about a second import.
+//! - Where the linker sees a `require()` that can start such a load, no list gets shorter: a
+//!   split `require()`, or the `require()` of a module that is not bundled. And the file of a
+//!   user entry point can be the target of one that it does not see (`LOADED_BY_REQUIRE`).
 //!
 //! Which of two `import()`s that are pending at the same time gets evaluated first is not kept:
 //! a loader that takes one level of imports per turn finishes the shorter list sooner.
@@ -137,7 +136,7 @@ enum Kept {
     LoadedByRequire,
     ImportCycle,
     MayAwait,
-    OnlyImport,
+    NotFirstImport,
     NotEvaluatedInOrder,
     TooDeep,
     OutOfBudget,
@@ -155,16 +154,13 @@ pub(crate) struct RedundantBareImports {
     /// same. Filled when a walk first gets there; `(u32::MAX, _)` before.
     entry_imports_at: Vec<(u32, u32)>,
     entry_imports: Vec<u32>,
-    /// Per chunk, the chunks with a file that imports one of its files, where the importer's
-    /// chunk prints nothing for that import: only an import of an entry point's chunk stands
-    /// for it. Also where the import is that of a file between the two that has no chunk, or
-    /// whose chunk runs nothing.
-    bare_importers: Lists,
-
-    // Scratch for `remove_from`. `seen` and `candidate_of` hold the index of the entry point.
+    // Scratch for `remove_from`. `seen`, `candidate_of` and `first_for` hold the index of the
+    // entry point.
     seen: Vec<u32>,
     position: Vec<u32>,
     candidate_of: Vec<u32>,
+    /// The chunk is the first import of a chunk of the list, or of one that is.
+    first_for: Vec<u32>,
     trial_seen: Vec<u32>,
     trial_index: Vec<u32>,
     trial: u32,
@@ -219,13 +215,12 @@ impl RedundantBareImports {
                 != crate::EntryPoint::Kind::UserSpecified
     }
 
-    /// `inert`, `chunk_of_file`: of `inert_chunks`. `evaluation_rank`: scratch, `u32::MAX` for
-    /// every chunk.
+    /// `chunk_of_file`: of `inert_chunks`. `evaluation_rank`: scratch, `u32::MAX` for every
+    /// chunk.
     pub(crate) fn new(
         c: &LinkerContext,
         chunks: &[Chunk],
         chunk_metas: &[ChunkMeta],
-        inert: &AutoBitSet,
         chunk_of_file: &[u32],
         evaluation_rank: &mut [u32],
     ) -> RedundantBareImports {
@@ -304,68 +299,6 @@ impl RedundantBareImports {
 
         Self::find_loaded_by_require(c, chunks, chunk_metas, chunk_of_file, &mut flags);
 
-        // A file that prints nothing has no chunk, and a chunk that runs nothing is not in the
-        // list of an entry point that uses nothing of it. What a file of either loads counts as
-        // loaded by the files that load it. Each chunk passes such a file once, and what the
-        // file loads is read once. The file of an entry point is never one: the linker gives it
-        // a part.
-        let mut bare_importers: Vec<(u32, u32)> = Vec::new();
-        let mut passed_for = vec![u32::MAX; chunk_of_file.len()];
-        let mut paired_for = vec![u32::MAX; count];
-        let mut printed_by = vec![u32::MAX; count];
-        let mut passed: Vec<u32> = Vec::new();
-        let mut loaded_at = vec![(u32::MAX, 0u32); chunk_of_file.len()];
-        let mut loaded: Vec<u32> = Vec::new();
-        for (chunk_index, chunk) in chunks.iter().enumerate() {
-            let chunk::Content::Javascript(js) = &chunk.content else {
-                continue;
-            };
-            let importer = chunk_index as u32;
-            let printed = &js.imports_from_other_chunks;
-            for (&other, bindings) in printed.keys().iter().zip(printed.values()) {
-                if !bindings.is_empty() {
-                    printed_by[other as usize] = importer;
-                }
-            }
-            let mut passes = |other_file: u32| {
-                let other = chunk_of_file[other_file as usize];
-                let passes = if other == u32::MAX {
-                    true
-                } else if other == importer || printed_by[other as usize] == importer {
-                    false
-                } else {
-                    if core::mem::replace(&mut paired_for[other as usize], importer) != importer {
-                        bare_importers.push((other, importer));
-                    }
-                    inert.is_set(other as usize)
-                };
-                passes
-                    && core::mem::replace(&mut passed_for[other_file as usize], importer)
-                        != importer
-            };
-            for &file in chunk.files_with_parts_in_chunk.keys() {
-                c.for_each_file_loaded_by(file, |other_file| {
-                    if passes(other_file) {
-                        passed.push(other_file);
-                    }
-                });
-            }
-            while let Some(file) = passed.pop() {
-                if loaded_at[file as usize].0 == u32::MAX {
-                    let start = loaded.len() as u32;
-                    c.for_each_file_loaded_by(file, |other_file| loaded.push(other_file));
-                    loaded_at[file as usize] = (start, loaded.len() as u32);
-                }
-                let (start, end) = loaded_at[file as usize];
-                for at in start..end {
-                    let other_file = loaded[at as usize];
-                    if passes(other_file) {
-                        passed.push(other_file);
-                    }
-                }
-            }
-        }
-
         let mut imports = Lists {
             starts: Vec::with_capacity(count + 1),
             targets: Vec::new(),
@@ -391,11 +324,11 @@ impl RedundantBareImports {
         RedundantBareImports {
             flags,
             imports,
-            bare_importers: Lists::from_pairs(count, &mut bare_importers),
             entry_imports_at: vec![(u32::MAX, 0); count],
             seen: vec![u32::MAX; count],
             position: vec![NOT_EVALUATED; count],
             candidate_of: vec![u32::MAX; count],
+            first_for: vec![u32::MAX; count],
             trial_seen: vec![0; count],
             trial_index: vec![0; count],
             #[cfg(debug_assertions)]
@@ -554,8 +487,9 @@ impl RedundantBareImports {
     /// Removes from `candidates`, the chunks that the chunk of an entry point (chunk `entry`)
     /// would import bare, the ones that its other imports evaluate at the same point.
     ///
-    /// A bare import stays when its chunk may be suspended at an `await`, and when a file of the
-    /// entry point imports the chunk and no chunk prints that import. One whose chunk a
+    /// A bare import stays when its chunk may be suspended at an `await`, and in a build for Bun
+    /// when its chunk is not on the way down the first imports of another chunk of the list.
+    /// One whose chunk a
     /// `require()` can evaluate (`LOADED_BY_REQUIRE`) stays where a chunk above it has
     /// evaluated that chunk, which may have been while the chunk was not finished, and no
     /// import takes the place of one above it across such a chunk. That keeps every import of
@@ -624,6 +558,20 @@ impl RedundantBareImports {
                 floor: 0,
             });
         }
+        // In Bun, a chunk that was started before this load may still be at any of its imports.
+        let stops_anywhere =
+            c.graph.ast.items_target()[chunk.entry_point.source_index() as usize].is_bun();
+        if stops_anywhere {
+            for item in 0..self.list.len() {
+                let mut at = self.list[item];
+                while self.flags[at as usize] & ENTRY_POINT == 0
+                    && let Some(&first) = self.imports.of(at as usize).first()
+                    && core::mem::replace(&mut self.first_for[first as usize], epoch) != epoch
+                {
+                    at = first;
+                }
+            }
+        }
         // Past this, the rest of the list stays as it is.
         let budget = 4 * (self.counts.visits - visits_before + self.list.len() as u64) + 64;
 
@@ -639,10 +587,8 @@ impl RedundantBareImports {
                 Some(Kept::MayAwait)
             } else if flags & LOADED_BY_REQUIRE != 0 && evaluates.is_none() {
                 Some(Kept::LoadedByRequire)
-            } else if (self.bare_importers.of(other as usize).iter())
-                .any(|&importer| self.seen[importer as usize] == epoch)
-            {
-                Some(Kept::OnlyImport)
+            } else if stops_anywhere && self.first_for[other as usize] != epoch {
+                Some(Kept::NotFirstImport)
             } else {
                 None
             };
@@ -904,7 +850,7 @@ impl RedundantBareImports {
             visits,
         } = &self.counts;
         debug!(
-            "{} entry points, {} bare imports, {} visits: {} already evaluated, {} evaluated by the next import; kept: {} loaded by require(), {} import cycle, {} may await, {} only import of a file, {} not evaluated in order, {} too deep, {} out of budget",
+            "{} entry points, {} bare imports, {} visits: {} already evaluated, {} evaluated by the next import; kept: {} loaded by require(), {} import cycle, {} may await, {} not a first import, {} not evaluated in order, {} too deep, {} out of budget",
             entries,
             candidates,
             visits,
@@ -913,7 +859,7 @@ impl RedundantBareImports {
             kept[Kept::LoadedByRequire as usize],
             kept[Kept::ImportCycle as usize],
             kept[Kept::MayAwait as usize],
-            kept[Kept::OnlyImport as usize],
+            kept[Kept::NotFirstImport as usize],
             kept[Kept::NotEvaluatedInOrder as usize],
             kept[Kept::TooDeep as usize],
             kept[Kept::OutOfBudget as usize],

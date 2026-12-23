@@ -523,7 +523,6 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
                         c,
                         chunks,
                         chunk_metas,
-                        inert,
                         chunk_of_file,
                         &mut evaluation_rank,
                     )),

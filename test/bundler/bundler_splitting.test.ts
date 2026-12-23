@@ -5366,7 +5366,7 @@ describe("bundler", () => {
         "/z.js": `import "./slow.js";`,
       },
       entryPoints: ["/z.js"],
-      imports: { e: ["bare open", "p0+p", "bare c", "bare slow"] },
+      imports: { e: ["bare open", "p0+p", "bare c", "bare slow", "bare l"] },
     },
   })) {
     itBundlesEntryUnderSharedChunk(name, {
@@ -5383,12 +5383,13 @@ describe("bundler", () => {
     });
   }
 
-  // Nothing here loads e.js before main.js has run.
+  // Nothing here loads e.js before main.js has run. l.js is the second import of the chunk of p.js, so e.js keeps
+  // its own import of it in every case. c.js is the first import: its bare import says which rule applied.
   const importsE = `globalThis.go = () => import("./e.js");`;
   for (const [name, graph] of Object.entries<Omit<EntryUnderSharedChunk, "stdout">>({
     DynamicImport: {
       files: { "/c.js": importsE + c },
-      imports: { e: ["p0+p"] },
+      imports: { e: ["p0+p", "bare l"] },
     },
     // The linker does not see that d.js makes no import() of e.js, by a value, while the require() loads it.
     SplitRequireOfSomethingElse: {
@@ -5399,7 +5400,7 @@ describe("bundler", () => {
     ExternalImport: {
       files: { "/c.js": `import "pkg"; ${importsE} ${c}` },
       runtimeFiles: pkg("module", ""),
-      imports: { e: ["p0+p", "bare c"] },
+      imports: { e: ["p0+p", "bare c", "bare l"] },
     },
     // Nor that the package makes no import() of e.js, by a value, while a require() loads it.
     ExternalRequire: {
@@ -5410,13 +5411,13 @@ describe("bundler", () => {
     // A module that the runtime provides calls nothing of the bundle.
     BuiltinRequire: {
       files: { "/c.js": `require("node:path"); ${importsE} ${c}` },
-      imports: { e: ["p0+p"] },
+      imports: { e: ["p0+p", "bare l"] },
     },
     // A user entry point that awaits cannot be require()d, so nothing evaluates its import() of e.js at once.
     SecondUserEntryPointThatAwaits: {
       files: { "/c.js": importsE + c, "/d.js": `await 0; import("./e.js");` },
       entryPoints: ["/d.js"],
-      imports: { e: ["p0+p"] },
+      imports: { e: ["p0+p", "bare l"] },
     },
     // One that does not await can be, while main.js is at its imports.
     SecondUserEntryPoint: {
@@ -5434,9 +5435,8 @@ describe("bundler", () => {
 
   // Bun evaluates an import() made while a require() loads a file that may be an ES module before the require()
   // returns. Here the linker does not see the require(), or that what it loads makes the import() of e.js. The chunk
-  // of p.js is then at its import of c.js, and e.js runs without l.js, as it does in the unbundled program. Where
-  // e.js imports l.js itself, the unbundled program runs l.js first, and so does the bundle: the chunk of e.js
-  // keeps the import that no other chunk prints.
+  // of p.js is then at its first import, of c.js, and the loader passes over it. e.js keeps its own import of every
+  // chunk that is not a first import, so l.js still runs before e.js, as with every bare import.
   const unseenLoads: Record<string, { c: string; runtimeFiles?: Record<string, string>; external?: string[] }> = {
     ComputedRequire: { c: `require(["p", "kg"].join(""));` },
     ImportMetaRequire: { c: `import.meta.require(["p", "kg"].join(""));` },
@@ -5451,68 +5451,53 @@ describe("bundler", () => {
     },
   };
   for (const [name, { c: load, runtimeFiles, external = ["pkg"] }] of Object.entries(unseenLoads)) {
-    for (const importsL of [false, true]) {
-      itBundled(`splitting/RedundantBareImport/LoadThatTheLinkerDoesNotSee/${name}${importsL ? "_ImportsL" : ""}`, {
-        files: {
-          ...entryUnderSharedChunk,
-          "/main.js": `import "./hook.js";` + entryUnderSharedChunk["/main.js"],
-          "/hook.js": `globalThis.hook = () => import("./e.js"); export {};`,
-          "/z.js": `import "./hook.js"; await 0;`,
-          "/c.js": `${load} ${c}`,
-          "/e.js": entryUnderSharedChunk["/e.js"] + (importsL ? `import "./l.js";` : ""),
-        },
-        runtimeFiles: { ...pkg("module", `globalThis.hook(); export {};`), ...runtimeFiles },
-        entryPoints: ["/main.js", "/x.js", "/y.js", "/z.js"],
-        external,
-        splitting: true,
-        target: "bun",
-        outdir: "/out",
-        onAfterBundle(api) {
-          const kept = name === "RequireInExternalModule" ? ["bare c"] : [];
-          expect(importedChunks(api, "e")).toEqual(["p0+p", ...kept, ...(importsL ? ["bare l"] : [])]);
-        },
-        run: {
-          file: "/out/main.js",
-          env,
-          stdout: importsL ? "l\ne sees set\nc\np0\nmain 2" : "e sees undefined\nc\nl\np0\nmain 2",
-        },
-      });
-    }
+    itBundled(`splitting/RedundantBareImport/LoadThatTheLinkerDoesNotSee/${name}`, {
+      files: {
+        ...entryUnderSharedChunk,
+        "/main.js": `import "./hook.js";` + entryUnderSharedChunk["/main.js"],
+        "/hook.js": `globalThis.hook = () => import("./e.js"); export {};`,
+        "/z.js": `import "./hook.js"; await 0;`,
+        "/c.js": `${load} ${c}`,
+      },
+      runtimeFiles: { ...pkg("module", `globalThis.hook(); export {};`), ...runtimeFiles },
+      entryPoints: ["/main.js", "/x.js", "/y.js", "/z.js"],
+      external,
+      splitting: true,
+      target: "bun",
+      outdir: "/out",
+      onAfterBundle(api) {
+        const kept = name === "RequireInExternalModule" ? ["bare c"] : [];
+        expect(importedChunks(api, "e")).toEqual(["p0+p", ...kept, "bare l"]);
+      },
+      run: { file: "/out/main.js", env, stdout: "l\ne sees set\nc\np0\nmain 2" },
+    });
   }
 
-  // The same where no file with a chunk that e.js loads names l.js: what such a file imports is an import of the
-  // files that import it.
-  const reachesL: Record<string, Record<string, string>> = {
-    // r.js and r2.js print nothing, so they have no chunk.
-    ThroughFilesThatPrintNothing: {
-      "/e.js": entryUnderSharedChunk["/e.js"] + `import "./r.js";`,
-      "/r.js": `import "./r2.js";`,
-      "/r2.js": `import "./l.js";`,
+  // What e.js needs is behind a chunk that the load in progress has started, in other shapes.
+  const startedChunks: Record<string, { files: Record<string, string>; entryPoints?: string[]; e: string[] }> = {
+    // p.js and p2.js share a chunk, which is at the import of p.js when e.js runs. p2.js imports l.js.
+    TwoFilesInSharedChunk: {
+      files: {
+        "/main.js": `import "./hook.js"; import "./p0.js"; import { p } from "./p.js"; import { q } from "./p2.js"; console.log("main", p() + q()); await 0;`,
+        "/e.js": `import "./p0.js"; import { p } from "./p.js"; import { q } from "./p2.js"; console.log("e sees", globalThis.L); globalThis.later = () => p() + q();`,
+        "/p.js": `import { c } from "./c.js"; export const p = () => c;`,
+        "/p2.js": `import { l } from "./l.js"; export const q = () => l;`,
+      },
+      e: ["p0+p+p2", "bare l"],
     },
-    // The chunk of f.js runs nothing and e.js uses nothing of it, so e.js does not import it.
+    // e.js reaches l.js only through f.js. The chunk of f.js runs nothing, so e.js does not import it.
     ThroughChunkThatRunsNothing: {
-      "/e.js": entryUnderSharedChunk["/e.js"] + `import "./f.js";`,
-      "/f.js": `import "./r.js"; export const f = 1;`,
-      "/r.js": `import "./l.js";`,
-      "/w.js": `import { f } from "./f.js"; console.log(f); await 0;`,
-    },
-    // And that chunk imports another one that runs nothing, from which e.js uses nothing either.
-    ThroughTwoChunksThatRunNothing: {
-      "/e.js": entryUnderSharedChunk["/e.js"] + `import "./f.js";`,
-      "/f.js": `import { g } from "./g.js"; export const f = () => g;`,
-      "/g.js": `import "./r.js"; export const g = 1;`,
-      "/r.js": `import "./l.js";`,
-      "/w.js": `import { f } from "./f.js"; console.log(f()); await 0;`,
-      "/v.js": `import { g } from "./g.js"; console.log(g); await 0;`,
-    },
-    // e.js prints nothing itself. Its chunk has the code of the two files that only it imports.
-    FromTargetThatPrintsNothing: {
-      "/e.js": `import "./q.js"; import "./l.js"; import "./q2.js";`,
-      "/q.js": `import "./p0.js"; import { p } from "./p.js"; globalThis.later = () => p();`,
-      "/q2.js": `console.log("e sees", globalThis.L);`,
+      files: {
+        "/e.js": entryUnderSharedChunk["/e.js"] + `import "./f.js";`,
+        "/f.js": `import "./r.js"; export const f = 1;`,
+        "/r.js": `import "./l.js";`,
+        "/w.js": `import { f } from "./f.js"; console.log(f); await 0;`,
+      },
+      entryPoints: ["/w.js"],
+      e: ["p0+p", "bare l"],
     },
   };
-  for (const [name, files] of Object.entries(reachesL)) {
+  for (const [name, { files, entryPoints = [], e }] of Object.entries(startedChunks)) {
     itBundled(`splitting/RedundantBareImport/LoadThatTheLinkerDoesNotSee/${name}`, {
       files: {
         ...entryUnderSharedChunk,
@@ -5523,13 +5508,13 @@ describe("bundler", () => {
         ...files,
       },
       runtimeFiles: pkg("module", `globalThis.hook(); export {};`),
-      entryPoints: ["/main.js", "/x.js", "/y.js", "/z.js", ...["/w.js", "/v.js"].filter(file => file in files)],
+      entryPoints: ["/main.js", "/x.js", "/y.js", "/z.js", ...entryPoints],
       external: ["pkg"],
       splitting: true,
       target: "bun",
       outdir: "/out",
       onAfterBundle(api) {
-        expect(importedChunks(api, "e")).toEqual(["p0+p", "bare l"]);
+        expect(importedChunks(api, "e")).toEqual(e);
       },
       run: { file: "/out/main.js", env, stdout: "l\ne sees set\nc\np0\nmain 2" },
     });
@@ -5898,7 +5883,8 @@ describe("bundler", () => {
           entrypoints: ["entry.js"],
           target,
           stdout: "x\nn\ng\nmain 3 2\n",
-          dropped: 2,
+          // In Bun the chunk of g.js may be at its import of x.js, so c.js keeps its own import of n.js.
+          dropped: target === "node" ? 2 : 0,
         },
       ]),
     ),
@@ -5923,6 +5909,29 @@ describe("bundler", () => {
       entrypoints: ["main.js"],
       stdout: "l\ne sees set undefined\nc\ng\np0\nm 2 1 2\nx 1 1 2\ny 1\n",
       dropped: 0,
+    },
+    // The fold puts f.js in a chunk that runs g.js, and that e.js does not load: e.js uses nothing of it.
+    ImporterFoldedIntoChunkThatIsNotLoaded: {
+      files: {
+        "main.js": `await import("./m.js"); await import("./x.js"); await import("./y.js"); await import("./w.js");`,
+        "m.js": `import "./h.js"; import "./p0.js"; import { p } from "./p.js"; import { f } from "./f.js"; import { g } from "./g.js"; console.log("m", p(), f, g);`,
+        "x.js": `import "./h.js"; import { c } from "./c.js"; import { f } from "./f.js"; import { g } from "./g.js"; console.log("x", c, f, g);`,
+        "y.js": `import { l } from "./l.js"; console.log("y", l);`,
+        "w.js": `import { c } from "./c.js"; console.log("w", c);`,
+        "h.js": `globalThis.hook = () => import("./e.js"); export {};`,
+        "p0.js": `console.log("p0");`,
+        "p.js": `import { c } from "./c.js"; import { l } from "./l.js"; export const p = () => c + l;`,
+        "f.js": `import "./l.js"; export const f = 1;`,
+        "g.js": `export const g = 2; console.log("g");`,
+        "l.js": `globalThis.L = "set"; console.log("l"); export const l = 1;`,
+        "c.js": `require(["p", "kg"].join("")); console.log("c"); export const c = 1;`,
+        "e.js": `import "./p0.js"; import { p } from "./p.js"; import "./f.js"; console.log("e sees", globalThis.L); globalThis.later = () => p();`,
+        "node_modules/pkg/package.json": `{ "name": "pkg", "type": "module", "main": "index.js" }`,
+        "node_modules/pkg/index.js": `globalThis.hook(); export {};`,
+      },
+      entrypoints: ["main.js"],
+      stdout: "g\nl\ne sees set\nc\np0\nm 2 1 2\nx 1 1 2\ny 1\nw 1\n",
+      dropped: 2,
     },
   };
   for (const [name, { files, entrypoints, target = "bun", stdout, dropped }] of Object.entries(midEvaluation)) {

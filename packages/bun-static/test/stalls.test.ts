@@ -81,6 +81,7 @@ describe.concurrent.skipIf(!canHold).each(["parts", "closed,parts", "inference"]
     ["the engine takes over a call that hangs, and needs no timers for it", "engine"],
     ["calls that hang do not slow the others down", "pace"],
     ["of writes that are a moment apart, the last one stays", "order"],
+    ["a large file is read while the program computes", "meanwhile"],
     ["no timeout passes the calls that have finished", "timeout"],
     ["nor beside the engine", "timeout-engine"],
   ])("%s", async (_, name) => {

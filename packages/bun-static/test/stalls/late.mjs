@@ -53,6 +53,12 @@ async function main(name) {
       const timer = setTimeout(() => wrong++, 20);
       const done = times(100, async n => void (n ? await writeFile("file" + n, "a") : await Bun.file("large").bytes()));
       (spin(1000), await done, clearTimeout(timer));
+  } else if (name === "meanwhile") {
+    writeFileSync("large", Buffer.alloc(3e6));
+    times(50, n => writeFile("file" + n, "a"));
+    const bytes = readFile("large");
+    (spin(1000), writeFileSync("large", "a"));
+    wrong = (await bytes).length - 3e6;
   } else if (name === "cores") {
     for (let n = 0; n < 5; n++) await writeFile("file", "a");
     const coresOf = task => readFileSync("/proc/self/task/" + task + "/status", "latin1").match(/Cpus_allowed:.*/)[0];

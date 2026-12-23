@@ -886,6 +886,11 @@ struct Helper {
             if (state.compare_exchange_weak(before, Idle))
                 return before == Awaited ? wake(state) : void();
         }
+        // This reply of filePlainJob is only the size, which was meant for a loop that waits.
+        if (auto* reply = std::get_if<List>(&result.held); (*job)[2].text == "readSmall"_s && !job->suspended && reply->size() == 3 && std::holds_alternative<double>(reply->front().held)) {
+            SetForScope scope(Files::sharesCore, false);
+            result = makeCall(*job), job->hasBegun = job->suspended;
+        }
         std::unique_lock locker(pool().lock);
         Job& late = *job;
         noteResult(late, std::exchange(result, {})), state = afterLate;

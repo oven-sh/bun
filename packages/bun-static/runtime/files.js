@@ -576,10 +576,14 @@ function bytesOfReply(count) {
 }
 /**
  * "takeText", if any, may get the file as UTF-8. "giveUp" is for one that is too large, and with "isBlob" for any unusual one.
- * A thread reads a large file right into the heap, so that takes a second job.
+ * A thread reads a large file right into the heap, so that takes a second job unless the caches have its size.
  */
 function readWhole(path, isBlob, fail, giveUp, takeBytes, takeText) {
-  const fd = triesCache() ? $c_sys_open_cached(path) : EAGAIN;
+  const isAlone = !isAmongManyCalls();
+  const fd = isAlone && !changingJobs ? $c_sys_open_cached(path) : EAGAIN;
+  const hasSize =
+    fd === EAGAIN && isAlone && (!changingJobs || (!$c_sys_cached_status(path, 1) && kindOfLastFile() === FILE_KINDS.isFile));
+  const knownSize = hasSize ? $c_sys_status_field(SIZE_FIELD) : 0;
   if (fd === ENOENT) throwFileError(ENOENT, "open", path);
   if (fd >= 0 && takeText && $c_sys_status_field(SIZE_FIELD) >= 16) {
     const text = $c_sys_cached_text(fd, $c_sys_status_field(SIZE_FIELD) | 0);
@@ -593,11 +597,7 @@ function readWhole(path, isBlob, fail, giveUp, takeBytes, takeText) {
     bytes ? takeBytes(bytes) : giveUp();
   };
   const readAgain = () => onThread("readFile", path, "buffer", 0, 0, fail, takeAll);
-  onThread("readSmall", path, takeText ? "utf8" : "buffer", +isBlob, 0, fail, count => {
-    const text = takeText && $c_native_take_text(0);
-    if (takeText && text !== undefined) return void takeText(text);
-    const size = $c_native_take_number(0);
-    if (count < 3 || !(size >= 0)) return takeAll(count);
+  const readLarge = size => {
     if (!size || size > (__leavesBytes ? 2 ** 29 : MAX_BYTES)) return void giveUp();
     let blank = takeText && size < 2 ** 29 ? $c_sys_blank_text(size | 0) : undefined;
     if (takeText && blank !== undefined)
@@ -610,6 +610,14 @@ function readWhole(path, isBlob, fail, giveUp, takeBytes, takeText) {
     if (size > HUGE) needRoomForBytes(size);
     const bytes = $typed("Buffer", size >>> 0);
     onThread("fill", path, bytes, 0, 0, fail, () => void ($c_native_take_number(0) ? takeBytes(bytes) : readAgain()));
+  };
+  if (knownSize > 2 ** 18) return readLarge(knownSize);
+  onThread("readSmall", path, takeText ? "utf8" : "buffer", +isBlob, 0, fail, count => {
+    const text = takeText && $c_native_take_text(0);
+    if (takeText && text !== undefined) return void takeText(text);
+    const size = $c_native_take_number(0);
+    if (count < 3 || !(size >= 0)) return takeAll(count);
+    readLarge(size);
   });
 }
 const readerOfEngine = () => __module("node:fs/promises").readFile;

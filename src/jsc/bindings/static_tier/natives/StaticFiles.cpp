@@ -381,14 +381,15 @@ int openCached(const char* path, size_t& size)
     if (int error = cachedStatus(path, true, s))
         return misses = error == -ENOENT ? 0 : misses, error;
     auto& table = mounts();
-    bool fits = S_ISREG(s.stx_mode) && s.stx_size && s.stx_size <= 1 << 20
-        && (std::ranges::count(table.withoutAtime, mountOf(s)) || (std::ranges::count(table.withRelatime, mountOf(s)) && !needsNewAtime(s)));
+    if (size = S_ISREG(s.stx_mode) ? s.stx_size : 0; size > 1 << 20)
+        return misses = 0, -EAGAIN;
+    bool fits = size && (std::ranges::count(table.withoutAtime, mountOf(s)) || (std::ranges::count(table.withRelatime, mountOf(s)) && !needsNewAtime(s)));
     // With O_NONBLOCK, it does not wait for the holder of a lease.
     int fd = fits ? find(AT_FDCWD, path, inCache, O_RDONLY | O_NONBLOCK | O_NOCTTY) : -1;
     if (fd < 0)
         return -EAGAIN;
     timeSeen = s.stx_mtime;
-    return mayLackPages(fd, size = s.stx_size) ? (close(fd), -EAGAIN) : (misses = 0, fd);
+    return mayLackPages(fd, size) ? (close(fd), -EAGAIN) : (misses = 0, fd);
 }
 bool readCached(int fd, Bytes bytes)
 {
@@ -668,7 +669,8 @@ static Value filePlainJob(std::string name, Argument file, Argument other, doubl
     // In place of the content, it replies with three items for a large file, which are its size, and for an unusual one if "a" says so.
     if (error == -ENOENT)
         return failure("open"_s, path, error);
-    if (isRegular ? s.stx_size > 256 << 10 : a)
+    // Unless the loop is waiting, the second job might start much later.
+    if (isRegular ? s.stx_size > (sharesCore ? 256 << 10 : 4 << 20) : a)
         return List { isRegular ? s.stx_size : 0, 0, 0 };
     Value reply = isRegular && s.stx_blocks && s.stx_size ? knownContent(file, other.text, s.stx_size) : Value();
     return reply.held.index() ? std::move(reply) : fileJob("readFile", file, { 0, "buffer"_s, {} }, 0, 0, 0, 0);

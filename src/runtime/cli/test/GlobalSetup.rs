@@ -399,8 +399,8 @@ impl GlobalSetup {
         let name_of = |entry: &'static [u8]| {
             bun_core::strings::split_once_char(entry, b'=').map_or(entry, |it| it.0)
         };
-        // SAFETY: nothing changes the environment while this process waits for the one that it starts with the copy.
         let inherited = || {
+            // SAFETY: nothing changes the environment while this process waits for the one that it starts with the copy.
             unsafe { bun_sys::environ() }
                 .iter()
                 .map(|entry| entry.to_cstr().to_bytes())

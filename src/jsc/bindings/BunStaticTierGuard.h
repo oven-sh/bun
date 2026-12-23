@@ -113,7 +113,7 @@ private:
 
     // Members of Wrapper in engine.js.
     // clang-format off
-    enum : unsigned { Has, Get, Set, Apply, TrapCount = 13, HasOwn = TrapCount };
+    enum : unsigned { Has, Get, Set, Apply, DefineProperty = 8, TrapCount = 13, HasOwn = TrapCount };
     static constexpr ASCIILiteral names[] = {
         "has"_s, "get"_s, "set"_s, "apply"_s, "getPrototypeOf"_s, "getOwnPropertyDescriptor"_s, "construct"_s, "ownKeys"_s, "defineProperty"_s, "deleteProperty"_s,
         "isExtensible"_s, "setPrototypeOf"_s, "preventExtensions"_s, "hasOwn"_s, "getOwn"_s, "setOwn"_s,
@@ -200,8 +200,8 @@ private:
         JSObject* handler = asObject(frame->thisValue());
         auto* main = handler->realm();
         // A new descriptor, which would inherit the script's getters.
-        if (JSObject* descriptor = frame->argument(2).getObject())
-            descriptor->setPrototypeDirect(vm, JSC::jsNull());
+        if constexpr (index == DefineProperty)
+            asObject(frame->argument(2))->setPrototypeDirect(vm, JSC::jsNull());
         JSC::JSValue trap = index == Apply ? handler->get(main, tables->keys[Apply]) : tables->methods[index];
         RETURN_IF_EXCEPTION(scope, rethrow(caller, main, scope));
         JSC::JSValue result = forward(caller, trap, frame);

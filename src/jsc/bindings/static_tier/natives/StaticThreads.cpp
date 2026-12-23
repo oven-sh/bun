@@ -4,6 +4,7 @@
 #ifdef HAS_STATIC_TIER
 
 #include "BunSignalActions.h"
+#include <poll.h>
 #include <charconv>
 #include <sys/eventfd.h>
 #include <sys/resource.h>

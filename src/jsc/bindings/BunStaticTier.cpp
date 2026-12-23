@@ -667,21 +667,39 @@ extern "C" bool Bun__StaticTier__hasNoOptions() { return embedded.hasSystem == 1
 // What an executable without a payload compiles has the offset too, but is another program.
 static bool hasOwnImage() { return embedded.offset && embedded.hasPayload == !!*Bun__getStandaloneModuleGraphELFVaddr(); }
 
-#if !ASAN_ENABLED
-// The arguments of a compiled executable are its program's. It is too early for getenv().
-static bool mayHaveCommandLineOfBun(char** variables)
+// As env_var.rs reads a feature flag. It may be too early for getenv().
+static bool isToBeBun(char** variables)
 {
-    for (; *variables; variables++) {
-        if (!strncmp(*variables, names.beBun, strlen(names.beBun)))
-            return true;
+    for (size_t length = strlen(names.beBun); *variables; variables++) {
+        if (strncmp(*variables, names.beBun, length) || (*variables)[length] != '=')
+            continue;
+        auto value = StringView::fromLatin1(*variables + length + 1);
+        return std::ranges::none_of(std::array { ""_s, "0"_s, "false"_s, "no"_s, "off"_s }, [&](ASCIILiteral no) { return equalIgnoringASCIICase(value, no); });
     }
-    return !*Bun__getStandaloneModuleGraphELFVaddr();
+    return false;
+}
+// Only the payload tells which module fork() has asked for.
+static bool mayRunOtherEntry(int argc, char** argv) { return embedded.hasPayload && argc > 1 && !strncmp(argv[1], names.fork, sizeof names.fork - 1); }
+
+// The plans are for the pages that the static program uses.
+static void planPages()
+{
+    static bool isDone;
+    if (!embedded.plansReads || std::exchange(isDone, true))
+        return;
+    plan_reads_of_bun(names.self, embedded.offset, embedded.plansReads == 2 || embedded.rehearsal % 2, !!embedded.rehearsal);
+    // That maps all of the file once more.
+    if (embedded.rehearsal && (!lean.is_on || still_allowed().addresses > 32 * embedded.rehearsal))
+        load_rehearsal(names.self, embedded.rehearsal);
 }
 
+#if !ASAN_ENABLED
 // The heap of libc starts anywhere in the gigabyte behind the executable, unless that place is taken. The initializer of any library may use it.
 extern "C" void Bun__StaticTier__reserveAddresses(int argc, char** argv, char** variables)
 {
-    if (hasOwnImage() || (argc > 2 && !strcmp(argv[1], names.command) && argv[2][0] != '-' && mayHaveCommandLineOfBun(variables)))
+    // The arguments of a compiled executable are its program's.
+    bool namesImage = argc > 2 && !strcmp(argv[1], names.command) && argv[2][0] != '-';
+    if (hasOwnImage() ? namesImage || !isToBeBun(variables) : namesImage && (isToBeBun(variables) || !*Bun__getStandaloneModuleGraphELFVaddr()))
         claim_addresses();
 }
 [[gnu::used, gnu::section(".preinit_array")]] static auto* reserveFirst = Bun__StaticTier__reserveAddresses;
@@ -711,11 +729,9 @@ static void Bun__StaticTier__denyWriteExecute()
 
 extern "C" void Bun__StaticTier__runEmbedded(int argc, char** argv, bool isEntryKnown)
 {
-    if (arguments || !hasOwnImage())
+    if (arguments || !hasOwnImage() || (!isEntryKnown && mayRunOtherEntry(argc, argv)))
         return;
-    // Only the payload tells which module fork() has asked for.
-    if (!isEntryKnown && embedded.hasPayload && argc > 1 && !strncmp(argv[1], names.fork, sizeof names.fork - 1))
-        return;
+    planPages();
     Bun__StaticTier__denyWriteExecute();
     const char* failure = runImage(names.self, embedded.offset, argc, argv);
     // There may be no /proc, or its link may lead to ld.so. The caller chooses this path, so it is not for a process with more privileges.
@@ -731,11 +747,8 @@ extern "C" void Bun__StaticTier__runEmbedded(int argc, char** argv, bool isEntry
 // Setting up the allocator touches a megabyte, and most programs never use it. `main` knows what the two variables mean.
 extern "C" void Bun__StaticTier__runBeforeInitializers(int argc, char** argv)
 {
-    if (embedded.plansReads)
-        plan_reads_of_bun(names.self, embedded.offset, embedded.plansReads == 2 || embedded.rehearsal % 2, !!embedded.rehearsal);
-    // That maps all of the file once more.
-    if (embedded.rehearsal && (!lean.is_on || still_allowed().addresses > 32 * embedded.rehearsal))
-        load_rehearsal(names.self, embedded.rehearsal);
+    if (embedded.plansReads && hasOwnImage() && !isToBeBun(environ) && !mayRunOtherEntry(argc, argv))
+        planPages();
     if (Bun__StaticTier__isEmbedded(false) && !getenv(names.beBun) && !getenv(names.noOrphans)) {
         isBeforeMain = true;
         Bun__StaticTier__runEmbedded(argc, argv, false);

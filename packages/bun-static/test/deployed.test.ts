@@ -53,6 +53,13 @@ describe.concurrent.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a pr
     expect(output).toBe("ready\n");
   });
 
+  test.skipIf(!Bun.which("strace"))("takes no addresses if it is to be Bun", async () => {
+    using cwd = await build("console.log(process.argv.length);");
+    const takesAny = async (BUN_BE_BUN: string) =>
+      /^mmap\(0x\w{8},/m.test((await run(cwd, ["strace", "-e", "mmap", "./main", "-v"], { BUN_BE_BUN })).stderr);
+    expect(await Promise.all(["1", "0", "Off", ""].map(takesAny))).toEqual([false, true, true, true]);
+  });
+
   test("reaches the engine if it starts from main", async () => {
     using cwd = await build("console.log(process.argv.slice(2).join(), typeof new HTMLRewriter());");
     for (const env of [{ BUN_FEATURE_FLAG_NO_ORPHANS: "1" }, { BUN_FEATURE_FLAG_NO_ORPHANS: "0" }, { BUN_BE_BUN: "0" }])

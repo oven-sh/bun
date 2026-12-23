@@ -466,10 +466,8 @@ class Audit extends Terms {
     const float = access.float;
     const size = /8/.test(access.op) ? 1 : /16/.test(access.op) ? 2 : access.isWord || float === "f" ? 4 : 8;
     // Only a typed array has numbers without boxes.
-    if (
-      float &&
-      !(isPointer(parts[0]) && parts[0].args[0].x === "8" && this.#is(parts[0].args[0].args[0], VIEWS[size] | VIEWS[1]))
-    )
+    const [start] = parts;
+    if (float && !(start.op === "Load" && start.x === "8" && this.#is(start.args[0], VIEWS[size] | VIEWS[1])))
       return "a typed array";
     const offset = parts.reduce((sum, { op, x }) => (op === "Const" ? sum + +x : sum), +access.x);
     const rest = parts.filter(({ op }) => op !== "Const");

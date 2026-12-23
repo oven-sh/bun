@@ -300,6 +300,9 @@ class FileFeed {
   statusOfFile() {
     return this.#store.status();
   }
+  isOfDirectory() {
+    return (this.#store.kind ?? this.#store.status()?.kind) === DIRECTORY;
+  }
   readsOnce() {
     return typeof this.#store.target === "number" || this.#store.yieldsOnce();
   }

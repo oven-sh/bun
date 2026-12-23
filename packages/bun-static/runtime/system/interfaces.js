@@ -60,9 +60,8 @@ function asBareInterface(C) {
   for (const key of Object.getOwnPropertyNames(prototype))
     if (key !== "constructor") Object.defineProperty(prototype, key, LISTED);
   tag(prototype, C.name);
-  $noteInterface(prototype);
-  // File has the prototype of Blob.
-  if (name !== C.name || name === "Blob") return $standsFor(C, name);
+  ($noteInterface(prototype), $prelude.mirrorInterface(prototype, name));
+  if (name !== C.name) return $standsFor(C, name);
   ($prelude.arrivesAs($prelude.original(name), C), $prelude.arrivesAs(enginePrototype(name), prototype));
   return hide(C, Symbol.hasInstance, function (o) {
     return this === C && $prelude.isHost(o) && $isEngineInstance(o, name) ? true : hasInstance.call(this, o);
@@ -88,14 +87,31 @@ function inspectsAs(C, dataOf, whenTooDeep) {
   hide(C.prototype, key, Object.defineProperty(methods[key], "name", { value: "anonymous" }));
 }
 const hasInstance = Function.prototype[Symbol.hasInstance];
-/** Shows the engine what the program has added to an object. A value may lead back to that, so it is only read later. */
+/** Shows the engine what the program has added to an object, or to a subclass. A value may lead back to the object, so it is only read later. */
 function withOwnProperties(real, o) {
-  for (const key of Reflect.ownKeys(o)) {
-    const { enumerable } = Object.getOwnPropertyDescriptor(o, key);
+  function show(key, enumerable) {
     Reflect.defineProperty(real, key, { get: () => o[key], set: x => (o[key] = x), enumerable, configurable: true });
   }
-  return real;
+  let shown = [];
+  function update() {
+    const [before, keys] = [shown, (shown = Reflect.ownKeys(o))];
+    for (let n = 0; n < before.length; n++)
+      if (!Object.hasOwn(o, before[n])) Reflect.deleteProperty(real, before[n]);
+    for (let n = 0; n < keys.length; n++)
+      if (keys[n] !== before[n]) show(keys[n], Object.getOwnPropertyDescriptor(o, keys[n]).enumerable);
+  }
+  for (const key of keysOfSubclasses(o)) if (key !== "constructor") show(key, false);
+  return (update(), $prelude.whenSent(o, update), real);
 }
+function keysOfSubclasses(o) {
+  const keys = [];
+  while ((o = Object.getPrototypeOf(o)))
+    if ($interfaces?.has(o)) return keys;
+    else if (o !== Object.prototype) keys.push(...Reflect.ownKeys(o));
+  return [];
+}
+/** For an object of the engine that the program never sees, so that its changes to the prototype do not apply. */
+const withFirstMembers = real => $prelude.engine("withFirstMembers", real);
 const tag = (o, value) => Object.defineProperty(o, Symbol.toStringTag, { value, configurable: true });
 const hide = (o, key, value) => Object.defineProperty(o, key, { value, writable: true, configurable: true });
 
@@ -261,15 +277,10 @@ function compactOwned(chunks) {
     chunks.push(joinBytes(chunks.splice(-32)));
 }
 const LONG = 1024;
-let mostBytes;
 /** In a large heap, a look for room takes long. */
 let callsToNextLook = 0;
-/** Bun's tests lower that limit, to reach the errors without filling the memory. */
 function lacksRoom(bytes) {
-  const variable = name => $sys.startupVariable(`BUN_${name}`);
-  mostBytes ??=
-    (variable("GARBAGE_COLLECTOR_LEVEL") && +variable("FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT")) || 2 ** 31 - 1;
-  if (bytes > mostBytes || (!callsToNextLook && !$prelude.canGrowTo(2 * bytes))) return true;
+  if (bytes > $prelude.mostListBytes() || (!callsToNextLook && !$prelude.canGrowTo(2 * bytes))) return true;
   return ((callsToNextLook = (callsToNextLook - 1) & 15), false);
 }
 /** For a list that grows for as long as the program or its input likes. "size" is that of an entry in Bun, which ours don't exceed. */
@@ -317,4 +328,4 @@ function joinAnyText(chunks) {
 
 // prettier-ignore
 module.exports = { IN_ENGINE, OURS, nothing, newInEngine, amended, constructInEngine, readInEngine, callInEngine, withOwnProperties, asInterface, asBareInterface, addInterfaceTest, isOfInterface, listStatics, inspectsAs, tag, hide,
-  testedPrototypes, codedError, codedTypeError, invalidState, isDictionary, enforcedSize, viewOf, bytesIn, anyBytesIn, piecesOf, decodeText, encodeText, copyOf, ByteBuffer, joinBytes, joinOwned, textOfOwned, compactOwned, joinText, isListFull, checkGrowth };
+  testedPrototypes, withFirstMembers, codedError, codedTypeError, invalidState, isDictionary, enforcedSize, viewOf, bytesIn, anyBytesIn, piecesOf, decodeText, encodeText, copyOf, ByteBuffer, joinBytes, joinOwned, textOfOwned, compactOwned, joinText, isListFull, checkGrowth };

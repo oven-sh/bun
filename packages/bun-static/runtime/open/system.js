@@ -178,7 +178,17 @@ function memberForEngine(o, key) {
     for (let above = member.key === key && o; above; above = $prototypeOf(objectOnly(above)))
       if (above === member.holder) return member.value;
 }
+/** What the program changes in the prototype of one of the library's interfaces also applies to the engine's instances. */
+function mirrorInterface(prototype, name) {
+  [prototype.$$twinIn, prototype.$$interface] = ["", name];
+  $c_dyn_watch(objectOnly(prototype));
+}
+const isBeingMade = o => making > 0 && $hasOwn(o, "$$interface");
 function changeMirrored(o, key, d) {
+  if ($hasOwn(o, "$$interface")) {
+    tellEngine("change", SYSTEM.original(o.$$interface).prototype, key, d && fromDescriptor(d), undefined, true);
+    return true;
+  }
   if (!$hasOwn(o, "$$mirrored")) return false;
   const first = o.$$mirrored[key];
   if (first && d && $hasOwn(d, "value")) tellEngine("mirror", o.$$twinIn, key, d.value === first ? undefined : d.value);
@@ -381,6 +391,20 @@ function environmentHas(wanted) {
   for (let i = 0, entry; (entry = $c_sys_environment(i)) !== undefined; i++) if (entry === wanted) return true;
   return false;
 }
+function firstVariable(name) {
+  for (let i = 0, entry; (entry = $c_sys_environment(i)) !== undefined; i++)
+    if (entry.startsWith(`${name}=`)) return entry.slice(name.length + 1);
+  return "";
+}
+let listLimit = 0;
+/** The size of Bun's longest list, in bytes. Its tests lower that, to reach the errors without filling the memory. */
+function mostListBytes() {
+  "use shared";
+  if (listLimit) return listLimit;
+  const lowered = firstVariable("BUN_GARBAGE_COLLECTOR_LEVEL") && firstVariable("BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT");
+  return (listLimit = +lowered || 2 ** 31 - 1);
+}
+const hasTooManyPairs = count => count >= 1024 && 16 * count >= mostListBytes();
 
 // The event loop
 
@@ -1047,6 +1071,11 @@ const SYSTEM = {
   beginMaking: () => void making++,
   endMaking: () => void making--,
   engineLeads: () => engineLeads,
+  mostListBytes: () => mostListBytes(),
+  engineHas: o => $is(o, "host") || (exposesObjects && exposedIds.has(o)),
+  mirrorInterface: (prototype, name) => mirrorInterface(prototype, name),
+  /** For an object that has crossed. The function runs before each further time. */
+  whenSent: (o, f) => void (o.$$whenSent = f),
   bufferOfBytes: x => ($is(x, "typed") && x.$$size === 1 ? bufferOf(x) : undefined),
   numberForm: options => $c_dyn_number_form(options),
   numberInForm: (x, form) => $c_dyn_number_in_form(x, form | 0),

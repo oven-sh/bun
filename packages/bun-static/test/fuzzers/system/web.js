@@ -4,25 +4,45 @@ import {
   call,
   chance,
   int,
+  isTame,
   junk,
   log,
   main,
+  markLatest,
   one,
   pick,
   rarely,
   some,
   sortLatest,
   steps,
+  throughEngine,
   times,
   turn,
   watch,
 } from "./kit.js";
 
+const STATES = ["readable", "errored", "disturbed"].map(name => Symbol.for(`nodejs.stream.${name}`));
+const inEngine = (code, x) => new Function("x", `/* bun:jsc */ return ${code}`)(x);
+const USES = [
+  `[x.locked, ${STATES.map(key => `x[Symbol.for("${key.description}")]`)}]`,
+  "x.cancel('by the engine')",
+  "new Response(x).text()",
+  "Array.fromAsync(x)",
+  "x.pipeTo(new WritableStream())",
+  "new HTMLRewriter().transform(new Response(x)).text()",
+];
+
 main(async () => {
   const [readables, writables, readers, writers, controllers, iterators, gates] = times(7, () => []);
   const abort = new AbortController();
-  // Bun saves some of the standard's jobs. So everything settles after each step, in any order.
-  const settle = async () => (await turn(), sortLatest());
+  // Until the engine takes part, each event has to come in the same job as in Bun, and a step may begin in any job.
+  // After that, everything settles after each step, in any order.
+  async function settle() {
+    if (!isTame) return (await turn(), sortLatest());
+    const jobs = pick(0, int(4), int(10), 24, 24);
+    for (let n = 0; n < jobs; n++) (await n, markLatest(`job ${n}`));
+    if (jobs === 24) await turn();
+  }
   let [budget, count] = [60, 0];
   const chunk = () => `c${count++}`;
   const use = (c, key) => c?.[key] && call(`controller.${key}`, () => (c[key](chunk()), c.desiredSize));
@@ -135,7 +155,7 @@ main(async () => {
     o = some({ preventClose: true, preventAbort: true, preventCancel: true, signal: abort.signal }, 0.25),
   ) => (log(">options", o), o);
   const lock = (list, x) => (list.push(x), watch("closed", () => x.closed));
-  const read = on(readers, "read", r => r.read());
+  const read = on(readers, "read", r => (chance(0.85) ? r.read() : r.readMany()));
   const write = on(writers, "write", w => w.write(junk(chunk())));
   const control = (k = int(controllers.length)) =>
     log(">control", k) ?? use(controllers[k], pick("enqueue", "enqueue", "enqueue", "close", "error", "terminate"));
@@ -154,6 +174,15 @@ main(async () => {
     gate,
     on(readables, "getReader", s => lock(readers, s.getReader())),
     on(readables, "getReader", s => s.locked || lock(readers, new ReadableStreamDefaultReader(s))),
+    on(readables, "gather", s => chance(0.4) && Bun.readableStreamToArray(s)),
+    on(readables, "state", s => [s.locked, ...STATES.map(key => s[key])]),
+    ...times(isTame ? 0 : 1, () => [
+      on(readables, "cross readable", s => throughEngine(s) === s),
+      on(writables, "cross writable", s => throughEngine(s) === s),
+      on(readables, "engine's reader", s => lock(readers, inEngine("x.getReader()", s))),
+      on(writables, "engine's writer", s => lock(writers, inEngine("x.getWriter()", s))),
+      on(readables, "engine's use", (s, code = pick(...USES)) => (log(">code", code), inEngine(code, s))),
+    ]).flat(),
     on(writables, "getWriter", s => lock(writers, s.getWriter())),
     on(writables, "getWriter", s => s.locked || lock(writers, new WritableStreamDefaultWriter(s))),
     on(readables, "stream.cancel", s => chance(0.4) && s.cancel("canceled")),

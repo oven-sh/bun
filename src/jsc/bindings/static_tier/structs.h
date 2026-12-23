@@ -123,7 +123,9 @@ static u16 structs_by_name[2 * MAX_STRUCTS];
 OUTLINE u32 declare_struct(V target, P proto) {
   u32 name = declaration_of(target), room = name & 255, at = name >> 8, depth = 0;
   for (; structs_by_name[at %= std::size(structs_by_name)]; at++) if (structs[structs_by_name[at]].name == name) return NO_STRUCT;
-  if (!name || struct_count == MAX_STRUCTS || shape_of(proto)->flags & BUILTIN) return NO_STRUCT;
+  if (!name || struct_count == MAX_STRUCTS) return NO_STRUCT;
+  // An interface of the library is an ordinary class whose changes are watched.
+  if (shape_of(proto)->flags & BUILTIN && own_flags(proto, parts.interface_key) < 0) return NO_STRUCT;
   B inherits_room = name & INHERITS_ROOM;
   for (P o = proto; o; o = R_P(body_of(o)->proto)) {
     if (TAG(o) != OBJECT_TAG || shape_of(o)->flags & EXOTIC || is_packed(o) || is_framed(P_V(o)) || ++depth > 16) return NO_STRUCT;

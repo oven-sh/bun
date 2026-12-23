@@ -246,6 +246,8 @@ hide(File, Symbol.hasInstance, function (o) {
   return this === File ? (storedPartOf(o)?.isFile ?? $isEngineInstance(o, "File")) : hasInstance.call(this, o);
 });
 
+$prelude.arrivesAs($prelude.original("File"), File);
+$prelude.arrivesAs($prelude.original("File").prototype, Blob.prototype);
 $provide("Blob", Blob);
 $provide("File", File);
 $provide("node:buffer.Blob", Blob);

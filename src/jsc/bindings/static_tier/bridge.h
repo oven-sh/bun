@@ -13,7 +13,7 @@ enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 enum class Word { Return, Throw, Inherit, List, Get, Set, Call, UsualObject, Object, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
 static constexpr ASCIILiteral WORDS[] = { "return"_s, "throw"_s, "inherit"_s, "list"_s, "get"_s, "set"_s, "call"_s, "usual object"_s, "object"_s, "error"_s, "usual array"_s, "array"_s, "function"_s, "method"_s, "shared"_s, "buffer"_s, "view"_s, "promise"_s, "proxy"_s };
 // The arguments of `connect`.
-enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Relieve, Likeness, Option, IsOrdinary, Reclaim, GiveBack, Update, ExpectRealms, Identify, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, Serializers, NativeHooks, Count };
+enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Relieve, Likeness, Option, IsOrdinary, Reclaim, GiveBack, Update, ExpectRealms, Identify, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, Serializers, Replacements, NativeHooks, Count };
 // What a wrapper is taken to keep alive.
 constexpr u64 WRAPPER_BYTES = 1024;
 // In case it is far more, the engine also collects when the static heap has doubled and grown by this.
@@ -795,6 +795,11 @@ INLINE void start_message(void) {
 // Taking turns
 
 INLINE Bridge::Member& member_for(JSObject* o, Key key) { return BRIDGE.members[key_hash(o->structureID().bits() + key) >> 16]; }
+// See "replacements" in engine.js.
+INLINE JSObject* replacements_of(JSValue method) {
+  auto* all = uncheckedDowncast<JSC::JSWeakMap>(PART(Replacements));
+  return UNLIKELY(all->size()) && method.isObject() ? all->get(method.getObject()).getObject() : nullptr;
+}
 static JSValue get_member(JSObject* o, const JSC::Identifier& name, Key key) {
   auto& vm = BRIDGE.realm->vm();
   auto scope = DECLARE_THROW_SCOPE(vm);
@@ -814,7 +819,14 @@ static JSValue get_member(JSObject* o, const JSC::Identifier& name, Key key) {
     member.structure.set(vm, o->structure()), member.key = key, member.offset = slot.cachedOffset();
     holder == o ? member.above.clear() : member.above.set(vm, holder->structure());
   }
-  RELEASE_AND_RETURN(scope, slot.getValue(BRIDGE.realm, name));
+  JSValue found = slot.getValue(BRIDGE.realm, name);
+  RETURN_IF_EXCEPTION(scope, {});
+  JSObject* replacements = replacements_of(found);
+  if (LIKELY(!replacements) || slot.slotBase() == o) return found;
+  JSC::PropertySlot other(o, JSC::PropertySlot::InternalMethodType::Get);
+  is_found = replacements->getPropertySlot(BRIDGE.realm, name, other);
+  RETURN_IF_EXCEPTION(scope, {});
+  RELEASE_AND_RETURN(scope, is_found ? other.getValue(BRIDGE.realm, name) : found);
 }
 // One of the two functions given to "then" has to run. So if the value cannot cross, the second gets the error.
 constexpr auto REACTION = JSC::JSFunctionWithFields::Field::ExecutorResolve, FALLBACK = JSC::JSFunctionWithFields::Field::ExecutorReject;
@@ -1146,6 +1158,20 @@ BINDING(amend) {
 }
 extern "C" JSC::EncodedJSValue Bun__StaticWeb__seenOfFile(JSC::JSGlobalObject*, JSC::EncodedJSValue blob, bool was_written);
 BINDING(seenOfFile) { return JSValue::decode(Bun__StaticWeb__seenOfFile(realm, JSValue::encode(ARGUMENT(0)), ARGUMENT(1).isTrue())); }
+extern "C" uint8_t ReadableStream__pollForStaticSource(JSC::EncodedJSValue possibleReadableStream);
+BINDING(pollStream) { return JSC::jsNumber(ReadableStream__pollForStaticSource(JSValue::encode(ARGUMENT(0)))); }
+extern "C" void ReadableStream__showStaticUse(JSC::EncodedJSValue possibleReadableStream, uint8_t flags);
+BINDING(showUseOfStream) { return ReadableStream__showStaticUse(JSValue::encode(ARGUMENT(0)), ARGUMENT(1).asNumber()), JSC::jsUndefined(); }
+extern "C" JSC::EncodedJSValue WebStream__closedPromise(JSC::JSGlobalObject*, JSC::EncodedJSValue possibleStream);
+BINDING(endingOfStream) { return JSValue::decode(WebStream__closedPromise(realm, JSValue::encode(ARGUMENT(0)))); }
+extern "C" void WritableStream__markAsStarted(JSC::EncodedJSValue possibleWritableStream);
+BINDING(startWritable) { return WritableStream__markAsStarted(JSValue::encode(ARGUMENT(0))), JSC::jsUndefined(); }
+extern "C" JSC::EncodedJSValue WritableStream__storedError(JSC::EncodedJSValue possibleWritableStream);
+// The second argument if it has none.
+BINDING(errorOfWritable) {
+  JSValue error = JSValue::decode(WritableStream__storedError(JSValue::encode(ARGUMENT(0))));
+  return error ? error : ARGUMENT(1);
+}
 BINDING(offered) { return (*Natives::Handles<Natives::Offer>::all().extract(ARGUMENT(0).asNumber()).mapped())(realm); }
 BINDING(joinLoop) { return Natives::Guest::join(realm, ARGUMENT(0), ARGUMENT(1), ARGUMENT(2).isTrue()), JSC::jsUndefined(); }
 BINDING(finishJobs) { return Natives::Guest::finishJobs(), JSC::jsUndefined(); }
@@ -1273,7 +1299,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
 #define X(name) binding->putDirect(vm, JSC::Identifier::fromString(vm, #name ""_s), JSC::JSFunction::create(vm, realm, 0, #name ""_s, bound<Binding::name>, JSC::ImplementationVisibility::Private));
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
   X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorTied)
-  X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(offered)
+  X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(pollStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
   X(originOf) X(callThen) X(blankBeside)
 #undef X
   return binding;
@@ -1413,6 +1439,7 @@ static V host_get_member(P handle, Key key) {
   if (member->above && (o = JSC::asObject(o->getPrototypeDirect()))->structure() != member->above.get()) return HOLE;
   JSValue x = o->getDirect(member->offset);
   if (!x || !x.isObject()) return x ? host_primitive(x) : HOLE;
+  if (replacements_of(x)) return HOLE;
   if (member->method.get() == x.getObject()) return member->handle;
   if (!member->above || !x.isCallable()) return HOLE;
   JSC::Strong<JSObject> method(BRIDGE.realm->vm(), x.getObject());

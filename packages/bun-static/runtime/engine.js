@@ -286,6 +286,21 @@ function bridge(roots, units, open) {
   const compilePattern = RegExp.prototype.compile;
   const { transfer } = ArrayBuffer.prototype;
   const isDetached = o => isArrayBuffer(o) && Reflect.get(ArrayBuffer.prototype, "detached", o);
+  /** The buffers that unfinished calls of static code have. See system/attached.js. */
+  const pinnedBuffers = new WeakSet();
+  function pinBuffer(o, isPinned) {
+    if (!isArrayBuffer(o) || pinnedBuffers.has(o) === isPinned) return;
+    isPinned ? pinnedBuffers.add(o) : pinnedBuffers.delete(o);
+    binding.pinBuffer(o, isPinned);
+  }
+  /** A copy of the prototype of an interface, from before the program changed the library's. The library goes on using this one. */
+  const firstPrototypes = new Map();
+  /** By a locked method of such a prototype, an object with what static code reads in its place. */
+  const replacements = new WeakMap();
+  const firstPrototypeOf = o =>
+    firstPrototypes.getOrInsertComputed(o, () =>
+      Object.create(Object.getPrototypeOf(o), Object.getOwnPropertyDescriptors(o)),
+    );
   /** What stands for the program's process.env, and a function that returns the object that has its variables. */
   let environment, currentVariables;
   function newEnvironment(variables, handler) {
@@ -308,6 +323,8 @@ function bridge(roots, units, open) {
         if (b !== undefined || (hasRealms && !o)) Reflect.setPrototypeOf(a, b ?? null);
         if (c) closing.add(a);
         return (undecorated.add(a), binding.followLater(), a);
+      case "pinned":
+        return (pinBuffer(a, true), a);
       case "pattern":
         if (times.get((o ??= new RegExp(a, b))) !== c || !open || !times.has(o))
           (times.set(o, c), o.lastIndex === c || Reflect.set(o, "lastIndex", c));
@@ -579,9 +596,12 @@ function bridge(roots, units, open) {
   let eachTick;
   /** For how many ticks in a row a database of the engine has had a lock, and after how many to collect fully. */
   let [lockedTicks, lockedLimit] = [0, 2];
+  const checksOfStreams = new WeakMap();
   /** Bun's native code calls these. */
   const nativeHooks = {
     __proto__: null,
+    /** For `ask_static_tier` in ReadableStream.rs. */
+    beforeWrite: stream => checksOfStreams.get(stream)?.(),
     /** Before the timer of the collector collects. A dropped statement or connection keeps its lock until its handle has gone too. */
     tick(hasLock) {
       eachTick?.();
@@ -1257,17 +1277,15 @@ function bridge(roots, units, open) {
       ? options
       : Object(options) === options && (ownValue(options, "transfer") ?? ownValue(options, "transferList"));
     if (!open || !Array.isArray(list)) return Reflect.apply(f, self, args);
-    const [moved, kept] = [[], []];
+    const moved = [];
     for (const o of list) {
       // The call throws there, and a sparse list may be very long.
       if (Object(o) !== o) break;
-      if (isArrayBuffer(o) && isStatic(o)) (request(Op.STAYS, o) ? kept : moved).push(o);
+      if (isArrayBuffer(o) && isStatic(o)) moved.push(o);
     }
-    for (const o of kept) binding.pinBuffer(o, true);
     try {
       return Reflect.apply(f, self, args);
     } finally {
-      for (const o of kept) binding.pinBuffer(o, false);
       for (const o of moved) if (isDetached(o)) request(Op.DETACH, o);
     }
   }
@@ -1651,6 +1669,7 @@ function bridge(roots, units, open) {
       },
       reflect(name, ...args) {
         if (name === "getPrototypeOf" && !(++climbs & 0xffff)) checkChain(args[0]);
+        args[0] = firstPrototypes.get(args[0]) ?? args[0];
         const isForWrapper = name === "set" && args.length > 3 && isWrapper(args[3]) && Object(args[0]) === args[0];
         const isElement = isForWrapper && ArrayBuffer.isView(args[0]) && /^(0|[1-9]\d*)$/.test(String(args[1]));
         return (isForWrapper && !isElement ? binding.store : Reflect[name])(...args);
@@ -1712,8 +1731,17 @@ function bridge(roots, units, open) {
       describeResponse: binding.describeResponse,
       pairsInLines: text => text.split("\0").map(line => line.split("\n")),
       seenOfFile: (blob, wasWritten) => binding.seenOfFile(blob, wasWritten),
+      beforeWrite: (stream, check) => void checksOfStreams.set(stream, check),
       eachTick: f => void (eachTick = f),
       amend: (o, ...list) => void binding.amend(o, list),
+      pin: pinBuffer,
+      /** For an object that only the library has. */
+      withFirstMembers: o => Object.setPrototypeOf(o, firstPrototypeOf(Object.getPrototypeOf(o))),
+      pollStream: binding.pollStream,
+      showUseOfStream: binding.showUseOfStream,
+      endingOfStream: binding.endingOfStream,
+      startWritable: binding.startWritable,
+      errorOfWritable: binding.errorOfWritable,
       bytesInMemory: blob => Bun.peek(new Blob([blob]).bytes()),
       giveNative: (file, name, list) => binding.native(file + ":" + name)([...list]),
       /** A call of the wrapper itself is slower, and has a frame that would show in the stacks of errors. */
@@ -1794,7 +1822,16 @@ function bridge(roots, units, open) {
                 mode & (typeof key === "string" ? 2 : 4) &&
                 (mode & 1 || Object.prototype.propertyIsEnumerable.call(o, key)),
             ),
-      change(o, key, given, old) {
+      changeInterface(o, key, given) {
+        const method = ownValue(firstPrototypeOf(o), key);
+        OPERATIONS.change(o, key, given);
+        if (typeof method !== "function" || ownValue(o, key) !== method) return;
+        const members = replacements.getOrInsert(method, { __proto__: null });
+        if (!(key in members)) members[key] = method;
+        Reflect.defineProperty(members, key, given ?? { value: undefined });
+      },
+      change(o, key, given, old, isOfInterface) {
+        if (isOfInterface) return OPERATIONS.changeInterface(o, key, given);
         if (key === "constructor") changeConstructor(o, given);
         if (key === "nextTick") OPERATIONS.prepareTicks();
         // Taking the samples later would run the program's code.
@@ -1993,7 +2030,7 @@ function bridge(roots, units, open) {
   // prettier-ignore
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow, pace,
     likenessOf, optionOf, isOrdinary, reclaim, giveBack, update, expectRealms, identify, traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
-    SERIALIZERS, nativeHooks, open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
+    SERIALIZERS, replacements, nativeHooks, open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
   if (open) binding.watchSources(copyIds, originals, times, decorations);
   if (open && units.length) binding.expectCode(false);
   const isWaiting = binding.run();

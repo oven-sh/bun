@@ -130,7 +130,7 @@ function changePrototype(o, proto) {
       return "cyclic __proto__ value";
   if (__mentions.stack && o.$$frames && proto !== Error.prototype && !(proto instanceof Error)) ownStack(o);
   keepSteps(o);
-  if (isWatched(o)) tellEngine("reparent", o, proto);
+  if (isWatched(o) && !$hasOwn(o, "$$interface")) tellEngine("reparent", o, proto);
   if (engineLeads) reparentWithEngine(o, proto);
   else if (!isRemote(o)) $c_dyn_set_prototype(o, proto);
   return "";
@@ -362,6 +362,7 @@ const listOnly = x => ($is(x, "array") ? x : badReceiver());
 const isListed = (o, key) =>
   isExotic(o) || isRemote(o) ? !!describe(o, key)?.enumerable : !($c_dyn_flags(o, key) & UNLISTED);
 
+const isListedKey = (o, key) => isListed(o, key);
 const noteAbsent = (o, key) => {};
 /** In the order of dynamic.h. */
 const HOOKS = [
@@ -419,7 +420,7 @@ function isInstance(o, C) {
   if (!$is(o, "object")) return false;
   const { prototype } = C;
   if (!$is(prototype, "object")) throwTypeError("instanceof called on an object with an invalid prototype property.");
-  const hasTwin = $hasOwn(prototype, "$$twinIn");
+  const hasTwin = $hasOwn(prototype, "$$twinAt");
   for (; o; o = $prototypeOf(o)) {
     if (hasTwin && ($is(o, "host") || (isBuiltin(o) && isOfStream(o))))
       return !!forward(Object.prototype.isPrototypeOf, prototype, o);

@@ -49,9 +49,8 @@ function readFeed(source, how) {
   if (!promise) return;
   source.takeFeed();
   source.isDisturbed = source.isHeld = true;
-  const end = () => ((source.isHeld = false), source.finish(), source.mirror?.update());
+  const end = () => ((source.isHeld = false), source.finish());
   if (isFulfilled(promise)) return (end(), promise);
-  source.mirror?.update();
   return upon(
     promise,
     value => (end(), value),

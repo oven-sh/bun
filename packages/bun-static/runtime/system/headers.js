@@ -2,7 +2,7 @@
 // Spelled: \b(set)?Headers\b
 
 // prettier-ignore
-const { OURS, constructInEngine, callInEngine, readInEngine, asBareInterface, hide, checkGrowth } = require("./interfaces");
+const { OURS, constructInEngine, callInEngine, readInEngine, asBareInterface, withOwnProperties, hide, checkGrowth } = require("./interfaces");
 const { flatPairs, iteratorClass, forEachEntry } = require("./records");
 
 const KNOWN = $data.knownHeaders;
@@ -124,8 +124,9 @@ class Fields {
   }
   /** Removes it behind the back of the program, whose iterators then skip nothing else. */
   withdraw(key) {
-    if (this.#listing && this.has(key)) this.#listing.isOutdated = true;
+    const before = this.#listing;
     this.remove(key);
+    if (before && !this.#listing) this.listing().beforeWithdrawal = before.beforeWithdrawal ?? before;
   }
   cookies() {
     if (this.#arrival) this.#takeLines();
@@ -318,7 +319,7 @@ class Headers {
       (o.#fields.listing().isOutdated = true),
       (o.#fields.movedWith = o),
       (o.#fields = undefined),
-      real
+      withOwnProperties(real, o)
     );
     Object.defineProperty(asBareInterface(this).prototype, "count", { configurable: false });
   }

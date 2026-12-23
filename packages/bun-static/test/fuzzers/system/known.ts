@@ -66,11 +66,6 @@ export const KNOWN: Known[] = [
     "each read reports the error again, and Bun's are longer",
     d => d.ours.startsWith("node clientError") && /…\d{5}.*^node clientError/ms.test(d.before),
   ),
-  rare(
-    "web",
-    "a return behind a pending next cancels a job sooner",
-    d => /^>next.*^>return/ms.test(d.before) && d.theirs.startsWith("controller."),
-  ),
   ends(
     "servers",
     "Bun.serve says Continue before it refuses a method",
@@ -91,11 +86,6 @@ export const KNOWN: Known[] = [
     "framing",
     "Bun.serve also closes for Proxy-Connection",
     d => d.ours === "END" && /^>bun.*Proxy-Connection: close/.test(d.before.replaceAll('" "', "")),
-  ),
-  ends(
-    "litter",
-    "a dropped reader keeps its connection until that is idle or has much unread",
-    d => d.ours.startsWith("kept endless") && d.before.includes("lock"),
   ),
   ends("litter", "a signal that lasts keeps a stalled pipe, which would hear of the abort", d =>
     d.before.startsWith(">largeSignal pipe"),
@@ -244,14 +234,6 @@ export const KNOWN: Known[] = [
     "the number of a timer that has fired clears nothing",
     d => /^ran.*^>clearById/ms.test(d.before) && /^>clearById.*^>(refresh|unref|look)/ms.test(d.before),
   ),
-  ends(
-    "web",
-    "a pipe reads one job later than Bun's",
-    d =>
-      (d.before.includes(">pipe") &&
-        either(d, /^(pull|controller\.(enqueue|close|error) -?\d|pipeTo rejects "pull")/)) ||
-      (d.before.includes(">pipe") && /^(sink.write|t.transform)/.test(d.theirs) && /rejects|error|signal/.test(d.all)),
-  ),
   within("events", "the library's own listener on a signal that the engine has", /^state/, /-1,?|,-1/g),
   ends("events", "the same, for onabort", d => /^state.*-1/.test(d.ours) && d.before.includes(">onabort")),
   ends(
@@ -391,14 +373,6 @@ export const KNOWN: Known[] = [
   ),
   rare(
     "bodies",
-    "the engine's Request or Response does not see that its static stream is used",
-    d =>
-      d.isWild &&
-      /^>(Request|Response).*ReadableStream/m.test(d.before) &&
-      /ALREADY_USED|^(facts|reader|body|cancel)|^Re\w+ throws/.test(d.theirs),
-  ),
-  rare(
-    "bodies",
     "a type that Bun remembers of an earlier body",
     d =>
       /^(blob \[|headers \[)/.test(d.theirs) &&
@@ -411,9 +385,6 @@ export const KNOWN: Known[] = [
     d => /^text .*😀/.test(d.theirs) && d.ours.split("/")[0] === d.theirs.split("/")[0],
   ),
   within("bodies", "which of two wrong fields is refused", /^Response.\w+ throws TypeError/, /\(.*/),
-  rare("web", "which of two endings in one turn wins, since Bun saves jobs", d =>
-    either(d, /^(pipeTo|return|next|read|write|closed|ready|\w+\.\w+) rejects|^(sink\.|t\.)?(abort|cancel|close) /),
-  ),
   rare(
     "timers",
     "timeouts are a millisecond late when an odd delay starts the engine",

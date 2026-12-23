@@ -38,12 +38,23 @@ class Pump {
     try {
       this.#lock = new Lock(source);
       source.markConsumed();
-      if (source.queue.items.length) source.takeChunks(this.#chunks);
+      const many = (source.readerInEngine ?? this.#lock).readMany();
+      if (many instanceof Promise) return react(many, this.#takeMany, error => this.#fail(error));
+      this.#takeMany(many);
     } catch (error) {
       if (source.hasFailedToOpen) source.markConsumed();
-      return this.#fail(error);
+      this.#fail(error);
     }
-    this.#advance();
+  }
+  #takeMany = ({ value, done }) => {
+    if (done) this.#source.finish();
+    if (this.#sink) ((this.#chunks = value), this.#advance());
+  };
+  #read() {
+    const reader = this.#source.readerInEngine;
+    if (!reader) return this.#source.read(this);
+    const take = ({ value, done }) => this.#takeMany({ value: done ? [] : [value], done });
+    react(reader.read(), take, error => this.#fail(error));
   }
   #advance = () => {
     const [sink, chunks] = [this.#sink, this.#chunks];
@@ -56,7 +67,7 @@ class Pump {
       }
       if (!this.#sink) return;
       this.#at = chunks.length = 0;
-      if (this.#source.state === OPEN) return this.#source.read(this);
+      if (this.#source.state === OPEN) return this.#read();
       if (this.#source.state !== CLOSED) throw this.#source.error;
     } catch (error) {
       return this.#fail(error);

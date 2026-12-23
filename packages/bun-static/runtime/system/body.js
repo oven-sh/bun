@@ -27,6 +27,12 @@ function endedSource(error, hasFailed) {
   return (hasFailed ? source.fail(error) : source.finish(), source);
 }
 const sourceOfPart = part => part.source(0, part.range?.forBody());
+/** Unlike the branches of "tee", those of a body that is at hand do not wait for each other to be cancelled. */
+function clonesInEngine(stream) {
+  const response = newInEngine("Response", stream);
+  const clone = callInEngine("Response", "clone", response, []);
+  return [readInEngine("Response", "body", response), readInEngine("Response", "body", clone)];
+}
 function plainText(text) {
   const whole = text.toWellFormed();
   return whole.charCodeAt(0) === 0xfeff ? whole.slice(1) : whole;
@@ -125,7 +131,7 @@ class Body {
     if (this.#hasConsumer || this.#inflow) return this.#hasConsumer;
     return this.isForeign
       ? readInEngine("ReadableStream", Symbol.for("nodejs.stream.disturbed"), this.#stream)
-      : this.#source.isDisturbed || !!this.#source.mirror?.isDisturbed();
+      : this.#source.isDisturbed;
   }
   get isLocked() {
     return this.isForeign ? readInEngine("ReadableStream", "locked", this.#stream) : !!this.#source?.isLocked;
@@ -189,6 +195,7 @@ class Body {
       : kind === FAILED
         ? endedSource(this.content, true)
         : sourceOfPart(this.#takePart());
+    if (kind === BYTES && source.feed) source.feed.ownsBytes = true;
     this.#become(STREAM);
     [this.#source, this.#mime, this.#facts] = [source, mime, source.facts];
     return source;
@@ -239,10 +246,10 @@ class Body {
     const [source, facts] = [this.#source, this.#facts];
     this.#hasConsumer = true;
     if (this.#inflow) return this.#gather(how, mime);
-    if (this.isForeign)
-      return newInEngine("Response", this.#stream, { headers: mime?.header ? [["content-type", mime.header]] : [] })[
-        how
-      ]();
+    if (this.isForeign) {
+      const headers = mime?.header ? [["content-type", mime.header]] : [];
+      return callInEngine("Response", how, newInEngine("Response", this.#stream, { __proto__: null, headers }), []);
+    }
     const { consume, converted } = require("./consumers");
     const promise = mayBeNull
       ? converted(consume(source, "text"), text => (text ? jsonOf(text) : null))
@@ -271,9 +278,14 @@ class Body {
     return promise;
   }
 
-  clone() {
+  /** Of a download, which would otherwise only fail once it is read. */
+  showFailure() {
     this.#source?.feed?.showFailure?.();
-    if (this.kind === STREAM && !this.#source?.feed?.readsOnce?.()) this.lift();
+  }
+  clone() {
+    this.showFailure();
+    const feed = this.#source?.feed;
+    if (this.kind === STREAM && !feed?.readsOnce?.() && !feed?.isOfDirectory?.()) this.lift();
     const kind = this.#kind;
     if (kind === NULL) return this;
     if (kind === USED) return new Body(EMPTY);
@@ -287,7 +299,7 @@ class Body {
     const source = !this.isForeign && this.source();
     const [ours, theirs] = source
       ? require("./readable").tee(source, source.facts)
-      : callInEngine("ReadableStream", "tee", this.#stream, []);
+      : clonesInEngine(this.#stream);
     [this.#source, this.#stream] = [$readableStateOf?.(ours), ours];
     const copy = Body.ofSource($readableStateOf?.(theirs), theirs);
     return ((copy.#mime = this.#mime), copy);

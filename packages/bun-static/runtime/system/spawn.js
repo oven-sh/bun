@@ -384,12 +384,6 @@ function spawn(first, second) {
   const plan = planOf(first, second, false);
   if (plan) return new Subprocess(plan);
   const options = optionsOf(first, second);
-  // To the engine, any static stream looks fresh.
-  const input =
-    !options.terminal && $readableStateOf?.(Array.isArray(options.stdio) ? options.stdio[0] : options.stdin);
-  if (input?.lock || input?.isDisturbed)
-    throw Object.assign(new Error("'stdin' ReadableStream has already been used"), { code: "ERR_INVALID_STATE" });
-  if (input) input.isForChild = true;
   return spawnOnTerminal(first, options) ?? spawnToFile(first, options) ?? $leaveToEngine("Bun.spawn", first, second);
 }
 function spawnSync(first, second) {

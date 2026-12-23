@@ -6,8 +6,11 @@
 #include "JSDOMExceptionHandling.h"
 #include "JSDOMGlobalObject.h"
 #include "JSDOMWrapperCache.h"
+#include "JSReadableByteStreamController.h"
 #include "JSReadableStream.h"
 #include "JSReadableStreamDefaultController.h"
+#include "JSWritableStream.h"
+#include "JSWritableStreamDefaultController.h"
 #include "WebCoreJSBuiltins.h"
 #include "GeneratedReadableStream.h"
 #include "ZigGlobalObject.h"
@@ -211,6 +214,74 @@ extern "C" void ReadableStream__markAsStaticBody(JSC::EncodedJSValue possibleRea
 {
     if (auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream)))
         stream->m_isStaticBody = true;
+}
+
+// The next five are for streams that stand for those of the static tier (packages/bun-static/runtime/system/mirrors.js).
+namespace StaticStreamFlag {
+static constexpr uint8_t Disturbed = 1 << 0;
+static constexpr uint8_t Locked = 1 << 1;
+static constexpr uint8_t Consumed = 1 << 2;
+static constexpr uint8_t Readable = 1 << 3;
+static constexpr uint8_t WantsMore = 1 << 4;
+static constexpr uint8_t HasController = 1 << 5;
+}
+
+// The static source tracks its own start and pulls, so this also leaves the controller ready to call pull() again.
+extern "C" uint8_t ReadableStream__pollForStaticSource(JSC::EncodedJSValue possibleReadableStream)
+{
+    using namespace StaticStreamFlag;
+    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
+    if (!stream)
+        return 0;
+    uint8_t flags = (stream->m_disturbed ? Disturbed : 0) | (isReadableStreamLocked(stream) ? Locked : 0) | (stream->m_state == ReadableStreamState::Readable ? Readable : 0);
+    auto poll = [&](auto* controller, auto shouldCallPull) -> uint8_t {
+        controller->m_started = true;
+        controller->m_pulling = false;
+        controller->m_pullAgain = false;
+        return flags | HasController | (shouldCallPull(controller) ? WantsMore : 0);
+    };
+    if (stream->m_controllerKind == ControllerKind::Default)
+        return poll(uncheckedDowncast<JSReadableStreamDefaultController>(stream->m_controller.get()), readableStreamDefaultControllerShouldCallPull);
+    if (stream->m_controllerKind == ControllerKind::Byte)
+        return poll(uncheckedDowncast<JSReadableByteStreamController>(stream->m_controller.get()), readableByteStreamControllerShouldCallPull);
+    return flags;
+}
+
+extern "C" void ReadableStream__showStaticUse(JSC::EncodedJSValue possibleReadableStream, uint8_t flags)
+{
+    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
+    if (!stream)
+        return;
+    stream->m_lockedWithoutReader = flags & StaticStreamFlag::Locked;
+    if (flags & StaticStreamFlag::Disturbed)
+        stream->m_disturbed = true;
+    if (flags & StaticStreamFlag::Consumed)
+        stream->markConsumedAsBody();
+}
+
+extern "C" JSC::EncodedJSValue WebStream__closedPromise(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue possibleStream)
+{
+    if (auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleStream)))
+        return JSValue::encode(webStreamClosedPromise(globalObject, stream));
+    if (auto* stream = dynamicDowncast<JSWritableStream>(JSValue::decode(possibleStream)))
+        return JSValue::encode(webStreamClosedPromise(globalObject, stream));
+    return JSValue::encode(jsUndefined());
+}
+
+// For a new stream, with nothing in its queue, whose start() never settles.
+extern "C" void WritableStream__markAsStarted(JSC::EncodedJSValue possibleWritableStream)
+{
+    if (auto* stream = dynamicDowncast<JSWritableStream>(JSValue::decode(possibleWritableStream)))
+        stream->m_controller->m_started = true;
+}
+
+// Empty unless the stream is erroring or errored.
+extern "C" JSC::EncodedJSValue WritableStream__storedError(JSC::EncodedJSValue possibleWritableStream)
+{
+    auto* stream = dynamicDowncast<JSWritableStream>(JSValue::decode(possibleWritableStream));
+    if (!stream || (stream->m_state != WritableStreamState::Erroring && stream->m_state != WritableStreamState::Errored))
+        return JSValue::encode({});
+    return JSValue::encode(stream->m_storedError.get());
 }
 
 // Closed with nothing ever read or attached: the queue was empty at close, so no byte can come out.

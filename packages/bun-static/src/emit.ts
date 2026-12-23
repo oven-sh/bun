@@ -1094,7 +1094,9 @@ export class Emitter {
   #replace(at: Place, type: Type, write: Node): Code {
     const old = local("old", at.rep);
     const drop = this.giveUp(this.typed(old, type, at.rep), true);
-    return [drop !== NOTHING && set(old, load(at)), write, drop];
+    // The back end sees that a word of a new object is still zero, but it does not look into a site.
+    const read = () => (at.rep === "R" ? node("WidenCell", "i", [node("NarrowCell", "w", [load(at)])]) : load(at));
+    return [drop !== NOTHING && set(old, read()), write, drop];
   }
   #storeField(object: Value, f: Field, v: Value, fresh = false): Code {
     if (f.external)

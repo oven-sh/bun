@@ -14,6 +14,7 @@ pub struct PackageManifestMap {
 pub enum Value {
     Expired(npm::PackageManifest),
     Manifest(npm::PackageManifest),
+    Offered(Box<npm::registry::Offer>),
 
     // Avoid checking the filesystem again.
     NotFound,
@@ -24,6 +25,7 @@ impl Value {
         match self {
             Value::Manifest(m) => Some((m, Freshness::Fresh)),
             Value::Expired(m) => Some((m, Freshness::Expired)),
+            Value::Offered(offer) => Some((&mut offer.expired, Freshness::Superseded)),
             Value::NotFound => None,
         }
     }
@@ -33,6 +35,8 @@ impl Value {
 pub enum Freshness {
     Fresh,
     Expired,
+    /// It has expired, and `accept_offer` replaces it.
+    Superseded,
 }
 
 type ManifestHashMap =
@@ -81,8 +85,16 @@ impl PackageManifestMap {
         )
     }
 
-    pub(crate) fn insert(&mut self, name_hash: PackageNameHash, manifest: npm::PackageManifest) {
-        self.hash_map.insert(name_hash, Value::Manifest(manifest));
+    /// For code that is about to ask the registry. Returns true if that takes no request. Every
+    /// lookup leaves an offer open.
+    pub(crate) fn accept_offer(&mut self, name_hash: PackageNameHash) -> bool {
+        if let Some(value) = self.hash_map.get_mut(&name_hash)
+            && let Value::Offered(offer) = value
+        {
+            *value = Value::Manifest(offer.answer.clone().save());
+            return true;
+        }
+        false
     }
 
     pub(crate) fn by_name_hash(
@@ -101,7 +113,7 @@ impl PackageManifestMap {
             needs_extended_manifest,
         )? {
             (m, Freshness::Fresh) => Some(m),
-            (_, Freshness::Expired) => None,
+            (_, Freshness::Expired | Freshness::Superseded) => None,
         }
     }
 
@@ -113,6 +125,30 @@ impl PackageManifestMap {
     ) -> Option<&npm::PackageManifest> {
         match self.hash_map.get(&name_hash)? {
             Value::Manifest(m) if m.name() == name => Some(m),
+            _ => None,
+        }
+    }
+
+    /// What the registry says now, for a reader that only looks.
+    pub(crate) fn newest_in_memory(
+        &self,
+        name: &[u8],
+        name_hash: PackageNameHash,
+    ) -> Option<&npm::PackageManifest> {
+        match self.hash_map.get(&name_hash)? {
+            Value::Expired(_) => None,
+            _ => self.of_any_age_in_memory(name, name_hash),
+        }
+    }
+
+    pub(crate) fn of_any_age_in_memory(
+        &self,
+        name: &[u8],
+        name_hash: PackageNameHash,
+    ) -> Option<&npm::PackageManifest> {
+        match self.hash_map.get(&name_hash)? {
+            Value::Manifest(m) | Value::Expired(m) if m.name() == name => Some(m),
+            Value::Offered(offer) if offer.expired.name() == name => Some(&offer.answer.manifest),
             _ => None,
         }
     }
@@ -149,10 +185,8 @@ impl PackageManifestMap {
         match self.hash_map.entry(name_hash) {
             Entry::Occupied(occ) => {
                 let value_ptr = occ.into_mut();
-                if let Value::Manifest(m) | Value::Expired(m) = &*value_ptr {
-                    if m.name() != name {
-                        return None;
-                    }
+                if value_ptr.with_freshness()?.0.name() != name {
+                    return None;
                 }
                 if let Value::Manifest(m) = value_ptr
                     && needs_extended_manifest

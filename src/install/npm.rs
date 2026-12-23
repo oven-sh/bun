@@ -1,5 +1,5 @@
 use bun_collections::VecExt;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use crate::Error;
 use crate::bun_json as JSON;
@@ -732,7 +732,36 @@ pub mod registry {
     pub(crate) enum PackageVersionResponse {
         Cached(PackageManifest),
         Fresh(PackageManifest),
+        Offered(Box<Offer>),
         NotFound,
+    }
+
+    /// The cached manifest is out of date. The request may have been a guess, so the cached one
+    /// stays, in memory and on disk, until somebody needs the answer.
+    pub struct Offer {
+        pub(crate) expired: PackageManifest,
+        pub(crate) answer: Unsaved,
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct Unsaved {
+        pub(crate) manifest: PackageManifest,
+        registry: ManifestCacheKey,
+        temp_dir: Option<&'static TemporaryDirectory>,
+    }
+
+    impl Unsaved {
+        pub(crate) fn save(self) -> PackageManifest {
+            if let Some(temp_dir) = self.temp_dir {
+                package_manifest::Serializer::save_async(
+                    &self.manifest,
+                    self.registry,
+                    temp_dir,
+                    package_manifest::Changed::Everything,
+                );
+            }
+            self.manifest
+        }
     }
 
     /// How long a cached manifest stays fresh, in seconds. This is the `max-age` that
@@ -798,7 +827,7 @@ pub mod registry {
             new_etag = &new_etag_buf[..new_etag.len()];
         }
 
-        if let Some(package) = PackageManifest::parse(
+        if let Some(manifest) = PackageManifest::parse(
             registry,
             log,
             body,
@@ -808,11 +837,17 @@ pub mod registry {
             manifest_expiry(response),
             format,
         ) {
-            if let Some(temp_dir) = temp_dir {
-                package_manifest::Serializer::save_async(&package, registry, temp_dir);
-            }
-
-            return Ok(PackageVersionResponse::Fresh(package));
+            let answer = Unsaved {
+                manifest,
+                registry,
+                temp_dir,
+            };
+            return Ok(match loaded_manifest {
+                Some(expired) => {
+                    PackageVersionResponse::Offered(Box::new(Offer { expired, answer }))
+                }
+                None => PackageVersionResponse::Fresh(answer.save()),
+            });
         }
 
         Err(crate::Error::PackageFailedToParse)
@@ -1069,7 +1104,12 @@ impl NpmPackage {
 #[derive(Default, Clone)]
 pub struct PackageManifest {
     pub(crate) pkg: NpmPackage,
+    /// Up to megabytes, and the resolver, a request and a save can each hold the manifest.
+    buffers: Arc<ManifestBuffers>,
+}
 
+#[derive(Default)]
+pub struct ManifestBuffers {
     pub string_buf: Box<[u8]>,
     pub versions: Box<[Semver::Version]>,
     pub(crate) external_strings: Box<[ExternalString]>,
@@ -1078,6 +1118,15 @@ pub struct PackageManifest {
     pub(crate) package_versions: Box<[PackageVersion]>,
     pub(crate) extern_strings_bin_entries: Box<[ExternalString]>,
     pub(crate) bundled_deps_buf: Box<[PackageNameHash]>,
+}
+
+impl core::ops::Deref for PackageManifest {
+    type Target = ManifestBuffers;
+
+    #[inline]
+    fn deref(&self) -> &ManifestBuffers {
+        &self.buffers
+    }
 }
 
 impl PackageManifest {
@@ -1100,6 +1149,13 @@ pub mod package_manifest {
     use bun_paths::Path;
 
     pub struct Serializer;
+
+    /// What differs from the file in the cache.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Changed {
+        Everything,
+        Expiry,
+    }
 
     /// The `save_async` tasks that have not finished.
     static SAVES: bun_threading::WaitGroup = bun_threading::WaitGroup::init();
@@ -1193,6 +1249,7 @@ pub mod package_manifest {
                 writer.write_all(bytes)?;
                 pos += bytes.len() as u64;
             }
+
             Self::write_array(writer, &this.string_buf, &mut pos)?;
             Self::write_array(writer, &this.versions, &mut pos)?;
             Self::write_array(writer, &this.external_strings, &mut pos)?;
@@ -1359,32 +1416,63 @@ pub mod package_manifest {
             this: &PackageManifest,
             registry: registry::ManifestCacheKey,
             temp_dir: &'static TemporaryDirectory,
+            changed: Changed,
         ) {
+            use bun_threading::Guarded;
             use bun_threading::thread_pool::{Batch as PoolBatch, Task as PoolTask};
             use bun_threading::wait_group::{Pending, WaitGroup};
             use bun_threading::work_pool::OwnedTask;
+            use std::collections::VecDeque;
 
-            struct SaveTask {
+            struct Save {
                 manifest: PackageManifest,
                 registry: registry::ManifestCacheKey,
                 temp_dir: &'static TemporaryDirectory,
-
-                task: PoolTask,
+                changed: Changed,
                 _pending: Pending<&'static WaitGroup>,
             }
 
-            bun_threading::intrusive_work_task!(SaveTask, task);
+            struct Queue {
+                waiting: VecDeque<Save>,
+                writers: usize,
+            }
+            static QUEUE: Guarded<Queue> = Guarded::new(Queue {
+                waiting: VecDeque::new(),
+                writers: 0,
+            });
+            // Linux lets one thread at a time change a directory, and the others spin.
+            const MAX_WRITERS: usize = if cfg!(target_os = "linux") {
+                3
+            } else {
+                usize::MAX
+            };
 
-            impl OwnedTask for SaveTask {
+            struct Writer {
+                task: PoolTask,
+            }
+            bun_threading::intrusive_work_task!(Writer, task);
+
+            impl OwnedTask for Writer {
                 fn run(self: Box<Self>) {
-                    let _tracer = bun_core::perf::trace("PackageManifest.Serializer.save");
+                    loop {
+                        let mut queue = QUEUE.lock();
+                        let Some(save) = queue.waiting.pop_front() else {
+                            queue.writers -= 1;
+                            return;
+                        };
+                        drop(queue);
+                        let _tracer = bun_core::perf::trace("PackageManifest.Serializer.save");
 
-                    if let Err(err) = Serializer::save(&self.manifest, self.registry, self.temp_dir)
-                    {
-                        if PackageManager::verbose_install() {
+                        if let Err(err) = Serializer::save(
+                            &save.manifest,
+                            save.registry,
+                            save.temp_dir,
+                            save.changed,
+                        ) && PackageManager::verbose_install()
+                        {
                             bun_core::warn!(
                                 "Error caching manifest for {}: {}",
-                                bstr::BStr::new(self.manifest.name()),
+                                bstr::BStr::new(save.manifest.name()),
                                 err.name(),
                             );
                             Output::flush();
@@ -1393,14 +1481,21 @@ pub mod package_manifest {
                 }
             }
 
-            let batch = PoolBatch::from_owned(Box::new(SaveTask {
+            let mut queue = QUEUE.lock();
+            queue.waiting.push_back(Save {
                 manifest: this.clone(),
                 registry,
                 temp_dir,
-                task: PoolTask::default(),
+                changed,
                 _pending: Pending::new(&SAVES),
-            }));
-            THREAD_POOL.schedule(batch);
+            });
+            if queue.writers < MAX_WRITERS {
+                queue.writers += 1;
+                drop(queue);
+                THREAD_POOL.schedule(PoolBatch::from_owned(Box::new(Writer {
+                    task: PoolTask::default(),
+                })));
+            }
         }
 
         fn manifest_file_name(file_id: u64, url_hash: u64) -> Path {
@@ -1413,15 +1508,71 @@ pub mod package_manifest {
             name
         }
 
+        /// Returns false unless that makes the file what `write` would make it.
+        fn write_expiry(
+            this: &PackageManifest,
+            registry: registry::ManifestCacheKey,
+            cache_dir: Fd,
+            path: &bun_core::ZStr,
+        ) -> bool {
+            use bun_sys::{O, S};
+
+            /// Fails at the first write that does not match.
+            struct Expect<'a>(&'a [u8]);
+            impl bun_io::Write for Expect<'_> {
+                fn write_all(&mut self, bytes: &[u8]) -> bun_io::Result<()> {
+                    self.0 = (self.0.strip_prefix(bytes)).ok_or(bun_core::Error::WriteFailed)?;
+                    Ok(())
+                }
+            }
+            const EXPIRY: usize = (Serializer::HEADER_BYTES.len() + 2 * size_of::<u64>())
+                .next_multiple_of(align_of::<NpmPackage>())
+                + core::mem::offset_of!(NpmPackage, public_max_age);
+
+            // NONBLOCK: does not wait for the lease of another process.
+            let flags = O::RDWR | O::NOFOLLOW | O::NONBLOCK;
+            let Ok(file) = File::openat(cache_dir, path, flags, 0) else {
+                return false;
+            };
+            // Another cache can have the file too, and root can write to any.
+            if !file.stat().is_ok_and(|stat| {
+                stat.st_nlink == 1
+                    && stat.st_mode as bun_sys::Mode & S::IWUSR != 0
+                    && stat.st_size as usize == this.byte_length(registry)
+            }) {
+                return false;
+            }
+            let Ok(mut saved) = file.read_to_end() else {
+                return false;
+            };
+            let Some(expiry) = saved.get_mut(EXPIRY..).and_then(<[u8]>::first_chunk_mut) else {
+                return false;
+            };
+            *expiry = this.pkg.public_max_age.to_ne_bytes();
+
+            let mut rest = Expect(&saved);
+            Self::write(this, registry, &mut rest).is_ok()
+                && rest.0.is_empty()
+                && (file.pwrite_all(bun_core::bytes_of(&this.pkg.public_max_age), EXPIRY as i64))
+                    .is_ok()
+        }
+
         pub(crate) fn save(
             this: &PackageManifest,
             registry: registry::ManifestCacheKey,
             temp_dir: &TemporaryDirectory,
+            changed: Changed,
         ) -> Result<(), Error> {
             let file_id = Wyhash11::hash(0, this.name());
+            let out_path = Self::manifest_file_name(file_id, registry.url_hash);
+            if let Changed::Expiry = changed
+                && temp_dir.cache.edits_in_place_are_faster()
+                && Self::write_expiry(this, registry, temp_dir.cache.handle.fd(), &out_path)
+            {
+                return Ok(());
+            }
             let mut tmp_path_buf = [0u8; 64];
             let tmp_path = FileSystem::tmpname(b"npm", &mut tmp_path_buf, bun_core::fast_random())?;
-            let out_path = Self::manifest_file_name(file_id, registry.url_hash);
             Self::write_file(this, registry, tmp_path, temp_dir, &out_path)
         }
 
@@ -1564,13 +1715,15 @@ pub mod package_manifest {
 
             Ok(Some(PackageManifest {
                 pkg,
-                string_buf: string_buf.into(),
-                versions: versions.into(),
-                external_strings: external_strings.into(),
-                external_strings_for_versions: external_strings_for_versions.into(),
-                package_versions: package_versions.into(),
-                extern_strings_bin_entries: extern_strings_bin_entries.into(),
-                bundled_deps_buf: bundled_deps_buf.into(),
+                buffers: Arc::new(ManifestBuffers {
+                    string_buf: string_buf.into(),
+                    versions: versions.into(),
+                    external_strings: external_strings.into(),
+                    external_strings_for_versions: external_strings_for_versions.into(),
+                    package_versions: package_versions.into(),
+                    extern_strings_bin_entries: extern_strings_bin_entries.into(),
+                    bundled_deps_buf: bundled_deps_buf.into(),
+                }),
             }))
         }
     }
@@ -2329,7 +2482,7 @@ impl PackageManifest {
         // For cache determinism the serialized `NpmPackage` has explicit
         // `_padding_*` fields zeroed by `Default`, so plain `default()` is
         // already deterministic here.
-        let mut result: PackageManifest = PackageManifest::default();
+        let mut package = NpmPackage::default();
 
         let mut all_extern_strings_dedupe_map = ExternalStringMapDeduper::default();
         let mut version_extern_strings_dedupe_map = ExternalStringMapDeduper::default();
@@ -2614,7 +2767,7 @@ impl PackageManifest {
 
         // Using `expected_name` instead of the name from the manifest. Custom registries might
         // have a different name than the dependency name in package.json.
-        result.pkg.name = string_builder.append::<ExternalString>(expected_name);
+        package.name = string_builder.append::<ExternalString>(expected_name);
 
         // Cursors into all_extern_strings / version_extern_strings for dependency name/value writes.
         let mut dependency_names_cursor: usize = 0; // into all_extern_strings[0..dependency_sum]
@@ -3192,7 +3345,7 @@ impl PackageManifest {
                     dist_tag_i += 1;
                 }
 
-                result.pkg.dist_tags = DistTagMap {
+                package.dist_tags = DistTagMap {
                     tags: ExternalStringList::init(
                         &all_extern_strings,
                         &all_extern_strings
@@ -3210,32 +3363,32 @@ impl PackageManifest {
         }
 
         if !last_modified.is_empty() {
-            result.pkg.last_modified = string_builder.append::<SemverString>(last_modified);
+            package.last_modified = string_builder.append::<SemverString>(last_modified);
         }
 
         if !etag.is_empty() {
-            result.pkg.etag = string_builder.append::<SemverString>(etag);
+            package.etag = string_builder.append::<SemverString>(etag);
         }
 
         if let Some(name_q) = json.as_property(b"modified") {
             let field = name_q.expr.as_utf8_string_literal()?;
-            result.pkg.modified = string_builder.append::<SemverString>(field);
+            package.modified = string_builder.append::<SemverString>(field);
         }
 
-        result.pkg.releases.keys = VersionSlice::init(
+        package.releases.keys = VersionSlice::init(
             &all_semver_versions,
             &all_semver_versions[all_release_versions_range.clone()],
         );
-        result.pkg.releases.values = PackageVersionList::init(
+        package.releases.values = PackageVersionList::init(
             &versioned_packages,
             &versioned_packages[all_versioned_package_releases_range],
         );
 
-        result.pkg.prereleases.keys = VersionSlice::init(
+        package.prereleases.keys = VersionSlice::init(
             &all_semver_versions,
             &all_semver_versions[all_prerelease_versions_range.clone()],
         );
-        result.pkg.prereleases.values = PackageVersionList::init(
+        package.prereleases.values = PackageVersionList::init(
             &versioned_packages,
             &versioned_packages[all_versioned_package_prereleases_range],
         );
@@ -3258,7 +3411,7 @@ impl PackageManifest {
             let mut all_cloned_packages: Vec<PackageVersion> =
                 vec![PackageVersion::default(); max_versions_count];
 
-            let releases_list = [result.pkg.releases, result.pkg.prereleases];
+            let releases_list = [package.releases, package.prereleases];
 
             for release_i in 0..2usize {
                 let release = releases_list[release_i];
@@ -3337,35 +3490,40 @@ impl PackageManifest {
             all_extern_strings = v.into_boxed_slice();
         }
 
-        result.pkg.string_lists_buf.off = 0;
-        result.pkg.string_lists_buf.len = all_extern_strings.len() as u32;
+        package.string_lists_buf.off = 0;
+        package.string_lists_buf.len = all_extern_strings.len() as u32;
 
-        result.pkg.versions_buf.off = 0;
-        result.pkg.versions_buf.len = all_semver_versions.len() as u32;
+        package.versions_buf.off = 0;
+        package.versions_buf.len = all_semver_versions.len() as u32;
 
-        result.versions = all_semver_versions;
-        result.external_strings = all_extern_strings;
-        result.external_strings_for_versions = {
-            let mut v = version_extern_strings.into_vec();
-            v.truncate(version_extern_strings_len);
-            v.into_boxed_slice()
-        };
-        result.package_versions = versioned_packages;
-        result.extern_strings_bin_entries = {
-            let mut v = all_extern_strings_bin_entries.into_vec();
-            v.truncate(extern_strings_bin_entries_cursor);
-            v.into_boxed_slice()
-        };
-        result.bundled_deps_buf = bundled_deps_buf;
-        result.pkg.public_max_age = public_max_age;
-        result.pkg.has_extended_manifest = u8::from(format == ManifestFormat::Extended);
+        package.public_max_age = public_max_age;
+        package.has_extended_manifest = u8::from(format == ManifestFormat::Extended);
 
-        if let Some(buf) = string_builder.ptr.take() {
-            let mut v = buf.into_vec();
-            v.truncate(string_builder.len);
-            result.string_buf = v.into_boxed_slice();
-        }
+        let buffers = Arc::new(ManifestBuffers {
+            string_buf: string_builder.ptr.take().map_or_else(Box::default, |buf| {
+                let mut v = buf.into_vec();
+                v.truncate(string_builder.len);
+                v.into_boxed_slice()
+            }),
+            versions: all_semver_versions,
+            external_strings: all_extern_strings,
+            external_strings_for_versions: {
+                let mut v = version_extern_strings.into_vec();
+                v.truncate(version_extern_strings_len);
+                v.into_boxed_slice()
+            },
+            package_versions: versioned_packages,
+            extern_strings_bin_entries: {
+                let mut v = all_extern_strings_bin_entries.into_vec();
+                v.truncate(extern_strings_bin_entries_cursor);
+                v.into_boxed_slice()
+            },
+            bundled_deps_buf,
+        });
 
-        Some(result)
+        Some(PackageManifest {
+            pkg: package,
+            buffers,
+        })
     }
 }

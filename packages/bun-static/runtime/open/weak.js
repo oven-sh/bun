@@ -6,15 +6,17 @@ let [watchLimit, watchedPages] = [4096, 256];
 /** Where an object is in those lists, what waits for its end, and what it is the token of. */
 function watchOf(o) {
   "use shared";
-  const watch = isTraced(o) ? $hasOwn(o, "$$watch") && o.$$watch : otherTokens.get(o);
+  const watch = isTraced(o) ? $hasOwn(o, "$$watch") && o.$$watch : tokensLike(o).get(o);
   if (watch) return watch;
   const made = $any({ at: -1, ticket: $any({}), waiting: undefined, registered: undefined });
-  isTraced(o) ? (o.$$watch = made) : otherTokens.set(o, made);
+  isTraced(o) ? (o.$$watch = made) : tokensLike(o).set(o, made);
   return made;
 }
 /** Nothing tells of the end of a symbol or of an object of the engine. */
 const isTraced = o => $is(o, "object") && !$is(o, "host");
-const otherTokens = new Map();
+const hostTokens = new Map();
+let symbolTokens;
+const tokensLike = o => (typeof o === "symbol" ? (symbolTokens ??= new WeakMap()) : hostTokens);
 function watchTarget(target) {
   "use shared";
   if (watches.length > idleLimit) dropIdleWatches();
@@ -69,7 +71,7 @@ const withoutEntry = (group, entry) => (group instanceof Set && (group.delete(en
 function forgetEntry(entry) {
   if (!entry.registry) return false;
   if (entry.token) entry.token.registered = withoutEntry(entry.token.registered, entry);
-  if (entry.other && !entry.token.registered) otherTokens.delete(entry.other);
+  if (entry.other && !entry.token.registered) tokensLike(entry.other).delete(entry.other);
   if (entry.watch) entry.watch.waiting = withoutEntry(entry.watch.waiting, entry);
   return ((entry.registry = undefined), true);
 }
@@ -115,7 +117,7 @@ class FinalizationRegistry {
   }
   unregister(token) {
     if ((this.#cleanup, !canBeWeak(token))) throwTypeError(`unregister requires ${WEAKLY} as the unregistration token`);
-    if (!isTraced(token) && !otherTokens.has($any(token))) return false;
+    if (!isTraced(token) && !tokensLike(token).has($any(token))) return false;
     let isFound = false;
     for (const entry of entriesIn(watchOf($any(token)).registered))
       if (entry.registry === this) isFound = forgetEntry(entry);

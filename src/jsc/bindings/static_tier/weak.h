@@ -96,14 +96,16 @@ RARE void drop_symbol_entries(void) {
     search.entries.shrink(0), collect(AMID_OBJECT | FULLY);
     if (search.entries.isEmpty()) break;
     if (!rounds) search.aside.clear();
-    WTF::Vector<std::pair<P, R>> blanked;
+    WTF::Vector<std::pair<R, R>> blanked;
+    blanked.reserveInitialCapacity(search.entries.size());
     auto blank = [&](R list, u32 at) {
       Elements all(R_P(list));
-      for (P word = all.at(at); word + 4 <= all.at(at + 1); word += 4) if (R was = UNTYPED(R, word); is_new_symbol(was)) blanked.append({ word, was }), UNTYPED(R, word) = 0;
+      for (P word = all.at(at); word + 4 <= all.at(at + 1); word += 4) if (R was = UNTYPED(R, word); is_new_symbol(was)) blanked.append({ P_R(word), was }), UNTYPED(R, word) = 0;
     };
     for (Waiting w : search.entries) if (blank(w.keys, w.at); rounds) blank(w.values ?: w.keys, w.at + !w.values);
     note_used_symbols(search.is_used.mutableSpan(), (P)__builtin_frame_address(0), is_searched);
-    for (auto [word, was] : blanked) UNTYPED(R, word) = was;
+    for (auto [word, was] : blanked) UNTYPED(R, R_P(word)) = was;
+    if (std::ranges::all_of(search.entries, is_used)) break;
     if (rounds && std::ranges::any_of(search.entries, is_used)) continue;
     for (rounds = 0; Waiting w : search.entries) if (!is_used(w)) clear_entry(w);
   }

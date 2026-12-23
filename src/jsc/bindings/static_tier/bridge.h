@@ -95,6 +95,9 @@ struct Bridge {
   HashMap<u32, R> own_symbols;
   HashMap<R, u32> own_symbol_ids;
   u32 last_symbol_id { 0 };
+  // See unpair_lost_symbols.
+  u32 lasting_symbols { 0 };
+  B may_have_lost_symbols { false };
 
   Hosts hosts;
   WTF::Vector<u32> free_ids;
@@ -302,12 +305,12 @@ static void hold_all(void) { for (auto& entry : BRIDGE.wrappers.values()) hold_w
 JSC::JSCell* target_of(JSC::JSWeakObjectRef*);
 template<auto member> struct WeakTarget { friend JSC::JSCell* target_of(JSC::JSWeakObjectRef* ref) { return (ref->*member).get(); } };
 template struct WeakTarget<&JSC::JSWeakObjectRef::m_value>;
-// Visits what the engine's objects hold weakly. Returns about how many there are. If that is over MAX_WEAK_KEYS, it has left some out.
-static i64 each_weak_key(auto visit) {
+// Visits what the engine's objects hold weakly. Returns about how many there are. If that is over "most", it has left some out.
+static i64 each_weak_key(auto visit, i64 most = MAX_WEAK_KEYS) {
   auto& heap = BRIDGE.realm->vm().heap;
   JSC::DeferGCForAWhile deferred(BRIDGE.realm->vm());
   JSC::HeapIterationScope scope(heap);
-  i64 left = MAX_WEAK_KEYS;
+  i64 left = most;
   auto each = [&](JSC::IsoSubspace* space, auto read) {
     if (space) space->forEachLiveCell([&](JSC::HeapCell* cell, JSC::HeapCell::Kind) { if ((left -= 4) >= 0) read(static_cast<JSC::JSCell*>(cell)); });
   };
@@ -329,7 +332,7 @@ static i64 each_weak_key(auto visit) {
     for (auto& entry : registry->deadRegistrations(Locker { cell->cellLock() }))
       if (left--; entry.unregisterToken) visit(entry.unregisterToken);
   });
-  return MAX_WEAK_KEYS - left;
+  return most - left;
 }
 // Code may tie something to a wrapper, as a weak key or as the private field of a subclass. Once there is any but Bun's own, all wrappers are held between the bridge's own collections.
 // This comes before each of those, so that it only takes the others. If they cannot be told apart cheaply, all stay as long as their objects.
@@ -433,6 +436,7 @@ static i32 host_id(JSObject* o) {
   BRIDGE.sent_bytes += size, BRIDGE.held_bytes += size, BRIDGE.weight += host_weight(id);
   return id;
 }
+static void unpair_lost_symbols(void);
 static i32 new_symbol_id(void) {
   u32& id = BRIDGE.last_symbol_id;
   do id = id % INT32_MAX + 1;
@@ -766,6 +770,7 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
   }
   if (UNLIKELY(BRIDGE.addressed.size())) drop_addressed((u64)programStack);
   if (UNLIKELY(BRIDGE.dropped_bytes > 16 << 20) && !(flags & IS_QUESTION) && !BRIDGE.start) free_released();
+  if (UNLIKELY(BRIDGE.may_have_lost_symbols) && !(flags & IS_QUESTION) && !BRIDGE.start) unpair_lost_symbols();
   if (UNLIKELY(!BRIDGE.sentinel)) find_collected();
   if (std::exchange(BRIDGE.has_promises, false)) {
     call_part(PART(Follow), {});

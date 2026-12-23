@@ -199,6 +199,36 @@ pub struct TSConfigJSON {
     pub(crate) has_compiler_options: bool,
 }
 
+/// One file of an "extends" chain. Its "paths" can rely on the "baseUrl" of another.
+pub struct TSConfigFile {
+    pub(crate) config: Box<TSConfigJSON>,
+    /// Also true for an empty "baseUrl", which other files do not inherit.
+    states_base_url: bool,
+    warnings_without_base_url: bun_ast::Log,
+}
+
+impl TSConfigFile {
+    /// For a file that is not merged with any other.
+    pub fn alone(self, log: &bun_ast::Log) -> Box<TSConfigJSON> {
+        self.into_config(log, false)
+    }
+
+    pub(crate) fn into_config(
+        mut self,
+        log: &bun_ast::Log,
+        chain_has_base_url: bool,
+    ) -> Box<TSConfigJSON> {
+        if !chain_has_base_url && !self.states_base_url {
+            self.warnings_without_base_url.append_to(log);
+            self.config.paths.retain(|_, substitutions| {
+                substitutions.retain(|it| TSConfigJSON::is_relative_or_rooted(it));
+                !substitutions.is_empty()
+            });
+        }
+        self.config
+    }
+}
+
 pub(crate) struct PathsWildcardMatch<'a> {
     pub(crate) prefix: &'a [u8],
     pub(crate) suffix: &'a [u8],
@@ -484,7 +514,7 @@ impl TSConfigJSON {
         log: &bun_ast::Log,
         source: &bun_ast::Source,
         json_cache: &mut JsonCache,
-    ) -> Option<Box<TSConfigJSON>> {
+    ) -> Option<TSConfigFile> {
         bun_removable_features::removable_definition!(PackageFiles, Self::parse);
         // Unfortunately "tsconfig.json" isn't actually JSON. It's some other
         // format that appears to be defined by the implementation details of the
@@ -537,6 +567,8 @@ impl TSConfigJSON {
             }
         }
         let mut has_base_url = false;
+        let warnings_without_base_url = bun_ast::Log::init();
+        warnings_without_base_url.level.set(log.level.get());
 
         // Parse "compilerOptions"
         if let Some(compiler_opts) = compiler_opts {
@@ -793,11 +825,15 @@ impl TSConfigJSON {
                                             // errdefer allocator.free(str) — handled by Drop.
                                             if Self::is_valid_tsconfig_path_pattern(
                                                 &str, log, source, item_loc,
-                                            ) && (has_base_url
-                                                || Self::is_valid_tsconfig_path_no_base_url_pattern(
-                                                    &str, log, source, item_loc,
-                                                ))
-                                            {
+                                            ) {
+                                                if !has_base_url {
+                                                    Self::warn_if_path_needs_base_url(
+                                                        &str,
+                                                        &warnings_without_base_url,
+                                                        source,
+                                                        item_loc,
+                                                    );
+                                                }
                                                 values.push(str);
                                             }
                                         }
@@ -830,11 +866,11 @@ impl TSConfigJSON {
             }
         }
 
-        if cfg!(debug_assertions) && has_base_url {
-            debug_assert!(!result.base_url.is_empty());
-        }
-
-        Some(TSConfigJSON::new(result))
+        Some(TSConfigFile {
+            config: TSConfigJSON::new(result),
+            states_base_url: has_base_url,
+            warnings_without_base_url,
+        })
     }
 
     pub(crate) fn is_valid_tsconfig_path_pattern(
@@ -902,12 +938,7 @@ impl TSConfigJSON {
         Some(strings::tokenize(text, b".").map(Box::from).collect())
     }
 
-    pub(crate) fn is_valid_tsconfig_path_no_base_url_pattern(
-        text: &[u8],
-        log: &bun_ast::Log,
-        source: &bun_ast::Source,
-        loc: bun_ast::Loc,
-    ) -> bool {
+    fn is_relative_or_rooted(text: &[u8]) -> bool {
         let (c0, c1, c2) = match *text {
             [] => {
                 return false;
@@ -939,8 +970,18 @@ impl TSConfigJSON {
         }
 
         // Absolute unix "/"
-        if portable::is_sep(c0) {
-            return true;
+        portable::is_sep(c0)
+    }
+
+    fn warn_if_path_needs_base_url(
+        text: &[u8],
+        log: &bun_ast::Log,
+        source: &bun_ast::Source,
+        loc: bun_ast::Loc,
+    ) {
+        // Substitutions of up to two bytes, like "*", get no warning.
+        if text.len() <= 2 || Self::is_relative_or_rooted(text) {
+            return;
         }
 
         let r = source.range_of_string(loc);
@@ -952,7 +993,6 @@ impl TSConfigJSON {
                 bstr::BStr::new(text)
             ),
         );
-        false
     }
 
     // `Box<TSConfigJSON>` drop handles cleanup: PathsMap has Drop, and Box

@@ -136,7 +136,7 @@ use crate::esm_failure::EsmFailure;
 use crate::fs as Fs;
 use crate::node_fallbacks as NodeFallbackModules;
 use crate::package_json::{ESModule, Package, PackageJSON};
-use crate::tsconfig_json::{StatedJsx, TSConfigJSON};
+use crate::tsconfig_json::{StatedJsx, TSConfigFile, TSConfigJSON};
 
 pub use crate::data_url::DataURL;
 pub use crate::dir_info as DirInfo;
@@ -3933,18 +3933,14 @@ impl<'a> Resolver<'a> {
         &mut self,
         file: &[u8],
         dirname_fd: FD,
-    ) -> crate::CrateResult<Option<Box<TSConfigJSON>>> {
+    ) -> crate::CrateResult<Option<TSConfigFile>> {
         // Since tsconfig.json is cached permanently, in our DirEntries cache
         // we must use the global allocator
         let contents = crate::cache::Fs::read_file_and_close(file, dirname_fd)?;
         Ok(self.parse_tsconfig_contents(file, contents))
     }
 
-    fn parse_tsconfig_contents(
-        &mut self,
-        file: &[u8],
-        contents: Vec<u8>,
-    ) -> Option<Box<TSConfigJSON>> {
+    fn parse_tsconfig_contents(&mut self, file: &[u8], contents: Vec<u8>) -> Option<TSConfigFile> {
         // `TSConfigJSON` owns copies of every field, so the bytes drop with `source`.
         let source = bun_ast::Source::init_path_string_owned(file, contents);
         let file_dir = source.path.source_dir();
@@ -3952,7 +3948,8 @@ impl<'a> Resolver<'a> {
         let result = TSConfigJSON::parse(self.log, &source, &mut self.caches.json);
         // It tells sources apart by their addresses, which the next one can have.
         self.log.line_column_tracker.set(None);
-        let mut result = result?;
+        let mut parsed = result?;
+        let result = &mut *parsed.config;
 
         // `baseUrl` can be longer than a path buffer. Joins against it are checked, so a long one never matches.
         let in_file_dir = |path: &[u8]| -> Box<[u8]> {
@@ -3974,10 +3971,7 @@ impl<'a> Resolver<'a> {
             result.base_url_for_paths = in_file_dir(&result.base_url);
         }
 
-        // NOTE: return the `Box` so the caller (`dir_info_uncached`) takes
-        // ownership — intermediate configs in an extends-chain are dropped,
-        // the final one is interned into the DirInfo cache.
-        Some(result)
+        Some(parsed)
     }
 
     /// One of them may not exist.
@@ -5715,8 +5709,7 @@ impl<'a> Resolver<'a> {
         tsconfigpath: &[u8],
         fd: FD,
     ) -> crate::CrateResult<Option<Box<TSConfigJSON>>> {
-        let parsed_tsconfig: Option<Box<TSConfigJSON>> = match self.parse_tsconfig(tsconfigpath, fd)
-        {
+        let parsed_tsconfig = match self.parse_tsconfig(tsconfigpath, fd) {
             Ok(v) => v,
             Err(err) => {
                 let pretty = tsconfigpath;
@@ -5747,13 +5740,15 @@ impl<'a> Resolver<'a> {
 
     fn follow_tsconfig_extends(
         &mut self,
-        parsed_tsconfig: Option<Box<TSConfigJSON>>,
+        parsed_tsconfig: Option<TSConfigFile>,
     ) -> crate::CrateResult<Option<Box<TSConfigJSON>>> {
         if let Some(mut current) = parsed_tsconfig {
             // With `current`, a chain of up to 64 configs.
-            let mut parent_configs: BoundedArray<Box<TSConfigJSON>, 63> = BoundedArray::default();
-            while !current.extends.is_empty() {
-                let extended = resolve_keeping_sep(&[&current.abs_path, b"..", &current.extends]);
+            let mut parent_configs: BoundedArray<TSConfigFile, 63> = BoundedArray::default();
+            let mut has_base_url = current.config.has_base_url();
+            while !current.config.extends.is_empty() {
+                let config = &current.config;
+                let extended = resolve_keeping_sep(&[&config.abs_path, b"..", &config.extends]);
                 let parent_config_maybe = match self.parse_tsconfig(&extended, FD::INVALID) {
                     Ok(v) => v,
                     Err(err) => {
@@ -5770,18 +5765,20 @@ impl<'a> Resolver<'a> {
                     }
                 };
                 if let Some(parent_config) = parent_config_maybe {
+                    has_base_url |= parent_config.config.has_base_url();
                     parent_configs.append(core::mem::replace(&mut current, parent_config))?;
                 } else {
                     break;
                 }
             }
 
-            let mut merged_config = current;
+            let mut merged_config = current.into_config(self.log, has_base_url);
             merged_config.jsx_files =
                 vec![(merged_config.abs_path.clone(), merged_config.jsx_flags)];
             // starting from the base config (end of the list)
             // successively apply the inheritable attributes to the next config
-            while let Some(mut parent_config) = parent_configs.pop() {
+            while let Some(file) = parent_configs.pop() {
+                let mut parent_config = file.into_config(self.log, has_base_url);
                 let mc = &mut *merged_config;
                 if let Some(v) = parent_config.emit_decorator_metadata {
                     mc.emit_decorator_metadata = Some(v);
@@ -5915,7 +5912,8 @@ impl<'a> Resolver<'a> {
         }
         let stated = manifests.into_iter().find_map(|manifest| {
             let parsed = self.parse_tsconfig(manifest.source.path.text, FD::INVALID);
-            parsed.ok().flatten().filter(|it| it.has_compiler_options)
+            let config = parsed.ok().flatten()?.alone(self.log);
+            config.has_compiler_options.then_some(config)
         });
         Some(Arc::from(stated.unwrap_or_default()))
     }

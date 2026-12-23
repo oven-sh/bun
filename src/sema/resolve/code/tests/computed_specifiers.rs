@@ -466,6 +466,58 @@ fn inherited_paths_start_from_the_config_that_writes_them() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
+fn paths_start_from_the_base_url_of_another_config() {
+    let import = |base: &str, derived: &str| {
+        let base = format!(r#"{{"compilerOptions": {base}}}"#);
+        let derived =
+            format!(r#"{{"extends": "../shared/base.json", "compilerOptions": {derived}}}"#);
+        let host = MemoryHost::new(&[
+            ("/shared/base.json", base.as_str()),
+            ("/p/tsconfig.json", derived.as_str()),
+            ("/p/src/a.ts", ""),
+        ])
+        .claim("@/a", HostResolution::Path(b"/p/src/a.ts".to_vec()));
+        import_pattern(&host, "@/", "")
+    };
+    let project = r#"{"baseUrl": "../p"}"#;
+    let src = r#"{"baseUrl": "../p/src"}"#;
+    let everything = r#"{"paths": {"@/*": ["*"]}}"#;
+    let cases = [
+        [project, r#"{"paths": {"@/*": ["src/*"]}}"#],
+        [
+            project,
+            r#"{"paths": {"@/*": ["./src/*"], "*": ["types/*.d.ts"], "*.css": ["stub.ts"]}}"#,
+        ],
+        [src, r#"{"paths": {"@/*": ["./*"]}}"#],
+        [src, r#"{"paths": {"@/*": ["${configDir}/src/*"]}}"#],
+        [
+            project,
+            r#"{"paths": {"@/*": ["*.d.ts", "*.d.mts", "*.D.CTS", "./src/*"]}}"#,
+        ],
+        [src, everything],
+        [everything, src],
+    ];
+    for [base, derived] in cases {
+        assert_eq!(import(base, derived), "/p/src/a.ts", "{base} {derived}");
+    }
+    assert_eq!(import(project, everything), "All(ConfigPaths)");
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn paths_can_name_the_folder_of_a_config_below_the_base_url() {
+    let derived = r#"{"extends": "../base.json", "compilerOptions": {"paths": {"@/*": ["p/*"]}}}"#;
+    let host = MemoryHost::new(&[
+        ("/base.json", r#"{"compilerOptions": {"baseUrl": "."}}"#),
+        ("/p/tsconfig.json", derived),
+        ("/p/a.ts", ""),
+    ])
+    .claim("@/a", HostResolution::Path(b"/p/a.ts".to_vec()));
+    assert_eq!(import_pattern(&host, "@/", ""), "/p/a.ts");
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
 fn paths_that_name_no_folder_or_have_another_form_make_the_prefix_unknown() {
     let cases = [
         (r#"{"paths": {"@/*": ["./*"]}}"#, "@/"),

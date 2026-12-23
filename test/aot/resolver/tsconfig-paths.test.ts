@@ -84,6 +84,11 @@ const extendsFixtures: ExtendsFixture[] = [
     { extends: "../config/base.json", compilerOptions: { baseUrl: "./root" } },
     { "@base/a": "rebases/root/from-base/a.ts" },
   ],
+  [
+    "inherits-base-url",
+    { extends: "../rebases/tsconfig.json", compilerOptions: { paths: { "@own/*": ["own/*"] } } },
+    { "@own/a": "rebases/root/own/a.ts" },
+  ],
   ["chain", { extends: "../inherits/tsconfig.json" }, { "@base/a": "config/from-base/a.ts" }],
   // Unlike tsc: ".json" is not appended, a list is ignored, node_modules is not searched.
   ["no-extension", { extends: "../config/base" }, { "@base/a": null }],

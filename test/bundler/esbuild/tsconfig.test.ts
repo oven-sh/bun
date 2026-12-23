@@ -1180,6 +1180,62 @@ describe("bundler", () => {
     run: { stdout: "123" },
   });
 
+  describe.concurrent("tsconfig/NonRelativePaths", () => {
+    const paths = { "@/*": ["lib/*", "./fallback/*"], "~/*": ["*"] };
+    const chain = (base: object, middle: object, derived: object) => ({
+      "tsconfig.json": { extends: "./config/middle.json", ...options(derived) },
+      "config/middle.json": { extends: "./base.json", ...options(middle) },
+      "config/base.json": options(base),
+    });
+
+    test.each([
+      ["a base", { baseUrl: "../src" }, {}, { paths }],
+      ["a file that extends them", { paths }, {}, { baseUrl: "src" }],
+      ["the nearest of two bases", { baseUrl: "." }, { baseUrl: "../src" }, { paths }],
+    ])("start at the baseUrl of %s", async (_, base, middle, derived) => {
+      const files = {
+        "entry.ts": `import "@/a"; import "~/b"; import "@/c";`,
+        "src/fallback/c.ts": `console.log("c");`,
+        "src/lib/a.ts": `console.log("a");`,
+        "src/b.ts": `console.log("b");`,
+        ...chain(base, middle, derived),
+      };
+      expect(await expectOutput(files, ["a", "b", "c"])).toEqual([]);
+    });
+
+    test("are kept beside an empty baseUrl", async () => {
+      const files = {
+        "entry.ts": `import "@/a";`,
+        "lib/a.ts": `console.log("a");`,
+        ...chain({}, {}, { baseUrl: "", paths }),
+      };
+      expect(await expectOutput(files, ["a"])).toEqual([]);
+    });
+
+    // A pattern that loses all of its substitutions does not hide a shorter one.
+    const skipped = { paths: { ...paths, "@/a*": ["*"] } };
+    test.each([
+      ["in a base without any baseUrl", "base.json", skipped, {}, {}],
+      ["in the middle without any baseUrl", "middle.json", {}, skipped, {}],
+      ["if only another file has an empty baseUrl", "base.json", skipped, {}, { baseUrl: "" }],
+    ])("are skipped %s", async (_, file, base, middle, derived) => {
+      using dir = createProject({
+        "entry.ts": `import "@/a";`,
+        "config/lib/a.ts": `console.log("lib");`,
+        "config/fallback/a.ts": `console.log("fallback");`,
+        ...chain(base, middle, derived),
+      });
+      expect(await bun(dir, "--no-install", "./entry.ts")).toMatchObject({ stdout: "fallback\n", exitCode: 0 });
+      const { stdout, stderr, exitCode } = await bun(dir, "build", "./entry.ts", "--minify");
+      expect(stdout).toBe(`console.log("fallback");\n`);
+      expect(stderr.match(/^warn: .*/gm)).toEqual([
+        `warn: Non-relative path "lib/*" is not allowed when "baseUrl" is not set (did you forget a leading "./"?)`,
+      ]);
+      expect(stderr).toContain(`${file}:1:`);
+      expect(exitCode).toBe(0);
+    });
+  });
+
   describe.concurrent("tsconfig/Extends", () => {
     test.each([
       [["./base.json"], { baseUrl: "." }],

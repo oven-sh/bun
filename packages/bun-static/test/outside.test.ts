@@ -60,6 +60,11 @@ describe.skipIf(!hasTier || isASAN || isDebug)("outside", () => {
     300_000,
   );
 
+  test("a set that cannot grow throws", async () => {
+    using cwd = await build("entries", MODES.parts);
+    expect(await run(cwd, "./main", 1e8)).toBe("RangeError true 1");
+  }, 300_000);
+
   test.each(["net", "http", "child", "numbers"])(
     "the system library takes more than 512 MB at once: %s",
     async how => {

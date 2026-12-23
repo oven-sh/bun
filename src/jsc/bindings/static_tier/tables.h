@@ -146,11 +146,13 @@ template<Home home = IN_HEAP> INLINE V empty_table(u32 kind, u64 values) {
   if (kind >= WEAK_MAP_TABLE && home == IN_HEAP) vector_push(weak_tables_made, t);
   return LAYOUT(t + 16) = kind >= WEAK_MAP_TABLE ? parts.weak_table_shape : REALM->empty_shape, t;
 }
-// Stray words often hit the storage of a long table, and the gaps that it leaves are too short for the next. So it grows in place or is freed at once.
-template<B is_long> INLINE V replace_table(V o, u32 kind, u64 wanted) {
-  u64 width = width_of(kind), room = std::bit_ceil(std::max(wanted, 4ul));
-  if (room > MAX_LENGTH / 8) die("out of memory: too many entries");
+constexpr u64 MAX_TABLE_ROOM = MAX_LENGTH / 8;
+// With fewer holes, it would be rebuilt over and over. Bun's tables end earlier.
+INLINE B is_at_its_end(V t) { return UNLIKELY(TABLE_SIZE(t) > MAX_TABLE_ROOM / 8 * 7); }
+OUTLINE V rebuild_table(V o, u32 kind, u64 wanted) {
+  u64 width = width_of(kind), room = std::bit_ceil(std::clamp(wanted, 4ul, MAX_TABLE_ROOM));
   V old = FIELD(o, 0);
+  if (old && is_at_its_end(old)) die("out of memory: too many entries");
   // A cache gets here over and over. An iterator only needs the serial numbers of the old table, so that may hand over its storage.
   B reuses = old >= HEAP + program.heap_size && room == room_in(old, width) && 16 * room > MAX_SMALL && kind < WEAK_MAP_TABLE && !is_prebuilding;
   if (!reuses) collect_before((8 * room << width) + 8 * room);
@@ -190,7 +192,7 @@ INLINE V put_entry_of(V o, u32 kind, V key, V value, B refuses = false) {
   if (!t) set_field(o, 0, t = width_of(kind) ? empty_table(kind, 8) : empty_table(kind, 4));
   else if (P at = search_table(t, key, width_of(kind))) return width_of(kind) && part_store(P_V(at) + 8, value), o;
   if (UNLIKELY(LEN(t) == EXTRA(t) >> 2)) {
-    if (refuses && TABLE_SIZE(t) + TABLE_SIZE(t) / 2 >= MAX_LENGTH / 8) return 0;
+    if (refuses && is_at_its_end(t)) return 0;
     t = rebuild_table(o, kind, TABLE_SIZE(t) == MAX_UNINDEXED ? 4 * MAX_UNINDEXED : TABLE_SIZE(t) + TABLE_SIZE(t) / 2 + 1);
   }
   return append_entry(t, key, width_of(kind) ? value : 0, width_of(kind)), o;

@@ -56,16 +56,35 @@ describe.concurrent("the options of Bun.serve", () => {
       [],
     );
   });
-  // Nothing reads the operands of a call that is found through require().
+  // The link leaves a call that require() finds to code it does not see, and reads no option of it.
   test.each([
     ["require()", `require("bun").serve`],
     ["module.require()", `module.require("bun").serve`],
     ["import.meta.require()", `import.meta.require("bun").serve`],
     ["createRequire()", `import { createRequire } from "node:module"; createRequire(import.meta.url)("bun").serve`],
-  ])("a server that %s finds: every feature stays", async (_, serve) => {
-    expect(await kept(`${serve}({ port: 3000, ${handler} });`)).toEqual(
+    ["a pattern takes off what require() answers", `const { serve } = require("bun"); serve`],
+    ["require() finds, called through call()", `require("bun").serve.call`, "null, "],
+  ])("a server that %s: every feature stays", async (_, serve, receiver = "") => {
+    expect(await kept(`${serve}(${receiver}{ port: 3000, ${handler} });`)).toEqual(
       expect.arrayContaining([bundler, nodeServers, laterProtocols, "TLS", information]),
     );
+  });
+  // The link follows these to Bun.serve and reads the options.
+  test.each([
+    ["a pattern takes off Bun", `const { serve } = Bun; serve`],
+    [
+      "a pattern takes off globalThis.Bun, as a bundle of Bun spells an import",
+      `var { serve } = globalThis.Bun; serve`,
+    ],
+    ["an optional call finds", `Bun.serve?.`],
+    ["a pattern takes off import()", `const { serve } = await import("bun"); serve`],
+  ])("a server that %s keeps what its options name", async (_, serve) => {
+    const plain = await kept(`${serve}({ port: 3000, ${handler} });`);
+    expect(plain).toContain("Bun.serve");
+    expect(plain.filter(feature => byOptionsOfServer.includes(feature))).toEqual([]);
+    const secure = await kept(`${serve}({ port: 3000, tls: { key: "a", cert: "b" }, development: true, ${handler} });`);
+    expect(secure).toEqual(expect.arrayContaining(["TLS", information]));
+    expect(secure.filter(feature => [bundler, nodeServers, laterProtocols].includes(feature))).toEqual([]);
   });
 });
 
@@ -134,6 +153,16 @@ describe.concurrent("the scheme of an address", () => {
   });
   test("Bun.file of a written path keeps neither S3 nor the HTTP client", async () => {
     const features = await kept(`console.log(await Bun.file("a.txt").text());`);
+    expect(features).toContain("Bun.file and Bun.write");
+    expect(features.filter(feature => feature === client || s3.includes(feature))).toEqual([]);
+  });
+  test("Bun.file that require() finds keeps both, whatever the path", async () => {
+    expect(await kept(`console.log(await require("bun").file("a.txt").text());`)).toEqual(
+      expect.arrayContaining([client, ...s3]),
+    );
+  });
+  test("Bun.file that a pattern takes off Bun keeps neither for a written path", async () => {
+    const features = await kept(`const { file } = Bun; console.log(await file("a.txt").text());`);
     expect(features).toContain("Bun.file and Bun.write");
     expect(features.filter(feature => feature === client || s3.includes(feature))).toEqual([]);
   });

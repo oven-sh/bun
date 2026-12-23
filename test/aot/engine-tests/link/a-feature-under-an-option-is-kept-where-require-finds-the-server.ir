@@ -1,0 +1,22 @@
+# require("bun").serve({ port: 0, http2: true })
+# The link leaves the call to unseen code and reads no operand: the call may meet every condition on its options, the one on `app` too.
+# RUN: features
+# CHECK: feature Interpreter by BunServe
+# CHECK: feature Temporal by BunServe
+
+layout L0 module=m0 fields=[{key="port" declared={type=anything} flags=[IsRequired]}, {key="http2" declared={type=anything} flags=[IsRequired]}]
+module m0 path="/app/main.cjs" displayPath="main.cjs" kind=CommonJs body=f0
+module m1 path="bun" displayPath="bun" kind=Runtime exportRule=RuntimeModule requireResult=DefaultExport runtimeModule=Bun
+entry module=m0
+function f0 module=m0 kind=CommonJsModule flags=[IsSloppy] thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = RequireModule module=m1 referrer=m0 specifier="bun"
+    v1 = PropGet v0 key="serve"
+    v2 = Convert v1 declared={type=builtin(BunServe) flags=[IsExpected]}
+    v3 = Integer
+    v4 = Boolean boolean=true
+    v5 = NewObject -, v3, v4 layout=L0 fields=[0, 1]
+    v6 = FinishObject v5
+    v7 = Call v2, v0, v6 calleeKey="serve" calleeName="Bun.serve"
+    Return v7
+}

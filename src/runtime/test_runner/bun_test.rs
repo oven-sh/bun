@@ -1637,7 +1637,7 @@ pub(crate) struct RefData {
     pub(crate) phase: RefDataValue,
     /// The callback ran into its time limit. As in Vitest and Jest, a later rejection of its promise isn't an error.
     pub(crate) timed_out: Cell<bool>,
-    pub(crate) ref_count: bun_ptr::RefCount<RefData>,
+    ref_count: bun_ptr::RefCount<RefData>,
 }
 impl Drop for RefData {
     fn drop(&mut self) {
@@ -1646,9 +1646,6 @@ impl Drop for RefData {
     }
 }
 impl RefData {
-    pub(crate) fn has_one_ref(&self) -> bool {
-        self.ref_count.has_one_ref()
-    }
     pub(crate) fn bun_test(&self) -> Option<BunTestPtr> {
         self.buntest_weak.upgrade()
     }

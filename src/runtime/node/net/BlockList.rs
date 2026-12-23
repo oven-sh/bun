@@ -30,8 +30,6 @@ fn sockaddr_from_js(
 #[derive(bun_ptr::ThreadSafeRefCounted)]
 pub(crate) struct BlockList {
     // Intrusive thread-safe refcount.
-    // `ref()`/`deref()` (provided by the derive) bump it; hitting zero drops
-    // the `Box` via the trait's default destructor.
     ref_count: bun_ptr::ThreadSafeRefCount<BlockList>,
     /// Structured clone shares a `BlockList` between threads.
     da_rules: Guarded<Vec<Rule>>,

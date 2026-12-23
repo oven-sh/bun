@@ -14,7 +14,9 @@ use bun_io::ReaderFlags;
 use bun_io::max_buf::Kind;
 use bun_io::{BufferedReader, IoEvent, Owner, PollTag, ReadResult};
 use bun_paths as Path;
-use bun_ptr::{BackRef, CellExt as _, OptionCellExt as _, RefPtr, Unique, VecCellExt as _};
+use bun_ptr::{
+    BackRef, CellExt as _, OptionCellExt as _, RefCount, RefPtr, Unique, VecCellExt as _,
+};
 use bun_spawn::SpawnResultExt as _;
 use bun_spawn::{ProcessHandle, Rusage, SpawnOptions, Status};
 use bun_sys::Fd;
@@ -724,9 +726,9 @@ pub(crate) fn bare_repo_folder_name(clone_id: Task::Id) -> Vec<u8> {
     format!("{}.git", bun_core::fmt::hex_int_lower::<16>(clone_id.get())).into_bytes()
 }
 
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub struct GitSubprocess {
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     /// Held until `release`.
     owner: Cell<Option<RefPtr<GitSubprocess>>>,
     manager: BackRef<PackageManager, bun_ptr::Mut>,
@@ -764,7 +766,7 @@ impl GitSubprocess {
         let event_loop = manager.event_loop;
         manager.running_git_tasks.fetch_add(1, Ordering::Relaxed);
         let this = RefPtr::new(GitSubprocess {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             owner: Cell::new(None),
             manager: BackRef::new_mut(manager),
             running: Cell::new(None),

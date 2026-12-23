@@ -359,6 +359,17 @@ const MAX_BUFFER_SIZE: u32 = 32768;
 /// array is ~tens of KB and would otherwise sit in every thread's TLS).
 type H2FrameParserHiveAllocator = HiveArrayFallback<H2FrameParser, 256>;
 
+struct H2FrameParserPool(Option<Box<H2FrameParserHiveAllocator>>);
+
+impl Drop for H2FrameParserPool {
+    fn drop(&mut self) {
+        // A parser that still has a ref (`process.exit()` in a handler) can't be dropped after its VM.
+        if let Some(pool) = self.0.take_if(|pool| pool.is_in_use()) {
+            Box::leak(pool);
+        }
+    }
+}
+
 // Exactly one max-size TLS record of plaintext: every full-buffer flush is one SSL_write
 // producing one full 16 KB record (uSockets' BIO sends per record, so corking beyond a
 // record adds memcpy without saving syscalls). write() fills to this boundary and keeps
@@ -385,13 +396,7 @@ thread_local! {
     /// `#[thread_local]`, and nothing derefs a parser at thread exit).
     static CORKED_H2: Cell<ManuallyDrop<Option<RefPtr<H2FrameParser>>>> =
         const { Cell::new(ManuallyDrop::new(None)) };
-    // `ManuallyDrop` inside the `Box`: the TLS destructor runs after
-    // `WebWorker::destroy` has raw-deallocated the VM, so `HiveArray::Drop`
-    // on any leaked parser would touch freed JSC/uws state. Skip slot
-    // teardown (a leaked parser is a bug anyway) while still freeing the
-    // pool allocation itself.
-    static POOL: RefCell<Option<Box<ManuallyDrop<H2FrameParserHiveAllocator>>>> =
-        const { RefCell::new(None) };
+    static POOL: RefCell<H2FrameParserPool> = const { RefCell::new(H2FrameParserPool(None)) };
 }
 
 /// One wire-order piece of a multi-frame send_data batch.
@@ -534,24 +539,8 @@ impl TxFrameTracker {
     }
 }
 
-/// The `+1` a native frame holds on the parser while it runs code that can free it (an inbound
-/// dispatch, a write that re-enters JS). Live guards are counted in
-/// `H2FrameParser::native_keepalives` so `finalize` can release the ones whose frame will never
-/// return — see `release_refs_stranded_by_exit`.
-struct Keepalive(RefPtr<H2FrameParser>);
-
-impl Drop for Keepalive {
-    fn drop(&mut self) {
-        let live = &self.0.native_keepalives;
-        debug_assert!(live.get() > 0);
-        live.set(live.get() - 1);
-    }
-}
-
 // R-2 (host-fn re-entrancy): every JS-exposed method takes `&self`; per-field
 // interior mutability via `Cell` / `JsCell`.
-#[derive(bun_ptr::RefCounted)]
-#[ref_count(destroy = Self::release)]
 pub(crate) struct H2FrameParser {
     /// A session is closed from script (`detach_from_js`, when its socket closes). The script of a
     /// `Bun.ModuleGraph` that was disposed is told nothing, so the graph's context closes it.
@@ -618,9 +607,6 @@ pub(crate) struct H2FrameParser {
     /// frame and header-block boundaries.
     tx_tracker: Cell<TxFrameTracker>,
     ref_count: bun_ptr::RefCount<Self>, // intrusive — bun.ptr.RefCount(@This(), "ref_count", deinit, .{})
-    /// Number of live `Keepalive` guards: the `+1`s held by native frames currently on the stack.
-    /// Read only by `release_refs_stranded_by_exit()`.
-    native_keepalives: Cell<u32>,
 
     /// Held while the deferred flush is registered.
     auto_flush_ref: Cell<Option<RefPtr<Self>>>,
@@ -648,16 +634,23 @@ pub(crate) struct H2FrameParser {
     inbound_fields: JsCell<InboundFields>,
 }
 
-impl H2FrameParser {
-    /// `RefCounted` destructor (and the constructor's error path): drop in
-    /// place, then return the slot to the pool (or free the Box).
-    fn release(this: *mut Self) {
+// SAFETY: `get_ref_count` projects to one field. `put` frees what is not a slot of the pool.
+unsafe impl bun_ptr::RefCounted for H2FrameParser {
+    #[inline]
+    unsafe fn get_ref_count(this: *mut Self) -> *mut bun_ptr::RefCount<Self> {
+        // SAFETY: caller contract.
+        unsafe { &raw mut (*this).ref_count }
+    }
+
+    /// Drop in place, then return the slot to the pool (or free the Box).
+    unsafe fn destroy(this: *mut Self) {
         if ENABLE_ALLOCATOR_POOL {
             POOL.with_borrow_mut(|pool| {
                 // SAFETY: `this` is a live, fully-initialised allocation we exclusively
                 // own; `put` drops it in place and recycles the storage.
                 unsafe {
-                    pool.as_mut()
+                    pool.0
+                        .as_mut()
                         .expect("H2FrameParser released before constructor initialised pool")
                         .put(this)
                 }
@@ -667,7 +660,9 @@ impl H2FrameParser {
             unsafe { bun_core::heap::destroy(this) };
         }
     }
+}
 
+impl H2FrameParser {
     /// Safe accessor for the JSC_BORROW global.
     #[inline]
     fn global(&self) -> GlobalRef {
@@ -683,17 +678,11 @@ impl H2FrameParser {
         std::ptr::from_ref::<Self>(self).cast_mut()
     }
 
-    /// Hold a `+1` for the extent of a native frame that can re-enter JS (and therefore free the
-    /// parser). Counted, so `finalize` can release it if `process.exit()` strands the frame.
-    fn keepalive(&self) -> Keepalive {
-        self.native_keepalives.set(self.native_keepalives.get() + 1);
-        Keepalive(self.ref_guard())
-    }
-
     /// Hold a ref on `self` for the guard's lifetime (across re-entrant calls).
     #[inline]
-    pub(crate) fn ref_guard(&self) -> RefPtr<Self> {
-        // SAFETY: `self` is the live heap allocation.
+    fn ref_guard(&self) -> RefPtr<Self> {
+        // SAFETY: only `constructor` makes a value, and the wrapper adopts its first ref. `Drop` calls this only
+        // through the cork slot or the `h2` field of the socket, and each owns a ref.
         unsafe { RefPtr::init_ref(self.as_ctx_ptr()) }
     }
 }
@@ -857,7 +846,7 @@ impl H2FrameParser {
     /// Drops the DATA a closed stream still had queued and calls the write callbacks.
     fn drop_queued_data(&self, stream: &Stream) {
         // A write callback can destroy the session and drop the socket's ref on this parser.
-        let _keepalive = self.keepalive();
+        let _guard = self.ref_guard();
         for frame in stream.queue.take() {
             self.queued_data_size
                 .set(self.queued_data_size.get() - frame.unsent().len() as u64);
@@ -1516,7 +1505,7 @@ impl H2FrameParser {
             return 0;
         }
         // Keep `self` alive across the re-entrant JS calls below.
-        let _keepalive = self.keepalive();
+        let _guard = self.ref_guard();
 
         let mut written = self.uncork();
         written += match self.native_socket.get() {
@@ -1591,7 +1580,7 @@ impl H2FrameParser {
     }
 
     pub(crate) fn _write(&self, bytes: &[u8]) -> bool {
-        let _keepalive = self.keepalive();
+        let _guard = self.ref_guard();
         // JS under the write can close the socket.
         match self.native_socket.get() {
             BunSocket::Tls(socket) => self.generic_write(&*socket.ref_guard(), bytes),
@@ -1697,7 +1686,7 @@ impl H2FrameParser {
         }
         self.unregister_auto_flush();
         bun_output::scoped_log!(H2FrameParser, "uncork {:p}", corked_ptr);
-        let _keepalive = self.keepalive();
+        let _guard = self.ref_guard();
         Self::set_corked(None);
 
         // _write can re-enter JS (JS-stream-backed sockets, h2-over-h2 tunnels),
@@ -1828,7 +1817,7 @@ impl H2FrameParser {
     }
 
     pub(crate) fn on_auto_flush(&self) -> bool {
-        let _keepalive = self.keepalive();
+        let _guard = self.ref_guard();
         // Flushing can call JS (a JS transport's write, write callbacks, the socket's 'close').
         self.global_this.bun_vm().deferred_task_called_js.set(true);
         // An empty write buffer here means a later write in the same flush()
@@ -3191,7 +3180,7 @@ impl H2FrameParser {
 
         let stream_id = stream.id;
         let mut enqueued = false;
-        let _keepalive = self.keepalive();
+        let _guard = self.ref_guard();
 
         let can_close = close && !stream.wait_for_trailers.get();
         if payload.is_empty() {
@@ -3972,7 +3961,7 @@ impl H2FrameParser {
     }
 
     fn receive_and_throw(&self, data: &[u8]) -> JsResult<()> {
-        let _keepalive = self.keepalive();
+        let _guard = self.ref_guard();
         self.receive(data);
         // What a frame callback left pending stopped the engine (`should_stop`);
         // it belongs to the dispatch that delivered these bytes.
@@ -4006,14 +3995,7 @@ impl H2FrameParser {
         }
     }
 
-    pub(crate) fn run_held_input_task(this: RefPtr<Self>) -> JsResult<()> {
-        // Unlike the task's ref, this one is released if a handler calls `process.exit()`.
-        let keepalive = this.keepalive();
-        drop(this);
-        keepalive.0.read_held_input()
-    }
-
-    fn read_held_input(&self) -> JsResult<()> {
+    pub(crate) fn read_held_input(&self) -> JsResult<()> {
         if !self.holds_input.replace(false) {
             return Ok(());
         }
@@ -4029,8 +4011,8 @@ impl H2FrameParser {
     pub(crate) fn on_native_writable(&self) {
         // flush() re-enters JS (write callbacks, onStreamEnd, onWantTrailers);
         // that JS can destroy the session and drop the socket's ref, so the
-        // keepalive must span the whole loop, not just each flush() call.
-        let _keepalive = self.keepalive();
+        // guard must span the whole loop, not just each flush() call.
+        let _guard = self.ref_guard();
         // flush() ends in flush_stream_queue() → write() → cork(), leaving the
         // newly-serialized frames in CORK_BUFFER (not on the wire). Returning
         // here would let loop.c see last_write_failed==0 and disarm WRITABLE,
@@ -4097,7 +4079,7 @@ impl H2FrameParser {
         bun_output::scoped_log!(H2FrameParser, "onNativeClose");
         // detach_native_socket can drop the socket's last ref (`Link::WriteOnly`),
         // so match on_native_read/on_native_writable and hold our own +1.
-        let _keepalive = self.keepalive();
+        let _guard = self.ref_guard();
         self.native_socket.note_socket_closed();
         self.detach_native_socket();
         // Free the kept output now instead of when the wrapper is collected.
@@ -4146,7 +4128,6 @@ impl H2FrameParser {
         let init = H2FrameParser {
             abort_handle: bun_jsc::AbortHandle::for_owner::<H2FrameParser>(),
             ref_count: bun_ptr::RefCount::init(),
-            native_keepalives: Cell::new(0),
             handlers: Handlers::new(global_object),
             global_this: GlobalRef::from(global_object),
             strong_this: JsRef::empty(),
@@ -4191,18 +4172,9 @@ impl H2FrameParser {
         };
         let this: *mut H2FrameParser = if ENABLE_ALLOCATOR_POOL {
             POOL.with_borrow_mut(|pool| {
-                let pool = pool.get_or_insert_with(|| {
-                    // SAFETY: `from_raw` reclaims the pointer `into_raw` gave
-                    // up back into an owning `Box`. `ManuallyDrop<T>` is
-                    // `repr(transparent)` over `T`, so the pointer cast is a
-                    // layout no-op.
-                    unsafe {
-                        Box::from_raw(
-                            Box::into_raw(H2FrameParserHiveAllocator::new_boxed())
-                                .cast::<ManuallyDrop<H2FrameParserHiveAllocator>>(),
-                        )
-                    }
-                });
+                let pool = pool
+                    .0
+                    .get_or_insert_with(H2FrameParserHiveAllocator::new_boxed);
                 pool.get_init(init).as_ptr()
             })
         } else {
@@ -4383,7 +4355,7 @@ impl H2FrameParser {
     /// (and through it the handlers and their context object) alive.
     fn release_from_js(&self, keep_output: bool) {
         let this = self;
-        let _keepalive = this.keepalive();
+        let _guard = this.ref_guard();
         this.abort_handle.leave();
         for stream in this.engine.streams.snapshot() {
             this.drop_queued_data(&stream);
@@ -4421,18 +4393,8 @@ impl H2FrameParser {
         self.holds_input.set(false);
     }
 
-    /// `process.exit()` never unwinds: the VM is destructed from inside the `exit()` call, so
-    /// every `+1` taken by a frame that was still on the stack when JS called it — an inbound
-    /// dispatch (`on_native_read`), a write that re-entered JS (`_write`, `send_data`) — is never
-    /// released, and neither is the cork slot's ref nor the queued auto-flush task's. `Drop`
-    /// therefore never runs and the parser leaks everything it owns (LeakSanitizer sees the
-    /// refcount's own debug map, the HPACK handle, the read/write buffers).
-    ///
-    /// Called from `finalize` only while the VM is shutting down: the event loop is dead, no JS
-    /// (and no stranded frame) can run again, so releasing those refs cannot make anything
-    /// observe a freed parser. The socket's `+1` (`attach_h2`) is deliberately left
-    /// alone — it has a live owner that releases it in `NewSocket::finalize`.
-    fn release_refs_stranded_by_exit(&self) {
+    /// Does not release the socket's ref (`attach_h2`): `NewSocket::finalize` does.
+    fn release_cork_and_auto_flush_refs(&self) {
         // `uncork()` would `_write()` the corked bytes, which re-enters JS on a non-native
         // socket; the process is exiting, so drop them and just release the slot's ref.
         if Self::corked() == Some(self.as_ctx_ptr()) {
@@ -4443,11 +4405,6 @@ impl H2FrameParser {
         self.transport_write_fatal.set(false);
         self.pending_header_compression_error.set(false);
         self.unregister_auto_flush();
-        let stranded = self.native_keepalives.replace(0);
-        for _ in 0..stranded {
-            // SAFETY: the ref of a `Keepalive` that will not drop. The wrapper still holds one.
-            unsafe { bun_ptr::RefCount::<Self>::deref(self.as_ctx_ptr()) };
-        }
     }
 }
 
@@ -4487,9 +4444,9 @@ impl H2FrameParser {
     pub(crate) fn finalize(&self) {
         bun_output::scoped_log!(H2FrameParser, "finalize");
         if VirtualMachine::get().is_shutting_down() {
-            // Release the refs of frames/tasks that will never run again, so the
+            // The event loop does not tick again. Release the refs that wait for a flush, so the
             // wrapper's deref can actually reach zero and run `Drop`.
-            self.release_refs_stranded_by_exit();
+            self.release_cork_and_auto_flush_refs();
         }
     }
 }

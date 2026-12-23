@@ -12,13 +12,15 @@ use crate::{JSGlobalObject, JSObject, JSValue};
 pub type ExternString = *mut bun_core::WTFStringImplStruct;
 
 /// A WTF-backed `String` is never empty, as in `Bun::toString`.
+///
+/// SAFETY: as [`ExternString`] says.
 #[inline]
-pub fn adopt_string(ptr: ExternString) -> bun_core::String {
-    let string = bun_core::String::adopt_wtf_impl(ptr);
-    if string.is_empty() {
+pub unsafe fn adopt_string(ptr: ExternString) -> bun_core::String {
+    if ptr.is_null() {
         return bun_core::String::EMPTY;
     }
-    string
+    // SAFETY: forwarded.
+    bun_core::String::from_wtf(unsafe { bun_core::WTFString::adopt(ptr) })
 }
 
 /// # Safety

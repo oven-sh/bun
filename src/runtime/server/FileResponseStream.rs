@@ -13,7 +13,7 @@ use core::cell::Cell;
 use bun_io::Closer;
 use bun_io::pipe_reader::ReaderFlags;
 use bun_io::{BufferedReader, FileType, IoEvent, Owner, PollTag, ReadResult, ReadState};
-use bun_ptr::{CellExt as _, OptionCellExt as _, RefPtr};
+use bun_ptr::{CellExt as _, OptionCellExt as _, RefCount, RefPtr};
 use bun_removable_features::removable_body_behind_value;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use bun_sys as sys;
@@ -25,9 +25,9 @@ use crate::server::{AnyRequestContext, DirectoryRoute, FileRoute, PendingRequest
 
 bun_output::declare_scope!(FileResponseStream, hidden);
 
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub(crate) struct FileResponseStream {
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     /// Not used after the call that sets `RESPONSE_DONE` has returned. `on_aborted` is one such call.
     resp: StoredResponse,
     event_loop: bun_io::EventLoopCtx,
@@ -169,7 +169,7 @@ impl FileResponseStream {
             .filter(|&length| can_sendfile(opts.resp.get(), opts.file_type, length));
 
         let owned = RefPtr::new(FileResponseStream {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             resp: opts.resp,
             event_loop: opts.vm.loop_ctx(),
             fd: opts.fd,

@@ -16,7 +16,7 @@ use bun_jsc::bindgen::{
 use bun_jsc::fetch_headers::is_valid_header_value;
 use bun_jsc::webcore::webidl::{Pair, StringType};
 use bun_jsc::{ErrorCode, JSGlobalObject, JSObject, JSString, JsResult};
-use bun_ptr::{CellExt as _, CellRefCounted, RefPtr};
+use bun_ptr::{CellExt as _, RefCount, RefCounted, RefPtr};
 use bun_url::uri_component::{self, URI_COMPONENT};
 
 use crate::generated_bindgen::cookie::{
@@ -278,9 +278,9 @@ type Create<'c> = &'c mut dyn FnMut(
 ) -> core::result::Result<(), AllocError>;
 
 /// To release a string can run the finalizer of an addon, so none is during `read()`, which leaves a cell empty.
-#[derive(CellRefCounted)]
+#[derive(RefCounted)]
 pub(super) struct CookieData {
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     pub(super) name: WTFString,
     value: Cell<Option<WTFString>>,
     domain: Cell<Option<WTFString>>,
@@ -291,7 +291,7 @@ pub(super) struct CookieData {
     has_parsed_value: Cell<bool>,
 }
 
-const _: () = assert!(size_of::<CookieData>() == 64);
+const _: () = assert!(size_of::<CookieData>() == if cfg!(debug_assertions) { 72 } else { 64 });
 
 pub(super) type CookieRef = RefPtr<CookieData>;
 
@@ -316,7 +316,7 @@ impl CookieData {
         scope.path.as_ref().map_or(Ok(()), validate_path)?;
         scope.domain.as_ref().map_or(Ok(()), validate_domain)?;
         Ok(RefPtr::new(Self {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             name,
             value: Cell::new(Some(value)),
             domain: Cell::new(scope.domain),

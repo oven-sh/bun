@@ -119,7 +119,7 @@ pub struct Process {
     /// The signal that `kill` terminated the process with, or 0.
     #[cfg(windows)]
     exit_signal: Cell<u8>,
-    pub(crate) ref_count: bun_ptr::ThreadSafeRefCount<Process>,
+    ref_count: bun_ptr::ThreadSafeRefCount<Process>,
     exit_handler: Cell<ProcessExitHandler>,
     #[cfg(unix)]
     event_loop: OwnerLoop,

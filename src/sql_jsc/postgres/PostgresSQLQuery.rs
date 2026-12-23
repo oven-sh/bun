@@ -6,7 +6,7 @@ use crate::shared::query_ctor_args;
 use bun_core::String as BunString;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsWrapper};
 use bun_jsc::{JSArray, JsCell};
-use bun_ptr::RefPtr;
+use bun_ptr::{RefCount, RefPtr};
 
 use super::PostgresSQLConnection;
 use super::PostgresSQLStatement;
@@ -24,7 +24,7 @@ use bun_sql::shared::SQLQueryResultMode as PostgresSQLQueryResultMode;
 pub(crate) use crate::generated_bindgen::postgres_sql_query::js_PostgresSQLQuery as js;
 
 // JS can re-enter any method, so they all take `&self` and the fields are cells.
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub struct PostgresSQLQuery {
     place: JsCell<Place>,
     pub(crate) query: BunString,
@@ -32,7 +32,7 @@ pub struct PostgresSQLQuery {
 
     pub(crate) this_value: JsRef,
 
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
 
     pub(crate) bigint: bool,
     simple: bool,
@@ -225,7 +225,7 @@ impl PostgresSQLQuery {
             query,
             undescribed: JsCell::default(),
             this_value: JsRef::empty(),
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             bigint,
             simple,
             staged: Cell::new(false),

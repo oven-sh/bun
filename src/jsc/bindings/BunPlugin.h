@@ -160,6 +160,8 @@ public:
         unsigned testFile = 1;
         // The modules that have called mock.module(), vi.mock() and the like since the running test file started.
         WTF::HashSet<String> mockingModules = {};
+        // The modules whose top-level code has called spyOn(), setSystemTime() and the like since then.
+        WTF::HashSet<String> stubbingModules = {};
         WTF::HashMap<String, unsigned> testFileOfModule = {};
         // A compiled file is in no require map. This is the file that required it first, if that runs from source.
         WTF::HashMap<String, String> requirersOfCompiledFiles = {};

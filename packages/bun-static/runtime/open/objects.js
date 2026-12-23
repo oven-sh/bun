@@ -52,7 +52,8 @@ function trap(proxy, name, otherwise, ...args) {
   const [handler, target, f] = [proxy.$$handler, objectOnly(proxy.$$target), trapOf(proxy, name)];
   if (!f) return otherwise(target, ...args);
   const result = $call(f, handler, target, ...args);
-  if (name === "getOwnPropertyDescriptor") return checkedDescriptor(target, args[0], result);
+  if (name === "getOwnPropertyDescriptor")
+    return handler === LONG_WRAPPER ? result : checkedDescriptor(target, args[0], result);
   if (name === "ownKeys") return checkedKeys(target, result);
   return (orThrow(brokenInvariant(name, target, args[0], args[1], result)), result);
 }
@@ -627,7 +628,7 @@ const LONG_WRAPPER = {
     !setProperty(withCharacters(o, key), key, value, isProxyOf(self, o) && !(key in o) ? o : self),
   has: (o, key) => key in withCharacters(o, key),
   getOwnPropertyDescriptor: (o, key) => describe(withCharacters(o, key), key),
-  defineProperty: (o, key, d) => Reflect.defineProperty(withCharacters(o, key), key, d),
+  defineProperty: (o, key, d) => Reflect.defineProperty(withCharacters(o, key), key, { __proto__: null, ...d }),
   deleteProperty: (o, key) => Reflect.deleteProperty(withCharacters(o, key), key),
   preventExtensions: o => Reflect.preventExtensions(withCharacters(o, "0")),
 };
@@ -641,6 +642,11 @@ function defineProperty(o, name, d) {
   const key = propertyKey(name);
   if (key !== "lastIndex" && $c_dyn_define_plainly(o, key, d, DESCRIPTOR_FIELDS)) return o;
   return (orThrow(defineOwn(o, key, toDescriptor(d))), o);
+}
+function defineByOwnFields(o, key, d) {
+  "use shared";
+  if (key === "lastIndex" || !$c_dyn_define_plainly(o, key, d, DESCRIPTOR_FIELDS))
+    defineProperty(o, key, { __proto__: null, ...d });
 }
 function defineProperties(o, descriptors) {
   "use shared";
@@ -757,11 +763,11 @@ implement(Object.prototype, {
   },
   __defineGetter__(key, get) {
     ($nonnull(this), $callable(get, "invalid getter usage"));
-    defineProperty(toObject(this), key, { get, enumerable: true, configurable: true });
+    defineByOwnFields(toObject(this), propertyKey(key), { get, enumerable: true, configurable: true });
   },
   __defineSetter__(key, set) {
     ($nonnull(this), $callable(set, "invalid setter usage"));
-    defineProperty(toObject(this), key, { set, enumerable: true, configurable: true });
+    defineByOwnFields(toObject(this), propertyKey(key), { set, enumerable: true, configurable: true });
   },
   __lookupGetter__(key) {
     return accessorAbove(this, key, "get");

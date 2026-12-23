@@ -6,7 +6,8 @@ const engine = new Function(`
   return class Engine${process.pid} {
     static list = new Array(2e6).fill({});
     static ignore(o) { this.list[0] = {}; }
-    static hasCollected = () => !this.probe?.deref() && !!(this.probe = new WeakRef({}));
+    // A stale word on the stack may keep one of them.
+    static hasCollected = () => !this.probes?.every(probe => probe.deref()) && !!(this.probes = [0, 1, 2, 3].map(() => new WeakRef({})));
   };
 `)();
 

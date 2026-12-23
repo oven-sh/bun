@@ -1067,6 +1067,13 @@ function cppMemberFunctionDeclarations(type: ClassType): string {
     .join("");
 }
 
+/** For `functionObjectCode` in the table of built-ins. The table itself declares the method of an instance. */
+const cppDeclareFunctionsOfAnyReceiver = (type: ClassType) =>
+  type.functions
+    .filter(fn => !type.forBind && (fn.signatures[0] as Method).receiver === "value")
+    .map(fn => `JSC_DECLARE_HOST_FUNCTION(${methodHostFunctionName(type, fn)});\n`)
+    .join("");
+
 /** The cell: JSDestructibleObject or the cell of the base | the internal fields | the pointer to the struct of a refCounted class, or the struct itself. */
 function cppHeaderForClass(type: ClassType): string {
   const { name, refCounted, structSize } = type;
@@ -1165,7 +1172,7 @@ ${type.final ? "private" : "protected"}:
 ${type.base ? "" : `\n    ${refCounted && type.estimatedSize ? "void finishCreation(JSC::VM&);" : "DECLARE_DEFAULT_FINISH_CREATION;"}\n`}${type.structForCppSubclass ? "    // What the `create` of a subclass calls before anything else can run.\n    void initializePayload(JSC::JSGlobalObject*);\n" : ""}${holdsRef ? `\n${type.final ? "" : "private:\n"}    void* const m_wrapped;\n` : ""}${structSize === undefined ? "" : `\nprivate:\n    alignas(8) std::byte m_payload[${structSize}];\n`}};
 void setup${name}ClassStructure(JSC::LazyClassStructure::Initializer&);
 }
-${type.castTraits ? `template<> struct JSC::JSCastingHelpers::InheritsTraits<${type.cpp}> : Bun::Bindgen::${type.castTraits}<${type.cpp}, ${type.jsType}> {};\n` : ""}template<> struct Bun::Bindgen::ExternTraits<${type.cpp}*> : Bun::Bindgen::TrivialExtern<${type.cpp}*> {};
+${cppDeclareFunctionsOfAnyReceiver(type)}${type.castTraits ? `template<> struct JSC::JSCastingHelpers::InheritsTraits<${type.cpp}> : Bun::Bindgen::${type.castTraits}<${type.cpp}, ${type.jsType}> {};\n` : ""}template<> struct Bun::Bindgen::ExternTraits<${type.cpp}*> : Bun::Bindgen::TrivialExtern<${type.cpp}*> {};
 ${
   refCounted
     ? ""

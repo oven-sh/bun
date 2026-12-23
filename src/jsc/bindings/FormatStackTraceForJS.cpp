@@ -24,6 +24,7 @@
 #include "BunClientData.h"
 #include "CallSite.h"
 #include "ErrorStackTrace.h"
+#include "NodeVM.h"
 #include "ObjectBindings.h"
 #include "headers-handwritten.h"
 
@@ -47,6 +48,20 @@ static WTF::String stackTraceHeaderOnly(const WTF::String& name, const WTF::Stri
     if (header.isNull()) [[unlikely]]
         return message;
     return header;
+}
+
+void ensureErrorHasStack(JSC::VM& vm, JSC::JSValue error)
+{
+    auto* instance = dynamicDowncast<ErrorInstance>(error);
+    if (!instance || instance->hasMaterializedErrorInfo() || !instance->realm()->stackTraceLimit())
+        return;
+    if (auto* frames = instance->stackTrace(); frames && !frames->isEmpty())
+        return;
+    JSValue messageValue = instance->getDirect(vm, vm.propertyNames->message);
+    WTF::String message;
+    if (messageValue && messageValue.isString())
+        message = asString(messageValue)->tryGetValue();
+    instance->putDirect(vm, vm.propertyNames->stack, jsString(vm, stackTraceHeaderOnly(errorTypeName(instance->errorType()), message)), JSC::PropertyAttribute::DontEnum | 0);
 }
 
 // What the header does with a throw from the error's `name` (a getter, a Symbol, a toString): V8
@@ -593,7 +608,7 @@ static JSValue computeErrorInfoWithPrepareStackTrace(JSC::VM& vm, Zig::GlobalObj
         }
     }
 
-    JSArray* callSitesArray = JSC::constructArray(globalObject, globalObject->arrayStructureForIndexingTypeDuringAllocation(JSC::ArrayWithContiguous), callSites);
+    JSArray* callSitesArray = JSC::constructArray(lexicalGlobalObject, lexicalGlobalObject->arrayStructureForIndexingTypeDuringAllocation(JSC::ArrayWithContiguous), callSites);
     RETURN_IF_EXCEPTION(scope, {});
 
     RELEASE_AND_RETURN(scope, formatStackTraceToJSValue(vm, globalObject, lexicalGlobalObject, errorObject, callSitesArray, prepareStackTrace));
@@ -937,8 +952,8 @@ void createCallSitesFromFrames(Zig::GlobalObject* globalObject, JSC::JSGlobalObj
     auto scope = DECLARE_THROW_SCOPE(vm);
     bool encounteredStrictFrame = false;
 
-    // TODO: is it safe to use CallSite structure from a different JSGlobalObject? This case would happen within a node:vm
-    JSC::Structure* callSiteStructure = globalObject->callSiteStructure();
+    auto* context = dynamicDowncast<Bun::NodeVMGlobalObject>(lexicalGlobalObject);
+    JSC::Structure* callSiteStructure = context ? context->callSiteStructure() : globalObject->callSiteStructure();
     size_t framesCount = stackTrace.size();
 
     for (size_t i = 0; i < framesCount; i++) {

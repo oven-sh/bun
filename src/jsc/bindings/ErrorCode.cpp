@@ -30,6 +30,7 @@
 #include <atomic>
 #include "ErrorCode.h"
 #include "ErrorStackTrace.h"
+#include "FormatStackTraceForJS.h"
 
 namespace WTF {
 template<> class StringTypeAdapter<GCOwnedDataScope<StringView>> {
@@ -272,6 +273,15 @@ JSObject* createError(Zig::JSGlobalObject* globalObject, ErrorCode code, JSC::JS
 {
     auto& vm = JSC::getVM(globalObject);
     return createError(vm, globalObject, code, message);
+}
+
+JSObject* createErrorInRealm(JSC::JSGlobalObject* realm, ErrorCode code, const String& message)
+{
+    if (message.isNull()) [[unlikely]]
+        return JSC::createOutOfMemoryError(realm);
+    auto* error = createError(realm->vm(), realm, code, JSValue(jsString(realm->vm(), message)));
+    ensureErrorHasStack(realm->vm(), error);
+    return error;
 }
 
 WTF::String MessageBuilder::finish(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope)

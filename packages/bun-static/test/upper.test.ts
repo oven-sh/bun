@@ -118,6 +118,23 @@ describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
   );
 
   test.concurrent.each(MODES)(
+    "has the elements of sparse arrays, without %s",
+    async without => {
+      using cwd = tempDir("bun-static-upper", {
+        "main.mjs": `
+        const [gathered, thinned] = [[], []], count = 1e6 * process.argv.length;
+        for (let n = count / 4; n--; ) gathered[n] = { n };
+        let sum = 0;
+        for (let n = 0; n < count; n++) if (((thinned[n] = { n }), n >= 100)) (sum += thinned[n - 100].n), delete thinned[n - 100];
+        console.log(gathered.every((o, n) => o.n === n), sum);`,
+      });
+      await build(cwd, "main.mjs", without, { BUN_STATIC_LOWER_HEAP: "0.01" });
+      expect(await run(cwd, ["./main"])).toBe("true 1999799005050");
+    },
+    600_000,
+  );
+
+  test.concurrent.each(MODES)(
     "has symbols, without %s",
     async without => {
       using cwd = tempDir("bun-static-upper", {});

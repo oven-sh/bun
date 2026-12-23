@@ -398,6 +398,7 @@ INLINE void far_store(P a, u64 rep, u64 index, V value) {
   u64 bits = rep == AS_R || rep == AS_V ? value : V_N(value);
   note_store(DATA(a) + (rep >= AS_N ? 8 : 4) * index);
   if (rep >= AS_N) UNTYPED(u64, DATA(a) + 8 * index) = bits;
+  else if (rep == AS_R) UNTYPED(R, DATA(a) + 4 * index) = bits;
   else UNTYPED(u32, DATA(a) + 4 * index) = rep == AS_N32 && (i64)bits < INT64_MIN + 8 ? bits + (1u << 31) : bits;
 }
 static void far_pad(P a, u64 rep, u64 length) {

@@ -380,11 +380,14 @@ enum Use { Name,
     Waiting };
 // With one of those: the call may free the blocks of its file, always or if that has no name left. That takes time for each.
 constexpr int Freeing = 8, Closing = 16;
+// Of the last file that was looked at in order to be read whole, or 0. Those of the kernel have no blocks.
+static size_t knownSize;
 static bool mayWaitAt(int fd, const char* path, int use)
 {
     struct statx s;
     if (syscall(SYS_statx, fd, path, AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_TYPE | STATX_SIZE | STATX_NLINK | (wantsTime ? STATX_MTIME : 0), &s))
         return errno != ENOENT && errno != ENOTDIR;
+    knownSize = use == Whole && S_ISREG(s.stx_mode) && s.stx_blocks ? s.stx_size : 0;
     if (s.stx_size > 4 << 20 && (use & Freeing || (use & Closing && !s.stx_nlink)))
         return true;
     use %= Freeing;
@@ -426,6 +429,24 @@ static bool mayWait(const Argument& file, int use, bool onlyReads = false)
         return true;
     bool result = mayWaitAt(fd, "", use);
     return close(fd), result;
+}
+
+// With its size, a file takes one read and no spare room. Returns nothing if it has to be read in the usual way.
+static ALWAYS_INLINE Value knownContent(const Argument& file, StringView encoding)
+{
+    bool isText = encoding == "utf8"_s || encoding == "utf-8"_s;
+    if (file.text.isNull() || !(isText || encoding == "buffer"_s))
+        return {};
+    std::string path = file.utf8();
+    int fd = path.contains('\0') || path.starts_with("/$") ? -1 : syscall(SYS_openat, AT_FDCWD, path.c_str(), O_RDONLY | O_NOCTTY | O_CLOEXEC);
+    if (fd < 0)
+        return {};
+    List reply;
+    reply.reserve(2);
+    bool isRead = Bun__StaticFiles__readExactly(&reply, fd, knownSize, isText, isText);
+    if (syscall(SYS_close, fd); !isRead)
+        return {};
+    return reply.emplace_back(0), std::move(reply);
 }
 
 // Nor may the calls add up, or go on once the disk has turned out to be slow.
@@ -513,11 +534,14 @@ static Value fileTry(Arguments given)
             addTime(reply);
         return reply;
     }
+    knownSize = 0;
     // This can wait for the disk too, so its time counts either way.
     bool needsThread = mayWait(given[2], use | (frees ? Freeing : 0) | (name == "close"_s ? Closing : 0), onlyReads)
         || (use == TwoNames && mayWait(given[3], use | Freeing));
     inlineTime.gainsFromThread |= needsThread;
-    Value reply = needsThread ? Value() : callNative(fileJob, given.subspan(1));
+    Value reply = !needsThread && knownSize && !flags && name == "readFile"_s ? knownContent(given[2], given[3].text) : Value();
+    if (!needsThread && !reply.held.index())
+        reply = callNative(fileJob, given.subspan(1));
     inlineTime.end();
     if (wantsTime)
         addTime(reply);

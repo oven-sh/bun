@@ -593,6 +593,24 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     await expectOutput(`console.log(${value});`, stdout, { ICU_DATA: `${data}`, TZ: "Europe/Paris" });
   });
 
+  testOfThreads("the loop reads a file with one call", () =>
+    expectOutput(
+      `import fs from "node:fs";
+      const reads = () => parseInt(fs.readFileSync("/proc/self/io", "utf8").split("syscr:")[1]);
+      const text = "aé".repeat(5000);
+      fs.writeFileSync("file", text);
+      let least = Bun.isStandaloneExecutable ? Infinity : 1;
+      // A slow call sends the next ones to threads.
+      for (let n = 0; n < 100 && least > 1; n++, await Bun.sleep(20)) {
+        const [first, second] = [reads(), reads()];
+        if ((await fs.promises.readFile("file", "utf8")) !== text) console.log("wrong");
+        least = Math.min(least, reads() - second - (second - first));
+      }
+      console.log(least);`,
+      "1\n",
+    ),
+  );
+
   testOfThreads("calls go to threads while a server listens", async () => {
     using directory = tempDir("bun-static-storage", {
       "main.mjs": `import { once } from "node:events";

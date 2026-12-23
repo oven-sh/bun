@@ -1249,6 +1249,21 @@ describe("bundler", () => {
     minifySyntax: true,
     minifyWhitespace: true,
   });
+  itBundled("minify/IdentifiersDropNamesOfInlinedEnumMembers", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import { Imported } from "./enum";
+        enum Local { A = 1, B = "b" }
+        capture(Local.A);
+        capture(Local.B);
+        capture(Imported.C);
+        capture(Imported.D);
+      `,
+      "/enum.ts": `export enum Imported { C = 2, D = "d" }`,
+    },
+    minifyIdentifiers: true,
+    capture: ["1", '"b"', "2", '"d"'],
+  });
   // Numeric property names that would be printed as "1/0" (Infinity) or "-1" (inlined const
   // enums) are not valid syntax in property-name position and must become computed properties.
   // The negative const enum key case is https://github.com/oven-sh/bun/issues/14687

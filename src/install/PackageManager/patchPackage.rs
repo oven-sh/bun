@@ -791,6 +791,14 @@ const ITERATE: sys::OpenDirOptions = sys::OpenDirOptions {
     no_follow: false,
 };
 
+fn open_dir_if_exists(parent: &Dir, path: &[u8]) -> sys::Result<Option<Dir>> {
+    match parent.open_dir(path, ITERATE) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(e) if matches!(e.get_errno(), sys::E::ENOENT | sys::E::ENOTDIR) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// `git diff --no-index` doesn't accept a pathspec, so everything in the folder that isn't part of
 /// the package is moved next to it until this is dropped.
 struct HiddenFromDiff {
@@ -825,18 +833,12 @@ impl HiddenFromDiff {
             }
         }
 
-        let Ok(nested) = self.folder.open_dir(b"node_modules", ITERATE) else {
+        let Some(nested) = open_dir_if_exists(&self.folder, b"node_modules")? else {
             return Ok(());
         };
         // The bundled dependencies, which are part of the package.
-        let bundled = match Dir::cwd().open_dir(
-            &Path::join(&[cache_entry, b"node_modules"]),
-            Default::default(),
-        ) {
-            Ok(dir) => Some(dir),
-            Err(e) if e.get_errno() == sys::E::ENOENT => None,
-            Err(e) => return Err(e),
-        };
+        let bundled =
+            open_dir_if_exists(&Dir::cwd(), &Path::join(&[cache_entry, b"node_modules"]))?;
         let stash = self
             .stash
             .make_open_path(b"node_modules", Default::default())?;
@@ -844,7 +846,7 @@ impl HiddenFromDiff {
     }
 
     fn restore(&self) -> sys::Result<()> {
-        if let Ok(stash) = self.stash.open_dir(b"node_modules", ITERATE) {
+        if let Some(stash) = open_dir_if_exists(&self.stash, b"node_modules")? {
             let nested = self
                 .folder
                 .make_open_path(b"node_modules", Default::default())?;
@@ -1523,10 +1525,8 @@ fn copy_cache_entry(
 
 /// The cache entry does not have the packages that the hoisted linker nested under the old folder.
 fn keep_nested_packages(old: &[u8], folder: &[u8]) -> sys::Result<()> {
-    let from = match Dir::cwd().open_dir(&Path::join(&[old, b"node_modules"]), ITERATE) {
-        Ok(dir) => dir,
-        Err(e) if e.get_errno() == sys::E::ENOENT => return Ok(()),
-        Err(e) => return Err(e),
+    let Some(from) = open_dir_if_exists(&Dir::cwd(), &Path::join(&[old, b"node_modules"]))? else {
+        return Ok(());
     };
     let to = Fd::cwd().make_open_path(&Path::join(&[folder, b"node_modules"]))?;
     move_entries_absent_from(&from, Some(&to), &to, true)

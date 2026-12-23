@@ -1924,6 +1924,7 @@ impl<'a> LinkerContext<'_, 'a> {
                 .any(|dynamic_use| !dynamic_use.items.is_empty()),
 
             minify_whitespace: self.options.minify_whitespace,
+            minify_identifiers: self.options.minify_identifiers,
             minify_syntax: self.options.minify_syntax,
             minify_restructure: self.options.minify_restructure,
             input_module_type: ast.module_type,

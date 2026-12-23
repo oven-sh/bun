@@ -86,6 +86,7 @@ HOST["AbortSignal.any"] = function any(given) {
   return signal;
 };
 const signalOnly = o => ($is(o, "object") && !$is(o, "host") && $hasOwn(o, "$$aborted") ? o : undefined);
+const { addEventListener: listenToTarget, removeEventListener: stopListeningToTarget } = HOST["EventTarget.prototype"];
 function callAbortHandler(event) {
   const result = typeof this.$$abortHandler === "function" ? $call(this.$$abortHandler, this, event) : undefined;
   return result === false ? event.preventDefault() : result;
@@ -96,9 +97,7 @@ addMembers("AbortSignal.prototype", {
   },
   set onabort(f) {
     (signalOnly(this) ?? $unsupported("this signal")).$$abortHandler = $is(f, "object") ? f : null;
-    $is(f, "object")
-      ? this.addEventListener("abort", callAbortHandler)
-      : this.removeEventListener("abort", callAbortHandler);
+    $call($is(f, "object") ? listenToTarget : stopListeningToTarget, this, "abort", callAbortHandler);
   },
 });
 

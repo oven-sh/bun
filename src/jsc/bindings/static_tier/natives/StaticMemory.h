@@ -45,7 +45,7 @@ static struct {
     int64_t bytes;
     // Whether the process would be killed there, rather than slowed down.
     bool isFatal;
-    bool isUnified;
+    bool isUnified, hasSwap;
     // The folder of the control group that has it, or else empty. The first call of malloc would cost a megabyte.
     char group[512];
 } limit;
@@ -56,7 +56,7 @@ static void findLimit()
     if (const char* given = getenv("BUN_STATIC_MEMORY_MB"); given && (limit.bytes = std::min(Report::take(given), plenty >> 20) << 20))
         return void(limit.isFatal = true);
     struct sysinfo machine {};
-    limit.bytes = sysinfo(&machine) ? plenty : machine.totalram * machine.mem_unit, limit.isFatal = !machine.totalswap;
+    limit.bytes = sysinfo(&machine) ? plenty : machine.totalram * machine.mem_unit, limit.hasSwap = machine.totalswap, limit.isFatal = !limit.hasSwap;
     Report groups("/proc/self/cgroup");
     const char* path = *groups.after(":memory:") ? groups.after(":memory:") : groups.after(",memory:");
     if ((limit.isUnified = !*path))
@@ -86,17 +86,21 @@ static int64_t ownBytes()
     int64_t resident = Report::take(at);
     return (resident - Report::take(at)) * pageSize();
 }
-// What else counts against the limit: other processes, files in memory, and what the kernel has for sockets.
-static int64_t otherBytes(int64_t own)
+// What else counts against the limit: other processes, files in memory, and what the kernel has for sockets. The second is that last part.
+static std::pair<int64_t, int64_t> otherBytes(int64_t own)
 {
     if (!*limit.group)
-        return 0;
+        return {};
     Report use(limit.group, "/memory.stat");
+    // "anon" and "rss" would include what has been given up with MADV_FREE.
+    int64_t queued = use.number("\nsock ");
+    int64_t all = limit.isUnified ? use.number("\nactive_anon ") + use.number("\ninactive_anon ") + use.number("\nunevictable ") + use.number("\nslab_unreclaimable ") + queued
+                                  : use.number("\ntotal_active_anon ") + use.number("\ntotal_inactive_anon ") + use.number("\ntotal_unevictable ");
     // The tables of pages are not listed everywhere.
-    int64_t all = limit.isUnified ? use.number("anon ") + use.number("\nshmem ") + use.number("\nsock ") + use.number("\nslab_unreclaimable ")
-                                  : use.number("\ntotal_rss ") + use.number("\ntotal_shmem ");
-    return std::max<int64_t>(all - own, 0) + all / 400;
+    return { std::max<int64_t>(all - own, 0) + all / 400, queued };
 }
+// Without these, a process that has outgrown its limit would seem to stay just below it, and keep collecting.
+static int64_t swappedBytes() { return limit.hasSwap ? Report("/proc/self/status").number("\nVmSwap:\t") << 10 : 0; }
 
 static Level level;
 // Until then, it cannot have fallen far. The first is of the coarse clock, and a little earlier.
@@ -110,7 +114,7 @@ static void trustFor(Seconds time)
 NEVER_INLINE Level measure(int64_t coming)
 {
     static unsigned count;
-    static int64_t others;
+    static int64_t others, queued, swapped;
     static uint64_t limitIsDue, othersAreDue;
     SetForScope error(errno, errno);
     int64_t own = ownBytes();
@@ -122,9 +126,10 @@ NEVER_INLINE Level measure(int64_t coming)
     if (now >= limitIsDue)
         findLimit(), limitIsDue = now + (level.left < level.reserve ? 1000 : 30000);
     if (now >= othersAreDue)
-        others = otherBytes(own), othersAreDue = now + 50;
+        std::tie(others, queued) = otherBytes(own), swapped = own > limit.bytes / 4 ? swappedBytes() : 0, othersAreDue = now + 50;
+    own += swapped;
     // A small process can do little about a group that others have filled.
-    level = { limit.bytes - own - others, std::min(limit.bytes / 8, (own + coming) / 2), limit.isFatal && own > others };
+    level = { limit.bytes - own - others, std::min(limit.bytes / 8, (own + coming) / 2), limit.isFatal && own > others, others, queued };
     constexpr double bytesPerSecond = 4e9;
     trustFor(std::clamp(Seconds(std::max(level.left - limit.bytes / 8, std::abs(level.left) / 8) / bytesPerSecond), 250_us, 2_s));
     return level;

@@ -553,7 +553,8 @@ class NodeHTTPServerSocket {
   isRequestTimedOut(forHead, forAll) {
     if (this.closed || this.#isDetached || this.#hasTimedOut || !this.#since) return false;
     const age = $prelude.clock(1) - this.#since;
-    return (this.#hasTimedOut = (forHead >= 1 && !this.#hasHead && age > forHead) || (forAll >= 1 && age > forAll));
+    const isOver = timeout => timeout >= 1 && age > timeout && !$sys.wasKeptWaiting(this.fd, timeout);
+    return (this.#hasTimedOut = (!this.#hasHead && isOver(forHead)) || isOver(forAll));
   }
   setRawReads(isOn) {
     this.#passesReads = isOn;

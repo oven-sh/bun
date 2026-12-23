@@ -17,7 +17,8 @@ static MemoryLevel give_back(i64 coming) {
 }
 // Takes the bytes that are about to be touched. It only asks for collections, so it can be called anywhere.
 RARE void check_memory(i64 coming) {
-  if (is_prebuilding || has_finished || is_collecting || STRESSING) return;
+  // Under stress, a run has to be the same on any machine.
+  if (is_prebuilding || has_finished || is_collecting || (STRESSING && !getenv("BUN_STATIC_MEMORY_MB"))) return;
   auto level = Natives::Memory::measure(coming);
   if (level.left > 2 * level.reserve || level.left < -level.reserve) ceiling_bytes = 0;
   memory_ends_first = level.reserve && level.left > 0 && !is_short_of(level.left);

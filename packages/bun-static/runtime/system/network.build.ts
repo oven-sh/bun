@@ -23,6 +23,11 @@ const withResolvers: Patch[] = [
   [/\$newPromise\(\)/g, "Promise.withResolvers()"],
   [/return promise;/g, "return promise.promise;"],
 ];
+/** A handle takes a read of its "fd" for the program's. */
+const ownWaits: Patch[] = [
+  [/const wasKeptWaiting = .*/, ""],
+  [/wasKeptWaiting\((.*?\._handle)\?\.fd,/g, "$$sys.wasKeptWaiting($1?.channel?.fd ?? -1,"],
+];
 const standsFor = (module: string, names: string) =>
   atEnd(names.replace(/\w+/g, name => `$standsFor(${name}, "node:${module}.${name}");`));
 /** Bun's own ws and IPC are the engine's, and look for these. */
@@ -71,6 +76,7 @@ export const patches: Area["patches"] = {
   ],
   "node:net": [
     noTracing,
+    ...ownWaits,
     [/const setImmediate = .*/, ""],
     [`require("internal/cluster/isPrimary")`, "{ isPrimary: true }"],
     [`require("node:cluster")`, "undefined"],
@@ -172,6 +178,7 @@ export const patches: Area["patches"] = {
   ],
   "node/http2": [
     ownParts,
+    ...ownWaits,
     [/^const \{ \$data \} = .*\n.*/m, ""],
     // Without a descriptor it only makes an error that nobody sees.
     [/^function tryClose\(fd\) \{/m, "$& if (fd === undefined) return;"],

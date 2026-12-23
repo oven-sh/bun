@@ -218,6 +218,7 @@ static uint32_t admitted(int fd, uint32_t events)
     bool mayWait = (events & ~POLLOUT) == POLLIN && clients && clients->get(fd);
     return mayWait && !Admission::admits(fd, false) ? events & ~POLLIN : events;
 }
+using Admission::wasKeptWaiting;
 bool admitsClient(int listener) { return Admission::admits(listener, true); }
 void reviewAdmission() { Admission::beforeWait(); }
 
@@ -798,7 +799,7 @@ static bool postToEngine(int queue);
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
-        STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
+        STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(wasKeptWaiting), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
         STATIC_NATIVE(postToEngine), STATIC_NATIVE(takeFile) };
     return natives;
 }

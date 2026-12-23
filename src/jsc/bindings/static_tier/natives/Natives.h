@@ -209,6 +209,8 @@ struct Level {
     int64_t left, reserve;
     // Whether this process ends if nothing is left.
     bool isFatal;
+    // Of what is used: the part that is not this process's, and the part of that in the buffers of sockets.
+    int64_t others { 0 }, queued { 0 };
 };
 // Takes the bytes that are about to be used.
 Level measure(int64_t coming = 0);
@@ -268,8 +270,13 @@ enum class Clients {
     All,
 };
 void resetClients(Clients);
-// An eighth of those that have sent much or whose output waits, also of the engine's. Returns whether there were any.
-bool resetSomeClients();
+// Those that a listener has not accepted yet.
+unsigned queuedClients(int listener);
+// Roughly what a client has sent since it last got something, including the bytes that are unread.
+uint64_t unansweredBytes(int fd, unsigned unread);
+// An eighth of those that have sent much without an answer or whose output waits, also of the engine's. Returns whether there were any.
+// HTTP/2 answers each part of an upload, so at the very end an answer does not spare a client.
+bool resetSomeClients(bool sparesAnswered);
 }
 namespace Files {
 // Whether this thread runs a job that was started while the main thread was serving.

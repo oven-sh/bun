@@ -1,0 +1,179 @@
+// What the pauses of a server with little memory must not do to its clients.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { renameSync, writeFileSync } from "node:fs";
+import http2 from "node:http2";
+import net from "node:net";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+const times = <T>(count: number, make: () => T) => Promise.all(Array.from({ length: count }, make));
+const [MB, PAUSE] = [2 ** 20, 400];
+async function waits(ask: () => Promise<string>) {
+  const start = performance.now();
+  return (expect(await ask()).toBe("ok"), performance.now() - start >= PAUSE);
+}
+
+describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])("pauses, --without %s", without => {
+  let directory: ReturnType<typeof tempDir>;
+  async function run(...cmd: string[]) {
+    await using proc = Bun.spawn({ cmd, cwd: String(directory), stderr: "pipe", env: bunEnv });
+    expect({ stderr: await proc.stderr.text(), exitCode: await proc.exited }).toMatchObject({ exitCode: 0 });
+  }
+  beforeAll(async () => {
+    directory = tempDir("bun-static-waiting", {});
+    const here = (path: string) => join(import.meta.dir, path);
+    await run(bunExe(), here("../cli.ts"), here("scarcity/waiting.mjs"), "-o", "server", "--without", without);
+    if (Bun.which("cc")) await run("cc", "-shared", "-fPIC", here("scarcity/group.c"), "-o", "group.so");
+  }, 600_000);
+  afterAll(() => directory[Symbol.dispose]());
+
+  async function start(kind: string, timeout = 0, env: object = { BUN_STATIC_MEMORY_MB: "400" }) {
+    const proc = Bun.spawn(["./server", kind, `${timeout}`], { cwd: String(directory), env: { ...bunEnv, ...env } });
+    const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
+    /** Unlike fetch, it never tries another connection. */
+    function connect() {
+      const link: any = kind === "http2" ? http2.connect("http://127.0.0.1:" + port) : net.connect(port, "127.0.0.1");
+      const closed = new Promise<string>(resolve => link.on("error", () => {}).on("close", () => resolve("closed")));
+      const answerOf = (from: any) =>
+        Promise.race([closed, new Promise<string>(resolve => from.once("data", x => resolve(`${x}`.slice(-2))))]);
+      const send = (text: string) => (link.write(text), answerOf(link));
+      const ask = (path: string, body = "", next = "") =>
+        kind === "http2"
+          ? answerOf(link.request({ ":path": path }).on("error", () => {}))
+          : send(`POST ${path} HTTP/1.1\r\nHost: a\r\nContent-Length: ${body.length}\r\n\r\n${body}${next}`);
+      return { ask, send, closed };
+    }
+    const first = connect();
+    for (const size of [100, 200, 280, 335]) await first.ask("/fill/" + size);
+    return { ...first, connect, [Symbol.dispose]: () => proc.kill() };
+  }
+
+  test.each(["net", "listen", "http2", "keepAliveTimeout"])(
+    "a pause does not count as silence for %s",
+    async kind => {
+      using server = await start(kind, 350);
+      await server.ask("/fill/370");
+      expect(await waits(() => server.ask("/"))).toBe(true);
+      expect(await server.closed).toBe("closed");
+    },
+    60_000,
+  );
+  test.each(["headersTimeout", "requestTimeout"])(
+    "a pause does not count against %s",
+    async kind => {
+      using server = await start(kind, 350);
+      await server.ask("/fill/370", "", "GET / HTTP/1.1\r\n");
+      expect(await waits(() => server.send("Host: a\r\n\r\nGET / HTTP/1.1\r\n"))).toBe(true);
+      expect(await server.closed).toBe("closed");
+    },
+    60_000,
+  );
+
+  describe.each(["serve", "http"])("a server of %s", kind => {
+    test("keeps the clients that it has answered", async () => {
+      using server = await start(kind, 0, { BUN_STATIC_MEMORY_MB: "600" });
+      const clients = await times(16, server.connect);
+      const askAll = async (body = "") => new Set(await Promise.all(clients.map(client => client.ask("/", body))));
+      await askAll(Buffer.alloc(3e4, "a").toString());
+      for (const size of [570, 594]) await server.ask("/fill/" + size);
+      expect(await askAll()).toEqual(new Set(["ok"]));
+    }, 60_000);
+    test("stops waiting for itself", async () => {
+      using server = await start(kind, 0, { BUN_STATIC_MEMORY_MB: "1000" });
+      await server.ask("/fill/870");
+      let count = 0;
+      for (let n = 0; n < 12; n++) count += +(await waits(() => server.ask("/nest/22")));
+      expect(count).toBeLessThan(6);
+    }, 120_000);
+    test("collects without going past the limit", async () => {
+      using server = await start(kind, 0, { BUN_STATIC_MEMORY_MB: "1600" });
+      for (const path of ["/fill/1582", "/nest/1", "/nest/1"]) await server.ask(path);
+      expect(await server.ask("/within/1600")).toBe("ok");
+    }, 60_000);
+    test("lets no modest upload overtake the others again and again", async () => {
+      using server = await start(kind, 0, { BUN_STATIC_MEMORY_MB: "800" });
+      const clients = await times(64, server.connect);
+      await Promise.all(clients.map(client => client.ask("/")));
+      await server.ask("/fill/720");
+      const body = Buffer.alloc(6e4, "a").toString();
+      let [unserved, repeats] = [clients.length, 0];
+      async function upload({ ask }) {
+        for (await ask("/", body), unserved--; unserved; repeats++) await ask("/", body);
+      }
+      await Promise.all(clients.map(upload));
+      expect(repeats).toBeLessThan(4 * clients.length);
+    }, 60_000);
+  });
+
+  describe.skipIf(!Bun.which("cc") || without !== "inference")("in a control group", () => {
+    const lines = (sizes: object) =>
+      Object.entries({ first: 0, ...sizes }).reduce((text, [name, size]) => `${text}${name} ${size * MB}\n`, "");
+    const group = (limit: number, sizes = {}) => ({
+      "proc/self/cgroup": "0::/outer/inner\n",
+      "sys/fs/cgroup/outer/inner/memory.max": "max\n",
+      "sys/fs/cgroup/outer/memory.max": limit * MB + "\n",
+      "sys/fs/cgroup/outer/memory.stat": lines(sizes),
+    });
+    const older = (limit: number, sizes = {}) => ({
+      "proc/self/cgroup": "5:cpu:/\n4:memory:/of/the/host\n0::/\n",
+      "sys/fs/cgroup/memory/memory.limit_in_bytes": limit * MB + "\n",
+      "sys/fs/cgroup/memory/memory.stat": lines(sizes),
+    });
+    const startIn = (root: object) => start("serve", 0, { LD_PRELOAD: "./group.so", ROOT: String(root) });
+    function change(root: object, sizes: object) {
+      writeFileSync(root + "/next", lines(sizes));
+      renameSync(root + "/next", root + "/sys/fs/cgroup/outer/memory.stat");
+    }
+    test.each([
+      ["the limit of an outer group", true, group(400)],
+      ["a soft limit", true, { ...group(9000), "sys/fs/cgroup/outer/inner/memory.high": 400 * MB + "\n" }],
+      ["the limit of an older kind of container", true, older(400)],
+      ["a group that cannot be read", false, { "proc/self/cgroup": "0::/outer\n" }],
+      ["a limit that is nonsense", false, { ...group(400), "sys/fs/cgroup/outer/memory.max": "-1" }],
+      ["cached files", false, group(600, { file: 590, active_file: 590 })],
+      ["a limit that swap has outgrown", false, { ...group(400), "proc/self/status": "\nVmSwap:\t  500000 kB\n" }],
+    ])(
+      "clients wait for %s: %p",
+      async (_, expected, files) => {
+        using root = tempDir("bun-static-group", files);
+        using server = await startIn(root);
+        await server.ask("/fill/370");
+        expect(await waits(() => server.ask("/"))).toBe(expected);
+      },
+      60_000,
+    );
+    /** The group is read at most every 50 ms, and less often with much room. */
+    async function someWait(ask: () => Promise<string>) {
+      for (let n = 0; n < 10; n++) if ((await Bun.sleep(30), await waits(ask))) return true;
+      return false;
+    }
+    test.each([
+      ["uses", true, { anon: 580, active_anon: 580 }],
+      ["has freed lazily", false, { anon: 580, inactive_file: 245 }],
+    ])(
+      "heavy clients wait for what another process %s: %p",
+      async (_, expected, sizes) => {
+        using root = tempDir("bun-static-group", group(600));
+        using server = await startIn(root);
+        let size = (change(root, sizes), 335);
+        expect(await someWait(() => server.ask("/fill/" + (size += 2)))).toBe(expected);
+      },
+      60_000,
+    );
+    test("light clients do not wait for another process", async () => {
+      using root = tempDir("bun-static-group", group(600));
+      using server = await startIn(root);
+      for (let n = 0; n < 20000; n++) await server.ask("/");
+      change(root, { anon: 580, active_anon: 580 });
+      expect(await someWait(() => server.ask("/"))).toBe(false);
+    }, 60_000);
+    test("a pause ends if the buffers of sockets fill the memory", async () => {
+      using root = tempDir("bun-static-group", group(400));
+      using server = await startIn(root);
+      await server.ask("/fill/365");
+      setTimeout(change, 80, root, { anon: 365, active_anon: 365, sock: 20 });
+      expect(await waits(() => server.ask("/"))).toBe(false);
+    }, 60_000);
+  });
+});

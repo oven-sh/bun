@@ -1792,6 +1792,22 @@ describe("the BoringSSL error queue", () => {
     expect(await outcome(fail)).toEqual(expected);
   });
 
+  it.each([
+    ["size", 2, hasher => hasher.byteLength],
+    ["update", 0, hasher => hasher.update("data")],
+    ["digest", 0, hasher => hasher.digest()],
+    ["copy", 0, hasher => hasher.copy()],
+    ["hash", 0, () => Bun.CryptoHasher.hash("sha256", "data")],
+    ["copy with a key", 0, (_, hmac) => hmac.copy()],
+    ["new with a key", 0, () => new Bun.CryptoHasher("sha256", "key")],
+  ])("after %s of Bun.CryptoHasher has %d of 2 earlier failures left", (_, left, use) => {
+    const hashers = [new Bun.CryptoHasher("sha256"), new Bun.CryptoHasher("sha256", "key")];
+    putBoringSSLErrorForTesting();
+    putBoringSSLErrorForTesting();
+    use(...hashers);
+    expect(takeBoringSSLErrorQueueForTesting()).toHaveLength(left);
+  });
+
   it("does not lend a job's callback a failure from while the job ran", async () => {
     takeBoringSSLErrorQueueForTesting();
     const expected = await outcome(tinyRsaKeyPair);

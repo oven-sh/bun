@@ -129,6 +129,13 @@ pub(crate) fn lookup_ignore_case(bytes: &[u8]) -> Option<Algorithm> {
     ALGORITHM_MAP.get_ascii_case_insensitive(bytes).copied()
 }
 
+/// Empties this thread's list of BoringSSL errors. The peek is 0 only if it is empty already, which saves a walk over its 16 slots.
+pub(crate) fn clear_errors() {
+    if boringssl::ERR_peek_last_error() != 0 {
+        boringssl::ERR_clear_error();
+    }
+}
+
 impl EVP {
     pub(crate) fn algorithm(&self) -> Algorithm {
         self.algorithm
@@ -143,17 +150,16 @@ impl EVP {
     }
 
     pub(crate) fn reset(&mut self) {
-        // SAFETY: FFI into BoringSSL; ERR_clear_error has no preconditions. self.ctx was
-        // initialized in init() and remains valid for the lifetime of EVP; self.md is a
-        // static singleton. BoringSSL never reads the `ENGINE`.
+        clear_errors();
+        // SAFETY: self.ctx was initialized in init() and remains valid for the lifetime of
+        // EVP; self.md is a static singleton. BoringSSL never reads the `ENGINE`.
         unsafe {
-            boringssl::ERR_clear_error();
             let _ = boringssl::EVP_DigestInit_ex(&raw mut self.ctx, self.md, core::ptr::null_mut());
         }
     }
 
     pub(crate) fn hash(&mut self, input: &[u8], output: &mut Digest) -> Option<u32> {
-        boringssl::ERR_clear_error();
+        clear_errors();
         let mut outsize: c_uint = 0;
         // SAFETY: `input` is valid for its length, and every digest fits in a `Digest`.
         // BoringSSL never reads the `ENGINE`.
@@ -175,7 +181,7 @@ impl EVP {
     }
 
     pub(crate) fn r#final<'a>(&mut self, output: &'a mut [u8]) -> &'a mut [u8] {
-        boringssl::ERR_clear_error();
+        clear_errors();
         let output = &mut output[..self.size() as usize];
         // SAFETY: self.ctx is initialized with self.md, so this writes `size()` bytes.
         if unsafe {
@@ -195,10 +201,9 @@ impl EVP {
     }
 
     pub(crate) fn update(&mut self, input: &[u8]) {
-        // SAFETY: FFI into BoringSSL; ERR_clear_error has no preconditions. self.ctx is
-        // initialized; input.as_ptr() is valid for input.len() bytes.
+        clear_errors();
+        // SAFETY: self.ctx is initialized; input.as_ptr() is valid for input.len() bytes.
         unsafe {
-            boringssl::ERR_clear_error();
             let _ =
                 boringssl::EVP_DigestUpdate(&raw mut self.ctx, input.as_ptr().cast(), input.len());
         }
@@ -209,7 +214,7 @@ impl EVP {
     }
 
     pub(crate) fn copy(&self) -> Result<EVP, AllocError> {
-        boringssl::ERR_clear_error();
+        clear_errors();
         let mut new = EVP::init(self.algorithm, self.md);
         // SAFETY: FFI into BoringSSL; both new.ctx and self.ctx are initialized EVP_MD_CTX
         // values (new.ctx via EVP::init above, self.ctx via the invariant on EVP).

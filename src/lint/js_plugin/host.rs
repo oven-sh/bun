@@ -556,7 +556,7 @@ impl<'e> Host<'e> {
         }
         let positions = (0..).zip(enabled);
         let asked = positions.filter(|it| self.has_asked_for_types(&it.1.rule));
-        let extent = match (file.types.is_some(), all_kinds) {
+        let extent = match (file.is_checked(), all_kinds) {
             (false, _) => 0,
             (true, AllKinds::No) => 1,
             (true, AllKinds::Yes) => 2,

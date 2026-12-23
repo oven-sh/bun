@@ -529,6 +529,11 @@ impl<'a> File<'a> {
     /// True if the parser reported an error. Whether ESLint would reject the file depends on its parser. See
     /// `linter::parse_error`.
     #[inline]
+    pub fn has_decorators(&self) -> bool {
+        let is_decorator = |it: &hir::Modifier| matches!(it.kind, hir::ModifierKind::Decorator(_));
+        self.hir.modifiers.iter().any(is_decorator)
+    }
+
     pub fn has_parse_errors(&self) -> bool {
         self.has_parse_errors
     }

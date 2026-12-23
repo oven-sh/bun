@@ -1008,7 +1008,6 @@ impl Context<'_, '_> {
                 shared: shared.as_ref(),
                 compiler: compiler.as_ref(),
                 has_types_elsewhere: typed.is_some(),
-                is_asked: None,
             };
             let as_what = How::component(component, None, None);
             let prepare = |file: &File<'_>| {

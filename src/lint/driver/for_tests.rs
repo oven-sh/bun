@@ -190,7 +190,7 @@ impl Tester<'_> {
                     text: Some(case.code.to_vec()),
                 };
                 Some(
-                    typed::lint(context, environment, &[file], &|_| ())
+                    typed::lint(context, environment, &[file], None, &|_| ())
                         .pop()??
                         .messages,
                 )

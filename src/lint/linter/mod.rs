@@ -780,7 +780,7 @@ impl<S: RuleSet> Linter<S> {
         }
         // A comment turns on a rule that needs types. The file came without them because no rule of the config does.
         if !is_plain
-            && file.types.is_none()
+            && !file.is_checked()
             && options.can_lint_with_types
             && js_plugin::Host::hands_out_types(file)
             && (running.iter())
@@ -848,8 +848,8 @@ impl<S: RuleSet> Linter<S> {
         ) && !running_js.is_empty()
         {
             let can_have_types = js_plugin::Host::hands_out_types(file)
-                && (file.types.is_some() || options.can_lint_with_types);
-            let waits_for_types = can_have_types && file.types.is_none();
+                && (file.is_checked() || options.can_lint_with_types);
+            let waits_for_types = can_have_types && !file.is_checked();
             let needs_types = || LintResult {
                 status: LintStatus::NeedsTypes,
                 ..LintResult::default()

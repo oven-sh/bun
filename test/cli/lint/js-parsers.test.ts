@@ -12276,37 +12276,80 @@ test.skipIf(isWindows)(
   timeout,
 );
 
-// A program would read the `package.json` of its TypeScript, a FIFO that nobody writes to.
-test.skipIf(isWindows)(
-  "a component whose rules need no types is linted without a program",
-  async () => {
-    const files: Record<string, string> = {
-      ...besides(
-        ["components/used.svelte"],
-        `{ files: ["**/*.svelte"], plugins: { own }, rules: { "own/mark": "warn" } }`,
-        { project: "./private/gate.json" },
-      ),
-      "components/used.svelte": "<p>Text</p>\n",
-      "private/gate.json": JSON.stringify({ include: ["../components/*.svelte"] }),
-      "private/node_modules/typescript/index.js": "",
-    };
-    using dir = tempDir("bun-lint-js-parsers", files);
-    mkfifo(join(String(dir), "private/node_modules/typescript/package.json"));
-    await using proc = spawn({
-      cmd: [bunExe(), "lint", "-f", "json", "components/used.svelte"],
-      env: { ...env, ...lanes(1) },
-      cwd: String(dir),
-      stdout: "pipe",
-      stderr: "pipe",
-      timeout: timeout / 2,
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect(stderr).not.toContain("error:");
-    expect(summary(stdout)).toBe(markReport("used.svelte"));
-    expect(exitCode).toBe(0);
-  },
-  timeout,
-);
+// A program has the files of TypeScript's library. `--timing` says how many files were parsed.
+describe.concurrent("a program is only built if a rule needs it", () => {
+  const importsReport = (at: string) =>
+    `a.svelte.ts: 1:1 @typescript-eslint/consistent-type-imports All imports in the declaration are only used as types. Use \`import type\`. [fix ${at} " type"]`;
+  const onlyTypes = `import { Held } from "./held";\n`;
+  const decorated = `${onlyTypes}@Injectable()\nexport class A { constructor(private held: Held) {} }\n`;
+  const metadata = { experimentalDecorators: true, emitDecoratorMetadata: true };
+  const element = "export const element = () => HTMLElement;\n";
+  const reads = `{ create: ({ report, sourceCode }) => ({ ArrayExpression(node) {
+    const { program, getTypeAtLocation } = sourceCode.parserServices;
+    if (!program) throw new Error("You have used a rule which requires type information, but don't have parserOptions set to generate type information for this file. See https://tseslint.com/typed-linting for enabling linting with type information.\\nParser: (unknown)");
+    report({ node, message: String(getTypeAtLocation(node).getCallSignatures().length) });
+  } }) }`;
+  test.each([
+    ["a component without code", "a.svelte", "<p>Text</p>\n", {}, markReport("a.svelte"), false],
+    [
+      "a component with a store",
+      "a.svelte",
+      heldStore,
+      {},
+      `${markReport("a.svelte")}\n${storeReport("a.svelte")}`,
+      true,
+    ],
+    [
+      "a module",
+      "a.svelte.ts",
+      `${onlyTypes}export const a = (held: Held) => held;\n`,
+      {},
+      importsReport("6,6"),
+      false,
+    ],
+    ["a module with a decorator", "a.svelte.ts", decorated, {}, importsReport("6,6"), true],
+    ["a module with a decorator that emits metadata", "a.svelte.ts", decorated, metadata, "", true],
+    ["a file that uses a library of its project", "a.ts", element, { lib: ["esnext", "dom"] }, "", false],
+    [
+      "a file that uses another library",
+      "a.ts",
+      element,
+      {},
+      "a.ts: 1:30 no-undef 'HTMLElement' is not defined.",
+      false,
+    ],
+    ["a file whose plugin rule reads types", "a.ts", "export const a = [1];\n", {}, "a.ts: 1:18 own/reads 0", true],
+    ["a file whose plugin rule reads none", "a.ts", "export const a = 1;\n", {}, "", false],
+  ] as [string, string, string, object, string, boolean][])(
+    "%s",
+    async (_, name, text, options, reported, hasProgram) => {
+      const [parser, own] = name === "a.ts" ? ["ts", { "own/reads": "warn", "no-undef": "warn" }] : ["parser", {}];
+      const files: Record<string, string> = {
+        ...besides(
+          [],
+          `{ files: ["**/*.svelte"], plugins: { own }, rules: { "own/mark": "warn" } },
+          {
+            files: ["**/*.ts"],
+            languageOptions: { parser: ${parser}, parserOptions: { parser: ts, project: "./tsconfig.json" } },
+            plugins: { own: { rules: { reads: ${reads} } }, "@typescript-eslint": { meta: { name: "@typescript-eslint/eslint-plugin" } } },
+            rules: ${JSON.stringify({ "@typescript-eslint/consistent-type-imports": "warn", ...own })},
+          }`,
+        ),
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { strict: true, lib: ["esnext"], module: "esnext", moduleResolution: "bundler", ...options },
+          include: ["*.svelte", "*.ts"],
+        }),
+        "held.ts": "export interface Held {}\n",
+        [name]: text,
+      };
+      const result = await lint(files, ["-f", "json", "--timing", name], [], lanes(1));
+      expect(summary(result.raw)).toBe(reported);
+      expect(Number(/fast parser: (\d+) files/.exec(result.stderr)?.[1]) > 50).toBe(hasProgram);
+      expect(result.exitCode).toBe(0);
+    },
+    timeout,
+  );
+});
 
 // The block's program is built on the lane that is kept for the components.
 test.skipIf(isWindows)(

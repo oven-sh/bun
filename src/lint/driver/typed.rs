@@ -13,7 +13,7 @@
 //! aren't linted again.
 
 use crate::fs::LinkKind;
-use crate::lint::Context;
+use crate::lint::{Context, InProject};
 use crate::results::{Counts, FileResult};
 use crate::run::Environment;
 use bun_core::strings;
@@ -30,7 +30,7 @@ use bun_lint::linter::{
 use bun_sema::json::Json;
 use bun_sema::program::{FileId, Files};
 use bun_sema::resolve::{
-    CaseSensitivity, ScriptKind, inside, is_same_path, to_file_name_lower_case,
+    CaseSensitivity, Options, ScriptKind, inside, is_same_path, to_file_name_lower_case,
 };
 use bun_sema::util::{FxHashMap, FxHashSet};
 use bun_sema_driver::host::{AlreadyRead, Provided, as_read, from_native, is_bundled, to_native};
@@ -51,6 +51,9 @@ pub(crate) struct Typed<'t> {
 /// A file's lint result, and its text if that's needed.
 type Linted = (LintResult, Option<Vec<u8>>);
 
+/// The files that weren't linted because their rules may not need their project's program, by index.
+pub(crate) type LeftOut = Guarded<Vec<(usize, InProject)>>;
+
 /// Type checks the programs that `files` belong to and lints the files at `indices`. `None` for a file that's in no
 /// program, or that can't be linted there.
 fn check_and_lint(
@@ -60,6 +63,7 @@ fn check_and_lint(
     indices: &[usize],
     already_read: AlreadyRead,
     is_first_pass: bool,
+    left_out: Option<&LeftOut>,
 ) -> Vec<Option<Linted>> {
     // tsgolint picks each file's project itself. oxlint doesn't pass it `--tsconfig`.
     let (like_oxlint, others): (Vec<usize>, Vec<usize>) =
@@ -73,6 +77,7 @@ fn check_and_lint(
             already_read,
             Project::Nearest,
             is_first_pass,
+            left_out,
         )
         .0;
     }
@@ -88,6 +93,7 @@ fn check_and_lint(
             already_read,
             project,
             is_first_pass,
+            None,
         );
         let (mut in_no_project, mut has_unlinted) = (Vec::new(), false);
         for ((&at, linted_file), program_kind) in
@@ -445,6 +451,7 @@ fn check_and_lint_in(
     already_read: AlreadyRead,
     project: Project<'_>,
     is_first_pass: bool,
+    left_out: Option<&LeftOut>,
 ) -> (Vec<Option<Linted>>, Vec<ProgramKind>) {
     // What an earlier pass of `--fix`, or another program, couldn't check is checked again.
     {
@@ -483,6 +490,24 @@ fn check_and_lint_in(
     let program_globals: Guarded<Vec<(Vec<u8>, Arc<LoadedProgramGlobals>)>> =
         Guarded::new(Vec::new());
     let languages: Guarded<Vec<LanguageInProgram>> = Guarded::new(Vec::new());
+    let language_in = |at: usize, options: &Options| {
+        let config: &ResolvedConfig = files[indices[at]].config;
+        let mut known = languages.lock();
+        let is_this = |it: &&LanguageInProgram| {
+            std::ptr::eq(it.config, config) && it.project == options.config_path
+        };
+        if let Some(found) = known.iter().find(is_this) {
+            return found.language.as_ref().map(Arc::clone);
+        }
+        let made = config.language.with_libs_of_program(&options.libs);
+        let made = made.map(Arc::new);
+        known.push(LanguageInProgram {
+            config,
+            project: options.config_path.clone(),
+            language: made.as_ref().map(Arc::clone),
+        });
+        made
+    };
     let mut program_kinds = Guarded::new(vec![ProgramKind::InAProject; indices.len()]);
     let after_file = |checker: &mut bun_sema::check::Checker<'_, '_>, file: FileId| {
         let program = checker.p.files;
@@ -522,23 +547,7 @@ fn check_and_lint_in(
                 checks_javascript: it.checks_javascript,
             })
         }));
-        let language = (!infers).then(|| {
-            let mut known = languages.lock();
-            let is_this = |it: &&LanguageInProgram| {
-                std::ptr::eq(it.config, &raw const **config) && it.project == *project_of_file
-            };
-            if let Some(found) = known.iter().find(is_this) {
-                return found.language.as_ref().map(Arc::clone);
-            }
-            let made = config.language.with_libs_of_program(&program.options.libs);
-            let made = made.map(Arc::new);
-            known.push(LanguageInProgram {
-                config,
-                project: project_of_file.clone(),
-                language: made.as_ref().map(Arc::clone),
-            });
-            made
-        });
+        let language = (!infers).then(|| language_in(at, program.options));
         let language = language.flatten();
         let started = context.timing.now();
         let linted = bun_lint::types::with_file_and_modules(
@@ -590,6 +599,22 @@ fn check_and_lint_in(
             None => {}
         }
     };
+    let needs_program = |path: &[u8], options: &Options, case_sensitivity| {
+        let (Some(at), Some(left_out)) = (by_path.get(path, case_sensitivity), left_out) else {
+            return true;
+        };
+        let config = files[indices[at]].config;
+        let is_javascript = bun_sema::resolve::is_javascript(path);
+        if context.checks_types
+            || config.language.has_rule_that_requires_types
+            || config.language.infers_globals.is_for(is_javascript)
+        {
+            return true;
+        }
+        let language = language_in(at, options);
+        (left_out.lock()).push((indices[at], InProject { language }));
+        false
+    };
     let command_line = bun_sema_driver::parse_command_line(&[b"--skipLibCheck"], &environment.cwd);
     let paths: Vec<Vec<u8>> = indices
         .iter()
@@ -640,7 +665,7 @@ fn check_and_lint_in(
         uses_typescript_wording: false,
         after_file: Some(&after_file),
         after_commit: None,
-        needs_program: None,
+        needs_program: left_out.is_some().then_some(&needs_program),
     };
     let provided = Provided {
         already_read,
@@ -891,14 +916,15 @@ fn check_components_in(
         }
     };
     // Only that a project includes the component matters if its rules need no types.
-    let needs_program = |path: &[u8], case_sensitivity| match by_path.get(path, case_sensitivity) {
-        Some(at) if !components[at].needs_types => {
-            slots.lock()[at] = Slot::Passed;
-            on_result(at, Some(Ok(Vec::new())));
-            false
-        }
-        _ => true,
-    };
+    let needs_program =
+        |path: &[u8], _: &Options, case_sensitivity| match by_path.get(path, case_sensitivity) {
+            Some(at) if !components[at].needs_types => {
+                slots.lock()[at] = Slot::Passed;
+                on_result(at, Some(Ok(Vec::new())));
+                false
+            }
+            _ => true,
+        };
     // The watch program of `project` already enables JavaScript when finding roots. The project service uses the project's
     // options instead; `getJavaScriptParserOptions` enables JavaScript only after those roots have been found.
     let is_javascript = script_kind == ScriptKind::Js;
@@ -1284,6 +1310,7 @@ pub(crate) fn lint(
     context: &Context,
     environment: &Environment,
     files: &[Typed],
+    left_out: Option<&LeftOut>,
     on_circular_fixes: &dyn Fn(&[u8]),
 ) -> Vec<Option<FileResult>> {
     let mut done: Vec<Option<FileResult>> = files.iter().map(|_| None).collect();
@@ -1321,6 +1348,7 @@ pub(crate) fn lint(
             &pending,
             changed,
             is_first_pass,
+            left_out,
         );
         is_first_pass = false;
         let mut next = Vec::new();

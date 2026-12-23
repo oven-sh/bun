@@ -6,10 +6,10 @@ use crate::discover::{self, Status, Target};
 use crate::doctor::{self, Modules};
 use crate::format::{self, Format};
 use crate::inferred::Inferred;
-use crate::lint::{Context, elapsed};
+use crate::lint::{Context, InProject, elapsed};
 use crate::results::{Counts, FileResult};
 use crate::suppressions::{self, Saved, Suppressions};
-use crate::typed::{self, Typed};
+use crate::typed::{self, LeftOut, Typed};
 use crate::{Linter, explain, fs, git, paths};
 use bstr::BStr;
 use bun_collections::index_sort;
@@ -391,7 +391,6 @@ fn needs(target: &Target, typed_by_comments: &FxHashSet<&[u8]>) -> Needs {
         }
         _ => {}
     }
-    let mut on = (config.js_rules.iter()).filter(|it| it.severity != Severity::Off);
     let route = target.route();
     if route == Route::Language {
         return Needs::Nothing;
@@ -399,6 +398,13 @@ fn needs(target: &Target, typed_by_comments: &FxHashSet<&[u8]>) -> Needs {
     if route != Route::Native && config.language.wants_types && !is_component {
         return Needs::Program;
     }
+    needs_for_rules(target, config)
+}
+
+/// What the JavaScript rules of `config` need.
+fn needs_for_rules(target: &Target, config: &ResolvedConfig) -> Needs {
+    let mut on = (config.js_rules.iter()).filter(|it| it.severity != Severity::Off);
+    let route = target.route();
     let processor = config
         .processor_location
         .as_ref()
@@ -917,7 +923,7 @@ impl Run<'_> {
                 text: Some(text.clone()),
             };
             if let Some(Some(result)) =
-                typed::lint(context, self.environment, &[file], &on_circular_fixes).pop()
+                typed::lint(context, self.environment, &[file], None, &on_circular_fixes).pop()
             {
                 return Ok(Linted {
                     results: vec![result],
@@ -931,6 +937,7 @@ impl Run<'_> {
                 &path,
                 text.clone(),
                 config,
+                None,
                 &on_circular_fixes,
             );
             let file = Typed {
@@ -939,7 +946,7 @@ impl Run<'_> {
                 text: Some(text.clone()),
             };
             let result = without_types.or_else(|| {
-                typed::lint(context, self.environment, &[file], &on_circular_fixes).pop()?
+                typed::lint(context, self.environment, &[file], None, &on_circular_fixes).pop()?
             });
             if let Some(result) = result {
                 return Ok(Linted {
@@ -1183,17 +1190,30 @@ impl Run<'_> {
         (context.js_plugins).expect(count, size, typed.count(), pool.threads());
         (context.js_plugins).may_need_realm(may_need_realm.map(|it| it.size).sum());
         let mut in_no_program: FxHashSet<&[u8]> = FxHashSet::default();
+        // These wait for types only if a rule asks for them.
+        let mut in_project: FxHashMap<&[u8], InProject> = FxHashMap::default();
         if !with_types.is_empty() {
             if !is_oxlint {
                 loader.advise_about_typescript();
             }
             let (targets, files): (Vec<&Target>, Vec<Typed>) = with_types.into_iter().unzip();
-            let linted = typed::lint(context, self.environment, &files, &on_circular_fixes);
+            let mut left_out = LeftOut::new(Vec::new());
+            let linted = typed::lint(
+                context,
+                self.environment,
+                &files,
+                (!(self.options.fix || self.options.fix_dry_run)).then_some(&left_out),
+                &on_circular_fixes,
+            );
+            let left_out = std::mem::take(left_out.get_mut()).into_iter();
+            in_project.extend(left_out.map(|(index, it)| (&targets[index].path[..], it)));
             for (target, result) in targets.into_iter().zip(linted) {
                 match result {
                     Some(result) => results.push(result),
                     None => {
-                        in_no_program.insert(&target.path);
+                        if !in_project.contains_key(&target.path[..]) {
+                            in_no_program.insert(&target.path);
+                        }
                         without_types.push(target);
                     }
                 }
@@ -1201,6 +1221,12 @@ impl Run<'_> {
             results.append(&mut context.invalid_tsconfigs.lock().results);
         }
         phases.checking = started.elapsed().as_secs_f64();
+        let needs = |target: &Target| match &target.status {
+            Status::Matched(config) if in_project.contains_key(&target.path[..]) => {
+                needs_for_rules(target, config)
+            }
+            _ => needs(target),
+        };
 
         let started = Instant::now();
         // Slowest first, so no thread starts a slow file when the others are nearly done: files that need JavaScript,
@@ -1265,7 +1291,8 @@ impl Run<'_> {
         };
         let lint = |target: &Target| {
             let waiting = can_get_types(target).then_some(&waiting_for_types);
-            match context.lint_file(target, &on_circular_fixes, waiting) {
+            let project = in_project.get(&target.path[..]);
+            match context.lint_file(target, project, &on_circular_fixes, waiting) {
                 Ok(Some(result)) => results.lock().push(result),
                 Ok(None) => {}
                 Err(error) => {
@@ -1377,11 +1404,11 @@ impl Run<'_> {
                 text: None,
             });
             let files: Vec<Typed> = files.collect();
-            let linted = typed::lint(context, self.environment, &files, &on_circular_fixes);
+            let linted = typed::lint(context, self.environment, &files, None, &on_circular_fixes);
             for (&(target, _), result) in waiting.iter().zip(linted) {
                 // A file that's in no program is linted without the rule.
                 let result = result.map_or_else(
-                    || context.lint_file(target, &on_circular_fixes, None),
+                    || context.lint_file(target, None, &on_circular_fixes, None),
                     |it| Ok(Some(it)),
                 )?;
                 results.get_mut().extend(result);

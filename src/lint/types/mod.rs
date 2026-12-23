@@ -397,6 +397,11 @@ impl<'a> File<'a> {
         self.query(|it| it.was_flow_analysis_ever_disabled())
     }
 
+    /// True if the file is part of a checked program, and nothing [stands in](Checker::standing_in) for the checker.
+    pub(crate) fn is_checked(&self) -> bool {
+        (self.types.as_ref()).is_some_and(|checker| checker.is_asked.is_none())
+    }
+
     /// The file's id in the program.
     #[inline]
     pub(crate) fn id_in_program(&self) -> FileId {

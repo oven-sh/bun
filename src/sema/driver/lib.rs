@@ -1983,9 +1983,9 @@ pub struct Request<'a> {
     pub after_file: Option<&'a (dyn Fn(&mut bun_sema::check::Checker<'_, '_>, FileId) + Sync)>,
     /// Called once a file's visit is committed: from then on [`Request::after_file`] isn't called for it again.
     pub after_commit: Option<&'a (dyn Fn(&Files<'_>, FileId) + Sync)>,
-    /// Called with the path of each file of `paths` that belongs to a project whose configuration has no errors. If it
-    /// returns false, the file isn't checked, and a project without any other file isn't loaded.
-    pub needs_program: Option<&'a (dyn Fn(&[u8], CaseSensitivity) -> bool + Sync)>,
+    /// Called for each file of `paths` that belongs to a project whose configuration has no errors, with its path and the
+    /// project's options. If it returns false, the file isn't checked, and a project without any other file isn't loaded.
+    pub needs_program: Option<&'a (dyn Fn(&[u8], &Options, CaseSensitivity) -> bool + Sync)>,
     /// Called with the loaded program, before any of it is checked.
     #[cfg(test)]
     pub loaded: Option<&'a (dyn Fn(&Program) + Sync)>,
@@ -3396,8 +3396,10 @@ fn check_paths(disk: &host::Disk, request: &Request) -> Report {
     if let Some(needs_program) = request.needs_program {
         for (owner, extent, files) in &mut by_project {
             let project = (owner.as_ref()).and_then(|it| projects.load(disk, request, it));
-            if *extent == Extent::Project && project.is_some_and(|it| it.errors.is_empty()) {
-                files.retain(|it| needs_program(it, case_sensitivity));
+            if let Some(project) = project.filter(|it| it.errors.is_empty())
+                && *extent == Extent::Project
+            {
+                files.retain(|it| needs_program(it, &project.options, case_sensitivity));
             }
         }
     }

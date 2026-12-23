@@ -311,9 +311,9 @@ impl Context<'_, '_> {
             shared: None,
             compiler: None,
             has_types_elsewhere: false,
-            is_asked: Some(&is_asked),
         };
-        let as_what = How::component(component, None, None);
+        let mut as_what = How::component(component, None, None);
+        as_what.is_asked = Some(&is_asked);
         let mut is_silent = false;
         let (path, text) = (&program.path, &program.lowered.text);
         self.parse(path, text, &program.config, &as_what, &mut |file| {

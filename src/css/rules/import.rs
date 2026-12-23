@@ -174,6 +174,7 @@ pub fn rule_to_css(
     conditions: Option<&ImportConditions>,
     dest: &mut Printer,
 ) -> Result<(), PrintErr> {
+    dest.add_external_import(url, bun_ast::ImportKind::At);
     dest.write_str("@import ")?;
     dest.serialize_string(url)?;
 

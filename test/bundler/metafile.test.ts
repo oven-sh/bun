@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import * as esbuild from "esbuild";
 import { tempDir } from "harness";
 import { statSync } from "node:fs";
 import { basename, isAbsolute, join } from "node:path";
@@ -813,24 +814,202 @@ describe.concurrent("metafile outputs", () => {
       imports: [],
       exports: [],
     });
-    // Pages preload the imports of an output as modules.
+    // An asset is no import of an output: a page that preloads the imports that are not external loads only modules.
     expect([outputs["./a.js"].imports, outputs["./a.css"].imports]).toEqual([[], []]);
     expect(outputs["./a.js"].inputs["x.png"].bytesInOutput).toBe(`var x_default="/a/long/public/path/x.png";`.length);
     expect(outputs["./a.css"].inputs["a.css"].bytesInOutput).toBe(outputs["./a.css"].bytes - "\n".length);
     expect(markdown).not.toMatch(/Loads these chunks|Code-split chunks/);
   });
 
-  test("an output of a bundle only imports other outputs", async () => {
+  const external = (kind: string, ...paths: string[]) => paths.map(path => ({ path, kind, external: true }));
+  const chunk = (kind: string, ...paths: string[]) => paths.map(path => ({ path, kind }));
+
+  // https://github.com/oven-sh/bun/issues/51589
+  test("an output lists the external imports in its code", async () => {
+    using dir = tempDir("metafile-external-imports", {
+      "a.js": `import { rows } from "./shared.js"; console.log("a", rows);`,
+      "b.js": `import { rows } from "./shared.js"; console.log("b", rows);`,
+      "c.js": `import table from "table"; console.log("c", table, () => import("lazy"));`,
+      "shared.js": `import table from "table"; export const rows = [table];`,
+    });
+    const { outputs, metafile } = await Bun.build({
+      entrypoints: ["a.js", "b.js", "c.js"].map(path => join(String(dir), path)),
+      external: ["table", "lazy"],
+      splitting: true,
+      metafile: true,
+    });
+    const scanner = new Bun.Transpiler({ loader: "js" });
+    for (const output of outputs) {
+      const listed = metafile!.outputs[output.path].imports.map(it => (it.external ? it.path : basename(it.path)));
+      expect(listed).toEqual(scanner.scanImports(await output.text()).map(it => basename(it.path)));
+    }
+    expect(metafile!.outputs["./c.js"].imports).toEqual([
+      ...external("import-statement", "table"),
+      ...external("dynamic-import", "lazy"),
+    ]);
+  });
+
+  const everyKindOfImport = `
+    import a from "a";
+    import { a2 } from "a";
+    import * as ns from "ns";
+    export * from "star";
+    export { from } from "from";
+    import "bare";
+    const required = require("required");
+    const resolved = require.resolve("resolved");
+    const dynamic = import("dynamic");
+    console.log(a, a2, ns, required, resolved, dynamic);`;
+  const statements = ["a", "a", "ns", "star", "from", "bare"];
+
+  test.each([
+    ["esm", [...external("import-statement", ...statements), ...external("require-call", "required")]],
+    // Each import statement is a call of require() in the output.
+    ["iife", external("require-call", ...statements, "required")],
+    ["cjs", [...external("require-call", ...statements, "required"), ...external("require-resolve", "resolved")]],
+  ] as const)("an output lists external imports by what the %s code does, like esbuild", async (format, expected) => {
+    using dir = tempDir("metafile-external-kinds", { "a.js": everyKindOfImport });
+    const entry = join(String(dir), "a.js");
+    const options = { packages: "external", format, metafile: true } as const;
+    const ours = await Bun.build({ ...options, entrypoints: [entry], target: "browser" });
+    const theirs = await esbuild.build({ ...options, entryPoints: [entry], bundle: true, write: false, outdir: "out" });
+    const imports = [...expected, ...external("dynamic-import", "dynamic")];
+    expect(Object.values(theirs.metafile.outputs)[0].imports).toEqual(imports);
+    expect(Object.values(ours.metafile!.outputs)[0].imports).toEqual(imports);
+  });
+
+  test("an output lists the import that the bundler adds for require()", async () => {
+    const flags = ["a.js", "--packages=external", "--target=node"];
+    const { outputs, markdown } = await build({ "a.js": `require("a")` }, ...flags);
+    expect(outputs["./a.js"].imports).toEqual([
+      ...external("import-statement", "node:module"),
+      ...external("require-call", "a"),
+    ]);
+    // An external import is no chunk.
+    expect(markdown).not.toMatch(/Loads these chunks|Code-split chunks/);
+  });
+
+  test("an output does not list an import that is not in its code", async () => {
+    const { inputs, outputs } = await build(
+      {
+        "a.ts": `
+          import { Type } from "type";
+          import { file } from "bun";
+          import { no } from "./no.ts";
+          import asset from "./asset.png";
+          import copied from "./copied.copy";
+          let value: Type = no ? require("folded") : require("kept");
+          console.log(value, file, asset, copied, import("./split.ts"));`,
+        "no.ts": `export const no = false;`,
+        "split.ts": `export default import("split");`,
+        "asset.png": "1",
+        "copied.copy": "2",
+      },
+      ...["a.ts", "--packages=external", "--target=bun", "--splitting", "--loader=.copy:copy", "--minify-restructure"],
+      "--chunk-naming=[name].[ext]",
+    );
+    expect(inputs["a.ts"].imports.map(it => it.path)).toContainValues(["type", "bun", "folded", "kept"]);
+    expect(outputs["./a.js"].imports).toEqual([
+      ...chunk("dynamic-import", "./split.js"),
+      ...external("require-call", "kept"),
+    ]);
+    expect(outputs["./split.js"].imports).toEqual(external("dynamic-import", "split"));
+  });
+
+  test("an output does not list a file of the bundle that it resolves or copies", async () => {
     const { outputs } = await build(
       {
-        "a.ts": `import "a"; require("b"); import("c");`,
-        "b.css": `@import "https://example.com/a.css" print; a { background: url(https://example.com/b.png) }`,
+        "a.js": `import "./a.css"; console.log(require.resolve("./bundled.cjs"), require.resolve("external"));`,
+        "bundled.cjs": `module.exports = 1;`,
+        "a.css": `@import "./copied.copy"; @import "./b.css" print;`,
+        "b.css": `@import "./copied.copy" screen; @import "./c.css" screen;`,
+        // The rule that wraps this one for the second set of conditions is in a base64 URL.
+        "c.css": `@import "./copied.copy" supports(selector(${Array(100).fill("#a")}));`,
+        "copied.copy": `a { top: 0 }`,
       },
-      ...["a.ts", "b.css", "--packages=external", "--target=node"],
+      ...["a.js", "--external=external", "--format=cjs", "--loader=.copy:copy"],
     );
-    expect([outputs["./a.js"].imports, outputs["./b.css"].imports]).toEqual([[], []]);
-    expect(Object.keys(outputs["./b.css"].inputs)).toEqual(["b.css"]);
+    expect(outputs["./a.js"].imports).toEqual(external("require-resolve", "external"));
+    expect(outputs["./a.css"].imports).toEqual([]);
   });
+
+  test("an external import has the path that is in the code", async () => {
+    using dir = tempDir("metafile-external-path", {
+      "a.js": `import "./b.js"; import("rewritten");`,
+      "b.js": `f()`,
+    });
+    const [a, b] = ["a.js", "b.js"].map(path => join(String(dir), path));
+    const { outputs, metafile } = await Bun.build({
+      entrypoints: [a, b],
+      external: [b],
+      metafile: true,
+      plugins: [
+        {
+          name: "rewrite",
+          setup(build) {
+            build.onResolve({ filter: /^rewritten$/ }, () => ({ path: "https://example.com/x.js", external: true }));
+          },
+        },
+      ],
+    });
+    // "./b.js" is also the key of another output. Only `external` tells that this entry is not that output.
+    expect(Object.keys(metafile!.outputs)).toEqual(["./a.js", "./b.js"]);
+    expect(metafile!.outputs["./a.js"].imports).toEqual([
+      ...external("import-statement", "./b.js"),
+      ...external("dynamic-import", "https://example.com/x.js"),
+    ]);
+    const code = await outputs[0].text();
+    expect(new Bun.Transpiler().scanImports(code).map(it => it.path)).toEqual(["./b.js", "https://example.com/x.js"]);
+  });
+
+  test("an entry point lists the external modules that it exports again from a shared chunk", async () => {
+    const files = { "a.js": `export * from "star"; export const a = 1;`, "b.js": `import { a } from "./a.js"; f(a);` };
+    const { outputs } = await build(files, "a.js", "b.js", "--splitting", "--external=star");
+    const [shared] = outputs["./b.js"].imports;
+    expect(outputs["./a.js"].imports).toEqual([shared, ...external("import-statement", "star")]);
+    expect(outputs[shared.path].imports).toEqual(external("import-statement", "star"));
+  });
+
+  test("a stylesheet lists its external @import rules and URLs", async () => {
+    const example = (path: string) => `https://example.com/${path}`;
+    const { outputs } = await build(
+      {
+        "a.css": `
+          @import "${example("a.css")}" print;
+          @import "./b.css" screen;
+          a { background: url(${example("a.png")}) }
+          c { background: url(./asset.png) }`,
+        "b.css": `@import "${example("b.css")}" print; b { background: url(${example("b.png")}) }`,
+        "asset.png": "1",
+      },
+      "a.css",
+    );
+    expect(outputs["./a.css"].imports).toEqual([
+      ...external("import-rule", example("a.css")),
+      // Its two sets of conditions take two rules.
+      ...external("import-rule", `data:text/css,@import "${example("b.css")}" print;`),
+      ...external("url-token", example("b.png"), example("a.png")),
+    ]);
+    expect(Object.keys(outputs["./a.css"].inputs)).toEqual(["b.css", "a.css"]);
+  });
+
+  test.each([[[]], [["--minify-syntax"]], [["--minify-syntax", "--line-limit=40"]]])(
+    "a stylesheet lists the URL of each rule that is left %j",
+    async flags => {
+      const rule = (name: string) => `.${name} { background: url(https://example.com/${name}.png) }`;
+      const files = {
+        "a.css": `@import "./b.css"; @import "./c.css";`,
+        "b.css": ["a", "k1", "b", "k2"].map(rule).join("\n"),
+        "c.css": ["a", "b", "z"].map(rule).join("\n"),
+      };
+      const { outputs } = await build(files, "a.css", ...flags);
+      // --minify-syntax removes the rules of b.css that c.css repeats.
+      const names = flags.length ? ["k1", "k2", "a", "b", "z"] : ["a", "k1", "b", "k2", "a", "b", "z"];
+      expect(outputs["./a.css"].imports).toEqual(
+        external("url-token", ...names.map(name => `https://example.com/${name}.png`)),
+      );
+    },
+  );
 
   test("identical assets are one output", async () => {
     const files = { "a.js": `f(require("./b/x.png"), require("./c/x.png"))`, "b/x.png": "x", "c/x.png": "x" };
@@ -907,7 +1086,7 @@ describe.concurrent("metafile outputs", () => {
     expect(inputs[abs("a.js")].imports.map(it => it.path)).toEqual([abs("a.css"), abs("out/b.js"), "ext"]);
     expect(outputs[abs("out/a.js")]).toMatchObject({
       inputs: { [abs("a.js")]: {} },
-      imports: [{ path: abs("out/b.js") }],
+      imports: [{ path: abs("out/b.js") }, { path: "ext", external: true }],
       entryPoint: abs("a.js"),
       cssBundle: abs("out/a.css"),
     });

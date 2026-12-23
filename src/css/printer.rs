@@ -95,6 +95,13 @@ pub struct Mapping {
     pub original_column: u32,
 }
 
+/// A `url()` or an `@import` in the output, of a file that is not in the bundle.
+pub struct ExternalImport {
+    pub generated_offset: usize,
+    pub path: Box<[u8]>,
+    pub kind: bun_ast::ImportKind,
+}
+
 #[derive(Clone, Copy)]
 pub struct ImportInfo<'a> {
     pub import_records: &'a [ImportRecord<'a>],
@@ -129,6 +136,8 @@ pub struct Printer<'a> {
     pub dest: &'a mut dyn Write,
     /// Set this to collect what a source map needs.
     pub mappings: Option<&'a mut Vec<Mapping>>,
+    /// Set this to collect them, in the order of the output.
+    pub external_imports: Option<&'a mut Vec<ExternalImport>>,
     legal_comments: LegalComments,
     /// Comments are not rules, so that they do not keep the rules around them from merging.
     unprinted_legal_comments: &'a [LegalComment<'a>],
@@ -232,6 +241,17 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// `path` is printed next.
+    pub(crate) fn add_external_import(&mut self, path: &[u8], kind: bun_ast::ImportKind) {
+        if let Some(external_imports) = &mut self.external_imports {
+            external_imports.push(ExternalImport {
+                generated_offset: Self::get_written_amt(self.dest),
+                path: path.into(),
+                kind,
+            });
+        }
+    }
+
     /// Add an error related to std lib fmt errors
     pub(crate) fn add_fmt_error(&mut self) -> PrintErr {
         self.error_kind = Some(css::PrinterError {
@@ -269,6 +289,7 @@ impl<'a> Printer<'a> {
         Printer {
             dest,
             mappings: None,
+            external_imports: None,
             legal_comments: options.legal_comments,
             line_limit: options.line_limit,
             unprinted_legal_comments: &[],
@@ -311,14 +332,14 @@ impl<'a> Printer<'a> {
         Err(self.add_no_import_record_error())
     }
 
-    /// The second value tells whether the URL is a placeholder, which the bundler replaces with
-    /// the path of the copied file after printing.
+    /// The URL to print for an import record. The second value tells whether it is a placeholder,
+    /// which the bundler replaces with the path of the copied file after printing.
     #[inline]
     pub(crate) fn get_import_record_url(
         &mut self,
         import_record_idx: u32,
     ) -> PrintResult<(&'a [u8], bool)> {
-        let Some(import_info) = &self.import_info else {
+        let Some(import_info) = self.import_info else {
             return Err(self.add_no_import_record_error());
         };
         let record = &import_info.import_records[import_record_idx as usize];
@@ -364,6 +385,9 @@ impl<'a> Printer<'a> {
             }
         }
         // External URL stays as-is
+        if !record.source_index.is_valid() {
+            self.add_external_import(record.path.text, record.kind);
+        }
         Ok((record.path.text, false))
     }
 }

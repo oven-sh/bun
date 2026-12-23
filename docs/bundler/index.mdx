@@ -1842,7 +1842,11 @@ interface BuildMetafile {
       inputs: {
         [path: string]: { bytesInOutput: number };
       };
-      imports: Array<{ path: string; kind: ImportKind }>;
+      imports: Array<{
+        path: string;
+        kind: ImportKind;
+        external?: boolean; // An import in the code of this file of a module that is not in the bundle
+      }>;
       exports: string[];
       entryPoint?: string;
       cssBundle?: string; // Associated CSS file for JS entry points
@@ -1850,6 +1854,8 @@ interface BuildMetafile {
   };
 }
 ```
+
+In `outputs`, `imports` lists the other chunks that the file loads, and then each import in its code of a module that is not in the bundle (a package made external, a Node.js built-in module, an `@import` of a URL). Such an entry has `external: true`, and its `path` is the specifier in the code, not an output file. Check `external` before you look up `path` in `outputs`.
 
 ## Outputs
 

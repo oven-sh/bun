@@ -354,8 +354,8 @@ static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
   if (to <= page_top) return;
   if (UNLIKELY(uses_spans)) purge_spans(to - page_top);
   // Zeroed memory often stays untouched, and the next cell would bring in all of its huge page. That matters in a small heap, and in one of such buffers.
-  if (u64 last = (to - 1) * PAGE & -HUGE_PAGE; HAS_PARTS && last >= page_top * PAGE)
-    if ((zeroed && last < HEAP + program.heap_size + state.gap + 8 * HUGE_PAGE) || (to - from < PER_HUGE_PAGE && has_blank_buffers())) madvise((P)last, HUGE_PAGE, MADV_NOHUGEPAGE);
+  if (u64 last = (to - 1) * PAGE & -HUGE_PAGE; last >= page_top * PAGE)
+    if ((HAS_PARTS && zeroed && last < HEAP + program.heap_size + state.gap + 8 * HUGE_PAGE) || (to - from < PER_HUGE_PAGE && has_blank_buffers())) madvise((P)last, HUGE_PAGE, MADV_NOHUGEPAGE);
   for (u64 first = std::max((page_top + PER_HUGE_PAGE - 1) & -PER_HUGE_PAGE, small_pages.from); first < std::min(to, small_pages.to); first += PER_HUGE_PAGE)
     reach_huge_page(first, to, zeroed);
   // One call is cheaper than a fault for each. A tiny heap would not use all that it brings in.

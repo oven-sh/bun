@@ -131,7 +131,7 @@ impl Rule for DynamicImportChunkname {
     fn validate(options: &Options) -> Result<(), Vec<u8>> {
         match Regex::new(&chunk_substr_format(options), "") {
             Ok(_) => Ok(()),
-            Err(error) => Err(error.message.into_bytes()),
+            Err(error) => Err(error.to_string().into_bytes()),
         }
     }
 

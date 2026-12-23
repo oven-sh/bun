@@ -61,14 +61,49 @@ fn without_comments(text: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The error, and how much of the text was read.
-type Failure = (&'static str, usize);
+type Failure = (ErrorCode, usize);
 
-const EOF_IN_VALUE: &str = "EOF while parsing a value";
-const EOF_IN_OBJECT: &str = "EOF while parsing an object";
-const EOF_IN_STRING: &str = "EOF while parsing a string";
-const INVALID_NUMBER: &str = "invalid number";
-const NO_KEY: &str = "key must be a string";
-const LONE_SURROGATE: &str = "lone leading surrogate in hex escape";
+#[derive(Copy, Clone, PartialEq, Eq, Debug, thiserror::Error)]
+pub enum ErrorCode {
+    #[error("control character (\\u0000-\\u001F) found while parsing a string")]
+    ControlCharacterWhileParsingString,
+    #[error("EOF while parsing a list")]
+    EofWhileParsingList,
+    #[error("EOF while parsing an object")]
+    EofWhileParsingObject,
+    #[error("EOF while parsing a string")]
+    EofWhileParsingString,
+    #[error("EOF while parsing a value")]
+    EofWhileParsingValue,
+    #[error("expected `:`")]
+    ExpectedColon,
+    #[error("expected `,` or `]`")]
+    ExpectedListCommaOrEnd,
+    #[error("expected `,` or `}}`")]
+    ExpectedObjectCommaOrEnd,
+    #[error("expected ident")]
+    ExpectedSomeIdent,
+    #[error("expected value")]
+    ExpectedSomeValue,
+    #[error("invalid escape")]
+    InvalidEscape,
+    #[error("invalid number")]
+    InvalidNumber,
+    #[error("key must be a string")]
+    KeyMustBeAString,
+    #[error("lone leading surrogate in hex escape")]
+    LoneLeadingSurrogateInHexEscape,
+    #[error("number out of range")]
+    NumberOutOfRange,
+    #[error("recursion limit exceeded")]
+    RecursionLimitExceeded,
+    #[error("trailing characters")]
+    TrailingCharacters,
+    #[error("trailing comma")]
+    TrailingComma,
+    #[error("unexpected end of hex escape")]
+    UnexpectedEndOfHexEscape,
+}
 
 /// `serde_json::Deserializer`, reduced to the parts that reject input.
 struct Reader<'t> {
@@ -89,12 +124,12 @@ impl Reader<'_> {
     }
 
     /// An error about the next byte.
-    fn peek_error<T>(&self, why: &'static str) -> Result<T, Failure> {
+    fn peek_error<T>(&self, why: ErrorCode) -> Result<T, Failure> {
         Err((why, self.text.len().min(self.at + 1)))
     }
 
     /// An error about the last byte read.
-    fn error<T>(&self, why: &'static str) -> Result<T, Failure> {
+    fn error<T>(&self, why: ErrorCode) -> Result<T, Failure> {
         Err((why, self.at))
     }
 
@@ -108,7 +143,7 @@ impl Reader<'_> {
 
     fn value(&mut self) -> Result<(), Failure> {
         let Some(first) = self.parse_whitespace() else {
-            return self.peek_error(EOF_IN_VALUE);
+            return self.peek_error(ErrorCode::EofWhileParsingValue);
         };
         match first {
             b'n' => self.ident(b"ull"),
@@ -126,7 +161,7 @@ impl Reader<'_> {
             b'[' | b'{' => {
                 self.remaining_depth -= 1;
                 if self.remaining_depth == 0 {
-                    return self.peek_error("recursion limit exceeded");
+                    return self.peek_error(ErrorCode::RecursionLimitExceeded);
                 }
                 self.at += 1;
                 match first {
@@ -136,7 +171,7 @@ impl Reader<'_> {
                 self.remaining_depth += 1;
                 Ok(())
             }
-            _ => self.peek_error("expected value"),
+            _ => self.peek_error(ErrorCode::ExpectedSomeValue),
         }
     }
 
@@ -145,8 +180,8 @@ impl Reader<'_> {
         self.at += 1;
         for &expected in rest {
             match self.next() {
-                None => return self.error(EOF_IN_VALUE),
-                Some(byte) if byte != expected => return self.error("expected ident"),
+                None => return self.error(ErrorCode::EofWhileParsingValue),
+                Some(byte) if byte != expected => return self.error(ErrorCode::ExpectedSomeIdent),
                 Some(_) => {}
             }
         }
@@ -166,20 +201,20 @@ impl Reader<'_> {
     fn number(&mut self) -> Result<(), Failure> {
         let start = self.at;
         match self.next() {
-            None => return self.error(EOF_IN_VALUE),
+            None => return self.error(ErrorCode::EofWhileParsingValue),
             Some(b'0') if self.peek().is_some_and(|it| it.is_ascii_digit()) => {
-                return self.peek_error(INVALID_NUMBER);
+                return self.peek_error(ErrorCode::InvalidNumber);
             }
             Some(b'0') => {}
             Some(b'1'..=b'9') => _ = self.digits(),
-            Some(_) => return self.error(INVALID_NUMBER),
+            Some(_) => return self.error(ErrorCode::InvalidNumber),
         }
         if self.peek() == Some(b'.') {
             self.at += 1;
             if self.digits() == 0 {
                 return self.peek_error(match self.peek() {
-                    Some(_) => INVALID_NUMBER,
-                    None => EOF_IN_VALUE,
+                    Some(_) => ErrorCode::InvalidNumber,
+                    None => ErrorCode::EofWhileParsingValue,
                 });
             }
         }
@@ -189,8 +224,10 @@ impl Reader<'_> {
                 self.at += 1;
             }
             match self.next() {
-                None => return self.error(EOF_IN_VALUE),
-                Some(byte) if !byte.is_ascii_digit() => return self.error(INVALID_NUMBER),
+                None => return self.error(ErrorCode::EofWhileParsingValue),
+                Some(byte) if !byte.is_ascii_digit() => {
+                    return self.error(ErrorCode::InvalidNumber);
+                }
                 Some(_) => _ = self.digits(),
             }
         }
@@ -199,7 +236,7 @@ impl Reader<'_> {
             .ok()
             .and_then(|it| it.parse::<f64>().ok());
         match number {
-            Some(it) if it.is_infinite() => self.error("number out of range"),
+            Some(it) if it.is_infinite() => self.error(ErrorCode::NumberOutOfRange),
             _ => Ok(()),
         }
     }
@@ -208,12 +245,11 @@ impl Reader<'_> {
     fn string(&mut self) -> Result<(), Failure> {
         loop {
             match self.next() {
-                None => return self.error(EOF_IN_STRING),
+                None => return self.error(ErrorCode::EofWhileParsingString),
                 Some(b'"') => return Ok(()),
                 Some(b'\\') => self.escape()?,
                 Some(0..=0x1F) => {
-                    let why = "control character (\\u0000-\\u001F) found while parsing a string";
-                    return self.error(why);
+                    return self.error(ErrorCode::ControlCharacterWhileParsingString);
                 }
                 Some(_) => {}
             }
@@ -223,28 +259,28 @@ impl Reader<'_> {
     /// Starts after the backslash.
     fn escape(&mut self) -> Result<(), Failure> {
         match self.next() {
-            None => self.error(EOF_IN_STRING),
+            None => self.error(ErrorCode::EofWhileParsingString),
             Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => Ok(()),
             Some(b'u') => match self.hex()? {
-                0xDC00..=0xDFFF => self.error(LONE_SURROGATE),
+                0xDC00..=0xDFFF => self.error(ErrorCode::LoneLeadingSurrogateInHexEscape),
                 0xD800..=0xDBFF => {
                     for expected in *b"\\u" {
                         match self.next() {
-                            None => return self.error(EOF_IN_STRING),
+                            None => return self.error(ErrorCode::EofWhileParsingString),
                             Some(byte) if byte != expected => {
-                                return self.error("unexpected end of hex escape");
+                                return self.error(ErrorCode::UnexpectedEndOfHexEscape);
                             }
                             Some(_) => {}
                         }
                     }
                     match self.hex()? {
                         0xDC00..=0xDFFF => Ok(()),
-                        _ => self.error(LONE_SURROGATE),
+                        _ => self.error(ErrorCode::LoneLeadingSurrogateInHexEscape),
                     }
                 }
                 _ => Ok(()),
             },
-            Some(_) => self.error("invalid escape"),
+            Some(_) => self.error(ErrorCode::InvalidEscape),
         }
     }
 
@@ -252,14 +288,14 @@ impl Reader<'_> {
     fn hex(&mut self) -> Result<u16, Failure> {
         let Some(digits) = self.text.get(self.at..self.at + 4) else {
             self.at = self.text.len();
-            return self.error(EOF_IN_STRING);
+            return self.error(ErrorCode::EofWhileParsingString);
         };
         self.at += 4;
         let text = std::str::from_utf8(digits).ok();
         let text = text.filter(|_| digits.iter().all(u8::is_ascii_hexdigit));
         match text.and_then(|it| u16::from_str_radix(it, 16).ok()) {
             Some(unit) => Ok(unit),
-            None => self.error("invalid escape"),
+            None => self.error(ErrorCode::InvalidEscape),
         }
     }
 
@@ -268,7 +304,7 @@ impl Reader<'_> {
         let mut is_first = true;
         loop {
             match self.parse_whitespace() {
-                None => return self.peek_error("EOF while parsing a list"),
+                None => return self.peek_error(ErrorCode::EofWhileParsingList),
                 Some(b']') => {
                     self.at += 1;
                     return Ok(());
@@ -277,12 +313,12 @@ impl Reader<'_> {
                 Some(b',') => {
                     self.at += 1;
                     match self.parse_whitespace() {
-                        None => return self.peek_error(EOF_IN_VALUE),
-                        Some(b']') => return self.peek_error("trailing comma"),
+                        None => return self.peek_error(ErrorCode::EofWhileParsingValue),
+                        Some(b']') => return self.peek_error(ErrorCode::TrailingComma),
                         Some(_) => {}
                     }
                 }
-                Some(_) => return self.peek_error("expected `,` or `]`"),
+                Some(_) => return self.peek_error(ErrorCode::ExpectedListCommaOrEnd),
             }
             is_first = false;
             self.value()?;
@@ -294,48 +330,73 @@ impl Reader<'_> {
         let mut is_first = true;
         loop {
             match self.parse_whitespace() {
-                None => return self.peek_error(EOF_IN_OBJECT),
+                None => return self.peek_error(ErrorCode::EofWhileParsingObject),
                 Some(b'}') => {
                     self.at += 1;
                     return Ok(());
                 }
                 Some(b'"') if is_first => {}
-                Some(_) if is_first => return self.peek_error(NO_KEY),
+                Some(_) if is_first => return self.peek_error(ErrorCode::KeyMustBeAString),
                 Some(b',') => {
                     self.at += 1;
                     match self.parse_whitespace() {
-                        None => return self.peek_error(EOF_IN_VALUE),
+                        None => return self.peek_error(ErrorCode::EofWhileParsingValue),
                         Some(b'"') => {}
-                        Some(b'}') => return self.peek_error("trailing comma"),
-                        Some(_) => return self.peek_error(NO_KEY),
+                        Some(b'}') => return self.peek_error(ErrorCode::TrailingComma),
+                        Some(_) => return self.peek_error(ErrorCode::KeyMustBeAString),
                     }
                 }
-                Some(_) => return self.peek_error("expected `,` or `}`"),
+                Some(_) => return self.peek_error(ErrorCode::ExpectedObjectCommaOrEnd),
             }
             is_first = false;
             self.at += 1;
             self.string()?;
             match self.parse_whitespace() {
-                None => return self.peek_error(EOF_IN_OBJECT),
+                None => return self.peek_error(ErrorCode::EofWhileParsingObject),
                 Some(b':') => self.at += 1,
-                Some(_) => return self.peek_error("expected `:`"),
+                Some(_) => return self.peek_error(ErrorCode::ExpectedColon),
             }
             self.value()?;
         }
     }
 }
 
-/// Returns the JSON in `text`, the contents of the file at `path`. `Err` holds oxlint's error for a file that it can't
-/// parse.
-pub fn json_for_oxlint(path: &[u8], text: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
-    if std::str::from_utf8(text).is_err() {
-        let why = br#" with error Custom { kind: InvalidData, error: "stream did not contain valid UTF-8" }"#;
-        return Err([b"Failed to parse config ", path, why].concat());
+/// Why oxlint can't parse a config file.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum OxlintJsonError {
+    NotUtf8,
+    InvalidComment,
+    Syntax {
+        code: ErrorCode,
+        line: usize,
+        column: usize,
+    },
+}
+
+impl OxlintJsonError {
+    pub fn message(&self, path: &[u8]) -> Vec<u8> {
+        match self {
+            OxlintJsonError::NotUtf8 => {
+                let why = br#" with error Custom { kind: InvalidData, error: "stream did not contain valid UTF-8" }"#;
+                [b"Failed to parse config ", path, why].concat()
+            }
+            OxlintJsonError::InvalidComment => {
+                [b"Failed to parse jsonc file ", path, b": Kind(InvalidData)"].concat()
+            }
+            OxlintJsonError::Syntax { code, line, column } => {
+                let why = format!(".\n{code} at line {line} column {column}");
+                [b"Failed to parse oxlint config ", path, why.as_bytes()].concat()
+            }
+        }
     }
-    let Some(text) = without_comments(text) else {
-        let why: [&[u8]; 3] = [b"Failed to parse jsonc file ", path, b": Kind(InvalidData)"];
-        return Err(why.concat());
-    };
+}
+
+/// Returns the JSON in `text`, the contents of a config file.
+pub fn json_for_oxlint(text: &[u8]) -> Result<Vec<u8>, OxlintJsonError> {
+    if std::str::from_utf8(text).is_err() {
+        return Err(OxlintJsonError::NotUtf8);
+    }
+    let text = without_comments(text).ok_or(OxlintJsonError::InvalidComment)?;
     let mut reader = Reader {
         text: &text,
         at: 0,
@@ -344,23 +405,17 @@ pub fn json_for_oxlint(path: &[u8], text: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
     let read = reader
         .value()
         .and_then(|()| match reader.parse_whitespace() {
-            Some(_) => reader.peek_error("trailing characters"),
+            Some(_) => reader.peek_error(ErrorCode::TrailingCharacters),
             None => Ok(()),
         });
-    let Err((why, end)) = read else {
+    let Err((code, end)) = read else {
         return Ok(text);
     };
     let before = text.get(..end).unwrap_or_default();
     let line_start = strings::last_index_of_char(before, b'\n').map_or(0, |it| it + 1);
-    let line = 1 + strings::count_char(before, b'\n');
-    let position_text = format!(" at line {line} column {}", end - line_start);
-    let start: &[u8] = b"Failed to parse oxlint config ";
-    Err([
-        start,
-        path,
-        b".\n",
-        why.as_bytes(),
-        position_text.as_bytes(),
-    ]
-    .concat())
+    Err(OxlintJsonError::Syntax {
+        code,
+        line: 1 + strings::count_char(before, b'\n'),
+        column: end - line_start,
+    })
 }

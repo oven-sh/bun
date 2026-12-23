@@ -187,7 +187,7 @@ fn read(path: &[u8], modules: &mut Modules) -> Result<Option<Json>, Vec<u8>> {
         _ if let Some(why) = repeated() => Err(why),
         Ok(Json::Null) => Ok(Json::Object(Vec::new())),
         Ok(value) => Ok(value),
-        Err(why) => Err(cannot_read(path, &why)),
+        Err(why) => Err(cannot_read(path, why.message())),
     };
     if name == b"package.json" {
         let has_no_config = |it: Json| it.get(b"eslintConfig").is_none();

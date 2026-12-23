@@ -297,9 +297,7 @@ class Body {
   #tee() {
     if (this.isDisturbed || (this.#facts & NATIVE_STREAM && this.isLocked)) return new Body(USED);
     const source = !this.isForeign && this.source();
-    const [ours, theirs] = source
-      ? require("./readable").tee(source, source.facts)
-      : clonesInEngine(this.#stream);
+    const [ours, theirs] = source ? require("./readable").tee(source, source.facts) : clonesInEngine(this.#stream);
     [this.#source, this.#stream] = [$readableStateOf?.(ours), ours];
     const copy = Body.ofSource($readableStateOf?.(theirs), theirs);
     return ((copy.#mime = this.#mime), copy);

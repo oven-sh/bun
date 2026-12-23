@@ -7,7 +7,11 @@ import { log, needEngine } from "./common.js";
 needEngine();
 const transfer = new Function("view", "/* bun:jsc */ return view.buffer.transfer().byteLength");
 const cross = new Function("x", "/* bun:jsc */ return x");
-const makers = [() => Buffer.alloc(64), () => cross(Buffer.alloc(64)), new Function("/* bun:jsc */ return Buffer.alloc(64)")];
+const makers = [
+  () => Buffer.alloc(64),
+  () => cross(Buffer.alloc(64)),
+  new Function("/* bun:jsc */ return Buffer.alloc(64)"),
+];
 for (const make of makers) {
   const [stream, out] = [zlib.createBrotliCompress({ chunkSize: 64 }), make()];
   stream._outBuffer = out;
@@ -28,7 +32,12 @@ for (const [compress, expand] of codecs) {
     const packed = compress(input);
     log(transfer(input), input.length, `${expand(await packed)}`, transfer(input), input.length);
   }
-  log(await compress(resizable()).then(packed => expand(packed).length, error => error.code));
+  log(
+    await compress(resizable()).then(
+      packed => expand(packed).length,
+      error => error.code,
+    ),
+  );
 }
 const fd = fs.openSync("/dev/zero");
 for (const make of makers) {

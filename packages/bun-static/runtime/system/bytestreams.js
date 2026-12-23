@@ -300,7 +300,9 @@ class ReadableByteStreamController {
   }
   get byobRequest() {
     const { request } = this.#source;
-    return request ? (request.object ??= new ReadableStreamBYOBRequest(OURS, request, this)) : this.#source.requestInEngine;
+    return request
+      ? (request.object ??= new ReadableStreamBYOBRequest(OURS, request, this))
+      : this.#source.requestInEngine;
   }
   get desiredSize() {
     return this.#source.desiredSize;

@@ -4,7 +4,8 @@
 const {
   nothing,
   constructInEngine,
-  callInEngine, withOwnProperties,
+  callInEngine,
+  withOwnProperties,
   readInEngine,
   asInterface,
   asBareInterface,
@@ -291,6 +292,8 @@ function pipe(source, destination, options, throwsAtOnce) {
       isReading = false;
       if (done) return linked(sourceClosed);
       const deferred = (latestWrite = new PipedWrite(true));
+      // Nothing would come between the two jobs.
+      if (hasRoom() && !sink.isFull) return react(DONE, () => (write(value, deferred), step()));
       react(DONE, () => write(value, deferred));
       if (!isEnding) react(pen.ready.promise, step, nothing);
     },

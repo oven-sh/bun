@@ -20,7 +20,12 @@ log(rewritten().body.added(), (await rewritten().blob()).added());
 
 const cross = new Function("x", "/* bun:jsc */ return x");
 for (const blob of [await rewritten().blob(), new Function("/* bun:jsc */ return new File([], 'a')")()])
-  log(blob.constructor === Blob, Object.getPrototypeOf(blob) === Blob.prototype, blob instanceof Blob, blob instanceof File);
+  log(
+    blob.constructor === Blob,
+    Object.getPrototypeOf(blob) === Blob.prototype,
+    blob instanceof Blob,
+    blob instanceof File,
+  );
 log(new Function("/* bun:jsc */ return [Blob, File]")().map((C, n) => C === [Blob, File][n]));
 function wrap({ prototype }, key, f) {
   const original = prototype[key];

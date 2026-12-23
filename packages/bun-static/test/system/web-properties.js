@@ -14,7 +14,9 @@ const makers = [
   () => new WritableStream(),
 ];
 const entries = o => Object.keys(o).map(key => `${key}=${o[key] === o ? "itself" : JSON.stringify(o[key])}`);
-const entriesThere = script("x => Object.keys(x).map(key => key + '=' + (x[key] === x ? 'itself' : JSON.stringify(x[key])))");
+const entriesThere = script(
+  "x => Object.keys(x).map(key => key + '=' + (x[key] === x ? 'itself' : JSON.stringify(x[key])))",
+);
 const show = (label, o) => log(label, entries(o), [...entriesThere(o)]);
 
 for (const make of makers) {

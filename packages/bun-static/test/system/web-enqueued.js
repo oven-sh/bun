@@ -38,7 +38,9 @@ const raw = net.createServer(socket => socket.end(text));
 await once(raw.listen(0, "127.0.0.1"), "listening");
 function messages() {
   const [socket, all] = [new WebSocket(server.url), []];
-  return new Promise(resolve => (socket.onmessage = ({ data }) => all.push(data) === 3 && resolve(all, socket.close())));
+  return new Promise(
+    resolve => (socket.onmessage = ({ data }) => all.push(data) === 3 && resolve(all, socket.close())),
+  );
 }
 const blob = new Blob([text]);
 const twice = f => async () => [await f(), await f()];

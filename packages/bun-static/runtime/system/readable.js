@@ -4,7 +4,7 @@
 
 // prettier-ignore
 const { IN_ENGINE, OURS, nothing, amended, constructInEngine, callInEngine, readInEngine, asInterface, asBareInterface, listStatics, inspectsAs, hide,
-  codedTypeError, invalidState, isDictionary, enforcedSize, isListFull, checkGrowth, withFirstMembers, withOwnProperties } = require("./interfaces");
+  codedTypeError, invalidState, isDictionary, enforcedSize, isListFull, checkGrowth, withOwnProperties } = require("./interfaces");
 
 const upon = (promise, fulfilled, rejected) => $prelude.promiseThen.call(promise, fulfilled, rejected);
 /** The same, if nothing needs the result. */
@@ -291,7 +291,7 @@ class Source {
   }
   /** The request has "resolve" and "reject". */
   read(request) {
-    this.isDisturbed = true;
+    if (!this.#isDisturbed) this.isDisturbed = true;
     if (this.state !== OPEN) return this.answerEnded(request);
     if (!this.queue.items.length) return (this.lock.requests.push(request), this.pull());
     request.resolve({ value: this.takeChunk(), done: false });
@@ -327,7 +327,7 @@ class Lock {
   read() {
     const { source } = this;
     if (source.queue.items.length)
-      return ((source.isDisturbed = true), Promise.resolve({ value: source.takeChunk(), done: false }));
+      return ((source.isDisturbed ||= true), Promise.resolve({ value: source.takeChunk(), done: false }));
     if (this.requests.length && this.isCrowded()) return Promise.reject(new RangeError("Out of memory"));
     const request = new Deferred();
     return (source.read(request), request.promise);
@@ -382,7 +382,7 @@ const refusal = what => Promise.reject(invalidState(what));
 class EngineSource extends Source {
   #reader;
   constructor(stream) {
-    const reader = withFirstMembers(callInEngine("ReadableStream", "getReader", stream, []));
+    const reader = $prelude.engine("withFirstMembers", callInEngine("ReadableStream", "getReader", stream, []));
     super(undefined, async reason => reader.cancel(reason), 0);
     this.#reader = reader;
   }

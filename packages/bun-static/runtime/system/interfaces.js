@@ -117,7 +117,12 @@ class OwnProperties {
     // Unlike native code, a script may keep the object and add to it.
     if (!$prelude.engineRunsScripts()) return;
     this.#keys = undefined;
-    $prelude.watchProperties(o, real, (key, d) => this.#follow(key, d), () => this.#adopt());
+    $prelude.watchProperties(
+      o,
+      real,
+      (key, d) => this.#follow(key, d),
+      () => this.#adopt(),
+    );
   }
   #follow(key, d) {
     if (!d) return this.#forget(key);
@@ -148,8 +153,6 @@ function keysOfSubclasses(o) {
     else if (o !== Object.prototype) keys.push(...Reflect.ownKeys(o));
   return [];
 }
-/** For an object of the engine that the program never sees, so that its changes to the prototype do not apply. */
-const withFirstMembers = real => $prelude.engine("withFirstMembers", real);
 const tag = (o, value) => Object.defineProperty(o, Symbol.toStringTag, { value, configurable: true });
 const hide = (o, key, value) => Object.defineProperty(o, key, { value, writable: true, configurable: true });
 
@@ -366,4 +369,4 @@ function joinAnyText(chunks) {
 
 // prettier-ignore
 module.exports = { IN_ENGINE, OURS, nothing, newInEngine, amended, constructInEngine, readInEngine, callInEngine, withOwnProperties, asInterface, asBareInterface, addInterfaceTest, isOfInterface, listStatics, inspectsAs, tag, hide,
-  testedPrototypes, withFirstMembers, codedError, codedTypeError, invalidState, isDictionary, enforcedSize, viewOf, bytesIn, anyBytesIn, piecesOf, decodeText, encodeText, copyOf, ByteBuffer, joinBytes, joinOwned, textOfOwned, compactOwned, joinText, isListFull, checkGrowth };
+  testedPrototypes, codedError, codedTypeError, invalidState, isDictionary, enforcedSize, viewOf, bytesIn, anyBytesIn, piecesOf, decodeText, encodeText, copyOf, ByteBuffer, joinBytes, joinOwned, textOfOwned, compactOwned, joinText, isListFull, checkGrowth };

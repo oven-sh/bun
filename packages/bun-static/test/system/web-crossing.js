@@ -69,7 +69,10 @@ for (const crossed of [response => response, response => response.body]) {
 }
 
 // The queue goes back and forth with the lock.
-const readOne = new Function("s", "/* bun:jsc */ const r = s.getReader(); return r.read().finally(() => r.releaseLock())");
+const readOne = new Function(
+  "s",
+  "/* bun:jsc */ const r = s.getReader(); return r.read().finally(() => r.releaseLock())",
+);
 for (const length of [5, 20]) {
   let controller;
   const stream = new ReadableStream({ start: c => void (controller = c) }, { highWaterMark: 100, size: n => n });
@@ -92,7 +95,11 @@ for (const spawn of [Bun.spawn, spawnThere])
 
 {
   const start = c => c.enqueue("<p>");
-  using server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(new ReadableStream({ start })) });
+  using server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => new Response(new ReadableStream({ start })),
+  });
   const controller = new AbortController();
   const response = await fetch(server.url, { signal: controller.signal });
   (controller.abort("of the signal"), await turn());

@@ -402,7 +402,8 @@ let listLimit = 0;
 function mostListBytes() {
   "use shared";
   if (listLimit) return listLimit;
-  const lowered = firstVariable("BUN_GARBAGE_COLLECTOR_LEVEL") && firstVariable("BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT");
+  const lowered =
+    firstVariable("BUN_GARBAGE_COLLECTOR_LEVEL") && firstVariable("BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT");
   return (listLimit = +lowered || 2 ** 31 - 1);
 }
 const hasTooManyPairs = count => count >= 1024 && 16 * count >= mostListBytes();

@@ -281,9 +281,10 @@ impl<'e> ForRules<'e> {
         let names = (&Interner::new_in(&names) as &dyn Intern, &names);
         let formatted = format(path, request.text, &resolved, names, &mut scratch, false);
         self.scratches.lock().push(scratch);
-        if (configs.not_installed_for_code((&scope, Some(path)), &resolved.options, request.text))
-            .is_some_and(|it| it.is_empty())
-        {
+        let missing =
+            configs.not_installed_for_code((&scope, Some(path)), &resolved.options, request.text);
+        // Without a package's rule to fall back to, the code around the block is checked.
+        if is_prettier && request.follows_packages && missing.is_some_and(|it| it.is_empty()) {
             return Err(Reason::Plugin);
         }
         // Asking Tailwind means spawning a process, which takes about a second. `bun fmt` does that once for all files.

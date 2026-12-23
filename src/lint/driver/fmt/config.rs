@@ -271,8 +271,7 @@ fn svelte_in(settings: &Settings) -> Option<bool> {
 /// Returns true for a plugin that's built in. These sort imports, classes or `package.json` keys, or format Svelte.
 pub(super) fn is_built_in_plugin(name: &[u8]) -> bool {
     let name = &*package_of(name);
-    name.ends_with(b"/prettier-plugin-sort-imports")
-        || name == b"prettier-plugin-organize-imports"
+    is_import_plugin(name)
         || name == TAILWIND_PLUGIN
         || name == OXC_PLUGIN
         || name == YUKU_PLUGIN
@@ -306,6 +305,11 @@ fn oxc_among<'p>(plugins: impl Iterator<Item = &'p [u8]>) -> Oxc {
         }
     }
     oxc
+}
+
+fn is_import_plugin(name: &[u8]) -> bool {
+    let name = &*package_of(name);
+    name.ends_with(b"/prettier-plugin-sort-imports") || name == b"prettier-plugin-organize-imports"
 }
 
 fn is_tailwind_plugin(name: &[u8]) -> bool {
@@ -961,6 +965,15 @@ impl Config {
             (it.0).matches(relative.get_or_insert_with(|| paths::relative(directory, path)))
         };
         found.find(matches_file).map(|it| it.1)
+    }
+
+    /// The settings for the file at `path`, followed by those of the overrides that match it.
+    fn settings_for(&self, path: Option<&[u8]>) -> Vec<(&[u8], &[u8])> {
+        let relative = path.map(|path| paths::relative(paths::dirname(&self.path), path));
+        let matches_file = |it: &&Override| relative.as_ref().is_some_and(|path| it.matches(path));
+        let overrides = (self.overrides.iter().filter(matches_file)).flat_map(|it| &it.settings);
+        let all = self.settings.iter().chain(overrides);
+        all.map(|it| (&it.0[..], &it.1[..])).collect()
     }
 
     fn new(path: &[u8], json: &Json, flavor: Flavor) -> Config {
@@ -1915,13 +1928,33 @@ impl<'c> Configs<'c> {
         !self.is_oxfmt_for(scope) && !self.config_file_path(scope).is_some_and(fs::is_stream)
     }
 
-    /// True if Prettier can't do what's asked for the file at `path` in `scope`: an option that only Bun has is set, or
-    /// it's Svelte or TOML without a config.
+    /// True if Prettier can't do what's asked for the file at `path` in `scope`: an option that only Bun has takes
+    /// effect, or it's Svelte or TOML without a config.
     fn is_only_for_bun(&self, scope: &Scope, path: Option<&[u8]>) -> bool {
-        let overrides = self.bunfig_overrides_for(path).into_iter().map(|it| it.0);
-        let mut flags = self.options.format.iter().map(|it| it.0).chain(overrides);
+        let from_flags = self.flags_for(path);
+        let config = self.config_of(scope).ok().flatten();
+        let mut from_config = config.map(|it| it.settings_for(path)).unwrap_or_default();
+        // What `options_of` doesn't ignore in a Prettier config.
+        from_config.retain(|&(name, value)| {
+            name.ends_with(b"ortImports")
+                || name == b"jsdoc"
+                || (is_tailwind(name) && value != b"false")
+                || from_flags.iter().any(|it| it.0 == name)
+        });
+        let all = self.by_precedence((scope, path), from_config, &from_flags);
+        let is_on =
+            |is: fn(&[u8]) -> bool| (all.iter().rfind(|it| is(it.0))).map(|it| it.1 != b"false");
         let is_native = |it: &[u8]| it.ends_with(b".svelte") || files::is_toml(it);
-        !flags.all(is_prettier_option) || (path.is_some_and(is_native) && self.is_native_in(scope))
+        // `false` turns off the plugin that does the same.
+        is_on(|it| it.ends_with(b"ortImports"))
+            .is_some_and(|it| it || self.plugin_packages(scope, path).any(is_import_plugin))
+            || is_on(is_tailwind).is_some_and(|it| it || self.lists_tailwind_plugin(scope, path))
+            || is_on(|it| it == b"sortPackageJson")
+                .is_some_and(|it| it || self.lists_package_json_plugin(scope, path))
+            || is_on(|it| it == b"svelte").is_some()
+            || is_on(|it| it == b"jsdoc") == Some(true)
+            || is_on(|it| it == b"insertFinalNewline") == Some(false)
+            || (path.is_some_and(is_native) && self.is_native_in(scope))
     }
 
     /// True if only the project's own Prettier can tell what a plugin does to the file at `path` in `scope`.
@@ -2015,9 +2048,12 @@ impl<'c> Configs<'c> {
             .copied()
     }
 
-    /// True if the config or `--plugin` lists a plugin that adds a language, for the file at `path` in `scope`.
-    pub(crate) fn lists_language_plugin(&self, scope: &Scope, path: Option<&[u8]>) -> bool {
-        self.all_plugin_endings(scope, path).next().is_some()
+    /// True if a plugin that adds a language may read the file at `path` in `scope`, which Bun can't. Only Prettier knows
+    /// if the plugin has the file's `parser`. It fails if not, so `--allow-unsupported` goes by the name alone.
+    pub(crate) fn may_be_read_by_plugin(&self, scope: &Scope, path: Option<&[u8]>) -> bool {
+        (self.all_plugin_endings(scope, path)).any(|ending| {
+            !self.options.allow_unsupported || path.is_some_and(|it| it.ends_with(ending))
+        })
     }
 
     /// True if Prettier formats the file at `path` in `scope` with a plugin that adds a language.
@@ -2214,25 +2250,38 @@ impl<'c> Configs<'c> {
             .collect()
     }
 
+    /// What flags and `[fmt]` set for the file at `path`.
+    fn flags_for(&self, path: Option<&[u8]>) -> Vec<(&[u8], &[u8])> {
+        let flags = self.options.format.iter().map(|it| (it.0, &it.1[..]));
+        flags.chain(self.bunfig_overrides_for(path)).collect()
+    }
+
+    /// The settings that count with `--config-precedence`. The last one wins.
+    fn by_precedence<'s>(
+        &self,
+        (scope, path): (&Scope, Option<&[u8]>),
+        from_files: Vec<(&'s [u8], &'s [u8])>,
+        from_flags: &[(&'s [u8], &'s [u8])],
+    ) -> Vec<(&'s [u8], &'s [u8])> {
+        let flag_settings = from_flags.iter().copied();
+        match self.options.config_precedence {
+            Precedence::CliOverride => from_files.into_iter().chain(flag_settings).collect(),
+            Precedence::FileOverride => flag_settings.chain(from_files).collect(),
+            Precedence::PreferFile if self.has_config_for(scope, path) => from_files,
+            Precedence::PreferFile => flag_settings.collect(),
+        }
+    }
+
     fn options_of(&self, scope: &Scope, path: Option<&[u8]>, may: May) -> Result<Resolved, Fatal> {
         let before = |what: May| (may >= what).then_some(()).ok_or(Fatal(Vec::new()));
         let before_warning = || before(May::Warn);
         let directory = path.map_or(&self.environment.cwd[..], paths::dirname);
         let config = self.config_of(scope)?;
         let is_oxfmt = self.is_oxfmt_for(scope);
-        let mut from_config: Vec<(&[u8], &[u8])> = Vec::new();
-        if let Some(config) = config {
-            from_config.extend(config.settings.iter().map(|it| (&it.0[..], &it.1[..])));
-            let relative = path.map(|path| paths::relative(paths::dirname(&config.path), path));
-            let matches_file =
-                |it: &&Override| relative.as_ref().is_some_and(|path| it.matches(path));
-            for it in config.overrides.iter().filter(matches_file) {
-                from_config.extend(it.settings.iter().map(|it| (&it.0[..], &it.1[..])));
-            }
-            // oxfmt has no such options.
-            if config.flavor == Flavor::Oxfmt {
-                from_config.retain(|it| !matches!(it.0, b"parser" | b"jsxBracketSameLine"));
-            }
+        let mut from_config = config.map(|it| it.settings_for(path)).unwrap_or_default();
+        // oxfmt has no such options.
+        if config.is_some_and(|it| it.flavor == Flavor::Oxfmt) {
+            from_config.retain(|it| !matches!(it.0, b"parser" | b"jsxBracketSameLine"));
         }
         let mut from_files: Vec<(&[u8], &[u8])> = Vec::new();
         let use_tabs = use_tabs_in(from_config.iter().copied());
@@ -2252,9 +2301,7 @@ impl<'c> Configs<'c> {
             from_files.push((b"printWidth", b"100"));
         }
         from_files.extend(from_config);
-        let mut from_flags: Vec<(&[u8], &[u8])> =
-            (self.options.format.iter().map(|it| (it.0, &it.1[..]))).collect();
-        from_flags.extend(self.bunfig_overrides_for(path));
+        let mut from_flags = self.flags_for(path);
         // Bun's `sortImports` does more than oxfmt's, so it gets its own name.
         for it in from_flags.iter_mut().filter(|it| it.0 == b"sortImports") {
             it.0 = BUN_SORT_IMPORTS;
@@ -2266,13 +2313,7 @@ impl<'c> Configs<'c> {
         {
             it.0 = BUN_SORT_TAILWINDCSS;
         }
-        let flag_settings = from_flags.iter().copied();
-        let all: Vec<(&[u8], &[u8])> = match self.options.config_precedence {
-            Precedence::CliOverride => from_files.into_iter().chain(flag_settings).collect(),
-            Precedence::FileOverride => flag_settings.chain(from_files).collect(),
-            Precedence::PreferFile if self.has_config_for(scope, path) => from_files,
-            Precedence::PreferFile => flag_settings.collect(),
-        };
+        let all = self.by_precedence((scope, path), from_files, &from_flags);
         // Prettier validates the flags first, even one that a file overrides.
         let mut flags = self.options.format.iter();
         if !is_oxfmt
@@ -2330,7 +2371,7 @@ impl<'c> Configs<'c> {
         // The `sortTailwindcss` value built from the plugin's options.
         let mut plugin_entries =
             (!is_oxfmt && self.lists_tailwind_plugin(scope, path)).then(Vec::new);
-        for &(name, value) in &all {
+        for (name, value) in all {
             if let Some(entries) = &mut plugin_entries
                 && let Some(entry) = tailwind::plugin_option(name, value)
             {
@@ -2437,12 +2478,9 @@ impl<'c> Configs<'c> {
         }
         let endings = self.all_plugin_endings(scope, path);
         let names: Vec<_> = endings.flat_map(language_names).collect();
-        // These work in a Prettier config too.
-        let is_own = |it: &(&[u8], &[u8])| it.0.ends_with(b"ortImports") || it.0 == b"jsdoc";
         if !names.is_empty()
             && !self.options.allow_unsupported
             && !self.is_only_for_bun(scope, path)
-            && !all.iter().any(is_own)
             && resolved.options.embedded_language_formatting == EmbeddedLanguageFormatting::Auto
         {
             let are_used = Default::default();

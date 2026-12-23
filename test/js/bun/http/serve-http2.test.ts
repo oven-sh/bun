@@ -1362,8 +1362,9 @@ describe.skipIf(!isLinux)("Bun.serve http2 with nothing else on the event loop",
   const text = (raw: RawH2) =>
     Buffer.concat(raw.frames.filter(f => f.type === T.DATA && f.streamId === 1).map(f => f.payload)).toString();
 
-  // The queue holds the Redis client, a session and the flush. The removal of the first moves the last into its place.
-  test.concurrent("a write leaves when script removes a deferred task that ran before it", async () => {
+  // The queue holds the Redis client, a session and the flush. The client leaves it once it has run, so the close finds
+  // no entry to remove: DeferredTaskQueue's own tests cover a removal behind the cursor.
+  test.concurrent("a write leaves when script closes a client whose deferred task ran before it", async () => {
     const redis = net.createServer(socket => {
       socket.on("error", () => {});
       socket.once("data", () => socket.write("%1\r\n+proto\r\n:3\r\n"));

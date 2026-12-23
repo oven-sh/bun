@@ -1261,6 +1261,22 @@ mod pipeline {
     }
 
     #[test]
+    fn a_command_that_is_answered_alone_splits_a_transaction() {
+        let mut it = Driver::connected(Config::default());
+        for command in ["MULTI", "AUTH u p", "SET a 1", "EXEC"] {
+            it.send(command);
+        }
+        it.checkpoint();
+        it.checkpoint();
+        it.lost();
+        assert_eq!(it.take(), ["write MULTI", "retry in 50 [1]"]);
+        it.dial();
+        it.start();
+        it.read(HELLO);
+        assert_eq!(it.log.last().unwrap(), "write AUTH u p SET a 1 EXEC");
+    }
+
+    #[test]
     fn transactions_share_a_write() {
         let rows: [&[&str]; 4] = [
             &["MULTI", "SET a 1", "SET b 2", "EXEC", "GET a"],

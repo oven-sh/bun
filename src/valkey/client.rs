@@ -828,7 +828,7 @@ impl<P> Client<P> {
             && (self.queue.front()).is_some_and(|it| self.may_write(it))
     }
 
-    /// A command that is answered alone waits until no reply is owed. What is behind it may share its write.
+    /// A command that is answered alone waits until nothing is in flight. What is behind it may share its write.
     fn may_write(&self, queued: &Queued<P>) -> bool {
         !queued.is_answered_alone() || self.nothing_is_in_flight()
     }
@@ -843,7 +843,8 @@ impl<P> Client<P> {
 
     /// Moves what may share a write to [`Self::output`].
     pub fn batch(&mut self) {
-        if !self.is_connected() {
+        // A command that waits at the head costs no pass over the queue behind it.
+        if !self.is_connected() || !self.queue.front().is_some_and(|it| self.may_write(it)) {
             return;
         }
         let len = self.queue.iter().map(|it| it.bytes.len()).sum();

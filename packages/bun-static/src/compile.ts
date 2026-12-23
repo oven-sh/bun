@@ -25,6 +25,7 @@ import { product } from "./dist";
 import { Emitter, ENTRIES } from "./emit";
 import {
   caveats,
+  caveatsOfHeap,
   engineSource,
   exposesHash,
   IGNORED_RULES,
@@ -915,15 +916,17 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
     }
     if ("toPrebuild" in result && result.toPrebuild) {
       progress("wrote the executable");
-      const slow = await prebuild(
+      const { slow, caveats } = await prebuild(
         file,
         result.image.reduce((size, bytes) => size + bytes.length, 0),
         result.toPrebuild,
         { ...given, verify: given.verify || !!given.record },
       );
       result.summary = slow.map(name => `${name} ${OUT_OF_TIME}\n`).join("") + result.summary;
+      if (!given.without?.includes("caution")) result.caveats.push(...caveats);
       progress("evaluated the declarations");
     }
+    if (result.origins) result.caveats.push(...caveatsOfHeap(result.origins.map));
     result.caveats.push(...(result.warnings ?? []), ...caveatsOfListings(result, given.assets));
     finish?.();
     renameSync(file, outfile);

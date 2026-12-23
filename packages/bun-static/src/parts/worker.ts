@@ -122,7 +122,6 @@ export interface Setup {
   hasTimeLimits: boolean;
   showsPrivate: boolean;
   seesDeaths: boolean;
-  isModest: boolean;
   addressings: number[];
   collects: boolean;
   guesses: Guess[];
@@ -344,7 +343,6 @@ function load(start: number, end: number) {
     hidden: new Set(),
     showsPrivate: setup.showsPrivate,
     seesDeaths: setup.seesDeaths,
-    isModest: setup.isModest,
     // An owned struct cannot have a second reference.
     addressings: hasOwnedFields(start, end) ? [] : setup.addressings,
     loans: [],

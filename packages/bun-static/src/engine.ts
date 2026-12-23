@@ -6,6 +6,7 @@ import type { Bridge } from "./engines";
 import { keyOf, type Arm, type Class, type Instance } from "./infer";
 import { admits, keysOf, type Keys } from "./keys";
 import { COMPUTES_MODULES, giversOfBun, isProvided, NAMES_MODULE, NAMES_VM } from "./library";
+import type { SourceMap } from "./origins";
 import { targets, type Plan } from "./plan";
 import { locate } from "./report";
 import { children, HIDDEN, isClass, isFunction, type Fn, type Node, type Var } from "./scope";
@@ -116,6 +117,7 @@ function unsettledStores({ inference: { objects, snapshot }, owner }: Plan) {
       // An unknown key of an object that may be nearly anything says little.
       if (arm.field || (arm.how === "computed" && i.args[0].type.cls.length <= 8))
         (i.x ? defined : deleted).getOrInsert(arm.type.cls[0], []).push(keysIn(i, arm));
+  const hasTranspiledFields = snapshot.text.has(/__publicField|_define_?[pP]roperty\b/);
   const isUnsettled = (start: Class, key: Key) => {
     let mayBeHidden = false;
     for (
@@ -130,7 +132,7 @@ function unsettledStores({ inference: { objects, snapshot }, owner }: Plan) {
       if (d && !d.writable) return mayBeHidden || mayGo || (d.configurable && among(defined));
       if (d && !mayGo) break;
       // Transpiled fields are defined under computed keys, and hardly hide anything.
-      mayBeHidden ||= mayGo || !!c?.fields.get(key)?.defined;
+      mayBeHidden ||= mayGo || !!c?.fields.get(key)?.defined || (!hasTranspiledFields && among(defined));
     }
   };
   return owner.keys().filter(
@@ -247,6 +249,7 @@ function unfaithful(plan: Plan): [Instr, string][] {
   const constructed = new Set(
     plan.owner.keys().flatMap(i => (i.op === "new" || (i.op === "call" && i.x.super) ? i.args[0].type.cls : [])),
   );
+  const refusesPrototype = (arm: Arm) => arm.target?.fn.name === "throwFixedPrototype";
   const spellsPrototype = /(?<![=!]= |case )"prototype\\?"(?!, \{| [=!]=| in )/.test(snapshot.source);
   const everywhere =
     (hidesGlobals && "computes the name of a global variable") ||
@@ -356,7 +359,11 @@ function unfaithful(plan: Plan): [Instr, string][] {
     )
       out.push([i, "a pattern with a protocol of its own"]);
     const operand = i.args[0]?.type.cls ?? [];
-    if (!fn.prelude && i.op === "set" && mayReplacePrototype(i, constructed, spellsPrototype))
+    if (
+      !fn.prelude &&
+      i.op === "set" &&
+      (mayReplacePrototype(i, constructed, spellsPrototype) || i.arms.some(refusesPrototype))
+    )
       out.push([i, "a computed key that may replace the prototype of a constructor"]);
     if (fn.prelude && misreadsRedefined(plan, i))
       out.push([i, "this use of a function whose name or length is redefined"]);
@@ -631,12 +638,8 @@ export function moveByRule(snapshot: Snapshot, names: string[]) {
 export const IGNORED_RULES = "rules about types and ownership do not apply to a program with dynamic objects";
 /** What an open program is known to do differently from Bun without stopping. */
 export function caveats({ open, text, isSigned, forEngine }: Snapshot): string[] {
-  const ofHeap = text.own.has(/\b(objectTypeCounts|(generate|write|get)HeapSnapshot\w*\()|\bheapStats\d*\(/)
-    ? [UNCOUNTED]
-    : [];
-  if (!open) return ofHeap;
+  if (!open) return [];
   return [
-    ...ofHeap,
     text.has(/\bnew [\w.]*Worker\d*\((?!"\/\$bunfs)/) &&
       "a worker whose file the build cannot name is not in the executable",
     text.own.has(/\bdelete _*require\.cache\[(?!key\], __strangers)/) &&
@@ -645,7 +648,15 @@ export function caveats({ open, text, isSigned, forEngine }: Snapshot): string[]
   ].filter(text => typeof text === "string");
 }
 
-const UNCOUNTED = "heap snapshots and the counts of heapStats() leave out the objects of statically compiled code";
+/** Only the program's own files count, since many packages could take a snapshot and never do. */
+export function caveatsOfHeap({ sources, sourcesContent }: SourceMap) {
+  const inspects = (text: string) =>
+    (text.includes("bun:jsc") && /\bheapStats\b/.test(text) && /[oO]bject(Type)?Count/.test(text)) ||
+    (text.includes("HeapSnapshot") && /\bgenerateHeapSnapshot\w*\(|["'](node:)?v8["']/.test(text));
+  return sourcesContent?.some((text, n) => text && !sources[n].includes("node_modules/") && inspects(text))
+    ? ["heap snapshots and the counts of heapStats() leave out the objects of statically compiled code"]
+    : [];
+}
 
 /** Moves the functions that have errors. Returns whether any could be moved. */
 export function moveToEngine(plan: Plan): boolean {

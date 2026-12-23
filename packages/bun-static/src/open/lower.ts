@@ -176,18 +176,14 @@ export class OpenLowering extends Lowering {
   protected override keptRegisters() {
     const { fn } = this;
     if (this.suspensions.length < 2 || !fn.parent || !this.seesDeaths) return [];
-    if (!fn.node.async && !(this.isModest && (fn.node.seemsToWait ??= seemsToWait(fn.node)))) return [];
+    if (!fn.node.async && !(fn.node.seemsToWait ??= seemsToWait(fn.node))) return [];
     const parameters: Node[] = fn.node.params.flatMap(boundNames).slice(0, 64);
     const kept = [implicitVar(fn, "this"), ...parameters.map(id => id.v)].flatMap(v =>
       this.initialized.has(v) && !this.isGlobal(v) ? this.reg(v.record ?? v) : [],
     );
     // A transpiled async function has its parameters in the function around its generator.
-    const hasOuter =
-      this.isModest && fn.free.values().some(v => v.kind === "param" && v.fn === fn.parent && !this.isGlobal(v));
+    const hasOuter = fn.free.values().some(v => v.kind === "param" && v.fn === fn.parent && !this.isGlobal(v));
     return hasOuter ? [...kept, this.self] : kept;
-  }
-  protected get isModest(): boolean {
-    return true;
   }
   protected get seesDeaths(): boolean {
     return !this.fn.prelude && !!this.snapshot.realm.__mentions?.weak;
@@ -901,9 +897,10 @@ export class OpenLowering extends Lowering {
           return argument.v
             ? this.const(false)
             : this.helper("deleteQuietly", this.const(this.snapshot.realm), this.const(argument.name));
-        if (argument.type === "ChainExpression")
-          this.expr({ ...argument, expression: { ...n, argument: argument.expression } });
-        else if (argument.type !== "MemberExpression") this.expr(argument);
+        if (argument.type === "ChainExpression") {
+          const result = this.expr({ ...argument, expression: { ...n, argument: argument.expression } });
+          if (this.fn.isSloppy) return this.emit("not", [this.emit("seq", [result, this.const(false)])]);
+        } else if (argument.type !== "MemberExpression") this.expr(argument);
         else if (argument.object.type === "Super")
           this.helper("throwReferenceError", this.const("Cannot delete a super property"));
         else {

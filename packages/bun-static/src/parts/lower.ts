@@ -171,7 +171,6 @@ export interface Part {
   showsPrivate: boolean;
   /** The program can tell when an object is collected. */
   seesDeaths: boolean;
-  isModest: boolean;
   /** See ../addresses.ts. */
   addressings: number[];
   loans: Loan[];
@@ -998,9 +997,6 @@ export class PartLowering extends OpenLowering {
     const bare = this.runtime("stepped", this.frame);
     const unpack = () => this.valueOfStep(this.helper("iteratorResult", this.runtime("awaited", this.frame)), finish);
     return this.if(this.#isHole(bare), unpack, () => bare);
-  }
-  protected override get isModest() {
-    return this.part.isModest;
   }
   protected override get seesDeaths() {
     return this.part.seesDeaths && !this.part.isSystem;

@@ -766,11 +766,12 @@ export function runOnResolvePlugins(
 
     const { path, namespace, suffix, external, sideEffects, pluginData } = resolved;
     if (!external) {
-      // resolve() also gives data URLs, and the polyfills of Node.js modules.
+      // resolve() also gives data URLs, the polyfills of Node.js modules, and the modules built into a framework.
       const isLoadedByBun =
         namespace === "file" ||
         namespace === "dataurl" ||
-        (namespace === "node" && path.startsWith("/bun-vfs$$/node_modules/"));
+        (namespace === "node" && path.startsWith("/bun-vfs$$/node_modules/")) ||
+        (namespace === "node" && $bindgen("bundler_plugin.bind.ts", "hasFrameworkCode")(this, internalID, path));
       if (!isLoadedByBun && !this.onLoad?.$has(namespace)) {
         throw new TypeError(
           `onResolve() returned the namespace "${namespace}", but no onLoad() callback handles that namespace`,
@@ -800,6 +801,7 @@ export function runOnLoadPlugins(
   internalID: number,
   path: string,
   namespace: string,
+  absolutePath: string,
   defaultLoaderId: number,
   graph: $Node.BundlerPlugin.Graph,
 ) {
@@ -853,6 +855,13 @@ export function runOnLoadPlugins(
       const { 0: filter, 1: callback } = results[i];
       if (filter.global || filter.sticky) filter.lastIndex = 0;
       if (filter.test(path)) {
+        let pluginData = dataOfImport;
+        if (pluginData === undefined) pluginData = this.dataForOnLoad?.$get(moduleKey + JSON.stringify(attributes));
+        // With `aot`, `path` can be a key of `files` as written, such as "src/a.ts" or "/app/./src/a.ts", while
+        // onResolve() returned "/app/src/a.ts". `absolutePath` is empty for every other load.
+        if (pluginData === undefined && absolutePath) {
+          pluginData = this.dataForOnLoad?.$get(`file:${absolutePath}${JSON.stringify(attributes)}`);
+        }
         const args = {
           path,
           namespace,
@@ -860,10 +869,7 @@ export function runOnLoadPlugins(
           defer: generateDefer,
           side: isServerSide ? "server" : "client",
           suffix,
-          pluginData:
-            dataOfImport !== undefined
-              ? dataOfImport
-              : this.dataForOnLoad?.$get(moduleKey + JSON.stringify(attributes)),
+          pluginData,
         } as $Node.BundlerPlugin.OnLoadArgs;
         var result = callback(Object.defineProperty(args, "with", withProperty));
 

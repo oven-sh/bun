@@ -658,13 +658,15 @@ static void dispatchRequest(Bun::JSBundlerPlugin* plugin, BundlerPlugin::Request
     }
 }
 
-extern "C" void JSBundlerPlugin__matchOnLoad(Bun::JSBundlerPlugin* plugin, Bun::OwnedString* namespaceString, Bun::OwnedString* path, void* context, uint8_t defaultLoaderId, uint8_t graph)
+extern "C" void JSBundlerPlugin__matchOnLoad(Bun::JSBundlerPlugin* plugin, Bun::OwnedString* namespaceString, Bun::OwnedString* path, Bun::OwnedString* absolutePath, void* context, uint8_t defaultLoaderId, uint8_t graph)
 {
     dispatchRequest(plugin, BundlerPlugin::RequestKind::Load, context, plugin->onLoadFunction.get(plugin), [&](auto* globalObject, auto& scope, auto& arguments, JSValue id) {
         arguments.append(id);
         arguments.append(path->transferToJS(globalObject));
         RETURN_IF_EXCEPTION(scope, void());
         arguments.append(namespaceString->transferToJS(globalObject));
+        RETURN_IF_EXCEPTION(scope, void());
+        arguments.append(absolutePath->transferToJS(globalObject));
         RETURN_IF_EXCEPTION(scope, void());
         arguments.append(JSC::jsNumber(defaultLoaderId));
         arguments.append(JSC::jsNumber(graph));

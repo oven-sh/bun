@@ -9967,6 +9967,164 @@ describe("rules", () => {
         expect(cssInternals.minifyTest(first, "", chrome80)).toBe(first);
       });
     });
+
+    describe("colors in custom properties", () => {
+      // None of these has lab(), oklch() or color().
+      const old = { chrome: 88 << 16, firefox: 78 << 16, safari: 14 << 16 };
+      const p3 = (declarations: string, selector = ".a") =>
+        `@supports (color:color(display-p3 0 0 0)){${selector}{${declarations}}}`;
+      const lab = (declarations: string, selector = ".a") =>
+        `@supports (color:lab(0% 0 0)){${selector}{${declarations}}}`;
+      const oklch = "oklch(60% 0.2 250)";
+      const oklchAs = {
+        rgb: "#0081f1",
+        p3: "color(display-p3 .128517 .49701 .913159)",
+        lab: "lab(52.2927% .26691 -66.6828)",
+      };
+      const labAs = { rgb: "#a16945", p3: "color(display-p3 .598686 .422118 .293048)", lab: "lab(50% 20 30)" };
+      /** `C` is `oklch`, and `L` is lab(50% 20 30). */
+      const as = (declarations: string, space: "rgb" | "p3" | "lab") =>
+        declarations.replaceAll("C", oklchAs[space]).replaceAll("L", labAs[space]);
+      const source = (css: string) => css.replaceAll("C", oklch).replaceAll("L", labAs.lab);
+      /** The rule with sRGB colors, then one `@supports` rule for each wider color space. */
+      const lowered = (declarations: string, selector = ".a", repeated = declarations) =>
+        `${selector}{${as(declarations, "rgb")}}` +
+        p3(as(repeated, "p3"), selector) +
+        lab(as(repeated, "lab"), selector);
+      /** Rows are [source, minified output]. The output is also minified again, and must not change. */
+      const stableRows = (targets: Record<string, number> | undefined, table: string[][]) =>
+        test.each(table.map(([css, expected = source(css)]) => [source(css), expected]))("%s", (css, expected) => {
+          const first = cssInternals.minifyTest(css, "", targets);
+          expect(first).toBe(expected);
+          expect(cssInternals.minifyTest(first, "", targets)).toBe(first);
+        });
+
+      describe("the rule gets the sRGB color and @supports rules get the wider colors", () => {
+        stableRows(old, [
+          [".a{--c:C}", lowered("--c:C")],
+          [".a{--c:C!important}", lowered("--c:C!important")],
+          [".a{--c:var(--d,C)}", lowered("--c:var(--d,C)")],
+          [".a{--f:drop-shadow(0 0 2px C)}", lowered("--f:drop-shadow(0 0 2px C)")],
+          // color-mix() of two known colors is computed first.
+          [".a{--mix:color-mix(in lab,lab(40% 20 30),lab(60% 20 30))}", lowered("--mix:L")],
+          [".a{--c:color(display-p3 1 0 0)}", ".a{--c:#ff0f0e}" + p3("--c:color(display-p3 1 0 0)")],
+          [".a{--c:light-dark(C,L)}", lowered("--c:var(--buncss-light,C)var(--buncss-dark,L)")],
+          // A typed property and a custom property share the rule of a color space.
+          [".a{color:var(--x,L);--c:C;top:0}", lowered("color:var(--x,L);--c:C;top:0", ".a", "color:var(--x,L);--c:C")],
+          [".a{--a:C;all:unset;--b:L}", lowered("--a:C;all:unset;--b:L", ".a", "--a:C;--b:L")],
+          [".a{.b{--c:C}}", lowered("--c:C", ".a .b")],
+          [".a{.b{top:0}--c:C}", ".a .b{top:0}" + lowered("--c:C")],
+          ["@media (min-width:1px){.a{--c:C}}", `@media (min-width:1px){${lowered("--c:C")}}`],
+          // Each rule keeps its own copies.
+          [".a{--c:C}.a{--d:L}", lowered("--c:C") + lowered("--d:L")],
+          [".a{--c:C}.b{--c:C}", lowered("--c:C") + lowered("--c:C", ".b")],
+          [".a{--c:C}.a{--c:red}", lowered("--c:C") + ".a{--c:red}"],
+        ]);
+        // Safari 14 has color(display-p3 ..), and Safari 15 has lab().
+        stableRows({ safari: 14 << 16 }, [[".a{--c:C}", `.a{--c:${oklchAs.p3}}` + lab(`--c:${oklchAs.lab}`)]]);
+        stableRows({ safari: 15 << 16 }, [[".a{--c:C}", `.a{--c:${oklchAs.lab}}`]]);
+      });
+
+      describe("@supports copies do not outlive a later declaration of the name", () => {
+        stableRows(old, [
+          [".a{--c:C;--c:red}", `.a{--c:${oklchAs.rgb};--c:red}`],
+          [".a{--c:C;--c:var(--d)}", `.a{--c:${oklchAs.rgb};--c:var(--d)}`],
+          [".a{--c:C;--c:L}", lowered("--c:C;--c:L", ".a", "--c:L")],
+          [".a{--c:C!important;--c:L}", lowered("--c:L;--c:C!important")],
+          // Names are case-sensitive.
+          [".a{--v:C;--V:red}", lowered("--v:C;--V:red", ".a", "--v:C")],
+        ]);
+      });
+
+      describe("no fallback for what the enclosing @supports tests", () => {
+        stableRows(old, [
+          ["@supports (color:lab(0% 0 0)){.a{--c:L}}"],
+          ["@supports (color:lab(0% 0 0)){.a{--c:C}}", `@supports (color:lab(0% 0 0)){.a{--c:${oklchAs.lab}}}`],
+        ]);
+      });
+
+      // A browser that evaluates style() reads the last @supports copy of a lowered declaration. A declaration
+      // that is not lowered (in @keyframes, @property, another file, an element's style) keeps the color as written.
+      describe("@container style() tests for the color as written or as lowered", () => {
+        const either = (name = "--c") => `(${name}:oklch(60% .2 250)) or (${name}:${oklchAs.lab})`;
+        stableRows(old, [
+          ["@container style(--c:C){.a{top:0}}", `@container style(${either()}){.a{top:0}}`],
+          ["@container not style(--c:C){.a{top:0}}", `@container not style(${either()}){.a{top:0}}`],
+          [
+            "@container style((--c:C) and (--d:color(display-p3 1 0 0))){.a{top:0}}",
+            `@container style((${either()}) and (--d:color(display-p3 1 0 0))){.a{top:0}}`,
+          ],
+          [
+            "@container style((--c:C) or (--d:1)){.a{top:0}}",
+            `@container style((--c:oklch(60% .2 250)) or (--d:1) or (--c:${oklchAs.lab})){.a{top:0}}`,
+          ],
+          // The sRGB color is what a browser without lab() reads. It is not the lab() copy.
+          [
+            "@container style((--c:C) or (--c:#0081f1)){.a{top:0}}",
+            `@container style((--c:oklch(60% .2 250)) or (--c:#0081f1) or (--c:${oklchAs.lab})){.a{top:0}}`,
+          ],
+          [
+            "@container style((--c:C) or (--c:C) or (--d:C)){.a{top:0}}",
+            "@container style((--c:oklch(60% .2 250)) or (--c:oklch(60% .2 250)) or (--d:oklch(60% .2 250))" +
+              ` or (--c:${oklchAs.lab}) or (--d:${oklchAs.lab})){.a{top:0}}`,
+          ],
+          [
+            "@container (width>1px) and style(--c:C){.a{top:0}}",
+            `@container (width>1px) and style(${either()}){.a{top:0}}`,
+          ],
+          // lab() is the last @supports copy of itself.
+          ["@container style(--c:L){.a{top:0}}"],
+          [
+            ".a{--c:C}@container style(--c:C){.b{top:0}}",
+            lowered("--c:C") + `@container style(${either()}){.b{top:0}}`,
+          ],
+          // An enclosing @supports says which colors its declarations keep, and nothing about the property a query reads.
+          [
+            "@supports (color:oklch(0 0 0)){.a{--c:C}}@container style(--c:C){.b{top:0}}",
+            `@supports (color:oklch(0 0 0)){.a{--c:oklch(60% .2 250)}}@container style(${either()}){.b{top:0}}`,
+          ],
+          [
+            ".a{--c:C}@supports (color:oklch(0 0 0)){@container style(--c:C){.b{top:0}}}",
+            lowered("--c:C") + `@supports (color:oklch(0 0 0)){@container style(${either()}){.b{top:0}}}`,
+          ],
+        ]);
+        // A feature with a url() is not compared with the features that are there, so it is always added.
+        rows(old, [
+          [
+            "@container style((--c:url(a.png) oklch(60% .2 250)) or (--d:1)){.a{top:0}}",
+            `@container style((--c:url(a.png) oklch(60% .2 250)) or (--d:1) or (--c:url(a.png) ${oklchAs.lab})){.a{top:0}}`,
+          ],
+        ]);
+        // Safari 15 has lab(), so the declaration has no @supports copy.
+        stableRows({ safari: 15 << 16 }, [
+          ["@container style(--c:C){.a{top:0}}", `@container style(${either()}){.a{top:0}}`],
+        ]);
+      });
+
+      describe("stay as written", () => {
+        const modern =
+          ".a{--y:color(display-p3 1 0 0);--c:oklch(60% .2 250);--d:lab(50% 20 30)}" +
+          "@container style(--c:oklch(60% .2 250)){.b{top:0}}";
+        // A relative color has no fallback. Only the declarations of style rules are lowered.
+        stableRows(old, [
+          [".a{--c:oklch(from var(--x)l c h)}"],
+          ['@property --c{syntax:"<color>";inherits:true;initial-value:oklch(60% .2 250)}'],
+          ["@keyframes k{to{--c:oklch(60% .2 250)}}"],
+          ["@page{--c:oklch(60% .2 250)}"],
+        ]);
+        stableRows(undefined, [[modern]]);
+        // The default targets of `bun build`.
+        const browserDefault = {
+          chrome: 111 << 16,
+          edge: 111 << 16,
+          firefox: 114 << 16,
+          ios_saf: 0x100400,
+          safari: 0x100400,
+        };
+        stableRows(browserDefault, [[modern]]);
+        stableRows({ chrome: 120 << 16 }, [[modern]]);
+      });
+    });
   });
 });
 

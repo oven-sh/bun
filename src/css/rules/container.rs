@@ -6,6 +6,7 @@ use crate::media_query::{
     operation_to_css,
 };
 use crate::properties::Property;
+use crate::properties::custom::{CustomProperty, CustomPropertyName, LightDarkColors};
 use crate::{PrintErr, Printer};
 
 /// A [`<container-name>`](https://drafts.csswg.org/css-contain-3/#typedef-container-name).
@@ -166,6 +167,102 @@ impl<'bump> StyleQuery<'bump> {
     }
 }
 
+impl<'bump> StyleQuery<'bump> {
+    fn add_lowered_custom_colors(&mut self, bump: &'bump bun_alloc::Arena, targets: &css::Targets) {
+        let widest = match self {
+            Self::Feature(feature) => Self::widest_fallback(feature, bump, targets),
+            Self::Not(condition) => return condition.add_lowered_custom_colors(bump, targets),
+            Self::Operation {
+                operator,
+                conditions,
+            } => {
+                let mut added = Vec::new();
+                for condition in conditions.iter_mut() {
+                    match condition {
+                        Self::Feature(feature) if *operator == Operator::Or => {
+                            added.extend(Self::widest_fallback(feature, bump, targets));
+                        }
+                        _ => condition.add_lowered_custom_colors(bump, targets),
+                    }
+                }
+                if added.is_empty() {
+                    return;
+                }
+                // Output that is minified again has the added features. A browser compares the
+                // text, and so does this: printing rounded the colors of those features.
+                let mut printed = bun_collections::StringSet::new();
+                for condition in conditions.iter() {
+                    if let Self::Feature(feature) = condition
+                        && let Property::Custom(custom) = &**feature
+                        && let Some(text) = Self::print(custom, bump)
+                    {
+                        printed.insert(&text);
+                    }
+                }
+                for widest in added {
+                    // A value with a `url()` does not print here. It is not compared, so its
+                    // feature is also added to output that is minified again.
+                    if let Some(text) = Self::print(&widest, bump) {
+                        if printed.contains(&text) {
+                            continue;
+                        }
+                        printed.insert(&text);
+                    }
+                    conditions.push(Self::Feature(Box::new(Property::Custom(widest))));
+                }
+                return;
+            }
+        };
+        if let Some(widest) = widest {
+            let or = |conditions| Self::Operation {
+                operator: Operator::Or,
+                conditions,
+            };
+            let written = core::mem::replace(self, or(Vec::new()));
+            let widest = Self::Feature(Box::new(Property::Custom(widest)));
+            *self = or(vec![written, widest]);
+        }
+    }
+
+    fn widest_fallback(
+        feature: &Property<'bump>,
+        bump: &'bump bun_alloc::Arena,
+        targets: &css::Targets,
+    ) -> Option<CustomProperty<'bump>> {
+        let Property::Custom(CustomProperty {
+            name: name @ CustomPropertyName::Custom(_),
+            value,
+        }) = feature
+        else {
+            return None;
+        };
+        let light_dark = LightDarkColors::of_custom_property(targets);
+        Some(CustomProperty {
+            name: *name,
+            value: value.widest_fallback(bump, targets, light_dark)?,
+        })
+    }
+
+    fn print(custom: &CustomProperty<'bump>, bump: &bun_alloc::Arena) -> Option<Vec<u8>> {
+        let symbols = bun_ast::symbol::Map::init_list(Default::default());
+        let options = css::PrinterOptions::default_with_minify(true);
+        let mut text = Vec::from(custom.name.as_str());
+        text.push(b':');
+        let mut printer = Printer::new(
+            bump,
+            bun_alloc::ArenaVec::new_in(bump),
+            &mut text,
+            &options,
+            None,
+            None,
+            &symbols,
+        );
+        custom.value.to_css(&mut printer).ok()?;
+        drop(printer);
+        Some(text)
+    }
+}
+
 pub enum ContainerCondition<'bump> {
     /// A size container feature, implicitly parenthesized.
     Feature(Box<ContainerSizeFeature<'bump>>),
@@ -257,6 +354,28 @@ impl<'bump> ContainerCondition<'bump> {
             },
             Self::Style(q) => Self::Style(q.deep_clone(bump)),
             Self::Unknown(raw) => Self::Unknown(raw),
+        }
+    }
+}
+
+impl<'bump> ContainerCondition<'bump> {
+    /// A browser that evaluates `style(--name: value)` reads the last `@supports` fallback of a
+    /// lowered `--name` declaration. A declaration that is not lowered keeps the value as
+    /// written, so the query tests for either.
+    pub(crate) fn add_lowered_custom_colors(
+        &mut self,
+        bump: &'bump bun_alloc::Arena,
+        targets: &css::Targets,
+    ) {
+        match self {
+            Self::Style(query) => query.add_lowered_custom_colors(bump, targets),
+            Self::Not(condition) => condition.add_lowered_custom_colors(bump, targets),
+            Self::Operation { conditions, .. } => {
+                for condition in conditions {
+                    condition.add_lowered_custom_colors(bump, targets);
+                }
+            }
+            Self::Feature(_) | Self::Unknown(_) => {}
         }
     }
 }

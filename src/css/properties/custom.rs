@@ -560,15 +560,24 @@ impl<'bump> TokenList<'bump> {
         Ok(())
     }
 
-    pub(crate) fn get_fallback(&self, bump: &'bump Arena, kind: ColorFallbackKind) -> Self {
+    fn get_fallback(
+        &self,
+        bump: &'bump Arena,
+        kind: ColorFallbackKind,
+        light_dark: LightDarkColors,
+    ) -> Self {
         let mut tokens = TokenList::default();
         tokens.v.reserve_exact(self.v.len());
         for old in self.v.iter() {
             let new = match old {
-                TokenOrValue::Color(color) => TokenOrValue::Color(color.get_fallback(bump, kind)),
-                TokenOrValue::Function(f) => TokenOrValue::Function(f.get_fallback(bump, kind)),
-                TokenOrValue::Var(v) => TokenOrValue::Var(v.get_fallback(bump, kind)),
-                TokenOrValue::Env(e) => TokenOrValue::Env(e.get_fallback(bump, kind)),
+                TokenOrValue::Color(color) if light_dark.lowers(color) => {
+                    TokenOrValue::Color(color.get_fallback(bump, kind))
+                }
+                TokenOrValue::Function(f) => {
+                    TokenOrValue::Function(f.get_fallback(bump, kind, light_dark))
+                }
+                TokenOrValue::Var(v) => TokenOrValue::Var(v.get_fallback(bump, kind, light_dark)),
+                TokenOrValue::Env(e) => TokenOrValue::Env(e.get_fallback(bump, kind, light_dark)),
                 _ => old.deep_clone(bump),
             };
             tokens.v.push(new);
@@ -580,36 +589,37 @@ impl<'bump> TokenList<'bump> {
         &mut self,
         bump: &'bump Arena,
         targets: &css::targets::Targets,
+        light_dark: LightDarkColors,
     ) -> ColorFallbacks<'bump> {
         // Get the full list of possible fallbacks, and remove the lowest one, which will replace
         // the original declaration. The remaining fallbacks need to be added as @supports rules.
-        let mut fallbacks = self.get_necessary_fallbacks(targets);
+        let mut fallbacks = self.get_necessary_fallbacks(targets, light_dark);
         let lowest_fallback = fallbacks.lowest();
         fallbacks.remove(lowest_fallback);
 
         let res = [ColorFallbackKind::P3, ColorFallbackKind::LAB].map(|kind| {
             fallbacks
                 .contains(kind)
-                .then(|| self.get_fallback(bump, kind))
+                .then(|| self.get_fallback(bump, kind, light_dark))
         });
 
         if !lowest_fallback.is_empty() {
             for token_or_value in self.v.iter_mut() {
                 match token_or_value {
-                    TokenOrValue::Color(color) => {
+                    TokenOrValue::Color(color) if light_dark.lowers(color) => {
                         *color = color.get_fallback(bump, lowest_fallback);
                     }
                     TokenOrValue::Function(f) => {
-                        *f = f.get_fallback(bump, lowest_fallback);
+                        *f = f.get_fallback(bump, lowest_fallback, light_dark);
                     }
                     TokenOrValue::Var(v) => {
                         if let Some(fallback) = &mut v.fallback {
-                            *fallback = fallback.get_fallback(bump, lowest_fallback);
+                            *fallback = fallback.get_fallback(bump, lowest_fallback, light_dark);
                         }
                     }
                     TokenOrValue::Env(v) => {
                         if let Some(fallback) = &mut v.fallback {
-                            *fallback = fallback.get_fallback(bump, lowest_fallback);
+                            *fallback = fallback.get_fallback(bump, lowest_fallback, light_dark);
                         }
                     }
                     _ => {}
@@ -620,27 +630,28 @@ impl<'bump> TokenList<'bump> {
         res
     }
 
-    pub(crate) fn get_necessary_fallbacks(
+    fn get_necessary_fallbacks(
         &self,
         targets: &css::targets::Targets,
+        light_dark: LightDarkColors,
     ) -> ColorFallbackKind {
         let mut fallbacks = ColorFallbackKind::empty();
         for token_or_value in self.v.iter() {
             match token_or_value {
-                TokenOrValue::Color(color) => {
+                TokenOrValue::Color(color) if light_dark.lowers(color) => {
                     fallbacks.insert(color.get_possible_fallbacks(targets));
                 }
                 TokenOrValue::Function(f) if !f.is_relative_color() => {
-                    fallbacks.insert(f.arguments.get_necessary_fallbacks(targets));
+                    fallbacks.insert(f.arguments.get_necessary_fallbacks(targets, light_dark));
                 }
                 TokenOrValue::Var(v) => {
                     if let Some(fallback) = &v.fallback {
-                        fallbacks.insert(fallback.get_necessary_fallbacks(targets));
+                        fallbacks.insert(fallback.get_necessary_fallbacks(targets, light_dark));
                     }
                 }
                 TokenOrValue::Env(v) => {
                     if let Some(fallback) = &v.fallback {
-                        fallbacks.insert(fallback.get_necessary_fallbacks(targets));
+                        fallbacks.insert(fallback.get_necessary_fallbacks(targets, light_dark));
                     }
                 }
                 _ => {}
@@ -648,6 +659,27 @@ impl<'bump> TokenList<'bump> {
         }
 
         fallbacks
+    }
+
+    /// What a browser with every color function reads after `get_fallbacks`: the last
+    /// `@supports` copy, or the lowered value if there is none. `None` if that is `self`.
+    pub(crate) fn widest_fallback(
+        &self,
+        bump: &'bump Arena,
+        targets: &css::targets::Targets,
+        light_dark: LightDarkColors,
+    ) -> Option<Self> {
+        if self.get_necessary_fallbacks(targets, light_dark).is_empty() {
+            return None;
+        }
+        let mut lowest = self.deep_clone(bump);
+        let fallbacks = lowest.get_fallbacks(bump, targets, light_dark);
+        let widest = fallbacks
+            .into_iter()
+            .flatten()
+            .next_back()
+            .unwrap_or(lowest);
+        (!widest.eql(self)).then_some(widest)
     }
 
     pub(crate) fn is_any_keyword(&self, keywords: &[&[u8]]) -> bool {
@@ -676,6 +708,29 @@ impl<'bump> TokenList<'bump> {
 }
 
 pub type TokenListFns<'bump> = TokenList<'bump>;
+
+/// What `TokenList::get_fallbacks` does with the colors of a `light-dark()`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LightDarkColors {
+    Lowered,
+    /// A `light-dark()` that is printed as written needs no fallback: each browser that reads it
+    /// has `lab()`, `oklab()` and `color()`.
+    AsWritten,
+}
+
+impl LightDarkColors {
+    pub(crate) fn of_custom_property(targets: &css::targets::Targets) -> Self {
+        if targets.should_compile_same(css::compat::Feature::LightDark) {
+            Self::Lowered
+        } else {
+            Self::AsWritten
+        }
+    }
+
+    fn lowers(self, color: &CssColor) -> bool {
+        self == Self::Lowered || !matches!(color, CssColor::LightDark { .. })
+    }
+}
 
 /// The value for browsers with P3, then for browsers with `lab()`.
 pub(crate) type ColorFallbacks<'bump> = [Option<TokenList<'bump>>; 2];
@@ -936,13 +991,18 @@ impl<'bump> Variable<'bump> {
         dest.write_char(b')')
     }
 
-    fn get_fallback(&self, bump: &'bump Arena, kind: ColorFallbackKind) -> Self {
+    fn get_fallback(
+        &self,
+        bump: &'bump Arena,
+        kind: ColorFallbackKind,
+        light_dark: LightDarkColors,
+    ) -> Self {
         Variable {
             name: self.name,
             fallback: self
                 .fallback
                 .as_ref()
-                .map(|fallback| fallback.get_fallback(bump, kind)),
+                .map(|fallback| fallback.get_fallback(bump, kind, light_dark)),
         }
     }
 
@@ -1014,14 +1074,19 @@ impl<'bump> EnvironmentVariable<'bump> {
         dest.write_char(b')')
     }
 
-    fn get_fallback(&self, bump: &'bump Arena, kind: ColorFallbackKind) -> Self {
+    fn get_fallback(
+        &self,
+        bump: &'bump Arena,
+        kind: ColorFallbackKind,
+        light_dark: LightDarkColors,
+    ) -> Self {
         EnvironmentVariable {
             name: self.name,
             indices: self.indices.clone(),
             fallback: self
                 .fallback
                 .as_ref()
-                .map(|fallback| fallback.get_fallback(bump, kind)),
+                .map(|fallback| fallback.get_fallback(bump, kind, light_dark)),
         }
     }
 
@@ -1173,10 +1238,15 @@ impl<'bump> Function<'bump> {
         )
     }
 
-    fn get_fallback(&self, bump: &'bump Arena, kind: ColorFallbackKind) -> Self {
+    fn get_fallback(
+        &self,
+        bump: &'bump Arena,
+        kind: ColorFallbackKind,
+        light_dark: LightDarkColors,
+    ) -> Self {
         Function {
             name: self.name,
-            arguments: self.arguments.get_fallback(bump, kind),
+            arguments: self.arguments.get_fallback(bump, kind, light_dark),
         }
     }
 }

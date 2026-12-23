@@ -75,6 +75,7 @@ impl<'bump> DeclarationBlock<'bump> {
             hndlr: &mut DeclarationHandler<'bump>,
             important: bool,
         ) {
+            let lowers_custom_colors = ctx.lowers_custom_colors;
             for prop in decls.iter_mut() {
                 ctx.is_important = important;
 
@@ -86,6 +87,12 @@ impl<'bump> DeclarationBlock<'bump> {
                         if prop.resets_all() {
                             ctx.remove_logical_rules();
                         }
+                    }
+                    if lowers_custom_colors
+                        && let css::Property::Custom(custom) = prop
+                        && matches!(custom.name, CustomPropertyName::Custom(_))
+                    {
+                        ctx.add_custom_property_fallbacks(&mut custom.value, hndlr.decls.len());
                     }
                     // Move the value out and overwrite the slot with a
                     // non-allocating placeholder so the source list's drop is a

@@ -194,6 +194,30 @@ Bun's CSS bundler converts these color formats to backwards-compatible alternati
 }
 ```
 
+A custom property accepts any value, so a browser does not drop a color there that it cannot read. When a [`cssTarget`](/bundler#csstarget) browser has no `lab()`, `oklch()` or `color()`, Bun writes the RGB color in a custom property of a style rule and adds the wider colors in `@supports` rules after the rule. With `--accent: oklch(60% 0.2 250)` and `cssTarget: ["chrome80", "firefox78", "safari14"]`:
+
+```css title="styles.css" icon="file-code"
+.theme {
+  --accent: #0081f1;
+}
+
+@supports (color: color(display-p3 0 0 0)) {
+  .theme {
+    --accent: color(display-p3 0.128517 0.49701 0.913159);
+  }
+}
+
+@supports (color: lab(0% 0 0)) {
+  .theme {
+    --accent: lab(52.2927% 0.26691 -66.6828);
+  }
+}
+```
+
+The default targets have all three functions, so a custom property keeps its color under them. A custom property in `@keyframes` keeps its color under every target.
+
+A `style()` container query reads a custom property as text. For these targets, Bun makes `@container style(--accent: oklch(60% 0.2 250))` test for the color as written or for its `lab()` copy.
+
 ### Color function
 
 The `color()` function specifies colors in predefined color spaces beyond traditional RGB, giving you access to wider color gamuts.

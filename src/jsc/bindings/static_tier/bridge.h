@@ -943,6 +943,8 @@ static void* serve(void) {
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
   B is_question = BRIDGE.is_answering = BRIDGE.flags & IS_QUESTION;
   u64 lent = BRIDGE.lent, loans = BRIDGE.loans.size();
+  // Its frame has room for arguments that most requests never write.
+  if (UNLIKELY(careful_switches)) Bun__zeroStackBelow();
   JSValue result = perform(word, is_question);
   BRIDGE.is_answering = false;
   auto* exception = scope.exception();

@@ -16,6 +16,7 @@
 #include "JS2Native.h"
 #include "JSNextTickQueue.h"
 #include "NodeAsyncHooks.h"
+#include "ZeroStack.h"
 #include <bitset>
 #include <wtf/HashCountedSet.h>
 #include <wtf/Box.h>

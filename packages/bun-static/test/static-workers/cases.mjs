@@ -77,8 +77,18 @@ async function stopAll(withEngine) {
 }
 
 export const jobs = {
-  readPaths: paths => post(paths.map(path => attempt(() => post(readFileSync(path, "utf8"))) === true)),
-  lastWords() {
+  readPaths(paths) {
+    // The console has another port, so its output may overtake a message.
+    for (const path of paths)
+      try {
+        post(readFileSync(path, "utf8"));
+      } catch (error) {
+        post(String(error));
+      }
+  },
+  lastWords(cells) {
+    Atomics.wait(cells, 0, 0);
+    process.on("exit", () => (Atomics.store(cells, 1, 1), Atomics.notify(cells, 1)));
     for (let n = 0; n < 5; n++) console.log(n);
     throw undefined;
   },
@@ -207,7 +217,12 @@ export const special = {
 };
 
 export const cases = {
-  lastWords: () => start("lastWords").on("error", error => (console.log(error), process.exit())),
+  // The error may overtake the output, unless both arrive while the parent listens and is busy.
+  lastWords() {
+    const cells = newCells();
+    start("lastWords", cells).on("error", error => (console.log(error), process.exit()));
+    (Atomics.store(cells, 0, 1), Atomics.notify(cells, 0), Atomics.wait(cells, 1, 0));
+  },
   clones() {
     const [{ port1, port2 }, other] = [new MessageChannel(), new MessageChannel()];
     const cells = new Int32Array(new (class extends SharedArrayBuffer {})({ valueOf: () => 8 }));

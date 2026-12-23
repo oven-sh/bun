@@ -267,7 +267,7 @@ static void hearOfZygote(int, siginfo_t* info, void*)
 }
 
 // The engine runs the workers if this does not succeed. It comes before the initializers, and allocates nothing.
-void startZygote()
+NEVER_INLINE void startZygote()
 {
     if (const char* wanted = getenv("BUN_STATIC_WORKERS"); (wanted && !strcmp(wanted, "engine")) || static_cast<size_t>(getpagesize()) > unitSize)
         return;

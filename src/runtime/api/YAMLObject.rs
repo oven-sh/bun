@@ -1051,6 +1051,21 @@ struct PendingProperty {
     value: JSValue,
 }
 
+/// ` at line 3, column 1` when the parser recorded where in the input it failed. `e.line` and `e.column` on the
+/// thrown error are the JavaScript call site, so the message is the only place the position in the document can go.
+struct ErrorPosition<'a>(Option<&'a bun_ast::Location>);
+
+impl core::fmt::Display for ErrorPosition<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Some(location) if location.line > 0 && location.column > 0 => {
+                write!(f, " at line {}, column {}", location.line, location.column)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 fn parse_to_values(
     global: &JSGlobalObject,
     input: &[u8],
@@ -1070,7 +1085,11 @@ fn parse_to_values(
                         let first_msg = &log.msgs.get_mut()[0];
                         let error_text = &first_msg.data.text;
                         return Err(global.throw_value(global.create_syntax_error_instance(
-                            format_args!("YAML Parse error: {}", bstr::BStr::new(error_text)),
+                            format_args!(
+                                "YAML Parse error: {}{}",
+                                bstr::BStr::new(error_text),
+                                ErrorPosition(first_msg.data.location.as_ref()),
+                            ),
                         )));
                     }
                     return Err(global.throw_value(global.create_syntax_error_instance(

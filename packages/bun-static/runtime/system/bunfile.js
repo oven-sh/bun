@@ -177,6 +177,9 @@ class Range {
     const { promise, resolve, reject } = Promise.withResolvers();
     this.store.forgetTime();
     start("readPart", call, resolve, error => {
+      // Some file systems say this of a regular file, and Bun then tries again.
+      if (error?.code === "EAGAIN" && typeof target === "string" && this.store.status()?.kind === REGULAR)
+        return resolve(this.makeReal().bytes().then(convert));
       if (error?.code === "EISDIR")
         Object.assign(error, { message: "Directories cannot be read like files", path: this.store.path, errno: 0 });
       reject(error);

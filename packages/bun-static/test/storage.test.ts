@@ -73,9 +73,9 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     const [source, output] = [join(PROGRAMS, name), `${directory}/main`];
     const checkpoints = readFileSync(source, "utf8").match(/\bcheckpoint\b/g)?.length ?? 1;
     const expected = await run([bunExe(), source]);
-    // The HTTP client of Bun logs these.
-    const stderr = expected.stderr.replace(/^Decompression error: \w+\n/gm, "");
-    expect({ ...expected, stderr }).toMatchObject({ stderr: "", exitCode: 0 });
+    // Only the HTTP client of Bun logs these.
+    expected.stderr = expected.stderr.replace(/^Decompression error: \w+\n/gm, "");
+    expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
     // Only the second reuses memory.
     for (const flags of [["--check"], []]) {
       await build(source, output, ...flags);
@@ -118,7 +118,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
         ${aging}
         return typeof statement.get;
       }
-      (0, eval)(process.env.CODE);
+      require("node:vm").runInThisContext(process.env.CODE);
       await drop();
       const write = 'new (require("bun:sqlite").Database)("data").run("pragma busy_timeout = 30000; delete from t")';
       const { exitCode } = await Bun.$\`\${process.env.BUN} -e \${write}\`.nothrow();
@@ -131,7 +131,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
   test("both tiers remember the same size of a Bun.file", async () => {
     await expectOutput(
       `import fs from "node:fs";
-      const [sizeInEngine, writeInEngine] = (0, eval)(process.env.CODE);
+      const [sizeInEngine, writeInEngine] = require("node:vm").runInThisContext(process.env.CODE);
       const streamed = async file => Buffer.concat(await Array.fromAsync(file.stream())).toString();
       const fresh = () => (fs.writeFileSync("file", "abc"), Bun.file("file"));
       let file = fresh();
@@ -151,12 +151,11 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
   test("the engine's Bun.write leaves its destination alone if a static stream has failed or reads it", async () => {
     await expectOutput(
       `import fs from "node:fs";
-      const write = (0, eval)(process.env.CODE);
+      const write = require("node:vm").runInThisContext(process.env.CODE);
       fs.writeFileSync("file", Buffer.alloc(3e6));
       const begun = Bun.file("file").stream();
-      for await (const _ of begun.values({ preventCancel: true })) break;
       const unreadable = Bun.file(fs.openSync("other", "w")).stream();
-      unreadable.getReader().releaseLock();
+      for (const stream of [begun, unreadable]) stream.getReader().releaseLock();
       await new Promise(setImmediate);
       for (const stream of [begun, unreadable]) console.log(await write(stream), fs.statSync("file").size);`,
       "ERR_INVALID_STATE 3000000\nEBADF 3000000\n",
@@ -184,6 +183,22 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
       console.log(process.resourceUsage().maxRSS - before < 4e5);`,
       "629145603 aend\ntrue\n",
     );
+  });
+
+  test.skipIf(isASAN || !Bun.which("cc"))("a regular file is read again after EAGAIN", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": "console.log(await Bun.file(process.argv[2]).text())",
+      file: "hello",
+    });
+    const [output, file, supervisor] = ["main", "file", "supervisor"].map(name => `${directory}/${name}`);
+    const source = join(import.meta.dir, "../../../test/js/bun/io/fail-nth-read.c");
+    expect(await run(["cc", "-o", supervisor, source])).toMatchObject({ exitCode: 0 });
+    await build(`${output}.mjs`, output);
+    const [nth, EAGAIN] = ["1", "11"];
+    expect(await run([supervisor, file, nth, EAGAIN, "--", output, file])).toMatchObject({
+      stdout: "hello\n",
+      exitCode: 0,
+    });
   });
 
   test("an empty buffer is no path", async () => {

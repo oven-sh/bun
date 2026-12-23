@@ -159,7 +159,7 @@ test("prints the stack trace when a `sources` entry is longer than a path buffer
   expect(exitCode).toBe(1);
 });
 
-// A `// @bun` file names its map in a `//# sourceMappingURL=` comment. The map is that file, resolved from the directory
+// A `// @bun` file names its map in a `//# sourceMappingURL=` comment on its last line. The map is that file, resolved from the directory
 // of the `// @bun` file, and `<file>.map` if that file is missing or is not a map. `bun build` writes `<file>.map` in the
 // URL after a `publicPath` that is not relative to the file: for a file of that name in another directory, `<file>.map`
 // goes first. A map with the debug id of another file is not the map, if there is another one.
@@ -321,6 +321,11 @@ describe("the map that the sourceMappingURL comment names", () => {
       },
       "at show (<dir>/maps/right.ts:3:1)",
     ],
+    [
+      "the comment wins when the debug id line of the file has no id",
+      { "file.mjs": builtAs("", "maps/x.map"), "maps/x.map": mapOf("right.ts", { debugId: otherId }) },
+      "at show (<dir>/maps/right.ts:3:1)",
+    ],
     // As before: this change does not decide what a `<file>.map` of another build is when it is the only map.
     [
       "<file>.map with the debug id of another file, when there is no other map",
@@ -367,7 +372,17 @@ describe("the map that the sourceMappingURL comment names", () => {
       { "file.mjs": show + text, "maps/x.map": mapOf("wrong.ts"), "file.mjs.map": mapOf("right.ts") },
       right,
     ]),
-    // `bun build` writes its comment last. A `banner` can hold one that is for another file.
+    // `bun build` writes its comment on the last line, with the debug id of the file on the line above.
+    [
+      "<file>.map when a line follows the comment",
+      {
+        "file.mjs": linkedTo("maps/x.map") + "// built by CI\n",
+        "maps/x.map": mapOf("wrong.ts"),
+        "file.mjs.map": mapOf("right.ts"),
+      },
+      right,
+    ],
+    // A `banner` can hold a comment that is for another file.
     [
       "<file>.map when code follows the comment",
       {

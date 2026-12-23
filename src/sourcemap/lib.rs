@@ -500,11 +500,14 @@ pub(crate) fn get_source_map_impl<P: SourceProvider + ?Sized>(
                 match parse_url(&arena, url.slice(), result) {
                     Ok(Some(parsed)) => break 'parsed (SourceMapLoadHint::IsInlineMap, parsed),
                     Ok(None) => {
-                        // The text of a `// @bun` file on disk is 8-bit: the loader does not decode it.
                         if let Some(line_break) = line_break
-                            && map_file::is_last_comment(source.latin1(), line_break)
+                            && map_file::is_last_line(source.latin1(), line_break)
                         {
-                            link = Some(map_file::Link { source, url });
+                            link = Some(map_file::Link {
+                                text: source.latin1(),
+                                line_break,
+                                url,
+                            });
                         }
                     }
                     Err(err) => inline_err = Some(err),

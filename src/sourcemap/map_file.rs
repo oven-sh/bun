@@ -9,27 +9,21 @@ use bun_sys::{File, SizeHint};
 
 use crate::{ParseUrl, ParseUrlResultHint, ParsedSourceMap, SourceMapLoadHint, debug_id};
 
-/// A `sourceMappingURL` comment that can name a map file: [`is_last_comment`], and its URL is not a `data:` URL.
+/// A `sourceMappingURL` comment that can name a map file: [`is_last_line`], and its URL is not a `data:` URL.
 pub(crate) struct Link<'a> {
-    /// The text of the file that has the comment.
-    pub source: &'a bun_core::String,
+    /// The file that has the comment. Its text is 8-bit: the loader does not decode a `// @bun` file.
+    pub text: &'a [u8],
+    /// The index in `text` of the line break before the comment.
+    pub line_break: usize,
     pub url: Utf8Bytes<'a>,
 }
 
-/// Whether the `sourceMappingURL` line after `line_break` is a comment with no code after it. Such a line is text in
-/// a template literal, in a block comment, and in a string that a backslash continues.
-pub(crate) fn is_last_comment(text: &[u8], line_break: usize) -> bool {
-    let (before, from_comment) = text.split_at(line_break);
-    if strings::trim_right(before, b"\r").ends_with(b"\\") {
-        return false;
-    }
-    if strings::contains_char(from_comment, b'`') || strings::contains(from_comment, b"*/") {
-        return false;
-    }
-    strings::split(from_comment, b"\n").all(|line| {
-        let line = strings::trim_left(line, b" \t\r");
-        line.is_empty() || line.starts_with(b"//")
-    })
+/// Whether the `sourceMappingURL` line after `line_break` is the last line of the file, which is where `bun build`
+/// writes the comment. In a file that parses, the last line is not text in a string or in a block comment.
+pub(crate) fn is_last_line(text: &[u8], line_break: usize) -> bool {
+    let line = &text[line_break + 1..];
+    let after = strings::index_of_char_usize(line, b'\n').map_or(&line[..0], |end| &line[end..]);
+    strings::trim(after, b"\n\r \t").is_empty()
 }
 
 /// The file that the URL of the comment names. `None` if that is `<source_filename>.map`, or no file.
@@ -104,8 +98,7 @@ pub(crate) fn load(
     // Without a named file there is nothing to choose, and `<source_filename>.map` is the map as it is.
     let file_id = linked
         .as_ref()
-        .and_then(|(link, _)| debug_id::of_file(link.source));
-    let file_id = file_id.as_deref();
+        .and_then(|(link, _)| debug_id::above_line(link.text, link.line_break));
     let is_sidecar_first = match (&linked, &sidecar) {
         (Some((_, linked)), Some(sidecar)) => {
             bun_paths::basename(linked) == bun_paths::basename(sidecar)

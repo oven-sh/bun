@@ -293,6 +293,7 @@ Limits:
 - Without `--parallel`, the process that runs the tests starts with the flags that `bun test` was started with, whatever setup does to `BUN_OPTIONS`. The test files see what setup did. With `--parallel`, a worker starts after setup, so it also reads the flags of a `BUN_OPTIONS` that setup sets.
 - Without `--parallel`, the process that runs the tests starts after setup. If setup deletes `BUN_INSPECT` or another variable of the debugger, the debugger doesn't attach to the tests.
 - Without `--parallel`, a signal that `bun test` was started to ignore, as with `nohup`, is also ignored by the process that runs the tests, unless a test file listens for it. Such a signal never ends the run without teardown.
+- The process ends when the last teardown function has returned and its promise has settled. Work that a teardown function starts and doesn't await may not finish. If it has failed by then, the error fails the run.
 - A `process.on("SIGINT")` or `process.on("SIGTERM")` listener of a setup module doesn't run while the test files run.
 - If setup calls `process.chdir()`, the process is back in the directory where `bun test` runs while the test files run. A relative path in what setup left running, such as a server's handler, starts there.
 - `--watch` and `--hot` are refused with `globalSetup`.

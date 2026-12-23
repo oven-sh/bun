@@ -486,7 +486,8 @@ impl GlobalSetup {
     }
 
     /// Runs the teardown functions, those of the last module first. An error of one is printed and fails a run that
-    /// passed, and the others still run.
+    /// passed, and the others still run. So does an error in what one started and did not await, if it is there by the
+    /// time the function has returned.
     #[optimize(size)]
     fn tear_down(&self, vm: &VirtualMachine) {
         let global = vm.global();
@@ -502,6 +503,9 @@ impl GlobalSetup {
                     self.code_of_run.set(Some(1));
                 }
             }
+            // What the function started and did not await may have failed already. A rejection that nothing handles is
+            // reported by a turn of the event loop, and `settle` turns it only while it waits.
+            vm.event_loop().tick();
         }
         Output::flush();
     }

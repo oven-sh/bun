@@ -1171,6 +1171,51 @@ describe.concurrent("--global-setup", () => {
       });
     });
 
+    // The cleanup is not awaited, and fails before its first real wait.
+    test.each(eachWay)("a teardown whose cleanup rejects without being awaited fails the run: %j", async flags => {
+      const cleanup = `const cleanup = async () => { throw new Error("cleanup failed on purpose"); };`;
+      const endsWith = (files: Record<string, string>, modules: string[]) =>
+        run({ ...files, "a.test.ts": passes, "b.test.ts": passes }, [
+          ...modules.flatMap(module => ["--global-setup", module]),
+          ...flags,
+        ]);
+      const [sync, async_, beforeExit, handled] = await Promise.all([
+        endsWith({ "setup.ts": `${cleanup}\nexport default () => () => { cleanup(); };` }, ["./setup.ts"]),
+        endsWith({ "setup.ts": `${cleanup}\nexport default () => async () => { cleanup(); };` }, ["./setup.ts"]),
+        // The teardown functions run in reverse, so the one that ends the process is the last.
+        endsWith(
+          {
+            "exits.ts": `export default () => () => process.exit(0);`,
+            "setup.ts": `${cleanup}\nexport default () => () => { cleanup(); };`,
+          },
+          ["./exits.ts", "./setup.ts"],
+        ),
+        endsWith(
+          {
+            "setup.ts": `
+              ${defineLog}
+              ${cleanup}
+              export default () => {
+                process.on("unhandledRejection", reason => log("unhandledRejection: " + reason.message));
+                return () => { cleanup(); };
+              };
+            `,
+          },
+          ["./setup.ts"],
+        ),
+      ]);
+      for (const { out, exitCode } of [sync, async_, beforeExit]) {
+        expect(out).toContain("error: cleanup failed on purpose");
+        expect(out).toContain(" 2 pass\n 0 fail");
+        expect(exitCode).toBe(1);
+      }
+      expect(handled.out).not.toContain("cleanup failed on purpose");
+      expect({ log: handled.log, exitCode: handled.exitCode }).toEqual({
+        log: ["unhandledRejection: cleanup failed on purpose"],
+        exitCode: 0,
+      });
+    });
+
     test.each(eachWay)(
       "a teardown that failed fails the run, also if the next one ends the process: %j",
       async flags => {

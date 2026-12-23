@@ -18,7 +18,8 @@ mod util;
 pub use document::Document;
 use document::Mdast;
 
-use bun_lint::languages::{Configured, LineBreaks, Parsed, Rejection, SyntaxError};
+use bun_lint::language::InvalidLanguageOptions;
+use bun_lint::languages::{Configured, LineBreaks, Parsed, Rejection, SyntaxError, Unparsable};
 use bun_lint::options::Json;
 use bun_lint::rule::{Kind, Meta, Plugin};
 
@@ -34,7 +35,7 @@ pub(crate) mod prelude {
     pub(crate) use bun_lint::context::Cx;
     pub(crate) use bun_lint::options::Options;
     pub(crate) use bun_lint::regex::Regex;
-    pub(crate) use bun_lint::rule::{Fixable, Message, Meta, On, Rule};
+    pub(crate) use bun_lint::rule::{Fixable, Message, Meta, On, OptionsError, Rule};
     pub(crate) use bun_lint::span::Span;
     pub(crate) use bun_lint::utils::text::to_lower_case;
     pub(crate) use rustc_hash::{FxHashMap, FxHashSet};
@@ -98,39 +99,12 @@ pub(crate) struct Dialect {
     pub(crate) math: bool,
 }
 
-/// `` `${value}` ``
-fn push_as_js_string(value: &Json, out: &mut Vec<u8>) {
-    match value {
-        Json::Null => out.extend_from_slice(b"null"),
-        Json::Bool(it) => out.extend_from_slice(if *it { b"true" } else { b"false" }),
-        Json::Number(it) => out.extend_from_slice(&bun_lint::utils::text::number_to_string(*it)),
-        Json::String(it) => out.extend_from_slice(it),
-        Json::Array(items) => {
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 {
-                    out.push(b',');
-                }
-                if !matches!(item, Json::Null) {
-                    push_as_js_string(item, out);
-                }
-            }
-        }
-        Json::Object(_) => out.extend_from_slice(b"[object Object]"),
-    }
-}
-
 impl Dialect {
-    /// `name` is the part of `language` after the `/`. `Err` has the message that `validateLanguageOptions` throws.
-    pub(crate) fn new(name: &[u8], options: &Json) -> Result<Dialect, Vec<u8>> {
+    /// `name` is the part of `language` after the `/`.
+    pub(crate) fn new(name: &[u8], options: &Json) -> Result<Dialect, InvalidLanguageOptions> {
         let mut dialect = Dialect {
             is_gfm: name == b"gfm",
             ..Dialect::default()
-        };
-        let invalid = |value: &Json, rest: &str| {
-            let mut message = b"Invalid language option value `".to_vec();
-            push_as_js_string(value, &mut message);
-            message.extend_from_slice(rest.as_bytes());
-            message
         };
         if let Some(value) = options.get(b"frontmatter") {
             dialect.front_matter = match (value.as_bool(), value.as_str()) {
@@ -138,18 +112,13 @@ impl Dialect {
                 (_, Some(b"yaml")) => FrontMatter::Yaml,
                 (_, Some(b"toml")) => FrontMatter::Toml,
                 (_, Some(b"json")) => FrontMatter::Json,
-                _ => {
-                    return Err(invalid(
-                        value,
-                        "` for frontmatter. Expected one of `false`, `\"yaml\"`, `\"toml\"`, or `\"json\"`.",
-                    ));
-                }
+                _ => return Err(InvalidLanguageOptions::FrontMatter(value.clone())),
             };
         }
         if let Some(value) = options.get(b"math") {
             dialect.math = value
                 .as_bool()
-                .ok_or_else(|| invalid(value, "` for math. Expected a boolean."))?;
+                .ok_or_else(|| InvalidLanguageOptions::Math(value.clone()))?;
         }
         Ok(dialect)
     }
@@ -173,16 +142,15 @@ impl bun_lint::languages::Language for Markdown {
     fn configure(&self, name: &[u8], options: &Json) -> Result<Configured, Rejection> {
         match Dialect::new(name, options) {
             Ok(dialect) => Ok(std::sync::Arc::new(dialect)),
-            Err(message) => Err(Rejection::Invalid(message)),
+            Err(why) => Err(Rejection::Invalid(why)),
         }
     }
 
     fn parse(&self, text: &[u8], configured: &Configured) -> Result<Parsed, Vec<SyntaxError>> {
         let dialect = configured.downcast_ref::<Dialect>().copied();
-        // Any text is valid Markdown, so the parser's size and depth limits are the only way to fail.
         let Some(mdast) = Mdast::parse(text, dialect.unwrap_or_default()) else {
             return Err(vec![SyntaxError {
-                message: b"The file is too large or nested too deeply.".to_vec(),
+                why: Unparsable::Markdown,
                 line: 1,
                 column: 1,
             }]);

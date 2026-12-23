@@ -355,10 +355,10 @@ pub(super) fn parse_errors_and_stage<'a>(file: &'a File<'a>) -> (Vec<LintMessage
     let parser = file.language().parser;
     // This error has no position.
     if parser == Parser::Espree
-        && let Some(message) = espree::editions::invalid_parser_options(file)
+        && let Some(why) = espree::editions::invalid_parser_options(file)
     {
         let options_error = LintMessage {
-            message: [b"Parsing error: ", &message[..]].concat().into(),
+            message: [b"Parsing error: ", &why.message()[..]].concat().into(),
             is_fatal: true,
             ..LintMessage::default()
         };

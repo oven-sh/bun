@@ -170,10 +170,46 @@ pub(crate) struct Thrown {
     pub(crate) rule: u16,
     /// `None` if it's thrown before ESLint reaches any node, outside the rule's code.
     pub(crate) at: Option<u32>,
-    /// `error.name`
-    pub(crate) name: &'static str,
-    /// `error.message`
-    pub(crate) message: Vec<u8>,
+    pub(crate) error: RuleError,
+}
+
+/// What a rule throws while it lints a file.
+#[derive(Debug)]
+pub enum RuleError {
+    /// `" ".repeat(count)`
+    InvalidCount(f64),
+    InvalidStringLength,
+    /// `getLocFromIndex(index)`
+    IndexOutOfRange {
+        index: i64,
+        length: i64,
+    },
+    Selector(crate::selector::Error),
+    /// From a JavaScript plugin's rule: [`Failure::message`](crate::js_plugin::Failure::message).
+    Js(Vec<u8>),
+}
+
+impl RuleError {
+    /// The error as `tool` prints it, without the stack.
+    pub(crate) fn message(&self, tool: Tool) -> Vec<u8> {
+        match self {
+            RuleError::InvalidCount(count) => {
+                let count = crate::utils::text::number_to_string(*count);
+                [&b"RangeError: Invalid count value: "[..], &count].concat()
+            }
+            RuleError::InvalidStringLength => b"RangeError: Invalid string length".to_vec(),
+            RuleError::IndexOutOfRange { index, length } => format!(
+                "RangeError: Index out of range (requested index {index}, but source text has length {length})."
+            )
+            .into_bytes(),
+            // Where the run ends, "error:" is printed in place of a plain `Error:`.
+            RuleError::Selector(error) => match tool {
+                Tool::Eslint => error.message().to_vec(),
+                Tool::Oxlint => [b"Error: ", error.message()].concat(),
+            },
+            RuleError::Js(printed) => printed.clone(),
+        }
+    }
 }
 
 /// The context of the rule `R` for the file being linted. It dereferences to the [`File`].
@@ -221,9 +257,8 @@ impl<'a, R: Rule> Cx<'a, R> {
         self.base.report(at.span(), at.packed_node(), message)
     }
 
-    /// Does what `throw new Error(message)` does in a JavaScript rule. It's for a rule that can't do its job, for
-    /// example because a file named in its options is missing. `name` is the class of the error, and `at` is the node
-    /// whose listener throws.
+    /// Does what `throw` does in a JavaScript rule. It's for a rule that can't do its job, for example because a file
+    /// named in its options is missing. `at` is the node whose listener throws.
     ///
     /// The rule's severity doesn't matter. With an oxlint config, the file gets one error that has no rule name and
     /// that no comment can disable. The rest matches what oxlint does when a JavaScript plugin rule throws. Findings
@@ -234,8 +269,8 @@ impl<'a, R: Rule> Cx<'a, R> {
     /// Only one throw per file counts, so it's fine to call this for every node. The call returns, so `return` after
     /// it.
     #[inline]
-    pub fn throw(&self, at: impl Spanned, name: &'static str, message: impl Into<Vec<u8>>) {
-        self.base.throw(at.span().start, name, message.into());
+    pub fn throw(&self, at: impl Spanned, error: RuleError) {
+        self.base.throw(at.span().start, error);
     }
 
     /// The repeat count that JavaScript's `" ".repeat(count)` would use. `None` if it would throw, in which case the
@@ -244,8 +279,8 @@ impl<'a, R: Rule> Cx<'a, R> {
     pub fn repeat_count(&self, count: f64, at: impl Spanned) -> Option<u64> {
         match self.base.repeat_count(count) {
             Ok(count) => Some(count),
-            Err(message) => {
-                self.throw(at, "RangeError", message);
+            Err(error) => {
+                self.throw(at, error);
                 None
             }
         }
@@ -258,8 +293,7 @@ impl<'a, R: Rule> Cx<'a, R> {
         *self.base.file.sink.thrown.borrow_mut() = Some(Thrown {
             rule: self.base.rule,
             at: None,
-            name: "Error",
-            message: error.message().to_vec(),
+            error: RuleError::Selector(error.clone()),
         });
     }
 
@@ -342,38 +376,29 @@ impl<'a> CxBase<'a> {
         }))
     }
 
-    /// `Err` has the `RangeError`'s message.
-    fn repeat_count(&self, count: f64) -> Result<u64, Vec<u8>> {
+    fn repeat_count(&self, count: f64) -> Result<u64, RuleError> {
         // `ToIntegerOrInfinity`
         let whole = if count.is_nan() { 0.0 } else { count.trunc() };
-        let message = match whole {
-            _ if whole < 0.0 || whole.is_infinite() => {
-                let count = crate::utils::text::number_to_string(count);
-                [&b"Invalid count value: "[..], &count].concat()
-            }
-            _ if whole > crate::fix::MAX_STRING_LENGTH as f64 => b"Invalid string length".to_vec(),
+        let error = match whole {
+            _ if whole < 0.0 || whole.is_infinite() => RuleError::InvalidCount(count),
+            _ if whole > crate::fix::MAX_STRING_LENGTH as f64 => RuleError::InvalidStringLength,
             _ => return Ok(whole as u64),
         };
         let name = self.meta.name.as_bytes();
         match self.file.language().is_oxlint() && crate::linter::config::is_oxlint_rule(name) {
             true => Ok(whole.max(0.0) as u64),
-            false => Err(message),
+            false => Err(error),
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn throw(&self, at: u32, name: &'static str, message: Vec<u8>) {
+    fn throw(&self, at: u32, error: RuleError) {
         let (rule, at) = (self.rule, Some(at));
         let mut thrown = self.file.sink.thrown.borrow_mut();
         // Listeners are called in no particular order here. ESLint gets to the first node in the text first.
         if thrown.as_ref().is_none_or(|it| at < it.at) {
-            *thrown = Some(Thrown {
-                rule,
-                at,
-                name,
-                message,
-            });
+            *thrown = Some(Thrown { rule, at, error });
         }
     }
 

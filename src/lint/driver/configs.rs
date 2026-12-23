@@ -34,10 +34,10 @@ use bun_lint::language::InferGlobals;
 use bun_lint::language::Tool;
 use bun_lint::linter::config::json_for_oxlint;
 use bun_lint::linter::{
-    Config, FileConfig, LegacyFile, LegacyOptions, NamedPlugin, Registry, ResolvedConfig,
-    ShadowedBuiltinPlugin, canonical_oxlint_plugin, formatting_rules, is_oxlint_plugin,
-    oxlint_category_of_key, oxlint_filter_keys, oxlint_rule_key, oxlint_written_name,
-    parse_rule_id,
+    Config, ConfigError, FileConfig, LegacyFile, LegacyOptions, NamedPlugin, Registry,
+    ResolvedConfig, ShadowedBuiltinPlugin, canonical_oxlint_plugin, formatting_rules,
+    is_oxlint_plugin, oxlint_category_of_key, oxlint_filter_keys, oxlint_rule_key,
+    oxlint_written_name, parse_rule_id,
 };
 use bun_lint::options::Json;
 use bun_lint::paths::PathKind;
@@ -1298,7 +1298,7 @@ impl<'l> Loader<'l> {
         file_config: Json,
         source: FlatSource,
         named: Vec<NamedPlugin>,
-    ) -> Result<Config, Fatal> {
+    ) -> Result<Config, ConfigError> {
         let mut all = vec![file_config];
         // `built_in` has already added these.
         if source == FlatSource::Eslint {
@@ -1321,8 +1321,7 @@ impl<'l> Loader<'l> {
                 named,
             ),
             FlatSource::BuiltIn => Config::without_config_file(registry, base_path, &all, named),
-        }
-        .map_err(|error| Fatal(error.message))?;
+        }?;
         let installed = installed_version(base_path, b"eslint");
         if let Some((major @ ..10, _)) = installed.and_then(|it| minor_of(&it)) {
             config.follow_eslint(if major < 9 { 8 } else { 9 });
@@ -1495,7 +1494,7 @@ impl<'l> Loader<'l> {
                     b"Cannot use the configuration file ",
                     path,
                     b":\n",
-                    &error.message[..],
+                    &error.message(),
                 ]
                 .concat(),
             )
@@ -1841,7 +1840,8 @@ impl<'l> Loader<'l> {
             &plugins,
             user_objects,
         ));
-        let mut config = self.flat(b"/", Json::Array(objects), FlatSource::BuiltIn, plugins)?;
+        let config = self.flat(b"/", Json::Array(objects), FlatSource::BuiltIn, plugins);
+        let mut config = config.map_err(|error| Fatal(error.message()))?;
         // On by default when the run has types anyway, since then it costs nothing extra.
         config.infer_globals(match self.options.infer_globals {
             Some(true) => InferGlobals::Instead,
@@ -1940,7 +1940,7 @@ impl<'l> Loader<'l> {
                 ];
                 return Err(cannot_use(&why.concat()));
             }
-            Config::check_shape_for_oxlint(&json).map_err(|error| cannot_use(&error.message))?;
+            Config::check_shape_for_oxlint(&json).map_err(|error| cannot_use(&error.message()))?;
             let is_nested = self.options.config.is_none()
                 && (paths::dirname(path).strip_prefix(self.cwd()))
                     .is_some_and(|rest| rest.starts_with(b"/"));
@@ -1991,7 +1991,7 @@ impl<'l> Loader<'l> {
                     FlatSource::Eslint,
                     named.clone(),
                 )
-                .map_err(|Fatal(why)| Fatal(self.prefix_with_source(Some(path), &why)))?
+                .map_err(|why| Fatal(self.prefix_with_source(Some(path), &why)))?
             }
             Flavor::Oxlint => self.rc(path, json)?,
         };
@@ -2085,12 +2085,14 @@ impl<'l> Loader<'l> {
                 self.check_flags(Flavor::Eslint, None)?;
                 let named = self.named_plugins(Flavor::Eslint)?;
                 Ok(Arc::new(Loaded {
-                    config: self.flat(
-                        base_path,
-                        Json::Array(Vec::new()),
-                        FlatSource::Eslint,
-                        named.clone(),
-                    )?,
+                    config: self
+                        .flat(
+                            base_path,
+                            Json::Array(Vec::new()),
+                            FlatSource::Eslint,
+                            named.clone(),
+                        )
+                        .map_err(|error| Fatal(error.message()))?,
                     flavor: Flavor::Eslint,
                     file: None,
                     wants_types: None,
@@ -2273,15 +2275,10 @@ impl<'l> Loader<'l> {
         Err(self.fatal(native::Mistake::new(message, wildcard.key_at)))
     }
 
-    /// Prefixes `why`, ESLint's message about an invalid config, with a line that says where the mistake is. That's
-    /// `file` (the config file), bunfig.toml or `--rule`.
-    pub(crate) fn prefix_with_source(&self, file: Option<&[u8]>, why: &[u8]) -> Vec<u8> {
-        // ESLint 9's wording first, then ESLint 8's.
-        let is_about = |id: &[u8]| {
-            let mentions = |before: &[u8]| strings::contains(why, &[before, id, b"\""].concat());
-            mentions(b"Key \"rules\": Key \"")
-                || why.starts_with(b"CLIOptions") && mentions(b"Configuration for rule \"")
-        };
+    /// Prefixes ESLint's message about an invalid config with a line that says where the mistake is. That's `file` (the
+    /// config file), bunfig.toml or `--rule`.
+    pub(crate) fn prefix_with_source(&self, file: Option<&[u8]>, why: &ConfigError) -> Vec<u8> {
+        let is_about = |id: &[u8]| why.rule() == Some(id);
         let rule = self.options.rule.iter().position(|it| is_about(&it.0));
         let mut override_rules = self.options.overrides.iter().flat_map(|it| &it.rules);
         let locations = &self.options.bunfig_rules;
@@ -2292,9 +2289,9 @@ impl<'l> Loader<'l> {
             (None, _) if override_rules.any(|it| is_about(&it.0)) => self.options.bunfig.clone(),
             (Some(_), _) => b"--rule".to_vec(),
             (None, Some(file)) => paths::relative(self.cwd(), file),
-            (None, None) => return why.to_vec(),
+            (None, None) => return why.message(),
         };
-        [b"Invalid config in ", &source[..], b"\n", why].concat()
+        [b"Invalid config in ", &source[..], b"\n", &why.message()].concat()
     }
 
     /// The formatted error for an invalid rule setting in bunfig.toml or `--rule`. Only set when there's no config
@@ -2612,7 +2609,7 @@ impl<'l> Loader<'l> {
             &mut load,
             &mut load_plugin,
         )
-        .map_err(|error| Fatal(self.prefix_with_source(file.as_deref(), &error.message)))?;
+        .map_err(|error| Fatal(self.prefix_with_source(file.as_deref(), &error)))?;
         for note in config.notes() {
             self.warn(&[note]);
         }

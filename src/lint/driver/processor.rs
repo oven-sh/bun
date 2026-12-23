@@ -10,7 +10,9 @@ use crate::results::FileResult;
 use bun_lint::js_plugin::{
     self, Block, EslintFailure, Processor, Route, read_messages, write_messages,
 };
-use bun_lint::linter::{FileConfig, LintResult, LintStatus, ResolvedConfig, RuleId};
+use bun_lint::linter::{
+    ConfigError, FileConfig, LintResult, LintStatus, ResolvedConfig, RuleId, Thrown,
+};
 use std::sync::Arc;
 
 #[derive(Copy, Clone)]
@@ -23,9 +25,9 @@ struct Text<'t> {
     fixes: Fixes,
 }
 
-fn thrown(message: Vec<u8>) -> LintResult {
+fn thrown(error: Thrown) -> LintResult {
     LintResult {
-        status: LintStatus::Thrown(message),
+        status: LintStatus::Thrown(Box::new(error)),
         ..LintResult::default()
     }
 }
@@ -38,23 +40,6 @@ fn needs_eslint() -> LintResult {
         status: LintStatus::NeedsAnotherLinter,
         ..LintResult::default()
     }
-}
-
-/// ESLint's error for a `processor` that doesn't exist.
-fn no_such_processor(config: &ResolvedConfig) -> Vec<u8> {
-    let processor_id = config.processor.as_deref().unwrap_or_default();
-    let (plugin, name) = match bun_core::strings::last_index_of_char(processor_id, b'/') {
-        Some(at) => (&processor_id[..at], &processor_id[at + 1..]),
-        None => (&b""[..], processor_id),
-    };
-    [
-        b"Key \"processor\": Could not find \"",
-        name,
-        b"\" in plugin \"",
-        plugin,
-        b"\".",
-    ]
-    .concat()
 }
 
 impl Context<'_, '_> {
@@ -137,7 +122,7 @@ impl Context<'_, '_> {
         };
         let result = self.verify_routed(loaded, block, &own);
         // The file's other blocks are still linted, so the warning lists only this one.
-        if result.status == LintStatus::NeedsAnotherLinter {
+        if matches!(result.status, LintStatus::NeedsAnotherLinter) {
             self.needs_eslint.lock().push((path, loaded.flavor));
             return LintResult::default();
         }
@@ -172,7 +157,7 @@ impl Context<'_, '_> {
             self.verify_in_language(it.path, len, it.text, (config, dialect), it.fixes)
         });
         match (
-            linted.filter(|it| it.status != LintStatus::NeedsAnotherLinter),
+            linted.filter(|it| !matches!(it.status, LintStatus::NeedsAnotherLinter)),
             &loaded.for_eslint,
         ) {
             (Some(result), _) => result,
@@ -205,10 +190,10 @@ impl Context<'_, '_> {
                 }
                 let result = self.verify_block(loaded, file, config, block);
                 if let LintStatus::Thrown(thrown) = result.status {
-                    return Err(thrown);
+                    return Err(thrown.message());
                 }
                 // An unread result only gets here if the block is the whole file.
-                needs_another_linter |= result.status == LintStatus::NeedsAnotherLinter;
+                needs_another_linter |= matches!(result.status, LintStatus::NeedsAnotherLinter);
                 let (Block::Unnamed(text) | Block::Named { text, .. }) = block;
                 write_messages(&mut lists, &result.messages, &result.suppressed, text);
             }
@@ -229,7 +214,7 @@ impl Context<'_, '_> {
                     ..LintResult::default()
                 }
             }
-            Err(message) => thrown(message),
+            Err(message) => thrown(Thrown::Host(message)),
         }
     }
 
@@ -263,7 +248,7 @@ impl Context<'_, '_> {
                 Some(linted.deprecated),
             ),
             Err(EslintFailure::NotInstalled) => (needs_eslint(), None),
-            Err(EslintFailure::Thrown(message)) => (thrown(message), None),
+            Err(EslintFailure::Thrown(message)) => (thrown(Thrown::Host(message)), None),
         }
     }
 
@@ -274,7 +259,7 @@ impl Context<'_, '_> {
             return self.verify_with_eslint(loaded, it, config).0;
         }
         if let Some(error) = &config.error {
-            return thrown(error.clone());
+            return thrown(Thrown::Config(error.clone()));
         }
         match (route, &config.processor_location) {
             (Route::Native, _) => self.verify_natively(loaded, it, it.path, it.text, config),
@@ -286,7 +271,10 @@ impl Context<'_, '_> {
             (Route::Processor, Some(processor)) => {
                 self.verify_with_processor(loaded, it, config, processor)
             }
-            (Route::Processor, None) => thrown(no_such_processor(config)),
+            (Route::Processor, None) => {
+                let id = config.processor.clone().unwrap_or_default();
+                thrown(Thrown::Config(ConfigError::ProcessorNotFound(id)))
+            }
             (Route::Unsupported, _) if config.route_without_processor(it.path) == Route::Eslint => {
                 needs_eslint()
             }
@@ -338,7 +326,7 @@ impl Context<'_, '_> {
                 }
                 _ => self.verify_routed(loaded, it, config),
             };
-            needs_another_linter |= result.status == LintStatus::NeedsAnotherLinter;
+            needs_another_linter |= matches!(result.status, LintStatus::NeedsAnotherLinter);
             // ESLint and processors always produce fixes, whether or not they're read.
             if !reads_fixes {
                 for message in result.messages.iter_mut().chain(&mut result.suppressed) {

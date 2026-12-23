@@ -422,7 +422,7 @@ impl Context<'_, '_> {
             all.messages.append(&mut result.messages);
             all.suppressed.append(&mut result.suppressed);
             all.skipped_rules.append(&mut result.skipped_rules);
-            if all.status == LintStatus::Linted
+            if matches!(all.status, LintStatus::Linted)
                 && matches!(result.status, LintStatus::HandedBack(_))
             {
                 all.status = result.status;

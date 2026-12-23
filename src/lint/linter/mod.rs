@@ -17,7 +17,7 @@
 //! let config = Config::from_flat_json(linter.registry(), directory_of_the_configuration, &json)?;
 //! // On any thread, for each file:
 //! let FileConfig::Matched(resolved) = config.get(linter.registry(), path) else { continue };
-//! if let Some(message) = &resolved.error { /* ESLint refuses to run */ }
+//! if let Some(error) = &resolved.error { /* ESLint refuses to run */ }
 //! if resolved.route(path) != Route::Native { continue }
 //! let how = resolved.language.parse_options(path); // The arguments of `summarize`.
 //! let file = File::new(path, &hir, &bound, &atoms, &resolved.language, types);
@@ -55,36 +55,38 @@ pub use globals::{CommentGlobal, GlobalVariable};
 pub use json_v8::parse as json_parse;
 pub use levn::parse_object as parse_levn_object;
 pub use levn::parse_rules as parse_levn_rules;
-pub(crate) use message::write_json_with;
 pub use message::{
     Data, Details, Extras, LintMessage, NotNumbers, RuleId, Suggestion, Suppression,
     SuppressionKind, Utf16Offsets, write_json, write_json_indented,
 };
+pub(crate) use message::{write_js_string, write_json_with};
 pub(crate) use per_file::PerFile;
 pub use registry::{
-    Deprecated, Missing, Modes, Names, NativePlugins, Registry, canonical_oxlint_plugin,
-    deprecated_info, deprecated_rule, formatting_rule, formatting_rules, normalize_plugin_name,
-    oxlint_category_of_key, oxlint_filter_keys, oxlint_rule_key, oxlint_written_name,
-    parse_rule_id,
+    Deprecated, Missing, Modes, Names, NativePlugins, Registry, UnknownPlugin,
+    canonical_oxlint_plugin, deprecated_info, deprecated_rule, formatting_rule, formatting_rules,
+    normalize_plugin_name, oxlint_category_of_key, oxlint_filter_keys, oxlint_rule_key,
+    oxlint_written_name, parse_rule_id,
 };
 pub use resolved::{
     ConfiguredJsRule, ConfiguredRule, Entry, FormattingRule, LinterOptions, ResolvedConfig,
     severity_of,
 };
 use resolved::{Prepared, Skipped, Slot};
-pub use schema::{EntryPart, OptionMistake, Step, mistake_in_options, schema_and_defaults};
+pub use schema::{
+    EntryPart, InvalidOptions, OptionMistake, Step, mistake_in_options, schema_and_defaults,
+};
 pub use syntax::{
     Rejection, TypesInJavaScript, is_flow_file, may_be_misread, oxfmt_rejection, parse_error,
     parse_errors, prettier_rejection, redeclarations, rejected_by_prettier_with,
 };
 
 use crate::ast::File;
-use crate::context::{Diagnostic, Severity};
+use crate::context::{Diagnostic, RuleError, Severity};
 use crate::js_plugin;
 use crate::language::{ConfigFlavor, Tool};
 use crate::options::{Json, Options};
 use crate::oxlint_order::Ran as InOxlint;
-use crate::rule::{Meta, When};
+use crate::rule::{Meta, OptionsError, When};
 use crate::rule_set::{RuleBits, RuleSet};
 use crate::runner::{Enabled, Listeners, RuleEntry, each_bit};
 use crate::span::Span;
@@ -194,7 +196,7 @@ pub struct LintResult {
 }
 
 /// How linting a file ended.
-#[derive(Default, PartialEq, Eq, Debug)]
+#[derive(Default, Debug)]
 pub enum LintStatus {
     #[default]
     Linted,
@@ -206,10 +208,48 @@ pub enum LintStatus {
     /// A JavaScript rule asks for types, or a comment turns on a rule that needs them. The file has none, and
     /// [`LintOptions::can_lint_with_types`] is set. The rest of the result is empty.
     NeedsTypes,
-    /// ESLint throws this while linting the file, which ends the run with exit code 2. Either a rule rejects options
-    /// that its schema accepts ([`Rule::validate`](crate::rule::Rule::validate)), or a JavaScript plugin's rule throws.
-    /// The rest of the result is then empty.
-    Thrown(Vec<u8>),
+    /// The rest of the result is empty.
+    Thrown(Box<Thrown>),
+}
+
+/// What ESLint throws while linting a file, which ends the run with exit code 2.
+#[derive(Debug)]
+pub enum Thrown {
+    /// With the file's path.
+    Options(Arc<OptionsError>, Box<[u8]>),
+    /// With the file's path.
+    Rule(ThrownError, Box<[u8]>),
+    Config(ConfigError),
+    /// The error of [`process`](js_plugin::Host::process) or [`lint_with_eslint`](js_plugin::Host::lint_with_eslint).
+    Host(Vec<u8>),
+}
+
+impl Thrown {
+    pub fn message(&self) -> Vec<u8> {
+        let occurred: &[u8] = b"\nOccurred while linting ";
+        match self {
+            Thrown::Options(error, path) => [&error.message(), occurred, path].concat(),
+            Thrown::Rule(ThrownError { error, at, rule }, path) => {
+                let (error, rule) = (error.message(Tool::Eslint), rule.as_deref());
+                let line = match at {
+                    // ESLint's `createRuleListeners` puts the rule's name in the message, and then there's no `Rule:`
+                    // line.
+                    js_plugin::ThrownAt::Create => {
+                        let loading: &[u8] = b"Error while loading rule '";
+                        let rule = rule.unwrap_or_default();
+                        return [loading, rule, b"': ", &error, occurred, path].concat();
+                    }
+                    js_plugin::ThrownAt::Line(line) => format!(":{line}"),
+                    js_plugin::ThrownAt::Unknown => String::new(),
+                };
+                let named = rule.map(|rule| [b"\nRule: \"", rule, b"\""].concat());
+                let named = named.unwrap_or_default();
+                [&error, occurred, path, line.as_bytes(), &named].concat()
+            }
+            Thrown::Config(error) => error.message(),
+            Thrown::Host(text) => text.clone(),
+        }
+    }
 }
 
 /// `S` is its set of rules.
@@ -231,7 +271,7 @@ struct Running<'r, S> {
     in_oxlint: InOxlint,
     rule: RuleRef<'r, S>,
     /// [`ConfiguredRule::options_error`]
-    options_error: Option<Cow<'r, [u8]>>,
+    options_error: Option<Arc<OptionsError>>,
 }
 
 impl<'r, S> Running<'r, S> {
@@ -315,7 +355,7 @@ impl Named<'_> {
     }
 
     /// [`schema::validate`]. `Ok` holds the options that a JavaScript plugin's rule receives.
-    fn validate(self, options: &[Json], flavor: ConfigFlavor) -> Result<Vec<Json>, Vec<u8>> {
+    fn validate(self, options: &[Json], flavor: ConfigFlavor) -> Result<Vec<Json>, InvalidOptions> {
         match self {
             Named::Native(entry) | Named::Instance(&ConfiguredRule { entry, .. }, _) => {
                 schema::validate(entry.meta, options, flavor).map(|()| Vec::new())
@@ -397,7 +437,7 @@ impl<S: RuleSet> Linter<S> {
     }
 
     /// [`Rule::validate`](crate::rule::Rule::validate) for `entry`.
-    pub fn validate(&self, entry: &RuleEntry, options: &[Json]) -> Result<(), Vec<u8>> {
+    pub fn validate(&self, entry: &RuleEntry, options: &[Json]) -> Result<(), OptionsError> {
         let index = self.registry.index_of(entry);
         match index.and_then(|it| self.numbers.get(it)) {
             Some(number) => S::validate(*number, &Options::new(options)),
@@ -406,9 +446,9 @@ impl<S: RuleSet> Linter<S> {
     }
 
     /// The error that `rule`, which is on, throws for its options.
-    fn options_error<'c>(&self, rule: &'c ConfiguredRule) -> Option<&'c [u8]> {
-        let ask = || Some(Arc::from(self.validate(rule.entry, &rule.options).err()?));
-        rule.options_error.get_or_init(ask).as_deref()
+    fn options_error(&self, rule: &ConfiguredRule) -> Option<Arc<OptionsError>> {
+        let ask = || Some(Arc::new(self.validate(rule.entry, &rule.options).err()?));
+        rule.options_error.get_or_init(ask).clone()
     }
 
     /// [`ResolvedConfig::prepared`]
@@ -438,7 +478,7 @@ impl<S: RuleSet> Linter<S> {
                 typed.push(rule.entry.meta);
             }
             if options_error.is_none() {
-                options_error = self.options_error(rule).map(Arc::from);
+                options_error = self.options_error(rule);
             }
         }
         order.sort_by_number(|it| it.0);
@@ -601,7 +641,7 @@ impl<S: RuleSet> Linter<S> {
                     severity: rule.severity,
                     in_oxlint: slot.in_oxlint,
                     rule: RuleRef::Shared(instance),
-                    options_error: self.options_error(rule).map(Cow::Borrowed),
+                    options_error: self.options_error(rule),
                 });
             }
         }
@@ -732,15 +772,15 @@ impl<S: RuleSet> Linter<S> {
         }
         // ESLint creates the rules that run, and one of them throws.
         let mut options_errors = (running.iter().filter(|it| it.severity != Severity::Off))
-            .filter_map(|it| it.options_error.as_deref());
+            .filter_map(|it| it.options_error.as_ref());
         let options_error = match is_plain {
-            true => prepared.options_error.as_deref(),
+            true => prepared.options_error.as_ref(),
             false => options_errors.next(),
         };
         if let Some(options_error) = options_error {
-            let thrown = [options_error, b"\nOccurred while linting ", file.path()].concat();
+            let thrown = Thrown::Options(Arc::clone(options_error), file.path().into());
             return LintResult {
-                status: LintStatus::Thrown(thrown),
+                status: LintStatus::Thrown(Box::new(thrown)),
                 ..LintResult::default()
             };
         }
@@ -881,7 +921,7 @@ impl<S: RuleSet> Linter<S> {
                             continue;
                         }
                         let rule = at.and_then(|it| running_js.get(it));
-                        match js_failure(&failure, rule, file.path(), config) {
+                        match js_failure(failure, rule, file.path(), config) {
                             Ok(problem) => problems.push(problem),
                             Err(thrown) => {
                                 return LintResult {
@@ -971,19 +1011,14 @@ impl<S: RuleSet> Linter<S> {
         let mut diagnostics =
             crate::runner::run(file, &enabled, &prepared.missing_in_oxlint, wants_fixes);
         if let Some(thrown) = file.sink.thrown.take() {
-            // Where the run ends, "error:" is printed in place of a plain `Error:`.
-            let error_text = match (thrown.name, file.language().tool()) {
-                ("Error", Tool::Eslint) => thrown.message,
-                (name, _) => [name.as_bytes(), b": ", &thrown.message].concat(),
-            };
             let id = ran(thrown.rule as usize).map_or_else(Vec::new, |it| it.id().to_vec());
             let error = ThrownError {
-                error_text: &error_text,
+                error: thrown.error,
                 at: match thrown.at {
                     Some(at) => js_plugin::ThrownAt::Line(file.line_of(at)),
                     None => js_plugin::ThrownAt::Unknown,
                 },
-                rule: thrown.at.map(|_| &id[..]),
+                rule: thrown.at.map(|_| id.into()),
             };
             match error.outcome(file.path(), config) {
                 Ok(problem) => {
@@ -1164,7 +1199,7 @@ impl<S: RuleSet> Linter<S> {
                 }
                 Err(failure) => {
                     let rule = failure.rule.and_then(|it| Some(&back.get(it as usize)?.0));
-                    match js_failure(&failure, rule, file.path(), config) {
+                    match js_failure(failure, rule, file.path(), config) {
                         Ok(problem) => problems.push(problem),
                         Err(thrown) => {
                             return LintResult {
@@ -1384,15 +1419,15 @@ fn js_message(report: js_plugin::Report, rule: &RunningJs, wants_fixes: bool) ->
 /// Handles a JavaScript plugin's rule that throws. `Err` means ESLint rethrows the error. oxlint reports it for the
 /// file.
 fn js_failure(
-    failure: &js_plugin::Failure,
+    failure: js_plugin::Failure,
     rule: Option<&RunningJs>,
     path: &[u8],
     config: &ResolvedConfig,
-) -> Result<LintMessage, Vec<u8>> {
+) -> Result<LintMessage, Box<Thrown>> {
     let error = ThrownError {
-        error_text: &failure.message,
+        error: RuleError::Js(failure.message),
         at: failure.at,
-        rule: rule.map(|it| &it.configured.rule.id[..]),
+        rule: rule.map(|it| it.configured.rule.id.clone()),
     };
     error.outcome(path, config)
 }
@@ -1414,33 +1449,20 @@ fn runs_as_js_rule_in_oxlint(id: &RuleId) -> bool {
 }
 
 /// An error that a rule has thrown, whether the rule is JavaScript or calls [`Cx::throw`](crate::context::Cx::throw).
-struct ThrownError<'e> {
-    /// The error as the tool prints it, without the stack.
-    error_text: &'e [u8],
+#[derive(Debug)]
+pub struct ThrownError {
+    error: RuleError,
     at: js_plugin::ThrownAt,
     /// ESLint's `ruleId`
-    rule: Option<&'e [u8]>,
+    rule: Option<Box<[u8]>>,
 }
 
-impl ThrownError<'_> {
+impl ThrownError {
     /// `path` is the file that was being linted. `Ok` means oxlint reports this for the file and continues. `Err` means
-    /// ESLint ends the run and prints this.
-    fn outcome(&self, path: &[u8], config: &ResolvedConfig) -> Result<LintMessage, Vec<u8>> {
+    /// ESLint ends the run.
+    fn outcome(self, path: &[u8], config: &ResolvedConfig) -> Result<LintMessage, Box<Thrown>> {
         if !config.prefers_typescript_rules() {
-            let occurred: &[u8] = b"\nOccurred while linting ";
-            let line = match self.at {
-                // ESLint's `createRuleListeners` puts the rule's name in the message, and then there's no `Rule:` line.
-                js_plugin::ThrownAt::Create => {
-                    let (loading, rule): (&[u8], _) = (b"Error while loading rule '", self.rule);
-                    let rule = rule.unwrap_or_default();
-                    return Err([loading, rule, b"': ", self.error_text, occurred, path].concat());
-                }
-                js_plugin::ThrownAt::Line(line) => format!(":{line}"),
-                js_plugin::ThrownAt::Unknown => String::new(),
-            };
-            let named = (self.rule).map(|rule| [b"\nRule: \"", rule, b"\""].concat());
-            let named = named.unwrap_or_default();
-            return Err([self.error_text, occurred, path, line.as_bytes(), &named].concat());
+            return Err(Box::new(Thrown::Rule(self, path.into())));
         }
         Ok(LintMessage {
             rule_id: None,
@@ -1449,7 +1471,7 @@ impl ThrownError<'_> {
                 b"Error running JS plugin.\nFile path: ",
                 path,
                 b"\n",
-                self.error_text,
+                &self.error.message(Tool::Oxlint),
             ]
             .concat()
             .into(),
@@ -1685,8 +1707,8 @@ impl<'c, 'a, S: RuleSet> Inline<'_, 'c, 'a, S> {
             let js = rule.js().or_else(|| old.map(|it| &**it));
             let value = match eslint_8.map(|it| it.inline_setting(&id, &value, js)) {
                 Some(Ok(setting)) => Json::Array(setting),
-                Some(Err(message)) => {
-                    self.error(comment, Some(rule.id()), message);
+                Some(Err(error)) => {
+                    self.error(comment, Some(rule.id()), error.message());
                     continue;
                 }
                 None => value,
@@ -1765,21 +1787,21 @@ impl<'c, 'a, S: RuleSet> Inline<'_, 'c, 'a, S> {
                     Some(schema::validate_js(old, &inline[1..]).map(|_| Vec::new()))
                 }
                 // Options are valid for a pair if either rule accepts them.
-                (false, None) => Some(rule.validate(options, flavor).or_else(|lines| {
+                (false, None) => Some(rule.validate(options, flavor).or_else(|why| {
                     let pair = self.pair_of(rule).map(|it| [it.0, it.1]);
                     let mut pair = pair.iter().flatten();
                     match pair.any(|it| schema::validate(it.meta, options, flavor).is_ok()) {
                         true => Ok(Vec::new()),
-                        false => Err(lines),
+                        false => Err(why),
                     }
                 })),
             };
-            if let Some(Err(lines)) = &validated {
+            if let Some(Err(why)) = &validated {
                 let message = quoted(&[
                     b"Inline configuration for rule \"",
                     &id,
                     b"\" is invalid:\n\t",
-                    bun_core::strings::trim_js_whitespace(lines),
+                    bun_core::strings::trim_js_whitespace(&why.message()),
                     b"\n",
                 ]);
                 self.error(comment, Some(rule.id()), message);
@@ -1855,11 +1877,9 @@ impl<'c, 'a, S: RuleSet> Inline<'_, 'c, 'a, S> {
                 .filter(|_| keeps_options)
                 .and_then(|it| linter.instance(it));
             let options_error = match shared {
-                Some(_) => existing
-                    .and_then(|it| linter.options_error(it))
-                    .map(Cow::Borrowed),
+                Some(_) => existing.and_then(|it| linter.options_error(it)),
                 None if severity == Severity::Off => None,
-                None => linter.validate(entry, options).err().map(Cow::Owned),
+                None => linter.validate(entry, options).err().map(Arc::new),
             };
             let rule = match shared {
                 Some(rule) => RuleRef::Shared(&**rule),

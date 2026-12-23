@@ -385,7 +385,7 @@ fn run_case(
     {
         return Ok(Some(Problem {
             summary: "the options are refused",
-            details: format!("  {}", BStr::new(error)),
+            details: format!("  {}", BStr::new(&error.message())),
         }));
     }
     let in_directory = |directory: &[u8]| match filename.first() {

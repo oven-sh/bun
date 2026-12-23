@@ -32,9 +32,14 @@ enum Multiline {
 enum ReservedFirst {
     No,
     List(ReservedList),
-    /// The error that `validateReservedFirstConfig` finds. `None` means the list is empty, otherwise it's
-    /// `unreservedWords`.
-    Error(Option<Vec<u8>>),
+    Error(ListError),
+}
+
+/// What `validateReservedFirstConfig` finds.
+enum ListError {
+    Empty,
+    /// `unreservedWords`
+    Unreserved(Vec<u8>),
 }
 
 /// Which entries of `RESERVED_PROPS_LIST` are enabled.
@@ -131,11 +136,13 @@ impl Rule for JsxSortProps {
             return;
         };
         let attributes = jsx.attrs();
-        if let ReservedFirst::Error(unreserved_words) = &self.reserved_first {
+        if let ReservedFirst::Error(error) = &self.reserved_first {
             for decl in attributes.iter().filter(|it| it.kind() != PropKind::Spread) {
-                match unreserved_words {
-                    Some(words) => cx.report(decl, NO_UNRESERVED_PROPS).data("unreservedWords", words.clone()),
-                    None => cx.report(decl, LIST_IS_EMPTY),
+                match error {
+                    ListError::Unreserved(words) => {
+                        cx.report(decl, NO_UNRESERVED_PROPS).data("unreservedWords", words.clone())
+                    }
+                    ListError::Empty => cx.report(decl, LIST_IS_EMPTY),
                 }
                 .listened_on(jsx.opening_span());
             }
@@ -214,9 +221,9 @@ impl ReservedFirst {
             }
         }
         match (words.is_empty(), non_reserved_words.is_empty()) {
-            (true, _) => ReservedFirst::Error(None),
+            (true, _) => ReservedFirst::Error(ListError::Empty),
             (false, true) => ReservedFirst::List(ReservedList(list)),
-            (false, false) => ReservedFirst::Error(Some(non_reserved_words.join(&b","[..]))),
+            (false, false) => ReservedFirst::Error(ListError::Unreserved(non_reserved_words.join(&b","[..]))),
         }
     }
 }

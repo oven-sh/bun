@@ -305,8 +305,8 @@ impl Rule for SortComp {
         SortComp { methods_order: MethodsOrder::new(options.object(0)).ok() }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
-        MethodsOrder::new(options.object(0)).map(|_| ()).map_err(|error| error.message.into_bytes())
+    fn validate(options: &Options) -> Result<(), OptionsError> {
+        MethodsOrder::new(options.object(0)).map(|_| ()).map_err(OptionsError::from)
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<bool> {

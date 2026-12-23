@@ -44,6 +44,7 @@ use crate::ast::{
 use crate::context::Cx;
 use crate::literal::Literal;
 use crate::options::Options;
+use crate::regex::SyntaxError;
 use crate::semantic::Symbol;
 use bun_wyhash::hash_const;
 
@@ -652,6 +653,50 @@ impl Meta {
     }
 }
 
+/// What ESLint's rule throws for options that its schema accepts.
+#[derive(Debug)]
+pub enum OptionsError {
+    Regex(Box<SyntaxError>),
+    /// In a rule with a list of patterns, which has to say which one.
+    Pattern(Box<str>, Box<SyntaxError>),
+    /// In a rule of `@eslint/markdown`.
+    MarkdownPattern {
+        rule: &'static str,
+        pattern: Box<str>,
+        flags: &'static str,
+        error: Box<SyntaxError>,
+    },
+    Selector(crate::selector::Error),
+}
+
+impl From<SyntaxError> for OptionsError {
+    fn from(error: SyntaxError) -> OptionsError {
+        OptionsError::Regex(Box::new(error))
+    }
+}
+
+impl OptionsError {
+    pub fn message(&self) -> Vec<u8> {
+        match self {
+            OptionsError::Regex(error) => error.to_string().into_bytes(),
+            OptionsError::Pattern(source, error) => {
+                format!("Invalid pattern \"{source}\": {error}").into_bytes()
+            }
+            OptionsError::MarkdownPattern {
+                rule,
+                pattern,
+                flags,
+                error,
+            } => format!(
+                "SyntaxError: Error while loading rule 'markdown/{rule}': Invalid regular expression: /{pattern}/{flags}: {}",
+                error.reason()
+            )
+            .into_bytes(),
+            OptionsError::Selector(error) => error.message().to_vec(),
+        }
+    }
+}
+
 pub trait Rule: Send + Sync + Sized + 'static {
     const META: Meta;
 
@@ -668,9 +713,8 @@ pub trait Rule: Send + Sync + Sized + 'static {
     /// rule built from options that `validate` rejects never lints anything.
     fn new(options: &Options) -> Self;
 
-    /// Checks `options` for problems that the rule's schema can't express, where ESLint's rule throws. Returns the
-    /// message.
-    fn validate(_options: &Options) -> Result<(), Vec<u8>> {
+    /// Checks `options` for problems that the rule's schema can't express, where ESLint's rule throws.
+    fn validate(_options: &Options) -> Result<(), OptionsError> {
         Ok(())
     }
 

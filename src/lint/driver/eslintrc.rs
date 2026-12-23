@@ -54,14 +54,6 @@ fn lacks_field(path: &[u8]) -> Vec<u8> {
     [b"Cannot read config file: ", path, why].concat()
 }
 
-/// A failure for something that exists but can't be used.
-fn failed(message: Vec<u8>) -> LegacyFailure {
-    LegacyFailure {
-        message,
-        is_missing: false,
-    }
-}
-
 fn is_program(path: &[u8]) -> bool {
     path.ends_with(b".js") || path.ends_with(b".cjs")
 }
@@ -142,14 +134,14 @@ impl Modules<'_> {
     ) -> Result<Json, LegacyFailure> {
         match self.find(&keys, from, entry) {
             Ok(Some(found)) => match error_of(&found) {
-                Some(why) => Err(LegacyFailure {
-                    message: why.to_vec(),
-                    is_missing: found.get(b"$missing").is_some(),
+                Some(why) => Err(match found.get(b"$missing") {
+                    Some(_) => LegacyFailure::Missing(why.to_vec()),
+                    None => LegacyFailure::Thrown(why.to_vec()),
                 }),
                 None => Ok(found),
             },
-            Ok(None) => Err(failed(NOT_LOADED.to_vec())),
-            Err(why) => Err(failed(why)),
+            Ok(None) => Err(LegacyFailure::NotLoaded),
+            Err(why) => Err(LegacyFailure::Unreadable(why)),
         }
     }
 }
@@ -431,8 +423,8 @@ pub(crate) fn load(
             let file = paths::resolve(paths::dirname(from), request);
             // It can be read without running JavaScript.
             if is_path && fs::is_file(&file) && !is_program(&file) {
-                let Some(config) = read(&file, modules).map_err(failed)? else {
-                    return Err(failed(lacks_field(&file)));
+                let Some(config) = read(&file, modules).map_err(LegacyFailure::Unreadable)? else {
+                    return Err(LegacyFailure::Unreadable(lacks_field(&file)));
                 };
                 return Ok(object(vec![
                     (b"path", Json::String(file)),
@@ -449,7 +441,7 @@ pub(crate) fn load(
             ) && modules.registry.replaces_plugin(short);
             match modules.loaded([b"plugins", &directory, request], from, entry) {
                 // An installed package takes precedence over the built-in implementation, because it also has configs.
-                Err(failure) if failure.is_missing && is_built_in => Ok(built_in(request)),
+                Err(LegacyFailure::Missing(_)) if is_built_in => Ok(built_in(request)),
                 loaded => loaded,
             }
         }

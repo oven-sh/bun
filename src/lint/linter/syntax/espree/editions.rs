@@ -17,6 +17,7 @@ use crate::ast::{
 };
 use crate::language::{LanguageOptions, SourceType};
 use crate::linter::comment::parse_list_config;
+use crate::linter::config::InvalidParserOptions;
 use crate::linter::directives::Label;
 use crate::options::Json;
 use crate::regex;
@@ -42,7 +43,7 @@ fn environments_in_comments<'a>(file: &'a File<'a>) -> Vec<&'a [u8]> {
 }
 
 /// The error espree throws for invalid `parserOptions`, before it reads the file.
-pub(crate) fn invalid_parser_options<'a>(file: &'a File<'a>) -> Option<Vec<u8>> {
+pub(crate) fn invalid_parser_options<'a>(file: &'a File<'a>) -> Option<InvalidParserOptions> {
     let eslint_8 = file.language().eslint_8.as_deref()?;
     eslint_8.edition(&environments_in_comments(file)).err()
 }

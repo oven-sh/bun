@@ -418,7 +418,7 @@ impl Context<'_, '_> {
             ..How::default()
         };
         Some(self.verify_as(path, text, config, &how))
-            .filter(|it| it.status != LintStatus::NeedsAnotherLinter)
+            .filter(|it| !matches!(it.status, LintStatus::NeedsAnotherLinter))
     }
 
     /// Like [`Self::verify`], for text in `dialect`, which isn't JavaScript. `physical_path_len` is set if the text is
@@ -438,7 +438,7 @@ impl Context<'_, '_> {
             Err(errors) => {
                 self.timing.add(&self.timing.parse, started);
                 let fatal = |it: bun_lint::languages::SyntaxError| LintMessage {
-                    message: [&b"Parsing error: "[..], &it.message].concat().into(),
+                    message: [&b"Parsing error: "[..], it.why.message()].concat().into(),
                     line: it.line,
                     column: it.column,
                     ..too_deep()
@@ -763,7 +763,7 @@ impl Context<'_, '_> {
                     ..How::default()
                 };
                 let result = self.verify_as(path_to_verify, text, config, &how);
-                needs_types |= result.status == LintStatus::NeedsTypes;
+                needs_types |= matches!(result.status, LintStatus::NeedsTypes);
                 result
             },
         );
@@ -833,7 +833,7 @@ impl Context<'_, '_> {
         let is_reported = !result.messages.is_empty() || !result.suppressed.is_empty();
         if config.may_hand_back()
             && text.len() < bun_lint::js_plugin::HEAVY
-            && result.status != LintStatus::NeedsTypes
+            && !matches!(result.status, LintStatus::NeedsTypes)
         {
             let is_handed_back = matches!(result.status, LintStatus::HandedBack(_));
             (self.js_plugins).report_realm_need(text.len() as u64, is_handed_back);

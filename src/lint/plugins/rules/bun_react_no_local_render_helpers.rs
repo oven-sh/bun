@@ -44,9 +44,9 @@ impl Rule for ReactNoLocalRenderHelpers {
         ReactNoLocalRenderHelpers { pattern: options.object(0).regex("pattern", "u") }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+    fn validate(options: &Options) -> Result<(), OptionsError> {
         match options.object(0).str("pattern").map(|it| Regex::new(it, "u")) {
-            Some(Err(error)) => Err(error.message.into_bytes()),
+            Some(Err(error)) => Err(error.into()),
             _ => Ok(()),
         }
     }

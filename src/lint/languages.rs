@@ -30,6 +30,7 @@
 //! [`Report::when`](crate::context::Report::when) record which node the upstream rule listens on.
 
 use crate::ast::File;
+use crate::language::InvalidLanguageOptions;
 use crate::options::Json;
 use crate::rule::Plugin;
 pub use crate::source::LineBreaks;
@@ -60,8 +61,8 @@ pub type Configured = Arc<dyn Any + Send + Sync>;
 
 /// Why a language rejected its `languageOptions`.
 pub enum Rejection {
-    /// The message of the error that `validateLanguageOptions` throws. It ends the run.
-    Invalid(Vec<u8>),
+    /// It ends the run.
+    Invalid(InvalidLanguageOptions),
     /// The options need something that only the package supports, so these files are handed to `eslint`.
     NeedsPackage,
 }
@@ -153,12 +154,28 @@ impl JoinedComment {
 }
 
 pub struct SyntaxError {
-    /// Doesn't include the `Parsing error: ` prefix.
-    pub message: Vec<u8>,
+    pub why: Unparsable,
     /// 1-based, counted the way the package's parser counts lines: see [`LineBreaks::position`].
     pub line: u32,
     /// 1-based.
     pub column: u32,
+}
+
+pub enum Unparsable {
+    /// Any text is valid Markdown, so the parser's size and depth limits are the only way to fail.
+    Markdown,
+    /// What the JSON parser says.
+    Json(Vec<u8>),
+}
+
+impl Unparsable {
+    /// Doesn't include the `Parsing error: ` prefix.
+    pub fn message(&self) -> &[u8] {
+        match self {
+            Unparsable::Markdown => b"The file is too large or nested too deeply.",
+            Unparsable::Json(text) => text,
+        }
+    }
 }
 
 /// A file's language, with its parsed options.

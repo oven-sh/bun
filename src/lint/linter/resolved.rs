@@ -1,6 +1,6 @@
 //! The resolved config of one file.
 
-use super::config::Written;
+use super::config::{ConfigError, RuleProblem, Written};
 use super::instances::Instance;
 use super::registry::{Deprecated, Registry, formatting_rule, parse_rule_id};
 use crate::ast::File;
@@ -10,7 +10,7 @@ use crate::language::{ConfigFlavor, LanguageOptions, Parser};
 use crate::languages::{Dialect, LineBreaks};
 use crate::options::Json;
 use crate::oxlint_order::Ran as InOxlint;
-use crate::rule::{Meta, Plugin};
+use crate::rule::{Meta, OptionsError, Plugin};
 use crate::rule_set::RuleBits;
 use crate::runner::{Listeners, RuleEntry};
 use std::sync::{Arc, OnceLock};
@@ -66,7 +66,7 @@ pub struct ConfiguredRule {
     /// The error ESLint's rule throws for these options even though its schema accepts them, from
     /// [`Rule::validate`](crate::rule::Rule::validate). ESLint stops at the first file the rule runs on (see
     /// [`LintStatus::Thrown`](super::LintStatus::Thrown)). Computed the first time a linter runs the rule.
-    pub(super) options_error: OnceLock<Option<Arc<[u8]>>>,
+    pub(super) options_error: OnceLock<Option<Arc<OptionsError>>>,
     /// See [`ConfiguredRule::reported_as`].
     reported_as: &'static Meta,
     /// See [`ConfiguredRule::written_options`].
@@ -225,7 +225,7 @@ pub(super) struct Prepared {
     /// The rule instances, indexed like `order`. The linter builds this list and knows its concrete type.
     pub(super) rules: Arc<dyn std::any::Any + Send + Sync>,
     /// The error thrown by the first rule that rejects its options.
-    pub(super) options_error: Option<Arc<[u8]>>,
+    pub(super) options_error: Option<Arc<OptionsError>>,
     /// The enabled rules that need types.
     pub(super) typed: Box<[&'static Meta]>,
     /// True if an enabled rule needs the module graph, which means a file may be linted again.
@@ -324,8 +324,8 @@ pub struct ResolvedConfig {
     /// This whole config for ESLint's own `Linter`, if that's what lints the file ([`Route::Eslint`]) and the config
     /// can be serialized as JSON.
     pub for_eslint: Option<Arc<js_plugin::Configuration>>,
-    /// ESLint's error message, if the config is invalid and ESLint would refuse to run.
-    pub error: Option<Vec<u8>>,
+    /// The config is invalid and ESLint would refuse to run.
+    pub error: Option<ConfigError>,
 }
 
 impl ResolvedConfig {
@@ -412,8 +412,8 @@ impl ResolvedConfig {
     }
 
     pub(crate) fn validate_language_options(&mut self, language_options: &Json) {
-        if let Err(message) = LanguageOptions::validate_json(language_options) {
-            self.error = Some([&b"Key \"languageOptions\": "[..], &message].concat());
+        if let Err(why) = LanguageOptions::validate_json(language_options) {
+            self.error = Some(ConfigError::LanguageOptions(why));
         }
     }
 
@@ -440,12 +440,11 @@ impl ResolvedConfig {
         }
         // No schema allows a BigInt, and `JSON.stringify` throws on it while ESLint builds the error message.
         if options.iter().find_map(super::schema::placeholder) == Some(b"bigint") {
-            self.error = Some(b"TypeError: Do not know how to serialize a BigInt".to_vec());
-        } else if let Err(lines) =
-            super::schema::validate(entry.meta, options, ConfigFlavor::Eslint)
+            self.error = Some(ConfigError::BigIntInOptions);
+        } else if let Err(why) = super::schema::validate(entry.meta, options, ConfigFlavor::Eslint)
         {
             let id = name.map_or_else(|| super::RuleId::Known(entry.meta).to_vec(), <[u8]>::to_vec);
-            self.error = Some([b"Key \"rules\": Key \"", &id[..], b"\":\n", &lines].concat());
+            self.error = Some(ConfigError::Rule(id.into(), RuleProblem::Options(why)));
         }
     }
 

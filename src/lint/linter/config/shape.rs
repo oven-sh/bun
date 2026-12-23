@@ -1,8 +1,10 @@
 //! Checks for the things oxlint rejects in a config file before it looks at the contents: an unknown key, or a value of
 //! the wrong type. The messages are worded like its deserializer's.
 
-use super::flat::ConfigError;
-use super::oxlint_options::{check_as, compact, is_integer, write_debug, write_number, wrong_type};
+use super::oxlint_options::{
+    Checked, Expected, SerdeError, check_as, invalid_type, is_integer, write_debug, write_number,
+    wrong_type,
+};
 use crate::options::Json;
 use bun_core::strings as bytes;
 use bun_glob::pattern::{Unclosed, UnclosedKind, unclosed};
@@ -63,39 +65,19 @@ const CATEGORIES: &[&str] = &[
     "nursery",
 ];
 
-fn parse_error(parts: &[&[u8]]) -> ConfigError {
-    ConfigError::new(&[
-        b"Failed to parse config with error Error(\"",
-        &parts.concat(),
-        b"\", line: 0, column: 0)",
-    ])
-}
-
-/// Like [`parse_error`], for text that isn't escaped as a Rust string yet.
-fn parse_error_from_text(text: &[u8]) -> ConfigError {
-    let mut message = b"Failed to parse config with error Error(".to_vec();
-    write_debug(&mut message, text);
-    message.extend_from_slice(b", line: 0, column: 0)");
-    ConfigError { message }
-}
-
-fn wrong_kind(found: &Json, expected: &str) -> ConfigError {
-    parse_error_from_text(&wrong_type(found, expected.as_bytes()))
-}
-
 type Entries = [(Vec<u8>, Json)];
 
-fn map<'j>(json: &'j Json, expected: &str) -> Result<&'j Entries, ConfigError> {
-    json.as_object().ok_or_else(|| wrong_kind(json, expected))
+fn map(json: &Json, expected: Expected) -> Result<&Entries, SerdeError> {
+    json.as_object().ok_or_else(|| wrong_type(json, expected))
 }
 
-fn sequence(json: &Json) -> Result<&[Json], ConfigError> {
-    (json.as_array()).ok_or_else(|| wrong_kind(json, "a sequence"))
+fn sequence(json: &Json) -> Result<&[Json], SerdeError> {
+    (json.as_array()).ok_or_else(|| wrong_type(json, Expected::Sequence))
 }
 
-fn strings(json: &Json) -> Result<(), ConfigError> {
+fn strings(json: &Json) -> Checked {
     match sequence(json)?.iter().find(|it| it.as_str().is_none()) {
-        Some(other) => Err(wrong_kind(other, "a string")),
+        Some(other) => invalid_type(other, Expected::String),
         None => Ok(()),
     }
 }
@@ -104,44 +86,38 @@ fn is_present(entry: &(Vec<u8>, Json), nullable: &[&str]) -> bool {
     entry.1 != Json::Null || !nullable.iter().any(|it| it.as_bytes() == entry.0)
 }
 
-fn global(json: &Json) -> Result<(), ConfigError> {
+fn global(json: &Json) -> Checked {
     match json {
         Json::Bool(_) => Ok(()),
         Json::String(it) => match &it[..] {
             b"readonly" | b"readable" | b"writable" | b"writeable" | b"off" => Ok(()),
-            _ => Err(parse_error(&[b"Invalid global value"])),
+            _ => Err(SerdeError::InvalidGlobal),
         },
-        _ => Err(wrong_kind(
-            json,
-            "'readonly', 'writable', 'off', or a boolean",
-        )),
+        _ => invalid_type(json, Expected::Global),
     }
 }
 
-fn boolean(json: &Json) -> Result<(), ConfigError> {
+fn boolean(json: &Json) -> Checked {
     match json.as_bool() {
         Some(_) => Ok(()),
-        None => Err(wrong_kind(json, "a boolean")),
+        None => invalid_type(json, Expected::Boolean),
     }
 }
 
-/// `what` is `field` or `variant`. A key that starts with `$` doesn't come from the file: it records how a value from a
-/// JavaScript config was serialized.
-fn known_keys(entries: &Entries, known: &[&str], what: &str) -> Result<(), ConfigError> {
+/// A key that starts with `$` doesn't come from the file: it records how a value from a JavaScript config was
+/// serialized.
+fn known_keys(
+    entries: &Entries,
+    known: &[&'static str],
+    unknown: fn(Vec<u8>, Vec<&'static [u8]>) -> SerdeError,
+) -> Checked {
     let is_known =
         |key: &[u8]| key.starts_with(b"$") || known.iter().any(|it| it.as_bytes() == key);
     let Some((key, _)) = entries.iter().find(|it| !is_known(&it.0)) else {
         return Ok(());
     };
-    let known: Vec<String> = known.iter().map(|it| format!("`{it}`")).collect();
-    Err(parse_error(&[
-        b"unknown ",
-        what.as_bytes(),
-        b" `",
-        key,
-        b"`, expected one of ",
-        known.join(", ").as_bytes(),
-    ]))
+    let known = known.iter().map(|it| it.as_bytes()).collect();
+    Err(unknown(key.clone(), known))
 }
 
 /// The error that oxlint and oxfmt give for the pattern `glob`. `None` if they accept it.
@@ -164,30 +140,27 @@ pub fn glob_error(glob: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Checks a value that both a file and an override can have.
-fn value(key: &[u8], json: &Json) -> Result<(), ConfigError> {
+fn value(key: &[u8], json: &Json) -> Checked {
     match key {
         b"plugins" | b"ignorePatterns" => strings(json),
         b"files" | b"excludeFiles" => {
             strings(json)?;
             let patterns = json.as_array().unwrap_or_default().iter();
             match patterns.filter_map(Json::as_str).find_map(glob_error) {
-                Some(why) => Err(parse_error(&[&bytes::replace_owned(&why, b"\\", b"\\\\")])),
+                Some(why) => Err(SerdeError::InvalidGlob(why)),
                 None => Ok(()),
             }
         }
         b"jsPlugins" => sequence(json).map(|_| ()),
-        b"rules" => {
-            let expected = "Record<string, SeverityConf | [SeverityConf, ...any[]]>";
-            map(json, expected)?.iter().try_for_each(|it| rule(&it.1))
-        }
-        b"globals" => map(json, "a map")?.iter().try_for_each(|it| global(&it.1)),
-        b"env" => map(json, "a map")?.iter().try_for_each(|it| boolean(&it.1)),
+        b"rules" => (map(json, Expected::Rules)?.iter()).try_for_each(|it| rule(&it.1)),
+        b"globals" => (map(json, Expected::Map)?.iter()).try_for_each(|it| global(&it.1)),
+        b"env" => (map(json, Expected::Map)?.iter()).try_for_each(|it| boolean(&it.1)),
         _ => Ok(()),
     }
 }
 
 /// `{:?}` for a `serde_json::Value`.
-fn write_debug_of_value(out: &mut Vec<u8>, json: &Json) {
+pub(super) fn write_debug_of_value(out: &mut Vec<u8>, json: &Json) {
     if !bun_core::StackCheck::init().is_safe_to_recurse() {
         return;
     }
@@ -228,79 +201,48 @@ fn write_debug_of_value(out: &mut Vec<u8>, json: &Json) {
 }
 
 /// Checks a rule's severity.
-fn severity(json: &Json) -> Result<(), ConfigError> {
-    let mut text = b"Failed to parse rule severity, expected ".to_vec();
+fn severity(json: &Json) -> Checked {
     match json {
         Json::String(it) if matches!(&it[..], b"allow" | b"off" | b"deny" | b"error" | b"warn") => {
-            return Ok(());
+            Ok(())
         }
-        Json::Number(it) if [0.0, 1.0, 2.0].contains(it) && is_integer(*it) => return Ok(()),
-        Json::String(it) => {
-            let known = br#"one of "allow", "off", "deny", "error" or "warn", but got "#;
-            text.extend_from_slice(known);
-            write_debug(&mut text, it);
-        }
-        Json::Number(it) => {
-            text.extend_from_slice(b"one of `0`, `1` or `2`, but got ");
-            match is_integer(*it) && *it < 0.0 {
-                true => text.extend_from_slice(b"a negative number"),
-                false => write_number(&mut text, *it),
-            }
-        }
-        other => {
-            text.extend_from_slice(b"a string or a number, but got ");
-            write_debug_of_value(&mut text, other);
-        }
+        Json::Number(it) if [0.0, 1.0, 2.0].contains(it) && is_integer(*it) => Ok(()),
+        Json::String(it) => Err(SerdeError::UnknownSeverityName(it.clone())),
+        Json::Number(it) => Err(SerdeError::UnknownSeverityNumber(*it)),
+        other => Err(SerdeError::NotASeverity(other.clone())),
     }
-    Err(parse_error_from_text(&text))
 }
 
 /// Checks a rule's setting: a severity, or a list that starts with one.
-fn rule(json: &Json) -> Result<(), ConfigError> {
-    let expected: &[u8] = match json {
-        Json::String(_) | Json::Number(_) => return severity(json),
-        Json::Array(items) => match items.first() {
-            Some(first) => return severity(first),
-            None => b"[SeverityConf, ...any[]",
-        },
-        _ => b"SeverityConf | [SeverityConf, ...any[]]",
-    };
-    let mut text = b"Failed to rule value ".to_vec();
-    write_debug(&mut text, &compact(json));
-    text.extend_from_slice(&[b" with error \"Type should be `", expected, b"`\""].concat());
-    Err(parse_error_from_text(&text))
+fn rule(json: &Json) -> Checked {
+    match json {
+        Json::String(_) | Json::Number(_) => severity(json),
+        Json::Array(items) => (items.first()).map_or(Err(SerdeError::EmptyRuleSetting), severity),
+        _ => Err(SerdeError::NotARuleSetting(json.clone())),
+    }
 }
 
 /// `settings.jest.version`: a number, or a string that starts with one.
-fn jest_version(version: &Json) -> Result<(), ConfigError> {
-    let mut why = Vec::new();
+fn jest_version(version: &Json) -> Checked {
     match version {
-        Json::Null => return Ok(()),
-        Json::Number(it) if is_integer(*it) && *it >= 0.0 => return Ok(()),
-        Json::Number(it) if is_integer(*it) => {
-            why.extend_from_slice(b"Jest version cannot be negative: ");
-            write_number(&mut why, *it);
-        }
+        Json::Null => Ok(()),
+        Json::Number(it) if is_integer(*it) && *it >= 0.0 => Ok(()),
+        Json::Number(it) if is_integer(*it) => Err(SerdeError::NegativeJestVersion(*it)),
         Json::String(text) => {
             let numbers = text.strip_prefix(b"v").unwrap_or(text);
             let major = bytes::split(numbers, b".").next().unwrap_or_default();
             if std::str::from_utf8(major).is_ok_and(|it| it.parse::<u64>().is_ok()) {
                 return Ok(());
             }
-            why.extend_from_slice(b"Invalid Jest version string: ");
-            write_debug(&mut why, text);
+            Err(SerdeError::InvalidJestVersion(text.clone()))
         }
-        _ => {
-            let expected = "Expected Jest version as a number or string";
-            return Err(wrong_kind(version, expected));
-        }
+        _ => invalid_type(version, Expected::JestVersion),
     }
-    Err(parse_error_from_text(&why))
 }
 
 /// `settings.react.version` is up to three numbers separated by dots.
-fn settings(json: &Json) -> Result<(), ConfigError> {
-    check_as(SETTINGS, json).map_err(|why| parse_error_from_text(&why))?;
+fn settings(json: &Json) -> Checked {
+    check_as(SETTINGS, json)?;
     if let Some(version) = json.get(b"jest").and_then(|it| it.get(b"version")) {
         jest_version(version)?;
     }
@@ -309,55 +251,48 @@ fn settings(json: &Json) -> Result<(), ConfigError> {
         return Ok(());
     };
     let Some(text) = version.as_str() else {
-        let expected = r#"a version string like "18.2.0" or "17.0""#;
-        return Err(wrong_kind(version, expected));
+        return invalid_type(version, Expected::ReactVersion);
     };
     if text.is_empty() {
-        return Err(parse_error(&[
-            b"version string cannot be empty for settings.react.version",
-        ]));
+        return Err(SerdeError::EmptyReactVersion);
     }
     let is_number = |it: &[u8]| std::str::from_utf8(it).is_ok_and(|it| it.parse::<u32>().is_ok());
     let mut parts = bytes::split(text, b".");
-    for (name, part) in ["major", "minor", "patch"].iter().zip(&mut parts) {
+    let errors = [
+        SerdeError::InvalidReactMajor,
+        SerdeError::InvalidReactMinor,
+        SerdeError::InvalidReactPatch,
+    ];
+    for (error, part) in errors.into_iter().zip(&mut parts) {
         if !is_number(part) {
-            let name = name.as_bytes();
-            return Err(parse_error(&[
-                b"invalid ",
-                name,
-                b" version in settings.react.version",
-            ]));
+            return Err(error);
         }
     }
     match parts.next() {
-        Some(_) => Err(parse_error(&[
-            b"version string in settings.react.version has too many components, expected major.minor.patch",
-        ])),
+        Some(_) => Err(SerdeError::LongReactVersion),
         None => Ok(()),
     }
 }
 
 /// oxlint's deserializer accepts a list for a struct, with the fields in order. Some of an override's trailing fields
 /// can be omitted.
-fn check_override_list(items: &[Json]) -> Result<(), ConfigError> {
+fn check_override_list(items: &[Json]) -> Checked {
     for (at, key) in KEYS_OF_OVERRIDES.iter().enumerate() {
         match items.get(at) {
             Some(Json::Null) if NULLABLE_IN_OVERRIDES.contains(key) => {}
             Some(item) => value(key.as_bytes(), item)?,
             None if matches!(*key, "files" | "env" | "globals") => {
-                let why =
-                    format!("invalid length {at}, expected struct OxlintOverride with 7 elements");
-                return Err(parse_error_from_text(why.as_bytes()));
+                return Err(SerdeError::TooShort {
+                    len: at,
+                    name: b"OxlintOverride".to_vec(),
+                    count: KEYS_OF_OVERRIDES.len(),
+                });
             }
             None => {}
         }
     }
     if items.len() > KEYS_OF_OVERRIDES.len() {
-        let why = format!(
-            "invalid length {}, expected fewer elements in array",
-            items.len()
-        );
-        return Err(parse_error_from_text(why.as_bytes()));
+        return Err(SerdeError::TooLong(items.len()));
     }
     Ok(())
 }
@@ -373,26 +308,27 @@ pub(super) fn override_with_keys(item: &Json) -> Cow<'_, Json> {
 }
 
 /// `json` is a whole file.
-pub(super) fn check(json: &Json) -> Result<(), ConfigError> {
+pub(super) fn check(json: &Json) -> Checked {
     let Some(entries) = json.as_object() else {
         return Ok(());
     };
-    known_keys(entries, KEYS, "field")?;
+    known_keys(entries, KEYS, SerdeError::UnknownField)?;
     for (key, json) in entries.iter().filter(|it| is_present(it, NULLABLE)) {
         match &key[..] {
-            b"$schema" if json.as_str().is_none() => return Err(wrong_kind(json, "a string")),
+            b"$schema" if json.as_str().is_none() => return invalid_type(json, Expected::String),
             b"categories" => {
-                for entry in map(json, "a map")? {
-                    known_keys(std::slice::from_ref(entry), CATEGORIES, "variant")?;
-                    check_as(b"A", &entry.1).map_err(|why| parse_error_from_text(&why))?;
+                for entry in map(json, Expected::Map)? {
+                    let unknown = SerdeError::UnknownVariant;
+                    known_keys(std::slice::from_ref(entry), CATEGORIES, unknown)?;
+                    check_as(b"A", &entry.1)?;
                 }
             }
             b"settings" => settings(json)?,
-            b"options" => check_as(OPTIONS, json).map_err(|why| parse_error_from_text(&why))?,
+            b"options" => check_as(OPTIONS, json)?,
             b"extends" => {
                 let is_known = |it: &&Json| it.as_str().is_some() || it.as_object().is_some();
                 if let Some(other) = sequence(json)?.iter().find(|it| !is_known(it)) {
-                    return Err(wrong_kind(other, "path string"));
+                    return invalid_type(other, Expected::Path);
                 }
             }
             b"overrides" => {
@@ -401,10 +337,10 @@ pub(super) fn check(json: &Json) -> Result<(), ConfigError> {
                         check_override_list(items)?;
                         continue;
                     }
-                    let entries = map(item, "struct OxlintOverride")?;
-                    known_keys(entries, KEYS_OF_OVERRIDES, "field")?;
+                    let entries = map(item, Expected::Struct(b"OxlintOverride".to_vec()))?;
+                    known_keys(entries, KEYS_OF_OVERRIDES, SerdeError::UnknownField)?;
                     if item.get(b"files").is_none() {
-                        return Err(parse_error(&[b"missing field `files`"]));
+                        return Err(SerdeError::MissingField(b"files"));
                     }
                     let mut entries =
                         (entries.iter()).filter(|it| is_present(it, NULLABLE_IN_OVERRIDES));

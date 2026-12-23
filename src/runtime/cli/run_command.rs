@@ -2822,6 +2822,16 @@ impl RunCommand {
     fn exec_stdin(ctx: &mut ContextData) -> bool {
         bun_core::scoped_log!(RUN_LOG, "Executing from stdin");
 
+        // Preserve `-` for redirected input; an interactive terminal is not a script.
+        if Output::is_stdin_tty()
+            && matches!(
+                bun_sys::fstat(Fd::stdin()),
+                Ok(stat) if bun_sys::S::ISCHR(stat.st_mode as bun_sys::Mode)
+            )
+        {
+            crate::cli::HelpCommand::exec();
+        }
+
         // read from stdin
         // PERF: could swap to
         // `SmallVec<[u8; 2048]>` if profiled hot; cold CLI path here.

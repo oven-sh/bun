@@ -325,6 +325,37 @@ describe("echo | bun run -", () => {
   group(run);
 });
 
+test("bun - prints help instead of blocking when stdin is a TTY", async () => {
+  const decoder = new TextDecoder();
+  let output = "";
+  await using terminal = new Bun.Terminal({
+    data(_terminal, chunk) {
+      output += decoder.decode(chunk, { stream: true });
+    },
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-"],
+    env: { ...bunEnv, NO_COLOR: "1" },
+    terminal,
+  });
+
+  let deadline!: ReturnType<typeof setTimeout>;
+  const result = await Promise.race([
+    proc.exited.then(exitCode => ({ exited: true as const, exitCode })),
+    new Promise<{ exited: false }>(resolve => {
+      deadline = setTimeout(() => resolve({ exited: false }), 4_000);
+    }),
+  ]);
+  clearTimeout(deadline);
+  terminal.close();
+
+  expect(result.exited).toBe(true);
+  if (!result.exited) return;
+  expect(output).toContain("Bun is a fast JavaScript runtime");
+  expect(output).toContain("Usage:");
+  expect(result.exitCode).toBe(0);
+});
+
 test("process._eval (undefined for normal run)", async () => {
   const cwd = tmpdirSync();
   const file = join(cwd, "test.js");

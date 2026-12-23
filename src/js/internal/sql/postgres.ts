@@ -124,8 +124,12 @@ function quoteElement(text: string) {
   return '"' + text.replace(arrayEscape, "\\$&") + '"';
 }
 
-function hex(bytes: Buffer) {
-  return quoteElement("\\x" + bytes.toString("hex"));
+const BufferPrototypeHexSlice = Buffer.prototype.hexSlice;
+function hex(view: ArrayBufferView) {
+  const digits = BufferPrototypeHexSlice.$call(view);
+  // A detached view has no digits either, and Buffer.from() throws for it.
+  if (digits.length === 0) Buffer.from(view.buffer, view.byteOffset, view.byteLength);
+  return '"\\\\x' + digits + '"';
 }
 
 function jsonElement(value: unknown) {
@@ -144,9 +148,16 @@ function arrayLiteral(values: ArrayLike<unknown>, kind: ArrayKind): string {
     if (value === undefined || (value === null && kind !== ArrayKind.json)) literal += "NULL";
     else if ($isArray(value)) literal += arrayLiteral(value, kind);
     else if (kind === ArrayKind.json) literal += jsonElement(value);
-    else if (typeof value !== "object") literal += quoteElement(String(value));
-    else if (value instanceof Date) literal += quoteElement(value.toISOString());
-    else if (ArrayBuffer.isView(value)) literal += hex(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    else if (typeof value !== "object") {
+      if (typeof value === "string" || typeof value === "symbol" || typeof value === "function")
+        literal += quoteElement(String(value));
+      else {
+        // A number, bigint or boolean has nothing to escape. `text` first: one strcat of four nests `literal` twice.
+        const text = '"' + String(value) + '"';
+        literal += text;
+      }
+    } else if (value instanceof Date) literal += quoteElement(value.toISOString());
+    else if (ArrayBuffer.isView(value)) literal += hex(value);
     else if (value instanceof ArrayBuffer || value instanceof SharedArrayBuffer) literal += hex(Buffer.from(value));
     else literal += jsonElement(value);
   }

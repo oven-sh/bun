@@ -77,7 +77,15 @@ async function stopAll(withEngine) {
 }
 
 export const jobs = {
-  readPaths: paths => post(paths.map(path => attempt(() => post(readFileSync(path, "utf8"))) === true)),
+  readPaths(paths) {
+    // The console has another port, so its output may overtake a message.
+    for (const path of paths)
+      try {
+        post(readFileSync(path, "utf8"));
+      } catch (error) {
+        post(String(error));
+      }
+  },
   lastWords() {
     for (let n = 0; n < 5; n++) console.log(n);
     throw undefined;

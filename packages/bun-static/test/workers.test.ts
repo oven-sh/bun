@@ -79,7 +79,7 @@ describe.concurrent.skipIf(!hasTier)("static workers", () => {
     using directory = tempDir("bun-static-workers", {});
     const [, output] = await build("main.mjs", String(directory));
     const { stdout } = await run(["sh", "-c", 'printf piped | "$0" inherited 9<&0', output]);
-    expect(stdout).toMatch(/^message piped\nError ELOOP .*\nmessage \[ true, false \]\nexit 0 -1\n$/);
+    expect(stdout).toMatch(/^message piped\nmessage Error: ELOOP.*\nexit 0 -1\n$/);
     expect((await run([output, "backlog"])).stdout).toBe("2000 true\n5000 true\n");
   });
 

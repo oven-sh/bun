@@ -122,6 +122,67 @@ fn a_gap_is_reused_behind_a_page_with_a_shorter_one() {
     });
 }
 
+/// Of two units. They fit in a gap that is too short for any block without an alignment.
+fn allocate_aligned(count: usize, unit: usize) -> Vec<usize> {
+    let block = |_| {
+        let p = mi_malloc_aligned(unit + 1, unit);
+        assert!(!p.is_null());
+        p.expose_provenance()
+    };
+    (0..count).map(block).collect()
+}
+
+#[test]
+fn a_filled_page_of_runs_is_listed_once_it_has_room() {
+    in_own_process(|| {
+        let mut blocks = allocate(100, 160 * KIB);
+        // The first pages are short. A later one has 4 of 64 units left.
+        blocks.drain(..20);
+        let others = on_another_thread(|| allocate_aligned(64, 16 * KIB));
+        assert!(others.iter().all(|it| !blocks.contains(&(it - 160 * KIB))));
+        on_another_thread(|| free(&blocks[40..41]));
+        let reused = on_another_thread(|| allocate(100, 160 * KIB));
+        assert!(reused.contains(&blocks[40]));
+    });
+}
+
+#[test]
+fn a_long_gap_in_a_filled_page_of_runs_is_reused() {
+    in_own_process(|| {
+        // They leave 8 of 64 units of a page, once the pages have their full length.
+        let mut blocks = allocate(100, 224 * KIB);
+        blocks.drain(..20);
+        let others = on_another_thread(|| allocate(40, 128 * KIB));
+        assert!(others.iter().any(|it| blocks.contains(&(it - 224 * KIB))));
+    });
+}
+
+/// What is freed is two units in each `period`.
+fn assert_that_small_gaps_are_reused(unit: usize, period: usize) {
+    let some = |_| {
+        allocate(period / 5, 5 * unit);
+        allocate_aligned(1, unit)[0]
+    };
+    let gaps: Vec<_> = (0..50).map(some).collect();
+    free(&gaps);
+    mi_on_thread_idle();
+    let others = on_another_thread(|| allocate_aligned(2 * gaps.len(), unit));
+    assert!(gaps.iter().all(|it| others.contains(it)));
+}
+
+#[test]
+fn small_gaps_that_add_up_to_a_lot_of_a_page_of_runs_are_reused_after_a_sweep() {
+    in_own_process(|| {
+        Opt::PurgeHolesMinInterval.set(0);
+        assert_that_small_gaps_are_reused(16 * KIB, 5 + 2);
+    });
+}
+
+#[test]
+fn small_resident_gaps_of_large_units_in_a_page_of_runs_are_reused() {
+    in_own_process(|| assert_that_small_gaps_are_reused(64 * KIB, 6 * 5 + 2));
+}
+
 #[test]
 fn a_page_that_another_thread_empties_while_it_is_put_down_is_not_kept() {
     use core::sync::atomic::{AtomicUsize, Ordering::*};

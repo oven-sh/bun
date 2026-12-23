@@ -16,7 +16,7 @@ impl List {
     pub(crate) const HELD: List = List(1);
     /// A cursor has the page.
     pub(crate) const CURRENT: List = List(2);
-    /// A full orphan of the main heap, which is never destroyed and so needs no list of them.
+    /// An orphan of the main heap with too little free to list it. That heap is never destroyed and so needs no list of them.
     pub(crate) const LOOSE: List = List(3);
     /// Too little is free to allocate from. The first of a shard's lists, after which come the same ones for orphans.
     pub(crate) const FULL: List = List(4);

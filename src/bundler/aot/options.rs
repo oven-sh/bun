@@ -94,6 +94,7 @@ fn report_unsupported_options(options: &BundleOptions<'_>, log: &Log) -> bool {
         loaders: _, jsx: _, react_compiler: _, react_compiler_filter: _, root_dir: _, preserve_symlinks: _,
         tsconfig_override: _, main_fields: _, transform_options: _, cli_args: _, external: _, packages: _,
         extension_order: _, main_field_extension_order: _, no_macros: _, custom_conditions: _,
+        no_default_conditions: _,
         entry_naming: _, compile_entry_point_name: _, force_node_env: _,
         ts_config: _,
         define: _, drop: _, drop_labels: _, bundler_feature_flags: _, asset_naming: _,
@@ -215,6 +216,10 @@ fn code_options(input: &OptionsInput<'_, '_, '_>) -> CodeOptions {
     let options = input.bundle_options;
     let mut code = CodeOptions::bun_run(&from_native(input.working_directory));
 
+    if options.no_default_conditions {
+        code.conditions
+            .retain(|condition| condition == bun_sema::resolve::AOT_CONDITION);
+    }
     for condition in &options.custom_conditions {
         code.add_custom_condition(condition);
     }

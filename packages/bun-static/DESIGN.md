@@ -618,6 +618,8 @@ Only the prelude goes through inference. Unless the program is sealed, its own o
 - **Without a profile, heat is guessed** (`heat.ts`). A block has a share of each call, by its branches and loops, and a function has the heat of the blocks that call it by name.
   The hottest seventh of the operations by that guess has more than half of what a typical program runs. Up to 16 MB of source all of them get fast paths, if those fit in the range of code. Beyond that, the short loops and another eighth do.
   Only the hotter of those get the longest forms. What runs once, a block that throws, the slow paths and the coldest half of a large program have leads, and the prelude inlines little outside of loops. `--without heat` turns all of this off.
+- **Bargains** (`bargains.ts`) are the fast paths that save the most for each byte: tests, comparisons with strings, globals, new objects and the like. The best save thirty times as much as a read through a cache does.
+  So a large program has them in most of its other blocks too, and unless a block is idle, also arithmetic, elements and the fields of predicted classes. That takes 4% more of the file and saves a tenth of the time. `--without bargains` turns them off.
 - **What the same runs have needed is laid out together** (`groups.ts`): code, strings, caches, notes and the prelude's procedures.
   Within such a group, functions are in the order of their last calls.
   What has only run for declarations that the build evaluates is behind all of those, and so is a function whose calls are all inlined.

@@ -567,6 +567,7 @@ function emit(key: number, order: string, isDraft: boolean) {
           without,
           isHot: heat?.isHot ?? (setup.isSmall && !part.isSystem && !profile && !flow.lowering.runsOnce(fn)),
           grades: heat?.grades,
+          hasBargains: without.includes("bargains") ? undefined : heat?.hasBargains,
         },
         depth,
       );

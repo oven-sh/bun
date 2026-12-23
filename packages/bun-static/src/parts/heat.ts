@@ -5,6 +5,7 @@
 // The predictor follows values instead, and errs in other ways. The two together are better than either.
 
 import { lastUpTo } from "../origins";
+import { Bargains } from "./bargains";
 import type { Block, Flow } from "./flow";
 import { idOf, Link } from "./lower";
 import { MAIN } from "./outline";
@@ -23,6 +24,8 @@ const [BUDGET, COST_OF_CALL] = [+(process.env.BUN_STATIC_HEAT_BUDGET ?? 1.2e6), 
  * The memory that the latter save is about what the former take.
  */
 const [HOT, IDLE] = [1 / 8, 1 / 2];
+/** The share whose blocks get at least the bargains, if there is room for those. */
+const WITH_BARGAINS = 7 / 8;
 /** This share of the hot ones is busy, and all of a program of a few hundred kilobytes is. */
 const [BUSY, MIN_BUSY] = [1 / 3, BUDGET / 90];
 
@@ -124,6 +127,8 @@ export class Survey {
   #costs: number[] = [];
   /** The functions that run once and have loops. */
   #scripts: [id: number, cost: number][] = [];
+  /** What all of its bargains would take of the budget. */
+  #bargains = 0;
 
   add(flow: Flow) {
     const [{ blocks, constants }, id, shares] = [flow, idOf(flow.lowering.fn), sharesOf(flow)];
@@ -133,8 +138,10 @@ export class Survey {
       !(x instanceof Link) ? nodes.get(r) : "fF".includes(x.name[0]) ? +x.name.slice(1) : nodeOf(" " + x.name);
     const store = (name: number | undefined, value: number | undefined) =>
       name! < 0 && value && this.#stores.push(name!, value);
+    const bargains = new Bargains(flow);
     for (const b of blocks) {
       const share = shares[b.id];
+      if (share) for (const i of b.instrs) if (HAS_FAST_PATH.has(i.op)) this.#bargains += bargains.costOf(i);
       const call = (callee?: number) => callee && this.#calls.push(id, callee, share);
       let cost = 0;
       for (const { op, dst, args, x } of b.instrs) {
@@ -164,7 +171,7 @@ export class Survey {
   }
   finish() {
     const [calls, stores, costs] = [this.#calls, this.#stores, this.#costs].map(list => Float64Array.from(list));
-    return { calls, stores, costs, scripts: this.#scripts };
+    return { calls, stores, costs, scripts: this.#scripts, bargains: this.#bargains };
   }
 }
 type Surveyed = ReturnType<Survey["finish"]>;
@@ -227,6 +234,8 @@ export function guessHeat(parts: Surveyed[], isSmall: boolean) {
   const total = others.length + inLoops.length;
   const room = BUDGET - COST_OF_CALL * total;
   const hot = Math.min(isSmall ? others.length : HOT * total, room - inLoops.length);
+  const costOfBargains = parts.reduce((sum, part) => sum + part.bargains, 1);
+  const affordable = hot + ((room - inLoops.length - hot) / costOfBargains) * total;
   const ids = Uint32Array.from(heats.keys()).sort();
   return {
     ids,
@@ -235,6 +244,7 @@ export function guessHeat(parts: Surveyed[], isSmall: boolean) {
     total,
     limits: {
       cold: limitFor(others, (1 - IDLE) * total - inLoops.length),
+      bargains: limitFor(others, Math.min(WITH_BARGAINS * total - inLoops.length, affordable)),
       hot: limitFor(others, hot),
       hotInLoop: limitFor(inLoops, room),
       busy: limitFor(others, Math.max(BUSY * hot, MIN_BUSY)),
@@ -245,7 +255,7 @@ export function guessHeat(parts: Surveyed[], isSmall: boolean) {
 let guess: ReturnType<typeof guessHeat>;
 export const useHeat = (given: typeof guess) => void (guess = given);
 /**
- * The grade of each block. Those in short loops all have the same.
+ * The grade of each block, and whether it gets bargains if it is not hot. Those in short loops all have the same.
  * What runs once is laid out first. Within a turn, the order of the source is hard to beat.
  */
 export function heatOf(flow: Flow) {
@@ -253,14 +263,17 @@ export function heatOf(flow: Flow) {
   const id = idOf(lowering.fn);
   const position = lastUpTo(ids, id);
   const heat = blend(id, ids[position] === id ? heats[position] : undefined);
+  const [runsOnce, hasBargains] = [lowering.runsOnce(lowering.fn), new Uint8Array(blocks.length)];
+  const mayRepeat = !runsOnce && predictedOf(id).reach !== "never";
   const grades = Uint8Array.from(sharesOf(flow), (share, n) => {
     if (isInLoop(blocks[n])) share = IN_LOOP;
     const rank = rankOf(id, heat, share);
     if (rank > (share === IN_LOOP ? limits.hotInLoop : limits.hot)) return rank > limits.busy ? GRADE.busy : GRADE.hot;
+    hasBargains[n] = +(mayRepeat && share !== IN_LOOP && rank > limits.bargains);
     return rank > limits.cold ? GRADE.cold : GRADE.idle;
   });
-  const runsOnce = lowering.runsOnce(lowering.fn);
   const isHot = grades.some(grade => grade >= GRADE.hot) && (!runsOnce || scripts.has(id));
   // Each start runs the top level of every part, but perhaps few of the modules that are wrapped in it.
-  return { grades, isHot, turn: id % 4 === MAIN ? 0 : runsOnce ? 1 : REACHES[predictedOf(id).reach][1] };
+  const turn = id % 4 === MAIN ? 0 : runsOnce ? 1 : REACHES[predictedOf(id).reach][1];
+  return { grades, hasBargains, isHot, turn };
 }

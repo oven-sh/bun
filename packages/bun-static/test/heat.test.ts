@@ -47,6 +47,9 @@ var fillers = [${times(length, n => `filler${n},`)}];
 console.log(fillers[process.argv.length]({ a: 2, b: 3 }));`;
 
 describe.concurrent.skipIf(!hasTier)("without a profile", () => {
+  test("a callee may have a property and no object", async () => {
+    await build(`function F(n) { if (n) console.log(new.target(0)); return 1; } new F(1);`);
+  });
   test("fast paths go to what is likely to run", async () => {
     const body = `(o) { ${WORK} }`;
     const source = `${fillers(100)}
@@ -143,6 +146,28 @@ console.log(o);`;
     const builds = await Promise.all([loop, loop + rest].map(source => build(source)));
     const [alone, withRest] = builds.map(({ sizes }) => Math.max(...sizes("\\S*@\\d+")));
     expect(withRest).toBeLessThan(alone);
+  });
+
+  const large = (source: string) => `// @bun\n${source}\n${" ".repeat(16e6)}`;
+
+  test("the rest of a large program gets the bargains, while there is room", async () => {
+    const TESTS = times(5, n => `if (o === "a${n}" || typeof o === "function" || o < ${n}) return ${n};`);
+    const source = large(`${times(100, n => `function tests${n}(o) { ${TESTS} }`)}
+${times(100, n => `function reads${n}(o) { o.p.q.r.s.t; }`)}
+var o = JSON.parse('{ "p": { "q": { "r": { "s": 1 } } } }');
+for (const f of [${times(100, n => `tests${n},`)}]) console.log(["a1", "a" + process.argv.length, f, 1.5, o, null, 2n].map(f));
+for (const f of [${times(100, n => `reads${n},`)}]) f(o);`);
+    const flags = ["--without", "inference,bargains"];
+    const [usual, without, tight, tightWithout] = await Promise.all(
+      [{}, { flags }, { budget: 700 }, { budget: 700, flags }].map(settings => build(source, settings)),
+    );
+    expect(usual.size("tests\\d+")).toBeGreaterThan(1.2 * without.size("tests\\d+"));
+    expect(usual.size("reads\\d+") / without.size("reads\\d+")).toBeWithin(0.98, 1.02);
+    expect(tight.sizes("\\S+")).toEqual(tightWithout.sizes("\\S+"));
+  });
+
+  test.each([[[]], [["--check"]], [["--sealed"]]])("bargains fit the calls around them (%p)", async flags => {
+    await build(large(programOf(new Dice(`bargains ${flags}`), 100)), { flags, args: ["7", "255"] });
   });
 
   test("the number of threads makes no difference", async () => {

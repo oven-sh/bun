@@ -615,8 +615,7 @@ export class Linker {
         }
         if (lists.indexOf(links) < 2) this.#reads.push([start, image.reserve(0), SOON]);
         if (this.#profile && links === lists[0]) this.#coldReads.atOnce(own, image.reserve(0));
-        if (this.#profile && (links === lists[0] || links === lists.at(-1)))
-          this.#coldReads.byPage(own, image.reserve(0));
+        if (this.#profile && links === lists.at(-1)) this.#coldReads.byPage(own, image.reserve(0));
       }
       this.#section("descriptions");
       for (const { f } of lists)
@@ -745,7 +744,7 @@ export class Linker {
     const { code, notes, symbols, rare, ...zones } = this.#join(inferred.code, inferred.live, gathered, traces);
     const coldReads = this.#coldReads;
     this.#readCodeSparingly(inferred, zones);
-    this.#readDataSparingly(matchers, RUNTIME.IMAGE + data.length);
+    this.#readDataSparingly(matchers, fields.atoms);
     coldReads.atOnce(fields.atoms, fields.pieces);
     if (rare) this.#reads.push([inferred.common, rare, AT_ONCE]);
     if (reads) image.words(reads, ...this.#reads.flat());
@@ -794,15 +793,17 @@ export class Linker {
     reads.inPieces(unlikely, own[0]);
     reads.startAtOnce(own[0], own[1]);
   }
-  #readDataSparingly(matchers: number, end: number) {
+  #readDataSparingly(matchers: number, atoms: number) {
     const [reads, { fields, image, startOfSeldom }] = [this.#coldReads, this.prelude];
     const own = RUNTIME.IMAGE + image.bytes.length;
-    reads.byPage(RUNTIME.IMAGE, own);
-    // Without the two tables that have a row for each tag, since few tags have a class.
+    // Two tables have a row for each tag, and few tags have a class.
+    const endOfTables = fields.descriptions + 64 * fields.tags;
     reads.atOnce(RUNTIME.IMAGE, fields.outlines);
-    reads.atOnce(fields.descriptions + 64 * fields.tags, startOfSeldom);
+    reads.byPage(fields.outlines, endOfTables);
+    reads.atOnce(endOfTables, startOfSeldom);
+    reads.byPage(startOfSeldom, own);
     if (!this.#profile) reads.startAtOnce(own, matchers);
-    reads.byPage(matchers, end);
+    reads.byPage(matchers, atoms);
   }
   /** For --keep. */
   #removed() {

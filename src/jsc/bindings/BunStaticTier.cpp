@@ -373,7 +373,7 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
         && (!header.heap_size || mmap((P)HEAP, header.heap_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + header.heap_offset) != MAP_FAILED);
     const char* failure = isMapped ? nullptr : explainRefusal(errno, !refusal);
     ColdRead coldReads[32];
-    bool hasColdReads = sparing.is_on && pread(fd, coldReads, sizeof coldReads, offset + HEADER_OFFSET + sizeof header) == sizeof coldReads;
+    bool hasColdReads = sparing.is_cold && pread(fd, coldReads, sizeof coldReads, offset + HEADER_OFFSET + sizeof header) == sizeof coldReads;
     close(fd);
     if (failure)
         return failure;
@@ -669,15 +669,16 @@ extern "C" void Bun__StaticTier__runEmbedded(int argc, char** argv, bool isEntry
         fprintf(stderr, "fatal: cannot map the static program: %s\n", failure);
         _exit(70);
     }
-    read_bun_as_usual();
+    // The engine needs much more of Bun.
+    end_sparing(true);
     work_ahead(WITH_ENGINE);
 }
 
 // Setting up the allocator touches a megabyte, and most programs never use it. `main` knows what the two variables mean.
 extern "C" void Bun__StaticTier__runBeforeInitializers(int argc, char** argv)
 {
-    if (embedded.readsSparingly && !embedded.rehearsal && !getenv(names.beBun) && is_on_disk(names.self, (embedded.offset + HEADER_OFFSET) & -(u64)getpagesize()))
-        read_bun_sparingly();
+    if (embedded.readsSparingly && !embedded.rehearsal && !getenv(names.beBun))
+        begin_sparing(names.self, embedded.offset, !!embedded.plansReads);
     if (embedded.plansReads)
         plan_reads_of_bun(names.self, embedded.offset, embedded.plansReads == 2 || embedded.rehearsal % 2, !!embedded.rehearsal);
     if (embedded.rehearsal)

@@ -989,6 +989,10 @@ fn replace_array<'a>(fixer: Fixer<'a>, array: Expr<'a>, text: &[u8], is_first: b
 /// oxlint's replacement for `array`: its elements without the one at `removed`, followed by `appended`. It's printed
 /// like oxc prints an array, with each element on its own line if there are more than two, and without comments.
 fn print_array(array: Expr, removed: Option<Span>, appended: &[(Span, Vec<u8>)]) -> Vec<u8> {
+    enum Item<'a, 'n> {
+        Element(Expr<'a>),
+        Name(&'n [u8]),
+    }
     let ExprKind::Array(elements) = array.kind() else {
         return Vec::new();
     };
@@ -1003,8 +1007,9 @@ fn print_array(array: Expr, removed: Option<Span>, appended: &[(Span, Vec<u8>)])
     if is_multi_line {
         codegen.indent();
     }
-    let names = appended.iter().map(|it| Err(&it.1));
-    for (i, item) in remaining.iter().map(Ok).chain(names).enumerate() {
+    let names = appended.iter().map(|it| Item::Name(&it.1));
+    let items = remaining.into_iter().map(Item::Element).chain(names);
+    for (i, item) in items.enumerate() {
         if i != 0 {
             codegen.code.push(b',');
         }
@@ -1014,13 +1019,13 @@ fn print_array(array: Expr, removed: Option<Span>, appended: &[(Span, Vec<u8>)])
             codegen.code.push(b' ');
         }
         match item {
-            Ok(element) if element.is_missing() => {
+            Item::Element(element) if element.is_missing() => {
                 if i + 1 == len {
                     codegen.code.push(b',');
                 }
             }
-            Ok(element) => print_element(&mut codegen, *element),
-            Err(name) => codegen.code.extend_from_slice(name),
+            Item::Element(element) => print_element(&mut codegen, element),
+            Item::Name(name) => codegen.code.extend_from_slice(name),
         }
     }
     if is_multi_line {

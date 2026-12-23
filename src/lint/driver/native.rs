@@ -8,7 +8,7 @@ use crate::configs::{CATEGORIES, Flavor, Loader, is_category, plugin_longhand, s
 use crate::{Linter, fs, paths};
 use bun_core::strings;
 use bun_lint::context::Severity;
-use bun_lint::js_plugin::Plugin as JsPlugin;
+use bun_lint::js_plugin::{Plugin as JsPlugin, PluginError};
 use bun_lint::json::object;
 use bun_lint::language::Tool;
 use bun_lint::linter::{
@@ -91,7 +91,7 @@ pub(crate) enum NotLoaded {
     NoPrettierPlugin { package: Vec<u8> },
     NeitherInstalled { package: Vec<u8> },
     NotAPlugin { package: Vec<u8> },
-    Host(Vec<u8>),
+    Host(PluginError),
 }
 
 impl Problem {
@@ -225,7 +225,11 @@ impl NotLoaded {
                 specifier,
                 b" is not an ESLint plugin",
             ],
-            NotLoaded::Host(why) => &[why],
+            NotLoaded::Host(PluginError::Thrown(thrown) | PluginError::NotFound(thrown)) => {
+                let thrown = thrown.strip_prefix(b"ResolveMessage: ").unwrap_or(thrown);
+                &[thrown.strip_suffix(b" imported from .").unwrap_or(thrown)]
+            }
+            NotLoaded::Host(error) => &[&error.message()],
         };
         parts.concat()
     }

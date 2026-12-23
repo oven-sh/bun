@@ -28,7 +28,7 @@ use crate::walk::AwaitTurn;
 use crate::{Linter, eslintrc, evaluate, fs, native, paths, rulesdir};
 use bun_core::strings;
 use bun_lint::context::Severity;
-use bun_lint::js_plugin::{Configuration, Host, Route};
+use bun_lint::js_plugin::{Configuration, Host, PluginError, Route};
 use bun_lint::json::object;
 pub(crate) use bun_lint::language::ConfigFlavor as Flavor;
 use bun_lint::language::InferGlobals;
@@ -1503,8 +1503,7 @@ impl<'l> Loader<'l> {
             let loaded = self.js_plugins.load(directory, specifier, alias)?;
             if (named.iter()).any(|it| it.0.name == loaded.name && it.0.location != loaded.location)
             {
-                let twice = b"\" is loaded twice: here, and by plugins in bunfig.toml or --plugin";
-                return Err([b"The plugin \"", &loaded.name[..], twice].concat());
+                return Err(PluginError::LoadedTwice(loaded.name.clone()));
             }
             sources.push((loaded.name.clone(), directory.to_vec(), specifier.to_vec()));
             Ok(loaded)
@@ -1581,10 +1580,6 @@ impl<'l> Loader<'l> {
             let bunfig_path = paths::resolve(self.cwd(), &self.options.bunfig);
             let bunfig_directory = paths::dirname(&bunfig_path);
             let directory = bunfig_entry.map_or_else(|| self.cwd(), |_| bunfig_directory);
-            // The plugin itself is missing, not a package it depends on.
-            let is_missing = |why: &[u8], name: &[u8]| {
-                strings::contains(why, &[b"Cannot find module '", name, b"'"].concat())
-            };
             // The package is installed, but the entry point in its package.json doesn't exist.
             let is_installed = |package: &[u8]| {
                 let file = [b"node_modules/", package, b"/package.json"].concat();
@@ -1594,11 +1589,7 @@ impl<'l> Loader<'l> {
                 let package = package.to_vec();
                 not_loaded(NotLoaded::NoEntryPoint { package })
             };
-            let cannot_load = |why: Vec<u8>| {
-                let why = why.strip_prefix(b"ResolveMessage: ").unwrap_or(&why);
-                let why = why.strip_suffix(b" imported from .").unwrap_or(why);
-                not_loaded(NotLoaded::Host(why.to_vec()))
-            };
+            let cannot_load = |why| not_loaded(NotLoaded::Host(why));
             // Checked by name before anything is resolved, because `plugins = ["react"]` is how oxlint turns it on.
             if !is_path && is_built_in(alias.unwrap_or(&short)) {
                 let has_rules = Plugin::spelled(&short).any(|it| !it.has_no_rules());
@@ -1622,11 +1613,11 @@ impl<'l> Loader<'l> {
                                 }
                             }
                             // The rule hands many files over to the package.
-                            Err(why) if is_missing(&why, package) && short == b"prettier" => {
+                            Err(PluginError::NotFound(_)) if short == b"prettier" => {
                                 let package = package.to_vec();
                                 return Err(not_loaded(NotLoaded::NoPrettierPlugin { package }));
                             }
-                            Err(why) if is_missing(&why, package) => {}
+                            Err(PluginError::NotFound(_)) => {}
                             Err(why) => return Err(cannot_load(why)),
                         }
                         continue;
@@ -1649,19 +1640,18 @@ impl<'l> Loader<'l> {
                 (Some(file), _) => (load(file), &file[..]),
                 (None, None) => (load(specifier), &specifier[..]),
                 (None, Some(long)) => match load(long) {
-                    Err(why) if is_missing(&why, long) => match load(specifier) {
+                    Err(PluginError::NotFound(_)) => match load(specifier) {
                         // Its rules are available with every configuration, unless one of the project's packages
                         // shadows them.
-                        Err(why)
-                            if is_missing(&why, specifier)
-                                && Plugin::spelled(&short).any(Plugin::is_always_available) =>
+                        Err(PluginError::NotFound(_))
+                            if Plugin::spelled(&short).any(Plugin::is_always_available) =>
                         {
                             continue;
                         }
-                        Err(why) if is_missing(&why, specifier) && is_installed(long) => {
+                        Err(PluginError::NotFound(_)) if is_installed(long) => {
                             return Err(lacks_entry_point(long));
                         }
-                        Err(why) if is_missing(&why, specifier) => {
+                        Err(PluginError::NotFound(_)) => {
                             let package = long.clone();
                             return Err(not_loaded(NotLoaded::NeitherInstalled { package }));
                         }
@@ -1674,11 +1664,11 @@ impl<'l> Loader<'l> {
                     loaded => (loaded, &long[..]),
                 },
             };
-            let plugin = loaded.map_err(|why| {
-                match !is_path && is_missing(&why, found_as) && is_installed(found_as) {
-                    true => lacks_entry_point(found_as),
-                    false => cannot_load(why),
+            let plugin = loaded.map_err(|why| match why {
+                PluginError::NotFound(_) if !is_path && is_installed(found_as) => {
+                    lacks_entry_point(found_as)
                 }
+                why => cannot_load(why),
             })?;
             let name = &plugin.name[..];
             if !is_name(name) {

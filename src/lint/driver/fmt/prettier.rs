@@ -139,6 +139,7 @@ impl<'e> Prettier<'e> {
 pub(crate) fn describe(why: Unformatted) -> Vec<u8> {
     match why {
         Unformatted::NotInstalled => b"prettier is not installed".to_vec(),
-        Unformatted::Message(why) | Unformatted::Thrown(why) => why,
+        Unformatted::Message(why) | Unformatted::Config { thrown: why, .. } => why,
+        Unformatted::Plugin(why) => why.message(),
     }
 }

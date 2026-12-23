@@ -459,26 +459,25 @@ fn search(
 
 /// Returns what ESLint 8 and 9's `new FileEnumerator({ extensions }).iterateFiles(patterns)` yields. It searches from
 /// the working directory using ESLint 8's configuration files, regardless of the run's own configuration and command
-/// line. Sorted by path. `Err` has the message of the error it throws.
+/// line. Sorted by path. `None` if that throws.
 pub(crate) fn list_as_eslint_8(
     (linter, environment, js_plugins): (&Linter, &Environment, &Host),
     pool: &Pool,
     patterns: &[&[u8]],
     extensions: &[&[u8]],
-) -> Result<Vec<Listed>, Vec<u8>> {
+) -> Option<Vec<Listed>> {
     let options = crate::cli::Options {
         ext: Some(extensions.iter().map(|it| it.to_vec()).collect()),
         ..Default::default()
     };
     let loader = Loader::for_eslint_8(linter, &options, environment, js_plugins);
     let patterns: Vec<Vec<u8>> = patterns.iter().map(|it| it.to_vec()).collect();
-    let mut targets = find_files(&loader, pool, &patterns, true).map_err(|it| it.message())?;
+    let mut targets = find_files(&loader, pool, &patterns, true).ok()?;
     bun_lint::utils::sort::sort_by(&mut targets, |a, b| a.path.cmp(&b.path));
     // `ConfigurationNotFoundError`
     let mut directories = targets.iter().map(|it| paths::dirname(&it.path));
-    let has_none = |it: &&[u8]| !paths::ancestors(it).any(crate::eslintrc::has_eslintrc_file);
-    if let Some(directory) = directories.find(has_none) {
-        return Err([b"No ESLint configuration found in ", directory, b"."].concat());
+    if directories.any(|it| !paths::ancestors(it).any(crate::eslintrc::has_eslintrc_file)) {
+        return None;
     }
     let listed = targets.into_iter().filter_map(|it| {
         let is_ignored = match it.status {
@@ -491,7 +490,7 @@ pub(crate) fn list_as_eslint_8(
             is_ignored,
         })
     });
-    Ok(listed.collect())
+    Some(listed.collect())
 }
 
 /// Splits the arguments in `patterns` into those that select files and those that exclude files. An argument excludes

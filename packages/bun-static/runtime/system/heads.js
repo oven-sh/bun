@@ -41,10 +41,10 @@ function isExempt(list, url, ownPort) {
     .toLowerCase()
     .split(/[, \t\r\n]/)
     .some(entry => {
-      const range = /^([^/]*)\/(\d+)$/.exec(entry);
+      const range = /^\[(.*:.*)\]\/(\d+)$/.exec(entry) ?? /^([^/]*)\/(\d+)$/.exec(entry);
       if (range) {
-        const network = bitsOf(bare(range[1]));
-        const count = network && range[2] - written(bare(range[1])).length + network.length;
+        const network = bitsOf(range[1]);
+        const count = network && range[2] - written(range[1]).length + network.length;
         return (
           count >= 0 &&
           count <= network.length &&

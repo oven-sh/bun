@@ -51,7 +51,7 @@ function certificatesOf(tls) {
     const name = options.serverName ?? options.servername ?? "";
     if (!(options.cert || options.certFile)) return;
     if (!isText(name) || name.includes("\0") || (certificates.length && !name)) return;
-    const context = require("./contexts").contextFor(options, true, true, [...contextsInUse.values()].flat());
+    const context = require("./contexts").contextFor(options, true, true, () => [...contextsInUse.values()].flat());
     for (const key in options) options[key] = snapshotOf(options[key]);
     if (!context) return;
     certificates.push({ context, name, options });

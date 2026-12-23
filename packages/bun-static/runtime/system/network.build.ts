@@ -144,7 +144,13 @@ export const patches: Area["patches"] = {
     ["fd instanceof FileHandle", "false"],
   ],
   "node/_http_client": [noTracing, ownParts],
-  "node/_http_common": [ownParts, [`process.binding("http_parser")`, `require("./http")`]],
+  "node/_http_common": [
+    ownParts,
+    // The build may load this module.
+    [/^const insecureHTTPParser = .*/m, "let insecureHTTPParser;"],
+    [/^function isLenient\(.*/m, `$& insecureHTTPParser ??= $sys.startupOptions().includes("--insecure-http-parser");`],
+    [`process.binding("http_parser")`, `require("./http")`],
+  ],
   "node/_http_outgoing": [ownParts],
   // Bun's build inlines the enums.
   "internal/http": [

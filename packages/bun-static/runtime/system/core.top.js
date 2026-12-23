@@ -51,6 +51,7 @@ function $start() {
   $firstEnv = process.env;
   $optional("./external");
   if ($hasEngineOptions()) $startWithEngine();
+  if ($sys.startupVariable("NODE_USE_ENV_PROXY")) $makeGlobalAgents();
   if ($sys.startupVariable("NODE_UNIQUE_ID") !== undefined) $optional("./clustered");
 }
 

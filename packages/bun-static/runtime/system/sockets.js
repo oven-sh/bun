@@ -12,8 +12,8 @@ const { has, Channel, SecureChannel, codedError } = require("./channels");
 const { inThread } = require("./loop");
 
 const [AI_ADDRCONFIG, EAI_AGAIN] = [32, -3];
-const [NAME_LIFETIME, MAX_NAMES, ATTEMPT_DELAY] = [30e3, 256, 250];
-const contextFor = options => require("./contexts").contextFor(options);
+const [MAX_NAMES, ATTEMPT_DELAY] = [256, 250];
+const contextFor = (options, inUse) => require("./contexts").contextFor(options, false, false, inUse);
 const failure = (errno, syscall) => require("./errors").systemError(errno, syscall);
 const MAX_SESSIONS = 32;
 const addressIn = name => $sys.addressBytes(name.replace(/(?<=:.*)%[\da-z.:-]+$/i, ""));
@@ -22,6 +22,11 @@ function withoutBrackets(host) {
   return inner && addressIn(inner.split("%")[0])?.length === 16 ? inner : host;
 }
 
+function nameLifetime() {
+  if (!/^(0|false|no|off|)$/i.test($sys.startupVariable("BUN_FEATURE_FLAG_DISABLE_DNS_CACHE") ?? "")) return 0;
+  const seconds = $sys.startupVariable("BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS");
+  return 1e3 * (/^\d+$/.test(seconds) ? seconds : 30);
+}
 const names = new Map();
 /** Calls back with a list of addresses that alternates between the families, or an error of getaddrinfo. */
 function lookUp(host, callback) {
@@ -29,7 +34,7 @@ function lookUp(host, callback) {
   if (/(^|\.)localhost\.?$/i.test(host)) return $prelude.soon(callback, ["::1", "127.0.0.1"]);
   const known = names.get(host);
   if (known?.waiting) return void known.waiting.push(callback);
-  if (known?.until > performance.now()) return $prelude.soon(callback, known.found);
+  if (known?.until > $prelude.clock(1)) return $prelude.soon(callback, known.found);
   const entry = { waiting: [callback], until: 0, found: undefined };
   if (names.size >= MAX_NAMES) names.clear();
   names.set(host, entry);
@@ -39,7 +44,7 @@ function lookUp(host, callback) {
         found.filter(a => (a.includes(":") === found[0].includes(":")) === x),
       );
       entry.found = found = [...new Set([...same.flatMap((a, n) => [a, others[n] ?? a]), ...others])];
-      entry.until = performance.now() + NAME_LIFETIME;
+      entry.until = $prelude.clock(1) + nameLifetime();
     }
     for (const f of entry.waiting) $prelude.soon(f, found);
     entry.waiting = undefined;

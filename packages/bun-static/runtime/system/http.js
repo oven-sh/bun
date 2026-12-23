@@ -3,7 +3,6 @@
 let knownSize;
 const maxHeaderSize = () => (knownSize ??= +($optionValue("--max-http-header-size") ?? 16384) || 2 ** 30);
 $provide("NodeHTTP.cpp:createNodeHTTPInternalBinding", { drainMicrotasks: $prelude.runJobs });
-$provide("node_http_binding.bind.ts:insecureHTTPParser", false);
 $provide("node_http_binding.bind.ts:getMaxHTTPHeaderSize", maxHeaderSize);
 $provide("node_http_binding.bind.ts:setMaxHTTPHeaderSize", size => {
   $inEngine("node:http").maxHeaderSize = size;

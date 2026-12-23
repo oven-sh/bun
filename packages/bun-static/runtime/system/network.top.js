@@ -18,6 +18,13 @@ function $lazyMembers(exports, keys, valueOf) {
 function $isClusterWorker() {
   return !!($sys.startupVariable("NODE_UNIQUE_ID") || process.env.NODE_UNIQUE_ID);
 }
+/** They take their proxies when their modules are imported, and the program may remove the variables before it uses those. */
+function $makeGlobalAgents() {
+  for (const id of "http https".split(" ")) {
+    const proxy = $sys.startupVariable(id + "_proxy") || $sys.startupVariable(id.toUpperCase() + "_PROXY");
+    if (proxy && $prelude.isImported(id)) $prelude.knownModule(id)?.globalAgent;
+  }
+}
 /** See sharing.js. */
 function $sharesObjects() {
   return !!$optional("./sharing");

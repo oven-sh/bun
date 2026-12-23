@@ -179,6 +179,9 @@ describe.concurrent.skipIf(!described.includes("INTERFACE"))("mitigations", () =
       const { 2: sizeOfRelocations, 3: got, 25: initializers, 26: finalizers } = tags;
       const addresses = [word(dynamic + 16), got, got + 16 + sizeOfRelocations / 3, initializers, finalizers];
       expect(addresses.map(at => maps.find(m => m.to > at)!.rights)).toEqual(addresses.map(() => "r--"));
+      // The data that trimming may take comes last. See src/relocated.lds.
+      const { from, to } = maps.find(m => m.to > got)!;
+      expect(got - from).toBeLessThan(to - got);
       if (isASAN || !Bun.which("patchelf")) return;
       await run(cwd, ["patchelf", "--set-rpath", "/opt/lib", "main"]);
       expect((await mapsOf(cwd)).find(m => m.to > got)!.rights).toBe("r--");

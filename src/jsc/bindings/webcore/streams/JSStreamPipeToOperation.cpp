@@ -580,10 +580,8 @@ void startPipeToOperation(JSGlobalObject* globalObject, JSStreamPipeToOperation*
         op->m_abortAlgorithmId = algorithmId.asNumber();
     }
 
-    const auto* reader = op->reader();
-    const auto* writer = op->writer();
-    WebCore::registerPipeReaction(globalObject, reader->m_closedPromise.get(), runtime->onPipeSourceClosedFulfilled(), runtime->onPipeSourceClosedRejected(), op);
-    WebCore::registerPipeReaction(globalObject, writer->m_closedPromise.get(), runtime->onPipeDestClosedFulfilled(), runtime->onPipeDestClosedRejected(), op);
+    WebCore::registerPipeReaction(globalObject, op->reader()->closedPromise(globalObject), runtime->onPipeSourceClosedFulfilled(), runtime->onPipeSourceClosedRejected(), op);
+    WebCore::registerPipeReaction(globalObject, op->writer()->closedPromise(globalObject), runtime->onPipeDestClosedFulfilled(), runtime->onPipeDestClosedRejected(), op);
 
     op->checkErrorsMustBePropagatedForward(globalObject);
     RETURN_IF_EXCEPTION(scope, );

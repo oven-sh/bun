@@ -2691,20 +2691,86 @@ it("ReadableStream rejects pending reads when the lock is released", async () =>
   expect((await reader.read()).value).toBe("456");
 });
 
-it.concurrent.each([undefined, "byob"])("releaseLock() only makes the error of `closed` (mode %p)", async mode => {
+it.concurrent.each([
+  [0, "stream.getReader()"],
+  [0, "stream.getReader({ mode: 'byob' })"],
+  [0, "writable.getWriter()"],
+  [10, "readClosed(stream.getReader())"],
+  [10, "readClosed(stream.getReader({ mode: 'byob' }))"],
+  [10, "readClosed(writable.getWriter())"],
+])("releaseLock() makes %d errors in 10 calls on %s", async (errors, lock) => {
   await using proc = Bun.spawn({
     cmd: [
       bunExe(),
       "-e",
       `const stream = new ReadableStream({ type: "bytes" });
-      for (let i = 0; i < 10; i++) stream.getReader({ mode: ${JSON.stringify(mode)} }).releaseLock();
-      console.log(require("bun:jsc").heapStats().objectTypeCounts.Error);`,
+      const writable = new WritableStream();
+      const readClosed = lock => (lock.closed.catch(() => {}), lock);
+      for (let i = 0; i < 10; i++) ${lock}.releaseLock();
+      console.log(require("bun:jsc").heapStats().objectTypeCounts.Error ?? 0);`,
     ],
     env: { ...bunEnv, BUN_GC_TIMER_DISABLE: "1", BUN_JSC_useGC: "0" },
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "10\n", stderr: "", exitCode: 0 });
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: `${errors}\n`, stderr: "", exitCode: 0 });
+});
+
+it("releaseLock() rejects a pending `ready` of a writer whose `closed` was never read", async () => {
+  const writer = new WritableStream({}, { highWaterMark: 0 }).getWriter();
+  const { ready } = writer;
+  expect(Bun.peek.status(ready)).toBe("pending");
+  writer.releaseLock();
+  expect(Bun.peek.status(ready)).toBe("rejected");
+  await expect(writer.closed).rejects.toBe(await ready.catch(error => error));
+});
+
+it.each([
+  ["default reader", () => new ReadableStream().getReader()],
+  ["BYOB reader", () => new ReadableStream({ type: "bytes" }).getReader({ mode: "byob" })],
+  ["writer", () => new WritableStream().getWriter()],
+])("a %s is inspected with the state of a `closed` that was never read", (_, lock) => {
+  expect(Bun.inspect(lock())).toContain("close: Promise { <pending> }");
+  const released = lock();
+  released.releaseLock();
+  expect(Bun.inspect(released)).toMatch(/close: Promise {\s+<rejected>/);
+});
+
+it("a writer under backpressure is inspected with a pending `ready`", () => {
+  const writer = new WritableStream().getWriter();
+  writer.write("chunk");
+  expect(Bun.inspect(writer)).toContain("ready: Promise { <pending> }");
+});
+
+describe.each(["open", "closed", "errored"])("after releaseLock() of a stream that is %s", state => {
+  const released = message => ({ name: "TypeError", code: "ERR_INVALID_STATE", message });
+
+  it.each([undefined, "byob"])("the first read of a reader's `closed` rejects (mode %p)", async mode => {
+    let controller;
+    const stream = new ReadableStream({ type: "bytes", start: c => void (controller = c) });
+    const reader = stream.getReader({ mode });
+    if (state === "closed") controller.close();
+    if (state === "errored") controller.error(new Error("of the source"));
+    reader.releaseLock();
+    stream.getReader();
+
+    expect(reader.closed).toBe(reader.closed);
+    await expect(reader.closed).rejects.toMatchObject(released("Invalid state: Reader released"));
+  });
+
+  it.each(["closed", "ready"])("a writer's promises share one error if `%s` is read first", async first => {
+    const stream = new WritableStream();
+    const writer = stream.getWriter();
+    if (state === "closed") await writer.close();
+    if (state === "errored") await writer.abort(new Error("of the abort"));
+    writer.releaseLock();
+    stream.getWriter();
+
+    expect(writer[first]).toBe(writer[first]);
+    const [closed, ready] = await Promise.allSettled([writer.closed, writer.ready]);
+    expect(closed.reason).toMatchObject(released("Invalid state: Writer has been released"));
+    expect(ready.reason).toBe(closed.reason);
+  });
 });
 
 // A locked stream fails these with a TypeError (WHATWG) that carries Node's
@@ -5928,6 +5994,17 @@ describe.concurrent("a node:vm timeout inside a streams operation", () => {
       }`,
     ],
     ["a writer's releaseLock()", `for (;;) new WritableStream({}).getWriter().releaseLock();`],
+    [
+      "releaseLock() with `closed` and `ready` read before or after it",
+      `for (let i = 0; ; i++) {
+        const lock = i % 2 ? new WritableStream({}, { highWaterMark: i % 5 }).getWriter() : new ReadableStream().getReader();
+        if (i % 3 === 0) lock.closed;
+        if (i % 5 === 0) lock.ready;
+        lock.releaseLock();
+        if (i % 3 === 1) lock.ready;
+        lock.closed;
+      }`,
+    ],
   ])("doesn't crash during %s", async (_name, loop) => {
     await using proc = Bun.spawn({
       cmd: [

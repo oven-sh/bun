@@ -292,7 +292,7 @@ void readableStreamClose(JSGlobalObject* globalObject, JSReadableStream* stream)
     auto* reader = stream->m_reader.get();
     if (!reader)
         return;
-    resolvePromise(globalObject, reader->m_closedPromise.get(), jsUndefined());
+    resolvePromise(globalObject, reader->closedPromise(globalObject), jsUndefined());
     RETURN_IF_EXCEPTION(scope, void());
     if (reader->isBYOB())
         return;
@@ -399,7 +399,7 @@ void readableStreamError(JSGlobalObject* globalObject, JSReadableStream* stream,
         }
     }
     Bun::attachAsyncStackFromPromise(globalObject, error, awaited);
-    rejectPromiseAsHandled(globalObject, reader->m_closedPromise.get(), error);
+    rejectPromiseAsHandled(globalObject, reader->closedPromise(globalObject), error);
     if (!reader->isBYOB())
         RELEASE_AND_RETURN(scope, readableStreamDefaultReaderErrorReadRequests(globalObject, static_cast<JSReadableStreamDefaultReader*>(reader), error));
     RELEASE_AND_RETURN(scope, readableStreamBYOBReaderErrorReadIntoRequests(globalObject, static_cast<JSReadableStreamBYOBReader*>(reader), error));
@@ -497,7 +497,6 @@ void readableStreamReaderGenericInitialize(JSGlobalObject* globalObject, JSReada
     JSPromise* closedPromise = nullptr;
     switch (stream->m_state) {
     case ReadableStreamState::Readable:
-        closedPromise = JSPromise::create(vm, globalObject->promiseStructure());
         break;
     case ReadableStreamState::Closed:
         closedPromise = promiseFulfilledWith(globalObject, JSC::jsUndefined());
@@ -506,7 +505,7 @@ void readableStreamReaderGenericInitialize(JSGlobalObject* globalObject, JSReada
         closedPromise = promiseRejectedWithAsHandled(globalObject, stream->m_storedError.get());
         break;
     }
-    reader->m_closedPromise.set(vm, reader, closedPromise);
+    reader->m_closedPromise.setMayBeNull(vm, reader, closedPromise);
     reader->m_stream.set(vm, reader, stream);
     stream->m_reader.set(vm, stream, reader);
 }
@@ -546,8 +545,6 @@ void readableStreamReaderGenericRelease(JSGlobalObject* globalObject, JSReadable
     ASSERT(stream->m_reader.get() == reader);
 
     // Do everything that can throw first, so the release steps don't need exception checks between them.
-    JSObject* releaseError = Bun::createError(globalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: Reader released"_s);
-    RETURN_IF_EXCEPTION(scope, void());
     JSPromise* pendingDirectRead = nullptr;
     JSObject* pendingReadError = nullptr;
     if (stream->m_controllerKind == ControllerKind::Direct) {
@@ -560,10 +557,12 @@ void readableStreamReaderGenericRelease(JSGlobalObject* globalObject, JSReadable
     releaseNativeSourceRef(globalObject, stream);
     RETURN_IF_EXCEPTION(scope, void());
 
-    if (stream->m_state == ReadableStreamState::Readable)
+    if (stream->m_state == ReadableStreamState::Readable && reader->m_closedPromise) {
+        JSObject* releaseError = JSReadableStreamReaderBase::createReleasedError(globalObject);
+        RETURN_IF_EXCEPTION(scope, void());
         rejectPromiseAsHandled(globalObject, reader->m_closedPromise.get(), releaseError);
-    else
-        reader->m_closedPromise.set(vm, reader, promiseRejectedWithAsHandled(globalObject, releaseError));
+    } else
+        reader->m_closedPromise.clear();
 
     switch (stream->m_controllerKind) {
     case ControllerKind::None:
@@ -1297,7 +1296,7 @@ std::pair<JSReadableStream*, JSReadableStream*> readableStreamDefaultTee(JSGloba
     defaultControllerOf(branch2)->m_algorithms.teeBranchIndex = 1;
     teeState->setBranch2(vm, branch2);
 
-    reader->m_closedPromise->performPromiseThenWithContext(vm, globalObject, runtime->onReturnUndefined(), runtime->onDefaultTeeReaderClosedRejected(), jsUndefined(), teeState);
+    reader->closedPromise(globalObject)->performPromiseThenWithContext(vm, globalObject, runtime->onReturnUndefined(), runtime->onDefaultTeeReaderClosedRejected(), jsUndefined(), teeState);
     RETURN_IF_EXCEPTION(scope, failure);
     return { branch1, branch2 };
 }
@@ -1307,7 +1306,7 @@ static void byteTeeForwardReaderError(JSC::VM& vm, JSGlobalObject* globalObject,
 {
     auto* runtime = JSStreamsRuntime::from(globalObject);
     auto* context = InternalFieldTuple::create(vm, globalObject->internalFieldTupleStructure(), teeState, thisReader);
-    thisReader->m_closedPromise->performPromiseThenWithContext(vm, globalObject, runtime->onReturnUndefined(), runtime->onByteTeeReaderClosedRejected(), jsUndefined(), context);
+    thisReader->closedPromise(globalObject)->performPromiseThenWithContext(vm, globalObject, runtime->onReturnUndefined(), runtime->onByteTeeReaderClosedRejected(), jsUndefined(), context);
 }
 
 // ReadableByteStreamTee's pullWithDefaultReader.

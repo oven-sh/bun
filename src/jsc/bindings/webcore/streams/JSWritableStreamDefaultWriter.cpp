@@ -65,10 +65,15 @@ JSPromise* writableStreamDefaultWriterCloseWithErrorPropagation(JSGlobalObject* 
     RELEASE_AND_RETURN(scope, writableStreamDefaultWriterClose(globalObject, writer));
 }
 
+static bool isPendingPromise(JSPromise* promise)
+{
+    return promise && promise->status() == JSPromise::Status::Pending;
+}
+
 void writableStreamDefaultWriterEnsureClosedPromiseRejected(JSGlobalObject* globalObject, JSWritableStreamDefaultWriter* writer, JSValue error)
 {
     auto* closedPromise = writer->m_closedPromise.get();
-    if (closedPromise->status() == JSPromise::Status::Pending)
+    if (isPendingPromise(closedPromise))
         rejectPromiseAsHandled(globalObject, closedPromise, error);
     else
         writer->m_closedPromise.set(getVM(globalObject), writer, promiseRejectedWithAsHandled(globalObject, error));
@@ -77,7 +82,7 @@ void writableStreamDefaultWriterEnsureClosedPromiseRejected(JSGlobalObject* glob
 void writableStreamDefaultWriterEnsureReadyPromiseRejected(JSGlobalObject* globalObject, JSWritableStreamDefaultWriter* writer, JSValue error)
 {
     auto* readyPromise = writer->m_readyPromise.get();
-    if (readyPromise && readyPromise->status() == JSPromise::Status::Pending)
+    if (isPendingPromise(readyPromise))
         rejectPromiseAsHandled(globalObject, readyPromise, error);
     else
         writer->m_readyPromise.set(getVM(globalObject), writer, promiseRejectedWithAsHandled(globalObject, error));
@@ -99,6 +104,17 @@ std::optional<double> writableStreamDefaultWriterGetDesiredSize(JSWritableStream
     return writableStreamDefaultControllerGetDesiredSize(stream->m_controller.get());
 }
 
+static JSObject* createWriterReleasedError(JSGlobalObject* globalObject)
+{
+    return Bun::createError(globalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: Writer has been released"_s);
+}
+
+static void rejectPromisesOfReleasedWriter(JSGlobalObject* globalObject, JSWritableStreamDefaultWriter* writer, JSValue releasedError)
+{
+    writableStreamDefaultWriterEnsureReadyPromiseRejected(globalObject, writer, releasedError);
+    writableStreamDefaultWriterEnsureClosedPromiseRejected(globalObject, writer, releasedError);
+}
+
 void writableStreamDefaultWriterRelease(JSGlobalObject* globalObject, JSWritableStreamDefaultWriter* writer)
 {
     auto& vm = getVM(globalObject);
@@ -106,10 +122,14 @@ void writableStreamDefaultWriterRelease(JSGlobalObject* globalObject, JSWritable
     auto* stream = writer->m_stream.get();
     ASSERT(stream);
     ASSERT(stream->m_writer.get() == writer);
-    JSValue releasedError = Bun::createError(globalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: Writer has been released"_s);
-    RETURN_IF_EXCEPTION(scope, );
-    writableStreamDefaultWriterEnsureReadyPromiseRejected(globalObject, writer, releasedError);
-    writableStreamDefaultWriterEnsureClosedPromiseRejected(globalObject, writer, releasedError);
+    if (isPendingPromise(writer->m_readyPromise.get()) || isPendingPromise(writer->m_closedPromise.get())) {
+        JSValue releasedError = createWriterReleasedError(globalObject);
+        RETURN_IF_EXCEPTION(scope, );
+        rejectPromisesOfReleasedWriter(globalObject, writer, releasedError);
+    } else {
+        writer->m_readyPromise.clear();
+        writer->m_closedPromise.clear();
+    }
     stream->m_writer.clear();
     writer->m_stream.clear();
 }
@@ -224,8 +244,8 @@ JSC_DEFINE_HOST_FUNCTION(jsWritableStreamDefaultWriterPrototype_inspectCustom, (
         return JSValue::encode(thisValue);
     JSObject* data = constructEmptyObject(lexicalGlobalObject);
     Bun::putDirectNamed(vm, data, "stream"_s, thisObject->m_stream.get() ? JSValue(thisObject->m_stream.get()) : jsUndefined());
-    Bun::putDirectNamed(vm, data, "close"_s, thisObject->m_closedPromise.get() ? JSValue(thisObject->m_closedPromise.get()) : jsUndefined());
-    Bun::putDirectNamed(vm, data, "ready"_s, thisObject->m_readyPromise.get() ? JSValue(thisObject->m_readyPromise.get()) : jsUndefined());
+    Bun::putDirectNamed(vm, data, "close"_s, thisObject->closedPromise(lexicalGlobalObject));
+    Bun::putDirectNamed(vm, data, "ready"_s, thisObject->readyPromise(lexicalGlobalObject));
     JSValue desiredSizeValue = jsNull();
     if (thisObject->m_stream.get()) {
         auto desiredSize = writableStreamDefaultWriterGetDesiredSize(thisObject);
@@ -319,10 +339,10 @@ void JSWritableStreamDefaultWriter::analyzeHeap(JSCell* cell, HeapAnalyzer& anal
 
 JSC_DEFINE_CUSTOM_GETTER(jsWritableStreamDefaultWriterPrototypeGetter_closed, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName))
 {
-    const auto* writer = dynamicDowncast<JSWritableStreamDefaultWriter>(JSValue::decode(thisValue));
+    auto* writer = dynamicDowncast<JSWritableStreamDefaultWriter>(JSValue::decode(thisValue));
     if (!writer) [[unlikely]]
         return JSValue::encode(promiseRejectedWith(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "The 'closed' getter can only be used on a WritableStreamDefaultWriter"_s)));
-    return JSValue::encode(writer->m_closedPromise.get());
+    return JSValue::encode(writer->closedPromise(lexicalGlobalObject));
 }
 
 JSC_DEFINE_CUSTOM_GETTER(jsWritableStreamDefaultWriterPrototypeGetter_desiredSize, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName))
@@ -348,15 +368,27 @@ JSC_DEFINE_CUSTOM_GETTER(jsWritableStreamDefaultWriterPrototypeGetter_ready, (JS
     return JSValue::encode(writer->readyPromise(lexicalGlobalObject));
 }
 
+JSPromise* JSWritableStreamDefaultWriter::closedPromise(JSGlobalObject* globalObject)
+{
+    if (auto* closed = m_closedPromise.get())
+        return closed;
+    auto& vm = getVM(globalObject);
+    if (m_stream)
+        m_closedPromise.set(vm, this, JSPromise::create(vm, globalObject->promiseStructure()));
+    else
+        rejectPromisesOfReleasedWriter(globalObject, this, createWriterReleasedError(globalObject));
+    return m_closedPromise.get();
+}
+
 JSPromise* JSWritableStreamDefaultWriter::readyPromise(JSGlobalObject* globalObject)
 {
+    if (!m_stream && !m_readyPromise)
+        rejectPromisesOfReleasedWriter(globalObject, this, createWriterReleasedError(globalObject));
     if (auto* ready = m_readyPromise.get())
         return ready;
-    // Only writableStreamUpdateBackpressure clears the slot (while Writable); every other
-    // state transition sets it eagerly. Materialize pending if backpressure, else fulfilled.
+    // Until release, only writableStreamUpdateBackpressure clears the slot; every other transition sets it.
     auto& vm = getVM(globalObject);
-    auto* stream = m_stream.get();
-    auto* ready = (stream && stream->m_backpressure)
+    auto* ready = m_stream->m_backpressure
         ? JSPromise::create(vm, globalObject->promiseStructure())
         : Bun::WebStreams::promiseFulfilledWith(globalObject, JSC::jsUndefined());
     m_readyPromise.set(vm, this, ready);

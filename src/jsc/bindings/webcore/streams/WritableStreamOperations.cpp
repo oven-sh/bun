@@ -146,11 +146,9 @@ void setUpWritableStreamDefaultWriter(JSGlobalObject* globalObject, JSWritableSt
             ready = JSPromise::create(vm, globalObject->promiseStructure());
         else
             ready = promiseFulfilledWith(globalObject, JSC::jsUndefined());
-        closed = JSPromise::create(vm, globalObject->promiseStructure());
         break;
     case WritableStreamState::Erroring:
         ready = promiseRejectedWithAsHandled(globalObject, stream->m_storedError.get());
-        closed = JSPromise::create(vm, globalObject->promiseStructure());
         break;
     case WritableStreamState::Closed:
         ready = promiseFulfilledWith(globalObject, JSC::jsUndefined());
@@ -164,7 +162,7 @@ void setUpWritableStreamDefaultWriter(JSGlobalObject* globalObject, JSWritableSt
     }
     }
     writer->m_readyPromise.set(vm, writer, ready);
-    writer->m_closedPromise.set(vm, writer, closed);
+    writer->m_closedPromise.setMayBeNull(vm, writer, closed);
     writer->m_stream.set(vm, writer, stream);
     stream->m_writer.set(vm, stream, writer);
 }
@@ -380,7 +378,7 @@ void writableStreamFinishInFlightClose(JSGlobalObject* globalObject, JSWritableS
     stream->m_state = WritableStreamState::Closed;
     resolveStreamClosedPromise(vm, stream);
     if (auto* writer = stream->m_writer.get())
-        resolvePromise(globalObject, writer->m_closedPromise.get(), jsUndefined());
+        resolvePromise(globalObject, writer->closedPromise(globalObject), jsUndefined());
     ASSERT(!stream->m_pendingAbortRequest.promise);
     ASSERT(!stream->m_storedError);
 }
@@ -435,7 +433,7 @@ void writableStreamRejectCloseAndClosedPromiseIfNeeded(JSGlobalObject* globalObj
         stream->m_closeRequest.clear();
     }
     if (auto* writer = stream->m_writer.get())
-        rejectPromiseAsHandled(globalObject, writer->m_closedPromise.get(), storedError);
+        rejectPromiseAsHandled(globalObject, writer->closedPromise(globalObject), storedError);
 }
 
 void writableStreamUpdateBackpressure(JSGlobalObject* globalObject, JSWritableStream* stream, bool backpressure)

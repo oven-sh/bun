@@ -12,6 +12,7 @@ import { getSystemErrorName } from "node:util";
 import { join } from "path";
 import { isRefused } from "../../../_util/until-refused";
 import { frames, tamperingRelay } from "../../node/quic/tampering-relay";
+import { connectH2, request as h2Request } from "./serve-http2-helpers";
 
 // Native HTTP/3 fetch wrapper. Every request in this file forces
 // `protocol: "http3"` so a regression that silently falls back to TCP
@@ -2166,6 +2167,184 @@ const requestHeaders = (path: string, extra: Record<string, string> = {}) => ({
   ":scheme": "https",
   ":authority": "localhost",
   ...extra,
+});
+
+// https://github.com/oven-sh/bun/issues/51566
+describe("Bun.serve HTTP/3: an alt-svc header of the application replaces the server's", () => {
+  const custom = 'h3=":443"; ma=86400';
+
+  function serve(dir: string, upstream: URL, options: { http3?: boolean } = { http3: true }) {
+    return Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls,
+      http2: true,
+      ...options,
+      routes: {
+        "/static": new Response("static", { headers: { "Alt-Svc": "clear", etag: '"v1"' } }),
+        "/static-plain": new Response("static"),
+        "/file": new Response(Bun.file(join(dir, "big.bin")), { headers: { "alt-svc": custom } }),
+        "/file-plain": Bun.file(join(dir, "big.bin")),
+        "/function": () => new Response("function", { headers: { "ALT-SVC": custom } }),
+        "/dir/*": { dir },
+      },
+      async fetch(req) {
+        switch (new URL(req.url).pathname) {
+          case "/sync":
+            return new Response("sync", { headers: { "x-before": "1", "alt-svc": custom, "x-after": "1" } });
+          case "/promise":
+            return new Response(await req.text(), { headers: { "alt-svc": "clear" } });
+          case "/empty":
+            return new Response("empty", { headers: { "alt-svc": "" } });
+          case "/204":
+            return new Response(null, { status: 204, headers: { "alt-svc": "clear" } });
+          case "/stream": {
+            const body = new ReadableStream({ start: it => (it.enqueue("stream"), it.close()) });
+            return new Response(body, { headers: { "alt-svc": "clear" } });
+          }
+          case "/sendfile":
+            return new Response(Bun.file(join(dir, "big.bin")), { headers: { "alt-svc": "clear" } });
+          case "/proxy":
+            return fetch(upstream);
+          case "/throw":
+            throw new Error("for error()");
+          default:
+            return new Response("plain");
+        }
+      },
+      error: () => new Response("error", { status: 500, headers: { "alt-svc": "clear" } }),
+    });
+  }
+
+  /** The alt-svc field lines of an HTTP/1.1 response. `fetch()` joins them into one value. */
+  async function altSvcLines(port: number, request: string): Promise<string[]> {
+    const [method, path, ...fields] = request.split(" ");
+    const socket = connectTLS({ port, host: "127.0.0.1", rejectUnauthorized: false });
+    await once(socket, "secureConnect");
+    socket.write(`${method} ${path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n${fields.join(" ")}\r\n`);
+    let response = "";
+    for await (const chunk of socket) response += chunk.toString("latin1");
+    const head = response.slice(0, response.indexOf("\r\n\r\n"));
+    return head.split("\r\n").filter(line => /^alt-svc:/i.test(line));
+  }
+
+  async function altSvcLinesOfEach(port: number, requests: string[]) {
+    const lines = await Promise.all(requests.map(request => altSvcLines(port, request)));
+    return Object.fromEntries(requests.map((request, i) => [request, lines[i]]));
+  }
+
+  test("over HTTP/1.1, for each way to answer a request", async () => {
+    using upstream = Bun.serve({
+      port: 0,
+      fetch: () => new Response("upstream", { headers: { "alt-svc": 'h3=":8443"; ma=60' } }),
+    });
+    using server = serve(String(fixtureDir!), upstream.url);
+    const automatic = `alt-svc: h3=":${server.port}"; ma=86400`;
+
+    expect(
+      await altSvcLinesOfEach(server.port, [
+        "GET /sync",
+        "HEAD /sync",
+        "POST /promise",
+        "GET /empty",
+        "GET /204",
+        "GET /stream",
+        "GET /sendfile",
+        "GET /proxy",
+        "GET /throw",
+        "GET /function",
+        "GET /static",
+        "HEAD /static",
+        'GET /static If-None-Match: "v1"\r\n',
+        "GET /file",
+        // Nothing of the application to replace it.
+        "GET /plain",
+        "GET /static-plain",
+        "GET /file-plain",
+        "GET /dir/big.bin",
+      ]),
+    ).toEqual({
+      "GET /sync": [`alt-svc: ${custom}`],
+      "HEAD /sync": [`alt-svc: ${custom}`],
+      "POST /promise": ["alt-svc: clear"],
+      "GET /empty": ["alt-svc: "],
+      "GET /204": ["alt-svc: clear"],
+      "GET /stream": ["alt-svc: clear"],
+      "GET /sendfile": ["alt-svc: clear"],
+      "GET /proxy": ['alt-svc: h3=":8443"; ma=60'],
+      "GET /throw": ["alt-svc: clear"],
+      "GET /function": [`ALT-SVC: ${custom}`],
+      "GET /static": ["Alt-Svc: clear"],
+      "HEAD /static": ["Alt-Svc: clear"],
+      'GET /static If-None-Match: "v1"\r\n': ["Alt-Svc: clear"],
+      "GET /file": [`alt-svc: ${custom}`],
+      "GET /plain": [automatic],
+      "GET /static-plain": [automatic],
+      "GET /file-plain": [automatic],
+      "GET /dir/big.bin": [automatic],
+    });
+
+    server.reload({
+      routes: { "/static": new Response("reloaded", { headers: { "alt-svc": "clear" } }) },
+      fetch: () => new Response("reloaded", { headers: { "alt-svc": custom } }),
+    });
+    expect(await altSvcLinesOfEach(server.port, ["GET /sync", "GET /static"])).toEqual({
+      "GET /sync": [`alt-svc: ${custom}`],
+      "GET /static": ["alt-svc: clear"],
+    });
+  });
+
+  test("over HTTP/2, and the header is sent as it is over HTTP/3", async () => {
+    using upstream = Bun.serve({ port: 0, fetch: () => new Response("upstream") });
+    using server = serve(String(fixtureDir!), upstream.url);
+
+    // node:http2 joins the values of a repeated field with ", ".
+    const session = await connectH2(server.port, true);
+    try {
+      const h2 = async (path: string) => (await h2Request(session, { ":path": path })).headers["alt-svc"];
+      expect({
+        "/sync": await h2("/sync"),
+        "/function": await h2("/function"),
+        "/static": await h2("/static"),
+        "/file": await h2("/file"),
+        "/plain": await h2("/plain"),
+        "/static-plain": await h2("/static-plain"),
+      }).toEqual({
+        "/sync": custom,
+        "/function": custom,
+        "/static": "clear",
+        "/file": custom,
+        "/plain": `h3=":${server.port}"; ma=86400`,
+        "/static-plain": `h3=":${server.port}"; ma=86400`,
+      });
+    } finally {
+      session.close();
+    }
+
+    const h3 = async (path: string) => {
+      const response = await fetchH3(server.port, path);
+      await response.arrayBuffer();
+      return response.headers.get("alt-svc");
+    };
+    expect({ "/sync": await h3("/sync"), "/static": await h3("/static"), "/plain": await h3("/plain") }).toEqual({
+      "/sync": custom,
+      "/static": "clear",
+      "/plain": null,
+    });
+  });
+
+  test("a server without http3 sends only the header of the application", async () => {
+    using upstream = Bun.serve({ port: 0, fetch: () => new Response("upstream") });
+    using server = serve(String(fixtureDir!), upstream.url, {});
+    expect(
+      await altSvcLinesOfEach(server.port, ["GET /sync", "GET /static", "GET /plain", "GET /static-plain"]),
+    ).toEqual({
+      "GET /sync": [`alt-svc: ${custom}`],
+      "GET /static": ["Alt-Svc: clear"],
+      "GET /plain": [],
+      "GET /static-plain": [],
+    });
+  });
 });
 
 describe("Bun.serve HTTP/3 request validation", () => {

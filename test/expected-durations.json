@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-function-that-is-only-called-spells-no-member-of-bun.test.ts": {
+    "default": 3200,
+    "asan": 12800
+  },
   "aot/ptr-of-bun-ffi-keeps-its-buffer-until-the-caller-returns.test.ts": {
     "default": 1500,
     "asan": 6000

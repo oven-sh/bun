@@ -216,8 +216,18 @@ async function compileInParts(bundle: Bundle, program: string, options: CompileO
   const { foresee, profile, noFunctionSource, without = [] } = options;
   const from = noFunctionSource || without.includes("foresight") ? undefined : (profile ?? foresee);
   const texts = from ? textsOf(from, !profile) : [];
-  const again = () => tryInParts(bundle, program, texts, { ...options, without: [...without, "overlap"] }, system);
-  return (await tryInParts(bundle, program, texts, options, system)) ?? (await again())!;
+  const compileWith = async (texts: string[]) =>
+    (await tryInParts(bundle, program, texts, options, system)) ??
+    (await tryInParts(bundle, program, texts, { ...options, without: [...without, "overlap"] }, system))!;
+  try {
+    return await compileWith(texts);
+  } catch (error) {
+    // The compiler has limits that the evaluator lacks.
+    if (!texts.length || (process.env.BUN_STATIC_VERIFY && isOwnFault(error))) throw error;
+    const result = await compileWith([]).catch(() => Promise.reject(error));
+    const [why] = `${(error as Error).message}`.split("\n");
+    return (console.error(`warning: no function from a string is compiled, because of one (${why})`), result);
+  }
 }
 async function tryInParts(
   bundle: Bundle,

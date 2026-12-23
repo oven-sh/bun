@@ -3821,7 +3821,7 @@ pub(crate) fn write(
 
 /// The program writes to the file of `blob`, so the size that somebody has asked for is out of date. A page that is rewritten in place once
 /// more would lose its end. A stream or body that was made of `blob` before keeps the old store, as it ends at that size.
-fn forget_size_of_file(blob: &Blob) {
+pub(crate) fn forget_size_of_file(blob: &Blob) {
     let Some(store::Data::File(file)) = blob.store().map(|store| &store.data) else {
         return;
     };

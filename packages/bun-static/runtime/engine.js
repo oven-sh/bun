@@ -1694,6 +1694,8 @@ function bridge(roots, units, open) {
       moduleCache: () => getBuiltinModule("module")._cache,
       describeResponse: binding.describeResponse,
       pairsInLines: text => text.split("\0").map(line => line.split("\n")),
+      seenOfFile: (blob, wasWritten) => binding.seenOfFile(blob, wasWritten),
+      eachTick: f => void (eachTick = f),
       amend: (o, ...list) => void binding.amend(o, list),
       bytesInMemory: blob => Bun.peek(new Blob([blob]).bytes()),
       giveNative: (file, name, list) => binding.native(file + ":" + name)([...list]),

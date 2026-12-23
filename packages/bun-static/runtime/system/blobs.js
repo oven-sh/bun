@@ -2,7 +2,7 @@
 // Spelled: Blob\b|\bFile\b|stream/consumers
 
 // prettier-ignore
-const { IN_ENGINE, OURS, newInEngine, amended, constructInEngine, withOwnProperties, asInterface, hide, codedTypeError, bytesIn, copyOf, decodeText, encodeText, joinBytes } = require("./interfaces");
+const { IN_ENGINE, OURS, newInEngine, readInEngine, callInEngine, amended, constructInEngine, withOwnProperties, asInterface, hide, codedTypeError, bytesIn, copyOf, decodeText, encodeText, joinBytes } = require("./interfaces");
 const { NO_TYPE, NO_BYTES, typeOfScript, isString, Part, partOfBytes } = require("./contents");
 
 /** Also the time of what has none. */
@@ -73,10 +73,16 @@ function realBlobOf(part) {
 function makeRealBlob() {
   return withOwnProperties(realBlobOf(storedPartOf(this)), this);
 }
+/** Once the engine has a Blob of a file, it alone remembers the size. */
+const realFileOf = (blob, { range }) => range && !range.store.isEmbedded && $prelude.crossed(blob);
+function currentPartOf(o, wasWritten = false) {
+  const part = storedPartOf(o);
+  const real = part && realFileOf(o, part);
+  return (real && part.range.follow(real, wasWritten), part);
+}
 /** The program writes to its file, so the size that was asked for is out of date. */
 function forgetSize(blob) {
-  const part = storedPartOf(blob);
-  if (part?.range?.forgetSize() && $prelude.crossed(blob)) amendedBlob(blob, part);
+  currentPartOf(blob, true)?.range?.forgetSize();
 }
 
 const wholeNumber = x => Math.trunc(x) || 0;
@@ -107,7 +113,7 @@ function sliceOf(part, start, end, type) {
 let storedPartOf;
 /** Undefined unless it is a static Blob. */
 function partOf(o) {
-  const part = storedPartOf(o);
+  const part = currentPartOf(o);
   return (part?.range?.store.isEmbedded && part.range.load(part), part);
 }
 class Blob {
@@ -132,6 +138,7 @@ class Blob {
     return require("./writes").unlink(this, ...args);
   }
   exists() {
+    if (realFileOf(this, this.#part)) return IN_ENGINE;
     return Promise.resolve(this.#part.range?.exists() ?? true);
   }
   formData() {
@@ -161,10 +168,11 @@ class Blob {
     this.#name = [value];
   }
   get size() {
+    if (realFileOf(this, this.#part)) return readInEngine("Blob", "size", this);
     return this.#part.range ? this.#part.range.askForSize() : this.#part.bytes.length;
   }
   slice(start = undefined, end, type) {
-    return blobOf(sliceOf(this.#part, start, end, type));
+    return blobOf(sliceOf(currentPartOf(this), start, end, type));
   }
   stat() {
     return this.#part.range?.store.stat();

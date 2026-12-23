@@ -333,6 +333,32 @@ extern "C" fn Bun__StaticWeb__amend(
     })
 }
 
+/// The offset and the size of a Blob of a file, and the mode and the size that its store has seen, with commas.
+/// The static tier is about to read the file, or has written to it.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWeb__seenOfFile(
+    global: &JSGlobalObject,
+    value: JSValue,
+    was_written: bool,
+) -> JSValue {
+    let Some(blob) = value.as_class_ref::<Blob>() else {
+        return JSValue::UNDEFINED;
+    };
+    if was_written {
+        super::blob::forget_size_of_file(&blob);
+    }
+    let Some(Data::File(file)) = blob.store().map(|store| &store.data) else {
+        return JSValue::UNDEFINED;
+    };
+    file.set_last_modified(bun_jsc::INIT_TIMESTAMP);
+    let mode = file.seekable().map_or(0, |_| file.mode());
+    let (offset, size) = (blob.offset.get(), blob.size.get());
+    let text = format!("{offset},{size},{mode},{}", file.max_size());
+    bun_jsc::to_js_host_call(global, || {
+        bun_string_jsc::create_utf8_for_js(global, text.as_bytes())
+    })
+}
+
 struct Amendments<'a> {
     global: &'a JSGlobalObject,
     list: JSValue,

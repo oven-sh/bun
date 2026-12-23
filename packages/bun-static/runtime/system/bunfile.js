@@ -112,6 +112,14 @@ class Range {
     if (this.isSlice || path === undefined || (this.size === UNKNOWN && kind !== REGULAR)) return false;
     return ((this.store = new Store(path)), (this.size = UNKNOWN), true);
   }
+  /** Takes what the engine's Blob has seen of the file. */
+  follow(real, wasWritten) {
+    const [from, size, mode, sizeOfFile] = $prelude.engine("seenOfFile", real, wasWritten).split(",").map(Number);
+    [this.from, this.size] = [from, size];
+    if (mode === this.store.mode && sizeOfFile === this.store.size) return;
+    const store = (this.store = new Store(this.store.target));
+    [store.kind, store.mode, store.size] = [mode ? mode >> 12 : undefined, mode, sizeOfFile];
+  }
   /** Undefined unless it is a regular file. */
   sizeOnDisk() {
     const status = this.store.status();

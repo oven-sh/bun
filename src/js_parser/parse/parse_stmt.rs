@@ -1356,7 +1356,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // nothing
                         // https://www.typescriptlang.org/play?useDefineForClassFields=true&esModuleInterop=false&declaration=false&target=99&isolatedModules=false&ts=4.5.4#code/KYDwDg9gTgLgBDAnmYcDeAxCEC+cBmUEAtnAOQBGAhlGQNwBQQA
                         if export_clause.clauses.is_empty() && export_clause.had_type_only_exports {
-                            return Ok(p.s(S::TypeScript {}, loc));
+                            return Ok(p.erased_clause(loc));
                         }
                     }
 
@@ -1416,7 +1416,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // nothing
                     // https://www.typescriptlang.org/play?useDefineForClassFields=true&esModuleInterop=false&declaration=false&target=99&isolatedModules=false&ts=4.5.4#code/KYDwDg9gTgLgBDAnmYcDeAxCEC+cBmUEAtnAOQBGAhlGQNwBQQA
                     if export_clause.clauses.is_empty() && export_clause.had_type_only_exports {
-                        return Ok(p.s(S::TypeScript {}, loc));
+                        return Ok(p.erased_clause(loc));
                     }
                 }
                 p.has_es_module_syntax = true;
@@ -1439,6 +1439,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     let value = p.parse_expr(Level::Lowest)?;
                     p.lexer.expect_or_insert_semicolon()?;
                     p.has_typescript_commonjs_syntax |= !opts.is_typescript_declare;
+                    if let Some(erased) = &mut p.erased_names {
+                        // In a declaration file, the members of `value` are exports.
+                        erased.open();
+                    }
                     return Ok(p.s(S::ExportEquals { value }, loc));
                 }
                 p.lexer.unexpected()?;
@@ -1528,7 +1532,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         p.lexer.expect_contextual_keyword(b"from")?;
                         let _ = p.parse_path()?;
                         p.lexer.expect_or_insert_semicolon()?;
-                        return Ok(p.s(S::TypeScript {}, loc));
+                        return Ok(p.erased_clause(loc));
                     }
                 }
 
@@ -1709,9 +1713,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             T::TOpenBrace => {
                                 // "import type {foo} from 'bar';"
                                 let clause = p.parse_import_clause()?;
-                                if p.erased_names.is_some() {
+                                if let Some(erased) = &mut p.erased_names {
+                                    erased.stmt_is_known();
                                     for item in clause.items.iter() {
-                                        p.note_erased_name(item.original_name.slice());
+                                        erased.insert(item.original_name.slice());
                                     }
                                 }
                                 p.lexer.expect_contextual_keyword(b"from")?;
@@ -1941,6 +1946,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && (p.lexer.token == T::TIdentifier
                         || (p.lexer.token == T::TStringLiteral && opts.is_typescript_declare))
                 {
+                    p.declares_module_by_path |= p.lexer.token == T::TStringLiteral;
                     return Ok(Some(p.parse_type_script_namespace_stmt(loc, opts)?));
                 }
             }
@@ -2027,6 +2033,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     p.lexer.next()?;
                     // The statements inside are dropped, so discard any scopes they recorded.
                     p.discard_scopes_up_to(scope_index);
+                    if let Some(erased) = &mut p.erased_names {
+                        erased.stmt_is_known();
+                    }
                     return Ok(Some(p.s(S::TypeScript {}, loc)));
                 }
 

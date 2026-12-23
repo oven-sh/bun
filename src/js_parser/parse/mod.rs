@@ -1671,6 +1671,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // Skip TypeScript types entirely
             if Self::IS_TYPESCRIPT_ENABLED {
                 if let js_ast::stmt::Data::STypeScript(_) = stmt.data {
+                    if let Some(erased) = &mut p.erased_names
+                        && opts.scope.is_module()
+                    {
+                        erased.end_erased_stmt();
+                    }
                     continue;
                 }
             }

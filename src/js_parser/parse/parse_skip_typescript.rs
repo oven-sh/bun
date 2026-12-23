@@ -1222,9 +1222,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // "export type {foo}"
                     // "export type {foo} from 'bar'"
                     let clause = self.parse_export_clause()?;
-                    if self.erased_names.is_some() {
+                    if let Some(erased) = &mut self.erased_names {
+                        erased.stmt_is_known();
                         for item in clause.clauses.iter() {
-                            self.note_erased_name(item.alias.slice());
+                            erased.insert(item.alias.slice());
                         }
                     }
                     if self.lexer.is_contextual_keyword(b"from") {
@@ -1247,6 +1248,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         self.lexer.next()?;
                     } else if let Some(erased) = &mut self.erased_names {
                         erased.open();
+                        erased.stmt_is_known();
                     }
                     self.lexer.expect_contextual_keyword(b"from")?;
                     let _ = self.parse_path()?;
@@ -1262,6 +1264,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if opts.scope.is_module() {
             self.local_type_names.put(name, true);
+            self.note_erased_name(name);
         }
 
         let _ = self.skip_type_script_type_parameters(
@@ -1284,6 +1287,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if opts.scope.is_module() {
             self.local_type_names.put(name, true);
+            self.note_erased_name(name);
         }
 
         let _ = self.skip_type_script_type_parameters(

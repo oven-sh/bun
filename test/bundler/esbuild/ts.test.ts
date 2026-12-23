@@ -343,7 +343,7 @@ describe("bundler", () => {
 
   // https://github.com/oven-sh/bun/issues/51663
   // A TypeScript file that has the name in no form: a read of the re-export is an error.
-  for (const [name, files, errorFile] of [
+  for (const [name, files, errorFile, lib = "lib.ts"] of [
     ["Alias", { "/barrel.ts": `export { missing as T } from "./lib"` }, "/barrel.ts"],
     [
       "TwoBarrels",
@@ -373,8 +373,23 @@ describe("bundler", () => {
       "/barrel.ts",
     ],
     [
-      "ExportOfNothing",
-      { "/barrel.ts": `export { missing as T } from "./lib"`, "/lib.ts": `export const other = 1; export { missing }` },
+      "TSX",
+      {
+        "/barrel.ts": `export { missing as T } from "./lib.tsx"`,
+        "/lib.tsx": `export const other = <A,>(a: A) => a`,
+      },
+      "/barrel.ts",
+      "lib.tsx",
+    ],
+    [
+      "MTS",
+      { "/barrel.ts": `export { missing as T } from "./lib.mts"`, "/lib.mts": `export const other = 1` },
+      "/barrel.ts",
+      "lib.mts",
+    ],
+    [
+      "Hashbang",
+      { "/barrel.ts": `export { missing as T } from "./lib"`, "/lib.ts": `#!/usr/bin/env bun\nexport const other = 1` },
       "/barrel.ts",
     ],
   ] as const) {
@@ -391,7 +406,7 @@ describe("bundler", () => {
           "/lib.ts": `export const other = 1`,
           ...files,
         },
-        bundleErrors: { [errorFile]: [`No matching export in "lib.ts" for import "missing"`] },
+        bundleErrors: { [errorFile]: [`No matching export in "${lib}" for import "missing"`] },
       });
     }
   }
@@ -461,7 +476,7 @@ describe("bundler", () => {
   }
   // Each form reads as "undefined" through `typeof`, which no name of the output has to be declared for.
   const types = `export interface T {}; export interface U {}; export default interface D {}`;
-  for (const [name, lib, barrel = `export { T } from "./lib"`] of [
+  for (const [name, lib, barrel = `export { T } from "./lib"`, runs = true] of [
     ["Interface", `export interface T {}`],
     ["TypeAlias", `export type T = number`],
     ["TypeNamespace", `export namespace T { export type A = 1 }`],
@@ -492,6 +507,19 @@ describe("bundler", () => {
     ["DefaultInterface", `export default interface V {}`, `export { default as T } from "./lib"`],
     ["DefaultOfType", `interface V {}; export default V`, `export { default as T } from "./lib"`],
     ["DefaultInClause", `interface V {}; export { V as default }`, `export { default as T } from "./lib"`],
+    ["FunctionWithoutBody", `export function T(a: string): void; export function T(a: number): void`],
+    ["DefaultFunctionWithoutBody", `export default function V(): void`, `export { default as T } from "./lib"`],
+    // A type that `declare global` of some file adds, in a bundled file or not.
+    ["NameOfNoDeclaration", `export { T }`],
+    ["ExportEquals", `export = N; export as namespace N; declare namespace N { interface T {} }`, undefined, false],
+    [
+      "ExportEqualsBesideExport",
+      `export type U = 1; declare namespace N { interface T {} } export = N`,
+      undefined,
+      false,
+    ],
+    // The linker parses with the decorators of TypeScript, and this file needs those of JavaScript.
+    ["WhereTheLinkerCannotParse", `const dec: any = () => {}; export class A { @dec #a = 1 }`, undefined, false],
   ] as const) {
     itBundled(`ts/ExportErasedFromTS${name}`, {
       files: {
@@ -501,6 +529,28 @@ describe("bundler", () => {
         [name === "ExportStarOfJS" ? "/types.js" : "/types.ts"]:
           name === "ExportStarOfJS" ? `export const one = 1` : types,
       },
+      ...(runs && { run: { stdout: "undefined" } }),
+    });
+  }
+  for (const [name, plugins] of [
+    ["InAnotherFile", undefined],
+    // What a plugin gives for a TypeScript file can be JavaScript that a compiler made of it.
+    [
+      "ByPlugin",
+      (build: Bun.PluginBuilder) => {
+        build.onLoad({ filter: /types\.ts$/ }, () => ({ contents: `export const other = 1` }));
+      },
+    ],
+  ] as const) {
+    itBundled(`ts/ExportErasedFromTS${name}`, {
+      files: {
+        "/entry.ts": `${plugins ? "" : `import "./augment"; `}import { T } from "./barrel"; console.log(typeof T)`,
+        "/augment.ts": `declare module "./lib" { interface T {} } export {}`,
+        "/barrel.ts": `export { T } from ${plugins ? `"./types"` : `"./lib"`}`,
+        "/lib.ts": `export const other = 1`,
+        "/types.ts": `export interface T {}; export const other = 1`,
+      },
+      plugins,
       run: { stdout: "undefined" },
     });
   }

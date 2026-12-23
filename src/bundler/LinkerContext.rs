@@ -1362,8 +1362,13 @@ pub(crate) struct ImportMemberResolution {
     r#ref: Ref,
     re_exports: Vec<Dependency>,
 }
-/// By source index: what `ErasedNames::of` gave for each TypeScript file that step 4 asked about.
-pub(crate) type ErasedNamesOfFiles = Vec<Option<Box<ErasedNames>>>;
+/// What step 4 has asked the TypeScript files of the bundle about the names that they erase.
+#[derive(Default)]
+pub(crate) struct ErasedNamesOfFiles {
+    /// By source index.
+    of_files: Vec<Option<Box<ErasedNames>>>,
+    has_augmentation: Option<bool>,
+}
 
 pub(crate) type ImportMemberResolutions =
     bun_collections::HashMap<(crate::IndexInt, bun_ast::StoreStr), Option<ImportMemberResolution>>;
@@ -3155,7 +3160,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
     /// by `resolve_import_property_accesses`, which starts from a namespace it
     /// already resolved rather than from an import statement).
     fn advance_import_tracker(
-        &mut self,
+        &self,
         tracker: &ImportTracker,
         first_hop: Option<(crate::IndexInt, bun_ast::StoreStr)>,
     ) -> ImportTrackerIterator<'m> {
@@ -3340,28 +3345,28 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
             };
         }
 
-        // A missing re-export in TypeScript may be a type. If code reads it, a TypeScript file says whether it is one.
+        // A missing re-export in TypeScript may be a type. `missing_re_export` decides.
         let loaders = self.bundle.graph.input_files.items_loader();
-        let other_is_typescript = loaders[other_id as usize].is_typescript();
         if is_exported
-            && (((other_is_typescript || loaders[id as usize].is_typescript())
-                && self.is_matching_unread_import())
-                || (other_is_typescript
-                    && self.may_have_erased_name(
-                        other_id,
-                        alias.expect("infallible: alias present").slice(),
-                    )))
+            && (loaders[other_id as usize].is_typescript() || loaders[id as usize].is_typescript())
         {
             return ImportTrackerIterator {
-                value: Default::default(),
+                value: ImportTracker {
+                    source_index: crate::Index::init(other_id),
+                    ..Default::default()
+                },
                 status: ImportTrackerStatus::ProbablyTypescriptType,
                 ..Default::default()
             };
         }
 
-        let (source_index, status) = match self.disabled_file_behind_export_star(other_id) {
+        self.missing_export(other_id)
+    }
+
+    fn missing_export(&self, file: crate::IndexInt) -> ImportTrackerIterator<'m> {
+        let (source_index, status) = match self.disabled_file_behind_export_star(file) {
             Some(disabled) => (disabled, ImportTrackerStatus::CjsWithoutExports),
-            None => (other_id, ImportTrackerStatus::NoMatch),
+            None => (file, ImportTrackerStatus::NoMatch),
         };
         ImportTrackerIterator {
             value: ImportTracker {
@@ -3371,6 +3376,27 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
             status,
             ..Default::default()
         }
+    }
+
+    /// `advance_import_tracker` found no export `alias` in `file` for a re-export, and TypeScript is on one side.
+    /// It is a type if no code reads the import, or if `file` is TypeScript and says that it may have such a type.
+    #[cold]
+    fn missing_re_export(
+        &mut self,
+        file: crate::IndexInt,
+        alias: &[u8],
+    ) -> ImportTrackerIterator<'m> {
+        let is_typescript =
+            self.bundle.graph.input_files.items_loader()[file as usize].is_typescript();
+        if self.is_matching_unread_import()
+            || (is_typescript && self.may_have_erased_name(file, alias))
+        {
+            return ImportTrackerIterator {
+                status: ImportTrackerStatus::ProbablyTypescriptType,
+                ..Default::default()
+            };
+        }
+        self.missing_export(file)
     }
 
     /// The record of each `export *` of `start` and of the files that those reach.
@@ -3405,28 +3431,39 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
     }
 
     /// Whether `start`, or a file behind an `export *` of it, may have `name` as a type or behind `declare`.
-    #[cold]
     fn may_have_erased_name(&mut self, start: crate::IndexInt, name: &[u8]) -> bool {
-        self.file_may_have_erased_name(start, name)
+        // `declare module "./start" { .. }` in any file can add a type to `start`.
+        let has_augmentation = *self.erased_names.has_augmentation.get_or_insert_with(|| {
+            let flags = self.ast.items_flags().iter();
+            flags
+                .into_iter()
+                .any(|it| it.contains(AstFlags::DECLARES_MODULE_BY_PATH))
+        });
+        has_augmentation
+            || self.file_may_have_erased_name(start, name)
             || Self::export_star_records(self.ast, start).any(|record| {
-                // Its names are not known: it is outside the bundle, or the bundle did not load it.
                 !record.source_index.is_valid()
-                    || record.flags.contains(bun_ast::ImportRecordFlags::IS_UNUSED)
                     || self.file_may_have_erased_name(record.source_index.get(), name)
             })
     }
 
     fn file_may_have_erased_name(&mut self, file: crate::IndexInt, name: &[u8]) -> bool {
-        let loader = self.bundle.graph.input_files.items_loader()[file as usize];
+        let input_files = &self.bundle.graph.input_files;
+        let loader = input_files.items_loader()[file as usize];
         // The types of a JavaScript file are in a declaration file, which the bundle does not load.
-        if !loader.is_typescript() {
+        // What a plugin gave for a TypeScript file can be its JavaScript.
+        if !loader.is_typescript()
+            || input_files.items_flags()[file as usize]
+                .contains(crate::Graph::InputFileFlags::IS_LOADED_BY_PLUGIN)
+        {
             return true;
         }
         let (source, file) = (self.get_source(file), file as usize);
-        if self.erased_names.len() <= file {
-            self.erased_names.resize_with(file + 1, || None);
+        let of_files = &mut self.erased_names.of_files;
+        if of_files.len() <= file {
+            of_files.resize_with(file + 1, || None);
         }
-        self.erased_names[file]
+        of_files[file]
             .get_or_insert_with(|| Box::new(ErasedNames::of(source, loader)))
             .may_have(name)
     }
@@ -3512,22 +3549,29 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
 
             // Resolve the import by one step
             let is_first_hop_override = first_hop.is_some();
-            let advanced = self.advance_import_tracker(&tracker, first_hop.take());
-            let next_tracker = advanced.value;
-            let status = advanced.status;
+            let mut advanced = self.advance_import_tracker(&tracker, first_hop.take());
             let default_alias_of = advanced.default_alias_of;
-            re_exports.extend(advanced.initialized_by);
+            re_exports.extend(advanced.initialized_by.take());
             // The override hop has no `NamedImport` for the branches below to
             // report against; the caller pre-checked that the export exists.
-            if is_first_hop_override && status != ImportTrackerStatus::Found {
+            if is_first_hop_override && advanced.status != ImportTrackerStatus::Found {
                 break 'loop_;
             }
             // While speculatively following `export default X`, anything but a
             // clean hop means the default keeps its own binding; bail before the
             // branches below log or mutate anything (the checkpoint restores).
-            if default_alias_checkpoint.is_some() && status != ImportTrackerStatus::Found {
+            if default_alias_checkpoint.is_some() && advanced.status != ImportTrackerStatus::Found {
                 break 'loop_;
             }
+            if advanced.status == ImportTrackerStatus::ProbablyTypescriptType
+                && let Some(alias) = self.ast.items_named_imports()[prev_source_index as usize]
+                    .get(&tracker.import_ref)
+                    .and_then(|import| import.alias)
+            {
+                advanced = self.missing_re_export(advanced.value.source_index.get(), alias.slice());
+            }
+            let next_tracker = advanced.value;
+            let status = advanced.status;
             let potentially_ambiguous_export_star_refs = advanced.import_data;
 
             match status {

@@ -404,6 +404,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.pop_and_discard_scope();
             if opts.scope.is_module() {
                 p.local_type_names.put(name_text, true);
+                p.note_erased_name(name_text);
             }
             return Ok(p.s(S::TypeScript {}, loc));
         }

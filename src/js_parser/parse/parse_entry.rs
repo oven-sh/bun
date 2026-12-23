@@ -132,8 +132,11 @@ fn parse_apart(
 #[derive(Default)]
 pub struct ErasedNames {
     names: bun_collections::StringSet,
-    /// The file may have names that are not in `names`: it does not parse, or it has `export type * from`.
+    /// The file may have names that are not in `names`: it does not parse, it has `export type * from`
+    /// or `export =`, or some statement that it erases did not say which names it has.
     is_open: bool,
+    /// The statement that is being parsed has said which names it erases.
+    stmt_has_names: bool,
 }
 
 impl ErasedNames {
@@ -143,10 +146,8 @@ impl ErasedNames {
         debug_assert!(loader.is_typescript());
         let mut options = Options::init(Default::default(), loader);
         options.features.top_level_await = true;
-        let mut erased = ErasedNames {
-            is_open: true,
-            ..Default::default()
-        };
+        let mut erased = ErasedNames::default();
+        erased.open();
         parse_apart(source, options, &mut |parser| {
             if let Ok(parsed) = parser.erased_names() {
                 erased = parsed;
@@ -160,9 +161,29 @@ impl ErasedNames {
         self.is_open || self.names.contains(name)
     }
 
+    /// A name that an import or export clause erases. The statement of the clause can stay.
     #[cold]
     pub(crate) fn insert(&mut self, name: &[u8]) {
         self.names.insert(name);
+    }
+
+    /// `insert` for a statement that is erased, with all that it names.
+    #[cold]
+    pub(crate) fn insert_of_stmt(&mut self, name: &[u8]) {
+        self.names.insert(name);
+        self.stmt_has_names = true;
+    }
+
+    /// The statement that is being parsed is erased, and adds no name to the module or has given each.
+    #[cold]
+    pub(crate) fn stmt_is_known(&mut self) {
+        self.stmt_has_names = true;
+    }
+
+    /// A statement at module scope was erased.
+    #[cold]
+    pub(crate) fn end_erased_stmt(&mut self) {
+        self.is_open |= !core::mem::take(&mut self.stmt_has_names);
     }
 
     #[cold]
@@ -602,15 +623,14 @@ impl<'a, 'log> Parser<'a, 'log> {
         }
 
         let mut erased = p.erased_names.take().unwrap_or_default();
-        for name in p.local_type_names.keys() {
-            erased.insert(name);
-        }
-        // "export { T as U }" and "export default T" can come before the declaration of T.
+        // The visit pass strips the export of a name that the module scope does not have: a type of
+        // this file or a global one. The declaration can come after the export.
+        let is_stripped = |name: &[u8]| !p.current_scope.members.contains_key(name);
         for stmt in stmts.iter() {
             match stmt.data {
                 js_ast::StmtData::SExportClause(clause) => {
                     for item in clause.items.iter() {
-                        if erased.may_have(item.original_name.slice()) {
+                        if is_stripped(item.original_name.slice()) {
                             erased.insert(item.alias.slice());
                         }
                     }
@@ -618,7 +638,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                 js_ast::StmtData::SExportDefault(default) => {
                     if let js_ast::StmtOrExpr::Expr(value) = default.value
                         && let js_ast::ExprData::EIdentifier(name) = value.data
-                        && erased.may_have(p.load_name_from_ref(name.ref_))
+                        && is_stripped(p.load_name_from_ref(name.ref_))
                     {
                         erased.insert(b"default");
                     }

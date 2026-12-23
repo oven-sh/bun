@@ -163,7 +163,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // "import { type as as as } from 'mod'"
                             // "import { type as as foo } from 'mod'"
                             had_type_only_imports = true;
-                            p.note_erased_name(p.lexer.identifier);
+                            p.note_erased_clause_item(p.lexer.identifier);
                             p.lexer.next()?;
                         } else {
                             // "import { type as as } from 'mod'"
@@ -205,7 +205,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     } else {
                         // "import { type as } from 'mod'"
                         had_type_only_imports = true;
-                        p.note_erased_name(b"as");
+                        p.note_erased_clause_item(b"as");
                     }
                 } else {
                     let is_identifier_inner = p.lexer.token == T::TIdentifier;
@@ -227,7 +227,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         p.lexer.expected_string(b"\"as\"")?;
                     }
                     had_type_only_imports = true;
-                    p.note_erased_name(local_name);
+                    p.note_erased_clause_item(local_name);
                 }
             } else {
                 if p.lexer.is_contextual_keyword(b"as") {
@@ -344,7 +344,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 // "export { type as as foo }"
                                 // "export { type as as 'foo' }"
                                 let type_alias = p.parse_clause_alias(b"export").unwrap_or(b"");
-                                p.note_erased_name(type_alias);
+                                p.note_erased_clause_item(type_alias);
                                 had_type_only_exports = true;
                                 p.lexer.next()?;
                             } else {
@@ -372,7 +372,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         } else {
                             // "export { type as }"
                             had_type_only_exports = true;
-                            p.note_erased_name(b"as");
+                            p.note_erased_clause_item(b"as");
                         }
                     } else {
                         // The name can actually be a keyword if we're really an "export from"
@@ -406,7 +406,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
 
                         had_type_only_exports = true;
-                        p.note_erased_name(type_alias);
+                        p.note_erased_clause_item(type_alias);
                     }
                 } else {
                     if p.lexer.is_contextual_keyword(b"as") {

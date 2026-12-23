@@ -892,6 +892,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if !opts.is_typescript_declare {
                 name.as_mut().unwrap().ref_ =
                     p.declare_symbol(js_ast::symbol::Kind::Class, name_loc, name_text);
+            } else {
+                p.note_erased_name_in(opts.scope, name_text);
             }
         }
 
@@ -1669,6 +1671,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // Skip TypeScript types entirely
             if Self::IS_TYPESCRIPT_ENABLED {
                 if let js_ast::stmt::Data::STypeScript(_) = stmt.data {
+                    if let Some(erased) = &mut p.erased_names {
+                        erased.end_erased_stmt(opts.scope.is_module());
+                    }
                     continue;
                 }
             }

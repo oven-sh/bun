@@ -96,19 +96,226 @@ pub fn parse_only_text<R>(
     jsc_builtin_syntax: bool,
     f: impl FnOnce(&ParsedOnly<'_, '_, '_>) -> R,
 ) -> Option<R> {
+    let source = bun_ast::Source::init_path_string(&b"chunk.js"[..], text);
+    let (mut f, mut result) = (Some(f), None);
+    let mut parse = |parser: Parser<'_, '_>| {
+        result = f.take().and_then(|f| parser.parse_only(f).ok());
+    };
+    let (loader, top_level_await) = (bun_ast::Loader::Js, top_level_await);
+    parse_apart(
+        &source,
+        loader,
+        top_level_await,
+        jsc_builtin_syntax,
+        &mut parse,
+    );
+    result
+}
+
+/// Calls `parse` with a parser of `source` that reports nothing, unless the first token is an error.
+/// What it parses is in memory of its own, which is freed when `parse` returns.
+#[inline(never)]
+fn parse_apart(
+    source: &bun_ast::Source<'_>,
+    loader: bun_ast::Loader,
+    top_level_await: bool,
+    jsc_builtin_syntax: bool,
+    parse: &mut dyn FnMut(Parser<'_, '_>),
+) {
     let arena = bun_alloc::Arena::new();
     let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
     let _ast_scope = ast_memory_allocator.enter();
-    let source = bun_ast::Source::init_path_string(&b"chunk.js"[..], text);
-    let mut options = Options::init(Default::default(), bun_ast::Loader::Js);
+    let mut options = Options::init(Default::default(), loader);
     options.features.no_macros = true;
     options.features.top_level_await = top_level_await;
     options.jsc_builtin_syntax = jsc_builtin_syntax;
-    options.suppress_warnings_about_weird_code = true;
     let define = Define::default();
     let log = bun_ast::Log::init();
-    let parser = Parser::init(options, &log, &source, &define, &arena).ok()?;
-    parser.parse_only(f).ok()
+    if let Ok(parser) = Parser::init(options, &log, source, &define, &arena) {
+        parse(parser);
+    }
+}
+
+/// The names that a TypeScript file declares, imports or exports at module scope and that leave no
+/// value in its output: types, `declare`d values, and the exports of either.
+#[derive(Default)]
+pub struct ErasedNames {
+    names: bun_collections::StringSet,
+    /// The file may have names that are not in `names`: it does not parse, it has `export type * from`
+    /// or `export =`, or some statement that it erases did not say which names it has.
+    is_open: bool,
+    /// `names` and `is_open` for what the file's `declare module "path" { .. }` blocks hold. A file
+    /// at such a path gets these names.
+    names_for_others: bun_collections::StringSet,
+    is_open_for_others: bool,
+    /// The statement that is being parsed has said which names it erases.
+    stmt_has_names: bool,
+    block: ErasedBlock,
+}
+
+/// The block of declarations that `Parser::erased_names` is in.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ErasedBlock {
+    #[default]
+    None,
+    /// `declare global { .. }`: the names are no exports of any file.
+    Global,
+    /// `declare module "path" { .. }`
+    OtherModule,
+}
+
+impl ErasedNames {
+    /// Parses `source` again, and visits nothing.
+    #[cold]
+    pub fn of(source: &bun_ast::Source, loader: bun_ast::Loader) -> ErasedNames {
+        debug_assert!(loader.is_typescript());
+        let mut erased = ErasedNames {
+            is_open: true,
+            is_open_for_others: true,
+            ..Default::default()
+        };
+        parse_apart(source, loader, true, false, &mut |parser| {
+            if let Ok(parsed) = parser.erased_names() {
+                erased = parsed;
+            }
+        });
+        erased
+    }
+
+    pub fn may_have(&self, name: &[u8]) -> bool {
+        self.is_open || Self::has(&self.names, name)
+    }
+
+    /// Whether a `declare module "path" { .. }` block of the file may give `name` to the file at that path.
+    pub fn may_add_to_others(&self, name: &[u8]) -> bool {
+        self.is_open_for_others || Self::has(&self.names_for_others, name)
+    }
+
+    #[inline(never)]
+    fn has(names: &bun_collections::StringSet, name: &[u8]) -> bool {
+        names.contains(name)
+    }
+
+    /// A name that an import or export clause erases. The statement of the clause can stay.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn insert(&mut self, name: &[u8]) {
+        match self.block {
+            ErasedBlock::None => self.names.insert(name),
+            ErasedBlock::OtherModule => self.names_for_others.insert(name),
+            ErasedBlock::Global => {}
+        }
+    }
+
+    /// `import type { .. }` or `export type { .. }`, with the names that the file gets from it.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn insert_clause(&mut self, items: &[js_ast::ClauseItem], is_export: bool) {
+        self.stmt_has_names = true;
+        for item in items {
+            self.insert(match is_export {
+                true => item.alias.slice(),
+                false => item.original_name.slice(),
+            });
+        }
+    }
+
+    /// `insert` for a statement that is erased, with all that it names.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn insert_of_stmt(&mut self, name: &[u8]) {
+        self.insert(name);
+        self.stmt_has_names = true;
+    }
+
+    /// `insert_of_stmt` for a declaration. The members of a namespace are no names of the file, and
+    /// those in `declare module "path" { .. }` are all taken for names of that module.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn insert_of_stmt_in(&mut self, is_at_module_scope: bool, name: &[u8]) {
+        if is_at_module_scope || self.block == ErasedBlock::OtherModule {
+            self.insert_of_stmt(name);
+        }
+    }
+
+    /// The statement that got names with `insert_of_stmt` is not erased after all, or the build may
+    /// erase it where this parse does not.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn stmt_is_kept(&mut self) {
+        self.stmt_has_names = false;
+    }
+
+    /// What the statements of a `declare module "path" { .. }` block export beside their declarations.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn insert_exports_of_block(&mut self, stmts: &[js_ast::Stmt]) {
+        if self.block != ErasedBlock::OtherModule {
+            return;
+        }
+        for stmt in stmts {
+            let items = match stmt.data {
+                js_ast::StmtData::SExportClause(clause) => clause.items,
+                js_ast::StmtData::SExportFrom(from) => from.items,
+                js_ast::StmtData::SExportDefault(_) => {
+                    self.insert(b"default");
+                    continue;
+                }
+                js_ast::StmtData::SExportStar(star) => {
+                    match &star.alias {
+                        Some(alias) => self.insert(alias.original_name.slice()),
+                        None => self.open(),
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            for item in items.iter() {
+                self.insert(item.alias.slice());
+            }
+        }
+    }
+
+    /// The statement that is being parsed is erased, and adds no name to the module or has given each.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn stmt_is_known(&mut self) {
+        self.stmt_has_names = true;
+    }
+
+    /// A statement was erased. See `insert_of_stmt_in`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn end_erased_stmt(&mut self, is_at_module_scope: bool) {
+        if (is_at_module_scope || self.block == ErasedBlock::OtherModule)
+            && !core::mem::take(&mut self.stmt_has_names)
+        {
+            self.open();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn open(&mut self) {
+        match self.block {
+            ErasedBlock::None => self.is_open = true,
+            ErasedBlock::OtherModule => self.is_open_for_others = true,
+            ErasedBlock::Global => {}
+        }
+    }
+
+    /// Returns the block to `leave` to.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn enter(&mut self, block: ErasedBlock) -> ErasedBlock {
+        core::mem::replace(&mut self.block, block)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn leave(&mut self, to: ErasedBlock) {
+        self.block = to;
+    }
 }
 
 pub struct Parser<'a, 'log> {
@@ -516,6 +723,56 @@ impl<'a, 'log> Parser<'a, 'log> {
             stmts: stmts.as_slice(),
             p,
         }))
+    }
+
+    #[cold]
+    fn erased_names(self) -> Result<ErasedNames, Error> {
+        let p = &mut TSXParser::init(
+            self.bump,
+            self.source,
+            self.define,
+            self.lexer,
+            self.options,
+        );
+        p.erased_names = Some(ErasedNames::default());
+        if p.lexer.token == js_lexer::T::THashbang {
+            p.lexer.next()?;
+        }
+        let mut opts = ParseStatementOptions {
+            scope: StatementScope::Module,
+            allow_directive_prologue: true,
+            ..Default::default()
+        };
+        let stmts = p.parse_stmts_up_to(js_lexer::T::TEndOfFile, &mut opts)?;
+        if p.log().errors.get() > self.orig_error_count {
+            return Err(crate::Error::SyntaxError);
+        }
+
+        let mut erased = p.erased_names.take().unwrap_or_default();
+        // The visit pass strips the export of a name that the module scope does not have: a type of
+        // this file or a global one. The declaration can come after the export.
+        let is_stripped = |name: &[u8]| !p.current_scope.members.contains_key(name);
+        for stmt in stmts.iter() {
+            match stmt.data {
+                js_ast::StmtData::SExportClause(clause) => {
+                    for item in clause.items.iter() {
+                        if is_stripped(item.original_name.slice()) {
+                            erased.insert(item.alias.slice());
+                        }
+                    }
+                }
+                js_ast::StmtData::SExportDefault(default) => {
+                    if let js_ast::StmtOrExpr::Expr(value) = default.value
+                        && let js_ast::ExprData::EIdentifier(name) = value.data
+                        && is_stripped(p.load_name_from_ref(name.ref_))
+                    {
+                        erased.insert(b"default");
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(erased)
     }
 
     /// Parses, and visits nothing. Returns each string, template piece, regular expression, JSX text and comment, in order.

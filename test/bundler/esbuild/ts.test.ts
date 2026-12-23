@@ -316,28 +316,362 @@ describe("bundler", () => {
       stdout: `{}`,
     },
   });
-  for (const [name, entry, isValue] of [
-    ["Read", `import { nope } from "./foo"; console.log(nope)`, true],
-    ["Member", `import { nope } from "./foo"; export { nope }; nope.x()`, true],
-    ["Star", `import * as ns from "./foo"; console.log(ns.nope)`, true],
-    ["NamedStar", `import { ns } from "./star"; console.log(ns.nope)`, true],
-    ["Dynamic", `const { nope } = await import("./foo"); console.log(nope)`, true],
-    ["ReExport", `import { nope } from "./foo"; export { nope }; export { nope as too } from "./foo"`, false],
-    ["Metadata", `import { nope } from "./foo"; class A { @(() => {}) x: nope }`, false],
-  ] as const) {
-    itBundled(`ts/ExportMissingES6${name}`, {
-      files: {
-        "/entry.ts": entry,
-        "/star.ts": `export * as ns from "./foo"`,
-        "/foo.ts": `export { nope } from "./bar"`,
-        "/bar.js": `export const yep = 123`,
-        "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
+  for (const bar of ["js", "ts"] as const) {
+    for (const [name, entry, isValue] of [
+      ["Read", `import { nope } from "./foo"; console.log(nope)`, true],
+      ["Member", `import { nope } from "./foo"; export { nope }; nope.x()`, true],
+      ["Star", `import * as ns from "./foo"; console.log(ns.nope)`, true],
+      ["NamedStar", `import { ns } from "./star"; console.log(ns.nope)`, true],
+      ["Dynamic", `const { nope } = await import("./foo"); console.log(nope)`, true],
+      ["ReExport", `import { nope } from "./foo"; export { nope }; export { nope as too } from "./foo"`, false],
+      ["Metadata", `import { nope } from "./foo"; class A { @(() => {}) x: nope }`, false],
+    ] as const) {
+      itBundled(`ts/ExportMissingES6${name}${bar === "ts" ? "FromTS" : ""}`, {
+        files: {
+          "/entry.ts": entry,
+          "/star.ts": `export * as ns from "./foo"`,
+          "/foo.ts": `export { nope } from "./bar"`,
+          [`/bar.${bar}`]: `export const yep = 123`,
+          "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
+        },
+        ...(isValue
+          ? { bundleErrors: { "/foo.ts": [`No matching export in "bar.${bar}" for import "nope"`] } }
+          : { run: true }),
+      });
+    }
+  }
+
+  // https://github.com/oven-sh/bun/issues/51663
+  // A TypeScript file that has the name in no form: a read of the re-export is an error.
+  for (const [name, files, errorFile, lib = "lib.ts", missing = "missing"] of [
+    ["Alias", { "/barrel.ts": `export { missing as T } from "./lib"` }, "/barrel.ts"],
+    [
+      "TwoBarrels",
+      { "/barrel.ts": `export { missing as T } from "./inner"`, "/inner.ts": `export { missing } from "./lib"` },
+      "/inner.ts",
+    ],
+    [
+      "BehindStar",
+      { "/barrel.ts": `export * from "./inner"`, "/inner.ts": `export { missing as T } from "./lib"` },
+      "/inner.ts",
+    ],
+    ["ImportThenExport", { "/barrel.ts": `import { missing } from "./lib"; export { missing as T }` }, "/barrel.ts"],
+    ["JSBarrel", { "/barrel.js": `export { missing as T } from "./lib"` }, "/barrel.js"],
+    [
+      "OtherNames",
+      {
+        "/barrel.ts": `export { missing as T } from "./lib"`,
+        "/lib.ts": `
+          // missing
+          export interface Other { missing: number }
+          export namespace Inner { export interface missing {} export const one = 1 }
+          export function other(missing: number) { interface missing {} return missing }
+          export * from "./more"
+        `,
+        "/more.ts": `export declare const more: number; export const one = 1`,
       },
-      ...(isValue
-        ? { bundleErrors: { "/foo.ts": [`No matching export in "bar.js" for import "nope"`] } }
-        : { run: true }),
+      "/barrel.ts",
+    ],
+    [
+      "TSX",
+      {
+        "/barrel.ts": `export { missing as T } from "./lib.tsx"`,
+        "/lib.tsx": `export const other = <A,>(a: A) => a`,
+      },
+      "/barrel.ts",
+      "lib.tsx",
+    ],
+    [
+      "MTS",
+      { "/barrel.ts": `export { missing as T } from "./lib.mts"`, "/lib.mts": `export const other = 1` },
+      "/barrel.ts",
+      "lib.mts",
+    ],
+    [
+      "BesideGlobalOfThatName",
+      {
+        "/barrel.ts": `export { missing as T } from "./lib"`,
+        "/lib.ts": `declare global { var missing: number; interface missing {} } const missing = 1; export const other = missing`,
+      },
+      "/barrel.ts",
+    ],
+    [
+      "BesideTypesForOtherFiles",
+      {
+        "/barrel.ts": `export { missing as T } from "./lib"`,
+        "/lib.ts": `
+          declare module "*.svg" { const content: string; export default content }
+          declare module "./more" { interface Added { missing: number } }
+          export const other = 1
+        `,
+      },
+      "/barrel.ts",
+    ],
+    [
+      "BesideAsyncDefaultWithoutBody",
+      {
+        "/barrel.ts": `export { missing as T } from "./lib"`,
+        "/lib.ts": `
+          export default async function load(a: string): Promise<number>
+          export default async function load(a: unknown) { return 1 }
+        `,
+      },
+      "/barrel.ts",
+    ],
+    [
+      "BehindStarOfJSForDefault",
+      {
+        "/barrel.ts": `export { default as T } from "./lib"`,
+        "/lib.ts": `export * from "./button.jsx"`,
+        "/button.jsx": `export default function Button() {}`,
+      },
+      "/barrel.ts",
+      "lib.ts",
+      "default",
+    ],
+    [
+      "WithDotsInItsName",
+      { "/barrel.ts": `export { missing as T } from "./lib.service"`, "/lib.service.ts": `export const other = 1` },
+      "/barrel.ts",
+      "lib.service.ts",
+    ],
+    [
+      "InIndexOfDirectory",
+      { "/barrel.ts": `export { missing as T } from "./dir"`, "/dir/index.ts": `export const other = 1` },
+      "/barrel.ts",
+      "dir/index.ts",
+    ],
+    [
+      "NamedByDot",
+      { "/barrel.ts": `export { missing as T } from "."`, "/index.ts": `export const other = 1` },
+      "/barrel.ts",
+      "index.ts",
+    ],
+    ["NamedWithJSExtension", { "/barrel.ts": `export { missing as T } from "./dir/../lib.js"` }, "/barrel.ts"],
+    [
+      "Hashbang",
+      { "/barrel.ts": `export { missing as T } from "./lib"`, "/lib.ts": `#!/usr/bin/env bun\nexport const other = 1` },
+      "/barrel.ts",
+    ],
+  ] as const) {
+    for (const [reader, entry] of [
+      ["ReadInJS", `import { T } from "./barrel"; console.log(T)`],
+      ["ReadInTS", `import { T } from "./barrel"; console.log(T)`],
+      ["ReadByTypeof", `import { T } from "./barrel"; console.log(typeof T)`],
+      ["ReadInFunction", `import { T } from "./barrel"; export function f() { return T }`],
+      ["ReadOfMember", `import * as ns from "./barrel"; console.log(ns.T)`],
+    ] as const) {
+      itBundled(`ts/ExportMissingFromTS${name}${reader}`, {
+        files: {
+          [reader === "ReadInJS" ? "/entry.js" : "/entry.ts"]: entry,
+          "/lib.ts": `export const other = 1`,
+          ...files,
+        },
+        bundleErrors: { [errorFile]: [`No matching export in "${lib}" for import "${missing}"`] },
+      });
+    }
+  }
+
+  // A TypeScript file that has the name in a form that leaves no value: every use of the re-export builds.
+  const typeBehindBarrel = {
+    "/barrel.ts": `export { T, N, other } from "./lib"`,
+    "/star.ts": `export * as ns from "./barrel"`,
+    "/mid.ts": `import { T, other } from "./barrel"; export default T; export const one = other`,
+    "/lib.ts": `export interface T { a: number }; export namespace N { export interface T {} }; export const other = 1`,
+    "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
+  };
+  const dec = `const dec: PropertyDecorator = () => {};`;
+  for (const [name, entry, stdout, options] of [
+    ["Type", `import { T } from "./barrel"; const it: T = { a: 1 }; console.log(JSON.stringify(it))`, `{"a":1}`],
+    ["Namespace", `import * as ns from "./barrel"; console.log(JSON.stringify(ns))`, `{"other":1}`],
+    ["ReExport", `export { T, other } from "./barrel"; console.log("ok")`, "ok"],
+    ["ReExportTwice", `import { T, other } from "./barrel"; export { T, T as U }; console.log(other)`, "1"],
+    ["ReExportHMR", `import { T, other } from "./barrel"; export { T }; console.log(other)`, "1", "internal_bake_dev"],
+    ["Typeof", `import { T } from "./barrel"; console.log(typeof T)`, "undefined"],
+    ["InFunction", `import { T, other } from "./barrel"; export function f() { return T } console.log(other)`, "1"],
+    ["Default", `import { one } from "./mid"; console.log(one)`, "1"],
+    [
+      "In",
+      `import * as ns from "./barrel"; if ("T" in ns) (ns as any).T(); console.log(Object.keys(ns))`,
+      `[ "other" ]`,
+    ],
+    ["Dynamic", `const { T, other } = await import("./barrel"); console.log(T, other)`, "undefined 1"],
+    [
+      "MetadataReExport",
+      `import { T } from "./barrel"; export { T }; ${dec} class A { @dec x?: T }; console.log(Object.keys(new A()).length)`,
+      "0",
+    ],
+    [
+      "MetadataDropped",
+      `import { N, other } from "./barrel"; export { N }; ${dec} () => { class A { @dec x?: N.T } }; console.log(other)`,
+      "1",
+    ],
+    [
+      "MetadataAlias",
+      `import { ns } from "./star"; import A = ns.T; ${dec} class C { @dec x?: A }; console.log(Object.keys(new C()).length)`,
+      "0",
+    ],
+    [
+      "AliasInNamespace",
+      `import { ns } from "./star"; namespace M { import A = ns.T; export const f = (a: A) => ns.other + a.a }; console.log(M.f({ a: 1 }))`,
+      "2",
+    ],
+    [
+      "AliasWithoutTreeShaking",
+      `import { ns } from "./star"; import A = ns.T; const a: A = { a: 1 }; console.log(a.a, ns.other)`,
+      "1 1",
+      "no tree shaking",
+    ],
+    [
+      "ExportedAlias",
+      `import * as ns from "./barrel"; export import A = ns.T; console.log(Object.keys(ns))`,
+      `[ "other" ]`,
+    ],
+  ] as const) {
+    itBundled(`ts/ExportTypeFromTSUsedAs${name}`, {
+      files: { "/entry.ts": entry, ...typeBehindBarrel },
+      ...(options === "no tree shaking" && { treeShaking: false }),
+      // The output of this format does not run without a browser.
+      ...(options === "internal_bake_dev" ? { format: options } : { run: { stdout } }),
     });
   }
+  // Each form reads as "undefined" through `typeof`, which no name of the output has to be declared for.
+  const types = `export interface T {}; export interface U {}; export default interface D {}`;
+  for (const [name, lib, barrel = `export { T } from "./lib"`, runs = true] of [
+    ["Interface", `export interface T {}`],
+    ["TypeAlias", `export type T = number`],
+    ["TypeNamespace", `export namespace T { export type A = 1 }`],
+    ["DeclareConst", `export declare const T: number`],
+    ["DeclareVar", `declare var T: number; export { T }`],
+    ["DeclareFunction", `export declare function T(): void`],
+    ["DeclareClass", `export declare class T {}`],
+    ["DeclareAbstractClass", `export declare abstract class T {}`],
+    ["DeclareEnum", `export declare enum T { A }`],
+    ["DeclareConstEnum", `export declare const enum T { A }`],
+    ["DeclareNamespace", `export declare namespace T { const a: number }`],
+    ["ExportType", `type V = number; export type { V as T }`],
+    ["ExportTypeFrom", `export type { T } from "./types"`],
+    ["ExportTypeStarAs", `export type * as T from "./types"`],
+    ["ExportTypeStar", `export type * from "./types"`],
+    ["ExportInlineType", `interface V {}; export { type V as T }`],
+    ["ExportInlineTypeFrom", `export { type U as T } from "./types"`],
+    ["ExportRenamed", `interface V {}; export { V as T }`],
+    ["ExportBeforeDeclaration", `export { T }; interface T {}`],
+    ["ExportStar", `export * from "./types"`],
+    ["ExportStarOfJS", `export * from "./types.js"`],
+    ["ImportType", `import type { T } from "./types"; export { T }`],
+    ["ImportTypeDefault", `import type T from "./types"; export { T }`],
+    ["ImportTypeStar", `import type * as T from "./types"; export { T }`],
+    ["ImportTypeEquals", `import * as ns from "./types"; import type V = ns.T; export { V as T }`],
+    ["ImportInlineType", `import { type T } from "./types"; export { T }`],
+    ["ImportInlineTypeRenamed", `import { type U as T } from "./types"; export { T }`],
+    ["DefaultInterface", `export default interface V {}`, `export { default as T } from "./lib"`],
+    ["DefaultOfType", `interface V {}; export default V`, `export { default as T } from "./lib"`],
+    ["DefaultInClause", `interface V {}; export { V as default }`, `export { default as T } from "./lib"`],
+    // `--legal-comments` says whether the comment is a statement, and the namespace a value.
+    [
+      "TypeNamespaceWithComment",
+      `export namespace T { /*! legal */ export type A = 1 }`,
+      undefined,
+      "no legal comments",
+    ],
+    [
+      "TypeNamespaceWithCommentInNamespace",
+      `export namespace T { export namespace U { /*! legal */ export type A = 1 } }`,
+      undefined,
+      "no legal comments",
+    ],
+    ["FunctionWithoutBody", `export function T(a: string): void; export function T(a: number): void`],
+    ["DefaultFunctionWithoutBody", `export default function V(): void`, `export { default as T } from "./lib"`],
+    // A type that `declare global` of some file adds, in a bundled file or not.
+    ["NameOfNoDeclaration", `export { T }`],
+    ["ExportEquals", `export = N; export as namespace N; declare namespace N { interface T {} }`, undefined, false],
+    [
+      "ExportEqualsBesideExport",
+      `export type U = 1; declare namespace N { interface T {} } export = N`,
+      undefined,
+      false,
+    ],
+    // The linker parses with the decorators of TypeScript, and this file needs those of JavaScript.
+    ["WhereTheLinkerCannotParse", `const dec: any = () => {}; export class A { @dec #a = 1 }`, undefined, false],
+  ] as const) {
+    itBundled(`ts/ExportErasedFromTS${name}`, {
+      files: {
+        "/entry.ts": `import { T } from "./barrel"; console.log(typeof T)`,
+        "/barrel.ts": barrel,
+        "/lib.ts": lib,
+        [name === "ExportStarOfJS" ? "/types.js" : "/types.ts"]:
+          name === "ExportStarOfJS" ? `export const one = 1` : types,
+      },
+      ...(runs === "no legal comments" && { legalComments: "none" }),
+      ...(runs && { run: { stdout: "undefined" } }),
+    });
+  }
+  for (const [name, block] of [
+    ["Clause", `interface V {} export { V as T }`],
+    ["ClauseFrom", `export { V as T } from "./elsewhere"`],
+    ["Star", `export * from "./elsewhere"`],
+    ["StarAs", `export * as T from "./elsewhere"`],
+  ] as const) {
+    itBundled(`ts/ExportErasedFromTSInAnotherFileBy${name}`, {
+      files: {
+        "/entry.ts": `import "./augment"; import { T } from "./barrel"; console.log(typeof T)`,
+        "/augment.ts": `declare module "./lib" { ${block} }`,
+        "/barrel.ts": `export { T } from "./lib"`,
+        "/lib.ts": `export const other = 1`,
+        "/elsewhere.ts": `export interface V {}`,
+      },
+      run: { stdout: "undefined" },
+    });
+  }
+  // TypeScript reads the types of impl.ts, and the bundle has another file in its place.
+  for (const [name, original, replacement] of [
+    ["WithAnotherName", "impl", "impl.browser.ts"],
+    ["InAnotherDirectory", "impl", "browser/impl.ts"],
+    ["WithAShorterName", "impl.node", "impl.ts"],
+  ] as const) {
+    itBundled(`ts/ExportErasedFromTSFileThatBrowserMapReplaces${name}`, {
+      files: {
+        "/entry.ts": `import { T, run } from "./barrel"; console.log(typeof T, run)`,
+        "/barrel.ts": `export { T, run } from "./${original}"`,
+        [`/${original}.ts`]: `export interface T {}; export const run = 1`,
+        [`/${replacement}`]: `export const run = 2`,
+        "/package.json": `{ "browser": { "./${original}.ts": "./${replacement}" } }`,
+      },
+      target: "browser",
+      run: { stdout: "undefined 2" },
+    });
+  }
+  for (const [name, plugins] of [
+    ["InAnotherFile", undefined],
+    // What a plugin gives for a TypeScript file can be JavaScript that a compiler made of it.
+    [
+      "ByPlugin",
+      (build: Bun.PluginBuilder) => {
+        build.onLoad({ filter: /types\.ts$/ }, () => ({ contents: `export const other = 1` }));
+      },
+    ],
+  ] as const) {
+    itBundled(`ts/ExportErasedFromTS${name}`, {
+      files: {
+        "/entry.ts": `${plugins ? "" : `import "./augment"; `}import { T } from "./barrel"; console.log(typeof T)`,
+        "/augment.ts": `declare module "./lib" { interface T {} export const U: number } export {}`,
+        "/barrel.ts": `export { T } from ${plugins ? `"./types"` : `"./lib"`}`,
+        "/lib.ts": `export const other = 1`,
+        "/types.ts": `export interface T {}; export const other = 1`,
+      },
+      plugins,
+      run: { stdout: "undefined" },
+    });
+  }
+  itBundled("ts/ExportTypeFromTSInJSBarrel", {
+    files: {
+      "/entry.js": `import { other } from "./barrel"; console.log(other)`,
+      "/barrel.js": `export { Missing, other } from "./lib"`,
+      "/lib.ts": `export interface Missing { a: number }; export const other = 1`,
+    },
+    run: { stdout: "1" },
+  });
   itBundled("ts/ImportMissingFile", {
     files: {
       "/entry.ts": /* ts */ `

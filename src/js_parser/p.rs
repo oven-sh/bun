@@ -350,6 +350,10 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) stack_check: bun_core::StackCheck,
     /// `Parser::parse_only`: where what does not say so itself starts.
     pub(crate) starts_for_parse_only: Option<StartsForParseOnly>,
+    /// `Parser::erased_names`: what it has found.
+    pub(crate) erased_names: Option<crate::parse::parse_entry::ErasedNames>,
+    /// The file has `declare module "path" { .. }`, which can add types to another file.
+    pub(crate) declares_module_by_path: bool,
 
     pub(crate) reported_stack_overflow: core::cell::Cell<bool>,
 
@@ -4651,9 +4655,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         match &mut binding.data {
             js_ast::b::B::BMissing(_) => {}
             js_ast::b::B::BIdentifier(bind) => {
+                let name = self.load_name_from_ref(bind.r#ref);
+                if opts.is_typescript_declare {
+                    self.note_erased_name_in(opts.scope, name);
+                }
                 if !opts.is_typescript_declare || (opts.scope.is_namespace() && opts.is_export()) {
-                    bind.r#ref =
-                        self.declare_symbol(kind, binding.loc, self.load_name_from_ref(bind.r#ref));
+                    bind.r#ref = self.declare_symbol(kind, binding.loc, name);
                 }
             }
             js_ast::b::B::BArray(bind) => {
@@ -4666,6 +4673,38 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     self.declare_binding(kind, &mut prop.value, opts);
                 }
             }
+        }
+    }
+
+    /// The statement that is being parsed is erased. It imports or exports `name`.
+    #[inline]
+    pub(crate) fn note_erased_name(&mut self, name: &[u8]) {
+        if let Some(erased) = &mut self.erased_names {
+            erased.insert_of_stmt(name);
+        }
+    }
+
+    /// The statement that is being parsed is erased. It declares `name` in a module, a namespace or a function.
+    #[inline]
+    pub(crate) fn note_erased_name_in(&mut self, scope: crate::StatementScope, name: &[u8]) {
+        if let Some(erased) = &mut self.erased_names {
+            erased.insert_of_stmt_in(scope.is_module(), name);
+        }
+    }
+
+    /// The statement of an import or export clause that `note_erased_clause_item` got each item of.
+    pub(crate) fn erased_clause(&mut self, loc: bun_ast::Loc) -> Stmt {
+        if let Some(erased) = &mut self.erased_names {
+            erased.stmt_is_known();
+        }
+        self.s(S::TypeScript {}, loc)
+    }
+
+    /// `note_erased_name` for an item of a clause, whose statement can stay.
+    #[inline]
+    pub(crate) fn note_erased_clause_item(&mut self, name: &[u8]) {
+        if let Some(erased) = &mut self.erased_names {
+            erased.insert(name);
         }
     }
 
@@ -8341,6 +8380,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             force_cjs_to_esm,
             commonjs_lifted_to_esm: force_cjs_to_esm && !self.has_es_module_syntax,
+            declares_module_by_path: self.declares_module_by_path,
             uses_module_ref,
             uses_exports_ref,
             uses_require_ref,
@@ -8607,6 +8647,8 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             named_exports: Default::default(),
             stack_check: bun_core::StackCheck::init(),
             starts_for_parse_only: None,
+            erased_names: None,
+            declares_module_by_path: false,
             reported_stack_overflow: core::cell::Cell::new(false),
             ts_infer_constraint_backtracks: Vec::new(),
             ts_conditional_arrow_attempts: Vec::new(),

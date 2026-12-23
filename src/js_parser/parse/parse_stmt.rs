@@ -5,6 +5,7 @@ use bun_core;
 
 use crate::lexer as js_lexer;
 use crate::p::P;
+use crate::parse::parse_entry::ErasedBlock;
 use bun_ast as js_ast;
 
 use js_ast::op::Level;
@@ -1053,6 +1054,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                         if matches!(stmt.data, js_ast::StmtData::STypeScript(_)) {
                             // This was just a type annotation
+                            p.note_erased_name(b"default");
                             return Ok(stmt);
                         }
 
@@ -1111,6 +1113,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         match &stmt.data {
                             // This was just a type annotation
                             js_ast::StmtData::STypeScript(_) => {
+                                p.note_erased_name(b"default");
                                 return Ok(stmt);
                             }
 
@@ -1355,7 +1358,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // nothing
                         // https://www.typescriptlang.org/play?useDefineForClassFields=true&esModuleInterop=false&declaration=false&target=99&isolatedModules=false&ts=4.5.4#code/KYDwDg9gTgLgBDAnmYcDeAxCEC+cBmUEAtnAOQBGAhlGQNwBQQA
                         if export_clause.clauses.is_empty() && export_clause.had_type_only_exports {
-                            return Ok(p.s(S::TypeScript {}, loc));
+                            return Ok(p.erased_clause(loc));
                         }
                     }
 
@@ -1415,7 +1418,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // nothing
                     // https://www.typescriptlang.org/play?useDefineForClassFields=true&esModuleInterop=false&declaration=false&target=99&isolatedModules=false&ts=4.5.4#code/KYDwDg9gTgLgBDAnmYcDeAxCEC+cBmUEAtnAOQBGAhlGQNwBQQA
                     if export_clause.clauses.is_empty() && export_clause.had_type_only_exports {
-                        return Ok(p.s(S::TypeScript {}, loc));
+                        return Ok(p.erased_clause(loc));
                     }
                 }
                 p.has_es_module_syntax = true;
@@ -1438,6 +1441,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     let value = p.parse_expr(Level::Lowest)?;
                     p.lexer.expect_or_insert_semicolon()?;
                     p.has_typescript_commonjs_syntax |= !opts.is_typescript_declare;
+                    if let Some(erased) = &mut p.erased_names {
+                        // In a declaration file, the members of `value` are exports.
+                        erased.open();
+                    }
                     return Ok(p.s(S::ExportEquals { value }, loc));
                 }
                 p.lexer.unexpected()?;
@@ -1527,7 +1534,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         p.lexer.expect_contextual_keyword(b"from")?;
                         let _ = p.parse_path()?;
                         p.lexer.expect_or_insert_semicolon()?;
-                        return Ok(p.s(S::TypeScript {}, loc));
+                        return Ok(p.erased_clause(loc));
                     }
                 }
 
@@ -1685,6 +1692,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         );
                                     } else {
                                         // "import type foo from 'bar';" (foo may be "from")
+                                        p.note_erased_name(name);
                                         p.lexer.expect_contextual_keyword(b"from")?;
                                         let _ = p.parse_path()?;
                                         p.lexer.expect_or_insert_semicolon()?;
@@ -1696,6 +1704,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 // "import type * as foo from 'bar';"
                                 p.lexer.next()?;
                                 p.lexer.expect_contextual_keyword(b"as")?;
+                                p.note_erased_name(p.lexer.identifier);
                                 p.lexer.expect(T::TIdentifier)?;
                                 p.lexer.expect_contextual_keyword(b"from")?;
                                 let _ = p.parse_path()?;
@@ -1705,7 +1714,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                             T::TOpenBrace => {
                                 // "import type {foo} from 'bar';"
-                                let _ = p.parse_import_clause()?;
+                                let clause = p.parse_import_clause()?;
+                                if let Some(erased) = &mut p.erased_names {
+                                    erased.insert_clause(clause.items, false);
+                                }
                                 p.lexer.expect_contextual_keyword(b"from")?;
                                 let _ = p.parse_path()?;
                                 p.lexer.expect_or_insert_semicolon()?;
@@ -1933,6 +1945,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && (p.lexer.token == T::TIdentifier
                         || (p.lexer.token == T::TStringLiteral && opts.is_typescript_declare))
                 {
+                    if p.lexer.token == T::TStringLiteral {
+                        p.declares_module_by_path = true;
+                        if let Some(erased) = &mut p.erased_names {
+                            let outer = erased.enter(ErasedBlock::OtherModule);
+                            let stmt = p.parse_type_script_namespace_stmt(loc, opts)?;
+                            if let Some(erased) = &mut p.erased_names {
+                                erased.leave(outer);
+                            }
+                            return Ok(Some(stmt));
+                        }
+                    }
                     return Ok(Some(p.parse_type_script_namespace_stmt(loc, opts)?));
                 }
             }
@@ -2014,11 +2037,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     let scope_index = p.current_scope.children.len();
                     // The decorators belong to this statement, not to the statements in its body.
                     opts.ts_decorators = None;
+                    let outer_block = p
+                        .erased_names
+                        .as_mut()
+                        .map(|it| it.enter(ErasedBlock::Global));
                     let _ = p.parse_stmts_up_to(T::TCloseBrace, opts)?;
                     p.has_await_binding = had_await_binding;
                     p.lexer.next()?;
                     // The statements inside are dropped, so discard any scopes they recorded.
                     p.discard_scopes_up_to(scope_index);
+                    if let (Some(erased), Some(outer_block)) = (&mut p.erased_names, outer_block) {
+                        erased.leave(outer_block);
+                        erased.stmt_is_known();
+                    }
                     return Ok(Some(p.s(S::TypeScript {}, loc)));
                 }
 
@@ -2092,6 +2123,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
 
                     if decls.len_u32() > 0 {
+                        if let Some(erased) = &mut p.erased_names {
+                            erased.stmt_is_kept();
+                        }
                         return Ok(Some(p.s(
                             S::Local {
                                 kind: js_ast::LocalKind::KVar,

@@ -28,7 +28,7 @@ use bun_ast::{
 use crate::Index;
 use bun_ast::{E, G, S};
 use bun_js_parser::lexer as lex;
-use bun_js_parser::parse::parse_entry::{ModuleSyntax, parse_only_text};
+use bun_js_parser::parse::parse_entry::{ErasedNames, ModuleSyntax, parse_only_text};
 use bun_js_printer::{self as js_printer, keep_names, renamer};
 
 use crate::bun_node_fallbacks as NodeFallbackModules;
@@ -1362,6 +1362,9 @@ pub(crate) struct ImportMemberResolution {
     r#ref: Ref,
     re_exports: Vec<Dependency>,
 }
+/// By source index: what `ErasedNames::of` gave for each TypeScript file that step 4 asked about.
+pub(crate) type ErasedNamesOfFiles = Vec<Option<Box<ErasedNames>>>;
+
 pub(crate) type ImportMemberResolutions =
     bun_collections::HashMap<(crate::IndexInt, bun_ast::StoreStr), Option<ImportMemberResolution>>;
 
@@ -3127,6 +3130,7 @@ struct ImportMatcher<'m, 'a> {
     output_format: Format,
     symbols: &'m mut bun_ast::symbol::Map<'a>,
     cycle_detector: &'m mut Vec<ImportTracker>,
+    erased_names: &'m mut ErasedNamesOfFiles,
     log: &'m Log,
 }
 
@@ -3336,22 +3340,28 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
             };
         }
 
-        // Missing re-exports in TypeScript files are indistinguishable from types
+        // A missing re-export in TypeScript may be a type. `missing_re_export` decides.
         let loaders = self.bundle.graph.input_files.items_loader();
         if is_exported
-            && (loaders[other_id as usize].is_typescript()
-                || (loaders[id as usize].is_typescript() && self.is_matching_unread_import()))
+            && (loaders[other_id as usize].is_typescript() || loaders[id as usize].is_typescript())
         {
             return ImportTrackerIterator {
-                value: Default::default(),
+                value: ImportTracker {
+                    source_index: crate::Index::init(other_id),
+                    ..Default::default()
+                },
                 status: ImportTrackerStatus::ProbablyTypescriptType,
                 ..Default::default()
             };
         }
 
-        let (source_index, status) = match self.disabled_file_behind_export_star(other_id) {
+        self.missing_export(other_id)
+    }
+
+    fn missing_export(&self, file: crate::IndexInt) -> ImportTrackerIterator<'m> {
+        let (source_index, status) = match self.disabled_file_behind_export_star(file) {
             Some(disabled) => (disabled, ImportTrackerStatus::CjsWithoutExports),
-            None => (other_id, ImportTrackerStatus::NoMatch),
+            None => (file, ImportTrackerStatus::NoMatch),
         };
         ImportTrackerIterator {
             value: ImportTracker {
@@ -3363,23 +3373,114 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         }
     }
 
-    /// Any name could be an export of a file that a "browser" map disables.
-    fn disabled_file_behind_export_star(&self, start: crate::IndexInt) -> Option<crate::IndexInt> {
-        let mut visited = bun_hash::FxHashSet::default();
-        let mut pending = vec![start];
-        while let Some(file) = pending.pop() {
-            if crate::resolve_import::stands_for_disabled_file(&self.get_source(file).path) {
-                return Some(file);
-            }
+    /// `advance_import_tracker` found no export `alias` in `file` for a re-export, and TypeScript is on one side.
+    /// It is a type if no code reads the import, or if `file` is TypeScript and says that it may have such a type.
+    #[cold]
+    fn missing_re_export(
+        &mut self,
+        importer: crate::IndexInt,
+        import_ref: Ref,
+        file: crate::IndexInt,
+    ) -> ImportTrackerIterator<'m> {
+        let ast = self.ast;
+        let is_type = ImportTrackerIterator {
+            status: ImportTrackerStatus::ProbablyTypescriptType,
+            ..Default::default()
+        };
+        if self.is_matching_unread_import() {
+            return is_type;
+        }
+        let missing = self.missing_export(file);
+        if missing.status != ImportTrackerStatus::NoMatch
+            || !self.bundle.graph.input_files.items_loader()[file as usize].is_typescript()
+        {
+            return missing;
+        }
+        let Some(import) = ast.items_named_imports()[importer as usize].get(&import_ref) else {
+            return is_type;
+        };
+        let Some(alias) = import.alias else {
+            return is_type;
+        };
+        // TypeScript reads the types of the file that the path names. A "browser" map, the "paths"
+        // of tsconfig.json, a package.json or a plugin can give the bundle another one.
+        let record =
+            &ast.items_import_records()[importer as usize][import.import_record_index as usize];
+        let (importer, target) = (self.get_source(importer), self.get_source(file));
+        if !path_leads_to_file(importer.path.text, record.original_path, target.path.text)
+            || self.may_have_erased_name(file, alias.slice())
+        {
+            return is_type;
+        }
+        missing
+    }
+
+    /// `start`, then each file that an `export *` of it reaches. `None`: an `export *` of a file outside the bundle.
+    #[inline(never)]
+    fn files_behind_export_star(&self, start: crate::IndexInt) -> Vec<Option<crate::IndexInt>> {
+        let mut files = vec![Some(start)];
+        let mut at = 0;
+        while let Some(&file) = files.get(at) {
+            at += 1;
+            let Some(file) = file else { continue };
             let records = &self.ast.items_import_records()[file as usize];
             for &star in self.ast.items_export_star_import_records()[file as usize].iter() {
                 let other = records[star as usize].source_index;
-                if other.is_valid() && visited.insert(other.get()) {
-                    pending.push(other.get());
+                let other = other.is_valid().then(|| other.get());
+                if !files.contains(&other) {
+                    files.push(other);
                 }
             }
         }
-        None
+        files
+    }
+
+    /// Any name could be an export of a file that a "browser" map disables.
+    fn disabled_file_behind_export_star(&self, start: crate::IndexInt) -> Option<crate::IndexInt> {
+        let files = self.files_behind_export_star(start).into_iter().flatten();
+        { files }.find(|&file| {
+            crate::resolve_import::stands_for_disabled_file(&self.get_source(file).path)
+        })
+    }
+
+    /// Whether `start`, or a file behind an `export *` of it, may have `name` as a type or behind `declare`.
+    fn may_have_erased_name(&mut self, start: crate::IndexInt, name: &[u8]) -> bool {
+        let mut files = self.files_behind_export_star(start);
+        // `export *` does not pass `default` on.
+        files.truncate(if name == b"default" { 1 } else { files.len() });
+        // `declare module "./start" { .. }` in any file can add a type to `start`.
+        let flags = self.ast.items_flags().iter();
+        let mut adding = { flags }.enumerate().filter_map(|(file, flags)| {
+            (flags.contains(AstFlags::DECLARES_MODULE_BY_PATH)).then_some(file as crate::IndexInt)
+        });
+        files.into_iter().any(|file| {
+            file.is_none_or(|file| {
+                (self.erased_names_of(file)).is_none_or(|erased| erased.may_have(name))
+            })
+        }) || adding.any(|file| {
+            (self.erased_names_of(file)).is_none_or(|erased| erased.may_add_to_others(name))
+        })
+    }
+
+    /// `None`: the text of `file` does not tell what TypeScript erases from it.
+    fn erased_names_of(&mut self, file: crate::IndexInt) -> Option<&ErasedNames> {
+        let input_files = &self.bundle.graph.input_files;
+        let loader = input_files.items_loader()[file as usize];
+        // The types of a JavaScript file are in a declaration file, which the bundle does not load.
+        // What a plugin gave for a TypeScript file can be its JavaScript.
+        if !loader.is_typescript()
+            || input_files.items_flags()[file as usize]
+                .contains(crate::Graph::InputFileFlags::IS_LOADED_BY_PLUGIN)
+            || (self.bundle.plugins()).is_some_and(|it| it.has_on_before_parse_plugins())
+        {
+            return None;
+        }
+        let (source, file) = (self.get_source(file), file as usize);
+        let of_files = &mut *self.erased_names;
+        if of_files.len() <= file {
+            of_files.resize_with(file + 1, || None);
+        }
+        Some(of_files[file].get_or_insert_with(|| Box::new(ErasedNames::of(source, loader))))
     }
 
     /// Whether the chain that is being matched starts at an import that no code reads as a value.
@@ -3463,22 +3564,26 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
 
             // Resolve the import by one step
             let is_first_hop_override = first_hop.is_some();
-            let advanced = self.advance_import_tracker(&tracker, first_hop.take());
-            let next_tracker = advanced.value;
-            let status = advanced.status;
+            let mut advanced = self.advance_import_tracker(&tracker, first_hop.take());
             let default_alias_of = advanced.default_alias_of;
-            re_exports.extend(advanced.initialized_by);
+            re_exports.extend(advanced.initialized_by.take());
             // The override hop has no `NamedImport` for the branches below to
             // report against; the caller pre-checked that the export exists.
-            if is_first_hop_override && status != ImportTrackerStatus::Found {
+            if is_first_hop_override && advanced.status != ImportTrackerStatus::Found {
                 break 'loop_;
             }
             // While speculatively following `export default X`, anything but a
             // clean hop means the default keeps its own binding; bail before the
             // branches below log or mutate anything (the checkpoint restores).
-            if default_alias_checkpoint.is_some() && status != ImportTrackerStatus::Found {
+            if default_alias_checkpoint.is_some() && advanced.status != ImportTrackerStatus::Found {
                 break 'loop_;
             }
+            if advanced.status == ImportTrackerStatus::ProbablyTypescriptType {
+                let file = advanced.value.source_index.get();
+                advanced = self.missing_re_export(prev_source_index, tracker.import_ref, file);
+            }
+            let next_tracker = advanced.value;
+            let status = advanced.status;
             let potentially_ambiguous_export_star_refs = advanced.import_data;
 
             match status {
@@ -4158,6 +4263,30 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
     }
 }
 
+/// Whether `file` is where the relative import path `specifier` of `importer` leads with no mapping: that
+/// path with an extension more or with another extension of a script, or the `index` file of that directory.
+#[inline(never)]
+fn path_leads_to_file(importer: &[u8], specifier: &[u8], file: &[u8]) -> bool {
+    if !specifier.starts_with(b".") {
+        return false;
+    }
+    let path = bun_paths::Path::resolve(&[bun_paths::dirname_or_root(importer), specifier]);
+    let path: &[u8] = &path;
+    // "./lib.js" can name lib.ts. The ".node" of "./lib.node" is a part of the name.
+    let extension = bun_paths::extension(path);
+    let without_extension = match extension {
+        b".js" | b".jsx" | b".mjs" | b".cjs" | b".ts" | b".tsx" | b".mts" | b".cts" => {
+            &path[..path.len() - extension.len()]
+        }
+        _ => path,
+    };
+    let file = &file[..file.len() - bun_paths::extension(file).len()];
+    file == path
+        || file == without_extension
+        || (file.strip_suffix(b"index"))
+            .is_some_and(|directory| bun_paths::without_trailing_sep(directory) == path)
+}
+
 /// Is `ref_` the `exports` object, so the namespace, of ES module `source_index`?
 fn is_esm_namespace_ref(
     ast: &MultiArrayList<JSAst<'_>>,
@@ -4308,6 +4437,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         &mut self,
         log: &Log,
         cycle_detector: &mut Vec<ImportTracker>,
+        erased_names: &mut ErasedNamesOfFiles,
         source_index: crate::IndexInt,
         member_resolutions: &mut ImportMemberResolutions,
     ) {
@@ -4325,6 +4455,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             output_format: self.options.output_format,
             symbols: &mut self.graph.symbols,
             cycle_detector,
+            erased_names,
             log,
         };
 

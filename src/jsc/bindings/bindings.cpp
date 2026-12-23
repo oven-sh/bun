@@ -5720,6 +5720,7 @@ enum class BuiltinNamesMap : uint8_t {
     detail,
     isModuleHooksThread,
     webWorkerURL,
+    decode,
 };
 
 static inline const JSC::Identifier& builtinNameMap(JSC::VM& vm, unsigned char name)
@@ -5859,6 +5860,9 @@ static inline const JSC::Identifier& builtinNameMap(JSC::VM& vm, unsigned char n
     case BuiltinNamesMap::webWorkerURL: {
         return clientData->builtinNames().webWorkerURLPrivateName();
     }
+    case BuiltinNamesMap::decode: {
+        return clientData->builtinNames().decodePrivateName();
+    }
     default: {
         ASSERT_NOT_REACHED();
         __builtin_unreachable();
@@ -5906,6 +5910,11 @@ extern "C" JSC::EncodedJSValue JSC__JSObject__getByBuiltinName(JSC::JSObject* ob
 extern "C" JSC::EncodedJSValue JSC__JSObject__getIfExistsByBuiltinName(JSC::JSObject* object, JSC::JSGlobalObject* globalObject, unsigned char name)
 {
     return JSC::JSValue::encode(object->getIfPropertyExists(globalObject, builtinNameMap(JSC::getVM(globalObject), name)));
+}
+
+extern "C" void JSC__JSObject__defineOwnByBuiltinName(JSC::JSObject* object, JSC::JSGlobalObject* globalObject, unsigned char name, JSC::EncodedJSValue value, bool isEnumerable)
+{
+    Bun::defineOwnDataProperty(globalObject, object, builtinNameMap(JSC::getVM(globalObject), name), JSC::JSValue::decode(value), isEnumerable ? 0 : static_cast<unsigned>(JSC::PropertyAttribute::DontEnum));
 }
 
 extern "C" void JSC__JSObject__putDirectByBuiltinName(JSC::JSObject* object, JSC::JSGlobalObject* globalObject, unsigned char name, JSC::EncodedJSValue value, bool isEnumerable)

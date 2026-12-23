@@ -384,6 +384,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "SocketAddress.bind.ts": null,
   "SocketConfig.bind.ts": null,
   "Stat.bind.ts": null,
+  "StringDecoder.bind.ts": null,
   "StructuredClone.bind.ts": 'typeof globalThis & typeof import("bun:jsc")',
   "TOMLObject.bind.ts": "typeof Bun.TOML",
   "Terminal.bind.ts": "typeof Bun",

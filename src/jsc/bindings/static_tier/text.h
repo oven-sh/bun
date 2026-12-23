@@ -156,8 +156,8 @@ struct Growth {
   ALWAYS_INLINE B claims_room() {
     if (!growing || wide != IS_WIDE(buffer) || before > front) return false;
     u64 used = LEN(buffer) + before + after, capacity = (EXTRA(buffer) >> 3) + before;
-    if (LIKELY(used < MAX_LENGTH) ? used > capacity : used >= TOO_LONG || !has_far_room(buffer, after, length)) return false;
-    shift_data(buffer, -(i64)(before << wide)), EXTRA(buffer) = as_buffer(capacity) | wide, LEN(buffer) = used;
+    if (used > capacity && (LIKELY(used < MAX_LENGTH) || used >= TOO_LONG || !has_far_room(buffer, after, length))) return false;
+    if (LEN(buffer) = used; before) shift_data(buffer, -(i64)(before << wide)), EXTRA(buffer) = as_buffer(capacity) | wide;
     return data = DATA(main) - (before << wide), true;
   }
   // Whether a new buffer is to have room. Several sums may be tried before one of them goes on, but not all of those in a loop should copy.

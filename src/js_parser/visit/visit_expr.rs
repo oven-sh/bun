@@ -12,8 +12,8 @@ use crate::lower::import_meta_glob::is_object_keys_call;
 use crate::p::P;
 use crate::parser::{
     Consumer, DroppedCalls, ExprOut, FnOrArrowDataVisit, Form, HookCalls, PrependTempRefsOpts,
-    ReactRefresh, Ref, StrictModeFeature, Substituted, ThenCatchChain, TransposeState, UsedAs,
-    VisitArgsOpts, prefill,
+    ReactRefresh, Ref, StrictModeFeature, ThenCatchChain, TransposeState, UsedAs, VisitArgsOpts,
+    prefill,
 };
 use crate::scan::scan_side_effects::SideEffects;
 use bun_alloc::ArenaVecExt as _;
@@ -269,9 +269,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && p.substitute_define(e, &[name], value, *flags, used_as)
                 {
                     p.ignore_usage(e_.ref_);
-                    if matches!(value, DefineExpr::Parts(parts) if parts.len() > 1) {
-                        out.substituted = Substituted::NameWithPath;
-                    }
+                    out.is_defined_as_property_access =
+                        matches!(value, DefineExpr::Parts(parts) if parts.len() > 1);
                     return out;
                 }
 
@@ -600,7 +599,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> ExprOut {
         let was_name = matches!(callee.data, Data::EIdentifier(..));
         let out = self.visit_expr_out(callee, used_as);
-        if was_name && out.substituted == Substituted::NameWithPath {
+        if was_name && out.is_defined_as_property_access {
             *kind = E::CallKind::AsPrinted;
         }
         // Unlike in esbuild, this is "import_ns.fn()": CommonJS packages read "this" in their exports
@@ -736,10 +735,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if let Some(value) = value
                 && p.substitute_define(e, &define.parts, value, *flags, used_as)
             {
-                return ExprOut {
-                    substituted: Substituted::PropertyAccess,
-                    ..Default::default()
-                };
+                return ExprOut::default();
             }
             is_dropped = flags.contains(DefineFlags::METHOD_CALLS_MUST_BE_REPLACED_WITH_UNDEFINED);
         }
@@ -766,7 +762,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             None => out.dropped_calls.of_computed_property(&e_.index),
         };
         let link = &mut *e_;
-        end_substituted_optional_chain(&mut link.optional_chain, &link.target, &mut out);
+        end_substituted_optional_chain(&mut link.optional_chain, &link.target);
         if p.define.allows_missing_import_meta_env {
             allow_missing_import_meta_env(&mut link.optional_chain, &link.target, used_as);
         }
@@ -886,9 +882,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                             // don't call visit_expr on `dot` because we've already visited `target` above!
                             *e = dot;
-                            if e_.optional_chain.is_some() && p.should_mangle() {
-                                *e = p.fold_optional_chain(e_.target).unwrap_or(dot);
-                            }
                             return out;
                         }
 
@@ -916,16 +909,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                     }
                 }
-            }
-        }
-
-        if p.should_mangle() {
-            p.mangle_index(&mut e_);
-            if e_.optional_chain.is_some()
-                && let Some(folded) = p.fold_optional_chain(e_.target)
-            {
-                *e = folded;
-                return out;
             }
         }
 
@@ -1171,10 +1154,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if let Some(value) = value
                 && p.substitute_define(e, &define.parts, value, *flags, used_as)
             {
-                return ExprOut {
-                    substituted: Substituted::PropertyAccess,
-                    ..Default::default()
-                };
+                return ExprOut::default();
             }
 
             // Copy the side effect flags over in case this expression is unused
@@ -1228,7 +1208,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             false => out.dropped_calls.of_property(&e_.name),
         };
         let link = &mut *e_;
-        end_substituted_optional_chain(&mut link.optional_chain, &link.target, &mut out);
+        end_substituted_optional_chain(&mut link.optional_chain, &link.target);
         if p.define.allows_missing_import_meta_env {
             allow_missing_import_meta_env(&mut link.optional_chain, &link.target, used_as);
         }
@@ -1290,10 +1270,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
             }
-        } else if p.should_mangle()
-            && let Some(folded) = p.fold_optional_chain(e_.target)
-        {
-            *e = folded;
         }
         out
     }
@@ -1316,12 +1292,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let Some(side_effects) = SideEffects::to_boolean(p, &e_.test.data) else {
             p.visit_branch(&mut e_.yes, is_path);
             p.visit_branch(&mut e_.no, is_path);
-            if p.should_mangle() {
-                let mangled = simplify::mangle_if_expr(p, e.loc, e_.test, e_.yes, e_.no);
-                if !mangled.can_be_const_value() || p.may_uncover_constants() {
-                    *e = mangled;
-                }
-            }
             return;
         };
 
@@ -1373,7 +1343,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 Data::EMissing(..) => {}
                 Data::ESpread(spread) => {
                     p.visit_expr_as(&mut spread.value, used_as.of_item());
-                    has_spread_to_inline |= matches!(spread.value.data, Data::EArray(array) if !array.items.is_empty() || p.should_mangle());
+                    has_spread_to_inline |=
+                        matches!(spread.value.data, Data::EArray(array) if !array.items.is_empty());
                 }
                 Data::EBinary(e2) => {
                     if used_as.is_assigned() && e2.op == Op::BinAssign {
@@ -1392,9 +1363,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // "[1, ...[2, 3], 4]" => "[1, 2, 3, 4]"
         if p.options.features.minify_syntax && has_spread_to_inline && !used_as.is_assigned() {
-            if let Some(items) = simplify::inline_spreads_of_array_literals(&e_.items) {
-                e_.items = items;
-            }
+            e_.items = simplify::inline_spreads_of_array_literals(&e_.items);
         }
     }
 
@@ -1405,7 +1374,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.maybe_comma_spread_error(e_.comma_after_spread);
         }
 
-        let mut has_spread = false;
         let mut has_proto = false;
         for property in e_.properties.slice_mut() {
             if property.kind != G::PropertyKind::Spread {
@@ -1434,8 +1402,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                     has_proto = true;
                 }
-            } else {
-                has_spread = true;
             }
 
             // Extract the initializer for expressions like "({ a: b = c } = d)"
@@ -1466,10 +1432,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     None => p.visit_expr(initializer),
                 }
             }
-        }
-
-        if p.should_mangle() {
-            p.mangle_object(&mut e_, has_spread && !used_as.is_assigned());
         }
     }
     #[inline(never)] // PERF(port:frame): see e_jsx_element.
@@ -1537,10 +1499,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             prev_should_fold_typescript_constant_expressions;
     }
 
-    /// Minifying must not change what gets bundled: "(a, b) ? 'x' : 'y'" is two paths, and "String('x')" is none.
     #[inline(never)]
     fn visit_specifier(&mut self, specifier: &mut Expr) {
-        let restructure = core::mem::take(&mut self.options.features.minify_restructure);
         let was_in_specifier = core::mem::replace(&mut self.is_in_specifier, true);
         let used_specifier_defines = core::mem::replace(
             &mut self.uses_specifier_defines,
@@ -1549,7 +1509,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.visit_branch(specifier, self.uses_specifier_defines);
         self.uses_specifier_defines = used_specifier_defines;
         self.is_in_specifier = was_in_specifier;
-        self.options.features.minify_restructure = restructure;
     }
 
     #[inline]
@@ -1591,8 +1550,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let was_aliased_require =
             p.options.bundle && p.is_module_initialized && !target_was_identifier_before_visit;
         let call = &mut *e_;
-        let mut target_out = p.visit_callee(&mut call.target, &mut call.kind, UsedAs::CallTarget);
-        end_substituted_optional_chain(&mut call.optional_chain, &call.target, &mut target_out);
+        let target_out = p.visit_callee(&mut call.target, &mut call.kind, UsedAs::CallTarget);
+        end_substituted_optional_chain(&mut call.optional_chain, &call.target);
 
         // Copy the call side effect flag over if this is a known target
         // copy the small inline payloads out first so the `match &e_.target.data`
@@ -1641,10 +1600,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                     // TODO: Log a build note for this like esbuild does
                 }
-            }
-            // Automatically mark immediately-invoked function expressions for eager compilation
-            Data::EFunction(mut function) => {
-                function.func.flags.insert(Flags::Function::IsParenthesized);
             }
             Data::EDot(dot) => {
                 if dot.call_can_be_unwrapped_if_unused != E::CallUnwrap::Never
@@ -2087,17 +2042,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
 
-        if p.should_mangle() {
-            if let Some(mangled) = p.mangle_call(expr.loc, &mut e_)
-                && !p.hides_from_bundler(mangled)
-            {
-                *e = mangled;
-            } else if p.inlines_after_linking() {
-                p.record_symbol_call_use(&e_);
-            }
-            return;
-        }
-
         // Implement constant folding for 'string'.charCodeAt(n)
         if e_.args.len_u32() == 1 {
             if let Some(dot) = e_.target.data.e_dot() {
@@ -2131,13 +2075,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         for arg in e_.args.slice_mut() {
             p.visit_expr(arg);
-        }
-
-        // "new foo(1, ...[2, 3], 4)" => "new foo(1, 2, 3, 4)"
-        if p.should_mangle()
-            && let Some(args) = simplify::inline_spreads_in_arguments(&e_.args)
-        {
-            e_.args = args;
         }
 
         if p.options.features.minify_syntax {
@@ -2345,7 +2282,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // `(a) => a`. The printer (see js_printer EArrow) emits the shorthand
         // when `prefer_expr` is set and the lone statement is a `return` with a
         // value. A bare `return;` (no value) keeps the block body.
-        if (p.should_mangle() || (p.options.features.minify_syntax && p.options.bundle))
+        if p.options.features.minify_syntax
+            && p.options.bundle
             && stmts_list.len() == 1
             && matches!(
                 stmts_list[0].data,

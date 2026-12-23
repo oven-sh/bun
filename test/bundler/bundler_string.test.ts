@@ -274,9 +274,8 @@ describe("bundler", () => {
   for (const [name, options] of Object.entries({
     Plain: {},
     MinifySyntax: { minifySyntax: true },
-    MinifyRestructure: { minifyRestructure: true },
     TargetBun: { target: "bun", minifySyntax: true },
-    NoBundle: { bundling: false, minifyRestructure: true },
+    NoBundle: { bundling: false, minifySyntax: true },
   } as const)) {
     itBundled(`string/DefineThatIsNotAscii${name}`, {
       files: { "/entry.js": print },
@@ -290,9 +289,7 @@ describe("bundler", () => {
     files: {
       "/entry.ts": /* ts */ `
         import { Part, lead, trail } from "./parts";
-        capture(Part.Face < Part.Last);
-        capture(Part.Lead + Part.Trail === Part.Face);
-        capture(lead + trail === "😀");
+        console.log(Part.Face < Part.Last, Part.Lead + Part.Trail === Part.Face, lead + trail === "😀");
       `,
       "/parts.ts": /* ts */ `
         export enum Part { Face = FACE, Last = LAST, Lead = LEAD, Trail = TRAIL }
@@ -300,8 +297,9 @@ describe("bundler", () => {
       `,
     },
     define,
-    minifyRestructure: true,
-    capture: ["!0", "!0", "!0"],
+    minifySyntax: true,
+    onAfterBundle: api => api.expectFile("/out.js").not.toContain("Part."),
+    run: { stdout: "true true true" },
   });
 
   itBundled("string/PathThatIsNotAscii", {

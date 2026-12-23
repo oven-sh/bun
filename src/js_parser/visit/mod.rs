@@ -2,9 +2,8 @@
 //! AST visitor pass: visits statements, expressions, bindings, function bodies,
 //! classes, and declarations. This is the second pass after parsing.
 
-mod mangle_expr;
 mod mangle_stmts;
-pub(crate) mod substitute;
+mod substitute;
 pub mod visit_binary;
 mod visit_define;
 pub(crate) mod visit_expr;
@@ -396,11 +395,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     self.react_compiler_candidate_name = Some(id.r#ref);
                     self.react_compiler_in_react_hoc = in_hoc;
                 }
-                // If "let a = Number(macro())" were folded, `visit_decl` would take "a" for a constant.
-                let restructure = self.options.features.minify_restructure;
-                if restructure && !was_const && !self.macro_.refs.is_empty() {
-                    self.options.features.minify_restructure = false;
-                }
                 // `s_local` leaves out "var require = require || fn", which reads nothing but "require"
                 let was_dead = (self.is_control_flow_dead, self.is_in_dead_clause);
                 if self.leaves_out_var_require
@@ -417,7 +411,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     },
                 );
                 (self.is_control_flow_dead, self.is_in_dead_clause) = was_dead;
-                self.options.features.minify_restructure = restructure;
                 self.react_compiler_candidate_name = None;
                 self.react_compiler_in_react_hoc = false;
                 if let BData::BIdentifier(_) = decl.binding.data {
@@ -1340,10 +1333,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.fn_only_data_visit.is_this_nested = old_is_this_captured;
             }
 
-            if self.should_mangle() {
-                self.mangle_class(class);
-            }
-
             // It would import helpers that nothing calls
             if self.in_deleted_export {
                 lowering = None;
@@ -1856,7 +1845,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // The cases of a "switch" share one scope, so `s_switch` does this once it has seen every use.
         if kind != StmtsKind::SwitchStmt && p.may_mangle_stmts(stmts) {
-            *stmts = p.mangle_stmts(stmts, kind);
+            *stmts = p.mangle_stmts(stmts);
         }
     }
 

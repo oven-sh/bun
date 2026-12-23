@@ -638,7 +638,7 @@ impl Expr {
     // PERF: `Op::Code` does not derive `ConstParamTy` (Op.rs owns the enum);
     // pass at runtime here. Revisit once `Code` gains `ConstParamTy` — call
     // sites are a handful of literal ops.
-    pub fn join_with_left_associative_op(op: Op::Code, a: Expr, b: Expr) -> Expr {
+    pub(crate) fn join_with_left_associative_op(op: Op::Code, a: Expr, b: Expr) -> Expr {
         use crate::simplify::{binary, operands_of};
 
         fn join(op: Op::Code, a: Expr, b: Expr, rotations_left: &mut u32) -> Expr {
@@ -731,7 +731,7 @@ impl Expr {
         Some([l_value, r_value])
     }
 
-    pub fn extract_numeric_values(left: &Data, right: &Data) -> Option<[f64; 2]> {
+    pub(crate) fn extract_numeric_values(left: &Data, right: &Data) -> Option<[f64; 2]> {
         Some([
             left.extract_numeric_value()?,
             right.extract_numeric_value()?,
@@ -1193,7 +1193,7 @@ impl Expr {
         None
     }
 
-    pub fn to_string_expr_without_side_effects(&self, bump: &Bump) -> Option<Expr> {
+    pub(crate) fn to_string_expr_without_side_effects(&self, bump: &Bump) -> Option<Expr> {
         let expr = self;
         let unwrapped = expr.unwrap_inlined();
         let slice: Option<&[u8]> = match unwrapped.data {
@@ -1607,14 +1607,6 @@ impl Data {
     #[inline]
     pub fn e_import_identifier(&self) -> Option<E::ImportIdentifier> {
         if let Data::EImportIdentifier(v) = *self {
-            Some(v)
-        } else {
-            None
-        }
-    }
-    #[inline]
-    pub fn e_number(&self) -> Option<E::Number> {
-        if let Data::ENumber(v) = *self {
             Some(v)
         } else {
             None

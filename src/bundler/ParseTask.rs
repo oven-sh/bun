@@ -2160,7 +2160,6 @@ pub mod parse_worker {
             options::Format::InternalBakeDev => js_parser::options::Format::InternalBakeDev,
         };
         opts.features.minify_syntax = topts.minify_syntax;
-        opts.features.minify_restructure = topts.minify_restructure && !topts.is_library;
         opts.features.is_library = topts.is_library;
         opts.features.minify_identifiers = topts.minify_identifiers;
         opts.features.minify_keep_names = topts.keep_names;

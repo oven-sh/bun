@@ -1046,7 +1046,6 @@ pub(crate) struct LinkerOptions<'l> {
     pub(crate) tree_shaking: bool,
     pub(crate) minify_whitespace: bool,
     pub(crate) minify_syntax: bool,
-    pub(crate) minify_restructure: bool,
     pub(crate) keep_names: bool,
     hides_plugin_frames: std::sync::OnceLock<bool>,
     pub(crate) minify_identifiers: bool,
@@ -1099,7 +1098,6 @@ impl<'l> LinkerOptions<'l> {
             tree_shaking: options.tree_shaking,
             minify_whitespace: options.minify_whitespace,
             minify_syntax: options.minify_syntax,
-            minify_restructure: options.minify_restructure && !options.is_library,
             keep_names: options.keep_names,
             hides_plugin_frames: Default::default(),
             minify_identifiers: options.minify_identifiers,
@@ -1903,10 +1901,6 @@ impl<'a> LinkerContext<'_, 'a> {
             commonjs_module_exports_assigned_deoptimized: ast
                 .flags
                 .contains(AstFlags::COMMONJS_MODULE_EXPORTS_ASSIGNED_DEOPTIMIZED),
-            const_values: (self.options.minify_restructure
-                && flags.needs_late_fold
-                && self.options.output_format != Format::InternalBakeDev)
-                .then_some(&self.graph.const_values),
             keep_names: self.options.keep_names
                 && !source_index.is_runtime()
                 && !keep_names::may_capture_naming_global(
@@ -1925,7 +1919,6 @@ impl<'a> LinkerContext<'_, 'a> {
 
             minify_whitespace: self.options.minify_whitespace,
             minify_syntax: self.options.minify_syntax,
-            minify_restructure: self.options.minify_restructure,
             input_module_type: ast.module_type,
             input_loader: Some(
                 self.parse_graph().input_files.items_loader()[source_index.get() as usize],

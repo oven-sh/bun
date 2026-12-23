@@ -7,51 +7,23 @@ use crate::parser::{ARGUMENTS_STR, Consumer, ExprOut, Ref, TransposeState, UsedA
 use crate::scan::scan_side_effects::SideEffects;
 use bun_ast::b::B;
 use bun_ast::simplify::is_optional_chain;
-use bun_ast::symbol::{Kind, follow_symbols};
+use bun_ast::symbol::follow_symbols;
 use bun_ast::{AssignTarget, E, Expr, ExprData, G, Loc, OpCode, Stmt, StmtData, StoreRef, flags};
 use core::ops::ControlFlow::{self, Break, Continue};
 
-/// Each variable is searched for from the start of the statement. After this many operands in all, the search
-/// no longer goes past side effects or into the body of an "if", which in generated code would be quadratic.
+/// Each variable is searched for from the start of the statement. After this many operands in all,
+/// only a statement that is an operator is still folded. In generated code it would be quadratic.
 const MAX_STEPS: usize = 2048;
-
-/// An "if" or "switch" statement as it was before it was minified.
-#[derive(Clone, Copy)]
-pub(crate) struct OriginalBranch {
-    loc: Loc,
-    body: Loc,
-    test: Test,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Test {
-    Operator,
-    /// Until its value is inlined.
-    Variable(Ref),
-    Other,
-}
-
-impl Test {
-    fn of(expr: Expr) -> Test {
-        match expr.data {
-            ExprData::EIdentifier(id) => Test::Variable(id.ref_),
-            _ if is_operator(expr) => Test::Operator,
-            _ => Test::Other,
-        }
-    }
-}
 
 struct Substitution {
     ref_: Ref,
     replacement: Expr,
     replacement_can_be_removed: bool,
     folds: bool,
-    /// See `resolves_inlined_values`.
+    /// Where the source has an operator, the inlined "x" of "a = import(x)" is bundled, "x.y" can be a define and "x(y)" a "require".
+    /// Builds depend on that, and on a variable hiding its value from the bundler everywhere else.
     resolves: bool,
-    /// Where the body starts, in an expression that was an "if" statement.
-    body_start: i32,
     steps: usize,
-    is_limited: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -71,11 +43,9 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         &mut self,
         mut stmt: Stmt,
         ref_: Ref,
-        decl: &G::Decl,
+        replacement: Expr,
         steps: &mut usize,
     ) -> bool {
-        let replacement =
-            (decl.value).unwrap_or_else(|| Expr::init(E::Undefined {}, decl.binding.loc));
         let original = stmt;
         let expr = match &mut stmt.data {
             StmtData::SExpr(s) => Some(&mut s.value),
@@ -94,7 +64,6 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             _ => None,
         };
         let Some(expr) = expr else { return false };
-        let (resolves, body_start) = self.resolves_inlined_values(original, *expr);
 
         // Only continue trying to insert this replacement into sub-expressions
         // after the first one if the replacement has no side effects:
@@ -116,12 +85,9 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             replacement,
             replacement_can_be_removed: self.expr_can_be_removed_if_unused(&replacement),
             // In `bun run` too: "require.main === module" only works in an ES module once it is folded.
-            folds: is_operator(*expr)
-                || ((self.options.bundle || self.should_mangle()) && *steps <= MAX_STEPS),
-            resolves,
-            body_start,
+            folds: is_operator(*expr) || (self.options.bundle && *steps <= MAX_STEPS),
+            resolves: is_operator(*expr),
             steps: *steps,
-            is_limited: decl.value.is_none(),
         };
         let status = match original.data {
             StmtData::SLocal(_) => self.substitute_in_named_value(expr, &mut substitution),
@@ -134,63 +100,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             expr.data = ExprData::EUndefined(E::Undefined {});
         }
         *steps = substitution.steps;
-        if status == SUCCESS
-            && let Some(branch) = self.original_branch(original)
-            && branch.test == Test::Variable(ref_)
-        {
-            branch.test = Test::of(replacement);
-        }
         status == SUCCESS
-    }
-
-    #[inline(never)]
-    pub(crate) fn save_original_branch(
-        &mut self,
-        loc: Loc,
-        written: Expr,
-        visited: Expr,
-        body: Loc,
-    ) {
-        // Only folding a constant takes an operator away. "a ? true : false" => "a" does not.
-        let test = match written.data {
-            ExprData::EUnary(_) => Test::Operator,
-            ExprData::EIf(e) if SideEffects::to_boolean(self, &e.test.data).is_none() => {
-                Test::Operator
-            }
-            ExprData::EIf(_) | ExprData::EBinary(_) | ExprData::EIdentifier(_) => Test::of(visited),
-            _ => Test::Other,
-        };
-        let branch = OriginalBranch { loc, body, test };
-        // Those in the test came first
-        let branches = &mut self.original_branches;
-        let index = match branches.last() {
-            Some(last) if last.loc.start < loc.start => branches.len(),
-            _ => branches.partition_point(|it| it.loc.start < loc.start),
-        };
-        branches.insert(index, branch);
-    }
-
-    fn original_branch(&mut self, stmt: Stmt) -> Option<&mut OriginalBranch> {
-        if !matches!(
-            stmt.data,
-            StmtData::SExpr(_) | StmtData::SIf(_) | StmtData::SSwitch(_)
-        ) {
-            return None;
-        }
-        let branches = &mut self.original_branches;
-        let index = branches.binary_search_by_key(&stmt.loc.start, |it| it.loc.start);
-        branches.get_mut(index.ok()?)
-    }
-
-    /// Where the source has an operator, the inlined "x" of "a = import(x)" is bundled, "x.y" can be a define and "x(y)" a "require".
-    /// Builds depend on that, and on a variable hiding its value from the bundler everywhere else.
-    fn resolves_inlined_values(&mut self, stmt: Stmt, expr: Expr) -> (bool, i32) {
-        if let Some(branch) = self.original_branch(stmt) {
-            return (branch.test == Test::Operator, branch.body.start);
-        }
-        let resolves =
-            is_operator(expr) || (self.should_mangle() && merged_call_arg(stmt, expr).is_some());
-        (resolves, i32::MAX)
     }
 
     /// Resolves what was inlined into the start of `expr` while that was not under an operator.
@@ -265,20 +175,6 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         }
     }
 
-    /// Only the uses that have been visited count.
-    pub(crate) fn starts_with_single_use_local(&self, expr: Expr) -> bool {
-        let first = core::iter::successors(Some(expr), first_operand).last();
-        let Some(id) = first.and_then(|it| it.data.e_identifier()) else {
-            return false;
-        };
-        (self.symbols.get(id.ref_.inner_index() as usize)).is_some_and(|symbol| {
-            matches!(symbol.kind, Kind::Constant | Kind::Other)
-                && symbol.use_count_estimate == 1
-                && (self.module_scope().members.get(symbol.original_name))
-                    .is_none_or(|it| !it.ref_.eql(id.ref_))
-        })
-    }
-
     #[inline(always)]
     fn is_use_of(&self, expr: &Expr, ref_: Ref) -> bool {
         matches!(expr.data, ExprData::EIdentifier(id) if id.ref_.eql(ref_)
@@ -301,14 +197,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         used_as: UsedAs,
         sub: &mut Substitution,
     ) -> SubstituteStatus {
-        if expr.loc.start >= sub.body_start {
-            sub.resolves = false;
-            sub.is_limited = true;
-        }
         sub.steps += 1;
-        if sub.is_limited && sub.steps > MAX_STEPS {
-            return FAILURE;
-        }
 
         // We can always reorder past primitive values
         if expr.is_primitive_literal() {
@@ -711,7 +600,6 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 // As in `visit_callee` and unlike in esbuild, this gives it a "this".
                 // Libraries look for "f(" in `fn.toString()`, which "(0, ns.f)(" lacks.
                 if self.options.bundle
-                    && !self.should_mangle()
                     && matches!(
                         sub.replacement.data,
                         ExprData::EImportIdentifier(_) | ExprData::ECommonjsExportIdentifier(_)
@@ -751,7 +639,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                     // "..." runs getters
                     if property.kind == G::PropertyKind::Spread
                         && !sub.replacement.can_be_moved()
-                        && (self.should_mangle() || !self.is_unassigned_local(sub.replacement))
+                        && !self.is_unassigned_local(sub.replacement)
                     {
                         return FAILURE;
                     }
@@ -770,28 +658,6 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             _ => {}
         }
 
-        // A path stays hidden behind "a == null", unless that was "a === null || a === undefined"
-        if sub.resolves
-            && let ExprData::EBinary(e) = expr.data
-            && matches!(e.op, OpCode::BinLooseEq | OpCode::BinLooseNe)
-            && matches!(e.left.data, ExprData::EIdentifier(_))
-        {
-            let (left, right) = (e.left.loc.i(), e.right.loc.i());
-            let between = self.source.contents.get(left.min(right)..left.max(right));
-            sub.resolves = matches!(
-                between.map(<[u8]>::trim_ascii_end),
-                Some([.., b'=' | b'!', b'=', b'='])
-            );
-        }
-
-        if self.should_mangle() && sub.replacement.is_primitive_literal() {
-            if (sub.resolves || !sub.is_limited) && !self.expr_can_be_removed_if_unused(expr) {
-                sub.resolves = false;
-                sub.is_limited = true;
-            }
-            return Continue(());
-        }
-
         // If both the replacement and this expression have no observable side
         // effects, then we can reorder the replacement past this expression
         if sub.replacement_can_be_removed && self.expr_can_be_removed_if_unused(expr) {
@@ -807,22 +673,4 @@ fn is_operator(expr: Expr) -> bool {
         expr.data,
         ExprData::EBinary(_) | ExprData::EUnary(_) | ExprData::EIf(_)
     )
-}
-
-/// The argument of "b(a ? c : d)", if that was written as "a ? b(c) : b(d)".
-fn merged_call_arg(stmt: Stmt, expr: Expr) -> Option<Expr> {
-    let call = expr.data.e_call()?;
-    let before_target = stmt.loc.start..call.target.loc.start;
-    (call.args.first().copied()).filter(|arg| before_target.contains(&arg.loc.start))
-}
-
-fn first_operand(expr: &Expr) -> Option<Expr> {
-    match expr.data {
-        ExprData::EIf(e) => Some(e.test),
-        ExprData::EBinary(e) => Some(e.left),
-        ExprData::EUnary(e) => Some(e.value),
-        ExprData::EDot(e) => Some(e.target),
-        ExprData::EIndex(e) => Some(e.target),
-        _ => None,
-    }
 }

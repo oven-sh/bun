@@ -6656,18 +6656,6 @@ describe("printer", () => {
   });
 
   it.each([
-    ["x = (() => 1)", "x = (() => 1)", "x = () => 1"],
-    ["x = (function() {})", "x = (function() {})", "x = function() {}"],
-    ["x = function() { a() }()", "x = (function() { a(); })()", "x = function() { a(); }()"],
-  ])("gives V8 the hint to compile %s at once when restructuring", (code, v8, jsc) => {
-    const minify = { restructure: true };
-    expect(print(code, { minify, target: "browser" })).toBe(v8);
-    expect(print(code, { minify, target: "node" })).toBe(v8);
-    expect(print(code, { minify, target: "bun" })).toBe(jsc);
-    expect(print(code, { target: "node" })).toBe(jsc);
-  });
-
-  it.each([
     ["x = [+void 0, void 0]", "x = [NaN, undefined]"],
     ["x = (NaN) => [+void 0, a % +void 0]", "x = (NaN) => [0 / 0, a % (0 / 0)]"],
     ["x = (undefined) => [void 0, (void 0).a]", "x = (undefined) => [void 0, (void 0).a]"],

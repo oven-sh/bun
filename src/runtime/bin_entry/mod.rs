@@ -162,13 +162,6 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const CStrRef<'static>)
     //    for the entire process.
     unsafe { bun_core::init_argv(argc, argv) };
 
-    // This experimental build does not enforce a FIPS policy for Bun's other crypto paths.
-    #[cfg(bun_external_boringssl)]
-    if bun_boringssl_sys::FIPS_mode() != 0 {
-        eprintln!("This Bun build requires non-FIPS BoringSSL");
-        return 1;
-    }
-
     // Everything below calls into simdutf, including the crash handler.
     if !bun_simdutf_sys::simdutf::has_any_implementation() {
         unsafe extern "C" {
@@ -209,6 +202,14 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const CStrRef<'static>)
     //    wires stdout/stderr `Source`s.
     output::stdio::init();
     let _flush = output::flush_guard();
+
+    // This experimental build does not enforce a FIPS policy for Bun's other crypto paths.
+    #[cfg(bun_external_boringssl)]
+    if bun_boringssl_sys::FIPS_mode() != 0 {
+        output::print_errorln("This Bun build requires non-FIPS BoringSSL");
+        return 1;
+    }
+
     // After stdio::init, which opens any missing standard handle.
     #[cfg(windows)]
     bun_sys::windows::disable_stdio_inheritance();

@@ -3916,41 +3916,50 @@ for (const [title, kind] of [
 ] as const) {
   const kindOf = (it: (typeof linkCases)[string]) =>
     it.missing ? "missing" : it.onlyBuildFails ? "onlyBuildFails" : "links";
-  const cases = Object.entries(linkCases).filter(([, it]) => kindOf(it) === kind);
-  devTest(title, {
-    files: Object.fromEntries(
-      cases.flatMap(([name, { entry, files }]) => [
-        [`${name}/index.html`, emptyHtmlFile({ scripts: [entry] })],
-        ...Object.entries(files).map(([file, text]) => [`${name}/${file}`, text]),
-      ]),
-    ),
-    async test(dev) {
-      for (const [name, { entry, missing, message, logs, onlyBuildFails }] of cases) {
-        const build = await Bun.build({ entrypoints: [dev.join(`${name}/${entry}`)], target: "browser", throw: false });
-        // The message has the path of the file from the working directory.
-        const errors = build.logs.filter(log => log.level === "error");
-        const buildErrors = errors.map(log => log.message.replace(/"[^"]*[\\/]/, '"'));
-        if (!missing) {
-          expect({ name, buildErrors }).toEqual({ name, buildErrors: onlyBuildFails ? [onlyBuildFails] : [] });
-          await using c = await dev.client("/" + name);
-          await c.expectMessage(logs);
-          continue;
+  const all = Object.entries(linkCases).filter(([, it]) => kindOf(it) === kind);
+  // Each page starts a client process, so a test has at most 7 of the pages.
+  const pagesInTest = Math.ceil(all.length / Math.ceil(all.length / 7));
+  for (let first = 0; first < all.length; first += pagesInTest) {
+    const cases = all.slice(first, first + pagesInTest);
+    devTest(`${title} (${cases[0][0]} to ${cases[cases.length - 1][0]})`, {
+      files: Object.fromEntries(
+        cases.flatMap(([name, { entry, files }]) => [
+          [`${name}/index.html`, emptyHtmlFile({ scripts: [entry] })],
+          ...Object.entries(files).map(([file, text]) => [`${name}/${file}`, text]),
+        ]),
+      ),
+      async test(dev) {
+        for (const [name, { entry, missing, message, logs, onlyBuildFails }] of cases) {
+          const build = await Bun.build({
+            entrypoints: [dev.join(`${name}/${entry}`)],
+            target: "browser",
+            throw: false,
+          });
+          // The message has the path of the file from the working directory.
+          const errors = build.logs.filter(log => log.level === "error");
+          const buildErrors = errors.map(log => log.message.replace(/"[^"]*[\\/]/, '"'));
+          if (!missing) {
+            expect({ name, buildErrors }).toEqual({ name, buildErrors: onlyBuildFails ? [onlyBuildFails] : [] });
+            await using c = await dev.client("/" + name);
+            await c.expectMessage(logs);
+            continue;
+          }
+          const [dep, exportName, importer] = missing;
+          expect({ name, buildErrors }).toEqual({
+            name,
+            buildErrors: [message ?? `No matching export in "${dep}" for import "${exportName}"`],
+          });
+          const inDev =
+            (message ?? `No matching export in "${name}/${dep}" for import "${exportName}"`) +
+            ` (imported by "${name}/${importer}")`;
+          // The body of the importer does not run: the client fails the test for a message that nothing reads.
+          await using c = await dev.client("/" + name, { errors: [`SyntaxError: ${inDev}`] });
+          // The page reports the error to the terminal of the server.
+          await dev.output.waitForLine(new RegExp(RegExp.escape(inDev)));
         }
-        const [dep, exportName, importer] = missing;
-        expect({ name, buildErrors }).toEqual({
-          name,
-          buildErrors: [message ?? `No matching export in "${dep}" for import "${exportName}"`],
-        });
-        const inDev =
-          (message ?? `No matching export in "${name}/${dep}" for import "${exportName}"`) +
-          ` (imported by "${name}/${importer}")`;
-        // The body of the importer does not run: the client fails the test for a message that nothing reads.
-        await using c = await dev.client("/" + name, { errors: [`SyntaxError: ${inDev}`] });
-        // The page reports the error to the terminal of the server.
-        await dev.output.waitForLine(new RegExp(RegExp.escape(inDev)));
-      }
-    },
-  });
+      },
+    });
+  }
 }
 
 // The loader asks for an import and then checks its names, so that a hot update of the module reaches the importer.

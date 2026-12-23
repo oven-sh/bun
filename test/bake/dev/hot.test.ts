@@ -2416,6 +2416,29 @@ for (const [edit, next] of [
   });
 }
 
+// A promise that nothing handles ends the process of the server. The error leaves the `import()` expression there.
+for (const [why, warmup] of [
+  ["throws", `throw new Error("warmup throws");`],
+  ["does not link", `import { a, b } from "./lib"; export const text = a + b;`],
+] as const) {
+  devTest(`server: an import() that nothing handles, of a module that ${why}, fails the route and not the server`, {
+    framework: minimalFramework,
+    files: {
+      "lib.ts": `export const a = "a";`,
+      "warmup.ts": warmup,
+      "routes/index.ts": `
+        import("../warmup");
+        export default () => new Response("index");
+      `,
+      "routes/other.ts": `export default () => new Response("other");`,
+    },
+    async test(dev) {
+      expect((await dev.fetch("/")).status).toBe(500);
+      await dev.fetch("/other").equals("other");
+    },
+  });
+}
+
 devTest("import() of a module that throws gives a promise that rejects", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["app.js"] }),

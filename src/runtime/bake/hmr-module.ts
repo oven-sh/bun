@@ -321,7 +321,9 @@ export class HMRModule {
     try {
       found = loadModuleAsync(id, true, this);
     } catch (e) {
-      // The module, or one that it imports, does not link or threw. `import()` gives a promise for that too.
+      // The module, or one that it imports, does not link or threw. On the server the module with the `import()`
+      // fails, as before: a promise that nothing handles would end the process.
+      if (side === "server") throw e;
       return Promise.reject(e);
     }
     if (found) {

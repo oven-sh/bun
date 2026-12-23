@@ -99,6 +99,13 @@ describe.concurrent.skipIf(!hasTier)("the collector", () => {
     expect(await run(cwd, ["./main"])).toBe("done\n");
   });
 
+  test.skipIf(isASAN)("does not depend on the stack to free what has been outgrown", async () => {
+    using cwd = tempDir("bun-static-moving", {});
+    await build(cwd, "outgrown.mjs", "--without", "inference");
+    for (const name of (await run(cwd, ["./main"])).trim().split(","))
+      expect(await run(cwd, ["./main", name]), name).toBe("done\n");
+  });
+
   test.skipIf(isASAN)("keeps little more than what is alive", async () => {
     using cwd = tempDir("bun-static-moving", {});
     await build(cwd, "sizes.mjs", "--sealed");

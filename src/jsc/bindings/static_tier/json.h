@@ -482,7 +482,12 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
     return f64_V(parse_number((P)&piece, true));
   }
   static constexpr u32 LONG_SOURCE = 64 << 10;
-  [[gnu::noinline]] static V read_in_frame(V source) { return JSONReader { source, new_list(28) }.whole(); }
+  [[gnu::noinline]] static V read_in_frame(V source) {
+    V stack = new_list(28), result = JSONReader { source, stack }.whole();
+    // It is as large as the longest array, and its address stays in the holes of later frames.
+    if (is_tight) discard_list(stack);
+    return result;
+  }
   // Much of the reader's frames is never written. What earlier calls have left there would keep the last document alive while this one grows.
   ALWAYS_INLINE static V read(V source) {
     if (UNLIKELY(LEN(source) > LONG_SOURCE)) {

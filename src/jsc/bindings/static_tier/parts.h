@@ -310,6 +310,8 @@ template<Home home = IN_HEAP> INLINE V new_list(u64 room) {
   if (room > inside) array_move(V_P(a), room, 8);
   return a;
 }
+// So that it does not wait for a collection.
+INLINE void discard_list(V list) { array_free(V_P(list)), LEN(list) = EXTRA(list) = 0, set_data(V_P(list), V_P(list) + 16); }
 template<typename... Values> static V array_of(Values... values) {
   V a = new_list(sizeof...(values) ?: 4);
   return with(values...)(V_P(a) + 32), LEN(a) = sizeof...(values), a;

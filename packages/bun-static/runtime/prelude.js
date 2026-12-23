@@ -1076,9 +1076,22 @@ implement(Array, {
 const joining = [];
 function isJoining(address) {
   "use shared";
-  // This takes quadratic time, and Bun's stack ends much sooner.
+  return joining.length > 64 ? isJoiningDeeply(address) : joining.includes(address);
+}
+/** Where each address has last been added behind the first ones. */
+const joinedAt = new Map();
+function isJoiningDeeply(address) {
+  "use shared";
+  "use rare";
+  // Bun's stack ends much sooner.
   if (joining.length > 20000) throw newStackOverflow(false);
-  return joining.includes(address);
+  for (let n = 0; n <= 64; n++) if (joining[n] === address) return true;
+  if (joining[joinedAt.get(address) ?? 0] === address) return true;
+  if (joinedAt.size > 2 * joining.length) {
+    joinedAt.clear();
+    for (let n = 65; n < joining.length; n++) joinedAt.set($at(joining, n), n);
+  }
+  return (joinedAt.set(address, joining.length), false);
 }
 function nestedText(outer, inner) {
   stopIfLate();
@@ -2506,29 +2519,64 @@ function needRoomForJSON(growth) {
   needRoomToGrow(growth);
 }
 /** Takes a value and the character behind it. */
-function readJSON(text) {
+function readJSON(text, depth) {
   const leaf = $c_json_leaf(text);
-  return leaf === undefined ? readMembers(text) : leaf;
+  return leaf === undefined ? readMembers(text, depth) : leaf;
 }
-function readMembers(text) {
+/** The same as readMembers, without the stack. That still makes the objects, which so have its classes. */
+function readDeepMembers(text) {
+  "use shared";
+  "use rare";
+  const [holders, keys] = [[], []];
+  for (let value, count = 0; ; value = $c_json_leaf(text)) {
+    if ((count++, $c_re_capture(0) > nextLookInJSON)) needRoomForJSON(16 * count);
+    if (value === undefined) {
+      const end = lastOfJSON() + 2;
+      value = readMembers(text, -1);
+      if (!$c_json_take(text, end)) {
+        $push(holders, value);
+        if (end === 125) $push(keys, $c_json_key(text) ?? refuseJSON(text));
+        continue;
+      }
+      $c_json_take(text, 0);
+    }
+    for (;;) {
+      const holder = holders[holders.length - 1];
+      if (!$is(holder, "object")) return value;
+      if ($is(holder, "array")) $push(holder, value);
+      else $define(holder, $pop(keys) ?? "", value);
+      if (lastOfJSON() === 44) {
+        if (!$is(holder, "array")) $push(keys, $c_json_key(text) ?? refuseJSON(text));
+        break;
+      }
+      if (lastOfJSON() !== ($is(holder, "array") ? 93 : 125)) refuseJSON(text);
+      ($c_json_take(text, 0), $pop(holders), (value = holder));
+    }
+  }
+}
+/** With a negative depth, it reads nothing. */
+function readMembers(text, depth) {
   "use shared";
   "use expected lengths";
+  if (depth > 1000) return readDeepMembers(text);
   if (lastOfJSON() === 91) {
     const list = [];
+    if (depth < 0) return list;
     if (!$c_json_take(text, 93))
       do {
         if ($c_re_capture(0) > nextLookInJSON) needRoomForJSON(16 * list.length);
-        $push(list, readJSON(text));
+        $push(list, readJSON(text, depth + 1));
       } while (lastOfJSON() === 44);
     return lastOfJSON() === 93 ? ($c_json_take(text, 0), list) : refuseJSON(text);
   }
   if (lastOfJSON() !== 123) refuseJSON(text);
   const object = {};
+  if (depth < 0) return object;
   let count = 0;
   if (!$c_json_take(text, 125))
     do {
       if ((count++, $c_re_capture(0) > nextLookInJSON)) needRoomForJSON(64 * count);
-      $define(object, $c_json_key(text) ?? refuseJSON(text), readJSON(text));
+      $define(object, $c_json_key(text) ?? refuseJSON(text), readJSON(text, depth + 1));
     } while (lastOfJSON() === 44);
   if ($is(object, "plain")) $c_reflect_trim(object);
   return lastOfJSON() === 125 ? ($c_json_take(text, 0), object) : refuseJSON(text);
@@ -2553,7 +2601,7 @@ implement(JSON, {
   parse(given, reviver) {
     const text = `${given}`;
     nextLookInJSON = text.length > HUGE ? 0 : 2 * HUGE;
-    const value = ($c_re_set(0, 0), readJSON(text));
+    const value = ($c_re_set(0, 0), readJSON(text, 0));
     if (lastOfJSON() >= 0) refuseJSON(text);
     return typeof reviver === "function" ? reviveAll(value, reviver, text) : value;
   },

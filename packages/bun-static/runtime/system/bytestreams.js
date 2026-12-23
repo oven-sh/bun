@@ -312,6 +312,7 @@ class ReadableByteStreamController {
   }
   enqueue(...args) {
     const [chunk] = args;
+    if ($prelude.canMoveBytes(chunk)) return void this.#open().enqueue($prelude.moveBytes(chunk));
     if (!args.length) throw new TypeError("Not enough arguments");
     if (!ArrayBuffer.isView(chunk)) throw notAView("buffer", chunk);
     if (!(chunk.buffer instanceof ArrayBuffer))

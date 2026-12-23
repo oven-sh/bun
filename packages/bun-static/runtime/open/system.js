@@ -1095,6 +1095,21 @@ const SYSTEM = {
     o.$$twinIn = "";
     ($c_dyn_watch(objectOnly(o)), engine("watchReal", real));
   },
+  /** Whether it is a static array of bytes that has some, and all of an ordinary buffer that only static code has. */
+  canMoveBytes(x) {
+    if (!unlessEmptyOrShared(x) || !$is(x, "typed") || x.$$size !== 1) return false;
+    const buffer = bufferOf(x);
+    if (x.length !== buffer.$$bytes.length || (__mentions.wasm && buffer.$$latestOfMemory)) return false;
+    return !(exposesObjects && exposedIds.has(buffer)) && !staysAttached(buffer);
+  },
+  /** Detaches such an array, and returns a Uint8Array with its bytes. */
+  moveBytes(view) {
+    const buffer = bufferOf(view);
+    const [size, moved] = [buffer.$$bytes.length, movedBuffer(buffer)];
+    if (moved) return attach($typed("Uint8Array", 0), moved, 0, size);
+    const copy = $typed("Uint8Array", size);
+    return ($c_bytes_move(copy, 0, buffer.$$bytes, 0, size), detach(buffer, false), copy);
+  },
   bufferOfBytes: x => ($is(x, "typed") && x.$$size === 1 ? bufferOf(x) : undefined),
   numberForm: options => $c_dyn_number_form(options),
   numberInForm: (x, form) => $c_dyn_number_in_form(x, form | 0),

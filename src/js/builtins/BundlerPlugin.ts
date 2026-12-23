@@ -45,6 +45,9 @@ export function loadAndResolvePluginsForServe(
   plugins: Array<string | $Node.BundlerPlugin.Plugin>,
   bunfig_folder: string,
   runSetupFn: typeof runSetupFunction,
+  isDevServer: boolean,
+  reactFastRefresh: boolean,
+  jsxDevelopment: boolean,
 ) {
   // Same config as created in HTMLBundle.init
   let config: $Node.BundlerPlugin.Config = {
@@ -52,6 +55,8 @@ export function loadAndResolvePluginsForServe(
     experimentalHtml: true,
     target: "browser",
     root: bunfig_folder,
+    reactFastRefresh,
+    jsx: { development: jsxDevelopment },
   };
 
   class InvalidBundlerPluginError extends TypeError {
@@ -94,6 +99,7 @@ export function loadAndResolvePluginsForServe(
         onstart_promises_array,
         i === plugins.length - 1,
         false,
+        isDevServer,
         runSetupFn,
       ] satisfies Parameters<typeof runSetupFunction>);
     }
@@ -109,6 +115,49 @@ export function loadAndResolvePluginsForServe(
   })(plugins, bunfig_folder, runSetupFn, bundlerPlugin);
 
   return promiseResult;
+}
+
+export function runOnStartCallbacks(this: $Node.BundlerPlugin): Promise<void> | void {
+  const callbacks = this.$onStartCallbacks;
+  if (!callbacks) {
+    return;
+  }
+  const promises: Promise<$Node.BundlerPlugin.Messages | undefined>[] = [];
+  for (const callback of callbacks) {
+    try {
+      const promise = Promise.$resolve(callback());
+      $pokePromiseAsHandled(promise);
+      $arrayPush(promises, promise);
+    } catch (error) {
+      const promise = Promise.$reject(error);
+      $pokePromiseAsHandled(promise);
+      $arrayPush(promises, promise);
+    }
+  }
+  if (promises.length > 0) {
+    return Promise.allSettled(promises).$then(results => {
+      const messages: Required<$Node.BundlerPlugin.Messages> = { errors: [], warnings: [] };
+      for (const result of results) {
+        if (result.status === "rejected") {
+          throw result.reason;
+        }
+        if ($isObject(result.value)) {
+          const { errors, warnings } = result.value;
+          if ($isJSArray(errors)) for (const error of errors) $arrayPush(messages.errors, error);
+          if ($isJSArray(warnings)) for (const warning of warnings) $arrayPush(messages.warnings, warning);
+        }
+      }
+      if (messages.errors.length || messages.warnings.length) {
+        const buildMessages = $bindgen("bundler_plugin.bind.ts", "toBuildMessages")(messages) as BuildMessage[];
+        if (messages.errors.length) {
+          let text = "Bundle failed";
+          for (const message of buildMessages) text += "\n" + message.message;
+          throw new AggregateError(buildMessages, text);
+        }
+        for (const warning of buildMessages) console.warn(warning);
+      }
+    });
+  }
 }
 
 export function runOnEndCallbacks(
@@ -179,7 +228,8 @@ export function runOnEndCallbacks(
  * The `setup` function may define `onLoad`, `onResolve`, `onBeforeParse`, `onStart` callbacks.
  * Those callbacks will be added to the `BundlerPlugin` via cpp functions like `.addFilter()` (see JSBundlerPlugin.cpp)
  *
- * Any `onStart()` callbacks are invoked here and their promises appended to the `promises` array parameter.
+ * Dev server `onStart()` callbacks are retained for the native bundle preparation barrier.
+ * Other `onStart()` callbacks are invoked here and their promises appended to the `promises` array parameter.
  * The `promises` parameter remains undefined if no `onStart()` callbacks are defined.
  * It is a promise if the plugin before has not finished: then `setup` runs once it has.
  */
@@ -190,10 +240,13 @@ export function runSetupFunction(
   promises: Promise<Promise<unknown>[] | undefined> | Promise<unknown>[] | undefined,
   is_last: boolean,
   isBake: boolean,
+  isDevServer: boolean,
   runSetupFn: AnyFunction,
 ): Promise<Promise<unknown>[] | undefined> | Promise<unknown>[] | undefined {
   if ($isPromise<Promise<unknown>[] | undefined>(promises)) {
-    return promises.$then(promises => runSetupFn.$call(this, setup, config, promises, is_last, isBake, runSetupFn));
+    return promises.$then(promises =>
+      runSetupFn.$call(this, setup, config, promises, is_last, isBake, isDevServer, runSetupFn),
+    );
   }
   type OnLoadCallback = $Node.BundlerPlugin.OnLoadCallback;
   type OnResolveCallback = $Node.BundlerPlugin.OnResolveCallback;
@@ -307,11 +360,17 @@ export function runSetupFunction(
   }
 
   function onStart(this: PluginBuilderExt, callback: $Node.BundlerPlugin.OnStartCallback): PluginBuilderExt {
-    if (isBake) {
+    if (isBake && !isDevServer) {
       throw new TypeError("onStart() is not supported in Bake yet");
     }
     if (!$isCallable(callback)) {
       throw new TypeError("callback must be a function");
+    }
+
+    if (isDevServer) {
+      self.$onStartCallbacks ??= [];
+      $arrayPush(self.$onStartCallbacks, callback);
+      return this;
     }
 
     const ret = callback();
@@ -808,9 +867,15 @@ export function runOnLoadPlugins(
   const defaultLoader = $LoaderIdToLabel[defaultLoaderId];
 
   const generateDefer = () => this.generateDeferPromise(internalID);
-  const answer = (contents: string | ArrayBufferView | null, loaderId: number | null, resolveDir: string | null) => {
+  const answer = (
+    contents: string | ArrayBufferView | null,
+    loaderId: number | null,
+    resolveDir: string | null,
+    watchFiles?: string[],
+    watchDirs?: string[],
+  ) => {
     this.pendingRequests[graph].$delete(internalID);
-    this.onLoadAsync(internalID, contents, loaderId, resolveDir);
+    this.onLoadAsync(internalID, contents, loaderId, resolveDir, watchFiles, watchDirs);
   };
   this.runRequest(internalID, graph, path, async () => {
     var results = this.onLoad!.$get(namespace);
@@ -920,10 +985,17 @@ export function runOnLoadPlugins(
           throw new TypeError('onLoad plugins must return a "resolveDir" without null bytes');
         }
 
+        const { watchFiles, watchDirs } = result;
         const returnedData = result.pluginData;
         if (returnedData !== undefined) this.storePluginData(internalID, returnedData);
 
-        answer(contents, chosenLoader, resolveDir ? require("node:path").resolve(resolveDir) : "");
+        answer(
+          contents,
+          chosenLoader,
+          resolveDir ? require("node:path").resolve(resolveDir) : "",
+          watchFiles,
+          watchDirs,
+        );
         return null;
       }
     }

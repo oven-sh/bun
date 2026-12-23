@@ -7,8 +7,8 @@ use core::sync::atomic::AtomicPtr;
 /// `DevServer.HotReloadEvent` — produced by the watcher thread.
 #[derive(Default)]
 pub(crate) struct HotReloadEvent {
-    files: StringArrayHashMap<()>,
-    dirs: StringArrayHashMap<()>,
+    pub(super) files: StringArrayHashMap<()>,
+    pub(super) dirs: StringArrayHashMap<bun_watcher::Op>,
     /// NUL-joined absolute paths.
     extra_files: Vec<u8>,
 }
@@ -114,13 +114,15 @@ impl HotReloadEvent {
             self.files.put(rest_extra, ());
         }
 
+        dev.plugin_watchers
+            .invalidate(self, &dev.bun_watcher, &dev.directory_watchers);
         let changed_file_paths = self.files.keys();
         dev.graphs
             .server
-            .invalidate(changed_file_paths, entry_points);
+            .invalidate(changed_file_paths, entry_points, &dev.plugin_watchers);
         dev.graphs
             .client
-            .invalidate(changed_file_paths, entry_points);
+            .invalidate(changed_file_paths, entry_points, &dev.plugin_watchers);
 
         if entry_points.set.count() == 0 {
             bun_core::debug_warn!("nothing to bundle");
@@ -170,11 +172,16 @@ impl HotReloadEvent {
 
     /// Records a changed directory (and, when present, the changed entry
     /// within it) in the pending hot-reload event (deduplicated).
-    pub(crate) fn append_dir(&mut self, dir_path: &[u8], maybe_sub_path: Option<&[u8]>) {
+    pub(crate) fn append_dir(
+        &mut self,
+        dir_path: &[u8],
+        maybe_sub_path: Option<&[u8]>,
+        op: bun_watcher::Op,
+    ) {
         if dir_path.is_empty() {
             return;
         }
-        self.dirs.insert(dir_path, ());
+        *self.dirs.entry_ref(dir_path).or_insert(op) |= op;
 
         let Some(sub_path) = maybe_sub_path else {
             return;
@@ -185,6 +192,14 @@ impl HotReloadEvent {
 
         let path = bun_paths::Path::from_parts(&[dir_path, sub_path]);
         self.extra_files.extend_from_slice(path.as_bytes_with_nul());
+    }
+
+    pub(crate) fn directory_entries_changed(&self, path: &[u8]) -> bool {
+        self.dirs.get(path).is_some_and(|op| {
+            op.intersects(
+                bun_watcher::Op::DIRECTORY_ENTRIES_CHANGED | bun_watcher::Op::WATCH_INVALIDATED,
+            )
+        })
     }
 }
 
@@ -219,6 +234,18 @@ impl PendingReloadEvent {
 
         if dev.current_bundle.is_some() || dev.plugin_state == PluginState::Pending {
             dev.next_bundle.has_reload_event = true;
+            if dev
+                .current_bundle
+                .as_ref()
+                .is_some_and(|bundle| matches!(bundle.state, BundleState::Preparing { .. }))
+            {
+                // Acknowledge queued changes while onStart holds the preparation barrier.
+                dev.publish(
+                    HmrTopic::TestingWatchSynchronization,
+                    &[MessageId::TestingWatchSynchronization.char(), 1],
+                    bun_uws::Opcode::Binary,
+                );
+            }
             return;
         }
 

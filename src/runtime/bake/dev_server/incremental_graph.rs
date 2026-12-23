@@ -624,6 +624,7 @@ impl DevServer {
         }
 
         self.remove_dependencies_for_file(file_index);
+        self.remove_client_plugin_watch_dependencies(file_index);
 
         // Free the key string and tombstone the slot. Cannot swap-remove since
         // FrameworkRouter / SerializedFailure / DirectoryWatchStore hold FileIndices into this graph.
@@ -1818,12 +1819,41 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
 
     /// `IncrementalGraph(side).invalidate` (spec :1589). Given a set of paths,
     /// mark the relevant files as stale and append them into `entry_points`.
-    pub(crate) fn invalidate(&mut self, paths: &[Box<[u8]>], entry_points: &mut EntryPointList) {
-        for path in paths {
-            let Some(index) = self.bundled_files.get_index(path) else {
+    pub(crate) fn invalidate(
+        &mut self,
+        paths: &[Box<[u8]>],
+        entry_points: &mut EntryPointList,
+        plugin_watchers: &super::plugin_watch_store::PluginWatchStore,
+    ) {
+        let mut pending: Vec<usize> = paths
+            .iter()
+            .filter_map(|path| self.bundled_files.get_index(path))
+            .collect();
+        let mut seen = ArrayHashMap::<usize, ()>::default();
+        while let Some(index) = pending.pop() {
+            if seen.insert(index, ()).is_some() {
                 continue;
-            };
+            }
             self.mark_stale(index);
+            if plugin_watchers.is_virtual(&self.bundled_files.keys()[index], SIDE) {
+                plugin_watchers.append_entry_points(
+                    &self.bundled_files.keys()[index],
+                    SIDE,
+                    matches!(
+                        self.bundled_files.values()[index].content,
+                        Content::CssRoot(_)
+                    ),
+                    entry_points,
+                );
+                // Virtual graph keys are module identities, not file entrypoints.
+                let mut it = self.edge_lists[index].first_dep;
+                while let Some(edge_index) = it {
+                    let edge = self.edges[edge_index.get() as usize];
+                    pending.push(edge.dependency.get() as usize);
+                    it = edge.next_dependency;
+                }
+                continue;
+            }
             // Store the graph-owned key, not the incoming `path` (which may be
             // freed before `entry_points` is consumed).
             let owned_path = &self.bundled_files.keys()[index];

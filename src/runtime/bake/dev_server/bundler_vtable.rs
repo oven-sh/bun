@@ -32,6 +32,14 @@ bun_bundler::link_impl_DevServerHandle! {
             (*this).track_resolution_failure(import_source, specifier, kind, resolved_in, renderer, loader);
             Ok(())
         },
+        replace_plugin_watch_dependencies(module, graph, is_virtual, files, dirs) => {
+            (*this).replace_plugin_watch_dependencies(module, graph, is_virtual, files, dirs);
+            Ok(())
+        },
+        track_plugin_entry_point(module, graph, original_path, is_html) => {
+            (*this).track_plugin_entry_point(module, graph, original_path, is_html);
+            Ok(())
+        },
         is_file_cached(abs_path, side) => {
             (*this).is_file_cached(abs_path, side).map(|e| {
                 use bun_bundler::bake_types::CacheKind;
@@ -48,7 +56,10 @@ bun_bundler::link_impl_DevServerHandle! {
         asset_hash(abs_path) => (*this).graphs.assets.get_hash(abs_path),
         finish_async_bundle(bv2) => {
             let current_bundle = (*this).current_bundle.as_mut().expect("infallible: bundle active");
-            let start_data = core::mem::take(&mut current_bundle.start_data);
+            let BundleState::Running { start_data, .. } = &mut current_bundle.state else {
+                unreachable!("only a running bundle can finish")
+            };
+            let start_data = core::mem::take(start_data);
             let handle = bun_bundler::dispatch::DevServerHandle::of(this);
             let mut had_sent_hmr_event = false;
             let finalized = (*bv2).finish_from_bake_dev_server(&handle, start_data, &mut had_sent_hmr_event)?;

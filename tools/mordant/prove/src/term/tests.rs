@@ -3,7 +3,8 @@
 use super::*;
 use crate::evaluate::{Definition, Evaluator};
 use crate::obligations::{Fact, Goal, GoalKind, Obligations};
-use crate::{Options, RefusalKind};
+use crate::refusal::Failure;
+use crate::{Options, Why};
 
 #[derive(Clone, PartialEq, Debug)]
 enum Value {
@@ -438,7 +439,7 @@ fn solver_never_proves_a_wrong_value() {
                     kind: GoalKind::Required,
                     at: goals.len() as u32,
                     clause: None,
-                    message: String::new(),
+                    failure: Failure::Assertion,
                 });
             }
         }
@@ -455,9 +456,9 @@ fn solver_never_proves_a_wrong_value() {
             &options,
         );
         assert!(
-            left.iter().all(|it| it.kind != RefusalKind::Unsupported),
+            left.iter().all(|it| !matches!(it.why, Why::Solver(_))),
             "{}",
-            left[0].message
+            left[0].why
         );
         assert_eq!(
             left.iter().filter(|it| it.at % 2 == 1).count(),
@@ -507,7 +508,7 @@ fn solver_never_refutes_an_evaluation() {
                     kind: GoalKind::Required,
                     at: goals.len() as u32,
                     clause: None,
-                    message: String::new(),
+                    failure: Failure::Assertion,
                 });
             }
         }

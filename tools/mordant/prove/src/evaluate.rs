@@ -2,6 +2,7 @@
 use crate::big::Big;
 use crate::bits::bits_of;
 use crate::obligations::{GoalKind, Obligations};
+use crate::refusal::Failure;
 use crate::sorts::range;
 use crate::term::{FALSE, Op, Sort, TRUE, Term, Terms};
 use std::collections::HashMap;
@@ -44,8 +45,9 @@ pub fn decide(obligations: &mut Obligations) -> usize {
         };
         goal.claim = obligations.terms.bool(holds);
         proved += usize::from(holds);
-        let index = evaluator.failing_index.take().filter(|_| !holds);
-        (goal.message).extend(index.map(|it| format!(": a `forall` is false for {it}")));
+        if let Some(index) = evaluator.failing_index.take().filter(|_| !holds) {
+            goal.failure = Failure::AtIndex(Box::new(goal.failure.clone()), index);
+        }
     }
     proved
 }

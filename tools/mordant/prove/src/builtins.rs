@@ -1,7 +1,9 @@
 //! Built-in models, matched by path: `mordant_ghost`, intrinsics, and the parts of std that use raw
 //! memory.
+use crate::construct::Construct;
 use crate::evaluate::Definition;
 use crate::ir::{Arithmetic, FnId, FnKind, Function, Kind, TyId};
+use crate::refusal::Failure;
 use crate::run::{Outcome, Run};
 use crate::sorts::{GHOST, View};
 use crate::term::{Op, Sort, TRUE, Term};
@@ -19,16 +21,9 @@ impl<'a> Run<'a> {
                 })?;
                 self.stack.pop();
                 for side_condition in side_conditions {
-                    self.require(
-                        state,
-                        side_condition.claim,
-                        "computing this value may panic",
-                        None,
-                    );
+                    self.require(state, side_condition.claim, Failure::ValuePanics, None);
                 }
-                return self
-                    .read(value, "an expression that always panics")
-                    .map(Some);
+                return self.read(value, Construct::PanickingExpression).map(Some);
             }
             if function.blocks.is_some() && function.item != "__kept" {
                 return Ok(None);
@@ -75,7 +70,7 @@ impl<'a> Run<'a> {
                 Some(from) if side_condition.is_measure => {
                     self.side_condition(state, from, claim, true)
                 }
-                _ => _ = self.require(state, claim, "the closure may panic", None),
+                _ => _ = self.require(state, claim, Failure::ClosurePanics, None),
             }
         }
         Ok((at, inside, value.map(|it| self.term(&it)).transpose()?))
@@ -149,11 +144,11 @@ impl<'a> Run<'a> {
                     self.defining.take(),
                 );
                 let counts = self.terms.le(zero, count);
-                self.require(state, counts, "computing this value may panic", None);
+                self.require(state, counts, Failure::ValuePanics, None);
                 let (at, _, value) =
                     self.for_arbitrary(state, zero, count, &args[1], types[1].0)?;
                 self.defining = defining;
-                let value = self.read(value, "a `from_fn` closure that always panics")?;
+                let value = self.read(value, Construct::PanickingFromFn)?;
                 let View::List {
                     item: Some(item), ..
                 } = self.view(result)
@@ -202,7 +197,7 @@ impl<'a> Run<'a> {
                 )));
             }
             "same" if self.is_opaque(types[0].0) => {
-                return self.unsupported("comparing cells or pointers");
+                return self.unsupported(Construct::ComparedCells);
             }
             _ => {}
         }
@@ -225,7 +220,7 @@ impl<'a> Run<'a> {
             }
             _ => TRUE,
         };
-        self.require(state, is_defined, "computing this value may panic", None);
+        self.require(state, is_defined, Failure::ValuePanics, None);
         if let ("at", &[list, at]) = (function.item.as_str(), &args[..]) {
             let found = self.terms.at(list, at);
             self.assume_item(state, result, found);
@@ -253,7 +248,7 @@ impl<'a> Run<'a> {
                 let sort = self.sort(result)?;
                 self.terms.empty(sort)
             }
-            _ => return self.unsupported(format!("`{}` in this position", function.path)),
+            _ => return self.unsupported(Construct::MisplacedBuiltin(function.path.clone())),
         }))
     }
 
@@ -302,7 +297,7 @@ impl<'a> Run<'a> {
             "saturating_sub" => Arithmetic::Sub,
             _ => return Ok(None),
         };
-        let (least, most) = self.read(self.range_of(ty), "saturating arithmetic on this type")?;
+        let (least, most) = self.read(self.range_of(ty), Construct::SaturatingArithmetic)?;
         let exact = if step == Arithmetic::Add {
             self.terms.add(a, b)
         } else {
@@ -379,7 +374,7 @@ impl<'a> Run<'a> {
         }
         Ok(Some(match function.path.as_str() {
             "alloc::boxed::Box::<T>::new" if self.contains_borrow(result) => {
-                return self.unsupported("a `Box` that contains a `&mut`");
+                return self.unsupported(Construct::BoxOfBorrow);
             }
             "core::intrinsics::likely"
             | "core::intrinsics::unlikely"
@@ -408,7 +403,7 @@ impl<'a> Run<'a> {
                 let range = [self.term(&args[0])?, self.term(&args[1])?];
                 let (at, _, test) =
                     self.for_arbitrary(state, range[0], range[1], &args[2], types[2].0)?;
-                let test = self.read(test, "a closure that always panics")?;
+                let test = self.read(test, Construct::PanickingClosure)?;
                 Val::Term(self.lifted(
                     "first_where",
                     Sort::Int,
@@ -445,7 +440,7 @@ impl<'a> Run<'a> {
                 let range = [self.term(&args[0])?, self.term(&args[1])?];
                 let (at, _, test) =
                     self.for_arbitrary(state, range[0], range[1], &args[2], types[2].0)?;
-                let test = self.read(test, "a closure that always panics")?;
+                let test = self.read(test, Construct::PanickingClosure)?;
                 Val::Term(self.lifted(
                     "behind_last_where",
                     Sort::Int,

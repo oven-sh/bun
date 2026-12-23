@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use mordant_prove::Construct;
 use rustc_ast::attr::AttributeExt;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, DefIndex};
@@ -14,7 +15,8 @@ use rustc_middle::ty::{
 };
 use rustc_span::Symbol;
 
-use super::{Lowering, Unsupported, origin, path};
+use super::super::rejection::{Rejection, refuse};
+use super::{Lowering, origin, path};
 
 pub(super) struct Model {
     item: DefId,
@@ -49,8 +51,11 @@ pub(super) fn load(tcx: TyCtxt<'_>) -> HashMap<DefId, Rc<Model>> {
         }
     }
     for (gone, model) in by_path.iter().filter(|it| Rc::strong_count(it.1) == 1) {
-        let why = format!("this toolchain's standard library has no `{gone}` to model");
-        tcx.dcx().span_err(tcx.def_span(model.item), why);
+        refuse(
+            tcx,
+            tcx.def_span(model.item),
+            Rejection::NothingToModel(gone),
+        );
     }
     models
 }
@@ -104,11 +109,9 @@ impl<'tcx> Lowering<'tcx> {
     }
 
     /// Fails for a type that has a model, because the model has different fields.
-    pub(super) fn check_fields_visible(&self, of: Ty<'tcx>) -> Result<(), Unsupported> {
+    pub(super) fn check_fields_visible(&self, of: Ty<'tcx>) -> Result<(), Construct> {
         match of.ty_adt_def().and_then(|it| self.models.get(&it.did())) {
-            Some(_) => Err(Unsupported(
-                "the fields of a standard library type that the prover replaces with a model",
-            )),
+            Some(_) => Err(Construct::FieldsOfModel),
             None => Ok(()),
         }
     }

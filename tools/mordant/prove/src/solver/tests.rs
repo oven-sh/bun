@@ -9,7 +9,7 @@ fn goal(path: Vec<Term>, claim: Term, facts: usize, kind: GoalKind, at: u32) -> 
         kind,
         at,
         clause: None,
-        message: format!("goal {at}"),
+        failure: Failure::Assertion,
     }
 }
 
@@ -26,7 +26,7 @@ pub(super) fn options() -> Options {
 fn refused(obligations: Obligations) -> Vec<(u32, String)> {
     verify(obligations, "test", &options())
         .into_iter()
-        .map(|it| (it.at, format!("{} {}", it.message, it.input)))
+        .map(|it| (it.at, format!("{:?}", it.why)))
         .collect()
 }
 

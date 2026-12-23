@@ -22,6 +22,7 @@ use rustc_span::{Span, sym};
 use rustc_trait_selection::infer::InferCtxtExt;
 
 use super::lower::origin;
+use super::rejection::{Rejection, refuse};
 use super::{limited, record, visit_type};
 
 pub(super) fn roots(tcx: TyCtxt<'_>) -> Vec<Instance<'_>> {
@@ -31,7 +32,7 @@ pub(super) fn roots(tcx: TyCtxt<'_>) -> Vec<Instance<'_>> {
     if let Some((main, _)) = tcx.entry_fn(())
         && requires(tcx, main)
     {
-        refuse(tcx, tcx.def_span(main), "`main` can't have a `requires`");
+        refuse(tcx, tcx.def_span(main), Rejection::RequiresOnMain);
     }
     let bodies = || tcx.hir_body_owners().map(LocalDefId::to_def_id);
     let owners = || bodies().filter(|&it| tcx.def_kind(it) != DefKind::GlobalAsm);
@@ -67,15 +68,13 @@ fn is_root(tcx: TyCtxt<'_>, def: DefId, in_normal_build: bool) -> bool {
         .filter_map(|it| first_obligation(tcx, def, it, Calls::Count))
         .next()
     {
-        let why = "`prove` can't check a `requires` or an invariant inside a constant yet";
-        refuse(tcx, at, why);
+        refuse(tcx, at, Rejection::ObligationInConstant);
     }
     if !runs(tcx, def) {
         return false;
     }
     if !tcx.is_closure_like(def) && is_changed_after_attributes(tcx, def) {
-        let why = "a macro changed this after a `mordant` attribute was expanded. Put it above";
-        refuse(tcx, tcx.def_span(def), why);
+        refuse(tcx, tcx.def_span(def), Rejection::ChangedAfterAttribute);
     }
     let has = |keyword| markers(tcx, def).any(|it| it.0 == keyword);
     // A bare `trusted` waives what its calls require. If it touches a type with an invariant, its
@@ -92,18 +91,18 @@ fn is_root(tcx: TyCtxt<'_>, def: DefId, in_normal_build: bool) -> bool {
         if !in_normal_build || first_obligation.is_none() && !has_clauses {
             return false;
         }
-        "`prove` can't check a `requires` or an invariant inside a closure yet"
+        Rejection::ObligationInClosure
     } else if origin::is_invariant(tcx, def) || first_obligation.is_none() && !has_clauses {
         return false;
     } else if tcx.generics_of(def).requires_monomorphization(tcx) {
-        "`prove` doesn't support generic functions yet"
+        Rejection::GenericFunction
     } else if in_normal_build && has(Keyword::Requires) && is_called_from_outside(tcx, def) {
-        "`requires` isn't allowed on what is exported to C, part of a trait, or `pub` in a crate without `publish = false`, because those callers aren't checked"
+        Rejection::RequiresOnExport
     } else if !in_normal_build && has(Keyword::Trusted) && has(Keyword::Ensures) {
-        "a lemma can't be `trusted`"
+        Rejection::TrustedLemma
     } else if !in_normal_build && has(Keyword::Trusted) && may_share_state_between_threads(tcx, def)
     {
-        "another thread may change the state of this type, because it is generic, `Send` or `Sync`"
+        Rejection::SharedBetweenThreads
     } else {
         return true;
     };
@@ -141,10 +140,6 @@ fn may_share_state_between_threads(tcx: TyCtxt<'_>, def: DefId) -> bool {
             && (of.has_param()
                 || traits.any(|it| context.type_implements_trait(it, [of], params).may_apply()))
     })
-}
-
-pub(super) fn refuse(tcx: TyCtxt<'_>, at: Span, why: &'static str) {
-    tcx.dcx().span_err(at, why);
 }
 
 /// The clauses in a body, each with its closure.
@@ -235,19 +230,16 @@ fn check_item(tcx: TyCtxt<'_>, item: LocalDefId) {
                     || tcx.generics_of(def).requires_monomorphization(tcx)
                     || super::lower::reaches_cell(tcx, tcx.type_of(def).skip_binder()))
             {
-                let why = "other crates can write this and break the invariant. Make it private. If the type isn't generic and has no cell, `publish = false` also works";
-                refuse(tcx, tcx.def_span(part), why);
+                refuse(tcx, tcx.def_span(part), Rejection::WritableByOtherCrates);
             }
             if super::lower::may_contain_cell_or_mut_ref(tcx, tcx.type_of(def).skip_binder()) {
-                let why = "`prove` doesn't support invariants on types that may contain a cell or a `&mut` yet";
-                refuse(tcx, tcx.def_span(def), why);
+                refuse(tcx, tcx.def_span(def), Rejection::InvariantWithCell);
             }
         }
         DefKind::Impl { .. } if !origin::in_normal_build(tcx, def) => {
             let of = tcx.type_of(def).skip_binder().ty_adt_def();
             if of.is_none_or(|it| origin::in_normal_build(tcx, it.did())) {
-                let why = "this isn't allowed in a `#[cfg(proof)]` module, because it could change what ordinary code means";
-                refuse(tcx, tcx.def_span(def), why);
+                refuse(tcx, tcx.def_span(def), Rejection::ChangesOrdinaryCode);
             }
         }
         DefKind::Impl { of_trait: true } if tcx.impl_trait_header(def).safety.is_unsafe() => {
@@ -260,24 +252,20 @@ fn check_item(tcx: TyCtxt<'_>, item: LocalDefId) {
                     || (of.ty_adt_def())
                         .is_none_or(|it| origin::invariants(tcx, it.did()).next().is_some()))
             {
-                let why =
-                    "this `unsafe impl` may let safe code create a value that breaks an invariant";
-                refuse(tcx, tcx.def_span(def), why);
+                refuse(tcx, tcx.def_span(def), Rejection::UnsafeImpl);
             }
         }
         DefKind::Fn | DefKind::AssocFn
             if find_attr!(tcx, item, Inline(InlineAttr::Force { .. }, _)) =>
         {
-            let why = "forced inlining would hide this function from `prove`";
-            refuse(tcx, tcx.def_span(def), why);
+            refuse(tcx, tcx.def_span(def), Rejection::ForcedInline);
         }
         // A private one can define an exported `macro_rules!`, which inherits its access.
         DefKind::Macro(_)
             if !tcx.hir_expect_item(item).expect_macro().1.macro_rules
                 || find_attr!(tcx, item, RustcMacroTransparency(_)) =>
         {
-            let why = "this kind of macro can let other crates reach private items";
-            refuse(tcx, tcx.def_span(def), why);
+            refuse(tcx, tcx.def_span(def), Rejection::MacroExposesPrivateItems);
         }
         _ => {}
     }
@@ -411,8 +399,7 @@ impl<'tcx> ObligationFinder<'_, 'tcx> {
         let mut parts = parts.filter_map(|it| it.as_type());
         if parts.any(|it| matches!(*it.kind(), ty::FnDef(it, _) if self.has_caller_obligation(it)))
         {
-            let why = "this has a `requires` or builds a type with an invariant, so it can only be called directly";
-            refuse(self.tcx, at, why);
+            refuse(self.tcx, at, Rejection::ObligationAsValue);
         }
     }
 
@@ -435,8 +422,7 @@ impl<'tcx> Visitor<'tcx> for ObligationFinder<'_, 'tcx> {
                 .any(|it| origin::invariants(tcx, it.did()).next().is_some())
             && reflects(tcx, item.def_id(), &mut HashSet::new())
         {
-            let why = "this exposes the fields of a type with an invariant through reflection";
-            refuse(tcx, constant.span, why);
+            refuse(tcx, constant.span, Rejection::Reflection);
         }
         let ty::FnDef(def, _) = *ty.kind() else {
             if self.mentions_invariant(ty) {
@@ -452,11 +438,7 @@ impl<'tcx> Visitor<'tcx> for ObligationFinder<'_, 'tcx> {
         } else if origin::keyword_of_marker(tcx, def).is_some()
             && origin::keyword_of_call(tcx, def, self.body.source_info(at).span).is_none()
         {
-            refuse(
-                tcx,
-                constant.span,
-                "don't call this directly. Use the attribute",
-            );
+            refuse(tcx, constant.span, Rejection::MarkerCalledDirectly);
         }
     }
 

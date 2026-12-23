@@ -1,10 +1,12 @@
 //! Symbolic execution of bodies, which collects the proof obligations.
 use crate::big::Big;
-use crate::budget::{TOO_LARGE, spend};
+use crate::budget::spend;
 use crate::cells::By;
+use crate::construct::Construct;
 use crate::graph::{Graph, Role, Shape, types_along};
 use crate::ir::*;
 use crate::obligations::{Fact, Goal, GoalKind, Termination};
+use crate::refusal::Failure;
 use crate::sorts::{GHOST, Question, View, big};
 use crate::term::{FALSE, Sort, TRUE, Term, Terms};
 use crate::value::{Selector, State, Val, may_be_unset};
@@ -15,13 +17,13 @@ use std::sync::Arc;
 
 pub struct Unsupported {
     pub at: SpanId,
-    pub what: String,
+    pub what: Construct,
     /// The functions that were entered to get there, outermost first.
     pub calls: Vec<String>,
 }
 
 pub fn too_large(at: SpanId) -> Unsupported {
-    let (what, calls) = (TOO_LARGE.to_string(), vec![]);
+    let (what, calls) = (Construct::TooManySteps, vec![]);
     Unsupported { at, what, calls }
 }
 
@@ -136,16 +138,14 @@ pub enum Location {
 }
 
 impl<'a> Run<'a> {
-    pub fn unsupported<T>(&self, what: impl Into<String>) -> Outcome<T> {
-        let (what, called) = (
-            what.into(),
-            self.stack.iter().map(|&it| &self.program.fns[it]),
-        );
-        let written = called.rev().take_while(|it| it.is_std).last();
-        let inside = written.map_or(String::new(), |it| format!(", inside `{}`", it.path));
+    pub fn unsupported<T>(&self, what: Construct) -> Outcome<T> {
+        let called = self.stack.iter().map(|&it| &self.program.fns[it]);
         Err(Unsupported {
             at: self.at,
-            what: format!("not supported by `prove`: {what}{inside}"),
+            what: match called.rev().take_while(|it| it.is_std).last() {
+                Some(written) => Construct::Inside(Box::new(what), written.path.clone()),
+                None => what,
+            },
             calls: (self.stack.iter().map(|&it| &self.program.fns[it]))
                 .filter(|it| it.kind != FnKind::Closure)
                 .map(|it| it.path.clone())
@@ -153,7 +153,7 @@ impl<'a> Run<'a> {
         })
     }
 
-    pub fn read<T>(&self, found: Option<T>, what: &str) -> Outcome<T> {
+    pub fn read<T>(&self, found: Option<T>, what: Construct) -> Outcome<T> {
         found.map_or_else(|| self.unsupported(what), Ok)
     }
 
@@ -161,7 +161,7 @@ impl<'a> Run<'a> {
         if let Val::Term(term) = value {
             Ok(*term)
         } else {
-            self.unsupported("a value that contains a `&mut` or was moved")
+            self.unsupported(Construct::MovedValue)
         }
     }
 
@@ -188,10 +188,10 @@ impl<'a> Run<'a> {
         state: &State,
         claim: Term,
         kind: GoalKind,
-        message: &str,
+        failure: Failure,
         clause: Option<SpanId>,
     ) {
-        let (path, facts, message) = (state.path.clone(), self.facts.len(), message.to_string());
+        let (path, facts) = (state.path.clone(), self.facts.len());
         self.goals.push(Goal {
             path,
             claim,
@@ -199,8 +199,13 @@ impl<'a> Run<'a> {
             kind,
             at: self.at,
             clause,
-            message,
+            failure,
         });
+    }
+
+    pub fn candidate(&mut self, state: &State, claim: Term, number: usize) {
+        let kind = GoalKind::Candidate(number);
+        self.goal(state, claim, kind, Failure::Candidate, None);
     }
 
     pub fn side_condition(&mut self, state: &State, from: usize, claim: Term, is_measure: bool) {
@@ -218,7 +223,7 @@ impl<'a> Run<'a> {
         &mut self,
         state: &mut State,
         claim: Term,
-        message: &str,
+        failure: Failure,
         clause: Option<SpanId>,
     ) -> bool {
         if claim == TRUE || state.holds(claim) {
@@ -228,8 +233,11 @@ impl<'a> Run<'a> {
             self.side_condition(state, from, claim, false);
             return state.enter(&mut self.terms, claim);
         }
-        let message = format!("{message}{}", self.why_unknown(state, claim));
-        self.goal(state, claim, GoalKind::Required, &message, clause);
+        let failure = match self.why_unknown(state, claim) {
+            Some(cause) => Failure::Because(Box::new(failure), cause),
+            None => failure,
+        };
+        self.goal(state, claim, GoalKind::Required, failure, clause);
         self.assume(state, claim);
         state.known.push(claim);
         claim != FALSE
@@ -241,15 +249,15 @@ impl<'a> Run<'a> {
         &mut self,
         state: &mut State,
         claim: Term,
-        message: &str,
+        failure: Failure,
     ) -> Outcome<()> {
         if self.may_panic() && claim != TRUE && !state.holds(claim) {
             if self.model_conditions == ModelConditions::Avoided {
-                return self.unsupported(message);
+                return self.unsupported(Construct::BeyondModel(failure));
             }
             self.model_conditions = ModelConditions::Required;
         }
-        self.require(state, claim, message, None);
+        self.require(state, claim, failure, None);
         Ok(())
     }
 
@@ -259,9 +267,9 @@ impl<'a> Run<'a> {
     }
 
     /// A run-time check that panics on failure.
-    pub fn pass(&mut self, state: &mut State, test: Term, message: &str) -> Outcome<bool> {
+    pub fn pass(&mut self, state: &mut State, test: Term, failure: Failure) -> Outcome<bool> {
         if !self.may_panic() {
-            return Ok(self.require(state, test, message, None));
+            return Ok(self.require(state, test, failure, None));
         }
         let (mut failed, fails) = (state.clone(), self.terms.not(test));
         if failed.enter(&mut self.terms, fails) {
@@ -335,7 +343,7 @@ impl<'a> Run<'a> {
 
     pub fn fresh(&mut self, state: &State, name: &str, ty: TyId) -> Outcome<Term> {
         if self.pure.is_some() {
-            return self.unsupported("an operation with an unknown result in an attribute, a specification function or a closure passed to `any`, `all` or `position`");
+            return self.unsupported(Construct::UnknownInProof);
         }
         let sort = self.sort(ty)?;
         let value = self.terms.unknown(name, sort);
@@ -345,19 +353,13 @@ impl<'a> Run<'a> {
 
     pub fn load(&mut self, state: &State, borrow: &Val) -> Outcome<Val> {
         let found = state.load(&mut self.terms, borrow);
-        self.read(
-            found,
-            "a read through a reference that the prover lost track of",
-        )
+        self.read(found, Construct::ReadThroughLost)
     }
 
     pub fn store(&mut self, state: &mut State, borrow: &Val, new: Val) -> Outcome<()> {
         self.before_write(state, borrow);
         let done = state.store(&mut self.terms, borrow, new);
-        self.read(
-            done,
-            "a write through a reference that the prover lost track of",
-        )
+        self.read(done, Construct::WriteThroughLost)
     }
 
     fn get(&mut self, state: &State, location: &Location) -> Outcome<Val> {
@@ -394,7 +396,7 @@ impl<'a> Run<'a> {
                         && !frame.is_box_pointer(place.local)
                         && !has_memory
                     {
-                        return self.unsupported("dereferencing a raw pointer");
+                        return self.unsupported(Construct::DerefOfRawPointer);
                     }
                     let value = self.get(state, &location)?;
                     (location, ty) = match (&self.program.types[ty].kind, value) {
@@ -408,7 +410,7 @@ impl<'a> Run<'a> {
                             &(Kind::Ref { to, .. } | Kind::Ptr { to, .. }),
                             borrow @ (Val::Borrow(_) | Val::Either(..)),
                         ) => (Location::At(borrow), to),
-                        _ => return self.unsupported("dereferencing a raw pointer"),
+                        _ => return self.unsupported(Construct::DerefOfRawPointer),
                     };
                     continue;
                 }
@@ -418,10 +420,10 @@ impl<'a> Run<'a> {
                 }
                 Projection::Field(1, inner) if self.is_maybe_uninit(ty) => {
                     if !matches!(self.get(state, &location)?, Val::Parts(_)) {
-                        return self.unsupported("reading a `MaybeUninit`");
+                        return self.unsupported(Construct::ReadOfMaybeUninit);
                     }
                     let View::Fields(held) = self.view(inner) else {
-                        return self.unsupported("this use of `MaybeUninit`");
+                        return self.unsupported(Construct::UseOfMaybeUninit);
                     };
                     (ty, in_maybe_uninit) = (held[0], true);
                     Selector::Part(0, 0)
@@ -434,12 +436,12 @@ impl<'a> Run<'a> {
                 Projection::Field(at, inner) => {
                     if !matches!(self.view(ty), View::Fields(_) | View::Enum(_)) {
                         return self
-                            .unsupported(format!("a field of `{}`", self.program.types[ty].name));
+                            .unsupported(Construct::FieldOf(self.program.types[ty].name.clone()));
                     }
                     ty = inner;
                     Selector::Part(std::mem::take(&mut case), at as u32)
                 }
-                _ if self.is_handle(ty) => return self.unsupported("this index expression"),
+                _ if self.is_handle(ty) => return self.unsupported(Construct::Index),
                 _ => {
                     let list = self.get(state, &location)?;
                     let length = self.terms.length(self.term(&list)?);
@@ -464,12 +466,12 @@ impl<'a> Run<'a> {
                         _ => unreachable!(),
                     };
                     let inside = self.inside(from, to, length);
-                    self.require_defined(state, inside, "possible index out of bounds");
+                    self.require_defined(state, inside, Failure::IndexOutOfBounds);
                     let View::List {
                         item: Some(item), ..
                     } = self.view(ty)
                     else {
-                        return self.unsupported("this index expression");
+                        return self.unsupported(Construct::Index);
                     };
                     match to {
                         Some(to) => Selector::Slice(from, to),
@@ -490,7 +492,7 @@ impl<'a> Run<'a> {
                     .inner(&mut self.terms, selector)
                     .map(Location::Seen),
             };
-            location = self.read(next, "a field of a value that was moved")?;
+            location = self.read(next, Construct::FieldOfMovedValue)?;
         }
         Ok(location)
     }
@@ -518,7 +520,9 @@ impl<'a> Run<'a> {
     pub fn built(&mut self, ty: TyId, variant: usize, parts: Vec<Val>) -> Outcome<Val> {
         let contains_borrow = self.contains_borrow(ty);
         Ok(match self.view(ty) {
-            _ if !contains_borrow && self.is_handle(ty) => return self.unsupported("this value"),
+            _ if !contains_borrow && self.is_handle(ty) => {
+                return self.unsupported(Construct::Value);
+            }
             View::Fields(_) if contains_borrow => Val::Parts(Rc::new(parts)),
             View::Enum(adt) if contains_borrow => {
                 let mut cases = vec![None; adt.variants.len()];
@@ -534,17 +538,14 @@ impl<'a> Run<'a> {
                 let sort = self.sort(ty)?;
                 match (view, &self.program.types[ty].kind) {
                     (View::List { .. }, Kind::Adt(_)) => {
-                        return self.unsupported("building a `Vec` or slice from its raw parts");
+                        return self.unsupported(Construct::ListFromRawParts);
                     }
                     (View::List { .. }, _) => Val::Term(self.terms.items(sort, parts)),
                     _ => Val::Term(self.terms.build(sort, variant as u32, parts)),
                 }
             }
             _ => {
-                return self.unsupported(format!(
-                    "building a value of `{}`",
-                    self.program.types[ty].name
-                ));
+                return self.unsupported(Construct::ValueOf(self.program.types[ty].name.clone()));
             }
         })
     }
@@ -569,10 +570,7 @@ impl<'a> Run<'a> {
             _ if matches!(self.program.types[ty].kind, Kind::Array(_, 0)) => {
                 self.built(ty, 0, vec![])
             }
-            _ => self.unsupported(format!(
-                "a constant of type `{}`",
-                self.program.types[ty].name
-            )),
+            _ => self.unsupported(Construct::ConstantOf(self.program.types[ty].name.clone())),
         }
     }
 
@@ -617,7 +615,7 @@ impl<'a> Run<'a> {
                         captures: types, ..
                     } => types.clone(),
                     &(Kind::Array(item, _) | Kind::Slice(item)) => vec![item; parts.len()],
-                    _ => return self.unsupported("this constant"),
+                    _ => return self.unsupported(Construct::Constant),
                 };
                 let parts = parts
                     .iter()
@@ -626,10 +624,7 @@ impl<'a> Run<'a> {
                     .collect::<Outcome<_>>()?;
                 self.built(ty, *variant, parts)
             }
-            _ => self.unsupported(format!(
-                "a constant of type `{}`",
-                self.program.types[ty].name
-            )),
+            _ => self.unsupported(Construct::ConstantOf(self.program.types[ty].name.clone())),
         }
     }
 
@@ -661,14 +656,12 @@ impl<'a> Run<'a> {
                 Val::Uninit if self.program.types[place.ty].size == Some(0) => {
                     self.zero_sized(place.ty)
                 }
-                Val::Uninit | Val::Untracked => {
-                    self.unsupported("a value that the prover lost track of, such as a `&mut` that depends on a branch")
-                }
+                Val::Uninit | Val::Untracked => self.unsupported(Construct::LostValue),
                 Val::Borrow(_) | Val::Either(..)
                     if self.contract_types.is_some()
                         && matches!(self.program.types[place.ty].kind, Kind::Ptr { .. }) =>
                 {
-                    self.unsupported("a pointer to the contents of a `Box`")
+                    self.unsupported(Construct::PointerIntoBox)
                 }
                 value => Ok(value),
             },
@@ -720,7 +713,7 @@ impl<'a> Run<'a> {
                     }
                     Overflow::Undefined => {
                         let fits = self.terms.not(outside);
-                        self.require(state, fits, "an unchecked operation may overflow", None);
+                        self.require(state, fits, Failure::UncheckedOverflow, None);
                         state.decided(&mut self.terms, value)
                     }
                 }
@@ -729,11 +722,11 @@ impl<'a> Run<'a> {
                 let width = self.width(ty)?;
                 let is_zero = self.terms.eq(other, zero);
                 let not_zero = self.terms.not(is_zero);
-                self.require(state, not_zero, "possible division by zero", None);
+                self.require(state, not_zero, Failure::DivisionByZero, None);
                 let quotient = self.division(Binary::Div, width.1, one, other);
                 if width.1 {
                     let fits = self.fits(width, quotient);
-                    self.require(state, fits, "the division may overflow", None);
+                    self.require(state, fits, Failure::DivisionOverflow, None);
                 }
                 self.division(step, width.1, one, other)
             }
@@ -743,7 +736,7 @@ impl<'a> Run<'a> {
                     let fits = self
                         .terms
                         .within(Big::ZERO, other, i128::from(width.0 - 1).into());
-                    self.require(state, fits, "an unchecked shift may overflow", None);
+                    self.require(state, fits, Failure::UncheckedShiftOverflow, None);
                 }
                 self.shift(matches!(step, Binary::Shl { .. }), width, one, other)
             }
@@ -792,8 +785,8 @@ impl<'a> Run<'a> {
             (Cast::IntToInt, _)
             | (Cast::Transmute, (Kind::Int { .. } | Kind::Char, Kind::Int { .. })) => {
                 let ((least, most), (low, high)) = (
-                    self.read(self.range_of(from), "this cast")?,
-                    self.read(self.range_of(to), "this cast")?,
+                    self.read(self.range_of(from), Construct::Cast)?,
+                    self.read(self.range_of(to), Construct::Cast)?,
                 );
                 let (value, width) = (self.term(&value)?, self.width(to)?);
                 Ok(Val::Term(if low <= least && most <= high {
@@ -815,9 +808,9 @@ impl<'a> Run<'a> {
             }
             (Cast::Subtype, _) if from == to => Ok(value),
             (Cast::WithFloat, _) => self.any_float(state, to),
-            _ => self.unsupported(format!(
-                "a cast from `{}` to `{}`",
-                self.program.types[from].name, self.program.types[to].name
+            _ => self.unsupported(Construct::CastBetween(
+                self.program.types[from].name.clone(),
+                self.program.types[to].name.clone(),
             )),
         }
     }
@@ -837,7 +830,7 @@ impl<'a> Run<'a> {
             } if (types_along(self.program, frame.function, place).split_last())
                 .is_some_and(|it| it.1.iter().any(|&it| self.is_never_dropped(it))) =>
             {
-                self.unsupported("a `&mut` into a `ManuallyDrop` of a type with an invariant")
+                self.unsupported(Construct::InvariantInManuallyDrop)
             }
             Rvalue::Ref {
                 place,
@@ -848,9 +841,7 @@ impl<'a> Run<'a> {
                     self.refuse_inside_invariant(frame, place)?;
                     Ok(Val::Term(at))
                 }
-                _ => self.unsupported(
-                    "a `&mut` through a reference that is shared or that the prover lost track of",
-                ),
+                _ => self.unsupported(Construct::BorrowThroughSharedOrLost),
             },
             Rvalue::Ref { place, .. } | Rvalue::SliceAddress(place) => {
                 let location = self.location(state, frame, place)?;
@@ -874,9 +865,9 @@ impl<'a> Run<'a> {
                     }
                 }
             }
-            Rvalue::BoxDeref(place) if self.is_handle(place.ty) => self.unsupported("this `Box`"),
+            Rvalue::BoxDeref(place) if self.is_handle(place.ty) => self.unsupported(Construct::Box),
             Rvalue::BoxDeref(place) if !matches!(self.view(place.ty), View::Transparent(_)) => {
-                self.unsupported("a `Box` with a custom allocator")
+                self.unsupported(Construct::BoxWithAllocator)
             }
             Rvalue::BoxDeref(place) => {
                 let location = self.location(state, frame, place)?;
@@ -888,7 +879,7 @@ impl<'a> Run<'a> {
                     {
                         borrow
                     }
-                    _ => return self.unsupported("this access to the contents of a `Box`"),
+                    _ => return self.unsupported(Construct::AccessToBox),
                 };
                 if let Val::Term(held) = self.load(state, &borrow)? {
                     self.assume_valid(state, place.ty, held);
@@ -907,7 +898,7 @@ impl<'a> Run<'a> {
                 if self.terms.sort(value) == Sort::Bool {
                     return Ok(Val::Term(self.terms.not(value)));
                 }
-                let (least, most) = self.read(self.range_of(result), "`!` on this type")?;
+                let (least, most) = self.read(self.range_of(result), Construct::Not)?;
                 let all = self.terms.big(if least.is_negative() {
                     (-1).into()
                 } else {
@@ -937,13 +928,13 @@ impl<'a> Run<'a> {
                 let (Kind::Ref { to, .. } | Kind::Ptr { to, .. }) =
                     self.program.types[type_of(operand)].kind
                 else {
-                    return self.unsupported("taking the length of this value");
+                    return self.unsupported(Construct::LengthOfValue);
                 };
                 if !matches!(
                     (&self.program.types[to].kind, self.terms.sort(list)),
                     (Kind::Slice(_) | Kind::Str, Sort::List(_))
                 ) {
-                    return self.unsupported("the metadata of a pointer");
+                    return self.unsupported(Construct::PointerMetadata);
                 }
                 Ok(Val::Term(self.known_length(state, list)))
             }
@@ -985,14 +976,12 @@ impl<'a> Run<'a> {
                         Ok(Val::Term(found))
                     }
                     (_, View::Empty) => Ok(Val::Term(self.terms.int(0))),
-                    _ => self.unsupported("reading the variant of this value"),
+                    _ => self.unsupported(Construct::VariantOfValue),
                 }
             }
             Rvalue::Aggregate { ty, variant, parts } => {
                 if self.contains_clauses(*ty) && !self.drops_only_memory(*ty) {
-                    return self.unsupported(
-                        "an attribute inside a closure that captures a value with a destructor",
-                    );
+                    return self.unsupported(Construct::AttributeInClosure);
                 }
                 let values = parts
                     .iter()
@@ -1006,7 +995,7 @@ impl<'a> Run<'a> {
                 }
                 self.built(*ty, *variant, values)
             }
-            Rvalue::Repeat(..) if self.is_handle(result) => self.unsupported("this array"),
+            Rvalue::Repeat(..) if self.is_handle(result) => self.unsupported(Construct::Array),
             Rvalue::Repeat(operand, count) => {
                 let (item, sort) = (
                     self.operand_term(state, frame, operand)?,
@@ -1015,7 +1004,7 @@ impl<'a> Run<'a> {
                 let count = self.terms.int((*count).into());
                 Ok(Val::Term(self.terms.repeat(sort, item, count)))
             }
-            Rvalue::Address(_) => self.unsupported("a raw pointer"),
+            Rvalue::Address(_) => self.unsupported(Construct::RawPointer),
         }
     }
 
@@ -1062,13 +1051,11 @@ impl<'a> Run<'a> {
             && !matches!(self.program.types[place.ty].kind, Kind::Ptr { .. })
             && self.terms.sort(it) != self.sort(place.ty)?
         {
-            return self.unsupported("a conversion of a value that the prover doesn't track");
+            return self.unsupported(Construct::ConversionOfUntracked);
         }
         match self.location(state, frame, place)? {
             Location::At(borrow) => self.store(state, &borrow, value),
-            _ => self.unsupported(
-                "a write through a reference that is shared or that the prover lost track of",
-            ),
+            _ => self.unsupported(Construct::WriteThroughSharedOrLost),
         }
     }
 
@@ -1119,7 +1106,7 @@ impl<'a> Run<'a> {
                 }
                 Statement::Assume(test) => {
                     let test = self.operand_term(state, frame, test)?;
-                    self.require(state, test, "the condition assumed here may not hold", None);
+                    self.require(state, test, Failure::Assumption, None);
                 }
                 Statement::Clause(clause, closure) => {
                     let value = self.operand(state, frame, closure)?;
@@ -1183,7 +1170,7 @@ impl<'a> Run<'a> {
     ) -> Outcome<Vec<(BlockId, State)>> {
         spend(10_000);
         if self.facts.len() + 10 * self.goals.len() > 100_000 {
-            return self.unsupported("a function with too many paths. Split it");
+            return self.unsupported(Construct::TooManyPaths);
         }
         match &frame.blocks[block].terminator {
             Terminator::Unreachable | Terminator::Abort if self.may_be_undefined() => Ok(vec![]),
@@ -1204,15 +1191,10 @@ impl<'a> Run<'a> {
                 Ok(vec![])
             }
             Terminator::Unreachable => {
-                self.require(
-                    &mut state,
-                    FALSE,
-                    "code marked unreachable may be reached",
-                    None,
-                );
+                self.require(&mut state, FALSE, Failure::Unreachable, None);
                 Ok(vec![])
             }
-            Terminator::Abort => self.unsupported("aborting"),
+            Terminator::Abort => self.unsupported(Construct::Abort),
             Terminator::Drop { place, to, .. } if self.drops_only_memory(place.ty) => {
                 Ok(vec![(*to, state)])
             }
@@ -1224,7 +1206,7 @@ impl<'a> Run<'a> {
             }
             Terminator::Drop { place, glue, to } => {
                 let Location::At(borrow) = self.location(&mut state, frame, place)? else {
-                    return self.unsupported("a drop behind a shared reference");
+                    return self.unsupported(Construct::DropBehindShared);
                 };
                 let after = self.dropped(state, borrow, place.ty, *glue)?;
                 Ok(after.map(|it| (*to, it)).into_iter().collect())
@@ -1243,15 +1225,11 @@ impl<'a> Run<'a> {
                 // with the wrapped value.
                 let goes_on = match check {
                     Check::Overflow if self.may_panic() => true,
-                    Check::Overflow => {
-                        self.require(&mut state, test, "possible arithmetic overflow", None)
-                    }
-                    Check::Quotient => {
-                        self.pass(&mut state, test, "possible arithmetic overflow")?
-                    }
-                    Check::Bounds => self.pass(&mut state, test, "possible index out of bounds")?,
-                    Check::Divisor => self.pass(&mut state, test, "possible division by zero")?,
-                    Check::Other => self.pass(&mut state, test, "this may panic")?,
+                    Check::Overflow => self.require(&mut state, test, Failure::Overflow, None),
+                    Check::Quotient => self.pass(&mut state, test, Failure::Overflow)?,
+                    Check::Bounds => self.pass(&mut state, test, Failure::IndexOutOfBounds)?,
+                    Check::Divisor => self.pass(&mut state, test, Failure::DivisionByZero)?,
+                    Check::Other => self.pass(&mut state, test, Failure::Panic)?,
                 };
                 Ok(if goes_on { vec![(*to, state)] } else { vec![] })
             }
@@ -1274,12 +1252,7 @@ impl<'a> Run<'a> {
                     && function.is_std
                     && function.path == "core::hint::unreachable_unchecked"
                 {
-                    self.require(
-                        &mut state,
-                        FALSE,
-                        "code marked unreachable may be reached",
-                        None,
-                    );
+                    self.require(&mut state, FALSE, Failure::Unreachable, None);
                     return Ok(vec![]);
                 }
                 let panics = [
@@ -1303,15 +1276,15 @@ impl<'a> Run<'a> {
                         &mut state,
                         FALSE,
                         if self.is_proof() {
-                            "this assertion may not hold"
+                            Failure::Assertion
                         } else {
-                            "this may panic"
+                            Failure::Panic
                         },
                     )?;
                     return Ok(vec![]);
                 }
                 if !function.in_normal_build && function.krate != GHOST && !self.is_in_clause() {
-                    return self.unsupported("calling proof-only code from ordinary code");
+                    return self.unsupported(Construct::ProofInOrdinaryCode);
                 }
                 let mut values = args
                     .iter()
@@ -1322,17 +1295,17 @@ impl<'a> Run<'a> {
                         && matches!(values[1], Val::Term(_))
                         && self.is_handle(type_of(&args[1]))
                 {
-                    return self.unsupported("this closure call");
+                    return self.unsupported(Construct::ClosureCall);
                 }
                 if *tupled {
                     let (tuple, View::Fields(parts)) =
                         (values.remove(1), self.view(type_of(&args[1])))
                     else {
-                        return self.unsupported("this closure call");
+                        return self.unsupported(Construct::ClosureCall);
                     };
                     for at in 0..parts.len() {
                         let part = tuple.inner(&mut self.terms, Selector::Part(0, at as u32));
-                        values.push(self.read(part, "this closure call")?);
+                        values.push(self.read(part, Construct::ClosureCall)?);
                     }
                 }
                 let Some((mut state, result)) = self.call(state, callee, values)? else {
@@ -1340,11 +1313,11 @@ impl<'a> Run<'a> {
                 };
                 self.here(frame, *at);
                 if to.is_none() && self.may_panic() {
-                    self.pass(&mut state, FALSE, "")?;
+                    self.pass(&mut state, FALSE, Failure::Panic)?;
                     return Ok(vec![]);
                 }
                 self.assign(&mut state, frame, dest, result)?;
-                Ok(vec![(self.read(*to, "a call that doesn't return")?, state)])
+                Ok(vec![(self.read(*to, Construct::DivergingCall)?, state)])
             }
         }
     }
@@ -1392,14 +1365,11 @@ impl<'a> Run<'a> {
     pub fn frame(&mut self, state: &mut State, id: FnId, args: Vec<Val>) -> Outcome<Frame<'a>> {
         let function = &self.program.fns[id];
         let Some(blocks) = &function.blocks else {
-            return self.unsupported(format!(
-                "calling `{}`, whose body isn't available",
-                function.path
-            ));
+            return self.unsupported(Construct::CallWithoutBody(function.path.clone()));
         };
-        let shape = self.read(self.graph.shape(id), "a loop with more than one entry")?;
+        let shape = self.read(self.graph.shape(id), Construct::LoopWithEntries)?;
         if args.len() != function.params {
-            return self.unsupported(format!("this call of `{}`", function.path));
+            return self.unsupported(Construct::CallOf(function.path.clone()));
         }
         let is_shared = |it: TyId| match (self.view(it), &self.program.types[it].kind) {
             (View::Borrow(to), _) | (View::Transparent(to), Kind::Adt(_)) => {
@@ -1409,7 +1379,7 @@ impl<'a> Run<'a> {
         };
         let is_shared = |it| self.remembered(Question::Pinned, it, || self.reaches(it, &is_shared));
         if self.contract_types.is_none() && function.locals.iter().any(|it| is_shared(it.0)) {
-            return self.unsupported("a `&mut` or `Box` of a type that isn't `Unpin`");
+            return self.unsupported(Construct::BorrowOfPinned);
         }
         let base = state.slots.len();
         if self.may_panic() {
@@ -1434,7 +1404,7 @@ impl<'a> Run<'a> {
     /// The state and the result at each return.
     pub fn body(&mut self, mut state: State, frame: Frame<'a>) -> Outcome<Vec<(State, Val)>> {
         if frame.shape.loops.contains_key(&0) {
-            return self.unsupported("a loop that starts at the function's entry");
+            return self.unsupported(Construct::LoopAtEntry);
         }
         if frame.is_root {
             self.inputs = self.terms.unknowns.len();
@@ -1452,7 +1422,7 @@ impl<'a> Run<'a> {
         let mut results = vec![];
         for mut state in returned {
             if state.slots.iter().any(|it| it.1.borrows_from(frame.base)) {
-                return self.unsupported("a reference that outlives the local it points to");
+                return self.unsupported(Construct::DanglingReference);
             }
             let (ty, value) = state.slots.pop().unwrap();
             results.push((
@@ -1474,14 +1444,11 @@ impl<'a> Run<'a> {
         args: Vec<Val>,
     ) -> Outcome<Option<(State, Val)>> {
         if self.stack.contains(&id) {
-            return self.unsupported(format!(
-                "recursion in `{}`, which has no attributes or reads a cell",
-                self.program.fns[id].path
-            ));
+            return self.unsupported(Construct::RecursionIn(self.program.fns[id].path.clone()));
         }
         let function = &self.program.fns[id];
         if function.is_std && function.path.starts_with("core::unicode::") {
-            return self.unsupported("the Unicode tables");
+            return self.unsupported(Construct::UnicodeTables);
         }
         let frame = self.frame(&mut state, id, args)?;
         self.stack.push(id);

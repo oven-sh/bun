@@ -237,6 +237,7 @@ dependencies = [
  "mordant_world",
  "serde",
  "serde_json",
+ "thiserror",
  "toml",
 ]
 
@@ -258,12 +259,16 @@ version = "0.1.0"
 [[package]]
 name = "mordant_prove"
 version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
 
 [[package]]
 name = "mordant_world"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "thiserror",
  "toml",
 ]
 

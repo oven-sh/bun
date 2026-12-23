@@ -304,7 +304,7 @@ impl Walk<'_> {
         *live.entry(place.local).or_insert(all) &= !bit;
     }
 
-    fn walk(&self, func: &Func, body: &Body, owed: Owed) -> BTreeMap<u32, (Span, &'static str)> {
+    fn walk(&self, func: &Func, body: &Body, owed: Owed) -> BTreeMap<u32, (Span, Loss)> {
         let (world, mut found) = (self.world, BTreeMap::new());
         let origins = Origins::new(world, body);
         // What moves out of a box moves out of the local that owns the box.
@@ -334,7 +334,7 @@ impl Walk<'_> {
             let data = body.block(at);
             let mut say = |span: Span, what| _ = found.entry(span.lo).or_insert((span, what));
             if seen.len() > 50_000 {
-                say(func.span, "this function has too many paths to follow");
+                say(func.span, Loss::TooManyPaths);
                 break;
             }
             let mut tested = None;
@@ -352,13 +352,13 @@ impl Walk<'_> {
                 match value {
                     Rvalue::Discriminant(place) => tested = Some(place),
                     Rvalue::Cast(Cast::Unsize, _, _) if owes && !holds(to) => {
-                        say(stmt.span, "this hides it in a trait object");
+                        say(stmt.span, Loss::InTraitObject);
                     }
                     Rvalue::Cast(Cast::ToFnPointer, it, _) => {
                         if let TyKind::FnDef(def, args) = world.ty(world.operand_ty(body, it))
                             && self.may_let_go(*def, args, owed)
                         {
-                            say(stmt.span, "this function can let it go");
+                            say(stmt.span, Loss::ByFunction);
                         }
                     }
                     _ => {}
@@ -369,7 +369,7 @@ impl Walk<'_> {
                     false => live.get(&to.local).is_some_and(|it| it & bit() == 0),
                 };
                 if holds(to) && is_full {
-                    say(stmt.span, "this writes over it");
+                    say(stmt.span, Loss::Overwritten);
                 }
                 if owes && !to.is_indirect() && to.local != RETURN && holds(&Place::local(to.local))
                 {
@@ -379,16 +379,13 @@ impl Walk<'_> {
             match &data.term {
                 Term::Return => {
                     for it in live.keys() {
-                        say(
-                            body.locals[*it as usize].span,
-                            "this is left behind on some path",
-                        );
+                        say(body.locals[*it as usize].span, Loss::LeftBehind);
                     }
                 }
                 Term::Drop { place, .. } if holds(place) => {
                     let is_there = place.is_indirect() && !(ends && place.local == 1);
                     if take(&mut live, place) || is_there {
-                        say(data.span, "this drops it");
+                        say(data.span, Loss::Dropped);
                     }
                 }
                 // What frees a box after its contents have moved out.
@@ -401,7 +398,7 @@ impl Walk<'_> {
                 {
                     let freed = origins.pointee(&args[0]);
                     if freed.is_some_and(|it| take(&mut live, &it)) {
-                        say(data.span, "this drops it");
+                        say(data.span, Loss::Dropped);
                     }
                 }
                 Term::Call {
@@ -437,7 +434,7 @@ impl Walk<'_> {
                             _ => self.may_let_go(*def, args, owed),
                         };
                         if gives && !is_dispatched && lets_go {
-                            say(data.span, "this call can let it go");
+                            say(data.span, Loss::ByCall);
                         }
                         is_empty = self.empty.contains(&resolved.unwrap_or(*def))
                             || !gives
@@ -448,7 +445,7 @@ impl Walk<'_> {
                     let bit = || self.part(body, dest, owed).map_or(0, |it| it.0);
                     let is_there = live.get(&dest.local).is_some_and(|it| it & bit() == 0);
                     if holds(dest) && (dest.is_indirect() || is_there) {
-                        say(data.span, "this writes over it");
+                        say(data.span, Loss::Overwritten);
                     }
                     if holds(dest) && !is_empty && !dest.is_indirect() && dest.local != RETURN {
                         self.fill(body, &mut live, dest, owed);
@@ -547,6 +544,27 @@ impl Walk<'_> {
     }
 }
 
+/// How a value gets away without being ended.
+#[derive(Debug, thiserror::Error)]
+enum Loss {
+    #[error("this function has too many paths to follow")]
+    TooManyPaths,
+    #[error("this hides it in a trait object")]
+    InTraitObject,
+    #[error("this function can let it go")]
+    ByFunction,
+    #[error("this call can let it go")]
+    ByCall,
+    #[error("this writes over it")]
+    Overwritten,
+    #[error("this is left behind on some path")]
+    LeftBehind,
+    #[error("this drops it")]
+    Dropped,
+    #[error("the destructor leaves it in this field")]
+    LeftInField,
+}
+
 impl Pass for NotEnded<'_> {
     fn check(&mut self, world: &World, found: &mut Vec<Finding>) {
         let is_listed = |it: &Def| self.0.must_end_types.matches(world.path(*it));
@@ -571,7 +589,7 @@ impl Pass for NotEnded<'_> {
             lets_go: RefCell::default(),
         };
         walk.find_owners();
-        let mut add = |span, what: &str| {
+        let mut add = |span, what: Loss| {
             found.push(Finding {
                 lint: LINT.name,
                 at: world.location(span),
@@ -598,8 +616,7 @@ impl Pass for NotEnded<'_> {
         for adt in world.adts().filter(|it| !walk.listed.contains(&it.def)) {
             if let Some(body) = adt.drop.and_then(|it| world.body(it)) {
                 let left = walk.left_by_drop(adt, &body, Owed::Listed);
-                left.iter()
-                    .for_each(|it| add(it.span, "the destructor leaves it in this field"));
+                left.iter().for_each(|it| add(it.span, Loss::LeftInField));
             }
         }
     }

@@ -22,16 +22,10 @@ use rustc_span::{BytePos, ExpnKind, Ident, MacroKind, Span, sym};
 
 use super::lower::origin;
 use super::record;
-use super::roots::{public_parts, refuse, requires};
-use super::same::NOT_CHECKED;
-
-const RESERVED: &str =
-    "this name is reserved for `#[cfg(proof)] mod proof` and `#[mordant::..]` attributes";
+use super::rejection::{Rejection, refuse, refuse_crate};
+use super::roots::{public_parts, requires};
 
 const PROOF: &str = "proof";
-
-const NAME_TAKEN: &str =
-    "this crate can see `#[cfg(proof)] mod proof`, so nothing else can have the name `proof` here";
 
 const NOT_COMPILED: &str = "this isn't compiled in this run, so it isn't checked";
 
@@ -66,12 +60,10 @@ impl FileLoader for Loader {
 /// proof inlines what it calls. Returns the position of each name that was compiled.
 pub(super) fn check_references(tcx: TyCtxt<'_>, proof_only: &[Span]) -> HashSet<BytePos> {
     if tcx.features().cfg_overflow_checks() {
-        tcx.dcx()
-            .err("`prove` doesn't support `cfg(overflow_checks)`, because it always turns overflow checks on");
+        refuse_crate(tcx, Rejection::CfgOverflowChecks);
     }
     if tcx.features().enabled(sym::cfg_accessible) {
-        tcx.dcx()
-            .err("`prove` doesn't support `cfg_accessible`, because it can see proof modules");
+        refuse_crate(tcx, Rejection::CfgAccessible);
     }
     let mut crates = tcx.crates(()).iter().chain([&LOCAL_CRATE]);
     let sees_proof_modules = crates.any(|&it| origin::registers_tool(tcx, it));
@@ -92,8 +84,7 @@ pub(super) fn check_references(tcx: TyCtxt<'_>, proof_only: &[Span]) -> HashSet<
 /// would resolve differently in a normal build.
 fn check_name_is_free(tcx: TyCtxt<'_>) {
     if tcx.sess.opts.externs.get(PROOF).is_some() {
-        tcx.dcx()
-            .err(format!("the dependency `proof`: {NAME_TAKEN}"));
+        refuse_crate(tcx, Rejection::DependencyNamedProof);
     }
     for item in tcx.hir_crate_items(()).definitions() {
         let (def, kind) = (item.to_def_id(), tcx.def_kind(item));
@@ -103,7 +94,7 @@ fn check_name_is_free(tcx: TyCtxt<'_>) {
                 .is_some_and(|it| it.as_str() == PROOF)
             && origin::in_normal_build(tcx, def)
         {
-            refuse(tcx, tcx.def_span(item), NAME_TAKEN);
+            refuse(tcx, tcx.def_span(item), Rejection::ItemNamedProof);
         }
     }
 }
@@ -157,7 +148,7 @@ impl<'tcx> Visitor<'tcx> for Paths<'_, 'tcx> {
             };
             let mut imported = imported.iter().map(Res::opt_def_id);
             if imported.any(|it| it.is_none_or(|it| origin::in_normal_build(tcx, it))) {
-                refuse(tcx, tree.prefix.span, NAME_TAKEN);
+                refuse(tcx, tree.prefix.span, Rejection::ItemNamedProof);
             }
         }
         intravisit::walk_use(self, tree, id);
@@ -171,11 +162,7 @@ impl<'tcx> Visitor<'tcx> for Paths<'_, 'tcx> {
             && !origin::is_from_attribute(self.tcx, path.span)
             && !(self.proof_only.iter()).any(|it| places.iter().any(|&at| it.contains(at)))
         {
-            refuse(
-                self.tcx,
-                path.span,
-                "only `mordant` attributes and `#[cfg(proof)]` modules can refer to this",
-            );
+            refuse(self.tcx, path.span, Rejection::ReferenceToProofModule);
         }
         intravisit::walk_path(self, path);
     }
@@ -197,14 +184,13 @@ pub(super) fn check_features(tcx: TyCtxt<'_>, is_proved: bool) {
     for (name, at) in of_language.chain(of_library.filter(|_| is_proved)) {
         let is_handled = [sym::rustc_attrs, sym::repr_simd, sym::link_llvm_intrinsics];
         if features.internal(name) && !is_handled.contains(&name) {
-            let why = "`prove` doesn't support this feature, because it lets safe code break the compiler's rules";
-            refuse(tcx, at, why);
+            refuse(tcx, at, Rejection::InternalFeature);
         }
     }
     for it in features.enabled_lang_features() {
         let is_known = KNOWN.split(' ').any(|known| known == it.gate_name.as_str());
         if it.stable_since.is_none() && !is_known && !features.internal(it.gate_name) {
-            refuse(tcx, it.attr_sp, "`prove` doesn't support this feature");
+            refuse(tcx, it.attr_sp, Rejection::UnknownFeature);
         }
     }
 }
@@ -230,8 +216,7 @@ pub(super) fn check(tcx: TyCtxt<'_>, words: &[(Span, String)]) -> HashSet<String
         if find_attr!(tcx, item, MacroUse { .. } | MacroEscape)
             || matches!(tcx.def_kind(item), DefKind::Macro(_))
         {
-            let why = "this isn't allowed in a `#[cfg(proof)]` module, because it could change what ordinary code means";
-            refuse(tcx, tcx.def_span(item), why);
+            refuse(tcx, tcx.def_span(item), Rejection::ChangesOrdinaryCode);
         }
         if tcx.def_kind(item) == DefKind::Mod {
             proof_only.push(tcx.hir_expect_item(item).expect_mod().1.spans.inner_span);
@@ -247,9 +232,7 @@ pub(super) fn check(tcx: TyCtxt<'_>, words: &[(Span, String)]) -> HashSet<String
         let mut calls = calls.filter(|it| matches!(it.kind, ExpnKind::Macro(MacroKind::Bang, _)));
         expanded.extend(calls.next());
         if let Some(outer) = calls.next() {
-            let why =
-                "this calls a macro with `mordant` attributes, and could drop some of the calls";
-            refuse(tcx, outer.call_site, why);
+            refuse(tcx, outer.call_site, Rejection::MacroAroundAttributes);
         }
     }
     let macros = expanded.iter().filter_map(|it| it.macro_def_id);
@@ -264,7 +247,7 @@ pub(super) fn check(tcx: TyCtxt<'_>, words: &[(Span, String)]) -> HashSet<String
             (!proof_only.iter().any(|it| it.contains(at))).then_some(at)
         };
         for at in scan.reserved.into_iter().filter_map(shipped) {
-            refuse(tcx, at, RESERVED);
+            refuse(tcx, at, Rejection::ReservedName);
         }
         let is_expanded = |at| expanded.iter().any(|it| it.call_site.contains(at));
         // Apart from its definition and imports, the name has to be a call that was expanded.
@@ -278,13 +261,16 @@ pub(super) fn check(tcx: TyCtxt<'_>, words: &[(Span, String)]) -> HashSet<String
         let in_calls = tests.filter(|it| shipped(it.0).is_some_and(is_expanded));
         let at = |it| file.start_pos + BytePos(it);
         for it in in_calls.map(|it| it.0).chain(scan.tests_in_macros) {
-            let why = "a macro with `mordant` attributes can't pass them to another macro, and neither it nor its arguments can contain `cfg`";
-            refuse(tcx, Span::with_root_ctxt(at(it), at(it + 1)), why);
+            refuse(
+                tcx,
+                Span::with_root_ctxt(at(it), at(it + 1)),
+                Rejection::CfgInMacro,
+            );
         }
         // A `cfg` or a macro can remove an attribute before it reaches the HIR.
         let unchecked = calls.map(|it| it[1].0).chain(scan.clauses.iter().copied());
         for at in unchecked.filter_map(shipped) {
-            refuse(tcx, at, NOT_CHECKED);
+            refuse(tcx, at, Rejection::UncheckedAttribute);
         }
     }
     // The next call loads more files.

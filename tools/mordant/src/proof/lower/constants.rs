@@ -4,8 +4,8 @@ use mordant_prove::ir::{Const, Kind, Operand};
 use rustc_abi::{FieldIdx, Size};
 use rustc_const_eval::const_eval::{CompileTimeMachine, mk_eval_cx_for_const_val};
 use rustc_const_eval::interpret::{Immediate, InterpCx, OpTy, Projectable};
+use rustc_middle::mir::ConstOperand;
 use rustc_middle::mir::interpret::{GlobalAlloc, Scalar};
-use rustc_middle::mir::{self, ConstOperand};
 use rustc_middle::ty::{self, Ty};
 
 use super::{Lowering, env, origin};
@@ -25,12 +25,7 @@ impl<'tcx> Lowering<'tcx> {
             let (memory, at) = mk_eval_cx_for_const_val(tcx.at(constant.span), env(), value, of)?;
             self.value(&memory, &at, 0)
         });
-        // Printing a value visits each item, and an array of zero-sized items can have 2^63.
-        let value = value.unwrap_or_else(|| match constant.const_ {
-            mir::Const::Val(..) => Const::Unsupported(format!("a constant of type `{of}`")),
-            named => Const::Unsupported(format!("the constant `{named}`")),
-        });
-        Operand::Const(value, self.type_id(of))
+        Operand::Const(value.unwrap_or(Const::Unsupported), self.type_id(of))
     }
 
     fn value(&mut self, memory: &Memory<'tcx>, at: &OpTy<'tcx>, level: usize) -> Option<Const> {

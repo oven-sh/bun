@@ -16,6 +16,8 @@ use rustc_middle::ty::print::{
 use rustc_middle::ty::{self, FnSig, Instance, InstanceKind, ShimKind, Ty, TyCtxt, TypingEnv};
 use rustc_span::Span;
 
+use super::rejection::{Rejection, refuse};
+
 mod body;
 mod clauses;
 mod constants;
@@ -62,8 +64,12 @@ pub(crate) fn program<'tcx>(tcx: TyCtxt<'tcx>, roots: &[Instance<'tcx>]) -> Lowe
     while let Some(&(instance, depth)) = lowering.found.get(fns.len()) {
         lowering.depth = depth + 1;
         if fns.len() == MAX_FUNCTIONS {
-            let why = "`prove` reached too many functions from this crate";
-            tcx.dcx().span_fatal(tcx.def_span(instance.def_id()), why);
+            refuse(
+                tcx,
+                tcx.def_span(instance.def_id()),
+                Rejection::TooManyFunctions,
+            )
+            .raise_fatal();
         }
         let lower = || lowering.function(instance, fns.len());
         fns.push(super::limited(tcx, instance.def_id(), lower));
@@ -101,9 +107,6 @@ struct Lowering<'tcx> {
     /// The call depth of the callees of the function that is being lowered.
     depth: usize,
 }
-
-/// A description of what could not be lowered.
-struct Unsupported(&'static str);
 
 fn env<'tcx>() -> TypingEnv<'tcx> {
     TypingEnv::fully_monomorphized()

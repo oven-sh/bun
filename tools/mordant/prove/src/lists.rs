@@ -1,5 +1,7 @@
 //! Built-in models of std's slice, string and vector operations.
+use crate::construct::Construct;
 use crate::ir::{Function, Kind, TyId};
+use crate::refusal::Failure;
 use crate::run::{Outcome, Run};
 use crate::sorts::View;
 use crate::term::{Sort, Term};
@@ -20,7 +22,7 @@ impl Run<'_> {
         } else {
             list.project_borrow(&mut self.terms, selector)
         };
-        self.read(found, "this slice operation")
+        self.read(found, Construct::SliceOperation)
     }
 
     fn allowed(
@@ -28,12 +30,12 @@ impl Run<'_> {
         state: &mut State,
         test: Term,
         outside: Outside,
-        message: &str,
+        failure: Failure,
     ) -> Outcome<()> {
         match outside {
             Outside::IsNone => {}
-            Outside::Panics => _ = self.pass(state, test, message)?,
-            Outside::IsUndefined => _ = self.require(state, test, message, None),
+            Outside::Panics => _ = self.pass(state, test, failure)?,
+            Outside::IsUndefined => _ = self.require(state, test, failure, None),
         }
         Ok(())
     }
@@ -105,10 +107,10 @@ impl Run<'_> {
                 );
                 let end = terms.add_int(last, 1);
                 let is_fresh = terms.not(is_spent);
-                self.require_for_model(state, is_fresh, "the range may be exhausted")?;
+                self.require_for_model(state, is_fresh, Failure::ExhaustedRange)?;
                 (first, Some(end))
             }
-            _ => return self.unsupported(format!("indexing by `{}`", self.program.types[ty].name)),
+            _ => return self.unsupported(Construct::IndexBy(self.program.types[ty].name.clone())),
         })
     }
 
@@ -126,7 +128,7 @@ impl Run<'_> {
             self.plain(of)
         };
         let View::List { item, .. } = self.view(of) else {
-            return self.unsupported("this index expression");
+            return self.unsupported(Construct::Index);
         };
         let all = self.held(state, &args[list])?;
         let length = self.terms.length(all);
@@ -146,7 +148,7 @@ impl Run<'_> {
             self.assume_item(&within, item, value);
         }
         let outside = Self::outside_of(&function.item);
-        self.allowed(state, inside, outside, "possible index out of bounds")?;
+        self.allowed(state, inside, outside, Failure::IndexOutOfBounds)?;
         self.answer(function.locals[0].0, inside, outside, found)
     }
 
@@ -162,7 +164,7 @@ impl Run<'_> {
             Self::outside_of(&function.item),
             function.locals[0].0,
         );
-        self.allowed(state, inside, outside, "possible split index out of bounds")?;
+        self.allowed(state, inside, outside, Failure::SplitOutOfBounds)?;
         let parts = vec![
             self.piece(&args[0], Selector::Slice(zero, at))?,
             self.piece(&args[0], Selector::Slice(at, length))?,
@@ -202,16 +204,16 @@ impl Run<'_> {
 
     fn chunks(&mut self, function: &Function, all: Term) -> Outcome<Val> {
         let View::Fields(parts) = self.view(function.locals[0].0) else {
-            return self.unsupported("chunks");
+            return self.unsupported(Construct::Chunks);
         };
         let View::List {
             item: Some(chunk), ..
         } = self.view(self.plain(parts[0]))
         else {
-            return self.unsupported("chunks");
+            return self.unsupported(Construct::Chunks);
         };
         let Kind::Array(_, size @ 1..) = self.program.types[chunk].kind else {
-            return self.unsupported("a chunk size of zero");
+            return self.unsupported(Construct::EmptyChunks);
         };
         let (list, lists, wide) = (
             self.terms.sort(all),
@@ -366,7 +368,7 @@ impl Run<'_> {
                 let (all, new) = (self.held(state, &args[0])?, self.term(&args[1])?);
                 let (length, other) = (self.terms.length(all), self.terms.length(new));
                 let same = self.terms.eq(length, other);
-                self.pass(state, same, "the slices may have different lengths")?;
+                self.pass(state, same, Failure::DifferentLengths)?;
                 new
             }
             "fill" if self.is_trivial_clone(own) => {
@@ -387,7 +389,7 @@ impl Run<'_> {
                     state,
                     inside,
                     Self::outside_of(keyword),
-                    "possible index out of bounds",
+                    Failure::IndexOutOfBounds,
                 )?;
                 let (one, other) = (self.terms.at(all, a), self.terms.at(all, b));
                 let half = self.terms.update(all, a, other);
@@ -408,7 +410,7 @@ impl Run<'_> {
                 let last = self.terms.add(to, count);
                 let fits = self.terms.le(last, length);
                 let both = self.terms.and(inside, fits);
-                self.pass(state, both, "possible copy out of bounds")?;
+                self.pass(state, both, Failure::CopyOutOfBounds)?;
                 let middle = self.terms.slice(all, from, end);
                 self.spliced(all, to, last, middle)
             }
@@ -422,12 +424,9 @@ impl Run<'_> {
         // A `mordant_model` type can differ in size from the std type that it replaces.
         let is_model = |it: TyId| matches!(&self.program.types[it].kind, Kind::Adt(adt) if adt.path.starts_with("mordant_model::"));
         if self.reaches(item, &is_model) {
-            return self.unsupported("allocating a `Vec` of standard library iterators");
+            return self.unsupported(Construct::VecOfIterators);
         }
-        let size = self.read(
-            self.program.types[item].size,
-            "an item type of unknown size",
-        )?;
+        let size = self.read(self.program.types[item].size, Construct::ItemOfUnknownSize)?;
         let size = self.terms.int(size.into());
         let bytes = self.terms.mul(size, count);
         let (fits, counts) = (
@@ -435,7 +434,7 @@ impl Run<'_> {
             self.fits((self.program.pointer_bits, false), count),
         );
         let both = self.terms.and(fits, counts);
-        self.pass(state, both, "the capacity may overflow")?;
+        self.pass(state, both, Failure::CapacityOverflow)?;
         Ok(())
     }
 
@@ -491,12 +490,9 @@ impl Run<'_> {
             self.terms.sort(list),
         );
         let grows = self.program.types[own].size > Some(0) && !self.is_proof();
-        let out_of_bounds = "possible index out of bounds";
         let (changed, answer) = match function.item.as_str() {
             "push" | "extend_from_slice" | "extend" | "append" | "insert" if !grows => {
-                return self.unsupported(
-                    "growing a `Vec` in a proof, or one whose items are zero-sized or contain an iterator",
-                );
+                return self.unsupported(Construct::GrowingVec);
             }
             "len" => return Ok(Some(Val::Term(length))),
             "is_empty" => return Ok(Some(Val::Term(self.terms.eq(length, zero)))),
@@ -536,7 +532,7 @@ impl Run<'_> {
             "insert" => {
                 let at = self.term(&args[1])?;
                 let inside = self.terms.le(at, length);
-                self.pass(state, inside, out_of_bounds)?;
+                self.pass(state, inside, Failure::IndexOutOfBounds)?;
                 let one = self.terms.items(sort, vec![self.term(&args[2])?]);
                 let longer = self.spliced(list, at, at, one);
                 (self.assume_valid_length(state, function, longer), None)
@@ -571,7 +567,7 @@ impl Run<'_> {
             keyword @ ("remove" | "swap_remove") => {
                 let at = self.term(&args[1])?;
                 let (inside, item) = (self.terms.lt(at, length), self.terms.at(list, at));
-                self.pass(state, inside, out_of_bounds)?;
+                self.pass(state, inside, Failure::IndexOutOfBounds)?;
                 self.assume_item(state, own, item);
                 let shorter = if keyword == "remove" {
                     let (next, empty) = (self.terms.add_int(at, 1), self.terms.empty(sort));
@@ -587,7 +583,7 @@ impl Run<'_> {
             "split_off" => {
                 let at = self.term(&args[1])?;
                 let inside = self.terms.le(at, length);
-                self.pass(state, inside, out_of_bounds)?;
+                self.pass(state, inside, Failure::IndexOutOfBounds)?;
                 (
                     self.terms.slice(list, zero, at),
                     Some(Val::Term(self.terms.slice(list, at, length))),
@@ -610,9 +606,9 @@ impl Run<'_> {
 
     fn as_text(&mut self, state: &State, result: TyId, bytes: Term) -> Outcome<Val> {
         let View::Enum(either) = self.view(result) else {
-            return self.unsupported("a text");
+            return self.unsupported(Construct::Text);
         };
-        let (solver_error, list, zero) = (
+        let (error, list, zero) = (
             either.variants[1].fields[0].1,
             self.terms.sort(bytes),
             self.terms.int(0),
@@ -621,7 +617,7 @@ impl Run<'_> {
             let symbol = run.named(name, &[list], sort, |_, _, _| vec![]);
             run.terms.apply(symbol, vec![bytes])
         };
-        let sort = self.sort(solver_error)?;
+        let sort = self.sort(error)?;
         let (is_text, why, at) = (
             of(self, "is_utf8", Sort::Bool),
             of(self, "utf8_error", sort),
@@ -640,7 +636,7 @@ impl Run<'_> {
         let all = self.terms.all(&all);
         let or_not_ascii = self.terms.or(is_text, all);
         self.assume(state, or_not_ascii);
-        self.assume_valid(state, solver_error, why);
+        self.assume_valid(state, error, why);
         let (text, none) = (
             self.built(result, 0, vec![Val::Term(bytes)])?,
             self.built(result, 1, vec![Val::Term(why)])?,
@@ -713,7 +709,7 @@ impl Run<'_> {
             {
                 let items = args[0].inner(&mut self.terms, Selector::Part(0, 0));
                 Ok(Some(Val::Term(
-                    self.term(&self.read(items, "this use of `MaybeUninit`")?)?,
+                    self.term(&self.read(items, Construct::UseOfMaybeUninit)?)?,
                 )))
             }
             ("", "take")

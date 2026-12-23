@@ -1,5 +1,6 @@
 //! Drops that run code.
 use crate::cells::By;
+use crate::construct::Construct;
 use crate::ir::{BlockId, FnId, FnKind, Kind, Local, Rvalue, Statement, Terminator, TyId};
 use crate::run::{Frame, Outcome, Run};
 use crate::sorts::View;
@@ -27,7 +28,7 @@ impl Run<'_> {
         let function = &self.program.fns[glue];
         let is_list = matches!(self.view(ty), View::List { .. });
         if is_list || function.kind != FnKind::DropGlue || function.blocks.is_none() {
-            return self.unsupported(format!("dropping `{}`", self.program.types[ty].name));
+            return self.unsupported(Construct::DropOf(self.program.types[ty].name.clone()));
         }
         if self.program.types[ty].size == Some(0) && self.load(&state, &borrow)? == Val::Uninit {
             let value = self.zero_sized(ty)?;

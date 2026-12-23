@@ -1,5 +1,6 @@
 use super::*;
 use crate::obligations::GoalKind;
+use crate::refusal::Failure;
 use crate::smt::Printer;
 use crate::term::FALSE;
 
@@ -65,7 +66,7 @@ fn each_value_depends_on_earlier_ones_only() {
         kind: GoalKind::Reachable,
         at: 0,
         clause: None,
-        message: String::new(),
+        failure: Failure::Assertion,
     };
     let found = verifier.search(&goal);
     let defined: HashSet<Term> = found.equations.into_keys().collect();

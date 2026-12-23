@@ -8,3 +8,6 @@ publish = false
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mordant)'] }
+
+[dependencies]
+thiserror = "1"

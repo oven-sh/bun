@@ -5,8 +5,10 @@
 //! An untracked reference, or a value whose type has no sort, is a number. Each read of what it
 //! leads to gives an arbitrary value. Only the addresses of fields, and so of cells, are known.
 use crate::cells::{By, Writes};
+use crate::construct::Construct;
 use crate::graph::{Role, operands_of_statement, types_along};
 use crate::ir::*;
+use crate::refusal::Failure;
 use crate::run::{Frame, Outcome, Run, type_of};
 use crate::sorts::{Question, View, big};
 use crate::term::{Sort, Term};
@@ -312,7 +314,7 @@ impl<'a> Run<'a> {
         if steps
             .any(|(step, ty)| matches!(step, Projection::Field(..)) && self.has_own_invariant(ty))
         {
-            return self.unsupported("this access to a field of a value with an invariant");
+            return self.unsupported(Construct::AccessToInvariantField);
         }
         Ok(())
     }
@@ -350,8 +352,7 @@ impl<'a> Run<'a> {
     pub fn refuse_unchecked_value(&self, ty: TyId) -> Outcome<()> {
         self.refuse_escaping_code(ty)?;
         if self.has_invariants(ty) {
-            return self
-                .unsupported("creating a value that has an invariant in an unsupported way");
+            return self.unsupported(Construct::CreationOfInvariant);
         }
         Ok(())
     }
@@ -420,7 +421,7 @@ impl<'a> Run<'a> {
                 it.assigned.as_ref()
             }
             Statement::Assume(_) => None,
-            Statement::Clause(..) => return self.unsupported("this attribute"),
+            Statement::Clause(..) => return self.unsupported(Construct::Attribute),
             Statement::Unsupported(what) => return self.unsupported(what.clone()),
         };
         let Some(place) = assigned else { return Ok(()) };
@@ -471,7 +472,7 @@ impl<'a> Run<'a> {
         }
         self.passes_address = state.slots.len() > first;
         if self.passes_address && !self.allows_unsupported() {
-            return self.unsupported("a write through an untracked reference");
+            return self.unsupported(Construct::WriteThroughUntracked);
         }
         let result = self.call_by_contract(state, callee, args)?;
         state.slots.truncate(first);
@@ -500,13 +501,13 @@ impl<'a> Run<'a> {
     }
 
     /// A condition whose failure is undefined behavior.
-    pub fn require_defined(&mut self, state: &mut State, claim: Term, message: &str) {
+    pub fn require_defined(&mut self, state: &mut State, claim: Term, failure: Failure) {
         if self.may_be_undefined() {
             self.assumptions
                 .push("functions without attributes have no undefined behavior".to_string());
             state.enter(&mut self.terms, claim);
         } else {
-            self.require(state, claim, message, None);
+            self.require(state, claim, failure, None);
         }
     }
 }

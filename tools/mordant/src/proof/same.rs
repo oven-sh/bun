@@ -18,6 +18,7 @@ use rustc_middle::ty::{self, GenericArg, Ty, TyCtxt, TypeckResults};
 use rustc_span::{BytePos, DUMMY_SP, DesugaringKind, Ident, Span};
 
 use super::lower::{Lowered, origin};
+use super::rejection::{Rejection, refuse, refuse_crate};
 use super::roots;
 
 /// The first argument when the driver runs itself to analyze the crate as in a normal build.
@@ -25,8 +26,6 @@ pub const PLAIN_ARG: &str = "--mordant-as-shipped";
 
 /// The prefix of an output line that describes an attribute.
 const ATTRIBUTE: &str = "#";
-
-pub(super) const NOT_CHECKED: &str = "this attribute wasn't checked, so nothing is proved about it";
 
 /// Prints a line for each attribute, item, expression and pattern, for `check` to compare.
 pub fn print(tcx: TyCtxt<'_>) {
@@ -78,8 +77,7 @@ pub(super) fn check(tcx: TyCtxt<'_>) -> Vec<(Span, String)> {
         again.stderr(Stdio::inherit()).output()
     });
     let Some(plain) = plain.ok().filter(|it| it.status.success()) else {
-        tcx.dcx()
-            .err("could not compile the crate without `cfg(proof)`");
+        refuse_crate(tcx, Rejection::NormalBuildFailed);
         return Vec::new();
     };
     let plain = String::from_utf8_lossy(&plain.stdout);
@@ -96,8 +94,7 @@ pub(super) fn check(tcx: TyCtxt<'_>) -> Vec<(Span, String)> {
     let other = (plain.get(agreed).copied()).or(proved.get(agreed).map(String::as_str));
     if let Some(fact) = other {
         let at = span_of(tcx, fact).map_or(DUMMY_SP, |it| it.0);
-        let why = "this compiles differently under `prove`, so the proof wouldn't apply to a normal build";
-        tcx.dcx().span_err(at, why);
+        refuse(tcx, at, Rejection::DiffersFromNormalBuild);
     }
     attributes
 }
@@ -135,7 +132,7 @@ pub(super) fn check_all_are_lowered(
         let found = read.values();
         let found = found.filter(|it| at.contains(it.0) && word.eq_ignore_ascii_case(&it.1));
         if found.count() < count {
-            tcx.dcx().span_err(*at, NOT_CHECKED);
+            refuse(tcx, *at, Rejection::UncheckedAttribute);
         }
     }
 }

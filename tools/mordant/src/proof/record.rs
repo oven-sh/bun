@@ -12,6 +12,7 @@ use rustc_session::output::filename_for_metadata;
 
 use super::cfg;
 use super::lower::origin;
+use super::rejection::{Rejection, refuse_crate};
 use crate::protocol::{PROOF_UNPUBLISHED_ENV, record};
 
 /// Whether the package can't be published, so that a run can check all callers.
@@ -26,8 +27,7 @@ pub(super) fn write(tcx: TyCtxt<'_>, lines: &[String]) {
     if let OutFileName::Real(metadata) = filename_for_metadata(tcx.sess, outputs) {
         let path = metadata.with_extension(record::EXTENSION);
         if let Err(err) = fs::write(&path, lines.join("\n")) {
-            tcx.dcx()
-                .err(format!("could not write {}: {err}", path.display()));
+            refuse_crate(tcx, Rejection::RecordNotWritten { path: &path, err });
         }
     }
 }

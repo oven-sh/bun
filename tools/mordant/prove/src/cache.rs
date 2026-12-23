@@ -65,7 +65,7 @@ impl Cache {
                 kind,
                 at: _,
                 clause: _,
-                message: _,
+                failure: _,
             } = it;
             (path, claim, facts, kind)
         });

@@ -326,14 +326,14 @@ fn main() -> ExitCode {
     };
     if args.first().is_some_and(|a| a == "prove") {
         if fixes || stale != Stale::Ignore {
-            return fail("`prove` runs no lint, so it has nothing to fix and no baseline");
+            return fail(prove::Error::LintOption);
         }
         let tools = prove::Toolchain {
             cargo: &cargo,
             rustc: &rustc,
             driver: &driver,
         };
-        return prove::run(&tools, &meta, args.split_off(1));
+        return prove::run(&tools, &meta, args.split_off(1)).unwrap_or_else(fail);
     }
     // The text to hand the compilations, unless they inherit it.
     let config = if env::var_os(protocol::CONFIG_ENV).is_some() {

@@ -1,6 +1,8 @@
 //! Numeric intrinsics: bit counts, byte conversions, powers, floats and transmutes.
 use crate::big::Big;
+use crate::construct::Construct;
 use crate::ir::{Binary, FnKind, Function, Kind, TyId};
+use crate::refusal::Failure;
 use crate::run::{Outcome, Run};
 use crate::sorts::View;
 use crate::term::{FALSE, Op, Sort, TRUE, Term};
@@ -207,12 +209,11 @@ impl Run<'_> {
         ) && rest.starts_with(&self.program.types[function.locals[1].0].name)
         {
             let raised = self.raised(width, value, self.term(&args[1])?);
-            let (exact, fits) =
-                self.read(raised, "`pow` with an unknown base and an unknown exponent")?;
+            let (exact, fits) = self.read(raised, Construct::PowOfUnknowns)?;
             if function.item == "checked_pow" {
                 return self.option(result, fits, Val::Term(exact)).map(Some);
             }
-            self.require_for_model(state, fits, "`pow` may overflow")?;
+            self.require_for_model(state, fits, Failure::PowOverflow)?;
             return Ok(Some(Val::Term(exact)));
         }
         let Some(name) = function.path.strip_prefix("core::intrinsics::") else {
@@ -222,7 +223,7 @@ impl Run<'_> {
         if name.ends_with("_nonzero") {
             let is_zero = self.terms.eq(value, zero);
             let not_zero = self.terms.not(is_zero);
-            self.require(state, not_zero, "the argument may be zero", None);
+            self.require(state, not_zero, Failure::ZeroArgument, None);
         }
         Ok(Some(Val::Term(match name {
             "ctlz" | "ctlz_nonzero" => self.first(bits, |run, at| {
@@ -328,7 +329,7 @@ impl Run<'_> {
                         self.terms.within(0xe000.into(), value, 0x10_ffff.into()),
                     );
                     let valid = self.terms.or(low, high);
-                    self.require(state, valid, "this may not be a valid `char`", None);
+                    self.require(state, valid, Failure::InvalidChar, None);
                     value
                 }
                 (Kind::Int { signed: false, .. }, Kind::Float { .. })
@@ -354,7 +355,7 @@ impl Run<'_> {
     /// An arbitrary value of the type, because the bits of a NaN may differ between runs.
     pub fn any_float(&mut self, state: &State, ty: TyId) -> Outcome<Val> {
         if self.is_proof() {
-            return self.unsupported("a float operation in a proof");
+            return self.unsupported(Construct::FloatInProof);
         }
         self.fresh(state, "float", ty).map(Val::Term)
     }

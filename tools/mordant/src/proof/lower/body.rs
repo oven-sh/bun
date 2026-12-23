@@ -1,3 +1,4 @@
+use mordant_prove::Construct;
 use mordant_prove::ir::{
     self, Arithmetic, Binary, Block, Cast, Check, Clause, Const, Keyword, Overflow, Projection,
     Statement,
@@ -13,7 +14,7 @@ use rustc_middle::ty::{self, EarlyBinder, Instance, InstanceKind, ShimKind, Ty, 
 use rustc_span::{Span, Spanned, SyntaxContext};
 
 use super::simplify::simplify;
-use super::{Lowering, Unsupported, env, origin, path};
+use super::{Lowering, env, origin, path};
 
 /// The state of lowering one function.
 pub(super) struct BodyLowering<'a, 'tcx> {
@@ -73,14 +74,12 @@ impl<'tcx> Lowering<'tcx> {
         };
         let mut blocks = simplify(reader.blocks(last));
         if is_unsafe {
-            let why = Unsupported(
-                "`unsafe`, `#[linkage]`, or a macro from another crate that may expand to them",
-            );
+            let why = Construct::Unsafe;
             let marker = reader.opaque(why, (function.at, false), |_| {});
             blocks[0].statements.insert(0, marker);
         }
         if last.is_none() && differs_at_compile_time(tcx, instance) {
-            let why = reader.unsupported_message(Unsupported("`const_eval_select`"));
+            let why = reader.here(Construct::ConstEvalSelect);
             blocks[0].statements.push(Statement::Unsupported(why));
         }
         function.blocks = Some(blocks);
@@ -120,17 +119,17 @@ fn is_known<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> bool {
     })
 }
 
-fn unsupported_block(why: &str) -> Block {
+fn unsupported_block(why: Construct) -> Block {
     Block {
-        statements: vec![Statement::Unsupported(why.to_string())],
+        statements: vec![Statement::Unsupported(why)],
         terminator: ir::Terminator::Abort,
     }
 }
 
 impl<'tcx> BodyLowering<'_, 'tcx> {
-    pub(super) fn unsupported_message(&self, Unsupported(what): Unsupported) -> String {
+    pub(super) fn here(&self, what: Construct) -> Construct {
         let function = path(self.lowering.tcx, self.instance.def_id());
-        format!("{what}, in `{function}`")
+        Construct::In(Box::new(what), function)
     }
 
     /// The blocks that are reachable without unwinding and without passing `last`.
@@ -149,9 +148,7 @@ impl<'tcx> BodyLowering<'_, 'tcx> {
             }
         }
         let or_stop = |it: Option<Block>| {
-            it.unwrap_or_else(|| {
-                unsupported_block("a body that is trusted or verified in its own crate")
-            })
+            it.unwrap_or_else(|| unsupported_block(Construct::BodyOfOtherCrate))
         };
         blocks.into_iter().map(or_stop).collect()
     }
@@ -181,7 +178,7 @@ impl<'tcx> BodyLowering<'_, 'tcx> {
                 }));
                 return ir::Terminator::Goto(next.as_usize());
             }
-            statements.push(Statement::Unsupported(self.unsupported_message(why)));
+            statements.push(Statement::Unsupported(self.here(why)));
             ir::Terminator::Abort
         });
         Block {
@@ -194,19 +191,19 @@ impl<'tcx> BodyLowering<'_, 'tcx> {
         &mut self,
         kind: &StatementKind<'tcx>,
         at: ir::SpanId,
-    ) -> Result<Option<Statement>, Unsupported> {
+    ) -> Result<Option<Statement>, Construct> {
         Ok(Some(match kind {
             StatementKind::Assign(both) => {
                 let value = self.rvalue(&both.1)?;
                 Statement::Assign(self.place(both.0)?, value, at)
             }
             StatementKind::SetDiscriminant { .. } => {
-                return Err(Unsupported("an enum that is initialized field by field"));
+                return Err(Construct::EnumByField);
             }
             StatementKind::Intrinsic(intrinsic) => match &**intrinsic {
                 NonDivergingIntrinsic::Assume(fact) => Statement::Assume(self.operand(fact)?),
                 NonDivergingIntrinsic::CopyNonOverlapping(_) => {
-                    return Err(Unsupported("a raw pointer"));
+                    return Err(Construct::RawPointer);
                 }
             },
             StatementKind::StorageLive(_)
@@ -225,7 +222,7 @@ impl<'tcx> BodyLowering<'_, 'tcx> {
         place.ty(self.body, self.lowering.tcx).ty
     }
 
-    pub(super) fn place(&mut self, place: Place<'tcx>) -> Result<ir::Place, Unsupported> {
+    pub(super) fn place(&mut self, place: Place<'tcx>) -> Result<ir::Place, Construct> {
         let mut projections = Vec::new();
         for (base, step) in place.iter_projections() {
             if let ProjectionElem::Field(..) | ProjectionElem::Downcast(..) = step {
@@ -248,7 +245,7 @@ impl<'tcx> BodyLowering<'_, 'tcx> {
                 ProjectionElem::OpaqueCast(_)
                 | ProjectionElem::UnwrapUnsafeBinder(_)
                 | ProjectionElem::PhantomDeref => {
-                    return Err(Unsupported("an unstable kind of place expression"));
+                    return Err(Construct::UnstablePlace);
                 }
             });
         }
@@ -259,7 +256,7 @@ impl<'tcx> BodyLowering<'_, 'tcx> {
         })
     }
 
-    fn operand(&mut self, operand: &Operand<'tcx>) -> Result<ir::Operand, Unsupported> {
+    fn operand(&mut self, operand: &Operand<'tcx>) -> Result<ir::Operand, Construct> {
         let tcx = self.lowering.tcx;
         Ok(match operand {
             Operand::Copy(place) => ir::Operand::Copy(self.place(*place)?),
@@ -270,9 +267,7 @@ impl<'tcx> BodyLowering<'_, 'tcx> {
                 if matches!(check, RuntimeChecks::OverflowChecks)
                     || !origin::is_std(tcx, self.instance.def_id()) =>
             {
-                return Err(Unsupported(
-                    "code that depends on which run-time checks are compiled in",
-                ));
+                return Err(Construct::RuntimeChecks);
             }
             Operand::RuntimeChecks(check) => ir::Operand::Const(
                 Const::Bool(check.value(tcx.sess)),
@@ -284,7 +279,7 @@ impl<'tcx> BodyLowering<'_, 'tcx> {
     fn operands<'b>(
         &mut self,
         all: impl Iterator<Item = &'b Operand<'tcx>>,
-    ) -> Result<Vec<ir::Operand>, Unsupported>
+    ) -> Result<Vec<ir::Operand>, Construct>
     where
         'tcx: 'b,
     {
@@ -304,7 +299,7 @@ impl<'tcx> BodyLowering<'_, 'tcx> {
         Some(place.to_place(tcx))
     }
 
-    fn rvalue(&mut self, value: &Rvalue<'tcx>) -> Result<ir::Rvalue, Unsupported> {
+    fn rvalue(&mut self, value: &Rvalue<'tcx>) -> Result<ir::Rvalue, Construct> {
         let tcx = self.lowering.tcx;
         Ok(match value {
             Rvalue::Use(operand, _) => ir::Rvalue::Use(self.operand(operand)?),
@@ -313,7 +308,7 @@ impl<'tcx> BodyLowering<'_, 'tcx> {
                 let count = count.try_to_target_usize(tcx);
                 ir::Rvalue::Repeat(
                     self.operand(item)?,
-                    count.ok_or(Unsupported("an array of unknown length"))?,
+                    count.ok_or(Construct::ArrayOfUnknownLength)?,
                 )
             }
             Rvalue::Ref(_, how, place) => ir::Rvalue::Ref {
@@ -332,15 +327,13 @@ impl<'tcx> BodyLowering<'_, 'tcx> {
                 if self.lowering.contains_callable(from.ty(self.body, tcx))
                     && !self.lowering.contains_callable(*to) =>
             {
-                return Err(Unsupported(
-                    "casting a function or closure to a pointer or `dyn`",
-                ));
+                return Err(Construct::CastToPointer);
             }
             Rvalue::Cast(kind, from, to) => {
                 ir::Rvalue::Cast(cast(*kind), self.operand(from)?, self.lowering.type_id(*to))
             }
             Rvalue::BinaryOp(operator, both) => ir::Rvalue::Binary(
-                binary(*operator).ok_or(Unsupported("a raw pointer"))?,
+                binary(*operator).ok_or(Construct::RawPointer)?,
                 self.operand(&both.0)?,
                 self.operand(&both.1)?,
             ),
@@ -361,7 +354,7 @@ impl<'tcx> BodyLowering<'_, 'tcx> {
                     AggregateKind::Array(_) | AggregateKind::Tuple | AggregateKind::Closure(..) => {
                         0
                     }
-                    _ => return Err(Unsupported("a union, a raw pointer or an `async` block")),
+                    _ => return Err(Construct::UnionPointerOrAsync),
                 };
                 ir::Rvalue::Aggregate {
                     ty: self.lowering.type_id(of),
@@ -370,9 +363,9 @@ impl<'tcx> BodyLowering<'_, 'tcx> {
                 }
             }
             Rvalue::RawPtr(_, place) => ir::Rvalue::Address(self.place(*place)?),
-            Rvalue::ThreadLocalRef(_) => return Err(Unsupported("a thread-local value")),
+            Rvalue::ThreadLocalRef(_) => return Err(Construct::ThreadLocal),
             Rvalue::WrapUnsafeBinder(..) | Rvalue::Reborrow(..) => {
-                return Err(Unsupported("an unstable kind of expression"));
+                return Err(Construct::UnstableExpression);
             }
         })
     }
@@ -381,7 +374,7 @@ impl<'tcx> BodyLowering<'_, 'tcx> {
         &mut self,
         data: &BasicBlockData<'tcx>,
         statements: &mut Vec<Statement>,
-    ) -> Result<ir::Terminator, Unsupported> {
+    ) -> Result<ir::Terminator, Construct> {
         let (tcx, terminator) = (self.lowering.tcx, data.terminator());
         Ok(match &terminator.kind {
             TerminatorKind::Goto { target: to, .. }
@@ -414,7 +407,7 @@ impl<'tcx> BodyLowering<'_, 'tcx> {
             TerminatorKind::Drop { place, target, .. } => {
                 let of = self.lowering.model_outermost(self.type_of(*place));
                 match Instance::resolve_drop_glue(tcx, of) {
-                    _ if of.is_trait() => return Err(Unsupported("dropping a `dyn` value")),
+                    _ if of.is_trait() => return Err(Construct::DropOfDyn),
                     glue if drops_nothing(glue) => ir::Terminator::Goto(target.as_usize()),
                     glue => ir::Terminator::Drop {
                         place: self.place(*place)?,
@@ -427,7 +420,7 @@ impl<'tcx> BodyLowering<'_, 'tcx> {
             TerminatorKind::Call {
                 call_source: CallSource::Use,
                 ..
-            } => return Err(Unsupported("`.use`")),
+            } => return Err(Construct::Use),
             TerminatorKind::Call {
                 func,
                 args,
@@ -460,7 +453,7 @@ impl<'tcx> BodyLowering<'_, 'tcx> {
             | TerminatorKind::Yield { .. }
             | TerminatorKind::CoroutineDrop
             | TerminatorKind::InlineAsm { .. } => {
-                return Err(Unsupported("`asm!`, `become` or `async`"));
+                return Err(Construct::AsmBecomeOrAsync);
             }
         })
     }
@@ -471,14 +464,14 @@ impl<'tcx> BodyLowering<'_, 'tcx> {
         (func, args): (&Operand<'tcx>, &[Spanned<Operand<'tcx>>]),
         (destination, to): (Place<'tcx>, Option<ir::BlockId>),
         statements: &mut Vec<Statement>,
-    ) -> Result<ir::Terminator, Unsupported> {
+    ) -> Result<ir::Terminator, Construct> {
         let tcx = self.lowering.tcx;
         let callee = match *func.ty(self.body, tcx).kind() {
             ty::FnDef(def, args) => {
                 let args = args.no_bound_vars();
                 let resolved =
                     args.and_then(|it| Instance::try_resolve(tcx, env(), def, it).ok()?);
-                Some(resolved.ok_or(Unsupported("a call that doesn't resolve to one function"))?)
+                Some(resolved.ok_or(Construct::UnresolvedCall)?)
             }
             _ => None,
         };
@@ -518,9 +511,9 @@ impl<'tcx> BodyLowering<'_, 'tcx> {
         keyword: Keyword,
         at: Span,
         args: &[Spanned<Operand<'tcx>>],
-    ) -> Result<Option<Statement>, Unsupported> {
+    ) -> Result<Option<Statement>, Construct> {
         let closure = args.iter().map(|it| &it.node).next();
-        let closure = closure.ok_or(Unsupported("an empty attribute"))?;
+        let closure = closure.ok_or(Construct::EmptyAttribute)?;
         let of = closure.ty(self.body, self.lowering.tcx);
         let clause = self.lowering.clause(keyword, of, self.body, at)?;
         if let Keyword::Requires | Keyword::Ensures = keyword {

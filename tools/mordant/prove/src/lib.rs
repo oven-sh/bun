@@ -33,6 +33,7 @@ mod cache;
 mod callers;
 mod calls;
 mod cells;
+mod construct;
 mod drops;
 mod evaluate;
 mod graph;
@@ -42,6 +43,7 @@ mod lists;
 mod loops;
 mod numbers;
 mod obligations;
+mod refusal;
 mod run;
 mod smt;
 mod solver;
@@ -53,7 +55,9 @@ mod value;
 
 pub use cache::Cache;
 use calls::Generated;
-use ir::{FnId, Function, Program, SpanId};
+pub use construct::Construct;
+use ir::{FnId, Function, Program};
+pub use refusal::{Refusal, Why};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -82,28 +86,6 @@ pub struct Verdict {
     /// How many of them were proved without the solver.
     pub evaluated: usize,
     pub assumptions: Vec<String>,
-}
-
-pub struct Refusal {
-    pub kind: RefusalKind,
-    pub at: SpanId,
-    pub clause: Option<SpanId>,
-    pub message: String,
-    /// A counterexample, or empty if there is none.
-    pub input: String,
-    /// The calls that lead to an unsupported construct, outermost first.
-    pub calls: Vec<String>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum RefusalKind {
-    NotProved,
-    /// The assumptions contradict each other.
-    Vacuous,
-    ResourceLimit,
-    SolverError,
-    /// A construct that the prover does not support.
-    Unsupported,
 }
 
 /// Verifies the roots, and the local contracts and recursive definitions that they depend on.
@@ -168,13 +150,10 @@ fn verify(
     also_verify: &Mutex<Vec<FnId>>,
     options: &Options,
 ) -> Verdict {
-    let unsupported = |at, message, calls| Refusal {
-        kind: RefusalKind::Unsupported,
+    let refusal = |at, why| Refusal {
         at,
         clause: None,
-        message,
-        input: String::new(),
-        calls,
+        why,
     };
     let Function { name, path, at, .. } = &program.fns[function];
     let prepare = |is_retry| {
@@ -190,7 +169,7 @@ fn verify(
             Verdict {
                 function,
                 refusals: budget::limited(path, || refusals(found.obligations, name, options))
-                    .unwrap_or_else(|| vec![unsupported(*at, budget::TOO_LARGE.into(), vec![])]),
+                    .unwrap_or_else(|| vec![refusal(*at, Why::TOO_LARGE)]),
                 goals,
                 evaluated,
                 assumptions: found.assumptions,
@@ -198,7 +177,7 @@ fn verify(
         }
         Err(run::Unsupported { at, what, calls }) => Verdict {
             function,
-            refusals: vec![unsupported(at, what, calls)],
+            refusals: vec![refusal(at, Why::Unsupported { what, calls })],
             goals: 0,
             evaluated: 0,
             assumptions: vec![],
@@ -223,26 +202,18 @@ fn verify(
             it => it,
         };
         let first = decide(first, options);
-        let is_vacuous = |it: &Refusal| it.kind == RefusalKind::Vacuous;
-        let is_decided = |it: &Refusal| it.kind == RefusalKind::NotProved || is_vacuous(it);
+        let is_vacuous = |it: &Refusal| it.why.is_vacuous();
+        let is_decided = |it: &Refusal| matches!(it.why, Why::NotProved { .. }) || is_vacuous(it);
         (second.filter(|_| !first.refusals.is_empty() && !first.refusals.iter().any(is_vacuous)))
             .map(|it| decide(Ok(it), limited))
             .filter(|it| it.refusals.iter().all(is_decided))
             .unwrap_or(first)
     });
-    result.unwrap_or_else(|_| {
-        let refusals = vec![unsupported(
-            *at,
-            "internal error in the prover, so this function isn't proved. Please report it"
-                .to_string(),
-            vec![],
-        )];
-        Verdict {
-            function,
-            refusals,
-            goals: 0,
-            evaluated: 0,
-            assumptions: vec![],
-        }
+    result.unwrap_or_else(|_| Verdict {
+        function,
+        refusals: vec![refusal(*at, Why::Internal)],
+        goals: 0,
+        evaluated: 0,
+        assumptions: vec![],
     })
 }

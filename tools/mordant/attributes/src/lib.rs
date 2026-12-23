@@ -29,7 +29,7 @@ pub fn invariant(clause: TokenStream, item: TokenStream) -> TokenStream {
     let item: Tokens = item.into_iter().collect();
     match invariant_impl(&item, clause) {
         Some(method) => [stream(&item), method].into_iter().collect(),
-        None => refused(&item, MISPLACED),
+        None => refused(&item, Reason::Misplaced),
     }
 }
 
@@ -39,7 +39,7 @@ pub fn invariant(clause: TokenStream, item: TokenStream) -> TokenStream {
 pub fn decreases(clause: TokenStream, item: TokenStream) -> TokenStream {
     let tokens: Tokens = item.clone().into_iter().collect();
     on_function(item, |_| match measures(&tokens).next() {
-        Some(place) => Err(Refusal(place, ONE_MEASURE)),
+        Some(place) => Err(Refusal(place, Reason::SecondMeasure)),
         None => Ok(measure(Span::call_site(), clause)),
     })
 }
@@ -47,7 +47,7 @@ pub fn decreases(clause: TokenStream, item: TokenStream) -> TokenStream {
 /// Proof steps before a statement. Later attributes can use the names that they bind with `let`.
 #[proc_macro_attribute]
 pub fn by(_: TokenStream, item: TokenStream) -> TokenStream {
-    refused(&item.into_iter().collect::<Tokens>(), MISPLACED)
+    refused(&item.into_iter().collect::<Tokens>(), Reason::Misplaced)
 }
 
 /// The prover assumes the other attributes and does not check the body. The argument is the reason.
@@ -56,20 +56,13 @@ pub fn trusted(reason: TokenStream, item: TokenStream) -> TokenStream {
     on_function(item, |_| {
         let said = reason.to_string();
         if !said.starts_with('"') || said.trim_matches('"').trim().is_empty() {
-            return Err(Refusal::here("give a reason: `trusted(\"..\")`"));
+            return Err(Refusal::here(Reason::UnexplainedTrust));
         }
         Ok(closure_marker("trusted", Span::call_site(), reason))
     })
 }
 
 type Tokens = Vec<TokenTree>;
-
-/// A function's attribute expands the attributes in its body, so `by` or a loop attribute that
-/// rustc expands separately is misplaced.
-const MISPLACED: &str =
-    "this attribute isn't allowed here, or the enclosing function has no `mordant` attribute";
-
-const ONE_MEASURE: &str = "use a single `decreases` with comma-separated values";
 
 const PRELUDE: &str = "#[allow(unused_imports)] use ::mordant_ghost::{
     Int, Same as _, Seq, View as _, __core::{assert, matches}, exists, forall, implies, int
@@ -79,16 +72,83 @@ const PRELUDE: &str = "#[allow(unused_imports)] use ::mordant_ghost::{
 const STRICT: &str =
     "#[deny(unused_variables, unsafe_code, overflowing_literals)] #[allow(unused_parens)]";
 
-struct Refusal(Span, &'static str);
+struct Refusal(Span, Reason);
+
+#[derive(Clone, Copy)]
+enum Reason {
+    /// A function's attribute expands the attributes in its body, so `by` or a loop attribute that
+    /// rustc expands separately is misplaced.
+    Misplaced,
+    SecondMeasure,
+    UnexplainedTrust,
+    ItemInClause,
+    MacroInClause,
+    ReturnInClause,
+    MisplacedOld,
+    NoBody,
+    AmbiguousName,
+    SavedInConstFn,
+    Async,
+    DuplicateParameter,
+    CfgOnParameter,
+    UnnamedParameter,
+    InMacroCall,
+    ByWithoutStatement,
+    PatternInLet,
+    NotOnLoop,
+    IterationsWithoutFor,
+    BlockInLoopHeader,
+    NoLoopBody,
+}
+
+impl Reason {
+    fn message(self) -> &'static str {
+        match self {
+            Reason::Misplaced => {
+                "this attribute isn't allowed here, or the enclosing function has no `mordant` attribute"
+            }
+            Reason::SecondMeasure => "use a single `decreases` with comma-separated values",
+            Reason::UnexplainedTrust => "give a reason: `trusted(\"..\")`",
+            Reason::ItemInClause => "items and attributes aren't allowed inside this attribute",
+            Reason::MacroInClause => {
+                "only the macros `assert!`, `implies!` and `matches!` are allowed inside this attribute"
+            }
+            Reason::ReturnInClause => "`return` isn't allowed inside this attribute",
+            Reason::MisplacedOld => {
+                "`old(..)` and `iterations()` aren't allowed in this position, nor `old(..)` on `result`"
+            }
+            Reason::NoBody => {
+                "this function has no body. Put the attribute on a function that calls it"
+            }
+            Reason::AmbiguousName => "this name is ambiguous, because the function uses it too",
+            Reason::SavedInConstFn => {
+                "a `const fn` can't save a value with `by(let ..)`, or with `old(..)` in its body"
+            }
+            Reason::Async => "`async` functions aren't supported",
+            Reason::DuplicateParameter => "two parameters have the same name",
+            Reason::CfgOnParameter => "`cfg` on a parameter isn't supported",
+            Reason::UnnamedParameter => "give this parameter a name",
+            Reason::InMacroCall => "`mordant` attributes aren't allowed inside a macro call",
+            Reason::ByWithoutStatement => "`by(..)` must be on a statement",
+            Reason::PatternInLet => "write `let name = value`",
+            Reason::NotOnLoop => "this attribute must be directly on a loop",
+            Reason::IterationsWithoutFor => "`iterations()` only works on `for` loops",
+            Reason::BlockInLoopHeader => {
+                "put parentheses around this, so that its block isn't parsed as the loop body"
+            }
+            Reason::NoLoopBody => "could not find the body of this loop",
+        }
+    }
+}
 
 impl Refusal {
     /// At the attribute that is being expanded.
-    fn here(why: &'static str) -> Refusal {
+    fn here(why: Reason) -> Refusal {
         Refusal(Span::call_site(), why)
     }
 
     fn into_error(self) -> TokenStream {
-        let why = format!("mordant: {}", self.1);
+        let why = format!("mordant: {}", self.1.message());
         text(
             self.0,
             &format!("::mordant_ghost::__core::compile_error! {{ {why:?} }}"),
@@ -97,7 +157,7 @@ impl Refusal {
 }
 
 /// Keeps an item, so that its uses cause no more errors. An expression is replaced by the error.
-fn refused(item: &[TokenTree], why: &'static str) -> TokenStream {
+fn refused(item: &[TokenTree], why: Reason) -> TokenStream {
     let is_item = item_length(without_attributes(item)).is_some();
     let item = stream(if is_item { item } else { &[] });
     [Refusal::here(why).into_error(), item]
@@ -285,13 +345,15 @@ fn find_forbidden(clause: TokenStream) -> Option<Refusal> {
         let why = if let TokenTree::Group(it) = token {
             return find_forbidden(it.stream());
         } else if ident == "#" || !is_lifetime && ITEMS.split(' ').any(|it| it == ident) {
-            "items and attributes aren't allowed inside this attribute"
-        } else if is_macro && (is_member(&tokens, at) || !is_ident(Some(token), &ALLOWED_BEFORE_BANG)) {
-            "only the macros `assert!`, `implies!` and `matches!` are allowed inside this attribute"
+            Reason::ItemInClause
+        } else if is_macro
+            && (is_member(&tokens, at) || !is_ident(Some(token), &ALLOWED_BEFORE_BANG))
+        {
+            Reason::MacroInClause
         } else if ident == "return" {
-            "`return` isn't allowed inside this attribute"
+            Reason::ReturnInClause
         } else if is_called && ["old", "iterations"].contains(&&*ident) {
-            "`old(..)` and `iterations()` aren't allowed in this position, nor `old(..)` on `result`"
+            Reason::MisplacedOld
         } else {
             return None;
         };
@@ -386,7 +448,7 @@ fn on_function(
 ) -> TokenStream {
     let item: Tokens = item.into_iter().collect();
     let Some((body, signature)) = item.split_last() else {
-        return refused(&item, MISPLACED);
+        return refused(&item, Reason::Misplaced);
     };
     let block = unwrapped(std::slice::from_ref(body));
     let is_function = is_ident(
@@ -395,9 +457,9 @@ fn on_function(
     );
     let Some(block) = group(block.first(), Delimiter::Brace).filter(|_| is_function) else {
         let why = if is_function {
-            "this function has no body. Put the attribute on a function that calls it"
+            Reason::NoBody
         } else {
-            MISPLACED
+            Reason::Misplaced
         };
         return refused(&item, why);
     };
@@ -409,8 +471,9 @@ fn on_function(
     for name in &clauses.names {
         let all = [signature, &code, &clauses.at_entry];
         if all.iter().any(|it| uses(it, &unraw(name))) {
-            let why = "this name is ambiguous, because the function uses it too";
-            clauses.refused.push(Refusal(name.span(), why));
+            clauses
+                .refused
+                .push(Refusal(name.span(), Reason::AmbiguousName));
         }
     }
     let mut start = 0;
@@ -428,9 +491,7 @@ fn on_function(
         Err(refusal) => clauses.refused.push(refusal),
     }
     if uses(qualifiers(signature), "const") && uses(&code, "__value") {
-        let why =
-            "a `const fn` can't save a value with `by(let ..)`, or with `old(..)` in its body";
-        clauses.refused.push(Refusal::here(why));
+        clauses.refused.push(Refusal::here(Reason::SavedInConstFn));
     }
     let errors = clauses.refused.into_iter().map(Refusal::into_error);
     errors
@@ -498,9 +559,9 @@ struct Parameter {
 impl Signature {
     fn of(signature: &[TokenTree]) -> Result<Signature, Refusal> {
         if uses(qualifiers(signature), "async") {
-            return Err(Refusal::here("`async` functions aren't supported"));
+            return Err(Refusal::here(Reason::Async));
         }
-        let (at, list) = parameters(signature).ok_or(Refusal::here(MISPLACED))?;
+        let (at, list) = parameters(signature).ok_or(Refusal::here(Reason::Misplaced))?;
         let tokens: Tokens = list.stream().into_iter().collect();
         let result = signature[at + 1..].iter();
         let result = result.take_while(|&it| !is_ident(Some(it), &["where"]));
@@ -508,7 +569,7 @@ impl Signature {
         let parameters = parameters.collect::<Result<Vec<_>, _>>()?;
         let names: Vec<_> = parameters.iter().filter_map(Parameter::name).collect();
         if (0..names.len()).any(|at| names[..at].contains(&names[at])) {
-            return Err(Refusal::here("two parameters have the same name"));
+            return Err(Refusal::here(Reason::DuplicateParameter));
         }
         Ok(Signature {
             parameters,
@@ -595,8 +656,7 @@ const OLD_VALUE: &str =
 impl Parameter {
     fn of(tokens: &[TokenTree]) -> Result<Parameter, Refusal> {
         if uses(tokens, "cfg") || uses(tokens, "cfg_attr") {
-            let why = "`cfg` on a parameter isn't supported";
-            return Err(Refusal(tokens[0].span(), why));
+            return Err(Refusal(tokens[0].span(), Reason::CfgOnParameter));
         }
         let tokens = without_attributes(tokens);
         let is_colon = |&at: &usize| {
@@ -641,7 +701,7 @@ impl Parameter {
         };
         let needs_name = is_mut_ref || is_hidden || uses(&it.pattern, "mut");
         if needs_name && it.name().is_none() && !is_ident(it.pattern.first(), &["_"]) {
-            return Err(Refusal(tokens[0].span(), "give this parameter a name"));
+            return Err(Refusal(tokens[0].span(), Reason::UnnamedParameter));
         }
         Ok(it)
     }
@@ -721,8 +781,8 @@ impl BodyClauses {
     fn read_group(&mut self, group: &Group, is_for_macro: bool) -> TokenTree {
         let tokens: Tokens = group.stream().into_iter().collect();
         if is_for_macro && uses(&tokens, "mordant") {
-            let why = "`mordant` attributes aren't allowed inside a macro call";
-            self.refused.push(Refusal(group.span(), why));
+            self.refused
+                .push(Refusal(group.span(), Reason::InMacroCall));
         }
         let was_in_block = self.in_block;
         self.in_block = group.delimiter() == Delimiter::Brace;
@@ -747,7 +807,7 @@ impl BodyClauses {
                 _ => is_punct(Some(it), ';'),
             });
         let second = measures(all).nth(1);
-        (self.refused).extend(second.map(|place| Refusal(place, ONE_MEASURE)));
+        (self.refused).extend(second.map(|place| Refusal(place, Reason::SecondMeasure)));
         let (mut others, mut of_loop) = (Tokens::new(), Tokens::new());
         for attribute in all.chunks(2) {
             let place = attribute[1].span();
@@ -757,8 +817,8 @@ impl BodyClauses {
                 {
                     match &*ident.to_string() {
                         "by" if !starts_statement => {
-                            let why = "`by(..)` must be on a statement";
-                            self.refused.push(Refusal(place, why));
+                            self.refused
+                                .push(Refusal(place, Reason::ByWithoutStatement));
                         }
                         "by" => out.extend(self.steps(place, clause.stream(), &cfg)),
                         "invariant" => {
@@ -794,8 +854,8 @@ impl BodyClauses {
                     saved_let(place, &format!("__kept_{}", unraw(name)), value)
                 }
                 [first, ..] if is_ident(Some(first), &["let"]) => {
-                    let why = "write `let name = value`";
-                    self.refused.push(Refusal(first.span(), why));
+                    self.refused
+                        .push(Refusal(first.span(), Reason::PatternInLet));
                     continue;
                 }
                 _ => {
@@ -849,11 +909,11 @@ impl BodyClauses {
         let labelled = if is_punct(tokens.first(), '\'') { 3 } else { 0 };
         let (label, rest) = tokens.split_at(labelled.min(tokens.len()));
         let is_loop = |it: &(&TokenTree, _)| is_ident(Some(it.0), &["loop", "while", "for"]);
-        let (keyword, rest) = (rest.split_first().filter(is_loop))
-            .ok_or(Refusal(place, "this attribute must be directly on a loop"))?;
+        let (keyword, rest) =
+            (rest.split_first().filter(is_loop)).ok_or(Refusal(place, Reason::NotOnLoop))?;
         let kind = keyword.to_string();
         if kind != "for" && uses(markers, "__mordant_iterations") {
-            return Err(Refusal(place, "`iterations()` only works on `for` loops"));
+            return Err(Refusal(place, Reason::IterationsWithoutFor));
         }
         let markers = stream(markers);
         let length = if kind == "loop" {
@@ -922,7 +982,6 @@ fn item_length(tokens: &[TokenTree]) -> Option<usize> {
 /// outside a pattern. A header with a block of its own is refused.
 fn header_length(tokens: &[TokenTree], mut in_pattern: bool) -> Result<usize, Refusal> {
     let with_block = ["if", "match", "unsafe", "const", "loop", "while", "for"];
-    let why = "put parentheses around this, so that its block isn't parsed as the loop body";
     for (at, token) in tokens.iter().enumerate() {
         let before = tokens.get(at.wrapping_sub(1));
         if in_pattern {
@@ -931,17 +990,17 @@ fn header_length(tokens: &[TokenTree], mut in_pattern: bool) -> Result<usize, Re
         } else if is_ident(Some(token), &["let"]) {
             in_pattern = true;
         } else if is_ident(Some(token), &with_block) {
-            return Err(Refusal(token.span(), why));
+            return Err(Refusal(token.span(), Reason::BlockInLoopHeader));
         } else if group(Some(token), Delimiter::Brace).is_some() {
             let is_operand = is_ident(before, &["in", "async", "move"])
                 || matches!(before, Some(TokenTree::Punct(it)) if *it != '.' && *it != '?')
                 || at == 0;
             return if is_operand {
-                Err(Refusal(token.span(), why))
+                Err(Refusal(token.span(), Reason::BlockInLoopHeader))
             } else {
                 Ok(at)
             };
         }
     }
-    Err(Refusal::here("could not find the body of this loop"))
+    Err(Refusal::here(Reason::NoLoopBody))
 }

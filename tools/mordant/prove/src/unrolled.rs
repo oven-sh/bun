@@ -1,5 +1,6 @@
 //! A second attempt for a function that isn't proved: loops without attributes whose number of
 //! iterations does not depend on the input are unrolled.
+use crate::construct::Construct;
 use crate::ir::{BlockId, Kind, Statement, Terminator, TyId};
 use crate::run::{Exits, Frame, Outcome, Run};
 use crate::term::{Op, TRUE, Term};
@@ -31,12 +32,12 @@ impl<'a> Run<'a> {
                 };
                 let exits = run.run_once(state, frame, head, test)?;
                 if run.candidates > candidates {
-                    return run.unsupported("an inner loop that can't be unrolled");
+                    return run.unsupported(Construct::InnerLoopNotUnrolled);
                 }
                 out.extend(exits.out);
                 next = State::merged(&mut run.terms, exits.back);
             }
-            run.unsupported("a long loop")
+            run.unsupported(Construct::LongLoop)
         });
         self.may_unroll_loop = before || out.is_some();
         out
@@ -65,12 +66,12 @@ impl<'a> Run<'a> {
         let on = self.operand(&mut state.clone(), frame, on)?;
         let is_constant = matches!(self.terms.op(self.term(&on)?), Op::Int(_) | Op::Bool(_));
         if !is_constant || self.unrolled == Some(MAX_TOTAL) {
-            return self.unsupported("a loop that can't be unrolled");
+            return self.unsupported(Construct::LoopNotUnrolled);
         }
         self.unrolled = self.unrolled.map(|it| it + 1);
         let exits = self.region(state, frame, test, Some(head))?;
         if !exits.returned.is_empty() {
-            return self.unsupported("this `return` inside a loop");
+            return self.unsupported(Construct::ReturnInLoop);
         }
         Ok(exits)
     }

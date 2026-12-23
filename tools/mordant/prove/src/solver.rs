@@ -3,12 +3,13 @@ mod search;
 
 use crate::budget::{limited, spend};
 use crate::obligations::{Fact, Goal, GoalKind, Obligations, Termination};
+use crate::refusal::Failure;
 use crate::smt::{Printer, sort_name};
 use crate::term::{FALSE, Op, Sort, TRUE, Term};
 use crate::triggers::split_forall;
-use crate::{Options, Refusal, RefusalKind};
+use crate::{Options, Refusal, Why};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -56,7 +57,19 @@ enum Answer {
     Proved,
     Unproved,
     ResourceLimit,
-    SolverError(String),
+    SolverError(SolverError),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SolverError {
+    #[error("couldn't start it ({0})")]
+    NotStarted(ErrorKind),
+    #[error("it reports {0}, but version {pinned} is required", pinned = pinned_version())]
+    WrongVersion(String),
+    #[error("it stopped responding")]
+    StoppedResponding,
+    #[error("{0}")]
+    UnexpectedOutput(String),
 }
 
 /// The number of solvers that work on a part of a function's goals.
@@ -91,7 +104,7 @@ struct Session {
     /// The resources that the process has counted.
     used: u64,
     /// After an error the push/pop scopes may be wrong, so no later answer counts as a proof.
-    solver_error: Option<String>,
+    solver_error: Option<SolverError>,
     path: Vec<Term>,
     /// For each fact, the length of the path when it was asserted.
     asserted: Vec<Option<usize>>,
@@ -135,7 +148,7 @@ impl Session {
             .stderr(Stdio::null())
             .spawn()
         {
-            Err(why) => self.solver_error = Some(format!("couldn't start it ({why})")),
+            Err(why) => self.solver_error = Some(SolverError::NotStarted(why.kind())),
             Ok(mut child) => {
                 let (input, lines) = (
                     child.stdin.take().unwrap(),
@@ -152,10 +165,7 @@ impl Session {
         }
         let version = self.ask("(get-info :version)\n").concat();
         if !is_pinned(&version) {
-            self.solver_error.get_or_insert(format!(
-                "it reports {version}, but version {} is required",
-                pinned_version()
-            ));
+            (self.solver_error).get_or_insert(SolverError::WrongVersion(version));
         }
         self.send(history);
     }
@@ -177,7 +187,7 @@ impl Session {
             }
         }
         self.solver_error
-            .get_or_insert("it stopped responding".into());
+            .get_or_insert(SolverError::StoppedResponding);
         vec![]
     }
 
@@ -185,7 +195,7 @@ impl Session {
     fn send(&mut self, text: &str) {
         self.history += text;
         if let Some(line) = self.ask(text).into_iter().next() {
-            self.solver_error.get_or_insert(line);
+            (self.solver_error).get_or_insert(SolverError::UnexpectedOutput(line));
         }
     }
 
@@ -209,7 +219,10 @@ impl Session {
                 true => Answer::Unproved,
                 false => Answer::ResourceLimit,
             },
-            _ => Answer::SolverError(self.solver_error.get_or_insert(lines.concat()).clone()),
+            _ => {
+                let output = SolverError::UnexpectedOutput(lines.concat());
+                Answer::SolverError(self.solver_error.get_or_insert(output).clone())
+            }
         };
         if let Some(log) = &mut self.log {
             *log += &format!("; {lines:?} {count} in {:?}\n", began.elapsed());
@@ -343,7 +356,7 @@ impl Verifier<'_> {
         session.check(
             &format!(
                 "; {}\n{script}(push)\n(assert (not (and {})))\n",
-                goal.message.replace('\n', " "),
+                goal.failure.to_string().replace('\n', " "),
                 claims.join(" ")
             ),
             rlimit,
@@ -768,13 +781,10 @@ pub fn verify(obligations: Obligations, function: &str, options: &Options) -> Ve
         options,
     };
     let needs_check = |it: &&Goal| it.claim != TRUE || it.kind == GoalKind::Reachable;
-    let refusal = |kind, at, clause, message, input| Refusal {
-        kind,
+    let refusal = |at, why| Refusal {
         at,
-        clause,
-        message,
-        input,
-        calls: vec![],
+        clause: None,
+        why,
     };
     let may_not_terminate = |verifier: &Verifier, it: &Termination| {
         !it.candidates
@@ -855,55 +865,35 @@ pub fn verify(obligations: Obligations, function: &str, options: &Options) -> Ve
         }
         verifier.dump(&session, "");
         for (goal, answer, input) in left {
-            let (kind, message) = match answer {
-                Answer::SolverError(reply) => (
-                    RefusalKind::SolverError,
-                    format!("z3 failed, so this isn't proved: {reply}"),
-                ),
-                Answer::ResourceLimit => (RefusalKind::ResourceLimit, goal.message.clone()),
-                _ => (RefusalKind::NotProved, goal.message.clone()),
+            let (at, clause, failure) = (goal.at, goal.clause, goal.failure.clone());
+            let why = match answer {
+                Answer::SolverError(error) => Why::Solver(error),
+                Answer::ResourceLimit => Why::ResourceLimit(failure),
+                _ => Why::NotProved { failure, input },
             };
-            refusals.push(refusal(kind, goal.at, goal.clause, message, input));
+            refusals.push(Refusal { at, clause, why });
         }
         if verifier.candidate_checks_left == 0 && !terminations.is_empty() {
-            refusals.push(refusal(
-                RefusalKind::ResourceLimit,
-                first.at,
-                None,
-                "this function has too many loops and calls. Split it".into(),
-                String::new(),
-            ));
+            let why = Why::ResourceLimit(Failure::TooManyLoopsAndCalls);
+            refusals.push(refusal(first.at, why));
         }
-        if let Some(reply) = session.solver_error.clone().filter(|_| refusals.is_empty()) {
-            refusals.push(refusal(
-                RefusalKind::SolverError,
-                first.at,
-                None,
-                format!("z3 failed, so this isn't proved: {reply}"),
-                String::new(),
-            ));
+        if let Some(error) = session.solver_error.clone().filter(|_| refusals.is_empty()) {
+            refusals.push(refusal(first.at, Why::Solver(error)));
         }
     }
     for termination in terminations
         .iter()
         .filter(|it| may_not_terminate(&verifier, it))
     {
-        refusals.push(refusal(
-            match termination.never_returns {
-                Some(_) => RefusalKind::Vacuous,
-                None => RefusalKind::NotProved,
+        let why = match termination.never_returns {
+            Some(_) if termination.candidates.is_empty() => Why::NeverReturns,
+            Some(_) => Why::TrustedCallHasNoResult,
+            None => Why::NotProved {
+                failure: Failure::LoopWithoutMeasure,
+                input: String::new(),
             },
-            termination.at,
-            None,
-            match termination.never_returns {
-                Some(_) if termination.candidates.is_empty() => {
-                    "this function never returns".into()
-                }
-                Some(_) => "no result of this trusted call satisfies its `ensures`".into(),
-                None => "this loop may not terminate. Add `#[mordant::decreases(..)]`".into(),
-            },
-            String::new(),
-        ));
+        };
+        refusals.push(refusal(termination.at, why));
     }
     refusals
 }

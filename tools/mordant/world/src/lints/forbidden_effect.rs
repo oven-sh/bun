@@ -48,13 +48,19 @@ struct Never {
     stops_at: Patterns,
 }
 
-impl TryFrom<Written> for Effects {
-    type Error = String;
+#[derive(Debug, thiserror::Error)]
+pub enum EffectsError {
+    #[error("`effects.by` does not define `{effect}`")]
+    Undefined { effect: String },
+}
 
-    fn try_from(written: Written) -> Result<Self, String> {
+impl TryFrom<Written> for Effects {
+    type Error = EffectsError;
+
+    fn try_from(written: Written) -> Result<Self, EffectsError> {
         let mut named = written.never.iter().flat_map(|it| &it.effects);
         match named.find(|&it| it != REENTER && !written.by.contains_key(it)) {
-            Some(it) => Err(format!("`effects.by` does not define `{it}`")),
+            Some(it) => Err(EffectsError::Undefined { effect: it.clone() }),
             None => Ok(Effects(written)),
         }
     }

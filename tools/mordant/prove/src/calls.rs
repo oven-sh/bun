@@ -7,10 +7,12 @@
 //! Elsewhere its result is arbitrary, so its type must be inhabited.
 use crate::budget::limited;
 use crate::cells::{By, Writes};
+use crate::construct::Construct;
 use crate::evaluate::Definition;
 use crate::graph::{Graph, Role};
 use crate::ir::*;
 use crate::obligations::{GoalKind, Obligations, Termination};
+use crate::refusal::Failure;
 use crate::run::{
     Frame, LoopClauses, ModelConditions, Outcome, Run, SideCondition, Unsupported, too_large,
     type_of,
@@ -106,7 +108,7 @@ fn obligations_with(
         run.verify_caller()?
     };
     if unrolls && !run.may_unroll_loop {
-        run.unsupported::<()>("no loop can be unrolled")?;
+        run.unsupported::<()>(Construct::NothingToUnroll)?;
     }
     let Run {
         terms,
@@ -152,7 +154,7 @@ impl<'a> Run<'a> {
             (State::default(), vec![], vec![], vec![]);
         let is_spec = self.graph.role(root) == Role::Spec;
         if is_spec && self.graph.has(root, Keyword::Ensures) {
-            return self.unsupported("`ensures` on a specification function (state it in a lemma)");
+            return self.unsupported(Construct::EnsuresOnSpecification);
         }
         if function.in_normal_build {
             self.assumptions
@@ -161,10 +163,10 @@ impl<'a> Run<'a> {
         // A trait method can be called through drops, `dyn` and type parameters, where `requires`
         // isn't checked.
         if function.trait_path.is_some() && self.graph.has(root, Keyword::Requires) {
-            return self.unsupported("`requires` on a trait method (use a type invariant)");
+            return self.unsupported(Construct::RequiresOnTraitMethod);
         }
         if self.contains_borrow(function.locals[0].0) {
-            return self.unsupported("returning a value that contains a `&mut`");
+            return self.unsupported(Construct::ReturnedBorrow);
         }
         self.refuse_escaping_code(function.locals[0].0)?;
         for (at, ty) in self.params(root).into_iter().enumerate() {
@@ -214,13 +216,7 @@ impl<'a> Run<'a> {
         for (ty, value) in std::mem::take(&mut self.read_from_cells) {
             real.path.push(self.deeply_valid(ty, value));
         }
-        self.goal(
-            &real,
-            FALSE,
-            GoalKind::Reachable,
-            "no input was found that satisfies `requires` and the type invariants",
-            None,
-        );
+        self.goal(&real, FALSE, GoalKind::Reachable, Failure::NoInput, None);
         if self.graph.is_trusted(root) {
             let result = self.call_by_contract(&mut state, root, args)?;
             for (ty, value) in state.slots.iter().chain([&(function.locals[0].0, result)]) {
@@ -229,13 +225,7 @@ impl<'a> Run<'a> {
             for (ty, value) in std::mem::take(&mut self.read_from_cells) {
                 real.path.push(self.deeply_valid(ty, value));
             }
-            self.goal(
-                &real,
-                FALSE,
-                GoalKind::Reachable,
-                "no result was found that satisfies `ensures`",
-                None,
-            );
+            self.goal(&real, FALSE, GoalKind::Reachable, Failure::NoResult, None);
             return Ok(inputs);
         }
         if self.is_strict && self.graph.is_recursive(root) {
@@ -245,9 +235,7 @@ impl<'a> Run<'a> {
                 .map(|it| self.graph.role(it))
                 .any(|it| it != Role::Inlined && (it == Role::Spec) != is_spec)
             {
-                return self.unsupported(
-                    "mutual recursion between a specification function and other code",
-                );
+                return self.unsupported(Construct::MutualRecursion);
             }
             self.measure = self.measure_of(&state, root, args.clone())?;
         }
@@ -260,7 +248,7 @@ impl<'a> Run<'a> {
                     &state,
                     side_condition.claim,
                     GoalKind::Required,
-                    "this recursion may not terminate, because the `decreases` value may be negative or may not decrease",
+                    Failure::EndlessRecursion,
                     None,
                 );
             }
@@ -282,7 +270,7 @@ impl<'a> Run<'a> {
         for (mut state, result) in returns {
             self.at = function.at;
             if self.is_strict {
-                self.goal(&state, FALSE, GoalKind::Candidate(never), "", None);
+                self.candidate(&state, FALSE, never);
             }
             let mut after: Vec<(TyId, Val)> = borrowed
                 .iter()
@@ -298,7 +286,7 @@ impl<'a> Run<'a> {
                 .chain(after.into_iter().map(|it| it.1))
                 .collect();
             for (claim, clause) in self.clauses(&state, root, Keyword::Ensures, &all)? {
-                self.require(&mut state, claim, "`ensures` may not hold", Some(clause));
+                self.require(&mut state, claim, Failure::Ensures, Some(clause));
             }
         }
         Ok(inputs)
@@ -321,10 +309,10 @@ impl<'a> Run<'a> {
             .as_ref()
             .is_some_and(|it| it.0.slots[..state.slots.len()] != state.slots[..])
         {
-            return self.unsupported("a write in an attribute, a specification function or a closure passed to `any`, `all` or `position`");
+            return self.unsupported(Construct::WriteInProof);
         }
         if (result.as_ref()).is_some_and(|it| it.0.now.len() != state.now.len()) {
-            return self.unsupported("`return`, `break` or `?` inside `old(..)`");
+            return self.unsupported(Construct::JumpInOld);
         }
         (self.pure, self.at) = (outer.0, outer.2);
         Ok((
@@ -352,7 +340,7 @@ impl<'a> Run<'a> {
     ) -> Outcome<(Term, Term)> {
         let (value, side_conditions) = self.without_effects(state, step)?;
         if side_conditions.iter().any(|it| it.is_measure) {
-            return self.unsupported("an attribute that calls the function it is on");
+            return self.unsupported(Construct::RecursiveAttribute);
         }
         let side_conditions: Vec<Term> = side_conditions.iter().map(|it| it.claim).collect();
         Ok((
@@ -375,7 +363,7 @@ impl<'a> Run<'a> {
             .map(|it| it.0)
             .any(is_owned)
         {
-            return self.unsupported("passing or returning a foreign object by value or by `&mut`");
+            return self.unsupported(Construct::ForeignObjectByValue);
         }
         let mut found = vec![];
         for clause in self.program.fns[id]
@@ -384,7 +372,7 @@ impl<'a> Run<'a> {
             .filter(|it| it.keyword == keyword)
         {
             let own = self.params(clause.closure).first().copied();
-            let own = self.read(own, "an attribute whose body isn't available")?;
+            let own = self.read(own, Construct::AttributeWithoutBody)?;
             let own = self.zero_sized(self.plain(own))?;
             let args = [&[own], args].concat();
             let (side_conditions, value) = self.evaluate_clause(state, |run, state| {
@@ -409,9 +397,7 @@ impl<'a> Run<'a> {
             )
         };
         if self.reaches(ty, &is_code) {
-            self.unsupported(
-                "passing or returning a closure or function to code that isn't inlined",
-            )
+            self.unsupported(Construct::ClosureToUninlined)
         } else {
             Ok(())
         }
@@ -425,9 +411,8 @@ impl<'a> Run<'a> {
             .iter()
             .find(|it| self.may_be_uninhabited(it.0))
         {
-            Some(it) => self.unsupported(format!(
-                "`{}` in the signature of a specification function, because it may have no values",
-                self.program.types[it.0].name
+            Some(it) => self.unsupported(Construct::EmptyTypeInSpecification(
+                self.program.types[it.0].name.clone(),
             )),
             None => Ok(()),
         }
@@ -461,9 +446,8 @@ impl<'a> Run<'a> {
         let is_own = |it: &FnId| self.program.fns[*it].krate != "mordant_model";
         let has_own = |it: TyId| matches!(&self.program.types[it].kind, Kind::Adt(adt) if adt.invariants.iter().any(is_own));
         if self.is_recursive_type(ty) || self.is_opaque(ty) && self.reaches(ty, &has_own) {
-            return self.unsupported(format!(
-                "an invariant inside `{}`, which is recursive or contains a cell or a pointer",
-                self.program.types[ty].name
+            return self.unsupported(Construct::InvariantInside(
+                self.program.types[ty].name.clone(),
             ));
         }
         let mut all = vec![];
@@ -484,7 +468,7 @@ impl<'a> Run<'a> {
                 .iter()
                 .map(|it| it.fields.iter().map(|it| it.1).collect())
                 .collect(),
-            _ => return self.unsupported("an invariant inside this type"),
+            _ => return self.unsupported(Construct::InvariantInType),
         };
         for (case, parts) in cases.into_iter().enumerate() {
             let (is, mut within) = (self.terms.is(case as u32, value), state.clone());
@@ -519,10 +503,7 @@ impl<'a> Run<'a> {
             self.require(
                 state,
                 claim,
-                &format!(
-                    "the invariant of `{}` may not hold",
-                    self.program.types[ty].name
-                ),
+                Failure::TypeInvariant(self.program.types[ty].name.clone()),
                 None,
             );
         }
@@ -549,7 +530,7 @@ impl<'a> Run<'a> {
             return Ok(found);
         }
         if args.len() != function.params {
-            return self.unsupported(format!("this call of `{}`", function.path));
+            return self.unsupported(Construct::CallOf(function.path.clone()));
         }
         let args = args.into_iter().zip(self.params(callee)).collect();
         let result = self.unknown(
@@ -569,7 +550,7 @@ impl<'a> Run<'a> {
         result: TyId,
     ) -> Outcome<Val> {
         if !self.may_panic() || self.stack.len() > 1 {
-            return self.unsupported("a call through a function pointer or `dyn`");
+            return self.unsupported(Construct::CallThroughPointer);
         }
         let mut values = vec![];
         for arg in args {
@@ -598,7 +579,7 @@ impl<'a> Run<'a> {
         let is_list = |it| matches!(self.view(it), View::List { .. }) && self.is_handle(it);
         let mut signature = self.program.fns[callee].locals.iter();
         if self.program.fns[callee].is_std && signature.any(|it| self.reaches(it.0, &is_list)) {
-            return self.unsupported("a list of values that the prover doesn't track");
+            return self.unsupported(Construct::ListOfUntracked);
         }
         if let Some(result) = self.builtin(&mut state, callee, &args)? {
             return Ok(Some((state, result)));
@@ -623,10 +604,9 @@ impl<'a> Run<'a> {
                 };
                 Ok(Some((state, result)))
             }
-            Role::Contracted | Role::Lemma => self.unsupported(format!(
-                "calling `{}`, which has attributes, in an attribute, a specification function or a closure passed to `any`, `all` or `position`",
-                function.path
-            )),
+            Role::Contracted | Role::Lemma => {
+                self.unsupported(Construct::ContractInProof(function.path.clone()))
+            }
             Role::Inlined
                 if function.in_normal_build
                     && !function.is_std
@@ -634,10 +614,7 @@ impl<'a> Run<'a> {
                     && function.kind != FnKind::Closure
                     && self.is_in_clause() =>
             {
-                self.unsupported(format!(
-                    "calling `{}` in an attribute or proof, because it is not in a `#[cfg(proof)]` module",
-                    function.path
-                ))
+                self.unsupported(Construct::OrdinaryCodeInAttribute(function.path.clone()))
             }
             Role::Inlined => self.inline_call(state, callee, args),
         }
@@ -675,14 +652,14 @@ impl<'a> Run<'a> {
                     return Ok(None);
                 };
                 if state.slots.pop().map(|it| it.1) != Some(value) {
-                    return self.unsupported("a closure that mutates what it captured by value");
+                    return self.unsupported(Construct::ClosureWithState);
                 }
                 Ok(Some((state, result)))
             }
             Kind::Closure { body, .. } => {
                 self.inline_call(state, body, [vec![value], args].concat())
             }
-            _ => self.unsupported("calling this value"),
+            _ => self.unsupported(Construct::CallOfValue),
         }
     }
 
@@ -728,8 +705,7 @@ impl<'a> Run<'a> {
             self.refuse_reference_from_pointer(&params, result)?;
         }
         if borrowed.len() > allowed {
-            return self
-                .unsupported("passing a `&mut` to a function that may store it in a pointer");
+            return self.unsupported(Construct::BorrowToPointer);
         }
         state
             .cells
@@ -782,7 +758,7 @@ impl<'a> Run<'a> {
                     .any(|&it| self.graph.has(it, Keyword::Requires))
                     || may_change())
             {
-                let owner = self.read(owner, "passing a closure to code that isn't analyzed")?;
+                let owner = self.read(owner, Construct::ClosureToUnanalyzed)?;
                 self.also_verify.push(owner);
             }
             todo.extend(
@@ -852,20 +828,14 @@ impl<'a> Run<'a> {
             && !has(Keyword::Ensures)
             && callee != self.root
         {
-            return self.unsupported(format!(
-                "calling `{}`, which is trusted and has no contract. If it never panics and terminates, add `ensures(true)`, or call it through a trusted function that has a contract",
-                function.path
-            ));
+            return self.unsupported(Construct::CallWithoutContract(function.path.clone()));
         }
         if self.may_panic() && !has(Keyword::Requires) && !has(Keyword::Ensures) {
             self.require_all_invariants(state)?;
         }
         let is_proof = self.is_proof();
         if is_proof && function.in_normal_build {
-            return self.unsupported(format!(
-                "calling `{}` in a proof, because it is not in a `#[cfg(proof)]` module",
-                function.path
-            ));
+            return self.unsupported(Construct::OrdinaryCodeInProof(function.path.clone()));
         }
         let (mut before, mut borrowed) = (vec![], vec![]);
         let then = std::mem::replace(&mut state.then, state.cells.clone());
@@ -879,12 +849,7 @@ impl<'a> Run<'a> {
             self.refuse_escaping_code(held)?;
             if is_proof {
                 let valid = self.valid(held, self.term(&value)?, true, &mut vec![]);
-                self.require(
-                    state,
-                    valid,
-                    "an argument may be outside the range of its type",
-                    None,
-                );
+                self.require(state, valid, Failure::ArgumentOutOfRange, None);
             }
             self.require_invariants(state, held, &value)?;
             if held != ty {
@@ -896,7 +861,7 @@ impl<'a> Run<'a> {
             self.require(
                 state,
                 claim,
-                &format!("`requires` of `{}` may not hold", function.item),
+                Failure::Requires(function.item.clone()),
                 Some(clause),
             );
         }
@@ -908,21 +873,14 @@ impl<'a> Run<'a> {
                 .push(format!("the attributes of {}, and that it writes only to cells and through the `&mut` passed to it", function.path));
         } else if self.is_strict && self.graph.cycle(callee) == self.graph.cycle(self.root) {
             let claim = self.decreases_at(state, callee, args.clone())?;
-            self.require(
-                state,
-                claim,
-                "this recursion may not terminate, because the `decreases` value may be negative or may not decrease",
-                None,
-            );
+            self.require(state, claim, Failure::EndlessRecursion, None);
         }
         let mut changed = function.locals[..=function.params].iter().map(|it| it.0);
         if !borrowed.is_empty()
             && self.graph.is_trusted(callee)
             && changed.any(|it| self.is_opaque(it) || self.contains_cell(it))
         {
-            return self.unsupported(
-                "passing a `&mut` to a function that may store it in a cell or a pointer",
-            );
+            return self.unsupported(Construct::BorrowToCellOrPointer);
         }
         let mut all = before;
         let writes = self.graph.write_sets.writes(callee);
@@ -957,13 +915,13 @@ impl<'a> Run<'a> {
         let ensured = self.clauses(state, callee, Keyword::Ensures, &all)?;
         let (is_trusted, first) = (self.graph.is_trusted(callee), self.candidates);
         if is_trusted {
-            self.goal(state, FALSE, GoalKind::Candidate(first), "", None);
+            self.candidate(state, FALSE, first);
         }
         for (claim, _) in ensured {
             self.assume(state, claim);
         }
         if is_trusted {
-            self.goal(state, FALSE, GoalKind::Candidate(first + 1), "", None);
+            self.candidate(state, FALSE, first + 1);
             self.candidates += 2;
             self.terminations.push(Termination {
                 candidates: vec![first],
@@ -987,7 +945,7 @@ impl<'a> Run<'a> {
         match self.terms.sort(value) {
             Sort::Int => Ok(vec![value]),
             Sort::List(_) | Sort::Data(_) => Ok(vec![self.terms.height(value)]),
-            _ => self.unsupported("a `decreases` value of this type"),
+            _ => self.unsupported(Construct::MeasureOfType),
         }
     }
 
@@ -1004,7 +962,7 @@ impl<'a> Run<'a> {
         })?;
         head.side_conditions
             .extend(side_conditions.iter().map(|it| (it.claim, clause.at)));
-        let value = self.read(value, "a `decreases` value that always panics")?;
+        let value = self.read(value, Construct::PanickingMeasure)?;
         head.measure = self.measures(value, self.program.fns[clause.closure].locals[0].0)?;
         Ok(())
     }
@@ -1017,21 +975,16 @@ impl<'a> Run<'a> {
         );
         let count = self.read(
             count,
-            &format!("recursion without `decreases` in `{}`", frame.function.path),
+            Construct::RecursionWithoutMeasure(frame.function.path.clone()),
         )?;
         if std::mem::replace(&mut self.is_measuring, true) {
-            return self.unsupported("a `decreases` value that calls the function it is on");
+            return self.unsupported(Construct::RecursiveMeasure);
         }
         self.statements_in(&mut state, frame, 0, 0..count + 1, Some(&mut head))?;
         self.is_measuring = false;
         self.at = at;
         for (claim, clause) in head.side_conditions {
-            self.require(
-                &mut state,
-                claim,
-                "computing the `decreases` value may panic",
-                Some(clause),
-            );
+            self.require(&mut state, claim, Failure::MeasurePanics, Some(clause));
         }
         Ok(head.measure)
     }
@@ -1083,7 +1036,7 @@ impl<'a> Run<'a> {
                     Some((after, _))
                         if after.slots != state.slots || after.cells != state.cells =>
                     {
-                        return self.unsupported("a write inside `by(..)`");
+                        return self.unsupported(Construct::WriteInBy);
                     }
                     Some((after, _)) => {
                         let shown = self.terms.all(&after.path[state.path.len()..]);
@@ -1093,7 +1046,7 @@ impl<'a> Run<'a> {
                 }
             }
             (keyword, _) => {
-                return self.unsupported(format!("the `{keyword:?}` attribute in this position"));
+                return self.unsupported(Construct::MisplacedAttribute(keyword));
             }
         }
         Ok(())
@@ -1110,17 +1063,15 @@ impl<'a> Run<'a> {
         let cycle = self.graph.cycle(id);
         let (full, folded) = self.symbols(id)?;
         for (claim, clause) in self.clauses(state, id, Keyword::Requires, &args)? {
-            let message = format!("`requires` of `{}` may not hold", self.program.fns[id].item);
-            self.require(state, claim, &message, Some(clause));
+            let failure = Failure::Requires(self.program.fns[id].item.clone());
+            self.require(state, claim, failure, Some(clause));
         }
         if cycle == self.graph.cycle(self.root) && self.defining.is_none() {
             let claim = self.decreases_at(state, id, args)?;
             match self.pure {
                 Some(from) => self.side_condition(state, from, claim, true),
                 None => {
-                    return self.unsupported(
-                        "mutual recursion between a specification function and other code",
-                    );
+                    return self.unsupported(Construct::MutualRecursion);
                 }
             }
         }
@@ -1151,10 +1102,7 @@ impl<'a> Run<'a> {
         self.refuse_uninhabited(id)?;
         let mut signature = function.locals[..=function.params].iter();
         if signature.any(|it| self.is_opaque(it.0)) {
-            return self.unsupported(format!(
-                "a cell or a pointer in the signature of `{}`",
-                function.path
-            ));
+            return self.unsupported(Construct::CellInSpecification(function.path.clone()));
         }
         let types = self.params(id);
         let sorts = types
@@ -1177,9 +1125,8 @@ impl<'a> Run<'a> {
                 view => matches!(view, View::Number(None)),
             };
             if types.is_empty() || !types.iter().all(is_plain) {
-                return self.unsupported(format!(
-                    "the parameters of the trusted function `{}` (it needs at least one, each an `Int` or a `Seq` of primitive integers)",
-                    function.path
+                return self.unsupported(Construct::ParametersOfTrustedSpecification(
+                    function.path.clone(),
                 ));
             }
             let params: Vec<Term> = sorts.iter().map(|&it| self.terms.bound(it)).collect();
@@ -1198,9 +1145,8 @@ impl<'a> Run<'a> {
             .iter()
             .any(|it| it.keyword != Keyword::Requires)
         {
-            return self.unsupported(format!(
-                "`ensures` on the specification function `{}`",
-                function.path
+            return self.unsupported(Construct::EnsuresOnTrustedSpecification(
+                function.path.clone(),
             ));
         }
         // Termination is proved without the definition.
@@ -1208,10 +1154,7 @@ impl<'a> Run<'a> {
             return Ok((full, folded));
         }
         if self.graph.write_sets.reads(id) {
-            return self.unsupported(format!(
-                "`{}`, because it reads a cell or a foreign object and has attributes",
-                function.path
-            ));
+            return self.unsupported(Construct::SpecificationReadsCell(function.path.clone()));
         }
         // A loop in a proof evaluates invariants that the graph doesn't list.
         if self.graph.is_recursive(id) && !self.to_verify.contains(&id) {

@@ -1,5 +1,6 @@
 //! The proof obligations of one function.
 use crate::ir::SpanId;
+use crate::refusal::Failure;
 use crate::term::{Term, Terms};
 
 /// An assumption that applies under its path condition.
@@ -21,7 +22,7 @@ pub struct Goal {
     pub at: SpanId,
     /// The clause that may not hold.
     pub clause: Option<SpanId>,
-    pub message: String,
+    pub failure: Failure,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

@@ -11,6 +11,7 @@ use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::{Ident, Span, Symbol};
 
 use super::lower::origin;
+use super::rejection::{Rejection, refuse};
 
 pub(super) fn check_names(tcx: TyCtxt<'_>) {
     for owner in tcx.hir_body_owners() {
@@ -39,8 +40,7 @@ pub(super) fn check_names(tcx: TyCtxt<'_>) {
         // Normal builds don't lint proof modules. In attributes, rustc's own lint covers this.
         for (id, name) in names.bound.iter().filter(|_| !is_clause) {
             if !names.used.contains(id) && !name.as_str().starts_with('_') {
-                let message = format!("this pattern matches any value, and `{name}` is unused");
-                tcx.dcx().span_err(name.span, message);
+                refuse(tcx, name.span, Rejection::UnusedBinding(*name));
             }
         }
     }
@@ -68,8 +68,7 @@ fn check_saved_at_entry(tcx: TyCtxt<'_>, clause: LocalDefId) {
                     && is_clause(tcx, tcx.hir_enclosing_body_owner(other)))
         };
         if tcx.typeck(clause).pat_binding_modes().items().any(is_again) {
-            let message = "this is the parameter, but the function binds the name again";
-            tcx.dcx().span_err(it.span, message);
+            refuse(tcx, it.span, Rejection::ReboundParameter);
         }
     }
 }
@@ -115,8 +114,7 @@ impl<'tcx> Names<'tcx> {
             let of = self.type_of(id);
             let is_int = (of.ty_adt_def()).is_some_and(|it| self.is_ghost(it.did(), "Int"));
             if !has_parameter || !is_int && !of.is_integral() {
-                let message = "this is bound outside `old(..)`, which doesn't affect it. Put `old(..)` around a parameter";
-                self.tcx.dcx().span_err(at, message);
+                refuse(self.tcx, at, Rejection::BoundOutsideOld);
             }
         }
     }
@@ -152,8 +150,7 @@ impl<'tcx> Visitor<'tcx> for Names<'tcx> {
             && !of.is_unit()
             && !of.is_never()
         {
-            let message = "this value is unused, so nothing is proved about it. Use `assert!`";
-            self.tcx.dcx().span_err(expr.span, message);
+            refuse(self.tcx, expr.span, Rejection::UnusedValue);
         }
         walk_stmt(self, stmt);
     }
@@ -162,14 +159,13 @@ impl<'tcx> Visitor<'tcx> for Names<'tcx> {
         if let PatKind::Binding(_, id, name, _) = pat.kind {
             self.bound.push((id, name));
             let why = if self.parameters.contains(&name.name) {
-                "shadows the parameter"
+                Rejection::ShadowsParameter(name)
             } else if name.as_str().starts_with(char::is_uppercase) {
-                "isn't a constant or variant in scope"
+                Rejection::UnknownConstant(name)
             } else {
                 return walk_pat(self, pat);
             };
-            let message = format!("this pattern matches any value, because `{name}` {why}");
-            self.tcx.dcx().span_err(name.span, message);
+            refuse(self.tcx, name.span, why);
         }
         walk_pat(self, pat);
     }
@@ -190,8 +186,7 @@ impl<'tcx> Visitor<'tcx> for Names<'tcx> {
                     && it.res.ns() == path.res.ns()
                     && !is_ours(it.res.opt_def_id().map(|it| it.krate))
             }) {
-                let message = "this name is ambiguous, because the module defines it too";
-                tcx.dcx().span_err(path.span, message);
+                refuse(tcx, path.span, Rejection::AmbiguousName);
             }
         }
         walk_path(self, path);

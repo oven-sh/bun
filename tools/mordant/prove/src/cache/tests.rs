@@ -1,4 +1,5 @@
 use crate::obligations::{Fact, Goal, GoalKind, Obligations, Termination};
+use crate::refusal::Failure;
 use crate::term::{DataSort, FALSE, ListSort, Sort, Term, Terms};
 use crate::{Options, refusals};
 
@@ -10,7 +11,7 @@ fn goal(claim: Term, kind: GoalKind, at: u32) -> Goal {
         kind,
         at,
         clause: None,
-        message: String::new(),
+        failure: Failure::Assertion,
     }
 }
 

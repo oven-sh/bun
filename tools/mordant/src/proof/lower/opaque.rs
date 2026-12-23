@@ -1,11 +1,11 @@
 //! The places that an unsupported statement uses.
 
+use mordant_prove::Construct;
 use mordant_prove::ir::{self, Opaque, Statement};
 use rustc_middle::mir::visit::{MutatingUseContext, NonMutatingUseContext, PlaceContext, Visitor};
 use rustc_middle::mir::{ConstOperand, Location, Place, ProjectionElem};
 use rustc_middle::ty::Ty;
 
-use super::Unsupported;
 use super::body::BodyLowering;
 
 #[derive(Default)]
@@ -33,14 +33,14 @@ impl<'tcx> Visitor<'tcx> for Uses<'tcx> {
 impl<'tcx> BodyLowering<'_, 'tcx> {
     pub(super) fn opaque(
         &mut self,
-        why: Unsupported,
+        why: Construct,
         (at, is_call): (ir::SpanId, bool),
         visit: impl FnOnce(&mut Uses<'tcx>),
     ) -> Statement {
         let mut uses = Uses::default();
         visit(&mut uses);
         let mut opaque = Opaque {
-            what: self.unsupported_message(why),
+            what: self.here(why),
             read: Vec::new(),
             changed: Vec::new(),
             assigned: None,

@@ -5,10 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::{env, fs, io};
+use std::{env, fs};
 
 use serde_json::Value as Json;
 
+use super::Error;
 use crate::protocol::record;
 use crate::{Metadata, Package, Target, option_values};
 
@@ -96,17 +97,19 @@ pub struct Records {
 
 impl Records {
     /// Reports what a successful run didn't check.
-    pub fn check_coverage(&self, meta: &Metadata, is_whole_workspace: bool) -> io::Result<()> {
+    pub fn check_coverage(&self, meta: &Metadata, is_whole_workspace: bool) -> Result<(), Error> {
         let mut unchecked = self.unchecked(meta).into_iter();
         if is_whole_workspace
             && let Some((name, _)) = unchecked.find(|it| it.1.required_features.is_empty())
         {
-            return Err(io::Error::other(format!("cargo didn't check `{name}`")));
+            return Err(Error::Unchecked {
+                package: name.into(),
+            });
         }
         if let Some(name) = self.published_dependent(meta) {
-            return Err(io::Error::other(format!(
-                "`{name}` could re-export an item with a `requires` or an invariant. Set `publish = false`"
-            )));
+            return Err(Error::PublishedDependent {
+                package: name.into(),
+            });
         }
         if !self.exporters.is_empty() {
             let mentions_required = |line: &str| {
@@ -133,7 +136,7 @@ impl Records {
     }
 
     /// Reads the record of a unit that cargo reported.
-    pub fn add(&mut self, message: &Json) -> io::Result<()> {
+    pub fn add(&mut self, message: &Json) -> Result<(), Error> {
         let text = |it: &Json| it.as_str().unwrap_or_default().to_string();
         let package = text(&message["package_id"]);
         for file in message["filenames"].as_array().into_iter().flatten() {
@@ -142,7 +145,8 @@ impl Records {
             let path = match message["target"]["kind"][0].as_str() {
                 _ if message["profile"]["test"] != false => None,
                 // Cargo renames a build script, so the record is found by listing its directory.
-                Some("custom-build") => (fs::read_dir(Path::new(&file).with_file_name("")))?
+                Some("custom-build") => fs::read_dir(Path::new(&file).with_file_name(""))
+                    .map_err(Error::UnlistedBuildScript)?
                     .map(|it| it.map(|it| it.path()).unwrap_or_default())
                     .find(|it| it.extension() == Some(record::EXTENSION.as_ref())),
                 kind if kind == Some("proc-macro") || file.ends_with(".rmeta") => {
@@ -151,9 +155,8 @@ impl Records {
                 _ => None,
             };
             let Some(path) = path else { continue };
-            let lines = fs::read_to_string(&path).map_err(|err| {
-                io::Error::other(format!("could not read {}: {err}", path.display()))
-            })?;
+            let lines =
+                fs::read_to_string(&path).map_err(|err| Error::UnreadableRecord(path, err))?;
             let has = |line| lines.lines().any(|it| it == line);
             let (ships, registers) = (has(record::TARGET), has(record::ATTRIBUTES));
             for line in lines.lines() {
@@ -171,9 +174,7 @@ impl Records {
                         let (sum, file) = rest.split_once('\t').unwrap_or_default();
                         // Cargo only looks at modification times.
                         if record::checksum(Path::new(file)) != sum {
-                            return Err(io::Error::other(format!(
-                                "{file} has changed since it was checked. Run `touch` on it and try again"
-                            )));
+                            return Err(Error::StaleRecord { file: file.into() });
                         }
                         let file = fs::canonicalize(file).ok();
                         self.compiled.extend(file.clone().filter(|_| ships));

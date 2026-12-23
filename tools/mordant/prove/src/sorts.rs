@@ -1,6 +1,7 @@
 //! Maps Rust types to solver sorts.
 use crate::big::Big;
 use crate::budget::spend;
+use crate::construct::Construct;
 use crate::ir::{Adt, Kind, Number, Shape, TyId};
 use crate::run::{Outcome, Run};
 use crate::term::{Case, DataSort, FALSE, ListSort, Sort, TRUE, Term};
@@ -249,10 +250,8 @@ impl<'a> Run<'a> {
         }
         // Checked first, so that no sort is left incomplete.
         if self.reaches(ty, &|it| self.has_no_sort(it)) {
-            let name = &self.program.types[ty].name;
-            return self.unsupported(format!(
-                "`{name}`, because it contains a `&mut`, a type that refers to itself through `&`, or an array that is too large"
-            ));
+            let name = self.program.types[ty].name.clone();
+            return self.unsupported(Construct::TypeWithoutSort(name));
         }
         let sort = self.new_sort(ty);
         self.sorts.insert(ty, sort);

@@ -2,8 +2,10 @@
 //! hold before each iteration.
 use crate::big::Big;
 use crate::cells::LoopWrites;
+use crate::construct::Construct;
 use crate::ir::{BlockId, Keyword, Statement, Terminator, TyId};
 use crate::obligations::{Fact, GoalKind, Termination};
+use crate::refusal::Failure;
 use crate::run::{Exits, Frame, LoopClauses, Outcome, Run};
 use crate::sorts::{Length, View};
 use crate::term::{FALSE, Op, Sort, TRUE, Term};
@@ -82,11 +84,11 @@ impl<'a> Run<'a> {
                         slot: place.slot,
                         selectors: [&place.selectors[..], &[selector]].concat(),
                     };
-                    self.differences(place, ty, &self.read(old, "this loop")?, &new, found)?;
+                    self.differences(place, ty, &self.read(old, Construct::Loop)?, &new, found)?;
                 }
             }
             (Val::Term(_), ..) if found.len() >= 10_000 => {
-                return self.unsupported("a loop that changes too many fields");
+                return self.unsupported(Construct::TooManyFields);
             }
             (Val::Term(_), ..) => {
                 let changed = Changed {
@@ -97,7 +99,7 @@ impl<'a> Run<'a> {
                     found.push(changed);
                 }
             }
-            _ => return self.unsupported("a `&mut` that is reassigned in a loop"),
+            _ => return self.unsupported(Construct::ReborrowInLoop),
         }
         Ok(())
     }
@@ -199,9 +201,7 @@ impl<'a> Run<'a> {
         block: BlockId,
     ) -> Outcome<Vec<(BlockId, State)>> {
         if self.pure.is_some() {
-            return self.unsupported(
-                "a loop in an attribute or specification function (use recursion or `forall`)",
-            );
+            return self.unsupported(Construct::LoopInProof);
         }
         if let Some(out) = self.unroll(&entry, frame, block) {
             return Ok(out);
@@ -352,7 +352,7 @@ impl<'a> Run<'a> {
             let mut claims = vec![];
             for &(number, candidate) in candidates {
                 let size = run.tracked_number(state, &changed[number]);
-                let size = run.read(size, "a value that is moved inside a loop")?;
+                let size = run.read(size, Construct::MoveInLoop)?;
                 claims.push(run.candidate_claim(candidate, size, iterations));
             }
             for &slot in &slots {
@@ -367,31 +367,20 @@ impl<'a> Run<'a> {
         let require = |run: &mut Self,
                        state: &State,
                        iterations: Term,
-                       message: &str|
+                       failure: Failure|
          -> Outcome<LoopClauses> {
             run.at = at;
             for (number, claim) in claims(run, state, iterations)?.into_iter().enumerate() {
-                run.goal(
-                    state,
-                    claim,
-                    GoalKind::Candidate(first_candidate + number),
-                    "",
-                    None,
-                );
+                run.candidate(state, claim, first_candidate + number);
             }
             let (mut state, _, head) = run.head(state.clone(), frame, block)?;
             for &(claim, clause) in head.invariants.iter().chain(&head.side_conditions) {
                 run.at = clause;
-                run.require(&mut state, claim, message, Some(clause));
+                run.require(&mut state, claim, failure.clone(), Some(clause));
             }
             Ok(head)
         };
-        require(
-            self,
-            entry,
-            zero,
-            "the invariant may not hold before the first iteration",
-        )?;
+        require(self, entry, zero, Failure::InvariantBeforeLoop)?;
 
         let (mut start, iterations) = (entry.clone(), self.terms.unknown("iterations", Sort::Int));
         let (begun, is_first) = (
@@ -429,7 +418,7 @@ impl<'a> Run<'a> {
         self.statements_in(&mut state, frame, last, rest, None)?;
         let exits = self.region(state, frame, last, Some(block))?;
         if !exits.returned.is_empty() {
-            return self.unsupported("this `return` inside a loop");
+            return self.unsupported(Construct::ReturnInLoop);
         }
 
         let next = self.terms.add_int(iterations, 1);
@@ -453,22 +442,11 @@ impl<'a> Run<'a> {
         let first_measure = self.candidates;
         self.candidates += 2 * numbers.len();
         for state in &exits.back {
-            let again = require(
-                self,
-                state,
-                next,
-                "the invariant may not hold after an iteration",
-            )?;
+            let again = require(self, state, next, Failure::InvariantAfterIteration)?;
             self.at = at;
             if !head.measure.is_empty() {
                 let claim = self.decreases(&again.measure, &head.measure);
-                self.goal(
-                    state,
-                    claim,
-                    GoalKind::Required,
-                    "this loop may not terminate, because the `decreases` value may be negative or may not decrease",
-                    None,
-                );
+                self.goal(state, claim, GoalKind::Required, Failure::EndlessLoop, None);
             }
             // Machine integers are bounded on both sides, and lengths are bounded below.
             for (number, it) in numbers.iter().enumerate() {
@@ -476,7 +454,7 @@ impl<'a> Run<'a> {
                     self.tracked_number(&start, it),
                     self.tracked_number(state, it),
                 );
-                let (old, new) = self.read(old.zip(new), "a value that is moved inside a loop")?;
+                let (old, new) = self.read(old.zip(new), Construct::MoveInLoop)?;
                 let mut shrinks = self.terms.lt(new, old);
                 let mut grows = match self.range_of(it.ty) {
                     Some(_) => self.terms.lt(old, new),
@@ -496,20 +474,8 @@ impl<'a> Run<'a> {
                     grows = self.terms.and(grows, below);
                     shrinks = self.terms.and(shrinks, above);
                 }
-                self.goal(
-                    state,
-                    grows,
-                    GoalKind::Candidate(first_measure + 2 * number),
-                    "",
-                    None,
-                );
-                self.goal(
-                    state,
-                    shrinks,
-                    GoalKind::Candidate(first_measure + 2 * number + 1),
-                    "",
-                    None,
-                );
+                self.candidate(state, grows, first_measure + 2 * number);
+                self.candidate(state, shrinks, first_measure + 2 * number + 1);
             }
         }
         if needs_candidate {

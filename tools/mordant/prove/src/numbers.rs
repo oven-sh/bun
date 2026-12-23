@@ -1,6 +1,7 @@
 //! Operations on machine integers.
 use crate::big::Big;
 use crate::bits::{BIT_AND, bits_of};
+use crate::construct::Construct;
 use crate::evaluate::Definition;
 use crate::ir::{Arithmetic, Binary, Kind, TyId};
 use crate::obligations::Fact;
@@ -14,7 +15,7 @@ impl Run<'_> {
             Kind::Int { bits, signed } => Ok((bits, signed)),
             Kind::Char => Ok((32, false)),
             Kind::Pattern(to) => self.width(to),
-            _ => self.unsupported(format!("arithmetic on `{}`", self.program.types[ty].name)),
+            _ => self.unsupported(Construct::ArithmeticOn(self.program.types[ty].name.clone())),
         }
     }
 

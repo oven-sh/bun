@@ -1,10 +1,12 @@
+use mordant_prove::Construct;
 use mordant_prove::ir::{self, Clause, FnId, Keyword};
 use rustc_middle::mir::{BasicBlock, BasicBlockData, Body};
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt};
 use rustc_span::Span;
 
+use super::super::rejection::{Rejection, refuse};
 use super::types::reaches;
-use super::{Lowering, Unsupported, env, origin};
+use super::{Lowering, env, origin};
 
 /// The clauses at the start of the body, each with the block that its marker call terminates.
 fn clauses_at_entry<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<(BasicBlock, Keyword)> {
@@ -45,8 +47,7 @@ impl<'tcx> Lowering<'tcx> {
             ) && !keywords.iter().any(|it| it.0 == at)
         };
         if body.basic_blocks.iter_enumerated().any(is_lost) {
-            let why = "callers wouldn't see all attributes. Put `decreases` above the others";
-            self.tcx.dcx().span_err(body.span, why);
+            refuse(self.tcx, body.span, Rejection::HiddenAttributes);
         }
         let is_generic = instance.args.non_erasable_generics().next().is_some();
         let is_found = self.depth > 1 && !keywords.is_empty() && (function.is_local || is_generic);
@@ -60,9 +61,7 @@ impl<'tcx> Lowering<'tcx> {
             && !keywords.is_empty()
             && let Some(why) = self.leaks_mut_ref(body)
         {
-            self.tcx
-                .dcx()
-                .span_err(self.tcx.def_span(instance.def_id()), why);
+            refuse(self.tcx, self.tcx.def_span(instance.def_id()), why);
         }
         let is_lemma = body.return_ty().is_unit() && has(Keyword::Ensures);
         let skips_body =
@@ -71,7 +70,7 @@ impl<'tcx> Lowering<'tcx> {
     }
 
     /// Why the signature could pass a closure or a `&mut` to unverified code, if it could.
-    fn leaks_mut_ref(&self, body: &Body<'tcx>) -> Option<&'static str> {
+    fn leaks_mut_ref(&self, body: &Body<'tcx>) -> Option<Rejection<'static>> {
         let params = || body.args_iter().map(|it| body.local_decls[it].ty);
         let held = params().map(|it| {
             it.builtin_deref(false)
@@ -81,9 +80,9 @@ impl<'tcx> Lowering<'tcx> {
         let mut all = held.chain([body.return_ty()]);
         all.find_map(|it| {
             if self.contains_callable(it) {
-                Some("`prove` doesn't support functions that take or return closures yet")
+                Some(Rejection::ClosureInSignature)
             } else if reaches(self.tcx, it, |it| is_mut_ref(&it)) {
-                Some("`prove` doesn't support functions that return or may store a `&mut` yet")
+                Some(Rejection::MutRefInSignature)
             } else {
                 None
             }
@@ -98,16 +97,15 @@ impl<'tcx> Lowering<'tcx> {
         closure: Ty<'tcx>,
         of: &Body<'tcx>,
         at: Span,
-    ) -> Result<Clause, Unsupported> {
+    ) -> Result<Clause, Construct> {
         let read = match *closure.kind() {
             ty::Closure(def, args) => self
                 .check_closure_signature(keyword, args.as_closure(), of)
                 .map(|()| (def, args)),
-            _ => Err("this attribute didn't expand to a closure"),
+            _ => Err(Construct::AttributeWithoutClosure),
         };
-        let (def, args) = read.map_err(|why| {
-            self.tcx.dcx().span_err(at, why);
-            Unsupported(why)
+        let (def, args) = read.inspect_err(|why| {
+            self.tcx.dcx().span_err(at, why.to_string());
         })?;
         self.clauses.insert(def);
         Ok(Clause {
@@ -124,7 +122,7 @@ impl<'tcx> Lowering<'tcx> {
         keyword: Keyword,
         closure: ty::ClosureArgs<TyCtxt<'tcx>>,
         of: &Body<'tcx>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Construct> {
         let tcx = self.tcx;
         if !matches!(keyword, Keyword::Requires | Keyword::Ensures) {
             return Ok(());
@@ -141,9 +139,7 @@ impl<'tcx> Lowering<'tcx> {
             let is_value = |it: &Ty<'tcx>| !is_mut_ref(it) && (lends || !it.is_ref());
             let mut values = params().filter(is_value).chain([of.return_ty()]);
             if values.any(|it| reaches(self.tcx, it, |it| is_mut_ref(&it))) {
-                return Err(
-                    "`prove` doesn't support `ensures` on functions with a `&mut` in the result or inside a parameter yet",
-                );
+                return Err(Construct::EnsuresWithBorrow);
             }
             expected.extend(params().filter(is_mut_ref).map(shared));
             expected.push(of.return_ty());
@@ -152,6 +148,6 @@ impl<'tcx> Lowering<'tcx> {
         if closure.upvar_tys().is_empty() && signature.inputs()[0].tuple_fields()[..] == expected {
             return Ok(());
         }
-        Err("`prove` doesn't support this attribute on a function with this signature")
+        Err(Construct::AttributeOnSignature)
     }
 }

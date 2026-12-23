@@ -1,10 +1,12 @@
 //! The contents of `Cell`s. A term identifies each cell, and `Memory` maps that term to the
 //! content.
+use crate::construct::Construct;
 use crate::graph::{inside, operands};
 use crate::ir::{
     FnId, Function, Kind, Local, Operand, Place, Program, Projection, Rvalue, Shape, Statement,
     Terminator, TyId, Type,
 };
+use crate::refusal::{Cause, Effect};
 use crate::run::{Outcome, Run};
 use crate::sorts::Question;
 use crate::sorts::{GHOST, View};
@@ -508,34 +510,27 @@ impl Run<'_> {
                 if self.contains_cell(result)
                     || self.reaches(result, &|it| is_foreign(self.program, it)) =>
             {
-                return self.unsupported(
-                    "saving a value that contains a cell or a foreign object with `old(..)` or `let` (use `cell.get()`)",
-                );
+                return self.unsupported(Construct::SavedCell);
             }
             (true, "__then") => state
                 .now
                 .push(std::mem::replace(&mut state.cells, state.then.clone())),
-            (true, "__now") => state.cells = self.read(state.now.pop(), "this use of `old(..)`")?,
+            (true, "__now") => state.cells = self.read(state.now.pop(), Construct::UseOfOld)?,
             _ => {}
         }
         let step = match method(function) {
             None | Some(Method::Reads | Method::Writes) => return Ok(None),
             Some(Method::Other) => {
-                return self.unsupported(format!(
-                    "`{}` (use `get`, `set`, `replace`, `take` or `update`)",
-                    function.path
-                ));
+                return self.unsupported(Construct::CellMethod(function.path.clone()));
             }
             Some(step) => step,
         };
         let is_get = function.item == "get";
         if self.defining.is_some() || self.is_proof() && !is_get {
-            return self.unsupported(
-                "this use of a cell (attributes can only call `get`, and specification functions can't use cells)",
-            );
+            return self.unsupported(Construct::UseOfCell);
         }
         if self.has_invariants(function.args[0]) {
-            return self.unsupported("a cell that contains a type with an invariant");
+            return self.unsupported(Construct::InvariantInCell);
         }
         self.assumptions.push(
             "cells are written by one thread, and not by unsafe code or an allocator, and unsafe code doesn't cast a struct with cells to another one".to_string(),
@@ -590,8 +585,7 @@ impl Run<'_> {
             && (any(&|it| self.reaches(it, &has_cell)) || self.may_panic() && has_pointer())
             && (written.chain([&result])).any(|&it| self.reaches(it, &is_reference))
         {
-            return self
-                .unsupported("a call that may make a reference from a pointer or an `UnsafeCell`");
+            return self.unsupported(Construct::ReferenceFromPointer);
         }
         Ok(())
     }
@@ -615,16 +609,10 @@ impl Run<'_> {
         };
         let is_invariant = |it: &Type| matches!(&it.kind, Kind::Adt(adt) if adt.invariants.iter().any(|it| self.stack.contains(it)));
         if self.defining.is_some() || self.program.types.iter().any(is_invariant) {
-            return self.unsupported(format!(
-                "calling `{}` in a type invariant or a recursive specification function",
-                function.path
-            ));
+            return self.unsupported(Construct::ForeignStateInDefinition(function.path.clone()));
         }
         if !function.clauses.is_empty() || !matches!(self.view(function.locals[0].0), View::Bool) {
-            return self.unsupported(format!(
-                "the signature of `{}` (it has to return `bool` and have no other attribute)",
-                function.path
-            ));
+            return self.unsupported(Construct::SignatureOfForeignState(function.path.clone()));
         }
         self.assumptions.push(format!(
             "the result of {} only changes during calls from this thread to foreign or trusted code other than the allocator",
@@ -701,7 +689,7 @@ impl Run<'_> {
         if let Some(&known) = seen.get(&memory.address()) {
             return Ok(known);
         }
-        let sort = self.sort(self.read(content(self.program, ty), "a cell")?)?;
+        let sort = self.sort(self.read(content(self.program, ty), Construct::Cell)?)?;
         let (test, then, otherwise) = match memory.0.as_deref() {
             None => {
                 let start = self.terms.int(0);
@@ -818,9 +806,8 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// The end of the error message: the last call or loop iteration that may have changed a cell
-    /// that the claim reads.
-    pub fn why_unknown(&self, state: &State, claim: Term) -> String {
+    /// The last call or loop iteration that may have changed a cell that the claim reads.
+    pub fn why_unknown(&self, state: &State, claim: Term) -> Option<Cause> {
         for change in state.cells.since(&Memory::default()) {
             let Change::Havoc {
                 by,
@@ -844,30 +831,29 @@ impl Run<'_> {
             let is_cell = |&it: &Term| matches!(self.terms.op(it), Op::Apply(it) if self.terms.symbols[it as usize].name == HELD);
             let reads_cell = seen.iter().chain([&claim]).any(is_cell);
             let effect = match (reads_cell, writes.all) {
-                (false, _) => "change the foreign object",
-                (true, Some(_)) => "write any cell",
-                (true, None) => "write the cell",
+                (false, _) => Effect::ChangeForeignObject,
+                (true, Some(_)) => Effect::WriteAnyCell,
+                (true, None) => Effect::WriteCell,
             };
             match by {
                 _ if !seen.contains(&time) => {}
-                By::Iteration => return format!(", because an earlier iteration may {effect}"),
-                By::Pointer => return format!(", because a call through a pointer may {effect}"),
-                By::Write => return format!(", because a write through a pointer may {effect}"),
+                By::Iteration => return Some(Cause::Iteration(effect)),
+                By::Pointer => return Some(Cause::CallThroughPointer(effect)),
+                By::Write => return Some(Cause::WriteThroughPointer(effect)),
                 By::Call(mut by) => {
-                    let mut chain = vec![self.program.fns[by].item.as_str()];
+                    let mut chain = vec![self.program.fns[by].item.clone()];
                     while let Some(next) = self.graph.write_sets.writes[by]
                         .all
                         .filter(|&it| it != by && reads_cell)
                     {
-                        chain.push(&self.program.fns[next].item);
+                        chain.push(self.program.fns[next].item.clone());
                         by = next;
                     }
-                    let chain = chain.join(" > ");
-                    return format!(", because an earlier call may {effect} (`{chain}`)");
+                    return Some(Cause::Call(effect, chain));
                 }
             }
         }
-        String::new()
+        None
     }
 
     /// The contents at entry of the cells in a parameter's fields, for the counterexample.

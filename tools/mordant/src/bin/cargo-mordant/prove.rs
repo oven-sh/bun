@@ -10,7 +10,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{self, BufRead, BufReader};
+use std::io::{BufRead, BufReader};
 use std::path::{self, Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::slice;
@@ -18,9 +18,13 @@ use std::slice;
 use mordant_prove::solver_version;
 use serde_json::Value as Json;
 
-use crate::{Metadata, Output, exit_code, fail, option_value, option_values, protocol};
+use crate::{Metadata, Output, exit_code, option_value, option_values, protocol};
 
 mod callers;
+mod error;
+
+pub use error::Error;
+use error::SysrootError;
 
 /// Embedded, so that an installed binary needs no checkout.
 #[cfg_attr(mordant, allow(compressible_embed, reason = "a few pages of text"))]
@@ -69,32 +73,32 @@ pub struct Toolchain<'a> {
     pub driver: &'a Path,
 }
 
-pub fn run(tools: &Toolchain<'_>, meta: &Metadata, mut args: Vec<OsString>) -> ExitCode {
+pub fn run(
+    tools: &Toolchain<'_>,
+    meta: &Metadata,
+    mut args: Vec<OsString>,
+) -> Result<ExitCode, Error> {
     let solver = find_solver().unwrap_or_default();
     let version = match Command::new(&solver).arg("--version").output() {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
-        _ => return fail("could not run z3. Put it in PATH or set MORDANT_Z3 to its path"),
+        _ => return Err(Error::NoSolver),
     };
     if !version.split(' ').any(|it| it == solver_version()) {
-        return fail(format_args!(
-            "`prove` needs z3 {}, but found {version}",
-            solver_version()
-        ));
+        return Err(Error::SolverVersion { found: version });
     }
     if option_value(&args, "--target-dir").is_some() {
-        return fail("`prove` doesn't take `--target-dir`. Set CARGO_TARGET_DIR");
+        return Err(Error::TargetDir);
     }
     let mut target = match &option_values(&args, "--target")[..] {
         [target] => target.to_os_string(),
         [] => {
-            let Some(target) = default_target(tools.cargo, &args) else {
-                return fail("`build.target` names several targets. Pass one with `--target`");
-            };
+            let target = default_target(tools.cargo, &args);
+            let target = target.ok_or(Error::SeveralConfiguredTargets)?;
             // With an explicit target, build scripts keep the toolchain's own standard library.
             args.extend(["--target".into(), target.clone()]);
             target
         }
-        _ => return fail("`prove` accepts one `--target` per run"),
+        _ => return Err(Error::SeveralTargets),
     };
     if target == "host-tuple" {
         target = env!("MORDANT_HOST").into();
@@ -102,7 +106,7 @@ pub fn run(tools: &Toolchain<'_>, meta: &Metadata, mut args: Vec<OsString>) -> E
         .extension()
         .is_some_and(|it| it == "json")
     {
-        return fail("`prove` doesn't support targets in JSON files yet");
+        return Err(Error::JsonTarget);
     }
     let picks = |arg: &OsString| {
         let arg = arg.to_string_lossy();
@@ -113,9 +117,7 @@ pub fn run(tools: &Toolchain<'_>, meta: &Metadata, mut args: Vec<OsString>) -> E
         let before = args.len();
         args.extend(with_clauses(meta).flat_map(|name| ["-p", name].map(OsString::from)));
         if args.len() == before {
-            return fail(
-                "no workspace member has `#![register_tool(mordant)]`, so there is nothing to prove",
-            );
+            return Err(Error::NoMemberRegisters);
         }
     }
     if !args.iter().any(|a| a == "--release" || a == "-r")
@@ -139,18 +141,13 @@ pub fn run(tools: &Toolchain<'_>, meta: &Metadata, mut args: Vec<OsString>) -> E
     };
     // The driver compares the paths of crates, which rustc resolves.
     let configs = option_values(&args, "--config");
-    let base = match base(cargo(), &configs, &home, &target).and_then(fs::canonicalize) {
-        Ok(base) => base,
-        Err(err) => {
-            return fail(format_args!(
-                "could not build the standard library and support crates for `prove`: {err}"
-            ));
-        }
-    };
+    let base = base(cargo(), &configs, &home, &target);
+    let base = base.and_then(|it| Ok(fs::canonicalize(it)?));
+    let base = base.map_err(Error::Sysroot)?;
     let whole_workspace = callers::workspace_args(meta, &args);
     // Cargo runs rustc in another directory.
     let smt_dir = env::var_os(protocol::PROOF_SMT_ENV).and_then(|it| path::absolute(it).ok());
-    let child = cargo()
+    let mut child = cargo()
         // A configured build directory would be shared with normal builds.
         .env("CARGO_BUILD_BUILD_DIR", base.with_extension("check"))
         .arg("--target-dir")
@@ -166,11 +163,8 @@ pub fn run(tools: &Toolchain<'_>, meta: &Metadata, mut args: Vec<OsString>) -> E
         .envs(smt_dir.map(|it| (protocol::PROOF_SMT_ENV, it)))
         .arg(format!("--message-format={}", output.for_cargo()))
         .stdout(Stdio::piped())
-        .spawn();
-    let mut child = match child {
-        Ok(child) => child,
-        Err(err) => return fail(format_args!("could not run cargo: {err}")),
-    };
+        .spawn()
+        .map_err(Error::Cargo)?;
     // Cargo names each unit of this run, also those that it doesn't compile again.
     let (mut records, mut unreadable) = (callers::Records::default(), None);
     for line in (child.stdout.take().into_iter()).flat_map(|it| BufReader::new(it).lines()) {
@@ -183,31 +177,25 @@ pub fn run(tools: &Toolchain<'_>, meta: &Metadata, mut args: Vec<OsString>) -> E
     }
     let status = child.wait();
     if !status.as_ref().is_ok_and(ExitStatus::success) {
-        return exit_code(status, "cargo");
+        return Ok(exit_code(status, "cargo"));
     }
-    if let Some(err) = unreadable.or_else(|| {
-        records
-            .check_coverage(meta, whole_workspace.is_some())
-            .err()
-    }) {
-        return fail(err);
+    if let Some(err) = unreadable {
+        return Err(err);
     }
+    records.check_coverage(meta, whole_workspace.is_some())?;
     if records.sources.is_empty() {
-        return fail("this run checked no crate that registers the tool, so nothing was proved");
+        return Err(Error::NothingProved);
     }
     if all_members {
         let unread = files_except(meta, &records.sources, |line| {
             line.contains("mordant::") || records.macros.iter().any(|it| line.contains(it))
         });
-        if let Some(file) = unread.first() {
-            return fail(format_args!(
-                "{} file(s) with attributes weren't compiled or checked, such as {}",
-                unread.len(),
-                file.display()
-            ));
+        if let Some(first) = unread.first().cloned() {
+            let count = unread.len();
+            return Err(Error::UnreadFiles { count, first });
         }
     }
-    ExitCode::SUCCESS
+    Ok(ExitCode::SUCCESS)
 }
 
 /// As an absolute path, because cached results are tied to the file.
@@ -290,10 +278,11 @@ fn with_clauses(meta: &Metadata) -> impl Iterator<Item = &str> {
 }
 
 /// What cargo takes the flags and the profile from, other than the manifests.
-fn settings(cargo: &OsStr, configs: &[&OsStr]) -> io::Result<impl Hash> {
+fn settings(cargo: &OsStr, configs: &[&OsStr]) -> Result<impl Hash, SysrootError> {
     let merged = config_get(cargo, configs).arg("--format=json").output()?;
     if !merged.status.success() {
-        return Err(io::Error::other(String::from_utf8_lossy(&merged.stderr)));
+        let stderr = merged.stderr;
+        return Err(SysrootError::ConfigRefused { stderr });
     }
     let merged: Json = serde_json::from_slice(&merged.stdout)?;
     let tables = ["build", "env", "profile", "target", "unstable"];
@@ -321,7 +310,7 @@ fn base(
     configs: &[&OsStr],
     home: &Path,
     target: &OsStr,
-) -> io::Result<PathBuf> {
+) -> Result<PathBuf, SysrootError> {
     let mut hasher = DefaultHasher::new();
     (protocol::MIR_FLAGS, env!("MORDANT_RUSTC_VERSION")).hash(&mut hasher);
     settings(cargo.get_program(), configs)?.hash(&mut hasher);
@@ -358,9 +347,7 @@ fn base(
         .stderr(Stdio::inherit())
         .output()?;
     if !built.status.success() {
-        return Err(io::Error::other(
-            "cargo exited with an error. Check that the rust-src component is installed",
-        ));
+        return Err(SysrootError::Build);
     }
 
     let part = Unfinished(home.join(format!("part-{}", std::process::id())));
@@ -393,6 +380,6 @@ fn base(
     match fs::rename(&part.0, &base) {
         // A concurrent run created it first.
         Err(_) if base.is_dir() => Ok(base),
-        renamed => renamed.map(|()| base),
+        renamed => Ok(renamed.map(|()| base)?),
     }
 }

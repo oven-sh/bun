@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::{env, process, thread};
 
 use mordant_prove::ir::Keyword;
-use mordant_prove::{Cache, RefusalKind, Verdict, budget};
+use mordant_prove::{Cache, Verdict, Why, budget};
 use rustc_abi::Endian;
 use rustc_ast::{Attribute, Crate};
 use rustc_attr_ir::find_attr;
@@ -26,11 +26,13 @@ mod cfg;
 mod lower;
 mod names;
 mod record;
+mod rejection;
 mod roots;
 mod same;
 
 pub use cfg::Loader;
 use lower::origin;
+use rejection::{Rejection, refuse, refuse_crate};
 pub use same::{PLAIN_ARG, print as print_normal_build, print_attributes};
 
 /// z3's `rlimit`, which unlike a timeout does not depend on the machine.
@@ -104,9 +106,7 @@ pub fn watch() {
     thread::spawn(|| {
         let has_memory = || get_resident_set_size().unwrap_or(0) as u64 >> 30 < MAX_GIBIBYTES;
         let on = budget::watch(60 * MAX_MINUTES, has_memory);
-        eprintln!(
-            "error: `prove` gave up on `{on}`, which takes more than {MAX_MINUTES} minutes or {MAX_GIBIBYTES} GiB"
-        );
+        eprintln!("error: {}", Rejection::GaveUp(&on));
         process::exit(1);
     });
 }
@@ -120,8 +120,10 @@ fn visit_type() {
 }
 
 fn limited<T>(tcx: TyCtxt<'_>, on: DefId, work: impl FnOnce() -> T) -> T {
-    budget::limited(&lower::path(tcx, on), work)
-        .unwrap_or_else(|| tcx.dcx().span_fatal(tcx.def_span(on), budget::TOO_LARGE))
+    budget::limited(&lower::path(tcx, on), work).unwrap_or_else(|| {
+        tcx.dcx()
+            .span_fatal(tcx.def_span(on), Why::TOO_LARGE.to_string())
+    })
 }
 
 fn path_in(var: &str) -> PathBuf {
@@ -142,8 +144,7 @@ pub fn unregister_tool(krate: &mut Crate) {
 pub fn refuse_tool(tcx: TyCtxt<'_>) {
     let mut tools = tcx.registered_attr_tools(()).iter();
     if let Some(tool) = tools.find(|it| it.as_str() == "mordant") {
-        let why = "`prove` only checks workspace members that are compiled for the target and register the tool in their root file";
-        tcx.dcx().span_err(tool.span, why);
+        refuse(tcx, tool.span, Rejection::ToolInUncheckedCrate);
     }
 }
 
@@ -158,9 +159,7 @@ pub fn check_environment(tcx: TyCtxt<'_>) {
             "CARGO_PRIMARY_PACKAGE",
         ];
         if name.as_str().starts_with("MORDANT") || from_cargo.contains(&name.as_str()) {
-            tcx.dcx().err(format!(
-                "this crate reads `{name}` at compile time, so proofs wouldn't apply to a normal build"
-            ));
+            refuse_crate(tcx, Rejection::ReadsVariable(*name));
         }
     }
 }
@@ -194,8 +193,11 @@ pub fn check_callers(tcx: TyCtxt<'_>, is_member: bool) {
             prove(tcx, &roots, &[]);
         }
         Some(root) => {
-            let why = "this has to satisfy a `requires` or an invariant, but `prove` only checks workspace members";
-            roots::refuse(tcx, tcx.def_span(root.def_id()), why);
+            refuse(
+                tcx,
+                tcx.def_span(root.def_id()),
+                Rejection::ObligationOutsideWorkspace,
+            );
         }
     }
 }
@@ -206,16 +208,14 @@ fn check_dependencies(tcx: TyCtxt<'_>) {
     for &it in tcx.crates(()) {
         let (name, source) = (tcx.crate_name(it), tcx.used_crate_source(it));
         if origin::is_impostor(tcx, it) {
-            tcx.dcx()
-                .err(format!("`{name}` isn't the crate that comes with `prove`"));
+            refuse_crate(tcx, Rejection::ImpostorCrate(name));
         } else if source
             .rmeta
             .as_ref()
             .is_some_and(|it| !it.starts_with(&base))
             && !record::exists(tcx, it)
         {
-            tcx.dcx()
-                .err(format!("`{name}` wasn't compiled by `prove`"));
+            refuse_crate(tcx, Rejection::PrecompiledCrate(name));
         }
     }
     if find_attr!(tcx, crate, NoStd) && tcx.crates(()).iter().any(|&it| origin::is_model(tcx, it)) {
@@ -241,9 +241,11 @@ fn check_methods_without_std(tcx: TyCtxt<'_>) {
             {
                 let owner = types.hir_owner;
                 let name = tcx.crate_name(method.krate);
-                let why =
-                    format!("a normal build may pick another method. Add `extern crate {name}`");
-                (tcx.dcx()).span_err(tcx.hir_span(HirId { owner, local_id }), why);
+                refuse(
+                    tcx,
+                    tcx.hir_span(HirId { owner, local_id }),
+                    Rejection::MissingExternCrate(name),
+                );
             }
         }
     }
@@ -257,8 +259,7 @@ pub fn check(tcx: TyCtxt<'_>) {
     let macros = cfg::check(tcx, &attributes);
     for tool in tcx.registered_attr_tools(()) {
         if matches!(edit_distance(tool.as_str(), "mordant", 2), Some(1..)) {
-            let why = "attributes of this tool aren't checked. Did you mean `mordant`?";
-            tcx.dcx().span_err(tool.span, why);
+            refuse(tcx, tool.span, Rejection::MisspelledTool);
         }
     }
     names::check_names(tcx);
@@ -278,12 +279,11 @@ pub fn check(tcx: TyCtxt<'_>) {
 
 fn prove<'tcx>(tcx: TyCtxt<'tcx>, roots: &[Instance<'tcx>], attributes: &[(Span, String)]) {
     if tcx.data_layout.endian == Endian::Big {
-        tcx.dcx().err("`prove` doesn't support big-endian targets");
+        refuse_crate(tcx, Rejection::BigEndian);
         return;
     }
     if tcx.sess.panic_strategy() == PanicStrategy::Unwind {
-        tcx.dcx()
-            .err("`prove` doesn't model unwinding. Set `panic = \"abort\"` in the profile");
+        refuse_crate(tcx, Rejection::Unwinding);
         return;
     }
     let is_forced = |(lint, level): &(String, Level)| {
@@ -291,16 +291,13 @@ fn prove<'tcx>(tcx: TyCtxt<'tcx>, roots: &[Instance<'tcx>], attributes: &[(Span,
     };
     let mut levels = tcx.sess.opts.lint_opts.iter();
     if !attributes.is_empty() && (tcx.sess.opts.lint_cap.is_some() || levels.any(is_forced)) {
-        tcx.dcx()
-            .err("`prove` can't run with `--cap-lints` or `--force-warn unused`, because it needs `unused_variables` to reject misspelled constants in patterns");
+        refuse_crate(tcx, Rejection::CappedLints);
         return;
     }
     let mut crates = tcx.crates(()).iter().chain([&LOCAL_CRATE]);
     if let Some(&it) = crates.find(|&&it| lower::origin::has_misleading_name(tcx, it)) {
         let name = tcx.crate_name(it);
-        tcx.dcx().err(format!(
-            "`{name}` has a name that is reserved for std or `prove`, or is such a crate and was renamed"
-        ));
+        refuse_crate(tcx, Rejection::ReservedCrateName(name));
         return;
     }
     let lowered = lower::program(tcx, roots);
@@ -314,9 +311,7 @@ fn prove<'tcx>(tcx: TyCtxt<'tcx>, roots: &[Instance<'tcx>], attributes: &[(Span,
     );
     let smt_dir = env::var_os(PROOF_SMT_ENV).map(|it| Path::new(&it).join(unit));
     if let Some(Err(err)) = smt_dir.as_ref().map(fs::create_dir_all) {
-        tcx.dcx().err(format!(
-            "could not create a folder in {PROOF_SMT_ENV}: {err}"
-        ));
+        refuse_crate(tcx, Rejection::SmtFolderNotCreated(err));
         return;
     }
     let solver = path_in(PROOF_SOLVER_ENV);
@@ -338,31 +333,30 @@ fn prove<'tcx>(tcx: TyCtxt<'tcx>, roots: &[Instance<'tcx>], attributes: &[(Span,
 
 fn report(tcx: TyCtxt<'_>, verdicts: &[Verdict], roots: &[Instance<'_>], spans: &[Span]) {
     for refusal in verdicts.iter().flat_map(|it| &it.refusals) {
-        let message = refusal.message.clone();
+        let message = refusal.why.to_string();
         let mut error = (tcx.dcx()).struct_span_err(spans[refusal.at as usize], message);
         if let Some(clause) = refusal.clause {
             error.span_label(spans[clause as usize], "not proved");
         }
-        if refusal.calls.len() > 1 {
-            error.note(format!(
-                "reached through `{}`",
-                refusal.calls.join("` -> `")
-            ));
+        if let Why::Unsupported { calls, .. } = &refusal.why
+            && calls.len() > 1
+        {
+            error.note(format!("reached through `{}`", calls.join("` -> `")));
         }
-        match refusal.kind {
-            RefusalKind::NotProved if refusal.input.is_empty() => {}
-            RefusalKind::NotProved => {
-                error.note(format!("possible counterexample: {}", refusal.input));
+        match &refusal.why {
+            Why::NotProved { input, .. } if input.is_empty() => {}
+            Why::NotProved { input, .. } => {
+                error.note(format!("possible counterexample: {input}"));
                 error.help("if this input can't occur or the code is right for it, a `requires`, an invariant or the `ensures` of a callee says too little");
             }
-            RefusalKind::ResourceLimit => {
+            Why::ResourceLimit(_) => {
                 error.note("the solver reached a limit, so this is neither proved nor refuted");
                 error.help("consider a smaller function, or steps with `#[mordant::by(..)]`");
             }
-            RefusalKind::Unsupported => {
+            Why::Unsupported { .. } | Why::Internal => {
                 error.help("consider moving it to a function with `#[mordant::ensures(..)]` and `#[mordant::trusted(..)]`");
             }
-            RefusalKind::Vacuous | RefusalKind::SolverError => {}
+            Why::NeverReturns | Why::TrustedCallHasNoResult | Why::Solver(_) => {}
         }
         error.emit();
     }

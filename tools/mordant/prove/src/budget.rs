@@ -5,8 +5,6 @@ use std::sync::Mutex;
 use std::thread::{self, ThreadId};
 use std::time::Duration;
 
-pub const TOO_LARGE: &str =
-    "not supported by `prove`: this takes too many steps to check. Split it, or simplify its types";
 const STEPS: u64 = 1_000_000_000;
 
 thread_local! {

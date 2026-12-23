@@ -1,5 +1,7 @@
 //! The builtins that the models of arrays are written with.
+use crate::construct::Construct;
 use crate::ir::{Function, Kind, TyId};
+use crate::refusal::Failure;
 use crate::run::{Outcome, Run};
 use crate::value::{Selector, State, Val};
 
@@ -22,7 +24,7 @@ impl Run<'_> {
                 let to = self.terms.add_int(from, count.into());
                 let length = self.terms.length(all);
                 let inside = self.inside(from, Some(to), length);
-                self.require(state, inside, "possible index out of bounds", None);
+                self.require(state, inside, Failure::IndexOutOfBounds, None);
                 self.piece(&args[0], Selector::Slice(from, to))?
             }
             "mordant_model::arrays::build" if self.array_length(result)? <= MAX_ITEMS => {
@@ -30,18 +32,18 @@ impl Run<'_> {
                 for at in 0..self.array_length(result)? {
                     let at = vec![Val::Term(self.terms.int(at.into()))];
                     let called = self.call_value(state.clone(), args[0].clone(), closure, at)?;
-                    let (after, item) = self.read(called, "a closure that always panics")?;
+                    let (after, item) = self.read(called, Construct::PanickingClosure)?;
                     *state = after;
                     items.push(item);
                 }
                 self.built(result, 0, items)?
             }
             "mordant_model::arrays::build" => {
-                return self.unsupported("building an array of more than 64 items with a closure");
+                return self.unsupported(Construct::LongArrayFromClosure);
             }
             "mordant_model::arrays::require_no_drop_code" => {
                 if !self.drops_only_memory(function.args[0]) {
-                    return self.unsupported("moving items with a `Drop` impl out of an array");
+                    return self.unsupported(Construct::MoveOutOfArray);
                 }
                 self.zero_sized(result)?
             }
@@ -52,7 +54,7 @@ impl Run<'_> {
     fn array_length(&self, ty: TyId) -> Outcome<u64> {
         match self.program.types[ty].kind {
             Kind::Array(_, count) => Ok(count),
-            _ => self.unsupported("this use of an array model"),
+            _ => self.unsupported(Construct::UseOfArrayModel),
         }
     }
 }

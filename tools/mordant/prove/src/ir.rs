@@ -1,5 +1,6 @@
 //! The input of the prover: monomorphic MIR after drop elaboration.
 
+use crate::construct::Construct;
 use std::sync::Arc;
 
 pub type TyId = usize;
@@ -190,7 +191,7 @@ pub enum Const {
     Ref(Box<Const>),
     /// A long list, which is lowered once.
     Shared(Arc<Const>),
-    Unsupported(String),
+    Unsupported,
 }
 
 pub enum Statement {
@@ -199,11 +200,11 @@ pub enum Statement {
     Clause(Clause, Operand),
     /// An unsupported statement, with the places that it uses.
     Opaque(Opaque),
-    Unsupported(String),
+    Unsupported(Construct),
 }
 
 pub struct Opaque {
-    pub what: String,
+    pub what: Construct,
     pub read: Vec<Place>,
     /// Partly written, or the address is taken.
     pub changed: Vec<Place>,

@@ -6,9 +6,12 @@ const engine = new Function(`
   return class Engine${process.pid} {
     static list = new Array(2e6).fill({});
     static ignore(o) { this.list[0] = {}; }
-    // A stale word of the stack may keep one of these until it is old.
-    static hasCollected = () =>
-      !this.probes?.every(probe => probe.deref()) && !!(this.probes = Array.from({ length: 8 }, () => new WeakRef({})));
+    // Each round has a new one, since a stale word of the stack may keep one until it is old.
+    static hasCollected() {
+      const isGone = !this.probe?.deref();
+      this.probe = new WeakRef({});
+      return isGone;
+    }
   };
 `)();
 

@@ -291,14 +291,14 @@ function envFor(test: string) {
     : bunEnv;
 }
 
-export function run(dir: string, test: string) {
+export function run(dir: string, test: string, env: Record<string, string> = {}) {
   const result = spawnSync({
     cmd: [bunExe(), "run", test],
     cwd: dir,
     stderr: "inherit",
     stdout: "ignore",
     stdin: "inherit",
-    env: envFor(test),
+    env: { ...envFor(test), ...env },
   });
   expect(result.success).toBeTrue();
   expect(result.exitCode).toBe(0);

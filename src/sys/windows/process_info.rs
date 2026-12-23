@@ -60,11 +60,11 @@ pub fn self_process_peak_memory_usage() -> Option<usize> {
 
 #[repr(C)]
 pub struct ResourceUsage {
-    cpu: CpuUsage,
-    peak_working_set_bytes: u64,
-    page_fault_count: u64,
-    read_operation_count: u64,
-    write_operation_count: u64,
+    pub cpu: CpuUsage,
+    pub peak_working_set_bytes: u64,
+    pub page_fault_count: u64,
+    pub read_operation_count: u64,
+    pub write_operation_count: u64,
 }
 
 const _: () = assert!(size_of::<ResourceUsage>() == 48);

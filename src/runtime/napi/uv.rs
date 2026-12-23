@@ -2,7 +2,7 @@
 //! `uv_default_loop`, the `uv_async_t`, `uv_idle_t`, `uv_prepare_t`, `uv_check_t`
 //! and `uv_timer_t` handles, `uv_queue_work`, and the `uv_handle_t` functions.
 //! Every other `uv_*` symbol is a crash stub (uv_stubs.rs) or needs no loop
-//! (uv-polyfills.c, uv_windows.rs). Bun doesn't run a libuv loop, so these
+//! (uv-polyfills.c, uv_common.rs, uv_windows.rs). Bun doesn't run a libuv loop, so these
 //! functions run on the VM's event loop. They follow libuv's ABI and
 //! threading rules:
 //!

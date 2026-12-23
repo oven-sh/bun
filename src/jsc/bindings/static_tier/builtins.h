@@ -381,8 +381,11 @@ MAKER(array_new) {
   for (u64 n = 0; n < length; n++) ELEMENT(list, n) = HOLE;
   return LEN(list) = length, list;
 }
+// The frame of the library's version has slots that it seldom writes, and what they point at would grow old.
+[[clang::preserve_most]] OUTLINE void scrub_for_library(void) { scrub_stack(); }
 MAKER(filled) {
   u64 length = V_i64(a);
+  if (UNLIKELY(length > 4096)) scrub_for_library();
   NEED(length <= 1024 && i64_V(length) == a && !state.list_flags);
   V list = new_list<home>(i64_max(length, 4));
   for (u64 n = 0; n < length; n++) ELEMENT(list, n) = b;

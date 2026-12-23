@@ -858,8 +858,12 @@ RARE B list_can_grow(P a) {
 // While this is set, a list that finds no room clears it, and stays as it is. Returns what it was.
 static B may_refuse_growth;
 static B allow_refusal(i64 value) { return std::exchange(may_refuse_growth, value); }
+OUTLINE void array_move(P a, u64 count, u32 size);
+RARE void try_array_move(P a, u64 count, u32 size) {
+  if (may_refuse_growth = false; count <= MAX_LENGTH && has_room(count * size)) array_move(a, count, size), may_refuse_growth = true;
+}
 OUTLINE void array_move(P a, u64 count, u32 size) {
-  if (UNLIKELY(may_refuse_growth) && (count > MAX_LENGTH || !has_room(count * size))) return (void)allow_refusal(false);
+  if (UNLIKELY(may_refuse_growth)) [[clang::musttail]] return try_array_move(a, count, size);
   if (count > MAX_LENGTH) die("out of memory: an array of more than 2^29 elements");
   if (Page* page = (EXTRA(a) & 3) == (OWNS_DATA | SHIFTED) && count < MAX_LENGTH / 2 ? PAGE_OF(DATA(a) - 1) : 0)
     // Each slide stands for a `splice` that has not moved the elements.

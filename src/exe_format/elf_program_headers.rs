@@ -539,9 +539,9 @@ fn find_room(elf: &[u8], ehdr: &Elf64_Ehdr, headers: &[Elf64_Phdr]) -> Option<Ta
             to: header.p_offset,
             size: header.p_filesz,
         };
-        moved.push((piece, header.p_align.max(1)));
+        let at = moved.partition_point(|(other, _)| other.from < piece.from);
+        moved.insert(at, (piece, header.p_align.max(1)));
     }
-    moved.sort_unstable_by_key(|(piece, _)| piece.from);
     let overlap = |pair: &[(Moved, u64)]| pair[0].0.from + pair[0].0.size > pair[1].0.from;
     // Notes behind the room are not moved: nothing else can lie between them and the room.
     let has_notes_behind =

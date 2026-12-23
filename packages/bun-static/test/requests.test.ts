@@ -92,6 +92,70 @@ const PROGRAMS: Record<string, Files> = {
 - [x] www.example.com <b>c</b>
 `,
   },
+  "a deferred module runs when its namespace is first used": {
+    "main.mjs": `import defer * as lazy from "./lazy.mjs"; import defer * as failing from "./failing.mjs"; import { use } from "tool";
+      ${CODE_OF}
+      console.log("main", lazy[Symbol.toStringTag], lazy.then, lazy === (await import.defer("./lazy.mjs")));
+      console.log(lazy.count, lazy.add(), lazy.count, Object.keys(lazy));
+      console.log(attempt(() => failing.a), attempt(() => "a" in failing), use());`,
+    "lazy.mjs": `import "./script.cjs"; import "./slow.mjs"; console.log("lazy"); export let count = 0; export const add = () => ++count;`,
+    "script.cjs": `console.log("script"); exports.a = 1;`,
+    "slow.mjs": `await 0; console.log("slow");`,
+    "failing.mjs": `console.log("failing"); export const a = 1; throw new RangeError();`,
+    "node_modules/tool/index.js": `import defer * as inner from "./inner.js"; export const use = () => inner.a;`,
+    "node_modules/tool/inner.js": `console.log("inner"); export const a = 2;`,
+  },
+  "only a package defers an import": {
+    "main.mjs": `import { use } from "tool"; console.log("main"); console.log(use());`,
+    "node_modules/tool/index.js": `import defer * as inner from "./inner.js"; export const use = () => inner.a;`,
+    "node_modules/tool/inner.js": `console.log("inner"); export const a = 2;`,
+  },
+  "packages of CommonJS run before the ES modules that are imported ahead of them": {
+    "main.mjs": `import { seen } from "first"; import "wrapped"; import { value } from "lifted"; console.log(seen, value);`,
+    "node_modules/first/index.js": `export const seen = [process.env.SET_BY_PACKAGE, globalThis.setByPackage];`,
+    "node_modules/wrapped/index.js": `process.env.SET_BY_PACKAGE = "set"; module.exports = 1;`,
+    "node_modules/lifted/index.js": `"use strict"; globalThis.setByPackage = 1; exports.value = 2;`,
+  },
+  "so they do in a graph that is loaded later": {
+    "main.mjs": `await import("lazy"); require("lazy2")`,
+    "node_modules/lazy/index.js": `import "./a.js"; import "./b.cjs"; console.log("lazy")`,
+    "node_modules/lazy/a.js": `console.log("a"); export {}`,
+    "node_modules/lazy/b.cjs": `console.log("b"); module.exports=1`,
+    "node_modules/lazy2/index.js": `import "./a.js"; import "./b.cjs"; console.log("lazy")`,
+    "node_modules/lazy2/a.js": `import "./c.cjs"; console.log("a"); export {}`,
+    "node_modules/lazy2/b.cjs": `console.log("b"); module.exports=1`,
+    "node_modules/lazy2/c.cjs": `console.log("c"); module.exports=1`,
+  },
+  "a package that awaits does not hold up the next one": {
+    "main.mjs": `import "a"; import "b"; console.log("main")`,
+    "node_modules/a/index.js": `await new Promise(resolve => (globalThis.go = resolve)); console.log("a"); export {};`,
+    "node_modules/b/index.js": `console.log("b"); globalThis.go(); export {}`,
+  },
+  "a later import sees what a package has put into a built-in module": {
+    "main.mjs": `import { patch } from "patcher"; patch(require("fs")); await import("./app.mjs");`,
+    "app.mjs": `import { hostname, arch } from "node:os"; import { readlinkSync } from "fs"; console.log(hostname(), arch(), readlinkSync("/"));`,
+    "node_modules/patcher/index.js": `const os = require("os");
+      os.hostname = () => "named";
+      for (const key of ["arch"]) os[key] = () => "computed";
+      exports.patch = fs => void (fs.readlinkSync = () => "given");`,
+  },
+  "a function that is imported from CommonJS is called without a receiver": {
+    "main.mjs": `import f, { g } from "lib"; import * as all from "lib"; import { again, other } from "via"; import plain from "plain";
+      console.log(f(), g(), f.g(), all.g(), again.g(), other.g(), plain.g(), typeof new g());`,
+    "node_modules/via/index.js": `export * as again from "lib"; export { default as other } from "lib";`,
+    "node_modules/plain/index.js": `exports.g = function () { return this === exports; };`,
+    "node_modules/lib/index.js": `"use strict"; module.exports = function () { return typeof this; };
+      module.exports.g = function () { return typeof this; };`,
+  },
+  "the namespace of a built-in module is no function": {
+    "main.mjs": `import * as events from "node:events"; console.log(typeof events, typeof events.once);`,
+  },
+  "a listing has the modules that statements import": {
+    "main.mjs": `import { readdirSync } from "node:fs"; import { b } from "./all/b.mjs"; ${MADE}
+      console.log(readdirSync(import.meta.dir + "/all").sort(), require("./all/" + made("a") + ".json"), b);`,
+    "all/a.json": `[1]`,
+    "all/b.mjs": `export const b = 2;`,
+  },
 };
 
 describe.concurrent.skipIf(!hasTier).each(Object.entries(PROGRAMS))("%s", (_, files) => {
@@ -114,4 +178,90 @@ test.concurrent.skipIf(!hasTier)("no other file answers for one that the executa
     ...DUAL,
   });
   expect(actual.stdout).toBe("MODULE_NOT_FOUND\nMODULE_NOT_FOUND\nindex\nERR_MODULE_NOT_FOUND\n");
+});
+
+describe.concurrent.skipIf(!hasTier)("a warning tells of", () => {
+  test.each<[string, Files, string, ...string[]]>([
+    [
+      "a patch that races with an import",
+      {
+        "main.mjs": `import "patcher"; import "./app.mjs";`,
+        "app.mjs": `import { hostname } from "node:os"; hostname();`,
+        "node_modules/patcher/index.js": `require("os").hostname = () => "patched";`,
+      },
+      "may replace os.hostname, but an import by name will keep the original",
+    ],
+    [
+      "the hook of a package",
+      {
+        "main.cjs": `require("hook");`,
+        "node_modules/hook/index.js": `require.extensions[".conf"] = () => {};`,
+      },
+      '"node_modules/hook/index.js" hooks require()',
+    ],
+    [
+      "a hook that wants the source",
+      {
+        "main.cjs": `const usual = require.extensions[".js"];
+        require.extensions[".js"] = (module, path) => usual(Object.assign(module, { _compile() {} }), path);
+        require("./a.js");`,
+        "a.js": `exports.a = 1;`,
+      },
+      "module._compile is not called for",
+    ],
+    [
+      "a partial listing that the program filters",
+      {
+        "main.mjs": `import { readdirSync } from "node:fs"; ${MADE}
+        for (const name of readdirSync(import.meta.dir + "/all")) if (name.endsWith(".html")) console.log(name);
+        require("./all/" + made("a") + ".json");`,
+        "all/a.json": "[1]",
+        "all/a.txt": "",
+        "all/b.html": "",
+      },
+      'a listing of "all" will lack "b.html". Add',
+    ],
+    [
+      "a deferred import in a bundle",
+      PROGRAMS["only a package defers an import"],
+      "will run at once",
+      "--without",
+      "linker",
+    ],
+    [
+      "an await and a using in a bundle",
+      {
+        "main.mjs": `import "./a.mjs"; import "./b.mjs";`,
+        "a.mjs": `await 0; console.log("a");`,
+        "b.mjs": `using b = { [Symbol.dispose]() {} }; console.log("b");`,
+      },
+      '"b.mjs" will wait for the top-level await of "a.mjs"\nwarning: a "using" at the top level of "b.mjs"',
+      "--without",
+      "linker",
+    ],
+  ])("%s", async (_, files, warning, ...flags) => {
+    const { built, actual } = await buildAndRun(files, ...flags);
+    expect(built.stderr + actual.stderr).toContain(warning);
+    expect(actual.exitCode).toBe(0);
+  });
+});
+
+test.concurrent.skipIf(!hasTier)("the program's hooks get the files of the disk", async () => {
+  const files = {
+    "main.cjs": `${CODE_OF} const hidden = name => JSON.parse(JSON.stringify(name));
+      require("./own.js");
+      const usual = require.extensions[".js"];
+      require.extensions[".conf"] = (module, path) => void (module.exports = require("fs").readFileSync(path, "utf8"));
+      require.extensions[".js"] = (module, path) => {
+        const compile = module._compile;
+        module._compile = (text, name) => compile.call(module, text.replace("41", "42"), name);
+        usual(module, path);
+      };
+      for (const name of ["a.conf", "b.js", "b.js"]) console.log(attempt(() => require(hidden(process.cwd() + "/disk/" + name))));`,
+    "own.js": `exports.a = 1;`,
+    "disk/a.conf": `one`,
+    "disk/b.js": `console.log("runs"); module.exports = 41;`,
+  };
+  const { expected, actual } = await buildAndRun(files, "--allow-code-from-disk");
+  expect(actual).toEqual(expected);
 });

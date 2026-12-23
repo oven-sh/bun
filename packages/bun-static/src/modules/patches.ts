@@ -1,0 +1,49 @@
+// The first import of a built-in module copies its members, with what has been put in their place by then. A bundle imports all at its start.
+
+import { isBuiltin } from "node:module";
+import type { Contents } from "../computed";
+import { reach } from "./graph";
+import { sectionsOf } from "./sections";
+
+const REQUIRED = /require\("(?:node:)?([\w/]+)"\)/g;
+const plain = (name: string) => name.replace(/^node:/, "");
+
+/** The functions of those modules that a file seems to replace. A parameter counts if it is called like the module. */
+export function* patchesIn(text: string, modules: Set<string>) {
+  for (const module of modules) {
+    if (!text.includes(module) || !isBuiltin(`node:${module}`) || /^(process|console|module)$/.test(module)) continue;
+    const call = `_*require\\("(?:node:)?${module}"\\)`;
+    const variables = text
+      .matchAll(RegExp(` = (?<=([\\w$]+) = )${call}[,;]`, "g"))
+      .map(([, name]) => RegExp.escape(name));
+    const holder = `(?<![\\w$.])(?:${[call, `${module}\\d*`, ...new Set(variables)].join("|")})`;
+    const stores = RegExp(`${holder}(?:\\.(\\w+) = |, "(\\w+)", |\\[[\\w$]+\\] = )`, "g");
+    const keys = new Set(text.matchAll(stores).map(([, key, quoted]) => key ?? quoted ?? ""));
+    if (keys.delete("")) for (const [, word] of text.matchAll(/"(\w+)"/g)) keys.add(word);
+    for (const key of keys)
+      if (typeof Object.getOwnPropertyDescriptor(require(`node:${module}`), key)?.value === "function")
+        yield [module, key];
+  }
+}
+
+/** Those that a bundle imports by name. Unless the first import `isLate`, it races with the patch in Bun. */
+export function unseenPatches(source: string, metafile: Bun.BuildMetafile, contents: Contents, entry: string) {
+  const importsOf = (path: string) => contents.get(path)?.filter(({ kind }) => kind === "import-statement") ?? [];
+  const named = new Map<string, string[]>();
+  for (const [, list, module] of source.matchAll(/\nimport (?:[\w$]+, )?\{([^}]*)\} from "(.*)"/g))
+    named.getOrInsert(plain(module), []).push(...list.split(",").map(name => name.trim().split(" ")[0]));
+  for (const { name } of importsOf(entry)) named.delete(plain(name));
+  if (!named.size || source.includes("syncBuiltinESMExports")) return [];
+  const modules = new Set(source.matchAll(REQUIRED).map(([, name]) => name)).intersection(named);
+  const eager = reach([entry], path => importsOf(path).map(({ file }) => file));
+  const early = new Set([...eager].flatMap(importsOf).map(({ name }) => plain(name)));
+  const loaded = reach(
+    [entry],
+    path => contents.get(path)?.flatMap(i => (i.kind === "dynamic-import" ? [] : i.file)) ?? [],
+  );
+  return (modules.size ? sectionsOf(source, metafile) : []).flatMap(({ path, start, end }) =>
+    [...patchesIn(source.slice(start, end), modules)]
+      .filter(([module, key]) => named.get(module)!.includes(key) && (loaded.has(path) || !early.has(module)))
+      .map(([module, key]) => ({ path, name: `${module}.${key}`, isLate: !early.has(module) })),
+  );
+}

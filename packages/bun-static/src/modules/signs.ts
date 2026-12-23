@@ -1,19 +1,23 @@
 // Whether a program could tell its bundle from what Bun's loader does. Packages are written to be bundled, so only its own files count.
 
 import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { relative, resolve } from "node:path";
 import type { Bundle, Lessons } from "../bundle";
-import { contentsOf, type Contents } from "../computed";
+import { contentsOf } from "../computed";
 import { nearest } from "../loader";
 import { mentions, statementsOf } from "../parse";
 import { awaits } from "../scope";
+import { findInCode } from "../skim";
 import { RESERVED } from "./bindings";
 import { isMistakenForScript } from "./file";
 import { PLUGIN, reach } from "./graph";
+import { importOrder } from "./order";
+import { unseenPatches } from "./patches";
+import { sectionsOf } from "./sections";
 
 /** A larger program may be compiled in parts, whose outline knows the bundler's modules. Linked, it takes a tenth more memory, so only the strong signs count. */
 const MAX_SMALL_BUNDLE = 1_000_000;
-const MAX_LINKED_BUNDLE = 16_000_000;
+export const MAX_LINKED_BUNDLE = 16_000_000;
 /** In a large program, a larger file is taken for a bundle, which spells everything. */
 const MAX_WRITTEN_FILE = 300_000;
 
@@ -35,10 +39,41 @@ function awaitsBeforeEntry(source: string) {
   return mayAwait({ start: 0, end }) && statementsOf(source, 0, end).some(s => mayAwait(s) && awaits(s));
 }
 
-function importOrder(path: string, contents: Contents, seen = new Set([path]), order: string[] = []) {
-  for (const { file, kind } of contents.get(path) ?? [])
-    if (kind === "import-statement" && !seen.has(file)) importOrder(file, contents, seen.add(file), order);
-  return (order.push(path), order);
+const HOOKS_LOADER =
+  /\.(?:_extensions|(?<=require\.)extensions)\[[^\]\n]+\] = |\._resolveFilename = |\.prototype\.require = /g;
+/** What the program does that will not have the effect that it has in Bun. */
+export function caveatsOfModules({ source, metafile }: Bundle, lessons: Lessons, isLinked: boolean) {
+  const [sections, caveats] = [sectionsOf(source, metafile!), new Set<string>()];
+  const shown = (path: string) => JSON.stringify(relative("", path));
+  for (const { index } of findInCode(source, HOOKS_LOADER)) {
+    const { path, start, end } = sections.findLast(({ start }) => start < index) ?? {};
+    if (
+      !path ||
+      !/"(node:)?module"|module\.constructor|require\.extensions|\bModule\d*\./.test(source.slice(start, end))
+    )
+      continue;
+    if (path.includes("/node_modules/") || (!isLinked && new Set(sections.map(s => s.path)).size > 1))
+      caveats.add(`${shown(path)} hooks require(), but its hooks will not see the modules that are compiled in`);
+  }
+  for (const { path, name, isLate } of unseenPatches(source, metafile!, contentsOf(metafile!), lessons.entries[0]))
+    if (!isLinked || !isLate)
+      caveats.add(`${shown(path)} may replace ${name}, but an import by name will keep the original`);
+  if (isLinked) return [...caveats];
+  const contents = contentsOf(metafile!);
+  const own = sections.filter(({ path }) => !path.includes("/node_modules/") && path !== lessons.entries[0]);
+  for (const [n, { path, start, end }] of own.slice(0, -1).entries()) {
+    const text = source.slice(start, end);
+    if (!/^(?!(async )?function)(\S.*)?\bawait\b/m.test(text) || !statementsOf(text).some(awaits)) continue;
+    const other = own.slice(n + 1).find(later => !importOrder(later.path, contents).includes(path));
+    if (other && caveats.add(`${shown(other.path)} will wait for the top-level await of ${shown(path)}`)) break;
+  }
+  if (lessons.deferring) caveats.add(`the deferred imports of ${shown(lessons.deferring)} will run at once`);
+  for (const { index } of source.includes("using ") ? findInCode(source, RegExp(DISPOSES, "gm")) : []) {
+    const path = sections.findLast(({ start }) => start < index)?.path;
+    if (path && path !== lessons.entries[0])
+      caveats.add(`a "using" at the top level of ${shown(path)} will last until the entry has run`);
+  }
+  return [...caveats];
 }
 
 /** The linker renames such a variable. */
@@ -51,6 +86,7 @@ export const declaresReserved = (source: string) =>
 export function showsLoader({ source, metafile }: Bundle, lessons: Lessons) {
   if (source.length > MAX_LINKED_BUNDLE) return false;
   const contents = contentsOf(metafile!);
+  if (lessons.deferring) return true;
   const formats = new Map(Object.entries(metafile!.inputs).map(([name, { format }]) => [resolve(name), format]));
   const own = [...contents.keys().filter(path => !path.includes("/node_modules/"))];
   const texts = own
@@ -64,8 +100,9 @@ export function showsLoader({ source, metafile }: Bundle, lessons: Lessons) {
     formats.get(path) === "cjs" && existsSync(path) && isMistakenForScript(path, readFileSync(path, "utf8"));
   if (source.includes('"module.exports": () =>') && source.includes("__toCommonJS(")) return true;
   if (spells(LOOKS_AT_ITSELF) || own.some(isMistaken)) return true;
+  if (unseenPatches(source, metafile!, contents, lessons.entries[0]).some(({ isLate }) => isLate)) return true;
   if (isLarge) return spells(CHANGES_LOADER) || (own.length > 1 && (spells(DISPOSES) || awaitsBeforeEntry(source)));
-  if (spells(PLUGIN)) return true;
+  if (spells(PLUGIN) || (contents.size > 2 && awaitsBeforeEntry(source))) return true;
   if (declaresReserved(source)) return true;
   // Bun runs a package of CommonJS before the modules that are imported ahead of it.
   const order = importOrder(lessons.entries[0], contents);

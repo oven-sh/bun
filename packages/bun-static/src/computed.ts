@@ -21,9 +21,14 @@ const CODE = /(?<!\.d)\.([cm]?[jt]sx?|json)$/;
 const DATA = /\.(json[5c]?|toml|ya?ml|txt)$/;
 export const READS = /readFile|readdir|createReadStream|\bBun\.file\(|(exists|stat)Sync/;
 const LISTS = /readdir|(exists|stat)Sync/;
-/** A file with one of these may pass over some of what it lists, or have another file do so. */
-const PICKS =
-  /\b(if|switch) ?\(|\.(filter|find\w*|some|includes|has|match|test|(starts|ends)With|at|pop|shift)\(|[=!]=|(from ?|require\()["']\.[^"']*["'](?! ?\+)/;
+/** The endings that a file tests for. */
+const PICKS = /(?<=(?:endsWith\(|[=!]= ?)["'\x60][\w.]*\.)\w+(?=["'\x60])|(?<=\\\.)(?:\w+\??|\([\w|]+\))(?=\$\/)/g;
+/** A directory that one of the program's own files lists. */
+export interface Listing {
+  directory: string;
+  /** Whether it may have a use for that name. */
+  wants(name: string): boolean;
+}
 const READER = /^(file|createReadStream|(readFile|readJ[sS][oO][nN]|copyFile|copy|cp)(Sync)?)$/;
 const LISTER = /^(readdir|exists|l?stat|access)(Sync)?$/;
 const WRITER =
@@ -199,8 +204,7 @@ export interface Guesses {
   admitsAddon(file: string): boolean;
   /** Of a compiled file, only the name is needed. */
   embed(file: string, hasContents: boolean): void;
-  /** The directories of the executable whose whole listings the program's own files use. */
-  listed: Set<string>;
+  listed: Set<Listing>;
 }
 
 export function revealComputed(path: string, source: string, guesses: Guesses) {
@@ -352,10 +356,21 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
     }
     if (isOnDisk && n.name === "__dirname" && /^readdir/.test((p.callee?.property ?? p.callee)?.name))
       paths.set(rangeOf(n), `${BESIDE}/*`);
-    if (hasMeta && !isOnDisk && !home && /^readdir(Sync)?$/.test(nameOfCall(n)) && !PICKS.test(source)) {
+    if ((hasMeta || isOnDisk) && !home && /^(read|open)dir(Sync)?$/.test(nameOfCall(n)) && n.arguments[0]) {
       const wanted = pattern(n.arguments[0]);
       const directory = resolve(real, wanted);
-      if (wanted.startsWith(BESIDE + "/") && !path.startsWith(join(directory, "/"))) guesses.listed.add(directory);
+      const ending = RegExp(
+        source
+          .match(PICKS)
+          ?.map(text => `\\.${text}$`)
+          .join("|") ?? "",
+      );
+      const isSkipped = (name: string) => RegExp(`[=!]= ?["']${RegExp.escape(name)}["']`).test(source);
+      const wants = (name: string) =>
+        !path.startsWith(join(directory, name)) &&
+        !isSkipped(name) &&
+        (ending.test(name) || (!name.includes(".") && /recursive|isDirectory/.test(source)));
+      if (`${wanted}/`.startsWith(BESIDE + "/")) guesses.listed.add({ directory, wants });
     }
     // What gets a directory of the package may search it for an addon.
     if (addons.length && isOnDisk && p?.arguments?.[0] === n && /^\.\/\.(\/\.\.)*\/?$/.test(pattern(n)))
@@ -606,10 +621,17 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
   return applyEdits(source, edits) + (added && `\n;${added}`);
 }
 
+const isIn = (path: string, directory: string) => `${path}/`.startsWith(`${directory}/`);
+/** As in AOT, a directory that can be listed also has the names of the modules that statements import. */
+export function listModules(listed: Listing[], data: Map<string, boolean>, files: Iterable<string>, entry: string) {
+  const present = listed.filter(({ directory }) => data.keys().some(file => isIn(dirname(file), directory)));
+  for (const file of present.length ? files : [])
+    if (file !== entry && /\.[cm]?[jt]sx?$/.test(file) && !packageOf(file) && existsSync(file))
+      if (present.some(({ directory }) => isIn(file, directory))) data.getOrInsert(file, false);
+}
 /** Listing a directory of which nothing is embedded throws, but nothing would tell of one that is there in part. */
 export function caveatsOfListings({ listed = [], data }: Pick<Bundle, "listed" | "data">, given: string[] = []) {
-  const isIn = (path: string, directory: string) => `${path}/`.startsWith(`${directory}/`);
-  return listed.flatMap(directory => {
+  return [...Map.groupBy(listed, ({ directory }) => directory)].flatMap(([directory, uses]) => {
     const files = [...data!.keys()].filter(file => isIn(dirname(file), directory));
     const assets = given.map(path => realpathSync(path));
     if (!files.length || assets.some(asset => isIn(directory, asset))) return [];
@@ -619,7 +641,7 @@ export function caveatsOfListings({ listed = [], data }: Pick<Bundle, "listed" |
     try {
       all = readdirSync(directory);
     } catch {}
-    const missing = all.sort().filter(name => name[0] !== "." && !names.has(name));
+    const missing = all.sort().filter(name => name[0] !== "." && !names.has(name) && uses.some(use => use.wants(name)));
     if (!missing.length) return [];
     const more = missing.length > 1 ? ` and ${missing.length - 1} more` : "";
     return `a listing of "${relative("", directory)}" will lack "${missing[0]}"${more}. Add what the program needs with --asset`;

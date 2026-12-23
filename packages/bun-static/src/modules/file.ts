@@ -18,7 +18,7 @@ import {
   type Node,
   type Var,
 } from "../scope";
-import { hasInCode } from "../skim";
+import { findInCode, hasInCode } from "../skim";
 import {
   applyEdits,
   makeSloppy,
@@ -28,6 +28,7 @@ import {
   saysUseStrict,
   WITH,
   type Undeclared,
+  type Edit,
 } from "../sloppy";
 import { failOnMacro } from "../tools";
 import { withCountedMembers } from "./enums";
@@ -169,10 +170,22 @@ export const IMPORTS_MACRO =
 /** As Bun prints `import source`, with its variable and its path, and `import.source()`. */
 export const SOURCE_PHASE = /import(?<![\w$.]import)(?: source ([^\s,]+) from ("[^"]+")[^;\n]*|\.source(?=\())/g;
 
+export const DEFERS = /import(?<![\w$.]import)(?:\s+defer\s*\*|\.defer\()/g;
+/** The parser does not know that phase. A comment of the same length stands for it. */
+export const withMarkedPhase = (text: string) =>
+  applyEdits(
+    text,
+    Array.from(text.includes("defer") ? findInCode(text, DEFERS) : [], ({ 0: found, index }): Edit => [
+      index,
+      index + found.length,
+      found.endsWith("(") ? "import(/*df*/" : "import /*df*/*",
+    ]),
+  );
 export interface Request {
   name: string;
   kind: "statement" | "require" | "import" | "resolve";
   type?: string;
+  isDeferred?: boolean;
   /** The call, if it is to be replaced. */
   node?: Node;
   target: File;
@@ -269,6 +282,16 @@ export class File {
     // The loader stops at a name that leads nowhere.
     return [...new Set(all.slice(0, all.findIndex(file => file.isBroken && !file.loader) + 1 || undefined))];
   }
+  /** Those that run before it. */
+  get prerequisites(): File[] {
+    if (!this.requests.some(r => r.isDeferred)) return this.dependencies;
+    const all = this.requests.flatMap(r => (r.kind === "statement" && !r.isDeferred ? r.target : []));
+    return all.filter(file => this.dependencies.includes(file));
+  }
+  /** Of a statement or a call. */
+  defers({ start }: Node) {
+    return this.text.startsWith("/*df*/", start + "import(".length);
+  }
   /** Whether something is to be disposed of at its end. */
   get disposes() {
     return this.body.some(s => s.kind?.endsWith("using"));
@@ -303,13 +326,12 @@ export class File {
   /** `undeclared` gets the names that sloppy code assigns. */
   async readCode(reveal: (text: string) => string, undeclared: Undeclared) {
     const original = withoutWrapper(readFileSync(this.path, "utf8"));
-    if (IMPORTS_MACRO.test(original) || /\bimport(\.defer\((?!\.\.\.|\))|\s+defer\s*\*)/.test(original))
-      throw new NeedsBundler();
+    if (IMPORTS_MACRO.test(original)) throw new NeedsBundler();
     let origins: Origins, isModule: boolean;
     try {
       origins = await this.#transpile(original);
       if (hasInCode(origins.text, SOURCE_PHASE)) throw new NeedsBundler();
-      this.text = reveal(withoutInjected(origins.text));
+      this.text = reveal(withMarkedPhase(withoutInjected(origins.text)));
       isModule = this.#scan();
     } catch (error: any) {
       if (!/^(BuildMessage|AggregateError|SyntaxError)$/.test(error.name)) throw error;
@@ -371,6 +393,7 @@ export class File {
   #takeApart(s: Node): Node | undefined {
     const type = s.attributes?.find((a: Node) => nameOf(a.key) === "type")?.value.value;
     const request = s.source && this.#request(s.source.value, "statement", type);
+    if (request) request.isDeferred = this.defers(s);
     const { declaration } = s;
     if (s.type === "ExportAllDeclaration")
       s.exported ? this.exports.set(nameOf(s.exported), { request }) : this.stars.push(request);
@@ -463,7 +486,8 @@ export class File {
       const callee = n.callee?.expressions?.at(-1) ?? n.callee;
       if (!callee) {
         const [name, type] = [constantOf(n.source), typeIn(n.options, "with", "type")];
-        if (name !== undefined) this.#request(name, "import", type ?? undefined, type === null ? undefined : n);
+        if (name !== undefined)
+          this.#request(name, "import", type ?? undefined, type === null ? undefined : n).isDeferred = this.defers(n);
         if (name === undefined || type === null) this.computedImports.push(n);
       } else if (
         this.isOwn &&

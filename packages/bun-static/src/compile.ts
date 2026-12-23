@@ -922,7 +922,7 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
       result.summary = slow.map(name => `${name} ${OUT_OF_TIME}\n`).join("") + result.summary;
       progress("evaluated the declarations");
     }
-    result.caveats.push(...caveatsOfListings(result, given.assets));
+    result.caveats.push(...(result.warnings ?? []), ...caveatsOfListings(result, given.assets));
     finish?.();
     renameSync(file, outfile);
     const workers = startsItself ? [...new Set([...result.workers, realpathSync(entry)])] : result.workers;

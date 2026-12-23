@@ -728,8 +728,10 @@ impl Subprocess {
                     let promise = promise.as_any_promise().unwrap();
                     match status {
                         Status::Exited(exited) => {
-                            let _ = promise
-                                .resolve(global_this, JSValue::js_number(exited.code as f64));
+                            let _ = promise.resolve(
+                                global_this,
+                                JSValue::js_number(f64::from(exited.js_exit_code())),
+                            );
                             // TODO: properly propagate exception upwards
                         }
                         Status::Err(err) => {
@@ -886,9 +888,10 @@ impl Subprocess {
 
         let global_this = cx.global();
         match self.process().status() {
-            Some(Status::Exited(exit)) => {
-                JSPromise::resolved_promise_value(global_this, JSValue::js_number(exit.code as f64))
-            }
+            Some(Status::Exited(exit)) => JSPromise::resolved_promise_value(
+                global_this,
+                JSValue::js_number(f64::from(exit.js_exit_code())),
+            ),
             Some(Status::Signaled(signal)) => JSPromise::resolved_promise_value(
                 global_this,
                 JSValue::js_number(bun_sys::SignalCode(*signal).to_exit_code() as f64),
@@ -905,16 +908,16 @@ impl Subprocess {
         }
     }
 
-    pub(crate) fn get_exit_code(&self) -> Option<u8> {
+    pub(crate) fn get_exit_code(&self) -> Option<u32> {
         if let Some(Status::Exited(exited)) = self.process().status() {
-            return Some(exited.code);
+            return Some(exited.js_exit_code());
         }
         None
     }
 
     pub(crate) fn exit_code_to_js(&self) -> JSValue {
         self.get_exit_code().map_or(JSValue::NULL, |code| {
-            JSValue::js_number_from_int32(i32::from(code))
+            JSValue::js_number_from_uint64(u64::from(code))
         })
     }
 

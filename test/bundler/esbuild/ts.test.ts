@@ -343,7 +343,7 @@ describe("bundler", () => {
 
   // https://github.com/oven-sh/bun/issues/51663
   // A TypeScript file that has the name in no form: a read of the re-export is an error.
-  for (const [name, files, errorFile, lib = "lib.ts"] of [
+  for (const [name, files, errorFile, lib = "lib.ts", missing = "missing"] of [
     ["Alias", { "/barrel.ts": `export { missing as T } from "./lib"` }, "/barrel.ts"],
     [
       "TwoBarrels",
@@ -419,6 +419,29 @@ describe("bundler", () => {
       "/barrel.ts",
     ],
     [
+      "BehindStarOfJSForDefault",
+      {
+        "/barrel.ts": `export { default as T } from "./lib"`,
+        "/lib.ts": `export * from "./button.jsx"`,
+        "/button.jsx": `export default function Button() {}`,
+      },
+      "/barrel.ts",
+      "lib.ts",
+      "default",
+    ],
+    [
+      "WithDotsInItsName",
+      { "/barrel.ts": `export { missing as T } from "./lib.service"`, "/lib.service.ts": `export const other = 1` },
+      "/barrel.ts",
+      "lib.service.ts",
+    ],
+    [
+      "InIndexOfDirectory",
+      { "/barrel.ts": `export { missing as T } from "./dir"`, "/dir/index.ts": `export const other = 1` },
+      "/barrel.ts",
+      "dir/index.ts",
+    ],
+    [
       "Hashbang",
       { "/barrel.ts": `export { missing as T } from "./lib"`, "/lib.ts": `#!/usr/bin/env bun\nexport const other = 1` },
       "/barrel.ts",
@@ -437,7 +460,7 @@ describe("bundler", () => {
           "/lib.ts": `export const other = 1`,
           ...files,
         },
-        bundleErrors: { [errorFile]: [`No matching export in "${lib}" for import "missing"`] },
+        bundleErrors: { [errorFile]: [`No matching export in "${lib}" for import "${missing}"`] },
       });
     }
   }
@@ -538,6 +561,13 @@ describe("bundler", () => {
     ["DefaultInterface", `export default interface V {}`, `export { default as T } from "./lib"`],
     ["DefaultOfType", `interface V {}; export default V`, `export { default as T } from "./lib"`],
     ["DefaultInClause", `interface V {}; export { V as default }`, `export { default as T } from "./lib"`],
+    // `--legal-comments` says whether the comment is a statement, and the namespace a value.
+    [
+      "TypeNamespaceWithComment",
+      `export namespace T { /*! legal */ export type A = 1 }`,
+      undefined,
+      "no legal comments",
+    ],
     ["FunctionWithoutBody", `export function T(a: string): void; export function T(a: number): void`],
     ["DefaultFunctionWithoutBody", `export default function V(): void`, `export { default as T } from "./lib"`],
     // A type that `declare global` of some file adds, in a bundled file or not.
@@ -560,9 +590,39 @@ describe("bundler", () => {
         [name === "ExportStarOfJS" ? "/types.js" : "/types.ts"]:
           name === "ExportStarOfJS" ? `export const one = 1` : types,
       },
+      ...(runs === "no legal comments" && { legalComments: "none" }),
       ...(runs && { run: { stdout: "undefined" } }),
     });
   }
+  for (const [name, block] of [
+    ["Clause", `interface V {} export { V as T }`],
+    ["ClauseFrom", `export { V as T } from "./elsewhere"`],
+    ["Star", `export * from "./elsewhere"`],
+    ["StarAs", `export * as T from "./elsewhere"`],
+  ] as const) {
+    itBundled(`ts/ExportErasedFromTSInAnotherFileBy${name}`, {
+      files: {
+        "/entry.ts": `import "./augment"; import { T } from "./barrel"; console.log(typeof T)`,
+        "/augment.ts": `declare module "./lib" { ${block} }`,
+        "/barrel.ts": `export { T } from "./lib"`,
+        "/lib.ts": `export const other = 1`,
+        "/elsewhere.ts": `export interface V {}`,
+      },
+      run: { stdout: "undefined" },
+    });
+  }
+  // TypeScript reads the types of impl.ts, and the bundle has another file in its place.
+  itBundled("ts/ExportErasedFromTSFileThatBrowserMapReplaces", {
+    files: {
+      "/entry.ts": `import { T, run } from "./barrel"; console.log(typeof T, run)`,
+      "/barrel.ts": `export { T, run } from "./impl"`,
+      "/impl.ts": `export interface T {}; export const run = 1`,
+      "/impl.browser.ts": `export const run = 2`,
+      "/package.json": `{ "browser": { "./impl.ts": "./impl.browser.ts" } }`,
+    },
+    target: "browser",
+    run: { stdout: "undefined 2" },
+  });
   for (const [name, plugins] of [
     ["InAnotherFile", undefined],
     // What a plugin gives for a TypeScript file can be JavaScript that a compiler made of it.

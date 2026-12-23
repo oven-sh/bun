@@ -1716,10 +1716,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 // "import type {foo} from 'bar';"
                                 let clause = p.parse_import_clause()?;
                                 if let Some(erased) = &mut p.erased_names {
-                                    erased.stmt_is_known();
-                                    for item in clause.items.iter() {
-                                        erased.insert(item.original_name.slice());
-                                    }
+                                    erased.insert_clause(clause.items, false);
                                 }
                                 p.lexer.expect_contextual_keyword(b"from")?;
                                 let _ = p.parse_path()?;
@@ -2126,6 +2123,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
 
                     if decls.len_u32() > 0 {
+                        if let Some(erased) = &mut p.erased_names {
+                            erased.stmt_is_kept();
+                        }
                         return Ok(Some(p.s(
                             S::Local {
                                 kind: js_ast::LocalKind::KVar,

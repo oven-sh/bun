@@ -1223,10 +1223,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // "export type {foo} from 'bar'"
                     let clause = self.parse_export_clause()?;
                     if let Some(erased) = &mut self.erased_names {
-                        erased.stmt_is_known();
-                        for item in clause.clauses.iter() {
-                            erased.insert(item.alias.slice());
-                        }
+                        erased.insert_clause(clause.clauses, true);
                     }
                     if self.lexer.is_contextual_keyword(b"from") {
                         self.lexer.next()?;

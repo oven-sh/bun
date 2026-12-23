@@ -207,6 +207,19 @@ impl ErasedNames {
         }
     }
 
+    /// `import type { .. }` or `export type { .. }`, with the names that the file gets from it.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn insert_clause(&mut self, items: &[js_ast::ClauseItem], is_export: bool) {
+        self.stmt_has_names = true;
+        for item in items {
+            self.insert(match is_export {
+                true => item.alias.slice(),
+                false => item.original_name.slice(),
+            });
+        }
+    }
+
     /// `insert` for a statement that is erased, with all that it names.
     #[cold]
     #[inline(never)]
@@ -222,6 +235,44 @@ impl ErasedNames {
     pub(crate) fn insert_of_stmt_in(&mut self, is_at_module_scope: bool, name: &[u8]) {
         if is_at_module_scope || self.block == ErasedBlock::OtherModule {
             self.insert_of_stmt(name);
+        }
+    }
+
+    /// The statement that got names with `insert_of_stmt` is not erased after all, or the build may
+    /// erase it where this parse does not.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn stmt_is_kept(&mut self) {
+        self.stmt_has_names = false;
+    }
+
+    /// What the statements of a `declare module "path" { .. }` block export beside their declarations.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn insert_exports_of_block(&mut self, stmts: &[js_ast::Stmt]) {
+        if self.block != ErasedBlock::OtherModule {
+            return;
+        }
+        for stmt in stmts {
+            let items = match stmt.data {
+                js_ast::StmtData::SExportClause(clause) => clause.items,
+                js_ast::StmtData::SExportFrom(from) => from.items,
+                js_ast::StmtData::SExportDefault(_) => {
+                    self.insert(b"default");
+                    continue;
+                }
+                js_ast::StmtData::SExportStar(star) => {
+                    match &star.alias {
+                        Some(alias) => self.insert(alias.original_name.slice()),
+                        None => self.open(),
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            for item in items.iter() {
+                self.insert(item.alias.slice());
+            }
         }
     }
 

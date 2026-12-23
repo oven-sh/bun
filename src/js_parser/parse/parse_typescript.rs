@@ -381,12 +381,25 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // expressions. If this is the case, the TypeScript compiler removes
         // them entirely from the output. That can cause the namespace itself
         // to be considered empty and thus be removed.
+        let mut has_marked_comment = false;
         let has_no_values = stmts.iter().all(|stmt| match &stmt.data {
             StmtData::SLocal(local) => local.origin.is_ts_import_equals() && !local.is_export,
             // Whether this is a statement depends on `--legal-comments`.
-            StmtData::SComment(it) => !bun_ast::trivia::is_marked_comment(it.text.slice()),
+            StmtData::SComment(it) => {
+                has_marked_comment |= bun_ast::trivia::is_marked_comment(it.text.slice());
+                true
+            }
             _ => false,
         });
+        if let Some(erased) = &mut p.erased_names {
+            erased.insert_exports_of_block(&stmts);
+            // `ErasedNames::of` does not know the `--legal-comments` of the build.
+            if has_no_values && has_marked_comment {
+                erased.insert_of_stmt_in(opts.scope.is_module(), name_text);
+                erased.stmt_is_kept();
+            }
+        }
+        let has_no_values = has_no_values && !has_marked_comment;
 
         // TypeScript omits namespaces without values. These namespaces
         // are only allowed to be used in type expressions. They are

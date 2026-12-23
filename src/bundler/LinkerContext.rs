@@ -3378,68 +3378,87 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
     #[cold]
     fn missing_re_export(
         &mut self,
+        importer: crate::IndexInt,
+        import_ref: Ref,
         file: crate::IndexInt,
-        alias: &[u8],
     ) -> ImportTrackerIterator<'m> {
-        let is_typescript =
-            self.bundle.graph.input_files.items_loader()[file as usize].is_typescript();
-        if self.is_matching_unread_import()
-            || (is_typescript && self.may_have_erased_name(file, alias))
-        {
-            return ImportTrackerIterator {
-                status: ImportTrackerStatus::ProbablyTypescriptType,
-                ..Default::default()
-            };
+        let ast = self.ast;
+        let is_type = ImportTrackerIterator {
+            status: ImportTrackerStatus::ProbablyTypescriptType,
+            ..Default::default()
+        };
+        if self.is_matching_unread_import() {
+            return is_type;
         }
-        self.missing_export(file)
+        let missing = self.missing_export(file);
+        if missing.status != ImportTrackerStatus::NoMatch
+            || !self.bundle.graph.input_files.items_loader()[file as usize].is_typescript()
+        {
+            return missing;
+        }
+        let Some(import) = ast.items_named_imports()[importer as usize].get(&import_ref) else {
+            return is_type;
+        };
+        let Some(alias) = import.alias else {
+            return is_type;
+        };
+        // TypeScript reads the types of the file that the path names. A "browser" map, a condition
+        // of "exports" or a plugin can give the bundle another one.
+        let record =
+            &ast.items_import_records()[importer as usize][import.import_record_index as usize];
+        if !path_names_file(record.original_path, self.get_source(file).path.text)
+            || self.may_have_erased_name(file, alias.slice())
+        {
+            return is_type;
+        }
+        missing
     }
 
-    /// The record of each `export *` of `start` and of the files that those reach.
-    fn export_star_records(
-        ast: &'m MultiArrayList<JSAst<'a>>,
-        start: crate::IndexInt,
-    ) -> impl Iterator<Item = &'m ImportRecord<'a>> {
-        let records_of = move |file: crate::IndexInt| {
-            let records = &ast.items_import_records()[file as usize];
-            let stars = ast.items_export_star_import_records()[file as usize].iter();
-            stars.map(move |&star| &records[star as usize])
-        };
-        let mut visited = bun_hash::FxHashSet::default();
-        let mut pending: Vec<&ImportRecord<'a>> = records_of(start).collect();
-        core::iter::from_fn(move || {
-            let record = pending.pop()?;
-            let other = record.source_index;
-            if other.is_valid() && visited.insert(other.get()) {
-                pending.extend(records_of(other.get()));
+    /// `start`, then each file that an `export *` of it reaches. `None`: an `export *` of a file outside the bundle.
+    #[inline(never)]
+    fn files_behind_export_star(&self, start: crate::IndexInt) -> Vec<Option<crate::IndexInt>> {
+        let mut files = vec![Some(start)];
+        let mut at = 0;
+        while let Some(&file) = files.get(at) {
+            at += 1;
+            let Some(file) = file else { continue };
+            let records = &self.ast.items_import_records()[file as usize];
+            for &star in self.ast.items_export_star_import_records()[file as usize].iter() {
+                let other = records[star as usize].source_index;
+                let other = other.is_valid().then(|| other.get());
+                if !files.contains(&other) {
+                    files.push(other);
+                }
             }
-            Some(record)
-        })
+        }
+        files
     }
 
     /// Any name could be an export of a file that a "browser" map disables.
     fn disabled_file_behind_export_star(&self, start: crate::IndexInt) -> Option<crate::IndexInt> {
-        let behind = Self::export_star_records(self.ast, start).map(|record| record.source_index);
-        let behind = behind.filter(|file| file.is_valid()).map(|file| file.get());
-        core::iter::once(start).chain(behind).find(|&file| {
+        let files = self.files_behind_export_star(start).into_iter().flatten();
+        { files }.find(|&file| {
             crate::resolve_import::stands_for_disabled_file(&self.get_source(file).path)
         })
     }
 
     /// Whether `start`, or a file behind an `export *` of it, may have `name` as a type or behind `declare`.
     fn may_have_erased_name(&mut self, start: crate::IndexInt, name: &[u8]) -> bool {
-        let may_have = |this: &mut Self, file| {
-            (this.erased_names_of(file)).is_none_or(|erased| erased.may_have(name))
-        };
-        may_have(self, start)
-            || Self::export_star_records(self.ast, start).any(|record| {
-                !record.source_index.is_valid() || may_have(self, record.source_index.get())
+        let mut files = self.files_behind_export_star(start);
+        // `export *` does not pass `default` on.
+        files.truncate(if name == b"default" { 1 } else { files.len() });
+        // `declare module "./start" { .. }` in any file can add a type to `start`.
+        let flags = self.ast.items_flags().iter();
+        let mut adding = { flags }.enumerate().filter_map(|(file, flags)| {
+            (flags.contains(AstFlags::DECLARES_MODULE_BY_PATH)).then_some(file as crate::IndexInt)
+        });
+        files.into_iter().any(|file| {
+            file.is_none_or(|file| {
+                (self.erased_names_of(file)).is_none_or(|erased| erased.may_have(name))
             })
-            // `declare module "./start" { .. }` in any file can add a type to `start`.
-            || (0..self.ast.len() as crate::IndexInt).any(|file| {
-                self.ast.items_flags()[file as usize].contains(AstFlags::DECLARES_MODULE_BY_PATH)
-                    && (self.erased_names_of(file))
-                        .is_none_or(|erased| erased.may_add_to_others(name))
-            })
+        }) || adding.any(|file| {
+            (self.erased_names_of(file)).is_none_or(|erased| erased.may_add_to_others(name))
+        })
     }
 
     /// `None`: the text of `file` does not tell what TypeScript erases from it.
@@ -3558,12 +3577,9 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
             if default_alias_checkpoint.is_some() && advanced.status != ImportTrackerStatus::Found {
                 break 'loop_;
             }
-            if advanced.status == ImportTrackerStatus::ProbablyTypescriptType
-                && let Some(alias) = self.ast.items_named_imports()[prev_source_index as usize]
-                    .get(&tracker.import_ref)
-                    .and_then(|import| import.alias)
-            {
-                advanced = self.missing_re_export(advanced.value.source_index.get(), alias.slice());
+            if advanced.status == ImportTrackerStatus::ProbablyTypescriptType {
+                let file = advanced.value.source_index.get();
+                advanced = self.missing_re_export(prev_source_index, tracker.import_ref, file);
             }
             let next_tracker = advanced.value;
             let status = advanced.status;
@@ -4244,6 +4260,16 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
 
         (accesses, keeps_this)
     }
+}
+
+/// Whether the last part of the import path `specifier` is the name of `file`, or of the directory of an `index` file.
+#[inline(never)]
+fn path_names_file(specifier: &[u8], file: &[u8]) -> bool {
+    use crate::bun_fs::PathName;
+    let (specifier, file) = (PathName::init(specifier), PathName::init(file));
+    [file.base, file.non_unique_name_string_base()]
+        .iter()
+        .any(|&name| name == specifier.filename || name == specifier.base)
 }
 
 /// Is `ref_` the `exports` object, so the namespace, of ES module `source_index`?

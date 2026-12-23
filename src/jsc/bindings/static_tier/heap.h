@@ -616,12 +616,15 @@ NO_ROOT u64 expected_length;
 NO_ROOT u32 postponed_lengths[16], postponements;
 // The most that was left of a gigabyte when such a length was set. What was in use by then is no padding.
 NO_ROOT i64 room_before_padding;
+// In parts, the latest of them that has turned out to be meant as room. Being sparse at first would split the gaps that the next such arrays need.
+NO_ROOT u64 gathered_length;
 constexpr u64 HOLES_PER_ELEMENT = 512;
 static void array_expect(u64 length) { expected_length = length; }
 // A length that is far beyond the elements is often only meant as a limit.
 RARE B is_far_long_length(P a, u64 length) {
   if (length > MAX_PADDED) return is_far(length, LEN(a), 0);
   if ((length == std::exchange(expected_length, 0) && state.used_pages * PAGE + 8 * length < 2ul << 30) || length <= HOLES_PER_ELEMENT * LEN(a) || length <= EXTRA(a) >> 2) return false;
+  if (length <= 2 * gathered_length && 2 * length >= gathered_length) return false;
   room_before_padding = i64_max(room_before_padding, (1 << 30) - state.used_pages * PAGE);
   if (length <= MAX_PADDED / 4 && state.used_pages * PAGE + room_before_padding < 1536 << 20 && !lacks_pages_for(16 * length)) return false;
   return postponed_lengths[postponements++ % std::size(postponed_lengths)] = length, true;
@@ -629,7 +632,11 @@ RARE B is_far_long_length(P a, u64 length) {
 // As is_far, for one that is sparse. A length that was meant as room shows by being used.
 static B stays_far(u64 length, u64 dense, u64 count) {
   if (!is_far(length, dense, count)) return false;
-  return !postponements || length > HOLES_PER_ELEMENT * (dense + count) || !std::ranges::count(postponed_lengths, length) || lacks_pages_for(9 * length);
+  if (!postponements || length > HOLES_PER_ELEMENT * (dense + count) || !std::ranges::count(postponed_lengths, length)) return true;
+  // Looking for room takes too long to do it for each element. Only in parts may this collect.
+  if (!HAS_PARTS) return (page_top * PAGE + 9 * length > HEAP_END - PAGE && (dense + count) % 4096) || lacks_pages_for(9 * length);
+  if (!lacks_pages_for(9 * length) || makes_room(8 * length)) return gathered_length = length, false;
+  return std::ranges::replace(postponed_lengths, (u32)length, 0u), true;
 }
 INLINE B is_far_length(P a, u64 length) { return UNLIKELY(length > FREELY_PADDED) && is_far_long_length(a, length); }
 

@@ -22,9 +22,9 @@
 // `fork1()`, atomically) which would have closed the fast-exit race, but it
 // has been ENOTSUP since 10.5 (sys/event.h: "NOTE_TRACK, NOTE_TRACKERR, and
 // NOTE_CHILD are no longer supported as of 10.5"). The remaining race — an
-// intermediate that forks-and-exits before the scan triggered by its own
-// birth records its uniqueid — is narrowed by the freeze-then-rescan loop in
-// `killTracked()` but cannot be fully closed from userspace.
+// intermediate that forks, exits and is reaped before the scan triggered by
+// its own birth records its uniqueid — is narrowed by the freeze-then-rescan
+// loop in `killTracked()` but cannot be fully closed from userspace.
 //
 // All state is process-global; spawnSync is single-threaded by design (see
 // Bun__currentSyncPID), so no locking.
@@ -33,6 +33,7 @@
 
 #if OS(DARWIN)
 
+#include <errno.h>
 #include <libproc.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -55,9 +56,13 @@ struct ProcUniqIdentifierInfo {
     uint64_t p_reserve2;
     uint64_t p_reserve3;
 
-    static bool read(pid_t pid, ProcUniqIdentifierInfo& out)
+    // xnu takes the `arg` of this flavor for whether to look among zombies too.
+    enum class Zombies : uint64_t { Skip,
+        Find };
+
+    static bool read(pid_t pid, ProcUniqIdentifierInfo& out, Zombies zombies = Zombies::Skip)
     {
-        return proc_pidinfo(pid, flavor, 0, &out, sizeof out) == (int)sizeof out;
+        return proc_pidinfo(pid, flavor, static_cast<uint64_t>(zombies), &out, sizeof out) == (int)sizeof out;
     }
 };
 static_assert(sizeof(ProcUniqIdentifierInfo) == 56, "xnu ABI");
@@ -109,7 +114,7 @@ public:
         }
     }
 
-    // Fixed-point sweep over the live process table for any pid whose
+    // Fixed-point sweep over the process table for any pid whose
     // `p_puniqueid` is in `m_seen`. For each new one: record it, and EV_ADD
     // `NOTE_FORK|NOTE_EXIT` (udata 0) so its own forks wake the wait loop.
     // Called on every NOTE_FORK from the wait loop and from `killTracked()`.
@@ -215,17 +220,15 @@ private:
     {
         if (pid <= 1 || pid == getpid()) return false;
         ProcUniqIdentifierInfo u;
-        if (!ProcUniqIdentifierInfo::read(pid, u)) return false;
+        if (!ProcUniqIdentifierInfo::read(pid, u, ProcUniqIdentifierInfo::Zombies::Find)) return false;
         if (!m_seen.contains(u.p_puniqueid)) return false;
         if (!m_seen.add(u.p_uniqueid).isNewEntry) return false;
 
-        m_tracked.append({ pid, u.p_uniqueid });
-
         // EV_ADD on the wait loop's kq so this pid's forks/exit wake it.
         // udata 0 — same as the script root's knote — so the wait loop's
-        // dispatch treats it as a descendant event. ESRCH (already gone) is
-        // fine: its uniqueid is in m_seen so its children remain linkable,
-        // and `killTracked()`'s identity check will skip the dead pid.
+        // dispatch treats it as a descendant event. ESRCH (a zombie, or gone
+        // since): its uniqueid is in m_seen so its children remain linkable,
+        // but no NOTE_EXIT would ever take its pid out of m_tracked.
         // `m_kq < 0` after `releaseKq()` (we're inside `killTracked()`'s
         // post-release rescan via `killSyncScriptTree`); the EV_ADD is moot
         // there since nothing will drain it.
@@ -239,8 +242,9 @@ private:
                 .udata = nullptr,
             };
             struct timespec zero = { 0, 0 };
-            kevent(m_kq, &ch, 1, nullptr, 0, &zero);
+            if (kevent(m_kq, &ch, 1, nullptr, 0, &zero) < 0 && errno == ESRCH) return true;
         }
+        m_tracked.append({ pid, u.p_uniqueid });
         return true;
     }
 

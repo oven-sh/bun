@@ -969,6 +969,43 @@ for (let withOverridenBufferWrite of [false, true]) {
         }
       });
 
+      forEachBase64("write() of a long input fills a shorter buffer", encoding => {
+        const bytes = Buffer.from(Uint8Array.from({ length: 600 }, (_, i) => i * 37));
+        const plain = bytes.toString("base64");
+        const inputs = [
+          plain,
+          bytes.toString("base64url"),
+          plain.replace(/(.{76})/g, "$1\n"),
+          plain.replace(/(.{3})/g, "$1 "),
+          "*" + plain,
+          plain.slice(0, 396) + "*" + plain.slice(396),
+          plain.slice(0, 400) + " *" + plain.slice(400),
+          plain.slice(0, 401) + "\u2028" + plain.slice(401),
+          plain + "=" + plain,
+        ];
+        for (const input of inputs) {
+          for (const size of [1, 2, 3, 4, 298, 299, 300, 301, 302, 598, 599]) {
+            const b = Buffer.alloc(size + 1, 0xaa);
+            expect(b.write(input, 0, size, encoding)).toBe(size);
+            expect(b).toStrictEqual(Buffer.concat([bytes.subarray(0, size), Buffer.from([0xaa])]));
+          }
+        }
+      });
+
+      forEachBase64("write() into a shorter buffer is as fast as one that fits", encoding => {
+        const size = 3 << 18;
+        const b = Buffer.alloc(size, "foobar");
+        const input = b.toString(encoding);
+        const fastest = [Infinity, Infinity];
+        for (let i = 0; i < 20; i++) {
+          const start = Bun.nanoseconds();
+          b.write(input, 0, size - (i & 1), encoding);
+          fastest[i & 1] = Math.min(fastest[i & 1], Bun.nanoseconds() - start);
+        }
+        // The scalar decoder takes 30 to 80 times as long.
+        expect(fastest[1] / fastest[0]).toBeLessThan(8);
+      });
+
       it("creating buffers larger than pool size", () => {
         const l = Buffer.poolSize + 5;
         const s = "h".repeat(l);

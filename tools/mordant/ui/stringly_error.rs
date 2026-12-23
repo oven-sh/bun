@@ -180,6 +180,16 @@ fn in_a_foreign_error(port: u32) -> std::io::Error {
 
 fn function_is_flagged(_: fn(u32) -> Result<u32, String>) {}
 
+fn closure_is_flagged(stderr: Vec<u8>) -> Box<dyn Fn() -> Result<u32, Vec<u8>>> {
+    Box::new(move || Err(stderr.clone()))
+}
+
+impl Job {
+    fn main(&self) -> Result<u32, String> {
+        Ok(0)
+    }
+}
+
 trait Convert {
     type Err;
     fn implementation_is_flagged(&self) -> Result<u32, Self::Err>;

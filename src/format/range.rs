@@ -14,15 +14,19 @@ use crate::js::print::program::ends_before_semicolon;
 use crate::options::{LineEnding, MdxBlock};
 use crate::text::BOM;
 use crate::{FormatError, FormatOptions, Scratch};
-use bun_lint::ast::{ExprTag, File, FnBody, FnKind, Node, Stmt, StmtKind};
+use bun_lint::ast::{Expr, ExprTag, File, FnBody, FnKind, Node, Stmt, StmtKind};
 use bun_lint::span::Span;
 use smallvec::SmallVec;
 
 fn awaits_at_top_level_of<'a>(range: Span, file: &'a File<'a>) -> bool {
     (file.exprs_of_kind(ExprTag::Await))
         .filter(|it| range.contains(it.span()))
-        .filter_map(|it| Node::Expr(it).enclosing_function())
-        .any(|it| !range.contains(it.span()))
+        .filter_map(|it| {
+            let mut funcs = Node::Expr(it).ancestors().filter_map(Node::as_func);
+            funcs.find(|it| !it.inherits_await())
+        })
+        .map(|it| it.proposal_of_block().map_or_else(|| it.span(), Expr::span))
+        .any(|it| !range.contains(it))
 }
 
 fn has_html_comment<'a>(range: Span, file: &'a File<'a>) -> bool {

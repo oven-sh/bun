@@ -1401,6 +1401,8 @@ describe.concurrent("bun fmt", () => {
       ["babel", "js", 'export default, {\n  // a\n  b,\n} from "m";'],
       ["babel", "js", "struct as {}"],
       ["babel", "cjs", "a = module {\n  import.meta;\n};"],
+      ["babel-ts", "cts", "a = module {\n  await b;\n};"],
+      ["babel-ts", "cts", "a = async do {\n  for await (b of c);\n};"],
       ["babel-ts", "tsx", "a |> (b) => <c>{b |> d}</c>;"],
       ["babel-ts", "tsx", "a = b::(<c />);", "a = b::<c />;"],
       ["babel-ts", "ts", "a.type;\nb = do {};", "a.\\u0074ype;\nb = do {};"],
@@ -9104,6 +9106,7 @@ module.exports = {};
           'a = do {}; import defer "b";',
         ],
       ],
+      ["babel-ts", "cts", ["a = do { await b; };", "a = do { for await (b of c); };"]],
       [
         "babel-flow",
         "js",
@@ -13564,6 +13567,18 @@ describe.concurrent("line breaks, byte order marks and encodings", () => {
       "async function a() {\n  «await  [b, c];»\n}\n",
       "async function a() {\n  await [b, c];\n}\n",
       "async function a() {\n  (await)[(b, c)];\n}\n",
+    ],
+    [
+      "a.cjs",
+      "async function a() {\n  b = do «{\n    c = do { await  [d, e]; };\n  }»;\n}\n",
+      "async function a() {\n  b = do {\n    c = do {\n      await [d, e];\n    };\n  };\n}\n",
+      "async function a() {\n  b = do {\n    c = do {\n      (await)[(d, e)];\n    };\n  };\n}\n",
+    ],
+    [
+      "a.cjs",
+      "a = async do «{ await  [b, c]; }»;\n",
+      "a = async do {\n  await [b, c];\n};\n",
+      "a = async do {\n  (await)[(b, c)];\n};\n",
     ],
     [
       "a.cjs",

@@ -82,6 +82,13 @@ impl<'a> Func<'a> {
     pub fn is_block_of_module_expression(self) -> bool {
         self.proposal_of_block().and_then(Expr::proposal) == Some(Proposal::ModuleExpression)
     }
+
+    /// True for the `{ }` of `do { }`, where `await` means the same as around it.
+    #[inline]
+    pub fn inherits_await(self) -> bool {
+        !self.is_async()
+            && self.proposal_of_block().and_then(Expr::proposal) == Some(Proposal::DoExpression)
+    }
 }
 
 impl<'a> File<'a> {

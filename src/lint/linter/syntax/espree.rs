@@ -237,10 +237,17 @@ pub(super) fn module_syntax_in_commonjs<'a>(file: &'a File<'a>) -> Vec<SyntaxErr
     // oxc parses the parameters of a non-async arrow function in the enclosing context.
     let is_at_top_level = |node: Node<'a>| {
         let mut inner = node;
-        !(tops.borrow_mut().outward(node)).any(|it| {
+        let is_in_function = (tops.borrow_mut().outward(node)).any(|it| {
             let was_parameter = matches!(std::mem::replace(&mut inner, it), Node::Param(_));
-            matches!(it, Node::Func(func) if !(was_parameter && func.is_arrow() && !func.is_async()))
-        })
+            match it {
+                Node::Func(it) => !(was_parameter && it.is_arrow() && !it.is_async()),
+                // `async do { }`
+                Node::Expr(it) => it.as_fn().is_some_and(Func::is_async),
+                _ => false,
+            }
+        });
+        // The way out of a `module { }` ends before the file.
+        !is_in_function && matches!(inner, Node::File(_))
     };
     // The label covers the token at `at`.
     let error = |at: u32, message: &str| {

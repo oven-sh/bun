@@ -2364,10 +2364,8 @@ impl<'a> Checks<'a, '_> {
             let can_await = Node::Stmt(it).ancestors().find_map(|outer| {
                 let from = std::mem::replace(&mut inside, outer);
                 match outer {
-                    Node::Func(it) if it.is_async() || it.is_block_of_module_expression() => {
-                        Some(true)
-                    }
-                    Node::Func(it) => it.proposal_of_block().is_none().then_some(false),
+                    Node::Func(it) if it.inherits_await() => None,
+                    Node::Func(it) => Some(it.is_async() || it.is_block_of_module_expression()),
                     Node::Member(it) => (it.init().map(Node::Expr) == Some(from)).then_some(false),
                     _ => None,
                 }

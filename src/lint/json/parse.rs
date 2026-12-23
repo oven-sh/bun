@@ -11,13 +11,52 @@ use bun_parsers::json5::{
     Dialect, Error, SourceToken as Token, SourceTokenKind as Kind, SourceTokens,
 };
 
-/// A syntax error: its offset and its message. `JSON5` in the message is a placeholder for the name of the language.
-type ParseError = (usize, &'static [u8]);
-
-/// Uses the message of Bun's JSON5 parser.
-fn parse_error(error: Error) -> ParseError {
-    error.describe().unwrap_or((0, b"Out of memory"))
+#[derive(Clone, Copy, Debug)]
+enum ParseError {
+    Json5(Error),
+    ControlCharacter { pos: usize },
+    Comment { pos: usize },
+    SingleQuotes { pos: usize },
+    InvalidEscape { pos: usize },
+    UnquotedKey { pos: usize },
+    TrailingComma { pos: usize },
+    TooLarge,
 }
+
+impl ParseError {
+    /// The offset and the message. `JSON5` in the message is a placeholder for the name of the language.
+    fn describe(self) -> (usize, &'static [u8]) {
+        match self {
+            ParseError::Json5(error) => error.describe().unwrap_or((0, b"Out of memory")),
+            ParseError::ControlCharacter { pos } => {
+                (pos, b"Control characters in strings must be escaped")
+            }
+            ParseError::Comment { pos } => (pos, b"Comments are not allowed in JSON5"),
+            ParseError::SingleQuotes { pos } => (pos, b"Strings must be in double quotes"),
+            ParseError::InvalidEscape { pos } => (pos, b"Invalid escape sequence"),
+            ParseError::UnquotedKey { pos } => (pos, b"Keys must be strings in double quotes"),
+            ParseError::TrailingComma { pos } => (pos, b"Trailing commas are not allowed in JSON5"),
+            ParseError::TooLarge => (0, b"The file is too large"),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct InLanguage(ParseError, Mode);
+
+impl std::fmt::Display for InLanguage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let language: &[u8] = match self.1 {
+            Mode::Json => b"JSON",
+            Mode::Jsonc => b"JSONC",
+            Mode::Json5 => b"JSON5",
+        };
+        let message = strings::replace_owned(self.0.describe().1, b"JSON5", language);
+        bun_core::BStr::new(&message).fmt(f)
+    }
+}
+
+impl std::error::Error for InLanguage {}
 
 struct Reader<'a> {
     text: &'a [u8],
@@ -56,8 +95,8 @@ impl<'a> Reader<'a> {
     fn json5_only_error(&self, token: Option<&Token>) -> Option<ParseError> {
         if let Some(at) = self.tokens.not_in_json() {
             return Some(match token.is_some_and(|it| it.start < at) {
-                true => (at, b"Control characters in strings must be escaped"),
-                false => parse_error(Error::UnexpectedCharacter { pos: at }),
+                true => ParseError::ControlCharacter { pos: at },
+                false => ParseError::Json5(Error::UnexpectedCharacter { pos: at }),
             });
         }
         let token = token?;
@@ -65,15 +104,18 @@ impl<'a> Reader<'a> {
         let has_escapes = token.value.len() + 2 != source_text.len();
         match token.kind {
             Kind::LineComment | Kind::BlockComment if self.mode == Mode::Json => {
-                Some((token.start, b"Comments are not allowed in JSON5"))
+                Some(ParseError::Comment { pos: token.start })
             }
             Kind::String if source_text.starts_with(b"'") => {
-                Some((token.start, b"Strings must be in double quotes"))
+                Some(ParseError::SingleQuotes { pos: token.start })
             }
-            Kind::String if has_escapes => first_json5_only_escape(source_text)
-                .map(|at| (token.start + at, &b"Invalid escape sequence"[..])),
+            Kind::String if has_escapes => {
+                first_json5_only_escape(source_text).map(|at| ParseError::InvalidEscape {
+                    pos: token.start + at,
+                })
+            }
             Kind::Number if !is_json_number(source_text) => {
-                Some(parse_error(Error::InvalidNumber { pos: token.start }))
+                Some(ParseError::Json5(Error::InvalidNumber { pos: token.start }))
             }
             _ => None,
         }
@@ -82,7 +124,7 @@ impl<'a> Reader<'a> {
     /// The next token that isn't a comment.
     fn next(&mut self) -> Result<Option<Token<'a>>, ParseError> {
         loop {
-            let token = self.tokens.next().map_err(parse_error)?;
+            let token = self.tokens.next().map_err(ParseError::Json5)?;
             if self.mode != Mode::Json5
                 && let Some(parse_error) = self.json5_only_error(token.as_ref())
             {
@@ -124,7 +166,7 @@ fn run(reader: &mut Reader, tree: &mut Tree, options: Options) -> Result<(), Par
     loop {
         state = match state {
             State::Value(None) | State::Member(None) => {
-                return Err(parse_error(Error::UnexpectedEof { pos: end }));
+                return Err(ParseError::Json5(Error::UnexpectedEof { pos: end }));
             }
             State::Value(Some(token)) => {
                 let source_text = reader.text.get(token.start..token.end).unwrap_or_default();
@@ -141,7 +183,11 @@ fn run(reader: &mut Reader, tree: &mut Tree, options: Options) -> Result<(), Par
                     (Kind::Number, _) => NodeKind::Number,
                     (Kind::LeftBrace, _) => NodeKind::Object,
                     (Kind::LeftBracket, _) => NodeKind::Array,
-                    _ => return Err(parse_error(Error::UnexpectedToken { pos: token.start })),
+                    _ => {
+                        return Err(ParseError::Json5(Error::UnexpectedToken {
+                            pos: token.start,
+                        }));
+                    }
                 };
                 let index = tree.push(&token, kind);
                 // The only rule that reads string values looks for lone surrogates, and only an escape can produce one.
@@ -174,9 +220,11 @@ fn run(reader: &mut Reader, tree: &mut Tree, options: Options) -> Result<(), Par
                         NodeKind::Identifier
                     }
                     _ if is_json5 => {
-                        return Err(parse_error(Error::InvalidIdentifier { pos: name.start }));
+                        return Err(ParseError::Json5(Error::InvalidIdentifier {
+                            pos: name.start,
+                        }));
                     }
-                    _ => return Err((name.start, b"Keys must be strings in double quotes")),
+                    _ => return Err(ParseError::UnquotedKey { pos: name.start }),
                 };
                 let index = tree.push(&name, kind);
                 let quotes = if kind == NodeKind::String { 2 } else { 0 };
@@ -188,14 +236,16 @@ fn run(reader: &mut Reader, tree: &mut Tree, options: Options) -> Result<(), Par
                     Some(token) if token.kind == Kind::Colon => State::Value(reader.next()?),
                     token => {
                         let pos = token.map_or(end, |it| it.start);
-                        return Err(parse_error(Error::ExpectedColon { pos }));
+                        return Err(ParseError::Json5(Error::ExpectedColon { pos }));
                     }
                 }
             }
             State::AfterValue => {
                 let Some(&container) = open.last() else {
                     return match reader.next()? {
-                        Some(token) => Err(parse_error(Error::TrailingData { pos: token.start })),
+                        Some(token) => {
+                            Err(ParseError::Json5(Error::TrailingData { pos: token.start }))
+                        }
                         None => Ok(()),
                     };
                 };
@@ -213,10 +263,7 @@ fn run(reader: &mut Reader, tree: &mut Tree, options: Options) -> Result<(), Par
                     Some(comma) if comma.kind == Kind::Comma => match reader.next()? {
                         Some(token) if token.kind == closing => {
                             if !options.allows_trailing_commas {
-                                return Err((
-                                    comma.start,
-                                    b"Trailing commas are not allowed in JSON5",
-                                ));
+                                return Err(ParseError::TrailingComma { pos: comma.start });
                             }
                             tree.close(&mut open, &token)
                         }
@@ -224,15 +271,15 @@ fn run(reader: &mut Reader, tree: &mut Tree, options: Options) -> Result<(), Par
                         token => State::Value(token),
                     },
                     None if enclosing == Container::Object => {
-                        return Err(parse_error(Error::UnterminatedObject { pos: end }));
+                        return Err(ParseError::Json5(Error::UnterminatedObject { pos: end }));
                     }
-                    None => return Err(parse_error(Error::UnterminatedArray { pos: end })),
+                    None => return Err(ParseError::Json5(Error::UnterminatedArray { pos: end })),
                     Some(Token {
                         kind, start: pos, ..
                     }) => {
                         let starts_value =
                             !matches!(kind, Kind::Colon | Kind::RightBrace | Kind::RightBracket);
-                        return Err(parse_error(match (starts_value, enclosing) {
+                        return Err(ParseError::Json5(match (starts_value, enclosing) {
                             (true, _) => Error::ExpectedComma { pos },
                             (false, Container::Object) => Error::ExpectedClosingBrace { pos },
                             (false, Container::Array) => Error::ExpectedClosingBracket { pos },
@@ -297,22 +344,17 @@ pub(crate) fn parse(text: &[u8], options: Options) -> Result<(Tree, Vec<Comment>
             tree.nodes.reserve(text.len() / 6);
             run(&mut reader, &mut tree, options).map(|()| reader.comments)
         }
-        None => Err((0, &b"The file is too large"[..])),
+        None => Err(ParseError::TooLarge),
     };
     match result {
         Ok(comments) => {
             tree.comments = comments.iter().map(|it| it.span).collect();
             Ok((tree, comments))
         }
-        Err((at, message)) => {
-            let at = LineBreaks::Newlines.position(text, at);
-            let language: &[u8] = match options.mode {
-                Mode::Json => b"JSON",
-                Mode::Jsonc => b"JSONC",
-                Mode::Json5 => b"JSON5",
-            };
+        Err(error) => {
+            let at = LineBreaks::Newlines.position(text, error.describe().0);
             Err(SyntaxError {
-                message: strings::replace_owned(message, b"JSON5", language),
+                reason: Box::new(InLanguage(error, options.mode)),
                 line: at.line,
                 column: at.column + 1,
             })

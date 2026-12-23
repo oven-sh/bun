@@ -84,7 +84,7 @@ impl Section {
         let has_section = |file: &bun_ast::Expr| file.get(self.name.as_bytes()).is_some();
         let has_section = with_parsed(Notation::Toml, &text, has_section).map_err(|error| {
             let location = format!("\n  at bunfig.toml:{}:{}", error.line, error.column);
-            cannot("read", &[&error.message[..], location.as_bytes()].concat())
+            cannot("read", &[error.message(), location.as_bytes()].concat())
         })?;
         if has_section {
             return Ok(format!("bunfig.toml already has a [{}] section", self.name).into_bytes());

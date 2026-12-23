@@ -35,7 +35,69 @@ enum Open {
     Object(Vec<(Vec<u8>, Json)>, Vec<u8>),
 }
 
-type Parsed<T> = Result<T, Vec<u8>>;
+/// The `SyntaxError` that `JSON.parse` throws.
+#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
+pub enum Error {
+    #[error("Unexpected end of JSON input")]
+    UnexpectedEnd,
+    #[error("\"{0}\" is not valid JSON")]
+    SpecialString(&'static str),
+    #[error("Unexpected token '{token}', {}\"{context}\"{} is not valid JSON", dots(*.is_cut_before), dots(*.is_cut_after))]
+    UnexpectedToken {
+        token: char,
+        /// The text around it.
+        context: String,
+        is_cut_before: bool,
+        is_cut_after: bool,
+    },
+    #[error("{reason} at position {position} (line {line} column {column})")]
+    At {
+        reason: Reason,
+        position: usize,
+        line: usize,
+        column: usize,
+    },
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug, thiserror::Error)]
+pub enum Reason {
+    #[error("Unexpected number in JSON")]
+    UnexpectedNumber,
+    #[error("Unexpected string in JSON")]
+    UnexpectedString,
+    #[error("No number after minus sign in JSON")]
+    NoNumberAfterMinusSign,
+    #[error("Unterminated fractional number in JSON")]
+    UnterminatedFractionalNumber,
+    #[error("Exponent part is missing a number in JSON")]
+    ExponentPartMissingNumber,
+    #[error("Unterminated string in JSON")]
+    UnterminatedString,
+    #[error("Bad Unicode escape in JSON")]
+    BadUnicodeEscape,
+    #[error("Bad escaped character in JSON")]
+    BadEscapedCharacter,
+    #[error("Bad control character in string literal in JSON")]
+    BadControlCharacter,
+    #[error("Expected ':' after property name in JSON")]
+    ExpectedColon,
+    #[error("Expected property name or '}}' in JSON")]
+    ExpectedNameOrRBrace,
+    #[error("Expected ',' or ']' after array element in JSON")]
+    ExpectedCommaOrRBrack,
+    #[error("Expected double-quoted property name in JSON")]
+    ExpectedQuotedName,
+    #[error("Expected ',' or '}}' after property value in JSON")]
+    ExpectedCommaOrRBrace,
+    #[error("Unexpected non-whitespace character after JSON")]
+    TrailingCharacter,
+}
+
+fn dots(is_cut: bool) -> &'static str {
+    if is_cut { "..." } else { "" }
+}
+
+type Parsed<T> = Result<T, Error>;
 
 impl Parser<'_> {
     fn current(&self) -> Option<u16> {
@@ -77,8 +139,7 @@ impl Parser<'_> {
         }
     }
 
-    /// `message` followed by ` at position P (line L column C)`.
-    fn error_at(&self, message: &str) -> Vec<u8> {
+    fn error_at(&self, reason: Reason) -> Error {
         let at = self.at.min(self.text.len());
         let (mut line, mut line_start, mut i) = (1, 0, 0);
         while i < at {
@@ -91,52 +152,44 @@ impl Parser<'_> {
             }
             i += 1;
         }
-        format!(
-            "{message} at position {at} (line {line} column {})",
-            1 + at - line_start
-        )
-        .into_bytes()
+        Error::At {
+            reason,
+            position: at,
+            line,
+            column: 1 + at - line_start,
+        }
     }
 
     /// `ReportUnexpectedToken` called without a custom message.
-    fn unexpected(&self) -> Vec<u8> {
+    fn unexpected(&self) -> Error {
         match self.peek() {
-            Token::Eos => return b"Unexpected end of JSON input".to_vec(),
-            Token::Number => return self.error_at("Unexpected number in JSON"),
-            Token::String => return self.error_at("Unexpected string in JSON"),
+            Token::Eos => return Error::UnexpectedEnd,
+            Token::Number => return self.error_at(Reason::UnexpectedNumber),
+            Token::String => return self.error_at(Reason::UnexpectedString),
             _ => {}
         }
         let (at, len) = (self.at, self.text.len());
         // `IsSpecialString`
-        let is = |special: &str| special.encode_utf16().eq(self.text.iter().copied());
-        if ["NaN", "Infinity", "undefined", "[object Object]"]
-            .into_iter()
-            .any(is)
-        {
-            let mut out = vec![b'"'];
-            bun_core::strings::to_utf8_append_to_list(&mut out, self.text);
-            out.extend_from_slice(b"\" is not valid JSON");
-            return out;
+        let is = |special: &&str| special.encode_utf16().eq(self.text.iter().copied());
+        let special = ["NaN", "Infinity", "undefined", "[object Object]"];
+        if let Some(special) = special.into_iter().find(is) {
+            return Error::SpecialString(special);
         }
-        let (before, start, end, after) = if len < CONTEXT * 2 + 1 {
-            ("", 0, len, "")
+        let (is_cut_before, start, end, is_cut_after) = if len < CONTEXT * 2 + 1 {
+            (false, 0, len, false)
         } else if at < CONTEXT {
-            ("", 0, at + CONTEXT, "...")
+            (false, 0, at + CONTEXT, true)
         } else if at < len - CONTEXT {
-            ("...", at - CONTEXT, at + CONTEXT, "...")
+            (true, at - CONTEXT, at + CONTEXT, true)
         } else {
-            ("...", at - CONTEXT, len, "")
+            (true, at - CONTEXT, len, false)
         };
-        let mut out = b"Unexpected token '".to_vec();
-        bun_core::strings::to_utf8_append_to_list(&mut out, &self.text[at..at + 1]);
-        out.extend_from_slice(b"', ");
-        out.extend_from_slice(before.as_bytes());
-        out.push(b'"');
-        bun_core::strings::to_utf8_append_to_list(&mut out, &self.text[start..end]);
-        out.push(b'"');
-        out.extend_from_slice(after.as_bytes());
-        out.extend_from_slice(b" is not valid JSON");
-        out
+        Error::UnexpectedToken {
+            token: char::from_u32(self.text[at].into()).unwrap_or(char::REPLACEMENT_CHARACTER),
+            context: String::from_utf16_lossy(&self.text[start..end]),
+            is_cut_before,
+            is_cut_after,
+        }
     }
 
     fn check(&mut self, token: Token) -> bool {
@@ -146,10 +199,10 @@ impl Parser<'_> {
         found
     }
 
-    fn expect_next(&mut self, token: Token, message: &str) -> Parsed<()> {
+    fn expect_next(&mut self, token: Token, reason: Reason) -> Parsed<()> {
         match self.check(token) {
             true => Ok(()),
-            false => Err(self.error_at(message)),
+            false => Err(self.error_at(reason)),
         }
     }
 
@@ -171,7 +224,7 @@ impl Parser<'_> {
         }
         if c == Some(0x30) {
             if Self::is_digit(self.next()) {
-                return Err(self.error_at("Unexpected number in JSON"));
+                return Err(self.error_at(Reason::UnexpectedNumber));
             }
         } else {
             let digits = self.at;
@@ -179,12 +232,12 @@ impl Parser<'_> {
                 self.at += 1;
             }
             if digits == self.at {
-                return Err(self.error_at("No number after minus sign in JSON"));
+                return Err(self.error_at(Reason::NoNumberAfterMinusSign));
             }
         }
         if self.current() == Some(0x2E) {
             if !Self::is_digit(self.next()) {
-                return Err(self.error_at("Unterminated fractional number in JSON"));
+                return Err(self.error_at(Reason::UnterminatedFractionalNumber));
             }
             while Self::is_digit(self.current()) {
                 self.at += 1;
@@ -196,7 +249,7 @@ impl Parser<'_> {
                 c = self.next();
             }
             if !Self::is_digit(c) {
-                return Err(self.error_at("Exponent part is missing a number in JSON"));
+                return Err(self.error_at(Reason::ExponentPartMissingNumber));
             }
             while Self::is_digit(self.current()) {
                 self.at += 1;
@@ -226,7 +279,7 @@ impl Parser<'_> {
         let mut units = plain.to_vec();
         loop {
             let Some(c) = self.current() else {
-                return Err(self.error_at("Unterminated string in JSON"));
+                return Err(self.error_at(Reason::UnterminatedString));
             };
             match c {
                 0x22 => {
@@ -253,18 +306,18 @@ impl Parser<'_> {
                                     .next()
                                     .and_then(|c| char::from_u32(u32::from(c))?.to_digit(16));
                                 let Some(digit) = digit else {
-                                    return Err(self.error_at("Bad Unicode escape in JSON"));
+                                    return Err(self.error_at(Reason::BadUnicodeEscape));
                                 };
                                 value = value * 16 + digit as u16;
                             }
                             value
                         }
-                        _ => return Err(self.error_at("Bad escaped character in JSON")),
+                        _ => return Err(self.error_at(Reason::BadEscapedCharacter)),
                     });
                     self.at += 1;
                 }
                 0..0x20 => {
-                    return Err(self.error_at("Bad control character in string literal in JSON"));
+                    return Err(self.error_at(Reason::BadControlCharacter));
                 }
                 _ => {
                     units.push(c);
@@ -277,7 +330,7 @@ impl Parser<'_> {
     /// Starts after a property name's opening quote. Reads the name and the colon after it.
     fn property_name(&mut self) -> Parsed<Vec<u8>> {
         let name = self.string()?;
-        self.expect_next(Token::Colon, "Expected ':' after property name in JSON")?;
+        self.expect_next(Token::Colon, Reason::ExpectedColon)?;
         Ok(name)
     }
 
@@ -299,7 +352,7 @@ impl Parser<'_> {
                 Token::LBrace => {
                     self.at += 1;
                     if !self.check(Token::RBrace) {
-                        self.expect_next(Token::String, "Expected property name or '}' in JSON")?;
+                        self.expect_next(Token::String, Reason::ExpectedNameOrRBrace)?;
                         let name = self.property_name()?;
                         open.push(Open::Object(Vec::new(), name));
                         continue;
@@ -330,26 +383,17 @@ impl Parser<'_> {
                         if self.check(Token::Comma) {
                             break;
                         }
-                        self.expect_next(
-                            Token::RBrack,
-                            "Expected ',' or ']' after array element in JSON",
-                        )?;
+                        self.expect_next(Token::RBrack, Reason::ExpectedCommaOrRBrack)?;
                         value = Json::Array(std::mem::take(items));
                     }
                     Some(Open::Object(entries, name)) => {
                         entries.push((std::mem::take(name), value));
                         if self.check(Token::Comma) {
-                            self.expect_next(
-                                Token::String,
-                                "Expected double-quoted property name in JSON",
-                            )?;
+                            self.expect_next(Token::String, Reason::ExpectedQuotedName)?;
                             *name = self.property_name()?;
                             break;
                         }
-                        self.expect_next(
-                            Token::RBrace,
-                            "Expected ',' or '}' after property value in JSON",
-                        )?;
+                        self.expect_next(Token::RBrace, Reason::ExpectedCommaOrRBrace)?;
                         value = Json::object(std::mem::take(entries));
                     }
                 }
@@ -359,8 +403,7 @@ impl Parser<'_> {
     }
 }
 
-/// `Err` holds the `SyntaxError`'s message.
-pub fn parse(text: &[u8]) -> Result<Json, Vec<u8>> {
+pub fn parse(text: &[u8]) -> Result<Json, Error> {
     let mut units: Vec<u16> = Vec::with_capacity(text.len());
     for chunk in text.utf8_chunks() {
         units.extend(chunk.valid().encode_utf16());
@@ -375,6 +418,6 @@ pub fn parse(text: &[u8]) -> Result<Json, Vec<u8>> {
     let value = parser.value()?;
     match parser.check(Token::Eos) {
         true => Ok(value),
-        false => Err(parser.error_at("Unexpected non-whitespace character after JSON")),
+        false => Err(parser.error_at(Reason::TrailingCharacter)),
     }
 }

@@ -6,10 +6,14 @@ use crate::common::slice_ext::SliceExt;
 use crate::common::ucharstrie::UCharsTrie;
 use crate::common::unicode::uscript::{USCRIPT_LATIN, USCRIPT_UNKNOWN};
 use crate::common::uniset::UnicodeSet;
-use crate::common::utrie2::UTrie2;
+use crate::common::utf16;
 use crate::common::utypes::*;
 use crate::i18n::collation;
+use crate::i18n::collationtrie::CollationTrie;
 use crate::i18n::unicode::ucol::UCOL_REORDER_CODE_FIRST;
+use bun_icu_format::collation::{
+    HANJA_INDEX_BITS, HANJA_MIN_SECONDARY, LAZY_CE32, PAIR_INDEX_BITS,
+};
 use std::ops::Deref;
 
 /// The characters before which a comparison cannot start.
@@ -21,10 +25,13 @@ pub(crate) enum UnsafeSet {
 impl UnsafeSet {
     /// Adds the lead surrogates of the supplementary code points, and freezes the set.
     pub(crate) fn new(mut set: UnicodeSet) -> Result<Self, UErrorCode> {
-        for (lead, c) in (0xd800..0xdc00).zip((0x10000..).step_by(0x400)) {
-            if set.contains_some_range(c, c + 0x3ff) {
+        let mut next = 0x10000;
+        while let Some(c) = set.first_from(next) {
+            let lead = utf16::lead(c).into();
+            if !set.contains(lead) {
                 set.add(lead);
             }
+            next = (c | 0x3ff) + 1;
         }
         set.freeze()?;
         try_box(set).map(Self::Own)
@@ -50,7 +57,7 @@ pub(crate) const MAX_NUM_SCRIPT_RANGES: usize = 256;
 pub(crate) const JAMO_CE32S_LENGTH: usize = 19 + 21 + 27;
 
 pub(crate) struct CollationData {
-    pub(crate) trie: UTrie2<'static>,
+    pub(crate) trie: CollationTrie,
     /// Index 0 has the CE32 of U+0000.
     pub(crate) ce32s: U32s<'static>,
     pub(crate) ces: U64s<'static>,
@@ -70,10 +77,10 @@ pub(crate) struct CollationData {
 }
 
 impl CollationData {
-    pub(crate) fn empty() -> Self {
+    pub(crate) fn new(trie: CollationTrie) -> Self {
         const NOTHING: &UnicodeSet = &UnicodeSet::new();
         Self {
-            trie: UTrie2::default(),
+            trie,
             ce32s: U32s::EMPTY,
             ces: U64s::EMPTY,
             contexts: U16s::EMPTY,
@@ -89,7 +96,7 @@ impl CollationData {
     }
 
     /// Inherits the defaults of a tailoring from `base`, except the fast Latin table.
-    pub(crate) fn for_tailoring(base: &'static CollationData) -> Self {
+    pub(crate) fn for_tailoring(base: &'static CollationData, trie: CollationTrie) -> Self {
         Self {
             base: Some(base),
             jamo_ce32s: base.jamo_ce32s,
@@ -98,34 +105,101 @@ impl CollationData {
             num_scripts: base.num_scripts,
             scripts_index: base.scripts_index,
             script_starts: base.script_starts,
-            ..Self::empty()
+            ..Self::new(trie)
         }
     }
 
-    #[inline(always)]
-    pub(crate) fn ce32(&self, c: u32) -> u32 {
-        self.trie.get32(c)
-    }
-
-    #[inline(always)]
-    pub(crate) fn ce32_from_supplementary(&self, c: u32) -> u32 {
-        self.trie.get32_from_supp(c)
-    }
-
-    /// Looks `c` up in the base data. Without base data the result is an invalid CE32.
+    /// Looks `c` up in the base data. Without base data the result is an invalid CE32. It can be `LAZY_CE32`.
     #[inline(always)]
     pub(crate) fn fall_back(&self, c: u32) -> (&Self, u32) {
-        self.base.map_or((self, collation::FALLBACK_CE32), |base| {
-            (base, base.ce32(c))
-        })
+        match self.base {
+            Some(base) => (base, base.trie.get(c)),
+            None => (self, collation::FALLBACK_CE32),
+        }
     }
 
-    /// Returns the CE32 of `c` and the data that contain it.
-    pub(crate) fn look_up(&self, c: u32) -> (&Self, u32) {
-        match self.ce32(c) {
-            collation::FALLBACK_CE32 => self.fall_back(c),
-            ce32 => (self, ce32),
+    #[inline]
+    fn ce32(&self, c: u32) -> u32 {
+        match self.trie.get(c) {
+            LAZY_CE32 => self.trie.fill(c).unwrap_or(LAZY_CE32),
+            ce32 => ce32,
         }
+    }
+
+    /// Returns the CE32 of `c` and the data that contain it. Perf: nothing follows its calls, so it saves no registers.
+    pub(crate) fn look_up(&self, c: u32) -> (&Self, u32) {
+        if c < 0x80
+            && let ce32 = self.trie.get_from_ascii(c as u8)
+            && ce32 != collation::FALLBACK_CE32
+        {
+            (self, ce32)
+        } else if c > 0xffff {
+            self.look_up_supplementary(c)
+        } else if utf16::is_lead(c) {
+            self.look_up_lead(c)
+        } else {
+            self.look_up_with(
+                c,
+                #[inline(always)]
+                |trie| trie.get_from_u16_single_lead(c as u16),
+            )
+        }
+    }
+
+    #[inline(never)]
+    fn look_up_supplementary(&self, c: u32) -> (&Self, u32) {
+        self.look_up_with(
+            c,
+            #[inline(always)]
+            |trie| trie.get_from_supp(c),
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn look_up_lead(&self, c: u32) -> (&Self, u32) {
+        self.look_up_with(c, |trie| trie.get(c))
+    }
+
+    #[inline(always)]
+    fn look_up_with(&self, c: u32, get: impl Fn(&CollationTrie) -> u32) -> (&Self, u32) {
+        let (data, ce32) = match (get(&self.trie), self.base) {
+            (collation::FALLBACK_CE32, Some(base)) => (base, get(&base.trie)),
+            (ce32, _) => (self, ce32),
+        };
+        match ce32 {
+            LAZY_CE32 => data.fill(c),
+            _ => (data, ce32),
+        }
+    }
+
+    /// Like `look_up` where the trie has `LAZY_CE32`, which stays if that is what a file has. `c` can be a lead unit.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn fill(&self, c: u32) -> (&Self, u32) {
+        match (self.trie.fill(c), self.base) {
+            (Some(collation::FALLBACK_CE32), Some(base)) => base.look_up(c),
+            (ce32, _) => (self, ce32.unwrap_or(LAZY_CE32)),
+        }
+    }
+
+    /// Returns the CEs of a CE32 with `PAIR_LOW_BYTE`.
+    #[inline(always)]
+    pub(crate) fn pair(&self, ce32: u32) -> [u64; 2] {
+        let indexes = (ce32 >> 8) as usize;
+        [indexes % (1 << PAIR_INDEX_BITS), indexes >> PAIR_INDEX_BITS].map(|i| self.ces.at(i))
+    }
+
+    /// Returns the primary weights and the last secondary weight of a CE32 with `HANJA_LOW_BYTE`.
+    #[inline(always)]
+    pub(crate) fn hanja(&self, ce32: u32) -> ([u32; 3], u32) {
+        let syllable = (ce32 >> 8) as usize % (1 << HANJA_INDEX_BITS);
+        let [lead, jamo @ ..] = self.ce32s.at(syllable).to_le_bytes();
+        let primaries = jamo.map(|byte| u32::from_be_bytes([lead, byte, 0, 0]));
+        (
+            primaries,
+            (ce32 >> (8 + HANJA_INDEX_BITS)) + HANJA_MIN_SECONDARY,
+        )
     }
 
     /// Resolves the tags that stand for another CE32 of the same code point.
@@ -143,18 +217,27 @@ impl CollationData {
         collation::has_ce32_tag(self.look_up(c).1, collation::DIGIT_TAG)
     }
 
-    /// From U+0660 on, the digits of the base do not count.
-    fn is_own_digit(&self, c: u32) -> bool {
-        if c < 0x660 {
-            (0x30..=0x39).contains(&c)
-        } else {
-            collation::has_ce32_tag(self.ce32(c), collation::DIGIT_TAG)
+    /// `c` is a code point or a UTF-16 code unit.
+    #[inline(never)]
+    pub(crate) fn is_unsafe_backward(&self, c: u32) -> bool {
+        self.unsafe_backward_set.contains(c)
+    }
+
+    /// The same for numeric order.
+    #[inline(always)]
+    pub(crate) fn is_unsafe_backward_or_digit(&self, c: u32) -> bool {
+        match c {
+            0x30..=0x39 => true,
+            ..0x660 => self.is_unsafe_backward(c),
+            _ => self.is_unsafe_backward_or_own_digit(c),
         }
     }
 
-    /// `c` is a code point or a UTF-16 code unit.
-    pub(crate) fn is_unsafe_backward(&self, c: u32, numeric: bool) -> bool {
-        (numeric && self.is_own_digit(c)) || self.unsafe_backward_set.contains(c)
+    /// The digits of the base do not count.
+    #[inline(never)]
+    fn is_unsafe_backward_or_own_digit(&self, c: u32) -> bool {
+        collation::has_ce32_tag(self.ce32(c), collation::DIGIT_TAG)
+            || self.unsafe_backward_set.contains(c)
     }
 
     /// The CE32 that applies if no prefix or suffix of the context table at `index` matches.

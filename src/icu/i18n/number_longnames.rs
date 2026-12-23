@@ -12,7 +12,7 @@ use crate::common::simpleformatter::{ARG0, SimpleFormatter};
 use crate::common::slice_ext::{SliceExt, SoftUnwrap};
 use crate::common::ucase::{CaseLocale, Mapping};
 use crate::common::uchar::u_is_java_space_char;
-use crate::common::ucurr::ucurr_get_plural_name;
+use crate::common::ucurr::PluralNames;
 use crate::common::udata::{U_ICUDATA_ALIAS, searches_files};
 use crate::common::uinvchar::invariant_chars;
 use crate::common::unistr::{UStr, UString};
@@ -624,12 +624,12 @@ fn currency_modifiers(
         data.set(form.index(), text);
     }
     let mut patterns = Patterns::default();
+    let names = PluralNames::new(&currency, locale.get_name())?;
     for (form, text) in PluralForm::ALL.into_iter().zip(data) {
         if let Some(text) = text {
-            let keyword = form.keyword().to_bytes();
-            let name = ucurr_get_plural_name(&currency, locale.get_name(), keyword)?;
+            let name = names.get(form.keyword().to_bytes())?;
             let mut pattern = text.try_to_vec()?;
-            pattern.find_and_replace(&from_latin1(b"{1}"), &name.try_to_vec()?);
+            pattern.find_and_replace(&from_latin1(b"{1}"), &name);
             patterns.set(form.index(), Some(pattern));
         }
     }

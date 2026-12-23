@@ -12,7 +12,7 @@ const U8_LEAD4_T1_BITS: [u8; 16] = [
 
 /// Requires a `lead` in 0xe0..=0xef, or its low four bits.
 #[inline(always)]
-pub(crate) fn is_valid_lead3_and_t1(lead: u8, t1: u8) -> bool {
+fn is_valid_lead3_and_t1(lead: u8, t1: u8) -> bool {
     U8_LEAD3_T1_BITS.at(usize::from(lead & 0xf)) & (1 << (t1 >> 5)) != 0
 }
 

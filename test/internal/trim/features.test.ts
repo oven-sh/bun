@@ -141,6 +141,25 @@ test("every trim feature has a description that ends with a period, and the size
   ).toEqual([]);
 });
 
+const lineOf = (itemClass: string) => model.icuData.find(line => line.itemClass === itemClass)!;
+
+test("the model of a language, which goes with the class locale, stays as long as the names that are read with it", () => {
+  const locale = lineOf("locale");
+  for (const names of ["currency", "language-names", "region-names", "zone"].map(lineOf)) {
+    expect(locale.features).toEqual(expect.arrayContaining(names.features));
+    expect(names.byLocale).toBe(true);
+    expect(locale.exceptWindows || !names.exceptWindows).toBe(true);
+  }
+});
+
+test("what the text of all languages is read with, which goes with the class locale-fallback, stays as long as any", () => {
+  const fallback = lineOf("locale-fallback");
+  expect(fallback).toMatchObject({ byLocale: false, exceptWindows: true });
+  for (const text of ["locale", "zone", "currency", "unit", "language-names", "region-names"].map(lineOf)) {
+    expect(fallback.features).toEqual(expect.arrayContaining(text.features));
+  }
+});
+
 // Nothing else notices a Bun that the linker has left half of a compiler out of.
 test.each([
   ["JIT", ["elf"]],

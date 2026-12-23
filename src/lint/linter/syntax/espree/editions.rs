@@ -698,7 +698,7 @@ impl<'a> Checks<'a, '_> {
                     b"Invalid regular expression: /",
                     pattern,
                     b"/: ",
-                    error.reason().as_bytes(),
+                    error.reason.to_string().as_bytes(),
                 ]
                 .concat();
                 self.fail(at, message);

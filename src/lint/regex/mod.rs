@@ -73,8 +73,8 @@ mod wtf8;
 pub use ast::{Ast, Flags, Node};
 pub use parser::{parse_flags, parse_literal, parse_pattern};
 pub use validator::{
-    Handler, Ignore, Mode, Options, Oxc, SyntaxError, validate_flags, validate_literal,
-    validate_pattern,
+    Handler, Ignore, Mode, Options, Oxc, OxcReason, Reason, SyntaxError, validate_flags,
+    validate_literal, validate_pattern,
 };
 pub use wtf8::utf16_index;
 
@@ -168,9 +168,9 @@ fn compile(pattern: &[u8], flags: Flags) -> Result<Compiled, SyntaxError> {
         .fold(0u16, |all, it| all | it.1);
     Compiled::new(Subject::new(pattern, false).text(), bits).map_err(|error| {
         SyntaxError::unsupported(match error {
-            bun_yarr::Error::TooLarge => "Regular expression too large",
-            bun_yarr::Error::UnknownProperty => "Invalid property name",
-            bun_yarr::Error::Syntax => "JavaScriptCore does not accept it",
+            bun_yarr::Error::TooLarge => Reason::TooLarge,
+            bun_yarr::Error::UnknownProperty => Reason::InvalidPropertyName,
+            bun_yarr::Error::Syntax => Reason::RejectedByEngine,
         })
     })
 }

@@ -767,7 +767,7 @@ impl<'e> Host<'e> {
                 Ok((number, _)) => {
                     out.extend_from_slice(number.to_string().as_bytes());
                 }
-                Err(error) => json_stringify(error.message(), out),
+                Err(error) => json_stringify(&error.message(), out),
             }
         }
         out.push(b']');

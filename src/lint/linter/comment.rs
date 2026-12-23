@@ -247,8 +247,25 @@ fn normalize_for_json(text: &[u8]) -> Vec<u8> {
     quoted
 }
 
-/// `parseJSONLikeConfig`. `Err` holds the message.
-pub(crate) fn parse_json_like_config(text: &[u8]) -> Result<Vec<(Vec<u8>, Json)>, Vec<u8>> {
+pub(crate) struct InvalidConfig {
+    normalized: Vec<u8>,
+    error: json_v8::Error,
+}
+
+impl InvalidConfig {
+    pub(crate) fn message(&self) -> Vec<u8> {
+        [
+            b"Failed to parse JSON from '",
+            &self.normalized[..],
+            b"': ",
+            self.error.to_string().as_bytes(),
+        ]
+        .concat()
+    }
+}
+
+/// `parseJSONLikeConfig`
+pub(crate) fn parse_json_like_config(text: &[u8]) -> Result<Vec<(Vec<u8>, Json)>, InvalidConfig> {
     if let Some(items) = levn::parse_object(text) {
         let severity_of = |value: &Json| match value {
             Json::Array(items) => items.first().is_some_and(is_valid_severity),
@@ -265,12 +282,6 @@ pub(crate) fn parse_json_like_config(text: &[u8]) -> Result<Vec<(Vec<u8>, Json)>
     wrapped.push(b'}');
     match json_v8::parse(&wrapped) {
         Ok(value) => Ok(value.into_object().unwrap_or_default()),
-        Err(error) => {
-            let mut message = b"Failed to parse JSON from '".to_vec();
-            message.extend_from_slice(&normalized);
-            message.extend_from_slice(b"': ");
-            message.extend_from_slice(&error);
-            Err(message)
-        }
+        Err(error) => Err(InvalidConfig { normalized, error }),
     }
 }

@@ -1,2 +1,0 @@
-[bun_lint_eslint]
-"stringly_error:src/lint/eslint/rules/no_invalid_regexp.rs" = 1

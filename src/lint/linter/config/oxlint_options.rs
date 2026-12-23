@@ -664,7 +664,7 @@ fn check(ty: &Type, value: &Json) -> Checked {
         }
         (Type::Regex(prefix, suffix), Json::String(pattern_text)) => {
             let pattern = [&prefix[..], pattern_text, suffix].concat();
-            rust_regex::syntax_error(&pattern).map_or(Ok(()), Err)
+            rust_regex::syntax_error(&pattern).map_or(Ok(()), |why| Err(why.message()))
         }
         (Type::Words(words, text), Json::String(word)) => match words.contains(&&word[..]) {
             true => Ok(()),
@@ -747,7 +747,7 @@ fn check(ty: &Type, value: &Json) -> Checked {
             .try_for_each(|name| {
                 let why = rust_regex::syntax_error(&pattern_of_function_name(name));
                 why.map_or(Ok(()), |why| {
-                    Err([strings::replace_owned(text, b"$", name), why].concat())
+                    Err([strings::replace_owned(text, b"$", name), why.message()].concat())
                 })
             }),
         (Type::Range(..) | Type::FunctionNames(_), _) => Ok(()),
@@ -828,7 +828,7 @@ fn check_no_unused_vars(option: &Json) -> Checked {
             (None, _) => {}
             (Some(value), []) => {
                 if let Some(why) = value.as_str().and_then(rust_regex::syntax_error) {
-                    return invalid_option(name, &[&why]);
+                    return invalid_option(name, &[&why.message()]);
                 }
             }
             (Some(value), known) => word(name, value, known, takes_booleans)?,

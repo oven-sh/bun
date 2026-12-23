@@ -138,7 +138,8 @@ export var __name = (target, name) => {
   return target;
 };
 
-// `__export` with setters, for `deprecatedNamespaceObjectSetters: true`
+// `__export` as Bun 1.4 wrote it, with setters and configurable properties, for
+// `deprecatedNamespaceObjectSetters: true`
 var __returnValue = v => v;
 function __exportSetter(name, newValue) {
   this[name] = __returnValue.bind(null, newValue);
@@ -160,7 +161,6 @@ export var __export = /* @__PURE__ */ (target, all) => {
     __defProp(target, name, {
       get: all[name],
       enumerable: true,
-      configurable: true,
     });
 };
 

@@ -17,8 +17,15 @@ const files = {
         console.log(error.name);
       }
       ns.bump();
-      Object.defineProperty(ns, "add", { value: (a, b) => a * b });
-      console.log(ns.count, ns.add(3, 4), delete ns.count, Object.keys(ns).sort().join());
+      const attempt = change => {
+        try {
+          return change();
+        } catch (error) {
+          return error.name;
+        }
+      };
+      const redefined = attempt(() => Object.defineProperty(ns, "add", { value: (a, b) => a * b }) === ns);
+      console.log(redefined, ns.count, ns.add(3, 4), attempt(() => delete ns.count), Object.keys(ns).sort().join());
     }
   `,
 };
@@ -49,8 +56,11 @@ test.concurrent.each([
   expect(built).toMatchObject({ exitCode: 0 });
   expect((built.stdout + built.stderr).match(/KnownHelperCalls \d+/)?.[0]).toBe("KnownHelperCalls 1");
 
-  const assigned = options.deprecatedNamespaceObjectSetters ? "function true true" : "undefined true true\nTypeError";
-  const expected = { stdout: `${assigned}\n2 12 true add,bump\n`, stderr: "", exitCode: 0 };
+  // Without its setters, a namespace object of the bundler keeps each export as it is defined.
+  const stdout = options.deprecatedNamespaceObjectSetters
+    ? "function true true\ntrue 2 12 true add,bump\n"
+    : "undefined true false\nTypeError\nTypeError 2 7 TypeError add,bump,count\n";
+  const expected = { stdout, stderr: "", exitCode: 0 };
   expect(await run([bunExe(), "bundle.mjs"], cwd)).toEqual(expected);
   expect(await run([join(cwd, isWindows ? "program.exe" : "program")], cwd)).toEqual(expected);
 });

@@ -1996,8 +1996,75 @@ describe.concurrent("bundler", () => {
       },
       deprecatedNamespaceObjectSetters,
       run: {
-        stdout: deprecatedNamespaceObjectSetters ? "function function true false 1" : "function undefined true true 1",
+        stdout: deprecatedNamespaceObjectSetters ? "function function true false 1" : "function undefined false true 1",
       },
+    });
+  }
+  // https://github.com/oven-sh/bun/issues/51474
+  itBundled("importstar/NamespaceExportIsNotDeletable", {
+    files: {
+      "/entry.js": /* js */ `
+        import * as ns from './dep'
+        let deleteThrew = false, writeThrew = false
+        try { delete ns.inner.value } catch (e) { deleteThrew = e instanceof TypeError }
+        try { ns.inner.value = 2 } catch (e) { writeThrew = e instanceof TypeError }
+        console.log(deleteThrew, writeThrew, ns.inner.value)
+      `,
+      "/dep.js": `export * as inner from './inner'`,
+      "/inner.js": `export let value = 1`,
+    },
+    run: { stdout: "true true 1" },
+  });
+  const changeNamespace = /* js */ `
+    export function change(ns) {
+      const results = [
+        () => delete ns.value,
+        () => { ns.value = 2 },
+        () => Object.defineProperty(ns, 'value', { value: 3 }),
+      ].map(attempt => { try { attempt(); return 'done' } catch (e) { return e.name } })
+      return [...results, ns.value, delete ns.missing, Object.keys(ns).sort()].join(' ')
+    }
+  `;
+  for (const { name, files, stdout, deprecatedNamespaceObjectSetters } of [
+    // The first three rows print what Bun prints when it runs the files without the bundler.
+    {
+      name: "ExportDefault",
+      files: {
+        "/entry.js": `import ns from './dep'; import { change } from './change'; console.log(change(ns))`,
+        "/dep.js": `import * as ns from './inner'; export default ns`,
+      },
+      stdout: "TypeError TypeError TypeError 1 true value",
+    },
+    {
+      name: "DynamicImport",
+      files: { "/entry.js": `import { change } from './change'; console.log(change(await import('./inner')))` },
+      stdout: "TypeError TypeError TypeError 1 true value",
+    },
+    // "__reExport" adds "late" when the bundle runs, after "__export" defined "value".
+    {
+      name: "ExportStarFromCommonJS",
+      files: {
+        "/entry.js": `import * as ns from './inner'; import { change } from './change'; console.log(change(ns), ns.late)`,
+        "/inner.js": `export let value = 1; export * from './late.cjs'`,
+        "/late.cjs": `module.exports = { late: 4 }`,
+      },
+      stdout: "TypeError TypeError TypeError 1 true late,value 4",
+    },
+    // The flag keeps the helper that Bun 1.4 wrote, for a bundle that changes a namespace object.
+    {
+      name: "DeprecatedSetters",
+      files: {
+        "/entry.js": `import * as ns from './inner'; import { change } from './change'; console.log(change(ns))`,
+      },
+      stdout: "done done done 3 true value",
+      deprecatedNamespaceObjectSetters: true,
+    },
+  ]) {
+    itBundled(`importstar/NamespaceExportIsNotConfigurable${name}`, {
+      files: { "/change.js": changeNamespace, "/inner.js": `export let value = 1`, ...files },
+      entryPoints: ["/entry.js"],
+      deprecatedNamespaceObjectSetters,
+      run: { stdout },
     });
   }
   itBundled("importstar/CjsEntryPointExportsSorted", {

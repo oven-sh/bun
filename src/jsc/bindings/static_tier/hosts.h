@@ -42,7 +42,11 @@ struct Hosts final : JSC::HeapObserver {
   const Slot& operator[](u64 id) const { return slots[id]; }
   u64 size(void) const { return slots.size(); }
   JSObject* object_of(i32 entry) const { return entry > 0 ? slots[entry].object : builtins[~entry].object; }
-  u64 home_of(JSObject* o) const { return (u64)WTF::intHash((uint64_t)o) * index.size() >> 32; }
+  // In a large index, neighbors follow each other, far enough apart not to crowd it. Otherwise each new one would miss the caches twice.
+  u64 home_of(JSObject* o) const {
+    u64 span = index.size() > 1 << 18 ? 8191 : 0;
+    return ((u64)WTF::intHash((uint64_t)o & ~span) * (index.size() - span / 4) >> 32) + ((u64)o & span) / 4;
+  }
   u64 after(u64 at) const { return ++at == index.size() ? 0 : at; }
   // Where it is, or would go.
   u64 place_of(JSObject* o) const {

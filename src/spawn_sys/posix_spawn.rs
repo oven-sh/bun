@@ -530,6 +530,85 @@ pub mod posix_spawn {
         Ok((posix_actions, posix_attr))
     }
 
+    /// Returns what libc's `posix_spawn` returns: 0, or the errno.
+    ///
+    /// # Safety
+    /// `path` is a C string, and `argv` and `envp` are null-terminated arrays of C strings.
+    #[cfg(target_os = "macos")]
+    unsafe fn system_posix_spawn(
+        pid: &mut pid_t,
+        path: *const c_char,
+        actions: &PosixSpawnActions,
+        attr: &PosixSpawnAttr,
+        argv: *const *const c_char,
+        envp: *const *const c_char,
+    ) -> c_int {
+        // SAFETY: the caller's contract. Darwin's `libc` crate types argv/envp as
+        // `*const *mut c_char` (matching the C header's non-const `char *const argv[]`);
+        // the strings are never written, so the const→mut element cast is sound.
+        unsafe {
+            system::posix_spawn(
+                pid,
+                path,
+                &raw const actions.actions,
+                &raw const attr.attr,
+                argv.cast::<*mut c_char>(),
+                envp.cast::<*mut c_char>(),
+            )
+        }
+    }
+
+    /// `execve` for `bun_core::reload_process`. The new image keeps stdin, stdout, stderr and the IPC channel that
+    /// `NODE_CHANNEL_FD` names; the kernel closes every other descriptor at the exec, close-on-exec or not. Returns
+    /// the errno when the image was not replaced. Not for the crash handler: libc allocates the file actions and the
+    /// attributes from the system allocator.
+    ///
+    /// # Safety
+    /// As `execve`.
+    #[cfg(target_os = "macos")]
+    #[bun_core::define_linked(bun_core)]
+    unsafe fn __bun_spawn_sys_exec_for_reload(
+        path: *const c_char,
+        argv: *const *const c_char,
+        envp: *const *const c_char,
+    ) -> c_int {
+        use process::{POSIX_SPAWN_CLOEXEC_DEFAULT, POSIX_SPAWN_SETEXEC};
+
+        let exec = || -> sys::Result<c_int> {
+            let mut actions = PosixSpawnActions::init()?;
+            let mut attr = PosixSpawnAttr::init()?;
+            // No POSIX_SPAWN_SETSIGDEF: as with `execve`, a signal that this process inherited as ignored stays
+            // ignored. No POSIX_SPAWN_SETSIGMASK: `on_before_reload_process_posix` has emptied the mask.
+            attr.set((POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETEXEC) as u16)?;
+
+            let ipc = bun_core::getenv_z(bun_core::zstr!("NODE_CHANNEL_FD"))
+                .and_then(|fd| bun_core::fmt::parse_decimal::<c_int>(fd))
+                .filter(|&fd| fd >= 3);
+            for fd in [0, 1, 2].into_iter().chain(ipc) {
+                // The exec fails with EBADF when an inherit action names a descriptor that is not open. A
+                // close-on-exec one counts: POSIX_SPAWN_SETEXEC drops those before it runs the file actions.
+                // SAFETY: `fcntl` with these commands takes no pointer.
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+                if flags < 0 {
+                    continue;
+                }
+                if flags & libc::FD_CLOEXEC != 0 {
+                    // SAFETY: as above.
+                    unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) };
+                }
+                actions.inherit(Fd::from_native(fd))?;
+            }
+
+            let mut pid: pid_t = 0;
+            // SAFETY: the caller's contract.
+            Ok(unsafe { system_posix_spawn(&mut pid, path, &actions, &attr, argv, envp) })
+        };
+        match exec() {
+            Ok(rc) => rc,
+            Err(err) => c_int::from(err.errno),
+        }
+    }
+
     pub(crate) fn spawn_z(
         path: &CStr,
         actions: Option<&Actions>,
@@ -560,18 +639,15 @@ pub mod posix_spawn {
 
             let mut pid: pid_t = 0;
             let envp = envp.map_or_else(bun_core::c_environ, CStrList::as_ptr);
-            // SAFETY: all pointers valid; argv/envp NULL-terminated. Darwin's
-            // `libc` crate types argv/envp as `*const *mut c_char` (matching
-            // the C header's non-const `char *const argv[]`); the strings are
-            // never written, so the const→mut element cast is sound.
+            // SAFETY: all pointers valid; argv/envp NULL-terminated.
             let rc = unsafe {
-                system::posix_spawn(
-                    &raw mut pid,
+                system_posix_spawn(
+                    &mut pid,
                     path.as_ptr(),
-                    &raw const posix_actions.actions,
-                    &raw const posix_attr.attr,
-                    argv.as_ptr().cast::<*mut c_char>(),
-                    envp.cast::<*mut c_char>(),
+                    &posix_actions,
+                    &posix_attr,
+                    argv.as_ptr(),
+                    envp,
                 )
             };
             if cfg!(debug_assertions) {

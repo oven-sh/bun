@@ -395,19 +395,30 @@ extern "C" void bun_remember_inherited_file_descriptors()
 
 extern "C" void Bun__willRestartProcess();
 
-extern "C" void on_before_reload_process_posix([[maybe_unused]] bool closeInheritedFileDescriptors)
+// bun-spawn.cpp
+extern "C" void bun_set_cloexec_from(int start);
+
+// `DescriptorsAtExec` in src/bun_core/util.rs.
+enum class DescriptorsAtExec : uint8_t {
+    KeepInherited,
+    KeepStdioAndIPC,
+    NamedByCaller,
+};
+
+static void setDescriptorsThatCrossExecve(bool closeInheritedFileDescriptors)
 {
     unset_cloexec(STDIN_FILENO);
     unset_cloexec(STDOUT_FILENO);
     unset_cloexec(STDERR_FILENO);
 
+    // Every descriptor except stdin, stdout, stderr and IPC closes at the execve.
+    if (closeInheritedFileDescriptors) {
 #if OS(LINUX) || OS(FREEBSD)
-    // close all file descriptors except stdin, stdout, stderr and possibly IPC.
-    // if you're passing additional file descriptors to Bun, you're probably not passing more than 8.
-    // If this fails, it's ultimately okay, we're just trying our best to avoid leaking file descriptors.
-    if (closeInheritedFileDescriptors)
-        bun_close_range(3, ~0U, CLOSE_RANGE_CLOEXEC);
+        // It fails on a kernel older than 5.11 and under a seccomp policy that does not allow it.
+        if (bun_close_range(3, ~0U, CLOSE_RANGE_CLOEXEC) != 0)
 #endif
+            bun_set_cloexec_from(3);
+    }
 #if OS(LINUX)
     if (!closeInheritedFileDescriptors) {
         for (int fd : inheritedFileDescriptors())
@@ -424,6 +435,12 @@ extern "C" void on_before_reload_process_posix([[maybe_unused]] bool closeInheri
         if (end != s && *end == '\0' && fd >= 3 && fd <= INT_MAX)
             unset_cloexec(static_cast<int>(fd));
     }
+}
+
+extern "C" void on_before_reload_process_posix(DescriptorsAtExec descriptors)
+{
+    if (descriptors != DescriptorsAtExec::NamedByCaller)
+        setDescriptorsThatCrossExecve(descriptors == DescriptorsAtExec::KeepStdioAndIPC);
 
     // Reset caught dispositions so a SIGTERM arriving between here and execve isn't queued-then-
     // lost. Inherited SIG_IGN is left alone. SIGSEGV/SIGBUS/SIGSYS/RT/sigThreadSuspendResume are left

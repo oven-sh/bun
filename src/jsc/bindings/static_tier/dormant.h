@@ -230,9 +230,9 @@ public:
   u64 compressed = 0, woken = 0;
 
   Dormancy() { page_sleep = stages; }
-  // The engine has threads, libraries and handlers of its own. The others read all of the heap anyway, or keep something in free cells.
+  // The engine and native libraries have threads and handlers of their own. The others read all of the heap anyway, or keep something in free cells.
   static B is_possible(void) {
-    if (!program.sleeps || program.tours || the_bridge || is_prebuilding || getpagesize() > PAGE || (state.used_pages < LEAST_PAGES && !STRESSING)) return false;
+    if (!program.sleeps || program.tours || the_bridge || Foreign::posts || is_prebuilding || getpagesize() > PAGE || (state.used_pages < LEAST_PAGES && !STRESSING)) return false;
     // The stack for signals and the buffers of the codec are left with copies of addresses, which would all be listed.
     if (STRESSING && getenv("BUN_STATIC_STALE")) return false;
     return !(ASAN_ENABLED || program.inspects || program.finds_dangling || FENCING || census || doubts || fact_rows || parts.observations || is_crowded());

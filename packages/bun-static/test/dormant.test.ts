@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { bunEnv, bunExe, isASAN, isMusl, tempDir } from "../../../test/harness";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
 const hasSmallPages = hasTier && /KernelPageSize: +4 kB/.test(readFileSync("/proc/self/smaps", "latin1"));
@@ -44,6 +44,23 @@ describe.concurrent.skipIf(!hasSmallPages || isASAN)("pages", () => {
       if (!flags.includes("--with=dormancy")) expect(total).toBe(0);
       else expect(total).toBeGreaterThan(500);
     });
+
+  test.skipIf(isMusl)("stay awake for a native library", async () => {
+    using cwd = tempDir("bun-static-dormant", {});
+    await build(cwd, "library.mjs", "--with=dormancy", "--without=inference");
+    const [early, late] = await Promise.all(["early", "late"].map(when => run(cwd, ["./main", when])));
+    expect(early).toEqual({ stdout: "done\n", pages: 0, woken: 0 });
+    expect(late.stdout).toBe("done\n");
+    expect(late.pages).toBeGreaterThan(1500);
+  });
+
+  test("sleep in static workers", async () => {
+    using cwd = tempDir("bun-static-dormant", {});
+    await build(cwd, "workers.mjs", "--with=dormancy,workers", "--without=inference");
+    const { stdout, pages } = await run(cwd, ["./main"]);
+    expect(stdout).toBe("done\n");
+    expect(pages).toBeGreaterThan(1500);
+  });
 
   test("are compressed while a program waits", async () => {
     using cwd = tempDir("bun-static-dormant", {});

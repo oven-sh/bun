@@ -37,7 +37,7 @@ RARE void prepare_outings(V serve) {
   if (is_prebuilding) leave_step("foreign", 0);
   if (posts) return;
   server = serve, posts = new Posts(), own_thread = pthread_self();
-  Natives::Foreign::prepareProcess();
+  wake_all_pages(), Natives::Foreign::prepareProcess();
   if (!is_connected()) Natives::Foreign::relayFaults();
   rlimit limit {};
   getrlimit(RLIMIT_STACK, &limit);

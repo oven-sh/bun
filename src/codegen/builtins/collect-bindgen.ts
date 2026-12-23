@@ -1025,7 +1025,12 @@ function completeWrittenClass(type: ClassType, name: BuiltinPath, joins: Joins):
 function collectClass(type: ClassType, joins: Joins): Declaration[] {
   const { construct, name, cpp } = type;
   const { path, constructorPath } = pathOfClass(type, joins);
-  const written = [name, path, constructorPath].find(path => path !== undefined && joins.writtenClasses.has(path));
+  const written =
+    [name, path, constructorPath].find(path => path !== undefined && joins.writtenClasses.has(path)) ??
+    // No property table places the class of a native module.
+    [...joins.writtenClasses].find(
+      ([path, { instanceCppClass }]) => instanceCppClass?.name === cpp && parsePath(path).at(-1) === name,
+    )?.[0];
   if (written !== undefined) return completeWrittenClass(type, written, joins);
   const prototypeBase = prototypeBaseOf(type);
   const ofInstances = hasInstanceReceiver(type);

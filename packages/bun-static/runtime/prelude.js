@@ -356,6 +356,8 @@ const throwLeftOut = () =>
   );
 const FIXED_PROTOTYPE = "Cannot set __proto__ through a computed key in statically compiled code";
 const storePrototype = value => void (($is(value, "object") || value === null) && throwTypeError(FIXED_PROTOTYPE));
+const throwFixedPrototype = () =>
+  throwTypeError("Cannot replace the prototype of a constructor through a computed key. Build with --without closed");
 function deleteFromPrimitive(_, key) {
   if (hasOwn(this, key)) throwPermanent();
 }
@@ -624,8 +626,9 @@ const newGenerator = frame => new Generator(frame);
 function checkDelegated(mode, sent) {
   if (mode === 2 || (mode === 0 && sent !== undefined)) $unsupported("sending a value or an error through yield*");
 }
-function delegatedResult(inner) {
-  if (inner instanceof Generator) return $fromFrame(inner.$$frame, "result");
+const isFinishedGenerator = source => !$is(source, "host") && source instanceof Generator && source.$$done;
+function delegatedResult(inner, wasDone) {
+  if (inner instanceof Generator) return wasDone ? undefined : $fromFrame(inner.$$frame, "result");
   if (inner instanceof ProtocolSteps) return inner.$$current();
 }
 const isDynamicArray = list => __open && $isDynamic(list) && $is(list, "array");
@@ -753,6 +756,15 @@ const SPARSE = {
     for (let i = 0, n = (out.length = list.length); i < n; i++)
       if ($present(list, i)) out[i] = $call(f, self, $at(list, i), i, list);
     return out;
+  },
+  /** For one that is too long for `out`, unless `f` throws or shortens it. */
+  items(out, list, f) {
+    "use sparse";
+    "use rare";
+    for (const item of list) {
+      if (out.length >= 2 ** 27) throwTooLong();
+      $push(out, f === undefined ? item : f(item, out.length));
+    }
   },
   pop(list) {
     "use sparse";
@@ -1026,7 +1038,8 @@ function arrayFrom(source, f) {
   const method = kindOfHost(source) === HostKind.LIST ? Array.prototype.values : source[Symbol.iterator];
   if (method != null && typeof method !== "function") throwTypeError(`Array${NOT_A_METHOD}`);
   if (method != null) {
-    if ($is(source, "indexed") || $is(source, "host"))
+    if ($isSparse(source) && SPARSE.length(source) > 2 ** 28) SPARSE.items(out, source, f);
+    else if ($is(source, "indexed") || $is(source, "host"))
       for (const item of source) $push(out, f === undefined ? item : f(item, out.length));
     else
       for (const steps = stepsFrom($call(method, source)); steps.$$step();) {
@@ -1054,6 +1067,7 @@ __native(Array, function (...items) {
   const length = items[0];
   if (items.length !== 1 || typeof length !== "number") return items;
   const out = [];
+  if (length > 2 ** 17) $c_array_expect(length >>> 0);
   out.length = arrayLength(length);
   return out;
 });
@@ -1072,11 +1086,25 @@ implement(Array, {
 const joining = [];
 function isJoining(address) {
   "use shared";
-  // This takes quadratic time, and Bun's stack ends much sooner.
+  return joining.length > 64 ? isJoiningDeeply(address) : joining.includes(address);
+}
+/** Where each address has last been added behind the first ones. */
+const joinedAt = new Map();
+function isJoiningDeeply(address) {
+  "use shared";
+  "use rare";
+  // Bun's stack ends much sooner.
   if (joining.length > 20000) throw newStackOverflow(false);
-  return joining.includes(address);
+  for (let n = 0; n <= 64; n++) if (joining[n] === address) return true;
+  if (joining[joinedAt.get(address) ?? 0] === address) return true;
+  if (joinedAt.size > 2 * joining.length) {
+    joinedAt.clear();
+    for (let n = 65; n < joining.length; n++) joinedAt.set($at(joining, n), n);
+  }
+  return (joinedAt.set(address, joining.length), false);
 }
 function nestedText(outer, inner) {
+  stopIfLate();
   $push(joining, $c_address_of(outer));
   try {
     return `${inner}`;
@@ -1423,6 +1451,7 @@ for (const [format, Typed] of FORMATS.map(name => globalThis[`${name}Array`]).en
       return count >= 0 && count <= limit ? $typed(name, count >>> 0) : unusualView(Typed, count);
     }
     const items = $is(source, "typed") || ($is(source, "list") && spreadsByIndex(source)) ? source : arrayFrom(source);
+    if ($isSparse(items) && SPARSE.length(items) >= 2 ** 29) refuseLength(0, "");
     const count = $is(items, "indexed") ? items.length : 0;
     if (size > 1 && count > limit) refuseLength(0, "");
     if (count > (__inParts ? HUGE / 8 : HUGE)) needRoom(count * size);
@@ -1497,9 +1526,13 @@ function link(table, buckets, i, hash) {
 /** Anyone can compute keys that collide. A table that has had such a chain hashes with a secret, and has one more word to say so. */
 const MAX_CHAIN = 32;
 const hasSecret = table => (table.length & 1) > 0;
-/** That is only for strings. It would cost a Set of numbers a tenth of its time. */
-const mayNeedSecret = key => !__inParts && typeof key === "string";
-const secretHashOf = (key, hash) => (typeof key === "string" ? $c_str_secret_hash(key) : hash);
+const mayNeedSecret = key =>
+  !__inParts && (typeof key === "string" || typeof key === "number" || typeof key === "bigint");
+function secretHashOf(key, hash) {
+  if (typeof key === "number") return $c_num_secret_hash(key);
+  if (typeof key === "bigint") return $c_str_secret_hash(key.$$value);
+  return typeof key === "string" ? $c_str_secret_hash(key) : hash;
+}
 function findWithSecret(map, key) {
   "use shared";
   "use rare";
@@ -1541,7 +1574,9 @@ const tableMethods = {
     const table = buckets === before ? old : new Int32Array(3 * buckets + (old.length & 1));
     const serials = size < keys.length ? new Float64Array(size) : this.$$serials;
     if (buckets === before) for (let i = 0; i < buckets; i++) table[i] = 0;
-    for (let i = 0, to = 0; i < keys.length; i++) {
+    const onlyGrows = before > 0 && size === keys.length;
+    if (onlyGrows) $c_relink_chains(table, old, size);
+    for (let i = 0, to = 0; !onlyGrows && i < keys.length; i++) {
       const hash = before ? $at(old, before + 2 * i) : hashOf($at(keys, i));
       if (hash < 0) continue;
       link(table, buckets, to, hash);
@@ -1560,7 +1595,7 @@ const tableMethods = {
     this.$$table = table;
     this.$$buckets = buckets;
   },
-  /** Negative if it is not there: for a string, the complement of the length of its chain, or of MAX_CHAIN if it needs the secret. */
+  /** Negative if it is not there: for a key with content, the complement of the length of its chain, or of MAX_CHAIN if it needs the secret. */
   $$find(key, hash) {
     "use shared";
     if (!this.$$table.length) {
@@ -1644,6 +1679,7 @@ __native(Set, function (items) {
 });
 function addEntries(map, entries, name) {
   "use visible";
+  "use sparse";
   const { set } = map;
   if (typeof set !== "function") throwTypeError(`'set' property of a ${name} should be callable.`);
   for (const entry of entries)
@@ -1671,6 +1707,7 @@ function copiesTable(to, from, C) {
   return true;
 }
 function addItems(set, items, name) {
+  "use sparse";
   "use visible";
   const { add } = set;
   if (typeof add !== "function") throwTypeError(`'add' property of a ${name} should be callable.`);
@@ -1857,6 +1894,7 @@ implement(Object, {
     return out;
   },
   fromEntries(entries) {
+    "use sparse";
     $nonnull(entries, "\0 is not an object" + QUOTES_NOTHING);
     const out = {};
     for (const entry of entries)
@@ -2405,6 +2443,7 @@ function jsonValue(holder, x, key, replacer) {
   "use visible";
   const method = ($is(x, "object") || typeof x === "bigint") && x.toJSON;
   const value = typeof method === "function" ? $call(method, x, `${key}`) : x;
+  if (replacer) stopIfLate();
   const result = replacer ? $call(replacer, holder, `${key}`, value) : value;
   return $is(result, "host") ? (kindOfHost(result) ? result : engine("unbox", result)) : unboxed(result);
 }
@@ -2453,8 +2492,14 @@ function writeJSON(at, x, gap, indent, depth, replacer, names, ancestor) {
   if (!(depth & (depth - 1))) ancestor = x;
   const inner = gap && indent + gap;
   if ($is(x, "array") || ((__open ? isExotic(x) : $is(x, "host")) && isArray(x))) {
+    if ($isSparse(x)) SPARSE.limit(x);
+    const n = $is(x, "array") && (!__open || $isRegular(x)) ? x.length : lengthToWrite(x);
+    if (__inParts && $is(x, "host") && n > 3 && !gap && !replacer && !names) {
+      const text = engine("textOfRows", x);
+      if (typeof text === "string") return $c_text_add(at, text);
+    }
     const first = (at = $c_text_unit(at, 91));
-    for (let i = 0, n = $is(x, "array") && (!__open || $isRegular(x)) ? x.length : lengthToWrite(x); i < n; i++) {
+    for (let i = 0; i < n; i++) {
       at = $c_text_add(i ? $c_text_unit(at, 44) : at, inner);
       const given = !$is(x, "array") || (__open && !$isRegular(x)) ? x[i] : i < x.length ? $at(x, i) : undefined;
       if (!replacer && typeof given === "number") at = $c_text_number(at, given);
@@ -2495,29 +2540,66 @@ function needRoomForJSON(growth) {
   needRoomToGrow(growth);
 }
 /** Takes a value and the character behind it. */
-function readJSON(text) {
+function readJSON(text, depth) {
   const leaf = $c_json_leaf(text);
-  return leaf === undefined ? readMembers(text) : leaf;
+  return leaf === undefined ? readMembers(text, depth) : leaf;
 }
-function readMembers(text) {
+/** The same as readMembers, without the stack. That still makes the objects, which so have its classes. */
+function readDeepMembers(text) {
   "use shared";
+  "use rare";
+  const [holders, keys] = [[], []];
+  for (let value, count = 0; ; value = $c_json_leaf(text)) {
+    if ((count++, $c_re_capture(0) > nextLookInJSON)) needRoomForJSON(16 * count);
+    if (value === undefined) {
+      const end = lastOfJSON() + 2;
+      value = readMembers(text, -1);
+      if (!$c_json_take(text, end)) {
+        $push(holders, value);
+        if (end === 125) $push(keys, $c_json_key(text) ?? refuseJSON(text));
+        continue;
+      }
+      $c_json_take(text, 0);
+    }
+    for (;;) {
+      const holder = holders[holders.length - 1];
+      if (!$is(holder, "object")) return value;
+      if ($is(holder, "array")) $push(holder, value);
+      else $define(holder, $pop(keys) ?? "", value);
+      if (lastOfJSON() === 44) {
+        if (!$is(holder, "array")) $push(keys, $c_json_key(text) ?? refuseJSON(text));
+        break;
+      }
+      if (lastOfJSON() !== ($is(holder, "array") ? 93 : 125)) refuseJSON(text);
+      ($c_json_take(text, 0), $pop(holders), (value = holder));
+    }
+  }
+}
+/** With a negative depth, it reads nothing. */
+function readMembers(text, depth) {
+  "use shared";
+  "use expected lengths";
+  if (depth > 1000) return readDeepMembers(text);
   if (lastOfJSON() === 91) {
     const list = [];
+    if (depth < 0) return list;
     if (!$c_json_take(text, 93))
       do {
         if ($c_re_capture(0) > nextLookInJSON) needRoomForJSON(16 * list.length);
-        $push(list, readJSON(text));
+        $push(list, readJSON(text, depth + 1));
       } while (lastOfJSON() === 44);
     return lastOfJSON() === 93 ? ($c_json_take(text, 0), list) : refuseJSON(text);
   }
   if (lastOfJSON() !== 123) refuseJSON(text);
   const object = {};
+  if (depth < 0) return object;
   let count = 0;
   if (!$c_json_take(text, 125))
     do {
       if ((count++, $c_re_capture(0) > nextLookInJSON)) needRoomForJSON(64 * count);
-      $define(object, $c_json_key(text) ?? refuseJSON(text), readJSON(text));
+      $define(object, $c_json_key(text) ?? refuseJSON(text), readJSON(text, depth + 1));
     } while (lastOfJSON() === 44);
+  if ($is(object, "plain")) $c_reflect_trim(object);
   return lastOfJSON() === 125 ? ($c_json_take(text, 0), object) : refuseJSON(text);
 }
 implement(JSON, {
@@ -2540,7 +2622,7 @@ implement(JSON, {
   parse(given, reviver) {
     const text = `${given}`;
     nextLookInJSON = text.length > HUGE ? 0 : 2 * HUGE;
-    const value = ($c_re_set(0, 0), readJSON(text));
+    const value = ($c_re_set(0, 0), readJSON(text, 0));
     if (lastOfJSON() >= 0) refuseJSON(text);
     return typeof reviver === "function" ? reviveAll(value, reviver, text) : value;
   },

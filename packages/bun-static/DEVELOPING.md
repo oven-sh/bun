@@ -128,7 +128,7 @@ All but the first compare with plain Bun only. Times are for 16 cores.
 - A test that needs the engine to evaluate a text puts `/* bun:jsc */` into it.
 - `bun test/harden/run.ts 1 180` takes a seed, and runs the fuzzers that check invariants for that many seconds each. It exits with 1 for a finding, and with 2 if it could not check.
   What they and the reviews beside them found is in `test/harden-*.test.ts`.
-- The other `test/*.test.ts` are named for what they cover, such as `ownership`, `records`, `packing`, `annotations`, `moving`, `ropes`, `removal` and `pages`. `peaks` has bounds for memory.
+- The other `test/*.test.ts` are named for what they cover, such as `ownership`, `records`, `packing`, `annotations`, `moving`, `ropes`, `removal` and `pages`. `peaks` has bounds for memory, and `scarcity` covers running near a limit.
 - In `test/fuzzers`, each `run.ts` begins with its usage. They leave out known differences, and fresh seeds still find a few minor ones an hour.
   What they found is in `test/found-*.test.ts`. A fix for a corner often slows correct code that no benchmark has, so count the instructions of a loop before and after.
 - Under load, the output of plain Bun varies for `processes.js` and `web-fetch.js` of `system.test.ts`.
@@ -174,6 +174,10 @@ Results on tuned programs have not carried over to others, so keep a set aside b
 | Is the machine code wrong?                                            | `BUN_STATIC_VERIFY=1` during the build runs `src/verify.ts`. The back end's checkers always run                                                                                                                                                                                     |
 | What was generated?                                                   | `--keep <directory>` writes `program.ir`, `perf.map` and the engine's program                                                                                                                                                                                                       |
 | Where is the time?                                                    | `perf script -F ip`. Look up addresses from `0x38000000` in `perf.map`, and those below in `bun-profile`                                                                                                                                                                            |
+
+### Tail calls
+
+With `BUN_STATIC_DEEP=1`, a program that checks or is sanitized starts so deep in its stack that every tail call of a ring goes through the loop.
 
 ### Audit
 
@@ -312,7 +316,7 @@ A large program interprets most of its patterns, so some builds get a small `BUN
 - A copy in chunks writes up to 16 bytes too many, and an escape up to `ESCAPE_SLACK`. Whoever asks for the room adds those.
 - A string of a pile has to pass `unowned` before anything keeps it. The room of a request is used again only once it has been sent.
 
-Known cliffs: `\p{RGI_Emoji}` takes 0.3 µs for each emoji (3 µs for each character in a class or with a lookbehind), an interpreted pattern for the end of a text may scan all of it, each search of a pattern that backtracks badly spends a new budget for the whole text, a sum copies a long slice of a much longer text and any operand of a few KB, a repeated group keeps up to 100 bytes for each round, and a loop that keeps and reads every version of a growing string has a copy of each.
+Known cliffs: `\p{RGI_Emoji}` takes 0.3 µs for each emoji (3 µs for each character in a class or with a lookbehind), an interpreted pattern for the end of a text may scan all of it, each search of a pattern that backtracks badly spends a new budget for the whole text, a sum copies a slice of up to 64 KB of a much longer text and any operand of a few KB, a repeated group keeps up to 100 bytes for each round, and a loop that keeps and reads every version of a growing string has a copy of each.
 
 ### Inspection
 
@@ -375,7 +379,7 @@ bun bench/run.ts --variants signed --runs 1 lodash yaml graphql js-yaml
 Open findings of `test/harden` and the reviews beside it, which the README describes:
 
 - **A full heap where Bun goes on:** more objects or short strings than it holds, more long text than that within one job, and reading every version of a growing string. Outside parts, there is no relief for long strings, kept sums or a huge `length`.
-- **Very slow:** the cliffs under [Fences](#fences), a loop over a buffer above 512 MB (10 to 20 ns for each access), and numbers that collide in a `Map` outside parts.
+- **Very slow:** the cliffs under [Fences](#fences), and a loop over a buffer above 512 MB (10 to 20 ns for each access).
 - **Wrong:** a prebuilt value after a store that the build does not find, some CommonJS files that run again, a `WeakRef` to a captured variable's value, a changed segment, an asynchronous generator with another prototype, and the order of the first `nextTick`.
 
 In the checks, `types.ts` reports the string that doubles in some runs. `drops.ts` may refuse a sound variant under chaos.

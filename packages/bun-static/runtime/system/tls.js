@@ -112,6 +112,20 @@ function makeSecureContext() {
   return Object.assign($inEngine("node:tls.createSecureContext")(), this);
 }
 
+/** Takes a createSecureContext of the engine's code. The sockets here cannot use what that returns, so it is made again. */
+function withOwnContexts(create, { prototype }) {
+  function apply(_, self, args) {
+    const made = Reflect.apply(create, self, args);
+    const [options, ...changes] = ($prelude.isHost(made) && $prelude.engine("contextSteps", made)) || [];
+    if (!options) return made;
+    const context = SecureContext.createPrivate({ __proto__: null, ...options });
+    for (const [name, value] of changes) context[name](value);
+    const own = { __proto__: prototype, ...made, context };
+    return ($prelude.crossesAs(own, makeSecureContext), own);
+  }
+  return new Proxy(create, { __proto__: null, apply });
+}
+
 const releaser = id => () => $sys.serverNamesFree(id);
 /** What addContext() has been given. */
 class ServerNames {
@@ -444,4 +458,4 @@ class SecureHandle extends Handle {
 }
 $hidesFields(SecureHandle, "TLSSocket");
 
-module.exports = { SecureHandle, addServerName, makeSecureContext, optionsOfListener };
+module.exports = { SecureHandle, addServerName, withOwnContexts, makeSecureContext, optionsOfListener };

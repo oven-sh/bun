@@ -77,7 +77,7 @@ static void start_parts(void) {
   state.stack_limit = STACK_BOTTOM + 8 * MB;
   if (program.code_size > 16 << 20) use_all_memos();
   state.plain_layout = list_layout = layout_of(REALM->empty_shape, REALM->array), object_prototype = REALM->object;
-  advise(start_of_huge_pages(), HEAP_END, MADV_HUGEPAGE);
+  advise(start_of_huge_pages() + delay_of_huge_pages(), HEAP_END, MADV_HUGEPAGE);
   // Each page would fault twice, for a read and for a write.
   if (memo_masks[READS] == 16 * (MEMOS - 1)) advise((u64)memos, (u64)std::end(memos), POPULATE_WRITE);
   // The first collection would read each of these with a fault.
@@ -205,7 +205,7 @@ static u64 find_handler(u64* registers, u64 pc) {
   return pc;
 }
 // Takes the function above. It is only jumped to, so the registers and the return address are those of the frame that has thrown.
-[[gnu::naked, gnu::noinline]] static V unwind(V) {
+NAKED V unwind(V) {
 #if CPU(X86_64)
   asm("mov %rdi, %rax; mov (%rsp), %rsi; lea 8(%rsp), %rcx; sub $136, %rsp; mov %rbx, 24(%rsp); mov %rcx, 32(%rsp); mov %rbp, 40(%rsp);"
       "mov %r12, 96(%rsp); mov %r13, 104(%rsp); mov %r14, 112(%rsp); mov %r15, 120(%rsp); mov %rbp, 128(%rsp); lea 128(%rsp), %rbp; mov %rsp, %rdi; call *%rax; mov %rax, %rcx;"
@@ -414,6 +414,8 @@ INLINE u32 next_import(const u16*& at) { return LIKELY(*at != 0xffff) ? *at++ : 
 static R* withheld;
 // Only for a collection of the build's heap, which does not look there.
 [[gnu::used]] static V withheld_values;
+// If not 0, "withheld" has a second entry for each module from here on, for when it starts.
+static u32 withheld_starts;
 OUTLINE void hand_over(u32 module) {
   if (!withheld || !withheld[module]) return;
   const R* at = (R*)R_P(withheld[module]);
@@ -428,6 +430,7 @@ static V run_module(V n) {
   // Nearly all have begun and not failed.
   const Progress* all = &PROGRESS(0);
   EACH_IMPORT(other, n) if (UNLIKELY(std::bit_cast<u32>(all[other]) - 1 >= ALL_STEPS) && (run_module(other), *throwing)) break;
+  if (UNLIKELY(withheld_starts) && !*throwing) hand_over(withheld_starts + n);
   if (!*throwing && (PROGRESS(n).steps = *module ? 2 : ALL_STEPS, *module)) note_start(n), generated<V>(*module), part_initialized(n), verify_end(n);
   if (!*throwing) return hand_over(n), 0;
   if (!module_errors) module_errors = new_list(0);
@@ -1322,11 +1325,10 @@ static V part_check_own_stack(SIX) {
   if (LIKELY((u64)currentStackPointer() - LIBRARY_STACK >= state.stack_limit)) return 0;
   TAIL counted<overflow_in_call>(f, self, a, b, c, d);
 }
-// From here on, tail calls go through a loop. See tails.h, and frames.h for other code.
-constexpr u64 DEEP = STACK_BOTTOM + (56 << 20);
 INLINE B is_stack_deep(void) { return UNLIKELY((u64)currentStackPointer() < DEEP); }
 #define OWN_FRAME ((u64*)__builtin_frame_address(0))
 static B may_loop(u64* fp, V f, V self, u32 count = 0, const V* args = nullptr);
+OUTLINE B may_loop_with(u64* fp, V f, V self, V list) { return may_loop(fp, f, self, 1, &list); }
 OUTLINE V loop_tail_call(u64* fp, V f, V self, V list), call_deeply(SIX);
 // Its caller need not check the stack.
 template<u32 n> static V call_with(SIX) {
@@ -1378,7 +1380,7 @@ INLINE V call_on_list(V f, V self, V list, V target) {
 }
 COUNTED(apply, V f, V self, V list, V is_new, V, V) {
   if (is_new ? !dyn_is_constructor(f) : !is_callable(f)) return complain(is_new ? NOT_A_CONSTRUCTOR : NOT_A_FUNCTION, f);
-  if (is_stack_deep() && !is_new && may_loop(OWN_FRAME, f, self)) return loop_tail_call(OWN_FRAME, f, self, list);
+  if (is_stack_deep() && !is_new && may_loop_with(OWN_FRAME, f, self, list)) return loop_tail_call(OWN_FRAME, f, self, list);
   return call_on_list(f, is_new ? 0 : self, list, is_new ? self : 0);
 }
 static V part_apply(V f, V self, V list, V is_new, V, V) {

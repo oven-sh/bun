@@ -1,0 +1,81 @@
+// clang-format off
+// Near the limit of its container or machine, a process frees all that it can. See "Little memory" in DESIGN.md.
+
+using MemoryLevel = Natives::Memory::Level;
+// It does so when less than this is left.
+NO_ROOT i64 pressure_bar;
+// Garbage among live cells gives no memory back. So once that has got short, later collections come before its holes are used up. Otherwise 0.
+NO_ROOT i64 ceiling_bytes;
+// Half of what is left may be used until the next time. The steps grow again beyond a limit that turns out to be none.
+INLINE i64 bar_below(MemoryLevel level) { return level.left - i64_max(std::abs(level.left) / 2, level.reserve / 16); }
+static void plan_check(i64 left) { fresh_bytes = FIRST_CHECK - i64_max((left - pressure_bar) / 4, 256 << 10); }
+// Neither this heap nor malloc can use what the other has freed.
+static MemoryLevel give_back(i64 coming) {
+  int error = errno;
+  refilled_pages = 0, purge(), purge_spans(), mi_collect(true), errno = error;
+  return Natives::Memory::measure(coming);
+}
+// Takes the bytes that are about to be touched. It only asks for collections, so it can be called anywhere.
+RARE void check_memory(i64 coming) {
+  // Under stress, a run has to be the same on any machine.
+  if (is_prebuilding || has_finished || is_collecting || (STRESSING && !getenv("BUN_STATIC_MEMORY_MB"))) return;
+  auto level = Natives::Memory::measure(coming);
+  if (level.left > 2 * level.reserve || level.left < -level.reserve) ceiling_bytes = 0;
+  memory_ends_first = level.reserve && level.left > 0 && !is_short_of(level.left);
+  has_little_memory = level.reserve && level.left < 256 << 20;
+  pressure_bar = i64_min(level.reserve, i64_max(pressure_bar, bar_below(level)));
+  if (level.reserve && level.left - coming < pressure_bar && (level = give_back(coming)).left - coming < pressure_bar + std::abs(pressure_bar) / 2) {
+    is_pressed = true, is_engine_pressed = is_connected();
+    if (until_collection >= 0) allowance -= until_collection + 1, until_collection = -1;
+    // The collection may have to wait.
+    pressure_bar = i64_min(pressure_bar, bar_below(level));
+  }
+  plan_check(level.left - coming);
+}
+// For what has a slower way that takes less.
+RARE B has_memory_for(i64 bytes) {
+  if (is_prebuilding || has_finished) return true;
+  auto level = Natives::Memory::measure(bytes);
+  return !level.reserve || level.left - bytes > level.reserve || level.left < 0;
+}
+// From storage that is about to be freed. If memory is short, the bytes are never there twice.
+RARE void copy_for_good(P to, P from, u64 bytes) {
+  if ((u64)from < first_own_page * PAGE || has_memory_for(bytes)) return (void)memcpy(to, from, bytes);
+  int error = errno;
+  for (u64 count; bytes; to += count, from += count, bytes -= count) {
+    memcpy(to, from, count = std::min(bytes, HUGE_PAGE - (u64)from % HUGE_PAGE));
+    if (count == HUGE_PAGE) madvise(from, count, MADV_DONTNEED);
+  }
+  errno = error;
+}
+// After the collection.
+RARE void end_pressure(void) {
+  rest_tracing(), Bun__StaticCodec__freeSpare(), mi_on_thread_idle();
+  auto level = give_back(0);
+  is_pressed = false, pressure_bar = i64_min(level.reserve, bar_below(level)), plan_check(level.left);
+}
+// On the engine's stack, between two messages. Each heap may be holding the garbage of the other.
+RARE void relieve_both(void) {
+  if (BRIDGE.page_limit == UINT64_MAX || BRIDGE.start) return;
+  u64 limit = std::exchange(BRIDGE.limit, UINT64_MAX);
+  BRIDGE.page_limit = UINT64_MAX, is_relieving_both = true;
+  call_part(PART(Relieve), {});
+  BRIDGE.limit = limit, BRIDGE.page_limit = next_page_limit(), is_relieving_both = is_engine_pressed = false;
+  end_pressure();
+}
+
+// In parts, shedding.h has the last of it.
+static MemoryLevel level_of_heap(void) {
+  i64 free = (PAGE_LIMIT - std::max(first_own_page, FIRST_PAGE) - state.used_pages) * PAGE;
+  return { free - (i64)(HAS_PARTS ? WANTED_ROOM * 3 / 4 : WANTED_ROOM / 8), STRESSING ? 0 : (i64)WANTED_ROOM / 2, !HAS_PARTS };
+}
+// While clients wait.
+RARE void relieve_for_clients(void) {
+  if ((u64)__builtin_frame_address(0) < HEAP) is_pressed = true, is_engine_pressed = is_connected(), collect(AMID_OBJECT);
+  else {
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
+    if (!scope.exception()) relieve_both(), scope.clearExceptionExceptTermination();
+  }
+  if (auto heap = level_of_heap(); heap.left < heap.reserve) evict_strings();
+}
+static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { check_memory(0); }, relieve_for_clients };

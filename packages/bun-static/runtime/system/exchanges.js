@@ -97,7 +97,7 @@ class Exchange {
   afterCrossing(real, request) {
     for (const key of ["params", "cookies"])
       if (key in request && !(key in real))
-        Object.defineProperty(real, key, { get: () => request[key], configurable: true });
+        Object.defineProperty(real, key, { __proto__: null, get: () => request[key], configurable: true });
   }
 
   // Events

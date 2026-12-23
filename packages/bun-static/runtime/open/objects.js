@@ -52,11 +52,13 @@ function trap(proxy, name, otherwise, ...args) {
   const [handler, target, f] = [proxy.$$handler, objectOnly(proxy.$$target), trapOf(proxy, name)];
   if (!f) return otherwise(target, ...args);
   const result = $call(f, handler, target, ...args);
-  if (name === "getOwnPropertyDescriptor") return checkedDescriptor(target, args[0], result);
+  if (name === "getOwnPropertyDescriptor")
+    return handler === LONG_WRAPPER ? result : checkedDescriptor(target, args[0], result);
   if (name === "ownKeys") return checkedKeys(target, result);
   return (orThrow(brokenInvariant(name, target, args[0], args[1], result)), result);
 }
 function trapOf({ $$handler: handler }, name) {
+  stopIfLate();
   if (!handler) throwTypeError("Proxy has already been revoked. No more operations are allowed to be performed on it");
   const f = handler[name];
   return f == null || typeof f === "function"
@@ -128,9 +130,9 @@ function changePrototype(o, proto) {
   for (let above = proto; above; above = $prototypeOf(above))
     if (above === o || ($is(above, "host") && exposedIds.has(o) && engine("inherits", above, o)))
       return "cyclic __proto__ value";
-  if (__mentions.stack && o.$$frames && proto !== Error.prototype && !(proto instanceof Error)) ownStack(o);
+  if (__mentions.stack && o.$$frames && holderOfStack(proto) !== Error.prototype) ownStack(o);
   (keepSteps(o), keepTimer(o));
-  if (isWatched(o) && !$hasOwn(o, "$$interface")) tellEngine("reparent", o, proto);
+  if (isWatched(o) && !$hasOwn(o, "$$interface") && !$hasOwn(o, "$$mirrored")) tellEngine("reparent", o, proto);
   if (engineLeads) reparentWithEngine(o, proto);
   else if (!isRemote(o)) $c_dyn_set_prototype(o, proto);
   return "";
@@ -346,7 +348,7 @@ function listKeys(subject, mode) {
   const o = toObject(subject);
   if (isRemote(o)) return listOf(engine("keysOf", o, mode));
   if (!isExotic(o)) {
-    if (mode & WITH_UNLISTED && __mentions.listsHidden) ownStack(o);
+    if (mode & WITH_UNLISTED && (__mentions.listsHidden || __mentions.showsHidden)) ownStack(o);
     if ($is(o, "indexed") && mode & WITH_NAMES && o.length > HUGE / 8) needRoomForIndices(o);
     const keys = $c_dyn_keys(o, mode);
     if (mode & WITH_UNLISTED && mode & WITH_NAMES && hasLastIndex(o, "lastIndex")) {
@@ -400,7 +402,10 @@ const HOOKS = [
   propertyKey,
   (isNew, f) => (isNew ? throwAbout("\0 is not a constructor" + QUOTES_CALLER, f) : throwReadOnly()),
   instanceOf,
-  target => engine("prototypeBeside", foreignTargetOf(target) ?? target, false),
+  target => {
+    const f = engineLeads ? (foreignBehind(target) ?? target) : target;
+    return $is(f, "host") ? engine("prototypeBeside", f) : undefined;
+  },
 ];
 /** What a `Realm` points at, then what else the runtime may hand out. */
 const REALM = [
@@ -634,7 +639,7 @@ const LONG_WRAPPER = {
     !setProperty(withCharacters(o, key), key, value, isProxyOf(self, o) && !(key in o) ? o : self),
   has: (o, key) => key in withCharacters(o, key),
   getOwnPropertyDescriptor: (o, key) => describe(withCharacters(o, key), key),
-  defineProperty: (o, key, d) => Reflect.defineProperty(withCharacters(o, key), key, d),
+  defineProperty: (o, key, d) => Reflect.defineProperty(withCharacters(o, key), key, { __proto__: null, ...d }),
   deleteProperty: (o, key) => Reflect.deleteProperty(withCharacters(o, key), key),
   preventExtensions: o => Reflect.preventExtensions(withCharacters(o, "0")),
 };
@@ -648,6 +653,16 @@ function defineProperty(o, name, d) {
   const key = propertyKey(name);
   if (key !== "lastIndex" && $c_dyn_define_plainly(o, key, d, DESCRIPTOR_FIELDS)) return o;
   return (orThrow(defineOwn(o, key, toDescriptor(d))), o);
+}
+/** For a descriptor of the runtime's, which is to inherit nothing. One without a prototype takes longer to apply. */
+function ownFields(d) {
+  const above = Object.prototype;
+  return "get" in above || "set" in above || "value" in above || "writable" in above ? { __proto__: null, ...d } : d;
+}
+function defineByOwnFields(o, key, d) {
+  "use shared";
+  if (key === "lastIndex" || !$c_dyn_define_plainly(o, key, d, DESCRIPTOR_FIELDS))
+    orThrow(defineOwn(o, key, toDescriptor(ownFields(d))));
 }
 function defineProperties(o, descriptors) {
   "use shared";
@@ -764,11 +779,11 @@ implement(Object.prototype, {
   },
   __defineGetter__(key, get) {
     ($nonnull(this), $callable(get, "invalid getter usage"));
-    defineProperty(toObject(this), key, { get, enumerable: true, configurable: true });
+    defineByOwnFields(toObject(this), propertyKey(key), { get, enumerable: true, configurable: true });
   },
   __defineSetter__(key, set) {
     ($nonnull(this), $callable(set, "invalid setter usage"));
-    defineProperty(toObject(this), key, { set, enumerable: true, configurable: true });
+    defineByOwnFields(toObject(this), propertyKey(key), { set, enumerable: true, configurable: true });
   },
   __lookupGetter__(key) {
     return accessorAbove(this, key, "get");
@@ -789,9 +804,21 @@ function construct(F, args, target) {
   if (target !== F && !$c_dyn_is_constructor(target))
     throwTypeError("Reflect.construct requires the third argument be a constructor if present");
   if (!$is(args, "object")) throwTypeError("Reflect.construct requires the second argument be an object");
+  // Only the engine has the prototypes of that realm, for a target without one.
+  if (target !== F && engineLeads && isBuiltin(F) && foreignBehind(target))
+    return inEngine("construct", F, listOf(args), target);
   const made = $c_dyn_apply(F, undefined, listOf(args), target);
   if (afterConstruction && target !== F) afterConstruction(made, F, target);
   return made;
+}
+/** As "foreignTargetOf", but also past static proxies. */
+function foreignBehind(f) {
+  "use shared";
+  "use rare";
+  while (typeof (f = innermostOf(f)) === "function")
+    if (!$is(f, "host")) f = isProxy(f) ? f.$$target : undefined;
+    else if (isForeign(f)) return f;
+    else if (f === (f = engine("originOf", f))) return;
 }
 implement(Reflect, {
   construct: (F, args, ...target) => construct(F, args, target.length ? target[0] : F),

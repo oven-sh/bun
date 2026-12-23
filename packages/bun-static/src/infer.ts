@@ -19,8 +19,9 @@ import {
   type Code,
 } from "./lower";
 import { COUNT_BYTES, NATIVES } from "./natives";
+import { ACTIONS, places, TAIL_CALL } from "./places";
 import { RUNTIME } from "./runtime";
-import { HIDDEN, isFunction, prefixOfName, type Fn, type Node, type Var } from "./scope";
+import { contains, HIDDEN, isFunction, prefixOfName, type Fn, type Node, type Var } from "./scope";
 import { functionName, isHidden, MAKER, type Global, type Key, type Snapshot } from "./snapshot";
 import { base, dropRepeated, EMPTY, Instr, isQuiet, toSSA, type Block, type RegBlock } from "./ssa";
 import * as T from "./types";
@@ -394,6 +395,14 @@ export function parts(t: Type): Type[] {
   return all;
 }
 
+const seemsConstructor = ({ prelude, classNode, node }: Fn): boolean =>
+  !prelude &&
+  !classNode &&
+  /^Function/.test(node.type) &&
+  !!(node.parent?.init === node ? node.parent.id : node.id)?.v?.refs.some(
+    ({ node: { parent: p } }: Node) => p?.type === "NewExpression" || p?.property?.name === "prototype",
+  );
+
 export class Inference {
   /** For a second attempt: past MAX_COPIES, calls of a built-in on mixed operands share an instance. */
   sharesCopies = false;
@@ -458,8 +467,27 @@ export class Inference {
     this.roots.uncaught.params[2] = this.thrown;
     if (this.roots.main.params[1]) this.roots.main.params[1].type = UNDEFINED;
     do this.solve();
-    while (this.#findShrunkWalks());
+    while (this.#findShrunkWalks() || this.#findEndlessRings());
     return this;
+  }
+  /** A ring of tail calls may only end by a throw or an exit. Its functions still need a way to return, to the loop of tails.ts. */
+  #findEndlessRings() {
+    const callees = new Map<Instance, Instance[]>();
+    for (const f of this.instances.values()) {
+      if (!isNever(f.result.type)) continue;
+      const calls = f.blocks
+        .flatMap(b => (b.reached && b.instrs[b.length - 1]) || [])
+        .filter(i => i.op === "call" && (f.fn.prelude || places[i.site] % ACTIONS === TAIL_CALL));
+      callees.set(
+        f,
+        calls.flatMap(i => i.arms.flatMap(arm => arm.target ?? [])),
+      );
+    }
+    for (let size = 0; size !== (size = callees.size);)
+      for (const [f, next] of callees) if (!next.some(g => callees.has(g))) callees.delete(f);
+    const found = [...callees.keys()].filter(f => !f.fn.prelude);
+    for (const f of found) this.write(f.result, UNDEFINED);
+    return found.length > 0;
   }
   #walks = new Set<Instr>();
   /** The result of `map` only gets holes for lost elements if its callback can remove some. */
@@ -1125,6 +1153,8 @@ export class Inference {
           );
         if (i.op === "set" && !i.x && c)
           for (const [k, d] of others) if (d.set && k !== "stack" && k !== "__proto__") special.push(k);
+        if (i.op === "set" && !i.x && !this.snapshot.open && c?.code && seemsConstructor(c.code.fn))
+          special.push("prototype");
         if (isSequence && (i.op !== "get" || inherits || !i.instance.fn.prelude)) special.push("length");
         // These are own properties, which the prelude has as accessors of the prototype.
         if (i.op === "get" && !i.instance.fn.prelude && c && !c.singleton)
@@ -1302,12 +1332,27 @@ export class Inference {
   seesSparse({ instance: { fn } }: Instr) {
     return !fn.prelude || hasDirective(fn, "use inherited") || hasDirective(fn, "use sparse");
   }
+  /** Whether it may make an array dense, which throws if that is too long. */
+  mayGather(i: Instr) {
+    return (
+      i.op !== "set" &&
+      i.arms.some(arm => arm.how === "length" && arm.type.cls[0]?.sparse) &&
+      !this.seesSparse(i) &&
+      !hasDirective(i.instance.fn, "use dense")
+    );
+  }
   /** For a store under this key, or of this length. */
   #makeSparse(c: Class, position: Instr) {
     const t = position.type;
     // Most other ranges come from the length of another array.
-    const { x } = base(position);
-    const isReduced = x === "&" || (x !== ">>" && (t.hi + 2 ** 16) % T.MAX_LENGTH > 2 ** 17);
+    const { x, args } = base(position);
+    // A number from outside, divided by so little that the holes would take gigabytes.
+    const isScaled =
+      (x === ">>" || x === ">>>") &&
+      t.hi >= 2 ** 26 &&
+      (args[0].type.bits & (T.DOUBLE | T.STR) || args[0].type.hi === 2 ** 32 - 1) &&
+      !isCounter(args[0]);
+    const isReduced = isScaled || x === "&" || (x !== ">>" && (t.hi + 2 ** 16) % T.MAX_LENGTH > 2 ** 17);
     const isLikely =
       t.bits & (T.DOUBLE | T.STR) || t.hi >= 2 ** 31 - 1 || (t.hi > 2 ** 16 && isReduced) || (t.lo < 0 && mayBeFar(t));
     const isAsked = this.snapshot.signatures.sparse || hasDirective(this.current.fn, "use sparse");
@@ -1386,7 +1431,15 @@ export class Inference {
           d.configurable &&
           c.has(key!) &&
           (this.read(c.facts), c.attributed);
-        if (mayBeUnlocked) this.fail("a store to a property that may have become writable", arm);
+        if (
+          arm.key === "prototype" &&
+          !index.type.atoms &&
+          !this.snapshot.open &&
+          c.code &&
+          seemsConstructor(c.code.fn)
+        )
+          this.#refuse(arm, "throwFixedPrototype");
+        else if (mayBeUnlocked) this.fail("a store to a property that may have become writable", arm);
         else if (isShadowed && key !== "__proto__")
           this.fail("a store to a property that may hide an inherited one", arm);
         else if (d?.set && !i.x && this.#chain(c).some(p => (this.read(p.facts), p.fields.get(key!)?.defined)))
@@ -1713,7 +1766,12 @@ export class Inference {
   /** Transpiled classes take `Error.call(this) || this` and give it their prototype. A closed program can only do that to `this`. */
   #restoresPrototype({ node }: Instr) {
     if (this.snapshot.open || !this.snapshot.realm.__mentions.restoresPrototype) return false;
-    return this.current.fn.prelude || /^(Logical|Call)Expression$/.test(node.parent.type);
+    if (!this.current.fn.prelude && !/^(Logical|Call)Expression$/.test(node.parent.type)) return false;
+    let user = this.current;
+    while (user.fn.prelude && user.caller) user = user.caller;
+    const setsOne = (n: Node) => /setPrototypeOf|^__proto__$/.test(n.name);
+    const callsHelper = (n: Node) => !!n.callee?.v?.value && contains(n.callee.v.value, setsOne);
+    return (user.fn.node.setsPrototype ??= contains(user.fn.node, n => setsOne(n) || callsHelper(n)));
   }
   #new(i: Instr): Type {
     const args = i.args.slice(2).map(a => a.type);

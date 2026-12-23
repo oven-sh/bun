@@ -118,7 +118,7 @@ function intlClass(name, prepare, members) {
     },
   };
   const isHeir = o => isPrototypeOf.call(C.prototype, o);
-  const inHeir = (o, value) => (isHeir(o) ? Object.defineProperty(o, LEGACY, { value }) : value);
+  const inHeir = (o, value) => (isHeir(o) ? Object.defineProperty(o, LEGACY, { __proto__: null, value }) : value);
   const makeReal = state =>
     new ($inEngine(key))(
       Object.hasOwn(state, "tag") ? state.tag : state.locale,
@@ -520,7 +520,7 @@ function newSegmenter(locales, given) {
     return new Segments(`${text}`, isWords);
   }
   const segmenter = Object.create(Intl.Segmenter.prototype, {
-    segment: { value: segment, writable: true, configurable: true },
+    segment: { __proto__: null, value: segment, writable: true, configurable: true },
   });
   return $prelude.crossesAs(segmenter, () => $prelude.engine("new", Intl.Segmenter, locale, options));
 }

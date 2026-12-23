@@ -1,6 +1,7 @@
 // fetch and Bun.FetchSession: which requests are static, and with what settings. exchange.js sends them.
 // Spelled: \bfetch\b|FetchSession
 
+const { parseURL } = require("./heads");
 const { constructInEngine, asInterface, hide, isDictionary, codedTypeError, bytesIn } = require("./interfaces");
 
 /** The engine has to have a request that one of these has a say in. */
@@ -27,10 +28,11 @@ const mayWaitForTrust = env => isPipe(env.SSL_CERT_FILE) || isPipe(env.NODE_EXTR
 /** Takes more names of diagnostics channels. */
 function isWatched(more = "") {
   const { env } = process;
-  // Bun reads neither a replaced process.env nor Object.prototype.
-  if (env !== $firstEnv || $prelude.isPolluted()) return true;
+  // Bun reads neither a replaced process.env nor what that inherits.
+  if (env !== $firstEnv || Object.getPrototypeOf(env) !== Object.prototype || $prelude.isPolluted()) return true;
   if ($prelude.isInGraph()) return true;
-  if ((hasOptions ??= $hasEngineOptions() || mayWaitForTrust(env)) || VARIABLES.some(name => env[name])) return true;
+  hasOptions ??= $hasEngineOptions() || mayWaitForTrust(env) || VARIABLES.some(name => $sys.startupVariable(name));
+  if (hasOptions || VARIABLES.some(name => env[name])) return true;
   const channels = $prelude.engineLeads() && $prelude.knownModule(["diagnostics", "channel"].join("_"));
   return (
     channels &&
@@ -45,15 +47,19 @@ function isWatched(more = "") {
 
 const flagOf = x => (typeof x === "boolean" ? x : typeof x === "number" ? Math.abs(x) >= 1 : undefined);
 const isWeb = url => url?.protocol === "http:" || url?.protocol === "https:";
-function tlsFrom(options = {}) {
+function tlsFrom(options = {}, pool = undefined) {
   const given = $optionsIn(options);
   const {
     rejectUnauthorized = $optionsIn(process.env).NODE_TLS_REJECT_UNAUTHORIZED !== "0",
     checkServerIdentity,
     ALPNProtocols,
+    serverName = given.servername,
+    requestCert = false,
   } = given;
-  const servername = given.serverName ?? given.servername ?? "";
+  const servername = serverName ?? "";
   if (
+    Array.isArray(options) ||
+    typeof requestCert !== "boolean" ||
     typeof rejectUnauthorized !== "boolean" ||
     typeof servername !== "string" ||
     servername.includes("\0") ||
@@ -61,7 +67,7 @@ function tlsFrom(options = {}) {
     (checkServerIdentity != null && !(typeof checkServerIdentity === "function" && rejectUnauthorized))
   )
     return;
-  const context = require("./sockets").contextFor(given);
+  const context = require("./sockets").contextFor(given, () => pool?.idle.map(link => link.context));
   return context && { context, servername, rejectUnauthorized, checkServerIdentity };
 }
 const variable = name =>
@@ -81,8 +87,9 @@ function proxiesFrom(given) {
   const all = !isOwn && !/^socks\w*:\/\//i.test(variable("all_proxy")) ? variable("all_proxy") : undefined;
   const texts = isOwn ? [`${url}`, `${url}`] : [variable("http_proxy") ?? all, variable("https_proxy") ?? all];
   if (!isOwn && !texts[0] && !texts[1]) return NO_PROXIES;
-  if (texts.some(text => text?.includes("\\"))) return;
-  const [plain, secure] = texts.map(text => (text === undefined ? text : URL.parse(text)));
+  // Bun does not repair the address in a variable.
+  if (texts.some(text => text && (text.includes("\\") || (!isOwn && !/^https?:\/\/(?!\/)[!-~]+$/i.test(text))))) return;
+  const [plain, secure] = texts.map(text => (text === undefined ? text : parseURL(text)));
   if (!isOwn && (hasRespelledHost(texts[0], plain) || hasRespelledHost(texts[1], secure))) return;
   const { Fields, fieldsFrom } = require("./headers");
   const fields = headers == null ? new Fields() : $isObject(headers) && fieldsFrom(headers);
@@ -124,13 +131,13 @@ class Call {
     if ($isObject(init)) this.#init = init;
     if (isRequest) this.request = pristineState(input);
     let text = this.request ? this.request.url : isRequest ? undefined : `${input}`;
-    this.url = text && URL.parse(text);
+    this.url = text && parseURL(text);
     if (!this.url && !this.request && $isObject(input) && !(input instanceof String)) {
       const { url } = (this.#input = input);
-      this.url = url !== undefined && URL.parse((text = `${url}`));
+      this.url = url !== undefined && parseURL((text = `${url}`));
     }
     if (!this.url) throw invalidURL(text === "" ? "fetch() URL must not be a blank string." : "fetch() URL is invalid");
-    if (this.url.href.includes("#")) this.url.hash = "";
+    if (this.url.href.includes("#")) this.url.dropHash();
   }
   option(key) {
     const value = this.#init?.[key];
@@ -175,6 +182,7 @@ class Call {
   }
 }
 
+const absolute = path => (typeof path === "string" && /^[^/\0]/.test(path) ? $prelude.directory() + "/" + path : path);
 const sharedPool = { idle: [], lifetime: 300e3, size: 64 };
 function planOf(call, bound) {
   const { url, method } = call;
@@ -197,7 +205,7 @@ function planOf(call, bound) {
   if (Array.isArray(ownTLS) || (protocol != null && protocol !== "http1.1" && protocol !== "h1")) return;
   let proxy = call.option("proxy");
   if (!unix && !proxy) [unix, proxy] = [session.unix, proxy === false ? proxy : session.proxy];
-  if (typeof unix === "string" && /^[^/\0]/.test(unix)) unix = process.cwd() + "/" + unix;
+  unix = absolute(unix);
   if (unix && (proxy || typeof unix !== "string" || unix.length > 100 || unix.includes("\0", 1))) return;
   const [proxies, compression] = [proxiesFrom(proxy), compressionFrom(compress)];
   if (!proxies || !compression) return;
@@ -221,7 +229,8 @@ function planOf(call, bound) {
     ca: options?.ca?.slice(),
     rejectUnauthorized: process.env.NODE_TLS_REJECT_UNAUTHORIZED !== "0",
   };
-  let tls = !isLazy && tlsFrom(options);
+  const [ca, ciphers] = [$tlsDefaults?.ca, $tlsDefaults?.ciphers];
+  let tls = !isLazy && tlsFrom(options, session.pool);
   if (!isLazy && !tls) return;
   const isUnlimited = typeof timeout === "number" ? !Number.isFinite(timeout) || !(timeout | 0) : timeout === false;
   const body = call.bodyOf(content);
@@ -244,7 +253,7 @@ function planOf(call, bound) {
     proxies,
     compression,
     unix: unix || undefined,
-    tls: () => (tls ||= tlsFrom(kept)),
+    tls: () => (tls ||= require("./contexts").withDefaults({ ca, ciphers }, () => tlsFrom(kept))),
     pool: session.pool,
     redirectsLeft: Math.min(maxRedirects, 126),
     decompresses: flagOf(decompress) ?? true,
@@ -274,12 +283,12 @@ function send(args, session) {
   return (session ? $prelude.engine("get", session, "fetch") : $prelude.original("fetch"))(...args);
 }
 const fetcher = (name, session) =>
-  Object.defineProperty({ [name]: (...args) => send(args, session) }[name], "length", { value: 1 });
+  Object.defineProperty({ [name]: (...args) => send(args, session) }[name], "length", { __proto__: null, value: 1 });
 const fetch = fetcher("fetch");
 const { preconnect } = {
   preconnect(given) {
-    const url = (typeof given === "string" || given instanceof URL) && !isWatched() && URL.parse(given);
-    const plan = isWeb(url) && url.port !== "0" && planOf(new Call(url));
+    const url = (typeof given === "string" || given instanceof URL) && !isWatched() && parseURL(given);
+    const plan = isWeb(url) && url.port !== "0" && planOf(new Call(url.href));
     plan ? require("./exchange").preconnect(plan) : $inEngine("fetch.preconnect")(...arguments);
   },
 };
@@ -287,9 +296,28 @@ fetch.preconnect = preconnect;
 
 function copyOfItem(x) {
   const bytes = bytesIn(x);
-  return bytes ? Buffer.from(bytes) : Array.isArray(x) ? x.map(copyOfItem) : x;
+  if (bytes) return Buffer.from(bytes);
+  return Array.isArray(x) ? x.map(copyOfItem) : (require("./contexts").textOfItem(x) ?? x);
 }
-const copyOf = o => Object.fromEntries(Reflect.ownKeys(o).map(key => [key, copyOfItem(o[key])]));
+const OF_CONNECTION = [
+  "requestCert",
+  "rejectUnauthorized",
+  "serverName",
+  "servername",
+  "checkServerIdentity",
+  "ALPNProtocols",
+];
+/** A session has its blobs and its paths as they are when it is made. Undefined if the engine has to say what is wrong. */
+function copyOfTLS(options) {
+  const { NAMES, FILES, settingsOf, stampOf } = require("./contexts");
+  const copy = {};
+  for (const name of [...NAMES, ...OF_CONNECTION]) {
+    const value = $optionOf(options, name);
+    if (value !== undefined) copy[name] = FILES.includes(name) ? absolute(value) : copyOfItem(value);
+  }
+  const settings = settingsOf($optionsIn(copy), true);
+  return settings && stampOf(settings) !== undefined ? copy : undefined;
+}
 function copyOfProxy(proxy) {
   const { url, headers, respectNoProxy } = proxy instanceof URL ? { __proto__: null, url: proxy } : $optionsIn(proxy);
   return { url: `${url}`, headers: headers && new (require("./headers").Headers)(headers), respectNoProxy };
@@ -316,11 +344,12 @@ $provideLazily(
           (keepAlive === undefined || typeof keepAlive === "boolean") &&
           (unix == null || (typeof unix === "string" && unix && !proxy)) &&
           (proxy == null || proxiesFrom(proxy));
-        if (!isUsual) return newRealSession(FetchSession, new.target, options);
+        const copy = isUsual && tls ? copyOfTLS(tls) : undefined;
+        if (!isUsual || (tls && !copy)) return newRealSession(FetchSession, new.target, options);
         const kept = {
-          tls: tls ? copyOf(tls) : undefined,
+          tls: copy,
           proxy: $isObject(proxy) ? copyOfProxy(proxy) : proxy,
-          unix,
+          unix: absolute(unix),
           keepAlive,
         };
         this.#settings = { ...kept, pool: { ...sharedPool, idle: [] } };

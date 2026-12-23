@@ -4,13 +4,25 @@ import type { Reg } from "../lower";
 import type { Body } from "./bodies";
 import { leafOf, madeBy, Prover, sortOf, Summary, Walk, type Hold } from "./borrows";
 import { dropsOf } from "./coroutines";
-import { flagsOf, IS_ASYNC, IS_CLASS, IS_GENERATOR, numberOfFunction, RUNS_ONCE, type IrInstr } from "./ir";
+import type { Target } from "./facts";
+import {
+  flagsOf,
+  IS_ASYNC,
+  IS_CLASS,
+  IS_GENERATOR,
+  numberOfFunction,
+  RUNS_ONCE,
+  type IrBlock,
+  type IrInstr,
+} from "./ir";
 import { modelsOf } from "./lending";
 import { BOXED, familiesOf, MAX_BOXES, type Depth, type Home, type Kind, type Site } from "./owned";
 import { WALKS } from "./sealed";
 
 /** How many lots a function offers its callers, and how far up one goes. */
 const [MAX_OFFERS, MAX_HEIGHT, MAX_RECURSION] = [30, 8, 60];
+/** How many functions the search for a ring of tail calls visits. */
+const MAX_RING = 200;
 const WALKERS = new Set<unknown>(WALKS.map(name => "Array.prototype." + name));
 /** In a large program, a proof may take a few more steps for each object that it would be about. */
 const MIN_STEPS = 150;
@@ -45,6 +57,9 @@ export interface Lot {
   home?: Home;
   loop?: number;
   box?: Site["box"];
+  pins?: Reg[];
+  /** In a ring of tail calls. */
+  mayGoRound?: boolean;
   /** Its bit among the offers of the function. */
   bit: number;
 }
@@ -62,6 +77,23 @@ const shareOf = (lot: Lot) => (lot.weight * heatAt(lot)) / (lot.body.fn.blocks[0
 
 const runsOf = (body: Body, i: IrInstr, from?: Lot) => body.blockOf[i.index].heat * (from ? shareOf(from) : 1);
 
+/** Those that seem to be all that the function has left to do. */
+function lastCallsOf({ fn }: Body) {
+  function isReturned(value: Reg, block: IrBlock, from: number, jumps = 0): boolean {
+    for (const i of block.instrs.slice(from))
+      if (i.op === "mov") value = i.args[0] === value ? i.dst : value;
+      else if (i.op === "jmp") return jumps < 20 && isReturned(value, block.succs[0], 0, jumps + 1);
+      else if (i.op !== "forget") return i.op === "ret" && i.args[0] === value;
+    return false;
+  }
+  return fn.blocks.flatMap(b => {
+    const n = b.handler || fn.flags & (IS_ASYNC | IS_GENERATOR) ? -1 : b.instrs.findLastIndex(i => i.op === "call");
+    return n >= 0 && isReturned(b.instrs[n].dst, b, n + 1) ? b.instrs[n] : [];
+  });
+}
+
+const isGiven = (body: Body, r: Reg) => /^(param|argument|closure)$/.test(body.setterOf(r)?.op!);
+
 export class Planner {
   /** Callees come first. */
   lots = new Map<Body, Lot[]>();
@@ -76,6 +108,7 @@ export class Planner {
   /** Calls in a recursion, whose callee did not have its offers yet. */
   #postponed: [Body, Source][] = [];
   #late: Lot[] = [];
+  #lastCalls = new Map<Body, IrInstr[]>();
   constructor(
     public prover: Prover,
     /** A site that has run less often stays on the heap. */ public minRuns: number,
@@ -112,7 +145,9 @@ export class Planner {
         ?.get(i.index)
         ?.find(lot => lot.made === made);
       lots.push(
-        lot && !this.prover.isDoubtful(lot.summary) ? ((lot.bit = 0), lot) : this.#follow(body, i, maker, made, from),
+        lot && !lot.mayGoRound && !this.prover.isDoubtful(lot.summary)
+          ? ((lot.bit = 0), lot)
+          : this.#follow(body, i, maker, made, from),
       );
     }
   }
@@ -170,6 +205,22 @@ export class Planner {
       for (const hold of this.#results.getOrInsertComputed(target, resultsOf))
         found(i, op === "runtime" ? x : target, hold);
   }
+  /** Whether only tail calls may lead from one of these back to its function. They may get a closure to call. */
+  #closesRing(first: Body, calls: IrInstr[], closure?: Target) {
+    const bodies = new Map([[first, 0]]);
+    for (const [body, distance] of bodies)
+      for (const i of this.#lastCalls.getOrInsertComputed(body, lastCallsOf)) {
+        if (body === first && !calls.includes(i)) continue;
+        const probe = new Walk(this.prover, body, new Summary());
+        const guess = () => probe.guessOf(i) || (distance < 2 && isGiven(body, i.args[0]) ? closure : undefined);
+        for (const target of probe.targetsOf(i) ?? [guess()]) {
+          if (!target || target === first.fn.id || /\.(call|apply)$/.test(`${target}`)) return true;
+          const next = typeof target === "number" && bodies.size < MAX_RING && this.prover.bodyOf(target);
+          if (next) bodies.getOrInsert(next, distance + 1);
+        }
+      }
+    return false;
+  }
   #follow(body: Body, instr: IrInstr, maker: string, made: Hold | Summary, from?: Lot): Lot {
     const calledBy = from && maker !== instr.op ? maker : undefined;
     const walk = this.prover.follow(
@@ -206,6 +257,15 @@ export class Planner {
       for (const to of b.handler ? [...b.succs, b.handler] : b.succs)
         if (live.has(to)) (ahead.add(to), (overlaps ||= to === block));
     if (head && !live.has(head) && !summary.stores) lot.loop = head.id;
+    if (!summary.needsRegion) {
+      const calls = [...walk.holds.keys()].flatMap(r => body.usersOf(r)).filter(i => i.op === "call");
+      const isInside = summary.isInside || from?.summary.isInside;
+      if (isInside && instr.op === "call") calls.push(instr);
+      // Each round would keep a frame.
+      if (calls.length && !body.facts.cannotRecurse && this.#closesRing(body, calls, (made as Hold).sort?.target))
+        lot.mayGoRound = summary.needsRegion = true;
+      else if (isInside) lot.pins = [instr, ...calls].map(i => i.dst);
+    }
     const isSingle = !overlaps && !lot.isInner && !summary.needsRegion;
     if (!walk.suspends) lot.home = summary.returned.size || summary.stores ? "caller" : isSingle ? "frame" : "region";
     else if (isSingle && BOXED.test(maker) && !summary.returned.size && body.boxes < MAX_BOXES)
@@ -330,5 +390,6 @@ function siteOf(lots: Lot[]): Site {
     grows: lots.some(lot => lot.summary.grows),
     isPruned: lots.some(lot => lot.summary.isPruned) || undefined,
     box: lots[0].box,
+    pins: lots.some(lot => lot.pins) ? lots.flatMap(lot => lot.pins ?? []) : undefined,
   };
 }

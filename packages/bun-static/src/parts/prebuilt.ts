@@ -11,6 +11,8 @@ export interface Plan {
   /** Makes the table that the image ends in, which is empty so far. No step may read it. */
   frames(): Promise<Uint8Array>;
   modules: number;
+  /** Also those that would slow the start. */
+  takesAllPrecautions: boolean;
   /** The number of a module, or the address of a function, with that of another that gets its result, or 0. To record, with that of its variable. */
   steps: [number, number][];
   /** The address of each variable that one statement sets, then the `Progress` that it waits for if it is lazy, or else zeros. */
@@ -65,6 +67,8 @@ const REASONS: Record<string, string> = {
   reads: "uses %, which is set at run time",
   stale: "uses %, which a statement that is left may change",
   exposed: "uses %, which a method or a callback may change",
+  cycle: "reads %, which a run that enters their cycle of imports elsewhere has not set",
+  early: "has variables that a module of a cycle of imports may read before they are set",
   loads: "loads %",
   differs: "sets %, which had another value in a run of the profile",
 };
@@ -76,7 +80,7 @@ function report(lines: string[][], names: Map<number, string>) {
   return lines.map(([, step, reason, subject]) => `${names.get(+step)} ${why(reason, +subject)}\n`).join("");
 }
 
-/** The image has that size, and is at the end of the file. Returns the names of the steps that ran out of time. */
+/** The image has that size, and is at the end of the file. Returns the names of the steps that ran out of time, and warnings. */
 export async function prebuild(file: string, size: number, plan: Plan, options: { verify?: boolean; keep?: string }) {
   function edit(change: (write: (bytes: Uint8Array, at: number) => void, fields: Record<string, number>) => void) {
     const fd = openSync(file, "r+");
@@ -101,6 +105,7 @@ export async function prebuild(file: string, size: number, plan: Plan, options: 
       stdin: new Blob([
         new Uint32Array([
           +!!options.verify,
+          +plan.takesAllPrecautions,
           ...plan.unsteady,
           0,
           ...plan.declared,
@@ -135,7 +140,10 @@ export async function prebuild(file: string, size: number, plan: Plan, options: 
     text.split("\n").flatMap(line => (line.startsWith(kind) ? [line.split(" ")] : []));
   const last = log.slice(log.lastIndexOf("start\n"));
   const slow = lines(log, "left").filter(([, , reason]) => reason === "lasts");
-  const names = options.keep || options.verify || slow.length ? plan.names() : new Map();
+  const risks = options.verify ? [] : lines(log.slice(log.lastIndexOf("precautions\n")), "risk");
+  const names = options.keep || options.verify || slow.length || risks.length ? plan.names() : new Map();
+  const warnings = new Set(report(risks, names).split("\n").slice(0, -1));
+  if (options.keep) writeFileSync(join(options.keep, "risks.txt"), [...warnings, ""].join("\n"));
   if (options.keep)
     writeFileSync(join(options.keep, "left.txt"), report([...lines(log, "left"), ...lines(last, "held")], names));
   if (options.keep)
@@ -170,5 +178,8 @@ export async function prebuild(file: string, size: number, plan: Plan, options: 
     if (!(fields.heap_size = heap.length)) return;
     write(heap, (fields.heap_offset = Math.ceil((size + notes.length) / RUNTIME.SEGMENT) * RUNTIME.SEGMENT));
   });
-  return slow.map(([, step]): string => names.get(+step));
+  const caveat =
+    `the values of the build may be wrong in ${warnings.size} places, as where ${[...warnings][0]}. ` +
+    "--with caution rules that out but slows the start, and --keep lists them in risks.txt";
+  return { slow: slow.map(([, step]): string => names.get(+step)), caveats: risks.length ? [caveat] : [] };
 }

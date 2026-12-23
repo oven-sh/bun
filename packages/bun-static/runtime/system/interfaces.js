@@ -160,7 +160,8 @@ function keysOfSubclasses(o) {
   return [];
 }
 const tag = (o, value) => Object.defineProperty(o, Symbol.toStringTag, { value, configurable: true });
-const hide = (o, key, value) => Object.defineProperty(o, key, { value, writable: true, configurable: true });
+const hide = (o, key, value) =>
+  Object.defineProperty(o, key, { __proto__: null, value, writable: true, configurable: true });
 
 const prototypes = { __proto__: null };
 function codedError(C, code, message) {

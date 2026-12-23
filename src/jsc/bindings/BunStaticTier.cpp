@@ -117,6 +117,7 @@ extern "C" char __start_static_tier_bss[], __stop_static_tier_bss[], __start_sta
 extern "C" char __start_static_tier_checked_bss[], __stop_static_tier_checked_bss[], __start_static_tier_checked_data[], __stop_static_tier_checked_data[];
 extern "C" size_t Bun__process_dlopen_count;
 extern "C" void Bun__ageNextTickQueue();
+extern "C" void Bun__showLoadedModulesToStaticTier(JSC::JSGlobalObject*);
 extern "C" JSC::EncodedJSValue Bun__StaticTier__askPlugins(JSC::JSGlobalObject*, const BunString* name, const BunString* importer, int32_t kind);
 extern "C" size_t Bun__StaticCodec__compress(const std::pair<char*, size_t>& input, std::pair<char*, size_t>&& output);
 extern "C" bool Bun__StaticCodec__expand(const std::pair<char*, size_t>& input, std::pair<char*, size_t>&& output);
@@ -188,6 +189,12 @@ extern "C" void openDevNullIfStdioIsClosed(int fd);
     char beBun[16] = "BUN_BE_BUN", self[16] = "/proc/self/exe", statistics[24] = "BUN_STATIC_STATS", command[16] = "--static-tier", fork[12] = "--bun-fork=", noOrphans[28] = "BUN_FEATURE_FLAG_NO_ORPHANS";
 } names;
 static thread_local bool awaitsEngine;
+// The engine cannot start without a few descriptors. With the system library, Natives::Processes keeps those.
+static struct {
+    int all[8];
+    unsigned count;
+    bool isSettled;
+} spareDescriptors;
 // Only the thread that has the bridge has this.
 static thread_local JSC::JSValue (*likenessOf)(JSC::JSObject*);
 static thread_local JSC::JSValue (*readerOf)(JSC::JSObject*, uint32_t);
@@ -195,6 +202,8 @@ static JSC::JSValue (*optionOf)(JSC::JSObject*, JSC::JSValue, JSC::JSValue);
 static bool (*isOrdinary)(JSC::JSObject*);
 // Only an open program has this.
 static void (*noteSource)();
+// The same goes for "observe" of engine.js.
+static JSC::JSObject* observer;
 
 // Leaves the caller's registers on its stack, calls `run` below `stack` or else in place, and returns on the stack that `run` names.
 // Calls and returns pair up, so a round trip leaves the processor's prediction of returns intact.
@@ -384,7 +393,8 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
     program = header;
     choose_layout();
     // Nor would a small heap fill one.
-    madvise((P)((HEAP + header.heap_size + MAX_SYSTEM_PAGE - 1) & -(u64)MAX_SYSTEM_PAGE), state.gap + 2 * HUGE_PAGE, MADV_NOHUGEPAGE);
+    u64 ownHeap = roundUpToMultipleOf(MAX_SYSTEM_PAGE, HEAP + header.heap_size);
+    madvise((P)ownHeap, std::min(state.gap + 2 * HUGE_PAGE + delay_of_huge_pages(), HEAP_END - ownHeap), MADV_NOHUGEPAGE);
     if (header.reads)
         plan_reads();
     else if (header.maps_by_page && (paging.watcher = open_watcher()) >= 0)
@@ -418,6 +428,8 @@ static void enterImage(decltype(&Fast::start) start)
 #endif
     if (program.has_system)
         Natives::Processes::beforeEngine();
+    for (spareDescriptors.isSettled = true; spareDescriptors.count;)
+        close(spareDescriptors.all[--spareDescriptors.count]);
     Bun::suspendFirstFaultHandler();
     awaitsEngine = true;
 }
@@ -480,6 +492,17 @@ extern "C" void Bun__StaticTier__noteSource()
 {
     if (likenessOf && noteSource)
         noteSource();
+}
+
+extern "C" void Bun__StaticTier__observe(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue object, const WTF::String& name, JSC::EncodedJSValue value)
+{
+    if (!likenessOf || !observer || observer->globalObject() != globalObject)
+        return;
+    JSC::MarkedArgumentBuffer args;
+    args.append(JSC::JSValue::decode(object));
+    args.append(JSC::jsString(globalObject->vm(), name));
+    args.append(JSC::JSValue::decode(value));
+    JSC::call(globalObject, observer, JSC::getCallData(observer), JSC::jsUndefined(), args);
 }
 
 extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue encoded)
@@ -743,6 +766,7 @@ extern "C" bool Bun__StaticTier__isPristine(JSC::EncodedJSValue) { return false;
 extern "C" void Bun__StaticTier__expectRealms(bool) {}
 extern "C" void Bun__StaticTier__noteSource() {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__hooks() { return 0; }
+extern "C" void Bun__StaticTier__observe(JSC::JSGlobalObject*, JSC::EncodedJSValue, const WTF::String&, JSC::EncodedJSValue) {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__peek(JSC::JSObject*, JSC::EncodedJSValue) { return 0; }
 extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue) {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__lastingWasmBuffer(JSC::ArrayBuffer*) { return {}; }
@@ -761,6 +785,7 @@ extern "C" uint64_t Bun__StaticTier__runEntry(JSC::JSGlobalObject*) { return 0; 
 extern "C" bool Bun__StaticTier__runTimer(JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::EncodedJSValue) { return false; }
 extern "C" bool Bun__StaticTier__runImmediates(bool, bool, bool) { return false; }
 extern "C" bool Bun__StaticTier__isRunning() { return false; }
+extern "C" bool Bun__StaticTier__wasKeptWaiting(int, double) { return false; }
 extern "C" bool Bun__StaticTier__hasFrames() { return false; }
 extern "C" void Bun__StaticTier__addFrames(JSC::JSObject*, WTF::String*, unsigned) {}
 extern "C" const char* Bun__StaticTier__workingDirectory() { return nullptr; }

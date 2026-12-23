@@ -115,9 +115,9 @@ bytes.fill(0);
 checkpoint();
 const text = await Bun.file(reading).text();
 await showLater(async () => [new Set(results).size, await Promise.all(results), text.length, /^ab+c$/.test(text)]);
-const slowly = Bun.write("fifo", new Blob(["b".repeat(2e5)]));
+const slowly = Bun.write("fifo", new Blob(["b".repeat(2e6)]));
 // It goes on while the program is busy.
-await showLater(async () => [Bun.spawnSync(["head", "-c200000", "fifo"]).stdout.length, await slowly]);
+await showLater(async () => [Bun.spawnSync(["head", "-c2000000", "fifo"]).stdout.length, await slowly]);
 
 // A call does not wait for the end of the turn because a sink does.
 await showLater(async () => {

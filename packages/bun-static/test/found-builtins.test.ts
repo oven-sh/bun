@@ -31,6 +31,27 @@ for (const flags of ["--without parts --check", "--without parts,layouts", "--wi
     async () => void (await agrees(pathOf("open.js"), flags.split(" "))),
     600_000,
   );
+for (const flags of ["--without parts --check", "--without inference"])
+  test.concurrent.skipIf(!hasTier)(
+    `the fields of a descriptor on Object.prototype with ${flags}`,
+    async () => void (await agrees(pathOf("descriptors.js"), flags.split(" "))),
+    600_000,
+  );
+for (const flags of ["--without parts", "--without inference"])
+  test.concurrent.skipIf(!hasTier)(
+    `the library ignores those fields with ${flags}`,
+    async () => void (await agrees(pathOf("library-descriptors.js"), flags.split(" "))),
+    600_000,
+  );
+for (const without of ["parts", "closed,parts", "inference"])
+  test.concurrent.skipIf(!hasTier)(
+    `the hidden properties of an error without ${without}`,
+    async () => {
+      const report = await agrees(pathOf("hidden.js"), ["--without", without]);
+      expect(report.includes("dynamic")).toBe(without !== "parts");
+    },
+    600_000,
+  );
 test.concurrent.skipIf(!hasTier)(
   "what was right as a closed program stays closed",
   async () => {

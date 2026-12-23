@@ -6,6 +6,7 @@ import type { Bridge } from "./engines";
 import { keyOf, type Arm, type Class, type Instance } from "./infer";
 import { admits, keysOf, type Keys } from "./keys";
 import { COMPUTES_MODULES, giversOfBun, isProvided, NAMES_MODULE, NAMES_VM } from "./library";
+import type { SourceMap } from "./origins";
 import { targets, type Plan } from "./plan";
 import { locate } from "./report";
 import { children, HIDDEN, isClass, isFunction, type Fn, type Node, type Var } from "./scope";
@@ -100,8 +101,9 @@ export function onlyPassesFiles({ instances, owner, inference }: Plan) {
 }
 
 /** Obfuscated code gets each name from a call. An unknown key in a variable is mostly that of a static member. */
-const mayReplacePrototype = ({ node, args: [f, key, value] }: Instr, constructed: Set<Class>) =>
-  (key.type.atoms?.includes("prototype") ?? (!!(key.type.bits & STR) && !!node.left?.property?.callee)) &&
+const mayReplacePrototype = ({ node, args: [f, key, value] }: Instr, constructed: Set<Class>, isSpelled: boolean) =>
+  (key.type.atoms?.includes("prototype") ??
+    (!!(key.type.bits & STR) && (isSpelled || !!node.left?.property?.callee))) &&
   value.type.cls.some(c => c.kind === "object" && !(c.proto && c.proto === f.type.only?.prototype)) &&
   f.type.cls.length > 0 &&
   f.type.cls.every(c => c.code && !c.code.fn.classNode && constructed.has(c));
@@ -246,6 +248,10 @@ function unfaithful(plan: Plan): [Instr, string][] {
   const constructed = new Set(
     plan.owner.keys().flatMap(i => (i.op === "new" || (i.op === "call" && i.x.super) ? i.args[0].type.cls : [])),
   );
+  const refusesPrototype = ({ arms, node }: Instr) =>
+    arms.some(arm => arm.target?.fn.name === "throwFixedPrototype") &&
+    node.left?.property?.callee?.property?.name !== "toUpperCase";
+  const spellsPrototype = /(?<![=!]= |case )"prototype\\?"(?!, \{| [=!]=| in )/.test(snapshot.source);
   const everywhere =
     (hidesGlobals && "computes the name of a global variable") ||
     spoilsEngine(snapshot) ||
@@ -354,10 +360,14 @@ function unfaithful(plan: Plan): [Instr, string][] {
     )
       out.push([i, "a pattern with a protocol of its own"]);
     const operand = i.args[0]?.type.cls ?? [];
-    if (!fn.prelude && i.op === "set" && mayReplacePrototype(i, constructed))
+    if (!fn.prelude && i.op === "set" && (mayReplacePrototype(i, constructed, spellsPrototype) || refusesPrototype(i)))
       out.push([i, "a computed key that may replace the prototype of a constructor"]);
     if (fn.prelude && misreadsRedefined(plan, i))
       out.push([i, "this use of a function whose name or length is redefined"]);
+    const changed =
+      i.op === "set" || i.op === "delete" ? i.args[0] : /,(definePropert\w+|assign)$/.test(callee) && i.args[2];
+    if (!fn.prelude && changed && snapshot.iteratorPrototypes.has(changed.type.only))
+      out.push([i, "the prototype of a built-in iterator"]);
     const unusual = !fn.prelude && unusualUse(plan, i, callee);
     if (unusual) out.push([i, unusual]);
     if (
@@ -646,6 +656,16 @@ export function caveats({ open, text, isSigned, forEngine }: Snapshot): string[]
   ].filter(text => typeof text === "string");
 }
 
+/** Only the program's own files count, since many packages could take a snapshot and never do. */
+export function caveatsOfHeap({ sources, sourcesContent }: SourceMap) {
+  const inspects = (text: string) =>
+    (text.includes("bun:jsc") && /\bheapStats\b/.test(text) && /[oO]bject(Type)?Count/.test(text)) ||
+    (text.includes("HeapSnapshot") && /\bgenerateHeapSnapshot\w*\(|["'](node:)?v8["']/.test(text));
+  return sourcesContent?.some((text, n) => text && !sources[n].includes("node_modules/") && inspects(text))
+    ? ["heap snapshots and the counts of heapStats() leave out the objects of statically compiled code"]
+    : [];
+}
+
 /** Moves the functions that have errors. Returns whether any could be moved. */
 export function moveToEngine(plan: Plan): boolean {
   const { snapshot } = plan.inference;
@@ -828,14 +848,21 @@ export function engineProgram(snapshot: Snapshot, names: Set<string>, builtins: 
   const required = [...new Set(words)].filter(isProvided);
   // The system library may leave it to the engine.
   if (snapshot.parts?.hasSystem && program.has(/\("(node:)?ws"\)/)) required.unshift("ws");
-  const givers = !snapshot.realm.__mentions.gifts ? undefined : snapshot.parts?.hasSystem ? [] : giversOfBun(program);
+  const givers = !snapshot.realm.__mentions.gifts
+    ? undefined
+    : snapshot.parts?.hasSystem
+      ? []
+      : [...giversOfBun(program)];
+  if (program.has(/\b[Ff]ormData\b/)) givers?.push("FormData");
+  // Those of TOML and JSON5 keep no wrappers, so a copy would take more memory.
+  const readers = program.has(/\bBun\.YAML\.stringify\b/) ? ["Bun.YAML.stringify"] : [];
   const open = snapshot.open ? openSource(snapshot, builtins) : undefined;
   // The system library has streams of its own, but for those of a worker.
   const getsStreams =
     !snapshot.parts?.hasSystem || (program.has("worker_threads") && program.has(/\bstd(out|err): ?(true|!0)/));
   const usesOperators = !getsStreams || !mayUseOperators(program) ? 0 : mayOperateOnPipes(program) ? 2 : 1;
   const roots = [...names];
-  return JSON.stringify({ roots, required, hasPlugins, usesOperators, units, givers, open } satisfies Bridge);
+  return JSON.stringify({ roots, required, hasPlugins, usesOperators, units, givers, readers, open } satisfies Bridge);
 }
 
 /** An index of an array may come as text, from a match for one. The name of a method is mostly spelled. */

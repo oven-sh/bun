@@ -123,7 +123,10 @@ function printInterface(printer, o) {
     case "FormData":
       return (printer.withQuotedKeys(o.toJSON()), true);
     case "URLSearchParams": {
-      const json = Object.defineProperty({ ...o.toJSON() }, Symbol.toStringTag, { value: "URLSearchParams" });
+      const json = Object.defineProperty({ ...o.toJSON() }, Symbol.toStringTag, {
+        __proto__: null,
+        value: "URLSearchParams",
+      });
       return (printer.withQuotedKeys(json), true);
     }
     case "Blob":

@@ -219,6 +219,7 @@ class TCPSocket {
     staysOpen || this.#tail ? this.#update() : this.#close();
   }
   #onTimeout() {
+    if ($sys.wasKeptWaiting(this.#fd, this.#timeout * 1000)) return this.#startTimer();
     const wasSending = this.#tail;
     this.#call("timeout", this);
     if (wasSending && this.#tail) this.#reset(ETIMEDOUT, "write");

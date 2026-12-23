@@ -2,7 +2,6 @@
 //
 // What the frame would keep is then in variables. The generator is only made if the program could see it, or if it has to be closed.
 
-import { isKeep } from "../lower";
 import type { RegInstr } from "../ssa";
 import type { Flow } from "./flow";
 import { isDelegatedStep } from "./futures";
@@ -32,7 +31,7 @@ export function canRunInLoop(generator: Flow, ways: number) {
     generator.usersOf(dst).some(i => i.op === "call" && i.args[0] === dst && i.args[1] === args[0]);
   const readsFrame = ({ op, args }: RegInstr) =>
     args.includes(generator.lowering.frame) && !/^(store|forget|resume|suspend)$/.test(op);
-  const needsFrame = (i: RegInstr) => isKeep(i) || readsFrame(i) || isDelegatedStep(generator, i) || keepsMethod(i);
+  const needsFrame = (i: RegInstr) => readsFrame(i) || isDelegatedStep(generator, i) || keepsMethod(i);
   return (
     !!generator.resume &&
     generator.kept.length * ways <= MAX_WAYS &&

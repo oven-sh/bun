@@ -14,10 +14,21 @@ class ResolveMessage extends Error {
         : `Cannot find module '${specifier}'\nRequire stack:\n- ${referrer}`,
     );
     [this.#specifier, this.#referrer, this.#kind] = [specifier, referrer, kind];
-    Object.defineProperty(this, "stack", { value: this.toString(), writable: true, configurable: true });
+    Object.defineProperty(this, "stack", {
+      __proto__: null,
+      value: this.toString(),
+      writable: true,
+      configurable: true,
+    });
     const code = kind === "import-statement" ? "ERR_MODULE_NOT_FOUND" : "MODULE_NOT_FOUND";
     for (const [key, value] of Object.entries({ code, message: this.message }))
-      Object.defineProperty(this, key, { value, writable: true, enumerable: true, configurable: true });
+      Object.defineProperty(this, key, {
+        __proto__: null,
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
   }
   static {
     $loggedTextOf = error =>
@@ -122,9 +133,12 @@ function requireFor(referrer, real) {
   for (const key of ["cache", "extensions", "main"]) {
     const get = () => (key === "cache" ? cacheOf(real) : real()[key]);
     const set = value => void (real()[key] = value);
-    Object.defineProperty(above, key, { get, set, enumerable: true, configurable: true });
+    Object.defineProperty(above, key, { __proto__: null, get, set, enumerable: true, configurable: true });
   }
-  Object.defineProperties(load, { name: { value: "bound require" }, length: { value: 1 } });
+  Object.defineProperties(load, {
+    name: { __proto__: null, value: "bound require" },
+    length: { __proto__: null, value: 1 },
+  });
   return Object.setPrototypeOf(load, above);
 }
 $provideLazily("node:module.builtinModules", () => [...BUILTINS]);
@@ -163,7 +177,9 @@ function newMeta() {
       return (load ??= requireFor(import.meta.path, () => real().require));
     },
   };
-  const added = Object.create(null, { [Symbol.toStringTag]: { value: "ImportMeta", configurable: true } });
+  const added = Object.create(null, {
+    [Symbol.toStringTag]: { __proto__: null, value: "ImportMeta", configurable: true },
+  });
   const holderOf = key =>
     key in added ? added : key in members ? members : $prelude.engineLeads() ? real() : Object.prototype;
   return new Proxy(added, {

@@ -18,7 +18,7 @@ import {
   type Instance,
   type Step,
 } from "../infer";
-import { evaluates } from "../library";
+import { evaluates, mayEvaluate, MIRRORED } from "../library";
 import { DENSE, hasDirective, implicitVar, type Code } from "../lower";
 import { children, HIDDEN, isFunction, PRIVATE, type Fn, type Node } from "../scope";
 import { isHidden, type Changes, type Key, type Snapshot } from "../snapshot";
@@ -41,6 +41,7 @@ const OPERATORS = new Set(["binary", "tonumber", "tostring", "lt", "le", "gt", "
 /** Built-ins that change their first argument. */
 const CHANGERS = /^(definePropert(y|ies)|assign|set|deleteProperty|setPrototypeOf|freeze)$/;
 
+const OF_NETWORK = /^(globalThis|(node:)?(net|tls|https?|http2|_http_agent|dgram|dns(\/promises)?))$/;
 const DEFINED_IN_TEXT = /\bdefineProperty\((?<=['"`].{0,200})[^,\n]*, *\\?["'](\w+)/g;
 const DELETED_IN_TEXT = /\bdelete (?<=['"\x60].{0,200})[\w.]+\.(\w+)/g;
 const ITERATOR_PROTOTYPE = /getPrototypeOf\((\[[^\]]*\]|new \w+Array\b[^.[]*)[.[]|\(\)\.__proto__/;
@@ -110,6 +111,8 @@ export class OpenInference extends Inference {
   #isSpelled = (name: string) => this.#spelled.has(name) || this.snapshot.words.has(name);
   /** The members of built-ins that code in a string seems to assign, if there is such code. */
   #changedByText?: Set<Key>;
+  /** The keys of MIRRORED, if the engine may run code that the build has not seen. */
+  #mirrored?: Set<Key>;
   #unspelled = new Map<string, unknown[]>();
 
   /** `changed` is what an earlier snapshot has seen the program do to built-ins. */
@@ -130,6 +133,8 @@ export class OpenInference extends Inference {
           ),
         ),
       );
+    if (!snapshot.parts && (mayEvaluate(snapshot.text.own) || snapshot.text.own.has(/"(node:)?vm"/)))
+      this.#mirrored = new Set(["fetch", ...MIRRORED().flatMap(([, keys]) => keys)]);
     if (snapshot.text.has(HIDDEN)) throw new Error(`unsupported: a name that begins with ${HIDDEN}`);
     const add = (name: string, kind: Class["kind"], facts: Partial<Class> = {}) =>
       Object.assign(super.class(name, name, kind, null), { dynamic: true, definite: [], ordered: [] }, facts);
@@ -414,6 +419,13 @@ export class OpenInference extends Inference {
     if (changes && isDynamic(i.args[0].type) && !i.args[0].type.only && !i.x && keyOf(i.args[1]) !== undefined)
       if (i.node.left?.object?.type !== "ThisExpression") this.write(this.#stored(keyOf(i.args[1])!), UNDEFINED);
     const method = i.op === "call" ? i.node.callee?.property?.name : undefined;
+    // The iterators of run time do not inherit from what the build has found.
+    if (
+      (changes || CHANGERS.test(method)) &&
+      !this.current.fn.prelude &&
+      this.snapshot.iteratorPrototypes.has(i.args[changes ? 0 : 2]?.type.only)
+    )
+      this.snapshot.refuse("changing a built-in");
     const defined = method === "defineProperty" && i.args[3] && !i.args[2].type.only && keyOf(i.args[3]);
     if (defined) this.write(this.#stored(defined), UNDEFINED);
     const note = (only: unknown, n: number) => {
@@ -485,7 +497,9 @@ export class OpenInference extends Inference {
     // A prototype that reflection has found is no constant.
     const disturbs = likely(i.args[at])
       ? isGuarded(guards.get(likely(i.args[at])))
-      : (key === "next" || key === "return") && (this.#findsIterators ??= this.snapshot.text.has(ITERATOR_PROTOTYPE));
+      : (key === "next" || key === "return" || (key === undefined && !!name && !!(name.type.bits & T.STRING))) &&
+        ((this.#findsIterators ??= this.snapshot.text.has(ITERATOR_PROTOTYPE)) ||
+          (!this.current.fn.prelude && this.#climbedTo(base(i.args[at]), true).length > 0));
     if (disturbs) this.write(this.#oddArrays, UNDEFINED);
     const views = T.kindPart(t, "%typed", true).cls;
     const isProtocol = key === "constructor" || key === "__proto__" || key === Symbol.iterator;
@@ -520,6 +534,7 @@ export class OpenInference extends Inference {
       return true;
     if (this.#changedByText && (this.#changedByText.has(key) || (o === this.snapshot.realm && !(key in (o as object)))))
       return true;
+    if (this.#mirrored?.has(key) && OF_NETWORK.test(`${this.snapshot.paths.get(o)?.[0]}`)) return true;
     // Programs patch these far more often, and gain little from a constant.
     const isHost = this.snapshot.standIns.has(o) || this.snapshot.hosts.has(o);
     return (isHost && isAliased) || ((isHost || isAliased) && this.read(this.#stored(key)) !== NEVER);
@@ -534,6 +549,18 @@ export class OpenInference extends Inference {
     if (this.mayChange(o, key)) return;
     this.folded.get(o)?.add(key) ?? this.folded.set(o, new Set([key]));
     return this.snapshot.properties(o).get(key)?.value;
+  }
+  #runsText?: boolean;
+  #definedKeys?: Set<Key>;
+  /** Neither the source nor a built-in seems to have such a member, so it comes from a computed key or from a string. */
+  #isDefinedNowhere(key: Key) {
+    const { parts, source, library } = this.snapshot;
+    if (parts || typeof key !== "string") return false;
+    this.#definedKeys ??= new Set([
+      ...(source.match(/(?<![\w$.])[\w$]+(?=[:(,\n]| })|(?<=\.)[\w$]+(?= = )/g) ?? []),
+      ...library.values().flatMap(members => Object.keys(members)),
+    ]);
+    return !this.#definedKeys.has(key);
   }
   protected override lookupInBuiltin(start: any, key: Key, arm?: Arm, ownOnly?: boolean): Step[] {
     const { snapshot } = this;
@@ -553,7 +580,15 @@ export class OpenInference extends Inference {
     // Calling what is not there would only throw, so the program may well have added it.
     const isCalled = this.instr.node?.callee?.property?.name === key;
     const isOfPrimitive = PRIMITIVES.some(name => snapshot.realm[name].prototype === start);
-    if ((isCalled && isOfPrimitive) || ((isCalled || start?.prototype) && this.read(this.#stored(key)) !== NEVER)) {
+    const isWanted =
+      isCalled ||
+      (this.instr.node?.parent?.operator === "typeof" &&
+        (this.#runsText ??= !!this.#changedByText || snapshot.text.has("runInThisContext")));
+    if (
+      (isWanted && this.#isDefinedNowhere(key)) ||
+      (isCalled && isOfPrimitive) ||
+      ((isCalled || start?.prototype) && this.read(this.#stored(key)) !== NEVER)
+    ) {
       const { keys, slot } = this.#changesOf(start);
       (keys.add(key), this.wake(slot), this.fail("a changed built-in", arm));
     }

@@ -198,7 +198,7 @@ describe.concurrent.skipIf(!described.includes("INTERFACE"))("mitigations", () =
           struct sock_fprog program = { 4, filter };
           if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program)) _exit(9);
         }`,
-      "large.c": `int getpagesize(void) { return 65536; }`,
+      "large.c": `int getpagesize(void) { return 262144; }`,
     });
     for (const name of ["old", "large"]) await run(cwd, ["cc", "-shared", "-fPIC", `${name}.c`, "-o", `${name}.so`]);
     await build(cwd, "main.js");

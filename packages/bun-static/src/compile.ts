@@ -25,6 +25,7 @@ import { product } from "./dist";
 import { Emitter, ENTRIES } from "./emit";
 import {
   caveats,
+  caveatsOfHeap,
   engineSource,
   exposesHash,
   IGNORED_RULES,
@@ -415,7 +416,9 @@ export async function compileProgram(entry: string, signatures: string, options:
   const isSmall = bundle.source.length <= SMALL_SOURCE;
   const allowsParts = wantsParts || !(movesCode || options.without?.includes("parts") || (wantsOpen && isSmall));
   const allowsSystem = allowsParts && !refusesSystem(options);
-  const wantsSystem = allowsSystem && (wantsParts || forSystem || !isSmall || options.execArgv?.length);
+  // Only the system library adds the static heap to these.
+  const weighsHeap = isSmall && bundle.source.includes('"bun:jsc"') && /\bheapSize\b/.test(bundle.source);
+  const wantsSystem = allowsSystem && (wantsParts || forSystem || weighsHeap || !isSmall || options.execArgv?.length);
   const asked: Made = {};
   const usesSystem = allowsSystem && !wantsSystem && needsSystemLibrary(bundle.source, wholeLibrary(options), asked);
   const computing = usesSystem ? planIfComputing(bundle, signatures, options, asked) : undefined;
@@ -913,16 +916,18 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
     }
     if ("toPrebuild" in result && result.toPrebuild) {
       progress("wrote the executable");
-      const slow = await prebuild(
+      const { slow, caveats } = await prebuild(
         file,
         result.image.reduce((size, bytes) => size + bytes.length, 0),
         result.toPrebuild,
         { ...given, verify: given.verify || !!given.record },
       );
       result.summary = slow.map(name => `${name} ${OUT_OF_TIME}\n`).join("") + result.summary;
+      if (!given.without?.includes("caution")) result.caveats.push(...caveats);
       progress("evaluated the declarations");
     }
-    result.caveats.push(...caveatsOfListings(result, given.assets));
+    if (result.origins) result.caveats.push(...caveatsOfHeap(result.origins.map));
+    result.caveats.push(...(result.warnings ?? []), ...caveatsOfListings(result, given.assets));
     finish?.();
     renameSync(file, outfile);
     const workers = startsItself ? [...new Set([...result.workers, realpathSync(entry)])] : result.workers;

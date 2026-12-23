@@ -19,13 +19,16 @@ import {
   typeIn,
   type Request,
 } from "./file";
-import { subpathsOf } from "./subpaths";
+import { filesBefore, patchesIn } from "./patches";
+import { bareNamesOf } from "./subpaths";
 
 export interface Host {
   entry: string;
   /** What `Bun.main` is at run time. */
   script: string;
   readsDisk: boolean;
+  /** `--allow-code-from-disk` */
+  runsDisk: boolean;
   /** Edits the paths of workers and data, and what a package computes. */
   reveal(path: string, text: string): string;
   /** Embeds a file, and gives its path at run time. */
@@ -194,7 +197,7 @@ export class Graph {
     for (const file of this.files.filter(file => file.isOwn && file.origins))
       for (const kind of ["import", "require"] as const)
         if ((kind === "import" ? file.computedImports : file.loaders).length)
-          for (const name of subpathsOf(file.path, contents))
+          for (const name of bareNamesOf(file.path, contents, kind === "require"))
             if (!this.guesses.get(file)?.some(other => other.name === name && other.kind === kind))
               this.guesses.getOrInsert(file, []).push({ name, kind, target: await this.#follow(file, { name, kind }) });
     const isRead = new Set(this.files.map(file => file.path));
@@ -241,7 +244,7 @@ export class Graph {
     const requests = [...file.requests, ...(this.guesses.get(file) ?? [])];
     return requests.flatMap(({ kind, target }) => (kinds.includes(kind) && target.format !== "host" ? target : []));
   }
-  /** By built-in module, the members that the program's own files may replace before its first import copies them. */
+  /** By built-in module, the members that the program may replace before its first import copies them. */
   findReplaced() {
     const replaced = new Map<string, Set<string>>();
     if (this.spells(/syncBuiltinESMExports/)) return replaced;
@@ -256,6 +259,20 @@ export class Graph {
         if (kind === "require" && node && target.format === "host" && isBuiltin(`node:${hostName(target)}`))
           for (const key of keysStoredIn(node))
             if (key !== "default") replaced.getOrInsert(hostName(target), new Set()).add(key);
+    const required = files.flatMap(file =>
+      file.requests.filter(r => r.kind === "require" && r.target.format === "host"),
+    );
+    const modules = new Set(required.map(({ target }) => hostName(target)));
+    const known = new Map<string, Set<File>>();
+    const before = (module: string) =>
+      filesBefore(
+        files.filter(file => file.requests.some(r => r.kind === "statement" && hostName(r.target) === module)),
+        this.entry,
+        (file, kinds) => this.targetsOf(file, ...(["statement", "require", "import"] as const).slice(0, kinds)),
+      );
+    for (const file of files.filter(file => file.origins))
+      for (const [module, key] of patchesIn(file.text, modules))
+        if (known.getOrInsertComputed(module, before).has(file)) replaced.getOrInsert(module, new Set()).add(key);
     for (const file of replaced.size ? files : [])
       for (const { kind, target } of file.requests)
         if (kind === "import" || (kind === "statement" && eager.has(file))) replaced.delete(hostName(target));
@@ -330,7 +347,9 @@ export class Graph {
   findFlat(twins: Map<File, File>) {
     const { entry, files } = this;
     const order = inOrder([entry]).filter(file => file.format === "esm");
-    const required = withDependencies(files.flatMap(file => this.targetsOf(file, "require")));
+    const deferred = files.flatMap(file => file.requests.flatMap(r => (r.isDeferred ? r.target : [])));
+    if (deferred.length && order.some(file => file !== entry && (file.awaits || file.disposes))) return new Set<File>();
+    const required = withDependencies([...deferred, ...files.flatMap(file => this.targetsOf(file, "require"))]);
     const imported = withDependencies(files.flatMap(file => this.targetsOf(file, "import")));
     // A module that waits holds up only those that import it, and not around a cycle.
     const awaitedBy = (file: File) => file.dependencies.filter(other => order.indexOf(other) < order.indexOf(file));

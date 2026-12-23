@@ -260,7 +260,8 @@ class MessagePort extends EventTarget {
 /** So that the engine refuses to clone it. */
 function makeRealChannel() {
   const real = constructInEngine(MessageChannel, MessageChannel, []);
-  for (const key of ["port1", "port2"]) Object.defineProperty(real, key, { value: this[key], configurable: true });
+  for (const key of ["port1", "port2"])
+    Object.defineProperty(real, key, { __proto__: null, value: this[key], configurable: true });
   return withOwnProperties(real, this);
 }
 class MessageChannel {

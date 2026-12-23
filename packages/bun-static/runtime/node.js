@@ -200,6 +200,7 @@ Object.assign(HOST.Buffer, {
   concat: function concat(list, length) {
     "use factory";
     if (!$is(list, "array")) return hostOnly(onBytes(concat, Buffer, list, length));
+    if ($isSparse(list)) SPARSE.limit(list);
     if (__open && !$isRegular(list)) list = itemsOnce(list);
     let total = 0;
     for (let i = 0; i < list.length; i++) {
@@ -471,16 +472,31 @@ provide("", {
 
 // node:path
 
-function normalizedParts(path, keepsParents) {
+function addPathParts(parts, path, keepsParents) {
   "use shared";
-  const parts = [];
   for (const part of path.split("/"))
     if (part !== "..") part && part !== "." && parts.push(part);
     else if (parts.length && parts.at(-1) !== "..") parts.pop();
     else if (keepsParents) parts.push(part);
+}
+/** A list of all of its parts could take many times its size. */
+function addPartsOfLongPath(parts, path, keepsParents) {
+  "use shared";
+  "use rare";
+  for (let from = 0, end = 0; end >= 0; from = (end + 1) | 0) {
+    end = path.indexOf("/", from + 65536);
+    needRoomToGrow(16 * parts.length);
+    addPathParts(parts, path.slice(from, end < 0 ? path.length : end), keepsParents);
+  }
+}
+function normalizedParts(path, keepsParents) {
+  "use shared";
+  const parts = [];
+  if (path.length > 65536) addPartsOfLongPath(parts, path, keepsParents);
+  else addPathParts(parts, path, keepsParents);
   return parts;
 }
-// Undefined during the build, and for a path that is long or not Latin-1.
+// Undefined during the build, and for a path that is not Latin-1.
 const tidiedPath = (path, resolves) => undefined;
 __native(tidiedPath, (path, resolves) => $c_path_tidied(path, resolves));
 const pathBetween = (from, to) => undefined;

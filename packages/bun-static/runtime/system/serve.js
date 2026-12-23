@@ -51,7 +51,7 @@ function certificatesOf(tls) {
     const name = options.serverName ?? options.servername ?? "";
     if (!(options.cert || options.certFile)) return;
     if (!isText(name) || name.includes("\0") || (certificates.length && !name)) return;
-    const context = require("./contexts").contextFor(options, true, true, [...contextsInUse.values()].flat());
+    const context = require("./contexts").contextFor(options, true, true, () => [...contextsInUse.values()].flat());
     for (const key in options) options[key] = snapshotOf(options[key]);
     if (!context) return;
     certificates.push({ context, name, options });
@@ -339,7 +339,7 @@ function exchangeOf(request, complaint) {
 }
 function requestFor(listener, input, init) {
   if (input instanceof Request) return input.bodyUsed ? new Request(input) : Request.prototype.clone.call(input);
-  const text = $isObject(input) ? URL.parse(input)?.href : input;
+  const text = $isObject(input) ? $prelude.hrefFor(input) : input;
   if (!isText(text)) {
     const type = input === null ? "null" : typeof input;
     throw invalid(

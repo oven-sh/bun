@@ -33,7 +33,7 @@ static B has_one_owner(P p) { return has_bit(lone_bits, P_R(p)); }
 // What the build has allocated lies below.
 INLINE R first_own(void) { return i64_max(first_own_page, FIRST_PAGE) << PAGE_BITS; }
 // Of the strings, only views lead anywhere.
-INLINE B has_no_references(const Page& page) { return page.size ? HAS_PARTS && page.bin < BINS && page.size != VIEW_SIZE : page.is_string || page.is_bytes; }
+INLINE B has_no_references(const Page& page) { return page.size ? HAS_PARTS ? page.bin < BINS && page.size != VIEW_SIZE : is_span(page) : page.is_string || page.is_bytes; }
 INLINE u8* card_of(u64 p) { return (u8*)CARDS + p / CARD; }
 // In the image or the build.
 static B was_written(u64 p) { return *card_of(p) | earlier_cards[p / CARD]; }
@@ -69,7 +69,7 @@ static i64 filled_holes;
 static i64 grace;
 // Before the heap takes another page. If many holes have been filled, a collection is worth its time already. They alone never cause one.
 INLINE void count_holes(void) {
-  if (filled_holes > 0 && until_collection > 0 && !grace) until_collection -= i64_min(std::exchange(filled_holes, 0) * thrift / 256, until_collection);
+  if (filled_holes > 0 && until_collection > 0 && !grace) until_collection -= i64_min(std::exchange(filled_holes, 0) * (ceiling_bytes ? 256 : thrift) / 256, until_collection);
 }
 static Page* next_page(u32 bin) {
   Page* page = &state.pages[partial[bin]];
@@ -156,6 +156,7 @@ static void end_runs(void) {
   for (u32 bin = 0; bin < ALL_BINS; bin++)
     if (Run run = std::exchange(state.runs[bin], {}); run.free) SWEPT(*state.current[bin]) = run.first % PAGE + __builtin_ctzl(run.free) * run.size;
 }
+#include "spans.h"
 RARE void recycle_wiped(P p) { recycle((P)memset(p, 0, PAGE_OF(p)->size)); }
 static void forget_storage(P p) {
   if (is_collecting || (u64)p < first_own()) return;
@@ -164,6 +165,7 @@ static void forget_storage(P p) {
   u32 cell = page->size ? P_R(p) : page->head << PAGE_BITS;
   B is_marked = (unfence(p), unmark(cell));
   if (STRESSING && page->size && !is_marked) memset(p, 0xdb, page->size);
+  if (UNLIKELY(is_span(*page))) return drop_in_span(p, is_marked);
   if (page->size) return is_marked || census ? (void)0 : LIKELY(!is_prebuilding) ? recycle(p) : zones ? (void)0 : recycle_wiped(p);
   IS_BULK(*PAGE_OF(cell)) ? (is_marked ? marked_bulk : young_bulk) -= size_of_cell(cell) : until_collection += size_of_cell(cell);
   state.allocated -= size_of_cell(cell), free_pages(page->head, PAGE_OF(cell)->count);
@@ -206,8 +208,10 @@ static struct Overflow { Overflow* next; u64 size; }* scratch_overflow;
 struct Scratch {
   static void* malloc(size_t size) {
     if (size = (size + 15) & -16; scratch_used + size <= SCRATCH_SIZE) return scratch + std::exchange(scratch_used, scratch_used + size);
-    return size += sizeof(Overflow), (scratch_overflow = new (map_room(size)) Overflow { scratch_overflow, size }) + 1;
+    return blank(size);
   }
+  // Zeros that take no memory until they are written to.
+  static void* blank(size_t size) { return size += sizeof(Overflow), (scratch_overflow = new (map_room(size)) Overflow { scratch_overflow, size }) + 1; }
   static void release(void) {
     advise((u64)scratch + SEGMENT, (u64)scratch + std::exchange(scratch_used, 0), MADV_DONTNEED);
     while (Overflow* last = scratch_overflow) scratch_overflow = last->next, munmap(last, last->size);
@@ -217,6 +221,11 @@ struct Scratch {
   static void free(void*) {}
   static constexpr size_t nextCapacity(size_t capacity) { return 2 * capacity; }
 };
+// The bits of large cells are mostly in pages that have never been written to.
+OUTLINE void clear_sparingly(u64* from, u64* to) {
+  for (u64* end; from < to; from = end)
+    if (end = std::min(to, (u64*)(((u64)from | 4095) + 1)); *from || memcmp(from, from + 1, 8 * (end - from - 1))) memset(from, 0, 8 * (end - from));
+}
 template<typename T> using List = WTF::Vector<T, 0, WTF::CrashOnOverflow, 64, Scratch>;
 INLINE B is_indexed(P p) { return is_dynamic(p) ? TAG(p) >= ARRAY_TAG : TAG(p) < program.tags && OUTLINE_OF(p).element_size; }
 static B has_only_numbers(P p) { return is_indexed(p) && (is_dynamic(p) ? TAG(p) >= I8_TAG : !OUTLINE_OF(p).element_steps); }
@@ -304,9 +313,14 @@ struct Marker {
   // Those of the gap would only take memory.
   u64* cleared(u64* bits) {
     if (low < first_own()) memset((P)bits + HEAP / GRANULE / 8, 0, program.heap_size / GRANULE / 8);
-    return memset((P)bits + first_own() / GRANULE / 8, 0, (page_top * PAGE - first_own()) / GRANULE / 8), bits;
+    u64 *from = bits + first_own() / GRANULE / 64, *to = bits + page_top * PAGE / GRANULE / 64;
+    return UNLIKELY(has_little_memory) && to - from > 1 << 17 ? clear_sparingly(from, to) : (void)memset(from, 0, 8 * (to - from)), bits;
   }
-  u64* new_bits(void) { return cleared((u64*)Scratch::malloc((page_top * PAGE - low) / GRANULE / 8) - low / GRANULE / 64); }
+  u64* new_bits(void) {
+    u64 size = (page_top * PAGE - low) / GRANULE / 8, skipped = low / GRANULE / 64;
+    // The collection that is to make room must not be what uses it up.
+    return has_little_memory && size > 1 << 20 ? (u64*)Scratch::blank(size) - skipped : cleared((u64*)Scratch::malloc(size) - skipped);
+  }
 
   B is_young(void) { return !(reason & FULLY); }
   // Whether it takes pains to guess less. A small heap has not leaked much yet.
@@ -969,8 +983,34 @@ INLINE Usage age_survivors(u64 n, u32 reason) {
   }
   return state.pages[n].has_young = cells.young, cells;
 }
+// Takes its last page, and returns its first.
+OUTLINE u64 sweep_span(Marker& m, u64 last, Usage& usage) {
+  u64 size = state.pages[last].size, count = span_pages(size), first = last + 1 - count;
+  u32& alive = live_cells_of_span(first);
+  if (!alive || !m.is_young() || (HAS_PARTS && std::any_of(state.pages + first, state.pages + last + 1, [](Page& page) { return page.has_young; }))) {
+    for (u64 n = first; HAS_PARTS && n <= last; n++) {
+      Usage cells = age_survivors(n, m.reason);
+      usage.newcomers += cells.newcomers * size, usage.young += cells.young * size;
+    }
+    u32 found = 0, older = 0;
+    for (u64 cell = (last + 1) * PAGE; cell > first * PAGE;)
+      cell -= size, found = 2 * found + has_bit(live_bits, cell), older = 2 * older + (HAS_PARTS || m.is_young() || has_bit(older_bits, cell));
+    alive = found, usage.newcomers += std::popcount(found & ~older) * size;
+  }
+  u64 live = std::popcount(alive) * size;
+  for (P p = PAGE_START(first); STRESSING && p < PAGE_START(last + 1); p += size) if (!has_bit(live_bits, P_R(p))) memset(p, 0xdb, size), HEADER(p) = 0;
+  if (!live) return free_pages(first, count), first;
+  if (live < count * PAGE) vector_push(&spans_for(size).partial, first);
+  u64 purged = 0;
+  if (2 * live <= count * PAGE) {
+    sparse_spans.free_pages += count - live / PAGE, purged = std::popcount(purged_cells_of_span(first) & ~alive) * size;
+    if (live + purged < count * PAGE) vector_push(&sparse_spans.firsts, first);
+  }
+  return usage.live += live, usage.used += count * PAGE - purged, first;
+}
 static Usage sweep_pages(Marker& m) {
-  Usage usage {};
+  Usage usage {}, of_spans {};
+  close_spans();
   allocate_from(first_own() / PAGE), young_bulk = marked_bulk = 0;
   if (shelf.text) shelf.text = shelf.evictable = 0;
   std::ranges::fill(partial, 0), std::ranges::fill(state.current, &no_page), std::ranges::fill(state.free, 0);
@@ -984,10 +1024,15 @@ static Usage sweep_pages(Marker& m) {
       Usage cells = HAS_PARTS ? age_survivors(n, m.reason) : Usage {};
       if (head.used != FOREVER && !has_bit(live_bits, n * PAGE)) { free_pages(n, head.count); continue; }
       if (HAS_PARTS && head.is_string) shelf.text += size, shelf.evictable += (head.used == EVICTABLE) * size;
+      if (size <= MAX_MEDIUM && has_no_references(head)) medium_pages += head.count;
       if (!cells.newcomers) IS_BULK(head) = false;
       if (!IS_BULK(head)) usage.newcomers += cells.newcomers * size, usage.young += cells.young * size;
       IS_BULK(head) ? marked_bulk += size : (usage.used += size, usage.live += size);
       continue;
+    }
+    if (UNLIKELY(page.size >= MIN_MEDIUM)) {
+      if (is_span(page)) { n = sweep_span(m, n, of_spans); continue; }
+      medium_pages += !!page.used;
     }
     u32 swept = std::exchange(SWEPT(page), 0);
     if (swept || page.has_young || !m.is_young()) {
@@ -1002,7 +1047,8 @@ static Usage sweep_pages(Marker& m) {
     if (page.used * page.size <= PAGE - (is_prebuilding ? page.size : i64_max(page.size, PAGE / (HAS_PARTS ? 16 : 4)))) page.next = std::exchange(partial[page.bin], n);
   }
   if (HAS_PARTS && zones) zones->after_sweep();
-  return usage;
+  if (!doubts) after_sweeping_spans();
+  return { usage.live + of_spans.live, usage.used + of_spans.used, usage.newcomers + of_spans.newcomers, usage.young + of_spans.young };
 }
 
 // The next collection is of that kind once this many bytes are marked.
@@ -1019,6 +1065,10 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   i64 room = (PAGE_LIMIT - FIRST_PAGE - state.used_pages) * PAGE;
   i64 before = std::exchange(marked_bytes, usage.live), young = allowance - until_collection;
   i64 allocated = young + i64_max(filled_holes, 0);
+  // It only pays for what stays. A full collection may hide the growth.
+  NO_ROOT u8 frugal_rounds;
+  frugal_rounds = usage.live > (has_little_memory ? 8 : 48) << 20 && 8 * (usage.live - before) > allocated ? 2 : frugal_rounds - !!frugal_rounds;
+  is_frugal = !is_prebuilding && !has_finished && (STRESSING ? stress.seed % 3 == 1 : frugal_rounds || ceiling_bytes);
   grace = 0;
   // A cache of the build that is replaced leaves the heap about twice as large, and no more.
   // So the work of the full collections pays for a complete one too, which then earns the heap no more room than they do.
@@ -1040,8 +1090,7 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   until_collection = allowance = i64_max(allowance, (2 << HAS_PARTS) * (state.stack_top - (u64)__builtin_frame_address(0)));
 }
 OUTLINE void mark_and_sweep(u32 reason) {
-  // How many of the unique bodies and the permanent cells have been there since one epoch has ended, and since two have.
-  static struct Counts { u64 bodies, permanent; } once, twice;
+  Survivors &once = survived_once, &twice = survived_twice;
   B is_due = (HAS_PARTS ? old_bytes() + is_growing * (allowance - until_collection) > full_at : is_full_due(reason)) || (STRESSING && stress.seed && !stress.below(8));
   is_due |= trimmed_bytes > (4 << 20) + 2 * full_work;
   if ((reason & FOR_OWNERS && settling_work <= 0) || (is_due && !(program.tours && leaves_to_tour(reason)))) reason |= FULLY;
@@ -1058,12 +1107,12 @@ OUTLINE void mark_and_sweep(u32 reason) {
   fit_mark_stack(), recall_ages();
   Marker m { low, page_top * PAGE - low + 1, reason };
   auto clear = [&](u64* bits) { m.cleared(bits); };
-  is_collecting = true, collections++, end_runs(), age_view_index();
+  is_collecting = true, collections++, end_runs(), close_spans(), age_view_index();
   std::ranges::fill(dropped_boxes, 0), empty_region();
   if (!m.is_young()) HAS_PARTS ? (void)0 : std::swap(live_bits, older_bits), clear(live_bits);
   else if (HAS_PARTS) review_survivors(reason & AGAIN);
   if (is_touring) m.is_young() ? copy_cards() : end_tour(m);
-  Counts old = !m.is_young() ? Counts {} : reason & AGAIN ? twice : once;
+  Survivors old = !m.is_young() ? Survivors {} : reason & AGAIN ? twice : once;
   if (reason & FOR_OWNERS) clear(lone_bits);
   if (reason & MOVING) Mover::loosen_pages(reason);
   auto& [debt, gain] = sifting[m.is_young()];
@@ -1122,6 +1171,14 @@ OUTLINE void mark_and_sweep(u32 reason) {
   if (HAS_PARTS && !is_prebuilding && !has_finished) purge_surplus(used_before, reason);
   else if (is_purge_due()) purge();
 }
+// Takes the bytes that were in use before the collection.
+RARE void stay_below_ceiling(i64 before) {
+  NO_ROOT i64 live, room;
+  i64 least = marked_bytes / 32 + (1 << 20);
+  if (is_pressed) live = marked_bytes, room = i64_max(i64_max(!!ceiling_bytes * room, before - live) * 3 / 4, least);
+  if (was_full) ceiling_bytes = marked_bytes < live * 3 / 4 ? 0 : i64_max(live + room, marked_bytes + least);
+  if (i64 excess = until_collection - i64_max(ceiling_bytes - marked_bytes, least); ceiling_bytes && excess > 0) allowance -= excess, until_collection -= excess;
+}
 OUTLINE void collect(u32 reason) {
   // The frames on the engine's stack are not searched.
   if (is_collecting || (u64)__builtin_frame_address(0) >= HEAP) return;
@@ -1130,9 +1187,14 @@ OUTLINE void collect(u32 reason) {
   auto find_errno = __errno_location;
   asm("" : "+r"(find_errno));
   int error = *find_errno();
-  if (has_cleared_pieces) reason |= FULLY;
+  if (has_cleared_pieces | is_pressed | is_relieving_both || (ceiling_bytes && marked_bytes > ceiling_bytes)) reason |= FULLY;
+  // In pages, since it is on the stack.
+  u32 before = i64_max(marked_bytes + allowance - until_collection, 0) / PAGE;
   INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason);
+  if (UNLIKELY(ceiling_bytes | is_pressed)) stay_below_ceiling(before * PAGE);
   if (program.piece_count && !has_finished) clear_dead_pieces();
+  if (UNLIKELY(is_pressed)) end_pressure();
+  else if (program.has_system && !is_launching) watch_memory();
   if (UNLIKELY(remains.length)) leave_remains(), scrub_stack();
   if (state.used_pages > (4 << 20) / PAGE || STRESSING) wipe_ended_frames(), scrub_stack();
   if (reason & ON_REQUEST && is_connected()) careful_switches = 64;
@@ -1177,12 +1239,14 @@ static void collect_for_bulk(i64 bytes) {
 OUTLINE void collect_for(i64 bytes) {
   if (STRESSING) provoke();
   if (INSPECTS(THE_REST)) Fast::inspect_large_cell(true);
-  if (UNLIKELY(lacks_pages_for(bytes))) collect(AMID_OBJECT | FULLY);
+  if (UNLIKELY(fresh_bytes + bytes > FIRST_CHECK)) check_memory(bytes);
+  if (UNLIKELY(lacks_pages_for(bytes) || is_pressed)) collect(AMID_OBJECT | FULLY);
   else if (is_bulky(bytes)) collect_for_bulk(bytes);
   else if (!HAS_PARTS && until_collection < bytes && 4 * until_collection < 4 * allowance - bytes && bytes > full_work / 2 && bytes > marked_bytes / 8) collect(AMID_OBJECT | FULLY);
   else if (until_collection < bytes && 2 * until_collection < allowance + bytes / 4) collect(AMID_OBJECT | (bytes > 2 * full_work && bytes > headroom / 2 ? FULLY : 0));
 }
 static void start_tracing(void) {
+  Natives::Memory::runtime = &MEMORY_RUNTIME;
   P room = map_room(3 * BITS_SIZE + (STATE - CARDS) + SCRATCH_SIZE);
   if (mprotect((P)CARDS, STATE - CARDS, PROT_READ | PROT_WRITE)) die("out of memory");
   // The desk is before the cards.

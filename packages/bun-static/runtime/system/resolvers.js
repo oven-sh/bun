@@ -109,8 +109,13 @@ class Client {
   }
 }
 const shared = new Client(-1, 4, 0);
-/** Code from the disk may have given the engine's resolver other servers. */
-const mayBeChanged = () => $optional("./external") && $prelude.engineLeads();
+/** The engine's code may have given its resolver other servers. */
+function mayBeChanged() {
+  if (!$prelude.engineLeads()) return false;
+  if ($optional("./external")) return true;
+  const theirs = $prelude.engine("nameServers");
+  return theirs !== undefined && theirs !== shared.getServers().join();
+}
 const familyOf = ip => (typeof ip === "string" ? $sys.dnsFamily(ip) : 0);
 const isPort = port => Number.isInteger(port) && port >= 0 && port <= 65535;
 function serversByEngine(given) {

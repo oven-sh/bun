@@ -16,15 +16,3 @@ function onChannelChange(method, name, given, transform) {
   if (!list.length) followers.delete(name);
 }
 $prelude.followChannels(onChannelChange);
-
-/** The last that were seen. To set the ciphers makes a context. */
-const seen = { __proto__: null };
-function followDefaults(tls) {
-  if (!$prelude.engineLeads()) return;
-  for (const key of ["DEFAULT_MIN_VERSION", "DEFAULT_MAX_VERSION", "DEFAULT_ECDH_CURVE", "DEFAULT_CIPHERS"]) {
-    const value = $inEngine(`node:tls.${key}`);
-    if (value !== seen[key] && (seen[key] = value) !== tls[key]) tls[key] = value;
-  }
-}
-
-module.exports = { followDefaults };

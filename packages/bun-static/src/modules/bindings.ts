@@ -14,6 +14,8 @@ export interface Binding {
   /** Of an export of CommonJS: the variable that says whether it is there. */
   flag?: string;
   isNamespace?: boolean;
+  /** Such a namespace has no variable. */
+  isDeferred?: boolean;
 }
 /** What CommonJS exports is known at run time. `which` gives the id of a candidate, 0 for none, or -1 for several. */
 export interface Resolution {
@@ -54,6 +56,7 @@ export class Bindings {
   /** The modules whose functions may be called before they have run. */
   exposed: Set<File>;
   #variables = new Map<Var, Binding>();
+  #deferred = new Map<File, Binding>();
   #derived = new Map<File, Map<string, string>>();
   #words = new Set<string>();
   #taken: Set<string>;
@@ -122,6 +125,9 @@ export class Bindings {
       isNamespace: true,
     }));
   }
+  deferred(file: File) {
+    return this.#deferred.getOrInsert(file, { id: ++this.#count, name: "", file, isNamespace: true, isDeferred: true });
+  }
   #member(file: File, key: string, local?: string) {
     return this.members.getOrInsert(file, new Map()).getOrInsertComputed(key, () => {
       const name = local ? this.#claim(local, true) : this.fresh(`${stemOf(file)}_${key.replace(/\W/g, "_")}`);
@@ -130,7 +136,8 @@ export class Bindings {
     });
   }
 
-  follow({ request: { target }, name }: Import, local?: string, seen?: Map<File, Set<string>>): Resolution {
+  follow({ request: { target, isDeferred }, name }: Import, local?: string, seen?: Map<File, Set<string>>): Resolution {
+    if (isDeferred && target.format !== "host") return only(this.deferred(target));
     return name === undefined ? only(this.namespace(target, local)) : this.resolve(target, name, local, seen);
   }
   resolve(file: File, name: string, local?: string, seen = new Map<File, Set<string>>()): Resolution {

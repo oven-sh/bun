@@ -248,6 +248,7 @@ subscribe open/library.js prelude.js
 tagged open/webassembly.js prelude.js
 taggedTextOfObject open/library.js prelude.js
 takeContext host.js open/system.js
+takeMirrored open/host.js open/system.js
 tasks open/parts.js open/system.js
 textOf prelude.js spelled/blobs.js
 textOfAllFunctions open/host.js open/parts.js

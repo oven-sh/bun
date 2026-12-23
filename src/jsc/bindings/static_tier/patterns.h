@@ -237,8 +237,9 @@ static i64 yarr_remembered_start(JSC::Yarr::FlatProgram* flat, P s, i64 from) {
 }
 // The rest of a search that has spent its budget. Yarr remembers what has failed, and gives up only where the engine does.
 // The low bits say that the text is wide, and that this is early. Then Yarr only takes over if it can skip some of the text.
-RARE i64 re_hand_over(const i32* code, u64 size_and_bits, P data, u64 length, i64 from, i64 last) {
-  u32 size = size_and_bits / 4, count = code[size - 3];
+RARE i64 re_hand_over(const i32* code, u64 size_and_bits, P data, u64 origin_and_length, i64 from, i64 last) {
+  u32 size = size_and_bits / 4, count = code[size - 3], length = origin_and_length;
+  if (Vector& stack = state.re_stack; stack.capacity > 8 * re_max_stack(0)) advise((u64)(stack.items + stack.length), (u64)(stack.items + stack.capacity), MADV_DONTNEED);
   // See "withSharedSets" of src/patterns.ts.
   P source = code[size - 2] < 0 ? R_P(code[size - 4]) : 0;
   if (source) count = LEN(source);
@@ -261,6 +262,8 @@ RARE i64 re_hand_over(const i32* code, u64 size_and_bits, P data, u64 length, i6
     // Where Yarr counts turns, it may give up on a match that this search would find. So that is put off as long as possible.
     B is_thorough = flat && !flat->jitCountsTurns;
     if (!is_early && is_thorough) spent = { code, data, length, from };
+    // Yarr always tries such a pattern where a search starts, and the engine may never get to this place.
+    if (!sticky && std::ranges::any_of(form->m_requiredTexts, &JSC::Yarr::RequiredText::isFirstAttemptAlwaysMade)) from = origin_and_length >> 32;
     start = is_early ? yarr_first_start(*form, (P)&text, from) : from = yarr_remembered_start(flat, (P)&text, from);
     takes_over |= is_thorough && !sticky && (start > from + 64 || flat->skipsStartsBehindFailedRuns);
   });

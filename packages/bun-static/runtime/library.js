@@ -1015,7 +1015,7 @@ const HOST = {
   "node:util": {
     inherits(sub, base) {
       if (sub == null || base == null || base.prototype === undefined) refuse("node:util", "inherits", sub, base);
-      Object.defineProperty(sub, "super_", { value: base, writable: true, configurable: true });
+      Object.defineProperty(sub, "super_", { __proto__: null, value: base, writable: true, configurable: true });
       Object.setPrototypeOf(sub.prototype, base.prototype);
     },
   },

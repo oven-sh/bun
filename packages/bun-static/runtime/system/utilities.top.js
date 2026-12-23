@@ -5,7 +5,7 @@ function $loadFallbacks() {
 function $completeFromEngine(o, key, names) {
   for (const name of names) {
     const set = value =>
-      Object.defineProperty(o, name, { value, writable: true, enumerable: true, configurable: true });
+      Object.defineProperty(o, name, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
     if (Object.hasOwn(o, name)) continue;
     Object.defineProperty(o, name, {
       get: () => $inEngine(`${key}.${name}`),

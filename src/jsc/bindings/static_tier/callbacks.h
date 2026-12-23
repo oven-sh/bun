@@ -65,7 +65,7 @@ template<B makes_object> OUTLINE V grouped(V source, V key_for, V) {
     if (makes_object && !*throwing && !is_text(key)) key = is_simple(key) ? P_V(to_string(key)) : helper(TO_KEY, key);
     if (UNLIKELY(*throwing)) return;
     V list = on_table(TABLE_GET, MAP_TABLE, groups, key, 0);
-    list ? part_push(list, item) : put_entry(groups, MAP_TABLE, key, array_of(item));
+    list ? part_push(list, item) : put_entry(groups, MAP_TABLE, key, array_of(item)) ?: too_long();
   });
   if (!makes_object || *throwing) return groups;
   V out = P_V(dyn_create(1)), t = FIELD(groups, 0);

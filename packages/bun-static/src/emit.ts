@@ -863,6 +863,7 @@ export class Emitter {
       this.unwind(),
     ];
   }
+  #probesDepth?: boolean;
   #checkLength(i: Instr): Code {
     if (!measuredOperands(i).length) return;
     const operands = measuredOperands(i).map(v => this.value(v));
@@ -879,9 +880,18 @@ export class Emitter {
       );
       const count = lengthOf(as(operands[0], "P"));
       const [isTooLong, refuse] = [gt(count, RUNTIME.MAX_ARGUMENTS), this.#throw(call("stack_overflow", []))];
-      // Other callers stay small enough to be inlined.
-      if (!i.dynamic && !this.plan.recursions.has(i)) return when(unlikely(isTooLong), refuse);
-      return when(unlikely(gt(count, 1024)), when(or(isTooLong, fillsHeap), refuse));
+      // Other callers stay small enough to be inlined, unless a recursion may go on until one of them throws.
+      this.#probesDepth ??=
+        this.plan.recursions
+          .values()
+          .some(({ instance }) => !instance.fn.prelude && instance.blocks.some(b => b.handler)) &&
+        this.plan.inference.snapshot.text.own.has("instanceof RangeError");
+      if (!i.dynamic && !this.plan.recursions.has(i) && !this.#probesDepth) return when(unlikely(isTooLong), refuse);
+      // As in lacks_room_for, with both sides times 128.
+      const used = sub(load(state("stack_top")), slot("top", 4));
+      const exceeds = (weight: number, limit: number) => gt(add(mul(count, 128), mul(used, weight)), 128 * limit);
+      const isTooDeep = and(exceeds(33, RUNTIME.MAX_ARGUMENTS), exceeds(1, (RUNTIME.MAX_ARGUMENTS / 8) * 5));
+      return when(unlikely(gt(count, 1024)), when(or(isTooLong, isTooDeep, fillsHeap), refuse));
     }
     const lengths = operands
       .filter(v => v.type.bits & T.STRING)
@@ -997,9 +1007,9 @@ export class Emitter {
     const dense = this.made(lengthOf(array.code), "i64");
     if (!c?.sparse || hasDirective(this.instance.fn, "use dense")) return dense;
     const far = load(this.#farLength(array, c));
-    return this.plan.inference.seesSparse(this.instr)
-      ? when(likely(eq(far, 0)), dense, this.made(far, "i64"))
-      : [when(unlikely(ne(far, 0)), this.#onFar("gather", array, c)), dense];
+    if (this.plan.inference.seesSparse(this.instr)) return when(likely(eq(far, 0)), dense, this.made(far, "i64"));
+    const refuse = when(ne(load(this.#farLength(array, c)), 0), this.#throw(call("too_long", [])));
+    return [when(unlikely(ne(far, 0)), [this.#onFar("gather", array, c), refuse]), dense];
   }
   #onFar(action: string, array: Value, c: Class, ...rest: Node[]) {
     const rep = ["R", "N32", "N", "V"].indexOf(this.plan.elementRep(c));
@@ -1786,7 +1796,7 @@ export class Emitter {
             if (!cls.sparse) return [index(c), resize, this.giveUp(c)];
             return [
               index(c),
-              when(unlikely(or(gt(INDEX, RUNTIME.MAX_PADDED), isSparse())), this.#onFar("resize", o, cls, INDEX)),
+              when(unlikely(or(gt(INDEX, RUNTIME.FREELY_PADDED), isSparse())), this.#onFar("resize", o, cls, INDEX)),
               when(not(isSparse()), resize),
               this.giveUp(c),
             ];
@@ -1975,19 +1985,23 @@ export class Emitter {
                   : args.length || this.#mayPileUp(cls)
                     ? 0
                     : 48;
-        const capacity = Math.max(args.length, Math.floor(spare / this.#elementSize(cls)));
-        const bytes = capacity * this.#elementSize(cls);
-        const inline = bytes <= 256;
-        const fill = (o: Value) => [
-          inline
-            ? [store(DATA(o.code), add(o.code, plan.layout(cls).size)), store(EXTRA(o.code), capacity << 2)]
-            : this.#reserve(o, cls, int(args.length)),
-          store(LENGTH(o.code), args.length),
-          this.constantElements(load(DATA(o.code)), plan.elementRep(cls)) ??
-            args.map((v, n) => this.#putElement(o, cls, int(n), v, inline)),
-          this.#finish(o),
-        ];
-        return this.allocate(cls, fill, inline ? (bytes + 3) & ~3 : 0);
+        const withRoom = (spare: number) => {
+          const capacity = Math.max(args.length, Math.floor(spare / this.#elementSize(cls)));
+          const bytes = capacity * this.#elementSize(cls);
+          const inline = bytes <= 256;
+          const fill = (o: Value) => [
+            inline
+              ? [store(DATA(o.code), add(o.code, plan.layout(cls).size)), store(EXTRA(o.code), capacity << 2)]
+              : this.#reserve(o, cls, int(args.length)),
+            store(LENGTH(o.code), args.length),
+            this.constantElements(load(DATA(o.code)), plan.elementRep(cls)) ??
+              args.map((v, n) => this.#putElement(o, cls, int(n), v, inline)),
+            this.#finish(o),
+          ];
+          return this.allocate(cls, fill, inline ? (bytes + 3) & ~3 : 0);
+        };
+        const asks = spare === 48 && this.instance.fn.prelude && hasDirective(this.instance.fn, "use expected lengths");
+        return asks ? when(native("expects_short_list"), withRoom(16), withRoom(spare)) : withRoom(spare);
       }
       case "typed":
         return this.allocate(i.cls!, o => [

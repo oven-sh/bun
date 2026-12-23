@@ -5,7 +5,7 @@
 //   LOOK size expected body MATCH
 // POINT is a RUN of one code point. A lookbehind matches each character between two STEPs, which move back by one.
 // PEEK is a FORK in front of a CHAR, which it tests before it pushes anything.
-// A JUMP back and a long RUN spend the budget of a search. A TICK only spends it, for one round, or early in a search for as many as its operand.
+// A JUMP back, a long RUN and going back to a choice spend the budget of a search. A TICK only spends it, for one round, or early in a search for as many as its operand.
 // Yarr takes over when that is gone, so such a program has its source behind the last MATCH. See `re_hand_over`.
 
 const [
@@ -259,6 +259,10 @@ class PatternCompiler {
     this.flags = flags;
     this.at = this.depth = this.copied = 0;
     this.isLimited = false;
+    // Whether Yarr keeps something for each round of a loop. It does not for a set, or for a group that ends a pattern without captures.
+    this.stacksRounds = false;
+    // In how many ways at most the latest part can match.
+    this.ways = 1;
     this.groups = 1;
     this.scratch = source.length < 256 ? 256 : REGISTERS;
     this.error = "";
@@ -410,7 +414,7 @@ class PatternCompiler {
     const backward = this.backward;
     if (look >= 0) this.backward = behind >= 0;
     if (++this.depth > 200) this.error = "a pattern this large";
-    const body = this.alternatives();
+    const body = this.alternatives(behind >= 0);
     this.depth--;
     this.backward = backward;
     if (!this.eat(")")) this.invalid();
@@ -467,12 +471,15 @@ class PatternCompiler {
     if (astral) code[0] = POINT;
     return this.backward ? pair(STEP, +this.unicode, extend(pair(STEP, +this.unicode), code)) : code;
   }
-  term() {
+  /** Nothing depends on how far back the first term of a lookbehind goes. */
+  term(mayEndLook) {
     "use shared";
     const firstGroup = this.groups;
     const starts = text => this.source.startsWith(text, this.at);
     const asserts =
       ["^", "$", "\\b", "\\B", "(?<=", "(?<!"].some(starts) || (this.unicode && ["(?=", "(?!"].some(starts));
+    const isGroup = starts("(");
+    this.ways = 1;
     let atom = this.atom();
     const start = this.at;
     let min = 0;
@@ -488,13 +495,17 @@ class PatternCompiler {
     }
     if (asserts) this.invalid();
     const fork = this.eat("?") ? FORK_LAZY : FORK;
+    if (mayEndLook && firstGroup === this.groups) max = min;
     if (max > FREE_ROUNDS || max - min > 16) this.isLimited = true;
+    else this.ways = this.ways ** max * (max - min + 1);
     if (atom.length === 2 && atom[0] === CHAR) atom = runOf(pair(atom[1], atom[1]));
     if (fork === FORK && atom[0] === RUN && atom[1] === atom.length && atom[2] === 1 && atom[3] === 1) {
       atom[2] = min;
       atom[3] = max;
       return min > FREE_ROUNDS ? pair(TICK, min >> 2, atom) : atom;
     }
+    if (isGroup && max === UNBOUNDED && (this.at < this.source.length || this.groups > 1 || min > 1))
+      this.stacksRounds = true;
     const optional = max === UNBOUNDED ? 1 : max - min;
     const size = (min + optional) * (atom.length + 6);
     if (size > 100000 || (this.copied += size | 0) > MOST_COPIED) return ((this.error = "a pattern this large"), atom);
@@ -534,22 +545,26 @@ class PatternCompiler {
       }
     }
   }
-  alternatives() {
+  alternatives(isLookbehind) {
     "use shared";
     const all = newLists();
+    let sum = 0;
     do {
-      let [next, count] = [newList(), 0];
+      let [next, count, ways] = [newList(), 0, 1];
       while (!this.error && !"|)".includes(this.source.charAt(this.at)))
         if (this.backward && (this.copied += next.length | 0) > MOST_COPIED) this.error = "a pattern this large";
-        else if (this.backward) next = extend(this.term(), next);
+        else if (this.backward) ((next = extend(this.term(isLookbehind && !next.length), next)), (ways *= this.ways));
         else if (!this.letter(next)) {
-          const term = this.term();
+          const term = this.term(false);
+          ways *= this.ways;
           // So many of these in a row are as bad as a loop.
           if (++count > 16 && !(count & 3) && hasManyWays(term, count)) (pair(TICK, 0, next), (this.isLimited = true));
           extend(next, term);
         }
       addTo(all, next);
+      sum += ways;
     } while (this.eat("|"));
+    if ((this.ways = sum) > FREE_ROUNDS + this.source.length) this.isLimited = true;
     return eitherOf(all, 0);
   }
   /** The most common term: a letter or a digit that is not repeated. */
@@ -591,7 +606,7 @@ function instructionsOf(compiler, given) {
   if (flags.length !== given.length || flags.includes("uv")) throw new SyntaxError(problemOfPattern(source, given));
   if (flags.includes("v") && ["\\q", "RGI_", "Basic_Emoji", "_Sequence"].some(text => source.includes(text)))
     compiler.error = "a set of strings in a pattern";
-  const body = pair(MATCH, 0, extend(compiler.unicode ? pair(BOUNDARY, 2) : newList(), compiler.alternatives()));
+  const body = pair(MATCH, 0, extend(compiler.unicode ? pair(BOUNDARY, 2) : newList(), compiler.alternatives(false)));
   if (compiler.at < source.length) compiler.invalid();
   if (2 * compiler.groups > compiler.scratch) compiler.error = "a pattern this large";
   if (compiler.error) compiler.findGroups();
@@ -608,6 +623,7 @@ function instructionsOf(compiler, given) {
   if (!length) return code;
   for (let i = 0; i < length; i += 2) code[at++] = source.charCodeAt(i) | (source.charCodeAt(i + 1) << 16);
   code[at++] = length;
+  code[at] = +compiler.stacksRounds << 26;
   for (let i = 0; i < flags.length; i++) code[at] |= 1 << (flags.charCodeAt(i) - 97);
   return code;
 }
@@ -712,17 +728,29 @@ const EMOJI_BY_KIND =
   "(?=[^]\\p{Emoji_Modifier})\\p{RGI_Emoji_Modifier_Sequence}|" +
   "(?=\\p{RI})\\p{RGI_Emoji_Flag_Sequence}|\\p{RGI_Emoji_Tag_Sequence}|" +
   "[\\p{Emoji_Presentation}--\\p{RI}]|[^\\0-~\\p{Emoji_Presentation}]\\ufe0f))";
+const EMOJI_START = "(?![\\0-~](?!\\ufe0f))\\p{Emoji}";
 /** In parts a pattern is dynamic. Without a type, its texts would have the methods that the program has given to strings. */
 const hasFlag = (pattern, flag) => textOnly(pattern.flags).includes(flag);
 function sourceForYarr(pattern) {
   const source = textOnly(pattern.source);
-  if (!hasFlag(pattern, "v") || !source.includes(EMOJI) || source.includes("(?<=") || source.includes("(?<!"))
-    return source;
-  let [out, from, depth] = ["", 0, 0];
+  if (!hasFlag(pattern, "v") || !source.includes(EMOJI)) return source;
+  // "behind" counts the open groups from a lookbehind on.
+  let [out, from, depth, start, behind] = ["", 0, 0, 0, 0];
   for (let at = 0; at < source.length; at += source[at] === "\\" ? 2 : 1) {
-    depth += source[at] === "[" ? 1 : source[at] === "]" ? -1 : 0;
-    if (!depth && source.startsWith(EMOJI, at))
-      ((out += source.slice(from, at) + EMOJI_BY_KIND), (from = at + EMOJI.length));
+    const c = source[at];
+    if (c === "[" && !depth++) start = at;
+    if (c === "]") depth--;
+    if (c === "(" && (behind || source.startsWith("(?<=", at) || source.startsWith("(?<!", at))) behind++;
+    if (c === ")" && behind) behind--;
+    if (depth || behind) continue;
+    if (source.startsWith(EMOJI, at)) ((out += source.slice(from, at) + EMOJI_BY_KIND), (from = at + EMOJI.length));
+    const set = c === "]" ? source.slice(start, at + 1) : "";
+    const place = set.indexOf(EMOJI);
+    if (place < 0) continue;
+    // Where no emoji starts, the class does without them.
+    const others = set.slice(0, place) + "[]" + set.slice(place + EMOJI.length);
+    out += source.slice(from, start) + "(?:(?=" + EMOJI_START + ")" + set + "|(?!" + EMOJI_START + ")" + others + ")";
+    from = at + 1;
   }
   return out + source.slice(from);
 }

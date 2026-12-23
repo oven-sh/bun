@@ -123,7 +123,7 @@ import { WALKS } from "./sealed";
 import { commonKinds, SEEN } from "./seen";
 import { claimOf } from "./shapes";
 import { MAX_FRAME, MAX_FRAMED, Storage, WHOLE } from "./storage";
-import { areTailCalls, canStartAgain, isTailPlace, markFalseTailCalls } from "./tails";
+import { areTailCalls, canStartAgain, goesRound, isTailPlace, markFalseTailCalls } from "./tails";
 
 /** The number of a line. */
 export type Line = number;
@@ -610,7 +610,7 @@ export class PartEmitter {
     this.#checkScratch();
     // As `listSlot` of lir.ts.
     if (this.#scratch) this.lines[2] = `Slot ${8 * this.#scratch} 1`;
-    if (!flow.lowering.part.sealed) markFalseTailCalls(this.lines, this.frames);
+    markFalseTailCalls(this.lines, this.frames, this.#harmless, this.#pinned);
     if (RECHECK) (this.frames.push(this.frames[0]), this.calls.push(2 * this.#group), this.notes.push(undefined));
   }
   /** Whether it seems to make tail calls of itself that can be jumps. Those do not check the stack, or leave anything in the frame. */
@@ -986,6 +986,8 @@ export class PartEmitter {
     this.#body.copy = this.ledger.open(idOf(flow.lowering.fn), this.lines.length, plan, call?.outer.copy);
     if (!sites.size || this.around.without.includes("ownership")) return;
     const storage = (this.#body.storage = new Storage(blocks, sites));
+    const pins = new Set(sites.values().flatMap(site => (!site.needsRegion && site.pins) || []));
+    for (const b of pins.size ? blocks : []) for (const i of b.instrs) if (pins.has(i.dst)) this.#pinned.add(i.site);
     for (const site of this.around.checks ? sites.values() : [])
       if (site.home === "frame")
         (storage.framed.set(site, this.#nextVariable), this.#line(`Set ${this.#int(0)} ${this.#nextVariable++}`));
@@ -995,6 +997,9 @@ export class PartEmitter {
       return !((i.op === "runtime" ? i.x : i.op) in FRAMED && this.#fitsFrame(site, b));
     });
   }
+  /** For `markFalseTailCalls`. */
+  #harmless = { drops: new Set<number>(), conversions: new Set<number>() };
+  #pinned = new Set<number>();
   /** The words of the held variables. */
   #holds?: Line;
   #planHolds(blocks: Block[]) {
@@ -1065,10 +1070,12 @@ export class PartEmitter {
     this.#withTop(scope, (variable, top) => this.#store(this.#line(`Get i ${variable}`), top, 0, CONTENTS));
   }
   #leave({ closes, loops, framed }: Storage, { op }: RegInstr) {
+    const first = this.lines.length;
     if (op === "ret" || op === "suspend")
       for (const n of framed.values()) this.#stub("drop_framed", this.#line(`Get i ${n}`));
     const b = this.#block;
     if (closes.has(b) && (op === "ret" || op === "suspend" || (op === "throw" && !b.handler))) this.#putBack(WHOLE);
+    for (let n = first; op === "ret" && n < this.lines.length; n++) this.#harmless.drops.add(n);
     for (const to of b.succs) if (loops.get(to)?.has(b) === false) this.#noteTop(to.id);
   }
   /** Makes the result of the current instruction in the frame, if it may. `first` is the shape or the description. */
@@ -1629,6 +1636,12 @@ export class PartEmitter {
       return SPECIALS.includes(x) ? this.#int(SPECIALS.indexOf(x)) : this.#address(linkOf(x));
     }
     if (v.rep === rep) return line;
+    const first = this.lines.length;
+    const converted = this.#convert(v, line, rep);
+    for (let n = first; n < this.lines.length; n++) this.#harmless.conversions.add(n);
+    return converted;
+  }
+  #convert(v: Value, line: Line, rep: Rep): Line {
     if (rep === "B") return this.#op("BitAnd", this.#op("Trunc", line), this.#word(1));
     if (rep === "I") return this.#op("DToI", this.#as(v, "D"));
     if (rep === "D")
@@ -2917,12 +2930,15 @@ export class PartEmitter {
     return struct ? this.#made(this.#stub("pack", made, f(), this.#address(`D${struct.number}`))) : made;
   }
 
+  /** By call, the key of a method that does not need its function object. The loop of tail calls does. */
+  #unreadMethods = new Map<RegInstr, Value>();
   #getProven(i: RegInstr, object: Value, key: Value): Value | undefined {
     const { slot, isAbsent, subject, result } = i.fact!;
     if (nameIn(key) === undefined || !runsNoCode(i) || this.around.records || mayBePacked(nameIn(key)!, slot)) return;
     const may = subject.may & ~NULLISH;
     const id = result.may === MAY.function && onlyFunction(result);
-    const isOnlyCalled = (use: RegInstr) => calls(use, 0, this.flow) && !use.args.includes(i.dst, 1);
+    const isOnlyCalled = (use: RegInstr) =>
+      calls(use, 0, this.flow) && !use.args.includes(i.dst, 1) && (use.args[1] === i.args[0] || !isTailPlace(use.site));
     const isIdle =
       typeof id === "number" &&
       this.flow.sets[i.dst] === 1 &&
@@ -2931,6 +2947,7 @@ export class PartEmitter {
     const isLength = key.constant === "length" && may === MAY.string;
     if (!(isIdle || isAbsent || isLength || (slot !== undefined && may === MAY.object))) return;
     if (!this.#refuseNullish(object, "get", key)) return;
+    for (const use of isIdle ? this.flow.usersOf(i.dst) : []) this.#unreadMethods.set(use, key);
     if (isIdle || isAbsent) return UNDEFINED;
     if (isLength) return { type: INT, rep: "I", line: this.#field(this.#as(object, "V"), 4) };
     return this.#made(this.#loadProperty(...this.#provenSlot(object)));
@@ -3429,7 +3446,9 @@ export class PartEmitter {
     const stays =
       this.#isWarm || isWalked
         ? flow.lowering.modestClosures.has(i.dst) &&
-          (isWalked || isOnlyUsed(flow, i.dst, calls, this.around.otherFunction))
+          (isWalked ||
+            (isOnlyUsed(flow, i.dst, calls, this.around.otherFunction) &&
+              !goesRound(flow, i.dst, idOf(flow.lowering.fn), this.around.otherFunction)))
         : false;
     if (!stays || captures.length > 12 || (isGuess && !this.#canHoldUnmade(i.dst))) {
       const made = this.#construct("closure", captures, [this.#address(`i${i.x}`)]);
@@ -3628,6 +3647,8 @@ export class PartEmitter {
   ) {
     const { profile } = this.around;
     if ((profile ? count < WARM : !this.#isHot) || this.#inlined >= MAX_INLINED || DOUBTS) return;
+    // The way back from a closure in a frame to the function around it may be the only call of their ring that can leave that frame.
+    if (id >= FIRST_FUNCTION && positionOfId(id) < positionOfId(parseInt(this.#id)) && this.#mayCloseRing(id)) return;
     const share = profile ? count / (profile.countsOf(id, 1, "peaks")?.[0] || Infinity) : +this.#isInLoop;
     // Without a profile, much is busy that never runs. So this bounds all the copies of a function together.
     const isOneOfFew = (size: number) =>
@@ -3760,7 +3781,7 @@ export class PartEmitter {
    * That may be a closure in the frame of its caller, which has to stay. So the way back from that counts too.
    */
   #mayCloseRing(id: number) {
-    if (this.flow.lowering.part.sealed || !areTailCalls(this.#frames)) return false;
+    if (this.flow.proofs?.of.cannotRecurse || !areTailCalls(this.#frames)) return false;
     if (id < FIRST_FUNCTION) return !id || id === STUBS.get("function_call")!.id;
     const callee = this.around.sourceOf(id);
     return !!callee?.makesTailCalls && positionOfId(id) + callee.size >= positionOfId(parseInt(this.#id));
@@ -3770,7 +3791,11 @@ export class PartEmitter {
     const started = this.#enterGenerator(id, [f, self, ...args]);
     if (started) return started;
     const directly = () => this.#enterDirectly(id, f, self, args, known);
-    return this.#mayCloseRing(id) ? this.#unlessDeep(directly, () => this.#callAny("call", f, self, args)) : directly();
+    if (!this.#mayCloseRing(id)) return directly();
+    const key = this.#unreadMethods.get(this.#instr);
+    return this.#unlessDeep(directly, () =>
+      this.#callAny("call", key ? { type: ANY, rep: "V", line: this.#stub("get", self, key) } : f, self, args),
+    );
   }
   #unlessDeep(usually: () => Line, otherwise: () => Line): Line {
     const quickly = (need: Need) => {

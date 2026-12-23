@@ -29,7 +29,7 @@ import {
   type Import,
   type Request,
 } from "./file";
-import { Graph, hostName, inOrder, PLUGIN, reach, type Host } from "./graph";
+import { Graph, hostName, inOrder, PLUGIN, reach, resolveName, type Host } from "./graph";
 import { loaderDeclarations, Output } from "./output";
 
 const STATES = { NEW: 0, FETCHING: 1, FETCHED: 2, LOADED: 3, LINKED: 4, EVALUATING: 5, EVALUATED: 6 };
@@ -41,6 +41,14 @@ const REFLECTS =
 const HOOKS =
   /\b_(extensions|resolveFilename)\b|\b(require\.extensions|prototype\.require|Module\._cache)\b|\bmodule\.constructor\b|"createRequire"|^(?!import |(var|let|const) \{[\w, ]+\}).*\bcreateRequire\b(?!\)?\()/m;
 const GETTERS = /\bget( [\w$["]|\(\) \{|: )|\bProxy\b|Getter__/;
+/** In the place of the number of a module. */
+const ABSENT = -1;
+const SHORTER: [RegExp, string][] = [
+  [/\.\w+$/, ""],
+  [/\/index\.\w+$/, ""],
+  [/\/index\.\w+$/, "/"],
+  [/ts$/, "js"],
+];
 const quote = JSON.stringify;
 const readOnly = (value: string) => `({ get value() { return ${value}; } }).value`;
 
@@ -117,7 +125,11 @@ function featuresOf(graph: Graph) {
     LOOKS_AT_REQUIRE: handsOn && graph.spells(/\b(cache|extensions|main|paths)\b/),
     REFLECTS: graph.spells(REFLECTS) && own.some(file => REFLECTS.test(file.text) && passesNamespace(file)),
     READS_DISK: graph.host.readsDisk || graph.hasPlugins,
+    RUNS_DISK: graph.host.runsDisk,
     PLUGINS: graph.hasPlugins,
+    DEFERS: graph.files.some(
+      file => file.requests.some(r => r.isDeferred) || file.computedImports.some(n => file.defers(n)),
+    ),
     computesImports: imports.length > 0,
     requiresAnything: handsOn,
     importsAnything: imports.some(n => !isNarrow(n.source)),
@@ -227,7 +239,8 @@ class ModuleLinker {
 
   // Uses
 
-  #use(b: Binding, from?: File, written = "") {
+  #use(b: Binding, from?: File, written = ""): string {
+    if (b.isDeferred) return `(__deferred(${this.#numbers.get(b.file)}, ${this.#namespaceGetter(b.file)}))`;
     if (b.file.format !== "host") this.#live.add(b.file);
     if (b.v) this.#needed.add(b.v);
     if (b.isNamespace) this.#usedNamespaces.add(b.file);
@@ -249,17 +262,20 @@ class ModuleLinker {
       return this.#replace(file, n, readOnly(value));
     }
     let [found, written] = [this.#names.follow(imported, n.name), n.name];
+    let first = "";
     for (let key; found.candidates[0]?.isNamespace && (key = memberOf(n)) !== undefined; n = n.parent) {
-      const { file: of } = found.candidates[0];
-      if (found.candidates.length > 1 || key === "__esModule") break;
+      const { file: of, isDeferred } = found.candidates[0];
+      if (found.candidates.length > 1 || key === "__esModule" || (isDeferred && key === "then")) break;
       if (of.format === "host" && (!this.#isReplaced(of, key) || (isCalled(n.parent) && this.#needsThis(of)))) break;
       const member = this.#names.resolve(of, key);
       const mayUseThis = (b: Binding) =>
         /\bthis\b/.test(b.v?.value && !b.v.reassigned ? b.file.textOf(b.v.value) : b.file.text);
       if (!member.candidates.length || (isCalled(n.parent) && member.candidates.some(mayUseThis))) break;
+      if (isDeferred) first += `__evaluateDeferred(${this.#numbers.get(of)}), `;
       [found, written] = [member, key];
     }
-    const text = this.#read(found, file, written);
+    const value = this.#read(found, file, written);
+    const text = first ? `(${first}${value})` : value;
     if (text[0] !== "(") this.#meanings.set(n, found.candidates[0].v);
     this.#replace(file, n, text);
   }
@@ -313,7 +329,7 @@ class ModuleLinker {
       reach([other], f => this.graph.targetsOf(f, "statement", "require", "import")).has(file);
     return `[${this.#files.flatMap((other, n) => (other.awaits && leadsHere(other) ? n : []))}]`;
   }
-  #call(file: File, { name, kind, target, node }: Request) {
+  #call(file: File, { name, kind, target, node, isDeferred }: Request) {
     const { RELATIVES, COMPUTES, CACHE, HOOKS } = this.#features;
     const [n, self] = [this.#numbers.get(target), () => (RELATIVES ? this.#self(file) : "")];
     if (target.text === "__Module" && kind === "require") return target.text;
@@ -329,6 +345,7 @@ class ModuleLinker {
         return `__resolveName(${quote(name)}, ${quote(this.#pathOf(file))})`;
       if (kind === "require" && COMPUTES && node.callee.object?.meta) return;
     }
+    if (isDeferred && target.format !== "host") return `__importDeferred(${n}, ${this.#namespaceGetter(target)})`;
     if (this.#forms.has(target))
       return kind === "import" ? `__importForm(${n}, ${this.#gated(file)})` : `__loadForm(${n}, ${self()})`;
     if (kind === "import")
@@ -406,7 +423,7 @@ class ModuleLinker {
         file,
         n.start,
         n.start + "import(".length,
-        `__importName(${quote(this.#pathOf(file))}, ${this.#gated(file)}, `,
+        `__importName(${quote(this.#pathOf(file))}, ${file.defers(n) ? null : this.#gated(file)}, `,
       );
     if (file.freeNames.has("eval") && !this.#isWrapper(file)) this.#showNames(file);
     if (file.isOwn) this.#checkImports(file);
@@ -505,6 +522,10 @@ class ModuleLinker {
     const askers = own.filter(file => file.computedImports.length || file.loaders.length || file.makers.size);
     /** Where the loader takes a name to lead. That is not the file's path if it leaves or enters the entry's directory. */
     const landing = (from: File, name: string) => join(dirname(this.#pathOf(from)), name);
+    const keyAt = (from: File, kind: string, name: string) =>
+      `${kind} ${kind === "require" ? this.#filenameOf(from) : this.#pathOf(from)} ${name}`;
+    /** The paths under which the loader finds each file. */
+    const places = new Map<string, string[]>();
     const add = (file: File, kind: string) => {
       const n = this.#numbers.get(file)!;
       const forms = this.#files.filter(other => other.path === file.path && other.query === file.query);
@@ -517,8 +538,9 @@ class ModuleLinker {
       for (const path of paths) names.set(path + file.query, plain);
       if (graph.asksForTypes && file.loader === "code") names.set(`code ${plain}`, plain);
       if (isPassedOver(file.path)) for (const path of paths) names.set(`main ${dirname(path)}`, plain);
-      for (const from of file.isOwn ? askers : [])
-        names.getOrInsert(landing(from, relative(dirname(from.path), file.path)) + file.query, plain);
+      const landings = (file.isOwn ? askers : []).map(from => landing(from, relative(dirname(from.path), file.path)));
+      for (const path of landings) names.getOrInsert(path + file.query, plain);
+      places.set(file.path, [...new Set([...paths, ...landings])]);
       for (const form of forms.length > 1 ? forms : [])
         names.set(
           `${form.form ? "import" : "require"} ${form.form === "import" ? "" : form.loader} ${plain}`,
@@ -578,14 +600,37 @@ class ModuleLinker {
             continue;
           add(target, kind);
           const n = this.#numbers.get(target)!;
-          if (/^[^./]/.test(name)) names.getOrInsert(`${kind} ${name}`, n);
+          const fileFor = (from: File) => resolveName(name.split("?")[0], from.path, kind === "require");
+          // The other kind of request has other conditions, and another order of extensions.
+          if (how !== kind && fileFor(file) !== target.path) continue;
+          if (/^[^./]/.test(name) && !names.has(`${kind} ${name}`)) {
+            names.set(`${kind} ${name}`, n);
+            for (const from of askers)
+              if ((fileFor(from) ?? fileFor(file)) !== fileFor(file))
+                names.getOrInsert(keyAt(from, kind, name), ABSENT);
+          }
           const strays =
             name[0] === "." && landing(file, name) !== virtualPath(join(dirname(file.path), name), graph.entry.path);
           if (strays) names.getOrInsert(landing(file, name), n);
-          if (!type && (strays || !basename(target.path).startsWith(basename(name))))
-            names.set(`${kind} ${kind === "require" ? this.#filenameOf(file) : this.#pathOf(file)} ${name}`, n);
+          const key = keyAt(file, kind, name);
+          if (names.get(key) === ABSENT || (!type && (strays || !basename(target.path).startsWith(basename(name)))))
+            names.set(key, n);
         }
       }
+    // A shorter name of a file may mean another one, which the executable lacks.
+    for (const [path, keys] of COMPUTES || computesImports ? places : [])
+      for (const [ending, by] of SHORTER.filter(([ending]) => ending.test(path)))
+        for (const kind of ["require", "import"]) {
+          const name = path.replace(ending, by);
+          const meant = resolveName(
+            `./${basename(name)}${by === "/" ? by : ""}`,
+            name.replace(/\/$/, ""),
+            kind === "require",
+          );
+          if (meant && !places.has(meant))
+            for (const key of keys)
+              if (ending.test(key)) names.getOrInsert(`${kind} ${key.replace(ending, by)}`, ABSENT);
+        }
     return [...names.entries().map(([key, n]) => `__names.set(${quote(key)}, ${n});`), ...lines].join("\n");
   }
 
@@ -859,6 +904,7 @@ class ModuleLinker {
     if (eager.some(file => file.isBroken && !this.#forms.has(file))) throw new NeedsBundler();
     const hasRecords =
       this.#features.RELATIVES ||
+      this.#features.DEFERS ||
       this.#imported.size > 0 ||
       this.#files.some(file => isWrapped(file) || (isModule(file) && this.#required.has(file))) ||
       this.#shares;
@@ -875,6 +921,9 @@ class ModuleLinker {
       out.add(
         `__addModule(${quote(this.#filenameOf(file))}, [${file.dependencies.map(other => this.#numbers.get(other))}], ${!!body && file.awaits}, ${steps}, ${run});\n`,
       );
+      const stated = file.requests.filter(r => r.kind === "statement" && r.target.format !== "host");
+      if (stated.some(r => r.isDeferred))
+        out.add(`__phases.set(${n}, [${stated.map(r => (r.isDeferred ? "~" : "") + this.#numbers.get(r.target))}]);\n`);
     }
     out.add(tables + "\n");
     const made = eager.flatMap(file => makes.get(file) ?? []);
@@ -899,7 +948,7 @@ class ModuleLinker {
       const leadsToFlat = () => inOrder([file]).some(other => this.#flat.has(other) && !seen.has(other));
       const isFlat = this.#flat.has(file);
       if (!isFlat && file.format !== "esm") return;
-      for (const other of file.dependencies) if (isFlat || leadsToFlat()) start(other);
+      for (const other of file.prerequisites) if (isFlat || leadsToFlat()) start(other);
       if (isFlat && live.has(file)) (heading(file), this.#emitFlat(file));
       else if (
         !isFlat &&
@@ -913,6 +962,7 @@ class ModuleLinker {
 
     const origins = out.add(ending).finish({
       ...STATES,
+      ABSENT,
       ...this.#features,
       AWAITS: this.#files.some(file => file.awaits && isWrapped(file)),
       STEPS: this.#stepped.size > 0,

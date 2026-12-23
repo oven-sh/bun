@@ -14,8 +14,8 @@ const { READABLE, WRITABLE, inThread, peekAtLatestJob } = require("./loop");
 const [AI_ADDRCONFIG, EAI_AGAIN, EPIPE, ECONNRESET, POLLRDHUP] = [32, -3, -32, -104, 0x2000];
 /** Any server waits so long for a request. */
 const PATIENCE = 500;
-const [NAME_LIFETIME, MAX_NAMES, ATTEMPT_DELAY] = [30e3, 256, 250];
-const contextFor = options => require("./contexts").contextFor(options);
+const [MAX_NAMES, ATTEMPT_DELAY] = [256, 250];
+const contextFor = (options, inUse) => require("./contexts").contextFor(options, false, false, inUse);
 const failure = (errno, syscall) => require("./errors").systemError(errno, syscall);
 const lookupError = (host, errno) =>
   Object.assign(codedError(errno === EAI_AGAIN ? "EAI_AGAIN" : "ENOTFOUND", `cannot resolve ${host}`), { errno });
@@ -26,11 +26,23 @@ function withoutBrackets(host) {
   return inner && addressIn(inner.split("%")[0])?.length === 16 ? inner : host;
 }
 
+function isDisabled(feature) {
+  const value = $sys.startupVariable("BUN_FEATURE_FLAG_DISABLE_" + feature);
+  return !!value && !/^(0|false|no|off)$/i.test(value);
+}
+let onlyFamily;
+function nameLifetime() {
+  if (isDisabled("DNS_CACHE")) return 0;
+  const seconds = $sys.startupVariable("BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS");
+  return 1e3 * (/^\d+$/.test(seconds) ? seconds : 30);
+}
 const names = new Map();
 /** Calls back with a list of addresses that alternates between the families, or an error of getaddrinfo. That may be at any time. */
 function lookUp(host, callback) {
   if ($sys.addressBytes(host)) return callback([host]);
-  if (/(^|\.)localhost\.?$/i.test(host)) return callback(["::1", "127.0.0.1"]);
+  const family = (onlyFamily ??= isDisabled("IPV6") ? 4 : isDisabled("IPV4") ? 6 : 0);
+  if (/(^|\.)localhost\.?$/i.test(host))
+    return callback(!family ? ["::1", "127.0.0.1"] : [family === 4 ? "127.0.0.1" : "::1"]);
   const known = names.get(host);
   if (known?.waiting) return void known.waiting.push(callback);
   if (known?.until > $prelude.clock(1)) return callback(known.found);
@@ -44,15 +56,17 @@ function lookUp(host, callback) {
         found.filter(a => (a.includes(":") === found[0].includes(":")) === x),
       );
       entry.found = found = [...new Set([...same.flatMap((a, n) => [a, others[n] ?? a]), ...others])];
-      entry.until = $prelude.clock(1) + NAME_LIFETIME;
+      entry.until = $prelude.clock(1) + nameLifetime();
     }
     for (const f of entry.waiting) f(found);
     entry.waiting = undefined;
   }
   // The flag hides a name of the loopback on a machine that has no other address of that family.
   const again = found =>
-    typeof found !== "number" || found === EAI_AGAIN ? finish(found) : inThread(finish, $sys.lookUpHost, host, 0, 0);
-  inThread(again, $sys.lookUpHost, host, 0, AI_ADDRCONFIG);
+    typeof found !== "number" || found === EAI_AGAIN
+      ? finish(found)
+      : inThread(finish, $sys.lookUpHost, host, family, 0);
+  inThread(again, $sys.lookUpHost, host, family, isDisabled("ADDRCONFIG") ? 0 : AI_ADDRCONFIG);
   peekAtLatestJob(found => typeof found === "number" || finish(found));
 }
 
@@ -74,6 +88,7 @@ class Connection {
   #tls;
   #name;
   #sendsProbes;
+  #namesRefusals;
   #sessionKey;
   /** Those of the context, if this one may join them. */
   #sessions;
@@ -85,8 +100,8 @@ class Connection {
   #next;
   /** Starts again. That is only done once, and before "open". */
   #redial;
-  constructor({ host = "localhost", port, path, tls, sendsProbes = true, sessionKey }, handlers) {
-    [this.#sendsProbes, this.#sessionKey] = [sendsProbes, sessionKey];
+  constructor({ host = "localhost", port, path, tls, sendsProbes = true, namesRefusals = true, sessionKey }, handlers) {
+    [this.#sendsProbes, this.#namesRefusals, this.#sessionKey] = [sendsProbes, namesRefusals, sessionKey];
     this.handlers = handlers;
     this.host = withoutBrackets(host);
     const take = found => {
@@ -196,7 +211,7 @@ class Connection {
     if (this.#stage === "tls") this.#redialIfLate(this.channel);
   }
   onHandshake(isComplete, error) {
-    if (error?.code === "UNSPECIFIED") error.code = $sys.tlsAsk(this.channel.id, "refusal");
+    if (error?.code === "UNSPECIFIED" && this.#namesRefusals) error.code = $sys.tlsAsk(this.channel.id, "refusal");
     const refusal = isComplete ? this.#tls.rejectUnauthorized !== false && (error ?? this.#refusal()) : error;
     if (refusal) this.onFailure(refusal);
     else if (isComplete && !this.#isClosed) (this.#keep(this.#earlySession), this.onOpen());

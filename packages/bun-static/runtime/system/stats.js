@@ -22,7 +22,8 @@ function withMembers(C) {
   for (const name of ["atime", "mtime", "ctime", "birthtime"]) {
     const key = `${name}Ms`;
     function set(value) {
-      Reflect.defineProperty(this, name, { value, writable: true, enumerable: true, configurable: true });
+      const d = { value, writable: true, enumerable: true, configurable: true };
+      Reflect.defineProperty(this, name, $prelude.mayInheritOptions() ? { __proto__: null, ...d } : d);
     }
     function get() {
       if (!$isObject(this)) return;

@@ -41,6 +41,16 @@ static i64 dyn_find_key(V o, V key) {
   return search_chain(t, hash_bits(key), [=](V other) { return other == key; });
 }
 
+// As "link", for the first entries of another table, none of which is deleted.
+static void relink_chains(P to, P from, u64 count) {
+  u64 buckets = LEN(to) & LEN(to) >> 1;
+  u32 *heads = (u32*)DATA(to), *entries = heads + buckets, *old = (u32*)DATA(from) + (LEN(from) & LEN(from) >> 1);
+  for (u64 n = 0; n < count; n++) {
+    u32 hash = entries[2 * n] = old[2 * n];
+    entries[2 * n + 1] = std::exchange(heads[hash & (buckets - 1)], n + 1);
+  }
+}
+
 // Undefined if the constructor has more to do.
 static V dyn_entry_steps(P prototype, V o, V kind) {
   const ChainedTable* t = chained_table(o);

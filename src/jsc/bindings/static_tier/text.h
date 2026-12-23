@@ -20,7 +20,7 @@ INLINE void flatten(auto s) {
 INLINE B is_string(V v) { return V_is_ref(v) && TAG(v) == STRING_TAG; }
 INLINE P str_new(u64 length, u32 wide) {
   if (length >= MAX_LENGTH) die("out of memory: string too long");
-  P s = alloc_text(16 + (length << wide));
+  P s = alloc_packed_text(16 + (length << wide));
   *(Sequence*)s = Sequence { { STRING_TAG }, length, P_R(s + 16), wide };
   return s;
 }
@@ -163,6 +163,10 @@ INLINE P str_of_two_chunks(P data, u64 length) {
   P s = str_in(bin_of(40), length);
   return CHUNK(s + 16) = first, UNTYPED(u64, s + 32) = rest, s;
 }
+// A large heap that grows takes the time to share slices of two characters, and to make parsed data compact, as the engine does. See "Little memory" in DESIGN.md.
+static B is_frugal;
+OUTLINE P shared_short_text(P data, u64 length);
+INLINE u64 least_fresh_slice(void) { return 2 + is_frugal; }
 OUTLINE P str_slice_any(P s, i64 from, i64 to) {
   from = i64_max(from, 0);
   i64 length = i64_min(to, LEN(s)) - from;
@@ -170,7 +174,7 @@ OUTLINE P str_slice_any(P s, i64 from, i64 to) {
   if (length == LEN(s)) return unowned(s);
   if (P slice = UNLIKELY(is_rope(s)) ? slice_of_rope(s, from, length) : 0) return slice;
   P data = CHARS(s) + (from << IS_WIDE(s));
-  if (length <= 16 && !IS_WIDE(s)) return str_short(CHUNK(data), length);
+  if (length <= 16 && !IS_WIDE(s)) return length < least_fresh_slice() ? shared_short_text(data, length) : str_short(CHUNK(data), length);
   if (length > 24) {
     P owner = EXTRA(s) & VIEW ? R_P(OWNER(s)) : s;
     return str_view(owner, data, length);
@@ -192,7 +196,7 @@ INLINE B has_short_cell(void) { return has_cell(bin_of(32)); }
 // A slice that needs no call, and so no collection. Otherwise null. The range is inside of the text, which is flat.
 template<B wide> INLINE P ready_slice(P s, u64 from, u64 length) {
   P data = DATA(s) + (from << wide);
-  if (length < 2) return !length ? EMPTY : ready_unit(wide ? UNTYPED(u16, data) : (u8)*data);
+  if (length < (wide ? 2 : least_fresh_slice())) return !length ? EMPTY : length > 1 ? 0 : ready_unit(wide ? UNTYPED(u16, data) : (u8)*data);
   if (length == LEN(s)) return unowned(s);
   if (length > 24) return LIKELY(has_cell(bin_of(VIEW_SIZE))) ? str_view(EXTRA(s) & VIEW ? R_P(OWNER(s)) : s, data, length) : 0;
   if (length > 16) return !wide && LIKELY(has_cell(bin_of(40))) ? str_of_two_chunks(data, length) : 0;
@@ -311,7 +315,7 @@ OUTLINE P concat(u64 count, P* parts) {
   B fits = sum.claims_room();
   // A huge string that grows by half at once gains nothing from a buffer.
   if (!fits && (!sum.outgrows() || (length > (STRESSING ? 4 * MAX_SMALL : 2 * HUGE_TEXT) && 2 * length >= 3ul * LEN(main))))
-    if ((suits_rope(length) && suits_piece(main)) || is_shared_operand(main, length)) return rope_of(count, parts, longest);
+    if ((suits_rope(length) && (suits_piece(main) || (LEN(main) > 8 * MAX_SMALL && is_often_copied(main)))) || is_shared_operand(main, length)) return rope_of(count, parts, longest);
   if (!fits) sum.move(str_new);
   at = (sum.data - DATA(sum.buffer)) >> wide;
   for (u64 n = 0; n < count; at += LEN(parts[n++]))
@@ -632,7 +636,7 @@ static P str_piece(P s, P separator, u64 from) {
   if (UNLIKELY(LEN(separator) != 1 || from > LEN(s) || IS_WIDE(s) | IS_WIDE(separator) || is_rope(s))) return str_piece_any(s, separator, from);
   Chunk chunk = CHUNK(DATA(s) + from);
   u64 hits = hits_of(chunk == (u8)*DATA(separator)), length = i64_min(hits ? first_of(hits) : 17, LEN(s) - from);
-  if (length < 2) return length ? str_unit(chunk[0]) : EMPTY;
+  if (length < least_fresh_slice()) return length > 1 ? shared_short_text(DATA(s) + from, length) : length ? str_unit(chunk[0]) : EMPTY;
   return LIKELY(length <= 16 && has_short_cell()) ? str_short(chunk, length) : str_piece_any(s, separator, from);
 }
 // How often one character occurs, or 0 if that is not quick to tell.
@@ -658,7 +662,7 @@ template<typename Unit, typename Element> OUTLINE i64 split_at(P out, P s, u8 se
     for (; hits; hits &= hits - 1) {
       if (UNLIKELY(count >= room)) return from;
       u64 to = at + __builtin_ctzl(hits) / BITS;
-      P piece = sizeof(Unit) == 1 && to - from - 2 < 15 && LIKELY(has_short_cell()) ? str_short(CHUNK(units + from), to - from) : str_slice(s, from, to), place = DATA(out) + sizeof(Element) * count;
+      P piece = sizeof(Unit) == 1 && to - from >= least_fresh_slice() && to - from <= 16 && LIKELY(has_short_cell()) ? str_short(CHUNK(units + from), to - from) : str_slice(s, from, to), place = DATA(out) + sizeof(Element) * count;
       UNTYPED(Element, place) = (u64)piece, note_store(place), LEN(out) = ++count;
       if ((from = to + 1) > length) return keep(P_V(s)), from;
     }
@@ -720,6 +724,18 @@ INLINE u32 hash_of_samples(P data, u64 size) {
 PROCESS_VARIABLES
 static struct { R string; u32 hash; } recent_texts[2048];
 static B has_recent_texts;
+// From 2 to 16 characters of Latin-1. It reads a whole chunk.
+OUTLINE P shared_short_text(P data, u64 length) {
+  Chunk chunk = CHUNK(data) & first_bytes(length);
+  auto [low, high] = std::bit_cast<std::array<u64, 2>>(chunk);
+  u32 hash = mix(low + high * 0x85ebca6b);
+  auto& recent = recent_texts[hash % std::size(recent_texts)];
+  P s = R_P(recent.string);
+  if (recent.hash == hash && s && LEN(s) == length && !IS_WIDE(s) && !hits_of((Chunk)((CHUNK(DATA(s)) & first_bytes(length)) != chunk))) return s;
+  if (length > 8) s = str_short(chunk, length);
+  else s = str_in(bin_of(24), length), UNTYPED(u64, s + 16) = low;
+  return recent = { P_R(s), hash }, has_recent_texts = true, s;
+}
 KEPT_VARIABLES
 // Punctuation, arrows, boxes, Chinese, Japanese, Korean and emoji.
 INLINE u16 has_no_case(u16 c) {
@@ -1092,17 +1108,24 @@ static P str_unescape_uri(P s, B keeps_reserved) {
   if (UNLIKELY(LEN(out) || LEN(s) - from > 512)) return add_up(LEN(s)) ? out : EMPTY;
   return text_end(start, text_copy_range(at, s, from, LEN(s))) ?: EMPTY;
 }
+constexpr u64 MAX_SHORT_URI = 113;
 // Undefined if there is a lone surrogate.
 // The result is empty if it does not fit.
-static P str_escape_uri(P s, B keeps_reserved) {
+template<B is_short> INLINE P escape_uri(P s, B keeps_reserved) {
   u64 n = 0, length = LEN(s);
   u8 kept = UNRESERVED | keeps_reserved * RESERVED;
   auto is_kept = [&](u32 c) { return c < 128 && uri_kinds[c] & kept; };
   auto code_at = [data = CHARS(s), wide = IS_WIDE(s)](u64 n) -> u32 { return UNLIKELY(wide) ? ((u16*)data)[n] : (u8)data[n]; };
   while (n < length && is_kept(code_at(n))) n++;
   if (n == length) return s;
-  if (!has_room(9 * length)) return EMPTY;
-  char few[1024], *start = 9 * length <= sizeof few ? few : alloc(9 * length), *out = start;
+  // A long result is measured, and then written in its place.
+  P whole = 0;
+  if (u64 size = n; !is_short && length > 1 << 18 && (!has_memory_for(18 * length) || lacks_pages_for(18 * length) || STRESSING)) {
+    for (u32 c; n < length; n++) c = code_at(n), size += is_kept(c) ? 1 : c < 128 ? 3 : c < 0x800 || c >> 11 == 0x1b ? 6 : 9;
+    if (!str_fits(size, 0)) return EMPTY;
+    whole = str_new(size, 0);
+  } else if (!is_short && !has_room(9 * length)) return EMPTY;
+  char few[9 * MAX_SHORT_URI], *start = is_short ? few : whole ? DATA(whole) : alloc(9 * length), *out = start;
   auto escape = [&](u8 byte) { *out++ = '%', *out++ = "0123456789ABCDEF"[byte >> 4], *out++ = "0123456789ABCDEF"[byte & 15]; };
   for (n = 0; n < length; n++) {
     u32 c = code_at(n);
@@ -1115,10 +1138,13 @@ static P str_escape_uri(P s, B keeps_reserved) {
     int more = (c > 127) + (c > 0x7ff) + (c > 0xffff);
     for (escape(more ? 0xff80 >> more | c >> 6 * more : c); more--;) escape(0x80 | (c >> 6 * more & 63));
   }
-  P escaped = n < length ? 0 : !str_fits(out - start, 0) ? EMPTY : str_latin1(start, out - start);
-  if (start != few) dealloc(start);
+  if (whole) return n < length ? 0 : whole;
+  P escaped = n < length ? 0 : !is_short && !str_fits(out - start, 0) ? EMPTY : str_latin1(start, out - start);
+  if (!is_short) dealloc(start);
   return escaped;
 }
+OUTLINE P escape_long_uri(P s, B keeps_reserved) { return escape_uri<false>(s, keeps_reserved); }
+static P str_escape_uri(P s, B keeps_reserved) { return LIKELY(LEN(s) <= MAX_SHORT_URI) ? escape_uri<true>(s, keeps_reserved) : escape_long_uri(s, keeps_reserved); }
 
 // Numbers
 
@@ -1327,6 +1353,9 @@ static i64 match_point(const i32* run, P s, i64 at) {
   if (is_pair(s, at)) c = (c - 0xd7c0) << 10 | (str_code(s, ++at) & 1023);
   return in_set(run, c) ? at + 1 : -1;
 }
+RARE B is_newer_letter(u32 c) { return c == 0xa7dd || c == 0xa7e2 || c - 0xab6c < 2 || c - 0x1df00 < 256; }
+// Of two cases of a letter that ICU knows. Patterns go by the tables of Yarr, which are from Unicode 17.
+INLINE B is_newer_pair(u32 a, u32 b) { return UNLIKELY((a | b) & 0x8000) && is_newer_letter(std::max(a, b)); }
 // The low bit of `group` ignores case.
 // In the operand of a BACKREF, for the flags "i" and "u" together.
 constexpr u32 FOLDS_POINTS = 2 * RE_REGISTERS;
@@ -1337,7 +1366,7 @@ static i64 match_folded(P s, i64 at, const i32* range) {
   };
   for (i64 n = range[0]; n >= 0 && n < range[1];) {
     if (at >= LEN(s)) return -1;
-    if (u32 a = next(at), b = next(n); a != b && u_foldCase(a, U_FOLD_CASE_DEFAULT) != u_foldCase(b, U_FOLD_CASE_DEFAULT)) return -1;
+    if (u32 a = next(at), b = next(n); a != b && (u_foldCase(a, U_FOLD_CASE_DEFAULT) != u_foldCase(b, U_FOLD_CASE_DEFAULT) || is_newer_pair(a, b))) return -1;
   }
   return at;
 }
@@ -1349,14 +1378,28 @@ static i64 match_again(P s, i64 at, u32 group) {
     u32 a = str_code(s, at), b = str_code(s, n);
     if (a == b) continue;
     // The capital of a letter with a subscript iota is two letters.
-    if (group & 1 && a > 127 && b > 127 && u_toupper(a) == u_toupper(b) && (a < 0x1f80 || u_charType(u_toupper(a)) != U_TITLECASE_LETTER)) continue;
+    if (group & 1 && a > 127 && b > 127 && u_toupper(a) == u_toupper(b) && !is_newer_pair(a, b) && (a < 0x1f80 || u_charType(u_toupper(a)) != U_TITLECASE_LETTER)) continue;
     if (!(group & 1) || (a ^ b) != 32 || (a | 32) - 'a' >= 26) return -1;
   }
   return at;
 }
 
+// What this search may still spend before Yarr takes over. Each character that a run could give back costs 1.
+static i64 re_budget;
+static B re_is_early;
+// Where it has started.
+static u64 re_origin;
+// Behind the letters is "stacksRounds" of runtime/regexp.js.
+static u32 re_flags;
+// In words, which is more than Yarr would take. It takes over from there. As in src/patterns.ts.
+INLINE u64 re_max_stack(u32 flags) { return 1 << (flags >> 26 & 1 ? 27 : 21); }
+RARE B re_grow_stack(void) {
+  if (state.re_stack.length > re_max_stack(re_flags) && re_budget < INT64_MAX / 2) return re_budget = -1, re_is_early = false;
+  return vector_grow(&state.re_stack), true;
+}
+// The entry is left out if that has spent the budget, since nothing goes back after that.
 INLINE void re_push(i32 where, i32 at, i32 lowest) {
-  if (UNLIKELY(state.re_stack.length + 3 > state.re_stack.capacity)) vector_grow(&state.re_stack);
+  if (UNLIKELY(state.re_stack.length + 3 > state.re_stack.capacity) && !re_grow_stack()) return;
   u32* top = state.re_stack.items + (state.re_stack.length += 3);
   top[-3] = where, top[-2] = at, top[-1] = lowest;
 }
@@ -1365,13 +1408,10 @@ INLINE B re_rejects(const i32* pc, i32 c) {
   while (1 << *pc & (1 << RE_SAVE | 1 << RE_UNSET | 1 << RE_BOUNDARY | 1 << RE_START)) pc += 2;
   return *pc == RE_CHAR ? pc[1] != c : *pc == RE_RUN ? pc[2] && (c < 0 || !in_set(pc, c)) : *pc == RE_END && !pc[1] && c >= 0;
 }
-// What this search may still spend before Yarr takes over. Each character that a run could give back costs 1.
-static i64 re_budget;
-static B re_is_early;
 // The instruction behind the pattern's first choice, if that is a run without a bound, and where that run has last ended.
 static const i32* re_behind_lead;
 static i64 re_lead_end;
-constexpr i64 RE_ROUND_COST = 4;
+constexpr i64 RE_ROUND_COST = 4, RE_RETRY_COST = 2;
 template<typename Unit> __attribute__((aligned(64))) static i64 re_run(const i32* code, const i32* pc, P s, i64 at) {
   u64 bottom = state.re_stack.length;
   const Unit* units = (Unit*)DATA(s);
@@ -1444,7 +1484,9 @@ template<typename Unit> __attribute__((aligned(64))) static i64 re_run(const i32
       i32* top = (i32*)state.re_stack.items + state.re_stack.length - 3;
       if ((ok = top[0] >= 0)) pc = code + top[0], at = top[1];
       else state.re_registers[~top[0]] = top[1];
-      if (!ok || top[1]-- == top[2]) state.re_stack.length -= 3;
+      if (ok && top[1]-- != top[2]) break;
+      state.re_stack.length -= 3;
+      if (ok && UNLIKELY((re_budget -= RE_RETRY_COST) < 0)) return state.re_stack.length = bottom, -1;
     }
   }
 }
@@ -1524,7 +1566,7 @@ constexpr i32 YARR_MARK = 255;
 static i64 yarr_search(P code, P s, i64 from, B sticky);
 INLINE void note_search(P pattern, P s);
 constexpr i64 RE_GO_ON = -2;
-RARE i64 re_hand_over(const i32* code, u64 size_and_bits, P data, u64 length, i64 from, i64 last);
+RARE i64 re_hand_over(const i32* code, u64 size_and_bits, P data, u64 origin_and_length, i64 from, i64 last);
 // What src/patterns.ts knows of a compiled pattern. It is only worth finding out once a search has taken a while.
 struct Shortcuts {
   // If the pattern fails behind this first repetition, it does from anywhere in it.
@@ -1615,7 +1657,7 @@ INLINE B re_attempt(const i32* code, P s, i64 from) {
 INLINE void re_grant(u64 size, P s, B is_early) { re_is_early = is_early, re_budget = 128 * (512 + size) + (is_early ? 16l : 256l) * LEN(s); }
 // The attempt at `from` has used up the budget. With RE_GO_ON, it is to be made again.
 RARE i64 re_overspend(const i32* code, u64 size, P s, i64 from, i64 last) {
-  i64 at = re_hand_over(code, 4 * size + 2 * IS_WIDE(s) + re_is_early, DATA(s), LEN(s), from, last);
+  i64 at = re_hand_over(code, 4 * size + 2 * IS_WIDE(s) + re_is_early, DATA(s), re_origin << 32 | LEN(s), from, last);
   if (at == RE_GO_ON) re_grant(size, s, false), std::fill_n(state.re_registers, 2 * code[0], -1);
   return at;
 }
@@ -1680,13 +1722,17 @@ OUTLINE i64 re_search(P pattern, P s, i64 from, B sticky) {
   i64 last = LEN(s) - (i64)first[2];
   if (sticky || (*start == RE_START && !start[1])) last = i64_min(last, from);
   from = i64_max(from, 0);
-  if (code[LEN(pattern) - 3]) re_grant(LEN(pattern), s, true);
+  if (code[LEN(pattern) - 3]) re_grant(LEN(pattern), s, true), re_origin = from, re_flags = code[LEN(pattern) - 2];
   else re_budget = INT64_MAX;
   auto starts_with_anything = [&] { return *start == RE_RUN && start[3] >= MAX_LENGTH && in_set(start, ' ') && in_set(start, 'a'); };
   for (i64 cost = 256 + 2 * LEN(pattern), patience = from + cost; from <= last; from++) {
     if (UNLIKELY(from > patience) && from + (starts_with_anything() ? 48 : cost) < last && LEN(pattern) < 1 << 16) return re_search_far(code, LEN(pattern), s, from, last);
-    i64 before = std::exchange(from, re_find_start(first, s, from, last));
-    if (patience += (from - before) * 7 / 8; from > last) break;
+    // The pattern may turn out to need none of the rest.
+    i64 horizon = i64_min(last, from + 256 * cost), before = std::exchange(from, re_find_start(first, s, from, horizon));
+    if (patience += (from - before) * 7 / 8; from > horizon) {
+      from--;
+      continue;
+    }
     if (re_attempt(code, s, from)) return state.re_registers[0] = from;
     if (re_budget < 0)
       if (i64 at = re_overspend(code, LEN(pattern), s, from--, last); at != RE_GO_ON) return at;

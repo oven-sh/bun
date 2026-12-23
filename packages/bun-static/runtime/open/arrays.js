@@ -48,6 +48,7 @@ function numbersInView(handle) {
   return $c_dyn_append_view(out, handle) && out;
 }
 function spreadInto(out, source) {
+  if ($isSparse(source) && SPARSE.length(source) > 2 ** 28) throwTooLong();
   if (
     $state(source) & IRREGULAR &&
     $c_dyn_length(source) > 2 ** 28 &&
@@ -81,8 +82,15 @@ class IndexSteps extends Steps {
   $$step() {
     const list = this.$$list;
     const next = this.$$index + 1;
-    if (!(next < 2147483647)) return false;
-    const more = next < ($is(list, "typed") ? (checkAttached(list), list.length) : lengthOfList(list));
+    if (!(next < 2147483647))
+      return $isSparse(list) && next === 2147483647 && SPARSE.length(list) > next && throwTooLong();
+    const more =
+      next <
+      ($is(list, "typed")
+        ? (checkAttached(list), list.length)
+        : $isSparse(list)
+          ? (stopIfLate(), SPARSE.length(list))
+          : lengthOfList(list));
     this.$$index = more ? next : 2147483647;
     return more;
   }
@@ -156,14 +164,17 @@ function replaceElements(o, length, start, count, items) {
   for (let n = 0; n < items.length; n++) o[start + n] = items[n];
   return setListLength(o, length + growth);
 }
+/** Of a receiver and its object, below the length. That of a string would make a property for each of its characters. */
+const hasItem = (x, o, i) => typeof x === "string" || i in o;
+const itemIn = (x, o, i) => (typeof x === "string" ? x[i] : o[i]);
 function walkList(x, args, name) {
   "use shared";
   const o = listReceiver(x, name);
   const [length, f, self] = [lengthOfAny(o), listCallback(nth(args, 0), name), nth(args, 1)];
   const out = name === "map" || name === "filter" ? newOfSpecies(o, name === "map" ? length : 0) : undefined;
   for (let i = 0, count = 0; (i = pastHoles(o, i, 1)) < length; i++) {
-    if (!(i in o)) continue;
-    const item = o[i];
+    if (!hasItem(x, o, i)) continue;
+    const item = itemIn(x, o, i);
     const result = $call(f, self, item, i, o);
     if (out) name === "map" ? $define(out, i, result) : result && $define(out, count++, item);
     else if (result ? name === "some" : name === "every") return true;
@@ -176,7 +187,7 @@ function findInList(x, args, name, step, wantsIndex) {
   const [length, f] = [lengthOfAny(o), listCallback(nth(args, 0), name)];
   for (let i = step > 0 ? 0 : length - 1; i >= 0 && i < length; i += step) {
     stopIfLate();
-    const item = o[i];
+    const item = itemIn(x, o, i);
     if ($call(f, nth(args, 1), item, i, o)) return wantsIndex ? i : item;
   }
   if (wantsIndex) return -1;
@@ -187,7 +198,7 @@ function reduceList(x, args, name, step) {
   const [length, f] = [lengthOfAny(o), listCallback(nth(args, 0), name)];
   let [sum, hasSum] = [nth(args, 1), args.length > 1];
   for (let i = step > 0 ? 0 : length - 1; (i = pastHoles(o, i, step)) >= 0 && i < length; i += step)
-    if (i in o) ((sum = hasSum ? f(sum, o[i], i, o) : o[i]), (hasSum = true));
+    if (hasItem(x, o, i)) ((sum = hasSum ? f(sum, itemIn(x, o, i), i, o) : itemIn(x, o, i)), (hasSum = true));
   return hasSum ? sum : throwTypeError(`${name} of empty array with no initial value`);
 }
 function searchList(o, length, args, step) {
@@ -364,8 +375,22 @@ const ANY_LIST = {
   fill(x, args) {
     const o = toObject(x);
     const length = lengthOfAny(o);
-    for (let i = listPosition(nth(args, 1), length, 0), end = listPosition(nth(args, 2), length, length); i < end; i++)
-      (stopUnlessArray(o), (o[i] = nth(args, 0)));
+    const [start, end] = [listPosition(nth(args, 1), length, 0), listPosition(nth(args, 2), length, length)];
+    const value = nth(args, 0);
+    for (let i = start; i < end; i++) {
+      // A sparse array turns dense on the way.
+      if (
+        (i & 0xffff) === 0xffff &&
+        $is(o, "array") &&
+        !isProxy(o) &&
+        $isRegular(o, "prototype changes") &&
+        end <= o.length
+      ) {
+        for (let n = i & 0x3fffffff, stop = end & 0x3fffffff; n < stop; n++) $put(o, n, value);
+        break;
+      }
+      (length > 2 ** 28 ? stopIfLate() : stopUnlessArray(o), (o[i] = value));
+    }
     return o;
   },
   copyWithin(x, args) {

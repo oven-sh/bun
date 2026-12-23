@@ -17,6 +17,7 @@ import { OpenLowering, usesTarget } from "../open/lower";
 import { positionOfAwait } from "../places";
 import { RUNTIME, SYSTEM_NATIVES } from "../runtime";
 import {
+  AHEAD,
   boundNames,
   contains,
   HIDDEN,
@@ -328,6 +329,8 @@ export class PartLowering extends OpenLowering {
 
   override get(object: Reg, key: Reg) {
     const [holder, name] = [this.#builtins.get(object), this.#names.get(key)];
+    if (this.part.sealed && !this.part.isSystem && name && this.part.outline.replaced.has("." + String(name)))
+      this.#atRunTime(String(name));
     const code = holder && name && sealedMember(holder, name);
     if (!code) return this.emit("get", [object, key]);
     this.#builtins.set(this.nextReg, code);
@@ -806,6 +809,8 @@ export class PartLowering extends OpenLowering {
     const n = /^(globalThis|global|self)$/.test(id.name) && id.parent?.object === id ? id.parent : id;
     const { name } = n.property ?? n;
     if (name === "Reflect" && maySeePolyfill(n)) return true;
+    if (n.parent?.operator === "in" && n.parent.right === n && replaced.has(`${name}.${n.parent.left.value}`))
+      return true;
     return replaced.has(name) || (n.parent?.object === n && replaced.has(`${name}.${n.parent.property.name}`));
   }
   /** A function is an object too. Inside of another, just passing it on is too common to be watched. */
@@ -850,7 +855,7 @@ export class PartLowering extends OpenLowering {
     const { parent, node, scope } = this.fn;
     const { operator, left, callee } = n.expression ?? {};
     if (this.part.isSystem || callee?.name === "__later") return callee ? UNRELATED : DECLARATION;
-    if (callee && syncedImport(n.expression)) return UNRELATED;
+    if ((callee && syncedImport(n.expression)) || n.label?.name === AHEAD) return UNRELATED;
     if (node.async || n.kind?.includes("using") || (parent && scope.vars.values().some(v => v.refs.length)))
       return UNTRIED;
     if (n.declarations && !n.declarations[0].init) return UNRELATED;

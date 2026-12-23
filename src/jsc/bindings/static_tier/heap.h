@@ -191,6 +191,8 @@ INLINE P take_cell(u32 bin);
 static B is_collecting, is_flattening;
 // The second of each is from the build.
 static Vector permanent_cells[2], unique_bodies[2];
+// How many of each have been there since one epoch has ended, and since two have.
+static struct Survivors { u64 bodies, permanent; } survived_once, survived_twice;
 static Vector cards_of_build, shapes_of_owned;
 INLINE B is_framed(V v) { return v - STACK_BOTTOM < HEAP - STACK_BOTTOM; }
 // The first frame only links to the engine's stack.
@@ -298,12 +300,17 @@ RARE void reach_huge_page(u64 first, u64 to, B zeroed) {
   if (u64 full = first - PER_HUGE_PAGE; !has_large_build() && full * PAGE >= start_of_huge_pages() && fills_huge_page(full))
     if (int error = errno; madvise(PAGE_START(full), HUGE_PAGE, MADV_HUGEPAGE)) errno = error;
 }
+// See spans.h. No other cells have that bin.
+constexpr u64 MIN_MEDIUM = 2049, MAX_MEDIUM = 32 << 10, SPAN_BIN = BINS - 1;
+NO_ROOT B uses_spans;
+INLINE B is_span(const Page& page) { return page.bin == SPAN_BIN; }
+RARE void purge_spans(u64 pages = PAGE_LIMIT);
 // Whether much of the last huge page's worth of the heap is in buffers that nothing has been written to. It goes by samples, with a step that no usual size divides.
 RARE UNSANITIZED B has_blank_buffers(void) {
   constexpr u64 samples = 32, step = HUGE_PAGE / samples - 1576;
   u64 blank = 0;
   for (u64 at = page_top * PAGE - step, left = samples; left-- && at / PAGE >= first_own_page; at -= step)
-    if (Page& page = *PAGE_OF(at); page_state[at / PAGE] == USED && !page.size && state.pages[page.head].is_bytes) blank += !*(u64*)at;
+    if (Page& page = *PAGE_OF(at); page_state[at / PAGE] == USED && (page.size ? is_span(page) && page.is_bytes : state.pages[page.head].is_bytes)) blank += !*(u64*)at;
   return blank > samples / 3;
 }
 // Of free pages, by samples. Clearing them would then cost more than the few faults of the next buffer.
@@ -316,11 +323,21 @@ OUTLINE UNSANITIZED B were_hardly_used(u64 from, u64 to) {
     }
   return excess > 0;
 }
+// See pressure.h. It has a look when so many bytes of pages have been taken that were not resident.
+constexpr i64 FIRST_CHECK = 16 << 20;
+NO_ROOT i64 fresh_bytes;
+// Whether memory is so short that a full collection is due, whether one of the engine is, and whether that is under way.
+NO_ROOT B is_pressed, is_engine_pressed, is_relieving_both;
+RARE void check_memory(i64 coming), relieve_both(void), copy_for_good(P to, P from, u64 bytes);
+RARE B has_memory_for(i64 bytes);
+// Memory is also taken outside of this heap.
+INLINE void watch_memory(void) { if (UNLIKELY(Natives::Memory::isStale())) check_memory(0); }
 // All that have been taken, whether or not they are still in use. See rest.h.
 static u64 pages_since_rest;
 static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
   if (to > PAGE_LIMIT - 1) die("out of memory");
   if (zeroed && UNLIKELY(refilled_pages) && to - from >= (256 << 10) / PAGE && were_hardly_used(from, to)) stop_refilling();
+  if (i64 fresh = std::count(page_state + from, page_state + to, CLEAN) * PAGE; UNLIKELY((fresh_bytes += fresh) > FIRST_CHECK)) check_memory(fresh);
   for (u64 n = from; n < to; n++) {
     if (page_state[n] == DIRTY) {
       dirty_pages -= !!dirty_pages;
@@ -335,6 +352,7 @@ static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
   if ((until_collection -= (to - from) * PAGE) < 0 && (head != from || to - from > 1) && !is_flattening) end_runs();
   if (HAS_PARTS && !is_prebuilding) limit_peak();
   if (to <= page_top) return;
+  if (UNLIKELY(uses_spans)) purge_spans(to - page_top);
   // Zeroed memory often stays untouched, and the next cell would bring in all of its huge page. That matters in a small heap, and in one of such buffers.
   if (u64 last = (to - 1) * PAGE & -HUGE_PAGE; HAS_PARTS && last >= page_top * PAGE)
     if ((zeroed && last < HEAP + program.heap_size + state.gap + 8 * HUGE_PAGE) || (to - from < PER_HUGE_PAGE && has_blank_buffers())) madvise((P)last, HUGE_PAGE, MADV_NOHUGEPAGE);
@@ -399,7 +417,13 @@ INLINE B is_bulky(i64 bytes) { return HAS_PARTS && bytes > (192 << 10) + headroo
 static B has_leisure;
 static i64 haste;
 INLINE i64 bulk_budget(void) { return ((512 << 10) + (headroom + haste) / 8) >> has_leisure; }
-INLINE R start_of_cell(R p) { return PAGE_OF(p)->size ? p - p % (u32)PAGE % PAGE_OF(p)->size : PAGE_OF(p)->head << PAGE_BITS; }
+// Whether the process could not take another 256 MB. What only pays in a large heap then starts sooner.
+NO_ROOT B has_little_memory;
+// Whether the memory will run out before the heap does.
+NO_ROOT B memory_ends_first;
+OUTLINE P take_from_span(u64 bytes, B zeroed = false), alloc_in_span(u64 bytes);
+INLINE B suits_span(u64 bytes) { return UNLIKELY(bytes - MIN_MEDIUM < MAX_MEDIUM - MIN_MEDIUM && uses_spans); }
+INLINE R start_of_cell(R p) { return PAGE_OF(p)->size ? p - (p % (u32)PAGE + (is_span(*PAGE_OF(p)) ? PAGE_OF(p)->next : 0)) % PAGE_OF(p)->size : PAGE_OF(p)->head << PAGE_BITS; }
 INLINE u64 size_of_cell(R cell) { return PAGE_OF(cell)->size ?: PAGE_OF(cell)->count * PAGE; }
 static P take_large_cell(u64 bytes, B zeroed);
 OUTLINE P alloc_pages(u64 bytes, B zeroed) {
@@ -494,8 +518,12 @@ OUTLINE P alloc_long_text(u64 size, B is_string) {
   return PAGE_OF(p)->has_only_numbers = true, PAGE_OF(p)->is_string = is_string, PAGE_OF(p)->is_bytes = !is_string, p;
 }
 INLINE P alloc_text(u64 size, B is_string = true) { return fenced(LIKELY(size <= MAX_SMALL) ? take_cell(bin_of(with_fence(size))) : alloc_long_text(with_fence(size), is_string), size); }
+// The same for a cell that need not start a page, however long it is.
+OUTLINE P alloc_medium_text(u64 size, B is_string) { return (suits_span(size) ? alloc_in_span(size) : 0) ?: alloc_text(size, is_string); }
+INLINE P alloc_packed_text(u64 size, B is_string = true) { return LIKELY(size < MIN_MEDIUM) ? alloc_text(size, is_string) : alloc_medium_text(size, is_string); }
 static B has_only_numbers(P array);
 INLINE P alloc_elements(P array, u64 size, B is_typed, B zeroed = false) {
+  if (P p = is_typed && suits_span(size) ? take_from_span(size, zeroed) : 0) return p;
   if (size <= MAX_SMALL) return zeroed ? (P)memset(alloc(size), 0, size) : alloc(size);
   P p = fenced(alloc_pages(with_fence(size), zeroed), size, is_typed * size);
   return PAGE_OF(p)->has_only_numbers = has_only_numbers(array), PAGE_OF(p)->is_bytes = is_typed, p;
@@ -582,7 +610,52 @@ INLINE B is_far_index(u64 index, u64 dense) {
   if (index > dense + MIN_FAR && index <= 1 << 17) skipped_elements += index - dense;
   return is_far(index + 1, dense, 0);
 }
-INLINE B is_far_length(u64 length, u64 dense) { return length > MAX_PADDED && is_far(length, dense, 0); }
+// That of the latest long `Array(n)`.
+NO_ROOT u64 expected_length;
+// The latest lengths that have left an array sparse although there would have been room.
+NO_ROOT u32 postponed_lengths[16], postponements;
+// The most that was left of a gigabyte when such a length was set. What was in use by then is no padding.
+NO_ROOT i64 room_before_padding;
+// In parts, the latest of them that has turned out to be meant as room. Being sparse at first would split the gaps that the next such arrays need.
+NO_ROOT u64 gathered_length;
+// The latest array that was padded for that reason. Its storage may have been freed, so what is there is only a hint.
+NO_ROOT struct { P data; u64 length; } trusted_padding;
+INLINE void note_padding(P a, u64 length) { if (UNLIKELY(length > FREELY_PADDED) && length == trusted_padding.length) trusted_padding.data = DATA(a); }
+UNSANITIZED RARE B was_padding_used(void) {
+  auto [data, length] = trusted_padding;
+  for (u64 n = 1; data && n < 64; n++) if (V x = ((V*)data)[length * n / 64]; x && x != HOLE) return true;
+  return !data;
+}
+// Holes may take about half of the memory that the process is allowed.
+INLINE B has_memory_to_pad(u64 length) {
+  NO_ROOT u64 granted;
+  u64 total = state.used_pages * PAGE + 16 * length;
+  return total <= std::max(granted, 32ul << 20) || (has_memory_for(total) && (granted = total));
+}
+constexpr u64 HOLES_PER_ELEMENT = 512;
+static void array_expect(u64 length) { expected_length = length; }
+// A length that is far beyond the elements is often only meant as a limit.
+RARE B is_far_long_length(P a, u64 length) {
+  if (length > MAX_PADDED) return is_far(length, LEN(a), 0);
+  if ((length == std::exchange(expected_length, 0) && state.used_pages * PAGE + 8 * length < 2ul << 30) || length <= HOLES_PER_ELEMENT * LEN(a) || length <= EXTRA(a) >> 2) return false;
+  if (length <= 2 * gathered_length && 2 * length >= gathered_length) {
+    if (was_padding_used()) return trusted_padding = { 0, length }, false;
+    gathered_length = 0;
+  }
+  room_before_padding = i64_max(room_before_padding, (1 << 30) - state.used_pages * PAGE);
+  if (length <= MAX_PADDED / 4 && state.used_pages * PAGE + room_before_padding < 1536 << 20 && !lacks_pages_for(16 * length) && has_memory_to_pad(length)) return false;
+  return postponed_lengths[postponements++ % std::size(postponed_lengths)] = length, true;
+}
+// As is_far, for one that is sparse. A length that was meant as room shows by being used.
+static B stays_far(u64 length, u64 dense, u64 count) {
+  if (!is_far(length, dense, count)) return false;
+  if (!postponements || length > HOLES_PER_ELEMENT * (dense + count) || !std::ranges::count(postponed_lengths, length)) return true;
+  // Looking for room takes too long to do it for each element. Only in parts may this collect.
+  if (!HAS_PARTS) return (page_top * PAGE + 9 * length > HEAP_END - PAGE && (dense + count) % 4096) || lacks_pages_for(9 * length);
+  if (!lacks_pages_for(9 * length) || makes_room(8 * length)) return gathered_length = length, trusted_padding = {}, false;
+  return std::ranges::replace(postponed_lengths, (u32)length, 0u), true;
+}
+INLINE B is_far_length(P a, u64 length) { return UNLIKELY(length > FREELY_PADDED) && is_far_long_length(a, length); }
 
 [[noreturn]] RARE void out_of_bounds(void) { die("unsupported: an array shrank while a built-in was walking it"); }
 INLINE void array_free(P a) {
@@ -659,7 +732,7 @@ OUTLINE void array_move(P a, u64 count, u32 size) {
   u64 bytes = usable_size(i64_max(regained_capacity(a, i64_max(count, LEN(a) * (LEN(a) < 16 ? 3ul : 2ul))) * size, least));
   if (bytes <= MAX_SMALL || (EXTRA(a) & 3) != OWNS_DATA || !grow_in_place(DATA(a), bytes)) {
     P data = (collect_before(bytes), alloc_elements(a, bytes, false));
-    copy_bytes(data, DATA(a), (u64)LEN(a) * size);
+    UNLIKELY(bytes >= 16 << 20) && EXTRA(a) & OWNS_DATA ? copy_for_good(data, DATA(a), (u64)LEN(a) * size) : copy_bytes(data, DATA(a), (u64)LEN(a) * size);
     array_free(a);
     set_data(a, data);
   }

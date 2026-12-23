@@ -1,6 +1,7 @@
 //! The part of the body of a request that the program has not taken yet. Clients could fill the tier's heap with it, so it is here.
 
 use core::cell::{Cell, RefCell};
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
@@ -11,11 +12,22 @@ use super::{DONE, Id, Outcome, STATE};
 const BLOCK_SIZE: usize = 256 * 1024;
 /// From this size on, a body is not to be in memory twice while it moves.
 const LARGE: usize = 8 << 20;
+/// Nor is any while so many bytes wait, since all of them may end at once.
+const MUCH: usize = 64 << 20;
+
+/// The bytes of all uploads.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Default)]
 pub(super) struct Upload {
     blocks: RefCell<VecDeque<Vec<u8>>>,
     size: Cell<usize>,
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        WAITING.fetch_sub(self.size.get(), Relaxed);
+    }
 }
 
 pub(super) fn size_of(id: Id) -> usize {
@@ -29,6 +41,7 @@ pub(super) fn append(id: Id, chunk: &[u8]) {
         upload
     });
     upload.size.update(|size| size + chunk.len());
+    WAITING.fetch_add(chunk.len(), Relaxed);
     let mut blocks = upload.blocks.borrow_mut();
     match blocks.back_mut() {
         Some(last) if last.len() + chunk.len() <= BLOCK_SIZE => last.extend_from_slice(chunk),
@@ -45,13 +58,15 @@ pub(super) fn take(call: &mut Call<'_>) -> Outcome {
     let id = Id(call.count());
     let upload = STATE.uploads.get(id)?;
     let mut room = call.room();
-    let is_large = room.len() >= LARGE;
+    let is_large =
+        room.len() >= LARGE || (room.len() >= BLOCK_SIZE && WAITING.load(Relaxed) >= MUCH);
     let mut blocks = upload.blocks.borrow_mut();
     while let Some(mut block) = blocks.pop_front() {
         let count = block.len().min(room.len());
         room.split_off_mut(..count)?
             .copy_from_slice(&block[..count]);
         upload.size.update(|size| size - count);
+        WAITING.fetch_sub(count, Relaxed);
         if count < block.len() {
             blocks.push_front(block.split_off(count));
             return DONE;

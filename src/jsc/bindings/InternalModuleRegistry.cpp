@@ -380,6 +380,44 @@ Structure* InternalModuleRegistry::createStructure(VM& vm, JSGlobalObject* globa
     return Structure::create(vm, globalObject, jsNull(), TypeInfo(InternalFieldTupleType, StructureFlags), info(), 0, 0);
 }
 
+extern "C" void Bun__StaticTier__observe(JSGlobalObject*, EncodedJSValue object, const String& name, EncodedJSValue value);
+
+// Statically compiled code has its own copies of these. See MIRRORED in packages/bun-static/runtime/protocol.js.
+static void showToStaticTier(JSGlobalObject* globalObject, InternalModuleRegistry::Field id, JSValue module, bool isNested = false)
+{
+    using enum InternalModuleRegistry::Field;
+    static constexpr std::pair<InternalModuleRegistry::Field, ASCIILiteral> names[] = {
+        { NodeNet, "net"_s },
+        { NodeTLS, "tls"_s },
+        { NodeHttp, "http"_s },
+        { NodeHttps, "https"_s },
+        { NodeHttpAgent, "_http_agent"_s },
+        { NodeHttp2, "http2"_s },
+        { NodeHttpClient, "_http_client"_s },
+        { NodeTLSWrap, "_tls_wrap"_s },
+        { ThirdpartyWS, "ws"_s },
+        { NodeDgram, "dgram"_s },
+        { NodeDNS, "dns"_s },
+        { NodeDNSPromises, "dns/promises"_s },
+    };
+    for (auto [other, name] : names) {
+        if (other == id)
+            Bun__StaticTier__observe(globalObject, JSValue::encode(isNested ? jsNull() : jsUndefined()), name, JSValue::encode(module));
+    }
+}
+
+extern "C" void Bun__showLoadedModulesToStaticTier(JSGlobalObject* globalObject)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    auto* registry = defaultGlobalObject(globalObject)->internalModuleRegistry();
+    for (unsigned i = 0; i < InternalModuleRegistryConstants::moduleCount; i++) {
+        auto id = static_cast<InternalModuleRegistry::Field>(i);
+        if (JSValue module = registry->internalField(id).get(); module && module.isObject())
+            showToStaticTier(globalObject, id, module);
+        RETURN_IF_EXCEPTION(scope, );
+    }
+}
+
 JSValue InternalModuleRegistry::requireId(JSGlobalObject* globalObject, VM& vm, Field id)
 {
     auto throwScope = DECLARE_THROW_SCOPE(vm);
@@ -391,6 +429,8 @@ JSValue InternalModuleRegistry::requireId(JSGlobalObject* globalObject, VM& vm, 
         internalField(id).set(vm, this, value);
         if (vm.hasCompiledCode()) [[unlikely]]
             JSC::AOT::hostDidLoadBuiltinModule(globalObject, id, value);
+        showToStaticTier(globalObject, id, value);
+        RETURN_IF_EXCEPTION(throwScope, {});
     }
     return value;
 }
@@ -476,6 +516,8 @@ JSC_DEFINE_HOST_FUNCTION(InternalModuleRegistry::jsCreateInternalModuleById, (JS
     auto mod = registry->createInternalModuleById(lexicalGlobalObject, vm, static_cast<Field>(id));
     RETURN_IF_EXCEPTION(throwScope, {});
     registry->internalField(static_cast<Field>(id)).set(vm, registry, mod);
+    showToStaticTier(lexicalGlobalObject, static_cast<Field>(id), mod, true);
+    RETURN_IF_EXCEPTION(throwScope, {});
     return JSValue::encode(mod);
 }
 

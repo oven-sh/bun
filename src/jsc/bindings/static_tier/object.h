@@ -141,8 +141,17 @@ typedef struct TableRef { R table; } TableRef;
 
 INLINE u32 entry_hash(Key key) { return key_on_heap(key) ? EXTRA(R_P(key)) >> 3 : key_hash(key); }
 INLINE u64 key_bit(Key key) { return 1ul << (entry_hash(key) >> 19 & 63); }
+// The engine compares a key once, however often it is looked up. Only a collection frees or moves a string that is not on the pile.
+RARE B same_long_key(Key a, Key b) {
+  NO_ROOT struct { Key a, b; u32 length; u64 collection; } equal[32];
+  auto& known = equal[(a + b) * 0x9e3779b1u >> 27];
+  if (known.a == a && known.b == b && known.length == LEN(R_P(a)) && known.length == LEN(R_P(b)) && known.collection == collections) return true;
+  if (!str_equals(R_P(a), R_P(b))) return false;
+  if (!((HEADER(R_P(a)) | HEADER(R_P(b))) & IS_PILED)) known = { a, b, LEN(R_P(a)), collections };
+  return true;
+}
 INLINE B same_key(Key a, Key b) {
-  return a == b || (key_on_heap(a) && key_on_heap(b) && entry_hash(a) == entry_hash(b) && str_equals(R_P(a), R_P(b)));
+  return a == b || (key_on_heap(a) && key_on_heap(b) && entry_hash(a) == entry_hash(b) && (UNLIKELY(LEN(R_P(a)) > MAX_SMALL) ? same_long_key(a, b) : str_equals(R_P(a), R_P(b))));
 }
 INLINE u32 index_mask(Table* t) { return ~0u >> (__builtin_clz(t->capacity) - 1); }
 static void index_insert(Table* t, Entry* e) {
@@ -150,20 +159,58 @@ static void index_insert(Table* t, Entry* e) {
   while (*at && (!at.is_far() || ((Entry*)R_P(*at))->key)) at.next_for(e->key);
   *at = P_R((P)e);
 }
+OUTLINE void index_table(Table* t) {
+  u64 bytes = 4 * (index_mask(t) + 1ul);
+  t->index = P_R((P)memset(alloc(bytes), 0, bytes)), note_store(&t->index);
+  EACH_ENTRY(e, t) index_insert(t, e);
+}
+constexpr i64 NEEDS_INDEX = -2;
+// From the first number of keys on, it is worth finding out that they are integers in ascending order. From the second, that beats an index even with gaps.
+constexpr u32 MANY_KEYS = 1 << 12, MOST_INDEXED_IN_ORDER = 1 << 24;
+// The position among such keys, or -1. Those at both ends are there, and this one is between them.
+template<typename T> OUTLINE i64 search_in_order(const T* all, u64 count, Key key) {
+  for (u64 low = 0, high = count - 1, round = 0;; round++) {
+    if (high - low < 2) return all[low].key == key ? low : all[high].key == key ? high : -1;
+    u64 n = std::clamp(low + (round & 1 ? (high - low) / 2 : (high - low) * (key - all[low].key) / (all[high].key - all[low].key)), low + 1, high - 1);
+    if (!all[n].key || all[n].key == key) return all[n].key ? n : NEEDS_INDEX;
+    (all[n].key < key ? low : high) = n;
+  }
+}
+// A table of the heap with room for MANY_KEYS has a word behind its entries: how many of them are known to ascend.
+#define ASCENDING_ENTRIES(t) UNTYPED(u32, (P)((t)->entries + (t)->capacity))
+INLINE Table* table_alloc(u64 capacity, u64 seen) {
+  Table* t = (Table*)alloc(sizeof(Table) + capacity * sizeof(Entry) + 4 * (capacity >= MANY_KEYS));
+  *t = Table { 0, capacity, 0, seen };
+  if (capacity >= MANY_KEYS) ASCENDING_ENTRIES(t) = 0;
+  return t;
+}
+OUTLINE Entry* search_unindexed(Table*, Key);
 OUTLINE Entry* table_search(Table* t, Key key) {
   if (t->length <= SMALL_TABLE) {
     EACH_ENTRY(e, t) if (same_key(key, e->key)) return e;
     return 0;
   }
-  if (!t->index) {
-    u64 bytes = 4 * (index_mask(t) + 1ul);
-    t->index = P_R((P)memset(alloc(bytes), 0, bytes)), note_store(&t->index);
-    EACH_ENTRY(e, t) index_insert(t, e);
-  }
+  if (!t->index) return search_unindexed(t, key);
   for (Probe at { (u32*)R_P(t->index), index_mask(t), entry_hash(key) };; at.next_for(key)) {
     Entry* e = (Entry*)R_P(*at);
     if (!e || same_key(key, e->key)) return e;
   }
+}
+// As "search_ascending".
+INLINE i64 search_ascending_entries(Table* t, Key key, u32 most_indexed = MOST_INDEXED_IN_ORDER) {
+  const Entry* all = t->entries;
+  u32 count = t->length, first = all->key, last = all[count - 1].key;
+  if (count < MANY_KEYS || (u64)t < HEAP || !(first & last & 1)) return NEEDS_INDEX;
+  for (u32 n = ASCENDING_ENTRIES(t) ?: 1; n < count; n++)
+    if (!(all[n - 1].key & 1) || all[n].key <= all[n - 1].key) return NEEDS_INDEX;
+  ASCENDING_ENTRIES(t) = count;
+  if (!(key & 1) || key < first || key > last) return -1;
+  for (u32 n : { (key - first) / 2, count - 1 }) if (n < count && all[n].key == key) return n;
+  return count > most_indexed ? search_in_order(all, count, key) : NEEDS_INDEX;
+}
+OUTLINE Entry* search_unindexed(Table* t, Key key) {
+  i64 n = search_ascending_entries(t, key);
+  return n == NEEDS_INDEX ? index_table(t), table_search(t, key) : n < 0 ? 0 : t->entries + n;
 }
 // Where a key with this hash was last found. The records of a list have it in the same place.
 static u8 key_places[256];
@@ -226,8 +273,7 @@ INLINE void table_dealloc(Table* t) {
 OUTLINE Table* table_grow(Table* t) {
   u64 capacity = 2;
   EACH_ENTRY(e, t) capacity += 2 + (t->length < 16);
-  Table* grown = (Table*)alloc(sizeof(Table) + capacity * sizeof(Entry));
-  *grown = Table { 0, capacity, 0, t->seen };
+  Table* grown = table_alloc(capacity, t->seen);
   EACH_ENTRY(e, t) grown->entries[grown->length++] = *e;
   table_dealloc(t);
   return grown;
@@ -235,8 +281,7 @@ OUTLINE Table* table_grow(Table* t) {
 // Its object may be on the stack, in a loop that allocates nothing else. So this may collect, unlike other storage.
 INLINE Table* table_new(u64 capacity) {
   if (UNLIKELY(until_collection < 0) && !HAS_PARTS) collect(AMID_OBJECT);
-  Table* t = (Table*)alloc(sizeof(Table) + capacity * sizeof(Entry));
-  return *t = Table { 0, capacity }, t;
+  return table_alloc(capacity, 0);
 }
 INLINE void entry_set(Entry* e, V value) { e->value = value, note_card((P)e + 4); }
 INLINE void table_append(Table* t, Key key, u32 hint, V value) {
@@ -289,6 +334,8 @@ OUTLINE V stray_get(Table* t, V name) {
   return found ? found->value : HOLE;
 }
 OUTLINE __attribute__((pure)) V stray_at(Table* t, Key key) {
+  // It cannot make an index.
+  if (i64 n; UNLIKELY(!t->index && t->length >= MANY_KEYS) && (n = search_ascending_entries(t, key, 0)) != NEEDS_INDEX) return n < 0 ? HOLE : t->entries[n].value;
   Entry* found = t->index ? table_search(t, key) : 0;
   if (!t->index) EACH_ENTRY(e, t) if (e->key == key) found = e;
   return found ? found->value : HOLE;
@@ -296,6 +343,7 @@ OUTLINE __attribute__((pure)) V stray_at(Table* t, Key key) {
 OUTLINE void stray_set(TableRef* ref, V name, V value) {
   Key key = key_of(name);
   value == HOLE ? table_delete(ref, key) : (void)table_set(ref, key, 0, value);
+  if (Table* t = TABLE(ref); t && !t->index && t->length > 3 * SMALL_TABLE) index_table(t);
 }
 // A typed array has no property whose name spells a number.
 static B spells_number(P s) {
@@ -316,10 +364,15 @@ INLINE void far_store(P a, u64 rep, u64 index, V value) {
 }
 static void far_pad(P a, u64 rep, u64 length) {
   array_reserve(a, length, rep >= AS_N ? 8 : 4);
-  for (u64 n = std::exchange(LEN(a), length); n < length; n++) far_store(a, rep, n, HOLE);
+  u64 from = std::exchange(LEN(a), length);
+  if (from >= length) return;
+  far_store(a, rep, from, HOLE);
+  auto repeat = [=](auto* elements) { std::fill(elements + from + 1, elements + length, +elements[from]); };
+  rep >= AS_N ? repeat((u64*)DATA(a)) : repeat((u32*)DATA(a));
 }
+// It stays as it is if there is no room.
 static void far_gather(P a, TableRef* ref, u32* far, u64 rep) {
-  if (*far > MAX_LENGTH) die("unsupported: an array of more than 2^29 elements in a built-in");
+  if (*far > MAX_LENGTH || (*far > MAX_PADDED / 4 && lacks_pages_for((rep >= AS_N ? 9ul : 5ul) * *far))) return;
   far_pad(a, rep, std::exchange(*far, 0));
   B is_empty = true;
   EACH_ENTRY(e, TABLE(ref)) {
@@ -332,7 +385,7 @@ static void far_set(P a, TableRef* ref, u32* far, u64 rep, u64 index, V value) {
   if (!*far && !is_far_index(index, LEN(a))) return far_pad(a, rep, index + 1), far_store(a, rep, index, value);
   stray_set(ref, f64_V(index), value);
   if (index < UINT32_MAX) *far = i64_max(*far, index + 1);
-  if (!is_far(*far, LEN(a), TABLE(ref)->length)) far_gather(a, ref, far, rep);
+  if (!stays_far(*far, LEN(a), TABLE(ref)->length)) far_gather(a, ref, far, rep);
 }
 static void far_resize(P a, TableRef* ref, u32* far, u64, u64 length) {
   WTF::Vector<Key> removed;
@@ -340,7 +393,7 @@ static void far_resize(P a, TableRef* ref, u32* far, u64, u64 length) {
     u64 index = e->key & 1 ? (i32)e->key >> 1 : name_index(e->key);
     if (index >= length && index < 0xffffffff) removed.append(e->key);
   }
-  *far = (*far ? length > MIN_FAR + 1 && length > LEN(a) : is_far_length(length, LEN(a))) ? length : 0;
+  *far = (*far ? length > MIN_FAR + 1 && length > LEN(a) : is_far_length(a, length)) ? length : 0;
   for (Key key : removed) table_delete(ref, key);
 }
 
@@ -714,6 +767,17 @@ OUTLINE void reflect_any_keys(P out, P receiver, u32 mode) {
 }
 
 // How many keys an object that is no array has, or -1 if it takes a list to tell.
+// For a record that has just been parsed.
+static void reflect_trim(P o) {
+  if (LIKELY(!is_frugal) || TAG(o) >= program.tags || !OUTLINE_OF(o).tables[0]) return;
+  auto* ref = (TableRef*)(o + OUTLINE_OF(o).tables[0]);
+  Table* t = TABLE(ref);
+  if (!t || !t->length || t->length == t->capacity || t->length > 64) return;
+  u64 size = sizeof(Table) + t->length * sizeof(Entry);
+  Table* tight = (Table*)alloc(size);
+  copy_bytes((P)tight, (P)t, size), tight->capacity = t->length, tight->index = 0, table_dealloc(t);
+  note_store(ref), ref->table = P_R((P)tight);
+}
 static i64 reflect_count(P o) {
   const Description* d = &DESCRIPTIONS[TAG(o)];
   if (!d->index || !d->listed || (d->attributes && attributes_ref(o)->table)) return -1;

@@ -281,7 +281,7 @@ function makeRealResponse() {
   const { status, statusText, method, url, redirected } = state;
   const { facts, sizeHint } = state.body;
   return state.move(this, "Response", (body, headers) => {
-    const real = newInEngine("Response", body, { __proto__: null, statusText, headers, method });
+    const real = $prelude.engine("newResponse", body, statusText, headers, method);
     return amended(state.shareHeaders(real), status, url, redirected, state.fields?.facts, facts, sizeHint);
   });
 }
@@ -381,7 +381,7 @@ function methodFrom(given) {
   return /^(delete|get|head|options|post|put)$/i.test(text) ? text.toUpperCase() : nameOf(text) ? text : "GET";
 }
 /** Undefined if it is not valid. */
-const hrefOf = text => URL.parse(text)?.href;
+const hrefOf = text => $prelude.hrefFor(text);
 
 class Query extends Message {
   #url;

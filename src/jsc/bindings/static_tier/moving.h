@@ -179,7 +179,7 @@ class Mover {
   List<u32> choose_pages(void) {
     List<u32> chosen;
     i64 holes[ALL_BINS] {};
-    each_page([&](u64 n, Page& page) { if (page.size && (page.used = count_bits(live_bits, n))) holes[page.bin] += page.carved - page.used * page.size; });
+    each_page([&](u64 n, Page& page) { if (page.size && !is_span(page) && (page.used = count_bits(live_bits, n))) holes[page.bin] += page.carved - page.used * page.size; });
     auto should_go = [&](u64 n, Page& page) -> B {
       if (INSPECTOR_WANTS(TO_MOVE)) return true;
       if (STRESSING && stress.seed) return stress.below(8);
@@ -216,7 +216,7 @@ public:
     sparse_credit = reason & SHELVING ? 0 : reason & TIGHTLY ? (32 << 20) + state.used_pages * PAGE / 64 : INT64_MAX;
     auto is_sparse = [&](Page& page) { return page.used * page.size < (page.bin < BINS ? PAGE / 4 : most) && (sparse_credit -= page.used * page.size) > 0; };
     each_page([&](u64, Page& page) {
-      page.is_loose = !page.size ? state.pages[page.head].is_string : STRESSING ? !stress.seed || stress.below(16) : has_views(page) || is_sparse(page) || INSPECTOR_WANTS(TO_MOVE);
+      page.is_loose = !page.size ? state.pages[page.head].is_string : is_span(page) ? true : STRESSING ? !stress.seed || stress.below(16) : has_views(page) || is_sparse(page) || INSPECTOR_WANTS(TO_MOVE);
     });
     if (reason & SHELVING) return;
     // All of the other short texts may go to new pages, and hashing them is slow. So if there are many, they take turns.

@@ -1,4 +1,4 @@
-// AOT takes the file that a computed name may find through the "imports" of a package.json, but does not always report that name.
+// AOT takes the file that a computed name may find in a package or through the "imports" of a package.json, but does not always report that name.
 
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -12,8 +12,26 @@ const SPELLED =
 const targetsIn = (value: unknown): string[] =>
   typeof value === "string" ? [value] : Object.values(value ?? {}).flatMap(targetsIn);
 
-/** The names with "#" that a file may compute, of modules that AOT has. */
-export function subpathsOf(path: string, contents: Contents): string[] {
+/** The names other than paths that a file may compute, of modules that AOT has. */
+export function bareNamesOf(path: string, contents: Contents, isRequired: boolean) {
+  const unnamed = unnamedIn(contents);
+  // The entry is one.
+  const words = unnamed.size > 1 && existsSync(path) ? readFileSync(path, "utf8").match(PACKAGE) : [];
+  const packages = [...new Set(words)].filter(name => unnamed.has(resolveName(name, path, isRequired)!));
+  return [...new Set(subpathsOf(path, contents)), ...packages].filter(name => {
+    const file = resolveName(name, path, isRequired);
+    return file && contents.has(file) && !contents.data?.has(file) && !mayBePartial(file, contents);
+  });
+}
+const PACKAGE = /(?<=["'\x60])[\w@][\w./-]{0,200}(?=["'\x60])/g;
+const allUnnamed = new WeakMap<Contents, Set<string>>();
+const unnamedIn = (contents: Contents) =>
+  allUnnamed.getOrInsertComputed(contents, () => {
+    const named = new Set(contents.values().flatMap(list => list.map(({ file }) => file)));
+    return new Set(contents.keys().filter(file => !named.has(file) && !contents.data?.has(file)));
+  });
+
+function subpathsOf(path: string, contents: Contents): string[] {
   const manifest = nearest("package.json", path);
   if (!manifest.includes('"imports"') || !existsSync(path)) return [];
   const [names, starts]: string[][] = [[], []];
@@ -31,11 +49,7 @@ export function subpathsOf(path: string, contents: Contents): string[] {
         if (starts.some(start => name.startsWith(start))) names.push(name);
       }
     }
-  return [...new Set(names)].filter(name => {
-    const file = resolveName(name, path);
-    if (!file || !contents.has(file) || contents.data?.has(file) || mayBePartial(file, contents)) return false;
-    return file === resolveName(name, path, true);
-  });
+  return names;
 }
 /** Of data, a statement may only take some members, and the rest is not for the executable. */
 const mayBePartial = (path: string, contents: Contents) =>

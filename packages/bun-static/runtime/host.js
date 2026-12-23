@@ -154,8 +154,27 @@ function symbolFor(key, description) {
   if (!registry.size)
     for (let n = 0, s; (s = $c_symbol_at(Symbol.iterator, n)) !== undefined; n++)
       if (s?.$$key) registry.set(s.$$key, s);
-  if (!registry.has(key)) registry.set(key, newSymbol(description, key));
-  return registry.get(key) ?? Symbol.iterator;
+  if (!registry.has(key) && registry.size < 4096) registry.set(key, newSymbol(description, key));
+  return registry.get(key) ?? passingSymbol(key, description);
+}
+/** The rest of the registry has the distances of its symbols from Symbol.iterator, which do not keep them. */
+const passingSymbols = new Map();
+let pruneSymbolsAt = 4096;
+function symbolIfKept(key, distance) {
+  const symbol = $c_symbol_behind(Symbol.iterator, distance | 0);
+  return symbol?.$$key === key ? symbol : undefined;
+}
+function passingSymbol(key, description) {
+  "use shared";
+  "use rare";
+  const known = symbolIfKept(key, passingSymbols.get(key) ?? 0);
+  if (known) return known;
+  if (passingSymbols.size >= pruneSymbolsAt) {
+    passingSymbols.forEach((distance, other) => void (symbolIfKept(other, distance) || passingSymbols.delete(other)));
+    pruneSymbolsAt = passingSymbols.size + (passingSymbols.size >> 2) + 4096;
+  }
+  const symbol = newSymbol(description, key);
+  return (passingSymbols.set(key, ($c_address_of(symbol) - $c_address_of(Symbol.iterator)) | 0), symbol);
 }
 const registeredSymbol = name => symbolFor(`@${name}`, name);
 __native(Symbol, function (description) {
@@ -186,7 +205,7 @@ function sender(objects, ids, writes) {
     else if (o instanceof Promise) sendCopy("promise");
     else if (o.$$isCopied) o.$$send();
     else if ($is(o, "closure")) sendCopy("closure", o.$$boundTarget?.$$boundName ?? o.$$name, o.$$length);
-    else if ($is(o, "array")) ($c_host_text("array"), $c_host_number(o.length));
+    else if ($is(o, "array")) ($c_host_text("array"), $c_host_number(SPARSE.length(o)));
     else $c_host_text(typeof o === "function" ? "function" : isRealError(o) ? "error" : "object");
   }
   return x => {
@@ -262,7 +281,8 @@ function receive() {
   if (tag === Tag.HOST_LARGE) sweepAt = 0;
   return ownerOf(handleFor(id, tag === Tag.HOST_FUNCTION));
 }
-function receiveGift(kind) {
+const receiveGift = kind => (kind <= Gift.RECORD ? receiveHolder(kind) : receiveOtherGift(kind));
+function receiveOtherGift(kind) {
   "use reserve";
   "use shared";
   "use rare";
@@ -271,19 +291,46 @@ function receiveGift(kind) {
     kind === Gift.PROMISE ? followInEngine(promise, hostOnly(receive()), x => x, true) : fulfill(promise, receive());
     return promise;
   }
+  if (kind === Gift.MORE) return ($c_host_take_more(+!!__mentions.writesInEngine), receive());
+  if (kind >= Gift.DEEP) {
+    const holder = receiveHolder(takeInteger());
+    ($push(giftHolders, holder), $push(missingMembers, takeInteger()));
+    return (kind === Gift.DEEP && receiveDeepMembers(), holder);
+  }
+  const count = takeInteger() & 0x1fffffff;
+  const bytes = kind === Gift.BUFFER ? $typed("Buffer", count) : $typed("Uint8Array", count);
+  return ($c_host_take_bytes(bytes), kind === Gift.ARRAY_BUFFER ? bufferOf(bytes) : bytes);
+}
+function receiveHolder(kind) {
+  "use reserve";
+  "use shared";
+  "use expected lengths";
   let count = takeInteger() & 0x1fffffff;
   if (kind === Gift.LIST) {
+    $c_expect_length(count);
     const list = [];
     for ($reserve(list, count); count > 0; count--) $push(list, receive());
     return list;
   }
-  if (kind === Gift.RECORD) {
-    const record = {};
-    for (; count > 0; count--) $define(record, $c_host_take_text(), receive());
-    return record;
+  const record = {};
+  for (; count > 0; count--) $define(record, $c_host_take_text(), receive());
+  if ($is(record, "plain")) $c_reflect_trim(record);
+  return record;
+}
+/** Deep in a gift, a list or a record comes empty, and its members follow. */
+const [giftHolders, missingMembers] = [[], []];
+function receiveDeepMembers() {
+  "use reserve";
+  "use shared";
+  "use rare";
+  while (giftHolders.length) {
+    const holder = $pop(giftHolders);
+    const count = $pop(missingMembers) | 0;
+    if (count > 1) ($push(giftHolders, holder), $push(missingMembers, count - 1));
+    if (!count || !holder) continue;
+    if ($is(holder, "array")) $push(holder, receive());
+    else $define(holder, $c_host_take_text(), receive());
   }
-  const bytes = kind === Gift.BUFFER ? $typed("Buffer", count) : $typed("Uint8Array", count);
-  return ($c_host_take_bytes(bytes), kind === Gift.ARRAY_BUFFER ? bufferOf(bytes) : bytes);
 }
 /** Settles a static promise with one of the engine. That holds the follower, which has nothing for it to see. */
 function followInEngine(promise, handle, narrow, isGift) {
@@ -822,7 +869,7 @@ function serveObject(request, o, values) {
       );
   }
   if (request === Op.CONTENTS) return object instanceof EntrySteps && restOf(object);
-  if (request === Op.COPY) return copyExposed(object);
+  if (request === Op.COPY) return copyExposed(object, numberOnly(name));
   const key = keyOnly(name);
   if (request === Op.RESTRICT) return void $attributes(object, key, typeof value === "number" ? value & 7 : 0);
   if (request === Op.ACCESSOR) {
@@ -870,7 +917,7 @@ const reader = () => (request, o, key) => {
   if (request === Op.GET) return key === "length" ? o.length : o[key];
   if (request === Op.FLAGS) return $hasOwn(o, key) ? wrapperFlags(flagsOf(o, key), $raw("peek", o, key)) : -1;
   if (request === Op.KIND) return kindOf(o);
-  if (request === Op.FRAMES) return o instanceof Error ? framesOf(o, 0) : "";
+  if (request === Op.FRAMES) return o instanceof Error && (__mentions.showsHidden || !key) ? framesOf(o, 0) : "";
   if (key === "dense") return denseLengthOf(o);
   const keys = [];
   $keys(keys, o, 10);
@@ -923,23 +970,33 @@ const hostOnly = x => ($is(x, "host") ? x : undefined);
 const [wrapped, wrappedShown, readExposed, readShown] = [onlyWrapped(), onlyWrapped(), reader(), reader()];
 /** A message holds 2 GB and grows by half. A value takes 32 bytes of it, and an object counts twice. */
 const MAX_SENT_VALUES = 40 * 2 ** 20;
+/** A printer looks at so many. The size of a list that is cut to them is its negated length. As in bridge.h. */
+const PRINTED_ELEMENTS = 102;
 /**
- * Sends the properties of a plain object or array at once, breadth first. A literal that only its holder points at goes along,
- * since nothing could tell it from a copy.
+ * Sends the properties of a plain object or array at once. With a Copy other than SHALLOW, it sends all that they lead to, breadth first,
+ * or else nothing. That has to be plain data, and not much more than its widest parts, since a printer may leave out what is deep.
  */
-const literalSender = (narrow, isShown) => root => {
+const literalSender = (narrow, isShown) => (root, how) => {
   "use shared";
   "use reserve";
   const [items, sizes] = [[root], []];
-  for (let n = 0, limit = 2 ** 28; n < items.length; n++) {
-    const from = items.length;
-    const isAlone = !n;
-    const o = isAlone ? narrow($at(items, n)) : undefined;
-    const isCopied = !!o && (n ? isBareLiteral(o) : isPlainKind(kindOf(o))) && pushMembers(o, items, !n, limit - from);
-    if (!n && !isCopied) return false;
-    if (!n) limit = $min(2048 + 64 * items.length, limit);
-    if (!isCopied) $truncate(items, from);
-    $push(sizes, isCopied ? items.length - from : -1);
+  const isWhole = how === Copy.PRINTED || how === Copy.TREE;
+  const addresses = how === Copy.TREE ? new Set() : undefined;
+  for (let n = 0, widest = 0; n < items.length; n++) {
+    const [x, from] = [$at(items, n), items.length];
+    if (n && (!isWhole || !$is(x, "object") || (!$is(x, "host") && $hasOwn(x, "$$time")))) {
+      $push(sizes, -1);
+      continue;
+    }
+    const o = narrow(x);
+    if (!o || !isPlainKind(kindOf(o)) || (isWhole && !isBareLiteral(o))) return false;
+    const length = how === Copy.PRINTED && $is(o, "array") && !$isSparse(o) ? o.length : 0;
+    const most = length > PRINTED_ELEMENTS ? PRINTED_ELEMENTS : 2 ** 28;
+    if (!pushMembers(o, items, (isWhole ? 2 ** 23 : 2 ** 28) - from, most)) return false;
+    widest = $max(widest, $max(length, items.length - from));
+    if (items.length > 256 + (widest < 64 ? 4 : how === Copy.TREE ? 4096 : 32) * widest) return false;
+    if (addresses && addresses.size === addresses.add($c_address_of(o)).size) return false;
+    $push(sizes, length > most ? -length : items.length - from);
   }
   ($push(items, $prototypeOf(root)), $push(sizes, -1));
   if (items.length > HUGE / 8) {
@@ -947,11 +1004,11 @@ const literalSender = (narrow, isShown) => root => {
     for (let n = 0; n < items.length; n++) if ($is($at(items, n), "object")) objects++;
     items.length + objects > MAX_SENT_VALUES ? throwTooLong() : needRoomToCopy(objects);
   }
-  if (__open) for (let n = 0; n < items.length; n++) if (sizes[n] < 0) $put(items, n, sendable($at(items, n)));
+  if (__open) for (let n = 0; n < items.length; n++) if (sizes[n] === -1) $put(items, n, sendable($at(items, n)));
   $c_host_text("take");
   for (let n = 0; n < items.length; n++) {
     const [x, size] = [$at(items, n), $at(sizes, n)];
-    if (size >= 0) ($c_host_number($is(x, "array") ? Tag.LIST : Tag.RECORD), $c_host_number(size));
+    if (size !== -1) ($c_host_number($is(x, "array") ? Tag.LIST : Tag.RECORD), $c_host_number(size));
     else isShown ? show(x) : send(x);
   }
   return (awaitEngine(), true);
@@ -962,13 +1019,15 @@ const isBareLiteral = o =>
   $prototypeOf(o) === ($is(o, "list") ? Array.prototype : Object.prototype) &&
   (!__open || !$c_dyn_has_slots(o));
 /** Appends the elements, or the keys and values, with `false` in front of an unlisted key. */
-function pushMembers(o, items, isRoot, room) {
+function pushMembers(o, items, room, most) {
   const keys = keysToSend(o);
   if (!keys || keys.length > room) return false;
   if ($is(o, "list")) {
-    if (!$is(o, "array") || $isSparse(o) || keys.length || o.length > room) return false;
-    if (o.length > HUGE / 8) needRoomToGrow(40 * o.length);
-    for (let n = 0; n < o.length; n++)
+    if (!$is(o, "array") || $isSparse(o) || keys.length) return false;
+    const count = $min(o.length, most);
+    if (count > room) return false;
+    if (count > HUGE / 8) needRoomToGrow(40 * count);
+    for (let n = 0; n < count; n++)
       if ($hasOwn(o, n)) $push(items, o[n]);
       else return false;
     return true;
@@ -977,7 +1036,6 @@ function pushMembers(o, items, isRoot, room) {
     const flags = flagsToSend(o, key);
     if (typeof key !== "string" || flags & ACCESSOR) return false;
     const value = o[key];
-    if (typeof value === "function" && !isRoot) return false;
     if (flags & UNLISTED) $push(items, false);
     ($push(items, key), $push(items, value));
   }
@@ -988,7 +1046,10 @@ function keysToSend(o) {
   return ($keys(keys, o, 10), keys);
 }
 const flagsToSend = (o, key) => wrapperFlags(flagsOf(o, key), $raw("peek", o, key));
-const [copyExposed, copyShown] = [literalSender(onlyWrapped(true), false), literalSender(onlyWrapped(true), true)];
+const orMembers = copy => (o, how) =>
+  copy(o, how) ? how : how === Copy.PRINTED && copy(o, Copy.SHALLOW) && Copy.SHALLOW;
+const copyExposed = orMembers(literalSender(onlyWrapped(true), false));
+const copyShown = orMembers(literalSender(onlyWrapped(true), true));
 const CUSTOM_INSPECT = Symbol.for("nodejs.util.inspect.custom");
 const definesIterators = !__open && __spells(/\bSymbol\.iterator\b/);
 const overridesIteration = definesIterators && __spells(/\bextends (Map|Set)\b/);
@@ -1022,7 +1083,7 @@ function inspect(subject, request, name, a, b) {
     if (o instanceof Set) return overridesIteration ? storedIn(o) : [...o];
     return o instanceof EntrySteps && restOf(o);
   }
-  if (request === Op.COPY) return copyShown(o);
+  if (request === Op.COPY) return copyShown(o, numberOnly(name));
   if (request === Op.CALL) return o[CUSTOM_INSPECT](keyOnly(name), hostOnly(a), hostOnly(b));
   if (request === Op.CONVERT)
     return name === "toJSON"

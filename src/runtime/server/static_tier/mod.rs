@@ -199,6 +199,14 @@ unsafe extern "C" fn Bun__StaticTier__isHeld(
     }
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__isOfHttpServer(kind: SocketKind) -> bool {
+    matches!(
+        kind,
+        SocketKind::UwsHttp | SocketKind::UwsHttpTls | SocketKind::UwsWs | SocketKind::UwsWsTls
+    )
+}
+
 /// None is for a handle that is gone. JavaScript gets NaN.
 type Outcome = Option<f64>;
 const DONE: Outcome = Some(0.0);

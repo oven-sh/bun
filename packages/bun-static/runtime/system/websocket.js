@@ -141,9 +141,7 @@ function payloadOf(data, method) {
 }
 /** As an error names it. */
 function shownAddress(href) {
-  const url = new URL(href);
-  url.username = url.password = "";
-  const text = url.href;
+  const text = require("./heads").parseURL(href).withoutCredentials;
   return text.length > MAX_QUOTED ? `${text.slice(0, MAX_QUOTED / 2 - 1)}...${text.slice(2 - MAX_QUOTED / 2)}` : text;
 }
 

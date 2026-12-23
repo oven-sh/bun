@@ -15,6 +15,7 @@ const {
   cannotStartHead,
   parseHead,
   isExempt,
+  parseURL,
 } = require("./heads");
 
 const [MAX_HEAD, MAX_FIELDS, MAX_UNREAD, MAX_CHUNK, MAX_INLINE_COMPRESSION, MAX_WAITING] = [
@@ -81,6 +82,10 @@ function takeRoom(size, most = Infinity) {
 function leaveRoom(room) {
   if (!(spareRoom()?.length > room.length)) spare = new WeakSet().add(room);
 }
+
+const LEAST_SHARED = 2 ** 14;
+/** By the length of its bytes, a weak set with the last exchange that has encoded a long text. */
+const lastOfLength = new Map();
 
 /** Bytes of output for each character of the last long text. */
 let lastRatio = 1;
@@ -157,8 +162,8 @@ class Link {
   #timer;
   /** Input and an end that have come during a blocking call, and those that would pass them. */
   #deferred = [];
-  constructor(key, options) {
-    [this.key, this.isUnix] = [key, !!options.path];
+  constructor(key, context, options) {
+    [this.key, this.context, this.isUnix] = [key, context, !!options.path];
     const pass = name => value => {
       const needsTask = name === "close" || (name === "data" && this.user?.stage !== TUNNEL);
       if (!needsTask || !(isBlocked || this.#deferred.length)) return this.#hear(name, value);
@@ -251,7 +256,7 @@ function preconnect(plan) {
   const tls = url.protocol === "https:" ? plan.tls() : null;
   if (tls === undefined || proxyFor(plan)) return;
   const key = keyOf(plan, tls);
-  const link = new Link(key, { host: url.hostname, port: portOf(url), tls, sessionKey: key });
+  const link = new Link(key, tls?.context, { host: url.hostname, port: portOf(url), tls, sessionKey: key });
   const timer = setTimeout(closerOf(link), pool.lifetime).unref();
   function hear(event) {
     clearTimeout(timer);
@@ -434,7 +439,7 @@ class Exchange {
     const staysText =
       compresses && isZlib(compression.encoding) && compression.level && this.content.length > MAX_INLINE_COMPRESSION;
     if (typeof this.content === "string" && !staysText)
-      this.content = compresses ? Buffer.from(this.content) : this.encode(this.content);
+      this.content = compresses ? Buffer.from(this.content) : this.share(this.encode(this.content));
     const [type, Authorization] = [load?.type, credentialsOf(url)];
     if (type || Authorization || compresses)
       this.added = { "Content-Type": type, Authorization, "Content-Encoding": compresses && compression.encoding };
@@ -449,6 +454,18 @@ class Exchange {
     const size = Buffer.byteLength(text) + 8;
     const [read, written] = $sys.encodePiece(text, 0, (this.room = takeRoom(size, 3 * size)));
     return read === text.length ? this.room.subarray(0, written) : Buffer.from(text);
+  }
+  /** Bun does not copy a text, so any number of requests can have the same one. */
+  share(bytes) {
+    if (bytes.length < LEAST_SHARED) return bytes;
+    const known = lastOfLength.get(bytes.length);
+    const other = known && $prelude.firstKey(known);
+    if (lastOfLength.size > 63) lastOfLength.clear();
+    lastOfLength.set(bytes.length, new WeakSet().add(this));
+    if (other?.content?.length !== bytes.length || !$prelude.hasBytesAt(bytes, 0, other.content)) return bytes;
+    if (this.room) leaveRoom(this.room);
+    this.room = other.room = undefined;
+    return other.content;
   }
   compress({ encoding, level }) {
     const { content } = this;
@@ -553,7 +570,7 @@ class Exchange {
         : withStrictCheck(tls, this.context);
     (this.link =
       link ??
-      new Link(key, {
+      new Link(key, tls?.context, {
         host: peer.hostname,
         port: portOf(peer),
         path: unix,
@@ -721,7 +738,7 @@ class Exchange {
     let location;
     for (let n = 0; n < lines.length; n += 2) {
       const [name, value] = [nameOf(lines[n]), lines[n + 1]];
-      if (name.key === "content-length" && status >= 200 && !/^0*\d{1,19}$/.test(value))
+      if (name.key === "content-length" && status >= (this.stage === TUNNEL ? 300 : 200) && !/^0*\d{1,19}$/.test(value))
         throw this.error("InvalidContentLength");
       if (name.key === "location") location = value;
       fields.put(name, value, true);
@@ -754,7 +771,8 @@ class Exchange {
     const lengths = tokensIn(fields.get("content-length"));
     const framing = tokensIn(fields.get("transfer-encoding"));
     const connection = tokensIn(fields.get("connection"));
-    if (lengths.length > 1 && lengths.some(other => +other !== +lengths[0])) throw this.error("InvalidContentLength");
+    if (lengths.length > 1 && plan.method !== "HEAD" && new Set(lengths.map(text => text.replace(/^0+/, ""))).size > 1)
+      throw this.error("InvalidContentLength");
     const isChunked = (this.isChunked = framing.length > 0 && framing.at(-1) === "chunked");
     const others = framing.length - (isChunked ? 1 : 0);
     if (others && framing.slice(0, others).some(name => !CODINGS[name] && name !== "identity"))
@@ -769,6 +787,8 @@ class Exchange {
       isDoubtful ||
       status === 407 ||
       status === 101 ||
+      plan.method === "CONNECT" ||
+      plan.method === "TRACE" ||
       connection.includes("close") ||
       (needsWord && !connection.includes("keep-alive"));
     const timeouts = fields.get("keep-alive")?.match(/\btimeout *= *\d+/gi);
@@ -819,7 +839,7 @@ class Exchange {
     const { plan } = this;
     if (this.streams && status !== 303)
       throw new TypeError("Request body is a ReadableStream and cannot be replayed for this redirect");
-    const url = URL.parse(Buffer.from(location, "latin1").toString(), plan.url.href);
+    const url = parseURL(Buffer.from(location, "latin1").toString(), plan.url.href);
     if (!url || !/^https?:$/.test(url.protocol))
       throw this.error(url ? "UnsupportedRedirectProtocol" : "RedirectURLInvalid");
     const drop = (...names) =>
@@ -832,7 +852,8 @@ class Exchange {
     if (url.origin !== plan.url.origin)
       (drop("Authorization", "Proxy-Authorization", "Cookie", "Host"), (plan.unix = undefined));
     if (!plan.redirectsLeft--) throw this.error("TooManyRedirects");
-    [url.hash, plan.url, this.firstURL] = ["", url, this.firstURL ?? plan.url];
+    url.dropHash();
+    [plan.url, this.firstURL] = [url, this.firstURL ?? plan.url];
     // The server may be about to close it, and not every request can be sent twice.
     this.release(isClean && isIdempotent(plan.method));
     this.connect(true);

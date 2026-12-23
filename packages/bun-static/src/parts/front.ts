@@ -19,6 +19,7 @@ import { idsOf, inOrder } from "./ir";
 import { likelyValues, LOWERED_KEYS } from "./lower";
 import { outliner, TREATMENTS, type Outline } from "./outline";
 import { explainGuesses, useGuesses } from "./packing";
+import { patchesIn } from "./patches";
 import { solve } from "./phases";
 import type { Needs } from "./prelude";
 import { roomFor, type Summary } from "./profile";
@@ -45,6 +46,7 @@ export interface PartOptions {
   sealed?: boolean;
   /** In a sealed program, infer records and embed them. Owned fields do without. */
   withRecords?: boolean;
+  withCaution?: boolean;
   /** Shorter pauses of the collector, for some memory and time. See static_tier/tour.h. */
   withTours?: boolean;
   /** See static_tier/pages.h. */
@@ -67,6 +69,8 @@ export interface PartOptions {
 
 /** Without a profile, a larger program only has fast paths in short loops and in what heat.ts takes to run most. */
 const MAX_SMALL_SOURCE = 16e6;
+/** Up to here, a program can afford all the precautions of prebuilt.h. */
+const MAX_MODEST_SOURCE = 1e6;
 const [MIN_PARTS, PART_SIZE, LONG_BATCH] = [4, 2 ** 17, 2 ** 15];
 /** What the runtime and the linker need of the prelude. */
 export const FIXED_LINKS = [
@@ -85,6 +89,7 @@ const groupsOf = (ids: Int32Array, size: number) =>
   Array.from({ length: Math.ceil(ids.length / size) }, (_, n) => ids.subarray(size * n, size * (n + 1)));
 
 export class Front {
+  takesAllPrecautions = false;
   helpers: Helper[];
   /** Reads the profile and compiles the patterns. */
   assistant: Helper;
@@ -206,6 +211,8 @@ export class Front {
     const scanning = this.#scan(withSystem(cuts ?? cutsOf(source.slice(system.length))));
     // Later the helpers would wait for these searches.
     const [hasSloppy, showsPrivate] = [source.includes('"use sloppy"'), source.includes("deepMatch")];
+    this.takesAllPrecautions = options.withCaution || source.length - system.length < MAX_MODEST_SOURCE;
+    const patches = options.sealed ? patchesIn(source.slice(system.length)) : new Set<string>();
     const seesDeaths = ["WeakRef", "FinalizationRegistry"].some(name => source.includes(name, system.length));
     const addressings = findAddressings(new ProgramText(source.slice(system.length))).map(at => at + system.length);
     this.hasTimeLimits = NAMES_VM.test(source.slice(system.length));
@@ -243,7 +250,7 @@ export class Front {
     const treated = shared(Array.from(treatments, ([position, how]) => 4 * position + TREATMENTS.indexOf(how))).sort();
     const table = tableOf(entries.join(""));
     const setup = {
-      outline: { ...rest, variables: new Map(), treatments: new Map() },
+      outline: { ...rest, replaced: rest.replaced.union(patches), variables: new Map(), treatments: new Map() },
       script: this.script,
       names: originalNames,
       symbolsOfLibrary: this.system?.symbols,

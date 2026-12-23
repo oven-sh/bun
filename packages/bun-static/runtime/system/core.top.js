@@ -46,11 +46,13 @@ function $provided(key) {
 var $firstEnv;
 $prelude.hooks.fallbacks = $loadFallbacks;
 $prelude.hooks.supply = $supplierOf;
+$prelude.hooks.takeMirrored = $takeMirrored;
 function $start() {
   $startProcess();
   $firstEnv = process.env;
   $optional("./external");
   if ($hasEngineOptions()) $startWithEngine();
+  if ($sys.startupVariable("NODE_USE_ENV_PROXY")) $makeGlobalAgents();
   if ($sys.startupVariable("NODE_UNIQUE_ID") !== undefined) $optional("./clustered");
 }
 

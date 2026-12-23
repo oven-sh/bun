@@ -135,6 +135,8 @@ static void markFramed(int fd, bool isFramed)
 }
 static int socketAccept(int listener)
 {
+    if (!Loop::admitsClient(listener))
+        return -EAGAIN;
     int fd = checked([&] { return accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK); });
     if (fd < 0)
         return fd;

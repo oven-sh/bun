@@ -76,6 +76,9 @@ export interface PrivateName {
   own?: Node;
 }
 
+/** The label of a statement that runs a CommonJS file ahead of its place in a bundle. */
+export const AHEAD = "__ahead";
+
 export const isFunction = (n: Node) =>
   n?.type === "ArrowFunctionExpression" || n?.type === "FunctionExpression" || n?.type === "FunctionDeclaration";
 export const isAwait = (n: Node) => n.type === "AwaitExpression" || n.await || n.kind === "await using";
@@ -680,7 +683,9 @@ const ONLY_CALLS = /^(some|every|find\w*|map|flatMap|filter|reduce|sort|replace)
 
 /** Creates each hoisted function as late as possible, so that it can copy what it captures. */
 function sinkFunctions(scope: Scope) {
-  const declared = scope.functions;
+  // Of several with one name, the last counts.
+  const last = new Map(scope.functions.map(f => [f.id.v, f]));
+  const declared = scope.functions.filter(f => last.get(f.id.v) === f);
   if (!declared.length) return;
   const statements: Node[] = scope.node.cases ? [] : (scope.node.body.body ?? scope.node.body);
   const needs = new Map<Node, Node[]>();

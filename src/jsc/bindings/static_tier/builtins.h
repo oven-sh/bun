@@ -73,7 +73,7 @@ INLINE B same_value_zero(V a, V b) { return a == b || part_seq(a, b) || (V_is_nu
 RARE V call_at_limit(V f, V self, u64 count, const V* args, V target) {
   static u32 depth, calls;
   calls = depth ? calls + 1 : 0;
-  if (is_stack_low() || (calls > 100000 && !setups && is_stopping())) return overflow_counted(0);
+  if (is_stack_low() || (!setups && is_stopping() && (calls > 100000 || (!state.is_in_message && is_overdue())))) return overflow_counted(0);
   SetForScope deeper(depth, depth + 1);
   V result = call_unchecked(f, self, count, args, target);
   return keep((V)args), result;
@@ -1329,7 +1329,7 @@ SHORTCUT(buffer_from) {
   i64 size = size_in_utf8(a, b);
   NEED(size > 0 && size < MAX_LENGTH);
   if (!has_room(size)) TAIL counted<too_long<V, V, V, V, V, V>>(0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
-  P data = alloc_text(size, false);
+  P data = alloc_packed_text(size, false);
   if (is_rope(a)) encode_rope(data, size, V_P(a));
   else std::ignore = IS_WIDE(a) ? simdutf::convert_valid_utf16_to_utf8((const char16_t*)DATA(a), LEN(a), data) : simdutf::convert_latin1_to_utf8(DATA(a), LEN(a), data);
   return buffer_with(data, size);

@@ -4,10 +4,12 @@
 const Kind = { OTHER: 0, RECORD: 1, LIST: 2, MAP: 3, SET: 4, DATE: 5, PATTERN: 6, BYTES: 7 };
 /** It runs none of the program's code. */
 function kindOf(x) {
+  "use sparse";
   "use shared";
   if (typeof x !== "object" || !x || $is(x, "host") || $is(x, "shared") || !isOrdinaryData(x)) return Kind.OTHER;
   const proto = $prototypeOf(x);
   if (ownSymbols(x).length) return Kind.OTHER;
+  if ($isSparse(x) && SPARSE.length(x) >= 2 ** 24) return Kind.OTHER;
   if ($is(x, "array")) return proto === Array.prototype && x.length < 2 ** 24 ? Kind.LIST : Kind.OTHER;
   if ($is(x, "indexed"))
     return isBytes(x) && (proto === Buffer.prototype || proto === Uint8Array.prototype) ? Kind.BYTES : Kind.OTHER;
@@ -247,6 +249,7 @@ class Inspector {
     const line = isUngrouped && this.latest - above.length <= 3 ? rows.join(", ") : "\n";
     if (line.length + this.indent + start.length + 12 <= this.width && !line.includes("\n"))
       return `${start} ${line} ${end}`;
+    stopIfLate();
     const margin = `\n${" ".repeat(this.indent)}`;
     return `${start}${margin}  ${rows.join(`,${margin}  `)}${margin}${end}`;
   }

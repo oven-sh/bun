@@ -27,7 +27,20 @@ const Tag = {
   RECORD: 40,
   LIST: 41,
 };
-const Gift = { LIST: 0, RECORD: 1, FULFILLED: 2, PROMISE: 3, BUFFER: 4, BYTES: 5, ARRAY_BUFFER: 6 };
+const Gift = {
+  LIST: 0,
+  RECORD: 1,
+  FULFILLED: 2,
+  PROMISE: 3,
+  BUFFER: 4,
+  BYTES: 5,
+  ARRAY_BUFFER: 6,
+  MORE: 7,
+  DEEP: 8,
+  STARTED: 9,
+};
+/** What Op.COPY is to send: the members, all that a printer looks at, or all of data that has no object twice. It answers with what it has sent. */
+const Copy = { SHALLOW: 1, PRINTED: 2, TREE: 3 };
 /** What the engine says to the static program. */
 const Op = {
   RETURN: 0,
@@ -80,7 +93,28 @@ const Op = {
   DECORATIONS: 57,
   /** Reads or stores a data property of the object itself. See getOwn in engine.js. */
   OWN: 58,
-  /** Whether a transfer has to leave a buffer attached. */
+  /** The engine's code has changed a member of MIRRORED. Takes the object or its path, the key, and the fields of the change. */
+  MIRROR: 60,
 };
+/**
+ * Each tier has its own version of these objects, and a member that decides how to connect has to be the same in both.
+ * A line has the paths of objects and then their keys. No keys stand for all.
+ * A change has the fields of a descriptor, none for a deletion, or "setting" for what a setter is given.
+ * With "isOriginal", the value is the one that the tier itself began with.
+ */
+const MIRRORED = `net: connect createConnection
+net.Socket.prototype: connect
+tls: connect createSecureContext checkServerIdentity
+http: request get ClientRequest
+https: request get globalAgent
+_http_agent: globalAgent
+_http_agent.Agent: defaultMaxSockets
+_http_agent.Agent.prototype https.Agent.prototype: createConnection getName addRequest createSocket removeSocket keepSocketAlive reuseSocket
+_http_agent.globalAgent https.globalAgent: createConnection getName addRequest createSocket removeSocket keepSocketAlive reuseSocket \
+options defaultPort keepAlive keepAliveMsecs maxSockets maxFreeSockets maxTotalSockets maxCachedSessions scheduling
+_http_agent.globalAgent.options https.globalAgent.options:
+http2: connect
+dgram: createSocket
+dns dns/promises: lookup lookupService resolve resolve4 resolve6`;
 /** The methods of the engine's arrays that static code runs itself. */
 const Walk = { forEach: 1, map: 2, filter: 3, some: 4, every: 5, find: 6, findIndex: 7, reduce: 8 };

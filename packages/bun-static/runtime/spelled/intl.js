@@ -106,6 +106,7 @@ function provideFormat(name, formatFor, members) {
     this.$$format = format?.unread === 0 && !(followsZone(format) && hasOtherZone()) ? format : undefined;
     this.$$realFormat = this.$$format ? undefined : hostOnly(engine("new", C, locales, options));
     this.$$bound = undefined;
+    return this;
   });
   const realOf = o =>
     $is(o, "host") ? o : (o.$$realFormat ??= hostOnly(engine("format", name, wholeSetup(o.$$format ?? badReceiver()))));

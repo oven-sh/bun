@@ -199,7 +199,7 @@ struct LooseGraph {
 
   Marker& m;
   u64* seen = m.new_bits();
-  // For each word of "seen", how many bits the earlier ones have. That gives each object its place in "states".
+  // For each word of "seen" that is not 0, how many bits the earlier ones have. That gives each object its place in "states".
   u32 *ranks = nullptr, *states = nullptr;
   // The first are from the keys of weak entries to their values, by address. The others are among groups.
   List<Edge> entries {}, edges {};
@@ -221,7 +221,7 @@ struct LooseGraph {
     for (V v : listed) for (reach(v); pending.size();) each_successor(pending.takeLast(), reach);
     u64 first = m.low / GRANULE / 64, end = page_top * PAGE / GRANULE / 64, count = 0;
     ranks = (u32*)Scratch::malloc(4 * (end - first)) - first;
-    auto count_bits = [&](u64 from, u64 to) { for (u64 n = from; n < to; n++) ranks[n] = count, count += std::popcount(seen[n]); };
+    auto count_bits = [&](u64 from, u64 to) { for (u64 n = from; n < to; n++) if (seen[n]) ranks[n] = count, count += std::popcount(seen[n]); };
     // Those of the gap have not been cleared.
     if (m.low < first_own()) count_bits(first, (HEAP + program.heap_size) / GRANULE / 64);
     count_bits(first_own() / GRANULE / 64, end);

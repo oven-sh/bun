@@ -76,7 +76,7 @@ function adoptReal(real, o, usual) {
   if (!isBuiltin(prototype) && prototype !== usual) Object.setPrototypeOf(real, prototype);
   for (const key of ownKeys(o)) {
     const d = describe(o, key);
-    if (d.get !== isTrusted) Reflect.defineProperty(real, key, d);
+    if (d.get !== isTrusted) Reflect.defineProperty(real, key, { __proto__: null, ...d });
   }
   return real;
 }
@@ -126,7 +126,8 @@ function reporterBeside(listener) {
   "use shared";
   "use rare";
   const f = (0, error => reportFromListener(error));
-  return (changePrototype(f, engine("prototypeBeside", listener, true)), f);
+  const blank = (f.$$boundTarget = engine("blankBeside", listener, false));
+  return (changePrototype(f, inEngine("getPrototypeOf", blank)), f);
 }
 function removeEntry(target, entry) {
   "use shared";

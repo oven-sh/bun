@@ -4,6 +4,9 @@
 
 extern "C" bool Bun__StaticTier__isRunning();
 
+// Whether the input of that socket has been left unread within that time, because memory was short.
+extern "C" bool Bun__StaticTier__wasKeptWaiting(int fd, double milliseconds);
+
 extern "C" JSC::EncodedJSValue Bun__StaticTier__likenessOf(JSC::JSGlobalObject*, JSC::EncodedJSValue);
 
 // Whether an object stands for one of the static tier.

@@ -401,6 +401,7 @@ function serveObject(request, o, values) {
   "use shared";
   const [, name, value] = values;
   if (request === Op.TRACE) return o ? holdOwned() : traceTables();
+  if (request === Op.MIRROR) return o === "env" ? takeVariable(textOnly(name), value) : takeChange(o, values);
 
   if (!$is(o, "object")) return cannot("this request of the engine");
   if (o.$$handler === LONG_WRAPPER) return serveObject(request, withListedCharacters(o.$$target), values);
@@ -423,7 +424,7 @@ function serveObject(request, o, values) {
     case Op.FRAMES:
       return lacksStack(o) ? framesOf(o, 0) : "";
     case Op.COPY:
-      return copyExposed(o);
+      return copyExposed(o, numberOnly(name));
     case Op.KIND:
       return kindOf(o);
     case Op.CONTENTS:
@@ -533,7 +534,7 @@ function serveKey(request, count, given, name, value, last) {
     case Op.ACCESSOR:
       return $c_dyn_own(o, key)[+!!value];
     case Op.DELETE:
-      if (isWatched(o)) refuseIfSealed(o, key, undefined);
+      if (isWatched(o)) (refuseIfSealed(o, key, undefined), changeMirrored(o, key, undefined));
       return $c_dyn_remove(o, key);
   }
 }
@@ -608,6 +609,26 @@ const isLocked = (o, key) => $is(o, "object") && isBuiltin(o) && textOnly(o.$$fo
 const TWIN_STAND_INS = __twinStandIns;
 const changeMirrored = (o, key, d) => false;
 const isBeingMade = o => false;
+const takeMirrored = (o, key, d) => takeMember(o, key, d);
+function takeChange(o, values) {
+  "use shared";
+  "use rare";
+  const d = $create(null);
+  for (let n = 2; n < values.length; n += 2) d[values[n]] = values[n + 1];
+  return takeMirrored(o, textOnly(values[1]), values.length > 2 ? d : undefined);
+}
+/** The built-in that is given a change which the engine's has had. */
+let followingBuiltin;
+function takeMember(o, key, d) {
+  if (isLocked(o, key)) return false;
+  if (!$is(o, "object") || !isBuiltin(o)) return true;
+  try {
+    (settleMember(o, key), (followingBuiltin = o));
+    return (d ? defineOwn(o, key, d) : deleteProperty(o, key), true);
+  } finally {
+    followingBuiltin = undefined;
+  }
+}
 const memberForEngine = (o, key) => {};
 const refuseIfSealed = (o, key, d) => {};
 const isSealedHolder = o => false;
@@ -631,7 +652,7 @@ function changeBuiltin(o, key, d, old) {
   if (o.$$path === '["globalThis"]' && typeof key === "string" && noteGlobal(o, key, d)) return;
   keepImport(o, key);
   noteChange(o, key);
-  tellEngine("change", o, key, d && fromDescriptor(d), old);
+  if (o !== followingBuiltin) tellEngine("change", o, key, d && fromDescriptor(d), old);
 }
 /** How often the program has set each of its global variables. The engine comes to ask for a busy one, and is told no more. */
 const globalStores = Object.create(null);
@@ -689,6 +710,11 @@ const watchedEnvironment = variables => (
   $c_dyn_set_prototype(variables, Object.prototype),
   newProxy(variables, ENVIRONMENT_HANDLER)
 );
+
+function takeVariable(name, value) {
+  const variables = readEnvironment().$$target;
+  value === undefined ? delete variables[name] : (variables[name] = textOnly(value));
+}
 
 /** Where the engine may change the variables at any time, static code has none of its own. */
 function shareEnvironment() {

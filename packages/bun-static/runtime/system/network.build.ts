@@ -1,4 +1,5 @@
 import { STATUS_CODES } from "node:http";
+import { MIRRORED } from "../../src/library";
 import type { Area } from "../../src/system";
 
 // The servers of a worker of node:cluster are the engine's. So is node:_http_common, as the program sees it.
@@ -22,6 +23,11 @@ const withResolvers: Patch[] = [
   [/\$newPromise\(\)/g, "Promise.withResolvers()"],
   [/return promise;/g, "return promise.promise;"],
 ];
+/** A handle takes a read of its "fd" for the program's. */
+const ownWaits: Patch[] = [
+  [/const wasKeptWaiting = .*/, ""],
+  [/wasKeptWaiting\((.*?\._handle)\?\.fd,/g, "$$sys.wasKeptWaiting($1?.channel?.fd ?? -1,"],
+];
 const standsFor = (module: string, names: string) =>
   atEnd(names.replace(/\w+/g, name => `$standsFor(${name}, "node:${module}.${name}");`));
 /** Bun's own ws and IPC are the engine's, and look for these. */
@@ -35,9 +41,26 @@ const onlyForEngine = (name: string, key: string, value: string) =>
 const LEAVE_HTTP = `function (socket, request) { this[kLeaveHttp]?.(socket, request); if (this[kLeaveHttp] && socket.encrypted && socket._handle) require("./connections").isolateCallbacks(socket); }`;
 /** Until they are aborted, the responses that wait would take more output. */
 const CLOSE_IF_OVERLOADED = `if (state.outgoing.length && require("./connections").isQueueOverloaded(state)) socket.destroy(), process.nextTick(abortOutgoing, state.outgoing);`;
-/** The engine's node:http2 and ws connect through these, and a program may replace them to restrict that. */
-const mirrors = (module: string, ...keys: string[]) =>
-  atEnd(`$prelude.mirror(module.exports, "node:${module}", ${JSON.stringify(keys)});`);
+/** Notes what the objects of MIRRORED in protocol.js begin with. */
+const mirrors = (module: string) =>
+  atEnd(
+    MIRRORED()
+      .filter(([path]) => path.split(".")[0] === module)
+      .map(([path, keys]) => {
+        const o = path.replace(module, "module.exports");
+        const first = path.includes("globalAgent") ? `...o` : keys.map(key => `${key}: o.${key}`);
+        return `{ const o = ${o}; $mirror("${path}", o, "${keys}", { ${first} }, () => require("./mirrors")); }`;
+      })
+      .join(""),
+  );
+/** What replaces a method gets the objects of both tiers, but only has the original of its own. */
+const acceptsOthers = (path: string): Patch => [
+  new RegExp(
+    `^(?:${path.split(".")[1]}\\.prototype\\.\\w+ = )${path.startsWith("https") ? "?" : ""}function (${new Map(MIRRORED()).get(path)!.join("|")})\\(([^=)]*).*`,
+    "gm",
+  ),
+  `$& const theirs = $mirrors?.otherMethodFor("${path}", "$1", this); if (theirs) return theirs.call(this, $2);`,
+];
 const serverOfEngine = (module: string, condition = "$isClusterWorker()"): Patch => [
   /^function Server\(.*/m,
   `$& if (${condition}) return $madeByEngine("node:${module}.Server", arguments, new.target, Server);`,
@@ -53,6 +76,7 @@ export const patches: Area["patches"] = {
   ],
   "node:net": [
     noTracing,
+    ...ownWaits,
     [/const setImmediate = .*/, ""],
     [`require("internal/cluster/isPrimary")`, "{ isPrimary: true }"],
     [`require("node:cluster")`, "undefined"],
@@ -64,11 +88,16 @@ export const patches: Area["patches"] = {
     standsFor("net", "Socket Server"),
     forEngine("Socket", "Send", `function (keepsOpen) { return require("./handles").sendSocket(this, keepsOpen); }`),
     onlyForEngine("Server", "Send", `function () { return require("./handles").sendServer(this); }`),
-    mirrors("net", "connect"),
+    [/^function (setDefaultAutoSelectFamily\w*)\([^]*?Default = value;/gm, `$& $prelude.setLater("net", "$1", value);`],
+    acceptsOthers("net.Socket.prototype"),
+    mirrors("net"),
   ],
   "node:tls": [
     // Bun's process.env has this as its own even when it is not set.
-    ["process.env.NODE_TLS_REJECT_UNAUTHORIZED", "$$optionsIn(process.env).NODE_TLS_REJECT_UNAUTHORIZED"],
+    [
+      "process.env.NODE_TLS_REJECT_UNAUTHORIZED",
+      `(process.env !== $$firstEnv || Object.hasOwn(process.env, "NODE_TLS_REJECT_UNAUTHORIZED") ? $& : undefined)`,
+    ],
     [/Bun\.CryptoHasher\.hash\(("sha1"), (.*), ("hex")\)/, `$$sys.digestOf($$sys.digestNamed($1), $2).toString($3)`],
     serverOfEngine("tls", "$leavesTlsServers()"),
     // Only the engine can take over a socket that it has accepted.
@@ -78,11 +107,15 @@ export const patches: Area["patches"] = {
     ],
     [/this\.context = newNativeSecureContext.*/, `$& $prelude.crossesAs(this, require("./tls").makeSecureContext);`],
     [/RegExpPrototypeSymbolReplace\.\$call\((\/.*?\/g?), ([\w()]+), /g, "$2.replace($1, "],
-    [/set (DEFAULT_(?:M.._VERSION|ECDH_CURVE))\(value\) \{/g, `$& $prelude.setLater("node:tls", "$1", value);`],
-    [/^function newNativeSecureContext\(.*/m, `$& $optional("./external")?.followDefaults(tlsExports);`],
+    [/set (DEFAULT_(?:M.._VERSION|ECDH_CURVE))\(value\) \{/g, `$& $prelude.setLater("tls", "$1", value);`],
+    // Only the engine can use a context that it has made.
+    [
+      /^  const \w+ = new TLSSocket\((?=.*connectOptions)/m,
+      `if ($prelude.isHost(connectOptions.secureContext?.context)) return $inEngine("node:tls.connect")(connectOptions, normal[1]); $&`,
+    ],
     standsFor("tls", "TLSSocket"),
     atEnd(`$lazyMembers(tlsExports, ["Server"], () => $classOfServers("node:tls.Server", Server));`),
-    mirrors("tls", "connect", "createSecureContext"),
+    mirrors("tls"),
   ],
   "node:http": [
     [`require("node:_http_server")`, "{}"],
@@ -98,6 +131,7 @@ export const patches: Area["patches"] = {
       $lazyMembers(http_exports, Object.keys(messages), key => $classOfServers("node:http." + key, messages[key]));
       $lazyMembers(http_exports, ["_connectionListener", "Server", "ServerResponse"], key => require("./servers").memberOfHttp(key));`,
     ),
+    mirrors("http"),
   ],
   "node:https": [
     ownParts,
@@ -113,6 +147,13 @@ export const patches: Area["patches"] = {
       `const serverClass = () => (made ??= $classOfServers("node:https.Server", makeServer()));
       $lazyMembers(https, ["Server"], serverClass);`,
     ),
+    acceptsOthers("https.Agent.prototype"),
+    mirrors("https"),
+  ],
+  "node/_http_agent": [
+    [/\.\.\.this\.options\b/g, "...($mirrors ? $mirrors.toSpread(this.options) : this.options)"],
+    acceptsOthers("_http_agent.Agent.prototype"),
+    mirrors("_http_agent"),
   ],
   "node/_http_server": [
     noTracing,
@@ -138,14 +179,22 @@ export const patches: Area["patches"] = {
   ],
   "node/http2": [
     ownParts,
+    ...ownWaits,
     [/^const \{ \$data \} = .*\n.*/m, ""],
     // Without a descriptor it only makes an error that nobody sees.
     [/^function tryClose\(fd\) \{/m, "$& if (fd === undefined) return;"],
     // It is a number by then.
     ["fd instanceof FileHandle", "false"],
+    mirrors("http2"),
   ],
   "node/_http_client": [noTracing, ownParts],
-  "node/_http_common": [ownParts, [`process.binding("http_parser")`, `require("./http")`]],
+  "node/_http_common": [
+    ownParts,
+    // The build may load this module.
+    [/^const insecureHTTPParser = .*/m, "let insecureHTTPParser;"],
+    [/^function isLenient\(.*/m, `$& insecureHTTPParser ??= $sys.startupOptions().includes("--insecure-http-parser");`],
+    [`process.binding("http_parser")`, `require("./http")`],
+  ],
   "node/_http_outgoing": [ownParts],
   // Bun's build inlines the enums.
   "internal/http": [
@@ -173,12 +222,13 @@ export const patches: Area["patches"] = {
     [/\$bindgen\(.*"ecanceledErrorCode"\)/, "-125"],
     ["Bun.udpSocket(", `require("./datagrams").udpSocket(`],
     standsFor("dgram", "Socket"),
+    mirrors("dgram"),
     forEngine(
       "Socket",
       "Send",
       `function () { return require("./datagrams").send(this[kStateSymbol].handle, this.type); }`,
     ),
   ],
-  "node:dns": [mirrors("dns", "lookup")],
-  "node:dns/promises": withResolvers,
+  "node:dns": [mirrors("dns")],
+  "node:dns/promises": [...withResolvers, mirrors("dns/promises")],
 };

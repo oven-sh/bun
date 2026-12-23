@@ -129,6 +129,7 @@ struct JSONWriter {
   }
   void note_limit() { limit = gap ? 0 : std::min(draft.limit() - MEMBER_ROOM, draft.start + draft.most); }
   template<B is_array> ALWAYS_INLINE P items(P at, V v, u32 depth, V ancestor) {
+    if (!is_array && UNLIKELY(SHAPE(BODY(v))->count > 64)) squeeze_properties(BODY(v));
     const Property* p = is_array ? 0 : PROPERTIES(SHAPE(BODY(v)));
     *at++ = is_array ? '[' : '{';
     for (P slot = is_array ? DATA(v) : R_P(BODY(v)->slots), end = slot + 8ul * (is_array ? LEN(v) : SHAPE(BODY(v))->count); slot < end; slot += 8, p += !is_array) {
@@ -508,7 +509,7 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
     if (!eat(']') || !fits(8ul * (LEN(stack) - bottom))) return HOLE;
     V out = new_list(LEN(stack) - bottom);
     V *from = (V*)DATA(stack) + bottom, *to = (V*)DATA(out);
-    if (u64 count = LEN(out) = LEN(stack) - bottom; count > 8) memcpy(to, from, 8 * count);
+    if (u64 count = LEN(out) = LEN(stack) - bottom; count > 8) UNLIKELY(count > 1 << 20) ? copy_for_good((P)to, (P)from, 8 * count) : (void)memcpy(to, from, 8 * count);
     else copy_stored(to, from, count);
     return LEN(stack) = bottom, out;
   }

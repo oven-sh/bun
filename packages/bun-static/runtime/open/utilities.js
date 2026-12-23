@@ -293,7 +293,11 @@ Object.assign(SYSTEM, {
   /** It leaves the bytes as they are for an encoding that is not one. */
   inEncoding: (bytes, encoding) => ($is(bytes, "typed") ? inEncoding(bytes, encoding) : bytes),
   /** It stands for an object with native state. */
-  isNative: o => $is(o, "host") || isBuiltin(o) || $hasOwn(o, "$$makeReal") || $hasOwn(o, "$$isCopied"),
+  isNative(o) {
+    // "inspect" asks this of each object, and may come to the same ones without end.
+    stopIfLate();
+    return $is(o, "host") || isBuiltin(o) || $hasOwn(o, "$$makeReal") || $hasOwn(o, "$$isCopied");
+  },
   /** Whether it is an ordinary object of the engine, of any class. */
   isHostRecord: o => kindOfHost(o) === HostKind.RECORD,
   /** 0 while it is pending, 1 or 2 once it is fulfilled or rejected, and its result. */

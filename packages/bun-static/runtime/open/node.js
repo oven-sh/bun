@@ -19,11 +19,14 @@ Object.assign(HOST["node:util"], {
       return new.target ? Reflect.construct(f, args, new.target) : callWith(f, this, ...args);
     };
     Object.setPrototypeOf(
-      Object.defineProperties(deprecated, { name: { value: "deprecated" }, length: { value: f.length } }),
+      Object.defineProperties(deprecated, {
+        name: ownFields({ value: "deprecated" }),
+        length: ownFields({ value: f.length }),
+      }),
       f,
     );
     return f.prototype
-      ? Object.defineProperty(deprecated, "prototype", { value: f.prototype, writable: true })
+      ? Object.defineProperty(deprecated, "prototype", ownFields({ value: f.prototype, writable: true }))
       : deprecated;
   },
   debuglog: function debuglog(section) {

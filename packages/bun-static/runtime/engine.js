@@ -1335,7 +1335,7 @@ function bridge(roots, units, open) {
     same: (id, path) => hostAt(id) === builtin(path),
   };
   /** Those that run the static ones with the same ids. */
-  const timers = new Map();
+  const [timers, rejections] = [new Map(), new Map()];
   let timerLimit = 64;
   const { setTimeout, setInterval, setImmediate } = globalThis;
   const runTimer = (id, repeats) => (repeats || timers.delete(id), request(Op.TIMER, id));
@@ -1528,8 +1528,11 @@ function bridge(roots, units, open) {
       const stack = Error.isError(error) && (ownValue(error, "stack") ?? "");
       if (typeof stack === "string" && !stack.includes("\n")) withFrames(error, frames);
     },
-    reject: reason => void Promise.reject(reason),
-    handle: promise => void (isPromise(promise) && binding.handle(promise, () => {})),
+    reject: (reason, number) => void rejections.set(number, Promise.reject(reason)),
+    handle(x) {
+      const promise = rejections.get(x) ?? x;
+      if (isPromise(promise)) (rejections.delete(x), binding.handle(promise, () => {}));
+    },
     originOf: binding.originOf,
     callThen: binding.callThen,
     /** A plain promise for one of another realm or class. */
@@ -1704,8 +1707,6 @@ function bridge(roots, units, open) {
           runTimer,
           polls,
         ),
-      /** It is replaced if the entry waits for this. */
-      endTopLevel() {},
       /** Unlike that of bun:jsc, this runs the ticks first. */
       finishTurn(isAmongJobs) {
         if (isAmongJobs) binding.finishJobs();
@@ -1958,7 +1959,7 @@ function bridge(roots, units, open) {
   const runJob = () => void (earlyJobs = earlyJobs ? earlyJobs - 1 : request(Op.JOB) + earlyJobs);
   const runTick = () => void (request(Op.TICK, binding.isLastTick()) && binding.finishJobs());
   let checksRejections = false;
-  const reportRejections = () => ((checksRejections = false), request(Op.REJECTIONS));
+  const reportRejections = () => ((checksRejections = false), request(Op.REJECTIONS, binding.isInTurn()));
   function owe(jobs, ticks, hasRejections) {
     while (jobs--) enqueue(runJob);
     while (ticks--) (nextTick(runTick), hasTicked && binding.markTick());
@@ -1977,6 +1978,11 @@ function bridge(roots, units, open) {
     SERIALIZERS, open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
   if (open) binding.watchSources(copyIds, originals, times, decorations);
   if (open && units.length) binding.expectCode(false);
+  /** What the entry awaits. */
+  let topLevel;
+  OPERATIONS.endTopLevel = () => topLevel?.resolve();
+  OPERATIONS.failTopLevel = error => (topLevel ??= Promise.withResolvers()).reject(error);
   const isWaiting = binding.run();
-  if (isWaiting) return new Promise(resolve => (OPERATIONS.endTopLevel = resolve));
+  if (isWaiting) topLevel ??= Promise.withResolvers();
+  return topLevel?.promise;
 }

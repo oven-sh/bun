@@ -420,7 +420,7 @@ function awaitEngine() {
     $c_host_switch(
       jobs.length - announcedJobs,
       ticks.length - announcedTicks,
-      +(rejections.length > 0 && !holdsRejections()),
+      +(rejections.length > 0),
     );
     announcedJobs = jobs.length;
     announcedTicks = ticks.length;
@@ -723,8 +723,7 @@ function callMethod(collection, name, a, b) {
   }
   return collection.size;
 }
-const beforeRejection = () => {};
-const holdsRejections = () => false;
+const beforeRejections = isInTurn => {};
 const serveTick = isLast => runAnnouncedTick();
 const beforeServing = request => {};
 function serve(request, values) {
@@ -745,19 +744,8 @@ function serve(request, values) {
       return __open && (o ? collectsMuch() : usedPages());
     case Op.REJECTIONS:
       // The first tick of all does not wait for the jobs. The engine asks again.
-      if ($c_host_microtasks() > 0 || holdsRejections()) return;
-      for (const promise of rejections.splice(0)) {
-        if (__open && promise.$$handled) takeRejectionContext(promise);
-        if (promise.$$handled) continue;
-        beforeRejection();
-        if (__open) sealRejected(promise);
-        // A listener gets the promise too. The engine's copy of it is rejected in turn, and comes back as this one.
-        if (__mentions.unhandled && $prototypeOf(promise) === Promise.prototype) engine("list", promise);
-        else if (__open && __mentions.unhandled && __mentions.context)
-          inRejectionContext(promise, () => engine("reject", rejectionOf(promise)));
-        else engine("reject", rejectionOf(promise));
-      }
-      return;
+      if ($c_host_microtasks() > 0) return;
+      return (beforeRejections(o), giveRejections(rejections));
     case Op.RELEASE:
       return void environments.delete(o);
     case Op.VARIABLE:
@@ -769,7 +757,8 @@ function serve(request, values) {
   }
   if (request === Op.THEN && (__open ? $is(o, "object") && $hasOwn(o, "$$handled") : o instanceof Promise)) {
     // Unless the program subscribes too, a rejection is for the engine's promise to report.
-    const handled = o.$$handled || 1;
+    if (!__open && typeof o.$$handled === "number" && o.$$handled > 1) engine("handle", o.$$handled);
+    const handled = o.$$handled === true || 1;
     const settleCopy = () =>
       engine(
         "settle",
@@ -786,6 +775,19 @@ function serve(request, values) {
   }
   return serveObject(request, o, values);
 }
+/** The engine's copy of each is rejected in turn. It hears of a handler that comes before it reports that. */
+function giveRejections(list) {
+  for (const promise of list.splice(0)) {
+    if (__open && promise.$$handled) takeRejectionContext(promise);
+    if (promise.$$handled) continue;
+    if (__open) sealRejected(promise);
+    // A listener gets the copy, which comes back as this promise.
+    if (__open || __mentions.unhandled) engine("list", promise);
+    else engine("reject", rejectionOf(promise), (promise.$$handled = lastRejection = (lastRejection % MAX_ID) + 2));
+  }
+}
+/** A closed program does not show the promise to the engine. Its "$$handled" is the number of the copy then. */
+let lastRejection = 0;
 const originalStringify = JSON.stringify;
 function serveObject(request, o, values) {
   "use shared";

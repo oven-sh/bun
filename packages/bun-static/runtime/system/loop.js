@@ -49,8 +49,9 @@ const noteSent = () => void (hasSent = true);
 /** A watch whose "turns" are infinite has ended this round, but for the rest of the batch. */
 let endedRound = -1;
 function serve(event, round) {
-  const watch = event >= 0 && watches[Math.floor(event / 65536)];
-  if (!watch) return event >= 0;
+  if (!(event >= 0)) return;
+  const watch = watches[Math.floor(event / 65536)];
+  if (!watch) return true;
   [watch.turns, watch.round] = [round && round === watch.round && watch !== jobWatch ? watch.turns + 1 : 1, round];
   ($prelude.shedLoad(), $sys.setContext(watch.context), watch.callback(event % 65536));
   if (round && watch.turns === Infinity) endedRound = round;

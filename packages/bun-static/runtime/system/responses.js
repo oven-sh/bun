@@ -133,13 +133,14 @@ class NodeHTTPResponse {
     try {
       ($sys.setContext(context), (this.#isAwaited = !!listener()));
     } catch (error) {
-      // The response is ended even if the process is.
-      ($prelude.reportAndGoOn(error), (hasThrown = true));
+      ($prelude.report(error), (hasThrown = true));
     }
     ($sys.setContext(outer), (this.#flags &= ~IN_LISTENER));
     if (hasThrown) this.#afterThrow();
     if (!this.#isAwaited) this.#stopUnreadBody();
-    ((this.#isInFirstJobs = true), $prelude.runJobs(), (this.#isInFirstJobs = false));
+    this.#isInFirstJobs = true;
+    this.#isAwaited ? $prelude.runJobsAndReport() : $prelude.runJobs();
+    this.#isInFirstJobs = false;
   }
   #afterThrow() {
     if (!(this.#flags & CURRENT)) return void (this.#flags |= THREW);

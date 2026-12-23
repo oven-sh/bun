@@ -299,7 +299,18 @@ enum News : unsigned {
     IsDraining = 128,
     // The program has returned in the middle of its turn, and goes on when the engine has run the ticks and the jobs.
     Pauses = 256,
+    // These four are the arguments of Bun__StaticTier__noteEnding.
+    HasFailed = 512,
+    HasPrintedError = 1024,
+    HasDrained = 2048,
+    IsCommonJS = 4096,
+    // The program needs a turn to report them in.
+    HasRejectionsOfTasks = 8192,
+    // The upper half is the result of Bun__StaticTier__runEntry.
+    RestOfTurn = 0xffff0000,
 };
+// Whether the engine runs a turn of the program, or the jobs behind one.
+extern bool isInTurn;
 // Whether the outermost request comes straight from the engine's loop. Only that one may pause.
 extern bool isCalledByLoop;
 // Whether the engine runs the ticks and the jobs of such a pause.

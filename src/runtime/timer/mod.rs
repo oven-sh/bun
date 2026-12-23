@@ -712,7 +712,7 @@ unsafe extern "C" {
     safe fn Bun__StaticTier__expectTimeouts(has_failed: bool);
     safe fn Bun__StaticTier__firstTimeout() -> Option<core::num::NonZeroU64>;
     safe fn Bun__StaticTier__fireTimeouts(spare_ns: u64);
-    safe fn Bun__StaticTier__runImmediates(is_first: bool, is_alive: bool) -> bool;
+    safe fn Bun__StaticTier__runImmediates(is_first: bool, is_alive: bool, has_failed: bool) -> bool;
     pub(crate) safe fn Bun__StaticTier__hasWorkLeft() -> bool;
     pub(crate) safe fn Bun__StaticTier__hasPoll() -> bool;
 }
@@ -722,7 +722,7 @@ unsafe extern "C" {
 pub(crate) fn run_static_immediates(vm: &VirtualMachine) {
     let mut is_first = true;
     while vm.script_execution_status() == bun_jsc::ScriptExecutionStatus::Running
-        && Bun__StaticTier__runImmediates(is_first, vm.is_event_loop_alive_excluding_immediates())
+        && Bun__StaticTier__runImmediates(is_first, vm.is_event_loop_alive_excluding_immediates(), vm.unhandled_error_counter.get() != 0)
     {
         is_first = false;
     }

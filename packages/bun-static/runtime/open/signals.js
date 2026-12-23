@@ -2,7 +2,7 @@
 //
 // A signal of "any" has its sources and asks them. They only have it while it has listeners, so a lasting source keeps no others.
 
-const reportFromListener = error => report(error, undefined, true);
+const reportFromListener = error => report(error);
 function newException(message, name) {
   "use shared";
   const error = objectOnly(new (SYSTEM_HOOKS.supply("DOMException").value)(message, name));

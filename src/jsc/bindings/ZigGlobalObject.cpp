@@ -4087,6 +4087,8 @@ extern "C" void Bun__deleteEventLoopTask(WebCore::EventLoopTask* task)
 
 extern "C" void Bun__handleRejectedPromise(Zig::GlobalObject* JSGlobalObject, JSC::JSPromise* promise, JSC::EncodedJSValue rejectionOwner);
 
+extern "C" void Bun__StaticTier__takeRejections(GlobalObject*);
+
 void GlobalObject::handleRejectedPromises()
 {
     if (m_aboutToBeNotifiedRejectedPromises.isEmpty()) [[likely]]
@@ -4128,6 +4130,7 @@ void GlobalObject::handleRejectedPromises()
         }
         // An unhandledRejection handler may itself reject a promise; loop
         // until the list stays empty.
+        Bun__StaticTier__takeRejections(this);
     } while (!m_aboutToBeNotifiedRejectedPromises.isEmpty());
 }
 

@@ -258,6 +258,8 @@ const NEW_GENERATOR = { $$frame: undefined, $$ended: false, $$running: false };
 /** What is made from one of these has its shape, by which generated code knows where the slots are. */
 const MODELS = [NEW_PROMISE, NEW_GENERATOR];
 const noteLateHandler = promise => {};
+/** How many of the first ones stay where they are. */
+const olderRejections = () => 0;
 function subscribe(promise, given) {
   "use shared";
   const reaction = inCurrentContext(given);
@@ -266,7 +268,7 @@ function subscribe(promise, given) {
   if (promise.$$state === REJECTED && !promise.$$handled) noteLateHandler(promise);
   promise.$$handled = true;
   if (promise.$$state !== PENDING) {
-    if (promise.$$state === REJECTED) while (rejections.at(-1)?.$$handled) takeRejectionContext(rejections.pop());
+    if (promise.$$state === REJECTED) while (rejections.length > olderRejections() && rejections.at(-1).$$handled) takeRejectionContext(rejections.pop());
     $push(jobs, reaction);
   } else if (promise.$$first === undefined) promise.$$first = reaction;
   else addReaction(promise, reaction);

@@ -59,7 +59,7 @@ function settingsOf(tls) {
     try {
       return ($sys.setContext(context), check(name, certificate));
     } catch (error) {
-      return ($prelude.reportAndGoOn(error), true);
+      return ($prelude.report(error), true);
     }
   }
   return check ? { ...settings, checkServerIdentity } : settings;

@@ -3,8 +3,9 @@
 /**
  * The library sets these:
  * - supply(key) returns a descriptor, and poll(timeout, round) whether there was an event that one busy descriptor does not explain.
+ *   Without any event, it returns undefined.
  * - pollBatch() is as poll, for the events that the last wait has found.
- * - uncaught(error, origin, goesOn) and rejected(reason, promise) are for a loop that is static. The process goes on if they return.
+ * - uncaught(error, origin, isOfEntry) and rejected(reason, promise) are for a loop that is static.
  * - handled(promise) comes when such a promise gets a handler after all.
  * - drained() may give that loop more to do, and finish() comes when it has not.
  * - someJobHas(test, most) says whether an argument of a job on a thread passes the test, or there are more jobs than that.
@@ -348,6 +349,7 @@ function giveLead() {
   } finally {
     ($c_end_setup(), $c_dyn_enter(context));
   }
+  if (failureOfEntry) rejectModule(undefined, failureOfEntry[0]);
 }
 function awaitInContext(operation, values) {
   "use reserve";
@@ -384,19 +386,38 @@ function environmentHas(wanted) {
 
 // The event loop
 
-function report(error, origin, goesOn) {
+function report(error) {
   "use shared";
-  if (engineLeads) engine("call", engine("original", "reportError"), undefined, error);
-  else SYSTEM_HOOKS.uncaught ? SYSTEM_HOOKS.uncaught(error, origin, goesOn) : uncaught(error);
+  engineLeads ? engine("call", engine("original", "reportError"), undefined, error) : reportAlone(error);
 }
-/** The engine would only tell the listeners when it next wakes up. */
-const beforeRejection = () => void (SYSTEM_HOOKS.hearsRejections?.() && newTimer(() => {}, -1, false));
+const reportAlone = (error, origin, isOfEntry) =>
+  void (SYSTEM_HOOKS.uncaught ? SYSTEM_HOOKS.uncaught(error, origin, isOfEntry) : uncaught(error));
+/** As `unhandled_error_counter`. Only immediates, and a top level that awaits, keep the loop going then. */
+let hasFailed = false;
+/** As `ANY_UNHANDLED`. If the process ends by itself, its code is 1. */
+let hasPrintedError = false;
+function noteError(isFatal) {
+  [hasPrintedError, hasFailed] = [true, hasFailed || !!isFatal];
+  if (engineLeads) guestNews |= Guest.HAS_PRINTED_ERROR | (isFatal ? Guest.HAS_FAILED : 0);
+  else if (isFatal && exitCode !== undefined) exitCode = 1;
+}
 const announceTick = (f, args) => void SYSTEM_HOOKS.tick?.(f, args);
-const noteLateHandler = promise => void (promise.$$isReported && SYSTEM.soon(SYSTEM_HOOKS.handled, promise));
+const noteLateHandler = promise => void (promise.$$isReported && SYSTEM_HOOKS.handled(promise));
+/** What the top level has thrown, in a list, until the loop looks at that. */
+let failureOfEntry;
 function rejectModule(_, error) {
-  // What the entry has queued runs before anything looks at its promise.
-  (finishTopLevel(), finishTurn(true));
-  report(error, __mentions.commonJSEntry ? undefined : "unhandledRejection");
+  if (!engineLeads) return void (failureOfEntry = [error]);
+  if (__mentions.commonJSEntry) guestNews |= Guest.IS_COMMON_JS;
+  ((failureOfEntry = undefined), engine("failTopLevel", error));
+}
+/** As `report_rejected_entry_point`. The process only goes on if a listener takes the error. */
+function reportEntry() {
+  "use shared";
+  if (!failureOfEntry || engineLeads) return;
+  const [error] = failureOfEntry;
+  failureOfEntry = undefined;
+  runReporting(() => reportAlone(error, __mentions.commonJSEntry ? undefined : "unhandledRejection", true));
+  runBatches();
 }
 function runTopLevel() {
   try {
@@ -467,16 +488,16 @@ function leaveTicks(isAmongJobs) {
 }
 /** Whether the engine has taken the lead in a job. The other jobs then come before the ticks. */
 let tookLeadInJob = false;
-function finishTurn(keepsRejections, letsMailPass) {
+function finishTurn() {
   "use shared";
   const wasDraining = isDraining;
   try {
-    drainQueues(keepsRejections, wasDraining, letsMailPass);
+    drainQueues(wasDraining);
   } finally {
     isDraining = wasDraining;
   }
 }
-function drainQueues(keepsRejections, wasDraining, letsMailPass) {
+function drainQueues(wasDraining) {
   do {
     while (ticks.length && !engineLeads) ((hasTicked = isDraining = true), runTick());
     if (engineLeads) return leaveTicks(false);
@@ -486,22 +507,23 @@ function drainQueues(keepsRejections, wasDraining, letsMailPass) {
     isInJob = outer;
     if (engineLeads) return ((tookLeadInJob = true), runJobsEarly(loaderJobs), leaveTicks(true));
     if (!ticks.length) isDraining = wasDraining;
-    if (hasMail && rejections.length && letsMailPass) rejectionsAwaitMail = true;
-    for (
-      let n = ticks.length || keepsRejections || rejectionsAwaitMail ? 0 : rejections.length;
-      n > 0 && rejections.length && !engineLeads;
-      n--
-    ) {
-      const promise = $shift(rejections);
-      const context = takeRejectionContext(promise);
-      if (promise.$$handled) continue;
-      promise.$$isReported = true;
-      sealRejected(promise);
-      if (context) $c_dyn_enter(context);
-      runReporting(() => (SYSTEM_HOOKS.rejected ?? SYSTEM.report)(rejectionOf(promise), promise));
-    }
     if (hasDeferred && !ticks.length) runReporting(runDeferred);
-  } while (ticks.length || jobs.length || (rejections.length && !keepsRejections && !rejectionsAwaitMail));
+  } while (ticks.length || jobs.length);
+}
+/** As `handleRejectedPromises`. The ticks and the jobs of the listeners wait for whatever runs next. */
+function reportRejections() {
+  "use shared";
+  if (engineLeads) return leaveRest(Rest.REJECTIONS);
+  while (rejections.length > olderRejections())
+    for (const promise of rejections.splice(olderRejections())) reportRejection(promise);
+}
+function reportRejection(promise) {
+  "use shared";
+  const context = takeRejectionContext(promise);
+  if (promise.$$handled) return;
+  promise.$$isReported = true;
+  (sealRejected(promise), $c_dyn_enter(context));
+  runReporting(() => (SYSTEM_HOOKS.rejected ?? SYSTEM.report)(rejectionOf(promise), promise));
 }
 let hasDeferred = false;
 function runDeferred() {
@@ -582,28 +604,82 @@ function runTask() {
 }
 /** While the engine leads, an immediate stands in for each task. Unlike one of the program, it does not put off input. */
 let standIns = 0;
-const runStandIn = () => (standIns--, (openTaskBegan = timerCount), runTask());
+/** The number of the last timer that was made while a task kept the loop alive. */
+let lastBesideTask = 0;
+function runStandIn() {
+  // Tasks do not keep a loop going that has failed.
+  if (--standIns >= immediates.length && hasFailed && !waitsForAnything()) return;
+  ((openTaskBegan = lastBesideTask = timerCount), beginTask(), runTask());
+}
 const addStandIn = () => void (standIns++, newTimer(runStandIn, -1, false));
 let hasMail = false;
-/** Whether "awaitsTimers" of mail.js may be set. */
-let hasEarlyMail = false;
 const hasTasks = () => tasks.length > 0 || hasMail;
-/** A message may still handle them. Bun only reports them after its tasks, and also after each turn while the entry is waiting. */
-let rejectionsAwaitMail = false;
-/** Whether this is a task in Bun, and all that has been sent is for the next batch. The reports come in between. */
-let isMailLater = false;
-/** Whether the entry has stopped waiting in this turn, other than in a task. */
-let hasJustEnded = false;
-/** The engine reports what it knows of as it starts, which is before the early mail. */
-let hasHeldRejections = false;
-const holdsRejections = () => hasHeldRejections;
-/** As EventLoop::tick. */
+/** As `Bun__hasJobsForCheckpoint`. */
+const hasJobs = () => ticks.length + jobs.length + rejections.length > 0 || hasDeferred;
+/** Returns whether there was any. */
 function runMail() {
+  let f = SYSTEM_HOOKS.mail.next();
+  if (!f) return false;
+  do (runReporting(f), finishTurn());
+  while (!engineLeads && (f = SYSTEM_HOOKS.mail.next()));
+  return true;
+}
+const MAX_REFILLS = 8;
+/** As `EventLoop::tick`. Its first batch may have begun. */
+function runBatches(hasBegun) {
   "use shared";
-  const { mail } = SYSTEM_HOOKS;
-  rejectionsAwaitMail = false;
-  for (let batches = 9; batches > 0 && !engineLeads && mail.refill(); batches--, finishTurn())
-    for (let f; !engineLeads && (f = mail.next()); finishTurn(true)) runReporting(f);
+  if (hasMail && !hasBegun) SYSTEM_HOOKS.mail.refill();
+  for (let refills = 0; ; hasBegun = false) {
+    const hadTasks = (hasMail && runMail()) || hasBegun;
+    if (!hadTasks) finishTurn();
+    // The engine's batch must not be empty.
+    if (engineLeads && hadTasks) return (SYSTEM_HOOKS.mail.postOwn(() => {}), leaveRest(Rest.TASKS | (refills << 8)));
+    if (refills++ === MAX_REFILLS) break;
+    if (engineLeads) return leaveRest(Rest.REFILL | Rest.TASKS | (refills << 8));
+    if (!(hasMail && SYSTEM_HOOKS.mail.refill()) && !hadTasks) break;
+    if (hadTasks) reportRejections();
+    if (engineLeads) return leaveRest(Rest.TASKS | (refills << 8));
+  }
+  reportRejections();
+}
+/**
+ * What Bun has in a batch of tasks, other than mail, runs behind the immediates here, or as an event. The rest of Bun's tick follows at once.
+ * Meanwhile this is the number of rejections from before, which wait for the next turn.
+ */
+let beforeTask = -1;
+const olderRejections = () => $max(beforeTask, 0);
+/** If mail is waiting, the task counts as part of that batch. */
+function beginTask() {
+  if (openTaskBegan < 0) openTaskBegan = timerCount;
+  if (beforeTask < 0 && !hasMail) beforeTask = rejections.length;
+}
+/** Comes after its jobs. If it has started the engine, those have yet to run. */
+function finishTask() {
+  "use shared";
+  if (beforeTask < 0 || engineLeads) return;
+  if (hasMail || rejections.length > beforeTask) runBatches(true);
+  beforeTask = -1;
+  awaitsEntry &&= topLevels > 0;
+}
+/** While the engine leads, these are reported in a task of its own, before the mail. */
+const rejectionsOfTasks = [];
+function keepRejectionsOfTask() {
+  "use shared";
+  if (!rejectionsOfTasks.length) guestNews |= Guest.HAS_REJECTIONS_OF_TASKS;
+  append(rejectionsOfTasks, rejections.splice(beforeTask));
+}
+function finishEngineTask() {
+  if (beforeTask >= 0 && rejections.length > beforeTask) keepRejectionsOfTask();
+  beforeTask = -1;
+}
+/** The engine may have run the last jobs of a task, and gone on to something else. */
+function beforeRejections(isInTurn) {
+  if (beforeTask < 0 || !isInTurn) beforeTask = -1;
+  else (finishEngineTask(), (beforeTask = 0));
+}
+function giveRejectionsOfTasks() {
+  "use shared";
+  (runReporting(() => SYSTEM_HOOKS.takeJobs?.()), runTasksForEngine(), giveRejections(rejectionsOfTasks));
 }
 /**
  * In Bun and Node.js the immediates follow the tasks, and here the timeouts do. So one that a task has started waits for its immediate.
@@ -635,57 +711,51 @@ function awaitsImmediate() {
 const mayFireTimeout = () => hasDueTimeout() && !(immediates.length && awaitsImmediate());
 function runTasks() {
   "use shared";
-  const hadMail = hasMail;
-  if (tasks.length) openTaskBegan = timerCount;
+  ((openTaskBegan = timerCount), beginTask());
   // As in Bun, a rejection counts as unhandled only after all that has finished with it, here or on a thread.
   for (let batches = 2; batches > 0 && tasks.length; batches--) {
-    for (let n = tasks.length; n > 0 && !engineLeads; n -= 3) (runTask(), finishTurn(true));
-    hasJustEnded = false;
+    for (let n = tasks.length; n > 0 && !engineLeads; n -= 3) (runTask(), finishTurn());
     if (!rejections.length || !SYSTEM_HOOKS.takeJobs?.()) break;
   }
-  finishTurn();
-  if (hasMail && !hadMail) (runMail(), (hasJustEnded = false));
+  finishTask();
   if (openTaskBegan >= 0 && !engineLeads) noteEndOfTask();
 }
 /** A program often shows a key in an immediate. Those do not wait for whatever else has arrived. */
 let hasKeys = false;
 /** How many of the first ones belong to this turn of the loop. */
 let dueImmediates = 0;
-let runsImmediates = false;
+/** From the first immediate of a turn up to its timeouts. */
+let hasBegunImmediates = false;
 function runImmediates() {
   "use shared";
-  // It has been told of them all.
-  if (engineLeads) return;
-  ((hasKeys = hasThrown = false), (runsImmediates = true));
+  hasKeys = false;
+  // The engine is told of them all.
   for (dueImmediates = immediates.length; dueImmediates > 0 && !engineLeads;) {
     dueImmediates--;
-    // Bun skips one that is not referenced if nothing else is. The jobs that wait might have cleared it.
-    if (hasThrown && !timerHas($at(immediates, 0), TimerIs.HELD) && !isBusy()) $shift(immediates).$$stop(true);
-    else ((hasThrown = false), $shift(immediates).$$fire());
-    if (!hasThrown || !dueImmediates) finishTurn(true);
+    if (!mayRunImmediate($at(immediates, 0))) $shift(immediates).$$stop(true);
+    else if (((hasThrown = false), $shift(immediates).$$fire(), !hasThrown || !dueImmediates)) finishTurn();
   }
-  runsImmediates = false;
 }
+const mayRunImmediate = timer => timerHas(timer, TimerIs.WAITING) && (timerHas(timer, TimerIs.HELD) || isLoopActive());
 function finishEvent() {
   "use shared";
-  finishTurn(false, !waitsForAnything());
-  if (isMailLater) finishAsTask();
+  (finishTurn(), finishTask());
+  if (openTaskBegan >= 0 && !engineLeads) noteEndOfTask();
   if (!hasKeys || engineLeads) return;
-  // They do wait for a timeout that is due, as in Bun.
-  if (timeouts.length && $at(timeouts, 0).$$due <= $c_sys_clock(1)) return;
-  (runImmediates(), finishTurn(false, !waitsForAnything()));
-}
-function finishAsTask() {
-  isMailLater = hasJustEnded = false;
-  if (rejectionsAwaitMail && !engineLeads && !SYSTEM_HOOKS.mail.hasOwn()) ((rejectionsAwaitMail = false), finishTurn());
+  // They do wait for whatever comes first in Bun.
+  if (hasMail || rejections.length || (timeouts.length && $at(timeouts, 0).$$due <= $c_sys_clock(1))) return;
+  runImmediates();
 }
 let pollRound = 0;
-function pollOnce(onlyOfBatch) {
+/** Returns what the hook does. */
+function pollOnce(timeout, round, onlyOfBatch) {
   "use shared";
-  let hasEvent = true;
-  isMailLater = false;
-  runReporting(() => (hasEvent = !!SYSTEM_HOOKS.poll?.(0, pollRound, immediates.length > standIns, onlyOfBatch)));
-  return hasEvent;
+  const isForEngine = engineLeads;
+  let result = $any(true);
+  runReporting(() => (result = SYSTEM_HOOKS.poll?.(timeout, round, immediates.length > standIns, onlyOfBatch)));
+  if (isForEngine) (finishEngineTurn(), finishEngineTask());
+  else if (result !== undefined) finishEvent();
+  return !!result;
 }
 /** While the engine leads: whether it has no tick or job, and whether it has not run at all since it gave static code its turn. */
 let isAlone = false;
@@ -726,15 +796,14 @@ function catchUp(isForEngine) {
   "use shared";
   pollRound++;
   for (let steps = 4; steps > 0; steps--) {
-    for (let n = 256, goesOn = true; goesOn && engineLeads === isForEngine; n--)
-      ((goesOn = pollOnce(n <= 0)), isForEngine ? finishEngineTurn() : finishEvent());
-    if (!tasks.length) return;
+    for (let n = 256; engineLeads === isForEngine && pollOnce(0, pollRound, n <= 0 || isEnding());) n--;
+    if (!tasks.length || engineLeads !== isForEngine || isEnding()) return;
     isForEngine ? runTasksForEngine() : runTasks();
   }
 }
 function runTasksForEngine() {
   openTaskBegan = timerCount;
-  for (let n = tasks.length; n > 0; n -= 3) (runTask(), finishEngineTurn());
+  for (let n = tasks.length; n > 0; n -= 3) (beginTask(), runTask(), finishEngineTurn(), finishEngineTask());
   if (openTaskBegan >= 0) noteEndOfTask();
 }
 function rest() {
@@ -757,83 +826,136 @@ function restInEngine(isTimer) {
 /** A loop that has other work need not look for input again until then. */
 let quietUntil = 0;
 let hasPosted = false;
-/** Returns true if it is time for a rest. This frame has the time, half of which may spell an address and keep that cell for as long as the program waits. */
+/**
+ * As `auto_tick_active`. Returns true if it is time for a rest.
+ * This frame has the time, half of which may spell an address and keep that cell for as long as the program waits.
+ */
 function runTimers() {
   "use shared";
-  if (hasMail) runMail();
-  if (hasPosted) ((hasPosted = false), runTasks());
-  hasJustEnded = false;
+  if (hasPosted && !engineLeads) ((hasPosted = false), runTasks());
+  if (engineLeads) return leaveRest(Rest.POLL);
+  hasBegunImmediates = true;
   const hadImmediates = immediates.length > 0;
   runImmediates();
   if (hadImmediates) SYSTEM_HOOKS.takeInput?.();
   if (hasMail) SYSTEM_HOOKS.mail.endYield();
-  if (hasMail && rejections.length && !waitsForAnything()) rejectionsAwaitMail = true;
-  const hadTasks = tasks.length > 0;
-  runTasks();
-  if (engineLeads || !isBusy()) return void (hadTasks && SYSTEM_HOOKS.takeInput?.());
+  const hadTasks = tasks.length > 0 && !engineLeads && !isEnding();
+  if (hadTasks) runTasks();
+  if (hadTasks && (engineLeads || !isBusy())) SYSTEM_HOOKS.takeInput?.();
+  if (engineLeads) return leaveRest(Rest.POLL);
+  if (hasEntryFailedInTask()) return void (hasBegunImmediates = false);
   if (!immediates.length && !hasTasks()) $c_sys_hurry(0);
   $c_sys_pause();
   const now = $c_sys_clock(1);
-  SYSTEM_HOOKS.eachTurn?.(now);
-  let timeout = immediates.length || hasTasks() ? 0 : timeouts.length ? $max($at(timeouts, 0).$$due - now, 0) : 2 ** 30;
-  if (timeout && !(timeout = $min(timeout, $c_sys_until_rest(now)))) return true;
+  const isLast = !isBusy();
+  if (!isLast) SYSTEM_HOOKS.eachTurn?.(now);
+  const mayWait = !isLast && !immediates.length && !hasTasks() && !hasJobs();
+  let timeout = !mayWait ? 0 : timeouts.length ? $max($at(timeouts, 0).$$due - now, 0) : 2 ** 30;
+  if (timeout && !(timeout = $min(timeout, $c_sys_until_rest(now)))) return ((hasBegunImmediates = false), true);
   if (timeout && SYSTEM_HOOKS.nextTurn) timeout = $min(timeout, SYSTEM_HOOKS.nextTurn - now);
+  // What comes after the end of the entry belongs to another turn.
+  if (awaitsEntry && !topLevels) timeout = 0;
   if (!SYSTEM_HOOKS.poll) timeout && $c_sys_sleep(timeout);
-  else if (timeout || now >= quietUntil) {
-    isMailLater = false;
-    (runReporting(() => (quietUntil = SYSTEM_HOOKS.poll(Math.ceil(timeout)) ? 0 : now + 0.25)), finishEvent());
+  else if (timeout || now >= quietUntil || isLast || rejections.length) {
+    quietUntil = pollOnce(Math.ceil(timeout), 0, false) ? 0 : now + 0.25;
+    while (!quietUntil && needsWholeBatch() && pollOnce(0, 0, true));
   }
-  if (engineLeads || !isBusy()) return;
-  dueUntil = $c_sys_clock(1);
-  if (hasDueTimeout() || (immediates.length && !quietUntil)) catchUp(false);
-  const letsMailPass = !waitsForAnything();
-  for (; !engineLeads && mayFireTimeout(); finishTurn(hasDueTimeout(), letsMailPass)) $at(timeouts, 0).$$fire();
-  if (hasJustEnded) ((rejectionsAwaitMail = false), finishTurn());
-  else finishTurn(false, letsMailPass);
-  // The engine would begin with the immediates.
+  if (!engineLeads) dueUntil = $c_sys_clock(1);
+  if ((hasDueTimeout() || (immediates.length && !quietUntil)) && isBusy()) catchUp(false);
+  if (engineLeads) return leaveRest(Rest.POLL);
+  hasBegunImmediates = false;
+  if (hasEntryFailedInTask()) return;
+  for (; !engineLeads && mayFireTimeout(); finishTurn()) $at(timeouts, 0).$$fire();
+  // The engine would look for input first.
   if (engineLeads && hasDueTimeout())
     for (finishEngineTurn(tookLeadInJob); mayFireTimeout(); finishEngineTurn()) $at(timeouts, 0).$$fire();
 }
+const finishLoopTurn = () => void (runTimers() && (rest(), finishTurn()));
+/** Otherwise each event gets a turn of its own, for the tasks that it leaves. */
+const needsWholeBatch = () => !engineLeads && (hasMail || rejections.length > 0 || !isBusy());
 let holds = 0;
 let eventSources = 0;
-/** From the first "beforeExit" on, only what is referenced counts. */
-let hasBeenIdle = false;
-const waitsForAnything = () => topLevels > 0 && !hasBeenIdle;
-/** After an uncaught error, Bun's loop goes on for as long as the entry waits. This ends the process then. */
-let endAsFailed;
-function endTopLevel() {
-  if (--topLevels) return;
-  hasJustEnded = true;
-  // The engine has not heard of that error.
-  if (endAsFailed && engineLeads) SYSTEM.post(endAsFailed);
-  if (engineAwaits) engine("endTopLevel");
+/** From the first "beforeExit" on, only what is referenced counts, and an uncaught exception ends the process at once. */
+let hasDrained = false;
+const waitsForAnything = () => topLevels > 0 && !hasDrained;
+/** As `is_event_loop_alive_excluding_immediates` and `is_event_loop_alive`. */
+const isLoopActive = () => !hasFailed && (heldTimers > 0 || holds > 0 || hasTasks());
+const isLoopAlive = () => immediates.length > 0 || isLoopActive();
+const hasWorkLeft = () =>
+  timeouts.length + immediates.length > 0 || holds > 0 || eventSources > 0 || hasTasks() || hasJobs();
+/** Whether another turn follows this one, as things stand. */
+const isBusy = () => (waitsForAnything() ? hasWorkLeft() : !failureOfEntry && isLoopAlive());
+/** Whether an error has made this turn the last. */
+const isEnding = () => !!failureOfEntry || (hasFailed && !waitsForAnything() && immediates.length <= standIns);
+/** Whether this turn is one of `wait_for_entry_point`. It is not if the entry ends in a task, which Bun runs before it. */
+let awaitsEntry = false;
+const hasEntryFailedInTask = () => !!failureOfEntry && !awaitsEntry;
+/** As `auto_tick`. */
+function finishTurnOfEntry() {
+  ((awaitsEntry = true), finishLoopTurn());
+  if (awaitsEntry) ((awaitsEntry = false), reportRejections());
 }
-const isBusy = () =>
-  (!endAsFailed || topLevels > 0) &&
-  (hasTimersToRun() || holds > 0 || hasTasks() || (eventSources > 0 && waitsForAnything()));
+/** As `wait_for_entry_point`. */
+function waitForEntry() {
+  do {
+    runBatches();
+    if (engineLeads) return leaveRest(Rest.WAIT_FOR_ENTRY);
+    if (!topLevels || !hasWorkLeft()) return;
+    finishTurnOfEntry();
+  } while (topLevels && !engineLeads);
+}
+function runWhileAlive() {
+  while (!engineLeads && isLoopAlive()) ((hasMail || hasJobs()) && runBatches(), finishLoopTurn());
+}
+/** As `on_before_exit`, or `unsettled_entry_point` if the entry still waits. */
+function windDown() {
+  "use shared";
+  const isUnsettled = topLevels > 0;
+  hasDrained = true;
+  for (let wasAlive = true; wasAlive && !hasFailed && !engineLeads;) {
+    (runReporting(() => SYSTEM_HOOKS.drained?.()), finishTurn());
+    if (engineLeads) return leaveRest(Rest.END_OF_BEFORE_EXIT);
+    (reportEntry(), (wasAlive = isLoopAlive()));
+    while (isUnsettled && !engineLeads && (isLoopAlive() || hasJobs())) {
+      (runBatches(), reportEntry());
+      if (isLoopAlive()) (finishTurnOfEntry(), reportEntry(), (wasAlive = true));
+    }
+    if (wasAlive) runUntilIdle();
+  }
+}
+function runUntilIdle() {
+  "use shared";
+  do runWhileAlive();
+  while (!engineLeads && (SYSTEM_HOOKS.takeSignals?.(), isLoopAlive()));
+}
+/** What the engine has to do of the turn that it has started in, as in src/jsc/event_loop.rs. The next byte counts the refills so far. */
+// prettier-ignore
+const Rest = { TASKS: 1, REFILL: 2, POLL: 4, REJECTIONS: 8, WAIT_FOR_ENTRY: 16, END_OF_TURN: 32, END_OF_BEFORE_EXIT: 64 };
+let restOfTurn = 0;
+const leaveRest = steps => void (restOfTurn |= steps);
+function leaveLoop() {
+  if (!(restOfTurn & Rest.WAIT_FOR_ENTRY)) leaveRest(Rest.END_OF_TURN);
+  ((guestNews |= restOfTurn << 16), leaveToEngine());
+}
 /** Until then the entry of the engine must not end, since a top level may yet await. */
 let isInLoop = false;
+/** As `Run::start`. */
 function drainJobs() {
-  ((isInLoop = true), finishTopLevel(), finishTurn(false, true));
-  do {
-    while (isBusy() && !engineLeads) if (runTimers()) (rest(), finishTurn());
-    if (!engineLeads) SYSTEM_HOOKS.takeSignals?.();
-    if (engineLeads || isBusy() || endAsFailed) continue;
-    // These are not referenced, and have missed their turn.
-    while (immediates.length) $shift(immediates).$$stop(true);
-    ((hasBeenIdle = true), runReporting(() => SYSTEM_HOOKS.drained?.()), finishTurn(false, true));
-  } while (isBusy() && !engineLeads);
-  if (!engineLeads && topLevels > 0 && !endAsFailed)
-    (SYSTEM_HOOKS.uncork?.(), reportUnsettled(!!SYSTEM_HOOKS.isQuiet?.()));
-  if (!engineLeads) runReporting(() => (endAsFailed ?? SYSTEM_HOOKS.finish)?.());
-  if (engineLeads) leaveToEngine();
+  ((isInLoop = true), finishTopLevel(), finishTurn(), waitForEntry(), reportEntry(), runUntilIdle());
+  if (!engineLeads) windDown();
+  if (engineLeads) leaveLoop();
+  if (topLevels > 0 && !hasFailed) (SYSTEM_HOOKS.uncork?.(), reportUnsettled(!!SYSTEM_HOOKS.isQuiet?.()));
+  reportRejections();
+  if (hasPrintedError) engineLeads ? engine("set", process, "exitCode", 1) : (exitCode = 1);
+  runReporting(() => SYSTEM_HOOKS.finish?.());
+  if (engineLeads) (leaveRest(Rest.END_OF_BEFORE_EXIT), leaveLoop());
   if (exitCode !== undefined) $c_sys_exit(exitCode | 0);
 }
 /** Waking the engine is slow, so that serves all that one wait has found. */
 function pollForEngine() {
   let hasEvent = false;
   runReporting(() => (hasEvent = !!SYSTEM_HOOKS.poll(0)));
-  while (hasEvent && (finishEngineTurn(), !tasks.length))
+  while (hasEvent && (finishEngineTurn(), finishEngineTask(), !tasks.length))
     runReporting(() => ((hasEvent = false), (hasEvent = !!SYSTEM_HOOKS.pollBatch())));
   if (!tasks.length) $c_sys_hurry(0);
   restInEngine(false);
@@ -851,21 +973,23 @@ function fireForEngine(spare) {
 function goesOnAlone() {
   "use shared";
   if (finishAlone()) guestNews |= Guest.IS_AMONG_JOBS;
-  return isUndisturbed && !ticks.length && !jobs.length && !rejections.length;
+  return isUndisturbed && !ticks.length && !jobs.length && !rejections.length && ((beforeTask = -1), true);
 }
 /** One of the engine's immediates stands for all that static code has made between two switches. These are their numbers, and the sum. */
 const runsOfImmediates = [];
 let announcedImmediates = 0;
-/** One that is cleared is often among the last, and then it need not wait for its turn to be freed. */
+/** One that is cleared is often among the last, and then it need not wait for its turn to be freed. The first keeps the loop going. */
 function dropImmediate(timer) {
-  const first = $max(dueImmediates + announcedImmediates, immediates.length - 8);
+  const first = $max(dueImmediates + announcedImmediates + 1, immediates.length - 8);
   let at = immediates.length - 1;
   while (at >= first && $at(immediates, at) !== timer) at--;
   if (at < first) return;
   for (; at + 1 < immediates.length; at++) $put(immediates, at, $at(immediates, at + 1));
   $pop(immediates);
 }
-function runImmediatesForEngine(isNewRun, isAlive) {
+/** The state is 1 if the loop is active, and -1 if it has failed. */
+function runImmediatesForEngine(isNewRun, state) {
+  hasFailed = state < 0;
   const count = isNewRun && runsOfImmediates.length ? $shift(runsOfImmediates) : 0;
   ((dueImmediates += count), (announcedImmediates -= count));
   for (let isFirst = true; dueImmediates > 0 && immediates.length; isFirst = false) {
@@ -877,8 +1001,9 @@ function runImmediatesForEngine(isNewRun, isAlive) {
     // The engine's copy is further back in its queue.
     if (timerHas(timer, TimerIs.MOVED)) engine("stopTimer", timer.$$number);
     hasThrown = false;
-    isHeld || (isHeld === false && isAlive) ? timer.$$fire() : timer.$$stop(true);
-    if (!(hasThrown && dueImmediates) && !goesOnAlone()) return;
+    const isActive = state > 0 || (!hasFailed && timer.$$number <= lastBesideTask);
+    isHeld || (isHeld === false && isActive) ? timer.$$fire() : timer.$$stop(true);
+    if (!(hasThrown && dueImmediates && beforeTask < 0) && !goesOnAlone()) return;
     if (openTaskBegan >= 0) noteEndOfTask();
   }
 }
@@ -895,8 +1020,14 @@ const Guest = {
   IS_AMONG_IMMEDIATES: 32,
   IS_DRAINING: 128,
   PAUSES: 256,
+  HAS_FAILED: 512,
+  HAS_PRINTED_ERROR: 1024,
+  HAS_DRAINED: 2048,
+  IS_COMMON_JS: 4096,
+  HAS_REJECTIONS_OF_TASKS: 8192,
 };
-const Turn = { EVENTS: 0, TIMEOUTS: 1, IMMEDIATES: 2, MORE_IMMEDIATES: 3, IS_IDLE: 4, MAIL: 8 };
+// prettier-ignore
+const Turn = { EVENTS: 0, TIMEOUTS: 1, IMMEDIATES: 2, MORE_IMMEDIATES: 3, IS_IDLE: 4, MAIL: 8, REJECTIONS_OF_TASKS: 9, REJECTIONS: 10 };
 let hasJoined = false;
 /** What the engine is told once. */
 let guestNews = 0;
@@ -924,13 +1055,15 @@ function serveTick(isLast) {
   return (noteIdle(true), finishAlone());
 }
 function takeTurn(turn, detail) {
+  if (turn === Turn.REJECTIONS) return giveRejections(rejections);
   const [reason, outer] = [turn & ~Turn.IS_IDLE, $c_dyn_context()];
   $c_dyn_enter(undefined);
   (noteIdle(turn !== reason), (isUndisturbed = isAlone));
   if (openTaskBegan >= 0) noteEndOfTask();
-  if (hasEarlyMail && reason < Turn.IMMEDIATES) ((hasEarlyMail = false), SYSTEM_HOOKS.mail.passImmediates());
+  beforeTask = -1;
   if (reason === Turn.EVENTS) pollForEngine();
   else if (reason === Turn.MAIL) (runReporting(SYSTEM_HOOKS.mail.take(detail)), goesOnAlone());
+  else if (reason === Turn.REJECTIONS_OF_TASKS) giveRejectionsOfTasks();
   else if (reason === Turn.TIMEOUTS) fireForEngine(detail);
   else runImmediatesForEngine(reason === Turn.IMMEDIATES, detail > 0);
   $c_dyn_enter(outer);
@@ -946,9 +1079,9 @@ function afterHandOver(began) {
   if (tracksContexts) engine("trackContexts");
   // The next request announces the immediates.
   joinEngine();
-  SYSTEM_HOOKS.mail?.handOver((hasEarlyMail = runsImmediates));
+  SYSTEM_HOOKS.mail?.handOver();
   if (!keepsImmediates()) ((dueImmediates = 0), (awaitedImmediate = undefined));
-  else if (runsImmediates) ($push(runsOfImmediates, 0), (guestNews |= Guest.IS_AMONG_IMMEDIATES));
+  else if (hasBegunImmediates) ($push(runsOfImmediates, 0), (guestNews |= Guest.IS_AMONG_IMMEDIATES));
   // AOT would not have lost that time.
   lostTime = $c_sys_clock(1) - began;
   for (let n = 0; n < timeouts.length; n++)
@@ -957,6 +1090,10 @@ function afterHandOver(began) {
   SYSTEM_HOOKS.handOver?.();
   SYSTEM_HOOKS.shareChannels?.();
   if (hasDeferred) deferInEngine();
+  if (hasDrained) guestNews |= Guest.HAS_DRAINED;
+  if (hasPrintedError) noteError(hasFailed);
+  // The program may have set it since.
+  if (hasFailed && exitCode !== undefined) engine("set", process, "exitCode", exitCode);
 }
 
 function warnOfLeak(emitter, type, count, most) {
@@ -1023,10 +1160,10 @@ const SYSTEM = {
   resolvePromise: (promise, value) => void resolvePromise(objectOnly(promise), value),
   rejectPromise: (promise, error) => void rejectPromise(objectOnly(promise), error),
   report: error => void report(error),
-  /** If nothing listens, the process only ends after this turn. */
-  reportAndGoOn: error => void report(error, undefined, true),
-  /** Whether the process goes on after an error that nothing has taken. So far only one with a server does. */
-  outlastsError: end => !!SYSTEM_HOOKS.isServing && !engineLeads && waitsForAnything() && !!(endAsFailed = end),
+  /** For an error that nothing has taken, once it is printed. A server outlasts one that is not fatal. */
+  noteError,
+  hasFailed: () => hasFailed,
+  hasDrained: () => hasDrained,
   /** A timeout of node:vm ends the function, but not its caller. */
   outlastTimeout(f) {
     const wasStopping = $c_host_is_stopping();
@@ -1157,6 +1294,12 @@ const SYSTEM = {
     if (engineLeads) finishEngineTurn(isAmongJobs);
     $c_dyn_enter(outer);
   },
+  /** As "runJobs", and the rejections that are left count as unhandled. */
+  runJobsAndReport() {
+    const outer = $c_dyn_context();
+    ((beforeTask = 0), SYSTEM.runJobs());
+    engineLeads ? finishEngineTask() : ((beforeTask = -1), reportRejections(), $c_dyn_enter(outer));
+  },
   /** Counts what keeps the process alive. */
   hold(difference) {
     $c_dyn_changes_builtin();
@@ -1178,8 +1321,7 @@ const SYSTEM = {
   post: f => ((hasPosted = true), SYSTEM.soon(f)),
   noteMail: isThere => void (hasMail = !!isThere),
   /** The present event is a task in Bun, where another thread has the socket. */
-  noteTask: () => void (isMailLater = !hasMail),
-  holdRejections: isHeld => void (hasHeldRejections = !!isHeld && !waitsForAnything() && !hasJustEnded),
+  noteTask: beginTask,
   /** Calls back in a turn of its own, as finished input does. */
   soon(f, value) {
     ($push(tasks, f), $push(tasks, value), $push(tasks, $c_dyn_context()));

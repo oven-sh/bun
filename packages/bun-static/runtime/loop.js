@@ -125,6 +125,11 @@ function finishTurn() {
     if (engineLeads) return runJobsEarly(loaderJobs);
   } while (ticks.length);
   if (failedStream) reportFailedWrite();
+}
+/** As in Bun, this comes once in a turn of the loop. */
+function reportRejections() {
+  "use shared";
+  if (engineLeads) return;
   for (const promise of rejections) if (!promise.$$handled) uncaught(rejectionOf(promise));
   $truncate(rejections, 0);
 }
@@ -139,8 +144,8 @@ function reportUnsettled(isQuiet) {
 }
 /** The compiler calls this behind the top level. */
 function drainJobs() {
-  (finishTopLevel(), finishTurn());
-  while (hasTimersToRun() && !engineLeads) runTimers();
+  (finishTopLevel(), finishTurn(), reportRejections());
+  while (hasTimersToRun() && !engineLeads) (runTimers(), rejections.length && reportRejections());
   if (engineLeads) leaveToEngine();
   else if (topLevels > 0) reportUnsettled(false);
   if (exitCode !== undefined) $c_sys_exit(exitCode | 0);

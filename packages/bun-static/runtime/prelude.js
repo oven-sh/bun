@@ -2555,6 +2555,7 @@ function settle(promise, state) {
 function subscribe(promise, reaction) {
   // Only the engine has subscribed so far.
   if (promise.$$handled === 1 && promise.$$state === REJECTED) engine("handle", promise);
+  else if (typeof promise.$$handled === "number" && promise.$$handled > 1) engine("handle", promise.$$handled);
   promise.$$handled = true;
   if (promise.$$state !== PENDING) {
     if (promise.$$state === REJECTED) while (rejections.at(-1)?.$$handled) rejections.pop();

@@ -734,9 +734,10 @@ extern "C" bool Bun__StaticTier__hasWorkLeft() { return false; }
 extern "C" bool Bun__StaticTier__hasPoll() { return false; }
 extern "C" bool Bun__StaticTier__watches(int) { return false; }
 extern "C" void Bun__StaticTier__fireTimeouts(uint64_t) {}
-extern "C" void Bun__StaticTier__runEntry(JSC::JSGlobalObject*) {}
+extern "C" void Bun__StaticTier__takeRejections(JSC::JSGlobalObject*) {}
+extern "C" uint16_t Bun__StaticTier__runEntry(JSC::JSGlobalObject*) { return 0; }
 extern "C" bool Bun__StaticTier__runTimer(JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::EncodedJSValue) { return false; }
-extern "C" bool Bun__StaticTier__runImmediates(bool, bool) { return false; }
+extern "C" bool Bun__StaticTier__runImmediates(bool, bool, bool) { return false; }
 extern "C" bool Bun__StaticTier__isRunning() { return false; }
 extern "C" bool Bun__StaticTier__hasFrames() { return false; }
 extern "C" void Bun__StaticTier__addFrames(JSC::JSObject*, WTF::String*, unsigned) {}

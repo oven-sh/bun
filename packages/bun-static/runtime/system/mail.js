@@ -6,17 +6,14 @@ const [OWN, SENT, YIELDED] = [0, 1, 2];
 const [own, sent, yielded] = [[], [], []];
 const queues = [own, sent, yielded];
 
-/** The engine begins with its tasks, though timers come next if it has started among the immediates. */
-let awaitsTimers = false;
-const passImmediates = () => $prelude.holdRejections((awaitsTimers = false));
-
 let isNoted = false;
 const note = isThere => isThere === isNoted || $prelude.noteMail((isNoted = isThere));
 function post(kind, f) {
-  if (awaitsTimers) ((kind = YIELDED), $prelude.holdRejections(true));
   queues[kind].push(f);
   if (!$prelude.engineLeads() || !$sys.postToEngine(kind)) note(true);
 }
+/** In the present batch of tasks, or first in the next. */
+const postOwn = f => post(OWN, f);
 function move(from, to) {
   while (from.length) to.push(from.shift());
 }
@@ -29,22 +26,16 @@ $prelude.hooks.mail = {
   refill: () => admit(sent),
   endYield: () => admit(yielded),
   next: () => own.shift(),
-  hasOwn: () => own.length > 0,
-  passImmediates,
+  postOwn,
   take: kind => queues[kind].shift(),
-  handOver(isAmongImmediates) {
+  handOver() {
     note(false);
-    if ((awaitsTimers = isAmongImmediates)) {
-      (own.unshift(passImmediates), move(yielded, own), move(sent, own));
-      (move(own, yielded), $prelude.holdRejections(yielded.length > 1));
-    }
     queues.forEach((queue, kind) => queue.forEach(() => $sys.postToEngine(kind)));
   },
 };
 
 module.exports = {
-  /** In the present batch of tasks, or first in the next. */
-  postOwn: f => post(OWN, f),
+  postOwn,
   /** In the next batch, as if another thread had sent it. */
   post: f => post(SENT, f),
   /** After input and the timers have had their turn. */

@@ -34,6 +34,44 @@ async function check(cwd: string, ...args: string[]) {
   return { errors: (stdout + stderr).match(/^\S+\(\d+,\d+\): error TS\d+/gm) ?? [], exitCode };
 }
 
+// A build leaves dead code unchecked. The check of a class reports TS2500 on an element that it does not check itself.
+test.concurrent.each(["--threads=1", "--threads=4"])(
+  "bun check --aot reports TS2500 for a class expression, and not for one in dead code, with %s",
+  async threads => {
+    using dir = tempDir("check-aot-class-expression", {
+      "app.ts": `declare const a: any;
+function live() { if (1 > 2) { return class Z implements (a) {}; } return 1; }
+const keep = class Y implements (a) {};
+console.log(live(), keep);
+`,
+    });
+    expect(await check(String(dir), threads, "--aot", "app.ts")).toEqual({
+      errors: ["app.ts(3,33): error TS2500"],
+      exitCode: 1,
+    });
+  },
+  longLimit,
+);
+
+// The check of another file can be the first to ask for the type of a class expression in dead code.
+test.concurrent.each(["--threads=1", "--threads=4"])(
+  "bun check --aot reports nothing for a class expression in dead code that another file's check evaluates, with %s",
+  async threads => {
+    using dir = tempDir("check-aot-class-expression-in-dead-code", {
+      "app.ts": `import { d } from "./b";
+declare const a: any;
+export function live() { if (1 > 2) { return class Z implements (a) {}; } return 1; }
+console.log(d);
+`,
+      "b.ts": `import { live } from "./app";
+export const d = live();
+`,
+    });
+    expect(await check(String(dir), threads, "--aot", "app.ts")).toEqual({ errors: [], exitCode: 0 });
+  },
+  longLimit,
+);
+
 // A build computes a type only where it needs one. `bun check --aot` is asked what is wrong with the program.
 test.concurrent.each(["--threads=1", "--threads=4"])(
   "bun check --aot reports the type errors of the program's own TypeScript, as bun check does, with %s",

@@ -255,6 +255,23 @@ impl<'s> Checker<'_, 's> {
             || self.is_in_dead_code(pos)
     }
 
+    /// Marks what was reported since `from` as reported by the check of the node at `parent` in `file`, on a child that
+    /// the check leaves unvisited (`Reported::by_another_node`). Not if `checkSourceFile` never visits `parent` either:
+    /// a pass can evaluate a class expression there, and tsc reports nothing for it.
+    pub(super) fn keep_reported_by_check_of(&mut self, from: usize, file: FileId, parent: u32) {
+        let is_never_checked = match self.task.file == Some(file) {
+            true => self.is_never_checked(parent),
+            // Of the walk over another file, this task only knows what a build leaves out.
+            false => self.is_left_out_of_build(file, parent),
+        };
+        if is_never_checked {
+            return;
+        }
+        for diagnostic in self.reported.iter_mut().skip(from) {
+            diagnostic.by_another_node = true;
+        }
+    }
+
     /// Records that `getTypeFromBindingElement` has checked `initializer`, in the parameter `root`.
     pub(super) fn note_checked_with_contextual_type(
         &mut self,
@@ -873,9 +890,10 @@ impl<'s> Checker<'_, 's> {
             && hir.is_in_ambient_or_type_node(hir.node(name))
     }
 
-    /// Records that the check of `e`'s parent returns before it checks `e`.
+    /// Records that the check of `e`'s parent returns before it checks `e`. A query checks the parent in another
+    /// file, and the list is the checked file's.
     pub(super) fn leave_unvisited(&mut self, file: FileId, e: ExprId) {
-        if e.is_some() && !self.is_checking_in_flow_loop {
+        if e.is_some() && !self.is_checking_in_flow_loop && self.task.file == Some(file) {
             let start = self.start_of(file, e);
             self.unvisited_exprs.push((start, e));
         }
@@ -926,7 +944,7 @@ impl<'s> Checker<'_, 's> {
                         self.grammar_error_at((file, prop.key_pos, end), 18064, &[]);
                     }
                     if is_bodiless && self.is_renamed_binding_element(file, p) {
-                        if !self.is_checking_in_flow_loop {
+                        if !self.is_checking_in_flow_loop && self.task.file == Some(file) {
                             self.renamed_binding_elements_in_types.push(p);
                             if let PropKey::Computed(key) = prop.key {
                                 self.unvisited_exprs.push((prop.key_pos, key));

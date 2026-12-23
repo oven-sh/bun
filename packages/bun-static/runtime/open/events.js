@@ -154,7 +154,7 @@ function listenersFor(listeners, type, captures) {
   return found;
 }
 const waitsForScript = (target, state, entry) => false;
-/** A copy that shares nothing with the list, which would otherwise become dynamic. */
+/** The last comes first. With "slice", the list would become dynamic, and each dispatch slower. */
 function entriesBehind(found, entry) {
   "use rare";
   const rest = $any([]);

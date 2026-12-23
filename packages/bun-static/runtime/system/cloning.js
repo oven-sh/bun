@@ -183,7 +183,7 @@ class Copier {
   #array(x, copy) {
     const [{ length }, { calls }] = [copy, this];
     let n = 0;
-    if (length >= 4 && hasOnlyElements(x)) {
+    if (hasOnlyElements(x)) {
       for (; n < length && this.calls === calls; n++)
         if (!Object.hasOwn(x, n)) continue;
         else if (n in copy) define(copy, n, this.copy(x[n]), true);

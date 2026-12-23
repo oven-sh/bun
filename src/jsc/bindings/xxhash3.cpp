@@ -21,6 +21,7 @@
 // No "root.h" — like the sibling Highway TU image_resize.cpp, this file uses no
 // JSC/WTF symbols, so it starts straight at the Highway setup. (The build's
 // forced PCH still provides base headers; this TU adds none of its own.)
+#include "highway_up_to_avx3_dl.h"
 #undef HWY_TARGET_INCLUDE
 // Path relative to the build root (CMakeLists.txt), matching highway_strings.cpp.
 #define HWY_TARGET_INCLUDE "xxhash3.cpp"

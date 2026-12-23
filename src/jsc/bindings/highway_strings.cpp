@@ -1,5 +1,6 @@
 // Must be first
 #include "root.h"
+#include "highway_up_to_avx3_dl.h"
 #undef HWY_TARGET_INCLUDE
 // Correct path to this file relative to the build root (CMakeLists.txt)
 #define HWY_TARGET_INCLUDE "highway_strings.cpp"

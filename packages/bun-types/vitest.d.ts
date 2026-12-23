@@ -791,8 +791,43 @@ declare module "vitest" {
     getCurrentTest(): RunnerTestCase | undefined;
   };
 
-  /** The values that {@link inject} can return. */
+  /** The values that {@link inject} can return. Declare the keys that your `globalSetup` modules provide. */
   export interface ProvidedContext {}
-  /** Always returns `undefined`, because `bun test` has no `provide` option or global setup file. */
+  /**
+   * The argument of the setup function that a `globalSetup` module exports. `bun test` runs the module once, before the
+   * first test file, in a process that runs no test file.
+   *
+   * @example
+   * ```ts
+   * // global-setup.ts, run with `bun test --global-setup ./global-setup.ts`
+   * import type { GlobalSetupContext } from "vitest";
+   *
+   * export default function setup({ provide }: GlobalSetupContext) {
+   *   provide("port", 3000);
+   *   return () => {
+   *     // teardown, after the last test file
+   *   };
+   * }
+   *
+   * declare module "vitest" {
+   *   interface ProvidedContext {
+   *     port: number;
+   *   }
+   * }
+   * ```
+   */
+  export interface GlobalSetupContext {
+    /**
+     * Makes `value` available to every test file through {@link inject}. The value is copied as `process.send()` copies
+     * a message with `serialization: "advanced"`: a `Date`, a `Map` or a `bigint` arrives as it is, and a value that
+     * can't be cloned, such as a function, throws.
+     */
+    provide<T extends keyof ProvidedContext & string>(key: T, value: ProvidedContext[T]): void;
+  }
+  /**
+   * Returns the value that a `globalSetup` module passed to `provide(key, value)`, or `undefined` if no module provided
+   * `key`. The value is a copy. Every call in one test file returns the same copy, and with `--isolate` each test file
+   * gets its own.
+   */
   export function inject<T extends keyof ProvidedContext & string>(key: T): ProvidedContext[T] | undefined;
 }

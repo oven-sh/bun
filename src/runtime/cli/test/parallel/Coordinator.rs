@@ -9,8 +9,8 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, Ordering};
 use std::io::Write as _;
 
+use bun_core::Output;
 use bun_core::strings;
-use bun_core::{Global, Output};
 use bun_ptr::CellExt as _;
 use bun_test_schedule::{Free, Next, Phase, Schedule};
 
@@ -48,6 +48,8 @@ pub(crate) struct Coordinator<'a> {
     pub(crate) spawned_count: usize,
     pub(crate) aborted: Option<u32>,
     pub(crate) stop_reason: Option<StopReason>,
+    /// No worker runs, and none could be started. `drive` returns, and its caller ends the run.
+    pub(crate) failed_to_spawn: bool,
 }
 
 /// What the processes that test files start hold. A worker leads a process group, and what it starts stays in the group. Five times a
@@ -225,7 +227,10 @@ impl<'a> Coordinator<'a> {
             );
             self.handle_worker_events();
         }
-        debug_assert!(self.schedule.running().next().is_none() && !self.has_work_to_hand_out());
+        debug_assert!(
+            self.failed_to_spawn
+                || (self.schedule.running().next().is_none() && !self.has_work_to_hand_out())
+        );
     }
 
     /// SIGINT/SIGTERM: terminate every worker (and its descendants) and exit.
@@ -280,12 +285,23 @@ impl<'a> Coordinator<'a> {
         if let Err(e) = self.workers[self.spawned_count].start(&self.spawn) {
             Output::err(e, "failed to spawn test worker", ());
             if !self.has_live_workers() {
-                Global::exit(1);
+                self.failed_to_spawn = true;
             }
             return false;
         }
+        self.note_started(self.spawned_count);
         self.spawned_count += 1;
         true
+    }
+
+    /// The `--global-setup` modules run in this process, and may end it while the worker runs.
+    fn note_started(&self, slot: usize) {
+        #[cfg(unix)]
+        if let Some(process) = &self.workers[slot].process {
+            (self.reporter.jest.global_setup).worker_started(process.pid);
+        }
+        #[cfg(not(unix))]
+        let _ = slot;
     }
 
     /// Once every live worker has been busy for at least `scale_up_after_ms`,
@@ -338,6 +354,7 @@ impl<'a> Coordinator<'a> {
             Next::Run(idx) => {
                 let is_growth_written = self.children_of_workers.is_some();
                 let file = self.schedule.path(idx);
+                (self.reporter.jest.global_setup).send_to(w, &mut self.frame, false);
                 w.dispatch(&mut self.frame, idx, file, is_growth_written);
             }
             Next::Wait => {}
@@ -500,7 +517,10 @@ impl<'a> Coordinator<'a> {
             frame::Kind::RefusedChange => {
                 crate::cli::run_compiled::add_refused_change(rd.str().to_vec());
             }
-            frame::Kind::Run | frame::Kind::Shutdown => {}
+            frame::Kind::Run
+            | frame::Kind::Shutdown
+            | frame::Kind::Provided
+            | frame::Kind::TestFiles => {}
         }
     }
 
@@ -571,6 +591,8 @@ impl<'a> Coordinator<'a> {
 
     #[optimize(size)]
     fn reap_worker(&mut self, slot: usize, pid: bun_spawn::PidT, status: &SpawnStatus) {
+        #[cfg(unix)]
+        self.reporter.jest.global_setup.worker_ended(pid);
         if let Some(children) = &mut self.children_of_workers {
             children.forget(pid as i64);
         }
@@ -659,7 +681,7 @@ impl<'a> Coordinator<'a> {
         w.reset_pipes();
         if can_respawn {
             match w.start(&self.spawn) {
-                Ok(()) => return,
+                Ok(()) => return self.note_started(slot),
                 Err(e) => Output::err(e, "failed to respawn test worker", ()),
             }
         }
@@ -757,7 +779,7 @@ fn terminate(worker: &Worker) {
 /// spawned. Safe after the worker exited: the pid stays reserved while any
 /// member of the group lives, and an empty group gives ESRCH.
 #[cfg(unix)]
-fn terminate_process_group(pid: libc::pid_t) {
+pub(crate) fn terminate_process_group(pid: libc::pid_t) {
     let _ = bun_spawn::ffi::kill(-pid, libc::SIGTERM);
 }
 
@@ -828,7 +850,7 @@ fn is_fatal_windows_exit_code(code: u32) -> bool {
     )
 }
 
-fn describe_status(status: &SpawnStatus) -> impl core::fmt::Display {
+pub(crate) fn describe_status(status: &SpawnStatus) -> impl core::fmt::Display {
     core::fmt::from_fn(move |f| match status {
         SpawnStatus::Exited(e) => {
             // Windows: report the untruncated code; NTSTATUS values print in

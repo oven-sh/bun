@@ -333,6 +333,16 @@ pub const RESETS_BEFORE_EACH_TEST: [&str; 5] = [
     "unstubGlobals",
 ];
 
+/// What the process that ran the `--global-setup` modules tells the one that it starts to run the test files.
+#[derive(Clone, Copy, Default)]
+pub struct AfterGlobalSetup {
+    /// The environment has the variables of the env files, which only that process could read.
+    pub has_env_files: bool,
+    /// The signals that that process was started to ignore, as with `nohup`. A bit per signal number. A process that
+    /// Bun starts ignores none by itself.
+    pub ignored_signals: u32,
+}
+
 pub struct TestOptions {
     pub default_timeout_ms: u32,
     pub update_snapshots: bool,
@@ -371,6 +381,11 @@ pub struct TestOptions {
     pub test_worker: bool,
     /// Flags of the command line that go into the argv of each `--parallel` worker as they are.
     pub flags_for_workers: Vec<Box<[u8]>>,
+    /// `--global-setup` and `[test] globalSetup`: modules that run once, before the first test file, in a process that runs no test file.
+    pub global_setup: Vec<Box<[u8]>>,
+    /// Internal: the process that ran the `--global-setup` modules started this one, with its own arguments, to run the
+    /// test files. What the modules provide comes over fd 3.
+    pub after_global_setup: Option<AfterGlobalSetup>,
     /// `bun test --changed[=<since>]`. When set, only test files whose
     /// module graph reaches a file changed according to git are run.
     /// None = flag not passed. "" = compare against uncommitted changes.
@@ -517,6 +532,8 @@ impl Default for TestOptions {
             parallel_delay_ms: None,
             test_worker: false,
             flags_for_workers: Vec::new(),
+            global_setup: Vec::new(),
+            after_global_setup: None,
             changed: None,
             shard: None,
             timings_files: Vec::new(),

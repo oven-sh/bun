@@ -36,6 +36,15 @@ pub(crate) enum Kind {
     CoverageFile,
     /// str line — one write to a read-only built-in that failed in a file that ran compiled, sent ahead of the file's FileDone
     RefusedChange,
+    // the process that ran the `--global-setup` modules → one that runs test files
+    /// u32: how often the provided values have changed; u32: the errors so far in what the modules left running; then,
+    /// unless the receiver has the values as they are now, per key that `provide()` took: str key, str structured clone.
+    /// A worker gets it ahead of a `Run`. The process that `global_setup::supervise` started sends `Ready` ahead of each
+    /// file and after the last, and gets it as the answer.
+    Provided,
+    /// To the process that `global_setup::supervise` started, as its first frame. u32 count, then per variable that a
+    /// setup function deleted from `process.env`: str name. Then per test file: str path.
+    TestFiles,
 }
 
 impl TryFrom<u8> for Kind {
@@ -100,6 +109,11 @@ impl Frame {
 
     pub(crate) fn u64(&mut self, v: u64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// As it is. The caller keeps the frame within `MAX_PAYLOAD`.
+    pub(crate) fn bytes(&mut self, payload: &[u8]) {
+        self.buf.extend_from_slice(payload);
     }
 
     pub(crate) fn str(&mut self, s: &[u8]) {

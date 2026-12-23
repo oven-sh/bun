@@ -1046,6 +1046,12 @@ pub(crate) const TEST_ONLY_PARAMS: &[ParamType] = &[
         "--test-worker                    (internal) Run as a --parallel worker, receiving files over IPC."
     ),
     parse_param!(
+        "--test-after-global-setup <STR>  (internal) Run the test files for the process that ran the --global-setup modules. The value is its seed, then 'env' if the environment has what it read from env files, then the numbers of the signals that it ignores."
+    ),
+    parse_param!(
+        "--global-setup <STR>...          Run a module once, before the first test file, in a process that runs no test file. As Vitest's globalSetup: the function it exports gets 'provide' and may return a teardown function."
+    ),
+    parse_param!(
         "--files-from <STR>...            Read test file paths from a file, one per line, besides those on the command line. For lists longer than a command line may be."
     ),
     parse_param!(
@@ -1389,7 +1395,12 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             ctx.positionals.push(Box::from(&b"test"[..]));
         }
         let typed = ctx.positionals.len();
-        for list in args.options(b"--files-from") {
+        // The process that ran the `--global-setup` modules has read the lists, which may be pipes, and hands the files over.
+        let lists = args.options(b"--files-from");
+        for list in lists
+            .iter()
+            .filter(|_| ctx.test_options.after_global_setup.is_none())
+        {
             append_test_files_from(list, &mut ctx.positionals);
         }
         // Beside a path every argument is a path, and one that leads nowhere is passed over: the listed files would run as if the filter were not there.
@@ -2498,6 +2509,13 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
         }
     };
     ctx.test_options.test_worker = args.flag(b"--test-worker");
+    for path in args.options(b"--global-setup") {
+        if path.is_empty() {
+            bun_core::pretty_errorln!("<r><red>error<r>: --global-setup expects a file path");
+            Global::exit(1);
+        }
+        ctx.test_options.global_setup.push((*path).into());
+    }
 
     if let Some(parallel_str) = args.option(b"--parallel") {
         let parsed: u32 = if !parallel_str.is_empty() {
@@ -2550,6 +2568,21 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
                 Global::exit(1);
             }
         };
+    }
+
+    // The process that ran the `--global-setup` modules has shuffled the files with this seed.
+    if let Some(value) = args.option(b"--test-after-global-setup") {
+        let mut words = strings::split(value, b",");
+        ctx.test_options.seed =
+            (words.next()).and_then(|seed| strings::parse_int::<u32>(seed, 10).ok());
+        let mut told = bun_options_types::context::AfterGlobalSetup::default();
+        for word in words {
+            match strings::parse_int::<u32>(word, 10) {
+                Ok(signal @ 1..32) => told.ignored_signals |= 1 << signal,
+                _ => told.has_env_files |= word == b"env",
+            }
+        }
+        ctx.test_options.after_global_setup = Some(told);
     }
 }
 

@@ -1353,6 +1353,18 @@ pub(crate) fn graph_flag_of_test_worker() -> Option<Vec<u8>> {
     Some([HandoverFlag::Graph.prefix(), number.to_string().as_bytes()].concat())
 }
 
+/// An argument of this process, for a `bun test` that it starts to run the same files. That one gets the compiled program as a
+/// worker of `--parallel` does.
+pub(crate) fn argument_for_process_of_same_run(argument: &[u8]) -> Vec<u8> {
+    if argument.starts_with(HandoverFlag::Graph.prefix()) {
+        graph_flag_of_test_worker().unwrap_or_else(|| argument.to_vec())
+    } else if argument.starts_with(HandoverFlag::Checked.prefix()) {
+        [HandoverFlag::Checked.prefix(), NO_DESCRIPTOR].concat()
+    } else {
+        argument.to_vec()
+    }
+}
+
 #[inline]
 pub(crate) fn runs_compiled_code() -> bool {
     IS_FROM_DESCRIPTOR.load(Ordering::Relaxed)

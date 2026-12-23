@@ -23,9 +23,11 @@ use super::coordinator::{Coordinator, abort_handler};
 use super::frame::{self, Frame};
 use super::worker::{SpawnContext, Worker};
 use crate::Command;
+use crate::cli::test::global_setup::{self, Ending};
 use crate::cli::test::timings::Timings;
 use crate::test_command::{self, CommandLineReporter, TestCommand};
 use crate::test_runner::bun_test::FirstLast;
+use crate::test_runner::jest::Jest;
 use crate::test_runner::snapshot::Snapshots;
 use bun_collections::index_sort;
 use bun_options_types::code_coverage_options::CodeCoverageOptions;
@@ -54,6 +56,9 @@ pub(crate) fn set_ids_without_workers(env: &mut bun_dotenv::Loader) {
 /// Returns true if files were actually run via the worker pool, false if it
 /// left them to the caller to run sequentially (≤1 effective worker). The caller uses
 /// this to decide whether to run the serial coverage/JUnit reporters.
+///
+/// With `--global-setup` this process runs the setup modules and never a test file. Where it would leave the files to the
+/// caller, it leaves them to a `bun test` that it starts, and does not return.
 #[optimize(size)]
 pub(crate) fn run_as_coordinator(
     reporter: &CommandLineReporter,
@@ -62,11 +67,62 @@ pub(crate) fn run_as_coordinator(
     ctx: Command::Context,
     coverage_opts: &mut CodeCoverageOptions,
 ) -> crate::Result<bool> {
-    // SAFETY: env loader is initialized before the test runner runs.
-    let env = unsafe { &mut *vm.transpiler.get().env };
+    // SAFETY: env loader is initialized before the test runner runs. The setup modules write to it, so no reference to
+    // it is used across them: it is taken again.
+    let mut env = unsafe { &mut *vm.transpiler.get().env };
     let n: u32 = u32::try_from(files.len()).unwrap();
     let k: u32 = ctx.test_options.parallel.min(n);
-    if k <= 1 {
+    let global_setup = &reporter.jest.global_setup;
+    let setup_modules = &ctx.test_options.global_setup;
+    let has_global_setup = !setup_modules.is_empty();
+    // A setup function may leave the process in another directory.
+    let cwd_before_setup: Option<Box<[u8]>> =
+        has_global_setup.then(|| FileSystem::get().top_level_dir().into());
+    let cwd = match &cwd_before_setup {
+        Some(cwd) => &**cwd,
+        None => FileSystem::get().top_level_dir(),
+    };
+    // The process that ran the setup modules has decided that this one runs every file.
+    if k <= 1 || ctx.test_options.after_global_setup.is_some() {
+        if has_global_setup {
+            // No `ensure_debugger` here: the process that runs the tests gets the same flags and environment, and the
+            // debugger is for it.
+            // Ahead of the setup modules: after them, nothing stands between the run and their teardown.
+            let exe = bun_core::self_exe_path().map_err(|_| crate::Error::SelfExePathFailed)?;
+            // Also ahead of them: a `process.on("SIGHUP")` listener of a setup module replaces the action that this
+            // process was started with, and its removal does not put it back.
+            let ignored_signals: Vec<i32> = global_setup::ignored_signals().collect();
+            vm.run_with_api_lock(|| global_setup.run(vm, setup_modules, cwd, files));
+            // SAFETY: as above. Nothing runs user code until `supervise`, which gets no reference to the loader.
+            let env = unsafe { &*vm.transpiler.get().env };
+            // That process reads the env files itself, as it does without setup modules. If it cannot read one of them,
+            // it gets what this process has read, as a worker does. This process decides, and tells it.
+            let env_files = ctx.args.env_files.iter().map(|path| &**path);
+            let hands_on_env_files =
+                global_setup::is_env_file_of_this_process_alone(env_files, env);
+            let mut argv = Argv::of_same_run(
+                exe.as_bytes(),
+                ctx.test_options.seed,
+                hands_on_env_files,
+                &ignored_signals,
+            );
+            let with_env_files = hands_on_env_files.then_some(&env.map);
+            let environment = global_setup.environment_of_test_process(with_env_files);
+            let start = global_setup.start_frame(files, with_env_files);
+            let spawn = SpawnContext {
+                vm,
+                // It reads `--cwd` again, from where this process read it.
+                cwd: ctx.original_cwd.as_deref().unwrap_or(cwd),
+                argv: CStrList::from_unterminated(&mut argv.0),
+                envps: &[environment],
+                compiled_program: crate::cli::run_compiled::graph_descriptor(),
+                inherits_stdio: true,
+                // It is in the job of this process, as everything that this process starts is.
+                #[cfg(windows)]
+                windows_job: None,
+            };
+            global_setup::supervise(reporter, vm, &spawn, start, &ignored_signals);
+        }
         // Jest sets JEST_WORKER_ID=1 even with --maxWorkers=1; match that so
         // tests can rely on the var whenever --parallel is passed.
         for name in WORKER_ID_VARIABLES {
@@ -75,10 +131,25 @@ pub(crate) fn run_as_coordinator(
         return Ok(false);
     }
 
+    // Ahead of the setup modules: after them, nothing stands between the run and their teardown.
+    let mut argv = build_worker_argv(ctx)?;
+    // What the workers get stays out of the environment of what the teardown functions start.
+    let mut environment_of_workers;
+    let env_map = if has_global_setup {
+        vm.ensure_debugger(false);
+        vm.run_with_api_lock(|| global_setup.run(vm, setup_modules, cwd, files));
+        // SAFETY: as above.
+        env = unsafe { &mut *vm.transpiler.get().env };
+        environment_of_workers = env.map.clone_with_allocator();
+        &mut environment_of_workers
+    } else {
+        &mut env.map
+    };
+
     // Workers' stderr is a pipe; have them format with ANSI when we will be
     // rendering to a color terminal so streamed lines match serial output.
     if Output::enable_ansi_colors_stderr() {
-        env.map.put(b"FORCE_COLOR", b"1");
+        env_map.put(b"FORCE_COLOR", b"1");
     }
     // Each worker gets a unique JEST_WORKER_ID / BUN_TEST_WORKER_ID (1-indexed,
     // matching Jest) so tests can pick distinct ports/databases. Serialize the
@@ -90,11 +161,10 @@ pub(crate) fn run_as_coordinator(
         let mut id = Vec::new();
         write!(&mut id, "{}", i + 1).unwrap();
         for name in WORKER_ID_VARIABLES {
-            env.map.put(name, &id);
+            env_map.put(name, &id);
         }
-        envps.push(env.map.to_envp());
+        envps.push(env_map.to_envp());
     }
-    let mut argv = build_worker_argv(ctx)?;
 
     let runs_compiled_code = crate::cli::run_compiled::runs_compiled_code();
     let mut timings = reporter.timings.take();
@@ -103,22 +173,7 @@ pub(crate) fn run_as_coordinator(
     }
     let schedule = make_schedule(files, k, timings.as_deref(), ctx.test_options.randomize);
 
-    let mut workers: Vec<Worker> = Vec::with_capacity(k as usize);
-    for idx in 0..k {
-        workers.push(Worker {
-            event_loop: bun_jsc::EventLoopHandle::init(vm.event_loop_ptr()),
-            idx,
-            out: bun_io::BufferedReader::init(),
-            err: bun_io::BufferedReader::init(),
-            process: None,
-            ipc: Channel::default(),
-            captured: Vec::new(),
-            alive: false,
-            peak_rss_mb: 0,
-            startup_failures: 0,
-            first_loads: Vec::new(),
-        });
-    }
+    let mut workers: Vec<Worker> = (0..k).map(|idx| Worker::new(vm, idx)).collect();
 
     // Open until this process ends.
     #[cfg(windows)]
@@ -130,10 +185,11 @@ pub(crate) fn run_as_coordinator(
         schedule,
         spawn: SpawnContext {
             vm,
-            cwd: FileSystem::get().top_level_dir(),
+            cwd,
             argv: CStrList::from_unterminated(&mut argv.0),
             envps: &envps,
             compiled_program: crate::cli::run_compiled::graph_descriptor(),
+            inherits_stdio: false,
             #[cfg(windows)]
             windows_job: windows_job.as_deref(),
         },
@@ -163,12 +219,20 @@ pub(crate) fn run_as_coordinator(
         spawned_count: 0,
         aborted: None,
         stop_reason: None,
+        failed_to_spawn: false,
     };
 
     let abort_guard = abort_handler::install();
 
     crate::cli::run_compiled::log_step_of_test_run(format_args!("the coordinator is set up"));
     vm.run_with_api_lock(|| coord.drive(&abort_guard));
+    if coord.failed_to_spawn {
+        if has_global_setup {
+            drop(abort_guard);
+            global_setup.finish(vm, Ending::Complete, 1);
+        }
+        Global::exit(1);
+    }
     reporter.timings.set(coord.timings.take());
     coord.end_group();
     crate::cli::run_compiled::log_largest_worker(
@@ -188,8 +252,25 @@ pub(crate) fn run_as_coordinator(
         coord.reporter.write_junit_report_if_needed();
         coord.reporter.write_timings_if_needed();
         Output::flush();
+        if has_global_setup {
+            drop(abort_guard);
+            // Not every end here is a signal: the coverage report may have failed to write.
+            let signal = abort_handler::ABORT_SIGNAL.load(core::sync::atomic::Ordering::Acquire);
+            global_setup.finish(
+                vm,
+                match signal {
+                    0 => Ending::Complete,
+                    _ => Ending::Interrupted,
+                },
+                u8::try_from(code)
+                    .ok()
+                    .filter(|code| *code != 0)
+                    .unwrap_or(1),
+            );
+        }
         Global::exit(code);
     }
+    // The caller reports, and then runs the teardown functions.
     Ok(true)
 }
 
@@ -250,6 +331,36 @@ struct Argv(Vec<Option<CStrRef<'static>>>);
 impl Argv {
     fn push(&mut self, arg: &[u8]) {
         self.0.push(Some(crate::cli::cli_dupe_z(arg)));
+    }
+
+    /// For the `bun test` that runs the files after this process has run the `--global-setup` modules: what this one was
+    /// started with, behind the flag that says so. `BUN_OPTIONS` is in its environment as this process got it.
+    /// `process.execArgv` leaves the flag out.
+    fn of_same_run(
+        exe: &[u8],
+        seed: Option<u32>,
+        hands_on_env_files: bool,
+        ignored_signals: &[i32],
+    ) -> Argv {
+        let mut argv = Argv::default();
+        argv.push(exe);
+        let seed = seed.unwrap_or(0);
+        argv.option(
+            "--test-after-global-setup",
+            Some(core::fmt::from_fn(|f| {
+                write!(f, "{seed}")?;
+                if hands_on_env_files {
+                    f.write_str(",env")?;
+                }
+                // A process that Bun starts ignores no signal, so that one has to be told which this one ignores.
+                (ignored_signals.iter()).try_for_each(|signal| write!(f, ",{signal}"))
+            })),
+        );
+        for argument in (bun_core::argv().into_iter()).skip(1 + bun_core::bun_options_argc()) {
+            let argument = crate::cli::run_compiled::argument_for_process_of_same_run(argument);
+            argv.push(&argument);
+        }
+        argv
     }
 
     fn flag(&mut self, name: &str, is_set: bool) {
@@ -429,7 +540,7 @@ fn jsx_runtime_tag_name(r: bun_options_types::schema::api::JsxRuntime) -> Option
 /// the inherited duplex pipe on Windows.
 #[derive(Default)]
 pub(crate) struct CoordinatorLink {
-    channel: Channel,
+    pub(crate) channel: Channel,
     /// Reused across all worker → coordinator emits.
     frame: Cell<Frame>,
     /// The coordinator-assigned index of the file currently being executed.
@@ -438,7 +549,7 @@ pub(crate) struct CoordinatorLink {
 
 impl CoordinatorLink {
     /// Sends one frame of `kind`; `fill` writes its payload.
-    fn emit(&self, kind: frame::Kind, fill: impl FnOnce(&mut Frame)) {
+    pub(crate) fn emit(&self, kind: frame::Kind, fill: impl FnOnce(&mut Frame)) {
         self.frame.with_taken(|frame| {
             frame.begin(kind);
             fill(frame);
@@ -459,10 +570,15 @@ impl Commands {
     /// Returns whether the wait is over: a file to run, a shutdown or a closed channel.
     fn read(&mut self, channel: &Channel) -> bool {
         if let Some(mut incoming) = channel.take_incoming() {
-            while let Some((kind, rd)) = incoming.next_frame() {
+            while let Some((kind, mut rd)) = incoming.next_frame() {
                 match kind {
                     frame::Kind::Run => rd.p.clone_into(&mut self.run),
                     frame::Kind::Shutdown => self.shutdown = true,
+                    frame::Kind::Provided => {
+                        if let Some(runner) = Jest::runner() {
+                            runner.global_setup.receive(&mut rd);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -484,7 +600,7 @@ impl Commands {
     }
 }
 
-fn tick_until(vm: &VirtualMachine, mut is_over: impl FnMut() -> bool) {
+pub(crate) fn tick_until(vm: &VirtualMachine, mut is_over: impl FnMut() -> bool) {
     while !is_over() {
         vm.event_loop().tick();
         if is_over() {
@@ -604,6 +720,7 @@ fn run_files(
                 .reset_preload_for_test_isolation();
             crate::test_runner::Expect::reset_for_test_isolation(vm.global());
             crate::dns_jsc::Resolver::reset_for_test_isolation(vm);
+            reporter.jest.global_setup.forget_injected();
         } else {
             Global::mimalloc_cleanup(false);
         }

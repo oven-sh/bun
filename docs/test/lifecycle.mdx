@@ -165,7 +165,14 @@ test("sees the store", () => {
 
 ## Global Setup and Teardown
 
-To scope the hooks to an entire multi-file test run, define the hooks in a separate file.
+There are two ways to run code around more than one test file:
+
+- A [preload script](#preload-scripts) runs in the process that runs the tests. Its hooks can use `expect`, mocks and everything else from `bun:test`. With `--isolate` or `--parallel`, its hooks run around every test file.
+- A [`globalSetup` module](#run-code-once-per-bun-test) runs exactly once per `bun test`, also with `--isolate` and `--parallel`. Use it to start a database, a container or a server that every test file shares.
+
+### Preload scripts
+
+To scope the hooks to more than one test file, define the hooks in a separate file.
 
 ```ts title="setup.ts" icon="/icons/typescript.svg"
 import { beforeAll, afterAll } from "bun:test";
@@ -197,6 +204,105 @@ preload = ["./setup.ts"]
 ```
 
 In a preload script, `aroundEach` wraps every test of every file, and `aroundAll` wraps the whole run.
+
+Without `--isolate` and `--parallel`, the script and its `beforeAll`, `afterAll` and `aroundAll` hooks run once per `bun test`. With [`--isolate`](/test/parallel#--isolate), each test file gets a fresh global object: the script is evaluated again for every file, its hooks run around every file, and a server or a child process that a hook starts is closed when the file ends. `--parallel` implies `--isolate`. With `--parallel --no-isolate`, the script is evaluated once per worker, and its hooks still run around every file.
+
+### Run code once per `bun test`
+
+A `globalSetup` module runs once before the first test file, and its teardown runs once after the last one. This also holds with `--isolate` and `--parallel`. It follows the contract of Vitest's `globalSetup`: the module exports a setup function, as the default export or as `setup`. The function can be async. It gets an object with `provide(key, value)`. It can return a teardown function, or the module can export one as `teardown`.
+
+```ts title="global-setup.ts" icon="/icons/typescript.svg"
+export default async function setup({ provide }: { provide: (key: "serverUrl", value: string) => void }) {
+  const server = Bun.serve({
+    port: 0,
+    fetch: () => new Response("hello"),
+  });
+  provide("serverUrl", server.url.href);
+
+  return async () => {
+    await server.stop(true);
+  };
+}
+
+declare module "vitest" {
+  interface ProvidedContext {
+    serverUrl: string;
+  }
+}
+```
+
+A test file reads a provided value with `inject()` from `"vitest"`, which is [built into `bun test`](/test/writing-tests#importing-from-vitest):
+
+```ts title="server.test.ts" icon="/icons/typescript.svg"
+import { expect, test } from "bun:test";
+import { inject } from "vitest";
+
+test("reaches the server that global setup started", async () => {
+  const response = await fetch(inject("serverUrl")!);
+  expect(await response.text()).toBe("hello");
+});
+```
+
+Pass the module with `--global-setup`, or add it to your `bunfig.toml`:
+
+```bash terminal icon="terminal"
+bun test --global-setup ./global-setup.ts
+```
+
+```toml title="bunfig.toml" icon="settings"
+[test]
+globalSetup = ["./global-setup.ts"]
+```
+
+The types of `"vitest"` come from [`bun-types/vitest`](/test/writing-tests#types). It also declares `GlobalSetupContext`, the type of the setup function's argument, which checks `provide()` against the keys of `ProvidedContext`. If the `vitest` package is installed, use its `TestProject` type from `vitest/node` instead.
+
+<Note>
+A file that imports anything from `"vitest"` gets its globals (`test`, `describe`, `expect` and the others that it doesn't import) from `"vitest"` too, and [some of them behave differently](/test/writing-tests#importing-from-vitest). To keep a test file as it is, import `inject` through a module of your own:
+
+```ts title="provided.ts" icon="/icons/typescript.svg"
+export { inject } from "vitest";
+```
+
+</Note>
+
+How it works:
+
+- The modules run in a process that runs no test file, so nothing that `--isolate` closes between files reaches what setup started. With `--parallel` and more than one test file, that process is the coordinator of the workers. Otherwise it starts a second `bun test` process with the same arguments, on the same terminal, and that process runs the test files and prints the report as it does without `globalSetup`.
+- The test files are found before the setup functions run. A test file that setup creates doesn't run.
+- `provide()` copies the value as Bun copies a message between processes with `serialization: "advanced"`. A `Date`, a `Map` or a `bigint` arrives as it is. A value that can't be cloned, such as a function, throws. A `Blob`, a `File` or a `Bun.file()` arrives as `{}`, and a `Buffer` arrives as a `Uint8Array`. All provided values together can take up to 64 MB. Every process that runs test files holds a copy, so provide a URL or a path, not the data.
+- `inject()` returns `undefined` for a key that nothing provided. Every call in a test file returns the same copy. With `--isolate`, each test file gets a copy of its own.
+- A value that is provided while the files run reaches the test files that start after it.
+- A variable that setup sets on `process.env` or deletes from it is set or missing in the environment of every test file, also if it comes from one of your [env files](/test/configuration#environment-variables). The setup module itself sees the variables of those files.
+- The test files run in the directory where `bun test` runs, also if setup calls `process.chdir()`. Teardown runs in the directory where setup left the process, so a relative path there still leads to what setup started. If that directory is gone when the run ends, the teardown functions don't run, and the run fails.
+- With several modules, every module is loaded first. Then the setup functions run in order, and the teardown functions run in reverse order.
+- A module with a default export uses the function that the default export returns as its teardown. A `teardown` export is used only beside a `setup` export, as in Vitest. A CommonJS module can set `exports.setup` and `exports.teardown`, or set `module.exports` to the setup function.
+- If a setup function throws, no test file runs, and the modules that did set up are torn down. The exit code is `1`.
+- Teardown runs after the results are reported, also when tests fail, with `--bail`, and when a test file ends its process.
+- A teardown function that throws fails the run: the error is printed, the other teardown functions still run, and the exit code is `1` if it was `0`. So does an error in what setup left running, such as an uncaught exception in a server's handler. The summary counts it under `errors`. A `process.on("uncaughtException")` or `process.on("unhandledRejection")` listener of a setup module gets such an error first, and then it doesn't fail the run, as while a test from `"vitest"` runs.
+- If setup or teardown sets `process.exitCode` to a nonzero value and the tests pass, that is the exit code of the run. Teardown can set it back to `0` then. A teardown function can also change the exit code of a run that failed, but it can't make that run pass: not with `process.exitCode = 0`, and not with `process.exit(0)`.
+- If a setup module calls `process.exit(0)` before the test files have run, the run fails with exit code `1`. This covers a module that a setup module imports, such as a migration script that ends with `process.exit(0)`.
+- A setup or teardown function is awaited as `await` does it, so it can return a promise or another thenable, such as a [Bun Shell](/runtime/shell) command.
+- No setup runs when no test file matches.
+- In a setup module, `process.argv[1]` is the first test file of the run, as in a preload script. `import.meta.main` is `false`.
+
+Limits:
+
+- `Ctrl+C` (`SIGINT`) and `SIGTERM` end the run without teardown, as in Vitest and Jest. If the signal arrives while the test files run, the `process.on("exit")` listeners of a setup module still run. A signal during setup or teardown ends the process at once, so it also ends a teardown function that doesn't return: teardown has no time limit.
+- Without `--parallel`, a `SIGINT`, `SIGTERM`, `SIGHUP` or `SIGQUIT` for `bun test` is passed on to the process that runs the tests. If a test file handles the signal and the run goes on, teardown runs as usual. A signal that is sent to the whole process group, as GNU `timeout` sends it, reaches that process twice, so a listener in a test file can run twice. So can a `SIGINT` listener for one `Ctrl+C` on macOS, and a `SIGHUP` listener when the terminal closes.
+- Without `--parallel`, the process that runs the tests reads your env files after setup. A variable there that refers to another one, such as `DATABASE_URL=postgres://localhost/$DB`, is expanded with what setup did to `DB`. With `--parallel` it keeps the value that setup saw.
+- Without `--parallel`, the process that runs the tests starts with the flags that `bun test` was started with, whatever setup does to `BUN_OPTIONS`. The test files see what setup did. With `--parallel`, a worker starts after setup, so it also reads the flags of a `BUN_OPTIONS` that setup sets.
+- Without `--parallel`, the process that runs the tests starts after setup. If setup deletes `BUN_INSPECT` or another variable of the debugger, the debugger doesn't attach to the tests.
+- Without `--parallel`, a signal that `bun test` was started to ignore, as with `nohup`, is also ignored by the process that runs the tests, unless a test file listens for it. Such a signal never ends the run without teardown.
+- The process ends when the last teardown function has returned and its promise has settled. Work that a teardown function starts and doesn't await may not finish. If it has failed by then, the error fails the run.
+- A `process.on("SIGINT")` or `process.on("SIGTERM")` listener of a setup module doesn't run while the test files run.
+- If setup calls `process.chdir()`, the process is back in the directory where `bun test` runs while the test files run. A relative path in what setup left running, such as a server's handler, starts there.
+- `--watch` and `--hot` are refused with `globalSetup`.
+- `test()`, `describe()` and hooks can't be called in a `globalSetup` module. Preload scripts don't run in its process, so their plugins and module mocks don't apply to it.
+- What setup leaves running, such as the `fetch` handler of a server, shares a thread with the code that hands test files to the workers. Keep it short, or start a child process for heavy work.
+- A test file can't use file descriptor 3: it is the channel to the process that ran the setup modules, as it is for a `--parallel` worker. A test file that writes to it or closes it fails the run. For the same reason `process.send()` isn't available in test files when `bun test` itself was started with an IPC channel.
+- What setup leaves reading from stdin takes input that a test file would read.
+- `--inspect` attaches the debugger to the process that runs the tests, or with `--parallel` and more than one test file to the coordinator. A `globalSetup` module that runs in a process of its own can't be debugged that way.
+- `--coverage` doesn't count the code that only a `globalSetup` module runs.
 
 ## Practical Examples
 

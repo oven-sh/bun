@@ -3304,7 +3304,9 @@ pub fn process_fetch_log(
 
     let msg_to_js = |msg: bun_ast::Msg| -> JSValue {
         match msg.metadata {
-            bun_ast::Metadata::Build | bun_ast::Metadata::TypeScript { .. } => {
+            bun_ast::Metadata::Build
+            | bun_ast::Metadata::TypeScript { .. }
+            | bun_ast::Metadata::IgnoredPatchedDependencies => {
                 BuildMessage::create(global_this, msg)
             }
             bun_ast::Metadata::Resolve(_) => {

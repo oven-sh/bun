@@ -1,2 +1,0 @@
-[bun_parsers]
-"stringly_error:src/parsers/toml.rs" = 1

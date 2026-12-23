@@ -1027,6 +1027,8 @@ pub enum Metadata {
         code: u32,
         kind: TypeScriptKind,
     },
+    /// In the package.json of a workspace.
+    IgnoredPatchedDependencies,
 }
 
 /// How TypeScript reports an error, which decides what suppresses it.

@@ -79,6 +79,7 @@ function evalInWith(call: Node, around: Node[]): Edit[] {
   const head = inner.length
     ? `const __inner = { __proto__: null, ${inner.map(accessorsOf)} }; ${objects}with (__inner) {`
     : objects + "{";
+  if (isStrict(call)) return strictEvalInWith(call, around, objects, inner);
   const isInner = scopeOf(call).fn !== scopeOf(around.at(-1)).fn;
   const { value } = call.arguments[0];
   // A constant only gets the variables that it names.
@@ -101,6 +102,18 @@ function evalInWith(call: Node, around: Node[]): Edit[] {
     ],
     [call.end - 1, call.end, "))"],
   ];
+}
+const OF_FUNCTION = /\b(arguments|super|new\.target)\b|\.#/;
+/** Strict text cannot have those statements. A function at the start of the last one makes them. */
+function strictEvalInWith(call: Node, around: Node[], objects: string, inner: string[]): Edit[] {
+  const name = `__strict${around.at(-1).start}`;
+  const head = JSON.stringify(`${objects}with (__inner) (function () { "use strict"; return `);
+  around.at(-1).helper = `const ${name} = function (__inner, __text) { return eval(${head} + ${NESTED} + "; })"); };`;
+  const isMember = `__name => ${around.map(w => hasMember("__name", w)).join(" || ")}`;
+  const needsThem = `typeof __text === "string" && ${NAMES_IN_TEXT}?.some(${isMember}) && !${OF_FUNCTION}.test(__text)`;
+  const variables = JSON.stringify(`({ __proto__: null, ${inner.map(accessorsOf)} })`);
+  const whole = `${name}(eval(${variables}), __text).call(this)`;
+  return [[call.callee.start, call.callee.end, `(__text => ${needsThem} ? ${whole} : eval(__text))`]];
 }
 const isHiddenAt = (n: Node, name: string): boolean =>
   !!n && ((n.scope ?? n.fn?.scope)?.vars.has(name) || isHiddenAt(n.parent, name));
@@ -286,7 +299,7 @@ export function makeSloppy(file: Node, undeclared: Undeclared = new Map()): Edit
         else id.isUse = id.written = true;
     }
     const text = around.length && n.name === "eval" && !n.v && n.parent.callee === n && n.parent.arguments[0];
-    if (text && text.type !== "SpreadElement" && !isStrict(n)) edits.push(...evalInWith(n.parent, around));
+    if (text && text.type !== "SpreadElement") edits.push(...evalInWith(n.parent, around));
     else if (around.length && n.isUse && n.type === "Identifier") edits.push(...withoutWith(n, around));
     for (const c of n.shorthand ? [n.value] : children(n))
       visit(c, n.type === "WithStatement" && c === n.body ? [...around, n] : around);
@@ -297,7 +310,7 @@ export function makeSloppy(file: Node, undeclared: Undeclared = new Map()): Edit
         n.start + "with".length,
         `{ ${n.declared?.length ? `var ${n.declared}; ` : ""}const __with${n.start} = {}.valueOf.call(`,
       ],
-      [n.body.start - 1, n.body.start, ");"],
+      [n.body.start - 1, n.body.start, ");" + (n.helper ?? "")],
       [n.end, n.end, "}"],
     );
   }

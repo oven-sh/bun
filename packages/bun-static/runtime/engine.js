@@ -1560,6 +1560,12 @@ function bridge(roots, units, open) {
       (extenders ??= new WeakMap()).set(made, { words: words.join(";"), calls: 0 });
       SPECIAL.add(typeof made === "function" ? made : Script.prototype.runInThisContext);
     }
+    if (typeof made === "function" || Object.getPrototypeOf(made) === Object.prototype)
+      for (const key of Object.getOwnPropertyNames(made)) {
+        const { value } = Reflect.getOwnPropertyDescriptor(made, key);
+        if (typeof value === "function" && !isStatic(value))
+          noteExtender(value, Function.prototype.toString.call(value));
+      }
     return made;
   }
   /** One that runs often has done that long ago. */

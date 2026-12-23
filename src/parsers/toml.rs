@@ -76,7 +76,7 @@ impl From<bun_alloc::AllocError> for PErr {
 
 type PResult<T> = Result<T, PErr>;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum SyntaxError {
     #[error("Syntax error")]
     Other,
@@ -231,7 +231,7 @@ pub enum SyntaxError {
 }
 
 /// What is at the position of the error.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Found {
     Eof,
     Redacted,
@@ -250,7 +250,7 @@ impl fmt::Display for Found {
 }
 
 /// `None` when redacting.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Key(Option<Box<[u8]>>);
 
 impl fmt::Display for Key {

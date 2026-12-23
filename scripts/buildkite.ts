@@ -692,6 +692,40 @@ export function markBuildkiteStepReported(): void {
   }
 }
 
+/** What withoutStdin() reads of a step of a pipeline. A group has `steps`, and a block step has none of these. */
+interface PipelineStep {
+  command?: string | string[];
+  agents?: { os?: string | undefined } | undefined;
+  steps?: PipelineStep[];
+}
+
+/**
+ * The step, with a command that has no stdin. A group gets its steps that way.
+ *
+ * A POSIX agent runs a step's command on a pseudo-terminal that nobody types
+ * on. A program that asks a question there waits until the job's time limit:
+ * Info-ZIP unzip does after a failed write ("write error (disk full?).
+ * Continue? (y/n/^C)"). So the command begins with a line that makes stdin
+ * /dev/null for every process of the step.
+ *
+ * The line stands alone. `exec <command> </dev/null` under dash, and
+ * `<command> </dev/null` under bash, change which process the agent waits
+ * for, and with it the status of a step that is cancelled or killed.
+ *
+ * The step of a Windows agent keeps its command: cmd.exe runs it, and the
+ * agent gives it no terminal.
+ */
+export function withoutStdin<Step extends object>(step: Step): Step {
+  const { command, agents, steps }: PipelineStep = step;
+  if (steps) {
+    return { ...step, steps: steps.map(withoutStdin) };
+  }
+  if (command === undefined || agents?.os === "windows") {
+    return step;
+  }
+  return { ...step, command: ["exec </dev/null", ...(typeof command === "string" ? [command] : command)] };
+}
+
 export function startGroup<T>(title: string, fn: () => Promise<T>): Promise<T>;
 
 export function startGroup(title: string, fn?: () => unknown): void;

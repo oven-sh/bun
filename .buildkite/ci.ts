@@ -34,6 +34,7 @@ import {
   isMergeQueue,
   startGroup,
   uploadArtifact,
+  withoutStdin,
 } from "../scripts/buildkite.ts";
 import { checkRelease } from "../scripts/check-release.ts";
 import { type ImageState, getImageState } from "../scripts/ci-image.ts";
@@ -1025,7 +1026,7 @@ function getImageSteps(
       {
         ...waitStep,
         label: `${getImageLabel(platform)} - bake-image`,
-        // One command, so that a cancel reaches Packer (see bakeWindowsImage).
+        // The last command, with no redirect and no pipe, so that a cancel reaches Packer (see bakeWindowsImage).
         command: `node ./scripts/ci-image.ts bake-image --key=${key} --name=${name} --timeout-minutes=${bakeTimeout - 10}`,
       },
     ];
@@ -2055,7 +2056,7 @@ async function main() {
   }
 
   // JSON is YAML, which is what `buildkite-agent pipeline upload` parses every file as.
-  const content = JSON.stringify(pipeline, null, 2);
+  const content = JSON.stringify({ ...pipeline, steps: pipeline.steps?.map(withoutStdin) }, null, 2);
   const contentPath = join(process.cwd(), ".buildkite", "ci.json");
   writeFileSync(contentPath, content);
 

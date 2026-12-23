@@ -58,7 +58,7 @@ describe.skipIf(!hasTier).concurrent.each(Object.entries(MODES))("%s", (_, flags
         // The automaton leaves the file to backtracking. With --check, there are no races.
         const { shortened } = await compare("mixed", rounds);
         if (!check.length) expect(shortened).toBeGreaterThan(0);
-        for (const name of ["passing", "crowded", "states", "long"]) await compare(name, rounds);
+        for (const name of ["passing", "crowded", "states", "nested", "long"]) await compare(name, rounds);
       }),
     TIMEOUT,
   );

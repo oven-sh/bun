@@ -59,6 +59,16 @@ const CASES = {
       if (n >= 0) note(pattern.exec(file));
     }
   },
+  // An automaton tries both alternatives at once. It would not end if the inner lookaround read the rest of the file each time.
+  nested(rounds) {
+    const pattern = /^[^@]*$|(\w+)(\w*)(\w*)(?<=\w(?!.*#))\s*@/;
+    const lines = some(100, () => some(8, () => word()).join("-"));
+    const file = (lines.join(" ") + " ").repeat(4 * rounds);
+    for (let n = 0; n < rounds; n++) {
+      for (const line of lines) note(pattern.test(line + " @"));
+      if (n >= rounds - 3) note(pattern.test(file));
+    }
+  },
   // A search forgets where such a match has started.
   long(rounds) {
     for (let n = 0; n < 10 * rounds; n++) {

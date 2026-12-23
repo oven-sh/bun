@@ -346,14 +346,15 @@ template<typename Unit> class AutomatonSearch {
   ALWAYS_INLINE Address look(PatternStep& step, i64 at) {
     B is_backward = step.is_backward;
     Address now = a.start(step.starts, step.other, a.IN_LOOK | is_backward * a.BACKWARD, peek(at, !is_backward));
-    i64 left = patience;
-    for (; now > TableMove::MATCHES && left; left--) {
+    // The lookarounds inside this one use up the same patience.
+    i64 count = 0;
+    for (; now > TableMove::MATCHES && patience > 0; patience--, count++) {
       i64 here = at;
       u32 letter = read(at, is_backward);
       Address next = a.moves_of(now)[letter].next;
       now = LIKELY(next > TableMove::ASKS) ? next : decide(now, letter, here).next;
     }
-    return a.until_race -= patience - left, patience = left, now > TableMove::MATCHES ? +TableMove::GIVES_UP : now;
+    return a.until_race -= count, now > TableMove::MATCHES ? +TableMove::GIVES_UP : now;
   }
   // For a move that is unknown or asks.
   [[gnu::noinline]] TableMove decide(Address now, u32 letter, i64 at) {

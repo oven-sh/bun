@@ -531,6 +531,7 @@ static JSC::StreamingJSONParseResult parseJSONLBytes(JSGlobalObject* globalObjec
         bytes = bytes.subspan(batchLength);
 #if ENABLE(AOT)
         if (unfinished.isNull()) {
+            text = {};
             auto end = JSC::AOT::tryParseJSONLines(globalObject, byteCast<char8_t>(lines), values);
             RETURN_IF_EXCEPTION(scope, {});
             if (end) {

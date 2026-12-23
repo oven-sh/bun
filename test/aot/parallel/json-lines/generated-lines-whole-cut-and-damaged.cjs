@@ -1,5 +1,5 @@
 // Generated lines give the values, offsets and errors of plain Bun: whole, cut short, and with bytes that are no JSON or no UTF-8.
-// COUNTER: JSONParseFastPaths >= 500
+// COUNTER: JSONParseFastPaths >= 800
 const repeat = (letter, count) => Buffer.alloc(count, letter).toString();
 const turns = Number(process.argv[2] ?? 300);
 let seed = Number(process.argv[3] ?? 1);
@@ -44,7 +44,10 @@ for (const sequence of damage.split(" ")) {
   console.log(sequence, read, done, error?.name, digest(values));
 }
 
+// Text without names, or the many odd names here would send the later turns to the generic parser.
+const nameless = Buffer.from(`"${repeat("a", 64_000)}"\n`);
 for (let turn = 0; turn < turns; turn++) {
+  Bun.JSONL.parseChunk(nameless);
   pieces = pick([escapes, escapes.slice(0, 10), [...escapes, ...characters], ["", "", pick(characters)]]);
   let bytes = Buffer.from(some(pick([1, 1, 4, 30]), () => value(2) + pick(["\n", "\n", "\r\n", " \n\n\t"])).join(""));
   const at = below(bytes.length + 1);

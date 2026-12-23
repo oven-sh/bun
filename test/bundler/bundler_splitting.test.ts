@@ -5436,26 +5436,24 @@ describe("bundler", () => {
   // Which of two import()s that are pending together gets evaluated first is up to the loader: Node.js takes one
   // level of imports per turn, so the target with the shorter way down finishes first. The shorter lists change
   // that. Each load still evaluates its own chunks in order.
-  {
-    test.concurrent("splitting/RedundantBareImport/EachPendingImportKeepsItsOwnOrder", async () => {
-      const files = chainOfTargets(8);
-      files["t.js"] = `import { x } from "./s0.js"; export { x }; globalThis.ran += 100;`;
-      files["entry.js"] += `export const loadT = () => import("./t.js");\n`;
-      for (let i = 0; i < 8; i++) files[`s${i}.js`] += `(globalThis.order ??= []).push(${i});`;
-      files["last.js"] = /* js */ `
-        const { load7, loadT } = await import("./out/entry.js");
-        await Promise.all([load7(), loadT()]);
-        console.log(globalThis.order.join(" "), globalThis.ran);
-      `;
-      using dir = tempDir("splitting-pending", files);
-      expect(await buildChain(String(dir), "node")).toBe(0);
-      expect(await run([nodeOrBun(), "last.js"], String(dir), env)).toEqual({
-        stdout: "0 1 2 3 4 5 6 7 108\n",
-        stderr: "",
-        exitCode: 0,
-      });
+  test.concurrent("splitting/RedundantBareImport/EachPendingImportKeepsItsOwnOrder", async () => {
+    const files = chainOfTargets(8);
+    files["t.js"] = `import { x } from "./s0.js"; export { x }; globalThis.ran += 100;`;
+    files["entry.js"] += `export const loadT = () => import("./t.js");\n`;
+    for (let i = 0; i < 8; i++) files[`s${i}.js`] += `(globalThis.order ??= []).push(${i});`;
+    files["last.js"] = /* js */ `
+      const { load7, loadT } = await import("./out/entry.js");
+      await Promise.all([load7(), loadT()]);
+      console.log(globalThis.order.join(" "), globalThis.ran);
+    `;
+    using dir = tempDir("splitting-pending", files);
+    expect(await buildChain(String(dir), "node")).toBe(0);
+    expect(await run([nodeOrBun(), "last.js"], String(dir), env)).toEqual({
+      stdout: "0 1 2 3 4 5 6 7 108\n",
+      stderr: "",
+      exitCode: 0,
     });
-  }
+  });
 
   // Graphs for Node.js that print the same with every bare import (`dropRedundantImportsForTesting: false`).
   // c.js makes an import() of e.js while the chunk of p.js is at its imports. Node.js evaluates e.js later, when

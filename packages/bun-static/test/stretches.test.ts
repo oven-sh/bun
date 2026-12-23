@@ -170,6 +170,18 @@ describe.concurrent.skipIf(!hasTier).each([
     console.log(sum);`;
     await collectionsOf(source, isProfiled, flags);
   });
+  test("a private field is read from what lacks it", async () => {
+    const source = `class Base { constructor(o) { return o; } }
+    class Secret extends Base { #x = 2; static wrap(o) { return { inner: [o.#x] }; } }
+    function total(o, count) { let sum = 0; for (let n = 0; n < count; n++) sum += Secret.wrap(o).inner[0]; return sum; }
+    const watched = o => new Proxy(o, new Proxy({}, { get: (_, trap) => console.log(trap) }));
+    const others = [{}, 1, "text", Object.create(new Secret()), watched(new Secret()), new Secret(watched({})), new Secret([])];
+    for (const o of others) {
+      console.log(total(new Secret(), 1e4));
+      try { process.argv[2] || console.log(total(o, 3)); } catch (error) { console.log(error.name); }
+    }`;
+    await collectionsOf(source, isProfiled, flags);
+  });
   test("a getter is read from objects of several shapes, and changes", async () => {
     const source = `class Base { x = 1; get place() { return { x: this.x }; } }
     const all = [..."abcdef"].map(key => new (class extends Base { [key] = 1; })());

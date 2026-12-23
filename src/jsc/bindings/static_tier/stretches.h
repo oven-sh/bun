@@ -12,7 +12,12 @@ static std::optional<Meeting> meeting_of(P o, Key key) {
 }
 // The key is a name of the image.
 static V part_reads_quietly(V v, V key) {
-  if (v < 2 || lacks_private(v, key) || is_tagged(v, HOST_TAG, HOST_TAG)) return false;
+  if (v < 2 || is_tagged(v, HOST_TAG, HOST_TAG)) return false;
+  // The read of a private name throws if the object lacks it.
+  if (UNLIKELY(is_hidden(key))) {
+    auto met = is_object(v) ? meeting_of(V_P(v), key) : std::nullopt;
+    return met && met->holder && !(met->flags & ACCESSOR);
+  }
   if (key != REALM->length_key && remembered(v, key) != HOLE && !(shape_of(start_of(v))->flags & EXOTIC)) return true;
   if (key == REALM->length_key && is_text(v)) return true;
   auto met = meeting_of(start_of(v), key);

@@ -506,21 +506,24 @@ function bridge(roots, units, open) {
   let paidAt = 0;
   /** How many early ones in a row have freed little. */
   let misses = 0;
-  /** In an open program, this also frees cycles through both heaps. Their static half goes at once, or with the next collection. */
+  /** A closed program only collects early once a trace has freed much. */
+  let expectsCycles = !!open;
+  /** This also frees cycles through both heaps. Their static half goes at once, or with the next collection. */
   function collectBoth(atOnce, keepsKeys = false) {
     const [edges, linked] = [new WeakMap(), []];
     if (open) binding.anchorTied();
     // A copy, since the original has a weight.
-    const words = open && new Int32Array(request(Op.TRACE));
+    const words = new Int32Array(request(Op.TRACE) ?? binding.takeTrace());
     // Light wrappers that outlast young collections are in cycles, which take about twice their weight.
-    const hasLightCycles = open && !keepsWrappers() && weight() < 2048 * words[0];
-    const visited =
-      (open ? mirror(words, edges, linked, keepsKeys || keepsWrappers()) : 0) + collect(true, edges, !atOnce);
+    const hasLightCycles = !keepsWrappers() && weight() < 2048 * words[0];
+    const visited = mirror(words, edges, linked, keepsKeys || keepsWrappers()) + collect(true, edges, !atOnce);
     // They may be weak keys, so they stay for the rest of the turn.
     for (let n = 0; keepsKeys && n < words[0]; n++) wrapperAt(words[2 + n]);
-    const loose = open ? endTrace(words) : 0;
+    const loose = endTrace(words);
     for (const id of linked) if (wrapperAt(id)) binding.handlerOf(wrapperAt(id)).edges = undefined;
+    const before = weight();
     request(Op.SWEEP, atOnce);
+    expectsCycles ||= linked.length > 0 && before - weight() > EARLY_ALLOWANCE;
     fullLimit = (lastingWeight = weight()) + ALLOWANCE + (visited + loose) / (hasLightCycles ? 4 : 2);
     // A megabyte that stays takes about a millisecond. The more there are, the longer the pause, and the less some garbage matters.
     // Loose objects are visited twice to find them, and twice to mark them.
@@ -586,7 +589,7 @@ function bridge(roots, units, open) {
     // See relieve_both in static_tier/pressure.h.
     if (sizeOfHeaps === undefined) return (request(Op.SWEEP), collectBoth(true));
     // The heap of the engine may be held by a few light cycles.
-    if (haveSurvivorsGrown && open && !keepsWrappers() && sweepsLittle()) {
+    if (haveSurvivorsGrown && !keepsWrappers() && sweepsLittle()) {
       (collectBoth(true, true), (isFullNext = isSweepNext = false));
       return lastingWeight + EARLY_ALLOWANCE;
     }
@@ -594,7 +597,7 @@ function bridge(roots, units, open) {
       ((isSweepNext = false), binding.sweep());
       if (!hasHeapGrown) return lastingWeight + EARLY_ALLOWANCE;
     }
-    const mayBeEarly = open && !keepsWrappers() && sizeOfHeaps < SMALL_HEAPS;
+    const mayBeEarly = expectsCycles && !keepsWrappers() && sizeOfHeaps < SMALL_HEAPS;
     const start = nanoseconds();
     if (mayBeEarly && !hasHeapGrown && (isFullNext || start > paidAt)) {
       // Without cycles, this is enough.

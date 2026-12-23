@@ -291,14 +291,12 @@ struct LooseGraph {
   }
   u32 node_of(V v) { return !is_loose(v) ? 0 : groups[states[rank(v)]].node ?: ISOLATED; }
 };
-// For cycles through both heaps. The result has about the number of objects that stay alive, then for each of "held" its node
+// For cycles through both heaps. It adds about the number of objects that stay alive, then for each of "listed" its node
 // if only the tables keep it alive or else 0, then the edges among the nodes, which are numbered without gaps.
-// An edge to a negative number tells about how many objects its node stands for.
-static P dyn_trace(P held) {
-  Vector words {};
+// An edge to a negative number tells about how many objects its node stands for. "held" is the array that has the list, if any.
+static void trace_listed(std::span<V> listed, P held, Vector& words) {
   ask({ { { P_R(held) }, bridge_lists[0], bridge_lists[1], bridge_lists[2] }, [&](Marker& m, std::span<Waiting> waiting) {
     LooseGraph graph { m };
-    std::span listed((V*)DATA(held), LEN(held));
     // The engine may still have the key of such an entry, or the collection.
     for (Waiting w : waiting) w.each_value([&](V v) { if (graph.is_loose(v)) graph.entries.append({ w.key, (R)v }); });
     for (Hidden h : hidden_lists) LEN(R_P(h.list)) = h.length;
@@ -306,13 +304,31 @@ static P dyn_trace(P held) {
     for (V v : listed) if (graph.is_loose(v)) graph.find_groups(v);
     for (Hidden h : hidden_lists) LEN(R_P(h.list)) = 0;
     vector_push(&words, m.work / 48);
+    u64 first = words.length;
     for (u64 n = 0; n < listed.size(); n++) vector_push(&words, 0);
     graph.write_edges(words);
     loose_targets.length = 0;
     for (Waiting w : waiting) graph.note_target(w);
-    for (u64 n = 0; n < listed.size(); n++) words.items[1 + n] = graph.node_of(listed[n]);
+    for (u64 n = 0; n < listed.size(); n++) words.items[first + n] = graph.node_of(listed[n]);
   } });
+}
+static P dyn_trace(P held) {
+  Vector words {};
+  trace_listed({ (V*)DATA(held), LEN(held) }, held, words);
   P out = dyn_array(words.length);
   for (u64 n = 0; n < words.length; n++) ELEMENT(out, LEN(out)++) = f64_V(words.items[n]);
   return free(words.items), out;
+}
+// The same in a closed program, where a list of all those objects, or a result that is sent, would widen the program's types.
+// Takes the id of each position among the exposed objects, or 0. It leaves for the engine what "traceTables" of an open program returns.
+static void weak_trace(P ids) {
+  P objects = R_P(bridge_lists[0].list), handles = R_P(bridge_lists[2].list);
+  WTF::Vector<V> listed;
+  Vector& words = BRIDGE.trace;
+  words.length = 0, vector_push(&words, 0), vector_push(&words, 0);
+  auto add = [&](u32 kind, u32 id, V o) { if (id && o) words.items[kind]++, vector_push(&words, id), listed.append(o); };
+  for (u32 n = 0; n < LEN(ids) && n < LEN(objects); n++) add(0, UNTYPED(u32, BYTES_OF(ids) + 4ul * n), Elements(objects).first(n));
+  for (u32 n = 0; n < LEN(handles); n++) if (V handle = Elements(handles).first(n); handle && host_is_traced(n, LEN(handles))) add(1, n, handle);
+  for (u32 n = 0; n < words.items[0]; n++) listed.append(V { listed[n] });
+  trace_listed(listed.mutableSpan(), nullptr, words);
 }

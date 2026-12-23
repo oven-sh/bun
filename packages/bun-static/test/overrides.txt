@@ -47,7 +47,6 @@ cloneLeaf open/node.js open/utilities.js
 clonePlainly open/node.js open/parts.js
 closeSteps open/iterators.js prelude.js
 closeUpstream collections.js open/parts.js
-collectsMuch host.js open/host.js
 contextOfTimer loop.js open/system.js
 controllerInEngine open/events.js open/signals.js
 converted open/webassembly.js spelled/data.js spelled/zlib.js
@@ -257,8 +256,8 @@ toPromise open/library.js prelude.js
 tokenLimit open/system.js spelled/codecs.js
 tokens open/system.js spelled/codecs.js
 traceDetail open/parts.js open/traces.js
+traceTables host.js open/host.js
 unusualView open/parts.js prelude.js
-usedPages host.js open/host.js
 valueOfStep collections.js open/parts.js
 waitsForScript open/events.js open/signals.js
 warnOfLeak node.js open/events.js open/system.js

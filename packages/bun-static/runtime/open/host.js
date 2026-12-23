@@ -76,12 +76,6 @@ function followerOf(handle) {
   $push(listOnly((handle.$$followers ??= $any([]))), follower);
   return (engine("watch", handle), follower);
 }
-const noteTables = () => $c_weak_note_tables(exposed.$$values, exposedIds.$$keys, handles);
-const usedPages = () => $c_dyn_used_pages();
-function collectsMuch() {
-  const before = $c_dyn_used_pages();
-  return ($c_collect_all(), 8 * $c_dyn_used_pages() < 7 * before);
-}
 function holdOwned() {
   "use shared";
   "use rare";

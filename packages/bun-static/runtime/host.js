@@ -242,8 +242,20 @@ const hasNewArrivals = () => false;
 const loadArrivals = () => {};
 const ourVersionOf = o => o;
 const isPinned = () => false;
-const collectsMuch = () => false;
-const usedPages = () => 0;
+const noteTables = () => $c_weak_note_tables(exposed.$$values, exposedIds.$$keys, handles);
+const usedPages = () => $c_dyn_used_pages();
+function collectsMuch() {
+  const before = $c_dyn_used_pages();
+  return ($c_collect_all(), 8 * $c_dyn_used_pages() < 7 * before);
+}
+/** For `mirror` in engine.js. */
+function traceTables() {
+  "use shared";
+  "use rare";
+  const ids = new Int32Array(exposed.$$keys.length);
+  for (let n = 0; n < ids.length; n++) if (isLive(exposed, n)) ids[n] = $at(exposed.$$keys, n);
+  (noteTables(), $c_weak_trace(ids));
+}
 const leastSweep = () => 64;
 const replayChanges = () => {};
 const beforeQuestion = () => {};
@@ -806,7 +818,7 @@ function serve(request, values) {
         : timersInEngine.get(numberOnly(o) | 0)?.$$fire());
     case Op.SWEEP:
       // What was let go of would be traced again.
-      return __open && (o ? collectsMuch() : usedPages());
+      return o ? collectsMuch() : usedPages();
     case Op.REJECTIONS:
       // The first tick of all does not wait for the jobs. The engine asks again.
       if ($c_host_microtasks() > 0) return;
@@ -820,6 +832,7 @@ function serve(request, values) {
     case Op.FAIL:
       return typeof o === "string" && $c_sys_trap(o);
   }
+  if (!__open && request === Op.TRACE) return traceTables();
   if (request === Op.THEN && (__open ? $is(o, "object") && $hasOwn(o, "$$handled") : o instanceof Promise)) {
     // Unless the program subscribes too, a rejection is for the engine's promise to report.
     if (!__open && typeof o.$$handled === "number" && o.$$handled > 1) engine("handle", o.$$handled);

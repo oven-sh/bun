@@ -103,6 +103,8 @@ struct Bridge {
   };
   WTF::Vector<Form> unmarked;
   WTF::Vector<Weakened> weakened;
+  // See weak_trace.
+  Vector trace {};
   // The memory behind each of those, its sum, and the least that the sum has been since the last collection for it.
   WTF::Vector<u32> sizes { 0 };
   // See host_access. 0 until it is known.
@@ -1502,6 +1504,11 @@ BINDING(loosen) {
 BINDING(weaken) {
   if (u32 id = ARGUMENT(0).asNumber(); BRIDGE.hosts[id].has_object()) BRIDGE.weakened.append({ id, ARGUMENT(1).isTrue(), {} });
   return JSC::jsUndefined();
+}
+BINDING(takeTrace) {
+  Vector words = std::exchange(BRIDGE.trace, {});
+  auto buffer = JSC::ArrayBuffer::create(asByteSpan(std::span(words.items, words.length)));
+  return free(words.items), JSC::JSArrayBuffer::create(realm->vm(), realm->arrayBufferStructure(JSC::ArrayBufferSharingMode::Default), WTF::move(buffer));
 }
 // Takes for each node of the last trace whether it has survived.
 BINDING(dropTargets) { return drop_loose_targets(downcast<JSC::JSArrayBufferView>(ARGUMENT(0))->span()), JSC::jsUndefined(); }

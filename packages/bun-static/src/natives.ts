@@ -53,6 +53,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   begin_setup: native("", T.make(T.BOOL)),
   end_setup: native("", VOID),
   weak_note_tables: native("ppp", VOID),
+  weak_trace: native("t", VOID),
   weak_watch: native("pp", VOID),
   weak_link: native("tti", VOID),
   weak_next_dead: native("pi", POSITION),

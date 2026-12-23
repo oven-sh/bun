@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, bunRun, tempDir } from "harness";
+import { bunEnv, bunExe, bunRun, isWindows, tempDir } from "harness";
 import { readdirSync } from "node:fs";
 import { GCProfiler, isStringOneByteRepresentation, promiseHooks } from "node:v8";
 import { createContext, runInContext } from "node:vm";
@@ -459,17 +459,18 @@ const runInWorker = (source: string, resourceLimits?: object, env?: Record<strin
 
 describe.concurrent("heap limit", () => {
   const leak = `const all = []; for (;;) all.push(new Array(1024).fill({}));`;
+  const withoutCoreDump = isWindows ? [] : ["sh", "-c", 'ulimit -c 0; exec "$0" "$@"'];
 
   test("--max-old-space-size aborts the process", async () => {
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "--max-old-space-size=32", "-e", leak],
+      cmd: [...withoutCoreDump, bunExe(), "--max-old-space-size=32", "-e", leak],
       env: bunEnv,
       stdout: "ignore",
       stderr: "pipe",
     });
     const [stderr] = await Promise.all([proc.stderr.text(), proc.exited]);
     expect(stderr).toContain("JavaScript heap out of memory");
-    expect(proc.exitCode).not.toBe(0);
+    expect(proc.signalCode ?? proc.exitCode).toBe(isWindows ? 134 : "SIGABRT");
   });
 
   test("long strings from buffers do not count", async () => {
@@ -533,6 +534,7 @@ describe.concurrent("heap limit", () => {
     using dir = tempDir("heap-limit-wasm", {});
     await using proc = Bun.spawn({
       cmd: [
+        ...withoutCoreDump,
         bunExe(),
         "--max-old-space-size=32",
         "--heapsnapshot-near-heap-limit=1",
@@ -549,6 +551,7 @@ describe.concurrent("heap limit", () => {
     const [stderr] = await Promise.all([proc.stderr.text(), proc.exited]);
     expect(stderr).toContain("JavaScript heap out of memory");
     expect(readdirSync(String(dir)).filter(name => name.endsWith(".heapsnapshot"))).toHaveLength(1);
+    expect(proc.signalCode ?? proc.exitCode).toBe(isWindows ? 134 : "SIGABRT");
   });
 });
 

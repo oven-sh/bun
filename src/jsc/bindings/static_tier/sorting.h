@@ -118,8 +118,14 @@ INLINE B is_dense_for_sorting(V array) {
   for (u32 n = 0; n < LEN(array); n++) if (!(ELEMENT(array, n) & ~(V)HOLE)) return false;
   return LEN(array) <= MAX_LENGTH / 4;
 }
+OUTLINE V sort_long_list(SIX) {
+  // The prelude asks for each of its copies.
+  NEED(has_room(24ul * LEN(self) + 2 * PAGE));
+  TAIL within_frame<SORT_FRAME, sorted_in_place>(f, 0, self, a, 0, 0);
+}
 OUTLINE V sort_by_function(SIX) {
   NEED(is_changeable(self) && can_call(a) && is_dense_for_sorting(self));
+  if (UNLIKELY(LEN(self) >> 15)) TAIL sort_long_list(f, self, a, b, c, d);
   TAIL within_frame<SORT_FRAME, sorted_in_place>(f, 0, self, a, 0, 0);
 }
 SHORTCUT(to_sorted) {

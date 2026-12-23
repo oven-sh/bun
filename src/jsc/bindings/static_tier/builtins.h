@@ -320,6 +320,7 @@ OUTLINE V sort_by_function(SIX);
 OUTLINE V sort_numbers(SIX) {
   u64 count = LEN(self), flipped = INFO(a)->kind()->direction < 0 ? ~0ul : 0, sign = 1ul << 63;
   for (u64 n = 0; n < count; n++) NEED(V_f64(ELEMENT(self, n)) == V_f64(ELEMENT(self, n)) && ELEMENT(self, n) != f64_V(-0.0));
+  NEED(has_room(8 * count));
   u64 few[256], *keys = count < std::size(few) ? few : (u64*)alloc(8 * count);
   for (u64 n = 0; n < count; n++) if (u64 x = std::bit_cast<u64>(V_f64(ELEMENT(self, n))); true) keys[n] = (x & sign ? -x : x | sign) ^ flipped;
   // The first run is often most of the array.

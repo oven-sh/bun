@@ -175,6 +175,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   bytes_write: native("tis", T.LENGTH),
   str_utf8: native("s", STRING),
   has_room: native("i", T.make(T.BOOL)),
+  allow_refusal: native("i", T.make(T.BOOL)),
   has_free_kilobytes: native("i", T.make(T.BOOL)),
   dyn_used_pages: native("", T.LENGTH),
   is_nearly_full: native("", T.make(T.BOOL)),

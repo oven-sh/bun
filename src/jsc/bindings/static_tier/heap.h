@@ -733,6 +733,9 @@ INLINE u64 regained_capacity(P a, u64 wanted) {
   if (wanted < 4ul * known.length) return wanted;
   return trimming.pause = std::min(trimming.pause + 32, std::max(trimming.pause, 1u << 14)), std::exchange(known.capacity, 0);
 }
+// While this is set, a list that finds no room clears it, and stays as it is. Returns what it was.
+static B may_refuse_growth;
+static B allow_refusal(i64 value) { return std::exchange(may_refuse_growth, value); }
 OUTLINE void array_move(P a, u64 count, u32 size) {
   if (count > MAX_LENGTH) die("out of memory: an array of more than 2^29 elements");
   if (Page* page = (EXTRA(a) & 3) == (OWNS_DATA | SHIFTED) && count < MAX_LENGTH / 2 ? PAGE_OF(DATA(a) - 1) : 0)
@@ -742,6 +745,7 @@ OUTLINE void array_move(P a, u64 count, u32 size) {
   u64 least = (EXTRA(a) & 3) == (OWNS_DATA | SHIFTED) ? std::clamp<u64>(2 * PAGE_OF(DATA(a) - 1)->size, 16, 256) : 16;
   u64 bytes = usable_size(i64_max(regained_capacity(a, i64_max(count, LEN(a) * (LEN(a) < 16 ? 3ul : 2ul))) * size, least));
   if (bytes <= MAX_SMALL || (EXTRA(a) & 3) != OWNS_DATA || !grow_in_place(DATA(a), bytes)) {
+    if (bytes > MAX_SMALL && UNLIKELY(may_refuse_growth) && !has_room(bytes)) return (void)allow_refusal(false);
     P data = (collect_before(bytes), alloc_elements(a, bytes, false));
     UNLIKELY(bytes >= 16 << 20) && EXTRA(a) & OWNS_DATA ? copy_for_good(data, DATA(a), (u64)LEN(a) * size) : copy_bytes(data, DATA(a), (u64)LEN(a) * size);
     array_free(a);

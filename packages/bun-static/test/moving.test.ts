@@ -85,6 +85,14 @@ describe.concurrent.skipIf(!hasTier)("the collector", () => {
         expect(await run(cwd, ["./main", name]), name).toEndWith("done\n");
     });
 
+  for (const without of ["parts", "closed,parts", "inference"])
+    test.skipIf(isASAN)("sorts or throws, whatever room is left, without " + without, async () => {
+      using cwd = tempDir("bun-static-moving", {});
+      await build(cwd, "sorts.mjs", "--without", without);
+      for (const name of ["default", "texts", "difference", "function", "typed", "typed-function"])
+        expect(await run(cwd, ["./main", name]), name).toBe("done\n");
+    });
+
   test.skipIf(isASAN)("looks for dead handles less often if that takes long", async () => {
     using cwd = tempDir("bun-static-moving", {});
     await build(cwd, "handles.mjs", "--without", "parts");

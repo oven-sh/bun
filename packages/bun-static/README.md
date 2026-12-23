@@ -651,7 +651,7 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - Generic code that mixes the types of unrelated objects can keep the closed attempt running for a minute. `--without closed` and `--without inference` skip it.
 - One thread. The heap has at most 22 GB, and a program is slower once it has passed 2.5 GB. The bytes of typed arrays [do not count](DESIGN.md#bytes-outside) once it is large. Embedded files may take about 550 MB. Under `ulimit -v`, `ulimit -d` or strict overcommit, the heap [grows as far as that allows](DESIGN.md#under-a-limit), and does not give its addresses back. The code and the data from the build are at fixed addresses, and the stack and the heap have [far less ASLR](DESIGN.md#mitigations) than usual.
   A symbol that has reached the engine stays live.
-- **Do not strip an executable.** After `llvm-strip` or `patchelf`, it does not start.
+- After `patchelf`, or if it may not be read, an executable does without its rehearsal.
 
 In a program that is open or in parts:
 

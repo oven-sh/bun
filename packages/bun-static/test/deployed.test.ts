@@ -74,11 +74,27 @@ describe.concurrent.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a pr
     const refusal = (reason: string) => ({ stdout: "", stderr: expect.stringContaining(reason), exitCode: 70 });
     const { stderr, exitCode } = await run(cwd, ["sh", "-c", "ulimit -d 20000; exec ./main"]);
     expect([stderr, exitCode]).toEqual([expect.stringContaining("(ulimit -d) is too low"), 70]);
-    // As llvm-strip does, since the image is in no segment.
     const [file, mark] = [readFileSync(join(String(cwd), "main")), "bun static tier image:\0\0"];
     truncateSync(join(String(cwd), "main"), file.readUIntLE(file.indexOf(mark) + mark.length, 6));
-    expect(await run(cwd, ["./main"])).toEqual(refusal("Tools like strip remove it"));
+    expect(await run(cwd, ["./main"])).toEqual(refusal("this file has lost it"));
   });
+
+  const PATCH = 'patchelf --set-interpreter "/././././.$(patchelf --print-interpreter "$0")" "$0"';
+  const STRIP = Bun.which("llvm-strip");
+  for (const [what, ...cmd] of [
+    ["may not be read", process.getuid!() ? "chmod" : null, "111"],
+    ["was stripped", STRIP],
+    ["has lost its sections", STRIP, "--strip-sections"],
+    ["was patched", Bun.which("patchelf") && "sh", "-c", PATCH],
+  ])
+    test.skipIf(!cmd[0])(`starts from a file that ${what}`, async () => {
+      using cwd = await build("console.log(process.argv[2], typeof new HTMLRewriter());");
+      expect(await run(cwd, [...(cmd as string[]), "main"])).toMatchObject({ exitCode: 0 });
+      for (const limit of ["", "ulimit -v 1000000;"]) {
+        const result = await run(cwd, ["sh", "-c", limit + "exec ./main a"]);
+        expect(result).toEqual({ stdout: "a object\n", stderr: "", exitCode: 0 });
+      }
+    });
 
   test("keeps its data out of the trace of its requests", async () => {
     using cwd = await build(`

@@ -152,7 +152,8 @@ console.log(readFileSync("/proc/self/smaps", "latin1"), rows[process.argv.length
       stdout.matchAll(/^(\w+)-\w+ \S+ (\w+) .*\/main$[^]*?^VmFlags:(.*)/gm),
       ([, from, offset, flags]) => ({ from: parseInt(from, 16), offset: parseInt(offset, 16), flags }),
     ).sort((a, b) => a.offset - b.offset);
-    const ofImage = mappings.slice(mappings.findIndex(({ from }) => from === IMAGE));
+    // What the system has loaded of it is not used.
+    const ofImage = mappings.slice(mappings.findIndex(({ from }) => from === IMAGE)).filter(m => m.from >= IMAGE);
     const notes = expect.any(Number);
     expect(ofImage.map(({ from, flags }) => [from, flags.includes(" uw")])).toEqual(
       [IMAGE, CODE, notes, HEAP].map(from => [from, canWatchWrites()]),

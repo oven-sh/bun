@@ -339,7 +339,7 @@ static ALWAYS_INLINE void expectCrashes()
 RARE const char* explainRefusal(int error)
 {
     if (error == ENOEXEC)
-        return "this file has lost it, or is for another version of Bun. Tools like strip remove it";
+        return "this file has lost it, or is for another version of Bun";
     if (error == EEXIST)
         return "something else is mapped at its addresses";
     if (error != ENOMEM)
@@ -376,31 +376,55 @@ static bool provideAddresses(const Program& header)
         && (!BLANK || map_at(BLANK, MAX_SYSTEM_PAGE, PROT_READ));
 }
 
+static bool isHeaderOfImage(const Program& header, i64 size)
+{
+    return header.interface == INTERFACE && header.data_size <= WIDE_UNITS - IMAGE && header.code_size <= CARDS - CODE && header.heap_size <= HEAP_END - HEAP
+        && size > 0 && header.heap_offset + header.heap_size <= size && SEGMENT + header.data_size + header.code_size + header.notes_size + header.prebuilt_size <= size;
+}
+
+// The image as the system has loaded it with the executable. It is for when the file cannot be read, since not every sandbox can move a mapping.
+static std::span<char> loaded;
+RARE bool moveLoadedImage(Program& header)
+{
+    // This changes nothing. It fails if the file was cut short, where a read would crash.
+    if (syscall(SYS_rt_sigprocmask, -1, &loaded.back() - 7, nullptr, 8) && errno == EFAULT)
+        return errno = ENOEXEC, false;
+    if (memcpy(&header, &loaded[HEADER_OFFSET], sizeof header); !isHeaderOfImage(header, loaded.size()))
+        return errno = ENOEXEC, false;
+    auto move = [](u64 offset, u64 size, u64 to, bool isWritable) {
+        return !size || (mremap(&loaded[offset], size, size, MREMAP_MAYMOVE | MREMAP_FIXED, to) != MAP_FAILED && (!isWritable || !mprotect((P)to, size, PROT_READ | PROT_WRITE)));
+    };
+    if (header.notes_size)
+        notes = (u8*)&loaded[SEGMENT + header.data_size + header.code_size];
+    return provideAddresses(header) && move(SEGMENT, header.data_size, IMAGE, true) && move(SEGMENT + header.data_size, header.code_size, CODE, false) && move(header.heap_offset, header.heap_size, HEAP, true);
+}
+
 // Returns why it cannot be mapped, or null.
 static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
 {
     if (getpagesize() > MAX_SYSTEM_PAGE)
         return "the page size of this kernel is too large";
     int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
+    if (fd < 0 && loaded.empty())
         return strerror(errno);
     Program header;
-    bool isValid = pread(fd, &header, sizeof header, offset + HEADER_OFFSET) == sizeof header && header.interface == INTERFACE
-        && header.data_size <= WIDE_UNITS - IMAGE && header.code_size <= CARDS - CODE
-        && header.heap_size <= HEAP_END - HEAP && offset + header.heap_offset + header.heap_size <= lseek(fd, 0, SEEK_END)
-        && offset + SEGMENT + header.data_size + header.code_size + header.notes_size + header.prebuilt_size <= lseek(fd, 0, SEEK_END);
+    bool isValid = pread(fd, &header, sizeof header, offset + HEADER_OFFSET) == sizeof header && isHeaderOfImage(header, lseek(fd, 0, SEEK_END) - offset);
+    if (isValid && lean.is_on && !loaded.empty())
+        munmap(loaded.data(), loaded.size());
     errno = isValid ? 0 : ENOEXEC;
     bool isMapped = isValid && provideAddresses(header)
         && mmap((P)IMAGE, header.data_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + SEGMENT) != MAP_FAILED
         && mmap((P)CODE, header.code_size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, offset + SEGMENT + header.data_size) != MAP_FAILED
         && (!header.notes_size || (notes = (u8*)map_askew(fd, offset + SEGMENT + header.data_size + header.code_size, header.notes_size + header.prebuilt_size)) != MAP_FAILED)
         && (!header.heap_size || mmap((P)HEAP, header.heap_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + header.heap_offset) != MAP_FAILED);
+    if (!isValid && !loaded.empty())
+        isMapped = moveLoadedImage(header), ahead.file = 0;
     const char* failure = isMapped ? nullptr : explainRefusal(errno);
     close(fd);
     if (failure)
         return failure;
     // The next file would get that number too, and with it what the program prints.
-    for (; fd <= STDERR_FILENO; fd++)
+    for (fd = std::max(fd, 0); fd <= STDERR_FILENO; fd++)
         openDevNullIfStdioIsClosed(fd);
     program = header;
     argumentCount = argc;
@@ -654,7 +678,12 @@ static void assemble(bool links)
 [[gnu::used]] static volatile struct {
     char name[24];
     u64 offset, hasPayload, hasSystem, plansReads, rehearsal;
-} embedded = { "bun static tier image:", 0, 0, 0, 0, 0 };
+    // How far behind this the system has loaded the image, if it has. See src/segments.ts.
+    u64 distance, size;
+} embedded = { "bun static tier image:", 0, 0, 0, 0, 0, 0, 0 };
+static P loadedImage() { return embedded.distance ? (P)&embedded + embedded.distance : nullptr; }
+// A tool may have moved it.
+static u64 offsetOfImage() { return (embedded.distance ? offset_in_file(loadedImage()) : 0) ?: embedded.offset; }
 
 // A program with runtime/system uses threads, signals and the terminal, so it waits until Bun has set up the process and parsed its options.
 extern "C" bool Bun__StaticTier__isEmbedded(bool isProcessReady)
@@ -687,9 +716,10 @@ static void planPages()
     static bool isDone;
     if (!embedded.plansReads || std::exchange(isDone, true))
         return;
-    plan_reads_of_bun(names.self, embedded.offset, embedded.plansReads == 2 || embedded.rehearsal % 2, !!embedded.rehearsal);
-    // That maps all of the file once more.
-    if (embedded.rehearsal && (!lean.is_on || still_allowed().addresses > 32 * embedded.rehearsal))
+    // A rehearsal goes by offsets in the file, and maps all of that once more.
+    bool isRehearsed = embedded.rehearsal && offsetOfImage() == embedded.offset && (!lean.is_on || still_allowed().addresses > 32 * embedded.rehearsal);
+    plan_reads_of_bun(names.self, embedded.offset, embedded.plansReads == 2 || embedded.rehearsal % 2, isRehearsed);
+    if (isRehearsed)
         load_rehearsal(names.self, embedded.rehearsal);
 }
 
@@ -733,10 +763,11 @@ extern "C" void Bun__StaticTier__runEmbedded(int argc, char** argv, bool isEntry
         return;
     planPages();
     Bun__StaticTier__denyWriteExecute();
-    const char* failure = runImage(names.self, embedded.offset, argc, argv);
+    loaded = { loadedImage(), embedded.size };
+    const char* failure = runImage(names.self, offsetOfImage(), argc, argv);
     // There may be no /proc, or its link may lead to ld.so. The caller chooses this path, so it is not for a process with more privileges.
     if (failure && (errno == ENOENT || errno == ENOEXEC) && !getauxval(AT_SECURE))
-        failure = runImage((const char*)getauxval(AT_EXECFN), embedded.offset, argc, argv);
+        failure = runImage((const char*)getauxval(AT_EXECFN), offsetOfImage(), argc, argv);
     if (failure) {
         fprintf(stderr, "fatal: cannot map the static program: %s\n", failure);
         _exit(70);

@@ -60,6 +60,7 @@ import { Plan } from "./plan";
 import { brokenNoHeapContracts, leftToCollector, locate, summaryOf } from "./report";
 import { RUNTIME } from "./runtime";
 import { originalNames, useNames } from "./scope";
+import { addSegments } from "./segments";
 import { BrokenRule, namesForEngine, rulesOf } from "./signatures";
 import { forgetSnapshots, NeedsRunTime, SHARES_HASHES, SMALL_SOURCE, Snapshot, type Changes } from "./snapshot";
 import { EMPTY, type Instr } from "./ssa";
@@ -549,7 +550,7 @@ function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions:
     readSync(fd, bytes, 0, count, from),
     bytes
   );
-  const [elf, fields] = [read(0, 64), read(at + name.length, 40)];
+  const [elf, fields] = [read(0, 64), read(at + name.length, 56)];
   const headers = read(elf.readUInt32LE(32), 56 * elf.readUInt16LE(56));
   closeSync(fd);
   if (at < 0) throw new Error("the executable has no static tier");
@@ -567,16 +568,22 @@ function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions:
   fields.writeBigUInt64LE(BigInt(size + padding.length));
   fields[8] = +hasPayload;
   fields[16] = fieldOf(image, "has_system") + +hasOptions;
-  function write(plansReads: number) {
+  function write(plansReads: number, isComplete = false) {
     const fd = openSync(file, "r+");
     fields[24] = plansReads;
-    writeSync(fd, fields.fill(0, 32), 0, fields.length, at + name.length);
+    fields.fill(0, 32);
+    if (isComplete) {
+      const code = size + padding.length + image[0].length + image[1].length;
+      const loaded = addSegments(fd, at, [size + padding.length, code, code + fieldOf(image, "code_size")], alignment);
+      loaded.forEach((value, n) => fields.writeBigUInt64LE(BigInt(value), 40 + 8 * n));
+    }
+    writeSync(fd, fields, 0, fields.length, at + name.length);
     closeSync(fd);
   }
   // Planned reads take hundreds of mappings, and the evaluation of declarations would copy those for each of its processes.
   write(0);
   for (const bytes of [padding, ...image]) appendFileSync(file, bytes);
-  return fieldOf(image, "reads") ? () => write(1 + +mapsByPage) : undefined;
+  return () => write(fieldOf(image, "reads") ? 1 + +mapsByPage : 0, true);
 }
 
 /** Runs `bun compile` for an executable that is going to have an image. */

@@ -12,6 +12,8 @@ use crate::{read_struct, write_struct};
 pub const PT_BUN_RESERVED: u32 = 0x6fb0_0001;
 /// Spans the payload's segments. llvm-strip writes a second copy of a section that no single segment contains.
 pub const PT_BUN_PAYLOAD: u32 = 0x6fb0_0002;
+/// Spans the image of a static program, which is loaded behind all else. See packages/bun-static/src/segments.ts.
+const PT_BUN_STATIC_IMAGE: u32 = 0x6fb0_0003;
 pub(crate) const PT_NULL: u32 = 0;
 pub(crate) const PT_NOTE: u32 = 4;
 pub(crate) const PT_PHDR: u32 = 6;
@@ -83,6 +85,18 @@ pub(crate) fn read_header(elf: &[u8]) -> Result<Elf64_Ehdr, ImageError> {
         return Err(ImageError::MalformedHeaders);
     }
     Ok(ehdr)
+}
+
+/// A new payload replaces the static program, and may need its addresses. `None`: nothing has changed.
+pub(crate) fn remove_static_segments(elf: &mut [u8]) -> Option<()> {
+    let mut table = ProgramHeaderTable::read(elf, &read_header(elf).ok()?).ok()?;
+    let is_image = |header: &&Elf64_Phdr| header.p_type == PT_BUN_STATIC_IMAGE;
+    let image = *table.headers.iter().find(is_image)?;
+    table.headers.retain(|header| {
+        !matches!(header.p_type, PT_LOAD | PT_BUN_STATIC_IMAGE)
+            || header.p_vaddr.wrapping_sub(image.p_vaddr) >= image.p_memsz
+    });
+    table.write(elf).ok()
 }
 
 pub(crate) fn bytes_at(bytes: &[u8], offset: u64, size: u64) -> Option<&[u8]> {

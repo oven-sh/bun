@@ -468,17 +468,6 @@ static void set_pointers(const void** pointers) {
 
 // The executable
 
-// Of what the system has loaded, or 0.
-static u64 offset_in_file(const void* address) {
-  u64 found = (u64)address;
-  dl_iterate_phdr([](dl_phdr_info* executable, size_t, void* found) {
-    u64 at = std::exchange(*(u64*)found, 0) - executable->dlpi_addr;
-    for (auto& segment : std::span(executable->dlpi_phdr, executable->dlpi_phnum))
-      if (segment.p_type == PT_LOAD && at - segment.p_vaddr < segment.p_filesz) *(u64*)found = segment.p_offset + at - segment.p_vaddr;
-    return 1;
-  }, &found);
-  return found;
-}
 static std::span<const u8> embedded_file(P path) {
   std::pair<const u8*, size_t> found {};
   Bun__StaticWasm__file((const u8*)BYTES_OF(path), LEN(path), &found);

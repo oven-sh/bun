@@ -58,9 +58,12 @@ static void map_sparsely(u64 from, u64 to, u64 code_per_read = 0) {
 }
 static void plan_segments(B reads_by_page = true) {
   dl_iterate_phdr([](dl_phdr_info* bun, size_t, void* reads_by_page) {
-    for (auto& segment : std::span(bun->dlpi_phdr, bun->dlpi_phnum)) {
+    // See src/segments.ts.
+    constexpr u32 SEGMENT_OF_IMAGE = 0x6fb00003;
+    for (u64 end = ~0ul; auto& segment : std::span(bun->dlpi_phdr, bun->dlpi_phnum)) {
       u64 from = bun->dlpi_addr + segment.p_vaddr, to = from + segment.p_filesz;
-      if (segment.p_type != PT_LOAD) continue;
+      if (segment.p_type == SEGMENT_OF_IMAGE) end = segment.p_vaddr;
+      if (segment.p_type != PT_LOAD || segment.p_vaddr >= end) continue;
       if (segment.p_flags == PF_R && reads_by_page) advise_pages(from, to, MADV_RANDOM);
       if (to - from > 2 * SEGMENT) map_sparsely(from, to, segment.p_flags & PF_X ? SEGMENT : 0);
     }
@@ -111,6 +114,17 @@ static void* map_askew(int fd, u64 offset, u64 size) {
   P room = (P)(size < HUGE_PAGE ? MAP_FAILED : mmap(0, size + HUGE_PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
   if (room == MAP_FAILED) return mmap(0, size, PROT_READ, MAP_PRIVATE, fd, offset);
   return mmap(room + (offset + SEGMENT - (u64)room) % HUGE_PAGE, size, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, offset);
+}
+// Of what the system has loaded, or 0.
+static u64 offset_in_file(const void* address) {
+  u64 found = (u64)address;
+  dl_iterate_phdr([](dl_phdr_info* executable, size_t, void* found) {
+    u64 at = std::exchange(*(u64*)found, 0) - executable->dlpi_addr;
+    for (auto& segment : std::span(executable->dlpi_phdr, executable->dlpi_phnum))
+      if (segment.p_type == PT_LOAD && at - segment.p_vaddr < segment.p_filesz) *(u64*)found = segment.p_offset + at - segment.p_vaddr;
+    return 1;
+  }, &found);
+  return found;
 }
 // For --map-by-page in a program that leaves its reads to the kernel.
 static void map_all_sparsely(void) {

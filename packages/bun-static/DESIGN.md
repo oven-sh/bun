@@ -90,7 +90,7 @@ that executable comes from `bun compile` of the bridge and the units, which star
 At run time:
 
 1. Bun checks for an image before its C++ initializers run (`Bun__StaticTier__runBeforeInitializers`), so **the runtime must not depend on one**. With `BUN_BE_BUN` or `BUN_FEATURE_FLAG_NO_ORPHANS` set, and under AddressSanitizer, `main` does that (`src/runtime/cli/static_tier.rs` of the repository).
-2. `BunStaticTier.cpp` maps the image at a fixed address and runs it on a stack of its own.
+2. `BunStaticTier.cpp` maps the image at a fixed address and runs it on a stack of its own. The image is also in segments of the file (`src/segments.ts`), so tools keep it, and if the file cannot be opened, what the system has loaded is moved there.
 3. If the program never needs the engine, the process exits there.
 4. Otherwise the program is suspended and the call of step 1 **returns**. Bun starts as usual and runs `runtime/engine.js`, which takes the pending request.
 5. From then on the two stacks take turns on one thread.

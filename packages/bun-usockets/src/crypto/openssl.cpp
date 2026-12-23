@@ -2192,6 +2192,11 @@ int us_ssl_renegotiate(SSL *ssl) {
   st->reneg_count++;
   /* No JS runs inside a handshake on an established session: with no key to use again, the PSK suites aren't offered. */
   if (!st->psk) SSL_set_psk_client_callback(ssl, NULL);
+  /* BoringSSL keeps one list of errors per thread, and every call that fails adds to it. If
+   * SSL_renegotiate() fails, our caller reports the oldest TLS error in that list. The list was
+   * empty a moment ago (SSL_get_error() only asks to renegotiate if it is), but a 'secureConnect'
+   * listener can have run since and left an unrelated error. Empty it, so we report this call's. */
+  ERR_clear_error();
   return SSL_renegotiate(ssl);
 }
 

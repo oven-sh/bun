@@ -146,6 +146,8 @@ class Source {
   mirror;
   /** The engine has taken the feed, and this state is no longer that of the stream. */
   hasMoved = false;
+  /** See fileStream.js. */
+  fileStream;
   onLock;
   /** The output of a process. */
   isOfChild = false;
@@ -495,7 +497,7 @@ let unclaimed;
 /** Calls the first function while a stream that is in use looks fresh to the engine. If it is too late for that, calls the second. */
 function whileUnclaimed(stream, f, otherwise) {
   const source = $readableStateOf(stream);
-  if (source.mirror) return otherwise();
+  if ($prelude.crossed(stream)) return otherwise();
   try {
     return ((unclaimed = source), f());
   } finally {
@@ -505,6 +507,8 @@ function whileUnclaimed(stream, f, otherwise) {
 }
 function makeRealStream() {
   const source = $readableStateOf(this);
+  const continued = source !== unclaimed && source.fileStream?.handOver();
+  if (continued) return amended(continued, source.facts);
   const moved = !source.isLocked && !source.isWatched && source.feed?.makeReal?.();
   const real = moved || (source.mirror = new Mirror(source)).real;
   source.hasMoved = !!moved;

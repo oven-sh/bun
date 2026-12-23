@@ -6,6 +6,7 @@ const { newType, typeOfScript, isString, Part } = require("./contents");
 const { UNKNOWN, blobOf, partOf, realBlobOf } = require("./blobs");
 const [CHUNK, WITHOUT_WAITING] = [2 ** 18, 0o4400];
 const [FIFO, DIRECTORY, REGULAR] = [1, 4, 8];
+const isStandard = target => target === 0 || target === 1 || target === 2;
 
 /** Of a reply of node_fs_static_tier.rs. */
 function errorOfBlob([errno, fd, message, code, shown, syscall], path) {
@@ -217,7 +218,7 @@ function piecesOfFile(fd, size, at, limit) {
       count => {
         undelivered = undefined;
         if (!guard.release) return callback(null);
-        at = at === null ? at : at + count;
+        at += count;
         limit = isAtEnd(count) ? 0 : limit - count;
         callback(!count ? (close(), null) : count < wanted ? $sys.copyOfBytes(bytes, 0, count) : bytes);
       },
@@ -225,28 +226,6 @@ function piecesOfFile(fd, size, at, limit) {
     );
   }
   return { pull, close, status: () => guard.release && new Store(fd).status() };
-}
-/** The same of a pipe or a device. */
-function piecesOfPipe(pipe, skipped, limit) {
-  function pull(callback) {
-    if (!limit) pipe.close();
-    if (!callback) return pipe.pull();
-    pipe.limit = skipped + limit;
-    pipe.pull((bytes, error) => {
-      if (!bytes) return callback(bytes, error);
-      const kept = bytes.subarray(skipped, skipped + limit);
-      [skipped, limit] = [Math.max(skipped - bytes.length, 0), limit - kept.length];
-      kept.length ? callback(kept) : pull(callback);
-    });
-  }
-  return { pull, close: () => pipe.close(), pipe };
-}
-function pipeOf(fd, source) {
-  const standardInput = require("./standardInput");
-  if (source !== standardInput.source) return new (require("./pipes").Source)(fd);
-  const pipe = (standardInput.pipe = new (require("./inputSource").InputSource)(fd));
-  [source.onLock, source.onRelease] = [() => pipe.noteLock(), () => pipe.source.pull()];
-  return (pipe.hold(standardInput.isHeld), pipe.source);
 }
 /** The feed of a stream. */
 class FileFeed {
@@ -256,6 +235,9 @@ class FileFeed {
   /** The most to read of a regular file, and of anything else. */
   #size;
   #sizeOfPipe;
+  /** It has been opened for a FileReader. */
+  #fd;
+  isForSink = false;
   constructor(range) {
     const { store, size, isSlice } = range;
     [this.#store, this.#from, this.#isSlice] = [store, isSlice ? range.from : 0, range.isOwnSlice];
@@ -276,26 +258,53 @@ class FileFeed {
   readsOnce() {
     return typeof this.#store.target === "number" || this.#store.yieldsOnce();
   }
-  #pieces(source) {
-    const [{ target }, from] = [this.#store, this.#from];
-    const fd = typeof target === "number" ? $sys.fileDuplicate(target) : binding.openSync(target, WITHOUT_WAITING);
+  get target() {
+    return this.#store.target;
+  }
+  get #isAllOfInput() {
+    return this.target === 0 && !this.#isSlice;
+  }
+  takeDescriptor() {
+    const { target } = this;
+    const fd =
+      this.#fd ?? (typeof target === "number" ? $sys.fileDuplicate(target) : binding.openSync(target, WITHOUT_WAITING));
     if (fd < 0) throw Object.assign(require("./errors").systemError(fd, "dup"), { fd: target });
-    const stats = binding.fstatSync(fd);
-    if (stats.isDirectory()) throw ($sys.closeDescriptor(fd), require("./errors").systemError(-21, "fstat"));
-    if (!stats.isFile())
-      return piecesOfPipe(pipeOf(fd, source), stats.isCharacterDevice() ? 0 : from, this.#sizeOfPipe);
+    return fd;
+  }
+  /** Only a native sink skips the start of a slice of a pipe. */
+  noteSink() {
+    this.isForSink = true;
+  }
+  /** Where a FileReader starts, how much it skips, and the most that it reads. */
+  extent(isFile) {
+    const skipped = !isFile && this.isForSink ? this.#from : 0;
+    const size = isFile ? this.#size : this.#sizeOfPipe;
     // Bun streams a descriptor from the start of its file, but the whole of stdin from where it is.
-    return piecesOfFile(fd, stats.size, target === 0 && !this.#isSlice ? null : Math.min(from, 2 ** 50), this.#size);
+    const at = !isFile ? 0 : this.#isAllOfInput ? Math.max($sys.fileSkip(0, 0), 0) : this.#from;
+    return [at, skipped, size === UNKNOWN ? Infinity : skipped + size];
+  }
+  needsReader() {
+    return this.#isAllOfInput || (this.statusOfFile()?.kind ?? REGULAR) !== REGULAR;
+  }
+  useReader(source) {
+    return (source.fileStream ??= new (require("./fileStream").FileStream)(source, this));
+  }
+  /** Undefined if it takes a FileReader. */
+  #pieces() {
+    if (this.#isAllOfInput || (isStandard(this.target) && this.needsReader())) return;
+    const fd = this.takeDescriptor();
+    const stats = binding.fstatSync(fd);
+    if (stats.isFile()) return piecesOfFile(fd, stats.size, Math.min(this.#from, 2 ** 50), this.#size);
+    this.#fd = fd;
   }
   open(source) {
-    const pieces = this.#pieces(source);
+    const pieces = this.#pieces();
+    if (!pieces) return this.useReader(source).start();
     source.limit = 0;
     source.onCancel = async () => void (await pieces.close());
     source.onCancel.statusOfFile = pieces.status;
     source.onPull = () =>
       new Promise((resolve, reject) => {
-        // Waiting for a pipe on behalf of no reader would keep the process alive.
-        if (pieces.pipe) source.onRelease = () => (pieces.pull(), resolve());
         pieces.pull((bytes, error) => {
           if (error) return reject(error);
           resolve(bytes ? source.enqueue(require("./contents").valueOfBytes(bytes, "bytes", true)) : source.close());
@@ -328,8 +337,9 @@ const partOfRange = range => new Part(undefined, range).typed(range.store.mime, 
 const standardStores = [];
 /** Of a path or a descriptor. */
 function partOfFile(target) {
-  const isStandard = target === 0 || target === 1 || target === 2;
-  return partOfRange(new Range(isStandard ? (standardStores[target] ??= new Store(target)) : new Store(target)));
+  return partOfRange(
+    new Range(isStandard(target) ? (standardStores[target] ??= new Store(target)) : new Store(target)),
+  );
 }
 
 /** Undefined for an address. */

@@ -13,7 +13,8 @@ export const data = {
 export const patches: Area["patches"] = {
   "builtins/ProcessObjectInternals": [
     [/^module\.exports\.(?!getStdioWriteStream|getStdinStream|createOnWarning)[^]*?^\}\n/gm, ""],
-    ["Bun.stdin.stream()", `require("./stdio").input()`],
+    ["Bun.stdin.stream()", `require("./standardInput").streamOfInput()`],
+    ["native.$bunNativePtr", `require("./standardInput").handleOfInput()`],
     [/^ *const onConsoleError[^]*?\n    \}\n/m, ""],
     [/\$bindgen\("node_path.bind.ts", "basenamePosix"\)/, `require("node:path").basename`],
   ],
@@ -44,7 +45,6 @@ export const patches: Area["patches"] = {
       set WriteStream(value) { Reflect.defineProperty(tty, "WriteStream", { value, writable: true }); },`,
     ],
   ],
-  "node:readline": [[`require("internal/util/inspect")`, "nodeInspect"]],
   "internal/repl/node-inspect": [
     [`require("internal/util/inspect")`, `require("node:util")`],
     ["= Bun.stripANSI", "= text => Bun.stripANSI(text)"],

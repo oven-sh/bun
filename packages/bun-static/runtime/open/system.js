@@ -16,7 +16,8 @@
  * - deferred() comes once a turn that has called askForDeferred() has no jobs left, as Bun's deferred tasks do.
  * - loading(name) comes before the program gets a module.
  * - tick(f, args) comes before a tick is queued.
- * - takeInput() comes after immediates and after tasks, where Bun polls even if nothing keeps it alive.
+ * - beforePoll() tells that the immediates have run early, so that the next batch counts as the poll of a turn.
+ * - takeSignals() makes tasks of those that have come, which Bun runs before it polls again. It returns whether any has.
  * - mail has the queues of mail.js.
  * - handOver(), shareChannels() and numberListeners() come when the engine takes the lead.
  */
@@ -758,7 +759,8 @@ function runTasks() {
   // As in Bun, a rejection counts as unhandled only after all that has finished with it, here or on a thread.
   for (let batches = 2; batches > 0 && tasks.length; batches--) {
     for (let n = tasks.length; n > 0 && !engineLeads; n -= 3) (runTask(), finishTurn());
-    if (!rejections.length || !SYSTEM_HOOKS.takeJobs?.()) break;
+    const hasResults = rejections.length > 0 && SYSTEM_HOOKS.takeJobs?.();
+    if (!SYSTEM_HOOKS.takeSignals?.() && !hasResults) break;
   }
   finishTask();
   if (openTaskBegan >= 0 && !engineLeads) noteEndOfTask();
@@ -772,7 +774,7 @@ function finishEvent() {
   if (!hasKeys || engineLeads) return;
   // They do wait for whatever comes first in Bun.
   if (hasMail || rejections.length || (timeouts.length && $at(timeouts, 0).$$due <= $c_sys_clock(1))) return;
-  ((hasKeys = false), runImmediates());
+  ((hasKeys = false), runImmediates(), SYSTEM_HOOKS.beforePoll?.());
 }
 let pollRound = 0;
 /** Returns what the hook does. */
@@ -865,7 +867,7 @@ let hasPutOffPoll = false;
  */
 function runTimers() {
   "use shared";
-  const [beginsWithTasks, isOfEntry] = [hasPosted && !engineLeads, awaitsEntry];
+  const [beginsWithTasks, isOfEntry] = [!engineLeads && (!!SYSTEM_HOOKS.takeSignals?.() || hasPosted), awaitsEntry];
   if (beginsWithTasks && (runTasks(), engineLeads) && !restOfTurn) leaveRest(Rest.TASKS);
   if (engineLeads) return leaveRest(Rest.POLL);
   // They have ended the entry, and that is looked at before the immediates.
@@ -873,13 +875,11 @@ function runTimers() {
   hasBegunImmediates = true;
   const hadImmediates = immediates.length > 0;
   ((hasKeys = false), runImmediates());
-  if (hadImmediates) SYSTEM_HOOKS.takeInput?.();
   if (hasMail) SYSTEM_HOOKS.mail.endYield();
   // No other immediate may overtake the poll along with those of the tasks.
   const pollsFirst = immediates.length > 0 || hasPutOffPoll || beginsWithTasks;
   const hadTasks = tasks.length > 0 && !pollsFirst && !engineLeads && !isEnding();
   if (hadTasks) runTasks();
-  if (hadTasks && (engineLeads || !isBusy())) SYSTEM_HOOKS.takeInput?.();
   if (engineLeads) return leaveRest(Rest.POLL);
   hasBegunImmediates = false;
   if ((hasPutOffPoll = hadTasks && immediates.length > 0) || hasTaskEndedRun(isOfEntry)) return;
@@ -1130,6 +1130,7 @@ function afterHandOver(began) {
     for (let timer = $at(timeouts, n); timer; timer = timer.$$later) timer.$$due += lostTime;
   dueUntil += lostTime;
   SYSTEM_HOOKS.handOver?.();
+  SYSTEM_HOOKS.takeSignals?.();
   SYSTEM_HOOKS.shareChannels?.();
   SYSTEM_HOOKS.numberListeners?.();
   if (hasDeferred) deferInEngine();
@@ -1248,6 +1249,10 @@ const SYSTEM = {
   engineHasStarted: () => $c_host_microtasks() >= 0,
   /** Gives a member of the engine's version of a built-in this value, if the engine ever starts. */
   shareWithEngine: (o, key, value) => tellEngine("change", o, key, plainly(value), undefined),
+  /** The engine's process.stdin, if it has made that. Otherwise it never will. */
+  claimInput: () => tellEngine("claimInput", undefined, "stdin"),
+  /** The engine's Bun.stdin.stream(), if it has made that. Otherwise it will call the function for it. */
+  lendInput: f => tellEngine("lendInput", f, "stdin"),
   mirror: (o, module, keys) => mirror(o, module, keys),
   noteStream: () => ($c_dyn_changes_builtin(), noteStream()),
   askForKeys: () => void $c_sys_note_keys(),
@@ -1357,6 +1362,11 @@ const SYSTEM = {
   hold(difference) {
     $c_dyn_changes_builtin();
     holds += numberOnly(difference);
+  },
+  /** The next turn must not skip its poll. */
+  awaitNextPoll() {
+    $c_dyn_changes_builtin();
+    quietUntil = 0;
   },
   /** Counts what may still call the program, even if it is not referenced. A top-level await waits for that. */
   expectEvents(difference) {

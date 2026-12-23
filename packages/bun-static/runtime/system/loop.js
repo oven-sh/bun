@@ -57,10 +57,28 @@ function serve(event, round) {
   if (round && watch.turns === Infinity) endedRound = round;
   return watch.turns < MAX_TURNS || round === endedRound;
 }
+const polling = {
+  /** The round that has fetched the batch, or zero if that was the poll of a turn. */
+  round: 0,
+  /** Changes with each poll of a turn, and each that finds nothing. */
+  count: 0,
+  hasImmediates: false,
+};
 $prelude.hooks.pollBatch = () => serve($sys.nextEvent(0, true));
+let isPollDue = false;
+$prelude.hooks.beforePoll = () => void ([isPollDue, polling.round] = [true, 0]);
 $prelude.pollWith((timeout, round, hasImmediates, onlyOfBatch) => {
-  if (!round) hasSent = false;
-  return serve($sys.nextEvent(timeout, onlyOfBatch || (hasSent && hasImmediates) || round === endedRound), round);
+  polling.hasImmediates = !!hasImmediates;
+  if (!round) [hasSent, isPollDue, polling.round] = [false, false, 0];
+  else if (round !== polling.round) {
+    const event = $sys.nextEvent(0, true);
+    if (event >= 0) return serve(event, round);
+    isPollDue ? (isPollDue = false) : (polling.round = round);
+  }
+  onlyOfBatch ||= (hasSent && hasImmediates) || round === endedRound;
+  const event = $sys.nextEvent(timeout, onlyOfBatch);
+  if (!onlyOfBatch && !(round && event >= 0)) polling.count = (polling.count + 1) | 0;
+  return serve(event, round);
 });
 
 const jobs = $prelude.newPrivateMap();
@@ -110,4 +128,4 @@ function inThread(callback, native, ...args) {
   $sys.startJob(jobCount, native, ...$prelude.elementsOf(args));
 }
 
-module.exports = { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, inThread, noteSent };
+module.exports = { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, inThread, noteSent, polling };

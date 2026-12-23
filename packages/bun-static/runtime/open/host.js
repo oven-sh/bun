@@ -545,7 +545,7 @@ function replayChanges() {
 let changesByName;
 let voidChanges = 0;
 function tellEngine(...change) {
-  engineLeads ? engine(...change) : keepChange($any(change));
+  return engineLeads ? engine(...change) : void keepChange($any(change));
 }
 const hasValue = d => !!d && $hasOwn(d, "value");
 function keepChange(change) {

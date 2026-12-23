@@ -35,6 +35,7 @@ class Pump {
   }
   start() {
     const source = this.#source;
+    source.feed?.noteSink?.();
     try {
       this.#lock = new Lock(source);
       source.markConsumed();

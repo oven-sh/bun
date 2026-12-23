@@ -63,15 +63,17 @@ function amendedBlob(real, part) {
     : [];
   return amended(real, mime.given, mime.given === mime.header, mime.isCustom, part.typeWasSet, part.facts, ...extent);
 }
-function realBlobOf(part) {
+function realBlobOf(part, file) {
   const { range, name, lastModified } = part;
-  const real = amendedBlob(range ? $inEngine("Bun.file")(range.store.target) : realBytesOf(part), part);
+  const real = amendedBlob(range ? (file ?? $inEngine("Bun.file")(range.store.target)) : realBytesOf(part), part);
   if (part.isFile) return constructInEngine(File, File, [[real], part.shownName ?? "", { lastModified }]);
   if (name !== undefined) real.name = name;
   return real;
 }
+const isInput = blob => storedPartOf(blob).range?.store.target === 0 && blob === require("./standardInput").blob;
 function makeRealBlob() {
-  return withOwnProperties(realBlobOf(storedPartOf(this)), this);
+  const file = isInput(this) ? $prelude.original("Bun.stdin") : undefined;
+  return withOwnProperties(realBlobOf(storedPartOf(this), file), this);
 }
 /** The program writes to its file, so the size that was asked for is out of date. */
 function forgetSize(blob) {
@@ -172,12 +174,11 @@ class Blob {
   stream(chunkSize = undefined) {
     if (this.#stream) return this.#stream;
     if (chunkSize != null && typeof chunkSize !== "number") return IN_ENGINE;
+    if (isInput(this)) return require("./standardInput").streamOfInput();
     const part = partOf(this);
     const source = part.source(chunkSize > 0 && chunkSize < 2 ** 51 ? Math.trunc(chunkSize) : 0);
     const stream = require("./readable").streamOf(source);
     const { range } = part;
-    if (range?.store.target === 0 && this === require("./standardInput").blob)
-      Object.assign(require("./standardInput"), { source, stream });
     const isOnlyOne = typeof range?.store.target === "number" && (!range.isSlice || range.sizeOnDisk() === undefined);
     return isOnlyOne ? (this.#stream = stream) : stream;
   }

@@ -1079,6 +1079,8 @@ A module that the program does not name is left to the engine, and so is a file 
 - **The classes of the web are thin, over states that the library uses directly:** `Fields` for `Headers`, `Body`, `Part` for `Blob`, and `Source` for `ReadableStream`. The public object of a state is only made when the program asks for it. A stream of known content stays a _feed_ until it has a reader, so whatever wants all of it takes it whole.
   Types, forms, `data:` URLs, decoders and compression streams use Bun's native code (`src/runtime/webcore/static_tier.rs`).
 - **The engine gets its own object for one of those,** once. A `Blob` is copied. An unread body, a feed, a form and both ports of a channel move, and their members then call the engine. A stream that has begun stays, and the engine's reads from it (`Mirror`). `test/system/web-members.js` compares the lists of members with Bun's.
+- **Stdin has one stream and one reader,** which `process.stdin`, the console and the engine share (`standardInput.js`). `fileReader.js` has to follow Bun's `FileReader`: when it reads decides which input is left for others. It also reads other pipes and devices.
+  Their locks pause and hold the reader, so these streams have no mirror. The engine gets a native stream that goes on where the static one is (`fileStream.js`).
 - **A server of `node:http` takes Bun's own path through its module.** `connections.js` and `responses.js` stand for uWS and the native handles, over the same parser of requests. So they have to follow changes to those.
   The parser lists the events of one request at a time, and never calls back. `serve.js` is on top of that server.
 - **`ws.js` is under Bun's own `ws`,** with Bun's reader of frames (`frames.js`, `static_frames.rs`).

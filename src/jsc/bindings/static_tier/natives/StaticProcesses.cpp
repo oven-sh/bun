@@ -48,7 +48,6 @@ bool CrashHandler__isCrashSignal(int);
 void bun_restore_stdio();
 int uv_tty_reset_mode();
 int getRSS(size_t*);
-int open_as_nonblocking_tty(int fd, int mode);
 }
 
 static char directory[PATH_MAX];
@@ -255,6 +254,7 @@ static Value interfaceAddresses()
 // Signals
 
 static int signalEnds[2] = { -1, -1 };
+static std::atomic<bool> hasNotedSignal;
 static struct sigaction earlierActions[32];
 static void noteSignal(int number, siginfo_t* info, void* context)
 {
@@ -267,6 +267,7 @@ static void noteSignal(int number, siginfo_t* info, void* context)
     int saved = errno;
     uint8_t byte = number;
     [[maybe_unused]] auto written = write(signalEnds[1], &byte, 1);
+    hasNotedSignal = true;
     errno = saved;
 }
 static bool isNoted(int number)
@@ -276,6 +277,8 @@ static bool isNoted(int number)
 }
 // It gets a byte for each signal.
 static int signalPipe() { return signalEnds[0] < 0 && pipe2(signalEnds, O_CLOEXEC | O_NONBLOCK) ? -errno : signalEnds[0]; }
+// Since the last call. This takes no call of the kernel.
+static bool hasHadSignal() { return hasNotedSignal && hasNotedSignal.exchange(false); }
 extern "C" bool Bun__AOT__isRecordingOrder();
 static void listenToSignal(unsigned number, bool listens)
 {
@@ -321,12 +324,6 @@ static int streamKind(int fd)
 static int duplicateStream(int fd)
 {
     return checked([&] { return fcntl(fd, F_DUPFD_CLOEXEC, 3); });
-}
-// A descriptor of its own for stdin, which the program may close.
-static int openInput()
-{
-    int fd = isatty(0) ? open_as_nonblocking_tty(0, O_RDONLY) : -1;
-    return fd > 0 ? fd : std::max(duplicateStream(0), 0);
 }
 static int setStreamBlocking(int fd, bool blocks)
 {
@@ -510,8 +507,8 @@ std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(startupVariable), STATIC_NATIVE(startupOptions), STATIC_NATIVE(invokedName), STATIC_NATIVE(errnoDescription), STATIC_NATIVE(changeDirectory),
         STATIC_NATIVE(swapUmask), STATIC_NATIVE(swapPriority), STATIC_NATIVE(processFact), STATIC_NATIVE(processGroups), STATIC_NATIVE(userEntry), STATIC_NATIVE(processUsage),
-        STATIC_NATIVE(kernelText), STATIC_NATIVE(openPressureTrigger), STATIC_NATIVE(interfaceAddresses), STATIC_NATIVE(signalPipe), STATIC_NATIVE(listenToSignal),
-        STATIC_NATIVE(sendSignal), STATIC_NATIVE(streamKind), STATIC_NATIVE(duplicateStream), STATIC_NATIVE(openInput), STATIC_NATIVE(setStreamBlocking), STATIC_NATIVE(writeStream), STATIC_NATIVE(streamKeep), STATIC_NATIVE(streamTakeKept),
+        STATIC_NATIVE(kernelText), STATIC_NATIVE(openPressureTrigger), STATIC_NATIVE(interfaceAddresses), STATIC_NATIVE(signalPipe), STATIC_NATIVE(hasHadSignal), STATIC_NATIVE(listenToSignal),
+        STATIC_NATIVE(sendSignal), STATIC_NATIVE(streamKind), STATIC_NATIVE(duplicateStream), STATIC_NATIVE(setStreamBlocking), STATIC_NATIVE(writeStream), STATIC_NATIVE(streamKeep), STATIC_NATIVE(streamTakeKept),
         STATIC_NATIVE(openTerminal), STATIC_NATIVE(resizeTerminal), STATIC_NATIVE(terminalFlags),
         STATIC_NATIVE(terminalSize), STATIC_NATIVE(terminalStateSize), STATIC_NATIVE(setTerminalMode), STATIC_NATIVE(sleepFor), STATIC_NATIVE(findProgram),
         STATIC_NATIVE(inputFileOf), STATIC_NATIVE(startChild), STATIC_NATIVE(childDescriptor), STATIC_NATIVE(reapChild), STATIC_NATIVE(awaitChild) };

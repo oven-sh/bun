@@ -176,7 +176,7 @@ template<typename T> struct Handles {
 using Offer = Function<JSC::JSValue(JSC::JSGlobalObject*)>;
 inline uint64_t offer(Offer&& make) { return Handles<Offer>::add(std::make_unique<Offer>(WTF::move(make))); }
 
-#define STATIC_NATIVE_AREAS(X) X(Loop) X(Files) X(Compression) X(Processes) X(Network) X(Utilities) X(Services) X(Servers) X(Web) X(Console) X(Modules) X(Intl) X(Databases) X(Crypto) X(KeyObjects) X(WebCrypto)
+#define STATIC_NATIVE_AREAS(X) X(Loop) X(Files) X(Compression) X(Processes) X(Network) X(Utilities) X(Services) X(Servers) X(Web) X(Console) X(Modules) X(Intl) X(Databases) X(Crypto) X(KeyObjects) X(WebCrypto) X(Input)
 #define X(area)                    \
     namespace area {               \
     std::span<const Native> all(); \
@@ -281,6 +281,16 @@ constexpr unsigned maxArguments = 16;
 Value call(unsigned number, Arguments);
 std::string_view nameOf(unsigned number);
 void describe();
+
+namespace Input {
+// As "claimInput" and "lendInput" in runtime/open/system.js.
+JSC::JSValue claim(JSC::JSGlobalObject*);
+JSC::JSValue lend(JSC::JSGlobalObject*, JSC::JSValue getStream);
+// Its "$bunNativePtr".
+JSC::JSValue handleOf(JSC::JSValue stream);
+// Takes a new native stream, whether it is disturbed, and the chunks that come before its own. Returns its handle.
+JSC::JSValue continueStream(JSC::JSGlobalObject*, JSC::CallFrame*);
+}
 
 // The static event loop as a guest of the engine's. Times are milliseconds of the monotonic clock.
 namespace Guest {

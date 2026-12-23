@@ -175,8 +175,11 @@ static std::span<const Listener> ownListeners() { return listeners ? listeners->
 // Whether a client has had an event since the last wait, and until when the earlier ones count.
 static bool turnHasTraffic;
 static uint64_t quietFrom;
+static uint32_t turns;
+static int64_t turnOfLoop() { return turns; }
 static void endTurn()
 {
+    turns++;
     if (std::exchange(turnHasTraffic, false))
         quietFrom = us_internal_coarse_ms() + afterTraffic;
 }
@@ -714,16 +717,10 @@ void awaitOutbox(int fd)
 }
 
 // What a pipe, a terminal or a socket has. That is empty at its end, and an errno on a failure.
-static Value readSome(int fd, bool isShared, bool isSocket, double limit)
+static Value readSome(int fd, bool isSocket)
 {
     auto chunk = roomForInput();
-    if (limit >= 1 && limit < chunk.size())
-        chunk = chunk.first(limit);
-    // Another process may have taken what was announced.
-    iovec whole { chunk.data(), chunk.size() };
-    int64_t count = isShared ? checked([&] { return syscall(SYS_preadv2, fd, &whole, 1, -1l, -1l, RWF_NOWAIT); }) : -ENOTSUP;
-    if (count == -ENOTSUP || count == -ENOSYS || count == -EPERM || count == -EINVAL)
-        count = checked([&] { return isSocket ? recv(fd, chunk.data(), chunk.size(), MSG_DONTWAIT) : read(fd, chunk.data(), chunk.size()); });
+    int64_t count = checked([&] { return isSocket ? recv(fd, chunk.data(), chunk.size(), MSG_DONTWAIT) : read(fd, chunk.data(), chunk.size()); });
     if (std::cmp_greater(count, keptRoom))
         roomIsDue = MonotonicTime::now() + 1_s;
     return count < 0 ? Value(count) : Value(Buffer(std::span<const uint8_t>(chunk.first(count))));
@@ -763,7 +760,7 @@ std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
         STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
-        STATIC_NATIVE(postToEngine), STATIC_NATIVE(takeFile) };
+        STATIC_NATIVE(postToEngine), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop) };
     return natives;
 }
 

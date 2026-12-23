@@ -1,0 +1,13 @@
+# a value that valueOf() parts from a Date keeps the site of the Date: a read off the Buffer is not listed, as off any view, and the list is a plain list
+# f1 = firstByte, f2 = firstItem
+# -- source: a-receiver-that-met-another-class-is-listed-by-its-own.js
+# function firstByte(input) { return input.valueOf()[0]; }
+# function firstItem(input) { return input.valueOf()[0]; }
+# sink(firstByte(Buffer.from([1, 2])), firstByte(new Date(0)));
+# sink(firstItem(new Date(0)), firstItem([1].slice().slice().slice()));
+# -- end of source
+# RUN: link
+# CHECK-NOT: receiver-as-made f1 v
+# CHECK: receiver-as-made f2 v
+# CHECK: plain-list f2 v
+# CHECK: receiver-unchanged f2 v

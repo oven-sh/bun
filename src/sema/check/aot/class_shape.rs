@@ -9,11 +9,11 @@ use super::class_stores::{
 };
 use super::queries::Queries;
 use crate::atom::{Atom, known};
-use crate::bind::decorator_metadata::is_legacy_decorated_member;
+use crate::bind::decorator_metadata::has_class_decorators;
 use crate::bind::{Bound, Decl, FnOwner, Parent, SymbolId};
 use crate::hir::{
-    self, ClassId, ClassSide, ExprId, ExprKind, Flags, FnId, FnKind, MemberId, MemberKind,
-    ModifierKind, PatKind, PropKey, TypeNodeId, has_body,
+    self, ClassId, ClassSide, ExprId, ExprKind, Flags, FnId, FnKind, MemberId, MemberKind, PatKind,
+    PropKey, TypeNodeId, has_body,
 };
 use crate::program::{FileId, Sym};
 use crate::types::TypeId;
@@ -565,12 +565,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             .iter()
             .all(|&(_, decl)| can_merge_with_class(decl));
         let (hir, bound) = (self.c.hir(class.file), self.c.bound(class.file));
-        let mut modifiers = hir[class.class].modifiers.iter();
-        let has_decorated_constructor = hir[class.class].members.iter().any(|member| {
-            hir[member].kind == MemberKind::Constructor && is_legacy_decorated_member(hir, member)
-        });
-        let is_decorated = has_decorated_constructor
-            || modifiers.any(|modifier| matches!(hir[modifier].kind, ModifierKind::Decorator(_)));
+        let is_decorated = has_class_decorators(hir, class.class);
         let is_stable = bound.is_stable_binding(bound.declared_symbol(Decl::Class(class.class)));
         (has_only_class_merges && !is_decorated && is_stable).then_some(class)
     }

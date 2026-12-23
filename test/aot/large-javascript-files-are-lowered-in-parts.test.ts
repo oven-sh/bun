@@ -144,6 +144,15 @@ if (process.argv.length > 99) for (const at of "b") list = list.filter(Boolean);
 console.log(new Keyed().q()); });
 `;
 
+// Only a function that begins at an even offset is divided.
+const neverMade = ` console.log(typeof function () {
+  "use strict";
+  function first(list) { return second(list) + list.length; }
+  function second(list) { return list[0]; }
+  return first;
+});
+`;
+
 describe.concurrent.skipIf(!!unsupported)("--aot-testing=LowersInParts", () => {
   test.each([
     ["modules in wrappers", wrapped],
@@ -151,6 +160,7 @@ describe.concurrent.skipIf(!!unsupported)("--aot-testing=LowersInParts", () => {
     ["hoisted functions beside initializers", hoisted],
     ["names that the code around a function gives it", named],
     ["a class with a computed field whose key comes from a list that loops fill", keyed],
+    ["declarations inside a function that is never made", neverMade],
     ["modules in wrappers, all in one function", `\n(function () {${wrapped}}).call(this);\n`],
     ["functions and classes of one function", `;(() => {${flat}})();\n`],
     ["names given inside one function", `;(() => {${flat}${named}})();\n`],

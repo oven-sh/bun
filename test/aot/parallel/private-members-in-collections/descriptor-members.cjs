@@ -1,4 +1,5 @@
 // STATISTIC: KnownHelperCalls >= 20
+// Under: --aot-testing=LowersInParts: the methods call the helpers that apply a descriptor, which another part declares
 // Private members as Babel 7.14 to 7.23 and SWC write them: descriptors in WeakMaps.
 function _classPrivateMethodInitSpec(obj, privateSet) { _checkPrivateRedeclaration(obj, privateSet); privateSet.add(obj); }
 function _classPrivateFieldInitSpec(obj, privateMap, value) { _checkPrivateRedeclaration(obj, privateMap); privateMap.set(obj, value); }

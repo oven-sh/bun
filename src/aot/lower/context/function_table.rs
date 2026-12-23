@@ -131,6 +131,10 @@ impl FileLowering<'_, '_, '_, '_> {
         self.fragment.function_key(function)
     }
 
+    pub(in crate::lower) fn has_function_header(&self, function: FunctionId) -> bool {
+        self.functions.header(function).is_some()
+    }
+
     pub(crate) fn function_header(&self, function: FunctionId) -> &Function {
         self.functions
             .header(function)

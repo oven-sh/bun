@@ -1789,6 +1789,11 @@ impl RecordBuilder<'_, '_, '_> {
                     graph.field_of_path(file, path)
                 });
                 let first = self.find_requested_module(project, exporter, export.name, binding);
+                // The engine goes from a CommonJS file to its facade only if the loader fills that.
+                let module = match graph.facade(module) {
+                    Some(facade) if !is_filled_by_loader(graph, facade) => facade,
+                    Some(_) | None => module,
+                };
                 generated::ModuleExport {
                     kind: ModuleExportKind::Namespace,
                     module: Some(input.id_of(project, module)),

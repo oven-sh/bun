@@ -106,16 +106,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     pub(super) fn ensure_container(&mut self, container: Container) -> ValueId {
-        if self.has_single_declaration(container) {
+        let holds_nothing_yet = container.ends_dead_zone && container.merged == container.binding;
+        if self.has_single_declaration(container) || holds_nothing_yet {
             let created = self.allocate_container(container);
             self.initialize_container(container, created);
             return created;
         }
         let merged = Binding::Symbol(container.merged);
-        if container.ends_dead_zone && container.merged == container.binding {
-            let undefined = self.builder.undefined();
-            scope::initialize_binding(self, merged, container.name, undefined);
-        }
         let current = self.get_binding(merged, container.name);
         let join = self.create_block();
         let object = self.builder.add_parameter(join, None);

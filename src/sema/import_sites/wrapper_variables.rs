@@ -42,6 +42,10 @@ fn find_filled_by_wrapper(
 }
 
 pub fn reads_what_wrapper_hands_in(hir: &File<'_>, bound: &Bound<'_>, variable: SymbolId) -> bool {
+    let mut redeclared = bound.runtime.redeclared_commonjs_variables().iter();
+    if !redeclared.any(|it| it.0 == variable) {
+        return false;
+    }
     let mut scopes = bound.scopes.iter();
     if bound.file_uses_arguments()
         || !bound.runtime.eval_scopes().is_empty()

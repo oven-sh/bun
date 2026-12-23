@@ -95,6 +95,33 @@ test.concurrent.skipIf(isWindows)(
   },
 );
 
+// UV_FS_O_TEMPORARY deletes the file when its last handle closes, so the open is a write. Only Windows has the flag.
+test.concurrent.skipIf(!isWindows)("an embedded file cannot be opened to be deleted on close", async () => {
+  using dir = tempDir("compile-embedded-root-delete-on-close", {
+    "asset.txt": "hello asset",
+    "main.ts": `
+      import fs from "node:fs";
+      import asset from "./asset.txt" with { type: "file" };
+      const code = (run: () => unknown) => { try { run(); return "fine"; } catch (error: any) { return error.code; } };
+      const flag = fs.constants.O_RDONLY | fs.constants.UV_FS_O_TEMPORARY;
+      console.log(JSON.stringify({
+        open: code(() => fs.closeSync(fs.openSync(asset, flag))),
+        readFile: code(() => fs.readFileSync(asset, { flag })),
+        readFileCreating: code(() => fs.readFileSync(asset, { flag: flag | fs.constants.O_CREAT })),
+        stillThere: fs.readFileSync(asset, "utf8"),
+      }));
+    `,
+  });
+  const executable = join(String(dir), "main.exe");
+  const build = await runCommand([bunExe(), "build", "--compile", "main.ts", "--outfile", executable], String(dir));
+  expect(build).toMatchObject({ exitCode: 0 });
+  expect(await runCommand([executable], String(dir))).toEqual({
+    stdout: `{"open":"EROFS","readFile":"EROFS","readFileCreating":"EROFS","stillThere":"hello asset"}\n`,
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 test.concurrent("Bun.file().text() reports a relative path as written inside the embedded root", async () => {
   using dir = tempDir("compile-embedded-root-error-path", {
     "asset.txt": "hello asset",

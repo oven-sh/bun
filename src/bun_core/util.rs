@@ -3727,9 +3727,6 @@ pub(crate) fn which<'a>(
 }
 
 // ── auto_reload_on_crash / reload_process group ───────────────────────────
-// Full body of `reloadProcess` depends on
-// `bun.spawn` (tier-4); the crash-handler only needs the flag + the
-// thread-coordination helpers + a best-effort POSIX `execve` path.
 use core::sync::atomic::{AtomicBool, Ordering as AOrdering};
 static AUTO_RELOAD_ON_CRASH: AtomicBool = AtomicBool::new(false);
 static RELOAD_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
@@ -3790,10 +3787,56 @@ pub enum OnReloadFailure {
     Exit,
 }
 
-/// Port of `bun.reloadProcess`.
-/// `on_before_reload_process_posix` clears CLOEXEC on stdio/IPC and resets caught signal
-/// dispositions on all POSIX; the close_range sweep is Linux/BSD only.
+#[cfg(target_os = "macos")]
+bun_dispatch::declare_linked! {
+    /// Defined in `bun_spawn_sys`, which depends on this crate.
+    unsafe fn __bun_spawn_sys_exec_for_reload(
+        path: *const core::ffi::c_char,
+        argv: *const *const core::ffi::c_char,
+        envp: *const *const core::ffi::c_char,
+    );
+}
+
+/// Which descriptors of this process stay open in the image that an `execve` starts.
+#[cfg(unix)]
+#[repr(u8)]
+#[derive(Clone, Copy)]
+enum DescriptorsAtExec {
+    /// Stdio, the IPC channel and what this process inherited.
+    KeepInherited,
+    /// Stdio and the IPC channel. Every other descriptor is marked close-on-exec.
+    KeepStdioAndIpc,
+}
+
+// c-bindings.cpp
+#[cfg(unix)]
+unsafe extern "C" {
+    safe fn bun_set_descriptors_at_exec(descriptors: DescriptorsAtExec);
+    /// Resets the caught signal dispositions and empties the signal mask.
+    safe fn on_before_reload_process_posix();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReloadCaller {
+    Runtime,
+    CrashHandler,
+}
+
+/// Replaces this process with one that runs the same command line. The new image keeps stdin, stdout, stderr and
+/// the IPC channel, and no other descriptor: on macOS `posix_spawn` closes the rest in the kernel
+/// (`POSIX_SPAWN_SETEXEC | POSIX_SPAWN_CLOEXEC_DEFAULT`), elsewhere `bun_set_descriptors_at_exec` marks them
+/// close-on-exec before `execve`.
 pub fn reload_process(clear_terminal: bool, on_failure: OnReloadFailure) {
+    reload_process_impl(clear_terminal, on_failure, ReloadCaller::Runtime);
+}
+
+/// `reload_process` for the crash handler. The crash can have interrupted the system allocator, which the file
+/// actions and attributes of `posix_spawn` allocate from, so on macOS too this marks the descriptors and calls `execve`.
+pub fn reload_process_after_crash() {
+    reload_process_impl(false, OnReloadFailure::Return, ReloadCaller::CrashHandler);
+}
+
+fn reload_process_impl(clear_terminal: bool, on_failure: OnReloadFailure, caller: ReloadCaller) {
     // Exactly one thread may perform the reload: the JS thread and the watcher's grace-window
     // fallback can both reach here, and concurrent execve prep crashes on musl. The swap elects a
     // winner; a loser parks or returns. A thread that already owns the reload may re-enter.
@@ -3815,6 +3858,7 @@ pub fn reload_process(clear_terminal: bool, on_failure: OnReloadFailure) {
 
     #[cfg(windows)]
     {
+        let _ = caller;
         // Signal the watcher-manager parent via magic exit code.
         use crate::windows_sys::kernel32::{GetCurrentProcess, GetLastError, TerminateProcess};
         // = 3224497970. Parent
@@ -3841,12 +3885,11 @@ pub fn reload_process(clear_terminal: bool, on_failure: OnReloadFailure) {
     // SAFETY: FFI calls receive only locally-built NUL-terminated argv/envp arrays; on success
     // `execve` never returns, on failure errno is read. No borrowed Rust state observed after.
     unsafe {
-        {
-            unsafe extern "C" {
-                safe fn on_before_reload_process_posix(close_inherited_fds: bool);
-            }
-            on_before_reload_process_posix(true);
+        let spawns = cfg!(target_os = "macos") && caller == ReloadCaller::Runtime;
+        if !spawns {
+            bun_set_descriptors_at_exec(DescriptorsAtExec::KeepStdioAndIpc);
         }
+        on_before_reload_process_posix();
 
         // We clone argv so that the memory address isn't the same as the libc one.
         let args = RESTART_ARGUMENTS
@@ -3875,6 +3918,13 @@ pub fn reload_process(clear_terminal: bool, on_failure: OnReloadFailure) {
         // we must clone selfExePath in case argv[0] was not an absolute path
         let exec_path = self_exe_path().expect("unreachable");
 
+        #[cfg(target_os = "macos")]
+        if spawns {
+            __bun_spawn_sys_exec_for_reload(exec_path.as_ptr(), newargv.as_ptr(), envp.as_ptr());
+            // `posix_spawn` has no file action for a descriptor numbered OPEN_MAX or more, and fails when
+            // another thread closes a descriptor that an action names. `execve` has neither limit.
+            bun_set_descriptors_at_exec(DescriptorsAtExec::KeepStdioAndIpc);
+        }
         libc::execve(
             exec_path.as_ptr(),
             newargv.as_ptr().cast(),
@@ -3897,7 +3947,7 @@ pub fn reload_process(clear_terminal: bool, on_failure: OnReloadFailure) {
     {
         // Bun only targets POSIX + Windows; any other target
         // is a build-time error, not a runtime panic.
-        let _ = (clear_terminal, on_failure);
+        let _ = (clear_terminal, on_failure, caller);
         compile_error!("unsupported platform for reload_process");
     }
 }
@@ -3905,9 +3955,6 @@ pub fn reload_process(clear_terminal: bool, on_failure: OnReloadFailure) {
 /// Replaces this process with Bun run with `args`.
 #[cfg(unix)]
 pub fn exec_self(args: &[&[u8]], keep_open: Option<Fd>) -> i32 {
-    unsafe extern "C" {
-        safe fn on_before_reload_process_posix(close_inherited_fds: bool);
-    }
     let mut argv: Vec<ZBox> = Vec::with_capacity(args.len() + 1);
     argv.push(ZBox::from_bytes(
         argv_storage().first().map_or(&b"bun"[..], ZBox::as_bytes),
@@ -3916,7 +3963,8 @@ pub fn exec_self(args: &[&[u8]], keep_open: Option<Fd>) -> i32 {
     let mut pointers: Vec<*const core::ffi::c_char> = argv.iter().map(|z| z.as_ptr()).collect();
     pointers.push(core::ptr::null());
     let exec_path = self_exe_path().expect("unreachable").as_ptr();
-    on_before_reload_process_posix(false);
+    bun_set_descriptors_at_exec(DescriptorsAtExec::KeepInherited);
+    on_before_reload_process_posix();
     // SAFETY: `pointers` is a null-terminated array of NUL-terminated strings that outlive the call, `environ` is the
     // process's own, and `fcntl` takes no pointer.
     unsafe {

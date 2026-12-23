@@ -1239,7 +1239,7 @@ mod draft {
 
                     bun_removable_features::removable_body!(HotReload, Abort, {
                         IS_RELOADING_PROCESS.store(true, Ordering::Relaxed);
-                        bun_core::reload_process(false, bun_core::OnReloadFailure::Return);
+                        bun_core::reload_process_after_crash();
                     });
                 }
             }

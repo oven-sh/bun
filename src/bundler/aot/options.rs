@@ -102,7 +102,7 @@ fn report_unsupported_options(options: &BundleOptions<'_>, log: &Log) -> bool {
         source_map: _, minify_whitespace: _, minify_syntax: _, is_library: _, minify_identifiers: _,
         minify_restructure: _,
         keep_names: _, css_chunking: _, css_target: _, code_splitting: _, split_require: _, min_chunk_size: _,
-        fold_chunks: _, module_preload: _, react_fast_refresh: _, emit_dce_annotations: _,
+        fold_chunks: _, drop_redundant_imports: _, module_preload: _, react_fast_refresh: _, emit_dce_annotations: _,
         tree_shaking: _, tree_shaking_override: _, dead_code_elimination: _, inlining: _,
         optimize_imports: _, out_extensions: _, compile_mode: _, production: _, env: _,
         origin: _, output_dir: _, output: _, destination: _, no_bundle_trivia: _, preserve_extensions: _,

@@ -1059,6 +1059,7 @@ pub(crate) struct LinkerOptions<'l> {
     /// See `merge_small_chunks`.
     pub(crate) min_chunk_size: u64,
     pub(crate) fold_chunks: bool,
+    pub(crate) drop_redundant_imports: bool,
     pub(crate) entry_naming_has_hash: bool,
     pub(crate) module_preload: bool,
     pub(crate) source_maps: SourceMapOption,
@@ -1111,6 +1112,7 @@ impl<'l> LinkerOptions<'l> {
                 .min_chunk_size
                 .unwrap_or_else(|| crate::options::default_min_chunk_size(options.target)),
             fold_chunks: options.fold_chunks,
+            drop_redundant_imports: options.drop_redundant_imports,
             entry_naming_has_hash: crate::options::path_template_needs(
                 &options.entry_naming,
                 crate::options::PlaceholderField::Hash,

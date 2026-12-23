@@ -46,6 +46,9 @@ impl Framework {
         out.options.out_extensions = bun_collections::StringHashMap::new();
         out.options.hot_module_reloading = mode == Mode::Development;
         out.options.code_splitting = mode != Mode::Development;
+        // The chunks stay in memory, and its loader finishes the shorter of two pending
+        // `import()`s first.
+        out.options.drop_redundant_imports = false;
 
         // force disable filesystem output, even though bundle_v2
         // is special cased to return before that code is reached.

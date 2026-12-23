@@ -656,6 +656,83 @@ describe("bundler", () => {
       });
     }
 
+    // The chunk of first.ts and second.ts imports leaf.ts's. Without bytecode an executable loads one level of imports
+    // per turn of the event loop: page1 would be a level deeper than page4 and finish loading after it, were it not
+    // for its own import of leaf.ts's chunk.
+    for (const bytecode of [false, true]) {
+      const page = `import { a } from "./first.ts"; import { b } from "./second.ts"; console.log(a, b);`;
+      itBundled(`compile/splitting/RedundantBareImport-${bytecode ? "bytecode" : "source"}`, {
+        compile: true,
+        splitting: true,
+        bytecode,
+        format: "esm",
+        metafile: true,
+        files: {
+          "/entry.ts": /* js */ `
+            await Promise.all([import("./page1.ts"), import("./page4.ts")]);
+            globalThis.routes = () => [import("./page2.ts"), import("./page3.ts"), import("./page5.ts")];
+          `,
+          "/page1.ts": page,
+          "/page2.ts": page,
+          "/page3.ts": `import { c } from "./leaf.ts"; console.log(c);`,
+          "/page4.ts": `import { d } from "./other.ts"; console.log(d);`,
+          "/page5.ts": `import { d } from "./other.ts"; console.log(d);`,
+          "/first.ts": `console.log("first"); export const a = 1;`,
+          "/second.ts": `import { c } from "./leaf.ts"; console.log("second"); export const b = c + 1;`,
+          "/leaf.ts": `console.log("leaf"); export const c = 2;`,
+          "/other.ts": `console.log("other"); export const d = 4;`,
+        },
+        onAfterBundle(api) {
+          const outputs = Object.values<any>(JSON.parse(api.readFile("/metafile.json")).outputs);
+          expect(outputs.find(output => output.entryPoint?.endsWith("page1.ts")).imports).toHaveLength(
+            bytecode ? 1 : 2,
+          );
+        },
+        run: { stdout: "leaf\nfirst\nsecond\n1 3\nother\n4" },
+      });
+    }
+
+    // The lazy chunks are laid out in the order in which the walk of the static imports finds their import().
+    // With bytecode a bare import goes only where a chunk above it has evaluated its chunk, which moves none of
+    // them: t3 keeps its imports of the chunks of s0.ts and s1.ts, though the chunk of s2.ts loads them.
+    itBundled("compile/splitting/LazyChunksLaidOutAsWithEveryBareImport", {
+      compile: true,
+      splitting: true,
+      bytecode: true,
+      format: "esm",
+      metafile: true,
+      files: {
+        "/entry.ts": /* js */ `
+          console.log("mark:entry");
+          globalThis.targets = [() => import("./t3"), () => import("./t2"), () => import("./t1"), () => import("./t0")];
+        `,
+        ...Object.fromEntries(
+          [0, 1, 2, 3].flatMap(i => [
+            [`/t${i}.ts`, `import "./s${i}"; console.log("mark:t${i}");`],
+            [
+              `/s${i}.ts`,
+              (i ? `import { x as y } from "./s${i - 1}"; export const x = y + 1;` : `export const x = 1;`) +
+                `console.log("mark:s${i}"); globalThis.lazy${i} = () => import("./l${i}");`,
+            ],
+            [`/l${i}.ts`, `console.log("mark:l${i}");`],
+          ]),
+        ),
+      },
+      run: { stdout: "mark:entry" },
+      onAfterBundle(api) {
+        const outputs = Object.values<any>(JSON.parse(api.readFile("/metafile.json")).outputs);
+        const t3 = outputs.find(output => output.entryPoint?.endsWith("t3.ts"));
+        expect(t3.imports.filter((record: any) => record.kind === "import-statement")).toHaveLength(3);
+        const payload = readFileSync(api.outfile);
+        const names = ["entry", ...[0, 1, 2, 3].flatMap(i => [`t${i}`, `s${i}`, `l${i}`])];
+        const order = names
+          .map(name => ({ name, offset: payload.lastIndexOf(`mark:${name}"`, undefined, "latin1") }))
+          .sort((a, b) => a.offset - b.offset)
+          .map(mark => mark.name);
+        expect(order).toEqual(["entry", "s0", "t0", "s1", "s2", "s3", "t3", "t2", "t1", "l0", "l3", "l1", "l2"]);
+      },
+    });
+
     // A chunk that is only linked statically has no module namespace object.
     itBundled("compile/splitting/NamespaceObjectsOnlyForImportedChunks", {
       compile: true,

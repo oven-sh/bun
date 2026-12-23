@@ -151,6 +151,8 @@ pub(crate) mod js_bundler {
         pub(crate) min_chunk_size: Option<u64>,
         /// `foldChunksForTesting`, read only where `bun:internal-for-testing` resolves: see `BundleOptions::fold_chunks`.
         pub(crate) fold_chunks: bool,
+        /// `dropRedundantImportsForTesting`, read like `foldChunksForTesting`: see `BundleOptions::drop_redundant_imports`.
+        pub(crate) drop_redundant_imports: bool,
         pub(crate) module_preload: bool,
         /// `check`: `BundleOptions::type_check`.
         pub(crate) check: Option<options::TypeCheck>,
@@ -231,6 +233,7 @@ pub(crate) mod js_bundler {
                 css_target: None,
                 min_chunk_size: None,
                 fold_chunks: true,
+                drop_redundant_imports: true,
                 module_preload: true,
                 check: None,
                 runs_external_code: false,
@@ -1390,11 +1393,17 @@ pub(crate) mod js_bundler {
                 }
                 this.dts = dts;
             }
-            if bun_jsc::module_loader::is_allowed_to_use_internal_testing_apis()
-                && let Some(fold_chunks) =
+            if bun_jsc::module_loader::is_allowed_to_use_internal_testing_apis() {
+                if let Some(fold_chunks) =
                     config.get_boolean_loose(global_this, "foldChunksForTesting")?
-            {
-                this.fold_chunks = fold_chunks;
+                {
+                    this.fold_chunks = fold_chunks;
+                }
+                if let Some(drop_redundant_imports) =
+                    config.get_boolean_loose(global_this, "dropRedundantImportsForTesting")?
+                {
+                    this.drop_redundant_imports = drop_redundant_imports;
+                }
             }
 
             if let Some(min_chunk_size) =

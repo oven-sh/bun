@@ -751,6 +751,21 @@ The renamed symbols are then used during final code generation to produce output
 - Sets up cross-chunk binding code
 - Handles dynamic imports across chunks
 - Manages chunk metadata for dependency resolution
+- Gives an entry point's chunk a bare `import` of each chunk with its entry bit that runs something when loaded (`inert_chunks`) and that its other imports do not evaluate at the same point (`redundantBareImports.rs`)
+
+#### `redundantBareImports.rs`
+
+**Purpose**: Decides which chunks the chunk of an `import()` target imports bare. esbuild imports every chunk with the entry bit; for server-side chunks Bun leaves out the ones whose import changes nothing in one load of the entry point.
+
+**Key functions**:
+
+- Replays the list of imports of the entry point's chunk as the module loader walks it, depth first, and drops a bare import when a chunk above it has evaluated its chunk, or when the next import that stays evaluates that chunk first and then the rest in the order of the list. The walk reads the imports of the chunks that the entry point reaches. It gives up, and the list stays whole, past 32 of them for each bare import that could go (and 256 more): an entry point with one such import above a chunk with thousands is not worth it
+- Does not keep which of two `import()`s that are pending together is evaluated first: a loader that takes one level of imports per turn (Node.js) finishes the shorter list sooner
+- Keeps the whole list of an entry point that the user named: code that the linker does not see (an external module, a `require()` of a computed path) can load its output file while a chunk that it imports is at its own imports
+- Finds the chunks that a split `require()` can evaluate before it returns: its target and what the target leads to through `import`, `require()` and `import()` (Bun evaluates an `import()` made while a `require()` is loading at once). Such a chunk can be evaluated while a chunk that it imports, or that imports it, is at its own imports. Its bare import stays where a chunk above has evaluated it, and no import takes the place of one above it across such a chunk
+- Keeps the bare import of a chunk that may be suspended at a top-level `await`. A chunk that imports an external module counts as one once any bundled file can await: that file can pass on an `import()` of a chunk that needs the module, which Bun then evaluates without the chunks in line for it
+- Keeps a chunk at 250 levels or less in the loader's walk (Node.js walks the imports recursively), so in a chain of chunks an entry point keeps one bare import in 249
+- Leaves chunks for the browser alone (the imports are how a browser finds what to fetch), and `--compile` without `--bytecode` and `bun build --app`, where the chunks are not files; with `--bytecode` only the first rule applies, because `chunk_load_order` lays out the lazy chunks by the walk
 
 #### `findAllImportedPartsInJSOrder.rs`
 

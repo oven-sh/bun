@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::LinkerContext;
 use crate::js_meta;
+use crate::linker_context::redundant_bare_imports::RedundantBareImports;
 use crate::linker_context_mod::{ChunkMeta, ChunkMetaMap, debug};
 use crate::linker_graph::is_external_dynamic_import;
 use crate::{
@@ -312,8 +313,12 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
 /// Chunks an entry point need not import when it uses nothing from them:
 /// loading one runs nothing, and neither does anything its files statically
 /// import (which may live in a chunk the entry would otherwise only have
-/// reached, in order, through this one).
-fn inert_chunks(c: &LinkerContext, chunks: &[Chunk]) -> Result<AutoBitSet, bun_alloc::AllocError> {
+/// reached, in order, through this one). Also returns the JavaScript chunk
+/// of each file (`u32::MAX`: none).
+fn inert_chunks(
+    c: &LinkerContext,
+    chunks: &[Chunk],
+) -> Result<(AutoBitSet, Vec<u32>), bun_alloc::AllocError> {
     let mut chunk_of_file = vec![u32::MAX; c.graph.files.len()];
     let mut inert = AutoBitSet::init_empty(chunks.len())?;
     for (chunk_index, chunk) in chunks.iter().enumerate() {
@@ -330,7 +335,7 @@ fn inert_chunks(c: &LinkerContext, chunks: &[Chunk]) -> Result<AutoBitSet, bun_a
         }
     }
     if inert.count() == 0 {
-        return Ok(inert);
+        return Ok((inert, chunk_of_file));
     }
 
     // Other chunks each still-inert chunk's files statically import from.
@@ -384,9 +389,31 @@ fn inert_chunks(c: &LinkerContext, chunks: &[Chunk]) -> Result<AutoBitSet, bun_a
             }
         }
         if !changed {
-            return Ok(inert);
+            return Ok((inert, chunk_of_file));
         }
     }
+}
+
+/// Calls `each` with every JavaScript chunk that has the entry bit of the
+/// entry point of chunk `chunk_index` and that the chunk does not import yet.
+pub(crate) fn for_each_bare_import(
+    chunks: &[Chunk],
+    chunk_index: usize,
+    mut each: impl FnMut(usize) -> Result<(), bun_alloc::AllocError>,
+) -> Result<(), bun_alloc::AllocError> {
+    let chunk = &chunks[chunk_index];
+    let entry_point_id = chunk.entry_point.entry_point_id() as usize;
+    let imported = &chunk.content.javascript().imports_from_other_chunks;
+    for (other_chunk_index, other) in chunks.iter().enumerate() {
+        if other_chunk_index != chunk_index
+            && matches!(other.content, chunk::Content::Javascript(_))
+            && other.entry_bits.is_set(entry_point_id)
+            && !imported.contains(&(other_chunk_index as u32))
+        {
+            each(other_chunk_index)?;
+        }
+    }
+    Ok(())
 }
 
 fn compute_cross_chunk_dependencies_with_chunk_metas(
@@ -394,8 +421,6 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
     chunks: &mut [Chunk],
     chunk_metas: &mut [ChunkMeta],
 ) -> Result<(), bun_alloc::AllocError> {
-    let mut inert: Option<AutoBitSet> = None;
-
     // Mark imported symbols as exported in the chunk from which they are declared
     // The loop body also indexes chunk_metas[other_chunk_index] /
     // chunks[other_chunk_index], so iterate by index and re-borrow per access.
@@ -450,44 +475,71 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
                 }
             }
         }
+    }
+
+    // Every chunk now has the imports that bind something, and only an entry
+    // point's chunk gets more. `RedundantBareImports` reads the lists of the
+    // others, and of an entry point's chunk only the imports that bind
+    // something: the rest follows from its entry bit.
+    let mut inert: Option<(AutoBitSet, Vec<u32>)> = None;
+    let mut redundant: Option<RedundantBareImports> = None;
+    let mut bare_imports: Vec<u32> = Vec::new();
+    let mut evaluation_rank: Vec<u32> = vec![u32::MAX; chunks.len()];
+    for chunk_index in 0..chunks.len() {
+        if !matches!(chunks[chunk_index].content, chunk::Content::Javascript(_)) {
+            continue;
+        }
 
         // If this is an entry point, make sure we import all chunks belonging to
         // this entry point, even if there are no imports. We need to make sure
         // these chunks are evaluated for their side effects too.
         if chunks[chunk_index].entry_point.is_entry_point() {
-            let entry_point_id = chunks[chunk_index].entry_point.entry_point_id();
-            for other_chunk_index in 0..chunks.len() {
-                if other_chunk_index == chunk_index
-                    || !matches!(
-                        chunks[other_chunk_index].content,
-                        chunk::Content::Javascript(_)
-                    )
-                {
-                    continue;
-                }
-
-                if !chunks[other_chunk_index]
-                    .entry_bits
-                    .is_set(entry_point_id as usize)
-                    || chunks[chunk_index]
-                        .content
-                        .javascript()
-                        .imports_from_other_chunks
-                        .contains(&(other_chunk_index as u32))
-                {
-                    continue;
-                }
+            bare_imports.clear();
+            for_each_bare_import(chunks, chunk_index, |other_chunk_index| {
                 // Nothing is used from it; skip it if loading it runs nothing.
-                let inert = match &inert {
+                let (inert, _) = match &inert {
                     Some(inert) => inert,
                     None => inert.insert(inert_chunks(c, chunks)?),
                 };
-                if inert.is_set(other_chunk_index) {
-                    continue;
+                if !inert.is_set(other_chunk_index) {
+                    bare_imports.push(other_chunk_index as u32);
                 }
-                let js = chunks[chunk_index].content.javascript_mut();
+                Ok(())
+            })?;
+
+            // Or if another import of this chunk evaluates it at the same point.
+            if let Some((inert, chunk_of_file)) = &inert
+                && !bare_imports.is_empty()
+                && let bindings = &chunks[chunk_index]
+                    .content
+                    .javascript()
+                    .imports_from_other_chunks
+                && bare_imports.len() + bindings.count() > 1
+                && RedundantBareImports::applies_to(c, &chunks[chunk_index])
+            {
+                let redundant = match &mut redundant {
+                    Some(redundant) => redundant,
+                    None => redundant.insert(RedundantBareImports::new(
+                        c,
+                        chunks,
+                        chunk_metas,
+                        chunk_of_file,
+                        &mut evaluation_rank,
+                    )),
+                };
+                redundant.remove_from(
+                    c,
+                    chunks,
+                    inert,
+                    chunk_index,
+                    &mut evaluation_rank,
+                    &mut bare_imports,
+                );
+            }
+            let js = chunks[chunk_index].content.javascript_mut();
+            for &other_chunk_index in &bare_imports {
                 js.imports_from_other_chunks
-                    .entry(other_chunk_index as u32)
+                    .entry(other_chunk_index)
                     .or_default();
             }
         }
@@ -593,7 +645,6 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
     {
         debug!("Generating cross-chunk imports");
         let mut order: Vec<u32> = Vec::new();
-        let mut evaluation_rank: Vec<u32> = vec![u32::MAX; chunks.len()];
         // We move the per-chunk fields we
         // mutate (`imports_from_other_chunks`, `cross_chunk_imports`) out via `take`, drop
         // the `chunk` borrow, hand the whole `chunks` slice to `sort_cross_chunk_imports`
@@ -626,6 +677,12 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
             );
             for &other in reached.iter() {
                 evaluation_rank[other as usize] = u32::MAX;
+            }
+            #[cfg(debug_assertions)]
+            if let Some(redundant) = &redundant {
+                let keys = imports_from_other_chunks.keys();
+                let emitted: Vec<u32> = order.iter().map(|&index| keys[index as usize]).collect();
+                redundant.debug_assert_order(chunks, chunk_index, &emitted);
             }
             for &index in &order {
                 match c.options.output_format {
@@ -679,6 +736,9 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
             repr.imports_from_other_chunks = imports_from_other_chunks;
             chunks[chunk_index].cross_chunk_imports = cross_chunk_imports;
         }
+    }
+    if let Some(redundant) = &redundant {
+        redundant.log_counts();
     }
 
     Ok(())

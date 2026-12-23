@@ -1,0 +1,119 @@
+------------------
+{ printWidth: 40 }
+------------------
+<script setup lang="ts">
+const Grid = styled.div(
+  ({ gridSize }) => css`
+    display: grid;
+    grid-template-columns: max-content repeat(
+        ${gridSize},
+        minmax(180px, 400px)
+      );
+  `,
+);
+
+const f = (x) =>
+  styled(x)<{
+    d: number;
+  }>``;
+
+const Text = styled.div`
+  @media (min-width: ${FIRST_BREAKPOINT}px) and (max-width: ${
+      SECOND_BREAKPOINT - 1
+    }px) {
+    max-width: 380px;
+  }
+`;
+
+it.each`
+  state | read
+  ${"a"} | ${() => {
+    throw new Error("boom");
+  }}
+`("works when $state", ({ read }) => {
+  read();
+});
+</script>
+
+<template>
+  <div></div>
+</template>
+
+------------------
+{ printWidth: 80 }
+------------------
+<script setup lang="ts">
+const Grid = styled.div(
+  ({ gridSize }) => css`
+    display: grid;
+    grid-template-columns: max-content repeat(
+        ${gridSize},
+        minmax(180px, 400px)
+      );
+  `,
+);
+
+const f = (x) =>
+  styled(x)<{
+    d: number;
+  }>``;
+
+const Text = styled.div`
+  @media (min-width: ${FIRST_BREAKPOINT}px) and (max-width: ${
+      SECOND_BREAKPOINT - 1
+    }px) {
+    max-width: 380px;
+  }
+`;
+
+it.each`
+  state | read
+  ${"a"} | ${() => {
+    throw new Error("boom");
+  }}
+`("works when $state", ({ read }) => {
+  read();
+});
+</script>
+
+<template>
+  <div></div>
+</template>
+
+-------------------
+{ printWidth: 100 }
+-------------------
+<script setup lang="ts">
+const Grid = styled.div(
+  ({ gridSize }) => css`
+    display: grid;
+    grid-template-columns: max-content repeat(${gridSize}, minmax(180px, 400px));
+  `,
+);
+
+const f = (x) =>
+  styled(x)<{
+    d: number;
+  }>``;
+
+const Text = styled.div`
+  @media (min-width: ${FIRST_BREAKPOINT}px) and (max-width: ${SECOND_BREAKPOINT - 1}px) {
+    max-width: 380px;
+  }
+`;
+
+it.each`
+  state | read
+  ${"a"} | ${() => {
+    throw new Error("boom");
+  }}
+`("works when $state", ({ read }) => {
+  read();
+});
+</script>
+
+<template>
+  <div></div>
+</template>
+
+===================== End =====================

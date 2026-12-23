@@ -226,20 +226,44 @@ pub(crate) fn join<'a>(separator: &Doc<'a>, docs: Vec<Doc<'a>>) -> Vec<Doc<'a>> 
 
 /// Does what Prettier's `textToDoc` does to an embedded language's document: `stripTrailingHardline(cleanDoc(doc))`.
 pub(crate) fn text_to_doc(doc: Doc<'_>) -> Result<Doc<'_>, FormatError> {
+    text_to_doc_with(doc, FillOfOne::IsItsItem)
+}
+
+/// What a `fill` with one item is after [`text_to_doc_with`].
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum FillOfOne {
+    /// `cleanDoc`: the item. What is in it is measured with what comes after it on the line.
+    IsItsItem,
+    /// Still a `fill`, whose item is measured on its own.
+    StaysAFill,
+}
+
+/// [`text_to_doc`], with a say in what `cleanDoc` makes of a `fill` with one item.
+pub(crate) fn text_to_doc_with(
+    doc: Doc<'_>,
+    fill_of_one: FillOfOne,
+) -> Result<Doc<'_>, FormatError> {
     let stack = Stack::new();
-    let doc = strip_trailing_hardline(clean(doc, &stack), &stack);
+    let doc = match fill_of_one {
+        FillOfOne::IsItsItem => clean::<false>(doc, &stack),
+        FillOfOne::StaysAFill => clean::<true>(doc, &stack),
+    };
+    let doc = strip_trailing_hardline(doc, &stack);
     match stack.ran_out() {
         true => Err(FormatError::NestedTooDeeply),
         false => Ok(doc),
     }
 }
 
-/// Prettier's `cleanDoc`: flattens nested arrays, drops empty strings and merges adjacent strings.
-fn clean<'a>(mut doc: Doc<'a>, stack: &Stack) -> Doc<'a> {
+/// Prettier's `cleanDoc`: flattens nested arrays, drops empty strings and merges adjacent strings. With
+/// `FILL_OF_ONE_STAYS`, a `fill` with one item isn't replaced by that item: [`FillOfOne::StaysAFill`].
+fn clean<'a, const FILL_OF_ONE_STAYS: bool>(mut doc: Doc<'a>, stack: &Stack) -> Doc<'a> {
     if !stack.has_room() {
         return doc;
     }
-    let wrap = |contents: &mut Doc<'a>, wrapper: fn(Box<Doc<'a>>) -> Doc<'a>| match clean(
+    let wrap = |contents: &mut Doc<'a>, wrapper: fn(Box<Doc<'a>>) -> Doc<'a>| match clean::<
+        FILL_OF_ONE_STAYS,
+    >(
         contents.take(),
         stack,
     ) {
@@ -250,11 +274,11 @@ fn clean<'a>(mut doc: Doc<'a>, stack: &Stack) -> Doc<'a> {
         Doc::Fill(parts) => {
             let mut parts: Vec<Doc<'a>> = std::mem::take(parts)
                 .into_iter()
-                .map(|part| clean(part, stack))
+                .map(|part| clean::<FILL_OF_ONE_STAYS>(part, stack))
                 .collect();
             match parts.len() {
                 _ if parts.iter().all(Doc::is_empty_text) => Doc::EMPTY,
-                1 => parts.swap_remove(0),
+                1 if !FILL_OF_ONE_STAYS => parts.swap_remove(0),
                 _ => Doc::Fill(parts),
             }
         }
@@ -265,7 +289,7 @@ fn clean<'a>(mut doc: Doc<'a>, stack: &Stack) -> Doc<'a> {
             is_conditional,
         } => {
             let (should_break, id, is_conditional) = (*should_break, *id, *is_conditional);
-            match clean(contents.take(), stack) {
+            match clean::<FILL_OF_ONE_STAYS>(contents.take(), stack) {
                 contents
                     if contents.is_empty_text() && !should_break && id == 0 && !is_conditional =>
                 {
@@ -286,7 +310,7 @@ fn clean<'a>(mut doc: Doc<'a>, stack: &Stack) -> Doc<'a> {
             }
         }
         Doc::Indent(contents) => wrap(contents, Doc::Indent),
-        Doc::Align(width, contents) => match clean(contents.take(), stack) {
+        Doc::Align(width, contents) => match clean::<FILL_OF_ONE_STAYS>(contents.take(), stack) {
             contents if contents.is_empty_text() => Doc::EMPTY,
             contents => Doc::Align(*width, Box::new(contents)),
         },
@@ -299,8 +323,8 @@ fn clean<'a>(mut doc: Doc<'a>, stack: &Stack) -> Doc<'a> {
             flat_contents,
             group_id,
         } => match (
-            clean(break_contents.take(), stack),
-            clean(flat_contents.take(), stack),
+            clean::<FILL_OF_ONE_STAYS>(break_contents.take(), stack),
+            clean::<FILL_OF_ONE_STAYS>(flat_contents.take(), stack),
         ) {
             (break_contents, flat_contents)
                 if break_contents.is_empty_text() && flat_contents.is_empty_text() =>
@@ -323,7 +347,7 @@ fn clean<'a>(mut doc: Doc<'a>, stack: &Stack) -> Doc<'a> {
                 }
             };
             for part in std::mem::take(parts) {
-                let mut part = clean(part, stack);
+                let mut part = clean::<FILL_OF_ONE_STAYS>(part, stack);
                 if let Doc::Array(parts) = &mut part {
                     std::mem::take(parts).into_iter().for_each(&mut push);
                 } else if !part.is_empty_text() {

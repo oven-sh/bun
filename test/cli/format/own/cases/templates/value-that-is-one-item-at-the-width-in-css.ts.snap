@@ -1,0 +1,91 @@
+------------------
+{ printWidth: 80 }
+------------------
+const Grid = styled.div(
+  ({ size }) => css`
+    display: grid;
+    grid-template-columns: max-contentxxx repeat(${size}, minmax(180px, 400px));
+    grid-template-columns: max-contentxxxx repeat(${size}, minmax(180px, 400px));
+    grid-template-columns: max-contentxxxxx repeat(
+        ${size},
+        minmax(180px, 400px)
+      );
+    grid-template-columns: max-contentxxxxxxxxxxxxxxxxxxxxxxx repeat(
+        ${size},
+        minmax(180px, 400px)
+      );
+    grid-template-columns: max-contentxxxxxxxxxxxxxxxxxxxxxxxx repeat(
+        ${size},
+        minmax(180px, 400px)
+      );
+    grid-template-columns: max-contentxxxxxxxxxxxxxxxxxxxxxxxxx repeat(
+        ${size},
+        minmax(180px, 400px)
+      );
+  `,
+);
+
+const Important = css`
+  grid-template-rows: max-contentxxxxx repeat(auto-fill, minmax(180px, 400px)) !important;
+  grid-template-rows: max-contentxxxxxxx repeat(auto-fill, minmax(180px, 400px)) !important;
+  grid-template-rows: max-contentxxxxxxxx repeat(
+      auto-fill,
+      minmax(180px, 400px)
+    ) !important;
+  grid-template-rows: max-contentxxxxxxxxxxxxxxxxxxxxxxxxx repeat(
+      auto-fill,
+      minmax(180px, 400px)
+    ) !important;
+  grid-template-rows: max-contentxxxxxxxxxxxxxxxxxxxxxxxxxxx repeat(
+      auto-fill,
+      minmax(180px, 400px)
+    ) !important;
+  grid-template-rows: max-contentxxxxxxxxxxxxxxxxxxxxxxxxxxxx repeat(
+      auto-fill,
+      minmax(180px, 400px)
+    ) !important;
+`;
+
+const Other = css`
+  transition: opacity 0.3s cubic-bezier(0.25, 0.46, 0.45, 0.94);
+  width: calc(
+    100% - ${gapppppppppppppppppppppppppppppppppppppppppppppppppppp}px
+  );
+`;
+
+-------------------
+{ printWidth: 100 }
+-------------------
+const Grid = styled.div(
+  ({ size }) => css`
+    display: grid;
+    grid-template-columns: max-contentxxx repeat(${size}, minmax(180px, 400px));
+    grid-template-columns: max-contentxxxx repeat(${size}, minmax(180px, 400px));
+    grid-template-columns: max-contentxxxxx repeat(${size}, minmax(180px, 400px));
+    grid-template-columns: max-contentxxxxxxxxxxxxxxxxxxxxxxx repeat(${size}, minmax(180px, 400px));
+    grid-template-columns: max-contentxxxxxxxxxxxxxxxxxxxxxxxx repeat(${size}, minmax(180px, 400px));
+    grid-template-columns: max-contentxxxxxxxxxxxxxxxxxxxxxxxxx repeat(
+        ${size},
+        minmax(180px, 400px)
+      );
+  `,
+);
+
+const Important = css`
+  grid-template-rows: max-contentxxxxx repeat(auto-fill, minmax(180px, 400px)) !important;
+  grid-template-rows: max-contentxxxxxxx repeat(auto-fill, minmax(180px, 400px)) !important;
+  grid-template-rows: max-contentxxxxxxxx repeat(auto-fill, minmax(180px, 400px)) !important;
+  grid-template-rows: max-contentxxxxxxxxxxxxxxxxxxxxxxxxx repeat(auto-fill, minmax(180px, 400px)) !important;
+  grid-template-rows: max-contentxxxxxxxxxxxxxxxxxxxxxxxxxxx repeat(auto-fill, minmax(180px, 400px)) !important;
+  grid-template-rows: max-contentxxxxxxxxxxxxxxxxxxxxxxxxxxxx repeat(
+      auto-fill,
+      minmax(180px, 400px)
+    ) !important;
+`;
+
+const Other = css`
+  transition: opacity 0.3s cubic-bezier(0.25, 0.46, 0.45, 0.94);
+  width: calc(100% - ${gapppppppppppppppppppppppppppppppppppppppppppppppppppp}px);
+`;
+
+===================== End =====================

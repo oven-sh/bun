@@ -94,6 +94,15 @@ impl<'a> Formatter<'a> {
         self.comments_mut().restore(snapshot);
         will_break
     }
+
+    /// Formats and prints `content` only to see whether it takes more than one line where it has a whole line to itself.
+    /// If it does, it does anywhere. The comments in it aren't marked as printed.
+    pub(crate) fn speculate_breaks_on_its_own_line(&mut self, content: &impl Format<'a>) -> bool {
+        let snapshot = self.comments().snapshot();
+        let text = self.print_to_text(content);
+        self.comments_mut().restore(snapshot);
+        bun_core::strings::contains_char(&text, b'\n')
+    }
 }
 
 impl<'a, Separator: Format<'a>> JoinBuilder<'_, 'a, Separator> {

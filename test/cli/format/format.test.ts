@@ -1730,6 +1730,282 @@ describe.concurrent("bun fmt", () => {
     expect(result).toMatchObject({ stderr: "", files: { "a.ts": printed.join("") }, exitCode: 0 });
   });
 
+  // https://github.com/oven-sh/bun/issues/51263
+  describe("with an oxfmt config, what oxfmt 0.72.0 prints", () => {
+    const oxfmt = (options = {}) => ({ ".oxfmtrc.json": JSON.stringify({ printWidth: 80, ...options }) });
+
+    // Each row is what it's about, a file, its text, what oxfmt 0.72.0 prints for it and what Prettier 3.9.9 prints.
+    test.each([
+      [
+        "a value that is one item, as wide as the line with its `;`",
+        "a.tsx",
+        "const Grid = styled.div(\n  ({ gridSize }) => css`\n    display: grid;\n    grid-template-columns: max-content repeat(${gridSize}, minmax(180px, 400px));\n  `,\n);\n",
+        "const Grid = styled.div(\n  ({ gridSize }) => css`\n    display: grid;\n    grid-template-columns: max-content repeat(${gridSize}, minmax(180px, 400px));\n  `,\n);\n",
+        "const Grid = styled.div(\n  ({ gridSize }) => css`\n    display: grid;\n    grid-template-columns: max-content repeat(\n        ${gridSize},\n        minmax(180px, 400px)\n      );\n  `,\n);\n",
+      ],
+      [
+        "type arguments that break between a tag and its template",
+        "b.ts",
+        "const f = (x) => styled(x)<{\n  d: number;\n}>``;\n",
+        "const f = (x) =>\n  styled(x)<{\n    d: number;\n  }>``;\n",
+        "const f = (x) =>\n  styled(x)<{\n    d: number;\n  }>``;\n",
+      ],
+      [
+        "a template as the only argument, after a chain of arrows, and after a comment",
+        "c.ts",
+        "foo(styled(x)<{\n  d: number;\n}>`color: red;`);\nconst chain = (a) => (b) => css`\n  color: red;\n`;\nconst commented = (x) => css // c\n`color: red;`;\n",
+        "foo(\n  styled(x)<{\n    d: number;\n  }>`\n    color: red;\n  `,\n);\nconst chain = (a) => (b) =>\n  css`\n    color: red;\n  `;\nconst commented = (x) =>\n  css // c\n  `\n    color: red;\n  `;\n",
+        "foo(styled(x)<{\n  d: number;\n}>`\n  color: red;\n`);\nconst chain = (a) => (b) => css`\n  color: red;\n`;\nconst commented = (\n  x,\n) => css // c\n`\n  color: red;\n`;\n",
+      ],
+      [
+        "a comment after the tag of each language, and after a tag that is one of several arguments",
+        "i.ts",
+        "const b = (x) => gql // c\n`\n  query { a(b: ${x}) }\n`;\nconst c = (x) => md // c\n`\n  # a ${x}\n`;\nconst d = (x) => html // c\n`<div>${x}</div>`;\nconst g = (x) => graphql<{\n  a: 1;\n}>`\n  query { a }\n`;\nfoo(css // c\n`color: red;`);\nbar(1, css // c\n`color: red;`);\nbar(css // c\n`color: red;`, 1);\n",
+        "const b = (x) =>\n  gql // c\n  `\n  query { a(b: ${x}) }\n`;\nconst c = (x) => md // c\n`\n  # a ${x}\n`;\nconst d = (x) =>\n  html // c\n  `<div>${x}</div>`;\nconst g = (x) =>\n  graphql<{\n    a: 1;\n  }>`\n    query {\n      a\n    }\n  `;\nfoo(\n  css // c\n  `\n    color: red;\n  `,\n);\nbar(\n  1,\n  css // c\n  `\n    color: red;\n  `,\n);\nbar(\n  css // c\n  `\n    color: red;\n  `,\n  1,\n);\n",
+        "const b = (\n  x,\n) => gql // c\n`\n  query { a(b: ${x}) }\n`;\nconst c = (\n  x,\n) => md // c\n`\n  # a ${x}\n`;\nconst d = (x) =>\n  html // c\n  `<div>${x}</div>`;\nconst g = (x) => graphql<{\n  a: 1;\n}>`\n  query {\n    a\n  }\n`;\nfoo(\n  css // c\n  `\n    color: red;\n  `,\n);\nbar(\n  1,\n  css // c\n  `\n    color: red;\n  `,\n);\nbar(\n  css // c\n  `\n    color: red;\n  `,\n  1,\n);\n",
+      ],
+      [
+        "a tag that takes several lines, which says nothing about its type arguments",
+        "m.ts",
+        "const f = (x) => styled.div.attrs((props) => {\n  return props;\n})<{ p: number }>`color: red;`;\nfoo(styled.div.attrs((props) => {\n  return props;\n})<P>`color: red;`);\nconst f = (x) => styled.div.attrs({\n  // c\n  a: 1,\n})<P>`color: red;`;\nconst f = (x) => css.with(`\n  a\n`)<P>`color: red;`;\n",
+        "const f = (x) => styled.div.attrs((props) => {\n  return props;\n})<{ p: number }>`\n  color: red;\n`;\nfoo(styled.div.attrs((props) => {\n  return props;\n})<P>`\n  color: red;\n`);\nconst f = (x) => styled.div.attrs({\n  // c\n  a: 1,\n})<P>`\n  color: red;\n`;\nconst f = (x) => css.with(`\n  a\n`)<P>`\n  color: red;\n`;\n",
+        "const f = (x) => styled.div.attrs((props) => {\n  return props;\n})<{ p: number }>`\n  color: red;\n`;\nfoo(styled.div.attrs((props) => {\n  return props;\n})<P>`\n  color: red;\n`);\nconst f = (x) => styled.div.attrs({\n  // c\n  a: 1,\n})<P>`\n  color: red;\n`;\nconst f = (x) =>\n  css.with(`\n  a\n`)<P>`color: red;`;\n",
+      ],
+      [
+        "a tag with a call in it, which breaks before its type arguments do",
+        "o.ts",
+        'const f = (x) => styled(ButtonBase).attrs({ type: "button", role: "presentation" })<{ active: boolean }>`color: red;`;\nconst f = (x) => styled(ButtonBase).attrs({ type: "button", role: "presentation" })<Active | Inactive>`color: red;`;\nfoo(styled(ButtonBase).attrs({ type: "button", role: "presentation", name: "aaaaaaa" })<{ active: boolean }>`color: red;`);\nconst f = (x) => styled.div.withConfig({ shouldForwardProp: (p) => p !== "active" })<{ active: boolean }>`color: red;`;\n',
+        'const f = (x) => styled(ButtonBase).attrs({\n  type: "button",\n  role: "presentation",\n})<{ active: boolean }>`\n  color: red;\n`;\nconst f = (x) => styled(ButtonBase).attrs({\n  type: "button",\n  role: "presentation",\n})<Active | Inactive>`\n  color: red;\n`;\nfoo(styled(ButtonBase).attrs({\n  type: "button",\n  role: "presentation",\n  name: "aaaaaaa",\n})<{ active: boolean }>`\n  color: red;\n`);\nconst f = (x) => styled.div.withConfig({\n  shouldForwardProp: (p) => p !== "active",\n})<{ active: boolean }>`\n  color: red;\n`;\n',
+        'const f = (x) => styled(ButtonBase).attrs({\n  type: "button",\n  role: "presentation",\n})<{ active: boolean }>`\n  color: red;\n`;\nconst f = (x) => styled(ButtonBase).attrs({\n  type: "button",\n  role: "presentation",\n})<Active | Inactive>`\n  color: red;\n`;\nfoo(styled(ButtonBase).attrs({\n  type: "button",\n  role: "presentation",\n  name: "aaaaaaa",\n})<{ active: boolean }>`\n  color: red;\n`);\nconst f = (x) => styled.div.withConfig({\n  shouldForwardProp: (p) => p !== "active",\n})<{ active: boolean }>`\n  color: red;\n`;\n',
+      ],
+      [
+        "a type argument that is wider than the line and cannot break",
+        "p.ts",
+        'const f = (x) => styled.button<ButtonComponentPropsWithAVeryLongNameThatGoesOnAndOnAndOnAndOnAndOnAndOnAndOn>`color: red;`;\nconst f = (x) => styled.button<"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">`color: red;`;\nconst f = (x) => styled.button<Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb>`color: red;`;\nfoo(styled.button<ButtonComponentPropsWithAVeryLongNameThatGoesOnAndOnAndOnAndOnAndOnAndOnAndOnAndOn>`color: red;`);\n',
+        'const f = (\n  x,\n) => styled.button<ButtonComponentPropsWithAVeryLongNameThatGoesOnAndOnAndOnAndOnAndOnAndOnAndOn>`\n  color: red;\n`;\nconst f = (\n  x,\n) => styled.button<"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">`\n  color: red;\n`;\nconst f = (\n  x,\n) => styled.button<Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb>`\n  color: red;\n`;\nfoo(\n  styled.button<ButtonComponentPropsWithAVeryLongNameThatGoesOnAndOnAndOnAndOnAndOnAndOnAndOnAndOn>`\n    color: red;\n  `,\n);\n',
+        'const f = (\n  x,\n) => styled.button<ButtonComponentPropsWithAVeryLongNameThatGoesOnAndOnAndOnAndOnAndOnAndOnAndOn>`\n  color: red;\n`;\nconst f = (\n  x,\n) => styled.button<"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">`\n  color: red;\n`;\nconst f = (\n  x,\n) => styled.button<Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb>`\n  color: red;\n`;\nfoo(\n  styled.button<ButtonComponentPropsWithAVeryLongNameThatGoesOnAndOnAndOnAndOnAndOnAndOnAndOnAndOn>`\n    color: red;\n  `,\n);\n',
+      ],
+      [
+        "a `${}` that breaks in a media query",
+        "d.tsx",
+        "const Text = styled.div`\n  @media (min-width: ${FIRST_BREAKPOINT}px) and (max-width: ${\n    SECOND_BREAKPOINT - 1\n  }px) {\n    max-width: 380px;\n  }\n`;\n",
+        "const Text = styled.div`\n  @media (min-width: ${FIRST_BREAKPOINT}px) and (max-width: ${\n    SECOND_BREAKPOINT - 1\n  }px) {\n    max-width: 380px;\n  }\n`;\n",
+        "const Text = styled.div`\n  @media (min-width: ${FIRST_BREAKPOINT}px) and (max-width: ${\n      SECOND_BREAKPOINT - 1\n    }px) {\n    max-width: 380px;\n  }\n`;\n",
+      ],
+      [
+        "a cell of a `test.each` table on several lines",
+        "e.test.ts",
+        'it.each`\n  state | read\n  ${"a"} | ${() => {\n  throw new Error("boom");\n}}\n`("works when $state", ({ read }) => {\n  read();\n});\n',
+        'it.each`\n  state | read\n  ${"a"} | ${() => {\n  throw new Error("boom");\n}}\n`("works when $state", ({ read }) => {\n  read();\n});\n',
+        'it.each`\n  state | read\n  ${"a"} | ${() => {\n    throw new Error("boom");\n  }}\n`("works when $state", ({ read }) => {\n  read();\n});\n',
+      ],
+      [
+        "a comment above a map in the arguments of `@include`",
+        "f.scss",
+        "@include some-mixin(\n  (\n    // comment\n    light: (\n      color: red,\n    ),\n  )\n);\n",
+        "@include some-mixin(\n  (\n    // comment\n    light: (\n      color: red,\n    ),\n  )\n);\n",
+        "@include some-mixin(\n  (\n    // comment\n    light: (color: red)\n  )\n);\n",
+      ],
+      [
+        "an empty line between the comments before a `}`",
+        "g.yml",
+        "key: {\n  a: 1,\n  # first\n\n  # second\n}\n",
+        "key: {\n    a: 1,\n    # first\n    # second\n  }\n",
+        "key: {\n    a: 1,\n    # first\n\n    # second\n  }\n",
+      ],
+      [
+        "the same in the front matter of Markdown and in a fence",
+        "j.md",
+        "---\nkey: {\n  a: 1,\n  # first\n\n  # second\n}\n---\n\ntext\n\n```yaml\nkey: {\n  a: 1,\n  # first\n\n  # second\n}\n```\n",
+        "---\nkey: {\n    a: 1,\n    # first\n    # second\n  }\n---\n\ntext\n\n```yaml\nkey: {\n    a: 1,\n    # first\n    # second\n  }\n```\n",
+        "---\nkey: {\n    a: 1,\n    # first\n\n    # second\n  }\n---\n\ntext\n\n```yaml\nkey: {\n    a: 1,\n    # first\n\n    # second\n  }\n```\n",
+      ],
+      [
+        "the same in the front matter of a style sheet",
+        "k.scss",
+        "---\nkey: {\n  a: 1,\n  # first\n\n  # second\n}\n---\n\na {\n  b: c;\n}\n",
+        "---\nkey: {\n    a: 1,\n    # first\n    # second\n  }\n---\n\na {\n  b: c;\n}\n",
+        "---\nkey: {\n    a: 1,\n    # first\n\n    # second\n  }\n---\n\na {\n  b: c;\n}\n",
+      ],
+      [
+        "but not in Handlebars, which oxfmt has Prettier format: its front matter and its style sheets",
+        "l.hbs",
+        "---\nkey: {\n  a: 1,\n  # first\n\n  # second\n}\n---\n\n<style>@media (width>=600px) { a { b: c } }</style>\n<div></div>\n",
+        "---\nkey: {\n    a: 1,\n    # first\n\n    # second\n  }\n---\n\n<style>\n  @media (width>=600px) {\n    a {\n      b: c;\n    }\n  }\n</style>\n<div></div>",
+        "---\nkey: {\n    a: 1,\n    # first\n\n    # second\n  }\n---\n\n<style>\n  @media (width>=600px) {\n    a {\n      b: c;\n    }\n  }\n</style>\n<div></div>",
+      ],
+      [
+        "a line of nothing but U+200B before a block that ends a paragraph, and at the end",
+        "h.md",
+        "\u200b\n\n## Heading\n\ntext\n\u200b\n\n- item\n\n\u200b\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n\u200b\n\n$$\nx\n$$\n\n\u200b\n\n[^1]: note\n\n\u200b\n",
+        "\u200b\n## Heading\n\ntext\n\u200b\n- item\n\n\u200b\n| a   | b   |\n| --- | --- |\n| 1   | 2   |\n\n\u200b\n$$\nx\n$$\n\n\u200b\n[^1]: note\n\n\u200b",
+        "\u200b\n\n## Heading\n\ntext\n\u200b\n\n- item\n\n\u200b\n\n| a   | b   |\n| --- | --- |\n| 1   | 2   |\n\n\u200b\n\n$$\nx\n$$\n\n\u200b\n\n[^1]: note\n\n\u200b\n",
+      ],
+      [
+        "the same in a `:::` directive, whose lines have nothing before them",
+        "n.md",
+        ":::note\n\n\u200b\n\n## Heading\n\n:::\n\n:::a\n\n:::b\n\ntext\n\u200b\n\n> quote\n\n:::\n\n:::\n",
+        ":::note\n\n\u200b\n## Heading\n\n:::\n\n:::a\n\n:::b\n\ntext\n\u200b\n> quote\n\n:::\n\n:::\n",
+        ":::note\n\n\u200b\n\n## Heading\n\n:::\n\n:::a\n\n:::b\n\ntext\n\u200b\n\n> quote\n\n:::\n\n:::\n",
+      ],
+    ])("%s", async (_, name, text, byOxfmt, byPrettier) => {
+      // What oxfmt has printed stays as it is.
+      const printed = `printed.${name}`;
+      const files = { ...oxfmt(), [name]: text, [printed]: byOxfmt };
+      const result = await format(files, [], { reads: [name, printed] });
+      expect(result.files).toEqual({ [name]: byOxfmt, [printed]: byOxfmt });
+      expect(result.exitCode).toBe(0);
+      expect((await format({ [name]: text }, [], { reads: [name] })).files).toEqual({ [name]: byPrettier });
+    });
+
+    // oxfmt keeps a template behind a `=>` or a `(` unless the text has a line break between the tag and the backtick.
+    // Type arguments that don't fit on a line, alone or behind a tag that can't break, break wherever they are, so
+    // oxfmt moves the template the second time it formats the text. That is printed the first time. Each row is the
+    // text, and what oxfmt 0.72.0 prints for it the first time and from then on.
+    test.each([
+      [
+        "const f = (x) => styled(x)<{ aaaaaaaaaaaaaaa: number; bbbbbbbbbbbbbbbbbb: string; ccccccccccccccc: boolean }>`color: red;`;\n",
+        "const f = (x) => styled(x)<{\n  aaaaaaaaaaaaaaa: number;\n  bbbbbbbbbbbbbbbbbb: string;\n  ccccccccccccccc: boolean;\n}>`\n  color: red;\n`;\n",
+        "const f = (x) =>\n  styled(x)<{\n    aaaaaaaaaaaaaaa: number;\n    bbbbbbbbbbbbbbbbbb: string;\n    ccccccccccccccc: boolean;\n  }>`\n    color: red;\n  `;\n",
+      ],
+      [
+        "const u = (x) => css<Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb | Ccccccccccccccccccccccccccccc>`color: red;`;\n",
+        "const u = (x) => css<\n  | Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n  | Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n  | Ccccccccccccccccccccccccccccc\n>`\n  color: red;\n`;\n",
+        "const u = (x) =>\n  css<\n    | Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n    | Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n    | Ccccccccccccccccccccccccccccc\n  >`\n    color: red;\n  `;\n",
+      ],
+      [
+        "const m = (x) => css<Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, Cccccccccccccccccc>`color: red;`;\n",
+        "const m = (x) => css<\n  Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,\n  Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,\n  Cccccccccccccccccc\n>`\n  color: red;\n`;\n",
+        "const m = (x) =>\n  css<\n    Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,\n    Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,\n    Cccccccccccccccccc\n  >`\n    color: red;\n  `;\n",
+      ],
+      [
+        "foo(styled(Base)<{ aaaaaaaaaaaaaaa: number; bbbbbbbbbbbbbbbbbb: string; ccccccccccccccc: boolean }>`color: red;`);\n",
+        "foo(styled(Base)<{\n  aaaaaaaaaaaaaaa: number;\n  bbbbbbbbbbbbbbbbbb: string;\n  ccccccccccccccc: boolean;\n}>`\n  color: red;\n`);\n",
+        "foo(\n  styled(Base)<{\n    aaaaaaaaaaaaaaa: number;\n    bbbbbbbbbbbbbbbbbb: string;\n    ccccccccccccccc: boolean;\n  }>`\n    color: red;\n  `,\n);\n",
+      ],
+      [
+        "const i = (x) => styled.div.attrs((props) => {\n  return props;\n})<{ aaaaaaaaaaaaaaa: number; bbbbbbbbbbbbbbbbbb: string; ccccccccccccccc: boolean }>`color: red;`;\n",
+        "const i = (x) => styled.div.attrs((props) => {\n  return props;\n})<{\n  aaaaaaaaaaaaaaa: number;\n  bbbbbbbbbbbbbbbbbb: string;\n  ccccccccccccccc: boolean;\n}>`\n  color: red;\n`;\n",
+        "const i = (x) =>\n  styled.div.attrs((props) => {\n    return props;\n  })<{\n    aaaaaaaaaaaaaaa: number;\n    bbbbbbbbbbbbbbbbbb: string;\n    ccccccccccccccc: boolean;\n  }>`\n    color: red;\n  `;\n",
+      ],
+      [
+        "const f = (x) => styled.button<{ aaaaaaaaaaaaaaa: number; bbbbbbbbbbbbbbbbbb: string; cccccccccc: boolean }>`color: red;`;\n",
+        "const f = (x) => styled.button<{\n  aaaaaaaaaaaaaaa: number;\n  bbbbbbbbbbbbbbbbbb: string;\n  cccccccccc: boolean;\n}>`\n  color: red;\n`;\n",
+        "const f = (x) =>\n  styled.button<{\n    aaaaaaaaaaaaaaa: number;\n    bbbbbbbbbbbbbbbbbb: string;\n    cccccccccc: boolean;\n  }>`\n    color: red;\n  `;\n",
+      ],
+    ])("type arguments of a tag that don't fit on a line: %j", async (text, first, then) => {
+      expect(first).not.toBe(then);
+      const files = { ...oxfmt(), "a.ts": text, "b.ts": first, "c.ts": then };
+      const result = await format(files, [], { reads: ["a.ts", "b.ts", "c.ts"] });
+      expect(result.files).toEqual({ "a.ts": then, "b.ts": then, "c.ts": then });
+    });
+
+    // The same where the only line break between the tag and the backtick is in type arguments that are printed on one
+    // line: a comment behind them is no reason to move the template, since that line break isn't printed again.
+    test.each([
+      [
+        "const f = (x) => css<\n  A\n> /* c */ `\n  color: red;\n`;\n",
+        "const f = (x) =>\n  css<A> /* c */ `\n    color: red;\n  `;\n",
+        "const f = (x) => css<A> /* c */ `\n  color: red;\n`;\n",
+      ],
+      [
+        "foo(css<\n  A\n> /* c */ `color: red;`);\n",
+        "foo(\n  css<A> /* c */ `\n    color: red;\n  `,\n);\n",
+        "foo(css<A> /* c */ `\n  color: red;\n`);\n",
+      ],
+    ])("a line break in the type arguments of a tag with a comment behind them: %j", async (text, first, then) => {
+      expect(first).not.toBe(then);
+      const files = { ...oxfmt(), "a.ts": text, "b.ts": first, "c.ts": then };
+      const result = await format(files, [], { reads: ["a.ts", "b.ts", "c.ts"] });
+      expect(result.files).toEqual({ "a.ts": then, "b.ts": then, "c.ts": then });
+    });
+
+    // Type arguments that fit on a line, but not behind what is before them, aren't known to break before they are
+    // printed. As in oxfmt 0.72.0, the template moves the second time.
+    test("type arguments of a tag that only fit on a line of their own take two runs", async () => {
+      const text =
+        "const Button = (props) => styled(Base)<{ primary: boolean; size: number; label: string }>`color: red;`;\n";
+      const first =
+        "const Button = (props) => styled(Base)<{\n  primary: boolean;\n  size: number;\n  label: string;\n}>`\n  color: red;\n`;\n";
+      const then =
+        "const Button = (props) =>\n  styled(Base)<{\n    primary: boolean;\n    size: number;\n    label: string;\n  }>`\n    color: red;\n  `;\n";
+      expect((await format({ ...oxfmt(), "a.ts": text }, [], { reads: ["a.ts"] })).files).toEqual({ "a.ts": first });
+      const again = await format({ ...oxfmt(), "a.ts": first, "b.ts": then }, [], { reads: ["a.ts", "b.ts"] });
+      expect(again.files).toEqual({ "a.ts": then, "b.ts": then });
+    });
+
+    test("a tag says nothing about the template if embeddedLanguageFormatting is off", async () => {
+      const text = "const f = (x) => styled(x)<{\n  d: number;\n}>`\n  color: red;\n`;\n";
+      const files = { ...oxfmt({ embeddedLanguageFormatting: "off" }), "a.ts": text };
+      expect((await format(files, [], { reads: ["a.ts"] })).files).toEqual({ "a.ts": text });
+    });
+
+    // Each row is a `proseWrap` and what oxfmt 0.72.0 prints with it.
+    test.each([
+      ["always", "\u200b\n## Heading\n\ntext \u200b\n\n## Heading\n\n\u200b"],
+      ["never", "\u200b\n## Heading\n\ntext \u200b\n\n## Heading\n\n\u200b"],
+    ])("a paragraph that is nothing but U+200B, with proseWrap %s", async (proseWrap, byOxfmt) => {
+      const files = {
+        ...oxfmt({ proseWrap }),
+        "a.md": "\u200b\n\n## Heading\n\ntext\n\u200b\n\n## Heading\n\n\u200b\n",
+        "b.md": byOxfmt,
+      };
+      const result = await format(files, [], { reads: ["a.md", "b.md"] });
+      expect(result.files).toEqual({ "a.md": byOxfmt, "b.md": byOxfmt });
+    });
+
+    // oxfmt's printer takes a line of nothing but U+200B for one that hasn't started and prints no line break after it.
+    // Where that joins the line with the next block, the text is another document, and the lines stay as they are. Each
+    // row is the text, what is printed for it, what oxfmt 0.72.0 prints, and what is printed for that: another document.
+    test.each([
+      ["a\n\u200b\nb\n", "a\n\u200b\nb\n", "a\n\u200bb\n", "a\n\u200bb\n"],
+      ["\u200b\n\nfoo\n", "\u200b\n\nfoo\n", "\u200b\nfoo\n", "\u200b\nfoo\n"],
+      ["\u200b\n\n---\n", "\u200b\n\n---\n", "\u200b\n---\n", "\u200b\n---\n"],
+      ["\u200b\n\n2. a\n", "\u200b\n\n2. a\n", "\u200b\n2. a\n", "\u200b 2. a\n"],
+      ["\u200b\n\n    code\n", "\u200b\n\n    code\n", "\u200b\n    code\n", "\u200b\ncode\n"],
+      ["\u200b\n\n[a]: x\n", "\u200b\n\n[a]: x\n", "\u200b\n[a]: x\n", "\u200b\n[a]: x\n"],
+      [
+        "\u200b\n\n<span>a</span>\n",
+        "\u200b\n\n<span>a</span>\n",
+        "\u200b\n<span>a</span>\n",
+        "\u200b\n<span>a</span>\n",
+      ],
+      [
+        "Some paragraph.\n\u200b\nNext line of the same paragraph.\n\n\u200b\n\n## Heading\n",
+        "Some paragraph.\n\u200b\nNext line of the same paragraph.\n\n\u200b\n## Heading\n",
+        "Some paragraph.\n\u200bNext line of the same paragraph.\n\n\u200b\n## Heading\n",
+        "Some paragraph.\n\u200bNext line of the same paragraph.\n\n\u200b\n## Heading\n",
+      ],
+      ["\u200b\n\nTitle\n===\n", "\u200b\n\nTitle\n===\n", "\u200b\nTitle\n===\n", "\u200b\nTitle\n===\n"],
+      ["\u200b\n\nTitle\n---\n", "\u200b\n\nTitle\n---\n", "\u200b\nTitle\n---\n", "\u200b\nTitle\n---\n"],
+      ["\u200b\n\n-\n", "\u200b\n\n-\n", "\u200b\n-\n", "\u200b\n-\n"],
+      ["\u200b\n\n1.\n", "\u200b\n\n1.\n", "\u200b\n1.\n", "\u200b 1.\n"],
+      ["\u200b\n\n*\n* b\n", "\u200b\n\n-\n- b\n", "\u200b\n-\n- b\n", "\u200b\n-\n\n- b\n"],
+      ["\u200b\n\n<!-- c -->\n", "\u200b\n\n<!-- c -->\n", "\u200b\n<!-- c -->\n", "\u200b\n<!-- c -->\n"],
+      [
+        ":::note\n\n\u200b\n\n:::\n",
+        ":::note\n\n\u200b\n\n:::\n",
+        ":::note\n\n\u200b\n:::\n",
+        ":::note\n\n\u200b\n:::\n",
+      ],
+      [
+        ":::note\n\n\u200b\n\nfoo\n\n:::\n",
+        ":::note\n\n\u200b\n\nfoo\n\n:::\n",
+        ":::note\n\n\u200b\nfoo\n\n:::\n",
+        ":::note\n\n\u200b\nfoo\n\n:::\n",
+      ],
+    ])(
+      "a line of nothing but U+200B that oxfmt joins with the next block: %j",
+      async (before, after, byOxfmt, afterOxfmt) => {
+        expect(after).not.toBe(byOxfmt);
+        const files = { ...oxfmt(), "a.md": before, "b.md": after, "c.md": byOxfmt };
+        const result = await format(files, [], { reads: ["a.md", "b.md", "c.md"] });
+        expect(result.files).toEqual({ "a.md": after, "b.md": after, "c.md": afterOxfmt });
+        expect(result.exitCode).toBe(0);
+      },
+    );
+  });
+
   // Prettier 3.9.9 drops the parentheses around `a` and adds none. The line break in the comment then ends the `return` or
   // the `yield`, and after `throw` it's a syntax error.
   describe.each(["return", "throw", "yield"])(

@@ -1,0 +1,69 @@
+------------------
+{ printWidth: 80 }
+------------------
+key: {
+    a: 1,
+    # first
+    # second
+  }
+list: [
+    a,
+    # first
+    # second
+    # third
+  ]
+nested: { a: [
+        1,
+        # first
+        # second
+      ] }
+one: {
+    a: 1,
+    # first
+  }
+before: {
+    a: 1,
+
+    # first
+    b: 2,
+    # second
+
+    # third
+    c: 3,
+  }
+
+-------------------
+{ printWidth: 100 }
+-------------------
+key: {
+    a: 1,
+    # first
+    # second
+  }
+list: [
+    a,
+    # first
+    # second
+    # third
+  ]
+nested: { a: [
+        1,
+        # first
+        # second
+      ] }
+one: {
+    a: 1,
+    # first
+  }
+before: {
+    a: 1,
+
+    # first
+    b: 2,
+    # second
+
+    # third
+    c: 3,
+  }
+
+===================== End =====================

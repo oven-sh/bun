@@ -1,0 +1,75 @@
+------------------
+{ printWidth: 80 }
+------------------
+const Text = styled.div`
+  @media (min-width: ${FIRST_BREAKPOINT}px) and (max-width: ${
+      SECOND_BREAKPOINT - 1
+    }px) {
+    max-width: 380px;
+  }
+`;
+
+const Nested = styled.div`
+  a {
+    @media (min-width: ${(props) => {
+        return props.theme.breakpoints.values.medium;
+      }}px) {
+      max-width: 380px;
+    }
+  }
+`;
+
+const Two = styled.div`
+  @media (min-width: ${FIRST_BREAKPOINT}px) and (max-width: ${SECOND_BREAKPOINT - 1}px),
+    print and (max-width: ${(props) => {
+      return props.theme.breakpoints.values.medium;
+    }}px) {
+    max-width: 380px;
+  }
+`;
+
+const Commented = styled.div`
+  @media /* c */ (min-width: ${(props) => {
+      return props.theme.breakpoints.values.medium;
+    }}px) {
+    max-width: 380px;
+  }
+`;
+
+-------------------
+{ printWidth: 100 }
+-------------------
+const Text = styled.div`
+  @media (min-width: ${FIRST_BREAKPOINT}px) and (max-width: ${SECOND_BREAKPOINT - 1}px) {
+    max-width: 380px;
+  }
+`;
+
+const Nested = styled.div`
+  a {
+    @media (min-width: ${(props) => {
+        return props.theme.breakpoints.values.medium;
+      }}px) {
+      max-width: 380px;
+    }
+  }
+`;
+
+const Two = styled.div`
+  @media (min-width: ${FIRST_BREAKPOINT}px) and (max-width: ${SECOND_BREAKPOINT - 1}px),
+    print and (max-width: ${(props) => {
+      return props.theme.breakpoints.values.medium;
+    }}px) {
+    max-width: 380px;
+  }
+`;
+
+const Commented = styled.div`
+  @media /* c */ (min-width: ${(props) => {
+      return props.theme.breakpoints.values.medium;
+    }}px) {
+    max-width: 380px;
+  }
+`;
+
+===================== End =====================

@@ -82,6 +82,62 @@ pub(crate) fn write_embedded_template_expression<'a>(
     }
 }
 
+/// oxc's `embed_hug`, where it is `Some(false)` because of the tag: oxfmt doesn't keep a template with the tag of a
+/// language after a `=>` or a `(` if the source has a line break between the tag and the backtick. It prints a line
+/// break there for a comment and for type arguments that break. After any other line break, like the one in
+/// ``css⏎`a` ``, it keeps the template the next time, so only those count here.
+///
+/// Type arguments that take more than one line on a line of their own do so wherever they are, so oxfmt moves the
+/// template the second time it formats them, and what is printed here is that, the first time. Where they start on
+/// their line is known only of a tag that can't break, `css` or `styled.div`: it is printed with them. Behind any
+/// other tag, the arguments of a call for one, the printer decides, so type arguments that fit on a line of their own
+/// aren't known to break before they are printed: they take two runs here too.
+pub(crate) fn line_break_after_tag_forbids_hug<'a>(e: Expr<'a>, f: &mut Formatter<'a>) -> bool {
+    if !f.options().flavor.is_oxfmt()
+        || !matches!(
+            f.options().embedded_language_formatting,
+            EmbeddedLanguageFormatting::Auto
+        )
+    {
+        return false;
+    }
+    let ExprKind::TaggedTemplate(call) = e.kind() else {
+        return false;
+    };
+    let Some((quasi, ExprKind::Template(template))) =
+        call.template().map(|quasi| (quasi, quasi.kind()))
+    else {
+        return false;
+    };
+    let tag = call.callee();
+    if !match embed::root_name_of_tag(tag) {
+        Some(b"css" | b"styled" | b"gql" | b"graphql" | b"html") => true,
+        Some(b"md" | b"markdown") => template.quasi_count() == 1,
+        _ => false,
+    } {
+        return false;
+    }
+    let type_arguments_span = call.type_args().angle_brackets_span();
+    // The line break that is printed again with a comment is one behind the type arguments, not one in them.
+    let before_template = type_arguments_span.unwrap_or_else(|| tag.span());
+    if !(f.comments().of_node(quasi.as_ast_nodes()).leading).is_empty()
+        && (f.source_text()).contains_newline(before_template.between(quasi.span()))
+    {
+        return true;
+    }
+    if type_arguments_span.is_none() {
+        return false;
+    }
+    // `a` and `a.b`: see `should_inline` in member_expression.rs.
+    let tag_on_their_line = match tag.kind() {
+        ExprKind::Ident(_) => Some(tag),
+        ExprKind::Dot { obj, .. } if matches!(obj.kind(), ExprKind::Ident(_)) => Some(tag),
+        _ => None,
+    };
+    let type_arguments = type_arguments(call.type_args(), Node::Expr(e));
+    f.speculate_breaks_on_its_own_line(&format_args!(tag_on_their_line, type_arguments, "`"))
+}
+
 /// `` tag`a${b}c` ``. Prettier's `printTaggedTemplateExpression`.
 #[inline(never)]
 pub(crate) fn write_tagged_template_expression<'a>(
@@ -215,6 +271,7 @@ impl<'a> TemplateLike<'a> {
         f: &Formatter<'a>,
     ) -> impl Iterator<Item = FormatTemplateExpression<'a>> + use<'a> {
         let tab_width = f.options().indent_width.value();
+        let is_cell_without_indentation = is_in_jest_each && each_cell_has_no_indentation(f);
         let mut indention = TemplateElementIndention::default();
         (0..self.quasi_count()).map_while(move |i| {
             let quasi_text = self.raw(i);
@@ -230,12 +287,21 @@ impl<'a> TemplateLike<'a> {
                 line_position: match indention.0 == 0
                     && matches!(quasi_text.last(), Some(b'\n' | b'\r'))
                 {
+                    _ if is_cell_without_indentation => {
+                        LinePosition::After(TemplateElementIndention::default())
+                    }
                     true => LinePosition::StartOfLine,
                     false => LinePosition::After(indention),
                 },
             })
         })
     }
+}
+
+/// oxfmt prints each cell of a `test.each` table as if it were a file of its own, so the second line of a cell is
+/// where it would be in that file, wherever the table is.
+fn each_cell_has_no_indentation(f: &Formatter<'_>) -> bool {
+    f.options().flavor.is_oxfmt()
 }
 
 impl<'a> Format<'a> for TemplateLike<'a> {

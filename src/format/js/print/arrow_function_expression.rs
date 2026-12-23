@@ -162,9 +162,11 @@ fn write_arrow<'a>(
     let add_parens_if_not_break = !is_body_type_cast && should_add_parens_if_not_break(tail);
     let is_body_on_same_line = (!has_own_line_comment
         && !is_body_type_cast
-        && (get_expression(tail)
-            .is_none_or(|body| is_sequence(body) || may_break_after_short_prefix(body, f))
-            || (!should_break_chain && add_parens_if_not_break)))
+        && (get_expression(tail).is_none_or(|body| {
+            is_sequence(body)
+                || (!(should_print_as_chain && template_after_chain_is_on_its_own_line(body, f))
+                    && may_break_after_short_prefix(body, f))
+        }) || (!should_break_chain && add_parens_if_not_break)))
         || (add_parens_if_not_break
             && expand_last_arg
             && counts_space_before_commented_conditional(f));
@@ -387,15 +389,26 @@ fn body_has_leading_own_line_comment<'a>(arrow: Func<'a>, f: &Formatter<'a>) -> 
     }
 }
 
+/// oxfmt keeps only an object, an array, a sequence and JSX after the last `=>` of a chain of arrow functions. A
+/// template that takes more than one line starts on the next line there.
+fn template_after_chain_is_on_its_own_line(body: Expr<'_>, f: &Formatter<'_>) -> bool {
+    f.options().flavor.is_oxfmt()
+        && matches!(
+            body.kind(),
+            ExprKind::Template(_) | ExprKind::TaggedTemplate(_)
+        )
+}
+
 /// Prettier's `mayBreakAfterShortPrefix`: an array, an object, an arrow function, JSX and a
 /// template have their own way to break, so they start right after the `=>`.
-fn may_break_after_short_prefix<'a>(body: Expr<'a>, f: &Formatter<'a>) -> bool {
+fn may_break_after_short_prefix<'a>(body: Expr<'a>, f: &mut Formatter<'a>) -> bool {
     match body.kind() {
         ExprKind::Array(_) | ExprKind::Object(_) | ExprKind::Jsx(_) => true,
         ExprKind::Fn(func) => func.is_arrow(),
         ExprKind::Template(_) | ExprKind::TaggedTemplate(_) => {
             let html = crate::html::in_js::label(body, f);
             html != Some(crate::html::in_js::Label::EmbedWithoutHug)
+                && !super::template::line_break_after_tag_forbids_hug(body, f)
                 && (html.is_some()
                     || is_multiline_and_starts_on_same_line(body, f.source_text())
                     || crate::css::embed::has_embed_label(body, f)

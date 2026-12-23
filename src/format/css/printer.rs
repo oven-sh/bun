@@ -198,6 +198,11 @@ fn has_non_value_syntax(value: &[u8], syntax: Syntax) -> bool {
     at < value.len() && !bun_core::strings::contains_char(&value[at..], b'\n')
 }
 
+/// `@media a, , b`: the query between the commas, of which nothing is printed.
+fn is_empty_media_query(query: &MediaNode<'_>) -> bool {
+    query.kind == MediaKind::Query && query.value.is_empty()
+}
+
 /// True if the parenthesized `text` is more than a name and a value: `(width>=1px)`, `((color) or (hover))`. False if
 /// it starts with a variable or an interpolation, which oxfmt doesn't parse either. A function call's `(` doesn't
 /// count.
@@ -1273,15 +1278,30 @@ impl<'a> Printer<'a, '_> {
 
     // ───────────────────────────── media queries ─────────────────────────────
 
+    /// oxfmt indents a list of media queries for the queries after the first one, and one with a comment in it. Any
+    /// other list of one query has no line of its own to indent, so a `${}` of a template that breaks in it is indented
+    /// like the at-rule.
+    fn is_media_query_list_indented(&self, list: &MediaNode<'a>) -> bool {
+        self.flavor == Flavor::Prettier
+            || (list.nodes.as_deref().unwrap_or_default().iter())
+                .filter(|query| !is_empty_media_query(query))
+                .nth(1)
+                .is_some()
+            || bun_core::strings::contains(list.value, b"/*")
+    }
+
     fn print_media(&mut self, node: &MediaNode<'a>, is_last: bool) {
         let children = node.nodes.as_deref().unwrap_or_default();
         match node.kind {
             MediaKind::QueryList => {
+                let is_indented = self.is_media_query_list_indented(node);
                 self.sink.start_group(false);
-                self.sink.start_indent();
+                if is_indented {
+                    self.sink.start_indent();
+                }
                 let mut is_first = true;
                 for (index, child) in children.iter().enumerate() {
-                    if child.kind == MediaKind::Query && child.value.is_empty() {
+                    if is_empty_media_query(child) {
                         continue;
                     }
                     if !std::mem::replace(&mut is_first, false) {
@@ -1289,7 +1309,9 @@ impl<'a> Printer<'a, '_> {
                     }
                     self.print_media(child, index + 1 == children.len());
                 }
-                self.sink.end_indent();
+                if is_indented {
+                    self.sink.end_indent();
+                }
                 self.sink.end_group();
             }
             MediaKind::Query => {

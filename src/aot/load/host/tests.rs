@@ -265,7 +265,10 @@ impl<'s> Fixture<'_, 's> {
 
     fn parse_failure_of(&self, path: &[u8]) -> Option<Vec<u8>> {
         let parsed = self.parse(path, BY_NAME);
-        payload_of(&parsed).parse_failure.clone()
+        payload_of(&parsed)
+            .parse_failure
+            .as_ref()
+            .map(Refusal::message)
     }
 
     fn finish_asset_reads(&self, paths: &[&[u8]]) {
@@ -722,8 +725,8 @@ fn text_that_is_no_program_fails_where_a_load_that_the_bundler_does_not_link_loa
         let loader = loader_for(PROSE_WITHOUT_PLUGIN, false);
         let loaded = fixture.parse(PROSE_WITHOUT_PLUGIN, loader);
         let source = payload_of(&loaded);
-        let said = source.parse_failure.as_deref();
-        assert_eq!(said, Some(&b"';' expected. (2:6)"[..]));
+        let said = source.parse_failure.as_ref().map(Refusal::message);
+        assert_eq!(said.as_deref(), Some(&b"';' expected. (2:6)"[..]));
         assert_eq!(source.kind, SourceKind::Program);
     });
 }
@@ -733,7 +736,10 @@ fn empty_module_stands_in_place_of_text_that_is_no_program_where_code_runs_in_pl
     with_texts_that_only_their_load_calls_programs(true, |fixture| {
         let failure_of = |path: &[u8]| {
             let parsed = parse_as_required(fixture, path);
-            payload_of(&parsed).parse_failure.clone()
+            payload_of(&parsed)
+                .parse_failure
+                .as_ref()
+                .map(Refusal::message)
         };
         let said = |text: &str| Some(text.as_bytes().to_vec());
         let actual = failure_of(b"/project/library.so");
@@ -756,20 +762,20 @@ fn executable_carries_text_that_only_its_name_calls_a_program() {
     with_texts_that_only_their_load_calls_programs(false, |fixture| {
         let carried = fixture.parse(b"/project/prose", BY_NAME);
         let source = payload_of(&carried);
-        assert_eq!(source.parse_failure, None);
+        assert!(source.parse_failure.is_none());
         assert_eq!(
             (source.kind, source.loader),
             (SourceKind::Data, Loader::File)
         );
         let required = parse_as_required(fixture, b"/project/library.so");
         let source = payload_of(&required);
-        let said = source.parse_failure.as_deref();
-        assert_eq!(said, Some(&b"Invalid character. (1:1)"[..]));
+        let said = source.parse_failure.as_ref().map(Refusal::message);
+        assert_eq!(said.as_deref(), Some(&b"Invalid character. (1:1)"[..]));
         assert_eq!(source.kind, SourceKind::Program);
         for path in [&b"/project/program.so"[..], b"/project/wrong.ts"] {
             let parsed = parse_as_required(fixture, path);
             let source = payload_of(&parsed);
-            assert_eq!(source.parse_failure, None);
+            assert!(source.parse_failure.is_none());
             assert_eq!(
                 (source.kind, source.loader),
                 (SourceKind::Program, Loader::Ts)
@@ -1359,7 +1365,7 @@ fn page_not_named_as_one_fails_where_a_test_run_loads_it() {
         let source = payload_of(&fragment);
         let expected = (SourceKind::Program, Loader::Js);
         assert_eq!((source.kind, source.loader), expected);
-        assert_eq!(source.parse_failure, None);
+        assert!(source.parse_failure.is_none());
         assert_eq!(
             fragment.hir.source_len as usize,
             PAGE_NOT_NAMED_AS_ONE.len()
@@ -1417,13 +1423,13 @@ fn test_file_that_is_no_program_fails_where_it_is_loaded() {
         assert!(parsed.hir.diagnostics.is_empty() && parsed.hir.has_module_syntax);
         let source = payload_of(&parsed);
         assert_eq!(source.kind, SourceKind::Program);
-        let said = source.parse_failure.as_deref();
-        assert_eq!(said, Some(&b"';' expected. (1:6)"[..]));
+        let said = source.parse_failure.as_ref().map(Refusal::message);
+        assert_eq!(said.as_deref(), Some(&b"';' expected. (1:6)"[..]));
     });
     with_host(&files, |fixture| {
         let parsed = fixture.parse(MAIN, BY_NAME);
         assert!(!parsed.hir.diagnostics.is_empty());
-        assert_eq!(payload_of(&parsed).parse_failure, None);
+        assert!(payload_of(&parsed).parse_failure.is_none());
     });
 }
 

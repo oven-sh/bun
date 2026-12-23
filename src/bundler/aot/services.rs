@@ -916,8 +916,8 @@ impl SourceProvider for BundlerServices {
 
     fn keep_where_text_is_refused(&self, refused: &RefusedText<'_>) {
         let record = RefusedData {
-            is_syntax_error: refused.is_syntax_error,
-            message: refused.message,
+            is_syntax_error: refused.because.is_syntax_error(),
+            message: &refused.because.message(),
             line: refused.line,
             column: refused.column,
             offset: refused.offset as u32,

@@ -23,8 +23,9 @@ use bun_sort::SortByNumber;
 
 pub(crate) use self::module_items::POSITION;
 use self::names_bound_again::find_name_bound_elsewhere;
-use self::writer::{TreeWriter, UnsupportedNode};
-use crate::diagnostics::LoadMessages;
+use self::writer::TreeWriter;
+pub(crate) use self::writer::UnsupportedNode;
+use crate::diagnostics::{InternalError, LoadMessages};
 use crate::load::is_in_node_modules;
 use crate::load::source_provider::{ComponentFile, ModuleName, SourceProvider};
 use crate::load::sources::{ParsedSource, SourceKind};
@@ -158,8 +159,8 @@ impl<'a> ReactCompiler<'a> {
         };
         let is_parsed = self.provider.compile_components(&file, &mut output);
         match output.failure {
-            Some(Failure::Compiler(text)) => self.report_compiler_error(&text, request.path),
-            Some(Failure::Writer(name)) => self.report_unsupported_node(name, request.path),
+            Some(Failure::Compiler(error)) => self.report_compiler_error(&error, request.path),
+            Some(Failure::Writer(node)) => self.report_unsupported_node(node, request.path),
             None if is_parsed => {
                 return Some(output.writer?.into_file(arena, request.module_format));
             }
@@ -168,27 +169,25 @@ impl<'a> ReactCompiler<'a> {
         None
     }
 
-    fn report_unsupported_node(&self, name: &str, path: &[u8]) {
-        let path = BStr::new(to_native(path));
-        let message = format!("React Compiler output has a {name} node in {path}");
-        self.messages.report_internal_error(message.into_bytes());
+    fn report_unsupported_node(&self, node: UnsupportedNode, path: &[u8]) {
+        let path = path.to_vec();
+        let error = InternalError::ReactCompilerNodeUnsupported { node, path };
+        self.messages.report_internal_error(error);
     }
 
     fn report_name_bound_elsewhere(&self, name: &[u8], line: usize, path: &[u8]) {
-        let (name, path) = (BStr::new(name), BStr::new(to_native(path)));
-        let message = format!(
-            "React Compiler output binds {name} of line {line} in {path} to another declaration"
-        );
-        self.messages.report_internal_error(message.into_bytes());
+        let (name, path) = (name.to_vec(), path.to_vec());
+        let error = InternalError::ReactCompilerNameBoundElsewhere { name, line, path };
+        self.messages.report_internal_error(error);
     }
 
-    fn report_compiler_error(&self, text: &str, path: &[u8]) {
+    fn report_compiler_error(&self, error: &CompilerError, path: &[u8]) {
         let path = BStr::new(to_native(path));
         self.messages.with_log(|log| {
             log.add_error_fmt(
                 None,
                 Loc::EMPTY,
-                format_args!("React Compiler: {text} in \"{path}\""),
+                format_args!("React Compiler: {error} in \"{path}\""),
             );
         });
     }
@@ -214,8 +213,8 @@ fn may_hold_component_or_hook(tree: &hir::File<'_>, atoms: &Interner<'_>) -> boo
 }
 
 enum Failure {
-    Compiler(String),
-    Writer(&'static str),
+    Compiler(CompilerError),
+    Writer(UnsupportedNode),
 }
 
 struct CompilerOutput<'a, 's> {
@@ -249,14 +248,14 @@ impl Observer for CompilerOutput<'_, '_> {
             return;
         }
         let Some(function) = self.find_function(compiled.parameters_loc) else {
-            self.failure = Some(Failure::Writer("function at an unknown position"));
+            self.failure = Some(Failure::Writer(UnsupportedNode::FunctionAtUnknownPosition));
             return;
         };
         let writer = self.writer.get_or_insert_with(|| {
             TreeWriter::new(FileBuilder::from_file(self.tree), self.atoms, self.jsx)
         });
-        if let Err(UnsupportedNode(name)) = writer.replace_function(function, compiled) {
-            self.failure = Some(Failure::Writer(name));
+        if let Err(node) = writer.replace_function(function, compiled) {
+            self.failure = Some(Failure::Writer(node));
         }
     }
 
@@ -267,6 +266,6 @@ impl Observer for CompilerOutput<'_, '_> {
     }
 
     fn compilation_failed(&mut self, error: &CompilerError) {
-        self.failure = Some(Failure::Compiler(error.to_string()));
+        self.failure = Some(Failure::Compiler(error.clone()));
     }
 }

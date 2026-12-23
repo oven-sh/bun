@@ -7,7 +7,8 @@ use crate::builtins::table::{self, BuiltinId};
 use crate::builtins::{BuiltinNames, ResolvedBuiltins, RuntimeModule};
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::{
-    Diagnostic, Diagnostics, IgnoreCommentOptions, InternalError, LoadMessages, ProgramView, Span,
+    Diagnostic, Diagnostics, IgnoreCommentOptions, InternalError, LoadMessages, ProgramView,
+    Refusal, Span,
 };
 use crate::link::run_beside;
 use crate::load::contents::entry_points::{NameLeftOut, NameOfLoad};
@@ -921,7 +922,7 @@ impl<'a> Build<'a> {
     fn refuse_guessed_files(&mut self, files: &Files<'_>, host: &LoadHost<'_>) {
         let guessed = &self.files_of_guesses;
         let is_guessed = |file: &FileId| guessed.binary_search(file).is_ok();
-        let mut refused: Vec<(FileId, Vec<u8>)> = Vec::new();
+        let mut refused: Vec<(FileId, Refusal)> = Vec::new();
         for (path, mut log) in host.take_failed_loads() {
             let mut compiled = files.compiled_files().iter().copied();
             let file = compiled.find(|&file| files.file_name(file) == path);
@@ -934,11 +935,15 @@ impl<'a> Build<'a> {
         for &file in guessed {
             let source = parsed_source(files, file);
             if let Some(first) = source.and_then(|source| source.diagnostics.first()) {
-                let sentence = first.code.message(&first.arguments);
-                refused.push((file, sentence));
+                let refusal = Refusal::Compiler {
+                    code: first.code,
+                    arguments: first.arguments.clone(),
+                    at: None,
+                };
+                refused.push((file, refusal));
             }
         }
-        refused.shared_sort();
+        refused.shared_sort_by_cached_key(|it| (it.0, it.1.message()));
         refused.dedup_by_key(|it| it.0);
         self.refused_guessed_files = refused;
     }
@@ -1036,12 +1041,8 @@ impl<'a> Build<'a> {
             self.create_freeze_input(shared, application, None, &contents.found_entry_points);
         input.levels_above_root = host.levels_above_root();
         let lost = host.file_lost_with_texts_of_other_levels();
-        self.stop_at_internal_error(lost.map_or(Ok(()), |file| {
-            let message = b"only at the depth of the disk does the code of a Worker lead to ";
-            Err(InternalError {
-                stage: Stage::Load,
-                message: [&message[..], &file].concat(),
-            })
+        self.stop_at_internal_error(lost.map_or(Ok(()), |path| {
+            Err(InternalError::WorkerFileFoundAtDepthOfDiskAlone { path })
         }))?;
         steps.end("roots of the library");
         let (frozen_application, runtime) = run_beside(

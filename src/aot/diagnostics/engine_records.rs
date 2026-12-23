@@ -1,13 +1,15 @@
 use bun_sema::check::aot::{Effect, FileOrigin, effect_of};
 
 use super::int32_flows::write_int32_message;
-use super::sink::{append_location, to_driver_diagnostic, to_log_message};
-use super::{COMPILER_DIAGNOSTIC_CLASS, Diagnostic, Diagnostics, Severity, new_driver_diagnostic};
+use super::sink::{to_driver_diagnostic, to_log_message};
+use super::{
+    COMPILER_DIAGNOSTIC_CLASS, Diagnostic, Diagnostics, InternalError, Severity,
+    new_driver_diagnostic,
+};
 use crate::diagnostic_codes::Code;
 use crate::engine::{
     EngineResult, InternalErrorRecord, Position, UserDiagnosticRecord, position_of,
 };
-use crate::ir::ModuleId;
 use crate::ir::generated::{DiagnosticSeverity, UserDiagnosticKind, Witness};
 use crate::report::{ModuleLocator, ModuleOrigin, SourceTexts};
 
@@ -93,15 +95,17 @@ impl Diagnostics {
         text: &[u8],
         locator: &mut ModuleLocator<'_>,
     ) {
-        let message = internal_error_text(record, text, locator);
-        let stage = record.kind.stage();
-        self.report_internal_error(stage, message);
+        self.add_internal_error(InternalError::Engine {
+            kind: record.kind,
+            said_by_engine: text.to_vec(),
+            position: position_of(record.location).and_then(|it| locator.position_of(it)),
+        });
     }
 
     pub(super) fn add_user_diagnostic(
         &mut self,
         record: &UserDiagnosticRecord,
-        text: &[u8],
+        said_by_engine: &[u8],
         texts: &SourceTexts,
         locator: &mut ModuleLocator<'_>,
     ) {
@@ -115,7 +119,7 @@ impl Diagnostics {
         let written = write_int32_message(record, flow);
         let text = match &written {
             Some((written, _)) => written.as_slice(),
-            None => text_or_template(text, kind.message()),
+            None => text_or_template(said_by_engine, kind.message()),
         };
         let position = match (position, &written) {
             (Some(position), &Some((_, Some(offset)))) => Some(Position { offset, ..position }),
@@ -125,11 +129,14 @@ impl Diagnostics {
         match effect_of(origin, COMPILER_DIAGNOSTIC_CLASS, severity.category()) {
             Effect::Dropped => return,
             Effect::InternalError => {
-                let mut message = text.to_vec();
-                if let Some(position) = position {
-                    append_module_path(&mut message, texts, position.module);
-                }
-                self.report_internal_error(kind.stage(), message);
+                self.add_internal_error(InternalError::EngineDiagnosticInRuntime {
+                    record: Box::new(*record),
+                    flow: flow.cloned().map(Box::new),
+                    said_by_engine: said_by_engine.to_vec(),
+                    path: position
+                        .map_or(&b""[..], |it| texts.path(it.module))
+                        .to_vec(),
+                });
                 return;
             }
             Effect::StopsBuild | Effect::Warns | Effect::WithdrawsTrust => {}
@@ -143,30 +150,7 @@ impl Diagnostics {
     }
 }
 
-pub(super) fn internal_error_text(
-    record: &InternalErrorRecord,
-    text: &[u8],
-    locator: &mut ModuleLocator<'_>,
-) -> Vec<u8> {
-    let mut message = record.kind.name().as_bytes().to_vec();
-    message.extend_from_slice(b": ");
-    message.extend_from_slice(text_or_template(text, record.kind.message()));
-    let position = position_of(record.location).and_then(|position| locator.position_of(position));
-    if let Some(position) = position {
-        append_location(&mut message, &position.path, position.line, position.column);
-    }
-    message
-}
-
-fn append_module_path(text: &mut Vec<u8>, texts: &SourceTexts, module: ModuleId) {
-    let path = texts.path(module);
-    if !path.is_empty() {
-        text.extend_from_slice(b" at ");
-        text.extend_from_slice(path);
-    }
-}
-
-fn text_or_template<'a>(text: &'a [u8], template: &'static str) -> &'a [u8] {
+pub(super) fn text_or_template<'a>(text: &'a [u8], template: &'static str) -> &'a [u8] {
     if text.is_empty() {
         template.as_bytes()
     } else {

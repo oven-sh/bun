@@ -12,7 +12,7 @@ use bun_sema::hir_from_data::DataValue;
 use bun_sema::session::Arena;
 
 use crate::builtins::Platforms;
-use crate::diagnostics::LoadMessages;
+use crate::diagnostics::{InternalError, LoadMessages};
 use crate::load::data_modules::parse_json;
 use crate::load::locked_builtin_defines::{locked_builtin_defines, runtime_identity_defines};
 use crate::statistics::{Architecture, LimitId};
@@ -227,8 +227,8 @@ fn runtime_defines<'s>(
     let mut defines = Vec::with_capacity(manifest.defines().len());
     for (name, json) in manifest.defines() {
         let Some(value) = parse_json(json, arena, atoms).and_then(define_value) else {
-            let message = [&b"runtime define "[..], &name[..], b" is not valid JSON"];
-            messages.report_internal_error(message.concat());
+            let name = name.to_vec();
+            messages.report_internal_error(InternalError::RuntimeDefineIsNoJson { name });
             continue;
         };
         let path = define_path(name, arena, atoms);

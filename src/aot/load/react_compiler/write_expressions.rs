@@ -24,7 +24,7 @@ enum Operator {
 impl TreeWriter<'_, '_> {
     pub(super) fn write_expression(&mut self, expression: &Expr) -> Written<ExprId> {
         if !self.stack.is_safe_to_recurse() {
-            return Err(UnsupportedNode("nesting"));
+            return Err(UnsupportedNode::Nesting);
         }
         let loc = expression.loc;
         let range = self.range_of(loc);
@@ -299,7 +299,7 @@ impl TreeWriter<'_, '_> {
 
     fn write_import_path(&mut self, import_record_index: u32, range: Range) -> Written<ExprId> {
         let Some(path) = (self.function.import_paths).get(import_record_index as usize) else {
-            return Err(UnsupportedNode("import record"));
+            return Err(UnsupportedNode::ImportRecord);
         };
         let path = self.atoms.intern(path);
         Ok(self.add_expression_at(ExprKind::String(path), range))
@@ -427,7 +427,7 @@ impl TreeWriter<'_, '_> {
             G::PropertyKind::Get => Some((PropKind::Getter, FnKind::Getter)),
             G::PropertyKind::Set => Some((PropKind::Setter, FnKind::Setter)),
             _ => {
-                return Err(UnsupportedNode(property.kind.into()));
+                return Err(UnsupportedNode::Property(property.kind));
             }
         };
         let (Some(key), Some(value)) = (&property.key, &property.value) else {
@@ -767,7 +767,7 @@ impl TreeWriter<'_, '_> {
 }
 
 fn unsupported(tag: ExprTag) -> UnsupportedNode {
-    UnsupportedNode(tag.into())
+    UnsupportedNode::Expression(tag)
 }
 
 fn is_negative(value: f64) -> bool {

@@ -2,6 +2,8 @@ mod engine_records;
 mod front_end;
 mod ignore_comments;
 mod int32_flows;
+mod internal_error;
+mod refusal;
 #[cfg(test)]
 mod shared;
 mod sink;
@@ -25,12 +27,13 @@ pub(crate) use self::engine_records::package_with_slow_code;
 pub(crate) use self::front_end::{describe_first_fold_error, module_name, syntax_errors_of};
 use self::ignore_comments::IgnoreComment;
 pub(crate) use self::ignore_comments::IgnoreCommentOptions;
-pub use self::shared::{InternalError, Severity};
+pub(crate) use self::internal_error::{InternalError, RemovedModule};
+pub(crate) use self::refusal::Refusal;
+pub use self::shared::Severity;
 pub use self::sink::log_diagnostic;
 pub(crate) use self::spans::range_of_node;
 use crate::diagnostic_codes::Code;
 use crate::load::Sources;
-use crate::statistics::Stage;
 
 pub(crate) const COMPILER_DIAGNOSTIC_CLASS: DiagnosticClass = DiagnosticClass::EarlyError;
 
@@ -210,9 +213,7 @@ pub(crate) struct LoadMessages {
 }
 
 impl LoadMessages {
-    pub(crate) fn report_internal_error(&self, message: Vec<u8>) {
-        let stage = Stage::Load;
-        let error = InternalError { stage, message };
+    pub(crate) fn report_internal_error(&self, error: InternalError) {
         self.lists.lock().internal_errors.push(error);
     }
 

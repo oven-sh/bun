@@ -8,7 +8,7 @@ use bun_sema_driver::host::to_native;
 
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::{
-    Diagnostic, ProgramView, Span, SpanLocator, describe_first_fold_error, module_name,
+    Diagnostic, ProgramView, Refusal, Span, SpanLocator, describe_first_fold_error, module_name,
     new_driver_diagnostic,
 };
 use crate::load::contents::FoundEntryPoint;
@@ -164,19 +164,22 @@ pub(super) fn find_guessed_names(
 pub(super) fn describe_silent_failure(
     view: ProgramView<'_, '_>,
     failure: &ModuleFailure,
-) -> Option<Vec<u8>> {
+) -> Option<Refusal> {
     let files = view.files();
     match failure.kind {
         ModuleFailureKind::ExportMayBeAbsent { exporter, name, .. } => {
             let arguments = [module_name(view, exporter), files.atoms.bytes(name)];
-            Some(Code::ExportNotFound.message(&arguments))
+            Some(Refusal::Compiler {
+                code: Code::ExportNotFound,
+                arguments: arguments.map(<[u8]>::to_vec).into(),
+                at: None,
+            })
         }
         ModuleFailureKind::NotAProgram {
             is_silent: true, ..
         } => {
             let source = parsed_source(files, failure.importer);
-            let reason = source.and_then(|source| source.parse_failure.as_deref());
-            let reason = reason.map(<[u8]>::to_vec);
+            let reason = source.and_then(|source| source.parse_failure.clone());
             reason.or_else(|| describe_first_fold_error(view, failure.importer))
         }
         _ => None,
@@ -187,10 +190,10 @@ pub(super) fn refuse_guessed_file(
     view: ProgramView<'_, '_>,
     project_root: &[u8],
     file: FileId,
-    reason: &[u8],
+    reason: &Refusal,
 ) -> Diagnostic {
     let path = compute_display_path(project_root, to_native(view.files().file_name(file)));
-    Diagnostic::new(Code::WorkerFileIsRefused, None, &[&path, reason])
+    Diagnostic::new(Code::WorkerFileIsRefused, None, &[&path, &reason.message()])
 }
 
 pub(super) fn describe_guessed_files(

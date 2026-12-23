@@ -41,7 +41,9 @@ use self::program_reach::LeftOutCode;
 use self::runtime_reach::KnownRegions;
 use crate::builtins::{BuiltinNames, Platforms, RuntimeFunction, table};
 use crate::diagnostic_codes::Code;
-use crate::diagnostics::{Diagnostic, Diagnostics, InternalError, LoadMessages, ProgramView};
+use crate::diagnostics::{
+    Diagnostic, Diagnostics, InternalError, LoadMessages, ProgramView, Refusal, RemovedModule,
+};
 use crate::emit::{
     FunctionsWithoutCode, ProgramBytes, emit_with_bodies_in_bytes, emit_with_external_bodies,
 };
@@ -181,7 +183,7 @@ pub(crate) struct Build<'a> {
     /// The files that are compiled only because a Worker may start from one of them. Sorted.
     files_of_guesses: Vec<FileId>,
     /// Those of them that failed to load, and what failed. Sorted.
-    refused_guessed_files: Vec<(FileId, Vec<u8>)>,
+    refused_guessed_files: Vec<(FileId, Refusal)>,
     /// `Code::TextIsReadDifferently`
     files_read_differently: Vec<Diagnostic>,
     pub(crate) started_workers: StartedWorkers,
@@ -356,23 +358,17 @@ fn collect_paths_of_modules_without_bodies(program: &Program) -> Vec<(usize, Vec
 fn describe_missing_library_modules(
     engine: &EngineResult,
     paths_of_modules_without_bodies: &[(usize, Vec<u8>)],
-) -> Option<String> {
-    let mut names: Vec<String> = Vec::new();
+) -> Option<InternalError> {
+    let mut removed = Vec::new();
     for record in engine.missing_library_modules() {
         let module = record.module_id().index();
         let found = paths_of_modules_without_bodies.binary_search_by_key(&module, |entry| entry.0);
-        names.push(match found {
-            Ok(at) => bstr::BStr::new(&paths_of_modules_without_bodies[at].1).to_string(),
-            Err(_) => format!("number {}", record.module),
+        removed.push(match found {
+            Ok(at) => RemovedModule::Path(paths_of_modules_without_bodies[at].1.clone()),
+            Err(_) => RemovedModule::Number(record.module),
         });
     }
-    if names.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "the program evaluates built-in modules that the load stage removed: {}",
-        names.join(", ")
-    ))
+    (!removed.is_empty()).then_some(InternalError::LibraryModulesRemoved(removed))
 }
 
 fn names_one_of<'f>(
@@ -423,10 +419,7 @@ pub fn compile(
         Ok(engine_options) => engine_options,
         Err(rejected) => {
             let mut diagnostics = Diagnostics::new();
-            diagnostics.add_internal_error(InternalError {
-                stage: Stage::Any,
-                message: rejected.sentence,
-            });
+            diagnostics.add_internal_error(InternalError::OptionWordRejected(rejected));
             return Err(fail(Stage::Any, diagnostics, Statistics::default(), log));
         }
     };
@@ -615,11 +608,8 @@ impl<'a> Build<'a> {
         let of_library = program.runtime_functions.iter().map(|entry| entry.function);
         let mut named = bodies.chain(of_library);
         if named.any(|function| function.index() >= function_count) {
-            self.diagnostics.add_internal_error(InternalError {
-                stage: Stage::LinkAndEmit,
-                message: b"the program refers to a function that the link stage did not pass on"
-                    .to_vec(),
-            });
+            self.diagnostics
+                .add_internal_error(InternalError::FunctionNotPassedOn);
             return Err(Stage::LinkAndEmit);
         }
         let in_parallel = self.parallel_runner();
@@ -759,10 +749,8 @@ impl<'a> Build<'a> {
             && engine.image().is_none()
             && !self.diagnostics.has_errors()
         {
-            self.diagnostics.add_internal_error(InternalError {
-                stage: Stage::Any,
-                message: b"the engine returned neither an image nor an error".to_vec(),
-            });
+            self.diagnostics
+                .add_internal_error(InternalError::NeitherImageNorError);
         }
         engine
     }
@@ -775,30 +763,23 @@ impl<'a> Build<'a> {
         let holds_named_functions_of_host_alone = self.keeps_library_code_without_names;
         let lacked = engine.missing_library_functions().iter();
         let lacked = lacked.map(|record| RuntimeFunction(record.function));
-        let names: Vec<String> = lacked
-            .filter_map(|function| match table::runtime_function(function) {
-                Some(data) if !data.platforms.contains(platform) => None,
+        let removed: Vec<RuntimeFunction> = lacked
+            .filter(|&function| match table::runtime_function(function) {
+                Some(data) if !data.platforms.contains(platform) => false,
                 Some(data)
                     if holds_named_functions_of_host_alone
                         && data.role == table::RuntimeFunctionRole::HostBuiltin =>
                 {
-                    None
+                    false
                 }
-                Some(data) => Some(format!("{} of {}", data.export_name, data.file)),
-                None => Some(format!("number {}", function.0)),
+                Some(_) | None => true,
             })
             .collect();
-        if names.is_empty() {
+        if removed.is_empty() {
             return;
         }
-        let message = format!(
-            "the program calls built-in functions that the load stage removed: {}",
-            names.join(", ")
-        );
-        self.diagnostics.add_internal_error(InternalError {
-            stage: Stage::Load,
-            message: message.into_bytes(),
-        });
+        self.diagnostics
+            .add_internal_error(InternalError::LibraryFunctionsRemoved(removed));
     }
 
     fn report_missing_library_modules(&mut self, engine: &EngineResult) {
@@ -806,13 +787,9 @@ impl<'a> Build<'a> {
             return;
         }
         let paths = &self.paths_of_modules_without_bodies;
-        let Some(message) = describe_missing_library_modules(engine, paths) else {
-            return;
-        };
-        self.diagnostics.add_internal_error(InternalError {
-            stage: Stage::Load,
-            message: message.into_bytes(),
-        });
+        if let Some(error) = describe_missing_library_modules(engine, paths) {
+            self.diagnostics.add_internal_error(error);
+        }
     }
 
     fn is_start_followed_by_load(&self, witness: &Witness, texts: &SourceTexts) -> bool {

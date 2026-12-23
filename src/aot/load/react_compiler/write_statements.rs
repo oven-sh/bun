@@ -30,7 +30,7 @@ impl TreeWriter<'_, '_> {
 
     pub(super) fn write_statement(&mut self, statement: &Stmt) -> Written<StmtId> {
         if !self.stack.is_safe_to_recurse() {
-            return Err(UnsupportedNode("nesting"));
+            return Err(UnsupportedNode::Nesting);
         }
         let loc = statement.loc;
         let kind = match &statement.data {
@@ -141,7 +141,7 @@ impl TreeWriter<'_, '_> {
                 return self.write_function_declaration(&function.func, loc);
             }
             _ => {
-                return Err(UnsupportedNode::statement(statement.data.tag()));
+                return Err(UnsupportedNode::Statement(statement.data.tag()));
             }
         };
         Ok(self.add_statement(kind, loc))
@@ -185,7 +185,7 @@ impl TreeWriter<'_, '_> {
             S::Kind::KVar => VarKind::Var,
             S::Kind::KLet => VarKind::Let,
             S::Kind::KConst => VarKind::Const,
-            S::Kind::KUsing | S::Kind::KAwaitUsing => return Err(UnsupportedNode("using")),
+            S::Kind::KUsing | S::Kind::KAwaitUsing => return Err(UnsupportedNode::Using),
         };
         let mut declarations = Vec::with_capacity(local.decls.len());
         for declaration in local.decls.iter() {
@@ -238,7 +238,7 @@ impl TreeWriter<'_, '_> {
             return self.write_local(local, head.loc, annotation);
         }
         let StmtData::SExpr(expression) = &head.data else {
-            return Err(UnsupportedNode::statement(head.data.tag()));
+            return Err(UnsupportedNode::Statement(head.data.tag()));
         };
         let expression = self.write_expression(&expression.value)?;
         Ok(self.add_statement(StmtKind::Expr(expression), head.loc))

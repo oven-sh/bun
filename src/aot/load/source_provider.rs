@@ -133,10 +133,40 @@ pub struct PathsOfProgram<'a> {
     pub program_files: &'a [EntryPointPaths],
 }
 
+#[derive(Copy, Clone)]
+pub enum DataRefusal<'a> {
+    BlankJson,
+    NotParsed {
+        display_path: &'a [u8],
+        loader: Loader,
+    },
+}
+
+impl DataRefusal<'_> {
+    pub fn is_syntax_error(self) -> bool {
+        match self {
+            DataRefusal::BlankJson => true,
+            DataRefusal::NotParsed { loader, .. } => loader == Loader::Json,
+        }
+    }
+
+    pub fn message(self) -> Vec<u8> {
+        match self {
+            DataRefusal::BlankJson => b"JSON Parse error: Unexpected EOF".to_vec(),
+            DataRefusal::NotParsed {
+                display_path,
+                loader,
+            } => {
+                let kind = loader.type_attribute().as_bytes();
+                [b"\"", display_path, b"\" could not be parsed as ", kind].concat()
+            }
+        }
+    }
+}
+
 pub struct RefusedText<'a> {
     pub path: &'a [u8],
-    pub is_syntax_error: bool,
-    pub message: &'a [u8],
+    pub because: DataRefusal<'a>,
     pub line: i32,
     pub column: i32,
     pub offset: usize,

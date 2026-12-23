@@ -10,7 +10,7 @@ use super::summary::{collect_names_followed, collect_program_file_paths, encode_
 use super::{BoundBuild, BoundProject, Build, LoadedBuild};
 use crate::builtins::{BuiltinValuePaths, RuntimeModule, builtin_type_paths, table};
 use crate::diagnostic_codes::Code;
-use crate::diagnostics::{Diagnostic, Diagnostics, ProgramView, Span, range_of_node};
+use crate::diagnostics::{Diagnostic, Diagnostics, ProgramView, Refusal, Span, range_of_node};
 use crate::ir::generated::ModuleRequestKind;
 use crate::ir::{InParallel, filter_each};
 use crate::known_helpers::KnownHelpers;
@@ -20,12 +20,9 @@ use crate::load::contents::worker_entries::source_path_of;
 use crate::load::loaders::{gives_data, loader_by_path};
 use crate::load::module_paths::compute_display_path;
 use crate::load::plugin_modules::{first_error_of, warn_instead_of_errors};
-use crate::load::source_provider::{RefusedText, SourceProvider};
-use crate::load::sources::{
-    JSON_PARSE_ERROR_FOR_BLANK_TEXT, Sources, may_replace_evaluators, parsed_source,
-};
+use crate::load::source_provider::{DataRefusal, RefusedText, SourceProvider};
+use crate::load::sources::{Sources, may_replace_evaluators, parsed_source};
 use crate::load::{PerProject, ProjectId};
-use crate::module_keys::type_attribute_of;
 use crate::modules::{
     self, BindInput, BoundModules, DeferredExports, ImportBinding, LinkedProject, ModuleGraph,
     ModuleKind, ModuleRef, ModuleRequest, Shape, SiteAnswer,
@@ -1527,21 +1524,16 @@ fn keep_where_parsers_refused_data(
         let Some((loader, place)) = source.and_then(|it| it.refused_at.as_ref()) else {
             continue;
         };
-        let said_by_bun_run = source
-            .and_then(|it| it.parse_failure.as_deref())
-            .filter(|&it| it == JSON_PARSE_ERROR_FOR_BLANK_TEXT);
         let paths = sources.module_paths(file);
-        let message = [
-            &b"\""[..],
-            paths.display_path,
-            b"\" could not be parsed as ",
-            type_attribute_of(*loader).as_bytes(),
-        ]
-        .concat();
         provider.keep_where_text_is_refused(&RefusedText {
             path: paths.public_path,
-            is_syntax_error: *loader == Loader::Json,
-            message: said_by_bun_run.unwrap_or(&message),
+            because: match source.and_then(|it| it.parse_failure.as_ref()) {
+                Some(Refusal::BlankJson) => DataRefusal::BlankJson,
+                _ => DataRefusal::NotParsed {
+                    display_path: paths.display_path,
+                    loader: *loader,
+                },
+            },
             line: place.line,
             column: place.column,
             offset: place.offset,
@@ -1748,12 +1740,12 @@ impl Build<'_> {
             let mut said_of_sure = Log::init();
             manifests = bundle(&pages, &mut said_of_sure);
             if manifests.is_ok() {
-                let sentence = first_error_of(&said);
+                let refusal = first_error_of(&said);
                 warn_instead_of_errors(&mut said);
                 loaded.messages.say(&said);
                 let refused = &mut self.refused_guessed_files;
-                refused.extend(guessed.into_iter().map(|page| (page, sentence.clone())));
-                refused.shared_sort();
+                refused.extend(guessed.into_iter().map(|page| (page, refusal.clone())));
+                refused.shared_sort_by_cached_key(|it| (it.0, it.1.message()));
             }
             said = said_of_sure;
         }

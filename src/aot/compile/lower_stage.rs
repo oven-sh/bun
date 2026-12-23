@@ -8,7 +8,8 @@ use super::{BoundBuild, Build, CodeLoadedAtRunTime, LoadedBuild, LoadedProject};
 use crate::builtins::id::BuiltinId;
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::{
-    DiagnosticBuffer, Diagnostics, InternalError, describe_first_fold_error, syntax_errors_of,
+    DiagnosticBuffer, Diagnostics, InternalError, Refusal, describe_first_fold_error,
+    syntax_errors_of,
 };
 use crate::ir::generated::FunctionRole;
 use crate::ir::{InParallel, extend_from_boxes, run_serially};
@@ -74,7 +75,7 @@ pub(crate) struct LoweredUnit {
     pub known_helpers: KnownHelpersLowered,
     pub function_sources_reparsed: u64,
     pub written_function_names: Vec<u8>,
-    pub thrown_at_load: Option<Vec<u8>>,
+    pub thrown_at_load: Option<Refusal>,
 }
 
 /// How the build and the project itself see the files of a program.
@@ -97,7 +98,7 @@ struct DecidedProject {
     first_reported_early_errors: Vec<(FileId, u32)>,
     files_nested_too_deeply: Vec<FileId>,
     /// The files that failed to load and that only a Worker may start, with what failed.
-    refused_files: Vec<(FileId, Vec<u8>)>,
+    refused_files: Vec<(FileId, Refusal)>,
 }
 
 impl DecidedProject {
@@ -107,7 +108,7 @@ impl DecidedProject {
         Some(&self.roles.diagnostics[first[at].1 as usize].diagnostic)
     }
 
-    fn refusal_of(&self, file: FileId) -> Option<&[u8]> {
+    fn refusal_of(&self, file: FileId) -> Option<&Refusal> {
         let refused = &self.refused_files;
         let at = refused.binary_search_by_key(&file, |entry| entry.0).ok()?;
         Some(&refused[at].1)
@@ -289,8 +290,8 @@ impl<'a, 'b, 's> ProjectToLower<'a, 'b, 's> {
         parts: &PartsOfVisit<'_, 's>,
     ) -> Option<Option<LoweredUnit>> {
         let may_fail_where_loaded = self.may_fail_where_loaded(file);
-        if let Some(sentence) = self.decided.refusal_of(file) {
-            let lower = || self.lower_module_that_throws(checker, file, sentence);
+        if let Some(refusal) = self.decided.refusal_of(file) {
+            let lower = || self.lower_module_that_throws(checker, file, refusal.clone());
             return self.count_instructions(lower);
         }
         let is_refused = self.cannot_be_lowered(checker, file)
@@ -298,24 +299,24 @@ impl<'a, 'b, 's> ProjectToLower<'a, 'b, 's> {
                 && (self.is_nested_too_deeply_to_check(checker, file)
                     || self.is_commonjs_file_that_folding_refuses(file));
         if is_refused {
-            let sentence = match may_fail_where_loaded {
+            let refusal = match may_fail_where_loaded {
                 true => self.describe_first_error(checker, file),
                 false => None,
             };
-            let Some(sentence) = sentence else {
+            let Some(refusal) = refusal else {
                 return Some(None);
             };
-            let lower = || self.lower_module_that_throws(checker, file, &sentence);
+            let lower = || self.lower_module_that_throws(checker, file, refusal);
             return self.count_instructions(lower);
         }
         self.count_instructions(|| {
             let mut lowered = lower_file(self.inputs, checker, file, Some(parts))?;
             let view = self.loaded.view();
             if may_fail_where_loaded
-                && let Some(sentence) = lowered.diagnostics.take_errors_found_at_load(view)
+                && let Some(refusal) = lowered.diagnostics.take_errors_found_at_load(view)
             {
                 drop(lowered);
-                return self.lower_module_that_throws(checker, file, &sentence);
+                return self.lower_module_that_throws(checker, file, refusal);
             }
             let in_parallel = parts.in_parallel();
             Some(Some(finish_lowered_file(&self.keys, lowered, in_parallel)))
@@ -326,12 +327,12 @@ impl<'a, 'b, 's> ProjectToLower<'a, 'b, 's> {
         &self,
         checker: &mut Checker<'_, 's>,
         file: FileId,
-        sentence: &[u8],
+        refusal: Refusal,
     ) -> Option<Option<LoweredUnit>> {
-        let lowered = lower_file_that_throws(self.inputs, checker, file, sentence)?;
+        let lowered = lower_file_that_throws(self.inputs, checker, file, &refusal.message())?;
         Some(Some(LoweredUnit {
             diagnostics: DiagnosticBuffer::default(),
-            thrown_at_load: Some(sentence.to_vec()),
+            thrown_at_load: Some(refusal),
             ..finish_lowered_file(&self.keys, lowered, &run_serially)
         }))
     }
@@ -362,32 +363,34 @@ impl<'a, 'b, 's> ProjectToLower<'a, 'b, 's> {
             && !self.loaded.loaded.files().analysis(file).errors.is_empty()
     }
 
-    fn describe_first_error(&self, checker: &Checker<'_, '_>, file: FileId) -> Option<Vec<u8>> {
+    fn describe_first_error(&self, checker: &Checker<'_, '_>, file: FileId) -> Option<Refusal> {
         let files = self.loaded.loaded.files();
         let hir = files.hir(file);
         if hir.ran_out_of_stack || self.is_nested_too_deeply_to_check(checker, file) {
-            let path = self.loaded.sources.public_path(file);
-            return Some(Code::FileNestedTooDeeply.message(&[path]));
+            return Some(Refusal::Compiler {
+                code: Code::FileNestedTooDeeply,
+                arguments: vec![self.loaded.sources.public_path(file).to_vec()],
+                at: None,
+            });
         }
-        let at_offset = |sentence: Vec<u8>, offset: u32| {
+        let located = |error: &bun_sema::hir::Diagnostic| {
             let locator = TextLocator::new(files.module(file).file_name(), &hir.text[..]);
-            with_position(sentence, locator.line_and_column(offset))
+            Refusal::EarlyError {
+                error: error.clone(),
+                at: locator.line_and_column(error.start),
+            }
         };
         let is_no_javascript =
             |it: &&bun_sema::hir::Diagnostic| it.kind == bun_sema::hir::DiagnosticKind::Js;
         let of_parser = syntax_errors_of(hir).next();
         if let Some(first) = of_parser.or_else(|| hir.diagnostics.iter().find(is_no_javascript)) {
-            let (_, template) = messages::message(first.code)?;
-            let mut sentence = Vec::new();
-            messages::format(&mut sentence, template, &first.args);
-            return Some(at_offset(sentence, first.start));
+            return messages::message(first.code).map(|_| located(first));
         }
-        if let Some((sentence, start)) = checker.first_early_error(file) {
-            return Some(at_offset(sentence.to_vec(), start));
+        if let Some(first) = checker.first_early_error(file) {
+            return Some(located(first));
         }
         if let Some(first) = self.decided.first_reported_early_error(file) {
-            let sentence = bun_core::strings::split(&first.text, b"\n").next()?;
-            return Some(with_position(sentence.to_vec(), (first.line, first.column)));
+            return Some(Refusal::Reported(Box::new(first.clone())));
         }
         describe_first_fold_error(self.loaded.view(), file)
     }
@@ -426,11 +429,11 @@ impl Build<'_> {
         );
         let view = loaded.project(ProjectId::Application).view();
         for (file, unit) in &checked.application.lowered {
-            if let Some(sentence) = thrown_at_load(unit)
+            if let Some(refusal) = thrown_at_load(unit)
                 && self.files_of_guesses.binary_search(file).is_ok()
             {
                 let project_root = &self.options.load.project_root;
-                let warning = refuse_guessed_file(view, project_root, *file, sentence);
+                let warning = refuse_guessed_file(view, project_root, *file, refusal);
                 self.diagnostics.add(Some(view), warning);
             }
         }
@@ -775,10 +778,8 @@ impl Build<'_> {
         for (file, lowered) in checked.lowered {
             let Some(lowered) = lowered else {
                 if !self.diagnostics.has_errors() {
-                    self.diagnostics.add_internal_error(InternalError {
-                        stage: Stage::Lower,
-                        message: b"a file was not lowered and has no error".to_vec(),
-                    });
+                    self.diagnostics
+                        .add_internal_error(InternalError::FileNotLowered);
                 }
                 continue;
             };
@@ -1426,8 +1427,8 @@ fn warn_of_type_errors_where(
     }
 }
 
-fn thrown_at_load(unit: &Option<LoweredUnit>) -> Option<&[u8]> {
-    unit.as_ref()?.thrown_at_load.as_deref()
+fn thrown_at_load(unit: &Option<LoweredUnit>) -> Option<&Refusal> {
+    unit.as_ref()?.thrown_at_load.as_ref()
 }
 
 fn drop_errors_of_modules_that_throw(
@@ -1479,11 +1480,6 @@ fn is_well_formed(files: &Files<'_>, file: FileId) -> bool {
     syntax_errors_of(hir).next().is_none()
         && !hir.ran_out_of_stack
         && !classes.any(|&it| it.is_some() && bound.symbol(it).name == known::missing)
-}
-
-fn with_position(mut sentence: Vec<u8>, (line, column): (u32, u32)) -> Vec<u8> {
-    sentence.extend_from_slice(format!(" ({line}:{column})").as_bytes());
-    sentence
 }
 
 fn finish_lowered_file(

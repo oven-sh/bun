@@ -1,4 +1,4 @@
-use crate::diagnostics::LoadMessages;
+use crate::diagnostics::{InternalError, LoadMessages, Refusal};
 use crate::load::source_provider::{
     FILE_NAMESPACE, Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
     SourceOrigin, SourceProvider,
@@ -481,13 +481,11 @@ impl<'a> PluginModules<'a> {
                 reads.still_deferred.push(module.host_path.clone());
                 continue;
             }
-            let message = [
-                &b"a deferred load was never answered: "[..],
-                module.namespace.as_slice(),
-                b":",
-                module.path.as_slice(),
-            ];
-            self.messages.report_internal_error(message.concat());
+            self.messages
+                .report_internal_error(InternalError::DeferredLoadNeverAnswered {
+                    namespace: module.namespace.clone(),
+                    path: module.path.clone(),
+                });
             cell.get_or_init(|| None);
         }
         reads.texts.shared_sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -598,10 +596,10 @@ impl<'a> PluginModules<'a> {
     }
 }
 
-pub(crate) fn first_error_of(log: &Log) -> Vec<u8> {
+pub(crate) fn first_error_of(log: &Log) -> Refusal {
     log.msgs.with_taken(|msgs| {
         let first = msgs.iter().find(|it| it.kind == Kind::Err);
-        first.map_or_else(Vec::new, |it| it.data.text.to_vec())
+        Refusal::Logged(Box::new(first.cloned().unwrap_or_default()))
     })
 }
 

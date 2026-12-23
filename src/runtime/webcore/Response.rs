@@ -12,7 +12,9 @@ use crate::webcore::jsc::{
 use bun_core::{String as BunString, StringView, Utf8Bytes};
 use bun_http_types::Method::Method;
 
-use super::body::{Body, BodyMixin, Value as BodyValue, ValueError as BodyValueError};
+use super::body::{
+    Body, BodyMixin, ReportedSize, Value as BodyValue, ValueError as BodyValueError,
+};
 use super::request::Pristine;
 use super::{FetchHeaders, ReadableStream};
 
@@ -101,8 +103,7 @@ pub(crate) struct Response {
     weak_ptr_data: WeakPtrData,
     pub(crate) js_ref: JsRef,
 
-    // We must report a consistent value for this
-    reported_estimated_size: Cell<usize>,
+    reported_size: ReportedSize,
 
     /// Fetch's `AbortSignal` listener; survives `FetchTasklet` teardown so a fully-buffered body is still errored.
     abort_listener: OnceCell<bun_ptr::AliasableBox<BodyAbortListener>>,
@@ -118,7 +119,7 @@ impl Default for Response {
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
             js_ref: JsRef::empty(),
-            reported_estimated_size: Cell::new(0),
+            reported_size: Default::default(),
             abort_listener: OnceCell::new(),
         }
     }
@@ -172,6 +173,18 @@ impl BodyMixin for Response {
     fn ensure_headers(&self, global_this: &JSGlobalObject) -> bun_jsc::JsResult<()> {
         self.get_or_create_headers(global_this).map(|_| ())
     }
+    #[inline]
+    fn header_list(&self) -> Option<&HeadersRef> {
+        self.init.get().headers.as_ref()
+    }
+    #[inline]
+    fn reported_size(&self) -> &ReportedSize {
+        &self.reported_size
+    }
+    #[inline]
+    fn estimated_size_without_body(&self) -> usize {
+        self.url.get().byte_slice().len() + self.init.get().status_text.byte_slice().len()
+    }
 }
 
 impl Response {
@@ -202,6 +215,7 @@ impl Response {
     #[inline]
     pub(crate) fn set_init_headers(&self, headers: Option<HeadersRef>) {
         self.init.with_mut(|init| init.headers = headers);
+        self.did_replace_headers();
     }
 
     #[inline]
@@ -245,7 +259,11 @@ impl Response {
 
     #[inline]
     pub(crate) fn swap_init_headers(&self) -> Option<HeadersRef> {
-        self.init.with_mut(|init| init.headers.take())
+        let headers = self.init.with_mut(|init| init.headers.take());
+        if headers.is_some() {
+            self.did_replace_headers();
+        }
+        headers
     }
 
     /// Removes what describes the bytes as they were before `fetch()` decoded them.
@@ -273,7 +291,8 @@ impl Response {
         if !names_decoded_coding {
             return;
         }
-        let headers = self.swap_init_headers().unwrap();
+        // A reference of its own, because `set_init` writes what `headers` borrows.
+        let headers = self.header_list().cloned().unwrap();
         headers.fast_remove(HTTPHeaderName::ContentEncoding);
         headers.fast_remove(HTTPHeaderName::ContentLength);
         if self.status_code() == 206
@@ -284,7 +303,7 @@ impl Response {
             headers.fast_remove(HTTPHeaderName::ContentRange);
             self.set_init(self.get_method(), 200, BunString::EMPTY);
         }
-        self.set_init_headers(Some(headers));
+        self.did_change_headers();
     }
 
     /// Settles what the body says about the headers. Call it before the body is taken to be sent.
@@ -305,7 +324,13 @@ impl Response {
     }
 
     pub(crate) fn estimated_size(this: &Response) -> usize {
-        this.reported_estimated_size.get()
+        this.reported_size.get()
+    }
+
+    pub(crate) fn memory_cost(&self) -> usize {
+        self.estimated_size_without_body()
+            + self.body.value.get().memory_cost()
+            + self.header_list_to_report().map_or(0, |it| it.cost())
     }
 
     /// R-2: returns `&mut BodyValue` from `&self` via the `JsCell` escape
@@ -319,14 +344,6 @@ impl Response {
 }
 
 impl Response {
-    pub(crate) fn calculate_estimated_byte_size(&self) {
-        self.reported_estimated_size.set(
-            self.body.value.get().estimated_size()
-                + self.url.get().byte_slice().len()
-                + self.init.get().status_text.byte_slice().len(),
-        );
-    }
-
     #[inline]
     fn check_body_stream_ref(&self, global_object: &JSGlobalObject) {
         <Self as BodyMixin>::check_body_stream_ref(self, global_object)
@@ -342,8 +359,7 @@ impl Response {
         self: RefPtr<Self>,
         global_object: &JSGlobalObject,
     ) -> bun_jsc::WrapperGuard<'_, Self> {
-        self.calculate_estimated_byte_size();
-        let this = js::wrap(self, global_object);
+        let this = Self::create_object(self, |it| js::wrap(it, global_object));
         this.set_js_ref_weak();
 
         this.check_body_stream_ref(global_object);
@@ -463,7 +479,8 @@ impl Response {
 
     pub(crate) fn get_headers(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global_this = cx.global();
-        Ok(self.get_or_create_headers(global_this)?.to_js(global_this))
+        let headers = self.get_or_create_headers(global_this)?;
+        Ok(self.headers_to_js(headers, global_this))
     }
 
     pub(crate) fn get_content_type(&self) -> Option<Utf8Bytes<'_>> {
@@ -555,7 +572,7 @@ impl Response {
             let headers_js = self
                 .get_or_create_headers(formatter.global_this())
                 .map_err(js_err)?
-                .to_js(formatter.global_this());
+                .to_js_unreported(formatter.global_this());
             formatter
                 .print_as::<_, ENABLE_ANSI_COLORS>(
                     bun_jsc::FormatAs::Private,
@@ -806,7 +823,7 @@ impl Response {
         init: JsLocal<'a>,
     ) -> JsResult<JsWrapper<'a, Self>> {
         let response = Self::construct_into(cx.global(), body.to_js(), init.to_js())?;
-        let this_value = structure.create(&cx.heap, response);
+        let this_value = Self::create_object(response, |it| structure.create(&cx.heap, it));
         this_value.set_js_ref_weak();
         Self::wrapped_by(this_value).check_body_stream_ref(cx.global());
         Ok(this_value)
@@ -929,7 +946,6 @@ impl Response {
             init: JsCell::new(init),
             ..Default::default()
         });
-        response.calculate_estimated_byte_size();
         Ok(response)
     }
 

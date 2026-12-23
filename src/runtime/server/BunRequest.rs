@@ -47,8 +47,7 @@ pub(crate) fn params_of(global: &JSGlobalObject, value: JSValue) -> Option<JSVal
 
 impl Request {
     fn into_bun_request<'a>(self: RefPtr<Self>, heap: &JsHeap<'a>) -> Object<'a> {
-        self.calculate_estimated_byte_size();
-        js::create(heap, self)
+        Self::create_object(self, |it| js::create(heap, it))
     }
 
     pub(super) fn wrap_for_route<'a>(

@@ -63,6 +63,21 @@ console.log(count, peak() < 100);`,
     300_000,
   );
 
+  test.each(["inference", "parts", "closed"])(
+    "the holes of long arrays stay below a limit, --without %s",
+    async without => {
+      using cwd = tempDir("bun-static-peaks", {
+        "main.mjs": `${PEAK}
+const pages = Array.from({ length: 200 }, (_, n) => [0.5, n]);
+for (const page of pages) page.length = parseInt("100000" + process.argv.length);
+console.log(pages.every((page, n) => page[1] === n && page.length === 1000002), peak() < 200);`,
+      });
+      await build(cwd, "--without", without);
+      expect(await run(cwd, "env", "BUN_STATIC_MEMORY_MB=256", "./main")).toBe("true true\n");
+    },
+    300_000,
+  );
+
   test("a program rests again after work that has not made its heap grow", async () => {
     using cwd = tempDir("bun-static-peaks", {
       "main.mjs": `import { readFileSync } from "node:fs";

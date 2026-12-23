@@ -948,7 +948,7 @@ static void set_length(P a, u64 length) {
     each_lost([&](u32 n, u64) { remove_property(b, n); });
   }
   auto would_fill_heap = [&] { return UNLIKELY(length > 1 << 17) && HAS_PARTS && length > EXTRA(a) >> 2 && is_far(length, LEN(a), 0) && !has_room(8 * length); };
-  if (LIKELY(!is_sparse(a) && !is_far_length(a, length) && !would_fill_heap())) return resize(a, length);
+  if (LIKELY(!is_sparse(a) && !is_far_length(a, length) && !would_fill_heap())) return resize(a, length), note_padding(a, length);
   spill(a);
   FAR_LENGTH(a) = f64_V(length);
   gather_elements(a);

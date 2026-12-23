@@ -96,19 +96,35 @@ pub fn parse_only_text<R>(
     jsc_builtin_syntax: bool,
     f: impl FnOnce(&ParsedOnly<'_, '_, '_>) -> R,
 ) -> Option<R> {
-    let arena = bun_alloc::Arena::new();
-    let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
-    let _ast_scope = ast_memory_allocator.enter();
     let source = bun_ast::Source::init_path_string(&b"chunk.js"[..], text);
     let mut options = Options::init(Default::default(), bun_ast::Loader::Js);
     options.features.no_macros = true;
     options.features.top_level_await = top_level_await;
     options.jsc_builtin_syntax = jsc_builtin_syntax;
     options.suppress_warnings_about_weird_code = true;
+    let (mut f, mut result) = (Some(f), None);
+    parse_apart(&source, options, &mut |parser| {
+        result = f.take().and_then(|f| parser.parse_only(f).ok());
+    });
+    result
+}
+
+/// Calls `parse` with a parser of `source` that reports nothing, unless the first token is an error.
+/// What it parses is in memory of its own, which is freed when `parse` returns.
+#[inline(never)]
+fn parse_apart(
+    source: &bun_ast::Source<'_>,
+    options: Options<'_, '_>,
+    parse: &mut dyn FnMut(Parser<'_, '_>),
+) {
+    let arena = bun_alloc::Arena::new();
+    let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
+    let _ast_scope = ast_memory_allocator.enter();
     let define = Define::default();
     let log = bun_ast::Log::init();
-    let parser = Parser::init(options, &log, &source, &define, &arena).ok()?;
-    parser.parse_only(f).ok()
+    if let Ok(parser) = Parser::init(options, &log, source, &define, &arena) {
+        parse(parser);
+    }
 }
 
 /// The names that a TypeScript file declares, imports or exports at module scope and that leave no
@@ -125,23 +141,21 @@ impl ErasedNames {
     #[cold]
     pub fn of(source: &bun_ast::Source, loader: bun_ast::Loader) -> ErasedNames {
         debug_assert!(loader.is_typescript());
-        let arena = bun_alloc::Arena::new();
-        let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
-        let _ast_scope = ast_memory_allocator.enter();
         let mut options = Options::init(Default::default(), loader);
         options.features.top_level_await = true;
-        let define = Define::default();
-        let log = bun_ast::Log::init();
-        let unknown = ErasedNames {
+        let mut erased = ErasedNames {
             is_open: true,
             ..Default::default()
         };
-        match Parser::init(options, &log, source, &define, &arena) {
-            Ok(parser) => parser.erased_names().unwrap_or(unknown),
-            Err(_) => unknown,
-        }
+        parse_apart(source, options, &mut |parser| {
+            if let Ok(parsed) = parser.erased_names() {
+                erased = parsed;
+            }
+        });
+        erased
     }
 
+    #[inline(never)]
     pub fn may_have(&self, name: &[u8]) -> bool {
         self.is_open || self.names.contains(name)
     }
@@ -596,7 +610,7 @@ impl<'a, 'log> Parser<'a, 'log> {
             match stmt.data {
                 js_ast::StmtData::SExportClause(clause) => {
                     for item in clause.items.iter() {
-                        if erased.names.contains(item.original_name.slice()) {
+                        if erased.may_have(item.original_name.slice()) {
                             erased.insert(item.alias.slice());
                         }
                     }
@@ -604,7 +618,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                 js_ast::StmtData::SExportDefault(default) => {
                     if let js_ast::StmtOrExpr::Expr(value) = default.value
                         && let js_ast::ExprData::EIdentifier(name) = value.data
-                        && erased.names.contains(p.load_name_from_ref(name.ref_))
+                        && erased.may_have(p.load_name_from_ref(name.ref_))
                     {
                         erased.insert(b"default");
                     }

@@ -1362,8 +1362,8 @@ pub(crate) struct ImportMemberResolution {
     r#ref: Ref,
     re_exports: Vec<Dependency>,
 }
-/// What `ErasedNames::of` gave for each TypeScript file that step 4 asked about.
-pub(crate) type ErasedNamesOfFiles = HashMap<crate::IndexInt, ErasedNames>;
+/// By source index: what `ErasedNames::of` gave for each TypeScript file that step 4 asked about.
+pub(crate) type ErasedNamesOfFiles = Vec<Option<Box<ErasedNames>>>;
 
 pub(crate) type ImportMemberResolutions =
     bun_collections::HashMap<(crate::IndexInt, bun_ast::StoreStr), Option<ImportMemberResolution>>;
@@ -3422,10 +3422,12 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         if !loader.is_typescript() {
             return true;
         }
-        let source = self.get_source(file);
-        let erased = self.erased_names.entry(file);
-        erased
-            .or_insert_with(|| ErasedNames::of(source, loader))
+        let (source, file) = (self.get_source(file), file as usize);
+        if self.erased_names.len() <= file {
+            self.erased_names.resize_with(file + 1, || None);
+        }
+        self.erased_names[file]
+            .get_or_insert_with(|| Box::new(ErasedNames::of(source, loader)))
             .may_have(name)
     }
 

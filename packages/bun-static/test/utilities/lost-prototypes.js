@@ -16,3 +16,6 @@ for (const [name, make] of Object.entries(makers))
       const others = [Object.create(prototype), {}, bare("a"), bare("b"), make("a"), make("b")];
       console.log(name, others.flatMap(other => [+equal(bare("a"), other), +equal(other, bare("a"))]).join(""));
     }
+
+const event = Object.setPrototypeOf(new Event("b"), null);
+console.log(Bun.deepEquals(new Event("a"), event), Bun.deepEquals(new Event("a"), event, true));

@@ -33,8 +33,9 @@ const areTextsOfTwoClasses = (a, b) =>
   classNameOf(a, "String") !== classNameOf(b, "String");
 const isNative = o => $prelude.kindToPrint(o) === "Native";
 const firstInterfaceOf = o => (isNative(o) ? interfaceOf($prelude.firstPrototype(o) ?? o) : undefined);
-/** The engine would take it for an ordinary object. */
-const hasLostInterface = o => isNative(o) && !!$prelude.firstPrototype(o) && !interfaceOf(o) && !!firstInterfaceOf(o);
+/** The engine would take it for an ordinary object. Events are compared by what they inherit. */
+const hasLostInterface = o =>
+  isNative(o) && !!$prelude.firstPrototype(o) && !interfaceOf(o) && firstInterfaceOf(o)?.endsWith("Event") === false;
 /** What Bun compares apart from the properties. */
 function stateOf(o, name) {
   if (name !== "Headers") return $prelude.textOfURL(o);

@@ -18,6 +18,7 @@ import { distribute, Helper, PreludeCompiler } from "./helpers";
 import { idsOf, inOrder } from "./ir";
 import { likelyValues, LOWERED_KEYS } from "./lower";
 import { outliner, TREATMENTS, type Outline } from "./outline";
+import { patchesIn } from "./patches";
 import { explainGuesses, useGuesses } from "./packing";
 import { solve } from "./phases";
 import type { Needs } from "./prelude";
@@ -67,6 +68,8 @@ export interface PartOptions {
 
 /** Without a profile, a larger program only has fast paths in short loops and in what heat.ts takes to run most. */
 const MAX_SMALL_SOURCE = 16e6;
+/** Up to here, a program can afford the precautions that go by a guess. */
+const MAX_MODEST_SOURCE = 1e6;
 const [MIN_PARTS, PART_SIZE, LONG_BATCH] = [4, 2 ** 17, 2 ** 15];
 /** What the runtime and the linker need of the prelude. */
 export const FIXED_LINKS = [
@@ -206,6 +209,8 @@ export class Front {
     const scanning = this.#scan(withSystem(cuts ?? cutsOf(source.slice(system.length))));
     // Later the helpers would wait for these searches.
     const [hasSloppy, showsPrivate] = [source.includes('"use sloppy"'), source.includes("deepMatch")];
+    const isModest = source.length - system.length < MAX_MODEST_SOURCE;
+    const patches = options.sealed ? patchesIn(source.slice(system.length), isModest) : new Set<string>();
     const seesDeaths = ["WeakRef", "FinalizationRegistry"].some(name => source.includes(name, system.length));
     const addressings = findAddressings(new ProgramText(source.slice(system.length))).map(at => at + system.length);
     this.hasTimeLimits = NAMES_VM.test(source.slice(system.length));
@@ -243,7 +248,7 @@ export class Front {
     const treated = shared(Array.from(treatments, ([position, how]) => 4 * position + TREATMENTS.indexOf(how))).sort();
     const table = tableOf(entries.join(""));
     const setup = {
-      outline: { ...rest, variables: new Map(), treatments: new Map() },
+      outline: { ...rest, replaced: rest.replaced.union(patches), variables: new Map(), treatments: new Map() },
       script: this.script,
       names: originalNames,
       symbolsOfLibrary: this.system?.symbols,
@@ -262,6 +267,7 @@ export class Front {
       explains: !!options.explain,
       showsPrivate,
       seesDeaths,
+      isModest,
       addressings,
       collects: /\b(gc(\?\.)?\(|fullGC\b|gcAndSweep\b)/.test(source.slice(system.length)),
       hasTimeLimits: this.hasTimeLimits,

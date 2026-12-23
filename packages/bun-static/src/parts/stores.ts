@@ -121,7 +121,7 @@ function looseIn(n: Node, path: string): string | undefined {
 type Out = (effect: string) => unknown;
 export function storesOf(
   main: Fn,
-  { statements, outline, functions, captures, watched, without }: Part,
+  { statements, outline, functions, captures, watched, without, isModest }: Part,
   hasRecords: boolean,
 ): Stores {
   const found = new Map<Statement | string, Set<string>>();
@@ -339,6 +339,19 @@ export function storesOf(
   for (const fn of withThis)
     if (!/^[A-Z]/.test(fn.name))
       for (const effect of effectsOnThis(fn)) add(ANYONE, `@i${idOf(fn)}.${RECEIVERS}${effect}`);
+  // Nothing is known of what a callback, or the user of a getter, does to what it is handed.
+  const handedOut = (n: Node, fn: Fn, path = ""): string | undefined => {
+    const p = n.parent;
+    if (!p || !isModest || without.includes("caution")) return;
+    if (p.object === n) return handedOut(p, fn, path + "." + keyOf(p));
+    if (p.type === "ReturnStatement" ? fn.node.parent?.kind === "get" : p.callee !== n && p.callee?.v?.kind === "param")
+      return path;
+  };
+  for (const method of withThis)
+    for (const { node, fn } of /^[A-Z]/.test(method.name) ? [] : implicitVar(method, "this")!.refs) {
+      const path = handedOut(node, fn);
+      if (path) add(ANYONE, `@i${idOf(method)}.${RECEIVERS}${path}${LOOSE}`);
+    }
   // Such a path has no root, since it starts at the receiver.
   for (const fn of withThis)
     for (const effect of effectsOn(implicitVar(fn, "this")!))
@@ -356,6 +369,7 @@ export function storesOf(
       };
       if (watched.has(v)) noteLoose(node, fn, "@" + watched.get(v)!.replaceAll(" ", ","));
       else if (isTarget(node)) out("");
+      else if (handedOut(node, fn) !== undefined) out(inCell + handedOut(node, fn) + LOOSE);
       follow(node, fn, watched.has(v) ? "" : inCell, out);
     }
   return Array.from(found, ([owner, effects]) => [owner, [...effects].join(" ")]);

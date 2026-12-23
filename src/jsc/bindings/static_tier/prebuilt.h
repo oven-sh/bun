@@ -221,6 +221,7 @@ class StaleSteps {
   // By module: the time of the last step that is left here, whether one holds it up, and the time of the last one that is left at all.
   struct Progress { u32 dropped; B is_held_up; u32 left; };
   WTF::Vector<Progress> progress;
+  BitVector in_cycles = modules_in_cycles([](u32) { return true; });
   // How many of the edges are in order.
   u64 sorted = 0;
   u32 depth = 0;
@@ -347,6 +348,24 @@ class StaleSteps {
     BitVector& all = imports.add(from + 1, BitVector()).iterator->value;
     return add_imports(all, from), all.get(to);
   }
+public:
+  // Those that share a cycle of imports with one that "counts". None if they have so many variables that setting them would slow the start.
+  static BitVector modules_in_cycles(auto counts) {
+    auto& b = *prebuild;
+    WTF::Vector<u32> variables(b.modules.size(), [](size_t) { return 0; });
+    for (auto& variable : b.variables.values()) if (variable.time && variable.module < variables.size()) variables[variable.module]++;
+    WTF::Vector<BitVector> below(b.modules.size());
+    auto reached_from = [&](u32 n) -> BitVector& { return add_imports(below[n], n), below[n]; };
+    BitVector found;
+    for (u32 n = 1, total = 0; n < b.modules.size(); n++) {
+      if (!b.modules[n].was_run || !variables[n]) continue;
+      for (u32 other : reached_from(n)) if (other != n && counts(other) && reached_from(other).get(n)) found.set(n);
+      if (found.get(n) && (total += variables[n]) > 512) return {};
+    }
+    return found;
+  }
+
+private:
   // In every run.
   B comes_first(u32 time, u32 owner, Cause cause) {
     u32 module = b.history[time].module;
@@ -370,6 +389,7 @@ class StaleSteps {
     for (R at : step.uses) {
       auto variable = b.variables.get(at);
       if (variable.time && b.is_left(b.history[variable.time].at)) return { "reads", at };
+      if (variable.time && variable.module != step.module && variable.module != NO_MODULE && in_cycles.get(variable.module) && !is_function(variable.value) && leads_to(variable.module, step.module)) return { "cycle", at };
       if (variable.time == time || !has_state(variable.value)) continue;
       if (b.shared->starts_over && b.is_left(at)) return { "state", at };
       if (variable.module != NO_MODULE && progress[variable.module].is_held_up && !is_function(variable.value)) return { "unfinished", at };
@@ -632,29 +652,32 @@ static WTF::Vector<R> withhold_variables(void) {
   auto& b = *prebuild;
   for (auto& module : b.modules) module.pauses.removeAllMatching([](auto& pause) { return pause.step && UNTYPED(V, R_P(pause.step)) == boolean(true); });
   WTF::Vector<std::tuple<u32, u32, R>> all;
+  // What is left of another module of its cycle may run before its first statement.
+  BitVector seen_early = StaleSteps::modules_in_cycles([&](u32 n) { return b.modules[n].has_code; });
   for (auto [at, module, progress] : b.declared) {
     auto variable = b.variables.get(at);
     auto& pauses = b.modules[module = module ?: variable.module].pauses;
     u32 before = std::ranges::partition_point(pauses, [&](auto& pause) { return progress ? pause.progress < progress : pause.time <= variable.time; }) - pauses.begin();
     if (before && b.lists_digests) dprintf(2, "built %u\n", at + 1);
     else if (before && b.variables.contains(at)) all.append({ module, before, at });
+    else if (!b.lists_digests && seen_early.get(module) && variable.time) all.append({ (withheld_starts = b.modules.size()) + module, 0, at });
   }
   if (all.isEmpty()) return {};
   std::ranges::sort(all);
   array_reserve(V_P(withheld_values = new_list(0)), all.size(), 8);
-  WTF::Vector<R> words(b.modules.size(), [](size_t) { return 0; });
+  WTF::Vector<R> words(b.modules.size() + withheld_starts, [](size_t) { return 0; });
   for (u32 n = 0; n < all.size();) {
     u32 module = std::get<0>(all[n]);
     words[module] = words.size();
     // The end of the module is the last one.
-    for (u32 pause = 0; pause <= b.modules[module].pauses.size(); pause++, words.append(0))
+    for (u32 pause = 0; pause <= (module < b.modules.size() ? b.modules[module].pauses.size() : 0); pause++, words.append(0))
       for (; n < all.size() && all[n] < std::tuple(module, pause + 1, 0u); n++) {
         V value = part_push(withheld_values, b.variables.get(std::get<2>(all[n])).value);
         words.appendList({ std::get<2>(all[n]), (R)value, (R)(value >> 32) });
       }
   }
   std::ranges::copy(words, withheld = (R*)malloc(words.sizeInBytes()));
-  for (R& start : std::span(withheld, b.modules.size())) if (start) start = P_R((P)(withheld + start));
+  for (R& start : std::span(withheld, b.modules.size() + withheld_starts)) if (start) start = P_R((P)(withheld + start));
   return all.map([](auto& entry) { return std::get<2>(entry); });
 }
 // A module is finished if nothing is left of it or of its imports.

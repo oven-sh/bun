@@ -65,6 +65,7 @@ const REASONS: Record<string, string> = {
   reads: "uses %, which is set at run time",
   stale: "uses %, which a statement that is left may change",
   exposed: "uses %, which a method or a callback may change",
+  cycle: "reads %, which a run that enters their cycle of imports elsewhere has not set",
   loads: "loads %",
   differs: "sets %, which had another value in a run of the profile",
 };

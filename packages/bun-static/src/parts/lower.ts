@@ -171,6 +171,7 @@ export interface Part {
   showsPrivate: boolean;
   /** The program can tell when an object is collected. */
   seesDeaths: boolean;
+  isModest: boolean;
   /** See ../addresses.ts. */
   addressings: number[];
   loans: Loan[];
@@ -329,6 +330,8 @@ export class PartLowering extends OpenLowering {
 
   override get(object: Reg, key: Reg) {
     const [holder, name] = [this.#builtins.get(object), this.#names.get(key)];
+    if (this.part.sealed && !this.part.isSystem && name && this.part.outline.replaced.has("." + String(name)))
+      this.#atRunTime(String(name));
     const code = holder && name && sealedMember(holder, name);
     if (!code) return this.emit("get", [object, key]);
     this.#builtins.set(this.nextReg, code);
@@ -807,6 +810,8 @@ export class PartLowering extends OpenLowering {
     const n = /^(globalThis|global|self)$/.test(id.name) && id.parent?.object === id ? id.parent : id;
     const { name } = n.property ?? n;
     if (name === "Reflect" && maySeePolyfill(n)) return true;
+    if (n.parent?.operator === "in" && n.parent.right === n && replaced.has(`${name}.${n.parent.left.value}`))
+      return true;
     return replaced.has(name) || (n.parent?.object === n && replaced.has(`${name}.${n.parent.property.name}`));
   }
   /** A function is an object too. Inside of another, just passing it on is too common to be watched. */
@@ -993,6 +998,9 @@ export class PartLowering extends OpenLowering {
     const bare = this.runtime("stepped", this.frame);
     const unpack = () => this.valueOfStep(this.helper("iteratorResult", this.runtime("awaited", this.frame)), finish);
     return this.if(this.#isHole(bare), unpack, () => bare);
+  }
+  protected override get isModest() {
+    return this.part.isModest;
   }
   protected override get seesDeaths() {
     return this.part.seesDeaths && !this.part.isSystem;

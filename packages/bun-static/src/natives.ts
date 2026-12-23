@@ -283,6 +283,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_is_walkable: native("i", T.make(T.BOOL)),
   host_access: native("iiddi", DOUBLE),
   host_atomically: native("iiidd", DOUBLE),
+  typed_copy_pair: native("titi", VOID),
   typed_atomically: native("tiiidd", DOUBLE),
   host_access_as: native("iiddi", DOUBLE),
   host_byte_count: native("i", T.int(-1, 2 ** 31 - 2)),

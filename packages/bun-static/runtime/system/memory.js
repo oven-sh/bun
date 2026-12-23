@@ -49,8 +49,15 @@ const METHODS = {
     words ? $prelude.wordsOf(this).set(words, twice(at)) : twinOf(this).set(source, at);
   },
 };
+/** An element is read and written in one piece, since another thread may share it. */
+const PAIR = new Int32Array(2);
+function load(words, at, isSigned) {
+  $prelude.copyPair(PAIR, 0, words, at);
+  return (BigInt(isSigned ? PAIR[1] : PAIR[1] >>> 0) << 32n) + BigInt(PAIR[0] >>> 0);
+}
 function store(words, at, value) {
-  [words[2 * at], words[2 * at + 1]] = [Number(value & 0xffffffffn), Number(value >> 32n)];
+  [PAIR[0], PAIR[1]] = [Number(value & 0xffffffffn), Number(value >> 32n)];
+  if (at === (at | 0)) $prelude.copyPair(words, at, PAIR, 0);
 }
 const twinOf = view => $prelude.engine("new", view.constructor, view.buffer, view.byteOffset, view.length);
 const indexIn = key => (typeof key === "string" && `${+key}` === key ? +key : undefined);
@@ -68,17 +75,14 @@ class Handler {
     if (key === Symbol.toStringTag) return C.name;
     const at = indexIn(key);
     if (at !== undefined && !this.has(target, key)) return;
-    if (at !== undefined)
-      return (
-        (BigInt(C === BigInt64Array ? words[2 * at + 1] : words[2 * at + 1] >>> 0) << 32n) + BigInt(words[2 * at] >>> 0)
-      );
+    if (at !== undefined) return load(words, at, C === BigInt64Array);
     if (!Object.hasOwn(Object.getPrototypeOf(C.prototype), key)) return target[key];
     return (...args) => $prelude.engine("call", target[key], view, ...args);
   }
   set(target, key, value) {
     const at = indexIn(key);
     if (at === undefined) return Reflect.set(target, key, value);
-    return (store(this.words, Number.isInteger(at) ? at : -1, toBigInt(value)), true);
+    return (store(this.words, at, toBigInt(value)), true);
   }
   has(target, key) {
     const at = indexIn(key);
@@ -103,7 +107,7 @@ function viewOf(C, words) {
 function newBigView(C, buffer, from = 0, count) {
   const size = $prelude.sizeOfBuffer(buffer);
   if (size === undefined || typeof from !== "number" || from < 0 || from % 8 !== 0) return;
-  // Only the engine can start another thread, which could see half of an element.
+  // Atomics on BigInts are the engine's.
   if ($prelude.engineLeads() && isSharedArrayBuffer(buffer)) return;
   if (count === undefined) count = (size - from) / 8;
   if (Number.isInteger(count) && count >= 0 && from + 8 * count <= size)

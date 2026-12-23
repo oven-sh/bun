@@ -244,6 +244,10 @@ Object.assign(SYSTEM, {
   },
   /** The Int32Array behind an array of BigInts. */
   wordsOf: o => ($is(o, "object") && $hasOwn(o, "$$words") ? o.$$words : undefined),
+  copyPair(to, at, from, fromAt) {
+    if ($is(to, "typed") && $is(from, "typed") && to.$$size === 4 && from.$$size === 4)
+      $c_typed_copy_pair(to, numberOnly(at) | 0, from, numberOnly(fromAt) | 0);
+  },
   setWords: (o, words) => void (objectOnly(o).$$words = $any(words)),
   noteInstanceTest: f => $c_dyn_note_instance_test(objectOnly(f)),
   /** The bytes of a static typed array, or a copy of those of the engine's. */

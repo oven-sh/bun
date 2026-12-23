@@ -282,6 +282,11 @@ OUTLINE f64 atomically_as(i64 format, void* data, u64 at, u64 operation, f64 x, 
   }
 }
 static f64 typed_atomically(P view, i64 format, u64 at, u64 operation, f64 x, f64 y) { return at < LEN(view) ? atomically_as(format, BYTES_OF(view), at, operation, x, y) : NAN; }
+// Copies two elements of an Int32Array at once, so that no thread sees half of that.
+static void typed_copy_pair(P to, u64 at, P from, u64 from_at) {
+  typedef volatile u64 __attribute__((aligned(4), may_alias)) Pair;
+  if (at < LEN(to) / 2 && from_at < LEN(from) / 2) ((Pair*)BYTES_OF(to))[at] = ((Pair*)BYTES_OF(from))[from_at];
+}
 static f64 host_atomically(u64 id, u64 at, u64 operation, f64 x, f64 y) {
   auto* view = real_view_at(id);
   auto type = view && at < view->length() ? JSC::typedArrayType(view->type()) : JSC::NotTypedArray;

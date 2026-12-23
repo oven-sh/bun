@@ -74,9 +74,10 @@ test.skipIf(isWindows).each([[[]], [["--parallel=2"]]])("files with punctuation 
 });`,
     "b.test.cjs": `${head}test("b", () => {});`,
   });
-  const { stdout, stderr } = await run([bunExe(), "test", "--aot", ...flags], String(directory), bunEnv);
+  const { stdout, stderr, exitCode } = await run([bunExe(), "test", "--aot", ...flags], String(directory), bunEnv);
   const end = ": it was loaded a second time, or it changed on disk after the build, while a.test.cjs ran";
   expect((stdout + "\n" + stderr).split("\n").filter(line => line.endsWith(" ran"))).toEqual(
     named.map(file => "  " + file + end),
   );
+  expect(exitCode).toBe(0);
 });

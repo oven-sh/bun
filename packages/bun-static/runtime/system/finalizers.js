@@ -50,10 +50,17 @@ function isAnyLocked() {
   for (const entries of [young, old]) for (const entry of entries) if (entry.resource.hasLock) return true;
   return false;
 }
+let paidAt = 0;
+/** Even that takes long in a large heap. */
+function lookAtYoung(now) {
+  if (now < paidAt) return;
+  const start = $prelude.clock(1);
+  ($prelude.collectYoung(), lookAtAll());
+  paidAt = start + 1000 * ($prelude.clock(1) - start - 5);
+}
 function lookAtLocks(now) {
   // The larger the heap, the more time has to pay for a full collection.
-  if (now < lastLook + Math.max(pause, $sys.processFact(HEAP_SIZE) / BYTES_PER_MILLISECOND))
-    return ($prelude.collectYoung(), lookAtAll());
+  if (now < lastLook + Math.max(pause, $sys.processFact(HEAP_SIZE) / BYTES_PER_MILLISECOND)) return lookAtYoung(now);
   lastLook = now;
   ($prelude.collectFully(), lookAtAll());
   pause = isAnyLocked() ? Math.min(2 * pause, LONGEST_PAUSE) : LEAST_PAUSE;

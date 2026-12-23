@@ -700,7 +700,7 @@ static void* runJobs(void*)
 void eachTextOfJobs(const std::function<void(const void*)>& visit)
 {
     std::unique_lock locker(pool().lock);
-    for (auto* jobs : { &pool().waiting, &pool().running, &pool().deferred, &pool().pace.inbox.jobs, &pool().finished, &pool().taken }) {
+    for (auto* jobs : { &pool().waiting, &pool().running, &pool().deferred, &pool().pace.inbox.jobs, &pool().finished, &pool().taken, &pool().finishedPlain, &pool().takenPlain }) {
         for (auto& job : *jobs) {
             for (auto& argument : job)
                 visit(argument.text.rawCharacters());

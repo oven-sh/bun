@@ -11,9 +11,8 @@ const note = isThere => isThere === isNoted || $prelude.noteMail((isNoted = isTh
 function post(kind, f) {
   queues[kind].push(f);
   if (!$prelude.engineLeads() || !$sys.postToEngine(kind)) note(true);
+  else $prelude.holdTimeoutsOfTask();
 }
-/** In the present batch of tasks, or first in the next. */
-const postOwn = f => post(OWN, f);
 function move(from, to) {
   while (from.length) to.push(from.shift());
 }
@@ -26,7 +25,6 @@ $prelude.hooks.mail = {
   refill: () => admit(sent),
   endYield: () => admit(yielded),
   next: () => own.shift(),
-  postOwn,
   take: kind => queues[kind].shift(),
   handOver() {
     note(false);
@@ -35,7 +33,8 @@ $prelude.hooks.mail = {
 };
 
 module.exports = {
-  postOwn,
+  /** In the present batch of tasks, or first in the next. */
+  postOwn: f => post(OWN, f),
   /** In the next batch, as if another thread had sent it. */
   post: f => post(SENT, f),
   /** After input and the timers have had their turn. */

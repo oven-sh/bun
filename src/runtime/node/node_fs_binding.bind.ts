@@ -108,7 +108,6 @@ const statsIfFound = table.union(table.instance("Stats"), table.instance("BigInt
 
 /** What `FsReturn::fs_to_js` makes of the `ret::*` of the operation (node_fs.rs), where that is not `undefined`. */
 const results: Record<string, table.TableType> = {
-  access: table.strictNull,
   exists: table.bool,
   fstat: stats,
   lstat: statsIfFound,

@@ -326,7 +326,8 @@ describe("bundler", () => {
     run: {
       file: "/out/entry.js",
       env,
-      stdout: "a.js executed\na loaded from entry\nb.js executed\nb.js imports a {}\nb loaded from entry, value: B",
+      stdout:
+        "a.js executed\na loaded from entry\nb.js executed\nb.js imports a Module {}\nb loaded from entry, value: B",
     },
   });
 
@@ -5231,5 +5232,550 @@ describe("an import()ed module with the exports of a CommonJS module", () => {
     format: "esm",
     outdir: "/out",
     run: { file: "/out/entry.js", stdout: "c function" },
+  });
+});
+
+// https://github.com/oven-sh/bun/issues/51317
+describe("import() of a module whose namespace object is held", () => {
+  const outputs = (api: BundlerTestBundleAPI) =>
+    readdirSync(api.outdir)
+      .filter(f => f.endsWith(".js"))
+      .sort()
+      .map(f => api.readFile("/out/" + f));
+  const bridge = /import\("\.\/\w+-\w+\.js"\)\)?\.then\(\(m\)=>m\.default\)/;
+  // The import() takes the object that the holders have. No chunk loads the chunk of the module ahead of it.
+  const resolvesToHeldObject = (api: BundlerTestBundleAPI) => {
+    const code = outputs(api).join("\n");
+    expect(code).toMatch(bridge);
+    expect(code).not.toMatch(/^import\b[^;]*"\.\/store-\w+\.js";$/m);
+  };
+  // import() resolves to the namespace of the chunk, as before.
+  const resolvesToChunk = (api: BundlerTestBundleAPI) => {
+    const code = outputs(api).join("\n");
+    expect(code).not.toMatch(bridge);
+    expect(code).not.toContain("__moduleTag");
+  };
+  const store = `export const count = 1; export default "store";`;
+  // What code can see of the namespace object of "./store.mjs".
+  const describeNamespace = `(ns) => Object.prototype.toString.call(ns) + " " + Object.keys(ns)`;
+  const base = {
+    entryPoints: ["/entry.js"],
+    splitting: true,
+    format: "esm",
+    outdir: "/out",
+  } as const;
+
+  for (const target of ["bun", "node", "browser"] as const) {
+    itBundled(`splitting/ImportOfHeldNamespace/SameFile/${target}`, {
+      ...base,
+      target,
+      files: {
+        "/entry.js": `
+          import * as first from "./store.mjs";
+          const second = await import("./store.mjs");
+          console.log(first === second, (${describeNamespace})(second), second.default);
+        `,
+        "/store.mjs": store,
+      },
+      onAfterBundle: resolvesToHeldObject,
+      run: { file: "/out/entry.js", stdout: "true [object Module] count,default store" },
+    });
+
+    itBundled(`splitting/ImportOfHeldNamespace/ExportStarAs/${target}`, {
+      ...base,
+      target,
+      files: {
+        "/entry.js": `
+          import { ns } from "./reexport.mjs";
+          import("./store.mjs").then(second => console.log(ns === second, Object.keys(second).join()));
+        `,
+        "/reexport.mjs": `export * as ns from "./store.mjs";`,
+        "/store.mjs": store,
+      },
+      onAfterBundle: resolvesToHeldObject,
+      run: { file: "/out/entry.js", stdout: "true count,default" },
+    });
+
+    itBundled(`splitting/ImportOfHeldNamespace/LazyChunks/${target}`, {
+      ...base,
+      target,
+      files: {
+        "/entry.js": `
+          import * as first from "./store.mjs";
+          const { second } = await import("./imports.mjs");
+          const { ns } = await import("./holds.mjs");
+          console.log(first === second, first === ns, first === (await import("./store.mjs")));
+        `,
+        "/imports.mjs": `export const second = await import("./store.mjs");`,
+        "/holds.mjs": `export * as ns from "./store.mjs";`,
+        "/store.mjs": store,
+      },
+      onAfterBundle: resolvesToHeldObject,
+      run: { file: "/out/entry.js", stdout: "true true true" },
+    });
+
+    // The chunk of the module has its code, with a `default` export of its own beside the one of the chunk.
+    itBundled(`splitting/ImportOfHeldNamespace/HolderIsInTheChunk/${target}`, {
+      ...base,
+      target,
+      files: {
+        "/entry.js": `
+          const second = await import("./store.mjs");
+          const self = await import("./self.mjs");
+          console.log(second.held() === second, self.held() === self, (${describeNamespace})(second), self.default);
+        `,
+        "/store.mjs": `import { ns } from "./holder.mjs"; export const held = () => ns; export default "store";`,
+        "/holder.mjs": `export * as ns from "./store.mjs";`,
+        "/self.mjs": `import * as self from "./self.mjs"; export const held = () => self; export default "self";`,
+      },
+      onAfterBundle(api) {
+        for (const name of ["store", "self"]) {
+          const chunk = outputs(api).find(code => code.includes(`// ${name}.mjs`))!;
+          expect(chunk).toContain(`var exports_${name} = `);
+          expect(chunk).toContain(`export { exports_${name} as default };`);
+        }
+      },
+      run: { file: "/out/entry.js", stdout: "true true [object Module] default,held self" },
+    });
+  }
+
+  // The namespace object of another module has the one of this module as a member.
+  itBundled("splitting/ImportOfHeldNamespace/HeldThroughAnotherNamespace", {
+    ...base,
+    target: "bun",
+    files: {
+      "/entry.js": `
+        import * as outer from "./outer.mjs";
+        const key = "ns";
+        const second = await import("./store.mjs");
+        console.log(outer[key] === second, (${describeNamespace})(second));
+      `,
+      "/outer.mjs": `export * from "./reexport.mjs";`,
+      "/reexport.mjs": `export * as ns from "./store.mjs";`,
+      "/store.mjs": store,
+    },
+    onAfterBundle: resolvesToHeldObject,
+    run: { file: "/out/entry.js", stdout: "true [object Module] count,default" },
+  });
+
+  itBundled("splitting/ImportOfHeldNamespace/HolderLoadsAfterImport", {
+    ...base,
+    target: "bun",
+    files: {
+      "/entry.js": `
+        const first = await import("./store.mjs");
+        const { ns } = await import("./holds.mjs");
+        console.log(first === ns, first.count);
+      `,
+      "/holds.mjs": `import * as ns from "./store.mjs"; export { ns };`,
+      "/store.mjs": store,
+    },
+    onAfterBundle: resolvesToHeldObject,
+    run: { file: "/out/entry.js", stdout: "true 1" },
+  });
+
+  // The module is in the chunk of its holder. The files run in the order of the source.
+  itBundled("splitting/ImportOfHeldNamespace/KeepsEvaluationOrder", {
+    ...base,
+    target: "bun",
+    entryNaming: "[name].entry-[hash].[ext]",
+    files: {
+      "/entry.js": `
+        import "./setup.mjs";
+        import * as first from "./store.mjs";
+        console.log("entry");
+        import("./store.mjs").then(second => console.log(first === second));
+      `,
+      "/setup.mjs": `globalThis.ready = "ready"; console.log("setup");`,
+      "/store.mjs": `console.log("store is", globalThis.ready); export let count = 1;`,
+    },
+    onAfterBundle(api) {
+      resolvesToHeldObject(api);
+      api.writeFile("/out/run.js", `import "./${readdirSync(api.outdir).find(f => f.startsWith("entry.entry-"))}";`);
+    },
+    run: { file: "/out/run.js", stdout: "setup\nstore is ready\nentry\ntrue" },
+  });
+
+  itBundled("splitting/ImportOfHeldNamespace/TwoEntryPoints", {
+    ...base,
+    target: "browser",
+    entryPoints: ["/a.js", "/b.js"],
+    files: {
+      "/a.js": `import { check } from "./holder.mjs"; check().then(same => console.log("a", same));`,
+      "/b.js": `import { check } from "./holder.mjs"; check().then(same => console.log("b", same));`,
+      "/holder.mjs": `
+        import * as first from "./store.mjs";
+        export const check = async () => first === (await import("./store.mjs"));
+      `,
+      "/store.mjs": store,
+    },
+    onAfterBundle: resolvesToHeldObject,
+    run: [
+      { file: "/out/a.js", stdout: "a true" },
+      { file: "/out/b.js", stdout: "b true" },
+    ],
+  });
+
+  itBundled("splitting/ImportOfHeldNamespace/ReExports", {
+    ...base,
+    target: "node",
+    files: {
+      "/entry.js": `
+        import * as first from "./store.mjs";
+        const second = await import("./store.mjs");
+        console.log(first === second, Object.keys(second).join(), second.inner.deep, second.renamed, second.c);
+      `,
+      "/store.mjs": `
+        export * from "./values.mjs";
+        export { value as renamed } from "./values.mjs";
+        export * as inner from "./inner.mjs";
+        export { c } from "./c.cjs";
+      `,
+      "/values.mjs": `console.log("values"); export const value = "value", other = "other";`,
+      "/inner.mjs": `console.log("inner"); export const deep = "deep";`,
+      "/c.cjs": `const name = "c"; module.exports = { [name]: "c" };`,
+    },
+    onAfterBundle: resolvesToHeldObject,
+    run: { file: "/out/entry.js", stdout: "values\ninner\ntrue c,inner,other,renamed,value deep value c" },
+  });
+
+  // The chunk exports nothing else, so a `then` or a `default` export of the module is not an export of the chunk.
+  itBundled("splitting/ImportOfHeldNamespace/ThenAndDefaultExports", {
+    ...base,
+    target: "bun",
+    files: {
+      "/entry.js": `
+        import * as thenable from "./thenable.mjs";
+        import * as first from "./store.mjs";
+        globalThis.held = thenable;
+        console.log(await import("./thenable.mjs"), thenable.late);
+        const second = await import("./store.mjs");
+        console.log(first === second, second.default, typeof second.default.default);
+      `,
+      "/thenable.mjs": `
+        export const late = await Promise.resolve("late");
+        export function then(resolve) { resolve("then ran"); }
+      `,
+      "/store.mjs": store,
+    },
+    onAfterBundle(api) {
+      resolvesToHeldObject(api);
+      expect(outputs(api).join("\n")).toContain("export { exports_thenable as default };");
+    },
+    run: { file: "/out/entry.js", stdout: "then ran late\ntrue store undefined" },
+  });
+
+  itBundled("splitting/ImportOfHeldNamespace/LiveBindingsAndOneEvaluation", {
+    ...base,
+    target: "bun",
+    files: {
+      "/entry.js": `
+        import * as first from "./store.mjs";
+        const second = await import("./store.mjs");
+        first.add();
+        const { count, add } = await import("./store.mjs");
+        console.log(first === second, second.count, count, add === first.add);
+      `,
+      "/store.mjs": `console.log("store runs"); export let count = 0; export const add = () => ++count;`,
+    },
+    onAfterBundle: resolvesToHeldObject,
+    run: { file: "/out/entry.js", stdout: "store runs\ntrue 1 1 true" },
+  });
+
+  // A library tells a module namespace from its default export by the tag. Vue does this for an async component.
+  itBundled("splitting/ImportOfHeldNamespace/IsTaggedAsModule", {
+    ...base,
+    target: "browser",
+    files: {
+      "/entry.js": `
+        import * as first from "./store.mjs";
+        Object.preventExtensions(first);
+        const unwrap = loaded => (loaded.__esModule || loaded[Symbol.toStringTag] === "Module" ? loaded.default : loaded);
+        const second = await import("./store.mjs");
+        console.log(first === second, unwrap(second), JSON.stringify({ ...second }), Object.getOwnPropertySymbols({ ...second }).length);
+      `,
+      "/store.mjs": store,
+    },
+    onAfterBundle: resolvesToHeldObject,
+    run: { file: "/out/entry.js", stdout: `true store {"count":1,"default":"store"} 0` },
+  });
+
+  for (const [name, options] of [
+    ["Minified", { minifyIdentifiers: true, minifyWhitespace: true, minifySyntax: true }],
+    ["WithoutTreeShaking", { treeShaking: false }],
+  ] as const) {
+    itBundled(`splitting/ImportOfHeldNamespace/${name}`, {
+      ...base,
+      ...options,
+      target: "browser",
+      files: {
+        "/entry.js": `
+          import * as first from "./store.mjs";
+          const second = await import("./store.mjs");
+          console.log(first === second, (${describeNamespace})(second));
+        `,
+        "/store.mjs": store,
+      },
+      onAfterBundle: resolvesToHeldObject,
+      run: { file: "/out/entry.js", stdout: "true [object Module] count,default" },
+    });
+  }
+
+  itBundled("splitting/ImportOfHeldNamespace/Glob", {
+    ...base,
+    target: "bun",
+    files: {
+      "/entry.js": `
+        const eager = import.meta.glob("./mods/*.mjs", { eager: true });
+        const lazy = import.meta.glob("./mods/*.mjs");
+        for (const file in lazy) console.log(file, eager[file] === (await lazy[file]()), Object.keys(eager[file]).join());
+      `,
+      "/mods/a.mjs": `export const a = 1;`,
+      "/mods/b.mjs": `export const b = 2;`,
+    },
+    run: { file: "/out/entry.js", stdout: "./mods/a.mjs true a\n./mods/b.mjs true b" },
+  });
+
+  for (const backend of ["cli", "api"] as const) {
+    itBundled(`splitting/ImportOfHeldNamespace/WithNamespaceObjectSetters/${backend}`, {
+      ...base,
+      backend,
+      target: "bun",
+      deprecatedNamespaceObjectSetters: true,
+      files: {
+        "/entry.js": `
+          import * as first from "./store.mjs";
+          const second = await import("./store.mjs");
+          second.count = 2;
+          console.log(first === second, second.count);
+        `,
+        "/store.mjs": store,
+      },
+      onAfterBundle: resolvesToHeldObject,
+      run: { file: "/out/entry.js", stdout: "true 1" },
+    });
+  }
+
+  // A CommonJS file that loads the module puts it in a wrapper, which the chunk of the module runs.
+  for (const [name, commonjs, load] of [
+    ["RequiredByCommonJS", `exports.count = require("./store.mjs").count;`, `import("./store.mjs")`],
+    [
+      "ImportedByCommonJS",
+      `const key = "load"; module.exports = { [key]: () => import("./store.mjs") };`,
+      `uses.load()`,
+    ],
+  ] as const) {
+    itBundled(`splitting/ImportOfHeldNamespace/${name}`, {
+      ...base,
+      target: "node",
+      files: {
+        "/entry.js": `
+          import * as first from "./store.mjs";
+          import uses from "./uses.cjs";
+          const second = await ${load};
+          console.log(first === second, (${describeNamespace})(second));
+        `,
+        "/uses.cjs": commonjs,
+        "/store.mjs": `console.log("store runs"); ${store}`,
+      },
+      onAfterBundle(api) {
+        resolvesToHeldObject(api);
+        expect(outputs(api).join("\n")).toContain("init_store");
+      },
+      run: { file: "/out/entry.js", stdout: "store runs\ntrue [object Module] count,default" },
+    });
+  }
+
+  itBundled("splitting/ImportOfHeldNamespace/ExportStarsOfTwoCommonJSFiles", {
+    ...base,
+    target: "bun",
+    files: {
+      "/entry.js": `
+        import * as first from "./store.mjs";
+        const second = await import("./store.mjs");
+        console.log(first === second, second.a + second.b);
+      `,
+      "/store.mjs": `export * from "./a.cjs"; export * from "./b.cjs";`,
+      "/a.cjs": `exports.shared = "a"; exports.a = "a";`,
+      "/b.cjs": `exports.shared = "b"; exports.b = "b";`,
+    },
+    run: { file: "/out/entry.js", stdout: "true ab" },
+  });
+
+  // Reads of the members hold no namespace, and tree shaking can drop the only holder.
+  for (const [name, holder] of [
+    ["MembersOnly", `import * as first from "./store.mjs"; export const read = () => first.count;`],
+    [
+      "HolderIsTreeShaken",
+      `import * as first from "./store.mjs"; export const unused = () => first; export const read = () => 1;`,
+    ],
+  ] as const) {
+    itBundled(`splitting/ImportOfHeldNamespace/${name}`, {
+      ...base,
+      target: "bun",
+      files: {
+        "/entry.js": `
+          import { read } from "./holder.mjs";
+          const second = await import("./store.mjs");
+          console.log(read(), (${describeNamespace})(second));
+        `,
+        "/holder.mjs": holder,
+        "/store.mjs": store,
+      },
+      onAfterBundle(api) {
+        resolvesToChunk(api);
+        expect(outputs(api).join("\n")).not.toContain("exports_store");
+      },
+      run: { file: "/out/entry.js", stdout: "1 [object Module] count,default" },
+    });
+  }
+
+  // A `require()` in a CommonJS file keeps the exports object too, and no import holds it.
+  for (const [name, holder] of [
+    [
+      "MembersOnlyAndRequiredByCommonJS",
+      `import * as first from "./store.mjs"; export const read = () => first.count;`,
+    ],
+    [
+      "HolderIsTreeShakenAndRequiredByCommonJS",
+      `import * as first from "./store.mjs"; export const unused = () => first; export const read = () => 1;`,
+    ],
+  ] as const) {
+    itBundled(`splitting/ImportOfHeldNamespace/${name}`, {
+      ...base,
+      target: "node",
+      files: {
+        "/entry.js": `
+          import { read } from "./holder.mjs";
+          import uses from "./uses.cjs";
+          const second = await import("./store.mjs");
+          console.log(read(), uses.count, (${describeNamespace})(second), Object.isExtensible(second));
+        `,
+        "/holder.mjs": holder,
+        "/uses.cjs": `exports.count = require("./store.mjs").count;`,
+        "/store.mjs": store,
+      },
+      onAfterBundle(api) {
+        const code = outputs(api).join("\n");
+        expect(code).toContain("exports_store");
+        expect(code).not.toMatch(bridge);
+      },
+      run: { file: "/out/entry.js", stdout: "1 1 [object Module] count,default false" },
+    });
+  }
+
+  // A split require() returns the namespace of the chunk, with `__esModule`, and import() agrees with it.
+  itBundled("splitting/ImportOfHeldNamespace/RequiredModuleKeepsChunkNamespace", {
+    ...base,
+    target: "bun",
+    files: {
+      "/entry.js": `
+        import * as first from "./store.mjs";
+        const required = require("./store.mjs");
+        const second = await import("./store.mjs");
+        console.log(required === second, required.__esModule, first.count, (${describeNamespace})(second));
+      `,
+      "/store.mjs": store,
+    },
+    onAfterBundle: resolvesToChunk,
+    run: { file: "/out/entry.js", stdout: "true true 1 [object Module] count,default" },
+  });
+
+  // An entry point of the build keeps its exports for whoever loads the file.
+  itBundled("splitting/ImportOfHeldNamespace/EntryPointKeepsItsExports", {
+    ...base,
+    target: "bun",
+    entryPoints: ["/entry.js", "/store.js"],
+    files: {
+      "/entry.js": `
+        import * as first from "./store.js";
+        const second = await import("./store.js");
+        console.log(first.count, (${describeNamespace})(second));
+      `,
+      "/store.js": store,
+    },
+    onAfterBundle(api) {
+      resolvesToChunk(api);
+      expect(api.readFile("/out/store.js")).toMatch(/export \{[^}]*\bcount\b[^}]*\}/);
+    },
+    run: { file: "/out/entry.js", stdout: "1 [object Module] count,default" },
+  });
+
+  // The chunk of each of these has an export that its exports object does not have.
+  for (const [name, file, source, read, expected] of [
+    [
+      "ExportStarFromExternal",
+      "store.mjs",
+      `export * from "node:path"; export const own = "own";`,
+      "typeof it.join",
+      "function",
+    ],
+    ["LiftedCommonJS", "store.cjs", `exports.c = "c";`, "it.c + it.default.c", "cc"],
+    ["JSON", "store.json", `{ "key": "json" }`, "it.key + it.default.key", "jsonjson"],
+    ["EmptyModule", "store.mjs", ``, "Object.keys(it).join()", "default"],
+  ] as const) {
+    itBundled(`splitting/ImportOfHeldNamespace/KeepsChunkNamespace/${name}`, {
+      ...base,
+      target: "bun",
+      files: {
+        "/entry.js": `
+          import * as first from "./${file}";
+          globalThis.held = first;
+          const it = await import("./${file}");
+          console.log(Object.prototype.toString.call(it), ${read});
+        `,
+        ["/" + file]: source,
+      },
+      onAfterBundle: resolvesToChunk,
+      run: { file: "/out/entry.js", stdout: `[object Module] ${expected}` },
+    });
+  }
+
+  // A library keeps the names of each chunk, which it prints with `export *` for an external module.
+  test("splitting/ImportOfHeldNamespace/KeepsChunkNamespace/Library", async () => {
+    using dir = tempDir("import-of-held-namespace-library", {
+      "entry.js": `
+        import * as first from "./store.mjs";
+        globalThis.held = first;
+        const second = await import("./store.mjs");
+        console.log(Object.prototype.toString.call(second), Object.keys(second).join());
+      `,
+      "store.mjs": store,
+    });
+    const build = await run(
+      [bunExe(), "build", "entry.js", "--library", "--splitting", "--target=bun", "--outdir=out"],
+      String(dir),
+      env,
+    );
+    expect(build.stderr).toBe("");
+    const chunk = readdirSync(join(String(dir), "out")).find(file => /^store-\w+\.js$/.test(file))!;
+    expect(readFileSync(join(String(dir), "out", chunk), "utf8")).toMatch(/export \{[^}]*\bcount\b[^}]*\}/);
+    expect(await run([bunExe(), join("out", "entry.js")], String(dir), env)).toEqual({
+      stdout: "[object Module] count,default\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  itBundled("splitting/ImportOfHeldNamespace/Metafile", {
+    ...base,
+    target: "bun",
+    metafile: true,
+    files: {
+      "/entry.js": `
+        import * as first from "./store.mjs";
+        console.log(first === (await import("./store.mjs")));
+      `,
+      "/store.mjs": store,
+    },
+    onAfterBundle(api) {
+      const { outputs } = JSON.parse(api.readFile("/metafile.json"));
+      const chunk = Object.keys(outputs).find(file => /store-\w+\.js$/.test(file))!;
+      expect(outputs[chunk].exports).toEqual(["default"]);
+      const entry = Object.keys(outputs).find(file => file.endsWith("entry.js"))!;
+      const imports = outputs[entry].imports.filter((it: { path: string }) => it.path.endsWith(chunk));
+      expect(imports.map((it: { kind: string }) => it.kind)).toEqual(["dynamic-import"]);
+    },
+    run: { file: "/out/entry.js", stdout: "true" },
   });
 });

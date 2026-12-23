@@ -592,6 +592,28 @@ impl LinkerContext<'_, '_> {
             }};
         }
 
+        // "var exports = __moduleTag({})" where `import()` resolves to this object
+        // (`chunks_that_can_export_only_namespace`).
+        let mut exports_object = Expr::allocate(arena, E::Object::default(), loc);
+        if needs_exports_variable && self.chunk_exports_only_namespace(id) {
+            let module_tag_ref = self.runtime_function(b"__moduleTag");
+            exports_object = Expr::allocate(
+                arena,
+                E::Call {
+                    target: Expr::init_identifier(module_tag_ref, loc),
+                    args: bun_ast::ExprNodeList::from_slice(&[exports_object]),
+                    ..Default::default()
+                },
+                loc,
+            );
+            let parts = self.top_level_symbols_to_parts_for_runtime(module_tag_ref);
+            ns_export_dependencies.extend(Dependency::on_symbol(
+                Index::RUNTIME.get(),
+                module_tag_ref,
+                parts,
+            ));
+        }
+
         // Prefix this part with "var exports = {}" if this isn't a CommonJS entry point
         if needs_exports_variable {
             emit_export_stmt!(Stmt::allocate(
@@ -603,7 +625,7 @@ impl LinkerContext<'_, '_> {
                             bun_ast::b::Identifier { r#ref: exports_ref },
                             loc,
                         ),
-                        value: Some(Expr::allocate(arena, E::Object::default(), loc)),
+                        value: Some(exports_object),
                     }]),
                     ..Default::default()
                 },

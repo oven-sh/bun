@@ -79,6 +79,7 @@ static void advise_new_pages(u64 from, u64 to) {
   // With the largest pages, a huge one has 512 MB.
   if (getpagesize() > 16 << 10) advise(from, to, MADV_NOHUGEPAGE);
   else if (HAS_PARTS) advise(from, to, MADV_HUGEPAGE), advise(from, std::min(to, small_pages.to * PAGE), MADV_NOHUGEPAGE);
+  if (u64 delay = delay_of_huge_pages()) advise(from, std::min(to, HEAP + program.heap_size + state.gap + delay), MADV_NOHUGEPAGE);
 }
 // It goes by huge pages. As with HEAP_END, the last segment is only there to be read.
 static B grow_heap(u64 least) {

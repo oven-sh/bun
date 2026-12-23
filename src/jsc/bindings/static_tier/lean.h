@@ -45,8 +45,8 @@ RARE Allowed still_allowed(void) {
     // The kernel keeps back about as much for the administrator and for other processes.
     if (u64 most, used; sscanf(at, "%*s %lu kB %*s %lu", &most, &used) == 2) commits = 1024 * (most - used) + lean.bytes - (8 << 20) - std::min<u64>((other_addresses + lean.bytes) / 32, 128 << 20);
   auto beside_own = [](i64 room) -> u64 { return std::max<i64>(room - lean.bytes, 0); };
-  // The file has stacks among the data, but the limit has not.
-  return { beside_own(limit_on(RLIMIT_AS) - other_addresses), beside_own(std::min<i64>(limit_on(RLIMIT_DATA) - other_data + lean.stack_bytes, commits)) };
+  // The file has stacks among the data, but the limit has not. Both halves of a twin count again when it ends.
+  return { beside_own(limit_on(RLIMIT_AS) - other_addresses), beside_own(std::min<i64>(limit_on(RLIMIT_DATA) - other_data + lean.stack_bytes - 2 * Natives::Memory::sharedBytes, commits)) };
 }
 
 static void remove_stopper(void) { if (lean.stopper) munmap((P)std::exchange(lean.stopper, 0), getpagesize()); }

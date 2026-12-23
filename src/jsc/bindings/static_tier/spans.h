@@ -84,6 +84,7 @@ static P new_span(u32 size, B zeroed) {
   // Its cells count instead, or each collection would wait for all holes to be filled and for more spans.
   until_collection += count * PAGE;
   P start = take_pages(count * PAGE, zeroed);
+  new_cells += count * PAGE / size;
   while (cells_of_spans.length / 2 <= P_R(start) / PAGE / 8) vector_push(&cells_of_spans, 0);
   live_cells_of_span(P_R(start) / PAGE) = purged_cells_of_span(P_R(start) / PAGE) = 0;
   for (u32 n = 0; n < count; n++) PAGE_OF(start)[n] = Page { .bin = SPAN_BIN, .is_bytes = zeroed, .size = size, .free = PAGE, .next = n * PAGE };

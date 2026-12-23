@@ -126,9 +126,11 @@ RARE void relieve_both(void) {
   end_pressure();
 }
 
-// In parts, shedding.h has the last of it.
+// In parts, shedding.h has the last of it, unless a limit keeps the heap small.
 static MemoryLevel level_of_heap(void) {
-  return { room_in_heap() - (i64)(HAS_PARTS ? WANTED_ROOM * 3 / 4 : WANTED_ROOM / 8), STRESSING ? 0 : (i64)WANTED_ROOM / 2, !HAS_PARTS };
+  B sheds = HAS_PARTS && last_heap_end() == HEAP_END;
+  i64 wanted = WANTED_ROOM * (last_heap_end() - HEAP) / (HEAP_END - HEAP);
+  return { room_in_heap() - (sheds ? wanted * 3 / 4 : wanted / 8), STRESSING ? 0 : wanted / 2, !sheds };
 }
 // While clients wait.
 RARE void relieve_for_clients(void) {

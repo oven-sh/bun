@@ -81,6 +81,17 @@ struct ImageSearch {
     scan_vector(arena_chunks), scan_vector(permanent_cells[0]), scan_vector(weak_lists), scan_vector(remains);
     if (the_bridge) mark_bridge(*this);
   }
+  // Whether a piece that has not been reached leads to a very long chain of cells that have not either.
+  B starts_chain(const ImagePiece& piece) {
+    constexpr u32 LONG = 1 << 12;
+    R* next = top = mark_stack;
+    u32 depth = 0;
+    for (scan(R_P(piece.at), R_P(piece.at) + piece.size); next < top && depth < LONG; depth++)
+      for (R* end = top; next < end; next++) scan(R_P(*next), R_P(*next) + size_of_cell(*next));
+    // Another piece may lead there too.
+    if (depth == LONG) for (R cell : std::span(mark_stack, top)) put_bit(seen, cell, false);
+    return depth == LONG;
+  }
   // Returns whether it has cleared any.
   B run(P frame, B suspects_all) {
     for (u64 n = 0; n < pieces.size(); n++) suspects += is_suspect[n] = pieces[n].kind != ImagePiece::BYTES && (suspects_all || pieces[n].is_root()) && !pieces[n].is_cleared_object();
@@ -97,6 +108,11 @@ struct ImageSearch {
       while (end < std::end(batch) && top > mark_stack) __builtin_prefetch(R_P(*end++ = *--top));
       for (R cell : std::span(batch, end)) scan(R_P(cell), R_P(cell) + size_of_cell(cell));
     }
+    // See "sees_deaths" in src/image.ts. The build does not see an addon whose path is computed.
+    if (suspects && (program.sees_deaths || Bun__process_dlopen_count)) {
+      memset(unreached, 0, program.data_size / 32 + 1);
+      for (u64 n = 0; n < pieces.size(); n++) if (is_suspect[n] && !starts_chain(pieces[n])) is_suspect[n] = false, suspects--;
+    }
     for (u64 n = 0; n < pieces.size(); n++) if (is_suspect[n]) pieces[n].clear();
     return suspects;
   }
@@ -109,8 +125,6 @@ OUTLINE void clear_dead_pieces(void) {
   static i64 paid_at, fruitless;
   u32 live = (marked_bytes + marked_bulk) / PAGE, next = live + i64_min(3 * live, (PAGE_LIMIT - FIRST_PAGE - state.used_pages) / 3);
   if (std::exchange(has_cleared_pieces, false)) due = std::min(due, next);
-  // The build does not see an addon whose path is computed. See "hasPieces" in src/image.ts.
-  if (Bun__process_dlopen_count) return;
   // A check then notices the use of any piece that the search has missed.
   B is_test = (STRESSING || program.inspects) && (collections < 4 || !(collections % 32));
   // The search makes the image resident. But the longer a queue gets until then, the likelier a stale word points at one of its nodes.

@@ -83,10 +83,7 @@ export class Image {
       this.#kinds.set(from.kinds);
       [this.#addresses, this.objects] = [from.strings, from.objects];
     } else {
-      const { snapshot } = (this.plan = from).inference;
-      // The image lacks the fields and variables that only the build uses. Such a one may be all that leads to a weak target,
-      // or to what native code has the address of.
-      this.#hasPieces = !snapshot.parts && !snapshot.text.has(SEES_DEATHS);
+      this.#hasPieces = !(this.plan = from).inference.snapshot.parts;
     }
     // runtime.h finds these by position.
     for (let code = 0; code < 256; code++) this.address(String.fromCharCode(code));
@@ -389,6 +386,9 @@ export class Image {
       objects,
       pieces,
       piece_count: this.#pieces.size,
+      // The image lacks the fields and variables that only the build uses. Such a one may be all that leads to a weak target,
+      // or to what native code has the address of.
+      sees_deaths: +(this.#hasPieces && this.plan.inference.snapshot.text.has(SEES_DEATHS)),
     };
   }
 }

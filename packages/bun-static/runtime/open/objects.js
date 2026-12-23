@@ -603,7 +603,7 @@ function keysOf(subject, inherited) {
   }
   const keys = listOnly(listKeys(o, WITH_NAMES));
   if (!inherited || !$c_dyn_inherits_keys(o)) return keys;
-  for (const key of keysOf(prototypeOf(o), true)) if (!$hasOwn(o, key)) $push(keys, key);
+  for (const key of keysOf(prototypeOf(o), true)) if (!$hasOwn(o, key) && !isTypedIndex(o, key)) $push(keys, key);
   return keys;
 }
 /** Also those that are not listed: a loop asks about each when it gets there. */

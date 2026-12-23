@@ -70,7 +70,7 @@ export class ShapedImage extends Image {
         this.numbers([
           IMMORTAL | TAG.hidden,
           (key as string).startsWith(PRIVATE) ? 1 + +/\d_ [a-z]/.test(key as string) : 0,
-          0,
+          +BRAND_SLOTS.includes(key as string),
           nameOfKey(key) << 3,
         ]),
       );
@@ -135,6 +135,8 @@ export function numberBuiltins({ snapshot, objects }: OpenInference) {
   return builtins;
 }
 
+/** An heir does not find them, so it does not pass for an instance. */
+const BRAND_SLOTS = ["time", "href", "query", "pairs", "signal", "comparer"].map(name => HIDDEN + name);
 /** The slot that tells the engine which built-in this is. */
 const PATH = HIDDEN + "path";
 export const POSITION = HIDDEN + "position";

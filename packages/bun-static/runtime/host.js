@@ -868,7 +868,9 @@ if (!__open)
     },
   });
 function checkClass(C, custom) {
-  if (custom == null) $callable(C, "\0  is not a function" + QUOTES_CLASS);
+  // The engine takes the usual method for none.
+  if (custom == null || (typeof C !== "function" && custom === Function.prototype[Symbol.hasInstance]))
+    $callable(C, "\0  is not a function" + QUOTES_CLASS);
   else if (typeof custom === "function") return;
   else if (typeof C === "function")
     $refuse(undefined, "\0 [Symbol.hasInstance] is not a function, undefined, or null" + QUOTES_CLASS);
@@ -1348,7 +1350,7 @@ function Date(...args) {
   const [first] = args;
   const x = !args.length
     ? now()
-    : !$is(first, "host") && first instanceof Date && args.length === 1
+    : !$is(first, "host") && first instanceof Date && args.length === 1 && (!__open || first.$$time !== undefined)
       ? (syncDate(first, false), first.$$time)
       : toPrimitive(first, $is(first, "host") || args.length > 1 ? "number" : "default");
   this.$$time =

@@ -119,7 +119,9 @@ INLINE B may_have_unseen(const Shape* s, Key key) {
   Key first = UNLIKELY(key && is_last_index(key)) && s->count ? PROPERTIES(s)->key : Key(0);
   return first && is_hidden(first) && EXTRA(R_P(first)) >> 3 == NAME_OF_PATTERN_SLOT;
 }
-INLINE P next_holder(P o, Key key) { return is_private(key) ? 0 : R_P(body_of(o)->proto); }
+// The slot that makes an object a date or the like is not inherited either. See BRAND_SLOTS of open/image.ts.
+INLINE B is_brand(Key key) { return is_hidden(key) && ((Sequence*)R_P(key))->data_word; }
+INLINE P next_holder(P o, Key key) { return is_private(key) || is_brand(key) ? 0 : R_P(body_of(o)->proto); }
 INLINE P as_private_name(P symbol) { return HEADER(symbol) = IMMORTAL | HIDDEN_TAG, LEN(symbol) = PRIVATE_FIELD, symbol; }
 // A private name that no code has. See "shape_with_gap".
 INLINE Key gap_key(void) { return REALM->private_names; }

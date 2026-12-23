@@ -72,6 +72,7 @@ provideClass(
       return hrefOf(this);
     },
     set href(text) {
+      if (__open && this.$$href === undefined) badReceiver();
       const href = validURL(wellFormed(text));
       (syncURL(this, false), changeURL(this, href));
     },

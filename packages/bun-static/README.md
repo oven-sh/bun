@@ -644,7 +644,7 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
   Unless the program is in parts, a recursion that adds an argument at each level may take 2 GB before it throws, or run out of memory if it goes through several functions.
 - `Array(-1).fill(f())` calls `f` before it throws.
 - Inside `with`, `void 0` finds a property named `undefined`. The `filter` of a typed array does not throw if its callback gives it the prototype of an array. A store to a long string's wrapper asks a proxy among its prototypes with `has`.
-- `concat` may ask a proxy among the prototypes of an item with `has`. `for in` over a typed array lists the elements of its prototypes.
+- `concat` may ask a proxy among the prototypes of an item with `has`.
 - In sloppy code, `delete a?.b` is true even if it fails, `f.caller` is null, and an `arguments` object from the build no longer follows its parameters. A name that it assigns without a declaration may be missing from the global object's keys, and strict code can assign to it too.
 - A `finally` block is compiled once for each way out, so dozens of them inside each other do not build.
 - Strings of up to 8 KB that extend the same string share none of it, so half a million can fill the heap. [Other loops](DEVELOPING.md#fences) take quadratic time or memory.
@@ -690,7 +690,7 @@ Known bugs:
 - In a closed program, `Error.call(this) || this` initializes `this` if the constructor seems to set a prototype, as transpiled subclasses of `Error` do. An accessor named `lastIndex` in a subclass of `RegExp` hides the pattern's own, and so does such a field in a closed program.
 - In a closed program, the methods of arrays may take what only may be a typed array for an array. `yield*` of a call that returns a finished generator gives its result again.
   Shortening a sealed array over holes throws, as does deleting or defining the `length` of a typed array. Shortening `arguments` drops its elements. `reverse` moves the holes of a sealed array. `from` of a typed array calls its function while it still iterates. Methods of an array that is billions long may throw, not throw, or try each position.
-- A built-in may see or miss what a conversion, getter, trap or comparator does to its subject meanwhile. An heir of a date, a buffer or a `DataView` may pass for one. `slice` of a typed array of BigInts may ignore its own `constructor`.
+- A built-in may see or miss what a conversion, getter, trap or comparator does to its subject meanwhile. An heir of a buffer or a `DataView` may pass for one. `slice` of a typed array of BigInts may ignore its own `constructor`.
   `structuredClone` takes some built-ins with a plain prototype for plain objects. A pattern with such a prototype may seem to lack `lastIndex`, and an assignment may give it a second one. The system library sees built-ins that the program has replaced.
   [test/fuzzers/builtins/known.ts](test/fuzzers/builtins/known.ts) has the other corners in which built-ins differ.
 - `test/test262.ts` lists the tests that give a wrong answer.

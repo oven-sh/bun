@@ -732,6 +732,7 @@ function serve(request, values) {
     case Op.TICK:
       return serveTick(o);
     case Op.TIMER:
+      if (o === 0) return runWaitingTask();
       return void (name
         ? timersInEngine.get(numberOnly(o) | 0)?.$$cancel()
         : timersInEngine.get(numberOnly(o) | 0)?.$$fire());

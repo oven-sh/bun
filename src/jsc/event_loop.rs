@@ -177,6 +177,7 @@ unsafe extern "C" {
     safe fn Bun__noteEntryEvaluation(global: &JSGlobalObject);
     pub(crate) safe fn Bun__StaticTier__isRunning() -> bool;
     safe fn Bun__StaticTier__runEntry(global: &JSGlobalObject) -> StaticTurn;
+    safe fn Bun__StaticTier__awaitReport(global: &JSGlobalObject);
 }
 
 /// The turn in which a static program has started this loop.
@@ -1195,6 +1196,8 @@ impl EventLoop {
             self.next_immediate_tasks.set(later);
         }
         if rest.contains(RestOfStaticTurn::POLL) {
+            // The turn so far may have settled the entry's promise.
+            self.wakeup();
             vm.auto_tick_active();
         } else if rest.contains(RestOfStaticTurn::IMMEDIATES) {
             self.tick_immediate_tasks();
@@ -1202,10 +1205,21 @@ impl EventLoop {
         if rest.contains(RestOfStaticTurn::REJECTIONS) {
             let _ = vm.global().handle_rejected_promises();
         }
-        if rest.contains(RestOfStaticTurn::END_OF_BEFORE_EXIT) && !vm.is_event_loop_alive() {
-            vm.exit_handler.skip_next_before_exit.set(true);
+        if rest.contains(RestOfStaticTurn::END_OF_BEFORE_EXIT) {
+            (vm.exit_handler.skip_next_before_exit).set(!vm.is_event_loop_alive());
+        } else if rest.contains(RestOfStaticTurn::END_OF_TURN) {
+            self.end_static_turn();
         }
         rest
+    }
+
+    /// In a static executable, a rejection that has yet to be reported keeps the loop alive.
+    #[inline]
+    pub fn end_static_turn(&self) {
+        let vm = self.vm_ref();
+        if Bun__StaticTier__isRunning() && vm.is_main_thread() && !vm.is_event_loop_alive() {
+            Bun__StaticTier__awaitReport(vm.global());
+        }
     }
 
     /// [`wait_for_promise`](Self::wait_for_promise) for the entry point, which gives up as [`wait_at_top_level`](Self::wait_at_top_level) does.

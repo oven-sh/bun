@@ -719,6 +719,22 @@ unsafe extern "C" {
     ) -> bool;
     pub(crate) safe fn Bun__StaticTier__hasWorkLeft() -> bool;
     pub(crate) safe fn Bun__StaticTier__hasPoll() -> bool;
+    pub(crate) safe fn Bun__StaticTier__hasNewTasks() -> bool;
+    safe fn Bun__StaticTier__postTasks() -> bool;
+    pub(crate) safe fn Bun__StaticTier__afterPoll();
+}
+
+/// Behind the immediates, queues the new tasks of a static program. Unless something else is waiting for the next turn,
+/// this one ends here: the tasks come before input and timers, as if their work had been done by the time it began.
+#[inline]
+pub(crate) fn static_tasks_end_turn(vm: &VirtualMachine) -> bool {
+    #[cold]
+    fn post(vm: &VirtualMachine) -> bool {
+        let el = vm.event_loop();
+        let is_quiet = el.immediate_task_count() == 0 && !el.has_pending_tasks();
+        Bun__StaticTier__postTasks() && is_quiet && vm.unhandled_error_counter.get() == 0
+    }
+    Bun__StaticTier__hasNewTasks() && post(vm)
 }
 
 /// Runs those that one [`QueuedImmediate::STATIC`] stands for.

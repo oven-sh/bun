@@ -228,6 +228,7 @@ sharedArguments library.js open/host.js
 show host.js open/host.js
 showTo host.js open/host.js
 slotsOfTable open/parts.js prelude.js
+soon loop.js open/system.js
 sourceInImage open/parts.js open/utilities.js
 spelledModule library.js open/host.js open/system.js
 spreadable open/arrays.js prelude.js

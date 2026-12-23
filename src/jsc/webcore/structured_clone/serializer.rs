@@ -2047,7 +2047,14 @@ impl<'a> Serializer<'_, 'a> {
         let likeness = Kind::of(JsLocal::new(self.world.heap(), likeness));
         let entries = |end_tag| Section::Entries { end_tag };
         let (copy, tag, section) = match likeness {
-            Kind::OtherObject(it) => return self.other_object(it),
+            Kind::OtherObject(it) => {
+                let before = self.world.epoch;
+                self.other_object(it)?;
+                if reader.is_null() {
+                    self.quiet_epochs += self.world.epoch - before;
+                }
+                return Ok(());
+            }
             _ if reader.is_undefined() => return self.value(likeness),
             Kind::FinalObject(it) => (it.upcast(), tag::OBJECT, Section::Names),
             Kind::CompiledObject(it) => (it.upcast(), tag::OBJECT, Section::Names),
@@ -2090,24 +2097,28 @@ impl<'a> Serializer<'_, 'a> {
         loop {
             let (global, epoch) = self.ask_static_tier()?;
             let epoch = JSValue::js_number(f64::from(epoch));
-            let member = reader.to_js().call(global, JSValue::UNDEFINED, &[epoch])?;
-            if member.is_undefined() {
+            let run = reader.to_js().call(global, JSValue::UNDEFINED, &[epoch])?;
+            if run.is_undefined() {
                 break;
             }
-            let (key, value) = (member.get_index(global, 0)?, member.get_index(global, 1)?);
-            if let Some(index) = key.get_number() {
-                self.out.writer.u32(index as u32);
-            } else if key.is_string() {
-                let name = key.to_bun_string(global)?;
-                match core::mem::replace(&mut section, Section::Names) {
-                    Section::Elements => self.out.writer.u32(NON_INDEX_PROPERTIES),
-                    Section::Entries { end_tag } => self.out.writer.u8(end_tag),
-                    Section::Names => {}
+            // Only the last value can have members, so nothing is left of the run if that is put off.
+            for at in (0..run.get_length(global)? as u32).step_by(2) {
+                let (global, _) = self.ask_static_tier()?;
+                let (key, value) = (run.get_index(global, at)?, run.get_index(global, at + 1)?);
+                if let Some(index) = key.get_number() {
+                    self.out.writer.u32(index as u32);
+                } else if key.is_string() {
+                    let name = key.to_bun_string(global)?;
+                    match core::mem::replace(&mut section, Section::Names) {
+                        Section::Elements => self.out.writer.u32(NON_INDEX_PROPERTIES),
+                        Section::Entries { end_tag } => self.out.writer.u8(end_tag),
+                        Section::Names => {}
+                    }
+                    self.out.owned_string(self.world.heap(), name);
                 }
-                self.out.owned_string(self.world.heap(), name);
-            }
-            if let Err(stop) = self.value(Kind::of(JsLocal::new(self.world.heap(), value))) {
-                return self.interrupt(stop, number, Members::Read(section));
+                if let Err(stop) = self.value(Kind::of(JsLocal::new(self.world.heap(), value))) {
+                    return self.interrupt(stop, number, Members::Read(section));
+                }
             }
         }
         if let Section::Entries { end_tag } = section {

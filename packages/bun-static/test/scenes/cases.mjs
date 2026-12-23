@@ -6,6 +6,7 @@ import { connect, createServer } from "node:net";
 import { deserialize, serialize } from "node:v8";
 import { runInThisContext } from "node:vm";
 import { markAsUncloneable, MessageChannel } from "node:worker_threads";
+import { spin } from "./random.mjs";
 
 const log = (...args) => writeSync(1, `${args.join(" ")}\n`);
 const show = x => new Function("x", "/* bun:jsc */")(x);
@@ -28,7 +29,52 @@ function attempt(f) {
 function forever() {
   for (;;);
 }
+function exitAfterReport() {
+  process.on("unhandledRejection", () => stat(".", () => (log("reported"), process.exit(3))));
+}
 const cases = {
+  "the report of a fetch that is aborted"() {
+    const controller = new AbortController();
+    const server = createServer(socket => (socket.unref(), setTimeout(() => controller.abort(), 30))).unref();
+    server.listen(0, "127.0.0.1", () => void fetch(`http://127.0.0.1:${server.address().port}`, controller));
+    (exitAfterReport(), sleep());
+  },
+  async "an entry that fails behind the event which starts the engine"() {
+    setTimeout(log, 500, "too late");
+    await fetch("http://127.0.0.1:2").catch(() => {});
+    throw (show(), "top");
+  },
+  "a chain of tasks beside an interval"() {
+    let [calls, inRow, most] = [0, 0, 0];
+    const repeat = () => void (spin(), (most = Math.max(most, ++inRow)), calls < 30 && stat(".", repeat));
+    const interval = setInterval(() => {
+      if (((inRow = 0), ++calls === 30)) (clearInterval(interval), log(most < 40));
+    }, 1);
+    repeat();
+  },
+  async "input beside tasks that each leave an immediate"() {
+    const server = createServer().listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const client = connect(server.address().port, "127.0.0.1").setNoDelay();
+    const [[socket]] = await Promise.all([once(server, "connection"), once(client, "connect")]);
+    let [rounds, reads] = [0, 0];
+    socket.on("data", () => reads++);
+    while (rounds++ < 200) {
+      await new Promise(resolve => stat(".", resolve));
+      (client.write("a"), setImmediate(spin));
+    }
+    (log(reads > 150), client.destroy(), socket.destroy(), server.close());
+  },
+  async "each finalizer is queued once"() {
+    const registry = new FinalizationRegistry(() => {});
+    const before = process.memoryUsage.rss();
+    for (let round = 0; round < 80; round++, Bun.gc(true)) for (let n = 0; n < 2000; n++) registry.register([n]);
+    log(process.memoryUsage.rss() - before < 150e6, registry.unregister(registry));
+  },
+  "the report of a connection that fails"() {
+    exitAfterReport();
+    setTimeout(() => Bun.connect({ unix: "/nonexistent/socket", socket: { data() {} } }), 1);
+  },
   "a timeout in a listener"() {
     const target = new EventTarget();
     (target.addEventListener("a", forever), target.addEventListener("a", () => log("second")));
@@ -105,6 +151,17 @@ const cases = {
     const values = [[1], new ArrayBuffer(1), new DataView(new ArrayBuffer(1)), Promise.resolve(), (function* () {})()];
     for (const value of values) attempt(() => structuredClone(Object.setPrototypeOf(value, null)).constructor.name);
     attempt(() => deserialize(serialize([values[0], { get a() {} }]))[0]);
+  },
+  "long containers behind a getter or an error"() {
+    const numbers = Array.from({ length: 3000 }, (_, n) => n);
+    const changer = (f, o = {}) => Object.defineProperty(o, "a", { get: () => void f(), enumerable: true });
+    const list = [changer(() => (list[2000] = "changed")), ...numbers, changer(() => (list.length -= 9)), ...numbers];
+    const set = new Set([...numbers, changer(() => (set.delete(-5), set.add("last"))), ...numbers.map(n => -n)]);
+    const record = { first: changer(() => delete record.k2000), ...Object.fromEntries(numbers.map(n => [`k${n}`, n])) };
+    const sparse = [];
+    for (const n of numbers) sparse[n * 5000] = Object.assign(new Error("a"), { stack: "", line: 0, column: 0 });
+    const copy = deserialize(serialize([list, set, record, sparse]));
+    log(JSON.stringify([copy[0], [...copy[1]], copy[2], Object.keys(copy[3])]));
   },
   "what is marked as uncloneable"() {
     for (const value of [{}, [], new Map(), new Set(), new Date(0)])

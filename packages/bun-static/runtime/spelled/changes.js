@@ -52,7 +52,7 @@ for (const [name, attempt] of __mixed ? Object.entries(CHANGES) : []) {
     HOST[`node:fs/promises.${name}`] = function call(path, ...rest) {
       "use list";
       const done = ($runtimeOnly(), !engineLeads && attempt(path, ...rest));
-      if (done) return later(-1, narrow(done));
+      if (done) return afterTask(narrow(done));
       return followInEngine(
         newPromise(),
         hostOnly(forward(call, undefined, path, ...rest)),

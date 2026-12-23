@@ -846,6 +846,56 @@ static void runTurn(JSC::EncodedJSValue f, JSC::EncodedJSValue a, JSC::EncodedJS
 
 static void give(Turn turn, double detail = 0) { runTurn(callback, encode(static_cast<int>(turn) + (isIdle() ? IsIdle : 0)), encode(detail)); }
 
+// The program does at once much that Bun does on another thread. The tasks with those results wait for the next immediates.
+static thread_local unsigned newTasks;
+// Since the last poll.
+static thread_local bool hasRunTasks;
+static JSC::EncodedJSValue taskCallback;
+
+static void addTasks(unsigned count)
+{
+    if (!std::exchange(newTasks, newTasks + count))
+        Bun__StaticTier__holdLoop(true);
+}
+static void runTask(WebCore::ScriptExecutionContext&)
+{
+    hasRunTasks = true;
+    Bun__EventLoop__runCallback2(realm, taskCallback, JSC::encodedJSUndefined(), encode(0), encode(0));
+}
+static void postTasks()
+{
+    for (; newTasks; newTasks--)
+        realm->scriptExecutionContext()->postTask(runTask);
+    Bun__StaticTier__holdLoop(false);
+}
+void addTask(JSC::JSGlobalObject* global, JSC::JSValue f, bool isDue)
+{
+    if (!std::exchange(taskCallback, JSC::JSValue::encode(f)))
+        JSC::gcProtect(f), realm = defaultGlobalObject(global);
+    addTasks(1);
+    if (isDue)
+        postTasks();
+}
+extern "C" bool Bun__StaticTier__hasNewTasks() { return newTasks; }
+// Returns whether they may come before the poll.
+extern "C" bool Bun__StaticTier__postTasks()
+{
+    postTasks();
+    return !hasRunTasks && !realm->hasRejectedPromisesToReport();
+}
+extern "C" void Bun__StaticTier__afterPoll()
+{
+    hasRunTasks = false;
+    if (newTasks) [[unlikely]]
+        postTasks();
+}
+// As awaitsReport in runtime/open/system.js. A task gives the loop another turn.
+extern "C" void Bun__StaticTier__awaitReport(Zig::GlobalObject* global)
+{
+    if (global->hasRejectedPromisesToReport())
+        global->scriptExecutionContext()->postTask([](WebCore::ScriptExecutionContext&) {});
+}
+
 // The others have to wait for the tasks behind this one.
 static void reportRejectionsOfTasks(WebCore::ScriptExecutionContext&)
 {

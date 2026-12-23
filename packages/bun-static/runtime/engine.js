@@ -1009,17 +1009,27 @@ function bridge(roots, units, open) {
   /** How many getters the readers below have run. */
   let getterCalls = 0;
   /**
-   * For Bun's serializer, which has just asked for the likeness: a function that returns the next key and value, if to clone one may run code.
+   * For Bun's serializer, which has just asked for the likeness: a function that returns the next keys and values, if to clone one may run code.
    * That may change the rest. The count, which the function takes too, grows whenever the serializer may have run any.
+   * Null for an error, if to clone it runs none.
    */
   function readerOf(o, count) {
     const shell = handlerOf(o)?.shell;
+    if (shell?.kind === "Error") return isInertError(shell.copy) ? null : undefined;
     if (!shell || !(shell.kind === "Object" || shell.kind === "Array" || (open && isCollection(shell)))) return;
     if (shell.searchedIn !== shell.epoch) [shell.searchedIn, shell.isFlat] = [shell.epoch, isFlat(shell)];
     if (shell.isFlat) return;
     const members = membersToClone(o, shell, () => count + getterCalls);
     return latest => ((count = latest), members.next().value);
   }
+  const isInertError = error =>
+    ["name", "message", "stack"].every(key => {
+      let d;
+      for (let o = error; o && !d; o = Reflect.getPrototypeOf(o))
+        if (isProxy(o)) return false;
+        else d = Reflect.getOwnPropertyDescriptor(o, key);
+      return !d || (!d.get && Object(d.value) !== d.value);
+    });
   const isCollection = ({ kind }) => kind === "Map" || kind === "Set";
   function isFlat({ copy, kind, isWhole }) {
     const isLeaf = x => typeof x !== "object" || !x;
@@ -1033,38 +1043,75 @@ function bridge(roots, units, open) {
   }
   /** The serializer writes an element from here on by its name. */
   const FIRST_NAMED_INDEX = 2 ** 32 - 3;
-  /** The key of an element is a number, and the parts of an entry have none. */
+  /** The key of an element is a number, and the parts of an entry have none. Only the last value of a run is an object. */
   function* membersToClone(o, { copy, kind, isWhole }, version) {
-    const first = version();
-    const source = () => (version() === first ? copy : o);
+    let run = [];
+    /** Returns whether the run is over. */
+    const add = (key, value) => run.push(key, value) >= 512 || typeof value === "object" || typeof value === "function";
+    const take = (full = run) => ((run = []), full);
     const read = d => (d.get ? (getterCalls++, Reflect.apply(d.get, o, [])) : d.value);
-    if (kind === "Set") for (const value of request(Op.METHOD, o, "values")) yield [undefined, value];
-    if (kind === "Map")
-      for (const entry of request(Op.METHOD, o, "entries")) (yield [undefined, entry[0]], yield [undefined, entry[1]]);
-    if (kind === "Array") {
+    let [source, seenIn, reads] = [copy, version(), 0];
+    /** After code has run, the object itself is asked, until a new copy of so many members pays. */
+    function update(count) {
+      if (seenIn !== version()) [source, isWhole, seenIn, reads] = [o, false, version(), 0];
+      const whole = source === o && reads++ === count >>> 5 && copyAtOnce(o);
+      if (whole) [source, isWhole] = [whole[0], true];
+    }
+    if (kind === "Map" || kind === "Set") {
+      const [C, method] = kind === "Map" ? [Map, "entries"] : [Set, "values"];
+      // It has to be in its place before any code runs.
+      const cursor = request(Op.METHOD, o, method);
+      for (let items = C.prototype[method].call(copy), behind = 0, step; !(step = items.next()).done;) {
+        const item = step.value;
+        behind++;
+        for (const part of C === Map ? [item[0], item[1]] : [item]) {
+          if (!add(undefined, part)) continue;
+          if (behind && items !== cursor) (request(Op.SKIP, cursor, 0, behind), (behind = 0));
+          yield take();
+        }
+        if (seenIn !== version()) items = cursor;
+      }
+    } else if (kind === "Array") {
       const { length } = copy;
-      let [n, indices, at, listedIn] = [0, [], 0];
-      for (; isWhole && n < length && version() === first; n++) yield [n, copy[n]];
-      if (isWhole && version() === first) return;
-      for (let holes = 0; n < length; n++) {
-        const d = Reflect.getOwnPropertyDescriptor(source(), n);
-        if (d) yield [n < FIRST_NAMED_INDEX ? n : `${n}`, read(d)];
-        // To list the elements is in vain if code runs soon.
-        if (d || (listedIn !== version() && holes++ < indices.length)) continue;
-        if (listedIn !== version()) {
-          [indices, at, holes, listedIn] = [Object.getOwnPropertyNames(source()), 0, 0, version()];
+      for (let n = 0, indices = [], at = 0, listedIn; n < length; n++) {
+        if ((update(length), isWhole)) {
+          if (n >= source.length) break;
+          if (add(n, source[n])) yield take();
+          continue;
+        }
+        const d = Reflect.getOwnPropertyDescriptor(source, n);
+        if (d) {
+          if (d.get && run.length) yield take();
+          if (add(n < FIRST_NAMED_INDEX ? n : `${n}`, read(d))) yield take();
+          continue;
+        }
+        if (listedIn !== seenIn) {
+          // To list the elements is in vain if code runs soon.
+          const end = Math.min(n + 32 * indices.length, length);
+          if (open && ((n = request(Op.SKIP, o, n, end)) < end || n === length)) {
+            n--;
+            continue;
+          }
+          [indices, at, listedIn] = [Object.getOwnPropertyNames(source), 0, seenIn];
           indices.length = indices.indexOf("length");
         }
         while (at < indices.length && indices[at] < n) at++;
         n = (at < indices.length ? indices[at] : length) - 1;
       }
     }
-    for (const key of Object.keys(source()))
-      if (isWhole && version() === first) yield [key, copy[key]];
-      else if (kind !== "Array" || `${key >>> 0}` !== key || key === "4294967295") {
-        const d = Reflect.getOwnPropertyDescriptor(source(), key);
-        if (d) yield [key, read(d)];
+    ((reads = 0), update(0));
+    const keys = isWhole && kind === "Array" ? [] : Object.keys(source);
+    for (const key of keys) {
+      if (kind === "Array" && `${key >>> 0}` === key && key !== "4294967295") continue;
+      if ((update(keys.length), isWhole)) {
+        if (Object.hasOwn(source, key) && add(key, source[key])) yield take();
+        continue;
       }
+      const d = Reflect.getOwnPropertyDescriptor(source, key);
+      if (d?.get && run.length) yield take();
+      if (d && add(key, read(d))) yield take();
+    }
+    if (run.length) return run;
   }
   /** For Bun's native code, which tells a missing option from an undefined one, and takes none from Object.prototype. */
   function optionOf(o, key, receiver) {
@@ -1399,6 +1446,7 @@ function bridge(roots, units, open) {
   let timerLimit = 64;
   const { setTimeout, setInterval, setImmediate } = globalThis;
   const runTimer = (id, repeats) => (repeats || timers.delete(id), request(Op.TIMER, id));
+  const runTask = () => request(Op.TIMER, 0);
   const isPlainView = o =>
     (o.constructor === Uint8Array || o.constructor === Buffer) && ArrayBuffer.isView(o) && o.length > 64;
   /** An error of Bun's asynchronous calls gets its stack from the functions that await it, and these are static. */
@@ -1517,6 +1565,7 @@ function bridge(roots, units, open) {
       // The writes of one turn have one error, and the engine may make the next.
       stream.once(require("node:events").errorMonitor, () => clearImmediate(report));
     },
+    addTask: isDue => binding.addTask(runTask, isDue),
     startTimer(id, delay, repeats, isHeld) {
       const timer =
         delay < 0 ? setImmediate(runTimer, id) : (repeats ? setInterval : setTimeout)(runTimer, delay, id, repeats);

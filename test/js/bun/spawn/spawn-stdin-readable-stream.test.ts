@@ -436,6 +436,50 @@ describe("spawn stdin ReadableStream", () => {
     await expectNoUnhandledRejectionWhenChildDies(true);
   });
 
+  test.skipIf(isWindows).concurrent.each([
+    ["write()", 64 * 1024],
+    ["end()", 1],
+  ])("a %s that fails inside spawn() does not surface an unhandled rejection", async (_, size) => {
+    using dir = tempDir("stdin-closed-inside-spawn", {});
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        let inSpawn = false;
+        const stdin = new ReadableStream(
+          {
+            start(controller) {
+              controller.enqueue(Buffer.alloc(${size}, "x"));
+            },
+            // spawn() takes what is queued, which calls this, and writes it afterwards.
+            pull(controller) {
+              if (!inSpawn) return;
+              while (!fs.existsSync("closed"));
+              console.log("closed");
+              controller.close();
+            },
+          },
+          { highWaterMark: 2 },
+        );
+        await new Promise(setImmediate);
+        inSpawn = true;
+        const child = Bun.spawn({ cmd: ["sh", "-c", "exec 0<&-; : > closed"], stdin });
+        inSpawn = false;
+        await child.exited;
+        console.log("done");
+        `,
+      ],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "closed\ndone\n", stderr: "", exitCode: 0 });
+  });
+
   // When the child dies mid-write the sink's close path must tear down the
   // ReadableStream feeding it (for an async iterable, return the generator),
   // or the still-running pull keeps the parent's event loop alive forever.

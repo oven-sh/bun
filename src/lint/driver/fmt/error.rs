@@ -14,7 +14,7 @@ use bun_lint::options::Json;
 /// A `Vec<u8>` is a path or a pattern, unless it says otherwise.
 #[derive(Clone)]
 pub(crate) enum Error {
-    Fatal(Fatal),
+    Fatal(Box<Fatal>),
     /// Two flags.
     Conflict(&'static [u8], &'static [u8]),
     RepeatedMode(&'static [u8]),
@@ -88,7 +88,7 @@ pub(crate) enum Type {
 
 impl From<Fatal> for Error {
     fn from(error: Fatal) -> Error {
-        Error::Fatal(error)
+        Error::Fatal(Box::new(error))
     }
 }
 
@@ -267,7 +267,7 @@ pub(crate) enum Notice {
     },
     UnknownOption {
         name: Vec<u8>,
-        display_value: Vec<u8>,
+        value: Json,
     },
     TailwindStylesheetAndConfig,
     DeprecatedTailwindOption(&'static [u8]),
@@ -292,17 +292,11 @@ impl Notice {
                 };
                 [&names.join(&b", "[..]), &b" in "[..], config, end].concat()
             }
-            Notice::UnknownOption {
-                name,
-                display_value,
-            } => [
-                b"Ignored unknown option { ",
-                &name[..],
-                b": ",
-                display_value,
-                b" }.",
-            ]
-            .concat(),
+            Notice::UnknownOption { name, value } => {
+                let mut text = [b"Ignored unknown option { ", &name[..], b": "].concat();
+                write_as_shown(&mut text, value);
+                [&text[..], b" }."].concat()
+            }
             Notice::TailwindStylesheetAndConfig => b"You have specified a Tailwind CSS stylesheet and a Tailwind CSS config at the same time. Use stylesheetPath unless you are using v3. Preferring the stylesheet.".to_vec(),
             Notice::DeprecatedTailwindOption(old) => {
                 let start =

@@ -718,7 +718,7 @@ static B wasm_init_memory(P record, u32 to, u32 module, u32 from, u32 count) {
 static B wasm_open_window(P record, P window, u32 pages) {
   u64 size = pages * WASM_PAGE, count = size / PAGE, step = MAX_SYSTEM_PAGE / PAGE;
   // Enough for the largest memory, which has two windows while it grows. The other addresses are for objects.
-  if (!world->window_bytes.allows(size, (HEAP_END - HEAP) * 3 / 8) || !has_room(size + MAX_SYSTEM_PAGE)) return false;
+  if (!world->window_bytes.allows(size, (HEAP_END - HEAP) * 5 / 12) || !makes_room(size + MAX_SYSTEM_PAGE)) return false;
   u64 start = roundUpToMultipleOf(step, find_pages(count + step - 1));
   state.used_pages -= count, pages_since_rest -= count, until_collection += size;
   claim_pages(start, start, start + count, true), state.pages[start].is_bytes = true;

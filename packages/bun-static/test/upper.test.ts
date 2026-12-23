@@ -94,6 +94,16 @@ describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
     600_000,
   );
 
+  test.concurrent(
+    "may begin with a small memory of WebAssembly",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {});
+      await build(cwd, sourceOf("windows"), "inference", { BUN_STATIC_LOWER_HEAP: "3" });
+      expect(await run(cwd, ["./main"])).toBe("true");
+    },
+    600_000,
+  );
+
   test.skipIf(!Bun.which("cc"))(
     "where memory may not become executable",
     async () => {

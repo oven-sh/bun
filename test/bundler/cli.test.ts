@@ -934,6 +934,37 @@ test.concurrent.each([
   expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual([stdout, "", 0]);
 });
 
+describe.concurrent("--css-target=esnext", () => {
+  test("--help says that it turns syntax lowering off", async () => {
+    await using proc = Bun.spawn({ cmd: [bunExe(), "build", "--help"], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: expect.stringContaining('"esnext" turns syntax lowering off'),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  // Nesting stays. The values are shortened and the equal rules are merged, with --minify and without it.
+  test.each([
+    [["--minify"], ".a,.b{color:#00f}.c{& .d{margin:0}}\n"],
+    [[], "/* in.css */\n.a, .b {\n  color: #00f;\n}\n\n.c {\n  & .d {\n    margin: 0;\n  }\n}\n"],
+  ])("turns off syntax lowering only, with the flags %j", async (flags, expected) => {
+    using dir = tempDir("build-css-target-esnext", {
+      "in.css": ".a { color: blue } .b { color: blue } .c { .d { margin: 0px } }",
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", ...flags, "--css-target=esnext", "in.css"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
+  });
+});
+
 describe.concurrent("--no-bundle with --outdir", () => {
   test("CSS keeps its URLs and is compiled for --css-target", async () => {
     using dir = tempDir("no-bundle-css", {

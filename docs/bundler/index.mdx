@@ -374,7 +374,7 @@ When you use `target: "bun"` and `format: "cjs"` together, the bundler adds the 
 
 ### cssTarget
 
-The oldest browsers to compile CSS for. Bun rewrites the [CSS features](/bundler/css#syntax-lowering) that one of these browsers lacks, and keeps the others as written.
+The oldest browsers to compile CSS for. Bun lowers the [CSS features](/bundler/css#syntax-lowering) that one of these browsers lacks, and does not lower the others.
 
 <Tabs>
   <Tab title="JavaScript">
@@ -397,7 +397,9 @@ Each entry is one of these:
 
 - `chrome`, `edge`, `firefox`, `ie`, `ios`, `opera` or `safari`, followed by a version
 - `es2015` to `es2023`, for the first browser versions that support that edition of ECMAScript
-- `esnext`, which names no browser. On its own, it turns the rewriting off.
+- `esnext`, which names no browser. On its own, it turns syntax lowering off.
+
+`cssTarget` controls syntax lowering only. With every target, `esnext` included, Bun prints each value in a short form (`blue` becomes `#00f`, `0px` becomes `0`), computes `color-mix()` of two known colors, reorders declarations, and merges adjacent rules that have equal declarations.
 
 With `target: "browser"`, the default is `chrome111`, `edge111`, `firefox114`, `ios16.4` and `safari16.4`. With `target: "bun"` and `target: "node"`, the default is `esnext`. This option has no effect on JavaScript.
 

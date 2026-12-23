@@ -5483,10 +5483,11 @@ describe("bundler", () => {
   // The same where no file with a chunk that e.js loads names l.js: what such a file imports is an import of the
   // files that import it.
   const reachesL: Record<string, Record<string, string>> = {
-    // r.js prints nothing, so it has no chunk.
-    ThroughFileThatPrintsNothing: {
+    // r.js and r2.js print nothing, so they have no chunk.
+    ThroughFilesThatPrintNothing: {
       "/e.js": entryUnderSharedChunk["/e.js"] + `import "./r.js";`,
-      "/r.js": `import "./l.js";`,
+      "/r.js": `import "./r2.js";`,
+      "/r2.js": `import "./l.js";`,
     },
     // The chunk of f.js runs nothing and e.js uses nothing of it, so e.js does not import it.
     ThroughChunkThatRunsNothing: {

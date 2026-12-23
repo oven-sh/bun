@@ -1615,21 +1615,40 @@ mod tests {
     #[test]
     fn last_ast_arena_vec_of_a_large_tree_grows_in_place() {
         let backing_arena = Arena::new();
-        let bump = &AstArena::new_in(&backing_arena);
-        bump.alloc_node([0u8; 20_000]);
-        bump.alloc_list_buffer::<u8>(40_000);
-        let mut first = AstArenaVec::from_slice_in(&[0u32, 1, 2], bump);
-        let mut last = AstArenaVec::from_slice_in(&[0u32, 1, 2], bump);
-        let buffers = (first.as_ptr(), last.as_ptr());
-        last.reserve(bump, 4);
-        last.extend(bump, (3..100).filter(|_| true));
-        first.push(bump, 3);
-        assert!(first.iter().copied().eq(0..4) && last.iter().copied().eq(0..100));
-        assert_ne!(first.as_ptr(), buffers.0);
-        assert_eq!(last.as_ptr() == buffers.1, !cfg!(bun_asan));
-        let buffer = first.as_ptr();
-        first.reserve(bump, 5000);
-        assert_ne!(first.as_ptr(), buffer);
+        for bump in &[
+            AstArena::new_in(&backing_arena),
+            AstArena::new_prefaulting_in(&backing_arena),
+        ] {
+            bump.alloc_node([0u8; 20_000]);
+            bump.alloc_list_buffer::<u8>(40_000);
+            let mut first = AstArenaVec::from_slice_in(&[0u32, 1, 2], bump);
+            let mut last = AstArenaVec::from_slice_in(&[0u32, 1, 2], bump);
+            let buffers = (first.as_ptr(), last.as_ptr());
+            last.reserve(bump, 4);
+            last.extend(bump, (3..100).filter(|_| true));
+            first.push(bump, 3);
+            assert!(first.iter().copied().eq(0..4) && last.iter().copied().eq(0..100));
+            assert_ne!(first.as_ptr(), buffers.0);
+            assert_eq!(last.as_ptr() == buffers.1, !cfg!(bun_asan));
+            let buffer = first.as_ptr();
+            first.reserve(bump, 5000);
+            assert_ne!(first.as_ptr(), buffer);
+        }
+    }
+
+    #[test]
+    fn last_ast_arena_vec_grows_in_place_up_to_the_end_of_its_chunk() {
+        // The first chunk holds 30 words.
+        for (len, fits) in [(30, true), (31, false)] {
+            let backing_arena = Arena::new();
+            let bump = &AstArena::new_in(&backing_arena);
+            bump.alloc_node([0u8; 20_000]);
+            let mut list = AstArenaVec::from_slice_in(&[0u64, 1, 2, 3], bump);
+            let buffer = list.as_ptr();
+            list.extend(bump, 4..len);
+            assert!(list.iter().copied().eq(0..len));
+            assert_eq!(list.as_ptr() == buffer, fits && !cfg!(bun_asan));
+        }
     }
 
     #[test]

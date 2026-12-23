@@ -354,8 +354,10 @@ impl Worker {
         // What task callbacks allocate in the arena goes to the bundle, which owns the pool that owns the worker.
         let backing_arena: &'static ThreadLocalArena = unsafe { &*heap.as_ptr() };
         // One block: a worker that never parses uses one size class.
-        let (log, arena) =
-            backing_arena.alloc((bun_ast::Log::init(), AstArena::new_in(backing_arena)));
+        let (log, arena) = backing_arena.alloc((
+            bun_ast::Log::init(),
+            AstArena::new_prefaulting_in(backing_arena),
+        ));
         // SAFETY: `'static` erases the bundle's lifetime. A `Worker` is only used through a `WorkerGuard`, which the
         // bundle outlives, and dropping a `Worker` does not read what its `Transpiler` borrows from the bundle.
         let bundle_transpiler =

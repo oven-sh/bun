@@ -27,8 +27,10 @@ const MAX_BLOCK_SIZE_IN_SHARED_CHUNK: usize = MAX_FIRST_CHUNK_SIZE - HEADER_SIZE
 /// Bump allocation in chunks from `A`, which it frees on drop. It never drops the values in them.
 pub struct BumpAlloc<A: Allocator> {
     alloc: A,
-    cursor: Cell<*mut u8>,
     end: Cell<*mut u8>,
+    /// The bytes before `end` that no block has yet.
+    free_len: Cell<u32>,
+    prefaults_refills: bool,
     newest_chunk: Cell<Option<NonNull<ChunkHeader>>>,
 }
 
@@ -46,22 +48,23 @@ impl<A: Allocator> BumpAlloc<A> {
     pub const fn new_in(alloc: A) -> Self {
         BumpAlloc {
             alloc,
-            cursor: Cell::new(core::ptr::without_provenance_mut(ALIGN)),
             end: Cell::new(core::ptr::without_provenance_mut(ALIGN)),
+            free_len: Cell::new(0),
+            prefaults_refills: false,
             newest_chunk: Cell::new(None),
         }
     }
 
     /// Unless there is something to fill already, allocates a chunk for `size` bytes, up to `MAX_FIRST_CHUNK_SIZE`.
     pub fn reserve_first_chunk(&self, size: usize) {
-        if !cfg!(bun_asan) && self.is_cursor_unset() {
+        if !cfg!(bun_asan) && self.is_end_unset() {
             let size = size.min(MAX_FIRST_CHUNK_SIZE - HEADER_SIZE);
             self.refill(HEADER_SIZE + size.next_multiple_of(ALIGN));
         }
     }
 
-    fn is_cursor_unset(&self) -> bool {
-        self.cursor.get().addr() == ALIGN
+    fn is_end_unset(&self) -> bool {
+        self.end.get().addr() == ALIGN
     }
 
     fn newest_chunk_header(&self) -> Option<&ChunkHeader> {
@@ -89,28 +92,24 @@ impl<A: Allocator> BumpAlloc<A> {
     #[inline(never)]
     fn alloc_bytes(&self, size: usize) -> *mut u8 {
         let size = size.next_multiple_of(ALIGN);
-        let start = self.cursor.get();
-        if !self.fits_in_shared_chunk(start, size) {
+        let free_len = self.free_len.get() as usize;
+        if size > free_len.min(MAX_BLOCK_SIZE_IN_SHARED_CHUNK) {
             return self.alloc_bytes_slow(size);
         }
-        self.cursor.set(start.wrapping_add(size));
-        start
-    }
-
-    fn fits_in_shared_chunk(&self, start: *mut u8, size: usize) -> bool {
-        size <= MAX_BLOCK_SIZE_IN_SHARED_CHUNK && size <= self.end.get().addr() - start.addr()
+        self.free_len.set((free_len - size) as u32);
+        self.end.get().wrapping_sub(free_len)
     }
 
     #[cold]
     fn alloc_bytes_slow(&self, size: usize) -> *mut u8 {
         let next_size = match self.newest_chunk_header() {
             Some(header) => header.chunk_size * 2,
-            None if self.is_cursor_unset() => MIN_REFILL_SIZE,
+            None if self.is_end_unset() => MIN_REFILL_SIZE,
             // The buffer of `with_buffer_in` is full.
             None => MAX_FIRST_CHUNK_SIZE,
         };
         let next_size = next_size.clamp(MIN_REFILL_SIZE, MAX_REFILL_SIZE);
-        // A chunk of its own leaves the free space after `cursor` in use, and lets ASAN see the end of the block.
+        // A chunk of its own keeps the free bytes available, and lets ASAN see the end of the block.
         if cfg!(bun_asan) || size > (next_size / 2).min(MAX_BLOCK_SIZE_IN_SHARED_CHUNK) {
             return self.alloc_chunk(HEADER_SIZE + size);
         }
@@ -118,26 +117,31 @@ impl<A: Allocator> BumpAlloc<A> {
         self.alloc_bytes(size)
     }
 
-    /// If `block` ends at `cursor` and `new_size` bytes fit, returns its address with the provenance of the chunk.
+    /// If the free bytes follow `block` and `new_size` bytes fit, returns its address with the chunk's provenance.
     fn try_grow_last_block(
         &self,
         block: *mut u8,
         old_size: usize,
         new_size: usize,
     ) -> Option<*mut u8> {
-        let start = (self.cursor.get()).wrapping_sub(old_size.next_multiple_of(ALIGN));
+        let len_to_end = old_size.next_multiple_of(ALIGN) + self.free_len.get() as usize;
+        let start = self.end.get().wrapping_sub(len_to_end);
         let new_size = new_size.next_multiple_of(ALIGN);
-        if start != block || !self.fits_in_shared_chunk(start, new_size) {
+        if start != block || new_size > len_to_end.min(MAX_BLOCK_SIZE_IN_SHARED_CHUNK) {
             return None;
         }
-        self.cursor.set(start.wrapping_add(new_size));
+        self.free_len.set((len_to_end - new_size) as u32);
         Some(start)
     }
 
     fn refill(&self, chunk_size: usize) {
-        let start = self.alloc_chunk(chunk_size);
-        self.cursor.set(start);
-        self.end.set(start.wrapping_add(chunk_size - HEADER_SIZE));
+        let (start, len) = (self.alloc_chunk(chunk_size), chunk_size - HEADER_SIZE);
+        if self.prefaults_refills {
+            // SAFETY: the chunk is new and has `len` bytes after its header, which nothing else refers to.
+            crate::prefault::<u8>(unsafe { core::slice::from_raw_parts_mut(start.cast(), len) });
+        }
+        self.end.set(start.wrapping_add(len));
+        self.free_len.set(len as u32);
     }
 
     /// Returns the address after the header.
@@ -183,6 +187,14 @@ impl<'a> AstArena<'a> {
         }
     }
 
+    /// For an arena that grows until a build ends. In memory that is already resident, a prefault is wasted work.
+    pub fn new_prefaulting_in(backing_arena: &'a Arena) -> Self {
+        let mut this = Self::new_in(backing_arena);
+        this.node_bump.prefaults_refills = true;
+        this.list_bump.prefaults_refills = true;
+        this
+    }
+
     /// Fills `buffer` before it allocates a chunk, which in a new or reset arena takes a new page.
     pub fn with_buffer_in(
         buffer: &'a mut MaybeUninit<[u64; STACK_BUFFER_SIZE / ALIGN]>,
@@ -190,9 +202,9 @@ impl<'a> AstArena<'a> {
     ) -> Self {
         let this = Self::new_in(backing_arena);
         if !cfg!(bun_asan) {
-            let start = buffer.as_mut_ptr();
-            this.node_bump.cursor.set(start.cast());
-            this.node_bump.end.set(start.wrapping_add(1).cast());
+            let end = buffer.as_mut_ptr().wrapping_add(1);
+            this.node_bump.end.set(end.cast());
+            this.node_bump.free_len.set(STACK_BUFFER_SIZE as u32);
         }
         this
     }

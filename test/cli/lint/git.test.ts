@@ -371,8 +371,7 @@ describe.concurrent.each(commands)("bun %s", command => {
     expect(read(root, "c.js")).toBe(before);
   });
 
-  // `bun fmt` doesn't read Astro components.
-  test.if(command === "lint")("--staged and --changed select Astro components, check them and rewrite them", async () => {
+  test("--staged and --changed select Astro components, check them and rewrite them", async () => {
     const component = (code: string) => `---\n${code}---\n\n<p>{a}</p>\n`;
     using repo = await repository({ "same.astro": component(tidy), "changed.astro": component(tidy) });
     const { root } = repo;
@@ -875,30 +874,30 @@ describe.concurrent("bun fmt --staged reads a partly staged file with the checko
   test("in a language that only a Prettier plugin supports", async () => {
     // Stubs. This Prettier collapses repeated spaces and uses the configured line ending.
     using repo = await repository({
-      ".gitattributes": "*.astro text eol=crlf\n",
+      ".gitattributes": "*.apex text eol=crlf\n",
       ".gitignore": "node_modules\n",
-      ".prettierrc": '{ "plugins": ["prettier-plugin-astro"], "endOfLine": "crlf" }\n',
+      ".prettierrc": '{ "plugins": ["prettier-plugin-apex"], "endOfLine": "crlf" }\n',
       "node_modules/prettier/package.json": '{ "name": "prettier", "version": "3.0.0", "main": "index.cjs" }',
       "node_modules/prettier/index.cjs": `const fs = require("node:fs");
 exports.resolveConfig = async (file, { config }) => JSON.parse(fs.readFileSync(config, "utf8"));
 exports.format = async (text, { endOfLine }) =>
   text.replace(/ +/g, " ").replace(/\\r?\\n/g, endOfLine === "crlf" ? "\\r\\n" : "\\n");
 `,
-      "node_modules/prettier-plugin-astro/package.json": '{ "name": "prettier-plugin-astro", "version": "4.0.0" }',
-      "tidy.astro": "<p>a</p>\r\n",
-      "messy.astro": "<p>a</p>\r\n",
+      "node_modules/prettier-plugin-apex/package.json": '{ "name": "prettier-plugin-apex", "version": "4.0.0" }',
+      "tidy.apex": "<p>a</p>\r\n",
+      "messy.apex": "<p>a</p>\r\n",
     });
     const { root } = repo;
-    write(root, "tidy.astro", "<p >b</p>\r\n");
-    write(root, "messy.astro", "<p   >b</p>\r\n");
+    write(root, "tidy.apex", "<p >b</p>\r\n");
+    write(root, "messy.apex", "<p   >b</p>\r\n");
     await git(root, "add", "-A");
     // On disk it's the other way around.
-    write(root, "tidy.astro", "<p   >c</p>\r\n");
-    write(root, "messy.astro", "<p >c</p>\r\n");
-    expect(await git(root, "show", ":tidy.astro")).toBe("<p >b</p>\n");
+    write(root, "tidy.apex", "<p   >c</p>\r\n");
+    write(root, "messy.apex", "<p >c</p>\r\n");
+    expect(await git(root, "show", ":tidy.apex")).toBe("<p >b</p>\n");
     const { stdout, stderr, exitCode } = await bun(root, ["fmt", "--staged", "--check"]);
-    expect(stdout + stderr).toContain("messy.astro");
-    expect(stdout + stderr).not.toContain("tidy.astro");
+    expect(stdout + stderr).toContain("messy.apex");
+    expect(stdout + stderr).not.toContain("tidy.apex");
     expect(exitCode).toBe(1);
   });
 

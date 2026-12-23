@@ -75,7 +75,7 @@ impl<'a> AnyJsxTagWithChildren<'a> {
         }
     }
 
-    fn fmt_opening(&self, f: &mut Formatter<'a>) {
+    pub(super) fn fmt_opening(&self, f: &mut Formatter<'a>) {
         match self.jsx.is_fragment() {
             true => {
                 let comments = self.comments_in_fragment_tag(Marker::None, f);
@@ -89,7 +89,7 @@ impl<'a> AnyJsxTagWithChildren<'a> {
         }
     }
 
-    fn fmt_closing(&self, f: &mut Formatter<'a>) {
+    pub(super) fn fmt_closing(&self, f: &mut Formatter<'a>) {
         match (self.jsx.close_tag(), self.jsx.closing_span()) {
             (Some(name), _) => write_jsx_closing_element(name, f),
             (None, Some(tag)) if self.jsx.is_fragment() => {
@@ -146,6 +146,7 @@ impl<'a> AnyJsxTagWithChildren<'a> {
                     self.jsx,
                     multiple_attributes || opening_breaks,
                     is_mdx_block,
+                    false,
                     f,
                 ) {
                     FormatChildrenResult::ForceMultiline(children)
@@ -186,6 +187,24 @@ impl<'a> AnyJsxTagWithChildren<'a> {
         }
     }
 
+    /// The template of an Astro component: a fragment whose tags aren't printed, so its children aren't indented.
+    pub(super) fn fmt_root(&self, f: &mut Formatter<'a>) {
+        if let ElementLayout::Template(expression) = self.layout() {
+            return write!(f, FormatJsxChild(expression));
+        }
+        match format_children(self.jsx, false, false, true, f) {
+            FormatChildrenResult::ForceMultiline(children) => children.fmt_content(f),
+            FormatChildrenResult::BestFitting {
+                flat_children,
+                expanded_children,
+            } => {
+                let expanded = format_with(|f| expanded_children.fmt_content(f));
+                write!(f, best_fitting![group(&flat_children), expanded]);
+            }
+            FormatChildrenResult::SingleChild(child) => write!(f, child),
+        }
+    }
+
     /// The source text of an element with a `prettier-ignore` comment, along with the element's comments.
     fn fmt_ignored(&self, f: &mut Formatter<'a>) {
         let skip_trailing_comments = f.context_mut().take_skip_trailing_comments();
@@ -205,6 +224,9 @@ impl<'a> AnyJsxTagWithChildren<'a> {
 impl<'a> Format<'a> for AnyJsxTagWithChildren<'a> {
     /// Prettier's `printJsxElement`: the element's comments go inside the parentheses.
     fn fmt(&self, f: &mut Formatter<'a>) {
+        if super::astro::write_marked_element(self, f) {
+            return;
+        }
         let node = self.expr.as_ast_nodes();
         if !f.is_quiet() && f.comments().is_ignored(node) {
             return self.fmt_in_parentheses(&format_with(|f| self.fmt_ignored(f)), f);

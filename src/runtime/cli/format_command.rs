@@ -33,16 +33,22 @@ impl FormatCommand {
 
     /// `args` is everything after `format`.
     pub(crate) fn exec(ctx: &mut ContextData, args: &[&ZStr]) -> ! {
-        // `--debug-check-svelte <before> <after> ..`, for `test/cli/format/svelte/svelte.test.ts`.
-        // Prints one line per pair.
+        // `--debug-check-svelte <before> <after> ..`, for `test/cli/format/svelte/svelte.test.ts`, and
+        // `--debug-check-astro` for `test/cli/format/astro/astro.test.ts`. Prints one line per pair.
         if HAS_TEST_RUNNER
             && let [flag, pairs @ ..] = args
-            && flag.as_bytes() == b"--debug-check-svelte"
+            && let Some(is_same_for_tests) = match flag.as_bytes() {
+                b"--debug-check-svelte" => {
+                    Some(bun_lint_driver::fmt::is_same_svelte_for_tests as fn(&[u8], &[u8]) -> bool)
+                }
+                b"--debug-check-astro" => Some(bun_lint_driver::fmt::is_same_astro_for_tests as _),
+                _ => None,
+            }
         {
             let read = |path: &ZStr| bun_format_conformance::read_file(path.as_bytes());
             for [before, after] in pairs.as_chunks::<2>().0 {
                 let is_same = matches!((read(before), read(after)), (Some(before), Some(after))
-                    if bun_lint_driver::fmt::is_same_svelte_for_tests(&before, &after));
+                    if is_same_for_tests(&before, &after));
                 bun_format_conformance::output_line!(
                     "{}",
                     if is_same { "same" } else { "different" }

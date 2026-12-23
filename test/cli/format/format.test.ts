@@ -4556,10 +4556,10 @@ describe.concurrent("bun fmt", () => {
   });
 
   test("skips unsupported languages and reports an error at the end, or a warning with --allow-unsupported", async () => {
-    const left = { "a.astro": "<p   >a</p>\n", "b.astro": "<p   >b</p>\n" };
-    const files = { ".prettierrc": '{ "plugins": ["prettier-plugin-astro"] }\n', ...left, "c.js": ugly };
+    const left = { "a.apex": "<p   >a</p>\n", "b.apex": "<p   >b</p>\n" };
+    const files = { ".prettierrc": '{ "plugins": ["prettier-plugin-apex"] }\n', ...left, "c.js": ugly };
     const reads = [...Object.keys(left), "c.js"];
-    const text = "2 files were not formatted because bun fmt does not support their language yet: 2 .astro";
+    const text = "2 files were not formatted because bun fmt does not support their language yet: 2 .apex";
     const result = await format(files, [], { reads });
     expect(result.files).toEqual({ ...left, "c.js": formatted });
     expect(result.stderr.trimEnd().split("\n").slice(-2)).toEqual([
@@ -4593,30 +4593,30 @@ exports.format = async (text, options) => {
   return text.replace(/ +/g, " ");
 };
 `,
-      "node_modules/prettier-plugin-astro/package.json": '{ "name": "prettier-plugin-astro", "version": "4.0.0" }',
+      "node_modules/prettier-plugin-apex/package.json": '{ "name": "prettier-plugin-apex", "version": "4.0.0" }',
     };
-    const config = { plugins: ["prettier-plugin-astro"], astroAllowShorthand: true, semi: false };
+    const config = { plugins: ["prettier-plugin-apex"], apexInsertFinalNewline: true, semi: false };
     const files = {
       ...packages,
-      ".prettierrc": '{\n  "plugins": ["prettier-plugin-astro"],\n  "astroAllowShorthand": true,\n  "semi": false\n}\n',
-      "a.astro": "<p   >a</p>\n",
+      ".prettierrc": '{\n  "plugins": ["prettier-plugin-apex"],\n  "apexInsertFinalNewline": true,\n  "semi": false\n}\n',
+      "a.apex": "<p   >a</p>\n",
       "b.js": "b  ;\n",
     };
-    const reads = ["a.astro", "b.js", "node_modules/prettier/calls.txt", "node_modules/prettier/paths.txt"];
+    const reads = ["a.apex", "b.js", "node_modules/prettier/calls.txt", "node_modules/prettier/paths.txt"];
 
     test(
       "is formatted by the project's own Prettier, with its configuration file and the flags",
       async () => {
         const result = await format(files, ["--tab-width", "8"], { reads });
-        expect(result.files["a.astro"]).toBe("<p >a</p>\n");
+        expect(result.files["a.apex"]).toBe("<p >a</p>\n");
         expect(result.files["b.js"]).toBe("b\n");
         const calls = result.files[reads[2]]!.trim().split("\n");
         expect(calls.map(it => JSON.parse(it))).toEqual([
-          { ...config, tabWidth: 8, filepath: expect.stringMatching(/[\\/]a\.astro$/) },
+          { ...config, tabWidth: 8, filepath: expect.stringMatching(/[\\/]a\.apex$/) },
         ]);
         // A plugin sees native paths.
         const paths = [JSON.parse(calls[0]).filepath, ...result.files[reads[3]]!.trim().split("\n")];
-        expect(paths.map(it => basename(it))).toEqual(["a.astro", "a.astro", ".prettierrc"]);
+        expect(paths.map(it => basename(it))).toEqual(["a.apex", "a.apex", ".prettierrc"]);
         expect(paths).toEqual(paths.map(it => resolve(it)));
         expect(result.stderr).toContain("Used your installed Prettier for 1 file in a language that needs a plugin");
         expect(result.exitCode).toBe(0);
@@ -4646,9 +4646,9 @@ exports.format = async (text, options) => {
         return formatWithPrettier().then(result => [result, ...seen]);
       })()`;
       const runs = [
-        run("win32", "C:/proj/src/a.astro", "C:/proj/.prettierrc"),
-        run("win32", "//server/share/a.astro", null),
-        run("posix", "/proj/a\\b.astro", "/proj/.prettierrc"),
+        run("win32", "C:/proj/src/a.apex", "C:/proj/.prettierrc"),
+        run("win32", "//server/share/a.apex", null),
+        run("posix", "/proj/a\\b.apex", "/proj/.prettierrc"),
       ];
       await using proc = spawn({
         cmd: [bunExe(), "-e", `Promise.all([${runs}]).then(all => console.log(JSON.stringify(all)));`],
@@ -4658,9 +4658,9 @@ exports.format = async (text, options) => {
       });
       const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
       expect(JSON.parse(stdout)).toEqual([
-        ["0x", String.raw`C:\proj\src\a.astro`, String.raw`C:\proj\.prettierrc`, String.raw`C:\proj\src\a.astro`],
-        ["0x", String.raw`\\server\share\a.astro`, null, String.raw`\\server\share\a.astro`],
-        ["0x", "/proj/a\\b.astro", "/proj/.prettierrc", "/proj/a\\b.astro"],
+        ["0x", String.raw`C:\proj\src\a.apex`, String.raw`C:\proj\.prettierrc`, String.raw`C:\proj\src\a.apex`],
+        ["0x", String.raw`\\server\share\a.apex`, null, String.raw`\\server\share\a.apex`],
+        ["0x", "/proj/a\\b.apex", "/proj/.prettierrc", "/proj/a\\b.apex"],
       ]);
       expect(exitCode).toBe(0);
     });
@@ -4669,11 +4669,11 @@ exports.format = async (text, options) => {
       "is covered by --check and -l",
       async () => {
         const checked = await format(files, ["--check"], { reads });
-        expect(checked.files["a.astro"]).toBe(files["a.astro"]);
-        expect(checked.stderr).toContain("[warn] a.astro");
+        expect(checked.files["a.apex"]).toBe(files["a.apex"]);
+        expect(checked.stderr).toContain("[warn] a.apex");
         expect(checked.exitCode).toBe(1);
-        expect(await different(files, [])).toEqual(["a.astro", "b.js"]);
-        const fine = await format({ ...files, "a.astro": "<p>a</p>\n", "b.js": "b\n" }, ["--check"]);
+        expect(await different(files, [])).toEqual(["a.apex", "b.js"]);
+        const fine = await format({ ...files, "a.apex": "<p>a</p>\n", "b.js": "b\n" }, ["--check"]);
         expect(fine.stdout).toContain("All matched files use Prettier code style!");
         expect(fine.exitCode).toBe(0);
       },
@@ -4683,9 +4683,9 @@ exports.format = async (text, options) => {
     test(
       "is formatted from stdin",
       async () => {
-        const result = await format(files, ["--stdin-filepath", "c.astro"], { stdin: "<p   >c</p>\n" });
+        const result = await format(files, ["--stdin-filepath", "c.apex"], { stdin: "<p   >c</p>\n" });
         expect(result).toMatchObject({ raw: "<p >c</p>\n", stderr: "", exitCode: 0 });
-        const checked = await format(files, ["--stdin-filepath", "c.astro", "--check"], { stdin: "<p   >c</p>\n" });
+        const checked = await format(files, ["--stdin-filepath", "c.apex", "--check"], { stdin: "<p   >c</p>\n" });
         expect(checked).toMatchObject({ raw: "(stdin)\n", exitCode: 1 });
       },
       timeout,
@@ -4695,13 +4695,13 @@ exports.format = async (text, options) => {
       "--parser with the plugin's parser: piped code goes to Prettier without a file name",
       async () => {
         const stdin = "<p   >c</p>\n";
-        const result = await format(files, ["--parser", "astro", "--tab-width", "8"], { stdin, reads });
+        const result = await format(files, ["--parser", "apex", "--tab-width", "8"], { stdin, reads });
         expect(result).toMatchObject({ raw: "<p >c</p>\n", stderr: "", exitCode: 0 });
-        expect(result.files["a.astro"]).toBe(files["a.astro"]);
+        expect(result.files["a.apex"]).toBe(files["a.apex"]);
         // `JSON.stringify` drops `filepath: undefined`.
-        expect(JSON.parse(result.files[reads[2]]!)).toEqual({ ...config, parser: "astro", tabWidth: 8 });
+        expect(JSON.parse(result.files[reads[2]]!)).toEqual({ ...config, parser: "apex", tabWidth: 8 });
         expect(result.files[reads[3]]!.split("\n")[0]).toBe("undefined");
-        const checked = await format(files, ["--parser", "astro", "--check"], { stdin });
+        const checked = await format(files, ["--parser", "apex", "--check"], { stdin });
         expect(checked).toMatchObject({ raw: "(stdin)\n", exitCode: 1 });
       },
       timeout,
@@ -4713,7 +4713,7 @@ exports.format = async (text, options) => {
     ])(
       "--parser with the plugin's parser, and the code doesn't parse: %j",
       async (flags, stderr, exitCode) => {
-        const result = await format(files, ["--parser", "astro", ...flags], { stdin: "<p>broken</p>\n" });
+        const result = await format(files, ["--parser", "apex", ...flags], { stdin: "<p>broken</p>\n" });
         expect(result).toMatchObject({ raw: "", stderr, exitCode });
       },
       timeout,
@@ -4738,14 +4738,14 @@ exports.format = async (text, { parser }) => {
     );
 
     test("--parser with the plugin's parser, and nothing is installed", async () => {
-      const result = await format({ ".prettierrc": files[".prettierrc"] }, ["--parser", "astro"], {
+      const result = await format({ ".prettierrc": files[".prettierrc"] }, ["--parser", "apex"], {
         stdin: "<p   >c</p>\n",
       });
       expect(result.raw).toBe("");
       expect(result.stderr.split("\n")).toEqual([
-        "warn: Not installed: prettier, prettier-plugin-astro",
+        "warn: Not installed: prettier, prettier-plugin-apex",
         "  Install prettier and every plugin in your config, and bun fmt will use them for these files.",
-        "error: 1 file was not formatted because bun fmt does not support its language yet: 1 astro",
+        "error: 1 file was not formatted because bun fmt does not support its language yet: 1 apex",
         "  Use --allow-unsupported to make this a warning.",
       ]);
       expect(result.exitCode).toBe(2);
@@ -4753,13 +4753,13 @@ exports.format = async (text, { parser }) => {
 
     // Same as Prettier 3.9.9 with a plugin that throws this.
     test.each<[string[], string, number]>([
-      [[], "error: c.astro: SyntaxError: Unexpected token (1:2)", 2],
+      [[], "error: c.apex: SyntaxError: Unexpected token (1:2)", 2],
       [["--check"], "error: Unexpected token (1:2)", 0],
       [["--list-different"], "error: Unexpected token (1:2)", 0],
     ])(
       "from stdin, with code that doesn't parse: %j",
       async (flags, stderr, exitCode) => {
-        const result = await format(files, [...flags, "--stdin-filepath", "c.astro"], { stdin: "<p>broken</p>\n" });
+        const result = await format(files, [...flags, "--stdin-filepath", "c.apex"], { stdin: "<p>broken</p>\n" });
         expect(result).toMatchObject({ raw: "", stderr, exitCode });
       },
       timeout,
@@ -4768,18 +4768,18 @@ exports.format = async (text, { parser }) => {
     // A caller that gets the text back with exit code 0 assumes it's formatted. Prettier 3.9.9 without the plugin
     // prints `Cannot find package` and exits with 2, whatever the flags.
     describe.each([
-      ["prettier, prettier-plugin-astro", []],
-      ["prettier-plugin-astro", ["node_modules/prettier/package.json"]],
-      ["prettier", ["node_modules/prettier-plugin-astro/package.json"]],
+      ["prettier, prettier-plugin-apex", []],
+      ["prettier-plugin-apex", ["node_modules/prettier/package.json"]],
+      ["prettier", ["node_modules/prettier-plugin-apex/package.json"]],
     ])("from stdin, with %s not installed", (missing, installed) => {
       const project = {
         ".prettierrc": files[".prettierrc"],
         ...Object.fromEntries(installed.map(name => [name, "{}"])),
       };
       const stdin = "<p   >c</p>\n";
-      const unsupported = "1 file was not formatted because bun fmt does not support its language yet: 1 .astro";
+      const unsupported = "1 file was not formatted because bun fmt does not support its language yet: 1 .apex";
       test.each([[[]], [["--check"]], [["--list-different"]]])("%j", async flags => {
-        const result = await format(project, [...flags, "--stdin-filepath", "c.astro"], { stdin });
+        const result = await format(project, [...flags, "--stdin-filepath", "c.apex"], { stdin });
         expect(result.raw).toBe("");
         expect(result.stderr.split("\n")).toEqual([
           `warn: Not installed: ${missing}`,
@@ -4794,7 +4794,7 @@ exports.format = async (text, { parser }) => {
         [["--check"], ""],
         [["--list-different"], ""],
       ])("--allow-unsupported %j", async (flags, raw) => {
-        const args = ["--allow-unsupported", ...flags, "--stdin-filepath", "c.astro"];
+        const args = ["--allow-unsupported", ...flags, "--stdin-filepath", "c.apex"];
         const result = await format(project, args, { stdin });
         expect(result.raw).toBe(raw);
         expect(result.stderr.split("\n").at(-1)).toBe(`warn: ${unsupported}`);
@@ -4806,7 +4806,7 @@ exports.format = async (text, { parser }) => {
     test(
       "handles more files than there are threads",
       async () => {
-        const names = Array.from({ length: availableParallelism() + 1 }, (_, index) => `many/${index}.astro`);
+        const names = Array.from({ length: availableParallelism() + 1 }, (_, index) => `many/${index}.apex`);
         const reading = packages["node_modules/prettier/index.cjs"].replace(
           "exports.format = async (text, options) => {",
           "exports.format = async (text, options) => {\n  await fs.promises.readFile(__filename);",
@@ -4835,15 +4835,15 @@ exports.format = async (text, { parser }) => {
           {
             ...files,
             [`node_modules/${sorter}/package.json`]: `{ "name": "${sorter}", "version": "4.0.0" }`,
-            ".prettierrc": `{\n  "plugins": ["prettier-plugin-astro", "${sorter}"],\n  "importOrder": ["^b", "^a"]\n}\n`,
+            ".prettierrc": `{\n  "plugins": ["prettier-plugin-apex", "${sorter}"],\n  "importOrder": ["^b", "^a"]\n}\n`,
             "c.ts": 'import a from "a";\nimport b from "b";\n',
             "d.ts": 'import a from "a";\nimport b from "b";\n',
           },
           [],
-          { reads: ["a.astro", "c.ts", "d.ts"] },
+          { reads: ["a.apex", "c.ts", "d.ts"] },
         );
         const sorted = 'import b from "b";\nimport a from "a";\n';
-        expect(result.files).toEqual({ "a.astro": "<p >a</p>\n", "c.ts": sorted, "d.ts": sorted });
+        expect(result.files).toEqual({ "a.apex": "<p >a</p>\n", "c.ts": sorted, "d.ts": sorted });
         expect(result.exitCode).toBe(0);
       },
       timeout,
@@ -4853,7 +4853,7 @@ exports.format = async (text, { parser }) => {
     test(
       "a Prettier that exits the process ends the run without corrupting any file",
       async () => {
-        const names = Array.from({ length: 8 }, (_, index) => `${index}.astro`);
+        const names = Array.from({ length: 8 }, (_, index) => `${index}.apex`);
         const exits = packages["node_modules/prettier/index.cjs"].replace(
           "exports.format = async (text, options) => {",
           'exports.format = async (text, options) => {\n  if (text.includes("ends")) process.exit(7);',
@@ -4861,7 +4861,7 @@ exports.format = async (text, { parser }) => {
         using dir = tempDir("bun-format-exit", {
           ...files,
           "node_modules/prettier/index.cjs": exits,
-          "many/ends.astro": "<p   >ends</p>\n",
+          "many/ends.apex": "<p   >ends</p>\n",
           ...Object.fromEntries(names.map(name => [`many/${name}`, "<p   >a</p>\n"])),
         });
         await using proc = spawn({ cmd: [...command, "many"], env, cwd: String(dir), stdout: "pipe", stderr: "pipe" });
@@ -4869,8 +4869,8 @@ exports.format = async (text, { parser }) => {
         expect({ stdout, stderr, exitCode }).toEqual({ stdout: "", stderr: "", exitCode: 7 });
         // Another thread may be between writing a temporary file and renaming it.
         const left = readdirSync(join(String(dir), "many")).filter(name => !name.endsWith(".tmp"));
-        expect(left.sort()).toEqual([...names, "ends.astro"]);
-        expect(readFileSync(join(String(dir), "many/ends.astro"), "utf8")).toBe("<p   >ends</p>\n");
+        expect(left.sort()).toEqual([...names, "ends.apex"]);
+        expect(readFileSync(join(String(dir), "many/ends.apex"), "utf8")).toBe("<p   >ends</p>\n");
         for (const name of names) {
           expect(["<p   >a</p>\n", "<p >a</p>\n"]).toContain(readFileSync(join(String(dir), "many", name), "utf8"));
         }
@@ -4886,12 +4886,12 @@ exports.format = async (text, { parser }) => {
           'exports.format = async (text, options) => {\n  if (text.includes("waits")) await new Promise(() => {});',
         );
         const result = await format(
-          { ...files, "node_modules/prettier/index.cjs": hangs, "c.astro": "<p   >waits</p>\n" },
+          { ...files, "node_modules/prettier/index.cjs": hangs, "c.apex": "<p   >waits</p>\n" },
           [],
-          { reads: ["a.astro", "c.astro"] },
+          { reads: ["a.apex", "c.apex"] },
         );
-        expect(result.files).toEqual({ "a.astro": "<p >a</p>\n", "c.astro": "<p   >waits</p>\n" });
-        expect(result.stderr).toContain("error: c.astro: A promise never settled, and nothing is left to wait for.");
+        expect(result.files).toEqual({ "a.apex": "<p >a</p>\n", "c.apex": "<p   >waits</p>\n" });
+        expect(result.stderr).toContain("error: c.apex: A promise never settled, and nothing is left to wait for.");
         expect(result.exitCode).toBe(2);
       },
       timeout,
@@ -4904,7 +4904,7 @@ exports.format = async (text, { parser }) => {
 require("node:net").createServer(() => {}).listen(0, "127.0.0.1");
 ${packages["node_modules/prettier/index.cjs"]}`;
         const result = await format({ ...files, "node_modules/prettier/index.cjs": leaves }, [], { reads });
-        expect(result.files["a.astro"]).toBe("<p >a</p>\n");
+        expect(result.files["a.apex"]).toBe("<p >a</p>\n");
         expect(result.exitCode).toBe(0);
       },
       timeout,
@@ -4913,9 +4913,9 @@ ${packages["node_modules/prettier/index.cjs"]}`;
     test(
       "shows an error thrown by Prettier the way Prettier shows it",
       async () => {
-        const result = await format({ ...files, "a.astro": "broken\n" }, [], { reads });
-        expect(result.files["a.astro"]).toBe("broken\n");
-        expect(result.stderr).toContain("error: a.astro: SyntaxError: Unexpected token (1:2)");
+        const result = await format({ ...files, "a.apex": "broken\n" }, [], { reads });
+        expect(result.files["a.apex"]).toBe("broken\n");
+        expect(result.stderr).toContain("error: a.apex: SyntaxError: Unexpected token (1:2)");
         expect(result.exitCode).toBe(2);
       },
       timeout,
@@ -4924,13 +4924,13 @@ ${packages["node_modules/prettier/index.cjs"]}`;
     test(
       "is left unformatted if the plugin isn't installed, with a hint to install it",
       async () => {
-        const { "node_modules/prettier-plugin-astro/package.json": plugin, ...others } = files;
-        const result = await format(others, [], { reads: ["a.astro"] });
-        expect(result.files["a.astro"]).toBe(files["a.astro"]);
+        const { "node_modules/prettier-plugin-apex/package.json": plugin, ...others } = files;
+        const result = await format(others, [], { reads: ["a.apex"] });
+        expect(result.files["a.apex"]).toBe(files["a.apex"]);
         expect(result.stderr).toContain(
-          "warn: Not installed: prettier-plugin-astro\n  Install prettier and every plugin in your config, and bun fmt will use them for these files.",
+          "warn: Not installed: prettier-plugin-apex\n  Install prettier and every plugin in your config, and bun fmt will use them for these files.",
         );
-        expect(result.stderr).toContain("does not support its language yet: 1 .astro\n");
+        expect(result.stderr).toContain("does not support its language yet: 1 .apex\n");
         expect(result.exitCode).toBe(2);
       },
       timeout,
@@ -6108,16 +6108,16 @@ exports.format = async text => "by Prettier";
 
   test("skips files that an unsupported plugin may print differently, which is an error unless --allow-unsupported is passed", async () => {
     const files = {
-      ".prettierrc": '{ "plugins": ["prettier-plugin-brace-style", "prettier-plugin-astro", "./own.js"] }\n',
+      ".prettierrc": '{ "plugins": ["prettier-plugin-brace-style", "prettier-plugin-apex", "./own.js"] }\n',
       "a.js": ugly,
-      "b.astro": "<p   >b</p>\n",
+      "b.apex": "<p   >b</p>\n",
       "other/.prettierrc": "{}\n",
       "other/c.js": ugly,
     };
-    const reads = ["a.js", "b.astro", "other/c.js"];
+    const reads = ["a.js", "b.apex", "other/c.js"];
     // The other file is the .prettierrc itself.
     const result = await format(files, [], { reads });
-    expect(result.files).toEqual({ "a.js": ugly, "b.astro": files["b.astro"], "other/c.js": formatted });
+    expect(result.files).toEqual({ "a.js": ugly, "b.apex": files["b.apex"], "other/c.js": formatted });
     expect(result.stderr).toContain(
       "error: 2 files were not formatted because the Prettier config uses plugins that bun fmt does not include: prettier-plugin-brace-style, ./own.js\n  Use --allow-unsupported to format them without the plugins.",
     );
@@ -6126,7 +6126,7 @@ exports.format = async text => "by Prettier";
     );
     expect(result.exitCode).toBe(2);
     const allowed = await format(files, ["--allow-unsupported"], { reads });
-    expect(allowed.files).toEqual({ "a.js": formatted, "b.astro": files["b.astro"], "other/c.js": formatted });
+    expect(allowed.files).toEqual({ "a.js": formatted, "b.apex": files["b.apex"], "other/c.js": formatted });
     expect(allowed.stderr).toMatch(
       /warn: prettier-plugin-brace-style, \.\/own\.js in \S+\.prettierrc have no effect because bun fmt does not include those plugins\n/,
     );
@@ -6218,14 +6218,14 @@ exports.format = async text => "by Prettier";
 
   test("with a plugin that only adds a language, formats the rest and counts that language's files", async () => {
     const files = {
-      ".prettierrc": '{ "plugins": ["prettier-plugin-astro"] }\n',
+      ".prettierrc": '{ "plugins": ["prettier-plugin-apex"] }\n',
       "a.js": ugly,
-      "b.astro": "<p   >b</p>\n",
+      "b.apex": "<p   >b</p>\n",
       "c.svelte": "<p   >c</p>\n",
     };
-    const result = await format(files, [], { reads: ["a.js", "b.astro", "c.svelte"] });
-    expect(result.files).toEqual({ "a.js": formatted, "b.astro": files["b.astro"], "c.svelte": files["c.svelte"] });
-    expect(result.stderr).toContain("does not support its language yet: 1 .astro\n");
+    const result = await format(files, [], { reads: ["a.js", "b.apex", "c.svelte"] });
+    expect(result.files).toEqual({ "a.js": formatted, "b.apex": files["b.apex"], "c.svelte": files["c.svelte"] });
+    expect(result.stderr).toContain("does not support its language yet: 1 .apex\n");
     expect(result.exitCode).toBe(2);
   });
 
@@ -6622,23 +6622,23 @@ exports.format = async text => "by Prettier";
 
   describe("a parser that Prettier doesn't have", () => {
     const files = {
-      "a.astro": '<p   class="a">hi</p>\n',
+      "a.apex": '<p   class="a">hi</p>\n',
       "b.foo": "a:   1\n",
       "c.js": "c  ;\n",
       "d.js": "d  ;\n",
     };
     const reads = Object.keys(files);
     const overrides = [
-      { files: "*.astro", options: { parser: "astro" } },
+      { files: "*.apex", options: { parser: "apex" } },
       { files: ["*.foo", "c.js"], options: { parser: "nonsense" } },
     ];
 
     test("in a .prettierrc's overrides: the files are skipped and counted", async () => {
-      const config = JSON.stringify({ plugins: ["prettier-plugin-astro"], overrides });
+      const config = JSON.stringify({ plugins: ["prettier-plugin-apex"], overrides });
       const result = await format({ ...files, ".prettierrc": config }, [], { reads });
       expect(result.files).toEqual({ ...files, "d.js": "d;\n" });
       expect(result.stderr).toContain(
-        "3 files were not formatted because bun fmt does not support their language yet: 1 .astro, 1 .foo, 1 .js",
+        "3 files were not formatted because bun fmt does not support their language yet: 1 .apex, 1 .foo, 1 .js",
       );
       expect(result.exitCode).toBe(2);
       const checked = await format({ ...files, ".prettierrc": config, "d.js": "d;\n" }, ["--check", ...reads], {
@@ -6660,12 +6660,12 @@ exports.format = async text => "by Prettier";
 
     test("for stdin: an error, as for a file, and no output", async () => {
       const config = JSON.stringify({ overrides });
-      const result = await format({ ".prettierrc": config }, ["--stdin-filepath", "a.astro"], {
-        stdin: files["a.astro"],
+      const result = await format({ ".prettierrc": config }, ["--stdin-filepath", "a.apex"], {
+        stdin: files["a.apex"],
       });
       expect(result.raw).toBe("");
       expect(result.stderr).toBe(
-        "error: 1 file was not formatted because bun fmt does not support its language yet: 1 .astro\n  Use --allow-unsupported to make this a warning.",
+        "error: 1 file was not formatted because bun fmt does not support its language yet: 1 .apex\n  Use --allow-unsupported to make this a warning.",
       );
       expect(result.exitCode).toBe(2);
     });

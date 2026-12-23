@@ -26,7 +26,7 @@ use bun_core::strings;
 use bun_format::options::{Code, Goal, ParsePart, PartError, ProgramKind, ScriptLanguage, Then};
 use bun_format::pragma::BeforeParsing;
 use bun_format::settled::Verdict;
-use bun_format::syntax_error::SyntaxError;
+use bun_format::syntax_error::{Message, SyntaxError};
 use bun_format::tailwind::Tailwind;
 use bun_format::verify::Program;
 use bun_format::{FormatError, FormatOptions, Scratch};
@@ -458,6 +458,48 @@ fn syntax_error_at(text: &[u8], SyntaxError(message, offset): SyntaxError) -> Pr
     Problem::at(text, message.text().as_bytes(), offset)
 }
 
+/// The syntax error that keeps an Astro component from being formatted, when the formatter only knows that there is
+/// one at or after `at`: in the component script and the expressions, which are parsed as one program the way
+/// `bun lint` reads them, or in a `<script>`.
+#[cold]
+fn astro_script_problem(
+    text: &[u8],
+    at: u32,
+    parse: &mut dyn FnMut(Code<'_>, Then<'_>),
+) -> Option<Problem> {
+    use bun_format::astro::{lower, parser};
+    let text = text.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(text);
+    let (tree, _) = parser::parse(text).ok()?;
+    let lowered = lower::lower(text, &tree);
+    let mut found = None;
+    let mut look = |path: &'static [u8], code: &[u8], to_text: &dyn Fn(u32) -> Option<u32>| {
+        let code = Code {
+            path,
+            text: code,
+            kind: ProgramKind::Module,
+        };
+        parse(code, &mut |file| {
+            let why = bun_lint::linter::prettier_rejection(file, TypesInJavaScript::Tolerated);
+            found = found.take().or_else(|| {
+                let why = why?;
+                Some(Problem::at(text, &why.message, to_text(why.at)?))
+            });
+        });
+    };
+    look(b"component.tsx", &lowered.text, &|offset| {
+        lowered.start(offset)
+    });
+    for script in &lowered.scripts {
+        let inner = script.inner;
+        if inner.end > at {
+            look(b"script.ts", inner.of(text), &|offset| {
+                Some(inner.start + offset)
+            });
+        }
+    }
+    found
+}
+
 /// Buffers allocated while formatting a file and reused for the next one.
 #[derive(Default)]
 struct Scratches {
@@ -473,6 +515,7 @@ struct Scratches {
     handlebars: bun_format::handlebars::Scratch,
     html: bun_format::html::Scratch,
     svelte: bun_format::svelte::Scratch,
+    astro: bun_format::Scratch,
     yaml: bun_format::yaml::Scratch,
     markdown: bun_format::markdown::Scratch,
     verify: bun_format::verify::Scratch,
@@ -772,6 +815,32 @@ fn format(
                 .map(|it| positions.problem(&it.message, it.at))
                 .collect();
             return finish(done, out, "Svelte");
+        }
+        Some(Kind::Astro) => {
+            let plain = Resolved::default();
+            let parse = |code: Code<'_>, then: Then<'_>| {
+                parse_code(code, &plain, (atoms, memory), then);
+            };
+            let parse = Some(&parse as bun_format::options::JavaScriptParser<'_>);
+            let done =
+                bun_format::astro::format(name, text, options, parse, &mut scratch.astro, &mut out);
+            if verifies
+                && done.is_ok()
+                && out != text
+                && !bun_format::astro::has_same_content(text, &out, options, parse)
+            {
+                return Err(Failure::Changed("formatting would change its contents"));
+            }
+            let mut parse = |code: Code<'_>, then: Then<'_>| {
+                parse_code(code, &plain, (atoms, memory), then);
+            };
+            if let Err(FormatError::SyntaxErrorAt(SyntaxError(Message::CannotBeFormatted, at))) =
+                done
+                && let Some(problem) = astro_script_problem(text, at, &mut parse)
+            {
+                return Err(Failure::Syntax(problem));
+            }
+            return finish(done, out, "Astro");
         }
         Some(Kind::Handlebars) => {
             let done =
@@ -1151,6 +1220,11 @@ pub fn debug_comments(
     Some(format_for_tests(path, text, &options).ok()?.0)
 }
 
+/// The same as `is_same_svelte_for_tests`, for an Astro component.
+pub fn is_same_astro_for_tests(before: &[u8], after: &[u8]) -> bool {
+    bun_format::astro::has_same_content(before, after, &FormatOptions::default(), None)
+}
+
 /// Runs the `--debug-check` comparison on the Svelte component `before` and its formatted text `after`. True if both
 /// have the same content. Lets tests feed the check bad output, which the formatter itself never produces.
 pub fn is_same_svelte_for_tests(before: &[u8], after: &[u8]) -> bool {
@@ -1242,6 +1316,9 @@ fn language_with(
         Some(parser) if &*parser == b"svelte" && !configs.formats_svelte(scope, Some(path)) => {
             Language::Other
         }
+        Some(parser) if &*parser == b"astro" && !configs.formats_astro(scope, Some(path)) => {
+            Language::Other
+        }
         Some(parser) if Kind::from_parser(&parser).is_none() => Language::Other,
         Some(_) => Language::Supported,
         None if configs.is_oxfmt_for(scope) => {
@@ -1252,6 +1329,14 @@ fn language_with(
                 if path.ends_with(b".svelte") && configs.formats_svelte(scope, Some(path)) =>
             {
                 Language::Supported
+            }
+            Language::Unknown
+                if path.ends_with(b".astro") && configs.formats_astro(scope, Some(path)) =>
+            {
+                Language::Supported
+            }
+            Language::Unknown if path.ends_with(b".astro") && configs.turns_astro_off_for(path) => {
+                Language::Unknown
             }
             Language::Unknown if configs.is_formatted_by_plugin(scope, path) => Language::Other,
             Language::Unknown if files::is_toml(path) && configs.is_native_in(scope) => {
@@ -1580,7 +1665,11 @@ impl Run<'_> {
             }
             return self.out;
         };
-        let is_formatted = |kind: &Kind| *kind != Kind::Svelte || options.options.svelte.is_on;
+        let is_formatted = |kind: &Kind| match kind {
+            Kind::Svelte => options.options.svelte.is_on,
+            Kind::Astro => options.options.astro.is_on,
+            _ => true,
+        };
         let Some(kind) = Kind::from_parser(&parser).filter(is_formatted) else {
             // Without the plugin, Prettier has no `svelte` parser either.
             if &*parser == b"svelte" || !configs.lists_unknown_plugins(&scope, None) {

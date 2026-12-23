@@ -246,6 +246,8 @@ const TAILWIND_PLUGIN: &[u8] = b"prettier-plugin-tailwindcss";
 const OXC_PLUGIN: &[u8] = b"@prettier/plugin-oxc";
 /// See [`Configs::formats_svelte`].
 const SVELTE_PLUGIN: &[u8] = b"prettier-plugin-svelte";
+/// See [`Configs::formats_astro`].
+const ASTRO_PLUGIN: &[u8] = b"prettier-plugin-astro";
 /// See `src/format/json/sort_package_json/npm.rs`.
 const PACKAGE_JSON_PLUGIN: &[u8] = b"prettier-plugin-packagejson";
 
@@ -257,10 +259,20 @@ fn is_package_json_plugin(name: &[u8]) -> bool {
     package_of(name) == PACKAGE_JSON_PLUGIN
 }
 
+/// True if `name` is `prettier-plugin-astro`, with or without a version or a path into the package.
+pub(super) fn is_astro_plugin(name: &[u8]) -> bool {
+    package_of(name) == ASTRO_PLUGIN
+}
+
 /// The value of the last `svelte` in `settings`: `true`, `false` or a table, which turns it on.
 fn svelte_in(settings: &Settings) -> Option<bool> {
-    let svelte_setting = settings.iter().rfind(|it| it.0 == b"svelte");
-    svelte_setting.map(|it| it.1 != b"false")
+    switch_in(settings, b"svelte")
+}
+
+/// The same for `name`, which is `svelte` or `astro`.
+fn switch_in(settings: &Settings, name: &[u8]) -> Option<bool> {
+    let setting = settings.iter().rfind(|it| it.0 == name);
+    setting.map(|it| it.1 != b"false")
 }
 
 /// Returns true for a plugin that's built in. These sort imports, classes or `package.json` keys, or format Svelte.
@@ -271,6 +283,7 @@ pub(super) fn is_built_in_plugin(name: &[u8]) -> bool {
         || name == TAILWIND_PLUGIN
         || name == OXC_PLUGIN
         || name == SVELTE_PLUGIN
+        || name == ASTRO_PLUGIN
         || name == PACKAGE_JSON_PLUGIN
 }
 
@@ -283,6 +296,7 @@ fn name_of(plugin: &Json) -> Option<&[u8]> {
         None if has(b"options", b"tailwindConfig") => Some(TAILWIND_PLUGIN),
         None if has(b"parsers", b"oxc") => Some(OXC_PLUGIN),
         None if has(b"parsers", b"svelte") => Some(SVELTE_PLUGIN),
+        None if has(b"parsers", b"astro") => Some(ASTRO_PLUGIN),
         None if has(b"options", b"packageSortOrder") => Some(PACKAGE_JSON_PLUGIN),
         name => name,
     }
@@ -312,6 +326,7 @@ fn is_built_in(plugin: &Json) -> bool {
 /// Plugins that add a language to Prettier and don't affect other languages, each with its file name endings. The rest
 /// of a project is formatted the same without them.
 const LANGUAGE_PLUGINS: [(&[u8], &[&[u8]]); 28] = [
+    // Only where `Configs::formats_astro` says no.
     (b"prettier-plugin-astro", &[b".astro"]),
     (b"@prettier/plugin-pug", &[b".pug", b".jade"]),
     (b"@prettier/plugin-php", &[b".php"]),
@@ -1968,9 +1983,47 @@ impl<'c> Configs<'c> {
         decided.unwrap_or_else(|| self.is_native_in(scope))
     }
 
+    /// Returns true if Bun formats the Astro component at `path` in `scope`. `--astro`, `--no-astro` and `astro` in
+    /// `[fmt]` decide. Without them it does if the config or `--plugin` lists `prettier-plugin-astro`, or if no
+    /// config applies. oxfmt doesn't format Astro.
+    pub(crate) fn formats_astro(&self, scope: &Scope, path: Option<&[u8]>) -> bool {
+        self.switch_from_flags(b"astro", path).unwrap_or_else(|| {
+            self.is_native_in(scope)
+                || (!self.is_oxfmt_for(scope)
+                    && self.plugin_packages(scope, path).any(is_astro_plugin)
+                    && !self.compresses_astro_as_html(scope, path))
+        })
+    }
+
+    /// True if `--no-astro` or `astro = false` in `[fmt]` applies to the file at `path`. Nothing formats it then.
+    pub(crate) fn turns_astro_off_for(&self, path: &[u8]) -> bool {
+        self.switch_from_flags(b"astro", Some(path)) == Some(false)
+    }
+
+    /// True if the config sets the plugin's `astroCompressHTML` to something other than `"jsx"` for the file at
+    /// `path`. White space is rendered differently then, and Bun only knows the rules of `"jsx"`, so the project's
+    /// Prettier formats the file.
+    fn compresses_astro_as_html(&self, scope: &Scope, path: Option<&[u8]>) -> bool {
+        let Some(config) = self.config_of(scope).ok().flatten() else {
+            return false;
+        };
+        fn mode_in(settings: &Settings) -> Option<bool> {
+            let setting = settings.iter().rfind(|it| it.0 == b"astroCompressHTML");
+            setting.map(|it| !it.1.windows(3).any(|word| word == b"jsx"))
+        }
+        path.and_then(|path| config.in_last_override(path, |it| mode_in(&it.settings)))
+            .or_else(|| mode_in(&config.settings))
+            .unwrap_or(false)
+    }
+
     /// The value that `--svelte`, `--no-svelte` or `svelte` in `[fmt]` sets for the file at `path`. The last override
     /// that matches the file and has the key takes precedence over the section.
     fn svelte_from_flags(&self, path: Option<&[u8]>) -> Option<bool> {
+        self.switch_from_flags(b"svelte", path)
+    }
+
+    /// The same for `name`, which is `svelte` or `astro`.
+    fn switch_from_flags(&self, name: &[u8], path: Option<&[u8]>) -> Option<bool> {
         let mut relative = None;
         let mut matches_file = |it: &Override| {
             let start = &self.bunfig_base_directory;
@@ -1979,10 +2032,10 @@ impl<'c> Configs<'c> {
             })
         };
         let overrides = self.overrides.iter().rev();
-        let mut with_svelte = overrides.filter_map(|it| Some((it, svelte_in(&it.settings)?)));
-        let in_override = with_svelte.find(|it| matches_file(it.0)).map(|it| it.1);
-        let svelte_setting = || self.options.format.iter().rfind(|it| it.0 == b"svelte");
-        in_override.or_else(|| svelte_setting().map(|it| it.1 != b"false"))
+        let mut with_switch = overrides.filter_map(|it| Some((it, switch_in(&it.settings, name)?)));
+        let in_override = with_switch.find(|it| matches_file(it.0)).map(|it| it.1);
+        let setting = || self.options.format.iter().rfind(|it| it.0 == name);
+        in_override.or_else(|| setting().map(|it| it.1 != b"false"))
     }
 
     /// True if the config or `--plugin` lists `prettier-plugin-svelte` for the file at `path` in `scope`.
@@ -2157,6 +2210,7 @@ impl<'c> Configs<'c> {
         resolved.options.embedded_html = true;
         resolved.options.toml = self.is_native_in(scope);
         resolved.options.svelte.is_on = self.formats_svelte(scope, path);
+        resolved.options.astro.is_on = self.formats_astro(scope, path);
         if is_oxfmt {
             let _ = resolved.options.set(b"flavor", b"oxfmt");
             // oxfmt sorts `package.json` keys unless told not to.
@@ -2240,6 +2294,15 @@ impl<'c> Configs<'c> {
                         ));
                     }
                 }
+                b"astroAllowShorthand" | b"astroSkipFrontmatter"
+                    if resolved.options.astro.is_on =>
+                {
+                    if resolved.options.set(name, value).is_err() {
+                        return Err(Fatal(
+                            [b"Invalid ", name, b" value: ", value, b"."].concat(),
+                        ));
+                    }
+                }
                 // The plugin's remaining option, and all of its options where Svelte is off, are accepted and ignored.
                 b"svelteSortOrder"
                 | b"svelteAllowShorthand"
@@ -2248,6 +2311,11 @@ impl<'c> Configs<'c> {
                     if lists_svelte_plugin => {}
                 // `Configs::formats_svelte` already handled it.
                 name if (name == b"svelte" || name.starts_with(b"svelte.")) && is_known(name) => {}
+                // `Configs::formats_astro` already handled them.
+                b"astro" if is_known(name) => {}
+                // The plugin's remaining option, and all of its options where Bun doesn't format the components.
+                b"astroCompressHTML" | b"astroAllowShorthand" | b"astroSkipFrontmatter"
+                    if self.plugin_packages(scope, path).any(is_astro_plugin) => {}
                 name if name == b"jsdoc" || name.starts_with(b"jsdoc.") => {
                     if resolved.options.set(name, value).is_err() {
                         return Err(Fatal(

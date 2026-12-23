@@ -95,16 +95,15 @@ export async function installBuildkiteAgent(): Promise<void> {
 export async function installSelf(): Promise<void> {
   const source = join(import.meta.dir, "..");
   await run(["sudo", "mkdir", "-p", config.installDir]);
-  await run(["sudo", "rsync", "-a", "--delete", "--chmod=Fa+r,Da+rx", `${source}/`, `${config.installDir}/`]);
+  await run(["sudo", "rsync", "-aL", "--delete", "--chmod=Fa+r,Da+rx,go-w", `${source}/`, `${config.installDir}/`]);
 }
 
-export const bootstrapCheckout = join(homedir(), "bun-bootstrap");
+const bootstrapCheckout = join(homedir(), "bun-bootstrap");
 
 /**
  * The script that installs the toolchain on a machine of this architecture,
  * generated from the image spec (scripts/build/ci-images) of the bun
- * repository at `ref`. Returns its path. The checkout is left in place:
- * installBareAgent runs scripts/agent.ts from it.
+ * repository at `ref`. Returns its path.
  */
 export async function generateBootstrap(ref: string): Promise<string> {
   rmSync(bootstrapCheckout, { recursive: true, force: true });

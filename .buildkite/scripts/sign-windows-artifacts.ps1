@@ -167,7 +167,7 @@ function Download-Artifact {
     param([string]$Name, [string]$StepKey)
 
     Log-Info "Downloading $Name from step $StepKey"
-    & buildkite-agent artifact download $Name . --step $StepKey
+    & node "$PSScriptRoot\download-artifact.ts" $Name $StepKey
     if ($LASTEXITCODE -ne 0 -or !(Test-Path $Name)) {
         throw "Failed to download artifact: $Name"
     }

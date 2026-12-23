@@ -6,23 +6,26 @@
 //
 //   bake-image --key=<image key> --name=<image name>
 //     Bake a Windows image on Azure with Packer, from the bake directory
-//     build/ci-images/<key>/ that the pipeline step generated and uploaded,
+//     build/ci-images/<key>/ that it generates from the checkout,
 //     and publish the record the bake wrote. This has to be the
 //     step's only command: see bakeWindowsImage.
-//   wait-image --os=<linux|windows> --name=<image name> [--timeout-minutes=N]
-//     Block until the image of that name can be booted.
+//   wait-image --os=<linux|windows> --name=<image name> [--timeout-minutes=N] [--baked-by=<pipeline>]
+//     Block until the image of that name can be booted. --baked-by names another
+//     pipeline that bakes it, whose build may not have started yet.
 
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { getArch, request, requireCommand, run } from "./agent.ts";
 import {
-  type WindowsImage,
   bakeDirectory,
+  generateImage,
+  imageKey,
   imageRecordName,
+  images,
   packerVariables,
   pins,
   windowsBake,
@@ -36,6 +39,9 @@ import { getEnv, getSecret } from "./buildkite.ts";
  * Windows version is deleted by the next bake.
  */
 export type ImageState = "available" | "pending" | "failed" | "missing";
+
+/** With `hasImagesPipeline` (.buildkite/ci.ts), of an image baked by a branch other than main or a release. */
+export const branchImagePrefix = "branch-";
 
 interface AwsImage {
   ImageId: string;
@@ -107,7 +113,11 @@ function getAzureOidcToken(...options: string[]): string {
   return getOidcToken("api://AzureADTokenExchange", "--subject-claim", "pipeline_id", ...options);
 }
 
-async function getAzure(clientId: string): Promise<Azure> {
+function getGallerySecret(name: string, secret: "RESOURCE_GROUP" | "GALLERY_NAME" | "BAKE_IMAGES_CLIENT_ID"): string {
+  return getSecret(name.startsWith(branchImagePrefix) ? `AZURE_BRANCH_${secret}` : `AZURE_${secret}`);
+}
+
+async function getAzure(clientId: string, name: string): Promise<Azure> {
   const tenantId = getSecret("AZURE_TENANT_ID");
   const response = await request(`https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`, {
     method: "POST",
@@ -132,8 +142,8 @@ async function getAzure(clientId: string): Promise<Azure> {
   return {
     token,
     subscriptionId: getSecret("AZURE_SUBSCRIPTION_ID"),
-    resourceGroup: getSecret("AZURE_RESOURCE_GROUP"),
-    galleryName: getSecret("AZURE_GALLERY_NAME"),
+    resourceGroup: getGallerySecret(name, "RESOURCE_GROUP"),
+    galleryName: getGallerySecret(name, "GALLERY_NAME"),
     location: getSecret("AZURE_LOCATION"),
   };
 }
@@ -173,14 +183,23 @@ async function getWindowsImageState(azure: Azure, name: string): Promise<ImageSt
 
 export async function getImageState(os: "linux" | "windows", name: string): Promise<ImageState> {
   return os === "windows"
-    ? getWindowsImageState(await getAzure(getSecret("AZURE_LIST_IMAGES_CLIENT_ID")), name)
+    ? getWindowsImageState(await getAzure(getSecret("AZURE_LIST_IMAGES_CLIENT_ID"), name), name)
     : getLinuxImageState(name);
 }
 
-async function waitImage(os: "linux" | "windows", name: string, timeoutMinutes: number): Promise<void> {
+async function waitImage(
+  os: "linux" | "windows",
+  name: string,
+  timeoutMinutes: number,
+  bakedBy?: string,
+): Promise<void> {
   const deadline = Date.now() + timeoutMinutes * 60_000;
   let lastState: ImageState | undefined;
+  let wasMissing = false;
   console.log(`Waiting for image ${name}...`);
+  if (bakedBy) {
+    console.log(`This build does not bake it: start or check a ${bakedBy} build of this commit.`);
+  }
   while (Date.now() < deadline) {
     const state = await getImageState(os, name);
     if (state !== lastState) {
@@ -189,11 +208,14 @@ async function waitImage(os: "linux" | "windows", name: string, timeoutMinutes: 
     if (state === "available") {
       return;
     }
+    // An earlier bake's failure holds the name until the other pipeline deletes it, which reads as pending, then missing.
+    const isEarlierBake = !!bakedBy && (state === "failed" ? (lastState ?? state) === state : !wasMissing);
     // A bake that was started and then failed or was discarded; the build is annotated with why.
-    if (state === "failed" || (state === "missing" && lastState === "pending")) {
+    if (!isEarlierBake && (state === "failed" || (state === "missing" && lastState === "pending"))) {
       throw new Error(`Image ${name} will not become available (${state})`);
     }
     lastState = state;
+    wasMissing ||= state === "missing";
     await new Promise(done => setTimeout(done, 30_000));
   }
   throw new Error(`Image ${name} was not available after ${timeoutMinutes} minutes (last state: ${lastState})`);
@@ -239,15 +261,20 @@ async function installPacker(): Promise<string> {
  * The step runs this and nothing else. When a step has several commands the
  * agent runs them in a shell, and a cancel ends that shell without this
  * process or Packer ever seeing the signal, so Packer deletes nothing and the
- * VM it made keeps its cores until someone removes it by hand. So the download
- * before the bake and the upload after it happen in here.
+ * VM it made keeps its cores until someone removes it by hand. So the upload
+ * after the bake happens in here.
  */
 async function bakeWindowsImage(key: string, name: string, timeoutMinutes: number): Promise<void> {
-  await run(["buildkite-agent", "artifact", "download", `${bakeDirectory(key)}/*`, "."]);
-  const directory = resolve(bakeDirectory(key));
-  const image = JSON.parse(readFileSync(join(directory, "image.json"), "utf8")) as WindowsImage;
-  const clientId = getSecret("AZURE_BAKE_IMAGES_CLIENT_ID");
-  const azure = await getAzure(clientId);
+  const image = images.find(image => imageKey(image) === key);
+  if (image?.os !== "windows") {
+    throw new Error(`No Windows image named ${key}`);
+  }
+  const { directory, name: generatedName } = generateImage(image, process.cwd());
+  if (name !== generatedName && name !== branchImagePrefix + generatedName) {
+    throw new Error(`This checkout bakes ${generatedName}, not ${name}`);
+  }
+  const clientId = getGallerySecret(name, "BAKE_IMAGES_CLIENT_ID");
+  const azure = await getAzure(clientId, name);
 
   const state = await getWindowsImageState(azure, name);
   if (state === "available") {
@@ -349,6 +376,7 @@ async function main(): Promise<void> {
   const { positionals, values } = parseArgs({
     allowPositionals: true,
     options: {
+      "baked-by": { type: "string" },
       "key": { type: "string" },
       "name": { type: "string" },
       "os": { type: "string" },
@@ -360,7 +388,7 @@ async function main(): Promise<void> {
   const timeoutMinutes = parseInt(values["timeout-minutes"] ?? "");
 
   if (command === "wait-image" && name && (os === "linux" || os === "windows") && timeoutMinutes) {
-    await waitImage(os, name, timeoutMinutes);
+    await waitImage(os, name, timeoutMinutes, values["baked-by"]);
     return;
   }
   if (command === "bake-image" && key && name && timeoutMinutes) {
@@ -371,7 +399,7 @@ async function main(): Promise<void> {
   const scriptPath = relative(process.cwd(), fileURLToPath(import.meta.url));
   throw new Error(
     `Usage: ./${scriptPath} bake-image --key=<image key> --name=<image name> --timeout-minutes=N\n` +
-      `       ./${scriptPath} wait-image --os=<linux|windows> --name=<image name> --timeout-minutes=N`,
+      `       ./${scriptPath} wait-image --os=<linux|windows> --name=<image name> --timeout-minutes=N [--baked-by=<pipeline>]`,
   );
 }
 

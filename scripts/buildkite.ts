@@ -775,7 +775,7 @@ export function printEnvironment(): void {
     }
     if (isMacOS) {
       // The cache of coresymbolicationd, which only root can read and which the nightly of a bare agent empties
-      // (scripts/agent.ts). This tool of macOS says its size to any user.
+      // (scripts/darwin-ci/lib/agent.ts). This tool of macOS says its size to any user.
       show("Symbol cache", ["sh", "bash"], "symbolscache status");
     }
     if (isLinux) {

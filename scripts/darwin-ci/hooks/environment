@@ -1,2 +1,4 @@
 #!/bin/bash
 export PATH="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export BUILDKITE_BUILD_CHECKOUT_PATH="$BUILDKITE_BUILD_PATH/objects-${BUILDKITE_AGENT_NAME//[^A-Za-z0-9]/-}"
+export BUILDKITE_ARTIFACT_PATHS=""

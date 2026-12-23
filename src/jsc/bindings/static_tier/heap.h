@@ -271,7 +271,7 @@ static void limit_peak(void) {
 }
 // The last huge page is half empty on average, which matters in a small heap. So these pages start out as small ones of the system.
 static struct { u64 from, to, delay, allocated, streak; } small_pages;
-INLINE B has_large_build(void) { return HAS_PARTS && program.heap_size > 2 << 20; }
+INLINE B has_large_build(void) { return HAS_PARTS && program.heap_size > LARGE_BUILD; }
 INLINE u64 start_of_huge_pages(void) { return HEAP + state.gap + (has_large_build() ? program.heap_size : (program.heap_size ? 2 : 1) * HUGE_PAGE); }
 static void start_with_small_pages(void) {
   u64 from = (has_large_build() ? (page_top * PAGE + 2 * HUGE_PAGE - 1) & -HUGE_PAGE : start_of_huge_pages()) / PAGE, count = (has_large_build() ? 16 : 8) * PER_HUGE_PAGE;

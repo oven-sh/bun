@@ -5,6 +5,8 @@
 constexpr u64 STACK_SLIDE = 4 << 20, HEAP_SLIDE = (ASAN_ENABLED ? 16 : 512) << 20;
 // The heap starts up to this much before the end of that gap. Those are small pages of the system, so no part of a huge one is wasted.
 constexpr u64 HEAD_START = 64 * PAGE;
+// Behind a prebuilt heap of more than this, the first page is a huge one. A head start would come on top of it.
+constexpr u64 LARGE_BUILD = 2 << 20;
 
 // It stays readable, like the rest of the heap that is not in use. The loads that src/hoisting.ts moves depend on that.
 static void forbid_stores(u64 from, u64 to) {
@@ -47,7 +49,7 @@ static void choose_layout(void) {
   // Text spells many of these addresses, and would pass for stale words.
   B has_gap = program.heap_size < (HEAP_END - HEAP) / 4 && !(given && getenv("BUN_STATIC_STALE"));
   if (has_gap) state.gap = HUGE_PAGE + (dice[1] % slide & -HUGE_PAGE);
-  if (has_gap && !program.lower_room) state.head_start = (dice[1] >> 32) % HEAD_START & -PAGE;
+  if (has_gap && !program.lower_room && program.heap_size <= LARGE_BUILD) state.head_start = (dice[1] >> 32) % HEAD_START & -PAGE;
   // A test of the upper heap leaves so many bytes below it.
   if (program.lower_room && UPPER_END > UPPER && !program.inspects && !program.finds_dangling) state.gap = (HEAP_END - SEGMENT - HEAP - roundUpToMultipleOf(HUGE_PAGE, (u64)program.heap_size) - program.lower_room) & -SEGMENT;
   if (lean.is_on) map_first_of_heap();

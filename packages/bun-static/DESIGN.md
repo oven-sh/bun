@@ -369,7 +369,7 @@ The process that evaluates declarations for a build is never lean.
 These make a bug of memory a little harder to use, and cost a few system calls (`static_tier/chance.h`). They are no substitute for ASLR.
 
 - The top of the stack is lower by up to 4 MB (18 bits), and the heap starts behind a gap of up to 512 MB.
-  That is made of huge pages, less up to 63 of the heap's own, so that time and memory do not depend on it. It has 14 bits, but what counts against input is its width: a guess hits 1 run in 512 for each MB that the input and its copies take.
+  That is made of huge pages, less up to 63 of the heap's own, so that time and memory do not depend on it. It has 14 bits (8 behind a large prebuilt heap), but what counts against input is its width: a guess hits 1 run in 512 for each MB that the input and its copies take.
   A store to either gap faults. A load must not, since [hoisted loads](#7-code-generation) may go anywhere in the stack or the heap. A heap that has passed half of its addresses takes its gap back, but only cells that fit into it can use it.
 - The runtime's buffers for text, JSON, paths and reads from pipes are on the _desk_, at any page that the code has left. Put new ones there (`Desk` in `layout.h`).
 - The executable binds its imports as it starts (`bindAtOnce`), and then makes the GOT and the rest of Bun's `src/relocated.lds` read-only.

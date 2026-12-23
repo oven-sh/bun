@@ -105,6 +105,7 @@ describe.concurrent.skipIf(!described.includes("INTERFACE"))("mitigations", () =
         expect(new Set(heaps).size).toBeGreaterThan(isASAN ? 2 : 4);
         if (!isASAN) expect(Math.max(...heaps) - Math.min(...heaps)).toBeGreaterThan(64 << 20);
         expect(new Set(heaps.map(start => start % (2 << 20))).size).toBeGreaterThan(2);
+        expect(Math.max(...heaps.map(start => -start & ((2 << 20) - 1)))).toBeLessThanOrEqual(512 << 10);
       }
       await run(cwd, [bunExe(), CLI, "main.mjs", "-o", "main", ...flags], { BUN_STATIC_INSPECT: "1" });
       expect(await layoutOf(chosen("7"))).toEqual(await layoutOf(chosen("7")));
@@ -147,6 +148,23 @@ describe.concurrent.skipIf(!described.includes("INTERFACE"))("mitigations", () =
       expect(first.filter(at => others.every(other => other.includes(at)))).toEqual([]);
       expect(first.some(at => at > RUNTIME.CODE && at < RUNTIME.CARDS)).toBe(true);
     });
+
+  test("behind a large prebuilt heap, the heap starts with a huge page", async () => {
+    const { RUNTIME } = await import("../src/runtime");
+    const rows = Array.from({ length: 2000 }, (_, n) => `const r${n} = [${"{ a: [1, 2], b: {} },".repeat(24)}];`);
+    const all = `const all = [${rows.map((_, n) => "r" + n)}];`;
+    using cwd = tempDir("bun-static-machine", {
+      "main.mjs": rows.join("\n") + all + MAPS + "console.log(all[process.argv[2]].length);",
+    });
+    await build(cwd, "main.mjs", "--sealed", "--without=inference", "--record", "profile");
+    await mapsOf(cwd);
+    await build(cwd, "main.mjs", "--sealed", "--without=inference", "--profile", "profile");
+    for (let n = 0; n < 6; n++) {
+      const maps = (await mapsOf(cwd)).filter(m => m.from >= RUNTIME.HEAP && m.to <= RUNTIME.HEAP_END);
+      expect(maps[0].to - maps[0].from).toBeGreaterThan(2 << 20);
+      expect(maps.findLast(m => m.rights === "r--")!.to % (2 << 20)).toBe(0);
+    }
+  });
 
   for (const [name, flags] of Object.entries({ ...MODES, sealed: ["--sealed"] }))
     test("what ld.so has filled in is read-only, " + name, async () => {

@@ -332,6 +332,11 @@ pub struct Module<'s> {
     /// isn't in the program, with `OutputDts` and `ResolvedFileName`. They resolve to no file
     /// (6305).
     pub unbuilt_imports: ArenaFew<'s, (Atom, ResolutionMode, Atom, Atom)>,
+    /// The names, each with its mode, for which `imports` and `edges` don't say whether the name has a sub task
+    /// (`shouldAddFile`): see `sub_task_of`. `None`: `imports` has the file, and it is one of `edges` for another
+    /// reference. The name is an import that adds no file, or that of a module augmentation. `Some`: the file of its
+    /// sub task, which `imports` doesn't have, because the program's options don't let the checker resolve the import.
+    sub_task_differences: ArenaFew<'s, (Atom, ResolutionMode, Option<FileId>)>,
     /// `outputFileToProjectReferenceSource`: a name of the source of a referenced project whose
     /// task was redirected to it. `NONE`: the program has no task for its source.
     pub project_reference_source: Atom,
@@ -802,6 +807,19 @@ impl Module<'_> {
         if self.is_closed() {
             self.exposure = Exposure::Open;
         }
+    }
+
+    /// The file of the sub task that `parseTask.load` adds for the import of `spec` in `mode` (`shouldAddFile`), if it
+    /// adds one and the sub tasks of this file started.
+    fn sub_task_of(&self, spec: Atom, mode: ResolutionMode) -> Option<FileId> {
+        let key = (spec, mode);
+        let mut differences = self.sub_task_differences.iter();
+        let task = match differences.find(|it| (it.0, it.1) == key) {
+            Some(difference) => difference.2,
+            None => self.imports.get(&key).copied(),
+        };
+        // `edges` has the file of each sub task that started.
+        task.filter(|file| self.edges.contains(file))
     }
 
     /// `TreeReaders::OwnTask`
@@ -1435,7 +1453,7 @@ struct ModuleSummary<'s> {
     extent: BindExtent,
     /// `edges`, followed by the files it imports.
     targets: Vec<FileId>,
-    /// Sources of referenced projects that it imports, each with the declaration file that's read instead.
+    /// Sources of referenced projects that its sub tasks are for, each with the declaration file that's read instead.
     built_imports: Vec<(Atom, FileId)>,
     /// The module is a leaf (`Module::is_leaf`) unless a file refers to it, or it imports from an ambient module that
     /// re-exports from a relative name.
@@ -2777,6 +2795,13 @@ struct SubTasks {
     tasks: Vec<SubTask>,
     /// `startedSubTasks`
     has_started: bool,
+}
+
+/// `list.push(item)` for a list that few programs add to, called from a loop that runs for every import.
+#[cold]
+#[inline(never)]
+fn push_rare<T>(list: &mut Vec<T>, item: T) {
+    list.push(item);
 }
 
 struct FileNumbers<'s> {
@@ -5700,7 +5725,7 @@ impl<'s> Included<'_, 's> {
             specifiers.extend(std::iter::repeat_n((u.spec, mode, 1393, u.pos, end), times));
         }
         for (spec, mode, code, start, end) in specifiers {
-            let Some(&target) = module.imports.get(&(spec, mode)) else {
+            let Some(target) = module.sub_task_of(spec, mode) else {
                 continue;
             };
             // Use the file's own name unless the target is in `is_requested`.
@@ -5810,6 +5835,9 @@ impl<'s> Included<'_, 's> {
         }
         let refers_to_requested =
             |file: FileId| (modules[file.idx()].edges.iter()).any(|edge| is_requested[edge.idx()]);
+        // A compile build also has files that it reads for their code, whose references are no tasks.
+        let has_only_tasks =
+            cfg!(debug_assertions) && modules.iter().all(|it| it.compiled.is_none());
         let mut seen = vec![false; modules.len()];
         for (first, reason) in tasks {
             if is_walked_from.is_some_and(|is_walked_from| !is_walked_from[first.idx()]) {
@@ -5855,6 +5883,9 @@ impl<'s> Included<'_, 's> {
                     }
                 }
                 let Some(edge) = edge else {
+                    // A reference that is left has no sub task, and stood in the way of the ones behind it.
+                    let left = top.2.as_ref().map_or(0, |it| it.as_slice().len());
+                    debug_assert!(!has_only_tasks || left == 0);
                     stack.pop();
                     continue;
                 };
@@ -7377,6 +7408,8 @@ impl<'s> Files<'s> {
         // Imports that are resolved without adding the file to the program: they resolve if the
         // file is in the program for another reason.
         let mut only_found: Vec<(FileId, Atom, ResolutionMode, &[u8])> = Vec::new();
+        // The opposite: the sub tasks of imports that the checker may not resolve.
+        let mut only_added: Vec<(FileId, Atom, ResolutionMode, &[u8])> = Vec::new();
         // `processingDiagnostics` of the tasks for imported files with an extension that the
         // program doesn't support, each at the import: the file and the span.
         let mut unsupported: Vec<(FileId, u32, u32, Problem)> = Vec::new();
@@ -7688,6 +7721,8 @@ impl<'s> Files<'s> {
                             );
                             if is_importable {
                                 loaded.module.imports.insert((spec, mode), file);
+                            } else {
+                                push_rare(&mut only_added, (*id, spec, mode, path));
                             }
                             sub_tasks.push(SubTask {
                                 file,
@@ -7999,11 +8034,13 @@ impl<'s> Files<'s> {
             {
                 *file = renumber(*file);
             }
-            only_found.retain_mut(|(file, ..)| {
-                let is_in_program = is_retained[file.idx()];
-                *file = renumber(*file);
-                is_in_program
-            });
+            for imports in [&mut only_found, &mut only_added] {
+                imports.retain_mut(|(file, ..)| {
+                    let is_in_program = is_retained[file.idx()];
+                    *file = renumber(*file);
+                    is_in_program
+                });
+            }
             unsupported.retain_mut(|(file, ..)| {
                 let is_in_program = is_retained[file.idx()];
                 *file = renumber(*file);
@@ -8014,11 +8051,29 @@ impl<'s> Files<'s> {
             }
         }
         program_errors.extend(resolver.resolution_problems());
+        // `Module::sub_task_differences` of each file.
+        let mut differences: FxHashMap<FileId, Vec<(Atom, ResolutionMode, Option<FileId>)>> =
+            FxHashMap::default();
+        for (id, spec, mode, path) in only_added {
+            if let Some(task) = by_path.get(path) {
+                let of_file = differences.entry(id).or_default();
+                of_file.push((spec, mode, Some(task)));
+            }
+        }
         for (id, spec, mode, path) in only_found {
             if let Some(target) = by_path.get(path)
                 && let Some(module) = &mut modules[id.idx()]
+                // A synthetic import that has the sub task can share its specifier with a module augmentation.
+                && module.imports.insert((spec, mode), target).is_none()
+                // The sub task of another reference reads the file.
+                && module.edges.contains(&target)
             {
-                module.imports.insert((spec, mode), target);
+                differences.entry(id).or_default().push((spec, mode, None));
+            }
+        }
+        for (id, of_file) in differences {
+            if let Some(module) = &mut modules[id.idx()] {
+                module.sub_task_differences = few_in(of_file, arena);
             }
         }
         // `redirectFilesByPath`: the paths that alias a file that is stored under another path.
@@ -8068,15 +8123,17 @@ impl<'s> Files<'s> {
                 code_files.finish_module(FileId(at as u32), module, own);
             }
             module.is_from_external_library = depths[at] > 0;
-            // `GetSourceFileForResolvedModule`: an import of a referenced project's source resolves to its declaration
-            // file, if that file is in the program.
             let mut built_imports = Vec::new();
             if !module.unbuilt_imports.is_empty() {
+                // `parseTask.redirect`: the sub task for a referenced project's source reads its declaration file.
+                let redirected_tasks = (module.unbuilt_imports.iter())
+                    .filter_map(|it| Some((it.3, module.sub_task_of(it.0, it.1)?)));
+                built_imports.extend(redirected_tasks);
+                // `GetSourceFileForResolvedModule`: an import of a referenced project's source resolves to its
+                // declaration file, if that file is in the program.
                 let reference_imports = module.unbuilt_imports.iter().copied();
                 let (built, unbuilt): (Vec<_>, Vec<_>) =
                     reference_imports.partition(|it| module.imports.contains_key(&(it.0, it.1)));
-                let targets = built.iter().map(|it| (it.3, module.imports[&(it.0, it.1)]));
-                built_imports.extend(targets);
                 let mut redirected = module.redirected_imports.to_vec();
                 redirected.extend(built.into_iter().map(|it| (it.0, it.1, it.3)));
                 module.redirected_imports = few_in(redirected, own);
@@ -8266,7 +8323,10 @@ impl<'s> Files<'s> {
                     continue;
                 };
                 let output = options.parse_file_redirect(&source);
-                if let Some(target) = output.and_then(|output| by_path.get(output)) {
+                // A file whose sub tasks never started has no `edges`.
+                if let Some(target) = output.and_then(|output| by_path.get(output))
+                    && module.edges.contains(&target)
+                {
                     redirect(atoms.intern(&source), target);
                 }
             }
@@ -9917,7 +9977,7 @@ impl<'s> Files<'s> {
         let module = Module {
             facts: TreeFacts::of(&parse.hir, &parse.bound),
             exposure,
-            // `load` fills `path`, `imports` and `edges`.
+            // `load` fills `path`, `imports`, `edges` and `sub_task_differences`.
             path: Path::init(b""),
             imports: map_in(arena),
             untyped_imports: few_in(untyped_imports, arena),
@@ -9945,6 +10005,7 @@ impl<'s> Files<'s> {
             redirected_imports: few_in(redirected_imports, arena),
             project_reference_imports: few_in(project_reference_imports, arena),
             unbuilt_imports: few_in(unbuilt_imports, arena),
+            sub_task_differences: ArenaFew::default(),
             project_reference_source: Atom::NONE,
             redirect_for_resolution,
             is_from_external_library: false,

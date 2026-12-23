@@ -297,6 +297,7 @@ impl Files<'_> {
             project_reference_imports => (text(it.0), it.1 as u8);
             untyped_import_alternates, jsx_imports, json_imports, unclaimed_imports,
             redirected_imports, unbuilt_imports => (text(it.0), it.1 as u8, text(it.2));
+            sub_task_differences => (text(it.0), it.1 as u8, it.2.map(path));
         }
         // 2877 asks whether the imported file is emitted, which any other import of it can decide.
         if self.options.rewrite_relative_import_extensions {

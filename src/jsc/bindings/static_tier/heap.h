@@ -770,8 +770,8 @@ LARGE_TABLE(B, has_views, PAGE_LIMIT);
 LARGE_TABLE(u32, view_epochs, PAGE_LIMIT);
 static u32 view_epoch;
 // The latest views, with their epochs. Those of a new buffer are all here. Any of them may have been freed.
-static struct { R view; u32 epoch; } latest_views[32];
-static u32 view_count;
+NO_ROOT struct { R view; u32 epoch; } latest_views[32];
+NO_ROOT u32 view_count;
 INLINE auto& latest_view(u32 n) { return latest_views[(view_count - n) % std::size(latest_views)]; }
 // Once dyn_detach has searched the same pages often: the views from before an epoch, each below its DATA. Neither of those moves.
 // All but the last few are sorted. Any of them may have been freed.

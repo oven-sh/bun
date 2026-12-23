@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, MAX_PATH_BYTES, tempDir, withoutAsanQuarantine } from "harness";
 import { mkfifo } from "mkfifo";
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -160,9 +160,9 @@ test("prints the stack trace when a `sources` entry is longer than a path buffer
 });
 
 // A `// @bun` file names its map in a `//# sourceMappingURL=` comment. The map is that file, resolved from the directory
-// of the `// @bun` file, and `<file>.map` if that file is missing or is not a map. `bun build` writes a URL that ends
-// with the name of the file and `.map`, after a `publicPath` that is not relative to the file: for such a URL
-// `<file>.map` goes first.
+// of the `// @bun` file, and `<file>.map` if that file is missing or is not a map. `bun build` writes `<file>.map` in the
+// URL after a `publicPath` that is not relative to the file: for a file of that name in another directory, `<file>.map`
+// goes first. A map with the debug id of another file is not the map, if there is another one.
 describe("the map that the sourceMappingURL comment names", () => {
   // Each generated line maps to the same line of sources[0].
   const mapOf = (source: string, more: object = {}) =>
@@ -177,6 +177,10 @@ describe("the map that the sourceMappingURL comment names", () => {
   // The frame of show() is on the third line.
   const show = `// @bun\nexport function show() {\n  return new Error("x").stack;\n}\n`;
   const linkedTo = (url: string) => `${show}//# sourceMappingURL=${url}\n`;
+  // `bun build` writes the same id into the file, above the comment, and into the map.
+  const id = "A81135DCE63EB12A64756E2164756E21";
+  const otherId = "37636DA4E63EB12A64756E2164756E21";
+  const builtAs = (debugId: string, url: string) => `${show}//# debugId=${debugId}\n//# sourceMappingURL=${url}\n`;
   const run = /* js */ `
     const { show } = await import(process.argv[2]);
     console.log(show().split("\\n")[1].trim().replaceAll(process.cwd(), "<dir>").replaceAll("\\\\", "/"));
@@ -254,14 +258,53 @@ describe("the map that the sourceMappingURL comment names", () => {
       },
       right,
     ],
-    // What `publicPath: "pre-"` writes.
+    // A copy whose name ends with the name of another file, beside the map of that file.
     [
-      "<file>.map when the URL ends with the name of the file after a prefix",
+      "the comment wins when the name of <file>.map is only the end of the name in the URL",
       {
-        "file.mjs": linkedTo("pre-file.mjs.map"),
-        "pre-file.mjs.map": mapOf("wrong.ts"),
-        "file.mjs.map": mapOf("right.ts"),
+        "file.mjs": linkedTo("dev-file.mjs.map"),
+        "dev-file.mjs.map": mapOf("right.ts"),
+        "file.mjs.map": mapOf("wrong.ts"),
       },
+      right,
+    ],
+    // A file that was renamed with its map still names the old map. Another build can have that name now.
+    [
+      "<file>.map when the map that the comment names has the debug id of another file",
+      {
+        "file.mjs": builtAs(id, "index.mjs.map"),
+        "index.mjs.map": mapOf("wrong.ts", { debugId: otherId }),
+        "file.mjs.map": mapOf("right.ts", { debugId: id }),
+      },
+      right,
+    ],
+    [
+      "the same, in a file with CRLF line ends",
+      {
+        "file.mjs": builtAs(id, "index.mjs.map").replaceAll("\n", "\r\n"),
+        "index.mjs.map": mapOf("wrong.ts", { debugId: otherId }),
+        "file.mjs.map": mapOf("right.ts", { debugId: id }),
+      },
+      right,
+    ],
+    [
+      "the comment wins over a <file>.map with the debug id of another file",
+      {
+        "file.mjs": builtAs(id, "./sub/file.mjs.map"),
+        "sub/file.mjs.map": mapOf("right.ts", { debugId: "a81135dc-e63e-b12a-6475-6e2164756e21" }),
+        "file.mjs.map": mapOf("wrong.ts", { debugId: otherId }),
+      },
+      "at show (<dir>/sub/right.ts:3:1)",
+    ],
+    [
+      "no map when the only map is the one that the comment names, with the debug id of another file",
+      { "file.mjs": builtAs(id, "index.mjs.map"), "index.mjs.map": mapOf("wrong.ts", { debugId: otherId }) },
+      unmapped,
+    ],
+    // As before: this change does not decide what a `<file>.map` of another build is when it is the only map.
+    [
+      "<file>.map with the debug id of another file, when there is no other map",
+      { "file.mjs": builtAs(id, "maps/x.map"), "file.mjs.map": mapOf("right.ts", { debugId: otherId }) },
       right,
     ],
     [
@@ -403,7 +446,7 @@ describe("the map that the sourceMappingURL comment names", () => {
 
   // After `.stack`, the map is known to be the file that the comment names. If that file is gone, the preview has no
   // text: `<file>.map` is another map.
-  test("the source preview is not from <file>.map when the map that was read is gone", async () => {
+  test.concurrent("the source preview is not from <file>.map when the map that was read is gone", async () => {
     using dir = tempDir("sourcemap-linked-gone", {
       "file.mjs": `${fail}fail().stack;\n(await import("node:fs")).rmSync(import.meta.dir + "/maps/x.map");\nthrow fail();\n//# sourceMappingURL=./maps/x.map\n`,
       "file.mjs.map": mapOf("wrong.ts"),
@@ -423,7 +466,7 @@ describe("the map that the sourceMappingURL comment names", () => {
     expect(exitCode).toBe(1);
   });
 
-  test("each file of a build with a relative publicPath keeps its own map", async () => {
+  test.concurrent("each file of a build with a relative publicPath keeps its own map", async () => {
     using dir = tempDir("sourcemap-linked-public-path", {
       "src/a.ts": `export function show() {\n  return new Error("top").stack;\n}\n`,
       "src/sub/a.ts": `export function show() {\n\n  return new Error("sub").stack;\n}\n`,
@@ -462,8 +505,47 @@ describe("the map that the sourceMappingURL comment names", () => {
     ]);
   });
 
+  // The comment of a renamed file still names the old map, and a later build can write a map of that name.
+  test.concurrent("a built file that was renamed with its map keeps that map", async () => {
+    using dir = tempDir("sourcemap-linked-renamed", {
+      "a.ts": `export function show() {\n  return new Error("a").stack;\n}\n`,
+      "b.ts": `export function show() {\n\n\n  return new Error("b").stack;\n}\n`,
+      "run.mjs": run,
+    });
+    const cwd = realpathSync(String(dir));
+    const build = async (entry: string) => {
+      const built = await Bun.build({
+        entrypoints: [join(cwd, entry)],
+        outdir: join(cwd, "dist"),
+        naming: "index.js",
+        target: "bun",
+        sourcemap: "linked",
+      });
+      expect(built.success).toBe(true);
+    };
+    await build("a.ts");
+    renameSync(join(cwd, "dist/index.js"), join(cwd, "dist/index.mjs"));
+    renameSync(join(cwd, "dist/index.js.map"), join(cwd, "dist/index.mjs.map"));
+    await build("b.ts");
+    expect(readFileSync(join(cwd, "dist/index.mjs"), "utf8")).toEndWith("\n//# sourceMappingURL=index.js.map\n");
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "run.mjs", "./dist/index.mjs"],
+      env: bunEnv,
+      cwd,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim().replace(/:\d+\)$/, ")"), stderr, exitCode }).toEqual({
+      stdout: "at show (<dir>/a.ts:2)",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   // A bundle can hold a built file as text. The comment of that file is in a string of the bundle.
-  test("a bundle that holds a built file as text keeps its own map", async () => {
+  test.concurrent("a bundle that holds a built file as text keeps its own map", async () => {
     using dir = tempDir("sourcemap-linked-embedded", {
       "worker.ts": `export function handle(text: string) {\n  return text.toUpperCase();\n}\n`,
       "a.ts": `export function show() {\n  return new Error("x").stack;\n}\n`,
@@ -501,7 +583,7 @@ describe("the map that the sourceMappingURL comment names", () => {
   });
 
   // Code that a plugin returns has no directory, so a path in its comment names no file.
-  test("a module from a plugin does not read the file that its comment names", async () => {
+  test.concurrent("a module from a plugin does not read the file that its comment names", async () => {
     using dir = tempDir("sourcemap-linked-plugin", {
       "maps/x.map": mapOf("wrong.ts"),
       "main.mjs": /* js */ `

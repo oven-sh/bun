@@ -2,12 +2,21 @@
 
 use std::sync::Arc;
 
-use bun_core::ZStr;
 use bun_core::strings;
+use bun_core::{Utf8Bytes, ZStr};
 use bun_paths::Path;
-use bun_sys::{Fd, File, FileKind, O, SizeHint};
+use bun_sys::{File, SizeHint};
 
-use crate::{ParseUrl, ParseUrlResultHint, ParsedSourceMap, SourceMapLoadHint};
+use crate::{ParseUrl, ParseUrlResultHint, ParsedSourceMap, SourceMapLoadHint, debug_id};
+
+/// A `sourceMappingURL` comment that can name a map file: [`is_last_comment`], and its URL is not a `data:` URL.
+pub(crate) struct Link<'a> {
+    /// The file that has the comment. Its text is 8-bit: the loader does not decode a `// @bun` file.
+    pub text: &'a [u8],
+    /// The index in `text` of the line break before the comment.
+    pub line_break: usize,
+    pub url: Utf8Bytes<'a>,
+}
 
 /// Whether the `sourceMappingURL` line after `line_break` is a comment with no code after it. Such a line is text in
 /// a template literal, in a block comment, and in a string that a backslash continues.
@@ -43,35 +52,12 @@ fn linked_path(source_filename: &[u8], url: &[u8]) -> Option<Path> {
     is_other_file.then_some(path)
 }
 
-/// `None` for anything but a regular file. The text of a module can name any path, and to open a named pipe or to
-/// read a device can block.
+/// `None` for anything but a regular file, which the text of a module can name too.
 fn read(path: &ZStr) -> Option<Vec<u8>> {
-    let does_not_block = if cfg!(windows) {
-        0
-    } else {
-        O::NONBLOCK | O::NOCTTY
-    };
-    let file = File::openat(Fd::cwd(), path, O::RDONLY | O::CLOEXEC | does_not_block, 0).ok()?;
+    let (file, size) = File::open_regular(path).ok()??;
     let mut contents = Vec::new();
-    #[cfg(windows)]
-    let size_hint = {
-        if file.kind().ok()? != FileKind::File {
-            return None;
-        }
-        SizeHint::UnknownSize
-    };
-    // One `fstat` gives the kind and the size.
-    #[cfg(not(windows))]
-    let size_hint = {
-        let stat = file.stat().ok()?;
-        if bun_sys::kind_from_mode(stat.st_mode as bun_sys::Mode) != FileKind::File {
-            return None;
-        }
-        let size = usize::try_from(stat.st_size).ok()?;
-        contents.try_reserve_exact(size.saturating_add(16)).ok()?;
-        SizeHint::ProbablySmall
-    };
-    file.read_to_end_with_array_list(&mut contents, size_hint)
+    contents.try_reserve_exact(size.saturating_add(16)).ok()?;
+    file.read_to_end_with_array_list(&mut contents, SizeHint::ProbablySmall)
         .ok()?;
     Some(contents)
 }
@@ -94,33 +80,41 @@ fn resolve_sources(map: &mut ParsedSourceMap, generated_file: &[u8], map_path: &
 /// The map of `source_filename` and where it came from. `Ok(None)` if there is no map file. `Err` if no map file
 /// that there is can be parsed.
 ///
-/// `link` is the URL of the `sourceMappingURL` comment of the file. The file that it names is the map, and
-/// `<source_filename>.map` is the map if that file is missing or is not a map. The order is the other way around for a
-/// URL that ends with the name of the file and `.map`. `bun build` writes that after `publicPath`, which is a prefix
-/// for where the files are served from and is not relative to the file.
+/// The file that `link` names is the map, and `<source_filename>.map` is the map if that file is missing or is not
+/// a map. Two things change the order:
+/// - The named file is called `<file>.map` and is in another directory. `bun build` writes that after `publicPath`,
+///   which is a prefix for where the files are served from and is not relative to the file. `<source_filename>.map`
+///   goes first.
+/// - A map has the debug id of another file. The named file is then never the map, and `<source_filename>.map`
+///   only if there is no other map: a file that was renamed with its map still names the old map.
 pub(crate) fn load(
     source_filename: &[u8],
-    link: Option<&[u8]>,
+    link: Option<&Link<'_>>,
     load_hint: SourceMapLoadHint,
     result: ParseUrlResultHint,
 ) -> crate::Result<Option<(SourceMapLoadHint, ParseUrl)>> {
     let linked = match load_hint {
         SourceMapLoadHint::IsExternalMap => None,
-        _ => link.and_then(|url| linked_path(source_filename, url)),
+        _ => link.and_then(|link| Some((link, linked_path(source_filename, &link.url)?))),
     };
     let sidecar = (load_hint != SourceMapLoadHint::IsLinkedMap).then(|| {
         let mut path = Path::from(source_filename);
         path.extend_from_slice(b".map");
         path
     });
+    // With one file to read, there is nothing to choose.
+    let file_id = match (&linked, &sidecar) {
+        (Some((link, _)), Some(_)) => debug_id::above_comment(link.text, link.line_break),
+        _ => None,
+    };
     let is_sidecar_first = match (&linked, &sidecar) {
-        (Some(linked), Some(sidecar)) => {
-            bun_paths::basename(linked).ends_with(bun_paths::basename(sidecar))
+        (Some((_, linked)), Some(sidecar)) => {
+            bun_paths::basename(linked) == bun_paths::basename(sidecar)
         }
         _ => false,
     };
     let mut candidates = [
-        linked.map(|path| (path, SourceMapLoadHint::IsLinkedMap)),
+        linked.map(|(_, path)| (path, SourceMapLoadHint::IsLinkedMap)),
         sidecar.map(|path| (path, SourceMapLoadHint::IsExternalMap)),
     ];
     if is_sidecar_first {
@@ -128,11 +122,12 @@ pub(crate) fn load(
     }
 
     let mut invalid = None;
+    let mut sidecar_of_other_file = None;
     for (path, kind) in candidates.into_iter().flatten() {
         let Some(data) = read(&path) else {
             continue;
         };
-        match crate::parse_json(&data, result) {
+        match crate::parse_json_of(&data, result, file_id) {
             Ok(mut parsed) => {
                 if kind == SourceMapLoadHint::IsLinkedMap
                     && let Some(map) = parsed.map.as_mut().and_then(Arc::get_mut)
@@ -141,10 +136,19 @@ pub(crate) fn load(
                 }
                 return Ok(Some((kind, parsed)));
             }
+            Err(crate::Error::DebugIdMismatch) => {
+                if kind == SourceMapLoadHint::IsExternalMap {
+                    sidecar_of_other_file = Some(data);
+                }
+            }
             Err(err) => {
                 invalid.get_or_insert(err);
             }
         }
+    }
+    if let Some(data) = sidecar_of_other_file {
+        let parsed = crate::parse_json(&data, result)?;
+        return Ok(Some((SourceMapLoadHint::IsExternalMap, parsed)));
     }
     invalid.map_or(Ok(None), Err)
 }

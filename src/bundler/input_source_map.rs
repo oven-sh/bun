@@ -8,7 +8,7 @@ use bun_paths::Path;
 use bun_resolver::DataURL;
 use bun_sourcemap::input_source_map::{Budget, InputSourceMap, SourceLocation};
 use bun_sourcemap::url::file_path_from_url;
-use bun_sys::{Fd, File, FileKind, O};
+use bun_sys::{Fd, File};
 
 /// In proportion to the file, because any number of files can link to one map.
 fn budget_for(source: &Source, is_dependency: bool) -> Budget {
@@ -72,22 +72,11 @@ impl<'a> Reader<'a> {
         // Checked first because on Windows it is enough to open `\\host\share` to log in to it.
         bun_paths::strip_prefix(path, self.root).filter(|it| !strings::contains_char(it, 0))?;
 
-        let does_not_block = if cfg!(windows) {
-            0
-        } else {
-            O::NONBLOCK | O::NOCTTY
-        };
-        let file = File::open(
-            &Path::from(path),
-            O::RDONLY | O::CLOEXEC | does_not_block,
-            0,
-        )
-        .ok()?;
-        if file.kind().ok()? != FileKind::File || !self.really_contains(&file)? {
+        let (file, size) = File::open_regular(&Path::from(path)).ok()??;
+        if !self.really_contains(&file)? {
             return None;
         }
 
-        let size = file.get_end_pos().ok()?;
         budget.spend(size).ok()?;
         let mut contents = vec![0; size];
         let len = file.read_all(&mut contents).ok()?;

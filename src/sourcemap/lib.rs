@@ -11,6 +11,7 @@ pub use error::{Error, Result};
 
 #[path = "Chunk.rs"]
 pub mod chunk;
+mod debug_id;
 #[path = "InputSourceMap.rs"]
 pub mod input_source_map;
 #[path = "InternalSourceMap.rs"]
@@ -478,7 +479,7 @@ pub(crate) fn get_source_map_impl<P: SourceProvider + ?Sized>(
 
     let (new_load_hint, mut parsed): (SourceMapLoadHint, ParseUrl) = 'parsed: {
         let mut inline_err: Option<crate::Error> = None;
-        let mut link: Option<bun_core::Utf8Bytes<'_>> = None;
+        let mut link: Option<map_file::Link<'_>> = None;
 
         // try to get an inline source map
         if let Some(source) = &source {
@@ -499,11 +500,14 @@ pub(crate) fn get_source_map_impl<P: SourceProvider + ?Sized>(
                 match parse_url(&arena, url.slice(), result) {
                     Ok(Some(parsed)) => break 'parsed (SourceMapLoadHint::IsInlineMap, parsed),
                     Ok(None) => {
-                        // The text of a `// @bun` file on disk is 8-bit: the loader does not decode it.
                         if let Some(line_break) = line_break
                             && map_file::is_last_comment(source.latin1(), line_break)
                         {
-                            link = Some(url);
+                            link = Some(map_file::Link {
+                                text: source.latin1(),
+                                line_break,
+                                url,
+                            });
                         }
                     }
                     Err(err) => inline_err = Some(err),
@@ -560,7 +564,7 @@ pub(crate) fn get_source_map_impl<P: SourceProvider + ?Sized>(
                 }
 
                 // A provider with a table of its own maps does not open a file that its text names.
-                let link = link.as_deref().filter(|_| !P::HAS_EXTERNAL_DATA);
+                let link = link.as_ref().filter(|_| !P::HAS_EXTERNAL_DATA);
                 match map_file::load(source_filename, link, load_hint, result) {
                     Ok(Some(loaded)) => break 'parsed loaded,
                     Ok(None) => break 'try_external,
@@ -888,6 +892,16 @@ pub(crate) fn parse_url(
 /// `source` must be in UTF-8 and can be freed after this call.
 /// The mappings are owned by the global allocator.
 pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Result<ParseUrl> {
+    parse_json_of(source, hint, None)
+}
+
+/// [`parse_json`] for a map that can be the map of another file: `Error::DebugIdMismatch` if the map has a
+/// `debugId` and it is not `file_debug_id`.
+pub(crate) fn parse_json_of(
+    source: &[u8],
+    hint: ParseUrlResultHint,
+    file_debug_id: Option<&[u8]>,
+) -> crate::Result<ParseUrl> {
     use crate::mapping::SourceMap as SourceMapLog;
     use bun_ast::StoreResetGuard as DataStoreScope;
     use std::sync::Arc;
@@ -908,6 +922,15 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
         Err(_) => return Err(crate::Error::InvalidJSON),
     };
     let json = parsed.root;
+
+    if let Some(file_id) = file_debug_id
+        && let Some(map_id) = json.get(b"debugId")
+        && let Some(map_id) = map_id.as_utf8_string_literal()
+        && !map_id.is_empty()
+        && !debug_id::is_id_of_file(file_id, map_id)
+    {
+        return Err(crate::Error::DebugIdMismatch);
+    }
 
     if let Some(version) = json.get(b"version") {
         match version.data.as_e_number() {

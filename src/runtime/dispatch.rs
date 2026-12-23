@@ -210,9 +210,15 @@ pub(crate) fn run_task(
     match task.tag() {
         // ── erased-callback tasks (low-tier types — real) ────────────────
         task_tag::AnyTaskJob => payload!(task, FinishedJob).complete(global)?,
-        task_tag::SendQueueDeferred => task_arm!(task, [Ipc], |queue: crate::ipc::SendQueue| {
-            queue.run_deferred();
-        }),
+        task_tag::SendQueueDeferred => in_features!(
+            [Ipc],
+            (
+                queue: RefPtr<crate::ipc::SendQueue> = payload!(task, crate::ipc::SendQueue),
+                vm: &VirtualMachine = vm,
+            ) {
+                queue.run_deferred(vm);
+            }
+        ),
         task_tag::H2HeldInput => task_arm!(
             task,
             [Sockets],
@@ -353,24 +359,35 @@ pub(crate) fn run_task(
                 FetchTasklet::resume_request_data_stream(&tasklet);
             }
         ),
-        task_tag::FetchTaskletTrace => task_arm!(
-            task,
+        task_tag::FetchTaskletTrace => in_features!(
             [Fetch],
-            |tasklet: crate::webcore::fetch::FetchTaskletTrace| -> JsResult<()> {
-                FetchTasklet::on_trace_events(&tasklet)
+            (
+                tasklet: RefPtr<FetchTasklet> =
+                    payload!(task, crate::webcore::fetch::FetchTaskletTrace),
+                vm: &VirtualMachine = vm,
+            ) -> JsResult<()> {
+                FetchTasklet::on_trace_events(&tasklet, vm)
             }
         )?,
-        task_tag::HTMLRewriterBackgroundPull => task_arm!(
-            task,
+        task_tag::HTMLRewriterBackgroundPull => in_features!(
             [HtmlRewriter],
-            |pipe: crate::api::html_rewriter::RewriterPipeBackgroundPull| {
-                pipe.run_background_pull();
+            (
+                pipe: RefPtr<crate::api::html_rewriter::RewriterPipe> =
+                    payload!(task, crate::api::html_rewriter::RewriterPipeBackgroundPull),
+                vm: &VirtualMachine = vm,
+            ) {
+                pipe.run_background_pull(vm);
             }
         ),
-        task_tag::RunTestsTask => task_arm!(
-            task,
+        task_tag::RunTestsTask => in_features!(
             [Test],
-            |run: crate::test_runner::bun_test::RunTestsTask| -> JsResult<()> { run.call() }
+            (
+                run: Box<crate::test_runner::bun_test::RunTestsTask> =
+                    payload!(task, crate::test_runner::bun_test::RunTestsTask),
+                global: &JSGlobalObject = global,
+            ) -> JsResult<()> {
+                run.call(global)
+            }
         )?,
         task_tag::DnsAnswers => {
             task_arm!(task, [Dns], |answers: crate::dns_jsc::DeferredAnswers| {
@@ -1321,10 +1338,13 @@ pub(crate) unsafe fn fire_timer(
         ),
         EventLoopTimerTag::CronJob => in_features!(
             [Cron],
-            (c: *mut CronJob = owner!(CronJob, event_loop_timer)) -> JsResult<()> {
+            (
+                c: *mut CronJob = owner!(CronJob, event_loop_timer),
+                vm: &VirtualMachine = vm,
+            ) -> JsResult<()> {
                 // SAFETY: an armed job roots its JS wrapper, which owns `c`, and this call runs no script.
-                if let Some(root) = unsafe { (*c).timer_fired() } {
-                    CronJob::tick(&root, VirtualMachine::get());
+                if let Some(root) = unsafe { (*c).timer_fired(vm) } {
+                    CronJob::tick(&root, vm);
                 }
                 Ok(())
             }

@@ -495,7 +495,7 @@ impl AbortHandle {
         // SAFETY: fn contract.
         let handle = unsafe { &*this };
         handle.unfollow();
-        let reason = signal.reason_for_late_follower();
+        let reason = signal.reason_if_aborted();
         if reason.is_none() {
             // SAFETY: fn contract. `unfollow` unlinked it, and it is about to hold the signal.
             unsafe { signal.followers().push(this) };

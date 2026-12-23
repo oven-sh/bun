@@ -351,7 +351,7 @@ impl Binding {
         let cx = cx.js_thread();
         let mut slice = ArgumentsSlice::init(cx.vm(), JsLocal::to_js_slice(args));
 
-        Ok(fs::StatWatcher::Arguments::from_js(&cx, &mut slice)?.create_stat_watcher())
+        Ok(fs::StatWatcher::Arguments::from_js(&cx, &mut slice)?.create_stat_watcher(cx.global()))
     }
 }
 

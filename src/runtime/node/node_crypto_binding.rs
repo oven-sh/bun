@@ -66,7 +66,7 @@ impl JsCallbackArgs {
 bun_opaque::opaque_handle! { struct NodeCryptoJob; }
 
 unsafe extern "C" {
-    safe fn Bun__NodeCryptoJob__runTask(job: &NodeCryptoJob, global: &JSGlobalObject);
+    safe fn Bun__NodeCryptoJob__runTask(job: &NodeCryptoJob, vm: &jsc::VM);
     safe fn Bun__NodeCryptoJob__runFromJS(
         job: &NodeCryptoJob,
         global: &JSGlobalObject,
@@ -84,7 +84,7 @@ unsafe impl Send for OwnedCtx {}
 
 struct ExternJob {
     ctx: OwnedCtx,
-    global: JsPtr<JSGlobalObject>,
+    jsc_vm: JsPtr<jsc::VM>,
 }
 
 impl JobContext for ExternJob {
@@ -94,11 +94,9 @@ impl JobContext for ExternJob {
     fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
         // Jobs report what they find on the error queue of a thread they share.
         boringssl::c::ERR_clear_error();
-        // SAFETY: the creating global, alive under the job's ticket; C++
-        // only threads it through to error reporting state.
-        Bun__NodeCryptoJob__runTask(&this.ctx, unsafe {
-            this.global.under_ticket(done.ticket())
-        });
+        // SAFETY: `VM` is a zero-sized handle, so the reference aliases nothing. C++ only calls `scriptAllowed()`.
+        let jsc_vm = unsafe { this.jsc_vm.under_ticket(done.ticket()) };
+        Bun__NodeCryptoJob__runTask(&this.ctx, jsc_vm);
         boringssl::c::ERR_clear_error();
         Some(done)
     }
@@ -137,8 +135,8 @@ extern "C" fn Bun__NodeCryptoJob__schedule(
         &cx,
         ExternJob {
             ctx,
-            // SAFETY: the creating global outlives every borrow of its VM.
-            global: unsafe { JsPtr::new(core::ptr::NonNull::from(global)) },
+            // SAFETY: the pointee is the VM itself.
+            jsc_vm: unsafe { JsPtr::new(core::ptr::NonNull::from(global.vm())) },
         },
         Strong::create(callback, global),
     );

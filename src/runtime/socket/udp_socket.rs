@@ -13,7 +13,6 @@ use bun_jsc::{
     JSGlobalObject, JSValue, JsRef, JsResult, MarkedArgumentBuffer, StringJsc, SysErrorJsc,
     SystemError,
 };
-use bun_ptr::BackRef;
 
 use crate::node::validators;
 #[cfg(windows)]
@@ -93,7 +92,9 @@ extern "C" fn on_recv_error(
     let this = socket.user();
     let _context = this.enter_owners_context();
     let sys_err = bun_sys::Error::from_code_int(errno, bun_sys::Tag::recv);
-    let global_this = this.global_this.get();
+    let Some(global_this) = this.this_value.try_global() else {
+        return;
+    };
     // A callback earlier in the same poll dispatch may have left a
     // TerminationException pending: loop.c's Linux errqueue drain calls this
     // once per queued ICMP in a `while (!u->closed)` loop, and its recv
@@ -107,13 +108,13 @@ extern "C" fn on_recv_error(
     if is_errqueue != 0 {
         err_value.put(global_this, b"errqueue", JSValue::TRUE);
     }
-    this.call_error_handler(JSValue::ZERO, err_value);
+    this.call_error_handler(global_this, err_value);
 }
 
 extern "C" fn on_drain(socket: &uws::udp::WithUser<UDPSocket>) {
     let this = socket.user();
     let _context = this.enter_owners_context();
-    let Some(this_value) = this.this_value.try_get() else {
+    let Some((this_value, global_this)) = this.this_value.try_wrapper_and_global() else {
         return;
     };
     let Some(callback) = js::on_drain_get_cached(this_value) else {
@@ -123,7 +124,6 @@ extern "C" fn on_drain(socket: &uws::udp::WithUser<UDPSocket>) {
         return;
     }
 
-    let global_this = this.global_this.get();
     // on_data in the same poll dispatch may have left a TerminationException
     // pending (tryClearException refuses to clear it); entering JS with it set
     // trips executeCallImpl's assertNoException().
@@ -133,7 +133,7 @@ extern "C" fn on_drain(socket: &uws::udp::WithUser<UDPSocket>) {
     let _entered = VirtualMachine::get().enter_event_loop_scope();
     let result = callback.call(global_this, this_value, &[this_value]);
     if let Err(err) = result {
-        this.call_error_handler(JSValue::ZERO, global_this.take_exception(err));
+        this.call_error_handler(global_this, global_this.take_exception(err));
     }
 }
 
@@ -156,7 +156,7 @@ fn scoped_address(address: &[u8], scope_id: u32) -> BunString {
 fn on_data(socket: &uws::udp::WithUser<UDPSocket>, packets: uws::udp::Packets<'_>) {
     let udp_socket = socket.user();
     let _context = udp_socket.enter_owners_context();
-    let Some(this_value) = udp_socket.this_value.try_get() else {
+    let Some((this_value, global_this)) = udp_socket.this_value.try_wrapper_and_global() else {
         return;
     };
     let Some(callback) = js::on_data_get_cached(this_value) else {
@@ -165,8 +165,6 @@ fn on_data(socket: &uws::udp::WithUser<UDPSocket>, packets: uws::udp::Packets<'_
     if callback.is_empty_or_undefined_or_null() {
         return;
     }
-
-    let global_this = udp_socket.global_this.get();
 
     for packet in packets {
         // A prior iteration's callback (or its error handler) may have closed
@@ -238,7 +236,7 @@ fn on_data(socket: &uws::udp::WithUser<UDPSocket>, packets: uws::udp::Packets<'_
             ],
         );
         if let Err(err) = result {
-            udp_socket.call_error_handler(JSValue::ZERO, global_this.take_exception(err));
+            udp_socket.call_error_handler(global_this, global_this.take_exception(err));
         }
 
         this_value.ensure_still_alive();
@@ -455,9 +453,6 @@ pub(crate) struct UDPSocket {
 
     open: JsCell<Option<Open>>,
 
-    // Read-only back-reference to the owning JS global; the VM/global strictly
-    // outlives every socket it creates.
-    pub global_this: BackRef<JSGlobalObject>,
     pub this_value: JsRef,
 
     pub poll_ref: JsKeepAlive,
@@ -478,7 +473,7 @@ impl UDPSocket {
     /// event follows that one.
     fn enter_owners_context(&self) -> Option<bun_jsc::virtual_machine::ContextScope<'_>> {
         let context = self.abort_handle.context_id()?;
-        Some(self.global_this.get().bun_vm().enter_context(context))
+        Some(VirtualMachine::get().enter_context(context))
     }
 
     pub(crate) fn udp_socket(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue> {
@@ -495,7 +490,6 @@ impl UDPSocket {
         let this_value = Self {
             open: JsCell::new(None),
             config: JsCell::new(UDPSocketConfig::default()),
-            global_this: BackRef::new(cx.global()),
             this_value: JsRef::empty(),
             poll_ref: JsKeepAlive::default(),
             connect_info: Cell::new(None),
@@ -678,17 +672,11 @@ impl UDPSocket {
         ))
     }
 
-    pub(crate) fn call_error_handler(&self, this_value_: JSValue, err: JSValue) {
-        let this_value = if this_value_.is_empty() {
-            match self.this_value.try_get() {
-                Some(v) => v,
-                None => return,
-            }
-        } else {
-            this_value_
+    fn call_error_handler(&self, global_this: &JSGlobalObject, err: JSValue) {
+        let Some(this_value) = self.this_value.try_get() else {
+            return;
         };
         let callback = js::on_error_get_cached(this_value).unwrap_or_default();
-        let global_this = self.global_this.get();
         let vm = global_this.bun_vm();
 
         // The `err` check below tests the *argument* (usually a freshly built

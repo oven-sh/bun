@@ -32,6 +32,9 @@ public:
     // Alias of call.
     static JSC::JSValue profiledCall(JSC::JSGlobalObject*, JSC::JSValue functionObject, JSC::JSValue thisValue, const JSC::ArgList&);
 
+    // The realm that captured `context`.
+    Zig::GlobalObject* contextRealm() const;
+
     DECLARE_INFO;
     DECLARE_VISIT_CHILDREN;
 

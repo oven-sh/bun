@@ -82,7 +82,7 @@ fn get_body_stream_or_bytes_for_wasm_streaming(
             .throw());
     }
 
-    if response.body_unusable(this) == Some(Unusable::Disturbed) {
+    if response.body_unusable() == Some(Unusable::Disturbed) {
         return Err(this
             .err(
                 ErrorCode::WEBASSEMBLY_RESPONSE,

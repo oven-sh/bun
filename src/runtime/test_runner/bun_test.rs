@@ -6,7 +6,7 @@ use std::rc::{Rc, Weak};
 
 use bun_core::{Output, Timespec};
 use bun_jsc::bindgen::{JsLocal, JsScope};
-use bun_jsc::{self as jsc, GlobalRef, JSGlobalObject, JSValue, JsResult, Strong, StrongCell};
+use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsResult, Strong, StrongCell};
 use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine};
 use bun_jsc::js_promise::Status as PromiseStatus;
 use bun_ptr::{CellExt as _, RefPtr};
@@ -921,7 +921,7 @@ impl BunTest {
         }
 
         this.add_result(refdata.phase);
-        Self::run_next_tick(&refdata.buntest_weak, global_this, refdata.phase);
+        Self::run_next_tick(&refdata.buntest_weak, refdata.phase);
     }
 
     pub(crate) fn bun_test_then(
@@ -953,7 +953,7 @@ impl BunTest {
                 // As for any other uncaught exception: the test is over whatever its callback returns,
                 // and `on_before_exit()` doesn't drain the event loop of a file that failed.
                 this.add_result(*entry);
-                Self::run_next_tick(&Rc::downgrade(&this), global_this, *entry);
+                Self::run_next_tick(&Rc::downgrade(&this), *entry);
                 global_this.bun_vm().unhandled_error_counter.update(|n| n + 1);
                 return;
             }
@@ -1005,7 +1005,7 @@ impl BunTest {
             return Ok(());
         };
         strong.add_result(ref_in.phase);
-        Self::run_next_tick(&ref_in.buntest_weak, global_this, ref_in.phase);
+        Self::run_next_tick(&ref_in.buntest_weak, ref_in.phase);
 
         Ok(())
     }
@@ -1032,11 +1032,11 @@ impl BunTest {
             Phase::Done => {}
         }
         // Not run inline, because `Bun.spawnSync()` can fire this timer with the timed-out test still on the stack.
-        Self::run_next_tick(&Rc::downgrade(this), global, RefDataValue::Done);
+        Self::run_next_tick(&Rc::downgrade(this), RefDataValue::Done);
     }
 
-    pub(crate) fn run_next_tick(weak: &BunTestPtrWeak, global_this: &JSGlobalObject, phase: RefDataValue) {
-        let vm = global_this.bun_vm();
+    pub(crate) fn run_next_tick(weak: &BunTestPtrWeak, phase: RefDataValue) {
+        let vm = VirtualMachine::get();
         // Check liveness before allocating so the early return doesn't strand a Box.
         let Some(strong) = weak.upgrade() else {
             debug_assert!(false); // shouldn't be calling runNextTick after moving on to the next file
@@ -1044,7 +1044,6 @@ impl BunTest {
         };
         let task = jsc::Task::from_boxed(Box::new(RunTestsTask {
             weak: Weak::clone(weak),
-            global_this: GlobalRef::from(global_this),
             phase,
         }));
         strong.wants_wakeup.set(true);
@@ -1065,10 +1064,9 @@ impl BunTest {
         // After a termination the exception is still pending, and the caller's next drain reports it.
         let _ = Box::new(RunTestsTask {
             weak: Rc::downgrade(&strong),
-            global_this: GlobalRef::from(global_this),
             phase,
         })
-        .call();
+        .call(global_this);
     }
 
     pub(crate) fn add_result(&self, result: RefDataValue) {
@@ -1656,14 +1654,11 @@ impl RefData {
 
 pub(crate) struct RunTestsTask {
     pub(crate) weak: BunTestPtrWeak,
-    // `GlobalRef` (not a borrow): the JSGlobalObject is stored across the task
-    // tick, and the VM keeps it alive until shutdown.
-    pub global_this: GlobalRef,
     pub(crate) phase: RefDataValue,
 }
 impl RunTestsTask {
     #[allow(clippy::boxed_local, reason = "reclaim point for the boxed task")]
-    pub(crate) fn call(self: Box<Self>) -> JsResult<()> {
+    pub(crate) fn call(self: Box<Self>, global_this: &JSGlobalObject) -> JsResult<()> {
         let this = self;
         // Box drops at end of scope; the Weak drops with it.
         let Some(strong) = this.weak.upgrade() else { return Ok(()) };
@@ -1671,14 +1666,14 @@ impl RunTestsTask {
         if strong.is_loading.get() {
             return Ok(());
         }
-        if let Err(e) = BunTest::run(&strong, &this.global_this) {
+        if let Err(e) = BunTest::run(&strong, global_this) {
             // A termination is the tick's to fold, not a test failure.
-            if this.global_this.has_pending_termination_exception() {
+            if global_this.has_pending_termination_exception() {
                 return Err(e);
             }
             strong.on_uncaught_exception(
-                &this.global_this,
-                Some(this.global_this.take_exception(e)),
+                global_this,
+                Some(global_this.take_exception(e)),
                 false,
                 &this.phase,
             );

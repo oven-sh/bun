@@ -19,7 +19,7 @@ use bun_event_loop::{TaskTag, Taskable, task_tag};
 use bun_io::JsKeepAlive;
 use bun_js_printer::{self as js_printer, BufferPrinter, BufferWriter};
 use bun_paths;
-use bun_ptr::{BackRef, Unique};
+use bun_ptr::Unique;
 use bun_resolve_builtins::{Alias as HardcodedAlias, Cfg as HardcodedAliasCfg};
 use bun_resolver::fs as Fs;
 use bun_resolver::node_fallbacks;
@@ -393,7 +393,6 @@ impl RuntimeTranspilerStore {
             .get_init(TranspilerJob {
                 non_threadsafe_input_specifier: input_specifier,
                 path_text,
-                global_this: BackRef::new(global_object),
                 non_threadsafe_referrer: referrer,
                 vm,
                 ticket: None,
@@ -458,14 +457,12 @@ pub struct TranspilerJob {
     /// `Bun.ModuleGraph`'s): handed back with the result. Empty otherwise.
     pub(crate) module_loader: StrongOptional,
     // Note: struct is stored in a HiveArray and crosses to a worker thread;
-    // raw pointers/BackRefs are used (BACKREF — VM owns the
-    // store and outlives every job).
+    // a raw pointer is used (BACKREF — VM owns the store and outlives every job).
     pub(crate) vm: *const VirtualMachine,
     /// Held from `schedule` until the pool thread has dispatched the job back:
     /// the job's own slot, the transpiler it copies and the store queue it
     /// pushes to are all VM-owned, and the VM's teardown waits for the ticket.
     pub(crate) ticket: Option<crate::Ticket>,
-    pub global_this: BackRef<JSGlobalObject>,
     _keep_alive: JsKeepAlive,
     pub(crate) import: JobNumber,
     /// See `SourceFiles::will_load_on_thread`.
@@ -493,8 +490,7 @@ static SOURCE_CODE_PRINTER: Cell<Option<Box<BufferPrinter>>> = Cell::new(None);
 
 /// `module_loader`: the `JSModuleLoader` that fetched, or empty for the global object's.
 fn fulfill(
-    global_this: &JSGlobalObject,
-    promise: JSValue,
+    promise: &JSInternalPromise,
     module_loader: JSValue,
     result: Result<ResolvedSource, crate::CrateError>,
     specifier: &String,
@@ -502,6 +498,7 @@ fn fulfill(
     log: &mut bun_ast::Log,
 ) -> JsResult<()> {
     crate::mark_binding();
+    let global_this = promise.global();
     let mut errorable = match result {
         Ok(resolved_source) => ErrorableResolvedSource::ok(resolved_source),
         Err(crate::CrateError::JSError | crate::CrateError::Bundler(bun_bundler::Error::Js(_))) => {
@@ -520,7 +517,7 @@ fn fulfill(
     crate::from_js_host_call_generic(global_this, || {
         Bun__onFulfillAsyncModule(
             global_this,
-            promise,
+            promise.to_js(),
             module_loader,
             &mut errorable,
             specifier,
@@ -648,7 +645,6 @@ impl TranspilerJob {
     fn run_from_js_thread(mut self: Unique<Self>, vm: &VirtualMachine) -> JsResult<()> {
         let promise = self.promise.swap();
         let module_loader = self.module_loader.swap();
-        let global_this = self.global_this;
         let key_of_counted_load =
             (self.is_counted_load).then(|| self.non_threadsafe_input_specifier.clone());
 
@@ -673,15 +669,16 @@ impl TranspilerJob {
 
         vm.transpiler_store.put(self);
 
-        let fulfilled = fulfill(
-            &global_this,
-            promise,
-            module_loader,
-            result,
-            &specifier,
-            &referrer,
-            &mut log,
-        );
+        let fulfilled = promise.as_promise().map_or(Ok(()), |promise| {
+            fulfill(
+                promise,
+                module_loader,
+                result,
+                &specifier,
+                &referrer,
+                &mut log,
+            )
+        });
         if let Some(key) = key_of_counted_load {
             (vm.module_loader.source_files).did_load_on_thread(&key.to_utf8());
         }

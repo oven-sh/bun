@@ -265,15 +265,13 @@ enum StatQuery {
 pub(crate) struct S3BlobStatTask {
     query: StatQuery,
     promise: bun_jsc::JSPromiseStrong,
-    // LIFETIMES.tsv: JSC_BORROW (&JSGlobalObject). `BackRef` so the heap task
-    // can outlive the constructing frame while reads stay safe.
-    global: bun_ptr::BackRef<JSGlobalObject>,
     store: RefPtr<Store>,
 }
 
 impl S3BlobStatTask {
-    fn on_resolved(mut self, result: s3::S3StatResult) -> JsResult<()> {
-        let global = self.global.get();
+    fn on_resolved(self, result: s3::S3StatResult) -> JsResult<()> {
+        let promise = self.promise.get();
+        let global = promise.global();
         let value = match (self.query, result) {
             (StatQuery::Exists, s3::S3StatResult::NotFound(_)) => JSValue::FALSE,
             // The size is not stored on the blob: the file can grow before it is downloaded.
@@ -289,19 +287,19 @@ impl S3BlobStatTask {
                 global,
             ) {
                 Ok(stat) => stat.to_js(global),
-                Err(_) => return self.promise.reject(global, Err(JsError::Thrown)),
+                Err(_) => return promise.reject(global, Err(JsError::Thrown)),
             },
             (_, s3::S3StatResult::NotFound(err) | s3::S3StatResult::Failure(err)) => {
                 let value = s3_error_to_js_with_async_stack(
                     &err,
                     global,
                     Some(self.store.data.as_s3().path()),
-                    self.promise.get(),
+                    promise,
                 );
-                return self.promise.reject(global, Ok(value));
+                return promise.reject(global, Ok(value));
             }
         };
-        self.promise.resolve(global, value)
+        promise.resolve(global, value)
     }
 
     /// Sends the HEAD request behind `exists()`, `size()` and `stat()`.
@@ -320,7 +318,6 @@ impl S3BlobStatTask {
             query,
             promise: bun_jsc::JSPromiseStrong::init(cx.global()),
             store: store.clone(),
-            global: bun_ptr::BackRef::new(cx.global()),
         };
         let (promise, s3_store) = (this.promise.value(), store.data.as_s3());
         s3::stat(

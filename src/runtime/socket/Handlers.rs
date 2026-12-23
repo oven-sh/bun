@@ -8,7 +8,7 @@ use crate::generated_bindgen::socket_config::{
 use bun_core::Utf8Bytes;
 use bun_jsc::array_buffer::BinaryType;
 use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine};
-use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsResult, Strong};
+use bun_jsc::{JSGlobalObject, JSValue, JsResult, Strong};
 use bun_sys::Fd;
 use bun_uws as uws;
 
@@ -48,7 +48,6 @@ pub(crate) struct Handlers {
     pub(crate) binary_type: Cell<BinaryType>,
 
     pub(crate) vm: &'static VirtualMachine,
-    pub(crate) global_object: GlobalRef,
     /// The context of the script that gave these handlers: a socket event is dispatched inside it.
     context: bun_jsc::ContextId,
     /// Live sockets plus in-flight callback [`Scope`]s. Drives the listener's
@@ -174,8 +173,8 @@ impl Handlers {
     /// Drops the `open` callback for every holder of this `Handlers` — a client
     /// socket does this after its first TLS handshake so renegotiations do not
     /// fire it again.
-    pub(crate) fn clear_on_open(&self) {
-        self.cell.clear_on_open(&self.global_object);
+    pub(crate) fn clear_on_open(&self, global: &JSGlobalObject) {
+        self.cell.clear_on_open(global);
     }
 
     /// Wraps each provided callback with the current async context so it
@@ -194,6 +193,10 @@ impl Handlers {
         })
     }
 
+    pub(crate) fn global(&self) -> &JSGlobalObject {
+        self.cell.global()
+    }
+
     /// Stores the pending `Bun.connect` promise in the cell. Rooted by the cell
     /// like the callbacks, so settling it is the only release needed.
     pub(crate) fn set_promise(&self, global_object: &JSGlobalObject, promise: JSValue) {
@@ -201,8 +204,8 @@ impl Handlers {
     }
 
     /// Takes the pending connect promise, detaching it from the cell.
-    pub(crate) fn take_promise(&self) -> Option<JSValue> {
-        self.cell.take_promise(&self.global_object)
+    pub(crate) fn take_promise(&self, global: &JSGlobalObject) -> Option<JSValue> {
+        self.cell.take_promise(global)
     }
 
     pub(crate) fn mark_active(&self) {
@@ -229,25 +232,25 @@ impl Handlers {
 
     // corker: Corker = .{},
 
-    pub(crate) fn resolve_promise(&self, value: JSValue) -> JsResult<()> {
-        let Some(promise) = self.take_promise() else {
+    pub(crate) fn resolve_promise(&self, global: &JSGlobalObject, value: JSValue) -> JsResult<()> {
+        let Some(promise) = self.take_promise(global) else {
             return Ok(());
         };
         let Some(any_promise) = promise.as_any_promise() else {
             return Ok(());
         };
-        any_promise.resolve(&self.global_object, value)?;
+        any_promise.resolve(global, value)?;
         Ok(())
     }
 
-    pub(crate) fn reject_promise(&self, value: JSValue) -> JsResult<bool> {
-        let Some(promise) = self.take_promise() else {
+    pub(crate) fn reject_promise(&self, global: &JSGlobalObject, value: JSValue) -> JsResult<bool> {
+        let Some(promise) = self.take_promise(global) else {
             return Ok(false);
         };
         let Some(any_promise) = promise.as_any_promise() else {
             return Ok(false);
         };
-        any_promise.reject(&self.global_object, value)?;
+        any_promise.reject(global, value)?;
         Ok(true)
     }
 
@@ -289,7 +292,7 @@ impl Handlers {
         this_value: JSValue,
         args: &[JSValue; 2],
     ) -> JsResult<()> {
-        let global_object = self.global_object;
+        let global_object = self.global();
         if global_object.has_exception() {
             return Err(bun_jsc::JsError::Thrown);
         }
@@ -297,7 +300,7 @@ impl Handlers {
 
         if on_error.is_empty() {
             let _ = global_object.bun_vm().uncaught_exception(
-                &global_object,
+                global_object,
                 args[1],
                 ErrorOrigin::UncaughtException,
             );
@@ -307,7 +310,7 @@ impl Handlers {
         global_object.bun_vm().event_loop().run_callback(
             bun_event_loop::ContextId::NONE,
             on_error,
-            &global_object,
+            global_object,
             this_value,
             args,
         );
@@ -315,25 +318,33 @@ impl Handlers {
     }
 
     /// Calls `callback(socket)` and routes what it throws to `call_error_handler`.
-    pub(crate) fn call_with_socket(&self, callback: JSValue, this_value: JSValue) -> JsResult<()> {
-        let global = self.global_object;
-        match callback.call(&global, this_value, &[this_value]) {
+    pub(crate) fn call_with_socket(
+        &self,
+        global: &JSGlobalObject,
+        callback: JSValue,
+        this_value: JSValue,
+    ) -> JsResult<()> {
+        match callback.call(global, this_value, &[this_value]) {
             Ok(_) => Ok(()),
             Err(err) => self.call_error_handler(this_value, &[this_value, global.take_error(err)]),
         }
     }
 
     /// Calls `writeComplete(socket, status)`. What it throws is an uncaught exception, as in Node.
-    pub(crate) fn call_write_complete(&self, this_value: JSValue, status: core::ffi::c_int) {
+    pub(crate) fn call_write_complete(
+        &self,
+        global: &JSGlobalObject,
+        this_value: JSValue,
+        status: core::ffi::c_int,
+    ) {
         let callback = self.on_write_complete();
         if callback.is_empty() {
             return;
         }
-        let global = self.global_object;
-        global.bun_vm().event_loop().run_callback(
+        self.vm.event_loop().run_callback(
             self.context,
             callback,
-            &global,
+            global,
             this_value,
             &[this_value, JSValue::js_number_from_int32(status)],
         );
@@ -365,7 +376,6 @@ impl Handlers {
             // SAFETY: `bun_vm()` never returns null for a Bun-owned global; the
             // VM outlives every `Handlers` (process-lifetime singleton).
             vm: global_object.bun_vm(),
-            global_object: GlobalRef::from(global_object),
             context: global_object.bun_vm().context_of_caller().id(),
             active_connections: Cell::new(0),
             mode,

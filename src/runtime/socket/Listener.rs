@@ -34,9 +34,6 @@ use crate::socket::WindowsNamedPipe;
 #[cfg(windows)]
 use crate::socket::uws_jsc::throw_listen_errno;
 
-#[cfg(windows)]
-use bun_jsc::GlobalRef;
-
 bun_output::define_scoped_log!(log, Listener, visible);
 
 /// `HotMapEntry::tag` of a `Listener`. `crate::server::AnyServerTag` owns 0..=3.
@@ -363,7 +360,7 @@ impl Listener {
                 // TODO: server_name is not supported on named pipes, I belive its , lets wait for
                 // someone to ask for it
 
-                match listen_on_named_pipe(cx.global(), &pipe_buf[..pipe_len], &this_ref) {
+                match listen_on_named_pipe(&pipe_buf[..pipe_len], &this_ref) {
                     Ok(server) => {
                         (this_ref.listener).set(ListenerType::NamedPipe { _server: server })
                     }
@@ -573,8 +570,8 @@ impl Listener {
         // hold. on_close/mark_inactive already unref this.
         s.poll_ref.ref_(bun_io::js_vm_ctx());
         if let Some(default_data) = listener.strong_data.get() {
-            let global = listener.handlers.global_object;
-            NewSocket::<SSL>::data_set_cached(s.get_this_value(&global), &global, default_data);
+            let global = listener.handlers.global();
+            NewSocket::<SSL>::data_set_cached(s.get_this_value(global), global, default_data);
         }
         // Whether or not there is a `timeout` handler yet: `reload()` and `--hot` can bring one.
         if listener.default_timeout {
@@ -1068,15 +1065,10 @@ pub(crate) fn named_pipe<'a>(
 
 /// `listener` drops the result before it is torn down.
 #[cfg(windows)]
-fn listen_on_named_pipe(
-    global_this: &JSGlobalObject,
-    path: &[u8],
-    listener: &Listener,
-) -> bun_sys::Result<bun_io::PipeServer> {
+fn listen_on_named_pipe(path: &[u8], listener: &Listener) -> bun_sys::Result<bun_io::PipeServer> {
     use crate::socket::windows_named_pipe::OwnedSocket;
+    let vm = listener.handlers.vm;
     let listener = bun_ptr::BackRef::new(listener);
-    let global_this = GlobalRef::from(global_this);
-    let vm = global_this.bun_vm();
     //TODO: add readableAll and writableAll support if someone needs it
     bun_io::PipeServer::listen(vm.uws_loop().port(), path, move |pipe| {
         let listener = listener.get();
@@ -1089,8 +1081,7 @@ fn listen_on_named_pipe(
         } else {
             OwnedSocket::of(Listener::on_create::<false>(listener))
         };
-        WindowsNamedPipe::create(&global_this.js_thread(entered.context()), socket)
-            .accept(pipe, ssl_ctx);
+        WindowsNamedPipe::create(entered.context(), socket).accept(pipe, ssl_ctx);
     })
 }
 
@@ -1178,10 +1169,10 @@ fn ask_server_name(tls: &RefPtr<TLSSocket>, hostname: CStrRef<'_>) -> ServerName
     {
         return ServerNameAnswer::Default;
     }
-    let global = handlers.global_object;
+    let global = handlers.global();
     // The resume handle an asynchronous SNICallback uses (`handle.resumeSNI(...)`).
     // GC-managed, so a resume after the socket died is a safe no-op.
-    let socket_handle = tls.get_this_value(&global);
+    let socket_handle = tls.get_this_value(global);
     // The handler's `this` is the `data` that carries `_SNICallback`: the
     // listener's (the net.Server, kept past `stop()` while connections remain)
     // for an accepted socket, the socket's own (the TLSSocket) for an adopted one.
@@ -1191,8 +1182,8 @@ fn ask_server_name(tls: &RefPtr<TLSSocket>, hostname: CStrRef<'_>) -> ServerName
     }
     .unwrap_or(JSValue::UNDEFINED);
     // Peer-supplied SNI bytes, decoded as Latin-1 like Node's `OneByteString`.
-    let js_name = EncodedSlice::latin1(hostname.to_cstr().to_bytes()).to_js(&global);
-    let result = match callback.call(&global, this_value, &[this_value, js_name, socket_handle]) {
+    let js_name = EncodedSlice::latin1(hostname.to_cstr().to_bytes()).to_js(global);
+    let result = match callback.call(global, this_value, &[this_value, js_name, socket_handle]) {
         Ok(v) => v,
         Err(err) => global.take_exception(err),
     };

@@ -465,13 +465,13 @@ impl ServerWebSocket {
     }
 
     /// Initialize a ServerWebSocket with the given handler, data value, signal, and flags.
-    pub(crate) fn init(
+    pub(crate) fn init<'a>(
+        global_object: &'a JSGlobalObject,
         handler: &WebSocketServerHandler,
         data_value: JSValue,
         signal: Option<PendingAbortSignal>,
         flags: Flags,
-    ) -> JsWrapper<'_, Self> {
-        let global_object = handler.global_object();
+    ) -> JsWrapper<'a, Self> {
         let this_value = ServerWebSocket {
             handler: bun_ptr::BackRef::new(handler),
             this_value: JsRef::empty(),
@@ -496,18 +496,14 @@ impl ServerWebSocket {
 
     /// `init` for a `ws` package socket. `handler` holds the package's callbacks, which are
     /// called with `websocket` as `this`.
-    pub(crate) fn init_for_ws_package(
+    pub(crate) fn init_for_ws_package<'a>(
+        global_object: &'a JSGlobalObject,
         handler: &WebSocketServerHandler,
         websocket: JSValue,
-    ) -> JsWrapper<'_, Self> {
+    ) -> JsWrapper<'a, Self> {
         let mut flags = Flags::UNOPENED;
         flags.set_ws_package();
-        Self::init(handler, websocket, None, flags)
-    }
-
-    /// The JS wrapper. `None` once the socket has closed and the wrapper was collected.
-    pub(crate) fn js_value(&self) -> Option<JSValue> {
-        self.this_value.try_get()
+        Self::init(global_object, handler, websocket, None, flags)
     }
 
     /// Undoes `init` when uWS rejects the upgrade. Neither `on_open` nor `on_close` runs for
@@ -541,7 +537,7 @@ impl ServerWebSocket {
     /// re-enters JS which can `ws.close()` / `ws.send()` on this same socket
     /// via the JS wrapper, flipping `flags.closed`. All state lives
     /// behind `Cell`, so the re-entrant frame's writes are visible
-    /// here without aliasing a `noalias` borrow. `handler`/`vm`/`global_object`
+    /// here without aliasing a `noalias` borrow. `handler`/`vm`
     /// are detached `&'a` borrows of the server config (a separate allocation),
     /// so they may legally span the call.
     fn on_open(&self, ws: &AnyWebSocket) -> JsResult<()> {
@@ -551,7 +547,6 @@ impl ServerWebSocket {
         let handler = self.handler();
         let vm = handler.vm();
         let server = handler.server.get();
-        let global_object = handler.global_object();
         let on_open_handler = handler.on_open;
         let on_error = handler.on_error;
 
@@ -559,7 +554,9 @@ impl ServerWebSocket {
             return Ok(());
         }
 
-        let this_value = self.js_value().unwrap_or(JSValue::UNDEFINED);
+        let Some((this_value, global_object)) = self.this_value.try_wrapper_and_global() else {
+            return Ok(());
+        };
         let args = [this_value];
 
         let _loop_guard = vm.enter_event_loop_scope();
@@ -612,7 +609,9 @@ impl ServerWebSocket {
         if on_message_handler.is_empty_or_undefined_or_null() {
             return Ok(());
         }
-        let global_object = self.handler().global_object();
+        let Some((this_value, global_object)) = self.this_value.try_wrapper_and_global() else {
+            return Ok(());
+        };
         // This is the start of a task.
         let vm = self.handler().vm();
 
@@ -640,7 +639,7 @@ impl ServerWebSocket {
                     self.handler().run_error_callback(
                         on_error,
                         global_object,
-                        self.js_value().unwrap_or(JSValue::UNDEFINED),
+                        this_value,
                         err_value,
                     )
                 };
@@ -650,7 +649,7 @@ impl ServerWebSocket {
                 return reported;
             }
         };
-        let arguments = [self.js_value().unwrap_or(JSValue::UNDEFINED), data];
+        let arguments = [this_value, data];
 
         let result = match call_corked(
             ws,
@@ -703,10 +702,10 @@ impl ServerWebSocket {
 
         let on_drain = handler.on_drain;
         let on_error = handler.on_error;
-        if !on_drain.is_empty() {
-            let global_object = handler.global_object();
-
-            let args = [self.js_value().unwrap_or(JSValue::UNDEFINED)];
+        if !on_drain.is_empty()
+            && let Some((this_value, global_object)) = self.this_value.try_wrapper_and_global()
+        {
+            let args = [this_value];
             let _loop_guard = vm.enter_event_loop_scope();
             if let Err(e) = call_corked(ws, global_object, on_drain, JSValue::UNDEFINED, &args) {
                 let err_value = global_object.take_error(e);
@@ -752,13 +751,15 @@ impl ServerWebSocket {
         if cb.is_empty_or_undefined_or_null() {
             return Ok(());
         }
-        let global_this = handler.global_object();
+        let Some((this_value, global_this)) = self.this_value.try_wrapper_and_global() else {
+            return Ok(());
+        };
 
         // This is the start of a task.
         let _loop_guard = handler.vm().enter_event_loop_scope();
 
         let data = self.binary_to_js(global_this, data)?;
-        let args = [self.js_value().unwrap_or(JSValue::UNDEFINED), data];
+        let args = [this_value, data];
         if let Err(e) = cb.call(global_this, JSValue::UNDEFINED, &args) {
             let err = global_this.take_error(e);
             bun_output::scoped_log!(WebSocketServer, "{} error", name);
@@ -792,20 +793,22 @@ impl ServerWebSocket {
         }
 
         let was_not_empty = self.this_value.is_not_empty();
-        let cached_this = self.js_value().unwrap_or(JSValue::UNDEFINED);
         let _downgrade = DowngradeOnClose(was_not_empty.then_some(&self.this_value));
         let signal = self.signal.take();
+        let Some((cached_this, global_object)) = self.this_value.try_wrapper_and_global() else {
+            return Ok(());
+        };
 
         let vm = handler.vm();
 
         // on_open's error branch closes the socket, landing here nested with
         // the termination from its handler still pending: it belongs to that
         // frame, so this dispatch neither enters JS over it nor claims it.
-        if handler.global_object().has_exception() {
+        if global_object.has_exception() {
             if let Some(sig) = &signal
-                && handler.global_object().has_pending_termination_exception()
+                && global_object.has_pending_termination_exception()
             {
-                sig.signal(handler.global_object(), CommonAbortReason::ConnectionClosed);
+                sig.signal(global_object, CommonAbortReason::ConnectionClosed);
             }
             return Ok(());
         }
@@ -815,13 +818,11 @@ impl ServerWebSocket {
         let on_close_handler = handler.on_close;
         let on_error = handler.on_error;
         if !on_close_handler.is_empty_or_undefined_or_null() {
-            let global_object = handler.global_object();
-
             let _loop_guard = vm.enter_event_loop_scope();
 
             if let Some(sig) = &signal {
                 if !sig.aborted() {
-                    sig.signal(handler.global_object(), CommonAbortReason::ConnectionClosed);
+                    sig.signal(global_object, CommonAbortReason::ConnectionClosed);
                 }
             }
             if global_object.has_exception() {
@@ -851,7 +852,7 @@ impl ServerWebSocket {
             let _loop_guard = vm.enter_event_loop_scope();
 
             if !sig.aborted() {
-                sig.signal(handler.global_object(), CommonAbortReason::ConnectionClosed);
+                sig.signal(global_object, CommonAbortReason::ConnectionClosed);
             }
         }
         Ok(())
@@ -1192,18 +1193,15 @@ impl WsPackageSocket {
     /// Anything `callback` throws becomes an uncaught exception.
     fn call<const N: usize>(
         &self,
+        (this_value, global_object): (JSValue, &JSGlobalObject),
         callback: JSValue,
         args: impl FnOnce(&JSGlobalObject) -> JsResult<[JSValue; N]>,
     ) -> JsResult<()> {
         let socket = &self.0;
-        let Some(this_value) = socket.js_value() else {
-            return Ok(());
-        };
         if callback.is_empty_or_undefined_or_null() {
             return Ok(());
         }
         let handler = socket.handler();
-        let global_object = handler.global_object();
 
         // This is the start of a task.
         let _loop_guard = handler.vm().enter_event_loop_scope();
@@ -1224,7 +1222,12 @@ impl WsPackageSocket {
     /// `code` is the peer's close code (1005 for an empty Close frame), 1006 if the connection
     /// ended without a Close frame, or a negated `Failure::for_ws_package` with details in
     /// `message`.
-    fn on_close(&self, code: i32, message: &[u8]) -> JsResult<()> {
+    fn on_close(
+        &self,
+        wrapper_and_global: Option<(JSValue, &JSGlobalObject)>,
+        code: i32,
+        message: &[u8],
+    ) -> JsResult<()> {
         let socket = &self.0;
         let handler = socket.handler();
         // `on_websocket_closed` may run the idle pass, which clears `handler.server`.
@@ -1232,15 +1235,16 @@ impl WsPackageSocket {
         let was_closed = socket.is_closed();
         socket.update_flags(|f| f.set_closed(true));
 
-        let result = if handler.global_object().has_exception() {
-            Ok(())
-        } else {
-            self.call(handler.on_close, |global| {
-                Ok([
-                    JSValue::js_number(f64::from(code)),
-                    ArrayBuffer::create_buffer(global, message)?,
-                ])
-            })
+        let result = match wrapper_and_global {
+            Some((this_value, global)) if !global.has_exception() => {
+                self.call((this_value, global), handler.on_close, |global| {
+                    Ok([
+                        JSValue::js_number(f64::from(code)),
+                        ArrayBuffer::create_buffer(global, message)?,
+                    ])
+                })
+            }
+            _ => Ok(()),
         };
 
         socket.this_value.downgrade();
@@ -1252,8 +1256,13 @@ impl WsPackageSocket {
     }
 
     #[inline(always)]
-    fn on_message(&self, ws: &AnyWebSocket, message: &[u8], opcode: Opcode) -> JsResult<()> {
-        let global = self.0.handler().global_object();
+    fn on_message(
+        &self,
+        (this_value, global): (JSValue, &JSGlobalObject),
+        ws: &AnyWebSocket,
+        message: &[u8],
+        opcode: Opcode,
+    ) -> JsResult<()> {
         let buffer = match ArrayBuffer::create_buffer(global, message) {
             Ok(buffer) => buffer,
             Err(e) => {
@@ -1265,7 +1274,7 @@ impl WsPackageSocket {
                 return Ok(());
             }
         };
-        self.call(self.0.handler().on_message, |_| {
+        self.call((this_value, global), self.0.handler().on_message, |_| {
             Ok([buffer, JSValue::js_boolean(opcode == Opcode::Binary)])
         })
     }
@@ -1290,23 +1299,27 @@ impl WsPackageSocket {
 impl WebSocketHandler for WsPackageSocket {
     #[inline(always)]
     fn on_event(this: UserData<'_, Self>, ws: &AnyWebSocket, event: Event<'_>) {
-        match event {
-            Event::Open => this.0.attach(ws),
-            Event::Message(message, opcode) => {
-                this.dispatch(|| this.on_message(ws, message, opcode))
+        match (event, this.0.this_value.try_wrapper_and_global()) {
+            (Event::Open, _) => this.0.attach(ws),
+            (Event::Close(code, message), wrapper_and_global) => {
+                this.dispatch(|| this.on_close(wrapper_and_global, code, message))
             }
-            Event::Drain => this.dispatch(|| this.call(this.0.handler().on_drain, |_| Ok([]))),
-            Event::Ping(message) => this.dispatch(|| {
-                this.call(this.0.handler().on_ping, |global| {
+            (_, None) => {}
+            (Event::Message(message, opcode), Some(wrapper_and_global)) => {
+                this.dispatch(|| this.on_message(wrapper_and_global, ws, message, opcode))
+            }
+            (Event::Drain, Some(wrapper_and_global)) => this
+                .dispatch(|| this.call(wrapper_and_global, this.0.handler().on_drain, |_| Ok([]))),
+            (Event::Ping(message), Some(wrapper_and_global)) => this.dispatch(|| {
+                this.call(wrapper_and_global, this.0.handler().on_ping, |global| {
                     Ok([ArrayBuffer::create_buffer(global, message)?])
                 })
             }),
-            Event::Pong(message) => this.dispatch(|| {
-                this.call(this.0.handler().on_pong, |global| {
+            (Event::Pong(message), Some(wrapper_and_global)) => this.dispatch(|| {
+                this.call(wrapper_and_global, this.0.handler().on_pong, |global| {
                     Ok([ArrayBuffer::create_buffer(global, message)?])
                 })
             }),
-            Event::Close(code, message) => this.dispatch(|| this.on_close(code, message)),
         }
     }
 }

@@ -1317,6 +1317,55 @@ describe.concurrent("bun test --isolate", () => {
     },
   );
 
+  test("with --isolate, callbacks of work in flight don't run after their file has finished", async () => {
+    using server = Bun.serve({
+      port: 0,
+      idleTimeout: 0,
+      routes: { "/body": () => new Response(new ReadableStream({ start: controller => controller.enqueue("part") })) },
+      fetch: () => new Promise<Response>(() => {}),
+    });
+    const files: Record<string, string> = {};
+    for (let file = 0; file < 3; file++) {
+      files[`${file}.test.ts`] = `
+        import { test } from "bun:test";
+        import { spawn } from "node:child_process";
+        let isFileFinished = false;
+        const reportCallback = name => () => isFileFinished && console.log(name);
+        const reportSettled = (name, promise) => promise.then(reportCallback(name), reportCallback(name));
+        test("leaves work in flight", async () => {
+          Bun.gc(true);
+          const response = await fetch("${server.url}body");
+          reportSettled("text()", response.text());
+          reportSettled("fetch()", fetch("${server.url}"));
+          const s3 = new Bun.S3Client({ endpoint: "${server.url}", bucket: "b", accessKeyId: "i", secretAccessKey: "k" });
+          reportSettled("S3", s3.file("file").text());
+          const stdio = ["ignore", "ignore", "ignore", "ipc"];
+          const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 1e6)"], { stdio });
+          child.on("exit", reportCallback("exit"));
+          for (let i = 0; i < 4; i++) child.send(Buffer.alloc(1 << 20, "x").toString(), reportCallback("send()"));
+          isFileFinished = true;
+        });
+      `;
+    }
+    // The swap to this file kills the child of the previous one.
+    files["3.test.ts"] = `
+      import { test } from "bun:test";
+      test("collects", () => void Bun.gc(true));
+    `;
+    using dir = tempDir("isolate-late-callbacks", files);
+    const { stdout, stderr, exitCode } = await runTests(
+      String(dir),
+      ["--isolate"],
+      Object.keys(files).map(file => "./" + file),
+      { ...bunEnv, HTTP_PROXY: undefined, http_proxy: undefined },
+    );
+    expect({
+      stdout: stdout.replace(/^bun test .*\n/, ""),
+      counts: stderr.match(/^ \d+ (pass|fail|error)$/gm),
+      exitCode,
+    }).toEqual({ stdout: "", counts: [" 4 pass", " 0 fail"], exitCode: 0 });
+  });
+
   describe("no root reaches the global object of a finished file", () => {
     const shadowRealm = `globalThis.realm = new ShadowRealm(); realm.evaluate("1");`;
     const context = `globalThis.context = vm.createContext({ kept }); vm.runInContext("1", context);`;
@@ -2791,6 +2840,17 @@ describe.concurrent("--isolate: collects globals pinned by leaked handles", () =
       "isolate-leak-serve",
       makeLeakFixture(`
         const server = Bun.serve({ port: 0, fetch: () => new Response("x") });
+      `),
+    );
+    expect(await maxLiveGlobals(String(dir))).toBeLessThanOrEqual(4);
+  });
+
+  test("a pending HTMLRewriter handler does not keep the globals of finished files alive", async () => {
+    using dir = tempDir(
+      "isolate-leak-rewriter",
+      makeLeakFixture(`
+        globalThis.pending = new Promise(() => {});
+        new HTMLRewriter().on("p", { element: () => pending }).transform(new Response("<p>text</p>"));
       `),
     );
     expect(await maxLiveGlobals(String(dir))).toBeLessThanOrEqual(4);

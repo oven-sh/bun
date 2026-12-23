@@ -253,7 +253,7 @@ tolerated-by = [
     "us_udp_socket_close", "us_quic_*", "uws_*",
 ]
 # C++ that passes one of these checks for an exception after the call.
-known-to = ["GlobalRef", "VirtualMachine", "NapiEnv", "CallFrame"]
+known-to = ["VirtualMachine", "NapiEnv", "CallFrame"]
 # Converting such a value runs no script.
 plain-tested-by = [
     "JSValue::is_string_literal", "JSValue::is_number", "JSValue::is_primitive",

@@ -5,7 +5,7 @@ use bun_collections::VecExt;
 use bun_core::LosslessFrom;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::strong::Optional as StrongOptional;
-use bun_jsc::{self as jsc, JSValue, JsCell};
+use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsCell};
 use bun_ptr::OptionCellExt as _;
 use bun_sys::Error as SysError;
 
@@ -328,7 +328,12 @@ impl readable_stream::SourceContext for ByteStream {
         streams::Start::ChunkSize((512 * 1024 + page_size).min(self.high_water_mark.max(page_size)))
     }
 
-    fn on_pull<'a>(self: &'a Source, buffer: &mut [u8], view: JSValue) -> streams::Result<'a> {
+    fn on_pull<'a>(
+        self: &'a Source,
+        global: &JSGlobalObject,
+        buffer: &mut [u8],
+        view: JSValue,
+    ) -> streams::Result<'a> {
         bun_jsc::mark_binding!();
         debug_assert!(!buffer.is_empty());
         debug_assert!(self.buffer_action.is_none());
@@ -370,7 +375,7 @@ impl readable_stream::SourceContext for ByteStream {
                 .map_or(streams::Result::Done, streams::Result::Err);
         }
 
-        self.set_value(view);
+        self.pending_value.set(global, view);
         self.pending_limit.set(limit);
         streams::Result::Pending(&self.pending)
     }
@@ -656,13 +661,12 @@ impl ByteStream {
 
         // R-2: the action leaves the cell first; `signal_drained` and `reject` can re-enter and consume the slot.
         if let streams::Result::Err(err) = &stream
-            && let Some(mut action) = self.buffer_action.replace(None)
+            && let Some(action) = self.buffer_action.replace(None)
         {
             bun_output::scoped_log!(ByteStream, "ByteStream.onData err  action.reject()");
 
-            let global = &*self.global_this();
             self.signal_drained();
-            action.reject(global, err);
+            action.reject(err);
 
             self.buffered.clear();
             self.pending_error.set(None);
@@ -678,7 +682,7 @@ impl ByteStream {
 
             if self.has_received_last_chunk.get() {
                 // `defer { this.buffer_action = null; }` — handled by `replace(None)` below.
-                let Some(mut action) = self.buffer_action.replace(None) else {
+                let Some(action) = self.buffer_action.replace(None) else {
                     // Consumed re-entrantly during `signal_drained`.
                     return Ok(());
                 };
@@ -690,7 +694,7 @@ impl ByteStream {
                     );
 
                     let mut blob = self.to_any_blob().unwrap();
-                    action.fulfill(&self.global_this(), &mut blob);
+                    action.fulfill(&mut blob);
                     return Ok(());
                 }
                 if self.buffered.capacity() == 0 {
@@ -705,7 +709,7 @@ impl ByteStream {
                         // `stream`).
                         self.buffered.adopt(owned, 0);
                         let mut blob = self.to_any_blob().unwrap();
-                        action.fulfill(&self.global_this(), &mut blob);
+                        action.fulfill(&mut blob);
                         return Ok(());
                     }
                 }
@@ -721,7 +725,7 @@ impl ByteStream {
                 }
                 drop(stream);
                 let mut blob = self.to_any_blob().unwrap();
-                action.fulfill(&self.global_this(), &mut blob);
+                action.fulfill(&mut blob);
             } else if self.buffered.try_extend(stream.slice()).is_err()
                 && let Some(action) = self.buffer_action.replace(None)
             {
@@ -740,11 +744,10 @@ impl ByteStream {
         if self.pending.is_pending() {
             debug_assert!(self.buffered.is_empty());
             // JS can detach the buffer between the pull and now, which gives an empty slice.
-            let global = &*self.global_this();
             let mut pending_view = self
                 .pending_value
                 .get()
-                .and_then(|view| view.as_array_buffer(global))
+                .and_then(|view| view.as_array_buffer(jsc::virtual_machine::VirtualMachine::get()))
                 .unwrap_or_default();
             let pending_buf = pending_view.slice_mut();
             let wanted = chunk.len().min(self.pending_limit.replace(0));
@@ -824,11 +827,11 @@ impl ByteStream {
         self.append(stream, 0)
     }
 
-    fn reject_out_of_memory(self: &Source, mut action: BufferAction) {
+    fn reject_out_of_memory(self: &Source, action: BufferAction) {
         self.cancel_from_sink(None);
-        let global = &*self.global_this();
+        let global = action.global();
         let error = StrongOptional::create(global.create_out_of_memory_error(), global);
-        action.reject(global, &streams::StreamError::JSValue(error));
+        action.reject(&streams::StreamError::JSValue(error));
     }
 
     /// Buffer `stream`, whose first `offset` bytes a pending pull already took.
@@ -875,18 +878,11 @@ impl ByteStream {
         Ok(())
     }
 
-    fn set_value(self: &Source, view: JSValue) {
-        bun_jsc::mark_binding!();
-        let global = &*self.global_this();
-        self.pending_value.set(global, view);
-    }
-
     /// The JS stream was errored with `reason`. A native reader that waits now fails with it.
-    pub(crate) fn error_native_consumer(self: &Source, reason: JSValue) {
+    pub(crate) fn error_native_consumer(self: &Source, global: &JSGlobalObject, reason: JSValue) {
         let waiting =
             self.sink.get().is_some() || self.buffer_action.is_some() || self.pending.is_pending();
         self.on_data(streams::Result::Err(if waiting {
-            let global = &*self.global_this();
             streams::StreamError::JSValue(StrongOptional::create(reason, global))
         } else {
             // Kept for a reader that already holds this source and pulls later. A stored `reason` would be a GC root.
@@ -915,12 +911,10 @@ impl ByteStream {
             self.pending.run(streams::Result::Done);
         }
 
-        if let Some(mut action) = self.buffer_action.replace(None) {
-            let global = &*self.global_this();
-            action.reject(
-                global,
-                &streams::StreamError::AbortReason(jsc::CommonAbortReason::UserAbort),
-            );
+        if let Some(action) = self.buffer_action.replace(None) {
+            action.reject(&streams::StreamError::AbortReason(
+                jsc::CommonAbortReason::UserAbort,
+            ));
             self.buffer_action.set(None);
         }
     }

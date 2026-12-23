@@ -766,7 +766,6 @@ function callMethod(collection, name, a, b) {
   }
   return collection.size;
 }
-const beforeRejections = isInTurn => {};
 const serveTick = isLast => runAnnouncedTick();
 const beforeServing = request => {};
 function serve(request, values) {
@@ -789,7 +788,7 @@ function serve(request, values) {
     case Op.REJECTIONS:
       // The first tick of all does not wait for the jobs. The engine asks again.
       if ($c_host_microtasks() > 0) return;
-      return (beforeRejections(o), giveRejections(rejections));
+      return giveRejections(rejections);
     case Op.RELEASE:
       return void environments.delete(o);
     case Op.VARIABLE:

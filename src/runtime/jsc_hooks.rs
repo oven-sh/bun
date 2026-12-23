@@ -852,6 +852,7 @@ fn poll_and_drain_timers(
     state.uv_loop.after_poll(vm);
     timer::Bun__StaticTier__afterPoll();
     state.timer.drain_timers(vm);
+    timer::Bun__StaticTier__afterTimers();
 }
 
 #[inline]

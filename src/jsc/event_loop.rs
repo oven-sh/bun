@@ -1222,6 +1222,13 @@ impl EventLoop {
         }
     }
 
+    /// How many immediates and tasks wait for the next turn. Those of other threads count as one.
+    pub fn waiting_count(&self) -> usize {
+        self.immediate_task_count()
+            + self.queued_task_count()
+            + usize::from(self.has_concurrent_tasks() || self.has_yield_tasks())
+    }
+
     /// [`wait_for_promise`](Self::wait_for_promise) for the entry point, which gives up as [`wait_at_top_level`](Self::wait_at_top_level) does.
     pub(crate) fn wait_for_entry_point(
         &self,

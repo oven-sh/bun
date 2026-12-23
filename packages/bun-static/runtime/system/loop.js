@@ -13,6 +13,10 @@ class Watch {
   turns = 0;
   /** Whether the callback may get input that has gone meanwhile, which saves a call of the kernel. */
   takesStaleInput = false;
+  /** Whether another thread has the descriptor in Bun, so that its events are tasks there. */
+  isOfThread = false;
+  /** Those that wait for their task. */
+  #arrived = 0;
   constructor(fd, callback) {
     this.fd = fd;
     this.callback = callback;
@@ -32,8 +36,19 @@ class Watch {
     watches[this.fd] = events ? this : undefined;
     return (this.#change(events, this.#isHeld), 0);
   }
-  /** Not even a top-level await waits for it then. This has to come before it wants anything. */
+  callInTask(events) {
+    if (this.#arrived) this.turns = Infinity;
+    else $prelude.afterPoll(Watch.#call, this);
+    this.#arrived = events;
+  }
+  static #call(watch) {
+    const events = watch.#events && watch.#arrived & (watch.#events | FAILED | HUNG_UP);
+    watch.#arrived = 0;
+    if (events) ($prelude.shedLoad(), $sys.setContext(watch.context), watch.callback(events));
+  }
+  /** Not even a top-level await waits for it then. */
   inBackground() {
+    if (this.#isSource && this.#events) $prelude.expectEvents(-1);
     return ((this.#isSource = false), this.hold(false));
   }
   /** Whether it keeps the process alive while it wants something. */
@@ -53,7 +68,8 @@ function serve(event, round) {
   const watch = watches[Math.floor(event / 65536)];
   if (!watch) return true;
   [watch.turns, watch.round] = [round && round === watch.round && watch !== jobWatch ? watch.turns + 1 : 1, round];
-  ($prelude.shedLoad(), $sys.setContext(watch.context), watch.callback(event % 65536));
+  if (watch.isOfThread && $prelude.engineLeads()) watch.callInTask(event % 65536);
+  else ($prelude.shedLoad(), $sys.setContext(watch.context), watch.callback(event % 65536));
   if (round && watch.turns === Infinity) endedRound = round;
   return watch.turns < MAX_TURNS || round === endedRound;
 }
@@ -92,7 +108,7 @@ function takeJobs(isOfPoll) {
     for (let done = $sys.takeJob(true); done; done = jobs.size && $sys.takeJob(false)) {
       const { callback, context, peek } = jobs.get(done[0]);
       const task = done.length > 2 ? callback : withFile(callback);
-      ($sys.setContext(context), isOfPoll ? $prelude.post(task, done[1]) : $prelude.soon(task, done[1]));
+      ($sys.setContext(context), isOfPoll ? $prelude.afterPoll(task, done[1]) : $prelude.soon(task, done[1]));
       (jobs.delete(done[0]), $prelude.hold(-1));
       peek?.(done[1]);
       if ($prelude.shedLoad() === sheddings) continue;

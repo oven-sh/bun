@@ -145,7 +145,8 @@ class NodeHTTPResponse {
     if (hasThrown) this.#afterThrow();
     if (!this.#isAwaited) this.#stopUnreadBody();
     this.#isInFirstJobs = true;
-    this.#isAwaited ? $prelude.runJobsAndReport() : $prelude.runJobs();
+    $prelude.runJobs();
+    if (this.#isAwaited) $prelude.reportRejections($sys.engineHasRejections());
     this.#isInFirstJobs = false;
   }
   #afterThrow() {

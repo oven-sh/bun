@@ -171,7 +171,10 @@ function runDueTasks() {
 }
 /** As `Run::start`. The compiler calls this behind the top level. */
 function drainJobs() {
-  (finishTopLevel(), finishTurn(), reportRejections(), (awaitsEntry = true));
+  (finishTopLevel(), finishTurn(), (awaitsEntry = true));
+  if (!engineLeads) reportRejections();
+  // The top level and its jobs come before the first refill, and the batch behind that is never empty.
+  else ($c_host_wake(Infinity, Guest.IS_AMONG_TASKS), leaveRest(Rest.REFILL | Rest.TASKS | (1 << 8)));
   while (topLevels > 0 && timeouts.length + immediates.length + waitingTasks.length > 0 && !engineLeads) {
     (runTimers(), reportRejections());
     if (topLevels > 0 && !engineLeads && (runDueTasks(), engineLeads)) leaveRest(Rest.WAIT_FOR_ENTRY);
@@ -207,8 +210,10 @@ const Guest = {
   HAS_PRINTED_ERROR: 1024,
   HAS_DRAINED: 2048,
   IS_COMMON_JS: 4096,
-  HAS_REJECTIONS_OF_TASKS: 8192,
-  IS_AMONG_TASKS: 16384,
+  IS_AMONG_TASKS: 8192,
+  HAS_NEW_TASKS: 16384,
+  HAS_POSTED: 32768,
+  PUTS_TASKS_FIRST: 65536,
 };
 /** Comes before the first request that is more than a question. */
 function handOver() {
@@ -351,6 +356,8 @@ const TimerIs = {
   WRAPPED: 8192,
   /** As in Bun, its number clears it only once. */
   UNNUMBERED: 16384,
+  /** As `is_housekeeping`. Not even a top-level await waits for it. */
+  BACKGROUND: 32768,
 };
 const timerHas = (timer, bit) => (timer.$$timerState & bit) !== 0;
 const markTimer = (timer, bit, isOn) =>

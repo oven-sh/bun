@@ -2288,11 +2288,11 @@ function bridge(roots, units, open) {
         (httpBinding ??= binding.native("NodeHTTP.cpp:createNodeHTTPInternalBinding")).drainMicrotasks();
         return binding.isIdle();
       },
-      wakeAfter: (delay, f) => void setTimeout(f, delay).unref(),
       original: path =>
         path.split(".").reduce((o, key) => (key.includes(":") ? moduleAt(key) : firstAt(o, key)), globalThis),
       isInGraph: () => !!Bun.ModuleGraph.current,
       trackContexts: binding.trackContexts,
+      reportRejections: binding.reportRejections,
       /** Makes each "run" in progress look at the frames again, as any "disable" does. */
       countMask(frame, masked) {
         if (frame) masks.set(masked, (frame.masked = [...(frame.masked ?? []), masked[masked.length - 1]]));
@@ -2572,7 +2572,7 @@ function bridge(roots, units, open) {
   const runJob = () => void (earlyJobs = earlyJobs ? earlyJobs - 1 : request(Op.JOB) + earlyJobs);
   const runTick = () => void (request(Op.TICK, binding.isLastTick()) && binding.finishJobs());
   let checksRejections = false;
-  const reportRejections = () => ((checksRejections = false), request(Op.REJECTIONS, binding.isInTurn()));
+  const reportRejections = () => ((checksRejections = false), request(Op.REJECTIONS));
   function owe(jobs, ticks, hasRejections) {
     while (jobs--) enqueue(runJob);
     while (ticks--) (nextTick(runTick), hasTicked && binding.markTick());

@@ -507,7 +507,7 @@ class HandleRegistry {
     const report = held => (clearTimeout(timers.get(held)), timers.delete(held), onLost(held));
     const reportAll = () => timers.forEach((_, held) => report(held));
     this.releaser = held => () => {
-      timers.set(held, setTimeout(report, 30e3, held).unref());
+      timers.set(held, $prelude.afterInBackground(() => report(held), 30e3, false));
       if (timers.size === MAX_LOST_HANDLES) $prelude.soon(reportAll);
     };
     const { afterDemandedCollection: other } = $prelude.hooks;

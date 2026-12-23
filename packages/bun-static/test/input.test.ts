@@ -236,10 +236,7 @@ describe.skipIf(!hasTier)("stdin", () => {
   );
   test.concurrent("SIGCONT comes before the input that is waiting", async () => {
     await compare(["terminal"], "take feed first deafen suspend take wait give");
-    // While the engine leads, a task counts as an immediate, and the poll follows those.
-    const afterTask = "take task deafen suspend take wait give".split(" ");
-    const expected = await resultOf([bunExe(), "--no-install", sourceOf("steps"), ...afterTask], "terminal");
-    expect(await resultOf([programOf("steps"), ...afterTask], "terminal")).toEqual(expected);
+    await compare(["terminal"], "take task deafen suspend take wait give");
   });
   test.concurrent("both tiers have the same", () =>
     compare(

@@ -500,7 +500,9 @@ impl All {
     fn is_idle(&self, vm: &VirtualMachine) -> bool {
         let own = u32::from(self.active_timer_count.get() > 0)
             + u32::from(self.immediate_ref_count.get() > 0);
-        !vm.has_queued_work() && vm.uws_loop().active_count() <= own
+        !vm.has_queued_work()
+            && vm.uws_loop().active_count() <= own
+            && !Bun__StaticTier__hasNewTasks()
     }
 
     /// Whether the first timer does not wait for its deadline. See `EventLoopTimer::is_due_when_idle`.
@@ -512,7 +514,8 @@ impl All {
     }
 
     /// A static program has a heap of its own. Fires those in it that come before the first of this one.
-    fn fire_static_timeouts(&self, drain: &mut Drain) {
+    /// Returns `None` if the other timers are to wait for the next turn, behind the program's tasks.
+    fn fire_static_timeouts(&self, drain: &mut Drain) -> Option<()> {
         while let Some(due) = Bun__StaticTier__firstTimeout() {
             let started = *drain.started.get_or_insert_with(|| {
                 drain.now = Timespec::now(TimespecMockMode::ForceRealTime);
@@ -524,15 +527,22 @@ impl All {
             let limit = started.add_ms(early).ns();
             let limit = first.map_or(limit, |it| limit.min(it.ns()));
             let Some(spare) = limit.checked_sub(due.get()) else {
-                return;
+                break;
             };
-            Bun__StaticTier__fireTimeouts(spare);
+            if Bun__StaticTier__fireTimeouts(spare) {
+                let vm = VirtualMachine::get();
+                let has_failed = vm.unhandled_error_counter.get() > 0;
+                if Bun__StaticTier__putTasksFirst(vm.event_loop().waiting_count(), has_failed) {
+                    return None;
+                }
+            }
         }
+        Some(())
     }
 
     /// Pop the next due timer.
     fn next(&self, drain: &mut Drain) -> Option<*mut EventLoopTimer> {
-        self.fire_static_timeouts(drain);
+        self.fire_static_timeouts(drain)?;
         // SAFETY: peek returns a live heap node
         let first = unsafe { &*self.timers.peek()? };
         let started = *drain.started.get_or_insert_with(|| {
@@ -711,7 +721,8 @@ fn fold_timer(
 unsafe extern "C" {
     safe fn Bun__StaticTier__expectTimeouts(has_failed: bool);
     safe fn Bun__StaticTier__firstTimeout() -> Option<core::num::NonZeroU64>;
-    safe fn Bun__StaticTier__fireTimeouts(spare_ns: u64);
+    safe fn Bun__StaticTier__fireTimeouts(spare_ns: u64) -> bool;
+    safe fn Bun__StaticTier__putTasksFirst(waiting: usize, has_failed: bool) -> bool;
     safe fn Bun__StaticTier__runImmediates(
         is_first: bool,
         is_alive: bool,
@@ -722,6 +733,7 @@ unsafe extern "C" {
     pub(crate) safe fn Bun__StaticTier__hasNewTasks() -> bool;
     safe fn Bun__StaticTier__postTasks() -> bool;
     pub(crate) safe fn Bun__StaticTier__afterPoll();
+    pub(crate) safe fn Bun__StaticTier__afterTimers();
 }
 
 /// Behind the immediates, queues the new tasks of a static program. Unless something else is waiting for the next turn,

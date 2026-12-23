@@ -141,12 +141,7 @@ class Deflation {
   }
 }
 
-function inBackground(f, time) {
-  const context = $sys.context();
-  $sys.setContext(undefined);
-  const timer = setTimeout(f, Math.ceil(time)).unref();
-  return ($sys.setContext(context), timer);
-}
+const inBackground = (f, time) => $prelude.afterInBackground(f, Math.ceil(time), false);
 /** A connection, and the handlers of its events. */
 class Link {
   user;
@@ -170,12 +165,8 @@ class Link {
       this.#deferred.push([name, value]);
       $prelude.soon(() => this.#hear(...this.#deferred.shift()));
     };
-    this.socket = connect(options, {
-      open: pass("open"),
-      data: pass("data"),
-      drain: pass("drain"),
-      close: pass("close"),
-    });
+    const handlers = { open: pass("open"), data: pass("data"), drain: pass("drain"), close: pass("close") };
+    this.socket = connect(options, handlers, true);
     links.add(this);
   }
   #hear(name, value) {
@@ -258,7 +249,7 @@ function preconnect(plan) {
   if (tls === undefined || proxyFor(plan)) return;
   const key = keyOf(plan, tls);
   const link = new Link(key, tls?.context, { host: url.hostname, port: portOf(url), tls, sessionKey: key });
-  const timer = setTimeout(closerOf(link), pool.lifetime).unref();
+  const timer = inBackground(closerOf(link), pool.lifetime);
   function hear(event) {
     clearTimeout(timer);
     event === "open" ? link.rest(pool, pool.lifetime) : link.close();

@@ -40,7 +40,7 @@ class Delays {
   enable() {
     if (this.#timer) return false;
     this.#last = undefined;
-    this.#timer = $prelude.setInterval(() => this.#sample(), this.#resolution).unref();
+    this.#timer = $prelude.afterInBackground(() => this.#sample(), this.#resolution, true);
     return true;
   }
   disable() {

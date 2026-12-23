@@ -87,6 +87,7 @@ class Connection {
   #stage = "lookup";
   #tls;
   #name;
+  #isOfFetch;
   #sendsProbes;
   #namesRefusals;
   #sessionKey;
@@ -100,7 +101,8 @@ class Connection {
   #next;
   /** Starts again. That is only done once, and before "open". */
   #redial;
-  constructor({ host = "localhost", port, path, tls, sendsProbes = true, namesRefusals = true, sessionKey }, handlers) {
+  constructor({ host = "localhost", port, path, tls, sendsProbes = true, namesRefusals = true, sessionKey }, handlers, isOfFetch) {
+    this.#isOfFetch = isOfFetch;
     [this.#sendsProbes, this.#namesRefusals, this.#sessionKey] = [sendsProbes, namesRefusals, sessionKey];
     this.handlers = handlers;
     this.host = withoutBrackets(host);
@@ -164,6 +166,7 @@ class Connection {
     const fd = $sys.socketConnect(addresses.shift(), port);
     const channel = fd >= 0 && new Channel(fd, { onOpen, onClose }, true);
     if (!channel) return onClose(fd);
+    if (this.#isOfFetch) channel.watch.inBackground().isOfThread = true;
     (this.#attempts.add(channel), channel.hold(this.#isHeld));
     if (addresses.length) this.#timer = setTimeout((this.#next = next), ATTEMPT_DELAY).unref();
   }
@@ -297,4 +300,4 @@ class Connection {
   }
 }
 
-module.exports = { connect: (options, handlers) => new Connection(options, handlers), contextFor };
+module.exports = { connect: (options, handlers, isOfFetch) => new Connection(options, handlers, isOfFetch), contextFor };

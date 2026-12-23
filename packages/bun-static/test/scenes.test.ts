@@ -55,6 +55,12 @@ describe.concurrent.skipIf(!hasTier)("as in Bun", () => {
     return compare("tasks.mjs", flags, product(seeds(8), scenes, ["never", "first", "started", "finished"]));
   });
 
+  test("a top level that waits for nothing", async () => {
+    using server = Bun.serve({ port: 0, idleTimeout: 0, fetch: () => new Response("text") });
+    const kinds = ["idle connection", "unread body", "early connection", "monitor", "garbage", "timeout", "settled"];
+    await compare("unsettled.mjs", PARTS, product(kinds, ["never", "first", "last"], [server.url]));
+  });
+
   test("getters that change what is being cloned", () =>
     compare("clones.mjs", PARTS, product(["clone", "serialize", "engine", "transfer", "port"], [0, 1, 2])));
 

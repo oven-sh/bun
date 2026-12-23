@@ -4,6 +4,7 @@
 //! Every string that `postcss` stores is built from consecutive tokens, so here it's a range of the text.
 
 use super::Parser as Syntax;
+use super::misc::ends_with_unescaped_backslash;
 use crate::syntax_error::{Message, Rejected, Rejection, SyntaxError};
 use crate::text::{self, ByteSet};
 
@@ -181,6 +182,28 @@ static WORD_END: ByteSet = ByteSet::new(b"\t\n\x0C\r !\"#'():;@[\\]{}/");
 static SCSS_WORD_END: ByteSet = ByteSet::new(b",\t\n\x0C\r !\"#'():;@[\\]{}/");
 
 impl<'a> Tokenizer<'a> {
+    fn new(css: &'a [u8], syntax: Syntax, pos: usize, shift: usize) -> Self {
+        Tokenizer {
+            css,
+            syntax,
+            rejection: Rejection::default(),
+            pos,
+            shift,
+            buffer: Vec::new(),
+            returned: Vec::new(),
+            last_bad_paren: None,
+            next_close: None,
+        }
+    }
+
+    /// Continues at `pos`, which is not before the last `(` examined.
+    fn restart(&mut self, pos: usize) {
+        self.pos = pos;
+        self.buffer.clear();
+        self.returned.clear();
+        self.last_bad_paren = None;
+    }
+
     fn end_of_file(&self) -> bool {
         self.returned.is_empty() && self.pos >= self.css.len()
     }
@@ -522,6 +545,8 @@ pub(crate) struct Node {
     pub(crate) params: Range,
     /// `params`, if it differs from `raws.params.raw`.
     pub(crate) clean_params: Option<Box<[u8]>>,
+    /// At-rule: everything before the `;`, `{` or `}`, if `postcss-less` ends the at-rule somewhere else.
+    pub(crate) head: Range,
     /// Flags added by `postcss-less`.
     pub(crate) extend: bool,
     pub(crate) mixin: bool,
@@ -566,6 +591,10 @@ struct Parser<'a> {
     /// Reused buffer for a statement's tokens.
     token_buffer: Vec<Token>,
     placeholder: Placeholder,
+    /// The offset after the last result of `end_for_less`. Looking again before it could take quadratic time.
+    looked_ahead_until: u32,
+    /// Cache for `has_unopened_bracket_after`: the offset of the last one, or 0.
+    last_unopened_bracket: Option<u32>,
 }
 
 /// How to parse `@prettier-placeholder-1-id`, which replaces a `${}` of a JavaScript template, at the start of a
@@ -588,6 +617,102 @@ fn is_placeholder(name: &[u8]) -> bool {
 /// True for the at-rules whose params are media queries.
 pub(crate) fn is_media_at_rule(name: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b"media") || name.eq_ignore_ascii_case(b"custom-media")
+}
+
+fn text_before(css: &[u8], offset: u32) -> &[u8] {
+    css.get(..offset as usize).unwrap_or_default()
+}
+
+/// True if `token` has a `//` that isn't in a `url()`. `brackets` are the open ones.
+fn has_slashes_outside_of_url(css: &[u8], token: Token, brackets: &[(u8, u32)]) -> bool {
+    let is_name = |it: &u8| {
+        it.is_ascii_alphanumeric()
+            || !it.is_ascii()
+            || matches!(it, b'-' | b'_' | b'.' | b'#' | b'@')
+    };
+    token.kind == TokenKind::Word
+        && bun_core::strings::contains(token.range.of(css), b"//")
+        && !(brackets.last())
+            .and_then(|&(_, at)| text_before(css, at).split_last_chunk::<3>())
+            .is_some_and(|(before, name)| {
+                name.eq_ignore_ascii_case(b"url") && !before.last().is_some_and(is_name)
+            })
+}
+
+/// True if `token` has the `//` of a Less comment, which `postcss-less` reads as code, unlike `http://a` and `\//`.
+fn starts_less_comment(css: &[u8], token: Token, brackets: &[(u8, u32)]) -> bool {
+    let before = text_before(css, token.range.start);
+    let is_scheme = |it: &[u8]| {
+        it.last().is_some_and(u8::is_ascii_alphabetic)
+            && it
+                .iter()
+                .rfind(|it| !it.is_ascii_alphanumeric() && **it != b'-')
+                != Some(&b'@')
+    };
+    has_slashes_outside_of_url(css, token, brackets)
+        && !ends_with_unescaped_backslash(before)
+        && !(matches!(token.range.of(css), [b'/', b'/', _, ..])
+            && before.strip_suffix(b":").is_some_and(is_scheme))
+}
+
+/// Iterates over the `;`, `{`, `}`, `)` and `]` outside of brackets. `brackets` are the open ones.
+fn punctuation(
+    mut tokenizer: Tokenizer<'_>,
+    mut brackets: Vec<(u8, u32)>,
+    skips_comments: bool,
+) -> impl Iterator<Item = Token> {
+    let css = tokenizer.css;
+    std::iter::from_fn(move || {
+        loop {
+            let token = tokenizer.next_token(false).ok()??;
+            let at = token.range.start;
+            match token.kind {
+                _ if skips_comments && starts_less_comment(css, token, &brackets) => tokenizer
+                    .restart(bun_core::strings::index_of_char_pos(
+                        css,
+                        b'\n',
+                        at as usize,
+                    )?),
+                TokenKind::Control(b'(') => brackets.push((b')', at)),
+                TokenKind::Control(b'[') => brackets.push((b']', at)),
+                TokenKind::Control(b'{') if text_before(css, at).ends_with(b"@") => {
+                    brackets.push((b'}', at))
+                }
+                TokenKind::Control(it) if brackets.last().is_some_and(|last| last.0 == it) => {
+                    brackets.pop();
+                }
+                TokenKind::Control(it) if it != b':' && brackets.is_empty() => return Some(token),
+                _ => {}
+            }
+        }
+    })
+}
+
+/// True if the text between `semicolon`, which is in a `//` comment, and the `{` of a query, which `css` ends with, can
+/// be read as comments and a selector without harm.
+fn is_followed_by_selector(css: &[u8], semicolon: Token) -> bool {
+    use bun_core::strings::{index_of, index_of_char_usize};
+    let line_len = |text: &[u8]| index_of_char_usize(text, b'\n').unwrap_or(text.len());
+    let mut rest = css.get(semicolon.range.end as usize..).unwrap_or_default();
+    if !matches!(rest[..line_len(rest)].trim_ascii(), [] | [b'/', b'/', ..]) {
+        return false;
+    }
+    loop {
+        rest = rest.trim_ascii_start();
+        let len = match rest {
+            [b'/', b'/', ..] => line_len(rest),
+            [b'/', b'*', after @ ..] => index_of(after, b"*/").map_or(rest.len(), |it| it + 4),
+            _ => break,
+        };
+        rest = &rest[len..];
+    }
+    let tokenizer = Tokenizer::new(css, Syntax::Less, css.len() - rest.len(), 0);
+    // `@aB` and `@a[b]` would be printed like at-rules: `@ab`, `@a [b]`.
+    rest != b"{"
+        && (!rest.starts_with(b"@") || rest.starts_with(b"@{"))
+        && punctuation(tokenizer, Vec::new(), false)
+            .find(|it| !it.is(b')') && !it.is(b']'))
+            .is_some_and(|it| it.range.end as usize == css.len())
 }
 
 /// `/^:(\s+)?/`: the start of a Less variable's params that isn't part of its `value`.
@@ -859,13 +984,23 @@ impl<'a> Parser<'a> {
         let is_media = is_media_at_rule(self.texts.of(name));
         // In a `//` comment, which `postcss-less` reads as code: the number of brackets that were open before it.
         let mut open_before_comment: Option<usize> = None;
+        // Calls of mixins and `each` get here too.
+        let is_less_at_rule =
+            self.syntax == Syntax::Less && text_before(self.css, name.start).ends_with(b"@");
+        let mut end_for_less = None;
 
         while !self.tokenizer.end_of_file() {
-            let token = self
+            let mut token = self
                 .tokenizer
                 .next_token(false)?
                 .ok_or_else(|| self.at_end())?;
             let (text, at) = (self.text_of(token), token.range.start);
+            if is_less_at_rule
+                && name.start >= self.looked_ahead_until
+                && starts_less_comment(self.css, token, &brackets)
+            {
+                end_for_less = self.end_for_less(at, brackets.clone());
+            }
             match token.kind {
                 TokenKind::Control(b'(') => brackets.push((b')', at)),
                 TokenKind::Control(b'[') => brackets.push((b']', at)),
@@ -877,13 +1012,13 @@ impl<'a> Parser<'a> {
                     brackets.pop();
                 }
                 // `postcss-scss` ends an unclosed `url(` at the end of the file.
-                TokenKind::Brackets if self.syntax == Syntax::Scss && !text.ends_with(b")") => {
+                TokenKind::Brackets if token.last == Some(self.css.len() as u32) => {
                     brackets.push((b')', at))
                 }
                 TokenKind::Word
                     if is_media
                         && self.syntax == Syntax::Less
-                        && bun_core::strings::contains(text, b"//") =>
+                        && has_slashes_outside_of_url(self.css, token, &brackets) =>
                 {
                     open_before_comment.get_or_insert(brackets.len());
                 }
@@ -894,6 +1029,17 @@ impl<'a> Parser<'a> {
                     brackets.truncate(open_before_comment.take().unwrap_or(0));
                 }
                 _ => {}
+            }
+            if let Some(end) = end_for_less
+                && self.is_misread(name, token, end, !brackets.is_empty())
+            {
+                self.node(id).head = Range {
+                    start: name.start.saturating_sub(1),
+                    end: end.range.start,
+                };
+                self.tokenizer.restart(end.range.end as usize);
+                brackets.clear();
+                token = end;
             }
             if brackets.is_empty() {
                 if token.is(b';') {
@@ -967,6 +1113,57 @@ impl<'a> Parser<'a> {
             self.open(id);
         }
         Ok(())
+    }
+
+    fn punctuation_for_less(
+        &self,
+        pos: u32,
+        brackets: Vec<(u8, u32)>,
+    ) -> impl Iterator<Item = Token> + 'a {
+        let shift = self.tokenizer.shift;
+        punctuation(
+            Tokenizer::new(self.css, Syntax::Less, pos as usize, shift),
+            brackets,
+            true,
+        )
+    }
+
+    /// Returns the `;`, `{` or `}` that ends the at-rule that `pos` is in, if `//` starts a comment.
+    #[cold]
+    fn end_for_less(&mut self, pos: u32, brackets: Vec<(u8, u32)>) -> Option<Token> {
+        let end =
+            (self.punctuation_for_less(pos, brackets)).find(|it| !it.is(b')') && !it.is(b']'));
+        self.looked_ahead_until = end.map_or(u32::MAX, |it| it.range.end);
+        end
+    }
+
+    /// True if a `)` or a `]` after `pos` can only belong to a bracket after a `//`, which Less then takes for text.
+    #[cold]
+    fn has_unopened_bracket_after(&mut self, pos: u32) -> bool {
+        let last = self.last_unopened_bracket.unwrap_or_else(|| {
+            (self.punctuation_for_less(pos, Vec::new()))
+                .filter(|it| it.is(b')') || it.is(b']'))
+                .last()
+                .map_or(0, |it| it.range.start)
+        });
+        self.last_unopened_bracket = Some(last);
+        last >= pos
+    }
+
+    /// True if `token` shows that `postcss-less` misses `end`, the result of `end_for_less`.
+    fn is_misread(&mut self, name: Range, token: Token, end: Token, is_in_brackets: bool) -> bool {
+        if is_in_brackets {
+            // Prettier prints `@a: b // (c⏎; .d:hover {}` as `@a: b // (c⏎; .d: hover{}`.
+            return token.range == end.range && !self.has_unopened_bracket_after(end.range.end);
+        }
+        // Prettier prints `@media a // b; c⏎{}` as `@media a // b;⏎c {}`. Less takes some `//` for text in the params
+        // of other at-rules.
+        matches!(token.kind, TokenKind::Control(b';' | b'{' | b'}'))
+            && token.range.start < end.range.start
+            && end.is(b'{')
+            && matches!(self.texts.of(name), b"media" | b"container")
+            && !(token.is(b';')
+                && is_followed_by_selector(text_before(self.css, end.range.end), token))
     }
 
     fn other(&mut self, start: Token) -> Result<(), Rejected> {
@@ -1630,11 +1827,8 @@ impl<'a> Parser<'a> {
             node.text = text;
             // From here on, `postcss-less` counts offsets from the start of the remaining text.
             if let Some(pos) = remaining_input {
-                self.tokenizer.pos = pos;
+                self.tokenizer.restart(pos);
                 self.tokenizer.shift = pos;
-                self.tokenizer.buffer.clear();
-                self.tokenizer.returned.clear();
-                self.tokenizer.last_bad_paren = None;
             }
             return Ok(true);
         }
@@ -1693,17 +1887,7 @@ fn parse_from(
             is_in_order: syntax != Syntax::Less,
         },
         syntax,
-        tokenizer: Tokenizer {
-            css,
-            syntax,
-            rejection: Rejection::default(),
-            pos,
-            shift: 0,
-            buffer: Vec::new(),
-            returned: Vec::new(),
-            last_bad_paren: None,
-            next_close: None,
-        },
+        tokenizer: Tokenizer::new(css, syntax, pos, 0),
         nodes: Vec::with_capacity((css.len() - pos.min(css.len())) / 32 + 1),
         current: 0,
         last_node: 0,
@@ -1713,6 +1897,8 @@ fn parse_from(
         is_custom_property_set,
         token_buffer: Vec::new(),
         placeholder,
+        looked_ahead_until: 0,
+        last_unopened_bracket: None,
     };
     parser.nodes.push(Node {
         has_block: true,

@@ -1,8 +1,9 @@
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isGlibc, isLinux, isWindows, tempDir } from "harness";
 import { cpSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { bothWays, bothWaysIn, plainAndBeside, run, say, warnings } from "./harness/embedded-files";
+import { cCompiler, without } from "./harness/capabilities";
+import { bothWays, bothWaysIn, plainAfterBuild, plainAndBeside, run, say, warnings } from "./harness/embedded-files";
 import { describe, test } from "./supported";
 
 describe.concurrent("files that are embedded without --asset", () => {
@@ -1629,4 +1630,121 @@ console.log(require(data ?? path.join(import.meta.dirname, "e.json")).name);
     expect(compiled).toEqual(plain);
     expect(warnings(built)).toEqual([]);
   }, 120_000);
+
+  test.skipIf(!isGlibc || !!without("C compiler"))("getcwd() is called once for each relative path", async () => {
+    using dir = tempDir("aot-asks-for-working-directory", {
+      "shim.c": `#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+char *getcwd(char *buffer, size_t size) {
+  dprintf(1, " getcwd");
+  return ((char *(*)(char *, size_t))dlsym(RTLD_NEXT, "getcwd"))(buffer, size);
+}
+int access(const char *path, int mode) {
+  dprintf(1, " access");
+  return ((int (*)(const char *, int))dlsym(RTLD_NEXT, "access"))(path, mode);
+}
+`,
+      "app/main.mjs": `import fs from "node:fs";
+const cwd = process.cwd();
+fs.writeSync(1, "\\nexists");
+fs.existsSync("none");
+fs.writeSync(1, "\\nstat");
+fs.statSync("none", { throwIfNoEntry: false });
+fs.writeSync(1, "\\nrelative");
+fs.renameSync("a.txt", "b.txt");
+fs.writeSync(1, "\\nabsolute");
+fs.renameSync(cwd + "/b.txt", cwd + "/a.txt");
+fs.writeSync(1, "\\nrmdir");
+fs.rmdirSync("folder");
+fs.writeSync(1, "\\n");
+`,
+      "work/a.txt": "",
+      "work/folder": {},
+    });
+    const [app, work, shim, outfile] = ["app", "work", "shim.so", "built.exe"].map(it => join(String(dir), it));
+    const built = await Promise.all([
+      run(app, [bunExe(), "build", "--compile", "--aot", "./main.mjs", "--outfile", outfile]),
+      run(String(dir), [cCompiler!, "-shared", "-fPIC", "-o", shim, "shim.c", "-ldl"]),
+    ]);
+    expect(built).toMatchObject([{ exitCode: 0 }, { exitCode: 0 }]);
+    const LD_PRELOAD = bunEnv.LD_PRELOAD ? `${shim}:${bunEnv.LD_PRELOAD}` : shim;
+    const { stdout, exitCode } = await run(work, [outfile], { ...bunEnv, LD_PRELOAD });
+    // The first line is what the start has asked.
+    expect(stdout.split("\n").slice(1, -1)).toEqual([
+      "exists access getcwd",
+      "stat getcwd",
+      "relative getcwd getcwd",
+      "absolute",
+      "rmdir getcwd",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.skipIf(isWindows)("a rename of the working directory is followed", async () => {
+    using dir = tempDir("aot-renames-working-directory", {
+      "app/main.mjs": `import { start } from "store"; start();`,
+      "app/node_modules/store/package.json": `{ "name": "store", "version": "1.0.0", "exports": "./index.mjs" }`,
+      "app/node_modules/store/below.cjs": `exports.below = name => require("node:path").join(__dirname, name);`,
+      "app/node_modules/store/index.mjs": `import fs from "node:fs";
+import path from "node:path";
+import { below } from "./below.cjs";
+${say}
+const show = name => {
+  say(name, () => fs.readFileSync(path.join(import.meta.dirname, name, "file.txt"), "utf8"));
+  say(name, () => fs.readFileSync(below(name + "/file.txt"), "utf8"));
+};
+export const start = () => {
+  const away = fs.mkdtempSync(path.resolve(below(""), "../../../away-"));
+  for (const [name, renamed] of [["a", "other"], ["b", "b"]]) {
+    show(name);
+    process.chdir(below(name));
+    fs.renameSync("../" + name, path.join(away, renamed));
+    show(name);
+    fs.writeFileSync("file.txt", "second");
+    fs.renameSync("../" + renamed, path.relative(path.join(away, renamed), below(name)));
+    show(name);
+  }
+};
+`,
+      "app/node_modules/store/a/file.txt": "first",
+      "app/node_modules/store/b/file.txt": "first",
+    });
+    const { plain, compiled } = await plainAndBeside(String(dir));
+    const lines = (name: string) => ["first", "ENOENT", "second"].map(it => `${name} ${it}\n`.repeat(2)).join("");
+    expect(plain).toEqual({ stdout: lines("a") + lines("b"), stderr: "", exitCode: 0 });
+    expect(compiled).toEqual(plain);
+  });
+
+  test.skipIf(isWindows)("a removal of the working directory is followed", async () => {
+    using dir = tempDir("aot-removes-working-directory", {
+      "app/main.mjs": `import store from "store"; store.start();`,
+      "app/node_modules/store/package.json": `{ "name": "store", "version": "1.0.0", "main": "index.cjs" }`,
+      "app/node_modules/store/index.cjs": `const fs = require("node:fs"), path = require("node:path");
+${say}
+const show = name => {
+  say(name, () => fs.readFileSync(path.join(__dirname, name, "file.txt"), "utf8"));
+  say(name, () => fs.existsSync(path.join(__dirname, name)));
+};
+exports.start = () => {
+  show("a");
+  process.chdir(path.join(__dirname, "a"));
+  fs.rmSync("file.txt", { force: true });
+  fs.rmdirSync("../a");
+  show("a");
+
+  show("b");
+  process.chdir(path.join(__dirname, "b"));
+  fs.rmSync("../b", { recursive: true });
+  show("b");
+};
+`,
+      "app/node_modules/store/a/file.txt": "first",
+      "app/node_modules/store/b/file.txt": "first",
+    });
+    const { plain, compiled } = await plainAfterBuild(String(dir), "node_modules/store/a", "node_modules/store/b");
+    const lines = (name: string) => ["first", "true", "ENOENT", "false"].map(it => `${name} ${it}\n`).join("");
+    expect(plain).toEqual({ stdout: lines("a") + lines("b"), stderr: "", exitCode: 0 });
+    expect(compiled).toEqual(plain);
+  });
 });

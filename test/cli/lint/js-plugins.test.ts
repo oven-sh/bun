@@ -1653,6 +1653,41 @@ describe.concurrent("bun lint with JavaScript plugins", () => {
   );
 
   test(
+    "doesn't run the config file again for a plugin that it makes of other plugins' rules",
+    async () => {
+      const { stdout, stderr, exitCode } = await lint(
+        {
+          "eslint.config.mjs": `
+          import demo from "./plugin.mjs";
+          import other from "./other.cjs";
+          console.error("The configuration file runs.");
+          export default [{
+            plugins: { local: { rules: { ...demo.rules, ...other.rules } } },
+            rules: { "local/no-foo": "error", "local/no-bar": "error" },
+          }];`,
+          "plugin.mjs": noFoo,
+          "other.cjs": `
+          const create = context => ({ "Identifier[name='bar']"(node) { context.report({ node, message: "No bar." }); } });
+          module.exports = { rules: { "no-bar": { create } } };`,
+          "a.js": "foo;\nbar;\n",
+        },
+        ["-f", "unix", "--timing", "a.js"],
+      );
+      expect(stdout).toMatchInlineSnapshot(`
+        "<dir>/a.js:1:1: No foo in a ExpressionStatement. [Error/local/no-foo]
+        <dir>/a.js:2:1: No bar. [Error/local/no-bar]
+
+        2 problems"
+      `);
+      // Output from the process that evaluates the config file isn't shown.
+      expect(stderr).not.toContain("The configuration file runs.");
+      expect(stderr).toContain("JavaScript: 1 engines loaded 2 modules, ");
+      expect(exitCode).toBe(1);
+    },
+    timeout,
+  );
+
+  test(
     "an engine runs the config file for files that need a plugin defined only in that file",
     async () => {
       const files: Record<string, string> = {

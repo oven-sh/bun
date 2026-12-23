@@ -1982,7 +1982,7 @@ impl<'l> Loader<'l> {
             self.add_unsupported(Unsupported::UnknownRules {
                 plugin: plugin.to_vec(),
                 rules: rules.into_iter().map(<[u8]>::to_vec).collect(),
-                file: file.map(<[u8]>::to_vec),
+                file: file.map(|it| paths::relative(self.cwd(), it)),
             });
         }
     }

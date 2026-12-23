@@ -1418,6 +1418,21 @@ describe("Bun.Image", () => {
       expect(h).toBe(8);
     });
 
+    test("a width-only resize keeps the requested width", async () => {
+      const src = makePng(100, 66, (x, y) => [x & 255, y & 255, 0, 255]);
+      for (const [width, height] of [
+        [30, 20],
+        [34, 22],
+        [25, 17],
+      ] as const) {
+        for (const options of [undefined, { fit: "inside" } as const]) {
+          const out = await new Bun.Image(src).resize(width, undefined, options).png().bytes();
+          const { w, h } = decodePngRaw(out);
+          expect({ w, h }).toEqual({ w: width, h: height });
+        }
+      }
+    });
+
     test("modulate({saturation:0}) greyscales: R=G=B per pixel", async () => {
       const out = await new Bun.Image(cornersPng).modulate({ saturation: 0 }).png().bytes();
       const { data } = decodePngRaw(out);

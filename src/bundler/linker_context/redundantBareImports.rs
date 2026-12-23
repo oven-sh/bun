@@ -306,42 +306,58 @@ impl RedundantBareImports {
 
         // A file that prints nothing has no chunk, and a chunk that runs nothing is not in the
         // list of an entry point that uses nothing of it. What a file of either loads counts as
-        // loaded by the files that load it. Each chunk passes such a file once. The file of an
-        // entry point is never one: the linker gives it a part.
+        // loaded by the files that load it. Each chunk passes such a file once, and what the
+        // file loads is read once. The file of an entry point is never one: the linker gives it
+        // a part.
         let mut bare_importers: Vec<(u32, u32)> = Vec::new();
         let mut passed_for = vec![u32::MAX; chunk_of_file.len()];
         let mut paired_for = vec![u32::MAX; count];
         let mut passed: Vec<u32> = Vec::new();
+        let mut loaded_at = vec![(u32::MAX, 0u32); chunk_of_file.len()];
+        let mut loaded: Vec<u32> = Vec::new();
         for (chunk_index, chunk) in chunks.iter().enumerate() {
             let chunk::Content::Javascript(js) = &chunk.content else {
                 continue;
             };
             let importer = chunk_index as u32;
             let printed = &js.imports_from_other_chunks;
-            passed.extend_from_slice(chunk.files_with_parts_in_chunk.keys());
-            while let Some(loader) = passed.pop() {
-                c.for_each_file_loaded_by(loader, |other_file| {
-                    let other = chunk_of_file[other_file as usize];
-                    let passes = if other == u32::MAX {
-                        true
-                    } else if other == importer
-                        || printed.get(&other).is_some_and(|it| !it.is_empty())
-                    {
-                        false
-                    } else {
-                        if core::mem::replace(&mut paired_for[other as usize], importer) != importer
-                        {
-                            bare_importers.push((other, importer));
-                        }
-                        inert.is_set(other as usize)
-                    };
-                    if passes
-                        && core::mem::replace(&mut passed_for[other_file as usize], importer)
-                            != importer
-                    {
+            let mut passes = |other_file: u32| {
+                let other = chunk_of_file[other_file as usize];
+                let passes = if other == u32::MAX {
+                    true
+                } else if other == importer || printed.get(&other).is_some_and(|it| !it.is_empty())
+                {
+                    false
+                } else {
+                    if core::mem::replace(&mut paired_for[other as usize], importer) != importer {
+                        bare_importers.push((other, importer));
+                    }
+                    inert.is_set(other as usize)
+                };
+                passes
+                    && core::mem::replace(&mut passed_for[other_file as usize], importer)
+                        != importer
+            };
+            for &file in chunk.files_with_parts_in_chunk.keys() {
+                c.for_each_file_loaded_by(file, |other_file| {
+                    if passes(other_file) {
                         passed.push(other_file);
                     }
                 });
+            }
+            while let Some(file) = passed.pop() {
+                if loaded_at[file as usize].0 == u32::MAX {
+                    let start = loaded.len() as u32;
+                    c.for_each_file_loaded_by(file, |other_file| loaded.push(other_file));
+                    loaded_at[file as usize] = (start, loaded.len() as u32);
+                }
+                let (start, end) = loaded_at[file as usize];
+                for at in start..end {
+                    let other_file = loaded[at as usize];
+                    if passes(other_file) {
+                        passed.push(other_file);
+                    }
+                }
             }
         }
 

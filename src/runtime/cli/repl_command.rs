@@ -53,6 +53,10 @@ impl ReplCommand {
             )?;
         }
 
+        if ctx.debug.run_in_bun {
+            crate::cli::run_command::RunCommand::node_shim_before_boot(ctx);
+        }
+
         jsc::initialize(jsc::InitializeOptions {
             eval_mode: true,
             ..Default::default()

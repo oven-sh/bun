@@ -392,6 +392,19 @@ impl Drop for TemporaryCopy {
     }
 }
 
+use bun_dotenv::env_loader::NODE_ALIAS_DIR_PREFIX;
+
+/// What [`RunCommand::create_fake_temporary_node_executable`] did.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NodeAlias {
+    /// The directory of the alias is at the end of `path`.
+    Appended,
+    /// This process runs as the alias, or through the one of the bun that started it. `path` is unchanged.
+    Inherited,
+    /// There is no alias. `path` is unchanged.
+    Unavailable,
+}
+
 /// Canonical `PRETEND_TO_BE_NODE` flag.
 /// Set once during single-threaded startup by `Command::which()`
 /// in `bun_runtime::cli` when argv[0] basename == "node"; read by both the
@@ -431,7 +444,10 @@ impl RunCommand {
         };
         static DIR: std::sync::OnceLock<bun_core::ZBox> = std::sync::OnceLock::new();
         DIR.get_or_init(|| {
-            bun_core::ZBox::from_bytes(format!("{TMP}/bun-node-{}{SUFFIX}", bun_sys::c::getuid()))
+            bun_core::ZBox::from_bytes(format!(
+                "{TMP}/{NODE_ALIAS_DIR_PREFIX}-{}{SUFFIX}",
+                bun_sys::c::getuid()
+            ))
         })
     }
 
@@ -449,13 +465,13 @@ impl RunCommand {
         use bun_sys::windows as win;
 
         const TEMP_DIR_NAME: &str = if bun_core::env::IS_DEBUG {
-            "bun-node-debug"
+            const_format::concatcp!(NODE_ALIAS_DIR_PREFIX, "-debug")
         } else if bun_core::env::GIT_SHA_SHORT.is_empty() {
-            "bun-node"
+            NODE_ALIAS_DIR_PREFIX
         } else {
-            const_format::concatcp!("bun-node-", bun_core::env::GIT_SHA_SHORT)
+            const_format::concatcp!(NODE_ALIAS_DIR_PREFIX, "-", bun_core::env::GIT_SHA_SHORT)
         };
-        const BESIDE_EXE_DIR_NAME: &str = "bun-node";
+        const BESIDE_EXE_DIR_NAME: &str = NODE_ALIAS_DIR_PREFIX;
 
         // The case of a drive letter varies.
         fn drive(path: &[u16]) -> Option<u16> {
@@ -485,7 +501,8 @@ impl RunCommand {
         } else {
             let exe_dir = bun_paths::dirname(image_path)?;
             // In a nested `bun run` the process is the `bun.exe` link, which is in the directory.
-            let is_in_dir = bun_paths::basename(exe_dir) == bun_core::w!("bun-node");
+            let is_in_dir = (bun_paths::basename(exe_dir).iter().copied())
+                .eq(BESIDE_EXE_DIR_NAME.bytes().map(u16::from));
             (exe_dir, if is_in_dir { "" } else { BESIDE_EXE_DIR_NAME })
         };
 
@@ -539,7 +556,7 @@ impl RunCommand {
     /// `node` + `bun` inside a temp dir and prepends that dir to `path`.
     ///
     /// `#[cold]`: only reached on the `bun run <script>` / lifecycle-script
-    /// slow path, never on plain `bun foo.js` startup. Forcing it into
+    /// slow path and with `--bun`, never on plain `bun foo.js` startup. Forcing it into
     /// `.text.unlikely.*` keeps it out of the hot fault-around windows that
     /// the startup/dot benches page in (belt-and-suspenders alongside
     /// `startup.order` regen — survives mangling-hash drift).
@@ -547,16 +564,25 @@ impl RunCommand {
     pub fn create_fake_temporary_node_executable(
         path: &mut Vec<u8>,
         optional_bun_path: &mut &[u8],
-    ) -> Result<(), crate::Error> {
+    ) -> NodeAlias {
         // If we are already running as "node", the path should exist
         if PRETEND_TO_BE_NODE.load(core::sync::atomic::Ordering::Relaxed) {
-            return Ok(());
+            return NodeAlias::Inherited;
         }
 
         #[cfg(not(windows))]
         {
             let argv0: &ZStr = bun_core::argv().get(0).unwrap_or(bun_core::zstr!("bun"));
             let dir = Self::bun_node_dir();
+            let unavailable = || {
+                bun_core::run_once! {{
+                    bun_core::warn!(
+                        "failed to create <b>node<r> alias in {}, scripts that run <b>node<r> will not find it",
+                        bstr::BStr::new(dir.as_bytes()),
+                    );
+                }}
+                NodeAlias::Unavailable
+            };
 
             // PREFER `self_exe_path()` OVER `argv[0]`: on a nested `--bun`, the
             // OUTER bun prepends `BUN_NODE_DIR` to `PATH` and the INNER bun is
@@ -579,7 +605,7 @@ impl RunCommand {
                     *optional_bun_path = self_path.as_bytes();
                     self_path
                 }
-                result => {
+                _ => {
                     let argv0_bytes = argv0.as_bytes();
                     if argv0_bytes.starts_with(dir.as_bytes()) {
                         // `self_exe_path()` failed and `argv[0]` is the shim
@@ -587,18 +613,14 @@ impl RunCommand {
                         // the target would recreate the #30711 self-loop; the
                         // OUTER bun already planted working shims and PATH, so
                         // leave them untouched.
-                        return Ok(());
+                        return NodeAlias::Inherited;
                     }
                     if argv0_bytes.first() == Some(&b'/') {
                         *optional_bun_path = argv0_bytes;
                         argv0
                     } else {
-                        // No usable target — propagate the OS error when we
-                        // have one, otherwise leave PATH unmodified.
-                        return match result {
-                            Err(e) => Err(e.into()),
-                            Ok(_) => Ok(()),
-                        };
+                        // No usable target.
+                        return unavailable();
                     }
                 }
             };
@@ -618,9 +640,9 @@ impl RunCommand {
                             == bun_sys::FileKind::Directory
                             && st.st_uid == bun_sys::c::getuid()
                             && (st.st_mode as bun_sys::Mode) & 0o022 == 0 => {}
-                    _ => return Ok(()),
+                    _ => return unavailable(),
                 },
-                Err(_) => return Ok(()),
+                Err(_) => return unavailable(),
             }
 
             for dest in &links {
@@ -647,7 +669,7 @@ impl RunCommand {
                             let _ = bun_sys::unlink(dest);
                             replaced = true;
                         }
-                        Err(_) => return Ok(()),
+                        Err(_) => return unavailable(),
                     }
                 }
             }
@@ -664,7 +686,7 @@ impl RunCommand {
             // to the end of the path slice rather than the start.
             path.extend_from_slice(dir.as_bytes());
             path.push(bun_paths::DELIMITER);
-            Ok(())
+            NodeAlias::Appended
         }
 
         #[cfg(windows)]
@@ -674,10 +696,10 @@ impl RunCommand {
 
             // Non-fatal: PATH stays as it is.
             let Some(dir) = Self::windows_node_shim_dir() else {
-                return Ok(());
+                return NodeAlias::Unavailable;
             };
             let Ok(nt_dir) = bun_sys::nt_path(dir, bun_sys::Tag::link) else {
-                return Ok(());
+                return NodeAlias::Unavailable;
             };
 
             let image_path = win::exe_path_w();
@@ -763,7 +785,7 @@ impl RunCommand {
                                     bun_core::fmt::fmt_os_path(dir, Default::default()),
                                 );
                             }}
-                            return Ok(());
+                            return NodeAlias::Unavailable;
                         }
                     }
                 }
@@ -782,7 +804,7 @@ impl RunCommand {
             strings::to_utf8_append_to_list(path, dir);
             path.push(bun_paths::DELIMITER);
             let _ = optional_bun_path;
-            Ok(())
+            NodeAlias::Appended
         }
     }
 

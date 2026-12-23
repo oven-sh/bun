@@ -63,9 +63,7 @@ const isOpaque = x =>
   $prelude.isWasmInstance(x);
 /** Of an object that looks ordinary. */
 const hasLostPrototype = x =>
-  isOpaque(x) ||
-  !["Object", "Proxy"].includes($prelude.kindToPrint(x)) ||
-  require("./interfaces").isOfInterface(x);
+  isOpaque(x) || !["Object", "Proxy"].includes($prelude.kindToPrint(x)) || require("./interfaces").isOfInterface(x);
 const RECORDS = ["Dirent", "Stats", "BigIntStats", "StatFs", "BigIntStatFs"];
 /** Whether a class of the library has made it, in place of one whose objects are more than their properties. */
 function isOfNativeClass(x) {
@@ -105,11 +103,9 @@ const isIndex = key => `${key >>> 0}` === key && key !== "4294967295";
 const hasOnlyElements = x =>
   $prelude.isRegular(x) && $prelude.addedKeys(x).every(key => key === "length") && !includes.call(x, undefined);
 /** Its members may be elsewhere too, so the engine must not clone it by itself. */
-function isContainerOfEngine(x) {
-  if (!$prelude.isHost(x) || types.isProxy(x)) return false;
-  if (Array.isArray(x) || types.isMap(x) || types.isSet(x)) return true;
-  return (Object.getPrototypeOf(x) ?? Object.prototype) === Object.prototype && !(Symbol.toStringTag in x);
-}
+const isContainerOfEngine = x =>
+  $prelude.isHostRecord(x) ||
+  ($prelude.isHost(x) && !types.isProxy(x) && (Array.isArray(x) || types.isMap(x) || types.isSet(x)));
 /** Whether "copyOfError" runs no code of the program. */
 const isInertError = error =>
   ["name", "message", "stack"].every(key => {
@@ -144,19 +140,22 @@ class Copier {
   }
   #object(x) {
     if (uncloneable?.has(x) || $prelude.partsOfProxy(x)) throw refusal();
-    if ($prelude.isNative(x) && !(this.calls && isContainerOfEngine(x))) return this.#keep(x, this.#native(x));
+    if ($prelude.isNative(x)) {
+      if (!this.calls || !isContainerOfEngine(x)) return this.#keep(x, this.#native(x));
+      if ($prelude.isHostRecord(x)) return this.#properties(x, this.#keep(x, {}));
+    }
     if (Array.isArray(x)) return this.#array(x, this.#keep(x, Array(x.length)));
-    if (types.isMap(x)) {
+    const isBare = $prelude.isBare(x);
+    if (!isBare && types.isMap(x)) {
       const copy = this.#keep(x, new Map());
       Map.prototype.forEach.call(x, (value, key) => copy.set(this.copy(key), this.copy(value)));
       return this.#properties(x, copy);
     }
-    if (types.isSet(x)) {
+    if (!isBare && types.isSet(x)) {
       const copy = this.#keep(x, new Set());
       Set.prototype.forEach.call(x, value => copy.add(this.copy(value)));
       return this.#properties(x, copy);
     }
-    const isBare = $prelude.isBare(x);
     const leaf = !isBare && this.#leaf(x);
     if (leaf) return this.#keep(x, leaf);
     const looksOrdinary = !(Symbol.toStringTag in x) && Object.prototype.toString.call(x) === "[object Object]";
@@ -182,7 +181,7 @@ class Copier {
   #array(x, copy) {
     const [{ length }, { calls }] = [copy, this];
     let n = 0;
-    if (length >= 4 && hasOnlyElements(x)) {
+    if (hasOnlyElements(x)) {
       for (; n < length && this.calls === calls; n++)
         if (!Object.hasOwn(x, n)) continue;
         else if (n in copy) define(copy, n, this.copy(x[n]), true);

@@ -140,6 +140,22 @@ const cases = {
     await new Promise(setImmediate);
     log(isCalled, registry.unregister(registry));
   },
+  "an error that is reported by the listener which starts the engine"() {
+    process.once("uncaughtException", error => (log(error), show(), reportError("second")));
+    process.on("exit", log);
+    setImmediate(reportError, "first");
+  },
+  "objects of the engine behind a getter share a member"() {
+    const shared = {};
+    const both = new Function("x", "/* bun:jsc */ return [{ x }, new (class { x = x })()]")(shared);
+    const [plain, instance] = both;
+    const copy = structuredClone([
+      Object.defineProperty({}, "x", { get: () => shared, enumerable: true }),
+      plain,
+      instance,
+    ]);
+    log(copy.map(({ x }) => x === copy[0].x));
+  },
   "a rejection that a message handles"() {
     const { port1, port2 } = new MessageChannel();
     port1.onmessage = () => (promise.catch(log), port1.close());

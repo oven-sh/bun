@@ -66,6 +66,7 @@ if (has("odd")) {
   ways.cleared = f => clearImmediate(setImmediate(f));
 }
 const kinds = [...Object.keys(ways), "immediate", "timeout"];
+const kindsOfActs = kinds.filter(kind => has("listeners") || (kind !== "cleared" && !/immediate/i.test(kind)));
 class Derived extends Promise {}
 function act(name, seed, depth) {
   const below = numbersFrom(seed);
@@ -80,7 +81,7 @@ function act(name, seed, depth) {
   if (odd === 2) reportError(name);
   if (odd > 45) log(process.exitCode);
   for (let n = depth && 1 + below(2); n--;) {
-    const [kind, next, throws] = [kinds[below(kinds.length)], below(1e6), !below(10)];
+    const [kind, next, throws] = [kindsOfActs[below(kindsOfActs.length)], below(1e6), !below(10)];
     const child = `${name}/${kind}${n}`;
     storage.run(child, ways[kind], () => {
       (step(child), act(child, next, depth - 1));
@@ -90,7 +91,9 @@ function act(name, seed, depth) {
 }
 
 const below = numbersFrom(first + 999);
-act("top", first, 1 + below(3));
+const depth = 1 + below(3);
+if (first % 3 || has("await")) act("top", first, depth);
+else for (const seed of [first, first + 50]) setImmediate(act, "top", seed, depth);
 if (has("await")) {
   if (!below(9)) await new Promise(resolve => process.once("beforeExit", resolve));
   for (let n = below(4); n--;) await new Promise(resolve => ways[kinds[below(kinds.length)]](resolve));

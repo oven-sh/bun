@@ -12,22 +12,24 @@ process.nextTick(() => {});
 if (!engineAt) startEngine();
 
 const ways = [
-  f => void setImmediate(f),
-  f => void setImmediate(f),
   f => (setTimeout(f, 1), spin()),
   f => (setTimeout(f, 1), spin()),
+  f => (setTimeout(f, 1).unref(), spin()),
   f => process.nextTick(f),
   f => queueMicrotask(f),
+  f => void setImmediate(f),
+  f => void setImmediate(f),
   f => void setImmediate(f).unref(),
-  f => (setTimeout(f, 1).unref(), spin()),
 ];
+/** Otherwise the acts have immediates. */
+const hasRejections = first % 4 < 2;
 const unhandled = [];
 function act(name, seed, depth) {
   const below = numbersFrom(seed);
   if (below(6)) while (unhandled.length) unhandled.pop().catch(() => {});
-  if (!below(6)) unhandled.push(Promise.reject(name));
+  if (hasRejections && !below(6)) unhandled.push(Promise.reject(name));
   for (let n = depth && 1 + below(2); n--;) {
-    const [kind, next] = [below(ways.length), below(1e6)];
+    const [kind, next] = [below(ways.length - (hasRejections ? 3 : 0)), below(1e6)];
     const child = `${name}/${kind}.${n}`;
     ways[kind](() => (step(child), act(child, next, depth - 1)));
   }

@@ -6,6 +6,7 @@
  *   Without any event, it returns undefined.
  * - pollBatch() is as poll, for the events that the last wait has found.
  * - uncaught(error, origin, isOfEntry) and rejected(reason, promise) are for a loop that is static.
+ * - isHandling() says whether the former is calling a listener, which may have started the engine.
  * - handled(promise) comes when such a promise gets a handler after all.
  * - drained() may give that loop more to do, and finish() comes when it has not.
  * - someJobHas(test, most) says whether an argument of a job on a thread passes the test, or there are more jobs than that.
@@ -398,7 +399,8 @@ function environmentHas(wanted) {
 
 function report(error) {
   "use shared";
-  engineLeads ? engine("call", engine("original", "reportError"), undefined, error) : reportAlone(error);
+  if (!engineLeads || SYSTEM_HOOKS.isHandling?.()) reportAlone(error);
+  else engine("call", engine("original", "reportError"), undefined, error);
 }
 const reportAlone = (error, origin, isOfEntry) =>
   void (SYSTEM_HOOKS.uncaught ? SYSTEM_HOOKS.uncaught(error, origin, isOfEntry) : uncaught(error));

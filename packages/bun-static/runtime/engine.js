@@ -1023,7 +1023,9 @@ function bridge(roots, units, open) {
   const isCollection = ({ kind }) => kind === "Map" || kind === "Set";
   function isFlat({ copy, kind, isWhole }) {
     const isLeaf = x => typeof x !== "object" || !x;
-    if (isWhole) return [].every.call(kind === "Array" ? copy : Object.values(copy), isLeaf);
+    if (isWhole && kind === "Array") return [].every.call(copy, isLeaf);
+    // Nothing of an object is read after its last member.
+    if (isWhole) return Object.values(copy).every((x, n, all) => n === all.length - 1 || isLeaf(x));
     let areLeaves = true;
     const look = (value, key) => (areLeaves &&= isLeaf(key) && isLeaf(value));
     if (isCollection({ kind })) (kind === "Map" ? Map : Set).prototype.forEach.call(copy, look);

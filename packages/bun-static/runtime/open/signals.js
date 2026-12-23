@@ -74,8 +74,10 @@ const isStopping = () => __mentions.vm && $c_host_is_stopping();
 function announceAbort(signal, some) {
   "use shared";
   const entries = listOnly(some ?? signal.$$listeners);
-  if (entries.some(entry => entry.follows))
-    for (const entry of entries.slice())
+  let n = 0;
+  while (n < entries.length && !$at(entries, n).follows) n++;
+  if (n < entries.length)
+    for (const entry of entries.slice(n))
       if (entry.follows && !entry.isRemoved && (entry.follows === "natively" || !isStopping()))
         (removeEntry(signal, entry), runFollower(entry.callback));
   removeDependents(signal);

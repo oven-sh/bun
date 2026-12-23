@@ -288,6 +288,8 @@ Object.assign(SYSTEM, {
   inEncoding: (bytes, encoding) => ($is(bytes, "typed") ? inEncoding(bytes, encoding) : bytes),
   /** It stands for an object with native state. */
   isNative: o => $is(o, "host") || isBuiltin(o) || $hasOwn(o, "$$makeReal") || $hasOwn(o, "$$isCopied"),
+  /** Whether it is an ordinary object of the engine, of any class. */
+  isHostRecord: o => kindOfHost(o) === HostKind.RECORD,
   /** 0 while it is pending, 1 or 2 once it is fulfilled or rejected, and its result. */
   stateOfPromise: o => (o.$$state === FULFILLED ? [1, o.$$value] : o.$$state === REJECTED ? [2, rejectionOf(o)] : [0]),
   partsOfProxy: o =>

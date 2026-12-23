@@ -171,7 +171,7 @@ impl<'tcx> Visitor<'tcx> for Paths<'_, 'tcx> {
 /// The features of the standard library only matter in code that is proved.
 pub(super) fn check_features(tcx: TyCtxt<'_>, is_proved: bool) {
     // The unstable language features that have been reviewed.
-    const KNOWN: &str = "abi_unadjusted adt_const_params arbitrary_self_types auto_traits \
+    const KNOWN: &str = "abi_unadjusted adt_const_params arbitrary_self_types \
         box_patterns const_trait_impl custom_inner_attributes decl_macro derive_coerce_pointee \
         doc_cfg fn_align inherent_associated_types link_llvm_intrinsics linkage min_specialization \
         negative_impls never_type proc_macro_hygiene register_tool repr_simd rust_cold_cc \

@@ -11,7 +11,7 @@ use rustc_hir::{
     UnOp,
 };
 use rustc_middle::hir::nested_filter::OnlyBodies;
-use rustc_middle::ty::{self, Ty, TyCtxt};
+use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt};
 use rustc_span::Ident;
 
 use super::lower::{may_contain_cell_or_mut_ref, origin};
@@ -183,7 +183,9 @@ impl<'tcx> Names<'tcx> {
         let function = self.tcx.typeck_root_def_id_local(self.owner);
         let count = self.tcx.hir_body_owned_by(function).params.len();
         let (at_entry, at_exit) = all.split_at(count.min(all.len()));
-        for it in at_entry.iter().chain(at_exit.last()) {
+        // It may lead into one of them.
+        let is_owned = |it: &&Param<'_>| !self.type_of(it.pat.hir_id).has_erased_regions();
+        for it in at_entry.iter().chain(at_exit.last().filter(is_owned)) {
             it.pat.each_binding(|_, id, _, _| self.add_timeless(id));
         }
     }

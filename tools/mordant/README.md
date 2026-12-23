@@ -229,7 +229,7 @@ A loop without attributes is unrolled if the function isn't proved otherwise. Th
 
 Attributes read a `Cell` with `get()`. After a call, the prover forgets the cells that the callee may write, and all cells if the callee is trusted, foreign or called through a pointer. So a check made before a callback doesn't count after it.
 
-`unsafe` code can make a reference into a cell, or keep a raw pointer. So the prover also forgets what is behind each reference, `Vec` and `Box`. Mark a `trusted` function `leaf` if it can't call back.
+`unsafe` code can make a reference that leads into a cell. So the prover also forgets what is behind each `&`, and behind each `&mut` parameter. It keeps the length of a slice. `unsafe` code can keep a raw pointer too, so the contents of each `Vec` and `Box` are forgotten, and each local that such a call borrowed mutably before. Mark a `trusted` function `leaf` if it can't call back. The prover works that out for proved functions.
 
 A `trusted` specification function does the same for an object that lives in C. Its type has to be zero-sized, have an `UnsafeCell` field and be neither `Send` nor `Sync`.
 
@@ -284,9 +284,8 @@ Each run lists its main assumptions.
 
 `unsafe` code, assembly and C follow the aliasing rules, respect the attributes and preserve type invariants. They don't:
 
-- pass a `&mut` or an owned buffer that overlaps another live reference
+- give a function a `&mut` or a buffer that overlaps another of its references
 - build a `Vec` or `Box` over memory that has another owner
-- free memory that a live reference leads to
 - read a value that was leaked while its invariant was broken
 - place a cell over other data, or cast a struct with cells to another one
 

@@ -6,7 +6,6 @@ use crate::run::{Outcome, Run};
 use crate::sorts::{Question, View};
 use crate::term::{Op, Term};
 use crate::value::{State, Val};
-use std::collections::{BTreeSet, HashSet};
 
 impl Run<'_> {
     /// Only the second attempt forgets what is behind such a reference.
@@ -41,9 +40,13 @@ impl Run<'_> {
 
     /// Whether it has a reference that may lead into a local of that type, or anywhere.
     pub fn has_reference_into(&self, ty: TyId, local: Option<TyId>) -> bool {
+        let size = |it: TyId| self.program.types[it].size;
         let fits = |to, local| {
-            let (sizes, bytes) = (self.sizes(to), BTreeSet::from([Some(1)]));
-            sizes == bytes || self.is_opaque(local) || sizes.is_subset(&self.sizes(local))
+            self.is_opaque(local)
+                || self.owns_buffer(local)
+                || size(to)
+                    .zip(size(local))
+                    .is_none_or(|(to, local)| to <= local)
         };
         self.remembered(Question::ReferenceInto(local), ty, || {
             self.reaches(ty, &|it| match self.program.types[it].kind {
@@ -55,33 +58,25 @@ impl Run<'_> {
         })
     }
 
-    /// The sizes of the numbers and pointers that it owns.
-    fn sizes(&self, ty: TyId) -> BTreeSet<Option<u64>> {
-        let (mut found, mut seen, mut todo) = (BTreeSet::new(), HashSet::from([ty]), vec![ty]);
-        while let Some(it) = todo.pop() {
-            let (inner, of) = (self.inner_types(it), &self.program.types[it]);
-            match of.kind {
-                Kind::Str => _ = found.insert(Some(1)),
-                Kind::Ref { .. } => _ = found.insert(of.size),
-                _ if inner.is_empty() => found.extend(Some(of.size).filter(|&it| it != Some(0))),
-                _ => todo.extend(inner.into_iter().filter(|&it| seen.insert(it))),
-            }
-        }
-        found
-    }
-
-    /// Forgets what a write to this slot may change behind such references.
-    pub fn forget_references_into(&mut self, state: &mut State, written: usize) -> Outcome<()> {
-        let is_lent = |&it: &TyId| matches!(self.view(it), View::Borrow(to) if !self.is_handle(to));
-        let lent = self.params(self.root).into_iter().filter(is_lent).count();
-        let local = (written >= lent).then_some(state.slots[written].0);
+    /// Forgets what a write to such a local, or anywhere, may change behind such references.
+    pub fn forget_references_into(
+        &mut self,
+        state: &mut State,
+        local: Option<TyId>,
+    ) -> Outcome<()> {
         for slot in 0..state.slots.len() {
             match state.slots[slot] {
                 (ty, Val::Term(old)) => {
                     state.slots[slot].1 = Val::Term(self.after_write(state, ty, old, local)?)
                 }
-                (ty, Val::Parts(_) | Val::Cases(..)) if self.has_reference_into(ty, local) => {
-                    self.forget_slot(state, slot)?
+                (ty, ref old @ (Val::Parts(_) | Val::Cases(..)))
+                    if self.has_reference_into(ty, local) =>
+                {
+                    state.slots[slot].1 =
+                        self.each_part(ty, old, &mut |run, ty, it| match *it {
+                            Val::Term(it) => run.after_write(state, ty, it, local).map(Val::Term),
+                            _ => Ok(it.clone()),
+                        })?;
                 }
                 _ => {}
             }

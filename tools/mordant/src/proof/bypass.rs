@@ -79,10 +79,23 @@ fn check_impl(
     named.extend(associated.map(|it| GenericArg::from(tcx.type_of(it.def_id).skip_binder())));
     named.extend(associated_types(tcx, env, header, relied_on));
     let normalized = |it| tcx.try_normalize_erasing_regions(env, Unnormalized::new_wip(it));
-    let named = named.into_iter().map(|it| normalized(it).unwrap_or(it));
+    let named: Vec<_> = named
+        .iter()
+        .map(|&it| normalized(it).unwrap_or(it))
+        .collect();
+    // A `dyn` stands for each type that has its trait.
+    for it in parts(named.iter().copied()) {
+        if let ty::Dynamic(bounds, ..) = it.kind()
+            && let Some(of) = bounds.principal()
+        {
+            let args: Vec<_> = of.skip_binder().args.iter().collect();
+            let claim = claim_of_bound(tcx, of.def_id(), &args, exported);
+            relied_on.extend(claim.map(|it| (of.def_id(), it)));
+        }
+    }
     let methods = items().filter(|it| it.is_fn());
     let mut markers = methods.flat_map(|it| roots::markers(tcx, it.def_id));
-    if parts(named).any(|it| contains_invariant(tcx, env, it))
+    if parts(named.into_iter()).any(|it| contains_invariant(tcx, env, it))
         && !markers.any(|it| it.0 == Keyword::Trusted)
     {
         let why = match tcx.impl_trait_header(def).safety.is_unsafe() {
@@ -174,8 +187,25 @@ fn claim_of_bound<'tcx>(
     let in_signatures = signatures
         .flat_map(|it| it.inputs_and_output)
         .map(Into::into);
-    let types = parts(args.iter().copied().chain(in_signatures));
-    let mut named = (types.filter_map(|it| Some(it.ty_adt_def()?.did()))).chain([of]);
+    let constants = items().filter(|it| {
+        tcx.def_kind(it.def_id).is_assoc()
+            && !it.is_fn()
+            && !it.is_type()
+            && !it.defaultness(tcx).has_value()
+    });
+    let of_constants = constants.map(|it| tcx.type_of(it.def_id).skip_binder().into());
+    let types = parts(
+        args.iter()
+            .copied()
+            .chain(in_signatures)
+            .chain(of_constants),
+    );
+    let bounds = (items().filter(|it| it.is_type()))
+        .flat_map(|it| tcx.item_bounds(it.def_id).skip_binder().iter())
+        .filter_map(|it| Some(it.as_trait_clause()?.def_id()));
+    let mut named = (types.filter_map(|it| Some(it.ty_adt_def()?.did())))
+        .chain(bounds)
+        .chain([of]);
     match named.all(|it| exported.contains(&it)) {
         true => (items().any(|it| it.is_type())).then_some(Claim::Associated),
         false => Some(Claim::AllNamed),

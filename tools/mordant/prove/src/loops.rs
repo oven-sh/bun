@@ -229,7 +229,7 @@ impl<'a> Run<'a> {
         let mut loop_writes = LoopWrites::default();
         loop {
             self.at = at;
-            let pointers = self.kept.len();
+            let pointers = (self.kept.len(), self.has_made_reference, self.took_buffer);
             let (Exits { out, back, .. }, start) =
                 self.iteration(&entry, frame, block, &changed, &loop_writes, &candidates)?;
             let known = loop_writes.clone();
@@ -315,7 +315,7 @@ impl<'a> Run<'a> {
             }
             if (changed.len(), candidates.len()) == (count, candidate_count)
                 && loop_writes == known
-                && self.kept.len() == pointers
+                && (self.kept.len(), self.has_made_reference, self.took_buffer) == pointers
             {
                 return Ok(out);
             }

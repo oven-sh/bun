@@ -268,10 +268,12 @@ impl<'a> Run<'a> {
             (state.cells).forget(&mut self.terms, &Writes::all(self.root), By::Write);
         }
         for Borrow { slot, .. } in place.borrows() {
-            if self.may_be_undefined()
-                && (self.borrowed.contains(slot) || self.viewed.contains(slot))
+            let (ty, old) = &state.slots[*slot];
+            if (self.may_be_undefined() || self.has_made_reference)
+                && (*slot < self.lent || self.borrowed.contains(slot) || self.viewed.contains(slot))
+                || *old != Val::Uninit && self.may_be_viewed(*ty)
             {
-                self.forget_references_into(state, *slot)?;
+                self.forget_references_into(state, (*slot >= self.lent).then_some(*ty))?;
             }
         }
         Ok(())

@@ -106,6 +106,10 @@ pub struct Run<'a> {
     pub lent: usize,
     /// The slots that were lent to code that isn't analyzed.
     pub kept: HashSet<usize>,
+    /// Code that isn't analyzed may have replaced a reference with one to a local.
+    pub has_made_reference: bool,
+    /// A `Vec` or `Box` may have come out of a cell.
+    pub took_buffer: bool,
     /// The unknowns that replace what was behind a reference, with the cause.
     pub stale: HashMap<Term, By>,
     /// The values at entry of those that `ensures` reads.
@@ -1241,6 +1245,9 @@ impl<'a> Run<'a> {
             }
             Terminator::Abort => self.unsupported(Construct::Abort),
             Terminator::Drop { place, to, .. } if self.drops_only_memory(place.ty) => {
+                if self.may_be_viewed(place.ty) {
+                    self.forget_references_into(&mut state, Some(place.ty))?;
+                }
                 Ok(vec![(*to, state)])
             }
             Terminator::Drop { place, to, .. }
@@ -1436,7 +1443,7 @@ impl<'a> Run<'a> {
             return self.unsupported(Construct::BorrowOfPinned);
         }
         let base = state.slots.len();
-        if self.may_panic() {
+        if self.pure.is_none() {
             let borrowed = shape.borrowed.iter().enumerate().filter(|it| *it.1);
             self.borrowed.extend(borrowed.map(|it| base + it.0));
             let viewed = shape.viewed.iter().enumerate().filter(|it| *it.1);

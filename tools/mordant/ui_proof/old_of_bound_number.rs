@@ -14,3 +14,9 @@ fn raise(n: &mut u8, least: u8) {
 fn raise_cell(n: &Cell<u8>, least: u8) {
     n.set(255);
 }
+
+#[mordant::ensures({ let it = result; old(*it) == 255 })] //~ this is bound outside `old(..)`, which doesn't affect it. Put `old(..)` around a parameter
+fn raise_and_lend(n: &mut u8) -> &u8 {
+    *n = 255;
+    n
+}

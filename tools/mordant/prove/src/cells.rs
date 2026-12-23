@@ -584,6 +584,7 @@ impl Run<'_> {
         if !self.is_proof() || !self.may_be_uninhabited(result) {
             self.assume_valid(state, result, held);
         }
+        self.took_buffer |= self.owns_buffer(result);
         if step == Method::Replace {
             let new = self.term(&args[1])?;
             state.cells.put(&mut self.terms, ty, first, new);

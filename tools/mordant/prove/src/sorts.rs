@@ -59,6 +59,7 @@ pub fn range(bits: u32, signed: bool) -> (Big, Big) {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Question {
+    Buffer,
     Cell,
     CheckedInvariant,
     DataOfStd,

@@ -59,3 +59,18 @@ fn with_attributes() -> u8 { //~ `ensures` may not hold, because an earlier call
     trusted_fire();
     number
 }
+
+#[mordant::trusted("points `current` at it")]
+#[mordant::ensures(true)]
+fn make_current(number: &u8) {}
+
+#[mordant::ensures(true)]
+fn reference_replaced(current: &&u8) -> u8 {
+    let mut number = 1;
+    make_current(&number);
+    if **current == 0 {
+        return 0;
+    }
+    number = 0;
+    number + 9 / **current //~ possible division by zero //~ counterexample
+}

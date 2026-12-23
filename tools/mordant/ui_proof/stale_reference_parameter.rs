@@ -124,6 +124,14 @@ fn script_sees_broken_invariant(count: &mut Count) { //~ this function never ret
     count.0 = 1;
 }
 
+#[mordant::requires(counts.len() == 1)]
+fn script_kept_pointer_to_item(mut counts: Vec<Count>) -> Vec<Count> { //~ this function never returns
+    counts[0].0 = 0;
+    script(); //~ the invariant of `alloc::vec::Vec<stale_reference_parameter::Count>` may not hold //~ counterexample
+    counts[0].0 = 1;
+    counts
+}
+
 #[mordant::leaf]
 fn not_leaf() { //~ this `leaf` function may write a cell or call code that isn't `leaf`
     script()
@@ -139,6 +147,19 @@ fn reference_in_cell(n: &Cell<&u8>, cell: &Cell<u8>) -> u8 {
 fn read_as_bytes(bytes: &[u8], cell: &Cell<u32>) -> u8 {
     cell.set(0);
     positive(bytes[0]) //~ `requires` of `positive` may not hold, because an earlier call may write behind a reference (`replace`) //~ counterexample
+}
+
+#[mordant::requires(*n > 0)]
+fn read_as_other_number(n: &i16, cell: &Cell<u32>) -> i16 {
+    cell.set(0);
+    9 / *n //~ possible division by zero, because an earlier call may write behind a reference (`replace`) //~ counterexample
+}
+
+#[mordant::requires(*n == 1)]
+fn read_across_cells(n: &u16, cells: &[Cell<u8>; 2]) -> u16 {
+    cells[0].set(0);
+    cells[1].set(0);
+    9 / *n //~ possible division by zero, because an earlier call may write behind a reference (`replace`) //~ counterexample
 }
 
 #[mordant::requires(*n > 0)]

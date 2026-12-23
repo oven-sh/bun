@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 static mut BYTE: u8 = 1;
 
-#[mordant::requires(n > 0)] //~ not proved //~ not proved //~ not proved //~ not proved //~ not proved //~ not proved //~ not proved //~ not proved
+#[mordant::requires(n > 0)] //~ not proved //~ not proved //~ not proved //~ not proved //~ not proved //~ not proved //~ not proved //~ not proved //~ not proved
 fn positive(n: u8) -> u8 {
     9 / n
 }
@@ -84,6 +84,17 @@ pub fn to_local_as_bytes(mut number: u32) -> u32 {
     assert!(bytes[0] > 0);
     number = 0;
     u32::from(positive(bytes[0])) + number //~ `requires` of `positive` may not hold //~ counterexample
+}
+
+fn pair_in(bytes: &[u8]) -> &'static (u8, u16) {
+    unsafe { &*bytes.as_ptr().cast() }
+}
+
+pub fn to_bytes_as_pair(mut bytes: Vec<u8>) -> u8 {
+    let pair = pair_in(&bytes);
+    assert!(pair.0 > 0);
+    bytes.fill(0);
+    positive(pair.0) //~ `requires` of `positive` may not hold //~ counterexample
 }
 
 #[mordant::trusted("a view")]

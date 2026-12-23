@@ -102,6 +102,8 @@ fn obligations_with(
         viewed: HashSet::new(),
         lent: 0,
         kept: HashSet::new(),
+        has_made_reference: false,
+        took_buffer: false,
         stale: Default::default(),
         at_entry: Default::default(),
         queued: HashSet::new(),
@@ -736,6 +738,9 @@ impl<'a> Run<'a> {
         if borrowed.len() > allowed {
             return self.unsupported(Construct::BorrowToPointer);
         }
+        let mut given = borrowed.iter().map(|it| it.1).chain(result);
+        self.took_buffer |= given.any(|it| self.owns_buffer(it))
+            && !matches!(by, By::Call(callee) if self.only_runs_std(callee));
         let writes = Writes::all(self.root);
         self.forget_written(state, &writes, by)?;
         for &(borrow, ty, old) in &borrowed {
@@ -860,13 +865,20 @@ impl<'a> Run<'a> {
         }
         let (mut before, mut borrowed) = (vec![], vec![]);
         let then = std::mem::replace(&mut state.then, state.cells.clone());
+        let viewed = self.viewed_argument(state, callee, &args);
         for (arg, ty) in args.iter().zip(self.params(callee)) {
             let (held, value) = if let View::Borrow(to) = self.view(ty) {
                 (to, self.load(state, arg)?)
             } else {
                 (ty, arg.clone())
             };
-            self.term(&value)?;
+            if !self.terms.is_older_than(self.term(&value)?, self.inputs)
+                && viewed.is_some()
+                && !self.graph.is_trusted(callee)
+                && self.has_reference_into(held, None)
+            {
+                return self.unsupported(Construct::OverlappingArguments);
+            }
             self.refuse_escaping_code(held)?;
             if is_proof {
                 let valid = self.valid(held, self.term(&value)?, true, &mut vec![]);
@@ -885,6 +897,9 @@ impl<'a> Run<'a> {
                 Failure::Requires(function.item.clone()),
                 Some(clause),
             );
+        }
+        if self.has_made_reference && !self.graph.is_trusted(callee) {
+            self.refuse_overlap(callee)?;
         }
         if self.graph.is_trusted(callee) {
             if callee != self.root {
@@ -915,6 +930,11 @@ impl<'a> Run<'a> {
             (state.cells).forget(&mut self.terms, &Writes::all(callee), By::Call(callee));
         }
         self.forget_written(state, writes, By::Call(callee))?;
+        let mut given = borrowed.iter().map(|it| it.1).chain([function.locals[0].0]);
+        self.took_buffer |= *writes != Writes::default() && given.any(|it| self.owns_buffer(it));
+        if viewed.is_some() {
+            self.forget_references_into(state, viewed)?;
+        }
         if self.contract_types.is_some() && state.cells != cells {
             (state.cells).forget(&mut self.terms, &Writes::all(callee), By::Call(callee));
             self.forget_memory(state)?;

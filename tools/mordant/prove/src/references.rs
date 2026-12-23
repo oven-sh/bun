@@ -7,7 +7,7 @@ use crate::ir::{FnId, Kind, Shape, TyId};
 use crate::obligations::GoalKind;
 use crate::refusal::Failure;
 use crate::run::{Outcome, Run};
-use crate::sorts::{Length, View};
+use crate::sorts::{Length, Question, View};
 use crate::term::Term;
 use crate::value::{Changed, Selector, State, Val, may_be_unset};
 use std::collections::{BTreeSet, HashMap};
@@ -46,6 +46,9 @@ impl Run<'_> {
         if *writes == Writes::default() || self.contract_types.is_some() {
             return Ok(());
         }
+        if writes.is_all() {
+            self.require_all_invariants(state)?;
+        }
         let replaced = vec![];
         let mut how = Forgetting {
             writes,
@@ -83,7 +86,7 @@ impl Run<'_> {
     }
 
     /// Replaces each term and each borrow.
-    fn each_part(
+    pub fn each_part(
         &mut self,
         ty: TyId,
         value: &Val,
@@ -153,11 +156,7 @@ impl Run<'_> {
         held: Held,
     ) -> Outcome<Term> {
         let types = &self.program.types;
-        let is_buffer = |it: TyId| match (&types[it].kind, self.view(it)) {
-            (Kind::Adt(_), View::List { length, .. }) => matches!(length, Length::InMemory),
-            (kind, view) => matches!((kind, view), (Kind::Adt(_), View::Transparent(_))),
-        };
-        let is_stale = |it| self.is_stale(how.writes, it) || how.in_buffers && is_buffer(it);
+        let is_stale = |it| self.is_stale(how.writes, it) || how.in_buffers && self.is_buffer(it);
         let is_cell = |it: TyId| matches!(&types[it].kind, Kind::Adt(adt) if adt.is_std && adt.path == "core::cell::UnsafeCell");
         let has_kept_parts = match held {
             _ if types[ty].size == Some(0) || self.is_handle(ty) => return Ok(old),
@@ -184,6 +183,7 @@ impl Run<'_> {
         if cases.is_empty() {
             let new = self.fresh(state, "stale", ty)?;
             self.stale.insert(new, how.by);
+            self.has_made_reference |= how.in_buffers && self.has_reference_into(ty, None);
             how.replaced.push((new, old));
             if let View::List { .. } = self.view(ty)
                 && (held == Held::Safely || matches!(types[ty].kind, Kind::Slice(_) | Kind::Str))
@@ -217,6 +217,49 @@ impl Run<'_> {
         Ok(new)
     }
 
+    fn is_buffer(&self, ty: TyId) -> bool {
+        match (&self.program.types[ty].kind, self.view(ty)) {
+            (Kind::Adt(_), View::List { length, .. }) => matches!(length, Length::InMemory),
+            (kind, view) => matches!((kind, view), (Kind::Adt(_), View::Transparent(_))),
+        }
+    }
+
+    pub fn owns_buffer(&self, ty: TyId) -> bool {
+        self.remembered(Question::Buffer, ty, || {
+            let (mut seen, mut todo) = (BTreeSet::new(), vec![ty]);
+            while let Some(it) = todo.pop() {
+                if self.is_buffer(it) {
+                    return true;
+                } else if !matches!(
+                    self.program.types[it].kind,
+                    Kind::Ref { mutable: false, .. }
+                ) {
+                    todo.extend(
+                        self.inner_types(it)
+                            .into_iter()
+                            .filter(|&it| seen.insert(it)),
+                    );
+                }
+            }
+            false
+        })
+    }
+
+    /// A buffer can change its owner while a reference leads into it.
+    pub fn may_be_viewed(&self, ty: TyId) -> bool {
+        let has_moved = self.took_buffer || self.contains_cell(ty);
+        (self.may_be_undefined() || has_moved && self.pure.is_none()) && self.owns_buffer(ty)
+    }
+
+    /// The type of such a buffer that the callee may write.
+    pub fn viewed_argument(&self, state: &State, callee: FnId, args: &[Val]) -> Option<TyId> {
+        let mut owners = args.iter().zip(self.params(callee)).flat_map(|(arg, ty)| {
+            let lent = arg.borrows().into_iter().map(|it| state.slots[it.slot].0);
+            lent.chain([ty]).collect::<Vec<_>>()
+        });
+        owners.find(|&it| self.may_be_viewed(it))
+    }
+
     pub fn made_stale_by(&self, claim: Term) -> Option<By> {
         let (mut todo, mut seen) = (vec![claim], BTreeSet::new());
         while let Some(it) = todo.pop().filter(|_| !self.stale.is_empty()) {
@@ -233,10 +276,10 @@ impl Run<'_> {
         matches!(self.program.types[ty].kind, Kind::Ref { mutable: false, to } if self.may_be_written_in(writes, to))
     }
 
-    /// Whether a value of this type may be inside one of the cells.
+    /// Whether a value of this type may overlap the cells. A cast or a slice of cells fits any data.
     fn may_be_written_in(&self, writes: &Writes, ty: TyId) -> bool {
         let mut contents = writes.contents(self.program);
-        writes.is_all() || contents.any(|it| self.may_be_inside(ty, it))
+        writes.is_all() || contents.any(|it| !self.contains_cell(ty) || self.may_be_inside(ty, it))
     }
 
     /// Any value can be read as bytes or as a `dyn`.

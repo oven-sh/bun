@@ -1703,9 +1703,10 @@ for (const [when, accepted, saves] of [
 
 // The link error leaves the body of the route, or the route goes on with what its code did about the error. A hot
 // update on the server runs only the modules that accept it, so the loader has to make the route run again.
+const countRuns = `globalThis.runs = (globalThis.runs ?? 0) + 1;`;
 const repairs = {
   "adds the export": ["lib.ts", `export const a = "a"; export const b = "b";`, "ab"],
-  "removes the import": ["part.ts", `import { a } from "./lib"; export const text = () => a;`, "a"],
+  "removes the import": ["part.ts", `import { a } from "./lib"; ${countRuns} export const text = () => a;`, "a"],
 } as const;
 for (const [how, load, before] of [
   ["gets the error from await import()", `const { text } = await import("../part");`, null],
@@ -1723,26 +1724,177 @@ for (const [how, load, before] of [
         "lib.ts": `export const a = "a";`,
         "part.ts": `
           import { a, b } from "./lib";
+          ${countRuns}
           export const text = () => a + b;
         `,
         "routes/index.ts": `
           globalThis.open = (globalThis.open ?? 0) + 1;
           import.meta.hot.dispose(() => { globalThis.open--; });
           ${load}
-          export default () => new Response(text() + " open: " + globalThis.open);
+          export default () => new Response(text() + " open: " + globalThis.open + " runs: " + (globalThis.runs ?? 0));
         `,
       },
       async test(dev) {
         for (let i = 0; i < 2; i++) {
           if (before === null) expect((await dev.fetch("/")).status).toBe(500);
-          else await dev.fetch("/").equals(before + " open: 1");
+          else await dev.fetch("/").equals(before + " open: 1 runs: 0");
         }
         await dev.write(file, content);
-        await dev.fetch("/").equals(after + " open: 1");
+        await dev.fetch("/").equals(after + " open: 1 runs: 1");
       },
     });
   }
 }
+
+// The loader stops at the first import that does not link, so it did not ask for `other.ts` yet.
+devTest("server: a route above a module with two imports that do not link runs again after a save for each", {
+  framework: minimalFramework,
+  files: {
+    "lib.ts": `export const a = "a";`,
+    "other.ts": `export const x = "x";`,
+    "part.ts": `
+      import { a, b } from "./lib";
+      import { x, y } from "./other";
+      export const text = () => a + b + x + y;
+    `,
+    "routes/index.ts": `
+      const { text } = await import("../part");
+      export default () => new Response(text());
+    `,
+  },
+  async test(dev) {
+    expect((await dev.fetch("/")).status).toBe(500);
+    await dev.output.waitForLine(/No matching export in "lib\.ts" for import "b" \(imported by "part\.ts"\)/);
+    await dev.write("lib.ts", `export const a = "a"; export const b = "b";`);
+    expect((await dev.fetch("/")).status).toBe(500);
+    await dev.output.waitForLine(/No matching export in "other\.ts" for import "y" \(imported by "part\.ts"\)/);
+    await dev.write("other.ts", `export const x = "x"; export const y = "y";`);
+    await dev.fetch("/").equals("abxy");
+  },
+});
+
+// Code that a compiler made for a re-export defines a getter that cannot be defined again on the same object.
+devTest("server: a CommonJS module above an import that did not link for a time runs again with new exports", {
+  framework: minimalFramework,
+  files: {
+    "lib.ts": `export const a = "a"; export const b = "b";`,
+    "part.ts": `
+      import { a, b } from "./lib";
+      export const text = () => a + b;
+    `,
+    "compiled.cjs": `
+      Object.defineProperty(exports, "text", { enumerable: true, get: function () { return part.text; } });
+      const part = require("./part.ts");
+    `,
+    "routes/index.ts": `
+      import { text } from "../compiled.cjs";
+      export default () => new Response(text());
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("ab");
+    await dev.write("lib.ts", `export const a = "a";`);
+    await dev.write("lib.ts", `export const a = "A"; export const b = "B";`);
+    await dev.fetch("/").equals("AB");
+  },
+});
+
+// The loader finds `c.ts` when it declares the modules of the cycle, before it gets to `c.ts` itself.
+devTest("server: a route that fails for an import() of a cycle runs again when a save removes the import", {
+  framework: minimalFramework,
+  files: {
+    "lib.ts": `export const present = 1;`,
+    "a.ts": `
+      import { fromB } from "./b";
+      import { c } from "./c";
+      export const name = () => "a";
+      export const text = () => fromB() + c;
+    `,
+    "b.ts": `
+      import { name } from "./a";
+      export const fromB = () => "b sees " + name();
+    `,
+    "c.ts": `
+      import { missing } from "./lib";
+      export const c = " c " + missing;
+    `,
+    "routes/index.ts": `
+      const { text } = await import("../a");
+      export default () => new Response(text());
+    `,
+  },
+  async test(dev) {
+    expect((await dev.fetch("/")).status).toBe(500);
+    await dev.output.waitForLine(/No matching export in "lib\.ts" for import "missing" \(imported by "c\.ts"\)/);
+    await dev.write("c.ts", `export const c = " c";`);
+    await dev.fetch("/").equals("b sees a c");
+  },
+});
+
+// `store.ts` does not run for the update: it accepts `lib.ts`. The next request runs it, and `view.ts` has to get
+// the exports of that run.
+devTest("server: a module with accept callbacks that runs again for a request gives its importers the new exports", {
+  framework: minimalFramework,
+  files: {
+    "lib.ts": `export const a = "a";`,
+    "store.ts": `
+      import { a } from "./lib";
+      import { render } from "./view";
+      globalThis.runs = (globalThis.runs ?? 0) + 1;
+      const run = globalThis.runs;
+      export const read = () => a + run;
+      export const page = () => render();
+      import.meta.hot.accept(() => {});
+      import.meta.hot.accept("./lib", () => {});
+    `,
+    "view.ts": `
+      import { read } from "./store";
+      export const render = () => "view " + read();
+    `,
+    "routes/index.ts": `
+      import { page } from "../store";
+      export default () => new Response(page());
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("view a1");
+    await dev.write("lib.ts", `export const other = 1;`);
+    await dev.write("lib.ts", `export const a = "A";`);
+    await dev.fetch("/").equals("view A2");
+  },
+});
+
+// `widget.js` did not load because `heavy.js` throws, and no name of `util.js` was missing.
+devTest("a hot update with a new export does not load the page again for an importer that another import failed", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["app.js"] }),
+    "util.js": `
+      export const a = "Apple";
+      console.log("util " + a);
+      import.meta.hot.accept();
+    `,
+    "heavy.js": `throw new Error("heavy throws");`,
+    "widget.js": `
+      import { a } from "./util.js";
+      import "./heavy.js";
+      export const text = a;
+    `,
+    "app.js": `
+      import "./util.js";
+      import("./widget.js").catch(error => console.log("caught " + error.message));
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("util Apple", "caught heavy throws");
+    // The client fails the test for a page reload.
+    await dev.write(
+      "util.js",
+      `export const a = "Avocado"; export const b = 1; console.log("util " + a); import.meta.hot.accept();`,
+    );
+    await c.expectMessage("util Avocado");
+  },
+});
 
 devTest("a hot update that adds the export that an import() failed for loads the page again", {
   files: {

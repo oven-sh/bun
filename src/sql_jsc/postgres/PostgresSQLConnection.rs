@@ -1458,9 +1458,7 @@ impl PostgresSQLConnection {
             b'E' => {
                 self.on_error_response(global, protocol::ErrorResponse::decode_internal(reader)?)
             }
-            b'N' => {
-                protocol::NoticeResponse::decode_internal(reader)?;
-            }
+            b'N' => protocol::NoticeResponse::skip(reader)?,
             b'G' | b'H' => {
                 reader.skip_message()?;
                 self.on_copy_response(global, c == b'G')?;

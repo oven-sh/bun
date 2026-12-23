@@ -754,7 +754,7 @@ template<B is_method> OUTLINE V search_own_in_dictionary(SIX) {
   V o = is_method ? self : a, name = is_method ? a : b;
   if (SHORT_TAG(name) != SYMBOL_TAG && UNLIKELY(!is_plain_name(name) || may_be_unseen(name))) TAIL search_own<is_method>(f, self, a, b, c, d);
   Shape* s = SHAPE(BODY(o));
-  i64 n = s->count <= MAX_UNINDEXED_KEYS ? search_by_address(s, name) : search_indexed(s, name, key_hash(name), [=](Key other) { return other == name; });
+  i64 n = s->count <= MAX_UNINDEXED_KEYS ? search_by_address(s, name) : search_indexed(s, name, long_key_hash(name), [=](Key other) { return other == name; });
   return keep(o), boolean(n >= 0);
 }
 template<B is_method> static V has_own(SIX) {

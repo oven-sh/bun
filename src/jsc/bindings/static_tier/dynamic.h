@@ -447,7 +447,7 @@ OUTLINE i64 shape_search(Shape* s, Key key) {
   if (key_on_heap(key)) return s->has_heap_keys ? search_by_text(s, key) : -1;
   if (s->count <= MAX_UNINDEXED_KEYS) return search_by_address(s, key);
   if (!(s->flags & UNIQUE)) return search_in_strides(s, key);
-  return search_indexed(s, key, key_hash(key), [=](Key other) { return other == key; });
+  return search_indexed(s, key, long_key_hash(key), [=](Key other) { return other == key; });
 }
 INLINE i64 shape_find(Shape* s, Key key) { return s->flags & UNIQUE || s->has_heap_keys ? shape_search(s, key) : search_by_address(s, key); }
 // For a key that is about to be added. One that leads to a successor is new.

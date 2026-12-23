@@ -153,7 +153,9 @@ OUTLINE void tray_delete(TableRef*, Key), end_tray(TableRef*);
 // For the elements of an array.
 INLINE void need_table(TableRef* ref) { if (ref->table && is_tray(TABLE(ref))) end_tray(ref); }
 
-INLINE u32 entry_hash(Key key) { return key_on_heap(key) ? EXTRA(R_P(key)) >> 3 : key_hash(key); }
+// "key_hash" with more bits above its 25, which a large index needs.
+INLINE u32 long_key_hash(Key key) { return key * 0x9e3779b1ul >> 7; }
+INLINE u32 entry_hash(Key key) { return key_on_heap(key) ? EXTRA(R_P(key)) >> 3 : long_key_hash(key); }
 INLINE u64 key_bit(Key key) { return 1ul << (entry_hash(key) >> 19 & 63); }
 // The engine compares a key once, however often it is looked up. Only a collection frees or moves a string that is not on the pile.
 RARE B same_long_key(Key a, Key b) {
@@ -232,9 +234,9 @@ OUTLINE Entry* search_unindexed(Table* t, Key key) {
 static u8 key_places[256];
 // For a key that is not on the heap. It ends in one of the three, so its caller needs no frame.
 INLINE auto table_glance(Table* t, Key key, auto found, auto missing, auto unsure) {
-  u32 hash = key_hash(key);
-  if (!t || !(t->seen >> (hash >> 19) & 1)) return missing();
-  u32 n = key & 1 ? key.word >> 1 : key_places[hash >> 17];
+  u32 hash = long_key_hash(key);
+  if (!t || !(t->seen >> (hash >> 19 & 63) & 1)) return missing();
+  u32 n = key & 1 ? key.word >> 1 : key_places[u8(hash >> 17)];
   if (n < t->length && t->entries[n].key == key) return found(t->entries + n);
   if (t->index) {
 #pragma nounroll
@@ -249,7 +251,7 @@ INLINE auto table_glance(Table* t, Key key, auto found, auto missing, auto unsur
   if (t->length > 3 * SMALL_TABLE) return unsure();
 #pragma nounroll
   for (n = 0; n < t->length; n++)
-    if (t->entries[n].key == key) return key_places[hash >> 17] = n, found(t->entries + n);
+    if (t->entries[n].key == key) return key_places[u8(hash >> 17)] = n, found(t->entries + n);
   return missing();
 }
 INLINE Entry* table_find(Table* t, Key key) {
@@ -300,7 +302,8 @@ INLINE void table_dealloc(Table* t) {
 OUTLINE Table* table_grow(Table* t) {
   u64 capacity = 2;
   EACH_ENTRY(e, t) capacity += 2 + (t->length < 16);
-  Table* grown = table_alloc(capacity, t->seen);
+  // Just above a power of two, its index would be twice as large.
+  Table* grown = table_alloc(capacity >> 24 ? std::bit_floor(capacity + capacity / 4) - 1 : capacity, t->seen);
   EACH_ENTRY(e, t) grown->entries[grown->length++] = *e;
   table_dealloc(t);
   return grown;

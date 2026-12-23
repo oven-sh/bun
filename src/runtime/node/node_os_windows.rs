@@ -3,7 +3,7 @@
 use core::fmt::Arguments;
 use core::net::IpAddr;
 
-use bun_core::{String as BunString, StringView, fmt as bun_fmt};
+use bun_core::{String as BunString, fmt as bun_fmt};
 use bun_jsc::bindgen::JsScope;
 use bun_jsc::bun_string_jsc::create_utf8_for_js;
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, SystemError};
@@ -117,8 +117,8 @@ pub(crate) fn network_interfaces(cx: &mut JsScope<'_>) -> JsResult<JSValue> {
 
     let interfaces_by_name = JSValue::create_empty_object(global, 8);
     for interface in &interfaces {
-        // The OS picks the interface name, so it can be an array index like "0".
-        let name = StringView::from_bytes(&interface.name);
+        // The OS picks the interface name, so it can be an array index like "0". A string of its own, unlike lent characters, takes no place in the VM's cache of identifiers.
+        let name = BunString::clone_utf8(&interface.name);
         let entries = match interfaces_by_name.get_own(global, &name)? {
             Some(entries) => entries,
             None => {

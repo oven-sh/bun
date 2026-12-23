@@ -292,7 +292,7 @@ JSC::JSString* toJS(JSC::JSGlobalObject* globalObject, BunString bunString)
     UNREACHABLE();
 }
 
-JSC::Identifier toIdentifier(JSC::VM& vm, const BunString& bunString)
+JSC::Identifier toIdentifier(JSC::VM& vm, const BunString& bunString, NameIs guess)
 {
     ASSERT(!bunString.isDead());
     if (bunString.isEmpty()) {
@@ -301,7 +301,14 @@ JSC::Identifier toIdentifier(JSC::VM& vm, const BunString& bunString)
     if (bunString.tag == BunStringTag::StaticEncodedSlice) {
         if (auto* name = nameOfProgram(vm, bunString.impl.encoded))
             return JSC::Identifier::fromUid(vm, name);
+        if (auto name = Zig::cacheableName(bunString.impl.encoded))
+            return toIdentifier(vm, *name, guess);
         return JSC::Identifier::fromString(vm, Zig::toStringStatic(bunString.impl.encoded));
+    }
+    // The guess is about characters that Rust lends. A string of its own asks no cache: it is the atom already, or the table makes the atom from it.
+    if (bunString.tag == BunStringTag::EncodedSlice) {
+        if (auto name = Zig::cacheableName(bunString.impl.encoded))
+            return toIdentifier(vm, *name, guess);
     }
     return JSC::Identifier::fromString(vm, bunString.toWTFString());
 }

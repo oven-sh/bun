@@ -155,10 +155,17 @@ extern "C" bool JSC__JSObject__isOrdinaryData(JSObject* object, JSGlobalObject* 
 static bool isLatin1(const EncodedSlice& text) { return !Zig::isTaggedUTF16Ptr(text.ptr) && !Zig::isTaggedUTF8Ptr(text.ptr); }
 static std::span<const Latin1Character> latin1(const EncodedSlice& text) { return { byteCast<Latin1Character>(Zig::untag(text.ptr)), text.len }; }
 
+static_assert(maxLengthOfCachedName == JSONCache::maxStringLengthForCache);
+
+Identifier toIdentifier(VM& vm, std::span<const Latin1Character> name, NameIs guess)
+{
+    return guess == NameIs::Common ? Identifier::fromString(vm, vm.jsonCache().makeIdentifier(vm, name)) : Identifier::fromString(vm, name);
+}
+
 Identifier toIdentifier(VM& vm, const EncodedSlice& name, NameIs guess)
 {
     if (isLatin1(name)) [[likely]]
-        return guess == NameIs::Common ? Identifier::fromString(vm, vm.jsonCache().makeIdentifier(vm, latin1(name))) : Identifier::fromString(vm, latin1(name));
+        return toIdentifier(vm, latin1(name), guess);
     if (Zig::isTaggedUTF16Ptr(name.ptr))
         return Identifier::fromString(vm, Zig::toStringView(name).span16());
     return Identifier::fromString(vm, Zig::toStringCopy(name));

@@ -182,7 +182,8 @@ namespace Bun {
 // process.config, ...) don't each inline Identifier creation + putDirect.
 NEVER_INLINE void putDirectNamed(JSC::VM& vm, JSC::JSObject* object, ASCIILiteral name, JSC::JSValue value)
 {
-    object->putDirect(vm, JSC::Identifier::fromString(vm, name), value, 0);
+    // A builder that runs again puts the same names. The atom of a literal that is too long for the cache points at the literal's characters.
+    object->putDirect(vm, name.length() <= maxLengthOfCachedName ? toIdentifier(vm, name.span8(), NameIs::Common) : JSC::Identifier::fromString(vm, name), value, 0);
 }
 
 using namespace JSC;

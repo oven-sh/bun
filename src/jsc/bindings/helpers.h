@@ -1,6 +1,7 @@
 #pragma once
 
 #include "root.h"
+#include "wtf/text/ASCIIFastPath.h"
 #include "wtf/text/ASCIILiteral.h"
 #include "wtf/SIMDUTF.h"
 
@@ -12,6 +13,7 @@
 #include <JavaScriptCore/ThrowScope.h>
 #include <JavaScriptCore/VM.h>
 #include <limits>
+#include <optional>
 
 namespace Zig {
 class GlobalObject;
@@ -24,6 +26,23 @@ class GlobalObject;
 
 extern "C" size_t Bun__stringSyntheticAllocationLimit;
 extern "C" const char* Bun__errnoName(int);
+
+namespace Bun {
+
+// What an entry point says of the names that its callers pass. Common: Bun's own code spells them. Such a name gets a place in the VM's cache of identifiers, which then answers for it without the atom table of the process. The name that loses the place can lose its last reference there. Rare: they come out of data, which has more names than the cache has places. Such a name goes to the atom table and takes no place.
+enum class NameIs : uint8_t {
+    Common,
+    Rare,
+};
+
+// The cache has no place for a longer name.
+inline constexpr size_t maxLengthOfCachedName = 27;
+
+JSC::Identifier toIdentifier(JSC::VM&, const EncodedSlice&, NameIs);
+JSC::Identifier toIdentifier(JSC::VM&, std::span<const Latin1Character>, NameIs);
+JSC::Identifier toIdentifier(JSC::VM&, const BunString&, NameIs);
+
+}
 
 namespace Zig {
 
@@ -250,11 +269,24 @@ static const WTF::String toStringStatic(EncodedSlice str)
     return WTF::String(AtomStringImpl::add(std::span { byteCast<Latin1Character>(untagged), str.len }));
 }
 
-static const JSC::Identifier toIdentifier(EncodedSlice str, JSC::JSGlobalObject* global)
+// The characters of a name that the VM's cache of identifiers can hold: borrowed Latin-1, or UTF-8 that is all ASCII, and at most Bun::maxLengthOfCachedName of them.
+static std::optional<std::span<const Latin1Character>> cacheableName(EncodedSlice str)
+{
+    if (str.len > Bun::maxLengthOfCachedName || isTaggedUTF16Ptr(str.ptr) || isTaggedExternalPtr(str.ptr))
+        return std::nullopt;
+    std::span name { byteCast<Latin1Character>(untag(str.ptr)), str.len };
+    if (isTaggedUTF8Ptr(str.ptr) && !WTF::charactersAreAllASCII(name))
+        return std::nullopt;
+    return name;
+}
+
+static const JSC::Identifier toIdentifier(EncodedSlice str, JSC::JSGlobalObject* global, Bun::NameIs guess)
 {
     if (str.len == 0 || str.ptr == nullptr) {
         return JSC::Identifiers::emptyIdentifier();
     }
+    if (auto name = cacheableName(str))
+        return Bun::toIdentifier(global->vm(), *name, guess);
     WTF::String wtfstr = Zig::isTaggedExternalPtr(str.ptr) ? toString(str) : Zig::toStringCopy(str);
     JSC::Identifier id = JSC::Identifier::fromString(global->vm(), wtfstr);
     return id;

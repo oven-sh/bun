@@ -459,7 +459,7 @@ function withoutSourcePhase(source: string) {
   const edits = Array.from(findInCode(source, SOURCE_PHASE), ({ 0: found, 1: name, 2: path, index }): Edit => [
     index,
     index + found.length,
-    name ? `var ${name} = __moduleSource(${path})` : "__laterSource",
+    name ? `const ${name} = __moduleSource(${path})` : "__laterSource",
   ]);
   return edits.length ? applyEdits(source, edits) + SOURCE_HELPERS : source;
 }

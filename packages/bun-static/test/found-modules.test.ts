@@ -264,6 +264,20 @@ describe.skipIf(!hasTier)("found by the tests of Bun", () => {
       ...flags,
     );
     agrees(
+      "import source is not undefined around a cycle",
+      {
+        "main.mjs": `import source above from "./empty.wasm";
+          import "./other.mjs";
+          import source below from "./empty.wasm";
+          export { above, below };`,
+        "other.mjs": `import { above, below } from "./main.mjs";
+          console.log(typeof above);
+          try { console.log(below === above); } catch (error) { console.log(error instanceof ReferenceError); }`,
+        "empty.wasm": "\0asm\x01\0\0\0",
+      },
+      ...flags,
+    );
+    agrees(
       "import source by the path of an imported file",
       {
         "main.mjs": `import path from "./an empty.wasm";

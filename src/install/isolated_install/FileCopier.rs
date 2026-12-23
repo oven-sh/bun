@@ -84,7 +84,7 @@ impl FileCopier {
                     let Some(entry_dirname) = bun_paths::dirname(entry.path) else {
                         return Err(first_err);
                     };
-                    let _ = bun_sys::make_path::make_path(&dest_dir, entry_dirname);
+                    bun_sys::make_path::make_path(&dest_dir, entry_dirname)?;
                     bun_sys::copy_file::copy_file(&src, &dest)?;
                 }
             }
@@ -101,7 +101,7 @@ impl FileCopier {
                     Ok(f) => f,
                     Err(_) => {
                         if let Some(entry_dirname) = bun_paths::dirname(entry.path) {
-                            let _ = bun_sys::make_path::make_path(&dest_dir, entry_dirname);
+                            bun_sys::make_path::make_path(&dest_dir, entry_dirname)?;
                         }
 
                         dest_dir.create_file_z(entry.path, Default::default())?

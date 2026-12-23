@@ -268,7 +268,7 @@ fn add_glob_error(
     user_pattern: &[u8],
     root_dir: &[u8],
     err: &bun_sys::Error,
-) -> crate::Error {
+) {
     let failed_path = Path::resolve(&[root_dir, &err.path]);
     let _ = bun_ast::add_error_pretty!(
         log,
@@ -280,7 +280,6 @@ fn add_glob_error(
         <&'static str>::from(err.syscall),
         bun_core::fmt::escape_control_chars(&failed_path),
     );
-    crate::Error::InstallFailed
 }
 
 impl WorkspaceMap {
@@ -308,6 +307,7 @@ impl WorkspaceMap {
         self.process_names_array(json_cache, log, arr, source, q.loc, missing_workspace)
     }
 
+    /// Goes on after an error, so the map has every workspace that could be read.
     pub(crate) fn process_names_array(
         &mut self,
         json_cache: &mut WorkspacePackageJSONCache,
@@ -339,7 +339,7 @@ impl WorkspaceMap {
                     arr.item_loc(source, i),
                     "Workspaces expects an array of strings, like:\n  <r><green>\"workspaces\"<r>: [\n    <green>\"path/to/package\"<r>\n  ]"
                 );
-                return Err(crate::Error::InvalidPackageJSON);
+                continue;
             };
 
             if matches!(input_path, b"" | b"." | b"./" | b".\\") {
@@ -442,7 +442,8 @@ impl WorkspaceMap {
                 walker.follow_matched_symlinks();
                 let mut iter = glob::walk::Iterator::new(&mut walker);
                 if let Err(e) = iter.init()? {
-                    return Err(add_glob_error(log, source, loc, user_pattern, root_dir, &e));
+                    add_glob_error(log, source, loc, user_pattern, root_dir, &e);
+                    continue;
                 }
 
                 loop {
@@ -450,14 +451,19 @@ impl WorkspaceMap {
                         Ok(Some(r)) => r,
                         Ok(None) => break,
                         Err(e) => {
-                            return Err(add_glob_error(
-                                log,
-                                source,
-                                loc,
-                                user_pattern,
-                                root_dir,
-                                &e,
-                            ));
+                            let dir = match path::basename(&e.path) {
+                                b"package.json" => path::dirname_or_root(&e.path),
+                                _ => &e.path,
+                            };
+                            let is_last_level = !strings::contains(glob_pattern, b"**")
+                                && path::components(glob_pattern).count()
+                                    == path::components(dir).count() + 1;
+                            if !(is_last_level && negated.excludes(dir))
+                                && !negated.excludes_all_in(dir)
+                            {
+                                add_glob_error(log, source, loc, user_pattern, root_dir, &e);
+                            }
+                            continue;
                         }
                     };
                     let matched_path: &[u8] = &matched_path_owned;
@@ -565,7 +571,7 @@ impl WorkspaceMap {
         let mut matched = false;
         for i in 0..arr.len() {
             let Some(input_path) = arr.item_str(i, &scratch) else {
-                return false;
+                continue;
             };
             let entry: &[u8] = &workspaces_entry(input_path);
             if glob::detect_glob_syntax(entry) {

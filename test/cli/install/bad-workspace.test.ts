@@ -104,6 +104,30 @@ test.concurrent.skipIf(isWindows || isRoot).each([
   }
 });
 
+test.concurrent.skipIf(isWindows || isRoot).each([
+  [["pkgs/*", "!pkgs/secret"], 0o000, true],
+  [["pkgs/*", "!pkgs/secret"], 0o444, true],
+  [["pkgs/**", "!pkgs/secret/**"], 0o000, true],
+  // pkgs/secret/a would be a member.
+  [["pkgs/**", "!pkgs/secret"], 0o000, false],
+  [["pkgs/*", "pkgs/*/*", "!pkgs/secret"], 0o000, false],
+])("%j, mode %o: the excluded directory is passed over: %p", async (workspaces, mode, isPassedOver) => {
+  using dir = tempDir("bad-workspace-negated-eacces", {
+    "package.json": rootPackageJson(workspaces),
+    ...PKG1,
+    "pkgs/secret": {},
+  });
+  const secret = join(String(dir), "pkgs", "secret");
+  chmodSync(secret, mode);
+  try {
+    if (isPassedOver) await expectOnlyPkg1Found(String(dir));
+    else
+      expect(await runInstall(String(dir))).toMatchObject({ stderr: expect.stringContaining("EACCES"), exitCode: 1 });
+  } finally {
+    chmodSync(secret, 0o755);
+  }
+});
+
 // `bun add` walks the glob again when it writes package.json back. The registry removes the
 // directory between the two walks.
 test.concurrent("glob entry that fails when bun add writes package.json back is reported", async () => {
@@ -589,6 +613,57 @@ describe.concurrent.each([
     expect(existsSync(join(project.member, "bun.lock"))).toBe(false);
     expect(exitCode).toBe(1);
   });
+});
+
+describe.concurrent("below a root whose workspaces entries cannot all be read", () => {
+  const folders = {
+    "pkgs/aa/package.json": JSON.stringify({ name: "aa" }),
+    ...PKG1,
+    "pkgs/zz/package.json": JSON.stringify({ name: "zz" }),
+    "other/package.json": JSON.stringify({ name: "other" }),
+  };
+  async function expectRootIsFound(dir: string, error: string) {
+    const installed = await runInstall(join(dir, "pkgs", "pkg1"));
+    expect(errorLines(installed.stderr)).toEqual([error]);
+    expect(installed.exitCode).toBe(1);
+
+    const alone = await runInstall(join(dir, "other"));
+    expect(errorLines(alone.stderr)).toEqual([]);
+    expect(alone.exitCode).toBe(0);
+  }
+
+  test.each([[[1, "pkgs/pkg1"]], [["pkgs/*", 1]]])("a member of %j is not a separate project", async workspaces => {
+    using dir = tempDir("bad-workspace-member", { "package.json": JSON.stringify({ workspaces }), ...folders });
+    await expectRootIsFound(String(dir), "error: Workspaces expects an array of strings, like:");
+  });
+
+  test("a member listed after a glob under a missing directory is not a separate project", async () => {
+    using dir = tempDir("bad-workspace-member", folders);
+    const entry = `${String(dir).replaceAll("\\", "/")}/missing/*`;
+    writeFileSync(join(String(dir), "package.json"), rootPackageJson([entry, "pkgs/*"]));
+    await expectRootIsFound(
+      String(dir),
+      `error: Failed to run workspace pattern ${entry}: ENOENT (open "${join(String(dir), "missing")}")`,
+    );
+  });
+
+  // The order of the walk is up to the file system.
+  test.skipIf(isWindows || isRoot).each(["aa", "zz"])(
+    "a member next to the unreadable directory %s is not a separate project",
+    async name => {
+      using dir = tempDir("bad-workspace-member", { "package.json": rootPackageJson(["pkgs/*"]), ...folders });
+      const sibling = join(String(dir), "pkgs", name);
+      chmodSync(sibling, 0o000);
+      try {
+        await expectRootIsFound(
+          String(dir),
+          `error: Failed to run workspace pattern pkgs/*: EACCES (open "${sibling}")`,
+        );
+      } finally {
+        chmodSync(sibling, 0o755);
+      }
+    },
+  );
 });
 
 // The package.json that `bun install` finds above the directory it runs in becomes the root of

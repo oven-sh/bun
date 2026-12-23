@@ -929,25 +929,21 @@ impl<'a> LifecycleScriptSubprocess<'a> {
     fn discard_packages_with_unfinished_scripts(&self) {
         Output::flush();
         if let Some(InstallCtx::Hoisted { unfinished, .. }) = &self.ctx {
-            for (tree_id, folder_name) in unfinished.borrow().iter() {
-                crate::package_installer::remove_placed_package(
-                    &self.manager().lockfile,
-                    *tree_id,
-                    folder_name,
-                );
-            }
+            crate::package_installer::remove_packages_with_unfinished_scripts(
+                self.manager(),
+                unfinished,
+            );
         } else if let Some((entry_id, installer)) = self.ctx.as_ref().and_then(InstallCtx::isolated)
         {
-            installer.discard_entries_with_unfinished_scripts(entry_id);
+            installer.discard_entries_with_unfinished_scripts(Some(entry_id));
         }
     }
 
     fn discard_failed_optional_package(&mut self) {
-        self.forget_unfinished_scripts();
         let deleted = match self.ctx.take() {
             Some(InstallCtx::Hoisted { tree_id, .. }) => {
                 crate::package_installer::remove_placed_package(
-                    &self.manager().lockfile,
+                    self.manager(),
                     tree_id,
                     &self.package_name,
                 );

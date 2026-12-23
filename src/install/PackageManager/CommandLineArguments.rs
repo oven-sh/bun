@@ -1905,12 +1905,25 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
                 .map(|name| strings::trim(name, &strings::WHITESPACE_CHARS));
         }
 
+        let warn_ignored = |flag: &str, value: &[u8], expected: &str| {
+            if first_parse && !cli.log_level.is_silent() {
+                bun_core::warn!(
+                    "ignoring {} {}: expected {}",
+                    flag,
+                    bun_core::fmt::quote(value),
+                    expected,
+                );
+            }
+        };
+
         if let Some(concurrency) = args.option(b"--concurrent-scripts") {
-            // 0 means the default, like in bunfig.toml. With a real limit of 0, no script would
-            // ever start.
-            cli.concurrent_scripts = strings::parse_int::<usize>(concurrency, 10)
-                .ok()
-                .filter(|&n| n != 0);
+            match strings::parse_int::<usize>(concurrency, 10) {
+                // 0 means the default, like in bunfig.toml. With a real limit of 0, no script would
+                // ever start.
+                Ok(0) => {}
+                Ok(n) => cli.concurrent_scripts = Some(n),
+                Err(_) => warn_ignored("--concurrent-scripts", concurrency, "a number"),
+            }
         }
 
         // A second `chdir` would resolve a relative path from inside the first one's target.
@@ -1988,10 +2001,16 @@ Full documentation is available at <magenta>https://bun.com/docs/pm/cli/prune<r>
             }
         }
 
-        cli.backend = args
-            .option(b"--backend")
-            .and_then(|backend| package_install::METHOD_MAP.get(backend).copied())
-            .filter(|backend| backend.is_supported());
+        if let Some(backend) = args.option(b"--backend") {
+            match package_install::METHOD_MAP.get(backend) {
+                Some(&method) => cli.backend = method.is_supported().then_some(method),
+                None => warn_ignored(
+                    "--backend",
+                    backend,
+                    "'hardlink', 'copyfile', 'symlink' or 'clonefile'",
+                ),
+            }
+        }
 
         if let Some(registry) = args.option(b"--registry") {
             if !strings::has_prefix(registry, b"https://")

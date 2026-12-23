@@ -1,4 +1,5 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
+use std::rc::Rc;
 
 use bun_collections::{DynamicBitSetList, IdSet, IdVec, StringHashMap};
 use bun_core::{Global, Output};
@@ -10,10 +11,12 @@ use crate::bun_progress::{NodeId, Progress};
 
 use crate::PackageManager;
 use crate::bin_real as bin;
+use crate::lifecycle_script_runner::UnfinishedScripts;
 use crate::lockfile::tree;
 use crate::package_install;
 use crate::package_installer::{
     DeferredLinks, NodeModulesFolder, PackageInstaller, RootContents, TreeContext,
+    remove_packages_with_unfinished_scripts,
 };
 use crate::package_manager::{self, WorkspaceFilter};
 use crate::package_manager_real::run_tasks::{Caller, run_tasks};
@@ -24,6 +27,7 @@ use crate::{DependencyID, PackageID};
 /// bar.
 struct RestoreManager<'a> {
     manager: &'a mut PackageManager,
+    unfinished_scripts: UnfinishedScripts,
     trees: tree::List,
     hoisted_dependencies: Vec<DependencyID>,
     log_level: package_manager::Options::LogLevel,
@@ -36,6 +40,7 @@ impl Drop for RestoreManager<'_> {
             this.progress.end();
             this.progress = Progress::default();
         }
+        remove_packages_with_unfinished_scripts(this, &self.unfinished_scripts);
         this.scripts_node = None;
         this.downloads_node = None;
         this.lockfile.buffers.trees = core::mem::take(&mut self.trees);
@@ -138,6 +143,7 @@ pub(crate) fn install_hoisted_packages(
 
     let restore_manager = RestoreManager {
         manager: this,
+        unfinished_scripts: Default::default(),
         trees: original_trees,
         hoisted_dependencies: original_tree_dep_ids,
         log_level,
@@ -294,6 +300,7 @@ pub(crate) fn install_hoisted_packages(
                             binaries: bin::PriorityQueue::init(),
                             pending_installs: Vec::new(),
                             bins_after_scripts: Vec::new(),
+                            linked_bins: Vec::new(),
                             install_count: 0,
                             replaced: Vec::new(),
                             inside_replaced_folder: false,
@@ -307,7 +314,7 @@ pub(crate) fn install_hoisted_packages(
                 destination_dir_subpath: bun_paths::Path::new(),
                 folder_path_buf: bun_paths::PathBuffer::ZEROED,
                 pending_lifecycle_scripts: Vec::new(),
-                unfinished_scripts: Default::default(),
+                unfinished_scripts: Rc::clone(&restore_manager.unfinished_scripts),
                 direct_packages: bin::LinkOrder::direct_packages(&this.lockfile)?,
                 copy_trees: {
                     let self_contained = this.lockfile.self_contained_workspace_ids();

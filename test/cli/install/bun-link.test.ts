@@ -2,6 +2,7 @@ import { file, spawn } from "bun";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import {
   access,
+  chmod,
   exists,
   link as fsLink,
   lstat,
@@ -18,6 +19,7 @@ import {
   bunEnv as env,
   isASAN,
   isMacOS,
+  isRoot,
   isWindows,
   readdirSorted,
   runBunInstall,
@@ -1095,6 +1097,96 @@ describe("global bin dir", () => {
     expect(result.out).toContain('success: unlinked package "first-owner"');
     if (!isWindows) expect(bin).toBeValidBin(linkTarget("second-owner", "cli.js"));
     expect(result.exitCode).toBe(0);
+  });
+
+  it.skipIf(isWindows || isRoot).each([
+    [0o555, "remove", "stuck-bin"],
+    [0o444, "open", ""],
+  ])("bun unlink fails if a bin stays, and can run again (%o)", async (mode, action, name) => {
+    using bunInstall = tempDir("link-global", {});
+    using pkg = tempDir("link-pkg", pkgFiles("stuck-bin", { "stuck-bin": "cli.js" }));
+    const binDir = join(String(bunInstall), "bin");
+    expect(await run("link", String(pkg), String(bunInstall))).toMatchObject({ exitCode: 0 });
+
+    await chmod(binDir, mode);
+    const failed = await run("unlink", String(pkg), String(bunInstall)).finally(() => chmod(binDir, 0o755));
+    expect(failed).toMatchObject({
+      err: `error: failed to ${action} ${join(binDir, name)}: EACCES (Permission denied)\n`,
+      exitCode: 1,
+    });
+
+    expect(await run("unlink", String(pkg), String(bunInstall))).toMatchObject({ err: "", exitCode: 0 });
+    expect(await readdirSorted(binDir)).toEqual([]);
+  });
+
+  it.skipIf(isWindows || isRoot)("bun unlink works below a folder that cannot be listed", async () => {
+    using bunInstall = tempDir("link-global", {});
+    using pkg = tempDir("link-pkg", pkgFiles("one", { one: "cli.js" }));
+    expect(await run("link", String(pkg), String(bunInstall))).toMatchObject({ exitCode: 0 });
+
+    await chmod(String(bunInstall), 0o111);
+    const result = await run("unlink", String(pkg), String(bunInstall)).finally(() => chmod(String(bunInstall), 0o755));
+    expect(result).toMatchObject({ err: "", exitCode: 0 });
+    expect(await readdirSorted(join(String(bunInstall), "bin"))).toEqual([]);
+  });
+
+  it("bun unlink keeps the bin of another package whose file is being rebuilt", async () => {
+    using bunInstall = tempDir("link-global", {});
+    using pkg = tempDir("link-pkg", pkgFiles("one", { one: "cli.js" }));
+    using other = tempDir("link-pkg", pkgFiles("one-more", { "one-more": "cli.js" }));
+    for (const dir of [pkg, other])
+      expect(await run("link", String(dir), String(bunInstall))).toMatchObject({ exitCode: 0 });
+    await rm(join(String(other), "cli.js"));
+
+    expect(await run("unlink", String(pkg), String(bunInstall))).toMatchObject({ err: "", exitCode: 0 });
+    expect(await readdirSorted(join(String(bunInstall), "bin"))).toEqual(
+      isWindows ? ["one-more.bunx", "one-more.exe"] : ["one-more"],
+    );
+  });
+
+  it.each([{}, { bin: { renamed: "cli.js" } }, { directories: { bin: "gone" } }])(
+    "bun unlink removes a bin that package.json no longer names: %j",
+    async manifest => {
+      using bunInstall = tempDir("link-global", {});
+      using pkg = tempDir("link-pkg", pkgFiles("old-bin", { "old-bin": "cli.js" }));
+      expect(await run("link", String(pkg), String(bunInstall))).toMatchObject({ exitCode: 0 });
+
+      await writeFile(join(String(pkg), "package.json"), JSON.stringify({ name: "old-bin", ...manifest }));
+      expect(await run("unlink", String(pkg), String(bunInstall))).toMatchObject({ err: "", exitCode: 0 });
+      expect(await readdirSorted(join(String(bunInstall), "bin"))).toEqual([]);
+    },
+  );
+
+  it.skipIf(isWindows || isRoot)("bun unlink undoes a link whose directories.bin cannot be read", async () => {
+    using bunInstall = tempDir("link-global", {});
+    using pkg = tempDir("link-pkg", {
+      "package.json": JSON.stringify({ name: "locked-bins", version: "1.0.0", directories: { bin: "tools" } }),
+      "tools": {},
+    });
+    await chmod(join(String(pkg), "tools"), 0o000);
+    const results = [];
+    for (const command of ["link", "unlink"] as const)
+      results.push(await run(command, String(pkg), String(bunInstall)));
+    await chmod(join(String(pkg), "tools"), 0o755);
+
+    expect(results).toMatchObject([
+      { err: "error: failed to link the package's bin: EACCES\n", exitCode: 1 },
+      { err: "", out: expect.stringContaining('success: unlinked package "locked-bins"'), exitCode: 0 },
+    ]);
+  });
+
+  it.skipIf(isWindows || isRoot)("bun link says why it cannot replace what has the package's name", async () => {
+    using bunInstall = tempDir("link-global", { "install/global/node_modules/taken/lib/index.js": "" });
+    using pkg = tempDir("link-pkg", pkgFiles("taken", {}));
+    const lib = join(String(bunInstall), "install", "global", "node_modules", "taken", "lib");
+
+    await chmod(lib, 0o555);
+    const result = await run("link", String(pkg), String(bunInstall));
+    await chmod(lib, 0o755);
+    expect(result).toMatchObject({
+      err: `error: failed to remove "${join(lib, "..")}": EACCES\n`,
+      exitCode: 1,
+    });
   });
 
   it("bun link again replaces the bin links it made before", async () => {

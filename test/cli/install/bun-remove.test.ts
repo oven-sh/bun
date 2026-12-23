@@ -1,10 +1,11 @@
 import { file, spawn } from "bun";
-import { afterAll, beforeAll, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { chmodSync, existsSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync } from "fs";
 import { mkdir, writeFile } from "fs/promises";
 import {
   bunExe,
   bunEnv as env,
+  isRoot,
   isWindows,
   normalizeBunSnapshot,
   tempDir,
@@ -735,6 +736,49 @@ it.concurrent.each(["../src", "./bar", "file:./bar"])(
   },
 );
 
+it.concurrent("bun remove @scope/.. doesn't touch node_modules", async () => {
+  using dir = tempDir("bun-remove-dots", {
+    ...local("foo"),
+    ...local("bar"),
+    "package.json": JSON.stringify({ dependencies: { foo: "file:./foo", "@scope/bar": "file:./bar" } }),
+  });
+  expect((await run(String(dir), "install")).exitCode).toBe(0);
+
+  expect(await remove(String(dir), "foo", "@scope/..")).toMatchObject({ exitCode: 0 });
+  expect(existsSync(join(String(dir), "node_modules", "@scope", "bar", "package.json"))).toBe(true);
+});
+
+// macOS and Windows find the installed package under the other name.
+it.concurrent.each([
+  ["remove bar Foo", "foo"],
+  ["remove bar @Scope/foo", "@scope/foo"],
+  ["remove bar @scope/Foo", "@scope/foo"],
+  ["add Foo@file:./bar --dev --omit=dev", "foo"],
+])("bun %s keeps %s", async (command, installed) => {
+  using dir = tempDir("bun-remove-case", {
+    ...local("foo"),
+    ...local("bar"),
+    "package.json": JSON.stringify({ dependencies: { [installed]: "file:./foo", bar: "file:./bar" } }),
+  });
+  expect((await run(String(dir), "install")).exitCode).toBe(0);
+
+  expect(await run(String(dir), ...command.split(" "))).toMatchObject({ exitCode: 0 });
+  expect(existsSync(join(String(dir), "node_modules", installed, "package.json"))).toBe(true);
+});
+
+// macOS and Windows put both packages into one folder, so one of the names is not spelled like its path.
+it.concurrent.each(["@Scope/foo", "@scope/bar"])("bun remove %s removes it next to another spelling", async name => {
+  using dir = tempDir("bun-remove-scope-case", {
+    ...local("foo"),
+    ...local("bar"),
+    "package.json": JSON.stringify({ dependencies: { "@Scope/foo": "file:./foo", "@scope/bar": "file:./bar" } }),
+  });
+  expect((await run(String(dir), "install", "--linker", "isolated")).exitCode).toBe(0);
+
+  expect(await run(String(dir), "remove", name, "--linker", "isolated")).toMatchObject({ exitCode: 0 });
+  expect(["@Scope/foo", "@scope/bar"].filter(it => !existsSync(join(String(dir), "node_modules", it)))).toEqual([name]);
+});
+
 it.concurrent("bun r is an alias of bun remove", async () => {
   using dir = tempDir("bun-r-alias", {
     ...local("foo"),
@@ -794,6 +838,150 @@ it.serial.skipIf(isWindows)("bun remove that cannot save bun.lock leaves node_mo
   } finally {
     chmodSync(String(dir), 0o755);
   }
+});
+
+describe.concurrent.skipIf(isWindows || isRoot)("what cannot be deleted", () => {
+  const packageJson = (...names: string[]) =>
+    JSON.stringify({ name: "root", dependencies: Object.fromEntries(names.map(name => [name, `file:./${name}`])) });
+  const problems = (stderr: string) => stderr.split("\n").filter(line => /^(error|warn):/.test(line));
+
+  // Installs foo and bar, then runs `command` while `readOnly` cannot be written to.
+  async function runWithReadOnly(dir: string, linker: string, readOnly: string, command: string, mode = 0o555) {
+    expect(await run(dir, "install", "--linker", linker)).toMatchObject({ exitCode: 0 });
+    if (command === "install") await writeFile(join(dir, "package.json"), packageJson("bar"));
+    await mkdir(join(dir, readOnly), { recursive: true });
+    chmodSync(join(dir, readOnly), mode);
+    try {
+      const { stderr, exitCode } = await run(dir, ...command.split(" "), "--linker", linker);
+      return { problems: problems(stderr), exitCode };
+    } finally {
+      if (existsSync(join(dir, readOnly))) chmodSync(join(dir, readOnly), 0o755);
+    }
+  }
+  const project = () =>
+    tempDir("bun-remove-stuck", {
+      ...localBin("foo"),
+      ...local("bar"),
+      "foo/lib/index.js": "",
+      "package.json": packageJson("foo", "bar"),
+    });
+
+  describe.each(["hoisted", "isolated"])("%s", linker => {
+    it.each(["remove foo", "remove foo --silent"])("bun %s fails if the package stays", async command => {
+      using dir = project();
+      expect(await runWithReadOnly(String(dir), linker, "node_modules", command)).toEqual({
+        problems: ["error: failed to remove node_modules/foo: EACCES (Permission denied)"],
+        exitCode: 1,
+      });
+    });
+
+    it.each([
+      ["remove foo", 0o555, "remove node_modules/.bin/foo"],
+      ["remove foo", 0o000, "open node_modules/.bin"],
+      ["remove foo", 0o444, "open node_modules/.bin"],
+    ])("bun %s fails if the package's bin stays (%o)", async (command, mode, failure) => {
+      using dir = project();
+      expect(await runWithReadOnly(String(dir), linker, "node_modules/.bin", command, mode)).toEqual({
+        problems: [`error: failed to ${failure}: EACCES (Permission denied)`],
+        exitCode: 1,
+      });
+    });
+
+    it.each(["a/node_modules", "a/node_modules/@scope"])("bun remove fails if it cannot open %s", async folder => {
+      using dir = tempDir("bun-remove-unopened", {
+        ...local("foo"),
+        ...local("bar"),
+        "package.json": JSON.stringify({ workspaces: ["a"], dependencies: { "@scope/x": "file:./bar" } }),
+        "a/package.json": JSON.stringify({ name: "a", dependencies: { "@scope/x": "file:../foo" } }),
+      });
+      expect(await runWithReadOnly(String(dir), linker, folder, "remove @scope/x --filter a", 0o000)).toEqual({
+        problems: [`error: failed to open ${folder}: EACCES (Permission denied)`],
+        exitCode: 1,
+      });
+    });
+
+    it.each([
+      ["node_modules", 0o555, "remove node_modules/foo"],
+      ["node_modules/.bin", 0o555, "remove node_modules/.bin/foo"],
+      ["node_modules/.bin", 0o111, "open node_modules/.bin"],
+    ])("bun install warns if %s keeps what it dropped (%o)", async (readOnly, mode, failure) => {
+      using dir = project();
+      expect(await runWithReadOnly(String(dir), linker, readOnly, "install", mode)).toEqual({
+        problems: [`warn: failed to ${failure}: EACCES`],
+        exitCode: 0,
+      });
+    });
+
+    it("bun install fails if what it dropped stays and hides another package", async () => {
+      using dir = tempDir("bun-remove-hides", {
+        ...local("foo"),
+        ...local("bar"),
+        "package.json": JSON.stringify({ workspaces: ["a"], dependencies: { x: "file:./bar" } }),
+        "a/package.json": JSON.stringify({ name: "a", dependencies: { x: "file:../foo" } }),
+      });
+      expect(await run(String(dir), "install", "--linker", linker)).toMatchObject({ exitCode: 0 });
+
+      await writeFile(join(String(dir), "a", "package.json"), JSON.stringify({ name: "a" }));
+      chmodSync(join(String(dir), "a", "node_modules"), 0o555);
+      const { stderr, exitCode } = await run(String(dir), "install", "--linker", linker);
+      chmodSync(join(String(dir), "a", "node_modules"), 0o755);
+      expect(problems(stderr)).toEqual(["error: failed to remove a/node_modules/x: EACCES (Permission denied)"]);
+      expect(exitCode).toBe(1);
+    });
+
+    it.each(["remove foo", "install"])("bun %s passes over a scope that no lockfile has", async command => {
+      using dir = project();
+      expect(await runWithReadOnly(String(dir), linker, "node_modules/@other", command, 0o000)).toEqual({
+        problems: [],
+        exitCode: 0,
+      });
+    });
+
+    it("bun remove warns about a dead bin link of another package", async () => {
+      using dir = project();
+      expect(await run(String(dir), "install", "--linker", linker)).toMatchObject({ exitCode: 0 });
+      symlinkSync("../@scope/bar/cli.js", join(String(dir), "node_modules", ".bin", "dead"));
+      expect(await runWithReadOnly(String(dir), linker, "node_modules/.bin", "remove bar")).toEqual({
+        problems: ["warn: failed to remove node_modules/.bin/dead: EACCES"],
+        exitCode: 0,
+      });
+    });
+  });
+
+  it.each(["remove foo", "install"])("bun %s moves a folder aside", async command => {
+    using dir = project();
+    const result = await runWithReadOnly(String(dir), "hoisted", "node_modules/foo/lib", command);
+    const [moved, ...rest] = readdirSync(join(String(dir), "node_modules"))
+      .sort()
+      .slice(1);
+    chmodSync(join(String(dir), "node_modules", moved, "lib"), 0o755);
+
+    expect({ ...result, rest, bins: binEntries(String(dir)) }).toEqual({
+      problems: [`warn: failed to remove node_modules/foo: EACCES, moved it to node_modules/${moved}`],
+      exitCode: 0,
+      rest: ["bar"],
+      bins: [],
+    });
+  });
+
+  it("bun remove -g fails if the package's bin stays", async () => {
+    using dir = project();
+    const globalBin = join(String(dir), "global", "bin");
+    const globalEnv = {
+      BUN_INSTALL: join(String(dir), "global"),
+      BUN_INSTALL_GLOBAL_DIR: join(String(dir), "global", "install", "global"),
+      BUN_INSTALL_BIN: globalBin,
+    };
+    expect(await runWithEnv(globalEnv, String(dir), "add", "-g", join(String(dir), "foo"))).toMatchObject({
+      exitCode: 0,
+    });
+
+    chmodSync(globalBin, 0o555);
+    const { stderr, exitCode } = await runWithEnv(globalEnv, String(dir), "remove", "-g", "foo");
+    chmodSync(globalBin, 0o755);
+    expect(problems(stderr)).toEqual([`error: failed to remove ${join(globalBin, "foo")}: EACCES (Permission denied)`]);
+    expect(exitCode).toBe(1);
+  });
 });
 
 it.concurrent("bun remove -r is rejected and leaves package.json untouched", async () => {

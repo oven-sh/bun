@@ -618,6 +618,7 @@ pub struct PackageManager {
     pub(crate) trusted_deps_to_add_to_package_json: Vec<Box<[u8]>>,
 
     pub any_failed_to_install: bool,
+    pub removals: crate::prune::Removals,
 
     // When adding a `file:` dependency in a workspace package, we want to install it
     // relative to the workspace root, but the path provided is relative to the
@@ -949,6 +950,14 @@ impl PackageManager {
     #[inline]
     pub(crate) fn set_verbose_install(v: bool) {
         VERBOSE_INSTALL.store(v, core::sync::atomic::Ordering::Relaxed);
+    }
+    /// Whether a command that ran `install_with_manager` exits with 1.
+    pub fn has_failed(&self) -> bool {
+        self.any_failed_to_install || self.removals.any_failed()
+    }
+    /// False with `--silent`, and in the runtime with `logLevel = "error"`.
+    pub(crate) fn prints_warnings() -> bool {
+        (bun_ast::DEFAULT_LOG_LEVEL.load()).at_least(bun_ast::Level::Warn)
     }
 
     /// Associated-fn spelling that forwards to the free [`init`] so callers
@@ -1530,6 +1539,7 @@ fn allocate_package_manager(
         wr!(known_npm_aliases, NpmAliasMap::default());
         wr!(trusted_deps_to_add_to_package_json, Vec::new());
         wr!(any_failed_to_install, false);
+        wr!(removals, Default::default());
         wr!(updating_packages, StringArrayHashMap::default());
         wr!(updating_catalogs, Vec::new());
         wr!(update_target_workspaces, None);
@@ -2758,6 +2768,15 @@ fn init_with_runtime_once(
     {
         match (manager.lockfile).load_from_dir(dir.fd(), Some(&manager.options), log) {
             lockfile::LoadResult::Ok(_) => {}
+            lockfile::LoadResult::Err(cause) if PackageManager::prints_warnings() => {
+                bun_core::warn!(
+                    "ignoring lockfile: failed to {} {}: {}",
+                    cause.step.verb(),
+                    bstr::BStr::new(cause.lockfile_path.as_bytes()),
+                    cause.value.name(),
+                );
+                manager.lockfile.init_empty();
+            }
             _ => manager.lockfile.init_empty(),
         }
         // Workspace paths are relative to `root_dir`. A lockfile records them relative to its own
@@ -2806,7 +2825,7 @@ fn parse_runtime_root(
 ) -> crate::Result<()> {
     let path = package_json_in(root_dir);
     // The messages in this log point into `source`.
-    let parse_log = bun_ast::Log::init();
+    let mut parse_log = bun_ast::Log::init();
     // Cloned because the `workspaces` walk below may grow the cache holding this entry.
     let (source, json) = {
         let entry = manager
@@ -2837,6 +2856,18 @@ fn parse_runtime_root(
             lockfile.append_package(&root)?;
             Ok(())
         });
+    if let Err(err) = &result
+        && PackageManager::prints_warnings()
+    {
+        let first_error = (parse_log.msgs.get_mut().iter()).find(|m| m.kind == bun_ast::Kind::Err);
+        bun_core::warn!(
+            "ignoring overrides, catalogs and workspaces in {}: {}",
+            bun_core::fmt::escape_control_chars(&path),
+            bstr::BStr::new(
+                first_error.map_or_else(|| err.name().as_bytes(), |m| &m.data.text[..])
+            ),
+        );
+    }
     if parse_log.has_errors() {
         parse_log.append_to(log);
     }

@@ -83,7 +83,7 @@ function serveRegistry(packages: Record<string, RegistryPackage>) {
     port: 0,
     async fetch(request) {
       const { origin, pathname } = new URL(request.url);
-      const name = pathname.slice(1).replace(/-\d\.0\.0\.tgz$/, "");
+      const name = decodeURIComponent(pathname.slice(1)).replace(/-\d\.0\.0\.tgz$/, "");
       const pkg = packages[name];
       if (!pkg) return new Response("not found", { status: 404 });
       if (pathname.endsWith(".tgz")) {
@@ -152,6 +152,7 @@ const shimSource = /* c */ `
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int interrupted(const char *name) {
@@ -209,6 +210,19 @@ int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpat
     return -1;
   }
   return real_renameat(olddirfd, oldpath, newdirfd, newpath);
+}
+
+// The disk is full for a directory called STAGING_TEST_NO_MKDIR.
+int mkdirat(int dirfd, const char *path, mode_t mode) {
+  static int (*real_mkdirat)(int, const char *, mode_t);
+  if (!real_mkdirat) real_mkdirat = dlsym(RTLD_NEXT, "mkdirat");
+  const char *name = getenv("STAGING_TEST_NO_MKDIR");
+  const char *slash = strrchr(path, '/');
+  if (name && strcmp(slash ? slash + 1 : path, name) == 0) {
+    errno = ENOSPC;
+    return -1;
+  }
+  return real_mkdirat(dirfd, path, mode);
 }
 
 // Only the files of the package count: bun unlinks other things on its way.
@@ -357,6 +371,37 @@ for (const [linker, packageDir] of Object.entries(packageDirs)) {
     expect(entriesOf(installedParent).sort()).toEqual(finishedParentListing);
   });
 }
+
+test.concurrent.skipIf(!shimDir).each([
+  [".bin", "hoisted", "hardlink", "warm"],
+  [".bin", "isolated", "hardlink", "warm"],
+  ["lib", "hoisted", "copyfile", "warm"],
+  ["lib", "isolated", "copyfile", "warm"],
+  ["@scope+tool@1.0.0", "isolated", "hardlink", "warm"],
+  ["@scope", "isolated", "hardlink", "warm"],
+  ["@scope", "hoisted", "hardlink", "cold"],
+])("a full disk while making %s is reported as that (%s, %s, %s cache)", async (name, linker, backend, cache) => {
+  const files = { "package/package.json": "{}", "package/lib/cli.js": "" };
+  const tgz = await new Bun.Archive(files, { compress: "gzip" }).bytes();
+  using registry = serveRegistry({ "@scope/tool": { tgz, bin: "lib/cli.js" } });
+  using dir = tempDir("mkdir-enospc", {
+    "package.json": JSON.stringify({ name: "app", dependencies: { "@scope/tool": "1.0.0" } }),
+    "bunfig.toml": ({ root }) =>
+      Bun.TOML.stringify({ install: { registry: registry.url.href, cache: join(root, ".bun-cache"), linker } }),
+  });
+  const root = String(dir);
+  if (cache === "warm") {
+    expect(await install(root)).toMatchObject({ exitCode: 0 });
+    rmSync(join(root, "node_modules"), { recursive: true });
+  }
+
+  const { stderr, exitCode } = await install(root, ["--backend", backend], {
+    ...preloadEnv(),
+    STAGING_TEST_NO_MKDIR: name,
+  });
+  expect([...new Set(stderr.match(/\bE[A-Z]{3,}\b/g))]).toEqual(["ENOSPC"]);
+  expect(exitCode).toBe(1);
+});
 
 // `--force` links a package that is already installed again. The hoisted linker has
 // always renamed the old directory aside first; the isolated linker deleted it where

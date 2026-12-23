@@ -376,6 +376,8 @@ pub struct TreeContext {
     /// Dependencies that have a bin and run lifecycle scripts, which may create the bin's file.
     /// A dependency is removed from the list once its bins are linked with no file missing.
     pub(crate) bins_after_scripts: Vec<bin::QueuedBin>,
+    /// The project's own dependencies whose bins went into this tree's `.bin` without an error.
+    pub(crate) linked_bins: Vec<bin::QueuedBin>,
 
     /// Number of installed dependencies. Could be successful or failure.
     pub(crate) install_count: usize,
@@ -456,14 +458,16 @@ pub(crate) fn abs_node_modules_path(
 
 /// For a workspace or a `link:` package, this only removes the link.
 pub(crate) fn remove_placed_package(
-    lockfile: &Lockfile,
+    manager: &PackageManager,
     tree_id: lockfile::tree::Id,
     alias: &[u8],
 ) {
+    let lockfile = &*manager.lockfile;
     let string_buf = lockfile.buffers.string_bytes.as_slice();
-    let Some(Ok(node_modules)) =
-        abs_node_modules_path(lockfile, string_buf, tree_id).map(|path| Dir::open(&path))
-    else {
+    let Some(path) = abs_node_modules_path(lockfile, string_buf, tree_id) else {
+        return;
+    };
+    let Ok(node_modules) = Dir::open(&path) else {
         return;
     };
     // Rename first: a delete can stop midway, and a half-deleted package must not pass `verify`.
@@ -482,7 +486,19 @@ pub(crate) fn remove_placed_package(
         }
         let _ = node_modules.delete_tree(alias);
     }
-    crate::prune::prune_bins(&node_modules);
+    crate::prune::prune_bins(manager, &node_modules, &path);
+}
+
+/// For the end of an install. The next one would take these packages for installed and never run
+/// their scripts.
+pub(crate) fn remove_packages_with_unfinished_scripts(
+    manager: &PackageManager,
+    unfinished: &UnfinishedScripts,
+) {
+    Output::flush();
+    for (tree_id, folder_name) in unfinished.take() {
+        remove_placed_package(manager, tree_id, &folder_name);
+    }
 }
 
 /// Only checks the path rules. Used for the name of the project itself, of a workspace, or of a
@@ -796,8 +812,11 @@ impl PackageInstaller<'_> {
                     }
 
                     if manager.options.enable.fail_early() {
+                        remove_packages_with_unfinished_scripts(manager, &self.unfinished_scripts);
                         manager.crash();
                     }
+                } else if !global && self.direct_packages.is_set(package_id) {
+                    tree.linked_bins.push((dep_id, package_id));
                 }
 
                 break;
@@ -856,6 +875,14 @@ impl PackageInstaller<'_> {
             lockfile: &manager.lockfile,
             direct_packages: &self.direct_packages,
         };
+        // These optional packages were removed. Their names are handed over only now, because a
+        // script must not run another package's file in place of its dependency's.
+        if self.summary.fail == 0 {
+            for &(tree_id, _) in self.unfinished_scripts.borrow().iter() {
+                let tree = &mut self.trees[tree_id];
+                tree.bins_after_scripts.append(&mut tree.linked_bins);
+            }
+        }
         let mut queued = false;
         for tree in self.trees.iter_mut() {
             for bin in core::mem::take(&mut tree.bins_after_scripts) {
@@ -910,7 +937,7 @@ impl PackageInstaller<'_> {
             }),
         ) {
             // The next install runs the scripts.
-            remove_placed_package(&manager.lockfile, entry.tree_id, &name);
+            remove_placed_package(manager, entry.tree_id, &name);
             if !entry.optional {
                 self.on_scripts_error(manager, log_level, "spawn life-cycle", &name, err);
             }
@@ -959,11 +986,17 @@ impl PackageInstaller<'_> {
         }
 
         if manager.options.enable.fail_early() {
-            Global::exit(1);
+            self.exit_early(manager);
         }
 
         Output::flush();
         self.summary.fail += 1;
+    }
+
+    /// After the error is printed.
+    fn exit_early(&self, manager: &PackageManager) -> ! {
+        remove_packages_with_unfinished_scripts(manager, &self.unfinished_scripts);
+        Global::exit(1);
     }
 
     pub(crate) fn install_available_packages<const FORCE: bool>(
@@ -1407,6 +1440,8 @@ impl PackageInstaller<'_> {
             return;
         };
         let name = manager.lockfile.packages.items_name()[package_id];
+        // Also without a package.json, which a lookup in the cache takes for a miss.
+        manager.set_preinstall_state(package_id, crate::PreinstallState::Done);
 
         // If a newly computed integrity hash is available (e.g. for a GitHub
         // tarball) and the lockfile doesn't already have one, persist it so
@@ -1483,6 +1518,7 @@ impl PackageInstaller<'_> {
     }
 
     fn get_installed_package_scripts_count(
+        &self,
         manager: &PackageManager,
         alias: &[u8],
         package_id: PackageID,
@@ -1524,7 +1560,7 @@ impl PackageInstaller<'_> {
                     }
 
                     if manager.options.enable.fail_early() {
-                        Global::crash();
+                        self.exit_early(manager);
                     }
 
                     return 0;
@@ -2324,7 +2360,7 @@ impl PackageInstaller<'_> {
                     // `hasInstallScript` is a false positive when binding.gyp is not published.
                     let folder_path = self.package_path(alias.slice(string_buf!()));
                     let count = folder_path.map_or(0, |folder_path| {
-                        Self::get_installed_package_scripts_count(
+                        self.get_installed_package_scripts_count(
                             manager,
                             alias.slice(string_buf!()),
                             package_id,
@@ -2399,7 +2435,7 @@ impl PackageInstaller<'_> {
                                         ),
                                         (name,),
                                     );
-                                    Global::exit(1);
+                                    self.exit_early(manager);
                                 }
                             };
 
@@ -2420,7 +2456,7 @@ impl PackageInstaller<'_> {
                                         "Permission denied while writing packages into node_modules."
                                     ),
                                 );
-                                Global::exit(1);
+                                self.exit_early(manager);
                             }
                         }
                         NODE_MODULES_IS_OK.store(true, Ordering::Relaxed);
@@ -2566,6 +2602,11 @@ impl PackageInstaller<'_> {
                 Ok(Some(list)) => list,
                 Ok(None) => return false,
                 Err(err) => {
+                    // The next install runs the scripts.
+                    if manager.options.do_.run_scripts() {
+                        (self.unfinished_scripts.borrow_mut())
+                            .push((self.node_modules.tree_id, folder_name.into()));
+                    }
                     self.on_scripts_error(
                         manager,
                         log_level,

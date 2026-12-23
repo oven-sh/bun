@@ -660,7 +660,7 @@ impl Archiver {
                                     let Some(dirname) = bun_paths::dirname(path_slice) else {
                                         return Err(e.into());
                                     };
-                                    let _ = make_path_u16(dir, dirname);
+                                    make_path_u16(dir, dirname)?;
                                     bun_sys::openat_windows(dir_fd, path_slice, flags, 0)?
                                 }
                                 _ => return Err(e.into()),

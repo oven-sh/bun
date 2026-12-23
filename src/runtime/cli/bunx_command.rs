@@ -1350,7 +1350,14 @@ impl BunxCommand {
                 );
                 Global::exit(1);
             }
-            Ok(Err(_)) => Global::exit(1),
+            Ok(Err(err)) => {
+                Output::err(
+                    err,
+                    "bunx failed to install {}",
+                    (bun_core::fmt::for_terminal(BStr::new(&install_param)),),
+                );
+                Global::exit(1);
+            }
             Ok(Ok(result)) => result,
         };
 

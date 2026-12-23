@@ -1,6 +1,5 @@
 use bstr::BStr;
 
-use crate::api::bun::process::Status as ProcStatus;
 use crate::api::bun::process::sync::{
     Options as SpawnSyncOptions, Result as SpawnSyncResult, SyncStdio as Stdio, spawn as spawn_sync,
 };
@@ -519,16 +518,15 @@ impl PmVersionCommand {
         git_path
     }
 
-    /// Runs `argv` in `cwd` with its stdout buffered.
+    /// Runs `argv` in `cwd` with its output buffered.
     fn spawn_git(
         argv: &[&[u8]],
         cwd: &[u8],
-        stderr: Stdio,
     ) -> Result<bun_sys::Maybe<SpawnSyncResult>, bun_spawn::Error> {
         spawn_sync(&SpawnSyncOptions {
             argv: argv.iter().map(|arg| Box::<[u8]>::from(*arg)).collect(),
             stdout: Stdio::Buffer,
-            stderr,
+            stderr: Stdio::Buffer,
             stdin: Stdio::Ignore,
             cwd: Box::<[u8]>::from(cwd),
             envp: None,
@@ -539,17 +537,7 @@ impl PmVersionCommand {
     fn is_git_clean(cwd: &[u8]) -> bool {
         let git_path: &[u8] = &Self::find_git(cwd, "--git-tag-version");
 
-        match Self::spawn_git(&[git_path, b"status", b"--porcelain"], cwd, Stdio::Ignore) {
-            Ok(Ok(result)) => result.is_ok() && result.stdout.is_empty(),
-            Ok(Err(err)) => {
-                Output::err(err, "Failed to spawn git process", ());
-                Global::exit(1);
-            }
-            Err(err) => {
-                Output::err_generic("Failed to spawn git process: {}", (err.name(),));
-                Global::exit(1);
-            }
-        }
+        Self::run_git("status", &[git_path, b"status", b"--porcelain"], cwd).is_empty()
     }
 
     fn get_version_from_git(cwd: &[u8]) -> Vec<u8> {
@@ -563,7 +551,7 @@ impl PmVersionCommand {
             b"--abbrev=0",
             b"--match=*.*.*",
         ];
-        let result = match Self::spawn_git(&argv, cwd, Stdio::Buffer) {
+        let result = match Self::spawn_git(&argv, cwd) {
             Ok(Ok(result)) => result,
             Ok(Err(err)) => {
                 Output::err(err, "Git command failed unexpectedly", ());
@@ -600,10 +588,19 @@ impl PmVersionCommand {
         version.to_bytes()
     }
 
-    /// `git <what>`, which may have exited with a failure.
-    fn run_git(what: &str, argv: &[&[u8]], cwd: &[u8]) -> SpawnSyncResult {
-        match Self::spawn_git(argv, cwd, Stdio::Buffer) {
-            Ok(Ok(result)) => result,
+    /// The stdout of `git <what>`. If git fails, prints what it said and exits.
+    fn run_git(what: &str, argv: &[&[u8]], cwd: &[u8]) -> Vec<u8> {
+        match Self::spawn_git(argv, cwd) {
+            Ok(Ok(result)) if result.is_ok() => result.stdout,
+            Ok(Ok(result)) => {
+                Output::err_generic("Git {} failed ({})", (what, &result.status));
+                bun_core::pretty_error!(
+                    "{}{}",
+                    bun_core::fmt::escape_control_chars_multiline(&result.stdout),
+                    bun_core::fmt::escape_control_chars_multiline(&result.stderr),
+                );
+                Global::exit(1);
+            }
             Ok(Err(err)) => {
                 Output::err(err, "Git {} failed unexpectedly", (what,));
                 Global::exit(1);
@@ -618,15 +615,7 @@ impl PmVersionCommand {
     fn git_commit_and_tag(version: &[u8], custom_message: Option<&[u8]>, cwd: &[u8]) {
         let git_path: &[u8] = &Self::find_git(cwd, "--git-tag-version");
 
-        let staged = Self::run_git("add", &[git_path, b"add", b"package.json"], cwd);
-        if !staged.is_ok() {
-            let exit_code: i32 = match &staged.status {
-                ProcStatus::Exited(e) => i32::from(e.code),
-                _ => -1,
-            };
-            Output::err_generic("Git add failed with exit code {}", (exit_code,));
-            Global::exit(1);
-        }
+        Self::run_git("add", &[git_path, b"add", b"package.json"], cwd);
 
         let tag_name = format!("v{}", BStr::new(version)).into_bytes();
         let commit_message: Vec<u8> = match custom_message {
@@ -635,15 +624,9 @@ impl PmVersionCommand {
         };
 
         let commit: [&[u8]; 4] = [git_path, b"commit", b"-m", &commit_message];
-        if !Self::run_git("commit", &commit, cwd).is_ok() {
-            Output::err_generic("Git commit failed", ());
-            Global::exit(1);
-        }
+        Self::run_git("commit", &commit, cwd);
 
         let tag: [&[u8]; 6] = [git_path, b"tag", b"-a", &tag_name, b"-m", &tag_name];
-        if !Self::run_git("tag", &tag, cwd).is_ok() {
-            Output::err_generic("Git tag failed", ());
-            Global::exit(1);
-        }
+        Self::run_git("tag", &tag, cwd);
     }
 }

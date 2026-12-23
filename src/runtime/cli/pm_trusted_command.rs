@@ -430,6 +430,7 @@ impl TrustCommand {
         let max_concurrent = pm.options.max_concurrent_lifecycle_scripts;
         let load_lockfile = pm.load_lockfile_from_cwd::<true>();
         PackageManagerCommand::handle_load_lockfile_errors_for(&load_lockfile, log_level, "trust");
+        PackageManagerCommand::exit_if_migration_failed(pm, &load_lockfile);
         let linker = load_lockfile.node_linker(&pm.lockfile, pm.options.node_linker);
         update_lockfile_if_needed(pm, &load_lockfile);
         let recorded = read_trusted_dependencies(pm);

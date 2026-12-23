@@ -810,7 +810,7 @@ impl HardLinkWindowsInstallTask {
             _ => {}
         }
 
-        let _ = mkdir_recursive_os_path(path::dirname(dest).unwrap_or_default());
+        let made_parent = mkdir_recursive_os_path(path::dirname(dest).unwrap_or_default());
         if windows::CreateHardLinkW(dest, src).is_ok() {
             return None;
         }
@@ -826,7 +826,10 @@ impl HardLinkWindowsInstallTask {
         }
 
         let err = windows::CopyFileW(src, dest, false).err()?;
-        Some(err.to_e().into())
+        Some(match made_parent {
+            Ok(()) => err.to_e().into(),
+            Err(mkdir_err) => mkdir_err.into(),
+        })
     }
 }
 
@@ -1321,7 +1324,9 @@ impl PackageFiles<'_> {
         if self.destination_dir_subpath.as_bytes()[0] == b'@' {
             if let Some(slash) = strings::index_of_char_z(self.destination_dir_subpath, path::SEP) {
                 let subdir = &self.destination_dir_subpath.as_bytes()[..slash as usize];
-                let _ = destination_dir.make_dir(subdir);
+                if let Err(err) = destination_dir.make_path(subdir) {
+                    return Ok(InstallResult::fail(err.into(), Step::OpeningDestDir));
+                }
             }
         }
 
@@ -1408,7 +1413,8 @@ impl PackageFiles<'_> {
                 {
                     return Err(Failure::boxed(err.into(), Step::OpeningDestDir));
                 }
-                let _ = mkdir_recursive_os_path(&dest);
+                mkdir_recursive_os_path(&dest)
+                    .map_err(|err| Failure::boxed(err.into(), Step::OpeningDestDir))?;
             }
 
             let src = long_os_path(&[&src]);
@@ -1481,7 +1487,10 @@ impl PackageFiles<'_> {
                     Ok(f) => f,
                     Err(_) => {
                         if let Some(entry_dirname) = path::dirname(entry.path.as_bytes()) {
-                            let _ = bun_sys::make_path::make_path(destination_dir_, entry_dirname);
+                            bun_sys::make_path::make_path(destination_dir_, entry_dirname)
+                                .map_err(|err| {
+                                    copy_failed(err.into(), entry_dirname, failed_file)
+                                })?;
                         }
                         create(entry.path).map_err(|err| {
                             copy_failed(err.into(), entry.path.as_bytes(), failed_file)
@@ -1815,8 +1824,10 @@ impl<'a> PackageInstall<'a> {
         #[cfg(windows)]
         {
             let dest_wide = long_os_path(&[&self.node_modules.path, dest_path]);
-            if subdir.is_some() {
-                let _ = mkdir_recursive_os_path(dest_wide.dirname().unwrap_or_default());
+            if subdir.is_some()
+                && let Err(err) = mkdir_recursive_os_path(dest_wide.dirname().unwrap_or_default())
+            {
+                return InstallResult::fail(err.into(), Step::LinkingDependency);
             }
             let dest_z: &ZStr = &path::Path::from(&dest_wide[..]);
 

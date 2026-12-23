@@ -6,6 +6,7 @@ import {
   createReadStream,
   existsSync,
   constants as fsConstants,
+  linkSync,
   lstatSync,
   mkdtempSync,
   openSync,
@@ -23,6 +24,7 @@ import {
   bunExe,
   githubTarball,
   isLinux,
+  isRoot,
   isWindows,
   normalizeBunSnapshot,
   readdirSorted,
@@ -2695,12 +2697,12 @@ describe.concurrent("--dry-run and root lifecycle scripts", () => {
   });
 });
 
-// `files` go beside the package.json. The tarball is not sent before `hold` resolves.
-type ScriptPackage = { files?: Record<string, string>; hold?: Promise<unknown>; [field: string]: unknown };
+// `files` go beside the package.json. The tarball is not sent before `hold` resolves, or a `Response` is sent for it.
+type ScriptPackage = { files?: Record<string, string>; hold?: PromiseLike<unknown>; [field: string]: unknown };
 
 // A project whose registry serves `packages`, each as version 1.0.0.
 async function setupScriptPackages(linker: "hoisted" | "isolated", packages: Record<string, ScriptPackage>) {
-  const served = new Map<string, { manifest: object; tgz: Uint8Array; hold?: Promise<unknown> }>();
+  const served = new Map<string, { manifest: object; tgz: Uint8Array; hold?: PromiseLike<unknown> }>();
   for (const [name, { files, hold, ...fields }] of Object.entries(packages)) {
     const manifest = { name, version: "1.0.0", hasInstallScript: "scripts" in fields, ...fields };
     const entries: Record<string, string> = { "package/package.json": JSON.stringify(manifest) };
@@ -2715,8 +2717,8 @@ async function setupScriptPackages(linker: "hoisted" | "isolated", packages: Rec
       const pkg = served.get(pathname.slice(1).replace(/-1\.0\.0\.tgz$/, ""));
       if (!pkg) return new Response("not found", { status: 404 });
       if (pathname.endsWith(".tgz")) {
-        await pkg.hold;
-        return new Response(pkg.tgz);
+        const held = await pkg.hold;
+        return held instanceof Response ? held : new Response(pkg.tgz);
       }
       return Response.json({
         ...pkg.manifest,
@@ -3511,6 +3513,214 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("the install after a 
       expect(exitCode).toBe(1);
     }
   });
+});
+
+// `scripted` is in place and waits for `dep` when that ends the install.
+describe.concurrent.each(["hoisted", "isolated"] as const)("the install after one that ended early (%s)", linker => {
+  const patch = (from: string) =>
+    `diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-${from}\n+patched\n`;
+
+  test.each([
+    { title: "a patch that does not apply", args: [], firstPatch: "other", status: 200 },
+    { title: "a failed download with --production", args: ["--production"], firstPatch: "a", status: 404 },
+  ])("$title: runs the scripts", async ({ args, firstPatch, status }) => {
+    const first = Promise.withResolvers<Response | undefined>();
+    let tarball = first.promise;
+    using ctx = await setupScriptPackages(linker, {
+      scripted: { scripts: { postinstall: "echo ran > ran.txt" }, dependencies: { dep: "1.0.0" } },
+      dep: {
+        files: { "a.txt": "a\n" },
+        hold: { then: (...handlers) => tarball.then(...handlers) } as PromiseLike<unknown>,
+      },
+    });
+    await writeFile(
+      ctx.packageJson,
+      JSON.stringify({
+        name: "foo",
+        dependencies: { scripted: "1.0.0" },
+        trustedDependencies: ["scripted"],
+        patchedDependencies: { "dep@1.0.0": "dep.patch" },
+      }),
+    );
+    await writeFile(join(ctx.packageDir, "dep.patch"), patch(firstPatch));
+    expect(await ctx.bun("install", "--lockfile-only")).toMatchObject({ exitCode: 0 });
+
+    let ended = false;
+    const failing = ctx.bun("install", ...args).finally(() => (ended = true));
+    while (!ended && !existsSync(ctx.installed("scripted", "package.json"))) await Bun.sleep(1);
+    first.resolve(status === 200 ? undefined : new Response(null, { status }));
+    expect(await failing).toMatchObject({ exitCode: 1 });
+
+    tarball = Promise.resolve(undefined);
+    await writeFile(join(ctx.packageDir, "dep.patch"), patch("a"));
+    expect(await ctx.bun("install", ...args)).toMatchObject({ exitCode: 0 });
+    expect(existsSync(ctx.installed("scripted", "ran.txt"))).toBeTrue();
+  });
+});
+
+test.concurrent("an install that ends early keeps a package whose scripts ran before (isolated)", async () => {
+  let tarball: Promise<Response | undefined> = Promise.resolve(undefined);
+  using ctx = await setupScriptPackages("isolated", {
+    scripted: { scripts: { postinstall: "echo ran > ran.txt" }, dependencies: { dep: "1.0.0" } },
+    dep: { hold: { then: (...handlers) => tarball.then(...handlers) } as PromiseLike<unknown> },
+  });
+  await writeFile(
+    ctx.packageJson,
+    JSON.stringify({ name: "foo", dependencies: { scripted: "1.0.0" }, trustedDependencies: ["scripted"] }),
+  );
+  expect(await ctx.bun("install")).toMatchObject({ exitCode: 0 });
+
+  // `scripted` gets its link back, then waits for `dep`.
+  const links = ctx.installed(".bun", "scripted@1.0.0", "node_modules");
+  await rm(join(links, "dep"), { recursive: true });
+  await rm(ctx.installed(".bun", "dep@1.0.0"), { recursive: true });
+  expect(await ctx.bun("pm", "cache", "rm")).toMatchObject({ exitCode: 0 });
+  const second = Promise.withResolvers<Response>();
+  tarball = second.promise;
+
+  let ended = false;
+  const failing = ctx.bun("install", "--production").finally(() => (ended = true));
+  while (!ended && !(await readdirSorted(links)).includes("dep")) await Bun.sleep(1);
+  second.resolve(new Response(null, { status: 404 }));
+  expect(await failing).toMatchObject({ exitCode: 1 });
+  expect(existsSync(ctx.installed("scripted", "ran.txt"))).toBeTrue();
+});
+
+test.concurrent.skipIf(isWindows || isRoot).each(["hoisted", "isolated"] as const)(
+  "the install after the scripts of a package could not be read runs them (%s)",
+  async linker => {
+    const bin = { bin: { tool: "cli.js" }, files: { "cli.js": "" } };
+    using ctx = await setupScriptPackages(linker, {
+      scripted: { scripts: { postinstall: "echo ran > ran.txt" }, ...bin },
+      untrusted: bin,
+      user: { scripts: { postinstall: "ls -l ../.bin > bins.txt || true" }, dependencies: { scripted: "1.0.0" } },
+    });
+    await writeFile(
+      ctx.packageJson,
+      JSON.stringify({
+        name: "foo",
+        dependencies: { scripted: "1.0.0", untrusted: "1.0.0", user: "1.0.0" },
+        trustedDependencies: ["scripted", "user"],
+      }),
+    );
+    expect(await ctx.bun("install", "--backend=hardlink")).toMatchObject({ exitCode: 0 });
+    // The same file as in the cache.
+    const manifest = join(ctx.packageDir, "manifest.json");
+    linkSync(ctx.installed("scripted", "package.json"), manifest);
+    await rm(ctx.installed(), { recursive: true });
+
+    chmodSync(manifest, 0o000);
+    expect(await ctx.bun("install", "--backend=hardlink")).toMatchObject({ exitCode: 1 });
+    expect(await file(ctx.installed("user", "bins.txt")).text()).not.toContain("untrusted");
+    chmodSync(manifest, 0o644);
+    expect(await ctx.bun("install", "--backend=hardlink")).toMatchObject({ exitCode: 0 });
+    expect(existsSync(ctx.installed("scripted", "ran.txt"))).toBeTrue();
+  },
+);
+
+test.concurrent(
+  "the install after a bin could not be linked with --production runs the scripts (hoisted)",
+  async () => {
+    using ctx = await setupScriptPackages("hoisted", {
+      scripted: { scripts: { postinstall: "echo ran > ran.txt" }, bin: "cli.js", files: { "cli.js": "" } },
+    });
+    await writeFile(
+      ctx.packageJson,
+      JSON.stringify({ name: "foo", dependencies: { scripted: "1.0.0" }, trustedDependencies: ["scripted"] }),
+    );
+    expect(await ctx.bun("install", "--lockfile-only")).toMatchObject({ exitCode: 0 });
+
+    await write(ctx.installed(".bin"), "not a folder");
+    expect(await ctx.bun("install", "--production")).toMatchObject({
+      err: expect.stringContaining("error: failed to link scripted"),
+      exitCode: 1,
+    });
+
+    await rm(ctx.installed(".bin"));
+    expect(await ctx.bun("install", "--production")).toMatchObject({ exitCode: 0 });
+    expect(existsSync(ctx.installed("scripted", "ran.txt"))).toBeTrue();
+  },
+);
+
+describe.concurrent("a package whose dependency's bin could not be linked (isolated)", () => {
+  async function setup() {
+    const ctx = await setupScriptPackages("isolated", {
+      scripted: { scripts: { postinstall: "echo ran > ran.txt" }, dependencies: { tool: "1.0.0" } },
+      tool: { bin: "cli.js", files: { "cli.js": "" } },
+    });
+    const bin = ctx.installed(".bun", "scripted@1.0.0", "node_modules", ".bin");
+    const trust = (...trustedDependencies: string[]) =>
+      writeFile(ctx.packageJson, JSON.stringify({ dependencies: { scripted: "1.0.0" }, trustedDependencies }));
+    return Object.assign(ctx, { bin, trust });
+  }
+
+  test.each(["trusted", "newly trusted"])("runs its scripts next time: %s", async how => {
+    using ctx = await setup();
+    if (how === "newly trusted") {
+      await ctx.trust();
+      expect(await ctx.bun("install")).toMatchObject({ exitCode: 0 });
+      // A link that is made again has its bins linked again.
+      await rm(join(ctx.bin, "..", "tool"), { recursive: true });
+      await rm(ctx.bin, { recursive: true });
+    }
+    await ctx.trust("scripted");
+    await write(ctx.bin, "not a folder");
+    expect(await ctx.bun("install")).toMatchObject({ exitCode: 1 });
+
+    await rm(ctx.bin);
+    expect(await ctx.bun("install")).toMatchObject({ exitCode: 0 });
+    expect(existsSync(ctx.installed("scripted", "ran.txt"))).toBeTrue();
+  });
+
+  test("stays with --ignore-scripts", async () => {
+    using ctx = await setup();
+    await ctx.trust("scripted");
+    await write(ctx.bin, "not a folder");
+
+    expect(await ctx.bun("install", "--ignore-scripts")).toMatchObject({ exitCode: 1 });
+    expect(existsSync(ctx.installed("scripted", "package.json"))).toBeTrue();
+  });
+});
+
+test.concurrent("the bin names of a failed optional dependency don't go to a transitive one (hoisted)", async () => {
+  const bin = { bin: { tool: "cli.js" }, files: { "cli.js": "" } };
+  using ctx = await setupScriptPackages("hoisted", {
+    fails: { scripts: { postinstall: "exit 1" }, ...bin },
+    direct: { dependencies: { transitive: "1.0.0" } },
+    transitive: bin,
+  });
+  await writeFile(
+    ctx.packageJson,
+    JSON.stringify({
+      dependencies: { direct: "1.0.0" },
+      optionalDependencies: { fails: "1.0.0" },
+      trustedDependencies: ["fails"],
+    }),
+  );
+
+  expect(await ctx.bun("install")).toMatchObject({ exitCode: 0 });
+  expect(await readdirSorted(ctx.installed(".bin"))).toEqual([]);
+});
+
+test.concurrent("the bin names of a failed optional dependency don't go to a failed download (hoisted)", async () => {
+  using ctx = await setupScriptPackages("hoisted", {
+    fails: { scripts: { postinstall: "exit 1" }, bin: { tool: "cli.js" }, files: { "cli.js": "" } },
+    missing: { bin: { tool: "cli.js" }, hold: Promise.resolve(new Response(null, { status: 404 })) },
+  });
+  await writeFile(
+    ctx.packageJson,
+    JSON.stringify({
+      name: "foo",
+      dependencies: { missing: "1.0.0" },
+      optionalDependencies: { fails: "1.0.0" },
+      trustedDependencies: ["fails"],
+    }),
+  );
+  expect(await ctx.bun("install", "--lockfile-only")).toMatchObject({ exitCode: 0 });
+  await write(ctx.installed("missing", "cli.js"), "from another version");
+
+  expect(await ctx.bun("install")).toMatchObject({ exitCode: 1 });
+  expect(await readdirSorted(ctx.installed(".bin"))).toEqual([]);
 });
 
 test.concurrent("prints a failed script's output without changing non-UTF-8 bytes", async () => {

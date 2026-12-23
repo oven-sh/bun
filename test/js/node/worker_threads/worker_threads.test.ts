@@ -1,5 +1,5 @@
 import { describe, expect, it, setDefaultTimeout, test } from "bun:test";
-import { bunEnv, bunExe, isDebug, isLinux, isWindows, tempDir, tls, tmpdirSync } from "harness";
+import { bunEnv, bunExe, isDebug, isLinux, isWindows, nodeExeAtLeast, tempDir, tls, tmpdirSync } from "harness";
 import { once } from "node:events";
 import fs from "node:fs";
 import { join, relative, resolve } from "node:path";
@@ -416,6 +416,80 @@ test("node:net autoSelectFamily defaults are per thread", async () => {
     workerAfterMainSet: [true, 500],
   });
   expect(exitCode).toBe(0);
+});
+
+// What worker-dns-result-order.fixture.js prints under --dns-result-order=ipv4first: the rows that Node.js and Bun agree on.
+const dnsResultOrderRows = [
+  "main thread: ipv4first",
+  "Worker without execArgv: ipv4first",
+  "Worker with an empty execArgv: verbatim",
+  "Worker with an env of its own: ipv4first",
+  "Worker with an env of its own and an empty execArgv: verbatim",
+  "Worker that calls setDefaultResultOrder('ipv6first'): ipv6first",
+  "main thread after that Worker: ipv4first",
+  "Worker without execArgv of such a Worker: ipv4first",
+  "main thread after its own setDefaultResultOrder('ipv6first'): ipv6first",
+  "Worker without execArgv that is created after it: ipv4first",
+];
+
+for (const [name, runtime] of [
+  ["bun", bunExe()],
+  ["node", nodeExeAtLeast("26.3.0")],
+] as const) {
+  test.skipIf(!runtime)(
+    `--dns-result-order: a Worker without execArgv starts from its parent's order, like node v26 (${name})`,
+    async () => {
+      await using proc = Bun.spawn({
+        cmd: [runtime!, "--dns-result-order=ipv4first", join(import.meta.dir, "worker-dns-result-order.fixture.js")],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ rows: stdout.trim().split("\n"), stderr, exitCode }).toEqual({
+        rows: dnsResultOrderRows,
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
+}
+
+test("--dns-result-order: the global Worker starts from its parent's order too", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "--dns-result-order=ipv4first",
+      "-e",
+      `
+      const url = URL.createObjectURL(new Blob(['postMessage(require("node:dns").getDefaultResultOrder())']));
+      // What the Worker posts. A Worker that posts nothing is a row too: how it ended.
+      function inWorker(options) {
+        return new Promise(resolve => {
+          try {
+            const worker = new Worker(url, options);
+            worker.addEventListener("message", event => resolve(event.data));
+            worker.addEventListener("error", event => resolve("error: " + event.message));
+            worker.addEventListener("close", event => resolve("exit " + event.code));
+          } catch (error) {
+            resolve("threw: " + error.message);
+          }
+        });
+      }
+      console.log("global Worker without execArgv: " + (await inWorker()));
+      console.log("global Worker with an empty execArgv: " + (await inWorker({ execArgv: [] })));
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ rows: stdout.trim().split("\n"), stderr, exitCode }).toEqual({
+    rows: ["global Worker without execArgv: ipv4first", "global Worker with an empty execArgv: verbatim"],
+    stderr: "",
+    exitCode: 0,
+  });
 });
 
 test("eval does not leak source code", async () => {

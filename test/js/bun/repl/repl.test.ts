@@ -1103,6 +1103,31 @@ describe.concurrent("Bun REPL", () => {
       expect(stdout).toBe("true\n");
       expect(exitCode).toBe(0);
     });
+
+    test("--dns-result-order sets the order of node:dns, also in a Worker", async () => {
+      const { stdout, stderr, exitCode } = await runReplWith([
+        "--dns-result-order=ipv4first",
+        "-e",
+        `
+        const { Worker } = require("node:worker_threads");
+        const inWorker = await new Promise(resolve => {
+          const worker = new Worker(
+            'require("node:worker_threads").parentPort.postMessage(require("node:dns").getDefaultResultOrder())',
+            { eval: true },
+          );
+          worker.on("message", resolve);
+          worker.on("error", error => resolve("error: " + error.message));
+          worker.on("exit", exitCode => resolve("exit " + exitCode));
+        });
+        console.log(JSON.stringify({ main: require("node:dns").getDefaultResultOrder(), inWorker }));
+        `,
+      ]);
+      expect({ stdout, stderr, exitCode }).toEqual({
+        stdout: '{"main":"ipv4first","inWorker":"ipv4first"}\n',
+        stderr: "",
+        exitCode: 0,
+      });
+    });
   });
 });
 

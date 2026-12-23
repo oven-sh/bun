@@ -149,6 +149,8 @@ When a name resolves to more than one address, Bun tries the addresses one at a 
 
 Bun tries the next address as soon as an attempt fails, or after 250 ms without a connection. Earlier attempts keep going, up to six at a time, and Bun uses the first one that connects. While the name stays in the DNS cache, later connections start with the address that connected last. With `--dns-result-order` or `dns.setDefaultResultOrder()` set to `ipv4first` or `ipv6first`, every connection starts with that family.
 
+A Worker that you create without `execArgv` starts with the `--dns-result-order` of the thread that creates it. A Worker with an `execArgv` starts from `verbatim`. In a Worker, the order is the default of `node:dns`'s `lookup()`, which `node:net` uses. `fetch()`, `WebSocket` and `Bun.connect()` on every thread follow the order of the process. Standalone executables can bake the flag in with `bun build --compile --compile-exec-argv="--dns-result-order=ipv4first"`.
+
 To change the delay, set `$BUN_CONFIG_CONNECT_ATTEMPT_DELAY_MS`. Set it to `0` to connect to the first four addresses at once and keep whichever answers first:
 
 ```sh

@@ -209,6 +209,7 @@ pub mod os {
 }
 
 pub mod code_generation;
+mod dns_result_order;
 pub mod env_var;
 pub mod feature_flags;
 pub use code_generation::{
@@ -220,6 +221,7 @@ pub use code_generation::{
     is_strict_only_beside_compiled_program, run_no_compiled_program_on_this_thread,
     runs_no_compiled_program,
 };
+pub use dns_result_order::DnsResultOrder;
 
 // ─── libm shims ───────────────────────────────────────────────────────────────
 // Canonical extern for libm's `powf`/`pow`.

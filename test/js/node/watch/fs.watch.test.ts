@@ -14,6 +14,7 @@ import {
   substDrive,
   tempDir,
   tempDirWithFiles,
+  untilEveryThreadIs,
 } from "harness";
 import { mkfifo } from "mkfifo";
 import { EventEmitter, once } from "node:events";
@@ -1434,21 +1435,44 @@ describe("fs.watch", () => {
       makeTree(path.join(root, "mixed"), 0);
       const expected = ["mixed", ...listTree(path.join(root, "mixed"), "mixed")];
 
-      const events: string[] = [];
-      const { promise, resolve, reject } = Promise.withResolvers<void>();
-      const watcher = fs.watch(path.join(root, "watched"), { recursive: true }, (_type, name) => {
-        if (name === "last.txt") resolve();
-        else events.push(name!);
+      const ready = Promise.withResolvers<unknown>();
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const events = [];
+           const watcher = fs.watch("watched", { recursive: true }, (_type, name) => {
+             if (name !== "last.txt") return void events.push(name);
+             watcher.close();
+             console.log(events.join("\\n"));
+           });
+           process.send("ready");
+           process.disconnect();`,
+        ],
+        cwd: root,
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+        ipc: ready.resolve,
       });
-      watcher.on("error", reject);
+      const output = Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(await Promise.race([ready.promise, output])).toBe("ready");
+
+      // A watch that is added before rename() has returned gets its IN_MOVE_SELF, which is one more "mixed".
+      proc.kill("SIGSTOP");
       try {
+        await untilEveryThreadIs("T", proc.pid);
         fs.renameSync(path.join(root, "mixed"), path.join(root, "watched", "mixed"));
         fs.writeFileSync(path.join(root, "watched", "last.txt"), "x");
-        await promise;
       } finally {
-        watcher.close();
+        proc.kill("SIGCONT");
       }
-      expect(events).toEqual(expected);
+      const [stdout, stderr, exitCode] = await output;
+      expect({ events: stdout.trimEnd().split("\n"), stderr, exitCode }).toEqual({
+        events: expected,
+        stderr: "",
+        exitCode: 0,
+      });
     },
   );
 });

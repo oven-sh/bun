@@ -7504,7 +7504,7 @@ describe("large writes and reads of a TLS socket over a Duplex", () => {
   it.skipIf(isWindows)(
     "one large chunk from the Duplex costs the CPU time of the same bytes in small chunks",
     async () => {
-      const payload = Buffer.alloc(8 * 1024 * 1024, pattern);
+      const payload = Buffer.alloc(16 * 1024 * 1024, pattern);
       const { pair, hold } = holdingPair();
       using _ = pair;
       const { client, clientSide } = pair;
@@ -7523,15 +7523,16 @@ describe("large writes and reads of a TLS socket over a Duplex", () => {
         return user + system;
       }
 
-      // Added up: a run takes about 10 ms, and Linux may count in ticks of 4.
+      // Added up: Linux may count in ticks of 4 ms.
       let small = 0;
       let large = 0;
-      for (let run = 0; run < 5; run++) {
+      for (let run = 0; run < 3; run++) {
         small += await cpuTimeToReceive(64 * 1024);
         large += await cpuTimeToReceive(Infinity);
       }
-      // About 1 when the cost is linear in the chunk, 16 and up when it is quadratic.
-      expect(large / small).toBeLessThan(4);
+      // 36 and up when the cost is quadratic in the chunk. When it is linear about 1, and up to 5 where decrypting a page
+      // is cheaper than a page fault: the large chunk is queued in new memory.
+      expect(large / small).toBeLessThan(12);
     },
   );
 

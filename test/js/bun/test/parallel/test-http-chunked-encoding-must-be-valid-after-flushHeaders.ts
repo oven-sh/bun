@@ -5,11 +5,14 @@ import { connect, type AddressInfo } from "node:net";
 const { expect } = createTest(import.meta.path);
 
 const { promise, resolve, reject } = Promise.withResolvers();
+const headersArrived = Promise.withResolvers<void>();
 await using server = http.createServer(async (req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain", "Transfer-Encoding": "chunked" });
   res.flushHeaders();
-  // make sure headers are flushed
-  await Bun.sleep(10);
+  // Headers that were not flushed arrive with the body, which the client reports.
+  const deadline = setTimeout(headersArrived.resolve, 5000);
+  await headersArrived.promise;
+  clearTimeout(deadline);
   // send some chunks at once
   res.write("chunk 1");
   res.write("chunk 2");
@@ -34,11 +37,15 @@ const socket = connect((server.address() as AddressInfo).port as any, () => {
   );
 });
 
+socket.on("error", reject);
+socket.on("close", () => reject(new Error("closed before the end of the response")));
+
 const chunks: Buffer[] = [];
 let received_headers = false;
 socket.on("data", data => {
   if (!received_headers) {
     received_headers = true;
+    headersArrived.resolve();
     const headers = data.toString("utf-8").split("\r\n");
     expect(headers[0]).toBe("HTTP/1.1 200 OK");
     expect(headers[1]).toBe("Content-Type: text/plain");

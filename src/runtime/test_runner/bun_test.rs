@@ -211,12 +211,15 @@ pub(crate) mod js_fns {
             };
             // An extended `test` binds its `beforeAll` / `afterAll` / `aroundAll` with its `TestFixtures` as `this`.
             let mut fixtures = None;
+            let mut parameter = None;
             if let (Flavor::Vitest, GenericHookTag::BeforeAll | GenericHookTag::AfterAll, Some(callback))
             | (_, GenericHookTag::AroundAll, Some(callback)) = (flavor, tag, args.callback)
             {
                 fixtures = Some(this_value.to_js()).filter(|this| this.is::<TestFixtures>());
                 let context_index = usize::from(tag.around().is_some());
-                args.callback = Some(test_context::suite_hook(global_this, tag_name, callback, context_index, fixtures.is_some())?);
+                let (callback, read) = test_context::suite_hook(global_this, tag_name, callback, context_index, fixtures.is_some())?;
+                args.callback = Some(callback);
+                parameter = Some(Rc::new(core::cell::OnceCell::from(read)));
             }
 
             let bun_test_root = get_test_root(global_this, Signature::Str(sig_bytes))?;
@@ -244,6 +247,7 @@ pub(crate) mod js_fns {
                     hook_tag,
                     args.callback,
                     cfg,
+                    parameter,
                     BaseScopeCfg::default(),
                     AddedInPhase::Preload,
                 );
@@ -266,6 +270,7 @@ pub(crate) mod js_fns {
                         hook_tag,
                         args.callback,
                         cfg,
+                        parameter,
                         BaseScopeCfg::default(),
                         AddedInPhase::Collection,
                     );
@@ -306,7 +311,7 @@ pub(crate) mod js_fns {
                                 tag_name
                             )));
                         }
-                        sequence_ref.context(global_this, bun_test, group_index, entry_data.sequence_index);
+                        sequence_ref.context(global_this, bun_test, group_index, entry_data.sequence_index)?;
                         sequence_ref.defer(bun_test, when, callback, cfg.timeout);
                         return Ok(());
                     }
@@ -778,23 +783,23 @@ impl BunTest {
         }
     }
 
-    /// Adds a child to the active scope.
+    /// Adds a child to the active scope. Also returns that scope's collector, for `test_context::collect`.
     pub(crate) fn append_describe(
         &self,
         name_not_owned: Option<&[u8]>,
         base: BaseScopeCfg,
         inherited: ScopeFunctions::InheritedOptions,
-    ) -> ScopeId {
+    ) -> (ScopeId, Option<&Collector>) {
         let parent = self.active_scope();
         let id = ScopeId(NonZeroU32::MIN.saturating_add(self.scopes.len()));
         let child = DescribeScope::create(id, BaseScope::init(base, name_not_owned, Some(parent), false), inherited);
         self.propagate(&child.base);
         self.scopes.push(child);
         parent.entries.with_taken(|entries| entries.push(TestScheduleEntry::Describe(id)));
-        id
+        (id, parent.collector.get().map(Box::as_ref))
     }
 
-    /// Adds a test to the active scope.
+    /// Adds a test to the active scope. Also returns that scope's collector, for `test_context::collect`.
     pub(crate) fn append_test(
         &self,
         name_not_owned: Option<&[u8]>,
@@ -802,7 +807,7 @@ impl BunTest {
         cfg: ExecutionEntryCfg,
         parameter: Option<SharedContextParameter>,
         base: BaseScopeCfg,
-    ) {
+    ) -> (EntryId, Option<&Collector>) {
         let parent = self.active_scope();
         let entry =
             ExecutionEntry::create(name_not_owned, callback, cfg, parameter, Some(parent), base, AddedInPhase::Collection);
@@ -810,6 +815,7 @@ impl BunTest {
         self.propagate(&entry.base);
         let id = entry.push_to(&self.entries);
         parent.entries.with_taken(|entries| entries.push(TestScheduleEntry::TestCallback(id)));
+        (id, parent.collector.get().map(Box::as_ref))
     }
 
     /// Must be called before the order is generated, or `file_end` never runs.
@@ -1157,6 +1163,12 @@ impl BunTest {
             Phase::Collection => {
                 self.phase.set(Phase::Execution);
                 debug::dump_describe(self, self.scope(ScopeId::ROOT))?;
+                // A collector's `file` is the root's `Suite`, so only a file with a collector has one this early.
+                if self.scope(ScopeId::ROOT).task.get().is_some() {
+                    for index in 0..self.scopes.len() {
+                        test_context::refresh_modes(self, self.scopes.get(index));
+                    }
+                }
 
                 let jest = &self.reporter.jest;
                 // Derive a per-file shuffle seed from (seed, file_path) so a
@@ -1219,6 +1231,37 @@ impl BunTest {
         }
     }
 
+    /// The way into the user's code for the entry of `data`. `report_thrown` reports an `Err`.
+    pub(crate) fn enter_callback<R>(
+        this: &BunTestPtr,
+        global_this: &JSGlobalObject,
+        data: &RefDataValue,
+        call: impl FnOnce() -> JsResult<R>,
+    ) -> JsResult<R> {
+        let on_stack = Self::before_callback(this, global_this, data);
+        let vm = global_this.bun_vm();
+        vm.event_loop().run_callback_with_result_and_forcefully_drain_microtasks(
+            vm.test_isolation_state.file_context.get(),
+            global_this,
+            call,
+            move || drop(on_stack),
+        )
+    }
+
+    fn before_callback<'a>(this: &'a BunTestPtr, global_this: &JSGlobalObject, data: &RefDataValue) -> OnStack<'a> {
+        // An exception left pending by earlier code would make this call fail, so report it first.
+        if global_this.has_exception() {
+            global_this.clear_termination_exception();
+            this.on_uncaught_exception(global_this, global_this.try_take_exception(), false, &RefDataValue::Start);
+        }
+        OnStack::enter(&this.execution.on_stack, data)
+    }
+
+    pub(crate) fn report_thrown(this: &BunTestPtr, global_this: &JSGlobalObject, data: &RefDataValue) {
+        global_this.clear_termination_exception();
+        this.on_uncaught_exception(global_this, global_this.try_take_exception(), false, data);
+    }
+
     /// if sync, the result is returned. if async, None is returned.
     #[optimize(size)]
     pub(crate) fn run_test_callback(
@@ -1250,32 +1293,17 @@ impl BunTest {
             };
         }
 
-        // An exception left pending by earlier code would make this call fail, so report it first.
-        if global_this.has_exception() {
-            global_this.clear_termination_exception();
-            this.on_uncaught_exception(global_this, global_this.try_take_exception(), false, &RefDataValue::Start);
-        }
-
         Self::update_min_timeout(this, timeout);
         let args_slice: &[JSValue] = if !done_arg.is_empty() { core::slice::from_ref(&done_arg) } else { cfg_args };
-        let on_stack = OnStack::enter(&this.execution.on_stack, &cfg_data);
-        let result: JSValue = match vm
-            .event_loop()
-            .run_callback_with_result_and_forcefully_drain_microtasks(
-                vm.test_isolation_state.file_context.get(),
-                cfg_callback,
-                global_this,
-                JSValue::UNDEFINED,
-                args_slice,
-                move || drop(on_stack),
-            )
-            // A callback that takes `done` ends through it: `then()` of what it also returns is not called.
-            .and_then(|returned| if cfg_done_parameter { Ok(returned) } else { Self::promise_of_thenable(global_this, returned) })
+        let result: JSValue = match Self::enter_callback(this, global_this, &cfg_data, || {
+            cfg_callback.call(global_this, JSValue::UNDEFINED, args_slice)
+        })
+        // A callback that takes `done` ends through it: `then()` of what it also returns is not called.
+        .and_then(|returned| if cfg_done_parameter { Ok(returned) } else { Self::promise_of_thenable(global_this, returned) })
         {
             Ok(v) => v,
             Err(_) => {
-                global_this.clear_termination_exception();
-                this.on_uncaught_exception(global_this, global_this.try_take_exception(), false, &cfg_data);
+                Self::report_thrown(this, global_this, &cfg_data);
                 bun_core::scoped_log!(bun_test_group, "callTestCallback -> error");
                 JSValue::ZERO
             }
@@ -1936,7 +1964,16 @@ pub(crate) struct DescribeScope {
     pub(crate) failed: Cell<bool>,
 
     pub(crate) task: OnceCell<Strong>,
+    /// Set once `TestRunner.getCurrentSuite()` has returned this scope's collector.
+    pub(crate) collector: OnceCell<Box<Collector>>,
     pub(crate) inherited: ScopeFunctions::InheritedOptions,
+}
+
+/// Vitest's `SuiteCollector` of a scope.
+pub(crate) struct Collector {
+    pub(crate) object: Strong,
+    /// The array that `object.tasks` started as. Every child that the scope registers is added to it.
+    pub(crate) tasks: Strong,
 }
 
 impl DescribeScope {
@@ -1950,6 +1987,7 @@ impl DescribeScope {
             async_context: StrongCell::default(),
             failed: Cell::new(false),
             task: OnceCell::new(),
+            collector: OnceCell::new(),
             inherited,
         }
     }
@@ -1961,10 +1999,11 @@ impl DescribeScope {
         tag: HookTag,
         callback: Option<JSValue>,
         cfg: ExecutionEntryCfg,
+        parameter: Option<SharedContextParameter>,
         base: BaseScopeCfg,
         phase: AddedInPhase,
     ) {
-        let mut entry = ExecutionEntry::create(None, callback, cfg, None, Some(self), base, phase);
+        let mut entry = ExecutionEntry::create(None, callback, cfg, parameter, Some(self), base, phase);
         // `create` drops the callback in a skipped scope, and a hook entry without one would be reported as a test.
         if !entry.callback.is_some() {
             return;
@@ -2052,6 +2091,8 @@ pub(crate) struct ExecutionEntry {
     pub(crate) repeat_count: u32,
     /// An entry with no callback until this Vitest `beforeAll` returns a function, or this `aroundAll` calls `runSuite()`.
     teardown: Option<EntryId>,
+    /// A test's `TestContext`, which caches its `task`. Released when the test completes, unless a collector lists the task.
+    pub(crate) context: StrongCell,
 }
 
 impl ExecutionEntry {
@@ -2084,6 +2125,7 @@ impl ExecutionEntry {
             retry_count: cfg.retry_count,
             repeat_count: cfg.repeat_count,
             teardown: None,
+            context: StrongCell::default(),
         }
     }
 

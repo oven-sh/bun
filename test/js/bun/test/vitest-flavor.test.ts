@@ -660,6 +660,578 @@ describe.concurrent("test context", () => {
   });
 });
 
+describe.concurrent("TestRunner.getCurrentSuite()", () => {
+  // Prints a collector or a task on one line. A task that is listed is "type name mode".
+  const show = `
+    const show = (label, value) => console.log(label, JSON.stringify(value, (key, value) =>
+      key === "file" || key === "suite" ? value && value.name
+      : key === "tasks" ? value.map(task => [task.type, task.name, task.mode].join(" "))
+      : value));
+  `;
+
+  test("is the collector of the file, or of the describe() whose callback runs", async () => {
+    const { log, results, exitCode } = await runTests({
+      "a.test.js": `
+        import { test, describe, TestRunner } from "vitest";
+        ${show}
+        const { getCurrentSuite } = TestRunner;
+        console.log(Object.keys(TestRunner).join(), getCurrentSuite.name, getCurrentSuite.length);
+        const file = getCurrentSuite();
+        show("file", file);
+        test("top", () => {});
+        console.log(file === TestRunner.getCurrentSuite(), file.tasks === TestRunner.getCurrentSuite().tasks);
+        let inner;
+        describe("outer", () => {
+          const outer = TestRunner.getCurrentSuite();
+          show("outer", outer);
+          console.log(outer === file.tasks[1], outer.file === file.file, outer.suite.type);
+          test.skip("skipped", () => {});
+          test.todo("todo");
+          describe("inner", () => {
+            inner = TestRunner.getCurrentSuite();
+            test("deep", () => {});
+            console.log(inner === outer.tasks[2], inner.suite.suite === outer.suite, inner.suite.suite.suite);
+          });
+          show("outer, before the callback of inner runs", outer);
+        });
+        show("file, before the callback of outer runs", file);
+        describe.skip("skipped block", () => {
+          test("in a skipped block", () => {});
+          show("skipped block", TestRunner.getCurrentSuite());
+        });
+        test("runs last", () => { show("inner", inner); show("file", file); });
+      `,
+    });
+    expect({ log, results, exitCode }).toEqual({
+      log: [
+        "getCurrentTest,getCurrentSuite getCurrentSuite 0",
+        `file {"type":"collector","name":"","mode":"run","file":"a.test.js","tasks":[]}`,
+        "true true",
+        `file, before the callback of outer runs {"type":"collector","name":"","mode":"run","file":"a.test.js","tasks":["test top run","collector outer run"]}`,
+        `outer {"type":"collector","name":"outer","mode":"run","suite":"outer","file":"a.test.js","tasks":[]}`,
+        "true true suite",
+        `outer, before the callback of inner runs {"type":"collector","name":"outer","mode":"run","suite":"outer","file":"a.test.js","tasks":["test skipped skip","test todo todo","collector inner run"]}`,
+        "true true undefined",
+        `skipped block {"type":"collector","name":"skipped block","mode":"skip","suite":"skipped block","file":"a.test.js","tasks":["test in a skipped block skip"]}`,
+        `inner {"type":"collector","name":"inner","mode":"run","suite":"inner","file":"a.test.js","tasks":["test deep run"]}`,
+        `file {"type":"collector","name":"","mode":"run","file":"a.test.js","tasks":["test top run","collector outer run","collector skipped block skip","test runs last run"]}`,
+      ],
+      results: [
+        "(pass) top",
+        "(skip) outer > skipped",
+        "(todo) outer > todo",
+        "(pass) outer > inner > deep",
+        "(skip) skipped block > in a skipped block",
+        "(pass) runs last",
+      ],
+      exitCode: 0,
+    });
+  });
+
+  test("lists the task that the test and its hooks get", async () => {
+    // What the one-argument \`it.layer()\` of @effect/vitest does: the tasks that a block adds, then a hook that looks for them.
+    const { log, results, exitCode } = await runTests({
+      "a.test.js": `
+        import { test, describe, aroundEach, afterEach, TestRunner } from "vitest";
+        const block = (name, register) => {
+          const collector = TestRunner.getCurrentSuite();
+          const before = new Set(collector.tasks);
+          let added = new Set();
+          aroundEach(async (runTest, { task }) => {
+            const found = [];
+            for (let current = task; current !== undefined; current = current.suite) found.push(added.has(current));
+            console.log(name, "around", task.name, found.join());
+            await runTest();
+          });
+          register();
+          const tasks = collector.tasks.filter(task => !before.has(task));
+          added = new Set(tasks.map(task => (task.type === "collector" ? task.suite : task)));
+          console.log(name, "added", tasks.map(task => [task.type, task.name, task.retry, task.repeats, JSON.stringify(task.id), "result" in task].join(" ")).join(", "));
+        };
+        test("outside", () => {});
+        block("A", () => {
+          test("serial", ({ task }) => { console.log(task.context === TestRunner.getCurrentTest().context, task.id !== "", task.result.state); });
+          test.concurrent("concurrent 1", async () => { await 1; });
+          test.concurrent("concurrent 2", async () => { await 1; });
+          let attempt = 0;
+          test("retried", { retry: 1 }, () => { if (!attempt++) throw new Error("again"); });
+          test("repeated", { repeats: 1 }, () => {});
+          describe("nested", () => {
+            test("in nested", () => {});
+            describe("deeper", () => { test("in deeper", () => {}); });
+          });
+        });
+        describe("suite", () => {
+          test("outside, in suite", () => {});
+          block("B", () => { test("in B", () => {}); });
+        });
+      `,
+    });
+    expect({ log, results, exitCode }).toEqual({
+      log: [
+        `A added test serial 0 0 "" false, test concurrent 1 0 0 "" false, test concurrent 2 0 0 "" false, test retried 1 0 "" false, test repeated 0 1 "" false, collector nested    false`,
+        `B added test in B 0 0 "" false`,
+        "A around outside false",
+        "A around serial true",
+        "true true run",
+        "A around concurrent 1 true",
+        "A around concurrent 2 true",
+        "A around retried true",
+        "A around retried true",
+        "A around repeated true",
+        "A around repeated true",
+        "A around in nested false,true",
+        "A around in deeper false,false,true",
+        "A around outside, in suite false,false",
+        "B around outside, in suite false,false",
+        "A around in B false,false",
+        "B around in B true,false",
+      ],
+      results: [
+        "(pass) outside",
+        "(pass) serial",
+        "(pass) concurrent 1",
+        "(pass) concurrent 2",
+        "(pass) retried (attempt 2)",
+        "(pass) repeated (run 2)",
+        "(pass) nested > in nested",
+        "(pass) nested > deeper > in deeper",
+        "(pass) suite > outside, in suite",
+        "(pass) suite > in B",
+      ],
+      exitCode: 0,
+    });
+  });
+
+  test("keeps the tasks it lists, with their results", async () => {
+    const { log, results, exitCode } = await runTests({
+      "a.test.js": `
+        import { test, afterAll, TestRunner } from "vitest";
+        import { heapStats } from "bun:jsc";
+        const { tasks } = TestRunner.getCurrentSuite();
+        test("passes", () => {});
+        test("fails", () => { throw new Error("boom"); });
+        test("skips itself", ({ skip }) => skip("a note"));
+        test.skip("skipped", () => {});
+        for (let i = 0; i < 50; i++) test("test " + i, ({ task }) => { task.meta.index = i; });
+        const state = ({ result }) => result && [result.state, result.errors?.[0].message, result.note].join(" ");
+        const call = (fn) => { try { fn(); return "no error"; } catch (error) { return error.message; } };
+        console.log(call(() => tasks[0].context.skip()), "|", call(() => tasks[0].context.onTestFinished(() => {})));
+        afterAll(() => {
+          Bun.gc(true);
+          console.log(tasks.length, heapStats().objectTypeCounts.TestContext >= 54, tasks[53].meta.index, tasks[53].context.task === tasks[53]);
+          console.log(tasks.slice(0, 5).map(state).join(", "));
+          console.log(call(() => tasks[0].context.skip()), "|", call(() => tasks[3].context.annotate("late")));
+        });
+      `,
+    });
+    expect({ log, results: results.slice(0, 4), exitCode }).toEqual({
+      log: [
+        "Cannot call skip() when its test is not running | Cannot call onTestFinished() when its test is not running",
+        "54 true 49 true",
+        "pass  , fail boom , skip  a note, , pass  ",
+        "Cannot call skip() after its test has finished | Cannot call annotate() when its test is not running",
+      ],
+      results: ["(pass) passes", "(fail) fails", "(skip) skips itself", "(skip) skipped"],
+      exitCode: 1,
+    });
+  });
+
+  test("in a test or a hook, is the collector of the file", async () => {
+    const { log, exitCode } = await runTests({
+      "a.test.js": `
+        import { test, describe, beforeAll, TestRunner } from "vitest";
+        ${show}
+        let first;
+        test("first", (ctx) => { first = ctx; ctx.task; });
+        test("second", (ctx) => {
+          const file = TestRunner.getCurrentSuite();
+          show("second", file);
+          const [finished, running, later] = file.tasks;
+          console.log(running === ctx.task, running === TestRunner.getCurrentTest(), typeof running.result);
+          // Not as in Vitest, where these are true, an id and an id: the context of a test that finished before there
+          // was a collector is gone, and a test gets its id when it starts.
+          console.log(finished === first.task, JSON.stringify(finished.id), "result" in finished);
+          console.log(JSON.stringify(later.id), "result" in later);
+          globalThis.later = later;
+        });
+        test("third", ({ task }) => { console.log(task === globalThis.later, task.id !== "", task.result.state, Object.keys(task).join()); });
+        describe("block", () => {
+          beforeAll(() => {
+            const file = TestRunner.getCurrentSuite();
+            console.log(file.name === "", file.tasks[3].type, file.tasks[3].tasks.map(task => task.name).join());
+          });
+          test("in the block", ({ task }) => {
+            const [, , , block] = TestRunner.getCurrentSuite().tasks;
+            console.log(block.tasks[0] === task, block.suite === task.suite);
+          });
+        });
+      `,
+    });
+    expect({ log, exitCode }).toEqual({
+      log: [
+        `second {"type":"collector","name":"","mode":"run","file":"a.test.js","tasks":["test first run","test second run","test third run","collector block run"]}`,
+        "true true object",
+        `false "" false`,
+        `"" false`,
+        "true true run id,type,name,fullTestName,fullName,mode,file,timeout,retry,repeats,meta,annotations,result",
+        "true collector in the block",
+        "true true",
+      ],
+      exitCode: 0,
+    });
+  });
+
+  test("lists the tests that don't run, in the order they were registered", async () => {
+    const files = {
+      "a.test.js": `
+        import { test, describe, afterAll, TestRunner } from "vitest";
+        import { test as jestTest } from "bun:test";
+        ${show}
+        for (const name of ["a", "b", "c", "d", "e", "f"]) test(name, () => {});
+        jestTest("from bun:test", () => {});
+        describe.only("only block", () => {
+          show("only block", TestRunner.getCurrentSuite());
+          const { suite } = TestRunner.getCurrentSuite();
+          const collector = TestRunner.getCurrentSuite();
+          test("not only", () => {});
+          console.log(suite.mode, collector.mode);
+          test.only("only", ({ task }) => {
+            console.log("in the test:", suite.mode, collector.mode, task.mode, collector.tasks.map(task => task.mode).join());
+            show("file", TestRunner.getCurrentSuite());
+          });
+          console.log(suite.mode, collector.mode);
+        });
+      `,
+    };
+    // As in Vitest, a mode is the declared one until the file has registered its tests. A collector keeps that one.
+    const [only, filtered, late] = await Promise.all([
+      runTests(files, ["--randomize", "--seed", "1"]),
+      runTests({ "a.test.js": files["a.test.js"].replaceAll(".only", "") }, ["-t", "^(b|only block only)$"]),
+      runTests({
+        "a.test.js": `
+          import { test, describe, TestRunner } from "vitest";
+          test("left out", () => {});
+          describe.only("block", () => {
+            test.only("only", ({ task }) => {
+              console.log(task.mode, task.suite.mode);
+              const [leftOut, block] = TestRunner.getCurrentSuite().tasks;
+              console.log(leftOut.mode, block.suite.mode, block.tasks.map(task => task.mode).join());
+            });
+            test("beside it", () => {});
+          });
+        `,
+      }),
+    ]);
+    expect({ log: only.log, results: only.results, exitCode: only.exitCode }).toEqual({
+      log: [
+        `only block {"type":"collector","name":"only block","mode":"only","suite":"only block","file":"a.test.js","tasks":[]}`,
+        "only only",
+        "only only",
+        "in the test: run only run skip,run",
+        `file {"type":"collector","name":"","mode":"run","file":"a.test.js","tasks":["test a skip","test b skip","test c skip","test d skip","test e skip","test f skip","test from bun:test skip","collector only block only"]}`,
+      ],
+      results: ["(pass) only block > only"],
+      exitCode: 0,
+    });
+    expect({ log: filtered.log, exitCode: filtered.exitCode }).toEqual({
+      log: [
+        `only block {"type":"collector","name":"only block","mode":"run","suite":"only block","file":"a.test.js","tasks":[]}`,
+        "run run",
+        "run run",
+        "in the test: run run run skip,run",
+        `file {"type":"collector","name":"","mode":"run","file":"a.test.js","tasks":["test a skip","test b run","test c skip","test d skip","test e skip","test f skip","test from bun:test skip","collector only block run"]}`,
+      ],
+      exitCode: 0,
+    });
+    expect({ log: late.log, exitCode: late.exitCode }).toEqual({ log: ["run run", "skip run run,skip"], exitCode: 0 });
+  });
+
+  // The one-argument `it.layer()` of @effect/vitest 4.2.1 (dist/internal/internal.js:127-141 and 237-262), with a log
+  // in place of the layer.
+  const layer = `
+    const collectTasks = (tasks, found = []) => {
+      for (const task of tasks) {
+        if (task.type === "test" && task.mode !== "skip" && task.mode !== "todo") found.push(task);
+        else if (task.tasks !== undefined) collectTasks(task.tasks, found);
+      }
+      return found;
+    };
+    const runsMoreThanOnce = (task) => ((typeof task.retry === "number" ? task.retry : task.retry?.count) ?? 0) > 0 || (task.repeats ?? 0) > 0;
+    const layer = (name, register) => {
+      const collector = TestRunner.getCurrentSuite();
+      const before = new Set(collector.tasks);
+      let added = new Set(), releaseAfterLastTest = false, remaining = 0, acquired = false;
+      const release = () => { if (acquired) console.log("release", name); acquired = false; };
+      aroundEach(async (runTest, { task }) => {
+        let inBlock = false;
+        for (let current = task; current !== undefined; current = current.suite) inBlock ||= added.has(current);
+        if (!inBlock) return runTest();
+        if (!acquired) console.log("acquire", name);
+        acquired = true;
+        await runTest();
+        if (releaseAfterLastTest && --remaining === 0) release();
+      });
+      afterAll(release);
+      register();
+      const tasks = collector.tasks.filter(task => !before.has(task));
+      added = new Set(tasks.map(task => (task.type === "collector" ? task.suite : task)));
+      const tests = collectTasks(tasks);
+      releaseAfterLastTest = tasks.every(task => task.type === "test") && !tests.some(runsMoreThanOnce);
+      remaining = tests.length;
+    };
+  `;
+
+  test("lists, while a file registers its tests, the ones that will run", async () => {
+    const files = {
+      "a.test.js": `
+        import { test, describe, aroundEach, afterAll, TestRunner } from "vitest";
+        ${layer}
+        const named = (name) => test(name, () => console.log(name));
+        named("before");
+        layer("A", () => {
+          named("one");
+          test.todo("pending", ({ task }) => { console.log("pending", task.mode); throw new Error("not done yet"); });
+          test.skip("skipped", () => {});
+          named("two");
+        });
+        named("between");
+        layer("B", () => {
+          named("three");
+          describe("nested", () => { named("four"); });
+        });
+        named("after");
+      `,
+    };
+    const [plain, filtered, retried, todo] = await Promise.all([
+      runTests(files),
+      runTests(files, ["-t", "^(one|between|after)$"]),
+      runTests(files, ["--retry", "1"]),
+      runTests(files, ["--todo"]),
+    ]);
+    expect({ plain: plain.log, filtered: filtered.log, retried: retried.log, todo: todo.log }).toEqual({
+      plain: [
+        "before",
+        "acquire A",
+        "one",
+        "two",
+        "release A",
+        "between",
+        "acquire B",
+        "three",
+        "four",
+        "after",
+        "release B",
+      ],
+      filtered: ["acquire A", "one", "release A", "between", "after"],
+      retried: [
+        "before",
+        "acquire A",
+        "one",
+        "two",
+        "between",
+        "acquire B",
+        "three",
+        "four",
+        "after",
+        "release B",
+        "release A",
+      ],
+      todo: [
+        "before",
+        "acquire A",
+        "one",
+        "pending run",
+        "two",
+        "release A",
+        "between",
+        "acquire B",
+        "three",
+        "four",
+        "after",
+        "release B",
+      ],
+    });
+    expect([plain.exitCode, filtered.exitCode, retried.exitCode, todo.exitCode]).toEqual([0, 0, 0, 0]);
+  });
+
+  test("lists a test from bun:test, which gets its id and its result when it starts", async () => {
+    const { log, results, exitCode } = await runTests({
+      "a.test.js": `
+        import { TestRunner } from "vitest";
+        import { test, afterAll } from "bun:test";
+        const { tasks } = TestRunner.getCurrentSuite();
+        test("passes", () => { console.log(tasks[0] === TestRunner.getCurrentTest(), tasks[0].id !== "", tasks[0].result.state); });
+        test("fails", () => { throw new Error("boom"); });
+        test.skip("skipped", () => {});
+        afterAll(() => console.log(tasks.map(task => [task.name, task.id !== "", task.result?.state, task.result?.errors?.[0].message].join(" ")).join(", ")));
+      `,
+    });
+    expect({ log, results, exitCode }).toEqual({
+      log: ["true true run", "passes true pass , fails true fail boom, skipped false  "],
+      results: ["(pass) passes", "(fail) fails", "(skip) skipped"],
+      exitCode: 1,
+    });
+  });
+
+  test("first called in a test from bun:test, lists the tests that run then with their ids and results", async () => {
+    const { log, exitCode } = await runTests({
+      "a.test.js": `
+        import { TestRunner } from "vitest";
+        import { test, afterAll } from "bun:test";
+        let tasks, secondStarted, firstCalled;
+        const second = new Promise(resolve => { secondStarted = resolve; });
+        const first = new Promise(resolve => { firstCalled = resolve; });
+        const show = () => console.log(tasks.map(task => [task.name, task.id !== "", task.result?.state].join(" ")).join(", "));
+        test.concurrent("calls it", async () => {
+          await second;
+          ({ tasks } = TestRunner.getCurrentSuite());
+          show();
+          try { tasks[0].context.annotate("a note"); } catch (error) { console.log(error.message); }
+          console.log(tasks[0].annotations.length);
+          firstCalled();
+        });
+        test.concurrent("runs beside it", async () => { secondStarted(); await first; });
+        test("starts later", () => {});
+        afterAll(show);
+      `,
+    });
+    expect({ log, exitCode }).toEqual({
+      log: [
+        "calls it true run, runs beside it true run, starts later false ",
+        "1",
+        "calls it true pass, runs beside it true pass, starts later true pass",
+      ],
+      exitCode: 0,
+    });
+  });
+
+  test("adds to the array it created, which doesn't decide what runs", async () => {
+    const { log, results, exitCode } = await runTests(
+      {
+        "a.test.js": `
+          import { test, describe, TestRunner } from "vitest";
+          const collector = TestRunner.getCurrentSuite();
+          const { tasks } = collector;
+          for (const name of ["a", "b", "c"]) test(name, () => {});
+          tasks.reverse();
+          tasks.length = 1;
+          delete collector.tasks;
+          test("d", () => {});
+          collector.tasks = ["mine"];
+          describe("block", () => { test("e", () => {}); });
+          Bun.gc(true);
+          console.log(tasks.map(task => task.name).join(), collector.tasks.join(), tasks[2].tasks.length);
+        `,
+        "b.test.js": `
+          import { test, describe, TestRunner } from "vitest";
+          let calls = 0;
+          describe("block", () => { test("in the block", () => {}); });
+          test("first", (ctx) => {
+            Object.defineProperty(ctx, "task", { get() { calls++; return "mine"; } });
+            const [block, first] = TestRunner.getCurrentSuite().tasks;
+            console.log(calls, block.tasks[0].name, first.name, first.context === ctx, TestRunner.getCurrentTest() === first);
+          });
+        `,
+      },
+      [],
+      { BUN_JSC_useZombieMode: "1" },
+    );
+    expect({ log, results, exitCode }).toEqual({
+      log: ["c,d,block mine 0", "0 in the block first true true"],
+      results: [
+        "(pass) a",
+        "(pass) b",
+        "(pass) c",
+        "(pass) d",
+        "(pass) block > e",
+        "(pass) block > in the block",
+        "(pass) first",
+      ],
+      exitCode: 0,
+    });
+  });
+
+  test("keeps the tasks only until the file ends", async () => {
+    const { log, exitCode } = await runTests({
+      "a.test.js": `
+        import { test, describe, TestRunner } from "vitest";
+        const current = () => TestRunner.getCurrentSuite();
+        current();
+        for (let i = 0; i < 200; i++) test("test " + i, ({ task }) => { task.name; });
+        describe("block", () => { test("in a block", () => { console.log(current().tasks.length); }); });
+      `,
+      "b.test.js": `
+        import { test } from "vitest";
+        import { heapStats } from "bun:jsc";
+        test("count", () => {
+          Bun.gc(true);
+          console.log(heapStats().objectTypeCounts.TestContext < 10);
+        });
+      `,
+    });
+    expect({ log, exitCode }).toEqual({ log: ["201", "true"], exitCode: 0 });
+  });
+
+  test("an only in one file doesn't change the modes in the files after it", async () => {
+    const { log, exitCode } = await runTests({
+      "a.test.js": `
+        import { test } from "vitest";
+        test("left out", () => {});
+        test.only("only", ({ task }) => console.log("a:", task.mode, task.file.mode));
+      `,
+      "b.test.js": `
+        import { test, describe, TestRunner } from "vitest";
+        const { tasks } = TestRunner.getCurrentSuite();
+        describe("block", () => {
+          test("in the block", ({ task }) => {
+            const [block, top] = tasks;
+            console.log("b:", task.mode, task.suite.mode, task.file.mode, block.tasks[0].mode, top.mode);
+          });
+        });
+        test("top", () => {});
+      `,
+      "c.test.js": `
+        import { test, describe } from "vitest";
+        describe("block", () => { test("in the block", ({ task }) => console.log("c:", task.mode, task.suite.mode, task.file.mode)); });
+      `,
+    });
+    expect({ log, exitCode }).toEqual({ log: ["a: run run", "b: run run run run run", "c: run run run"], exitCode: 0 });
+  });
+
+  test("is of the file that calls it, and throws where there is none", async () => {
+    const file = `
+      import { test, TestRunner } from "vitest";
+      import { current } from "./shared.js";
+      test("in " + current().file.name, () => { console.log(current().file.name, current().tasks[0].name); });
+    `;
+    const { log, errors, exitCode } = await runTests(
+      {
+        "preload.js": `
+          import { TestRunner, beforeEach } from "vitest";
+          try { TestRunner.getCurrentSuite(); } catch (error) { console.log(error.message); }
+          beforeEach(() => console.log("preload beforeEach", TestRunner.getCurrentSuite().file.name));
+        `,
+        "shared.js": `import { TestRunner } from "vitest"; export const current = TestRunner.getCurrentSuite;`,
+        "a.test.js": file,
+        "b.test.js": file,
+      },
+      ["--preload", "./preload.js"],
+    );
+    expect({ log, errors, exitCode }).toEqual({
+      log: [
+        "Cannot use TestRunner.getCurrentSuite() outside of a test file.",
+        "preload beforeEach a.test.js",
+        "a.test.js in a.test.js",
+        "preload beforeEach b.test.js",
+        "b.test.js in b.test.js",
+      ],
+      errors: [],
+      exitCode: 0,
+    });
+  });
+});
+
 describe.concurrent("beforeAll and afterAll", () => {
   test("get ({}, suite)", async () => {
     const { log, exitCode } = await runTests({
@@ -5226,6 +5798,273 @@ describe.concurrent("test.extend()", () => {
       `,
     });
     expect({ log, exitCode }).toEqual({ log: ["true true true"], exitCode: 0 });
+  });
+});
+
+// Vitest reads the parameters of a callback from what its toString() returns.
+// @effect/vitest wraps a callback in `(...args) => {}`, `ctx => {}` or `(args, ctx) => {}`, and makes toString() return the
+// text of the wrapped function.
+// The expected logs of the tests that import "vitest" are those of Vitest 5.1.0.
+describe.concurrent("a callback with its own toString()", () => {
+  const wrap = `
+    const wrap = inner => Object.defineProperty((...args) => inner(...args), "toString", { value: () => inner.toString() });
+    const wrapTwo = inner => Object.defineProperty((first, ctx) => inner(first, ctx), "toString", { value: () => inner.toString() });
+  `;
+
+  test("a wrapper gets the fixtures of the function it wraps", async () => {
+    const { log, results, exitCode } = await runTests({
+      "a.test.js": `
+        import { test as base, beforeAll, afterAll, aroundAll, beforeEach } from "vitest";
+        ${wrap}
+        const test = base.extend({
+          a: "A",
+          b: wrap(async ({ a }, use) => use(a + "B")),
+          file: [wrap(async ({}, use) => use("FILE")), { scope: "file" }],
+        });
+        beforeAll(wrap(() => console.log("beforeAll")));
+        afterAll(wrap(() => console.log("afterAll")));
+        aroundAll(wrap(async runSuite => { console.log("aroundAll"); await runSuite(); }));
+        test.beforeAll(wrap(({ file }) => console.log("test.beforeAll", file)));
+        test.afterAll(wrap(({ file }) => console.log("test.afterAll", file)));
+        let calls = 0;
+        const counted = ({ file }) => console.log("counted", file);
+        test.beforeAll(Object.defineProperty((...args) => counted(...args), "toString", { value() { calls++; return counted.toString(); } }));
+        test.afterAll(() => console.log("toString() calls:", calls));
+        beforeEach(wrap(({ a }) => console.log("beforeEach", a)));
+        test.beforeEach(wrap(({ b }) => console.log("test.beforeEach", b)));
+        test.afterEach(wrap(({ a }) => console.log("test.afterEach", a)));
+        test.aroundEach(wrapTwo(async (runTest, { b }) => { console.log("test.aroundEach", b); await runTest(); }));
+        test("test", wrap(({ a, b }) => console.log("test", a, b)));
+        test.for([1])("for %i", wrapTwo((n, { b }) => console.log("for", n, b)));
+        const inner = function ({ a }) { console.log("named", a); };
+        test("function", Object.defineProperty(function (context) { return inner(context); }, "toString", { value: () => inner.toString() }));
+      `,
+    });
+    const each = (test: string) => [
+      "test.aroundEach AB",
+      "beforeEach A",
+      "test.beforeEach AB",
+      test,
+      "test.afterEach A",
+    ];
+    expect({ log, results, exitCode }).toEqual({
+      log: [
+        "aroundAll",
+        "beforeAll",
+        "test.beforeAll FILE",
+        "counted FILE",
+        ...each("test A AB"),
+        ...each("for 1 AB"),
+        ...each("named A"),
+        "toString() calls: 1",
+        "test.afterAll FILE",
+        "afterAll",
+      ],
+      results: ["(pass) test", "(pass) for 1", "(pass) function"],
+      exitCode: 0,
+    });
+  });
+
+  test(`a wrapper around the callbacks of an extended test of "bun:test"`, async () => {
+    const { log, exitCode } = await runTests({
+      "a.test.js": `
+        import { test as base, aroundEach } from "bun:test";
+        ${wrap}
+        const test = base.extend({ a: "A", b: wrap(async ({ a }, use) => use(a + "B")) });
+        aroundEach(wrapTwo(async (runTest, { a }) => { console.log("aroundEach", a); await runTest(); }));
+        test.beforeEach(wrap(({ b }) => console.log("test.beforeEach", b)));
+        test("test", wrap(({ a, b }) => console.log("test", a, b)));
+        test.for([1])("for %i", wrapTwo((n, { b }) => console.log("for", n, b)));
+      `,
+      // A default value is read as in a function without a wrapper. Vitest's regular expression stops at its parenthesis.
+      "defaults.test.js": `
+        import { test as base } from "bun:test";
+        const test = base.extend({ a: "A" });
+        const withText = text => Object.defineProperty((...args) => console.log(args[0].a), "toString", { value: () => text });
+        test("a parenthesis in a string", withText("{ Spy }\\n({ a = ')' }) => {}"));
+        test("a call", withText("{ Spy }\\n({ a = f() }) => {}"));
+      `,
+    });
+    expect({ log, exitCode }).toEqual({
+      log: [
+        ...["aroundEach A", "test.beforeEach AB", "test A AB", "aroundEach A", "test.beforeEach AB", "for 1 AB"],
+        "A",
+        "A",
+      ],
+      exitCode: 0,
+    });
+  });
+
+  test("the text decides what a rest parameter stands for", async () => {
+    // What Vitest 5.1.0 logs for a callback `(...args) => console.log(args[0].a)` with this text, where `a` is the fixture "A".
+    const texts: [text: string, logged: string][] = [
+      ["method({ a }) {}", "A"],
+      ["async function named({ a }) {}", "A"],
+      // mimic-function, which onetime and p-memoize use, puts a comment in front.
+      ["/* Wrapped with onetime() */\n({ a }) => {}", "A"],
+      ["({ a }) => {\n  f(); // [native code]\n}", "A"],
+      // chai-spies puts a line in front.
+      ["{ Spy }\n({ a }) => {}", "A"],
+      ["{ Spy } // f(x)\n({ a }) => {}", "A"],
+      ["{ Spy /* (x) */ }\n({ a }) => {}", "A"],
+      ["({ a }) => { ... }", "A"],
+      ["wrapper of ({ a }) => {}", "A"],
+      ["wrapped({ a })", "A"],
+      ["{ Spy }\n() => {}", "undefined"],
+      ["function () { [native code] }", "undefined"],
+      ["text", "undefined"],
+      ["", "undefined"],
+    ];
+    const { log, results, exitCode } = await runTests({
+      "a.test.js": `
+        import { test as base, beforeAll } from "vitest";
+        import { AsyncLocalStorage } from "node:async_hooks";
+        const test = base.extend({ a: "A" });
+        const log = (...args) => console.log(args[0].a);
+        const withToString = (fn, toString) => Object.defineProperty(fn, "toString", { value: toString });
+        const withText = (fn, text) => withToString(fn, () => text);
+        beforeAll(withText(() => console.log("beforeAll"), "{ Spy }\\n() => {}"));
+        beforeAll(withToString((...args) => console.log("beforeAll", args.length), Function.prototype.toString.bind(() => {})));
+        test("the text has no parameter and the function has the fixture", withText(({ a }) => console.log(a), "() => {}"));
+        test("a getter", Object.defineProperty((...args) => log(...args), "toString", { get: () => () => "({ a }) => {}" }));
+        test("inherited", Object.setPrototypeOf((...args) => log(...args), { __proto__: Function.prototype, toString: () => "({ a }) => {}" }));
+        test("the built-in, bound to another function", withToString((...args) => log(...args), Function.prototype.toString.bind(({ a }) => {})));
+        test("a bound function that returns the text", withToString((...args) => log(...args), ((name, text) => text).bind(null, "name", "({ a }) => {}")));
+        test("Object.prototype.toString", withToString(({ a }) => console.log(a), Object.prototype.toString));
+        test("a number", withText(({ a }) => console.log(a), 1));
+        new AsyncLocalStorage().run(1, () => test("in AsyncLocalStorage.run()", withText((...args) => log(...args), "({ a }) => {}")));
+        test.for([1])("for", withText((n, ctx) => console.log(ctx.a), "{ Spy }\\n(n, { a }) => {}"));
+        for (const [text] of ${JSON.stringify(texts)}) test(JSON.stringify(text), withText((...args) => log(...args), text));
+      `,
+      "replaced.test.js": `
+        import { test as base } from "vitest";
+        const test = base.extend({ a: "A" });
+        const callback = (...args) => console.log(args[0].a);
+        const builtin = Function.prototype.toString;
+        Function.prototype.toString = function () {
+          return this === callback ? "({ a }) => {}" : builtin.call(this);
+        };
+        test("Function.prototype.toString is replaced", callback);
+        test("and calls the built-in", ({ a }) => console.log(a));
+      `,
+    });
+    expect({ log, results, exitCode }).toEqual({
+      log: [
+        "beforeAll",
+        "beforeAll 2",
+        ...["A", "A", "A", "A", "A", "A", "A", "A", "A"],
+        ...texts.map(([, logged]) => logged),
+        "A",
+        "A",
+      ],
+      results: [
+        "(pass) the text has no parameter and the function has the fixture",
+        "(pass) a getter",
+        "(pass) inherited",
+        "(pass) the built-in, bound to another function",
+        "(pass) a bound function that returns the text",
+        "(pass) Object.prototype.toString",
+        "(pass) a number",
+        "(pass) in AsyncLocalStorage.run()",
+        "(pass) for",
+        ...texts.map(([text]) => `(pass) ${JSON.stringify(text)}`),
+        "(pass) Function.prototype.toString is replaced",
+        "(pass) and calls the built-in",
+      ],
+      exitCode: 0,
+    });
+  });
+
+  // lodash's partial() and bind() show the text of a function whose parameters they fill in. Vitest refuses these.
+  test.each(["vitest", "bun:test"])("is not called if the function itself can be read, with %s", async module => {
+    const { log, results, errors, exitCode } = await runTests({
+      "a.test.js": `
+        import { test as base, beforeAll, aroundAll } from "${module}";
+        const withToString = (fn, toString) => Object.defineProperty(fn, "toString", { value: toString });
+        const partial = (fn, first) => withToString(function () { return fn(first, ...arguments); }, () => fn.toString());
+        const test = base.extend({ a: "A", b: partial(({ b }, context, use) => use(b), { b: "B" }) });
+        beforeAll(partial(url => console.log("beforeAll", url), "memory"));
+        beforeAll(partial(({ url }) => console.log("beforeAll", url), { url: "memory" }));
+        beforeAll(new Proxy(() => console.log("a strict proxy"), { get(_, key) { if (key === "toString") throw new Error(key); } }));
+        aroundAll(withToString(runSuite => runSuite(), () => "(name, { url }, runSuite) => {}"));
+        test("a rest property", partial(({ url, ...rest }) => console.log(url), { url: "memory" }));
+        test("other names", withToString(({ a, b }) => console.log(a, b), () => "({ c }) => {}"));
+        test("it throws", withToString(({ a }) => console.log(a), () => { throw new Error("toString"); }));
+        test("it is no function", withToString(({ a }) => console.log(a), 1));
+        test("no prototype", Object.setPrototypeOf(({ a }) => console.log(a), null));
+      `,
+    });
+    expect({ log, results, errors, exitCode }).toEqual({
+      log: ["beforeAll memory", "beforeAll memory", "a strict proxy", "memory", "A B", "A", "A", "A"],
+      results: ["a rest property", "other names", "it throws", "it is no function", "no prototype"].map(
+        name => `(pass) ${name}`,
+      ),
+      errors: [],
+      exitCode: 0,
+    });
+  });
+
+  test("one that throws or is not a function fails the callback, and extend() throws", async () => {
+    const { log, results, errors, exitCode } = await runTests({
+      "a.test.js": `
+        import { test as base, describe, beforeAll } from "vitest";
+        const test = base.extend({ a: "A" });
+        const unreachable = toString => Object.defineProperty((...args) => console.log("unreachable"), "toString", { value: toString });
+        const throwing = message => unreachable(() => { throw new Error(message); });
+        describe("beforeAll", () => {
+          beforeAll(throwing("toString of beforeAll"));
+          test("test", () => console.log("unreachable"));
+        });
+        describe("beforeEach", () => {
+          test.beforeEach(throwing("toString of beforeEach"));
+          test("test", ({ a }) => console.log("unreachable"));
+        });
+        test("test", throwing("toString of test"));
+        test("not a function", unreachable(1));
+        try {
+          base.extend({ b: throwing("toString of a fixture") });
+        } catch (error) {
+          console.log("extend() threw:", error.message);
+        }
+      `,
+    });
+    expect({ log, results, errors, exitCode }).toEqual({
+      log: ["extend() threw: toString of a fixture"],
+      results: ["(fail) beforeAll > (unnamed)", "(fail) beforeEach > test", "(fail) test", "(fail) not a function"],
+      errors: [
+        "error: toString of beforeAll",
+        "error: toString of beforeEach",
+        "error: toString of test",
+        "TypeError: callback.toString is not a function",
+      ],
+      exitCode: 1,
+    });
+  });
+
+  // Vitest calls toString() when the test runs, where test() throws. Bun calls it when the test is registered.
+  test(`one that registers tests, hooks and fixtures, for a test of "bun:test"`, async () => {
+    const { log, results, exitCode } = await runTests({
+      "a.test.js": `
+        import { test as base, beforeAll } from "bun:test";
+        const test = base.extend({ a: "A" });
+        let registered = false;
+        const callback = ({ a }) => console.log("test", a);
+        test("test", Object.defineProperty((...args) => callback(...args), "toString", { value() {
+          if (!registered) {
+            registered = true;
+            beforeAll(() => console.log("beforeAll"));
+            test("registered by toString()", ({ a }) => console.log("registered by toString()", a));
+            test.extend({ b: ({ a }, use) => use(a + "B") })("extended by toString()", ({ b }) => console.log("extended by toString()", b));
+          }
+          return callback.toString();
+        }}));
+      `,
+    });
+    expect({ log, results, exitCode }).toEqual({
+      log: ["beforeAll", "registered by toString() A", "extended by toString() AB", "test A"],
+      results: ["(pass) registered by toString()", "(pass) extended by toString()", "(pass) test"],
+      exitCode: 0,
+    });
   });
 });
 

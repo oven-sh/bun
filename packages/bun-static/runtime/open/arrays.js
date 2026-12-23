@@ -375,8 +375,22 @@ const ANY_LIST = {
   fill(x, args) {
     const o = toObject(x);
     const length = lengthOfAny(o);
-    for (let i = listPosition(nth(args, 1), length, 0), end = listPosition(nth(args, 2), length, length); i < end; i++)
-      (length > 2 ** 28 ? stopIfLate() : stopUnlessArray(o), (o[i] = nth(args, 0)));
+    const [start, end] = [listPosition(nth(args, 1), length, 0), listPosition(nth(args, 2), length, length)];
+    const value = nth(args, 0);
+    for (let i = start; i < end; i++) {
+      // A sparse array turns dense on the way.
+      if (
+        (i & 0xffff) === 0xffff &&
+        $is(o, "array") &&
+        !isProxy(o) &&
+        $isRegular(o, "prototype changes") &&
+        end <= o.length
+      ) {
+        for (let n = i & 0x3fffffff, stop = end & 0x3fffffff; n < stop; n++) $put(o, n, value);
+        break;
+      }
+      (length > 2 ** 28 ? stopIfLate() : stopUnlessArray(o), (o[i] = value));
+    }
     return o;
   },
   copyWithin(x, args) {

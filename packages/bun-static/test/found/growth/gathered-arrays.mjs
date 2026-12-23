@@ -10,6 +10,13 @@ function timeToFill(list) {
   }
   return least;
 }
+const filled = [];
+filled.length = length;
+filled.fill(1, 3, -1);
+if (2 in filled || filled[length - 2] !== 1 || length - 1 in filled) console.log("other elements");
+try {
+  console.log(Object.freeze(Array(1e5).fill(0)).fill(1, 0xffff).length);
+} catch {}
 const lengthened = [];
 lengthened.length = length;
 console.log(timeToFill(lengthened) < 2.5 * timeToFill([]) ? "done" : "slower");

@@ -152,7 +152,7 @@ function valueOfBytes(bytes, how, isOwn) {
   const from = hasMark(bytes) ? 3 : 0;
   const value =
     how === "text"
-      ? decodeText(bytes, from)
+      ? (isOwn && bytes.length >= 2 ** 24 && $sys.joinAscii([bytes], true)) || decodeText(bytes, from)
       : ($prelude.parseBytes(bytes, from, bytes.length) ?? jsonOf(decodeText(bytes, from), !bytes.length));
   return (isOwn && $sys.freeBytes(bytes), value);
 }

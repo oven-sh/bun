@@ -342,7 +342,7 @@ function bodyOfStream(stream) {
 function bodyFrom(x) {
   if (typeof x === "string") return x ? new Body(TEXT, x) : new Body(EMPTY);
   if (x == null) return NO_BODY;
-  const bytes = bytesIn(x);
+  const bytes = bytesIn(x) ?? $hugeBytes(x);
   if (bytes) return bytes.length ? new Body(BYTES, copyOf(bytes)) : new Body(EMPTY);
   if (isString(x)) return bodyFrom(`${x}`);
   if ($hasBlobBrand?.(x)) return new Body(BLOB, require("./blobs").partOf(x).copy());

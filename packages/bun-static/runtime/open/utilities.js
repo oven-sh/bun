@@ -84,11 +84,19 @@ for (const key of ["get", "set", "delete", "forEach", "size"])
 
 const isSharedBuffer = x => $is(x, "object") && $hasOwn(x, "$$isShared");
 const unlessEmptyOrShared = x => ($is(x, "typed") && x.length > 0 && !isSharedBuffer(x.$$buffer) ? x : undefined);
+function isHuge(x) {
+  "use shared";
+  "use rare";
+  return $is(x, "typed")
+    ? x.length * x.$$size > MAX_BYTES
+    : $is(x, "object") && $hasOwn(x, "$$bytes") && x.$$bytes.length > MAX_BYTES;
+}
 function ownBytesBehind(x) {
   "use shared";
   if (!$is(x, "object")) return;
   if ($hasOwn(x, "$$view")) return unlessEmptyOrShared(x.$$view);
-  if ($hasOwn(x, "$$bytes") && x.$$bytes.length && !isSharedBuffer(x)) return new Uint8Array(x);
+  if ($hasOwn(x, "$$bytes") && x.$$bytes.length && x.$$bytes.length <= MAX_BYTES && !isSharedBuffer(x))
+    return new Uint8Array(x);
 }
 /** For cloneOf: a view, a buffer or a pattern. */
 function cloneLeaf(x, copies) {
@@ -110,7 +118,7 @@ function cloneOfView(view, copies) {
   if (buffer !== copies) return new C(buffer, $c_bytes_offset(view, view.$$buffer.$$bytes), view.length);
 }
 function cloneOfBytes(bytes) {
-  const copy = new ArrayBuffer(bytes.length);
+  const copy = ownBuffer(bytes.length);
   return ($c_typed_move(copy.$$bytes, 0, bytes, 0, bytes.length, 1), copy);
 }
 

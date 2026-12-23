@@ -51,7 +51,7 @@ constexpr u64 SHAPE_BLOCK = 2048;
 enum { OF_LITERAL = 1, FIRST_STRUCT };
 // Whether all that follows an index among the keys is greater indices.
 enum { ASCENDING = 1, NOT_ASCENDING };
-// Behind the header, or behind the four words of an array. No length is as large as an address, so a cache can test any reference.
+// Behind the header, or behind the four words of an array. No length is as large as an address, so a cache can test any reference, unless MAX_BYTES is.
 // `room` is capacity << 1, plus 1 if the slots are an allocation. A new function has no room, and the slots of its FunctionKind.
 typedef struct Body { R shape, proto, slots; u32 room; } Body;
 // What the functions of parts have in common with many others.
@@ -883,10 +883,12 @@ INLINE u64 key_index(Key key) { return key & 1 ? (i32)key >> 1 : NO_INDEX; }
 INLINE B is_sparse(P a) { return TAG(a) == ARRAY_TAG && shape_of(a)->flags & SPILLED; }
 #define FAR_LENGTH(a) SLOT(body_of(a), shape_search(shape_of(a), REALM->far_key))
 static i64 dyn_length(P a) { return UNLIKELY(is_sparse(a)) ? V_i64(FAR_LENGTH(a)) : TAG(a) < ARRAY_TAG ? 0 : LEN(a); }
+// In a typed array, which may be too long for keys that are integers.
+INLINE u64 typed_index(P o, Key key) { return UNLIKELY(!fits_key(LEN(o))) && !(key & 1) && TAG(R_P(key)) == STRING_TAG ? spelled_integer(R_P(key)) : key_index(key); }
 // Or a hole. This includes the length of an array.
 INLINE V own_element(P o, Key key) {
   if (TAG(o) < ARRAY_TAG) return HOLE;
-  if (key_index(key) < LEN(o)) return is_list(o) ? ELEMENT(o, key >> 1) : typed_get(o, key >> 1);
+  if (u64 n = typed_index(o, key); n < LEN(o)) return is_list(o) ? ELEMENT(o, n) : typed_get(o, n);
   return key == REALM->length_key && (TAG(o) == ARRAY_TAG || (is_list(o) && !(shape_of(o)->flags & SPILLED))) ? f64_V(dyn_length(o)) : HOLE;
 }
 // Such a key never names a property of a typed array.
@@ -958,7 +960,7 @@ INLINE B is_protocol_key(Key key) { return key == REALM->constructor_key || key 
 // False if it has to be a property.
 static B put_element(P a, Key key, V value, u32 flags) {
   Body* b = body_of(a);
-  if (is_typed_index(a, key)) return (key_index(key) < LEN(a) && V_is_number(value) ? typed_set(a, key >> 1, V_f64(value)) : void()), true;
+  if (is_typed_index(a, key)) return (typed_index(a, key) < LEN(a) && V_is_number(value) ? typed_set(a, typed_index(a, key), V_f64(value)) : void()), true;
   if (key == REALM->length_key && TAG(a) == ARRAY_TAG) return set_length(a, V_i64(value)), add_shape_flags(b, flags & READ_ONLY ? FIXED_LENGTH : 0), true;
   if (key == REALM->length_key && is_list(a)) return spill(a), false;
   u64 index = is_list(a) ? key_position(key) : UINT32_MAX;
@@ -1308,7 +1310,7 @@ static void remember_read(P start, Key key, P holder, u32 n, B is_accessor) {
   watch_up_to(start, holder);
   remember(READS, body_of(start), key, !holder ? REALM->undefined : 8 * n + (holder == start ? 0 : body_of(holder)->slots), is_accessor);
 }
-static V host_get_byte(P handle, Key), host_get_member(P handle, Key);
+static V host_get_byte(P handle, Key), host_element(P handle, u64 n), host_get_member(P handle, Key);
 INLINE V get_key(P o, Key key, V receiver, Site* site);
 // The target of a proxy such as process.env, whose handler cannot have a `get` trap. The first two slots of a proxy are those.
 INLINE P plain_target(P o) {

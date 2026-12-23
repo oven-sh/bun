@@ -69,7 +69,7 @@ function refuseLargeFile() {
   "use shared";
   "use rare";
   throw new RangeError(
-    "Out of memory: text ends at 512 MB, a pipe at 1 GB, and a file at 2 GB unless the build is --without closed",
+    "Out of memory: text ends at 512 MB, and a file or a pipe at 2 GB unless the build is --without closed",
   );
 }
 const sizeOfFile = fd => ($c_sys_status(fd, "", 1) ? 0 : $c_sys_status_field(SIZE_FIELD));
@@ -100,8 +100,7 @@ function readAll(fd, size = sizeOfFile(fd)) {
   }
 }
 function resized(bytes, wanted) {
-  // Both have to fit the heap.
-  const length = wanted > bytes.length ? $min(wanted, $min(MAX_BYTES, 2 ** 30)) : wanted;
+  const length = wanted > bytes.length ? $min(wanted, MAX_BYTES) : wanted;
   if (wanted > bytes.length && length <= bytes.length) refuseLargeFile();
   if (length > HUGE) needRoomForBytes(length);
   const out = $typed("Buffer", length >>> 0);

@@ -418,9 +418,10 @@ static i64 find_byte(const u8* bytes, u64 from, u64 to, u8 wanted, B is_last) {
   return -1;
 }
 PURE i64 array_find_integer(P list, i64 item, u64 size) {
-  if (size == 1) return (u64)item > 255 ? -1 : find_byte((u8*)DATA(list), 0, LEN(list), item, false);
-  P found = (P)wmemchr((wchar_t*)DATA(list), item, LEN(list));
-  return found ? (found - DATA(list)) >> size / 2 : -1;
+  P items = is_typed(list) ? BYTES_OF(list) : DATA(list);
+  if (size == 1) return (u64)item > 255 ? -1 : find_byte((u8*)items, 0, LEN(list), item, false);
+  P found = (P)wmemchr((wchar_t*)items, item, LEN(list));
+  return found ? (found - items) >> size / 2 : -1;
 }
 // For elements that have no single owner. It leaves a range with a `hole` alone, unless that is 0.
 static B array_append(P out, P list, u64 from, u64 to, u64 size, u64 hole) {

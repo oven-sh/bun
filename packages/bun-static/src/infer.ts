@@ -1254,7 +1254,10 @@ export class Inference {
             : c && (this.read(c.facts), c.sparse) && this.seesSparse(i)
               ? T.int(0, 2 ** 32 - 1)
               : c?.kind === "typed"
-                ? T.int(0, Math.max(T.MAX_LENGTH, this.snapshot.maxBytes / (/32|64/.test(c.name) ? 4 : 1)))
+                ? T.int(
+                    0,
+                    c.name === "Bytes" ? T.MAX_BUFFER : /32|64/.test(c.name) ? T.MAX_LENGTH : this.snapshot.maxBytes,
+                  )
                 : T.LENGTH;
       else if (arm.how === "computed" || arm.how === "absent") t = this.#computedValue(i, arm, keys);
       else if (arm.how === "element") {
@@ -2421,7 +2424,7 @@ export class Inference {
         return create(c, []);
       }
       case "typed":
-        if (b.lo > T.LENGTH.hi) return this.fail("a typed array this long");
+        if (b.lo > this.snapshot.maxBytes) return this.fail("a typed array this long");
         return create(this.typedClass(a.only), []);
       case "call":
         return this.#callInstr(i);

@@ -386,7 +386,7 @@ using namespace WebAssembly::Exported;
 extern "C" size_t Bun__StaticWeb__contentSize(JSC::EncodedJSValue, size_t last = SIZE_MAX);
 static u64 bytes_behind(JSObject* o) {
   // A memory of WebAssembly has a new buffer each time that it grows, and a collection would free none of it.
-  auto is_large_memory = [](JSC::ArrayBuffer* buffer) { return buffer->isWasmMemory() && buffer->byteLength() > MAX_BYTES; };
+  auto is_large_memory = [](JSC::ArrayBuffer* buffer) { return buffer->isWasmMemory() && buffer->byteLength() > MAX_LENGTH; };
   if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(o)) return HAS_WASM && view->hasArrayBuffer() && is_large_memory(view->possiblySharedBuffer()) ? 0 : view->byteLength();
   if (auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(o)) return HAS_WASM && is_large_memory(buffer->impl()) ? 0 : buffer->impl()->byteLength();
   // Such as a Blob.
@@ -1676,7 +1676,7 @@ INLINE JSC::JSArrayBufferView* view_at(u64 id) { return dynamicDowncast<JSC::JSA
 static i64 host_view_size(u64 id, u64 mode) {
   auto* view = view_at(id);
   if (mode == 2) return view ? 0 : -1;
-  return view && (!mode || view->type() == JSC::Uint8ArrayType) && view->byteLength() <= (u64)MAX_BYTES ? view->byteLength() : -1l;
+  return view && (!mode || view->type() == JSC::Uint8ArrayType) && view->byteLength() <= (u64)(program.realm ? MAX_LENGTH : MAX_BYTES) ? view->byteLength() : -1l;
 }
 static void host_view_copy(u64 id, P to) {
   if (auto* view = view_at(id); view && view->byteLength()) memmove(BYTES_OF(to), view->vector(), std::min<u64>(view->byteLength(), LEN(to)));
@@ -1702,8 +1702,13 @@ static V host_get_byte(P handle, Key key) {
     return n < MAX_LENGTH && o->canGetIndexQuickly(n) ? host_primitive(o->getIndexQuickly(n)) : HOLE;
   }
   if (!o || !JSC::isTypedArrayType(o->type())) return HOLE;
+  return key & 1 ? host_element(handle, n) : f64_V(uncheckedDowncast<JSC::JSArrayBufferView>(o)->length());
+}
+// Of a typed array of numbers, or else a hole.
+static V host_element(P handle, u64 n) {
+  JSObject* o = BRIDGE.hosts[V_i64(SLOT(body_of(handle), 0))].get();
+  if (!o || !JSC::isTypedArrayType(o->type())) return HOLE;
   auto* view = uncheckedDowncast<JSC::JSArrayBufferView>(o);
-  if (!(key & 1)) return f64_V(view->length());
   if (n >= view->length()) return 0;
   switch (view->type()) {
 #define X(name, type) case JSC::name##ArrayType: return f64_V(purify(((type*)view->vector())[n]));

@@ -74,10 +74,15 @@ __native(ArrayBuffer, function (length, options) {
     throwTypeError("calling ArrayBuffer constructor without new is invalid");
   if (options !== undefined) $unsupported("resizable buffers");
   const size = Math.trunc(length) || 0;
-  if ($fold(isTooLarge, size)) $unsupported("a buffer this long");
-  if (size > HUGE && size <= MAX_BYTES) needRoomForBytes(size);
-  this.$$bytes = $typed("Bytes", size >= 0 && size <= MAX_BYTES ? size >>> 0 : refuseLength(size, "length"));
+  if ($fold(isTooLarge, size, MAX_BYTES)) $unsupported("a buffer this long");
+  this.$$bytes = newBytes(size >= 0 && size <= MAX_BUFFER ? size >>> 0 : refuseLength(size, "length"));
 });
+function newBytes(size) {
+  "use inline";
+  if (size > HUGE) needRoomForBytes(size);
+  const bytes = $typed("Bytes", size > 2 ** 29 ? 0 : size);
+  return (size > 2 ** 29 && $c_bytes_lengthen(bytes, size), bytes);
+}
 const isSharedBuffer = x => false;
 const checkAttached = view => {};
 function bufferOf(view) {
@@ -85,7 +90,6 @@ function bufferOf(view) {
   if (!$is(view, "typed")) return throwTypeError("Receiver should be a typed array view");
   const known = view.$$buffer;
   if (known) return known;
-  if (view.length * view.$$size > MAX_BYTES) refuseLength(0, "");
   const buffer = new ArrayBuffer(0);
   $c_bytes_adopt(buffer.$$bytes, view, view.$$size);
   return (view.$$buffer = buffer);
@@ -95,15 +99,22 @@ function attach(view, buffer, offset, count) {
     return throwTypeError("Receiver should be a typed array view");
   if (__mentions.transfer && buffer.$$detached) throwTypeError("Buffer is already detached");
   if (!$c_bytes_view(view, buffer.$$bytes, offset, count, view.$$size))
-    throw new RangeError("Length out of range of buffer");
+    throw new RangeError(
+      count > 2 ** 29 && offset + count * view.$$size <= buffer.$$bytes.length
+        ? "Out of memory"
+        : "Length out of range of buffer",
+    );
   view.$$buffer = buffer;
   return view;
 }
 function toIndex(given, what) {
   const n = +given;
   const index = indexOf(n);
-  return index >>> 29 && (index < 0 || n > Number.MAX_SAFE_INTEGER) ? refuseLength(n, what) : index;
+  if (!(index >>> 29)) return index;
+  return index < 0 || n > Number.MAX_SAFE_INTEGER ? refuseLength(n, what) : $min(n, MAX_BUFFER) >>> 0;
 }
+/** Whether a view of that length would be. */
+const isForEngine = (buffer, count) => __inParts && count > MAX_BYTES && buffer.$$bytes.length > MAX_BYTES;
 /** emit.ts looks for this name. */
 function viewOfBuffer(view, buffer, start, length) {
   const offset = toIndex(start, "byteOffset");
@@ -111,7 +122,10 @@ function viewOfBuffer(view, buffer, start, length) {
   const rest = buffer.$$bytes.length - offset;
   if (length === undefined && rest % view.$$size)
     throw new RangeError("ArrayBuffer length minus the byteOffset is not a multiple of the element size");
-  return attach(view, buffer, offset, length === undefined ? indexOf(rest / view.$$size) : toIndex(length, "length"));
+  const count = length === undefined ? (rest / view.$$size) >>> 0 : toIndex(length, "length");
+  return isForEngine(buffer, count)
+    ? engine("new", view.constructor, buffer, offset, count)
+    : attach(view, buffer, offset, count);
 }
 implement(ArrayBuffer, { isView: x => $is(x, "typed") || x instanceof DataView });
 implement(ArrayBuffer.prototype, {
@@ -119,7 +133,10 @@ implement(ArrayBuffer.prototype, {
     return this.$$bytes.length;
   },
   slice(start, end) {
-    return attach(new Uint8Array(0), this, 0, this.byteLength).slice(start, end).buffer;
+    const { length } = this.$$bytes;
+    const from = relative(start, length, 0);
+    const out = new ArrayBuffer($max(relative(end, length, length) - from, 0));
+    return ($c_typed_move(out.$$bytes, 0, this.$$bytes, from, length, 1), out);
   },
 });
 const copyOfView = view => (view instanceof Buffer ? new Uint8Array(view) : new view.constructor(view));
@@ -196,12 +213,9 @@ __native(DataView, function (buffer, start, length) {
   if (__mentions.transfer && $is(length, "object") && buffer.$$detached) throwTypeError("Buffer is already detached");
   if (offset > buffer.$$bytes.length && !(__mentions.transfer && buffer.$$detached))
     throw new RangeError("byteOffset exceeds source ArrayBuffer byteLength");
-  this.$$view = attach(
-    new Uint8Array(0),
-    buffer,
-    offset,
-    length === undefined ? buffer.byteLength - offset : indexOf(length),
-  );
+  const count = length === undefined ? buffer.byteLength - offset : farPosition(+length);
+  if (isForEngine(buffer, count)) return engine("new", DataView, buffer, offset, count);
+  this.$$view = attach(new Uint8Array(0), buffer, offset, count);
 });
 function throwOutOfView(view, at) {
   "use shared";
@@ -835,13 +849,14 @@ function refuseBounds(name) {
 /** emit.ts looks for this name. */
 function bufferOver(buffer, start, count) {
   if (__mentions.transfer && buffer.$$detached) throwTypeError("Buffer is detached");
-  const size = buffer.$$bytes.length | 0;
+  const size = buffer.$$bytes.length;
   const offset = +start || 0;
   if (offset <= -1 || offset > size) return refuseBounds("offset");
-  const length = count === undefined ? size - (offset | 0) : +count;
+  const length = count === undefined ? size - (offset >>> 0) : +count;
   if (length > size - offset && count !== undefined) return refuseBounds("length");
+  if (isForEngine(buffer, length)) return engine("new", Buffer, buffer, offset, length);
   const view = $typed("Buffer", 0);
-  if (!$c_bytes_view(view, buffer.$$bytes, offset | 0, length > 0 ? length | 0 : 0, 1)) refuseBounds("length");
+  if (!$c_bytes_view(view, buffer.$$bytes, offset >>> 0, length > 0 ? length >>> 0 : 0, 1)) refuseBounds("length");
   return ((view.$$buffer = buffer), view);
 }
 /** What `Buffer.from` takes for an object that is no list. */

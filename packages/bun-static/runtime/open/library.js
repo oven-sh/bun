@@ -154,14 +154,18 @@ __native(ArrayBuffer, function (length, options) {
   "use new";
   if (options?.maxByteLength !== undefined) return engine("new", ArrayBuffer, length, options);
   const size = Math.trunc(length) || 0;
-  if (!(size >= 0 && size <= 2 ** 29))
-    return $fold(isTooLarge, size) ? engine("new", ArrayBuffer, size) : unusualView(ArrayBuffer, size);
-  if (size > HUGE) needRoomForBytes(size);
+  if ($fold(isTooLarge, size, MAX_BYTES)) return engine("new", ArrayBuffer, size);
+  return size >= 0 && size <= (__inParts ? MAX_BYTES : MAX_BUFFER)
+    ? ownBuffer(size >>> 0)
+    : unusualView(ArrayBuffer, size);
+});
+function ownBuffer(size) {
+  "use inline";
   const buffer = $create(ArrayBuffer.prototype);
-  buffer.$$bytes = $typed("Bytes", size >>> 0);
+  buffer.$$bytes = newBytes(size);
   if (__mentions.transfer && $c_dyn_view_epoch()) buffer.$$epoch = $c_dyn_view_epoch();
   return buffer;
-});
+}
 const DECODING = { ArrayBuffer, Uint8Array, setFromHex: Uint8Array.prototype.setFromHex };
 const isAsForDecoding = (o, key) => $c_dyn_own(objectOnly(o), key) === DECODING[key];
 /** See src/open/probes.ts. */
@@ -200,7 +204,7 @@ for (const name of ["transfer", "transferToFixedLength"])
       if (__mentions.wasm && this.$$latestOfMemory)
         throwTypeError("Receiver cannot be detached because it is WebAssembly.Memory");
       if ($is(moved, "host"))
-        engine("new", Uint8Array, moved).set(attach($typed("Uint8Array", 0), this, 0, this.$$bytes.length).slice());
+        engine("new", Uint8Array, moved).set(viewOfBuffer($typed("Uint8Array", 0), this).slice(0, moved.byteLength));
       else $c_bytes_move(moved.$$bytes, 0, this.$$bytes, 0, this.$$bytes.length);
       // Native code may be using the bytes, and then they are only copied.
       if (staysAttached(this)) return moved;

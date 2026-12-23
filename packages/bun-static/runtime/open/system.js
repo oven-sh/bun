@@ -1338,7 +1338,8 @@ const SYSTEM = {
   setTimeout: (f, delay, ...args) => startTimer("setTimeout", f, delay, ...args),
   setInterval: (f, delay, ...args) => startTimer("setInterval", f, delay, ...args),
   printError: text => $c_sys_write(2, textOnly(text)),
-  isHost: x => $is(x, "host"),
+  /** Or is to be treated so, since a Uint8Array of its bytes would be. */
+  isHost: x => $is(x, "host") || (hasHugeBytes && isHuge(x)),
   /** Whether the member is one that the library supplies, and nothing has used it yet. */
   isUnmade: (o, key) => suppliedPath(objectOnly(o), key) !== undefined,
   parseBytes,

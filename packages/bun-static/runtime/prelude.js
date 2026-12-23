@@ -223,8 +223,10 @@ function unsupportedFunction(what) {
     $unsupported(what);
   };
 }
-/** Of a buffer. `$position` goes as far. */
+/** Of a view. `$position` goes as far. */
 const MAX_BYTES = __maxBytes;
+/** Of an ArrayBuffer. */
+const MAX_BUFFER = 2 ** 32 - 1;
 /** The ids of timers, and of what the engine is sent, start over behind this. */
 const MAX_ID = __maxId;
 const indexOf = x => $position(+x);
@@ -313,7 +315,9 @@ function needRoomForBytes(bytes) {
   "use shared";
   "use rare";
   if (!$c_has_room_for_bytes(bytes >>> 0)) throwTooLong();
+  if (__inParts && bytes > MAX_BYTES) hasHugeBytes = true;
 }
+let hasHugeBytes = false;
 /** For what gathers pieces for as long as its input likes. No piece is large enough to ask for room itself. */
 const isHeapNearlyFull = () => $c_is_nearly_full();
 /** The same for a list of such pieces, which may need so many bytes next. */
@@ -1452,7 +1456,10 @@ for (const [format, Typed] of FORMATS.map(name => globalThis[`${name}Array`]).en
   const [name, size, limit] = [
     Typed.name,
     Typed.BYTES_PER_ELEMENT,
-    Math.max(Math.min(2 ** 29, 2 ** 31 / Typed.BYTES_PER_ELEMENT), MAX_BYTES / Typed.BYTES_PER_ELEMENT),
+    Math.max(
+      Math.min(2 ** 29, Math.floor((__inParts ? 2 ** 31 : MAX_BUFFER) / Typed.BYTES_PER_ELEMENT)),
+      MAX_BYTES / Typed.BYTES_PER_ELEMENT,
+    ),
   ];
   Object.defineProperty(Typed.prototype, "$$size", { value: Typed.BYTES_PER_ELEMENT });
   __native(Typed, function (source, offset, length) {
@@ -1465,7 +1472,7 @@ for (const [format, Typed] of FORMATS.map(name => globalThis[`${name}Array`]).en
       return viewOfBuffer($typed(name, 0), source, offset, length);
     if (!$is(source, "object")) {
       const count = Math.trunc(source) || 0;
-      if ($fold(isTooLarge, count))
+      if ($fold(isTooLarge, count, limit))
         return __open ? engine("new", Typed, count) : $unsupported("a typed array this long");
       if (count > (__inParts ? HUGE / 8 : HUGE) && count <= limit) needRoomForBytes(count * size);
       return count >= 0 && count <= limit ? $typed(name, count >>> 0) : unusualView(Typed, count);

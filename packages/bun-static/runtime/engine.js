@@ -363,7 +363,6 @@ function bridge(roots, units, open) {
     if (o) return o;
     if (kind === "too deep") throw new RangeError("Maximum call stack size exceeded.");
     if (kind === "primitive") return Object(a);
-    if (kind === "too large") throw new RangeError("Out of memory");
     if (kind === "detached") return ((o = new ArrayBuffer(0)).transfer(), o);
     if (kind === "coder") return a ? new TextDecoder(a, { fatal: b, ignoreBOM: c }) : new TextEncoder();
     if (kind === "file") {

@@ -64,6 +64,10 @@ import { EmbeddedModules } from "./wasm";
 import { runsWebAssembly } from "./webassembly/find";
 import { conform, finerNodes, refusals } from "./wording";
 
+const MAKES_BYTES = /\b(Buffer|DataView|(Int|Uint)(8|8Clamped|16)Array)\b/;
+/** These take the bytes of any view. */
+const passesBytes = (source: string) =>
+  /(32|64)Array\b/.test(source) && /\b(crypto|zlib|fs|TextDecoder)\b/.test(source);
 const READS_BYTES =
   /\b(readFile(Sync)?\d*\((?![^\n;()]*(\([^\n()]*\))?[^\n;()]*"utf-?8")|readSync|createReadStream)|\.(bytes|arrayBuffer)\(\)|\bprocess\.stdin\b/;
 
@@ -679,7 +683,10 @@ export class Snapshot {
   leavesBytes = false;
   #maxBytes?: number;
   get maxBytes() {
-    return (this.#maxBytes ??= !this.open && READS_BYTES.test(this.source) ? MAX_BYTES : MAX_LENGTH);
+    return (this.#maxBytes ??=
+      !this.parts && (MAKES_BYTES.test(this.source) || passesBytes(this.source) || READS_BYTES.test(this.source))
+        ? MAX_BYTES
+        : MAX_LENGTH);
   }
   open = false;
   script = "";

@@ -17,7 +17,7 @@ const LIBM =
 
 /** Their results go up to the size of the program's largest buffer. */
 export const COUNT_BYTES = new Set(
-  "num_clamp bytes_offset bytes_move bytes_find bytes_encode typed_find host_view_size".split(" "),
+  "num_clamp bytes_move bytes_find bytes_encode typed_find array_find_integer host_view_size".split(" "),
 );
 
 export const NATIVES: Record<string, { params: string; result: T.Type }> = {
@@ -40,7 +40,8 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   num_exponential: native("di", STRING),
   bytes_adopt: native("tti", VOID),
   bytes_view: native("ttiii", T.make(T.BOOL)),
-  bytes_offset: native("tt", T.LENGTH),
+  bytes_offset: native("tt", T.int(0, T.MAX_BUFFER)),
+  bytes_lengthen: native("ti", VOID),
   bytes_copy: native("titi", VOID),
   bytes_get: native("biii", T.int(0, 2 ** 32 - 1)),
   bytes_set: native("tiiii", VOID),

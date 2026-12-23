@@ -150,12 +150,12 @@ function onBytes(method, self, ...args) {
   "use rare";
   return __mixed ? showTo(method, self, ...args) : $c_sys_trap("these arguments of a Buffer method");
 }
-const isTooLarge = size => typeof size === "number" && size > 2 ** 29;
+const isTooLarge = (size, limit) => typeof size === "number" && size > limit;
 function allocator(name) {
   const { [name]: allocate } = {
     [name]: function (size) {
       "use factory";
-      if ($fold(isTooLarge, size)) $unsupported("a typed array this long");
+      if ($fold(isTooLarge, size, MAX_BYTES)) $unsupported("a typed array this long");
       if (typeof size === "number" && size > MAX_BYTES && size <= 2 ** 32) return unusualView(Buffer, size);
       if (typeof size === "number" && size > HUGE && size <= MAX_BYTES) needRoomForBytes(size);
       return $typed(

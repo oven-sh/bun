@@ -131,7 +131,7 @@ INLINE u64 dirty_pages_outside(void) { return outside ? outside->dirty.bytes / P
 constexpr u64 OUTSIDE_FROM = (ASAN_ENABLED ? 64 : 512) << 20;
 INLINE B goes_outside(u64 size) {
   if (size < Outside::LEAST_BLOCK || LIKELY(state.used_pages * PAGE + size < OUTSIDE_FROM)) return false;
-  return (size > MAX_SMALL || state.used_pages * PAGE > 2 * OUTSIDE_FROM) && !is_prebuilding && !program.inspects;
+  return (size > MAX_SMALL || state.used_pages * PAGE > 3 * OUTSIDE_FROM) && !is_prebuilding && !program.inspects;
 }
 // It does not collect, and gives null if the system has no room.
 OUTLINE P alloc_outside(u64 bytes, B zeroed) {

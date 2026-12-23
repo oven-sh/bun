@@ -307,8 +307,6 @@ function sendBuffer(o, id) {
 }
 function sendView(view, name) {
   "use reserve";
-  // It cannot have a buffer, and nothing may throw in the middle of a message.
-  if (!view.$$buffer && view.length * view.$$size > MAX_BYTES) return sendCopy("too large");
   const buffer = bufferOf(view);
   $c_host_text("view");
   sendPrimitive(name);

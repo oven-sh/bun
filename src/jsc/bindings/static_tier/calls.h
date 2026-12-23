@@ -36,7 +36,8 @@ static V part_join_bytes(V list) {
 // The system takes back the pages of that range, so what they have had is lost.
 static V part_discard_bytes(V bytes, V start, V end) {
   if (!is_bytes(bytes) || !V_is_number(start) || !V_is_number(end) || (u64)BYTES_OF(bytes) < std::max<u64>(HEAP, first_own_page * PAGE)) return 0;
-  return advise((u64)BYTES_OF(bytes) + clamped(start, LEN(bytes), 0), (u64)BYTES_OF(bytes) + clamped(end, LEN(bytes), 0), MADV_DONTNEED), 0;
+  u64 page = getpagesize(), from = ((u64)BYTES_OF(bytes) + clamped(start, LEN(bytes), 0) + page - 1) & -page, to = ((u64)BYTES_OF(bytes) + clamped(end, LEN(bytes), 0)) & -page;
+  return from < to && madvise((P)from, to - from, MADV_DONTNEED), 0;
 }
 // The arguments of the natives that may call back and have not returned.
 static struct Lending { Natives::Arguments given; Lending* outer; }* lending;
@@ -171,6 +172,14 @@ OUTLINE B refuses_result(u32 number, Natives::Value& value) {
   if (name == "subtleUse") value = String("OperationError:Out of memory"_s);
   return std::ranges::find(throwers, name) != std::end(throwers);
 }
+// A view that is too long for static code is the engine's. Only natives that send bytes of any length, and keep none, are lent those.
+RARE B lend_host_bytes(u32 number, V handle, Natives::Bytes& bytes) {
+  static constexpr std::string_view senders[] = { "writeSome", "sendBetween", "tlsWrite", "backlogAdd" };
+  auto* view = view_at(id_of_handle(handle));
+  if (!view || view->isResizableOrGrowableShared() || view->byteLength() <= MAX_LENGTH || std::ranges::find(senders, Natives::nameOf(number)) == std::end(senders)) return false;
+  // A callback could detach it.
+  return !Natives::callback && (bytes = { (u8*)view->vector(), view->byteLength() }, true);
+}
 // Those that give the same in every process, and keep nothing.
 static WTF::Vector<u32>* pure_natives;
 static V call_native(V number, u64 count, P values) {
@@ -184,8 +193,7 @@ static V call_native(V number, u64 count, P values) {
     if (V_is_number(x)) given[n].number = V_f64(x);
     else if (is_text(x)) given[n].text = view_of(V_P(x));
     else if (is_tagged(x, I8_TAG, BUFFER_TAG)) given[n].bytes = bytes_in(x);
-    // Bytes that have no room in this heap are the engine's, and a native would see none.
-    else if (UNLIKELY(is_tagged(x, HOST_TAG, HOST_TAG))) return std::destroy_n(given, n + 1), too_long();
+    else if (UNLIKELY(is_tagged(x, HOST_TAG, HOST_TAG)) && !lend_host_bytes(number, x, given[n].bytes)) return std::destroy_n(given, n + 1), too_long();
     else given[n].number = x == boolean(true);
   }
   if (Natives::callback) lending->given = { given, count };

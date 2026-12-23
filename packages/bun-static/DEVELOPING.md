@@ -285,7 +285,7 @@ and a forbidden one faults at `0xffffff00...`, or at address 0 if the sanitizer 
 | 0       | Each collection overwrites what is free, and verifies the marks                                               |
 | Above 0 | Also, any allocation may collect or look for unused symbols. The number is the seed                           |
 
-With `--check` this needs no special build, and the seed is 1 unless one is given.
+With `--check` this needs no special build, and the seed is 1 unless one is given. A seed also puts the bytes of half the typed arrays [outside the heap](DESIGN.md#bytes-outside). The sanitizer's build aborts if `DATA` is given a typed array, or `BYTES_OF` anything else.
 
 In parts, a seed also moves cells between jobs. A large program skips most chances, and a value like `5x100` takes 100 times as many. `BUN_STATIC_STALE=<file>` then lists each place that still has an old address, whether or not that is ever read: in the image, in any variable of Bun, in the head of an object, or in memory from `malloc`.
 Numbers cause false alarms, so only count the places that two seeds list with different values. `test/moving.test.ts` does that. What is left in other programs has been text, hashes, or the place in the image through which a value class is returned.
@@ -379,7 +379,7 @@ bun bench/run.ts --variants signed --runs 1 lodash yaml graphql js-yaml
 Open findings of `test/harden` and the reviews beside it, which the README describes:
 
 - **A full heap where Bun goes on:** more objects or short strings than it holds, more long text than that within one job, and reading every version of a growing string. Outside parts, there is no relief for long strings, kept sums or a huge `length`.
-- **Very slow:** the cliffs under [Fences](#fences), and a loop over a buffer above 512 MB (10 to 20 ns for each access).
+- **Very slow:** the cliffs under [Fences](#fences), and a loop over a buffer above 512 MB in parts (10 to 20 ns for each access).
 - **Wrong:** a prebuilt value after a store that the build does not find, some CommonJS files that run again, a `WeakRef` to a captured variable's value, a changed segment, an asynchronous generator with another prototype, and the order of the first `nextTick`.
 
 In the checks, `types.ts` reports the string that doubles in some runs. `drops.ts` may refuse a sound variant under chaos.

@@ -658,7 +658,7 @@ implement(ArrayBuffer.prototype, {
     const from = relative(start, length, 0);
     const count = $max(relative(end, length, length) - from, 0);
     const C = binarySpecies(this, ArrayBuffer);
-    const out = C === ArrayBuffer ? new ArrayBuffer(count) : new C(count);
+    const out = C === ArrayBuffer ? ownBuffer(count) : new C(count);
     if (!(out instanceof ArrayBuffer) || !$hasOwn(out, "$$bytes"))
       return throwTypeError("Species construction does not create ArrayBuffer");
     if (out === this) throwTypeError("Species construction returns same ArrayBuffer to a receiver");

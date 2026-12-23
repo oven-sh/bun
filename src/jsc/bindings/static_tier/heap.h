@@ -606,8 +606,10 @@ INLINE P data_of(Sequence* p) {
 INLINE void set_data(P a, P data) { ((Sequence*)a)->data = P_R(data), note_store(a + 8); }
 #define MAX_LENGTH (1 << 29)
 static_assert(MAX_LENGTH < IMAGE);
-// The same, or as in types.ts.
+// Of a view. The same, or as in types.ts.
 #define MAX_BYTES ((i64)program.max_bytes)
+// No cache ever sees the bytes of an ArrayBuffer, so their length may be an address.
+constexpr u64 MAX_BUFFER = UINT32_MAX;
 #define HOLE 4
 static u64 skipped_elements;
 // Whether an array should rather be sparse, if it has `count` elements behind the `dense` ones. A length that was asked for may be far larger.
@@ -868,11 +870,16 @@ INLINE void set_bytes(P view, u64 length, P bytes, i32 flags) {
 }
 INLINE void dealloc_bytes(P p) { is_outside(p) ? free_outside(p) : dealloc(p); }
 INLINE void bytes_free(P view) { if (owns_bytes(view)) dealloc_bytes(BYTES_OF(view)); }
-INLINE void array_typed(P a, u64 count, u64 size, B zeroed) {
-  if (count > MAX_LENGTH && count > MAX_BYTES / size) die("out of memory: an array of more than 2^29 elements");
-  u64 bytes = count * size;
+INLINE B is_too_long(u64 count, u64 size) { return UNLIKELY(count > MAX_LENGTH) && count > MAX_BYTES / size; }
+INLINE void give_bytes(P a, u64 count, u64 bytes, B zeroed) {
   set_bytes(a, count, try_outside(bytes, zeroed) ?: (collect_before(bytes), alloc_elements(a, bytes, true, zeroed)), OWNS_BYTES);
 }
+INLINE void array_typed(P a, u64 count, u64 size, B zeroed) {
+  if (is_too_long(count, size)) die("out of memory: an array of more than 2^29 elements");
+  give_bytes(a, count, count * size, zeroed);
+}
+// For the bytes of an ArrayBuffer, which have had none so far.
+RARE void bytes_lengthen(P bytes, u64 size) { bytes_free(bytes), set_bytes(bytes, 0, 0, 0), give_bytes(bytes, (u32)size, (u32)size, true); }
 OUTLINE void array_zeroed(P a, u64 count, u64 size) { array_typed(a, count, size, true); }
 INLINE u32 clamp_byte(f64 x) { return x > 255 ? 255 : x > 0 ? nearbyint(x) : 0; }
 // The pages that dyn_detach has to search.
@@ -896,15 +903,15 @@ INLINE void note_view(P view) {
 INLINE void keep_data(P view) { set_bytes(view, LEN(view), BYTES_OF(view), KEEPS_BYTES); }
 static void bytes_adopt(P bytes, P owner, u64 size) {
   note_view(owner);
-  if (LEN(owner) * size > (u64)MAX_BYTES) die("out of memory: a buffer of more than 2^29 bytes");
+  if (LEN(owner) * size > MAX_BUFFER) die("out of memory: a buffer of 2^32 bytes");
   bytes_free(bytes), set_bytes(bytes, LEN(owner) * size, BYTES_OF(owner), HEADER(owner) & (OWNS_BYTES | KEEPS_BYTES));
   HEADER(owner) &= ~(OWNS_BYTES | KEEPS_BYTES);
 }
 static B bytes_view(P view, P bytes, u64 offset, u64 count, u64 size) {
-  if (offset > LEN(bytes) || count > (LEN(bytes) - offset) / size) return false;
+  if (offset > LEN(bytes) || count > (LEN(bytes) - offset) / size || is_too_long(count, size)) return false;
   return bytes_free(view), note_view(view), set_bytes(view, count, BYTES_OF(bytes) + offset, 0), true;
 }
-INLINE i64 bytes_offset(P view, P bytes) { return std::min<u64>(BYTES_OF(view) - BYTES_OF(bytes), MAX_BYTES); }
+INLINE i64 bytes_offset(P view, P bytes) { return std::min<u64>(BYTES_OF(view) - BYTES_OF(bytes), MAX_BUFFER); }
 static void bytes_copy(P to, u64 at, P from, u64 size) { memmove(BYTES_OF(to) + at * size, BYTES_OF(from), LEN(from) * size); }
 // These two count in elements of that size, and clamp their ranges.
 static void typed_move(P to, u64 at, P source, u64 from, i64 count, u64 size) {

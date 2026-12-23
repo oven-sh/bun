@@ -51,8 +51,10 @@ static u64 size_of_pieces(V list, B must_be_ascii) {
 static void gather_pieces(V list, P at, u64 size, B are_spent) {
   for (u32 n = 0; n < LEN(list); n++) {
     V piece = ELEMENT(list, n);
-    memcpy(at, BYTES_OF(piece), LEN(piece)), at += LEN(piece);
-    if (are_spent && size >= 16 * MB) part_discard_bytes(piece, i64_V(0), i64_V(LEN(piece)));
+    for (u64 from = 0, to; from < LEN(piece); at += to - from, from = to) {
+      to = std::min<u64>(from + 4 * MB, LEN(piece)), memcpy(at, BYTES_OF(piece) + from, to - from);
+      if (are_spent && size >= 16 * MB) part_discard_bytes(piece, i64_V(from), i64_V(to));
+    }
   }
   // Not before, since one may be in the list twice.
   for (u32 n = 0; are_spent && n < LEN(list); n++) part_free_bytes(ELEMENT(list, n));

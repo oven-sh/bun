@@ -798,6 +798,16 @@ The mover compresses old strings of 768 bytes to 2 MB (`cold.h`, `--without comp
 
 With `--without cold`, only a rest compresses, and every read expands.
 
+### Bytes outside
+
+A typed array has a pointer of 64 bits where a list has its data and its capacity, so its bytes may be anywhere (`outside.h`).
+
+- **They are cells while the heap is small.** From 512 MB in use, new ones above 8 KB go to a space of their own, and from 1.5 GB so do those from 512 bytes. That space has a random address, is mapped as it grows, and ends at 1 TB. A build and an inspection never use it. Under stress, half the arrays do.
+- **A keeper stands for each block.** It is a cell of 16 bytes that never moves. The owner of the bytes marks it, and so does any word of 64 bits among the roots that points into the block. So ages, cards and tours need nothing new. The keepers are swept before the pages.
+- **Blocks are paced as large cells are.** They count for what is live and for rests (`pages_in_use`), but not for the room in the heap.
+- **Free blocks are joined,** and the smallest hole that fits is taken. Dirty holes go back to the system when there are too many, and in a rest.
+- **Lengths.** An `ArrayBuffer` ends at 4 GB, and a view at 2^29 elements. A closed or open program that mentions narrow views may have those up to 2 GB. Such a length may equal a shape, so its caches also test the tag. Those of parts do not, so there a longer view is the engine's, over the same bytes.
+
 ### A full heap
 
 In parts, long strings can leave the heap for memory from `malloc` (`shelf.h`). `--without` `compression`, `moving` or `ropes` turns that off.

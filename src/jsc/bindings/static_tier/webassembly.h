@@ -481,7 +481,7 @@ static u64 offset_in_file(const void* address) {
 }
 static std::span<const u8> embedded_file(P path) {
   std::pair<const u8*, size_t> found {};
-  Bun__StaticWasm__file((const u8*)DATA(path), LEN(path), &found);
+  Bun__StaticWasm__file((const u8*)BYTES_OF(path), LEN(path), &found);
   return { found.first, found.second };
 }
 // The engine would take a fault in its own mapping of the code for one of its instances.

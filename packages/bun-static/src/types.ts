@@ -22,8 +22,10 @@ export const NUMBER = NAN | NEGZERO | INT | DOUBLE;
 export const STRING = ATOM | STR;
 
 export const MAX_LENGTH = 2 ** 29;
-/** Of a buffer, in a program that may read a whole file into one. Sums of its positions do not fit 32 bits, so other programs keep to MAX_LENGTH. */
+/** Of a view of bytes, in a program that is seen to have any. Sums of its positions do not fit 32 bits, so other programs keep to MAX_LENGTH. */
 export const MAX_BYTES = 2 ** 31 - 2 ** 15;
+/** Of an ArrayBuffer, which may have wider views. */
+export const MAX_BUFFER = 2 ** 32 - 1;
 export const SAFE = Number.MAX_SAFE_INTEGER;
 export const WIDE = 2 ** 62;
 

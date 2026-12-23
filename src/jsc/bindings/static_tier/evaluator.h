@@ -33,7 +33,7 @@ struct Routine {
   u16 form, length, parameters, cleared, registers;
   Word code[];
 };
-INLINE const Routine* routine_of(V unit) { return (Routine*)DATA(V_P(ELEMENT(unit, UNIT_ROUTINE))); }
+INLINE const Routine* routine_of(V unit) { return (Routine*)BYTES_OF(V_P(ELEMENT(unit, UNIT_ROUTINE))); }
 // The captures of a function. A record is an array with the record around it, and then variables. A hole is one that is not initialized.
 enum { ITS_UNIT, ITS_RECORD, CAPTURES };
 // A frame has the captures that steps.h knows, and then an array. While it is suspended, that has the registers and the position.

@@ -290,7 +290,7 @@ class Response {
   #state;
   constructor(body = undefined, init) {
     if (body === OURS) this.#state = init;
-    else if (isBodyForEngine(body) || (init != null && !$isObject(init)))
+    else if ((isBodyForEngine(body) && !$hugeBytes(body)) || (init != null && !$isObject(init)))
       return constructInEngine(Response, new.target, [body, init]);
     else this.#state = newReply(body, init);
     $prelude.crossesAs(this, makeRealResponse);

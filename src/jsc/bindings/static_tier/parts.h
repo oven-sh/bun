@@ -839,7 +839,6 @@ OUTLINE V get_computed_rarely(V v, V name, SPARE) {
   if (V found = is_tagged(v, FUNCTION_TAG, BYTES_TAG) && name - IMAGE < CODE - IMAGE && name != parts.length_key ? recall(quick_body(v), name) : HOLE; found != HOLE) return found;
   if (V found = get_quickly(v, name); LIKELY(found != HOLE)) return found;
   if (is_plain_list(v) && is_text(name) && (u64)short_index(V_P(name)) < MAX_LENGTH) return 0;
-  if (has_tag(v, HOST_TAG, HOST_TAG) && i64_V(V_i64(name)) == name) if (i64 byte = host_byte(id_of_handle(v), V_i64(name)); byte >= 0) return f64_V(byte);
   TAIL through<get_computed_counted>(v, name, 0, 0, 0, 0);
 }
 // Where the indices of ordinary objects were last found. The key there decides, so an entry may be wrong.
@@ -869,6 +868,11 @@ OUTLINE V search_numbered(V v, V name, u64 index, V, V, V) {
   if (V found = at < 0 && !(s->flags & EXOTIC) ? get_unremembered(R_P(body_of(V_P(v))->proto), 2 * index + 1) : HOLE; found != HOLE) return keep(v), found;
   TAIL get_computed_rarely(v, name, 0, 0, 0, 0);
 }
+// A typed array may be the engine's because it is long.
+OUTLINE V get_in_host(V v, V name, SPARE) {
+  if (V found = i64_V(V_i64(name)) == name ? host_element(V_P(v), V_i64(name)) : HOLE; found != HOLE) return found;
+  TAIL get_computed_rarely(v, name, 0, 0, 0, 0);
+}
 OUTLINE V get_numbered(V v, V name, SPARE) {
   if (u64 n = V_i64(name); V_is_ref(v) && fits_key(n) && i64_V(n) == name) {
     if (TAG(V_P(v)) == OBJECT_TAG) {
@@ -885,6 +889,7 @@ OUTLINE V get_numbered(V v, V name, SPARE) {
       if (P unit = is_rope(v) ? 0 : ready_unit(str_code(V_P(v), n))) return P_V(unit);
     }
   }
+  if (is_tagged(v, HOST_TAG, HOST_TAG)) TAIL get_in_host(v, name, 0, 0, 0, 0);
   TAIL get_computed_rarely(v, name, 0, 0, 0, 0);
 }
 // Of process.env.
@@ -1029,10 +1034,15 @@ template<auto otherwise> OUTLINE V set_by_heap_text(V v, V name, V value) {
   if (i64 n = guess_text_key(SHAPE(b), name); n >= 0 && LIKELY(is_changeable(SHAPE(b)) && replace_plainly(b, n, value))) return 0;
   TAIL search_and_set_by_text<otherwise>(v, name, value);
 }
+template<auto otherwise> OUTLINE V set_in_host(V v, V name, V value) {
+  if (i64_V(V_i64(name)) == name && V_is_number(value) && host_set_byte(V_P(v), V_i64(name), V_f64(value))) return 0;
+  TAIL counted<otherwise>(v, name, value);
+}
 template<auto otherwise> OUTLINE V set_numbered(V v, V name, V value) {
   if (u64 n = V_i64(name); has_tag(v, OBJECT_TAG, OBJECT_TAG) && n < MAX_LENGTH && i64_V(n) == name && !dyn_state(v))
     if (i64 at = guess_index(shape_of(V_P(v)), n); at >= 0) return part_store(body_of(V_P(v))->slots + 8 * at, value);
   if (i64 n = V_i64(name); is_tagged(v, OBJECT_TAG, OBJECT_TAG) && i64_V(n) == name && fits_key(n)) TAIL set_by_integer<otherwise>(v, name, value);
+  if (is_tagged(v, HOST_TAG, HOST_TAG)) TAIL set_in_host<otherwise>(v, name, value);
   TAIL counted<otherwise>(v, name, value);
 }
 template<auto otherwise> static V set_element(V v, V name, V value) {

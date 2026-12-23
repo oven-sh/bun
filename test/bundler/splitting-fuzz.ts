@@ -34,9 +34,8 @@ type Graph = { files: Record<string, string>; entries: string[] };
 /**
  * `more`: also the shapes that only `checkRedundantImports` looks at. `checkGraph` compares a bundle with the unbundled
  * program, which they would make differ for reasons that have nothing to do with folding.
- * `requires: false`: no module calls require().
  */
-function generateGraph(seed: number, { more = false, requires = true } = {}): Graph {
+function generateGraph(seed: number, { more = false } = {}): Graph {
   const rnd = rng(seed);
   const int = (n: number) => Math.floor(rnd() * n);
   const chance = (p: number) => rnd() < p;
@@ -67,7 +66,7 @@ function generateGraph(seed: number, { more = false, requires = true } = {}): Gr
       }
     }
   }
-  const requirable = requires ? [...Array(n).keys()].filter(i => i !== 0 && !reachesAwait.has(i)) : [];
+  const requirable = [...Array(n).keys()].filter(i => i !== 0 && !reachesAwait.has(i));
   const pure = new Set<number>();
   for (let i = 1; i < n; i++) if (!awaits.has(i) && chance(0.25)) pure.add(i);
 
@@ -323,16 +322,14 @@ function bareImports(dir: string) {
  * and no second user entry point that shares code with the first, and never two import()s pending together: which of
  * those is evaluated first is not something the shorter list keeps.
  *
- * `requires`: modules call require(). For Bun that makes split require()s, and such a build keeps every bare import:
- * `dropped` is then 0. For Node.js a require() stays in the chunk that calls it.
+ * A build for Bun keeps every bare import: `dropped` is then 0, and the two builds must write the same files.
  */
 export async function checkRedundantImports(
   bun: string,
   seed: number,
-  target: "bun" | "node" = "bun",
-  requires = target === "node",
+  target: "bun" | "node" = "node",
 ): Promise<ImportsResult> {
-  const graph = generateGraph(seed, { more: true, requires });
+  const graph = generateGraph(seed, { more: true });
   using dir = tempDir("splitting-fuzz-imports", {
     ...graph.files,
     "package.json": `{ "type": "module" }`,

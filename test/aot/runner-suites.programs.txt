@@ -386,9 +386,6 @@ test/bundler/bundler_compile_splitting.test.ts: bundler > compile with splitting
 test/bundler/bundler_compile_splitting.test.ts: bundler > compile with splitting > compile/splitting/StartupModulesPrecedeLazyChunks
 test/bundler/bundler_compile_splitting.test.ts: bundler > compile with splitting > compile/splitting/ReExportExternalFromSplitChunk
 test/bundler/bundler_compile_splitting.test.ts: bundler > compile with splitting > compile/splitting/ReExportExternalFromSplitChunk+minify
-test/bundler/bundler_compile_splitting.test.ts: bundler > compile with splitting > compile/splitting/LazyChunksLaidOutAsWithEveryBareImport
-test/bundler/bundler_compile_splitting.test.ts: bundler > compile with splitting > compile/splitting/RedundantBareImport-bytecode
-test/bundler/bundler_compile_splitting.test.ts: bundler > compile with splitting > compile/splitting/RedundantBareImport-source
 ~ test/bundler/bundler_edgecase.test.ts: bundler > edgecase/AwsCdkLib
 test/bundler/compile-argv.test.ts: bundler > compile/CompileExecArgvDisallowCodeGenerationFromStrings
 test/bundler/compile-argv.test.ts: bundler > compile/CompileExecArgvDisallowCodeGenerationFromStringsBunOptionsCannotLower

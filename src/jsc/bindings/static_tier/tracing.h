@@ -868,12 +868,21 @@ struct Marker {
       for (Address p = n * PAGE; page_state[n] == USED && state.pages[n].size && p < n * PAGE + state.pages[n].carved; p += state.pages[n].size, stress.credit -= 16)
         if (stress.below(2) && cell_at(p) == p) pins ? pinned.append(p), (void)(may_be_pinned[p / 16 % 4096] = true) : found.append(p);
   }
+  // A compiler may keep new.target only as it is in state.call, since it folds the shifts that take it out and put it back.
+  void each_packed_target(P from, auto visit) {
+    u64 least = (u64)low << TARGET_SHIFT, range = (u64)size << TARGET_SHIFT;
+    for (P at = (P)((u64)from & -8), end = first_frame; at < end; at += 8)
+      if (UNLIKELY(UNTYPED(u64, at) - least < range))
+        if (Address f = UNTYPED(u64, at) >> TARGET_SHIFT; cell_at(f) == f && has_objects(*PAGE_OF(f)) && (u32)SHORT_TAG(f) - FUNCTION_TAG <= HOST_FUNCTION_TAG - FUNCTION_TAG) pin(f), visit(f);
+  }
   void search_stack(P from) {
+    auto keep = [&](Address cell) { work += 32, pinned.append(cell), may_be_pinned[cell / 16 % 4096] = true; };
+    if (HAS_PARTS) each_packed_target(from, keep);
     List<P> skipped;
     // A small heap has not leaked much yet.
     if (reason & FULLY && (STRESSING || reason & ON_REQUEST || careful_switches || state.used_pages > (1 << 20) / PAGE)) work += each_stale_word([&](P at) { if (at >= from && (upper_size || is_inside(UNTYPED(u32, at)) || is_outside(UNTYPED(P, at)))) skipped.append(at); });
     std::ranges::sort(skipped), skipped.append(first_frame);
-    for (P to : skipped) each_pointee(std::exchange(from, to + 4), to, [&](Address cell) { work += 32, pinned.append(cell), may_be_pinned[cell / 16 % 4096] = true; });
+    for (P to : skipped) each_pointee(std::exchange(from, to + 4), to, keep);
     if (STRESSING && stress.seed && reason & AMID_OBJECT && !stress.below(4)) invent_stale_words();
     std::ranges::sort(pinned), removeRepeatedElements(pinned);
   }

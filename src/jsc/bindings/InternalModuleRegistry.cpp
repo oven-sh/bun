@@ -382,8 +382,8 @@ Structure* InternalModuleRegistry::createStructure(VM& vm, JSGlobalObject* globa
 
 extern "C" void Bun__StaticTier__observe(JSGlobalObject*, EncodedJSValue object, const String& name, EncodedJSValue value);
 
-// Statically compiled code has its own copies of these. See MIRRORED in packages/bun-static/runtime/engine.js.
-static void showToStaticTier(JSGlobalObject* globalObject, InternalModuleRegistry::Field id, JSValue module)
+// Statically compiled code has its own copies of these. See MIRRORED in packages/bun-static/runtime/protocol.js.
+static void showToStaticTier(JSGlobalObject* globalObject, InternalModuleRegistry::Field id, JSValue module, bool isNested = false)
 {
     using enum InternalModuleRegistry::Field;
     static constexpr std::pair<InternalModuleRegistry::Field, ASCIILiteral> names[] = {
@@ -392,12 +392,17 @@ static void showToStaticTier(JSGlobalObject* globalObject, InternalModuleRegistr
         { NodeHttp, "http"_s },
         { NodeHttps, "https"_s },
         { NodeHttpAgent, "_http_agent"_s },
+        { NodeHttp2, "http2"_s },
+        { NodeHttpClient, "_http_client"_s },
+        { NodeTLSWrap, "_tls_wrap"_s },
+        { ThirdpartyWS, "ws"_s },
+        { NodeDgram, "dgram"_s },
         { NodeDNS, "dns"_s },
         { NodeDNSPromises, "dns/promises"_s },
     };
     for (auto [other, name] : names) {
         if (other == id)
-            Bun__StaticTier__observe(globalObject, JSValue::encode(jsUndefined()), name, JSValue::encode(module));
+            Bun__StaticTier__observe(globalObject, JSValue::encode(isNested ? jsNull() : jsUndefined()), name, JSValue::encode(module));
     }
 }
 
@@ -511,7 +516,7 @@ JSC_DEFINE_HOST_FUNCTION(InternalModuleRegistry::jsCreateInternalModuleById, (JS
     auto mod = registry->createInternalModuleById(lexicalGlobalObject, vm, static_cast<Field>(id));
     RETURN_IF_EXCEPTION(throwScope, {});
     registry->internalField(static_cast<Field>(id)).set(vm, registry, mod);
-    showToStaticTier(lexicalGlobalObject, static_cast<Field>(id), mod);
+    showToStaticTier(lexicalGlobalObject, static_cast<Field>(id), mod, true);
     RETURN_IF_EXCEPTION(throwScope, {});
     return JSValue::encode(mod);
 }

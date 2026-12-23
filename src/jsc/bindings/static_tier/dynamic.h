@@ -1076,7 +1076,10 @@ static void dyn_close(P o, u32 flags) {
   if (flags) reconfigure(b, 0, SHAPE(b)->count, [&](Property p) { return p.flags | (is_hidden(p.key) ? 0 : p.flags & ACCESSOR ? flags & PERMANENT : flags); });
   add_shape_flags(b, CLOSED | flags | (flags & READ_ONLY ? FIXED_LENGTH : 0));
 }
-static void dyn_watch(P o) { add_shape_flags(own_body(o), BUILTIN); }
+static void dyn_watch(P o) {
+  // A store that is remembered would pass the prelude by.
+  if (Body* b = own_body(o); !(SHAPE(b)->flags & BUILTIN)) forget_keys(SHAPE(b)), add_shape_flags(b, BUILTIN);
+}
 // The object in which a lookup starts. `v` is not nullish.
 INLINE P start_of(V v) {
   if (!V_is_ref(v)) return R_P(V_is_number(v) ? REALM->number : REALM->boolean);

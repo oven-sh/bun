@@ -6,8 +6,9 @@ $provide("NodeHTTP.cpp:createNodeHTTPInternalBinding", { drainMicrotasks: $prelu
 $provide("node_http_binding.bind.ts:getMaxHTTPHeaderSize", maxHeaderSize);
 $provide("node_http_binding.bind.ts:setMaxHTTPHeaderSize", size => {
   $inEngine("node:http").maxHeaderSize = size;
-  knownSize = $inEngine("node:http.maxHeaderSize");
+  takeHeaderSize();
 });
+const takeHeaderSize = () => (knownSize = $inEngine("node:http.maxHeaderSize"));
 
 /** The operations of static_http_parser.rs. The answer to a head is one of the first three. */
 const [ADVANCE, UPGRADE, ABORT, FINISH, PAUSE, RESUME] = [0, 2, 3, 4, 5, 6];
@@ -116,6 +117,7 @@ class HTTPParser {
 module.exports = {
   HTTPParser: Object.assign(HTTPParser, CONSTANTS),
   ConnectionsList,
+  takeHeaderSize,
   defaultHeaderSize: () => Math.min(maxHeaderSize(), 2 ** 28),
   ...$data.parserMethods,
 };

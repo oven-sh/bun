@@ -332,7 +332,7 @@ function exchangeOf(request, complaint) {
 }
 function requestFor(listener, input, init) {
   if (input instanceof Request) return input.bodyUsed ? new Request(input) : Request.prototype.clone.call(input);
-  const text = $isObject(input) ? URL.parse(input)?.href : input;
+  const text = $isObject(input) ? $prelude.hrefFor(input) : input;
   if (!isText(text)) {
     const type = input === null ? "null" : typeof input;
     throw invalid(

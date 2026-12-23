@@ -134,11 +134,14 @@ struct Bridge {
   struct Storage { RefPtr<JSC::ArrayBuffer> buffer; JSC::Strong<JSObject> view; };
   HashMap<void*, Storage> recent_bytes, earlier_bytes;
   u64 recent_size { 0 };
-  // See check_watched. engine.js keeps the objects and their values alive. A word comes behind those that lead to it.
-  struct WatchedMember { JSObject* holder; JSC::Identifier name; JSC::Strong<JSObject> extra; };
-  struct WatchedWord { const Untyped<u64>* at; u64 mask, value; };
-  WTF::Vector<WatchedMember> watched_members;
-  WTF::Vector<WatchedWord> watched_words;
+  // See check_watched. engine.js keeps the objects and their values alive.
+  typedef u64 Chunk __attribute__((vector_size(16), may_alias));
+  struct WatchedChunk { Chunk mask, value; const Chunk* at; };
+  // Those that are "behind" may have been freed unless the others are unchanged.
+  struct WatchedChunks { WTF::Vector<WatchedChunk> own, behind; };
+  struct WatchedObject : WatchedChunks { JSObject* holder; WTF::Vector<JSC::Identifier> names; JSC::Strong<JSObject> extra; };
+  WTF::Vector<WatchedObject> watched_objects;
+  WatchedChunks watched;
 };
 static Bridge* the_bridge;
 RARE void make_bridge(void) { the_bridge = new Bridge; }
@@ -868,51 +871,73 @@ static JSValue perform(Word word, B is_question) {
   }
   return call_part(is_question ? PART(Answer) : PART(Serve), values);
 }
-static void watch_word(const void* address, u64 mask = -1) {
-  auto* at = (const Untyped<u64>*)address;
-  if (!BRIDGE.watched_words.containsIf([&](auto& word) { return word.at == at; })) BRIDGE.watched_words.append({ at, mask, at->v & mask });
+// A chunk is aligned, so it is readable even where it has bytes of a neighbor.
+SUPPRESS_ASAN static void watch_bytes(WTF::Vector<Bridge::WatchedChunk>& chunks, const void* start, u64 size) {
+  for (u64 address = (u64)start; address < (u64)start + size; address++) {
+    auto* at = (const Bridge::Chunk*)(address & -16);
+    if (chunks.isEmpty() || chunks.last().at != at) chunks.append({ {}, *at, at });
+    chunks.last().mask[address / 8 % 2] |= 0xfful << address % 8 * 8;
+  }
 }
-// Its structure, and its butterfly or else its order and shape.
-static void watch_header(JSObject* o) { watch_word(o, UINT32_MAX), watch_word((u64*)o + 1); }
-// Finds the words that a store to it has to change.
-RARE void watch_member(Bridge::WatchedMember& member) {
-  auto& vm = member.holder->vm();
-  JSObject* plain = member.holder;
+SUPPRESS_ASAN static inline B differs(const WTF::Vector<Bridge::WatchedChunk>& chunks) {
+  Bridge::Chunk bits {};
+  for (auto& chunk : chunks) bits |= (*chunk.at ^ chunk.value) & chunk.mask;
+  return bits[0] | bits[1];
+}
+INLINE B differs(const Bridge::WatchedChunks& chunks) { return differs(chunks.own) || differs(chunks.behind); }
+// Finds the bytes that a change to one of its names has to reach, or to any if it has none.
+RARE void watch_object(Bridge::WatchedObject& it) {
+  auto& vm = it.holder->vm();
+  // The structure, and the butterfly or else the order and the shape.
+  auto watch_header = [&](JSObject* o) { watch_bytes(it.own, o, 4), watch_bytes(it.own, (P)o + 8, 8); };
+  it.own.shrink(0), it.behind.shrink(0);
+  JSObject* plain = it.holder;
   if (auto* o = as_compiled(plain)) {
     unsigned attributes;
-    JSValue value = o->getDirectFromNativeCode(vm, member.name, &attributes);
-    std::span fields { (u64*)o + 2, o->cellSize() / 8 - 2 };
-    watch_header(o), plain = o->extraProperties();
-    std::span more { (u64*)o->extension(), o->extension() ? o->extension()->sizeInBytes() / 8 : 0 };
-    auto has_value = [&](u64 word) {
-      auto is_it = [&](u32 half) { return JSC::MarkedBlockCage::decode(JSC::cageBaseOf(o), half) == value.asCell(); };
-      return word == (u64)value.asCell() || is_it(word) || is_it(word >> 32);
-    };
-    B is_extra = plain && JSC::isValidOffset(plain->structure()->get(vm, member.name));
-    B is_inline = value && value.isObject() && !is_extra && std::ranges::any_of(fields, has_value) && std::ranges::none_of(more, has_value);
-    for (u64& word : fields) if (is_inline ? has_value(word) : !is_extra) watch_word(&word);
-    if (is_inline) return;
-    if (!is_extra) for (u64& word : more) watch_word(&word);
-    if (!plain) return;
-    member.extra.set(vm, plain);
+    auto values = it.names.map([&](auto& name) { return o->getDirectFromNativeCode(vm, name, &attributes); });
+    B watches_all = values.isEmpty();
+    WTF::Vector<u64> offsets;
+    for (auto& field : o->layout().fields()) {
+      if (field.isAccessor() || field.isPrivate()) continue;
+      if (JSValue value = o->read(field); !value || values.contains(value)) offsets.append(field.slot.offset), watches_all |= field.isOutOfLine();
+    }
+    watch_header(o), std::ranges::sort(offsets);
+    if (watches_all) watch_bytes(it.own, (P)o + 16, o->cellSize() - 16);
+    else for (u64 offset : offsets) if (offset >= 16 && offset < o->cellSize()) watch_bytes(it.own, (P)o + offset, 8 - offset % 8);
+    if (watches_all && o->extension()) watch_bytes(it.behind, o->extension(), o->extension()->sizeInBytes());
+    if (!(plain = o->extraProperties())) return;
+    it.extra.set(vm, plain);
   }
   watch_header(plain);
-  if (auto offset = plain->structure()->get(vm, member.name); JSC::isValidOffset(offset)) watch_word(plain->locationForOffset(offset));
+  auto* structure = plain->structure();
+  WTF::Vector<JSC::PropertyOffset> offsets;
+  if (it.names.isEmpty()) structure->forEachProperty(vm, [&](auto& entry) { return offsets.append(entry.offset()), true; });
+  for (auto& name : it.names) if (auto offset = structure->get(vm, name); JSC::isValidOffset(offset)) offsets.append(offset);
+  std::ranges::sort(offsets);
+  for (auto offset : offsets) watch_bytes(JSC::isInlineOffset(offset) ? it.own : it.behind, plain->locationForOffset(offset), 8);
+  // A dictionary keeps its structure when it gets another name.
+  if (structure->isDictionary() && (it.names.isEmpty() || offsets.size() < it.names.size())) watch_bytes(it.behind, (P)structure + JSC::Structure::propertyHashOffset(), 4);
+}
+RARE void join_watched(void) {
+  BRIDGE.watched.own.shrink(0), BRIDGE.watched.behind.shrink(0);
+  for (auto& it : BRIDGE.watched_objects) BRIDGE.watched.own.appendVector(it.own), BRIDGE.watched.behind.appendVector(it.behind);
 }
 RARE void report_watched(void) {
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
-  if (scope.exception()) return;
-  BRIDGE.watched_words.shrink(0);
-  for (auto& member : BRIDGE.watched_members) watch_member(member);
-  BRIDGE.depth++, call_part(observer, {}), BRIDGE.depth--;
-  // The stack may have been too deep.
-  if (scope.exception()) BRIDGE.watched_words[0].value = 0;
-  scope.clearExceptionExceptTermination();
+  // A report may load a module, which moves the list.
+  auto& all = BRIDGE.watched_objects;
+  for (u64 n = 0; n < all.size() && !scope.exception(); n++) {
+    if (!differs(all[n])) continue;
+    watch_object(all[n]), join_watched();
+    BRIDGE.depth++, call_part(observer, { JSC::jsUndefined(), JSC::jsUndefined(), JSC::jsNumber(n) }), BRIDGE.depth--;
+    // The stack may have been too deep. No structure has this id.
+    if (scope.exception()) all[n].own[0].value = {}, join_watched();
+    scope.clearExceptionExceptTermination();
+  }
 }
-// Before the program goes on, it hears what other code has stored in the members of MIRRORED in engine.js.
+// Before the program goes on, it hears what other code has done to the members of MIRRORED in protocol.js.
 INLINE void check_watched(void) {
-  if (LIKELY(!BRIDGE.may_tie && !BRIDGE.keeps_wrappers) || BRIDGE.start) return;
-  for (auto& word : BRIDGE.watched_words) if (UNLIKELY((word.at->v & word.mask) != word.value)) return report_watched();
+  if (UNLIKELY(BRIDGE.may_tie || BRIDGE.keeps_wrappers) && !BRIDGE.start && UNLIKELY(differs(BRIDGE.watched))) report_watched();
 }
 // A request runs below the call of `request` that the engine waits in, and a reply ends that call. Returns the stack to go on with.
 static void* serve(void) {
@@ -931,7 +956,7 @@ static void* serve(void) {
   if (exception && is_question && !exception->value().isString()) die("unsupported: a question that the engine could not take");
   if (exception) result = exception->value();
   B throws = exception;
-  if (word != Word::Get && !is_question) check_watched();
+  if (!is_question) check_watched();
   if (UNLIKELY(BRIDGE.lent > lent || BRIDGE.loans.size() > loans)) reclaim(lent, loans);
   if (UNLIKELY(is_too_long(result)))
     throws = true, result = is_question ? JSValue(JSC::jsString(BRIDGE.realm->vm(), String("RangeError  Out of memory"_s))) : JSC::createOutOfMemoryError(BRIDGE.realm);
@@ -1222,14 +1247,13 @@ BINDING(watchSources) {
   return noteSource = note_source, JSC::jsUndefined();
 }
 BINDING(observe) { return JSC::gcProtect(observer = JSC::asObject(ARGUMENT(0))), Bun__showLoadedModulesToStaticTier(realm), JSC::jsUndefined(); }
-// Takes an object and a string.
-BINDING(watchMember) {
-  JSObject* holder = ARGUMENT(0) == realm->globalThis() ? realm : JSC::asObject(ARGUMENT(0));
-  auto name = JSC::Identifier::fromString(realm->vm(), JSC::asString(ARGUMENT(1))->tryGetValue().data);
-  if (!BRIDGE.watched_members.containsIf([&](auto& member) { return member.holder == holder && member.name == name; }))
-    BRIDGE.watched_members.append({ holder, name, {} }), watch_member(BRIDGE.watched_members.last());
-  return JSC::jsUndefined();
+// Takes an object, and the names if not all count. The observer knows it by its position.
+BINDING(watchObject) {
+  Bridge::WatchedObject it { {}, ARGUMENT(0) == realm->globalThis() ? realm : JSC::asObject(ARGUMENT(0)), {}, {} };
+  for (u32 n = 1; n < frame->argumentCount(); n++) it.names.append(JSC::Identifier::fromString(realm->vm(), JSC::asString(ARGUMENT(n))->tryGetValue().data));
+  return watch_object(it), BRIDGE.watched_objects.append(std::move(it)), join_watched(), JSC::jsUndefined();
 }
+BINDING(hasOtherCode) { return JSC::jsBoolean(BRIDGE.may_tie || BRIDGE.keeps_wrappers); }
 BINDING(keepsWrappers) { return JSC::jsBoolean(BRIDGE.keeps_wrappers); }
 // Takes whether all wrappers have to stay.
 BINDING(expectCode) {
@@ -1334,7 +1358,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
   X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorTied)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(offered)
-  X(observe) X(watchMember) X(originOf) X(callThen) X(blankBeside)
+  X(observe) X(watchObject) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside)
 #undef X
   return binding;
 }

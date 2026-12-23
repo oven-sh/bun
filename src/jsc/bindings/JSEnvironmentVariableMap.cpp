@@ -266,7 +266,17 @@ bool JSEnvironmentVariableMap::putByIndex(JSCell* cell, JSGlobalObject* globalOb
     // and coercion rules apply.
     JSString* string = coerceEnvValue(globalObject, scope, value);
     RETURN_IF_EXCEPTION(scope, false);
+    Bun__StaticTier__observe(globalObject, JSValue::encode(cell), String::number(index), JSValue::encode(string));
+    RETURN_IF_EXCEPTION(scope, false);
     RELEASE_AND_RETURN(scope, Base::putByIndex(cell, globalObject, index, string, shouldThrow));
+}
+
+bool JSEnvironmentVariableMap::deletePropertyByIndex(JSCell* cell, JSGlobalObject* globalObject, unsigned index)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    Bun__StaticTier__observe(globalObject, JSValue::encode(cell), String::number(index), JSValue::encode(jsUndefined()));
+    RETURN_IF_EXCEPTION(scope, false);
+    RELEASE_AND_RETURN(scope, Base::deletePropertyByIndex(cell, globalObject, index));
 }
 
 static bool isHandedBackByCompiledObjects(JSObject* environment, JSGlobalObject* globalObject, PropertyName propertyName)

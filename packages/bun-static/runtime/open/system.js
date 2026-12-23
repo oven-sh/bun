@@ -165,12 +165,10 @@ function syncExports() {
   }
   for (let n = 0; n < importers.length; n++) $call(importers[n], undefined);
 }
-/** The engine's version of an object gets what the program stores in these members, or else in any. It is no twin otherwise. */
-function mirror(o, path, keys) {
-  [o.$$twinIn, o.$$mirrored] = [path, keys && $create(null)];
-  if (keys) for (const key of keys) o.$$mirrored[key] = o[key];
+/** The library hears of each change to it from now on. It is no twin otherwise. */
+function mirror(o, path) {
+  [o.$$twinIn, o.$$mirrored] = [path, true];
   $c_dyn_watch(objectOnly(o));
-  return o.$$mirrored;
 }
 /** The last of the members of prototypes that only the engine finds. Each has the one before. */
 let engineMembers;
@@ -179,14 +177,13 @@ function memberForEngine(o, key) {
     for (let above = member.key === key && o; above; above = $prototypeOf(objectOnly(above)))
       if (above === member.holder) return member.value;
 }
-const takeMirrored = (path, key, value) => void SYSTEM_HOOKS.takeMirrored?.(path, key, value);
-function changeMirrored(o, key, d) {
-  if (!$hasOwn(o, "$$mirrored")) return false;
-  const first = o.$$mirrored?.[key];
-  if (o.$$mirrored ? first && hasValue(d) : typeof key === "string" && (!d || hasValue(d)))
-    tellEngine("mirror", o.$$twinIn, key, d?.value === first ? undefined : d.value);
-  return true;
+function takeMirrored(o, key, d) {
+  if (typeof o === "string") return SYSTEM_HOOKS.takeMirrored(o, key, d);
+  if (d?.isOriginal && SUPPLIED[key] === o) d.value = SYSTEM_HOOKS.supply(key).value;
+  return takeMember(o, key, d);
 }
+const changeMirrored = (o, key, d) =>
+  $hasOwn(o, "$$mirrored") && (SYSTEM_HOOKS.changeMirrored(o.$$twinIn, key, d), true);
 
 // Asynchronous context. It goes along with each message, as a frame of the engine's that stands for it.
 
@@ -347,7 +344,8 @@ function giveLead() {
   const context = $c_dyn_context();
   beginSetup();
   try {
-    ($c_dyn_enter(undefined), handOver(), replayChanges(), $c_dyn_show_tables(exposed, exposedIds));
+    ($c_dyn_enter(undefined), handOver(), engine("expectCopies"), replayChanges());
+    ($c_dyn_show_tables(exposed, exposedIds), engine("askForChanges"));
   } finally {
     ($c_end_setup(), $c_dyn_enter(context));
   }
@@ -367,7 +365,10 @@ function awaitInContext(operation, values) {
   return awaitEngine();
 }
 function callInEngine(f, self, args) {
-  return awaitInContext("call", listOnly($any([f, self, ...args])));
+  const count = args.length;
+  // A list that has to grow takes a tenth of a call.
+  const values = count === 1 ? [f, self, args[0]] : count === 2 ? [f, self, args[0], args[1]] : [f, self, ...args];
+  return awaitInContext("call", listOnly($any(values)));
 }
 function engine(operation, ...values) {
   return awaitInContext(textOnly(operation), listOnly($any(values)));
@@ -1054,6 +1055,10 @@ const SYSTEM = {
   numberForm: options => $c_dyn_number_form(options),
   numberInForm: (x, form) => $c_dyn_number_in_form(x, form | 0),
   namesZone: () => void $c_dyn_names_zone(),
+  /** Bun's native code does not go by the members of URL, which a program may replace. */
+  hrefFor: (text, base) => parseURL(wellFormed(text), optionalText(base)),
+  partOfURL: (href, part) => partOfURL(textOnly(href), numberOnly(part) | 0),
+  withoutPart: (href, part) => $c_url_part(textOnly(href), numberOnly(part) | 0, 1, ""),
   isPolluted: () => isPolluted(),
   /** This also counts what is not enumerable. */
   mayInheritOptions: () => hasAddedNames || isPolluted(),
@@ -1061,12 +1066,12 @@ const SYSTEM = {
   engineHasStarted: () => $c_host_microtasks() >= 0,
   /** Gives a member of the engine's version of a built-in this value, if the engine ever starts. */
   shareWithEngine: (o, key, value) => tellEngine("change", o, key, plainly(value), undefined),
-  mirror: (o, path, keys) => mirror(o, path, keys),
+  mirror: (o, path) => mirror(o, path),
   noteStream: () => ($c_dyn_changes_builtin(), noteStream()),
   askForKeys: () => void $c_sys_note_keys(),
   /** Someone at a terminal waits for what the program does next. */
   hurry: () => $c_sys_hurry(1),
-  setLater: (path, key, value) => tellEngine("mirror", path, key, value),
+  setLater: (path, key, value) => tellEngine("mirror", path, key, "setting", value),
   exit: code => $c_sys_exit(numberOnly(code) | 0),
   /** Milliseconds by the wall (0) or by the clock of the timers (1), whatever the program has replaced. */
   clock: kind => $c_sys_clock(numberOnly(kind) | 0),

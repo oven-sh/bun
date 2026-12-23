@@ -1,4 +1,5 @@
 import { STATUS_CODES } from "node:http";
+import { MIRRORED } from "../../src/library";
 import type { Area } from "../../src/system";
 
 // The servers of a worker of node:cluster are the engine's. So is node:_http_common, as the program sees it.
@@ -35,9 +36,26 @@ const onlyForEngine = (name: string, key: string, value: string) =>
 const LEAVE_HTTP = `function (socket, request) { this[kLeaveHttp]?.(socket, request); if (this[kLeaveHttp] && socket.encrypted && socket._handle) require("./connections").isolateCallbacks(socket); }`;
 /** Until they are aborted, the responses that wait would take more output. */
 const CLOSE_IF_OVERLOADED = `if (state.outgoing.length && require("./connections").isQueueOverloaded(state)) socket.destroy(), process.nextTick(abortOutgoing, state.outgoing);`;
-/** Code of either tier may replace these members to decide how both connect. See MIRRORED in engine.js. */
-const mirrors = (path: string, ...keys: string[]) =>
-  atEnd(`$mirror(${path.replace(/\w+/, "module.exports")}, "${path}", ${keys[0] && JSON.stringify(keys)});`);
+/** Notes what the objects of MIRRORED in protocol.js begin with. */
+const mirrors = (module: string) =>
+  atEnd(
+    MIRRORED()
+      .filter(([path]) => path.split(".")[0] === module)
+      .map(([path, keys]) => {
+        const o = path.replace(module, "module.exports");
+        const first = path.includes("globalAgent") ? `...o` : keys.map(key => `${key}: o.${key}`);
+        return `{ const o = ${o}; $mirror("${path}", o, "${keys}", { ${first} }, () => require("./mirrors")); }`;
+      })
+      .join(""),
+  );
+/** What replaces a method gets the objects of both tiers, but only has the original of its own. */
+const acceptsOthers = (path: string): Patch => [
+  new RegExp(
+    `^(?:${path.split(".")[1]}\\.prototype\\.\\w+ = )${path.startsWith("https") ? "?" : ""}function (${new Map(MIRRORED()).get(path)!.join("|")})\\(([^=)]*).*`,
+    "gm",
+  ),
+  `$& const theirs = $mirrors?.otherMethodFor("${path}", "$1", this); if (theirs) return theirs.call(this, $2);`,
+];
 const serverOfEngine = (module: string, condition = "$isClusterWorker()"): Patch => [
   /^function Server\(.*/m,
   `$& if (${condition}) return $madeByEngine("node:${module}.Server", arguments, new.target, Server);`,
@@ -64,14 +82,9 @@ export const patches: Area["patches"] = {
     standsFor("net", "Socket Server"),
     forEngine("Socket", "Send", `function (keepsOpen) { return require("./handles").sendSocket(this, keepsOpen); }`),
     onlyForEngine("Server", "Send", `function () { return require("./handles").sendServer(this); }`),
-    // What replaces this method gets the sockets of both tiers.
-    [
-      /^Socket\.prototype\.connect = .*/m,
-      `$& if ($prelude.isHost(this)) return $prelude.engine("connectSocket", this, ...args);`,
-    ],
-    onlyForEngine("Socket", "Connect", "Socket.prototype.connect"),
-    mirrors("net.Socket.prototype", "connect"),
-    mirrors("net", "connect", "createConnection"),
+    [/^function (setDefaultAutoSelectFamily\w*)\([^]*?Default = value;/gm, `$& $prelude.setLater("net", "$1", value);`],
+    acceptsOthers("net.Socket.prototype"),
+    mirrors("net"),
   ],
   "node:tls": [
     // Bun's process.env has this as its own even when it is not set.
@@ -96,7 +109,7 @@ export const patches: Area["patches"] = {
     ],
     standsFor("tls", "TLSSocket"),
     atEnd(`$lazyMembers(tlsExports, ["Server"], () => $classOfServers("node:tls.Server", Server));`),
-    mirrors("tls", "connect", "createSecureContext"),
+    mirrors("tls"),
   ],
   "node:http": [
     [`require("node:_http_server")`, "{}"],
@@ -111,8 +124,7 @@ export const patches: Area["patches"] = {
       $lazyMembers(http_exports, Object.keys(messages), key => $classOfServers("node:http." + key, messages[key]));
       $lazyMembers(http_exports, ["_connectionListener", "Server", "ServerResponse"], key => require("./servers").memberOfHttp(key));`,
     ),
-    standsFor("http", "ClientRequest Agent"),
-    mirrors("http", "request", "get"),
+    mirrors("http"),
   ],
   "node:https": [
     ownParts,
@@ -128,11 +140,14 @@ export const patches: Area["patches"] = {
       `const serverClass = () => (made ??= $classOfServers("node:https.Server", makeServer()));
       $lazyMembers(https, ["Server"], serverClass);`,
     ),
-    standsFor("https", "Agent"),
-    mirrors("https", "request", "get", "globalAgent"),
-    mirrors("https.globalAgent.options"),
+    acceptsOthers("https.Agent.prototype"),
+    mirrors("https"),
   ],
-  "node/_http_agent": [mirrors("_http_agent", "globalAgent"), mirrors("_http_agent.globalAgent.options")],
+  "node/_http_agent": [
+    [/\.\.\.this\.options\b/g, "...($mirrors ? $mirrors.toSpread(this.options) : this.options)"],
+    acceptsOthers("_http_agent.Agent.prototype"),
+    mirrors("_http_agent"),
+  ],
   "node/_http_server": [
     noTracing,
     ownParts,
@@ -162,6 +177,7 @@ export const patches: Area["patches"] = {
     [/^function tryClose\(fd\) \{/m, "$& if (fd === undefined) return;"],
     // It is a number by then.
     ["fd instanceof FileHandle", "false"],
+    mirrors("http2"),
   ],
   "node/_http_client": [noTracing, ownParts],
   "node/_http_common": [
@@ -198,12 +214,13 @@ export const patches: Area["patches"] = {
     [/\$bindgen\(.*"ecanceledErrorCode"\)/, "-125"],
     ["Bun.udpSocket(", `require("./datagrams").udpSocket(`],
     standsFor("dgram", "Socket"),
+    mirrors("dgram"),
     forEngine(
       "Socket",
       "Send",
       `function () { return require("./datagrams").send(this[kStateSymbol].handle, this.type); }`,
     ),
   ],
-  "node:dns": [mirrors("dns", "lookup")],
-  "node:dns/promises": withResolvers,
+  "node:dns": [mirrors("dns")],
+  "node:dns/promises": [...withResolvers, mirrors("dns/promises")],
 };

@@ -22,8 +22,13 @@ function withoutBrackets(host) {
   return inner && addressIn(inner.split("%")[0])?.length === 16 ? inner : host;
 }
 
+function isDisabled(feature) {
+  const value = $sys.startupVariable("BUN_FEATURE_FLAG_DISABLE_" + feature);
+  return !!value && !/^(0|false|no|off)$/i.test(value);
+}
+let onlyFamily;
 function nameLifetime() {
-  if (!/^(0|false|no|off|)$/i.test($sys.startupVariable("BUN_FEATURE_FLAG_DISABLE_DNS_CACHE") ?? "")) return 0;
+  if (isDisabled("DNS_CACHE")) return 0;
   const seconds = $sys.startupVariable("BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS");
   return 1e3 * (/^\d+$/.test(seconds) ? seconds : 30);
 }
@@ -31,7 +36,9 @@ const names = new Map();
 /** Calls back with a list of addresses that alternates between the families, or an error of getaddrinfo. */
 function lookUp(host, callback) {
   if ($sys.addressBytes(host)) return $prelude.soon(callback, [host]);
-  if (/(^|\.)localhost\.?$/i.test(host)) return $prelude.soon(callback, ["::1", "127.0.0.1"]);
+  const family = (onlyFamily ??= isDisabled("IPV6") ? 4 : isDisabled("IPV4") ? 6 : 0);
+  if (/(^|\.)localhost\.?$/i.test(host))
+    return $prelude.soon(callback, !family ? ["::1", "127.0.0.1"] : [family === 4 ? "127.0.0.1" : "::1"]);
   const known = names.get(host);
   if (known?.waiting) return void known.waiting.push(callback);
   if (known?.until > $prelude.clock(1)) return $prelude.soon(callback, known.found);
@@ -51,8 +58,10 @@ function lookUp(host, callback) {
   }
   // The flag hides a name of the loopback on a machine that has no other address of that family.
   const again = found =>
-    typeof found !== "number" || found === EAI_AGAIN ? finish(found) : inThread(finish, $sys.lookUpHost, host, 0, 0);
-  inThread(again, $sys.lookUpHost, host, 0, AI_ADDRCONFIG);
+    typeof found !== "number" || found === EAI_AGAIN
+      ? finish(found)
+      : inThread(finish, $sys.lookUpHost, host, family, 0);
+  inThread(again, $sys.lookUpHost, host, family, isDisabled("ADDRCONFIG") ? 0 : AI_ADDRCONFIG);
 }
 
 function inOrder(addresses) {
@@ -73,13 +82,14 @@ class Connection {
   #tls;
   #name;
   #sendsProbes;
+  #namesRefusals;
   #sessionKey;
   /** Those of the context, if this one may join them. */
   #sessions;
   /** One that has come before the server is verified. */
   #earlySession;
-  constructor({ host = "localhost", port, path, tls, sendsProbes = true, sessionKey }, handlers) {
-    [this.#sendsProbes, this.#sessionKey] = [sendsProbes, sessionKey];
+  constructor({ host = "localhost", port, path, tls, sendsProbes = true, namesRefusals = true, sessionKey }, handlers) {
+    [this.#sendsProbes, this.#namesRefusals, this.#sessionKey] = [sendsProbes, namesRefusals, sessionKey];
     this.handlers = handlers;
     this.host = withoutBrackets(host);
     const start = found =>
@@ -158,7 +168,7 @@ class Connection {
   }
 
   onHandshake(isComplete, error) {
-    if (error?.code === "UNSPECIFIED") error.code = $sys.tlsAsk(this.channel.id, "refusal");
+    if (error?.code === "UNSPECIFIED" && this.#namesRefusals) error.code = $sys.tlsAsk(this.channel.id, "refusal");
     const refusal = isComplete ? this.#tls.rejectUnauthorized !== false && (error ?? this.#refusal()) : error;
     if (refusal) this.onFailure(refusal);
     else if (isComplete && !this.#isClosed) (this.#keep(this.#earlySession), this.onOpen());

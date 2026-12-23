@@ -38,7 +38,7 @@ function isExempt(list, url, ownPort) {
   const host = bare(url.hostname);
   const address = bitsOf(host);
   return list
-    .toLowerCase()
+    .replace(/[A-Z]+/g, letters => letters.toLowerCase())
     .split(/[, \t\r\n]/)
     .some(entry => {
       const range = /^\[(.*:.*)\]\/(\d+)$/.exec(entry) ?? /^([^/]*)\/(\d+)$/.exec(entry);
@@ -81,7 +81,55 @@ function parseHead(text) {
   return { isOld: first[1] === "0", status: +first[2], statusText: first[3] ?? "", lines };
 }
 
+/** What the clients need of a URL, whatever the program has done to that class. The numbers are as in URL_PARTS. */
+class Address {
+  constructor(href) {
+    this.href = href;
+  }
+  get protocol() {
+    return $prelude.partOfURL(this.href, 0);
+  }
+  get username() {
+    return $prelude.partOfURL(this.href, 1);
+  }
+  get password() {
+    return $prelude.partOfURL(this.href, 2);
+  }
+  get host() {
+    return $prelude.partOfURL(this.href, 3);
+  }
+  get hostname() {
+    return $prelude.partOfURL(this.href, 4);
+  }
+  get port() {
+    return $prelude.partOfURL(this.href, 5);
+  }
+  get pathname() {
+    return $prelude.partOfURL(this.href, 6);
+  }
+  get hash() {
+    return $prelude.partOfURL(this.href, 7);
+  }
+  get search() {
+    return $prelude.partOfURL(this.href, 8);
+  }
+  get origin() {
+    return $prelude.partOfURL(this.href, 9);
+  }
+  get withoutCredentials() {
+    return $prelude.withoutPart($prelude.withoutPart(this.href, 2), 1);
+  }
+  dropHash() {
+    this.href = $prelude.withoutPart(this.href, 7);
+  }
+}
+function parseURL(text, base) {
+  const href = $prelude.hrefFor(text, base);
+  return href ? new Address(href) : null;
+}
+
 module.exports = {
+  parseURL,
   authorizationOf,
   credentialsOf,
   linesOf,

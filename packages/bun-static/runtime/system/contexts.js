@@ -12,7 +12,15 @@ const DEMANDS = Object.entries({ requestCert: false, rejectUnauthorized: true })
 const VERSIONS = { __proto__: null, "TLSv1": 0x301, "TLSv1.1": 0x302, "TLSv1.2": 0x303, "TLSv1.3": 0x304 };
 const MAX_RECENT = 8;
 
-const defaults = { __proto__: null, ca: undefined, ciphers: undefined };
+const defaults = ($tlsDefaults = { __proto__: null, ca: undefined, ciphers: undefined });
+function withDefaults(earlier, f) {
+  const present = { ...defaults };
+  try {
+    return (Object.assign(defaults, earlier), f());
+  } finally {
+    Object.assign(defaults, present);
+  }
+}
 /** Native code cannot see the bytes of a DataView, or of an object of the engine. */
 function ownBytes(x) {
   if ($prelude.isPlainBytes(x)) return x;
@@ -30,7 +38,7 @@ function textOfItem(x) {
   const part = $hasBlobBrand?.(x) ? require("./blobs").storedPartOf(x) : require("./enginebodies").partOfBlob(x);
   // As in Bun, all of the file counts, even for a slice.
   const file = part?.range?.store.target;
-  if (file !== undefined) return require("node:fs").readFileSync(file, "latin1");
+  if (file !== undefined) return require("node:fs").readFileSync(file, "latin1") || undefined;
 }
 function settingsOf(options, mayServe) {
   const out = [];
@@ -80,12 +88,10 @@ function stampOf(settings) {
   for (const name of FILES) {
     const path = settings[NAMES.indexOf(name)];
     if (!path) continue;
-    try {
-      const { dev, ino, size, ctimeMs } = require("node:fs").statSync(path);
-      stamp += `${dev} ${ino} ${size} ${ctimeMs},`;
-    } catch {
-      return;
-    }
+    const reply = $sys.fileCall("stat", path, "", true);
+    if (reply.pop()) return;
+    // The device, the inode, the size and the time of the last change.
+    stamp += `${[0, 1, 7, 14, 15].map(n => reply[n])};`;
   }
   return stamp;
 }
@@ -128,4 +134,15 @@ function contextFor(options, isPrivate, mayServe, inUse) {
   return context;
 }
 
-module.exports = { VERSIONS, NAMES, FILES, contextFor, defaults, ownBytes, settingsOf, stampOf, textOfItem };
+module.exports = {
+  VERSIONS,
+  NAMES,
+  FILES,
+  contextFor,
+  defaults,
+  withDefaults,
+  ownBytes,
+  settingsOf,
+  stampOf,
+  textOfItem,
+};

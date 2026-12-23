@@ -131,7 +131,7 @@ function changePrototype(o, proto) {
       return "cyclic __proto__ value";
   if (__mentions.stack && o.$$frames && proto !== Error.prototype && !(proto instanceof Error)) ownStack(o);
   keepSteps(o);
-  if (isWatched(o)) tellEngine("reparent", o, proto);
+  if (isWatched(o) && !$hasOwn(o, "$$mirrored")) tellEngine("reparent", o, proto);
   if (engineLeads) reparentWithEngine(o, proto);
   else if (!isRemote(o)) $c_dyn_set_prototype(o, proto);
   return "";

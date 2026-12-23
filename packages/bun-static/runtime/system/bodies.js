@@ -380,7 +380,7 @@ function methodFrom(given) {
   return /^(delete|get|head|options|post|put)$/i.test(text) ? text.toUpperCase() : nameOf(text) ? text : "GET";
 }
 /** Undefined if it is not valid. */
-const hrefOf = text => URL.parse(text)?.href;
+const hrefOf = text => $prelude.hrefFor(text);
 
 class Query extends Message {
   #url;

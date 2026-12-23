@@ -15,6 +15,7 @@ const {
   cannotStartHead,
   parseHead,
   isExempt,
+  parseURL,
 } = require("./heads");
 
 const [MAX_HEAD, MAX_FIELDS, MAX_UNREAD, MAX_CHUNK, MAX_INLINE_COMPRESSION, MAX_WAITING] = [
@@ -698,7 +699,7 @@ class Exchange {
     const { plan } = this;
     if (this.streams && status !== 303)
       throw new TypeError("Request body is a ReadableStream and cannot be replayed for this redirect");
-    const url = URL.parse(Buffer.from(location, "latin1").toString(), plan.url.href);
+    const url = parseURL(Buffer.from(location, "latin1").toString(), plan.url.href);
     if (!url || !/^https?:$/.test(url.protocol))
       throw this.error(url ? "UnsupportedRedirectProtocol" : "RedirectURLInvalid");
     const drop = (...names) =>
@@ -711,7 +712,8 @@ class Exchange {
     if (url.origin !== plan.url.origin)
       (drop("Authorization", "Proxy-Authorization", "Cookie", "Host"), (plan.unix = undefined));
     if (!plan.redirectsLeft--) throw this.error("TooManyRedirects");
-    [url.hash, plan.url, this.firstURL] = ["", url, this.firstURL ?? plan.url];
+    url.dropHash();
+    [plan.url, this.firstURL] = [url, this.firstURL ?? plan.url];
     // The server may be about to close it, and not every request can be sent twice.
     this.release(isClean && isIdempotent(plan.method));
     this.connect(true);

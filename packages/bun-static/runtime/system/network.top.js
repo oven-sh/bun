@@ -25,18 +25,33 @@ function $makeGlobalAgents() {
     if (proxy && $prelude.isImported(id)) $prelude.knownModule(id)?.globalAgent;
   }
 }
-/** By its path, each object that the engine has too, and its original members. See MIRRORED in engine.js. */
+/** Those of contexts.js, once that is loaded. */
+var $tlsDefaults;
+/** The last of the objects of MIRRORED in protocol.js that have been loaded. Each has the one before. */
 var $mirrored;
-function $mirror(o, path, keys) {
-  ($mirrored ??= { __proto__: null })[path] = [o, $prelude.mirror(o, path, keys)];
+/** Which of those the engine may have: "sockets" or "all". The others stay ordinary objects, which are faster. */
+var $wantedMirrors;
+/** The exports of mirrors.js. */
+var $mirrors;
+function $mirror(path, o, keys, first, load) {
+  $mirrored = { path, o, keys, first, load, copy: undefined, earlier: $mirrored };
+  if ($wantedMirrors) $startMirrors($wantedMirrors);
 }
-/** What the engine's code has put in the place of the global function, if compiled code takes that for a constant. */
-var $otherFetch;
-function $takeMirrored(path, key, value) {
-  if (path === "globalThis") return void ($otherFetch = value);
-  if (path === "defaults") {
-    const contexts = $optional("./contexts");
-    return void (contexts && (contexts.defaults[key] = key === "ca" ? [...value] : value));
+function $startMirrors(wanted) {
+  $wantedMirrors = wanted;
+  for (let it = $mirrored; it; it = it.earlier)
+    if (wanted === "all" || it.path === "http2" || !it.path.includes("http")) ($mirrors ??= it.load()).follow(it);
+}
+function $takeMirrored(path, key, d) {
+  if (path === "start") return $startMirrors(key);
+  if (d && "receiver" in d) return $mirrors?.ownMethodFor(path, key, d.receiver) ?? false;
+  // A program may only have "fetch".
+  if (d && "setting" in d) {
+    const defaults = () => $optional("./contexts")?.defaults ?? {};
+    if (key === "setDefaultCACertificates") return void (defaults().ca = [...d.setting]);
+    if (key === "DEFAULT_CIPHERS") return void (defaults().ciphers = d.setting);
+    if (key === "maxHeaderSize") return void $optional("./http")?.takeHeaderSize();
+    if (key === "setDefaultResultOrder") return void $optional("internal/dns")?.setDefaultResultOrder(d.setting);
   }
   const [id] = path.split(".");
   // Its named imports keep what it has now.
@@ -44,16 +59,11 @@ function $takeMirrored(path, key, value) {
   if (id === "net") $optional("node:net");
   if (id === "tls") $optional("node:tls");
   if (id === "dns") $optional("node:dns");
+  if (id === "dns/promises") $optional("node:dns/promises");
   if (id === "http") $optional("node:http");
   if (id === "https") $optional("node:https");
   if (id === "_http_agent") $optional("node/_http_agent");
-  if (!$mirrored?.[path]) return;
-  const [o, first] = $mirrored[path];
-  if (key === "createSecureContext" && typeof value === "function" && $prelude.isHost(value)) {
-    Reflect.set(o, key, $optional("./tls").withOwnContexts(value, o.SecureContext));
-    $prelude.setLater(path, key, value);
-  } else if (value !== undefined) Reflect.set(o, key, value);
-  else first ? Reflect.set(o, key, first[key]) : Reflect.deleteProperty(o, key);
+  return $mirrors?.take(path, key, d);
 }
 /** See sharing.js. */
 function $sharesObjects() {

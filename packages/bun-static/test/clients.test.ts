@@ -129,6 +129,62 @@ describe.concurrent.skipIf(!hasTier)("clients", () => {
     });
   });
 
+  test("the clients do not go by the members of URL", async () => {
+    using server = rawServer(request =>
+      request.startsWith("GET /first")
+        ? "HTTP/1.1 302 Found\r\nLocation: /second#part\r\nContent-Length: 0\r\n\r\n"
+        : ok(request.split(" ")[1]),
+    );
+    using program = await built(`URL.parse = () => null;
+      Object.defineProperty(URL.prototype, "port", { get: () => "1" });
+      console.log(await outcome(() => fetch(process.argv[2])));
+      console.log(await new Promise(done => (new WebSocket(process.argv[2]).onerror = event => done(event.message))));`);
+    expect(await program.compare([`http://me:you@127.0.0.1:${server.port}/first`])).toStartWith("/second\n");
+  });
+
+  test("a redirect has the defaults of TLS from when its request began", async () => {
+    using secure = secureServer();
+    using server = rawServer(() => `HTTP/1.1 302 Found\r\nLocation: ${secure.url}\r\nContent-Length: 0\r\n\r\n`);
+    using program = await built(`import tls from "node:tls";
+      const ca = await Bun.file("ca.pem").text();
+      for (const [first, then] of [[[], [ca]], [[ca], []]]) {
+        tls.setDefaultCACertificates(first);
+        const result = outcome(() => fetch(process.argv[2]));
+        tls.setDefaultCACertificates(then);
+        console.log((await result) > 0);
+      }`);
+    expect(await program.compare([`http://127.0.0.1:${server.port}/`])).toBe("false\ntrue\n");
+  });
+
+  test("unusual variables, for fetch and WebSockets", async () => {
+    using proxy = rawServer(() => ok("proxy"));
+    using server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      websocket: { message() {} },
+      fetch: (request, server) => (server.upgrade(request) ? undefined : new Response("direct")),
+    });
+    using program = await built(`import Other from "ws";
+      for (const Class of [WebSocket, Other])
+        console.log(await outcome(() => new Promise((onopen, no) => Object.assign(new Class(process.argv[2]), { onopen, onerror: () => no({}) }))));
+      console.log(await outcome(() => fetch(process.argv[2])));
+      process.exit();`);
+    for (const variables of [
+      { BUN_FEATURE_FLAG_DISABLE_IPV4: "1" },
+      { BUN_OPTIONS: "--max-http-header-size=10" },
+      { http_proxy: `http://127.0.0.1:${proxy.port}`, no_proxy: "\u212a.localhost" },
+      { http_proxy: ` http://127.0.0.1:${proxy.port}` },
+    ])
+      await program.compare([`http://k.localhost:${server.port}/`], variables);
+  });
+
+  test("a session refuses an empty file", async () => {
+    const source = `for (const key of ["ca", "crl"])
+      console.log(await outcome(() => new Bun.FetchSession({ tls: { [key]: Bun.file("empty") } })));`;
+    using program = await built(source, undefined, { empty: "" });
+    await program.compare([]);
+  });
+
   test.skipIf(isASAN || !Bun.which("cc"))("variables decide how long names are remembered", async () => {
     using server = rawServer(() => ok(""));
     const source = `await fetch(process.argv[2], { keepalive: false });
@@ -153,9 +209,9 @@ describe.concurrent.skipIf(!hasTier)("clients", () => {
 });
 
 describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code of both tiers", () => {
-  const MODULES = ["net", "tls", "http", "https", "dns"];
+  const MODULES = ["net", "tls", "http", "https", "http2", "dns"];
   const FUNCTIONS =
-    "net.connect net.createConnection net.Socket.prototype.connect tls.connect tls.createSecureContext http.request http.get https.request https.get dns.lookup globalThis.fetch".split(
+    "net.connect net.createConnection net.Socket.prototype.connect tls.connect tls.createSecureContext http.request http.get https.request https.get dns.lookup globalThis.fetch http2.connect dns.promises.lookup http.Agent.prototype.addRequest https.Agent.prototype.createConnection http.globalAgent.createConnection".split(
       " ",
     );
   /** One that returns a function is undone by that. */
@@ -172,6 +228,10 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
       it.globalAgent = new (class extends it.Agent { createConnection(...args) { return console.log(who), super.createConnection(...args); } })()`,
     // The object already has an added member by then.
     later: `https.globalAgent.options.extra = 1; return () => https.globalAgent.options.ca = []`,
+    accessor: `Object.defineProperty(http, "get", { get: () => undefined })`,
+    deleted: `const { get } = http; delete http.get; return () => http.get = get`,
+    limit: `http.globalAgent.maxSockets = 30`,
+    families: `net.setDefaultAutoSelectFamilyAttemptTimeout(77)`,
     defined: `Object.defineProperty(https, "get", { value() { throw new Error(); } })`,
   };
   for (const path of FUNCTIONS)
@@ -190,10 +250,13 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
         (yes, no) => http.request({ host, port: plain, headers }, yes).on("error", no).end(),
         (yes, no) => tls.connect(secure, host, yes).on("error", no),
         (yes, no) => net.connect(plain, host, yes).on("error", no),
+        yes => yes(http2.connect("http://127.0.0.1:" + plain).on("error", () => {}).destroy()),
+        yes => yes(dns.promises.lookup("127.0.0.1")),
         (yes, no) => net.createConnection(plain, host, yes).on("error", no),
       ])
         console.log(await new Promise(start).then(() => "yes", () => "no"));
       console.log(dns.getServers()[0] === "127.0.0.9", process.env.https_proxy);
+      console.log(http.globalAgent.maxSockets, net.getDefaultAutoSelectFamilyAttemptTimeout());
     },
   }))("${who}")`;
   const other = MODULES.map(id => `const ${id} = process.getBuiltinModule("${id}");`).join("");
@@ -223,6 +286,42 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await program.compare([text, tls.cert, tls.key])).toBe("200 true true\n".repeat(2));
   });
 
+  /** Static code, and the text that "engine" evaluates with its argument as "given". */
+  const CASES: Record<string, [string, string]> = {
+    "an older kind of subclass": [
+      `await outcome(() => new Promise((yes, no) => new (engine(net.Socket))().on("error", no).connect(1, "127.0.0.1", yes)))`,
+      `load("net"); function Sub() { given.call(this); } return load("util").inherits(Sub, given), Sub`,
+    ],
+    "the identity of fetch": [
+      `((first, undo) => [fetch === first, (undo(), fetch === first)])(fetch, engine())`,
+      `const first = fetch; globalThis.fetch = () => {}; return () => globalThis.fetch = first`,
+    ],
+    "a getter among the options": [
+      `engine()()`,
+      `let count = 0; Object.defineProperty(load("https").globalAgent.options, "odd", { enumerable: true, get: () => count++ }); return () => count`,
+    ],
+    "options that have become a dictionary": [
+      `(Array.from({ length: 700 }, engine()), Object.keys(https.globalAgent.options).length)`,
+      `const { options } = load("https").globalAgent; return (_, n) => { options["n" + n] = n; if (n % 3 === 0) delete options["n" + (n - 1)]; }`,
+    ],
+    "a variable with a number for its name": [`[engine(), process.env[1]]`, `process.env[1] = 2`],
+    "Bun.dns.setServers": [`[engine(), dns.getServers()]`, `Bun.dns.setServers([[4, "127.0.0.9", 53]])`],
+    "a module that only another one loads": [
+      `((net.Socket.prototype.connect = function () { return this.destroy(new Error("replaced")); }), await engine())`,
+      `return new Promise(done => new (load("_http_client").ClientRequest)("http://127.0.0.1:1").on("error", error => done(error.message)))`,
+    ],
+    "a frozen prototype": [
+      `(Object.freeze(http.Agent.prototype), engine())`,
+      `return load("http"), typeof load("https").get`,
+    ],
+  };
+  test.each(Object.keys(CASES))("%s", async name => {
+    using program = await built(`${MODULES.map(id => `import ${id} from "node:${id}";`).join("")}
+      const engine = new Function("given", "/* bun:jsc */ const load = process.getBuiltinModule;" + process.argv[2]);
+      console.log(${CASES[name][0]});`);
+    await program.compare([CASES[name][1]]);
+  });
+
   test("a module that the engine loads as it starts", async () => {
     const source = `import http2 from "node:http2"; import tls from "node:tls";
       new Function(process.argv[2])(http2);
@@ -243,6 +342,7 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     ["--without=inference", "both", evaluation],
     ["--without=inference --sealed", "both", evaluation],
     ["--without=inference --sealed", "the engine", evaluation],
+    ["--without=closed", "the engine", evaluation],
     ["--allow-code-from-disk", "both", `require(process.cwd() + "/other.cjs")`],
   ])("%s, with changes by %s", async (flags, who, load) => {
     using secure = secureServer({ maxVersion: "TLSv1.2" });

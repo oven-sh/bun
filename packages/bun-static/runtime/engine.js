@@ -1637,82 +1637,78 @@ function bridge(roots, units, open) {
       return frame;
     }
 
-    /**
-     * The system library has its own copies of these, and a member that decides how to connect has to be the same in both.
-     * No keys stand for all. See $mirror in system/network.top.js.
-     */
-    const MIRRORED = () => ({
-      "net": "connect createConnection",
-      "net.Socket.prototype": "connect",
-      "tls": "connect createSecureContext DEFAULT_MIN_VERSION DEFAULT_MAX_VERSION DEFAULT_ECDH_CURVE",
-      "http": "request get",
-      "_http_agent": "globalAgent",
-      "_http_agent.globalAgent.options": "",
-      "https": "request get globalAgent",
-      "https.globalAgent.options": "",
-      "dns": "lookup",
-    });
-    /** By their paths, those that any code but Bun's own has asked for. */
-    const mirrored = new Map();
-    let connectSocket, nameServers;
-    /** Whether static code knows of a change to the variables anyway. */
+    /** The objects of MIRRORED that have been loaded, in the order in which they are watched. */
+    const mirrored = [];
+    const mirroredAt = path => mirrored.find(it => it.path === path);
+    const loadedModules = new Map();
+    /** By path and key, what static code has done while no module of the network is loaded here. */
+    const waitingChanges = new Map();
+    /** Whether static code has the system library, and not just stand-ins for the objects here. */
+    let hasCopies = false;
+    /** Whether static code knows of a change anyway. */
     let knowsVariables = false;
+    let knowsSetting = false;
+    function ownMember(o, key) {
+      const d = Reflect.getOwnPropertyDescriptor(o, key);
+      return d && { __proto__: null, ...d };
+    }
+    const isSameMember = (a, b) => (a && b ? Object.keys(a).every(name => Object.is(a[name], b[name])) : a === b);
     function addMirrored(path, o, keys) {
-      const [first, last] = [{ __proto__: null }, { __proto__: null }];
+      const [first, last] = [new Map(), new Map()];
       for (const key of keys ?? Object.keys(o)) {
-        const value = (last[key] = o[key]);
-        if (keys && typeof value === "string") continue;
-        if (keys) first[key] = value;
-        if (typeof first[key] === "function") firstValues.getOrInsert(o, new Map()).set(key, value);
-        binding.watchMember(o, key);
+        const d = ownMember(o, key);
+        if (d) last.set(key, d);
+        if (d?.value && keys) first.set(key, d.value);
+        if (typeof d?.value === "function") firstValues.getOrInsert(o, new Map()).set(key, d.value);
       }
-      mirrored.set(path, { o, keys, first, last });
+      (binding.watchObject(o, ...(keys ?? [])), mirrored.push({ path, o, keys, first, last }));
     }
-    /** In both directions, undefined stands for the original. */
-    function storeMirrored(path, key, value) {
-      if (!mirrored.has(path)) expose(path.split(".")[0]);
-      const { o, keys, first, last } = mirrored.get(path);
-      if (value === undefined) value = first[key];
-      if (Object.is(last[key], (last[key] = value))) return;
-      value === undefined ? Reflect.deleteProperty(o, key) : Reflect.set(o, key, value);
-      last[key] = o[key];
-      if (!keys) binding.watchMember(o, key);
+    /** Nothing tells of it when one built-in module loads another. */
+    const loadHolder = path => mirroredAt(path) || getBuiltinModule(path.split(".")[0]);
+    function takeChange(path, key, d) {
+      // Native code has the defaults of TLS too.
+      if (loadedModules.size || (path === "tls" && d && "setting" in d)) loadHolder(path);
+      const it = mirroredAt(path);
+      if (!it) return void waitingChanges.getOrInsert(path, new Map()).set(key, d);
+      const { o, first, last } = it;
+      if (d && "setting" in d)
+        return quietly(() => (key.startsWith("set") ? firstAt(o, key)(d.setting) : Reflect.set(o, key, d.setting)));
+      if (d?.isOriginal && first.has(key)) d.value = first.get(key);
+      d ? Reflect.defineProperty(o, key, d) : Reflect.deleteProperty(o, key);
+      Object.hasOwn(o, key) ? last.set(key, ownMember(o, key)) : last.delete(key);
     }
-    function tellMember(path, key, value) {
-      request(Op.MIRROR, path, key, value);
+    function tellChanges({ path, o, keys, first, last }) {
+      for (const key of keys ?? new Set([...last.keys(), ...Object.getOwnPropertyNames(o)])) {
+        const d = ownMember(o, key);
+        if (isSameMember(d, last.get(key))) continue;
+        if (hasCopies && key === "createSecureContext" && !contextSteps) recordContexts();
+        const fields = d ? [...Object.entries(d).flat(), "isOriginal", !!d.value && d.value === first.get(key)] : [];
+        const tell = holder => request(Op.MIRROR, holder, key, ...fields);
+        const isTaken = (hasCopies && o !== globalThis && tell(path)) || tell(o);
+        // Compiled code takes it for a constant, which may not have been looked up yet.
+        if (!isTaken) firstValues.get(o)?.delete(key);
+        Object.hasOwn(o, key) ? last.set(key, ownMember(o, key)) : last.delete(key);
+      }
     }
-    function tellGlobal(key, value, first) {
+    function quietly(f) {
+      const before = knowsSetting;
       try {
-        request(Op.SET, globalThis, key, value);
-      } catch {
-        // Compiled code takes it for a constant.
-        tellMember("globalThis", key, value === first ? undefined : value);
+        return ((knowsSetting = true), f());
+      } finally {
+        knowsSetting = before;
       }
-    }
-    function tellChanges() {
-      for (const [path, { o, keys, first, last }] of mirrored)
-        for (const key of keys ?? Object.keys({ ...last, ...o })) {
-          // Only the defaults of TLS have accessors that are followed.
-          const value = first[key] ? (ownValue(o, key) ?? last[key]) : o[key];
-          if (Object.is(last[key], (last[key] = value))) continue;
-          if (!keys) binding.watchMember(o, key);
-          if (key === "createSecureContext" && !contextSteps) recordContexts();
-          if (o === globalThis) tellGlobal(key, value, first[key]);
-          else tellMember(path, key, value === first[key] ? undefined : value);
-        }
     }
     const withApply = (f, apply) => new Proxy(f, { __proto__: null, apply });
-    const followedBy = (f, tell) => withApply(f, (_, self, args) => void (Reflect.apply(f, self, args), tell()));
-    function followDefaults(tls) {
-      const { getCACertificates, setDefaultCACertificates } = tls;
-      const tellAuthorities = () => tellMember("defaults", "ca", getCACertificates());
-      const tellCiphers = () => tellMember("defaults", "ciphers", nativeAt("rare_data.bind.ts:getTLSDefaultCiphers")());
-      Reflect.set(tls, "setDefaultCACertificates", followedBy(setDefaultCACertificates, tellAuthorities));
-      for (const key of Object.keys(tls).filter(key => key.startsWith("DEFAULT_"))) {
-        const { set } = Reflect.getOwnPropertyDescriptor(tls, key);
-        const tell = key === "DEFAULT_CIPHERS" ? tellCiphers : tellChanges;
-        if (set) Reflect.defineProperty(tls, key, { __proto__: null, set: followedBy(set, tell) });
-      }
+    /** Takes a member that is a function or has a setter, and what to tell if not its argument. */
+    function followSetting(path, o, key, read) {
+      const d = ownMember(o, key);
+      const field = d.set ? "set" : "value";
+      d[field] = withApply(d[field], (f, self, args) => {
+        Reflect.apply(f, self, args);
+        if (!knowsSetting) quietly(() => request(Op.MIRROR, path, key, "setting", read ? read() : args[0]));
+      });
+      if (d.value) firstValues.getOrInsert(o, new Map()).set(key, d.value);
+      Reflect.defineProperty(o, key, d);
     }
     /** By each context of TLS, the calls that have made it. See withOwnContexts in system/tls.js. */
     let contextSteps;
@@ -1728,29 +1724,60 @@ function bridge(roots, units, open) {
         });
       }
     }
-    /** What replaces this method gets the sockets of both tiers. */
-    function acceptStaticSockets(prototype) {
-      const key = Symbol.for("::bunStaticConnect::");
-      const apply = (f, self, args) => Reflect.apply((isWrapper(self) && self[key]) || f, self, args);
-      Reflect.set(prototype, "connect", withApply((connectSocket = prototype.connect), apply));
+    const { isPrototypeOf } = Object.prototype;
+    const inherits = (o, prototype) => Reflect.apply(isPrototypeOf, prototype, [o]);
+    /** What replaces a method gets the objects of both tiers, but only has the original of its own. */
+    function acceptStaticObjects({ path, o, first }) {
+      for (const [key, method] of first) {
+        const methodFor = self => (!inherits(self, o) && request(Op.MIRROR, path, key, "receiver", self)) || method;
+        const value = withApply(method, (_, self, args) => Reflect.apply(methodFor(self), self, args));
+        (first.set(key, value), takeChange(path, key, { __proto__: null, value }));
+      }
     }
-    /** Takes a store to an object of variables, or no object and a module that is loaded, or nothing if a watched member may have changed. */
+    function joinCopies(module, name) {
+      if (name === "tls") {
+        followSetting(name, module, "setDefaultCACertificates", module.getCACertificates);
+        followSetting(name, module, "DEFAULT_CIPHERS", () => nativeAt("rare_data.bind.ts:getTLSDefaultCiphers")());
+        for (const key of ["MIN_VERSION", "MAX_VERSION", "ECDH_CURVE"]) followSetting(name, module, "DEFAULT_" + key);
+      }
+      if (name === "net")
+        for (const end of ["", "AttemptTimeout"]) followSetting(name, module, "setDefaultAutoSelectFamily" + end);
+      if (name === "http") {
+        const apply = (f, self, args) => (loadHolder("https"), Reflect.apply(f, self, args));
+        Reflect.set(module, "setGlobalProxyFromEnv", withApply(module.setGlobalProxyFromEnv, apply));
+        followSetting(name, module, "maxHeaderSize");
+      }
+      if (name.startsWith("dns")) followSetting(name, module, "setDefaultResultOrder");
+      for (const it of mirrored.filter(({ path }) => path.split(".")[0] === name)) {
+        if (it.path.endsWith(".prototype")) acceptStaticObjects(it);
+        waitingChanges.get(it.path)?.forEach((d, key) => takeChange(it.path, key, d));
+        waitingChanges.delete(it.path);
+      }
+    }
+    /** Takes a store to an object of variables, or no object and a module that is loaded, or only the position of a watched object. */
     function observe(o, name, value) {
-      if (o) return void (o === env && !knowsVariables && tellMember("env", name, value));
-      if (!name) return tellChanges();
-      if (mirrored.has(name)) return;
-      if (name.startsWith("dns")) nameServers ??= value.getServers;
-      if (name === "tls") followDefaults(value);
-      if (name === "net") acceptStaticSockets(value.Socket.prototype);
-      const own = Object.entries(MIRRORED()).filter(([path]) => path.split(".")[0] === name);
-      for (const [path, keys] of own)
-        addMirrored(path, path.split(".").slice(1).reduce(firstAt, value), keys ? keys.split(" ") : undefined);
-      if (name !== "http") return;
-      expose("_http_agent");
-      const apply = (f, self, args) => (expose("https"), Reflect.apply(f, self, args));
-      Reflect.set(value, "setGlobalProxyFromEnv", withApply(value.setGlobalProxyFromEnv, apply));
+      if (o) return void (o === env && !knowsVariables && request(Op.MIRROR, "env", name, value));
+      if (!name) return tellChanges(mirrored[value]);
+      if (loadedModules.has(name)) return;
+      loadedModules.set(name, value);
+      for (const line of MIRRORED.split("\n").filter(line => line.includes(name))) {
+        const [paths, keys] = line.split(":");
+        for (const path of paths.split(" ")) {
+          const [root, ...steps] = path.split(".");
+          if (root === name) addMirrored(path, steps.reduce(firstAt, value), keys ? keys.trim().split(" ") : undefined);
+        }
+      }
+      if (hasCopies) joinCopies(value, name);
+      if (name === "http" || name === "https") loadHolder("_http_agent");
+      if (name === "dns") loadHolder("dns/promises");
+      // With null, another module asks for this one, and must not be loaded twice.
+      if (o !== null) askForChanges();
     }
-    const expose = name => observe(undefined, name, getBuiltinModule(name));
+    function askForChanges() {
+      if (!hasCopies || !loadedModules.size) return;
+      for (const path of waitingChanges.keys()) loadHolder(path);
+      request(Op.MIRROR, "start", /http(?!2)|ws/.test([...loadedModules.keys()].join()) ? "all" : "sockets");
+    }
     observer = observe;
     addMirrored("globalThis", globalThis, ["fetch"]);
 
@@ -1789,10 +1816,19 @@ function bridge(roots, units, open) {
         if (Object(result) !== result) throw new TypeError("Iterator result interface is not an object.");
         return result.done ? end : result.value;
       },
-      callMember: (module, path, ...args) => memberAt(module, path)(...args),
-      mirror: storeMirrored,
-      connectSocket: (socket, ...args) => Reflect.apply(connectSocket, socket, args),
-      nameServers: () => nameServers?.().join(),
+      callMember: (module, path, ...args) => quietly(() => memberAt(module, path)(...args)),
+      expectCopies: () => ((hasCopies = true), new Map(loadedModules).forEach(joinCopies)),
+      askForChanges,
+      mirror(path, key, ...fields) {
+        const d = { __proto__: null };
+        for (let n = 0; n < fields.length; n += 2) d[fields[n]] = fields[n + 1];
+        takeChange(path, key, fields.length ? d : undefined);
+      },
+      methodFor(path, key, self) {
+        const it = mirroredAt(path);
+        return it && inherits(self, it.o) ? it.first.get(key) : undefined;
+      },
+      nameServers: () => (binding.hasOtherCode() ? OPERATIONS.original("Bun.dns.getServers")().join() : undefined),
       plain: () => ({}),
       /** That of objects or functions, in the realm that the object leads to. */
       prototypeBeside: (o, isFunction) => Object.getPrototypeOf(binding.blankBeside(o, isFunction || undefined)),
@@ -1939,7 +1975,7 @@ function bridge(roots, units, open) {
         } catch {
           // AOT has locked it, so only static code sees the change.
         }
-        if (o === globalThis && key === "fetch") mirrored.get("globalThis").last[key] = ownValue(o, key);
+        if (o === globalThis && key === "fetch") mirrored[0].last.set(key, ownMember(o, key));
         if (o !== globalThis || typeof key !== "string") return;
         assignedNames.has(key) ? request(Op.LEND, o, key) : (staticGlobals.add(key), lendGlobals());
       },

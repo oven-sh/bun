@@ -68,6 +68,13 @@ export const mayEvaluate = (text: ProgramText) =>
     /Function(?<=([^=!]=|[?:(,]|\|\||=>|return|new) ?([a-z_$][\w$]*\.)?Function)(?<!\btype: Function)([,;)]| :|$|\((?!"return this"))/m,
   ) ||
   text.has(/\.constructor\b(?!\.)(?<=(\{\s*|\b(async|function)\b[^{}]{0,30}\{[^{}]{0,30})\}\)*\.constructor)/);
+/** The paths and keys of that table in runtime/protocol.js. */
+export const MIRRORED = () =>
+  /MIRRORED = `([^`]*)/
+    .exec(readFileSync(ownFile("../runtime/protocol.js"), "utf8"))![1]
+    .split(/(?<!\\)\n/)
+    .map(line => line.split(":"))
+    .flatMap(([paths, keys]) => paths.split(" ").map((path): [string, string[]] => [path, keys.match(/\w+/g) ?? []]));
 /** The Unicode properties that a pattern can have which is made at run time. */
 export const propertiesIn = (text: ProgramText) => text.all(/\\[pP]\{([\w=]+)\}/g).slice(0, 64);
 /** A system library that has this needs runtime/open/hashes.js. */

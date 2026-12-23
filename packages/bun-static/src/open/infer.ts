@@ -18,7 +18,7 @@ import {
   type Instance,
   type Step,
 } from "../infer";
-import { evaluates } from "../library";
+import { MIRRORED, mayEvaluate, evaluates } from "../library";
 import { DENSE, hasDirective, implicitVar, type Code } from "../lower";
 import { children, HIDDEN, isFunction, PRIVATE, type Fn, type Node } from "../scope";
 import { isHidden, type Changes, type Key, type Snapshot } from "../snapshot";
@@ -41,6 +41,7 @@ const OPERATORS = new Set(["binary", "tonumber", "tostring", "lt", "le", "gt", "
 /** Built-ins that change their first argument. */
 const CHANGERS = /^(definePropert(y|ies)|assign|set|deleteProperty|setPrototypeOf|freeze)$/;
 
+const OF_NETWORK = /^(globalThis|(node:)?(net|tls|https?|http2|_http_agent|dgram|dns(\/promises)?))$/;
 const DEFINED_IN_TEXT = /\bdefineProperty\((?<=['"`].{0,200})[^,\n]*, *\\?["'](\w+)/g;
 const DELETED_IN_TEXT = /\bdelete (?<=['"\x60].{0,200})[\w.]+\.(\w+)/g;
 const ITERATOR_PROTOTYPE = /getPrototypeOf\((\[[^\]]*\]|new \w+Array\b[^.[]*)[.[]|\(\)\.__proto__/;
@@ -110,6 +111,8 @@ export class OpenInference extends Inference {
   #isSpelled = (name: string) => this.#spelled.has(name) || this.snapshot.words.has(name);
   /** The members of built-ins that code in a string seems to assign, if there is such code. */
   #changedByText?: Set<Key>;
+  /** The keys of MIRRORED, if the engine may run code that the build has not seen. */
+  #mirrored?: Set<Key>;
   #unspelled = new Map<string, unknown[]>();
 
   /** `changed` is what an earlier snapshot has seen the program do to built-ins. */
@@ -130,6 +133,8 @@ export class OpenInference extends Inference {
           ),
         ),
       );
+    if (!snapshot.parts && (mayEvaluate(snapshot.text.own) || snapshot.text.own.has(/"(node:)?vm"/)))
+      this.#mirrored = new Set(["fetch", ...MIRRORED().flatMap(([, keys]) => keys)]);
     if (snapshot.text.has(HIDDEN)) throw new Error(`unsupported: a name that begins with ${HIDDEN}`);
     const add = (name: string, kind: Class["kind"], facts: Partial<Class> = {}) =>
       Object.assign(super.class(name, name, kind, null), { dynamic: true, definite: [], ordered: [] }, facts);
@@ -520,6 +525,7 @@ export class OpenInference extends Inference {
       return true;
     if (this.#changedByText && (this.#changedByText.has(key) || (o === this.snapshot.realm && !(key in (o as object)))))
       return true;
+    if (this.#mirrored?.has(key) && OF_NETWORK.test(`${this.snapshot.paths.get(o)?.[0]}`)) return true;
     // Programs patch these far more often, and gain little from a constant.
     const isHost = this.snapshot.standIns.has(o) || this.snapshot.hosts.has(o);
     return (isHost && isAliased) || ((isHost || isAliased) && this.read(this.#stored(key)) !== NEVER);

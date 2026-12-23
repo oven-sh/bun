@@ -29,7 +29,7 @@ const dropped = new WeakRef(await fetch(`${url}large`, { signal: controller.sign
 await Bun.sleep(100);
 // Bun.gc would close the connection itself.
 for (let n = 0; n < 100 && dropped.deref(); n++) {
-  await Bun.sleep(0);
+  await new Promise(setImmediate);
   for (let k = 0; k < 20; k++) globalThis.garbage = Array.from({ length: 1e4 }, () => [k]);
 }
 controller.abort();

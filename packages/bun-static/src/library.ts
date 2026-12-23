@@ -53,7 +53,7 @@ export const evaluatorPrelude = (read: (...files: string[]) => string) => `
 const evaluator = (() => {
   "use single";
   ${read(...EVALUATOR)}
-  return { unitOfText, undeclaredIn, isRecent, noteText, runUnit };
+  return { unitOfText, mayCompile, undeclaredIn, isRecent, noteText, runUnit };
 })();
 ${read("evaluator/entry.js")}`;
 /** Whether a program seems to run code from a string. If this is wrong, the engine runs that. */

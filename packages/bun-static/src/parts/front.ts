@@ -13,6 +13,7 @@ import { annotations, checkApplied, checkBranded, fileAt, readAnnotations, useAn
 import { CENSUS } from "./census";
 import { chunks, chunksOf, partEnds, shared, useChunks } from "./chunks";
 import { DOUBTS } from "./doubts";
+import type { Foreseen } from "./foreseen";
 import { UNUSED } from "./groups";
 import { distribute, Helper, PreludeCompiler } from "./helpers";
 import { idsOf, inOrder } from "./ir";
@@ -39,6 +40,8 @@ export interface PartOptions {
   profile?: string;
   /** Write what the build reads of that recording as a small profile, which also serves other versions of the program. */
   saveProfile?: string;
+  /** A profile of which only the functions that were made from strings are taken. See foreseen.ts. */
+  foresee?: string;
   /** Leave the source out, as Bun's --no-compile-function-source does. The engine then loads no code from the disk either. */
   noFunctionSource?: boolean;
   /** The program keeps the rules of `lint/`. Implies a build in parts. */
@@ -115,6 +118,7 @@ export class Front {
     public script: string,
     public options: PartOptions,
     private takeEngine: (program: string) => void,
+    public foreseen: Foreseen,
     public system?: SystemLibrary,
   ) {
     // Each further thread takes as much memory as the last, and saves less time.
@@ -152,12 +156,12 @@ export class Front {
 
   /** Returns nothing if the cuts are wrong. */
   async #scan(cuts: number[], impostors: string[] = []): Promise<Outline | undefined> {
-    const { source, helpers, system } = this;
-    useChunks(chunksOf(source, cuts));
+    const { source, helpers, system, foreseen } = this;
+    useChunks(chunksOf(source, cuts.concat(foreseen.cuts)));
     for (const helper of helpers) helper.ask("useChunks", chunks).catch(() => {});
-    const size = Math.min(PART_SIZE, 2 ** Math.floor(Math.log2((source.length - (system?.padding ?? 0)) / MIN_PARTS)));
+    const size = Math.min(PART_SIZE, 2 ** Math.floor(Math.log2((foreseen.start - (system?.padding ?? 0)) / MIN_PARTS)));
     const [systemEnd, starts] = [system?.source.length ?? 0, system?.starts];
-    const ends = partEnds(size, systemEnd, at => annotations && fileAt(at).owned);
+    const ends = partEnds(size, [systemEnd, foreseen.from], at => annotations && fileAt(at).owned);
     const ranges = rangesOf(starts ? [...starts.slice(1), ...ends.filter(end => end > systemEnd)] : ends);
     const results = distribute(
       helpers,
@@ -184,7 +188,9 @@ export class Front {
   /** "cuts" are those of the program without the system library. The parts come in one round or two, in an order that does not depend on the threads. */
   async rounds(cuts?: number[], rules = this.options.rules ?? ""): Promise<AsyncGenerator<CompiledPart>[]> {
     const { source, options, helpers } = this;
-    const reading = options.profile ? this.assistant.ask("readProfile", options.profile) : undefined;
+    const reading = options.profile
+      ? this.assistant.ask("readProfile", options.profile, this.foreseen.start)
+      : undefined;
     reading?.catch(() => {});
     const isTrained = this.system && !reading && !options.record && !options.without?.includes("training");
     const training = isTrained ? this.assistant.ask("readTraining") : undefined;
@@ -200,10 +206,10 @@ export class Front {
     const seeks = options.observe && !rules;
     const withSystem = (own: number[]) => (system ? cutsOf(system) : []).concat(own.map(at => at + system.length));
     const parsed = () =>
-      statementsOf(source.slice(system.length)).flatMap(s =>
+      statementsOf(source.slice(system.length, this.foreseen.start)).flatMap(s =>
         s.start && s.type.endsWith("Declaration") ? [s.start] : [],
       );
-    const scanning = this.#scan(withSystem(cuts ?? cutsOf(source.slice(system.length))));
+    const scanning = this.#scan(withSystem(cuts ?? cutsOf(source.slice(system.length, this.foreseen.start))));
     // Later the helpers would wait for these searches.
     const [hasSloppy, showsPrivate] = [source.includes('"use sloppy"'), source.includes("deepMatch")];
     const seesDeaths = ["WeakRef", "FinalizationRegistry"].some(name => source.includes(name, system.length));
@@ -246,6 +252,7 @@ export class Front {
       outline: { ...rest, variables: new Map(), treatments: new Map() },
       script: this.script,
       names: originalNames,
+      foreseenFrom: this.foreseen.from,
       symbolsOfLibrary: this.system?.symbols,
       records: !!options.record,
       sealed: !!options.sealed,

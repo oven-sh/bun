@@ -100,6 +100,7 @@ bun cli.ts app.ts -o app --profile app.profile
 ```
 
 - `--profile app.profile --save-profile app.saved` also writes a small profile, which `--profile` takes too. That one outlasts edits of the program and new versions of the compiler, so it can be checked in. A damaged file is refused. Without `--sealed`, what it gets wrong only costs speed. With that, it also decides which declarations the build evaluates, so a new profile can change the results of a program that breaks the rule for those. So can an edit, since it knows the declarations that differed by their files and names. If one is gone, it leaves all of that file and all of that name. Test the build that is shipped.
+- A profile also has the texts that its runs have given to `new Function`, as serializers, validators and template engines do. Up to 1 MB of them are compiled with the program, and so end up in the executable and in a saved profile: record with no secrets in such code, or pass `--without foresight`. Any other text is interpreted, as is one with `with`, a function in a sloppy block, an assignment to an undeclared name, an inner generator or an unusual use of `arguments`. The columns in their stack traces may be off by the spaces that they have. `--foresee app.profile` takes nothing but the texts. With `--record`, that gives a second profile which has counts for them too, and they get faster still.
 - `bun cli.ts --rehearse app -- <command>` makes a large program start sooner, most of all from the disk. It runs the command, watches each start of `app` in it, and appends the pages that those have touched. A thread then fetches them ahead, and ends with the start. The command should start it as users do, at a terminal too. It is the last step of each build, ahead of any signing, and its result varies with timing. Any run then copies up to 4 MB that the rehearsed ones have written. If it is killed outright, the executable starts slowly until it is rehearsed again. Without what `--map-by-page` needs, the list is coarser.
 - The resident size of a large program counts the cached pages around those that it uses. In parts, `--map-by-page` maps only the latter. That frees no memory, makes a start about a tenth slower, and keeps an idle userfaultfd open, which security tools may report. It does nothing under seccomp or before Linux 6.7.
 - `--no-bundle` takes a finished bundle as it is, which is much faster. It must be one file from `bun build --target=bun --format=esm`, without `--minify-whitespace`, a direct `eval` or a default export.
@@ -143,7 +144,7 @@ With `--disallow-code-generation-from-strings`, `Function("return this")` and wh
 
 An entry that reads `isMainThread` and its own path may be its own worker, so the executable also has all of it in AOT, and the build says so. Further entries are workers and addons, as with `bun compile`, and `--root` and `--asset-naming` decide the names in the executable. `--allow-code-from-disk` lets the engine import other files. Those get the engine's built-in modules. So that the program can share objects with them, it then also has the engine's servers of TLS, `http2`, `ws` and `dgram`, and its servers of HTTP too if it first looks at their classes. `--without sharing` keeps them static. Their subscribers of `diagnostics_channel`, defaults of `tls` and servers of `dns` count for static code.
 
-These still start the engine: evaluated text that is invalid, is very large, looks like a script of its own or has `eval` or `import()`, `node:vm`, WebAssembly that the build has not found or that has exceptions, GC types or shared memory, workers, the sockets of a `cluster` worker, `Bun.listen` and `Bun.connect` with TLS, `Bun.serve` with HTTP/2, HTTP/3 or HTML routes, `blob:` URLs, IPC, [some cryptography](DESIGN.md#cryptography), `assert.partialDeepStrictEqual`,
+These still start the engine: evaluated text that is invalid, is very large, looks like a script of its own or has `eval` or `import()`, `node:vm`, WebAssembly that the build has not found or that has exceptions, GC types or shared memory, workers that are not [static](#static-workers), the sockets of a `cluster` worker, `Bun.listen` and `Bun.connect` with TLS, `Bun.serve` with HTTP/2, HTTP/3 or HTML routes, `blob:` URLs, IPC, [some cryptography](DESIGN.md#cryptography), `assert.partialDeepStrictEqual`,
 ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the rarer invalid arguments. The library differs from Bun in these ways:
 
 - `require.cache` cannot be frozen or get a permanent property, and is another object than a `Module._cache` that is read by a computed name.
@@ -193,6 +194,24 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
 - What has arrived of a body can be read after its connection has failed, if the stream has had a reader by then.
 - Cancelling one clone of a body that is still arriving does not wait for the other clone, unless the body is one of the engine's own.
 - [test/fuzzers/system/known.ts](test/fuzzers/system/known.ts) has smaller differences.
+
+### Static workers
+
+With `--with workers`, the scripts of workers are compiled with the program, and neither they nor `node:worker_threads` need the engine.
+Messages, transfers, ports, `BroadcastChannel`, `SharedArrayBuffer` and `Atomics` work among them. The build prints which workers are static:
+none is if the program has the bundler's semantics (see [Limits](#limits)) or spells `eval: true`, `SHARE_ENV`, a shared memory of WebAssembly or the likes of `process.setuid()`.
+
+**Each worker is a process**, which is why this is not the default:
+
+- **A file descriptor belongs to the thread that opened it**, except for 0, 1 and 2. A worker can open an inherited one by its path in `/dev/fd`. A `FileHandle` cannot be transferred. Nor do threads share native memory or state: pointers of `bun:ffi`, addons, `blob:` URLs, `process.title`, a later change of `process.env.TZ`, POSIX locks, a shared in-memory database of SQLite.
+- `ps` shows a process for each, and one more. `process.pid` is that of the main thread, but neither `/proc/self` nor the parent of a worker's child is. `SIGSTOP`, a limit or a seccomp filter only reaches the process that gets it. The RSS that the program sees is an estimate.
+- They end with the program, and a crash of one ends it. After `SIGKILL` of the main thread, the process 1 has to wait for them.
+- Changing the user or the groups fails with `ENOTSUP`. `process.execve` of an executable file ends all workers for good, even if it then fails.
+- A transferred buffer and a long string are copied, which takes longer than in Bun. So do a `Blob` and a `BigInt64Array`.
+- A `SharedArrayBuffer` that can grow, is of WebAssembly or is above 512 MB cannot be posted. Nor can a `WebAssembly.Module` or a `BlockList`. The CPU profile of a worker is empty.
+- A worker with `eval`, `preload`, `execArgv` or `SHARE_ENV`, or whose script is not in the executable, runs in the engine. It cannot be sent a port of the program's, and hears no broadcast.
+
+All workers run in AOT if the program cannot clone itself when it starts, if `ulimit -v` is below 1 TB, or with `BUN_STATIC_WORKERS=engine`.
 
 ### Starting from the build's memory
 

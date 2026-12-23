@@ -31,6 +31,7 @@ import {
 } from "./file";
 import { Graph, hostName, inOrder, PLUGIN, reach, type Host } from "./graph";
 import { loaderDeclarations, Output } from "./output";
+import { dispatchOf } from "./workers";
 
 const STATES = { NEW: 0, FETCHING: 1, FETCHED: 2, LOADED: 3, LINKED: 4, EVALUATING: 5, EVALUATED: 6 };
 /** The loader and the code around the modules use these. */
@@ -357,6 +358,8 @@ class ModuleLinker {
     known.url += file.query;
     const resolve = `(name => __resolveURL(name, ${quote(path)}))`;
     if (key === "require") this.#replace(file, n.parent, this.#given(file, key)!);
+    else if (key === "main" && known.main && this.graph.workers.length)
+      this.#replace(file, n.parent, "globalThis.Bun.isMainThread");
     else if (Object.hasOwn(known, key)) this.#replace(file, n.parent, quote(known[key as "url"]));
     else if (key === "resolve" && n.parent.parent.arguments?.length === 1) this.#replace(file, n.parent, resolve);
     else if (!(key in import.meta) && file !== this.graph.entry) {
@@ -367,6 +370,8 @@ class ModuleLinker {
   #editGlobal(file: File, n: Node) {
     const [{ name, parent: p }, isWrapper] = [n, this.#isWrapper(file)];
     const isMain = file === this.graph.entry && file.format === "cjs";
+    if (name === "module" && isMainTest(p) && file.format === "cjs" && this.graph.workers.includes(file))
+      return this.#replace(file, p, `globalThis.Bun.main ${p.operator} ${quote(this.#pathOf(file))}`);
     if (name === "module" && isMainTest(p)) return this.#replace(file, p, `${isMain === (p.operator[0] === "=")}`);
     if (name === "require" && (p.isReplaced || p.parent?.isReplaced || isMainTest(p.parent))) return;
     if (this.#features.RELATIVES && /^(require\.main|process\.mainModule)$/.test(`${name}.${memberOf(n)}`))
@@ -596,6 +601,7 @@ class ModuleLinker {
     const members = [...(this.#names.members.get(file) ?? [])];
     const isLoaded =
       this.#usedNamespaces.has(file) ||
+      (file !== this.graph.entry && this.graph.workers.includes(file)) ||
       this.#files.some(other => other.requests.some(r => r.kind === "statement" && r.target === file));
     if (file.format === "esm" || !this.#live.has(file) || !isLoaded) return;
     const read = (from: string, key: string) => (keyOf(key) === key ? `${from}.${key}` : `${from}[${quote(key)}]`);
@@ -832,6 +838,7 @@ class ModuleLinker {
   }
   link() {
     const [{ entry, undeclared }, out, names, live] = [this.graph, this.#out, this.#names, this.#live];
+    for (const file of this.graph.workers) if (file !== entry) (live.add(file), this.#imported.add(file));
     const [ending, tables] = [(live.add(entry), this.#ending()), this.#tables()];
     this.#editAll();
     const makes = new Map(this.#files.map(file => [file, this.#make(file)]));
@@ -860,6 +867,7 @@ class ModuleLinker {
     const hasRecords =
       this.#features.RELATIVES ||
       this.#imported.size > 0 ||
+      this.graph.workers.length > 0 ||
       this.#files.some(file => isWrapped(file) || (isModule(file) && this.#required.has(file))) ||
       this.#shares;
     for (const [n, file] of hasRecords ? this.#files.entries() : []) {
@@ -877,6 +885,7 @@ class ModuleLinker {
       );
     }
     out.add(tables + "\n");
+    if (this.graph.workers.length) out.add(dispatchOf(this.graph, this.#numbers, file => this.#pathOf(file)));
     const made = eager.flatMap(file => makes.get(file) ?? []);
     const hasTicks = this.#files.some(file => file.isOwn && file.format === "cjs" && /\bnextTick\b/.test(file.text));
     const pause = this.graph.startsWithJobs

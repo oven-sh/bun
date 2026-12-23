@@ -908,6 +908,8 @@ static void mark_roots(Marker& m, P frame) {
 
 // Collections
 
+static void review_shared_buffers(Marker&);
+
 template<typename Visit> INLINE void each_cell(u64 n, Visit visit) {
   for (u32 p = n * PAGE, end = p + state.pages[n].carved; p < end; p += state.pages[n].size) visit(R_P(p), has_bit(live_bits, p));
 }
@@ -1095,6 +1097,7 @@ OUTLINE void mark_and_sweep(u32 reason) {
     for (Trimmed& known : trimmed_arrays) if (known.array >= HEAP && (reason & MOVING || m.is_dead(known.array))) known = {};
   if (FENCING) review_fences(m);
   if (shelf.length) sweep_shelf(m);
+  review_shared_buffers(m);
   i64 windows = HAS_WASM ? review_wasm(m) : 0;
   if (reason & MOVING) Mover(m).run();
   if (HAS_WASM) follow_wasm_tables();

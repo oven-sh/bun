@@ -2,7 +2,6 @@
 // What leads from a function of evaluator.h back to its text: for toString(), the wording of errors, and stack traces.
 
 namespace Evaluator {
-INLINE P source_of(V unit) { return V_P(ELEMENT(ELEMENT(unit, UNIT_SOURCE), SOURCE_TEXT)); }
 struct Quoted { u32 from; Quote quote; };
 static Quoted quoted_at(V f, u32 position) {
   V unit = CAPTURE(f, ITS_UNIT);

@@ -44,6 +44,7 @@ import { KEEP_LAYOUTS, PartEmitter, readAllFacts } from "./emit";
 import { unreachedBlocksOf, useFacts } from "./facts";
 import { Flow, type Block } from "./flow";
 import { forecast } from "./forecast";
+import { MAKER } from "./foreseen";
 import { UNUSED } from "./groups";
 import { guessHeat, heatOf, Survey, useHeat } from "./heat";
 import { forgetTexts, useParts } from "./ir";
@@ -120,6 +121,8 @@ export interface Setup {
   savesProfile: boolean;
   provesAll: boolean;
   hasTimeLimits: boolean;
+  /** Where the parts of foreseen.ts begin. */
+  foreseenFrom: number;
   showsPrivate: boolean;
   seesDeaths: boolean;
   addressings: number[];
@@ -312,11 +315,13 @@ function load(start: number, end: number) {
   const roots = arrange(program);
   functions.length = 0;
   const isSystem = start < outline.systemEnd;
-  useNames(isSystem ? new Map() : setup.names);
+  const isForeseen = start >= setup.foreseenFrom;
+  useNames(isSystem || isForeseen ? new Map() : setup.names);
   const modules = isSystem ? roots.filter(n => n.id?.name.startsWith(SYSTEM_BODY)) : [];
   for (const n of modules) n.runsOnce = true;
   const textOf = (n: Node) => source.slice(n.start, n.end);
-  const has = (name: string) => outline.variables.has(name) && (isSystem ? name.startsWith(SYSTEM_PREFIX) : true);
+  const has = (name: string) =>
+    outline.variables.has(name) && name.startsWith(isSystem ? SYSTEM_PREFIX : isForeseen ? MAKER : "");
   const main = resolve(program, false, true, { has });
   if (!setup.without.includes("settling")) settleVariables(functions);
   const snapshot = standInFor(script);
@@ -682,7 +687,7 @@ export const REQUESTS = {
   /** The JSON of a `Scanned`, or "" if the cuts may be wrong. */
   scan: (from: number, to: number, impostors: string[]) =>
     stored("scan", from, () => JSON.stringify(scan(source, from, to, impostors)) ?? ""),
-  readProfile: (path: string) => readProfile(path, source),
+  readProfile: (path: string, end: number) => readProfile(path, source, end),
   readTraining,
   /** "treatments" has in ascending order four times each position, plus an index of TREATMENTS. */
   prepare(given: Setup, variables: Table, treatments: Uint32Array, counts?: Summary, trained?: Summary) {

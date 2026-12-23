@@ -30,6 +30,8 @@ __native(globalThis.eval, text =>
 
 const isSloppyText = f => $c_dyn_is_sloppy_text(f);
 
+/** Of src/parts/foreseen.ts. The profile may be of a program that had more switched on. */
+const allowedMakers = new Set();
 /** `keyword` is what the functions of the constructor `C` begin with. */
 function madeFromText(C, keyword, given) {
   "use single";
@@ -38,7 +40,10 @@ function madeFromText(C, keyword, given) {
   let head = `${keyword} anonymous(`;
   for (let n = 0; n < parts.length - 1; n++) head += n ? `,${parts[n]}` : parts[n];
   head += "\n) ";
-  const unit = evaluator.unitOfText(`${head}{\n${parts.at(-1) ?? ""}\n}`, false, false, head.length, undefined);
+  const text = `${head}{\n${parts.at(-1) ?? ""}\n}`;
+  const make = __inParts && $c_dyn_foreseen(text, head.length);
+  if (make && (allowedMakers.has(make) || (evaluator.mayCompile(text) && allowedMakers.add(make)))) return make();
+  const unit = evaluator.unitOfText(text, false, false, head.length, undefined);
   return unit ? evaluator.runUnit(unit, undefined, undefined) : engine("new", C, ...parts);
 }
 const functionOfText = parts => madeFromText(Function, "function", parts);

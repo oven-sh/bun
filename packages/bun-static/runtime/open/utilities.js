@@ -4,7 +4,9 @@
 function withoutEngine(operation, values) {
   "use shared";
   const isCall = operation === "call" || operation === "read";
-  const f = isCall ? values[0] : operation === "construct" && values[0] === values[1] && values[0];
+  const f = isCall
+    ? values[0]
+    : operation === "construct" && (values[0] === values[1] || values[1] === SharedArrayBuffer) && values[1];
   return typeof f === "function" && isBuiltin(f)
     ? SYSTEM_HOOKS.fallbacks()[isCall ? "call" : "construct"](values)
     : isCall
@@ -215,6 +217,22 @@ Object.assign(SYSTEM, {
   /** The first key of a WeakSet that has not been collected. */
   firstKey: set => onTable(TABLE_FIRST, WEAK_SET_TABLE, set),
   newSharedBuffer: length => newSharedBuffer(length),
+  // See static_tier/parcels.h.
+  writeParcel: (x, partsOf, handles, isCopy) =>
+    $c_parcel_write(x, partsOf, listOnly(handles), Symbol.toStringTag, isCopy),
+  readParcel: build => $c_parcel_read(build),
+  contentsOf: buffer => $any(buffer.$$bytes),
+  openWindow(handle) {
+    const window = $typed("Bytes", 0);
+    return $c_parcel_open_window(window, numberOnly(handle) | 0) ? $any(window) : undefined;
+  },
+  sharedBufferIn(window, offset, length, place) {
+    const buffer = newSharedBuffer(0);
+    $c_parcel_view_window(buffer.$$bytes, window, numberOnly(offset) | 0, numberOnly(length) | 0);
+    return ((buffer.$$sharedPlace = $any(place)), buffer);
+  },
+  /** The last argument of that. */
+  placeOfShared: o => (isSharedBuffer(o) ? o.$$sharedPlace : undefined),
   sizeOfBuffer: o => ($is(o, "object") && $hasOwn(o, "$$bytes") ? o.$$bytes.length : undefined),
   /** A view has none until something asks for it. */
   knownBufferOf: view => ($is(view, "typed") ? view.$$buffer : undefined),

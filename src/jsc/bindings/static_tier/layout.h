@@ -301,6 +301,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   SEALED_METHODS(SEALED_METHOD, X) WALKS(SEALED_WALK, X) \
   PART_FUNCTIONS(PART_FUNCTION, X) SHORTCUTS(PART_FUNCTION, X) X(dyn_table, writes) X(dyn_trace, writes) X(dyn_matched, writes) X(dyn_latest_match, writes) X(dyn_sets_zone, writes) X(dyn_names_zone, writes) X(dyn_number_form, writes) X(dyn_number_in_form, writes) X(dyn_disabled_storage, writes) \
   X(dyn_context, writes) X(dyn_enter, writes) X(dyn_pass_context, writes) X(dyn_run_jobs, writes) X(dyn_stage, writes) X(dyn_advance_stage, writes) X(dyn_pull, writes) X(dyn_stop_jobs, writes) X(dyn_distrust_species, writes) X(dyn_plain_copy, writes) X(dyn_clone_members, writes) X(dyn_promise_for, writes) X(forget_everything, writes) \
+  X(parcel_write, writes) X(parcel_read, writes) X(parcel_open_window, writes) X(parcel_view_window, writes) \
   X(sys_start_wasm, writes) X(wasm_is_engine_due, writes) X(wasm_new_memory, writes) X(wasm_pages, writes) X(wasm_grow_memory, writes) X(wasm_init_memory, writes) X(wasm_open_window, writes) X(wasm_leave_window, writes) X(wasm_show_memory, writes) \
   X(wasm_new_table, writes) X(wasm_grow_table, writes) X(wasm_element, writes) X(wasm_function_index, writes) X(wasm_set_element, writes) X(wasm_share_table, writes) X(wasm_next_change, writes) X(wasm_new_global, writes) \
   X(wasm_global, writes) X(wasm_set_global, writes) X(wasm_share_global, writes) X(wasm_new_instance, writes) X(wasm_link, writes) X(wasm_copy_global, writes) X(wasm_link_function, writes) \
@@ -336,7 +337,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(sys_arg, writes) X(sys_environment, writes) X(sys_write, writes) X(sys_read, writes) X(sys_read_error, writes) X(sys_clock, writes) \
   X(sys_random, writes) \
   X(bytes_fill, writes) X(bytes_compare, reads) X(bytes_hash, writes) X(bytes_text, writes) X(bytes_move, writes) X(bytes_write, writes) X(str_utf8, writes) X(sys_is_terminal, writes) X(sys_hostname, writes) X(sys_directory, writes) X(sys_zone_offset, writes) \
-  X(dyn_construct, writes) X(dyn_apply, writes) X(dyn_evaluate, writes) X(dyn_may_evaluate, reads) X(dyn_is_atom, reads) X(dyn_is_sloppy_text, reads) X(dyn_source, writes) X(dyn_source_end, reads) X(dyn_object, writes) X(dyn_create, writes) X(dyn_function, writes) \
+  X(dyn_construct, writes) X(dyn_apply, writes) X(dyn_evaluate, writes) X(dyn_may_evaluate, reads) X(dyn_foreseen, writes) X(dyn_is_atom, reads) X(dyn_is_sloppy_text, reads) X(dyn_source, writes) X(dyn_source_end, reads) X(dyn_object, writes) X(dyn_create, writes) X(dyn_function, writes) \
   X(dyn_array, writes) X(dyn_list, writes) X(dyn_flags, writes) X(dyn_own, writes) \
   X(dyn_put, writes) X(dyn_put_accessor, writes) X(dyn_remove, writes) X(dyn_close, writes) X(dyn_prototype, writes) X(dyn_set_prototype, writes) \
   X(dyn_exotic, writes) X(dyn_keys, writes) X(dyn_added_keys, writes) X(dyn_sealed, writes) X(dyn_watch, writes) X(host_is_stopping, writes) X(host_stops_loop, writes) X(host_allow_timeouts, writes) X(host_cancel_stop, writes) X(dyn_has_slots, reads) X(dyn_get_at, writes) X(dyn_get_for, writes) X(dyn_get_above, writes) X(dyn_has, writes) \

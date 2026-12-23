@@ -249,6 +249,8 @@ SYSTEM.lastListener = target => target.$$listeners.at(-1);
 /** Undefined if it is being dispatched, or is the engine's. */
 SYSTEM.typeOfIdleEvent = event => (stateOfEvent(event)?.currentTarget === null ? event.$$event.type : undefined);
 SYSTEM.watchListeners = (target, watcher) => void (objectOnly(target).$$watcher = $any(watcher));
+/** They stay here when it crosses. */
+SYSTEM.keepListeners = target => void (objectOnly(target).$$keepsListeners = true);
 /** Of one type, or else of all. */
 SYSTEM.removeListeners = (target, type) => {
   for (const entry of target.$$listeners.filter(entry => entry.type === (type ?? entry.type)))

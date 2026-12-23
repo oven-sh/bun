@@ -1,7 +1,8 @@
 // MessageChannel within one thread, as src/jsc/webcore/MessagePort.rs. When a port crosses, the engine takes over both.
 // Spelled: \bMessageChannel\b
 
-const { IN_ENGINE, OURS, asInterface, callInEngine, constructInEngine, withOwnProperties } = require("./interfaces");
+const { IN_ENGINE, OURS, asInterface, callInEngine, constructInEngine } = require("./interfaces");
+const { constructorFor, withOwnProperties } = require("./interfaces");
 const { messageEvent, defineHandler } = require("./events");
 const { clone, plainClone, transferList, refusal } = require("./cloning");
 const { post, postOwn, postNextTurn } = require("./mail");
@@ -178,15 +179,6 @@ class State {
 }
 const discard = ({ ports }) => ports?.forEach(port => stateOf(port).close());
 
-/** The constructor that the program sees. Unlike a class, it can leave the error for a call without "new" to the engine. */
-function constructorFor(C) {
-  function F() {
-    if (!new.target) return $prelude.original(C.name)();
-    return new.target === F ? new C() : Object.setPrototypeOf(new C(), Object.getPrototypeOf(this));
-  }
-  Object.defineProperties(F, { name: { value: C.name }, prototype: { value: C.prototype, writable: false } });
-  return (C.prototype.constructor = Object.setPrototypeOf(F, Object.getPrototypeOf(C)));
-}
 let stateOf;
 function makeRealPort() {
   stateOf(this).move();
@@ -234,7 +226,7 @@ class MessagePort extends EventTarget {
     defineHandler(this, "messageerror", handlersOf);
     asInterface(constructorFor(this), ($hasPortBrand = o => !!stateOf(o)));
     Object.defineProperty(this.prototype.close, "length", { value: 1 });
-    require("node/worker_threads").injectFakeEmitter(this);
+    require("node/worker_threads#emitter").injectFakeEmitter(this);
   }
 }
 /** So that the engine refuses to clone it. */

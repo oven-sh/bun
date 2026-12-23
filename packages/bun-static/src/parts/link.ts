@@ -38,7 +38,7 @@ import { countersFor, LeadTable } from "./leads";
 import { checkLinked, originalsOf } from "./linked";
 import { markOf, placeMatchers, type CompiledPattern, type LoweredMatchers, type Matchers } from "./matchers";
 import { clearOrders } from "./orders";
-import { FIRST_FUNCTION, positionOfId } from "./outline";
+import { FIRST_FUNCTION, positionOfId, type Callee } from "./outline";
 import { FINDS_DANGLING } from "./owned";
 import { allStructs } from "./packing";
 import type { Plan } from "./prebuilt";
@@ -46,10 +46,12 @@ import type { Stages } from "./prelude";
 import {
   CLOCK,
   emptyProfile,
+  foreseenBeside,
   mismatchesBeside,
   patternsBeside,
   saveProfile,
   shapesBeside,
+  textsBeside,
   wronglyRemoved,
 } from "./profile";
 import { rosterPlacers } from "./rosters";
@@ -228,6 +230,7 @@ export class Linker {
     }
     for (const name of FIXED_LINKS) this.#need(name.replaceAll("$$", HIDDEN), 0);
     for (const id of front.starts) this.#need(`f${id}`, 0);
+    for (const { maker } of front.foreseen.texts) this.#need(this.#linkOf(maker), 0);
     this.#expected = this.#profile ? (this.#profile.patterns ?? []) : this.#guessedPatterns();
     await this.#take(first, this.#expected);
     this.#withdraw(await front.withdrawals);
@@ -257,7 +260,8 @@ export class Linker {
     if (entries) {
       const { unsteady } = this.#profile!;
       const whereabouts = unsteady?.length ? whereaboutsOf(unsteady, this.#declarations(), front.source) : undefined;
-      saveProfile(path, { ...this.#profile!, whereabouts }, await entries);
+      const texts = front.foreseen.texts.map(({ text }) => text);
+      saveProfile(path, { ...this.#profile!, whereabouts, texts: texts.length ? texts : undefined }, await entries);
     }
     return true;
   }
@@ -390,6 +394,11 @@ export class Linker {
     if (record)
       (writeFileSync(record, profile!.words),
         writeFileSync(patternsBeside(record), ""),
+        writeFileSync(textsBeside(record), ""),
+        writeFileSync(
+          foreseenBeside(record),
+          this.front.foreseen.texts.map(t => JSON.stringify(t.text) + "\n").join(""),
+        ),
         writeFileSync(shapesBeside(record), ""));
     if (record) (writeFileSync(mismatchesBeside(record), ""), clearOrders(record));
 
@@ -612,6 +621,8 @@ export class Linker {
         for (const n of f) if (described[n]) image.words(addresses[n] + 20, infoOf(described[n]));
     };
     const finish = () => {
+      this.#section("texts");
+      const texts = this.front.foreseen.texts.map(({ text }) => image.address(text));
       this.#section("shapes");
       const start = image.reserve(0);
       const claims = this.#links.flatMap(({ S }) => S ?? []);
@@ -622,16 +633,17 @@ export class Linker {
       );
       for (const n of claims) addresses[n] = shapes.addresses.get(this.#names[n])!;
       for (const { T = [] } of this.#links) for (const n of T) addresses[n] = shapes.table;
+      const starts = this.front.starts.filter(id => positionOfId(id) < this.front.foreseen.from);
       this.#table = image.array([
         ...[...Array(3).fill(0), this.prelude.thrown],
-        image.array([...this.front.starts.map(id => at(`f${id}`)), 0]),
+        image.array([...starts.map(id => at(`f${id}`)), 0]),
         image.array([...(checking ? variables : []), 0]),
         ...[lane, profile?.words.byteLength ?? 0, record ? image.bytes(Buffer.from(`${resolve(record)}\0`)) : 0],
         ...[
           structs.length > 1 ? image.array(declarations) : 0,
           observe ? image.bytes(Buffer.from(`${resolve(observe)}\0`)) : 0,
         ],
-        ...[modules, progress],
+        ...[this.#placeForeseen(texts), modules, progress],
         ...[prelude("ARGUMENTS"), ...TYPEOF.map(name => image.address(name)), ...this.prelude.helpers],
         ...RUNTIME_LINKS.map(at),
       ]);
@@ -830,6 +842,21 @@ export class Linker {
     };
   }
   /** For "re_recorded" of patterns.h: a count, the hashes or lengths of the sources in ascending order, and the patterns. */
+  #linkOf(maker: string) {
+    return `f${(this.front.outline.variables.get(maker) as { callee: Callee }).callee.id}`;
+  }
+  /** "Foreseen" of foreseen.h, or 0. */
+  #placeForeseen(addresses: number[]) {
+    const [image, { texts }] = [this.#image, this.front.foreseen];
+    if (!texts.length) return 0;
+    const rows = texts.map(({ text, opening, maker }, n) => {
+      let checksum = 0;
+      for (let at = 0; at < text.length; at++) checksum = (31 * checksum + text.charCodeAt(at)) >>> 0;
+      return [text.length, checksum, opening, addresses[n], this.#addresses[this.#numbers.get(this.#linkOf(maker))!]];
+    });
+    const ends = image.numbers([...texts.flatMap(({ at, sloppyEnds }) => sloppyEnds.map(end => at + end)), 0]);
+    return image.numbers([ends, rows.length, ...rows.sort((a, b) => a[0] - b[0] || a[1] - b[1]).flat()]);
+  }
   #recordedPatterns() {
     const keyOf = ({ source }: CompiledPattern) => (source.length > 8192 ? source.length : hashOf(source));
     const hashes = new Map(this.#expected.map(name => [name, keyOf(this.#patterns.get(name)!)]));

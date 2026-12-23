@@ -77,7 +77,11 @@ function callBuiltin(f, self, a, b, c, d) {
   }
   if (name.endsWith("DeepStrictEqual") && f === require("node:util").isDeepStrictEqual && !c)
     return require("./equality").isDeepStrictEqual(a, b);
-  // Only the engine can start another thread.
+  if ($hasThreads && Object.hasOwn(Atomics, name) && f === Atomics[name])
+    return $optional("./threads").sharedBuffers().atomically(name, a, b, c, d);
+  if ($hasThreads && f === SharedArrayBuffer.prototype.slice)
+    return $optional("./threads").sharedBuffers().slice(self, a, b);
+  // Otherwise only the engine can start another thread.
   if (!$prelude.engineLeads() && Object.hasOwn(Atomics, name) && f === Atomics[name])
     return require("./memory").atomically(name, a, b, c, d);
   return require("./leftovers").get(f)?.(self, a, b);
@@ -145,6 +149,10 @@ function construct(C, a, b, c) {
   if (C === TextDecoder) return $optional("./decoders")?.newDecoder(a, b);
   if (C === Intl.Segmenter) return require("./intl").newSegmenter(a, b);
   if (C === Intl.Collator) return $optional("./collation")?.newCollator(a, b);
+  if (C === SharedArrayBuffer && $hasThreads && b?.maxByteLength === undefined) {
+    const length = Math.trunc(a) || 0;
+    if (length >= 0 && length <= 2 ** 29) return $optional("./threads").sharedBuffers().newSharedBuffer(length);
+  }
   if (C === SharedArrayBuffer && isCount(a) && a < 2 ** 28 && b === undefined && !$prelude.engineLeads())
     return $prelude.newSharedBuffer(a);
   if (C === BigInt64Array || C === BigUint64Array) return require("./memory").newBigView(C, a, b, c);
@@ -254,7 +262,12 @@ module.exports = {
     if (operands.length > 2) refuse(require("./refusals").ofCall(f, self, a, b));
     return operands;
   },
-  construct: operands => construct(operands[1], operands[2], operands[3], operands[4]) ?? operands,
+  construct(operands) {
+    // Only a SharedArrayBuffer gets here for a derived class.
+    const isDerived = operands[0] !== operands[1];
+    const made = isDerived && !$hasThreads ? undefined : construct(operands[1], operands[2], operands[3], operands[4]);
+    return made && isDerived ? Object.setPrototypeOf(made, operands[0].prototype) : (made ?? operands);
+  },
   request: (operation, operands) => request(operation, ...operands) ?? operands,
   answer: (...question) => answer(...question) ?? refuse(require("./refusals").ofQuestion(...question)),
   newMeta: () => require("./loading").newMeta(),

@@ -51,9 +51,11 @@ import { OpenInference } from "./open/infer";
 import { Origins } from "./origins";
 import { Ownership } from "./ownership";
 import { showPositions } from "./parts/annotations";
+import { Foreseen, ForeseenOrigins } from "./parts/foreseen";
 import { Front, type PartOptions } from "./parts/front";
 import { Linker } from "./parts/link";
 import { prebuild } from "./parts/prebuilt";
+import { textsOf } from "./parts/profile";
 import { placeAt } from "./places";
 import { Plan } from "./plan";
 import { brokenNoHeapContracts, leftToCollector, locate, summaryOf } from "./report";
@@ -85,6 +87,8 @@ export interface CompileOptions extends PartOptions {
   outfile: string;
   /** Workers and addons. As with `bun compile`, a worker is embedded under its path from `root`, and an addon under its name. */
   otherEntries?: string[];
+  /** Workers run static code, each in a process of its own. */
+  withWorkers?: boolean;
   /** By default, the directory that all entries have in common. */
   root?: string;
   assetNaming?: string;
@@ -209,20 +213,41 @@ function caveatsOfProfile(unsteady?: string[]) {
 }
 /** The program's own objects are all dynamic, and none of it runs during the build. */
 async function compileInParts(bundle: Bundle, program: string, options: CompileOptions, system?: SystemLibrary) {
-  const again = () =>
-    tryInParts(bundle, program, { ...options, without: [...(options.without ?? []), "overlap"] }, system);
-  return (await tryInParts(bundle, program, options, system)) ?? (await again())!;
+  const { foresee, profile, noFunctionSource, without = [] } = options;
+  const from = noFunctionSource || without.includes("foresight") ? undefined : (profile ?? foresee);
+  const texts = from ? textsOf(from, !profile) : [];
+  const compileWith = async (texts: string[]) =>
+    (await tryInParts(bundle, program, texts, options, system)) ??
+    (await tryInParts(bundle, program, texts, { ...options, without: [...without, "overlap"] }, system))!;
+  try {
+    return await compileWith(texts);
+  } catch (error) {
+    // The compiler has limits that the evaluator lacks.
+    if (!texts.length || (process.env.BUN_STATIC_VERIFY && isOwnFault(error))) throw error;
+    const result = await compileWith([]).catch(() => Promise.reject(error));
+    const [why] = `${(error as Error).message}`.split("\n");
+    return (console.error(`warning: no function from a string is compiled, because of one (${why})`), result);
+  }
 }
-async function tryInParts(bundle: Bundle, program: string, options: CompileOptions, system?: SystemLibrary) {
-  const source = system ? withSystemLibrary(program, system, bundle.cuts) : program;
+async function tryInParts(
+  bundle: Bundle,
+  program: string,
+  texts: string[],
+  options: CompileOptions,
+  system?: SystemLibrary,
+) {
+  const own = system ? withSystemLibrary(program, system, bundle.cuts) : program;
+  const [foreseen, script] = [new Foreseen(texts, own.length), EMBEDDED + options.script];
+  const source = own + foreseen.source;
+  const origins = foreseen.source ? new ForeseenOrigins(bundle.origins, foreseen, script) : bundle.origins;
   const takeEngine = (engine: string): void => options.takeEngine!(bundle, engine, front.profile?.engineOrder);
-  using front = new Front(source, EMBEDDED + options.script, options, takeEngine, system);
+  using front = new Front(source, script, options, takeEngine, foreseen, system);
   if (options.keep) await Bun.write(join(options.keep, "program.js"), source);
-  front.meanwhile = () => bundle.origins.prepare(source, system?.source.length);
+  front.meanwhile = () => origins.prepare(source, system?.source.length);
   const linker = new Linker(front);
   let find: ReturnType<Bundle["origins"]["finder"]> | undefined;
   function shown(at: number) {
-    const from = (find ??= bundle.origins.finder(source, system?.source.length))(at);
+    const from = (find ??= origins.finder(source, system?.source.length))(at);
     return from ? `${from.file}:${from.line}:${from.column}` : "the library";
   }
   function withPositions(error: Error): never {
@@ -232,7 +257,7 @@ async function tryInParts(bundle: Bundle, program: string, options: CompileOptio
     return void progress("starts again, since the prelude lacks something");
   const { sealed, record, without } = front.options;
   const prebuilds = !!sealed && !without?.includes("snapshot");
-  const image = await linker.link(bundle.origins, prebuilds).catch(withPositions);
+  const image = await linker.link(origins, prebuilds).catch(withPositions);
   const [engine, { caveats, summary }] = [await front.prelude.result("engine"), await front.prelude.result("code")];
   for (const line of front.explanation ?? [])
     console.log(line.map(x => (typeof x === "number" ? shown(x) : x)).join(""));
@@ -250,6 +275,7 @@ async function tryInParts(bundle: Bundle, program: string, options: CompileOptio
     toPrebuild,
     emitter: undefined,
     inParts: linker.descriptions.size,
+    foreseen: foreseen.texts.length,
   };
 }
 /** Some objects are dynamic. */
@@ -375,7 +401,9 @@ export async function compileProgram(entry: string, signatures: string, options:
   let reason = "it was asked for";
   const [made, script] = [{}, EMBEDDED + options.script];
   const movesCode = namesForEngine(signatures).length > 0;
-  const wantsParts = options.record || options.profile || options.sealed || options.without?.includes("inference");
+  const { record, profile, foresee, sealed, withWorkers } = options;
+  const wantsParts = record || profile || foresee || sealed || withWorkers || options.without?.includes("inference");
+  if (withWorkers && refusesSystem(options)) throw new Error("--with workers needs the system library");
   if (wantsParts && (options.strict || movesCode))
     throw new Error("a build in parts can be neither strict nor have aot rules");
   const wantsClosed = options.strict || signatures || options.without?.includes("parts") || refusesSystem(options);
@@ -405,7 +433,8 @@ export async function compileProgram(entry: string, signatures: string, options:
     }
   options.beforeOpening?.(reason);
   await releaseAttempts();
-  const bundle = await flatten(entry, true, { ...options, script }, made);
+  const workerEntries = withWorkers ? embeddedEntries(entry, options) : undefined;
+  const bundle = await flatten(entry, true, { ...options, script, workerEntries }, made);
   options.origins = bundle.origins;
   if (options.noFunctionSource) hidePaths(bundle, entry, script);
   // A function that a rule moves to the engine is better off with the engine's modules.
@@ -522,7 +551,16 @@ async function compileImage(bundle: Bundle, plan: Plan, options: CompileOptions)
     },
   );
   const [engine, summary] = [engineSource(plan), summaryOf(emitter)];
-  return { emitter, source, image, engine, summary, caveats: caveats(plan.inference.snapshot), inParts: undefined };
+  return {
+    emitter,
+    source,
+    image,
+    engine,
+    summary,
+    caveats: caveats(plan.inference.snapshot),
+    inParts: undefined,
+    foreseen: 0,
+  };
 }
 
 function findInFile(fd: number, text: string) {
@@ -535,7 +573,14 @@ function findInFile(fd: number, text: string) {
   }
 }
 /** Appends the image to an executable of this Bun, and fills in `embedded` of BunStaticTier.cpp. What it returns does the rest of that. */
-function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions: boolean, mapsByPage = false) {
+function embed(
+  file: string,
+  image: ImageBytes,
+  hasPayload: boolean,
+  hasOptions: boolean,
+  mapsByPage = false,
+  hasWorkers = false,
+) {
   chmodSync(file, 0o777 & ~process.umask());
   const name = "bun static tier image:\0\0";
   const fd = openSync(file, "r");
@@ -544,7 +589,7 @@ function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions:
     readSync(fd, bytes, 0, count, from),
     bytes
   );
-  const [elf, fields] = [read(0, 64), read(at + name.length, 40)];
+  const [elf, fields] = [read(0, 64), read(at + name.length, 48)];
   const headers = read(elf.readUInt32LE(32), 56 * elf.readUInt16LE(56));
   closeSync(fd);
   if (at < 0) throw new Error("the executable has no static tier");
@@ -562,16 +607,18 @@ function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions:
   fields.writeBigUInt64LE(BigInt(size + padding.length));
   fields[8] = +hasPayload;
   fields[16] = fieldOf(image, "has_system") + +hasOptions;
-  function write(plansReads: number) {
+  function write(plansReads: number, startsZygote: boolean) {
     const fd = openSync(file, "r+");
     fields[24] = plansReads;
-    writeSync(fd, fields.fill(0, 32), 0, fields.length, at + name.length);
+    fields.fill(0, 32)[40] = +startsZygote;
+    writeSync(fd, fields, 0, fields.length, at + name.length);
     closeSync(fd);
   }
   // Planned reads take hundreds of mappings, and the evaluation of declarations would copy those for each of its processes.
-  write(0);
+  write(0, false);
   for (const bytes of [padding, ...image]) appendFileSync(file, bytes);
-  return fieldOf(image, "reads") ? () => write(1 + +mapsByPage) : undefined;
+  const plansReads = fieldOf(image, "reads") ? 1 + +mapsByPage : 0;
+  return plansReads || hasWorkers ? () => write(plansReads, hasWorkers) : undefined;
 }
 
 /** Runs `bun compile` for an executable that is going to have an image. */
@@ -847,6 +894,7 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
   if (real(given.profile).includes(real(outfile)[0])) throw new Error(`the output would overwrite "${given.profile}"`);
   if (given.verify && !given.sealed) throw new Error("--verify-prebuilt needs --sealed");
   if (given.observe && !given.sealed) throw new Error("--observe needs --sealed");
+  if (given.foresee && given.profile) throw new Error("--profile has its own texts, and takes no --foresee");
   if (given.saveProfile && !given.profile) throw new Error("--save-profile needs a recording as --profile");
   if (statSync(outfile, { throwIfNoEntry: false })?.isFile() === false)
     throw new Error(`"${outfile}" is not a regular file`);
@@ -909,7 +957,7 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
       writeFileSync(file, Buffer.concat(result.image), { mode: 0o777 });
     } else {
       const hasPayload = !!result.engine || (await copyRuntime(file, given.check));
-      finish = embed(file, result.image, hasPayload, execArgv.length > 0, given.mapByPage);
+      finish = embed(file, result.image, hasPayload, execArgv.length > 0, given.mapByPage, result.hasStaticWorkers);
     }
     if ("toPrebuild" in result && result.toPrebuild) {
       progress("wrote the executable");

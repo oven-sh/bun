@@ -16,10 +16,28 @@ export const patches: Area["patches"] = {
     [/function checkListener[^]*/, "module.exports = { on, once };\n"],
   ],
   // Only what it adds to MessagePort.
-  "node/worker_threads": [
+  "node/worker_threads#emitter": [
     [/^[^]*(?=function injectFakeEmitter)/, "const SafeMap = Map;\n"],
     [/(?<=\n\})\n[^]*/, "\nmodule.exports = { injectFakeEmitter };\n"],
   ],
+  // For threads.js. A worker that only the engine can run needs the engine's ports. A static one has its own descriptors.
+  "node/worker_threads": [
+    [/function isJSTransferableMarker[^]*(?=const kRestoreJSTransferables)/, ""],
+    [/function packJSTransferables[^]*unpackJSTransferables\(_workerData\)/, "let workerData = _workerData"],
+    [
+      "options = packJSTransferables(options);",
+      `var isStatic = !!require("./workers").scriptOf(filename, options);
+      const MessageChannel = require("./threadPorts")[isStatic ? "MessageChannel" : "ChannelOfEngine"];`,
+    ],
+    [
+      `const { Console } = require("node:console")`,
+      `const Console = (require("./consoles"), $provided("console.Console"))`,
+    ],
+    ["channel.portToWorker", "isStatic ? $& : new MessageChannel().port2"],
+    [/this\.#messagingThreadId = this\.#worker\.threadId;\n.*/, "if (isStatic) { $& }"],
+    [/require\("internal\/trace_events"\).*/, ""],
+  ],
+  "internal/worker/messaging": [[/Atomics\.store\(status, (\w+), (\w+)\)/g, "status[$1] = $2"]],
   // That module brings in all of crypto. A program without it has no Agent but the engine's or its own.
   "thirdparty:node-fetch": [
     [`require("internal/tls")`, `$optional("internal/tls")`],

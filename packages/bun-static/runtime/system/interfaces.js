@@ -20,6 +20,15 @@ function constructInEngine(C, target, args, name = C.name) {
   return $prelude.engine("construct", target === C ? real : target, real, ...args);
 }
 
+/** The constructor that the program sees. Unlike a class, it can leave the error for a call without "new" to the engine. */
+function constructorFor(C) {
+  function F() {
+    if (!new.target) return $prelude.original(C.name)();
+    return new.target === F ? new C() : Object.setPrototypeOf(new C(), Object.getPrototypeOf(this));
+  }
+  Object.defineProperties(F, { name: { value: C.name }, prototype: { value: C.prototype, writable: false } });
+  return (C.prototype.constructor = Object.setPrototypeOf(F, Object.getPrototypeOf(C)));
+}
 const nameInEngine = C => (/^(ArrayBufferSink|FetchSession|Image|Terminal)$/.test(C.name) ? `Bun.${C.name}` : C.name);
 const [interfaceTests, testedPrototypes] = [[], []];
 const addInterfaceTest = isOurs => interfaceTests.push(isOurs);
@@ -316,5 +325,5 @@ function joinAnyText(chunks) {
 }
 
 // prettier-ignore
-module.exports = { IN_ENGINE, OURS, nothing, newInEngine, amended, constructInEngine, readInEngine, callInEngine, withOwnProperties, asInterface, asBareInterface, addInterfaceTest, isOfInterface, listStatics, inspectsAs, tag, hide,
+module.exports = { IN_ENGINE, OURS, nothing, newInEngine, amended, constructInEngine, constructorFor, readInEngine, callInEngine, withOwnProperties, asInterface, asBareInterface, addInterfaceTest, isOfInterface, listStatics, inspectsAs, tag, hide,
   testedPrototypes, codedError, codedTypeError, invalidState, isDictionary, enforcedSize, viewOf, bytesIn, anyBytesIn, piecesOf, decodeText, encodeText, copyOf, ByteBuffer, joinBytes, joinOwned, textOfOwned, compactOwned, joinText, isListFull, checkGrowth };

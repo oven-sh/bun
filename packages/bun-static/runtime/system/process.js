@@ -26,6 +26,7 @@ function replaceList(given, list) {
   const name = typeof given === "symbol" ? given : `${given}`;
   if (events.has(name) === list.length > 0) return void (list.length && events.set(name, list));
   list.length ? events.set(name, list) : events.delete(name);
+  if (SIGNALS[name] && $ofWorker) return;
   if (SIGNALS[name]) signalContexts.set(name, list.length ? $sys.context() : undefined);
   if (forwarders) forward(name);
   else if (SIGNALS[name]) watchSignal(SIGNALS[name]);
@@ -60,6 +61,7 @@ function removeAllListeners(...names) {
   if (!forwarders) return process;
   $leaveToEngine("process.removeAllListeners", ...names);
   if (!names.length || names[0] === "newListener") heard = undefined;
+  ENDINGS.filter(name => !names.length || name === names[0]).forEach(catchInEngine);
   return process;
 }
 function setMaxListeners(n) {
@@ -107,7 +109,7 @@ $provide("process.setMaxListeners", asMethod("setMaxListeners", setMaxListeners)
 
 let forwarders;
 function forward(name) {
-  if (name === "newListener") return;
+  if (name === "newListener" || (SIGNALS[name] && $ofWorker)) return;
   const known = forwarders.get(name);
   if (known) return (forwarders.delete(name), $leaveToEngine("process.off", name, known));
   const forwarder = (...args) => {
@@ -137,8 +139,20 @@ hooks.handOver = () => {
   if (events.has("memoryPressure")) require("./facts").watchPressure(false);
   if (hasWarningOptions()) printerOfEngine = $leaveToEngine("process.listeners", "warning")[0];
   $leaveToEngine("process.removeAllListeners", "warning");
+  ENDINGS.forEach(catchInEngine);
   for (const name of [...events.keys()]) forward(name);
 };
+
+const ENDINGS = ["uncaughtException", "unhandledRejection", "exit"];
+
+/** The engine does not know that it is in a static worker. It would print an error, and does not wait for the script. */
+function catchInEngine(name) {
+  if (!$ofWorker) return;
+  $leaveToEngine("process.prependListener", name, error => {
+    if (name !== "exit") events.has(name) || fail(error, 1);
+    else if ($prelude.awaitsAtTopLevel()) process.exitCode ??= 13;
+  });
+}
 /** The engine talks to a parent that has forked this process. Children must not take the channel for theirs. */
 function openChannel() {
   $inEngine("process.connected");
@@ -243,7 +257,13 @@ function whileHandling(...args) {
     isHandling = false;
   }
 }
-const printReport = error => $prelude.printError(require("./printedErrors").reportOf(error));
+let hasReported = false;
+
+function printReport(error) {
+  if (!$ofWorker) $prelude.printError(require("./printedErrors").reportOf(error));
+  else if (!hasReported) ((hasReported = true), $ofWorker.reportUncaught(error));
+}
+
 const endAsFailed = () => (emitExit((process.exitCode = 1)), reallyExit(process.exitCode));
 function outlasts(error) {
   if (isExiting || !$prelude.outlastsError(endAsFailed)) return false;
@@ -255,7 +275,9 @@ function outlasts(error) {
   return (hasOutlasted = true);
 }
 function fail(error, code, goesOn) {
+  if ($ofWorker && isExiting && !isExitCalled) return reallyExit(process.exitCode);
   printReport(error);
+  if ($ofWorker) return endAsFailed();
   if (isExitCalled && code === 1) return void (process.exitCode = code);
   const end = () => (emitExit((process.exitCode = code)), reallyExit(process.exitCode));
   goesOn && !isExiting ? $prelude.soon(end) : end();

@@ -132,7 +132,7 @@ const { prelude, realm } = snapshot;
 for (const name of least.all(/__module\("([^"]+)"\)/g)) if (!library.modules.includes(name)) realm.__module(name);
 // Many classes extend these.
 for (const name of ["Event", "EventTarget"]) realm[name];
-const supplied = supplyMembers(snapshot, library.members);
+const supplied = supplyMembers(snapshot, [...library.members, ...library.forThreads]);
 const globals = Object.getOwnPropertyNames(globalThis).filter(name => snapshot.hasGlobal(name));
 const usualWords = new Words(least.source, []);
 for (const name of [...globals.filter(name => usualWords.has(name)), ...globals]) realm[name];

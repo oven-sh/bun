@@ -627,7 +627,7 @@ export const IGNORED_RULES = "rules about types and ownership do not apply to a 
 export function caveats({ open, text, isSigned, forEngine }: Snapshot): string[] {
   if (!open) return [];
   return [
-    text.has(/\bnew [\w.]*Worker\d*\((?!"\/\$bunfs)/) &&
+    text.own.has(/\bnew [\w.]*Worker\d*\((?!"\/\$bunfs)/) &&
       "a worker whose file the build cannot name is not in the executable",
     text.own.has(/\bdelete _*require\.cache\[(?!key\], __strangers)/) &&
       "deleting from require.cache does not make a compiled module run again",

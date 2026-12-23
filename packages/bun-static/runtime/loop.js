@@ -19,6 +19,8 @@ if (!__inParts) noteLoadedStreams();
 const noteContext = () => {};
 /** While a top level awaits, timers run even if they are not referenced. A program in parts has several. */
 let topLevels = 0;
+/** The script of a static worker may end without a warning while it awaits. */
+let isWorker = false;
 let engineAwaits = false;
 const beginTopLevel = () => void topLevels++;
 const endTopLevel = () => void (!--topLevels && engineAwaits && engine("endTopLevel"));
@@ -28,7 +30,7 @@ function finishTopLevel() {
   while (isInJob && jobs.length && !engineLeads) runInOwnContext($shift(jobs));
   isInJob = false;
 }
-const leaveToEngine = () => engine("return", (engineAwaits = topLevels > 0));
+const leaveToEngine = () => engine("return", (engineAwaits = topLevels > 0 && !(__inParts && isWorker)));
 const hasFirstTick = () => !hasTicked && ticks.length > 0;
 const inCurrentContext = job => job;
 const runJob = job => void job();

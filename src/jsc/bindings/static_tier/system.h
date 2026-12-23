@@ -117,10 +117,10 @@ static f64 sys_fact(u64 which, i64 fd) {
   winsize size;
   switch (which) {
   case 0: {
-    static const int pid = getpid();
+    static const int pid = Natives::Threads::pidOfProgram ?: getpid();
     return pid;
   }
-  case 1: return getppid();
+  case 1: return Natives::Threads::parentOfProgram();
   case 2: return getuid();
   case 3: return getgid();
   }

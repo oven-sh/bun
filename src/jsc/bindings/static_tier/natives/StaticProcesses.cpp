@@ -83,6 +83,12 @@ const char* directoryForProgram()
     return Bun__StaticTier__workingDirectory();
 }
 
+void shareDirectory()
+{
+    if (!std::exchange(mayEngineChangeDirectory, true))
+        noteDirectory();
+}
+
 // The engine cannot start without a few descriptors.
 static int spareDescriptors[8];
 // Those that the program has closed. Meanwhile they are taken, or the engine's event loop would get them.
@@ -163,7 +169,7 @@ static double processFact(int which)
     case 1:
         return getegid();
     case 2:
-        return getRSS(&size), size;
+        return getRSS(&size), size + Threads::memoryOfOthers();
     case 3:
         return heapSize();
     case 4:
@@ -206,7 +212,11 @@ static List fieldsOf(const rusage& u)
 static List processUsage(bool ofThread)
 {
     rusage usage {};
-    return getrusage(ofThread ? RUSAGE_THREAD : RUSAGE_SELF, &usage), fieldsOf(usage);
+    getrusage(ofThread ? RUSAGE_THREAD : RUSAGE_SELF, &usage);
+    List fields = fieldsOf(usage);
+    if (!ofThread)
+        Threads::addUsageOfOthers(std::get<double>(fields[0].held), std::get<double>(fields[1].held));
+    return fields;
 }
 // The start of a file in /proc or /sys.
 static Value kernelText(std::string path)
@@ -295,6 +305,12 @@ static void listenToSignal(unsigned number, bool listens)
 // Returns a positive errno.
 static int sendSignal(int pid, int number)
 {
+    if (Threads::pidOfProgram) {
+        int error = kill(pid, number) ? errno : 0;
+        if (!error && number && (!pid || pid == Threads::pidOfProgram || pid == -getpgrp()))
+            Threads::awaitSignalOfProgram(number);
+        return error;
+    }
     if (number && (!pid || pid == getpid() || pid == -getpgrp())) {
         if (CrashHandler__isCrashSignal(number) && !isNoted(number))
             signal(number, SIG_DFL);

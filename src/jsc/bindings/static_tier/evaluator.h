@@ -34,6 +34,7 @@ struct Routine {
   Word code[];
 };
 INLINE const Routine* routine_of(V unit) { return (Routine*)DATA(V_P(ELEMENT(unit, UNIT_ROUTINE))); }
+INLINE P source_of(V unit) { return V_P(ELEMENT(ELEMENT(unit, UNIT_SOURCE), SOURCE_TEXT)); }
 // The captures of a function. A record is an array with the record around it, and then variables. A hole is one that is not initialized.
 enum { ITS_UNIT, ITS_RECORD, CAPTURES };
 // A frame has the captures that steps.h knows, and then an array. While it is suspended, that has the registers and the position.
@@ -548,9 +549,11 @@ binary: GIVE_OR_THROW(3, ask(OPERATOR, i64_V(*i), x, y));
 }
 }
 
+#include "foreseen.h"
+
 static B dyn_is_atom(V key) { return is_atom(key); }
 static B dyn_is_sloppy_text(V f) {
-  return has_tag(f, FUNCTION_TAG, FUNCTION_TAG) && INFO(f) == &Evaluator::descriptions[Evaluator::FUNCTION].info;
+  return has_tag(f, FUNCTION_TAG, FUNCTION_TAG) && (INFO(f) == &Evaluator::descriptions[Evaluator::FUNCTION].info || is_foreseen_sloppy(f));
 }
 extern "C" const char* Bun__StaticTier__option(size_t);
 // Otherwise every text goes to the engine, which refuses it. Only a program with the system library can have options built in.
@@ -562,6 +565,7 @@ static B dyn_may_evaluate(void) {
 // Runs the unit of a whole text. Its one parameter has the variables around that.
 static V dyn_evaluate(P support, P unit, V self, V around) {
   if (!Evaluator::support) Evaluator::support = P_V(support), Evaluator::describe_forms();
+  if (marks) record_text(Evaluator::source_of(P_V(unit)));
   return Evaluator::run(Evaluator::new_function(P_V(unit), 0), self, 1, &around, 0, nullptr);
 }
 #include "evaluator_source.h"

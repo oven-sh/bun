@@ -83,12 +83,16 @@ enum class Field : uint8_t {
 
 // The message. src/lint/js_plugin/scopes.rs documents the layout.
 struct LintScopes {
-    static constexpr size_t headerWords = 11, scopeWords = 9, variableWords = 8, definitionWords = 7, referenceWords = 6;
+    static constexpr size_t headerWords = 16, scopeWords = 9, variableWords = 8, definitionWords = 7, referenceWords = 6;
 
     uint32_t scopeCount, declaredCount, variableCount, definitionCount, referenceCount, implicitCount;
     // How many of the implicit globals are in `globalScope.implicit`. They come first.
     uint32_t keptImplicitCount;
     uint32_t listed, nodeToScope, declaredVariables;
+    // See `LintGlobalTable::id`.
+    uint64_t globalsId;
+    // `ConfiguredVariables`
+    uint32_t configuredStart, configuredEnd, turnedOff;
     std::span<const uint32_t> scopes, variables, definitions, references, implicit, lists;
 
     auto scope(uint32_t index) const { return scopes.subspan(size_t(index) * scopeWords, scopeWords); }
@@ -143,6 +147,10 @@ struct LintScopes {
         nodeToScope = words[8];
         declaredVariables = words[9];
         keptImplicitCount = words[10];
+        globalsId = words[11] | uint64_t(words[12]) << 32;
+        configuredStart = words[13];
+        configuredEnd = words[14];
+        turnedOff = words[15];
         uint64_t at = headerWords;
         bool fits = true;
         auto part = [&](uint64_t length) {
@@ -213,6 +221,8 @@ struct LintScopes {
                     return false;
             }
         }
+        if (configuredStart > configuredEnd || configuredEnd > lists[scope(0)[6]] || !isListOf(turnedOff, nameCount))
+            return false;
         return isListOf(listed, scopeCount) && isMapOf(nodeToScope, nodeCount, scopeCount) && isMapOf(declaredVariables, nodeCount, variableCount + implicitCount);
     }
 };
@@ -255,6 +265,34 @@ enum Group : uint8_t {
 };
 constexpr std::array<uint32_t, 6> templatesIn { 18, 16, 12, 2, 1, 1 };
 constexpr std::array<uint32_t, 6> firstTemplateIn { 0, 18, 34, 46, 48, 49 };
+
+// What the flags and the settings of a variable say about `field`. Empty: nothing.
+JSValue flagOfVariable(Field field, uint32_t flags, uint32_t settings, JSArray* strings)
+{
+    switch (field) {
+    case Field::Stack:
+        return jsBoolean(flags & isStack);
+    case Field::Tainted:
+        return jsBoolean(flags & isTaintedVariable);
+    case Field::EslintUsed:
+        return jsBoolean(flags & isUsed);
+    case Field::EslintExported:
+        return jsBoolean(true);
+    case Field::EslintImplicitGlobalSetting:
+        return (settings & 3) == 3 ? jsUndefined() : strings->getIndexQuickly(firstSetting + (settings & 3));
+    case Field::EslintExplicitGlobal:
+        // ESLint sets it for the names that it knows. A library of TypeScript isn't among what it knows.
+        return settings & 8 ? jsBoolean(settings & 16) : jsUndefined();
+    case Field::Writeable:
+        return jsBoolean(settings & 4);
+    case Field::IsTypeVariable:
+        return jsBoolean(flags & isType);
+    case Field::IsValueVariable:
+        return jsBoolean(flags & isValue);
+    default:
+        return {};
+    }
+}
 
 StringView wordAt(ASCIILiteral words, uint32_t index)
 {
@@ -490,7 +528,7 @@ public:
     JSMap* setOfGlobalScope() { return m_setOfGlobalScope; }
     JSArray* variablesOfGlobalScope() { return array(m_message.scope(0)[6], m_variables); }
     JSMap* mapOfGlobalScope() { return mapOf(mapStructure, m_message.list(m_message.scope(0)[6])); }
-    // See `LintScopeState::globalSet`.
+    // The others are added later: see `LintScopeState::globalSet`.
     bool leavesGlobalSetEmpty { false };
 
     // Whether every object of the message has a shape.
@@ -801,7 +839,6 @@ private:
         auto it = m_message.variable(index);
         const Shape& shape = variableShapes[it[6] >> 8];
         JSObject* variable = asObject(m_variables->getIndexQuickly(index));
-        uint32_t flags = it[2], settings = it[6];
         for (PropertyOffset offset = 0; offset < static_cast<PropertyOffset>(shape.program.size()); ++offset) {
             JSValue value;
             switch (static_cast<Field>(shape.program[offset])) {
@@ -820,39 +857,13 @@ private:
             case Field::Defs:
                 value = array(it[3], m_definitions);
                 break;
-            case Field::Stack:
-                value = jsBoolean(flags & isStack);
-                break;
-            case Field::Tainted:
-                value = jsBoolean(flags & isTaintedVariable);
-                break;
             case Field::Scope:
                 value = m_scopes->getIndexQuickly(it[1]);
                 break;
-            case Field::EslintUsed:
-                value = jsBoolean(flags & isUsed);
-                break;
-            case Field::EslintExported:
-                value = jsBoolean(true);
-                break;
-            case Field::EslintImplicitGlobalSetting:
-                value = (settings & 3) == 3 ? jsUndefined() : string(firstSetting + (settings & 3));
-                break;
-            case Field::EslintExplicitGlobal:
-                // ESLint sets it for the names that it knows. A library of TypeScript isn't among what it knows.
-                value = settings & 8 ? jsBoolean(settings & 16) : jsUndefined();
-                break;
-            case Field::Writeable:
-                value = jsBoolean(settings & 4);
-                break;
-            case Field::IsTypeVariable:
-                value = jsBoolean(flags & isType);
-                break;
-            case Field::IsValueVariable:
-                value = jsBoolean(flags & isValue);
-                break;
             default:
-                value = shape.like->getDirect(offset);
+                value = flagOfVariable(static_cast<Field>(shape.program[offset]), it[2], it[6], m_strings);
+                if (!value)
+                    value = shape.like->getDirect(offset);
             }
             RETURN_IF_EXCEPTION(scope, void());
             variable->putDirectOffset(m_vm, offset, value);
@@ -1039,207 +1050,381 @@ public:
     PropertyOffset m_variableNameOffset { invalidOffset };
 };
 
-// ───────────── what the libraries of TypeScript define ─────────────
-
-// The name with the number `id`. Null: there's none, or an exception was thrown.
-JSString* libName(JSGlobalObject* globalObject, LintHost* host, uint32_t id)
-{
-    constexpr uint32_t askForName = 17;
-    VM& vm = globalObject->vm();
-    auto& names = host->scopes.libNames;
-    if (id >= names.size())
-        return nullptr;
-    if (!names[id]) {
-        LintSpan answer = Bun__Lint__ask(globalObject, askForName, reinterpret_cast<const uint8_t*>(&id), sizeof(id));
-        names[id].set(vm, host, jsOwnedString(vm, AtomString(std::span { byteCast<Latin1Character>(answer.ptr), answer.len })));
-    }
-    return names[id].get();
-}
-
-// A variable that the libraries define, and that nothing in the file or in the configuration mentions. `entry`: see `LIB_VARIABLES` in
-// src/lint/js_plugin/wire.rs. Null: an exception was thrown.
-JSObject* makeQuietLibVariable(JSGlobalObject* globalObject, LintHost* host, const Shape& shape, JSString* name, uint32_t entry)
-{
-    VM& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    LintScopeState& state = host->scopes;
-    JSFinalObject* variable = JSFinalObject::create(vm, shape.like->structure());
-    for (PropertyOffset offset = 0; offset < static_cast<PropertyOffset>(shape.program.size()); ++offset) {
-        JSValue value;
-        switch (static_cast<Field>(shape.program[offset])) {
-        case Field::Id:
-            value = jsNumber(state.variables->length() + ++state.quietLibVariables);
-            break;
-        case Field::Name:
-            value = name;
-            break;
-        case Field::Defs:
-        case Field::Identifiers:
-        case Field::References:
-            value = constructEmptyArray(globalObject, nullptr);
-            RETURN_IF_EXCEPTION(scope, nullptr);
-            break;
-        case Field::Scope:
-            value = state.globalScope.get();
-            break;
-        case Field::EslintUsed:
-        case Field::Writeable:
-            value = jsBoolean(false);
-            break;
-        case Field::EslintImplicitGlobalSetting:
-            value = state.strings->getIndexQuickly(firstSetting);
-            break;
-        case Field::EslintExplicitGlobal:
-            value = jsUndefined();
-            break;
-        case Field::IsTypeVariable:
-            value = jsBoolean(entry & isType);
-            break;
-        case Field::IsValueVariable:
-            value = jsBoolean(entry & isValue);
-            break;
-        default:
-            value = shape.like->getDirect(offset);
-        }
-        variable->putDirectOffset(vm, offset, value);
-    }
-    return variable;
-}
+// ───────────── the global variables that the file doesn't mention ─────────────
 
 constexpr uint32_t shapeOfLibVariable = 2;
 
-// Makes the rest of them, and puts all into `variables` and `set` of the global scope. typescript-eslint defines what is in the libraries
-// first. It goes by what the host knows: a plugin can have changed the variables, and written to `set`. Returns `variables`, or null if
-// it has been here before or an exception was thrown.
-JSArray* addAllLibVariables(JSGlobalObject* globalObject, LintHost* host)
+LintScopeFlavor flavorOf(LintHost* host)
 {
-    constexpr uint32_t askForAll = 16;
+    return host->isOxlint() ? LintScopeFlavor::Oxlint : host->isEspree() ? LintScopeFlavor::EslintScope
+                                                                         : LintScopeFlavor::TypeScript;
+}
+
+// Asks Rust for the table of the file. False: the answer isn't as expected, or an exception was thrown.
+bool readGlobalTable(JSGlobalObject* globalObject, LintHost* host, LintGlobalTable& table)
+{
+    constexpr uint32_t askForGlobals = 16;
+    constexpr size_t headerWords = 2, entryWords = 3;
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     LintScopeState& state = host->scopes;
-    if (state.hasAllLibVariables)
-        return nullptr;
-    state.hasAllLibVariables = true;
-    LintSpan answer = Bun__Lint__ask(globalObject, askForAll, nullptr, 0);
+    LintSpan answer = Bun__Lint__ask(globalObject, askForGlobals, reinterpret_cast<const uint8_t*>(&state.tableId), sizeof(state.tableId));
     std::span<const uint32_t> words { reinterpret_cast<const uint32_t*>(answer.ptr), answer.len / 4 };
-    Shape shape = shapeIn(globalObject, host, LintScopeFlavor::TypeScript, Variables, shapeOfLibVariable);
-    RETURN_IF_EXCEPTION(scope, nullptr);
-    if (words.size() < 2 || words[1] != words.size() - 2 || reinterpret_cast<uintptr_t>(answer.ptr) % 4 || !shape.like) {
-        throwTypeError(globalObject, scope, "The scopes are not as expected"_s);
-        return nullptr;
+    if (words.size() < headerWords || reinterpret_cast<uintptr_t>(answer.ptr) % 4 || words[0] > words[1] || words[1] > (words.size() - headerWords) / entryWords)
+        return false;
+    uint32_t count = words[1];
+    std::span<const Latin1Character> text { reinterpret_cast<const Latin1Character*>(answer.ptr), answer.len };
+    text = text.subspan((headerWords + count * entryWords) * 4);
+
+    table.names.clear();
+    table.indices.clear();
+    table.kinds.clear();
+    table.kindOf.clear();
+    JSArray* names = tryCreateFilledLintArray(vm, globalObject, count);
+    if (!names) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return false;
     }
-    JSMap* known = state.knownGlobals.get();
-    JSArray* mentioned = state.mentionedGlobals.get();
-    // Those that the file declares, or that only ESLint knows. A name that a library has as well is only among these.
-    HashSet<JSCell*> others;
-    for (unsigned i = 0; i < mentioned->length(); ++i) {
-        if (!state.mentionedAreOfLib[i])
-            others.add(mentioned->getIndexQuickly(i).asCell());
+    table.indices.reserveInitialCapacity(count);
+    table.kindOf.reserveInitialCapacity(count);
+    JSArray* configured = state.configuredNames.get();
+    for (uint32_t i = 0; i < count; ++i) {
+        auto it = words.subspan(headerWords + i * entryWords, entryWords);
+        JSValue name;
+        if (it[0] == none) {
+            // All of these are ASCII.
+            size_t end = WTF::find(text, Latin1Character(0));
+            if (end == notFound)
+                return false;
+            name = jsOwnedString(vm, AtomString(text.first(end)));
+            text = text.subspan(end + 1);
+        } else if (it[0] < configured->length())
+            name = configured->getIndexQuickly(it[0]);
+        if (!name || !name.isString())
+            return false;
+        auto string = asString(name)->value(globalObject);
+        RETURN_IF_EXCEPTION(scope, false);
+        table.indices.set(string, i);
+        names->setIndexQuickly(vm, i, name);
+        LintGlobalTable::Kind kind { it[1], it[2] };
+        size_t known = table.kinds.find(kind);
+        if (known == notFound) {
+            known = table.kinds.size();
+            table.kinds.append(kind);
+        }
+        table.kindOf.append(static_cast<uint32_t>(known));
+    }
+    table.libCount = words[0];
+    table.flavor = flavorOf(host);
+    table.id = state.tableId;
+    table.names.set(vm, host, names);
+    return true;
+}
+
+// Finds `state.table`, and puts the variables that the file mentions into `state.globals`. Null: an exception was thrown.
+LintGlobalTable* globalTableOfFile(JSGlobalObject* globalObject, LintHost* host)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    LintScopeState& state = host->scopes;
+    if (state.table) [[likely]]
+        return state.table;
+    auto isOfFile = [&](const LintGlobalTable& it) { return it.names && it.id == state.tableId && it.flavor == flavorOf(host); };
+    auto known = std::ranges::find_if(state.tables, isOfFile);
+    LintGlobalTable* table = known == state.tables.end() ? nullptr : &*known;
+    if (!table) {
+        table = &state.tables[state.nextTable];
+        bool isRead = readGlobalTable(globalObject, host, *table);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        if (!isRead) {
+            throwTypeError(globalObject, scope, "The scopes are not as expected"_s);
+            return nullptr;
+        }
+        state.nextTable = (state.nextTable + 1) % state.tables.size();
     }
 
-    MarkedArgumentBuffer all, names;
-    for (uint32_t entry : words.subspan(2)) {
-        JSString* name = libName(globalObject, host, entry >> 2);
-        if (!name)
-            continue;
-        JSValue variable = known->get(globalObject, name);
+    {
+        // The collector can be looking at the host.
+        Locker locker { host->cellLock() };
+        state.globals.resize(table->kindOf.size());
+    }
+    auto indexOf = [&](JSValue name) -> std::optional<uint32_t> {
+        auto string = asString(name)->value(globalObject);
+        RETURN_IF_EXCEPTION(scope, std::nullopt);
+        return table->indices.getOptional(string);
+    };
+    for (uint32_t index : state.turnedOff) {
+        auto found = indexOf(state.configuredNames->getIndexQuickly(index));
         RETURN_IF_EXCEPTION(scope, nullptr);
-        if (variable.isUndefined()) {
-            variable = makeQuietLibVariable(globalObject, host, shape, name, entry);
-            RETURN_IF_EXCEPTION(scope, nullptr);
-        } else if (others.contains(variable.asCell()))
-            continue;
-        all.append(variable);
-        names.append(name);
+        if (found)
+            state.globals[*found].set(vm, host, jsNull());
     }
+    // The others are where the file declares them, or its comments.
+    JSArray* mentioned = state.mentionedGlobals.get();
+    state.mentionedAreInTable.fill(false, mentioned->length());
     for (unsigned i = 0; i < mentioned->length(); ++i) {
-        if (state.mentionedAreOfLib[i])
+        JSValue name = state.mentionedNames->getIndexQuickly(i);
+        if (!name.isString())
             continue;
-        all.append(mentioned->getIndexQuickly(i));
-        names.append(state.mentionedNames->getIndexQuickly(i));
+        auto found = indexOf(name);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        if (!found)
+            continue;
+        bool isInTable = *found < table->libCount ? state.mentionedAreOfLib[i] : i >= state.configuredStart && i < state.configuredEnd;
+        state.mentionedAreInTable[i] = isInTable;
+        state.globals[*found].set(vm, host, isInTable ? mentioned->getIndexQuickly(i) : jsNull());
     }
-    JSArray* variables = constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), all);
+    state.table = table;
+    return table;
+}
+
+// Makes the variables that nothing in the file mentions. Those of the same kind only differ in `$id`, in `name` and in their arrays, so
+// each is a copy. A plugin can't run while there is one of these.
+class QuietVariableMaker {
+    WTF_FORBID_HEAP_ALLOCATION;
+
+public:
+    QuietVariableMaker(JSGlobalObject* globalObject, LintHost* host, const LintGlobalTable& table)
+        : m_globalObject(globalObject)
+        , m_vm(globalObject->vm())
+        , m_host(host)
+        , m_state(host->scopes)
+        , m_table(table)
+        , m_firstId(host->scopes.variables->length() + 1)
+    {
+        // Not if a plugin has put an index or an accessor into a prototype of arrays.
+        if (!globalObject->isHavingABadTime()) [[likely]]
+            m_emptyStructure = globalObject->originalArrayStructureForIndexingType(CopyOnWriteArrayWithContiguous);
+        if (!m_state.emptyStorage) [[unlikely]]
+            m_state.emptyStorage.set(m_vm, host, JSCellButterfly::create(m_vm, CopyOnWriteArrayWithContiguous, 0));
+    }
+
+    // Variable `index` of the table, which hasn't been made. Null: an exception was thrown.
+    JSObject* make(uint32_t index)
+    {
+        auto scope = DECLARE_THROW_SCOPE(m_vm);
+        JSFinalObject* like = likeOf(m_table.kindOf[index]);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        std::array<JSArray*, 3> arrays;
+        for (JSArray*& array : arrays) {
+            array = emptyArray();
+            RETURN_IF_EXCEPTION(scope, nullptr);
+        }
+        // Nothing is allocated between here and the last property, so none of them needs a barrier. The fence is for the collector, which can
+        // look at the variable on another thread once it's in `globals`.
+        JSFinalObject* variable = JSFinalObject::createWithButterflyCopyingInlineStorage(m_vm, like->structure(), nullptr, like->inlineStorage());
+        if (isValidOffset(m_id))
+            variable->putDirectWithoutBarrier(m_id, jsNumber(m_firstId + index));
+        variable->putDirectWithoutBarrier(m_name, m_table.names->getIndexQuickly(index));
+        for (size_t i = 0; i < arrays.size(); ++i)
+            variable->putDirectWithoutBarrier(m_arrays[i], arrays[i]);
+        m_vm.mutatorFence();
+        m_state.globals[index].set(m_vm, m_host, variable);
+        return variable;
+    }
+
+private:
+    JSFinalObject* likeOf(uint32_t kind)
+    {
+        auto scope = DECLARE_THROW_SCOPE(m_vm);
+        if (!m_likes) {
+            m_likes = tryCreateFilledLintArray(m_vm, m_globalObject, m_table.kinds.size());
+            if (!m_likes) [[unlikely]] {
+                throwOutOfMemoryError(m_globalObject, scope);
+                return nullptr;
+            }
+        }
+        JSValue known = m_likes->getIndexQuickly(kind);
+        if (known.isCell()) [[likely]]
+            return uncheckedDowncast<JSFinalObject>(known.asCell());
+
+        auto [flags, settings] = m_table.kinds[kind];
+        Shape shape = shapeIn(m_globalObject, m_host, m_table.flavor, Variables, settings >> 8);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        if (!shape.like) {
+            throwTypeError(m_globalObject, scope, "The scopes are not as expected"_s);
+            return nullptr;
+        }
+        JSFinalObject* like = JSFinalObject::create(m_vm, shape.like->structure());
+        // All variables of a flavor have these at the same offsets.
+        size_t arrayCount = 0;
+        for (PropertyOffset offset = 0; offset < static_cast<PropertyOffset>(shape.program.size()); ++offset) {
+            Field field = static_cast<Field>(shape.program[offset]);
+            JSValue value = field == Field::Scope ? m_state.globalScope.get() : flagOfVariable(field, flags, settings, m_state.strings.get());
+            like->putDirectOffset(m_vm, offset, value ? value : shape.like->getDirect(offset));
+            if (field == Field::Id)
+                m_id = offset;
+            else if (field == Field::Name)
+                m_name = offset;
+            else if (field == Field::Defs || field == Field::Identifiers || field == Field::References)
+                m_arrays[arrayCount++] = offset;
+        }
+        m_likes->setIndexQuickly(m_vm, kind, like);
+        return like;
+    }
+
+    // It gets storage of its own when something is written to it.
+    JSArray* emptyArray()
+    {
+        if (!m_emptyStructure) [[unlikely]]
+            return constructEmptyArray(m_globalObject, nullptr);
+        return JSArray::createWithButterfly(m_vm, nullptr, m_emptyStructure, m_state.emptyStorage->toButterfly());
+    }
+
+    JSGlobalObject* m_globalObject;
+    VM& m_vm;
+    LintHost* m_host;
+    LintScopeState& m_state;
+    const LintGlobalTable& m_table;
+    // By the kind: what the variables are copies of. No plugin gets to see it.
+    JSArray* m_likes { nullptr };
+    Structure* m_emptyStructure { nullptr };
+    unsigned m_firstId;
+    PropertyOffset m_id { invalidOffset }, m_name { invalidOffset };
+    std::array<PropertyOffset, 3> m_arrays;
+};
+
+// Makes the variables of the global scope that haven't been made.
+void makeAllGlobals(JSGlobalObject* globalObject, LintHost* host)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    LintGlobalTable* table = globalTableOfFile(globalObject, host);
+    RETURN_IF_EXCEPTION(scope, void());
+    QuietVariableMaker maker(globalObject, host, *table);
+    for (uint32_t i = 0; i < host->scopes.globals.size(); ++i) {
+        if (host->scopes.globals[i])
+            continue;
+        maker.make(i);
+        RETURN_IF_EXCEPTION(scope, void());
+    }
+}
+
+// Calls `visit(name, variable)` for all variables of the global scope, in its order: what the libraries define, what the file declares, what
+// the configuration defines, what the comments define. It goes by what the host knows: a plugin can have changed the variables, and
+// written to `variables` and `set`. All of them have been made.
+template<typename Visit>
+void forEachGlobal(const LintScopeState& state, const Visit& visit)
+{
+    auto visitTable = [&](size_t from, size_t to) {
+        for (size_t i = from; i < to; ++i) {
+            JSValue variable = state.globals[i].get();
+            if (!variable.isNull())
+                visit(state.table->names->getIndexQuickly(i), variable);
+        }
+    };
+    auto visitMentioned = [&](unsigned from, unsigned to) {
+        for (unsigned i = from; i < to; ++i) {
+            if (!state.mentionedAreInTable[i])
+                visit(state.mentionedNames->getIndexQuickly(i), state.mentionedGlobals->getIndexQuickly(i));
+        }
+    };
+    visitTable(0, state.table->libCount);
+    visitMentioned(0, state.configuredStart);
+    visitTable(state.table->libCount, state.globals.size());
+    visitMentioned(state.configuredStart, state.mentionedGlobals->length());
+}
+
+// `variables` of the global scope. Null: an exception was thrown.
+JSArray* allGlobals(JSGlobalObject* globalObject, LintHost* host)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    makeAllGlobals(globalObject, host);
     RETURN_IF_EXCEPTION(scope, nullptr);
+    unsigned length = 0;
+    forEachGlobal(host->scopes, [&](JSValue, JSValue) { ++length; });
+    ObjectInitializationScope initializationScope(vm);
+    Structure* structure = globalObject->arrayStructureForIndexingTypeDuringAllocation(ArrayWithContiguous);
+    JSArray* all = JSArray::tryCreateUninitializedRestricted(initializationScope, structure, length);
+    if (!all) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return nullptr;
+    }
+    unsigned at = 0;
+    forEachGlobal(host->scopes, [&](JSValue, JSValue variable) { all->initializeIndexWithoutBarrier(initializationScope, at++, variable, structure->indexingType()); });
+    return all;
+}
+
+// Puts all variables into `set` of the global scope, the first time.
+void fillGlobalSet(JSGlobalObject* globalObject, LintHost* host)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    LintScopeState& state = host->scopes;
+    if (!state.fillsGlobalSet)
+        return;
+    makeAllGlobals(globalObject, host);
+    RETURN_IF_EXCEPTION(scope, void());
+    state.fillsGlobalSet = false;
     // `GlobalSet` in scope.js comes here before it writes. Only `Map.prototype.set.call(set, ..)` has put something there earlier, which stays.
     JSMap* set = state.globalSet.get();
     bool isEmpty = !set->size();
-    for (size_t i = 0; i < all.size(); ++i) {
+    forEachGlobal(state, [&](JSValue name, JSValue variable) {
+        if (scope.exception()) [[unlikely]]
+            return;
         if (!isEmpty) [[unlikely]] {
-            bool has = set->has(globalObject, names.at(i));
-            RETURN_IF_EXCEPTION(scope, nullptr);
+            bool has = set->has(globalObject, name);
+            RETURN_IF_EXCEPTION(scope, void());
             if (has)
-                continue;
+                return;
         }
-        setInMap(globalObject, set, names.at(i), all.at(i));
-        RETURN_IF_EXCEPTION(scope, nullptr);
-    }
-    lintReplaceCustomValue(vm, host, state.globalScope.get(), Identifier::fromString(vm, "variables"_s), variables);
-    return variables;
+        setInMap(globalObject, set, name, variable);
+    });
 }
 
-JSC_DEFINE_CUSTOM_GETTER(lintLazyVariablesOfGlobalScope, (JSGlobalObject*, EncodedJSValue thisValue, PropertyName))
+JSC_DEFINE_CUSTOM_GETTER(lintLazyVariablesOfGlobalScope, (JSGlobalObject*, EncodedJSValue thisValue, PropertyName name))
 {
     JSGlobalObject* globalObject = LintHost::realmOfHolder(thisValue);
     if (!globalObject) [[unlikely]]
         return JSValue::encode(jsUndefined());
-    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
     LintHost* host = LintHost::from(globalObject);
     // That of a file that is done.
     if (JSValue::decode(thisValue) != JSValue(host->scopes.globalScope.get()))
         return JSValue::encode(jsUndefined());
-    JSArray* variables = addAllLibVariables(globalObject, host);
+    JSArray* variables = allGlobals(globalObject, host);
     RETURN_IF_EXCEPTION(scope, {});
-    return JSValue::encode(variables ? JSValue(variables) : jsUndefined());
+    lintReplaceCustomValue(vm, host, host->scopes.globalScope.get(), name, variables);
+    return JSValue::encode(variables);
 }
 
 } // namespace
 
-// `addLibVariables(set)`: see `addAllLibVariables`. `set`: that of the global scope. A plugin can have kept that of another file.
-JSC_DEFINE_HOST_FUNCTION(jsLintAddLibVariables, (JSGlobalObject * globalObject, CallFrame* callFrame))
+// `addGlobalVariables(set)`: see `fillGlobalSet`. `set`: that of the global scope. A plugin can have kept that of another file.
+JSC_DEFINE_HOST_FUNCTION(jsLintAddGlobalVariables, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     LintHost* host = LintHost::from(globalObject);
     if (callFrame->argument(0) == JSValue(host->scopes.globalSet.get()))
-        addAllLibVariables(globalObject, host);
+        fillGlobalSet(globalObject, host);
     return JSValue::encode(jsUndefined());
 }
 
-// `globalVariable(name, set)`: the variable `name` of the global scope, as long as not all of them are in its `set`. One that the libraries of
-// TypeScript define and nothing mentions is made. `undefined`: there's none, or all are in `set`.
+// `globalVariable(name, set)`: the variable `name` of the global scope, as long as not all of them are in its `set`. One that nothing
+// mentions is made. `undefined`: there's none, or all are in `set`.
 JSC_DEFINE_HOST_FUNCTION(jsLintGlobalVariable, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    constexpr uint32_t askForOne = 18;
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     LintHost* host = LintHost::from(globalObject);
     LintScopeState& state = host->scopes;
     JSValue name = callFrame->argument(0);
-    if (state.hasAllLibVariables || !name.isString() || callFrame->argument(1) != JSValue(state.globalSet.get()))
+    if (!state.fillsGlobalSet || !name.isString() || callFrame->argument(1) != JSValue(state.globalSet.get()))
         return JSValue::encode(jsUndefined());
-    JSValue made = state.knownGlobals->get(globalObject, name);
+    JSValue known = state.knownGlobals->get(globalObject, name);
     RETURN_IF_EXCEPTION(scope, {});
-    if (!made.isUndefined())
-        return JSValue::encode(made);
+    if (!known.isUndefined())
+        return JSValue::encode(known);
     auto text = asString(name)->value(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    // All of the names are ASCII.
-    if (!text->is8Bit() || !text->containsOnlyASCII())
-        return JSValue::encode(jsUndefined());
-    auto bytes = text->span8();
-    LintSpan answer = Bun__Lint__ask(globalObject, askForOne, byteCast<uint8_t>(bytes.data()), bytes.size());
-    if (answer.len != 4)
-        return JSValue::encode(jsUndefined());
-    uint32_t entry;
-    memcpy(&entry, answer.ptr, 4);
-    Shape shape = shapeIn(globalObject, host, LintScopeFlavor::TypeScript, Variables, shapeOfLibVariable);
+    LintGlobalTable* table = globalTableOfFile(globalObject, host);
     RETURN_IF_EXCEPTION(scope, {});
-    JSString* known = libName(globalObject, host, entry >> 2);
-    if (!shape.like || !known)
+    auto index = table->indices.getOptional(text);
+    if (!index)
         return JSValue::encode(jsUndefined());
-    JSObject* variable = makeQuietLibVariable(globalObject, host, shape, known, entry);
-    RETURN_IF_EXCEPTION(scope, {});
-    setInMap(globalObject, state.knownGlobals.get(), known, variable);
-    RETURN_IF_EXCEPTION(scope, {});
-    return JSValue::encode(variable);
+    JSValue variable = state.globals[*index].get();
+    if (variable)
+        return JSValue::encode(variable.isNull() ? jsUndefined() : variable);
+    RELEASE_AND_RETURN(scope, JSValue::encode(QuietVariableMaker(globalObject, host, *table).make(*index)));
 }
 
 // `scopes(classes, names, wantsFlags)` asks Rust for the scopes of the file that's being linted, whose nodes have been made, and returns
@@ -1249,7 +1434,7 @@ JSC_DEFINE_HOST_FUNCTION(jsLintGlobalVariable, (JSGlobalObject * globalObject, C
 // `classes`: `[scopes, Variable, ImplicitLibVariable, definitions, Reference, globalSet]`, those of the scopes by the `ScopeKind` and those
 // of the definitions by the `DeclarationKind`, and an empty `set` for the global scope. It has to be the same array each time.
 // `names`: the configured globals.
-// With typescript-eslint under ESLint `set` of the global scope is empty: see `globalVariable` and `addLibVariables`.
+// With typescript-eslint under ESLint `set` of the global scope is empty: see `globalVariable` and `addGlobalVariables`.
 JSC_DEFINE_HOST_FUNCTION(jsLintScopes, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     VM& vm = globalObject->vm();
@@ -1290,20 +1475,11 @@ JSC_DEFINE_HOST_FUNCTION(jsLintScopes, (JSGlobalObject * globalObject, CallFrame
         return outOfStep();
     LintScopeMaker maker(globalObject, message, nodes, names, strings, text);
 
-    LintScopeFlavor flavor = host->isOxlint() ? LintScopeFlavor::Oxlint : host->isEspree() ? LintScopeFlavor::EslintScope
-                                                                                           : LintScopeFlavor::TypeScript;
-    // oxlint has no libraries.
-    bool makesLibVariables = flavor == LintScopeFlavor::TypeScript;
-    if (makesLibVariables && !host->scopes.lazyVariables) {
-        constexpr uint32_t askForAll = 16;
-        LintSpan libs = Bun__Lint__ask(globalObject, askForAll, nullptr, 0);
-        if (libs.len < 8 || reinterpret_cast<uintptr_t>(libs.ptr) % 4)
-            return outOfStep();
+    LintScopeFlavor flavor = flavorOf(host);
+    // oxlint defines all of them for each file.
+    bool hasGlobalTable = flavor != LintScopeFlavor::Oxlint;
+    if (!host->scopes.lazyVariables)
         host->scopes.lazyVariables.set(vm, host, CustomGetterSetter::create(vm, lintLazyVariablesOfGlobalScope, nullptr));
-        // The collector can be looking at the host.
-        Locker locker { host->cellLock() };
-        host->scopes.libNames.grow(*reinterpret_cast<const uint32_t*>(libs.ptr));
-    }
     LintScopeLayout& known = host->scopes.layoutOf(flavor);
     if (!known.classes)
         known.classes.set(vm, host, layout);
@@ -1325,7 +1501,7 @@ JSC_DEFINE_HOST_FUNCTION(jsLintScopes, (JSGlobalObject * globalObject, CallFrame
     maker.mapStructure = globalObject->mapStructure();
     maker.weakMapStructure = globalObject->weakMapStructure();
     maker.globalSetStructure = globalSet->structure();
-    maker.leavesGlobalSetEmpty = makesLibVariables;
+    maker.leavesGlobalSetEmpty = hasGlobalTable;
 
     JSValue result = maker.make();
     RETURN_IF_EXCEPTION(scope, {});
@@ -1338,7 +1514,7 @@ JSC_DEFINE_HOST_FUNCTION(jsLintScopes, (JSGlobalObject * globalObject, CallFrame
     host->scopes.variables.set(vm, host, variables);
     host->scopes.variableWords = message.variables;
     host->scopes.declaredCount = message.declaredCount;
-    if (makesLibVariables) {
+    if (hasGlobalTable) {
         // No plugin has seen the variables yet, so they are as they were made.
         auto ofGlobalScope = message.list(message.scope(0)[6]);
         JSArray* mentioned = maker.variablesOfGlobalScope();
@@ -1350,12 +1526,25 @@ JSC_DEFINE_HOST_FUNCTION(jsLintScopes, (JSGlobalObject * globalObject, CallFrame
         JSArray* mentionedNames = constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), namesOfMentioned);
         RETURN_IF_EXCEPTION(scope, {});
         host->scopes.mentionedNames.set(vm, host, mentionedNames);
+        host->scopes.configuredStart = message.configuredStart;
+        host->scopes.configuredEnd = message.configuredEnd;
+        host->scopes.turnedOff = message.list(message.turnedOff);
+        host->scopes.configuredNames.set(vm, host, names);
+        host->scopes.tableId = message.globalsId;
         host->scopes.mentionedAreOfLib = Vector<bool>(ofGlobalScope.size(), [&](size_t i) { return (message.variable(ofGlobalScope[i])[6] >> 8 & shapeOfLibVariable) != 0; });
         JSMap* knownGlobals = maker.mapOfGlobalScope();
         RETURN_IF_EXCEPTION(scope, {});
         host->scopes.knownGlobals.set(vm, host, knownGlobals);
         host->scopes.globalSet.set(vm, host, maker.setOfGlobalScope());
-        host->scopes.hasAllLibVariables = false;
+        host->scopes.fillsGlobalSet = true;
+        // `eslint-scope` has a plain `Map`, which can't make anything on demand.
+        if (flavor == LintScopeFlavor::EslintScope) {
+            fillGlobalSet(globalObject, host);
+            RETURN_IF_EXCEPTION(scope, {});
+            JSArray* all = allGlobals(globalObject, host);
+            RETURN_IF_EXCEPTION(scope, {});
+            globalScope->putDirect(vm, Identifier::fromString(vm, "variables"_s), all);
+        }
     }
 
     // The program needs none of the objects by their numbers.
@@ -1431,7 +1620,7 @@ void addLintScopeFunctions(JSGlobalObject* globalObject, JSObject* native)
 {
     addLintFunction(globalObject, native, "scopes"_s, 3, jsLintScopes);
     addLintFunction(globalObject, native, "globalVariable"_s, 2, jsLintGlobalVariable);
-    addLintFunction(globalObject, native, "addLibVariables"_s, 0, jsLintAddLibVariables);
+    addLintFunction(globalObject, native, "addGlobalVariables"_s, 1, jsLintAddGlobalVariables);
     addLintFunction(globalObject, native, "usedVariables"_s, 0, jsLintUsedVariables);
     addLintFunction(globalObject, native, "setScopeManager"_s, 1, jsLintSetScopeManager);
 }

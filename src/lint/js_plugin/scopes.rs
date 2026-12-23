@@ -15,7 +15,7 @@
 //!
 //! | Part | Words |
 //! | --- | --- |
-//! | header | counts of scopes, declared variables, all variables, definitions, references and implicit globals, the length of the lists, the list `scopeManager.scopes`, two maps, from a block to its scopes and from a node to the variables it declares, then how many of the implicit globals are in `globalScope.implicit` |
+//! | header | counts of scopes, declared variables, all variables, definitions, references and implicit globals, the length of the lists, the list `scopeManager.scopes`, two maps, from a block to its scopes and from a node to the variables it declares, how many of the implicit globals are in `globalScope.implicit`, then the two halves of [`globals_id`] and the fields of [`ConfiguredVariables`] |
 //! | scopes | 9 each: [`ScopeKind`] with flags from bit 8 on, block, upper scope, variable scope, then the lists of the variables in `taints`, `childScopes`, `variables`, `references`, `through` |
 //! | variables | 8 each: name, scope, flags, the lists `defs`, `references` and `identifiers`, what ESLint sets on a global with the shape above bit 8, the list of start offsets of the `/* global */` comments |
 //! | definitions | 7 each: [`DeclarationKind`], name, node, parent, index, flags, `kind` |
@@ -28,6 +28,12 @@
 //! globals are numbered after all variables.
 //!
 //! A name is a number with a tag in its low 2 bits. See [`Name`].
+//!
+//! # The other globals
+//!
+//! TypeScript's libraries and the config can define thousands of globals, and most files mention a few of them. Only
+//! those are in the message. The program gets the whole list once from [`write_globals`], and makes the others when a
+//! plugin asks for them.
 
 pub(super) mod svelte;
 
@@ -37,7 +43,7 @@ use super::wire::{self, push_list};
 use crate::ast::svelte::{RUNES, SVELTE_GLOBALS};
 use crate::ast::{File, Node};
 use crate::estree::{Dialect, Field, NodeType, VNode, Value};
-use crate::language::{Global, SourceType, Tool};
+use crate::language::{Global, LanguageOptions, SourceType, Tool};
 use crate::linter::globals::LibDefinition;
 use crate::semantic::{Declaration, DeclarationKind, Reference, ReferenceFlags, Scope, ScopeKind};
 use crate::span::Span;
@@ -46,7 +52,7 @@ use crate::utils::sort;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 
-const HEADER: usize = 11;
+const HEADER: usize = 16;
 const NONE: u32 = u32::MAX;
 
 /// Variable flags.
@@ -1400,6 +1406,47 @@ impl<'t, 'a> Builder<'t, 'a> {
     }
 }
 
+/// The global scope while the variables that the file doesn't declare are added to it.
+struct GlobalScope<'s, 't> {
+    /// The variables of all scopes.
+    all: &'s mut Vec<VariableRecord<'t>>,
+    /// The indices of its own.
+    variables: &'s mut Vec<u32>,
+    by_name: FxHashMap<&'t [u8], u32>,
+    end_definition: u32,
+}
+
+impl<'t> GlobalScope<'_, 't> {
+    /// Adds the variable `text`, unless there is one. Returns its index.
+    fn define(&mut self, text: &'t [u8], name: Name, flags: u32) -> u32 {
+        *self.by_name.entry(text).or_insert_with(|| {
+            let variable = self.all.len() as u32;
+            self.variables.push(variable);
+            self.all.push(VariableRecord {
+                name,
+                text,
+                scope: 0,
+                flags,
+                first_definition: self.end_definition,
+                end_definition: self.end_definition,
+                settings: 0,
+                comments: 0,
+            });
+            variable
+        })
+    }
+}
+
+/// Which of the global scope's variables are there because the config defines them.
+#[derive(Default)]
+struct ConfiguredVariables {
+    /// They are `start..end` in the scope's list, in the config's order.
+    start: u32,
+    end: u32,
+    /// A list of the configured globals that the file's comments turn off, by index.
+    turned_off: u32,
+}
+
 /// The settings ESLint puts on a global-scope variable.
 struct GlobalSetting {
     variable: u32,
@@ -1414,90 +1461,27 @@ pub(super) struct ConfiguredGlobals {
     /// In key order.
     list: Vec<(Box<[u8]>, Global)>,
     index_of: FxHashMap<Box<[u8]>, usize>,
-    /// For each: [`IS_IN_LIB`] with [`IS_TYPE`] and [`IS_VALUE`] if a TypeScript library defines it too.
-    lib_flags: Vec<u32>,
-    /// For each one, its index among the globals the program gets, which are the config's, or [`NONE`].
-    original: Vec<u32>,
+    /// Of `list`.
+    hash: u64,
 }
 
 impl ConfiguredGlobals {
-    /// `libs` is what TypeScript's libraries define: the name, whether it's a type, whether it's a value.
-    pub(super) fn new<'n>(
-        list: Vec<(Box<[u8]>, Global)>,
-        libs: impl Iterator<Item = (&'n [u8], bool, bool)>,
-    ) -> ConfiguredGlobals {
-        let index_of: FxHashMap<Box<[u8]>, usize> =
-            list.iter().map(|it| it.0.clone()).zip(0..).collect();
-        let mut lib_flags = vec![0; list.len()];
-        for (name, is_type, is_value) in libs {
-            if let Some(&index) = index_of.get(name) {
-                lib_flags[index] =
-                    IS_IN_LIB | (u32::from(is_type) * IS_TYPE) | (u32::from(is_value) * IS_VALUE);
-            }
+    pub(super) fn new(list: Vec<(Box<[u8]>, Global)>) -> ConfiguredGlobals {
+        let mut bytes = Vec::new();
+        for (name, setting) in &list {
+            bytes.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(name);
+            bytes.push(setting_bits(*setting) as u8);
         }
         ConfiguredGlobals {
-            original: (0..list.len() as u32).collect(),
+            hash: bun_wyhash::hash(&bytes),
+            index_of: list.iter().map(|it| it.0.clone()).zip(0..).collect(),
             list,
-            index_of,
-            lib_flags,
         }
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &(Box<[u8]>, Global)> {
         self.list.iter()
-    }
-
-    /// With `first` before the others, read-only, unless they're among them: what svelte-eslint-parser adds to a
-    /// component's global scope before ESLint adds the configured globals (`addGlobalVariables`).
-    fn with_first(&self, first: &[&[u8]]) -> ConfiguredGlobals {
-        let mut list: Vec<(Box<[u8]>, Global)> = Vec::new();
-        let (mut lib_flags, mut original) = (Vec::new(), Vec::new());
-        for name in first {
-            let at = self.index_of(name);
-            let setting = at
-                .and_then(|it| self.list.get(it))
-                .map_or(Global::Readonly, |it| it.1);
-            list.push(((*name).into(), setting));
-            lib_flags.push(
-                at.and_then(|it| self.lib_flags.get(it))
-                    .copied()
-                    .unwrap_or(0),
-            );
-            original.push(
-                at.and_then(|it| self.original.get(it))
-                    .copied()
-                    .unwrap_or(NONE),
-            );
-        }
-        let others = (self.list.iter().zip(&self.lib_flags).zip(&self.original))
-            .filter(|((it, _), _)| !first.contains(&&it.0[..]));
-        for ((it, &flags), &at) in others {
-            list.push(it.clone());
-            lib_flags.push(flags);
-            original.push(at);
-        }
-        let index_of = list.iter().map(|it| it.0.clone()).zip(0..).collect();
-        ConfiguredGlobals {
-            list,
-            index_of,
-            lib_flags,
-            original,
-        }
-    }
-
-    /// The name of the global at `index` for the program: its index among the configured globals it gets, or its UTF-16
-    /// code units in `lists` if it's not among them.
-    fn name_of(&self, index: usize, lists: &mut Vec<u32>) -> Name {
-        match self.original.get(index).copied() {
-            Some(at) if at != NONE => Name::Configured(at),
-            _ => {
-                let name = self.list.get(index).map_or(&[][..], |it| &it.0[..]);
-                let units: Vec<u32> = (bun_core::strings::wtf8_to_utf16(name).iter())
-                    .map(|&it| u32::from(it))
-                    .collect();
-                Name::Units(push_list(lists, &units))
-            }
-        }
     }
 
     fn index_of(&self, name: &[u8]) -> Option<usize> {
@@ -1530,6 +1514,27 @@ impl<'t> GlobalNames<'t> {
     }
 }
 
+/// [`IS_IN_LIB`] with [`IS_TYPE`] and [`IS_VALUE`] if a TypeScript library defines `name`, or 0.
+fn lib_flags(language: &LanguageOptions, name: &[u8]) -> u32 {
+    language
+        .lib_variable(name)
+        .map_or(0, |(is_type, is_value)| {
+            IS_IN_LIB | (u32::from(is_type) * IS_TYPE) | (u32::from(is_value) * IS_VALUE)
+        })
+}
+
+/// The UTF-16 code units of `name`.
+fn units_of(name: &[u8]) -> Vec<u32> {
+    (bun_core::strings::wtf8_to_utf16(name).iter())
+        .map(|&it| u32::from(it))
+        .collect()
+}
+
+/// What ESLint sets on a global that the config defines as `implicit`, if the file ends up with `setting`.
+fn configured_bits(implicit: Global, setting: Global) -> u32 {
+    setting_bits(implicit) | IS_LISTED | (u32::from(setting == Global::Writable) * IS_WRITEABLE)
+}
+
 fn setting_bits(setting: Global) -> u32 {
     match setting {
         Global::Readonly => 0,
@@ -1540,144 +1545,141 @@ fn setting_bits(setting: Global) -> u32 {
 
 impl<'t, 'a> Builder<'t, 'a> {
     /// ESLint's `addDeclaredGlobals`. Adds the globals that the file doesn't declare to `variables`, the global scope's
-    /// variables. These are the TypeScript library globals that the file refers to, the config's globals and those from
-    /// `/* global */` comments. Resolves the references to them.
+    /// variables. These are the TypeScript library globals that the file refers to, `parser_globals`, the config's
+    /// globals that the file or its comments mention, and those that only comments define. Resolves the references to
+    /// them.
+    ///
+    /// The other globals of the libraries and the config are the same for many files: see [`write_globals`].
     fn add_globals(
         &mut self,
         file: &'a File<'a>,
         offsets: &Units,
         configured: &'t ConfiguredGlobals,
-        parser_globals: &[&[u8]],
+        parser_globals: &[&'static [u8]],
         variables: &mut Vec<u32>,
-    ) {
+    ) -> ConfiguredVariables {
         if self.tool == Tool::Oxlint {
-            return self.add_oxlint_globals(configured, variables);
+            self.add_oxlint_globals(configured, variables);
+            return ConfiguredVariables::default();
         }
-        // Each name's variable so far. Configured names are found by index, so a file only hashes the names that it
-        // mentions.
-        let mut named = GlobalNames {
-            configured,
-            by_configured_index: vec![NONE; configured.list.len()],
-            others: FxHashMap::default(),
+        let mut global = GlobalScope {
+            by_name: (variables.iter())
+                .map(|&it| (self.variables[it as usize].text, it))
+                .collect(),
+            variables,
+            all: &mut self.variables,
+            end_definition: self.definitions.len() as u32,
         };
-        for &variable in variables.iter() {
-            *named.slot(self.variables[variable as usize].text) = variable;
-        }
-        // The flags of the referenced globals, found the same way.
-        let mut flags_of = GlobalNames {
-            configured,
-            by_configured_index: vec![0; configured.list.len()],
-            others: FxHashMap::default(),
+        // The flags of the referenced globals.
+        let referenced: FxHashMap<&[u8], u32> = (self.referenced_globals.iter())
+            .map(|&(reference, flags)| (self.references[reference as usize].name, flags))
+            .collect();
+        let flags_of = |name: &[u8]| {
+            referenced.get(name).copied().unwrap_or(0) | lib_flags(file.language(), name)
         };
-        for &(reference, flags) in &self.referenced_globals {
-            *flags_of.slot(self.references[reference as usize].name) = flags;
-        }
-        let mut comment_of = vec![None; configured.list.len()];
-        for comment in file.globals_in_comments() {
-            if let Some(index) = configured.index_of(&comment.name) {
-                comment_of[index] = Some(comment);
-            }
-        }
+        // The indices of the configured globals that the file declares, refers to or has in a comment.
+        let to_globals = (self.references.iter()).filter(|it| it.flags & TO_GLOBAL != 0);
+        let mut mentioned: Vec<usize> = (global.by_name.keys().copied())
+            .chain(to_globals.map(|it| it.name))
+            .chain(file.globals_in_comments().iter().map(|it| &it.name[..]))
+            .filter(|name| !parser_globals.contains(name))
+            .filter_map(|name| configured.index_of(name))
+            .collect();
+        sort::sort_unstable(&mut mentioned);
+        mentioned.dedup();
 
-        let end_definition = self.definitions.len() as u32;
-        let all = &mut self.variables;
-        let mut define = |slot: &mut u32, text: &'t [u8], name: Name, flags: u32| {
-            if *slot == NONE {
-                *slot = all.len() as u32;
-                variables.push(*slot);
-                all.push(VariableRecord {
-                    name,
-                    text,
-                    scope: 0,
-                    flags,
-                    first_definition: end_definition,
-                    end_definition,
-                    settings: 0,
-                    comments: 0,
-                });
-            }
-            *slot
-        };
-
-        let mut settings = Vec::with_capacity(configured.list.len());
+        let mut settings = Vec::new();
         for &(reference, flags) in &self.referenced_globals {
             if flags & IS_CONFIGURED == 0 {
                 let ReferenceRecord {
                     identifier, name, ..
                 } = self.references[reference as usize];
                 settings.push(GlobalSetting {
-                    variable: define(named.slot(name), name, Name::Node(identifier), flags),
+                    variable: global.define(name, Name::Node(identifier), flags),
                     bits: setting_bits(Global::Readonly),
                     comments: 0,
                 });
             }
         }
         let lists = &mut self.lists;
-        // A configured "off" does not remove a variable that the parser already injected.
-        for name in parser_globals {
-            let Some(index) = configured.index_of(name) else {
-                continue;
-            };
-            define(
-                &mut named.by_configured_index[index],
-                &configured.list[index].0,
-                configured.name_of(index, lists),
-                flags_of.by_configured_index[index] | configured.lib_flags[index],
-            );
-        }
         let starts_of = |comments: &[Span]| -> Vec<u32> {
             comments
                 .iter()
                 .map(|it| offsets.to_utf16(it.start))
                 .collect()
         };
-        for (index, (name, implicit)) in configured.list.iter().enumerate() {
-            let comment = comment_of[index];
-            let setting = comment.map_or(*implicit, |it| it.setting);
-            if setting == Global::Off {
-                continue;
-            }
-            let (slot, flags) = (
-                &mut named.by_configured_index[index],
-                flags_of.by_configured_index[index] | configured.lib_flags[index],
-            );
-            let variable = define(slot, name, configured.name_of(index, lists), flags);
-            // What svelte-eslint-parser adds isn't an ESLint global, unless the config names it too.
-            if configured.original.get(index) == Some(&NONE) {
-                continue;
-            }
-            settings.push(GlobalSetting {
-                variable,
-                bits: setting_bits(*implicit)
-                    | IS_LISTED
-                    | (u32::from(setting == Global::Writable) * IS_WRITEABLE)
-                    | (u32::from(comment.is_some()) * IS_EXPLICIT),
-                comments: comment.map_or(0, |it| push_list(lists, &starts_of(&it.comments))),
-            });
-        }
-        // ESLint 8 counts the variables that `/* eslint-env */` comments define as configured globals.
-        for (name, implicit) in file.globals_of_environments_in_comments() {
+        // The bits and comments of a configured global. `None` if it's off.
+        let configure = |name: &[u8], implicit: Global, lists: &mut Vec<u32>| {
             let comment = file.global_in_comments(name);
             let setting = comment.map_or(implicit, |it| it.setting);
-            if configured.index_of(name).is_some() || setting == Global::Off {
+            (setting != Global::Off).then(|| {
+                (
+                    configured_bits(implicit, setting)
+                        | (u32::from(comment.is_some()) * IS_EXPLICIT),
+                    comment.map_or(0, |it| push_list(lists, &starts_of(&it.comments))),
+                )
+            })
+        };
+        // A configured "off" does not remove a variable that the parser already injected. What svelte-eslint-parser adds
+        // isn't an ESLint global, unless the config names it too.
+        for &name in parser_globals {
+            let index = configured.index_of(name);
+            let source = match index {
+                Some(index) => Name::Configured(index as u32),
+                None => Name::Units(push_list(lists, &units_of(name))),
+            };
+            let variable = global.define(name, source, flags_of(name));
+            let setting = index.and_then(|it| configure(name, configured.list[it].1, lists));
+            if let Some((bits, comments)) = setting {
+                settings.push(GlobalSetting {
+                    variable,
+                    bits,
+                    comments,
+                });
+            }
+        }
+        let start = global.variables.len() as u32;
+        let mut turned_off = Vec::new();
+        for index in mentioned {
+            let (name, implicit) = &configured.list[index];
+            let (source, flags) = (Name::Configured(index as u32), flags_of(name));
+            match configure(name, *implicit, lists) {
+                Some((bits, comments)) => settings.push(GlobalSetting {
+                    variable: global.define(name, source, flags),
+                    bits,
+                    comments,
+                }),
+                // The library's variable stays, without what the config sets.
+                None if self.dialect == Dialect::TypeScript && flags & IS_IN_LIB != 0 => {
+                    global.define(name, source, flags);
+                }
+                None => turned_off.push(index as u32),
+            }
+        }
+        let configured_variables = ConfiguredVariables {
+            start,
+            end: global.variables.len() as u32,
+            turned_off: push_list(lists, &turned_off),
+        };
+        let is_configured =
+            |name: &[u8]| configured.index_of(name).is_some() || parser_globals.contains(&name);
+        // ESLint 8 counts the variables that `/* eslint-env */` comments define as configured globals.
+        for (name, implicit) in file.globals_of_environments_in_comments() {
+            if is_configured(name) {
                 continue;
             }
-            let units: Vec<u32> = (bun_core::strings::wtf8_to_utf16(name).iter())
-                .map(|&it| u32::from(it))
-                .collect();
-            let units_name = Name::Units(push_list(lists, &units));
-            let flags = flags_of.get(name).unwrap_or(0);
-            settings.push(GlobalSetting {
-                variable: define(named.slot(name), name, units_name, flags),
-                bits: setting_bits(implicit)
-                    | IS_LISTED
-                    | (u32::from(setting == Global::Writable) * IS_WRITEABLE)
-                    | (u32::from(comment.is_some()) * IS_EXPLICIT),
-                comments: comment.map_or(0, |it| push_list(lists, &starts_of(&it.comments))),
-            });
+            if let Some((bits, comments)) = configure(name, implicit, lists) {
+                let source = Name::Units(push_list(lists, &units_of(name)));
+                let flags = referenced.get(name).copied().unwrap_or(0);
+                settings.push(GlobalSetting {
+                    variable: global.define(name, source, flags),
+                    bits,
+                    comments,
+                });
+            }
         }
         for comment in file.globals_in_comments() {
-            let is_configured = configured.index_of(&comment.name).is_some()
+            let is_configured = is_configured(&comment.name)
                 || (file.global_of_environment_in_comments(&comment.name)).is_some();
             if is_configured || comment.setting == Global::Off {
                 continue;
@@ -1687,10 +1689,10 @@ impl<'t, 'a> Builder<'t, 'a> {
             });
             let comments = push_list(lists, &starts_of(&comment.comments));
             let text = [offsets.to_utf16(span.start), offsets.to_utf16(span.end)];
-            let name = Name::Text(push_list(lists, &text));
-            let flags = flags_of.get(&comment.name).unwrap_or(0);
+            let source = Name::Text(push_list(lists, &text));
+            let flags = referenced.get(&comment.name[..]).copied().unwrap_or(0);
             settings.push(GlobalSetting {
-                variable: define(named.slot(&comment.name), &comment.name, name, flags),
+                variable: global.define(&comment.name, source, flags),
                 bits: SETTING_UNDEFINED
                     | IS_LISTED
                     | IS_EXPLICIT
@@ -1699,9 +1701,10 @@ impl<'t, 'a> Builder<'t, 'a> {
             });
         }
 
+        let by_name = global.by_name;
         for reference in &mut self.references {
             if reference.variable == NONE && reference.flags & TO_GLOBAL != 0 {
-                reference.variable = named.get(reference.name).unwrap_or(NONE);
+                reference.variable = by_name.get(reference.name).copied().unwrap_or(NONE);
             }
         }
         for it in settings {
@@ -1709,6 +1712,7 @@ impl<'t, 'a> Builder<'t, 'a> {
             variable.settings = it.bits | HAS_SETTING;
             variable.comments = it.comments;
         }
+        configured_variables
     }
 
     /// oxlint's `addGlobals`. typescript-eslint has no libraries there, so the only thing it defines by itself is
@@ -2095,6 +2099,54 @@ impl Builder<'_, '_> {
     }
 }
 
+/// Identifies what [`write_globals`] answers for `file` among the files with its [`Dialect`]. Many configs of a run have
+/// the same globals.
+fn globals_id(file: &File<'_>, configured: &ConfiguredGlobals) -> u64 {
+    let hashes = [configured.hash, file.language().libs_hash()];
+    bun_wyhash::hash(hashes.map(u64::to_le_bytes).as_flattened())
+}
+
+/// Appends the variables that the global scope has in each file with the [`globals_id`] of `file`, in the scope's order:
+/// what TypeScript's libraries define, then the other `configured` globals. A file's own
+/// declarations and comments can change what becomes of them: see [`ConfiguredVariables`].
+///
+/// Words: how many of them the libraries define, how many there are, then 3 for each: its index among the configured
+/// globals or [`NONE`], its flags, and what ESLint sets on it with the shape above bit 8. After the words come the names
+/// of those that aren't configured, each followed by a NUL.
+pub(super) fn write_globals(file: &File<'_>, configured: &ConfiguredGlobals, out: &mut Vec<u8>) {
+    let is_on = |index: &usize| configured.list[*index].1 != Global::Off;
+    let bits_of = |index: usize| {
+        let setting = configured.list[index].1;
+        configured_bits(setting, setting) | HAS_SETTING
+    };
+    let mut is_in_lib = vec![false; configured.list.len()];
+    let (mut words, mut names) = (vec![0, 0], Vec::new());
+    if Dialect::of(file) == Dialect::TypeScript {
+        let libs = file.language().lib_variables().map(|it| it.0);
+        // typescript-eslint defines the `const` in `x as const` after the libraries.
+        for name in libs.chain([&b"const"[..]]) {
+            let index = configured.index_of(name).filter(is_on);
+            match index {
+                Some(index) => is_in_lib[index] = true,
+                None => names.extend(name.iter().chain(b"\0")),
+            }
+            words.extend_from_slice(&[
+                index.map_or(NONE, |it| it as u32),
+                lib_flags(file.language(), name) | IS_STACK,
+                index.map_or(0, bits_of) | SHAPE_LIB << 8,
+            ]);
+        }
+    }
+    let count = |words: &[u32]| (words.len() as u32 - 2) / 3;
+    words[0] = count(&words);
+    for index in (0..configured.list.len()).filter(|it| is_on(it) && !is_in_lib[*it]) {
+        words.extend_from_slice(&[index as u32, IS_STACK, bits_of(index) | SHAPE_GLOBAL << 8]);
+    }
+    words[1] = count(&words);
+    wire::words(out, &words);
+    out.extend_from_slice(&names);
+}
+
 /// Appends the message. `configured` is ESLint's `configGlobals`, in key order.
 pub(super) fn write<'t, 'a>(
     file: &'a File<'a>,
@@ -2111,13 +2163,12 @@ pub(super) fn write<'t, 'a>(
         Some(false) => &[],
         _ => &RUNES,
     };
-    let first: Vec<&[u8]> = SVELTE_GLOBALS
+    let svelte_globals: Vec<&'static [u8]> = SVELTE_GLOBALS
         .iter()
         .chain(runes)
         .map(|it| it.as_bytes())
         .collect();
-    let configured = configured.with_first(&first);
-    write_with(file, offsets, numbered, &configured, &first, out);
+    write_with(file, offsets, numbered, configured, &svelte_globals, out);
 }
 
 /// `svelte_globals` holds what svelte-eslint-parser adds to a component's global scope, in its order.
@@ -2126,7 +2177,7 @@ fn write_with<'t, 'a>(
     offsets: &Units,
     numbered: &'t Numbered<'a>,
     configured: &'t ConfiguredGlobals,
-    svelte_globals: &[&[u8]],
+    svelte_globals: &[&'static [u8]],
     out: &mut Vec<u8>,
 ) {
     // oxlint's own rules see oxc's scopes.
@@ -2173,7 +2224,7 @@ fn write_with<'t, 'a>(
             (0..end_of_global).collect()
         }
     };
-    builder.add_globals(
+    let configured_variables = builder.add_globals(
         file,
         offsets,
         configured,
@@ -2298,6 +2349,7 @@ fn write_with<'t, 'a>(
     }
     words.extend_from_slice(&implicit.lists);
 
+    let globals_id = globals_id(file, configured);
     let header: [u32; HEADER] = [
         scope_count as u32,
         builder.declared,
@@ -2310,6 +2362,11 @@ fn write_with<'t, 'a>(
         node_to_scope,
         declared_variables,
         implicit.retained_count,
+        globals_id as u32,
+        (globals_id >> 32) as u32,
+        configured_variables.start,
+        configured_variables.end,
+        configured_variables.turned_off,
     ];
     wire::words(out, &header);
     wire::words(out, &words);

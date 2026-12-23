@@ -67,14 +67,9 @@ pub(super) mod ask {
     pub(crate) const WANTS_ALL_EVENTS: u32 = 4;
     /// The properties that each node type has. See `layouts.rs`. A realm requests it once.
     pub(crate) const LAYOUTS: u32 = 15;
-    /// The variables that TypeScript's libraries define for the file, in typescript-eslint's order. Words: one more
-    /// than the highest name number, the variable count, then for each variable its name number `<< 2`, plus 1 if it's
-    /// a type and 2 if it's a value.
-    pub(crate) const LIB_VARIABLES: u32 = 16;
-    /// The name whose number is given in the details, as one word.
-    pub(crate) const LIB_NAME: u32 = 17;
-    /// The [`LIB_VARIABLES`] word for the name given in the details. Empty if the libraries don't define it.
-    pub(crate) const LIB_VARIABLE: u32 = 18;
+    /// The variables that the global scope has in each file with the same globals. The details are the two words of
+    /// `globals_id`. See `write_globals` in `scopes.rs` for the layout.
+    pub(crate) const GLOBALS: u32 = 16;
     /// A text that the realm prints for the first time. The answer is `1` if another realm has printed it.
     pub(crate) const PRINTED: u32 = 19;
     /// See `Host::types_for`. Empty unless the file's flags say that it has types.

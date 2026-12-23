@@ -34,9 +34,9 @@ pub fn can_be_answered_ahead(request: u32) -> bool {
     )
 }
 
-/// True if the answer is the same for all files with the same [`rules_in_message`].
+/// True if the answer to the same details is the same for all files with the same [`rules_in_message`].
 pub fn is_same_for_all_files(request: u32) -> bool {
-    matches!(request, ask::LIB_VARIABLES | ask::LIB_VARIABLE)
+    request == ask::GLOBALS
 }
 
 /// True if the answer can have the tree in it.

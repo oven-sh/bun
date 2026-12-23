@@ -268,14 +268,12 @@ impl FileSettings {
             }
         };
         let globals = match language.tool() {
-            Tool::Oxlint => {
-                ConfiguredGlobals::new(language.oxlint_plugin_globals(), std::iter::empty())
-            }
+            Tool::Oxlint => ConfiguredGlobals::new(language.oxlint_plugin_globals()),
             Tool::Eslint => {
                 let globals = config_globals_in_order(language)
                     .into_iter()
                     .map(|(name, setting)| (name.into_owned().into(), setting));
-                ConfiguredGlobals::new(globals.collect(), language.lib_variables())
+                ConfiguredGlobals::new(globals.collect())
             }
         };
         let all_globals = globals

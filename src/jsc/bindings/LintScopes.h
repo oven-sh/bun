@@ -3,13 +3,17 @@
 #include "root.h"
 
 #include <JavaScriptCore/JSArray.h>
+#include <JavaScriptCore/JSCellButterfly.h>
 #include <JavaScriptCore/JSMap.h>
 #include <JavaScriptCore/JSObject.h>
 #include <JavaScriptCore/JSWeakMap.h>
 #include <JavaScriptCore/WriteBarrier.h>
 #include <array>
 #include <span>
+#include <wtf/HashMap.h>
 #include <wtf/Vector.h>
+#include <wtf/text/StringHash.h>
+#include <wtf/text/WTFString.h>
 
 namespace Bun {
 
@@ -35,6 +39,26 @@ struct LintScopeLayout {
     std::array<WTF::Vector<uint8_t>, templateCount> programs;
 };
 
+// The variables that the libraries of TypeScript and the configuration define in the global scope, in its order. It's the same for all files
+// with the same `id` and flavor. See `write_globals` in src/lint/js_plugin/scopes.rs.
+struct LintGlobalTable {
+    uint64_t id { 0 };
+    LintScopeFlavor flavor { LintScopeFlavor::TypeScript };
+    // Those of the libraries come first.
+    uint32_t libCount { 0 };
+    // Null: it's empty.
+    JSC::WriteBarrier<JSC::JSArray> names;
+    WTF::HashMap<WTF::String, uint32_t> indices;
+    // What a variable is besides its name. Hundreds have the same.
+    struct Kind {
+        uint32_t flags, settings;
+        bool operator==(const Kind&) const = default;
+    };
+    WTF::Vector<Kind> kinds;
+    // The index in `kinds` of each.
+    WTF::Vector<uint32_t> kindOf;
+};
+
 // The scopes of the file that's being linted. A member of LintHost. All but the layouts are null until a rule asks for the scopes.
 struct LintScopeState {
     void endFile()
@@ -51,11 +75,17 @@ struct LintScopeState {
         mentionedGlobals.clear();
         mentionedNames.clear();
         mentionedAreOfLib.clear();
-        quietLibVariables = 0;
-        hasAllLibVariables = true;
+        mentionedAreInTable.clear();
+        configuredNames.clear();
+        // It keeps its size: the collector can be looking at it.
+        for (auto& it : globals)
+            it.clear();
+        table = nullptr;
+        turnedOff = {};
+        fillsGlobalSet = false;
     }
 
-    // The caller holds the host's cell lock: `libNames` grows once.
+    // The caller holds the host's cell lock: `globals` grows.
     template<typename Visitor>
     void visit(Visitor& visitor)
     {
@@ -63,9 +93,13 @@ struct LintScopeState {
         visitor.append(knownGlobals);
         visitor.append(mentionedGlobals);
         visitor.append(mentionedNames);
-        visitor.append(lazyVariables);
-        for (auto& it : libNames)
+        visitor.append(configuredNames);
+        for (auto& it : globals)
             visitor.append(it);
+        for (auto& it : tables)
+            visitor.append(it.names);
+        visitor.append(lazyVariables);
+        visitor.append(emptyStorage);
         visitor.append(manager);
         visitor.append(globalScope);
         visitor.append(nodeToScope);
@@ -99,24 +133,38 @@ struct LintScopeState {
     std::span<const uint32_t> variableWords;
     uint32_t declaredCount { 0 };
 
-    // The libraries of TypeScript can define thousands of variables, and most files ask for a few names. So only those that the file or
-    // the configuration mentions are made with the scopes, the others when something asks for them.
-    // `set` of the global scope. Plugins can write to it, so nothing is ever read from it. It's empty until all variables are made.
+    // The libraries of TypeScript and the configuration can define thousands of variables, and most files ask for a few names. So only those
+    // that the file mentions are made with the scopes, the others when something asks for them.
+    // `set` of the global scope. Plugins can write to it, so nothing is ever read from it. It's empty until something needs all of it.
     JSC::WriteBarrier<JSC::JSMap> globalSet;
-    // From the name to the variable, for those of the global scope that have been made. No plugin can reach it or the next two.
+    bool fillsGlobalSet { false };
+    // From the name to the variable, for those of the global scope that were made with the scopes. No plugin can reach it or the next two.
     JSC::WriteBarrier<JSC::JSMap> knownGlobals;
-    // The variables of the global scope that were made with the scopes, in their order, their names, and whether each is one of a library.
+    // The same variables in their order, their names, and whether each is one of a library.
     JSC::WriteBarrier<JSC::JSArray> mentionedGlobals;
     JSC::WriteBarrier<JSC::JSArray> mentionedNames;
     WTF::Vector<bool> mentionedAreOfLib;
-    // How many of the others have been made.
-    uint32_t quietLibVariables { 0 };
-    // There are no others, or all have been made.
-    bool hasAllLibVariables { true };
+    // Which of `mentionedGlobals` are there because the configuration has them: `ConfiguredVariables` in src/lint/js_plugin/scopes.rs.
+    uint32_t configuredStart { 0 }, configuredEnd { 0 };
+    // What the comments of the file turn off, as indices in `configuredNames`.
+    std::span<const uint32_t> turnedOff;
+    JSC::WriteBarrier<JSC::JSArray> configuredNames;
+
+    // The rest is null or empty until something asks for a variable that the file doesn't mention.
+    uint64_t tableId { 0 };
+    LintGlobalTable* table { nullptr };
+    // The variable of each entry of `table`. Empty: it hasn't been made. `null`: the file has no such variable, or has its own.
+    WTF::Vector<JSC::WriteBarrier<JSC::Unknown>> globals;
+    // Whether each of `mentionedGlobals` is in `globals`.
+    WTF::Vector<bool> mentionedAreInTable;
+
     // What's in `variables` of the global scope until it's read. It's the same for all files.
     JSC::WriteBarrier<JSC::JSCell> lazyVariables;
-    // The names of what the libraries define, by their numbers. Empty until they are needed. They are the same for all files.
-    WTF::Vector<JSC::WriteBarrier<JSC::JSString>> libNames;
+    // What all empty arrays of variables share until something is written to them.
+    JSC::WriteBarrier<JSC::JSCellButterfly> emptyStorage;
+    // The last ones that files have used. The next one takes the place of the oldest.
+    std::array<LintGlobalTable, 16> tables;
+    size_t nextTable { 0 };
 };
 
 } // namespace Bun

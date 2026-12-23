@@ -10838,6 +10838,53 @@ describe.concurrent("hosted component contracts", () => {
     timeout,
   );
 
+  // svelte-eslint-parser 1.13.0 under ESLint 10.16.0 gives the same.
+  test.each([{ typed: false }, { typed: true }])(
+    "lists what the parser defines before the configured globals, whether or not the component mentions them (typed: $typed)",
+    async ({ typed }) => {
+      const globals = {
+        zebra: "readonly",
+        $state: "writable",
+        apple: "writable",
+        $$props: "off",
+        gone: "readonly",
+        $derived: "readonly",
+      };
+      const names = [...Object.keys(globals), "$$slots", "$$restProps", "$effect", "own"];
+      const result = await lint(
+        fixture(
+          "<script>/* global gone:off, own, $derived:writable */ let count = $state(0); apple = count;</script><p />",
+          `create({ sourceCode, report }) { return { Program(node) {
+            const { globalScope } = sourceCode.scopeManager;
+            const show = it => it && [it.name, it.writeable, it.eslintImplicitGlobalSetting, it.eslintExplicitGlobal, it.references.length].join(" ");
+            const names = ${JSON.stringify(names)};
+            const asked = names.map(name => globalScope.set.get(name));
+            const listed = globalScope.variables.filter(it => names.includes(it.name));
+            report({ node, message: JSON.stringify([listed.map(show), names.every((name, index) => asked[index] === listed.find(it => it.name === name))]) });
+          } }; }`,
+          { typed, config: `languageOptions: { globals: ${JSON.stringify(globals)} }` },
+        ),
+        ["-f", "json", "a.svelte"],
+      );
+      expect(JSON.parse(JSON.parse(result.raw)[0].messages[0].message)).toEqual([
+        [
+          "$$slots    0",
+          "$$props    0",
+          "$$restProps    0",
+          "$state true writable false 1",
+          "$derived true readonly true 0",
+          "$effect    0",
+          "zebra false readonly false 0",
+          "apple true writable false 1",
+          "own false  true 0",
+        ],
+        true,
+      ]);
+      expect(result.exitCode).toBe(1);
+    },
+    timeout,
+  );
+
   test(
     "configured off preserves parser-injected globals only on components",
     async () => {

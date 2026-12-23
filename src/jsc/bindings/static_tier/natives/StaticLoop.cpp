@@ -401,6 +401,9 @@ struct Job : std::vector<Argument> {
     bool hasBegun = false;
     // See Pace.
     bool isPaced = false;
+    // Of a call on a file, outside servers.
+    bool isChange = false;
+    MonotonicTime askedAt;
     // See startPlainJob.
     bool isPlain = false;
     String copies[2];
@@ -411,6 +414,30 @@ extern "C" void** Bun__StaticLoop__suspended() { return jobOfThread ? &jobOfThre
 // Either Bun__StaticLoop__resume follows, perhaps before this returns, or the result is false and the wait is over.
 extern "C" bool Bun__StaticFiles__park(void* suspended, Job*);
 
+// These two take calls on files, whose third argument is their name.
+static bool isChange(const Job& job)
+{
+    auto name = job[2].text;
+    if (name == "open"_s)
+        return job[5].number;
+    return !(name.startsWith("rea"_s) || name.contains("stat"_s) || name == "access"_s || name == "exists"_s || name == "awaitPart"_s || name == "fill"_s);
+}
+// Whether they name the same file, or one that is inside the other.
+static bool areRelated(const Job& a, const Job& b)
+{
+    if (a[3].text.isNull() || b[3].text.isNull())
+        return a[3].text.isNull() && b[3].text.isNull() && a[3].number == b[3].number && a[3].bytes.empty() && b[3].bytes.empty();
+    auto namesOf = [](const Job& job) { return Arguments(job).subspan(3, job[2].text == "rename"_s || job[2].text == "copyFile"_s || job[2].text == "link"_s ? 2 : 1); };
+    auto isIn = [](StringView path, StringView outer) { return (path.length() <= outer.length() || path[outer.length()] == '/') && path.startsWith(outer); };
+    for (auto& one : namesOf(a)) {
+        for (auto& other : namesOf(b)) {
+            if (isIn(one.text, other.text) || isIn(other.text, one.text))
+                return true;
+        }
+    }
+    return false;
+}
+
 // Outside servers, a few threads make quick calls on files as fast as the loop takes the results. More would only cost time and memory.
 // So the next one stands by, and looks from time to time. Meanwhile no other is woken.
 struct Pace {
@@ -420,11 +447,19 @@ struct Pace {
     struct Active {
         const Job* job;
         MonotonicTime start;
+        bool isChange;
     };
     std::vector<Active> active;
     void remove(const Job& job) { std::erase_if(active, [&](auto& it) { return it.job == &job; }); }
     // The others may hang, and then their threads are of no use for the next.
     unsigned countOfQuick(MonotonicTime now) const { return std::ranges::count_if(active, [&](auto& it) { return now < it.start + 5_ms; }); }
+    // Calls that have waited here would start together, however far apart the program has made them. In Bun, the earlier one has had that long to finish.
+    bool wouldOvertake(const Job& job, MonotonicTime now) const
+    {
+        return std::ranges::any_of(active, [&](auto& it) {
+            return (it.isChange || job.isChange) && now < it.start + std::clamp(job.askedAt - it.job->askedAt, 1_ms, 100_ms) && areRelated(*it.job, job);
+        });
+    }
     Seconds usualTime;
     MonotonicTime lastEnd;
     // When the loop last added one or copied a file.
@@ -607,7 +642,7 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
     auto& pace = pool().pace;
     bool isPaced = job.isPaced;
     if (isPaced)
-        pace.active.push_back({ &job, MonotonicTime::now() });
+        pace.active.push_back({ &job, MonotonicTime::now(), job.isChange });
     unlockAndWake(locker);
     auto start = isPaced ? MonotonicTime::now() : MonotonicTime();
     Value result;
@@ -665,7 +700,7 @@ static bool findsJob(std::unique_lock<std::mutex>& locker)
             double room = std::max((now - pace.lastUse).milliseconds(), 16.0) * (256 << 10);
             bool isAhead = pool().bytesAhead > room && now < pace.lastEnd + 20_ms;
             bool areEnough = pace.countOfQuick(now) >= 1 + pace.usualTime / 8_us && !(hasNapped && now > pace.lastEnd + Pace::nap);
-            if (!isAhead && !areEnough)
+            if (!isAhead && !areEnough && !pace.wouldOvertake(pool().waiting.front(), now))
                 return true;
         }
         if (pace.hasStandby)
@@ -918,6 +953,11 @@ static Value awaitOrAdd(std::list<Job> added, int place)
     auto* job = &added.front();
     auto now = MonotonicTime::now();
     bool mayWait = place >= 0 && spent < patienceSoFar && !(lastUnawaited && now < overlapsUntil);
+    job->askedAt = now, job->isChange = isChange(*job);
+    if (mayWait && pacedJobs) {
+        std::unique_lock locker(pool().lock);
+        mayWait = pool().waiting.empty() && pool().pace.inbox.jobs.empty() && !pool().pace.wouldOvertake(*job, now);
+    }
     if (Helper* helper = mayWait ? Helper::find(now) : nullptr) {
         bool isMade = helper->make(added, now + patience);
         spent += MonotonicTime::now() - now;

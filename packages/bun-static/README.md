@@ -183,13 +183,13 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
 - There are no trace events and no domains for sockets. A `PerformanceObserver` of their entries starts the engine. A socket or a server cannot be sent to a child. The test runner's fake timers reach `setTimeout` and `setInterval`, but no clock.
 - In a stack trace, the library's functions may have other names than Bun's native ones.
 - Code that the engine evaluates has its own `https.globalAgent`, and its `tls.setDefaultCACertificates` does not reach static code.
-- `beforeExit` comes twice if its listener starts the engine. Once the engine has one of its signals, the listeners of `AbortSignal.any` come before those of its source.
+- The signals of `AbortSignal.any` that share a source may be told in another order once the engine has some of them.
 - **A `WeakRef` may be cleared sooner than in Bun.** An async function keeps its parameters while it waits, and `this` if it mentions that, provided the program spells `WeakRef` or `FinalizationRegistry`. Of an argument that is not used again, collections mostly free what no weak reference needs. Local and captured variables, and other parameters, may go after their last use. Unlike in AOT, so may those of a suspended generator that is not async. An `AbortController` that only those hold can then miss an abort. Use an async function that is not transpiled to a generator, or keep the object in a `Set` until a `finally` deletes it.
 - Only a collection clears a `WeakRef`. A `FinalizationRegistry` calls back when the number of registered targets has doubled, or after `Bun.gc(true)`. A busy program in parts also looks once a second at most.
 - In `bun:jsc`, `edenGC` collects only the engine's objects, and `heapStats` counts only those, as does a heap snapshot. `heapSize` and `heapStats` include the size of the static heap only in a program in parts. The `arrayBuffers` and `external` of `process.memoryUsage()` leave out small static buffers.
 - What a program drops without allocating stays until it allocates again or calls `Bun.gc(true)`, however long it is idle.
 - A getter or a `toJSON` may run twice if a call goes to the engine after all.
-- As in Node.js, a rejection is reported in its own turn, nothing runs after an error that nothing handles, and a paused socket does not notice a reset.
+- As in Node.js, a paused socket does not notice a reset.
 - What has arrived of a body can be read after its connection has failed, if the stream has had a reader by then.
 - Cancelling one clone of a body that is still arriving does not wait for the other clone, unless the body is one of the engine's own.
 - [test/fuzzers/system/known.ts](test/fuzzers/system/known.ts) has smaller differences.
@@ -656,12 +656,12 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 
 In a program that is open or in parts:
 
-- `AsyncLocalStorage.prototype.run` calls `enterWith`, and `disable` also reaches a continuation from before a nested `run`. As in Node.js, a listener of `unhandledRejection` also sees the store where `then`, `finally`, `Promise.all` or its like has only passed a rejection on.
+- `AsyncLocalStorage.prototype.run` calls `enterWith`. As in Node.js, a listener of `unhandledRejection` also sees the store where `then`, `finally`, `Promise.all` or its like has only passed a rejection on.
 - A dropped statement or connection of SQLite keeps its lock for longer the larger the heap is. Once the engine has started, that may last until the program has something to do.
 - The default locale does not follow a `setlocale` in native code. As in AOT, `cc` of `bun:ffi` throws `ERR_FFI_CC_DISABLED`.
 - `isDeepStrictEqual` takes a date or an error whose prototype is `Object.prototype` for a plain object. `Bun.deepEquals` ignores the class of a boxed primitive.
 - **With `node:vm`,** a timeout stops the program's code, but not a single long call of a built-in, nor always built-ins that only call each other. Setting one throws a `TypeError` unless the program names the module or calls its `runInNewContext` or `runInThisContext`. An open program also has to spell `timeout`. Without those spellings, `breakOnSigint` only stops the engine's code. With `--allow-code-from-disk`, so does a timeout, which then does not throw. To a script's built-ins, a static `Map`, `Set` or iterator is a proxy. A promise takes more jobs to cross. The guard of contexts adds about 30% to a script's first reads of an instance, and 70% to an accessor of an object without a prototype.
-  After a timeout inside a listener, the others are not called, as in Node. So what waits for that abort goes on waiting.
+  Without the system library, the other listeners of an abort are not called after a timeout inside one, as in Node. So what waits for that abort goes on waiting.
   A string above the limit throws as it crosses. A script's `instanceof` throws for a static bound function. If `new.target` has no `prototype`, an instance may not get the one that it gets in Bun.
   **`node:vm` is not a security boundary, and the bridge has had no human review as one.** Do not run untrusted code in it.
 - **Differs silently:** the generators of inner functions that are only called share a prototype.
@@ -691,7 +691,7 @@ Known bugs:
 - In a closed program, the methods of arrays may take what only may be a typed array for an array. `yield*` of a finished generator gives its result again.
   Shortening a sealed array over holes throws, as does deleting or defining the `length` of a typed array. Shortening `arguments` drops its elements. `reverse` moves the holes of a sealed array. `from` of a typed array calls its function while it still iterates. Methods of an array that is billions long may throw, not throw, or try each position.
 - A built-in may see or miss what a conversion, getter, trap or comparator does to its subject meanwhile. Awaiting a thenable that gives a promise takes one job more than in Bun. An heir of a date, a buffer or a `DataView` may pass for one. `slice` of a typed array of BigInts may ignore its own `constructor`.
-  `structuredClone` may run a getter twice, and takes a built-in with a plain prototype for a plain object. A pattern with such a prototype may seem to lack `lastIndex`, and an assignment may give it a second one. The system library sees built-ins that the program has replaced. `__defineGetter__` sees the fields of a descriptor in `Object.prototype`.
+  `structuredClone` takes some built-ins with a plain prototype for plain objects. A pattern with such a prototype may seem to lack `lastIndex`, and an assignment may give it a second one. The system library sees built-ins that the program has replaced. `__defineGetter__` sees the fields of a descriptor in `Object.prototype`.
   [test/fuzzers/builtins/known.ts](test/fuzzers/builtins/known.ts) has the other corners in which built-ins differ.
 - `test/test262.ts` lists the tests that give a wrong answer.
 - A closed program ignores a store to a constructor's `prototype` under a key in a variable that the build does not know.
@@ -730,8 +730,8 @@ Known bugs:
 - In a closed program, an arrow function under a symbol in a literal is printed as anonymous. Outside of parts, `replaceAll` converts the replacement before it refuses a pattern that is not global.
 - A pattern may find a match after backtracking for so long that Bun gives up.
 - Local time comes from the system's zone files where they exist, which may be of another age than the engine's. Setting `TZ` to an invalid zone may bring back the first one that the program has set. `Etc/GMT` has another long name.
-- As in Node.js, an unhandled rejection is reported in its own turn and nothing runs after a fatal error, where Bun may go on for a turn. Timeouts that are due as the engine starts are a millisecond late, and an interval that is refreshed in its callback may fire behind a timeout made there. A timeout loses its number once its callback returns without refreshing it. Pipes of web streams take a job more than Bun's.
-- If the engine takes an `EventTarget`, a signal, a `Headers` or the stream of a body while it is in use, listeners may be missed or reordered, an iterator may miss a change, and a used body may seem fresh. The global `captureRejections` misses an emitter whose constructor has not run.
+- Without the system library, nothing runs after an uncaught exception, as in Node.js, where Bun goes on for a turn. With it and the engine, the messages of ports and the reports of rejections that follow I/O may be in another order. An interval that is refreshed in its callback may fire behind a timeout made there. Without the system library, a timeout loses its number once its callback returns without refreshing it. Pipes of web streams take a job more than Bun's.
+- If the engine takes a `Headers` or the stream of a body while it is in use, an iterator may miss a change, and a used body may seem fresh.
 - A reader of an unfinished response that is dropped with its lock keeps the connection until that is idle or has much unread, and so does a dropped response until the program rests or calls `Bun.gc`. A paused socket does not notice a reset. Entries of `perf_hooks` for `node:http` are missing.
   [test/fuzzers/system/known.ts](test/fuzzers/system/known.ts) has smaller differences: types of blobs, fields of errors, options of a wrong type, and which fault of a broken message is reported.
 - `fetch` reads a `Bun.file` of more than 1 MB while it sends it, with TLS or a proxy too, so a write to the file after the call can show. Once uploads hold an eighth of the limit of descriptors, further ones of that kind open their file when they are sent, and fail if it has been removed, replaced or closed. A slice of such a file counts from its start, and does not move the position of a descriptor.

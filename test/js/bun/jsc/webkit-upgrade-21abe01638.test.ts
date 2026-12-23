@@ -3,7 +3,7 @@ import { bunEnv, bunExe, tempDir } from "harness";
 import { rmSync } from "node:fs";
 import path from "node:path";
 
-// Coverage for the WebKit 21abe01638 sync. Twenty-four cases pin a difference between the old and the new
+// Coverage for the WebKit 21abe01638 sync. Twenty-five cases pin a difference between the old and the new
 // JavaScriptCore: JSON.stringify() of a BigInt object, equals of wasm:js-string for null and a string, a WebAssembly
 // module that gets no executable memory for its entry gates, set() of a typed array through two buffer objects of one
 // shared memory, eval and arguments as the target of a for-in or for-of in strict code, compiled iterators of a typed
@@ -14,10 +14,11 @@ import path from "node:path";
 // Object.keys() of a value that is no object, a WebAssembly function with deeply nested try blocks, FTL code for the
 // properties that a dictionary got later, the stack of the RangeError of a WebAssembly function, join() of an array
 // whose storage a toString() replaced, instanceof in code of two realms, the receiver of a built-in that is called by
-// the name of a variable, the answer of the function that settles the last element of a promise combinator, and what
-// the inspector says of a function and of a row of console.table().
-// The last six pin what had to stay the same where the sync meets Bun's fork: the built-ins make their methods when
-// they are made themselves, so that a read moves no own key, a WebAssembly module is validated when it is compiled, a
+// the name of a variable, the answer of the function that settles the last element of a promise combinator, what the
+// inspector says of a function and of a row of console.table(), and a property name or registered symbol that holds
+// no long string that its key was cut out of.
+// The last six pin what had to stay the same where the sync meets Bun's fork: the built-ins list their own keys in the
+// places they had before, also behind a copy of the built-in, a WebAssembly module is validated when it is compiled, a
 // function has one name, one text and one stack frame from the bytecode cache and from the source, threads that share
 // the engine's one table of names and one registry of symbols each read back their own, the built-ins that are written
 // with private names work in every thread, and the collector takes a registered symbol that nothing holds.
@@ -1296,48 +1297,189 @@ describe.concurrent("WebKit 21abe01638 upgrade", () => {
     expect(ended).toEqual({ stderr: "", exit: 0 });
   });
 
-  // The cases from here on pin what had to stay the same.
-
-  // Upstream now adds 40 methods of Array, Number, Object, Promise, RegExp and String.prototype to their object at the
-  // first read (fe29e6680e), so a method that a program has read comes behind the keys that were there before. Bun's
-  // fork still makes them with the object: the own keys keep the places they had, whatever was read.
-  test("the own keys of the built-ins keep their places, whatever a program has read", async () => {
+  // The strings that name properties are in one table for all threads now, and the keys of Symbol.for() are in one
+  // registry (fe29e6680e, 790787f643). Upstream makes the string of a key the name itself where the text has no name
+  // yet. A key that was cut out of a long string shares the characters of that string, so the name kept the long
+  // string for as long as any thread used the name. In Bun's fork a name has characters of its own. Two counts say
+  // so exactly. For a string the collector counts the characters that the string holds
+  // (estimateShallowMemoryUsageOf()): for the name, no more than for a string of its text alone. And where the
+  // allocator lists its blocks, which it does not under ASAN, the block of the long string is gone after the next
+  // collection.
+  test("the name that a key makes holds no long string that the key was cut out of", async () => {
     const body = `
-      const read = [Array.isArray, Array.of, Array.fromAsync, Number.isInteger, Object.hasOwn, Object.groupBy, Promise.try, RegExp.escape, "".toWellFormed, "".at, "".toString];
-      const order = (object, names) => Object.getOwnPropertyNames(object).filter(name => names.includes(name));
-      return {
-        read: read.map(method => typeof method).join(),
-        Array: order(Array, ["from", "fromAsync", "isArray", "of", "length", "name", "prototype"]),
-        Promise: order(Promise, ["any", "try", "withResolvers", "prototype"]),
-        Number: order(Number, ["isFinite", "isInteger", "isNaN", "prototype", "parseFloat"]),
-        Object: order(Object, ["fromEntries", "hasOwn", "groupBy", "length", "prototype"]),
-        RegExp: order(RegExp, ["$9", "escape", "length", "prototype"]),
-        "String.prototype": order(String.prototype, ["length", "toString", "at", "toWellFormed", "anchor", "sup", "substring", "trimStart", "constructor"]),
+      const { estimateShallowMemoryUsageOf, heapStats, isRope } = require("bun:jsc");
+      // A long string is one block of the allocator, of a size that nothing else in the process has. This is how
+      // many blocks of that size there are, behind a full collection.
+      const length = 5 * 1024 * 1024 + 12345;
+      const blocksOfLongStrings = () => {
+        Bun.gc(true);
+        const pages = (heapStats({ dump: true }).mimallocDump?.heaps ?? []).flatMap(heap => heap.pages ?? []);
+        return pages.filter(page => page.block_size >= length && page.block_size < length + 65536).length;
       };
+      const ways = {
+        "object[key] = value": (object, key) => { object[key] = 1; },
+        "object[key]": (object, key) => object[key],
+        "key in object": (object, key) => key in object,
+        "Object.getOwnPropertyDescriptor(object, key)": (object, key) => Object.getOwnPropertyDescriptor(object, key),
+        "delete object[key]": (object, key) => delete object[key],
+        "Object.defineProperty(object, key, {})": (object, key) => Object.defineProperty(object, key, { value: 1 }),
+        "({ [key]: value })": (object, key) => ({ [key]: 1 }),
+        "Symbol.for(key)": (object, key) => { object.symbol = Symbol.for(key); },
+      };
+      const kept = [];
+      // The long string and the key are variables of ask() alone, which has returned when the blocks are counted.
+      function ask(way, index) {
+        // Letters in an order that no other way has, so nothing has made a name of the text of this key.
+        const long = Buffer.alloc(length, String.fromCharCode(97 + index) + "bcdefghijklmnopqrstuvwxyz").toString("latin1");
+        const key = long.slice(1000, 1040 + index);
+        // A Map asks for the hash of its key. That makes the key a flat string, which shares the characters of the
+        // long one: as the collector counts, the key holds a part of them.
+        new Map().set(key, 0);
+        const report = { keyIsFlat: !isRope(key), keySharesTheLongString: estimateShallowMemoryUsageOf(key) > length / 100 };
+        const object = {};
+        ways[way](object, key);
+        // An object that stays gets a property of the same text, which is made of other characters: the name of
+        // that property is the string that the engine has for the text. The symbol is kept by itself, and its
+        // description is its string.
+        const text = Buffer.from(key).toString("latin1");
+        const name = object.symbol ? object.symbol.description : Object.keys(JSON.parse('{"' + text + '":0}'))[0];
+        report.nameIsTheText = name === text;
+        const bytes = estimateShallowMemoryUsageOf(name);
+        report.nameCountsNoMoreThanItsText = bytes <= estimateShallowMemoryUsageOf(text) || bytes;
+        kept.push(object, name);
+        return report;
+      }
+      // The engine keeps the last string that it has made the name of a property of, until it is asked for the name
+      // of another string: here the string that the key had, with its share of the long one. A built-in function asks
+      // for the name of its key however the code that calls it is compiled. A read or a store may not: compiled code
+      // finds the name of a string in another way.
+      const nameSomethingElse = index =>
+        void Object.getOwnPropertyDescriptor({}, Buffer.from("no part of a long string " + index).toString("latin1"));
+      const results = {};
+      const blocksBefore = blocksOfLongStrings();
+      Object.keys(ways).forEach((way, index) => {
+        results[way] = ask(way, index);
+        nameSomethingElse(index);
+        results[way].blocksOfLongStringsLeft = blocksOfLongStrings() - blocksBefore;
+      });
+      results.kept = kept.length;
+      return results;
     `;
+    const asked = {
+      keyIsFlat: true,
+      keySharesTheLongString: true,
+      nameIsTheText: true,
+      nameCountsNoMoreThanItsText: true,
+      blocksOfLongStringsLeft: 0,
+    };
     expect(await evaluate(body)).toEqual({
       result: {
-        read: new Array(11).fill("function").join(),
-        Array: ["from", "length", "name", "prototype", "of", "isArray", "fromAsync"],
-        Promise: ["any", "withResolvers", "prototype", "try"],
-        Number: ["isFinite", "isNaN", "prototype", "parseFloat", "isInteger"],
-        Object: ["fromEntries", "length", "prototype", "hasOwn", "groupBy"],
-        RegExp: ["$9", "length", "prototype", "escape"],
-        "String.prototype": [
-          "length",
-          "anchor",
-          "sup",
-          "toString",
-          "at",
-          "substring",
-          "trimStart",
-          "toWellFormed",
-          "constructor",
-        ],
+        "object[key] = value": asked,
+        "object[key]": asked,
+        "key in object": asked,
+        "Object.getOwnPropertyDescriptor(object, key)": asked,
+        "delete object[key]": asked,
+        "Object.defineProperty(object, key, {})": asked,
+        "({ [key]: value })": asked,
+        "Symbol.for(key)": asked,
+        kept: 16,
       },
       stderr: "",
       exitCode: 0,
     });
+  });
+
+  // The cases from here on pin what had to stay the same.
+
+  // Upstream now has 40 methods of Array, Number, Object, Promise, RegExp and String.prototype as rows of static
+  // tables (fe29e6680e). A row is added to its object at the first read. The names of the rows are listed in front of
+  // the names that the object was made with. Once a copy of the object has added every row that was left, the rows
+  // are listed behind those names: first the ones that were read, in the order of the reads. Bun's fork still makes
+  // the 40 with their object: each name is where it was before fe29e6680e, and a read of one of the 40 changes
+  // nothing behind a copy either.
+  test("the own keys of the built-ins keep their places, whatever a program has read", async () => {
+    const list = (names: string) => names.trim().split(/\s+/);
+    // The 40, in the order in which their object makes them.
+    const methods = {
+      Array: list("of isArray fromAsync"),
+      Number: list("isInteger"),
+      Object: list("hasOwn groupBy"),
+      Promise: list("try"),
+      RegExp: list("escape"),
+      "String.prototype": list(`
+        toString valueOf charAt charCodeAt codePointAt concat indexOf lastIndexOf replace replaceAll repeat padStart
+        padEnd slice substr at toLowerCase toUpperCase localeCompare toLocaleLowerCase toLocaleUpperCase trim
+        startsWith endsWith includes match search matchAll split normalize isWellFormed toWellFormed
+      `),
+    };
+    // What Object.getOwnPropertyNames() lists where nothing was read. The members that were rows before too stand in
+    // front, behind at most length and name: from, isFinite, getPrototypeOf, resolve, input, anchor and their
+    // neighbours.
+    const whenMade: Record<string, string[]> = {
+      Array: list("from length name prototype of isArray fromAsync"),
+      Number: list(`
+        length name isFinite isNaN isSafeInteger prototype EPSILON MAX_VALUE MIN_VALUE MAX_SAFE_INTEGER
+        MIN_SAFE_INTEGER NEGATIVE_INFINITY POSITIVE_INFINITY NaN parseInt parseFloat isInteger
+      `),
+      Object: list(`
+        getPrototypeOf setPrototypeOf getOwnPropertyDescriptor getOwnPropertyDescriptors getOwnPropertyNames
+        getOwnPropertySymbols keys defineProperty defineProperties create seal freeze preventExtensions isSealed
+        isFrozen isExtensible is assign values entries fromEntries length name prototype hasOwn groupBy
+      `),
+      Promise: list(
+        "length name resolve reject race all allSettled any withResolvers prototype try allKeyed allSettledKeyed",
+      ),
+      RegExp: list(
+        "input $_ multiline $* lastMatch $& lastParen $+ leftContext $` rightContext $' " +
+          "$1 $2 $3 $4 $5 $6 $7 $8 $9 length name prototype escape",
+      ),
+      "String.prototype": list(`
+        length anchor big bold blink fixed fontcolor fontsize italics link small strike sub sup toString valueOf
+        charAt charCodeAt codePointAt concat indexOf lastIndexOf replace replaceAll repeat padStart padEnd slice
+        substr at substring toLowerCase toUpperCase localeCompare toLocaleLowerCase toLocaleUpperCase trim startsWith
+        endsWith includes match search matchAll split normalize trimStart trimLeft trimEnd trimRight isWellFormed
+        toWellFormed constructor
+      `),
+    };
+    // The lists above have each of the 40.
+    const found = Object.entries(methods).flatMap(([name, own]) =>
+      own.filter(method => whenMade[name].includes(method)),
+    );
+    expect(found).toHaveLength(40);
+    // A program that lists the names of each object, behind what `first` does with the object.
+    const body = (first: string) => `
+      const holders = { Array, Number, Object, Promise, RegExp, "String.prototype": String.prototype };
+      const methods = ${JSON.stringify(methods)};
+      const names = {};
+      for (const name in holders) {
+        const holder = holders[name];
+        ${first}
+        names[name] = Object.getOwnPropertyNames(holder);
+      }
+      return names;
+    `;
+    // The last method first, so that names in the order of the reads are in no order that the objects are made in.
+    const read = `
+      for (const method of methods[name].toReversed())
+        if (typeof holder[method] !== "function") throw new Error(name + "." + method + " is no function");
+    `;
+    // The engine adds every row of an object before it walks the own properties for a copy: Object.entries() here,
+    // Object.assign() and a spread alike.
+    const copy = `Object.entries(holder);`;
+    const [untouched, copied, readAndCopied] = await Promise.all([
+      evaluate(body("")),
+      evaluate(body(copy)),
+      evaluate(body(read + copy)),
+    ]);
+    expect(untouched).toEqual({ result: whenMade, stderr: "", exitCode: 0 });
+    // A copy adds the rows that the six had before too, behind the other names, in the order in which they were
+    // first read. What Bun's own code has read of them by then is not what this pins, so the names behind a copy are
+    // not written out: they are compared with those of a program that only copied. The copy must have moved names
+    // of every object for that to mean anything: a read alone moves none, with the 40 as rows too.
+    expect(copied).toEqual({ result: expect.any(Object), stderr: "", exitCode: 0 });
+    const leftAsTheyWere = Object.keys(whenMade).filter(name => copied.result[name].join() === whenMade[name].join());
+    expect(leftAsTheyWere).toEqual([]);
+    expect(readAndCopied).toEqual(copied);
   });
 
   // Upstream makes a WebAssembly module without reading the bodies of its functions, and reports what is wrong in a

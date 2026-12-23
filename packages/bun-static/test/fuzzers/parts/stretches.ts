@@ -4,13 +4,14 @@ import { Dice, times } from "../../harden/machine/dice";
 import type { Case } from "./programs";
 
 const split = (text: string) => text.trim().split(/\s*[¦\n]\s*/);
-/** N is a number, C a condition, O an object with the keys "a" and "b", I an instance, A an array, F a function and S a statement. The first of each is a leaf. */
+/** N is a number, C a condition, O an object with the keys "a" and "b", I an instance, A an array, F a function, R a receiver that is mostly of another kind and S a statement. The first of each is a leaf. */
 const FORMS: Record<string, string[]> = {
   N: split(`
     X ¦ N + N ¦ N - N ¦ N * N ¦ N / N ¦ N % N ¦ N | N ¦ N >>> N ¦ -N ¦ +C ¦ C ? N : N ¦ O.a ¦ O.b ¦ O.c ?? N ¦ O.g ¦ I.size() ¦ I.total ¦ I.secret ¦ A[0] ¦ A[1] ¦ A[2] ?? N ¦ A[X]
     A.length ¦ F(N) ¦ Math.max(N, N) ¦ Math.floor(N) ¦ Math.imul(N, N) ¦ sum_$(N, N, N) ¦ sum_$(...A) ¦ sum_$(N, ...A) ¦ total_$(A) ¦ counted_$(A) ¦ first_$(A) ¦ scaled_$(N, O) ¦ scaled_$(N)
     maybe_$(N)?.a ¦ twice_$(F, N) ¦ s.charCodeAt(N) ¦ s.length ¦ rounds_$(N).a ¦ bump_$(O).a ¦ O.a++ ¦ x = N ¦ y += N ¦ kept_$.a ¦ log(N) ¦ counter_$(N)() ¦ checked_$(N).a ¦ guarded_$(N) ¦ stepped_$(N)
-    C * N ¦ (x * N).c ?? N ¦ picked_$(N, N, N) ¦ picked_$(N) ¦ last_$(N, N, N) ¦ last_$(...A)`),
+    C * N ¦ (x * N).c ?? N ¦ picked_$(N, N, N) ¦ picked_$(N) ¦ last_$(N, N, N) ¦ last_$(...A) ¦ R.get(N) ¦ R.get(x)`),
+  R: split("x & 7 ? tree_$ : leaf_$(y) ¦ x & 7 ? map_$ : leaf_$(N) ¦ C ? tree_$ : leaf_$(N) ¦ C ? leaf_$(N) : map_$"),
   C: split(`
     x < y ¦ N < N ¦ N >= N ¦ N === N ¦ N == N ¦ O === O ¦ O !== p ¦ O == null ¦ !O ¦ !N ¦ C && C ¦ C || C ¦ typeof O === "object" ¦ typeof F === "function"
     maybe_$(N) === null ¦ O instanceof Pair_$ ¦ I instanceof Heir_$ ¦ O instanceof Old_$ ¦ "c" in O ¦ Array.isArray(A)
@@ -22,13 +23,14 @@ const FORMS: Record<string, string[]> = {
     new Pair_$(x, y) ¦ new Pair_$(N, N) ¦ new Heir_$(N) ¦ new Plain_$(N, N) ¦ new Fielded_$(N) ¦ new Old_$(N, N) ¦ new Young_$(N) ¦ new Other_$(N) ¦ I.plus(O) ¦ I.half ¦ I.grow(N) ¦ C ? I : I
     Pair_$.of(N) ¦ new Pair_$(...A) ¦ kept_$ ¦ Old_$(N, N) ¦ new Applied_$(N, N)`),
   A: split(
-    "[x, y] ¦ [N, N] ¦ [N] ¦ [] ¦ [N, N, N] ¦ [N, , N] ¦ both_$(N) ¦ list ¦ C ? A : A ¦ rest_$(N, N) ¦ [...A, N]",
+    "[x, y] ¦ [N, N] ¦ [N] ¦ [] ¦ [N, N, N] ¦ [N, , N] ¦ both_$(N) ¦ list ¦ C ? A : A ¦ rest_$(N, N) ¦ [...A, N] ¦ [...R.keys()] ¦ [N, ...R.items()]",
   ),
   F: split("same_$ ¦ n => n + 1 ¦ adder_$(N) ¦ counter_$(N) ¦ C ? F : F ¦ composed_$(F, F) ¦ n => n + o.a"),
   S: split(`
     x = N; ¦ y = N; ¦ p = O; ¦ q = O; ¦ p.a = N; ¦ q.c = N; ¦ [x, y] = A; ¦ ({ a: x, b: y = 5 } = O); ¦ if (C) { S } else { S } ¦ if (C) { S S } ¦ log(O); ¦ log(A); ¦ log(C);
     { const p = O, q = O; x = p.a + q.b; log(C ? p : 0); } ¦ { let p = O; S S S } ¦ for (let n = 0; n < 3; n++) { S S } ¦ for (const n of A) { x += n; S } ¦ if (C) continue; ¦ if (C) break;
-    if (C) return O; ¦ try { S S } catch { log(p); log(x); } ¦ try { S } finally { y = N; } ¦ kept_$ = I; ¦ switch (N) { case 0: S case 1: S break; default: S } ¦ { const f = F; x = f(N); y = f(N); }`),
+    if (C) return O; ¦ try { S S } catch { log(p); log(x); } ¦ try { S } finally { y = N; } ¦ kept_$ = I; ¦ switch (N) { case 0: S case 1: S break; default: S } ¦ { const f = F; x = f(N); y = f(N); }
+    for (const n of R.items()) { x += log(n); S } ¦ for (const n of R.keys()) { x += log(n); S }`),
   X: split("x ¦ x ¦ y ¦ y ¦ round ¦ 0 ¦ 1 ¦ 2 ¦ -0 ¦ 0.5 ¦ 0x7fffffff"),
   Y: split("p ¦ q ¦ o ¦ { a: x, b: y } ¦ new Pair_$(y, 2)"),
 };
@@ -53,6 +55,9 @@ function Applied_$() { this.begin.apply(this, arguments); }
 Applied_$.prototype = { __proto__: Pair_$.prototype, begin(a, b) { this.b = b; this.a = a; } };
 function Other_$(a) { this.a = a; if (a > 2) return new Pair_$(a, 0); return 1; }
 Other_$.prototype = Old_$.prototype;
+class Tree_$ { all = [1, 2]; *items() { yield this.all[0]; yield 3; } *keys() { yield 4; } get(n) { return log(n); } }
+const tree_$ = new Tree_$(), map_$ = Object.assign(new Map([[1, 2]]), { items: () => [] });
+const leaf_$ = a => ({ a, items() { return [this.a]; }, keys() { return tree_$.all; }, get(n) { return this.a + n; } });
 let kept_$;
 const same_$ = x => x, record_$ = (a, b) => ({ a, b }), both_$ = n => [n >> 1, n & 1], rest_$ = (...all) => all;
 const adder_$ = a => b => a + b, composed_$ = (f, g) => n => f(g(n)), twice_$ = (f, n) => f(f(n));
@@ -117,6 +122,6 @@ let runs_$ = 0;
 function run_$(x, y, o, list, s) {
   const undo = isTraining ? undefined : [${changes}][(++runs_$ % 51) / 17]?.();
   try { return body_$(x, y, o, list, s); } finally { undo?.(); }
-}`.replace(/\b(plus|grow|size|total|half|secret|begin)\b/g, name => name + "_$");
+}`.replace(/\b(plus|grow|size|total|half|secret|begin|items)\b/g, name => name + "_$");
   return { seed, text, rounds: pick([40, 400, 1100]), kinds: ["int", "num", "obj", "arr", "str"], isAsync: false };
 }

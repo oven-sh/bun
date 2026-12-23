@@ -134,6 +134,42 @@ describe.concurrent.skipIf(!hasTier).each([
     for (const o of kept) console.log(JSON.stringify(o), o.first === o.list[0], o.first === o.second, o.second instanceof Vector);`;
     await collectionsOf(source, isProfiled, [...flags, "--check"]);
   });
+  test.each([
+    ["a loop whose generator is inlined", "tree", "for (const x of node.items()) sum += x * out.push(x);"],
+    ["such a loop, with an array that exists", "tree", "for (const x of node.all()) sum += x * out.push(x);"],
+    ["a spread of the keys of a map", "map", "sum += [n, ...node.keys()].join().length;"],
+    ["such a spread, in an empty array", "map", "sum += [...node.keys()].join().length;"],
+  ])("a stretch does not end between a call and %s", async (_, usual, statement) => {
+    const source = `class Tree {
+      constructor(list) { this.list = list; }
+      *items() { for (let k = 0; k < this.list.length; k++) yield this.list[k]; }
+      *all() { for (let k = 0; k < 2; k++) yield k; }
+    }
+    const list = [1, 2, 3], tree = new Tree(list), map = new Map([[4, 5]]), out = [];
+    const leaf = v => ({ v, list, items() { return [this.v]; }, all() { return this.list; }, keys() { return this.list; } });
+    function walk(count) {
+      let sum = 0;
+      for (let n = 0; n < count; n++) {
+        out.length = 0;
+        const node = n % 10 == 0 ? leaf(n) : ${usual};
+        ${statement}
+      }
+      console.log(sum);
+    }
+    walk(1e5), walk(1);`;
+    await collectionsOf(source, isProfiled, flags);
+  });
+  test("a getter is read from objects of several shapes, and changes", async () => {
+    const source = `class Base { x = 1; get place() { return { x: this.x }; } }
+    const all = [..."abcdef"].map(key => new (class extends Base { [key] = 1; })());
+    function total(count) { let sum = 0; for (let n = 0; n < count; n++) for (const o of all) sum += o.place?.x ?? 0.5; console.log(sum); }
+    total(1e4);
+    if (!process.argv[2])
+      for (const property of [{ value: { x: 2 } }, { get: () => ({ x: 3 }) }, { get: undefined, set() {} }])
+        for (const o of [all[1], Object.getPrototypeOf(all[2]), Base.prototype])
+          Object.defineProperty(o, "place", { ...property, configurable: true }), total(200);`;
+    await collectionsOf(source, isProfiled, [...flags, "--check"]);
+  });
   test("a time limit ends a loop that has no effects", async () => {
     const source = `import vm from "node:vm";
     ${VECTOR}

@@ -1,3 +1,4 @@
+// clang-format off
 // What a stretch asks before it reads or stores. None of this runs code of the program, or throws. See src/parts/stretches.
 
 // The property that a read or an assignment would meet. Nothing if an exotic object has a say.
@@ -25,13 +26,17 @@ static V part_indexes_quietly(V v, V index) {
 // Or undefined.
 static V part_getter_at(V v, V site) {
   Key key = ((Site*)site)->answer.key;
-  auto met = is_tagged(v, OBJECT_TAG, OBJECT_TAG) || is_tagged(v, FUNCTION_TAG, FUNCTION_TAG) ? meeting_of(V_P(v), key) : std::nullopt;
+  if (!is_tagged(v, OBJECT_TAG, OBJECT_TAG) && !is_tagged(v, FUNCTION_TAG, FUNCTION_TAG)) return 0;
+  Body* b = body_of(V_P(v));
+  if (Memo* m = find_memo(READS, b, key)) {
+    if (m->key == key) return 0;
+    return fill((Site*)site, m), ELEMENT(value_by(m, b), 0);
+  }
+  auto met = meeting_of(V_P(v), key);
   if (!met || !(met->flags & ACCESSOR)) return 0;
   i64 n = find_own(met->holder, key);
   V getter = ELEMENT(V_P(SLOT(body_of(met->holder), n)), 0);
-  if (Memo* m = find_memo(READS, body_of(V_P(v)), key)) fill((Site*)site, m);
-  else remember_read(V_P(v), key, met->holder, n, true);
-  return getter;
+  return remember_read(V_P(v), key, met->holder, n, true), getter;
 }
 INLINE V heir_of(V proto) { return new_object(REALM->empty_shape, 1, with(), proto); }
 // Whether an assignment to an heir that lacks the key is known to add it. The site has that prototype for as long as this is so.

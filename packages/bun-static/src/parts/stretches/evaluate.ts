@@ -12,9 +12,10 @@ import { isLoopHead } from "../inlining";
 import { CAPTURES, HOLE, Link, VARIABLES } from "../lower";
 import { FIRST_FUNCTION } from "../outline";
 import { FINDS_CLOSURE, RUNS_CODE, type Facts } from "../profile";
+import { isLiteral } from "../scalars";
 import { SEEN } from "../seen";
-import { areSame, Computed, Constant, numberOf, Virtual } from "./state";
 import type { Key, Origin, Real, State, Step, Term } from "./state";
+import { areSame, Computed, Constant, numberOf, Virtual } from "./state";
 
 /** What the emitter knows. Its facts and kinds are only guesses. */
 export interface Advisor extends Pick<Surroundings, "otherFunction" | "sourceOf"> {
@@ -24,6 +25,8 @@ export interface Advisor extends Pick<Surroundings, "otherFunction" | "sourceOf"
   allows(i: RegInstr, isOuter: boolean): boolean;
   /** Whether the usual code has the value of that register of the outer function. */
   hasValue(r: Reg): boolean;
+  /** Whether it has the fields of that register in variables, given a literal of its own or of the callee. */
+  hasScalars(r: Reg): boolean;
   /** Whether few calls of its function get there. Only a profile can tell. */
   isRare(flow: Flow, block: Block): boolean | undefined;
   /** The name that a constant is, if it is no index. */
@@ -150,7 +153,17 @@ export class Evaluator {
     const [args, depth] = [i.args.map((_, n) => this.operand(n)), frames.length];
     if (i.op === "ret") return this.#return(args[0]);
     const result = this.#resultOf(i, args);
+    if (isLiteral(i)) this.#discount(result!, this.origin.flow);
     if (frames.length === depth) this.#finish(result);
+  }
+  /** Nothing is saved by an object that the usual code does not make either. */
+  #discount(v: Term, maker: Flow) {
+    const { state, advisor, origin } = this;
+    const isPlain = v instanceof Virtual && v.origin.flow === maker && isLiteral(v.origin.i) && !v.adders.size;
+    if (!isPlain || state.frames.length > 1 || !advisor.hasScalars(origin.i.dst)) return;
+    // The results of an iterator that is not made still tell that its loop gains.
+    if (!state.frame.registers.values().some(other => other instanceof Virtual && other.kind === "instance"))
+      state.made--;
   }
   #resultOf(i: RegInstr, args: Term[]): Term | void {
     const [a, b, c] = args;
@@ -511,6 +524,7 @@ export class Evaluator {
     const { flow, block, position } = this.state.frame;
     const i = block.instrs[position];
     this.origin = { flow, block, i };
+    if (i.op === "call") this.#discount(v, frame.flow);
     if (i.op === "new" && hasKeys(v) && v.kind === "instance" && areSame(v.parents[0], frame.given[0]))
       v.construction = this.origin;
     this.#finish(v);

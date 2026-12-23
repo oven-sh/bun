@@ -223,6 +223,11 @@ export interface Surroundings {
   checks: boolean;
   without: string[];
 }
+/** The line that leads into a stretch, and the label of the usual code. */
+interface Entrance {
+  line: Line;
+  usual: number;
+}
 /** The function whose instructions are being emitted, which may be inlined in another. */
 interface Body {
   flow: Flow;
@@ -252,7 +257,8 @@ interface Body {
   appends?: Appends & { slots: Map<Reg, Line> };
   /** The instructions that stretches lead to, with their labels and the registers that those have set. */
   joins?: Map<RegInstr, { label: number; regs: Set<Reg> }>;
-  joined?: Set<Reg>;
+  /** By register, the stretches that set it. */
+  joined?: Map<Reg, Set<Entrance>>;
   /** That of the stretch, if this only stands for the function of one of its steps. */
   grade?: number;
   /** The call whose result this is inlined for, if that is owned, and whether it may use the region. */
@@ -917,6 +923,7 @@ export class PartEmitter {
       this.#body.copy!.steps?.push([this.lines.length]);
       if (result && i.guards?.result) this.#guardResult(result, i.guards.result, i.dst);
       if (result) this.#define(i.dst, result);
+      this.#closeStretches(i, result);
     }
     if (this.#added.length) throw new Error("a store to a struct is still waiting");
   }
@@ -1071,6 +1078,7 @@ export class PartEmitter {
       allows: (i, isOuter) =>
         !isOuter || !(fused?.has(i) || appends?.shares.has(i) || appends?.sites.has(i) || appends?.operands.has(i)),
       hasValue: r => ![methods, unmade, scalars, generators].some(all => all?.has(r)) && !values.get(r)?.lent,
+      hasScalars: r => !!scalars?.has(r),
       isRare(flow, { id }) {
         const counts = profile?.countsOf(flow.code.id, flow.blocks.length);
         return profile && (!counts || 32 * counts[id] <= counts[0]);
@@ -1086,7 +1094,7 @@ export class PartEmitter {
       },
       calleeOf: (origin, classes = [], isOfReceiver) => {
         const key = origin.i.node.callee?.property?.name;
-        const ofClass = key && classes.map(id => this.around.memberOf(keyInClass(id, key))[1]).find(Boolean);
+        const ofClass = key && classes.map(id => this.around.memberOf(keyInClass(id, key))?.[1]).find(Boolean);
         const [usual, named] = [factsOf(origin, CALLEE), this.#expecting(ofClass || this.#member(key)[1])];
         return isOfReceiver && ofClass ? (named ?? usual) : (usual ?? named);
       },
@@ -1133,6 +1141,7 @@ export class PartEmitter {
     const place = this.#places.ofKey("%pause");
     const pause = this.#placed(place, this.#load(counter, 4, "w"));
     const first = this.#line(`Branch ${pause} ${pausing} ${labels.get(pieces[0])}`);
+    const entrance = { line: first, usual };
 
     this.#stretch = { failure, counter, handler: this.#handler, frames: this.#frames };
     const isRare = ({ end }: Piece) => end.kind === "fail";
@@ -1176,6 +1185,7 @@ export class PartEmitter {
             this.#permitting(undefined, () => this.#makeVirtual(v, valueOf)),
           );
         this.#leaveStretch(
+          entrance,
           end.origin,
           Array.from(end.registers, ([r, v]) => [r, valueOf(v)]),
         );
@@ -1201,10 +1211,10 @@ export class PartEmitter {
     if (storage?.loops.get(to)?.has(from) === false) this.#noteTop(to.id);
     if (storage?.opens.has(to)) this.#noteTop(WHOLE);
   }
-  #leaveStretch({ block, i }: Origin, registers: [Reg, Value][]) {
+  #leaveStretch(entrance: Entrance, { block, i }: Origin, registers: [Reg, Value][]) {
     const body = this.#body;
     for (const [r, v] of registers) {
-      (body.joined ??= new Set()).add(r);
+      (body.joined ??= new Map()).getOrInsert(r, new Set()).add(entrance);
       this.#line(`Set ${this.#as(v, this.#repIn(r))} ${this.#variable(r)}`);
       if (body.scalars?.has(r)) this.#setScalars(body.scalars.get(r)!);
     }
@@ -1215,6 +1225,15 @@ export class PartEmitter {
     }));
     for (const [r] of registers) join.regs.add(r);
     this.#line(`Jump ${join.label}`);
+  }
+  /** A stretch only sets registers. Where the usual code has left more than its result to what follows, none may go past it. */
+  #closeStretches(i: RegInstr, result: Value | undefined) {
+    const { joined, methods, generators } = this.#body;
+    const entrances = joined?.get(i.dst);
+    if (!entrances) return;
+    const isOfGenerator = generators?.has(i.dst) || generators?.values().some(({ call }) => call === i);
+    if (result && !isOfGenerator && !methods.has(i.dst) && this.#holder?.read !== i) return;
+    for (const { line, usual } of entrances) this.lines[line] = `Jump ${usual}`;
   }
   #joinStretches(i: RegInstr) {
     const { joins, values, flow } = this.#body;
@@ -1283,7 +1302,7 @@ export class PartEmitter {
       case "getter": {
         const site = this.#siteOfStep(1, x);
         const quickly = (need: Need) => this.#load(this.#field(this.#bySite(a, site, 4, need), 8), 0);
-        return found(this.#either("i", quickly, () => this.#stub("getter_at", a, site)));
+        return found(this.#either("i", quickly, () => (this.#countMiss(), this.#stub("getter_at", a, site))));
       }
       case "prototype": {
         const line = this.#op("ZShr", this.#loadFixed(this.#as(a, "V"), 4, "i"), this.#word(32));
@@ -1297,7 +1316,7 @@ export class PartEmitter {
         return void this.#either(
           "v",
           need => need(isKnown),
-          () => need(this.#test("adds_at", a, site)),
+          () => (this.#countMiss(), need(this.#test("adds_at", a, site))),
         );
       }
       case "same":

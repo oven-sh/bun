@@ -58,6 +58,16 @@ describe.concurrent.skipIf(!hasTier)("clients", () => {
     await program.compare([server.url.href]);
   });
 
+  test("what process.env inherits is no variable", async () => {
+    using server = secureServer();
+    using program = await built(`import https from "node:https";
+      Object.setPrototypeOf(process.env, { NODE_TLS_REJECT_UNAUTHORIZED: "0" });
+      console.log(await outcome(() => new Promise((yes, no) => https.get(process.argv[2], yes).on("error", no))));
+      console.log(await outcome(() => fetch(process.argv[2])));
+      process.exit();`);
+    await program.compare([server.url.href]);
+  });
+
   test("a session keeps the files that it was made with", async () => {
     using server = secureServer();
     using program = await built(`import fs from "node:fs";
@@ -205,12 +215,20 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
       await new Promise(done => server.listen(0, "127.0.0.1", done));
       for (const start of [https.get, url => https.request(url).end()]) {
         const request = start("https://localhost:" + server.address().port);
-        const { statusCode } = await new Promise(done => request.on("response", done));
+        const { statusCode } = await new Promise(done => request.on("response", done).on("error", done));
         console.log(statusCode, request instanceof http.ClientRequest, request.agent instanceof https.Agent);
       }
       process.exit();`;
     using program = await built(source, ["--without=inference"]);
     expect(await program.compare([text, tls.cert, tls.key])).toBe("200 true true\n".repeat(2));
+  });
+
+  test("a module that the engine loads as it starts", async () => {
+    const source = `import http2 from "node:http2"; import tls from "node:tls";
+      new Function(process.argv[2])(http2);
+      console.log(tls.DEFAULT_MIN_VERSION);`;
+    using program = await built(source, ["--allow-code-from-disk"]);
+    await program.compare([`/* bun:jsc */ process.getBuiltinModule("tls").DEFAULT_MIN_VERSION = "TLSv1.3"`]);
   });
 
   test.each(["closed", "inference"])("variables without %s", async mode => {

@@ -114,6 +114,7 @@ extern "C" char __start_static_tier_bss[], __stop_static_tier_bss[], __start_sta
 extern "C" char __start_static_tier_checked_bss[], __stop_static_tier_checked_bss[], __start_static_tier_checked_data[], __stop_static_tier_checked_data[];
 extern "C" size_t Bun__process_dlopen_count;
 extern "C" void Bun__ageNextTickQueue();
+extern "C" void Bun__showLoadedModulesToStaticTier(JSC::JSGlobalObject*);
 extern "C" JSC::EncodedJSValue Bun__StaticTier__askPlugins(JSC::JSGlobalObject*, const BunString* name, const BunString* importer, int32_t kind);
 extern "C" size_t Bun__StaticCodec__compress(const std::pair<char*, size_t>& input, std::pair<char*, size_t>&& output);
 extern "C" bool Bun__StaticCodec__expand(const std::pair<char*, size_t>& input, std::pair<char*, size_t>&& output);

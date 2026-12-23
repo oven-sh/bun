@@ -1302,6 +1302,7 @@ function bridge(roots, units, open) {
   const replaced = new WeakMap();
   /** What the engine itself had, where the program has replaced a member of the system library. */
   const firstValues = new WeakMap();
+  let observer;
   const firstAt = (o, key) => firstValues.get(o)?.get(key) ?? o[key];
   /** For each accessor of a prototype that the program has replaced, an object that still has it. */
   const firstAccessors = new WeakMap();
@@ -1750,7 +1751,7 @@ function bridge(roots, units, open) {
       Reflect.set(value, "setGlobalProxyFromEnv", withApply(value.setGlobalProxyFromEnv, apply));
     }
     const expose = name => observe(undefined, name, getBuiltinModule(name));
-    binding.observe(observe);
+    observer = observe;
     addMirrored("globalThis", globalThis, ["fetch"]);
 
     Object.assign(OPERATIONS, open.operations, {
@@ -2117,6 +2118,7 @@ function bridge(roots, units, open) {
     likenessOf, optionOf, isOrdinary, reclaim, giveBack, update, expectRealms, identify, traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
     SERIALIZERS, open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
   if (open) binding.watchSources(copyIds, originals, times, decorations);
+  if (open) binding.observe(observer);
   if (open && units.length) binding.expectCode(false);
   const isWaiting = binding.run();
   if (isWaiting) return new Promise(resolve => (OPERATIONS.endTopLevel = resolve));

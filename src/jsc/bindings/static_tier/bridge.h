@@ -1221,7 +1221,7 @@ BINDING(watchSources) {
   for (u32 n = 0; n < std::size(BRIDGE.own_tables); n++) BRIDGE.own_tables[n] = ARGUMENT(n).asCell();
   return noteSource = note_source, JSC::jsUndefined();
 }
-BINDING(observe) { return JSC::gcProtect(observer = JSC::asObject(ARGUMENT(0))), JSC::jsUndefined(); }
+BINDING(observe) { return JSC::gcProtect(observer = JSC::asObject(ARGUMENT(0))), Bun__showLoadedModulesToStaticTier(realm), JSC::jsUndefined(); }
 // Takes an object and a string.
 BINDING(watchMember) {
   JSObject* holder = ARGUMENT(0) == realm->globalThis() ? realm : JSC::asObject(ARGUMENT(0));

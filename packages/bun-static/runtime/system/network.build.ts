@@ -75,7 +75,10 @@ export const patches: Area["patches"] = {
   ],
   "node:tls": [
     // Bun's process.env has this as its own even when it is not set.
-    ["process.env.NODE_TLS_REJECT_UNAUTHORIZED", "$$optionsIn(process.env).NODE_TLS_REJECT_UNAUTHORIZED"],
+    [
+      "process.env.NODE_TLS_REJECT_UNAUTHORIZED",
+      `(process.env !== $$firstEnv || Object.hasOwn(process.env, "NODE_TLS_REJECT_UNAUTHORIZED") ? $& : undefined)`,
+    ],
     [/Bun\.CryptoHasher\.hash\(("sha1"), (.*), ("hex")\)/, `$$sys.digestOf($$sys.digestNamed($1), $2).toString($3)`],
     serverOfEngine("tls", "$leavesTlsServers()"),
     // Only the engine can take over a socket that it has accepted.

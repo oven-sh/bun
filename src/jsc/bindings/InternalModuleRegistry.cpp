@@ -401,6 +401,18 @@ static void showToStaticTier(JSGlobalObject* globalObject, InternalModuleRegistr
     }
 }
 
+extern "C" void Bun__showLoadedModulesToStaticTier(JSGlobalObject* globalObject)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    auto* registry = defaultGlobalObject(globalObject)->internalModuleRegistry();
+    for (unsigned i = 0; i < InternalModuleRegistryConstants::moduleCount; i++) {
+        auto id = static_cast<InternalModuleRegistry::Field>(i);
+        if (JSValue module = registry->internalField(id).get(); module && module.isObject())
+            showToStaticTier(globalObject, id, module);
+        RETURN_IF_EXCEPTION(scope, );
+    }
+}
+
 JSValue InternalModuleRegistry::requireId(JSGlobalObject* globalObject, VM& vm, Field id)
 {
     auto throwScope = DECLARE_THROW_SCOPE(vm);

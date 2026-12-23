@@ -8,7 +8,7 @@
 // Such a recording is large, and fits one source and one compiler. A saved profile has what a build has read of it, by anchors.
 // It is a compressed `Table` with an entry for each chunk that has run.
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import { ownFile } from "../home";
 import { nameOfKey } from "../open/image";
 import { FUNCTIONS, RUNTIME } from "../runtime";
@@ -98,6 +98,8 @@ export interface Summary {
   whereabouts?: Whereabouts[];
   leanings?: number[];
   guesses?: Guess[];
+  /** Of a saved profile. See foreseen.ts. */
+  texts?: string[];
   /** See orders.ts. */
   engineOrder?: string;
 }
@@ -107,6 +109,10 @@ export const mismatchesBeside = (path: string) => `${path}.mismatches`;
 export const patternsBeside = (path: string) => `${path}.patterns`;
 /** And "part_noting_made" of packing.h. */
 export const shapesBeside = (path: string) => `${path}.shapes`;
+/** And "record_text" of foreseen.h. */
+export const textsBeside = (path: string) => `${path}.texts`;
+/** The texts that the recording executable has. */
+export const foreseenBeside = (path: string) => `${path}.foreseen`;
 const linesOf = (path: string) =>
   [...new Set(existsSync(path) ? readFileSync(path, "utf8").split("\n").slice(0, -1) : [])].sort();
 function rowAt(words: Uint32Array, place: number, from: number) {
@@ -129,15 +135,30 @@ function readSaved(file: Buffer): Summary | undefined {
 /** A saved profile of the system library alone. train.ts makes it. */
 export const TRAINING = ownFile("../runtime/system.profile");
 export const readTraining = () => readSaved(readFileSync(TRAINING));
-export function readProfile(path: string, source: string): Summary {
+/** The texts to compile. If a recording has counts for some, it only fits a source with just those, unless they are all that is wanted of it. */
+export function textsOf(path: string, wantsAll: boolean): string[] {
+  const [start, fd] = [Buffer.alloc(4), openSync(path, "r")];
+  (readSync(fd, start), closeSync(fd));
+  if (start.readUInt32LE() === ZSTD) return readSaved(readFileSync(path))?.texts ?? [];
+  const [counted, others] = [foreseenBeside(path), textsBeside(path)].map(file =>
+    existsSync(file) ? readFileSync(file, "utf8").split("\n").slice(0, -1) : [],
+  );
+  // Not all may fit, so those of more runs come first.
+  const byRuns = [...Map.groupBy(others.sort(), line => line).values()].sort((a, b) => b.length - a.length);
+  const lines = counted.length && !wantsAll ? counted : new Set([...counted, ...byRuns.flat()]);
+  return Array.from(lines, line => JSON.parse(line));
+}
+/** "end" is where the texts of foreseen.ts begin. The recording may be without them. */
+export function readProfile(path: string, source: string, end = source.length): Summary {
   const file = readFileSync(path);
   if (file.length > 4 && file.readUInt32LE() === ZSTD) {
     const summary = readSaved(file);
     if (!summary) throw new Error(`"${path}" is not a profile that this compiler can read`);
-    return summary;
+    return { ...summary, texts: undefined };
   }
   const all = new Uint32Array(file.buffer, file.byteOffset, Math.floor(file.length / 4));
-  if (all[0] !== hashOf(source)) throw new Error(`"${path}" is not a profile of this program`);
+  if (all[0] !== hashOf(source) && all[0] !== hashOf(source.slice(0, end)))
+    throw new Error(`"${path}" is not a profile of this program`);
   const [words, totals, peaks] = [inSegments(ENTRIES + 2 * all[1]), all[3] / 4, all[3] / 4].map(shared);
   words.set(all.subarray(0, words.length));
   const [runs, builds] = [0, 1].map(() => new Uint32Array(totals.length));

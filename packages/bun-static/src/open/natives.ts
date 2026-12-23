@@ -107,6 +107,7 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_evaluate: runs("aavv", ANY),
   dyn_hold_owned: runs("a", VOID),
   dyn_may_evaluate: pure("", BOOLEAN),
+  dyn_foreseen: pure("vi", ANY),
   dyn_is_atom: pure("v", BOOLEAN),
   dyn_is_sloppy_text: pure("v", BOOLEAN),
   dyn_trace: pure("a", ({ dynamic }) => T.instanceOf(dynamic.array)),

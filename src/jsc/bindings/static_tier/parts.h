@@ -10,7 +10,7 @@ enum { IS_UNDEFINED, IS_BOOLEAN, IS_NUMBER, IS_STRING, IS_SYMBOL, IS_BIGINT, IS_
 // The notes begin with the address of each function or piece of one, then have where the note of each is.
 typedef struct Parts {
   u32 code, functions, runtime;
-  R thrown, starts, variables, lane, first_lane, profile, declarations, observations, modules, progress, arguments, kinds[KINDS], helpers[HELPERS];
+  R thrown, starts, variables, lane, first_lane, profile, declarations, observations, foreseen, modules, progress, arguments, kinds[KINDS], helpers[HELPERS];
 #define X(name, link) R name;
   PART_LINKS(X)
 #undef X

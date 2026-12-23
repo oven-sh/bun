@@ -8,8 +8,8 @@ import { clock, OUT_OF_TIME } from "./src/tools";
 
 const USAGE = `usage: bun cli.ts <entry> -o <outfile> [--strict] [--image] [--explain] [--check] [--no-collector] [--allow-traps]
   [<worker or addon>...] [--root <directory>] [--asset-naming <pattern>] [--allow-code-from-disk] [--exec-argv=<option>]... [--no-function-source] [--sealed [--verify-prebuilt] [--with records]] [--with tours,workers]
-  [--signatures <file>] [--assume-env] [--without values,stack,borrow,drops,turns,regions,integers,hoisting,chains,versions,hunches,loops,walks,patterns,closed,layouts,structs,snapshot,caution,inference,parts,solver,annotations,decoys,rare,ownership,proofs,trust,scalars,records,embedding,packing,recursion,leanings,order,modules,system,wasm,idioms,delays,settling,appends,ropes,moving,compression,cold,trimming,bundler,paths,steps,futures,pieces,wss,sharing,linker,overlap,removal,pages,leads,heat,predictions,training,precompiled,bootstrap]
-  [--record <profile>] [--profile <profile> [--save-profile <file>]] [--map-by-page] [--observe <file>] [--no-bundle] [--keep <directory>] [--asset <path>]...
+  [--signatures <file>] [--assume-env] [--without values,stack,borrow,drops,turns,regions,integers,hoisting,chains,versions,hunches,loops,walks,patterns,closed,layouts,structs,snapshot,caution,inference,parts,solver,annotations,decoys,rare,ownership,proofs,trust,scalars,records,embedding,packing,recursion,leanings,order,modules,system,wasm,idioms,delays,settling,appends,ropes,moving,compression,cold,trimming,bundler,paths,steps,futures,pieces,wss,sharing,linker,overlap,removal,pages,leads,heat,predictions,foresight,training,precompiled,bootstrap]
+  [--record <profile>] [--profile <profile> [--save-profile <file>]] [--foresee <profile>] [--map-by-page] [--observe <file>] [--no-bundle] [--keep <directory>] [--asset <path>]...
    or: bun cli.ts --rehearse <executable> -- <command that starts it>`;
 const SYNTAX = {
   allowPositionals: true,
@@ -43,6 +43,7 @@ const SYNTAX = {
     "rehearse": { type: "string" },
     "profile": { type: "string" },
     "save-profile": { type: "string" },
+    "foresee": { type: "string" },
   },
 } as const;
 function misused(how?: string): never {
@@ -76,7 +77,7 @@ if (
   extras.some(name => name !== "tours" && name !== "workers" && (name !== "records" || !values.sealed)) ||
   without.some(
     name =>
-      !/^(values|stack|borrow|drops|turns|regions|integers|hoisting|chains|versions|hunches|loops|walks|patterns|closed|layouts|structs|snapshot|caution|inference|parts|solver|annotations|decoys|rare|ownership|proofs|trust|scalars|records|embedding|packing|recursion|leanings|order|modules|system|wasm|idioms|delays|settling|appends|ropes|moving|compression|cold|trimming|bundler|paths|steps|futures|pieces|wss|sharing|linker|overlap|removal|pages|leads|heat|predictions|training|precompiled|bootstrap)$/.test(
+      !/^(values|stack|borrow|drops|turns|regions|integers|hoisting|chains|versions|hunches|loops|walks|patterns|closed|layouts|structs|snapshot|caution|inference|parts|solver|annotations|decoys|rare|ownership|proofs|trust|scalars|records|embedding|packing|recursion|leanings|order|modules|system|wasm|idioms|delays|settling|appends|ropes|moving|compression|cold|trimming|bundler|paths|steps|futures|pieces|wss|sharing|linker|overlap|removal|pages|leads|heat|predictions|foresight|training|precompiled|bootstrap)$/.test(
         name,
       ),
   )
@@ -121,12 +122,14 @@ try {
     record: values.record,
     observe: values.observe,
     profile: values.profile,
+    foresee: values.foresee,
     saveProfile: values["save-profile"],
   });
   const { emitter, source } = result;
   if (result.inParts !== undefined)
     console.log(`${result.inParts} functions are compiled in parts, with dynamic objects: ${result.reason}`);
   else if (result.reason) console.log(`some objects are dynamic: ${result.reason}`);
+  if (result.foreseen) console.log(`${result.foreseen} functions from strings are compiled too`);
   if (clock.hasRunOut) console.log(`a top-level statement ${OUT_OF_TIME}`);
   for (const { name, reason } of emitter?.plan.inference.snapshot.units.values() ?? [])
     console.log(`${name} runs in AOT: ${reason}`);

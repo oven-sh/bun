@@ -17,8 +17,9 @@ const fromPacked: typeof compileBundle = (_entry, _signatures, options) => {
   return compilePacked(packed, options);
 };
 const report = await makeExecutable(entry, options, options.noBundle ? compileBundle : fromPacked).then(
-  ({ inParts, reason, workers, hasStaticWorkers, forked, caveats, summary }) => ({
+  ({ inParts, foreseen, reason, workers, hasStaticWorkers, forked, caveats, summary }) => ({
     inParts,
+    foreseen,
     reason,
     workers,
     hasStaticWorkers,

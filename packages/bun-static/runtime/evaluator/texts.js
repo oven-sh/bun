@@ -71,10 +71,14 @@ const MAX_TEXT = 2 ** 21;
 
 /** The compiler's state is that of one text, and a getter that it runs into might evaluate another. */
 let isCompiling = false;
+const mayCompile = text =>
+  $c_dyn_may_evaluate() &&
+  text.length <= MAX_TEXT &&
+  !hasSign(text, SWITCHED_OFF) &&
+  !(text.includes("RegExp") && hasSign(text, BESIDE_REGEXP));
 /** Null if it is left to the engine. */
 function compileText(text, isStrict, isDirect, opening, undeclared) {
-  if (isCompiling || !$c_dyn_may_evaluate() || text.length > MAX_TEXT || hasSign(text, SWITCHED_OFF)) return null;
-  if (text.includes("RegExp") && hasSign(text, BESIDE_REGEXP)) return null;
+  if (isCompiling || !mayCompile(text)) return null;
   try {
     isCompiling = true;
     if (__inParts) FOR_RUNTIME[FILE_OF_FRAMES] ??= fileOfFrames();

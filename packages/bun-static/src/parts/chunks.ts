@@ -78,11 +78,11 @@ export function startOf(slot: number) {
 }
 
 /** Where each part ends. The chunks that have the same unit make up one. */
-export function partEnds(size: number, systemEnd: number, unitAt: (position: number) => unknown) {
+export function partEnds(size: number, bounds: number[], unitAt: (position: number) => unknown) {
   const [{ cuts }, ends] = [chunks, [] as number[]];
   for (let n = 1; n < cuts.length; n++) {
     const [unit, isFull] = [unitAt(cuts[n]), cuts[n + 1] - (ends.at(-1) ?? 0) > size];
-    if (cuts[n] === systemEnd || n + 1 === cuts.length || unit !== unitAt(cuts[n - 1]) || (isFull && !unit))
+    if (bounds.includes(cuts[n]) || n + 1 === cuts.length || unit !== unitAt(cuts[n - 1]) || (isFull && !unit))
       ends.push(cuts[n]);
   }
   return ends;

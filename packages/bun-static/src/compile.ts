@@ -51,9 +51,11 @@ import { OpenInference } from "./open/infer";
 import { Origins } from "./origins";
 import { Ownership } from "./ownership";
 import { showPositions } from "./parts/annotations";
+import { Foreseen, ForeseenOrigins } from "./parts/foreseen";
 import { Front, type PartOptions } from "./parts/front";
 import { Linker } from "./parts/link";
 import { prebuild } from "./parts/prebuilt";
+import { textsOf } from "./parts/profile";
 import { placeAt } from "./places";
 import { Plan } from "./plan";
 import { brokenNoHeapContracts, leftToCollector, locate, summaryOf } from "./report";
@@ -211,20 +213,31 @@ function caveatsOfProfile(unsteady?: string[]) {
 }
 /** The program's own objects are all dynamic, and none of it runs during the build. */
 async function compileInParts(bundle: Bundle, program: string, options: CompileOptions, system?: SystemLibrary) {
-  const again = () =>
-    tryInParts(bundle, program, { ...options, without: [...(options.without ?? []), "overlap"] }, system);
-  return (await tryInParts(bundle, program, options, system)) ?? (await again())!;
+  const { foresee, profile, noFunctionSource, without = [] } = options;
+  const from = noFunctionSource || without.includes("foresight") ? undefined : (profile ?? foresee);
+  const texts = from ? textsOf(from, !profile) : [];
+  const again = () => tryInParts(bundle, program, texts, { ...options, without: [...without, "overlap"] }, system);
+  return (await tryInParts(bundle, program, texts, options, system)) ?? (await again())!;
 }
-async function tryInParts(bundle: Bundle, program: string, options: CompileOptions, system?: SystemLibrary) {
-  const source = system ? withSystemLibrary(program, system, bundle.cuts) : program;
+async function tryInParts(
+  bundle: Bundle,
+  program: string,
+  texts: string[],
+  options: CompileOptions,
+  system?: SystemLibrary,
+) {
+  const own = system ? withSystemLibrary(program, system, bundle.cuts) : program;
+  const [foreseen, script] = [new Foreseen(texts, own.length), EMBEDDED + options.script];
+  const source = own + foreseen.source;
+  const origins = foreseen.source ? new ForeseenOrigins(bundle.origins, foreseen, script) : bundle.origins;
   const takeEngine = (engine: string): void => options.takeEngine!(bundle, engine, front.profile?.engineOrder);
-  using front = new Front(source, EMBEDDED + options.script, options, takeEngine, system);
+  using front = new Front(source, script, options, takeEngine, foreseen, system);
   if (options.keep) await Bun.write(join(options.keep, "program.js"), source);
-  front.meanwhile = () => bundle.origins.prepare(source, system?.source.length);
+  front.meanwhile = () => origins.prepare(source, system?.source.length);
   const linker = new Linker(front);
   let find: ReturnType<Bundle["origins"]["finder"]> | undefined;
   function shown(at: number) {
-    const from = (find ??= bundle.origins.finder(source, system?.source.length))(at);
+    const from = (find ??= origins.finder(source, system?.source.length))(at);
     return from ? `${from.file}:${from.line}:${from.column}` : "the library";
   }
   function withPositions(error: Error): never {
@@ -234,7 +247,7 @@ async function tryInParts(bundle: Bundle, program: string, options: CompileOptio
     return void progress("starts again, since the prelude lacks something");
   const { sealed, record, without } = front.options;
   const prebuilds = !!sealed && !without?.includes("snapshot");
-  const image = await linker.link(bundle.origins, prebuilds).catch(withPositions);
+  const image = await linker.link(origins, prebuilds).catch(withPositions);
   const [engine, { caveats, summary }] = [await front.prelude.result("engine"), await front.prelude.result("code")];
   for (const line of front.explanation ?? [])
     console.log(line.map(x => (typeof x === "number" ? shown(x) : x)).join(""));
@@ -252,6 +265,7 @@ async function tryInParts(bundle: Bundle, program: string, options: CompileOptio
     toPrebuild,
     emitter: undefined,
     inParts: linker.descriptions.size,
+    foreseen: foreseen.texts.length,
   };
 }
 /** Some objects are dynamic. */
@@ -377,8 +391,8 @@ export async function compileProgram(entry: string, signatures: string, options:
   let reason = "it was asked for";
   const [made, script] = [{}, EMBEDDED + options.script];
   const movesCode = namesForEngine(signatures).length > 0;
-  const { record, profile, sealed, withWorkers } = options;
-  const wantsParts = record || profile || sealed || withWorkers || options.without?.includes("inference");
+  const { record, profile, foresee, sealed, withWorkers } = options;
+  const wantsParts = record || profile || foresee || sealed || withWorkers || options.without?.includes("inference");
   if (withWorkers && refusesSystem(options)) throw new Error("--with workers needs the system library");
   if (wantsParts && (options.strict || movesCode))
     throw new Error("a build in parts can be neither strict nor have aot rules");
@@ -527,7 +541,16 @@ async function compileImage(bundle: Bundle, plan: Plan, options: CompileOptions)
     },
   );
   const [engine, summary] = [engineSource(plan), summaryOf(emitter)];
-  return { emitter, source, image, engine, summary, caveats: caveats(plan.inference.snapshot), inParts: undefined };
+  return {
+    emitter,
+    source,
+    image,
+    engine,
+    summary,
+    caveats: caveats(plan.inference.snapshot),
+    inParts: undefined,
+    foreseen: 0,
+  };
 }
 
 function findInFile(fd: number, text: string) {
@@ -861,6 +884,7 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
   if (real(given.profile).includes(real(outfile)[0])) throw new Error(`the output would overwrite "${given.profile}"`);
   if (given.verify && !given.sealed) throw new Error("--verify-prebuilt needs --sealed");
   if (given.observe && !given.sealed) throw new Error("--observe needs --sealed");
+  if (given.foresee && given.profile) throw new Error("--profile has its own texts, and takes no --foresee");
   if (given.saveProfile && !given.profile) throw new Error("--save-profile needs a recording as --profile");
   if (statSync(outfile, { throwIfNoEntry: false })?.isFile() === false)
     throw new Error(`"${outfile}" is not a regular file`);

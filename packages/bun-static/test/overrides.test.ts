@@ -38,3 +38,10 @@ test("the prelude only repeats a name on purpose", () => {
 test("the evaluator repeats no name", () => {
   expect(repeatedIn(filesLike("evaluator/*.js").filter(file => file !== "evaluator/entry.js"))).toEqual([]);
 });
+
+test.each(["Tag", "Gift", "Op"])("the protocol's %s repeats no number", name => {
+  const statements = [...statementsOf(readFileSync(join(runtime, "protocol.js"), "utf8"))];
+  const { properties } = statements.find(n => namesIn(n)[0] === name)!.declarations[0].init;
+  const numbers: number[] = properties.map((n: Node) => n.value.value);
+  expect(numbers).toEqual([...new Set(numbers)]);
+});

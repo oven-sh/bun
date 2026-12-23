@@ -89,15 +89,15 @@ impl InferGlobals {
 }
 
 /// The [`LanguageOptions`] fields computed from `$env` and `globals` in `languageOptions`. Most configs in a run share
-/// the same values, and `all` is long.
+/// the same values, and the lists of globals are long.
 #[derive(Clone, Debug)]
 pub(crate) struct GlobalsFromOptions {
     all: Arc<Vec<(Box<[u8]>, Global)>>,
     order: Arc<Vec<Box<[u8]>>>,
-    enabled_own: Vec<Box<[u8]>>,
+    enabled_own: Arc<Vec<Box<[u8]>>>,
     shadowed_env_globals: Vec<(Box<[u8]>, Global)>,
     envs: Vec<Box<[u8]>>,
-    own: Vec<(Box<[u8]>, Global)>,
+    own: Arc<Vec<(Box<[u8]>, Global)>>,
 }
 
 impl GlobalsFromOptions {
@@ -164,10 +164,10 @@ impl GlobalsFromOptions {
         GlobalsFromOptions {
             all: Arc::new(globals),
             order: Arc::new(order),
-            enabled_own: enabled_own_globals,
+            enabled_own: Arc::new(enabled_own_globals),
             shadowed_env_globals,
             envs,
-            own: own_globals,
+            own: Arc::new(own_globals),
         }
     }
 }
@@ -225,7 +225,7 @@ pub struct LanguageOptions {
     /// The same names in configuration property order. Overrides keep their first position; settings are in `globals`.
     pub global_order: Arc<Vec<Box<[u8]>>>,
     /// The names that `globals` itself enables, not those from an `env`. Sorted.
-    pub enabled_own_globals: Vec<Box<[u8]>>,
+    pub enabled_own_globals: Arc<Vec<Box<[u8]>>>,
     /// With an oxlint config: the `env` setting of each variable that `globals` turns off. See
     /// [`File::global`](crate::ast::File::global).
     pub shadowed_env_globals: Vec<(Box<[u8]>, Global)>,
@@ -234,7 +234,7 @@ pub struct LanguageOptions {
     pub envs: Vec<Box<[u8]>>,
     /// The entries of `globals` itself, including the ones it turns off and excluding what an `env` defines. Sorted by
     /// name.
-    pub own_globals: Vec<(Box<[u8]>, Global)>,
+    pub own_globals: Arc<Vec<(Box<[u8]>, Global)>>,
     pub parser: Parser,
     /// The parser is `@babel/eslint-parser`, which does its own scope analysis. See
     /// [`LanguageOptions::has_function_scope_at_top_level`].
@@ -740,10 +740,10 @@ impl Default for LanguageOptions {
             source_type: SourceType::Module,
             globals: Arc::default(),
             global_order: Arc::default(),
-            enabled_own_globals: Vec::new(),
+            enabled_own_globals: Arc::default(),
             shadowed_env_globals: Vec::new(),
             envs: Vec::new(),
-            own_globals: Vec::new(),
+            own_globals: Arc::default(),
             parser: Parser::Espree,
             is_babel: false,
             global_return: false,

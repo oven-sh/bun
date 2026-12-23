@@ -208,7 +208,7 @@ impl FileSettings {
         language: &LanguageOptions,
         sources: &[&Json],
         parser: Option<&Json>,
-    ) -> Arc<FileSettings> {
+    ) -> FileSettings {
         let sources = has_non_json_value(&language.settings).then(|| {
             let sources = sources.iter().map(|it| (*it).clone());
             let mut sources_json = Vec::new();
@@ -299,11 +299,16 @@ impl FileSettings {
         ]);
         let mut json = Vec::new();
         write_json(&mut json, &all);
-        Arc::new(FileSettings {
+        FileSettings {
             id,
             json: json.into(),
             globals,
             sources,
-        })
+        }
+    }
+
+    /// True if rules can't tell the two apart.
+    pub(crate) fn has_same_data(&self, other: &FileSettings) -> bool {
+        self.json == other.json && self.sources == other.sources
     }
 }

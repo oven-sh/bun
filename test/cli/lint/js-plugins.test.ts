@@ -3041,6 +3041,49 @@ export default {
   );
 
   test(
+    "configs that only differ in their rules share their settings, and others don't",
+    async () => {
+      const { raw, stderr, exitCode } = await lint(
+        {
+          "eslint.config.mjs": `
+          import own from "./own.mjs";
+          export default [
+            { files: ["*.js"], plugins: { own }, settings: { mine: 1 }, rules: { "own/says": "error" } },
+            { files: ["b.js"], rules: { "no-var": "error" } },
+            { files: ["c.js"], settings: { mine: 2 } },
+            { files: ["d.js"], languageOptions: { globals: { extra: "readonly" } } },
+          ];`,
+          "own.mjs": `
+          const seen = [];
+          const says = { create: ({ report, settings, sourceCode }) => ({ Program(node) {
+            if (!seen.includes(settings)) seen.push(settings);
+            const names = sourceCode.scopeManager.globalScope.set;
+            report({ node, message: JSON.stringify([seen.indexOf(settings), settings.mine, names.has("extra")]) });
+          } }) };
+          export default { rules: { says } };`,
+          "a.js": "1;\n",
+          "b.js": "1;\n",
+          "c.js": "1;\n",
+          "d.js": "1;\n",
+        },
+        ["-f", "json", "--threads", "1", "a.js", "b.js", "c.js", "d.js"],
+      );
+      expect(stderr).not.toContain("error:");
+      const [a, b, c, d] = JSON.parse(raw).map((it: any) => JSON.parse(it.messages[0].message));
+      expect([a.slice(1), b.slice(1), c.slice(1), d.slice(1)]).toEqual([
+        [1, false],
+        [1, false],
+        [2, false],
+        [1, true],
+      ]);
+      expect(b[0]).toBe(a[0]);
+      expect(new Set([a[0], c[0], d[0]]).size).toBe(3);
+      expect(exitCode).toBe(1);
+    },
+    timeout,
+  );
+
+  test(
     "a rule sees the config's settings, with an oxlint config too",
     async () => {
       const { stdout, exitCode } = await lint(

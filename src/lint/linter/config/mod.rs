@@ -1978,11 +1978,9 @@ impl Config {
                 .iter()
                 .filter_map(|index| self.objects.get(*index as usize)?.source.as_ref())
                 .collect();
-            config.js_settings = Some(js_plugin::FileSettings::from_objects(
-                &config.language,
-                &sources,
-                parser_location,
-            ));
+            let settings =
+                js_plugin::FileSettings::from_objects(&config.language, &sources, parser_location);
+            config.js_settings = Some(self.cache.js_settings(settings));
         }
         // Only set from here on, because a rule that's turned off can be configured without its plugin.
         if !self.flavor.accepts_all_plugins() && self.flavor != ConfigFlavor::BuiltIn {
@@ -2003,8 +2001,10 @@ impl Config {
             let commonjs = config.language.without_module_syntax.as_deref();
             let commonjs = commonjs.filter(|_| config.js_settings.is_some());
             // There's no config file, so no object has a `$source`.
-            config.js_settings_without_module_syntax =
-                commonjs.map(|it| js_plugin::FileSettings::from_objects(it, &[], parser_location));
+            config.js_settings_without_module_syntax = commonjs.map(|it| {
+                let settings = js_plugin::FileSettings::from_objects(it, &[], parser_location);
+                self.cache.js_settings(settings)
+            });
         }
         let on = || (config.rules.iter()).filter(|it| it.severity != Severity::Off);
         // ESLint 10 and later reject a rule that doesn't support the file's language.

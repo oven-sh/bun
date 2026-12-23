@@ -3402,11 +3402,12 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         let Some(alias) = import.alias else {
             return is_type;
         };
-        // TypeScript reads the types of the file that the path names. A "browser" map, a condition
-        // of "exports" or a plugin can give the bundle another one.
+        // TypeScript reads the types of the file that the path names. A "browser" map, the "paths"
+        // of tsconfig.json, a package.json or a plugin can give the bundle another one.
         let record =
             &ast.items_import_records()[importer as usize][import.import_record_index as usize];
-        if !path_names_file(record.original_path, self.get_source(file).path.text)
+        let (importer, target) = (self.get_source(importer), self.get_source(file));
+        if !path_leads_to_file(importer.path.text, record.original_path, target.path.text)
             || self.may_have_erased_name(file, alias.slice())
         {
             return is_type;
@@ -4262,14 +4263,23 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
     }
 }
 
-/// Whether the last part of the import path `specifier` is the name of `file`, or of the directory of an `index` file.
+/// Whether `file` is where the relative import path `specifier` of `importer` leads with no mapping:
+/// that path, the path with another extension or with one more, or the `index` file of that directory.
 #[inline(never)]
-fn path_names_file(specifier: &[u8], file: &[u8]) -> bool {
-    use crate::bun_fs::PathName;
-    let (specifier, file) = (PathName::init(specifier), PathName::init(file));
-    [file.base, file.non_unique_name_string_base()]
-        .iter()
-        .any(|&name| name == specifier.filename || name == specifier.base)
+fn path_leads_to_file(importer: &[u8], specifier: &[u8], file: &[u8]) -> bool {
+    if !specifier.starts_with(b".") {
+        return false;
+    }
+    let path = bun_paths::Path::resolve(&[bun_paths::dirname_or_root(importer), specifier]);
+    let path: &[u8] = &path;
+    fn without_extension(path: &[u8]) -> &[u8] {
+        &path[..path.len() - bun_paths::extension(path).len()]
+    }
+    let file = without_extension(file);
+    file == path
+        || file == without_extension(path)
+        || (file.strip_suffix(b"index"))
+            .is_some_and(|directory| bun_paths::without_trailing_sep(directory) == path)
 }
 
 /// Is `ref_` the `exports` object, so the namespace, of ES module `source_index`?

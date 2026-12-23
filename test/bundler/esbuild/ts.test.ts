@@ -442,6 +442,13 @@ describe("bundler", () => {
       "dir/index.ts",
     ],
     [
+      "NamedByDot",
+      { "/barrel.ts": `export { missing as T } from "."`, "/index.ts": `export const other = 1` },
+      "/barrel.ts",
+      "index.ts",
+    ],
+    ["NamedWithJSExtension", { "/barrel.ts": `export { missing as T } from "./dir/../lib.js"` }, "/barrel.ts"],
+    [
       "Hashbang",
       { "/barrel.ts": `export { missing as T } from "./lib"`, "/lib.ts": `#!/usr/bin/env bun\nexport const other = 1` },
       "/barrel.ts",
@@ -568,6 +575,12 @@ describe("bundler", () => {
       undefined,
       "no legal comments",
     ],
+    [
+      "TypeNamespaceWithCommentInNamespace",
+      `export namespace T { export namespace U { /*! legal */ export type A = 1 } }`,
+      undefined,
+      "no legal comments",
+    ],
     ["FunctionWithoutBody", `export function T(a: string): void; export function T(a: number): void`],
     ["DefaultFunctionWithoutBody", `export default function V(): void`, `export { default as T } from "./lib"`],
     // A type that `declare global` of some file adds, in a bundled file or not.
@@ -612,17 +625,22 @@ describe("bundler", () => {
     });
   }
   // TypeScript reads the types of impl.ts, and the bundle has another file in its place.
-  itBundled("ts/ExportErasedFromTSFileThatBrowserMapReplaces", {
-    files: {
-      "/entry.ts": `import { T, run } from "./barrel"; console.log(typeof T, run)`,
-      "/barrel.ts": `export { T, run } from "./impl"`,
-      "/impl.ts": `export interface T {}; export const run = 1`,
-      "/impl.browser.ts": `export const run = 2`,
-      "/package.json": `{ "browser": { "./impl.ts": "./impl.browser.ts" } }`,
-    },
-    target: "browser",
-    run: { stdout: "undefined 2" },
-  });
+  for (const [name, replacement] of [
+    ["WithAnotherName", "impl.browser.ts"],
+    ["InAnotherDirectory", "browser/impl.ts"],
+  ] as const) {
+    itBundled(`ts/ExportErasedFromTSFileThatBrowserMapReplaces${name}`, {
+      files: {
+        "/entry.ts": `import { T, run } from "./barrel"; console.log(typeof T, run)`,
+        "/barrel.ts": `export { T, run } from "./impl"`,
+        "/impl.ts": `export interface T {}; export const run = 1`,
+        [`/${replacement}`]: `export const run = 2`,
+        "/package.json": `{ "browser": { "./impl.ts": "./${replacement}" } }`,
+      },
+      target: "browser",
+      run: { stdout: "undefined 2" },
+    });
+  }
   for (const [name, plugins] of [
     ["InAnotherFile", undefined],
     // What a plugin gives for a TypeScript file can be JavaScript that a compiler made of it.

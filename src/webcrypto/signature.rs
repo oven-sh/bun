@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use bun_boringssl::c::{ERR_clear_error, constant_time_eq};
-use bun_boringssl::curve25519::{self, KEY_LEN};
+use bun_boringssl::curve25519;
 use bun_boringssl::digest::hmac;
 use bun_boringssl::pkey::RsaPadding;
 
@@ -151,27 +151,5 @@ impl Verification {
 
 /// <https://w3c.github.io/webcrypto/#ed25519-operations-verify>, steps 2 and 3.
 fn starts_with_point_of_small_order(bytes: &[u8]) -> bool {
-    const fn y(low: u8, middle: u8) -> [u8; KEY_LEN] {
-        let mut y = [middle; KEY_LEN];
-        (y[0], y[KEY_LEN - 1]) = (low, middle & 0x7f);
-        y
-    }
-    /// 0, 1, p - 1, p, p + 1 and the two of order 8.
-    const COORDINATES: [[u8; KEY_LEN]; 7] = [
-        y(0, 0),
-        y(1, 0),
-        y(0xec, 0xff),
-        y(0xed, 0xff),
-        y(0xee, 0xff),
-        *b"\xc7\x17\x6a\x70\x3d\x4d\xd8\x4f\xba\x3c\x0b\x76\x0d\x10\x67\x0f\x2a\x20\x53\xfa\x2c\x39\xcc\xc6\x4e\xc7\xfd\x77\x92\xac\x03\x7a",
-        *b"\x26\xe8\x95\x8f\xc2\xb2\x27\xb0\x45\xc3\xf4\x89\xf2\xef\x98\xf0\xd5\xdf\xac\x05\xd3\xc6\x33\x39\xb1\x38\x02\x88\x6d\x53\xfc\x05",
-    ];
-    bytes
-        .first_chunk()
-        .copied()
-        .is_some_and(|mut point: [u8; KEY_LEN]| {
-            // The sign of x.
-            point[KEY_LEN - 1] &= 0x7f;
-            COORDINATES.contains(&point)
-        })
+    (bytes.first_chunk()).is_some_and(curve25519::ed25519_has_small_order)
 }

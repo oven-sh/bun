@@ -442,6 +442,11 @@ impl Bignum {
     }
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn Bun__RSA__isModulusOf(n: &Bignum, p: &Bignum, q: &Bignum) -> bool {
+    n.is_modulus_of(p, q) == Some(true)
+}
+
 /// `write` gets null, for which it stores how much room it needs, and then that much room and its length.
 fn measure_then_write(write: impl Fn(*mut u8, &mut usize) -> c_int) -> Option<Secret> {
     let mut len = 0;

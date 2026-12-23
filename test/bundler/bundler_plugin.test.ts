@@ -4245,6 +4245,175 @@ describe("bundler", () => {
     });
   });
 
+  // An onResolve callback and an import that Bun resolves can name one file, and they can disagree about
+  // its side effects. The output does not depend on which of the two imports the bundler handles first.
+  describe("plugin/side effects of a file that onResolve and another import both name", () => {
+    const makers = ["via-plugin.js", "via-other.js"] as const;
+    type Maker = (typeof makers)[number];
+
+    type Options = {
+      files: Record<string, string>;
+      alias?: Partial<Bun.OnResolveResult>;
+      other?: Partial<Bun.OnResolveResult>;
+      entrypoints?: string[];
+      splitting?: boolean;
+      /** The module exists when this file loads. Without it, when a file in lib/ loads. */
+      exists?: string;
+    };
+
+    /**
+     * Builds the files in `root`. "alias/x" is lib/x through `alias`, and "other/x" is lib/x through `other`.
+     * The module exists before the importer that is not `maker` loads, and before the plugin answers for
+     * an entry point when `maker` is not "via-plugin.js".
+     */
+    async function bundle(root: string, maker: Maker, options: Options) {
+      const { entrypoints = ["entry.js"], exists = "lib/" } = options;
+      const moduleExists = Promise.withResolvers<void>();
+      const loaded: string[] = [];
+      const result = await Bun.build({
+        entrypoints: entrypoints.map(entry => (entry.startsWith("alias/") ? entry : join(root, entry))),
+        splitting: options.splitting,
+        throw: false,
+        plugins: [
+          {
+            name: "names a file in lib",
+            setup(build) {
+              build.onResolve({ filter: /^(alias|other)\// }, async args => {
+                const [prefix, file] = args.path.split("/");
+                if (args.kind === "entry-point-build" && maker !== "via-plugin.js") await moduleExists.promise;
+                return { path: join(root, "lib", file), ...options[prefix as "alias" | "other"] };
+              });
+              build.onLoad({ filter: /\.js$/ }, async args => {
+                const file = path.relative(root, args.path).replaceAll("\\", "/");
+                if (makers.includes(file as Maker) && file !== maker) await moduleExists.promise;
+                if (file.startsWith("lib/")) loaded.push(file);
+                if (file.startsWith(exists)) moduleExists.resolve();
+                return undefined;
+              });
+            },
+          },
+        ],
+      });
+      expect({
+        success: result.success,
+        errors: result.logs.filter(log => log.level === "error").map(String),
+      }).toEqual({ success: true, errors: [] });
+      const outputs: Record<string, string> = {};
+      for (const output of result.outputs) outputs[path.basename(output.path)] = await output.text();
+      return { outputs, loaded: loaded.sort() };
+    }
+
+    /** The result of `bundle` with each of the two importers as the one that makes the module. */
+    async function bundleInBothOrders(options: Options) {
+      using dir = tempDir("plugin-and-import", options.files);
+      return await Promise.all(makers.map(maker => bundle(String(dir), maker, options)));
+    }
+
+    const effect = {
+      "entry.js": `import "./via-plugin.js"; import "./via-other.js";`,
+      "via-plugin.js": `import "alias/effect.js";`,
+      "lib/effect.js": `console.log("effect ran");`,
+    };
+    const sideEffectsFalse = JSON.stringify({ name: "lib", sideEffects: false });
+    const ran = (outputs: Record<string, string>, entry = "entry.js") => outputs[entry].includes("effect ran");
+
+    test.concurrent('the plugin says nothing, and package.json says "sideEffects": false', async () => {
+      const [pluginFirst, importFirst] = await bundleInBothOrders({
+        files: { ...effect, "via-other.js": `import "./lib/effect.js";`, "lib/package.json": sideEffectsFalse },
+      });
+      expect({ pluginFirst: ran(pluginFirst.outputs), importFirst: ran(importFirst.outputs) }).toEqual({
+        pluginFirst: true,
+        importFirst: true,
+      });
+      expect(importFirst.outputs).toEqual(pluginFirst.outputs);
+    });
+
+    // https://github.com/oven-sh/bun/issues/51660
+    test.concurrent("a page that imports another export of the barrel around the file", async () => {
+      const [pluginFirst, importFirst] = await bundleInBothOrders({
+        files: {
+          "lib/package.json": sideEffectsFalse,
+          "lib/index.js": `export { theme } from "./theme.js"; export { button } from "./button.js";`,
+          "lib/theme.js": `globalThis.THEME = 1; export const theme = () => THEME;`,
+          "lib/button.js": `export const button = () => "button";`,
+          "via-plugin.js": `import { theme } from "alias/theme.js"; console.log(theme());`,
+          "via-other.js": `import { theme } from "./lib/index.js"; console.log(theme());`,
+          "entry.js": `import "./via-plugin.js"; import "./via-other.js";`,
+          "page.js": `import { button } from "./lib/index.js"; console.log(button());`,
+        },
+        entrypoints: ["entry.js", "page.js"],
+        splitting: true,
+        exists: "lib/theme.js",
+      });
+      const importsChunk = (outputs: Record<string, string>) => /^import\s*"\.\/chunk-/.test(outputs["page.js"]);
+      expect({
+        pluginFirst: importsChunk(pluginFirst.outputs),
+        importFirst: importsChunk(importFirst.outputs),
+      }).toEqual({ pluginFirst: true, importFirst: true });
+      expect(importFirst.outputs).toEqual(pluginFirst.outputs);
+    });
+
+    test.concurrent("the plugin returns sideEffects: false, and no package.json agrees", async () => {
+      const [pluginFirst, importFirst] = await bundleInBothOrders({
+        files: { ...effect, "via-other.js": `import "./lib/effect.js";` },
+        alias: { sideEffects: false },
+      });
+      expect({ pluginFirst: ran(pluginFirst.outputs), importFirst: ran(importFirst.outputs) }).toEqual({
+        pluginFirst: true,
+        importFirst: true,
+      });
+      expect(importFirst.outputs).toEqual(pluginFirst.outputs);
+    });
+
+    test.concurrent("one of two plugins returns sideEffects: false", async () => {
+      const [silentFirst, pureFirst] = await bundleInBothOrders({
+        files: { ...effect, "via-other.js": `import "other/effect.js";` },
+        other: { sideEffects: false },
+      });
+      expect({ silentFirst: ran(silentFirst.outputs), pureFirst: ran(pureFirst.outputs) }).toEqual({
+        silentFirst: true,
+        pureFirst: true,
+      });
+      expect(pureFirst.outputs).toEqual(silentFirst.outputs);
+    });
+
+    test.concurrent("the plugin names the file as an entry point", async () => {
+      const [pluginFirst, importFirst] = await bundleInBothOrders({
+        files: {
+          "via-other.js": `import "./lib/effect.js";`,
+          "lib/effect.js": `console.log("effect ran");`,
+          "lib/package.json": sideEffectsFalse,
+        },
+        entrypoints: ["via-other.js", "alias/effect.js"],
+      });
+      expect({
+        pluginFirst: ran(pluginFirst.outputs, "via-other.js"),
+        importFirst: ran(importFirst.outputs, "via-other.js"),
+      }).toEqual({ pluginFirst: true, importFirst: true });
+      expect(importFirst.outputs).toEqual(pluginFirst.outputs);
+    });
+
+    // A file with side effects is no barrel whose unused re-exports can stay unloaded.
+    test.concurrent("the file is a barrel", async () => {
+      const [pluginFirst, importFirst] = await bundleInBothOrders({
+        files: {
+          "entry.js": `import "./via-plugin.js"; import "./via-other.js";`,
+          "via-plugin.js": `import { used } from "alias/index.js"; console.log(used);`,
+          "via-other.js": `import { used } from "./lib/index.js"; console.log(used);`,
+          "lib/package.json": sideEffectsFalse,
+          "lib/index.js": `export { used } from "./used.js"; export { unused } from "./unused.js";`,
+          "lib/used.js": `export const used = "used";`,
+          "lib/unused.js": `export const unused = "unused";`,
+        },
+      });
+      expect({ pluginFirst: pluginFirst.loaded, importFirst: importFirst.loaded }).toEqual({
+        pluginFirst: ["lib/index.js", "lib/unused.js", "lib/used.js"],
+        importFirst: ["lib/index.js", "lib/unused.js", "lib/used.js"],
+      });
+      expect(importFirst.outputs).toEqual(pluginFirst.outputs);
+    });
+  });
+
   // The outputs of the entry points come in the order of the request, also when an onResolve
   // plugin holds one of them back.
   for (const answer of ["declines", "names the file"] as const) {

@@ -2807,11 +2807,9 @@ pub mod bv2_impl {
                 path.assert_file_path_is_absolute();
             }
             // borrowck: get-then-put instead of a single get-or-put.
-            if self
-                .path_to_source_index_map(target)
-                .get_path(path)
-                .is_some()
-            {
+            if let Some(existing) = self.path_to_source_index_map(target).get_path(path) {
+                // An import made the module first, and its answer about side effects can differ.
+                self.merge_side_effects(existing, result.primary_side_effects_data);
                 return Ok(None);
             }
             self.increment_scan_counter();

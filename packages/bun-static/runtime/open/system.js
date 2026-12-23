@@ -15,6 +15,7 @@
  * - deferred() comes once a turn that has called askForDeferred() has no jobs left, as Bun's deferred tasks do.
  * - loading(name) comes before the program gets a module.
  * - tick(f, args) comes before a tick is queued.
+ * - takeSignals() makes tasks of those that have come, which Bun runs before it polls again. It returns whether any has.
  * - mail has the queues of mail.js.
  * - handOver(), shareChannels() and numberListeners() come when the engine takes the lead.
  */
@@ -751,7 +752,8 @@ function runTasks() {
   // As in Bun, a rejection counts as unhandled only after all that has finished with it, here or on a thread.
   for (let batches = 2; batches > 0 && tasks.length; batches--) {
     for (let n = tasks.length; n > 0 && !engineLeads; n -= 3) (runTask(), finishTurn());
-    if (!rejections.length || !SYSTEM_HOOKS.takeJobs?.()) break;
+    const hasResults = rejections.length > 0 && SYSTEM_HOOKS.takeJobs?.();
+    if (!SYSTEM_HOOKS.takeSignals?.() && !hasResults) break;
   }
   finishTask();
   if (openTaskBegan >= 0 && !engineLeads) noteEndOfTask();
@@ -860,7 +862,7 @@ let hasPutOffPoll = false;
  */
 function runTimers() {
   "use shared";
-  if (hasPosted && !engineLeads) ((hasPosted = false), runTasks());
+  if (!engineLeads && (SYSTEM_HOOKS.takeSignals?.() || hasPosted)) ((hasPosted = false), runTasks());
   if (engineLeads) return leaveRest(Rest.POLL);
   hasBegunImmediates = true;
   ((hasKeys = false), runImmediates());
@@ -1095,13 +1097,15 @@ function afterHandOver(began) {
   joinEngine();
   SYSTEM_HOOKS.mail?.handOver();
   if (!keepsImmediates()) ((dueImmediates = 0), (awaitedImmediate = undefined));
-  else if (hasBegunImmediates || dueImmediates > 0) ($push(runsOfImmediates, 0), (guestNews |= Guest.IS_AMONG_IMMEDIATES));
+  else if (hasBegunImmediates || dueImmediates > 0)
+    ($push(runsOfImmediates, 0), (guestNews |= Guest.IS_AMONG_IMMEDIATES));
   // AOT would not have lost that time.
   lostTime = $c_sys_clock(1) - began;
   for (let n = 0; n < timeouts.length; n++)
     for (let timer = $at(timeouts, n); timer; timer = timer.$$later) timer.$$due += lostTime;
   dueUntil += lostTime;
   SYSTEM_HOOKS.handOver?.();
+  SYSTEM_HOOKS.takeSignals?.();
   SYSTEM_HOOKS.shareChannels?.();
   SYSTEM_HOOKS.numberListeners?.();
   if (hasDeferred) deferInEngine();

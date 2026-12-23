@@ -254,6 +254,7 @@ static Value interfaceAddresses()
 // Signals
 
 static int signalEnds[2] = { -1, -1 };
+static std::atomic<bool> hasNotedSignal;
 static struct sigaction earlierActions[32];
 static void noteSignal(int number, siginfo_t* info, void* context)
 {
@@ -266,6 +267,7 @@ static void noteSignal(int number, siginfo_t* info, void* context)
     int saved = errno;
     uint8_t byte = number;
     [[maybe_unused]] auto written = write(signalEnds[1], &byte, 1);
+    hasNotedSignal = true;
     errno = saved;
 }
 static bool isNoted(int number)
@@ -275,6 +277,8 @@ static bool isNoted(int number)
 }
 // It gets a byte for each signal.
 static int signalPipe() { return signalEnds[0] < 0 && pipe2(signalEnds, O_CLOEXEC | O_NONBLOCK) ? -errno : signalEnds[0]; }
+// Since the last call. This takes no call of the kernel.
+static bool hasHadSignal() { return hasNotedSignal && hasNotedSignal.exchange(false); }
 extern "C" bool Bun__AOT__isRecordingOrder();
 static void listenToSignal(unsigned number, bool listens)
 {
@@ -503,7 +507,7 @@ std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(startupVariable), STATIC_NATIVE(startupOptions), STATIC_NATIVE(invokedName), STATIC_NATIVE(errnoDescription), STATIC_NATIVE(changeDirectory),
         STATIC_NATIVE(swapUmask), STATIC_NATIVE(swapPriority), STATIC_NATIVE(processFact), STATIC_NATIVE(processGroups), STATIC_NATIVE(userEntry), STATIC_NATIVE(processUsage),
-        STATIC_NATIVE(kernelText), STATIC_NATIVE(openPressureTrigger), STATIC_NATIVE(interfaceAddresses), STATIC_NATIVE(signalPipe), STATIC_NATIVE(listenToSignal),
+        STATIC_NATIVE(kernelText), STATIC_NATIVE(openPressureTrigger), STATIC_NATIVE(interfaceAddresses), STATIC_NATIVE(signalPipe), STATIC_NATIVE(hasHadSignal), STATIC_NATIVE(listenToSignal),
         STATIC_NATIVE(sendSignal), STATIC_NATIVE(streamKind), STATIC_NATIVE(duplicateStream), STATIC_NATIVE(setStreamBlocking), STATIC_NATIVE(writeStream), STATIC_NATIVE(streamKeep), STATIC_NATIVE(streamTakeKept),
         STATIC_NATIVE(openTerminal), STATIC_NATIVE(resizeTerminal), STATIC_NATIVE(terminalFlags),
         STATIC_NATIVE(terminalSize), STATIC_NATIVE(terminalStateSize), STATIC_NATIVE(setTerminalMode), STATIC_NATIVE(sleepFor), STATIC_NATIVE(findProgram),

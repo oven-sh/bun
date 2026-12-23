@@ -174,7 +174,7 @@ function watchSignal(number) {
       namesOf(number).forEach(name => (name === "SIGWINCH" && $prelude.hurry(), emitSignal(name, name, number)));
     signalWatch = new Watch(fd, () => $sys.readSome(fd).forEach?.(number => $prelude.soon(deliver, number)));
     signalWatch.context = undefined;
-    hooks.takeSignals = signalWatch.callback;
+    hooks.takeSignals = () => $sys.hasHadSignal() && (signalWatch.callback(), true);
     signalWatch.inBackground().want(READABLE);
   }
   $sys.listenToSignal(number, namesOf(number).length > 0);

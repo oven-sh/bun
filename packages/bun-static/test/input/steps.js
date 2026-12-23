@@ -1,4 +1,6 @@
 // Each argument is a step. Descriptor 3 is the other end of stdin, so that input comes at a known moment.
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { closeSync, readFileSync, readSync, writeSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { finished, Readable } from "node:stream";
@@ -12,6 +14,13 @@ let [fed, reader] = [0];
 
 async function print(chunks) {
   for await (const chunk of chunks) log(chunk.constructor.name, shown(chunk));
+}
+/** A line for another process. The program has time to take it first. */
+const TYPE_AND_READ = "echo theirs >&3; sleep 0.3; echo child: $(timeout --foreground 2 head -n 1)";
+const shell = (start, script) => start("sh", ["-c", script], { stdio: [0, 1, 2, 3] });
+const onKeys = chunk => log("keys", shown(chunk));
+function onReadable() {
+  for (let chunk; (chunk = process.stdin.read());) onKeys(chunk);
 }
 /** The next step does not wait for these. */
 const readers = {
@@ -51,6 +60,21 @@ const steps = {
     const lines = createInterface({ input: process.stdin });
     (log(await new Promise(resolve => lines.question("", resolve))), lines.close());
   },
+  take: () => process.stdin.ref().setRawMode(true).on("data", onKeys),
+  takeReadable: () => process.stdin.ref().setRawMode(true).on("readable", onReadable),
+  give: () => process.stdin.setRawMode(false).off("data", onKeys).off("readable", onReadable).unref(),
+  edit: () => once(shell(spawn, TYPE_AND_READ), "close"),
+  editSync: () => shell(spawnSync, TYPE_AND_READ),
+  /** As ^Z and "fg", with input for the program that is there when it goes on. */
+  suspend() {
+    const waitForStop = "until grep -q '^State:.T' /proc/$PPID/status; do sleep 0.01; done";
+    shell(spawn, `${waitForStop}; ${TYPE_AND_READ}; echo ours >&3; sleep 0.2; kill -CONT $PPID`);
+    const [continued, timer] = [once(process, "SIGCONT"), setTimeout(() => {}, 30_000)];
+    process.kill(process.pid, "SIGSTOP");
+    return continued.then(() => clearTimeout(timer));
+  },
+  deafen: () => process.stdin.setRawMode(false).off("data", onKeys).unref(),
+  task: () => Bun.file("/").stat(),
   readSync: () => log(readSync(0, Buffer.alloc(100))),
   engine: () => inEngine(""),
   cross: () => inEngine("log(Bun.stdin.stream().locked)"),

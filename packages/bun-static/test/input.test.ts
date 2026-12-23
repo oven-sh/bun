@@ -154,6 +154,20 @@ describe.skipIf(!hasTier)("stdin", () => {
   test.concurrent("it does not keep the process alive once it is let go", () =>
     compare(STREAMS, "lock release", "lock release pause read", "line feed wait", "feed first unref", "write unref"),
   );
+  test.concurrent.each(["edit", "editSync", "suspend"])("a raw terminal is lent and taken back: %s", lend =>
+    compare(
+      ["terminal"],
+      `takeReadable feed wait give ${lend} takeReadable wait feed wait give`,
+      `take feed wait deafen pause turn ${lend} take resume wait feed wait give`,
+    ),
+  );
+  test.concurrent("SIGCONT comes before the input that is waiting", async () => {
+    await compare(["terminal"], "take feed first deafen suspend take wait give");
+    // While the engine leads, a task counts as an immediate, and the poll follows those.
+    const afterTask = "take task deafen suspend take wait give".split(" ");
+    const expected = await resultOf([bunExe(), "--no-install", sourceOf("steps"), ...afterTask], "terminal");
+    expect(await resultOf([programOf("steps"), ...afterTask], "terminal")).toEqual(expected);
+  });
   test.concurrent("both tiers have the same", () =>
     compare(
       [...STREAMS, "file"],

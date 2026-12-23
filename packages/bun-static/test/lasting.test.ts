@@ -69,6 +69,30 @@ describe.concurrent.skipIf(!hasTier)("cycles through both heaps", () => {
       if (n % 30000 === 29999) for (; kept.next; kept.next = kept.next.next) sum += kept.next.read();`,
     count: 1e5,
   });
+  const large = "const live = []; for (let n = 0; n < 5e5 * process.argv.length; n++) live.push({ n, list: [n] });";
+  lasts("beside a large heap", "closed", 300, {
+    start: large,
+    step: "const [owner, text] = [new HTMLRewriter(), 'a'.repeat(1000) + n]; owner.read = () => owner.n + text;",
+    count: 1e6,
+    end: "live.at(-1).list[0]",
+  });
+  lasts("or handles that die old, beside a large heap", "closed", 400, {
+    start: `${large} const latest = [];`,
+    step: "(latest[n % 5000] = new HTMLRewriter()).text = 'a'.repeat(2000) + n;",
+    count: 6e5,
+    end: "live.at(-1).list[0], latest[0].text.slice(-9)",
+  });
+  lasts("after the heap has been large for a while", "open", 55, {
+    start: `import { writeFileSync } from "node:fs";
+      const large = [];`,
+    step: `const [owner, list] = [new HTMLRewriter(), new Array(1300).fill(n + 0.5)];
+      owner.read = () => owner.n + list[0];
+      if (n === 2e4) for (let k = 0; k < 800; k++) large.push(new Array(1e4).fill(k + 0.5));
+      if (n === 4e4) sum += large.splice(0).length;
+      if (n === 15e4) writeFileSync("/proc/self/clear_refs", "5");
+      if (n % 500 === 0) await new Promise(resolve => void setTimeout(resolve, 4));`,
+    count: 25e4,
+  });
   lasts("that are heavy, among objects in none", ALL, 300, {
     start: `const text = "a".repeat(5e5);`,
     step: `new HTMLRewriter().read = () => n;
@@ -108,6 +132,33 @@ describe.concurrent.skipIf(!hasTier)("new symbols", () => {
     count: 1e6,
     end: `kept.map(key => weak.get(weak.get(key).next).n + "" + seen.has(weak.get(key).next)).join()`,
   });
+  lasts("that are weak keys, and that the engine has seen", ALL, 60, {
+    start: "const [weak, box, values, ours] = [new WeakMap(), new HTMLRewriter(), new HTMLRewriter(), []];",
+    step: `const key = (box.a = Symbol());
+      sum += weak.set(key, n).get(key);
+      if (n % 1000 === 0) values[n] = key;
+      if (n % 1000 === 1) ours.push(key);`,
+    count: 8e5,
+    end: "ours.every((key, n) => weak.get(values[1000 * n]) + 1 === weak.get(((box.a = key), box.a)))",
+  });
+  lasts("that the engine only has as keys", DYNAMIC, 60, {
+    start: `const [weak, ours] = [new WeakMap(), []];
+      const theirs = new Function(process.argv[9] ?? \`/* bun:jsc */ const o = {}, weak = new WeakMap();
+        return (key, n) => !key ? Reflect.ownKeys(o) : n % 1000 === 0 ? (o[key] = n) : n % 1000 === 1 ? weak.getOrInsert(key, n) : 0\`)();`,
+    step: `const key = Symbol();
+      sum += theirs(key, weak.set(key, n).get(key));
+      if (n % 1000 < 2) ours.push(key);`,
+    count: 8e5,
+    end: "theirs().map(key => weak.get(key)).join(), ours.map(key => theirs(key, 1)).join()",
+  });
+  lasts("that are the targets and tokens of a FinalizationRegistry", DYNAMIC, 300, {
+    start: "const [registry, kept] = [new FinalizationRegistry(() => {}), []];",
+    step: `const token = Symbol();
+      registry.register(token, [n], token);
+      if (n % 1000 === 0) kept.push(token);`,
+    count: 2e6,
+    end: "kept.every(token => registry.unregister(token))",
+  });
   lasts("in a long chain of weak entries", ALL, 40, {
     start: `const [weak, first] = [new WeakMap(), Symbol(process.argv[2])];
       let last = first;
@@ -133,6 +184,15 @@ describe.concurrent.skipIf(!hasTier)("an array whose elements are deleted", () =
       end: `list.length, 1024 in list, 500 in list, 2000 in list, Object.keys(list).join(),
         JSON.stringify([list[1025], list[300009], list.pop(), list.at(-2), list.filter(() => true)]), (list.length = 2e5), Object.keys(list).join()`,
     });
+  lasts("still calls an inherited setter", DYNAMIC, 30, {
+    start: "const list = [];",
+    step: `if (n === 2e6) for (const at of [n + 5, n + 6]) Object.defineProperty(Array.prototype, at, { get: () => 7, set: x => (sum += x) });
+      n % 2 ? (list[n] = n) : list.push(n);
+      sum += list[n] ?? 0;
+      delete list[n - 9];`,
+    count: 2e6 + 9,
+    end: "Object.keys(list).join()",
+  });
 });
 
 describe.concurrent.skipIf(!hasTier)("ever new names", () => {
@@ -144,6 +204,15 @@ describe.concurrent.skipIf(!hasTier)("ever new names", () => {
       count: 4e5,
       end: inEngine(`Object.entries(${holder}).filter(([key]) => /^n[0-9]/.test(key)).join()`),
     });
+  lasts("of diagnostics channels", "closed open", 20, {
+    start: `import { channel } from "node:diagnostics_channel";
+      const kept = [];`,
+    step: `const made = channel("c" + n);
+      sum += +(channel("c" + (n >> 1)).name === "c" + (n >> 1)) + +(made === channel("c" + n));
+      if (n % 1000 === 0) kept.push(made);`,
+    count: 1e6,
+    end: `kept.every((made, n) => made === channel("c" + 1000 * n))`,
+  });
 });
 
 describe.concurrent.skipIf(!hasTier)("nothing is kept by", () => {
@@ -190,4 +259,20 @@ describe.concurrent.skipIf(!hasTier)("nothing is kept by", () => {
       if (n === 5) sum += new WeakRef({ n }).deref().n;`,
     count: 1e7,
   });
+});
+
+describe.concurrent.skipIf(!hasTier)("the targets of weak references in a queue are kept by", () => {
+  const first = "let tail = { o: null, next: null }; const unused = (function f() { return () => (f = 1); })();";
+  for (const [title, start] of Object.entries({
+    "a field that nothing reads": `${first} const log = { head: tail, count: 0 };`,
+    "a variable that only the build reads": `${first} const head = tail, log = { count: 0, isEmpty: () => !head.next }; log.isEmpty();`,
+    "an object that the image lacks": `${first} const log = { marks: new Map([["start", [tail]]]), count: 0 };`,
+  }))
+    lasts(title, "open", 200, {
+      start: `${start} const refs = [];`,
+      step: `tail = tail.next = { o: { n }, next: null };
+        if (log.count++ % 1000 === 0) refs.push(new WeakRef(tail.o));`,
+      count: 2e6,
+      end: "(Bun.gc(true), refs.filter(ref => ref.deref()).length), tail.next, log.count",
+    });
 });

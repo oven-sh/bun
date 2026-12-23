@@ -4,7 +4,7 @@ import { isCI, tempDir } from "harness";
 import { closeSync, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { constants } from "node:os";
 import { join } from "node:path";
-import { linesOfClusters, maxConstantBytes } from "../../../scripts/build/trim/clusters.ts";
+import { linesOfClusters, maxConstantBytes, maxVariableBytes } from "../../../scripts/build/trim/clusters.ts";
 import { openElf } from "../../../scripts/build/trim/elf-file.ts";
 import type { FeatureName } from "../../../scripts/build/trim/features.ts";
 import { withSimilarGroupsTogether } from "../../../scripts/build/trim/group-order.ts";
@@ -472,6 +472,24 @@ describeLink("a trimmable link", () => {
     expectCleanRuns(result);
   });
 
+  test("tells the static tier where its clusters are", async () => {
+    const names = ["common", "of_engine", "occasional", "unlisted"];
+    using dir = tempDir("trim-elf", {
+      ...sources,
+      "main.c": `${start} ${names.map((name, n) => mixingFunction(name, 3 + 2 * n)).join("\n")}
+        volatile unsigned Bun__StaticTier__clusters[8] = { 1, 1 };
+        static int is_in(int first, int (*function)(int)) {
+          volatile unsigned* ranges = Bun__StaticTier__clusters + first;
+          unsigned long at = (unsigned long)function;
+          return (at >= ranges[0] && at < ranges[1]) || (at >= ranges[2] && at < ranges[3]);
+        }
+        static int kind_of(int (*function)(int)) { return is_in(0, function) + 2 * is_in(4, function); }
+        ${mainReturning("kind_of(common) != 1 || kind_of(occasional) != 2 || kind_of(of_engine) || kind_of(unlisted)")}`,
+      "mine.txt": linesOfClusters([["common"], ["of_engine"], ["occasional"]]).join("\n"),
+    });
+    expectCleanRuns(await linked(String(dir), { linkFlags: ["-Wl,--symbol-ordering-file=mine.txt"] }));
+  });
+
   test("keeps what programs lack of all clusters in one piece", () => {
     const names = [0, 1].flatMap(cluster =>
       ["retained", "outside", "inside"].map((name, n) => ({ cluster, rank: 0, group: n - 1, name: name + cluster })),
@@ -574,6 +592,25 @@ describeLink("a trimmable link", () => {
     expect(found).toHaveLength(12);
     expect(["more_small", "more_table", "more_large"].map(result.featuresOf)).toEqual([[Extra], [Extra], [Extra]]);
     expectRetained(result, ["common_small", "common_table"]);
+    expectCleanRuns(result);
+  });
+
+  test("puts the small variables of a cluster in front", async () => {
+    using dir = tempDir("trim-elf", {
+      ...sources,
+      "main.c": `${start}
+        char rare_zero = 0, large_zero[${maxVariableBytes + 1}] = { 0 }, small_zero = 0;
+        char rare_one = 1, large_one[${maxVariableBytes + 1}] = { 1 }, small_one = 1;
+        __attribute__((noinline)) int rare(int x) { return rare_zero++ + rare_one++; }
+        __attribute__((noinline)) int common(int x) { return large_zero[x]++ + large_one[x]++ + small_zero++ + small_one++; }
+        ${mainReturning("rare(argc) + common(argc) - 2")}`,
+      "mine.txt": linesOfClusters([["common"]]).join("\n"),
+    });
+    const result = await linked(String(dir), { linkFlags: ["-Wl,--symbol-ordering-file=mine.txt"] });
+    for (const value of ["zero", "one"]) {
+      const names = ["small", "rare", "large"].map(name => `${name}_${value}`);
+      expect(names.toSorted((a, b) => result.addressOf(a) - result.addressOf(b))).toEqual(names);
+    }
     expectCleanRuns(result);
   });
 

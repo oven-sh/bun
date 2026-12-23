@@ -1,6 +1,6 @@
 import { dlopen } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
-import { closeSync, readFileSync } from "node:fs";
+import { closeSync, fsyncSync, openSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 import { BUILT, groupsOf, Sets, UNUSED } from "../src/parts/groups";
@@ -40,6 +40,25 @@ function canWatchWrites() {
   if (fd < 0) return false;
   using _ = { [Symbol.dispose]: () => closeSync(fd) };
   return !ioctl(fd, UFFDIO_API, BigUint64Array.of(UFFD_API, WP_ASYNC, 0n));
+}
+/** These decide how any disk is treated. */
+const [QUICK_DISK, SLOW_DISK] = [1e9, 0].map(time => `BUN_STATIC_MAX_READ_TIME=${time}`);
+/** Drops a file from the page cache, and returns whether its file system has done so. */
+function evict(path: string) {
+  const { posix_fadvise, mincore, mmap, munmap } = dlopen("libc.so.6", {
+    posix_fadvise: { args: ["int", "i64", "i64", "int"], returns: "int" },
+    mincore: { args: ["ptr", "u64", "ptr"], returns: "int" },
+    mmap: { args: ["ptr", "u64", "int", "int", "int", "i64"], returns: "ptr" },
+    munmap: { args: ["ptr", "u64"], returns: "int" },
+  }).symbols;
+  const [fd, { size }, DONTNEED] = [openSync(path, "r"), statSync(path), 4];
+  using _ = { [Symbol.dispose]: () => closeSync(fd) };
+  fsyncSync(fd);
+  posix_fadvise(fd, 0, 0, DONTNEED);
+  const [PROT_READ, MAP_SHARED] = [1, 1];
+  const [bytes, cached] = [mmap(null, size, PROT_READ, MAP_SHARED, fd, 0), new Uint8Array(size / 4096 + 1)];
+  expect([mincore(bytes, size, cached), munmap(bytes, size)]).toEqual([0, 0]);
+  return !cached.includes(1);
 }
 
 test("a profile keeps many runs apart, however many sets of them there are", () => {
@@ -105,6 +124,33 @@ console.log(o.key7, process.argv[2] && [rarely(o), rarely(JSON.parse(JSON.string
     );
   });
 
+  test.each(["f.added = 1", "Object.setPrototypeOf(f, null)", "delete f.length"])(
+    "have the functions together for which a run does %s",
+    async change => {
+      const names = Array.from({ length: 20000 }, (_, n) => "f" + n);
+      const growth = await build(
+        `import { existsSync, readFileSync, writeFileSync } from "node:fs";
+${names.map((name, n) => `function ${name}() { return ${n}; }`).join("\n")}
+var all = [${names}];
+function copied() {
+  const sizes = readFileSync("/proc/self/smaps", "latin1").matchAll(/\\/main$[^]*?^Anonymous: *(\\d+)/gm);
+  return sizes.reduce((sum, [, size]) => sum + +size, 0);
+}
+function changeFrom(first) {
+  const before = copied();
+  for (let n = first; n < all.length; n += 50) { const f = all[n]; ${change}; }
+  return copied() - before;
+}
+console.log(all.reduce((sum, f) => sum + f(), process.argv.length));
+const growth = [changeFrom(0), process.argv[2] && changeFrom(1)];
+if (copied() && existsSync("kept")) writeFileSync("kept/growth", JSON.stringify(growth));`,
+        "growth",
+      );
+      const [recorded, other] = JSON.parse(growth);
+      expect(recorded).toBeLessThan(other / 2);
+    },
+  );
+
   test("have each long class of characters once", async () => {
     const forms = String.raw`\p{L}+N (?:a|\p{L}|\p{N})*?N (?<=\p{L})N(?!\p{Lu}) (\p{L})\1|N ^(?:\p{L}{2,3}\s?)+N$ [^\p{L}]?N\P{Lu} (?:(?:\p{L}|-)*,)*N`;
     const patterns = forms
@@ -157,6 +203,102 @@ console.log(readFileSync("/proc/self/smaps", "latin1"), rows[process.argv.length
     expect(ofImage.map(({ from, flags }) => [from, flags.includes(" uw")])).toEqual(
       [IMAGE, CODE, notes, HEAP].map(from => [from, canWatchWrites()]),
     );
+  });
+
+  test.each(["", "--sealed", "--sealed --profile profile", "--without pages"])(
+    "are all that a start from the disk reads of what programs share, with the options %p",
+    async flags => {
+      using cwd = tempDir("bun-static-pages", {
+        "main.mjs": `import { readFileSync, writeFileSync } from "node:fs";
+const words = process.argv.slice(2).concat("b a \\u00e4".split(new RegExp(" " + (process.argv[9] ?? "+"))));
+function described() { return new Error(words.sort(new Intl.Collator("de").compare).join()); }
+console.log(described().message, /at (\\w+)/.exec(described().stack)[1], String(described).includes("compare"));
+writeFileSync("smaps", readFileSync("/proc/self/smaps"));
+if (process.argv[2]) {
+  console.log(Object.keys(require(process.argv[2])).length);
+  writeFileSync("smaps with engine", readFileSync("/proc/self/smaps"));
+}`,
+      });
+      const cli = join(import.meta.dir, "../cli.ts");
+      const command = ["env", "-u", "BUN_STATIC_MIN_PLANNED", bunExe(), cli, "main.mjs", "-o", "main"];
+      const without = flags.includes("pages") ? ["--without=inference,pages"] : ["--without=inference"];
+      if (flags.includes("profile")) {
+        expect(await run(cwd, ...command, ...without, "--sealed", "--record=profile")).toMatchObject({ exitCode: 0 });
+        expect(await run(cwd, "./main")).toMatchObject({ exitCode: 0 });
+      }
+      const more = flags.startsWith("--sealed") ? flags.split(" ") : [];
+      expect(await run(cwd, ...command, ...without, ...more)).toMatchObject({ exitCode: 0 });
+
+      const { IMAGE, CODE } = (await import("../src/runtime")).RUNTIME;
+      async function adviceOf(disk: string, ...args: string[]) {
+        const expected = await run(cwd, bunExe(), "main.mjs", ...args);
+        expect(await run(cwd, "env", disk, "./main", ...args)).toEqual({ ...expected, exitCode: 0 });
+        return adviceIn("smaps");
+      }
+      function adviceIn(file: string) {
+        const mappings = Array.from(
+          readFileSync(join(cwd, file), "latin1").matchAll(/^(\w+)-\w+ .*\/main$[^]*?^VmFlags:(.*)/gm),
+          ([, from, flags]) => ({ from: parseInt(from, 16), flags }),
+        );
+        return {
+          byPage: mappings.some(({ from, flags }) => from >= IMAGE && from < CODE && flags.includes(" rr")),
+          inPieces: mappings.some(({ from, flags }) => from >= CODE && flags.includes(" dd")),
+        };
+      }
+      // Some hosts read all of an executable when it first runs.
+      await adviceOf(QUICK_DISK);
+      for (const args of [[], ["node:punycode"]]) {
+        const isSparing = evict(join(cwd, "main")) && !flags.includes("pages");
+        expect(await adviceOf(QUICK_DISK, ...args)).toEqual({ byPage: isSparing, inPieces: isSparing });
+        if (args.length) expect(adviceIn("smaps with engine")).toEqual({ byPage: false, inPieces: false });
+        expect(await adviceOf(QUICK_DISK, ...args)).toEqual({ byPage: false, inPieces: false });
+      }
+      evict(join(cwd, "main"));
+      expect(await adviceOf(SLOW_DISK)).toEqual({ byPage: false, inPieces: false });
+    },
+  );
+
+  test.each([
+    ["waits", "await new Promise(resolve => setTimeout(resolve, 100))"],
+    ["never waits", "Bun.sleepSync(20)"],
+  ])("are read as usual once the start of a program that %s is over", async (_, pause) => {
+    using cwd = tempDir("bun-static-pages", {
+      "main.mjs": `import { readFileSync } from "node:fs";
+const mappings = () => readFileSync("/proc/self/smaps", "latin1").matchAll(/\\/main$[^]*?^VmFlags:(.*)/gm);
+const hasAdvice = () => mappings().some(([, flags]) => / rr| dd/.test(flags));
+console.log(hasAdvice());
+while (hasAdvice() && performance.now() < 60e3) ${pause};
+console.log(hasAdvice());`,
+    });
+    const command = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without=inference"];
+    expect(await run(cwd, ...command)).toMatchObject({ exitCode: 0 });
+    expect(await run(cwd, "env", SLOW_DISK, "./main")).toEqual({ stdout: "false\nfalse\n", stderr: "", exitCode: 0 });
+    const stdout = `${evict(join(cwd, "main"))}\nfalse\n`;
+    expect(await run(cwd, "env", QUICK_DISK, "./main")).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test("are not read one by one in a long constant that the profile lacks", async () => {
+    const pages = 1000;
+    using cwd = tempDir("bun-static-pages", {
+      "main.mjs": `import { readFileSync } from "node:fs";
+const faults = () => +readFileSync("/proc/self/stat", "latin1").split(" ")[11];
+function search(text) { return "${Buffer.alloc(4096 * pages, "abc")}".indexOf(text); }
+const before = faults();
+console.log(JSON.stringify([process.argv[2] && search(process.argv[2]), faults() - before]));`,
+    });
+    const cli = ["env", "-u", "BUN_STATIC_MIN_PLANNED", bunExe(), join(import.meta.dir, "../cli.ts")];
+    const command = [...cli, "main.mjs", "-o", "main", "--without=inference", "--sealed"];
+    expect(await run(cwd, ...command, "--record=profile")).toMatchObject({ exitCode: 0 });
+    expect(await run(cwd, "./main")).toMatchObject({ exitCode: 0 });
+    expect(await run(cwd, ...command, "--profile=profile")).toMatchObject({ exitCode: 0 });
+    expect(await run(cwd, "./main")).toMatchObject({ exitCode: 0 });
+    async function faultsWith(disk: string) {
+      evict(join(cwd, "main"));
+      const [found, faults] = JSON.parse((await run(cwd, "env", disk, "./main", "x")).stdout);
+      expect(found).toBe(-1);
+      return faults;
+    }
+    expect(await faultsWith(QUICK_DISK)).toBeLessThan((await faultsWith(SLOW_DISK)) + pages / 4);
   });
 
   test("have the moves in front of like calls once", async () => {

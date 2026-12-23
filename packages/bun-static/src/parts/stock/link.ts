@@ -149,6 +149,7 @@ class StockLinker {
     // Most built-ins only stand for those of the engine, and come behind the others.
     for (const isStub of [false, true]) {
       const nodes = [...objects.keys()].filter(node => objects.get(node)!.isStub === isStub);
+      if (isStub) image.startOfSeldom = image.reserve(0);
       for (const node of nodes) this.#addressOf(node);
       for (const node of nodes) this.#write(node, positions.get(node));
     }
@@ -203,6 +204,7 @@ class StockLinker {
         stock.shortcuts.filter(([node]) => isReached[node]).map(([, at, name]) => [at, entryOf(name)]),
       ),
       image: image.save(),
+      startOfSeldom: image.startOfSeldom,
       denied: [...words.denied],
     };
     const code = {

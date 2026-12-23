@@ -233,7 +233,7 @@ export function saveProfile(path: string, { recording, saved, marks, places, run
   writeFileSync(path, Buffer.concat([frame, Buffer.from(BigUint64Array.of(Bun.hash.xxHash64(text)).buffer, 0, 4)]));
 }
 
-/** Of one function. "named" is the group of the runs that have asked for its name or prototype. */
+/** Of one function. "named" is the group of the runs that have asked for its name or prototype, or changed it. */
 export type Counts = { named: number; turn?: number } & Partial<Record<"totals" | "peaks" | "groups", Uint32Array>>;
 const NAMES = [...FUNCTIONS.keys()];
 const keyOf = (...numbers: number[]) => (Bun.hash.crc32(`${numbers}`) >>> 1).toString(36);

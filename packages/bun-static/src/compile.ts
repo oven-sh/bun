@@ -69,6 +69,7 @@ import { systemLibrary, withSystemLibrary, type SystemLibrary } from "./system";
 import {
   assembleUnlinked,
   fieldOf,
+  hasColdReads,
   HUGE_PAGE,
   imageOf,
   OUT_OF_TIME,
@@ -589,7 +590,7 @@ function embed(
     readSync(fd, bytes, 0, count, from),
     bytes
   );
-  const [elf, fields] = [read(0, 64), read(at + name.length, 48)];
+  const [elf, fields] = [read(0, 64), read(at + name.length, 56)];
   const headers = read(elf.readUInt32LE(32), 56 * elf.readUInt16LE(56));
   closeSync(fd);
   if (at < 0) throw new Error("the executable has no static tier");
@@ -607,10 +608,11 @@ function embed(
   fields.writeBigUInt64LE(BigInt(size + padding.length));
   fields[8] = +hasPayload;
   fields[16] = fieldOf(image, "has_system") + +hasOptions;
+  fields[48] = +(hasColdReads(image) || !!(fieldOf(image, "reads") && fieldOf(image, "has_system")));
   function write(plansReads: number, startsZygote: boolean) {
     const fd = openSync(file, "r+");
     fields[24] = plansReads;
-    fields.fill(0, 32)[40] = +startsZygote;
+    fields.fill(0, 32, 48)[40] = +startsZygote;
     writeSync(fd, fields, 0, fields.length, at + name.length);
     closeSync(fd);
   }

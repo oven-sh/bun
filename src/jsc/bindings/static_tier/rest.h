@@ -93,7 +93,7 @@ static f64 sys_until_rest(f64 now) {
   f64 left = (refill_deadline - MonotonicTime::now()).milliseconds();
   return left < 0 ? (stop_refilling(), delay) : std::min(delay, left + 1);
 }
-static void sys_pause(void) { loop_turns++, pause_between_jobs(allowance * 5 / 16), shed_load(); }
+static void sys_pause(void) { loop_turns++, check_sparing(), pause_between_jobs(allowance * 5 / 16), shed_load(); }
 // The library then collects for itself, to find what it can release.
 static void sys_begin_rest(void) { is_resting = true; }
 static void sys_rest(void) {

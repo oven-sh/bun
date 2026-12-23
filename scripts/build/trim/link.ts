@@ -538,6 +538,7 @@ export function layOut(session: LinkSession): Layout {
   const layout = linkUntilTableFits(plan, session);
   const { analysis } = layout;
   format.writeTable(layout.table);
+  format.writeClusters?.(analysis.reading.graph);
   writeReviewFiles(session.reviewDirectory, analysis.context, analysis.entries.entryPoints);
   writeSectionsFile(join(linker.work, "sections.txt"), analysis.context);
   writeRetainedFile(join(linker.work, "retained.txt"), analysis.context);

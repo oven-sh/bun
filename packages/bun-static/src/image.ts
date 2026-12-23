@@ -75,6 +75,8 @@ export class Image {
   #isFinished = false;
   objects: [{ kind: string }, number][] = [];
   plan!: Plan;
+  /** Where `finish` has begun to write what is seldom read. */
+  startOfSeldom = 0;
 
   /** One that goes on from a saved one takes no objects. */
   constructor(from: Plan | SavedImage) {
@@ -313,6 +315,7 @@ export class Image {
   *#unwritten(): Generator<any> {
     const seldomRead: unknown[] = [];
     for (const object of this.#pending) this.isSeldomRead(object) ? seldomRead.push(object) : yield object;
+    this.startOfSeldom = IMAGE + this.#size;
     yield* (this.#pending = seldomRead);
   }
 

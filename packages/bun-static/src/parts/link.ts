@@ -54,6 +54,7 @@ import {
   textsBeside,
   wronglyRemoved,
 } from "./profile";
+import { ColdReads } from "./reads";
 import { rosterPlacers } from "./rosters";
 import { wordsOfBuiltin } from "./sealed";
 import { placeShapes } from "./shapes";
@@ -129,6 +130,7 @@ export class Linker {
   /** For each round and zone, by kind, in the order of their groups. */
   #links: Record<string, number[]>[] = [];
   #reads: [from: number, to: number, how: number][] = [];
+  #ownColdReads?: ColdReads;
   #zones = [RUNTIME.IMAGE, 0];
   #image!: ShapedImage;
   #sections = "";
@@ -163,6 +165,9 @@ export class Linker {
   get #savesPages() {
     return !this.front.options.without?.includes("pages");
   }
+  get #coldReads() {
+    return (this.#ownColdReads ??= new ColdReads(this.front.source.length));
+  }
   /** A recording knows a pattern by its instructions. */
   get #sharesSets() {
     return this.#savesPages && !this.front.options.record;
@@ -187,6 +192,8 @@ export class Linker {
   #searched = (hash: number) => Math.min(this.#marked(hash), this.#marked(hash + 1));
   #placeOf = (group: number) => (group === UNUSED ? UNUSED : (this.#grouping?.places[group] ?? 0));
   #isCommon = (group: number) => !!this.#profile && 2 * this.#profile.runs[group] > this.#profile.runs[0];
+  /** That also goes by the training. */
+  #isLikely = (group: number) => this.#isCommon(group) || this.front.training?.runs[group]! >= this.#coldReads.minRuns;
   /** As in static_tier/zones.h. */
   #zoneOf(group: number) {
     const { runs } = this.#profile!;
@@ -591,7 +598,8 @@ export class Linker {
           for (const n of links[kind] ?? [])
             if ((described[n] = this.descriptions.get(+this.#names[n].slice(1)))) described[n][key] = n;
       for (const links of lists) {
-        const start = links === this.#links[0] ? RUNTIME.IMAGE : image.reserve(0);
+        const own = image.reserve(0);
+        const start = links === this.#links[0] ? RUNTIME.IMAGE : own;
         // A key that is made at run time is compared with these.
         const byUse = Object.groupBy(links.s ?? [], n =>
           this.#names[n].length > MAX_WORD ? 2 : +!/^([\w$-]{1,32}|..)$/.test(this.#names[n]),
@@ -615,6 +623,8 @@ export class Linker {
           await new Promise(setImmediate);
         }
         if (lists.indexOf(links) < 2) this.#reads.push([start, image.reserve(0), SOON]);
+        if (this.#profile && links === lists[0]) this.#coldReads.atOnce(own, image.reserve(0));
+        if (this.#profile && links === lists.at(-1)) this.#coldReads.byPage(own, image.reserve(0));
       }
       this.#section("descriptions");
       for (const { f } of lists)
@@ -675,7 +685,9 @@ export class Linker {
     for (const [at, n] of prelude.fixups) this.#image.words(at, starts[n]);
     for (const [at, n, sign = 0] of matchers.fixups) this.#image.words(at, starts[first + n] + sign * 2 ** 31);
     const common = starts[order.find(n => this.#isCommon(groups[n]))!];
-    return { code, live, starts, common, symbols: order.map(n => [starts[n], names[n]] as const) };
+    const likely = starts[order.find(n => this.#isLikely(groups[n]))!];
+    const used = starts[order.find(n => groups[n] < BUILT)!];
+    return { code, live, starts, common, likely, used, symbols: order.map(n => [starts[n], names[n]] as const) };
   }
   /** Those that have all of their addresses by now. Shapes get theirs last. */
   #assemble() {
@@ -709,6 +721,7 @@ export class Linker {
     const [image, traces] = [this.#image, new FrameTable(source, origins, system)];
     traces.addShortcuts();
     this.#section("matchers");
+    const matchers = image.reserve(0);
     const placed = await placeMatchers(
       image,
       [...this.#codes.keys()],
@@ -740,7 +753,11 @@ export class Linker {
     const gathered = await this.#gather();
     this.front[Symbol.dispose]();
     progress(`emitted ${data.length} bytes of data`);
-    const { code, notes, symbols, rare } = this.#join(inferred.code, inferred.live, gathered, traces);
+    const { code, notes, symbols, rare, ...zones } = this.#join(inferred.code, inferred.live, gathered, traces);
+    const coldReads = this.#coldReads;
+    this.#readCodeSparingly(inferred, zones);
+    this.#readDataSparingly(matchers, fields.atoms);
+    coldReads.atOnce(fields.atoms, fields.pieces);
     if (rare) this.#reads.push([inferred.common, rare, AT_ONCE]);
     if (reads) image.words(reads, ...this.#reads.flat());
     if (options.keep) writeFileSync(join(options.keep, "removed.txt"), this.#removed());
@@ -775,7 +792,33 @@ export class Linker {
         source: kept,
         frames: defersFrames ? Buffer.alloc(8) : await this.#frames(),
       },
+      system && this.#grouping && this.#savesPages && !isPlanned ? coldReads.words : [],
     );
+  }
+  /** The prelude ends with what most runs need, and the parts begin with that. */
+  #readCodeSparingly(
+    { used, likely }: { used: number; likely: number },
+    { unlikely, own, unused, end }: { unlikely: number; own: number[]; unused: number; end: number },
+  ) {
+    const reads = this.#coldReads;
+    reads.atOnce(likely, unlikely);
+    reads.inPieces(RUNTIME.CODE, this.#profile ? used : likely);
+    reads.inPieces(this.#profile ? unused : own[1], end);
+    if (this.#profile) return;
+    reads.inPieces(unlikely, own[0]);
+    reads.startAtOnce(own[0], own[1]);
+  }
+  #readDataSparingly(matchers: number, atoms: number) {
+    const [reads, { fields, image, startOfSeldom }] = [this.#coldReads, this.prelude];
+    const own = RUNTIME.IMAGE + image.bytes.length;
+    // Two tables have a row for each tag, and few tags have a class.
+    const endOfTables = fields.descriptions + 64 * fields.tags;
+    reads.atOnce(RUNTIME.IMAGE, fields.outlines);
+    reads.byPage(fields.outlines, endOfTables);
+    reads.atOnce(endOfTables, startOfSeldom);
+    reads.byPage(startOfSeldom, own);
+    if (!this.#profile) reads.startAtOnce(own, matchers);
+    reads.byPage(matchers, atoms);
   }
   /** For --keep. */
   #removed() {
@@ -1070,6 +1113,14 @@ export class Linker {
     const unused = starts[order.find(n => places[n] >= BUILT)!] ?? size;
     this.#reads.push([RUNTIME.CODE + unused, RUNTIME.CODE + code.length, BY_PAGE]);
     const rare = RUNTIME.CODE + starts[order.find(n => !this.#isCommon(column(n, GROUP)))!];
-    return { code, notes, symbols, rare };
+    const addressAt = (position: number) => RUNTIME.CODE + (starts[order[position]] ?? size);
+    const isOwn = (n: number) => described[n].from >= endOfProfiled && places[n] >= BUILT && column(n, GROUP) !== SPARE;
+    return {
+      ...{ code, notes, symbols, rare },
+      unlikely: addressAt(order.findIndex(n => !this.#isLikely(column(n, GROUP)))),
+      own: [order.findIndex(isOwn), order.findLastIndex(isOwn) + 1].map(addressAt),
+      unused: RUNTIME.CODE + unused,
+      end: RUNTIME.CODE + size,
+    };
   }
 }

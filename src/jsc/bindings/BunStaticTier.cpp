@@ -221,6 +221,7 @@ static void (*noteSource)();
 constexpr size_t SAVED_FRAME = JSC::isX86_64() ? 5 : 10;
 
 #include "static_tier/pages.h"
+#include "static_tier/reads.h"
 #include "static_tier/ahead.h"
 #include "static_tier/sanitizer.h"
 
@@ -378,6 +379,8 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
         && !mprotect((P)STACK_BOTTOM, HEAP_END + MAX_SYSTEM_PAGE - STACK_BOTTOM, PROT_READ | PROT_WRITE)
         && (!header.heap_size || mmap((P)HEAP, header.heap_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + header.heap_offset) != MAP_FAILED);
     const char* failure = isMapped ? nullptr : explainRefusal(errno, !refusal);
+    ColdRead coldReads[32];
+    bool hasColdReads = sparing.is_cold && pread(fd, coldReads, sizeof coldReads, offset + HEADER_OFFSET + sizeof header) == sizeof coldReads;
     close(fd);
     if (failure)
         return failure;
@@ -388,6 +391,8 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
     choose_layout();
     // Nor would a small heap fill one.
     madvise((P)((HEAP + header.heap_size + MAX_SYSTEM_PAGE - 1) & -(u64)MAX_SYSTEM_PAGE), state.gap + 2 * HUGE_PAGE, MADV_NOHUGEPAGE);
+    if (hasColdReads)
+        read_image_sparingly(coldReads);
     if (header.reads)
         plan_reads();
     else if (header.maps_by_page && (paging.watcher = open_watcher()) >= 0)
@@ -599,8 +604,8 @@ static void assemble(bool links)
 // The build finds this in the executable by its name and fills it in.
 [[gnu::used]] static volatile struct {
     char name[24];
-    u64 offset, hasPayload, hasSystem, plansReads, rehearsal, hasWorkers;
-} embedded = { "bun static tier image:", 0, 0, 0, 0, 0, 0 };
+    u64 offset, hasPayload, hasSystem, plansReads, rehearsal, hasWorkers, readsSparingly;
+} embedded = { "bun static tier image:", 0, 0, 0, 0, 0, 0, 0 };
 
 // A program with runtime/system uses threads, signals and the terminal, so it waits until Bun has set up the process and parsed its options.
 extern "C" bool Bun__StaticTier__isEmbedded(bool isProcessReady)
@@ -671,6 +676,8 @@ extern "C" void Bun__StaticTier__runEmbedded(int argc, char** argv, bool isEntry
         fprintf(stderr, "fatal: cannot map the static program: %s\n", failure);
         _exit(70);
     }
+    // The engine needs much more of Bun.
+    end_sparing(true);
     work_ahead(WITH_ENGINE);
 }
 
@@ -682,6 +689,8 @@ extern "C" void Bun__StaticTier__runBeforeInitializers(int argc, char** argv)
     // The main thread has read all that.
     if (Natives::Threads::pidOfProgram)
         return;
+    if (embedded.readsSparingly && !embedded.rehearsal && !getenv(names.beBun))
+        begin_sparing(names.self, embedded.offset, !!embedded.plansReads);
     if (embedded.plansReads)
         plan_reads_of_bun(names.self, embedded.offset, embedded.plansReads == 2 || embedded.rehearsal % 2, !!embedded.rehearsal);
     if (embedded.rehearsal)

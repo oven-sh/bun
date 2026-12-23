@@ -1330,6 +1330,7 @@ OUTLINE void collect(u32 reason) {
   auto find_errno = __errno_location;
   asm("" : "+r"(find_errno));
   int error = *find_errno();
+  check_sparing();
   if (has_cleared_pieces) reason |= FULLY;
   INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason);
   if (program.piece_count && !has_finished) clear_dead_pieces();

@@ -9,11 +9,12 @@ import {
   statSync,
   symlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { BuildError } from "../error.ts";
 import { isElfObject } from "./binary-reader.ts";
-import { placeInClusters, type Place } from "./clusters.ts";
+import { placeInClusters, rangesOfClusters, rangesSection, variablesOfClusters, type Place } from "./clusters.ts";
 import { openElf } from "./elf-file.ts";
 import { readElfGraph } from "./elf-graph.ts";
 import { nameSections, splitMergeableSections } from "./elf-object-editor.ts";
@@ -71,6 +72,7 @@ function orderOf(graph: SectionGraph, byRank: Partition, model: FeatureModel, co
   const order = createSectionOrder(partition);
   order.clustered = { names: [], unnamed: new Map<string, Place>() };
   order.constants = new Map();
+  order.variables = variablesOfClusters(graph, places).filter(name => !groupOfName.has(name));
   for (let node = 0; node < graph.count; node++) {
     const group = groupOf(node);
     const place = isMovable(graph.output[node]!) ? places.get(node) : undefined;
@@ -181,6 +183,7 @@ export function elf(linker: Linker): LinkerFormat {
       // The first mention of a name counts.
       const lines = [
         ...namesOfClusters(order),
+        ...(order.variables ?? []),
         ...names.filter(isListed),
         commandOrder,
         ...names.filter(name => !isListed(name)),
@@ -222,6 +225,21 @@ export function elf(linker: Linker): LinkerFormat {
       try {
         const room = file.sections.find(section => section.name === trimTableSection);
         writeTableIntoSection(file.fd, table, output, trimTableSection, room);
+      } finally {
+        closeSync(file.fd);
+      }
+    },
+    writeClusters(graph) {
+      const node = graph.section.indexOf(rangesSection);
+      if (node < 0) return;
+      const ranges = rangesOfClusters(graph, commandOrder, { isCode, isMovable });
+      if (graph.size[node] !== ranges.byteLength) {
+        throw new BuildError(`section ${rangesSection} has ${graph.size[node]} bytes instead of ${ranges.byteLength}`);
+      }
+      const file = openElf(resolve(output), "r+")!;
+      try {
+        const { address, offset } = file.sections.find(({ name }) => name === graph.output[node])!;
+        writeSync(file.fd, ranges, 0, ranges.byteLength, offset + graph.address[node]! - address);
       } finally {
         closeSync(file.fd);
       }

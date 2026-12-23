@@ -137,6 +137,13 @@ static P lazy_prototype(P f, V slot) { return use_note(INFO(f)->direct + 1), dyn
 // Without the signature that ARM64 may have put in the upper bits.
 INLINE u64 return_address(const u64* fp) { return fp[1] << 16 >> 16; }
 INLINE B is_in_part(u64 pc) { return pc > parts.code && pc <= CODE + program.code_size; }
+// A function of the image that is written to counts as named, and so shares its page with others that are.
+RARE void note_written(const Body* b) {
+  P f = (P)b - 4;
+  if ((u64)f - IMAGE >= program.data_size || HEADER(f) != (IMMORTAL | FUNCTION_TAG)) return;
+  // In front of the body of an array, that may only look like a header.
+  if ((u64)INFO(f) - IMAGE < program.data_size && is_in_part(INFO(f)->direct + 1)) use_note(INFO(f)->direct + 1);
+}
 // See "noteOf" in src/parts/assemble.ts.
 struct CallNote {
   const u8* saves;

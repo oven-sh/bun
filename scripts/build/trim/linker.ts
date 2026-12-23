@@ -57,6 +57,8 @@ export interface SectionOrder {
   unnamed: Map<string, Map<string, number>>;
   // ELF: see clusters.ts. `unnamed` is by object and section, with a space between them.
   clustered?: { names: (Place & { group: number; name: string })[]; unnamed: Map<string, Place> };
+  // ELF: the names of the variables that come first.
+  variables?: string[];
   // ELF: by name. One without a name is there by object and section, until it gets one.
   constants?: Map<string, Constant>;
 }
@@ -82,5 +84,7 @@ export interface LinkerFormat extends OutputPolicy {
   // Adds the new names to `order`. Returns original path → edited copy.
   nameUnnamedSections(order: SectionOrder, writable: string[]): Map<string, string>;
   writeTable(table: Buffer): void;
+  // ELF: tells the executable where its clusters are.
+  writeClusters?(graph: SectionGraph): void;
   tidyUp(): void;
 }

@@ -196,6 +196,7 @@ export function dataOfPrelude(emitter: PreludeEmitter, values: Map<string, unkno
       }),
     ]),
     image: image.save(),
+    startOfSeldom: image.startOfSeldom,
     denied: [] as string[],
   };
   progress(`the prelude has ${bytes.length} bytes of data`);

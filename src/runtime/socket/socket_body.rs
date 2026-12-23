@@ -438,9 +438,7 @@ pub(crate) struct NewSocket<const SSL: bool> {
     /// here so a single `onClose` can retire both — no `Handlers.clone()`,
     /// no second context.
     pub(crate) twin: SocketOwnerRef<Self, SSL>,
-    /// Owned copy of the handshake verify error, so `getAuthorizationError()`
-    /// keeps its verdict after detach (the live error borrows the `SSL`, and
-    /// EPROTO reasons are stack-copied in uSockets).
+    /// The handshake verify error, so `getAuthorizationError()` keeps its verdict after detach.
     pub(crate) verify_error: JsCell<Option<Box<StoredVerifyError>>>,
 }
 

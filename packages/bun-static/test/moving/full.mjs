@@ -57,6 +57,17 @@ const cases = {
     const kept = Array.from({ length: 200 }, (_, n) => JSON.parse(JSON.stringify({ text: textOf(n, MB) })));
     for (let n = 0; n < 200; n++) assert(kept[n].text === textOf(n, MB));
   },
+  "JSON of a long string in a heap of garbage"() {
+    const text = Buffer.alloc(20 * MB, "ab\n").toString();
+    Bun.gc(true);
+    leave(128);
+    assert(JSON.parse(JSON.stringify({ text })).text === text);
+  },
+  "JSON of long strings without room"() {
+    const text = Buffer.alloc(20 * MB, "ab\n").toString();
+    leaveExactly(32);
+    refuses(() => /x/.test(JSON.stringify([text, text, text, text])));
+  },
   "JSON without room"() {
     const json = (start, item, count, end) => Buffer.from(start + item.repeat(count) + end).toString();
     const texts = [

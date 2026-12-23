@@ -198,7 +198,10 @@ struct JSONWriter {
     }
     V text = draft.finish(end, 0, IN_HEAP);
     P s = new_cell(sizeof(Rope), true);
-    return *ROPE(s) = Rope { { { STRING_TAG }, size.length, 0, wide | VIEW }, text, strings, size.length + size.more_bytes, 0, kind }, P_V(s);
+    *ROPE(s) = Rope { { { STRING_TAG }, size.length, 0, wide | VIEW }, text, strings, size.length + size.more_bytes, 0, kind };
+    // Reading it can neither collect nor throw.
+    u64 bytes = 16 + (size.length << wide);
+    return UNLIKELY(cannot_get_pages_for(bytes + ROOM_FOR_ERROR)) && !makes_room(bytes) && bytes >= 1 << 20 ? 0 : P_V(s);
   }
   // Or 0.
   V whole(V v) {

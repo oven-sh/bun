@@ -1,0 +1,71 @@
+#![allow(dead_code, stringly_error, stringly_state, unread_error_variant)]
+
+use std::fmt;
+
+enum Error {
+    NotFound,
+    Busy,
+}
+
+impl Error {
+    fn name(&self) -> &'static str {
+        match self {
+            Error::NotFound => "NotFound",
+            Error::Busy => "Busy",
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+fn name_is_flagged(error: &Error) -> bool {
+    error.name() == "NotFound"
+}
+
+fn each_arm_is_flagged(error: &Error) -> u32 {
+    match error.name() {
+        "NotFound" => 2,
+        "Busy" => 16,
+        _ => 0,
+    }
+}
+
+fn display_is_flagged(error: &Error) -> bool {
+    error.to_string().contains("Found")
+}
+
+fn variant_is_fine(error: &Error) -> bool {
+    matches!(error, Error::Busy)
+}
+
+struct Failure {
+    message: String,
+    path: String,
+}
+
+fn fail(path: String) -> Failure {
+    Failure { message: format!("cannot open {path}"), path }
+}
+
+fn is_about_opening(message: &str) -> bool {
+    message.starts_with("cannot open")
+}
+
+fn is_json(text: &str) -> bool {
+    text.ends_with(".json")
+}
+
+fn message_is_flagged(failure: &Failure) -> Option<&str> {
+    let rest = failure.message.strip_prefix("cannot open ");
+    rest.filter(|_| is_about_opening(&failure.message))
+}
+
+fn data_is_fine(failure: &Failure) -> bool {
+    failure.path == "index" || is_json(&failure.path) || is_json(&failure.message)
+}
+
+fn main() {}

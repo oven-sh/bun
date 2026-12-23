@@ -4,6 +4,7 @@
 //! AST-boundary code (`react_compiler_lowering`, `codegen_reactive_function`,
 //! `react_compiler::entrypoint`) to read and write `bun_ast` directly, and
 //! depends on the vendored HIR-level crates unmodified.
+#![cfg_attr(mordant, allow(stringly_error, message_matched))] // The errors are upstream's.
 
 pub mod collections;
 pub mod diagnostics;

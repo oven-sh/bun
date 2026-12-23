@@ -26,6 +26,11 @@ closed-workspace = true
 compressing-macros = ["embed_compressed"]
 # Hold a value the way `Cell` does.
 cell-types = ["JsCell", "RacyCell", "AtomicCell"]
+# Strings, for the lints that follow an error message.
+text-types = [
+    "string::String", "SharedString", "MutableString", "ArenaString", "StringView", "EncodedSlice", "Utf8Bytes",
+    "ZStr", "ZBox", "BStr", "BString", "BabyVec", "RawSlice", "StoreStr",
+]
 # Stores each field in an array of its own.
 column-types = ["MultiArrayList"]
 # `bun bake` and macros have VMs of their own, and a file that calls a macro is not cached.

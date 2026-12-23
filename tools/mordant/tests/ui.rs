@@ -56,6 +56,7 @@ fn ui() {
             pure-functions = ["digit_sum"]
             thread-affine-types = ["JsHandle"]
             cell-types = ["Racy"]
+            text-types = ["Rope"]
             freed-while-borrowed-releases = ["Pool::release"]
             fields-left-out-on-purpose = ["Page::scratch"]
             lock-guard-types = ["Held"]

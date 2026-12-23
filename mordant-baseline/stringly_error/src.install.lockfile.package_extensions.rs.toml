@@ -1,0 +1,2 @@
+[bun_install]
+"stringly_error:src/install/lockfile/package_extensions.rs" = 1

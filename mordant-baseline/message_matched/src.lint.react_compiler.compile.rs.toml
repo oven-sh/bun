@@ -1,0 +1,2 @@
+[bun_lint_react_compiler]
+"message_matched:src/lint/react_compiler/compile.rs" = 4

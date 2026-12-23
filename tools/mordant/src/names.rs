@@ -35,7 +35,6 @@ const GROUPS: &[(&str, &[&str])] = &[
     (
         "errors",
         &[
-            "stringly_error",
             "stringified_error",
             "discarded_error",
             "unread_error_variant",

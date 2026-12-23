@@ -1,0 +1,2 @@
+[bun_aot]
+"stringly_error:src/aot/compile/guessed_workers.rs" = 1

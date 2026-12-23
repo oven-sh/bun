@@ -523,7 +523,7 @@ fn main() -> ExitCode {
                 "the baseline allows {gone} finding(s) that are gone; edit it as shown above, or \
                  run again with `--lower-baseline`"
             )),
-            Err(message) => Some(message),
+            Err(error) => Some(error.to_string()),
         };
         if let Some(message) = message {
             baseline_failed = true;

@@ -1,0 +1,2 @@
+[bun_lint]
+"stringly_error:src/lint/linter/mod.rs" = 7

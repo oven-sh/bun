@@ -22,6 +22,7 @@ pub mod flow;
 pub mod ir;
 mod lints;
 mod may_call;
+mod messages;
 mod outline;
 mod owners;
 mod patterns;

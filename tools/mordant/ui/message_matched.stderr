@@ -1,0 +1,81 @@
+warning: this tells a failure apart by its text
+  --> $DIR/message_matched.rs:26:5
+   |
+LL |     error.name() == "NotFound"
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: a text that gets here
+  --> $DIR/message_matched.rs:14:28
+   |
+LL |             Error::Busy => "Busy",
+   |                            ^^^^^^
+   = help: match on the variant of the error
+   = note: `#[warn(message_matched)]` on by default
+
+warning: this tells a failure apart by its text
+  --> $DIR/message_matched.rs:31:9
+   |
+LL |         "NotFound" => 2,
+   |         ^^^^^^^^^^
+   |
+note: a text that gets here
+  --> $DIR/message_matched.rs:14:28
+   |
+LL |             Error::Busy => "Busy",
+   |                            ^^^^^^
+   = help: match on the variant of the error
+
+warning: this tells a failure apart by its text
+  --> $DIR/message_matched.rs:32:9
+   |
+LL |         "Busy" => 16,
+   |         ^^^^^^
+   |
+note: a text that gets here
+  --> $DIR/message_matched.rs:14:28
+   |
+LL |             Error::Busy => "Busy",
+   |                            ^^^^^^
+   = help: match on the variant of the error
+
+warning: this tells a failure apart by its text
+  --> $DIR/message_matched.rs:38:5
+   |
+LL |     error.to_string().contains("Found")
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: a text that gets here
+  --> $DIR/message_matched.rs:38:5
+   |
+LL |     error.to_string().contains("Found")
+   |     ^^^^^^^^^^^^^^^^^
+   = help: match on the variant of the error
+
+warning: this tells a failure apart by its text
+  --> $DIR/message_matched.rs:55:5
+   |
+LL |     message.starts_with("cannot open")
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: a text that gets here
+  --> $DIR/message_matched.rs:51:24
+   |
+LL |     Failure { message: format!("cannot open {path}"), path }
+   |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: match on the variant of the error
+
+warning: this tells a failure apart by its text
+  --> $DIR/message_matched.rs:63:16
+   |
+LL |     let rest = failure.message.strip_prefix("cannot open ");
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: a text that gets here
+  --> $DIR/message_matched.rs:51:24
+   |
+LL |     Failure { message: format!("cannot open {path}"), path }
+   |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: match on the variant of the error
+
+warning: 6 warnings emitted
+

@@ -1,0 +1,130 @@
+use crate::bools::names::words;
+use crate::ir::*;
+use crate::messages::{Messages, Slot, Types, Way, error_of, names_failure};
+use crate::{Config, FieldId, Finding, Lint, Pass, World};
+
+/// A failure that travels as a message: a `Result` whose error is a text, or an error with a
+/// field that gets a sentence. Whoever receives it can show it, but cannot tell what went wrong.
+///
+/// Stays quiet on a text that is data, such as a path or what another program said.
+pub const STRINGLY_ERROR: Lint = Lint {
+    name: "stringly_error",
+    group: "errors",
+    summary: "a failure that is passed on as a message",
+};
+
+/// A test of the words of a message, or of the name of an error. It breaks when the words change.
+pub const MESSAGE_MATCHED: Lint = Lint {
+    name: "message_matched",
+    group: "errors",
+    summary: "a failure that is told apart by its text",
+};
+
+pub const LINTS: &[Lint] = &[STRINGLY_ERROR, MESSAGE_MATCHED];
+
+pub struct StringlyError<'a>(pub &'a Config);
+
+impl Pass for StringlyError<'_> {
+    fn check(&mut self, world: &World, found: &mut Vec<Finding>) {
+        let types = Types::new(world, &self.0.text_types);
+        let is_boxed_error = |ty| {
+            let inner = world.first_arg(ty).map(|it| world.ty(it));
+            matches!(inner, Some(TyKind::Dyn(Some(it))) if world.path(*it) == "core::error::Error")
+        };
+        let says_nothing =
+            |it| types.is_text(it) || self.0.stringly_error_include_box_dyn && is_boxed_error(it);
+        let fails_with_text =
+            |ty| world.mentions(ty, &|it| error_of(world, it).is_some_and(says_nothing));
+        let has_message = |id: FieldId| {
+            let name = world.field(id).map_or("", |it| world.str(it.name));
+            types.is_of_failure(id) || words(name).iter().any(|it| it == "message" || it == "msg")
+        };
+        let messages = Messages::new(&types, has_message);
+        let held = messages.reach(
+            messages.written.iter().chain(&messages.of_errors).copied(),
+            4,
+        );
+        let mut report = |at: Span, message: String, written: Option<&Span>| {
+            let note = |&it| (world.location(it), "a message is written here".to_string());
+            found.push(Finding {
+                lint: STRINGLY_ERROR.name,
+                at: world.location(at),
+                message,
+                notes: Vec::from_iter(written.map(note)),
+                help: "use an enum with a variant for each failure and the data in its payload, \
+                    and make the text where it is shown"
+                    .into(),
+            });
+        };
+        let is_reported =
+            |it: &Func| (it.inputs.iter().chain([&it.output])).any(|&it| fails_with_text(it));
+        for func in world.funcs().filter(|it| world.is_member(it.def)) {
+            let (info, name) = (world.def(func.def), world.name(func.def));
+            if !matches!(info.kind, DefKind::Fn | DefKind::Method)
+                || func.implements.is_some_and(|it| world.is_member(it))
+                || name == "main"
+            {
+                continue;
+            }
+            let returned = held.get(&Slot::Local(func.def, RETURN));
+            if is_reported(func) {
+                report(
+                    info.span,
+                    format!("`{name}` has a `Result` whose error is a message"),
+                    None,
+                );
+            } else if world.adt_path(func.output) == "core::option::Option"
+                && (names_failure(name) || name.starts_with("validate"))
+                && !func.inputs.first().is_some_and(|&it| types.is_error(it))
+                && returned.is_some()
+            {
+                report(
+                    info.span,
+                    format!("`{name}` returns a failure as a message"),
+                    returned,
+                );
+            }
+        }
+        for adt in world.adts().filter(|it| world.is_member(it.def)) {
+            for (variant, fields) in (0..).zip(adt.variants.iter().map(|it| &it.fields)) {
+                for (index, field) in (0..).zip(fields) {
+                    let id = FieldId {
+                        adt: adt.def,
+                        variant,
+                        index,
+                    };
+                    let written = held
+                        .get(&Slot::Field(id))
+                        .filter(|_| types.is_of_failure(id));
+                    if written.is_some() || fails_with_text(field.ty) {
+                        report(
+                            field.span,
+                            "this field holds a failure as a message".into(),
+                            written,
+                        );
+                    }
+                }
+            }
+        }
+        for (slot, written) in &held {
+            let around = |it| std::iter::successors(world.func(it), |it| world.func(it.parent?));
+            if let Slot::Err(func, at) = *slot
+                && !around(func).last().is_some_and(is_reported)
+            {
+                report(at, "this fails with a message".into(), Some(written));
+            }
+        }
+        let fields = held.iter().filter(|it| matches!(it.0, Slot::Field(_)));
+        let fields = fields.map(|(&slot, &at)| (slot, Way::Along, at));
+        let of_failures = messages.reach(messages.of_errors.iter().copied().chain(fields), 1);
+        for (slot, at) in &messages.tested {
+            found.extend(of_failures.get(slot).map(|&written| Finding {
+                lint: MESSAGE_MATCHED.name,
+                at: world.location(*at),
+                message: "this tells a failure apart by its text".into(),
+                notes: vec![(world.location(written), "a text that gets here".into())],
+                help: "match on the variant of the error".into(),
+            }));
+        }
+    }
+}

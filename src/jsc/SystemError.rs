@@ -7,6 +7,7 @@ use crate::{JSGlobalObject, JSPromise, JSValue};
 
 #[repr(C)]
 #[derive(Clone)]
+#[cfg_attr(mordant, allow(stringly_error))] // The properties of the error that JavaScript sees.
 pub struct SystemError {
     pub errno: c_int,
     /// label for errno

@@ -1,6 +1,6 @@
 // A private enum variant that is constructed but never named by a pattern
 // outside the enum's own impls carries structure nobody reads.
-
+#![allow(stringly_error)]
 use std::fmt;
 
 #[derive(Debug)]

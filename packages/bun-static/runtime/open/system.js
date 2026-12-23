@@ -865,23 +865,26 @@ let hasPutOffPoll = false;
  */
 function runTimers() {
   "use shared";
-  const beginsWithTasks = hasPosted && !engineLeads;
-  if (beginsWithTasks) runTasks();
+  const [beginsWithTasks, isOfEntry] = [hasPosted && !engineLeads, awaitsEntry];
+  if (beginsWithTasks && (runTasks(), engineLeads) && !restOfTurn) leaveRest(Rest.TASKS);
   if (engineLeads) return leaveRest(Rest.POLL);
+  // They have ended the entry, and that is looked at before the immediates.
+  if (isOfEntry && !awaitsEntry) return;
   hasBegunImmediates = true;
   const hadImmediates = immediates.length > 0;
   ((hasKeys = false), runImmediates());
   if (hadImmediates) SYSTEM_HOOKS.takeInput?.();
   if (hasMail) SYSTEM_HOOKS.mail.endYield();
   // No other immediate may overtake the poll along with those of the tasks.
-  const pollsFirst = immediates.length > 0 || hasPutOffPoll || (beginsWithTasks && hadImmediates);
-  if (tasks.length && pollsFirst) hasPosted = true;
+  const pollsFirst = immediates.length > 0 || hasPutOffPoll || beginsWithTasks;
   const hadTasks = tasks.length > 0 && !pollsFirst && !engineLeads && !isEnding();
   if (hadTasks) runTasks();
   if (hadTasks && (engineLeads || !isBusy())) SYSTEM_HOOKS.takeInput?.();
   if (engineLeads) return leaveRest(Rest.POLL);
   hasBegunImmediates = false;
-  if ((hasPutOffPoll = hadTasks && immediates.length > 0) || hasEntryFailedInTask()) return;
+  if ((hasPutOffPoll = hadTasks && immediates.length > 0) || hasTaskEndedRun(isOfEntry)) return;
+  // Their work counts as done by the end of the poll.
+  hasPosted = tasks.length > 0;
   if (!immediates.length && !hasTasks()) $c_sys_hurry(0);
   $c_sys_pause();
   const now = $c_sys_clock(1);
@@ -903,7 +906,7 @@ function runTimers() {
   // A task begins another turn.
   if (engineLeads && openTaskBegan >= 0) leaveRest(Rest.TASKS);
   if (engineLeads) return restOfTurn ? leaveRest(Rest.POLL) : finishPoll();
-  if (hasEntryFailedInTask()) return;
+  if (hasTaskEndedRun(isOfEntry)) return;
   for (; !engineLeads && mayFireTimeout(); finishTurn()) $at(timeouts, 0).$$fire();
   // The engine would look for input first.
   if (engineLeads && hasDueTimeout()) (finishEngineTurn(tookLeadInJob), finishTimeouts());
@@ -933,7 +936,8 @@ const hasWorkLeft = () =>
 const isBusy = () => (waitsForAnything() ? hasWorkLeft() : !failureOfEntry && isLoopAlive());
 /** Whether an error has made this turn the last. */
 const isEnding = () => !!failureOfEntry || (hasFailed && !waitsForAnything() && immediates.length <= standIns);
-const hasEntryFailedInTask = () => !!failureOfEntry && !awaitsEntry;
+/** Whether a task has ended the entry, and Bun would not get to the timers. */
+const hasTaskEndedRun = isOfEntry => !awaitsEntry && (!!failureOfEntry || (isOfEntry && !isLoopAlive()));
 /** As `auto_tick`. */
 function finishTurnOfEntry() {
   ((awaitsEntry = true), finishLoopTurn());
@@ -1006,8 +1010,9 @@ function pollForEngine() {
   hasPutOffPoll = !hasPutOffPoll && !tasks.length && immediates.length > standIns && isWaitingTimer(immediateOfTasks);
   if (hasPutOffPoll) return;
   let hasEvent = false;
+  hasPosted = tasks.length > 0;
   runReporting(() => (hasEvent = !!SYSTEM_HOOKS.poll(0)));
-  while (hasEvent && (finishEngineTurn(), finishEngineTask(), !tasks.length))
+  while (hasEvent && (finishEngineTurn(), finishEngineTask(), hasPosted || !tasks.length))
     runReporting(() => ((hasEvent = false), (hasEvent = !!SYSTEM_HOOKS.pollBatch())));
   if (!tasks.length) $c_sys_hurry(0);
   restInEngine(false);

@@ -1729,6 +1729,8 @@ function bridge(roots, units, open) {
       while (frame && frame.storage !== STORAGE) frame = frame.prev;
       return frame;
     }
+    /** The copies of static lists of disabled storages. Neither ever changes. */
+    const masks = new WeakMap();
     /** As "enterWith" would make it from the other one. */
     function frameFor(context, other, masked) {
       const frame = {
@@ -1736,7 +1738,7 @@ function bridge(roots, units, open) {
         storage: STORAGE,
         value: context,
         prev: other,
-        masked: masked && Array.from(masked),
+        masked: masked && masks.getOrInsertComputed(masked, list => Array.from(list)),
       };
       for (let last = frame, own; (own = ownFrameIn(last.prev)); last.prev = own.prev)
         for (; last.prev !== own; last = last.prev) last.prev = { __proto__: null, ...last.prev };
@@ -1839,7 +1841,7 @@ function bridge(roots, units, open) {
       trackContexts: binding.trackContexts,
       /** Makes each "run" in progress look at the frames again, as any "disable" does. */
       countMask(frame, masked) {
-        if (frame) frame.masked = Array.from(masked);
+        if (frame) masks.set(masked, (frame.masked = [...(frame.masked ?? []), masked[masked.length - 1]]));
         const storage = new (getBuiltinModule("async_hooks").AsyncLocalStorage)();
         storage.constructor.snapshot()(() => (storage.enterWith(), storage.disable()));
       },

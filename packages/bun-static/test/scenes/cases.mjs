@@ -65,6 +65,15 @@ const cases = {
     }
     (log(reads > 150), client.destroy(), socket.destroy(), server.close());
   },
+  async "an entry that fails in the result of a thread"() {
+    await new Promise(resolve => pbkdf2("a", "b", 20000, 8, "sha1", resolve));
+    throw (setImmediate(log, "too late"), "top");
+  },
+  async "a fatal rejection in the task that ends the entry"() {
+    await new Promise(resolve => stat("/", resolve));
+    if (!engineAt) (setTimeout(log, 1, "too late"), spin());
+    Promise.reject("fatal");
+  },
   async "each finalizer is queued once"() {
     const registry = new FinalizationRegistry(() => {});
     const before = process.memoryUsage.rss();

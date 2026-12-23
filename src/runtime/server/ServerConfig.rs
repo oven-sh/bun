@@ -1214,8 +1214,9 @@ impl ServerConfig {
         }
 
         if let Some(on_request_) = arg.get_truthy(global, "onNodeHTTPRequest")? {
-            // The build keeps the feature for every call whose options it reads. A call by a name from run time comes here without it.
-            if is_removed(Feature::NodeHttp) {
+            // The build keeps the feature for every call of Bun.serve() whose options it reads. A call by a name from run time comes
+            // here without it. reload() is let through: it starts no server for node:http, so nothing calls the handler.
+            if opts.previous_development.is_none() && is_removed(Feature::NodeHttp) {
                 return Err(throw_for_removed_feature(global, Feature::NodeHttp));
             }
             if !on_request_.is_callable() {

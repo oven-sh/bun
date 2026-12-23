@@ -24,9 +24,10 @@ use smallvec::{SmallVec, smallvec};
 use std::hash::Hash;
 use std::ops::ControlFlow;
 
-/// `ctx.source_type().is_jsx()`: oxlint parses JSX in every JavaScript file and in `.tsx`.
+/// `ctx.source_type().is_jsx()`: oxlint parses JSX in every JavaScript file and in `.tsx`. An Astro component's
+/// template is linted as JSX.
 pub(crate) fn is_jsx(file: &File) -> bool {
-    file.is_javascript() || file.path().ends_with(b".tsx")
+    file.is_javascript() || file.path().ends_with(b".tsx") || file.path().ends_with(b".astro")
 }
 
 /// Whitespace that contains a line break, which React drops.

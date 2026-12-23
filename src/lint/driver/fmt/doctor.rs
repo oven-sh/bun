@@ -88,7 +88,13 @@ pub(super) fn report(
         named
             .chain(missing.map(|it| &it[..]))
             .filter(is_in_use)
-            .for_each(|it| plugins.add(it, config::is_built_in_plugin(it)));
+            .for_each(|it| {
+                // The Astro plugin does its own job where the config asks for what only it can do.
+                let is_left_to_prettier = config::is_astro_plugin(it)
+                    && !configs.formats_astro(scope, Some(path))
+                    && !configs.turns_astro_off_for(path);
+                plugins.add(it, config::is_built_in_plugin(it) && !is_left_to_prettier)
+            });
         nested.extend(configs.config_file_path(scope).map(to_relative));
     }
     let mut nested = sorted(nested);

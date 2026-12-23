@@ -401,12 +401,18 @@ pub(super) fn format_children<'a>(
     jsx: Jsx<'a>,
     forced_break: bool,
     is_mdx_block: bool,
+    is_astro_root: bool,
     f: &mut Formatter<'a>,
 ) -> FormatChildrenResult<'a> {
     let (comments, source) = (f.comments(), f.source_text());
+    // The text of an Astro template can have characters that JSX doesn't allow.
+    let is_astro = f.options().astro_template.is_some();
     let children = Children::new(
         jsx.children_with_whitespace().map(|child| match child {
             JsxChild::Whitespace(span) => Child::Text(source.text_for(&span)),
+            JsxChild::Expr(e) if e.is_jsx_text() && is_astro => {
+                Child::Text(source.text_for(&e.span()))
+            }
             JsxChild::Expr(e) if e.is_jsx_text() => Child::Text(e.text()),
             JsxChild::Expr(e) if is_whitespace_jsx_expression(e, comments) => Child::Text(b" "),
             JsxChild::Expr(e) => Child::Node(e),
@@ -421,6 +427,7 @@ pub(super) fn format_children<'a>(
     if let [part] = children.parts[..]
         && let [item] = *children.items_of(part)
         && !is_mdx_block
+        && !is_astro_root
     {
         return FormatChildrenResult::SingleChild(FormatSingleChild {
             item,
@@ -458,7 +465,9 @@ pub(super) fn format_children<'a>(
                         Item::Node(node) => FormatJsxChild(node),
                     };
                     // Prettier applies it to an element or a fragment only. oxfmt also applies it to `{e}`.
+                    // In an Astro template the element is already marked to be copied from the component.
                     let is_suppressed = is_after_ignore_comment
+                        && !is_astro
                         && (matches!(node.0.kind(), ExprKind::Jsx(_))
                             || children.flavor == Flavor::Oxfmt);
                     is_after_ignore_comment =

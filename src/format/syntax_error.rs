@@ -158,6 +158,12 @@ messages! {
     WrongEndTag = "This end tag does not match the open element",
     WrongNameAtEndOfBlock = "This name does not match the open block",
 
+    // Astro
+    StrayEndTag = "This end tag has no element to close",
+    UnclosedComponentScript = "The component script has no closing \"---\"",
+    UnclosedExpression = "This expression has no closing \"}\"",
+    UnclosedTag = "This tag has no closing \">\"",
+
     // Svelte
     ChildrenNotAllowed = "This element cannot have children",
     DeprecatedTagOption = "The \"tag\" option is called \"customElement\" now",

@@ -135,6 +135,8 @@ pub(crate) enum Kind {
     Html(bun_format::html::Parser),
     /// See [`Configs::formats_svelte`].
     Svelte,
+    /// See [`Configs::formats_astro`].
+    Astro,
 }
 
 impl Kind {
@@ -152,6 +154,8 @@ impl Kind {
             b"glimmer" => Some(Kind::Handlebars),
             // From `prettier-plugin-svelte`. `Configs::formats_svelte` decides whether this formatter handles the file.
             b"svelte" => Some(Kind::Svelte),
+            // From `prettier-plugin-astro`. `Configs::formats_astro` decides.
+            b"astro" => Some(Kind::Astro),
             b"babel" | b"babel-flow" | b"babel-ts" | b"flow" | b"typescript" | b"acorn"
             | b"espree" | b"meriyah" | b"oxc" | b"oxc-ts" => Some(Kind::Script),
             _ => None,
@@ -166,9 +170,12 @@ impl Kind {
             let is_toml = || options.toml && options.parser.is_none() && is_toml(path);
             let is_svelte =
                 || options.svelte.is_on && options.parser.is_none() && path.ends_with(b".svelte");
+            let is_astro =
+                || options.astro.is_on && options.parser.is_none() && path.ends_with(b".astro");
             return Kind::of(path, options.parser.as_deref())
                 .or_else(|| is_toml().then_some(Kind::Toml))
-                .or_else(|| is_svelte().then_some(Kind::Svelte));
+                .or_else(|| is_svelte().then_some(Kind::Svelte))
+                .or_else(|| is_astro().then_some(Kind::Astro));
         }
         let is_svelte = || options.svelte.is_on && is_svelte_for_oxfmt(path);
         classify_for_oxfmt(path).or_else(|| is_svelte().then_some(Kind::Svelte))

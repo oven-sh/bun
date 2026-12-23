@@ -309,6 +309,7 @@ const FORMAT: Table = Table {
         b"sort-package-json",
         b"jsdoc",
         b"svelte",
+        b"astro",
         b"insert-final-newline",
     ],
     renamed: &[
@@ -350,6 +351,7 @@ const FORMAT: Table = Table {
         b"no-error-on-unmatched-pattern",
         b"no-insert-final-newline",
         b"no-svelte",
+        b"no-astro",
         b"no-color",
         b"script",
         b"parser",

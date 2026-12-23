@@ -7,7 +7,7 @@ import Format from "/snippets/cli/format.mdx";
 
 Bun ships with a fast, built-in code formatter. There's nothing to install and nothing to configure.
 
-- JavaScript, TypeScript, JSX, CSS, SCSS, Less, HTML, Vue, Svelte, Angular, JSON, YAML, TOML, Markdown, MDX, GraphQL, and Handlebars
+- JavaScript, TypeScript, JSX, CSS, SCSS, Less, HTML, Vue, Svelte, Astro, Angular, JSON, YAML, TOML, Markdown, MDX, GraphQL, and Handlebars
 - The same output as [Prettier](https://prettier.io)
 - Sorts imports, Tailwind CSS classes, and `package.json`
 - Works with your existing Prettier or oxfmt config
@@ -32,7 +32,7 @@ To format specific files, pass paths or globs.
 bun fmt src "test/**/*.ts"
 ```
 
-Embedded code is formatted too: `<script>` and `<style>` in HTML, Vue, and Svelte, code blocks in Markdown, and `` css`...` ``, `` html`...` ``, and `` graphql`...` `` templates in JavaScript.
+Embedded code is formatted too: `<script>` and `<style>` in HTML, Vue, Svelte, and Astro, code blocks in Markdown, and `` css`...` ``, `` html`...` ``, and `` graphql`...` `` templates in JavaScript.
 
 A syntax error inside a `<script>` or `<style>` of a Svelte component is a warning. That block stays as written, and the rest of the file is formatted.
 
@@ -261,6 +261,34 @@ svelte = false
 
 See [`format.svelte`](/runtime/bunfig#format-svelte).
 
+## Astro
+
+`.astro` files are formatted by default, like `prettier-plugin-astro` formats them: the component script between the `---` fences, the template, and the code in `<script>` and `<style>`. Your other options apply to all of them, and `sortImports` sorts the imports in the component script and in each `<script>`.
+
+A space that Astro renders is never lost. Where a line has to break at one, Bun writes `{" "}`:
+
+```astro
+<p>
+  Some text that is too long for one line and ends with a{" "}
+  <a href="/docs">link</a> <b>and more</b>
+</p>
+```
+
+One thing is not as the plugin does it. The plugin writes `title="&quot;a&quot;"` as `title='"a"'` on every tag. Bun does so on HTML elements, where the browser reads both the same. What Astro reads itself keeps its text: the attributes of a component, of a custom element and of a `<slot>`, a `slot` attribute, and a directive such as `set:html`. Astro doesn't always read `&quot;` as a quote there, so the component would be given another value.
+
+Next to a `.prettierrc`, Bun formats `.astro` files if the file lists `prettier-plugin-astro`, and reads the plugin's `astroAllowShorthand` and `astroSkipFrontmatter` from it. Prettier itself isn't run, so you can uninstall the plugin, unless the file sets `astroCompressHTML` to `"html"` or `"none"`: Bun formats for Astro's default, `"jsx"`, and leaves those projects to the plugin. Without the plugin in that file, and next to an `.oxfmtrc.json`, `.astro` files are left alone.
+
+To decide yourself, use the flag or the key:
+
+```toml bunfig.toml icon="settings"
+[fmt]
+astro = false
+```
+
+A file with a syntax error anywhere in it, in the template or in a `<script>` or `<style>`, is reported and not changed. The contents of an element with `is:raw`, of a `<pre>`, and of a `<style lang="sass">` in the indented syntax are kept as they are.
+
+See [`format.astro`](/runtime/bunfig#format-astro).
+
 ## Standard input
 
 Pipe text through `bun fmt`. It prints the result and writes nothing. The path picks the language and the options. The file doesn't have to exist.
@@ -312,7 +340,7 @@ If `package.json` has a `fmt` script, `bun fmt` runs that script. Inside the scr
 
 Writing a tool that calls Bun in projects you don't control? Pass `--no-script`: `bun fmt --no-script` is always the formatter.
 
-Astro isn't built in. If your `.prettierrc` lists its plugin, Bun sends those files to your installed Prettier. To see which files those are, and which packages you can uninstall:
+Some languages aren't built in, PHP and Pug for example. If your `.prettierrc` lists a plugin for one, Bun sends those files to your installed Prettier. To see which files those are, and which packages you can uninstall:
 
 ```bash terminal icon="terminal"
 bun fmt --doctor

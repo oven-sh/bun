@@ -48,6 +48,10 @@ pub struct FormatOptions {
     pub vue_indent_script_and_style: bool,
     /// For Svelte.
     pub svelte: SvelteOptions,
+    /// For Astro.
+    pub astro: AstroOptions,
+    /// The text is the template of an Astro component: what its nodes stand for.
+    pub astro_template: Option<std::sync::Arc<crate::astro::template::Marks>>,
     /// The file name, if it isn't the one the file was parsed under: text from stdin.
     pub filepath: Option<Box<[u8]>>,
     /// Prettier's `parser`, if it isn't inferred from the file name: `json5`, `babel`, ..
@@ -315,6 +319,17 @@ impl SveltePart {
     }
 }
 
+/// `prettier-plugin-astro`'s options. Only a Prettier config sets them.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub struct AstroOptions {
+    /// `astroAllowShorthand`. `None` leaves each attribute as it's written.
+    pub allows_shorthand: Option<bool>,
+    /// `astroSkipFrontmatter`: the component script is left as it is.
+    pub skips_frontmatter: bool,
+    /// Format components. Only the caller that detects file types reads this.
+    pub is_on: bool,
+}
+
 /// `prettier-plugin-svelte`'s options. They have shorter names in oxfmt's and `[fmt]`'s `svelte`.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct SvelteOptions {
@@ -497,6 +512,8 @@ impl FormatOptions {
                     _ => Some(SveltePart::order(value).ok_or(InvalidOption)?),
                 };
             }
+            b"astroAllowShorthand" => self.astro.allows_shorthand = Some(boolean()?),
+            b"astroSkipFrontmatter" => self.astro.skips_frontmatter = boolean()?,
             b"svelteAllowShorthand" | b"svelte.allowShorthand" => {
                 self.svelte.allows_shorthand = boolean()?
             }

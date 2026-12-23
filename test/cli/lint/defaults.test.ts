@@ -3368,3 +3368,376 @@ describe.concurrent("--fix preserves behavior and comments", () => {
     expect(all.texts["coerce.ts"]).toBe(files["coerce.ts"].replace("`${label}`", "label"));
   });
 });
+
+describe.concurrent(".astro files", () => {
+  const page = [
+    "---",
+    `import Layout from "./Layout.astro";`,
+    `import type { ImageMetadata } from "astro";`,
+    "interface Props {",
+    "  title: string;",
+    "  image?: ImageMetadata;",
+    "}",
+    "const { title: untrimmed, image } = Astro.props as Props;",
+    `if (!untrimmed) return Astro.redirect("/404");`,
+    "const title = untrimmed.trim();",
+    "const list: NodeListOf<Element> | undefined = undefined;",
+    "debugger;",
+    "---",
+    "<Layout>",
+    "  <h1>{title}</h1>",
+    "  {image && <img src={image.src} alt={String(list)} />}",
+    "</Layout>",
+    "<script>",
+    `  const button = document.querySelector<HTMLButtonElement>("button");`,
+    "  if (button == null) debugger;",
+    "</script>",
+    `<script type="application/ld+json">{ "debugger": true }</script>`,
+    "<style>",
+    "  h1 { color: red }",
+    "</style>",
+    "",
+  ].join("\n");
+
+  test("lints the frontmatter and the scripts as TypeScript, at their positions in the file", async () => {
+    const { reports, exitCode } = await lint({ "src/pages/index.astro": page, "src/a.ts": "debugger;\n" }, []);
+    expect(reports).toEqual([
+      "src/a.ts:1:1 error no-debugger",
+      "src/pages/index.astro:12:1 error no-debugger",
+      "src/pages/index.astro:20:23 error no-debugger",
+    ]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("doesn't report what only the template can use", async () => {
+    const code = [
+      `import Icon from "./Icon.astro";`,
+      `let label = "Read";`,
+      "console.log(label);",
+      `label = "Visit";`,
+      "debugger;",
+    ];
+    const files = {
+      "Card.astro": ["---", ...code, "---", "<a><Icon />{label}</a>", ""].join("\n"),
+      "card.ts": [...code, ""].join("\n"),
+    };
+    const { reports } = await lint(files, []);
+    expect(reports).toEqual([
+      "Card.astro:6:1 error no-debugger",
+      "card.ts:1:8 warning @typescript-eslint/no-unused-vars",
+      "card.ts:4:1 warning no-useless-assignment",
+      "card.ts:5:1 error no-debugger",
+    ]);
+  });
+
+  test("has the rules of a .ts file", async () => {
+    const [astro, ts] = await Promise.all([
+      lint({}, ["--print-config", "a.astro"]),
+      lint({}, ["--print-config", "a.ts"]),
+    ]);
+    const sorted = (rules: object) => Object.entries(rules).sort(([a], [b]) => (a < b ? -1 : 1));
+    expect(sorted(astro.json.rules)).toEqual(sorted(ts.json.rules));
+    expect(astro.json.rules["no-undef"]).toEqual([0]);
+    expect(astro.json.languageOptions.globals.Astro).toBe("readonly");
+  });
+
+  test("--fix changes the code where it is", async () => {
+    const before = `---\nlet a = 1;\n---\n<p>{a}</p>\n<script>\n  let b = 2;\n  console.log(b);\n</script>\n`;
+    const { texts, reports } = await lint({ "a.astro": before }, ["--fix"]);
+    expect(texts["a.astro"]).toBe(before.replace("let a", "const a").replace("let b", "const b"));
+    expect(reports).toEqual([]);
+  });
+
+  test("the top level of a classic script belongs to the page", async () => {
+    // The page's other scripts can assign `b` and `c`, and a second copy of the component declares `a` again.
+    const classic = ["  var a = 1;", "  let b = 1;", "  let c;"];
+    const inFunction = ["  function f() {", "    var x = 1;", "    let y = 2;", "    return x + y;", "  }"];
+    const own = (a: string, b: string) => [`  var ${a} = 1;`, `  let ${b} = 2;`, `  console.log(${a}, ${b});`];
+    const before = [
+      "---",
+      "const size = 4;",
+      "---",
+      "<p>{size}</p>",
+      "<script is:inline>",
+      ...classic,
+      ...inFunction,
+      "  console.log(a, b, c, f);",
+      "</script>",
+      "<script data-name>",
+      ...classic,
+      "  console.log(a, b, c);",
+      "</script>",
+      '<script is:inline type="module">',
+      ...own("d", "e"),
+      "</script>",
+      "<script define:vars={{ size }}>",
+      ...own("g", "h"),
+      "</script>",
+      "<script>",
+      ...own("i", "j"),
+      "</script>",
+      "",
+    ].join("\n");
+    const after = before.replace("var x", "const x").replace("let y", "const y");
+    const fixed = ["d", "e", "g", "h", "i", "j"].reduce((text, it) => text.replace(/(var|let) (?=[d-j] )/, "const "), after);
+    // Without a template that can be parsed, the scripts are still linted.
+    const [whole, unparsed, oxlint] = await Promise.all([
+      lint({ "a.astro": before }, ["--fix"]),
+      lint({ "a.astro": before + "<a {\n" }, ["--fix"]),
+      lint({ "a.astro": before, ".oxlintrc.json": `{ "rules": { "no-var": "error", "prefer-const": "error" } }` }, [
+        "--fix",
+      ]),
+    ]);
+    expect(fixed).toContain("  var a = 1;\n  let b = 1;\n  let c;\n  function f() {\n    const x = 1;\n    const y = 2;");
+    expect(fixed).toContain("  const i = 1;\n  const j = 2;");
+    expect({ text: whole.texts["a.astro"], reports: whole.reports }).toEqual({ text: fixed, reports: [] });
+    expect({ text: unparsed.texts["a.astro"], reports: unparsed.reports }).toEqual({
+      text: fixed + "<a {\n",
+      reports: [],
+    });
+    // oxlint doesn't know the difference.
+    expect(oxlint.texts["a.astro"]).toBe(fixed.replaceAll("var a", "const a").replaceAll("let b", "const b"));
+  });
+
+  test("a template that can't be parsed doesn't stop the scripts from being linted", async () => {
+    const script = "<script>\n  debugger;\n</script>\n";
+    const deep = "`${".repeat(200_000) + "1" + "}`".repeat(200_000);
+    const [unclosed, nested] = await Promise.all([
+      // Each `<` could be an element or an operator, and trying both for each of them would never end.
+      lint({ "a.astro": script + "{" + "<a {".repeat(64) + "\n" }, ["--rule", "no-debugger: error"]),
+      lint({ "a.astro": script + "<p>{" + deep + "}</p>\n" }, ["--rule", "no-debugger: error"]),
+    ]);
+    expect({ reports: unclosed.reports, exitCode: unclosed.exitCode }).toEqual({
+      reports: ["a.astro:2:3 error no-debugger"],
+      exitCode: 1,
+    });
+    expect({ reports: nested.reports, exitCode: nested.exitCode }).toEqual({
+      reports: ["a.astro:2:3 error no-debugger"],
+      exitCode: 1,
+    });
+  });
+
+  test("bunfig.toml rules, comments, file names and stdin apply to them", async () => {
+    const bunfig = `[lint.rules]\nno-debugger = "warn"\neqeqeq = "error"\n\n[[lint.overrides]]\nfiles = ["src/pages/**"]\nrules = { "eqeqeq" = "off" }\n`;
+    const files = {
+      "bunfig.toml": bunfig,
+      "src/pages/index.astro": page,
+      "src/Other.astro": page.replace("debugger;\n---", "// eslint-disable-next-line no-debugger\ndebugger;\n---"),
+    };
+    const [project, named, piped] = await Promise.all([
+      lint(files, []),
+      lint(files, ["src/Other.astro"]),
+      lint(files, ["--stdin", "--stdin-filename", "src/Piped.astro"], page),
+    ]);
+    expect(project.reports).toEqual([
+      "src/Other.astro:21:14 error eqeqeq",
+      "src/Other.astro:21:23 warning no-debugger",
+      "src/pages/index.astro:12:1 warning no-debugger",
+      "src/pages/index.astro:20:23 warning no-debugger",
+    ]);
+    expect(named.reports).toEqual(project.reports.slice(0, 2));
+    expect(piped.reports).toEqual([
+      "src/Piped.astro:12:1 warning no-debugger",
+      "src/Piped.astro:20:14 error eqeqeq",
+      "src/Piped.astro:20:23 warning no-debugger",
+    ]);
+  });
+
+  test("the template uses, assigns and shadows the names of the component script", async () => {
+    const component = [
+      "---",
+      `import Card from "./Card.astro";`,
+      `import Unused from "./Unused.astro";`,
+      `import * as icons from "./icons";`,
+      `import { format, unusedFormat } from "./format";`,
+      "interface Props {",
+      "  title: string;",
+      "  items: string[];",
+      "}",
+      "const { title, items, ...rest } = Astro.props;",
+      "let count = 0;",
+      "let total = 0;",
+      `let label = "none";`,
+      `const colour = "red";`,
+      `const unusedColour = "blue";`,
+      `const href = "/";`,
+      `const Tag = "section";`,
+      `const item = "outer";`,
+      "---",
+      "<Card {href} {...rest} title={format(title)}>",
+      "  <Tag>{label}</Tag>",
+      "  <icons.Star />",
+      "  <ul>",
+      "    {items.map((item, index) => <li data-index={index}>{item}{total}</li>)}",
+      "    {items.map((entry) => { let text = entry; let unusedText = entry; return <li>{text}</li>; })}",
+      "  </ul>",
+      "  <button onclick={() => { count += 1; }}>{count}</button>",
+      "</Card>",
+      "<style define:vars={{ colour }}>",
+      "  a { color: var(--colour); }",
+      "</style>",
+      "",
+    ].join("\n");
+    const { problems } = await lint({ "a.astro": component }, ["--rule", "no-shadow: error"]);
+    expect(problems).toEqual([
+      "a.astro:3:8 'Unused' is defined but never used.",
+      "a.astro:5:18 'unusedFormat' is defined but never used.",
+      "a.astro:12:5 'total' is never reassigned. Use 'const' instead.",
+      "a.astro:13:5 'label' is never reassigned. Use 'const' instead.",
+      "a.astro:15:7 'unusedColour' is assigned a value but never used.",
+      "a.astro:18:7 'item' is assigned a value but never used.",
+      "a.astro:24:17 'item' is already declared in the upper scope on line 18 column 7.",
+      "a.astro:25:33 'text' is never reassigned. Use 'const' instead.",
+      "a.astro:25:51 'unusedText' is assigned a value but never used.",
+      "a.astro:25:51 'unusedText' is never reassigned. Use 'const' instead.",
+    ]);
+  });
+
+  test("names that the template uses and nothing declares are undefined", async () => {
+    const component = `---\nconst known = 1;\n---\n<Missing value={known + unknown} />\n<Fragment set:html={Astro.url.href} />\n<slot />\n`;
+    const { reports } = await lint({ "a.astro": component }, ["--rule", "no-undef: error"]);
+    expect(reports).toEqual(["a.astro:4:2 error no-undef", "a.astro:4:25 error no-undef"]);
+  });
+
+  test("a script knows the names of its define:vars", async () => {
+    const component = `---\nconst size = 4;\n---\n<script define:vars={{ size }}>\n  console.log(size);\n</script>\n<script is:inline>\n  console.log(size);\n</script>\n`;
+    const { reports } = await lint({ "a.astro": component }, ["--rule", "no-undef: error"]);
+    expect(reports).toEqual(["a.astro:8:15 error no-undef"]);
+  });
+
+  test("the rules for markup read the template as Astro does", async () => {
+    const rules = [
+      "jsx-a11y/alt-text",
+      "jsx-a11y/anchor-is-valid",
+      "jsx-a11y/click-events-have-key-events",
+      "jsx-a11y/no-redundant-roles",
+      "react/button-has-type",
+      "react/jsx-no-duplicate-props",
+      "react/jsx-no-target-blank",
+      "react/jsx-no-undef",
+      "react/jsx-no-useless-fragment",
+      // These are about React, and don't run on a component.
+      "react/jsx-key",
+      "react/no-unknown-property",
+      "react/no-unescaped-entities",
+      "react/react-in-jsx-scope",
+    ];
+    const component = [
+      "---",
+      `const items = ["a", "b"];`,
+      `const html = "<b>bold</b>";`,
+      "---",
+      "<!doctype html>",
+      "<!-- a comment -->",
+      `<img src="/a.png">`,
+      `<img src="/b.png" alt="">`,
+      "<a>nowhere</a>",
+      `<a href="https://example.com" target=_blank>It's "elsewhere" > here</a>`,
+      `<button role="button" class="a" class="b" type="button">Press</button>`,
+      `<div class:list={["a"]} onclick={() => {}}></div>`,
+      `<ul>{items.map((item) => <li class="item" for="x">{item}</li>)}</ul>`,
+      "<Fragment set:html={html} />",
+      `<Fragment slot="name"><p>named</p></Fragment>`,
+      "<Fragment><p>only</p></Fragment>",
+      "<math><mi>x</mi></math>",
+      "<pre is:raw>{not an expression}</pre>",
+      "{items.length > 9 && <Astro.self />}",
+      "<Missing.part />",
+      "",
+    ].join("\n");
+    const { reports } = await lint(
+      { "a.astro": component },
+      rules.flatMap(rule => ["--rule", `${rule}: error`]),
+    );
+    expect(reports).toEqual([
+      "a.astro:7:1 error jsx-a11y/alt-text",
+      "a.astro:9:2 error jsx-a11y/anchor-is-valid",
+      "a.astro:10:1 error react/jsx-no-target-blank",
+      "a.astro:11:9 error jsx-a11y/no-redundant-roles",
+      "a.astro:11:33 error react/jsx-no-duplicate-props",
+      "a.astro:12:1 error jsx-a11y/click-events-have-key-events",
+      "a.astro:16:1 error react/jsx-no-useless-fragment",
+      "a.astro:20:2 error react/jsx-no-undef",
+    ]);
+  });
+
+  test("--fix changes the component script, the template and the scripts", async () => {
+    const before = [
+      "---",
+      `let items = ["a"];`,
+      "const { open: open } = Astro.props;",
+      "---",
+      `<ul class={"list"} data-open={!!open ? "yes" : "no"}>`,
+      "  {items.map((item) => { let text = `é ${item}`; return <li hidden={true}>{text}</li>; })}",
+      "</ul>",
+      `<a href="https://example.com" target="_blank" onclick={() => { if (open) console.log({ open: open }); }}>out</a>`,
+      "<script>",
+      "  let n = 1;",
+      "  if (n) console.log({ n: n });",
+      "</script>",
+      "",
+    ].join("\n");
+    const after = [
+      "---",
+      `const items = ["a"];`,
+      "const { open } = Astro.props;",
+      "---",
+      `<ul class="list" data-open={open ? "yes" : "no"}>`,
+      "  {items.map((item) => { const text = `é ${item}`; return <li hidden>{text}</li>; })}",
+      "</ul>",
+      `<a href="https://example.com" target="_blank" onclick={() => { if (open) {console.log({ open });} }} rel="noreferrer">out</a>`,
+      "<script>",
+      "  const n = 1;",
+      "  if (n) {console.log({ n });}",
+      "</script>",
+      "",
+    ].join("\n");
+    const rules = [
+      "curly",
+      "no-extra-boolean-cast",
+      "no-useless-rename",
+      "object-shorthand",
+      "react/jsx-boolean-value",
+      "react/jsx-curly-brace-presence",
+      "react/jsx-no-target-blank",
+    ];
+    const { texts, reports } = await lint({ "a.astro": before }, [
+      "--fix",
+      ...rules.flatMap(rule => ["--rule", `${rule}: error`]),
+    ]);
+    expect(texts["a.astro"]).toBe(after);
+    expect(reports).toEqual([]);
+  });
+
+  test("a comment in the template or in an expression switches a rule off", async () => {
+    const component = [
+      "---",
+      "---",
+      "<!-- eslint-disable-next-line no-debugger -->",
+      "<a onclick={() => { debugger; }}>a</a>",
+      "<a",
+      "  onclick={() => {",
+      "    // eslint-disable-next-line no-debugger",
+      "    debugger;",
+      "  }}>b</a",
+      ">",
+      "<a onclick={() => { debugger; }}>c</a>",
+      "",
+    ].join("\n");
+    const { reports } = await lint({ "a.astro": component }, []);
+    expect(reports).toEqual(["a.astro:11:21 error no-debugger"]);
+  });
+
+  test("an ESLint config still decides for itself, and .vue and .svelte files still need an oxlint config", async () => {
+    const eslintConfig = `export default [{ rules: { "no-debugger": "error" } }];\n`;
+    const component = "<script>\n  debugger;\n</script>\n";
+    const [eslint, others] = await Promise.all([
+      lint({ "eslint.config.mjs": eslintConfig, "a.astro": page }, ["a.astro"]),
+      lint({ "a.vue": component, "a.svelte": component }, ["a.vue", "a.svelte"]),
+    ]);
+    const ignored = "File ignored because no matching configuration was supplied.";
+    const messages = (json: Result[]) => json.map(it => it.messages.map(message => message.message));
+    expect(messages(eslint.json)).toEqual([[ignored]]);
+    expect(messages(others.json)).toEqual([[ignored], [ignored]]);
+  });
+});

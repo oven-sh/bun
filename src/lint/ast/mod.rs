@@ -59,6 +59,7 @@ pub use bun_sema::hir::{
 };
 
 use crate::language::LanguageOptions;
+use crate::semantic::{Scope, ScopeKind};
 use crate::span::Span;
 use bun_sema::atom::{Atom, Intern};
 use bun_sema::{bind, hir};
@@ -268,6 +269,7 @@ pub struct File<'a> {
     pub(crate) inferred_from: Cell<Option<&'a dyn crate::linter::globals::InferredGlobals>>,
     pub(crate) inferred_globals: OnceCell<Option<crate::linter::globals::ProgramGlobals<'a>>>,
     is_later_script: Cell<bool>,
+    is_classic_script: Cell<bool>,
     /// [`File::in_language`]
     parsed: Option<(&'a crate::languages::Parsed, crate::source::LineBreaks)>,
     language: &'a LanguageOptions,
@@ -342,6 +344,7 @@ impl<'a> File<'a> {
             inferred_from: Cell::new(None),
             inferred_globals: OnceCell::new(),
             is_later_script: Cell::new(false),
+            is_classic_script: Cell::new(false),
             parsed: None,
             path,
         }
@@ -378,6 +381,19 @@ impl<'a> File<'a> {
 
     pub fn set_later_script(&self, is_later: bool) {
         self.is_later_script.set(is_later);
+    }
+
+    /// True if what `scope` declares belongs to the page rather than to this code: the top level of a `<script>` that
+    /// the browser runs as a classic script. The page's other scripts read and assign those variables, and a
+    /// component that is used twice runs the script twice, where a second `var` is allowed and a second `let` or
+    /// `const` throws.
+    #[inline]
+    pub fn is_shared_with_page(&self, scope: Scope<'_>) -> bool {
+        self.is_classic_script.get() && scope.kind() == ScopeKind::Module
+    }
+
+    pub fn set_classic_script(&self, is_classic: bool) {
+        self.is_classic_script.set(is_classic);
     }
 
     /// For a `hir` that doesn't store its text.

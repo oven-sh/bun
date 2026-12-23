@@ -1,9 +1,11 @@
 //! JSX. Prettier's `print/jsx.js`.
 
+mod astro;
 pub(crate) mod child_list;
 mod element;
 mod opening_element;
 
+pub(crate) use self::astro::write_astro_root;
 use self::element::AnyJsxTagWithChildren;
 pub(crate) use self::element::ignored_jsx_gets_no_parentheses;
 use crate::js::format::{ExprOptions, format_name, format_node, identifier, write_expression};
@@ -40,6 +42,10 @@ impl<'a> Format<'a> for FormatJsxName<'a> {
 /// `a`, `a-b`, `a:b`, with the names' comments.
 fn write_jsx_identifier<'a>(span: Span, f: &mut Formatter<'a>) {
     let text = f.source_text().text_for(&span);
+    // An Astro name can be `@click` or `a:b:c`.
+    if f.options().astro_template.is_some() {
+        return format_name(span, f, |f| f.write_text(text, None));
+    }
     let is_part =
         |b: &&u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'-') || **b >= 0x80;
     let namespace_len = text.iter().take_while(is_part).count() as u32;
@@ -145,6 +151,9 @@ impl<'a> Format<'a> for FormatJsxChild<'a> {
         let e = self.0;
         if e.jsx_container_span().is_none() {
             return e.fmt(f);
+        }
+        if astro::write_marked_child(e, f) {
+            return;
         }
         match e.kind() {
             ExprKind::Spread(argument) => {
@@ -290,6 +299,9 @@ pub(crate) fn write_jsx_attribute<'a>(attribute: Prop<'a>, f: &mut Formatter<'a>
         if let Some(argument) = attribute.value() {
             write_jsx_spread(argument, f);
         }
+        return;
+    }
+    if astro::write_marked_attribute(attribute, f) {
         return;
     }
     if let Some(key) = attribute.key() {

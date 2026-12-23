@@ -8,6 +8,8 @@ const { OPEN, CLOSED, ERRORED, DONE, upon, react, Deferred, quietly, Lock } = re
 const [DISTURBED, LOCKED, CONSUMED, READABLE, WANTS_MORE, HAS_CONTROLLER, FAILING, IDLE] = [
   1, 2, 4, 8, 16, 32, 64, 128,
 ];
+/** As Step in engine.js. */
+const [CONTROLLER, START, CHUNK, CLOSE, ABORT, SIGNAL, ENDED, FAILED] = [0, 1, 2, 3, 4, 5, 6, 7];
 /** Chunks that are in the queue already keep their sizes, which are in the list. */
 const sizeFor = (size, known) => size && (chunk => (known.length ? known.shift() : weigh(size, chunk)));
 /** Above 0 while the engine is about to add a chunk to a queue, which has to stay there. */
@@ -42,15 +44,20 @@ class SourceMirror {
       "newReadable",
       this.#isOfFeed ? 0 : source.limit,
       sizeFor(source.size, this.#sizes),
-      controller => void (this.controller = controller),
-      () => void (this.#isOfFeed ? this.#read() : (this.takeQueue(), source.pull())),
-      reason => source.cancel(reason),
+      (step, value) => this.#run(step, value),
+      source.state === OPEN,
       source.isOfBytes ? "bytes" : undefined,
       source.chunkSize,
     );
-    const fail = error => source.state === OPEN && source.fail(error);
-    if (source.state === OPEN) $prelude.engine("whenStreamEnds", this.real, () => source.finish(), fail);
     (this.#poll(), this.update(), this.end());
+  }
+  #run(step, value) {
+    const source = this.#source;
+    if (step === CHUNK) this.#isOfFeed ? this.#read() : (this.takeQueue(), source.pull());
+    else if (step === CONTROLLER) this.controller = value;
+    else if (step === ABORT) return source.cancel(value);
+    else if (step === ENDED) source.finish();
+    else if (source.state === OPEN) source.fail(value);
   }
   /** Returns the flags. After this, the engine calls "pull" the next time that it could, and does not wait for the last call. */
   #poll() {
@@ -156,21 +163,21 @@ class SinkMirror {
   #size;
   constructor(sink) {
     [this.#sink, this.#size] = [sink, sink.size];
-    this.real = $prelude.engine(
-      "newWritable",
-      sink.limit,
-      sizeFor(sink.size, this.#sizes),
-      controller => void (this.#controller = controller),
-      chunk => this.#earlier.shift() ?? sink.write(chunk),
-      () => this.#earlier.shift() ?? (sink.hasEnded() ? sink.ending.promise : sink.close()),
-      () => (this.catchUp(), this.#aborted),
-      reason => this.#onSignal(reason),
-      !sink.hasStarted && (start => void (this.start = start)),
-    );
+    const run = (step, value) => this.#run(step, value);
+    this.real = $prelude.engine("newWritable", sink.limit, sizeFor(sink.size, this.#sizes), run, sink.hasStarted);
     if (sink.pen) this.#lock();
-    $prelude.engine("whenStreamEnds", this.real, undefined, () => this.catchUp());
     const end = () => this.#writer && this.#showEnding();
     react(sink.ending.promise, end, end);
+  }
+  #run(step, value) {
+    const sink = this.#sink;
+    if (step === CHUNK) return this.#earlier.shift() ?? sink.write(value);
+    if (step === CLOSE) return this.#earlier.shift() ?? (sink.hasEnded() ? sink.ending.promise : sink.close());
+    if (step === ABORT) return (this.catchUp(), this.#aborted);
+    if (step === CONTROLLER) this.#controller = value;
+    else if (step === START) this.start = value;
+    else if (step === SIGNAL) this.#onSignal(value);
+    else if (step === FAILED) this.catchUp();
   }
   #lock() {
     this.#writer ??= $prelude.engine("lockWritable", this.real);

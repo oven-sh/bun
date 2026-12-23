@@ -1,7 +1,9 @@
 // The table hangs some features on an operand: an option of Bun.serve, the scheme of an address. Such a feature is kept where a call may meet the condition, and wherever nobody knows the operands.
+// It hangs code of the library on an operand too: the JavaScript of the channel on the `ipc` option of Bun.spawn.
 import { expect } from "bun:test";
-import { bunEnv, bunExe, tempDirWithBunTypes } from "harness";
-import { run } from "./harness/run";
+import { bunEnv, bunExe, isWindows, tempDir, tempDirWithBunTypes } from "harness";
+import { join } from "node:path";
+import { removedAtTheEnd, run } from "./harness/run";
 import { describe, test } from "./supported";
 
 // What the program uses. A Bun that can trim also keeps what those features need.
@@ -170,5 +172,47 @@ describe.concurrent("the scheme of an address", () => {
     expect(await kept(`console.log(await Bun.file("s3://made-up/key").text());`)).toEqual(
       expect.arrayContaining([client, ...s3]),
     );
+  });
+});
+
+// The link leaves a call that require() finds to code it does not see, and reads no option of it: the call may be one with `ipc`.
+describe.concurrent("the `ipc` option of Bun.spawn", () => {
+  test.each([
+    ["Bun.spawn", "", "Bun.spawn"],
+    ["what require() finds", "", `require("bun").spawn`],
+    ["what a pattern takes off what require() answers", `const { spawn } = require("bun");`, "spawn"],
+  ])("a compiled parent that calls %s with `ipc` has the channel", async (_, declares, spawn) => {
+    using dir = tempDir("aot-trim-report-features-by-operand-channel", {
+      "parent.js": `
+${declares}
+const child = ${spawn}({
+  cmd: [process.argv[2], process.argv[3]],
+  stdio: ["ignore", "inherit", "inherit"],
+  ipc(message) {
+    console.log("parent got", message.text);
+    child.kill();
+  },
+});
+child.send({ text: "hello" });
+await child.exited;
+`,
+      "child.js": `process.on("message", message => process.send({ text: message.text + " and back" }));`,
+    });
+    const executable = join(String(dir), isWindows ? "parent.exe" : "parent");
+    await using _removed = removedAtTheEnd(executable);
+    const built = await run(
+      [bunExe(), "build", "--compile", "--aot", "parent.js", "--outfile", executable],
+      String(dir),
+    );
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({
+      stderr: expect.not.stringMatching(/^error\b/m),
+      exitCode: 0,
+    });
+    const { stdout, stderr, exitCode } = await run([executable, bunExe(), join(String(dir), "child.js")], String(dir));
+    expect({ stdout, error: stderr.split("\n").find(line => /error/i.test(line)) ?? "", exitCode }).toEqual({
+      stdout: "parent got hello and back\n",
+      error: "",
+      exitCode: 0,
+    });
   });
 });

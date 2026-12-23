@@ -179,7 +179,7 @@ class Mover {
   List<u32> choose_pages(void) {
     List<u32> chosen;
     i64 holes[ALL_BINS] {};
-    each_page([&](u64 n, Page& page) { if (page.size && (page.used = count_bits(live_bits, n))) holes[page.bin] += page.carved - page.used * page.size; });
+    each_page([&](u64 n, Page& page) { if (page.size && (page.used = count_bits(live_bits, n)) && !is_asleep(n * PAGE)) holes[page.bin] += page.carved - page.used * page.size; });
     auto should_go = [&](u64 n, Page& page) -> B {
       if (INSPECTOR_WANTS(TO_MOVE)) return true;
       if (STRESSING && stress.seed) return stress.below(8);
@@ -189,7 +189,7 @@ class Mover {
       return needed < page.carved - PAGE / 8 && (holes[page.bin] >= page.carved || (m.reason & TIGHTLY && needed + PAGE / 8 < page.used * page.size));
     };
     each_page([&](u64 n, Page& page) {
-      if (!page.size || !page.used) return;
+      if (!page.size || !page.used || is_asleep(n * PAGE)) return;
       if (page.is_loose && should_go(n, page)) holes[page.bin] -= page.carved, chosen.append(n);
       else page.next = std::exchange(targets[page.bin].page, n);
     });
@@ -199,7 +199,7 @@ class Mover {
   B has_moved_key(V t) {
     P entries = R_P(forwarded(P_R(DATA(t))));
     for (u32 n = 0; n < LEN(t); n += 1 + TABLE_WIDTH(t))
-      if (V key = UNTYPED(V, entries + 8ul * n); m.is_inside(key) && has_objects(*PAGE_OF(key)) && forwarded(key) != key) return true;
+      if (V key = is_asleep((u64)entries + 8ul * n) ? 0 : UNTYPED(V, entries + 8ul * n); m.is_inside(key) && has_objects(*PAGE_OF(key)) && forwarded(key) != key) return true;
     return false;
   }
 
@@ -215,7 +215,8 @@ public:
     // A large heap takes several rests, or one would make a new peak.
     sparse_credit = reason & SHELVING ? 0 : reason & TIGHTLY ? (32 << 20) + state.used_pages * PAGE / 64 : INT64_MAX;
     auto is_sparse = [&](Page& page) { return page.used * page.size < (page.bin < BINS ? PAGE / 4 : most) && (sparse_credit -= page.used * page.size) > 0; };
-    each_page([&](u64, Page& page) {
+    each_page([&](u64 n, Page& page) {
+      if (is_asleep(n * PAGE)) return;
       page.is_loose = !page.size ? state.pages[page.head].is_string : STRESSING ? !stress.seed || stress.below(16) : has_views(page) || is_sparse(page) || INSPECTOR_WANTS(TO_MOVE);
     });
     if (reason & SHELVING) return;
@@ -223,7 +224,7 @@ public:
     text_credit = (reason & TIGHTLY ? 24 << 20 : 6 << 20) + state.used_pages * PAGE / 64;
     for (u64 end : { last_text, page_top })
       each_page([&](u64 n, Page& page) {
-        if (n < end && text_credit > 0 && page.size && page.bin < BINS && !page.is_loose && !STRESSING)
+        if (n < end && text_credit > 0 && page.size && page.bin < BINS && !page.is_loose && !is_asleep(n * PAGE) && !STRESSING)
           page.is_loose = true, last_text = n, text_credit -= page.used * page.size;
       });
   }
@@ -241,7 +242,7 @@ public:
   }
   void run(void) {
     // Caches have the addresses of their slots.
-    for (Vector& bodies : unique_bodies) for (R b : std::span(bodies.items, bodies.length)) m.pin(b), m.pin(((Body*)R_P(b))->slots);
+    for (Vector& bodies : unique_bodies) for (R b : std::span(bodies.items, bodies.length)) if (!is_asleep(b)) m.pin(b), m.pin(((Body*)R_P(b))->slots);
     Natives::Loop::eachTextOfJobs([&](const void* text) { m.pin((V)text); });
 
     if (state.cold_key) state.cold_key = 0;

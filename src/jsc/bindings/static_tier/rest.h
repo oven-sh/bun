@@ -4,6 +4,9 @@
 static u64 pages_at_rest;
 // The last move has saved much until it ran out of credit, so another rest is worth its time. See cold.h.
 static B has_more_to_compress;
+// See dormant.h.
+NO_ROOT B is_rest_wanted;
+OUTLINE f64 go_on_dozing(f64 now);
 // In milliseconds of the thread: when the last rest ended, and how long it took.
 static f64 rested_at, rest_cost = 5;
 // The allocator keeps what is freed in case it is needed again, but the heap cannot use that. Most of it has served to set something up.
@@ -32,7 +35,7 @@ static f64 until_rest_is_due(f64 now) {
   if (STRESSING && stress.seed && stress.credit > 0 && !stress.below(4)) return 0;
   // A trimmed heap may not grow at all while most of it dies, so all new pages count, and not only those that are left.
   i64 growth = i64_max(state.used_pages + dirty_pages - pages_at_rest, program.trims ? pages_since_rest : 0);
-  if (growth < (i64)(pages_at_rest / 16 + (2 << 20) / PAGE)) return since = 0, 1 << 30;
+  if (growth < (i64)(pages_at_rest / 16 + (2 << 20) / PAGE) && !is_rest_wanted) return since = 0, 1 << 30;
   if (since && put_off) {
     // It begins when a key has just been answered, even from a timer, unless that has started some work.
     f64 quiet = (MonotonicTime::now() - typed_at).milliseconds(), work = thread_time();
@@ -84,6 +87,7 @@ KEPT_VARIABLES
 // The milliseconds until the loop should ask again, or 0 if it is time for a collection and sys_rest.
 static f64 sys_until_rest(f64 now) {
   f64 delay = until_rest(now);
+  if (UNLIKELY(page_sleep) && delay) delay = std::min(delay, go_on_dozing(now));
   if (LIKELY(!refilled_pages)) return delay;
   // These do not wait for a rest.
   f64 left = (refill_deadline - MonotonicTime::now()).milliseconds();
@@ -100,7 +104,7 @@ static void sys_rest(void) {
   // Of these, only a part is in use between two turns.
   advise((u64)(state.re_stack.items + state.re_stack.length), (u64)(state.re_stack.items + state.re_stack.capacity), MADV_DONTNEED);
   advise((u64)text + 2 * text_top, (u64)text + 2 * text_capacity, MADV_DONTNEED);
-  rest_tracing();
+  rest_tracing(), doze();
   forget_source();
   advise(STACK_BOTTOM, (u64)currentStackPointer() - SEGMENT, MADV_DONTNEED);
   Bun__StaticCodec__freeSpare(), mi_on_thread_idle(), mi_collect(true);

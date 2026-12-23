@@ -136,7 +136,7 @@ struct Bridge {
   u64 recent_size { 0 };
 };
 static Bridge* the_bridge;
-RARE void make_bridge(void) { the_bridge = new Bridge; }
+RARE void make_bridge(void) { wake_all_pages(), the_bridge = new Bridge; }
 #define BRIDGE (*the_bridge)
 #define PART(name) BRIDGE.parts[(int)Part::name]
 INLINE u64 table_key(i32 id) { return (u32)id + 1ul; }

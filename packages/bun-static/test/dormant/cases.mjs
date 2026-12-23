@@ -1,0 +1,131 @@
+// Each case waits until most of its heap is dormant, and then goes on in its own way.
+import assert from "node:assert";
+import { execFileSync } from "node:child_process";
+import { closeSync, openSync, promises, readFileSync, readSync, writeSync } from "node:fs";
+import { below, digest, thing } from "./things.mjs";
+
+const wait = ms => new Promise(done => setTimeout(done, ms));
+const resident = () => /RssAnon:\s*(\d+)/.exec(readFileSync("/proc/self/status", "latin1"))[1] / 1024;
+/** In megabytes, of the low addresses. */
+function inaccessible() {
+  let bytes = 0;
+  for (const [, from, to] of readFileSync("/proc/self/maps", "latin1").matchAll(/^(\w{8})-(\w{8}) ---p/gm))
+    bytes += parseInt(to, 16) - parseInt(from, 16);
+  return bytes / 2 ** 20;
+}
+const atFirst = inaccessible();
+const asleep = () => inaccessible() - atFirst;
+
+let rows;
+const row = n => ({ id: n, name: "row " + n, tags: [n % 7, "tag"], place: { line: n % 80 } });
+const checkRows = () => rows.forEach((it, n) => assert(JSON.stringify(it) === JSON.stringify(row(n))));
+async function sleep() {
+  rows ??= Array.from({ length: 150_000 }, (_, n) => row(n));
+  // Work pays for a rest.
+  for (const end = performance.now() + 500; performance.now() < end;);
+  while (asleep() < 15) await wait(100);
+  for (const before = resident(); resident() > before - 0.6 * asleep();) await wait(100);
+  await wait(500);
+}
+/** Enough of it gets old for some full collections. */
+function churn() {
+  const recent = [];
+  for (let n = 0; n < 1_000_000; n++) recent[n % 50_000] = row(n);
+}
+// It loads from the address that it is given.
+const LOADER = "0061736d0100000001060160017f017f030201000503010001070501016600000a0901070020002802000b";
+const loader = () => new WebAssembly.Instance(new WebAssembly.Module(Buffer.from(LOADER, "hex"))).exports.f;
+
+const CASES = {
+  async "goes on working"() {
+    const things = Array.from({ length: 5000 }, thing);
+    const [changing, lasting] = [things.filter((_, n) => n % 50 === 0), things.filter((_, n) => n % 50)];
+    const before = digest(lasting);
+    await sleep();
+    for (let n = 0; n < 300; n++) changing[below(changing.length)].change();
+    const changed = digest(changing);
+    churn();
+    assert(asleep() > 10);
+    assert(digest(lasting) === before && digest(changing) === changed);
+  },
+  async "hands bytes and texts to the system"() {
+    const text = n => ("line " + n + ",").repeat(1 + (n % 40));
+    const makers = [
+      text,
+      n => ("ab" + text(n)).slice(2),
+      n => Buffer.from(text(n)),
+      n => new TextEncoder().encode(text(n)),
+      n => Uint8Array.from("ab" + text(n), unit => unit.charCodeAt(0)).subarray(2),
+    ];
+    const all = makers.map(make => Array.from({ length: 2000 }, (_, n) => make(n)));
+    const rooms = Array.from({ length: 2000 }, (_, n) => new Uint8Array(text(n).length));
+    await sleep();
+    const expected = Array.from({ length: 2000 }, (_, n) => text(n)).join("");
+    for (const pieces of all) {
+      await promises.writeFile("pieces", pieces[999]);
+      assert(readFileSync("pieces", "latin1") === text(999));
+      const file = openSync("pieces", "w");
+      for (const piece of pieces) writeSync(file, piece);
+      closeSync(file);
+      assert(readFileSync("pieces", "latin1") === expected);
+    }
+    const file = openSync("pieces", "r");
+    for (const room of rooms) readSync(file, room);
+    assert(Buffer.concat(rooms).toString() === expected);
+    assert(execFileSync("echo", [rows[70_000].name], { encoding: "utf8" }) === "row 70000\n");
+  },
+  async "collects on request"() {
+    let holders = Array.from({ length: 20_000 }, () => ({ target: {} }));
+    const refs = holders.filter((_, n) => n % 1000 === 0).map(it => new WeakRef(it.target));
+    await sleep();
+    holders = holders.length = 0;
+    Bun.gc(true);
+    assert(refs.filter(ref => ref.deref()).length < 3);
+  },
+  async "frees the buffers of dead holders"() {
+    const holders = Array.from({ length: 20_000 }, (_, n) => ({ bytes: n % 200 ? null : Buffer.alloc(1 << 20, 1) }));
+    await sleep();
+    holders.length = 0;
+    for (let n = 0; n < 8; n++) churn();
+    const { heapUsed } = process.memoryUsage();
+    assert(heapUsed < 100 * 2 ** 20);
+  },
+  async "starts the engine"() {
+    await sleep();
+    const code = new Bun.Transpiler({ loader: "ts" }).transformSync("let id: number = " + rows[30_000].id);
+    assert(asleep() < 1 && code.includes("30000"));
+  },
+  async "has WebAssembly before"() {
+    const load = loader();
+    await sleep();
+    assert.throws(() => load(1 << 20), WebAssembly.RuntimeError);
+  },
+  async "has WebAssembly after"() {
+    await sleep();
+    const load = loader();
+    assert(load(rows[9000].id) === 0);
+    checkRows();
+    assert.throws(() => load(1 << 20), WebAssembly.RuntimeError);
+  },
+  async "listens to the signal"() {
+    let count = 0;
+    const listener = () => count++;
+    process.on("SIGSEGV", listener);
+    await sleep();
+    assert(rows[10_000].id === 10_000);
+    process.off("SIGSEGV", listener);
+    assert(rows[20_000].id === 20_000);
+    process.on("SIGSEGV", listener);
+    process.kill(process.pid, "SIGSEGV");
+    while (!count) await wait(10);
+    checkRows();
+    await wait(10);
+    assert(count === 1);
+  },
+};
+if (!process.argv[2]) console.log(Object.keys(CASES).join("\n"));
+else {
+  await CASES[process.argv[2]]();
+  checkRows();
+  console.log("done");
+}

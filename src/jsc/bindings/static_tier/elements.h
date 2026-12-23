@@ -75,7 +75,7 @@ template<typename T> static void sort_in_parts(T* items, u64 count, std::span<T>
   }
   sort_in_parts(items, low, spare, depth - 1), sort_in_parts(items + low, count - low, spare, depth - 1);
 }
-template<typename T> OUTLINE void sort_many(T* items, u64 count) {
+template<typename T> OUTLINE void sort_many(T* items, u64 count, u64 most_copied = 1 << 28) {
   if (std::is_sorted(items, items + count)) return;
   if (sizeof(T) == 1 && count > 2048) {
     u32 counts[256] = {};
@@ -83,7 +83,7 @@ template<typename T> OUTLINE void sort_many(T* items, u64 count) {
     for (u32 x = 0; x < 256; items += counts[x++]) memset(items, x, counts[x]);
     return;
   }
-  u64 room = STRESSING && count > 256 && stress.below(2) ? 256 : count * sizeof(T) <= 1 << 28 ? count : (1 << 18) / sizeof(T);
+  u64 room = STRESSING && count > 256 && stress.below(2) ? 256 : count * sizeof(T) <= (lean.is_on ? std::min(most_copied, 8ul << 20) : most_copied) ? count : (1 << 18) / sizeof(T);
   T* spare = (T*)alloc_spare(room * sizeof(T));
   room == count ? sort_by_digits(items, spare, count) : sort_in_parts(items, count, { spare, room }, STRESSING ? stress.below(20) : 40);
   dealloc_bytes((P)spare);
@@ -122,19 +122,37 @@ static void text_order(P order, P list) {
   for (u64 n = 0; n < count; n++) UNTYPED(u32, BYTES_OF(order) + 4 * n) = items[n].position;
   if (items != few) dealloc((P)items);
 }
-// Likewise for a Float64Array without NaN or -0.
-static void number_order(P order, P numbers) {
-  struct __attribute__((packed)) Item { u64 key; u32 position; };
-  u64 count = i64_min(LEN(order), LEN(numbers));
-  Item* items = (Item*)alloc(count * sizeof(Item));
-  for (u32 n = 0; n < count; n++) {
-    i64 bits = UNTYPED(i64, BYTES_OF(numbers) + 8ul * n);
-    items[n] = { (u64)(bits < 0 ? -bits : bits | INT64_MIN), n };
+// Sorts a list as a comparator that only subtracts would, unless it has NaN or anything but numbers. The forms are as in emit.ts.
+static B sort_by_difference(P list, i64 direction, u64 form) {
+  enum { BYTES, WORDS, OPTIONAL_WORDS, INTEGERS, OPTIONAL_INTEGERS, DOUBLES, VALUES };
+  u64 count = LEN(list);
+  auto sort = [&]<typename T>(T* items, auto to_key, auto from_key) {
+    T flipped = direction < 0 ? ~(T)0 : 0;
+    for (T& x : std::span(items, count)) x = to_key(x) ^ flipped;
+    sort_many(items, count, 8 << 20);
+    for (T& x : std::span(items, count)) x = from_key((T)(x ^ flipped));
+    return true;
+  };
+  auto sort_integers = [&]<typename T>(T* items) {
+    auto flip = [](T x) -> T { return x ^ (T)1 << (8 * sizeof(T) - 1); };
+    // The lowest few stand for other values.
+    return !(form % 2 == 0 && std::any_of(items, items + count, [&](T x) { return flip(x) < 8; })) && sort(items, flip, flip);
+  };
+  if (form == BYTES) return sort((u8*)DATA(list), std::identity(), std::identity());
+  if (form < DOUBLES) return form < INTEGERS ? sort_integers((u32*)DATA(list)) : sort_integers((u64*)DATA(list));
+  std::span items((u64*)DATA(list), count);
+  u64 bias = form == VALUES ? f64_V(0) : 0, sign = 1ul << 63, zeros = 0, signs = 0;
+  for (u64 x : items) {
+    if (x < bias || std::isnan(from_bits(x - bias))) return false;
+    zeros += !((x - bias) << 1), signs |= x - bias == sign;
   }
-  auto key = [](const Item& item) -> u64 { return item.key; };
-  if (!std::ranges::is_sorted(items, items + count, {}, key)) radix_sort(items, count, key);
-  for (u64 n = 0; n < count; n++) UNTYPED(u32, BYTES_OF(order) + 4 * n) = items[n].position;
-  dealloc((P)items);
+  // The two zeros tie, so they keep their order.
+  P is_negative = signs ? alloc(zeros) : 0, at = is_negative;
+  if (signs) for (u64 x : items) if (!((x - bias) << 1)) *at++ = x != bias;
+  sort(items.data(), [=](u64 x) { return (x -= bias) & sign ? -x : x | sign; }, [=](u64 x) { return (x & sign ? x ^ sign : -x) + bias; });
+  if (!signs) return true;
+  for (at = is_negative; u64& x : items) if (x == bias) x += *at++ * sign;
+  return dealloc(is_negative), true;
 }
 
 // Searching, in steps of 1 or -1

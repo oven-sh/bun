@@ -67,7 +67,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   typed_convert: native("tiiti", VOID),
   typed_reverse: native("ti", VOID),
   text_order: native("tp", VOID),
-  number_order: native("tt", VOID),
+  sort_by_difference: native("pi", T.make(T.BOOL)),
   str_of_units: native("t", STRING),
   typed_repeat: native("tiii", VOID),
   str_repeat: native("si", STRING),

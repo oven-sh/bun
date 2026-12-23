@@ -882,8 +882,9 @@ function sortList(list, compare) {
   const order =
     compare === undefined
       ? orderOfTexts(from)
-      : (($direction(compare) && count > 128 ? orderOfNumbers(from, $direction(compare)) : undefined) ??
-        mergeSort(from, compare, !$is(list, "typed")));
+      : $direction(compare) && count > 128 && $c_sort_by_difference(from, $direction(compare))
+        ? undefined
+        : mergeSort(from, compare, !$is(list, "typed"));
 
   if (__mentions.transfer && $is(list, "typed") && !list.length) return list;
   const isOdd =
@@ -915,18 +916,6 @@ function orderOfTexts(list) {
   for (let i = 0; i < list.length; i++) pushText(texts, `${$at(list, i)}`);
   if (texts.length > HUGE / 8) needRoomToGrow(32 * texts.length);
   return ($c_text_order(order, texts), order);
-}
-function orderOfNumbers(list, direction) {
-  "use rare";
-  // Merging needs less.
-  if (list.length > HUGE / 32 && !$c_has_room($min(36 * list.length + HUGE, 2 ** 32 - 1) >>> 0)) return;
-  const [order, keys] = [$typed("Int32Array", list.length), $typed("Float64Array", list.length)];
-  for (let i = 0; i < list.length; i++) {
-    const item = $at(list, i);
-    if (typeof item !== "number" || item !== item) return;
-    keys[i] = direction * item + 0;
-  }
-  return ($c_number_order(order, keys), order);
 }
 // Powersort, with the comparisons of JavaScriptCore in their order. So a comparator that answers NaN or at random gives the same result.
 

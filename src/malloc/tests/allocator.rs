@@ -607,8 +607,10 @@ fn a_huge_block_grows_and_shrinks_where_it_is() {
 #[test]
 fn a_zeroed_block_holds_zeros_where_structs_with_padding_were() {
     const SLICE: usize = 64 * KIB;
-    // Miri's stand-in for what a freed block holds goes by the address, so these end on a slice of each kind.
-    for size in [16, 17, 18].map(|slices| slices * SLICE) {
+    // Miri's stand-in for what a freed block holds goes by the address: the last slice reads as untouched if its number
+    // is a multiple of 3, and then the heap discards it. So the zeroed block ends on a slice of each kind.
+    for kind in 0..3 {
+        let size = 18 * SLICE;
         let padded = mi_malloc(size).cast::<(u8, u64)>();
         let units =
             (padded.addr().next_multiple_of(4 * KIB)..padded.addr() + size).step_by(4 * KIB);
@@ -618,9 +620,11 @@ fn a_zeroed_block_holds_zeros_where_structs_with_padding_were() {
             units.for_each(|unit| padded.with_addr(unit).write((1, 2)));
         }
         free(padded.cast());
+        let first = padded.addr() / SLICE;
+        let size = (16 + (kind + 3 - (first + 15) % 3) % 3) * SLICE;
         let zeroed = mi_zalloc(size).cast::<u8>();
-        // Natively, another test may have taken the slices in between.
-        assert!(!cfg!(miri) || zeroed.addr() / SLICE == padded.addr() / SLICE);
+        // Natively, another test may have taken the slices in between. `own_process.rs` has that to itself.
+        assert!(!cfg!(miri) || zeroed.addr() / SLICE == first);
         // SAFETY: the block has that many bytes, and all of them are initialized.
         assert!(unsafe { core::slice::from_raw_parts(zeroed, size) } == vec![0; size]);
         free(zeroed.cast());

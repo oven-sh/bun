@@ -107,14 +107,15 @@ mod tests {
         }
     }
 
+    /// Natively the answer goes by the time that a read takes. `own_process.rs` checks it there, by the page faults.
     #[test]
+    #[cfg(miri)]
     fn absent_tail_reads_what_nothing_wrote() {
         let start = unwritten(4);
         // SAFETY: the units are this test's.
         let absent = unsafe { [absent_tail(start, 4, UNIT), absent_tail(start, 3, UNIT)] };
-        assert!(absent[0] <= 4 && absent[1] <= 3);
-        // There the clock decides about the fourth unit.
-        assert!(!cfg!(miri) || (absent[0] <= 1 && absent[1] == 0));
+        // Miri's clock goes on while it reads, so the fourth unit counts as absent.
+        assert_eq!(absent, [1, 0]);
     }
 }
 

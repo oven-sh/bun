@@ -1430,9 +1430,7 @@ pub(crate) fn on_handler_reject(
         return Ok(());
     };
     pipe.state.set(State::Done);
-    pipe.fail(webcore::body::ValueError::JSValue(
-        jsc::strong::Optional::create(reason.to_js(), global),
-    ));
+    pipe.fail_with(reason.to_js());
     if global.has_exception() {
         return Err(jsc::JsError::Thrown);
     }

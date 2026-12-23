@@ -50,6 +50,20 @@ static WTF::String stackTraceHeaderOnly(const WTF::String& name, const WTF::Stri
     return header;
 }
 
+void ensureErrorHasStack(JSC::VM& vm, JSC::JSValue error)
+{
+    auto* instance = dynamicDowncast<ErrorInstance>(error);
+    if (!instance || instance->hasMaterializedErrorInfo() || !instance->realm()->stackTraceLimit())
+        return;
+    if (auto* frames = instance->stackTrace(); frames && !frames->isEmpty())
+        return;
+    JSValue messageValue = instance->getDirect(vm, vm.propertyNames->message);
+    WTF::String message;
+    if (messageValue && messageValue.isString())
+        message = asString(messageValue)->tryGetValue();
+    instance->putDirect(vm, vm.propertyNames->stack, jsString(vm, stackTraceHeaderOnly(errorTypeName(instance->errorType()), message)), JSC::PropertyAttribute::DontEnum | 0);
+}
+
 // What the header does with a throw from the error's `name` (a getter, a Symbol, a toString): V8
 // propagates it to a caller of the default Error.prepareStackTrace, and describes it in the header of
 // the error.stack a prepareStackTrace callback sees.

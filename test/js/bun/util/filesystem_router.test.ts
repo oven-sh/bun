@@ -554,6 +554,50 @@ it("reload() works after a failed require() in the directory", async () => {
   expect(await bunRun(`${dir}/main.cjs`)).toSpawn("/,/a/b\n/,/a/b");
 });
 
+it("reload() reads each folder once", () => {
+  using dir = tempDir("fsr-reload-once", { "index.tsx": "", "a/package.json": "{}", "a/b/package.json": "{}" });
+  const router = new FileSystemRouter({ dir: String(dir), style: "nextjs" });
+  // A folder that is read again takes a heap to parse its package.json in.
+  const before = heapStats().mimalloc.heaps.total;
+  for (let i = 0; i < 50; i++) router.reload();
+  expect(Math.round((heapStats().mimalloc.heaps.total - before) / 50)).toBe(2);
+});
+
+const notFound = expect.objectContaining({ code: "ERR_MODULE_NOT_FOUND" });
+
+it.each([
+  ["finds", "new"],
+  ["still finds", "a/new"],
+])("reload() %s %s, which was looked up before it existed", (_, folder) => {
+  using dir = tempDir("fsr-reload-after-lookup", { "a/index.tsx": "" });
+  const router = new FileSystemRouter({ dir: String(dir), style: "nextjs" });
+  expect(() => Bun.resolveSync(`./${folder}/x.tsx`, String(dir))).toThrow(notFound);
+
+  createTree(String(dir), [`${folder}/x.tsx`]);
+  expect(Object.keys(router.reload().routes)).toEqual(["/a", `/${folder}/x`]);
+});
+
+it("reload() forgets a folder directly in dir that was deleted, and reads it anew when it is back", () => {
+  using dir = tempDir("fsr-reload-deleted", { "a/x.tsx": "", "a/b/old.tsx": "" });
+  const router = new FileSystemRouter({ dir: String(dir), style: "nextjs" });
+
+  rmSync(`${dir}/a`, { recursive: true });
+  expect(router.reload().routes).toEqual({});
+  expect(() => Bun.resolveSync("./a/x.tsx", String(dir))).toThrow(notFound);
+
+  createTree(String(dir), ["a/b/new.tsx"]);
+  expect(Object.keys(router.reload().routes)).toEqual(["/a/b/new"]);
+});
+
+it.each(["tsconfig.json", "a/tsconfig.json"])("has the routes under %s, which extends itself", file => {
+  using dir = tempDir("fsr-tsconfig-cycle", { "a/b/x.tsx": "", [file]: `{ "extends": "./tsconfig.json" }` });
+  const router = new FileSystemRouter({ dir: String(dir), style: "nextjs" });
+  expect(Object.keys(router.routes)).toEqual(["/a/b/x"]);
+
+  createTree(String(dir), ["a/b/y.tsx"]);
+  expect(Object.keys(router.reload().routes)).toEqual(["/a/b/x", "/a/b/y"]);
+});
+
 // Links to files take a privilege on Windows.
 it.skipIf(isWindows)("reload() stores neither the names in a folder nor the targets of its links again", async () => {
   const long = Buffer.alloc(200, "a").toString();

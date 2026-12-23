@@ -238,6 +238,26 @@ describe.skipIf(!isASAN)("a Rust-allocated string whose allocation fails is repo
     });
   });
 
+  test.concurrent("StringDecoder.prototype.write of a chunk under 16 MiB, which it converts itself", async () => {
+    const results = await resultsUnderCap(
+      envWithAsanCap(12),
+      `
+      const write = (start, fill) => new StringDecoder().write(Buffer.alloc(${9 * MiB}, fill).fill(start, 0, 6, "hex"));
+      await run("well-formed", () => write("c480", "a"));
+      await run("ill-formed from the start", () => write("ff", "a"));
+      // The 6 MiB that are measured fit under the cap. A unit for each byte behind an invalid one does not.
+      results["fits"] = write("c480", "\\u3042").length;
+      await run("has to grow", () => write("c480ff", "\\u3042"));
+      `,
+    );
+    expect(results).toEqual({
+      "well-formed": allocationFailed,
+      "ill-formed from the start": allocationFailed,
+      "fits": 3 * MiB + 1,
+      "has to grow": allocationFailed,
+    });
+  });
+
   // Node 26 throws the same error from Blob.text() and Response.text(), and
   // aborts in TextDecoder.decode().
   test("TextDecoder.decode, Blob, Response and Bun.file", async () => {

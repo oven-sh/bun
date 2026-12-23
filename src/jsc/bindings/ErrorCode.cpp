@@ -30,6 +30,7 @@
 #include <atomic>
 #include "ErrorCode.h"
 #include "ErrorStackTrace.h"
+#include "FormatStackTraceForJS.h"
 #include "KeyObject.h"
 
 namespace WTF {
@@ -279,7 +280,9 @@ JSObject* createErrorInRealm(JSC::JSGlobalObject* realm, ErrorCode code, const S
 {
     if (message.isNull()) [[unlikely]]
         return JSC::createOutOfMemoryError(realm);
-    return createError(realm->vm(), realm, code, JSValue(jsString(realm->vm(), message)));
+    auto* error = createError(realm->vm(), realm, code, JSValue(jsString(realm->vm(), message)));
+    ensureErrorHasStack(realm->vm(), error);
+    return error;
 }
 
 WTF::String MessageBuilder::finish(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope)

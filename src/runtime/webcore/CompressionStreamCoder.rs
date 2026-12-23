@@ -76,10 +76,10 @@ fn append_step<R>(
     Ok(append_with(out, budget, step))
 }
 
-fn zlib_error(error: bun_zlib::Error, message: &'static str) -> CodecError {
+fn zlib_error(error: bun_zlib::Error, failure: CodecError) -> CodecError {
     match error {
         bun_zlib::Error::Alloc(_) => CodecError::OutOfMemory,
-        _ => CodecError::Message(message),
+        _ => failure,
     }
 }
 
@@ -87,14 +87,14 @@ fn zlib_error(error: bun_zlib::Error, message: &'static str) -> CodecError {
 fn append_zstd_step(
     out: &mut Vec<u8>,
     cap: usize,
-    failure: &'static str,
+    failure: CodecError,
     step: impl FnOnce(&mut bun_zstd::Output<'_>) -> (usize, Result<Status, bun_zstd::Error>),
 ) -> Result<(usize, Status), CodecError> {
     let budget = reserve_step(out, cap)?;
     match step(&mut bun_zstd::Output::spare_capacity(out, budget)) {
         (consumed, Ok(status)) => Ok((consumed, status)),
         (_, Err(bun_zstd::Error::MemoryAllocation)) => Err(CodecError::OutOfMemory),
-        (_, Err(_)) => Err(CodecError::Message(failure)),
+        (_, Err(_)) => Err(failure),
     }
 }
 
@@ -148,14 +148,36 @@ pub(crate) struct CompressionStreamCoder {
     context: bun_jsc::ContextId,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, thiserror::Error)]
 enum CodecError {
+    #[error("Trailing junk found after the end of the compressed stream")]
     TrailingJunk,
     /// The output buffer or the codec's own state could not be allocated.
+    #[error("OutOfMemory")]
     OutOfMemory,
-    Message(&'static str),
+    #[error("unexpected end of file")]
+    UnexpectedEnd,
+    #[error("failed to initialize deflate")]
+    DeflateInit,
+    #[error("deflate failed")]
+    Deflate,
+    #[error("inflate failed")]
+    Inflate,
+    #[error("Missing dictionary")]
+    MissingDictionary,
+    #[error("Brotli compression isn't in this executable")]
+    BrotliEncoderRemoved,
+    #[error("Brotli decompression isn't in this executable")]
+    BrotliDecoderRemoved,
+    #[error("brotli encode failed")]
+    BrotliEncode,
     /// Surfaced as TypeError with the `.code` that node:zlib has for it.
+    #[error("brotli decode failed")]
     Brotli(bun_brotli::DecodeError),
+    #[error("zstd encode failed")]
+    ZstdEncode,
+    #[error("zstd decode failed")]
+    ZstdDecode,
 }
 
 #[derive(Clone, Copy)]
@@ -190,7 +212,7 @@ impl CompressionStreamCoder {
                         };
                         Deflater::new(container, options)
                     })
-                    .map_err(|_| CodecError::Message("failed to initialize deflate"))?;
+                    .map_err(|_| CodecError::DeflateInit)?;
                 Backend::Deflate(deflater)
             }
             (Format::Deflate, Direction::Decompress) => inflater(inflate::Container::Zlib),
@@ -200,9 +222,7 @@ impl CompressionStreamCoder {
                 if bun_removable_features::is_removed(
                     bun_removable_features::Feature::BrotliEncoder,
                 ) {
-                    return Err(CodecError::Message(
-                        "Brotli compression isn't in this executable",
-                    ));
+                    return Err(CodecError::BrotliEncoderRemoved);
                 }
                 let quality = level.unwrap_or(bun_brotli::MAX_QUALITY);
                 Backend::BrotliEncode(Box::new(bun_brotli::Encoder::with_quality(quality)))
@@ -211,9 +231,7 @@ impl CompressionStreamCoder {
                 if bun_removable_features::is_removed(
                     bun_removable_features::Feature::BrotliDecoder,
                 ) {
-                    return Err(CodecError::Message(
-                        "Brotli decompression isn't in this executable",
-                    ));
+                    return Err(CodecError::BrotliDecoderRemoved);
                 }
                 Backend::BrotliDecode(Box::default())
             }
@@ -334,7 +352,7 @@ impl CompressionStreamCoder {
                     }
                     let status =
                         append_step(out, cap, |out| s.deflate(&mut remaining, out, flush))?
-                            .map_err(|error| zlib_error(error, "deflate failed"))?;
+                            .map_err(|error| zlib_error(error, CodecError::Deflate))?;
                     if status != deflate::Status::NeedsOutput {
                         return Ok(Progress::Done);
                     }
@@ -354,11 +372,11 @@ impl CompressionStreamCoder {
                     let budget = reserve_step(out, cap)?;
                     let status = s
                         .inflate_to_vec(&mut remaining, out, budget)
-                        .map_err(|error| zlib_error(error, "inflate failed"))?;
+                        .map_err(|error| zlib_error(error, CodecError::Inflate))?;
                     match status {
                         inflate::Status::NeedsOutput | inflate::Status::BlockEnd => {}
                         inflate::Status::NeedsInput if finish => {
-                            return Err(CodecError::Message("unexpected end of file"));
+                            return Err(CodecError::UnexpectedEnd);
                         }
                         inflate::Status::NeedsInput => return Ok(Progress::Done),
                         inflate::Status::StreamEnd => {
@@ -374,7 +392,7 @@ impl CompressionStreamCoder {
                             self.ended = false;
                         }
                         inflate::Status::NeedsDictionary => {
-                            return Err(CodecError::Message("Missing dictionary"));
+                            return Err(CodecError::MissingDictionary);
                         }
                     }
                 }
@@ -401,7 +419,7 @@ impl CompressionStreamCoder {
                             return Err(CodecError::OutOfMemory);
                         }
                         Err(bun_brotli::EncodeError::InvalidOperation) => {
-                            return Err(CodecError::Message("brotli encode failed"));
+                            return Err(CodecError::BrotliEncode);
                         }
                     }
                 }
@@ -431,7 +449,7 @@ impl CompressionStreamCoder {
                         Ok(bun_brotli::DecodeStatus::NeedsOutput) => {}
                         Ok(bun_brotli::DecodeStatus::NeedsInput) if decoder.has_more_output() => {}
                         Ok(bun_brotli::DecodeStatus::NeedsInput) if finish => {
-                            return Err(CodecError::Message("unexpected end of file"));
+                            return Err(CodecError::UnexpectedEnd);
                         }
                         Ok(bun_brotli::DecodeStatus::NeedsInput) => return Ok(Progress::Done),
                         Err(error) if error.is_out_of_memory() => {
@@ -455,7 +473,7 @@ impl CompressionStreamCoder {
                         });
                     }
                     let (consumed, status) =
-                        append_zstd_step(out, cap, "zstd encode failed", |spare| {
+                        append_zstd_step(out, cap, CodecError::ZstdEncode, |spare| {
                             p.step(remaining, spare, end)
                         })?;
                     remaining = &remaining[consumed..];
@@ -493,7 +511,7 @@ impl CompressionStreamCoder {
                         });
                     }
                     let (consumed, status) =
-                        append_zstd_step(out, cap, "zstd decode failed", |spare| {
+                        append_zstd_step(out, cap, CodecError::ZstdDecode, |spare| {
                             p.step(remaining, spare)
                         })?;
                     remaining = &remaining[consumed..];
@@ -504,7 +522,7 @@ impl CompressionStreamCoder {
                     let has_room = out.len() < cap.min(out.capacity());
                     if remaining.is_empty() && has_room {
                         if finish {
-                            return Err(CodecError::Message("unexpected end of file"));
+                            return Err(CodecError::UnexpectedEnd);
                         }
                         return Ok(Progress::Done);
                     }
@@ -642,20 +660,19 @@ fn output_to_js(global: &JSGlobalObject, out: OutputScratch) -> JSValue {
     bun_jsc::to_js_host_fn_result(global, chunk)
 }
 
-fn codec_error_to_js(global: &JSGlobalObject, e: &CodecError) -> JSValue {
-    match *e {
+fn codec_error_to_js(global: &JSGlobalObject, e: CodecError) -> JSValue {
+    match e {
         CodecError::TrailingJunk => global
             .err(
                 ErrorCode::ERR_TRAILING_JUNK_AFTER_STREAM_END,
-                format_args!("Trailing junk found after the end of the compressed stream"),
+                format_args!("{e}"),
             )
             .to_js(),
         CodecError::OutOfMemory => global.create_out_of_memory_error(),
-        CodecError::Message(msg) => global.create_type_error_instance(format_args!("{msg}")),
         CodecError::Brotli(error) => {
             let code = error.code().to_bytes();
-            let detail = bstr::BStr::new(code.strip_prefix(b"ERR_").unwrap_or(code));
-            let err = global.create_type_error_instance(format_args!("brotli decode failed"));
+            let detail = bstr::BStr::new(&code["ERR_".len()..]);
+            let err = global.create_type_error_instance(format_args!("{e}"));
             let code_js = EncodedSlice::latin1(code).to_js(global);
             err.put(global, b"code", code_js);
             let cause = global.create_error_instance(format_args!("{detail}"));
@@ -663,11 +680,12 @@ fn codec_error_to_js(global: &JSGlobalObject, e: &CodecError) -> JSValue {
             err.put(global, b"cause", cause);
             err
         }
+        _ => global.create_type_error_instance(format_args!("{e}")),
     }
 }
 
 fn throw_codec_error(global: &JSGlobalObject, e: CodecError) {
-    let _ = global.throw_value(codec_error_to_js(global, &e));
+    let _ = global.throw_value(codec_error_to_js(global, e));
 }
 
 /// [`CompressionStreamCoder__transform`], but the output is written to the
@@ -772,7 +790,7 @@ impl bun_jsc::JobContext for CompressionAsyncCtx {
 
     fn then(this: Self, stream: Strong, cx: &bun_jsc::JsThread<'_>) -> bun_jsc::JsResult<()> {
         let global = cx.global();
-        let (mut out, err) = match &this.error {
+        let (mut out, err) = match this.error {
             None => (this.out, JSValue::ZERO),
             Some(e) => (Vec::new(), codec_error_to_js(global, e)),
         };

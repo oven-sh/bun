@@ -466,6 +466,27 @@ describe("S3_ENDPOINT and AWS_ENDPOINT", () => {
       expect({ ...result, requests }).toEqual({ stdout: expected, stderr: "", exitCode: 0, requests: [] });
     });
   });
+
+  it("fetch() with a stream body keeps the message of a server that answers with the same code", async () => {
+    using server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        await request.arrayBuffer();
+        const body = "<Error><Code>ERR_S3_INVALID_ENDPOINT</Code><Message>from the server</Message></Error>";
+        return new Response(body, { status: 400 });
+      },
+    });
+    const script = `process.on("unhandledRejection", () => {});
+      const body = new ReadableStream({ pull: controller => controller.close() });
+      const response = await fetch("s3://bucket/key.txt", { method: "PUT", body });
+      console.log(JSON.stringify(response.statusText + ": " + (await response.text())));`;
+
+    expect(await run(script, { env: { S3_ENDPOINT: server.url.href } })).toEqual({
+      stdout: "ERR_S3_INVALID_ENDPOINT: from the server",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 });
 
 describe("S3 endpoints without a region component", () => {

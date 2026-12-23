@@ -135,32 +135,38 @@ pub struct S3Credentials {
     /// Important for MinIO support.
     pub scheme: HttpScheme,
     /// What signing fails with when `S3_ENDPOINT` or `AWS_ENDPOINT` is set and has no host: it is never read as unset.
-    pub endpoint_error: Option<Box<[u8]>>,
+    pub endpoint_error: Option<S3EndpointWithoutHost>,
 }
 
-/// The message for an endpoint variable that is set and has no host.
-fn s3_endpoint_without_host(name: &str, value: &[u8]) -> Box<[u8]> {
-    // A value with an `@` can hold a password, so it is not shown.
-    if strings::contains_char(value, b'@') {
-        return format!("Invalid S3 endpoint. {name} has no host")
-            .into_bytes()
-            .into();
+/// An endpoint variable that is set and has no host.
+#[derive(Clone)]
+pub struct S3EndpointWithoutHost {
+    name: &'static str,
+    value: Box<[u8]>,
+}
+
+impl core::fmt::Display for S3EndpointWithoutHost {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Self { name, value } = self;
+        // A value with an `@` can hold a password, so it is not shown.
+        if strings::contains_char(value, b'@') {
+            return write!(f, "Invalid S3 endpoint. {name} has no host");
+        }
+        // A value can hold the lines after an open quote, so only the start of its first line is shown.
+        const SHOWN: usize = 25;
+        let line = &value[..strings::index_of_any(value, b"\r\n").unwrap_or(value.len())];
+        let shown = if line.len() > SHOWN + "...".len() {
+            strings::truncate_to_char_boundary(line, SHOWN)
+        } else {
+            line
+        };
+        let cut = if shown.len() < value.len() { "..." } else { "" };
+        write!(
+            f,
+            "Invalid S3 endpoint. {name} {}{cut} has no host",
+            quote(shown)
+        )
     }
-    // A value can hold the lines after an open quote, so only the start of its first line is shown.
-    const SHOWN: usize = 25;
-    let line = &value[..strings::index_of_any(value, b"\r\n").unwrap_or(value.len())];
-    let shown = if line.len() > SHOWN + "...".len() {
-        strings::truncate_to_char_boundary(line, SHOWN)
-    } else {
-        line
-    };
-    let cut = if shown.len() < value.len() { "..." } else { "" };
-    format!(
-        "Invalid S3 endpoint. {name} {}{cut} has no host",
-        quote(shown)
-    )
-    .into_bytes()
-    .into()
 }
 
 pub struct Loader {
@@ -285,8 +291,8 @@ impl Loader {
     }
 
     /// `endpoint_error` of the credentials that `get_s3_credentials` read.
-    pub fn s3_endpoint_error(&self) -> Option<&[u8]> {
-        self.aws_credentials.get()?.endpoint_error.as_deref()
+    pub fn s3_endpoint_error(&self) -> Option<&S3EndpointWithoutHost> {
+        self.aws_credentials.get()?.endpoint_error.as_ref()
     }
 
     pub fn get_s3_credentials(&self) -> &S3Credentials {
@@ -322,7 +328,10 @@ impl Loader {
                     scheme = parsed.scheme;
                 }
                 None if Self::is_emptyish(value) => {}
-                None => endpoint_error = Some(s3_endpoint_without_host(name, value)),
+                None => {
+                    let value = value.into();
+                    endpoint_error = Some(S3EndpointWithoutHost { name, value });
+                }
             }
         }
 

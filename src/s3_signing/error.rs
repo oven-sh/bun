@@ -1,10 +1,5 @@
 use crate::Error;
 
-pub struct ErrorCodeAndMessage {
-    pub code: &'static [u8],
-    pub message: &'static [u8],
-}
-
 pub fn get_sign_error_message(e: Error) -> &'static str {
     match e {
         Error::MissingCredentials => {
@@ -18,46 +13,70 @@ pub fn get_sign_error_message(e: Error) -> &'static str {
     }
 }
 
-pub fn get_sign_error_code_and_message(e: Error) -> ErrorCodeAndMessage {
-    // keep error codes consistent for internal errors
-    match e {
-        Error::MissingCredentials => ErrorCodeAndMessage {
-            code: b"ERR_S3_MISSING_CREDENTIALS",
-            message: get_sign_error_message(Error::MissingCredentials).as_bytes(),
-        },
-        Error::InvalidMethod => ErrorCodeAndMessage {
-            code: b"ERR_S3_INVALID_METHOD",
-            message: get_sign_error_message(Error::InvalidMethod).as_bytes(),
-        },
-        Error::InvalidPath => ErrorCodeAndMessage {
-            code: b"ERR_S3_INVALID_PATH",
-            message: get_sign_error_message(Error::InvalidPath).as_bytes(),
-        },
-        Error::InvalidEndpoint | Error::EndpointHasNoHost => ErrorCodeAndMessage {
-            code: b"ERR_S3_INVALID_ENDPOINT",
-            message: get_sign_error_message(Error::InvalidEndpoint).as_bytes(),
-        },
-        Error::InvalidSessionToken => ErrorCodeAndMessage {
-            code: b"ERR_S3_INVALID_SESSION_TOKEN",
-            message: get_sign_error_message(Error::InvalidSessionToken).as_bytes(),
-        },
-        _ => ErrorCodeAndMessage {
-            code: b"ERR_S3_INVALID_SIGNATURE",
-            message: get_sign_error_message(Error::SignError).as_bytes(),
-        },
-    }
-}
-
 // `getJSSignError` / `throwSignError` live as extension-trait methods in the
 // `*_jsc` crate (see PORTING.md §Idiom map).
 
-// `code` / `message` are borrowed slices valid only for the duration of the
-// callback invocation (callers parse them out of an XML response body). Field
-// ownership is *not* `'static` — modeled with an explicit `<'a>`.
 #[cfg_attr(test, derive(Debug, PartialEq))]
-pub struct S3Error<'a> {
-    pub code: &'a [u8],
-    pub message: &'a [u8],
-    // `toJS` / `toJSWithAsyncStack` are implemented as extension-trait methods
-    // in the `*_jsc` crate.
+pub enum S3Error<'a> {
+    Sign(Error),
+    Http(bun_http::Error),
+    /// Borrowed from the response. `message` is all of its body if that has no `<Message>`.
+    Server {
+        code: Option<&'a [u8]>,
+        message: &'a [u8],
+    },
+    /// A 404 without an error code.
+    NoSuchKey,
+    MalformedListing,
+    /// `Create` was answered with neither an upload id nor an error code.
+    NoUploadId,
+    VmShutdown,
+    OutOfMemory,
+    Aborted,
+    StreamFailed,
+    WriterCollected,
+}
+
+impl<'a> S3Error<'a> {
+    pub fn code(&self) -> &'a [u8] {
+        match *self {
+            Self::Sign(Error::MissingCredentials) => b"ERR_S3_MISSING_CREDENTIALS",
+            Self::Sign(Error::InvalidMethod) => b"ERR_S3_INVALID_METHOD",
+            Self::Sign(Error::InvalidPath) => b"ERR_S3_INVALID_PATH",
+            Self::Sign(Error::InvalidEndpoint | Error::EndpointHasNoHost) => {
+                b"ERR_S3_INVALID_ENDPOINT"
+            }
+            Self::Sign(Error::InvalidSessionToken) => b"ERR_S3_INVALID_SESSION_TOKEN",
+            Self::Sign(Error::SignError) => b"ERR_S3_INVALID_SIGNATURE",
+            Self::Http(e) => e.name().as_bytes(),
+            Self::Server {
+                code: Some(code), ..
+            } => code,
+            Self::NoSuchKey => b"NoSuchKey",
+            Self::MalformedListing => b"InvalidResponse",
+            Self::VmShutdown => b"ERR_S3_VM_SHUTDOWN",
+            Self::OutOfMemory => b"OutOfMemory",
+            Self::Aborted => b"AbortError",
+            Self::Server { code: None, .. }
+            | Self::NoUploadId
+            | Self::StreamFailed
+            | Self::WriterCollected => b"UnknownError",
+        }
+    }
+
+    pub fn message(&self) -> &'a [u8] {
+        match *self {
+            Self::Sign(e) => get_sign_error_message(e).as_bytes(),
+            Self::Http(_) | Self::Server { message: [], .. } => b"an unexpected error has occurred",
+            Self::Server { message, .. } => message,
+            Self::NoSuchKey => b"The specified key does not exist.",
+            Self::MalformedListing => b"ListObjectsV2 response is not a well-formed <ListBucketResult> document (if keys can contain control characters, pass encodingType: \"url\")",
+            Self::NoUploadId => b"Failed to initiate multipart upload",
+            Self::VmShutdown => b"The JavaScript VM that owns this request is shutting down",
+            Self::OutOfMemory => b"Out of memory",
+            Self::Aborted => b"The operation was aborted",
+            Self::StreamFailed => b"ReadableStream ended with an error",
+            Self::WriterCollected => b"S3 writer was garbage collected before end() was called",
+        }
+    }
 }

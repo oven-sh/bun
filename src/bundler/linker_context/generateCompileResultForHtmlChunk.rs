@@ -50,10 +50,9 @@ impl HTMLProcessorHandler for HTMLLoader<'_, '_> {
         self.output.extend_from_slice(bytes);
     }
 
-    fn on_html_parse_error(&self, err: &[u8]) {
+    fn on_html_parse_error(&self, err: &lol_html::errors::RewritingError) {
         bun_core::Output::panic(format_args!(
-            "Parsing HTML during replacement phase errored, which should never happen since the first pass succeeded: {}",
-            BStr::new(err)
+            "Parsing HTML during replacement phase errored, which should never happen since the first pass succeeded: {err}"
         ));
     }
 

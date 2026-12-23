@@ -433,8 +433,10 @@ impl BlobExt for Blob {
                     // Flattened to a SystemError so the callback has one shape to handle.
                     S3DownloadResult::NotFound(e) | S3DownloadResult::Failure(e) => {
                         ReadBytesResult::Err(Box::new(bun_jsc::SystemError {
-                            code: BunString::clone_utf8(e.code),
-                            message: BunString::clone_utf8(e.message),
+                            code: BunString::clone_utf8(e.code()),
+                            message: BunString::clone_utf8(
+                                &s3_client::error_jsc::message_for_script(&e),
+                            ),
                             path: BunString::clone_utf8(store.get_path().unwrap_or(b"")),
                             syscall: BunString::static_("fetch"),
                             ..Default::default()

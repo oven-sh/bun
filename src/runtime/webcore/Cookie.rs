@@ -25,22 +25,34 @@ use crate::generated_bindgen::cookie::{
 
 type Text<'a> = JsLocal<'a, JSString>;
 
-/// The message of a `TypeError`, or else there is no memory.
-pub(crate) struct Invalid(Option<&'static str>);
-
-impl From<AllocError> for Invalid {
-    #[cold]
-    fn from(_: AllocError) -> Self {
-        Self(None)
-    }
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Invalid {
+    #[error("Invalid cookie name: contains invalid characters")]
+    Name,
+    #[error("Invalid cookie path: contains invalid characters")]
+    Path,
+    #[error("Invalid cookie domain: contains invalid characters")]
+    Domain,
+    #[error("Invalid sameSite value. Must be 'strict', 'lax', or 'none'")]
+    SameSite,
+    #[error("cookie string is not a valid HTTP header value")]
+    HeaderValue,
+    #[error("Invalid cookie string: empty")]
+    EmptyString,
+    #[error("Invalid cookie string: no '=' found")]
+    NoEqualsSign,
+    #[error("Invalid cookie string: name cannot be empty")]
+    EmptyName,
+    #[error(transparent)]
+    Alloc(#[from] AllocError),
 }
 
 impl<'a> IntoError<'a> for Invalid {
     #[cold]
     fn into_error(self, heap: &JsHeap<'a>) -> Error<'a> {
-        match self.0 {
-            Some(message) => heap.type_error(format_args!("{message}")),
-            None => AllocError.into(),
+        match self {
+            Self::Alloc(error) => error.into(),
+            _ => heap.type_error(format_args!("{self}")),
         }
     }
 }
@@ -74,13 +86,11 @@ fn is_cookie_value(value: EncodedSlice<'_>) -> bool {
 }
 
 fn validate_path(path: &WTFString) -> core::result::Result<(), Invalid> {
-    let message = "Invalid cookie path: contains invalid characters";
-    (is_made_of(&PATH, path).then_some(())).ok_or(Invalid(Some(message)))
+    (is_made_of(&PATH, path).then_some(())).ok_or(Invalid::Path)
 }
 
 fn validate_domain(domain: &WTFString) -> core::result::Result<(), Invalid> {
-    let message = "Invalid cookie domain: contains invalid characters";
-    (is_made_of(&DOMAIN, domain).then_some(())).ok_or(Invalid(Some(message)))
+    (is_made_of(&DOMAIN, domain).then_some(())).ok_or(Invalid::Domain)
 }
 
 pub(super) fn trim(text: EncodedSlice<'_>) -> EncodedSlice<'_> {
@@ -98,10 +108,6 @@ fn same_site_from(text: EncodedSlice<'_>) -> Option<SameSite> {
     let is_same = |(index, &letter)| text.char_at(index) | 0x20 == u16::from(letter);
     name.iter().enumerate().all(is_same).then_some(same_site)
 }
-
-const INVALID_SAME_SITE: Invalid = Invalid(Some(
-    "Invalid sameSite value. Must be 'strict', 'lax', or 'none'",
-));
 
 fn parse_date(text: EncodedSlice<'_>) -> Option<i64> {
     let time = bun_core::wtf::parse_legacy_date(text.try_to_utf8().ok()?.slice());
@@ -258,7 +264,7 @@ impl Flags {
             None => SameSite::Lax,
             Some(text) => same_site_from(text.to_encoded_slice())
                 .filter(|_| !text.to_encoded_slice().has_ascii_uppercase())
-                .ok_or_else(|| INVALID_SAME_SITE.into_error(&cx.heap))?,
+                .ok_or_else(|| Invalid::SameSite.into_error(&cx.heap))?,
         };
         Ok(Self {
             expires: expires.unwrap_or_default(),
@@ -310,8 +316,7 @@ impl CookieData {
         flags: Flags,
     ) -> core::result::Result<CookieRef, Invalid> {
         if name.length() == 0 || !is_made_of(&NAME, &name) {
-            let message = "Invalid cookie name: contains invalid characters";
-            return Err(Invalid(Some(message)));
+            return Err(Invalid::Name);
         }
         scope.path.as_ref().map_or(Ok(()), validate_path)?;
         scope.domain.as_ref().map_or(Ok(()), validate_domain)?;
@@ -374,19 +379,17 @@ impl CookieData {
     /// <https://www.rfc-editor.org/rfc/rfc6265#section-5.2>
     fn parse(text: EncodedSlice<'_>) -> core::result::Result<CookieRef, Invalid> {
         if !is_valid_header_value(text) {
-            let message = "cookie string is not a valid HTTP header value";
-            return Err(Invalid(Some(message)));
+            return Err(Invalid::HeaderValue);
         }
         if text.len < 2 {
-            return Err(Invalid(Some("Invalid cookie string: empty")));
+            return Err(Invalid::EmptyString);
         }
         let (pair, attributes) =
             (text.split_once_ascii(b';')).unwrap_or((text, EncodedSlice::EMPTY));
-        let (name, value) = (pair.split_once_ascii(b'='))
-            .ok_or(Invalid(Some("Invalid cookie string: no '=' found")))?;
+        let (name, value) = (pair.split_once_ascii(b'=')).ok_or(Invalid::NoEqualsSign)?;
         let (name, value) = (trim(name), trim(value));
         if name.len == 0 {
-            return Err(Invalid(Some("Invalid cookie string: name cannot be empty")));
+            return Err(Invalid::EmptyName);
         }
 
         let (mut domain, mut path, mut expires, mut max_age) = (None, None, None, None);
@@ -725,7 +728,7 @@ impl Cookie {
     pub(crate) fn set_same_site<'a>(&self, heap: &JsHeap<'a>, text: Text<'a>) -> Result<'a, ()> {
         let text = text.resolve(heap)?;
         let same_site = same_site_from(text.to_encoded_slice())
-            .ok_or_else(|| INVALID_SAME_SITE.into_error(heap))?;
+            .ok_or_else(|| Invalid::SameSite.into_error(heap))?;
         self.change_flags(|it| it.same_site = same_site);
         Ok(())
     }

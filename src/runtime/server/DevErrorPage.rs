@@ -2,17 +2,36 @@
 //! request handler throws. The page embeds the captured errors as JSON and is
 //! rendered in the browser by `packages/bun-error`.
 
+use core::fmt::{self, Display};
+
 use bun_ast::{Kind, Location, Metadata, Msg};
 use bun_core::fmt::PushFmt as _;
 use bun_core::fmt::{push_json_string, substitute_named};
 use bun_core::strings;
+use bun_http_types::Method::Method;
 use bun_jsc::exception_list::{JsException, StackTrace};
 
 const HTML_TEMPLATE: &[u8] = include_bytes!("dev-error-page.html");
 
+pub(crate) enum Failure<'a> {
+    Request {
+        method: Method,
+        pathname: &'a dyn Display,
+    },
+    BodyStream,
+}
+
+impl Display for Failure<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Request { method, pathname } => write!(f, "{method:?} - {pathname} failed"),
+            Self::BodyStream => f.write_str("Stream error during server-side rendering"),
+        }
+    }
+}
+
 pub(crate) struct DevErrorPage<'a> {
-    /// One-line summary, e.g. `GET /foo failed`.
-    pub message: &'a [u8],
+    pub failure: Failure<'a>,
     pub cwd: &'a [u8],
     pub exceptions: &'a [JsException],
     /// Build/resolve errors logged while handling the request.
@@ -42,7 +61,7 @@ impl DevErrorPage<'_> {
     /// Field names and enum values follow `packages/bun-error/schema.ts`.
     fn write_json(&self, w: &mut Vec<u8>) {
         w.extend_from_slice(b"{\"message\":");
-        push_json_string(w, self.message);
+        push_json_string(w, self.failure.to_string().as_bytes());
         w.extend_from_slice(b",\"cwd\":");
         push_json_string(w, self.cwd);
 

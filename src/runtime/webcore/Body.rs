@@ -20,10 +20,9 @@ use bun_http_types::MimeType::MimeType;
 // Re-export so callers can write `body::InternalBlob`.
 use crate::jsc::HTTPHeaderName;
 pub(crate) use crate::webcore::InternalBlob;
-use bun_core::{String as BunString, StringView};
+use bun_core::StringView;
 use bun_core::{Utf8Bytes, WTFString, WTFStringImplExt as _};
 use bun_jsc::JsCell;
-use bun_jsc::StringJsc as _;
 use bun_jsc::SysErrorJsc as _;
 use bun_jsc::bindgen::JsScope;
 use bun_jsc::bun_string_jsc;
@@ -545,11 +544,8 @@ pub enum ValueError {
     SystemError(SystemError),
     /// `SystemError` surfaced as a JS `TypeError` (fetch network errors).
     SystemTypeError(SystemError),
-    Message(BunString),
-    /// Surfaces as a JS `TypeError`. The fetch spec maps every "network
-    /// error" to TypeError, so use this for fetch-layer rejections that
-    /// callers feature-detect via `err instanceof TypeError`.
-    TypeError(BunString),
+    RequestBodyTooLarge,
+    RequestBodyNotReusable,
     JSValue(jsc::strong::Optional),
 }
 
@@ -579,8 +575,14 @@ impl ValueError {
             ValueError::SystemTypeError(system_error) => {
                 core::mem::take(system_error).to_type_error_instance(global_object)
             }
-            ValueError::Message(message) => message.to_error_instance(global_object),
-            ValueError::TypeError(message) => message.to_type_error_instance(global_object),
+            ValueError::RequestBodyTooLarge => global_object
+                .create_error_instance(format_args!("Request body exceeded maxRequestBodySize")),
+            // The fetch spec maps every "network error" to TypeError.
+            ValueError::RequestBodyNotReusable => {
+                global_object.create_type_error_instance(format_args!(
+                    "Request body is a ReadableStream and cannot be replayed for this redirect"
+                ))
+            }
             // do an early return in this case we don't need to create a new Strong
             ValueError::JSValue(js_value) => {
                 return js_value.get().unwrap_or(JSValue::UNDEFINED);
@@ -594,8 +596,8 @@ impl ValueError {
         match self {
             ValueError::SystemError(e) => ValueError::SystemError(e.clone()),
             ValueError::SystemTypeError(e) => ValueError::SystemTypeError(e.clone()),
-            ValueError::Message(m) => ValueError::Message(m.clone()),
-            ValueError::TypeError(m) => ValueError::TypeError(m.clone()),
+            ValueError::RequestBodyTooLarge => ValueError::RequestBodyTooLarge,
+            ValueError::RequestBodyNotReusable => ValueError::RequestBodyNotReusable,
             ValueError::JSValue(js_ref) => {
                 if let Some(js_value) = js_ref.get() {
                     return ValueError::JSValue(jsc::strong::Optional::create(

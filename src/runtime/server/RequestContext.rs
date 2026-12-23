@@ -301,13 +301,6 @@ fn report_unhandled_error(vm: &jsc::VirtualMachine, global: &JSGlobalObject, val
     }
 }
 
-/// Rejects reads of a request body that outgrew `maxRequestBodySize`.
-fn request_body_too_large() -> Body::ValueError {
-    Body::ValueError::Message(BunString::static_(
-        "Request body exceeded maxRequestBodySize",
-    ))
-}
-
 /// Fails an unread body that outgrew `maxRequestBodySize`, or a first read from an abort listener would find it empty.
 #[cold]
 #[inline(never)]
@@ -318,7 +311,7 @@ fn fail_unread_oversized_body(body: Option<&mut Body::Value>, global_this: &JSGl
             _ => false,
         };
         if untouched {
-            let _ = body.to_error_instance(request_body_too_large(), global_this);
+            let _ = body.to_error_instance(Body::ValueError::RequestBodyTooLarge, global_this);
         }
     }
 }
@@ -374,7 +367,7 @@ mod shim {
             .is_some_and(|s| matches!(s.data, crate::webcore::blob::store::Data::File(_)))
     }
 }
-use crate::server::DevErrorPage;
+use crate::server::{DevErrorPage, dev_error_page};
 
 bun_core::declare_scope!(RequestContext, visible);
 bun_core::declare_scope!(ReadableStream, visible);
@@ -1003,7 +996,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         &self,
         log: &bun_ast::Log,
         exceptions: &[jsc::exception_list::JsException],
-        message: &[u8],
     ) {
         Output::flush();
 
@@ -1022,7 +1014,10 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
         let bb = log.msgs.with_taken(|msgs| {
             DevErrorPage {
-                message,
+                failure: dev_error_page::Failure::Request {
+                    method: self.method,
+                    pathname: &self.ensure_pathname(),
+                },
                 cwd: bun_resolver::fs::FileSystem::get().top_level_dir(),
                 exceptions,
                 msgs,
@@ -2114,7 +2109,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     /// Rejects reads of a request body that will never complete.
     fn request_body_error(&self) -> Body::ValueError {
         if self.flags.request_body_refused() {
-            return request_body_too_large();
+            return Body::ValueError::RequestBodyTooLarge;
         }
         Body::ValueError::AbortReason(jsc::CommonAbortReason::ConnectionClosed)
     }
@@ -2660,7 +2655,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             .run_error_handler(err, Some(&mut exception_list));
 
         let bb = DevErrorPage {
-            message: b"Stream error during server-side rendering",
+            failure: dev_error_page::Failure::BodyStream,
             cwd: bun_resolver::fs::FileSystem::get().top_level_dir(),
             exceptions: &exception_list,
             msgs: &[],
@@ -3251,8 +3246,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 self.method,
                 self.ensure_pathname()
             );
-            let msg = format!("{:?} - {} failed", self.method, self.ensure_pathname());
-            self.render_default_error(log, &exception_list, msg.as_bytes());
+            self.render_default_error(log, &exception_list);
             log.reset();
             return;
         }

@@ -96,7 +96,7 @@ impl<'t> Init<'t> {
         result: &mut Components<Text<'t>>,
     ) -> Result<(), PatternError> {
         let base_url: Option<&URL> = match self.base_url.map(Parsed::from_string) {
-            Some(None) => return Err(PatternError::Type("Invalid baseURL.")),
+            Some(None) => return Err(PatternError::InvalidBaseURL),
             Some(Some(base_url)) => Some(storage.insert(base_url)),
             None => None,
         };

@@ -3,7 +3,7 @@
 use core::fmt::{self, Display, Write as _};
 
 use bun_collections::CaseInsensitiveAsciiStringArrayHashMap;
-use bun_core::{EncodedSlice, String as BunString, strings};
+use bun_core::{EncodedSlice, String as BunString, StringView, strings};
 use bun_http::Headers;
 use bun_http::ssl_config::SSLConfig;
 use bun_jsc::virtual_machine::VirtualMachine;
@@ -12,8 +12,49 @@ use bun_url::{HttpScheme, PercentEncoding};
 
 use super::options::TlsOptions;
 
-/// The message of a `SyntaxError`.
-pub(super) type Refusal = String;
+/// Thrown as a `SyntaxError`.
+pub(super) enum Refusal {
+    WrongProtocol(BunString),
+    DuplicateProtocol(BunString),
+    InvalidProxyUrl(BunString),
+    UnsupportedProxyProtocol(BunString),
+    InvalidUrl(BunString),
+    WrongScheme(BunString),
+    HasFragment(BunString),
+    NoUnixSocketPath(BunString),
+}
+
+impl Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WrongProtocol(protocol) => write!(
+                f,
+                "Wrong protocol for WebSocket '{}'",
+                escape_protocol(protocol)
+            ),
+            Self::DuplicateProtocol(protocol) => write!(
+                f,
+                "WebSocket protocols contain duplicates: '{}'",
+                escape_protocol(protocol)
+            ),
+            Self::InvalidProxyUrl(url) => write!(f, "Invalid proxy URL: {}", Shortened(url)),
+            Self::UnsupportedProxyProtocol(protocol) => write!(
+                f,
+                "Unsupported proxy protocol \"{protocol}\" (expected \"http\" or \"https\")"
+            ),
+            Self::InvalidUrl(url) => write!(f, "Invalid url for WebSocket {}", Shortened(url)),
+            Self::WrongScheme(url) => {
+                write!(f, "Wrong url scheme for WebSocket {}", Shortened(url))
+            }
+            Self::HasFragment(url) => write!(f, "URL has fragment component {}", Shortened(url)),
+            Self::NoUnixSocketPath(url) => write!(
+                f,
+                "Invalid url for WebSocket {} (missing unix socket path)",
+                Shortened(url)
+            ),
+        }
+    }
+}
 
 const MAX_QUOTED: usize = 1024;
 
@@ -55,16 +96,12 @@ fn is_token(text: &BunString) -> bool {
 
 fn validate_protocols(protocols: &[BunString]) -> Result<(), Refusal> {
     if let Some(wrong) = protocols.iter().find(|it| !is_token(it)) {
-        let wrong = escape_protocol(wrong);
-        return Err(format!("Wrong protocol for WebSocket '{wrong}'"));
+        return Err(Refusal::WrongProtocol(wrong.clone()));
     }
     let mut seen = CaseInsensitiveAsciiStringArrayHashMap::<()>::default();
     for protocol in protocols {
         if seen.insert(&protocol.to_utf8(), ()).is_some() {
-            let protocol = escape_protocol(protocol);
-            return Err(format!(
-                "WebSocket protocols contain duplicates: '{protocol}'"
-            ));
+            return Err(Refusal::DuplicateProtocol(protocol.clone()));
         }
     }
     Ok(())
@@ -120,7 +157,7 @@ pub(super) struct Proxy {
 impl Proxy {
     pub(super) fn new(url: &BunString, tls: Option<TlsOptions>) -> Result<Self, Refusal> {
         let Some(url) = Parsed::from_string(url) else {
-            return Err(format!("Invalid proxy URL: {}", Shortened(url)));
+            return Err(Refusal::InvalidProxyUrl(url.clone()));
         };
         let protocol = url.protocol();
         let scheme = if protocol.eq_ascii(b"https") {
@@ -128,9 +165,8 @@ impl Proxy {
         } else if protocol.eq_ascii(b"http") {
             HttpScheme::Http
         } else {
-            return Err(format!(
-                "Unsupported proxy protocol \"{protocol}\" (expected \"http\" or \"https\")"
-            ));
+            let protocol = BunString::clone(&StringView::from_encoded(protocol));
+            return Err(Refusal::UnsupportedProxyProtocol(protocol));
         };
         Ok(Self {
             host: url.host().to_owned_slice(),
@@ -160,26 +196,23 @@ impl Target {
         validates_protocols: bool,
     ) -> Result<Self, Refusal> {
         let Some(mut url) = Parsed::from_string(url) else {
-            return Err(format!("Invalid url for WebSocket {}", Shortened(url)));
+            return Err(Refusal::InvalidUrl(url.clone()));
         };
         if url.protocol().eq_ascii(b"http") {
             url.set_protocol(EncodedSlice::latin1(b"ws"));
         } else if url.protocol().eq_ascii(b"https") {
             url.set_protocol(EncodedSlice::latin1(b"wss"));
         }
-        let refuse = |before: &str, after: &str| {
-            let url = without_credentials(&url);
-            Err(format!("{before} {}{after}", Shortened(&url)))
-        };
+        let refuse = |refusal: fn(BunString) -> Refusal| Err(refusal(without_credentials(&url)));
         let (scheme, is_unix) = match &*url.protocol().to_utf8() {
             b"ws" => (HttpScheme::Http, false),
             b"wss" => (HttpScheme::Https, false),
             b"ws+unix" => (HttpScheme::Http, true),
             b"wss+unix" => (HttpScheme::Https, true),
-            _ => return refuse("Wrong url scheme for WebSocket", ""),
+            _ => return refuse(Refusal::WrongScheme),
         };
         if url.has_fragment_identifier() {
-            return refuse("URL has fragment component", "");
+            return refuse(Refusal::HasFragment);
         }
         if validates_protocols {
             validate_protocols(protocols)?;
@@ -193,7 +226,7 @@ impl Target {
             None => (Some(path.to_vec()), &b""[..]),
         };
         if unix_socket_path.as_ref().is_some_and(Vec::is_empty) {
-            return refuse("Invalid url for WebSocket", " (missing unix socket path)");
+            return refuse(Refusal::NoUnixSocketPath);
         }
         let slash: &[u8] = if path.starts_with(b"/") { b"" } else { b"/" };
         let query = url.query_with_leading_question_mark().to_utf8();

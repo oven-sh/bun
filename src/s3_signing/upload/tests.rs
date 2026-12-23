@@ -6,10 +6,7 @@ const OPTIONS: Options = Options {
     part_size: 4,
     retry: 0,
 };
-const ERROR: S3Error<'static> = S3Error {
-    code: b"E",
-    message: b"m",
-};
+const ERROR: S3Error<'static> = S3Error::Aborted;
 const CAN_COMMIT: bool = true;
 
 fn with_queue(queue_size: u8) -> Upload {
@@ -400,7 +397,7 @@ fn an_upload_id_that_is_not_safe_in_a_query_fails_the_upload() {
         upload.write(b"aaaa");
         let create = ready(&mut upload).remove(0);
         let step = upload.on_success(create, reply);
-        assert_eq!(step, Step::Failed(NO_UPLOAD_ID, None));
+        assert_eq!(step, Step::Failed(S3Error::NoUploadId, None));
     }
     assert!(UploadId::parse(&[b'x'; UploadId::MAX_LEN]).is_some());
 }

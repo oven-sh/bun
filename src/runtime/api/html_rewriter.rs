@@ -10,7 +10,7 @@ use bun_jsc::{
     JSPromise, JSValue, JsCell, JsRef, JsResult, SystemError, bun_string_jsc,
 };
 
-use bun_bundler::HTMLScanner::{OutputBuffer, OutputSink};
+use bun_bundler::HTMLScanner::{OutputBuffer, OutputSink, RewriterStopped};
 use bun_collections::ByteVecExt;
 use bun_collections::smallvec::SmallVec;
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, JsWrapper};
@@ -437,8 +437,8 @@ impl RewriterPipe {
             }
         }
         if !vm_stopped {
-            self.fail(webcore::body::ValueError::Message(BunString::static_(
-                "HTMLRewriter content handler returned a Promise that will never settle",
+            self.fail_with(self.global.create_error_instance(format_args!(
+                "HTMLRewriter content handler returned a Promise that will never settle"
             )));
         }
     }
@@ -1075,10 +1075,10 @@ impl RewriterPipe {
                 });
                 self.begin_suspension();
                 if self.output_buffer.is_incomplete.get() {
-                    let message = MemoryLimitExceededError.to_string();
-                    self.fail(webcore::body::ValueError::Message(BunString::clone_utf8(
-                        message.as_bytes(),
-                    )));
+                    self.fail_with(
+                        self.global
+                            .create_error_instance(format_args!("{MemoryLimitExceededError}")),
+                    );
                 }
             }
             (e, _) => self.on_rewriting_error(&e),
@@ -1240,14 +1240,9 @@ impl RewriterPipe {
             );
         }
 
-        self.fail(match captured {
-            Some(err) => {
-                webcore::body::ValueError::JSValue(jsc::strong::Optional::create(err, &self.global))
-            }
-            None => {
-                webcore::body::ValueError::Message(BunString::clone_utf8(e.to_string().as_bytes()))
-            }
-        });
+        self.fail_with(
+            captured.unwrap_or_else(|| self.global.create_error_instance(format_args!("{e}"))),
+        );
     }
 
     /// The slot only roots the promise until its reaction is attached: a dead one has to be collectible.
@@ -1294,6 +1289,12 @@ impl RewriterPipe {
             }
             state => self.state.set(state),
         }
+    }
+
+    fn fail_with(&self, err: JSValue) {
+        self.fail(webcore::body::ValueError::JSValue(
+            jsc::strong::Optional::create(err, &self.global),
+        ));
     }
 
     fn fail(&self, mut err: webcore::body::ValueError) {
@@ -1429,9 +1430,7 @@ pub(crate) fn on_handler_reject(
         return Ok(());
     };
     pipe.state.set(State::Done);
-    pipe.fail(webcore::body::ValueError::JSValue(
-        jsc::strong::Optional::create(reason.to_js(), global),
-    ));
+    pipe.fail_with(reason.to_js());
     if global.has_exception() {
         return Err(jsc::JsError::Thrown);
     }
@@ -1660,7 +1659,7 @@ impl Drop for LentUnit {
 /// The message reaches JS when no error was recorded.
 #[cold]
 fn stopped() -> lol_html::HandlerResult {
-    Err("The rewriter has been stopped.".into())
+    Err(RewriterStopped.into())
 }
 
 impl RewriterPipe {

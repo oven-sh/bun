@@ -57,7 +57,7 @@ fn __bun_read_blob(
 ) -> Result<Option<JSValue>, AllocError> {
     // SAFETY: it allocates, and may look at a file.
     match blob::on_structured_clone_deserialize(unsafe { heap.global() }, from) {
-        Err(error) if error.name() == "OutOfMemory" => Err(AllocError),
+        Err(crate::Error::Alloc(error)) => Err(error),
         result => Ok(result.ok()),
     }
 }

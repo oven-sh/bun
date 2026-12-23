@@ -1263,9 +1263,7 @@ impl FetchTasklet {
         let fail = progress.result.fail.unwrap();
 
         if fail == http::Error::RequestBodyNotReusable {
-            return BodyValueError::TypeError(BunString::static_(
-                "Request body is a ReadableStream and cannot be replayed for this redirect",
-            ));
+            return BodyValueError::RequestBodyNotReusable;
         }
 
         if fail == http::Error::ProxyConnectFailed {

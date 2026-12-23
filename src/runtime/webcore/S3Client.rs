@@ -10,6 +10,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{ConsoleFormatter, ErrorCode, JSGlobalObject, JSValue, JsResult};
 
 use super::s3_file as S3File;
+use super::s3_file::NoTarget;
 
 bun_core::declare_scope!(S3Client, visible);
 
@@ -81,11 +82,18 @@ impl S3CredentialsExt for S3Credentials {
     }
 }
 
-/// `presign`/`exists`/`size`/`stat` report `undefined` as `MISSING_ARGS` and any other non-path as invalid; `unlink` reports both as `MISSING_ARGS`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
 enum MissingPathError {
-    MissingOrInvalid,
-    AlwaysMissingArgs,
+    #[error("Expected a path to presign")]
+    Presign,
+    #[error("Expected a path to check if it exists")]
+    Exists,
+    #[error("Expected a path to check the size of")]
+    Size,
+    #[error("Expected a path to check the stat of")]
+    Stat,
+    #[error("Expected a path to unlink")]
+    Unlink,
 }
 
 #[inline]
@@ -355,27 +363,20 @@ impl S3Client {
         )
     }
 
-    /// `verb` completes the "Expected a path to {verb}" error message.
     fn blob_for_path(
         &self,
         global: &JSGlobalObject,
         path: JSValue,
         options: Option<JSValue>,
-        verb: &str,
-        missing_path: MissingPathError,
+        error: MissingPathError,
     ) -> JsResult<crate::webcore::blob::Blob> {
         let Some(path) = path_from_js(global, path)? else {
-            return Err(match missing_path {
-                MissingPathError::MissingOrInvalid if !path.is_undefined() => {
-                    global.throw_invalid_arguments(format_args!("Expected a path to {verb}"))
-                }
-                _ => global
-                    .err(
-                        ErrorCode::MISSING_ARGS,
-                        format_args!("Expected a path to {verb}"),
-                    )
-                    .throw(),
-            });
+            if path.is_undefined() || error == MissingPathError::Unlink {
+                return Err(global
+                    .err(ErrorCode::MISSING_ARGS, format_args!("{error}"))
+                    .throw());
+            }
+            return Err(global.throw_invalid_arguments(format_args!("{error}")));
         };
         self.construct_blob(global, path, options)
     }
@@ -405,13 +406,7 @@ impl S3Client {
     pub(crate) fn presign(&self, cx: &mut JsScope<'_>, args: &[JsLocal<'_>]) -> JsResult<JSValue> {
         let global = cx.global();
         let (path, options) = presign_args(args);
-        let blob = self.blob_for_path(
-            global,
-            path,
-            options,
-            "presign",
-            MissingPathError::MissingOrInvalid,
-        )?;
+        let blob = self.blob_for_path(global, path, options, MissingPathError::Presign)?;
         S3File::get_presign_url_from(&blob, global, options)
     }
 
@@ -426,8 +421,7 @@ impl S3Client {
             cx.global(),
             path.to_js(),
             opt_js(options.to_js()),
-            "check if it exists",
-            MissingPathError::MissingOrInvalid,
+            MissingPathError::Exists,
         )?;
         S3File::S3BlobStatTask::exists(&cx, &blob)
     }
@@ -443,8 +437,7 @@ impl S3Client {
             cx.global(),
             path.to_js(),
             opt_js(options.to_js()),
-            "check the size of",
-            MissingPathError::MissingOrInvalid,
+            MissingPathError::Size,
         )?;
         S3File::S3BlobStatTask::size(&cx, &mut blob)
     }
@@ -460,8 +453,7 @@ impl S3Client {
             cx.global(),
             path.to_js(),
             opt_js(options.to_js()),
-            "check the stat of",
-            MissingPathError::MissingOrInvalid,
+            MissingPathError::Stat,
         )?;
         S3File::S3BlobStatTask::stat(&cx, &blob)
     }
@@ -548,13 +540,8 @@ impl S3Client {
     ) -> JsResult<JSValue> {
         let cx = cx.js_thread();
         let options = opt_js(options.to_js());
-        let blob = self.blob_for_path(
-            cx.global(),
-            path.to_js(),
-            options,
-            "unlink",
-            MissingPathError::AlwaysMissingArgs,
-        )?;
+        let blob =
+            self.blob_for_path(cx.global(), path.to_js(), options, MissingPathError::Unlink)?;
         let store = blob.store.get().as_ref().unwrap().clone();
         store.data.as_s3().unlink(store.clone(), &cx, options)
     }
@@ -569,8 +556,7 @@ impl S3Client {
     ) -> JsResult<JSValue> {
         let cx = cx.js_thread();
         let global = cx.global();
-        let error_message = "Expected an S3 file or a path to upload to";
-        let path_or_blob = S3File::parse_s3_path_or_blob(global, path.to_js(), error_message)?;
+        let path_or_blob = S3File::parse_s3_path_or_blob(global, path.to_js(), NoTarget::Write)?;
 
         let data = data.to_js();
         if data.is_undefined() {
@@ -583,7 +569,7 @@ impl S3Client {
         }
 
         let options = opt_js(options.to_js());
-        let blob = S3File::resolve_s3_blob(global, options, path_or_blob, error_message)?;
+        let blob = S3File::resolve_s3_blob(global, options, path_or_blob, NoTarget::Write)?;
         let mut blob_internal = crate::webcore::node_types::PathOrBlob::Blob(blob);
         crate::webcore::blob::write_file_internal(
             &cx,
@@ -600,12 +586,7 @@ impl S3Client {
     pub(crate) fn static_presign(cx: &mut JsScope<'_>, args: &[JsLocal<'_>]) -> JsResult<JSValue> {
         let global = cx.global();
         let (path, options) = presign_args(args);
-        let blob = S3File::s3_blob_from_js(
-            global,
-            path,
-            options,
-            "Expected an S3 file or a path to presign",
-        )?;
+        let blob = S3File::s3_blob_from_js(global, path, options, NoTarget::Presign)?;
         S3File::get_presign_url_from(&blob, global, options)
     }
 
@@ -619,7 +600,7 @@ impl S3Client {
             cx.global(),
             path.to_js(),
             opt_js(options.to_js()),
-            "Expected an S3 file or a path to check if it exists",
+            NoTarget::Exists,
         )?;
         S3File::S3BlobStatTask::exists(&cx, &blob)
     }
@@ -631,12 +612,11 @@ impl S3Client {
     ) -> JsResult<JSValue> {
         let cx = cx.js_thread();
         let global = cx.global();
-        let error_message = "Expected an S3 file or a path to get the size of";
-        let mut blob = match S3File::parse_s3_path_or_blob(global, path.to_js(), error_message)? {
+        let mut blob = match S3File::parse_s3_path_or_blob(global, path.to_js(), NoTarget::Size)? {
             crate::webcore::node_types::PathOrBlob::Blob(blob) => {
                 return Ok(JSValue::js_number(blob.get_size()));
             }
-            path => S3File::resolve_s3_blob(global, opt_js(options.to_js()), path, error_message)?,
+            path => S3File::resolve_s3_blob(global, opt_js(options.to_js()), path, NoTarget::Size)?,
         };
         S3File::S3BlobStatTask::size(&cx, &mut blob)
     }
@@ -648,12 +628,7 @@ impl S3Client {
     ) -> JsResult<JSValue> {
         let cx = cx.js_thread();
         let options = opt_js(options.to_js());
-        let blob = S3File::s3_blob_from_js(
-            cx.global(),
-            path.to_js(),
-            options,
-            "Expected an S3 file or a path to delete",
-        )?;
+        let blob = S3File::s3_blob_from_js(cx.global(), path.to_js(), options, NoTarget::Unlink)?;
         let store = blob.store.get().as_ref().unwrap().clone();
         store.data.as_s3().unlink(store.clone(), &cx, options)
     }
@@ -681,7 +656,7 @@ impl S3Client {
             cx.global(),
             path.to_js(),
             opt_js(options.to_js()),
-            "Expected an S3 file or a path to get the size of",
+            NoTarget::Size,
         )?;
         S3File::S3BlobStatTask::stat(&cx, &blob)
     }

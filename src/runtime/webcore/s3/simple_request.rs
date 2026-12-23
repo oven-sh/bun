@@ -14,12 +14,11 @@ use bun_jsc::virtual_machine::VirtualMachine;
 use bun_ptr::{AliasableBox, RefPtr, Unique, UniqueMut};
 use bun_s3_signing::acl::ACL;
 use bun_s3_signing::credentials::{S3Credentials, SignOptions, SignResult};
-use bun_s3_signing::error::{ErrorCodeAndMessage, S3Error};
+use bun_s3_signing::error::S3Error;
 use bun_s3_signing::storage_class::StorageClass;
-use bun_s3_signing::upload::{NO_UPLOAD_ID, Request};
+use bun_s3_signing::upload::Request;
 use bun_url::URL;
 
-use crate::webcore::s3::client::error_jsc::sign_error_code_and_message;
 use crate::webcore::s3::multipart::NetworkSink;
 use crate::webcore::s3::{list_objects, xml_response};
 
@@ -212,7 +211,7 @@ impl BoxedTask for RefusedRequest {
 impl RefusedRequest {
     pub(crate) fn run(self) -> bun_jsc::JsResult<()> {
         let _context = VirtualMachine::get().enter_context(self.context);
-        self.callback.fail(self.error.code, self.error.message)
+        self.callback.fail(self.error)
     }
 }
 
@@ -242,12 +241,11 @@ impl Callback {
             | Callback::Download(_)
             | Callback::Upload(_)
             | Callback::Delete(_)
-            | Callback::ListObjects(_) => self.fail(error.code, error.message),
+            | Callback::ListObjects(_) => self.fail(error),
         }
     }
 
-    fn fail(self, code: &[u8], message: &[u8]) -> bun_jsc::JsResult<()> {
-        let err = S3Error { code, message };
+    fn fail(self, err: S3Error<'_>) -> bun_jsc::JsResult<()> {
         match self {
             Callback::Upload(callback) => callback(S3UploadResult::Failure(err)),
             Callback::Download(callback) => callback(S3DownloadResult::Failure(err)),
@@ -258,14 +256,13 @@ impl Callback {
         }
     }
 
-    fn not_found(self, code: &[u8], message: &[u8]) -> bun_jsc::JsResult<()> {
-        let err = S3Error { code, message };
+    fn not_found(self, err: S3Error<'_>) -> bun_jsc::JsResult<()> {
         match self {
             Callback::Download(callback) => callback(S3DownloadResult::NotFound(err)),
             Callback::Stat(callback) => callback(S3StatResult::NotFound(err)),
             Callback::Delete(callback) => callback(S3DeleteResult::NotFound(err)),
             Callback::ListObjects(callback) => callback(S3ListObjectsResult::NotFound(err)),
-            _ => self.fail(code, message),
+            _ => self.fail(err),
         }
     }
 }
@@ -280,38 +277,20 @@ enum ErrorType {
 
 impl HttpThreadState {
     fn error_with_body(&self, callback: Callback, error_type: ErrorType) -> bun_jsc::JsResult<()> {
-        let mut code: &[u8] = b"UnknownError";
-        let mut message: &[u8] = b"an unexpected error has occurred";
-        let mut has_error_code = false;
         let parsed;
-        if let Some(err) = self.result.fail {
-            code = err.name().as_bytes();
-            has_error_code = true;
+        let err = if let Some(err) = self.result.fail {
+            S3Error::Http(err)
         } else {
-            let bytes = self.body.list.as_slice();
-            if !bytes.is_empty() {
-                message = bytes;
-                parsed = xml_response::parse_error(bytes);
-                if let Some(error) = &parsed {
-                    if let Some(body_code) = error.code.as_deref() {
-                        code = body_code;
-                        has_error_code = true;
-                    }
-                    if let Some(body_message) = error.message.as_deref() {
-                        message = body_message;
-                    }
-                }
-            }
-        }
+            parsed = xml_response::parse_error(&self.body.list);
+            xml_response::server_error(&self.body.list, parsed.as_ref())
+        };
 
-        if error_type == ErrorType::NotFound {
-            if !has_error_code {
-                code = b"NoSuchKey";
-                message = b"The specified key does not exist.";
+        match (error_type, err) {
+            (ErrorType::NotFound, S3Error::Server { code: None, .. }) => {
+                callback.not_found(S3Error::NoSuchKey)
             }
-            callback.not_found(code, message)
-        } else {
-            callback.fail(code, message)
+            (ErrorType::NotFound, err) => callback.not_found(err),
+            (ErrorType::Failure, err) => callback.fail(err),
         }
     }
 
@@ -324,17 +303,7 @@ impl HttpThreadState {
         if (parsed.is_none() && status == 200) || status == 206 {
             return None;
         }
-        let mut code: &[u8] = b"UnknownError";
-        let mut message: &[u8] = b"an unexpected error has occurred";
-        let bytes = self.body.list.as_slice();
-        if !bytes.is_empty() {
-            message = bytes;
-        }
-        if let Some(error) = parsed {
-            code = error.code.as_deref().unwrap_or(code);
-            message = error.message.as_deref().unwrap_or(message);
-        }
-        Some(S3Error { code, message })
+        Some(xml_response::server_error(&self.body.list, parsed))
     }
 }
 
@@ -370,10 +339,7 @@ impl S3HttpSimpleTask {
                 let result = match list_objects::parse_s3_list_objects_result(body) {
                     Some(listing) => S3ListObjectsResult::Success(Box::new(listing)),
                     // Half a listing is worse than none: S3 emits keys with control characters as is.
-                    None => S3ListObjectsResult::Failure(S3Error {
-                        code: b"InvalidResponse",
-                        message: b"ListObjectsV2 response is not a well-formed <ListBucketResult> document (if keys can contain control characters, pass encodingType: \"url\")",
-                    }),
+                    None => S3ListObjectsResult::Failure(S3Error::MalformedListing),
                 };
                 callback(result)
             }
@@ -395,7 +361,7 @@ impl S3HttpSimpleTask {
                 if xml_response::parse_error(&http_state.body.list)
                     .is_none_or(|error| error.code.is_none()) =>
             {
-                sink.on_reply(Request::Create, Err(NO_UPLOAD_ID))
+                sink.on_reply(Request::Create, Err(S3Error::NoUploadId))
             }
             (Callback::Sink(sink, request @ (Request::Part(..) | Request::Commit(..))), status) => {
                 let parsed = xml_response::parse_error(&http_state.body.list);
@@ -527,12 +493,6 @@ pub(crate) fn nothing_new_leaves(context: &bun_jsc::ScriptExecutionContext) -> b
     !VirtualMachine::get().script_allowed() || context.is_stopped()
 }
 
-/// What the completion of such a request is told.
-pub(crate) const NOTHING_NEW_LEAVES: S3Error<'static> = S3Error {
-    code: b"ERR_S3_VM_SHUTDOWN",
-    message: b"The JavaScript VM that owns this request is shutting down",
-};
-
 #[inline(never)]
 pub(crate) fn execute_simple_s3_request(
     this: &S3Credentials,
@@ -547,7 +507,7 @@ pub(crate) fn execute_simple_s3_request(
     // completion is released as for a failure, which is reported to nobody.
     if nothing_new_leaves(context) {
         drop(options.range);
-        return callback.refuse(context, NOTHING_NEW_LEAVES);
+        return callback.refuse(context, S3Error::VmShutdown);
     }
     let result = match this.sign_request::<false>(
         &SignOptions {
@@ -569,9 +529,7 @@ pub(crate) fn execute_simple_s3_request(
         Err(sign_err) => {
             // options.range drops here automatically
             drop(options.range);
-            let ErrorCodeAndMessage { code, message } =
-                sign_error_code_and_message(sign_err.into());
-            return callback.refuse(context, S3Error { code, message });
+            return callback.refuse(context, S3Error::Sign(sign_err.into()));
         }
     };
 

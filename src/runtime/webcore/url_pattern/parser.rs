@@ -302,9 +302,7 @@ impl<'i> Parser<'_, 'i> {
     fn consume_required(&mut self, kind: TokenType) -> Result<(), PatternError> {
         match self.try_consume(kind) {
             Some(_) => Ok(()),
-            None => Err(PatternError::Type(
-                "Null token was produced when consuming a required token.",
-            )),
+            None => Err(PatternError::MissingToken),
         }
     }
 
@@ -346,9 +344,7 @@ impl<'i> Parser<'_, 'i> {
         if let Some(name) = name.map(|name| self.value(name).byte_slice())
             && (self.parts.group_names()).any(|other| other.byte_slice() == name)
         {
-            return Err(PatternError::Type(
-                "Duplicate name token produced when adding to parser part list.",
-            ));
+            return Err(PatternError::DuplicateName);
         }
 
         let prefix = self.add_canonical_text(prefix)?;

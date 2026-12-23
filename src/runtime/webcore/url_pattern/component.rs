@@ -36,9 +36,7 @@ impl<'a> Component<'a> {
         };
         let reg_exp = heap
             .create_reg_exp(&parts.to_regexp()?, flags)
-            .ok_or(PatternError::Type(
-                "Unable to create RegExp object regular expression from provided URLPattern string.",
-            ))?;
+            .ok_or(PatternError::InvalidRegExp)?;
         let pattern = parts.to_pattern_string()?;
         for name in parts.group_names() {
             group_names.push(allocated(String::clone(&StringView::from_encoded(name)))?);

@@ -5,6 +5,7 @@
 use bun_ast::E;
 use bun_ast::expr::Data;
 use bun_parsers::xml::{self, XML};
+use bun_s3_signing::error::S3Error;
 
 /// One element of a parsed response.
 #[derive(Clone, Copy)]
@@ -141,4 +142,14 @@ pub(crate) fn parse_error(body: &[u8]) -> Option<ErrorBody> {
         })
     })
     .flatten()
+}
+
+/// `parsed` is `parse_error(body)`.
+pub(crate) fn server_error<'a>(body: &'a [u8], parsed: Option<&'a ErrorBody>) -> S3Error<'a> {
+    S3Error::Server {
+        code: parsed.and_then(|error| error.code.as_deref()),
+        message: parsed
+            .and_then(|error| error.message.as_deref())
+            .unwrap_or(body),
+    }
 }

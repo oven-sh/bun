@@ -42,6 +42,8 @@ class SourceMirror {
     };
     const strategy = strategyFor(this.#isOfFeed ? 0 : source.limit, source.size, this.#sizes);
     this.real = constructInEngine(ReadableStream, ReadableStream, [steps, strategy]);
+    if (source.origin || source.feed?.statusOfFile)
+      $prelude.engine("beforeWrite", this.real, () => (source.origin?.showFailure(), source.origin?.descriptor?.()));
     const fail = error => source.state === OPEN && source.fail(error);
     if (source.state === OPEN) upon($prelude.engine("endingOfStream", this.real), () => source.finish(), fail);
     (this.#poll(), this.update(), this.end());

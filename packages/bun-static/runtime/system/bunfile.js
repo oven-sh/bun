@@ -235,15 +235,19 @@ function piecesOfFile(fd, size, at, limit) {
       error => (close(), callback(null, error)),
     );
   }
+  const descriptor = () => guard.release && fd;
   /** Bun reads as soon as the stream has a reader. */
   const tryToRead = () =>
     guard.release && !reading && limit && at !== null && binding.readSync(fd, new Uint8Array(1), 0, 1, at);
-  return { pull, close, tryToRead, status: () => guard.release && new Store(fd).status() };
+  return { pull, close, tryToRead, descriptor, status: () => guard.release && new Store(fd).status() };
 }
 /** The origin of their stream. */
 class OpenFile {
   constructor(source, pieces) {
     [this.source, this.pieces] = [source, pieces];
+  }
+  descriptor() {
+    return this.pieces.descriptor();
   }
   showFailure() {
     try {

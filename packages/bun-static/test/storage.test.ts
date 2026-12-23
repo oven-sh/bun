@@ -148,6 +148,22 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     );
   });
 
+  test("the engine's Bun.write leaves its destination alone if a static stream has failed or reads it", async () => {
+    await expectOutput(
+      `import fs from "node:fs";
+      const write = (0, eval)(process.env.CODE);
+      fs.writeFileSync("file", Buffer.alloc(3e6));
+      const begun = Bun.file("file").stream();
+      for await (const _ of begun.values({ preventCancel: true })) break;
+      const unreadable = Bun.file(fs.openSync("other", "w")).stream();
+      unreadable.getReader().releaseLock();
+      await new Promise(setImmediate);
+      for (const stream of [begun, unreadable]) console.log(await write(stream), fs.statSync("file").size);`,
+      "ERR_INVALID_STATE 3000000\nEBADF 3000000\n",
+      { CODE: "stream => Bun.write('file', stream).catch(error => error.code)" },
+    );
+  });
+
   test("an empty slice crosses with its store", async () => {
     await expectOutput(`console.log((await new Bun.Archive(new Blob(["abc"]).slice(1, 1)).bytes()).length);`, "0\n");
   });

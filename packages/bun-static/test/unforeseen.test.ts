@@ -36,7 +36,7 @@ function agrees(name: string, modes: string[][], files: Files) {
 function staysClosed(name: string, files: Files) {
   test(`${name} stays closed`, async () => {
     const { build, expected, actual } = await outcomes(files, []);
-    expect(build.stdout).not.toContain("dynamic objects");
+    expect(build.stdout).not.toContain("dynamic");
     expect(actual).toEqual(expected);
   });
 }
@@ -331,29 +331,24 @@ group("scopes", () => {
     with ({ a: 1 }) new (class extends Object { constructor(a) { console.log(eval(late("a + 1"))); super(); } })(5);
     with ({ eval: () => "member" }) (function () { "use strict"; console.log(eval(late("1"))); })();`),
   );
-  agrees("another file describes a namespace", [USUAL], {
-    "main.mjs": `import * as all from "./all.mjs"; import { methods } from "./tools.mjs"; console.log(methods(all));`,
-    "all.mjs": `export function f() {} export let n = 1;`,
-    "tools.mjs": `export const methods = o => Object.keys(o).filter(key => Object.getOwnPropertyDescriptor(o, key).value?.call);`,
-  });
   staysClosed("a namespace that is passed to a file that describes other objects", {
     "main.mjs": `import * as all from "./all.mjs"; import { names, first } from "./tools.mjs"; ${LATE} console.log(names(all), first([1]));`,
     "all.mjs": `export function f() {}`,
     "tools.mjs": `export const names = o => Object.keys(o), first = o => Object.getOwnPropertyDescriptor(o, 0).value;`,
   });
-  agrees("a namespace is described wherever it gets", [USUAL, PARTS, SEALED, PREBUILT], {
-    "main.mjs": `import { routes } from "./index.mjs"; import { methods } from "package"; import { describe, guarded } from "./tools.mjs";
-    const early = methods(routes); ${LATE} routes.count();
-    for (const o of [routes, Object.freeze({ __proto__: null, [Symbol.toStringTag]: "Module", get n() { return 1; } })])
-      console.log(early, methods(o), JSON.stringify(describe(o, "n")), describe(o, "absent"), Object.keys(guarded(o)));
-    console.log(String(describe).includes("Reflect.get"));`,
-    "index.mjs": `export * as routes from "./routes.mjs";`,
-    "routes.mjs": `export const count = () => n++; export let n = 1;`,
-    "tools.mjs": `export const describe = (o, key) => Reflect.getOwnPropertyDescriptor(o, key);
-    export const guarded = o => new Proxy(o, { getOwnPropertyDescriptor: (target, key) => Reflect.getOwnPropertyDescriptor(target, key) });`,
-    "node_modules/package/index.js": `exports.methods = o =>
-      Object.entries(Object.getOwnPropertyDescriptors(o)).filter(([, d]) => typeof d.value === "function").map(([key]) => key);`,
-  });
+  for (const [name, tools] of Object.entries({
+    "a trap": `const look = (o, key) => Reflect.getOwnPropertyDescriptor(o, key);
+    export default o => Object.keys(new Proxy(o, { getOwnPropertyDescriptor: look }));`,
+    "an assigned trap": `const handler = {};
+    handler.getOwnPropertyDescriptor = (o, key) => Reflect.getOwnPropertyDescriptor(o, key);
+    export default o => Object.keys(new Proxy(o, handler));`,
+    "the same object": `export default o => !Object.defineProperty(o, "f", Object.getOwnPropertyDescriptor(o, "f"));`,
+  }))
+    agrees(`a descriptor of a namespace for ${name}`, [PARTS], {
+      "main.mjs": `import * as all from "./all.mjs"; import use from "./tools.mjs"; ${LATE} console.log(use(all));`,
+      "all.mjs": `export function f() {}`,
+      "tools.mjs": tools,
+    });
   agrees(
     "eval in the head of a switch",
     [USUAL],

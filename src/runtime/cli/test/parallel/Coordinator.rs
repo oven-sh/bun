@@ -158,11 +158,11 @@ pub(crate) struct FileTestRecords {
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 pub(crate) enum Unfinished {
     #[error("interrupted while still running")]
-    Interrupted,
+    Interrupted { ran_ms: i64 },
     #[error("interrupted before it started")]
     InterruptedInQueue,
     #[error("worker process crashed before reporting results")]
-    WorkerCrashed,
+    WorkerCrashed { ran_ms: i64 },
     #[error("aborted: sibling worker panicked")]
     SiblingPanicked,
     #[error("aborted: worker panicked")]
@@ -178,8 +178,8 @@ pub(crate) enum Unfinished {
 impl Unfinished {
     pub(crate) fn test_name(self) -> &'static [u8] {
         match self {
-            Self::Interrupted => b"(interrupted)",
-            Self::WorkerCrashed => b"(worker crashed)",
+            Self::Interrupted { .. } => b"(interrupted)",
+            Self::WorkerCrashed { .. } => b"(worker crashed)",
             _ => b"(aborted)",
         }
     }
@@ -273,7 +273,7 @@ impl<'a> Coordinator<'a> {
             .map(|(file, since_ms)| (file, now - since_ms))
             .collect();
         for &(file, ran_ms) in &running {
-            self.count_unfinished(file, Unfinished::Interrupted, Some(ran_ms));
+            self.count_unfinished(file, Unfinished::Interrupted { ran_ms });
         }
         for file in self.schedule.queued() {
             if let Some(records) = self.test_records.get_mut(file) {
@@ -631,7 +631,7 @@ impl<'a> Coordinator<'a> {
                         self.print_unfinished(file, format_args!("worker crashed: {status}"));
                     }
                     let ran_ms = bun_core::time::milli_timestamp() - since_ms;
-                    self.count_unfinished(file, Unfinished::WorkerCrashed, Some(ran_ms));
+                    self.count_unfinished(file, Unfinished::WorkerCrashed { ran_ms });
                     self.bail_out_if_due();
                 }
                 Output::flush();
@@ -705,19 +705,21 @@ impl<'a> Coordinator<'a> {
         );
     }
 
-    fn count_unfinished(&mut self, file_idx: usize, reason: Unfinished, ran_ms: Option<i64>) {
+    fn count_unfinished(&mut self, file_idx: usize, reason: Unfinished) {
         self.reporter.count_failed_file();
         if let Some(file) = self.test_records.get_mut(file_idx) {
             file.unfinished = Some(reason);
-            if let Some(ms) = ran_ms {
-                file.ran_until_now(u64::try_from(ms).unwrap_or(0) * bun_core::time::NS_PER_MS);
+            if let Unfinished::Interrupted { ran_ms } | Unfinished::WorkerCrashed { ran_ms } =
+                reason
+            {
+                file.ran_until_now(u64::try_from(ran_ms).unwrap_or(0) * bun_core::time::NS_PER_MS);
             }
         }
     }
 
     fn abort_file(&mut self, file_idx: usize, reason: Unfinished) {
         self.print_unfinished(file_idx, format_args!("{reason}"));
-        self.count_unfinished(file_idx, reason, None);
+        self.count_unfinished(file_idx, reason);
     }
 
     /// Ends the run at once, also after `--bail`, so that what the crash printed is the last output that matters.

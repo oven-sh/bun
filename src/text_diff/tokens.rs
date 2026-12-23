@@ -5,8 +5,8 @@
 //! match, so whatever cannot change it is left out of the search: the common head, most of the common tail, and tokens
 //! that only one side has.
 //!
-//! Lines are first searched as text (`follow`). Other tokens, and lines if that gives up, get a number each
-//! ([`diff_ids`]). Past the limits on work the script can be longer than the shortest.
+//! Texts are first searched as they are (`follow`). If that gives up, their tokens get a number each ([`diff_ids`]).
+//! Past the limits on work the script can be longer than the shortest.
 
 use core::cmp::Ordering;
 
@@ -18,7 +18,7 @@ use bun_core::{EncodedSlice, slice_as_bytes};
 use bun_wyhash::Wyhash;
 
 use crate::bit_rows::{Matches, diff_short};
-use crate::lines::{Followed, Lines, follow};
+use crate::follow::{Followed, Lines, Text, Tokens, Units, follow};
 use crate::patch::trim;
 use crate::{EMPTY, Elem, Hunk, Interner, Key, MAX_LEN, diff_shared_tokens, search_bounded};
 
@@ -114,7 +114,7 @@ fn common_suffix_across(latin1: &[u8], utf16: &[u16]) -> usize {
 }
 
 #[inline(always)]
-fn common_prefix<A: Unit, B: Unit>(a: &[A], b: &[B]) -> usize {
+pub(crate) fn common_prefix<A: Unit, B: Unit>(a: &[A], b: &[B]) -> usize {
     #[inline(always)]
     fn of_one_width<T: Unit>(a: &[T], b: &[T]) -> usize {
         // `memcmp` is the fastest way through a long head.
@@ -360,12 +360,20 @@ impl Split {
 
     /// `from`, and where each code point of `text[from..to]` ends.
     fn char_offsets<T: Unit>(text: &[T], from: usize, to: usize) -> Vec<u32> {
-        let mut offsets = Vec::with_capacity(16);
+        const BLOCK: usize = 32;
+        let mut offsets = Vec::with_capacity(to - from + 16);
         offsets.push(from as u32);
         let mut at = from;
         while at < to {
-            at = Split::Chars.end(text, at);
-            offsets.push(at as u32);
+            let end = to.min(at + BLOCK);
+            if !has_high_surrogate(&text[at..end]) {
+                offsets.extend(at as u32 + 1..end as u32 + 1);
+                at = end;
+            }
+            while at < end {
+                at = Split::Chars.end(text, at);
+                offsets.push(at as u32);
+            }
         }
         offsets
     }
@@ -391,13 +399,20 @@ impl Split {
         offsets
     }
 
-    fn offsets(self, text: CodeUnits<'_>, from: usize, to: usize) -> Vec<u32> {
+    pub(crate) fn offsets(self, text: CodeUnits<'_>, from: usize, to: usize) -> Vec<u32> {
         as_slice!(text => match self {
             Split::Lines => Lines::new(text, from..to).offsets(),
             Split::Words => Self::word_offsets(text, from, to),
             Split::Chars => Self::char_offsets(text, from, to),
         })
     }
+}
+
+fn has_high_surrogate<T: Unit>(text: &[T]) -> bool {
+    const BLOCK: usize = 1024;
+    // A loop without an early exit is vectorized.
+    let is_in = |block: &[T]| block.iter().fold(false, |any, &unit| any | is_high(unit));
+    text.chunks(BLOCK).any(is_in)
 }
 
 /// How many surrogate pairs there are.
@@ -682,7 +697,19 @@ impl<'a, K: Token<'a>> Ids<K> {
         } else {
             let (units, _) = text[head..].as_chunks::<1>();
             ids.reserve_exact(units.len() + 8);
-            ids.extend(units.iter().map(|unit| self.intern(unit)));
+            const LATIN1_UNITS: usize = 1 << u8::BITS;
+            if size_of::<T>() == 1 && units.len() > LATIN1_UNITS {
+                let mut known = [EMPTY; LATIN1_UNITS];
+                ids.extend(units.iter().map(|unit| {
+                    let id = &mut known[unit[0].into() as usize];
+                    if *id == EMPTY {
+                        *id = self.intern(unit);
+                    }
+                    *id
+                }));
+            } else {
+                ids.extend(units.iter().map(|unit| self.intern(unit)));
+            }
         }
         ids
     }
@@ -704,29 +731,43 @@ fn diff_text(
     if end_a == head && end_b == head {
         return Some(Vec::new());
     }
+    // As a unit, a lone high surrogate would match the first half of a pair in the common tail.
     let is_unit = |text, end| match text {
         CodeUnits::U8(_) => true,
-        CodeUnits::U16(text) => count_pairs(&text[head..end]) == 0,
+        CodeUnits::U16(text) => {
+            !has_high_surrogate(&text[head..end])
+                || count_pairs(&text[head..end]) == 0 && count_pairs(&text[end..]) == 0
+        }
     };
     let before = || as_slice!(a => split.count(&a[..head]));
-    // `None` if each token is one unit. A surrogate pair then has no number, so reading the tail stops at the first.
-    let mut offsets = match split {
-        Split::Lines => {
-            let mut lines_a = as_slice!(a => Lines::new(a, head..end_a));
-            let mut lines_b = as_slice!(b => Lines::new(b, head..end_b));
-            match follow(&mut lines_a, &mut lines_b, max_edits) {
+    /// Returns from the function unless `follow` gives up.
+    macro_rules! offsets_after_following {
+        ($a:expr, $b:expr) => {{
+            let (mut a, mut b) = ($a, $b);
+            match follow(&mut a, &mut b, max_edits) {
                 Followed::Found(hunks) => {
-                    let starts = [lines_a.starts(), lines_b.starts()];
-                    return Some(edits(hunks, head, before(), Some(&starts)));
+                    let starts = a.starts().zip(b.starts()).map(<[_; 2]>::from);
+                    return Some(edits(hunks, head, before(), starts.as_ref()));
                 }
                 Followed::TooFar => return None,
-                Followed::GaveUp => Some([lines_a.offsets(), lines_b.offsets()]),
+                Followed::GaveUp => a.all_starts().zip(b.all_starts()).map(<[_; 2]>::from),
             }
-        }
-        Split::Chars if is_unit(a, end_a) && is_unit(b, end_b) => None,
-        Split::Chars | Split::Words => {
-            Some([split.offsets(a, head, end_a), split.offsets(b, head, end_b)])
-        }
+        }};
+    }
+    // `None` if each token is one unit. A surrogate pair then has no number, so reading the tail stops at the first.
+    let mut offsets = match split {
+        Split::Lines => offsets_after_following!(
+            as_slice!(a => Lines::new(a, head..end_a)),
+            as_slice!(b => Lines::new(b, head..end_b))
+        ),
+        Split::Chars if is_unit(a, end_a) && is_unit(b, end_b) => offsets_after_following!(
+            as_slice!(a => Units::new(a, head..end_a)),
+            as_slice!(b => Units::new(b, head..end_b))
+        ),
+        Split::Chars | Split::Words => offsets_after_following!(
+            Tokens::new(split, a, head..end_a),
+            Tokens::new(split, b, head..end_b)
+        ),
     };
     let tokens = match &offsets {
         Some([of_a, of_b]) => of_a.len() + of_b.len(),

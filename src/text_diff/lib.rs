@@ -23,7 +23,7 @@
 
 mod bit_rows;
 mod bits;
-mod lines;
+mod follow;
 #[cfg(test)]
 #[path = "../parsers/native_test_shims.rs"]
 mod native_test_shims;
@@ -1395,6 +1395,9 @@ fn half_match_around<T: Elem>(
     (best.0.len() * 2 >= long.len()).then_some(best)
 }
 
+/// As many marks as are compared at once.
+const UNCHANGED: [bool; 16] = [false; 16];
+
 /// Collects maximal runs of changed elements into hunks. `changed_a` and
 /// `changed_b` must have the same number of unchanged elements.
 fn hunks_from_changed<T: Elem>(
@@ -1408,8 +1411,14 @@ fn hunks_from_changed<T: Elem>(
     let (mut i, mut j) = (0usize, 0usize);
     while i < n || j < m {
         if i < n && j < m && !changed_a[i] && !changed_b[j] {
-            i += 1;
-            j += 1;
+            while changed_a[i..].starts_with(&UNCHANGED) && changed_b[j..].starts_with(&UNCHANGED) {
+                i += UNCHANGED.len();
+                j += UNCHANGED.len();
+            }
+            while i < n && j < m && !changed_a[i] && !changed_b[j] {
+                i += 1;
+                j += 1;
+            }
             continue;
         }
         let (a_lo, b_lo) = (i, j);
@@ -1710,10 +1719,17 @@ fn diff_shared_tokens(
         // The tokens that are not marked yet are the ones that were searched, in order.
         for (changed, rchanged) in [(&mut *changed_a, rchanged_a), (&mut *changed_b, rchanged_b)] {
             let mut at = 0;
-            for c in changed {
-                let survived = !*c;
-                *c |= rchanged.get(at) == Some(&true);
-                at += usize::from(survived);
+            for block in changed.chunks_mut(UNCHANGED.len()) {
+                if *block == UNCHANGED {
+                    block.copy_from_slice(&rchanged[at..at + UNCHANGED.len()]);
+                    at += UNCHANGED.len();
+                } else if *block != [true; UNCHANGED.len()] {
+                    for c in block {
+                        let survived = !*c;
+                        *c |= rchanged.get(at) == Some(&true);
+                        at += usize::from(survived);
+                    }
+                }
             }
         }
     }

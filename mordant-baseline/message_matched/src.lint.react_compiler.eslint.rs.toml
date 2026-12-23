@@ -1,2 +1,0 @@
-[bun_lint_react_compiler]
-"message_matched:src/lint/react_compiler/eslint.rs" = 18

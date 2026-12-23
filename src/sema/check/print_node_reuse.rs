@@ -1263,8 +1263,11 @@ impl<'p> Printer<'_, 'p, '_> {
             TypeNodeKind::StringLit(_) | TypeNodeKind::NumberLit(_)
                 if self.visitor == NodeVisitor::Transformer && !hir.text.is_empty() =>
             {
-                let end = self.c.end_of_type_node(file, node) as usize;
-                Node::simple(&hir.text[(pos as usize).min(end)..end])
+                let qualifiers = hir.qualifiers_of(node).iter();
+                let end_before_them = qualifiers.map(|it| it.end_of_type).min();
+                let end = end_before_them.unwrap_or_else(|| self.c.end_of_type_node(file, node));
+                let end = end as usize;
+                Node::simple(hir.text[(pos as usize).min(end)..end].trim_ascii_end())
             }
             TypeNodeKind::StringLit(value) => {
                 let quote = match hir.text.get(pos as usize) {
@@ -2080,7 +2083,7 @@ impl<'p> Printer<'_, 'p, '_> {
     /// `tryVisitTypeReference`
     fn try_visit_type_reference(&mut self, file: FileId, node: TypeNodeId) -> Option<Node> {
         let (hir, files) = (self.c.hir(file), self.c.files());
-        let TypeNodeKind::Ref { name, args } = hir[node].kind else {
+        let TypeNodeKind::Ref { name, mut args } = hir[node].kind else {
             return None;
         };
         let names: Vec<Atom> = hir.texts(name).collect();
@@ -2091,6 +2094,13 @@ impl<'p> Printer<'_, 'p, '_> {
             return Some(Node::simple(b"any"));
         }
         let scope = self.c.bound(file).type_scope[node.idx()];
+        // `Promise<T, E>`: declaration files have no qualifiers.
+        if args.len() == 2 && self.c.takes_rejection(file, node) {
+            let named = files.resolve_entity(file, scope, &names, SymFlags::TYPE);
+            if named.is_some() && named == self.c.global_type_symbol(known::Promise) {
+                args = IdList::new(args.start, 1);
+            }
+        }
         let is_type_parameter = files
             .resolve_entity(file, scope, &names, SymFlags::TYPE)
             .is_some_and(|symbol| files.flags(symbol).contains(SymFlags::TYPE_PARAMETER));

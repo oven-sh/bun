@@ -219,7 +219,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamBYOBReaderPrototype_inspectCustom, (JSG
         requestCount = thisObject->m_readIntoRequests.size();
     }
     Bun::putDirectNamed(vm, data, "readIntoRequests"_s, jsNumber(requestCount));
-    Bun::putDirectNamed(vm, data, "close"_s, thisObject->m_closedPromise.get() ? JSValue(thisObject->m_closedPromise.get()) : jsUndefined());
+    Bun::putDirectNamed(vm, data, "close"_s, thisObject->closedPromise(lexicalGlobalObject));
     RELEASE_AND_RETURN(scope, Bun::WebStreams::customInspect(lexicalGlobalObject, callFrame, thisValue, "ReadableStreamBYOBReader"_s, data));
 }
 
@@ -322,10 +322,10 @@ void JSReadableStreamBYOBReader::analyzeHeap(JSCell* cell, HeapAnalyzer& analyze
 
 JSC_DEFINE_CUSTOM_GETTER(jsReadableStreamBYOBReaderPrototypeGetter_closed, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName))
 {
-    const auto* reader = dynamicDowncast<JSReadableStreamBYOBReader>(JSValue::decode(thisValue));
+    auto* reader = dynamicDowncast<JSReadableStreamBYOBReader>(JSValue::decode(thisValue));
     if (!reader) [[unlikely]]
         return JSValue::encode(promiseRejectedWith(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "The 'closed' getter can only be used on a ReadableStreamBYOBReader"_s)));
-    return JSValue::encode(reader->m_closedPromise.get());
+    return JSValue::encode(reader->closedPromise(lexicalGlobalObject));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableStreamBYOBReaderPrototypeFunction_cancel, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))

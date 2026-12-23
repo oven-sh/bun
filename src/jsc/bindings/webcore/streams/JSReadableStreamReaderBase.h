@@ -25,8 +25,10 @@ public:
 
     // [[stream]] (ReadableStreamGenericReader mixin) — null = released / not attached.
     JSC::WriteBarrier<JSReadableStream> m_stream;
-    // [[closedPromise]] (mixin) — spec-required at construction; NOT lazy.
+    // [[closedPromise]] (mixin) — null stands for pending, or for rejected once released. Settle it through closedPromise().
     JSC::WriteBarrier<JSC::JSPromise> m_closedPromise;
+    JSC::JSPromise* closedPromise(JSC::JSGlobalObject*);
+    static JSC::JSObject* createReleasedError(JSC::JSGlobalObject*);
 
     // Discriminates the two concrete readers without a vtable and without a jsDynamicCast:
     // compares classInfo() against JSReadableStreamBYOBReader::info().

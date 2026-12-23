@@ -126,6 +126,16 @@ describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
     600_000,
   );
 
+  test.concurrent(
+    "has the elements of an array that was sparse",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {});
+      await build(cwd, sourceOf("sparse"), "parts", { BUN_STATIC_LOWER_HEAP: "0.01" });
+      expect(await run(cwd, ["./main"])).toBe("true");
+    },
+    600_000,
+  );
+
   test.skipIf(!Bun.which("cc"))(
     "where memory may not become executable",
     async () => {

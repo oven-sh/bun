@@ -174,6 +174,16 @@ static JSValue call_part(JSObject* f, std::initializer_list<JSValue> values) {
   for (JSValue value : values) args.append(value);
   return call_part(f, args);
 }
+// The thread's CPU time when a built-in first saw the current timeout of node:vm, or 0.
+static i64 late_since;
+// Few turns of a loop may take long. What the system library has left to do does not.
+RARE B is_overdue(void) {
+  timespec time;
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time);
+  i64 now = time.tv_sec * 1000 + time.tv_nsec / 1000000 + 1;
+  late_since = late_since ?: now;
+  return now - late_since > 200 && (late_since = 0, true);
+}
 // Whether the program's code has the checks at which a timeout of node:vm stops it.
 static B allows_timeouts;
 static void host_allow_timeouts(void) { allows_timeouts = true; }
@@ -1068,6 +1078,7 @@ INLINE JSValue make_request(JSC::JSGlobalObject* realm, i32 op, u64 count, auto 
   }
   RETURN_IF_EXCEPTION(scope, {});
   // An error would give a script the main realm.
+  if (UNLIKELY(late_since) && !is_stopping()) late_since = 0;
   if (UNLIKELY(room) && !program_has_room(room)) return BRIDGE.has_realms ? JSC::throwException(realm, scope, JSC::jsString(realm->vm(), String("Out of memory"_s))) : JSC::throwOutOfMemoryError(realm, scope), JSValue();
   start_message();
   JSValue id = count && value_at(0).isObject() ? static_id(JSC::asObject(value_at(0))) : JSC::jsUndefined();
@@ -1149,7 +1160,8 @@ static JSValue give_outcome(JSC::JSGlobalObject* realm, JSC::JSFunctionWithField
   if ((P)currentStackPointer() < (P)vm.softStackLimit() + StaticTierGuard::roomForCall) return JSC::throwStackOverflowError(realm, scope), JSValue();
   first->setField(vm, TAKER, JSC::jsNull());
   // An error of this read is of the function's realm too.
-  if (JSObject* o = value.getObject(); o && outcome == Outcome::Resolved && o->structure()->realm() != BRIDGE.realm && !static_id(o).isNumber()) {
+  auto is_read_here = [](JSObject* o) { return o->type() == JSC::ProxyObjectType ? !handler_of(o) : o->structure()->realm() != BRIDGE.realm && !static_id(o).isNumber(); };
+  if (JSObject* o = value.getObject(); o && outcome == Outcome::Resolved && is_read_here(o)) {
     outcome = Outcome::Inspected, then = o->get(realm, vm.propertyNames->then);
     if (auto* exception = scope.exception()) {
       if (!scope.tryClearException()) return {};
@@ -1465,7 +1477,7 @@ static void end_setup(void) {
   if (!is_prebuilding && !--setups && defers_termination) BRIDGE.realm->vm().traps().undoDeferTermination(JSC::VMTraps::DeferAction::DeferForAWhile);
 }
 // For each turn of a built-in's loop that may never end. The system library has to go on after a timeout, so this lets very many pass.
-static B host_stops_loop(void) { return UNLIKELY(is_stopping()) && !setups && !state.is_in_message && ++BRIDGE.late_turns % 100000 == 0; }
+static B host_stops_loop(void) { return UNLIKELY(is_stopping()) && !setups && !state.is_in_message && (++BRIDGE.late_turns % 100000 == 0 || (BRIDGE.late_turns % 16 == 0 && is_overdue())); }
 static B refuses_arguments(u64 count) { return program.parts && lacks_room_for(count) && (overflow_counted(0), true); }
 // The id of the asynchronous context, or 0.
 static i64 host_context(void) {

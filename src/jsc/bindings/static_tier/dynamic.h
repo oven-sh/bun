@@ -1506,7 +1506,7 @@ static B dyn_instanceof_at(V v, V f, Site* prototype, Site* method) {
 // The `this` of a constructor.
 OUTLINE P instance_slowly(P target) {
   V prototype = get_key(target, REALM->prototype_key, P_V(target), 0);
-  if (UNLIKELY(TAG(target) == HOST_FUNCTION_TAG) && !THROWING && !is_object(prototype)) prototype = hook(ON_DEFAULT_PROTOTYPE, P_V(target));
+  if (UNLIKELY(!THROWING && !is_object(prototype))) prototype = hook(ON_DEFAULT_PROTOTYPE, P_V(target));
   return THROWING ? 0 : dyn_create(is_object(prototype) ? prototype : REALM->object);
 }
 static P dyn_instance(P target) {

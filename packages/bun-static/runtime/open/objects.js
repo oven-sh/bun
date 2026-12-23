@@ -58,6 +58,7 @@ function trap(proxy, name, otherwise, ...args) {
   return (orThrow(brokenInvariant(name, target, args[0], args[1], result)), result);
 }
 function trapOf({ $$handler: handler }, name) {
+  stopIfLate();
   if (!handler) throwTypeError("Proxy has already been revoked. No more operations are allowed to be performed on it");
   const f = handler[name];
   return f == null || typeof f === "function"
@@ -394,7 +395,10 @@ const HOOKS = [
   propertyKey,
   (isNew, f) => (isNew ? throwAbout("\0 is not a constructor" + QUOTES_CALLER, f) : throwReadOnly()),
   instanceOf,
-  target => engine("prototypeBeside", foreignTargetOf(target) ?? target, false),
+  target => {
+    const f = engineLeads ? (foreignBehind(target) ?? target) : target;
+    return $is(f, "host") ? engine("prototypeBeside", f) : undefined;
+  },
 ];
 /** What a `Realm` points at, then what else the runtime may hand out. */
 const REALM = [
@@ -791,7 +795,19 @@ function construct(F, args, target) {
   if (target !== F && !$c_dyn_is_constructor(target))
     throwTypeError("Reflect.construct requires the third argument be a constructor if present");
   if (!$is(args, "object")) throwTypeError("Reflect.construct requires the second argument be an object");
+  // Only the engine has the prototypes of that realm, for a target without one.
+  if (target !== F && engineLeads && isBuiltin(F) && foreignBehind(target))
+    return inEngine("construct", F, listOf(args), target);
   return $c_dyn_apply(F, undefined, listOf(args), target);
+}
+/** As "foreignTargetOf", but also past static proxies. */
+function foreignBehind(f) {
+  "use shared";
+  "use rare";
+  while (typeof (f = innermostOf(f)) === "function")
+    if (!$is(f, "host")) f = isProxy(f) ? f.$$target : undefined;
+    else if (isForeign(f)) return f;
+    else if (f === (f = engine("originOf", f))) return;
 }
 implement(Reflect, {
   construct: (F, args, ...target) => construct(F, args, target.length ? target[0] : F),

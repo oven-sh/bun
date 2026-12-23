@@ -247,6 +247,7 @@ class Inspector {
     const line = isUngrouped && this.latest - above.length <= 3 ? rows.join(", ") : "\n";
     if (line.length + this.indent + start.length + 12 <= this.width && !line.includes("\n"))
       return `${start} ${line} ${end}`;
+    stopIfLate();
     const margin = `\n${" ".repeat(this.indent)}`;
     return `${start}${margin}  ${rows.join(`,${margin}  `)}${margin}${end}`;
   }

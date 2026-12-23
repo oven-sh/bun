@@ -1840,8 +1840,9 @@ function bridge(roots, units, open) {
       },
       nameServers: () => (binding.hasOtherCode() ? OPERATIONS.original("Bun.dns.getServers")().join() : undefined),
       plain: () => ({}),
-      /** That of objects or functions, in the realm that the object leads to. */
-      prototypeBeside: (o, isFunction) => Object.getPrototypeOf(binding.blankBeside(o, isFunction || undefined)),
+      blankBeside: binding.blankBeside,
+      /** That of objects, in the realm that the object leads to. */
+      prototypeBeside: o => Object.getPrototypeOf(binding.blankBeside(o, undefined)),
       bind: (f, ...args) => Reflect.apply(bind, f, args),
       subscribe(module, name, f) {
         const channel = getBuiltinModule(module).channel(name);

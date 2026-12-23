@@ -99,6 +99,7 @@ At run time:
 
 A program becomes one script in one of two ways. Bun's bundler always runs first, and its script is taken unless the program's own files could tell it from Bun's loader:
 by a cycle, a module on demand, an import of CommonJS, a computed name or a look at a module object, for example (`src/modules/signs.ts`). The tier's own **linker** then makes the script, with the packages in it.
+A program that stays a bundle gets calls that run its CommonJS files ahead of the first ES module that could tell (`src/modules/order.ts`).
 Above 1 MB only the strong signs count, because the outline of parts knows the bundler's modules. A bundle above 16 MB stays, and so does one with something that only the bundler has, such as an addon, a macro or CSS.
 
 | File                | Does                                                                                                                                          |
@@ -1188,7 +1189,7 @@ With the system library, the engine hears of less:
 
 Once an open program uses `node:vm`, which native code reports before it makes a context or sets a time limit, three things change. A wrapper lives as long as its object, since a context is found by it. A timeout unwinds the static frames above it by failing their requests.
 In the parts of a program that names `node:vm`, the limit of the stack is a variable, which loops check too. The engine raises it while it wants to terminate (`setStaticStackLimit`), and the program's handlers then pass the exception on. The runtime's calls of accessors and bound functions look at it too (`call_at_limit`).
-In open programs as well, so do the loops of built-ins over iterators and array-likes (`stopIfLate`). They only stop 100,000 turns later, since the system library uses them.
+In open programs as well, so do the loops of built-ins over iterators and array-likes (`stopIfLate`). They only stop 100,000 turns or 200 ms of CPU time later, since the system library uses them.
 And `BunStaticTierGuard.h` does a script's reads and stores in the script's own realm, so that the traps hand it nothing of the main one.
 It hands out the usual trap only for an object that is known to inherit from the main realm's `Object.prototype`, which takes one request for each new wrapper.
 Plain objects and arrays say so as they cross, and that holds until any exposed object changes its prototype.

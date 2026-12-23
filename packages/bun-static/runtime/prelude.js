@@ -1070,6 +1070,7 @@ function isJoining(address) {
   return joining.includes(address);
 }
 function nestedText(outer, inner) {
+  stopIfLate();
   $push(joining, $c_address_of(outer));
   try {
     return `${inner}`;
@@ -2393,6 +2394,7 @@ function jsonValue(holder, x, key, replacer) {
   "use visible";
   const method = ($is(x, "object") || typeof x === "bigint") && x.toJSON;
   const value = typeof method === "function" ? $call(method, x, `${key}`) : x;
+  if (replacer) stopIfLate();
   const result = replacer ? $call(replacer, holder, `${key}`, value) : value;
   return $is(result, "host") ? (kindOfHost(result) ? result : engine("unbox", result)) : unboxed(result);
 }

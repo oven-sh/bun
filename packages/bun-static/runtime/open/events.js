@@ -106,7 +106,8 @@ function reporterBeside(listener) {
   "use shared";
   "use rare";
   const f = (0, error => reportFromListener(error));
-  return (changePrototype(f, engine("prototypeBeside", listener, true)), f);
+  const blank = (f.$$boundTarget = engine("blankBeside", listener, false));
+  return (changePrototype(f, inEngine("getPrototypeOf", blank)), f);
 }
 function removeEntry(target, entry) {
   "use shared";

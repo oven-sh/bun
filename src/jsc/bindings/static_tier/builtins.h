@@ -73,7 +73,7 @@ INLINE B same_value_zero(V a, V b) { return a == b || part_seq(a, b) || (V_is_nu
 RARE V call_at_limit(V f, V self, u64 count, const V* args, V target) {
   static u32 depth, calls;
   calls = depth ? calls + 1 : 0;
-  if (is_stack_low() || (calls > 100000 && !setups && is_stopping())) return overflow_counted(0);
+  if (is_stack_low() || (!setups && is_stopping() && (calls > 100000 || (!state.is_in_message && is_overdue())))) return overflow_counted(0);
   SetForScope deeper(depth, depth + 1);
   V result = call_unchecked(f, self, count, args, target);
   return keep((V)args), result;

@@ -386,6 +386,16 @@ describe("node:test mock", () => {
     );
   });
 
+  test("mock.method restores a method that a symbol names", () => {
+    const key = Symbol();
+    const original = () => "original";
+    const obj = { [key]: original };
+    const mocked = mock.method(obj, key, () => "mocked");
+    expect(obj[key]()).toBe("mocked");
+    mocked.mock.restore();
+    expect(obj[key]).toBe(original);
+  });
+
   test("mock.method rejects getter and setter together", () => {
     const obj = {
       get prop() {

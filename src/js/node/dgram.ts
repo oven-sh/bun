@@ -79,6 +79,8 @@ const SymbolDispose = Symbol.dispose;
 const SymbolAsyncDispose = Symbol.asyncDispose;
 const ObjectDefineProperty = Object.defineProperty;
 const FunctionPrototypeBind = Function.prototype.bind;
+const StringPrototypeIndexOf = String.prototype.indexOf;
+const StringPrototypeSlice = String.prototype.slice;
 
 function bufferSizeError(context: { errno: number; code: string; message: string; syscall: string }) {
   const { SystemError } = require("internal/system_error");
@@ -1520,15 +1522,21 @@ Socket.prototype.setMulticastInterface = function (this: $Node.DgramSocket, inte
   validateString(interfaceAddress, "interfaceAddress");
   const handle = this[kStateSymbol].handle;
   if (!handle?.socket) {
-    throw new ErrnoException(isIP(interfaceAddress) ? UV_EBADF : UV_EINVAL, "setMulticastInterface");
+    throw new ErrnoException(isIPWithAnyZone(interfaceAddress) ? UV_EBADF : UV_EINVAL, "setMulticastInterface");
   }
   if (!handle.socket.setMulticastInterface(interfaceAddress)) {
     throw new ErrnoException(UV_EINVAL, "setMulticastInterface");
   }
 };
 
+// isIP() refuses some names of interfaces, such as "br_lan".
+function isIPWithAnyZone(address: unknown) {
+  const zone = typeof address === "string" ? StringPrototypeIndexOf.$call(address, "%") : -1;
+  return zone === -1 ? isIP(address as string) !== 0 : isIP(StringPrototypeSlice.$call(address, 0, zone)) === 6;
+}
+
 function validateMembership(syscall: string, address: unknown, interfaceAddress: unknown) {
-  if (!isIP(address as string) || (interfaceAddress != null && !isIP(interfaceAddress as string))) {
+  if (!isIPWithAnyZone(address) || (interfaceAddress != null && !isIPWithAnyZone(interfaceAddress))) {
     throw new ErrnoException(UV_EINVAL, syscall);
   }
 }

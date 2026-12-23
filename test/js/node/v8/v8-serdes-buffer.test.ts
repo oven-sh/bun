@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe } from "harness";
-import { createSecretKey } from "node:crypto";
+import { bunEnv, bunExe, tls } from "harness";
+import { createSecretKey, X509Certificate } from "node:crypto";
 import v8 from "node:v8";
 import { markAsUncloneable } from "node:worker_threads";
 
@@ -339,4 +339,10 @@ test("deserialize() reads a UTF-8 string", () => {
     "日",
     "a\ufffdb",
   ]);
+});
+
+test("an X509Certificate is a host object", () => {
+  const certificate = new X509Certificate(tls.cert);
+  expect(() => v8.serialize({ certificate })).toThrow("Unserializable host object: X509Certificate");
+  expect(() => new v8.Serializer().writeValue(certificate)).toThrow("could not be cloned.");
 });

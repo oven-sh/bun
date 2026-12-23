@@ -215,6 +215,32 @@ test("membership and option errors read as in Node", async () => {
   expect(message(() => socket.addMembership())).toBe("Not running");
 });
 
+test.each([
+  ["addMembership", ["ff02::fb"]],
+  ["dropMembership", ["ff02::fb"]],
+  ["addSourceSpecificMembership", ["2001:db8::1", "ff3e::1234"]],
+  ["dropSourceSpecificMembership", ["2001:db8::1", "ff3e::1234"]],
+])("%s() treats an interface with an underscore in its name like any other", async (method, args) => {
+  const outcome = async name => {
+    await using socket = dgram.createSocket("udp6");
+    if (isIPv6()) socket.bindSync();
+    try {
+      socket[method](...args, `::%${name}`);
+    } catch (error) {
+      return error.code;
+    }
+  };
+  expect(await outcome("no_such")).toBe(await outcome("nosuch"));
+});
+
+test.each([
+  ["::%br_lan", "EBADF"],
+  ["1.2.3.4%x", "EINVAL"],
+])("setMulticastInterface(%j) before bind() fails with %s", async (address, code) => {
+  await using socket = dgram.createSocket("udp6");
+  expect(() => socket.setMulticastInterface(address)).toThrow(`setMulticastInterface ${code}`);
+});
+
 test("connectSync() to an address of the other family says why it fails", async () => {
   await using socket = dgram.createSocket("udp4");
   expect(() => socket.connectSync(9, "::1")).toThrow("connect EINVAL ::1:9");

@@ -243,6 +243,7 @@ spreadsByIndex open/library.js prelude.js
 startInOwnContext loop.js open/system.js
 startPattern open/parts.js regexp.js
 staysAttached open/library.js open/system.js
+stepInStream host.js open/host.js
 stepsByProtocol open/patterns.js regexp.js
 stepsFrom open/library.js prelude.js
 stepsOf collections.js open/iterators.js

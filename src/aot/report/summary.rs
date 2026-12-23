@@ -140,12 +140,21 @@ fn write_slow_code_in_packages(input: &ReportInput<'_>, has_colors: bool, out: &
 struct TrimCause {
     cause: UnseenCodeCause,
     places: Vec<SourcePosition>,
-    is_about_build: bool,
 }
 
 /// The program's text can't name a built-in like `%GeneratorFunction%`, so a record about one has no place to show.
 fn names_internal_builtin(record: &UnseenCodeRecord) -> bool {
     builtin_of(record.builtin).is_some_and(|id| table::text_of(id).starts_with('%'))
+}
+
+fn is_about_build(cause: UnseenCodeCause) -> bool {
+    matches!(
+        cause,
+        UnseenCodeCause::ProgramNotCompiled
+            | UnseenCodeCause::ReportMissing
+            | UnseenCodeCause::FlowResultDisabled
+            | UnseenCodeCause::OptionAdmitsCode
+    )
 }
 
 fn collect_trim_causes(input: &ReportInput<'_>) -> Vec<TrimCause> {
@@ -160,17 +169,8 @@ fn collect_trim_causes(input: &ReportInput<'_>) -> Vec<TrimCause> {
         let index = match causes.iter().position(|listed| listed.cause == cause) {
             Some(index) => index,
             None => {
-                causes.push(TrimCause {
-                    cause,
-                    places: Vec::new(),
-                    is_about_build: matches!(
-                        unseen.cause,
-                        UnseenCodeCause::ProgramNotCompiled
-                            | UnseenCodeCause::ReportMissing
-                            | UnseenCodeCause::FlowResultDisabled
-                            | UnseenCodeCause::OptionAdmitsCode
-                    ),
-                });
+                let places = Vec::new();
+                causes.push(TrimCause { cause, places });
                 causes.len() - 1
             }
         };
@@ -181,7 +181,7 @@ fn collect_trim_causes(input: &ReportInput<'_>) -> Vec<TrimCause> {
     }
     // Once one place lets in code that the compiler can't see, that code can reach every other way to load code.
     // The engine lists each of those too. They have no place in the program, and they follow from the first.
-    let is_root = |cause: &TrimCause| cause.is_about_build || !cause.places.is_empty();
+    let is_root = |listed: &TrimCause| is_about_build(listed.cause) || !listed.places.is_empty();
     if causes.iter().any(is_root) {
         causes.retain(is_root);
     }

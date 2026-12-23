@@ -1,2 +1,0 @@
-[bun_resolver]
-"stringly_error:src/resolver/compiled_program.rs" = 1

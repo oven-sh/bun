@@ -55,6 +55,7 @@ pub(crate) struct SyntaxError<'a> {
 /// A [`SyntaxError`] that outlives the text.
 pub struct OwnedSyntaxError {
     kind: ErrorKind,
+    #[cfg_attr(mordant, allow(stringly_error))] // `else if` is the name of a block.
     name: Vec<u8>,
     is_in_expansion_form: bool,
 }

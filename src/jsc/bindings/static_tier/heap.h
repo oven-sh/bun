@@ -240,12 +240,13 @@ RARE void purge(u64 count = dirty_pages) {
   dirty_pages = left;
 }
 static void stop_refilling(void) { if (std::exchange(refilled_pages, 0)) purge(); }
-// A large cell that fits no hole takes fresh pages. The holes are given back before that makes a new peak.
+// A large cell that fits no hole takes fresh pages, and so do bytes outside. The holes are given back before that makes a new peak.
 static void limit_peak(void) {
   static u64 peak;
-  if (LIKELY(state.used_pages + dirty_pages <= peak)) return;
-  if (dirty_pages > state.used_pages / 32 + (2 << 20) / PAGE) purge(), peak += peak / 128;
-  peak = std::max<u64>(peak, state.used_pages + dirty_pages);
+  u64 used = state.used_pages + state.outside_bytes / PAGE;
+  if (LIKELY(used + dirty_pages <= peak)) return;
+  if (dirty_pages > used / 32 + (2 << 20) / PAGE) purge(), peak += peak / 128;
+  peak = std::max<u64>(peak, used + dirty_pages);
 }
 // The last huge page is half empty on average, which matters in a small heap. So these pages start out as small ones of the system.
 static struct { u64 from, to, delay, allocated, streak; } small_pages;

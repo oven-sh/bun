@@ -188,6 +188,7 @@ OUTLINE P alloc_outside(u64 bytes, B zeroed) {
   if (HAS_PARTS || !zeroed) outside->advise(KEEPER(cell), MADV_HUGEPAGE);
   state.outside_bytes += size, pages_since_rest += size / PAGE;
   if ((until_collection -= size) < 0) end_runs();
+  if (HAS_PARTS) limit_peak();
   return outside->base + start;
 }
 static B is_marked_cell(R);

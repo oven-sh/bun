@@ -96,6 +96,11 @@ describe.skipIf(!hasTier || isASAN || isDebug)("outside", () => {
     expect(await run(cwd, "./main", 17)).toBe("17 true true");
   }, 300_000);
 
+  test("pages that objects have left go back while bytes take their place", async () => {
+    using cwd = await build("../moving/sizes", MODES.parts, "BUN_STATIC_ACT_LARGE=1");
+    expect(await run(cwd, "./main", "buffers in the place of objects")).toBe("small");
+  }, 300_000);
+
   test("it goes on when the space has run out", async () => {
     using cwd = await build("exhausted", MODES.parts);
     expect(await run(cwd, "./main")).toBe("RangeError true");

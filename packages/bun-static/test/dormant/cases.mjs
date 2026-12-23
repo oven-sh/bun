@@ -97,6 +97,33 @@ const CASES = {
     Bun.gc(true);
     assert(asleep() < 1);
   },
+  async "forgets the contents of pages that are freed at work"() {
+    const lists = Array.from({ length: 6000 }, () => []);
+    for (const list of lists) for (let n = 0; n < 400; n++) list.push(n + 0.5);
+    const emptied = lists.slice(0, 3000);
+    for (const list of emptied) while (list.length) list.pop();
+    await sleep();
+    // This replaces their storage without reading it.
+    for (const list of emptied) list.length = 600;
+    const buffers = [new Uint8Array(6e7), new Uint8Array(6e7)];
+    for (let n = 0; n < 400; n++) {
+      buffers.push(new Uint8Array(65536));
+      assert(!buffers.at(-1).some(Boolean));
+    }
+    assert(lists[5999][399] === 399.5);
+  },
+  async "stays asleep in the slots of objects that are awake"() {
+    const keys = Array.from({ length: 39 }, (_, n) => "key" + n);
+    const owners = Array.from({ length: 60_000 }, () => ({}));
+    for (const owner of owners) for (const key of keys) owner[key] = 1;
+    // Objects that are all alike are not marked in lanes.
+    for (let n = 0; n < owners.length; n += 2) owners[n].last = 1;
+    rows = [];
+    await sleep();
+    assert(owners.every(owner => Object.getPrototypeOf(owner) === Object.prototype));
+    churn();
+    globalThis.unread = owners;
+  },
   async "stays asleep through another rest"() {
     await sleep();
     await sleepAgain();

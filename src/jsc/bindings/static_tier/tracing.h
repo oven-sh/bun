@@ -49,6 +49,34 @@ static B unmark(R cell) {
 typedef u64 PageBits __attribute__((vector_size(PAGE / CARD), aligned(1), may_alias));
 #define BITS_OF_PAGE(table, n) (((PageBits*)(table))[n])
 
+// See lanes.h.
+struct Marker;
+struct Usage;
+#if CPU(X86_64)
+// As of the last collection.
+NO_ROOT B has_lanes;
+static void choose_lanes(void) {
+  // What a build leaves must not depend on its processor.
+  if (has_lanes = false; !program.lanes || is_prebuilding || has_finished || zones) return;
+  NO_ROOT std::optional<B> has_avx2;
+  if (UNLIKELY(!has_avx2)) has_avx2 = [](auto name) { return name == "haswell" || name == "icelake"; }(simdutf::get_active_implementation()->name());
+  // The checks try both ways.
+  has_lanes = *has_avx2 && (!(STRESSING || program.inspects) || collections % 3);
+}
+#define LANES_TARGET __attribute__((target("avx2,bmi,bmi2")))
+#define WITH_LANES OUTLINE LANES_TARGET
+namespace InLanes {
+WITH_LANES u64 drain_round(Marker&, R* batch, u64 length);
+WITH_LANES R *flush(Marker&, R* end), *pass_small_objects(Marker&, const R* at, const R* end);
+WITH_LANES u32 *find_words(Marker&, u32* out, P at, u64 count, u32 pattern), *find_written_pages(u32* out, u64 from, u64 to, u8 ages);
+WITH_LANES void search_run(u32 bin), scan_pages(Marker&, std::span<u32>), review_survivors(B again), sweep_pages(Marker&, Usage&);
+}
+#define IF_LANES(condition, ...) if (has_lanes && (condition)) __VA_ARGS__
+#else
+INLINE void choose_lanes(void) {}
+#define IF_LANES(condition, ...) if (false) (void)0
+#endif
+
 // Allocation
 // In a small program, each size keeps its first page. If it is seldom used, most of that is never touched.
 static u32 home_pages[ALL_BINS];
@@ -93,6 +121,7 @@ INLINE void count_bytes(u64 bytes) { until_collection -= bytes, state.allocated 
 // All words of what the stack points at count, even those that an earlier cell has left there. In a large heap, one of those may hold a lot.
 // Each full collection pays for so many bytes. A program that goes on for longer without one makes little that lasts.
 static i64 bytes_to_wipe;
+INLINE B should_wipe(u32 bin) { return UNLIKELY(state.used_pages > (64 << 20) / PAGE) && HAS_PARTS && bin >= BINS && bytes_to_wipe > 0; }
 OUTLINE void wipe_run(const Run& run) {
   // These have their own patterns for what is free.
   if (CHECKING || program.inspects) return;
@@ -121,8 +150,7 @@ INLINE u64 marks_of_run(u32 first, u32 size, u64 count) {
 }
 // Since the last collection for a bulky cell.
 static u64 runs_after_bulk;
-OUTLINE void search_run(u32 bin) {
-  runs_after_bulk++;
+OUTLINE void search_any_run(u32 bin) {
   if (UNLIKELY(HAS_PARTS && zones)) zones->before_cell(bin);
   for (Page* page = state.current[bin]; !state.runs[bin].free;) {
     if (SWEPT(*page) >= page->carved) page = next_page(bin);
@@ -131,7 +159,7 @@ OUTLINE void search_run(u32 bin) {
     __builtin_prefetch(R_P(first), 1), SWEPT(*page) += count * size;
     u64 marked = page->used ? marks_of_run(first, size, count) : 0;
     state.runs[bin] = { ~marked & ~0ul >> (64 - count), first, size };
-    if (UNLIKELY(state.used_pages > (64 << 20) / PAGE) && HAS_PARTS && bin >= BINS && bytes_to_wipe > 0) wipe_run(state.runs[bin]);
+    if (should_wipe(bin)) wipe_run(state.runs[bin]);
     if (HAS_PARTS) continue;
     count_bytes(std::popcount(state.runs[bin].free) * size);
     u64 end = (first & -PAGE) + page->carved, at = page->used ? (first + count * size) / 512 : end;
@@ -140,6 +168,11 @@ OUTLINE void search_run(u32 bin) {
   }
   if (UNLIKELY(is_prebuilding)) if (wipe_run(state.runs[bin]); zones) zones->after_cell(state.runs[bin].first);
   if (census) count_allocation(R_P(state.runs[bin].first), state.runs[bin].size);
+}
+INLINE void search_run(u32 bin) {
+  runs_after_bulk++;
+  IF_LANES(!STRESSING && !census, return InLanes::search_run(bin));
+  search_any_run(bin);
 }
 // Its frame is small, since the stale words in it would be roots of every collection.
 static B is_marked_cell(R cell) { return cell < first_own() || has_bit(live_bits, cell); }
@@ -244,7 +277,6 @@ INLINE R* append_some(R* out, Words words, auto wanted) {
 }
 
 // See weak.h.
-struct Marker;
 static void hide_weak_lists(Marker&), show_weak_lists(Marker&), settle_weakly(Marker&);
 // Pairs of keys and values.
 static Vector weak_lists;
@@ -416,6 +448,7 @@ struct Marker {
     for (R* at = edges + 4 * step; at < end; at++) *at = mark(*at);
   }
   [[gnu::noinline]] R* flush(R* end) {
+    IF_LANES(!STRESSING && !(reason & (MOVING | FOR_OWNERS)), return InLanes::flush(*this, end));
     if (reason & MOVING) for (R& edge : std::span(edges, end)) edge = list_place(edge, false);
     else end = append_inside(edges, end);
     if (STRESSING) {
@@ -504,6 +537,9 @@ struct Marker {
   template<B moves> [[gnu::noinline]] void drain(void) { drain_as<moves, true>(); }
   [[gnu::noinline]] void drain_small(void) { drain_as<false, false>(); }
   [[gnu::noinline]] void drain_slice(void) { drain_as<false, false, true>(); }
+  // A score of the recent rounds that were not worth the lanes, and how many objects go without them now. See "drain_round".
+  u32 losses = 0;
+  i64 until_lanes = 0;
   template<B moves, B is_large, B in_slice = false> [[gnu::always_inline]] void drain_as(void) {
     const u64 low = this->low, size = this->size, first_inferred = program.realm ? SYMBOL_TAG : OBJECT_TAG;
     R *out = edges, *full = edges + MAX_EDGES, *batch = edges + 4 * MAX_EDGES;
@@ -541,8 +577,11 @@ struct Marker {
       length = std::min<u64>(top - mark_stack, ROUND);
       top -= length, work += 32 * length;
       auto fetch = [&](u64 n) { for (u32 offset : { 0, 56, 120 }) if (is_large || offset < 64) __builtin_prefetch(R_P(batch[n]) + offset); };
-      for (u64 n = 0; n < std::min(length, AHEAD); n++) batch[n] = top[n], fetch(n);
-      if (length > AHEAD) copy_chunks((P)(batch + AHEAD), (P)(top + AHEAD), 4 * (length - AHEAD));
+      IF_LANES(!moves && !in_slice && length >= 24 && !(reason & FOR_OWNERS) && !verifies && !weak_edges.size() && !parts.observations && (until_lanes -= length) < 0, length = InLanes::drain_round(*this, batch, length));
+      else {
+        for (u64 n = 0; n < std::min(length, AHEAD); n++) batch[n] = top[n], fetch(n);
+        if (length > AHEAD) copy_chunks((P)(batch + AHEAD), (P)(top + AHEAD), 4 * (length - AHEAD));
+      }
       for (u64 n = 0; UNLIKELY(weak_edges.size()) && n < length; n++)
         for (u32 at = weak_head(batch[n]); at--; at = weak_edges[at].next) if (weak_edges[at].key == batch[n]) mark(weak_edges[at].value);
       for (u64 n = 0; n < length; n++) {
@@ -600,12 +639,45 @@ struct Marker {
     // In the heap only a view does, next to the address of its owner.
     return (u64)at - IMAGE < program.data_size || (u64)at - HEAP < HEAP_END - HEAP || is_stray(page.head * PAGE, UNTYPED(R, at), at);
   }
-  template<typename Visit> void each_word(P at, P end, Visit visit) {
+#if CPU(X86_64)
+  // Which words are inside, and which of those are marked, is hard to predict. So they are sorted out first. The pattern has a bit for each of four words that counts.
+  // It takes at least eight words. Returns how many are inside.
+  u64 each_sorted_out(P from, P end, B skips_marked, u32 pattern, auto visit) {
+    constexpr u32 AT_ONCE = 256;
+    u64 count = 0;
+    for (; from < end; from += 4 * AT_ONCE) {
+      u32 offsets[AT_ONCE + 16], *last = InLanes::find_words(*this, offsets, from, i64_min((end - from + 3) / 4, AT_ONCE), pattern);
+      if (count += last - offsets; skips_marked)
+#pragma nounroll
+        for (u64* bits = live_bits; u32 offset : std::span(offsets, std::exchange(last, offsets))) {
+          u64 n = UNTYPED(R, from + offset) / 16;
+          *last = offset, last += !(bits[n / 64] >> n % 64 & 1);
+        }
+      for (u32 offset : std::span(offsets, last)) visit(from + offset);
+    }
+    return count;
+  }
+#endif
+  template<typename Visit> void each_word(P at, P end, Visit visit, [[maybe_unused]] B may_skip_marked = false) {
     auto least = [&](u32 n) { return __builtin_elementwise_min(((Words*)at)[n] - low, ((Words*)at)[n + 1] - low); };
-    for (work += (end - at) / 8; at < end;) {
+    work += (end - at) / 8;
+    IF_LANES(end - at > 64, {
+      u64 count = each_sorted_out(at, end, may_skip_marked, 0b1111, [&](P at) { if (!is_spelled(at)) pin(UNTYPED(R, at)), visit(UNTYPED(R, at), at); });
+      return (void)(work += 8 * count);
+    });
+    while (at < end) {
       while (at + 64 <= end && !hits_of(__builtin_elementwise_min(least(0), least(2)) < size)) at += 64;
       for (P stop = std::min(at + 64, end); at < stop; at += 4) if (is_inside(UNTYPED(R, at)) && !is_spelled(at)) work += 8, pin(UNTYPED(R, at)), visit(UNTYPED(R, at), at);
     }
+  }
+  // Whether a guess does nothing to a cell that is marked already.
+  B needs_no_guess_of_marked(void) { return !(reason & (MOVING | FOR_OWNERS)); }
+  // The entries of a cache with a reference at this offset that is inside.
+  template<u32 offset, typename Entry> void each_entry_inside(std::span<Entry> entries, B skips_marked, auto visit) {
+    static_assert(sizeof(Entry) == 8 || sizeof(Entry) == 16);
+    IF_LANES(entries.size_bytes() > 64,
+      return (void)each_sorted_out((P)entries.data(), (P)entries.data() + entries.size_bytes(), skips_marked, (sizeof(Entry) == 8 ? 0b101 : 1) << offset / 4, [&](P at) { visit(*(Entry*)(at - offset)); }));
+    for (Entry& entry : entries) if (R p = UNTYPED(R, (P)&entry + offset); skips_marked ? is_dead(p) : is_inside(p)) visit(entry);
   }
   // That has this address and may be in use, or else 0. It may be garbage, but nothing that it holds has been used again.
   R cell_at(R p) {
@@ -620,7 +692,7 @@ struct Marker {
   }
   ALWAYS_INLINE void guess(R word) { if (pin(word); (reason & FOR_OWNERS ? word : is_dead(word)) && cell_at(word) == word) work += 24 * HAS_PARTS, keep_cell(word); }
   // In a large heap, most text looks like addresses.
-  void guess_all(P from, P to) { each_word(from, to, [&, last = 0u](R word, P) mutable { if (word % 4 == 0 && (std::exchange(last, word) != word || reason & FOR_OWNERS)) guess(word); }); }
+  void guess_all(P from, P to) { each_word(from, to, [&, last = 0u](R word, P) mutable { if (word % 4 == 0 && (std::exchange(last, word) != word || reason & FOR_OWNERS)) guess(word); }, needs_no_guess_of_marked()); }
   void guess_and_drain(P from, P to) {
     for (; to - from > (i64)PAGE; from += PAGE) guess_all(from, from + PAGE), drain();
     guess_all(from, to);
@@ -740,7 +812,7 @@ struct Marker {
     return entry == P_R(a) ? (void)(*top++ = entry) : found.append(cell), entry == P_R(a);
   }
   void scan_words(P from, P to) {
-    each_word(from, to, [&](R word, P at) { if (!((u64)at < HEAP && (u64)at >= IMAGE + 8 && scan_elements(at - 8)) && is_dead(word) && !(is_thorough() && is_number(at))) found.append(word); });
+    each_word(from, to, [&](R word, P at) { if (!((u64)at < HEAP && (u64)at >= IMAGE + 8 && scan_elements(at - 8)) && is_dead(word) && !(is_thorough() && is_number(at))) found.append(word); }, (u64)from >= HEAP && !(reason & MOVING));
   }
   // Several at a time, so that their cache misses overlap. There are no edges yet.
   u64 postponed = 0;
@@ -782,6 +854,7 @@ struct Marker {
   }
   // The pages that have a card set, or an earlier one of these ages.
   [[gnu::noinline]] static u32* find_written_pages(u32* out, u64 first, u64 end, u8 ages) {
+    IF_LANES(true, return InLanes::find_written_pages(out, first, end, ages));
     auto has_any = [](u64 n, u64 count) __attribute__((always_inline)) {
       Chunk all {};
       for (u32 at = 0; at < count * PAGE / CARD; at += 16) all |= CHUNK(card_of(n * PAGE) + at);
@@ -865,6 +938,7 @@ struct Marker {
   }
   void scan_own_cards(void) {
     with_written_pages(first_own(), page_top * PAGE, RECENT_CARD, [&](std::span<u32> pages) {
+      IF_LANES(true, return InLanes::scan_pages(*this, pages));
       for (PageBits written; u64 n : pages) if (take_cards(n, &written)) scan_page(n, &written);
     });
   }
@@ -875,11 +949,16 @@ struct Marker {
         if (u32 at = OUTLINE_OF(o).tables[0]; at && UNTYPED(R, o + at) && TABLE((TableRef*)(o + at))->length > 64) return !is_dead(UNTYPED(R, o + at));
       return (is_indexed(o) && LEN(o) > MAX_RESCANNED) || (program.realm && is_object(P_V(o)) && body_of(o)->room > 128 && !is_dead(body_of(o)->slots));
     };
-    for (R *at = mark_stack, *end = std::exchange(top, mark_stack); at < end; at++) {
-      P o = R_P(*at);
-      __builtin_prefetch(R_P(at[12]));
-      if (!is_unfinished(*at)) LIKELY(!has_much(o)) || *at < HEAP || is_dead(guess_storage(o)) ? (void)(*top++ = *at) : scan_words(o + 4, o + size_of_cell(*at));
-    }
+    auto sort_out = [&](R* at, R* end) {
+      for (; at < end; at++) {
+        P o = R_P(*at);
+        __builtin_prefetch(R_P(at[12]));
+        if (!is_unfinished(*at)) LIKELY(!has_much(o)) || *at < HEAP || is_dead(guess_storage(o)) ? (void)(*top++ = *at) : scan_words(o + 4, o + size_of_cell(*at));
+      }
+    };
+    R *at = mark_stack, *end = std::exchange(top, mark_stack);
+    IF_LANES(true, for (std::fill_n(end, 8, P_R(EMPTY)); at < end; at += ROUND) sort_out(edges, InLanes::pass_small_objects(*this, at, std::min(at + ROUND, end))));
+    sort_out(at, end);
   }
 
   // What depends on the marks
@@ -1038,6 +1117,7 @@ INLINE void review_page(u64 n, B again) {
   else BITS_OF_PAGE(older_bits, n) = BITS_OF_PAGE(ripe_bits, n) = BITS_OF_PAGE(live_bits, n);
 }
 static void review_survivors(B again) {
+  IF_LANES(true, return InLanes::review_survivors(again));
   for (u64 n = first_own() / PAGE, end = page_top; n < end; n++) if (state.pages[n].has_young) review_page(n, again);
 }
 // At rest, all survivors are taken for old. Until the next collection, the marks then say all that there is to know.
@@ -1068,27 +1148,30 @@ INLINE Usage age_survivors(u64 n, u32 reason) {
   }
   return state.pages[n].has_young = cells.young, cells;
 }
+INLINE void sweep_large_cell(u64 n, u32 reason, Usage& usage) {
+  Page& head = state.pages[n];
+  i64 size = head.count * PAGE;
+  Usage cells = HAS_PARTS ? age_survivors(n, reason) : Usage {};
+  if (head.used != FOREVER && !has_bit(live_bits, n * PAGE)) return free_pages(n, head.count);
+  if (HAS_PARTS && head.is_string) shelf.text += size, shelf.evictable += (head.used == EVICTABLE) * size;
+  if (!cells.newcomers) IS_BULK(head) = false;
+  if (!IS_BULK(head)) usage.newcomers += cells.newcomers * size, usage.young += cells.young * size;
+  IS_BULK(head) ? marked_bulk += size : (usage.used += size, usage.live += size);
+}
+// In parts, a page with fewer free bytes takes no new cells.
+constexpr u32 LEAST_HOLES = PAGE / 16;
 OUTLINE Usage sweep_with_sleepers(Marker&);
 static Usage sweep_pages(Marker& m) {
   Usage usage {};
   allocate_from(first_own() / PAGE), young_bulk = marked_bulk = 0;
   if (shelf.text) shelf.text = shelf.evictable = 0;
   std::ranges::fill(partial, 0), std::ranges::fill(state.current, &no_page), std::ranges::fill(state.free, 0);
+  IF_LANES(!STRESSING, return InLanes::sweep_pages(m, usage), usage);
   for (u64 n = page_top; n-- > first_own() / PAGE;) {
     Page& page = state.pages[n];
     if (has_large_build()) for (u64* bits : { live_bits, older_bits, ripe_bits }) __builtin_prefetch(bits + (n - 12) * Marker::CARD_WORDS);
     if (page_state[n] != USED) continue;
-    if (!page.size) {
-      Page& head = state.pages[n = page.head];
-      i64 size = head.count * PAGE;
-      Usage cells = HAS_PARTS ? age_survivors(n, m.reason) : Usage {};
-      if (head.used != FOREVER && !has_bit(live_bits, n * PAGE)) { free_pages(n, head.count); continue; }
-      if (HAS_PARTS && head.is_string) shelf.text += size, shelf.evictable += (head.used == EVICTABLE) * size;
-      if (!cells.newcomers) IS_BULK(head) = false;
-      if (!IS_BULK(head)) usage.newcomers += cells.newcomers * size, usage.young += cells.young * size;
-      IS_BULK(head) ? marked_bulk += size : (usage.used += size, usage.live += size);
-      continue;
-    }
+    if (!page.size) { sweep_large_cell(n = page.head, m.reason, usage); continue; }
     u32 swept = std::exchange(SWEPT(page), 0);
     if (swept || page.has_young || !m.is_young()) {
       if (has_finished || (STRESSING && !is_asleep(n * PAGE))) each_cell(n, [&](P p, B is_live) { if (!is_live) memset(p, has_finished ? 0 : 0xdb, page.size), HEADER(p) = 0; });
@@ -1099,11 +1182,14 @@ static Usage sweep_pages(Marker& m) {
     if (!page.used && n != home_pages[page.bin]) { free_pages(n, 1); continue; }
     usage.live += page.used * page.size, usage.used += PAGE;
     // What is made together should be close together.
-    if (page.used * page.size <= PAGE - (is_prebuilding ? page.size : i64_max(page.size, PAGE / (HAS_PARTS ? 16 : 4)))) page.next = std::exchange(partial[page.bin], n);
+    if (page.used * page.size <= PAGE - (is_prebuilding ? page.size : i64_max(page.size, HAS_PARTS ? LEAST_HOLES : PAGE / 4))) page.next = std::exchange(partial[page.bin], n);
   }
   if (HAS_PARTS && zones) zones->after_sweep();
   return usage;
 }
+#if CPU(X86_64)
+#include "lanes.h"
+#endif
 
 // The next collection is of that kind once this many bytes are marked.
 static i64 full_at = -1, complete_at = 64 << 20;
@@ -1156,7 +1242,7 @@ OUTLINE void mark_and_sweep(u32 reason) {
   if (program.trims && !is_prebuilding && !has_finished) purge_unneeded(start, reason);
   // An even seed tests the skipping.
   if (STRESSING && stress.seed & 1) poison_stale_words();
-  fit_mark_stack(), recall_ages();
+  choose_lanes(), fit_mark_stack(), recall_ages();
   Marker m { low, page_top * PAGE - low + 1, reason };
   auto clear = [&](u64* bits) { m.cleared(bits); };
   is_collecting = true, collections++, end_runs();
@@ -1188,12 +1274,15 @@ OUTLINE void mark_and_sweep(u32 reason) {
   for (R p : std::exchange(recent_prototypes, {})) if (is_listed) note_prototype(p);
   if (has_noted_prototypes && !is_listed)
     for (Access access : { READS, STORES })
-      for (Memo& memo : std::span(memos + access * MEMOS, memo_masks[access] / 16 + 1))
-        if (UNLIKELY(m.is_inside(memo.proto))) m.is_dead(memo.proto) ? (void)(memo = {}) : (m.pin(memo.proto), recent_prototypes[0] == 1) ? (void)0 : note_prototype(memo.proto);
+      m.each_entry_inside<offsetof(Memo, proto)>(std::span(memos + access * MEMOS, memo_masks[access] / 16 + 1), false, [&](Memo& memo) {
+        m.is_dead(memo.proto) ? (void)(memo = {}) : (m.pin(memo.proto), recent_prototypes[0] == 1) ? (void)0 : note_prototype(memo.proto);
+      });
   if (fact_rows && !is_prebuilding) note_survivors([&](auto count) { each_object(first_own(), [&](P p, B is_live) { if (is_live && !m.is_unfinished(P_R(p))) count(p); }); });
   if (doubts) settle_doubts(m);
   if (has_recent_texts)
-    for (auto& recent : recent_texts) if (recent.string >= HEAP && (reason & MOVING || m.is_dead(recent.string))) recent = {};
+    m.each_entry_inside<0>(std::span(recent_texts, std::size(recent_texts)), true, [](auto& recent) { recent = {}; });
+  if (has_recent_texts && reason & MOVING)
+    for (auto& recent : recent_texts) if (recent.string >= HEAP) recent = {};
   if (has_trimmed_arrays)
     for (Trimmed& known : trimmed_arrays) if (known.array >= HEAP && (reason & MOVING || m.is_dead(known.array))) known = {};
   if (FENCING) review_fences(m);

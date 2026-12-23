@@ -746,6 +746,7 @@ export class Linker {
         finds_dangling: +FINDS_DANGLING,
         trims: +!this.front.options.without?.includes("trimming"),
         sleeps: +!!this.front.options.withDormancy,
+        lanes: +!this.front.options.without?.includes("lanes"),
         tours: +!!this.front.options.withTours,
         recorded_patterns,
         reads,

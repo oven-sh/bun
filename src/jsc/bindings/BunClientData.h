@@ -19,8 +19,9 @@ class TopExceptionScope;
 namespace Bun {
 // A TerminationException that has unwound past the outermost script frame (!vm.isEntered()) is the VM's stop arriving
 // at native code that keeps running: take it off the VM, reset JSC's request flag as an entry-scope exit would, forbid
-// execution (WebCore's forbidExecution() at the same point). Beneath script it stays pending for JSC to unwind. True if
-// taken. bindings.cpp.
+// execution (WebCore's forbidExecution() at the same point), and, until the exit sequence begins, fire the termination
+// trap again so that script which this native code still enters (a getter, a Proxy trap) is unwound too. Beneath script
+// it stays pending for JSC to unwind. True if taken. bindings.cpp.
 bool takeTerminationOutsideScript(JSC::VM&, JSC::TopExceptionScope&);
 }
 extern "C" bool Bun__VM__takeTerminationOutsideScript(JSC::JSGlobalObject*);

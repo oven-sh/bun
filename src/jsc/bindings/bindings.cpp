@@ -6622,6 +6622,11 @@ bool Bun::takeTerminationOutsideScript(JSC::VM& vm, JSC::TopExceptionScope& scop
     if (vm.hasTerminationRequest() && !vm.traps().needHandling(JSC::VMTraps::NeedTermination))
         vm.clearHasTerminationRequest();
     vm.setExecutionForbidden();
+    // Stays requested until the exit sequence. Native code that drops `Terminated` and goes on (a print, a clone)
+    // enters script again: the trap unwinds it at its first check, as a termination that stays pending does beneath
+    // script. Teardown enters none, and each throw walks every CodeBlock.
+    if (!Bun__VirtualMachine__isShuttingDown(WebCore::clientData(vm)->bunVM))
+        vm.notifyNeedTermination();
     return true;
 }
 

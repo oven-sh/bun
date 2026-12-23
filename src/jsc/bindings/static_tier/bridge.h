@@ -1464,7 +1464,9 @@ static B host_cancel_stop(void) {
 }
 // Arguments take no stack here, but as in the engine, a call whose arguments would not fit throws. Both stacks count.
 static B lacks_room_for(u64 count) {
-  if (count > MAX_ARGUMENTS) return true;
+  // The limit falls with the depth, so a recursion that passes a long list ends soon. It stays above the engine's. As in src/emit.ts.
+  u64 used = HEAP - std::min<u64>(HEAP, (u64)currentStackPointer());
+  if (count + std::min(used / 4, MAX_ARGUMENTS / 8 * 3) + used / 128 > MAX_ARGUMENTS) return true;
   u64 bytes = std::min<u64>(8 * count, 256 * KB);
   return (u64)currentStackPointer() < STACK_BOTTOM + 8 * MB + bytes || (is_connected() && (P)engineStack < (P)BRIDGE.realm->vm().softStackLimit() + StaticTierGuard::roomForCall + bytes);
 }

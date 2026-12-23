@@ -175,11 +175,19 @@ export class OpenLowering extends Lowering {
   /** Programs count on JavaScriptCore to keep the parameters of a function that waits. See "Idle parameters" in DESIGN.md. */
   protected override keptRegisters() {
     const { fn } = this;
-    if (!fn.node.async || this.suspensions.length < 2 || !fn.parent || !this.seesDeaths) return [];
+    if (this.suspensions.length < 2 || !fn.parent || !this.seesDeaths) return [];
+    if (!fn.node.async && !(this.isModest && (fn.node.seemsToWait ??= seemsToWait(fn.node)))) return [];
     const parameters: Node[] = fn.node.params.flatMap(boundNames).slice(0, 64);
-    return [implicitVar(fn, "this"), ...parameters.map(id => id.v)].flatMap(v =>
+    const kept = [implicitVar(fn, "this"), ...parameters.map(id => id.v)].flatMap(v =>
       this.initialized.has(v) && !this.isGlobal(v) ? this.reg(v.record ?? v) : [],
     );
+    // A transpiled async function has its parameters in the function around its generator.
+    const hasOuter =
+      this.isModest && fn.free.values().some(v => v.kind === "param" && v.fn === fn.parent && !this.isGlobal(v));
+    return hasOuter ? [...kept, this.self] : kept;
+  }
+  protected get isModest(): boolean {
+    return true;
   }
   protected get seesDeaths(): boolean {
     return !this.fn.prelude && !!this.snapshot.realm.__mentions?.weak;
@@ -911,3 +919,12 @@ export class OpenLowering extends Lowering {
     return super.evaluate(n);
   }
 }
+
+/** A generator that is run like an async function, or makes a weak reference. A mere iterator is much faster if it keeps nothing. */
+const seemsToWait = (generator: Node) =>
+  !!generator.parent?.arguments?.includes(generator) ||
+  contains(generator.body, n =>
+    n.type === "YieldExpression"
+      ? !n.delegate && n.parent.type !== "ExpressionStatement"
+      : n.name === "WeakRef" || n.name === "register" || n.name === "signal",
+  );

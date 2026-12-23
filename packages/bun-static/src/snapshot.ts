@@ -102,6 +102,8 @@ export interface Global {
 export type Key = string | symbol;
 /** Keys, by the path of a built-in. */
 export type Changes = Map<string, Key[]>;
+const NAMES_ASYNC_FUNCTION =
+  /\b(\w+) = (?:Object\.getPrototypeOf)?\(?async (?:function ?\(\)|\(\) =>) \{\s*\}\)?\.constructor\b/g;
 /** The build has made something that the image cannot hold. Made at run time, it would be fine. */
 export class NeedsRunTime extends Error {
   constructor(
@@ -800,6 +802,16 @@ export class Snapshot {
     for (const [, name] of runsNothing ? [] : source.matchAll(/\b(?:globalThis|global|window)\.((?:\$|__)\w+)/g))
       if (Object.hasOwn(this.library.get(this.realm), name) && !this.hasGlobal(name) && !this.missingGlobals.has(name))
         this.refuse("a global whose name the build has a use for");
+    // Such a function would not stop the build at its first await.
+    for (const [, name] of runsNothing ? [] : source.matchAll(NAMES_ASYNC_FUNCTION))
+      if (
+        program.statements
+          .slice(0, count)
+          .some((s: Node) => !isFunction(s) && RegExp(`\\b${name}\\(`).test(source.slice(s.start, s.end)))
+      )
+        this.refuse("an async function from a string");
+    for (const [o, { keys, isPassedOn }] of this.iteratorPrototypes)
+      if (Reflect.ownKeys(o as object).length !== keys && (open || !isPassedOn)) this.refuse("changing a built-in");
     this.#findHostChanges();
     if (!open) this.#passOnToGenerators();
     for (const [f, { fn }] of open ? [] : (this.closures as Map<any, Closure>)) {
@@ -831,6 +843,8 @@ export class Snapshot {
     for (const f of this.closures.keys()) this.prototypes.add(Object.getOwnPropertyDescriptor(f, "prototype")?.value);
   }
 
+  /** Those of the build's realm, with how many keys they had at first. The iterators of run time have the prelude's. */
+  iteratorPrototypes = new Map<unknown, { keys: number; isPassedOn: boolean }>();
   /** The generators of a closed program are of the prelude's classes, which do not inherit what it has added for the engine's. */
   #passOnToGenerators() {
     const [, , { prototype: plain }, { prototype: async }] = this.prelude("FUNCTION_PROTOTYPES");
@@ -902,6 +916,10 @@ export class Snapshot {
   get text() {
     if (this.parts) return this.parts.text;
     return this.#text?.source === this.source ? this.#text : (this.#text = new ProgramText(this.source));
+  }
+  #definesApply?: boolean;
+  get definesApply() {
+    return (this.#definesApply ??= !this.parts && /(?<![\w$.])apply[(:]|\.apply = /.test(this.source));
   }
   /** A large program in parts spells too much for some guesses. */
   get isSmall() {
@@ -1049,6 +1067,10 @@ export class Snapshot {
       return ((stopped = true), new Promise(() => {}));
     };
     vm.runInContext(WATCH_JOBS, context)(never);
+    const unnamedPrototypes = vm.runInContext(
+      `[(async function* () {}).prototype.__proto__, [].keys().take(0), "".matchAll(/a/g)].map(o => o.__proto__)`,
+      context,
+    );
     const originalEval = realm.eval;
     this.#texts.clear();
     if ((this.#evaluates ??= !this.parts && evaluates(this.text)))
@@ -1480,6 +1502,10 @@ export class Snapshot {
       context,
     );
     const generator = vm.runInContext("(function* () {}).prototype.__proto__", context);
+    const [ofAsync, ...others] = unnamedPrototypes;
+    this.iteratorPrototypes = new Map(
+      [ofAsync, ...others, ...iterators].map(o => [o, { keys: Reflect.ownKeys(o).length, isPassedOn: o === ofAsync }]),
+    );
     const library = [
       realm,
       realm.Math,

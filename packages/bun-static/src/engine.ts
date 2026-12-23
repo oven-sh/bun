@@ -100,8 +100,9 @@ export function onlyPassesFiles({ instances, owner, inference }: Plan) {
 }
 
 /** Obfuscated code gets each name from a call. An unknown key in a variable is mostly that of a static member. */
-const mayReplacePrototype = ({ node, args: [f, key, value] }: Instr, constructed: Set<Class>) =>
-  (key.type.atoms?.includes("prototype") ?? (!!(key.type.bits & STR) && !!node.left?.property?.callee)) &&
+const mayReplacePrototype = ({ node, args: [f, key, value] }: Instr, constructed: Set<Class>, isSpelled: boolean) =>
+  (key.type.atoms?.includes("prototype") ??
+    (!!(key.type.bits & STR) && (isSpelled || !!node.left?.property?.callee))) &&
   value.type.cls.some(c => c.kind === "object" && !(c.proto && c.proto === f.type.only?.prototype)) &&
   f.type.cls.length > 0 &&
   f.type.cls.every(c => c.code && !c.code.fn.classNode && constructed.has(c));
@@ -246,6 +247,7 @@ function unfaithful(plan: Plan): [Instr, string][] {
   const constructed = new Set(
     plan.owner.keys().flatMap(i => (i.op === "new" || (i.op === "call" && i.x.super) ? i.args[0].type.cls : [])),
   );
+  const spellsPrototype = /(?<![=!]= |case )"prototype\\?"(?!, \{| [=!]=| in )/.test(snapshot.source);
   const everywhere =
     (hidesGlobals && "computes the name of a global variable") ||
     spoilsEngine(snapshot) ||
@@ -354,10 +356,14 @@ function unfaithful(plan: Plan): [Instr, string][] {
     )
       out.push([i, "a pattern with a protocol of its own"]);
     const operand = i.args[0]?.type.cls ?? [];
-    if (!fn.prelude && i.op === "set" && mayReplacePrototype(i, constructed))
+    if (!fn.prelude && i.op === "set" && mayReplacePrototype(i, constructed, spellsPrototype))
       out.push([i, "a computed key that may replace the prototype of a constructor"]);
     if (fn.prelude && misreadsRedefined(plan, i))
       out.push([i, "this use of a function whose name or length is redefined"]);
+    const changed =
+      i.op === "set" || i.op === "delete" ? i.args[0] : /,(definePropert\w+|assign)$/.test(callee) && i.args[2];
+    if (!fn.prelude && changed && snapshot.iteratorPrototypes.has(changed.type.only))
+      out.push([i, "the prototype of a built-in iterator"]);
     const unusual = !fn.prelude && unusualUse(plan, i, callee);
     if (unusual) out.push([i, unusual]);
     if (
@@ -625,8 +631,12 @@ export function moveByRule(snapshot: Snapshot, names: string[]) {
 export const IGNORED_RULES = "rules about types and ownership do not apply to a program with dynamic objects";
 /** What an open program is known to do differently from Bun without stopping. */
 export function caveats({ open, text, isSigned, forEngine }: Snapshot): string[] {
-  if (!open) return [];
+  const ofHeap = text.own.has(/\b(objectTypeCounts|(generate|write|get)HeapSnapshot\w*\()|\bheapStats\d*\(/)
+    ? [UNCOUNTED]
+    : [];
+  if (!open) return ofHeap;
   return [
+    ...ofHeap,
     text.has(/\bnew [\w.]*Worker\d*\((?!"\/\$bunfs)/) &&
       "a worker whose file the build cannot name is not in the executable",
     text.own.has(/\bdelete _*require\.cache\[(?!key\], __strangers)/) &&
@@ -634,6 +644,8 @@ export function caveats({ open, text, isSigned, forEngine }: Snapshot): string[]
     isSigned && !forEngine.length && IGNORED_RULES,
   ].filter(text => typeof text === "string");
 }
+
+const UNCOUNTED = "heap snapshots and the counts of heapStats() leave out the objects of statically compiled code";
 
 /** Moves the functions that have errors. Returns whether any could be moved. */
 export function moveToEngine(plan: Plan): boolean {

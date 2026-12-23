@@ -415,7 +415,9 @@ export async function compileProgram(entry: string, signatures: string, options:
   const isSmall = bundle.source.length <= SMALL_SOURCE;
   const allowsParts = wantsParts || !(movesCode || options.without?.includes("parts") || (wantsOpen && isSmall));
   const allowsSystem = allowsParts && !refusesSystem(options);
-  const wantsSystem = allowsSystem && (wantsParts || forSystem || !isSmall || options.execArgv?.length);
+  // Only the system library adds the static heap to these.
+  const weighsHeap = isSmall && bundle.source.includes('"bun:jsc"') && /\bheapSize\b/.test(bundle.source);
+  const wantsSystem = allowsSystem && (wantsParts || forSystem || weighsHeap || !isSmall || options.execArgv?.length);
   const asked: Made = {};
   const usesSystem = allowsSystem && !wantsSystem && needsSystemLibrary(bundle.source, wholeLibrary(options), asked);
   const computing = usesSystem ? planIfComputing(bundle, signatures, options, asked) : undefined;

@@ -356,6 +356,8 @@ const throwLeftOut = () =>
   );
 const FIXED_PROTOTYPE = "Cannot set __proto__ through a computed key in statically compiled code";
 const storePrototype = value => void (($is(value, "object") || value === null) && throwTypeError(FIXED_PROTOTYPE));
+const throwFixedPrototype = () =>
+  throwTypeError("Cannot replace the prototype of a constructor through a computed key. Build with --without closed");
 function deleteFromPrimitive(_, key) {
   if (hasOwn(this, key)) throwPermanent();
 }
@@ -617,8 +619,9 @@ const newGenerator = frame => new Generator(frame);
 function checkDelegated(mode, sent) {
   if (mode === 2 || (mode === 0 && sent !== undefined)) $unsupported("sending a value or an error through yield*");
 }
-function delegatedResult(inner) {
-  if (inner instanceof Generator) return $fromFrame(inner.$$frame, "result");
+const isFinishedGenerator = source => !$is(source, "host") && source instanceof Generator && source.$$done;
+function delegatedResult(inner, wasDone) {
+  if (inner instanceof Generator) return wasDone ? undefined : $fromFrame(inner.$$frame, "result");
   if (inner instanceof ProtocolSteps) return inner.$$current();
 }
 const isDynamicArray = list => __open && $isDynamic(list) && $is(list, "array");

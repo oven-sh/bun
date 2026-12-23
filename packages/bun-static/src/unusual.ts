@@ -17,6 +17,19 @@ export function unusualUse({ inference, owner }: Plan, i: Instr, callee: string)
   const isA = (t: Type | undefined, C: Function) =>
     !!t?.cls.length && t.cls.every(c => inference.inherits(c, C.prototype));
 
+  // Loggers copy an error this way. What is caught may also be of the engine.
+  const listsHidden = /,(getOwnPropertyNames|getOwnPropertyDescriptors|ownKeys)$/.test(callee);
+  if (listsHidden || (/,(hasOwn|getOwnPropertyDescriptor)$/.test(callee) && second && keyOf(i.args[3]) === "stack")) {
+    const own = first?.cls.filter(c => !c.host) ?? [];
+    if (
+      own.length &&
+      own.every(
+        c => inference.inherits(c, Error.prototype) && !(c.singleton && inference.snapshot.prototypes.has(c.singleton)),
+      )
+    )
+      return "the own properties of an error";
+  }
+
   const defines = callee.endsWith(",defineProperty") && second;
   const assigned =
     callee === "Object,value,assign" &&

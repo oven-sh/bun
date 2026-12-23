@@ -1274,7 +1274,13 @@ export class Lowering {
       const onlyRead = ({ node }: Var["refs"][0]) => {
         const p = node.parent;
         if (p.type === "SpreadElement" || node.isMapping || p.isCallee) return true;
-        if (p.type === "CallExpression") return p.callee.property?.name === "apply" && p.arguments[1] === node;
+        // A method of that name may change the array, which a later use would see.
+        if (p.type === "CallExpression")
+          return (
+            p.callee.property?.name === "apply" &&
+            p.arguments[1] === node &&
+            (v!.refs.length < 2 || !target.type || !this.snapshot.definesApply)
+          );
         return isOnlyPeekedAt(node);
       };
       // The caller has made the array for this call.
@@ -2391,13 +2397,15 @@ export class Lowering {
         const value = n.argument ? this.expr(n.argument) : this.const(undefined);
         if (!n.delegate) return this.yield(value, n.parent?.type !== "ExpressionStatement");
         if (this.fn.node.async) return this.delegateAsync(value);
+        // The test would make each result possibly undefined, and a call hardly gives a generator that has run.
+        const wasDone = n.argument.callee ? this.const(false) : this.helper("isFinishedGenerator", value);
         const inner = this.iterate(value, [], item => {
           this.emit("store", [this.frame, item], VALUE);
           const sent = this.suspend();
           this.helper("checkDelegated", this.sentMode, sent);
           this.afterYield(sent);
         });
-        return this.helper("delegatedResult", inner);
+        return this.helper("delegatedResult", inner, wasDone);
       }
       case "AwaitExpression": {
         const outer = this.#awaitedCall;

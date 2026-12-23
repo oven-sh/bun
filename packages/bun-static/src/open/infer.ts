@@ -419,6 +419,13 @@ export class OpenInference extends Inference {
     if (changes && isDynamic(i.args[0].type) && !i.args[0].type.only && !i.x && keyOf(i.args[1]) !== undefined)
       if (i.node.left?.object?.type !== "ThisExpression") this.write(this.#stored(keyOf(i.args[1])!), UNDEFINED);
     const method = i.op === "call" ? i.node.callee?.property?.name : undefined;
+    // The iterators of run time do not inherit from what the build has found.
+    if (
+      (changes || CHANGERS.test(method)) &&
+      !this.current.fn.prelude &&
+      this.snapshot.iteratorPrototypes.has(i.args[changes ? 0 : 2]?.type.only)
+    )
+      this.snapshot.refuse("changing a built-in");
     const defined = method === "defineProperty" && i.args[3] && !i.args[2].type.only && keyOf(i.args[3]);
     if (defined) this.write(this.#stored(defined), UNDEFINED);
     const note = (only: unknown, n: number) => {
@@ -490,7 +497,9 @@ export class OpenInference extends Inference {
     // A prototype that reflection has found is no constant.
     const disturbs = likely(i.args[at])
       ? isGuarded(guards.get(likely(i.args[at])))
-      : (key === "next" || key === "return") && (this.#findsIterators ??= this.snapshot.text.has(ITERATOR_PROTOTYPE));
+      : (key === "next" || key === "return" || (key === undefined && !!name && !!(name.type.bits & T.STRING))) &&
+        ((this.#findsIterators ??= this.snapshot.text.has(ITERATOR_PROTOTYPE)) ||
+          (!this.current.fn.prelude && this.#climbedTo(base(i.args[at]), true).length > 0));
     if (disturbs) this.write(this.#oddArrays, UNDEFINED);
     const views = T.kindPart(t, "%typed", true).cls;
     const isProtocol = key === "constructor" || key === "__proto__" || key === Symbol.iterator;
@@ -541,6 +550,18 @@ export class OpenInference extends Inference {
     this.folded.get(o)?.add(key) ?? this.folded.set(o, new Set([key]));
     return this.snapshot.properties(o).get(key)?.value;
   }
+  #runsText?: boolean;
+  #definedKeys?: Set<Key>;
+  /** Neither the source nor a built-in seems to have such a member, so it comes from a computed key or from a string. */
+  #isDefinedNowhere(key: Key) {
+    const { parts, source, library } = this.snapshot;
+    if (parts || typeof key !== "string") return false;
+    this.#definedKeys ??= new Set([
+      ...(source.match(/(?<![\w$.])[\w$]+(?=[:(,\n]| })|(?<=\.)[\w$]+(?= = )/g) ?? []),
+      ...library.values().flatMap(members => Object.keys(members)),
+    ]);
+    return !this.#definedKeys.has(key);
+  }
   protected override lookupInBuiltin(start: any, key: Key, arm?: Arm, ownOnly?: boolean): Step[] {
     const { snapshot } = this;
     for (let o = start; o; o = !ownOnly && snapshot.prototypeOf(o)) {
@@ -559,7 +580,15 @@ export class OpenInference extends Inference {
     // Calling what is not there would only throw, so the program may well have added it.
     const isCalled = this.instr.node?.callee?.property?.name === key;
     const isOfPrimitive = PRIMITIVES.some(name => snapshot.realm[name].prototype === start);
-    if ((isCalled && isOfPrimitive) || ((isCalled || start?.prototype) && this.read(this.#stored(key)) !== NEVER)) {
+    const isWanted =
+      isCalled ||
+      (this.instr.node?.parent?.operator === "typeof" &&
+        (this.#runsText ??= !!this.#changedByText || snapshot.text.has("runInThisContext")));
+    if (
+      (isWanted && this.#isDefinedNowhere(key)) ||
+      (isCalled && isOfPrimitive) ||
+      ((isCalled || start?.prototype) && this.read(this.#stored(key)) !== NEVER)
+    ) {
       const { keys, slot } = this.#changesOf(start);
       (keys.add(key), this.wake(slot), this.fail("a changed built-in", arm));
     }

@@ -881,7 +881,11 @@ export class Emitter {
       const [isTooLong, refuse] = [gt(count, RUNTIME.MAX_ARGUMENTS), this.#throw(call("stack_overflow", []))];
       // Other callers stay small enough to be inlined.
       if (!i.dynamic && !this.plan.recursions.has(i)) return when(unlikely(isTooLong), refuse);
-      return when(unlikely(gt(count, 1024)), when(or(isTooLong, fillsHeap), refuse));
+      // As in lacks_room_for, with both sides times 128.
+      const used = sub(int(RUNTIME.HEAP), slot("top", 4));
+      const exceeds = (weight: number, limit: number) => gt(add(mul(count, 128), mul(used, weight)), 128 * limit);
+      const isTooDeep = and(exceeds(33, RUNTIME.MAX_ARGUMENTS), exceeds(1, (RUNTIME.MAX_ARGUMENTS / 8) * 5));
+      return when(unlikely(gt(count, 1024)), when(or(isTooLong, isTooDeep, fillsHeap), refuse));
     }
     const lengths = operands
       .filter(v => v.type.bits & T.STRING)

@@ -7,10 +7,11 @@ use bun_alloc::AllocError;
 use bun_collections::StringArrayHashMap;
 use bun_core::{LosslessFrom, MutableString, strings};
 use bun_core::{Output, slice_as_bytes};
-use bun_paths::{MAX_PATH_BYTES, OSPath, OSPathChar, PATH_MAX_WIDE, Path, SEP};
+use bun_paths::{MAX_PATH_BYTES, OSPath, OSPathChar, OSPathSliceZ, PATH_MAX_WIDE, Path, SEP};
 #[cfg(unix)]
 use bun_sys::beneath::{self, Symlinks};
 use bun_sys::{self, Fd, FdExt, File};
+use bun_threading::ThreadPool;
 use bun_wyhash::hash;
 
 mod crew;
@@ -21,6 +22,8 @@ pub mod input;
 mod npm_path;
 pub use npm_path::{normalize_npm_entry_path, npm_entry_destination};
 pub mod pack;
+mod tree_writer;
+pub use tree_writer::{TreeWriter, WriteError};
 pub mod zip;
 
 pub use bun_tar as tar;
@@ -81,7 +84,24 @@ fn log_archive_error(path: &[OSPathChar], err: impl core::fmt::Display) {
     Output::err(
         "archive error",
         "extracting {}: {}",
-        (bun_core::fmt::fmt_os_path(path, Default::default()), err),
+        (
+            bun_core::fmt::EscapeControlChars(bun_core::fmt::fmt_os_path(path, Default::default())),
+            err,
+        ),
+    );
+}
+
+fn log_entry(path: &[OSPathChar]) {
+    bun_core::prettyln!(
+        " {}",
+        bun_core::fmt::EscapeControlChars(bun_core::fmt::fmt_os_path(path, Default::default()))
+    );
+}
+
+fn log_path_too_long(path: &[OSPathChar]) {
+    bun_core::warn!(
+        "Skipping entry with a path longer than the maximum path length: {}\n",
+        bun_core::fmt::EscapeControlChars(bun_core::fmt::fmt_os_path(path, Default::default())),
     );
 }
 
@@ -98,7 +118,7 @@ impl Default for WriteStrategy {
 
 /// Never sizes a write or an allocation from the entry header or the sparse map, because
 /// nothing verifies them.
-pub struct EntryWriter {
+struct EntryWriter {
     file: File,
     /// One past the last byte written.
     end: i64,
@@ -109,7 +129,7 @@ pub struct EntryWriter {
 }
 
 impl EntryWriter {
-    pub fn new(file: File) -> Self {
+    fn new(file: File) -> Self {
         Self {
             file,
             end: 0,
@@ -131,7 +151,7 @@ impl EntryWriter {
         }
     }
 
-    pub fn write(
+    fn write(
         &mut self,
         strategy: &mut WriteStrategy,
         offset: i64,
@@ -174,7 +194,7 @@ impl EntryWriter {
     }
 
     /// `end` is the length of the file, which the last write need not have reached.
-    pub fn finish(&mut self, end: i64) -> bun_sys::Maybe<()> {
+    fn finish(&mut self, end: i64) -> bun_sys::Maybe<()> {
         if end > self.end {
             self.before_hole();
             bun_sys::ftruncate(self.file.fd(), end)?;
@@ -189,7 +209,7 @@ impl EntryWriter {
 /// make readable directories listable like node-tar does:
 /// https://github.com/npm/node-tar/blob/main/lib/mode-fix.js
 #[cfg(not(windows))]
-pub fn directory_mode(perm: bun_sys::Mode) -> bun_sys::Mode {
+fn directory_mode(perm: bun_sys::Mode) -> bun_sys::Mode {
     let mut mode = perm & 0o7777;
     if (mode & 0o400) != 0 {
         mode |= 0o100;
@@ -201,6 +221,18 @@ pub fn directory_mode(perm: bun_sys::Mode) -> bun_sys::Mode {
         mode |= 0o1;
     }
     mode
+}
+
+/// `openat` mode for a file entry, without its setuid, setgid and sticky bits.
+// first https://github.com/npm/cli/blob/feb54f7e9a39bd52519221bae4fafc8bc70f235e/node_modules/pacote/lib/fetcher.js#L65-L66
+// this.fmode = opts.fmode || 0o666
+//
+// then https://github.com/npm/cli/blob/feb54f7e9a39bd52519221bae4fafc8bc70f235e/node_modules/pacote/lib/fetcher.js#L402-L411
+//
+// we simplify and turn it into `entry.mode || 0o666` because we aren't accepting a umask or fmask option.
+#[cfg(not(windows))]
+fn file_mode(perm: bun_sys::Mode) -> bun_sys::Mode {
+    (perm & 0o777) | 0o666
 }
 
 const MAX_OS_PATH: usize = if cfg!(windows) {
@@ -316,7 +348,6 @@ impl DeferredSymlink {
 }
 
 /// The disk or the process has failed, so it is not about what the entry says or what the file system supports.
-#[cfg(unix)]
 fn is_resource_failure(errno: bun_sys::E) -> bool {
     use bun_sys::E;
     matches!(
@@ -325,7 +356,6 @@ fn is_resource_failure(errno: bun_sys::E) -> bool {
     )
 }
 
-#[cfg(unix)]
 fn only_resource_failure(result: bun_sys::Result<()>) -> bun_sys::Result<()> {
     result.or_else(|err| match is_resource_failure(err.get_errno()) {
         true => Err(err),
@@ -372,6 +402,139 @@ fn make_path_u16(dir_fd: Fd, sub_path: &[u16]) -> bun_sys::Maybe<()> {
     })
 }
 
+const CREATE_FLAGS: i32 = bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC;
+
+/// Creates or truncates the file, and makes the folders that lead to it if they are missing.
+#[cfg(not(windows))]
+fn create_file(
+    dir: Fd,
+    path: &OSPathSliceZ,
+    perm: bun_sys::Mode,
+    symlinks: Symlinks,
+) -> bun_sys::Maybe<File> {
+    use bun_sys::E;
+    let mode = file_mode(perm);
+    let open = || beneath::openat(dir, path, CREATE_FLAGS, mode, symlinks).map(File::from_fd);
+    match open() {
+        Err(err) if matches!(err.get_errno(), E::EACCES | E::EPERM | E::ENOENT) => {
+            let dirname = folder_of_entry(path);
+            if dirname.is_empty() {
+                return Err(err);
+            }
+            only_resource_failure(beneath::make_path(dir, dirname, symlinks))?;
+            open()
+        }
+        result => result,
+    }
+}
+#[cfg(windows)]
+fn create_file(dir: Fd, path: &OSPathSliceZ, _perm: bun_sys::Mode) -> bun_sys::Maybe<File> {
+    use bun_sys::E;
+    let path: &[u16] = path;
+    let open = || bun_sys::openat_windows(dir, path, CREATE_FLAGS, 0).map(File::from_fd);
+    match open() {
+        Err(err) if matches!(err.get_errno(), E::EPERM | E::ENOENT) => {
+            // `dirname` strips trailing separators.
+            let Some(dirname) = bun_paths::dirname(path) else {
+                return Err(err);
+            };
+            let _ = make_path_u16(dir, dirname);
+            open()
+        }
+        result => result,
+    }
+}
+
+pub struct ExtractedPackage {
+    /// See [`tar::Reader::skipped_header`].
+    pub skipped_header: bool,
+}
+
+/// Extracts what npm would of a package's tarball into `dir`, which is as for [`TreeWriter::new`].
+pub fn extract_npm_package(
+    tarball: &[u8],
+    dir: Fd,
+    pool: &'static ThreadPool,
+    log: bool,
+) -> crate::Result<ExtractedPackage> {
+    let mut reader = open_memory(tarball, Dialect::Npm)?;
+    let mut writer = TreeWriter::new(dir, pool);
+    let result = write_npm_entries(&mut reader, &mut writer, log);
+    // The writer is behind the reader, so its error is the first one.
+    if let Err(err) = writer.flush() {
+        if log {
+            log_archive_error(&err.path, err.errno);
+        }
+        return Err(err.into());
+    }
+    result.map(|()| ExtractedPackage {
+        skipped_header: reader.skipped_header(),
+    })
+}
+
+fn write_npm_entries(
+    reader: &mut MemoryDecoder<'_>,
+    writer: &mut TreeWriter,
+    log: bool,
+) -> crate::Result<()> {
+    let mut os_path_buf: Vec<OSPathChar> = Vec::new();
+
+    while let Some(entry) = reader.next_entry()? {
+        let name = os_path(entry, &mut os_path_buf)?;
+
+        // - ignore entries other than files (`true` can only be returned if type is file)
+        //   https://github.com/npm/cli/blob/93883bb6459208a916584cad8c6c72a315cf32af/node_modules/pacote/lib/fetcher.js#L419-L441
+        if entry.kind() != bun_sys::FileKind::File {
+            continue;
+        }
+
+        // TODO: .npmignore, or .gitignore if it doesn't exist
+        // https://github.com/npm/cli/blob/93883bb6459208a916584cad8c6c72a315cf32af/node_modules/pacote/lib/fetcher.js#L434
+
+        // packages usually have root directory `package/`, and scoped packages usually have root `<scopename>/`
+        // https://github.com/npm/cli/blob/93883bb6459208a916584cad8c6c72a315cf32af/node_modules/pacote/lib/fetcher.js#L442
+        let Some(name) = skip_path_components(name, 1) else {
+            continue;
+        };
+        let Some(path) = npm_entry_destination(entry)? else {
+            if log {
+                log_path_too_long(name);
+            }
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let logged_path = log.then(|| path.to_vec());
+        if let Some(path) = &logged_path {
+            log_entry(path);
+        }
+
+        let has_data = entry.size() > 0;
+        writer.create(path, entry.perm())?;
+        if !has_data {
+            writer.close(0)?;
+            continue;
+        }
+        let size = loop {
+            let event = reader.next().inspect_err(|err| {
+                if let Some(path) = &logged_path
+                    && writer.flush().is_ok()
+                {
+                    log_archive_error(path, err);
+                }
+            });
+            match event? {
+                Event::Data { offset, bytes } => writer.write(offset, bytes)?,
+                Event::EndOfEntry { size } => break size,
+                Event::NeedInput | Event::Entry(_) | Event::EndOfArchive => break 0,
+            }
+        };
+        writer.close(size)?;
+    }
+    Ok(())
+}
+
 pub struct Archiver;
 
 pub mod archiver {
@@ -403,14 +566,20 @@ pub mod archiver {
     pub struct ExtractOptions {
         pub depth_to_skip: usize,
         pub log: bool,
-        pub npm: bool,
-        pub skip_symlinks: bool,
-        /// Only this call writes to the destination, so it holds no symlink until the last entry is out.
-        pub new_destination: bool,
+        pub symlinks: SymlinkPolicy,
+    }
+
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    pub enum SymlinkPolicy {
+        /// Symlink entries are extracted, and the destination may already hold symlinks.
+        #[default]
+        Extract,
+        /// Symlink entries are skipped, and only this call writes to the destination, so it never holds one.
+        SkipInNewDestination,
     }
 }
 
-pub use archiver::{Context, ExtractOptions, Plucker};
+pub use archiver::{Context, ExtractOptions, Plucker, SymlinkPolicy};
 
 pub trait ArchiveAppender {
     /// Mirrors `@hasDecl(Child, "onFirstDirectoryName")`.
@@ -420,9 +589,6 @@ pub trait ArchiveAppender {
         false
     }
     fn on_first_directory_name(&mut self, _name: &[u8]) {}
-
-    /// See [`tar::Reader::skipped_header`].
-    fn on_skipped_header(&mut self) {}
 
     fn on_skipped_symlink(&mut self, _path: &[OSPathChar], _target: &[u8]) {}
 }
@@ -482,15 +648,9 @@ impl Archiver {
         appender: &mut A,
         options: ExtractOptions,
     ) -> crate::Result<u32> {
-        let dialect = if options.npm {
-            Dialect::Npm
-        } else {
-            Dialect::General
-        };
-        let mut reader = open_memory(file_buffer, dialect)?;
+        let mut reader = open_memory(file_buffer, Dialect::General)?;
         let mut os_path_buf: Vec<OSPathChar> = Vec::new();
         let mut count: u32 = 0;
-        let dir_fd = dir;
 
         // reshaped for borrowck — ctx is Option<&mut>, rebound as needed
         let mut ctx = ctx;
@@ -499,10 +659,9 @@ impl Archiver {
         let mut deferred_symlinks: Vec<DeferredSymlink> = Vec::new();
 
         #[cfg(unix)]
-        let symlinks = if options.new_destination {
-            Symlinks::Follow
-        } else {
-            Symlinks::FollowInside
+        let symlinks = match options.symlinks {
+            SymlinkPolicy::Extract => Symlinks::FollowInside,
+            SymlinkPolicy::SkipInNewDestination => Symlinks::Follow,
         };
 
         let mut write_strategy = WriteStrategy::default();
@@ -528,39 +687,18 @@ impl Archiver {
 
             let kind = entry.kind();
 
-            if options.npm {
-                // - ignore entries other than files (`true` can only be returned if type is file)
-                //   https://github.com/npm/cli/blob/93883bb6459208a916584cad8c6c72a315cf32af/node_modules/pacote/lib/fetcher.js#L419-L441
-                if kind != bun_sys::FileKind::File {
-                    continue;
-                }
-
-                // TODO: .npmignore, or .gitignore if it doesn't exist
-                // https://github.com/npm/cli/blob/93883bb6459208a916584cad8c6c72a315cf32af/node_modules/pacote/lib/fetcher.js#L434
-            }
-
-            if options.skip_symlinks && kind == bun_sys::FileKind::SymLink {
+            if options.symlinks == SymlinkPolicy::SkipInNewDestination
+                && kind == bun_sys::FileKind::SymLink
+            {
                 continue;
             }
 
             let Some(pathname) = skip_path_components(pathname_z, options.depth_to_skip) else {
                 continue;
             };
-            let destination = if options.npm {
-                debug_assert_eq!(options.depth_to_skip, 1);
-                npm_entry_destination(entry)?
-            } else {
-                unrooted_entry_destination(pathname)
-            };
-            let Some(path) = destination else {
+            let Some(path) = unrooted_entry_destination(pathname) else {
                 if options.log {
-                    bun_core::warn!(
-                        "Skipping entry with a path longer than the maximum path length: {}\n",
-                        bun_core::fmt::EscapeControlChars(bun_core::fmt::fmt_os_path(
-                            pathname,
-                            Default::default()
-                        )),
-                    );
+                    log_path_too_long(pathname);
                 }
                 continue;
             };
@@ -570,13 +708,7 @@ impl Archiver {
             let path_slice: &[OSPathChar] = &path;
 
             if options.log {
-                bun_core::prettyln!(
-                    " {}",
-                    bun_core::fmt::EscapeControlChars(bun_core::fmt::fmt_os_path(
-                        path_slice,
-                        Default::default()
-                    ))
-                );
+                log_entry(path_slice);
             }
 
             count += 1;
@@ -590,7 +722,7 @@ impl Archiver {
                     #[cfg(not(windows))]
                     {
                         let mode = directory_mode(entry.perm());
-                        match beneath::mkdirat(dir_fd, path_slice, mode, symlinks) {
+                        match beneath::mkdirat(dir, path_slice, mode, symlinks) {
                             Ok(()) => {}
                             Err(err) => {
                                 // It's possible for some tarballs to return a directory twice, with and
@@ -605,7 +737,7 @@ impl Archiver {
                                     return Err(err.into());
                                 }
                                 only_resource_failure(beneath::make_path(dir, dirname, symlinks))?;
-                                let made = beneath::mkdirat(dir_fd, path_slice, 0o777, symlinks);
+                                let made = beneath::mkdirat(dir, path_slice, 0o777, symlinks);
                                 only_resource_failure(made)?;
                             }
                         }
@@ -639,55 +771,10 @@ impl Archiver {
                     appender.on_skipped_symlink(path_slice, link_target);
                 }
                 bun_sys::FileKind::File => {
-                    // first https://github.com/npm/cli/blob/feb54f7e9a39bd52519221bae4fafc8bc70f235e/node_modules/pacote/lib/fetcher.js#L65-L66
-                    // this.fmode = opts.fmode || 0o666
-                    //
-                    // then https://github.com/npm/cli/blob/feb54f7e9a39bd52519221bae4fafc8bc70f235e/node_modules/pacote/lib/fetcher.js#L402-L411
-                    //
-                    // we simplify and turn it into `entry.mode || 0o666` because we aren't accepting a umask or fmask option.
                     #[cfg(not(windows))]
-                    let mode: bun_sys::Mode = (entry.perm() & 0o777) | 0o666;
-
-                    let flags = bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC;
-
+                    let output = create_file(dir, &path, entry.perm(), symlinks)?;
                     #[cfg(windows)]
-                    let file_handle_native: Fd =
-                        match bun_sys::openat_windows(dir_fd, path_slice, flags, 0) {
-                            Ok(fd) => fd,
-                            Err(e) => match e.get_errno() {
-                                bun_sys::E::EPERM | bun_sys::E::ENOENT => {
-                                    // `dirname` strips trailing separators.
-                                    let Some(dirname) = bun_paths::dirname(path_slice) else {
-                                        return Err(e.into());
-                                    };
-                                    let _ = make_path_u16(dir, dirname);
-                                    bun_sys::openat_windows(dir_fd, path_slice, flags, 0)?
-                                }
-                                _ => return Err(e.into()),
-                            },
-                        };
-
-                    #[cfg(not(windows))]
-                    let file_handle_native: Fd = {
-                        // dir.createFileZ(.{truncate, mode}) → bun_sys::openat
-                        match beneath::openat(dir_fd, &path, flags, mode, symlinks) {
-                            Ok(fd) => fd,
-                            Err(err) => match err.get_errno() {
-                                bun_sys::E::EACCES | bun_sys::E::EPERM | bun_sys::E::ENOENT => {
-                                    let dirname = folder_of_entry(path_slice);
-                                    if dirname.is_empty() {
-                                        return Err(err.into());
-                                    }
-                                    let made = beneath::make_path(dir, dirname, symlinks);
-                                    only_resource_failure(made)?;
-                                    beneath::openat(dir_fd, &path, flags, mode, symlinks)?
-                                }
-                                _ => return Err(err.into()),
-                            },
-                        }
-                    };
-
-                    let output = File::from_fd(file_handle_native);
+                    let output = create_file(dir, &path, entry.perm())?;
 
                     let size = usize::lossless_from(entry.size().max(0).unsigned_abs());
 
@@ -729,12 +816,8 @@ impl Archiver {
             }
         }
 
-        if reader.skipped_header() {
-            appender.on_skipped_header();
-        }
-
         #[cfg(unix)]
-        create_deferred_symlinks(dir_fd, &deferred_symlinks, &mut |path, target| {
+        create_deferred_symlinks(dir, &deferred_symlinks, &mut |path, target| {
             if options.log {
                 bun_core::warn!(
                     "Skipping symlink that could not be created: {} -> {}\n",

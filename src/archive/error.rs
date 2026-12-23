@@ -110,6 +110,12 @@ impl From<bun_tar::Error> for Error {
     }
 }
 
+impl From<crate::WriteError> for Error {
+    fn from(e: crate::WriteError) -> Self {
+        Self::Sys(e.errno)
+    }
+}
+
 impl From<ReadDataError> for Error {
     fn from(e: ReadDataError) -> Self {
         match e {

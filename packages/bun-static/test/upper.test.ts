@@ -7,7 +7,8 @@ import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 import { hasTier } from "./tier";
 
 const CLI = join(import.meta.dir, "../cli.ts");
-const [HELD, MIXED] = ["held", "mixed"].map(name => join(import.meta.dir, `upper/${name}.mjs`));
+const sourceOf = (name: string) => join(import.meta.dir, `upper/${name}.mjs`);
+const [HELD, MIXED] = ["held", "mixed"].map(sourceOf);
 const MODES = ["parts", "closed,parts", "inference"];
 
 async function run(cwd: string, cmd: string[], variables = {}) {
@@ -79,6 +80,16 @@ describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
       });
       await build(cwd, "main.js", "inference");
       expect(await run(cwd, ["./main", "13e7"])).toBe("499500");
+    },
+    600_000,
+  );
+
+  test.concurrent(
+    "may begin within a region",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {});
+      await build(cwd, sourceOf("region"), "parts", { BUN_STATIC_LOWER_HEAP: "0.3" });
+      for (let pages = 0; pages < 10; pages++) expect(await run(cwd, ["./main", "" + pages])).toBe("131071 true");
     },
     600_000,
   );

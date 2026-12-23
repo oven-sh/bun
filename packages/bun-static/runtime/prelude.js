@@ -747,6 +747,15 @@ const SPARSE = {
       if ($present(list, i)) out[i] = $call(f, self, $at(list, i), i, list);
     return out;
   },
+  /** For one that is too long for `out`, unless `f` throws or shortens it. */
+  items(out, list, f) {
+    "use sparse";
+    "use rare";
+    for (const item of list) {
+      if (out.length >= 2 ** 27) throwTooLong();
+      $push(out, f === undefined ? item : f(item, out.length));
+    }
+  },
   pop(list) {
     "use sparse";
     "use rare";
@@ -1019,7 +1028,8 @@ function arrayFrom(source, f) {
   const method = kindOfHost(source) === HostKind.LIST ? Array.prototype.values : source[Symbol.iterator];
   if (method != null && typeof method !== "function") throwTypeError(`Array${NOT_A_METHOD}`);
   if (method != null) {
-    if ($is(source, "indexed") || $is(source, "host"))
+    if ($isSparse(source) && SPARSE.length(source) > 2 ** 28) SPARSE.items(out, source, f);
+    else if ($is(source, "indexed") || $is(source, "host"))
       for (const item of source) $push(out, f === undefined ? item : f(item, out.length));
     else
       for (const steps = stepsFrom($call(method, source)); steps.$$step();) {
@@ -1417,6 +1427,7 @@ for (const [format, Typed] of FORMATS.map(name => globalThis[`${name}Array`]).en
       return count >= 0 && count <= limit ? $typed(name, count >>> 0) : unusualView(Typed, count);
     }
     const items = $is(source, "typed") || ($is(source, "list") && spreadsByIndex(source)) ? source : arrayFrom(source);
+    if ($isSparse(items) && SPARSE.length(items) >= 2 ** 29) refuseLength(0, "");
     const count = $is(items, "indexed") ? items.length : 0;
     if (size > 1 && count > limit) refuseLength(0, "");
     if (count > (__inParts ? HUGE / 8 : HUGE)) needRoom(count * size);
@@ -1638,6 +1649,7 @@ __native(Set, function (items) {
 });
 function addEntries(map, entries, name) {
   "use visible";
+  "use sparse";
   const { set } = map;
   if (typeof set !== "function") throwTypeError(`'set' property of a ${name} should be callable.`);
   for (const entry of entries)
@@ -1665,6 +1677,7 @@ function copiesTable(to, from, C) {
   return true;
 }
 function addItems(set, items, name) {
+  "use sparse";
   "use visible";
   const { add } = set;
   if (typeof add !== "function") throwTypeError(`'add' property of a ${name} should be callable.`);
@@ -1851,6 +1864,7 @@ implement(Object, {
     return out;
   },
   fromEntries(entries) {
+    "use sparse";
     $nonnull(entries, "\0 is not an object" + QUOTES_NOTHING);
     const out = {};
     for (const entry of entries)
@@ -2443,6 +2457,7 @@ function writeJSON(at, x, gap, indent, depth, replacer, names, ancestor) {
   if (!(depth & (depth - 1))) ancestor = x;
   const inner = gap && indent + gap;
   if ($is(x, "array") || ((__open ? isExotic(x) : $is(x, "host")) && isArray(x))) {
+    if ($isSparse(x)) SPARSE.limit(x);
     const first = (at = $c_text_unit(at, 91));
     for (let i = 0, n = $is(x, "array") && (!__open || $isRegular(x)) ? x.length : lengthToWrite(x); i < n; i++) {
       at = $c_text_add(i ? $c_text_unit(at, 44) : at, inner);

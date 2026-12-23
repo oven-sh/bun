@@ -379,6 +379,20 @@ export class OpenLowering extends Lowering {
     const stops = !this.fn.prelude || (!this.snapshot.parts && this.fn.parent?.name === "bind");
     if (stops && this.snapshot.realm?.__mentions?.timeLimits) this.helper("stopIfAsked");
   }
+  /** Whether the loop of a built-in that is being lowered is the copy for sparse arrays. */
+  #isSparseLoop?: boolean;
+  /** It tries each position, and there may be billions. The copy for other arrays has no checks. */
+  #stoppableLoop(n: Node, labels?: string[]) {
+    const given = this.fn.node.params.filter((p: Node) => /^(list|items|entries)$/.test(p.name));
+    const isSparse = this.const(false);
+    for (const list of [this.receiver, ...given.map((p: Node) => this.read(p))])
+      this.if(this.is(list, "%array"), () =>
+        this.if(this.emit("isSparse", [list]), () => void this.move(isSparse, this.const(true))),
+      );
+    const copy = (stops: boolean) => () => void ((this.#isSparseLoop = stops), super.statement(n, labels));
+    this.if(isSparse, copy(true), copy(false));
+    this.#isSparseLoop = undefined;
+  }
   override typeofOperand(n: Node): Reg {
     const { snapshot } = this;
     if (!this.#isGlobalProperty(n) || n.name === "require" || snapshot.hasGlobal(n.name)) return this.expr(n);
@@ -583,6 +597,9 @@ export class OpenLowering extends Lowering {
   override statement(n: Node, labels?: string[]) {
     if (n.parent?.finalizer === n || (n.parent?.body === n && /^(For|While|DoWhile|Catch)/.test(n.parent.type)))
       this.#stopIfAsked();
+    if (this.#isSparseLoop && n.parent.body === n) this.helper("stopIfLate");
+    if (this.#isSparseLoop === undefined && hasDirective(this.fn, "use sparse") && /^(For|While)/.test(n.type))
+      if (!this.snapshot.parts && this.snapshot.realm?.__mentions?.timeLimits) return this.#stoppableLoop(n, labels);
     // It initializes its own name, for its static members to see.
     if (n.type === "ClassDeclaration" && !this.snapshot.units.has(n)) return void ((this.node = n), this.class(n));
     if (n.type === "ForStatement" && n.init?.kind?.includes("using")) {

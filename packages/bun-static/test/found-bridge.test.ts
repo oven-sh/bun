@@ -42,6 +42,8 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     ["timeout-recursions", "--without closed,parts"],
     ["timeout-recursions", "--without inference"],
     ["timeout-recursions", "--without inference --sealed"],
+    ["timeout-sparse", "--without closed,parts --check"],
+    ["timeout-sparse", "--without inference"],
     ["default-realms", "--without closed --check"],
     ["default-realms", "--without inference"],
     ["default-realms", "--without inference --sealed"],

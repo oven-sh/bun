@@ -200,6 +200,7 @@ Object.assign(HOST.Buffer, {
   concat: function concat(list, length) {
     "use factory";
     if (!$is(list, "array")) return hostOnly(onBytes(concat, Buffer, list, length));
+    if ($isSparse(list)) SPARSE.limit(list);
     if (__open && !$isRegular(list)) list = itemsOnce(list);
     let total = 0;
     for (let i = 0; i < list.length; i++) {

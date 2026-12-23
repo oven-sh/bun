@@ -8,6 +8,7 @@ function kindOf(x) {
   if (typeof x !== "object" || !x || $is(x, "host") || $is(x, "shared") || !isOrdinaryData(x)) return Kind.OTHER;
   const proto = $prototypeOf(x);
   if (ownSymbols(x).length) return Kind.OTHER;
+  if ($isSparse(x) && SPARSE.length(x) >= 2 ** 24) return Kind.OTHER;
   if ($is(x, "array")) return proto === Array.prototype && x.length < 2 ** 24 ? Kind.LIST : Kind.OTHER;
   if ($is(x, "indexed"))
     return isBytes(x) && (proto === Buffer.prototype || proto === Uint8Array.prototype) ? Kind.BYTES : Kind.OTHER;

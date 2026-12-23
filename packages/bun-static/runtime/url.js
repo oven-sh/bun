@@ -233,6 +233,7 @@ Object.defineProperty(PairSteps.prototype, Symbol.toStringTag, { value: "URLSear
 provideClass(
   "URLSearchParams",
   function (source = "") {
+    "use sparse";
     if (($runtimeOnly(), !(this instanceof URLSearchParams))) return refuse("globalThis", "URLSearchParams");
     if (this.constructor !== URLSearchParams) return subclassInEngine(this, URLSearchParams, source);
     this.$$isCopied = true;

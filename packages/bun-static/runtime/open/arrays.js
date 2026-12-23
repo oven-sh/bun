@@ -48,6 +48,7 @@ function numbersInView(handle) {
   return $c_dyn_append_view(out, handle) && out;
 }
 function spreadInto(out, source) {
+  if ($isSparse(source) && SPARSE.length(source) > 2 ** 28) throwTooLong();
   if (
     $state(source) & IRREGULAR &&
     $c_dyn_length(source) > 2 ** 28 &&
@@ -81,8 +82,15 @@ class IndexSteps extends Steps {
   $$step() {
     const list = this.$$list;
     const next = this.$$index + 1;
-    if (!(next < 2147483647)) return false;
-    const more = next < ($is(list, "typed") ? (checkAttached(list), list.length) : lengthOfList(list));
+    if (!(next < 2147483647))
+      return $isSparse(list) && next === 2147483647 && SPARSE.length(list) > next && throwTooLong();
+    const more =
+      next <
+      ($is(list, "typed")
+        ? (checkAttached(list), list.length)
+        : $isSparse(list)
+          ? (stopIfLate(), SPARSE.length(list))
+          : lengthOfList(list));
     this.$$index = more ? next : 2147483647;
     return more;
   }
@@ -365,7 +373,7 @@ const ANY_LIST = {
     const o = toObject(x);
     const length = lengthOfAny(o);
     for (let i = listPosition(nth(args, 1), length, 0), end = listPosition(nth(args, 2), length, length); i < end; i++)
-      (stopUnlessArray(o), (o[i] = nth(args, 0)));
+      (length > 2 ** 28 ? stopIfLate() : stopUnlessArray(o), (o[i] = nth(args, 0)));
     return o;
   },
   copyWithin(x, args) {

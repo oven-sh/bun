@@ -99,6 +99,13 @@ describe.skipIf(!hasTier)("stdin", () => {
   test.concurrent.each("chunks iterate fromWeb other slice text write lines".split(" "))("of each kind: %s", how =>
     compare(ALL, `${how} feed wait feed wait end`),
   );
+  test.concurrent("a sink of the engine gets a slice that is watched", () =>
+    compare(["pipe", "socket", "file"], "feed end crossWatchedSlice"),
+  );
+  test.concurrent("a long file comes in small chunks, also after a pause", async () => {
+    const result = await run(["sh", "-c", '"$0" largest stutter < numbers', programOf("steps")], `${directory}`);
+    expect(result).toEqual({ stdout: "65536\n", stderr: "", exitCode: 0 });
+  });
   test.concurrent("an error ends process.stdin", () =>
     compare(["directory", "writeOnly"], "errors listen wait read", "read wait errors listen"),
   );
@@ -147,6 +154,8 @@ describe.skipIf(!hasTier)("stdin", () => {
     for (const steps of [
       "resume timeout pause",
       "engine resume timeout pause",
+      "stutter timeout exit",
+      "engine stutter timeout exit",
       "resume timeout pause timeout resume timeout destroy",
     ]) {
       const result = await run(

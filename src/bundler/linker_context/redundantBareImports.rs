@@ -312,6 +312,7 @@ impl RedundantBareImports {
         let mut bare_importers: Vec<(u32, u32)> = Vec::new();
         let mut passed_for = vec![u32::MAX; chunk_of_file.len()];
         let mut paired_for = vec![u32::MAX; count];
+        let mut printed_by = vec![u32::MAX; count];
         let mut passed: Vec<u32> = Vec::new();
         let mut loaded_at = vec![(u32::MAX, 0u32); chunk_of_file.len()];
         let mut loaded: Vec<u32> = Vec::new();
@@ -321,12 +322,16 @@ impl RedundantBareImports {
             };
             let importer = chunk_index as u32;
             let printed = &js.imports_from_other_chunks;
+            for (&other, bindings) in printed.keys().iter().zip(printed.values()) {
+                if !bindings.is_empty() {
+                    printed_by[other as usize] = importer;
+                }
+            }
             let mut passes = |other_file: u32| {
                 let other = chunk_of_file[other_file as usize];
                 let passes = if other == u32::MAX {
                     true
-                } else if other == importer || printed.get(&other).is_some_and(|it| !it.is_empty())
-                {
+                } else if other == importer || printed_by[other as usize] == importer {
                     false
                 } else {
                     if core::mem::replace(&mut paired_for[other as usize], importer) != importer {

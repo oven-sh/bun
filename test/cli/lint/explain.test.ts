@@ -105,6 +105,22 @@ describe.concurrent("--rules -f json", () => {
     });
   });
 
+  test("`modes` has `eslint` only for a rule that an ESLint config can turn on", async () => {
+    const rules = await listRules();
+    const modes = (id: string) => rules.find(it => it.id === id)!.modes;
+    expect(modes("n/no-process-exit")).toEqual(["native", "eslint", "oxlint"]);
+    // A port of oxlint's rule.
+    expect(modes("n/no-path-concat")).toEqual(["native", "oxlint"]);
+    // Not a port, but an ESLint config has no way to name the built-in `oxc` plugin.
+    expect(modes("oxc/no-accumulating-spread")).toEqual(["native", "oxlint"]);
+    const { stderr, exitCode } = await lint(
+      { "eslint.config.mjs": `export default [{ rules: { "oxc/no-accumulating-spread": "error" } }];`, "a.js": "" },
+      ["a.js"],
+    );
+    expect(stderr).toContain('Could not find plugin "oxc" in configuration.');
+    expect(exitCode).toBe(2);
+  });
+
   test("schema and default_options describe a rule's options", async () => {
     const rules = new Map((await listRules()).map(it => [it.id, it]));
     const options = (id: string) => ({

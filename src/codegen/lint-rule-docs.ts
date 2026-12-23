@@ -51,6 +51,8 @@ export type Rule = {
   /** JSON schema of the options. `null` if the rule takes none, or if it was ported from oxlint, which has no schemas. */
   schema: Schema | Schema[] | null;
   default_options: Json[] | null;
+  /** The kinds of config that use the rule. Without `eslint`, an ESLint config runs the rule of its own plugin. */
+  modes: ("native" | "eslint" | "oxlint")[];
   /** ESLint's `meta.languages`, like `json/jsonc`. Empty for a rule about JavaScript. */
   languages: string[];
   /** The npm package whose rule this is a port of, if an ESLint config has to load that package. */
@@ -168,6 +170,13 @@ export function configFor(rule: Rule, written: string): Config | null {
   };
 }
 
+/** True if the rule is a port of oxlint's version, which an ESLint config doesn't use. */
+export const isOxlintOnly = (rule: Rule) => !rule.modes.includes("eslint");
+
+/** On the page of a rule that `isOxlintOnly`. */
+export const OXLINT_ONLY =
+  "This rule follows oxlint, so `bun lint` doesn't use it with an ESLint config. There, a rule with this name only runs if a plugin in the config has one, and it runs in JavaScript.";
+
 function configSection(rule: Rule, { toggle, needsOptions, defaults }: Config) {
   const block = (lines: string[]) => `\`\`\`toml bunfig.toml\n[lint.rules]\n${lines.join("\n")}\n\`\`\``;
   const parts = ["## Configure"];
@@ -178,6 +187,7 @@ function configSection(rule: Rule, { toggle, needsOptions, defaults }: Config) {
   else if (needsOptions) parts.push("Off by default. It needs an option:");
   else parts.push("Off by default. To turn it on:");
   parts.push(block(toggle));
+  if (isOxlintOnly(rule)) parts.push(OXLINT_ONLY);
   if (defaults?.hasUnset)
     parts.push("Every option, set to its default. The ones that are commented out are unset by default.");
   else if (defaults) parts.push("Every option, set to its default:");
@@ -269,18 +279,28 @@ const PLUGINS: Record<string, string> = {
   "markdown": "Markdown",
 };
 
+/** What an index section says about its rules that `isOxlintOnly`. It names the smaller group. */
+function oxlintOnlyIn(section: Rule[]) {
+  const names = (rules: Rule[]) => rules.map(rule => `\`${rule.id}\``).join(", ");
+  const [ports, others] = [section.filter(isOxlintOnly), section.filter(rule => !isOxlintOnly(rule))];
+  if (!ports.length) return "";
+  if (!others.length) return " They follow oxlint, so `bun lint` doesn't use them with an ESLint config.";
+  if (ports.length > others.length)
+    return ` With an ESLint config, \`bun lint\` only uses ${others.length} of them: ${names(others)}. The others follow oxlint.`;
+  const [follow, them] = ports.length === 1 ? ["follows", "it"] : ["follow", "them"];
+  return ` ${ports.length} of them ${follow} oxlint, so \`bun lint\` doesn't use ${them} with an ESLint config: ${names(ports)}.`;
+}
+
 /** Contents of `index.mdx`: a table of every rule, grouped by plugin. */
 export function indexFor(rules: Rule[]) {
   const cell = (text: string) => text.replaceAll("|", "\\|");
   const sections = Object.entries(PLUGINS).map(([plugin, name]) => {
-    const rows = rules
-      .filter(rule => pageOf(rule).split("/")[0] === plugin)
-      .sort((a, b) => (a.id < b.id ? -1 : 1))
-      .map(
-        rule =>
-          `| [\`${rule.id}\`](/lint/rules/${pageOf(rule)}) | ${cell(rule.description)} | ${rule.on_by_default || ""} | ${fixable(rule.fix) === "no" ? "" : fixable(rule.fix)} | ${rule.type_aware ? "yes" : ""} |`,
-      );
-    return `## ${name}\n\n${rows.length} rules.\n\n| Rule | Description | Default | Fixable | Needs types |\n| --- | --- | --- | --- | --- |\n${rows.join("\n")}\n`;
+    const section = rules.filter(rule => pageOf(rule).split("/")[0] === plugin).sort((a, b) => (a.id < b.id ? -1 : 1));
+    const rows = section.map(
+      rule =>
+        `| [\`${rule.id}\`](/lint/rules/${pageOf(rule)}) | ${cell(rule.description)} | ${rule.on_by_default || ""} | ${fixable(rule.fix) === "no" ? "" : fixable(rule.fix)} | ${rule.type_aware ? "yes" : ""} |`,
+    );
+    return `## ${name}\n\n${rows.length} rules.${oxlintOnlyIn(section)}\n\n| Rule | Description | Default | Fixable | Needs types |\n| --- | --- | --- | --- | --- |\n${rows.join("\n")}\n`;
   });
   return `---
 title: "Lint rules"

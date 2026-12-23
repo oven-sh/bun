@@ -34,7 +34,7 @@ pub(crate) enum Kind {
     /// as `bun_sourcemap_jsc::code_coverage::wire`. The coordinator merges
     /// every worker's per file and writes the one report.
     CoverageFile,
-    /// str line — one write to a read-only built-in that failed in a file that ran compiled, sent ahead of the file's FileDone
+    /// `run_compiled::RefusedChange::encode`, sent ahead of the file's FileDone
     RefusedChange,
 }
 

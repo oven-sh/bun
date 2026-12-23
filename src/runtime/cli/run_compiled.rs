@@ -3,7 +3,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
-use bstr::BStr;
+use bstr::{BStr, BString};
 use bun_bundler::bundle_v2::FileMap;
 use bun_core::{Global, Output, ZBox, env_var};
 use bun_crash_handler::build_id::write_hexadecimal;
@@ -27,6 +27,7 @@ use super::compile_command::{
     print_failure, print_log,
 };
 use crate::cli::command::{Context, ContextData};
+use crate::cli::test::parallel::frame::{Frame, Reader};
 
 static IS_FROM_DESCRIPTOR: AtomicBool = AtomicBool::new(false);
 static GRAPH_DESCRIPTOR: OnceLock<Fd> = OnceLock::new();
@@ -37,11 +38,11 @@ static TEST_FILES_FOUND_BEFORE_BUILD: OnceLock<FoundTestFiles> = OnceLock::new()
 static IMPORTERS: OnceLock<Vec<(Vec<u8>, Vec<u8>)>> = OnceLock::new();
 static CLEARS_TERMINAL: AtomicBool = AtomicBool::new(false);
 static RUNNING_TEST_FILE: Guarded<Vec<u8>> = Guarded::new(Vec::new());
-static REFUSED_CHANGES: Guarded<Vec<Vec<u8>>> = Guarded::new(Vec::new());
+static REFUSED_CHANGES: Guarded<Vec<RefusedChange>> = Guarded::new(Vec::new());
 static FILES_RUN_FROM_SOURCE: Guarded<BTreeSet<Vec<u8>>> = Guarded::new(BTreeSet::new());
 static FILES_THAT_KEPT_THEIR_RUN: Guarded<BTreeSet<Vec<u8>>> = Guarded::new(BTreeSet::new());
-/// The newest line of `REFUSED_CHANGES` that the running test file has made, without its end. It is kept also where the list is full or has the line.
-static NEWEST_REFUSAL_OF_RUNNING_TEST_FILE: Guarded<Vec<u8>> = Guarded::new(Vec::new());
+/// It is kept also where `REFUSED_CHANGES` is full or has it.
+static NEWEST_REFUSAL_OF_RUNNING_TEST_FILE: Guarded<Option<Refusal>> = Guarded::new(None);
 const MAX_LISTED_REFUSED_CHANGES: usize = 100;
 static CRASH_REPORT: OnceLock<&'static [u8]> = OnceLock::new();
 /// The entry points that stand in for what the runner does and no file of the run spells.
@@ -1475,11 +1476,11 @@ pub(crate) fn list_refused_changes() {
 pub(crate) fn will_run_test_file(title: &[u8]) {
     if runs_compiled_code() {
         *RUNNING_TEST_FILE.lock() = title.to_vec();
-        NEWEST_REFUSAL_OF_RUNNING_TEST_FILE.lock().clear();
+        *NEWEST_REFUSAL_OF_RUNNING_TEST_FILE.lock() = None;
     }
 }
 
-pub(crate) fn refused_changes() -> Vec<Vec<u8>> {
+pub(crate) fn refused_changes() -> Vec<RefusedChange> {
     let mut refused = REFUSED_CHANGES.lock();
     FILES_RUN_FROM_SOURCE.lock().clear();
     FILES_THAT_KEPT_THEIR_RUN.lock().clear();
@@ -1538,79 +1539,63 @@ pub(crate) extern "C" fn Bun__AOT__transpilerJobsCompleted(
 
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn Bun__AOT__recordRefusedChange(
-    refusal: &bun_core::String,
+    attempt: Attempt,
+    subject: &bun_core::String,
     source_url: &bun_core::String,
     line: u32,
     column: u32,
 ) {
-    let said = refusal.to_owned_slice();
-    if let Some(file_and_why) = said.strip_prefix(RAN_FROM_SOURCE) {
-        return add_note_on_file(RAN_FROM_SOURCE, file_and_why);
-    }
-    if let Some(file_and_why) = said.strip_prefix(RAN_MORE_OFTEN) {
-        return add_note_on_file(RAN_MORE_OFTEN, file_and_why);
-    }
-    if let Some(quoted) = said.strip_prefix(KEPT_RUN) {
-        return add_file_that_kept_its_run(&quoted[1..quoted.len() - 1]);
-    }
     // Code from a string bears the URL of the file that evaluated it, and its lines are the string's.
     let place = if source_url.to_owned_slice().starts_with(b"file://") {
         let file = path_below_project(&bun_url::path_from_file_url(source_url));
-        format!("in code from a string, in {}", BStr::new(&file))
+        Place::InString { file }
     } else {
         let file = path_below_project(source_url);
-        format!("at {}:{line}:{column}", BStr::new(&file))
+        Place::InFile { file, line, column }
     };
-    let refusal = format!("{}, {place}", BStr::new(&refusal.to_owned_slice()));
-    add_refusal_of_running_test_file(refusal.into_bytes());
+    let path = BString::from(subject.to_owned_slice());
+    add_refusal_of_running_test_file(match attempt {
+        Attempt::Load => Refusal::Load { path, place },
+        Attempt::Reach => Refusal::UnreachedFile { path, place },
+        Attempt::LoadAddon => Refusal::LoadedAddon { path, place },
+        Attempt::Write => Refusal::Write {
+            text_of_engine: path,
+            place,
+        },
+    });
 }
 
-/// `file_and_why`: "'<path>': <why>".
-fn add_note_on_file(kind: &[u8], file_and_why: &[u8]) {
-    let Some(end) = bun_core::strings::index_of(file_and_why, b"': ") else {
-        return;
-    };
-    let path = bun_core::String::clone_utf8(&file_and_why[1..end]);
-    let file = RUNNING_TEST_FILE.lock().clone();
-    add_refused_change(
-        [
-            kind,
-            &path_below_project(&path)[..],
-            &file_and_why[end + 1..],
-            b", while ",
-            &file[..],
-            b" ran",
-        ]
-        .concat(),
-    );
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__AOT__recordFileRunFromSource(
+    path: &bun_core::String,
+    why: SourceRun,
+) {
+    let path = path_below_project(path);
+    add_refusal_of_running_test_file(Refusal::RanFromSource { path, why });
 }
 
-fn add_file_that_kept_its_run(path: &[u8]) {
-    let path = path_below_project(&bun_core::String::clone_utf8(path));
-    let file = RUNNING_TEST_FILE.lock().clone();
-    add_refused_change([KEPT_RUN, &path[..], b", while ", &file[..], b" ran"].concat());
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__AOT__recordRepeatedFileRun(
+    path: &bun_core::String,
+    why: RepeatedRun,
+) {
+    let path = path_below_project(path);
+    add_refusal_of_running_test_file(Refusal::RanMoreOften { path, why });
 }
 
-/// "Kept the run of <path>, while <test file> ran": the path.
-fn file_that_kept_its_run(line: &[u8]) -> Option<&[u8]> {
-    let rest = line.strip_prefix(KEPT_RUN)?;
-    Some(&rest[..bun_core::strings::index_of(rest, b", while ")?])
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__AOT__recordFileThatKeptItsRun(path: &bun_core::String) {
+    let path = path_below_project(path);
+    add_refusal_of_running_test_file(Refusal::KeptRun { path });
 }
 
-/// "Ran from source <path>[?<query>]: <why>, while <test file> ran": the path.
-fn file_run_from_source(line: &[u8]) -> Option<&[u8]> {
-    let rest = line.strip_prefix(RAN_FROM_SOURCE)?;
-    let path = &rest[..bun_core::strings::index_of(rest, b": ")?];
-    let end = bun_core::strings::index_of_char(path, b'?').map_or(path.len(), |at| at as usize);
-    Some(&path[..end])
-}
-
-fn add_refusal_of_running_test_file(refusal: Vec<u8>) {
-    let file = RUNNING_TEST_FILE.lock().clone();
-    add_refused_change([&refusal[..], b", while ", &file[..], b" ran"].concat());
-    if !refusal.starts_with(LOADED_ADDON) {
-        *NEWEST_REFUSAL_OF_RUNNING_TEST_FILE.lock() = refusal;
+fn add_refusal_of_running_test_file(refusal: Refusal) {
+    use Refusal::{Load, MissingExport, UnreachedFile, Write};
+    if let Load { .. } | UnreachedFile { .. } | MissingExport { .. } | Write { .. } = refusal {
+        *NEWEST_REFUSAL_OF_RUNNING_TEST_FILE.lock() = Some(refusal.clone());
     }
+    let test_file = RUNNING_TEST_FILE.lock().clone().into();
+    add_refused_change(RefusedChange { refusal, test_file });
 }
 
 /// Under the line of a test that failed. What was refused may have been caught, and the list at the end of the run stands far from the test.
@@ -1618,45 +1603,47 @@ pub(crate) fn write_note_on_refusal(writer: &mut impl bun_io::Write) {
     if !runs_compiled_code() {
         return;
     }
-    let refusal = NEWEST_REFUSAL_OF_RUNNING_TEST_FILE.lock();
-    let (what, refusal, way_out): (&str, &[u8], &str) = match &refusal[..] {
-        [] => return,
-        load if load.starts_with(REFUSED_LOAD) => (
+    let newest = NEWEST_REFUSAL_OF_RUNNING_TEST_FILE.lock();
+    let Some(refusal) = &*newest else {
+        return;
+    };
+    let (what, way_out) = match refusal {
+        Refusal::Load { .. } => (
             "--aot refused to load code that wasn't compiled",
-            load,
             ", or add --aot-allow-code-from-disk",
         ),
-        file if file.starts_with(UNREACHED_FILE) => (
+        Refusal::UnreachedFile { .. } => (
             "--aot refused a computed path that the build didn't see",
-            file,
             "",
         ),
-        line if let Some(name) = line.strip_prefix(MISSING_EXPORT) => (
-            "code from disk imported a name that the build left out",
-            name,
-            "",
-        ),
-        write => ("--aot refused a write to a read-only built-in", write, ""),
+        Refusal::MissingExport { .. } => {
+            ("code from disk imported a name that the build left out", "")
+        }
+        _ => ("--aot refused a write to a read-only built-in", ""),
     };
     let _ = bun_core::write_pretty!(
         writer,
         Output::enable_ansi_colors_stderr(),
         "  <d>^<r> <yellow>while this file ran, {s}<r><d>: {}. See the end of the run{s}<r>\n",
         what,
-        BStr::new(refusal),
+        refusal,
         way_out
     );
 }
 
-/// `refusals`: "Cannot load '<path>', at <file>:<line>:<column>, while <test file> ran". Each file that asked, once, with a file that makes it the product's.
-pub(crate) fn find_why_askers_are_of_product(refusals: &[Vec<u8>]) -> Vec<(Vec<u8>, Vec<u8>)> {
+/// Each file that asked for a load, once, with a file that makes it the product's.
+pub(crate) fn find_why_askers_are_of_product(
+    refusals: &[&RefusedChange],
+) -> Vec<(Vec<u8>, Vec<u8>)> {
     let top = bun_resolver::fs::FileSystem::get().top_level_dir();
     let top = bun_paths::without_trailing_sep(top);
     let mut askers: Vec<&[u8]> = (refusals.iter())
-        .filter_map(|refusal| {
-            let place = &refusal[bun_core::strings::index_of(refusal, b"', at ")? + 6..];
-            let place = &place[..bun_core::strings::index_of(place, b", while ")?];
-            place.rsplitn(3, |&byte| byte == b':').nth(2)
+        .filter_map(|it| match &it.refusal {
+            Refusal::Load {
+                place: Place::InFile { file, .. },
+                ..
+            } => Some(file.as_slice()),
+            _ => None,
         })
         .collect();
     askers.shared_sort();
@@ -1672,21 +1659,253 @@ pub(crate) fn find_why_askers_are_of_product(refusals: &[Vec<u8>]) -> Vec<(Vec<u
         .collect()
 }
 
-fn path_below_project(path: &bun_core::String) -> Vec<u8> {
+fn path_below_project(path: &bun_core::String) -> BString {
     let path = path.to_owned_slice();
     let project = bun_resolver::fs::FileSystem::get().top_level_dir();
     bun_paths::Path::relative(project, &path)
         .into_portable()
         .to_vec()
+        .into()
 }
 
-pub(crate) const MISSING_EXPORT: &[u8] = b"Missing ";
-pub(crate) const REFUSED_LOAD: &[u8] = b"Cannot load ";
-pub(crate) const LOADED_ADDON: &[u8] = b"Loaded ";
-pub(crate) const UNREACHED_FILE: &[u8] = b"Cannot reach ";
-pub(crate) const RAN_FROM_SOURCE: &[u8] = b"Ran from source ";
-pub(crate) const KEPT_RUN: &[u8] = b"Kept the run of ";
-pub(crate) const RAN_MORE_OFTEN: &[u8] = b"Ran more often ";
+#[derive(PartialEq, Debug, thiserror::Error)]
+#[error("{refusal}, while {test_file} ran")]
+pub(crate) struct RefusedChange {
+    refusal: Refusal,
+    test_file: BString,
+}
+
+#[derive(Clone, PartialEq, Debug, thiserror::Error, strum::EnumDiscriminants)]
+#[strum_discriminants(name(RefusalKind), derive(strum::FromRepr))]
+pub(crate) enum Refusal {
+    #[error("Cannot load '{path}', {place}")]
+    Load { path: BString, place: Place },
+    #[error("Cannot reach '{path}', {place}")]
+    UnreachedFile { path: BString, place: Place },
+    #[error("Loaded '{path}', {place}")]
+    LoadedAddon { path: BString, place: Place },
+    #[error("{text_of_engine}, {place}")]
+    Write {
+        text_of_engine: BString,
+        place: Place,
+    },
+    #[error("'{name}' in {exporter}, asked for by {importer}")]
+    MissingExport {
+        name: BString,
+        exporter: BString,
+        importer: BString,
+    },
+    #[error("{path}: {why}")]
+    RanFromSource { path: BString, why: SourceRun },
+    #[error("{path}: {why}")]
+    RanMoreOften { path: BString, why: RepeatedRun },
+    #[error("{path}")]
+    KeptRun { path: BString },
+}
+
+#[derive(Clone, PartialEq, Debug, thiserror::Error)]
+pub(crate) enum Place {
+    #[error("at {file}:{line}:{column}")]
+    InFile {
+        file: BString,
+        line: u32,
+        column: u32,
+    },
+    #[error("in code from a string, in {file}")]
+    InString { file: BString },
+}
+
+/// Mirrors `Attempt` in BunAOTRuntime.cpp.
+#[repr(u8)]
+#[expect(dead_code, reason = "C++ makes the values")]
+pub(crate) enum Attempt {
+    Load,
+    Reach,
+    LoadAddon,
+    Write,
+}
+
+/// Mirrors `SourceRun` in BunCompiledModules.h.
+#[repr(u8)]
+#[derive(Copy, Clone, PartialEq, Debug, thiserror::Error, strum::FromRepr)]
+pub(crate) enum SourceRun {
+    #[error("a plugin answers for a name that it imports")]
+    PluginAnswers,
+    #[error("it was imported under a query")]
+    UnderQuery,
+    #[error("it was loaded a second time, or it changed on disk after the build")]
+    LoadedAgain,
+    #[error("a Worker started from it, and the build didn't find it")]
+    Worker,
+}
+
+/// Mirrors `RepeatedRun` in BunCompiledModules.h.
+#[repr(u8)]
+#[derive(Copy, Clone, PartialEq, Debug, thiserror::Error, strum::FromRepr)]
+pub(crate) enum RepeatedRun {
+    #[error("its top-level code threw beside its mock")]
+    Failed,
+    #[error("a mock's factory requested it while it waited for that mock")]
+    PrivateCopy,
+    #[error("importers that bypass its mock share no instance with the mock's factory")]
+    SecondInstance,
+    #[error("it was mocked while an import() of it was in flight")]
+    MockedDuringImport,
+    #[error("its mock adds names, and a file has another `export *` beside the one of it")]
+    MockAddsNames,
+    #[error("its top-level code loads a file that loads it")]
+    LoadsItsImporter,
+    #[error("it has an `export *` of a file that imports a mocked file")]
+    ExportsNamesOfMocks,
+    #[error("another import, mock or factory was under way when its top-level code ran")]
+    RunsAmongLoads,
+    #[error("a require() of it was rejected")]
+    RequireRejected,
+    #[error("its top-level code awaits, and it was mocked again")]
+    AwaitsMockedAgain,
+    #[error("the modules were reset while its top-level code awaited")]
+    ResetWhileAwaiting,
+    #[error("a mock of a built-in module that it imports was replaced or has ended")]
+    BuiltinMockChanged,
+    #[error("a later run of its test file may get the same original")]
+    TestFilesRunAgain,
+    #[error("a file that imports it imports a name that doesn't exist")]
+    LoadFailsToLink,
+    #[error("the modules were reset while a mock was over it")]
+    ResetUnderMock,
+    #[error("an earlier mock in this test file has its original")]
+    EarlierMockHasOriginal,
+    #[error("its body threw behind a top-level await")]
+    ThrewBehindAwait,
+    #[error(
+        "its mock's factory names importOriginal, importActual or requireActual, and didn't request it"
+    )]
+    OriginalNotRequested,
+    #[error("a preload file mocks it too")]
+    PreloadMocksIt,
+    #[error("the end of a mock undid the mock of a preload under it")]
+    MockOfPreloadUndone,
+    #[error("the factory of a mock had not settled when it was required")]
+    FactoryNotSettled,
+    #[error("a file that its original loads imports it")]
+    ImportedBelowOriginal,
+    #[error("it was mocked while the factory of the mock of a preload ran")]
+    MockedDuringFactory,
+    #[error("a hook of a preload loaded it")]
+    LoadedByHook,
+    #[error("an earlier test file mocked it over the mock of a preload's hook")]
+    MockedOverMockOfHook,
+    #[error("an earlier test file mocked a later run of it")]
+    LaterRunMocked,
+    #[error("a factory that a require() started failed in a later run of a test file")]
+    FactoryFailedInLaterRun,
+}
+
+impl RefusedChange {
+    pub(crate) fn kind(&self) -> RefusalKind {
+        RefusalKind::from(&self.refusal)
+    }
+
+    pub(crate) fn encode(&self, wf: &mut Frame) {
+        wf.str(&self.test_file);
+        wf.u32(self.kind() as u32);
+        match &self.refusal {
+            Refusal::Load { path, place }
+            | Refusal::UnreachedFile { path, place }
+            | Refusal::LoadedAddon { path, place }
+            | Refusal::Write {
+                text_of_engine: path,
+                place,
+            } => {
+                wf.str(path);
+                place.encode(wf);
+            }
+            Refusal::MissingExport {
+                name,
+                exporter,
+                importer,
+            } => {
+                for text in [name, exporter, importer] {
+                    wf.str(text);
+                }
+            }
+            Refusal::RanFromSource { path, why } => {
+                wf.str(path);
+                wf.u32(*why as u32);
+            }
+            Refusal::RanMoreOften { path, why } => {
+                wf.str(path);
+                wf.u32(*why as u32);
+            }
+            Refusal::KeptRun { path } => wf.str(path),
+        }
+    }
+
+    pub(crate) fn decode(rd: &mut Reader<'_>) -> Option<RefusedChange> {
+        let test_file = rd.str().into();
+        let kind = RefusalKind::from_repr(rd.u32() as usize)?;
+        let path = rd.str().into();
+        let refusal = match kind {
+            RefusalKind::Load => Refusal::Load {
+                path,
+                place: Place::decode(rd),
+            },
+            RefusalKind::UnreachedFile => Refusal::UnreachedFile {
+                path,
+                place: Place::decode(rd),
+            },
+            RefusalKind::LoadedAddon => Refusal::LoadedAddon {
+                path,
+                place: Place::decode(rd),
+            },
+            RefusalKind::Write => Refusal::Write {
+                text_of_engine: path,
+                place: Place::decode(rd),
+            },
+            RefusalKind::MissingExport => Refusal::MissingExport {
+                name: path,
+                exporter: rd.str().into(),
+                importer: rd.str().into(),
+            },
+            RefusalKind::RanFromSource => Refusal::RanFromSource {
+                path,
+                why: SourceRun::from_repr(u8::try_from(rd.u32()).ok()?)?,
+            },
+            RefusalKind::RanMoreOften => Refusal::RanMoreOften {
+                path,
+                why: RepeatedRun::from_repr(u8::try_from(rd.u32()).ok()?)?,
+            },
+            RefusalKind::KeptRun => Refusal::KeptRun { path },
+        };
+        Some(RefusedChange { refusal, test_file })
+    }
+}
+
+impl Place {
+    fn encode(&self, wf: &mut Frame) {
+        match self {
+            Place::InFile { file, line, column } => {
+                wf.str(file);
+                wf.u32(1);
+                wf.u32(*line);
+                wf.u32(*column);
+            }
+            Place::InString { file } => {
+                wf.str(file);
+                wf.u32(0);
+            }
+        }
+    }
+
+    fn decode(rd: &mut Reader<'_>) -> Place {
+        let file = rd.str().into();
+        if rd.u32() == 0 {
+            return Place::InString { file };
+        }
+        let (line, column) = (rd.u32(), rd.u32());
+        Place::InFile { file, line, column }
+    }
+}
 
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn Bun__AOT__recordMissingExport(
@@ -1694,37 +1913,36 @@ pub(crate) extern "C" fn Bun__AOT__recordMissingExport(
     exporter: &bun_core::String,
     importer: &bun_core::String,
 ) {
-    let refusal = format!(
-        "{}'{}' in {}, asked for by {}",
-        BStr::new(MISSING_EXPORT),
-        BStr::new(&name.to_owned_slice()),
-        BStr::new(&path_below_project(exporter)),
-        BStr::new(&path_below_project(importer)),
-    );
-    add_refusal_of_running_test_file(refusal.into_bytes());
+    add_refusal_of_running_test_file(Refusal::MissingExport {
+        name: name.to_owned_slice().into(),
+        exporter: path_below_project(exporter),
+        importer: path_below_project(importer),
+    });
 }
 
 /// In the process that prints the summary, and in a worker until the file is done.
-pub(crate) fn add_refused_change(line: Vec<u8>) {
+pub(crate) fn add_refused_change(change: RefusedChange) {
     let mut refused = REFUSED_CHANGES.lock();
     // Each file once, with the test file under which it first ran so.
-    if let Some(file) = file_run_from_source(&line) {
+    if let Refusal::RanFromSource { path, .. } = &change.refusal {
+        let query = bun_core::strings::index_of_char_usize(path, b'?');
+        let file = &path[..query.unwrap_or(path.len())];
         if FILES_RUN_FROM_SOURCE.lock().insert(file.to_vec()) {
-            refused.push(line);
+            refused.push(change);
         }
         return;
     }
     // Each file once, with the test file that first asked for it again.
-    if let Some(file) = file_that_kept_its_run(&line) {
-        if FILES_THAT_KEPT_THEIR_RUN.lock().insert(file.to_vec()) {
-            refused.push(line);
+    if let Refusal::KeptRun { path } = &change.refusal {
+        if FILES_THAT_KEPT_THEIR_RUN.lock().insert(path.to_vec()) {
+            refused.push(change);
         }
         return;
     }
     let listed =
         refused.len() - FILES_RUN_FROM_SOURCE.lock().len() - FILES_THAT_KEPT_THEIR_RUN.lock().len();
-    if listed < MAX_LISTED_REFUSED_CHANGES && !refused.contains(&line) {
-        refused.push(line);
+    if listed < MAX_LISTED_REFUSED_CHANGES && !refused.contains(&change) {
+        refused.push(change);
     }
 }
 

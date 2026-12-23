@@ -23,8 +23,8 @@ use bun_paths::{self as paths};
 use bun_ptr::BackRef;
 use bun_resolver::resolve_keeping_sep;
 use bun_standalone_graph::StandaloneModuleGraph::{
-    CompileErrorReason, CompileResult, Flags as StandaloneFlags, RuntimeOptions,
-    target_base_public_path, to_executable,
+    CompileError, CompileResult, Flags as StandaloneFlags, RuntimeOptions, target_base_public_path,
+    to_executable,
 };
 use bun_standalone_graph::executable_request::ExecutableAdditions;
 use bun_sys::Dir;
@@ -35,7 +35,7 @@ use crate::api::js_bundler::js_bundler::{
     CompileOptions, Config as JSBundlerConfig, OwnedPlugin, Plugin, PluginJscExt,
 };
 use crate::api::output_file_jsc::OutputFileJsc as _;
-use crate::cli::compile_command::BundlerInputs;
+use crate::cli::compile_command::{BundlerInputs, CompileFailure};
 use crate::cli::content_mapper_process::KillSwitch;
 use crate::node::fs::{self as node_fs, NodeFS, args as fs_args};
 use crate::node::types::{FileSystemFlags, PathLike, PathOrFileDescriptor, StringOrBuffer};
@@ -434,7 +434,7 @@ impl JSBundleCompletionTask {
         env: &mut bun_dotenv::Loader,
         log: &bun_ast::Log,
         output_files: &mut Vec<OutputFile>,
-    ) -> CompileResult {
+    ) -> Result<(), CompileFailure> {
         let compile_options = config
             .compile
             .as_ref()
@@ -442,7 +442,7 @@ impl JSBundleCompletionTask {
 
         if compile_options.aot.is_some() {
             // `compile_ahead_of_time` wrote the executable on the bundle thread.
-            return CompileResult::Success;
+            return Ok(());
         }
 
         let entry_point_index: usize = 'brk: {
@@ -453,7 +453,7 @@ impl JSBundleCompletionTask {
                     break 'brk i;
                 }
             }
-            return CompileResult::fail(CompileErrorReason::NoEntryPoint);
+            return Err(CompileFailure::Executable(CompileError::NoEntryPoint));
         };
 
         let full_outfile_path = executable_path(config, compile_options);
@@ -463,13 +463,12 @@ impl JSBundleCompletionTask {
         let entry_key = executable_entry_point_name(&full_outfile_path);
 
         if !compile_options.assets.is_empty() {
-            if let Err(msg) = crate::cli::build_command::collect_compile_assets(
+            crate::cli::build_command::collect_compile_assets(
                 &compile_options.assets,
                 entry_key,
                 output_files,
-            ) {
-                return CompileResult::fail_fmt(format_args!("{}", msg));
-            }
+            )
+            .map_err(CompileFailure::Assets)?;
         }
 
         #[cfg(not(windows))]
@@ -491,24 +490,20 @@ impl JSBundleCompletionTask {
                 // On POSIX, makeOpenPath and change root_dir
                 root_dir = match root_dir.make_open_path(dirname, OpenDirOptions::default()) {
                     Ok(d) => d,
-                    Err(err) => {
-                        return CompileResult::fail_fmt(format_args!(
-                            "Failed to open output directory {}: {}",
-                            bstr::BStr::new(dirname),
-                            bstr::BStr::new(err.name()),
-                        ));
+                    Err(error) => {
+                        let directory = dirname.into();
+                        let error = CompileError::OutputDirectoryNotOpened { directory, error };
+                        return Err(CompileFailure::Executable(error));
                     }
                 };
             }
             #[cfg(windows)]
             {
                 // On Windows, ensure directories exist but don't change root_dir
-                if let Err(err) = root_dir.make_path(dirname) {
-                    return CompileResult::fail_fmt(format_args!(
-                        "Failed to create output directory {}: {}",
-                        bstr::BStr::new(dirname),
-                        bstr::BStr::new(err.name()),
-                    ));
+                if let Err(error) = root_dir.make_path(dirname) {
+                    let directory = dirname.into();
+                    let error = CompileError::OutputDirectoryNotCreated { directory, error };
+                    return Err(CompileFailure::Executable(error));
                 }
             }
         }
@@ -530,23 +525,14 @@ impl JSBundleCompletionTask {
             flags |= StandaloneFlags::DISABLE_AUTOLOAD_PACKAGE_JSON;
         }
 
-        let trim_plan = match compile_ahead_of_time::plan_bundle_trimming(
-            compile_options,
-            output_files,
-            env,
-            flags,
-        ) {
-            Ok(plan) => plan,
-            Err(message) => {
-                return CompileResult::fail_fmt(format_args!("{}", bstr::BStr::new(&message)));
-            }
-        };
+        let trim_plan =
+            compile_ahead_of_time::plan_bundle_trimming(compile_options, output_files, env, flags)?;
         let mut additions = ExecutableAdditions {
             trim: trim_plan.as_ref(),
             ..Default::default()
         };
 
-        let result = match to_executable(
+        let result = to_executable(
             &compile_options.compile_target,
             output_files,
             root_dir.fd,
@@ -574,12 +560,8 @@ impl JSBundleCompletionTask {
                 jit_policy: compile_options.jit_policy,
             },
             &mut additions,
-        ) {
-            Ok(r) => r,
-            Err(err) => {
-                return CompileResult::fail_fmt(format_args!("{}", bstr::BStr::new(err.name())));
-            }
-        };
+        )
+        .map_err(CompileFailure::Graph)?;
         compile_ahead_of_time::add_notes(
             log,
             crate::cli::build_command::collect_trim_log_lines(
@@ -677,7 +659,10 @@ impl JSBundleCompletionTask {
         }
         output_files.truncate(kept);
 
-        result
+        match result {
+            CompileResult::Success => Ok(()),
+            CompileResult::Err(error) => Err(CompileFailure::Executable(error)),
+        }
     }
 
     pub(crate) fn on_complete(self: Box<Self>) -> bun_event_loop::JsResult<()> {
@@ -725,7 +710,7 @@ impl JSBundleCompletionTask {
         global_this: &JSGlobalObject,
     ) -> bun_event_loop::JsResult<()> {
         if let Ok(build) = &mut self.result
-            && self.config.compile.is_some()
+            && let Some(compile) = &self.config.compile
         {
             let compile_result = Self::do_compilation(
                 &self.config,
@@ -733,16 +718,9 @@ impl JSBundleCompletionTask {
                 &self.log,
                 &mut build.output_files,
             );
-            // `defer compile_result.deinit()` — `CompileResult` is a Rust enum
-            // with owned `Vec<u8>` payloads; drops at end of scope.
 
-            if let CompileResult::Err(err) = &compile_result {
-                // `bun.handleOom(log.addError(..., bun.handleOom(dupe(..))))`
-                self.log.add_error_fmt(
-                    None,
-                    bun_ast::Loc::EMPTY,
-                    format_args!("{}", bstr::BStr::new(err.slice())),
-                );
+            if let Err(failure) = &compile_result {
+                compile_ahead_of_time::add_failure(&self.log, compile, failure);
                 // `this.result.value.deinit()` — owned fields drop with the overwrite.
                 self.result = Err(bun_bundler::Error::CompilationFailed);
             }
@@ -1098,7 +1076,7 @@ impl JSBundleCompletionTask {
                         transpiler.log().add_error_fmt(
                             None,
                             bun_ast::Loc::EMPTY,
-                            format_args!("{}", bstr::BStr::new(err.slice())),
+                            format_args!("{err}"),
                         );
                         return Err(bun_bundler::Error::BuildFailed);
                     }
@@ -1250,7 +1228,7 @@ impl JSBundleCompletionTask {
             };
             let compiled =
                 compile_ahead_of_time::compile(config, compile, aot, &entry_points, bundler);
-            return compile_ahead_of_time::finish_compilation(config, compiled, log);
+            return compile_ahead_of_time::finish_compilation(config, compile, compiled, log);
         }
 
         let mut bv2 = BundleV2::init(transpiler, None, heap, event_loop, worker_pool, heap);

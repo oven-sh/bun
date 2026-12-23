@@ -149,20 +149,16 @@ extern "C" BunAOTResult* Bun__AOT__compile(BunAOTBytes program, const JSC::AOT::
     return result;
 }
 
-extern "C" size_t Bun__AOT__describeDifferenceOfRuntime(const uint8_t* description, size_t size, uint8_t* message, size_t capacity)
+extern "C" bool Bun__AOT__findDifferenceOfRuntime(BunAOTBytes description, BunAOTBytes* name, uint64_t* here, uint64_t* there)
 {
-    std::optional<JSC::AOT::RuntimeDifference> difference = JSC::AOT::findRuntimeDifference({ description, size });
+    std::optional<JSC::AOT::RuntimeDifference> difference = JSC::AOT::findRuntimeDifference(description.span());
     if (!difference)
-        return 0;
+        return false;
 
-    WTF::initialize();
-    String sentence = difference->name.isNull()
-        ? "its description of the run time can't be read"_str
-        : makeString(difference->name, " is "_s, difference->there, " there and "_s, difference->here, " here"_s);
-    UTF8CString utf8 = makeUTF8CString(sentence);
-    if (size_t copiedLength = std::min(capacity, utf8.length()))
-        memcpy(message, utf8.data(), copiedLength);
-    return utf8.length();
+    *name = bytesFromLiteral(difference->name);
+    *here = difference->here;
+    *there = difference->there;
+    return true;
 }
 
 extern "C" size_t Bun__AOT__imageAlignment()

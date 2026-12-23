@@ -1552,7 +1552,14 @@ pub(crate) mod js_bundler {
 
             // `compile.aot`, which is read further down, derives the root from the expanded entry points.
             let mut is_root_written = false;
-            let mut derived_root_error: Option<String> = None;
+            let mut derived_root_error: Option<bun_sys::Error> = None;
+            let throw_root_error = |err: &bun_sys::Error| {
+                global_this.throw(format_args!(
+                    "{}: failed to open root directory: {}",
+                    bstr::BStr::new(err.name()),
+                    bstr::BStr::new(&err.path)
+                ))
+            };
             'root: {
                 let path: Utf8Bytes = 'brk: {
                     if let Some(slice) = config.get_optional_slice(global_this, b"root")? {
@@ -1590,15 +1597,11 @@ pub(crate) mod js_bundler {
                 let dir = match bun_sys::open_dir_at(bun_sys::Fd::cwd(), path.slice()) {
                     Ok(d) => bun_sys::File::from_fd(d),
                     Err(err) => {
-                        let message = format!(
-                            "{}: failed to open root directory: {}",
-                            bstr::BStr::new(err.name()),
-                            bstr::BStr::new(path.slice())
-                        );
+                        let err = err.with_path(path.slice());
                         if is_root_written || !asks_for_aot(global_this, config)? {
-                            return Err(global_this.throw(format_args!("{message}")));
+                            return Err(throw_root_error(&err));
                         }
-                        derived_root_error = Some(message);
+                        derived_root_error = Some(err);
                         break 'root;
                     }
                 };
@@ -1997,8 +2000,8 @@ pub(crate) mod js_bundler {
                 (this.compile.as_ref()).is_some_and(|compile| compile.aot.is_some());
             if is_compiled_ahead_of_time && !is_root_written {
                 this.rootdir = OwnedString::default();
-            } else if let Some(message) = derived_root_error {
-                return Err(global_this.throw(format_args!("{message}")));
+            } else if let Some(err) = derived_root_error {
+                return Err(throw_root_error(&err));
             }
 
             if this.dts && this.compile.is_some() {

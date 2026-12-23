@@ -498,7 +498,10 @@ impl<'a> Coordinator<'a> {
                 }
             }
             frame::Kind::RefusedChange => {
-                crate::cli::run_compiled::add_refused_change(rd.str().to_vec());
+                use crate::cli::run_compiled::{RefusedChange, add_refused_change};
+                if let Some(change) = RefusedChange::decode(rd) {
+                    add_refused_change(change);
+                }
             }
             frame::Kind::Run | frame::Kind::Shutdown => {}
         }

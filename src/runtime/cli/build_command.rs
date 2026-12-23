@@ -642,7 +642,7 @@ impl BuildCommand {
                 Ok(Some(section)) => options::CompileTargetBuiltins::Target(section),
                 Ok(None) => options::CompileTargetBuiltins::None,
                 Err(err) => {
-                    Output::print_errorln(format_args!("{}", bstr::BStr::new(err.slice())));
+                    Output::print_errorln(err);
                     Global::exit(1);
                 }
             }
@@ -785,12 +785,12 @@ impl BuildCommand {
         };
 
         if ctx.bundler_options.compile && !ctx.bundler_options.compile_assets.is_empty() {
-            if let Err(msg) = collect_compile_assets(
+            if let Err(err) = collect_compile_assets(
                 &ctx.bundler_options.compile_assets,
                 compile_outfile(outfile),
                 &mut output_files,
             ) {
-                Output::err_generic("{}", (msg.as_str(),));
+                Output::err_generic("{}", (err,));
                 exit_or_watch(1, ctx.debug.hot_reload == HotReload::Watch);
             }
         }
@@ -1041,7 +1041,7 @@ impl BuildCommand {
                 if let bun_standalone_module_graph::StandaloneModuleGraph::CompileResult::Err(err) =
                     &result
                 {
-                    Output::print_errorln(format_args!("{}", bstr::BStr::new(err.slice())));
+                    Output::print_errorln(err);
                     Global::exit(1);
                 }
 
@@ -1351,17 +1351,13 @@ fn write_metafiles(
     };
     let write = |flag: &str, path: &[u8], contents: &[u8]| {
         let flags = bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC;
-        let written = bun_sys::File::make_open(path, flags, 0o666)
-            .map_err(|err| ("open", err))
-            .and_then(|file| file.write_all(contents).map_err(|err| ("write", err)));
-        if let Err((action, err)) = written {
-            Output::err(
-                err,
-                "could not {} {} {}",
-                (action, flag, bun_fmt::quote(path)),
-            );
-            exit_or_watch(1, is_watch);
+        let file = (flag, bun_fmt::quote(path));
+        match bun_sys::File::make_open(path, flags, 0o666).map(|it| it.write_all(contents)) {
+            Ok(Ok(())) => return,
+            Ok(Err(err)) => Output::err(err, "could not write {} {}", file),
+            Err(err) => Output::err(err, "could not open {} {}", file),
         }
+        exit_or_watch(1, is_watch);
     };
     if !options.metafile.is_empty() {
         write("metafile", &options.metafile, json);
@@ -1460,17 +1456,15 @@ pub(crate) fn collect_compile_assets(
     assets: &[Box<[u8]>],
     outfile: &[u8],
     out: &mut Vec<options::OutputFile>,
-) -> Result<(), String> {
+) -> Result<(), super::compile_command::AssetError> {
+    use super::compile_command::AssetError;
     use bun_ast::Loader;
     use bun_collections::StringArrayHashMap;
     use bun_sys::EntryKind;
 
-    let fail = |err: bun_sys::Error| -> Result<(), String> {
-        Err(format!(
-            "failed to read asset {}: {}",
-            bun_fmt::quote(&err.path),
-            err,
-        ))
+    let fail = |error: bun_sys::Error| {
+        let asset = error.path.clone();
+        Err(AssetError::Unreadable { asset, error })
     };
     let entry_name = bun_paths::basename(outfile);
 
@@ -1485,11 +1479,10 @@ pub(crate) fn collect_compile_assets(
         |out: &mut Vec<options::OutputFile>, asset: &[u8], dest: Vec<u8>, bytes: Vec<u8>| {
             let dest = to_embedded_name(&dest);
             if seen.insert(&dest, ()).is_some() {
-                return Err(format!(
-                    "asset {} collides with another embedded file at {}",
-                    bun_fmt::quote(asset),
-                    bun_fmt::quote(&dest),
-                ));
+                return Err(AssetError::Collides {
+                    asset: asset.into(),
+                    path: dest.into(),
+                });
             }
             out.push(options::OutputFile {
                 loader: Loader::File,
@@ -1517,10 +1510,9 @@ pub(crate) fn collect_compile_assets(
             );
         }
         if base == entry_name {
-            return Err(format!(
-                "asset {} would embed at the same path as the entry point; use a different outfile",
-                bun_fmt::quote(asset),
-            ));
+            return Err(AssetError::EmbedsAtEntryPoint {
+                asset: asset.clone(),
+            });
         }
 
         if strings::contains_char(asset_trimmed, 0) {
@@ -1584,10 +1576,9 @@ pub(crate) fn collect_compile_assets(
             };
             push(out, asset, base.to_vec(), bytes)?;
         } else {
-            return Err(format!(
-                "asset {} is not a regular file or directory",
-                bun_fmt::quote(asset),
-            ));
+            return Err(AssetError::NeitherFileNorDirectory {
+                asset: asset.clone(),
+            });
         }
     }
     Ok(())

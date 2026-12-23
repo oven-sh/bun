@@ -3,7 +3,7 @@ use core::cell::{Cell, OnceCell, RefCell};
 use bun_io::Write as _;
 
 use crate::cli::Command;
-use crate::cli::run_compiled;
+use crate::cli::run_compiled::{self, RefusalKind};
 use crate::cli::test::changed_files_filter as ChangedFilesFilter;
 use crate::cli::test::parallel::runner as ParallelRunner;
 use crate::cli::test::scanner::{self, Scanner};
@@ -3453,9 +3453,9 @@ impl TestCommand {
         }
 
         pretty_error!("\n");
-        let (refused_loads, refused): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
-            (run_compiled::refused_changes().into_iter())
-                .partition(|refusal| refusal.starts_with(run_compiled::REFUSED_LOAD));
+        let refused = run_compiled::refused_changes();
+        let of_kind = |kind| -> Vec<_> { refused.iter().filter(|it| it.kind() == kind).collect() };
+        let refused_loads = of_kind(RefusalKind::Load);
         if !refused_loads.is_empty() {
             pretty_error!(
                 "<yellow>{} load{} of code that wasn't compiled<r> failed during this run, even where the error was caught. An executable refuses them too, unless the file is built into it. Import the file by a constant path, or add --aot-allow-code-from-disk:\n",
@@ -3463,7 +3463,7 @@ impl TestCommand {
                 if refused_loads.len() == 1 { "" } else { "s" }
             );
             for refusal in &refused_loads {
-                pretty_error!("  {}\n", bstr::BStr::new(refusal));
+                pretty_error!("  {}\n", refusal);
             }
             for (asker, importer) in run_compiled::find_why_askers_are_of_product(&refused_loads) {
                 pretty_error!(
@@ -3474,8 +3474,7 @@ impl TestCommand {
                 );
             }
         }
-        let (unreached, refused): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
-            (refused.into_iter()).partition(|line| line.starts_with(run_compiled::UNREACHED_FILE));
+        let unreached = of_kind(RefusalKind::UnreachedFile);
         if !unreached.is_empty() {
             pretty_error!(
                 "<yellow>{} load{} of a compiled file by a computed path<r> failed during this run, even where the error was caught. The build found no import() or require() of a computed path that can reach the file, and it can't see code in a string, as in eval() or new Function(). An executable refuses them too, unless you build it with the file as another entry point. Import the file by a constant path, or add --aot-allow-code-from-disk:\n",
@@ -3483,11 +3482,10 @@ impl TestCommand {
                 if unreached.len() == 1 { "" } else { "s" }
             );
             for refusal in &unreached {
-                pretty_error!("  {}\n", bstr::BStr::new(refusal));
+                pretty_error!("  {}\n", refusal);
             }
         }
-        let (from_source, refused): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
-            (refused.into_iter()).partition(|line| line.starts_with(run_compiled::RAN_FROM_SOURCE));
+        let from_source = of_kind(RefusalKind::RanFromSource);
         if !from_source.is_empty() {
             pretty_error!(
                 "<yellow>{} file{} ran from source<r> in the interpreter during this run, so the tests that used them didn't test the code your executable runs:\n",
@@ -3495,14 +3493,10 @@ impl TestCommand {
                 if from_source.len() == 1 { "" } else { "s" }
             );
             for line in &from_source {
-                pretty_error!(
-                    "  {}\n",
-                    bstr::BStr::new(&line[run_compiled::RAN_FROM_SOURCE.len()..])
-                );
+                pretty_error!("  {}\n", line);
             }
         }
-        let (kept_runs, refused): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
-            (refused.into_iter()).partition(|line| line.starts_with(run_compiled::KEPT_RUN));
+        let kept_runs = of_kind(RefusalKind::KeptRun);
         if !kept_runs.is_empty() {
             pretty_error!(
                 "<yellow>{} compiled file{} didn't run again<r> during this run where `bun test` would run it again, because a module mock that it imports started or ended. The values its top-level code computed were kept:\n",
@@ -3510,14 +3504,10 @@ impl TestCommand {
                 if kept_runs.len() == 1 { "" } else { "s" }
             );
             for line in &kept_runs {
-                pretty_error!(
-                    "  {}\n",
-                    bstr::BStr::new(&line[run_compiled::KEPT_RUN.len()..])
-                );
+                pretty_error!("  {}\n", line);
             }
         }
-        let (more_often, refused): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
-            (refused.into_iter()).partition(|line| line.starts_with(run_compiled::RAN_MORE_OFTEN));
+        let more_often = of_kind(RefusalKind::RanMoreOften);
         if !more_often.is_empty() {
             pretty_error!(
                 "<yellow>{} mocked file{} may have run more often, or had other values,<r> during this run than without --aot:\n",
@@ -3525,14 +3515,10 @@ impl TestCommand {
                 if more_often.len() == 1 { "" } else { "s" }
             );
             for line in &more_often {
-                pretty_error!(
-                    "  {}\n",
-                    bstr::BStr::new(&line[run_compiled::RAN_MORE_OFTEN.len()..])
-                );
+                pretty_error!("  {}\n", line);
             }
         }
-        let (addons, refused): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
-            (refused.into_iter()).partition(|line| line.starts_with(run_compiled::LOADED_ADDON));
+        let addons = of_kind(RefusalKind::LoadedAddon);
         if !addons.is_empty() {
             pretty_error!(
                 "<yellow>{} native addon{} that the build didn't find<r> loaded from disk during this run. An executable includes an addon only if the file is passed to the build as an entry point:\n",
@@ -3540,11 +3526,10 @@ impl TestCommand {
                 if addons.len() == 1 { "" } else { "s" }
             );
             for addon in &addons {
-                pretty_error!("  {}\n", bstr::BStr::new(addon));
+                pretty_error!("  {}\n", addon);
             }
         }
-        let (missing_exports, refused): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
-            (refused.into_iter()).partition(|line| line.starts_with(run_compiled::MISSING_EXPORT));
+        let missing_exports = of_kind(RefusalKind::MissingExport);
         if !missing_exports.is_empty() {
             pretty_error!(
                 "<yellow>{} import{} of a name that the build left out<r> failed during this run, even where the error was caught. Code loaded from disk asked a compiled module for the name. Unless the name is misspelled, this is a bug in Bun:\n",
@@ -3552,12 +3537,10 @@ impl TestCommand {
                 if missing_exports.len() == 1 { "" } else { "s" }
             );
             for line in &missing_exports {
-                pretty_error!(
-                    "  {}\n",
-                    bstr::BStr::new(&line[run_compiled::MISSING_EXPORT.len()..])
-                );
+                pretty_error!("  {}\n", line);
             }
         }
+        let refused = of_kind(RefusalKind::Write);
         if !refused.is_empty() {
             pretty_error!(
                 "<yellow>{} write{} to read-only built-ins<r> failed during this run, even where the error was caught. Code that continued after one may have left its work half done:\n",
@@ -3565,7 +3548,7 @@ impl TestCommand {
                 if refused.len() == 1 { "" } else { "s" }
             );
             for refusal in &refused {
-                pretty_error!("  {}\n", bstr::BStr::new(refusal));
+                pretty_error!("  {}\n", refusal);
             }
             pretty_error!(
                 "<d>Only test code can replace a built-in: test files, preloads, and files that nothing else imports. To let a helper that your program also imports replace one, import from \"bun:test\" in it or load it as a preload.<r>\n",

@@ -51,7 +51,7 @@ functions_of_no_engine! {
         *mut c_void,
         extern "C" fn(*mut c_void, Bytes, Bytes)
     ) -> u32;
-    fn Bun__AOT__describeDifferenceOfRuntime(*const u8, usize, *mut u8, usize) -> usize;
+    fn Bun__AOT__findDifferenceOfRuntime(Bytes, *mut Bytes, *mut u64, *mut u64) -> bool;
     fn Bun__AOT__describeRegExpSyntaxError(Bytes, Bytes) -> Bytes;
     fn Bun__AOT__classifyRegExpLiteral(Bytes, Bytes) -> u32;
     fn Bun__AOT__describeRegExpConstructionError(Bytes, Bytes) -> Bytes;

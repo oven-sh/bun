@@ -8,6 +8,7 @@ use core::ptr::NonNull;
 use std::io::Write as _;
 use std::sync::Arc;
 
+use bstr::{BStr, BString};
 use bun_ast::Loader;
 use bun_bundler::bytecode_order::Goal;
 use bun_bundler::options::{self, OutputFile};
@@ -17,6 +18,7 @@ use bun_core::strings;
 use bun_core::unfinished_file::UnfinishedFile;
 use bun_core::{Environment, Output};
 use bun_core::{String as BunString, StringPointer, ZStr};
+use bun_exe_format::builtins::BuiltinsError;
 use bun_exe_format::mapped_file::FileBytes;
 #[cfg(windows)]
 use bun_exe_format::pe_unwind::PayloadRows;
@@ -2344,56 +2346,101 @@ pub enum CompileResult {
     Err(CompileError),
 }
 
+#[derive(Debug, thiserror::Error)]
 pub enum CompileError {
-    Message(Vec<u8>),
-    Reason(CompileErrorReason),
-}
-
-#[derive(Clone, Copy, strum::IntoStaticStr)]
-pub enum CompileErrorReason {
+    #[error("No entry point found for compilation")]
     NoEntryPoint,
+    #[error("{}", options::NO_SCRIPT_TO_START)]
     NoOutputFiles,
-}
-
-impl CompileErrorReason {
-    pub fn message(self) -> &'static [u8] {
-        match self {
-            CompileErrorReason::NoEntryPoint => b"No entry point found for compilation",
-            CompileErrorReason::NoOutputFiles => options::NO_SCRIPT_TO_START.as_bytes(),
-        }
-    }
-}
-
-impl CompileError {
-    pub fn fmt(args: core::fmt::Arguments<'_>) -> CompileError {
-        let mut v = Vec::new();
-        let _ = write!(&mut v, "{}", args);
-        CompileError::Message(v)
-    }
-
-    fn is_directory(outfile: &[u8]) -> CompileError {
-        CompileError::fmt(format_args!(
-            "{} is a directory. Please choose a different --outfile or delete the directory",
-            bstr::BStr::new(outfile)
-        ))
-    }
-
-    pub fn slice(&self) -> &[u8] {
-        match self {
-            CompileError::Message(m) => m,
-            CompileError::Reason(r) => r.message(),
-        }
-    }
-}
-
-impl CompileResult {
-    pub fn fail(reason: CompileErrorReason) -> CompileResult {
-        CompileResult::Err(CompileError::Reason(reason))
-    }
-
-    pub fn fail_fmt(args: core::fmt::Arguments<'_>) -> CompileResult {
-        CompileResult::Err(CompileError::fmt(args))
-    }
+    #[error("failed to generate module graph bytes: {}", .0.name())]
+    Graph(crate::Error),
+    #[error("failed to get self executable path: {}", .0.name())]
+    NoPathOfThisBun(bun_core::Error),
+    #[error("Cache directory path for '{target}' is too long: {directory}")]
+    CachePathTooLong {
+        target: CompileTarget,
+        directory: BString,
+    },
+    #[error(
+        "Target platform '{0}' is not available for download. Check if this version of Bun supports this target."
+    )]
+    TargetNotFound(CompileTarget),
+    #[error(
+        "Network error downloading executable for '{0}'. Check your internet connection and proxy settings."
+    )]
+    NetworkError(CompileTarget),
+    #[error("Downloaded file for '{0}' appears to be corrupted. Please try again.")]
+    InvalidResponse(CompileTarget),
+    #[error("Failed to extract executable for '{0}'. The download may be incomplete.")]
+    ExtractionFailed(CompileTarget),
+    #[error("Failed to download '{target}': {}", .error.name())]
+    NotDownloaded {
+        target: CompileTarget,
+        error: crate::Error,
+    },
+    #[error("failed to read executable for '{target}': {error}")]
+    TemplateUnreadable {
+        target: CompileTarget,
+        error: bun_sys::Error,
+    },
+    #[error("failed to read the builtin modules of the executable for '{target}': {error}")]
+    BuiltinsUnreadable {
+        target: CompileTarget,
+        error: BuiltinsError,
+    },
+    #[error("failed to get the current directory: {}", BStr::new(.0.name()))]
+    WorkingDirectoryUnreadable(bun_sys::Error),
+    #[cfg(not(windows))]
+    #[error("Failed to open output directory {directory}: {}", BStr::new(.error.name()))]
+    OutputDirectoryNotOpened {
+        directory: BString,
+        error: bun_sys::Error,
+    },
+    #[cfg(windows)]
+    #[error("Failed to create output directory {directory}: {}", BStr::new(.error.name()))]
+    OutputDirectoryNotCreated {
+        directory: BString,
+        error: bun_sys::Error,
+    },
+    #[error("failed to get temporary file name: {0}")]
+    NoTemporaryName(E),
+    #[error("failed to create a temporary file in {directory}: {}", BStr::new(.error.name()))]
+    TemporaryFileNotCreated {
+        directory: BString,
+        error: bun_sys::Error,
+    },
+    #[error("failed to write {}: {}", bun_core::fmt::quote(.outfile), BStr::new(.error.name()))]
+    NotWritten {
+        outfile: BString,
+        error: bun_sys::Error,
+    },
+    /// `inject` has already printed the specific error.
+    #[error("failed to write compiled executable {0}")]
+    NotInjected(BString),
+    #[error("{0} is a directory. Please choose a different --outfile or delete the directory")]
+    IsDirectory(BString),
+    #[cfg(windows)]
+    #[error("failed to move the output to {path}: {error}")]
+    NotMoved { path: BString, error: E },
+    #[cfg(not(windows))]
+    #[error("failed to rename {from} to {to}: {}", BStr::new(.error.name()))]
+    NotRenamed {
+        from: BString,
+        to: BString,
+        error: bun_sys::Error,
+    },
+    #[cfg(windows)]
+    #[error("failed to read {path}: {}", BStr::new(.error.name()))]
+    OutputUnreadable {
+        path: BString,
+        error: bun_sys::Error,
+    },
+    #[cfg(windows)]
+    #[error("Failed to set Windows metadata: {0}")]
+    WindowsMetadata(bun_sys::windows::rescle::RescleError),
+    #[cfg(windows)]
+    #[error("Failed to update the unwind information of {0}")]
+    UnwindRowsNotWritten(BString),
 }
 
 /// The executable while it's written.
@@ -2424,24 +2471,18 @@ impl TemporaryExecutable {
             // name in a shared directory (the per-process counter is always 0 here).
             bun_core::fast_random(),
         )
-        .map_err(|e| {
-            CompileError::fmt(format_args!(
-                "failed to get temporary file name: {}",
-                <&str>::from(e)
-            ))
-        })?;
+        .map_err(CompileError::NoTemporaryName)?;
         let temp_path = path::Path::from_parts(&[output_path.dirname().unwrap_or(b""), temp_name]);
-        Self::create(template, root_dir, temp_path, mode).map_err(|err| {
+        Self::create(template, root_dir, temp_path, mode).map_err(|error| {
             let mut buf = bun_paths::path_buffer_pool::get();
             let directory = match output_path.dirname() {
                 Some(directory) => directory,
                 None => bun_sys::get_fd_path(root_dir, &mut buf).map_or(&b"."[..], |path| path),
             };
-            CompileError::fmt(format_args!(
-                "failed to create a temporary file in {}: {}",
-                bstr::BStr::new(directory),
-                bstr::BStr::new(err.name())
-            ))
+            CompileError::TemporaryFileNotCreated {
+                directory: directory.into(),
+                error,
+            }
         })
     }
 
@@ -2468,12 +2509,11 @@ impl TemporaryExecutable {
                 self.path.keep();
                 Ok(())
             }
-            Err(E::EISDIR) => Err(CompileError::is_directory(outfile)),
-            Err(err) => Err(CompileError::fmt(format_args!(
-                "failed to move the output to {}: {}",
-                bstr::BStr::new(output_path.as_bytes()),
-                err
-            ))),
+            Err(E::EISDIR) => Err(CompileError::IsDirectory(outfile.into())),
+            Err(error) => Err(CompileError::NotMoved {
+                path: output_path.as_bytes().into(),
+                error,
+            }),
         }
     }
 
@@ -2498,13 +2538,12 @@ impl TemporaryExecutable {
                 self.path.keep();
                 Ok(())
             }
-            Err(e) if e.get_errno() == E::EISDIR => Err(CompileError::is_directory(outfile)),
-            Err(e) => Err(CompileError::fmt(format_args!(
-                "failed to rename {} to {}: {}",
-                bstr::BStr::new(self.path.as_bytes()),
-                bstr::BStr::new(outfile),
-                bstr::BStr::new(e.name())
-            ))),
+            Err(e) if e.get_errno() == E::EISDIR => Err(CompileError::IsDirectory(outfile.into())),
+            Err(error) => Err(CompileError::NotRenamed {
+                from: self.path.as_bytes().into(),
+                to: outfile.into(),
+                error,
+            }),
         }
     }
 
@@ -3107,12 +3146,7 @@ pub fn target_executable(
     } else if target.is_default() {
         match bun_core::self_exe_path() {
             Ok(p) => bun_core::ZBox::from_vec_with_nul(p.as_bytes().to_vec()),
-            Err(e) => {
-                return Err(CompileError::fmt(format_args!(
-                    "failed to get self executable path: {}",
-                    bstr::BStr::new(e.name())
-                )));
-            }
+            Err(e) => return Err(CompileError::NoPathOfThisBun(e)),
         }
     } else {
         let mut version_str: Vec<u8> = Vec::new();
@@ -3124,38 +3158,24 @@ pub fn target_executable(
         let dest_z = match target.exe_path(version_zstr, env, &mut needs_download) {
             Ok(dest) => dest,
             Err(_) => {
-                return Err(CompileError::fmt(format_args!(
-                    "Cache directory path for '{}' is too long: {}",
-                    target,
-                    bstr::BStr::new(&bun_sys::fetch_cache_directory_path())
-                )));
+                return Err(CompileError::CachePathTooLong {
+                    target: *target,
+                    directory: bun_sys::fetch_cache_directory_path().into(),
+                });
             }
         };
 
         if needs_download {
             if let Err(e) = download_to_path(target, env, &dest_z) {
                 return Err(match e {
-                    crate::Error::TargetNotFound => CompileError::fmt(format_args!(
-                        "Target platform '{}' is not available for download. Check if this version of Bun supports this target.",
-                        target
-                    )),
-                    crate::Error::NetworkError => CompileError::fmt(format_args!(
-                        "Network error downloading executable for '{}'. Check your internet connection and proxy settings.",
-                        target
-                    )),
-                    crate::Error::InvalidResponse => CompileError::fmt(format_args!(
-                        "Downloaded file for '{}' appears to be corrupted. Please try again.",
-                        target
-                    )),
-                    crate::Error::ExtractionFailed => CompileError::fmt(format_args!(
-                        "Failed to extract executable for '{}'. The download may be incomplete.",
-                        target
-                    )),
-                    _ => CompileError::fmt(format_args!(
-                        "Failed to download '{}': {}",
-                        target,
-                        bstr::BStr::new(e.name())
-                    )),
+                    crate::Error::TargetNotFound => CompileError::TargetNotFound(*target),
+                    crate::Error::NetworkError => CompileError::NetworkError(*target),
+                    crate::Error::InvalidResponse => CompileError::InvalidResponse(*target),
+                    crate::Error::ExtractionFailed => CompileError::ExtractionFailed(*target),
+                    error => CompileError::NotDownloaded {
+                        target: *target,
+                        error,
+                    },
                 });
             }
         }
@@ -3172,7 +3192,7 @@ pub fn target_builtins(
     env: &mut bun_dotenv::Loader,
     self_exe_path: Option<&[u8]>,
 ) -> Result<Option<std::sync::Arc<[u8]>>, CompileError> {
-    use bun_exe_format::builtins::{Builtins, BuiltinsError, find_section};
+    use bun_exe_format::builtins::{Builtins, find_section};
     let exe = target_executable(target, env, self_exe_path)?;
     let section = match with_executable_image(&exe, |image| {
         find_section(image).and_then(|(offset, length)| {
@@ -3185,11 +3205,11 @@ pub fn target_builtins(
         })
     }) {
         Ok(section) => section,
-        Err(e) => {
-            return Err(CompileError::fmt(format_args!(
-                "failed to read executable for '{}': {}",
-                target, e
-            )));
+        Err(error) => {
+            return Err(CompileError::TemplateUnreadable {
+                target: *target,
+                error,
+            });
         }
     };
     match section {
@@ -3201,10 +3221,10 @@ pub fn target_builtins(
             | BuiltinsError::UnsupportedVersion
             | BuiltinsError::UnrecognizedExecutable,
         ) => Ok(None),
-        Err(e) => Err(CompileError::fmt(format_args!(
-            "failed to read the builtin modules of the executable for '{}': {}",
-            target, e
-        ))),
+        Err(error) => Err(CompileError::BuiltinsUnreadable {
+            target: *target,
+            error,
+        }),
     }
 }
 
@@ -3253,12 +3273,7 @@ fn output_path(root_dir: Fd, outfile: &[u8]) -> Result<path::Path, CompileError>
         return Ok(path::Path::from(name));
     }
     let mut cwd_buf = bun_paths::path_buffer_pool::get();
-    let len = bun_sys::getcwd(&mut cwd_buf).map_err(|err| {
-        CompileError::fmt(format_args!(
-            "failed to get the current directory: {}",
-            bstr::BStr::new(err.name())
-        ))
-    })?;
+    let len = bun_sys::getcwd(&mut cwd_buf).map_err(CompileError::WorkingDirectoryUnreadable)?;
     Ok(path::Path::resolve(&[&cwd_buf[..len], name]))
 }
 
@@ -3272,12 +3287,9 @@ pub(crate) fn write_in_place_of_executable(
     let output_path = output_path(root_dir, outfile)?;
     let temporary = TemporaryExecutable::create_beside(&output_path, root_dir, None, mode)?;
     for part in parts {
-        temporary.file.write_all(part).map_err(|err| {
-            CompileError::fmt(format_args!(
-                "failed to write {}: {}",
-                bun_core::fmt::quote(outfile),
-                bstr::BStr::new(err.name())
-            ))
+        (temporary.file.write_all(part)).map_err(|error| CompileError::NotWritten {
+            outfile: outfile.into(),
+            error,
         })?;
     }
     temporary.move_to(&output_path, root_dir, outfile)
@@ -3311,15 +3323,10 @@ pub fn to_executable(
         image_place,
     ) {
         Ok(b) => b,
-        Err(e) => {
-            return Ok(CompileResult::fail_fmt(format_args!(
-                "failed to generate module graph bytes: {}",
-                bstr::BStr::new(e.name())
-            )));
-        }
+        Err(e) => return Ok(CompileResult::Err(CompileError::Graph(e))),
     };
     if bytes.is_empty() {
-        return Ok(CompileResult::fail(CompileErrorReason::NoOutputFiles));
+        return Ok(CompileResult::Err(CompileError::NoOutputFiles));
     }
     if additions.compiled_program.is_some() {
         bun_aot::statistics::log_part_outside_stages("behind the engine: the payload");
@@ -3360,11 +3367,8 @@ pub fn to_executable(
         &mut injection,
     );
     if injected.is_none() {
-        // inject() has already printed the specific error.
-        return Ok(CompileResult::fail_fmt(format_args!(
-            "failed to write compiled executable {}",
-            bstr::BStr::new(outfile)
-        )));
+        let error = CompileError::NotInjected(outfile.into());
+        return Ok(CompileResult::Err(error));
     }
     let fd = temporary.file.fd();
     additions.details = injection.into_details(fd);
@@ -3396,12 +3400,11 @@ pub fn to_executable(
             // The file has been moved to dest_path
             let unwind_rows = match bun_sys::File::read_from(Fd::cwd(), output_path.as_bytes()) {
                 Ok(bytes) => PayloadRows::find(&bytes),
-                Err(err) => {
-                    return Ok(CompileResult::fail_fmt(format_args!(
-                        "failed to read {}: {}",
-                        bstr::BStr::new(output_path.as_bytes()),
-                        bstr::BStr::new(err.name())
-                    )));
+                Err(error) => {
+                    return Ok(CompileResult::Err(CompileError::OutputUnreadable {
+                        path: output_path.as_bytes().into(),
+                        error,
+                    }));
                 }
             };
             if let Err(e) = windows::rescle::set_windows_metadata(
@@ -3413,16 +3416,11 @@ pub fn to_executable(
                 windows_options.description.as_deref(),
                 windows_options.copyright.as_deref(),
             ) {
-                return Ok(CompileResult::fail_fmt(format_args!(
-                    "Failed to set Windows metadata: {}",
-                    e
-                )));
+                return Ok(CompileResult::Err(CompileError::WindowsMetadata(e)));
             }
             if unwind_rows.is_some_and(|rows| !write_unwind_rows(&output_path, &rows)) {
-                return Ok(CompileResult::fail_fmt(format_args!(
-                    "Failed to update the unwind information of {}",
-                    bstr::BStr::new(output_path.as_bytes())
-                )));
+                let error = CompileError::UnwindRowsNotWritten(output_path.as_bytes().into());
+                return Ok(CompileResult::Err(error));
             }
         }
     }

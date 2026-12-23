@@ -7,7 +7,7 @@ use bun_options_types::WindowsOptions;
 use bun_options_types::aot_options::AotOptions;
 use bun_paths as paths;
 use bun_standalone_graph::StandaloneModuleGraph::{
-    CompileError, CompileErrorReason, Flags as StandaloneFlags, RuntimeOptions,
+    CompileError, Flags as StandaloneFlags, RuntimeOptions,
 };
 use bun_sys::Dir;
 #[cfg(not(windows))]
@@ -46,7 +46,7 @@ pub(super) fn plan_bundle_trimming(
     output_files: &[options::OutputFile],
     env: &mut bun_dotenv::Loader,
     flags: StandaloneFlags,
-) -> Result<Option<bun_trim::TrimPlan>, Vec<u8>> {
+) -> Result<Option<bun_trim::TrimPlan>, CompileFailure> {
     let template_path = compile_options.executable_path.list.as_slice();
     crate::cli::build_command::plan_bundle_trimming(
         &compile_options.compile_target,
@@ -57,15 +57,6 @@ pub(super) fn plan_bundle_trimming(
         flags,
         &compile_options.trim,
     )
-    .map_err(|failure| {
-        let mut message = Vec::new();
-        failure.write_message(
-            RequestOrigin::BuildApi,
-            &compile_options.compile_target,
-            &mut message,
-        );
-        message
-    })
 }
 
 fn add_compile_logs(
@@ -104,23 +95,17 @@ fn executable_destination(
         {
             root_dir = match root_dir.make_open_path(dirname, OpenDirOptions::default()) {
                 Ok(d) => d,
-                Err(err) => {
-                    return Err(CompileError::fmt(format_args!(
-                        "Failed to open output directory {}: {}",
-                        bstr::BStr::new(dirname),
-                        bstr::BStr::new(err.name()),
-                    )));
+                Err(error) => {
+                    let directory = dirname.into();
+                    return Err(CompileError::OutputDirectoryNotOpened { directory, error });
                 }
             };
         }
         #[cfg(windows)]
         {
-            if let Err(err) = root_dir.make_path(dirname) {
-                return Err(CompileError::fmt(format_args!(
-                    "Failed to create output directory {}: {}",
-                    bstr::BStr::new(dirname),
-                    bstr::BStr::new(err.name()),
-                )));
+            if let Err(error) = root_dir.make_path(dirname) {
+                let directory = dirname.into();
+                return Err(CompileError::OutputDirectoryNotCreated { directory, error });
             }
         }
     }
@@ -170,8 +155,9 @@ pub(super) fn compile(
     aot: &AotOptions,
     entry_points: &[&[u8]],
     bundler: BundlerInputs<'_>,
-) -> Result<CompiledExecutable, CompileError> {
-    let destination = executable_destination(config, compile_options)?;
+) -> Result<CompiledExecutable, CompileFailure> {
+    let destination =
+        executable_destination(config, compile_options).map_err(CompileFailure::Executable)?;
     let (log, env) = (bundler.transpiler.log(), bundler.transpiler.env);
 
     // Without an output directory a metafile is handed to the caller and not written.
@@ -221,38 +207,38 @@ pub(super) fn compile(
         compile_to_executable,
         &mut request
     );
-    match compiled {
-        Ok(outcome) => Ok(CompiledExecutable {
-            outcome,
-            full_path: destination.full_path,
-        }),
-        Err(failure) => {
-            let mut message = Vec::new();
-            let target = &compile_options.compile_target;
-            failure.write_message(RequestOrigin::BuildApi, target, &mut message);
-            Err(CompileError::Message(message))
-        }
-    }
+    compiled.map(|outcome| CompiledExecutable {
+        outcome,
+        full_path: destination.full_path,
+    })
 }
 
-fn fail_compilation(log: &Log, message: &[u8]) -> bun_bundler::Error {
-    if !message.is_empty() {
-        log.add_error_fmt(
-            None,
-            bun_ast::Loc::EMPTY,
-            format_args!("{}", bstr::BStr::new(message)),
-        );
+pub(super) fn add_failure(log: &Log, compile_options: &CompileOptions, failure: &CompileFailure) {
+    // Its errors are in the log already.
+    if let CompileFailure::Build { .. } = failure {
+        return;
     }
-    bun_bundler::Error::BuildFailed
+    let mut message = Vec::new();
+    let target = &compile_options.compile_target;
+    failure.write_message(RequestOrigin::BuildApi, target, &mut message);
+    log.add_error_fmt(
+        None,
+        bun_ast::Loc::EMPTY,
+        format_args!("{}", bstr::BStr::new(&message)),
+    );
 }
 
 pub(super) fn finish_compilation(
     config: &JSBundlerConfig,
-    compiled: Result<CompiledExecutable, CompileError>,
+    compile_options: &CompileOptions,
+    compiled: Result<CompiledExecutable, CompileFailure>,
     log: &Log,
 ) -> bun_bundler::Result<BuildResult> {
-    let CompiledExecutable { outcome, full_path } =
-        compiled.map_err(|error| fail_compilation(log, error.slice()))?;
+    let fail = |failure: CompileFailure| {
+        add_failure(log, compile_options, &failure);
+        bun_bundler::Error::BuildFailed
+    };
+    let CompiledExecutable { outcome, full_path } = compiled.map_err(fail)?;
     let CompileOutcome {
         output_files,
         metafile,
@@ -264,10 +250,7 @@ pub(super) fn finish_compilation(
     add_compile_logs(log, report_messages, trim_log_lines, &developer_options);
 
     let Some(mut entry) = output_files.into_iter().next() else {
-        return Err(fail_compilation(
-            log,
-            CompileErrorReason::NoEntryPoint.message(),
-        ));
+        return Err(fail(CompileFailure::Executable(CompileError::NoEntryPoint)));
     };
     entry.dest_path = full_path;
     entry.is_executable = true;

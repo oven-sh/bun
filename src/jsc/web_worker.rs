@@ -364,7 +364,7 @@ impl WebWorker {
                 && !is_text
                 && let Some(path) = path
             {
-                crate::compiled_program::record_worker_run_from_source(parent.global(), path);
+                crate::compiled_program::record_worker_run_from_source(path);
             }
             is_uncompiled
         };

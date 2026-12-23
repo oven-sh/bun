@@ -1,6 +1,7 @@
 #include "root.h"
 
 #include "BunAOTCompile.h"
+#include "BunCompiledModules.h"
 #include "headers-handwritten.h"
 #include "helpers.h"
 #include <JavaScriptCore/AOTBuiltinTableBindings.h>
@@ -303,23 +304,47 @@ extern "C" BunAOTBytes Bun__AOT__imageCode()
     return { code.data(), code.size() };
 }
 
-extern "C" void Bun__AOT__recordRefusedChange(const BunString* refusal, const BunString* sourceURL, unsigned line, unsigned column);
+// Mirrors `Attempt` in src/runtime/cli/run_compiled.rs.
+enum class Attempt : uint8_t {
+    Load,
+    Reach,
+    LoadAddon,
+    Write,
+};
+
+extern "C" void Bun__AOT__recordRefusedChange(Attempt, const BunString* subject, const BunString* sourceURL, unsigned line, unsigned column);
+extern "C" void Bun__AOT__recordFileThatKeptItsRun(const BunString* path);
+extern "C" void Bun__AOT__recordFileRunFromSource(const BunString* path, Bun::SourceRun);
+extern "C" void Bun__AOT__recordRepeatedFileRun(const BunString* path, Bun::RepeatedRun);
 extern "C" void Bun__CallFrame__getCallerSrcLoc(JSC::CallFrame*, JSC::JSGlobalObject*, Bun::OwnedString* outSourceURL, unsigned* outLine, unsigned* outColumn);
 
-static void recordRefusedChange(JSC::JSGlobalObject* globalObject, const String& refusal)
+static void recordRefusedChange(JSC::JSGlobalObject* globalObject, Attempt attempt, const String& subject)
 {
     JSC::CallFrame* callFrame = globalObject->vm().topCallFrame;
-    // The loader starts a module from no frame, and what is said of a file that runs names no place.
-    bool namesPlace = !refusal.startsWith("Ran from source "_s) && !refusal.startsWith("Kept the run of "_s) && !refusal.startsWith("Ran more often "_s);
-    if (!callFrame && namesPlace)
+    // The loader starts a module from no frame.
+    if (!callFrame)
         return;
     Bun::OwnedString sourceURL;
     unsigned line = 0;
     unsigned column = 0;
-    if (namesPlace)
-        Bun__CallFrame__getCallerSrcLoc(callFrame, globalObject, &sourceURL, &line, &column);
-    BunString text = Bun::toString(refusal);
-    Bun__AOT__recordRefusedChange(&text, &sourceURL.get(), line, column);
+    Bun__CallFrame__getCallerSrcLoc(callFrame, globalObject, &sourceURL, &line, &column);
+    BunString text = Bun::toString(subject);
+    Bun__AOT__recordRefusedChange(attempt, &text, &sourceURL.get(), line, column);
+}
+
+// JSC::AOT::RejectedChangeListener gets a sentence and no kind.
+static void recordRefusalOfEngine(JSC::JSGlobalObject* globalObject, const String& sentence)
+{
+    constexpr auto unreached = "Cannot reach '"_s;
+    constexpr auto keptRun = "Kept the run of '"_s;
+    auto pathBehind = [&](ASCIILiteral start) { return sentence.substring(start.length(), sentence.length() - start.length() - 1); };
+    if (sentence.startsWith(unreached))
+        return recordRefusedChange(globalObject, Attempt::Reach, pathBehind(unreached));
+    if (!sentence.startsWith(keptRun))
+        return recordRefusedChange(globalObject, Attempt::Write, sentence);
+    String path = pathBehind(keptRun);
+    BunString text = Bun::toString(path);
+    Bun__AOT__recordFileThatKeptItsRun(&text);
 }
 
 extern "C" void Bun__AOT__recordMissingExport(const BunString* name, const BunString* exporter, const BunString* importer);
@@ -335,7 +360,7 @@ static bool listsRefusedChanges;
 extern "C" void Bun__AOT__listRefusedChanges()
 {
     listsRefusedChanges = true;
-    JSC::AOT::setRejectedChangeListener(recordRefusedChange);
+    JSC::AOT::setRejectedChangeListener(recordRefusalOfEngine);
     JSC::AOT::setMissingExportListener(recordMissingExport);
 }
 
@@ -349,33 +374,35 @@ namespace Bun {
 void recordRefusedLoad(JSC::JSGlobalObject* globalObject, const String& path)
 {
     if (listsRefusedChanges)
-        recordRefusedChange(globalObject, makeString("Cannot load '"_s, path, '\''));
+        recordRefusedChange(globalObject, Attempt::Load, path);
 }
 
-void recordFileRunFromSource(JSC::JSGlobalObject* globalObject, const String& path, ASCIILiteral why)
+void recordFileRunFromSource(const String& path, SourceRun why)
 {
+    BunString text = Bun::toString(path);
     if (listsRefusedChanges)
-        recordRefusedChange(globalObject, makeString("Ran from source '"_s, path, "': "_s, why));
+        Bun__AOT__recordFileRunFromSource(&text, why);
 }
 
-void recordRepeatedFileRun(JSC::JSGlobalObject* globalObject, const String& path, ASCIILiteral why)
+void recordRepeatedFileRun(const String& path, RepeatedRun why)
 {
+    BunString text = Bun::toString(path);
     if (listsRefusedChanges)
-        recordRefusedChange(globalObject, makeString("Ran more often '"_s, path, "': "_s, why));
+        Bun__AOT__recordRepeatedFileRun(&text, why);
 }
 
 bool recordAddonLoadedFromDisk(JSC::JSGlobalObject* globalObject, const String& path)
 {
     if (listsRefusedChanges)
-        recordRefusedChange(globalObject, makeString("Loaded '"_s, path, '\''));
+        recordRefusedChange(globalObject, Attempt::LoadAddon, path);
     return listsRefusedChanges;
 }
 
 }
 
-extern "C" void Bun__AOT__recordWorkerRunFromSource(JSC::JSGlobalObject* globalObject, const BunString* path)
+extern "C" void Bun__AOT__recordWorkerRunFromSource(const BunString* path)
 {
-    Bun::recordFileRunFromSource(globalObject, path->toWTFString(), "a Worker started from it, and the build didn't find it"_s);
+    Bun::recordFileRunFromSource(path->toWTFString(), Bun::SourceRun::Worker);
 }
 
 extern "C" void Bun__AOT__setVerbose(bool isVerbose)

@@ -727,6 +727,9 @@ export const arrayBufferViewHasBuffer = $newCppFunction(
 export const timerInternals = {
   timerClockMs: $bindgen("Timer.bind.ts", "timerClockMs"),
   monotonicNowMs: $bindgen("Timer.bind.ts", "monotonicNowMs"),
+  // Stops the wall clock that this thread's `Bun.cron()` jobs read at `ms`. Their timers stay real. Without `ms` it runs again.
+  // Returns what a job reads now.
+  setCronClock: $bindgen("Timer.bind.ts", "setCronClock") as (ms?: number) => number,
   // Sets the id of this thread's next timer. The counter can only move forward.
   setNextTimerId: $bindgen("Timer.bind.ts", "setNextTimerId") as (id: number) => void,
 };
@@ -842,7 +845,7 @@ export const socketFaultInjection = {
   clear: $bindgen("socket_body.bind.ts", "clearSocketFaults"),
 };
 
-/** Runs the uSockets timeout sweep of this thread's loop `count` times. The loop runs one every 4 seconds. */
+/** Runs the uSockets timeout sweep of this thread's loop `count` times. Each one stands for 4 seconds. */
 export const sweepSocketTimers = $bindgen("socket_body.bind.ts", "sweepSocketTimers");
 export const fakeLibraryTimers = $bindgen("FakeTimers.bind.ts", "fakeLibraryTimers");
 

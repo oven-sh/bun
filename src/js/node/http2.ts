@@ -36,6 +36,7 @@ const {
 } = require("internal/shared");
 const { STATUS_CODES, utcDate } = require("internal/http");
 const { kTimeout, getTimerDuration } = require("internal/timers");
+const { kCarriesHttp2 } = require("internal/net/symbols");
 const tls = require("node:tls");
 const net = require("node:net");
 const fs = require("node:fs");
@@ -96,6 +97,7 @@ const StringPrototypeTrim = String.prototype.trim;
 const ArrayPrototypePush = Array.prototype.push;
 const ArrayPrototypeSlice = Array.prototype.slice;
 const StringPrototypeToLowerCase = String.prototype.toLowerCase;
+const RegExpPrototypeExec = RegExp.prototype.exec;
 const StringPrototypeIncludes = String.prototype.includes;
 const StringPrototypeSlice = String.prototype.slice;
 const StringPrototypeStartsWith = String.prototype.startsWith;
@@ -532,7 +534,30 @@ function resumeStream(stream) {
 }
 
 function onStreamTrailersReady() {
-  this.sendTrailers(this[kResponse][kTrailers]);
+  const trailers = this[kResponse][kTrailers];
+  try {
+    this.sendTrailers(trailers);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ERR_HTTP2_INVALID_HEADER_VALUE") throw error;
+    // The trailers end the stream, and the program has no call here that it could retry.
+    this.sendTrailers(withoutInvalidValues(trailers));
+  }
+}
+
+function withoutInvalidValues(fields: HeadersObject): HeadersObject {
+  const result = { ...fields };
+  const names = ObjectKeys(result);
+  for (let i = 0; i < names.length; i++) {
+    const value = result[names[i]];
+    const values = $isArray(value) ? value : [value];
+    const valid: string[] = [];
+    for (let j = 0; j < values.length; j++) {
+      const text = `${values[j]}`;
+      if (RegExpPrototypeExec.$call(/[\0\n\r]/, text) === null) $arrayPush(valid, text);
+    }
+    result[names[i]] = valid;
+  }
+  return result;
 }
 
 function onStreamCloseResponse() {
@@ -4640,6 +4665,7 @@ class ServerHttp2Session extends Http2Session {
       this.#alpnProtocol = "h2c";
     }
     this[bunHTTP2Socket] = socket;
+    socket[kCarriesHttp2] = true;
     const nativeSocket = socket._handle;
     this[kDeferWriteCallback] = deferWriteCallbackForSocket(nativeSocket);
     this.#encrypted = socket instanceof TLSSocket;
@@ -5851,6 +5877,7 @@ class ClientHttp2Session extends Http2Session {
     if (typeof options?.createConnection === "function") {
       socket = options.createConnection(url, options);
       this[bunHTTP2Socket] = socket;
+      socket[kCarriesHttp2] = true;
 
       if (socket.connecting || socket.secureConnecting) {
         const connectEvent = socket instanceof tls.TLSSocket ? "secureConnect" : "connect";
@@ -5878,6 +5905,7 @@ class ClientHttp2Session extends Http2Session {
         onConnect.bind(this),
       );
       this[bunHTTP2Socket] = socket;
+      socket[kCarriesHttp2] = true;
     }
     this.#encrypted = socket instanceof TLSSocket;
     const nativeSocket = socket._handle;

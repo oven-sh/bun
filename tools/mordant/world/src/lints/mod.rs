@@ -10,15 +10,19 @@ mod derived_constant;
 mod duplicate_body;
 mod enum_collapsed_to_bool;
 mod error_never_returned;
+mod failure_as_success;
 mod forgotten_field;
 mod found_then_looked_up;
 mod generic_body_not_generic;
 mod impossible_state;
+mod leaked_on_exit;
 mod never_read;
 mod never_set;
 mod null_means_absent;
 mod one_sided_call;
 mod option_bool_as_enum;
+mod pending_error;
+mod promise_abandoned;
 mod repeated_condition;
 mod siblings;
 mod tested_then_unwrapped;
@@ -27,7 +31,9 @@ mod variant_never_arrives;
 
 use crate::bools::names::Pair;
 use crate::calls::{Foreign, ForeignCall};
-use crate::{Lint, Pass, Patterns};
+use crate::owners::Owners;
+use crate::pending::PendingError;
+use crate::{Finding, Lint, Pass, Patterns, World};
 
 macro_rules! config {
     ($($(#[$doc:meta])* $key:ident: $ty:ty,)*) => {
@@ -82,6 +88,23 @@ config! {
     encoders: Patterns,
     /// Functions that return, in a `Result`, what an encoder wrote.
     decoders: Patterns,
+    /// Errors that stand for state that is kept somewhere else.
+    pending_errors: Vec<PendingError>,
+    /// `Copy` types that stand for something that has to be closed, such as a file descriptor.
+    handle_types: Patterns,
+    /// Functions whose result the caller has to release by hand. What wraps them is inferred.
+    acquire_fns: Patterns,
+    /// Functions that release their first pointer or handle, or else their first argument.
+    release_fns: Patterns,
+    /// Functions that keep nothing of what they are given, such as most system calls. After a
+    /// `!`, an exception.
+    borrow_fns: Patterns,
+    /// Functions that make a promise, whose failure is reported if no one has looked at it.
+    promise_fns: Patterns,
+    /// Functions that say that the failure of a promise needs no report.
+    promise_handled_fns: Patterns,
+    /// Functions that resolve or reject their first argument.
+    settle_fns: Patterns,
 }
 
 impl Config {
@@ -105,10 +128,13 @@ pub const LINTS: &[Lint] = &[
     duplicate_body::DUPLICATE_BODY,
     enum_collapsed_to_bool::LINT,
     error_never_returned::LINT,
+    pending_error::ESCAPES,
+    failure_as_success::LINT,
     impossible_state::FIELD_VALID_ONLY_WHEN,
     forgotten_field::LINT,
     found_then_looked_up::LINT,
     generic_body_not_generic::LINT,
+    leaked_on_exit::LINT,
     never_read::LINT,
     never_set::LINT,
     null_means_absent::LINT,
@@ -116,6 +142,9 @@ pub const LINTS: &[Lint] = &[
     one_sided_call::LINT,
     option_bool_as_enum::LINT,
     impossible_state::OPTIONS_AS_ENUM,
+    pending_error::DROPPED,
+    pending_error::PANICS,
+    promise_abandoned::LINT,
     duplicate_body::REIMPLEMENTED_HELPER,
     repeated_condition::LINT,
     closed_sets::STRINGLY_STATE,
@@ -203,5 +232,27 @@ pub(crate) fn passes<'a>(
     );
     add(&siblings::LINTS, Box::new(siblings::Siblings::new(config)));
     add(&dead::LINTS, Box::new(dead::Dead::new(config)));
+    add(
+        &pending_error::LINTS,
+        Box::new(pending_error::PendingErrors(config)),
+    );
+    add(
+        &[failure_as_success::LINT],
+        Box::new(failure_as_success::FailureAsSuccess),
+    );
+    add(
+        &[leaked_on_exit::LINT, promise_abandoned::LINT],
+        Box::new(Ownership(config)),
+    );
     passes
+}
+
+struct Ownership<'a>(&'a Config);
+
+impl Pass for Ownership<'_> {
+    fn check(&mut self, world: &World, found: &mut Vec<Finding>) {
+        let owners = Owners::new(world, self.0);
+        leaked_on_exit::check(&owners, found);
+        promise_abandoned::check(&owners, found);
+    }
 }

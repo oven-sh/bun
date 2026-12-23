@@ -1533,6 +1533,36 @@ test.concurrent("a download resumed with If-Range after the file changed gets th
   }).toEqual({ status: 200, contentRange: null, body: Buffer.alloc(400, "B").toString() });
 });
 
+test.concurrent.each([
+  ["grew", "0123456789ABCDEF"],
+  ["shrank", "01234"],
+])("a file that %s after its size was asked for is served as it is now", async (_, now) => {
+  using dir = tempDir("serve-file-changed", { "file.txt": "0123456789" });
+  const path = join(String(dir), "file.txt");
+  const file = Bun.file(path);
+  expect(file.size).toBe(10);
+  await using server = Bun.serve({
+    port: 0,
+    routes: { "/route": new Response(file) },
+    fetch: () => new Response(file),
+  });
+  writeFileSync(path, now);
+
+  const length = String(now.length);
+  for (const pathname of ["/route", "/handler"]) {
+    const url = new URL(pathname, server.url);
+    const ask = async (init: RequestInit) => {
+      const response = await fetch(url, init);
+      const { status, headers } = response;
+      return [status, headers.get("content-length"), headers.get("content-range"), await response.text()];
+    };
+    expect(await ask({})).toEqual([200, length, null, now]);
+    expect(await ask({ method: "HEAD" })).toEqual([200, length, null, ""]);
+    const range = { headers: { Range: "bytes=1-3" } };
+    expect(await ask(range)).toEqual([206, "3", `bytes 1-3/${length}`, "123"]);
+  }
+});
+
 // A body write that returns backpressure must pause the reader until the
 // socket drains. For a pollable fd (FIFO, character device, socket) the read
 // loop re-arms its poll after EAGAIN, so a reader that is not paused keeps

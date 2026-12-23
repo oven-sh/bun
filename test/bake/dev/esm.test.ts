@@ -1,7 +1,9 @@
 // ESM tests are about various esm features in development mode.
 import { expect } from "bun:test";
 import { isWindows } from "harness";
-import { devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
+import { casesAtOnce, devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
+
+casesAtOnce(3);
 
 devTest("a bytes import has only a default export", {
   framework: minimalFramework,
@@ -191,6 +193,113 @@ for (const [name, reexport] of [
     },
   });
 }
+for (const names of ["*", "{ constant, counter, increment }"]) {
+  const source = (constant: string, declaration = "const") => `
+    import.meta.hot.accept();
+    export ${declaration} constant = '${constant}';
+    export let counter = 0;
+    export function increment() { counter++; ${declaration === "let" ? "constant += '!';" : ""} }
+  `;
+  devTest(`export ${names} from: each read follows an assignment and a hot update`, {
+    files: {
+      "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+      "index.ts": `
+        import * as outer from './outer';
+        globalThis.read = () => {
+          outer.increment();
+          return [outer.constant, outer.counter, outer.ns.constant].join();
+        };
+        console.log(read());
+      `,
+      "outer.ts": `export { constant, counter, increment, ns } from './inner';`,
+      "inner.ts": `export ${names} from './source'; export * as ns from './source';`,
+      "source.ts": source("a"),
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage("a,1,a");
+      expect(await c.js`read()`).toBe("a,2,a");
+      await dev.write("source.ts", source("b"));
+      expect(await c.js`read()`).toBe("b,1,b");
+      await dev.write("source.ts", source("c", "let"));
+      expect(await c.js`read()`).toBe("c!,1,c!");
+      expect(await c.js`read()`).toBe("c!!,2,c!!");
+      await dev.write("source.ts", source("d"));
+      expect(await c.js`read()`).toBe("d,1,d");
+    },
+  });
+}
+for (const names of ["*", "{ value }"]) {
+  // A lookup by name is slow, because all re-exports share one inline cache for it. So is a namespace object whose getters change.
+  devTest(`export ${names} from: only the first read after a hot update looks the name up`, {
+    files: {
+      "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+      "index.ts": `
+        import * as outer from './outer';
+        import * as inner from './inner';
+        import * as source from './source';
+        const getters = () => [outer, inner].map(ns => Object.getOwnPropertyDescriptor(ns, 'value').get);
+        const before = getters();
+        globalThis.read = () => {
+          const { value } = outer;
+          let lookups = 0;
+          Object.defineProperty(source, 'value', { configurable: true, get() { lookups++; return value; } });
+          for (let i = 0; i < 10; i++) outer.value + inner.value;
+          return value + ' lookups: ' + lookups + ' same getters: ' + getters().every((get, i) => get === before[i]);
+        };
+        console.log(read());
+      `,
+      "outer.ts": `export { value } from './inner';`,
+      "inner.ts": `export ${names} from './source';`,
+      "source.ts": `import.meta.hot.accept(); export const value = 'a';`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage("a lookups: 0 same getters: true");
+      await dev.patch("source.ts", { find: "'a'", replace: "'b'" });
+      expect(await c.js`read()`).toBe("b lookups: 0 same getters: true");
+    },
+  });
+}
+devTest("a hot update reaches a frozen namespace object, and keeps what the page defined on another", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import * as frozen from './frozen';
+      import * as stubbed from './stubbed';
+      globalThis.read = () => [frozen.value, stubbed.value].join();
+      console.log(read());
+      Object.freeze(frozen);
+      Object.defineProperty(stubbed, 'value', { value: 'stub' });
+    `,
+    "frozen.ts": `export { value } from './source';`,
+    "stubbed.ts": `export { value } from './source';`,
+    "source.ts": `import.meta.hot.accept(); export const value = 'a';`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("a,a");
+    await dev.patch("source.ts", { find: "'a'", replace: "'b'" });
+    expect(await c.js`read()`).toBe("b,stub");
+  },
+});
+devTest("export star: a name that was read in an import cycle gives way to a later CommonJS module", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import './later.cjs';
+      import { value } from './barrel';
+      console.log(value);
+    `,
+    "barrel.ts": `export * from './earlier'; export * from './later.cjs';`,
+    "earlier.ts": `export const value = 'earlier';`,
+    "later.cjs": `module.exports = { value: 'after ' + require('./barrel').value };`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("after earlier");
+  },
+});
 devTest("a hot update that removes the last re-export of a module", {
   framework: minimalFramework,
   files: {
@@ -1396,6 +1505,29 @@ devTest("import cycle: a cycle of ES modules that require() loads", {
     await c.expectMessage("hoisted | b sees a");
   },
 });
+devTest("import cycle: a default export of a namespace import", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import self from './of-index';
+      import cjs from './of-cjs';
+      import json from './of-json';
+      import twice from './imported-twice';
+      export const value = 'esm';
+      console.log([self, cjs, json, twice].map(it => it?.value).join());
+    `,
+    "of-index.ts": `import * as ns from './index'; export default ns;`,
+    "of-cjs.ts": `import * as ns from './c.cjs'; export default ns;`,
+    "of-json.ts": `import * as ns from './data.json'; export default ns;`,
+    "imported-twice.ts": `export { value } from './c.cjs'; import * as ns from './c.cjs'; export default ns;`,
+    "c.cjs": `module.exports = { value: 'cjs' };`,
+    "data.json": `{ "value": "json" }`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("esm,cjs,json,cjs");
+  },
+});
 // The CommonJS module runs after the cycle is linked. `a.ts` is bound to it
 // when it completes, which is before the body of `b.ts` calls `readC`.
 devTest("import cycle: a CommonJS module that two modules of the cycle import", {
@@ -1749,6 +1881,75 @@ devTest("import cycle: import() of a module that imports the module that runs", 
     await c.expectMessage("b sees a");
   },
 });
+// Modules that re-export the namespace object of `a.ts`, whose body waits for them.
+// `cycle.ts` is in a static cycle with it, the others load while the body runs.
+devTest("a re-exported namespace of a module in a top-level await that imports the re-export", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import './a';
+    `,
+    "a.ts": `
+      import cycle from './cycle';
+      export function name() { return 'a'; }
+      const { read } = await import('./read');
+      const during = read() + ' ' + cycle?.name();
+      export const late = 'late';
+      console.log(during);
+      globalThis.read = () => read() + ' ' + cycle.late;
+    `,
+    "read.ts": `
+      import byDefault from './default';
+      import byClause from './clause';
+      import { ns as byStar } from './star';
+      export const read = () => [byDefault, byClause, byStar].map(ns => ns?.name() + ' ' + ns?.late).join(' ');
+    `,
+    "cycle.ts": `import * as ns from './a'; export default ns;`,
+    "default.ts": `import * as ns from './a'; export default ns;`,
+    "clause.ts": `import * as ns from './a'; export { ns as default };`,
+    "star.ts": `export * as ns from './a';`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("a undefined a undefined a undefined a");
+    expect(await c.js`globalThis.read()`).toBe("a late a late a late late");
+  },
+});
+// `b.ts` closes the cycle with `a.ts` before the loader gets to `d.ts`. So the
+// runtime makes `d.ts` and `f.ts`, which are a cycle too, without the loader.
+devTest("import cycle: a re-exported namespace of a module that the loader did not reach yet", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import './a';
+    `,
+    "a.ts": `
+      import './b';
+      import './d';
+    `,
+    "b.ts": `
+      import './a';
+    `,
+    "d.ts": `
+      import { ns } from './f';
+      export function name() { return 'd'; }
+      await Promise.resolve();
+      console.log(ns?.name());
+    `,
+    "f.ts": `
+      import './d';
+      export * as ns from './d';
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("d");
+  },
+});
 // A barrel that is instantiated for a cycle before its CommonJS star import
 // ran gives the same names as one outside a cycle: the later star import wins.
 devTest("import cycle: a later CommonJS star import wins for a duplicate name", {
@@ -1820,6 +2021,35 @@ devTest("a module that imports a module in a top-level await reads null", {
   async test(dev) {
     await using c = await dev.client("/");
     await c.expectMessage("waited above:waited beside:TypeError second:TypeError");
+  },
+});
+devTest("a re-export of the namespace of a module in a top-level await reads null", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import './awaits';
+      import { seen } from './reads';
+      console.log(seen);
+    `,
+    "awaits.ts": `
+      await Promise.resolve();
+      export const late = 'late';
+    `,
+    "reads.ts": `
+      import { default as byDefault, ns } from './namespaces';
+      export const seen = byDefault + ' ' + ns;
+    `,
+    "namespaces.ts": `
+      import * as awaits from './awaits';
+      export default awaits;
+      export * as ns from './awaits';
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("null null");
   },
 });
 // `link` makes a record for `c.ts` when it instantiates the cycle. The load
@@ -2498,6 +2728,24 @@ devTest("dynamic import of a throwing module rejects again on retry", {
     // The throws are caught in user code, so no error overlay appears.
     await using c = await dev.client("/");
     await c.expectMessage("first: boom", "second: boom");
+  },
+});
+devTest("an unused call of a @__NO_SIDE_EFFECTS__ function runs", {
+  framework: minimalFramework,
+  files: {
+    "module.ts": `
+      export const names = [];
+      /* @__NO_SIDE_EFFECTS__ */ function define(name) { names.push(name); }
+      define("a");
+      define("b");
+    `,
+    "routes/index.ts": `
+      import { names } from '../module';
+      export default () => new Response('Names: ' + names);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("Names: a,b");
   },
 });
 devTest("an export named __proto__", {

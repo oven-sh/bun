@@ -90,6 +90,36 @@ describe("bundler", () => {
     },
   });
 
+  // The chunk of the barrel must not export `Beta`, whose file is not loaded.
+  for (const load of ["await import", "require"]) {
+    for (const [file, use] of [
+      ["index.js", "exports"],
+      ["index.ts", "typeof exports"],
+    ]) {
+      itBundled(`barrel/SplitBarrelThatUsesExports/${load}/${file}`, {
+        files: {
+          "/entry.js": `const { Alpha } = ${load}("autolib"); console.log(Alpha);`,
+          "/node_modules/autolib/package.json": JSON.stringify({
+            name: "autolib",
+            main: `./${file}`,
+            sideEffects: false,
+          }),
+          [`/node_modules/autolib/${file}`]: `
+            export { Alpha } from './Alpha.js';
+            export { Beta } from './Beta.js';
+            if (globalThis.NOPE) console.log(${use});
+          `,
+          "/node_modules/autolib/Alpha.js": `export const Alpha = "alpha";`,
+          "/node_modules/autolib/Beta.js": `export const Beta = "beta";`,
+        },
+        target: "bun",
+        splitting: true,
+        outdir: "/out",
+        run: { file: "/out/entry.js", stdout: "alpha" },
+      });
+    }
+  }
+
   // A "sideEffects" array must not enable barrel deferral: a deferred
   // re-export target may itself be listed in the array. See #40650.
   itBundled("barrel/SideEffectsArrayKeepsListedReExport", {
@@ -1104,6 +1134,7 @@ describe("bundler", () => {
         export { A } from './a.js';
         export { B } from './b.js';
       `,
+      "/package.json": JSON.stringify({ name: "app", sideEffects: false }),
       "/a.js": /* js */ `
         export const A = "entry-barrel-a";
       `,

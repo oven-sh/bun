@@ -151,15 +151,17 @@ impl PollGroups {
         port: &OwnedHandle,
         protocol_info: &WSAPROTOCOL_INFOW,
     ) -> Result<usize, Win32Error> {
-        if self.available.is_empty() {
+        let index = if let Some(&index) = self.available.last() {
+            index
+        } else {
             self.groups.push(PollGroup {
                 peer_socket: None,
                 socket_count: 0,
             });
             self.available.reserve(self.groups.len());
             self.available.push(self.groups.len() - 1);
-        }
-        let index = self.available[self.available.len() - 1];
+            self.groups.len() - 1
+        };
         let group = &mut self.groups[index];
         if group.peer_socket.is_none() {
             let peer_socket = sys::create_socket(protocol_info)?;

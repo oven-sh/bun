@@ -20,6 +20,7 @@ use super::convert_stmts_for_chunk::convert_stmts_for_chunk;
 use super::convert_stmts_for_chunk_for_dev_server::{
     NamespaceStmts, convert_stmts_for_chunk_for_dev_server, namespace_assignment,
 };
+use super::find_all_imported_parts_in_js_order::LoadEffect;
 
 /// `require_foo();`, `init_foo();` or `await init_foo();` for a `wrapped_script`. Nothing else on its page calls it.
 fn call_of_wrapped_script(c: &LinkerContext, script: &ImportRecord) -> Option<Stmt> {
@@ -127,6 +128,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     arena: temp_arena,
                     symbols: &c.graph.symbols,
                     for_dev_server: true,
+                    is_used_early: &|_| true,
                 };
                 let mut body: Vec<Stmt> = Vec::with_capacity(stmts.inside_wrapper_suffix.len());
                 for &stmt in stmts.inside_wrapper_suffix.iter() {
@@ -663,11 +665,25 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 // swallow any exceptions thrown during module initialization.
                 let is_async = flags.is_async_or_has_async_dependency;
 
+                let used_early = core::cell::LazyCell::new(|| parts_used_early(c, source_index));
+                let is_used_early = |ref_| {
+                    let ref_ = c.graph.symbols.follow(ref_);
+                    let symbol = c.graph.symbol(ref_);
+                    symbol.is_hoisted()
+                        && match *c.top_level_symbols_to_parts(source_index as u32, ref_) {
+                            [part] if !flags.is_on_cycle => {
+                                symbol.has_been_assigned_to() || used_early[part as usize]
+                            }
+                            _ => true,
+                        }
+                };
+
                 let mut hoist = ExportHoist {
                     decls: Vec::new(),
                     arena: temp_arena,
                     symbols: &c.graph.symbols,
                     for_dev_server: false,
+                    is_used_early: &is_used_early,
                 };
 
                 let mut inner_stmts = bun_ast::StoreSlice::new_mut(stmts.all_stmts.as_mut_slice());
@@ -815,6 +831,15 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
             _ => {}
         }
 
+        // On one line, an unmapped wrapper would take the name of the last mapping before it.
+        if c.options.minify_whitespace
+            && c.options.full_source_maps
+            && ast.wrapper_ref.is_valid()
+            && let Some(wrapper) = stmts.outside_wrapper_prefix.last_mut()
+        {
+            wrapper.loc = Loc { start: 0 };
+        }
+
         out_stmts = bun_ast::StoreSlice::new_mut(stmts.outside_wrapper_prefix.as_mut_slice());
     }
 
@@ -850,6 +875,8 @@ struct ExportHoist<'a> {
     symbols: &'a bun_ast::symbol::Map<'a>,
     /// No initializer leaves the body: in an import cycle the functions of a module run before its body.
     for_dev_server: bool,
+    /// Code in front of such a "var" can read, assign or declare it.
+    is_used_early: &'a dyn Fn(Ref) -> bool,
 }
 
 enum Hoisted {
@@ -912,13 +939,10 @@ impl ExportHoist<'_> {
         for decl in local.decls.slice() {
             if let Some(initializer) = decl.value {
                 // Keep in sync with `needs_wrapper_ref` in the parser.
-                // Code in front of a "var" can read, assign or declare it.
                 if !self.for_dev_server
                     && initializer.can_be_moved()
                     && let B::B::BIdentifier(id) = decl.binding.data
-                    && ((is_first && value.is_empty())
-                        || !(self.symbols.get_const(id.r#ref))
-                            .is_some_and(bun_ast::Symbol::is_hoisted))
+                    && ((is_first && value.is_empty()) || !(self.is_used_early)(id.r#ref))
                 {
                     // ie `const main = class { static main() {} }` => `var main = class { static main() {} }`
                     self.decls.push(G::Decl {
@@ -1088,6 +1112,31 @@ fn only_functions_are_declared(
         property.kind != G::PropertyKind::Normal
             || !matches!(property.value, Some(Expr { data: ExprData::EIdentifier(id), .. }) if !is_function(id.ref_))
     })
+}
+
+/// For each part, whether the code that runs up to it uses it, directly or through other parts.
+fn parts_used_early(c: &LinkerContext, id: usize) -> Vec<bool> {
+    let parts = &c.graph.ast.items_parts()[id];
+    let (mut used, mut pending) = (vec![false; parts.len()], Vec::new());
+    let mut seen = bun_hash::FxHashSet::default();
+    let used_early = parts.iter().enumerate().map(|(index, part)| {
+        if index != bun_ast::NAMESPACE_EXPORT_PART_INDEX as usize
+            && c.graph.parts_live[id].is_set(index)
+            && LoadEffect::of(part) == LoadEffect::Evaluates
+        {
+            pending.push(index);
+        }
+        while let Some(next) = pending.pop() {
+            if !core::mem::replace(&mut used[next], true) {
+                let dependencies = parts[next].dependencies.iter();
+                let in_file = dependencies.filter(|it| it.source_index.get() as usize == id);
+                let unseen = in_file.flat_map(|it| c.graph.unseen_parts_of(it, &mut seen));
+                pending.extend(unseen.map(|&it| it as usize));
+            }
+        }
+        used[index]
+    });
+    used_early.collect()
 }
 
 fn merge_adjacent_local_stmts(stmts: &mut Vec<Stmt>, _arena: &Bump) {

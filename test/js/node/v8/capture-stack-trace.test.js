@@ -556,6 +556,12 @@ test("CallFrame.p.isNative", () => {
   Error.prepareStackTrace = prevPrepareStackTrace;
 });
 
+test("nativeFrameForTesting throws for a value that can't be called", () => {
+  const error = new TypeError("nativeFrameForTesting needs a function to call");
+  expect(() => nativeFrameForTesting({})).toThrow(error);
+  expect(() => nativeFrameForTesting()).toThrow(error);
+});
+
 // getFunction() must report undefined for a callee that user code could never
 // have called: a host function, a builtin, an async or generator body function,
 // a wasm frame, a program frame. A call to a body function crashed the process.
@@ -2602,4 +2608,16 @@ test.concurrent("a stack taken while a CommonJS module loads names the frame of 
     stderr: "",
   });
   expect(exitCode).toBe(0);
+});
+
+test("a call site has a CallSite constructor that cannot be called", () => {
+  Error.prepareStackTrace = (_, sites) => sites;
+  const [site] = new Error().stack;
+  Error.prepareStackTrace = origPrepareStackTrace;
+
+  const CallSite = site.constructor;
+  expect({ name: CallSite.name, length: CallSite.length }).toEqual({ name: "CallSite", length: 0 });
+  expect(CallSite.prototype).toBe(Object.getPrototypeOf(site));
+  expect(() => CallSite()).toThrow(new Error("Not supported"));
+  expect(() => new CallSite()).toThrow(new Error("Not supported"));
 });

@@ -111,7 +111,7 @@ impl AuditCommand {
         crate::cli::dev_engines::check_unless_global(&cli);
         let audit_level = cli.audit_level;
         let audit_ignore_list = cli.audit_ignore_list;
-        let fix = cli.positionals.len() > 1 && cli.positionals[1] == b"fix";
+        let fix = matches!(cli.positionals, [_, b"fix", ..]);
         if fix && cli.positionals.len() > 2 {
             Output::err_generic(
                 "bun audit fix does not take arguments, it always fixes the whole lockfile",
@@ -120,10 +120,10 @@ impl AuditCommand {
             bun_core::note!("run 'bun audit --help' for more information");
             Global::exit(1);
         }
-        if !fix && cli.positionals.len() > 1 {
+        if !fix && let Some(subcommand) = cli.positionals.get(1) {
             Output::err_generic(
                 "unknown subcommand \"{s}\" for bun audit",
-                (BStr::new(cli.positionals[1]),),
+                (BStr::new(subcommand),),
             );
             bun_core::note!("did you mean 'bun audit fix'?");
             Global::exit(1);

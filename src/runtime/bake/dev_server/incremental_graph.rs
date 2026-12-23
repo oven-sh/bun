@@ -395,7 +395,9 @@ fn js_content_is_unchanged(
     }
     match (&existing.source_map, source_map) {
         (packed_map::Shared::Some(old), Some(new)) => {
-            old.vlq() == new.chunk.buffer.list.as_slice()
+            old.end_state.original_line == new.chunk.end_state.original_line
+                && old.end_state.original_column == new.chunk.end_state.original_column
+                && old.vlq() == new.chunk.buffer.list.as_slice()
                 && new
                     .escaped_source
                     .as_deref()

@@ -38,6 +38,8 @@ export const ssrManifest = {};
 export let onServerSideReload: ((update: { clientCodeChanged: boolean }) => Promise<void>) | null = null;
 const eventHandlers: Record<HMREvent | string, HotEventHandler[] | undefined> = {};
 let refreshRuntime: any;
+/** Browser replacements are serialized, and importers in one replacement wait for its pending loads. */
+let reloadingClientModules = false;
 /** The expression `import(a,b)` is not supported in all browsers, most notably
  * in Mozilla Firefox in 2025. Bun lazily evaluates it, so a SyntaxError gets
  * thrown upon first usage. */
@@ -490,6 +492,15 @@ export function loadModuleAsync<IsUserDynamic extends boolean>(
       linkOnly.delete(mod);
       isUserDynamic = false as IsUserDynamic;
     } else {
+      if (
+        side === "client" &&
+        reloadingClientModules &&
+        (state === State.Waiting || state === State.Evaluating || (isUserDynamic && state === State.Pending))
+      ) {
+        if (importer) mod.importers.add(importer);
+        // A body can reenter the loader before its enclosing load has published its promise.
+        return mod.loading ?? Promise.resolve().then(() => replacement(mod));
+      }
       return reuse(mod, importer);
     }
   }
@@ -1115,7 +1126,7 @@ type HMREvent =
   | "bun:ws:connect";
 
 interface HotUpdate {
-  toReload: Set<HMRModule>;
+  toReload: Map<HMRModule, HotAcceptFunction | null>;
   toAccept: { cb: HotAccept; key: Id }[];
   toDispose: Set<HMRModule>;
   /** Updated modules with a path to a root that nothing on it accepts. */
@@ -1129,7 +1140,7 @@ function acceptedIdOf(id: Id): Id {
 
 /** Also moves the source map of each updated module to `sourceMapId`, and lets modules that have `data` accept. */
 function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: SourceMapURL | undefined): HotUpdate {
-  const toReload = new Set<HMRModule>();
+  const toReload = new Map<HMRModule, HotAcceptFunction | null>();
   const toAccept: HotUpdate["toAccept"] = [];
   let failures: Set<Id> | null = null;
   const toDispose = new Set<HMRModule>();
@@ -1152,7 +1163,7 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
       continue;
     }
 
-    toReload.add(existing);
+    toReload.set(existing, existing.selfAccept);
 
     // Discover all HMR boundaries
     const visited = new Set<HMRModule>();
@@ -1165,7 +1176,7 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
       // Stop propagation if the module is self-accepting
       let hadSelfAccept = true;
       if (mod.selfAccept) {
-        toReload.add(mod);
+        toReload.set(mod, mod.selfAccept);
         visited.add(mod);
         hadSelfAccept = false;
         if (mod.onDispose) {
@@ -1175,7 +1186,7 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
       // Modules that mutate data are implied to handle updates via reusing their `data` property
       else if (Object.keys(mod.data).length > 0) {
         mod.selfAccept ??= implicitAcceptFunction;
-        toReload.add(mod);
+        toReload.set(mod, mod.selfAccept);
         visited.add(mod);
         hadSelfAccept = false;
         if (mod.onDispose) {
@@ -1285,20 +1296,17 @@ function disposeModules(toDispose: Set<HMRModule>): Promise<void>[] {
 }
 
 /** Returns a promise for each module that still loads, or that threw. */
-function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
-  const promises: Promise<HMRModule>[] = [];
-  // An importer may come before the source that it instantiates.
-  for (const mod of toReload) {
-    if (mod.id.startsWith(sourceIdPrefix)) mod.state = State.Stale;
-  }
-  for (const mod of toReload) {
+function reloadModules(toReload: HotUpdate["toReload"]): Promise<HMRModule>[] {
+  for (const mod of toReload.keys()) {
     mod.state = State.Stale;
-    // `link` instantiated it from the code that this update replaces.
+    // A previous load may have linked a body that this update replaces.
     if (mod.execute !== null) unlink(mod);
-    const selfAccept = mod.selfAccept;
     mod.selfAccept = null;
     mod.depAccepts = null;
+  }
 
+  const promises: Promise<HMRModule>[] = [];
+  for (const mod of toReload.keys()) {
     let modOrPromise: HMRModule | Promise<HMRModule>;
     try {
       modOrPromise = loadModuleAsync(mod.id, false, null);
@@ -1307,20 +1315,9 @@ function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
       promises.push(Promise.reject(e));
       continue;
     }
-    if (modOrPromise === mod) {
-      if (selfAccept) {
-        selfAccept(getEsmExports(mod));
-      }
-    } else {
+    if (modOrPromise !== mod) {
       DEBUG.ASSERT(modOrPromise instanceof Promise);
-      promises.push(
-        (modOrPromise as Promise<HMRModule>).then(mod => {
-          if (selfAccept) {
-            selfAccept(getEsmExports(mod));
-          }
-          return mod;
-        }),
-      );
+      promises.push(modOrPromise as Promise<HMRModule>);
     }
   }
   return promises;
@@ -1352,11 +1349,20 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
     }
   }
 
-  const promises = reloadModules(toReload);
-  if (promises.length > 0) {
-    await Promise.all(promises);
+  if (side === "client") reloadingClientModules = true;
+  try {
+    const promises = reloadModules(toReload);
+    if (promises.length > 0) await Promise.all(promises);
+  } finally {
+    if (side === "client") reloadingClientModules = false;
   }
-  for (const mod of toReload) {
+  // Recursively loaded asynchronous dependencies must finish before accepting.
+  for (const [mod, selfAccept] of toReload) {
+    if (selfAccept) {
+      selfAccept(getEsmExports(mod));
+    }
+  }
+  for (const mod of toReload.keys()) {
     const { selfAccept } = mod;
     if (selfAccept && selfAccept !== implicitAcceptFunction) continue;
     patchImporters(mod);

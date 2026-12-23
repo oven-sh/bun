@@ -12,6 +12,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
@@ -678,9 +679,12 @@ async function buildEngine(
   const home = resolve(realpathSync(given.keep ?? dirname(file)), `${basename(file)}-static-engine`);
   if (given.isRepeated) rmSync(home, { recursive: true, force: true });
   const copying: Promise<unknown>[] = [];
-  const write = (name: string, contents: string | Buffer | Blob) => {
+  // AOT embeds the time of each asset. A copy has that of its original, and a directory the latest of its files.
+  const times = new Map<string, number>();
+  const write = (name: string, contents: string | Buffer | Blob, time = 0) => {
     const path = resolve(home, name);
     mkdirSync(dirname(path), { recursive: true });
+    for (let at = path; at.startsWith(home); at = dirname(at)) times.set(at, Math.max(time, times.get(at) ?? 0));
     return (
       typeof contents === "string" || Buffer.isBuffer(contents)
         ? writeFileSync(path, contents)
@@ -768,7 +772,7 @@ async function buildEngine(
   for (const [path, hasContents] of data) {
     const name = virtualPath(path, realpathSync(entry)).slice(EMBEDDED.length);
     if (name === script) continue;
-    write(name, hasContents ? Bun.file(path) : "");
+    hasContents ? write(name, Bun.file(path), statSync(path).mtimeMs) : write(name, "");
     if (hasContents) await copying.pop();
     roots.add(`--asset=${join(home, name.split("/")[0])}`);
   }
@@ -807,8 +811,10 @@ async function buildEngine(
     ...(given.allowCodeFromDisk ? ["--aot-allow-code-from-disk"] : []),
     ...ordering,
   ];
-  const build = (...naming: string[]) =>
-    compileWithRuntime(
+  function build(...naming: string[]) {
+    // Half a millisecond survives the conversion to seconds.
+    for (const [path, time] of times) utimesSync(path, 0, (Math.floor(time) + 0.5) / 1000);
+    return compileWithRuntime(
       [
         ...(unwrapped.length ? [`--root=${home}`] : []),
         ...(hasOtherCode ? GIVEN_FLAGS : [`--loader=${extname(script)}:js`]),
@@ -823,6 +829,7 @@ async function buildEngine(
       given.noFunctionSource ? dirname(home) : undefined,
       given.check,
     );
+  }
   progress("starts on the engine");
   const hasFiles = hasOtherCode || namesFiles || files.size || roots.size || forks.size || libraries.length;
   const copied = !hasFiles && !options.length && !given.check && copyEngine(file, script, bridge);

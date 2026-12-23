@@ -1,5 +1,5 @@
 // What `bun check`, `bun lint` and `bun fmt` are traced on (see generate.ts). It has to pass all three: a workload that
-// exits with an error costs the build its order file. Its tsconfig.json leaves `skipLibCheck` off, so the default
+// exits with an error costs the build its order file. It is also compiled with `--aot` and run, as one of the aot workloads. Its tsconfig.json leaves `skipLibCheck` off, so the default
 // library is checked too.
 
 type Json = string | number | boolean | null | Json[] | { [key: string]: Json };

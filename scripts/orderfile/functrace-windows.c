@@ -59,16 +59,17 @@ typedef uint32_t insn_t;
 static int is_breakpoint(insn_t insn) { return (insn & 0xffe0001fu) == 0xd4200000u; } // BRK with any immediate
 #endif
 
-#define MAX_REGIONS 8
 #define STARTS_HEADER_WORDS 3 // u64 magic, version, count
 #define TRACE_HEADER_WORDS 5  // u64 magic, version, slide, starts, count
 #define STARTS_MAGIC UINT64_C(0x4e55425354525453) // "STRTSBUN" little-endian
 #define TRACE_MAGIC UINT64_C(0x4e55424543415254)  // "TRACEBUN" little-endian
 #define FILE_VERSION UINT64_C(1)
 
+// One per executable section: one in bun, more in an executable bun wrote with
+// parts of itself left out (--aot, --trim).
 static struct {
     uintptr_t start, end;
-} regions[MAX_REGIONS];
+} *regions;
 static int region_count;
 
 static HANDLE process;      // the debuggee
@@ -159,7 +160,9 @@ static void map_image(HANDLE file, uintptr_t base)
     if ((const uint8_t *)(sections + count) > header + got) die("the image's section table does not fit in %zu bytes", sizeof header);
 
     slide = base - (uintptr_t)nt->OptionalHeader.ImageBase;
-    for (unsigned i = 0; i < count && region_count < MAX_REGIONS; i++) {
+    regions = calloc(count ? count : 1, sizeof *regions);
+    if (!regions) die("out of memory");
+    for (unsigned i = 0; i < count; i++) {
         if (!(sections[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
         regions[region_count].start = base + sections[i].VirtualAddress;
         regions[region_count].end = regions[region_count].start + sections[i].Misc.VirtualSize;
@@ -217,7 +220,8 @@ static void arm(HANDLE image_file, uintptr_t image_base, const wchar_t *starts_p
     // Each executable section in one round trip: copy it out, plant every
     // breakpoint in the copy, write it back. One protection change and one
     // cache flush, instead of one of each per function.
-    uint8_t *code[MAX_REGIONS];
+    uint8_t **code = calloc((size_t)region_count, sizeof *code);
+    if (!code) die("out of memory");
     for (int r = 0; r < region_count; r++) {
         size_t n = regions[r].end - regions[r].start;
         SIZE_T got = 0;
@@ -260,6 +264,7 @@ static void arm(HANDLE image_file, uintptr_t image_base, const wchar_t *starts_p
         write_code(regions[r].start, code[r], regions[r].end - regions[r].start);
         free(code[r]);
     }
+    free(code);
 }
 
 // ─── breakpoints ────────────────────────────────────────────────────────────

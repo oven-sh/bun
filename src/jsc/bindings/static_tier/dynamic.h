@@ -1669,7 +1669,7 @@ struct Quietly {
 };
 // The prelude does whatever is not plain.
 static B host_set_byte(P handle, u64 index, f64);
-OUTLINE void set_slowly(V v, Key key, V value, B defines) {
+OUTLINE void set_unless_length(V v, Key key, V value, B defines) {
   B hidden = is_hidden(key);
   V mode = std::exchange(is_quiet, false) ? 1 : 2 + defines;
   auto leave = [&] { hidden ? refuse(REFUSED_STORE, v, 0) : hook(ON_SET, v, key_value(key), value, mode); };
@@ -1679,10 +1679,7 @@ OUTLINE void set_slowly(V v, Key key, V value, B defines) {
   if (TAG(o) == HOST_TAG && key & 1 && !defines && V_is_number(value) && host_set_byte(o, key_index(key), V_f64(value))) return;
   if (HAS_PARTS && SHAPE(b)->flags & EXOTIC && !hidden && !defines && set_in_proxy(o, key, value, v, mode == 1) != HOLE) return;
   if (!hidden && (SHAPE(b)->flags & (EXOTIC | BUILTIN) || is_typed_index(o, key) || (is_list(o) && SHAPE(b)->flags & FIXED_LENGTH))) return leave();
-  if (TAG(o) == ARRAY_TAG && key == REALM->length_key) {
-    B is_plain = !defines && !(dyn_state(v) & ~(IRREGULAR | SPILLED)) && V_is_number(value) && (u64)V_i64(value) <= UINT32_MAX && V_i64(value) == V_f64(value);
-    return is_plain ? set_length(o, V_i64(value)) : leave();
-  }
+  if (TAG(o) == ARRAY_TAG && key == REALM->length_key) return leave();
   i64 flags = -1;
   for (; o && (flags = own_flags(o, key)) < 0; o = defines ? 0 : R_P(body_of(o)->proto))
     if (!hidden && (shape_of(o)->flags & EXOTIC || is_typed_index(o, key))) return leave();
@@ -1706,6 +1703,12 @@ OUTLINE void set_slowly(V v, Key key, V value, B defines) {
   if (o != start && !defines) watch_up_to(start, o);
   // A definition and an assignment have different answers.
   remember(STORES, o == start ? b : &before, key, o == start ? 8 * shape_find(SHAPE(b), key) : b->shape.word, defines);
+}
+// A length may collect. What earlier calls have left in that large frame would keep the previous long array alive.
+OUTLINE void set_slowly(V v, Key key, V value, B defines) {
+  B is_plain_length = key == REALM->length_key && !defines && is_object(v) && TAG(V_P(v)) == ARRAY_TAG && V_is_number(value) && (u64)V_i64(value) <= UINT32_MAX
+    && V_i64(value) == V_f64(value) && !(shape_of(V_P(v))->flags & (EXOTIC | BUILTIN | FIXED_LENGTH)) && !(dyn_state(v) & ~(IRREGULAR | SPILLED));
+  return is_plain_length ? is_quiet = false, set_length(V_P(v), V_i64(value)) : set_unless_length(v, key, value, defines);
 }
 INLINE void store_as(const Answer* a, Body* b, V value) {
   u32 next = a->mask, offset = a->offset;

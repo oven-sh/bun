@@ -359,7 +359,14 @@ OUTLINE V stray_get(Table* t, V name) {
   Entry* found = table_find(keys_of(t), key);
   return found ? entry_value(t, found) : HOLE;
 }
+// Elements that were appended are in order. This does not search.
+INLINE Entry* guess_stray(Table* t, Key key) {
+  if (!t || !t->index || !t->length) return 0;
+  u32 n = t->length - 1 + (key >> 1) - (t->entries[t->length - 1].key >> 1);
+  return n < t->length && t->entries[n].key == key ? t->entries + n : 0;
+}
 OUTLINE __attribute__((pure)) V stray_at(Table* own, Key key) {
+  if (Entry* guessed = guess_stray(own, key)) return guessed->value;
   Table* t = keys_of(own);
   // It cannot make an index.
   if (i64 n; UNLIKELY(!t->index && t->length >= MANY_KEYS) && (n = search_ascending_entries(t, key, 0)) != NEEDS_INDEX) return n < 0 ? HOLE : entry_value(own, t->entries + n);
@@ -369,6 +376,7 @@ OUTLINE __attribute__((pure)) V stray_at(Table* own, Key key) {
 }
 OUTLINE void stray_set(TableRef* ref, V name, V value) {
   Key key = key_of(name);
+  if (Entry* e = value == HOLE && tally.of != TABLE(ref) ? guess_stray(TABLE(ref), key) : 0) return (void)(e->key = 0);
   need_table(ref), value == HOLE ? table_delete(ref, key) : (void)table_set(ref, key, 0, value);
   if (Table* t = TABLE(ref); t && !t->index && t->length > 3 * SMALL_TABLE) index_table(t);
 }
@@ -410,7 +418,10 @@ static void far_gather(P a, TableRef* ref, u32* far, u64 rep) {
 }
 static void far_set(P a, TableRef* ref, u32* far, u64 rep, u64 index, V value) {
   if (!*far && !is_far_index(index, LEN(a))) return far_pad(a, rep, index + 1), far_store(a, rep, index, value);
-  stray_set(ref, f64_V(index), value);
+  // "stray_at" cannot make an index.
+  if (Table* t = TABLE(ref); *far && index >= *far && index < 1 << 30 && value != HOLE && t && t->index && t->length < t->capacity)
+    table_append(t, 2 * index + 1, 0, value), index_insert(t, t->entries + t->length - 1);
+  else stray_set(ref, f64_V(index), value);
   if (index < UINT32_MAX) *far = i64_max(*far, index + 1);
   if (!stays_far(*far, LEN(a), TABLE(ref)->length)) far_gather(a, ref, far, rep);
 }

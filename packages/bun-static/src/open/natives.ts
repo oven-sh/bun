@@ -47,6 +47,7 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_view_like: pure("oi", (_, { args: [model] }) => model.type.cls.map(c => T.instanceOf(c)).reduce(T.join, T.NEVER)),
   dyn_copy_numbers: pure("oia", () => T.LENGTH),
   dyn_append: pure("ooiii", VOID),
+  dyn_push_far: runs("vv", () => T.ARRAY_LENGTH),
   dyn_reverse: pure("a", VOID),
   dyn_fill: runs("avii", VOID),
   dyn_move: runs("aiii", VOID),

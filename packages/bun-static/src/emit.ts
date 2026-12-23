@@ -219,8 +219,11 @@ const pointerTo = (c: Class, code: Node): Value => ({ code, rep: "P", type: T.in
 const addressOf = (p: Place) => add(p.base, p.offset);
 const inBounds = (array: Value, index = INDEX) => below(index, lengthOf(array.code));
 /** As in heap.h. */
-const mayBeThin = ({ code }: Value) =>
-  and(ge(lengthOf(code), RUNTIME.MIN_THINNED), ge(add(INDEX, shr(lengthOf(code), 7)), lengthOf(code)));
+function mayBeThin({ code }: Value) {
+  const isNearEnd = (least: number, shift: number) =>
+    and(ge(lengthOf(code), least), ge(add(INDEX, shr(lengthOf(code), shift)), lengthOf(code)));
+  return or(isNearEnd(RUNTIME.MIN_THINNED, 7), isNearEnd(RUNTIME.MAX_PADDED / 4 + 1, 4));
+}
 const hasRoom = (array: Value, index: Node) => below(index, shr(load(EXTRA(array.code)), 2));
 export const isRare = (f: Instance) => hasDirective(f.fn, "use rare");
 const fails = (b: Block) =>

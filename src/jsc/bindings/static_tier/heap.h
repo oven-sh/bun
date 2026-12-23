@@ -813,13 +813,14 @@ OUTLINE void array_trim(P a, u64 size) {
   else give_up_room(a, size, known);
 }
 // An array under ever new ids has holes in all but its last part. "delete" in src/emit.ts has the same test.
-INLINE B may_be_thin(P a, u64 deleted) { return UNLIKELY(LEN(a) >= MIN_THINNED) && deleted + LEN(a) / 128 >= LEN(a); }
+INLINE u64 most_when_thin(P a) { return LEN(a) / (LEN(a) > MAX_PADDED / 4 ? 16 : 128); }
+INLINE B may_be_thin(P a, u64 deleted) { return UNLIKELY(LEN(a) >= MIN_THINNED) && deleted + most_when_thin(a) >= LEN(a); }
 // It has to have grown since it was first found so: one that is only emptied may be filled again.
 template<typename T> static B is_thin(P a, T hole) {
   static u64 credit;
   static struct { R array; u32 length; } found[251];
   if ((credit += 32) < LEN(a) || is_prebuilding) return false;
-  u64 left = LEN(a) / 128;
+  u64 left = most_when_thin(a);
   if (credit = 0; !std::ranges::all_of(std::span((T*)DATA(a), LEN(a)), [&](T item) { return item == hole || left--; })) return false;
   auto& first = found[P_R(a) % std::size(found)];
   if (first.array != P_R(a) || first.length > LEN(a)) first = { P_R(a), LEN(a) };

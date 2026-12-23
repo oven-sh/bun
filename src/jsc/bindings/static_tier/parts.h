@@ -798,6 +798,7 @@ static V part_length(V v) {
   if (is_tagged(v, ARRAY_TAG, BYTES_TAG) ? !(SHAPE((Body*)(v + 16))->flags & IRREGULAR) : is_text(v)) return f64_V(LEN(v));
   if (is_tagged(v, OBJECT_TAG, OBJECT_TAG) || is_tagged(v, FUNCTION_TAG, FUNCTION_TAG)) IF_REMEMBERED(v, parts.length_key, found) return found;
   if (is_tagged(v, HOST_TAG, HOST_TAG)) TAIL length_in_host(v);
+  if (Body* b = (Body*)(v + 16); is_plainly_sparse(v) && PROPERTIES(SHAPE(b))[0].key == REALM->far_key) return SLOT(b, 0);
   TAIL counted<length_counted>(v);
 }
 static V part_noting_length(V v) {
@@ -864,6 +865,7 @@ INLINE i64 guess_index(Shape* s, u64 index) {
 }
 // An integer that is no element of "v", and fits a key.
 OUTLINE V get_by_integer(V v, V name, u64 integer, V, V, V) {
+  if (is_plainly_sparse(v)) if (V found = get_far(V_P(v), integer); found != HOLE) return keep(v), found;
   if (V found = get_unremembered(start_of(v), 2 * integer + 1); LIKELY(found != HOLE)) return keep(v), found;
   TAIL get_computed_rarely(v, name, 0, 0, 0, 0);
 }

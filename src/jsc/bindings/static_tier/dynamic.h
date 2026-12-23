@@ -915,7 +915,24 @@ INLINE void typed_set(P a, u64 n, f64 x) {
 }
 INLINE u64 key_index(Key key) { return key & 1 ? (i32)key >> 1 : NO_INDEX; }
 INLINE B is_sparse(P a) { return TAG(a) == ARRAY_TAG && shape_of(a)->flags & SPILLED; }
-#define FAR_LENGTH(a) SLOT(body_of(a), shape_search(shape_of(a), REALM->far_key))
+INLINE i64 place_of_length(Shape* s) { return LIKELY(PROPERTIES(s)[0].key == REALM->far_key) ? 0 : shape_search(s, REALM->far_key); }
+#define FAR_LENGTH(a) SLOT(body_of(a), place_of_length(shape_of(a)))
+// It inherits no elements, and can get more.
+INLINE B is_plainly_sparse(V v) { return has_tag(v, ARRAY_TAG, ARRAY_TAG) && (SHAPE((Body*)(v + 16))->flags & ~WATCHED) == (+UNIQUE | IRREGULAR | SPILLED) && !state.list_flags; }
+// For an index that fits a key. Elements that were appended are in order, so most such arrays need no table.
+INLINE i64 find_far(P a, u64 index) {
+  Body* b = (Body*)(a + 16);
+  Shape* s = SHAPE(b);
+  u64 length = V_i64(SLOT(b, place_of_length(s))), n = s->count + index - length;
+  return index >= length ? -1 : n < s->count && PROPERTIES(s)[n].key == 2 * index + 1 ? (i64)n : shape_search(s, 2 * index + 1);
+}
+// Of a plainly sparse array. A hole if that takes more.
+INLINE V get_far(P a, u64 index) {
+  if (index < LEN(a) || index >= 1 << 30) return HOLE;
+  Body* b = (Body*)(a + 16);
+  i64 n = find_far(a, index);
+  return n < 0 ? 0 : PROPERTIES(SHAPE(b))[n].flags ? HOLE : +SLOT(b, n);
+}
 static i64 dyn_length(P a) { return UNLIKELY(is_sparse(a)) ? V_i64(FAR_LENGTH(a)) : TAG(a) < ARRAY_TAG ? 0 : LEN(a); }
 // In a typed array, which may be too long for keys that are integers.
 INLINE u64 typed_index(P o, Key key) { return UNLIKELY(!fits_key(LEN(o))) && !(key & 1) && TAG(R_P(key)) == STRING_TAG ? spelled_integer(R_P(key)) : key_index(key); }
@@ -1407,6 +1424,7 @@ INLINE V get_key(P o, Key key, V receiver, Site* site) {
 static i64 host_byte_count(u64 id), host_byte(u64 id, u64 n);
 INLINE u64 id_of_handle(V v) { return V_i64(SLOT(body_of(V_P(v)), 0)); }
 OUTLINE V get_at_slowly(V v, Site* site) {
+  if (site->answer.key == REALM->length_key && is_plainly_sparse(v)) return FAR_LENGTH(V_P(v));
   if (i64 n = has_tag(v, HOST_TAG, HOST_TAG) && site->answer.key == REALM->length_key ? host_byte_count(id_of_handle(v)) : -1; n >= 0) return f64_V(n);
   return get_key(start_of(v), site->answer.key, v, site);
 }
@@ -1521,6 +1539,7 @@ static V dyn_get_above(V v, V name, V receiver) {
   return found != HOLE ? found : dyn_get_for(v, name, receiver);
 }
 OUTLINE V get_any_slowly(V v, V name) {
+  if (is_plainly_sparse(v) && i64_V(V_i64(name)) == name) if (V found = get_far(V_P(v), V_i64(name)); found != HOLE) return found;
   f64 n = has_tag(v, HOST_TAG, HOST_TAG) && name >> 32 ? V_f64(name) : -1;
   i64 byte = n >= 0 && n < INT32_MAX && n == (u32)n ? host_byte(id_of_handle(v), n) : -1;
   return byte >= 0 ? f64_V(byte) : dyn_get_for(v, name, v);
@@ -1746,10 +1765,15 @@ static void dyn_set_at(V v, Site* site, V value) { set_quickly(v, site->answer.k
 static void dyn_define_at(V v, Site* site, V value) { set_quickly(v, site->answer.key, value, true, site); }
 // False unless that is behind all elements of a plain array that stays sparse.
 OUTLINE B append_far(P a, u64 index, V value) {
-  if ((list_flags(a) & ~WATCHED) != (+UNIQUE | IRREGULAR | SPILLED) || index <= LEN(a) || index >= 1 << 30 || !is_far(index + 1, LEN(a), shape_of(a)->count)) return false;
+  if (!is_plainly_sparse(P_V(a)) || index <= LEN(a) || index >= 1 << 30 || !is_far(index + 1, LEN(a), shape_of(a)->count)) return false;
   Body* b = body_of(a);
-  i64 length = shape_search(SHAPE(b), REALM->far_key);
+  i64 length = place_of_length(SHAPE(b));
   return index >= (u64)V_i64(SLOT(b, length)) && (SLOT(b, length) = f64_V(index + 1), add_property(b, 2 * index + 1, value, 0), true);
+}
+// The new length, or 0 if it has done nothing.
+static i64 dyn_push_far(V v, V value) {
+  u64 length = is_plainly_sparse(v) ? V_i64(FAR_LENGTH(V_P(v))) : 0;
+  return length && append_far(V_P(v), length, value) ? length + 1 : 0;
 }
 OUTLINE void set_computed(V v, V name, V value, B defines) {
   if (u64 n = V_i64(name); V_is_number(name) && has_tag(v, ARRAY_TAG, BYTES_TAG) && n <= LEN(V_P(v)) && (i64)n == V_f64(name)) {
@@ -1780,6 +1804,8 @@ static void dyn_offer(V v, V name, V value) {
 }
 static void dyn_delete(V v, V name) {
   Key key = to_key(name);
+  if (P a = V_P(v); key_index(key) < 1 << 30 && is_plainly_sparse(v))
+    if (i64 n = find_far(a, key >> 1); n >= 0 && !PROPERTIES(shape_of(a))[n].flags) return remove_property(body_of(a), n);
   if (key && (!is_object(v) || dyn_state(v) & (EXOTIC | BUILTIN) || !remove_own(V_P(v), key, true))) hook(ON_DELETE, v, key_value(key));
 }
 // A method of a class or a literal that is being made. `kind` is 0, or 1 for a getter and 2 for a setter.

@@ -298,6 +298,8 @@ const ANY_LIST = {
   values: x => new IndexSteps(toObject(x), "values"),
   entries: x => new IndexSteps(toObject(x), "entries"),
   push(x, args) {
+    const pushed = args.length === 1 && $c_dyn_push_far(x, args[0]);
+    if (pushed) return pushed;
     const o = toObject(x);
     let length = lengthOfAny(o);
     if (length + args.length > MAX_INDEX)

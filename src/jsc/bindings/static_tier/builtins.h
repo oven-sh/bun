@@ -259,10 +259,9 @@ SHORTCUT(is_array) {
   return boolean(is_tagged(a, ARRAY_TAG, ARRAY_TAG));
 }
 OUTLINE V push_far(SIX) {
-  NEED(state.call == 1 && is_tagged(self, ARRAY_TAG, ARRAY_TAG));
-  u64 length = dyn_length(V_P(self));
-  NEED(append_far(V_P(self), length, a));
-  return f64_V(length + 1);
+  i64 length = state.call == 1 ? dyn_push_far(self, a) : 0;
+  NEED(length);
+  return f64_V(length);
 }
 SHORTCUT(array_push) {
   if (UNLIKELY(!is_changeable(self))) TAIL push_far(f, self, a, b, c, d);

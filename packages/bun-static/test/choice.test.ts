@@ -44,6 +44,8 @@ const answering = (value: string) => `Bun.serve({ port: 0, async fetch(request) 
 } }).stop();`;
 const RECORDS = "const records = [{ id: n }, { id: 1 }];";
 const SETTINGS = `for (const name of ["A", "B"]) if (process.env[name] === "?") console.log(name);`;
+const DIE = "[1, 2, 3, 4, 5, 6]";
+const rolling = (dice: number) => `let rolls = 0; ${`for (const eyes of ${DIE}) `.repeat(dice)} rolls += eyes * n;`;
 const sweeping = (step: string) => `const seen = new Map([[n, { at: n }]]);
 setInterval(() => { for (const [key, entry] of seen) { ${step} if (Date.now() - entry.at > 9) seen.delete(key); } }, 9).unref();`;
 const CLOSED = /^\d+ functions;/;
@@ -193,6 +195,7 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
       ["records that it looks up", RECORDS + answering("records.find(record => record.id === +body.id)")],
       ["and deletes old entries", sweeping("") + serving("seen.size")],
       ["after a loop over constants", SETTINGS + serving("n")],
+      ["with a few turns of nested loops over constants", serving("rolls", rolling(3))],
       ["with Bun.listen", `${SETTINGS} Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } }).stop();`],
       [
         "in an asynchronous function",
@@ -289,6 +292,12 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
     [
       "that serves with a loop in a callback",
       serving("process.argv.filter(word => { for (const letter of word) if (letter === request.url) return true; })"),
+      [],
+    ],
+    ["that serves with many turns of nested loops over constants", serving("rolls", rolling(5)), []],
+    [
+      "that serves with many turns of nested callbacks over constants",
+      answering(`${`${DIE}.map(eyes => `.repeat(5)} eyes * n)))))`),
       [],
     ],
     ["with a loop beside a server", `for (let k = 0; k < n; k++) console.log(k); ${serving("n")}`, []],

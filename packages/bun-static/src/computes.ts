@@ -17,6 +17,8 @@ const MIN_SITES = 10;
 const MANY_DYNAMIC_SITES = 2000;
 /** With fewer outside of packages, it may only call one to print what it has computed. */
 const MANY_OWN_DYNAMIC_SITES = 50;
+/** About that many cost in parts what a closed server pays for the engine on each request. */
+const MAX_CONSTANT_TURNS = 2000;
 const READS_ARGUMENTS = /(?: of | < |while \()[\w$.]*\barg[sv]\d*(?:\.slice\(\d\)|\.length(?: > 0)?)?[;)]/;
 const STARTS_CHILD = /\b(exec|execFile|spawn|fork)(Sync|Async)?\d*\(/;
 
@@ -106,9 +108,15 @@ function isMethodOfData({ property, computed }: Node) {
 }
 const unwrapped = (n: Node) => (n?.type === "BlockStatement" && n.body.length === 1 ? n.body[0] : n);
 const nameOfMember = (n: Node): string => (n?.callee ?? n)?.property?.name ?? "";
-/** Whether a loop goes over constants that are written out, or only deletes some entries, as those that have expired. */
+/** How often the innermost of its loops and callbacks over lists that are written out has a turn. */
+function turnsIn(n: Node): number {
+  const list = n.type === "ForOfStatement" ? n.right : n.callee && REPEATS.test(nameOfMember(n)) && n.callee.object;
+  return (list?.elements?.length ?? 1) * children(n).reduce((most, child) => Math.max(most, turnsIn(child)), 1);
+}
+/** Whether a loop goes over a few constants that are written out, or only deletes some entries, as those that have expired. */
 function isChore(list: Node, body: Node) {
-  if (list.elements?.every((n: Node) => n?.type === "Literal")) return true;
+  if (list.elements?.every((n: Node) => n?.type === "Literal"))
+    return list.elements.length * (body ? turnsIn(body) : 1) <= MAX_CONSTANT_TURNS;
   const { consequent, alternate } = unwrapped(body) ?? {};
   return !alternate && nameOfMember(unwrapped(consequent)?.expression) === "delete";
 }

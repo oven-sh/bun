@@ -95,6 +95,7 @@ struct Outside {
   }
   B grow(u64 size) {
     u64 end = (extent + size + 2 * MARGIN + STEP - 1) & -STEP;
+    if (lean.is_on && !STRESSING && !program.acts_large && !suits_outside(size, end - extent)) return false;
     if (extent) return end <= MOST && map_up_to(end);
     // The high half of such an address is no usual number, and neither the system nor "malloc" goes there. Some kernels only have 39 bits.
     // In a test, nothing is mapped where the low half points, so code that has cut off the other faults at once.
@@ -208,6 +209,8 @@ INLINE P try_outside(u64 size, B zeroed) {
   return size > MAX_SMALL ? pace_large_cell(size) : (void)0, alloc_outside(size, zeroed);
 }
 RARE B makes_room_outside(u64 size) {
+  // It may well prefer the heap, which is no reason to collect.
+  if (lean.is_on && (look_at_limits(), !lacks_pages_for(size + ROOM_FOR_ERROR))) return true;
   int error = errno;
   outside = outside ?: new Outside;
   auto fits = [&](Holes& holes) { return holes.bytes && holes.by_size.rbegin()->first >= size; };

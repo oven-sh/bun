@@ -153,8 +153,13 @@ RARE void close_gap(void) {
 
 // It is only below "heap_end" in a lean process. See growth.h.
 INLINE u64 mapped_end(void) { return upper_size ? UPPER + upper_size : state.heap_end; }
-RARE B grow_heap(u64 least), may_map(u64 bytes);
-INLINE B is_out_of_reach(u64 end) { return end > mapped_end() && !(lean.is_on && may_map(end - mapped_end())); }
+// Of the free pages, so much has to be mapped again before it is used.
+NO_ROOT u64 vacant_bytes;
+RARE B map_pages(u64 from, u64 to), could_map_pages(u64 from, u64 to), makes_room_beside_heap(u64 bytes), suits_outside(u64 size, u64 step);
+RARE void look_at_limits(void), vacate_surplus(void);
+INLINE B may_be_unmapped(u64 end) { return UNLIKELY(end > mapped_end() - PAGE || vacant_bytes); }
+// Of free pages. The one behind them has to be there too.
+INLINE B is_out_of_reach(u64 from, u64 to) { return may_be_unmapped(to * PAGE) && !could_map_pages(from, to + 1); }
 // See stress.h.
 static void close_pages(u64, u64), provoke(void);
 // See census.h.
@@ -253,6 +258,7 @@ RARE void purge(u64 count = dirty_pages) {
   }
   // Those that share a page of the system with one in use stay dirty, but do not count.
   dirty_pages = left;
+  if (UNLIKELY(lean.is_on) && !is_collecting) vacate_surplus();
 }
 static void stop_refilling(void) { if (std::exchange(refilled_pages, 0)) purge(); }
 // A large cell that fits no hole takes fresh pages, and so do bytes outside. The holes are given back before that makes a new peak.
@@ -357,8 +363,9 @@ INLINE void watch_memory(void) { if (UNLIKELY(Natives::Memory::isStale())) check
 // All that have been taken, whether or not they are still in use. See rest.h.
 static u64 pages_since_rest;
 static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
-  if (UNLIKELY(to * PAGE >= mapped_end()) && !grow_heap((to + 1) * PAGE)) die("out of memory");
-  if (zeroed && UNLIKELY(refilled_pages) && to - from >= (256 << 10) / PAGE && were_hardly_used(from, to)) stop_refilling();
+  if (zeroed && UNLIKELY(refilled_pages) && to - from >= (256 << 10) / PAGE && to < PAGE_LIMIT && were_hardly_used(from, to)) stop_refilling();
+  // Nothing may purge between this and the loop.
+  if (may_be_unmapped(to * PAGE) && !map_pages(from, to + 1)) die("out of memory");
   if (i64 fresh = std::count(page_state + from, page_state + to, CLEAN) * PAGE; UNLIKELY((fresh_bytes += fresh) > FIRST_CHECK)) check_memory(fresh);
   for (u64 n = from; n < to; n++) {
     if (page_state[n] == DIRTY) {
@@ -385,7 +392,7 @@ static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
     if (int error = errno; madvise(PAGE_START(batch), 16 * PAGE, POPULATE_WRITE)) errno = error;
   page_top = to;
   if (UNLIKELY(ahead.pauses)) ahead.pauses--, usleep(3000);
-  if (UNLIKELY(2 * to > FIRST_PAGE + LOWER_PAGES) && !program.lower_room && pages_in_gap && !is_collecting) close_gap();
+  if (UNLIKELY(2 * to > FIRST_PAGE + last_heap_end() / PAGE) && !program.lower_room && pages_in_gap && !is_collecting) close_gap();
   if (dirty_pages > state.used_pages / 8 + ((1 << 20) + headroom) / PAGE) purge();
 }
 // The lowest room for so many pages.
@@ -398,8 +405,11 @@ static u64 find_pages(u64 count) {
   u64 start = first_fits[least - 1] = search(std::max({ first_fits[least - 1], first_fits[0], (u32)FIRST_PAGE }), least);
   return count > least ? search(start, count) : start;
 }
-RARE B finds_no_pages_for(u64 bytes) { return is_out_of_reach((page_top + 1) * PAGE + bytes) && (find_pages((bytes + PAGE - 1) >> PAGE_BITS) + 1) * PAGE + bytes > heap_end(); }
-INLINE B lacks_pages_for(u64 bytes) { return page_top * PAGE + bytes > mapped_end() - PAGE && finds_no_pages_for(bytes); }
+RARE B finds_no_pages_for(u64 bytes) {
+  u64 count = std::max((bytes + PAGE - 1) >> PAGE_BITS, 1ul), start = find_pages(count);
+  return is_out_of_reach(start, start + count);
+}
+INLINE B lacks_pages_for(u64 bytes) { return may_be_unmapped(page_top * PAGE + bytes) && finds_no_pages_for(bytes); }
 RARE void evict_strings(void);
 RARE B would_eviction_help(u64 bytes);
 // Whether all free pages together may be fewer than that.
@@ -410,11 +420,12 @@ INLINE B cannot_get_pages_for(u64 bytes) { return lacks_pages_for(bytes) && !cou
 // A large cell leaves so much, or else the error for the next one might not fit.
 constexpr u64 ROOM_FOR_ERROR = 256 << 10;
 RARE B makes_room(u64 bytes) {
+  if (lean.is_on) look_at_limits();
   auto fits = [&] { return !lacks_pages_for(is_short_of(bytes + ROOM_FOR_ERROR) ? bytes + ROOM_FOR_ERROR : bytes); };
   return fits() || (collect(AMID_OBJECT | FULLY), fits()) || (would_eviction_help(bytes) && (evict_strings(), fits())) || extend_heap(bytes + ROOM_FOR_ERROR);
 }
 // For what can throw instead of ending the program. It may collect. If a small cell does not fit, neither would the error.
-INLINE B has_room(u64 bytes) { return LIKELY(bytes < 1 << 20) || page_top * PAGE + bytes + ROOM_FOR_ERROR < mapped_end() - PAGE || makes_room(bytes); }
+INLINE B has_room(u64 bytes) { return LIKELY(bytes < 1 << 20) || !may_be_unmapped(page_top * PAGE + bytes + ROOM_FOR_ERROR) || makes_room(bytes); }
 // Small pieces fit into gaps, so free pages count wherever they are. It may collect.
 static B is_nearly_full(void) {
   constexpr u64 spare = 16 << 20;
@@ -570,8 +581,8 @@ static B grow_in_place(P p, u64 bytes) {
   if (page->size || page->head < first_own_page) return false;
   u64 from = page->head + page->count, to = page->head + (bytes >> PAGE_BITS);
   for (u64 n = from; n < to; n++)
-    if (n >= page_limit() - 1 || page_state[n] == USED) return false;
-  if ((FENCING && to <= from) || is_out_of_reach((to + 1) * PAGE)) return false;
+    if (n >= PAGE_LIMIT || page_state[n] == USED) return false;
+  if ((FENCING && to <= from) || (may_be_unmapped(to * PAGE) && !(could_map_pages(from, to + 1) && map_pages(from, to + 1)))) return false;
   unfence(p), claim_pages(page->head, from, to, false);
   return true;
 }

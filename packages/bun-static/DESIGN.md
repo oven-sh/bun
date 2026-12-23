@@ -356,6 +356,8 @@ A process usually reserves all of its addresses at once, and makes the whole hea
 - The heap is mapped up to `state.heap_end`. It grows by a sixteenth, and the collector's tables with it (`growth.h`). Its gap is at most 1/32 of what is left.
 - Collections are planned for `last_heap_end()`, which comes from the limits and `/proc`. It leaves room for the mark stack and a little for the rest of the process. Moves and tours only happen while there is room for their tables.
 - The stack, the cards and the state are mapped as stacks, which are not data. Where addresses are short, the kernel extends them as they are touched.
+- Free pieces of 2 MB become _vacant_ once they are much of what is left, or when anything else needs the room: the engine as it starts, a long text, or a cell that fits no hole. They are such stacks too, so they can still be read, and the kernel puts nothing else there. Where it does not extend stacks, the heap keeps them.
+- The space for [bytes outside](#bytes-outside) never shrinks, so it only gets the addresses that the lower heap has no use for.
 - The allocator, glibc and the engine take less ahead of time.
 
 The process that evaluates declarations for a build is never lean.

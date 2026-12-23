@@ -192,6 +192,7 @@ static struct Doubts* doubts;
 static P first_frame;
 static u32* mark_stack;
 static P map_room(u64 size) {
+  if (UNLIKELY(lean.is_on) && live_bits) makes_room_beside_heap(size);
   P room = (P)mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (room == MAP_FAILED) die("out of memory");
   return madvise(room, size, MADV_NOHUGEPAGE), room;
@@ -1342,6 +1343,7 @@ OUTLINE void mark_and_sweep(u32 reason) {
   if (HAS_PARTS && !is_prebuilding && !has_finished) purge_surplus(used_before, reason);
   else if (is_purge_due()) purge();
   if (outside) outside->purge_surplus();
+  if (UNLIKELY(lean.is_on)) vacate_surplus();
 }
 // Takes the bytes that were in use before the collection.
 RARE void stay_below_ceiling(i64 before) {
@@ -1415,6 +1417,7 @@ static void collect_for_bulk(i64 bytes) {
 OUTLINE void collect_for(i64 bytes) {
   if (STRESSING) provoke();
   if (INSPECTS(THE_REST)) Fast::inspect_large_cell(true);
+  if (may_be_unmapped(page_top * PAGE + bytes) && bytes >= 1 << 20 && lean.is_on) look_at_limits();
   UNLIKELY(lacks_pages_for(bytes)) ? collect(AMID_OBJECT | FULLY) : pace_large_cell(bytes);
 }
 OUTLINE void pace_large_cell(i64 bytes) {

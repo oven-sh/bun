@@ -132,6 +132,7 @@ OUTLINE void clear_dead_pieces(void) {
   B is_test = (STRESSING || program.inspects) && (collections < 4 || !(collections % 32));
   // The search makes the image resident. But the longer a queue gets until then, the likelier a stale word points at one of its nodes.
   if (!is_test && (!was_full || (live <= due && state.allocated / (i64)PAGE < paid_at) || live * PAGE < (512 << 10) + i64_min(4 * program.data_size, 32 << 20))) return;
+  if (UNLIKELY(lean.is_on) && !makes_room_beside_heap((page_top * PAGE - first_own()) / GRANULE / 8)) return;
   {
     ImageSearch search;
     has_cleared_pieces = search.run((P)__builtin_frame_address(0), is_test);

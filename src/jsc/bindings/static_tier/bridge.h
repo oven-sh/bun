@@ -1594,7 +1594,12 @@ static void host_text(P s) {
   BRIDGE.outgoing.append(Bridge::Item { 0, unowned(s) });
 }
 static void host_bytes(P bytes) { host_text(bytes); }
+// About what the engine maps as it starts.
+RARE void make_room_for_engine(u64 bytes = 192 << 20) {
+  if (!makes_room_beside_heap(bytes) && state.used_pages * PAGE > 8 << 20) collect(AMID_OBJECT | FULLY), makes_room_beside_heap(bytes);
+}
 static void host_switch(u64 jobs, u64 ticks, u64 flags) {
+  if (UNLIKELY(!BRIDGE.realm) && lean.is_on) make_room_for_engine();
   BRIDGE.jobs = jobs, BRIDGE.ticks = ticks, BRIDGE.flags = flags, BRIDGE.turns++;
   switchStack(&programStack, engineStack, serve);
   while (UNLIKELY(BRIDGE.wanted_room)) {

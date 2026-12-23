@@ -42,7 +42,7 @@ static B may_map_heap_to(u64 end) {
 }
 // As below, a little more is readable than is used.
 static B map_heap_to(u64 end) {
-  if ((state.heap_end < HEAP_END && !grow_heap(HEAP_END)) || !may_map_heap_to(end)) return false;
+  if ((lean.is_on && !upper_size && !map_pages(FIRST_PAGE, LOWER_PAGES)) || !may_map_heap_to(end)) return false;
   P from = R_P(heap_end() + (lean.is_on ? SEGMENT : MAX_SYSTEM_PAGE));
   u64 size = end - heap_end();
   P room = (P)mmap(from, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);

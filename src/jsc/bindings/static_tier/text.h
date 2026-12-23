@@ -895,7 +895,7 @@ RARE P tight_sum(P first, P second, P third, P fourth = EMPTY) {
     u64 most = sum.after < length / 8 ? std::min<u64>(2 * length, MAX_LENGTH - 1) : length, room = most - length;
     auto size = [&](u64 room) { return ((length + room) << wide) + (1 << 20); };
     if (!has_room(size(room / 16))) return 0;
-    while (lacks_pages_for(size(room))) room /= 2;
+    while (room && lacks_pages_for(size(room))) room /= 2;
     sum.buffer = str_new(length + room, wide), sum.data = DATA(sum.buffer);
     EXTRA(sum.buffer) |= (length + room) << 3 | BUFFER, LEN(sum.buffer) = length, str_copy(sum.buffer, 0, first);
   }

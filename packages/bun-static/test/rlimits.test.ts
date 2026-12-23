@@ -22,12 +22,21 @@ const PROGRAM = `
       return error.name;
     }
   }
+  function exhaust(size) {
+    const kept = [];
+    try {
+      while (true) kept.push(new Uint8Array(size).fill(1));
+    } catch (error) {
+      return kept.length * size > 6e8 && (kept.fill(kept[0]), error.name);
+    }
+  }
   for (const step of process.argv.slice(2)) {
     const [name, size] = step.split("=");
     if (name === "fill") console.log(fill(+size));
     else if (name === "recurse") console.log(depthOf(+size));
     else if (name === "join") console.log(JSON.stringify(new Array(size << 10).fill("x".repeat(1021))).length >> 20);
     else if (name === "allocate") console.log(allocate(+size));
+    else if (name === "exhaust") console.log(exhaust(+size));
     else console.log(typeof new HTMLRewriter());
   }`;
 const SERVER = `
@@ -78,6 +87,11 @@ describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a program that 
     });
     test("gets back what a long text has taken", async () => {
       expect(await within(cwd, limit, 1024, "join=200 fill=400")).toEqual(prints(200, true));
+    });
+    test("can use for anything what buffers have had", async () => {
+      expect(await within(cwd, limit, 1024, "exhaust=2e6 fill=550")).toEqual(prints("RangeError", true));
+      expect(await within(cwd, limit, 1024, "exhaust=2e6 engine fill=300")).toEqual(prints("RangeError", "object", true));
+      expect(await within(cwd, limit, 1024, "exhaust=2e6 join=200")).toEqual(prints("RangeError", 200));
     });
     test("has all of its stack", async () => {
       expect(await within(cwd, limit, 512, "recurse=300000")).toEqual(prints(300000));

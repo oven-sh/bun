@@ -87,6 +87,7 @@ using namespace JSC;
     macro(fatal) \
     macro(fd) \
     macro(fdIsWriteOnly) \
+    macro(fetchRoute) \
     macro(filename) \
     macro(filesThatThrew) \
     macro(flush) \
@@ -137,6 +138,7 @@ using namespace JSC;
     macro(mtimeMs) \
     macro(napiDlopenHandle) \
     macro(napiWrappedContents) \
+    macro(nativeFetchError) \
     macro(natives) \
     macro(nodeName) \
     macro(nodeType) \
@@ -207,6 +209,7 @@ using namespace JSC;
     macro(warning) \
     macro(webStreamClosedPromise) \
     macro(webStreamControllerError) \
+    macro(wholeBody) \
     macro(writable) \
     macro(writableType) \
     macro(write) \
@@ -262,10 +265,19 @@ public:
         }
         return m_inspectCustomPublicName;
     }
+    // `version` is 1 or 2.
+    const JSC::Identifier& globalDispatcherPublicName(size_t version) {
+        auto& name = m_globalDispatcherPublicNames[version - 1];
+        if (name.isEmpty()) [[unlikely]] {
+            name = Identifier::fromUid(m_vm.symbolRegistry().symbolForKey(version == 1 ? "undici.globalDispatcher.1"_s : "undici.globalDispatcher.2"_s));
+        }
+        return name;
+    }
 
 private:
     JSC::VM& m_vm;
     JSC::Identifier m_inspectCustomPublicName {};
+    std::array<JSC::Identifier, 2> m_globalDispatcherPublicNames {};
     std::array<JSC::Identifier, count> m_publicNames;
     std::array<JSC::Identifier, count> m_privateNames;
 };

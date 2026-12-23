@@ -61,6 +61,7 @@ struct Links {
     /// The `sources` that have a timeout. They need no JS object to abort this signal.
     timed_sources: RefCell<Vec<AbortSignalRef>>,
     dependents: RefCell<Ordered<Weak<AbortSignal>, 1>>,
+    when_unfollowed: RefCell<Vec<Task>>,
 }
 
 impl Links {
@@ -251,6 +252,12 @@ impl AbortSignal {
         &self.followers
     }
 
+    /// `task` runs behind what the last follower queues.
+    pub fn when_unfollowed(&self, task: Task) {
+        self.links().when_unfollowed.borrow_mut().push(task);
+        self.did_lose_observer();
+    }
+
     // ── the JS object ──
 
     fn object<'a>(&self, heap: &JsHeap<'a>) -> Option<Object<'a>> {
@@ -327,6 +334,11 @@ impl AbortSignal {
     pub(crate) fn did_lose_observer(&self) {
         if self.kept_object.is_some() && !self.must_keep_object() {
             self.kept_object.clear();
+        }
+        if let Some(links) = self.links.get().filter(|_| self.followers.count.get() == 0) {
+            for task in links.when_unfollowed.take() {
+                (VirtualMachine::get().event_loop()).enqueue_task_after_yield(task);
+            }
         }
     }
 

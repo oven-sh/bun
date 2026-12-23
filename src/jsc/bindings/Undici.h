@@ -2,6 +2,6 @@
 
 namespace Bun {
 
-JSC::JSValue createUndiciInternalBinding(Zig::GlobalObject* globalObject);
+bool getOwnSymbolSlot(Zig::GlobalObject*, JSC::JSGlobalObject* lexicalGlobalObject, JSC::PropertyName, JSC::PropertySlot&);
 
 }

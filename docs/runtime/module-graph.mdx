@@ -127,5 +127,6 @@ The global object, `globalThis` properties, plugins and native addons are shared
 
 - Listeners that a graph adds to something the host owns outlive `dispose()`. That includes signal, `process.stdin` and `'exit'` listeners on the shared `process`, and listeners on an emitter the host passed in.
 - `http.globalAgent` and `https.globalAgent` are shared. A request a graph makes without an `agent` uses a connection that isn't the graph's: `dispose()` doesn't close it, and it keeps the process running like any connection of the host's.
+- The global dispatcher of `undici` is shared. The connections of a `Client` or a `Pool` belong to the graph that created it.
 - The channels of `node:diagnostics_channel` are shared. A graph's subscriber hears what the host and other graphs publish, and stays subscribed after `dispose()`.
 - In `bun test`, `mock.module()` applies to what a graph loads afterwards. A graph that already loaded the module keeps the instance it has.

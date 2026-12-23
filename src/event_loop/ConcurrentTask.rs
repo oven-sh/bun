@@ -66,6 +66,7 @@ pub mod task_tag {
         UpgradedDuplex,
         UpgradedDuplexFree,
         FdPipe,
+        FetchDispatch,
         FetchTasklet,
         FetchTaskletDeinit,
         FetchTaskletDelivered,

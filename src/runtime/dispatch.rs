@@ -339,6 +339,11 @@ pub(crate) fn run_task(
                 unsafe { bun_bundler::parse_task::on_complete(result) };
             })
         }
+        task_tag::FetchDispatch => task_arm!(
+            task,
+            [Fetch],
+            |dispatch: crate::webcore::fetch::FetchDispatch| -> JsResult<()> { dispatch.run() }
+        )?,
         task_tag::FetchTaskletDelivered => task_arm!(
             task,
             [Fetch],
@@ -707,7 +712,7 @@ fn run_task_cold(task: Task) {
 /// `release_task_unrun` track `bun_event_loop::task_tag::COUNT`. Bump when
 /// adding a variant — and give it an arm in both.
 const _: () = assert!(
-    task_tag::COUNT == 85,
+    task_tag::COUNT == 86,
     "dispatch::run_task / release_task_unrun arm count out of sync with bun_event_loop::task_tag",
 );
 
@@ -1478,6 +1483,7 @@ unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task) {
             )
         }
         task_tag::BundleV2ParseTaskResult => release_in!([Bundler], BundleV2ParseTaskResult),
+        task_tag::FetchDispatch => release_in!([Fetch], crate::webcore::fetch::FetchDispatch),
         task_tag::FetchTaskletDelivered => {
             release_in!([Fetch], crate::webcore::fetch::FetchTaskletDelivered)
         }

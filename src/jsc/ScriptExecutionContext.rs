@@ -335,6 +335,8 @@ pub(crate) struct AbortFollowers {
     tail: Cell<*mut AbortHandle>,
     /// How many are not passive.
     active: Cell<u32>,
+    /// How many hold the signal, whether passive, active or already told.
+    pub(crate) count: Cell<usize>,
 }
 
 impl AbortFollowers {
@@ -495,6 +497,7 @@ impl AbortHandle {
         // SAFETY: fn contract.
         let handle = unsafe { &*this };
         handle.unfollow();
+        signal.followers().count.update(|count| count + 1);
         let reason = signal.reason_for_late_follower();
         if reason.is_none() {
             // SAFETY: fn contract. `unfollow` unlinked it, and it is about to hold the signal.
@@ -516,8 +519,9 @@ impl AbortHandle {
         // SAFETY: null, or a part of what `signal` holds.
         if let Some(followers) = unsafe { self.followers.get().as_ref() } {
             followers.unlink(self);
-            signal.did_lose_observer();
         }
+        signal.followers().count.update(|count| count - 1);
+        signal.did_lose_observer();
     }
 
     /// Leave the context without being told to stop (the owner finished or

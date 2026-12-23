@@ -10,6 +10,8 @@ pub enum LinkedSignatures {}
 
 #[path = "AsyncHTTP.rs"]
 pub mod async_http;
+#[path = "CarriedRequest.rs"]
+pub mod carried_request;
 #[path = "CertificateInfo.rs"]
 pub mod certificate_info;
 pub mod compress_body;
@@ -322,6 +324,25 @@ pub(crate) fn idle_timeout_seconds() -> c_uint {
     IDLE_TIMEOUT_SECONDS.load(Ordering::Relaxed)
 }
 
+/// What a request waits for from its peer. Keep in sync with internal/undici/bun.ts
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Phase {
+    /// A TLS handshake.
+    Connect,
+    /// Room for more of the request, and then the whole head.
+    Head,
+    /// The next read of the body.
+    Body,
+}
+
+/// By [`Phase`], in place of the idle timeout, in seconds. 0 disables the timer.
+pub type PhaseTimeouts = [Option<c_uint>; 3];
+
+/// Not `MAX_HTTP_HEADER_SIZE`: 16 KB rejects responses with a large `Location` or `Set-Cookie`.
+pub const MAX_RESPONSE_HEAD_LEN: usize = 1024 * 1024;
+/// Same as node:http's client.
+pub const MAX_RESPONSE_HEADERS: usize = 1000;
+
 pub const END_OF_CHUNKED_HTTP1_1_ENCODING_RESPONSE_BODY: &[u8] = b"0\r\n\r\n";
 
 /// Stop reusing a connection this long before the origin's `Keep-Alive: timeout=N` runs out (undici's `keepAliveTimeoutThreshold`).
@@ -565,7 +586,7 @@ impl<'a> HTTPClientResult<'a> {
     }
 
     pub(crate) fn is_timeout(&self) -> bool {
-        matches!(self.fail, Some(crate::Error::Timeout))
+        matches!(self.fail, Some(Error::Timeout | Error::PhaseTimeout(_)))
     }
 
     pub fn is_abort(&self) -> bool {
@@ -750,6 +771,8 @@ pub(crate) enum Carrier {
     H2Parked(NonNull<h2::ClientSession>),
     H2(NonNull<h2::stream::Stream>),
     H3(NonNull<h3::stream::Stream>),
+    /// A [`carried_request::CarriedRequest`], all its life. The HTTP thread does not know of it.
+    Caller,
 }
 
 // TODO: reduce the size of this struct
@@ -788,6 +811,9 @@ pub struct HTTPClient<'a> {
     /// Per-request override of the global [`IDLE_TIMEOUT_SECONDS`], set from
     /// `fetch(url, { timeout: <ms> })`. `None` = use the global default.
     pub(crate) idle_timeout_seconds: Option<c_uint>,
+    pub(crate) phase_timeouts: Option<PhaseTimeouts>,
+    /// The one of these that the socket has.
+    pub(crate) armed: core::cell::Cell<Option<(Phase, c_uint)>>,
 
     pub(crate) state: InternalState<'a>,
     pub(crate) tls_props: Option<ssl_config::SharedPtr>,
@@ -1067,7 +1093,7 @@ pub(crate) struct RequestBuffer<'a> {
 /// Accessors for the HTTP-thread-only `RacyCell` scratch buffers.
 ///
 /// INVARIANT: every caller is on the dedicated HTTP thread (the only thread
-/// that runs `HTTPClient` methods after `on_start`), and each buffer is fully
+/// that has sockets for an `HTTPClient`), and each buffer is fully
 /// overwritten before being read, so a fresh `&mut` here is the sole live
 /// borrow. Centralised so the SAFETY argument lives in one place instead of
 /// being repeated at every `&mut *X.get()` call site.
@@ -1513,6 +1539,7 @@ impl Carrier {
             Self::H2(stream) => h2::ClientSession::abort_stream(stream),
             Self::H3(stream) => h3::ClientSession::abort_stream(stream),
             Self::None => InFlightRequest::take_held(async_http_id).fail(crate::Error::Aborted),
+            Self::Caller => {}
         }
     }
 
@@ -1527,7 +1554,7 @@ impl Carrier {
             }
             Self::H2(stream) => h2::ClientSession::stream_request_body(stream, message),
             Self::H3(stream) => h3::ClientSession::stream_request_body(stream, message),
-            Self::None | Self::H2Connect(_) | Self::H2Parked(_) => {}
+            Self::None | Self::H2Connect(_) | Self::H2Parked(_) | Self::Caller => {}
         }
     }
 
@@ -1539,7 +1566,7 @@ impl Carrier {
             Self::H2(stream) => h2::ClientSession::resume_receive(stream),
             Self::H3(stream) => h3::ClientSession::resume_receive(stream),
             Self::None => InFlightRequest::take_held(async_http_id).resume_held(),
-            Self::H2Connect(_) | Self::H2Parked(_) => {}
+            Self::H2Connect(_) | Self::H2Parked(_) | Self::Caller => {}
         }
     }
 
@@ -2010,11 +2037,23 @@ impl<'a> HTTPClient<'a> {
         let is_pulled = self.left_transport()
             && self.state.flags.is_consumer_known
             && !self.signals.wants_whole_body();
-        !is_pulled && !self.signals.get(signals::Field::BodyUnread)
+        !is_pulled && !self.signals.get(signals::Field::BodyUnread) && !self.is_carried_by_caller()
     }
 
     fn left_transport(&self) -> bool {
-        matches!(self.carrier, Carrier::None) && self.state.is_done()
+        matches!(self.carrier, Carrier::None | Carrier::Caller) && self.state.is_done()
+    }
+
+    fn is_carried_by_caller(&self) -> bool {
+        matches!(self.carrier, Carrier::Caller)
+    }
+
+    /// No byte of the URL can end the request line, a field, or the C string the hostname is dialed as.
+    fn check_url_bytes(&self) -> crate::Result<()> {
+        if (self.url.get().href.iter()).any(|&byte| byte <= 0x20 || byte == 0x7f) {
+            return Err(crate::Error::InvalidURL);
+        }
+        Ok(())
     }
 
     /// Whether `on_close` sends the request again: it went out on a reused
@@ -2553,9 +2592,8 @@ impl InFlightRequest {
             return self.fail(crate::Error::AbortedBeforeConnecting);
         }
 
-        // No byte of the URL can end the request line, a field, or the C string the hostname is dialed as.
-        if (self.url.get().href.iter()).any(|&byte| byte <= 0x20 || byte == 0x7f) {
-            return self.fail(crate::Error::InvalidURL);
+        if let Err(err) = self.check_url_bytes() {
+            return self.fail(err);
         }
 
         // protocol: "http2" is documented as HTTPS-only (h2c is out of scope).
@@ -2682,6 +2720,12 @@ impl InFlightRequest {
         if !self.has_more() {
             return self.finish();
         }
+        self.report_held_body();
+        self.hold();
+    }
+
+    /// Only decoding is left.
+    fn report_held_body(&mut self) {
         self.release_request_body();
         self.custom_ssl_ctx = None;
         if self.streams_response_body() {
@@ -2690,7 +2734,6 @@ impl InFlightRequest {
         if self.signals.is_receive_paused() {
             self.state.decoded_body = bun_core::MutableString::default();
         }
-        self.hold();
     }
 
     fn resume_held(mut self) {
@@ -2750,7 +2793,10 @@ impl<'a> HTTPClient<'a> {
             return Ok(());
         }
 
-        let deflater = http_thread().deflater();
+        let deflater = match self.carrier {
+            Carrier::Caller => &mut http_thread::CompressorState::new(),
+            _ => http_thread().deflater(),
+        };
         let out =
             compress_body::compress_into(deflater, input, &opt, &mut self.compressed_request_body)?;
         let slice: &[u8] = match out {
@@ -3468,10 +3514,8 @@ impl<'a> HTTPClient<'a> {
             BStr::new(incoming_data)
         );
         let options = HeadOptions {
-            // Not `MAX_HTTP_HEADER_SIZE`: 16 KB rejects responses with a large `Location` or `Set-Cookie`.
-            max_len: 1024 * 1024,
-            // Same as node:http's client.
-            max_headers: 1000,
+            max_len: MAX_RESPONSE_HEAD_LEN as u32,
+            max_headers: MAX_RESPONSE_HEADERS,
             max_interim_len: usize::MAX,
             // For `store_metadata`.
             spare_capacity: self.url.get().href.len(),
@@ -3727,6 +3771,10 @@ impl<'a> HTTPClient<'a> {
         self.resolve_pending_h2(PendingH2Resolution::LeaderFailed);
 
         self.proxy_tunnel = None;
+        let err = match self.armed.get() {
+            Some((phase, 1..)) if err == Error::Timeout => Error::PhaseTimeout(phase),
+            _ => err,
+        };
         self.state.fail.get_or_insert(err);
     }
 
@@ -3750,14 +3798,47 @@ impl<'a> HTTPClient<'a> {
         if self.flags.disable_timeout {
             return 0;
         }
-        self.idle_timeout_seconds
+        self.armed.set(self.phase_timeout());
+        ((self.armed.get().map(|it| it.1)).or(self.idle_timeout_seconds))
             .unwrap_or_else(idle_timeout_seconds)
+    }
+
+    #[inline]
+    fn phase_timeout(&self) -> Option<(Phase, c_uint)> {
+        use internal_state::HTTPStage::*;
+        let timeouts = self.phase_timeouts?;
+        let (state, upload) = (&self.state, &self.state.original_request_body);
+        let phase = match (state.response_stage, state.request_stage, upload) {
+            _ if self.is_reading_connect_reply() => return None,
+            (Body | BodyChunk, ..) => Phase::Body,
+            (_, Pending | Opened | ProxyHandshake, _) => Phase::Connect,
+            // It is the producer that is slow.
+            (_, Body | ProxyBody, HTTPRequestBody::Stream(it))
+                if (it.buffer.as_ref()).is_some_and(|it| it.lock().is_empty()) =>
+            {
+                return None;
+            }
+            _ => Phase::Head,
+        };
+        Some((phase, timeouts[phase as usize]?))
     }
 
     pub(crate) fn set_timeout<const IS_SSL: bool>(&self, socket: &HttpSocket<IS_SSL>) {
         // See `HTTPContext::take_request`.
         debug_assert!(!matches!(socket.socket, uws::InternalSocket::Connecting(_)));
         socket.set_timeout(self.effective_idle_timeout_seconds());
+    }
+
+    #[inline]
+    fn follow_phase<const IS_SSL: bool>(&self, socket: &HttpSocket<IS_SSL>) {
+        if self.has_left_phase() && !matches!(socket.socket, uws::InternalSocket::Connecting(_)) {
+            self.set_timeout(socket);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_left_phase(&self) -> bool {
+        self.phase_timeout() != self.armed.get() && !self.flags.disable_timeout
     }
 
     /// Otherwise the consumer takes `decoded_body` itself, with the last result.
@@ -3832,7 +3913,10 @@ impl<'a> HTTPClient<'a> {
 
     /// Only a paused consumer asks for the rest of a held body.
     fn schedule_next_pass(&self) {
-        if self.state.has_pending_compressed() && !self.signals.is_receive_paused() {
+        if self.state.has_pending_compressed()
+            && !self.signals.is_receive_paused()
+            && !self.is_carried_by_caller()
+        {
             HTTPThread::schedule_receive_resume(self.async_http_id);
         }
     }
@@ -4336,6 +4420,12 @@ impl<'a> HTTPClient<'a> {
         let mut names_h3: Option<bool> = None;
         for header in response.headers.iter() {
             match KNOWN_HEADERS.get_ascii_case_insensitive(header.name()) {
+                // These describe a connection that the client has no part in. The caller says where the body ends.
+                Some(
+                    KnownHeader::ContentLength
+                    | KnownHeader::TransferEncoding
+                    | KnownHeader::AltSvc,
+                ) if self.is_carried_by_caller() => {}
                 Some(KnownHeader::ContentLength) => {
                     // byte-level parse — header.value() is network bytes, not &str
                     //

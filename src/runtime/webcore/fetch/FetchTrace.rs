@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use bun_core::String as BunString;
 use bun_http::request_trace::{Event, Hop, RequestTrace};
 use bun_http::{AsyncHTTP, Headers, Protocol};
+use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
     ArrayBuffer, JSGlobalObject, JSUint8Array, JSValue, JsResult, StringJsc as _, Strong,
     StrongOptional, Weak, bun_string_jsc,
@@ -34,10 +35,54 @@ pub(crate) struct FetchTrace {
     pub(crate) events: RefPtr<RequestTrace>,
     publish: Strong,
     /// Of `AsyncLocalStorage`, as `fetch()` returned.
-    stores: Weak<()>,
-    /// `stores`, or a `WeakMap` whose keys keep them alive.
-    root_of_stores: StrongOptional,
+    pub(crate) stores: KeptForReaders,
     failure: OnceCell<TracedFailure>,
+}
+
+/// What a request needs for as long as its response can be read.
+#[derive(Default)]
+pub(crate) struct KeptForReaders {
+    value: OnceCell<Weak<()>>,
+    /// `value`, or a `WeakMap` whose keys keep it alive.
+    root: StrongOptional,
+}
+
+impl KeptForReaders {
+    pub(crate) fn set(&self, global: &JSGlobalObject, value: JSValue) {
+        if value.is_object() {
+            let _ = self.value.set(Weak::create_passive(value, global));
+            self.root(global);
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<JSValue> {
+        self.value.get()?.get()
+    }
+
+    pub(crate) fn root(&self, global: &JSGlobalObject) {
+        if let Some(value) = self.get() {
+            self.root.set(global, value);
+        }
+    }
+
+    pub(crate) fn unroot(&self) {
+        self.root.clear();
+    }
+
+    /// For a `reader` whose collection ends the request: the value may lead to it.
+    pub(crate) fn tie_to(&self, reader: JSValue) {
+        if let (Some(value), Some(root)) = (self.get(), self.root.get()) {
+            // So may a `ShadowRealm`, which a map keeps alive if it is made there.
+            let global = VirtualMachine::get().global();
+            let map = bun_jsc::cpp::Bun__addToWeakMap(global, root, reader, value);
+            self.root.set(global, map);
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        self.value.get().inspect(|value| value.clear());
+        self.root.clear();
+    }
 }
 
 struct TracedFailure {
@@ -66,8 +111,7 @@ impl FetchTrace {
         Ok(Box::new(Self {
             events: RequestTrace::new(wanted & 1 != 0, wanted & 2 != 0),
             publish: Strong::create(publish, global),
-            stores: Weak::default(),
-            root_of_stores: StrongOptional::empty(),
+            stores: Default::default(),
             failure: OnceCell::new(),
         }))
     }
@@ -76,28 +120,6 @@ impl FetchTrace {
         Publisher {
             publish: self.publish.get(),
             stores: self.stores.get().unwrap_or(JSValue::UNDEFINED),
-        }
-    }
-
-    pub(crate) fn capture_stores(&mut self, global: &JSGlobalObject) {
-        let stores = bun_jsc::cpp::Bun__currentAsyncLocalStores(global);
-        if stores.is_object() {
-            self.stores = Weak::create_passive(stores, global);
-            self.root_stores(global);
-        }
-    }
-
-    pub(crate) fn root_stores(&self, global: &JSGlobalObject) {
-        if let Some(stores) = self.stores.get() {
-            self.root_of_stores.set(global, stores);
-        }
-    }
-
-    /// For a `reader` whose collection ends the request: the stores may lead to it.
-    pub(crate) fn tie_stores_to(&self, global: &JSGlobalObject, reader: JSValue) {
-        if let (Some(stores), Some(root)) = (self.stores.get(), self.root_of_stores.get()) {
-            let map = bun_jsc::cpp::Bun__addToWeakMap(global, root, reader, stores);
-            self.root_of_stores.set(global, map);
         }
     }
 
@@ -213,20 +235,22 @@ impl Publisher {
     }
 
     fn call(self, global: &JSGlobalObject, arguments: &[JSValue]) -> JsResult<JSValue> {
-        if self.publish.call_may_have_been_dropped(global) {
-            return Ok(JSValue::UNDEFINED);
-        }
-        // SAFETY: `arguments` is a live slice.
-        unsafe {
-            bun_jsc::cpp::Bun__callInAsyncLocalStores(
-                global,
-                self.publish,
-                self.stores,
-                arguments.as_ptr(),
-                arguments.len(),
-            )
-        }
+        call_in_stores(global, self.publish, self.stores, arguments)
     }
+}
+
+pub(super) fn call_in_stores(
+    global: &JSGlobalObject,
+    function: JSValue,
+    stores: JSValue,
+    arguments: &[JSValue],
+) -> JsResult<JSValue> {
+    if function.call_may_have_been_dropped(global) {
+        return Ok(JSValue::UNDEFINED);
+    }
+    let (first, len) = (arguments.as_ptr(), arguments.len());
+    // SAFETY: `arguments` is a live slice.
+    unsafe { bun_jsc::cpp::Bun__callInAsyncLocalStores(global, function, stores, first, len) }
 }
 
 fn number(event: RequestEvent) -> JSValue {
@@ -288,7 +312,7 @@ fn headers_from_js(global: &JSGlobalObject, fields: JSValue) -> JsResult<Option<
     Ok(Some(headers))
 }
 
-fn bytes_of(text: &BunString) -> Cow<'_, [u8]> {
+pub(super) fn bytes_of(text: &BunString) -> Cow<'_, [u8]> {
     if text.is_utf16() {
         text.utf16().iter().map(|&unit| unit as u8).collect()
     } else {

@@ -912,6 +912,7 @@ impl Request {
         cx: &bun_jsc::JsThread<'_>,
         input: JSValue,
         init: JSValue,
+        dispatcher: &mut Option<JSValue>,
     ) -> JsResult<Request> {
         let global = cx.global();
         if !input.is_cell() {
@@ -946,6 +947,7 @@ impl Request {
         if let (Some(only), None) | (None, Some(only)) = (init, input)
             && let Pristine::Request(request) = Pristine::of(&only)
         {
+            *dispatcher = js::dispatcher_get_cached(only);
             return request.cloned(cx, (!url.is_empty()).then_some(url));
         }
 
@@ -954,6 +956,9 @@ impl Request {
             init,
             input: input.map(request_init::Input::Object),
         };
+
+        *dispatcher =
+            sources.object_member(|object| request_init::dispatcher_member(global, object))?;
 
         let body = sources.object_member(|object| {
             let copy = match Pristine::of(&object) {
@@ -1032,7 +1037,7 @@ impl Request {
         let mut flags = Flags::default();
         if let Some(redirect) = sources.object_member(|object| match Pristine::of(&object) {
             Pristine::Request(request) => Ok(Some(request.flags.redirect)),
-            _ => object.get_optional_enum::<FetchRedirect>(global, "redirect"),
+            _ => request_init::redirect_member(global, object),
         })? {
             flags.redirect = redirect;
         }
@@ -1086,10 +1091,14 @@ impl Request {
         input: JsLocal<'a>,
         init: JsLocal<'a>,
     ) -> JsResult<JsWrapper<'a, Self>> {
-        let request = Self::construct_into(&cx.js_thread(), input.to_js(), init.to_js())?;
+        let (input, init, mut dispatcher) = (input.to_js(), init.to_js(), None);
+        let request = Self::construct_into(&cx.js_thread(), input, init, &mut dispatcher)?;
         let request = RefPtr::new(request);
         let this_value = structure.create(&cx.heap, request);
         this_value.set_js_ref_weak();
+        if let Some(dispatcher) = dispatcher {
+            js::dispatcher_set_cached(this_value.to_js(), cx.global(), dispatcher);
+        }
         let this = Self::wrapped_by(this_value);
         this.check_body_stream_ref(cx.global());
         this.keep_stores_of_signal(this_value.to_js(), cx.global());
@@ -1106,6 +1115,9 @@ impl Request {
         self.throw_if_body_unusable(global_this)?;
         let js_wrapper = RefPtr::new(self.clone(&cx)?).to_js(global_this);
         self.sync_cloned_body_stream_caches(this_value.to_js(), js_wrapper, global_this);
+        if let Some(dispatcher) = js::dispatcher_get_cached(this_value.to_js()) {
+            js::dispatcher_set_cached(js_wrapper, global_this, dispatcher);
+        }
         Ok(js_wrapper)
     }
 

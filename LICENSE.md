@@ -23,7 +23,7 @@ Bun statically links these libraries:
 | [`boringssl`](https://boringssl.googlesource.com/boringssl/) | [several licenses](https://boringssl.googlesource.com/boringssl/+/refs/heads/master/LICENSE) |
 | [`brotli`](https://github.com/google/brotli) (not linked: the Brotli codec is derived from parts of it) | MIT |
 | [`libarchive`](https://github.com/libarchive/libarchive) (not linked: `src/tar` is derived from parts of it) | [several licenses](https://github.com/libarchive/libarchive/blob/master/COPYING) |
-| [`llhttp`](https://github.com/nodejs/llhttp) (not linked: `src/http1` is derived from parts of it) | MIT |
+| [`llhttp`](https://github.com/nodejs/llhttp) (not linked: `src/http1` is derived from parts of it, and `undici` embeds it as WebAssembly) | MIT |
 | [`lol-html`](https://github.com/cloudflare/lol-html/tree/master/c-api) | BSD 3-Clause |
 | [`ls-hpack`](https://github.com/litespeedtech/ls-hpack) (not linked: `src/hpack` is derived from parts of it) | MIT |
 | [`ls-qpack`](https://github.com/litespeedtech/ls-qpack) | MIT |
@@ -108,6 +108,7 @@ For compatibility reasons, the following packages are embedded into Bun's binary
 | [`string_decoder`](https://npmjs.com/package/string_decoder) | MIT |
 | [`timers-browserify`](https://npmjs.com/package/timers-browserify) | MIT |
 | [`tty-browserify`](https://npmjs.com/package/tty-browserify) | MIT |
+| [`undici`](https://npmjs.com/package/undici) | MIT |
 | [`url`](https://npmjs.com/package/url) | MIT |
 | [`util`](https://npmjs.com/package/util) | MIT |
 | [`vm-browserify`](https://npmjs.com/package/vm-browserify) | MIT |

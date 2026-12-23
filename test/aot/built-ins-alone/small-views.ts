@@ -159,6 +159,9 @@ const routes: Record<string, Route[]> = {
   "%NativeZlib%.prototype.writeAllSync": [[view => require("node:zlib").gzipSync(view)]],
   "%NativeBrotli%.prototype.writeAllSync": [[view => require("node:zlib").brotliCompressSync(view)]],
   "%NativeZstd%.prototype.writeAllSync": [[view => require("node:zlib").zstdCompressSync(view)]],
+  "%FetchDispatch%.prototype.data": [
+    [view => fetch("http://a.test", { dispatcher: { dispatch: (_, to) => to.onData(view) } }).catch(() => {})],
+  ],
   "%NodeCryptoBindingCrypto%.pbkdf2Sync": [
     [view => nodeCrypto.pbkdf2Sync(view, eight(), 1, 8, "sha1")],
     [view => nodeCrypto.pbkdf2Sync(eight(), view, 1, 8, "sha1")],
@@ -243,6 +246,7 @@ const notCalled: Record<string, string> = {
   "%CompilerHelpers%.newResponseFromParts": "no name of a program leads to it",
   "native:Bindgen:node_util_binding.bind.ts:diffNumbers": "util.diff() hands it views of its own, never a program's",
   "%NativeFunctions%.Node_util_bindingBindTsDiffNumbers": "util.diff() hands it views of its own, never a program's",
+  "%FetchDispatch%.prototype.toText": "fetch() hands it a view of its own, never a program's",
   "native:Bindgen:node_zip_binding.bind.ts:readIndex": byZip,
   "%NativeFunctions%.Node_zip_bindingBindTsReadIndex": byZip,
   "%ZipMember%.prototype.compressSync": byZip,

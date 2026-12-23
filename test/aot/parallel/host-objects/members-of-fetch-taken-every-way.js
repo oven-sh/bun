@@ -1,5 +1,6 @@
 // fetch.preconnect counts its operands, converts the first to a string and refuses what is no address.
-// STATISTIC: ImageFunctionsEmitted <= 40
+// 28 are the program's. It lets `fetch` out of sight, where it may get a dispatcher, so 28 more are those of internal/fetch_dispatcher.
+// STATISTIC: ImageFunctionsEmitted <= 56
 const refused = call => {
   try {
     call();

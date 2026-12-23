@@ -42,6 +42,7 @@ export interface PartOptions {
   saveProfile?: string;
   /** Leave the source out, as Bun's --no-compile-function-source does. The engine then loads no code from the disk either. */
   noFunctionSource?: boolean;
+  noFunctionNames?: boolean;
   /** The program keeps the rules of `lint/`. Implies a build in parts. */
   sealed?: boolean;
   /** In a sealed program, infer records and embed them. Owned fields do without. */
@@ -263,6 +264,7 @@ export class Front {
       savesProfile: !!options.saveProfile,
       provesAll: this.provesAll,
       checks: !!this.options.check,
+      hidesNames: !!options.noFunctionNames,
       quotes: !options.noFunctionSource || !!options.record,
       without: this.options.without ?? [],
       guesses,

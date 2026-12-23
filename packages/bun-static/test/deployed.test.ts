@@ -113,3 +113,33 @@ describe.concurrent.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a pr
     expect([stdout, exitCode]).toEqual(["16\n", 0]);
   });
 });
+
+test.concurrent.skipIf(!hasTier).each([[[]], [["--sealed"]]])("can be without names %j", async flags => {
+  using cwd = tempDir("bun-static-deployed", {
+    "main.js": `
+      import { EventEmitter } from "node:events";
+      import { unnamedImport } from "./other.js";
+      async function unnamedFunction(unnamedParameter) {
+        await unnamedParameter;
+        return new Error().stack;
+      }
+      class UnnamedClass extends EventEmitter {
+        #unnamedField = 1;
+        #unnamedMethod() { return this.#unnamedField; }
+        method() { return this.#unnamedMethod; }
+      }
+      const unnamedArrow = async () => (await unnamedFunction()) + 1, o = new UnnamedClass();
+      const all = [unnamedFunction, UnnamedClass, unnamedArrow, unnamedImport, o.method, o.method(), require("./old.cjs")];
+      console.log([...all, EventEmitter].map(f => f.name).join(), o, await unnamedArrow());
+      try { UnnamedClass(); } catch (error) { console.log(error.message); }`,
+    "other.js": "function unnamedFunction() {} export function* unnamedImport() { yield unnamedFunction; }",
+    "old.cjs": "module.exports = function unnamedExport() {};",
+  });
+  const cmd = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.js", "-o", "main", "--no-function-names", ...flags];
+  expect(await run(cwd, cmd)).toMatchObject({ exitCode: 0 });
+  const names = /[uU]nnamed(Import|Function|Parameter|Class|Field|Method|Arrow|Export)/g;
+  expect(readFileSync(join(String(cwd), "main"), "latin1").match(names)).toBeNull();
+  const { stdout, exitCode } = await run(cwd, ["./main"]);
+  expect(stdout).toStartWith(",,,,,,,EventEmitter ");
+  expect([stdout.match(names), exitCode]).toEqual([null, 0]);
+});

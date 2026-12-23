@@ -129,6 +129,7 @@ export interface Setup {
   checks: boolean;
   /** Whether a note says where its call is in the source. */
   quotes: boolean;
+  hidesNames: boolean;
   without: string[];
 }
 /** For a `PartInfo` of parts.h. */
@@ -300,6 +301,7 @@ function describe(flow: Flow) {
     turn: profile?.turnOf(idOf(fn)) ?? 0,
     named: profile?.namedGroupOf(idOf(fn)) ?? UNUSED,
   };
+  if (flow.lowering.part.hidesNames) return { description, name: (description.owner.name = "") };
   const symbol = fn.node.parent?.value === fn.node && symbolOfMethod(fn.node.parent);
   if (symbol) return { description, name: `[${symbol.description}]` };
   return { description, name: fn.node.shownName ?? prefixOfName(fn.classNode ?? fn.node) + fn.name };
@@ -341,6 +343,7 @@ function load(start: number, end: number) {
     watched: new Map(),
     exposed: new Set([main, ...roots.flatMap(n => (own.has(idOf(n.fn)) ? [] : n.fn))]),
     hidden: new Set(),
+    hidesNames: setup.hidesNames && !isSystem,
     showsPrivate: setup.showsPrivate,
     seesDeaths: setup.seesDeaths,
     // An owned struct cannot have a second reference.

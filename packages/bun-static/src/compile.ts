@@ -377,7 +377,12 @@ export async function compileProgram(entry: string, signatures: string, options:
   let reason = "it was asked for";
   const [made, script] = [{}, EMBEDDED + options.script];
   const movesCode = namesForEngine(signatures).length > 0;
-  const wantsParts = options.record || options.profile || options.sealed || options.without?.includes("inference");
+  const wantsParts =
+    options.noFunctionNames ||
+    options.record ||
+    options.profile ||
+    options.sealed ||
+    options.without?.includes("inference");
   if (wantsParts && (options.strict || movesCode))
     throw new Error("a build in parts can be neither strict nor have aot rules");
   const wantsClosed = options.strict || signatures || options.without?.includes("parts") || refusesSystem(options);

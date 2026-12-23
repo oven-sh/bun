@@ -167,6 +167,8 @@ export interface Part {
   /** For records/: the functions that other parts or the runtime may call, and the links of the variables that those cannot name. */
   exposed: Set<Fn>;
   hidden: Set<string>;
+  /** For --no-function-names. */
+  hidesNames: boolean;
   /** Bun.deepMatch reads private fields. */
   showsPrivate: boolean;
   /** The program can tell when an object is collected. */
@@ -602,7 +604,7 @@ export class PartLowering extends OpenLowering {
     else this.#incoming = params.map((p, n) => this.emit(p === rest ? "rest" : "argument", [], n));
     if (fn.classNode)
       this.if(this.is(this.emit("target"), "undefined"), () =>
-        this.helper("throwNeedsNewFor", this.const(fn.classNode.id ? fn.name : "")),
+        this.helper("throwNeedsNewFor", this.const(fn.classNode.id && !this.part.hidesNames ? fn.name : "")),
       );
     this.receiver = this.checkThis();
     if (this.#coerces) {

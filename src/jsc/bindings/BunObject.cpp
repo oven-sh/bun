@@ -372,12 +372,14 @@ static JSValue createBunShell(VM& vm, Zig::GlobalObject* globalObject)
 {
     JSFunction* createParsedShellScript = JSFunction::create(vm, globalObject, 2, "createParsedShellScript"_s, JSC::removableFunction<Bun::Feature::Shell, JSC::RemovedFeatureStub::Throw, Bun::Bindgen::Generated::ParsedShellScript::jsCreateParsedShellScript>(), ImplementationVisibility::Private, NoIntrinsic);
     JSFunction* createShellInterpreterFunction = JSFunction::create(vm, globalObject, 1, "createShellInterpreter"_s, JSC::removableFunction<Bun::Feature::Shell, JSC::RemovedFeatureStub::Throw, Bun::Bindgen::Generated::Interpreter::jsCreateShellInterpreter>(), ImplementationVisibility::Private, NoIntrinsic);
+    JSFunction* createShellRaw = JSFunction::create(vm, globalObject, 1, "createShellRaw"_s, JSC::removableFunction<Bun::Feature::Shell, JSC::RemovedFeatureStub::Throw, Bun::Bindgen::Generated::ParsedShellScript::jsCreateShellRaw>(), ImplementationVisibility::Private, NoIntrinsic);
     JSC::JSFunction* createShellFn = JSC::JSFunction::create(vm, globalObject, shellCreateBunShellTemplateFunctionCodeGenerator(vm), globalObject);
 
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto args = JSC::MarkedArgumentBuffer();
     args.append(createShellInterpreterFunction);
     args.append(createParsedShellScript);
+    args.append(createShellRaw);
     JSC::JSValue shell = JSC::call(globalObject, createShellFn, args, "BunShell"_s);
 #if ENABLE(AOT)
     // An executable of a program that never names `Bun.$` has no code for the function. It reads `process.env` when it runs, so that read is made here.

@@ -1080,7 +1080,7 @@ describe("parse shell invalid input", () => {
         const depth = 20000;
         const src = "if true; then ".repeat(depth) + "echo x" + "; fi".repeat(depth);
         try {
-          Bun.$\`\${{ raw: src }}\`;
+          Bun.$\`\${Bun.$.raw(src)}\`;
           console.log("parsed");
         } catch (e) {
           console.log("error:", e.message);
@@ -1105,7 +1105,7 @@ describe("parse shell invalid input", () => {
         `
         const { parse } = require("bun:internal-for-testing").shellInternals;
         try {
-          parse\`\${{ raw: Buffer.alloc(${isDebug || isASAN ? 200_000 : 1_000_000} * 5, "a && ").toString() + "a" }}\`;
+          parse\`\${Bun.$.raw(Buffer.alloc(${isDebug || isASAN ? 200_000 : 1_000_000} * 5, "a && ").toString() + "a")}\`;
           console.log("printed");
         } catch (e) {
           console.log(e.name);

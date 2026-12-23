@@ -215,7 +215,14 @@ describe.each([
   const expectAll = (rows: Row[], outcome: object) =>
     Object.fromEntries(rows.map(row => [JSON.stringify(row), outcome]));
 
+  function trustLocalhost() {
+    const previous = tls.getCACertificates("default");
+    tls.setDefaultCACertificates([localhostTls.cert]);
+    return { [Symbol.dispose]: () => tls.setDefaultCACertificates(previous) };
+  }
+
   test("the host name is sent as SNI", async () => {
+    using _ = trustLocalhost();
     const rows: Row[] = [
       ["", { tls: true }],
       ["", { tls: {} }],

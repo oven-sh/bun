@@ -137,4 +137,4 @@ pub(crate) use shell_body::ShellErr;
 
 pub(crate) type Result<T, E = ShellErr> = core::result::Result<T, E>;
 
-pub(crate) use parsed_shell_script::ParsedShellScript;
+pub(crate) use parsed_shell_script::{ParsedShellScript, ShellRaw};

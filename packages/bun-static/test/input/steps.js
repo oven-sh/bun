@@ -18,12 +18,18 @@ async function print(chunks) {
 /** A line for another process. The program has time to take it first. */
 const TYPE_AND_READ = "echo theirs >&3; sleep 0.3; echo child: $(timeout --foreground 2 head -n 1)";
 const shell = (start, script) => start("sh", ["-c", script], { stdio: [0, 1, 2, 3] });
+const afterTicks = (count, f) => (count ? process.nextTick(afterTicks, count - 1, f) : f());
 const onKeys = chunk => log("keys", shown(chunk));
 function onReadable() {
   for (let chunk; (chunk = process.stdin.read());) onKeys(chunk);
 }
 /** The next step does not wait for these. */
 const readers = {
+  async crossWatchedSlice() {
+    const slice = Bun.stdin.slice(2).stream();
+    finished(slice, () => {});
+    return new Function("x", "/* bun:jsc */ return Bun.write('/dev/null', x)")(slice);
+  },
   read: async () => shown((await (reader ??= stream().getReader()).read()).value),
   cancel: () => (reader ?? stream()).cancel(),
   chunks: () => print(stream()),
@@ -73,6 +79,13 @@ const steps = {
     process.kill(process.pid, "SIGSTOP");
     return continued.then(() => clearTimeout(timer));
   },
+  /** As a consumer that cannot keep up. */
+  stutter: () => process.stdin.on("data", () => (process.stdin.pause(), afterTicks(3, () => process.stdin.resume()))),
+  largest() {
+    let most = 0;
+    process.stdin.on("data", chunk => (most = Math.max(most, chunk.length))).on("end", () => log(most));
+  },
+  exit: () => process.exit(),
   deafen: () => process.stdin.setRawMode(false).off("data", onKeys).unref(),
   /** Nothing but a read keeps the process alive until then. */
   feedLater: () => setTimeout(steps.feed, 50).unref(),

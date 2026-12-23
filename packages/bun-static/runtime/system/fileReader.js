@@ -54,7 +54,7 @@ class FileReader {
   #size = 0;
   #limit = Infinity;
   #toSkip = 0;
-  /** A file that Bun gives in one chunk comes in one. The rest of a larger one comes in smaller chunks, which takes far less memory. */
+  /** A file that Bun gives in one chunk comes in one. A larger one comes in smaller chunks, which takes far less memory. */
   #chunkSize = SCRATCH;
   #flow = NOT_STARTED;
   /** By the flow, or because it has buffered enough. */
@@ -105,7 +105,7 @@ class FileReader {
     else if (kind === S_IFIFO || this.#isTerminal || (isNonblocking && this.#canBePolled()))
       this.#type = isNonblocking ? NONBLOCKING_PIPE : PIPE;
     this.#size = size;
-    if (this.#type === FILE && !size) this.#chunkSize = USUAL_PIPE;
+    if (this.#type === FILE && (!size || size > SCRATCH)) this.#chunkSize = USUAL_PIPE;
     [this.#at, this.#toSkip, this.#limit] = this.#feed.extent(this.#type === FILE);
     this.#flow = FLOWING;
     if (this.#limit) this.#arm();
@@ -120,7 +120,7 @@ class FileReader {
     if (this.#isTerminal) $prelude.askForKeys();
     let bytes = this.drain();
     if (!bytes && !this.isDone && !this.#isArmed && this.#flow !== PAUSED) {
-      if (this.#type === FILE && ++pullsOfFiles > READS_PER_TURN) return this.#pullLater(view, closer);
+      if (this.#mustYield()) return this.#pullLater(view, closer);
       this.#isDrained && !view ? this.#arm() : (bytes = this.#readForPull(size));
       this.#isDrained = false;
     }
@@ -131,11 +131,20 @@ class FileReader {
     throw ((this.#error = undefined), error);
   }
   /** A file never makes it wait, and may be endless. Timers and other input get their turn in between. */
+  #mustYield() {
+    return this.#type === FILE && ++pullsOfFiles > READS_PER_TURN;
+  }
+  /** Calls it unless the pull that waits has been answered or paused by then. */
+  #afterTurn(f) {
+    const pending = this.#pending;
+    $prelude.soon(() => {
+      pullsOfFiles = 0;
+      if (this.#pending === pending && !this.isDone && this.#flow !== PAUSED) f();
+    });
+  }
   #pullLater(view, closer) {
     const pending = (this.#pending = new Deferred());
-    pullsOfFiles = 0;
-    $prelude.soon(() => {
-      if (this.#pending !== pending || this.isDone || this.#flow === PAUSED) return;
+    this.#afterTurn(() => {
       try {
         this.#takePending().resolve(this.pull(view, closer));
       } catch (error) {
@@ -178,6 +187,7 @@ class FileReader {
     if (!flows) return this.#pause();
     this.#isPaused = false;
     if (this.isDone || this.#isArmed || this.#hasFailed) return;
+    if (this.#mustYield()) return void (this.#pending && this.#afterTurn(() => this.#readChunks(0, false)));
     const events = this.#type === PIPE && this.#limit ? $sys.inputEvents(this.#fd) : undefined;
     events === 0 ? this.#arm() : this.#readChunks(events ?? 0, false);
   }
@@ -316,13 +326,14 @@ class FileReader {
   #readChunks(events, isInEvent) {
     const isPipe = this.#type === PIPE;
     for (let isReady = events > 0; ;) {
+      const most = this.#type === FILE ? this.#chunkSize : SCRATCH;
       let bytes, reason;
       do {
-        const result = this.#readOnce(SCRATCH - (bytes?.length ?? 0), isReady);
+        const result = this.#readOnce(most - (bytes?.length ?? 0), isReady);
         isReady = isPipe;
         if (typeof result === "number") reason = result;
         else [bytes, reason] = [bytes ? joinOwned([bytes, result]) : result, this.#limit ? undefined : END];
-      } while (reason === undefined && !isPipe && bytes.length < SCRATCH / 2);
+      } while (reason === undefined && !isPipe && bytes.length < most / 2);
       // A pull that the last chunk causes has to find it done.
       if (reason === END) this.#close();
       bytes &&= this.#withoutSkipped(bytes);

@@ -377,9 +377,13 @@ function stepInStream(next, source) {
 }
 /** See "#callWithChunk" in lower.ts. */
 const takesCopy = (f, self, bytes, isNew) =>
-  $is(f, "host") && $is(self, "host") && isNew && $is(bytes, "typed") && bytes.length <= 1000 && !bytes.$$buffer &&
-  // In a closed program, one that comes back as a handle and stays takes more than one that was shared.
-  (__open || !$c_host_has_crumbs());
+  $is(f, "host") &&
+  $is(self, "host") &&
+  isNew &&
+  $is(bytes, "typed") &&
+  bytes.length <= 1000 &&
+  !bytes.$$buffer &&
+  $c_host_takes_copy(bytes.length | 0, +__open);
 /** Inference only expects the kinds that have gone to come back. */
 let copiesBytes = false;
 let copiesBuffers = false;
@@ -395,7 +399,7 @@ function callWithCopy(f, self, bytes, isBuffer) {
   "use shared";
   if (!$is(f, "host") || !$is(self, "host") || !$is(bytes, "typed")) return;
   isBuffer ? (copiesBuffers = true) : (copiesBytes = true);
-  (giveContext(), $c_host_text("call"), $c_host_number(Tag.HOST), $c_host_number(idOf(f)));
+  ($c_host_text("call"), $c_host_number(Tag.HOST), $c_host_number(idOf(f)));
   ($c_host_number(Tag.HOST), $c_host_number(idOf(self)));
   ($c_host_number(Tag.BYTES), $c_host_number(+isBuffer), $c_host_number(idOf(self)), $c_host_bytes(bytes));
   return awaitEngine();

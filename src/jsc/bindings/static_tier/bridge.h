@@ -148,9 +148,9 @@ struct Bridge {
   JSC::NativeExecutable* reactor { nullptr };
   // See stepping.h.
   JSObject *watchers[3] {}, *step_in_form { nullptr };
-  u64 form_entries { 0 }, most_form_entries { 0 }, crumbs { 0 };
+  u64 form_entries { 0 }, most_form_entries { 0 }, crumbs { 0 }, chunks_to_share { 0 };
   // A chunk that has crossed as a copy and has had no handle since, and what it was given to. The engine's next collection ends it.
-  struct Copy { JSObject *view, *entrance; u32 version; B goes_back; }* copies { nullptr };
+  struct Copy { JSObject *view, *entrance; u32 version; B goes_back; } *copies { nullptr }, latest_copy {};
   u64 round { 1 }, depth { 0 }, weight { 0 }, limit { 0 }, page_limit { next_page_limit() };
   Lock lock;
   // The strings and buffers whose bytes the engine uses.

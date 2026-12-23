@@ -9,16 +9,27 @@ INLINE JSValue item_of_step(JSValue step) {
 }
 
 // A chunk that has crossed as a copy comes back as one, if nothing but the program can have got it.
-constexpr u64 COPIES = 1021;
-INLINE Bridge::Copy& place_of_copy(JSObject* o) { return BRIDGE.copies[(u64)o / 16 % COPIES]; }
+constexpr u64 COPIES = 1021, FOLLOWERS = 251;
+INLINE Bridge::Copy& place_of_copy(JSObject* o) { return BRIDGE.copies[o->type() == JSC::Uint8ArrayType ? (u64)o / 16 % COPIES : COPIES + (u64)o / 16 % FOLLOWERS]; }
 INLINE u32 version_of_engine(void) { return BRIDGE.realm->vm().heap.objectSpace().newlyAllocatedVersion(); }
 static void note_copy(JSObject* view, JSObject* entrance) {
-  if (UNLIKELY(!BRIDGE.copies)) BRIDGE.copies = new Bridge::Copy[COPIES] {};
-  place_of_copy(view) = { view, entrance, version_of_engine(), false };
+  if (UNLIKELY(!BRIDGE.copies)) BRIDGE.copies = new Bridge::Copy[COPIES + FOLLOWERS] {};
+  BRIDGE.latest_copy = place_of_copy(view) = { view, entrance, version_of_engine(), false };
 }
+// To read a longer chunk through a handle takes more time than to share it. So for each that comes back as one, some more are shared.
+constexpr u64 SHORT_CHUNK = 64;
+INLINE void note_handle_of_copy(JSObject* o) {
+  if (bytes_behind(o) > SHORT_CHUNK && BRIDGE.chunks_to_share < 1 << 18) BRIDGE.chunks_to_share += 32;
+}
+static B host_takes_copy(u64 length, u64 is_open) {
+  if (length > SHORT_CHUNK && BRIDGE.chunks_to_share) return BRIDGE.chunks_to_share--, false;
+  // In a closed program, a handle that stays takes more memory than a chunk that was shared.
+  return is_open || BRIDGE.crumbs < 4096;
+}
+INLINE B is_like_copy(JSObject* o) { return o->type() == JSC::Uint8ArrayType && static_cast<JSC::JSUint8Array*>(o)->mode() == JSC::FastTypedArray; }
 INLINE Bridge::Copy* copy_of(JSObject* o) {
-  auto* copy = o && o->type() == JSC::Uint8ArrayType ? &place_of_copy(o) : nullptr;
-  return copy && copy->view == o && copy->version == version_of_engine() ? copy : nullptr;
+  auto& copy = place_of_copy(o);
+  return copy.view == o && copy.version == version_of_engine() ? &copy : nullptr;
 }
 // Past pipes, the one reader that gets the chunks of a controller or a writer, or the controller that a function of the program gets with them.
 static JSObject* consumer_of(JSObject* entrance) {
@@ -49,28 +60,28 @@ static JSObject* consumer_of(JSObject* entrance) {
 }
 // Comes before the message that has the chunk.
 static void offer_copy(JSValue chunk, JSValue consumer) {
-  auto* copy = copy_of(chunk.getObject());
-  if (!copy || !consumer.isObject() || BRIDGE.runs_code) return;
+  JSObject* o = chunk.getObject();
+  if (!o || !is_like_copy(o) || !consumer.isObject()) return;
   auto* iterator = dynamicDowncast<WebCore::JSReadableStreamAsyncIterator>(consumer);
-  JSObject* only = consumer_of(copy->entrance);
-  copy->goes_back = only && only == (iterator ? iterator->m_reader.get() : JSC::asObject(consumer));
+  auto leads_there = [&](Bridge::Copy& copy) {
+    JSObject* only = consumer_of(copy.entrance);
+    return only && only == (iterator ? iterator->m_reader.get() : JSC::asObject(consumer));
+  };
+  if (auto* copy = copy_of(o)) copy->goes_back = !BRIDGE.runs_code && leads_there(*copy);
+  // The queue may be too long for the table.
+  else if (BRIDGE.latest_copy.version == version_of_engine() && leads_there(BRIDGE.latest_copy)) note_handle_of_copy(o);
 }
 static B put_copy(JSObject* o) {
-  auto* copy = copy_of(o);
+  auto* copy = is_like_copy(o) ? copy_of(o) : nullptr;
+  if (!copy) return false;
+  if (!std::exchange(*copy, {}).goes_back) return note_handle_of_copy(o), false;
   auto* view = static_cast<JSC::JSUint8Array*>(o);
-  if (!copy || !std::exchange(*copy, {}).goes_back || view->mode() != JSC::FastTypedArray) return false;
   put(Tag::Bytes), put(view->length()), put(o->structure() != BRIDGE.realm->typedArrayStructureConcurrently(JSC::TypeUint8, false));
   // The engine does not run until the program has read it.
   return BRIDGE.incoming.append(Bridge::Item { (f64)view->length(), (P)view->vector() }), true;
 }
-// Whether the program keeps very many handles of chunks.
-static B host_has_crumbs(void) { return BRIDGE.crumbs > 4096; }
-
 // In an open program, the source is its own follower. That of another follower is noted like a copy.
-INLINE JSObject* source_of_step(JSObject* follower) {
-  auto& noted = place_of_copy(follower);
-  return noted.view == follower && noted.version == version_of_engine() ? noted.entrance : follower;
-}
+INLINE JSObject* source_of_step(JSObject* follower) { return copy_of(follower) ? copy_of(follower)->entrance : follower; }
 
 enum class Watched { Value, Gift, Step };
 // Takes the value and the follower. For a step that goes on, the program gets 1 in place of true, and only the item.
@@ -109,7 +120,7 @@ static JSValue advance_stream(JSValue follower, JSValue next, JSValue source) {
   auto scope = DECLARE_THROW_SCOPE(BRIDGE.realm->vm());
   JSValue promise = JSC::call(BRIDGE.realm, next, JSC::getCallData(next), source, JSC::ArgList());
   RETURN_IF_EXCEPTION(scope, {});
-  if (BRIDGE.copies && follower != source) note_copy(JSC::asObject(follower), JSC::asObject(source));
+  if (BRIDGE.copies && follower != source) place_of_copy(JSC::asObject(follower)) = { JSC::asObject(follower), JSC::asObject(source), version_of_engine(), false };
   RELEASE_AND_RETURN(scope, watch_as<Watched::Step>(promise, follower));
 }
 // Whether it is the "next" of a stream's iterator or the "read" of its reader. Nothing else gets their promises and results.

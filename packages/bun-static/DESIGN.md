@@ -906,6 +906,7 @@ A peer decides how many chunks a body has, and how many entries a form (`steppin
 - **A step of a stream** is one request and one callback, if only `for await` or, outside of parts, `await reader.read()` gets its promise. The promise and the result are static, so only the chunk has a handle.
 - **A step of a form** runs no code, so most need no request. In an open program, neither does waiting for a pending promise.
 - **A new chunk** of up to 1000 bytes crosses as a copy, if the argument of `enqueue` or `write` is itself the call of the built-in that makes it. Any other view shares its bytes, which takes two wrappers.
+- **Such a chunk comes back as a copy** if the pipes from where it went in lead only to the step or the callback that gets it. Otherwise it gets a handle, and later chunks are shared again if they are long or, in a closed program, kept.
 - **Small views among very many handles** weigh next to nothing, and the search for cycles leaves them out.
 
 ### Many handles

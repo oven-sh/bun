@@ -292,7 +292,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_take_more: native("i", VOID),
   host_read_result: native("i", T.make(T.BOOL)),
   host_watch: native("i", T.make(T.BOOL)),
-  host_has_crumbs: native("", T.make(T.BOOL)),
+  host_takes_copy: native("ii", T.make(T.BOOL)),
   host_is_stream_step: native("ii", T.make(T.BOOL)),
   host_is_usual_iterator: native("i", T.make(T.BOOL)),
   host_is_form_step: native("i", T.make(T.BOOL)),

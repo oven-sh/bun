@@ -133,7 +133,7 @@ test("lambda HTTP events cannot override the request authority", async () => {
   expect(v1Url.pathname).toBe("//attacker.example/reset");
 });
 
-test.each([
+test.concurrent.each([
   ["the handler", {}, "Bun.FileDoesNotExist"],
   ["a file that the handler imports", { "handler.ts": `import "./missing";` }, "Bun.InitError"],
 ])("reports that %s is missing", async (_, files, type) => {

@@ -88,16 +88,17 @@ constexpr u32 MAX_LATE_KEYS = 128;
 // For how many of so many values a new record has room in its own cell. "follow" in json.h needs as many as it has read.
 INLINE u32 room_for_record(u64 count) { return count <= MAX_LATE_KEYS ? count : 96; }
 PROCESS_VARIABLES
-static u32 bytes_of_late_shapes;
-// A step takes a vote from another that has the same entry, so those that never come again do not add up.
+static u32 bytes_of_late_shapes, bytes_of_free_shapes;
+// A step takes a vote from another if both of its entries are taken, so those that never come again do not add up. With one entry, two steps could block each other for good.
 // Neither half is large enough to look like an address.
 static struct { u32 step, count; } votes_for_steps[256];
 KEPT_VARIABLES
-static void charge_for_shape(u64 bytes) { bytes_of_late_shapes += bytes; }
+// A heap that fills up gets some for free.
+static void charge_for_shape(u64 bytes) { (is_frugal && bytes_of_free_shapes < i64_min(state.used_pages * PAGE / 256, 2 << 20) ? bytes_of_free_shapes : bytes_of_late_shapes) += bytes; }
 INLINE B earns_shape(Shape* from, Key key, u32 flags) {
   if (from->count >= MAX_LATE_KEYS && flags != GAP && (from->has_heap_keys || key_on_heap(key))) return false;
   u32 step = ((P_R((P)from) + flags) * 0x85ebca6b + entry_hash(key)) * 0x9e3779b1 >> 4, doublings = bytes_of_late_shapes / BYTES_PER_DOUBLING;
-  auto& votes = votes_for_steps[step >> 20];
+  auto &first = votes_for_steps[step >> 20], &second = votes_for_steps[step >> 12 & 255], &votes = first.step == step || (second.step != step && !first.count) ? first : second;
   if (votes.step != step && votes.count) return votes.count--, false;
   // Where a step has only just been granted, the next one is most likely as regular.
   u32 price = STRESSING ? 1 + step % 2 : is_late(from) && !from->index ? FIRST_PRICE / 8 : FIRST_PRICE;

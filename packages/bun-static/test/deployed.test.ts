@@ -98,6 +98,12 @@ describe.concurrent.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a pr
       }
     });
 
+  test.skipIf(!Bun.which("strace") || !Bun.which("patchelf"))("starts through ld.so if no mapping may move", async () => {
+    using cwd = await build("console.log(process.argv[2]);");
+    const script = "strace -o /dev/null -e inject=mremap:error=EPERM $(patchelf --print-interpreter main) ./main a";
+    expect(await run(cwd, ["sh", "-c", script])).toEqual({ stdout: "a\n", stderr: "", exitCode: 0 });
+  });
+
   test("keeps its data out of the trace of its requests", async () => {
     using cwd = await build(`
       const [text, digits] = process.argv.slice(2), o = new HTMLRewriter();

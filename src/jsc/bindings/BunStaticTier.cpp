@@ -384,6 +384,15 @@ static bool isHeaderOfImage(const Program& header, i64 size)
 
 // The image as the system has loaded it with the executable. It is for when the file cannot be read, since not every sandbox can move a mapping.
 static std::span<char> loaded;
+RARE bool canMoveMappings()
+{
+    SetForScope keeps(errno, +errno);
+    P room = (P)mmap(0, 2 * SEGMENT, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (room == MAP_FAILED)
+        return false;
+    bool hasMoved = mremap(room + SEGMENT, SEGMENT, SEGMENT, MREMAP_MAYMOVE | MREMAP_FIXED, room) == room;
+    return munmap(room, hasMoved ? SEGMENT : 2 * SEGMENT), hasMoved;
+}
 RARE bool moveLoadedImage(Program& header)
 {
     // The file may have been cut short.
@@ -405,7 +414,7 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
     if (getpagesize() > MAX_SYSTEM_PAGE)
         return "the page size of this kernel is too large";
     int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0 && loaded.empty())
+    if (fd < 0 && (loaded.empty() || !canMoveMappings()))
         return strerror(errno);
     Program header;
     bool isValid = pread(fd, &header, sizeof header, offset + HEADER_OFFSET) == sizeof header && isHeaderOfImage(header, lseek(fd, 0, SEEK_END) - offset);
@@ -417,7 +426,8 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
         && mmap((P)CODE, header.code_size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, offset + SEGMENT + header.data_size) != MAP_FAILED
         && (!header.notes_size || (notes = (u8*)map_askew(fd, offset + SEGMENT + header.data_size + header.code_size, header.notes_size + header.prebuilt_size)) != MAP_FAILED)
         && (!header.heap_size || mmap((P)HEAP, header.heap_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + header.heap_offset) != MAP_FAILED);
-    if (!isValid && !loaded.empty())
+    // Otherwise another path may lead to the file.
+    if (!isValid && !loaded.empty() && canMoveMappings())
         isMapped = moveLoadedImage(header), ahead.file = 0;
     const char* failure = isMapped ? nullptr : explainRefusal(errno);
     close(fd);

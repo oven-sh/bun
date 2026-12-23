@@ -1611,6 +1611,11 @@ implement(TypedArray.prototype, {
 
 const NO_TABLE = new Int32Array(0);
 const NO_SERIALS = new Float64Array(0);
+/** So many need no table, until one is deleted. */
+const FEW_KEYS = 4;
+/** A table is a little quicker to search, so the first maps of a program get one anyway. */
+let spareTables = 2 ** 14;
+const takeSpareTable = () => spareTables > 0 && ((spareTables = (spareTables - 1) | 0), true);
 function initializeTable() {
   this.$$keys = [];
   this.$$table = NO_TABLE;
@@ -1676,7 +1681,7 @@ const tableMethods = {
     const size = this.$$size;
     // As in tables.h. Bun's tables end earlier.
     if (size > 7 * 2 ** 23) refuseLength(0, "");
-    const buckets = 1 << (32 - $c_num_clz((size + (size >> 1)) | (size ? 15 : 3)));
+    const buckets = 1 << (32 - $c_num_clz((size + (size >> 1)) | (size >= (this.$$buckets ? 1 : FEW_KEYS) ? 15 : 3)));
     const old = this.$$table;
     const before = bucketsOf(old);
     const table = buckets === before ? old : new Int32Array(3 * buckets + (old.length & 1));
@@ -1707,7 +1712,11 @@ const tableMethods = {
   $$find(key, hash) {
     "use shared";
     if (!this.$$table.length) {
-      if (!this.$$unhashed) return -1;
+      if (!this.$$unhashed) {
+        const keys = this.$$keys;
+        for (let i = 0; i < keys.length; i++) if (sameValueZero($at(keys, i), key)) return i;
+        return -1;
+      }
       this.$$rehash();
     }
     const table = this.$$table;
@@ -1722,10 +1731,10 @@ const tableMethods = {
   $$insert(key, hash, misses) {
     "use shared";
     const keys = this.$$keys;
-    if (keys.length >= this.$$buckets) this.$$rehash();
+    if (keys.length >= this.$$buckets && (keys.length >= FEW_KEYS || takeSpareTable())) this.$$rehash();
     if (mayNeedSecret(key) && misses <= ~MAX_CHAIN) hash = useSecret(this, key);
     const table = this.$$table;
-    link(table, bucketsOf(table), keys.length, hash);
+    if (table.length) link(table, bucketsOf(table), keys.length, hash);
     $push(keys, typeof key === "number" ? key + 0 : key);
     this.$$size = (this.$$size + 1) & 536870911;
   },
@@ -1806,10 +1815,10 @@ function copiesTable(to, from, C) {
     from[Symbol.iterator] !== C.prototype[Symbol.iterator]
   )
     return false;
-  if (!from.$$buckets || from.$$size !== from.$$keys.length) return false;
+  if ((!from.$$buckets && from.$$size > FEW_KEYS) || from.$$size !== from.$$keys.length) return false;
   append(to.$$keys, from.$$keys);
   if (C === Map) append(to.$$values, from.$$values);
-  to.$$table = new Int32Array(from.$$table);
+  if (from.$$buckets) to.$$table = new Int32Array(from.$$table);
   to.$$buckets = from.$$buckets;
   to.$$size = from.$$size;
   return true;
@@ -1835,6 +1844,7 @@ for (const proto of [Map.prototype, Set.prototype]) {
     delete(key) {
       const i = __open ? findKey(this, key) : this.$$find(key, hashOf(key));
       if (i < 0) return false;
+      if (!this.$$buckets) this.$$rehash();
       unlink(this.$$table, this.$$buckets, i);
       this.$$size = (this.$$size - 1) & 536870911;
       $clear(this.$$keys, i);

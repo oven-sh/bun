@@ -29,11 +29,21 @@ INLINE i64 search_chain(const ChainedTable* t, u32 hash, auto is_key) {
 OUTLINE i64 search_chain_by_content(const ChainedTable* t, V key) {
   return search_chain(t, table_hash(key), [=](V other) { return is_plainly_same(key, other) || (V_is_ref(other) && dyn_same_text(V_P(key), V_P(other))); });
 }
+constexpr u32 FEW_KEYS = 4;
+OUTLINE i64 search_few(V keys, V key) {
+  if (LEN(keys) > FEW_KEYS) return ~MAX_CHAIN;
+  for (u32 n = 0; n < LEN(keys); n++) if (ELEMENT(keys, n) == key) return n;
+  if (V_is_number(key)) for (u32 n = 0; n < LEN(keys); n++) if (normal_key(ELEMENT(keys, n)) == normal_key(key)) return n;
+  if (has_content(key))
+    for (u32 n = 0, hash = table_hash(key); n < LEN(keys); n++)
+      if (V other = ELEMENT(keys, n); has_content(other) && table_hash(other) == hash && dyn_same_text(V_P(key), V_P(other))) return n;
+  return -1;
+}
 static i64 dyn_find_key(V o, V key) {
   const ChainedTable* t = chained_table(o);
   if (UNLIKELY(!t)) return ~MAX_CHAIN;
-  // One from the build has entries and no table, which "$$find" makes. The caller may go on to use that.
-  if (UNLIKELY(!LEN(t->table))) return LEN(t->keys) ? ~MAX_CHAIN : -1;
+  // One from the build may have many entries and no table, which "$$find" makes.
+  if (UNLIKELY(!LEN(t->table))) return LEN(t->keys) ? search_few(t->keys, key) : -1;
   // A deleted entry has undefined.
   if (recent_position < LEN(t->keys) && ELEMENT(t->keys, recent_position) == key && key) return recent_position;
   if (has_content(key)) return search_chain_by_content(t, key);

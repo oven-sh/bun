@@ -219,6 +219,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   str_collate: native("ssi", T.int(-1, 2)),
   str_graphemes: native("sii", OPTIONAL_STRING),
   str_grapheme_start: native("si", POSITION),
+  sys_has_usual_locale: native("", T.make(T.BOOL)),
   sys_zone_name: native("d", OPTIONAL_STRING),
   sys_zone_offset_anywhen: native("di", DOUBLE),
   native_number: native("id", VOID),

@@ -33,9 +33,9 @@ function matchOf(tag, isForCollation) {
 }
 const isEnglish = tag => tag === "en" || tag === "en-US";
 function localeFor(given, isForCollation) {
-  if (given === undefined || isEnglish(given)) return given ?? "en-US";
+  if (given === undefined || isEnglish(given)) return given ?? $prelude.usualLocale();
   const found = tagsIn(given)?.map(tag => (isEnglish(tag) ? tag : matchOf(tag, isForCollation)));
-  return found && (found.find(Boolean) ?? "en-US");
+  return found && (found.find(Boolean) ?? $prelude.usualLocale());
 }
 function supportedLocales(given, options) {
   const tags = tagsIn(given)?.map(canonicalLocale);

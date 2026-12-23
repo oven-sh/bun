@@ -3,7 +3,8 @@
 
 INLINE B is_word(V v, std::string_view word) { return is_text(v) && LEN(v) == word.size() && !IS_WIDE(v) && same_bytes(DATA(v), word.data(), word.size()); }
 // As "localeFor" of intl.js.
-INLINE B is_american(V locales) { return !locales || is_word(locales, "en-US") || is_word(locales, "en"); }
+static B sys_has_usual_locale(void);
+INLINE B is_american(V locales) { return !locales ? sys_has_usual_locale() : is_word(locales, "en-US") || is_word(locales, "en"); }
 
 // Dates
 

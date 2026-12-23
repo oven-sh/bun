@@ -248,7 +248,7 @@ for (const name of ["lastChar", "lastNeed", "lastTotal"])
 
 /** The options of `str_collate`, or undefined. */
 function collation(locale, options) {
-  if (locale !== undefined && locale !== "en" && locale !== "en-US") return;
+  if (!isAmerican(locale)) return;
   if (options === undefined) return 0;
   const {
     usage,
@@ -364,7 +364,7 @@ class SegmentSteps extends Steps {
 }
 tagged(SegmentSteps, "Segment String Iterator");
 const segmentsGraphemes = (locales, options) =>
-  collation(locales) === 0 &&
+  (locales === undefined || isAmerican(locales)) &&
   (options === undefined ||
     (typeof options === "object" && options !== null && (options.granularity ?? "grapheme") === "grapheme"));
 const OTHER_SEGMENTS = "this use of Intl.Segmenter";

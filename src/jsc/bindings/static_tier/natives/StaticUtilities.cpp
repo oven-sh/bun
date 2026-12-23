@@ -286,7 +286,8 @@ static Value icuZoneAt(StringView zone, double time, bool isLocal, bool wantsNam
     });
     UErrorCode error = U_ZERO_ERROR;
     int32_t standard = 0, summer = 0;
-    if (!calendar)
+    // The engine knows the language that native code has chosen.
+    if (!calendar || (wantsName && strcmp(setlocale(LC_CTYPE, nullptr), "C")))
         return {};
     ucal_setMillis(calendar, time, &error);
     if (isLocal)

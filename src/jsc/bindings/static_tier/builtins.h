@@ -1094,8 +1094,9 @@ SHORTCUT(old_unescape) {
     else *to++ = *at++;
   return P_V(length == 1 ? str_unit((u8)*DATA(out)) : out);
 }
+static B sys_has_usual_locale(void);
 SHORTCUT(collate) {
-  i64 order = is_text(self) && is_text(a) && !b && !c && !is_prebuilding ? str_collate(V_P(self), V_P(a), 0) : 2;
+  i64 order = is_text(self) && is_text(a) && !b && !c && !is_prebuilding && sys_has_usual_locale() ? str_collate(V_P(self), V_P(a), 0) : 2;
   NEED(order < 2);
   return i64_V(order);
 }

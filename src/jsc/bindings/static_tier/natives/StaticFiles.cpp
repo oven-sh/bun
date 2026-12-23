@@ -141,15 +141,16 @@ static Value fileCall(Arguments given)
 
 // When the file that fileTry has just looked at was modified.
 static std::optional<statx_timestamp> timeSeen;
+// Since Linux 6.13, the next write to a file whose time was asked for has to update its inode.
+static bool wantsTime;
 // A Blob remembers that when it is read. It goes in front of the errno, as to_js_time makes it.
-static Value withTime(StringView name, Value reply)
+static void addTime(Value& reply)
 {
-    if (auto* list = std::get_if<List>(&reply.held); list && name == "readPart"_s && !std::get<double>(list->back().held)) {
+    if (auto* list = std::get_if<List>(&reply.held); list && !std::get<double>(list->back().held)) {
         uint64_t time = timeSeen ? static_cast<uint64_t>(timeSeen->tv_sec) * 1000 + timeSeen->tv_nsec / 1000000 : -1;
         list->back() = static_cast<double>(time % (1ull << 52));
         list->emplace_back(0);
     }
-    return reply;
 }
 
 // Empty if there is no memory for it. The usual way to read reports that.
@@ -379,7 +380,7 @@ constexpr int Freeing = 8, Closing = 16;
 static bool mayWaitAt(int fd, const char* path, int use)
 {
     struct statx s;
-    if (syscall(SYS_statx, fd, path, AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_TYPE | STATX_SIZE | STATX_NLINK | STATX_MTIME, &s))
+    if (syscall(SYS_statx, fd, path, AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_TYPE | STATX_SIZE | STATX_NLINK | (wantsTime ? STATX_MTIME : 0), &s))
         return errno != ENOENT && errno != ENOTDIR;
     if (s.stx_size > 4 << 20 && (use & Freeing || (use & Closing && !s.stx_nlink)))
         return true;
@@ -500,11 +501,14 @@ static Value fileTry(Arguments given)
     bool triesCache = readsAll && !given[4].as<int64_t>() && !isDescriptor(given[2]) && Loop::isServing();
     if (!inlineTime.begin(given[0].as<int>() & First, triesCache || given[0].as<int>() & EvenInServers))
         return {};
+    SetForScope scope(wantsTime, name == "readPart"_s);
     timeSeen.reset();
     if (triesCache) {
         Value reply = cachedContent(given[2], given[3]);
         inlineTime.end();
-        return withTime(name, std::move(reply));
+        if (wantsTime)
+            addTime(reply);
+        return reply;
     }
     // This can wait for the disk too, so its time counts either way.
     bool needsThread = mayWait(given[2], use | (frees ? Freeing : 0) | (name == "close"_s ? Closing : 0), onlyReads)
@@ -512,7 +516,9 @@ static Value fileTry(Arguments given)
     inlineTime.gainsFromThread |= needsThread;
     Value reply = needsThread ? Value() : callNative(fileJob, given.subspan(1));
     inlineTime.end();
-    return withTime(name, std::move(reply));
+    if (wantsTime)
+        addTime(reply);
+    return reply;
 }
 
 static int fileDuplicate(int fd)

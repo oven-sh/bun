@@ -80,6 +80,8 @@ export function imageOf(
     ...fields,
     interface: RUNTIME.INTERFACE,
     inspects: seedOfInspector(),
+    // For tests: bytes and symbols go where those of a large program would.
+    acts_large: +!!process.env.BUN_STATIC_ACT_LARGE,
     data_size: data.length,
     code_size: code.length,
     notes_size: notes.length + table.length + quotes.length + source.bytes.length + frames.length,

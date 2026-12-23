@@ -89,8 +89,10 @@ struct Outside {
     u64 end = (extent + size + 2 * MARGIN + STEP - 1) & -STEP;
     if (extent) return end <= MOST && map_up_to(end);
     // The high half of such an address is no usual number, and neither the system nor "malloc" goes there. Some kernels only have 39 bits.
+    // In a test, nothing is mapped where the low half points, so code that has cut off the other faults at once.
+    u64 dice = STRESSING || program.acts_large ? state.outside_dice << 32 | IMAGE / 2 : state.outside_dice;
     for (auto [first, span] : { std::pair(40ul << 40, 16ul << 40), { 1ul << 37, 1ul << 35 } })
-      if (base = (P)first + (state.outside_dice % span & -STEP); map_up_to(end)) return true;
+      if (base = (P)first + (dice % span & -STEP); map_up_to(end)) return true;
     return false;
   }
   [[gnu::noinline]] void purge(void) {
@@ -133,11 +135,12 @@ INLINE u64 dirty_pages_outside(void) { return outside ? outside->dirty.bytes / P
 constexpr u64 OUTSIDE_FROM = (ASAN_ENABLED ? 64 : 512) << 20;
 // The variable is for tests, which fill the heap with bytes that they never touch.
 OUTLINE B may_go_outside(void) {
-  if (is_prebuilding || program.inspects) return false;
+  if (is_prebuilding || program.inspects || (census && program.acts_large)) return false;
   NO_ROOT u8 answer;
   return (answer = answer ?: getenv("BUN_STATIC_BYTES_INSIDE") ? 1 : 2) == 2;
 }
 INLINE B goes_outside(u64 size) {
+  if (UNLIKELY(program.acts_large)) return may_go_outside();
   if (size < Outside::LEAST_BLOCK || LIKELY(state.used_pages * PAGE + size < OUTSIDE_FROM)) return false;
   return (size > MAX_SMALL || state.used_pages * PAGE > 3 * OUTSIDE_FROM) && may_go_outside();
 }

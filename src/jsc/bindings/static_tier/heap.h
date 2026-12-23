@@ -598,7 +598,7 @@ typedef struct Sequence { Header header; u32 length; R data; u32 extra; } Sequen
 #define LEN(p) (((Sequence*)(p))->length)
 INLINE P data_of(Sequence* p) {
   if (CHECKING && !p->data && TAG(p) == STRING_TAG) die("a rope is taken for flat");
-  if (STATIC_TIER_STRESS && is_typed((P)p)) die("a typed array is taken for a list or a string");
+  if (CAN_STRESS && is_typed((P)p)) die("a typed array is taken for a list or a string");
   return R_P(p->data);
 }
 #define DATA(p) data_of((Sequence*)(p))
@@ -857,7 +857,7 @@ static void array_sink(P a, u64 to, u64 from, u64 size) {
 // The bytes may be anywhere. See outside.h.
 struct __attribute__((packed, aligned(4))) Typed { Header header; u32 length; P bytes; };
 INLINE P typed_bytes(P view) {
-  if (STATIC_TIER_STRESS && TAG(view) && !is_typed(view)) die("a list or a string is taken for a typed array");
+  if (CAN_STRESS && TAG(view) && !is_typed(view)) die("a list or a string is taken for a typed array");
   return ((Typed*)view)->bytes;
 }
 #define BYTES_OF(view) typed_bytes((P)(view))

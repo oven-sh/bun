@@ -77,7 +77,7 @@ export function builtDist() {
 }
 
 /** Most of these make the compiler emit other code, or check what it emits. */
-export const isDebugVariable = (name: string) => /^BUN_STATIC_(?!(STATS|HOME|DIST)$)/.test(name);
+export const isDebugVariable = (name: string) => /^BUN_STATIC_(?!(STATS|HOME|DIST|ACT_LARGE)$)/.test(name);
 
 /**
  * The path of a file or a directory that build.ts has made. Without one, the caller has to do that work itself.

@@ -56,6 +56,7 @@ struct Bridge {
   struct Watches { JSC::InlineWatchpointSet set { JSC::IsWatched }; std::unique_ptr<Watch> by_id[WATCHES_IN_GROUP]; };
   JSC::InlineWatchpointSet all_watches { JSC::IsWatched };
   WTF::Vector<std::unique_ptr<Watches>> watches;
+  WTF::BitVector watched_ids;
   // See anchor_tied. Each new wrapper adds to the credit.
   B may_tie { false };
   i64 anchor_credit { ANCHOR_CREDIT };
@@ -372,7 +373,7 @@ static u64 bytes_behind(JSObject* o) {
   if (o->type() <= JSC::LastJSCObjectType) return 0;
   return std::max(o->estimatedSizeInBytes(BRIDGE.realm->vm()), Bun__StaticWeb__contentSize(JSValue::encode(o)));
 }
-INLINE u64 host_weight(u64 id) { return WRAPPER_BYTES / 4 + BRIDGE.sizes[id] / 16; }
+INLINE u64 host_weight(u64 id) { return WRAPPER_BYTES / 4 + BRIDGE.sizes[id] / 16 + BRIDGE.watched_ids.get(id) * WRAPPER_BYTES / 2; }
 static i32 host_id(JSObject* o) {
   return BRIDGE.host_ids.ensure(o, [&] {
     if (BRIDGE.free_ids.isEmpty()) BRIDGE.free_ids.append(BRIDGE.hosts.size()), BRIDGE.hosts.grow(BRIDGE.hosts.size() + 1), BRIDGE.sizes.append(0), BRIDGE.accesses.append(0);
@@ -1245,7 +1246,12 @@ BINDING(watchSources) {
   return noteSource = note_source, JSC::jsUndefined();
 }
 BINDING(keepsWrappers) { return JSC::jsBoolean(BRIDGE.keeps_wrappers); }
-BINDING(watchReal) { return watch_real(JSC::asObject(ARGUMENT(0)), BRIDGE.host_ids.get(JSC::asObject(ARGUMENT(0)))), JSC::jsUndefined(); }
+BINDING(watchReal) {
+  u32 id = BRIDGE.host_ids.get(JSC::asObject(ARGUMENT(0)));
+  // Its structure and its watch take far more than it does.
+  BRIDGE.weight -= host_weight(id), BRIDGE.watched_ids.set(id), BRIDGE.weight += host_weight(id);
+  return watch_real(JSC::asObject(ARGUMENT(0)), id), JSC::jsUndefined();
+}
 // Takes whether all wrappers have to stay.
 BINDING(expectCode) {
   note_source();
@@ -1406,7 +1412,7 @@ static B host_release(u64 id, B is_unused) {
   if (o && (!is_unused || BRIDGE.start)) return false;
   if (o) forget_host(o, id), BRIDGE.hosts[id].clear(), BRIDGE.dropped_bytes += BRIDGE.sizes[id];
   BRIDGE.lasting_bytes = std::min(BRIDGE.lasting_bytes, BRIDGE.held_bytes -= BRIDGE.sizes[id]);
-  return BRIDGE.weight -= host_weight(id), BRIDGE.free_ids.append(id), true;
+  return BRIDGE.weight -= host_weight(id), BRIDGE.watched_ids.clear(id), BRIDGE.free_ids.append(id), true;
 }
 // A small cycle can hold much of the engine's memory.
 static void host_tidy(void) {

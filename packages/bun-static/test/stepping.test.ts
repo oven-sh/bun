@@ -30,7 +30,7 @@ describe.skipIf(!hasTier).each(["parts", "parts,closed", "inference"])("many sma
 
   // The system library has streams and forms of its own.
   describe.if(without !== "inference")("in the engine", () => {
-    test.concurrent.each(["order", "values", "context"])(
+    test.concurrent.each(["order", "values", "context", "iterators", "copies"])(
       "%s as in Bun",
       async name => {
         const [expected] = await Promise.all([run([bunExe(), sourceOf(name)]), build(name, "--check")]);
@@ -62,9 +62,34 @@ describe.skipIf(!hasTier).each(["parts", "parts,closed", "inference"])("many sma
         test("are not looked for among small chunks", async () => {
           expect(await peakOf(["./costs", "keep", "4000000"])).toBeLessThan(630);
         }, 120_000);
-        test("of a waiting loop and its stream are freed", async () => {
-          expect(await peakOf(["./costs", "abandon", "50000"])).toBeLessThan(300);
-        }, 120_000);
+      });
+      test("a waiting loop and its stream are freed", async () => {
+        expect(await peakOf(["./costs", "abandon", "50000"])).toBeLessThan(300);
+      }, 120_000);
+    });
+
+    test.skipIf(isASAN)(
+      "very many arrays do not crowd the index of handles",
+      async () => {
+        await build("index");
+        expect(+(await run(["./index"])).stdout).toBeLessThan(20);
+      },
+      300_000,
+    );
+
+    describe.skipIf(isASAN)("the program's own chunks", () => {
+      let explanation: string;
+      beforeAll(async () => void (explanation = JSON.stringify(await build("chunks", "--explain"))), 300_000);
+      const isClosed = without === "parts";
+      test.if(isClosed)("leave it closed", () => expect(explanation).not.toContain("some objects are dynamic"));
+      test.each(isClosed ? ["loop", "sink", "promises"] : ["loop", "sink"])(
+        "take little memory if they are kept, by %s",
+        async how => expect(await peakOf(["./chunks", how, "keep", "2000000", "12"])).toBeLessThan(300),
+        120_000,
+      );
+      test.each(["loop", "promises"])("are read without requests, by %s", async how => {
+        const { stderr } = await run(["./chunks", how, "parse", "1000", "900"], { BUN_STATIC_STATS: "requests" });
+        expect(stderr.split("\n").length / 1000).toBeLessThan(20);
       });
     });
   });

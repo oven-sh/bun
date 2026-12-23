@@ -9,7 +9,16 @@
 
 import { type ChildProcess, type SpawnOptions, spawn, spawnSync } from "node:child_process";
 import { hash } from "node:crypto";
-import { type Stats, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  type Stats,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  readlinkSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { constants, getPriority, setPriority } from "node:os";
 import { dirname, join, sep } from "node:path";
 import type { Readable } from "node:stream";
@@ -102,6 +111,7 @@ const MAX_GRAPHS = 10;
 const INTERRUPTS: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
 /** One signal can come twice: to the process group, and from a parent that passes it on (`bun run`, timeout(1)). */
 const ECHO_MS = 500;
+const LOOK_MS = 20;
 /** As a shell reports it, and Windows' STATUS_CONTROL_C_EXIT, of which Bun passes on the low byte. */
 const CONTROL_C_EXIT_CODES: (number | null)[] = [
   128 + constants.signals.SIGINT,
@@ -525,7 +535,21 @@ export async function build(
   let exitCode = 0;
   let interrupt: NodeJS.Signals | undefined;
   let crash: { error: unknown } | undefined;
-  const signalled = new Map<number, number>();
+  const signalled: Signalled = { groups: new Map(), forking: new Map(), spared: new Set(pipesOf(process.pid)) };
+  let asked: number | undefined;
+  let looking: NodeJS.Timeout | undefined;
+
+  function terminate(): void {
+    killTrees(running.keys(), "SIGTERM", signalled);
+    // Where /proc does not say so of the build, it says nothing of the others.
+    if (!signalsOf(process.pid).heeds) return;
+    looking ??= setInterval(() => {
+      const began = log.now();
+      terminateStrays(signalled);
+      // An echo had to wait for it.
+      if (asked !== undefined) asked += log.now() - began;
+    }, LOOK_MS).unref();
+  }
 
   const goingOn = () => interrupt === undefined && crash === undefined && failures < options.failures;
 
@@ -544,7 +568,7 @@ export async function build(
       step();
     } catch (error) {
       crash ??= { error };
-      killTrees(running.keys(), "SIGTERM", signalled);
+      terminate();
     }
     if (crash !== undefined && running.size === 0) end();
   }
@@ -720,12 +744,11 @@ export async function build(
     child.on("close", (code, signal) => guarded(() => ended(code, signal)));
   }
 
-  let asked: number | undefined;
   const onSignal = (signal: NodeJS.Signals) => {
     interrupt ??= signal;
     if (asked === undefined) {
       // Not SIGINT: bash goes on after it if what it was waiting for has exited by itself.
-      killTrees(running.keys(), "SIGTERM", signalled);
+      terminate();
       asked = log.now();
     } else if (log.now() - asked > ECHO_MS) {
       killTrees(running.keys(), "SIGKILL", signalled);
@@ -740,6 +763,7 @@ export async function build(
   for (const signal of INTERRUPTS) process.on(signal, onSignal);
   guarded(dispatch);
   await over;
+  clearInterval(looking);
   for (const signal of INTERRUPTS) process.off(signal, onSignal);
   // Whoever pressed ^C knows why the build stopped.
   if (crash !== undefined || (interrupt !== undefined && interrupt !== "SIGINT")) progress.speakUp();
@@ -850,13 +874,66 @@ function processes(): { pid: number; parent: number; group: number; state: strin
   });
 }
 
+/**
+ * `forks`: it blocks SIGTERM and SIGCHLD, as shells, Perl and musl do around fork(). `heeds`: it handles or ignores
+ * SIGTERM, or blocks it to take it later. Only Linux says.
+ */
+function signalsOf(pid: number): { forks: boolean; heeds: boolean } {
+  try {
+    const fields = /^.*\) (.*)/s.exec(readFileSync(`/proc/${pid}/stat`, "utf8"))![1]!.split(" ");
+    const [blocked = 0, ignored = 0, caught = 0] = fields.slice(29, 32).map(Number);
+    const has = (signals: number, name: "SIGTERM" | "SIGCHLD") =>
+      (signals & (1 << (constants.signals[name] - 1))) !== 0;
+    const forks = has(blocked, "SIGTERM") && has(blocked, "SIGCHLD");
+    return { forks, heeds: has(ignored | caught | (forks ? 0 : blocked), "SIGTERM") };
+  } catch {
+    return { forks: false, heeds: false };
+  }
+}
+
+function hasExited(pid: number): boolean {
+  try {
+    return /^.*\) Z /s.test(readFileSync(`/proc/${pid}/stat`, "utf8"));
+  } catch (error) {
+    return ["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code!);
+  }
+}
+
+/** The pipes and sockets that a process prints to, as far as /proc shows. */
+function pipesOf(pid: number): string[] {
+  return [1, 2].flatMap(fd => {
+    try {
+      return readlinkSync(`/proc/${pid}/fd/${fd}`).match(/^(?:pipe|socket):.*/) ?? [];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/** macOS says T of a process as soon as it is sent SIGSTOP, with a thread still in fork() and no child to see yet. */
+function hasBusyThread(pids: Set<number>): boolean {
+  if (process.platform !== "darwin" || pids.size === 0) return false;
+  const ps = spawnSync("ps", ["-M", "-c", "-p", [...pids].join()], { encoding: "utf8" });
+  // %CPU STAT PRI STIME, for each thread.
+  return ps.signal !== null || /\d [RU]\S* +\d+\S +\d+:/.test(ps.stdout ?? "");
+}
+
+/** The pipes of a process, and the processes that there were when it was signalled. */
+type Forking = { pipes: string[]; listed: Set<number> };
+
+type Signalled = {
+  /** The group of each process, to find again one that outlived its parent, and not another that has its pid now. */
+  groups: Map<number, number>;
+  /** Those that can have a child that no search saw. */
+  forking: Map<number, Forking>;
+  /** The pipes of the build, and of what heeds the signal: a new process can be there to tidy up. */
+  spared: Set<string>;
+};
+
 const MAX_SEARCHES = 50;
 
-/**
- * Signal the commands and what they started: a shell's compiler, ccache's clang, run.ts's rustc. `signalled` has the
- * group of each process that was, to find again one that outlived its parent, and not another that has its pid now.
- */
-function killTrees(commands: Iterable<ChildProcess>, signal: NodeJS.Signals, signalled: Map<number, number>): void {
+/** Signal the commands and what they started: a shell's compiler, ccache's clang, run.ts's rustc. */
+function killTrees(commands: Iterable<ChildProcess>, signal: NodeJS.Signals, signalled: Signalled): void {
   const alive = [...commands].filter(child => child.exitCode === null && child.signalCode === null);
   const pids = new Set(alive.flatMap(child => child.pid ?? []));
   if (process.platform === "win32") {
@@ -864,6 +941,46 @@ function killTrees(commands: Iterable<ChildProcess>, signal: NodeJS.Signals, sig
     spawnSync("taskkill", ["/T", "/F", ...[...pids].flatMap(pid => ["/PID", String(pid)])], { stdio: "ignore" });
     return;
   }
+  signalTrees(pids, signal, signalled, signalled.groups);
+}
+
+/**
+ * A process that was stopped on its way into fork() has its child when it goes on, and then dies of the signal. One that
+ * outlasted the searches can have it after the last. The child is new, was adopted, and has its pipes.
+ */
+function terminateStrays(signalled: Signalled): void {
+  const { groups, forking, spared } = signalled;
+  // Before the listing: one that is still there can have its child after it.
+  const gone = [...forking].filter(([pid]) => hasExited(pid));
+  if (gone.length === 0) return;
+  try {
+    const all = processes();
+    const parents = new Map(all.map(({ pid, parent }) => [pid, parent]));
+    // One with threads keeps its children until the last has ended.
+    const adopters = new Set([1, ...gone.map(([pid]) => pid)]);
+    for (let pid = process.pid; !adopters.has(pid); pid = parents.get(pid) ?? 1) adopters.add(pid);
+    const isStray = (pid: number, { pipes, listed }: Forking) =>
+      !listed.has(pid) && pipesOf(pid).some(pipe => pipes.includes(pipe) && !spared.has(pipe));
+    const strays = all.filter(
+      ({ pid, parent, group }) =>
+        adopters.has(parent) && groups.get(pid) !== group && gone.some(([, forker]) => isStray(pid, forker)),
+    );
+    for (const { pid, group } of strays) groups.set(pid, group);
+    if (strays.length > 0) signalTrees(new Set(strays.map(({ pid }) => pid)), "SIGTERM", signalled, new Map());
+    for (const [pid] of gone) forking.delete(pid);
+  } catch {
+    // Out of descriptors. The next look tries again.
+  }
+}
+
+function signalTrees(
+  pids: Set<number>,
+  signal: NodeJS.Signals,
+  { groups, forking, spared }: Signalled,
+  again: Map<number, number>,
+): void {
+  const listed = new Set<number>();
+  let [seenStopped, seenStoppedBefore] = [new Set<number>(), new Set<number>()];
   const send = (signal: NodeJS.Signals) => {
     for (const pid of pids) {
       try {
@@ -880,13 +997,23 @@ function killTrees(commands: Iterable<ChildProcess>, signal: NodeJS.Signals, sig
       const [known, wereStopped] = [pids.size, stopped];
       send("SIGSTOP");
       stopped = true;
+      [seenStopped, seenStoppedBefore] = [new Set(), seenStopped];
       for (const { pid, parent, group, state } of processes()) {
-        if (!pids.has(pid) && !pids.has(parent) && signalled.get(pid) !== group) continue;
+        listed.add(pid);
+        if (!pids.has(pid) && !pids.has(parent) && again.get(pid) !== group) continue;
         pids.add(pid);
-        signalled.set(pid, group);
-        stopped &&= "TtZ".includes(state);
+        groups.set(pid, group);
+        if ("TtZ".includes(state)) seenStopped.add(pid);
+        else stopped = false;
       }
       if (wereStopped && pids.size === known) break;
+      stopped &&= !hasBusyThread(pids);
+    }
+    for (const pid of pids) {
+      const { forks, heeds } = signalsOf(pid);
+      if (heeds) for (const pipe of pipesOf(pid)) spared.add(pipe);
+      else if (forks || !seenStoppedBefore.has(pid))
+        forking.set(pid, forking.get(pid) ?? { pipes: pipesOf(pid), listed });
     }
   } finally {
     send(signal);

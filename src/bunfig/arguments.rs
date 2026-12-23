@@ -308,6 +308,25 @@ pub fn load_config_for_tool(
     }
 }
 
+/// For `bun check`, to which nothing but `[loader]` matters. `named` is `--config`.
+pub fn load_loaders(cwd: &[u8], named: Option<&[u8]>, ctx: Context<'_>) {
+    let (file, name) = match named.filter(|it| !it.is_empty()) {
+        Some(name) => (ConfigFile::Named, name),
+        None => (ConfigFile::Project, &b"bunfig.toml"[..]),
+    };
+    let name = bun_sys::typed_spelling(cwd, name, bun_paths::from_portable);
+    let path = Path::resolve(&[cwd, &name]);
+    // Opening a named pipe waits for a writer, and some devices never end.
+    let is_regular = |it: bun_sys::Stat| bun_sys::is_regular_file(it.st_mode as bun_sys::Mode);
+    if file == ConfigFile::Project && !bun_sys::stat(&path).is_ok_and(is_regular) {
+        return;
+    }
+    let cmd = CommandTag::CheckCommand;
+    if let Err(err) = load_bunfig(cmd, file, &path, ctx, None, Counts::OnlyLoaders) {
+        report_bunfig_load_failure(cmd, ctx.log, err);
+    }
+}
+
 /// Whether `bun lint` or `bun fmt` goes on to the bunfig.toml of the directory above.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Above {

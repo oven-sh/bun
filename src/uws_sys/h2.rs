@@ -67,6 +67,10 @@ impl Response {
     pub fn write_header(&self, key: &[u8], value: &[u8]) {
         c::uws_h2_res_write_header(self, &UsIoVec::new(key), &UsIoVec::new(value))
     }
+    /// Sent when the response ends.
+    pub fn write_trailer(&self, key: &[u8], value: &[u8]) {
+        c::uws_h2_res_write_trailer(self, &UsIoVec::new(key), &UsIoVec::new(value))
+    }
     pub(crate) fn write_header_int(&self, key: &[u8], value: u64) {
         c::uws_h2_res_write_header_int(self, &UsIoVec::new(key), value)
     }
@@ -80,6 +84,17 @@ impl Response {
     /// receive window from the small initial value.
     pub fn grow_request_window(&self) {
         c::uws_h2_res_grow_request_window(self)
+    }
+    /// For a handler that has a limit of its own.
+    pub fn accept_request_body_of_any_size(&self, request: &Request) {
+        c::uws_h2_res_accept_request_body_of_any_size(self, request)
+    }
+    pub fn omit_date_header(&self) {
+        c::uws_h2_res_omit_date_header(self)
+    }
+    /// `pause` or `resume`, with the idle timeout left running.
+    pub fn hold_request_window(&self, hold: bool) {
+        c::uws_h2_res_hold_request_window(self, hold)
     }
     pub(crate) fn pause(&self) {
         c::uws_h2_res_pause(self)
@@ -269,10 +284,17 @@ mod c {
         pub(super) safe fn uws_h2_res_accept_request_body(res: &Response) -> bool;
         pub(super) safe fn uws_h2_res_end_without_body(res: &Response);
         pub(super) safe fn uws_h2_res_grow_request_window(res: &Response);
+        pub(super) safe fn uws_h2_res_hold_request_window(res: &Response, hold: bool);
+        pub(super) safe fn uws_h2_res_accept_request_body_of_any_size(
+            res: &Response,
+            req: &Request,
+        );
+        pub(super) safe fn uws_h2_res_omit_date_header(res: &Response);
         pub(super) safe fn uws_h2_res_pause(res: &Response);
         pub(super) safe fn uws_h2_res_resume(res: &Response);
         pub(super) safe fn uws_h2_res_write_status(res: &Response, data: &UsIoVec);
         pub(super) safe fn uws_h2_res_write_header(res: &Response, key: &UsIoVec, value: &UsIoVec);
+        pub(super) safe fn uws_h2_res_write_trailer(res: &Response, key: &UsIoVec, value: &UsIoVec);
         pub(super) safe fn uws_h2_res_write_header_int(res: &Response, key: &UsIoVec, v: u64);
         pub(super) safe fn uws_h2_res_flush_headers(res: &Response, immediate: bool);
         pub(super) safe fn uws_h2_res_write(

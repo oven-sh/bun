@@ -55,9 +55,9 @@ pub struct HTTPContext<const SSL: bool> {
     /// liveness PING, available for concurrent attachment if `hasHeadroom()`.
     /// Each entry holds a ref.
     pub(crate) active_h2_sessions: Vec<RefPtr<h2::ClientSession>>,
-    /// HTTPClients whose fresh TLS connect is in flight and whose request
+    /// HTTPClients whose fresh connect is in flight and whose request
     /// is h2-capable. Subsequent h2-capable requests to the same origin
-    /// coalesce onto the first one's session once ALPN resolves rather
+    /// coalesce onto the first one's session once it exists rather
     /// than each opening its own socket.
     // Owned Box<PendingConnect>; `pc.deinit()` runs in Drop. The `Box` is
     // load-bearing: `client.pending_h2` holds `NonNull<PendingConnect>`
@@ -462,12 +462,12 @@ impl<const SSL: bool> HTTPContext<SSL> {
     }
 
     pub(crate) fn register_h2(&mut self, session: RefPtr<h2::ClientSession>) {
-        debug_assert!(SSL && session.registry_index() == u32::MAX);
+        debug_assert!(session.registry_index() == u32::MAX);
         session.set_registry_index(u32::try_from(self.active_h2_sessions.len()).expect("int cast"));
         self.active_h2_sessions.push(session);
     }
 
-    /// Takes a request off the in-flight TLS connect it was coalesced onto.
+    /// Takes a request off the in-flight connect it was coalesced onto.
     pub(crate) fn take_pending_h2_waiter(&mut self, async_http_id: u64) -> InFlightRequest {
         self.pending_h2_connects
             .iter_mut()
@@ -900,17 +900,16 @@ impl<const SSL: bool> HTTPContext<SSL> {
                 // a poll: `Handler::on_data` terminates, `Handler::on_end`
                 // closes. HTTP/2 idle frames are healthy, so `on_idle_data`
                 // keeps deciding for those.
-                if socket.h2_session.is_none() {
-                    match http_socket.queued_input() {
-                        uws::QueuedInput::None => {}
-                        uws::QueuedInput::Eof => {
-                            Self::close_socket(http_socket);
-                            continue;
-                        }
-                        uws::QueuedInput::Data | uws::QueuedInput::Error => {
-                            Self::terminate_socket(http_socket);
-                            continue;
-                        }
+                match http_socket.queued_input() {
+                    uws::QueuedInput::None => {}
+                    uws::QueuedInput::Data if socket.h2_session.is_some() => {}
+                    uws::QueuedInput::Eof => {
+                        Self::close_socket(http_socket);
+                        continue;
+                    }
+                    uws::QueuedInput::Data | uws::QueuedInput::Error => {
+                        Self::terminate_socket(http_socket);
+                        continue;
                     }
                 }
 
@@ -952,11 +951,14 @@ impl<const SSL: bool> HTTPContext<SSL> {
         None
     }
 
-    pub(crate) fn connect_socket(&mut self, mut client: InFlightRequest) {
+    pub(crate) fn connect_socket(&mut self, client: InFlightRequest) {
         let socket_path = client.unix_socket_path;
+        let Some(mut client) = self.join_h2(client) else {
+            return;
+        };
         client.flags.reused_socket_verification = PeerVerification::None;
         if client.is_keep_alive_possible() {
-            if let Some(found) = self.existing_socket(
+            while let Some(found) = self.existing_socket(
                 client.socket_verification(),
                 client.target_verification(),
                 socket_path,
@@ -966,15 +968,21 @@ impl<const SSL: bool> HTTPContext<SSL> {
                 client.unix_tls_hostname::<SSL>(),
                 0,
                 0,
-                AlpnOffer::H1,
+                client.alpn_offer(),
                 Transport::Unix,
                 client.pool.id,
             ) {
                 let sock = found.socket.get();
                 debug_assert!(found.tunnel.is_none());
-                debug_assert!(found.h2_session.is_none());
                 client.flags.reused_socket_verification = found.verification;
                 client.allow_retry = true;
+                if let Some(session) = found.h2_session {
+                    let Some(refused) = self.resume_h2(session, sock, client) else {
+                        return;
+                    };
+                    client = refused;
+                    continue;
+                }
                 let slot = Self::ext_slot(&sock).expect("connected");
                 return Self::run_on_socket(client, sock, slot, |c| c.on_reuse::<SSL>(sock));
             }
@@ -983,6 +991,9 @@ impl<const SSL: bool> HTTPContext<SSL> {
         bun_removable_features::call_removable!(HttpClient, Abort, need_socket_handlers);
         let target = uws::ConnectTarget::Unix(socket_path);
         let connected = Self::open(&self.group, self.secure.as_deref(), target);
+        if connected.is_some() {
+            h2::PendingConnect::lead(&mut self.pending_h2_connects, &mut client);
+        }
         Self::on_connecting(client, connected);
     }
 
@@ -1008,57 +1019,75 @@ impl<const SSL: bool> HTTPContext<SSL> {
         Self::put_request(Self::ext_slot(&socket).expect("connecting"), client);
     }
 
-    /// Connects to `client.connected_url().hostname`.
-    pub(crate) fn connect(&mut self, mut client: InFlightRequest, port: u16) {
-        if SSL {
-            if client.can_offer_h2() {
-                let hostname = client.connected_url().hostname;
-                let cfg = SSLConfig::raw_ptr(client.tls_props.as_ref());
-                // Listed sessions are kept alive by the registry's ref. The
-                // scan only reads; `adopt` runs after the iteration is over
-                // because it may end by unregistering the session it was
-                // given (swap-removing it from this Vec) and releasing it.
-                let reusable = self
-                    .active_h2_sessions
-                    .iter()
-                    .find(|s| {
-                        s.has_headroom()
-                            && s.matches(hostname, port, cfg, client.pool.id)
-                            // Same guard as the pool path (`existing_socket`).
-                            && client.socket_verification().admits(s.verification)
-                    })
-                    .cloned();
-                if let Some(session) = reusable {
-                    match session.adopt(client) {
-                        Ok(()) => return,
-                        Err(refused) => client = refused,
-                    }
-                }
-                let hostname = client.connected_url().hostname;
-                let cfg_nn = cfg.and_then(|p| NonNull::new(p.cast_mut()));
-                for pc in &mut self.pending_h2_connects {
-                    // Same guard as the active-session loop above, applied to
-                    // an in-flight connect before its session exists.
-                    if pc.matches(hostname, port, cfg_nn, client.pool.id)
-                        && client.socket_verification().admits(pc.verification)
-                    {
-                        client.carrier = http::Carrier::H2Connect(client.get_ssl_ctx::<true>());
-                        return pc.waiters.push(client);
-                    }
-                }
+    /// Gives `client` back if it has no HTTP/2 connection to share, established or on its way.
+    fn join_h2(&mut self, mut client: InFlightRequest) -> Option<InFlightRequest> {
+        if !client.can_offer_h2() {
+            return Some(client);
+        }
+        let (hostname, port, transport) = client.h2_peer();
+        let cfg = SSLConfig::raw_ptr(client.tls_props.as_ref());
+        // Listed sessions are kept alive by the registry's ref. The
+        // scan only reads; `adopt` runs after the iteration is over
+        // because it may end by unregistering the session it was
+        // given (swap-removing it from this Vec) and releasing it.
+        let reusable = self
+            .active_h2_sessions
+            .iter()
+            .find(|s| {
+                s.has_headroom()
+                    && s.matches(hostname, port, transport, cfg, client.pool.id)
+                    // Same guard as the pool path (`existing_socket`).
+                    && (!SSL || client.socket_verification().admits(s.verification))
+            })
+            .cloned();
+        if let Some(session) = reusable {
+            client = session.adopt(client).err()?;
+        }
+        let (hostname, port, transport) = client.h2_peer();
+        let cfg_nn = cfg.and_then(|p| NonNull::new(p.cast_mut()));
+        for pc in &mut self.pending_h2_connects {
+            // Same guard as the active-session loop above, applied to
+            // an in-flight connect before its session exists.
+            if pc.matches(hostname, port, transport, cfg_nn, client.pool.id)
+                && (!SSL || client.socket_verification().admits(pc.verification))
+            {
+                client.carrier = match SSL {
+                    true => http::Carrier::H2Connect(client.get_ssl_ctx()),
+                    false => http::Carrier::H2cConnect(client.get_ssl_ctx()),
+                };
+                pc.waiters.push(client);
+                return None;
             }
         }
+        Some(client)
+    }
+
+    /// Gives `client` back if the session has no room for it.
+    fn resume_h2(
+        &mut self,
+        session: RefPtr<h2::ClientSession>,
+        socket: HTTPSocket<SSL>,
+        client: InFlightRequest,
+    ) -> Option<InFlightRequest> {
+        debug_assert!(session.socket() == socket.socket);
+        self.register_h2(session.clone());
+        Self::tag_as_h2(socket, session.as_ptr());
+        let mut refused = session.adopt(client).err()?;
+        refused.flags.reused_socket_verification = PeerVerification::None;
+        Some(refused)
+    }
+
+    /// Connects to `client.connected_url().hostname`.
+    pub(crate) fn connect(&mut self, client: InFlightRequest, port: u16) {
+        let Some(mut client) = self.join_h2(client) else {
+            return;
+        };
 
         client.flags.reused_socket_verification = PeerVerification::None;
         if client.is_keep_alive_possible() {
-            let url = client.url.get();
-            let want_tunnel = client.http_proxy().is_some() && url.is_https();
-            let target_port: u16 = if want_tunnel { url.get_port_auto() } else { 0 };
-            let proxy_auth_hash: u64 = if want_tunnel {
-                client.proxy_auth_hash()
-            } else {
-                0
-            };
+            let tunnel = client.tunnel_key();
+            let want_tunnel = tunnel.is_some();
+            let (target_port, proxy_auth_hash) = tunnel.unwrap_or_default();
             while let Some(mut found) = self.existing_socket(
                 client.socket_verification(),
                 client.target_verification(),
@@ -1074,11 +1103,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
                 },
                 target_port,
                 proxy_auth_hash,
-                if SSL {
-                    client.alpn_offer()
-                } else {
-                    AlpnOffer::H1
-                },
+                client.alpn_offer(),
                 Transport::Tcp,
                 client.pool.id,
             ) {
@@ -1086,15 +1111,10 @@ impl<const SSL: bool> HTTPContext<SSL> {
                 client.flags.reused_socket_verification = found.verification;
                 client.allow_retry = true;
                 if let Some(session) = found.h2_session.take() {
-                    debug_assert!(SSL);
-                    debug_assert!(session.socket.get().socket == sock.socket);
-                    self.register_h2(session.clone());
-                    Self::tag_as_h2(sock, session.as_ptr());
-                    match session.adopt(client) {
-                        Ok(()) => return,
-                        Err(refused) => client = refused,
-                    }
-                    client.flags.reused_socket_verification = PeerVerification::None;
+                    let Some(refused) = self.resume_h2(session, sock, client) else {
+                        return;
+                    };
+                    client = refused;
                     continue;
                 }
                 client.trace_socket(sock, &mut found.endpoints);
@@ -1119,26 +1139,8 @@ impl<const SSL: bool> HTTPContext<SSL> {
         let hostname = client.connected_url().hostname;
         let target = uws::ConnectTarget::Host(hostname, port as c_int, None);
         let connected = Self::open(&self.group, self.secure.as_deref(), target);
-        if SSL {
-            if connected.is_some() && client.can_offer_h2() {
-                let cfg = SSLConfig::raw_ptr(client.tls_props.as_ref())
-                    .and_then(|p| NonNull::new(p.cast_mut()));
-                let mut pc = h2::PendingConnect::new(h2::PendingConnect {
-                    hostname: Box::<[u8]>::from(hostname),
-                    port,
-                    ssl_config: cfg,
-                    verification: client.socket_verification(),
-                    pool_id: client.pool.id,
-                    ..Default::default()
-                });
-                // `client.pending_h2 = pc` stores a *borrowed* backref into the
-                // Vec-owned allocation so `resolve_pending_h2` can dispatch
-                // coalesced waiters once ALPN resolves. Ownership stays with
-                // `pending_h2_connects`; the Box address is stable across the
-                // Vec push.
-                client.pending_h2 = Some(NonNull::from(&mut *pc));
-                self.pending_h2_connects.push(pc);
-            }
+        if connected.is_some() {
+            h2::PendingConnect::lead(&mut self.pending_h2_connects, &mut client);
         }
         Self::on_connecting(client, connected);
     }

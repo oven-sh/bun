@@ -771,8 +771,21 @@ pub fn write_summary(out: &mut Vec<u8>, report: &Report, style: &Style) {
     // `bun install` installs them too.
     let mut names = report.not_installed.iter().flat_map(|it| &it.names);
     let is_listed = names.any(|name| name == b"@types/bun");
-    if is_missing_bun_types(report) && !is_listed {
-        if report.has_bun_types_installed {
+    if report.services_lack_types {
+        pretty!(
+            out,
+            style.color,
+            "<blue>note<r><d>:<r> The options, contexts and streams of gRPC services are not checked, because bun:grpc has no types.\n"
+        );
+    }
+    if (is_missing_bun_types(report) || report.services_lack_types) && !is_listed {
+        if report.has_bun_types_installed && report.services_lack_types {
+            pretty!(
+                out,
+                style.color,
+                "<blue>note<r><d>:<r> Bun's type definitions are installed, but they are too old or tsconfig.json does not include them. Run <cyan>bun update --latest @types/bun<r>, or add to compilerOptions: <cyan>\"types\": [\"bun\"]<r>\n"
+            );
+        } else if report.has_bun_types_installed {
             pretty!(
                 out,
                 style.color,

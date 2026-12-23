@@ -7254,6 +7254,7 @@ declare module "bun" {
     | "local-css"
     | "global-css"
     | "md"
+    | "proto"
     | "css"
     | "html";
 

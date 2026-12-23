@@ -993,7 +993,7 @@ describe.concurrent("a response that ends before its head is complete rejects", 
       ["END_STREAM on an empty DATA frame", id => [frame(0, 1, id)], "HTTP2ProtocolError"],
       ["DATA", id => [frame(0, 0, id, Buffer.from("x"))], "HTTP2ProtocolError"],
       ["RST_STREAM(NO_ERROR)", id => [frame(3, 0, id, u32be(0))], "HTTP2StreamReset"],
-      ["RST_STREAM(CANCEL)", id => [frame(3, 0, id, u32be(8))], "HTTP2StreamReset"],
+      ["RST_STREAM(CANCEL)", id => [frame(3, 0, id, u32be(8))], "HTTP2Cancel"],
       ["a 100 with END_STREAM", id => [frame(1, 5, id, hpackStatus100)], "HTTP2ProtocolError"],
       ["a 100, then END_STREAM", id => [frame(1, 4, id, hpackStatus100), frame(0, 1, id)], "HTTP2ProtocolError"],
     ])("HTTP/2: %s", async (_, frames, code) => {

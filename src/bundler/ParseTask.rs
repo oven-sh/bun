@@ -1263,6 +1263,7 @@ pub mod parse_worker {
                     log, topts, define, opts, bump, source, loader,
                 );
             }
+            Loader::Proto => unreachable!("run_with_source_code compiles a schema to TypeScript"),
             // TODO:
             Loader::Bunsh => {
                 return get_empty_ast::<E::String>(log, define, opts, bump, source);
@@ -2038,19 +2039,19 @@ pub mod parse_worker {
 
         let topts = &this.transpiler_for_target(&ctx, task.known_target).options;
         let file_path = &mut task.path;
-        let loader = task
+        let mut loader = task
             .loader
             .or_else(|| file_path.loader(&topts.loaders))
             .unwrap_or(Loader::File);
 
         *step = Step::Parse;
 
-        let contents = if loader == Loader::Empty {
+        let mut contents = if loader == Loader::Empty {
             b""
         } else {
             contents
         };
-        let is_empty = strings::is_all_whitespace(contents);
+        let is_empty = loader != Loader::Proto && strings::is_all_whitespace(contents);
 
         // A text, JSON or markdown file can start with the same bytes as a directive.
         let use_directive: UseDirective =
@@ -2090,6 +2091,22 @@ pub mod parse_worker {
                 bun_ptr::detach_lifetime_ref(&topts.macro_remap),
             )
         };
+
+        if loader == Loader::Proto {
+            let read = |path: &[u8]| match ctx.file_map.and_then(|files| files.get(path)) {
+                Some(contents) => Ok(Some(contents.to_vec())),
+                None => options::read_imported_schema(path, ctx.bun_watcher.as_deref()),
+            };
+            let schema_options = bun_protobuf::Options {
+                target: topts.target.into(),
+                read: &read,
+                is_schema_by_name: &|path| topts.is_schema_by_name(path),
+            };
+            let module =
+                bun_protobuf::compile_or_log(file_path.text, contents, &schema_options, log);
+            contents = bump.alloc_slice_copy(&module.ok_or(AnyError::ParserError)?);
+            loader = Loader::Ts;
+        }
 
         // Allocated in the worker arena so `js_parser::new_lazy_export_ast`'s
         // `&'bump Source<'bump>` parameter is satisfied (`bump` is the same arena).

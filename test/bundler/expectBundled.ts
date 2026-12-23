@@ -720,6 +720,7 @@ function expectBundled(
       "copy",
       "local-css",
       "global-css",
+      "proto",
     ];
     const unsupportedLoaderTypes = loaderValues.filter(x => !supportedLoaderTypes.includes(x));
     if (unsupportedLoaderTypes.length > 0) {

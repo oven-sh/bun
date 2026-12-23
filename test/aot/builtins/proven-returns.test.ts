@@ -227,7 +227,11 @@ const wordsOfPrimitives: Partial<Record<Primitive, string>> = {
   BigInt: "bigint",
 };
 
-const tokensOfClasses: Partial<Record<string, string>> = { Cookie: "BunCookie", CookieMap: "BunCookieMap" };
+const tokensOfClasses: Partial<Record<string, string>> = {
+  Cookie: "BunCookie",
+  CookieMap: "BunCookieMap",
+  StringDecoder: "NodeString_decoderStringDecoder",
+};
 
 // A type of a schema in the words of parseDeclaredType, if they can say it.
 function wordsOf(spec: TypeSpec): string[] | undefined {

@@ -1,5 +1,6 @@
+import { isRope } from "bun:jsc";
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, withoutAggressiveGC } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir, withoutAggressiveGC } from "harness";
 import vm from "node:vm";
 
 const RealStringDecoder = require("string_decoder").StringDecoder;
@@ -575,3 +576,457 @@ it(
   // Allocating a 2 GiB buffer under debug/ASAN is slow even when lazily committed.
   isDebug || isASAN ? 60_000 : undefined,
 );
+
+// From here on the tests pin what Bun does. Node differs in places: it takes "" as an encoding and undefined or a string
+// for end(), its text() drops the bytes that are held, and its getters work after StringDecoder.call(this).
+const allEncodings = ["utf8", "utf16le", "base64", "base64url", "hex", "ascii", "latin1"];
+const fromHex = hex => Buffer.from(hex, "hex");
+const stateOf = decoder => `${decoder.lastNeed}/${decoder.lastTotal} ${decoder.lastChar.toString("hex")}`;
+const typeError = (code, message) => ({ name: "TypeError", code, message });
+function thrownBy(fn) {
+  try {
+    return { returned: fn() };
+  } catch ({ name, code, message }) {
+    return { name, code, message };
+  }
+}
+
+describe("the encoding argument", () => {
+  it("is utf8 when undefined or null", () => {
+    expect([undefined, null].map(value => new RealStringDecoder(value).encoding)).toEqual(["utf8", "utf8"]);
+  });
+
+  it.each(allEncodings)("%s is found in any case and any string representation", name => {
+    const spellings = [
+      name.toUpperCase(),
+      [...name].reduce((rope, character) => rope + character),
+      Buffer.from(`  ${name}  `).toString().slice(2, -2),
+      Buffer.from(name, "utf16le").toString("utf16le"),
+    ];
+    expect(spellings.map(spelling => new RealStringDecoder(spelling).encoding)).toEqual([name, name, name, name]);
+  });
+
+  it("refuses anything else", () => {
+    const names = ["", "buffer", "utf16-le", "utf16", " utf8", "utf8\0", "utf\r8", "base64urls", "\u0168ex", "\ud800"];
+    for (const value of [...names, 0, false, 1n, {}, ["hex"], new String("hex")]) {
+      const expected = typeError("ERR_UNKNOWN_ENCODING", `Unknown encoding: ${value}`);
+      expect(thrownBy(() => new RealStringDecoder(value))).toEqual(expected);
+      expect(thrownBy(() => RealStringDecoder.call({}, value))).toEqual(expected);
+    }
+    expect(thrownBy(() => new RealStringDecoder(Symbol()))).toEqual(
+      typeError(undefined, "Cannot convert a symbol to a string"),
+    );
+  });
+
+  it("is converted once, after new.target.prototype is read", () => {
+    const log = [];
+    const newTarget = new Proxy(class {}, { get: (target, key) => (log.push(key), target[key]) });
+    const encoding = { toString: () => (log.push("toString"), "hex") };
+    expect(() => Reflect.construct(RealStringDecoder, [encoding], newTarget)).toThrow("Unknown encoding: hex");
+    expect(log).toEqual(["prototype", "toString"]);
+  });
+});
+
+describe("the receiver", () => {
+  const { write, end } = RealStringDecoder.prototype;
+
+  it.each(["write", "end", "text"])("is checked before the arguments of %s()", method => {
+    const decoder = new RealStringDecoder();
+    // Node takes a proxy of a decoder, and an object that inherits from one.
+    const proxies = [new Proxy(decoder, {}), new Proxy(new FakeStringDecoderCall(), {})];
+    for (const receiver of [undefined, null, 1, "a", {}, Object.create(decoder), ...proxies]) {
+      expect(thrownBy(() => decoder[method].call(receiver))).toEqual(
+        typeError("ERR_INVALID_THIS", `Can only call StringDecoder.${method} on instances of StringDecoder`),
+      );
+    }
+  });
+
+  it("of a call without new only gets a non-enumerable encoding", () => {
+    expect(Object.getOwnPropertyDescriptors(RealStringDecoder.call({ encoding: 1 }, "ucs2"))).toEqual({
+      encoding: { value: "utf16le", writable: true, enumerable: false, configurable: true },
+    });
+  });
+
+  it("of a call without new has no lastChar, lastNeed or lastTotal", () => {
+    for (const name of ["lastChar", "lastNeed", "lastTotal"]) {
+      expect(() => new FakeStringDecoderCall()[name]).toThrow(
+        `The StringDecoder.${name} getter can only be used on instances of StringDecoder`,
+      );
+    }
+  });
+
+  it("keeps its decoder alive, and shares it with what inherits from it", () => {
+    const parent = Object.freeze(RealStringDecoder.call({}));
+    expect(write.call(parent, fromHex("e282"))).toBe("");
+    Bun.gc(true);
+    expect(write.call(Object.create(parent), fromHex("ac"))).toBe("€");
+  });
+
+  it("starts over when it is initialized again, unless it is a real decoder", () => {
+    const results = [new FakeStringDecoderCall(), new RealStringDecoder()].map(decoder => {
+      decoder.write(fromHex("e282"));
+      RealStringDecoder.call(decoder, "hex");
+      return `${decoder.encoding} ${decoder.end(fromHex("ac"))}`;
+    });
+    // In Node a real decoder starts over too.
+    expect(results).toEqual(["hex ac", "hex €"]);
+  });
+
+  it("gets no decoder if it refuses the encoding", () => {
+    const frozen = Object.freeze({});
+    expect(() => RealStringDecoder.call(frozen)).toThrow("object that is not extensible");
+    expect(thrownBy(() => end.call(frozen)).code).toBe("ERR_INVALID_THIS");
+  });
+
+  it("can be globalThis, but not in a call by name", () => {
+    const context = vm.createContext({ StringDecoder: RealStringDecoder, write, bytes: fromHex("ab") });
+    expect(vm.runInContext(`StringDecoder.call(globalThis, "hex"); globalThis.write(bytes)`, context)).toBe("ab");
+    expect(thrownBy(() => vm.runInContext("write(bytes)", context)).code).toBe("ERR_INVALID_THIS");
+  });
+
+  it("is left alone if it is the constructor", () => {
+    expect(RealStringDecoder.call(RealStringDecoder, "hex")).toBeInstanceOf(RealStringDecoder);
+    expect(Reflect.ownKeys(RealStringDecoder)).toEqual(["length", "name", "prototype"]);
+  });
+});
+
+describe("the buffer argument", () => {
+  const notAView = typeError(undefined, "Expected Uint8Array");
+  function halfwayThroughEuro() {
+    const decoder = new RealStringDecoder();
+    decoder.write(fromHex("e2"));
+    return decoder;
+  }
+
+  it("is required by write() and text()", () => {
+    const decoder = new RealStringDecoder();
+    for (const call of [() => decoder.write(), () => decoder.text(), () => decoder.text(fromHex("41"))]) {
+      expect(thrownBy(call)).toEqual(typeError("ERR_MISSING_ARGS", "Not enough arguments"));
+    }
+  });
+
+  it("can be a string only for write(), which returns it", () => {
+    const decoder = halfwayThroughEuro();
+    expect(decoder.write("a\ud800")).toBe("a\ud800");
+    expect([thrownBy(() => decoder.end("a")), thrownBy(() => decoder.text("a", 0))]).toEqual([notAView, notAView]);
+    expect(stateOf(decoder)).toBe("2/3 e2000000");
+  });
+
+  const detached = new Uint8Array(4);
+  detached.buffer.transfer();
+  it.each([
+    ["undefined", undefined],
+    ["null", null],
+    ["type number (1)", 1],
+    ["an instance of String", new String("a")],
+    ["an instance of ArrayBuffer", new ArrayBuffer(1)],
+    ["an instance of Uint8Array", detached],
+  ])("is refused without a change of state: %s", (received, value) => {
+    const decoder = halfwayThroughEuro();
+    expect(["write", "end", "text"].map(method => thrownBy(() => decoder[method](value, Symbol())))).toEqual([
+      typeError(
+        "ERR_INVALID_ARG_TYPE",
+        `The "buf" argument must be of type Buffer, TypedArray, or DataView. Received ${received}`,
+      ),
+      notAView,
+      notAView,
+    ]);
+    expect(stateOf(decoder)).toBe("2/3 e2000000");
+  });
+
+  it.each([ArrayBuffer, SharedArrayBuffer])("can be any view of %p", Backing => {
+    const buffer = new Backing(24);
+    Buffer.from(buffer).write("--------ab€def--------");
+    const decoder = new RealStringDecoder();
+    for (const View of [Int8Array, Uint16Array, Float16Array, Int32Array, Float64Array, BigUint64Array, DataView]) {
+      const view = new View(buffer, 8, 8 / (View.BYTES_PER_ELEMENT ?? 1));
+      expect([decoder.write(view), decoder.text(view, 1), decoder.end(view)]).toEqual(["ab€def", "b€def", "ab€def"]);
+    }
+  });
+
+  it("is empty when it is out of bounds", () => {
+    const buffer = new ArrayBuffer(8, { maxByteLength: 8 });
+    const view = new Uint8Array(buffer, 4, 4);
+    buffer.resize(6);
+    const decoder = halfwayThroughEuro();
+    expect([decoder.write(view), decoder.text(view, 0), decoder.end(view)]).toEqual(["", "", "\ufffd"]);
+  });
+
+  it("text() converts its offset with ToInt32", () => {
+    const offsets = [undefined, NaN, Infinity, -0.5, 1.9, "2", 2 ** 32 + 1, 3, 4, -1, 2 ** 31];
+    const results = offsets.map(offset => new RealStringDecoder().text(Buffer.from("abc"), offset));
+    expect(results).toEqual(["abc", "abc", "abc", "abc", "bc", "c", "bc", "", "", "", ""]);
+    expect(thrownBy(() => new RealStringDecoder().text(Buffer.from("abc"), 1n))).toEqual(
+      typeError(undefined, "Conversion from 'BigInt' to 'number' is not allowed."),
+    );
+  });
+
+  it.each([
+    ["does nothing", () => {}, "€A"],
+    ["detaches the buffer", buffer => buffer.transfer(), ""],
+    ["shrinks the buffer", buffer => buffer.resize(3), "€"],
+    ["grows the buffer", buffer => buffer.resize(5), "€A\0"],
+    ["ends the decoder", (_, decoder) => decoder.end(), "\ufffd\ufffdA"],
+  ])("text() reads the buffer and the state after an offset that %s", (_, effect, expected) => {
+    const view = new Uint8Array(new ArrayBuffer(4, { maxByteLength: 8 }));
+    view.set(fromHex("0082ac41"));
+    const decoder = halfwayThroughEuro();
+    expect(decoder.text(view, { valueOf: () => (effect(view.buffer, decoder), 1) })).toBe(expected);
+  });
+});
+
+it("neither a decoder nor the prototype can be cloned", () => {
+  expect(thrownBy(() => structuredClone(new RealStringDecoder())).name).toBe("DataCloneError");
+  // Node throws a DataCloneError. A generated prototype is a plain object, so its first getter is read.
+  expect(thrownBy(() => structuredClone(RealStringDecoder.prototype))).toEqual(
+    typeError(undefined, "The StringDecoder.lastChar getter can only be used on instances of StringDecoder"),
+  );
+});
+
+it("a revoked Proxy as new.target is refused", () => {
+  const { proxy, revoke } = Proxy.revocable(class {}, {});
+  revoke();
+  expect(() => Reflect.construct(RealStringDecoder, [], proxy)).toThrow("Proxy has already been revoked");
+});
+
+it("lastChar is a copy", () => {
+  const decoder = new RealStringDecoder();
+  decoder.write(fromHex("e282"));
+  expect(decoder.lastChar.fill(0).buffer.byteLength).toBe(4);
+  expect(decoder.write(fromHex("ac"))).toBe("€");
+});
+
+it.each([
+  // A lead byte is held back for its bit pattern, even if nothing can make it valid.
+  ["utf8", "c0 80", ["", "\ufffd\ufffd"], "0/0 c0800000", ""],
+  ["utf8", "f7 80 80", ["", "", ""], "1/4 f7808000", "\ufffd\ufffd\ufffd"],
+  ["utf8", "eda0", [""], "1/3 eda00000", "\ufffd\ufffd"],
+  ["utf8", "f8", ["\ufffd"], "0/0 00000000", ""],
+  ["utf8", "c3a980", ["é\ufffd"], "0/0 00000000", ""],
+  ["utf8", "f0 9fe2", ["", "\ufffd"], "2/3 e29f0000", "\ufffd"],
+  ["utf8", "efbb bf", ["", "\ufeff"], "0/0 efbbbf00", ""],
+  // A lead surrogate is only held back if it is the last two bytes of one chunk.
+  ["utf16le", "3d d8", ["", "\ud83d"], "0/0 3dd80000", ""],
+  ["utf16le", "3dd8 3dd8", ["", "\ud83d\ud83d"], "0/0 3dd83dd8", ""],
+  ["utf16le", "41 003dd8 00", ["", "A", ""], "1/4 3dd80000", "\ud83d"],
+  ["utf16le", "00dc", ["\udc00"], "0/0 00000000", ""],
+  ["base64", "fb ff fe01", ["", "", "+//+"], "2/3 01fffe00", "AQ=="],
+  ["base64url", "fb ff fe01", ["", "", "-__-"], "2/3 01fffe00", "AQ"],
+  ["ascii", "c1 41e2", ["A", "Ab"], "0/0 00000000", ""],
+])("%s: what each of the chunks %s returns", (encoding, chunks, results, state, flushed) => {
+  const decoder = new RealStringDecoder(encoding);
+  const written = chunks.split(" ").map(chunk => decoder.write(fromHex(chunk)));
+  expect([written, stateOf(decoder), decoder.end()]).toEqual([results, state, flushed]);
+});
+
+describe("agrees with a model built on Buffer#toString", () => {
+  class Model {
+    lastChar = Buffer.alloc(4);
+    lastNeed = 0;
+    lastTotal = 0;
+    constructor(encoding) {
+      this.encoding = encoding;
+    }
+    // [bytes to hold back, bytes that they are the start of]
+    incomplete(bytes) {
+      const { length } = bytes;
+      if (this.encoding.startsWith("base64") && length % 3) return [length % 3, 3];
+      if (this.encoding === "utf16le" && length % 2) return [1, 2];
+      if (this.encoding === "utf16le" && bytes.at(-1) >> 2 === 0xd8 >> 2) return [2, 4];
+      for (let held = 1; this.encoding === "utf8" && held <= Math.min(3, length); held++) {
+        const ones = Math.clz32(~(bytes.at(-held) << 24));
+        if (ones > held && ones <= 4) return [held, ones];
+        if (ones !== 1) break;
+      }
+      return [0, 0];
+    }
+    flush() {
+      const text = this.lastChar.toString(this.encoding, 0, this.lastTotal - this.lastNeed);
+      this.lastNeed = this.lastTotal = 0;
+      return text;
+    }
+    write(bytes) {
+      for (; this.lastNeed; bytes = bytes.subarray(1)) {
+        if (bytes.length === 0) return "";
+        if (this.encoding === "utf8" && bytes[0] >> 6 !== 2) break;
+        this.lastChar[this.lastTotal - this.lastNeed--] = bytes[0];
+      }
+      const head = this.flush();
+      const [held, total] = this.incomplete(bytes);
+      this.lastChar.set(bytes.subarray(bytes.length - held));
+      this.lastNeed = total - held;
+      this.lastTotal = total;
+      return head + bytes.toString(this.encoding, 0, bytes.length - held);
+    }
+    end(bytes) {
+      return this.write(bytes) + this.flush();
+    }
+  }
+
+  function expectSame(encoding, calls) {
+    const [actual, expected] = [new RealStringDecoder(encoding), new Model(encoding)].map(decoder =>
+      calls.map(([method, bytes]) => `${decoder[method](bytes)} ${stateOf(decoder)}`),
+    );
+    expect(actual).toEqual(expected);
+  }
+
+  it.each(allEncodings)("%s: random chunks", encoding => {
+    const edges = fromHex("00417f808f909fa0bfc0c1c2c3c4d7d8dbdcdfe0e1edeff0f1f4f5f7f8ff");
+    let seed = 1;
+    const below = limit => ((seed = Math.imul(seed, 1103515245) + 12345) >>> 8) % limit;
+    const pool = Buffer.alloc(2048).map(() => edges[below(edges.length)]);
+    const calls = Array.from({ length: isDebug ? 500 : 10_000 }, () => {
+      const start = below(pool.length);
+      return [below(8) ? "write" : "end", pool.subarray(start, start + below(below(4) ? 5 : 200))];
+    });
+    expectSame(encoding, calls);
+  });
+
+  describe.each(["a", "é", "あ", "😀"])("utf8: a run of %s", fill => {
+    it.each([4, 16, 32, 64, 256, 1024, 4096, 16_384, 40_000])("of about %d bytes, with something else in it", size => {
+      const calls = [];
+      for (const length of [size, size + 1]) {
+        for (const other of ["", "c3bf", "c480", "f09f9880", "80", "c3", "eda080"]) {
+          for (const at of [0, length >> 1, length - other.length / 2]) {
+            const bytes = Buffer.alloc(length, fill);
+            bytes.write(other, at, "hex");
+            calls.push(["end", bytes], ["write", bytes.subarray(0, 1)], ["write", bytes.subarray(1)]);
+          }
+        }
+      }
+      expectSame("utf8", calls);
+    });
+
+    // Above 16 KiB the units go into a buffer that can grow.
+    it.each([96, 18_000])("of %d bytes, with something ill-formed at its end", size => {
+      const text = Buffer.concat([fromHex("a9"), Buffer.from("abĀ"), Buffer.alloc(size, fill)]);
+      const calls = ["", "c3", "e381", "f09f98", "f08080", "80", "ff61", "80e381"].flatMap(last => [
+        ["write", fromHex("c3")],
+        ["end", Buffer.concat([text, fromHex(last)])],
+      ]);
+      expectSame("utf8", calls);
+    });
+  });
+
+  it.each([1, 100, 5000])("utf8: only continuation bytes behind %d of ASCII", length => {
+    expectSame("utf8", [
+      ["write", Buffer.concat([Buffer.alloc(length, "a"), fromHex("80")])],
+      ["write", Buffer.alloc(length, 0x80)],
+    ]);
+  });
+
+  // With room for at most 2048 units the converter takes 2 KiB at a time, so the string is full before the last byte.
+  it.each(["é", "Ā", "😀"])("utf8: a continuation byte behind whole pieces of %s", fill => {
+    const calls = [2048, 4096].map(size => ["write", Buffer.concat([Buffer.alloc(size, fill), fromHex("80")])]);
+    expectSame("utf8", calls);
+  });
+
+  it.each([
+    ...["utf8", "utf16le", "base64"].map(encoding => [encoding, "write"]),
+    ...allEncodings.map(encoding => [encoding, "end"]),
+  ])("%s: %s() of a chunk of more than 16 MiB", (encoding, method) => {
+    const bytes = Buffer.alloc(2 ** 24 + 3, "a");
+    bytes.write("a9", "hex");
+    bytes.write("3dd8", bytes.length - 2, "hex");
+    const [actual, expected] = [new RealStringDecoder(encoding), new Model(encoding)].map(decoder => {
+      decoder.write(fromHex("c3"));
+      const text = decoder[method](bytes);
+      return { text, summary: [text.length, text.slice(0, 4), text.slice(-4), stateOf(decoder)] };
+    });
+    expect(actual.summary).toEqual(expected.summary);
+    expect(actual.text === expected.text).toBe(true);
+  });
+});
+
+it("a split character makes a rope only in a chunk of more than 16 MiB", () => {
+  const ropes = [8, 1024, 2 ** 24, 2 ** 24 + 1].map(size => {
+    const decoder = new RealStringDecoder();
+    decoder.write(fromHex("c3"));
+    return isRope(decoder.write(Buffer.alloc(size, "a").fill(0xa9, 0, 1)));
+  });
+  expect(ropes).toEqual([false, false, false, true]);
+});
+
+it.each([1, 20, 100, 5000, 10_000])("Latin-1 text stays 8-bit behind a split character: %d more", count => {
+  for (const fill of ["aa", "é"]) {
+    const rest = Buffer.alloc(2 * count, fill);
+    const decoder = new RealStringDecoder();
+    decoder.write(fromHex("c3"));
+    const text = decoder.write(Buffer.concat([fromHex("a9"), rest]));
+    expect(text).toBeLatin1String();
+    expect(text).toBe("é" + rest);
+  }
+});
+
+it("a chunk that is too long for a string is consumed all the same", async () => {
+  const src = `
+    const { StringDecoder } = require("node:string_decoder");
+    const bytes = Buffer.alloc(2 ** 22 + 1, "é");
+    for (const encoding of ["utf8", "base64"]) {
+      for (const method of ["write", "end"]) {
+        const decoder = new StringDecoder(encoding);
+        try {
+          decoder[method](bytes);
+        } catch (e) {
+          console.log(encoding, method, e.code, decoder.lastNeed, decoder.lastTotal, decoder.lastChar.toString("hex"));
+        }
+      }
+    }
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", src],
+    env: { ...bunEnv, BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT: String(2 ** 20) },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim().split("\n"), stderr, exitCode }).toEqual({
+    stdout: [
+      "utf8 write ERR_STRING_TOO_LONG 1 2 c3000000",
+      "utf8 end ERR_STRING_TOO_LONG 0 0 c3000000",
+      "base64 write ERR_STRING_TOO_LONG 1 3 a9c30000",
+      "base64 end ERR_STRING_TOO_LONG 0 0 a9c30000",
+    ],
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+// Windows has no Bun.mmap.
+describe.skipIf(isWindows)("a byte of a mapped file can change during write()", () => {
+  it.concurrent.each([
+    // A byte that changes after the scan for ASCII is copied as it is.
+    ["utf8", "the last", 127, /^[a\ufffd]?a{127}[a\ufffd\xe3\xff]?$/],
+    ["ascii", "the last", 127, /^a{127}[ac\x7f]$/],
+    ["ascii", "the one before a 0xff", 126, /^a{126}[ac\x7f]\x7f$/],
+  ])("%s: %s", async (encoding, _, at, expected) => {
+    const fixture = `
+      import { StringDecoder } from "node:string_decoder";
+      const bytes = Bun.mmap("bytes");
+      if (!Bun.isMainThread) {
+        postMessage("ready");
+        for (let i = 0; ; i++) Atomics.store(bytes, ${at}, i & 1 ? 0xe3 : i & 2 ? 0xff : 0x61);
+      }
+      await new Promise((onmessage, onerror) => Object.assign(new Worker(import.meta.url), { onmessage, onerror }));
+      const decoder = new StringDecoder("${encoding}");
+      // The threads may seldom run at the same time, hence the deadline.
+      const deadline = performance.now() + 1000;
+      for (let changes = 0, seen = bytes[${at}]; changes === 0 || (changes < 5000 && performance.now() < deadline); ) {
+        const text = decoder.write(bytes);
+        if (!${expected}.test(text)) throw new Error("got " + JSON.stringify(text));
+        const now = Atomics.load(bytes, ${at});
+        if (now !== seen) changes++;
+        seen = now;
+        if (changes === 0 && performance.now() > deadline + 2000) throw new Error("the byte never changed");
+        const { lastNeed, lastTotal } = decoder;
+        if (lastNeed > lastTotal || lastTotal > 4) throw new Error("needs " + lastNeed + " of " + lastTotal);
+      }
+      console.log("done");
+      process.exit(0);
+    `;
+    const bytes = Buffer.alloc(128, "a").fill(0xff, at + 1);
+    using dir = tempDir("string-decoder-changing", { "fixture.mjs": fixture, bytes });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "fixture.mjs"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
+  });
+});

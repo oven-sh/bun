@@ -2528,8 +2528,6 @@ describe.concurrent("bundler", () => {
     },
   });
   itBundled("default/AutoExternalNode", {
-    todo: true,
-    // notImplemented: true,
     files: {
       "/entry.js": /* js */ `
         // These URLs should be external automatically
@@ -2557,7 +2555,6 @@ describe.concurrent("bundler", () => {
   });
   itBundled("default/AutoExternalBun", {
     skipOnEsbuild: true,
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         // These URLs should be external automatically
@@ -2581,7 +2578,7 @@ describe.concurrent("bundler", () => {
       const imports = new Bun.Transpiler().scanImports(file);
       expect(imports).toStrictEqual([
         // bun is transformed in destructuring the bun global
-        { kind: "import-statement", path: "node:fs/promises" },
+        { kind: "import-statement", path: "fs/promises" },
         { kind: "import-statement", path: "node:what-is-this" },
         { kind: "import-statement", path: "bun:what-is-this" },
       ]);
@@ -4219,6 +4216,52 @@ describe.concurrent("bundler", () => {
       target: "bun",
       minifyIdentifiers,
       run: { stdout: "object function object function" },
+    });
+  }
+  for (const format of ["esm", "iife", "cjs"] as const) {
+    itBundled(`default/RenamedFunctionInCaseBesideItsNewName-${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import { pick as other } from "./other.js";
+          const functions = [
+            function () { switch (1) { default: function pick() {} let pick2 = 1; return [pick2, other()]; } },
+            function () { switch (1) { default: function pick() {} class pick2 {} return [typeof pick2, other()]; } },
+            function () {
+              switch (1) { default: function pick() {} }
+              switch (1) { default: function pick() {} const pick2 = 1; return [pick2, other()]; }
+            },
+            function (pick) { switch (1) { default: function pick() {} let pick2 = 1; return [pick2, other()]; } },
+            function () { let pick; switch (1) { default: function pick() {} let pick2 = 1; return [pick2, other()]; } },
+            function () { { let pick2 = 1; switch (1) { default: function pick() {} return [pick2, other()]; } } },
+          ];
+          console.log(functions.map(f => f().join()).join(" "));
+        `,
+        "/other.js": `export function pick() { return "other"; }`,
+      },
+      format,
+      run: { stdout: "1,other function,other 1,other 1,other 1,other 1,other" },
+    });
+    itBundled(`default/RenamedGeneratorInCaseBesideFunction-${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import "./global.js";
+          (function f22(f2) {
+            return {
+              run() {
+                switch (1) {
+                  default:
+                    function f22() {}
+                    function* f2() {}
+                    console.log(f2.constructor.name);
+                }
+              },
+            };
+          })().run();
+        `,
+        "/global.js": `console.log(typeof f2);`,
+      },
+      format,
+      run: { stdout: "undefined\nGeneratorFunction" },
     });
   }
   itBundled("default/MinifyArguments", {
@@ -6045,6 +6088,18 @@ describe.concurrent("bundler", () => {
     },
     run: { stdout: "1 2 3 4,5" },
   });
+  for (const format of ["esm", "cjs", "iife"] as const) {
+    itBundled(`default/CommonJSExportReadInESMKeepsMissingImportError_${format}`, {
+      files: {
+        "/entry.js": `import { missing } from 'reads'; console.log(missing)`,
+        "/node_modules/reads/index.js": `export const es = 1; if (es) console.log(exports.es)`,
+      },
+      format,
+      bundleErrors: {
+        "/entry.js": ['No matching export in "node_modules/reads/index.js" for import "missing"'],
+      },
+    });
+  }
   itBundled("default/NoWarningForCheckedCommonJSExportsInESM", {
     files: {
       "/entry.js": `export let a = 1; if (typeof module !== 'undefined') module.exports = { a }; console.log(a)`,

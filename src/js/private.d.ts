@@ -549,7 +549,7 @@ declare var TransformStream: {
   prototype: TransformStream;
 };
 
-// src/jsc/bindings/JSStringDecoder.cpp, src/jsc/modules/NodeStringDecoderModule.h
+// src/runtime/node/StringDecoder.rs, src/jsc/modules/NodeStringDecoderModule.h
 declare module "node:string_decoder" {
   interface StringDecoder {
     readonly encoding: string;

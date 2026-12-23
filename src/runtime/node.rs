@@ -125,6 +125,9 @@ pub(crate) mod mime_type;
 // SAFETY: it only shares strings.
 unsafe impl bun_jsc::bindgen::threads::UsableUnderALock for mime_type::MIMEType {}
 
+#[path = "node/StringDecoder.rs"]
+pub(crate) mod string_decoder;
+
 #[path = "node/node_url_binding.rs"]
 pub(crate) mod node_url_binding;
 

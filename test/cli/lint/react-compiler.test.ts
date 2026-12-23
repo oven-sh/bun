@@ -1,3 +1,4 @@
+// Runs alone: it judges by the memory that a run holds.
 // Tests for the React Compiler rules: oxlint's 22 `react/*` rules and eslint-plugin-react-hooks's 27 `react-hooks/*`
 // rules. oracle/react-compiler/expected.json has what oxlint and ESLint report for the same inputs. expected.ts in that
 // directory writes it.

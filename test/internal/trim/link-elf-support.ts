@@ -12,6 +12,7 @@ import type { BuiltinEntry } from "../../../scripts/build/trim/types.ts";
 import {
   buildGuardCrate,
   cleanExit,
+  compileOnce,
   cxxFlags,
   Extra,
   featureFlags,
@@ -61,7 +62,8 @@ export const describeLink = describe.concurrent.skipIf(!canLink);
 
 const cuttableFunctionCount = 8000;
 export const sources = plainSources("elf");
-export const cuttableSources = plainSources("elf", cuttableFunctionCount);
+// Optimizing the one function that calls all the others takes longer than compiling them.
+export const cuttableSources = plainSources("elf", cuttableFunctionCount, "__attribute__((optnone, noinline)) ");
 export const defaultObjects = ["feature_code", "entry", "table", "embedder", "main"];
 export const objectsWithoutTable = ["feature_code", "entry", "embedder", "main"];
 export const objectsWithMore = ["feature_code", "entry", "more", "embedder", "main"];
@@ -113,8 +115,8 @@ async function compile(folder: string, name: string, flags: string[] = []) {
   const isCxx = existsSync(join(folder, `${name}.cpp`));
   const source = `${name}${isCxx ? ".cpp" : ".c"}`;
   const languageFlags = isCxx ? cxxFlags : [];
-  const command = [tools.clang!, ...objectFlags, ...languageFlags, ...flags, "-c", source, "-o", `${name}.o`];
-  expect(await run(command, folder)).toEqual(cleanExit);
+  const command = [tools.clang!, ...objectFlags, ...languageFlags, ...flags];
+  expect(await compileOnce(command, source, `${name}.o`, folder)).toEqual(cleanExit);
 }
 
 const isSharedObject = (name: string, compilesFeatureCode: boolean) =>

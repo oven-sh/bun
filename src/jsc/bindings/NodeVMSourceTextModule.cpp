@@ -4,6 +4,7 @@
 #include "NodeVMSyntheticModule.h"
 
 #include "ErrorCode.h"
+#include "FormatStackTraceForJS.h"
 #include "JSDOMExceptionHandling.h"
 
 #include "wtf/HashSet.h"
@@ -124,7 +125,10 @@ NodeVMSourceTextModule* NodeVMSourceTextModule::create(VM& vm, JSGlobalObject* g
 
     // A syntax error wins over rejected cachedData, as in Node.
     ModuleProgramExecutable* executable = ModuleProgramExecutable::tryCreate(realm, ptr->sourceCode());
-    RETURN_IF_EXCEPTION(scope, {});
+    if (auto* exception = scope.exception()) [[unlikely]] {
+        ensureErrorHasStack(vm, exception->value());
+        return nullptr;
+    }
     if (!executable) {
         throwSyntaxError(globalObject, scope, "Failed to create cached executable"_s);
         return nullptr;
@@ -167,7 +171,9 @@ JSModuleRecord* NodeVMSourceTextModule::analyzeSourceText(JSGlobalObject* global
         parserError);
 
     if (parserError.isValid()) {
-        throwException(globalObject, scope, parserError.toErrorObject(realm, m_sourceCode));
+        JSObject* error = parserError.toErrorObject(realm, m_sourceCode);
+        ensureErrorHasStack(vm, error);
+        throwException(globalObject, scope, error);
         return nullptr;
     }
 
@@ -611,6 +617,7 @@ JSValue NodeVMSourceTextModule::instantiate(JSGlobalObject* globalObject)
             return {};
         replaceUnlinkedRecords(callerGlobalObject);
         RETURN_IF_EXCEPTION(scope, {});
+        ensureErrorHasStack(vm, exception->value());
         scope.throwException(globalObject, exception);
         return {};
     }

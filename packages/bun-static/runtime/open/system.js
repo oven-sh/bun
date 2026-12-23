@@ -183,10 +183,10 @@ function mirrorInterface(prototype, name) {
   [prototype.$$twinIn, prototype.$$interface] = ["", name];
   $c_dyn_watch(objectOnly(prototype));
 }
+const isBeingMade = o => making > 0 && $hasOwn(o, "$$interface");
 function changeMirrored(o, key, d) {
   if ($hasOwn(o, "$$interface")) {
-    if (!making)
-      tellEngine("change", SYSTEM.original(o.$$interface).prototype, key, d && fromDescriptor(d), undefined, true);
+    tellEngine("change", SYSTEM.original(o.$$interface).prototype, key, d && fromDescriptor(d), undefined, true);
     return true;
   }
   if (!$hasOwn(o, "$$mirrored")) return false;

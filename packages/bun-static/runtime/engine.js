@@ -1799,8 +1799,16 @@ function bridge(roots, units, open) {
                 mode & (typeof key === "string" ? 2 : 4) &&
                 (mode & 1 || Object.prototype.propertyIsEnumerable.call(o, key)),
             ),
+      changeInterface(o, key, given) {
+        const method = ownValue(firstPrototypeOf(o), key);
+        OPERATIONS.change(o, key, given);
+        if (typeof method !== "function" || ownValue(o, key) !== method) return;
+        const members = replacements.getOrInsert(method, { __proto__: null });
+        if (!(key in members)) members[key] = method;
+        Reflect.defineProperty(members, key, given ?? { value: undefined });
+      },
       change(o, key, given, old, isOfInterface) {
-        if (isOfInterface) firstPrototypeOf(o);
+        if (isOfInterface) return OPERATIONS.changeInterface(o, key, given);
         if (key === "constructor") changeConstructor(o, given);
         if (key === "nextTick") OPERATIONS.prepareTicks();
         // Taking the samples later would run the program's code.
@@ -1831,12 +1839,6 @@ function bridge(roots, units, open) {
           given ? Reflect.defineProperty(o, key, given) : Reflect.deleteProperty(o, key);
         } catch {
           // AOT has locked it, so only static code sees the change.
-          const method = isOfInterface && ownValue(o, key);
-          if (typeof method === "function") {
-            const members = replacements.getOrInsert(method, { __proto__: null });
-            if (!(key in members)) members[key] = method;
-            Reflect.defineProperty(members, key, given ?? { value: undefined });
-          }
         }
         if (o !== globalThis || typeof key !== "string") return;
         assignedNames.has(key) ? request(Op.LEND, o, key) : (staticGlobals.add(key), lendGlobals());

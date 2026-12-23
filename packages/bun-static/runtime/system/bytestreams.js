@@ -24,11 +24,9 @@ function detachable(buffer) {
 }
 const moved = buffer =>
   $prelude.isHost(buffer) ? buffer.transferToFixedLength() : transferToFixedLength.call(detachable(buffer));
-/** To detach a static buffer takes a search of the heap for its views, which is too slow for every chunk. It is copied instead. */
-function ownChunk(view) {
-  const { buffer, byteOffset, byteLength } = view;
-  if ($sys.areUsualBytes(view) && byteLength === detachable(buffer).byteLength) return copyOf(view);
-  const whole = copyOf(anyBytesIn($prelude.isHost(buffer) ? moved(buffer) : detachable(buffer)));
+function ownChunk({ buffer, byteOffset, byteLength }) {
+  if (!$prelude.isHost(buffer)) return new Uint8Array(moved(buffer), byteOffset, byteLength);
+  const whole = copyOf(anyBytesIn(moved(buffer)));
   return byteLength === whole.length ? whole : whole.subarray(byteOffset, byteOffset + byteLength);
 }
 const sizeOf = view => view.buffer.byteLength && view.byteLength;

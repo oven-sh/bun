@@ -61,8 +61,7 @@ function asBareInterface(C) {
     if (key !== "constructor") Object.defineProperty(prototype, key, LISTED);
   tag(prototype, C.name);
   ($noteInterface(prototype), $prelude.mirrorInterface(prototype, name));
-  // File has the prototype of Blob.
-  if (name !== C.name || name === "Blob") return $standsFor(C, name);
+  if (name !== C.name) return $standsFor(C, name);
   ($prelude.arrivesAs($prelude.original(name), C), $prelude.arrivesAs(enginePrototype(name), prototype));
   return hide(C, Symbol.hasInstance, function (o) {
     return this === C && $prelude.isHost(o) && $isEngineInstance(o, name) ? true : hasInstance.call(this, o);

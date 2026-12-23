@@ -64,7 +64,7 @@ Conversely, the build does not always recognize a program that mostly computes, 
 Where the tiers meet:
 
 - The engine gets a copy of a date, a pattern or a URL. Its changes come back only in a program that is not closed, and only at the end of the call that it got the copy in. Properties that it adds to those, to a promise or to a buffer are lost.
-- Each tier has its own `process.argv`, and static code does not see what evaluated code stores in `process.env`. A stream of bytes does not detach the static buffer that it is given to enqueue. `Bun.serve` sends bytes above 512 MB in chunks.
+- Each tier has its own `process.argv`, and static code does not see what evaluated code stores in `process.env`. `Bun.serve` sends bytes above 512 MB in chunks.
 - In the engine, a built-in method such as `Map.prototype.get.call` refuses a static collection. C++ code that is given an array
   which the engine has kept may see the length that the engine last saw.
 - Each tier has its own memory of the size of a `Bun.file`. The stream of one that has grown since may go on to its new end.

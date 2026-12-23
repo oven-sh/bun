@@ -598,6 +598,7 @@ const isLocked = (o, key) => $is(o, "object") && isBuiltin(o) && textOnly(o.$$fo
 /** Those above the stand-ins for the engine's kinds of streams. */
 const TWIN_STAND_INS = __twinStandIns;
 const changeMirrored = (o, key, d) => false;
+const isBeingMade = o => false;
 const memberForEngine = (o, key) => {};
 const refuseIfSealed = (o, key, d) => {};
 const isSealedHolder = o => false;
@@ -608,6 +609,7 @@ const textOfAllFunctions = () => "";
 let hasAddedNames = false;
 function changeBuiltin(o, key, d, old) {
   "use shared";
+  if (isBeingMade(o)) return;
   $c_dyn_changes_builtin();
   if (o === Object.prototype && d && typeof key === "string" && $c_dyn_flags(o, key) < 0) hasAddedNames = true;
   if (isSealedHolder(o)) refuseIfSealed(o, key, d);

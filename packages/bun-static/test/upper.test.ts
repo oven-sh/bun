@@ -297,4 +297,26 @@ describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
     },
     600_000,
   );
+
+  test.concurrent.each(MODES)(
+    "may be forced on any program, without %s",
+    async without => {
+      using cwd = tempDir("bun-static-upper", {
+        "main.mjs": `
+          import { readFileSync } from "node:fs";
+          const all = Array.from({ length: +process.argv[2] }, (_, n) => "text " + n);
+          const ends = readFileSync("/proc/self/maps", "latin1").split("\\n").map(line => parseInt(line.split("-")[1], 16));
+          console.log(all.at(-1), ends.some(end => end > 2 ** 32 + 2 ** 20 && end < 24 * 2 ** 30));`,
+      });
+      const runWith = (seed: number, count: string) =>
+        run(cwd, ["./main", count], { BUN_STATIC_UPPER_SEED: `${seed}` });
+      await build(cwd, "main.mjs", without, { BUN_STATIC_UPPER_HEAP: "always" });
+      expect(await run(cwd, ["./main", "1"])).toBe("text 0 true");
+      expect([await runWith(0, "1e6"), await runWith(2, "1e6")]).toEqual(["text 999999 false", "text 999999 true"]);
+      await build(cwd, MIXED, without, { BUN_STATIC_UPPER_HEAP: "always" });
+      const expected = await run(cwd, [bunExe(), MIXED, "5"]);
+      for (let seed = 1; seed <= 12; seed++) expect([seed, await runWith(seed, "5")]).toEqual([seed, expected]);
+    },
+    600_000,
+  );
 });

@@ -9,8 +9,9 @@ export type Form = "Cell" | "Slots" | "Data";
 export const WORD_OPERATION = /^((Load|Store)(Cell|Slots|Data)|(Widen|Narrow)Cell)$/;
 /** What a V adds to the bits of a number. All addresses are below it. */
 export const BOX = 2 ** RUNTIME.ADDRESS_BITS;
-/** For tests: the heap has only so many megabytes below 4 GB. */
+/** For tests. See "Does it work in the upper heap?" in DEVELOPING.md. */
 export const HEAP_FIELDS = {
+  upper_trial: 1 + ["always", "soon"].indexOf(process.env.BUN_STATIC_UPPER_HEAP!),
   lower_room: Math.ceil(2 ** 20 * +(process.env.BUN_STATIC_LOWER_HEAP ?? 0)),
 };
 

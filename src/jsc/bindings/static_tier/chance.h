@@ -10,7 +10,20 @@ constexpr u64 LARGE_BUILD = 2 << 20;
 
 // It stays readable, like the rest of the heap that is not in use. The loads that src/hoisting.ts moves depend on that.
 static void forbid_stores(u64 from, u64 to) {
-  if (mprotect((P)from, to - from, PROT_READ)) die("out of memory");
+  if (mprotect((P)from, std::min(to, HEAP_END) - from, PROT_READ)) die("out of memory");
+}
+// For tests. With an odd seed, all of the heap is above 4 GB, and with an even one it soon gets there. Returns where it starts, or else 0.
+RARE u64 start_of_trial(u64 seed) {
+  const char* given = getenv("BUN_STATIC_UPPER_SEED");
+  seed = given ? strtoul(given, nullptr, 10) : 2 * seed + program.upper_trial;
+  if (!seed || getenv("BUN_STATIC_BYTES_INSIDE") || (lean.is_on && still_allowed().least() < 2 * UPPER_END)) return 0;
+  if (given && seed > HEAP) return seed;
+  auto below = [n = seed](u64 limit) mutable { return (n = std::rotl(n * 0x9e3779b97f4a7c15, 32)) % limit; };
+  u64 before = below(SEGMENT << below(9));
+  if (seed % 2 == 0) return HEAP_END - SEGMENT - before;
+  // What is cut to 32 bits then passes for a small number, a negative one, or a lower address.
+  u64 halves[] = { UPPER, 1ul << 31, IMAGE, state.stack_top, HEAP + below(HEAP_END - HEAP) }, half = halves[below(std::size(halves))];
+  return (1 + below(4)) * UPPER + half - before / 16;
 }
 INLINE u64 forbidden_of_gap(void) { return (state.gap - state.head_start) & -(u64)getpagesize(); }
 // See src/relocated.lds. In Bun itself, ld.so is not done with these until each function has been called.
@@ -51,7 +64,11 @@ static void choose_layout(void) {
   if (has_gap) state.gap = HUGE_PAGE + (dice[1] % slide & -HUGE_PAGE);
   if (has_gap && !program.lower_room && program.heap_size <= LARGE_BUILD) state.head_start = (dice[1] >> 32) % HEAD_START & -PAGE;
   // A test of the upper heap leaves so many bytes below it.
-  if (program.lower_room && UPPER_END > UPPER && !program.inspects && !program.finds_dangling) state.gap = (HEAP_END - SEGMENT - HEAP - roundUpToMultipleOf(HUGE_PAGE, (u64)program.heap_size) - program.lower_room) & -SEGMENT;
+  if ((program.lower_room || program.upper_trial) && UPPER_END > UPPER && !program.inspects && !program.finds_dangling) {
+    u64 first = HEAP + roundUpToMultipleOf(HUGE_PAGE, (u64)program.heap_size);
+    if (program.lower_room) state.gap = (HEAP_END - SEGMENT - first - program.lower_room) & -SEGMENT;
+    else if (u64 start = start_of_trial(dice[1] + program.site_count)) state.gap = (start - first) & -std::max(page, PAGE), state.head_start = 0, program.lower_room = 1;
+  }
   if (lean.is_on) map_first_of_heap();
   // Strings point into the desk, so it takes a 32-bit address that the code has left.
   if (u64 first = end_of_stubs() + SEGMENT, last = CARDS - sizeof(Desk) - SEGMENT; first < last) {

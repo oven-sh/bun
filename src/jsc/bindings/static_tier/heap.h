@@ -141,6 +141,8 @@ INLINE void leave_gap(void) {
   if (!(pages_in_gap = (state.gap - state.head_start) / PAGE)) return;
   if (program.heap_size) forbid_stores(page_top * PAGE + SEGMENT, page_top * PAGE + forbidden_of_gap());
   allocate_from(first_own_page = page_top += pages_in_gap);
+  // See "start_of_trial".
+  if (UNLIKELY(page_top > LOWER_PAGES) && !extend_heap(0)) die("out of memory");
 }
 // For a loop over all pages.
 INLINE u64 past_gap(u64 n) { return n < first_own_page && n * PAGE >= HEAP + program.heap_size ? first_own_page : n; }

@@ -41,7 +41,7 @@ static B may_map_heap_to(u64 end) {
 // The shapes lie between the two heaps. To the collector they are a cell without references that never dies.
 // It reaches 4 GB, so no other lies on both sides of that, nor where small negative numbers point. The empty entries of caches are among those.
 static void enclose_shapes(void) {
-  if (UPPER_END <= UPPER) return;
+  if (UPPER_END <= UPPER || page_top > LOWER_PAGES) return;
   page_top = UPPER / PAGE, state.used_pages += page_top - LOWER_PAGES;
   for (u64 n = LOWER_PAGES; n < page_top; n++) page_state[n] = USED, state.pages[n] = Page { .head = LOWER_PAGES };
   Page& head = state.pages[LOWER_PAGES];

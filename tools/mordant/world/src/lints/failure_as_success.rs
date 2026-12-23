@@ -1,6 +1,7 @@
 use crate::flow::{Graph, Origin, Origins};
 use crate::ir::*;
-use crate::{FastSet, Finding, Lint, Pass, World, first_ty, parallel};
+use crate::messages::error_of;
+use crate::{FastSet, Finding, Lint, Pass, World, parallel};
 
 /// A failure takes the way of a success, and nothing looks at what went wrong.
 ///
@@ -36,11 +37,6 @@ fn is_named(world: &World, variant: &Variant, names: &[&str]) -> bool {
 
 fn is_failure(world: &World, variant: &Variant) -> bool {
     variant.fields.len() == 1 && is_named(world, variant, FAILURES)
-}
-
-fn error_of(world: &World, ty: Ty) -> Option<Ty> {
-    let (def, args) = world.as_adt(ty)?;
-    first_ty(args.get(1..)?).filter(|_| world.path(def) == "core::result::Result")
 }
 
 struct Look<'a> {

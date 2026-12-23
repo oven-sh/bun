@@ -1,0 +1,2 @@
+[bun_lint]
+"message_matched:src/lint/linter/fixer.rs" = 3

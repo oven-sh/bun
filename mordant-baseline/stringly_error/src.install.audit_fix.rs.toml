@@ -1,0 +1,2 @@
+[bun_install]
+"stringly_error:src/install/audit_fix.rs" = 2

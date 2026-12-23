@@ -1,0 +1,2 @@
+[bun_lint_unicorn]
+"stringly_error:src/lint/unicorn/lib.rs" = 1

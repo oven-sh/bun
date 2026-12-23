@@ -1,0 +1,2 @@
+[bun_lint_json]
+"stringly_error:src/lint/json/lib.rs" = 1

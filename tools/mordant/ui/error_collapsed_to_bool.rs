@@ -1,5 +1,5 @@
 // A crate fn folds a `Result`'s typed error into a bare `false`/`None`, and a call drops even that.
-
+#![allow(stringly_error)]
 struct SysError(i32);
 
 fn sys_write(buf: &mut Vec<u8>, bytes: &[u8]) -> Result<usize, SysError> {

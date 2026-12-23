@@ -1,0 +1,2 @@
+[bun_runtime]
+"stringly_error:src/runtime/api/compile_ahead_of_time.rs" = 1

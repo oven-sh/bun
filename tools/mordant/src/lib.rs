@@ -68,7 +68,6 @@ mod stale_across_reentry;
 mod stale_panic_message;
 mod stale_safety_comment;
 mod stringified_error;
-mod stringly_error;
 mod tuple_wants_struct;
 mod unchecked_construction;
 mod unchecked_input_len;
@@ -98,8 +97,6 @@ pub struct MordantConfig {
     /// Opt-in key-expression forms: "to-bits", "ptr-cast". Both are legitimate
     /// in interning code, so neither is on by default.
     pub key_not_identity_forms: Vec<String>,
-    /// Also flag `Box<dyn Error>` as a stringly error type.
-    pub stringly_error_include_box_dyn: bool,
     /// Fully qualified method paths that never produce a valid map key (e.g. a
     /// NaN-boxing `Value::to_bits`). Checked in key position of `insert`/`entry`.
     pub key_not_identity_methods: Vec<String>,
@@ -322,10 +319,10 @@ fn register(
         return_wider_than_body::ReturnWiderThanBody, runtime_typestate::RuntimeTypestate,
         sentinel_integer::SentinelInteger, stale_across_reentry::StaleAcrossReentry,
         stale_panic_message::StalePanicMessage, stale_safety_comment::StaleSafetyComment,
-        stringified_error::StringifiedError, stringly_error::StringlyError,
-        tuple_wants_struct::TupleWantsStruct, unchecked_construction::UncheckedConstruction,
-        unchecked_input_len::UncheckedInputLen, unit_mismatch::UnitMismatch,
-        unread_error_variant::UnreadErrorVariant, wildcard_over_own_enum::WildcardOverOwnEnum,
+        stringified_error::StringifiedError, tuple_wants_struct::TupleWantsStruct,
+        unchecked_construction::UncheckedConstruction, unchecked_input_len::UncheckedInputLen,
+        unit_mismatch::UnitMismatch, unread_error_variant::UnreadErrorVariant,
+        wildcard_over_own_enum::WildcardOverOwnEnum,
     };
     let disabled: &'static [String] = resolve_disabled(&config.disabled).leak();
     baseline::disable(disabled);
@@ -335,7 +332,6 @@ fn register(
         known: Vec::new(),
         test_build,
     };
-    r.add(true, move || StringlyError { config });
     r.add(true, move || KeyNotIdentity::new(config));
     r.add(true, || StringifiedError);
     r.add(true, move || UncheckedConstruction::new(config));

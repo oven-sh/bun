@@ -1,0 +1,2 @@
+[bun_lint]
+"stringly_error:src/lint/modules.rs" = 1

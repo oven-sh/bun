@@ -1,0 +1,2 @@
+[bun_lint_react]
+"stringly_error:src/lint/react/rules/react_jsx_sort_props.rs" = 1

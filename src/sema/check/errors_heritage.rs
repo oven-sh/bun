@@ -621,16 +621,13 @@ impl Checker<'_, '_> {
         base_type: TypeId,
     ) {
         let hir = self.hir(file);
-        // `getPropertiesOfType`
-        let apparent_base = self.apparent_type(base_type);
-        let (Some(base_members), Some(own_members)) =
-            (self.members(apparent_base), self.members(class_type))
-        else {
+        let base_properties = self.properties_of_type(base_type);
+        let Some(own_members) = self.members(class_type) else {
             return;
         };
         let property_or_accessor = SymFlags::PROPERTY | SymFlags::ACCESSOR;
         let mut missed_properties: Vec<&Prop> = Vec::new();
-        'base_property_check: for base_property in &base_members.shape().props {
+        'base_property_check: for base_property in base_properties {
             let base = self.target_symbol(base_property);
             if self.is_prototype_of_class(base) {
                 continue;
@@ -983,7 +980,8 @@ impl Checker<'_, '_> {
             if without_conflict.contains(&base) {
                 continue;
             }
-            let Some(members) = self.members(base) else {
+            // `getPropertiesOfType`
+            let Some((_, members)) = self.members_of_base_type(base, None) else {
                 continue;
             };
             let mut has_conflict = false;
@@ -1311,7 +1309,8 @@ impl Checker<'_, '_> {
             if error_node.is_none()
                 && let Some((interface, sym)) = cx.interface
                 && !self.base_types(sym).iter().any(|&base| {
-                    self.structured_members(base).is_some_and(|m| {
+                    // `getIndexInfoOfType(base, ..)`
+                    self.members_for_index_infos(base).is_some_and(|m| {
                         let index = m.index_infos();
                         index.iter().any(|i| i.key == check.key)
                             && index.iter().any(|i| i.key == info.key)

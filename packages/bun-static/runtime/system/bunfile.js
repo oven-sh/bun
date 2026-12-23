@@ -90,10 +90,13 @@ class Range {
   get isOwnSlice() {
     return this.isSlice && (!this.endsLikeStream || this.askedSize !== UNKNOWN);
   }
+  get sizeOfRead() {
+    return this.endsLikeStream ? Math.min(this.size, this.askedSize) : this.size;
+  }
   /** What a read gets, or a copy, which goes on behind the end of a stream. The limit is infinite if there is none. */
   describe(isForCopy = false) {
     const [{ from }, isSlice] = [this, isForCopy ? this.isOwnSlice : this.isSlice];
-    const size = this.endsLikeStream && !isForCopy ? Math.min(this.size, this.askedSize) : this.size;
+    const size = isForCopy ? this.size : this.sizeOfRead;
     return {
       target: this.store.target,
       from: isSlice ? from : 0,

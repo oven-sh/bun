@@ -1,20 +1,33 @@
 // Bun.write, and the methods of a Blob that change its file, as write_file_internal in Blob.rs.
 
 const { WAITING, binding, moving, newCall, start } = require("./files");
-const { IN_ENGINE, bytesIn, callInEngine } = require("./interfaces");
+const { IN_ENGINE, bytesIn, callInEngine, piecesOf } = require("./interfaces");
 const { Store, errorOfBlob, localFile } = require("./bunfile");
 const { Blob, partOf, forgetSize } = require("./blobs");
 
-const [EPERM, ENOENT, O_WRONLY, O_TRUNC, O_NONBLOCK] = [-1, -2, 1, 0o1000, 0o4000];
+const [EPERM, ENOENT, O_WRONLY, O_CREAT, O_TRUNC, O_NONBLOCK] = [-1, -2, 1, 0o100, 0o1000, 0o4000];
 const [FIFO, REGULAR] = [1, 8];
 /** Bun writes less than this before it returns. */
 const AT_ONCE = 2 ** 18;
 const promised = (name, call) => new Promise((resolve, reject) => start(name, call, resolve, reject));
 const isEmbedded = file => typeof file === "string" && file.startsWith("/$" + "bunfs");
 
-function writeLater({ file, range, createsPath }, data, before = 0) {
+/** Of bytes that only the engine has room for. Its Bun.write would copy all of them first. */
+async function writeInPieces(to, bytes) {
+  const open = () => binding.openSync(to.file, O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK, 0o666);
+  const fd = typeof to.file === "number" ? to.file : withParents(to, open);
+  try {
+    for (const piece of piecesOf(bytes)) await writeLater({ ...to, file: fd }, piece);
+    return bytes.length;
+  } finally {
+    if (fd !== to.file) binding.closeSync(fd);
+  }
+}
+function writeLater(to, data, before = 0) {
+  const { file, range, createsPath } = to;
+  if ($prelude.isHost(data)) return writeInPieces(to, data);
   // Only the engine has room for so many bytes.
-  if (typeof data === "string" ? $isHugeText(data) : $prelude.isHost(data))
+  if (typeof data === "string" && $isHugeText(data))
     return $inEngine("Bun.write")(file, data, { createPath: createsPath && typeof file !== "number" });
   const bytes = typeof data === "string" ? Buffer.from(data) : data;
   const convert = ([count]) => before + count;
@@ -71,7 +84,7 @@ function copyFile(to, range) {
     (to.mode === undefined ? 0 : HAS_MODE | to.mode) |
     (to.createsPath ? CREATES_PATH : 0) |
     (to.range?.store.mode & KNOWN_KIND);
-  const count = Math.min(limit, to.range?.describe().limit ?? Infinity);
+  const count = Math.min(limit, to.range?.isSlice ? to.range.sizeOfRead : Infinity);
   function convert(reply) {
     if (reply.length === 1) return reply[0];
     const [errno, , , , shown] = reply;

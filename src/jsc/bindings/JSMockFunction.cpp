@@ -2855,10 +2855,13 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionMocked, (JSC::JSGlobalObject*, JSC::CallF
 using namespace Bun;
 using namespace JSC;
 
-// Helper function for native code to set the overriden Date.now() time
+// The only store to overridenDateNow. With `bun test --isolate` the DOM package runs in a second
+// global (lastingRealm() in TestEnvironment.cpp), and its Date has to read the test file's clock.
 extern "C" [[ZIG_EXPORT(nothrow)]] void JSMock__setOverridenDateNow(JSC::JSGlobalObject* globalObject, double time_ms)
 {
     globalObject->overridenDateNow = time_ms;
+    if (auto* realm = WebCore::clientData(globalObject->vm())->testEnvironmentRealm)
+        realm->overridenDateNow = time_ms;
 }
 
 // Helper function for native code to get the current Unix epoch time in milliseconds
@@ -2912,7 +2915,7 @@ BUN_DEFINE_HOST_FUNCTION(JSMock__jsSetSystemTime, (JSC::JSGlobalObject * globalO
     if (std::isinf(ms)) {
         return Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, makeString("setSystemTime() expects a finite number, a Date or a date string. Received "_s, ms > 0 ? "Infinity"_s : "-Infinity"_s));
     }
-    globalObject->overridenDateNow = ms;
+    JSMock__setOverridenDateNow(globalObject, ms);
     // Rebase the Rust-side fake-timers offset so advanceTimersByTime ticks
     // from this value instead of the activation-time clock.
     Bun__FakeTimers__setSystemTime(globalObject, ms);

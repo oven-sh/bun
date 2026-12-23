@@ -176,6 +176,28 @@ it(".params works on dynamic routes", () => {
   expect(id).toBe("hello-world");
 });
 
+it.each([
+  ["users/[id]/editProfile", "/users/Ab/editProfile", { id: "Ab" }],
+  ["users/[id]/editProfile", "/users/Ab/editprofile", { id: "Ab" }],
+  ["Blog/[postId]", "/Blog/Ab", { postId: "Ab" }],
+  ["Blog/[postId]", "/blog/Ab", { postId: "Ab" }],
+  ["pt-BR/[...rest]", "/pt-BR/A/b", { rest: "A/b" }],
+  ["pt-BR/[[...rest]]", "/pt-BR", {}],
+])("%s, which has uppercase letters, matches %s", (route, url, params) => {
+  using dir = tempDir("fsr-uppercase", { [`${route}.tsx`]: "" });
+  const router = new FileSystemRouter({ dir: String(dir), style: "nextjs" });
+  const match = router.match(url);
+  expect({ name: match?.name, params: match?.params }).toEqual({ name: `/${route}`, params });
+  expect(router.match(url.toUpperCase())).toBeNull();
+});
+
+it("folders match as written or all in lowercase, for static and dynamic routes alike", () => {
+  using dir = tempDir("fsr-mixed-case", { "Admin/Users/list.tsx": "", "Admin/Users/[id].tsx": "" });
+  const router = new FileSystemRouter({ dir: String(dir), style: "nextjs" });
+  const names = ["/Admin/Users/list", "/admin/users/list", "/Admin/users/list"].map(it => router.match(it)?.name);
+  expect(names).toEqual(["/Admin/Users/list", "/Admin/Users/list", undefined]);
+});
+
 it("should support static routes", () => {
   // set up the test
   const { dir } = make(["index.tsx", "posts/[id].tsx", "posts.tsx", "posts/hey.tsx"]);

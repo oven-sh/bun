@@ -8,6 +8,7 @@ pub mod cli;
 mod config;
 mod doctor;
 mod editorconfig;
+mod error;
 mod files;
 mod for_rules;
 mod prettier;
@@ -17,16 +18,17 @@ pub use bun_format::options::Flavor as FormatFlavor;
 pub(crate) use files::Exclusions;
 
 use crate::doctor::{Modules, watching};
-use crate::run::{Environment, Fatal, Outcome, Pool};
+use crate::run::{Environment, Outcome, Pool};
 use crate::{fs, git, paths};
 use bstr::BStr;
 use bun_collections::index_sort::sort_slice_by;
 use bun_core::env_var::feature_flag;
 use bun_core::strings;
+use bun_format::html::OwnedSyntaxError;
 use bun_format::options::{Code, Goal, ParsePart, PartError, ProgramKind, ScriptLanguage, Then};
 use bun_format::pragma::BeforeParsing;
 use bun_format::settled::Verdict;
-use bun_format::syntax_error::SyntaxError;
+use bun_format::syntax_error::{Message, SyntaxError};
 use bun_format::tailwind::Tailwind;
 use bun_format::verify::Program;
 use bun_format::{FormatError, FormatOptions, Scratch};
@@ -34,7 +36,7 @@ use bun_lint::ast::File;
 use bun_lint::js_plugin::{HEAVY, Unformatted};
 use bun_lint::json::{Notation, parse_as};
 use bun_lint::language::{LanguageOptions, Parser, SourceType};
-use bun_lint::linter::TypesInJavaScript;
+use bun_lint::linter::{Rejection, TypesInJavaScript};
 use bun_lint::utils::text::ends_with_ignore_ascii_case as ends_in;
 use bun_sema::atom::{Intern, Interner, InternerPerThread};
 use bun_sema::bind::{BindOptions, Recycled, bind, bind_for_format_in, try_bind_for_format_in};
@@ -45,8 +47,9 @@ use bun_sema::util::FxHashMap;
 use bun_sema_parser::Summary;
 use bun_threading::Guarded;
 use cli::{LogLevel, Options};
-pub(crate) use config::duplicated_mapping_key;
 use config::{Configs, Conventions, Flavor, Frontend, May, Resolved};
+pub(crate) use config::{duplicated_mapping_key, js_yaml_message};
+use error::Error;
 use files::{Expanded, Ignored, Kind, Language, Target, When};
 pub use for_rules::ForRules;
 use std::borrow::Cow;
@@ -61,14 +64,93 @@ macro_rules! pretty {
     };
 }
 
-const NESTED_TOO_DEEPLY: &[u8] = b"The code is nested too deeply";
-const TOO_LONG: &[u8] = b"The formatted code is too long for a string";
 const MAKE_IT_A_WARNING: &[u8] = b"\n  Use --allow-unsupported to make this a warning.";
 
 /// An error or warning about a file's text, with its location.
 struct Problem {
-    message: Vec<u8>,
+    reason: Reason,
     at: Option<SourcePosition>,
+}
+
+enum Reason {
+    Utf16,
+    NestedTooDeeply,
+    TooLong,
+    UnknownParser(Box<[u8]>),
+    Invalid(Kind),
+    Syntax(Message),
+    Script(Option<Box<Diagnostic>>),
+    Rejected(Rejection),
+    Html(OwnedSyntaxError),
+    /// From `toml::syntax_error`.
+    Toml(Vec<u8>),
+    Bug,
+    Changed(Change),
+}
+
+#[derive(Copy, Clone)]
+enum Change {
+    Contents,
+    ContentsLikePrettier,
+    Meaning,
+    Behavior,
+    BehaviorBySorting,
+}
+
+impl Reason {
+    fn message(&self) -> Vec<u8> {
+        match self {
+            Reason::Utf16 => b"This file is UTF-16. bun fmt only reads UTF-8".to_vec(),
+            Reason::NestedTooDeeply => b"The code is nested too deeply".to_vec(),
+            Reason::TooLong => b"The formatted code is too long for a string".to_vec(),
+            Reason::UnknownParser(parser) => cannot_resolve_parser(parser),
+            Reason::Invalid(kind) => {
+                let name = match kind {
+                    Kind::Script => "JavaScript",
+                    Kind::Json(_) => "JSON",
+                    Kind::Css(_) => "CSS",
+                    Kind::Yaml => "YAML",
+                    Kind::Markdown => "Markdown",
+                    Kind::Mdx => "MDX",
+                    Kind::GraphQl => "GraphQL",
+                    Kind::Handlebars => "Handlebars",
+                    Kind::Toml => "TOML",
+                    Kind::Html(_) => "HTML",
+                    Kind::Svelte => "Svelte",
+                };
+                format!("This is not valid {name}").into_bytes()
+            }
+            Reason::Syntax(message) => message.text().into(),
+            Reason::Script(first) => {
+                let text = |it: &Diagnostic| Some(bun_sema::messages::message(it.code)?.1);
+                let Some((first, text)) = first.as_ref().and_then(|it| Some((it, text(it)?)))
+                else {
+                    return b"Unexpected token".to_vec();
+                };
+                let mut message = Vec::new();
+                bun_sema::messages::format(&mut message, text, &first.args);
+                message
+            }
+            Reason::Rejected(why) => why.message.clone(),
+            Reason::Html(error) => error.message(),
+            Reason::Toml(message) => message.clone(),
+            Reason::Bug => {
+                b"The formatter failed, so this file was not formatted. This is a bug in Bun".into()
+            }
+            Reason::Changed(change) => {
+                let what = match change {
+                    Change::Contents => "formatting would change its contents",
+                    Change::ContentsLikePrettier => {
+                        "formatting like Prettier would change its contents"
+                    }
+                    Change::Meaning => "formatting would change its meaning",
+                    Change::Behavior => "formatting would change what the code does",
+                    Change::BehaviorBySorting => "sorting imports would change what the code does",
+                };
+                format!("Not formatted, because {what}").into_bytes()
+            }
+        }
+    }
 }
 
 struct SourcePosition {
@@ -80,19 +162,16 @@ struct SourcePosition {
 
 impl Problem {
     /// A problem with the whole file, so it has no location.
-    fn new(message: &[u8]) -> Problem {
-        Problem {
-            message: message.to_vec(),
-            at: None,
-        }
+    fn new(reason: Reason) -> Problem {
+        Problem { reason, at: None }
     }
 
     /// For JavaScript and TypeScript, where U+2028 also ends a line. `offset` is the parser's offset.
     #[cold]
-    fn in_file(file: &File, message: &[u8], offset: u32) -> Problem {
+    fn in_file(file: &File, reason: Reason, offset: u32) -> Problem {
         let at = file.position(offset);
         Problem {
-            message: message.to_vec(),
+            reason,
             at: Some(SourcePosition {
                 line: at.line,
                 column: at.column + 1,
@@ -103,8 +182,8 @@ impl Problem {
 
     /// For every other language. `offset` is a byte offset in `text`, not counting a byte order mark.
     #[cold]
-    fn at(text: &[u8], message: &[u8], offset: u32) -> Problem {
-        PositionFinder::new(text).problem(message, offset)
+    fn at(text: &[u8], reason: Reason, offset: u32) -> Problem {
+        PositionFinder::new(text).problem(reason, offset)
     }
 
     /// Prints it like every other Bun error: the line, a caret, the message and the location.
@@ -112,7 +191,7 @@ impl Problem {
         let message = bun_ast::Msg {
             kind,
             data: bun_ast::Data {
-                text: self.message.clone().into(),
+                text: self.reason.message().into(),
                 location: Some(bun_ast::Location {
                     file: display_name.to_vec().into(),
                     line: self.at.as_ref().map_or(-1, |it| it.line as i32),
@@ -161,7 +240,7 @@ impl<'a> PositionFinder<'a> {
     }
 
     /// `offset` is a byte offset in the text, not counting a byte order mark.
-    fn problem(&mut self, message: &[u8], offset: u32) -> Problem {
+    fn problem(&mut self, reason: Reason, offset: u32) -> Problem {
         let (text, end) = (self.text, self.text.len().min(offset as usize));
         if end < self.searched {
             *self = PositionFinder::new(text);
@@ -185,7 +264,7 @@ impl<'a> PositionFinder<'a> {
             }
         };
         Problem {
-            message: message.to_vec(),
+            reason,
             at: Some(SourcePosition {
                 line: self.line,
                 column: self.measured.1 + 1,
@@ -201,7 +280,7 @@ enum Failure {
     /// A formatter bug: it couldn't print the file.
     Bug,
     /// `--debug-check` found that the formatted output doesn't mean the same as the file.
-    Changed(&'static str),
+    Changed(Change),
     /// TOML that can't be parsed, with the error. oxfmt silently skips such a file, so it isn't an error.
     Unread(Problem),
 }
@@ -251,12 +330,6 @@ fn cannot_force_parser_on(directory_argument: &[u8], parser: &[u8]) -> Vec<u8> {
     text.extend_from_slice(b"\n  Name the files, or use a glob: bun fmt --parser ");
     text.extend_from_slice(&[parser, b" \"", &base, b"**/*.", extension, b"\""].concat());
     text
-}
-
-/// Reads all of standard input. `Err` is the message to print.
-fn read_stdin() -> Result<Vec<u8>, Vec<u8>> {
-    fs::read_stdin()
-        .map_err(|error| [&b"Cannot read standard input: "[..], &fs::describe(&error)].concat())
 }
 
 /// Code from standard input.
@@ -442,20 +515,14 @@ impl<'a> ParseErrors<'a> {
 }
 
 fn syntax_error(file: &File, first: Option<&Diagnostic>) -> Problem {
-    let mut message = Vec::new();
-    match first.and_then(|it| Some((it, bun_sema::messages::message(it.code)?.1))) {
-        Some((diagnostic, text)) => {
-            bun_sema::messages::format(&mut message, text, &diagnostic.args)
-        }
-        None => message.extend_from_slice(b"Unexpected token"),
-    }
-    Problem::in_file(file, &message, first.map_or(0, |it| it.start))
+    let reason = Reason::Script(first.cloned().map(Box::new));
+    Problem::in_file(file, reason, first.map_or(0, |it| it.start))
 }
 
 /// For code that isn't JavaScript or TypeScript.
 #[cold]
 fn syntax_error_at(text: &[u8], SyntaxError(message, offset): SyntaxError) -> Problem {
-    Problem::at(text, message.text().as_bytes(), offset)
+    Problem::at(text, Reason::Syntax(message), offset)
 }
 
 /// Buffers allocated while formatting a file and reused for the next one.
@@ -637,9 +704,7 @@ fn format(
     scratch.warnings.clear();
     // Windows PowerShell's `>` writes UTF-16. Some parsers would read it as UTF-8 with a NUL next to every letter.
     if matches!(text, [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..]) {
-        return Err(Failure::Syntax(Problem::new(
-            b"This file is UTF-16. bun fmt only reads UTF-8",
-        )));
+        return Err(Failure::Syntax(Problem::new(Reason::Utf16)));
     }
     // `name` decides the kind of file. `path` decides whether it's TypeScript.
     let name = options
@@ -647,7 +712,7 @@ fn format(
         .as_deref()
         .filter(|it| !it.is_empty())
         .unwrap_or(path);
-    let finish = |done: Result<(), FormatError>, mut out: Vec<u8>, what: &str| match done {
+    let finish = |done: Result<(), FormatError>, mut out: Vec<u8>, what: Kind| match done {
         Ok(()) => {
             if resolved.frontend.omits_final_newline() {
                 without_final_newline(&mut out);
@@ -655,40 +720,39 @@ fn format(
             let cursor = bun_format::cursor::cursor_in_formatted_text(text, options, &out);
             Ok((out, cursor))
         }
-        Err(FormatError::SyntaxError) => Err(Failure::Syntax(Problem::new(
-            format!("This is not valid {what}").as_bytes(),
-        ))),
+        Err(FormatError::SyntaxError) => Err(Failure::Syntax(Problem::new(Reason::Invalid(what)))),
         Err(FormatError::SyntaxErrorAt(error)) => {
             Err(Failure::Syntax(syntax_error_at(text, error)))
         }
-        Err(FormatError::NestedTooDeeply) => Err(Failure::Syntax(Problem::new(NESTED_TOO_DEEPLY))),
-        Err(FormatError::TooLong) => Err(Failure::Syntax(Problem::new(TOO_LONG))),
+        Err(FormatError::NestedTooDeeply) => {
+            Err(Failure::Syntax(Problem::new(Reason::NestedTooDeeply)))
+        }
+        Err(FormatError::TooLong) => Err(Failure::Syntax(Problem::new(Reason::TooLong))),
         Err(FormatError::InvalidDocument) => Err(Failure::Bug),
     };
     let mut out = Vec::new();
     let kind = Kind::with_options(name, options);
     if let (None, Some(parser)) = (kind, &options.parser) {
-        return Err(Failure::Syntax(Problem::new(&cannot_resolve_parser(
-            parser,
-        ))));
+        let reason = Reason::UnknownParser(parser.clone());
+        return Err(Failure::Syntax(Problem::new(reason)));
     }
     match kind {
         Some(Kind::Script) | None => {}
         Some(Kind::Json(parser)) => {
             let done = bun_format::json::format(text, parser, options, &mut scratch.json, &mut out);
-            return finish(done, out, "JSON");
+            return finish(done, out, Kind::Json(parser));
         }
         Some(Kind::Css(parser)) => {
             let done = bun_format::css::format(text, parser, options, &mut scratch.css, &mut out);
-            return finish(done, out, "CSS");
+            return finish(done, out, Kind::Css(parser));
         }
         Some(Kind::Yaml) => {
             let done = bun_format::yaml::format(text, options, &mut scratch.yaml, &mut out);
             if verifies && done.is_ok() && out != text && !is_same_value(Notation::Yaml, text, &out)
             {
-                return Err(Failure::Changed("formatting would change its contents"));
+                return Err(Failure::Changed(Change::Contents));
             }
-            return finish(done, out, "YAML");
+            return finish(done, out, Kind::Yaml);
         }
         Some(kind @ (Kind::Markdown | Kind::Mdx)) => {
             let mut blocks = scratch.blocks.take().unwrap_or_default();
@@ -700,41 +764,24 @@ fn format(
             let format_block: Option<&mut bun_format::markdown::FormatBlock<'_>> =
                 Some(&mut format_block);
             let markdown = &mut scratch.markdown;
-            let (done, what) = match kind {
-                Kind::Mdx => (
-                    bun_format::markdown::format_mdx_with(
-                        text,
-                        options,
-                        markdown,
-                        &mut out,
-                        format_block,
-                    ),
-                    "MDX",
-                ),
-                _ => (
-                    bun_format::markdown::format_with(
-                        text,
-                        options,
-                        markdown,
-                        &mut out,
-                        format_block,
-                    ),
-                    "Markdown",
-                ),
+            let format = match kind {
+                Kind::Mdx => bun_format::markdown::format_mdx_with,
+                _ => bun_format::markdown::format_with,
             };
+            let done = format(text, options, markdown, &mut out, format_block);
             scratch.blocks = Some(blocks);
-            return finish(done, out, what);
+            return finish(done, out, kind);
         }
         Some(Kind::GraphQl) => {
             let done = bun_format::graphql::format(text, options, &mut scratch.graphql, &mut out);
-            return finish(done, out, "GraphQL");
+            return finish(done, out, Kind::GraphQl);
         }
         Some(Kind::Toml) => {
             let done = bun_format::toml::format(text, options, &mut out);
             if done == Err(FormatError::SyntaxError)
                 && let Some((message, offset)) = bun_format::toml::syntax_error(text)
             {
-                let error = Problem::at(text, &message, offset);
+                let error = Problem::at(text, Reason::Toml(message), offset);
                 return Err(match options.flavor.is_oxfmt() {
                     true => Failure::Unread(error),
                     false => Failure::Syntax(error),
@@ -742,9 +789,9 @@ fn format(
             }
             if verifies && done.is_ok() && out != text && !is_same_value(Notation::Toml, text, &out)
             {
-                return Err(Failure::Changed("formatting would change its contents"));
+                return Err(Failure::Changed(Change::Contents));
             }
-            return finish(done, out, "TOML");
+            return finish(done, out, Kind::Toml);
         }
         Some(Kind::Svelte) => {
             let plain = Resolved::default();
@@ -765,13 +812,17 @@ fn format(
                 && out != text
                 && !bun_format::svelte::has_same_content(text, &out, options, parse)
             {
-                return Err(Failure::Changed("formatting would change its contents"));
+                return Err(Failure::Changed(Change::Contents));
             }
             let mut positions = PositionFinder::new(text);
-            scratch.warnings = (scratch.svelte.unformatted().iter())
-                .map(|it| positions.problem(&it.message, it.at))
+            let reason = |it| match it {
+                bun_format::svelte::Reason::Syntax(message) => Reason::Syntax(message),
+                bun_format::svelte::Reason::Script(why) => Reason::Rejected(why),
+            };
+            scratch.warnings = (scratch.svelte.unformatted())
+                .map(|it| positions.problem(reason(it.reason), it.at))
                 .collect();
-            return finish(done, out, "Svelte");
+            return finish(done, out, Kind::Svelte);
         }
         Some(Kind::Handlebars) => {
             let done =
@@ -779,13 +830,11 @@ fn format(
             if verifies && done.is_ok() && out != text {
                 match bun_format::handlebars::has_same_meaning(text, &out, options) {
                     Ok(true) => {}
-                    Ok(false) => {
-                        return Err(Failure::Changed("formatting would change its meaning"));
-                    }
-                    Err(error) => return finish(Err(error), out, "Handlebars"),
+                    Ok(false) => return Err(Failure::Changed(Change::Meaning)),
+                    Err(error) => return finish(Err(error), out, Kind::Handlebars),
                 }
             }
-            return finish(done, out, "Handlebars");
+            return finish(done, out, Kind::Handlebars);
         }
         Some(Kind::Html(parser)) => {
             let plain = Resolved::default();
@@ -806,17 +855,15 @@ fn format(
                 && out != text
                 && !bun_format::html::has_same_content(text, &out, parser, options)
             {
-                return Err(Failure::Changed(
-                    "formatting like Prettier would change its contents",
-                ));
+                return Err(Failure::Changed(Change::ContentsLikePrettier));
             }
             if matches!(done, Err(FormatError::SyntaxError))
-                && let Some((message, offset)) = bun_format::html::syntax_error(text, parser)
+                && let Some((error, at)) = bun_format::html::syntax_error(text, parser)
             {
-                return Err(Failure::Syntax(Problem::at(text, &message, offset)));
+                return Err(Failure::Syntax(Problem::at(text, Reason::Html(error), at)));
             }
             let cursor = done.as_ref().ok().copied().flatten();
-            return finish(done.map(|_| ()), out, "HTML").map(|(out, _)| (out, cursor));
+            return finish(done.map(|_| ()), out, Kind::Html(parser)).map(|(out, _)| (out, cursor));
         }
     }
     let text = match bun_format::pragma::before_parsing(text, options) {
@@ -930,7 +977,7 @@ fn print<'a>(
     scratch: &mut Scratches,
 ) -> Result<Formatted, Failure> {
     let ParseErrors::First(first_error) = parse_errors else {
-        return Err(Failure::Syntax(Problem::new(NESTED_TOO_DEEPLY)));
+        return Err(Failure::Syntax(Problem::new(Reason::NestedTooDeeply)));
     };
     let options = &how.resolved.options;
     // `babel` rejects TypeScript syntax. The parsers that accept it have to be selected by name.
@@ -948,11 +995,8 @@ fn print<'a>(
         (FormatFlavor::Prettier, _) => bun_lint::linter::prettier_rejection(file, types),
     };
     if let Some(why) = rejection {
-        return Err(Failure::Syntax(Problem::in_file(
-            file,
-            &why.message,
-            why.at,
-        )));
+        let (at, reason) = (why.at, Reason::Rejected(why));
+        return Err(Failure::Syntax(Problem::in_file(file, reason, at)));
     }
     let mut out = Vec::new();
     let parse = |part: &[u8], then: &mut dyn for<'b> FnMut(&'b File<'b>)| {
@@ -973,9 +1017,9 @@ fn print<'a>(
             return Err(Failure::Syntax(syntax_error_at(file.text(), error)));
         }
         Err(FormatError::NestedTooDeeply) => {
-            return Err(Failure::Syntax(Problem::new(NESTED_TOO_DEEPLY)));
+            return Err(Failure::Syntax(Problem::new(Reason::NestedTooDeeply)));
         }
-        Err(FormatError::TooLong) => return Err(Failure::Syntax(Problem::new(TOO_LONG))),
+        Err(FormatError::TooLong) => return Err(Failure::Syntax(Problem::new(Reason::TooLong))),
         Err(FormatError::InvalidDocument) => return Err(Failure::Bug),
     };
     if how.resolved.frontend.omits_final_newline() {
@@ -1001,9 +1045,7 @@ fn print<'a>(
                     .is_ok()
         });
         if !is_same {
-            return Err(Failure::Changed(
-                "formatting would change what the code does",
-            ));
+            return Err(Failure::Changed(Change::Behavior));
         }
     }
     Ok((out, cursor))
@@ -1012,16 +1054,14 @@ fn print<'a>(
 fn format_as(how: &How, text: &[u8], scratch: &mut Scratches) -> Result<Formatted, Failure> {
     with_file(how, text, |file, program, parse_errors| {
         if let ParseErrors::TooDeep = parse_errors {
-            return Err(Failure::Syntax(Problem::new(NESTED_TOO_DEEPLY)));
+            return Err(Failure::Syntax(Problem::new(Reason::NestedTooDeeply)));
         }
         // If sorting moves imports, the file is parsed again.
         let how_to_sort = how.resolved.options.sort_imports.as_deref();
         match how_to_sort.and_then(|how| bun_format::sort_imports::sorted_text(file, how)) {
             Some(sorted) => with_file(how, &sorted, |after, program, parse_errors| {
                 if how.verifies && !how_to_sort.is_some_and(|it| it.keeps_imports(file, after)) {
-                    return Err(Failure::Changed(
-                        "sorting imports would change what the code does",
-                    ));
+                    return Err(Failure::Changed(Change::BehaviorBySorting));
                 }
                 print((after, program), parse_errors, how, scratch)
             }),
@@ -1162,14 +1202,12 @@ pub fn is_same_svelte_for_tests(before: &[u8], after: &[u8]) -> bool {
     bun_format::svelte::has_same_content(before, after, &options, None)
 }
 
-/// The error message for the file at `path`, whose language is unknown.
-fn has_no_parser(configs: &Configs, path: Vec<u8>) -> Vec<u8> {
-    let is_off = configs.requests_svelte_parser() && configs.turns_svelte_off_for(&path);
-    let reason: &[u8] = match is_off {
-        true => b"Cannot use --parser svelte, because Svelte is off for \"",
-        false => b"No parser could be inferred for file \"",
-    };
-    [reason, &paths::to_native(path)[..], b"\"."].concat()
+/// The error for the file at `path`, whose language is unknown.
+fn has_no_parser(configs: &Configs, path: Vec<u8>) -> Error {
+    match configs.requests_svelte_parser() && configs.turns_svelte_off_for(&path) {
+        true => Error::SvelteIsOff(path),
+        false => Error::NoParser(path),
+    }
 }
 
 /// The result for one file.
@@ -1183,8 +1221,8 @@ enum Done {
     PartlyStaged,
     /// It has Tailwind CSS classes whose order isn't known yet.
     Deferred,
-    /// A message to print. The exit code is 2.
-    Failed(Vec<u8>),
+    /// The exit code is 2.
+    Failed(Error),
     /// Also exits with 2.
     NotFormatted(Failure),
 }
@@ -1412,9 +1450,9 @@ impl Run<'_> {
     }
 
     /// Fails because the config or an ignore file can't be used.
-    fn fail_to_start(self, flavor: Flavor, text: &[u8]) -> Outcome {
-        let mut out = self.fail(text);
-        if flavor == Flavor::Oxfmt || config::is_invalid_value(text) {
+    fn fail_to_start(self, flavor: Flavor, error: &Error) -> Outcome {
+        let mut out = self.fail(&error.message());
+        if flavor == Flavor::Oxfmt || error.is_invalid_value() {
             out.exit_code = 1;
         }
         out
@@ -1436,15 +1474,16 @@ impl Run<'_> {
         let (problem, kind, level) = match failure {
             Failure::Unread(problem) => (problem, bun_ast::Kind::Warn, LogLevel::Warn),
             Failure::Syntax(problem) => (problem, bun_ast::Kind::Err, LogLevel::Error),
-            Failure::Bug => {
-                let text =
-                    b"The formatter failed, so this file was not formatted. This is a bug in Bun";
-                (&Problem::new(text), bun_ast::Kind::Err, LogLevel::Error)
-            }
-            Failure::Changed(what) => {
-                let text = [b"Not formatted, because ", what.as_bytes()].concat();
-                (&Problem::new(&text), bun_ast::Kind::Err, LogLevel::Error)
-            }
+            Failure::Bug => (
+                &Problem::new(Reason::Bug),
+                bun_ast::Kind::Err,
+                LogLevel::Error,
+            ),
+            Failure::Changed(what) => (
+                &Problem::new(Reason::Changed(*what)),
+                bun_ast::Kind::Err,
+                LogLevel::Error,
+            ),
         };
         if self.options.log_level >= level {
             let printed = problem.print(display_name, kind, self.colors());
@@ -1463,9 +1502,9 @@ impl Run<'_> {
 
     /// Prettier's `formatStdin`
     fn format_stdin(mut self, configs: &Configs, ignored: &Ignored, name: &[u8]) -> Outcome {
-        let text = match read_stdin() {
+        let text = match fs::read_stdin() {
             Ok(text) => text,
-            Err(error) => return self.fail(&error),
+            Err(error) => return self.fail(&Error::CannotReadStdin(error).message()),
         };
         let path = paths::resolve(&self.environment.cwd, &paths::from_native(name));
         let is_read_only = self.options.check || self.options.list_different;
@@ -1481,7 +1520,7 @@ impl Run<'_> {
         configs.name(paths::dirname(&path));
         let scope = match configs.for_directory(paths::dirname(&path)) {
             Ok(scope) => scope,
-            Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
+            Err(error) => return self.fail_to_start(configs.flavor(), &error),
         };
         let language = language_of(configs, &scope, &path);
         let is_ignored = ignored.ignores_file(&path, configs.config_ignores(&scope));
@@ -1500,7 +1539,7 @@ impl Run<'_> {
         }
         let mut options = match configs.options_for(&scope, &path) {
             Ok(options) => options,
-            Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
+            Err(error) => return self.fail_to_start(configs.flavor(), &error),
         };
         // oxfmt echoes a Svelte component that it isn't set up to format.
         let is_skipped_by_oxfmt = language == Language::Unknown
@@ -1556,9 +1595,9 @@ impl Run<'_> {
                 b"--parser without files formats standard input, and nothing is piped in\n  Pipe the code in, or name the files to format.",
             );
         }
-        let text = match read_stdin() {
+        let text = match fs::read_stdin() {
             Ok(text) => text,
-            Err(error) => return self.fail(&error),
+            Err(error) => return self.fail(&Error::CannotReadStdin(error).message()),
         };
         let is_read_only = self.options.check || self.options.list_different;
         let exits_zero_on_error = configs.flavor() == Flavor::Prettier && is_read_only;
@@ -1566,7 +1605,7 @@ impl Run<'_> {
         let found = scope.and_then(|scope| Ok((configs.options_without_name(&scope)?, scope)));
         let (mut options, scope) = match found {
             Ok(found) => found,
-            Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
+            Err(error) => return self.fail_to_start(configs.flavor(), &error),
         };
         // `--config-precedence` can make a config file without `parser` win over the flag.
         let Some(parser) = options.options.parser.clone() else {
@@ -1688,7 +1727,7 @@ impl Run<'_> {
         let is_read_only = self.options.check || self.options.list_different;
         let exits_zero_on_error = configs.flavor() == Flavor::Prettier && is_read_only;
         for warning in std::mem::take(&mut *configs.warnings.lock()) {
-            self.warn(&warning);
+            self.warn(&warning.message());
         }
         let names = Session::new();
         // Prettier's `listDifferent` runs first and returns, so `--debug-check` never happens.
@@ -1722,10 +1761,10 @@ impl Run<'_> {
                 Ok(_) => tailwind.has_missed.store(false, Ordering::Relaxed),
                 // Same as for a file.
                 Err(error) if self.options.allow_unsupported => {
-                    self.warn(&error);
+                    self.warn(&error.message());
                     options.options.tailwind = None;
                 }
-                Err(error) => return self.fail(&error),
+                Err(error) => return self.fail(&error.message()),
             }
             formatted = format_text(&options);
             if (options.options.tailwind.as_deref()).is_some_and(Tailwind::has_missed) {
@@ -1784,7 +1823,7 @@ impl Run<'_> {
         let only = (options.only.as_ref()).map(|it| git::Files::read(it, self.environment, false));
         let only = match only.transpose() {
             Ok(only) => only,
-            Err(Fatal(error)) => return self.fail(&error),
+            Err(error) => return self.fail(&error.message()),
         };
         let is_partly_staged = |target: &Target| {
             only.as_ref()
@@ -1828,8 +1867,7 @@ impl Run<'_> {
             match fs::write_atomically(&written_files, cwd, &target.path, formatted) {
                 Ok(()) => Done::Different(before + began.elapsed()),
                 Err(why) => {
-                    let name = paths::relative(cwd, &target.path);
-                    Done::Failed([b"Unable to write file \"", &name[..], b"\":\n", &why].concat())
+                    Done::Failed(Error::CannotWrite(paths::relative(cwd, &target.path), why))
                 }
             }
         };
@@ -1839,10 +1877,6 @@ impl Run<'_> {
             |target: &Target, mut options: Resolved, scratch: &mut Scratches, may_write: bool| {
                 let _link_lock = lock_for(target);
                 let began = Instant::now();
-                let failure = |start: &[u8], why: &[u8]| {
-                    let display_name = paths::relative(cwd, &target.path);
-                    Some(Done::Failed([start, &display_name, b"\":\n", why].concat()))
-                };
                 if skips_class_sorting.load(Ordering::Relaxed) {
                     options.options.tailwind = None;
                 }
@@ -1851,7 +1885,10 @@ impl Run<'_> {
                 let text = match git::read(only.as_ref(), &target.path) {
                     Ok(text) => text,
                     Err(_) if !may_write => return None,
-                    Err(error) => return failure(b"Unable to read file \"", &fs::describe(&error)),
+                    Err(error) => {
+                        let name = paths::relative(cwd, &target.path);
+                        return Some(Done::Failed(Error::CannotRead(name, error)));
+                    }
                 };
                 if !may_write {
                     scratch.hash_of_text = bun_wyhash::hash(&text);
@@ -1983,7 +2020,7 @@ impl Run<'_> {
             (!needs_all_files).then_some(&meanwhile),
         ) {
             Ok(expanded) => expanded,
-            Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
+            Err(error) => return self.fail_to_start(configs.flavor(), &error),
         };
         if let Some(only) = &only {
             expanded.retain(|it| match it {
@@ -2109,7 +2146,7 @@ impl Run<'_> {
                     self.out.stdout = report;
                     self.out
                 }
-                Err(Fatal(error)) => self.fail_to_start(configs.flavor(), &error),
+                Err(error) => self.fail_to_start(configs.flavor(), &error),
             };
         }
         if options.list_files {
@@ -2145,7 +2182,7 @@ impl Run<'_> {
             }
             let done = match configs.options_for(&target.scope, &target.path) {
                 Ok(options) => format_target(target, options, scratch, true),
-                Err(error) => Some(Done::Failed(error.0)),
+                Err(error) => Some(Done::Failed(error)),
             };
             if !scratch.warnings.is_empty() {
                 let all = std::mem::take(&mut scratch.warnings);
@@ -2179,22 +2216,15 @@ impl Run<'_> {
             .collect();
         let mut classes_are_unknown = None;
         if !deferred.is_empty() {
-            classes_are_unknown = configs.classes.ask(self.environment).err();
+            let asked = configs.classes.ask(self.environment);
             // This second pass runs even if `ask` failed. A Tailwind that can't be asked fails only its own files, and
             // the other Tailwinds' answers are stored.
             format_each(deferred.len(), &|at| deferred[at]);
-            if let Some(error) = &mut classes_are_unknown {
+            if let Err(error) = asked {
                 let still_deferred: Vec<usize> = (deferred.iter().copied())
                     .filter(|&at| matches!(results.lock()[work[at].0], Some(Done::Deferred)))
                     .collect();
-                let count = still_deferred.len();
-                let detail = match (options.allow_unsupported, count) {
-                    (true, 1) => "\nClasses were not sorted in 1 file.".to_owned(),
-                    (true, _) => format!("\nClasses were not sorted in {count} files."),
-                    (false, 1) => "\n1 file with classes was not formatted.".to_owned(),
-                    (false, _) => format!("\n{count} files with classes were not formatted."),
-                };
-                error.extend_from_slice(detail.as_bytes());
+                classes_are_unknown = Some((error, still_deferred.len()));
                 if options.allow_unsupported {
                     skips_class_sorting.store(true, Ordering::Relaxed);
                     format_each(still_deferred.len(), &|at| still_deferred[at]);
@@ -2255,7 +2285,7 @@ impl Run<'_> {
         for (index, (it, done)) in expanded.iter().zip(results).enumerate() {
             let target = match it {
                 Expanded::Error(error) => {
-                    self.error(error);
+                    self.error(&error.message());
                     continue;
                 }
                 Expanded::File(target) => target,
@@ -2287,14 +2317,14 @@ impl Run<'_> {
                     self.report(&display_name, &failure);
                 }
                 // Prettier stops at this error.
-                Some(Done::Failed(error)) if config::is_invalid_value(&error) => {
-                    self.error(&error);
+                Some(Done::Failed(error)) if error.is_invalid_value() => {
+                    self.error(&error.message());
                     self.out.exit_code = 1;
                     return self.out;
                 }
                 Some(Done::Failed(error)) => {
                     failed += 1;
-                    self.error(&error);
+                    self.error(&error.message());
                 }
                 Some(Done::Deferred) => {
                     failed += 1;
@@ -2335,12 +2365,12 @@ impl Run<'_> {
             if !partly_staged.is_empty() {
                 self.error(&only.partly_staged_error(&mut partly_staged, "formatted"));
             }
-            if let Err(Fatal(error)) = only.stage(&written_paths) {
-                self.error(&error);
+            if let Err(error) = only.stage(&written_paths) {
+                self.error(&error.message());
             }
         }
         for warning in std::mem::take(&mut *configs.warnings.lock()) {
-            self.warn(&warning);
+            self.warn(&warning.message());
         }
         let count = |n: usize| {
             if n == 1 {
@@ -2449,10 +2479,18 @@ impl Run<'_> {
                 false => self.error(&[&text[..], MAKE_IT_A_WARNING].concat()),
             }
         }
-        match classes_are_unknown {
-            Some(error) if options.allow_unsupported => self.warn(&error),
-            Some(error) => self.error(&error),
-            None => {}
+        if let Some((error, count)) = classes_are_unknown {
+            let detail = match (options.allow_unsupported, count) {
+                (true, 1) => "\nClasses were not sorted in 1 file.".to_owned(),
+                (true, _) => format!("\nClasses were not sorted in {count} files."),
+                (false, 1) => "\n1 file with classes was not formatted.".to_owned(),
+                (false, _) => format!("\n{count} files with classes were not formatted."),
+            };
+            let text = [error.message(), detail.into_bytes()].concat();
+            match options.allow_unsupported {
+                true => self.warn(&text),
+                false => self.error(&text),
+            }
         }
         if let (count @ 1.., names) = &left_for_plugins {
             self.report_skipped_for_plugins(*count, names);
@@ -2526,8 +2564,8 @@ impl Run<'_> {
                 let other = other.map(|it| &it.path[..]);
                 crate::init::FORMAT.add(other, self.options.bunfig_above(), self.environment)
             }
-            Ok(Err(Fatal(error))) => self.fail_to_start(configs.flavor(), &error),
-            Err(Fatal(error)) => self.fail_to_start(configs.flavor(), error),
+            Ok(Err(error)) => self.fail_to_start(configs.flavor(), &error),
+            Err(error) => self.fail_to_start(configs.flavor(), error),
         }
     }
 
@@ -2576,7 +2614,7 @@ impl Run<'_> {
         }
         // Prettier and oxfmt both report this before they look at files, patterns or config.
         if let Some(conflict) = options.mode_conflict_error(configs.flavor()) {
-            let mut out = self.fail(&conflict);
+            let mut out = self.fail(&conflict.message());
             out.exit_code = 1;
             return out;
         }
@@ -2588,7 +2626,7 @@ impl Run<'_> {
             configs.name(paths::dirname(&path));
             let scope = match configs.for_directory(paths::dirname(&path)) {
                 Ok(scope) => scope,
-                Err(Fatal(error)) => return self.fail(&error),
+                Err(error) => return self.fail(&error.message()),
             };
             return match &scope.config {
                 Some(config) => {
@@ -2604,7 +2642,7 @@ impl Run<'_> {
                 }
             };
         }
-        if let Err(Fatal(error)) = configs.check() {
+        if let Err(error) = configs.check() {
             return self.fail_to_start(configs.flavor(), &error);
         }
         let from_flag = options.format.iter().rfind(|it| it.0 == b"parser");
@@ -2637,7 +2675,7 @@ impl Run<'_> {
         } else {
             let mut ignored = match Ignored::new(options, &environment.cwd, conventions) {
                 Ok(ignored) => ignored,
-                Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
+                Err(error) => return self.fail_to_start(configs.flavor(), &error),
             };
             match &options.stdin_filepath {
                 Some(name) => self.format_stdin(&configs, &ignored, name),
@@ -2645,7 +2683,7 @@ impl Run<'_> {
             }
         };
         if let Some(note) = configs.note().filter(|_| prints_note) {
-            let note = BStr::new(note);
+            let note = bstr::BString::new(note.message());
             pretty!(&mut out.stderr, colors, "<blue>note<r><d>:<r> {}\n", note);
         }
         out
@@ -2682,6 +2720,6 @@ fn run_in(options: &Options, environment: &Environment, modules: Option<&Modules
     };
     match loaded {
         Ok(()) => run.execute(),
-        Err(why) => run.fail(&why),
+        Err(why) => run.fail(&why.message()),
     }
 }

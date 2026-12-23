@@ -8,12 +8,13 @@
 //! (`files.rs`).
 
 use super::cli::{Options, Precedence};
+use super::error::{Error, Notice, Type, Unloadable};
 use super::tailwind::SetBy;
 use super::{editorconfig, tailwind};
 use crate::configs::{VITE_CONFIG_NAMES, package_that_depends_on};
 use crate::gitignore::{self, Chain};
 use crate::paths::package_of;
-use crate::run::{Environment, Fatal};
+use crate::run::Environment;
 use crate::walk::AwaitTurn;
 use crate::{evaluate, fs, paths};
 use bun_ast::Expr;
@@ -554,9 +555,9 @@ enum Origin {
     Flag,
 }
 
-/// Prettier's error message for a `printWidth` or `tabWidth` that isn't an integer. With [`Origin::Flag`], `value`
+/// Prettier's error for a `printWidth` or `tabWidth` that isn't an integer. With [`Origin::Flag`], `value`
 /// is text that Prettier converts to a number.
-fn not_an_integer(name: &[u8], value: &[u8], origin: Origin) -> Option<Vec<u8>> {
+fn not_an_integer(name: &[u8], value: &[u8], origin: Origin) -> Option<Error> {
     let flag: &[u8] = match name {
         b"printWidth" => b"--print-width",
         b"tabWidth" => b"--tab-width",
@@ -568,66 +569,45 @@ fn not_an_integer(name: &[u8], value: &[u8], origin: Origin) -> Option<Vec<u8>> 
         return None;
     }
     let mut buffer = [0; 124];
-    let (name, received) = match origin {
+    let (name, value) = match origin {
         Origin::Flag if number.is_nan() => (flag, &b"null"[..]),
         Origin::Flag => (flag, bun_core::fmt::FormatDouble::dtoa(&mut buffer, number)),
         Origin::ConfigFile => (name, value),
     };
-    Some(
-        [
-            b"Invalid ",
-            name,
-            b" value. Expected an integer, but received ",
-            received,
-            b".",
-        ]
-        .concat(),
-    )
+    let (name, value) = (name.to_vec(), value.to_vec());
+    Some(Error::NotAnInteger { name, value })
 }
 
-/// Parses `prettier-plugin-packagejson`'s `packageSortOrder` from its value in [`Settings`]. Returns Prettier's error
-/// message if it isn't an array of strings.
-fn package_sort_order(value: &[u8]) -> Result<Vec<Vec<u8>>, Vec<u8>> {
+/// Parses `prettier-plugin-packagejson`'s `packageSortOrder` from its value in [`Settings`].
+fn package_sort_order(value: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
     let json = json::parse(value).filter(|it| it.as_str().is_none());
     let json = json.unwrap_or_else(|| Json::String(value.to_vec()));
     let names = json.as_array().map(|all| all.iter().map(Json::as_str));
     let names = names.and_then(|all| all.map(|it| Some(it?.to_vec())).collect());
-    names.ok_or_else(|| {
-        let mut error_message =
-            b"Invalid packageSortOrder value. Expected an array of a string, but received "
-                .to_vec();
-        write_as_shown(&mut error_message, &json);
-        error_message.push(b'.');
-        error_message
+    names.ok_or(Error::WrongType {
+        name: b"packageSortOrder",
+        expected: Type::Strings,
+        received: json,
     })
 }
 
-/// True if `error` is one that makes Prettier end the run with exit code 1.
-pub(super) fn is_invalid_value(error: &[u8]) -> bool {
-    error.starts_with(b"Invalid ") && strings::contains(error, b" value. Expected ")
-}
-
 /// oxfmt's limits.
-fn check_print_width(value: &[u8]) -> Result<(), Fatal> {
+fn check_print_width(value: &[u8]) -> Result<(), Error> {
     match bun_core::fmt::parse_decimal::<u32>(value) {
         Some(1..=320) => Ok(()),
-        _ => Err(Fatal(
-            b"Invalid printWidth: The line width should be between 1 and 320".to_vec(),
-        )),
+        _ => Err(Error::PrintWidthOutOfRange),
     }
 }
 
-fn check_tab_width(value: &[u8]) -> Result<(), Fatal> {
+fn check_tab_width(value: &[u8]) -> Result<(), Error> {
     match bun_core::fmt::parse_decimal::<u32>(value) {
         Some(0..=24) => Ok(()),
-        _ => Err(Fatal(
-            b"Invalid tabWidth: The indent width should be between 0 and 24".to_vec(),
-        )),
+        _ => Err(Error::TabWidthOutOfRange),
     }
 }
 
 /// The part of oxfmt's `validate` that's implemented here. `get` returns an option's value.
-fn check_widths<'v>(get: impl Fn(&[u8]) -> Option<&'v [u8]>) -> Result<(), Fatal> {
+fn check_widths<'v>(get: impl Fn(&[u8]) -> Option<&'v [u8]>) -> Result<(), Error> {
     get(b"printWidth").map_or(Ok(()), check_print_width)?;
     get(b"tabWidth").map_or(Ok(()), check_tab_width)
 }
@@ -678,14 +658,14 @@ fn repeated_key(value: &Expr, as_texts: bool) -> Option<i32> {
 }
 
 /// The first duplicate map key in a text.
-struct RepeatedKey<'a> {
+#[derive(Clone)]
+pub(crate) struct RepeatedKey {
     /// Without a byte order mark.
-    text: &'a [u8],
-    /// The part of `text` before the key.
-    before: &'a [u8],
+    text: Box<[u8]>,
+    at: usize,
 }
 
-fn before_repeated_key(text: &[u8], as_texts: bool) -> Option<RepeatedKey<'_>> {
+fn before_repeated_key(text: &[u8], as_texts: bool) -> Option<RepeatedKey> {
     // The parser here expands `<<`, which merges another map's keys into this one.
     if strings::contains(text, b"<<") {
         return None;
@@ -697,15 +677,24 @@ fn before_repeated_key(text: &[u8], as_texts: bool) -> Option<RepeatedKey<'_>> {
     // A quoted key's offset points past the opening quote.
     let before = before.strip_suffix(b"\"").unwrap_or(before);
     let before = before.strip_suffix(b"'").unwrap_or(before);
-    Some(RepeatedKey { text, before })
+    let (text, at) = (text.into(), before.len());
+    Some(RepeatedKey { text, at })
 }
 
-/// The error that js-yaml, ESLint 8's YAML parser, throws for a duplicate map key in `text`: its `YAMLException`
-/// message, including `makeSnippet`'s output.
-pub(crate) fn duplicated_mapping_key(text: &[u8]) -> Option<Vec<u8>> {
+/// For js-yaml, ESLint 8's YAML parser.
+pub(crate) fn duplicated_mapping_key(text: &[u8]) -> Option<RepeatedKey> {
+    before_repeated_key(text, true)
+}
+
+/// For the `yaml` package, Prettier's YAML parser.
+fn repeated_key_in_yaml(text: &[u8]) -> Option<RepeatedKey> {
+    before_repeated_key(text, false)
+}
+
+/// js-yaml's `YAMLException` message, including `makeSnippet`'s output.
+pub(crate) fn js_yaml_message(RepeatedKey { text, at }: &RepeatedKey) -> Vec<u8> {
     use bstr::ByteSlice;
-    let RepeatedKey { text, before } = before_repeated_key(text, true)?;
-    let position = before.chars().count();
+    let position = text[..*at].chars().count();
     let mut buffer: Vec<char> = text.chars().collect();
     if !matches!(buffer.last(), Some('\n' | '\r')) {
         buffer.push('\n');
@@ -725,7 +714,7 @@ pub(crate) fn duplicated_mapping_key(text: &[u8]) -> Option<Vec<u8>> {
         }
         at += len.max(1);
     }
-    let found = lines.iter().position(|it| position <= it.1)?;
+    let found = (lines.iter().position(|it| position <= it.1)).unwrap_or(lines.len() - 1);
     let number_width = (found + 2).min(lines.len()).to_string().len();
     let half = (79 - (1 + number_width + 3)) / 2 - 1;
     let column = position - lines[found].0;
@@ -759,14 +748,13 @@ pub(crate) fn duplicated_mapping_key(text: &[u8]) -> Option<Vec<u8>> {
         out.push_str(&line(at).0);
     }
     out.pop();
-    Some(out.into_bytes())
+    out.into_bytes()
 }
 
-/// The error that the `yaml` package, Prettier's YAML parser, reports for a duplicate map key in `text`, formatted by
-/// its `prettifyError`.
-fn repeated_key_in_yaml(text: &[u8]) -> Option<Vec<u8>> {
+/// The `yaml` package's message, formatted by its `prettifyError`.
+pub(super) fn yaml_message(RepeatedKey { text, at }: &RepeatedKey) -> Vec<u8> {
     use bstr::ByteSlice;
-    let RepeatedKey { text, before } = before_repeated_key(text, false)?;
+    let before = &text[..*at];
     let line_start = strings::last_index_of_char(before, b'\n').map_or(0, |it| it + 1);
     let line_end = strings::index_of_char_usize(&text[line_start..], b'\n')
         .map_or(text.len(), |it| line_start + it);
@@ -805,7 +793,7 @@ fn repeated_key_in_yaml(text: &[u8]) -> Option<Vec<u8>> {
     out.push('\n');
     out.extend(std::iter::repeat_n(' ', column));
     out.push('^');
-    Some(out.into_bytes())
+    out.into_bytes()
 }
 
 /// True if a file passed with `--config` is named like an oxfmt config: `.oxfmtrc.json`, `oxfmt.config.ts`,
@@ -814,15 +802,15 @@ fn is_oxfmt_config_name(name: &[u8]) -> bool {
     strings::contains(name, b"oxfmt")
 }
 
-/// Display name of the Prettier config `NAMES[at]` in `directory`, or `None` if it isn't one. Never runs the file.
-fn prettier_config_name(directory: &[u8], at: usize) -> Option<Vec<u8>> {
+/// `NAMES[at]`, or `None` if that file in `directory` isn't a Prettier config. Never runs the file.
+fn prettier_config_name(directory: &[u8], at: usize) -> Option<&'static [u8]> {
     let name = *NAMES.get(at)?;
     if !name.starts_with(b"package.") {
-        return Some(name.to_vec());
+        return Some(name);
     }
     let package = json::parse(&fs::read(&paths::join(directory, name)).ok()?)?;
     let has_config = !matches!(package.get(b"prettier")?, Json::Null | Json::Bool(false));
-    has_config.then(|| [b"prettier in ", name].concat())
+    has_config.then_some(name)
 }
 
 /// The tool that reads the config file `NAMES[at]`.
@@ -1074,7 +1062,7 @@ fn read_tsconfig(path: &[u8], settings: &mut Settings) {
     }
 }
 
-pub(crate) type Found = Result<Arc<Scope>, Fatal>;
+pub(crate) type Found = Result<Arc<Scope>, Error>;
 
 /// The directory entries that matter for its [`Scope`].
 #[derive(Default)]
@@ -1106,7 +1094,7 @@ enum Emulated {
 /// Which configuration file applies to a file.
 enum Lookup {
     /// `--config`, or the one of Vite+.
-    Named(Result<Arc<Config>, Fatal>),
+    Named(Result<Arc<Config>, Error>),
     Nearest {
         /// [`Configs::lacks_file`]
         lacks_file: OnceLock<bool>,
@@ -1127,7 +1115,7 @@ pub(crate) struct Configs<'c> {
     /// [`Configs::name`]
     arguments: Guarded<Vec<Vec<u8>>>,
     /// [`Configs::note`]
-    note: OnceLock<Vec<u8>>,
+    note: OnceLock<Notice>,
     /// True if the caller has already made sure that a file's configuration files apply.
     applies_everywhere: bool,
     emulated: Emulated,
@@ -1141,7 +1129,7 @@ pub(crate) struct Configs<'c> {
     /// The first of `sort_imports`, which is that of most files.
     first_sort_imports: OnceLock<(SortSettings, Option<Arc<SortImports>>)>,
     /// Warnings for the user.
-    pub(crate) warnings: Guarded<Vec<Vec<u8>>>,
+    pub(crate) warnings: Guarded<Vec<Notice>>,
     /// Options that are set and change the original tool's output, but have no effect here.
     pub(crate) unsupported_options: Guarded<Vec<Vec<u8>>>,
     /// For `sortTailwindcss`.
@@ -1227,9 +1215,7 @@ impl<'c> Configs<'c> {
                 let has_prettier = formatters.prettier;
                 // Depending on both suggests a migration to oxfmt, so oxfmt wins.
                 if has_oxfmt && has_prettier {
-                    configs.note.get_or_init(|| {
-                        b"No config file found, and package.json depends on both oxfmt and prettier\n  Formatting like oxfmt. Add a config file to change that.".to_vec()
-                    });
+                    configs.note.get_or_init(|| Notice::DependsOnBothTools);
                 }
                 match has_oxfmt {
                     true => Flavor::Oxfmt,
@@ -1254,13 +1240,9 @@ impl<'c> Configs<'c> {
             };
             configs.lookup = Lookup::Named(match configs.load(&path, chosen) {
                 Ok(Some(config)) => Ok(config),
-                Ok(None) if VITE_CONFIG_NAMES.contains(&name) => Err(Fatal(
-                    [
-                        b"Failed to load configuration file.\nExpected a `fmt` field in the default export of ",
-                        &path[..],
-                    ]
-                    .concat(),
-                )),
+                Ok(None) if VITE_CONFIG_NAMES.contains(&name) => {
+                    Err(Error::ViteConfigWithoutFmt(path))
+                }
                 Ok(None) => Ok(Arc::new(Config::new(&path, &Json::Null, chosen))),
                 Err(error) => Err(error),
             });
@@ -1300,9 +1282,9 @@ impl<'c> Configs<'c> {
     }
 
     /// Validates the configuration the run starts with. oxfmt stops if it's invalid.
-    pub(crate) fn check(&self) -> Result<(), Fatal> {
+    pub(crate) fn check(&self) -> Result<(), Error> {
         if let Lookup::Named(Err(error)) = &self.lookup {
-            return Err(Fatal(error.0.clone()));
+            return Err(error.clone());
         }
         if self.flavor() == Flavor::Oxfmt {
             // `build_and_validate`: the configuration, plus the first `[*]` section of the `.editorconfig` for options
@@ -1328,20 +1310,18 @@ impl<'c> Configs<'c> {
         in_parallel: impl FnOnce() -> T,
         in_order: impl FnOnce() -> T,
     ) -> T {
-        let lists = [&self.warnings, &self.unsupported_options];
-        let before = lists.map(|it| it.lock().len());
+        let (warnings, options) = (&self.warnings, &self.unsupported_options);
+        let before = (warnings.lock().len(), options.lock().len());
         let result = in_parallel();
-        if (lists.iter().zip(before)).all(|(it, before)| it.lock().len() <= before + 1) {
+        if warnings.lock().len() <= before.0 + 1 && options.lock().len() <= before.1 + 1 {
             return result;
         }
-        for (it, before) in lists.iter().zip(before) {
-            it.lock().truncate(before);
-        }
+        warnings.lock().truncate(before.0);
+        options.lock().truncate(before.1);
         in_order()
     }
 
-    fn warn(&self, parts: &[&[u8]]) {
-        let warning = parts.concat();
+    fn warn(&self, warning: Notice) {
         let mut warnings = self.warnings.lock();
         if !warnings.contains(&warning) {
             warnings.push(warning);
@@ -1349,7 +1329,7 @@ impl<'c> Configs<'c> {
     }
 
     /// Prettier's `loadConfig`. `None` if the file has no configuration, like most `package.json` files.
-    fn load(&self, path: &[u8], flavor: Flavor) -> Result<Option<Arc<Config>>, Fatal> {
+    fn load(&self, path: &[u8], flavor: Flavor) -> Result<Option<Arc<Config>>, Error> {
         self.load_in_turn(path, flavor, &|| true)
     }
 
@@ -1358,32 +1338,22 @@ impl<'c> Configs<'c> {
         path: &[u8],
         flavor: Flavor,
         await_turn: AwaitTurn<'_>,
-    ) -> Result<Option<Arc<Config>>, Fatal> {
+    ) -> Result<Option<Arc<Config>>, Error> {
         let name = paths::basename(path);
         if name != b"package.json" && !await_turn() {
             return Ok(None);
         }
         let read = || {
-            self.options.pipes.read(path).map_err(|error| {
-                Fatal(
-                    [
-                        b"Cannot read the configuration file ",
-                        path,
-                        b": ",
-                        &fs::describe(&error),
-                    ]
-                    .concat(),
-                )
-            })
+            (self.options.pipes.read(path))
+                .map_err(|error| Error::CannotReadConfig(path.to_vec(), error))
         };
         let run = || {
             self.scripts_run.fetch_add(1, Ordering::Relaxed);
             evaluate::evaluate(self.environment, evaluate::PRETTIER, path)
         };
-        let fail = |why: &[u8]| {
-            Fatal([b"Cannot load the configuration file ", path, b":\n", why].concat())
-        };
-        let parse = |notation| json::parse_as(notation, &read()?).map_err(|why| fail(&why));
+        let fail = |why| Error::CannotLoadConfig(path.to_vec(), why);
+        let invalid = |why| fail(Unloadable::Syntax(why));
+        let parse = |notation| json::parse_as(notation, &read()?).map_err(invalid);
         let json = if name == b"package.json" {
             let text = read()?;
             // Most don't even contain the word.
@@ -1411,25 +1381,24 @@ impl<'c> Configs<'c> {
                 Some(config) => config.clone(),
             }
         } else if name.ends_with(b".json") || name.ends_with(b".jsonc") {
-            json::parse(&read()?)
-                .ok_or_else(|| Fatal([b"JSON Error in \"", path, b"\""].concat()))?
+            json::parse(&read()?).ok_or_else(|| Error::ConfigIsNotJson(path.to_vec()))?
         } else if !name.iter().skip(1).any(|it| *it == b'.') {
             // `.prettierrc`, or a `--config` file without an extension, like `/dev/null`. It's YAML, which is a
             // superset of JSON.
             let text = read()?;
-            if let Some(why) = repeated_key_in_yaml(&text) {
-                return Err(fail(&why));
+            if let Some(key) = repeated_key_in_yaml(&text) {
+                return Err(fail(Unloadable::RepeatedKey(key)));
             }
             match json::parse(&text) {
                 Some(json @ Json::Object(_)) => json,
-                _ => json::parse_as(Notation::Yaml, &text).map_err(|why| fail(&why))?,
+                _ => json::parse_as(Notation::Yaml, &text).map_err(invalid)?,
             }
         } else if name.ends_with(b".yaml") || name.ends_with(b".yml") {
             let text = read()?;
-            if let Some(why) = repeated_key_in_yaml(&text) {
-                return Err(fail(&why));
+            if let Some(key) = repeated_key_in_yaml(&text) {
+                return Err(fail(Unloadable::RepeatedKey(key)));
             }
-            json::parse_as(Notation::Yaml, &text).map_err(|why| fail(&why))?
+            json::parse_as(Notation::Yaml, &text).map_err(invalid)?
         } else if name.ends_with(b".json5") {
             parse(Notation::Json5)?
         } else if name.ends_with(b".toml") {
@@ -1440,14 +1409,7 @@ impl<'c> Configs<'c> {
         let json = match json {
             // The name of a package or file that contains the configuration.
             Json::String(_) => run()?,
-            Json::Bool(_) | Json::Number(_) => {
-                let kind: &[u8] = match json {
-                    Json::Bool(_) => b"boolean",
-                    _ => b"number",
-                };
-                let start: &[u8] = b"Config is only allowed to be an object, but received ";
-                return Err(fail(&[start, kind, b" in \"", path, b"\""].concat()));
-            }
+            Json::Bool(_) | Json::Number(_) => return Err(fail(Unloadable::NotAnObject(json))),
             json => json,
         };
         if matches!(json, Json::Null) {
@@ -1457,7 +1419,7 @@ impl<'c> Configs<'c> {
             .get(b"plugins")
             .is_some_and(|it| it.as_array().is_none())
         {
-            return Err(fail(b"\"plugins\" must be an array"));
+            return Err(fail(Unloadable::Plugins));
         }
         let is_override = |it: &Json| match it.get(b"files") {
             Some(Json::String(_)) => true,
@@ -1469,9 +1431,7 @@ impl<'c> Configs<'c> {
             .get(b"overrides")
             .is_some_and(|it| !it.as_array().is_some_and(|it| it.iter().all(is_override)))
         {
-            return Err(fail(
-                b"\"overrides\" must be an array of objects, each with \"files\" set to a pattern or an array of patterns",
-            ));
+            return Err(fail(Unloadable::Overrides));
         }
         if flavor == Flavor::Oxfmt
             && let Some(pattern_error) = (json.get(b"overrides").and_then(Json::as_array))
@@ -1481,9 +1441,7 @@ impl<'c> Configs<'c> {
                 .flat_map(strings_of)
                 .find_map(glob_error)
         {
-            return Err(Fatal(
-                [&b"Failed to parse configuration.\n"[..], &pattern_error[..]].concat(),
-            ));
+            return Err(Error::InvalidGlobInOverride(pattern_error));
         }
         let ignored = json
             .get(b"ignorePatterns")
@@ -1493,46 +1451,31 @@ impl<'c> Configs<'c> {
             && let Some(pattern) = (ignored.iter().filter_map(Json::as_str))
                 .find(|it| strings::split(it, b"/").any(|part| part == b".."))
         {
-            return Err(Fatal(
-                [
-                    b"Failed to parse configuration.\nInvalid pattern `",
-                    pattern,
-                    b"` in `ignorePatterns`: `..` is not supported, patterns are resolved within the config file's directory",
-                ]
-                .concat(),
-            ));
+            return Err(Error::IgnorePatternWithParent(pattern.to_vec()));
         }
         if flavor == Flavor::Oxfmt
             && let Some(line) = gitignore::rejected_line(ignored.iter().filter_map(Json::as_str))
         {
-            return Err(Fatal(
-                [
-                    b"Failed to parse configuration.\nFailed to add ignore pattern `",
-                    &line[..],
-                    b"` from `ignorePatterns`",
-                ]
-                .concat(),
-            ));
+            return Err(Error::InvalidIgnorePattern(line));
         }
         let config = Config::new(path, &json, flavor);
         let override_plugins = config.overrides.iter().filter_map(|it| it.plugins.as_ref());
-        let mut missing: Vec<&[u8]> = Vec::new();
+        let mut missing: Vec<Vec<u8>> = Vec::new();
         for name in [&config.plugins]
             .into_iter()
             .chain(override_plugins)
             .flat_map(|it| &it.missing)
         {
-            if !missing.contains(&&name[..]) {
-                missing.push(name);
+            if !missing.contains(name) {
+                missing.push(name.clone());
             }
         }
         // Without the flag, the affected files are skipped, which is reported at the end.
         if !missing.is_empty() && self.options.allow_unsupported {
-            let end: &[u8] = match missing.len() {
-                1 => b" has no effect because bun fmt does not include that plugin",
-                _ => b" have no effect because bun fmt does not include those plugins",
-            };
-            self.warn(&[&missing.join(&b", "[..]), b" in ", path, end]);
+            self.warn(Notice::MissingPlugins {
+                names: missing,
+                config: path.to_vec(),
+            });
         }
         Ok(Some(Arc::new(config)))
     }
@@ -1603,18 +1546,10 @@ impl<'c> Configs<'c> {
             if let [first, second, ..] = candidates[..]
                 && second < OXFMT_NAME_COUNT
             {
-                return Err(Fatal(
-                    [
-                        b"Both '",
-                        NAMES[first],
-                        b"' and '",
-                        NAMES[second],
-                        b"' found in ",
-                        directory,
-                        b".",
-                    ]
-                    .concat(),
-                ));
+                return Err(Error::TwoConfigs {
+                    names: [NAMES[first], NAMES[second]],
+                    directory: directory.to_vec(),
+                });
             }
             let mut candidates = candidates.into_iter();
             for at in candidates.by_ref() {
@@ -1624,7 +1559,7 @@ impl<'c> Configs<'c> {
                         && let Some(other) =
                             candidates.find_map(|it| prettier_config_name(directory, it))
                     {
-                        self.note_ignored(&found.path, &other);
+                        self.note_ignored(&found.path, other);
                     }
                     config = Some(found);
                     break;
@@ -1656,20 +1591,19 @@ impl<'c> Configs<'c> {
     }
 
     /// Records that the oxfmt config at `used` won over the Prettier config `ignored` in the same directory.
-    fn note_ignored(&self, used: &[u8], ignored: &[u8]) {
+    fn note_ignored(&self, used: &[u8], ignored: &'static [u8]) {
         self.note.get_or_init(|| {
             let used = paths::relative(&self.environment.cwd, used);
-            let end = b" is ignored. Use --config to pick it.";
-            [b"Using ", &used[..], b". ", ignored, end].concat()
+            Notice::ConfigIgnored { used, ignored }
         });
     }
 
     /// One-time note for the user about which of two config files was picked.
-    pub(crate) fn note(&self) -> Option<&[u8]> {
+    pub(crate) fn note(&self) -> Option<&Notice> {
         // package.json's dependencies are also checked when `--config` is passed, but the note doesn't apply then.
         let is_looked_for =
             matches!(self.lookup, Lookup::Nearest { .. }) && self.options.config_lookup;
-        self.note.get().filter(|_| is_looked_for).map(|it| &it[..])
+        self.note.get().filter(|_| is_looked_for)
     }
 
     /// True if neither the working directory nor any of its parents has a configuration file.
@@ -1752,7 +1686,7 @@ impl<'c> Configs<'c> {
                 .insert(directory.to_vec(), found.clone());
             above = Some(found);
         }
-        above.unwrap_or_else(|| Err(Fatal(b"The path of a directory is empty.".to_vec())))
+        above.unwrap_or(Err(Error::EmptyPath))
     }
 
     /// [`Configs::for_directory`] for a directory whose parent's scope is `above`.
@@ -1785,10 +1719,10 @@ impl<'c> Configs<'c> {
     pub(crate) fn config_of<'s>(
         &'s self,
         scope: &'s Scope,
-    ) -> Result<Option<&'s Arc<Config>>, Fatal> {
+    ) -> Result<Option<&'s Arc<Config>>, Error> {
         match &self.lookup {
             _ if !self.options.config_lookup => Ok(None),
-            Lookup::Named(named) => named.as_ref().map(Some).map_err(Fatal::clone),
+            Lookup::Named(named) => named.as_ref().map(Some).map_err(Error::clone),
             Lookup::Nearest { .. } => Ok(scope.config.as_ref()),
         }
     }
@@ -2053,7 +1987,7 @@ impl<'c> Configs<'c> {
     }
 
     /// Prettier's `getOptionsForFile`: how to format the file at `path` in `scope`.
-    pub(crate) fn options_for(&self, scope: &Scope, path: &[u8]) -> Result<Resolved, Fatal> {
+    pub(crate) fn options_for(&self, scope: &Scope, path: &[u8]) -> Result<Resolved, Error> {
         self.options_of(scope, Some(path), May::Warn)
     }
 
@@ -2069,12 +2003,12 @@ impl<'c> Configs<'c> {
 
     /// Same for text without a file name, like `prettier --parser x < file`. `scope` is the working directory's.
     /// Overrides and `.editorconfig` sections match on a name, so they don't apply.
-    pub(crate) fn options_without_name(&self, scope: &Scope) -> Result<Resolved, Fatal> {
+    pub(crate) fn options_without_name(&self, scope: &Scope) -> Result<Resolved, Error> {
         self.options_of(scope, None, May::Warn)
     }
 
-    fn options_of(&self, scope: &Scope, path: Option<&[u8]>, may: May) -> Result<Resolved, Fatal> {
-        let before = |what: May| (may >= what).then_some(()).ok_or(Fatal(Vec::new()));
+    fn options_of(&self, scope: &Scope, path: Option<&[u8]>, may: May) -> Result<Resolved, Error> {
+        let before = |what: May| (may >= what).then_some(()).ok_or(Error::MayNot);
         let before_warning = || before(May::Warn);
         let directory = path.map_or(&self.environment.cwd[..], paths::dirname);
         let config = self.config_of(scope)?;
@@ -2143,11 +2077,15 @@ impl<'c> Configs<'c> {
             && let Some(width_error) =
                 flags.find_map(|it| not_an_integer(it.0, &it.1, Origin::Flag))
         {
-            return Err(Fatal(width_error));
+            return Err(width_error);
         }
         if is_oxfmt {
             check_widths(|name| all.iter().rfind(|it| it.0 == name).map(|it| it.1))?;
         }
+        let invalid = |name: &[u8], value: &[u8]| Error::InvalidValue {
+            name: name.to_vec(),
+            value: value.to_vec(),
+        };
         let mut resolved = Resolved::default();
         let mut sort = SortSettings::default();
         let _ = resolved.options.set(b"filepath", path.unwrap_or_default());
@@ -2195,7 +2133,7 @@ impl<'c> Configs<'c> {
             if let Some(entries) = &mut plugin_entries
                 && let Some(entry) = tailwind::plugin_option(name, value)
             {
-                let entry = entry.map_err(Fatal)?;
+                let entry = entry?;
                 entries.retain(|it: &(Vec<u8>, Json)| it.0 != entry.0);
                 entries.push(entry);
                 continue;
@@ -2217,7 +2155,7 @@ impl<'c> Configs<'c> {
                     sets_package_json_sorting = true;
                 }
                 b"packageSortOrder" if package_json.is_some() => {
-                    let first = package_sort_order(value).map_err(Fatal)?;
+                    let first = package_sort_order(value)?;
                     package_json = Some(PackageJsonPlugin {
                         first,
                         ..Default::default()
@@ -2235,9 +2173,7 @@ impl<'c> Configs<'c> {
                     if resolved.options.svelte.is_on =>
                 {
                     if resolved.options.set(name, value).is_err() {
-                        return Err(Fatal(
-                            [b"Invalid ", name, b" value: ", value, b"."].concat(),
-                        ));
+                        return Err(invalid(name, value));
                     }
                 }
                 // The plugin's remaining option, and all of its options where Svelte is off, are accepted and ignored.
@@ -2250,9 +2186,7 @@ impl<'c> Configs<'c> {
                 name if (name == b"svelte" || name.starts_with(b"svelte.")) && is_known(name) => {}
                 name if name == b"jsdoc" || name.starts_with(b"jsdoc.") => {
                     if resolved.options.set(name, value).is_err() {
-                        return Err(Fatal(
-                            [b"Invalid ", name, b" value: ", value, b"."].concat(),
-                        ));
+                        return Err(invalid(name, value));
                     }
                 }
                 // An override only changes the keys it sets.
@@ -2280,12 +2214,10 @@ impl<'c> Configs<'c> {
                     }
                 }
                 name if OPTIONS.contains(&name) && resolved.options.set(name, value).is_err() => {
-                    return Err(Fatal(
-                        match not_an_integer(name, value, Origin::ConfigFile) {
-                            Some(width_error) if !is_oxfmt => width_error,
-                            _ => [b"Invalid ", name, b" value: ", value, b"."].concat(),
-                        },
-                    ));
+                    return Err(match not_an_integer(name, value, Origin::ConfigFile) {
+                        Some(width_error) if !is_oxfmt => width_error,
+                        _ => invalid(name, value),
+                    });
                 }
                 name if knows_all_options
                     && !OPTIONS.contains(&name)
@@ -2327,13 +2259,10 @@ impl<'c> Configs<'c> {
                 &mut display_value,
                 &json.unwrap_or_else(|| Json::String(value.to_vec())),
             );
-            self.warn(&[
-                b"Ignored unknown option { ",
-                name,
-                b": ",
-                &display_value,
-                b" }.",
-            ]);
+            self.warn(Notice::UnknownOption {
+                name: name.to_vec(),
+                display_value,
+            });
         }
         if sort.organizes_imports() {
             before(May::ReadFiles)?;
@@ -2360,7 +2289,7 @@ impl<'c> Configs<'c> {
             (None, Some(entries)) => {
                 if let Some(warning) = tailwind::plugin_warning(&entries) {
                     before_warning()?;
-                    self.warn(&[&warning]);
+                    self.warn(warning);
                 }
                 let mut value = Vec::new();
                 write_json(&mut value, &Json::Object(entries));
@@ -2399,7 +2328,7 @@ impl<'c> Configs<'c> {
         settings
     }
 
-    fn sort_imports(&self, settings: SortSettings) -> Result<Option<Arc<SortImports>>, Fatal> {
+    fn sort_imports(&self, settings: SortSettings) -> Result<Option<Arc<SortImports>>, Error> {
         if let Some((first, compiled)) = self.first_sort_imports.get()
             && *first == settings
         {
@@ -2409,7 +2338,7 @@ impl<'c> Configs<'c> {
         if let Some((_, compiled)) = known.iter().find(|it| it.0 == settings) {
             return Ok(compiled.clone());
         }
-        let compiled = settings.compile().map_err(Fatal)?;
+        let compiled = settings.compile().map_err(Error::SortImports)?;
         (self.first_sort_imports).get_or_init(|| (settings.clone(), compiled.clone()));
         known.push((settings, compiled.clone()));
         Ok(compiled)

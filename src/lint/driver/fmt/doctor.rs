@@ -1,13 +1,14 @@
 //! `bun fmt --doctor`. See [`crate::doctor`].
 
 use super::config::{self, Configs, Flavor};
+use super::error::{Error, Notice};
 use super::files::{Expanded, Target};
 use crate::doctor::{
     How, Kinds, Modules, Need, Packages, is_for_formatting, sorted, texts, write_count, write_notes,
 };
 use crate::paths;
 use crate::print_config::write_indented;
-use crate::run::{Fatal, Pool};
+use crate::run::Pool;
 use bstr::BStr;
 use bun_lint::json::{object, text};
 use bun_lint::options::Json;
@@ -67,7 +68,7 @@ pub(super) fn report(
     files: &Sorted,
     modules: &Modules,
     how: How,
-) -> Result<Vec<u8>, Fatal> {
+) -> Result<Vec<u8>, Error> {
     let own = configs.for_directory(cwd)?;
     let to_relative = |file: &[u8]| paths::relative(cwd, file);
     let file = configs.config_file_path(&own).map(to_relative);
@@ -121,8 +122,9 @@ pub(super) fn report(
         return Err(error);
     }
     let options = sorted(std::mem::take(&mut *configs.unsupported_options.lock()));
-    let mut notes = std::mem::take(&mut *configs.warnings.lock());
-    notes.extend(configs.note().map(<[u8]>::to_vec));
+    let warnings = std::mem::take(&mut *configs.warnings.lock());
+    let notes = warnings.iter().chain(configs.note());
+    let mut notes: Vec<Vec<u8>> = notes.map(Notice::message).collect();
     if is_svelte_off {
         notes.push(b"Svelte files are not formatted (svelte = false)".to_vec());
     } else if configs.turns_svelte_off_for_some(&own, cwd) {

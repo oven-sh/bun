@@ -20,6 +20,8 @@ pub(crate) enum Error {
         first: &'static [u8],
         second: &'static [u8],
     },
+    /// From `NamedPipes::load`.
+    Pipe(Vec<u8>),
     CannotReadStdin(bun_sys::Error),
     CannotReadConfig(Vec<u8>, bun_sys::Error),
     CannotLoadConfig(Vec<u8>, Unloadable),
@@ -194,7 +196,7 @@ impl Error {
                 &[b"Unable to read '", path, b"': ", &describe(error)]
             }
             Error::IgnoreFileNotFound(path) => &[path, b": File not found"],
-            Error::InvalidGlob(error) => &[error],
+            Error::InvalidGlob(error) | Error::Pipe(error) => &[error],
             Error::SymbolicLink(path) => &[
                 b"Explicitly specified pattern \"",
                 path,
@@ -274,7 +276,7 @@ pub(crate) enum Notice {
     },
     UnknownOption {
         name: Vec<u8>,
-        value: Json,
+        display_value: Vec<u8>,
     },
     TailwindStylesheetAndConfig,
     DeprecatedTailwindOption(&'static [u8]),
@@ -299,12 +301,17 @@ impl Notice {
                 };
                 [&names.join(&b", "[..]), &b" in "[..], config, end].concat()
             }
-            Notice::UnknownOption { name, value } => {
-                let mut message = [b"Ignored unknown option { ", &name[..], b": "].concat();
-                write_as_shown(&mut message, value);
-                message.extend_from_slice(b" }.");
-                message
-            }
+            Notice::UnknownOption {
+                name,
+                display_value,
+            } => [
+                b"Ignored unknown option { ",
+                &name[..],
+                b": ",
+                display_value,
+                b" }.",
+            ]
+            .concat(),
             Notice::TailwindStylesheetAndConfig => b"You have specified a Tailwind CSS stylesheet and a Tailwind CSS config at the same time. Use stylesheetPath unless you are using v3. Preferring the stylesheet.".to_vec(),
             Notice::DeprecatedTailwindOption(old) => {
                 let start =

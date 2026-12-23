@@ -1,6 +1,7 @@
 //! Finds and reads ESLint 8's configuration files: `.eslintrc.*`, `eslintConfig` in a `package.json`, `.eslintignore`.
 //! It's `CascadingConfigArrayFactory` and `loadConfigFile` from `@eslint/eslintrc`.
 
+use crate::fmt::{duplicated_mapping_key, js_yaml_message};
 use crate::run::{Environment, Fatal};
 use crate::{evaluate, fs, paths};
 use bun_core::strings;
@@ -181,7 +182,8 @@ fn read(path: &[u8], modules: &mut Modules) -> Result<Option<Json>, Vec<u8>> {
     let text = text.map_err(|error| cannot_read(path, &fs::describe(&error)))?;
     let json = || json::parse(&text).ok_or_else(|| cannot_read(path, b"Invalid JSON."));
     // js-yaml throws.
-    let repeated = || duplicated_mapping_key(&text).map(|it| cannot_read(path, &js_yaml_message(&it)));
+    let repeated =
+        || duplicated_mapping_key(&text).map(|it| cannot_read(path, &js_yaml_message(&it)));
     // `yaml.load(text) || {}`
     let yaml = || match json::parse_as(Notation::Yaml, &text) {
         _ if let Some(why) = repeated() => Err(why),

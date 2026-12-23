@@ -3,11 +3,13 @@
 
 // A literal pattern has a variable for its object, and a list from src/parts/link.ts. The last element of that passes for a number.
 enum { LITERAL_CODE = 2, LITERAL_MATCHER = 4 };
-struct __attribute__((may_alias)) Matcher { u32 address; u16 groups; };
+struct __attribute__((may_alias)) Matcher { u32 address : 31, is_simple : 1; u16 groups; };
 INLINE Matcher matcher_of(V literal) { return *(Matcher*)(DATA(literal) + 8 * LITERAL_MATCHER); }
 INLINE B finds(V literal, V s) {
   u32 address = matcher_of(literal).address;
-  return (LIKELY(address) ? generated<i64>(address, s, 0l, 0l) : re_search(V_P(ELEMENT(literal, LITERAL_CODE)), V_P(s), 0, false)) >= 0;
+  P code = V_P(ELEMENT(literal, LITERAL_CODE));
+  if (!matcher_of(literal).is_simple && takes_detour(code, V_P(s))) return re_detour(code, V_P(s), 0, false, address) >= 0;
+  return (LIKELY(address) ? generated<i64>(address, s, 0l, 0l) : re_interpret(code, V_P(s), 0, false)) >= 0;
 }
 OUTLINE V test_with_object(SIX) {
   self = has_shape(UNTYPED(V, b), shapes.regexp) ? UNTYPED(V, b) : pattern_counted(b, self);

@@ -508,7 +508,7 @@ static f64 sys_random(void) {
   seed ^= seed >> 12, seed ^= seed << 25, seed ^= seed >> 27;
   return (seed * 0x2545f4914f6cdd1d >> 11) * 0x1p-53;
 }
-static void verify_exit(void);
+static void verify_exit(void), report_pattern_aids(void);
 [[noreturn]] static void sys_exit(int code) {
   if (INSPECTS(THE_REST)) Fast::inspect_end();
   if (FENCING) end_fences();
@@ -517,6 +517,7 @@ static void verify_exit(void);
   if (const char* wanted = finished_tours ? getenv(names.statistics) : nullptr; wanted && !strcmp(wanted, "tours")) fprintf(stderr, "tours: %lu\n", finished_tours);
   if (const char* wanted = page_sleep ? getenv(names.statistics) : nullptr; wanted && !strcmp(wanted, "dormancy")) print_dormancy();
   if (const char* wanted = objects_in_lanes ? getenv(names.statistics) : nullptr; wanted && !strcmp(wanted, "lanes")) fprintf(stderr, "objects in lanes: %lu\n", objects_in_lanes);
+  report_pattern_aids();
   if (program.has_system) Natives::Processes::finish(), Natives::Threads::finish();
   verify_exit();
   _exit(code);
@@ -544,6 +545,10 @@ BEGIN_UNSANITIZED
 #include "weak.h"
 #include "idle.h"
 #include "mortal.h"
+#include "pattern_graphs.h"
+#include "automata.h"
+#include "clues.h"
+#include "races.h"
 #include "census.h"
 #include "doubts.h"
 #include "fences.h"

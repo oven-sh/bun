@@ -1337,7 +1337,7 @@ SHORTCUT(buffer_from) {
 // Patterns. See "preparePattern" in runtime/open/parts.js.
 
 enum { PATTERN, LAST_INDEX, PATTERN_CODE, PATTERN_FLAGS };
-enum { IS_GLOBAL = 1, IS_STICKY = 2, IS_UNICODE = 4, HAS_INDICES = 8, IS_FOREIGN = 16, IS_UNPREPARED = 32, HAS_NAMES = 64 };
+enum { IS_GLOBAL = 1, IS_STICKY = 2, IS_UNICODE = 4, HAS_INDICES = 8, IS_FOREIGN = 16, IS_UNPREPARED = 32, HAS_NAMES = 64, HAS_NO_GATE = 128 };
 // The number is 2^52 more than this, so its bits need no conversion.
 INLINE u64 traits_of(V re) { return (V)FIELD(re, PATTERN_FLAGS) - f64_V(0x1p52); }
 // An owned string may be gone when RegExp.$1 is read. So "piece" says where the characters are: in "text", or else on the desk.
@@ -1434,11 +1434,12 @@ OUTLINE i64 re_search_by_code(V re, P s, i64 from, i64 sticky) {
   if (auto* p = (YarrProgram*)DATA(code); p->mark == YARR_MARK && LIKELY(!marks && !is_rope(s))) return yarr_run(p, s, from, sticky, code);
   u32 compiled = UNTYPED(u32, DATA(code) + 4ul * (LEN(code) - 1));
   if (compiled && !is_prebuilding) FIELD(re, PATTERN_FLAGS) = (V)FIELD(re, PATTERN_FLAGS) + 256ul * compiled;
-  return compiled ? generated<i64>(compiled, s, from, sticky) : re_search(code, s, from, sticky);
+  return compiled ? generated<i64>(compiled, s, from, sticky) : re_interpret(code, s, from, sticky);
 }
 // The address of the matcher and the number of groups are above the flags, so the code is not touched.
 INLINE B re_has_match(V re, V s, i64 from, i64 sticky) {
   u32 compiled = traits_of(re) >> 8;
+  if (P code = V_P(FIELD(re, PATTERN_CODE)); !(traits_of(re) & HAS_NO_GATE) && takes_detour(code, V_P(s))) return re_detour(code, V_P(s), from, sticky, compiled) >= 0;
   return (compiled ? generated<i64>(compiled, s, from, sticky) : re_search_by_code(re, V_P(s), from, sticky)) >= 0;
 }
 INLINE B search(V re, V s, i64 from, u32 flags) { return re_has_match(re, s, from, !!(flags & IS_STICKY)) && (dyn_matched(s, traits_of(re) >> 40), true); }

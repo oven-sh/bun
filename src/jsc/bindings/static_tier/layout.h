@@ -75,7 +75,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
 #define PROGRAM_FIELDS(X) \
   X(interface) X(data_size) X(code_size) X(checking) X(atoms) \
   X(atom_mask) X(inspects) X(results) X(results_size) X(descriptions) X(objects) X(pieces) X(piece_count) X(run) X(set_globals) \
-  X(outlines) X(tags) X(regions_hold) X(moves) X(compresses) X(compresses_at_work) X(trims) X(sleeps) X(lanes) X(tours) X(finds_dangling) X(realm) X(parts) X(notes_size) X(frames) X(quotes) X(source) X(source_length) X(live_words) X(word_kinds) X(has_system) X(max_bytes) X(has_ropes) X(prebuilt) X(prebuilt_size) X(heap_offset) X(heap_size) X(recorded_patterns) X(reads) X(maps_by_page) X(rare_atoms) X(rare_atom_mask) X(atom_filter) X(atom_filter_size)
+  X(outlines) X(tags) X(regions_hold) X(moves) X(aids_patterns) X(compresses) X(compresses_at_work) X(trims) X(sleeps) X(lanes) X(tours) X(finds_dangling) X(realm) X(parts) X(notes_size) X(frames) X(quotes) X(source) X(source_length) X(live_words) X(word_kinds) X(has_system) X(max_bytes) X(has_ropes) X(prebuilt) X(prebuilt_size) X(heap_offset) X(heap_size) X(recorded_patterns) X(reads) X(maps_by_page) X(rare_atoms) X(rare_atom_mask) X(atom_filter) X(atom_filter_size)
 
 // What separately compiled code calls. See parts.h.
 #define WITH_COUNTS(Y, X, name) Y(X, name##0) Y(X, name##1) Y(X, name##2) Y(X, name##3) Y(X, name##4) Y(X, name)
@@ -329,7 +329,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(str_map_case, writes) X(str_is_well_formed, writes) X(str_utf8_size, writes) X(str_is_plain, writes) X(str_unescape_uri, writes) X(path_tidied, writes) X(path_between, writes) X(symbol_hide, writes) \
   X(str_append, writes) X(str_extend, writes) X(str_extend_all, writes) X(str_rehash, writes) X(str_case, writes) X(str_integer, writes) X(str_float, writes) \
   X(num_fixed, writes) X(num_exponential, writes) X(text_begin, writes) X(text_reset, writes) X(text_copy, writes) X(text_end, writes) \
-  X(text_quote, writes) X(vector_grow, writes) X(match_again, writes) X(re_search, writes) X(re_require, writes) X(re_hand_over, writes) X(array_pad, writes) X(other_to_number, writes) X(to_string, writes) \
+  X(text_quote, writes) X(vector_grow, writes) X(match_again, writes) X(re_search, writes) X(re_interpret, writes) X(re_require, writes) X(re_hand_over, writes) X(array_pad, writes) X(other_to_number, writes) X(to_string, writes) \
   X(add_slow, writes) X(loose_equals, writes) X(hash_value, writes) X(str_secret_hash, writes) X(key_slice, writes) X(name_index, writes) X(table_get_slow, writes) \
   X(table_put, writes) X(table_delete, writes) X(reflect_get, writes) X(reflect_get_at, writes) X(reflect_has_at, writes) X(reflect_set_at, writes) \
   X(reflect_has, writes) X(reflect_set, writes) X(reflect_delete, writes) X(reflect_copy, writes) X(reflect_keys, writes) \
@@ -373,7 +373,7 @@ constexpr u32 MEMOS = 16384, READS_MASK = 16 * 4095, STORES_MASK = 16 * 2047;
 #define SHARED_CONSTANTS(X) \
   X(INTERFACE) X(SHADOW) X(STACK_BOTTOM) X(LARGE_TABLES) X(IMAGE) X(CODE) X(STATE) X(HEAP) X(HEAP_END) X(PAGE_BITS) X(MAX_SMALL) X(BINS) X(RE_REGISTERS) X(SEGMENT) X(HEADER_OFFSET) X(SOURCE_BLOCK) \
   X(sizeof(Page)) X(&state.functions) X(&state.stack_top) X(&state.free) X(&state.runs) X(&state.allocated) X(WIDE_UNITS) X(&state.used_pages) X(&state.arena.next) \
-  X(&state.arena.end) X(&state.re_stack) X(&state.re_stack.capacity) X(&state.re_registers) \
+  X(&state.arena.end) X(&state.re_stack) X(&state.re_stack.capacity) X(&state.re_registers) X(GATES) X(GATE_BITS) X(GATE_FACTOR) X(DETOUR) \
   X(STRUCT_SHIFT) X(MAX_DECLARED) X(IS_BODILESS) X(SHAPE_BITS) X(HIDES_THIS) X(INHERITS_ROOM) \
   X(MIN_FAR) X(MAX_PADDED) X(MIN_TRIMMED) X(MAX_ARGUMENTS) X(OWNED_ROOM) X(&state.region) X(&state.is_overdue) X(CARD) X(CARDS)  X(&state.list_flags) X(&state.data_view_shape) X(&state.site_misses) X(&state.memos) X(MEMOS) X(READS_MASK) X(STORES_MASK) X(&state.stack_limit) X(&state.waiter) X(&state.plain_layout) X(&state.is_in_message) X(&state.table_hints) X(&state.pages) X(&state.call) X(&state.arguments) X(VENEER) X(BLANK) X(ABSENT) X(COLUMN) X(COLUMN_ABSENT) X(CLAIMS_WRITES) X(CLAIMS_INSIDE) X(CLAIMS_METHOD) X(CLAIMS_GETTER) X(CLAIMS_NOTHING_ABOVE) X(CLAIMS_ABOVE) X(CLAIMS_ORIGIN) X(CLAIMS_ANSWER) X(FACT_ROWS) X(MARKS)
 
@@ -497,11 +497,13 @@ struct LargeTables {
   char dependents[4 << 16], yarr_entries[24 << 16];
   // Each process has its own.
   ByPage card_ages;
-  char view_epochs[4 * sizeof(ByPage)], dangling_visits[2 << 18], live_rows[5 << 16];
+  char view_epochs[4 * sizeof(ByPage)], dangling_visits[2 << 18], live_rows[5 << 16], pattern_gates[3 << 16];
   char signal_stack[8 << 16];
 };
 constexpr u64 LARGE_TABLES = IMAGE - SEGMENT - sizeof(LargeTables);
 static_assert(LARGE_TABLES % SEGMENT == 0);
+// See races.h.
+constexpr u32 GATES = LARGE_TABLES + offsetof(LargeTables, pattern_gates), GATE_BITS = 11, GATE_FACTOR = 0x9e3779b1, DETOUR = 32;
 #define LARGE_TABLE(Item, name, count) \
   static_assert(sizeof(Item[count]) <= sizeof(LargeTables::name)); \
   static Item (&name)[count] = *(Item (*)[count])(LARGE_TABLES + offsetof(LargeTables, name))

@@ -1525,6 +1525,9 @@ static i64 yarr_search(P code, P s, i64 from, B sticky);
 INLINE void note_search(P pattern, P s);
 constexpr i64 RE_GO_ON = -2;
 RARE i64 re_hand_over(const i32* code, u64 size_and_bits, P data, u64 length, i64 from, i64 last);
+// See races.h.
+INLINE B takes_detour(P code, P s);
+OUTLINE i64 re_detour(P code, P s, i64 from, i64 sticky, u32 matcher);
 // What src/patterns.ts knows of a compiled pattern. It is only worth finding out once a search has taken a while.
 struct Shortcuts {
   // If the pattern fails behind this first repetition, it does from anywhere in it.
@@ -1671,7 +1674,7 @@ OUTLINE i64 re_search_far(const i32* code, u64 size, P s, i64 from, i64 last) {
 }
 // A program is its number of groups, a set with the characters a match can start with, the instructions,
 // and the address of its compiled form or 0. In front of that may be the source in UTF-16, its length, and a bit for each letter among the flags.
-OUTLINE i64 re_search(P pattern, P s, i64 from, B sticky) {
+OUTLINE i64 re_interpret(P pattern, P s, i64 from, B sticky) {
   flatten(s);
   if (UNLIKELY(((i32*)DATA(pattern))[1] == YARR_MARK)) return yarr_search(pattern, s, from, sticky);
   note_search(pattern, s);

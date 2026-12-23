@@ -310,6 +310,8 @@ RARE void verify_with_sleepers(Marker&), provoke_sleep(void);
 RARE B prepare_sleepers(u32 reason), do_sleepers_hold_much(void);
 // All that it holds is then taken care of. A large cell sleeps page by page.
 INLINE B is_cell_asleep(R cell) { return is_asleep(cell) && PAGE_OF(cell)->size; }
+// See races.h.
+static void review_pattern_aids(Marker&);
 // See mortal.h.
 OUTLINE void clear_dead_pieces(void);
 static B was_full, has_cleared_pieces;
@@ -1287,6 +1289,7 @@ OUTLINE void mark_and_sweep(u32 reason) {
     for (auto& recent : recent_texts) if (recent.string >= HEAP) recent = {};
   if (has_trimmed_arrays)
     for (Trimmed& known : trimmed_arrays) if (known.array >= HEAP && (reason & MOVING || m.is_dead(known.array))) known = {};
+  review_pattern_aids(m);
   if (FENCING) review_fences(m);
   if (shelf.length) sweep_shelf(m);
   review_shared_buffers(m);

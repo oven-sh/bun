@@ -471,9 +471,27 @@ export const IN_LINE: Record<string, (...args: Node[]) => Node> = {
     size.op !== "Const" || big.op !== "Const"
       ? native("bytes_set", view, at, size, big, value)
       : once(add(load(DATA(view)), at), to => bytesAt(to, size, big).map((p, n) => store(p, shr(value, 8 * n)))),
-  re_search: (code, ...rest) =>
+  re_search: (code, s, ...rest) =>
     once(load(place("R", add(load(DATA(code)), shl(lengthOf(code), 2)), -4, "constant")), entry =>
-      choose(ne(entry, 0), node("CCall", "i", [entry, ...rest], "writes"), native("re_search", code, ...rest)),
+      once(unsigned(shr(mul(low(code), RUNTIME.GATE_FACTOR | 0), 32 - RUNTIME.GATE_BITS)), n => {
+        const gate = place("u8", n, RUNTIME.GATES, "gates");
+        const text = place("i64", RUNTIME.GATES, 1 << RUNTIME.GATE_BITS, "gates");
+        return once(add(low(load(gate)), 1), count =>
+          choose(
+            likely(ne(count, RUNTIME.DETOUR)),
+            seq(
+              plainStore(gate, count),
+              plainStore(text, s),
+              choose(
+                ne(entry, 0),
+                node("CCall", "i", [entry, s, ...rest], "writes"),
+                native("re_interpret", code, s, ...rest),
+              ),
+            ),
+            native("re_search", code, s, ...rest),
+          ),
+        );
+      }),
     ),
   re_capture: n => load(registerAt(n)),
   re_set: (n, value) => store(registerAt(n), value),

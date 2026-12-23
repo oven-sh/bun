@@ -1549,7 +1549,7 @@ pub mod parse_worker {
         pub(crate) path_len: usize,
         pub(crate) namespace_ptr: *const u8,
         pub(crate) namespace_len: usize,
-        pub(crate) default_loader: Loader,
+        pub(crate) default_loader: PluginLoader,
         pub(crate) external: *mut c_void, // FFI (LIFETIMES.tsv)
     }
 
@@ -1562,9 +1562,38 @@ pub mod parse_worker {
                 path_len: 0,
                 namespace_ptr: b"file".as_ptr(),
                 namespace_len: b"file".len(),
-                default_loader: Loader::File,
+                default_loader: Loader::File.into(),
                 external: core::ptr::null_mut(),
             }
+        }
+    }
+
+    /// `uint8_t default_loader` and `uint8_t loader` of `bundler_plugin.h`. A plugin writes `loader`, and a plugin
+    /// can be built for a Bun that has other loaders, so the byte is a `Loader` only once `get` has found it.
+    #[repr(transparent)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct PluginLoader(u8);
+
+    impl PluginLoader {
+        fn get(self) -> Option<Loader> {
+            Loader::from_repr(self.0)
+        }
+    }
+
+    impl From<Loader> for PluginLoader {
+        fn from(loader: Loader) -> Self {
+            Self(loader as u8)
+        }
+    }
+
+    /// `int8_t level` of `bundler_plugin.h`, which a plugin writes: a `bun_ast::Level` only once `get` has found it.
+    #[repr(transparent)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct PluginLogLevel(i8);
+
+    impl PluginLogLevel {
+        fn get(self) -> Option<bun_ast::Level> {
+            bun_ast::Level::from_repr(self.0)
         }
     }
 
@@ -1591,7 +1620,7 @@ pub mod parse_worker {
         message: PluginString,
         path: PluginString,
         source_line_text: PluginString,
-        pub(crate) level: bun_ast::Level,
+        pub(crate) level: PluginLogLevel,
         // Field order matches `packages/bun-native-bundler-plugin-api/bundler_plugin.h`
         // `BunLogOptions` (`line, lineEnd, column, columnEnd`) — verified by the
         // `assert_ffi_layout!` offset checks below.
@@ -1643,12 +1672,14 @@ pub mod parse_worker {
                 },
                 ..Default::default()
             };
-            match self.level {
-                bun_ast::Level::Err => msg.kind = bun_ast::Kind::Err,
-                bun_ast::Level::Warn => msg.kind = bun_ast::Kind::Warn,
-                bun_ast::Level::Verbose => msg.kind = bun_ast::Kind::Verbose,
-                bun_ast::Level::Debug => msg.kind = bun_ast::Kind::Debug,
-                _ => {}
+            match self.level.get() {
+                Some(bun_ast::Level::Err) => msg.kind = bun_ast::Kind::Err,
+                Some(bun_ast::Level::Warn) => msg.kind = bun_ast::Kind::Warn,
+                Some(bun_ast::Level::Verbose) => msg.kind = bun_ast::Kind::Verbose,
+                Some(bun_ast::Level::Debug) => msg.kind = bun_ast::Kind::Debug,
+                Some(bun_ast::Level::Info) => {}
+                // Not a level of this Bun: the message fails the file, so that it is not lost.
+                None => msg.kind = bun_ast::Kind::Err,
             }
             if msg.kind == bun_ast::Kind::Err {
                 log.errors.update(|n| n + 1);
@@ -1690,7 +1721,7 @@ pub mod parse_worker {
         pub(crate) struct_size: usize,
         pub(crate) source_ptr: *const u8,
         pub(crate) source_len: usize,
-        pub(crate) loader: Loader,
+        pub(crate) loader: PluginLoader,
 
         pub(crate) fetch_source_code_fn:
             unsafe extern "C" fn(*mut OnBeforeParseArguments, *mut OnBeforeParseResult) -> i32,
@@ -1805,7 +1836,7 @@ pub mod parse_worker {
         // would be aliased-`&mut` UB, and forming `&mut *this` first would shrink
         // provenance so `from_field_ptr!` in `get_wrapper` walks out of bounds.
         unsafe {
-            (*this).loader = (*wrapper).loader;
+            (*this).loader = (*wrapper).loader.into();
             if !(*wrapper).original_source.is_null() {
                 (*this).source_ptr = (*wrapper).original_source;
                 (*this).source_len = (*wrapper).original_source_len;
@@ -1862,7 +1893,7 @@ pub mod parse_worker {
                 // follow, making the callback's `&mut *args.context` UB.
                 path_ptr: self.file_path.text.as_ptr(),
                 path_len: self.file_path.text.len(),
-                default_loader: *self.loader,
+                default_loader: (*self.loader).into(),
                 ..Default::default()
             };
             if !self.file_path.namespace.is_empty() {
@@ -1879,7 +1910,7 @@ pub mod parse_worker {
                     struct_size: core::mem::size_of::<OnBeforeParseResult>(),
                     source_ptr: core::ptr::null(),
                     source_len: 0,
-                    loader: *self.loader,
+                    loader: (*self.loader).into(),
                     fetch_source_code_fn: fetch_source_code,
                     user_context: core::ptr::null_mut(),
                     free_user_context: None,
@@ -1959,10 +1990,25 @@ pub mod parse_worker {
                 }
 
                 if !wrapper.result.source_ptr.is_null() {
+                    let Some(loader) = wrapper.result.loader.get() else {
+                        let source = Source {
+                            path: *self.file_path,
+                            ..Default::default()
+                        };
+                        self.log.add_error_fmt(
+                            Some(&source),
+                            Loc::EMPTY,
+                            format_args!(
+                                "Native plugin set the `loader` field to {}, which is not a loader in this version of Bun.",
+                                wrapper.result.loader.0
+                            ),
+                        );
+                        return Err(crate::Error::InvalidNativePlugin);
+                    };
                     let ptr = wrapper.result.source_ptr;
                     self.task.external_free_function = user_context;
                     *from_plugin = true;
-                    *self.loader = wrapper.result.loader;
+                    *self.loader = loader;
                     // An unchanged pointer keeps the length that was read, whatever `source_len` says now.
                     let len = if ptr == wrapper.original_source {
                         wrapper.original_source_len

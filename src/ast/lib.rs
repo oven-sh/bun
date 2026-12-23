@@ -1265,7 +1265,16 @@ impl Default for Log {
 
 #[repr(i8)]
 #[derive(
-    Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, enum_map::Enum, strum::IntoStaticStr,
+    Copy,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Debug,
+    enum_map::Enum,
+    strum::IntoStaticStr,
+    strum::FromRepr,
 )]
 pub enum Level {
     Verbose, // 0

@@ -36,7 +36,7 @@ will implement our native plugin.
 Here's an example implementing the `onBeforeParse` hook:
 
 ```rs
-use bun_native_plugin::{define_bun_plugin, OnBeforeParse, bun, Result, anyhow, BunLoader};
+use bun_native_plugin::{define_bun_plugin, OnBeforeParse, bun, Result, anyhow};
 use napi_derive::napi;
 
 /// Define the plugin and its name
@@ -57,10 +57,9 @@ pub fn replace_foo_with_bar(handle: &mut OnBeforeParse) -> Result<()> {
   // Get the Loader for the file
   let loader = handle.output_loader();
 
-
   let output_source_code = input_source_code.replace("foo", "bar");
 
-  handle.set_output_source_code(output_source_code, BunLoader::BUN_LOADER_JSX);
+  handle.set_output_source_code(output_source_code, loader);
 
   Ok(())
 }
@@ -84,10 +83,9 @@ pub extern "C" fn replace_foo_with_bar(
     // Get the Loader for the file
     let loader = handle.output_loader();
 
-
     let output_source_code = input_source_code.replace("foo", "bar");
 
-    handle.set_output_source_code(output_source_code, BunLoader::BUN_LOADER_JSX);
+    handle.set_output_source_code(output_source_code, loader);
 
     Ok(())
   }
@@ -150,6 +148,21 @@ The `#[bun]` wrapper macro actually runs your code inside of a [`panic::catch_un
 which may catch _some_ panics but **not guaranteed to catch all panics**.
 
 Therefore, it is recommended to **avoid panics at all costs**.
+
+### Loaders
+
+`handle.output_loader()` returns a `BunLoader`: the byte that Bun uses for the loader of the file. From version 0.3.0 of this crate, a `BunLoader` holds any value. Bun adds loaders over time, so the value can be one that your version of this crate has no constant for. Pass such a value back unchanged, and give a `match` on a `BunLoader` a `_` arm:
+
+```rs
+let loader = handle.output_loader();
+let is_typescript = match loader {
+  BunLoader::BUN_LOADER_TS | BunLoader::BUN_LOADER_TSX => true,
+  _ => false,
+};
+handle.set_output_source_code(output_source_code, loader);
+```
+
+The constants have the values that Bun 1.2.5 and later use. Bun 1.2.4 and earlier use other values for the loaders after `json`.
 
 ### Passing state to and from JS: `External`
 

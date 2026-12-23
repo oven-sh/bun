@@ -336,7 +336,8 @@ impl<const SSL: bool> HTTPContext<SSL> {
         socket.close(uws::CloseKind::Failure);
     }
 
-    /// macOS `close_and_fail` for a request with a body: FIN, not RST. With
+    /// macOS `close_and_fail` for a request with a body, unless
+    /// `terminate_socket_after_fin` takes it: FIN, not RST. With
     /// body bytes in the kernel send buffer XNU's SO_LINGER RST carries
     /// `snd_nxt`, which the peer can drop as out-of-window and never observe
     /// the close; a FIN is in-order. Linux clamps the RST into window and
@@ -349,6 +350,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
     }
 
     /// A proxy that paused reading on a large body notices a FIN at once, but an RST only at its next write.
+    /// A load balancer that allows half-closed clients notices only the RST.
     pub(crate) fn terminate_socket_after_fin(socket: HTTPSocket<SSL>) {
         Self::mark_socket_as_dead(socket);
         socket.close_fin_then_reset();

@@ -14,7 +14,6 @@
  * - deferred() comes once a turn that has called askForDeferred() has no jobs left, as Bun's deferred tasks do.
  * - loading(name) comes before the program gets a module.
  * - tick(f, args) comes before a tick is queued.
- * - takeInput() comes after immediates and after tasks, where Bun polls even if nothing keeps it alive.
  * - mail has the queues of mail.js.
  * - handOver() and shareChannels() come when the engine takes the lead.
  */
@@ -727,7 +726,7 @@ function catchUp(isForEngine) {
   pollRound++;
   for (let steps = 4; steps > 0; steps--) {
     for (let n = 256, goesOn = true; goesOn && engineLeads === isForEngine; n--)
-      ((goesOn = pollOnce(n <= 0)), isForEngine ? finishEngineTurn() : finishEvent());
+      ((goesOn = pollOnce(n <= 0 || (isPollOver && !isForEngine))), isForEngine ? finishEngineTurn() : finishEvent());
     if (!tasks.length) return;
     isForEngine ? runTasksForEngine() : runTasks();
   }
@@ -756,6 +755,8 @@ function restInEngine(isTimer) {
 }
 /** A loop that has other work need not look for input again until then. */
 let quietUntil = 0;
+/** See awaitNextPoll. */
+let isPollOver = false;
 let hasPosted = false;
 /** Returns true if it is time for a rest. This frame has the time, half of which may spell an address and keep that cell for as long as the program waits. */
 function runTimers() {
@@ -763,14 +764,11 @@ function runTimers() {
   if (hasMail) runMail();
   if (hasPosted) ((hasPosted = false), runTasks());
   hasJustEnded = false;
-  const hadImmediates = immediates.length > 0;
   runImmediates();
-  if (hadImmediates) SYSTEM_HOOKS.takeInput?.();
   if (hasMail) SYSTEM_HOOKS.mail.endYield();
   if (hasMail && rejections.length && !waitsForAnything()) rejectionsAwaitMail = true;
-  const hadTasks = tasks.length > 0;
   runTasks();
-  if (engineLeads || !isBusy()) return void (hadTasks && SYSTEM_HOOKS.takeInput?.());
+  if (engineLeads || !isBusy()) return;
   if (!immediates.length && !hasTasks()) $c_sys_hurry(0);
   $c_sys_pause();
   const now = $c_sys_clock(1);
@@ -778,6 +776,7 @@ function runTimers() {
   let timeout = immediates.length || hasTasks() ? 0 : timeouts.length ? $max($at(timeouts, 0).$$due - now, 0) : 2 ** 30;
   if (timeout && !(timeout = $min(timeout, $c_sys_until_rest(now)))) return true;
   if (timeout && SYSTEM_HOOKS.nextTurn) timeout = $min(timeout, SYSTEM_HOOKS.nextTurn - now);
+  isPollOver = false;
   if (!SYSTEM_HOOKS.poll) timeout && $c_sys_sleep(timeout);
   else if (timeout || now >= quietUntil) {
     isMailLater = false;
@@ -1058,6 +1057,10 @@ const SYSTEM = {
   engineHasStarted: () => $c_host_microtasks() >= 0,
   /** Gives a member of the engine's version of a built-in this value, if the engine ever starts. */
   shareWithEngine: (o, key, value) => tellEngine("change", o, key, plainly(value), undefined),
+  /** The engine's process.stdin, if it has made that. Otherwise it never will. */
+  claimInput: () => tellEngine("claimInput", undefined, "stdin"),
+  /** The engine's Bun.stdin.stream(), if it has made that. Otherwise it will call the function for it. */
+  lendInput: f => tellEngine("lendInput", f, "stdin"),
   mirror: (o, module, keys) => mirror(o, module, keys),
   noteStream: () => ($c_dyn_changes_builtin(), noteStream()),
   askForKeys: () => void $c_sys_note_keys(),
@@ -1161,6 +1164,11 @@ const SYSTEM = {
   hold(difference) {
     $c_dyn_changes_builtin();
     holds += numberOnly(difference);
+  },
+  /** For a reader whose input has to come with the poll of the next turn, and neither sooner nor later. */
+  awaitNextPoll() {
+    $c_dyn_changes_builtin();
+    ((quietUntil = 0), (isPollOver = true));
   },
   /** Counts what may still call the program, even if it is not referenced. A top-level await waits for that. */
   expectEvents(difference) {

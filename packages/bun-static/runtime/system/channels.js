@@ -129,7 +129,7 @@ class Channel {
   }
   /** The event comes again for as long as this does not close it. */
   #onReset() {
-    const bytes = this.hasEnded ? EAGAIN : $sys.readSome(this.fd, false, this.isSocket);
+    const bytes = this.hasEnded ? EAGAIN : $sys.readSome(this.fd, this.isSocket);
     if (bytes === EAGAIN) this.#finish(pendingError(this.fd) || ECONNRESET);
     else if (typeof bytes === "number") this.#finish(bytes);
     else if (bytes.length) this.owner.onData(bytes, true);
@@ -155,7 +155,7 @@ class Channel {
     }
     // Input comes first: a peer that refuses the rest of a request may have said why.
     if (events !== WRITABLE && !this.hasEnded && !this.isPaused) {
-      const bytes = $sys.readSome(this.fd, false, this.isSocket);
+      const bytes = $sys.readSome(this.fd, this.isSocket);
       if (typeof bytes === "number") bytes === EAGAIN || this.#finish(bytes);
       else if (bytes.length) this.owner.onData(bytes, true);
       else this.#onEnd();

@@ -1695,6 +1695,10 @@ function bridge(roots, units, open) {
       describeResponse: binding.describeResponse,
       pairsInLines: text => text.split("\0").map(line => line.split("\n")),
       amend: (o, ...list) => void binding.amend(o, list),
+      claimInput: binding.claimInput,
+      lendInput: binding.lendInput,
+      handleOfStream: binding.handleOfStream,
+      continueStream: binding.continueStream,
       bytesInMemory: blob => Bun.peek(new Blob([blob]).bytes()),
       giveNative: (file, name, list) => binding.native(file + ":" + name)([...list]),
       /** A call of the wrapper itself is slower, and has a frame that would show in the stacks of errors. */

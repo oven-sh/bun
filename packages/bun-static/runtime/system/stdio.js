@@ -1,7 +1,5 @@
 // process.stdin, stdout and stderr, and what node:tty needs.
 
-const standardInput = require("./standardInput");
-
 const [FILE, TERMINAL] = [0, 3];
 
 $provideLazily("ProcessBindingTTYWrap.cpp:createBunTTYFunctions", () => ({
@@ -17,40 +15,6 @@ $provideLazily("ProcessBindingTTYWrap.cpp:createBunTTYFunctions", () => ({
   },
 }));
 $provide("node_process.bind.ts:setStdioBlocking", (fd, blocks) => $sys.setStreamBlocking(fd, blocks));
-
-/** As much of "Bun.stdin.stream()" as process.stdin uses. */
-function input() {
-  const [fd, kind] = [$sys.openInput(), $sys.streamKind(0)];
-  const { Source } = require("./pipes");
-  const source = new Source(fd, kind !== FILE && kind !== TERMINAL);
-  const waiting = [];
-  function take(bytes, error) {
-    const read = waiting.shift();
-    if (kind === TERMINAL) $prelude.hurry();
-    if (waiting.length) source.pull(take);
-    // The pieces of a paste are better shown together. Outside of raw mode, each line is one.
-    if (kind === TERMINAL && bytes?.length < 256 && bytes[bytes.length - 1] !== 10) $prelude.noteKeys();
-    error ? read?.reject(error) : read?.resolve({ value: bytes });
-  }
-  function read() {
-    if (kind === TERMINAL) $prelude.askForKeys();
-    return (source.pull(take), waiting[waiting.push(Promise.withResolvers()) - 1].promise);
-  }
-  const releaseLock = () => (source.pull(), waiting.splice(0).forEach(({ reject }) => reject()));
-  const { isClaimed } = standardInput;
-  function updateRef(isHeld) {
-    source.hold(isHeld);
-    if (!isClaimed) ((standardInput.isHeld = isHeld), standardInput.pipe?.hold(isHeld));
-  }
-  return {
-    get locked() {
-      return !!standardInput.stream?.locked;
-    },
-    getReader: () => ((standardInput.wasLocked = true), { read, releaseLock }),
-    // Each read of Readable.fromWeb undoes a pause.
-    $bunNativePtr: { updateRef, setFlowing: () => standardInput.isClaimed || standardInput.pipe?.notePause() },
-  };
-}
 
 function standardStream(name, fd) {
   const { getStdinStream, getStdioWriteStream } = require("builtins/ProcessObjectInternals");
@@ -71,12 +35,12 @@ function standardStream(name, fd) {
   }
   return ($prelude.shareWithEngine(process, name, stream), stream);
 }
-$provideLazily("process.stdin", () => standardStream("stdin", 0));
+$provideLazily("process.stdin", () => $prelude.claimInput() ?? standardStream("stdin", 0));
 $provideLazily("process.stdout", () => standardStream("stdout", 1));
 $provideLazily("process.stderr", () => standardStream("stderr", 2));
 $provideLazily("console._stdout", () => process.stdout);
 $provideLazily("console._stderr", () => process.stderr);
-$provideLazily("Bun.stdin", () => (standardInput.blob = Bun.file(0)));
+$provideLazily("Bun.stdin", () => require("./standardInput").blob);
 $provideLazily("Bun.stdout", () => Bun.file(1));
 $provideLazily("Bun.stderr", () => Bun.file(2));
 $provide("process.openStdin", () => (process.stdin.resume(), process.stdin));
@@ -101,18 +65,23 @@ $provide("console.write", function write(data, ...more) {
 let consoleStream;
 /** What has been read, but not given out. A later loop goes on from there. */
 let unread;
+let isInChunk = false;
 async function* linesOfInput() {
   const [reader, decoder] = [(consoleStream ??= Bun.stdin.stream()).getReader(), new TextDecoder()];
   try {
-    for (let from = 0; ;) {
+    for (let from = 0, resumes = isInChunk; ; resumes = false) {
       for (let end; (end = unread?.indexOf(10, from)) >= 0; from = 0) {
         const line = unread.subarray(0, end);
         unread = unread.subarray(end + 1);
         yield decoder.decode(line);
       }
-      const { value, done } = await reader.read();
+      if (resumes && !unread.length) unread = undefined;
+      isInChunk = false;
+      const result = reader.readMany();
+      const { value, done } = result instanceof Promise ? await result : result;
       if (done) break;
-      [unread, from] = unread ? [Buffer.concat([unread, value]), unread.length] : [value, 0];
+      [from, isInChunk] = [unread?.length ?? 0, true];
+      unread = from ? Buffer.concat([unread, ...value]) : value.length === 1 ? value[0] : Buffer.concat([...value]);
     }
     if (unread) yield decoder.decode(unread);
   } finally {
@@ -120,5 +89,3 @@ async function* linesOfInput() {
   }
 }
 $provide("console.@@asyncIterator", { [Symbol.asyncIterator]: () => linesOfInput() }[Symbol.asyncIterator]);
-
-module.exports = { input };

@@ -426,6 +426,11 @@ RARE B makes_room(u64 bytes) {
 }
 // For what can throw instead of ending the program. It may collect. If a small cell does not fit, neither would the error.
 INLINE B has_room(u64 bytes) { return LIKELY(bytes < 1 << 20) || !may_be_unmapped(page_top * PAGE + bytes + ROOM_FOR_ERROR) || makes_room(bytes); }
+// Under a limit: how much of the "wanted" spare room a new cell of so many bytes can have. It does not collect.
+RARE u64 affordable_room(u64 bytes, u64 wanted) {
+  while (wanted > bytes / 32 && lacks_pages_for(bytes + wanted + wanted / 4)) wanted /= 2;
+  return wanted;
+}
 // Small pieces fit into gaps, so free pages count wherever they are. It may collect.
 static B is_nearly_full(void) {
   constexpr u64 spare = 16 << 20;
@@ -805,9 +810,27 @@ INLINE u64 regained_capacity(P a, u64 wanted) {
   if (wanted < 4ul * known.length) return wanted;
   return trimming.pause = std::min(trimming.pause + 32, std::max(trimming.pause, 1u << 14)), std::exchange(known.capacity, 0);
 }
-// While this is set, a list that finds no room clears it, and stays as it is. Returns what it was.
-static B may_refuse_growth;
-static B allow_refusal(i64 value) { return std::exchange(may_refuse_growth, value); }
+// Under a limit, an array that cannot double grows by less, and in place if it can. Returns its new size in bytes, or 0 if it has to move.
+RARE u64 array_stretch(P a, u64 least, u64 most) {
+  for (u64 spare = most - least; (EXTRA(a) & 3) == OWNS_DATA; spare /= 2) {
+    if (u64 bytes = usable_size(least + spare); !is_short_of(spare + spare / 4) && grow_in_place(DATA(a), bytes)) return bytes;
+    if (spare <= least / 32) break;
+  }
+  return 0;
+}
+// The bytes to move to, or 0 if it has grown in place. It may collect.
+RARE u64 affordable_storage(P a, u64 least, u64 most, u64 size) {
+  if (most <= least + PAGE || (look_at_limits(), !lacks_pages_for(most + most / 8))) return most;
+  collect(AMID_OBJECT | FULLY);
+  if (u64 bytes = array_stretch(a, least, most)) return EXTRA(a) = i64_min(bytes / size, MAX_LENGTH) << 2 | OWNS_DATA, 0;
+  return usable_size(least + affordable_room(least, most - least));
+}
+// Whether a full list of values can get one more. It may collect.
+RARE B list_can_grow(P a) {
+  u64 least = 8 * (LEN(a) + 1ul);
+  if (LEN(a) >= MAX_LENGTH || !lean.is_on) return LEN(a) < MAX_LENGTH;
+  return !affordable_storage(a, least, 2 * least, 8) || has_room(least + least / 16);
+}
 OUTLINE void array_move(P a, u64 count, u32 size) {
   if (count > MAX_LENGTH) die("out of memory: an array of more than 2^29 elements");
   if (Page* page = (EXTRA(a) & 3) == (OWNS_DATA | SHIFTED) && count < MAX_LENGTH / 2 ? PAGE_OF(DATA(a) - 1) : 0)
@@ -816,6 +839,7 @@ OUTLINE void array_move(P a, u64 count, u32 size) {
   // A short queue would move every few steps.
   u64 least = (EXTRA(a) & 3) == (OWNS_DATA | SHIFTED) ? std::clamp<u64>(2 * PAGE_OF(DATA(a) - 1)->size, 16, 256) : 16;
   u64 bytes = usable_size(i64_max(regained_capacity(a, i64_max(count, LEN(a) * (LEN(a) < 16 ? 3ul : 2ul))) * size, least));
+  if (UNLIKELY(bytes > 1 << 20) && lean.is_on && !(bytes = affordable_storage(a, count * size, bytes, size))) return;
   if (bytes <= MAX_SMALL || (EXTRA(a) & 3) != OWNS_DATA || !grow_in_place(DATA(a), bytes)) {
     if (bytes > MAX_SMALL && UNLIKELY(may_refuse_growth) && !has_room(bytes)) return (void)allow_refusal(false);
     P data = (collect_before(bytes), alloc_elements(a, bytes, false));

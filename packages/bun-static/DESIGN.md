@@ -358,6 +358,7 @@ A process usually reserves all of its addresses at once, and makes the whole hea
 - The stack, the cards and the state are mapped as stacks, which are not data. Where addresses are short, the kernel extends them as they are touched.
 - Free pieces of 2 MB become _vacant_ once they are much of what is left, or when anything else needs the room: the engine as it starts, a long text, or a cell that fits no hole. They are such stacks too, so they can still be read, and the kernel puts nothing else there. Where it does not extend stacks, the heap keeps them.
 - The space for [bytes outside](#bytes-outside) never shrinks, so it only gets the addresses that the lower heap has no use for.
+- A long array or text that cannot double grows by less. If the stack of texts cannot grow, the text is too long. In parts, so is a list that cannot take one more element.
 - The allocator, glibc and the engine take less ahead of time.
 
 The process that evaluates declarations for a build is never lean.

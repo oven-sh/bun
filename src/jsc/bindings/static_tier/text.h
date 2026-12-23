@@ -152,6 +152,7 @@ struct Growth {
     // Where such sums fill the heap, a short append only takes the next power of two, which wastes nothing of a page.
     if (room && UNLIKELY(are_sums_kept()) && length < MAX_SMALL && after < length / 32 && !before && !front) room = ((std::bit_ceil((length << wide) + 64) - 32) >> wide) - length;
     if (UNLIKELY(length > HUGE_TEXT) && growing && length < MAX_LENGTH) room = lasting_room(length, wide, room);
+    if (UNLIKELY(room > 1 << 20) && lean.is_on) room = affordable_room(length << wide, room << wide) >> wide;
     front = before || front ? room / 2 : 0, buffer = make(length + room, wide);
     shift_data(buffer, front << wide), EXTRA(buffer) |= (length + room - front) << 3 | BUFFER, LEN(buffer) = length, data = DATA(buffer);
   }
@@ -804,10 +805,15 @@ static char* text;
 static u64 text_top, text_capacity;
 static B text_wide, is_text_mapped;
 INLINE void start_text(void) { is_text_mapped = false, text = DESK.text, text_capacity = (HAS_PARTS ? FIRST_STORAGE : sizeof DESK.text) / 2; }
+INLINE u64 next_text_capacity(u64 length) { return i64_min(length + (lean.is_on && length > 1 << 20 ? length / 8 : length) + 64, MAX_LENGTH - 1); }
+// For a lean process. What can give up asks first.
+RARE B text_may_grow(u64 length) { return !lean.is_on || FENCING || length < 1 << 20 || makes_room_beside_heap(2 * (next_text_capacity(length) - text_capacity)); }
+INLINE B is_beyond_text(u64 length) { return UNLIKELY(length > text_capacity) && (length >= MAX_LENGTH || !text_may_grow(length)); }
 RARE void text_grow(u64 length) {
+  text_may_grow(length);
   if (FENCING && length < MAX_LENGTH) return fence_text(length);
   if (length >= MAX_LENGTH) die("out of memory");
-  u64 before = 2 * text_capacity, size = 2 * (text_capacity = i64_min(length + (lean.is_on && length > 1 << 20 ? length / 8 : length) + 64, MAX_LENGTH - 1));
+  u64 before = 2 * text_capacity, size = 2 * (text_capacity = next_text_capacity(length));
   if (!is_text_mapped && (size < 4 * SEGMENT || is_prebuilding)) {
     if (!(text = (P)grow_storage(text, before, size))) die("out of memory");
     return;
@@ -840,7 +846,7 @@ INLINE i64 text_begin(void) {
 INLINE void text_reset(u64 at) { text_top = at; }
 OUTLINE i64 text_copy_any(u64 at, P s) {
   u64 length = LEN(s);
-  if (at + length >= MAX_LENGTH) return MAX_LENGTH;
+  if (is_beyond_text(at + length)) return MAX_LENGTH;
   text_reserve(at, length, IS_WIDE(s));
   if (LIKELY(IS_WIDE(s) == text_wide && !is_rope(s))) copy_bytes(text + (at << text_wide), DATA(s), length << text_wide);
   else if (length > 16) copy_range(text + (at << text_wide), text_wide, s, 0, length);
@@ -962,10 +968,14 @@ RARE P text_end_and_unmap(u64 length) {
   P s = !text_fits(0, length) ? 0 : text_hand_over(0, length) ?: text_wide ? str_narrowed((u16*)text, length) : str_latin1(text, length);
   return munmap(text, size), start_text(), s;
 }
+RARE P text_give_up(void) {
+  if (lean.is_on && !text_top && is_text_mapped && !FENCING) munmap(text, 2 * text_capacity + SEGMENT), start_text();
+  return 0;
+}
 // Null if the heap has no room for it, or if it got too long, for which the position is MAX_LENGTH.
 OUTLINE P text_end(u64 from, u64 to) {
   text_top = from;
-  if (to == MAX_LENGTH) return 0;
+  if (to == MAX_LENGTH) return text_give_up();
   if (to == from) return EMPTY;
   if (u64 length = to - from; !text_wide && length <= MAX_COPIED) {
     P s = str_in(bin_of((length + 31) & -16), length);
@@ -976,6 +986,20 @@ OUTLINE P text_end(u64 from, u64 to) {
   if (P s = UNLIKELY((to - from) << text_wide >= MIN_HANDED_OVER) ? text_hand_over(from, to) : 0) return s;
   if (!text_wide) return str_latin1(text + from, to - from);
   return str_narrowed((u16*)text + from, to - from);
+}
+// For a lean process, which may not have room for a long text twice. It gives the list if the text is short.
+RARE P join_in_place(P list, P between) {
+  auto item = [&](u64 n) { return R_P(((const R*)DATA(list))[n]); };
+  u64 length = LEN(between) * (LEN(list) - 1ul), wide = IS_WIDE(between), at = 0;
+  for (u64 n = 0; n < LEN(list); n++) length += LEN(item(n)), wide |= IS_WIDE(item(n));
+  if (32 * length < last_heap_end() - HEAP || length < 1 << 20) return list;
+  if (!str_fits(length, wide)) return 0;
+  P out = str_new(length, wide);
+  for (u64 n = 0; n < LEN(list); at += LEN(item(n++))) {
+    if (n) str_copy(out, at, between), at += LEN(between);
+    str_copy(out, at, item(n));
+  }
+  return out;
 }
 static P str_join(P list, P between) {
   const R* items = (R*)DATA(list);
@@ -995,6 +1019,7 @@ static P str_join(P list, P between) {
       return out;
     }
   }
+  if (P out = UNLIKELY(lean.is_on) && LEN(list) ? join_in_place(list, between) : list; out != list) return out;
   u64 start = text_begin(), at = start;
   for (u64 n = 0, count = LEN(list), separates = LEN(between); n < count; n++) at = text_copy(n && separates ? text_copy(at, between) : at, R_P(items[n]));
   return text_end(start, at);
@@ -1005,7 +1030,7 @@ OUTLINE i64 text_quote_any(u64 at, P s) {
   // Room for the worst case would be too much for a long string.
   u64 most = length < 1 << 20 ? 6 * length : 0;
   for (u64 i = most, c; i < length; i++) c = str_code(s, i), most += c == '"' || c == '\\' || c == '\n' ? 2 : c < 32 || c >> 11 == 0x1b ? 6 : 1;
-  if (at + most + 2 + ESCAPE_SLACK >= MAX_LENGTH) return MAX_LENGTH;
+  if (is_beyond_text(at + most + 2 + ESCAPE_SLACK)) return MAX_LENGTH;
   text_reserve(at, most + 2 + ESCAPE_SLACK, IS_WIDE(s));
   text_put(at++, '"');
   at = (escape(text + (at << text_wide), text_wide, s, 0, length) - text) >> text_wide;

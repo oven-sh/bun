@@ -263,8 +263,13 @@ OUTLINE V push_far(SIX) {
   NEED(length);
   return f64_V(length);
 }
+OUTLINE V push_to_long_list(SIX) {
+  if (!list_can_grow(V_P(self))) TAIL counted<too_long<V, V, V, V, V, V>>(0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
+  return part_push(self, a), f64_V(LEN(self));
+}
 SHORTCUT(array_push) {
   if (UNLIKELY(!is_changeable(self))) TAIL push_far(f, self, a, b, c, d);
+  if (UNLIKELY(LEN(self) >= EXTRA(self) >> 2) && LEN(self) >= 1 << 17 && state.call == 1) TAIL push_to_long_list(f, self, a, b, c, d);
   if (LIKELY(state.call == 1)) return part_push(self, a), f64_V(LEN(self));
   const V first[] = { a, b, c, d }, *args = all_arguments(first);
   array_reserve(V_P(self), (u64)LEN(self) + argument_count(), 8);

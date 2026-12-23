@@ -218,4 +218,8 @@ RARE B makes_room_outside(u64 size) {
   return errno = error, has_it;
 }
 // As "has_room", for the bytes of a typed array.
-INLINE B has_room_for_bytes(u64 size) { return LIKELY(size < 1 << 20) || (goes_outside(size) && makes_room_outside(size)) || has_room(size); }
+INLINE B has_room_for_bytes(u64 size) {
+  // The end of a limit still leaves room for the error.
+  if (LIKELY(size < 1 << 20) && !(size > 1 << 17 && lean.is_on && lacks_pages_for(1 << 20))) return true;
+  return (goes_outside(size) && makes_room_outside(size)) || has_room(std::max(size, 1ul << 20));
+}

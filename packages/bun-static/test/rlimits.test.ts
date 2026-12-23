@@ -22,6 +22,17 @@ const PROGRAM = `
       return error.name;
     }
   }
+  function attempt(name, megabytes) {
+    try {
+      const list = [], pieces = new Array(megabytes << 10).fill("x".repeat(1021));
+      if (name === "concatenate") return pieces.join(" - ").indexOf("y");
+      if (name === "stringify") return JSON.stringify(pieces).indexOf("y");
+      for (let n = 0; n < megabytes << 17; n++) name === "push" ? list.push(n + 0.5) : (list[n] = n + 0.5);
+      return list.indexOf(0);
+    } catch (error) {
+      return error.name;
+    }
+  }
   function exhaust(size) {
     const kept = [];
     try {
@@ -37,6 +48,7 @@ const PROGRAM = `
     else if (name === "join") console.log(JSON.stringify(new Array(size << 10).fill("x".repeat(1021))).length >> 20);
     else if (name === "allocate") console.log(allocate(+size));
     else if (name === "exhaust") console.log(exhaust(+size));
+    else if (size) console.log(attempt(name, +size));
     else console.log(typeof new HTMLRewriter());
   }`;
 const SERVER = `
@@ -92,6 +104,19 @@ describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a program that 
       expect(await within(cwd, limit, 1024, "exhaust=2e6 fill=550")).toEqual(prints("RangeError", true));
       expect(await within(cwd, limit, 1024, "exhaust=2e6 engine fill=300")).toEqual(prints("RangeError", "object", true));
       expect(await within(cwd, limit, 1024, "exhaust=2e6 join=200")).toEqual(prints("RangeError", 200));
+    });
+    test("can catch a text beyond it", async () => {
+      const result = await within(cwd, limit, 500, "concatenate=500 stringify=500 concatenate=220");
+      expect(result).toEqual(prints("RangeError", "RangeError", -1));
+    });
+    test("can catch the last of many shorter buffers", async () => {
+      expect(await within(cwd, limit, 1024, "exhaust=2e5")).toEqual(prints("RangeError"));
+    });
+    test("has a list that cannot double", async () => {
+      expect(await within(cwd, limit, 1024, "push=680")).toEqual(prints(-1));
+    });
+    test.if(!flag.includes("parts"))("can catch a list beyond it", async () => {
+      expect(await within(cwd, limit, 512, "push=600 store=600")).toEqual(prints("RangeError", "RangeError"));
     });
     test("has all of its stack", async () => {
       expect(await within(cwd, limit, 512, "recurse=300000")).toEqual(prints(300000));

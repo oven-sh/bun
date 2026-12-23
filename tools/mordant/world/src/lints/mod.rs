@@ -108,6 +108,8 @@ config! {
     settle_fns: Patterns,
     /// The string types of the workspace.
     text_types: Patterns,
+    /// Fields, as `Type::field`, that hold a message to show. `message_matched` reports tests of it.
+    logged_messages: Patterns,
     /// `stringly_error` also reports `Box<dyn Error>`.
     stringly_error_include_box_dyn: bool,
 }

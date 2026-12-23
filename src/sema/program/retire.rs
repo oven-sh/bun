@@ -541,7 +541,7 @@ pub(crate) fn free_after_tasks<'a, 's>(
     Ok(())
 }
 
-/// Gives the whole pages in `parts` back to the system after the tasks running now have ended.
+/// Gives the whole granules in `parts` back to the system after the tasks running now have ended.
 ///
 /// # Safety
 /// They are addresses in allocations of `session` that outlast those tasks, and nothing else reads them.
@@ -655,7 +655,7 @@ impl Drop for ReadingTask {
                     bun_alloc::mimalloc::mi_free(block.as_ptr().cast())
                 },
                 // SAFETY: the contract of `discard_after_tasks`, and `forget_blocks_of` again.
-                Unread::Part(addresses) => unsafe { bun_alloc::discard_whole_pages(addresses) },
+                Unread::Part(addresses) => unsafe { bun_alloc::discard_whole_granules(addresses) },
             }
         }
         for (_, module) in ripe {

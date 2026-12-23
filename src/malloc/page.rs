@@ -403,21 +403,19 @@ impl Page {
         self.has_remote.get().then(|| merge(self)).is_some()
     }
 
-    /// Gives the system the free units of the page.
+    /// Gives the system the free granules of the page.
     ///
     /// # Safety
     /// No other thread may allocate in the page or release it meanwhile.
     #[expect(unsafe_code)]
     pub(crate) unsafe fn punch_holes(&'static self) {
+        let granule = arena::purge_granule();
         let (idle, unit_size) = match self.kind() {
-            Kind::Slab(slab) => (slab::idle_units(self, slab), crate::class::UNIT),
-            Kind::Runs(runs) => (runs.idle_units(), runs.unit_size()),
+            Kind::Slab(slab) => (slab::idle_units(self, slab, granule), crate::class::UNIT),
+            Kind::Runs(runs) => (runs.idle_units(granule), runs.unit_size()),
             Kind::Huge => return,
         };
-        for run in bits::runs(bits::whole_groups(
-            idle,
-            os::page_size().div_ceil(unit_size),
-        )) {
+        for run in bits::runs(idle) {
             // SAFETY: the units are whole system pages without a live block, and the caller keeps it that way.
             let (cleared, is_zero) = unsafe {
                 let start = self.start() + run.start * unit_size;

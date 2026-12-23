@@ -60,6 +60,7 @@ test("those that keep them get no syscall that takes a path", () => {
     "pread64",
     "pwrite64",
     "read",
+    "uname",
     "write",
   ]);
 });

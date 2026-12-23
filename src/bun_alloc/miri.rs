@@ -15,6 +15,10 @@ pub use bun_malloc::{
     mi_on_thread_idle_start, mi_process_info, mi_stats,
 };
 
+pub fn mi_os_minimal_purge_size() -> usize {
+    crate::page_size()
+}
+
 /// Miri's memory is never refused for a while.
 pub mod patient {
     pub use super::{

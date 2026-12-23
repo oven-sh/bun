@@ -209,6 +209,21 @@ pub(crate) fn has_overcommit() -> bool {
     ANSWER.get() != 0
 }
 
+/// Every release has this version: `LinuxVersion` in `pkg/sentry/kernel/version/version.go`.
+#[cfg(all(target_os = "linux", not(miri)))]
+pub(crate) fn is_gvisor() -> bool {
+    let mut name = MaybeUninit::<libc::utsname>::zeroed();
+    // SAFETY: `name` is writable, all zeros is a `utsname`, and the system ends each field with a zero.
+    let version = unsafe {
+        system_call(
+            libc::SYS_uname,
+            [name.as_mut_ptr().expose_provenance(), 0, 0, 0],
+        );
+        CStr::from_ptr(name.assume_init_ref().version.as_ptr())
+    };
+    version == c"#1 SMP Sun Jan 10 15:06:54 PST 2016"
+}
+
 /// macOS takes a tag for the memory in place of the file.
 fn tag() -> c_int {
     match Opt::OsTag.get() {

@@ -170,12 +170,19 @@ fn parse(text: &[u8], unit: Unit) -> Option<isize> {
         ["t", "tb", "tib"],
     ];
     let power = SUFFIXES.iter().position(|it| is_any_of(suffix, it))?;
+    if number < 0 && unit == Unit::KiB {
+        return Some(-1);
+    }
     let bytes = number.max(0).saturating_mul(1 << (10 * power)) as usize;
     Some(bytes.div_ceil(if unit == Unit::KiB { 1024 } else { 1 }) as isize)
 }
 
 pub(crate) fn read_environment() {
     const PREFIX: &[u8] = b"mimalloc_";
+    #[cfg(all(target_os = "linux", not(miri)))]
+    if os::is_gvisor() {
+        Opt::MinimalPurgeSize.set_from(Source::Default, -1);
+    }
     os::for_each_variable(PREFIX, &mut |entry| {
         let name_length = entry.iter().take_while(|&&it| it != b'=').count();
         let (variable, [_, value @ ..]) = entry.split_at(name_length) else {
@@ -218,6 +225,7 @@ mod tests {
             ("Off", Unit::Number, Some(0)),
             ("-1", Unit::Number, Some(-1)),
             ("10ms", Unit::Number, None),
+            ("-1", Unit::KiB, Some(-1)),
             ("4096", Unit::KiB, Some(4)),
             ("4097", Unit::KiB, Some(5)),
             ("4MiB", Unit::KiB, Some(4096)),

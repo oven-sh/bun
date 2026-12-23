@@ -4,8 +4,8 @@
  * compiler runs, and the "checkout" is a few files with the shape of WebKit's.
  */
 import { describe, expect, test } from "bun:test";
-import { isWindows, tempDir } from "harness";
-import { appendFileSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 
 import { generateBuildOptionsRs } from "../../scripts/build/buildOptionsRs.ts";
@@ -40,6 +40,7 @@ import {
   type ResolvedDep,
 } from "../../scripts/build/source.ts";
 import { generateUnifiedSources } from "../../scripts/build/unified.ts";
+import { parseArgs, prefetchItems, type PrefetchItem } from "../../scripts/prefetch-deps.ts";
 
 /** A fully-populated fake toolchain; resolveConfig never spawns any of these. */
 function mockToolchain(): Toolchain {
@@ -1125,4 +1126,104 @@ describe("Provides.files", () => {
       "lsquic: Provides.files is for a prebuilt source",
     );
   });
+});
+
+describe("scripts/prefetch-deps.ts", () => {
+  const repo = join(import.meta.dirname, "..", "..");
+  const usage = "Usage: bun scripts/prefetch-deps.ts <prefetchDir> [--webkit=prebuilt|local]\n";
+
+  test("--webkit=local downloads what the default does, less WebKit, which the build reads from the checkout", () => {
+    // A glibc x64 base with a stubbed sysroot is one that every host resolves. Without `abi`, an Alpine host takes musl.
+    const base: PartialConfig = {
+      os: "linux",
+      arch: "x64",
+      abi: "gnu",
+      linuxSysroot: "/fake/linux-sysroot",
+      buildType: "Release",
+      ci: true,
+    };
+    const list = (webkit: "prebuilt" | "local") => prefetchItems({ ...base, webkit }, mockToolchain()).items;
+    const isWebKit = (item: PrefetchItem) => /webkit/i.test(item.url);
+
+    const prebuilt = list("prebuilt");
+    const others = prebuilt.filter(item => !isWebKit(item));
+    expect(prebuilt.length).toBeGreaterThan(others.length);
+    expect(others.length).toBeGreaterThan(5);
+    expect(list("local")).toEqual(others);
+  });
+
+  test("the flag is the build's, after the directory", () => {
+    expect([["cache"], ["cache", "--webkit=prebuilt"], ["cache", "--webkit=local"]].map(parseArgs)).toEqual([
+      { dest: "cache", webkit: "prebuilt" },
+      { dest: "cache", webkit: "prebuilt" },
+      { dest: "cache", webkit: "local" },
+    ]);
+  });
+
+  /**
+   * Runs the script with a `fetch` that writes down each URL. `args` is given the directory to fill, which does not
+   * exist.
+   */
+  async function prefetch(args: (prefetchDir: string) => string[]) {
+    using dir = tempDir("prefetch-deps", {
+      "no-network.ts": `
+        import { appendFileSync } from "node:fs";
+        globalThis.fetch = async url => {
+          appendFileSync(process.env.PREFETCH_TEST_URLS, String(url) + "\\n");
+          return new Response("", { status: 404, statusText: "Not Found" });
+        };
+      `,
+      "urls.txt": "",
+    });
+    const at = (name: string) => join(String(dir), name);
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "--preload",
+        at("no-network.ts"),
+        join(repo, "scripts", "prefetch-deps.ts"),
+        ...args(at("cache")),
+      ],
+      env: { ...bunEnv, PREFETCH_TEST_URLS: at("urls.txt") },
+      cwd: repo,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const urls = readFileSync(at("urls.txt"), "utf8").split("\n").filter(Boolean);
+    return { urls, stdout, stderr, exitCode, madeDirectory: existsSync(at("cache")) };
+  }
+
+  // Each of these is refused before the script looks for a compiler.
+  test.concurrent.each([
+    ["no directory", () => [], ""],
+    [
+      "a flag before the directory",
+      dir => ["--webkit=local", dir],
+      `error: <prefetchDir> comes first, got: "--webkit=local"\n`,
+    ],
+    [
+      "a WebKit that is neither",
+      dir => [dir, "--webkit=system"],
+      `error: --webkit takes prebuilt or local, got: "system"\n`,
+    ],
+    [
+      "a flag without a value",
+      dir => [dir, "--webkit"],
+      "error: --webkit requires a value: --webkit=prebuilt or --webkit=local\n",
+    ],
+    ["another flag", dir => [dir, "--skip-webkit"], `error: unknown argument: "--skip-webkit"\n`],
+    ["a second directory", dir => [dir, "other"], `error: unknown argument: "other"\n`],
+  ] as [string, (dir: string) => string[], string][])(
+    "%s is an error that says what is wrong, and nothing is downloaded",
+    async (_, args, problem) => {
+      expect(await prefetch(args)).toEqual({
+        urls: [],
+        stdout: "",
+        stderr: problem + usage,
+        exitCode: 1,
+        madeDirectory: false,
+      });
+    },
+  );
 });

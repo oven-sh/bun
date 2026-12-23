@@ -724,14 +724,16 @@ INLINE u32 hash_of_samples(P data, u64 size) {
 PROCESS_VARIABLES
 static struct { R string; u32 hash; } recent_texts[2048];
 static B has_recent_texts;
-// From 2 to 16 characters of Latin-1.
+// From 2 to 16 characters of Latin-1. It reads a whole chunk.
 OUTLINE P shared_short_text(P data, u64 length) {
-  u32 hash = hash_of_samples(data, length);
+  Chunk chunk = CHUNK(data) & first_bytes(length);
+  auto [low, high] = std::bit_cast<std::array<u64, 2>>(chunk);
+  u32 hash = mix(low + high * 0x85ebca6b);
   auto& recent = recent_texts[hash % std::size(recent_texts)];
   P s = R_P(recent.string);
-  if (recent.hash == hash && s && LEN(s) == length && !IS_WIDE(s) && same_bytes(DATA(s), data, length)) return s;
-  Chunk chunk {};
-  copy_bytes((P)&chunk, data, length), s = str_latin1((P)&chunk, length);
+  if (recent.hash == hash && s && LEN(s) == length && !IS_WIDE(s) && !hits_of((Chunk)((CHUNK(DATA(s)) & first_bytes(length)) != chunk))) return s;
+  if (length > 8) s = str_short(chunk, length);
+  else s = str_in(bin_of(24), length), UNTYPED(u64, s + 16) = low;
   return recent = { P_R(s), hash }, has_recent_texts = true, s;
 }
 KEPT_VARIABLES
@@ -1106,9 +1108,10 @@ static P str_unescape_uri(P s, B keeps_reserved) {
   if (UNLIKELY(LEN(out) || LEN(s) - from > 512)) return add_up(LEN(s)) ? out : EMPTY;
   return text_end(start, text_copy_range(at, s, from, LEN(s))) ?: EMPTY;
 }
+constexpr u64 MAX_SHORT_URI = 113;
 // Undefined if there is a lone surrogate.
 // The result is empty if it does not fit.
-static P str_escape_uri(P s, B keeps_reserved) {
+template<B is_short> INLINE P escape_uri(P s, B keeps_reserved) {
   u64 n = 0, length = LEN(s);
   u8 kept = UNRESERVED | keeps_reserved * RESERVED;
   auto is_kept = [&](u32 c) { return c < 128 && uri_kinds[c] & kept; };
@@ -1117,12 +1120,12 @@ static P str_escape_uri(P s, B keeps_reserved) {
   if (n == length) return s;
   // A long result is measured, and then written in its place.
   P whole = 0;
-  if (u64 size = n; UNLIKELY(length > 1 << 18) && (!has_memory_for(18 * length) || lacks_pages_for(18 * length) || STRESSING)) {
+  if (u64 size = n; !is_short && length > 1 << 18 && (!has_memory_for(18 * length) || lacks_pages_for(18 * length) || STRESSING)) {
     for (u32 c; n < length; n++) c = code_at(n), size += is_kept(c) ? 1 : c < 128 ? 3 : c < 0x800 || c >> 11 == 0x1b ? 6 : 9;
     if (!str_fits(size, 0)) return EMPTY;
     whole = str_new(size, 0);
-  } else if (!has_room(9 * length)) return EMPTY;
-  char few[1024], *start = whole ? DATA(whole) : 9 * length <= sizeof few ? few : alloc(9 * length), *out = start;
+  } else if (!is_short && !has_room(9 * length)) return EMPTY;
+  char few[9 * MAX_SHORT_URI], *start = is_short ? few : whole ? DATA(whole) : alloc(9 * length), *out = start;
   auto escape = [&](u8 byte) { *out++ = '%', *out++ = "0123456789ABCDEF"[byte >> 4], *out++ = "0123456789ABCDEF"[byte & 15]; };
   for (n = 0; n < length; n++) {
     u32 c = code_at(n);
@@ -1136,10 +1139,12 @@ static P str_escape_uri(P s, B keeps_reserved) {
     for (escape(more ? 0xff80 >> more | c >> 6 * more : c); more--;) escape(0x80 | (c >> 6 * more & 63));
   }
   if (whole) return n < length ? 0 : whole;
-  P escaped = n < length ? 0 : !str_fits(out - start, 0) ? EMPTY : str_latin1(start, out - start);
-  if (start != few) dealloc(start);
+  P escaped = n < length ? 0 : !is_short && !str_fits(out - start, 0) ? EMPTY : str_latin1(start, out - start);
+  if (!is_short) dealloc(start);
   return escaped;
 }
+OUTLINE P escape_long_uri(P s, B keeps_reserved) { return escape_uri<false>(s, keeps_reserved); }
+static P str_escape_uri(P s, B keeps_reserved) { return LIKELY(LEN(s) <= MAX_SHORT_URI) ? escape_uri<true>(s, keeps_reserved) : escape_long_uri(s, keeps_reserved); }
 
 // Numbers
 

@@ -472,18 +472,28 @@ provide("", {
 
 // node:path
 
+function addPathParts(parts, path, keepsParents) {
+  "use shared";
+  for (const part of path.split("/"))
+    if (part !== "..") part && part !== "." && parts.push(part);
+    else if (parts.length && parts.at(-1) !== "..") parts.pop();
+    else if (keepsParents) parts.push(part);
+}
+/** A list of all of its parts could take many times its size. */
+function addPartsOfLongPath(parts, path, keepsParents) {
+  "use shared";
+  "use rare";
+  for (let from = 0, end = 0; end >= 0; from = (end + 1) | 0) {
+    end = path.indexOf("/", from + 65536);
+    needRoomToGrow(16 * parts.length);
+    addPathParts(parts, path.slice(from, end < 0 ? path.length : end), keepsParents);
+  }
+}
 function normalizedParts(path, keepsParents) {
   "use shared";
   const parts = [];
-  // A list of all of its parts could take many times the size of a long path.
-  for (let from = 0, end = 0; end >= 0; from = (end + 1) | 0) {
-    end = path.length > 65536 ? path.indexOf("/", from + 65536) : -1;
-    if (from) needRoomToGrow(16 * parts.length);
-    for (const part of (end < 0 && !from ? path : path.slice(from, end < 0 ? path.length : end)).split("/"))
-      if (part !== "..") part && part !== "." && parts.push(part);
-      else if (parts.length && parts.at(-1) !== "..") parts.pop();
-      else if (keepsParents) parts.push(part);
-  }
+  if (path.length > 65536) addPartsOfLongPath(parts, path, keepsParents);
+  else addPathParts(parts, path, keepsParents);
   return parts;
 }
 // Undefined during the build, and for a path that is not Latin-1.

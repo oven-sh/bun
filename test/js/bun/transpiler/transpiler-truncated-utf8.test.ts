@@ -44,3 +44,11 @@ describe.skipIf(!(isLinux || isMacOS))("Bun.Transpiler.transformSync with trunca
     });
   });
 });
+
+test("a statement after a truncated sequence in the last comment is kept", () => {
+  expect(new Bun.Transpiler().transformSync(Buffer.from("f()//\xF0\na", "latin1"))).toBe("f();\na;\n");
+});
+
+test("a truncated UTF-8 sequence at the end of the code is a syntax error", () => {
+  expect(() => new Bun.Transpiler().transformSync(Buffer.from("f();\xC2", "latin1"))).toThrow("Unexpected");
+});

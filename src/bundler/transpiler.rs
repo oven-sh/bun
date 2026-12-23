@@ -1275,7 +1275,7 @@ impl<'a> Transpiler<'a> {
                     ts: loader.is_typescript(),
                     jsx: to_parser_jsx_pragma(jsx),
                     ignore_dce_annotations: self.options.ignore_dce_annotations,
-                    keep_directives: false,
+                    purpose: bun_js_parser::Purpose::Run,
                     trivia: self.options.no_bundle_trivia,
                     use_define_for_class_fields: true,
                     suppress_warnings_about_weird_code: !self.options.warn_about_weird_code

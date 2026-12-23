@@ -87,7 +87,7 @@ impl SideEffects {
             // The mark goes on a copy, because an inlined constant shares its node.
             if let ExprData::EString(string) = expr.data
                 && !string.prefer_template
-                && !p.options.keep_directives
+                && !p.options.purpose.is_compare()
             {
                 let mut copy = string.shallow_clone();
                 copy.prefer_template = true;

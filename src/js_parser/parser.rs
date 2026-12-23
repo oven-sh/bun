@@ -779,7 +779,7 @@ pub(crate) fn statement_cares_about_scope(stmt: &Stmt) -> bool {
         | SThrow(_) | SBreak(_) | SContinue(_) | SLabel(_) => false,
 
         SLocal(ref local) => local.kind != js_ast::LocalKind::KVar,
-        // With `keep_directives` the string that starts a block is one. Outside the block it could become
+        // With `Purpose::Compare` the string that starts a block is one. Outside the block it could become
         // the directive of a function.
         SDirective(_) => true,
         _ => true,
@@ -946,6 +946,7 @@ pub struct ParsedPath<'a> {
     pub(crate) loc: bun_ast::Loc,
     pub(crate) text: &'a [u8],
     pub(crate) is_macro: bool,
+    pub(crate) is_assert: bool,
     pub(crate) import_tag: bun_ast::ImportRecordTag,
     pub(crate) attributes: bun_ast::ImportAttributes<'a>,
 }

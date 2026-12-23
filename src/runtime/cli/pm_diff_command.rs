@@ -1083,6 +1083,8 @@ struct FileChange<'a> {
     not_normalized: Option<&'static str>,
     /// New `import`/`require` specifiers and risky-API counts vs the old side, filled when both sides parsed.
     new_imports: Vec<Vec<u8>>,
+    /// `new_imports` and `signal_deltas` are a guess at best, because the new side is not parsed.
+    unchecked: bool,
     signal_deltas: Vec<(&'static str, usize)>,
     old: Option<&'a [u8]>,
     new: Option<&'a [u8]>,
@@ -1232,13 +1234,17 @@ fn is_only_read(path: &[u8], text: &[u8]) -> bool {
 fn reads_crlf_as_lf(path: &[u8], text: &[u8]) -> bool {
     #[rustfmt::skip]
     const ALSO: &[&[u8]] = &[
-        b".bat", b".c", b".cc", b".cmd", b".cpp", b".cs", b".csv", b".flow", b".gyp", b".gypi", b".h",
+        b".c", b".cc", b".cpp", b".cs", b".csv", b".flow", b".gyp", b".gypi", b".h",
         b".hpp", b".htm", b".html", b".jsonc", b".less", b".mdx", b".ps1", b".py", b".scss", b".svelte",
         b".svg", b".toml", b".vue", b".xml", b".yaml", b".yml",
     ];
+    let extension = bun_paths::extension(path).to_ascii_lowercase();
+    // cmd.exe can miss a label after a bare `\n`.
+    let is_all_crlf = || strings::count_char(text, b'\n') == strings::count(text, b"\r\n");
     normalize::kind_for(path).is_some()
         || is_only_read(path, text)
-        || ALSO.contains(&&*bun_paths::extension(path).to_ascii_lowercase())
+        || (ALSO.contains(&&*extension)
+            || matches!(&*extension, b".bat" | b".cmd") && is_all_crlf())
             && !text.starts_with(b"#!")
 }
 
@@ -1305,9 +1311,20 @@ fn is_binary(path: &[u8], bytes: &[u8]) -> bool {
         && !bytes.starts_with(b"#!")
         && !path.ends_with(b".sh")
         && match bun_bundler::options::DEFAULT_LOADERS.get(bun_paths::extension(path)) {
-            Some(loader) => matches!(loader, Loader::Wasm | Loader::Napi),
-            None => normalize::normalize(b"as.js", bytes, Default::default()).is_none(),
+            // In Node.js `require` reads `.wasm` as JavaScript.
+            Some(Loader::Wasm) | None => !(may_be_script(bytes) && normalize::parses_as_js(bytes)),
+            Some(loader) => *loader == Loader::Napi,
         }
+}
+
+/// False only if no engine runs it: a control character comes before anything that could open a
+/// comment, a string, a regular expression or JSX. Bun decodes UTF-16 first.
+fn may_be_script(bytes: &[u8]) -> bool {
+    let is_control = |byte| matches!(byte, 0..=8 | 14..=31 | 127);
+    matches!(strings::BOM::detect(bytes), Some(strings::BOM::Utf16Le))
+        || !(bytes.iter().copied())
+            .find(|&byte| is_control(byte) || b"/\"'`<>#".contains(&byte))
+            .is_some_and(is_control)
 }
 
 fn has_early_nul(bytes: &[u8]) -> bool {
@@ -1605,15 +1622,19 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         && !flags.unminify
         && !old.is_some_and(normalize::looks_minified)
         && !new.is_some_and(normalize::looks_minified);
+    let has_both = old.is_some() && new.is_some();
     let nopts = normalize::Options {
         minify_syntax: flags.minify,
         dce: false,
         relayout: true,
-        source_map: style.is_pretty() && (style.hunks || (old.is_some() && new.is_some())),
+        source_map: style.is_pretty() && (style.hunks || has_both),
+        comments: style.is_pretty() && (style.hunks || has_both),
+        ambiguity: Default::default(),
     };
     let popts = if readable_js {
         normalize::Options {
-            source_map: style.is_pretty() && old.is_some() && new.is_some(),
+            source_map: style.is_pretty() && has_both,
+            comments: style.is_pretty() && has_both,
             ..normalize::Options::KEY
         }
     } else {
@@ -1658,7 +1679,16 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
             change.not_normalized = Some("not parsed");
         }
     }
-    if let Some(n) = &norm_new {
+    change.unchecked = is_parsed && js_family && new.is_some() && norm_new.is_none();
+    let guess_new = (new.filter(|_| change.unchecked))
+        .and_then(|new| normalize::normalize_guessing(path, new, popts));
+    // What a guess finds in the old side may never have run, so it takes no note from a file that is parsed.
+    let guess_old = (old.filter(|_| guess_new.is_some() && norm_old.is_none())).and_then(|old| {
+        normalize::normalize(path, old, popts.without_source_map())
+            .or_else(|| normalize::normalize_guessing(path, old, popts))
+    });
+    if let Some(n) = norm_new.as_ref().or(guess_new.as_ref()) {
+        let norm_old = norm_old.as_ref().or(guess_old.as_ref());
         let mut seen: BTreeSet<&Vec<u8>> = BTreeSet::new();
         seen.extend(norm_old.iter().flat_map(|o| &o.imports));
         for imp in &n.imports {
@@ -1666,11 +1696,9 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                 change.new_imports.push(imp.clone());
             }
         }
-        let before = norm_old
-            .as_ref()
-            .map_or([0; normalize::SIGNALS.len()], |o| {
-                normalize::count_signals(&o.text)
-            });
+        let before = norm_old.map_or([0; normalize::SIGNALS.len()], |o| {
+            normalize::count_signals(&o.text)
+        });
         let after = normalize::count_signals(&n.text);
         for (i, (_, label)) in normalize::SIGNALS.iter().enumerate() {
             if after[i] > before[i] {
@@ -1715,13 +1743,12 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                 let options = normalize::Options::KEY;
                 normalize::normalize_key_pair(path, o, n, options, Otherwise::GiveUp, threads)
             });
-            match keys {
-                // A re-print that does not parse as the same file is not shown in the file's
-                // place. The raw text is diffed instead.
-                _ if !faithful => {
-                    change.semantic = Semantic::Text;
-                    unified_hunks(o, n, flags.context, style, change);
-                }
+            let views = [&shown_o.text, &shown_n.text].map(|it| view_bytes(it, style));
+            let unfolded = || Some(semantic::line_ops(&views[0], &views[1]));
+            // `None` if only the raw text can show the change.
+            let ops = match keys {
+                // A re-print that does not parse as the same file is not shown in the file's place.
+                _ if !faithful => None,
                 Some(Pair::Renamed {
                     old: mut ko,
                     new: mut kn,
@@ -1733,40 +1760,32 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                         semantic::project(&shown_o.text, &shown_n.text, &ko, &kn, threads);
                     let same_key = ko.text == kn.text;
                     if !same_key && shown_o.text == shown_n.text {
-                        // The code differs but the re-prints are identical, so only the raw
-                        // text can show the change.
-                        change.semantic = Semantic::Text;
-                        unified_hunks(o, n, flags.context, style, change);
+                        None
                     } else if !projection.holds(path, &shown_o.text, &shown_n.text, same_key) {
-                        change.origin = Some([shown_o.origin, shown_n.origin]);
-                        unified_hunks(&shown_o.text, &shown_n.text, flags.context, style, change);
-                    } else if projection
-                        .ops
-                        .iter()
-                        .any(|op| op.kind != Operation::Equal || op.affected)
-                    {
-                        change.hidden = projection.hidden;
-                        change.origin = Some([shown_o.origin, shown_n.origin]);
-                        render_ops(
-                            &projection.ops,
-                            flags.context,
-                            style,
-                            change,
-                            (false, false),
-                        );
+                        unfolded()
                     } else {
-                        change.semantic = Semantic::FormattingOnly;
-                        change.formatting_only = true;
+                        change.hidden = projection.hidden;
+                        Some(projection.ops)
                     }
                 }
-                _ if shown_o.text == shown_n.text => {
-                    change.semantic = Semantic::FormattingOnly;
-                    change.formatting_only = true;
-                }
-                _ => {
-                    change.origin = Some([shown_o.origin, shown_n.origin]);
-                    unified_hunks(&shown_o.text, &shown_n.text, flags.context, style, change);
-                }
+                _ if shown_o.text == shown_n.text => Some(Vec::new()),
+                _ => unfolded(),
+            };
+            let Some(ops) = ops else {
+                change.semantic = Semantic::Text;
+                return unified_hunks(o, n, flags.context, style, change);
+            };
+            if (ops.iter()).any(|op| op.kind != Operation::Equal || op.affected) {
+                change.origin = Some([shown_o.origin, shown_n.origin]);
+                render_ops(&ops, flags.context, style, change, (false, false));
+            } else {
+                change.semantic = Semantic::FormattingOnly;
+                change.formatting_only = true;
+            }
+            let sides = [Some((o, disp_o)), Some((n, disp_n))];
+            show_comments(sides, &mut ops.into_iter(), flags.context, style, change);
+            if change.semantic == Semantic::FormattingOnly {
+                change.hidden = 0;
             }
         }
         (Some(o), Some(n), Some(ko), Some(kn)) if style.is_pretty() && js_family => {
@@ -1780,8 +1799,9 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                         .iter()
                         .any(|op| op.kind != Operation::Equal || op.affected);
                     if !projection.holds(path, &old_v, &new_v, ko.text == kn.text) {
-                        render_ops(&unfolded, flags.context, style, change, (false, false));
-                    } else if shown {
+                        return render_ops(&unfolded, flags.context, style, change, (false, false));
+                    }
+                    if shown {
                         change.semantic = Semantic::Projected;
                         change.hidden = projection.hidden;
                         render_ops(
@@ -1795,6 +1815,12 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                         change.semantic = Semantic::FormattingOnly;
                         change.formatting_only = true;
                     }
+                    let sides = [(o, ko), (n, kn)].map(|(raw, key)| Comments {
+                        raw,
+                        places: &key.comments,
+                        map: None,
+                    });
+                    show_folded_comments(&sides, &unfolded, &projection, style, change);
                 }
                 _ => unified_hunks(o, n, flags.context, style, change),
             }
@@ -1871,6 +1897,16 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         }
         if unterminated {
             change.hunks.extend_from_slice(NO_NEWLINE_MARKER);
+        }
+        if let (Some(_), Some(norm)) = (&shown, norm) {
+            let mut sides = [None, Some((raw, norm))];
+            if op == Operation::Delete {
+                sides.reverse();
+            }
+            let mut shown = (1..)
+                .zip(Lines(body))
+                .map(|(no, text)| changed_line(op, no, text));
+            show_comments(sides, &mut shown, flags.context, style, change);
         }
     }
 }
@@ -2394,29 +2430,47 @@ fn collect_notes(
                 &[(BStr::new(c.path)).to_string()],
             ));
         }
+        if is_binding_gyp(c.path) && c.new.is_some() && c.old != c.new {
+            notes.push(note!(
+                colors,
+                "<b>{}<r> {} <d>(node-gyp can run it on install)<r>",
+                &[
+                    BStr::new(c.path).to_string(),
+                    (if c.old.is_none() { "added" } else { "changed" }).to_string(),
+                ],
+            ));
+        }
     }
     let mut invisible: Vec<_> = changes.iter().filter(|c| c.gained_invisible > 0).collect();
     if !invisible.is_empty() {
         invisible.sort_by_number(|c| core::cmp::Reverse(c.gained_invisible));
-        let (shown, more) = invisible.split_at(if colors {
-            invisible.len().min(6)
-        } else {
-            invisible.len()
+        let ShortList { shown, more } = short_list(&invisible, colors, |c| {
+            format!("{} (+{})", BStr::new(c.path), c.gained_invisible)
         });
-        let shown: Vec<String> = (shown.iter())
-            .map(|c| format!("{} (+{})", BStr::new(c.path), c.gained_invisible))
-            .collect();
-        let mut note = note!(
-            colors,
-            "invisible characters in <b>{}<r>",
-            &[shown.join(", ")]
-        );
-        if !more.is_empty() {
-            note += &note!(colors, " <d>… and {} more<r>", &[more.len().to_string()]);
-        }
+        let note = note!(colors, "invisible characters in <b>{}<r>", &[shown]) + &more;
         notes.push(note);
     }
     notes
+}
+
+struct ShortList {
+    shown: String,
+    /// Has markup, so it goes after the note and not into it.
+    more: String,
+}
+
+/// Without colors all are named.
+fn short_list<T>(all: &[T], colors: bool, name: impl Fn(&T) -> String) -> ShortList {
+    let (shown, more) = all.split_at(all.len().min(if colors { 6 } else { usize::MAX }));
+    let shown: Vec<String> = shown.iter().map(name).collect();
+    let more = match more.len() {
+        0 => String::new(),
+        more => note!(colors, " <d>… and {} more<r>", &[more.to_string()]),
+    };
+    ShortList {
+        shown: shown.join(", "),
+        more,
+    }
 }
 
 /// `--json`: one document with both labels, per-file status/counts/patch text, the notes as plain strings, and totals.
@@ -2547,6 +2601,30 @@ fn ast_notes(changes: &[FileChange<'_>], notes: &mut Vec<String>, colors: bool) 
             String::new()
         };
         notes.push([String::from("new module imports: "), shown.join(", "), more].concat());
+    }
+    let unchecked: Vec<_> = changes.iter().filter(|c| c.unchecked).collect();
+    if !unchecked.is_empty() {
+        let ShortList { shown, more } =
+            short_list(&unchecked, colors, |c| BStr::new(c.path).to_string());
+        let note = note!(
+            colors,
+            "not parsed, so imports and calls such as eval() are not checked: <b>{}<r>",
+            &[shown],
+        );
+        notes.push(note + &more);
+    }
+    let hidden: Vec<_> = (changes.iter())
+        .filter(|c| c.binary && c.new.is_some_and(may_be_script))
+        .collect();
+    if !hidden.is_empty() {
+        let ShortList { shown, more } =
+            short_list(&hidden, colors, |c| BStr::new(c.path).to_string());
+        let note = note!(
+            colors,
+            "shown as binary, but could be a script: <b>{}<r>",
+            &[shown],
+        );
+        notes.push(note + &more);
     }
     let mut totals: Vec<(&'static str, usize, &[u8])> = Vec::new();
     for c in changes {
@@ -2708,6 +2786,27 @@ fn install_view(json: &bun_ast::Expr, field: &[u8], bump: &Bump) -> Vec<(Vec<u8>
     pairs
 }
 
+/// A package that has it, and no `install` or `preinstall` script, gets `node-gyp rebuild` as its `install` script.
+fn is_binding_gyp(path: &[u8]) -> bool {
+    // Some file systems ignore case.
+    path.eq_ignore_ascii_case(b"binding.gyp")
+}
+
+fn last_property(of: &bun_ast::Expr, name: &[u8], bump: &Bump) -> Option<bun_ast::Expr> {
+    (of.data.e_object()?.properties.slice().iter().rev())
+        .find(|p| p.key.as_ref().and_then(|key| key.as_string(bump)) == Some(name))?
+        .value
+}
+
+/// What a tool runs that takes the first of two equal keys, and what one runs that takes the last, like npm.
+fn script_readings<'b>(json: &bun_ast::Expr, name: &[u8], bump: &'b Bump) -> [Option<&'b [u8]>; 2] {
+    [
+        json.get(b"scripts").and_then(|it| it.get(name)),
+        last_property(json, b"scripts", bump).and_then(|it| last_property(&it, name, bump)),
+    ]
+    .map(|script| script?.as_string(bump))
+}
+
 fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors: bool) {
     const NAME: &[u8] = b"package.json";
     if !left.files.contains_key(NAME) && !right.files.contains_key(NAME) {
@@ -2798,28 +2897,53 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
         b"preinstall",
         b"install",
         b"postinstall",
+        b"preprepare",
         b"prepare",
+        b"postprepare",
         b"prepublish",
+        b"prepack",
+        b"postpack",
         b"preuninstall",
+        b"uninstall",
         b"postuninstall",
     ];
-    let old_scripts = old.file.get_object(b"scripts");
-    let new_scripts = new.file.get_object(b"scripts");
     for key in SCRIPT_KEYS {
-        let o = old_scripts.and_then(|s| s.get_string_cloned(&bump, key));
-        let n = new_scripts.and_then(|s| s.get_string_cloned(&bump, key));
-        match (o, n) {
-            (None, Some(n)) => notes.push(note!(
+        let [old, new] = [&old, &new].map(|side| script_readings(&side.file, key, &bump));
+        let [first, last] = [0, 1].map(|i| match (old[i], new[i]) {
+            (None, Some(n)) => Some(note!(
                 colors,
                 "<b>{}<r> script added: <cyan>{}<r>",
                 &[(BStr::new(key)).to_string(), (BStr::new(n)).to_string()],
             )),
-            (Some(o), Some(n)) if o != n => notes.push(note!(
+            (Some(o), Some(n)) if o != n => Some(note!(
                 colors,
                 "<b>{}<r> script changed: <cyan>{}<r>",
                 &[(BStr::new(key)).to_string(), (BStr::new(n)).to_string()],
             )),
-            _ => {}
+            _ => None,
+        });
+        let last = last.filter(|it| first.as_ref() != Some(it));
+        notes.extend(first.into_iter().chain(last));
+    }
+    if let Some(gyp) = right.files.keys().find(|path| is_binding_gyp(path)) {
+        let [old, new] = [&old, &new].map(|side| {
+            let [install, preinstall] = [&b"install"[..], b"preinstall"]
+                .map(|name| script_readings(&side.file, name, &bump));
+            let gypfile = [
+                side.file.get(b"gypfile"),
+                last_property(&side.file, b"gypfile", &bump),
+            ];
+            [0, 1].map(|i| {
+                gypfile[i].and_then(|it| it.as_bool()) != Some(false)
+                    && ([install[i], preinstall[i]].iter().flatten()).all(|it| it.is_empty())
+            })
+        });
+        if old.into_iter().zip(new).any(|it| it == (false, true)) {
+            notes.push(note!(
+                colors,
+                "node-gyp now runs <b>{}<r> on install",
+                &[BStr::new(gyp).to_string()],
+            ));
         }
     }
     for field in [
@@ -2912,6 +3036,8 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
         b"libc",
         b"bundleDependencies",
         b"bundledDependencies",
+        b"peerDependenciesMeta",
+        b"gypfile",
     ] {
         // Compare the full values. Only the text shown in a note is truncated.
         let mut is_complete = true;
@@ -3232,7 +3358,15 @@ impl Style {
             return;
         }
         // Nothing from the package may drive the terminal: CR, ESC and friends become visible marks.
-        let text = (text.strip_suffix(b"\r").filter(|_| !self.shows_cr)).unwrap_or(text);
+        let line_no = if op == Operation::Delete {
+            old_no
+        } else {
+            new_no
+        };
+        let is_hashbang = line_no == 1 && text.starts_with(b"#!");
+        let text = (text.strip_suffix(b"\r"))
+            .filter(|_| !self.shows_cr && !is_hashbang)
+            .unwrap_or(text);
         // Each part on its own, so that a joiner or a selector is drawn if it is all that differs.
         let (lo, hi) = emph.map_or((0, 0), |(lo, hi)| (lo.min(text.len()), hi.min(text.len())));
         let parts = [&text[..lo], &text[lo..hi], &text[hi..]].map(defang);
@@ -3603,7 +3737,316 @@ struct Shown {
     skipped: u32,
 }
 
-fn with_banner(raw: &[u8], norm: &normalize::Normalized) -> Shown {
+/// Lines, and the original `line:col` of each.
+type Placed = (Vec<u8>, Vec<(u32, u32)>);
+
+#[derive(Clone, Copy)]
+struct Comments<'a> {
+    raw: &'a [u8],
+    places: &'a [bun_ast::Range],
+    /// The comment that names the source map of the file, and the URL.
+    map: Option<(usize, &'a [u8])>,
+}
+
+impl<'a> Comments<'a> {
+    fn new(raw: &'a [u8], places: &'a [bun_ast::Range]) -> Self {
+        let mut end = raw.len();
+        let map = (places.iter().enumerate().rev())
+            .take_while(|(_, place)| {
+                let after = raw.get(place.end_i()..end);
+                end = place.loc.start as usize;
+                after.is_some_and(|it| it.trim_ascii().is_empty())
+            })
+            .find_map(|(index, it)| {
+                source_map_url(&raw[it.loc.start as usize..it.end_i()]).map(|url| (index, url))
+            });
+        Comments { raw, places, map }
+    }
+
+    fn text(self, place: bun_ast::Range) -> &'a [u8] {
+        &self.raw[place.loc.start as usize..place.end_i()]
+    }
+
+    fn map_place(self) -> Option<bun_ast::Range> {
+        self.places.get(self.map?.0).copied()
+    }
+
+    fn others(self) -> impl DoubleEndedIterator<Item = bun_ast::Range> {
+        let (before, rest) = (self.places).split_at(self.map.map_or(0, |it| it.0));
+        before
+            .iter()
+            .chain(&rest[usize::from(self.map.is_some())..])
+            .copied()
+    }
+
+    /// Each with its `line:col`.
+    fn located(
+        self,
+        places: impl Iterator<Item = bun_ast::Range>,
+    ) -> impl Iterator<Item = (bun_ast::Range, (u32, u32))> {
+        let (mut at, mut line, mut column) = (0, 1, 1);
+        places.map(move |place| {
+            let start = place.loc.start as usize;
+            let mut between = self.raw.get(at..start).unwrap_or_default();
+            if let Some(last) = strings::last_index_of_char(between, b'\n') {
+                line += strings::count_char(between, b'\n') as u32;
+                (between, column) = (&between[last + 1..], 1);
+            }
+            // Like the columns of a source map.
+            column += strings::element_length_utf8_into_utf16(between) as u32;
+            at = start;
+            (place, (line, column))
+        })
+    }
+}
+
+fn source_map_url(comment: &[u8]) -> Option<&[u8]> {
+    let inside = match comment {
+        [b'/', b'/', b'#' | b'@', rest @ ..] | [b'/', b'*', b'#' | b'@', rest @ .., b'*', b'/'] => {
+            rest
+        }
+        _ => return None,
+    };
+    inside.trim_ascii().strip_prefix(b"sourceMappingURL=")
+}
+
+fn is_inline_source_map(url: &[u8]) -> bool {
+    let Some(rest) = url.strip_prefix(b"data:application/json;") else {
+        return false;
+    };
+    let charsets: [&[u8]; 3] = [b"charset=utf-8;", b"charset=utf8;", b"charset:utf-8;"];
+    let charset = (charsets.into_iter())
+        .find(|it| (rest.get(..it.len())).is_some_and(|start| start.eq_ignore_ascii_case(it)));
+    (rest[charset.map_or(0, <[u8]>::len)..].strip_prefix(b"base64,"))
+        // The decoder skips it, so that a sentence would pass for base64.
+        .filter(|base64| !strings::contains_any(base64, b" \t\n\r\x0C"))
+        .and_then(|base64| bun_base64::decode_forgiving_alloc(base64).ok())
+        .is_some_and(|json| normalize::is_source_map(&json))
+}
+
+/// The lines of comments that the un-minified view of one side shows as changed.
+#[derive(Default)]
+struct ShownComments<'a> {
+    /// By line number, since a line of the banner can have several comments.
+    banner: BTreeSet<u32>,
+    /// By where the comment starts and the trimmed line, since the printer indents them anew. How many times.
+    legal: BTreeMap<((u32, u32), &'a [u8]), usize>,
+}
+
+impl<'a> ShownComments<'a> {
+    fn find(
+        ops: &mut dyn Iterator<Item = Op<'a>>,
+        banner_lines: [usize; 2],
+        origin: Option<&[Vec<(u32, u32)>; 2]>,
+    ) -> [Self; 2] {
+        let mut found = [Self::default(), Self::default()];
+        let mut in_block = [false; 2];
+        for op in ops {
+            let text = op.text.trim_ascii();
+            let sides = [
+                (Operation::Delete, Operation::Insert, op.old_no),
+                (Operation::Insert, Operation::Delete, op.new_no),
+            ];
+            for (side, (changed, other, no)) in sides.into_iter().enumerate() {
+                if op.kind == other {
+                    continue;
+                }
+                let is_block = in_block[side] || text.starts_with(b"/*");
+                in_block[side] = is_block && !strings::contains(text, b"*/");
+                if op.kind != changed {
+                    continue;
+                }
+                if no <= banner_lines[side] {
+                    found[side].banner.insert(no as u32);
+                } else if (is_block || text.starts_with(b"//"))
+                    && let Some(&start) = origin.and_then(|it| it[side].get(no - 1))
+                {
+                    *found[side].legal.entry((start, text)).or_default() += 1;
+                }
+            }
+        }
+        found
+    }
+
+    fn is_empty(&self) -> bool {
+        self.banner.is_empty() && self.legal.is_empty()
+    }
+
+    fn take(&mut self, start: (u32, u32), line: u32, text: &'a [u8]) -> bool {
+        if self.banner.contains(&line) {
+            return true;
+        }
+        match self.legal.get_mut(&(start, text.trim_ascii())) {
+            Some(left @ 1..) => {
+                *left -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The un-minified view drops most of them. `shown` is what it shows.
+fn show_comments<'a>(
+    sides: [Option<(&'a [u8], &'a normalize::Normalized)>; 2],
+    shown: &mut dyn Iterator<Item = Op<'a>>,
+    context: usize,
+    style: Style,
+    change: &mut FileChange<'_>,
+) {
+    let mut sides = sides.map(|side| match side {
+        Some((raw, print)) => Comments::new(raw, &print.comments),
+        None => Comments::new(b"", &[]),
+    });
+    let [old_map, new_map] = sides.map(|it| it.map_place().map(|place| it.text(place)));
+    let same_map = old_map == new_map;
+    if !same_map {
+        for side in &mut sides {
+            side.map = side.map.filter(|(_, url)| is_inline_source_map(url));
+        }
+    }
+    let [old, new] = sides;
+    let [old_len, new_len] = sides.map(|it| it.places.len() - usize::from(it.map.is_some()));
+    let is_same = |&(a, b): &(_, _)| old.text(a) == new.text(b);
+    let head = old.others().zip(new.others()).take_while(is_same).count();
+    let comments = (head != old_len || head != new_len).then(|| {
+        let banner_lines = sides.map(|it| count_lines(banner_of(it.raw)));
+        let shown = ShownComments::find(shown, banner_lines, change.origin.as_ref());
+        // Without those that are shown, the rest can pair up in another way.
+        let [head, tail] = if shown.iter().all(ShownComments::is_empty) {
+            let tail = (old.others().rev().zip(new.others().rev()))
+                .take(old_len.min(new_len) - head)
+                .take_while(is_same)
+                .count();
+            [head, tail].map(|same| same.saturating_sub(context))
+        } else {
+            [0, 0]
+        };
+        let [shown_old, shown_new] = shown;
+        [(old, old_len, shown_old), (new, new_len, shown_new)].map(|(side, len, mut shown)| {
+            let mut out = Placed::default();
+            let places = side.others().skip(head).take(len - head - tail);
+            for (place, start) in side.located(places) {
+                for (line, text) in (start.0..).zip(Lines(side.text(place))) {
+                    if shown.take(start, line, text) {
+                        continue;
+                    }
+                    out.0.extend_from_slice(text.trim_ascii());
+                    out.0.push(b'\n');
+                    out.1.push(if line == start.0 { start } else { (line, 1) });
+                }
+            }
+            out
+        })
+    });
+    if let Some([old, new]) = comments.filter(|[old, new]| old.0 != new.0) {
+        change.semantic = Semantic::Normalized;
+        let ops = semantic::line_ops(&old.0, &new.0);
+        render_section("comments", &ops, [old.1, new.1], context, style, change);
+    }
+    if !same_map && sides.iter().any(|it| it.map.is_some()) {
+        // Apart, so that no comment can pass for it.
+        let sizes = sides.map(|it| Some(format!("{} bytes", it.text(it.map_place()?).len())));
+        let ops: Vec<_> = (sizes.iter().zip([Operation::Delete, Operation::Insert]))
+            .filter_map(|(size, kind)| Some(changed_line(kind, 1, size.as_ref()?.as_bytes())))
+            .collect();
+        let origin = sides.map(|side| {
+            let located = side.located(side.map_place().into_iter());
+            located.map(|it| it.1).collect()
+        });
+        change.semantic = Semantic::Normalized;
+        render_section("inline source map", &ops, origin, context, style, change);
+    }
+}
+
+fn changed_line(kind: Operation, line: usize, text: &[u8]) -> Op<'_> {
+    Op {
+        kind,
+        old_no: line,
+        new_no: line,
+        text,
+        affected: false,
+        came_along: false,
+    }
+}
+
+/// After the code of a file.
+fn render_section(
+    title: &str,
+    ops: &[Op<'_>],
+    origin: [Vec<(u32, u32)>; 2],
+    context: usize,
+    style: Style,
+    change: &mut FileChange<'_>,
+) {
+    change.formatting_only = false;
+    change.origin = Some(origin);
+    change.highlight = false;
+    if style.hunks {
+        let _ = writeln!(change.hunks, "\x1b[2m    ⋮ {title}\x1b[0m");
+    }
+    render_ops(ops, context, style, change, (false, false));
+}
+
+/// A line that is folded for its code can have a comment too.
+fn show_folded_comments(
+    sides: &[Comments<'_>; 2],
+    unfolded: &[Op<'_>],
+    projection: &semantic::Projection<'_>,
+    style: Style,
+    change: &mut FileChange<'_>,
+) {
+    let mut folded = [BTreeSet::new(), BTreeSet::new()];
+    let changed = |op: &Op<'_>| match op.kind {
+        Operation::Equal => None,
+        Operation::Delete => Some((0, op.old_no as u32)),
+        Operation::Insert => Some((1, op.new_no as u32)),
+    };
+    let mut shown = projection
+        .ops
+        .iter()
+        .filter_map(changed)
+        .collect::<Vec<_>>();
+    shown.sort_numbers();
+    for (side, line) in unfolded.iter().filter_map(changed) {
+        if shown.binary_search(&(side, line)).is_err() {
+            folded[side as usize].insert(line);
+        }
+    }
+    let [old, new] = [0, 1].map(|side| {
+        let (mut keys, mut written) = (Placed::default(), Vec::new());
+        if folded[side].is_empty() {
+            return (keys, written);
+        }
+        for (place, start) in sides[side].located(sides[side].others()) {
+            for (line, text) in (start.0..).zip(Lines(sides[side].text(place))) {
+                if folded[side].contains(&line) && !text.trim_ascii().is_empty() {
+                    (keys.0).extend(text.iter().filter(|it| !it.is_ascii_whitespace()));
+                    keys.0.push(b'\n');
+                    keys.1.push(if line == start.0 { start } else { (line, 1) });
+                    written.push(text);
+                }
+            }
+        }
+        (keys, written)
+    });
+    if old.0.0 == new.0.0 {
+        return;
+    }
+    let mut ops = semantic::line_ops(&old.0.0, &new.0.0);
+    for op in &mut ops {
+        op.text = match op.kind {
+            Operation::Delete => old.1[op.old_no - 1],
+            Operation::Insert | Operation::Equal => new.1[op.new_no - 1],
+        };
+    }
+    change.semantic = Semantic::Projected;
+    change.hidden = projection.hidden;
+    let origin = [old.0.1, new.0.1];
+    render_section("comments on folded lines", &ops, origin, 0, style, change);
+}
+
+fn banner_of(raw: &[u8]) -> &[u8] {
     let mut i = 0usize;
     loop {
         while i < raw.len() && raw[i].is_ascii_whitespace() {
@@ -3619,7 +4062,11 @@ fn with_banner(raw: &[u8], norm: &normalize::Normalized) -> Shown {
     }
     // Back to the end of the banner's last full line, so code sharing a line with it stays with the print.
     let end = strings::last_index_of_char(&raw[..i], b'\n').map_or(0, |p| p + 1);
-    let banner = &raw[..end];
+    &raw[..end]
+}
+
+fn with_banner(raw: &[u8], norm: &normalize::Normalized) -> Shown {
+    let banner = banner_of(raw);
     let mut text = Vec::with_capacity(banner.len() + norm.text.len());
     let mut origin = Vec::new();
     for (l, line) in Lines(banner).enumerate() {
@@ -3712,11 +4159,18 @@ fn origin_of(norm: &normalize::Normalized) -> Vec<(u32, u32)> {
 /// What the terminal view compares and shows for a text file: line-ending CRs dropped.
 fn view_bytes(bytes: &[u8], style: Style) -> std::borrow::Cow<'_, [u8]> {
     // A missing newline at EOF is the patch's business (`\ No newline…`), not a visible -/+ pair of equal lines.
-    let terminated = bytes.is_empty() || bytes.ends_with(b"\n");
+    // After a backslash, a shell reads it.
+    let terminated =
+        bytes.is_empty() || bytes.ends_with(b"\n") || style.shows_cr && bytes.ends_with(b"\\");
     let drops_cr = !style.shows_cr && strings::contains_char(bytes, b'\r');
     if drops_cr || !terminated {
         let mut v = if drops_cr {
-            strip_cr(bytes)
+            // The kernel hands the `\r` of a `#!` line to the interpreter.
+            let hashbang = bytes
+                .starts_with(b"#!")
+                .then(|| strings::index_of_char_usize(bytes, b'\n'));
+            let (hashbang, rest) = bytes.split_at(hashbang.flatten().unwrap_or(0));
+            [hashbang, &strip_cr(rest)].concat()
         } else {
             bytes.to_vec()
         };
@@ -3830,9 +4284,8 @@ fn render_ops(
                 pos,
             );
             let idx = start + k;
-            if !style.is_pretty()
-                && ((Some(idx) == last_old && old_unterminated)
-                    || (Some(idx) == last_new && new_unterminated))
+            if (Some(idx) == last_old && old_unterminated)
+                || (Some(idx) == last_new && new_unterminated)
             {
                 change.hunks.extend_from_slice(NO_NEWLINE_MARKER);
             }

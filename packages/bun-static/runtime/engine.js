@@ -1516,39 +1516,71 @@ function bridge(roots, units, open) {
   }
   const EXTENDED =
     /\b(Array|String|Number|Boolean|Object|Function|Date|RegExp|Map|Set|Promise|Math|JSON|Symbol)(?:(\.prototype)(?!\.\w+\.)|(?=\.\w+\s*[|?]*=[^=]|\s*,\s*["'{]))/g;
+  /** The built-ins that texts have named. Each has its members as static code knows them, and the keys that texts have added or assign to. */
+  let extended;
+  /** Takes an object, a function to call when that has changed, and the names if not all count. */
+  let watchChanges = () => {};
+  const ASSIGNED_MEMBER = /\.(\w+)\s*=[^=]/y;
+  const membersOf = o => Object.setPrototypeOf(Object.getOwnPropertyDescriptors(o), null);
+  /** Any function of the text may add to them later. */
+  function watchBuiltinsIn(text) {
+    const named = new Set();
+    for (let found; (found = EXTENDED.exec(text));) {
+      const o = found[2] ? globalThis[found[1]]?.prototype : globalThis[found[1]];
+      if (Object(o) !== o || isStatic(o) || isProxy(o)) continue;
+      let it = (extended ??= new Map()).get(o);
+      if (!it) {
+        it = { o, name: found[0], members: membersOf(o), added: new Set(), assigned: new Set(), watched: new Set() };
+        // Looking out for a name that it lacks finds any new one, and takes one comparison.
+        (extended.set(o, it), watchChanges(o, () => shareChanges(it, true), ""));
+      }
+      ASSIGNED_MEMBER.lastIndex = EXTENDED.lastIndex;
+      const key = ASSIGNED_MEMBER.exec(text)?.[1];
+      if (it.members[key]) (it.assigned.add(key), watchValue(it, key));
+      named.add(it);
+    }
+    return named;
+  }
+  /** Each crossing compares what is watched. Beyond this many, all values of an object are cheaper. */
+  const MAX_WATCHED_KEYS = 4;
+  function watchValue(it, key) {
+    if (!it.watched || it.watched.has(key)) return;
+    if (it.watched.add(key).size > MAX_WATCHED_KEYS || typeof key !== "string") it.watched = undefined;
+    watchChanges(it.o, () => shareChanges(it, true), ...(it.watched ? [key] : []));
+  }
   /** Static code has its own built-ins, which get what the text adds to those that it names. */
   function sharingAdditions(text, run) {
     if (typeof text !== "string") return run();
-    const before = new Map();
-    for (let found; (found = EXTENDED.exec(text));) {
-      const o = found[2] ? globalThis[found[1]]?.prototype : globalThis[found[1]];
-      if (Object(o) === o && !isStatic(o) && !before.has(o))
-        before.set(o, [found[0], Object.getOwnPropertyDescriptors(o)]);
-    }
+    const named = watchBuiltinsIn(text);
+    for (const it of named) it.members = membersOf(it.o);
     try {
       return run();
     } finally {
-      for (const [o, [name, members]] of before) {
-        const added = (addedByText ??= new WeakMap()).getOrInsertComputed(o, () => new Set());
-        for (const key of new Set([...added, ...Reflect.ownKeys(o)])) {
-          const [now, old] = [Reflect.getOwnPropertyDescriptor(o, key), Object.hasOwn(members, key) && members[key]];
-          if (now ? isStatic(now.value ?? now.get) : !old) continue;
-          if (now && old && Object.is(old.value, now.value) && old.get === now.get) continue;
-          try {
-            if (!now && (request(Op.DELETE, o, key), added.delete(key))) continue;
-            // A replacement would call the engine's original, which does not take static objects.
-            if (now && (!old || added.has(key)) && request(Op.DEFINE, o, key, ...Object.entries(now).flat())) {
-              added.add(key);
-              continue;
-            }
-          } catch {}
-          warnOfUnseen(`what code from a string has done to ${name}.${String(key)}`);
-        }
-      }
+      for (const it of named) shareChanges(it, false);
     }
   }
-  /** By built-in, the keys. */
-  let addedByText;
+  const isFromText = f => typeof f === "function" && !Function.prototype.toString.call(f).includes("[native code]");
+  /** Late, a replacement may as well be one that static code has made or undone. */
+  function shareChanges(it, isLate) {
+    const { o, name, members, added, assigned } = it;
+    for (const key of new Set([...added, ...Reflect.ownKeys(o)])) {
+      const old = members[key];
+      if (isLate && old && !added.has(key) && !assigned.has(key)) continue;
+      const now = (members[key] = Reflect.getOwnPropertyDescriptor(o, key));
+      if (now ? isStatic(now.value ?? now.get) : !old) continue;
+      if (now && old && Object.is(old.value, now.value) && old.get === now.get) continue;
+      if (isLate && old && !added.has(key) && !isFromText(now.value)) continue;
+      try {
+        if (!now && (request(Op.DELETE, o, key), added.delete(key))) continue;
+        // A replacement would call the engine's original, which does not take static objects.
+        if (now && (!old || added.has(key)) && request(Op.DEFINE, o, key, ...Object.entries(now).flat())) {
+          (added.add(key), watchValue(it, key));
+          continue;
+        }
+      } catch {}
+      warnOfUnseen(`what code from a string has done to ${name}.${String(key)}`);
+    }
+  }
   /** The scripts and functions whose text seems to add to built-ins, with those words of it. */
   let extenders;
   const ADDITION =
@@ -1560,12 +1592,6 @@ function bridge(roots, units, open) {
       (extenders ??= new WeakMap()).set(made, { words: words.join(";"), calls: 0 });
       SPECIAL.add(typeof made === "function" ? made : Script.prototype.runInThisContext);
     }
-    if (typeof made === "function" || Object.getPrototypeOf(made) === Object.prototype)
-      for (const key of Object.getOwnPropertyNames(made)) {
-        const { value } = Reflect.getOwnPropertyDescriptor(made, key);
-        if (typeof value === "function" && !isStatic(value))
-          noteExtender(value, Function.prototype.toString.call(value));
-      }
     return made;
   }
   /** One that runs often has done that long ago. */
@@ -1958,7 +1984,10 @@ function bridge(roots, units, open) {
     new(F, ...args) {
       const make = makerOf(F);
       if (make) return make(F, args, F);
-      if (EVALUATORS.has(F)) return (lendGlobals(...args), noteExtender(new F(...args), textAmong(args)));
+      if (EVALUATORS.has(F)) {
+        const text = textAmong(args);
+        return (lendGlobals(...args), watchBuiltinsIn(text), noteExtender(new F(...args), text));
+      }
       return new F(...withBodies(F, args));
     },
     /** As "construct". It follows a plan for the copy of `data`. */
@@ -2105,7 +2134,10 @@ function bridge(roots, units, open) {
       return frame;
     }
 
-    /** The objects of MIRRORED that have been loaded, in the order in which they are watched. */
+    /** In the order in which their objects are watched. */
+    const watchers = [];
+    watchChanges = (o, watcher, ...keys) => (binding.watchObject(o, ...keys), watchers.push(watcher));
+    /** The objects of MIRRORED that have been loaded. */
     const mirrored = [];
     const mirroredAt = path => mirrored.find(it => it.path === path);
     const loadedModules = new Map();
@@ -2129,7 +2161,8 @@ function bridge(roots, units, open) {
         if (d?.value && keys) first.set(key, d.value);
         if (typeof d?.value === "function") firstValues.getOrInsert(o, new Map()).set(key, d.value);
       }
-      (binding.watchObject(o, ...(keys ?? [])), mirrored.push({ path, o, keys, first, last }));
+      const it = { path, o, keys, first, last };
+      (watchChanges(o, () => tellChanges(it), ...(keys ?? [])), mirrored.push(it));
     }
     /** Nothing tells of it when one built-in module loads another. */
     const loadHolder = path => mirroredAt(path) || getBuiltinModule(path.split(".")[0]);
@@ -2225,7 +2258,7 @@ function bridge(roots, units, open) {
     /** Takes a store to an object of variables, or no object and a module that is loaded, or only the position of a watched object. */
     function observe(o, name, value) {
       if (o) return void (o === env && !knowsVariables && request(Op.MIRROR, "env", name, value));
-      if (!name) return tellChanges(mirrored[value]);
+      if (!name) return watchers[value]();
       if (loadedModules.has(name)) return;
       loadedModules.set(name, value);
       for (const line of MIRRORED.split("\n").filter(line => line.includes(name))) {

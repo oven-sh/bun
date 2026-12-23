@@ -239,7 +239,11 @@ function finishUnit(n, form, length, parameters, cleared) {
   for (const wide of bookmarks) putWide(wide);
   for (const byte of quotes) putByte(byte);
 
-  const made = [bytes, (sharedSource ??= [source, undefined]), n.text];
+  const made = [
+    bytes,
+    (sharedSource ??= [source, undefined, sourceName ? namedFile(utf8Of(sourceName)) : undefined]),
+    n.text,
+  ];
   $reserve(made, made.length + constants.length);
   for (let k = constants.length; k > 0; k--) $push(made, $at(constants, k - 1));
   return made;

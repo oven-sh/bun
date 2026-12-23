@@ -258,6 +258,7 @@ for (const key of __mentions.errorPlace ? ["line", "column", "sourceURL"] : []) 
     if ($is(this, "object") && $hasOwn(this, "$$error")) return (placeError(this), $c_dyn_own(this, key));
   });
   __native(atBuild.set, function (value) {
+    if (!__inParts && __mentions.showsHidden && lacksStack(objectOnly(this))) placeError(this);
     defineOwn(objectOnly(this), key, {
       value,
       writable: true,
@@ -271,5 +272,6 @@ function leaveOutFrames(error, target) {
   if (error.$$frames && target !== CodedTypeError && target !== CodedRangeError) listOnly(error.$$frames)[1] = target;
 }
 __native(Object.getOwnPropertyDescriptor(Error.prototype, "stack").set, function (value) {
+  if ((__mentions.listsHidden || __mentions.showsHidden) && lacksStack(objectOnly(this))) placeError(this);
   defineOwn(objectOnly(this), "stack", { value, writable: true, enumerable: !lacksStack(this), configurable: true });
 });

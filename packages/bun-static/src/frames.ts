@@ -17,6 +17,7 @@ export const [MODULE, CONSTRUCTS, BUILTIN, WRITTEN_IN_JS, MAKES_TRACE, UNSEEN, A
   1, 2, 4, 8, 16, 32, 64, 128, 256, 512,
 ];
 const [OF_SYSTEM, STANDS_FOR_NEW, SERVES_ENGINE, REFUSES, SHOWS_HEIRS] = [4096, 8192, 16384, 32768, 65536];
+const [GENERATES, BORROWS_NAME] = [131072, 262144];
 const ROLES = new Map([
   ["awaitEngine", SERVES_ENGINE],
   ["complain", REFUSES],
@@ -107,10 +108,13 @@ export function ownerOfCode({ code, singleton }: Class, snapshot: Snapshot): Fra
 }
 export function ownerOf(fn: Fn): FrameOwner {
   const name = frameName(fn);
+  const borrowsName = name && !fn.node.id && !fn.node.parent?.method && fn.node.parent?.type !== "MethodDefinition";
   const flags =
     (name === undefined ? MODULE : fn.isDissolved || isConstructor(fn) ? CONSTRUCTS : 0) |
     (fn.classNode?.superClass ? DERIVED : 0) |
-    (fn.node.async && isCoroutine(fn) ? RESUMES : 0) |
+    (fn.node.async && isCoroutine(fn)
+      ? RESUMES | (fn.node.generator ? GENERATES : borrowsName ? BORROWS_NAME : 0)
+      : 0) |
     (/^[gs]et$/.test(fn.node.parent?.kind) ? ACCESSOR : 0);
   return { name: name ?? "", flags, end: name === undefined ? 0 : (fn.classNode ?? fn.node).end };
 }

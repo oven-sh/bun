@@ -240,6 +240,17 @@ export class Origins {
     const [positions, files] = this.#columns;
     return files[lastUpTo(positions, position)];
   }
+  lineAt(position: number) {
+    const [positions, , lines] = this.#columns;
+    return lines[lastUpTo(positions, position)];
+  }
+  /** The name that the program has in that place. */
+  wordAt(position: number) {
+    const [positions, files] = this.#columns;
+    const n = lastUpTo(positions, position);
+    const word = Object.assign(/[\w$]*/y, { lastIndex: this.#offsetOf(n) });
+    return (positions[n] === position && word.exec(this.map.sourcesContent[files[n]] ?? "")?.[0]) || "";
+  }
   /** For each file, the lines of the text that have something of it. */
   linesByFile() {
     const [{ text }, [positions, files]] = [this, this.#columns];
@@ -350,7 +361,9 @@ export class Origins {
       const run = lastUpTo(starts, position);
       const gap = (starts[run + 1] ?? edited.length) - ends[run];
       if (run < 0 || (position > ends[run] && gap > MAX_REPLACEMENT)) return;
-      const n = lastUpTo(positions, Math.min(position, ends[run]) + shifts[run]);
+      const at = Math.min(position, ends[run]) + shifts[run];
+      // A function that is called on the spot ends in front of its parenthesis.
+      const n = lastUpTo(positions, at + +this.text.startsWith("})(", at - 1));
       if (n < 0 || files[n] < 0) return null;
       return (
         finders[files[n]]?.(this.#offsetOf(n)) ?? {

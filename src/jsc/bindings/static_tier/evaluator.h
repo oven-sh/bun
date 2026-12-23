@@ -25,7 +25,7 @@ enum Form { METHOD, ASYNC, GENERATOR, ASYNC_GENERATOR, FUNCTION, STRICT_FUNCTION
 // A unit is an array for each function of the text. Its constants come after these.
 enum { UNIT_ROUTINE, UNIT_SOURCE, UNIT_NAME };
 // The units of a text share an array. It gets the offsets of the lines once a stack trace needs them.
-enum { SOURCE_TEXT, SOURCE_LINES };
+enum { SOURCE_TEXT, SOURCE_LINES, SOURCE_FILE };
 struct Routine {
   // Where its text is in the source, and the offsets of the tables behind the code.
   u32 from, to, handlers, bookmarks, quotes;

@@ -31,7 +31,10 @@ because upstream's fix is wrong there. Upstream makes `foo?.bar && b` of `a && (
 
 `no-unnecessary-type-assertion` also compares the call and construct signatures of the two types, like `hasSameSignatures` of
 typescript-eslint 8.77.0 (typescript-eslint#13084): 8.71.1 takes an overloaded function and one of its overloads for the same
-type. Nothing else of 8.72 to 8.77 is here, so its cases stay those of 8.71.1. All of them report the same with it.
+type. The types of two parameters and two return types are compared like `isTypeEquivalent` of 8.77.0, with its tests of a
+number and an enum and of the order of an intersection's parts. The two types of the assertion itself are still compared like
+8.71.1, and the rest of the rule is that of 8.71.1 too. So its cases stay those of 8.71.1, which report the same with the
+signatures compared. Of the 325 cases of the tag `v8.77.0`, 25 report something else.
 
 The commits of eslint and typescript-eslint are `main`, a few commits after the release: the tests come from there. What is
 recorded is what the release reports: `lib` of eslint 10.12.0 and the rules of typescript-eslint 8.71.1 as they are published. The cases of a plugin's rule are those of the plugin, of eslint-plugin-import-x for `import`, and

@@ -12033,6 +12033,9 @@ enum Color {
 type Rest = (...args: unknown[]) => void;
 type Pair = (a: string, b?: number) => void;
 type Loop = (next: Loop) => Loop;
+type OtherLoop = (next: OtherLoop) => OtherLoop;
+type TakesX = (a: { x: string }) => void;
+type TakesY = (a: { y: string }) => void;
 declare const log: LogFn;
 declare const genericFirst: GenericFirst;
 declare const ordered: Ordered;
@@ -12044,6 +12047,15 @@ declare const takesLog: (callback: LogFn) => void;
 declare const getNumber: () => number;
 declare const takesColor: (color: Color) => void;
 declare const both: ((x: string) => string) & ((x: unknown) => number);
+declare const generic: <T>(x: unknown) => void;
+declare const plain: (x: unknown) => void;
+declare const takesObject: (a: object) => void;
+declare const createAny: new (a: any) => object;
+declare const getNamed: () => { a: string };
+declare const getIndexed: () => { [k: string]: string };
+declare const getBoth: () => { a: string; b: string };
+declare const getEither: () => TakesX | TakesY;
+declare const method: { m(a: { a: string }): void }["m"];
 declare const holder: { log: LogFn };
 declare const maybeLog: LogFn | undefined;
 declare const pair: (a: string, b?: number) => void;
@@ -12051,15 +12063,25 @@ declare const getPair: () => (a: string, b?: number) => void;
 declare const takesPair: (callback: (a: string, b?: number) => void) => void;
 declare const createPair: new (a: string, b?: number) => object;
 declare const loop: (next: Loop) => Loop;
+declare const optionalNumber: (a?: number) => number;
+declare const optionalCallback: (cb?: (x: string) => void) => void;
+function withDefault(a: number | undefined = 1): number {
+  return a;
+}
 `;
-      // What the assertion changes, and whether typescript-eslint still takes the two types for the same.
-      const assertions: [name: string, assertion: string, same: boolean][] = [
+      // Each is a line of a.ts. `true`: typescript-eslint takes the two types for the same, and so does TypeScript.
+      // "not identical": typescript-eslint takes them for the same and TypeScript doesn't, so only an ESLint config has to
+      // report them.
+      const assertions: [name: string, code: string, same: boolean | "not identical"][] = [
         ["twice", "log as unknown as Rest", false],
         ["once", "log as Rest", false],
         ["angleBracket", "<Rest>log", false],
         ["genericOverloadFirst", "genericFirst as unknown as Rest", false],
         ["overloadOrder", "ordered as { (x: unknown): number; (x: string): string }", false],
+        ["moreOverloads", "one as { (a: string): void; (a: string, b: number): void }", false],
         ["constructSignatures", "create as new (...args: unknown[]) => object", false],
+        ["genericToPlain", "generic as (x: unknown) => void", false],
+        ["plainToGeneric", "plain as <T>(x: unknown) => void", false],
         ["parameterCount", "one as (a: string, b?: number) => void", false],
         ["optionalParameter", "orUndefined as (a?: string) => void", false],
         ["returnType", "getLog as () => Rest", false],
@@ -12067,51 +12089,116 @@ declare const loop: (next: Loop) => Loop;
         ["enumInReturnType", "getNumber as () => Color", false],
         ["enumInParameter", "takesColor as (color: number) => void", false],
         ["intersectionOrder", "both as ((x: unknown) => number) & ((x: string) => string)", false],
+        ["emptyObjectParameter", "takesObject as (a: {}) => void", false],
+        ["anyParameter", "createAny as new (a: unknown) => object", false],
+        ["indexSignature", "getNamed as () => { [k: string]: string; a: string }", false],
+        ["typeArguments", "getIndexed as () => Record<string, string>", false],
+        ["optionalProperty", "getNamed as () => { a: string; b?: string }", false],
+        ["readonlyProperty", "getNamed as () => { readonly a: string }", false],
+        ["intersectionReturned", "getBoth as () => { a: string } & { b: string }", false],
+        ["unionOfFunctions", "getEither as () => TakesX | ((a: { y: string }) => void)", false],
+        [
+          "typeVariable",
+          "function <T extends string>(k: new (x: string) => object) { return k as new (x: T | string) => object; }",
+          false,
+        ],
+        [
+          "typeVariableOrder",
+          "function <T extends { a: string }, U extends { b: string }>(f: () => T & U) { return f as () => U & T; }",
+          false,
+        ],
+        ["bivariantMethod", `method as { m(a: { a: string | number }): void }["m"]`, false],
         // typescript-eslint doesn't compare the types of properties, or the signatures of a union's constituents.
-        ["inProperty", "holder as { log: Rest }", true],
-        ["inUnion", "maybeLog as Rest | undefined", true],
+        ["inProperty", "holder as { log: Rest }", "not identical"],
+        ["inUnion", "maybeLog as Rest | undefined", "not identical"],
+        [
+          "nonNullable",
+          "function <T extends { a: string }>(f: () => T) { return f as () => T & {}; }",
+          "not identical",
+        ],
         ["samePair", "pair as Pair", true],
+        ["defaultParameter", "optionalNumber as typeof withDefault", true],
         ["sameReturnType", "getPair as () => Pair", true],
         ["sameParameterType", "takesPair as (callback: Pair) => void", true],
         ["sameConstructSignature", "createPair as new (a: string, b?: number) => object", true],
+        ["sameOptionalCallback", "optionalCallback as (cb?: (x: string) => void) => void", true],
         ["sameLoop", "loop as Loop", true],
+        ["otherLoop", "loop as OtherLoop", true],
       ];
       const text =
-        declarations + assertions.map(([name, assertion]) => `export const ${name} = ${assertion};\n`).join("");
-      // `A20` mentions `A0` 2^20 times.
+        declarations +
+        assertions
+          .map(([name, code]) =>
+            code.startsWith("function ")
+              ? `export function ${name}${code.slice("function ".length)}\n`
+              : `export const ${name} = ${code};\n`,
+          )
+          .join("");
+      // `A20` mentions `A0` 2^20 times. typescript-eslint compares 50 function types deep.
+      const chain = (names: string[], length: number, parameters: (inner: string) => string) =>
+        names.map(name => `type ${name}0 = (x: string) => void;\n`).join("") +
+        Array.from({ length }, (_, index) =>
+          names.map(name => `type ${name}${index + 1} = (${parameters(name + index)}) => void;\n`).join(""),
+        ).join("");
       const nested =
-        `type A0 = (x: string) => void;\ntype B0 = (x: string) => void;\n` +
-        Array.from({ length: 20 }, (_, index) =>
-          ["A", "B"]
-            .map(name => `type ${name}${index + 1} = (a: ${name}${index}, b: ${name}${index}) => void;\n`)
-            .join(""),
-        ).join("") +
-        `declare const nested: A20;\nexport const sameNested = nested as B20;\n`;
+        chain(["A", "B"], 20, inner => `a: ${inner}, b: ${inner}`) +
+        chain(["C", "D"], 50, inner => `a: ${inner}`) +
+        `declare const nested: A20;\nexport const sameNested = nested as B20;\n` +
+        `declare const fortyNine: C49;\nexport const sameFortyNine = fortyNine as D49;\n` +
+        `declare const fifty: C50;\nexport const tooDeep = fifty as D50;\n`;
+      // With `exactOptionalPropertyTypes`, typescript-eslint compares what two types with `undefined` are unions of.
+      const exact = `declare const optionalCallback: (cb?: (x: string) => void) => void;
+export const exactOptionalCallback = optionalCallback as (cb?: (x: string) => void) => void;
+`;
       const rule = "@typescript-eslint/no-unnecessary-type-assertion";
-      const project = { "tsconfig.json": files["tsconfig.json"], "a.ts": text, "nested.ts": nested };
+      const tsconfig = JSON.parse(files["tsconfig.json"]);
+      const project: Record<string, string> = {
+        "tsconfig.json": files["tsconfig.json"],
+        "a.ts": text,
+        "nested.ts": nested,
+        "exact/tsconfig.json": JSON.stringify({
+          compilerOptions: { ...tsconfig.compilerOptions, exactOptionalPropertyTypes: true },
+        }),
+        "exact/a.ts": exact,
+      };
       const reported = async (config: Record<string, string>) => {
         const { stdout } = await lint({ ...project, ...config }, ["--type-aware", "-f", "unix"]);
-        const lines = { "a.ts": text.split("\n"), "nested.ts": nested.split("\n") };
-        return [...stdout.matchAll(/(a|nested)\.ts:(\d+):\d+: This assertion is unnecessary since it does not change/g)]
-          .map(it => /^export const (\w+)/.exec(lines[`${it[1]}.ts` as keyof typeof lines][Number(it[2]) - 1])?.[1])
+        return [
+          ...stdout.matchAll(
+            /^(?:<dir>\/)?(\S+\.ts):(\d+):\d+: This assertion is unnecessary since it does not change/gm,
+          ),
+        ]
+          .map(it => /^export (?:const|function) (\w+)/.exec(project[it[1]].split("\n")[Number(it[2]) - 1])?.[1])
           .sort();
       };
-      const same = assertions.filter(it => it[2]).map(it => it[0]);
+      const names = (...same: (boolean | "not identical")[]) =>
+        assertions.filter(it => same.includes(it[2])).map(it => it[0]);
 
-      test.each([
-        [
-          "an ESLint config",
-          { "eslint.config.js": files["eslint.config.js"].replace(/rules: \{.*\}/, `rules: { "${rule}": "error" }`) },
-        ],
-        ["only a bunfig.toml", { "bunfig.toml": `[lint.rules]\n"${rule}" = "error"\n` }],
-      ])("with %s", async (_, config) => {
-        expect(await reported(config)).toEqual([...same, "sameNested"].sort());
+      test("with an ESLint config", async () => {
+        const config = files["eslint.config.js"].replace(/rules: \{.*\}/, `rules: { "${rule}": "error" }`);
+        expect(await reported({ "eslint.config.js": config })).toEqual(
+          [...names(true, "not identical"), "sameNested", "sameFortyNine"].sort(),
+        );
+      });
+
+      test("with only a bunfig.toml", async () => {
+        const all = await reported({ "bunfig.toml": `[lint.rules]\n"${rule}" = "error"\n` });
+        const notIdentical = names("not identical");
+        expect(all.filter(name => !notIdentical.includes(name!))).toEqual(
+          [...names(true), "sameNested", "sameFortyNine"].sort(),
+        );
       });
 
       test("with an oxlint config, two types that are assignable to each other are the same", async () => {
         const config = { plugins: ["typescript"], rules: { "typescript/no-unnecessary-type-assertion": "error" } };
         expect(await reported({ ".oxlintrc.json": JSON.stringify(config) })).toEqual(
-          [...assertions.map(it => it[0]), "sameNested"].sort(),
+          [
+            ...names(true, false, "not identical"),
+            "sameNested",
+            "sameFortyNine",
+            "tooDeep",
+            "exactOptionalCallback",
+          ].sort(),
         );
       });
     });

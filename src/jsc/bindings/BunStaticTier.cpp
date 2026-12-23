@@ -380,7 +380,8 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
     program = header;
     choose_layout();
     // Nor would a small heap fill one.
-    madvise((P)((HEAP + header.heap_size + MAX_SYSTEM_PAGE - 1) & -(u64)MAX_SYSTEM_PAGE), state.gap + 2 * HUGE_PAGE, MADV_NOHUGEPAGE);
+    u64 ownHeap = roundUpToMultipleOf(MAX_SYSTEM_PAGE, HEAP + header.heap_size);
+    madvise((P)ownHeap, std::min(state.gap + 2 * HUGE_PAGE + delay_of_huge_pages(), HEAP_END - ownHeap), MADV_NOHUGEPAGE);
     if (header.reads)
         plan_reads();
     else if (header.maps_by_page && (paging.watcher = open_watcher()) >= 0)

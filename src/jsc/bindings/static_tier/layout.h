@@ -34,8 +34,10 @@ template<typename T> struct __attribute__((packed, may_alias)) Untyped { T v; };
 // Every object is in the low 4 GB, so a stored reference takes 32 bits. Bun itself is below IMAGE, and so is the length of any dynamic value.
 constexpr u64 IMAGE = ASAN_ENABLED ? 0x50000000 : 0x30000000, CODE = IMAGE + (128 << 20), STATE = CODE + ((ASAN_ENABLED ? 128 : 248) << 20);
 constexpr u64 STACK_BOTTOM = STATE + (24 << 20), HEAP = STACK_BOTTOM + (64 << 20);
-// The sanitizer's shadow memory begins at 2 GB.
-constexpr u64 HEAP_END = ASAN_ENABLED ? 0x7ff00000 : 0xffff0000;
+// The pages of the system may be up to this large.
+constexpr u64 MAX_SYSTEM_PAGE = 1 << 16;
+// Behind the heap come a page that can be used and one that cannot. The sanitizer's shadow memory begins at 2 GB.
+constexpr u64 HEAP_END = ASAN_ENABLED ? 0x7ff00000 : (1ul << 32) - 2 * MAX_SYSTEM_PAGE;
 // An empty array of owned.h has room for so many elements.
 constexpr u64 OWNED_ROOM = 12;
 // A page of zeros, which is where the number 0 points. A check of a tag or a shape need not rule that out first.
@@ -46,8 +48,6 @@ constexpr u64 SHADOW = !ASAN_ENABLED ? 0 : JSC::isX86_64() ? 0x7fff8000 : 1ul <<
 #define STATIC_TIER_STRESS ASAN_ENABLED
 #endif
 constexpr B CAN_STRESS = STATIC_TIER_STRESS;
-// The pages of the system may be up to this large.
-constexpr u64 MAX_SYSTEM_PAGE = 1 << 15;
 constexpr u64 PAGE_BITS = 13, PAGE = 1 << PAGE_BITS, FIRST_PAGE = HEAP >> PAGE_BITS, PAGE_LIMIT = HEAP_END >> PAGE_BITS;
 constexpr u64 STACK_GUARD = 8 << 20, MAX_SMALL = 8192, MAX_TABULATED = 1024, FIRST_STORAGE = 256 << 10, BINS = 48, RE_REGISTERS = 4096, COLD_BLOCK = 32 << 10;
 // Each size has pages for text, for objects and for storage. To touch fewer of them, only a program in parts keeps the first and the last apart.
@@ -500,7 +500,7 @@ struct LargeTables {
   char signal_stack[8 << 16];
 };
 constexpr u64 LARGE_TABLES = IMAGE - SEGMENT - sizeof(LargeTables);
-static_assert(LARGE_TABLES % SEGMENT == 0);
+static_assert(LARGE_TABLES % SEGMENT == 0 && SEGMENT % MAX_SYSTEM_PAGE == 0);
 #define LARGE_TABLE(Item, name, count) \
   static_assert(sizeof(Item[count]) <= sizeof(LargeTables::name)); \
   static Item (&name)[count] = *(Item (*)[count])(LARGE_TABLES + offsetof(LargeTables, name))

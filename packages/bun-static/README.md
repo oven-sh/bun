@@ -652,7 +652,7 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - Generic code that mixes the types of unrelated objects can keep the closed attempt running for a minute. `--without closed` and `--without inference` skip it.
 - One thread. The heap has at most 2.8 GB, and very large buffers can only count on 2.3 GB. Embedded files may take about 570 MB. With less than 6 GB of `ulimit -v` or 12 GB of `ulimit -d`, a program may not start, or may abort when the engine does. The code and the data from the build are at fixed addresses, and the stack and the heap have [far less ASLR](DESIGN.md#mitigations) than usual. Unless the program is in parts, numbers that were chosen to collide make a `Map` or a `Set` take quadratic time.
   There is room for a few million live symbols. One that has reached the engine stays live.
-- **Do not strip an executable.** After `llvm-strip` or `patchelf`, it does not start. Neither does it on a kernel with pages of 64 KB.
+- **Do not strip an executable.** After `llvm-strip` or `patchelf`, it does not start.
 
 In a program that is open or in parts:
 

@@ -6,6 +6,9 @@
 constexpr u64 HUGE_PAGE = 2 << 20;
 // Older headers lack these kinds of advice, and older kernels refuse them.
 constexpr int POPULATE_READ = 22, POPULATE_WRITE = 23, COLLAPSE = 25;
+// Where a page has 16 or 64 KB, a huge one really has 32 or 512 MB. Advice for memory in use stays right, since only whole ones follow it.
+// But the open end of the heap gets them later by so much, which may be never.
+static u64 delay_of_huge_pages(void) { return 8 * ((u64)getpagesize() / 8 * getpagesize() - HUGE_PAGE); }
 
 static void advise_pages(u64 from, u64 to, int advice) {
   if (from < to) from &= -(u64)getpagesize(), madvise((P)from, to - from, advice);

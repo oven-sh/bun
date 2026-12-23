@@ -26,7 +26,8 @@ template<typename T> struct Pool {
   u32 size = 1, limit;
   explicit Pool(u32 limit = room_for(1 << 27)) : items((T*)mmap(0, sizeof(T) * limit, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)), limit(limit) {
     if (items == MAP_FAILED) fail("cannot reserve its address space, which a limit such as \"ulimit -v\" may prevent");
-    madvise(items, sizeof(T) * limit, MADV_HUGEPAGE);
+    // With larger pages, each pool would start with 32 or 512 MB.
+    madvise(items, sizeof(T) * limit, getpagesize() > 4096 ? MADV_NOHUGEPAGE : MADV_HUGEPAGE);
   }
   // Another thread takes the page faults.
   void prepare(u64& ready) const {

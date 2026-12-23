@@ -325,6 +325,7 @@ The executable and its embedded files have to end below these. They are reserved
 Under AddressSanitizer the first three are 512 MB higher, and the others 392 MB. On ARM64, a call that cannot reach its callee goes through a jump in the middle (`src/parts/island.ts`).
 
 The heap has pages of 8 KB, each with cells of one size. Anything above 8 KB takes whole pages.
+Those of the system may have up to 64 KB, as on some kernels for ARM64, and one is only given back if all of it is free. A huge page then has 32 or 512 MB, so the open end of the heap gets those from 240 MB on, or never.
 
 ### Mitigations
 

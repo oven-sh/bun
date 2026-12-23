@@ -77,7 +77,7 @@ static void start_parts(void) {
   state.stack_limit = STACK_BOTTOM + 8 * MB;
   if (program.code_size > 16 << 20) use_all_memos();
   state.plain_layout = list_layout = layout_of(REALM->empty_shape, REALM->array), object_prototype = REALM->object;
-  advise(start_of_huge_pages(), HEAP_END, MADV_HUGEPAGE);
+  advise(start_of_huge_pages() + delay_of_huge_pages(), HEAP_END, MADV_HUGEPAGE);
   // Each page would fault twice, for a read and for a write.
   if (memo_masks[READS] == 16 * (MEMOS - 1)) advise((u64)memos, (u64)std::end(memos), POPULATE_WRITE);
   // The first collection would read each of these with a fault.

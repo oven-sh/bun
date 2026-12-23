@@ -1876,6 +1876,42 @@ devTest("server: each route that got the kept error of a module runs again when 
   },
 });
 
+// The save of `mid.ts` runs it, and it fails again. `routes/other.ts` still has the error that `mid.ts` kept before.
+devTest("server: a route that got the kept error of a module runs again after that module failed once more", {
+  framework: minimalFramework,
+  files: {
+    "lib.ts": `export const a = "a";`,
+    "part.ts": `
+      import { a, b } from "./lib";
+      export const text = () => a + b;
+    `,
+    "mid.ts": `
+      const { text } = await import("./part");
+      export { text };
+    `,
+    "routes/index.ts": `
+      const { text } = await import("../mid");
+      export default () => new Response("index " + text());
+    `,
+    "routes/other.ts": `
+      const { text } = await import("../mid");
+      export default () => new Response("other " + text());
+    `,
+  },
+  async test(dev) {
+    expect((await dev.fetch("/")).status).toBe(500);
+    expect((await dev.fetch("/other")).status).toBe(500);
+    await dev.write(
+      "mid.ts",
+      `console.log("mid runs again"); const { text } = await import("./part"); export { text };`,
+    );
+    await dev.output.waitForLine(/mid runs again/);
+    await dev.write("lib.ts", `export const a = "a"; export const b = "b";`);
+    await dev.fetch("/other").equals("other ab");
+    await dev.fetch("/").equals("index ab");
+  },
+});
+
 // `routes/other.ts` got the error that `x.ts` kept. It is above no module that accepts, and it must not end the
 // search for one: `guard.ts` accepts the update.
 devTest("server: a second route that got the kept error of a module does not stop a hot update of that module", {

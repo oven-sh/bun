@@ -254,7 +254,8 @@ export class HMRModule {
   /**
    * The modules that got `failure` when they asked for this module. The hot update that lets a module below link
    * again runs them too. They are not in `importers`: a hot update of this module does not look above them for a
-   * module that accepts it.
+   * module that accepts it. Like `importers`, the set is never made smaller: a module in it has the error until
+   * that update, also if this module fails again meanwhile.
    */
   gotFailure: Set<HMRModule> | null = null;
   /** Two purposes:
@@ -923,7 +924,6 @@ function failEvaluation(mod: HMRModule, namespace: any, e: unknown): never {
   if (mod.namespace === namespace) {
     mod.state = State.Error;
     mod.failure = e;
-    mod.gotFailure = null;
     mod.execute = mod.bound = null;
     // Importers read the namespace of the evaluation before this one, if there is one.
     if (mod.exports === namespace) {

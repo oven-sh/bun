@@ -8620,8 +8620,8 @@ const b = (x: mixed): implies x is { a: () => void } => true;
       "cjs: babel": ['import a from "a";'],
       "cjs: yuku": ["import.meta;"],
       "cjs:": ["await a;", "for await (a of b);", "await using a = b;"],
-      "ts: babel acorn espree meriyah oxc yuku": ["<a />;"],
-      "ts:": ["type A = 1;"],
+      // Prettier rejects the second.
+      "ts: babel acorn espree meriyah oxc yuku": ["<a />;", "type A = 1;"],
     };
     const forFlow = {
       "js: flow": [
@@ -8640,7 +8640,8 @@ const b = (x: mixed): implies x is { a: () => void } => true;
         "f() = 1;",
         "(a as B) = 1;",
       ],
-      "ts: flow": ["type A = {| a: 1 |};"],
+      // Prettier accepts it.
+      "ts:": ["type A = {| a: 1 |};"],
     };
     test.each<[string, Record<string, string[]>]>([
       ...["typescript", "babel-ts", "oxc-ts", "yuku-ts"].map(it => [it, withTypes] as [string, typeof withTypes]),
@@ -8705,6 +8706,12 @@ const b = (x: mixed): implies x is { a: () => void } => true;
       ["typescript", "a.js", 'type A = 1;\nuseState<string>("");'],
       ["typescript", "a.js", 'declare global {}\nuseState<string>("");'],
       ["typescript", "a.js", 'declare export {};\nuseState<string>("");'],
+      ...["babel", "acorn", "espree", "meriyah", "oxc", "yuku"].map(it => [it, "a.ts", "f<T>(a);\nnew A<B>(c);"]),
+      ["babel", "a.tsx", "<a b={f<T>(c)} />;"],
+      ["babel", "a.mts", "<a b={f<T>(c)} />;"],
+      ["babel", "a.d.ts", "export const a: B<C>;"],
+      ["babel-flow", "a.cts", "a<b>`c`;"],
+      ["flow", "a.ts", "type A<B> = {\n  [C in B]: D;\n};"],
     ])("%s keeps the angle brackets in %s: %j", async (parser, name, code) => {
       const result = await format({ [name]: ` ${code}\n` }, ["--parser", parser, name], { reads: [name] });
       expect(result).toMatchObject({ files: { [name]: `${code}\n` }, exitCode: 0 });
@@ -8762,7 +8769,7 @@ const b = (x: mixed): implies x is { a: () => void } => true;
       "({ 'a': 1, '1': 2 });\nclass A { 'a' = 1 }",
       '({ a: 1, "1": 2 });\nclass A {\n  "a" = 1;\n}',
     ],
-    ["babel", "a.ts", "({ 'a': 1, '1': 2 });\nclass A { 'a' = 1 }", "({ a: 1, 1: 2 });\nclass A {\n  a = 1;\n}"],
+    ["babel", "a.es6", "({ 'a': 1, '1': 2 });\nclass A { 'a' = 1 }", "({ a: 1, 1: 2 });\nclass A {\n  a = 1;\n}"],
     ["babel-ts", "a.ts", "abstract class A { abstract 'a' }", 'abstract class A {\n  abstract "a";\n}'],
     ["babel-ts", "a.ts", "async () => a as B ? await c : d", "async () => ((a as B) ? await c : d);"],
     ["babel-ts", "a.js", 'export /* a */ * as b from "c"', 'export /* a */ * as b from "c";'],

@@ -38,6 +38,27 @@ fn display_is_flagged(error: &Error) -> bool {
     error.to_string().contains("Found")
 }
 
+fn bytes_are_flagged(error: &Error) -> bool {
+    matches!(error.name().as_bytes(), b"Busy")
+}
+
+fn any_error_is_flagged(error: &dyn std::error::Error) -> bool {
+    error.to_string().contains("Found")
+}
+
+fn err_is_flagged(result: Result<u32, String>) -> bool {
+    matches!(&result, Err(it) if it.contains("Found")) || result.is_err_and(|it| it == "Busy")
+}
+
+fn show(text: &str, level: &str) -> bool {
+    println!("{level}: {text}");
+    true
+}
+
+fn showing_is_fine(error: &Error) -> bool {
+    show(error.name(), "error")
+}
+
 fn variant_is_fine(error: &Error) -> bool {
     matches!(error, Error::Busy)
 }

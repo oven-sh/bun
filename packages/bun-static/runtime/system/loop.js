@@ -59,7 +59,7 @@ function serve(event, round) {
 }
 $prelude.hooks.pollBatch = () => serve($sys.nextEvent(0, true));
 $prelude.pollWith((timeout, round, hasImmediates, onlyOfBatch) => {
-  if (!round) hasSent = false;
+  if (!round && !onlyOfBatch) hasSent = false;
   return serve($sys.nextEvent(timeout, onlyOfBatch || (hasSent && hasImmediates) || round === endedRound), round);
 });
 

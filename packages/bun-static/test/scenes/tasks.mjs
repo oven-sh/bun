@@ -23,6 +23,9 @@ const repeat = () => start(repeat);
 let isDone = false;
 const waitInImmediates = () => void (isDone ? console.log("done") : setImmediate(waitInImmediates));
 
+const first = setTimeout(() => {}, 1);
+(console.log(first._idleStart > 0), clearTimeout(first));
+
 reach("first");
 if (scene === "plain")
   start(() => (setTimeout(() => console.log("timeout"), 1), spin(), void setImmediate(() => console.log("immediate"))));

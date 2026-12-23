@@ -526,10 +526,12 @@ const hasRestarted = timer =>
   timerHas(timer, TimerIs.FIRING) && timerHas(timer, TimerIs.REPEATING) && timerHas(timer, TimerIs.WAITING);
 /** The last "_idleStart" that was read, with its fraction. Next.js copies it to the timeouts that must fire right behind that one. */
 let exactStart = 0;
+/** Bun's clock does not begin with the process, so it never says 0. */
+const shownStart = () => Math.floor(exactStart) || 1;
 const heedStart = (timer, start) => void (Number.isFinite(start) && moveStart(timer, $min(+start, 2 ** 42)));
 function moveStart(timer, start) {
   const delay = timer.$$delay;
-  let due = (start === Math.floor(exactStart) ? (exactStart += 1e-5) : $max(start, -delay)) + delay;
+  let due = (start === shownStart() ? (exactStart += 1e-5) : $max(start, -delay)) + delay;
   // Those that are overdue wait for the next turn, in their order, or this one might never end.
   if (due <= dueUntil) due = dueUntil + 1e-5 + 0.5 / (1 + dueUntil - due);
   if (timer.$$place >= 0) return void ((timer.$$due = due), noteNewDue(timer));
@@ -589,7 +591,7 @@ function callGiven() {
 class Timeout extends Timer {
   get _idleStart() {
     exactStart = this.$$due - this.$$delay;
-    return this.$$givenDue === this.$$due ? this.$$givenStart : Math.floor(exactStart);
+    return this.$$givenDue === this.$$due ? this.$$givenStart : shownStart();
   }
   set _idleStart(start) {
     if (isHeirOfTimer(this)) return;

@@ -2,6 +2,7 @@
 import { pbkdf2 } from "node:crypto";
 import { once } from "node:events";
 import { stat, writeSync } from "node:fs";
+import { Server } from "node:http";
 import { connect, createServer } from "node:net";
 import { deserialize, serialize } from "node:v8";
 import { runInThisContext } from "node:vm";
@@ -64,6 +65,24 @@ const cases = {
       (client.write("a"), setImmediate(spin));
     }
     (log(reads > 150), client.destroy(), socket.destroy(), server.close());
+  },
+  "a rejection and an immediate come before the answer to their turn"() {
+    process.on("unhandledRejection", reason => log(reason));
+    const answer = socket => (socket.write("a"), setImmediate(log, "immediate"), void Promise.reject("rejection"));
+    const server = createServer(socket => socket.on("data", () => answer(socket)));
+    server.listen(0, "127.0.0.1", () => {
+      const client = connect(server.address().port, "127.0.0.1", () => setTimeout(() => client.write("a"), 10));
+      client.on("data", () => (log("answer"), client.end(), server.close()));
+    });
+  },
+  "no close is reported behind a handler that has thrown"() {
+    const server = new Server(({ socket }) => {
+      throw (socket.on("close", () => log("too late")), "fatal");
+    });
+    server.listen(0, "127.0.0.1", () => {
+      const request = () => client.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+      const client = connect(server.address().port, "127.0.0.1", () => setTimeout(request, 10));
+    });
   },
   async "an entry that fails in the result of a thread"() {
     await new Promise(resolve => pbkdf2("a", "b", 20000, 8, "sha1", resolve));

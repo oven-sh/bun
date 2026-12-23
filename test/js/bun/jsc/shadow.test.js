@@ -137,6 +137,7 @@ describe.concurrent("native APIs called across ShadowRealms", () => {
   `;
   const env = { ...bunEnv, BUN_JSC_useZombieMode: "1", HTTP_PROXY: undefined, http_proxy: undefined };
   const runWithPrelude = script => run(prelude + script, env);
+  const repeatLine = (line, count) => Buffer.alloc((line.length + 1) * count, line + "\n").toString();
   const otherRealmCount = 5;
   // The tolerance of the leak tests in isolation.test.ts. The script runs once per realm: two are always collected.
   const laggingRealmCount = 3;
@@ -155,7 +156,7 @@ describe.concurrent("native APIs called across ShadowRealms", () => {
       };
       await Promise.all(otherRealms.map(otherRealm => script(otherRealm, () => collect(otherRealm))));`);
   const printedBeforeAndAfter = line => ({
-    stdout: (line + "\n").repeat(2 * otherRealmCount),
+    stdout: repeatLine(line, 2 * otherRealmCount),
     stderr: "",
     exitCode: 0,
   });
@@ -296,7 +297,7 @@ describe.concurrent("native APIs called across ShadowRealms", () => {
         console.log(await (await otherRealm.value(server.url.href, { method: "POST", body })).text());
         server.stop(true);`,
       ),
-    ).toEqual({ stdout: "true\n".repeat(otherRealmCount), stderr: "", exitCode: 0 });
+    ).toEqual({ stdout: repeatLine("true", otherRealmCount), stderr: "", exitCode: 0 });
   });
 
   it("an S3 writer's end function rejects with an error from its own realm", async () => {
@@ -481,7 +482,7 @@ describe.concurrent("native APIs called across ShadowRealms", () => {
         ownObject.stop(true);
         otherRealm.value.stop(true);`,
       ),
-    ).toEqual({ stdout: "store\n".repeat(otherRealmCount), stderr: "", exitCode: 0 });
+    ).toEqual({ stdout: repeatLine("store", otherRealmCount), stderr: "", exitCode: 0 });
   });
 
   it.each([

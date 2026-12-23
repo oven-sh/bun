@@ -87,7 +87,8 @@ export function lowerMatchers(
   const prologue = records ? marking(name => marks.get(name) ?? 0, link("lane")) : undefined;
   const { text, names, order } = linearize(patterns.procedures, roots, new Set(), 0, 150, { prologue });
   const chosen = Array.from(patterns.names.keys(), code => positions.get(code)!);
-  return { text, links, chosen, names, order, marks: names.map(name => marks.get(name)) };
+  const areSimple = Array.from(patterns.names.keys(), code => patterns.simple.has(code));
+  return { text, links, chosen, areSimple, names, order, marks: names.map(name => marks.get(name)) };
 }
 export type LoweredMatchers = ReturnType<typeof lowerMatchers>;
 export type Matchers = Awaited<Awaited<ReturnType<typeof placeMatchers>>["code"]>;
@@ -102,7 +103,7 @@ export async function placeMatchers(
   asStored: (code: Int32Array) => Int32Array,
 ) {
   const stored = codes.map(asStored);
-  const { text, links, chosen, ...rest } = lowered;
+  const { text, links, chosen, areSimple, ...rest } = lowered;
   const lines = Buffer.from(await text.arrayBuffer());
   // Codes and tables are in the order of the searches that read them. A matcher seldom needs its code.
   const places = new Uint32Array(links.length).fill(UNUSED);
@@ -128,7 +129,7 @@ export async function placeMatchers(
     if ((run(), place < BUILT)) used[1] = image.reserve(0);
   const fixups = chosen.flatMap((at, n) => [
     [image.dataOf(stored[at]) + stored[at].byteLength - 4, n],
-    [literals.get(codes[at])!, n],
+    [literals.get(codes[at])!, n, +areSimple[n]],
   ]);
   const assemble = async () => assembleUnlinked(new Blob([withAddresses(lines, found)]));
   const unlinked = chosen.length ? assemble() : Promise.resolve(Buffer.alloc(0));

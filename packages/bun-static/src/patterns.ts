@@ -373,6 +373,24 @@ class Program {
     }
     return known.get(this.positions[0])!;
   }
+
+  /** Whether it has few choices, and either little to do at each start or few starts. */
+  isSimple() {
+    const { code, positions } = this;
+    let choices = 0;
+    for (const pc of positions) {
+      const [now, later] = this.successors(pc);
+      const isRun = code[pc] === RUN && code[pc + 2] < code[pc + 3];
+      if (!isRun && !later) continue;
+      const [a, b] = [isRun ? this.ranges(pc) : this.next(now)?.ranges, this.next(later ?? now)?.ranges];
+      const isAmbiguous = a && b ? overlap(a, b) : !this.cannotFail(later ?? now);
+      if (isAmbiguous && (choices += isRun ? 3 : 1) > 4) return false;
+    }
+    if (choices && positions.some(pc => this.successors(pc).some(to => to <= pc))) return false;
+    if (positions.length <= (choices ? 4 : 8)) return true;
+    const start = this.next(positions[0], true);
+    return positions.length <= 80 && (start?.ranges.length === 0 || this.lengths()[1] <= 32);
+  }
 }
 
 /** Each pattern gets a procedure for Latin-1, which hands wide strings on to a second one. */
@@ -382,6 +400,8 @@ export type Tables = Record<"array" | "bytes" | "dataOf", (values: any) => any> 
 };
 export class Patterns {
   names = new Map<Int32Array, string>();
+  /** Those that no automaton would beat, and so need not pass a gate of static_tier/races.h. */
+  simple = new Map<Int32Array, string>();
   procedures: Procedure[] = [];
   #tables = new Map<string, number>();
 
@@ -416,6 +436,7 @@ export class Patterns {
       if (!program) continue;
       const name = `pattern${this.names.size}`;
       this.names.set(code, name);
+      if (program.isSimple()) this.simple.set(code, name);
       const ifWide = when(unlikely(isWide(s)), [call(`wide_${name}`, PARAMETERS, at), ret(at)]);
       this.procedures.push(
         {

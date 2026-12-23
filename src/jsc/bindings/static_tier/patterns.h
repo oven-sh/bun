@@ -8,7 +8,8 @@ constexpr u32 SOURCE_APART = ~0u;
 // Null if it is behind the program.
 static StringView source_apart(YarrProgram* p, P code) { return p->length == SOURCE_APART ? view_of(V_P(SLOT(body_of(code), 0))) : StringView(); }
 // No destructor tells when a pattern is gone, so only the latest ones stay compiled. Each may be used as sticky or not.
-struct YarrEntry { u32 serial; JSC::Yarr::BytecodePattern* forms[2]; };
+// The second is the nanoseconds that compiling has taken.
+struct YarrEntry { u32 serial, time; JSC::Yarr::BytecodePattern* forms[2]; };
 LARGE_TABLE(YarrEntry, yarr_entries, 1 << 16);
 static u32 yarr_room = 1024, yarr_misses;
 
@@ -61,6 +62,16 @@ static B has_only_plain_classes(StringView source) {
   // The name of each property of strings has that.
   return has_class && !source.contains("_Emoji"_s) && !source.contains("_Sequence"_s);
 }
+// With its flags.
+static std::pair<String, OptionSet<JSC::Yarr::Flags>> yarr_source(YarrProgram* p, B sticky, StringView apart) {
+  using namespace JSC::Yarr;
+  auto flags = OptionSet<Flags>::fromRaw(p->flags);
+  flags.set(Flags::Sticky, sticky);
+  String source = apart.isNull() ? String(StringImpl::create8BitIfPossible(std::span((const char16_t*)(p + 1), p->length))) : apart.toStringWithoutCopying();
+  if (flags.contains(Flags::UnicodeSets) && !flags.contains(Flags::IgnoreCase) && has_only_plain_classes(source) && !hasError(checkSyntax(source, "u"_s)))
+    flags = (flags - Flags::UnicodeSets) | Flags::Unicode;
+  return { source, flags };
+}
 static JSC::Yarr::BytecodePattern* yarr_form(YarrProgram* p, B sticky, StringView apart = {}) {
   using namespace JSC::Yarr;
   static u32 serials;
@@ -70,21 +81,19 @@ static JSC::Yarr::BytecodePattern* yarr_form(YarrProgram* p, B sticky, StringVie
     // More patterns are in use than there is room for.
     if (p->serial && ++yarr_misses > yarr_room && yarr_room < std::size(yarr_entries)) yarr_room *= 2, yarr_misses = 0;
     entry = yarr_entries + ((p->serial = ++serials) & (yarr_room - 1));
-    for (auto* form : std::exchange(*entry, { p->serial, {} }).forms) delete_form(form);
+    for (auto* form : std::exchange(*entry, { p->serial }).forms) delete_form(form);
   }
   if (entry->forms[sticky]) return entry->forms[sticky];
-  auto flags = OptionSet<Flags>::fromRaw(p->flags);
+  auto start = MonotonicTime::now();
+  auto [source, flags] = yarr_source(p, sticky, apart);
   auto error = JSC::Yarr::ErrorCode::NoError;
-  flags.set(Flags::Sticky, sticky);
-  String source = apart.isNull() ? String(StringImpl::create8BitIfPossible(std::span((const char16_t*)(p + 1), p->length))) : apart.toStringWithoutCopying();
-  if (flags.contains(Flags::UnicodeSets) && !flags.contains(Flags::IgnoreCase) && has_only_plain_classes(source) && !hasError(checkSyntax(source, "u"_s)))
-    flags = (flags - Flags::UnicodeSets) | Flags::Unicode;
   YarrPattern pattern(source, flags, error, ExecutionMode::IncludeSubpatterns, PatternAnalysis::Performed);
   if (hasError(error) || pattern.offsetsSize() > RE_REGISTERS) return 0;
   p->groups = pattern.m_numSubpatterns + 1;
   auto* form = byteCompile(pattern, &yarr_allocator->frames, error, nullptr, source).release();
   // Those characters may move or be freed. "yarr_interpret" lends them again.
   if (form && !apart.isNull()) form->m_source = {};
+  entry->time = i64_min((MonotonicTime::now() - start).nanoseconds(), UINT32_MAX);
   return entry->forms[sticky] = share_ranges(form);
 }
 // A longer source is looked up by its length, and may stay a rope. link.ts and open/utilities.js have the same number.

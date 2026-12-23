@@ -313,7 +313,7 @@ Everything is in the low 4 GB, so a stored reference is 32 bits, and the image n
 
 | Address      | Contents                                                            |
 | ------------ | ------------------------------------------------------------------- |
-| `0x2f8e0000` | The runtime's large tables                                          |
+| `0x2f8b0000` | The runtime's large tables                                          |
 | `0x30000000` | The snapshot's heap, copied on write                                |
 | `0x38000000` | Machine code, and somewhere behind it the desk                      |
 | `0x45800000` | The cards of a program that traces                                  |
@@ -411,10 +411,24 @@ Functions use the C calling convention. They call the C++ runtime through a tabl
   A search that goes on for long skips to a text that every match has (`re_require`).
   If every match ends with the text and has no letter, it skips to the few characters at the end that a match can have (`tail`), so `/\s+$/` does not read the rest.
   In machine code, a loop of alternatives skips the characters that only lead around it (`idle`), which still count as rounds. A lookaround without choices needs no entry on the stack.
+  A pattern that keeps the program busy may get an [automaton](#automata) at run time.
 - **The prelude's `replace`** writes to the runtime's buffer for text from its second match on, as `join` and `JSON.stringify` do. A replacer may use that buffer too, behind what is there. Long pieces, and each 4 K characters of short ones, are added up instead. So it is with `decodeURI`.
 - **JSON** is walked by the prelude, which knows the layouts. `static_tier/json_tokens.h` reads and writes its tokens. The position is in the registers of the patterns, so no code of the program may run while a text is read.
 
 The runtime is in Bun twice, the second time for `--check`. That copy does not reuse what is dropped, and tests the [rules of the collector](#tracing).
+
+### Automata
+
+Backtracking reads a character once for each way through the pattern. A busy pattern gets help at run time, whether it is machine code, instructions or Yarr's (`static_tier/races.h`, `--without automata`). That is all tables, so the build is the same, and no memory becomes executable.
+
+- **An automaton reads each character once** (`automata.h`). A state lists the ways in the order in which backtracking would try them, so it finds the same match. A move is only worked out when a text needs it. It says which earlier way each way comes from, and the captures are found by following those back from the match.
+- **Lookarounds have states of their own.** Up to three lookaheads go along with the search. For any other, it stops and runs the body.
+- **Backtracking does the rest,** from the first start that the automaton has not ruled out. That is the case once the first way gets to a backreference or passes a lookaround that captures, when a match may have gone beyond a high limit such as `{0,61}`, which the automaton does not count, and when there is no room or credit for a new move.
+- **Clues spare most searches of a list of rules** (`clues.h`), such as routes, globs or the kinds of browsers. They are a few words, one of which each match has. The pairs of characters in a short text are noted once, and rule out each pattern whose words are not there.
+- **The clock decides,** since backtracking is faster at most patterns and nothing in the source tells at which. One search in 64 to 4,096 is timed. Once a pattern might have saved about 0.2 ms, or more for a large one, it gets an automaton on trial. That races against backtracking on the same texts, at first and once in a while, and is dropped when it loses. Each loss puts off the next trial four times as long. Clues are dropped when they fail to rule out a third of the searches.
+- **They are bounded.** New moves, and their memory, get a quarter of the time that backtracking would take. All automata share 2 MB, and one has 512 KB at most. A rest drops them all.
+
+The result does not depend on the clock, with one exception: an automaton finds the match where Yarr would give up. With `--check`, each pattern gets both right away, backtracking makes each search as well, and a difference ends the program. `BUN_STATIC_STATS=patterns` counts them.
 
 ### Stack traces
 

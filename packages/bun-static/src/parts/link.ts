@@ -661,7 +661,7 @@ export class Linker {
       checkLinked(code, originalsOf(matchers.unlinked, matchers.names, starts.slice(first), RUNTIME.CODE));
     }
     for (const [at, n] of prelude.fixups) this.#image.words(at, starts[n]);
-    for (const [at, n] of matchers.fixups) this.#image.words(at, starts[first + n]);
+    for (const [at, n, sign = 0] of matchers.fixups) this.#image.words(at, starts[first + n] + sign * 2 ** 31);
     const common = starts[order.find(n => this.#isCommon(groups[n]))!];
     return { code, live, starts, common, symbols: order.map(n => [starts[n], names[n]] as const) };
   }
@@ -743,6 +743,7 @@ export class Linker {
         moves: +!this.front.options.without?.includes("moving"),
         compresses: +!this.front.options.without?.includes("compression"),
         compresses_at_work: +!this.front.options.without?.includes("cold"),
+        aids_patterns: +!this.front.options.without?.includes("automata"),
         finds_dangling: +FINDS_DANGLING,
         trims: +!this.front.options.without?.includes("trimming"),
         tours: +!!this.front.options.withTours,

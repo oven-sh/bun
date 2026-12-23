@@ -267,6 +267,8 @@ INLINE B is_number(P at) {
 // See tour.h.
 INLINE B ends_slice(Marker&), admit_to_slice(Marker&, R);
 INLINE void read_frame_in_slice(Marker&, P);
+// See races.h.
+static void review_pattern_aids(Marker&);
 // See mortal.h.
 OUTLINE void clear_dead_pieces(void);
 static B was_full, has_cleared_pieces;
@@ -1093,6 +1095,7 @@ OUTLINE void mark_and_sweep(u32 reason) {
     for (auto& recent : recent_texts) if (recent.string >= HEAP && (reason & MOVING || m.is_dead(recent.string))) recent = {};
   if (has_trimmed_arrays)
     for (Trimmed& known : trimmed_arrays) if (known.array >= HEAP && (reason & MOVING || m.is_dead(known.array))) known = {};
+  review_pattern_aids(m);
   if (FENCING) review_fences(m);
   if (shelf.length) sweep_shelf(m);
   i64 windows = HAS_WASM ? review_wasm(m) : 0;

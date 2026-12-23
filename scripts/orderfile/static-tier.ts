@@ -43,6 +43,8 @@ function* programs(tiny: string): Generator<{ source: string; flags: string[]; a
   for (const flags of [CLOSED, OPEN, PARTS, ["--without=inference,system"]]) yield { source: tiny, flags };
   for (const [name, size] of Object.entries(BENCHMARKS))
     for (const flags of [CLOSED, OPEN, PARTS]) yield { source: `bench/programs/${name}.ts`, flags, args: [`${size}`] };
+  for (const name of ["ambiguous", "rules"])
+    for (const flags of [CLOSED, PARTS]) yield { source: "test/automata/busy.js", flags, args: [name, "150"] };
   for (const directory of TESTS)
     for (const name of readdirSync(join(PACKAGE, "test", directory)).sort())
       if (/(?<!^common)\.[cm]?js$/.test(name)) yield { source: `test/${directory}/${name}`, flags: PARTS };

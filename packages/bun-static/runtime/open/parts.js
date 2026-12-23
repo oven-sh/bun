@@ -112,8 +112,10 @@ function preparePattern(re) {
   const { code, error, global, sticky, unicode, names, groups, matcher } = re.$$pattern;
   const hasIndices = hasFlag(re.$$pattern, "d");
   const bits = (global ? 1 : 0) | (sticky ? 2 : 0) | (unicode ? 4 : 0) | (hasIndices ? 8 : 0) | (names ? 64 : 0);
+  // Its sign says that it is simple. See src/patterns.ts.
+  const entry = 256 * (matcher & 0x7fffffff) + (matcher < 0 ? 128 : 0);
   re.$$program = code;
-  re.$$traits = 2 ** 52 + (error === NOT_COMPILED ? 32 : error ? 16 : bits + 256 * matcher + 2 ** 40 * groups);
+  re.$$traits = 2 ** 52 + (error === NOT_COMPILED ? 32 : error ? 16 : bits + entry + 2 ** 40 * groups);
 }
 /** For kept_patterns.h, which leaves an error to the constructor. */
 function patternToKeep(given, flags) {

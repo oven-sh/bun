@@ -1713,8 +1713,10 @@ export class Emitter {
         }
         if (i.x === "wasm_run") return [checks, call(i.x, operands)];
         if (i.x === "re_adopt") operands.push(int(this.#patterns.list()));
-        const matcher = i.x === "re_search" && this.#patterns.names.get(constantOf(a.type)?.value);
-        const code = matcher ? seq(call(matcher, operands.slice(1), INDEX), INDEX) : primitive(i.x, ...operands);
+        const matcher = i.x === "re_search" && this.#patterns.simple.get(constantOf(a.type)?.value);
+        // With --check, each search takes the detour of static_tier/races.h.
+        const other = i.x === "re_search" && this.checking ? native : primitive;
+        const code = matcher ? seq(call(matcher, operands.slice(1), INDEX), INDEX) : other(i.x, ...operands);
         return [checks, this.hasVariable(i) ? this.made(code, plan.rep(result)) : code];
       }
       case "gready":
@@ -2552,6 +2554,7 @@ export class Emitter {
       regions_hold: +plan.arena
         .values()
         .some(c => c.attributed || plan.layout(c).table || plan.slots(c).some(s => plan.isTraced(s.type))),
+      aids_patterns: +!plan.options.without.includes("automata"),
       max_bytes: plan.inference.snapshot.maxBytes,
       has_ropes: +!plan.options.without.includes("ropes"),
       descriptions: image.array(descriptions),

@@ -1,0 +1,61 @@
+// Patterns that are used over and over. Takes the name of a case and a number of rounds.
+let seed = 1;
+const below = n => (seed = (seed * 48271) % 2147483647) % n;
+const pick = list => list[below(list.length)];
+const some = (count, make) => Array.from({ length: count }, make);
+const word = (length = 3 + below(6)) => some(length, () => pick("abcdefghijklmnop")).join("");
+let sum = 0;
+function note(result) {
+  const text = JSON.stringify(result);
+  for (let n = 0; n < text.length; n++) sum = (sum * 31 + text.charCodeAt(n)) | 0;
+}
+
+const CASES = {
+  // Backtracking reads each of these texts many times.
+  ambiguous(rounds) {
+    const made = new RegExp("(?<!\\d)(.*?)(\\w+) ?(\\w+)=(?!x)(\\S{1," + (20 + rounds) + "})$", "u");
+    for (let n = 0; n < 40 * rounds; n++) {
+      const line =
+        some(12, () => word()).join(pick([" ", " ", "é", "😀"])) + pick(["=1", "=x", "=a b", "=" + word(60)]);
+      note([/^(.*)(.+) (\w*)(?:=1|;)$/.exec(line), made.exec(line), line.replace(/(?:\w+ ?){2}(=|é)/g, "<$1>")]);
+    }
+  },
+  rules(rounds) {
+    const words = some(60, () => word());
+    const rules = words.map(w => new RegExp("(?:^|/)[^/]*" + w + "|\\b(" + word() + ")\\d", pick(["", "i"])));
+    for (let n = 0; n < 40 * rounds; n++) {
+      const path = some(8, () => (below(10) ? word() : pick(words).toUpperCase())).join(pick(["/", "/", "→"]));
+      note(rules.findIndex(rule => rule.test(path)));
+    }
+  },
+  // Each of these takes the place of one that has died.
+  passing(rounds) {
+    for (let n = 0; n < 30 * rounds; n++) {
+      const end = word(4);
+      const pattern = new RegExp("(\\w+)(\\w*)" + end + "$");
+      for (let k = 0; k < rounds; k++) note(pattern.exec("abcdefgh" + end + pick(["", "!", "q"])));
+    }
+  },
+  // There is no room for all of them.
+  crowded(rounds) {
+    const patterns = some(2500, () => new RegExp("(.*)" + word(2) + "(.+)" + word(2)));
+    for (let n = 0; n < 4 * rounds; n++) {
+      const text = word(20);
+      note(patterns.filter(pattern => pattern.test(text)).length);
+    }
+  },
+  // Nearly each character leads to a new state.
+  states(rounds) {
+    for (let n = 0; n < 200 * rounds; n++)
+      note(/([ab]*)a([ab]{15})c/.exec(some(60, () => pick("ab")).join("") + pick("cd")));
+  },
+  // A search forgets where such a match has started.
+  long(rounds) {
+    for (let n = 0; n < 10 * rounds; n++) {
+      const text = "-x ".repeat(below(20)) + "ab,".repeat(below(1000)) + pick(["!", "?", "あ!"]);
+      note([/(?:(a)(b),)+あ?!/.exec(text), /(?:(x) -|a(b),){1,400}(?=[!?])/.exec(text)].map(match => match?.index));
+    }
+  },
+};
+CASES[process.argv[2]](+process.argv[3]);
+console.log(sum);

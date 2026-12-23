@@ -17,6 +17,7 @@ import {
   evaluatorPrelude,
   homesOfOverrides,
   HOST_DATA,
+  LIMITS_FROM_DISK,
   mayEvaluate,
   MOSTLY_STATIC,
   NAMES_VM,
@@ -256,6 +257,7 @@ export const LINKED_GLOBAL = /^__(module|later|annotations|evalIn|parts)$/;
 /** Only a small program with dynamic objects and without the system library has these. A large one spells too much. */
 export const SMALL_SPELLINGS = {
   timeLimits: new RegExp(`^(?=[^]*(${NAMES_VM.source}))[^]*\\b(timeout|breakOnSigint)\\b`),
+  limitsFromDisk: new RegExp(RegExp.escape(LIMITS_FROM_DISK)),
   entersContext: /\.enterWith\(/,
   fakeTime: /^(?=[^]*("bun:test"|\bBun\.jest\b))[^]*(useFakeTimers|setSystemTime)/,
 };

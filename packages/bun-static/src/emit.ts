@@ -142,6 +142,7 @@ import {
   unbox,
   zero,
   type Place,
+  IN_LINE,
 } from "./primitives";
 import { IS_FOR_STRESS, RUNTIME, sanitized } from "./runtime";
 import { HIDDEN } from "./scope";
@@ -2263,7 +2264,9 @@ export class Emitter {
     return and(unlikely(isLess(STACK_RESERVE)), lacksReserve);
   }
   protected checkStack(i: Instr): Code {
-    return this.plan.recursions.has(i) && when(this.#lacksStack(), this.#throw(call("stack_overflow", [])));
+    if (!this.plan.recursions.has(i)) return false;
+    const stops = !this.instance.fn.prelude && this.plan.inference.snapshot.realm?.__mentions?.limitsFromDisk;
+    return when(or(this.#lacksStack(), stops ? IN_LINE.host_may_stop() : NO), this.#throw(call("stack_overflow", [])));
   }
   #loops = new Map<Instance, Procedure>();
   /** Stands in for `f` once the stack is deep. See tails.ts. */

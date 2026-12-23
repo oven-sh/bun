@@ -100,7 +100,7 @@ export function newShelf(hasMembers = false) {
     let lastQuoted: Node;
     for (const b of blocks) {
       // Those of a coroutine are from before it was cut at its suspensions.
-      words[at++] = 4 * b.preds.length + 2 * +!!b.isTight + +!!b.inShortLoop;
+      words[at++] = 8 * b.preds.length + 4 * +!!b.isCounted + 2 * +!!b.isTight + +!!b.inShortLoop;
       if (resume) for (const from of b.preds) words[at++] = from.id;
       for (const i of b.instrs) {
         const { op, x, node } = i;
@@ -271,7 +271,8 @@ export function flowOf(id: number, sealed: boolean): Flow {
     const head = words[at++];
     b.inShortLoop = !!(head & 1);
     b.isTight = !!(head & 2);
-    if (resume) for (b.preds = []; b.preds.length < head >> 2;) b.preds.push(blocks[words[at++]]);
+    b.isCounted = !!(head & 4);
+    if (resume) for (b.preds = []; b.preds.length < head >> 3;) b.preds.push(blocks[words[at++]]);
     for (const i of b.instrs) {
       i.site = words[at++];
       const word = words[at++];

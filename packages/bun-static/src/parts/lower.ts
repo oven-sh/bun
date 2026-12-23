@@ -13,7 +13,7 @@ import {
   type Args,
   type Reg,
 } from "../lower";
-import { OpenLowering, usesTarget } from "../open/lower";
+import { isCountedLoop, OpenLowering, usesTarget } from "../open/lower";
 import { positionOfAwait } from "../places";
 import { RUNTIME, SYSTEM_NATIVES } from "../runtime";
 import {
@@ -151,6 +151,8 @@ export interface Part {
   outline: SharedOutline;
   /** It is of the system library. */
   isSystem: boolean;
+  /** See LIMITS_FROM_DISK. */
+  countsLoops?: boolean;
   textOf(n: Node): string;
   /** See ../constants.ts. */
   constants: Map<Var, string>;
@@ -218,6 +220,7 @@ export class PartLowering extends OpenLowering {
       preds: undefined,
       inShortLoop: false,
       isTight: false,
+      isCounted: !!this.isInCountedLoop,
       scan: undefined,
     };
   }
@@ -779,7 +782,19 @@ export class PartLowering extends OpenLowering {
     const breach = !this.fn.parent && !this.part.isSystem && breachIn(n);
     if (breach) throw new Error(`the program changes ${breach}, which --sealed does not allow`);
   }
+  isInCountedLoop = false;
   override statement(n: Node, labels?: string[]) {
+    // With nothing in front of it, its head may become that of an outer loop too.
+    if (
+      this.part.countsLoops &&
+      !this.isInCountedLoop &&
+      isCountedLoop(n) &&
+      (n.init || n.right || this.block?.instrs.length)
+    ) {
+      this.isInCountedLoop = true;
+      this.statement(n, labels);
+      return void (this.isInCountedLoop = false);
+    }
     if (n.type === "Progress") return void this.emit("reach", [this.const(new Link("m" + n.after[0]))], n.after[1]);
     const { parent, node } = this.fn;
     const isOfModule = !this.#isInStep && (!parent || (node.module && n !== node.body));

@@ -74,28 +74,16 @@ export function isOnlyCalled({ node }: Fn) {
   return (node.isOnlyCalled ??= isCalled(node) || (v?.value === node && v!.refs.every(r => isCalled(r.node))));
 }
 
-/** Any other function only runs for long in a loop, or until the stack overflows. */
-function mayFanOut(f: Node) {
-  const { kind, key, computed } = f.parent ?? {};
-  // These are called without a call: accessors, conversions and the traps of a proxy.
-  if (computed || /^[gs]et$/.test(kind) || /^([gs]et|has|toString|valueOf)$/.test(key?.name)) return true;
-  let made = 0;
-  return contains(f, n => /^(Call|Tagged|Yield|Spread)/.test(n.type) || (n.type === "NewExpression" && ++made > 1));
-}
-/** `for (let i = ...; i < a.length; i++)` around arithmetic, which takes no longer than a call of a built-in. */
-function isShortScan({ init, test, update, body }: Node) {
-  const { v } = update?.argument ?? {};
-  if (!v || init?.kind !== "let" || init.declarations[0].id.v !== v || update.operator !== "++") return false;
-  if (test?.operator !== "<" || test.left.v !== v || test.right.computed || test.right.property?.name !== "length")
-    return false;
-  const isArithmetic = ({ object, property }: Node) => object?.name === "Math" || property?.name === "charCodeAt";
-  const mayGoOn = (target: Node) =>
-    target.type === "Identifier" ? contains(test, n => n.name === target.name) : target.property?.v !== v;
-  return !contains(body, n =>
-    /^(Assignment|Update)Expression$/.test(n.type)
-      ? mayGoOn(n.left ?? n.argument)
-      : /^(For|New|Tagged|Spread|Yield|Await)/.test(n.type) || (n.type === "CallExpression" && !isArithmetic(n.callee)),
-  );
+const isLoop = (n: Node) => /^(For|While|DoWhile)/.test(n.type);
+/** An innermost loop that goes through a collection, or changes a variable of its test. It usually ends as a built-in's loop does. */
+export function isCountedLoop(loop: Node) {
+  const { right, test, update, body } = loop;
+  if (!isLoop(loop) || contains(body, isLoop)) return false;
+  if (!test) return !!right;
+  const isTested = ({ name }: Node) => !!name && contains(test, n => n.name === name);
+  const advances = (part: Node) =>
+    contains(part, n => /^(Assignment|Update)Expression$/.test(n.type) && isTested(n.left ?? n.argument));
+  return update ? advances(update) && !advances(body) : advances(test) || advances(body);
 }
 
 export class OpenLowering extends Lowering {
@@ -399,13 +387,13 @@ export class OpenLowering extends Lowering {
     return this.emit("set", [this.const(this.snapshot.realm), this.const(id.name), value]);
   }
   override parameters(args: Args, named?: Reg[]) {
-    if (this.snapshot.realm?.__mentions?.timeLimits && mayFanOut(this.fn.node)) this.#stopIfAsked();
+    this.#stopIfAsked();
     return super.parameters(args, named);
   }
-  #stopIfAsked() {
+  #stopIfAsked(anyway = false) {
     // Bound built-ins can call each other. Parts have "call_at_limit" for that.
     const stops = !this.fn.prelude || (!this.snapshot.parts && this.fn.parent?.name === "bind");
-    if (stops && this.snapshot.realm?.__mentions?.timeLimits) this.helper("stopIfAsked");
+    if (anyway || (stops && this.snapshot.realm?.__mentions?.timeLimits)) this.helper("stopIfAsked");
   }
   /** Whether the loop of a built-in that is being lowered is the copy for sparse arrays. */
   #isSparseLoop?: boolean;
@@ -624,7 +612,9 @@ export class OpenLowering extends Lowering {
 
   override statement(n: Node, labels?: string[]) {
     if (n.parent?.finalizer === n || (n.parent?.body === n && /^(For|While|DoWhile|Catch)/.test(n.parent.type)))
-      if (this.snapshot.realm?.__mentions?.timeLimits && !isShortScan(n.parent)) this.#stopIfAsked();
+      this.#stopIfAsked(
+        !this.fn.prelude && this.snapshot.realm?.__mentions?.limitsFromDisk && !isCountedLoop(n.parent),
+      );
     if (this.#isSparseLoop && n.parent.body === n) this.helper("stopIfLate");
     if (this.#isSparseLoop === undefined && hasDirective(this.fn, "use sparse") && /^(For|While)/.test(n.type))
       if (!this.snapshot.parts && this.snapshot.realm?.__mentions?.timeLimits) return this.#stoppableLoop(n, labels);

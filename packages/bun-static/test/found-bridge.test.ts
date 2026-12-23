@@ -50,6 +50,8 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     ["origins", "--without closed --check"],
     ["origins", "--without inference"],
     ["origins", "--without inference --sealed"],
+    ["no-calls", "--without closed,parts"],
+    ["no-calls", "--without inference"],
     ["kept-copies", "--without closed,parts --check"],
     ["kept-copies", "--without inference"],
     ["kept-copies", "--without inference --sealed"],
@@ -108,6 +110,19 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     expect(await run(exe)).toEqual(expected);
   });
 
+  test("a program stays closed though it allows code from disk", async () => {
+    using directory = tempDir("bun-static-found", { "main.mjs": `new HTMLRewriter().list = [process.argv.length];` });
+    const flags = ["-o", `${directory}/main`, "--allow-code-from-disk"];
+    const { stdout, stderr, exitCode } = await run(
+      bunExe(),
+      join(import.meta.dir, "../cli.ts"),
+      `${directory}/main.mjs`,
+      ...flags,
+    );
+    expect(stdout + stderr).not.toContain("dynamic");
+    expect(exitCode).toBe(0);
+  });
+
   test.each(["parts", "inference"])("code from disk may set a timeout, without %s", async mode => {
     using directory = tempDir("bun-static-found", {
       "program/main.mjs": `(await import(process.argv[2])).default(n => n + 1, {
@@ -115,6 +130,10 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
         sums() { for (let n = 0, sum = 0, list = new Float64Array(8); sum >= 0; n++) sum += list[n & 7]; },
         scans() { for (let list = [1, 2]; list[0]; ) for (let n = 0; n < list.length; n++) list[n] |= n; },
         returns() { const list = [1, 2]; for (let n = 0; n < list.length; n++) n -= list[0]; },
+        forgets() { let n = 0, sum = 0; while (n < process.argv.length) sum++; },
+        nests() { let n = 0; for (;;) while (n < 2) n++; },
+        follows() { for (let n = 0; n < 2; n++); for (;;); },
+        tail: function again(n = 0) { return again(n ^ 1); },
         catches() { for (;;) try { for (;;); } catch {} },
         recurs: () => (function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); })(100),
       });`,
@@ -133,7 +152,7 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     const flags = ["-o", exe, "--without", mode, "--allow-code-from-disk"];
     expect(await run(bunExe(), cli, `${directory}/program/main.mjs`, ...flags)).toMatchObject({ exitCode: 0 });
     expect(await run(exe, `${directory}/plugin.mjs`)).toMatchObject({
-      stdout: "2\nERR_SCRIPT_EXECUTION_TIMEOUT\n".repeat(8),
+      stdout: "2\nERR_SCRIPT_EXECUTION_TIMEOUT\n".repeat(12),
       stderr: "",
       exitCode: 0,
     });

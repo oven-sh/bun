@@ -120,6 +120,8 @@ export interface Setup {
   savesProfile: boolean;
   provesAll: boolean;
   hasTimeLimits: boolean;
+  /** Also with LIMITS_FROM_DISK. */
+  mayHaveTimeLimits: boolean;
   showsPrivate: boolean;
   seesDeaths: boolean;
   addressings: number[];
@@ -332,6 +334,7 @@ function load(start: number, end: number) {
   const part: Part = {
     outline,
     isSystem,
+    countsLoops: !isSystem && setup.mayHaveTimeLimits && !setup.hasTimeLimits,
     textOf,
     constants: new Map(modules.flatMap(n => constantsIn(n, textOf))),
     without: setup.without,
@@ -511,7 +514,7 @@ function emit(key: number, order: string, isDraft: boolean) {
     if (forecasts && d.struct) d.struct = forecast.structOf(id) || d.struct;
     return d;
   };
-  const { reader, writer } = openBatch(key, setup.hasTimeLimits ? "limited" : "code", result);
+  const { reader, writer } = openBatch(key, setup.mayHaveTimeLimits ? "limited" : "code", result);
   reader?.ids.forEach(numberOf);
   for (const [id, depth] of queue) {
     const ready = reader?.take(id, need);
@@ -559,8 +562,9 @@ function emit(key: number, order: string, isDraft: boolean) {
           viewsNear,
           records,
           stops: setup.hasTimeLimits && !part.isSystem,
-          outlastsLimits: setup.hasTimeLimits && part.isSystem,
-          passesStops: setup.hasTimeLimits,
+          polls: setup.mayHaveTimeLimits && !part.isSystem,
+          outlastsLimits: setup.mayHaveTimeLimits && part.isSystem,
+          passesStops: setup.mayHaveTimeLimits,
           checks: setup.checks,
           without,
           isHot: heat?.isHot ?? (setup.isSmall && !part.isSystem && !profile && !flow.lowering.runsOnce(fn)),

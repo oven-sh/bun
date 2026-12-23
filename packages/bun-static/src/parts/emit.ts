@@ -209,6 +209,8 @@ export interface Surroundings {
   records: boolean;
   /** Whether node:vm may have to stop this code, which it does through the limit of the stack. */
   stops: boolean;
+  /** Whether at least its long loops and its recursions do. */
+  polls: boolean;
   /** Whether it has to go on while other code stops. The stub "check_stack" would not. */
   outlastsLimits: boolean;
   /** The system library is not stopped, but its handlers let the exception pass too. */
@@ -590,6 +592,7 @@ export class PartEmitter {
       });
       this.#startWith(this.#parameters.splice(1), start.block);
       this.#parameters.push(...start.variables.map(variable => this.#line(`Get i ${variable}`)));
+      if (around.polls) this.#poll();
     }
     this.#planAppends();
     this.#planHolds(blocks);
@@ -873,7 +876,8 @@ export class PartEmitter {
     const { storage } = this.#body;
     // The test below may throw.
     if (storage?.opens.has(b)) this.#noteTop(WHOLE);
-    if (this.around.stops && isLoopHead(b)) ((this.#instr = b.instrs[0]), this.#poll());
+    if (this.around.polls && isLoopHead(b) && (this.around.stops || !b.isCounted))
+      ((this.#instr = b.instrs[0]), this.#poll());
     if (storage?.loops.has(b)) this.#putBack(b.id);
     for (let n = 0; n < b.instrs.length; n++) {
       const i = b.instrs[n];
@@ -1402,7 +1406,7 @@ export class PartEmitter {
     const room = this.flow.lowering.part.isSystem ? 0 : RUNTIME.LIBRARY_STACK;
     // x64.ts shortens the check at the entry, which it has to tell from the others.
     const frame = this.#nextBlock === 1 ? this.#line("Frame") : this.#op("Add", this.#line("Frame"), this.#int(8));
-    if (!this.around.stops) return this.#op("Below", frame, this.#int(RUNTIME.STACK_BOTTOM + (8 << 20) + room));
+    if (!this.around.polls) return this.#op("Below", frame, this.#int(RUNTIME.STACK_BOTTOM + (8 << 20) + room));
     // With a heap of its own, no earlier load stands for this one.
     const limit = this.#line(`Load i ${this.#state("stack_limit")} 0 ${this.lines.length}`);
     return this.#op("Below", room ? this.#op("Add", frame, this.#int(-room)) : frame, limit);

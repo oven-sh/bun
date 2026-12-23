@@ -953,12 +953,19 @@ OUTLINE V store_growing(V v, V memo, V value) {
 }
 INLINE V call_on(V f, V self, u64 count, const V* args, V target);
 COUNTED(setter, V v, V setter, V value) { return call_on(setter, v, 1, &value, 0), 0; }
+// A stale word in the frames that allocate would keep the last such array through the collection for the next one.
+COUNTED(lengthen, V v, V length, V) {
+  scrub_stack();
+  [[clang::noinline]] set_length(V_P(v), length);
+  return keep(v), 0;
+}
 // The result of a match, a list of nodes with its position, or the length.
 template<B defines, B has_site, B quiet> OUTLINE V store_in_array(V v, V where, V value) {
   Body* b = (Body*)(v + 16);
   Key key = has_site ? ((Site*)where)->answer.key : where;
   if (key == parts.length_key) {
     if (u64 n = V_i64(value); !defines && !list_flags(V_P(v)) && n <= LEN(v) && i64_V(n) == value) return resize(V_P(v), n), keep(v), 0;
+    else if (!defines && b->shape == REALM->empty_shape && n > FREELY_PADDED && n <= MAX_PADDED && i64_V(n) == value) TAIL counted<lengthen_counted>(v, n, value);
   } else if (Memo* m = first_memo(STORES, LAYOUT(b), key); is_for(m, LAYOUT(b), key + UNUSUAL * defines)) {
     Answer answer = store_answer(m);
     return store_as(&answer, b, value), keep(v), 0;

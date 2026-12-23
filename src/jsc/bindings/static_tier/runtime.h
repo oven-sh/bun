@@ -538,6 +538,8 @@ static void verify_exit(void);
 #include "files.h"
 #include "rows.h"
 PROCESS_VARIABLES
+// All that follows is of the process.
+#undef KEPT_VARIABLES
 #include "services.h"
 #include "prebuilt.h"
 #include "stress.h"

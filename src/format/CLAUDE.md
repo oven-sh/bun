@@ -412,12 +412,18 @@ Each order is a table of the known keys with what to do with the value of each (
 
 ## Languages that only a plugin of Prettier reads
 
-`.astro`, `.php` and the like: languages that Bun can't parse. In Prettier's flavor, a file whose language comes from a plugin in the config is handed to the project's Prettier. A file that Bun can parse never is, and that includes `.svelte` and `package.json`.
+In Prettier's flavor, a whole file is handed to the project's Prettier if
+
+- its language comes from a plugin in `LANGUAGE_PLUGINS` that the config lists: `.astro`, `.php` and the like, or its `parser` isn't one of ours,
+- it has code in such a language: a code block, TOML front matter, an element with `lang`. The printers call `FormatOptions::note_language` where Prettier calls `inferParser`, and the driver asks after it has formatted the file,
+- or the config or `--plugin` lists a plugin that is neither built in nor in that table. What it does can't be told from its exports.
+
+`--allow-unsupported` turns the last two off. So does an option that only Bun has, because Prettier would drop it (`is_only_for_bun`).
 
 - **Where**: `src/lint/driver/fmt/prettier.rs`, which talks to the host of the JS plugins of `bun lint`: `src/lint/js_plugin/prettier.rs` and `worker/prettier.js`.
-- **When**: `prettier` and every package that the configuration names as a plugin are installed. Prettier loads all of them, also those that are built in here. Else the files are named and left as they are.
+- **When**: `prettier` and every plugin that the configuration names are installed. Prettier loads all of them, also those that are built in here. Else the files are named and left as they are, or, in the second case, the code is.
 - **Options**: Prettier resolves them, from the configuration file that the driver has found. The flags are merged as `--config-precedence` says.
-- **Tests**: "a language that only a plugin of Prettier reads" in `test/cli/format/format.test.ts`, with a plugin of a few lines.
+- **Tests**: "a language that only a Prettier plugin supports" in `test/cli/format/format.test.ts`. It runs Prettier's fixtures that load a plugin, with the `prettier` in this repository's `node_modules`.
 
 ## Pitfalls
 

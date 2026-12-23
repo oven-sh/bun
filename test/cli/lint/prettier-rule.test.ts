@@ -228,6 +228,12 @@ describe.concurrent("prettier/prettier", () => {
       { ".prettierrc": `{ "plugins": ["prettier-plugin-of-theirs"] }` },
       "the Prettier config uses a plugin that bun fmt does not include",
     ],
+    [
+      "code in a plugin's language",
+      { ...installed(), "node_modules/prettier-plugin-sql/package.json": "{}" },
+      { ".prettierrc": `{ "plugins": ["prettier-plugin-sql"] }`, "a.js": "md`\n~~~sql\na\n~~~\n`;\n" },
+      "the Prettier config uses a plugin that bun fmt does not include",
+    ],
   ])("runs the package's rule: %s", async (_, packages, more, why) => {
     const files = { "a.js": "const a = {b:1}\n", ...packages, ...more, "eslint.config.mjs": config() };
     // The note is only printed in the formats meant for people.

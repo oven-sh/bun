@@ -35,6 +35,7 @@ import {
 import { availableParallelism, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { endChildren, spawn } from "../children";
+import { readBundle } from "./bundle.ts";
 import { inputs as lineEndingInputs } from "./line-endings.cases.ts";
 
 afterAll(endChildren);
@@ -5577,7 +5578,7 @@ exports.format = async (text, options) => {
         const paths = [JSON.parse(calls[0]).filepath, ...result.files[reads[3]]!.trim().split("\n")];
         expect(paths.map(it => basename(it))).toEqual(["a.astro", "a.astro", ".prettierrc"]);
         expect(paths).toEqual(paths.map(it => resolve(it)));
-        expect(result.stderr).toContain("Used your installed Prettier for 1 file in a language that needs a plugin");
+        expect(result.stderr).toContain("Used your installed Prettier for 1 file that needs a plugin");
         expect(result.exitCode).toBe(0);
       },
       timeout,
@@ -5894,6 +5895,456 @@ ${packages["node_modules/prettier/index.cjs"]}`;
       },
       timeout,
     );
+
+    // The Prettier that this repository has installed.
+    const prettier = {
+      "node_modules/prettier/package.json": packages["node_modules/prettier/package.json"],
+      "node_modules/prettier/index.cjs": `module.exports = require(${JSON.stringify(require.resolve("prettier"))});`,
+    };
+    const longer = isDebug || isASAN ? timeout : undefined;
+    const installed = (name: string, source = "") => ({
+      [`node_modules/${name}/package.json`]: `{ "name": "${name}", "main": "index.cjs" }`,
+      [`node_modules/${name}/index.cjs`]: source,
+    });
+    const lists = (...plugins: string[]) => ({ ".prettierrc": JSON.stringify({ plugins }) });
+    const used = (files: string) => `Used your installed Prettier for ${files} a plugin`;
+    const one = used("1 file that needs");
+    const fence = (language: string, code = "a   b") => `\`\`\`${language}\n${code}\n\`\`\`\n`;
+
+    test(
+      "passes the tests of Prettier that load a plugin",
+      async () => {
+        // `tests/config/prettier-plugins`
+        const create = (name: string, parser: string, parse: string, printer: string) => `module.exports = {
+  languages: [{ name: "${name}", parsers: ["${parser}"] }],
+  parsers: { "${parser}": { parse: ${parse}, astFormat: "${name}", locStart() {}, locEnd() {} } },
+  printers: { "${name}": ${printer} },
+};
+`;
+        const plugins = {
+          "uppercase-rocks.cjs": create(
+            "uppercase-rocks",
+            "uppercase-rocks",
+            "value => ({ value })",
+            String.raw`{ print: ({ node: { value } }, options) => (options.parentParser && value.startsWith("\n") ? value.slice(1) : value).toUpperCase() + "\n" }`,
+          ),
+          "toml.cjs": create(
+            "toml",
+            "dummy-toml-plugin-parser-name",
+            "value => ({ value })",
+            String.raw`{ print: ({ node: { value } }, options) => "!!! Formatted by with '" + options.parser + "' parser\n" + value.replace(/^!!!.*\n/, "").trim() + "\n" }`,
+          ),
+          "async-printer.cjs": create(
+            "async-printer",
+            "async-printer",
+            "async text => JSON.parse(text)",
+            String.raw`{
+    preprocess: async ast => ({ ...ast, preprocess: ast.preprocess.toLowerCase() }),
+    print: async ({ node }) => JSON.stringify({ ...node, print: node.print.replace(/\s+/g, " ") }),
+  }`,
+          ),
+          "missing-comments.cjs": create(
+            "missing-comments",
+            "missing-comments",
+            'value => ({ value, comments: [{ value: "comment" }] })',
+            '{ print: () => "comment not printed" }',
+          ),
+        };
+        // A file for each check. See `src/format/conformance/prettier.rs`.
+        const bundle = readBundle(join(import.meta.dir, "prettier/bundle.zst"));
+        const [inputs, outputs]: Record<string, string>[] = [{}, {}];
+        const overrides: object[] = [];
+        for (const [path, bytes] of bundle) {
+          if (!path.endsWith(".case") || !bytes.includes("\nplugin\t")) continue;
+          const [, head, output] = /^(.*?)\n\n(.*)$/s.exec(String(bytes))!;
+          const lines = head.split("\n").map(it => it.split("\t"));
+          const all = (key: string) => lines.filter(it => it[0] === key).map(it => it.slice(1));
+          const [[name]] = all("input");
+          const input = String(bundle.get(name));
+          const texts: Record<string, string[]> = {
+            "snapshot": [input, output],
+            "same output, other parser": [input, output],
+            "inferred parser": [input, output],
+            "second format": [output, output],
+            "end of line (CRLF)": [input.replaceAll("\n", "\r\n"), output],
+            "end of line (CR)": [input.replaceAll("\n", "\r"), output],
+            "BOM": [`\uFEFF${input}`, `\uFEFF${output}`],
+            "must reject": [input, input],
+          };
+          const options = { ...Object.fromEntries(all("option")), plugins: all("plugin").map(it => `./${it}.cjs`) };
+          for (const [kind, parser] of all("check")) {
+            const files = `${overrides.length}-${kind.replace(/\W+/g, "-")}-${name.replaceAll("/", "-")}`;
+            [inputs[files], outputs[files]] = texts[kind];
+            overrides.push({ files, options: { ...options, parser: parser || undefined } });
+          }
+        }
+        expect(overrides.length).toBe(140);
+        const project = { ...prettier, ...plugins, ...inputs, ".prettierrc": JSON.stringify({ overrides }) };
+        const result = await format(project, ["--log-level=warn", "[0-9]*"], { reads: Object.keys(inputs) });
+        expect(result.files).toEqual(outputs);
+        expect(result.stderr.match(/^error: .*/gm)).toEqual([
+          expect.stringMatching(/must-reject.*: Error: Comment "comment" was not printed\. Please report this error!$/),
+        ]);
+        expect(result.exitCode).toBe(2);
+      },
+      longer,
+    );
+
+    describe("in a block of another file", () => {
+      const calls = reads[2];
+      const project = { ...packages, ".prettierrc": files[".prettierrc"], "a.md": fence("astro") };
+
+      test(
+        "sends the whole file to Prettier, and no other file",
+        async () => {
+          const plugins = [
+            "prettier-plugin-astro",
+            "prettier-plugin-toml",
+            "@prettier/plugin-xml",
+            "prettier-plugin-rust",
+            "prettier-plugin-svelte",
+          ];
+          const element = (name: string, more = "") => `<${name} lang="astro"${more}>\na\n</${name}>\n`;
+          const sent = {
+            ...Object.fromEntries(["css", "hbs", "html", "md"].map(it => [`toml.${it}`, "+++\na\n+++\n"])),
+            "explicit.scss": "---toml\na\n---\n",
+            "ending.mdx": fence("astro"),
+            "name.md": fence("rust"),
+            // It's an extension of JavaScript too.
+            "wxs.md": fence("wxs"),
+            "slnx.md": fence("slnx"),
+            "hook": "a\n",
+            "nested.md": fence("vue", element("a").trim()),
+            "md.js": "md`\n~~~astro\na\n~~~\n`;\n",
+            // Without the warning about the style.
+            "md.svelte": '<script>\nmd`\n~~~astro\na\n~~~\n`;\n</script>\n<style lang="scss">\na {\n</style>\n',
+            "html.js": `html\`${element("style")}\`;\n`,
+            "template.vue": element("template"),
+            "style.vue": element("style", " src"),
+            "script.html": element("script"),
+          };
+          const others = {
+            "sh.md": fence("sh"),
+            "case.md": fence("Astro"),
+            "yaml.md": "---\na: 1\n---\n",
+            "ignored.md": `<!-- prettier-ignore -->\n${fence("astro")}`,
+            "src.vue": element("a", ' src="a"'),
+            "div.html": element("div"),
+            "off.md": fence("astro"),
+            "off.css": "+++\na\n+++\n",
+            "other/.prettierrc": "{}\n",
+            "other/a.md": fence("astro"),
+          };
+          const overrides = [
+            { files: "off.*", options: { embeddedLanguageFormatting: "off" } },
+            { files: "hook", options: { parser: "astro" } },
+          ];
+          const config = { ".prettierrc": JSON.stringify({ plugins, overrides }) };
+          const all = Object.assign(
+            { ...packages, ...config, ...sent, ...others },
+            ...plugins.map(it => installed(it)),
+          );
+          const result = await format(all, [], { reads: [calls] });
+          const names = result.files[calls]!.trim().split("\n");
+          expect(names.map(it => basename(JSON.parse(it).filepath)).sort()).toEqual(Object.keys(sent).sort());
+          expect(result.stderr).not.toContain("warn:");
+          expect(result.stderr).toEndWith(used("17 files that need"));
+          expect(result.exitCode).toBe(0);
+        },
+        longer,
+      );
+
+      const [before, after] = [project["a.md"], fence("astro", "a b")];
+      const main = "node_modules/prettier/index.cjs";
+      const cursor = "exports.formatWithCursor = async text => ({ formatted: text, cursorOffset: text.length });";
+      test.each<[string[], string | undefined, object]>([
+        [[], undefined, { files: { "a.md": after }, exitCode: 0 }],
+        [["--check"], undefined, { files: { "a.md": before }, exitCode: 1 }],
+        [["--no-config", "--plugin", "prettier-plugin-astro", "-l"], undefined, { stdout: "a.md", stderr: one }],
+        [["--cursor-offset=1", "-l"], undefined, { stdout: "a.md", stderr: one }],
+        [["--stdin-filepath", "b.md"], before, { raw: after, stderr: "", exitCode: 0 }],
+        [["--stdin-filepath", "b.md", "--cursor-offset=1"], before, { raw: before, stderr: "19", exitCode: 0 }],
+        [["--stdin-filepath", "mark.md", "--cursor-offset=1"], `\uFEFF${before}`, { stderr: "20", exitCode: 0 }],
+        [
+          ["--stdin-filepath", "b.md", "--cursor-offset=1", "-l"],
+          before,
+          { raw: "(stdin)\n", stderr: "", exitCode: 1 },
+        ],
+        [["--parser", "markdown"], before, { raw: after, stderr: "", exitCode: 0 }],
+        [["--parser", "astro", "a.md"], undefined, { files: { "a.md": after }, exitCode: 0 }],
+      ])(
+        "bun fmt %j",
+        async (args, stdin, expected) => {
+          const result = await format({ ...project, [main]: project[main] + cursor }, args, { stdin, reads: ["a.md"] });
+          expect(result).toMatchObject(expected);
+        },
+        longer,
+      );
+
+      // Prettier 2.3 has these names.
+      const throws = (name: string, message = "") =>
+        `() => { throw new (class ${name} extends Error {})("${message}"); }`;
+      const invalid = throws("A", "Invalid a value. B.");
+      test.each<[string, string[], string[], number]>([
+        ['text => text + "a"', ["--debug-check", "a.md"], ["a.md: prettier(input) !== prettier(prettier(input))"], 2],
+        [
+          throws("UndefinedParserError$1"),
+          ["-u", "a.md"],
+          ["a.md: your installed Prettier has no parser for this file"],
+          2,
+        ],
+        [throws("ConfigError$1", "A."), [], ["A."], 2],
+        [invalid, [], ["Invalid a value. B."], 2],
+        [
+          '() => { throw Object.assign(new Error("Invalid a value."), { loc: {} }); }',
+          ["a.md"],
+          ["a.md: Error: Invalid a value."],
+          2,
+        ],
+        [invalid, ["--check", "--stdin-filepath=c.md"], ["Invalid a value. B."], 1],
+      ])(
+        "format = %s, bun fmt %j",
+        async (source, args, errors, exitCode) => {
+          const files = { ...project, [main]: `${project[main]}exports.format = ${source};`, "b.md": before };
+          const result = await format(files, args, { stdin: before });
+          expect(result.stderr.match(/(?<=^error: ).*/gm)).toEqual(errors);
+          expect(result.exitCode).toBe(exitCode);
+        },
+        longer,
+      );
+
+      test(
+        "passes on the options that bunfig.toml overrides",
+        async () => {
+          const bunfig = '[fmt]\ntabWidth = 4\n\n[[fmt.overrides]]\nfiles = "a.*"\noptions = { tabWidth = 8 }\n';
+          const result = await format({ ...project, "bunfig.toml": bunfig }, ["a.md"], { reads: [calls] });
+          expect(JSON.parse(result.files[calls]!)).toMatchObject({ tabWidth: 8 });
+        },
+        longer,
+      );
+
+      test("formats a file that isn't UTF-8 without Prettier", async () => {
+        const text = (title: string) => Buffer.from(`${title}\n\n${before}`, "latin1");
+        const write = (dir: string) => writeFileSync(join(dir, "a.md"), text("#  \xff"));
+        const result = await format(project, [], { before: write, reads: ["a.md", calls] });
+        expect(result).toMatchObject({ files: { "a.md": String(text("# \xff")), [calls]: null }, exitCode: 0 });
+      });
+
+      const oxfmt = { ".oxfmtrc.json": "{}\n" };
+      const warns = { stderr: expect.stringContaining("warn: --plugin has no effect") };
+      // With so many directories, files are formatted while these are being loaded.
+      const configs = (text: string) =>
+        Object.fromEntries([..."123456789"].map(it => [`${it}/prettier.config.cjs`, text]));
+
+      test(
+        "finds a plugin that a config file writes",
+        async () => {
+          const plugin = "node_modules/prettier-plugin-astro/index.cjs";
+          const writes = configs(`require("node:fs").writeFileSync(__dirname + "/../${plugin}", "");\n`);
+          const result = await format({ ...project, ...writes, ...lists(`./${plugin}`) }, [], { reads: ["a.md"] });
+          expect(result).toMatchObject({ files: { "a.md": after }, exitCode: 0 });
+        },
+        longer,
+      );
+
+      const [missing, toml] = [lists("prettier-plugin-astro", "prettier-plugin-svelte"), "prettier-plugin-toml"];
+      const fails = (message: string) => ({ stderr: expect.stringContaining(message), exitCode: 2 });
+      test.each<[string, Record<string, string>, string[]?, object?, string?]>([
+        ["a plugin isn't installed", missing],
+        ["a plugin isn't installed, for stdin", missing, ["--stdin-filepath=b.md"], { raw: before }, before],
+        [
+          "a plugin isn't installed, with --parser",
+          missing,
+          ["--parser=a", "--allow-unsupported", "a.md"],
+          fails('parser "a"'),
+        ],
+        [
+          "the config is oxfmt's, with --parser",
+          oxfmt,
+          ["--plugin=prettier-plugin-astro", "--parser=a", "a.md"],
+          fails('parser "a"'),
+        ],
+        ["the plugin of --plugin isn't installed", {}, [`--plugin=${toml}`], warns],
+        [
+          "the file of --plugin is missing",
+          { "package.json": "{}\n" },
+          ["--plugin=../a.cjs"],
+          fails("plugin ../a.cjs"),
+        ],
+        ["a flag sets an option that only Bun has", {}, ["--sort-imports"]],
+        ["an override does", { "bunfig.toml": '[[fmt.overrides]]\nfiles = "*.md"\noptions = { svelte = false }\n' }],
+        ["the config has jsdoc", { ".prettierrc": '{ "plugins": ["prettier-plugin-astro"], "jsdoc": true }' }],
+        [
+          "the config has sortImports",
+          { ".prettierrc": '{ "plugins": ["prettier-plugin-astro"], "sortImports": {} }' },
+        ],
+        [
+          "only Bun reads the file",
+          { "a.svelte": "<script>\nmd`\n~~~astro\na\n~~~\n`;\n</script>\n" },
+          ["--no-config", "--plugin=prettier-plugin-astro", "a.svelte"],
+        ],
+        ["a plugin's file is missing", lists("./node_modules/prettier-plugin-astro/index.cjs")],
+        ["--allow-unsupported is passed", {}, ["--allow-unsupported"]],
+        [
+          "--allow-unsupported goes without a plugin",
+          { "a.cjs": "" },
+          ["--allow-unsupported", "--plugin=a.cjs"],
+          warns,
+        ],
+        ["the config is oxfmt's", oxfmt, ["--config=.oxfmtrc.json", "--plugin=prettier-plugin-astro"], warns],
+        [
+          "the config is oxfmt's, with any plugin",
+          oxfmt,
+          ["--config=.oxfmtrc.json", "--plugin=a.md"],
+          fails("plugin a.md"),
+        ],
+        ["oxfmt's config lists a plugin", { ".oxfmtrc.json": '{ "plugins": ["a.md"] }' }, [], { exitCode: 2 }],
+        ["the file doesn't parse", { "a.md": "", "a.vue": '<a lang="astro">\na\n</a>\n</b>\n' }, [], { exitCode: 2 }],
+        [
+          "stdin doesn't parse",
+          installed(toml),
+          [`--plugin=${toml}`, "--stdin-filepath=a.css"],
+          fails("a.css:4"),
+          "+++\na\n+++\n@custom-selector a;",
+        ],
+        ["another config file is broken", configs("throw 1;"), [], { exitCode: 2 }],
+      ])(
+        "doesn't run Prettier if %s",
+        async (_, more, args = [], expected = {}, stdin = undefined) => {
+          const result = await format({ ...project, ...more }, args, { stdin, reads: ["a.md", calls] });
+          const files = { "a.md": more["a.md"] ?? before, [calls]: null };
+          expect(result).toMatchObject({ files, exitCode: 0, ...expected });
+        },
+        longer,
+      );
+    });
+
+    describe("with a plugin that bun fmt doesn't know", () => {
+      // It adds a language, and changes how JavaScript is parsed.
+      const up = `const { babel } = require(${JSON.stringify(require.resolve("prettier/plugins/babel"))}).parsers;
+module.exports = {
+  languages: [{ name: "up", parsers: ["up"], extensions: [".up"], interpreters: ["up"] }],
+  parsers: {
+    up: { parse: text => ({ text }), astFormat: "up", locStart: () => 0, locEnd: () => 0 },
+    babel: { ...babel, preprocess: text => text.toUpperCase() },
+  },
+  printers: { up: { print: ({ node }) => node.text.toUpperCase() } },
+};
+`;
+      const texts = { "a.js": "a;\n", "a.md": fence("up", "a"), "a.up": "a\n", "a.txt": "a\n" };
+      const project = {
+        ...prettier,
+        ...texts,
+        ".prettierignore": "tools\n.prettierrc\n*.cjs\n*.json\n",
+        "tools/up.cjs": up,
+      };
+      const reads = Object.keys(texts);
+
+      test.each<[string, Record<string, string>, string[]?]>([
+        ["a path", lists("./tools/up.cjs")],
+        ["a path without its extension", lists("./tools/up")],
+        ["an absolute path", { "prettier.config.cjs": 'exports.plugins = [require.resolve("./tools/up.cjs")];' }],
+        ["an object", { "prettier.config.cjs": 'exports.plugins = [require("./tools/up.cjs")];' }],
+        ["a package, next to a file of that name", { ...lists("up"), ...installed("up", up), "up.json": "{}" }],
+        ["a file, next to a package of that name", { ...lists("up.cjs"), ...installed("up.cjs"), "up.cjs": up }],
+        ["a file of a package", { ...lists("up/more.cjs"), ...installed("up"), "node_modules/up/more.cjs": up }],
+        ["--plugin", {}, ["--plugin", "tools/up.cjs"]],
+        ["--plugin with prefer-file", {}, ["--plugin", "tools/up.cjs", "--config-precedence=prefer-file"]],
+      ])(
+        "sends every file to Prettier: %s",
+        async (_, more, args = []) => {
+          // Prettier has no parser for it.
+          const before = (dir: string) => writeFileSync(join(dir, "a.png"), Buffer.from([0xff]));
+          const result = await format({ ...project, ...more }, args, { before, reads });
+          expect(result.files).toEqual({ "a.js": "A;\n", "a.md": fence("up", "A"), "a.up": "A\n", "a.txt": "a\n" });
+          expect(result.stderr).toBe(`Formatted 3 files, 0 unchanged\n${used("3 files that need")}`);
+          expect(result.exitCode).toBe(0);
+        },
+        longer,
+      );
+
+      const noParser = (name: string) => `error: No parser could be inferred for file "<dir>/${name}".`;
+      const fails = (message: string) => ({ raw: "", stderr: expect.stringContaining(message), exitCode: 2 });
+      test.each<[string[], string | undefined, object]>([
+        [["--list-files"], undefined, { stdout: "a\na.js\na.md\na.svelte\na.up", exitCode: 0 }],
+        [["-l", "a.txt", "a.up"], undefined, { stdout: "a.up", stderr: `${noParser("a.txt")}\n${one}`, exitCode: 2 }],
+        [["-lu", "a.txt", "a.up"], undefined, { stdout: "a.up", stderr: one, exitCode: 1 }],
+        [["-l", "--print-width=Infinity", "a.js"], undefined, { stdout: "a.js", exitCode: 1 }],
+        [["-l", "--jsdoc", "a.js"], undefined, fails("error: 1 file was not formatted")],
+        [
+          ["-l", "--no-config", "--plugin=tools/up.cjs", "a.svelte", "a.toml"],
+          undefined,
+          fails("error: 2 files were not"),
+        ],
+        [["--debug-check", "a.md"], undefined, { stdout: "a.md", exitCode: 0 }],
+        [["--debug-check", "a.up"], undefined, fails("error: a.up: ast(input) !== ast(prettier(input))")],
+        [["--debug-check", "--stdin-filepath", "b.up", "-l"], "b", { raw: "(stdin)\n", exitCode: 1 }],
+        [["--parser", "up", "a.txt"], undefined, { files: { "a.txt": "A\n" }, exitCode: 0 }],
+        [["--parser", "babel"], "b", { raw: "B;\n", stderr: "", exitCode: 0 }],
+        [["--stdin-filepath", "b.js"], "b", { raw: "B;\n", stderr: "", exitCode: 0 }],
+        [["--stdin-filepath", "b.up"], "b", { raw: "B", stderr: "", exitCode: 0 }],
+        [["--stdin-filepath", "b.txt"], "b", { raw: "", stderr: noParser("b.txt"), exitCode: 2 }],
+        [["--stdin-filepath", "b.txt", "-u"], "b", { raw: "", stderr: "", exitCode: 0 }],
+        [["--stdin-filepath", "b.txt", "-l"], "b", { raw: "", stderr: noParser("b.txt"), exitCode: 0 }],
+        // The config file in that directory throws.
+        [["--disable-nested-config", "--plugin=../tools/up.cjs", "-l", "--cwd=c"], undefined, { stdout: "d/a.js" }],
+      ])(
+        "bun fmt %j",
+        async (args, stdin, expected) => {
+          const files = {
+            ...project,
+            ...(args.includes("--cwd=c")
+              ? {
+                  "c/d/prettier.config.cjs": "throw 1;",
+                  "c/d/a.js": "a;\n",
+                  "c/d/b.css": "a {\n\tb: c;\n}\n",
+                  "c/.editorconfig": "[*]\nindent_style = tab\n",
+                  "c/.prettierignore": "*.cjs\n",
+                }
+              : lists("./tools/up.cjs", "./tools/svelte.cjs")),
+            "tools/svelte.cjs": up.replace(".up", ".svelte"),
+            "a.svelte": "a\n",
+            "a.toml": "",
+            "a": "#!/usr/bin/env up\n",
+          };
+          expect(await format(files, args, { stdin, reads })).toMatchObject(expected);
+        },
+        longer,
+      );
+
+      test.skipIf(isWindows)(
+        "--config /dev/null",
+        async () => {
+          const result = await format(project, ["--config=/dev/null", "--plugin=tools/up.cjs", "-l", "a.up"]);
+          expect(result).toMatchObject({ stdout: "a.up", exitCode: 1 });
+        },
+        longer,
+      );
+
+      test("doesn't format a file that isn't UTF-8", async () => {
+        const bytes = Buffer.from('"\xff"', "latin1");
+        const before = (dir: string) => writeFileSync(join(dir, "a.js"), bytes);
+        const result = await format({ ...project, ...lists("./tools/up.cjs") }, ["-l", "a.js"], { before });
+        expect(result.stderr).toStartWith(
+          "error: a.js: not formatted, because Prettier replaces bytes that are not UTF-8",
+        );
+        expect(result.exitCode).toBe(2);
+      });
+
+      test.each<[string[], string | undefined]>([
+        [["a.js"], undefined],
+        [["a.js", "a.up", "a.astro", "-u"], undefined],
+        [["--stdin-filepath=a.js"], "a"],
+        [["--parser=css"], "a"],
+      ])("skips the files and says what isn't installed: %j", async (args, stdin) => {
+        const config = lists("./tools/up.cjs", "./no.cjs", "no", "no", "prettier-plugin-astro");
+        const result = await format({ ...project, ...config, "a.astro": "" }, args, { stdin });
+        const warning = "warn: Not installed: <dir>/no.cjs, no, prettier-plugin-astro";
+        expect(result.stderr.match(/^warn: .*/gm)).toEqual([warning]);
+        expect(result.stderr).toContain("error: 1 file was not formatted because the Prettier config uses plugins");
+        expect(result).toMatchObject({ raw: "", exitCode: 2 });
+      });
+    });
   });
 
   // Unless a test says otherwise, the expected output is what Prettier 3.9.9 prints on Node, with
@@ -7109,8 +7560,8 @@ exports.format = async text => "by Prettier";
     for (const flags of [[], ["--check"], ["--list-different"]]) {
       const piped = await format(files, [...flags, "--stdin-filepath", "d.js"], { stdin: ugly });
       expect(piped.raw).toBe("");
-      expect(piped.stderr).toBe(
-        "error: 1 file was not formatted because the Prettier config uses plugins that bun fmt does not include: prettier-plugin-brace-style, ./own.js\n  Use --allow-unsupported to format it without the plugins.",
+      expect(piped.stderr).toEndWith(
+        "\nerror: 1 file was not formatted because the Prettier config uses plugins that bun fmt does not include: prettier-plugin-brace-style, ./own.js\n  Use --allow-unsupported to format it without the plugins.",
       );
       expect(piped.exitCode).toBe(2);
     }
@@ -7593,6 +8044,25 @@ exports.format = async text => "by Prettier";
       const args = [...flags, "--log-level=error", "--config", "pipe.json", "a.js"];
       const result = await formatWhileWriting(files, args, "pipe.json", '{ "semi": false }\n');
       expect(result).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+    });
+
+    // It would read the pipe again.
+    test.each<[string, string[], number]>([
+      ["prettier-plugin-astro", ["a.md"], 0],
+      ["prettier-plugin-astro", ["a.astro"], 2],
+      ["prettier-plugin-astro", ["--parser=astro"], 2],
+      ["a.md", ["a.md"], 2],
+    ])("with --config, nothing goes to the project's Prettier: %s, %j", async (plugin, args, exitCode) => {
+      const files = {
+        "node_modules/prettier/package.json": "{}",
+        "node_modules/prettier/index.js": "process.exit(7);",
+        "node_modules/prettier-plugin-astro/package.json": "{}",
+        "a.astro": "",
+        "a.md": "```astro\n\n```\n",
+      };
+      const config = JSON.stringify({ plugins: [plugin] });
+      const result = await formatWhileWriting(files, ["--config=pipe.json", ...args], "pipe.json", config);
+      expect(result.exitCode).toBe(exitCode);
     });
   });
 

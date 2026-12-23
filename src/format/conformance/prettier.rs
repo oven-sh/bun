@@ -80,6 +80,7 @@ impl<'a> Case<'a> {
                 (b"input", path) => case.input = bundle.read(path)?,
                 (b"filepath", path) => case.filepath = path,
                 (b"option", it) => case.options.push(strings::split_once_char(it, b'\t')?),
+                (b"plugin", _) => {}
                 (b"check", it) => {
                     let (kind, parser) = strings::split_once_char(it, b'\t')?;
                     case.checks.push((Kind::from_name(kind)?, parser));

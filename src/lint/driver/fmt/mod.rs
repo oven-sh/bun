@@ -1298,10 +1298,14 @@ enum Done {
     PartlyStaged,
     /// It has Tailwind CSS classes whose order isn't known yet.
     Deferred,
+    /// It has code in a plugin's language, so it goes to the project's own Prettier.
+    ForPrettier,
     /// A message to print. The exit code is 2.
     Failed(Vec<u8>),
     /// Also exits with 2.
     NotFormatted(Failure),
+    /// The same, for a file that went to the project's own Prettier.
+    NotByPrettier(Unformatted),
 }
 
 struct Unwritten {
@@ -1377,6 +1381,21 @@ fn language_with(
             }
             language => language,
         },
+    }
+}
+
+/// True if the file at `path`, in `scope`, goes to the project's own Prettier whatever its text is, if that's installed.
+fn is_for_prettier(
+    language: Language,
+    configs: &Configs,
+    scope: &config::Scope,
+    path: Option<&[u8]>,
+) -> bool {
+    match language {
+        Language::Other if configs.lists_language_plugin(scope, path) => {
+            configs.may_run_prettier(scope)
+        }
+        _ => configs.needs_prettier(scope, path),
     }
 }
 
@@ -1600,18 +1619,13 @@ impl Run<'_> {
         };
         let language = language_of(configs, &scope, &path);
         let is_ignored = ignored.ignores_file(&path, configs.config_ignores(&scope));
-        let is_plugin_language = configs.is_formatted_by_plugin(&scope, &path);
-        let not_installed = match language == Language::Other && is_plugin_language {
-            true => self.not_installed(configs, &scope, Some(&path)),
+        let is_for_prettier = is_for_prettier(language, configs, &scope, Some(&path));
+        let not_installed = match is_for_prettier {
+            true => configs.not_installed(Some(&scope), Some(&path)),
             false => Vec::new(),
         };
-        if language == Language::Other
-            && !is_ignored
-            && is_plugin_language
-            && not_installed.is_empty()
-        {
-            let config = configs.config_file_path(&scope);
-            return self.format_stdin_with_prettier((Some(&path), config), (name, &text));
+        if is_for_prettier && !is_ignored && not_installed.is_empty() {
+            return self.format_stdin_with_prettier((configs, &scope), Some(&path), (name, &text));
         }
         let mut options = match configs.options_for(&scope, &path) {
             Ok(options) => options,
@@ -1636,8 +1650,8 @@ impl Run<'_> {
         }
         let missing_plugins = configs.missing_plugins(&scope, Some(&path));
         if language == Language::Supported && !allows && !missing_plugins.is_empty() {
-            let names: Vec<&[u8]> = missing_plugins.iter().map(|it| &it[..]).collect();
-            self.report_skipped_for_plugins(1, &names);
+            self.warn_not_installed(&not_installed);
+            self.report_skipped_for_plugins(1, &missing_plugins);
             return self.out;
         }
         if Kind::with_options(&path, &options.options).is_none() {
@@ -1659,7 +1673,7 @@ impl Run<'_> {
             display_name: name,
             path: Some(&path),
         };
-        self.print_stdin(configs, piped, options)
+        self.print_stdin((configs, &scope), piped, options)
     }
 
     /// `prettier --parser x < file`: Prettier's `formatStdin` without `--stdin-filepath`. Nothing that's keyed on a
@@ -1708,10 +1722,9 @@ impl Run<'_> {
                 return self.out;
             }
             // The parser can only come from a plugin.
-            let not_installed = self.not_installed(configs, &scope, None);
-            if not_installed.is_empty() {
-                let config = configs.config_file_path(&scope);
-                return self.format_stdin_with_prettier((None, config), (b"stdin", &text));
+            let not_installed = configs.not_installed(Some(&scope), None);
+            if not_installed.is_empty() && configs.may_run_prettier(&scope) {
+                return self.format_stdin_with_prettier((configs, &scope), None, (b"stdin", &text));
             }
             self.report_unsupported(&mut [(&parser, 1)], &not_installed);
             if self.options.allow_unsupported && !is_read_only {
@@ -1719,10 +1732,16 @@ impl Run<'_> {
             }
             return self.out;
         };
+        if configs.needs_prettier(&scope, None) {
+            let not_installed = configs.not_installed(Some(&scope), None);
+            if not_installed.is_empty() {
+                return self.format_stdin_with_prettier((configs, &scope), None, (b"stdin", &text));
+            }
+            self.warn_not_installed(&not_installed);
+        }
         let missing_plugins = configs.missing_plugins(&scope, None);
         if !self.options.allow_unsupported && !missing_plugins.is_empty() {
-            let names: Vec<&[u8]> = missing_plugins.iter().map(|it| &it[..]).collect();
-            self.report_skipped_for_plugins(1, &names);
+            self.report_skipped_for_plugins(1, &missing_plugins);
             return self.out;
         }
         tailwind::only_where_sorted(&mut options.options, Some(kind));
@@ -1731,34 +1750,14 @@ impl Run<'_> {
             display_name: b"stdin",
             path: None,
         };
-        self.print_stdin(configs, piped, options)
+        self.print_stdin((configs, &scope), piped, options)
     }
 
-    /// Returns the missing packages among those needed to hand the file at `path` to the project's own Prettier.
-    fn not_installed<'s>(
-        &self,
-        configs: &'s Configs,
-        scope: &'s config::Scope,
-        path: Option<&[u8]>,
-    ) -> Vec<&'s [u8]> {
-        let mut missing: Vec<&[u8]> = Vec::new();
-        for package in [&b"prettier"[..]]
-            .into_iter()
-            .chain(configs.plugin_packages(scope, path))
-        {
-            if !prettier::is_installed(&self.environment.cwd, package)
-                && !missing.contains(&package)
-            {
-                missing.push(package);
-            }
-        }
-        missing
-    }
-
-    /// Formats standard input in a plugin's language. See `prettier.rs`. `display_name` is its name in error messages.
+    /// Formats standard input that needs a plugin. See `prettier.rs`. `display_name` is its name in error messages.
     fn format_stdin_with_prettier(
         mut self,
-        (path, config): (Option<&[u8]>, Option<&[u8]>),
+        config: (&Configs, &config::Scope),
+        path: Option<&[u8]>,
         (display_name, text): (&[u8], &[u8]),
     ) -> Outcome {
         let is_read_only = self.options.check || self.options.list_different;
@@ -1770,14 +1769,13 @@ impl Run<'_> {
                 self.error(&message);
                 self.out.exit_code = 0;
             }
-            // For a `ConfigError`, such as a parser that no plugin provides, Prettier's `handleError` prints only
-            // `error.message`.
-            Err(Unformatted::Thrown(ref why))
-                if let Some(message) = why.strip_prefix(b"ConfigError: ") =>
-            {
-                let end = strings::index_of(message, b"\n    at ").unwrap_or(message.len());
-                self.error(&message[..end]);
+            Err(Unformatted::Invalid(message)) => {
+                self.error(&message);
                 self.out.exit_code = 1;
+            }
+            Err(Unformatted::NoParser) if self.options.ignore_unknown => {}
+            Err(Unformatted::NoParser) => {
+                self.error(&has_no_parser(config.0, path.unwrap_or_default().to_vec()));
             }
             Err(why) => self.error(&[display_name, b": ", &prettier::describe(why)].concat()),
             Ok(formatted) if is_read_only => {
@@ -1793,7 +1791,12 @@ impl Run<'_> {
     }
 
     /// Formats standard input, then prints the result or the `--check` verdict.
-    fn print_stdin(mut self, configs: &Configs, piped: Piped, mut options: Resolved) -> Outcome {
+    fn print_stdin(
+        mut self,
+        (configs, scope): (&Configs, &config::Scope),
+        piped: Piped,
+        mut options: Resolved,
+    ) -> Outcome {
         let Piped {
             text,
             display_name: name,
@@ -1814,6 +1817,10 @@ impl Run<'_> {
             format(path, &text, options, names, &mut scratch, verifies)
         };
         let mut formatted = format_text(&options);
+        let missing = configs.not_installed_for_code((scope, path), &options.options, &text);
+        if formatted.is_ok() && missing.is_some_and(|it| it.is_empty()) {
+            return self.format_stdin_with_prettier((configs, scope), path, (name, &text));
+        }
         if let Some(tailwind) = options
             .options
             .tailwind
@@ -1969,6 +1976,16 @@ impl Run<'_> {
                         return Some(Done::NotFormatted(failure));
                     }
                 };
+                // A config file may yet install the plugin.
+                if !may_write && options.options.uses_plugin_language() {
+                    return None;
+                }
+                let file = (&*target.scope, Some(&target.path[..]));
+                let missing = configs.not_installed_for_code(file, &options.options, &text);
+                if missing.is_some_and(|it| it.is_empty()) {
+                    scratch.warnings.clear();
+                    return Some(Done::ForPrettier);
+                }
                 if (options.options.tailwind.as_deref()).is_some_and(Tailwind::has_missed) {
                     scratch.warnings.clear();
                     return Some(Done::Deferred);
@@ -2021,9 +2038,8 @@ impl Run<'_> {
                     false => language_with(None, configs, scope, path),
                 };
                 match language {
-                    Language::Supported if target.linked.is_some() || missing_plugins(target) => {
-                        When::AfterSearch
-                    }
+                    _ if missing_plugins(target) => When::AfterSearch,
+                    Language::Supported if target.linked.is_some() => When::AfterSearch,
                     Language::Supported => When::Now,
                     Language::Unknown if target.ignores_unknown || options.ignore_unknown => {
                         When::Never
@@ -2119,13 +2135,16 @@ impl Run<'_> {
         // Files handed to the project's own Prettier, and the packages that must be installed before more files can be.
         let mut handed_over: Vec<(usize, &Target)> = Vec::new();
         let mut not_installed: Vec<&[u8]> = Vec::new();
-        let mut packages: Vec<(&[u8], bool)> = Vec::new();
-        let mut has_package = |name| match packages.iter().find(|it| it.0 == name) {
-            Some(known) => known.1,
-            None => {
-                packages.push((name, prettier::is_installed(cwd, name)));
-                packages.last().is_some_and(|it| it.1)
-            }
+        // Files that go there too if a plugin reads them.
+        let mut unknown: Vec<(usize, &Target)> = Vec::new();
+        let without_parser =
+            |target: &Target| match target.ignores_unknown || options.ignore_unknown {
+                true => None,
+                false => Some(Done::Failed(has_no_parser(configs, target.path.clone()))),
+            };
+        let bridge_for = |files: &[(usize, &Target)]| {
+            let size = (files.len(), files.iter().map(|it| it.1.size).sum());
+            prettier::Prettier::new(self.environment, options, size, pool.threads())
         };
         let classify = |it: &'_ Expanded| {
             let Expanded::File(target) = it else {
@@ -2142,54 +2161,66 @@ impl Run<'_> {
             let (Expanded::File(target), Some(language)) = it else {
                 continue;
             };
+            if is_for_prettier(language, configs, &target.scope, Some(&target.path)) {
+                let missing = configs.not_installed(Some(&target.scope), Some(&target.path));
+                if missing.is_empty() {
+                    match language {
+                        Language::Unknown => unknown.push((index, target)),
+                        Language::Supported | Language::Other => handed_over.push((index, target)),
+                    }
+                    continue;
+                }
+                not_installed.retain(|it| !missing.contains(it));
+                not_installed.extend(missing);
+            }
             let missing_plugins = match options.allow_unsupported {
-                true => &[][..],
+                true => Vec::new(),
                 false => configs.missing_plugins(&target.scope, Some(&target.path)),
             };
             match language {
                 Language::Supported if !missing_plugins.is_empty() => {
                     left_for_plugins.0 += 1;
                     for name in missing_plugins {
-                        if !left_for_plugins.1.contains(&&name[..]) {
+                        if !left_for_plugins.1.contains(&name) {
                             left_for_plugins.1.push(name);
                         }
                     }
                 }
                 Language::Supported => work.push((index, target)),
-                Language::Other
-                    if configs.is_formatted_by_plugin(&target.scope, &target.path)
-                        && [&b"prettier"[..]]
-                            .into_iter()
-                            .chain(configs.plugin_packages(&target.scope, Some(&target.path)))
-                            .all(&mut has_package) =>
-                {
-                    handed_over.push((index, target));
-                }
                 Language::Other => {
-                    if configs.is_formatted_by_plugin(&target.scope, &target.path) {
-                        for package in [&b"prettier"[..]]
-                            .into_iter()
-                            .chain(configs.plugin_packages(&target.scope, Some(&target.path)))
-                        {
-                            if !has_package(package) && !not_installed.contains(&package) {
-                                not_installed.push(package);
-                            }
-                        }
-                    }
                     let kind = extension_or_name(&target.path);
                     match others.iter_mut().find(|it| it.0 == kind) {
                         Some(entry) => entry.1 += 1,
                         None => others.push((kind, 1)),
                     }
                 }
-                Language::Unknown if target.ignores_unknown || options.ignore_unknown => {}
-                Language::Unknown => {
-                    let path = target.path.clone();
-                    done[index] = Some(Done::Failed(has_no_parser(configs, path)));
-                }
+                Language::Unknown => done[index] = without_parser(target),
             }
         }
+        if !unknown.is_empty() {
+            let bridge = bridge_for(&handed_over);
+            let sorted = Guarded::new((&mut handed_over, &mut done));
+            bridge.for_each(unknown.len(), &|_| false, &|at| {
+                let (index, target) = unknown[at];
+                // Prettier looks for the parser even without a text, so images aren't read.
+                match bridge.format(Some(&target.path), (configs, &target.scope), b"") {
+                    Err(Unformatted::NoParser) => sorted.lock().1[index] = without_parser(target),
+                    _ => sorted.lock().0.push((index, target)),
+                }
+            });
+            sort_slice_by(&mut handed_over[..], |a, b| a.0.cmp(&b.0));
+        }
         if let Some(modules) = self.modules {
+            let found = pool.map(&work, &|it| doctor::not_installed_for_code(configs, it.1));
+            for (file, missing) in std::mem::take(&mut work).into_iter().zip(found) {
+                match missing {
+                    Some(missing) if missing.is_empty() => handed_over.push(file),
+                    missing => {
+                        not_installed.extend(missing.into_iter().flatten());
+                        work.push(file);
+                    }
+                }
+            }
             let sorted = doctor::Sorted {
                 found: &expanded,
                 formatted: &work,
@@ -2222,11 +2253,6 @@ impl Run<'_> {
         // Largest first, so no thread starts a big file when the others are nearly done.
         sort_slice_by(&mut work[..], |a, b| b.1.size.cmp(&a.1.size));
         let started = Instant::now();
-        let bridge = (!handed_over.is_empty()).then(|| {
-            let size: u64 = handed_over.iter().map(|it| it.1.size).sum();
-            let size = (handed_over.len(), size);
-            prettier::Prettier::new(self.environment, options, size, pool.threads())
-        });
         let mut results = Guarded::new(done);
         let format_at = |at: usize, scratch: &mut Scratches| {
             let (index, target) = work[at];
@@ -2299,14 +2325,18 @@ impl Run<'_> {
                 }
             }
         }
-        if let Some(bridge) = &bridge {
+        handed_over.extend(
+            (work.iter()).filter(|it| matches!(results.lock()[it.0], Some(Done::ForPrettier))),
+        );
+        if !handed_over.is_empty() {
+            let bridge = bridge_for(&handed_over);
             let is_heavy = |at: usize| handed_over[at].1.size >= HEAVY as u64;
             bridge.for_each(handed_over.len(), &is_heavy, &|at| {
                 let (index, target) = handed_over[at];
                 let _link_lock = lock_for(target);
                 let began = Instant::now();
                 let display_name = paths::relative(cwd, &target.path);
-                let config = configs.config_file_path(&target.scope);
+                let config = (configs, &*target.scope);
                 let file = (&target.path[..], &display_name[..]);
                 let writes = !is_read_only && !is_partly_staged(target);
                 let formatted = bridge.format_file(file, config, writes, only.as_ref());
@@ -2314,7 +2344,7 @@ impl Run<'_> {
                     Ok(true) if !is_read_only && !writes => Done::PartlyStaged,
                     Ok(true) => Done::Different(began.elapsed()),
                     Ok(false) => Done::Unchanged,
-                    Err(error) => Done::Failed(error),
+                    Err(error) => error,
                 });
             });
         }
@@ -2325,6 +2355,7 @@ impl Run<'_> {
         let (mut different, mut failed) = (0usize, 0usize);
         let mut unchanged = meanwhile.unchanged.load(Ordering::Relaxed);
         let (mut written_paths, mut partly_staged) = (Vec::new(), Vec::new());
+        let mut errors_in_options = Vec::new();
         let mut warnings = std::mem::take(warnings.get_mut());
         sort_slice_by(&mut warnings[..], |a, b| a.0.cmp(&b.0));
         let mut warnings = warnings.into_iter().peekable();
@@ -2369,7 +2400,7 @@ impl Run<'_> {
                 self.report_warnings(&display_name, &all);
             }
             match done {
-                None | Some(Done::Unwritten(..)) => {}
+                None | Some(Done::Unwritten(..) | Done::ForPrettier) => {}
                 Some(Done::Unchanged) => {
                     unchanged += 1;
                     if options.debug_check {
@@ -2393,6 +2424,17 @@ impl Run<'_> {
                 Some(Done::Failed(error)) => {
                     failed += 1;
                     self.error(&error);
+                }
+                Some(Done::NotByPrettier(Unformatted::Invalid(message))) => {
+                    failed += 1;
+                    if !errors_in_options.contains(&message) {
+                        self.error(&message);
+                        errors_in_options.push(message);
+                    }
+                }
+                Some(Done::NotByPrettier(why)) => {
+                    failed += 1;
+                    self.error(&[&display_name[..], b": ", &prettier::describe(why)].concat());
                 }
                 Some(Done::Deferred) => {
                     failed += 1;
@@ -2512,13 +2554,13 @@ impl Run<'_> {
         }
         if options.log_level >= LogLevel::Log && !handed_over.is_empty() {
             let noun = if handed_over.len() == 1 {
-                "file"
+                "file that needs"
             } else {
-                "files"
+                "files that need"
             };
             let _ = writeln!(
                 self.out.stderr,
-                "Used your installed Prettier for {} {noun} in a language that needs a plugin",
+                "Used your installed Prettier for {} {noun} a plugin",
                 handed_over.len(),
             );
         }
@@ -2553,6 +2595,7 @@ impl Run<'_> {
             None => {}
         }
         if let (count @ 1.., names) = &left_for_plugins {
+            self.warn_not_installed(&std::mem::take(&mut not_installed));
             self.report_skipped_for_plugins(*count, names);
         }
         // The emulated tool would have formatted or checked these files, so this is an error and is printed last.
@@ -2637,8 +2680,12 @@ impl Run<'_> {
         }
         let configs = Configs::new(options, environment);
         let conventions = configs.conventions();
-        if let Some(name) = (options.plugins.iter()).find(|it| config::is_missing_plugin(it))
+        let missing = (options.plugins.iter()).find(|it| config::is_missing_plugin(it));
+        let cannot_run = !(options.plugins.iter()).all(|it| config::is_built_in_plugin(it))
+            && (configs.flavor() == Flavor::Oxfmt || !configs.not_installed(None, None).is_empty());
+        if let Some(name) = missing
             && !options.allow_unsupported
+            && cannot_run
         {
             return self.fail(
                 &[
@@ -2649,8 +2696,8 @@ impl Run<'_> {
                 .concat(),
             );
         }
-        if !(options.plugins.iter()).all(|it| config::is_built_in_plugin(it)) {
-            self.warn(b"--plugin has no effect because bun fmt does not load Prettier plugins");
+        if cannot_run || (missing.is_some() && options.allow_unsupported) {
+            self.warn(b"--plugin has no effect because bun fmt does not include that plugin");
         }
         if configs.requests_svelte_parser()
             && (configs.for_directory(&environment.cwd))
@@ -2708,7 +2755,12 @@ impl Run<'_> {
         }
         let from_flag = options.format.iter().rfind(|it| it.0 == b"parser");
         let is_unknown = |it: &&(&[u8], Vec<u8>)| Kind::from_parser(&it.1).is_none();
-        if let Some((_, parser)) = from_flag.filter(is_unknown).filter(|_| !is_unnamed) {
+        if let Some((_, parser)) = from_flag.filter(is_unknown).filter(|_| !is_unnamed)
+            && !(configs.for_directory(&environment.cwd)).is_ok_and(|own| {
+                is_for_prettier(Language::Other, &configs, &own, None)
+                    && configs.not_installed(Some(&own), None).is_empty()
+            })
+        {
             return self.fail(&cannot_resolve_parser(parser));
         }
         // Prettier parses everything in the directory with that parser: lock files, dotfiles, LICENSE. We only do that

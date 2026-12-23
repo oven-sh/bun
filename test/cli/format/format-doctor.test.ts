@@ -318,6 +318,51 @@ Still needed:   prettier, prettier-plugin-astro, prettier-plugin-packagejson, pr
     expect(exitCode).toBe(0);
   });
 
+  const [sql, own, sorter] = ["prettier-plugin-sql", "prettier-plugin-own", "prettier-plugin-organize-imports"];
+  test.each<[string[], string[], string[], number, object, string[], string[]]>([
+    // In the config, installed, flags. Formatted natively, by Prettier, not installed, removable.
+    [[sql], ["prettier", sql], [], 3, { "*.md": 2 }, [], [sorter, own]],
+    [[`./node_modules/${sql}/index.js`], ["prettier", sql], [], 3, { "*.md": 2 }, [], [sorter, own]],
+    [[sql], [sql], [], 5, {}, ["prettier"], [sorter, own]],
+    [[sql], ["prettier", sql], ["--allow-unsupported"], 5, {}, [], ["prettier", sorter, own, sql]],
+    [[`${own}/index.js`], ["prettier", own], [], 0, { "*.md": 3, "*.json": 2 }, [], [sorter, sql]],
+    [[`file:///node_modules/${own}/index.js`], ["prettier"], [], 0, { "*.md": 3, "*.json": 2 }, [], [sorter, sql]],
+    [["./a.md"], [], [], 0, {}, ["prettier"], [sorter, own, sql]],
+    [[own, sorter], [own, sorter], [], 0, {}, ["prettier"], [sql]],
+    [[own], ["prettier", own], ["--allow-unsupported"], 5, {}, [], ["prettier", sorter, sql]],
+  ])("%j in the config, %j installed, %j", async (listed, names, flags, ...expected) => {
+    const project = {
+      ...Object.assign({}, ...names.map(installed)),
+      "package.json": dependencies("prettier", sorter, own, sql),
+      ".prettierrc.json": JSON.stringify({ plugins: listed }),
+      "a.md": "```sql\na\n```\n",
+      "b.md": "```sh\na\n```\n",
+      "c.md": "```mysql\na\n```\n",
+    };
+    const { stdout, isUntouched } = await doctor(project, ["-f", "json", ...flags]);
+    const { files, plugins, packages } = JSON.parse(stdout);
+    expect([files.formatted, files.by_prettier, plugins.not_installed, packages.removable]).toEqual(expected);
+    expect(plugins.not_supported).toEqual(listed[0] === own && flags.length ? [own] : []);
+    const first = listed[0].replace(/.*node_modules.(.*).index.js/, "$1");
+    expect([...plugins.by_prettier, ...plugins.not_supported]).toEqual([first]);
+    expect(isUntouched).toBe(true);
+  });
+
+  test("with oxfmt's config, an installed plugin isn't supported", async () => {
+    const config = { ".oxfmtrc.json": JSON.stringify({ plugins: [own] }), "package.json": dependencies(own) };
+    const { stdout } = await doctor({ ...installed("prettier"), ...installed(own), ...config }, ["-f", "json"]);
+    const { plugins, packages } = JSON.parse(stdout);
+    expect(plugins.not_supported).toEqual([own]);
+    expect(packages.needed).toEqual([{ name: own, reason: "skipped_files", by: null }]);
+  });
+
+  test("a plugin that only runs for some files is listed once", async () => {
+    const project = { ...installed("prettier"), ...installed(own), "a.js": "", "a.toml": "" };
+    const { files, plugins } = JSON.parse((await doctor(project, ["-f", "json", `--plugin=${own}`])).stdout);
+    expect(files).toMatchObject({ by_prettier: { "*.js": 1 }, left_for_plugins: 1 });
+    expect(plugins).toMatchObject({ by_prettier: [own], not_supported: [] });
+  });
+
   test("lists unsupported plugins and plugins that aren't installed", async () => {
     const project = {
       ...installed("prettier"),
@@ -333,29 +378,28 @@ Also styled/.prettierrc.json
 
     2 files are formatted natively
     1 file cannot be formatted: 1 *.astro
-    2 files are skipped because a plugin is not supported
+    2 files are skipped because of a plugin
         Use --allow-unsupported to format them without it
 
-Plugins that use your installed Prettier: prettier-plugin-astro
-Plugins that are not supported: prettier-plugin-css-order
-Not installed: prettier-plugin-astro
+Plugins that use your installed Prettier: prettier-plugin-astro, prettier-plugin-css-order
+Not installed: prettier-plugin-astro, prettier-plugin-css-order
 
-Still needed:   prettier, prettier-plugin-astro (some files go to them)
-                prettier-plugin-css-order (the skipped files need it)
+Still needed:   prettier, prettier-plugin-css-order (the skipped files need them)
+                prettier-plugin-astro (some files go to it)
 `);
     const { config, files, plugins, packages } = JSON.parse(stdout);
     expect(config.nested).toEqual(["styled/.prettierrc.json"]);
     expect(files).toEqual({ formatted: 2, by_prettier: {}, not_formatted: { "*.astro": 1 }, left_for_plugins: 2 });
     expect(plugins).toEqual({
       built_in: [],
-      by_prettier: ["prettier-plugin-astro"],
-      not_supported: ["prettier-plugin-css-order"],
-      not_installed: ["prettier-plugin-astro"],
+      by_prettier: ["prettier-plugin-astro", "prettier-plugin-css-order"],
+      not_supported: [],
+      not_installed: ["prettier-plugin-astro", "prettier-plugin-css-order"],
     });
     expect(packages).toEqual({
       removable: [],
       needed: [
-        { name: "prettier", reason: "files", by: null },
+        { name: "prettier", reason: "skipped_files", by: null },
         { name: "prettier-plugin-astro", reason: "files", by: null },
         { name: "prettier-plugin-css-order", reason: "skipped_files", by: null },
       ],
@@ -373,10 +417,11 @@ Still needed:   prettier, prettier-plugin-astro (some files go to them)
     expect(stdout).toStartWith(`Using .prettierrc (Prettier config)
 
     0 files are formatted natively
-    3 files are skipped because a plugin is not supported
+    3 files are skipped because of a plugin
         Use --allow-unsupported to format them without it
 
-Plugins that are not supported: prettier-plugin-css-order
+Plugins that use your installed Prettier: prettier-plugin-css-order
+Not installed: prettier, prettier-plugin-css-order
 
 You can remove: prettier-plugin-other
 Still needed:   prettier, prettier-plugin-css-order (the skipped files need them)

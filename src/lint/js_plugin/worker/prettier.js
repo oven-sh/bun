@@ -1,12 +1,18 @@
 // ------------- the project's own Prettier -------------
 //
-// `bun fmt` hands a file in a language that only a plugin of Prettier reads to the `prettier` that the project has installed.
+// `bun fmt` hands a file that needs a plugin of Prettier to the `prettier` that the project has installed.
 // Prettier reads the configuration file itself, so what it has for the plugin counts. The other side says which file that is.
 
 const FORMAT_WITH_PRETTIER = 30;
 
 // `error.message` of what `prettier.format` has thrown.
 const MESSAGE_OF_PRETTIER = "7";
+const NO_PARSER = "8";
+// The `error.message` of an error that Prettier's command line stops at.
+const INVALID = "9";
+// The two checks of `--debug-check`.
+const UNSTABLE = "A";
+const CHANGED = "B";
 
 // By the directory that it is looked for from: the package, or `null` if it is not installed.
 const prettierPackages = new Map();
@@ -26,31 +32,68 @@ function prettierFrom(directory) {
   return found;
 }
 
+// Prettier tries `./name` before the package. Bun finds `name.json` and `name/index.js` that way, Node.js doesn't.
+function packageBeforeLookalike(plugin) {
+  try {
+    const path = nodePath.resolve(plugin);
+    return Bun.resolveSync(path, cwd) === path ? plugin : Bun.resolveSync(plugin, cwd);
+  } catch {
+    return plugin;
+  }
+}
+
 // `getOptionsForFile` of Prettier's command line, and `format`. The message: the length of what follows as JSON, that, the text.
 // The JSON: `path`, or `null` for text that has no file name, `config`: the configuration file, or `null`, `usesConfig`: not `--no-config`, `editorconfig`, `flags`: the options
-// that the command line sets, `precedence`: `--config-precedence`, `looksAtStdin`: the text is standard input, with `--check` or
-// `--list-different`.
+// that the command line sets, `overrides`: those that `[[fmt.overrides]]` sets, `precedence`: `--config-precedence`,
+// `looksAtStdin`: the text is standard input, with `--check` or `--list-different`, `printsStdin`: without them,
+// `debugCheck`: `--debug-check`.
 async function formatWithPrettier() {
   const headLength = messageWords(1)[0];
-  const { path, config, usesConfig, editorconfig, flags, precedence, looksAtStdin } = JSON.parse(
-    messageText(4, 4 + headLength),
-  );
+  const how = JSON.parse(messageText(4, 4 + headLength));
+  const { path, config, usesConfig, editorconfig, precedence, looksAtStdin, printsStdin } = how;
+  const flags = { ...how.flags, ...how.overrides };
+  // `Infinity` isn't JSON.
+  for (const name of ["printWidth", "tabWidth", "cursorOffset", "rangeStart", "rangeEnd"]) {
+    if (name in flags) flags[name] = Number(flags[name]);
+  }
   const text = messageText(4 + headLength);
   const prettier = prettierFrom(cwd);
   if (prettier === null) return NOT_INSTALLED;
   // As Prettier's command line has them, which plugins see.
   const filepath = path === null ? undefined : nativePath(path, nodePath);
-  const configFile = config === null ? undefined : nativePath(config, nodePath);
-  const ofFiles = usesConfig ? await prettier.resolveConfig(filepath, { config: configFile, editorconfig }) : null;
+  // Without a file, Prettier looks for one, and runs what the other side has refused. Its own `package.json` sets nothing.
+  const configFile =
+    config === null
+      ? createRequire(nodePath.join(cwd, "noop.js")).resolve("prettier/package.json")
+      : nativePath(config, nodePath);
+  let ofFiles = usesConfig ? await prettier.resolveConfig(filepath, { config: configFile, editorconfig }) : null;
+  if (config === null && Object.keys(ofFiles ?? {}).length === 0) ofFiles = null;
   let options = { ...ofFiles, ...flags };
   if (precedence === "file-override") options = { ...flags, ...ofFiles };
   if (precedence === "prefer-file") options = ofFiles ?? flags;
+  options = { ...options, filepath, plugins: options.plugins?.map(packageBeforeLookalike) };
   try {
-    return DONE + (await prettier.format(text, { ...options, filepath }));
+    if (how.debugCheck && !looksAtStdin) {
+      const formatted = await prettier.format(text, options);
+      if (formatted !== (await prettier.format(formatted, options))) return UNSTABLE;
+      const tree = async it => JSON.stringify((await prettier.__debug.parse(it, options, { massage: true })).ast);
+      return (await tree(text)) === (await tree(formatted)) ? DONE + formatted : CHANGED;
+    }
+    if (printsStdin && options.cursorOffset >= 0) {
+      const { formatted, cursorOffset } = await prettier.formatWithCursor(text, options);
+      process.stderr.write(cursorOffset + "\n");
+      return DONE + formatted;
+    }
+    return DONE + (await prettier.format(text, options));
   } catch (error) {
-    if (!looksAtStdin) throw error;
+    if (!error?.loc && /^Invalid \S+ value\./.test(error?.message)) return INVALID + error.message;
     // As `listDifferent` of Prettier's command line shows it.
-    return MESSAGE_OF_PRETTIER + error.message;
+    if (looksAtStdin) return MESSAGE_OF_PRETTIER + error.message;
+    // In Prettier 2, only the class has the name. In 2.3, `$1` follows.
+    const name = String(error?.constructor?.name);
+    if (name.startsWith("UndefinedParserError")) return NO_PARSER;
+    if (name.startsWith("ConfigError")) return INVALID + error.message;
+    throw error;
   }
 }
 

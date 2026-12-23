@@ -95,6 +95,14 @@ pub(crate) fn is_file(path: &[u8]) -> bool {
     kind(path) == Some(Kind::File)
 }
 
+/// True for a pipe or a socket, which can only be read once.
+pub(crate) fn is_stream(path: &[u8]) -> bool {
+    bun_sys::stat(&to_syscall_path(path)).is_ok_and(|it| {
+        let kind = bun_sys::kind_from_mode(it.st_mode as _);
+        matches!(kind, EntryKind::NamedPipe | EntryKind::UnixDomainSocket)
+    })
+}
+
 fn too_large() -> bun_sys::Error {
     bun_sys::Error::from_code(bun_sys::E::EFBIG, bun_sys::Tag::read)
 }

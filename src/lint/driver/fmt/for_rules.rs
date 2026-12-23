@@ -281,6 +281,11 @@ impl<'e> ForRules<'e> {
         let names = (&Interner::new_in(&names) as &dyn Intern, &names);
         let formatted = format(path, request.text, &resolved, names, &mut scratch, false);
         self.scratches.lock().push(scratch);
+        if (configs.not_installed_for_code((&scope, Some(path)), &resolved.options, request.text))
+            .is_some_and(|it| it.is_empty())
+        {
+            return Err(Reason::Plugin);
+        }
         // Asking Tailwind means spawning a process, which takes about a second. `bun fmt` does that once for all files.
         // Here it would happen for every file with a class that no earlier file had.
         if (resolved.options.tailwind.as_deref()).is_some_and(Tailwind::has_missed) {

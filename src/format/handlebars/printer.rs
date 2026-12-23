@@ -343,7 +343,7 @@ impl<'a> Printer<'a> {
                 return None;
             }
             let language = &raw[front_matter.explicit_language.0..front_matter.explicit_language.1];
-            let kind = Language::of(language, raw);
+            let kind = Language::of(language, raw, self.options);
             let value =
                 strings::trim_js_whitespace_start(&raw[front_matter.value.0..front_matter.value.1]);
             let value = match crate::front_matter::trim_end_to_last_line(value) {

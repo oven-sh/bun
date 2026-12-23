@@ -1,5 +1,7 @@
 //! Front matter at the start of style sheets, Markdown and HTML: Prettier's `src/main/front-matter/parse.js`.
 
+use crate::FormatOptions;
+
 /// `---`, a language, lines, `---`. The ranges are offsets into the text that starts with it.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct FrontMatter {
@@ -17,14 +19,19 @@ pub(crate) enum Language {
 }
 
 impl Language {
-    /// The language of the front matter `raw`, which has `explicit` after its opening delimiter.
-    pub(crate) fn of(explicit: &[u8], raw: &[u8]) -> Option<Language> {
-        match explicit {
+    /// The language of the front matter `raw`, which has `explicit` after its opening delimiter. TOML takes a plugin, so
+    /// it's noted in `options`.
+    pub(crate) fn of(explicit: &[u8], raw: &[u8], options: &FormatOptions) -> Option<Language> {
+        let language = match explicit {
             b"toml" => Some(Language::Toml),
             b"" if raw.starts_with(b"+++") => Some(Language::Toml),
             b"yaml" | b"" => Some(Language::Yaml),
             _ => None,
+        };
+        if language == Some(Language::Toml) {
+            options.note_language(b"toml");
         }
+        language
     }
 }
 

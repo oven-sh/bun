@@ -1567,13 +1567,18 @@ devTest("a hot update links a module that a save made an import() of a module, w
     `,
   },
   async test(dev) {
+    // The client prints the error of the update.
     await using c = await dev.client("/", { errors: [] });
     await c.expectMessage("app chart Apple");
     await dev.write(
       "app.js",
-      `import("./chart.js").then(it => console.log("lazy " + it.chart)); import.meta.hot.accept();`,
+      `
+        import("./chart.js").then(it => console.log("lazy " + it.chart), error => console.log("caught " + error.message));
+        import.meta.hot.accept();
+      `,
     );
     await c.expectMessage("lazy chart Apple");
+    // The update fails, so the page loads again.
     await c.expectReload(async () => {
       await dev.write(
         "chart.js",
@@ -1581,7 +1586,7 @@ devTest("a hot update links a module that a save made an import() of a module, w
         { errors: null },
       );
     });
-    await c.expectErrorOverlay([noExport("lib.js", "b", "chart.js")]);
+    await c.expectMessage(`caught No matching export in "lib.js" for import "b" (imported by "chart.js")`);
   },
 });
 
@@ -1626,7 +1631,9 @@ devTest("server: a module in a top-level await loads when a second save gives th
       import { a, b } from "./lib";
       console.log("slow waits");
       await new Promise(resolve => (globalThis.release = resolve));
-      export const text = () => a + b;
+      globalThis.open = (globalThis.open ?? 0) + 1;
+      import.meta.hot.dispose(() => { globalThis.open--; });
+      export const text = () => a + b + " open: " + globalThis.open;
     `,
     "routes/index.ts": `
       import { text } from "../slow";
@@ -1648,7 +1655,7 @@ devTest("server: a module in a top-level await loads when a second save gives th
     // The body ran with the exports from before the saves, so the loader runs it again.
     await dev.output.waitForLine(/slow waits/);
     await dev.fetch("/release").equals("released a");
-    expect(await (await response).text()).toBe("loaded ab");
+    expect(await (await response).text()).toBe("loaded ab open: 1");
   },
 });
 
@@ -1668,5 +1675,86 @@ devTest("a hot update reaches both import statements of a file when one has a ty
     await c.expectMessage("app 11");
     await dev.write("data.json", `{ "version": 2 }`);
     await c.expectMessage("accepted 22");
+  },
+});
+
+devTest("server: a route fails while a module below it imports an export that a later save adds", {
+  framework: minimalFramework,
+  files: {
+    "lib.ts": `export const a = "a";`,
+    "part.ts": `
+      import { a } from "./lib";
+      export const text = () => a;
+    `,
+    "routes/index.ts": `
+      import { text } from "../part";
+      export default () => new Response(text());
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("a");
+    await dev.write("part.ts", `import { a, b } from "./lib"; export const text = () => a + b;`);
+    await dev.output.waitForLine(/No matching export in "lib\.ts" for import "b" \(imported by "part\.ts"\)/);
+    // Not the text of the code before the save.
+    expect((await dev.fetch("/")).status).toBe(500);
+    await dev.write("lib.ts", `export const a = "a"; export const b = "b";`);
+    await dev.fetch("/").equals("ab");
+  },
+});
+
+devTest("import() of a module with an import that has no export gives a promise that rejects", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["app.js"] }),
+    "lib.js": `export const a = "Apple";`,
+    "part.js": `
+      import { a, b } from "./lib.js";
+      export const text = a + b;
+    `,
+    "app.js": `
+      import("./part.js").catch(error => console.log("caught " + error.message));
+      console.log("started");
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("started", `caught No matching export in "lib.js" for import "b" (imported by "part.js")`);
+  },
+});
+
+devTest("server: a module that waits for an import is not instantiated again when the bundle gets other modules", {
+  framework: minimalFramework,
+  files: {
+    "db.ts": `
+      console.log("db waits");
+      await new Promise(resolve => (globalThis.release = resolve));
+    `,
+    "handlers.ts": `
+      import { getItems } from "./store";
+      export const handlers = [getItems];
+    `,
+    "store.ts": `
+      import { handlers } from "./handlers";
+      import "./db";
+      const items = ["item"];
+      export function getItems() { return items; }
+      export { handlers };
+    `,
+    "routes/index.ts": `
+      import { handlers } from "../store";
+      export default () => new Response("items: " + handlers[0]());
+    `,
+    "extra.ts": `export const extra = "extra";`,
+    "routes/release.ts": `
+      import { extra } from "../extra";
+      export default () => (globalThis.release(), new Response("released " + extra));
+    `,
+  },
+  async test(dev) {
+    const response = fetch(new URL("/", dev.baseUrl));
+    await dev.output.waitForLine(/db waits/);
+    // The first request for this route gives the server its modules.
+    await dev.fetch("/release").equals("released extra");
+    // `handlers.ts` has the function of the instance of `store.ts` that the loader made before the wait.
+    expect(await (await response).text()).toBe("items: item");
   },
 });

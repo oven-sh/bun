@@ -263,6 +263,28 @@ rewriter.on("div", {
 });
 ```
 
+### Raw Text Elements
+
+HTMLRewriter reads the contents of these HTML elements as text, not as markup: `<script>`, `<style>`, `<textarea>`, `<title>`, `<noscript>`, `<iframe>`, `<xmp>`, `<noembed>`, `<noframes>` and `<plaintext>`. A tag inside one of these elements is part of the text, so no `element` handler runs for it. A browser reads these elements the same way. The exception is `<noscript>`: where scripting is off, a browser reads its contents as markup.
+
+`removeAndKeepContent()` removes the start tag and the end tag, and Bun writes the contents as they are. After the call, the text of one of these elements is no longer inside the element, and a browser reads the tags in the text as markup:
+
+```ts
+const rewriter = new HTMLRewriter().on("textarea", {
+  element(el) {
+    el.removeAndKeepContent();
+  },
+});
+
+rewriter.transform("<textarea><img src=x onerror=run()></textarea>");
+// "<img src=x onerror=run()>"
+// A browser creates the <img> element and calls run().
+```
+
+An assignment to `tagName` renames the start tag and the end tag, and Bun does not read the contents again. A handler that runs `el.tagName = "div"` on the same `<textarea>` produces `<div><img src=x onerror=run()></div>`, and a browser creates the same `<img>` element. In the other direction, a `<div>` that you rename to `textarea` shows its child elements as text.
+
+If your handler calls `removeAndKeepContent()` on every element that is not on an allowlist, call `remove()` on these ten elements in that handler. `remove()` removes the contents too.
+
 ### Text Operations
 
 Text chunks represent portions of text content and report their position in the text node:

@@ -70,7 +70,18 @@ declare namespace HTMLRewriterTypes {
   }
 
   interface Element {
-    /** The tag name in lowercase (e.g. "div", "span") */
+    /**
+     * The tag name in lowercase (e.g. "div", "span").
+     *
+     * An assignment renames the start tag and the end tag. Bun does not read
+     * the contents again, so give the element a name whose contents an HTML
+     * parser reads the same way. If you rename a `<script>`, `<style>`,
+     * `<textarea>`, `<title>` or another element whose contents are text
+     * to a name such as `div`, a browser reads the tags in that text as
+     * markup. {@link removeAndKeepContent} lists these elements. If you
+     * rename a `<div>` to `textarea`, a browser reads its child elements
+     * as text.
+     */
     tagName: string;
     /** Iterator for the element's attributes */
     readonly attributes: IterableIterator<[string, string]>;
@@ -106,7 +117,21 @@ declare namespace HTMLRewriterTypes {
     replace(content: Content, options?: ContentOptions): Element;
     /** Remove this element and its contents */
     remove(): Element;
-    /** Remove this element but keep its contents */
+    /**
+     * Remove the start tag and the end tag of this element, and keep its
+     * contents. Bun writes the contents as they are.
+     *
+     * HTMLRewriter reads the contents of these HTML elements as text, not as
+     * markup: `<script>`, `<style>`, `<textarea>`, `<title>`, `<noscript>`,
+     * `<iframe>`, `<xmp>`, `<noembed>`, `<noframes>` and `<plaintext>`. No
+     * `element` handler runs for a tag in that text. After this call the
+     * text is no longer inside the element, and a browser reads the tags in
+     * it as markup: `<textarea><img src=x onerror=run()></textarea>` becomes
+     * `<img src=x onerror=run()>`, and the browser calls `run()`.
+     *
+     * If your handler calls this method on every element that is not on an
+     * allowlist, call {@link remove} on these ten elements in that handler.
+     */
     removeAndKeepContent(): Element;
     /** Set the inner content of this element */
     setInnerContent(content: Content, options?: ContentOptions): Element;

@@ -360,10 +360,10 @@ impl HasAutoFlusher for JSValkeyClient {
     unsafe fn on_auto_flush(this: *mut Self) -> bool {
         // SAFETY: unregistered before `this` is freed.
         let this = unsafe { RefPtr::init_ref(this) };
-        let has_more = this.client.with_mut(Client::batch);
+        this.client.with_mut(Client::batch);
         this.flush();
-        this.auto_flusher.registered.set(has_more);
-        has_more
+        this.auto_flusher.registered.set(false);
+        false
     }
 }
 
@@ -884,7 +884,7 @@ impl JSValkeyClient {
     }
 
     fn send_next_command(&self) {
-        if self.client.with_mut(Client::advance) {
+        if self.client.get().batch_is_due() {
             AutoFlusher::register_deferred_microtask_with_type(self, self.vm);
         }
         self.flush();

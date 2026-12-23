@@ -133,13 +133,14 @@ impl Driver {
     }
 
     fn advance(&mut self) {
-        self.batch_is_due |= self.client.advance();
+        self.batch_is_due |= self.client.batch_is_due();
         self.flush();
     }
 
     fn checkpoint(&mut self) {
         if self.batch_is_due {
-            self.batch_is_due = self.client.batch();
+            self.batch_is_due = false;
+            self.client.batch();
             self.flush();
         }
     }
@@ -309,13 +310,18 @@ mod lifecycle {
         Closed,
     ];
 
-    /// With two commands waiting wherever they can.
+    /// With two commands waiting wherever they can. Once connected, the second waits for the reply to the first.
     fn reach(state: State) -> Driver {
-        let mut it = Driver::new(database(1));
+        let mut it = Driver::new(Config {
+            enable_auto_pipelining: false,
+            ..database(1)
+        });
         if state != Idle {
             it.dial();
-            it.send("WATCH a");
-            it.send("WATCH b");
+        }
+        if state != Idle && state != Ready {
+            it.send("GET a");
+            it.send("GET b");
         }
         match state {
             Idle | Dialing => {}
@@ -328,14 +334,16 @@ mod lifecycle {
                 it.start();
                 it.read(HELLO);
                 it.read("+OK\r\n");
+                it.send("GET a");
+                it.send("GET b");
             }
             EndingPolicy => it.client.dial_failed(),
             EndingRequested => drop(it.client.close()),
             EndingFinal => {
                 it.fail();
                 it.client.connect();
-                it.send("WATCH c");
-                it.send("WATCH d");
+                it.send("GET c");
+                it.send("GET d");
             }
             EndingFailed => it.fail(),
             Backoff => it.lost(),
@@ -499,7 +507,7 @@ mod lifecycle {
     }
 
     #[test]
-    fn a_command_waits_behind_the_queue_or_is_refused() {
+    fn a_command_waits_for_the_connection_or_is_refused() {
         let send = |it: &mut Driver| {
             it.send("GET k");
             it.batch_is_due = true;
@@ -509,6 +517,7 @@ mod lifecycle {
         check(
             send,
             &[
+                (Ready, "write GET b GET k", Ready),
                 (
                     EndingFailed,
                     "refuse #3: Connection has failed",
@@ -817,7 +826,8 @@ mod lifecycle {
         it.read(HELLO);
         it.send("GET k");
         it.read("+OK\r\n");
-        it.send("WATCH k");
+        it.send("GET k");
+        it.checkpoint();
         assert_eq!(
             it.take(),
             [
@@ -826,7 +836,7 @@ mod lifecycle {
                 "ignored",
                 "refuse #2: Connection is closed and offline queue is disabled",
                 "connected map of 1",
-                "write WATCH k",
+                "write GET k",
             ]
         );
     }
@@ -1145,6 +1155,7 @@ mod selected_database {
             it.start();
             it.read(&"+OK\r\n".repeat(1 + config as usize));
             it.send("SELECT 5");
+            it.checkpoint();
             it.read("+OK\r\n");
             it.lost();
             it.dial();
@@ -1173,7 +1184,8 @@ mod pipeline {
         let mut it = Driver::connected(Config::default());
         let long = [b'x'; 10];
         let args: [&[u8]; 2] = [b"", &long];
-        assert!(it.client.send(b"INFO", &args, Reply::Value, 1) == Sent::Buffered);
+        assert!(it.client.send(b"INFO", &args, Reply::Value, 1) == Sent::Batched);
+        it.client.batch();
         assert_eq!(
             it.client.output(),
             b"*3\r\n$4\r\nINFO\r\n$0\r\n\r\n$10\r\nxxxxxxxxxx\r\n"
@@ -1181,24 +1193,77 @@ mod pipeline {
     }
 
     #[test]
-    fn a_command_that_travels_alone_waits_for_what_is_in_flight() {
-        let mut it = Driver::connected(Config::default());
-        for command in ["MULTI", "SET a 1", "SET b 2", "EXEC", "GET a"] {
-            it.send(command);
+    fn no_name_waits_for_the_replies_ahead_of_it() {
+        let names = [
+            "AUTH",
+            "EXEC",
+            "INFO",
+            "QUIT",
+            "MULTI",
+            "WATCH",
+            "SCRIPT",
+            "SELECT",
+            "CLUSTER",
+            "DISCARD",
+            "UNWATCH",
+            "PIPELINE",
+            "SUBSCRIBE",
+            "PSUBSCRIBE",
+            "SSUBSCRIBE",
+            "UNSUBSCRIBE",
+            "PUNSUBSCRIBE",
+            "SUNSUBSCRIBE",
+        ];
+        for name in names {
+            for name in [name.to_string(), name.to_ascii_lowercase()] {
+                let mut it = Driver::connected(Config::default());
+                for command in ["PING", &name, "PING"] {
+                    it.send(command);
+                }
+                it.checkpoint();
+                assert_eq!(it.take(), [format!("write PING {name} PING")]);
+            }
         }
+    }
+
+    #[test]
+    fn transactions_share_a_write() {
+        let rows: [&[&str]; 4] = [
+            &["MULTI", "SET a 1", "SET b 2", "EXEC", "GET a"],
+            &["MULTI", "SET a 1", "EXEC", "MULTI", "SET b 2", "EXEC"],
+            &["GET a", "MULTI", "SET a 1", "DISCARD", "GET a"],
+            &["WATCH a", "MULTI", "SELECT 1", "EXEC", "UNWATCH"],
+        ];
+        for commands in rows {
+            let mut it = Driver::connected(Config::default());
+            for command in commands {
+                it.send(command);
+            }
+            it.checkpoint();
+            assert_eq!(it.take(), [format!("write {}", commands.join(" "))]);
+        }
+    }
+
+    #[test]
+    fn a_transaction_in_one_write_is_tracked_by_its_replies() {
+        let mut it = Driver::connected(Config::default());
+        it.send("MULTI");
+        it.send("SET a 1");
+        it.send_as("GET a", Reply::Buffer);
+        it.send("EXEC");
+        it.send("GET a");
         it.checkpoint();
-        it.read("+OK\r\n+QUEUED\r\n");
-        it.read("+QUEUED\r\n");
+        it.read("+OK\r\n+QUEUED\r\n+QUEUED\r\n");
+        it.read("*2\r\n+OK\r\n$1\r\n1\r\n$1\r\n1\r\n");
         assert_eq!(
             it.take(),
             [
-                "write MULTI",
-                "write SET a 1 SET b 2",
+                "write MULTI SET a 1 GET a EXEC GET a",
                 "resolve #1 OK",
                 "resolve #2 QUEUED",
-                "resolve #3 QUEUED",
-                "write EXEC",
-                "write GET a",
+                "resolve #3 QUEUED as buffer",
+                "resolve #4 as OKValue 1Buffer",
+                "resolve #5 1",
             ]
         );
     }
@@ -1209,14 +1274,14 @@ mod pipeline {
             enable_auto_pipelining: false,
             ..Config::default()
         });
-        for command in ["GET a", "GET b", "GET c"] {
+        for command in ["MULTI", "SET a 1", "EXEC", "GET a"] {
             it.send(command);
         }
         it.checkpoint();
-        it.read("+A\r\n");
+        it.read("+OK\r\n");
         assert_eq!(
             it.take(),
-            ["write GET a", "resolve #1 A", "write GET b GET c"]
+            ["write MULTI", "resolve #1 OK", "write SET a 1 EXEC GET a"]
         );
     }
 
@@ -1225,6 +1290,7 @@ mod pipeline {
         let mut it = Driver::connected(Config::default());
         it.window = 4;
         it.send("MULTI");
+        it.checkpoint();
         assert_eq!(it.client.buffered_amount(), 11);
         it.window = usize::MAX;
         it.log.clear();
@@ -1297,6 +1363,7 @@ mod pipeline {
         it.lost();
         it.handshake();
         it.send("EXEC");
+        it.checkpoint();
         it.read(THREE);
         assert!(it.take().pop().unwrap().ends_with('?'));
     }
@@ -1386,16 +1453,29 @@ mod pipeline {
     #[test]
     fn a_lost_connection_keeps_the_queue_and_nothing_else() {
         let mut it = Driver::connected(Config::default());
-        it.send("MULTI");
-        it.send("WATCH a");
-        it.read("+O");
+        for command in ["MULTI", "SET a 1", "EXEC"] {
+            it.send(command);
+        }
+        it.checkpoint();
+        it.read("+OK\r\n+Q");
+        it.send("GET a");
         it.lost();
-        assert_eq!(it.take(), ["write MULTI", "retry in 50 [1]"]);
+        assert_eq!(
+            it.take(),
+            [
+                "write MULTI SET a 1 EXEC",
+                "resolve #1 OK",
+                "retry in 50 [2, 3]"
+            ]
+        );
         assert_eq!(it.client.buffered_amount(), 0);
         it.dial();
         it.start();
         it.read(HELLO);
-        assert_eq!(it.log.last().unwrap(), "write WATCH a");
+        assert_eq!(
+            it.take(),
+            ["write HELLO 3", "connected map of 1", "write GET a"]
+        );
     }
 }
 
@@ -1405,6 +1485,7 @@ mod subscriptions {
     fn subscriber() -> Driver {
         let mut it = Driver::connected(Config::default());
         it.send("SUBSCRIBE a");
+        it.checkpoint();
         it.read(&push("subscribe", "a"));
         it.log.clear();
         it
@@ -1416,6 +1497,7 @@ mod subscriptions {
         it.send("SUBSCRIBE a b");
         it.send("UNSUBSCRIBE a");
         it.send("PING");
+        it.checkpoint();
         for channel in ["a", "b"] {
             it.read(&push("subscribe", channel));
         }
@@ -1423,15 +1505,45 @@ mod subscriptions {
         assert_eq!(
             it.take(),
             [
-                "write SUBSCRIBE a b",
+                "write SUBSCRIBE a b UNSUBSCRIBE a PING",
                 "subscribed #1",
-                "write UNSUBSCRIBE a",
-                "write PING",
                 "ignored",
                 "unsubscribed #2",
                 "resolve #3 PONG",
             ]
         );
+    }
+
+    #[test]
+    fn an_acknowledgement_comes_after_the_replies_ahead_of_its_request() {
+        let kinds = [
+            ("SUBSCRIBE", "subscribed #2"),
+            ("UNSUBSCRIBE", "unsubscribed #2"),
+            ("PSUBSCRIBE", "subscribed #2 >psubscribe a"),
+            ("PUNSUBSCRIBE", "unsubscribed #2 >punsubscribe a"),
+            ("SSUBSCRIBE", "subscribed #2 >ssubscribe a"),
+            ("SUNSUBSCRIBE", "unsubscribed #2 >sunsubscribe a"),
+        ];
+        for (name, acked) in kinds {
+            let ack = push(&name.to_ascii_lowercase(), "a");
+            for name in [name.to_string(), name.to_ascii_lowercase()] {
+                let mut it = Driver::connected(Config::default());
+                for command in ["PING", &format!("{name} a"), "PING"] {
+                    it.send(command);
+                }
+                it.checkpoint();
+                it.read(&format!("+1\r\n{ack}+3\r\n"));
+                assert_eq!(
+                    it.take(),
+                    [
+                        &format!("write PING {name} a PING"),
+                        "resolve #1 1",
+                        acked,
+                        "resolve #3 3",
+                    ]
+                );
+            }
+        }
     }
 
     #[test]
@@ -1490,6 +1602,7 @@ mod subscriptions {
     fn inside_a_transaction_a_plain_reply_answers() {
         let mut it = Driver::connected(Config::default());
         it.send("SUBSCRIBE a b");
+        it.checkpoint();
         it.read("+QUEUED\r\n");
         assert_eq!(it.log.last().unwrap(), "resolve #1 QUEUED");
     }
@@ -1563,6 +1676,8 @@ mod subscriptions {
     enum Step {
         Send(&'static str),
         Subscribe(&'static str),
+        /// As `Subscribe`, but the next step comes before the batch.
+        Queue(&'static str),
         Unsubscribe(&'static str),
         /// `unsubscribe(channel, listener)`, for a channel that keeps another.
         Remove(&'static str, u32),
@@ -1588,7 +1703,7 @@ mod subscriptions {
         for step in steps {
             match *step {
                 Send(command) => it.send(command),
-                Subscribe(channels) => {
+                Subscribe(channels) | Queue(channels) => {
                     it.sent += 1;
                     for name in names(channels) {
                         it.listeners.entry(name).or_default().push(it.sent);
@@ -1633,8 +1748,10 @@ mod subscriptions {
                     it.read(HELLO);
                 }
             }
-            it.advance();
-            it.checkpoint();
+            if !matches!(step, Queue(_)) {
+                it.advance();
+                it.checkpoint();
+            }
         }
         it
     }
@@ -1845,19 +1962,12 @@ mod subscriptions {
             ),
             (
                 "dropped, one still queued",
-                &[Subscribe("a"), Subscribe("a b"), Lost],
+                &[Subscribe("a"), Queue("a b"), Lost],
                 "a[2] b[2]",
             ),
             (
                 "dropped twice",
-                &[
-                    Subscribe("a"),
-                    Subscribe("a"),
-                    Subscribe("a"),
-                    Lost,
-                    Redial,
-                    Lost,
-                ],
+                &[Subscribe("a"), Queue("a"), Lost, Redial, Queue("a"), Lost],
                 "a[3]",
             ),
             (
@@ -2113,6 +2223,31 @@ mod subscriptions {
                 "a subscribe is queued",
                 &[Subscribe("a c"), Redial, A, B, A],
                 &[CONNECTED, WRITE, "write SUBSCRIBE a c", "subscribed #2"],
+            ),
+            (
+                "a subscribe is sent during it",
+                &[Redial, Subscribe("c"), A, B, Ack("subscribe", "c", 3)],
+                &[CONNECTED, WRITE, "write SUBSCRIBE c", "subscribed #2"],
+            ),
+            (
+                "a transaction is sent during it",
+                &[
+                    Redial,
+                    Send("MULTI"),
+                    Send("EXEC"),
+                    A,
+                    B,
+                    Read("+OK"),
+                    Read("*0"),
+                ],
+                &[
+                    CONNECTED,
+                    WRITE,
+                    "write MULTI",
+                    "write EXEC",
+                    "resolve #2 OK",
+                    "resolve #3 ?",
+                ],
             ),
             (
                 "only a queued listener is left",

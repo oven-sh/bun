@@ -100,30 +100,6 @@ bun_core::comptime_string_map! {
     };
 }
 
-bun_core::comptime_string_set! {
-    static AUTO_PIPELINE_DISALLOWED_COMMANDS = {
-        b"AUTH",
-        b"EXEC",
-        b"INFO",
-        b"QUIT",
-        b"MULTI",
-        b"WATCH",
-        b"SCRIPT",
-        b"SELECT",
-        b"CLUSTER",
-        b"DISCARD",
-        b"UNWATCH",
-        b"PIPELINE",
-        b"SUBSCRIBE",
-        b"PSUBSCRIBE",
-        b"UNSUBSCRIBE",
-    };
-}
-
-pub(crate) fn can_pipeline(name: &[u8]) -> bool {
-    !AUTO_PIPELINE_DISALLOWED_COMMANDS.contains(name)
-}
-
 /// Appends the command as a RESP array, growing `out` at most once.
 pub(crate) fn encode<A: AsRef<[u8]>>(name: &[u8], args: &[A], out: &mut Vec<u8>) {
     let bulk_lens: usize = args.iter().map(|arg| bulk_len(arg.as_ref())).sum();

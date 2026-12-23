@@ -299,6 +299,17 @@ The client automatically pipelines commands, improving performance by sending mu
 const [infoResult, listResult] = await Promise.all([redis.get("user:1:name"), redis.get("user:2:email")]);
 ```
 
+Commands issued in the same tick share one write, in the order of the calls. This holds for every command, so a transaction takes one round trip:
+
+```ts redis.ts icon="/icons/typescript.svg"
+const [, , , results] = await Promise.all([
+  redis.send("MULTI", []),
+  redis.set("a", "1"),
+  redis.set("b", "2"),
+  redis.send("EXEC", []),
+]);
+```
+
 To disable automatic pipelining, set the `enableAutoPipelining` option to `false`:
 
 ```ts redis.ts icon="/icons/typescript.svg"
@@ -376,24 +387,6 @@ Special handling for specific commands:
 - `EXISTS` returns a boolean instead of a number (1 becomes true, 0 becomes false)
 - `SISMEMBER` returns a boolean (1 becomes true, 0 becomes false)
 
-The following commands disable automatic pipelining:
-
-- `AUTH`
-- `INFO`
-- `QUIT`
-- `EXEC`
-- `MULTI`
-- `WATCH`
-- `SCRIPT`
-- `SELECT`
-- `CLUSTER`
-- `DISCARD`
-- `UNWATCH`
-- `PIPELINE`
-- `SUBSCRIBE`
-- `PSUBSCRIBE`
-- `UNSUBSCRIBE`
-
 ---
 
 ## Connection Options
@@ -447,8 +440,9 @@ When a connection is lost, the client automatically attempts to reconnect with e
 4. While disconnected, the client:
    - Queues commands if `enableOfflineQueue` is true (default)
    - Rejects commands immediately if `enableOfflineQueue` is false
-5. A timeout or a busy server counts as one retry. After one, the retries keep the process alive only for a command, a subscription or a handler. Errors such as `WRONGPASS` end the retries
-6. The client returns to the database of its last successful `SELECT`, also after `close()` and `connect()`. It forgets that database at `RESET` and when the server refuses it
+5. The client rejects the commands that it had already written, and sends the ones still in the queue on the next connection. A transaction issued in one tick is rejected as a whole
+6. A timeout or a busy server counts as one retry. After one, the retries keep the process alive only for a command, a subscription or a handler. Errors such as `WRONGPASS` end the retries
+7. The client returns to the database of its last successful `SELECT`, also after `close()` and `connect()`. It forgets that database at `RESET` and when the server refuses it
 
 ---
 

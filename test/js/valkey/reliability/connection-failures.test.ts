@@ -479,12 +479,13 @@ describe("Valkey: Auto-Reconnect In-Flight Commands", () => {
 
   test("with autoReconnect off, a TLS session that breaks fails the queued commands with the TLS reason too", async () => {
     await using server = await serverThatBreaksTls();
-    const client = new RedisClient(server.url, { tls: { ca: tlsCert.cert }, autoReconnect: false });
+    const options = { tls: { ca: tlsCert.cert }, autoReconnect: false, enableAutoPipelining: false };
+    const client = new RedisClient(server.url, options);
     try {
       const onclose = mock();
       client.onclose = onclose;
       await client.connect();
-      // INFO is never pipelined: it waits in the queue for the reply to GET.
+      // Without auto-pipelining, INFO waits in the queue for the reply to GET.
       const pending = [client.get("lost"), client.send("INFO", [])];
       expect({
         outcomes: await Promise.all(pending.map(command => command.catch(codeAndMessage))),
@@ -3209,5 +3210,162 @@ describe("Valkey: Offline Queue", () => {
       client.close();
       await stub.close();
     }
+  });
+});
+
+describe.concurrent("Valkey: Auto-Pipelining", () => {
+  // Answers each read as a whole, the way a server does inside and outside MULTI. `reads` has, for each
+  // connection, the commands that each read completed. A read with DROP in it ends the connection unanswered.
+  async function recordingServer() {
+    const reads: string[][][] = [];
+    const server = net.createServer(socket => {
+      const connection: string[][] = [];
+      reads.push(connection);
+      const state = { buffer: Buffer.alloc(0) };
+      let queued: number | undefined;
+      socket.on("error", () => {});
+      socket.on("data", chunk => {
+        state.buffer = Buffer.concat([state.buffer, chunk]);
+        const commands = readCommands(state);
+        if (commands.length === 0) return;
+        connection.push(commands.map(command => command.join(" ")));
+        if (commands.some(([name]) => name === "DROP")) return void socket.destroy();
+        let replies = "";
+        for (const [name, channel] of commands) {
+          if (name === "EXEC" && queued === undefined) {
+            replies += "-ERR EXEC without MULTI\r\n";
+          } else if (name === "EXEC") {
+            replies += `*${queued}\r\n${"+OK\r\n".repeat(queued)}`;
+            queued = undefined;
+          } else if (name === "DISCARD") {
+            replies += "+OK\r\n";
+            queued = undefined;
+          } else if (queued !== undefined) {
+            replies += "+QUEUED\r\n";
+            queued += 1;
+          } else if (name === "SUBSCRIBE") {
+            replies += `>3\r\n$9\r\nsubscribe\r\n$${channel.length}\r\n${channel}\r\n:1\r\n`;
+          } else {
+            replies += "+OK\r\n";
+            if (name === "MULTI") queued = 0;
+          }
+        }
+        socket.write(replies);
+      });
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const host = `127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+    return { server, reads, host, [Symbol.dispose]: () => void server.close() };
+  }
+  const send = (client: RedisClient, command: string) => {
+    const [name, ...args] = command.split(" ");
+    return client.send(name, args).catch(e => `${e.code}: ${e.message}`);
+  };
+  const CLOSED = "ERR_REDIS_CONNECTION_CLOSED: Connection closed";
+
+  test.each([
+    {
+      name: "a transaction",
+      commands: ["MULTI", "SET a 1", "SET b 2", "EXEC", "GET a"],
+      replies: ["OK", "QUEUED", "QUEUED", ["OK", "OK"], "OK"],
+    },
+    {
+      name: "two transactions",
+      commands: ["MULTI", "SET a 1", "EXEC", "MULTI", "SET b 2", "EXEC"],
+      replies: ["OK", "QUEUED", ["OK"], "OK", "QUEUED", ["OK"]],
+    },
+    {
+      name: "a discarded transaction",
+      commands: ["GET a", "MULTI", "SET a 1", "DISCARD", "GET a"],
+      replies: ["OK", "OK", "QUEUED", "OK", "OK"],
+    },
+    {
+      name: "a watched transaction",
+      commands: ["WATCH a", "MULTI", "SET a 1", "EXEC", "UNWATCH"],
+      replies: ["OK", "OK", "QUEUED", ["OK"], "OK"],
+    },
+    {
+      name: "every other command that waited by name",
+      commands: ["GET a", "AUTH u p", "INFO", "SCRIPT FLUSH", "SELECT 0", "CLUSTER INFO", "PIPELINE", "QUIT", "GET b"],
+      replies: Array(9).fill("OK"),
+    },
+  ])("$name in one tick is one write", async ({ commands, replies }) => {
+    using fake = await recordingServer();
+    const client = new RedisClient(`redis://${fake.host}`);
+    try {
+      await client.connect();
+      const pending = commands.map(command => send(client, command));
+      expect({ replies: await Promise.all(pending), reads: fake.reads }).toEqual({
+        replies,
+        reads: [[["HELLO 3"], commands]],
+      });
+    } finally {
+      client.close();
+    }
+  });
+
+  test("get(), select() and subscribe() in one tick are one write", async () => {
+    using fake = await recordingServer();
+    const client = new RedisClient(`redis://${fake.host}`);
+    try {
+      await client.connect();
+      const pending = [client.get("a"), client.select(0), client.subscribe("c", () => {}), client.get("b")];
+      expect({ replies: await Promise.all(pending), reads: fake.reads }).toEqual({
+        replies: ["OK", "OK", 1, "OK"],
+        reads: [[["HELLO 3"], ["GET a", "SELECT 0", "SUBSCRIBE c", "GET b"]]],
+      });
+    } finally {
+      client.close();
+    }
+  });
+
+  test("without auto-pipelining, a transaction waits for the reply to MULTI and no other", async () => {
+    using fake = await recordingServer();
+    const client = new RedisClient(`redis://${fake.host}`, { enableAutoPipelining: false });
+    try {
+      await client.connect();
+      // The tick that connects sends what is queued in it.
+      await new Promise(resolve => setImmediate(resolve));
+      const pending = ["MULTI", "SET a 1", "EXEC", "GET a"].map(command => send(client, command));
+      expect({ replies: await Promise.all(pending), reads: fake.reads }).toEqual({
+        replies: ["OK", "QUEUED", ["OK"], "OK"],
+        reads: [[["HELLO 3"], ["MULTI"], ["SET a 1", "EXEC", "GET a"]]],
+      });
+    } finally {
+      client.close();
+    }
+  });
+
+  test("a connection lost under a transaction rejects all of it, and the next connection gets none of it", async () => {
+    using fake = await recordingServer();
+    const client = new RedisClient(`redis://${fake.host}`);
+    try {
+      await client.connect();
+      const commands = ["MULTI", "SET a 1", "DROP", "EXEC", "GET a"];
+      const outcomes = await Promise.all(commands.map(command => send(client, command)));
+      await client.send("PING", []);
+      expect({ outcomes, reads: fake.reads }).toEqual({
+        outcomes: Array(5).fill(CLOSED),
+        reads: [
+          [["HELLO 3"], commands],
+          [["HELLO 3"], ["PING"]],
+        ],
+      });
+    } finally {
+      client.close();
+    }
+  });
+
+  test.each(["GET", "INFO"])("close() in the tick of %s rejects it unwritten", async name => {
+    using fake = await recordingServer();
+    const closed = once(fake.server, "connection").then(([socket]) => once(socket, "close"));
+    const client = new RedisClient(`redis://${fake.host}`);
+    await client.connect();
+    const pending = send(client, name);
+    client.close();
+    expect(await pending).toBe(CLOSED);
+    await closed;
+    expect(fake.reads).toEqual([[["HELLO 3"]]]);
   });
 });

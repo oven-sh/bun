@@ -1,0 +1,2 @@
+"laid stub stub" | "laid mocked mocked": with --aot, a mock of a loaded file still replaces no name that the file re-exports from a file that was mocked before it was loaded (see runner-suites.known.txt)
+"f stub" | "f mocked": the same

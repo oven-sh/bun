@@ -43,7 +43,10 @@ impl Pass for StringlyError<'_> {
             let name = world.field(id).map_or("", |it| world.str(it.name));
             types.is_of_failure(id) || words(name).iter().any(|it| it == "message" || it == "msg")
         };
-        let messages = Messages::new(&types, has_message);
+        let is_logged = |id| self.0.logged_messages.matches(&world.field_path(id));
+        let mut messages = Messages::new(&types, |it| has_message(it) || is_logged(it));
+        let is_shown = |it: &Slot, _: &mut _| matches!(*it, Slot::Field(it) if is_logged(it));
+        let out_of_logs = Vec::from_iter(messages.next.extract_if(is_shown));
         let held = messages.reach(
             messages.written.iter().chain(&messages.of_errors).copied(),
             4,
@@ -60,10 +63,17 @@ impl Pass for StringlyError<'_> {
                     .into(),
             });
         };
-        let is_reported =
-            |it: &Func| (it.inputs.iter().chain([&it.output])).any(|&it| fails_with_text(it));
+        let is_closure = |it: &Func| world.def(it.def).kind == DefKind::Closure;
+        let is_reported = |it: &Func| {
+            fails_with_text(it.output)
+                || !is_closure(it) && it.inputs.iter().any(|&it| fails_with_text(it))
+        };
+        let around = |it| std::iter::successors(world.func(it), |it| world.func(it.parent?));
         for func in world.funcs().filter(|it| world.is_member(it.def)) {
             let (info, name) = (world.def(func.def), world.name(func.def));
+            if is_closure(func) && is_reported(func) && !around(func.def).skip(1).any(is_reported) {
+                report(info.span, "this fails with a message".into(), None);
+            }
             if !matches!(info.kind, DefKind::Fn | DefKind::Method)
                 || (func.implements.and_then(|it| world.func(it))).is_some_and(is_reported)
                 || world.path(func.def).split("::").skip(1).eq(["main"])
@@ -127,13 +137,13 @@ impl Pass for StringlyError<'_> {
             }
         }
         for (slot, written) in &held {
-            let around = |it| std::iter::successors(world.func(it), |it| world.func(it.parent?));
             if let Slot::Err(func, at) = *slot
-                && !around(func).last().is_some_and(is_reported)
+                && !around(func).any(is_reported)
             {
                 report(at, "this fails with a message".into(), Some(written));
             }
         }
+        messages.next.extend(out_of_logs);
         let fields = held.iter().filter(|it| matches!(it.0, Slot::Field(_)));
         let fields = fields.map(|(&slot, &at)| (slot, Way::Along, at));
         let of_failures = messages.reach(messages.of_errors.iter().copied().chain(fields), 1);

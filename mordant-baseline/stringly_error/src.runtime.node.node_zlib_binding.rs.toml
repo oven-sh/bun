@@ -1,2 +1,0 @@
-[bun_runtime]
-"stringly_error:src/runtime/node/node_zlib_binding.rs" = 2

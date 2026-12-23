@@ -1,2 +1,0 @@
-[bun_valkey]
-"stringly_error:src/valkey/client.rs" = 2

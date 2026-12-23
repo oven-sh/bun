@@ -327,9 +327,12 @@ function request(name, call, callback) {
   // Only a thread can find a pipe in the place of a Blob's file.
   require("./loop").inThread(finish, $sys.fileJob, name === "readPart" ? "awaitPart" : name, file, other, a, b, c, d);
 }
+const closeUnclaimed = fd => $sys.closeDescriptor(fd);
 function start(name, call, resolve, reject, key) {
   // Its error then has the name that was tried.
   if (key === "mkdtemp") call.a = true;
+  resolve = $unlessDisposed(resolve, key === "open" ? closeUnclaimed : undefined);
+  reject = $unlessDisposed(reject);
   request(name, call, reply => {
     if (call.views) releaseViews(call);
     const errno = reply.pop();
@@ -486,7 +489,10 @@ for (const [key, syscall, ask] of [
     if (!found) return slowly(...args);
     $sys.fileIsDone();
     return new Promise((resolve, reject) =>
-      deliver(typeof found === "number" ? () => reject(plainError(found, syscall, path)) : resolve, found),
+      deliver(
+        $unlessDisposed(typeof found === "number" ? () => reject(plainError(found, syscall, path)) : resolve),
+        found,
+      ),
     );
   };
 }

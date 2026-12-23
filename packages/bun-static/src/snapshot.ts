@@ -30,7 +30,7 @@ import {
   TWINS,
   USES_HASHES,
 } from "./library";
-import { COMMON_JS_ENTRY } from "./loader";
+import { COMMON_JS_ENTRY, READS_DISK, runsScripts } from "./loader";
 import { declarationsOf, makerOf, WATCH_FUNCTION } from "./made";
 import { mayName, renamedFor } from "./open/eval";
 import { stackMender, UNWRITTEN, type Origins } from "./origins";
@@ -183,7 +183,7 @@ const SPELLINGS = {
   closing: /preventExtensions|\.seal\b/,
   keptArguments: /(return|=) arguments[;,]/,
   uncaught: /uncaughtException/i,
-  unhandled: /unhandledRejection/,
+  unhandled: /unhandledRejection|\bModuleGraph\b/,
   emitterOptions:
     /captureRejections|defaultMaxListeners|errorMonitor|prototype\.(setM|_m)axListeners|\bsetMaxListeners\([^,)]+\)(?<!\.setMaxListeners\([^,)]+\))|(events|Emitter)\d*\.setMaxListeners|"warning"/,
   weak: /\bnew (\w+\.)?(WeakRef|FinalizationRegistry)\b/,
@@ -200,14 +200,14 @@ const SPELLINGS = {
     runsWebAssembly(text),
   wasm: runsWebAssembly,
   nativeCode: /"bun:ffi"|\bBun\.FFI\b|\bdlopen\b|(?<!(With\(|[=!]== )")\.node["`]/,
-  moduleGraphs: /\bModuleGraph\b/,
+  moduleGraphs: (text: ProgramText) => text.has(/\bModuleGraph\b/) || text.has(READS_DISK),
   sendsJSON: (text: ProgramText) => text.has(/\bResponse\.json\b/) && !text.has("rawJSON"),
   stack: /\.stack\b(?!\.(push|pop|length)\b|\[)|\bstack\d* \} = (new |e)/,
   stackKey: /"stack"/,
   frameNames:
     /\bstack\b.{0,9}\.(split|match|replace|includes)\(|\.(exec|test)\(.*\bstack\)|prepareStackTrace|getCallSites/i,
   errorPlace: /\.(line|column|sourceURL)\b/,
-  hooksTraces: /prepare|StackTrace\b(?<!captureStackTrace)/,
+  hooksTraces: (text: ProgramText) => text.has(/prepare|StackTrace\b(?<!captureStackTrace)/) || text.has(READS_DISK),
   embedded: (text: ProgramText) =>
     text.has(/"(file:\/\/)?\/\$bunfs\/|\bargv(\[1\]|\.(at|slice)\(1\b)/) ||
     // Without looking ahead, this would take quadratic time on a long line of arrays.
@@ -222,7 +222,7 @@ const SPELLINGS = {
   listsHidden: /getOwnProperty(Names|Descriptors)|ownKeys/,
   showsHidden: /showHidden\b(?!: (false|!1))|%o|inspect\d*\(.{1,200}?, (true|!0)[,)]/,
   returnThis: /"return this"/,
-  context: /"(node:)?(async_hooks|domain)"/,
+  context: /"(node:)?(async_hooks|domain)"|\bModuleGraph\b/,
   tickHooks: (text: ProgramText) => text.own.has(/\bcreateHook\b/),
   importsStreams: new RegExp(RegExp.escape(IMPORTS_STREAMS)),
   loadsStreams: (text: ProgramText) => text.own.has(LOADS_STREAMS),
@@ -688,6 +688,7 @@ export class Snapshot {
   parts?: SnapshotOptions["parts"];
   /** The program may add to or change the global variables. */
   seesGlobalObject: boolean;
+  runsScripts: boolean;
   /** Accessors for those that the system library has. */
   suppliedGlobals = new Map<string, PropertyDescriptor>();
   /** Functions that run the code of another, which tells them apart by its callee. */
@@ -748,7 +749,9 @@ export class Snapshot {
       open ? override([read(...PRELUDE, ...OPEN_PRELUDE), spelled, top]) : read(...PRELUDE) + spelled
     ).replace(/\$\$(?=[a-z])/g, HIDDEN);
     const prelude = load(preludeSource, true, open);
+    this.runsScripts = runsScripts(source);
     this.seesGlobalObject =
+      source.includes(READS_DISK) ||
       /\b(globalThis|global|self|eval|Function\(|__evalIn|use sloppy|runInThisContext|useFakeTimers)|^\s*([A-Z]\w+|console|fetch|set[TI]\w+) = /m.test(
         source,
       );

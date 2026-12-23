@@ -85,6 +85,7 @@
 #include "BunModuleSource.h"
 #include "BunPlugin.h"
 #include "BunProcess.h"
+#include "BunStaticTierLikeness.h"
 #include "BunSecureContextCache.h"
 #include "NodeV8.h"
 #include "GeneratedGlobalScope.h"
@@ -1883,6 +1884,7 @@ JSC_DEFINE_CUSTOM_SETTER(errorConstructorPrepareStackTraceSetter,
     } else {
         thisObject->m_errorConstructorPrepareStackTraceValue.set(vm, thisObject, value);
     }
+    Bun__StaticTier__noteStore(thisObject->errorConstructor(), property);
 
     return true;
 }
@@ -1911,15 +1913,17 @@ JSC_DEFINE_CUSTOM_GETTER(globalOnError, (JSC::JSGlobalObject * lexicalGlobalObje
     return JSValue::encode(JSGlobalScope::onerror(globalObjectForEventHandler(lexicalGlobalObject, thisValue)));
 }
 
-JSC_DEFINE_CUSTOM_SETTER(setGlobalOnMessage, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName))
+JSC_DEFINE_CUSTOM_SETTER(setGlobalOnMessage, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName property))
 {
     JSGlobalScope::setOnmessage(globalObjectForEventHandler(lexicalGlobalObject, thisValue), JSValue::decode(value));
+    Bun__StaticTier__noteStore(defaultGlobalObject(lexicalGlobalObject)->globalThis(), property);
     return true;
 }
 
-JSC_DEFINE_CUSTOM_SETTER(setGlobalOnError, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName))
+JSC_DEFINE_CUSTOM_SETTER(setGlobalOnError, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName property))
 {
     JSGlobalScope::setOnerror(globalObjectForEventHandler(lexicalGlobalObject, thisValue), JSValue::decode(value));
+    Bun__StaticTier__noteStore(defaultGlobalObject(lexicalGlobalObject)->globalThis(), property);
     return true;
 }
 
@@ -4497,6 +4501,8 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
         Bun::willRequire(globalObject, moduleNameValue, JSC::AOT::LoadKind::Import);
         if (scope.exception()) [[unlikely]]
             return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
+        Bun__StaticTier__noteImport(key.string());
+        RETURN_IF_EXCEPTION(scope, nullptr);
         JSC::AOT::ModuleRequesterScope requesterScope(globalObject, Bun::requesterForUncompiledImportCall(sourceOriginStringHolder));
         JSC::JSPromise* imported = Bun::importCompiledModule(globalObject, key.string(), parameters.get(), referrerAsyncOrder);
         if (scope.exception()) [[unlikely]]
@@ -4590,6 +4596,8 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     if (Bun::hasCompiledModules() && !Bun::moduleGraphOfLoader(globalObject, loader)) [[unlikely]] {
         // The loader keeps parameters of the type alone for an import() without attributes, and fetches with them where a require() takes over a load in flight.
         bool hasImportAttributes = parameters && (parameters->type() != ScriptFetchParameters::Type::JavaScript || !parameters->attributes().isEmpty());
+        Bun__StaticTier__noteImport(moduleKey);
+        RETURN_IF_EXCEPTION(scope, nullptr);
         JSC::AOT::ModuleRequesterScope requesterScope(globalObject, Bun::requesterForImporter(referrer));
         JSC::JSPromise* compiled = Bun::compiledModuleSource(static_cast<Zig::GlobalObject*>(globalObject), moduleKey, hasImportAttributes ? parameters.get() : nullptr, referrer);
         RETURN_IF_EXCEPTION(scope, nullptr);

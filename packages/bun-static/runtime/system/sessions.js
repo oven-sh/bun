@@ -231,7 +231,8 @@ class H2FrameParser {
     if (this.#willFlush) return;
     this.#willFlush = true;
     if (flushing.push(this) > 1) return;
-    if (!this.#isDirect && !passesInRow++) setImmediate(() => (passesInRow = 0)).unref();
+    if (!this.#isDirect && !passesInRow++)
+      $prelude.outsideContexts(() => setImmediate(() => (passesInRow = 0)).unref());
     (this.#isDirect || passesInRow < 3 ? afterJobs : setImmediate)(H2FrameParser.#endPass);
   }
   static #endPass() {

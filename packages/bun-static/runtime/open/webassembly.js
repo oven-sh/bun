@@ -655,6 +655,7 @@ const getExports = Object.getOwnPropertyDescriptor(INSTANCE, "exports").get;
 /** The engine would compile on another thread. */
 const inLaterTurn = (reject, step) =>
   SYSTEM.soon(() => {
+    if (isInDisposedGraph()) return;
     try {
       step();
     } catch (error) {

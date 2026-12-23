@@ -108,7 +108,7 @@ const moveHandler = (target, entry) => false;
 const addAbortAlgorithm = (signal, f) => false;
 const removeAbortAlgorithm = (signal, f) => false;
 function makeRealTarget() {
-  moveListeners(this, engine("new", EventTarget));
+  inGraphOf(this, target => moveListeners(target, engine("new", EventTarget)));
 }
 const capturesIn = options => !!($is(options, "object") ? options.capture : options);
 /** The latest is mostly the first to go. */
@@ -175,9 +175,17 @@ function dispatchInEngine(event, entries, capturing, bubbling) {
 const Phase = { TO_COME: -1, OVER: 0, UNDER_WAY: 1 };
 /** Undefined for the face of the global one. */
 const realTarget = target => (isProxy(target) ? undefined : realOf(target));
+const hasGraphs = () => __mentions.moduleGraphs && engineLeads && $c_host_has_graphs();
+// Only the system library knows about Bun.ModuleGraph.
+const isInDisposedGraph = () => false;
+function joinGraph(target) {}
+function dispatchInGraph(target, event, some) {}
+const inGraphOf = (target, f) => f(target);
 /** To all of its listeners, unless some are given. */
 function dispatch(target, event, some) {
   "use shared";
+  const inOtherGraph = hasGraphs() ? dispatchInGraph(target, event) : undefined;
+  if (inOtherGraph !== undefined) return !!inOtherGraph;
   const state = event.$$event;
   // Only the global target has one. A listener cannot get it as its receiver.
   const face = target.$$face;
@@ -226,6 +234,7 @@ provideClass(
     if (($runtimeOnly(), !new.target)) return forward(EventTarget, undefined);
     this.$$listeners = [];
     this.$$makeReal = makeRealTarget;
+    if (hasGraphs()) joinGraph(this);
   },
   {
     addEventListener(type, callback, options = undefined) {
@@ -392,10 +401,10 @@ function abortSignal(signal, reason) {
   announceAbort(signal);
 }
 function makeRealSignal() {
-  controllerInEngine(this);
+  inGraphOf(this, controllerInEngine);
 }
 function makeRealController() {
-  return adoptReal(controllerInEngine(this.$$signal), this);
+  return adoptReal(inGraphOf(this.$$signal, controllerInEngine), this);
 }
 function newSignal(aborted, reason) {
   "use shared";
@@ -406,6 +415,7 @@ function newSignal(aborted, reason) {
     aborted,
     reason,
   ];
+  if (hasGraphs()) joinGraph(signal);
   return signal;
 }
 /** The default is a DOMException, which only the engine has. */

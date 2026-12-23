@@ -4,7 +4,8 @@
 /** For each name, pairs of a subscriber of the engine and the one that stands for it. */
 const followers = new Map();
 function onChannelChange(method, name, given, transform) {
-  const channel = require("node:diagnostics_channel").channel(name);
+  require("node:diagnostics_channel");
+  const channel = $prelude.hooks.channelNamed(name);
   if (method.endsWith("Store")) return void channel[method](given, transform);
   const list = followers.getOrInsert(name, []);
   if (method === "subscribe") {

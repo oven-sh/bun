@@ -25,6 +25,7 @@ import {
   literalOf,
   memberOf,
   NeedsBundler,
+  setsRequire,
   type File,
   type Import,
   type Request,
@@ -350,6 +351,9 @@ class ModuleLinker {
     if (isDeferred && target.format !== "host") return `__importDeferred(${n}, ${this.#namespaceGetter(target)})`;
     if (this.#forms.has(target))
       return kind === "import" ? `__importForm(${n}, ${this.#gated(file)})` : `__loadForm(${n}, ${self()})`;
+    // As Bun's printer has it. A computed name gives a namespace.
+    if (kind === "import" && name === "bun" && target.format === "host")
+      return "globalThis.Promise.resolve(globalThis.Bun)";
     if (kind === "import")
       return (
         target.format !== "host" && `__loadLater(${n}, ${this.#gated(file)}).then(${this.#namespaceGetter(target)})`
@@ -375,7 +379,7 @@ class ModuleLinker {
     const known = { ...metaOf(path), main: file === this.graph.entry };
     known.url += file.query;
     const resolve = `(name => __resolveURL(name, ${quote(path)}))`;
-    if (key === "require") this.#replace(file, n.parent, this.#given(file, key)!);
+    if (key === "require" || setsRequire(n)) this.#replace(file, n.parent, this.#given(file, "require")!);
     else if (Object.hasOwn(known, key)) this.#replace(file, n.parent, quote(known[key as "url"]));
     else if (key === "resolve" && n.parent.parent.arguments?.length === 1) this.#replace(file, n.parent, resolve);
     else if (!(key in import.meta) && file !== this.graph.entry) {
@@ -843,7 +847,8 @@ class ModuleLinker {
       const clauses = Array.from(members.get(file) ?? [], ([key, { name }]) =>
         key === "default" ? name : `{ ${key} as ${name} }`,
       );
-      if (namespaces.has(file)) clauses.push(`* as ${namespaces.get(file)!.name}`);
+      if (namespaces.has(file) && file.path === "bun") clauses.push(namespaces.get(file)!.name);
+      else if (namespaces.has(file)) clauses.push(`* as ${namespaces.get(file)!.name}`);
       for (const clause of clauses) this.#out.add(`import ${clause} from ${quote(file.path)};\n`);
     }
   }
@@ -974,7 +979,10 @@ class ModuleLinker {
       TWINS: hasRecords && this.#twins.size > 0,
       NESTS: this.graph.nesting.length > 0,
       CYCLES: this.graph.mayRunEntryInside,
-      MARKS: this.#required.values().some(isModule) || this.#forms.size > 0,
+      MARKS:
+        this.#required.values().some(isModule) ||
+        this.#forms.size > 0 ||
+        this.graph.files.some(file => /\.__esModule = (?<!exports.{14})|"__esModule"(?!, \{)/.test(file.text)),
     });
     for (const file of live) if (file.format === "cjs") origins.commonJS.add(shownPath(relative("", file.path)));
     return { origins, names: names.originalNames };

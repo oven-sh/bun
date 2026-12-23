@@ -247,7 +247,11 @@ function File(list, name, options = undefined) {
   const time = given?.lastModified;
   const number = time === undefined ? now() : +time;
   [part.name, part.isFile, part.lastModified] = [text, true, number === number ? number : 0];
-  return Reflect.construct(Blob, [OURS, part], new.target === File ? Blob : new.target);
+  return Reflect.construct(
+    Blob,
+    [OURS, part],
+    new.target === File || !$isObject(new.target.prototype) ? Blob : new.target,
+  );
 }
 const { now } = Date;
 const hasInstance = Function.prototype[Symbol.hasInstance];

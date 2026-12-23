@@ -89,7 +89,7 @@ function inBackground(callback, native, ...args) {
   for (let n = 0; n < args.length; n++) if ($isObject(args[n])) args[n] = $sys.bytesCopy(args[n]);
   const finish = result =>
     callback(typeof result === "number" ? $sys.callNumbered(native, ...$prelude.elementsOf(args)) : result);
-  require("./loop").inThread(finish, native, ...$prelude.elementsOf(args));
+  require("./loop").inThread($unlessDisposed(finish), native, ...$prelude.elementsOf(args));
 }
 
 let binding;

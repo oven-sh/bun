@@ -23,7 +23,7 @@ class Terminal {
       Object.keys(options).every(key => KEYS.includes(key)) &&
       typeof name === "string" &&
       /^[ -~]{0,128}$/.test(name);
-    const ends = isUsual && $sys.openTerminal(sizeOr(cols, 80), sizeOr(rows, 24));
+    const ends = isUsual && !$isInModuleGraph() && $sys.openTerminal(sizeOr(cols, 80), sizeOr(rows, 24));
     if (!ends) return constructInEngine(Terminal, new.target, [options], "Bun.Terminal");
     [this.#master, this.#slave, this.#callbacks] = [...ends, { data, exit, drain }];
     (this.#watch = new Watch(this.#master, events => this.#onEvents(events))).want(READABLE);

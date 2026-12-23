@@ -95,6 +95,26 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
     });
   });
 
+  test.each([
+    `import { setDefaultResultOrder } from "node:dns/promises";
+    import http from "node:http";`,
+    `const { setDefaultResultOrder } = await import("dns");
+    const { default: http } = await import("http");`,
+    `const { setDefaultResultOrder } = require("node:dns").promises;
+    const http = (require("node:https"), require("node:_http_agent"));`,
+  ])("a module from the disk sets defaults after %s", async imports => {
+    using directory = tempDir("bun-static-found", {
+      "other.js": `${imports} setDefaultResultOrder("ipv6first"); http.globalAgent = new http.Agent({ maxSockets: 7 });`,
+    });
+    const text = `import dns from "node:dns";
+      import http from "node:http";
+      await import(process.env.OTHER);
+      console.log(dns.getDefaultResultOrder(), http.get({ port: 1 }).on("error", () => {}).agent.maxSockets);`;
+    const flags = ["--without", "inference", "--allow-code-from-disk"];
+    const result = await printed(text, flags, `OTHER=${directory}/other.js`);
+    expect(result).toEqual({ stdout: "ipv6first 7\n", stderr: "", exitCode: 0 });
+  });
+
   test("the statistics of Bun.dns count the lookups of fetch and of a WebSocket", async () => {
     const text = `const server = Bun.serve({ port: 0, fetch: () => new Response() });
       const count = () => console.log(Bun.dns.getCacheStats().totalCount);

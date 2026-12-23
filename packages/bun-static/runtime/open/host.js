@@ -414,7 +414,7 @@ function serveObject(request, o, values) {
   "use shared";
   const [, name, value] = values;
   if (request === Op.TRACE) return o ? holdOwned() : traceTables();
-  if (request === Op.MIRROR) return o === "env" ? takeVariable(textOnly(name), value) : takeChange(o, values);
+  if (request === Op.MIRROR) return takeMirroredFields(o, values);
 
   if (!$is(o, "object")) return cannot("this request of the engine");
   if (o.$$handler === LONG_WRAPPER) return serveObject(request, withListedCharacters(o.$$target), values);
@@ -431,7 +431,27 @@ function serveObject(request, o, values) {
     case Op.ANCHOR:
       return void (o.$$anchor = name);
     case Op.LEND:
-      return lendGlobal(o, textOnly(name));
+      return typeof name === "string" && lendGlobal(o, textOnly(name));
+    case Op.SHARE:
+      if (name) return void (engineRunsScripts = true);
+      return (shareWithCode(), namesOfOwnModules());
+    case Op.OWN_VERSION:
+      return ownVersionAt(textOnly(name), textOnly(value), values[3]);
+    case Op.REPEAT: {
+      const module = ownVersionAt(textOnly(name), "") ?? (isWatched(o) && o);
+      return void (module && (values[3] ? module[value](...values.slice(4)) : (module[value] = values[4])));
+    }
+    case Op.CHANGED: {
+      const d = values.length > 4 ? descriptorAmong(values, 4) : undefined;
+      return takeChange(o, propertyKey(keyOnly(name)), numberOnly(value), values[3], d);
+    }
+    case Op.STREAM:
+      return takeStream(textOnly(name), value);
+    case Op.PASS_TIMER:
+      if (typeof name === "number") return namesStaticTimer(name, value);
+      return callTimerFunction(textOnly(name), ...argumentsAmong(values));
+    case Op.ACCEPT:
+      return acceptClasses(textOnly(name), textOnly(value));
     case Op.JSON:
       return __mentions.sendsJSON && originalStringify(o);
     case Op.FRAMES:
@@ -473,9 +493,13 @@ function serveObject(request, o, values) {
     case Op.DECORATIONS:
       return listDecorations(o);
   }
+  return !defineOwn(o, propertyKey(keyOnly(name)), descriptorAmong(values, 2));
+}
+function descriptorAmong(values, start) {
+  "use shared";
   const d = $create(null);
-  for (let n = 2; n < values.length; n += 2) d[values[n]] = values[n + 1];
-  return !defineOwn(o, propertyKey(keyOnly(name)), d);
+  for (let n = start; n < values.length; n += 2) d[values[n]] = values[n + 1];
+  return d;
 }
 /** These are frequent and have at most four values, so they take no list. */
 // prettier-ignore
@@ -571,7 +595,8 @@ function replayChanges() {
 let changesByName;
 let voidChanges = 0;
 function tellEngine(...change) {
-  return engineLeads ? engine(...change) : void keepChange($any(change));
+  if (!engineLeads) keepChange($any(change));
+  else if (!takenHolder || change[1] !== takenHolder || change[2] !== takenKey) return engine(...change);
 }
 const hasValue = d => !!d && $hasOwn(d, "value");
 function keepChange(change) {
@@ -631,12 +656,10 @@ const TWIN_STAND_INS = __twinStandIns;
 const changeMirrored = (o, key, d) => false;
 const isBeingMade = o => false;
 const takeMirrored = (o, key, d) => takeMember(o, key, d);
-function takeChange(o, values) {
+function takeMirroredFields(o, values) {
   "use shared";
   "use rare";
-  const d = $create(null);
-  for (let n = 2; n < values.length; n += 2) d[values[n]] = values[n + 1];
-  return takeMirrored(o, textOnly(values[1]), values.length > 2 ? d : undefined);
+  return takeMirrored(o, textOnly(values[1]), values.length > 2 ? descriptorAmong(values, 2) : undefined);
 }
 /** The built-in that is given a change which the engine's has had. */
 let followingBuiltin;
@@ -674,6 +697,15 @@ function changeBuiltin(o, key, d, old) {
   keepImport(o, key);
   keepOriginal(o, key, d);
   noteChange(o, key);
+  // Many programs set these for each error.
+  const isFrequent = engineLeads && o === Error && (key === "stackTraceLimit" || key === "prepareStackTrace");
+  if (
+    isFrequent &&
+    hasValue(d) &&
+    $c_dyn_keys(d, WITH_NAMES).length === 1 &&
+    tellEngine("changeAgain", o, key, d.value)
+  )
+    return;
   if (o !== followingBuiltin) tellEngine("change", o, key, d && fromDescriptor(d), old);
 }
 /** How often the program has set each of its global variables. The engine comes to ask for a busy one, and is told no more. */
@@ -690,12 +722,147 @@ function noteGlobal(o, key, d) {
   if (!engineLeads) tellEngine("change", o, key, plainly(undefined), undefined);
   return (tellEngine("followGlobal", o, key), true);
 }
-/** The global variables that evaluated code may set. Only the engine has them. */
+/** The member that the engine has changed, and need not be told of. */
+let takenHolder, takenKey;
+/** How often the engine has changed each global variable. */
+const engineStores = Object.create(null);
+/** Returns a Taken. After the first of those, static code need not hear of the next change. */
+function takeChange(o, key, how, old, given) {
+  "use shared";
+  "use rare";
+  const isGlobal = isBuiltin(o) && o.$$path === '["globalThis"]';
+  if (isExotic(o) || (isGlobal && $c_dyn_flags(o, key) < 0 && !isNamedGlobal(String(key)))) return Taken.NOT;
+  if (isLocked(o, key)) return (reportLocked(key), Taken.NOT);
+  settleMember(o, key);
+  if (!isBuiltin(o) && (how & 3) !== Former.ACCESSOR && hasValue(given) && hasOnlyGetter(o, key)) return Taken.NOT;
+  const isVariable = isGlobal && typeof key === "string" && !isNamedGlobal(key);
+  const d = isVariable ? given : memberAfter(o, key, how, old, given);
+  try {
+    refuseIfSealed(o, key, d);
+  } catch {
+    if (!isGlobal) engine("warnOfUnseen", `what other code has done to "${String(key)}" of a built-in`);
+    return Taken.NOT;
+  }
+  if (isVariable) globalStores[key] = 0;
+  try {
+    ((takenHolder = o), (takenKey = key));
+    d ? defineOwn(o, key, objectOnly(d)) : deleteProperty(o, key);
+  } finally {
+    takenHolder = takenKey = undefined;
+  }
+  if (!isVariable) return d === given ? Taken.AS_GIVEN : Taken.BACK;
+  engineStores[key] = numberOnly(engineStores[key] ?? 0) + 1;
+  return numberOnly(engineStores[key]) < BUSY_STORES || !lendGlobal(o, textOnly(key)) ? Taken.AS_GIVEN : Taken.NOT;
+}
+/** Of the program. The engine's module does not have it, or it would have refused a store. */
+function hasOnlyGetter(o, key) {
+  const pair = $c_dyn_flags(o, key) >= ACCESSOR && $c_dyn_own(o, key);
+  return !!pair?.[0] && !pair[1] && !pair[0].$$isStub && !$is(pair[0], "host") && !isLazyMember(pair[0]);
+}
+/** The tiers may have had different members. Code that puts back what the engine had then puts back what static code had. */
+function memberAfter(o, key, how, old, given) {
+  const [former, member] = [how & 3, heldMember(o, key)];
+  if (!$hasOwn(o, "$$overwritten")) o.$$overwritten = $create(null);
+  const all = o.$$overwritten;
+  if (!(how & Change.IS_REPEATED) && !isFormerMember(member, former, old, false)) {
+    const earlier = all[key]?.count === 8 ? all[key].earlier : all[key];
+    all[key] = { former, old, member, earlier, count: earlier ? earlier.count + 1 : 1 };
+  }
+  for (let it = all[key]; it; it = it.earlier) {
+    if (!isFormerMember(given, it.former, it.old, !!(how & Change.IS_ORIGINAL))) continue;
+    all[key] = it.earlier;
+    if (!hasValue(given) || !hasValue(it.member)) return it.member ?? given;
+    return { __proto__: null, ...given, value: it.member.value };
+  }
+  return given;
+}
+function isFormerMember(d, former, old, isOriginal) {
+  if (former === Former.LAZY) return isOriginal;
+  if (!d) return former === Former.ABSENT;
+  return former === Former.ACCESSOR ? !hasValue(d) && d.get === old : hasValue(d) && sameValueZero(d.value, old);
+}
+function callTimerFunction(name, ...args) {
+  "use shared";
+  "use rare";
+  const starts = name === "setTimeout" || name === "setInterval";
+  const number = starts ? numberOnly(engine("reserveTimer", timerCount + 1)) : 0;
+  if (number && number <= freshNumbers) timerCount = (number - 1) | 0;
+  const timer = $call(TIMER_FUNCTIONS[name] ?? engine("original", name), undefined, ...args);
+  if (starts && isOwnTimer(timer)) markTimer(timer, TimerIs.RESERVED, true);
+  return timer;
+}
+function namesStaticTimer(number, given) {
+  const timer = numberedTimers.get(number) ?? idleTimer(number);
+  return !!timer && (timerHas(timer, TimerIs.RESERVED) || given === timer || given === number || given === `${number}`);
+}
+const TIMER_FUNCTIONS = Object.fromEntries(TIMER_NAMES.split(" ").map(name => [name, HOST[name]]));
+/** The engine takes a built-in that it is sent for its own object. */
+const takeStream = (key, stream) => (key === "stdout" ? standardOutput : standardError);
+function acceptClasses(name, replaced) {
+  "use shared";
+  "use rare";
+  const module = ownModule(name);
+  const isCopy = o => $is(o, "object") && !isExotic(o) && !isBuiltin(o) && !$hasOwn(o, "$$twinAt");
+  if (!isCopy(module)) return;
+  for (const key of $c_dyn_keys(objectOnly(module), WITH_NAMES)) {
+    const C = $c_dyn_own(objectOnly(module), key);
+    if (key < "A" || key > "[" || typeof C !== "function" || !isCopy(C)) continue;
+    if ($c_dyn_flags(objectOnly(C), Symbol.hasInstance) >= 0) continue;
+    const value = function (o) {
+      if (isInstance(o, this)) return true;
+      return this === C && $is(o, "host") && !!engine("instanceof", o, engine("original", `${name}.${key}`));
+    };
+    defineOwn(objectOnly(C), Symbol.hasInstance, { __proto__: null, value, configurable: true });
+  }
+}
+/** Unlike "describe", it does not ask the engine what an accessor stands for. */
+function heldMember(o, key) {
+  const [flags, held] = [$c_dyn_flags(o, key), $c_dyn_own(o, key)];
+  if (flags < 0) return;
+  const d = $create(null);
+  ((d.enumerable = !(flags & UNLISTED)), (d.configurable = !(flags & PERMANENT)));
+  if (flags & ACCESSOR) ((d.get = held[0]), (d.set = held[1]));
+  else ((d.value = held), (d.writable = !(flags & READ_ONLY)));
+  return d;
+}
+/** It is too late to refuse the store. */
+function reportLocked(key) {
+  // Fake timers are stored regardless. See startFakeTimer.
+  const faked = ` ${TIMER_NAMES} now performance hrtime nextTick queueMicrotask `;
+  if (__mentions.testRunner && faked.includes(` ${String(key)} `)) return;
+  const message = `Cannot change ${String(key)} of a built-in object, because that is read-only in a compiled executable`;
+  engine("call", engine("original", "reportError"), undefined, new TypeError(message));
+}
+/** The built-in modules that are compiled with the program. */
+const OWN_MODULES = Object.create(null);
+const ownModule = name => OWN_MODULES[name];
+const namesOfOwnModules = () => ["", "node:events", ...Object.keys(OWN_MODULES)].join(" ");
+function ownVersionAt(module, path, standIn) {
+  let o = ownModule(module) ?? standIn;
+  for (const key of path.split(".")) if (key && o && !$is(o, "host")) o = o[key];
+  return $is(o, "host") ? undefined : o;
+}
+function putVariable(name, value) {
+  const variables = objectOnly(readEnvironment().$$target);
+  if (isExotic(variables)) return;
+  value === undefined ? deleteProperty(variables, propertyKey(name)) : (variables[name] = value);
+}
+/** Either tier may change the arguments in place. The engine follows a twin once it has seen that. */
+function shareWithCode() {
+  "use shared";
+  "use rare";
+  if ($c_dyn_flags(process, "argv") >= ACCESSOR && $c_dyn_own(process, "argv")[0] === ARGUMENTS_GETTER)
+    engine("set", process, "argv", process.argv);
+  for (const twin of twins) if (textOnly(twin.$$twinIn).endsWith("events")) engine("list", twin);
+}
+let engineRunsScripts = false;
+const ARGUMENTS_GETTER = Object.getOwnPropertyDescriptor(HOST.process, "argv").get;
+/** The global variables that the engine's code keeps setting. Only the engine has them. */
 const lentGlobals = Object.create(null);
 const isLent = (o, key) => isBuiltin(o) && key in lentGlobals && o.$$path === '["globalThis"]';
 function lendGlobal(global, name) {
   const isConstant = textOnly(global.$$folded).includes(`\n${name}\n`) || GLOBAL_NAMES.includes(` ${name} `);
-  if (!isConstant && !isBusyGlobal(global, name) && $c_dyn_remove(global, name)) lentGlobals[name] = true;
+  return !isConstant && !isBusyGlobal(global, name) && $c_dyn_remove(global, name) && (lentGlobals[name] = true);
 }
 const GLOBAL_NAMES = ` ${__globalNames} `;
 let globalNames;
@@ -705,7 +872,14 @@ const mayBeRemote = (o, key) =>
   (typeof key === "string" ? isNamedGlobal(key) || (engineLeads && !$c_host_lacks_global(key)) : engineLeads);
 function readGlobal(name) {
   "use shared";
-  return name in globalThis ? globalThis[name] : throwReferenceError(`${name} is not defined`);
+  if (name in globalThis) return globalThis[name];
+  const holder = holderOfGlobal(name);
+  return holder === globalThis ? throwReferenceError(`${name} is not defined`) : holder[name];
+}
+/** A script of node:vm may have declared it with let, const or class. */
+function holderOfGlobal(name) {
+  "use shared";
+  return (engineRunsScripts && engine("lexicalHolder", name)) || globalThis;
 }
 function sharedArguments(list) {
   if (__mentions.parsesArguments) tellEngine("set", process, "argv", list);
@@ -732,11 +906,6 @@ const watchedEnvironment = variables => (
   $c_dyn_set_prototype(variables, Object.prototype),
   newProxy(variables, ENVIRONMENT_HANDLER)
 );
-
-function takeVariable(name, value) {
-  const variables = readEnvironment().$$target;
-  value === undefined ? delete variables[name] : (variables[name] = textOnly(value));
-}
 
 /** Where the engine may change the variables at any time, static code has none of its own. */
 function shareEnvironment() {

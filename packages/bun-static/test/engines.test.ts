@@ -82,7 +82,8 @@ describe.skipIf(!hasTier)("an engine that build.ts has compiled", () => {
       // With -e, the built-in modules would be globals.
       await Bun.write(`${directory}/build.mjs`, code);
       expect(await run(`${directory}`, bunExe(), "build.mjs")).toMatchObject(SUCCESS);
-      return run(`${directory}`, `./${outfile}`);
+      // Both are started by the same name, which is in process.argv.
+      return run(`${directory}/${outfile.replace("/out", "")}`, "./out");
     }
     const expected = await outputOf("compiled/out");
     expect(await outputOf("copied/out", `${dist}`)).toEqual({ ...expected, ...SUCCESS });

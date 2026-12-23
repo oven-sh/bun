@@ -76,6 +76,16 @@ function knownModule(name) {
   $c_dyn_note_module(module);
   return (LOADED_MODULES[id] = module);
 }
+const ownModule = name => knownModule(name);
+const namesOfOwnModules = () =>
+  [...Object.keys(SYSTEM_MODULES), ...Object.keys(MODULES)].map(name => ` ${name} node:${name}`).join("");
+function takeStream(key, stream) {
+  const o = objectOnly(process);
+  if (suppliedPath(o, key) !== undefined) $c_dyn_put(o, key, stream, $c_dyn_flags(o, key) & (UNLISTED | PERMANENT));
+}
+function acceptClasses(name, key) {
+  if (SYSTEM_MODULES[name] !== undefined) SYSTEM_HOOKS.acceptClasses(knownModule(name), name, key);
+}
 /** A named import is read when it is first used, and must not see what the program has stored until then. */
 const keepExports = module => void (module.$$imports ??= presentExports(module));
 function presentExports(module) {
@@ -119,6 +129,11 @@ function importModule(name, options) {
 }
 /** The compiler fills in the names that Bun's modules export. */
 const EXPORTS = Object.create(null);
+function readQuietly(get) {
+  try {
+    get();
+  } catch {}
+}
 function namespaceOf(name, isFirst = false) {
   "use shared";
   const [module, id] = [knownModule(name), textOnly(name).replace("node:", "")];
@@ -129,10 +144,8 @@ function namespaceOf(name, isFirst = false) {
     : [...$c_dyn_keys(objectOnly(module), WITH_NAMES), "default"].sort();
   // The names are those of the build, which is no worker.
   if (id === "cluster" && module.isWorker && !keys.includes("worker")) (keys.push("worker"), keys.sort());
-  if (isFirst && module === process) {
-    for (const key of $c_dyn_keys(objectOnly(module), WITH_NAMES)) if (!keys.includes(key)) $push(keys, key);
-    keys.sort();
-  }
+  const added = isFirst ? $c_dyn_keys(objectOnly(module), WITH_NAMES).filter(key => !keys.includes(key)) : [];
+  if (added.length) (keys.push(...added), keys.sort());
   for (const key of keys) {
     // Reading a member may load more of the library, or start the engine.
     const get = () => {
@@ -140,6 +153,7 @@ function namespaceOf(name, isFirst = false) {
       return ($c_dyn_put(namespace, key, value, READ_ONLY | PERMANENT), value);
     };
     $c_dyn_put_accessor(namespace, key, get, undefined, PERMANENT);
+    if (added.includes(key)) readQuietly(get);
   }
   $c_dyn_put(namespace, Symbol.toStringTag, "Module", UNLISTED | READ_ONLY | PERMANENT);
   return ($c_dyn_close(namespace, 0), namespace);
@@ -155,11 +169,17 @@ function runImporter(name) {
 }
 /** The solver takes the result of "imported" for the original member. */
 const lastSynced = (module, key) => imported(module, key);
+function laterExports(module) {
+  const values = presentExports(module);
+  for (const key in module.$$imports)
+    if (!(key in values)) values[key] = $hasOwn(module, key) ? module[key] : undefined;
+  return values;
+}
 function syncExports() {
   for (const id in IS_IMPORTED) {
     const module = knownModule(id) ?? knownModule(`node:${id}`);
     if (!module) continue;
-    module.$$imports = isBuiltin(module) ? undefined : presentExports(objectOnly(module));
+    module.$$imports = isBuiltin(module) ? undefined : laterExports(objectOnly(module));
     const namespace = NAMESPACES[id];
     if (namespace)
       for (const key of $c_dyn_keys(objectOnly(namespace), WITH_NAMES))
@@ -174,12 +194,16 @@ function mirror(o, path) {
   [o.$$twinIn, o.$$mirrored] = [path, true];
   $c_dyn_watch(objectOnly(o));
 }
-/** The last of the members of prototypes that only the engine finds. Each has the one before. */
+/** The last of the members of prototypes that only the engine finds. Each has the one before. A string stands for the private symbol with that description, and has a getter. */
 let engineMembers;
 function memberForEngine(o, key) {
   for (let member = engineMembers; member; member = member.earlier)
-    for (let above = member.key === key && o; above; above = $prototypeOf(objectOnly(above)))
-      if (above === member.holder) return member.value;
+    for (
+      let above = typeof key === "symbol" && (member.key === key || member.key === key.description) && o;
+      above;
+      above = $prototypeOf(objectOnly(above))
+    )
+      if (above === member.holder) return member.key === key ? member.value : member.value(o);
 }
 /** What the program changes in the prototype of one of the library's interfaces also applies to the engine's instances. */
 function mirrorInterface(prototype, name) {
@@ -221,7 +245,7 @@ function runInOwnContext(job) {
   try {
     ($c_dyn_enter(undefined), (runningJob = job), job());
   } catch (error) {
-    ($c_dyn_enter(undefined), report(error));
+    ($c_dyn_enter(firstContextOf($c_dyn_context())), report(error));
   } finally {
     runningJob = undefined;
     $c_dyn_enter(outer);
@@ -284,6 +308,50 @@ const ENGINE_STORAGE = {};
 function engineFrameIn(context) {
   while (context && context.storage !== ENGINE_STORAGE) context = context.prev;
   return context?.value;
+}
+const askAboutFrame = (question, frame) =>
+  __mentions.moduleGraphs && frame && $c_host_has_graphs() ? engine("askAboutFrame", frame, question) : undefined;
+/** The Bun.ModuleGraph that a context is in, and the frame that has entered that. */
+const graphOf = context => askAboutFrame("ModuleGraphOfFrame", engineFrameIn(context));
+const graphFrameIn = context => askAboutFrame("ModuleGraphFrameOfFrame", engineFrameIn(context));
+const isDisposedFrame = frame => !!askAboutFrame("IsFrameOfStoppedModuleGraph", frame);
+/** The context that its graph was entered with, if any. */
+function firstContextOf(context) {
+  const frame = graphFrameIn(context);
+  return frame && contextFor(frame, undefined);
+}
+/** For what serves the whole program, and must not go with the graph that happens to need it first. */
+function outsideContexts(f) {
+  const context = $c_dyn_context();
+  try {
+    return ($c_dyn_enter(undefined), f());
+  } finally {
+    $c_dyn_enter(context);
+  }
+}
+const isInDisposedGraph = () => isDisposedFrame(engineFrameIn($c_dyn_context()));
+function isOfOtherGraph(timer) {
+  const own = graphOf($c_dyn_context());
+  return !!own && (graphOf(timer.$$timerContext) ?? own) !== own;
+}
+function joinGraph(target) {
+  const frame = graphFrameIn($c_dyn_context());
+  if (frame) target.$$graphFrame = frame;
+}
+/** The listeners run in the graph that has made the target. Gives undefined if that is the current one. */
+function dispatchInGraph(target, event, some) {
+  if (isDisposedFrame(target.$$graphFrame)) return !event.defaultPrevented;
+  if (!isInGraphOf(target)) return inGraphOf(target, () => dispatch(target, event, some));
+}
+const isInGraphOf = target => askAboutFrame("ModuleGraphOfFrame", target.$$graphFrame) === graphOf($c_dyn_context());
+function inGraphOf(target, f) {
+  if (isInGraphOf(target)) return f(target);
+  const outer = $c_dyn_context();
+  try {
+    return ($c_dyn_enter(contextFor(target.$$graphFrame, outer)), f(target));
+  } finally {
+    $c_dyn_enter(outer);
+  }
 }
 let hasMadeFrames = false;
 /** It has the engine's stores of the context that this one was made from. */
@@ -494,7 +562,7 @@ function runSomeJobs() {
   try {
     ((runningJob = undefined), $c_dyn_run_jobs(hasTicked ? 0 : 1));
   } catch (error) {
-    ($c_dyn_enter(undefined), report(error), $c_dyn_enter(undefined));
+    ($c_dyn_enter(firstContextOf($c_dyn_context())), report(error), $c_dyn_enter(undefined));
   }
 }
 function runUnannouncedJobs() {
@@ -1333,6 +1401,7 @@ const SYSTEM = {
   shareWithEngine: (o, key, value) => tellEngine("change", o, key, plainly(value), undefined),
   /** The engine's process.stdin, if it has made that. Otherwise it never will. */
   claimInput: () => tellEngine("claimInput", undefined, "stdin"),
+  expectHandles: () => tellEngine("expectHandles", !engineLeads, "handles"),
   /** The engine's Bun.stdin.stream(), if it has made that. Otherwise it will call the function for it. */
   lendInput: f => tellEngine("lendInput", f, "stdin"),
   mirror: (o, path) => mirror(o, path),
@@ -1360,10 +1429,17 @@ const SYSTEM = {
   crossesAs: (o, make) => makeSlot(o, make),
   /** That result, if there is one yet. */
   crossed: o => o.$$real,
+  isInBoth: o => $is(o, "host") || isBuiltin(o) || $hasOwn(o, "$$twinAt"),
   showToEngine: (holder, key, value) => void (engineMembers = { holder, key, value, earlier: engineMembers }),
   tellOfMask,
   trackContexts: () => void (tracksContexts ||= (engineLeads && engine("trackContexts"), true)),
-  isInGraph: () => __mentions.moduleGraphs && !!engineFrameIn($c_dyn_context()) && engine("isInGraph"),
+  engineFrameIn,
+  graphOf,
+  graphFrameIn,
+  firstContextOf,
+  outsideContexts,
+  isDisposedFrame,
+  contextFor,
   pollWith: poll => void ((SYSTEM_HOOKS.poll = poll), engineLeads && joinEngine()),
   /** Calls a function of one of the engine's modules, if and as soon as the engine starts. */
   callLater: (module, name, value) => tellEngine("callMember", module, name, value),

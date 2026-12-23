@@ -260,7 +260,7 @@ $provide("node:crypto.generateKeySync", cryptoFunction(generateKeySync));
 function generateKey(type, options, callback) {
   const key = typeof callback === "function" && generateKeySync(type, options);
   if (!key) return;
-  $prelude.soon(() => callback(null, key));
+  $prelude.soon($unlessDisposed(() => callback(null, key)));
   return DONE;
 }
 $provide("node:crypto.generateKey", cryptoFunction(generateKey));

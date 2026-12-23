@@ -1,5 +1,6 @@
 // How connections end, fail and shake hands again.
 import { spawn } from "node:child_process";
+import dns from "node:dns";
 import { once } from "node:events";
 import http from "node:http";
 import https from "node:https";
@@ -9,7 +10,7 @@ import tls from "node:tls";
 import { runInThisContext } from "node:vm";
 import Client from "ws";
 import constrained from "../../system/peers/constrained.json";
-import { key, leaf, middle } from "../../system/peers/network.json";
+import { key, leaf, middle, root } from "../../system/peers/network.json";
 import { renegotiating } from "../../system/peers/renegotiating.js";
 
 const log = (...values) => console.log(JSON.stringify(values));
@@ -38,7 +39,92 @@ function record(socket, ...names) {
   return closing(socket).then(() => events);
 }
 
+/** As code from the disk, this has the engine's modules. */
+const ofEngine = (module, rest, given) =>
+  runInThisContext(`given => process.getBuiltinModule("${module}").${rest}`)(given);
+const outcomeOf = request =>
+  new Promise(resolve =>
+    request.on("response", response => resolve(response.resume().statusCode)).on("error", ({ code }) => resolve(code)),
+  );
+
 const CASES = {
+  defaultsFromTheEngine() {
+    for (const [module, name, first, second] of [
+      [dns, "Servers", ["192.0.2.1"], ["192.0.2.2"]],
+      [dns, "DefaultResultOrder", "ipv6first", "ipv4first"],
+      [net, "DefaultAutoSelectFamily", false, true],
+      [net, "DefaultAutoSelectFamilyAttemptTimeout", 1, 700],
+    ]) {
+      const id = module === dns ? "dns" : "net";
+      (ofEngine(id, `set${name}(given)`, first), log(module["get" + name]()));
+      (module["set" + name](second), log(ofEngine(id, `get${name}()`)));
+    }
+    for (const [key, value] of Object.entries({ CIPHERS: "AES128-SHA", ECDH_CURVE: "P-256", MAX_VERSION: "TLSv1.2" }))
+      log(ofEngine("tls", `DEFAULT_${key} = given`, value), tls["DEFAULT_" + key]);
+    log(ofEngine("http", "maxHeaderSize = 2000"), http.maxHeaderSize);
+  },
+  defaultsBeforeTheEngine() {
+    (net.setDefaultAutoSelectFamily(false), (tls.DEFAULT_MIN_VERSION = "TLSv1"), (tls.DEFAULT_MIN_VERSION = "TLSv1.3"));
+    log(
+      ofEngine("net", "getDefaultAutoSelectFamily()"),
+      ofEngine("tls", "DEFAULT_MIN_VERSION"),
+      tls.DEFAULT_MIN_VERSION,
+    );
+  },
+  async trustFromTheEngine() {
+    const answer = (_, response) => response.setHeader("connection", "close").end();
+    const port = await listen(https.createServer({ ...identity, maxVersion: "TLSv1.2" }, answer));
+    const checks = { checkServerIdentity: nothing };
+    const attempt = async () =>
+      log(
+        await outcomeOf(https.get({ port, host, agent: false, ...checks })),
+        await fetch(`https://${host}:${port}`, { tls: checks }).then(
+          ({ status }) => status,
+          ({ code }) => code,
+        ),
+      );
+    await attempt();
+    for (const ca of [[root], [], [root]]) (ofEngine("tls", "setDefaultCACertificates(given)", ca), await attempt());
+    (ofEngine("tls", "DEFAULT_MIN_VERSION = 'TLSv1.3'"), await attempt());
+  },
+  trustFromAnIndirectModule: () => (ofEngine("https", "get"), CASES.trustFromTheEngine()),
+  async agentsFromTheEngine() {
+    const replace = runInThisContext(`id => {
+      const module = process.getBuiltinModule(id);
+      const first = module.globalAgent;
+      const lookup = (name, options, callback) => callback(Object.assign(new Error(), { code: "refused " + name }));
+      module.globalAgent = new module.Agent({ lookup });
+      return () => void (module.globalAgent = first);
+    }`);
+    for (const [id, module] of Object.entries({ http, https })) {
+      const [first, restore] = [module.globalAgent, replace(id)];
+      const attempt = () => outcomeOf(module.get({ host: "localhost", port: 1 }));
+      log(await attempt(), module.globalAgent === first, restore(), await attempt(), module.globalAgent === first);
+      log(await outcomeOf(ofEngine(id, "get(given)", { host: "localhost", port: 1 })));
+    }
+  },
+  async requestsThroughTheEngine() {
+    for (const [id, module] of Object.entries({ http, https })) {
+      const options = module === https ? identity : {};
+      const port = await listen(module.createServer(options, (request, response) => request.pipe(response)));
+      ofEngine(id, `globalAgent = new (process.getBuiltinModule("${id}").Agent)({ keepAlive: true })`);
+      for (const body of "ab") {
+        const request = module.request({ ...lax, port, method: "PUT" }).end(body);
+        const [response] = await once(request, "response");
+        log(`${await response.toArray()}`, request.reusedSocket);
+      }
+      ofEngine(id, "globalAgent.destroy()");
+    }
+  },
+  async restrictionsForTheEngine() {
+    for (const [id, module] of Object.entries({ http, https })) {
+      const lookup = (name, options, callback) => callback(Object.assign(new Error(), { code: "refused " + name }));
+      module.globalAgent = new module.Agent({ lookup });
+      log(await outcomeOf(ofEngine(id, "get(given)", { host: "localhost", port: 1 })));
+      module.request = module.get = () => "replaced";
+      log(ofEngine(id, "get({ port: 1 })") === "replaced", ofEngine(id, "request({ port: 1 })") === "replaced");
+    }
+  },
   limitOfParsers() {
     http.setMaxIdleHTTPParsers(7);
     log(runInThisContext("process.getBuiltinModule('_http_common').parsers.max"));

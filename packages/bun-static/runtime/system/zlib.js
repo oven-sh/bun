@@ -116,6 +116,7 @@ class Handle {
   /** "result" is what "native" returned if that was quick. The two views stay attached meanwhile. */
   #answer(use, input, out, isQuick, result, native, ...args) {
     const call = holdViews({ views: [originals?.get(input) ?? input, out], place: 0 });
+    use = $unlessDisposed(use);
     const finish = result => {
       releaseViews(call);
       ((this.#isBusy = false), $sys.setContext(this.#context));

@@ -75,6 +75,7 @@ function textOfSite(site) {
 }
 // prettier-ignore
 const CALL_SITE = {
+  constructor: function CallSite() { throw new Error("Not supported"); },
   getThis() {},
   getTypeName: () => "undefined",
   getFunction() {},
@@ -98,6 +99,7 @@ const CALL_SITE = {
     return { sourceURL: fileOfSite(this), lineNumber: factOf(this, 2), columnNumber: columnOfSite(this), functionName: factOf(this, 0) };
   },
 };
+CALL_SITE.constructor.prototype = CALL_SITE;
 for (const key in CALL_SITE) Object.defineProperty(CALL_SITE, key, { enumerable: false });
 Object.defineProperty(CALL_SITE, Symbol.toStringTag, { value: "CallSite", configurable: true });
 function callSitesOf(o) {
@@ -191,6 +193,13 @@ function placeError(o) {
 let isPreparing = false;
 function captureStack(o) {
   "use shared";
+  try {
+    return (putStack(o), $c_dyn_own(o, "stack"));
+  } finally {
+    o.$$hadStack = true;
+  }
+}
+function putStack(o) {
   const prepare = __mentions.hooksTraces && !isPreparing && $c_dyn_own(Error, "prepareStackTrace");
   if (typeof prepare !== "function" || isBuiltin(prepare)) {
     const header = $hasOwn(o, "$$error")
@@ -212,8 +221,6 @@ function captureStack(o) {
     } finally {
       isPreparing = false;
     }
-  o.$$hadStack = true;
-  return $c_dyn_own(o, "stack");
 }
 const lacksStack = o => $hasOwn(o, "$$error") && o.$$frames !== null && !o.$$hadStack && !$hasOwn(o, "stack");
 /** An error gets its `stack` when that is first looked for. */

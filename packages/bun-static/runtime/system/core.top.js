@@ -47,6 +47,15 @@ var $firstEnv;
 $prelude.hooks.fallbacks = $loadFallbacks;
 $prelude.hooks.supply = $supplierOf;
 $prelude.hooks.takeMirrored = $takeMirrored;
+/** See Op.ACCEPT. A class is only loaded for this if the function is named after it. */
+$prelude.hooks.acceptClasses = (module, name, replaced) => {
+  for (const key of Object.getOwnPropertyNames(module)) {
+    if (key < "A" || key > "[") continue;
+    const C = replaced.endsWith(key) ? module[key] : Reflect.getOwnPropertyDescriptor(module, key).value;
+    if (typeof C !== "function" || $prelude.isInBoth(C)) continue;
+    if (Object.isExtensible(C) && !Object.hasOwn(C, Symbol.hasInstance)) $standsFor(C, `${name}.${key}`);
+  }
+};
 function $start() {
   $startProcess();
   $firstEnv = process.env;
@@ -92,6 +101,18 @@ function $optionOf(options, key) {
   if (!(key in Object.prototype)) return options[key];
   for (let o = options; o && o !== Object.prototype; o = Object.getPrototypeOf(o))
     if (Object.hasOwn(o, key)) return options[key];
+}
+/** Unlike a function, a native class gives its own prototype to the instance if `new.target` has none. */
+function $nativeInstance(o, target, C) {
+  return target === C || (target && $isObject(target.prototype)) ? o : Object.create(C.prototype);
+}
+/** See module-graphs.js. */
+function $isInModuleGraph() {
+  return !!$optional("./module-graphs")?.graphOf($sys.context());
+}
+/** For a callback that gives the program an answer. "drop" gets that instead. */
+function $unlessDisposed(f, drop) {
+  return $optional("./module-graphs")?.unlessDisposed(f, drop) ?? f;
 }
 /** A deprecation's code warns once, whoever warns under it. */
 function $codesWarned() {

@@ -491,6 +491,10 @@ static JSC::EncodedJSValue finishImport(JSGlobalObject* globalObject, JSValue re
     JSObject* object = result.getObject();
     if (object && !isSourcePhase && (object->inherits<JSModuleNamespaceObject>() || JSC::AOT::isModuleNamespace(object)))
         return JSValue::encode(object);
+    bool isStaticNamespace = object && !isSourcePhase && Bun__StaticTier__isNamespace(object);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (isStaticNamespace)
+        return JSValue::encode(object);
 
     bool isModule = object && isVMModule(globalObject, object);
     RETURN_IF_EXCEPTION(scope, {});

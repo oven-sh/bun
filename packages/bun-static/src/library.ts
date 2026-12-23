@@ -218,7 +218,7 @@ export function replaceInCode(source: string, pattern: RegExp, replace: (...matc
 }
 
 /** Puts the modules that a bundle uses in front of it, where the build initializes them. */
-export function withCompiledModules(source: string) {
+export function withCompiledModules(source: string, readsDisk = false) {
   const identifier = (name: string) => `__compiled_${name.replace(/\W/g, "_")}`;
   const used = new Set<string>();
   const rest = replaceInCode(source, COMPILED_MODULES, (call, id) => {
@@ -236,6 +236,11 @@ export function withCompiledModules(source: string) {
     .replace(/^ *\/[/*].*/gm, "");
   let code = `const support = once(module => {${support}})();\n`;
   for (const name of all) code += `const ${identifier(name)} = once(module => {\n${translate(name, load)}\n});\n`;
+  // Other code may change the engine's versions.
+  if (readsDisk || NAMES_VM.test(source) || /(?<![\w$])(eval\b|Function\((?!"return this"))/.test(source))
+    for (const name of all)
+      if (name.startsWith("node/"))
+        code += `__annotations.own("${name.replace("/", ":").replace(".", "/")}", ${load(name)});\n`;
   // The program's top level may have variables with these names.
   const globals = [...new Set(code.match(/(?<![\w.$"])\w+/g))].filter(
     name => Object.hasOwn(globalThis, name) && !/^(undefined|NaN|Infinity|self|on\w+)$/.test(name),

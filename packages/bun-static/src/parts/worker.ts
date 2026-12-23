@@ -111,6 +111,7 @@ export interface Setup {
   symbolsOfLibrary?: string[];
   records: boolean;
   sealed: boolean;
+  runsScripts?: boolean;
   infersRecords: boolean;
   unsealed: string[];
   /** There is room for fast paths everywhere. */
@@ -321,7 +322,7 @@ function load(start: number, end: number) {
   const has = (name: string) => outline.variables.has(name) && (isSystem ? name.startsWith(SYSTEM_PREFIX) : true);
   const main = resolve(program, false, true, { has });
   if (!setup.without.includes("settling")) settleVariables(functions);
-  const snapshot = standInFor(script);
+  const snapshot = standInFor(script, setup.runsScripts);
   const own = new Set<number>();
   for (const name of main.scope.vars.keys()) {
     const top = outline.variables.get(name);

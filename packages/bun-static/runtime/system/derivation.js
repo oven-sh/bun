@@ -65,7 +65,7 @@ function hkdfSync(digest, givenKey, givenSalt, givenInfo, length) {
 function hkdf(digest, key, salt, info, length, callback) {
   const derived = typeof callback === "function" && hkdfSync(digest, key, salt, info, length);
   if (!derived) return;
-  $prelude.soon(() => callback(null, derived));
+  $prelude.soon($unlessDisposed(() => callback(null, derived)));
   return DONE;
 }
 $provide("node:crypto.hkdfSync", cryptoFunction(hkdfSync));

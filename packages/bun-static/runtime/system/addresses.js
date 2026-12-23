@@ -12,6 +12,7 @@ $provide("answer_jsc.bind.ts:canonicalizeIP", text =>
 const joined = new Map();
 /** As in Bun, equal lookups share an answer, and their promises are settled before any callback runs. */
 function askSystem(finish, name, family, flags, isPromise) {
+  finish = $unlessDisposed(finish);
   const key = `${family | 0} ${flags | 0} ${name}`;
   if (joined.has(key)) return void joined.get(key).push({ finish, isPromise, context: $sys.context() });
   const others = [];

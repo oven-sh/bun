@@ -2,6 +2,7 @@
 
 import { findAddressings } from "../addresses";
 import { NAMES_VM } from "../library";
+import { runsScripts } from "../loader";
 import { statementsOf } from "../parse";
 import { PART_LINKS, SHORTCUTS } from "../runtime";
 import { originalNames } from "../scope";
@@ -256,6 +257,7 @@ export class Front {
       symbolsOfLibrary: this.system?.symbols,
       records: !!options.record,
       sealed: !!options.sealed,
+      runsScripts: runsScripts(source.slice(this.system?.source.length)),
       infersRecords: !!options.withRecords && !options.without?.includes("records"),
       unsealed: unseal([...this.#unsealed]),
       isSmall: source.length - (this.system?.padding ?? 0) < MAX_SMALL_SOURCE,

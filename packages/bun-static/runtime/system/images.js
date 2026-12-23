@@ -88,7 +88,12 @@ class Image {
     const { holdViews, releaseViews } = require("./attached");
     const call = { views: bytes, place: 0 };
     return new Promise(resolve => {
-      require("./loop").inThread(resolve, $sys.imageRun, copy, `${this.#settings} encode=`);
+      require("./loop").inThread(
+        $unlessDisposed(resolve, () => releaseViews(call)),
+        $sys.imageRun,
+        copy,
+        `${this.#settings} encode=`,
+      );
       holdViews(call);
     }).then(result => (releaseViews(call), deliver(this.#check(result)[3], result[2])));
   }

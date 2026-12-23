@@ -153,6 +153,7 @@ hooks.handOver = () => {
 /** The engine talks to a parent that has forked this process. Children must not take the channel for theirs. */
 function openChannel() {
   $inEngine("process.connected");
+  $prelude.expectHandles();
   for (const name of ["NODE_CHANNEL_FD", "NODE_CHANNEL_SERIALIZATION_MODE"]) delete process.env[name];
 }
 const ofChannel = (key, otherwise) =>

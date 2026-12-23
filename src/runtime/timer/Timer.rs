@@ -492,6 +492,14 @@ pub(crate) fn clear_timeout_export(global: &JSGlobalObject, id: JSValue) -> JsRe
     All::clear_timeout(global, id)
 }
 
+/// An id for a timer of statically compiled code, which no timer here has had or will have.
+// HOST_EXPORT(Bun__Timer__reserveId, c)
+pub(crate) fn reserve_id_export(least: u64) -> u64 {
+    let all = timer_all();
+    all.last_id.set(all.last_id.get().max(least));
+    all.next_id()
+}
+
 // HOST_EXPORT(Bun__Timer__clearInterval, c)
 pub(crate) fn clear_interval_export(global: &JSGlobalObject, id: JSValue) -> JsResult<JSValue> {
     All::clear_timeout(global, id)

@@ -55,7 +55,7 @@ function randomFill(target, ...rest) {
     callback(null, target);
   }
   if (size > LARGE) inBackground(deliver, $sys.randomBytes, size);
-  else $prelude.soon(deliver, $sys.randomBytes(size));
+  else $prelude.soon($unlessDisposed(deliver), $sys.randomBytes(size));
   return DONE;
 }
 $provide("node:crypto.randomFill", cryptoFunction(randomFill, 4));

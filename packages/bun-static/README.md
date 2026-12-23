@@ -64,7 +64,7 @@ Conversely, the build does not always recognize a program that mostly computes, 
 Where the tiers meet:
 
 - The engine gets a copy of a date, a pattern or a URL. Its changes come back only in a program that is not closed, and only at the end of the call that it got the copy in. Properties that it adds to those, to a promise or to a buffer are lost.
-- Each tier has its own `process.argv`. `Bun.serve` sends bytes above 512 MB in chunks.
+- In a closed program, each tier has its own `process.argv`. `Bun.serve` sends bytes above 512 MB in chunks.
 - In the engine, a built-in method such as `Map.prototype.get.call` refuses a static collection. C++ code that is given an array
   which the engine has kept may see the length that the engine last saw.
 - In a closed program, a built-in object other than a function is another key of a `Map` once it has come back from the engine.
@@ -120,7 +120,7 @@ bun cli.ts app.ts -o app --profile app.profile
 - What a function that runs once has in its captured variables is not freed, unless that function gives one of them to a `WeakRef` or a `FinalizationRegistry`. What a block at the top level has in them is not freed either.
 - The members of the namespace of a built-in module are accessors until they are read.
 - A named import of a built-in accessor is read at its first use, so it sees a store through a computed key. `syncBuiltinESMExports` needs the system library, and a call that spells it.
-- Outside of parts, `Error.prepareStackTrace` is undefined until the program sets it. A hook that static code sets is not called for the engine's errors, such as those of `node:vm`. `markAsUncloneable` may miss an array, a `Map`, a `Set` or a `Date`.
+- Outside of parts, `Error.prepareStackTrace` is undefined until the program sets it. `markAsUncloneable` may miss an array, a `Map`, a `Set` or a `Date`.
 - `import source` takes a file that is in the executable, or a `data:` URL in base64. A computed path has to be that of an imported file or of an `--asset`, and a relative one starts at the entry's directory. In a cycle, a read of its binding may throw a `ReferenceError` until its module runs. Put it above the other imports.
 - A replaced `RegExp.prototype.test` or `exec` may get the same object from each evaluation of a literal. What inherits from a frozen pattern can get its own `lastIndex`.
 - The system library and `with` call a replaced iterator of arrays, and `with` a replaced `call`.
@@ -152,7 +152,7 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
 - With an `agent`, in a program that uses no module for TLS, `node-fetch` is the engine's, and its response is no instance of the imported `Response`.
 - A change to `http.STATUS_CODES` does not reach the engine's servers, and one to the prototype of `IncomingMessage` does not reach a client. Code that the engine evaluates still finds a method of `Request`, `Response`, `Headers` or `Blob` that the program has replaced, since AOT has locked those.
 - `_http_common` is the engine's, so neither it nor a replaced `HTTPParser` has to do with the parsers of `node:http`. The `_handle` of a socket has only what Bun's modules use, and one of `Bun.connect` in its place fails with `EISCONN`.
-  A socket of `node:net` reads at most 64 KB at a time, as in Node. One that static code makes inside the `run` of a `Bun.ModuleGraph` is not the graph's, and stays open when that is disposed.
+  A socket of `node:net` reads at most 64 KB at a time, as in Node.
 - In a `cluster` worker, classes such as `http.IncomingMessage` are the engine's, so a change to them does not reach a client. The module lists the members of the primary's.
   A response that emits `close` before its end closes the connection if it still has the socket or has a head, its request is incomplete, or another one waits.
   What a method of `cluster.Worker` stores when it is called on the prototype itself is not seen.
@@ -163,8 +163,8 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
 - A response copies what it cannot send at once, where Bun keeps a large buffer from being detached.
 - A static `Bun.serve` leaves a `Response` its headers once it is sent. Its error page has no lines of source. The source of a body sees the `AsyncLocalStorage` stores that the handler of the request has entered. After 4096 tiny chunks, the stream of a request joins those that arrive together.
   A `reload` that needs the engine gives that the listening socket. Earlier connections close once they are idle. A request that had begun to arrive is redirected to itself with a 307 if its new route is not a function.
-- Code that the engine evaluates has its own modules of the network. Their defaults, the servers of `dns`, and the global agents with their settings hold for both tiers, whichever sets them. So does a change to `fetch`, to the methods of agents, or to another function that connects or looks up a name. `MIRRORED` in `runtime/protocol.js` lists them.
-  **No other change to those modules reaches the other tier**, such as to `net.Socket.prototype.write` or `http.Server.prototype`.
+- Code that the engine evaluates has its own modules of the network. Their defaults, the servers of `dns`, and the global agents with their settings hold for both tiers, whichever sets them. So does a change to `fetch`, to the methods of agents, or to another function that connects, listens or looks up a name. `MIRRORED` in `runtime/protocol.js` lists them.
+  **No other change that static code makes to those modules reaches the engine**, such as to `net.Socket.prototype.write` or `http.Server.prototype`.
 - While more than two pipelined responses of `node:http` wait, code in the engine that detaches a buffer of more than 1 KB that one of them was given closes the connection at its turn.
 - The `timeout` of a socket of `Bun.listen` or `Bun.connect` is exact, where Bun's may be four seconds late. `Bun.dns.prefetch` does nothing without the engine.
 - A body or the output of a child that is collected whole throws a `RangeError` when the heap is nearly full, and `zlib` fails with `Z_MEM_ERROR`. A long queue of a web stream, a `FormData` and a `URLSearchParams` throw one too. If the program or a `Writable` keeps the chunks, they count against the heap.
@@ -668,7 +668,6 @@ In a program that is open or in parts:
   Without the system library, a `WeakRef` keeps a symbol or an object of the engine. Most built-ins, and the engine, go on with the original of a replaced built-in of the language.
 - **Throws a `TypeError` where Bun does not:** changing a member of a built-in in a way that the build did not foresee, if the program also reads it by name. A program in parts may change any.
   So may an asynchronous generator with a prototype of another kind, unless the program is in parts and that came by `setPrototypeOf`.
-- **Static code may miss what text in the engine adds to a built-in.** It gets what an `eval`, a `Script` or the first calls of the function that a text gives add to a common one that the text names, or there is a warning. It misses what another function of such text adds later.
 - An array with a fixed layout, or a typed array of a known kind, only sees those changes to its prototypes or its `length` that the build has foreseen. None sees a replaced `length` of a built-in prototype.
 - **Does not build:** more than 216 MB of machine code.
   With `--without parts`, a build needs about 1.6 GB of memory and makes about 3 MB of code for each MB of source.
@@ -684,7 +683,7 @@ Known bugs:
 - Unless the program is in parts, `arguments` at the top of a module does not throw.
 - An endless recursion whose calls each hold several KB fills the heap before the stack, and so aborts where Bun throws a `RangeError`. In parts, lists of arguments are an exception.
 - Once a read may find an accessor that is defined at run time, most checks that would make the program open miss it, and so does the `closed` rule.
-- Static code sees the engine's store to a global variable that both have, other than `fetch`, only if the evaluated text spells that store, and never if code from disk makes it.
+- Static code sees what evaluated text and code from disk change in global variables, built-ins and built-in modules. If they replace a method of a class of a module, such as `net.Socket.prototype.setTimeout`, the system library's instances keep theirs, and a warning says so. They do not see what static code changes in a module of the system library, apart from the network's settings, or in `process.versions`.
 - A direct `eval` sees the top-level variables of its file as they are in the bundle, where a variable or an import of a package may have another name. Unlike with `bun build --compile`, it cannot count on those of other files. It only has private names, `super` and `new.target` if its text is a constant. The code around misses what it declares in a default, and a variable named like `JSON` or `process` unless a string in the source declares that. Both print a warning. An `eval` inside the text cannot hide an outer variable. A declaration whose name has a Unicode escape is lost, and a constant text that declares the name of an unused `let` may not throw. The text gets a copy of `arguments` without `callee`, and a function that it calls by name may get an object for `this`. `import()` of a relative path fails in the text of `new Function`, unless that is all it does.
 - In a closed program, `Error.call(this) || this` initializes `this` if the constructor seems to set a prototype, as transpiled subclasses of `Error` do. An accessor named `lastIndex` in a subclass of `RegExp` hides the pattern's own, and so does such a field in a closed program.
 - In a closed program, the methods of arrays may take what only may be a typed array for an array. `yield*` of a call that returns a finished generator gives its result again.

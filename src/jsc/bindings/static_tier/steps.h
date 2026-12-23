@@ -1013,6 +1013,7 @@ static V dyn_awaits(V o, u64 limit) {
     if (is_closure(f) && (u64)INFO(f) == parts.arrival) return GATHERED(CAPTURE(f, 0), GATHERED_PROMISE);
     return is_closure(f) && (u64)INFO(f) == parts.resolver ? +CAPTURE(first_resolver(f), 0) : find_capture(f, [](V v) { return V_is_ref(v) && TAG(v) == OBJECT_TAG && begins_like(v, shapes.promise) ? v : 0; });
   };
+  WTF::Vector<V, 16> seen;
   for (u64 n = 0; n < 4 * limit; n++) {
     if (begins_like(o, shapes.promise)) o = first_reaction(o);
     else if (is_closure(o) && (u64)INFO(o) == parts.arrival) o = n ? +GATHERED(CAPTURE(o, 0), GATHERED_PROMISE) : 0;
@@ -1020,6 +1021,8 @@ static V dyn_awaits(V o, u64 limit) {
     else if (n && is_closure(o) && !INFO(o)->to) o = (u64)INFO(o) == parts.reaction || (u64)INFO(o) == parts.unwrapper ? 0 : find_capture(o, settled_by);
     else if (!is_closure(o) || INFO(o)->captures <= FRAME_PROMISE || (n && !is_evaluated_frame(o) && (AWAITS_AT(o) & ~FOLLOWS_CONTEXT) - CODE > program.code_size)) break;
     else {
+      // A function may await itself.
+      if (!seen.appendIfNotContains(o)) break;
       if (n) out = out ?: dyn_array(4), array_reserve(out, LEN(out) + 1, 8), ELEMENT(out, LEN(out)++) = is_evaluated_frame(o) ? o : i64_V(AWAITS_AT(o) | AWAITS_THERE);
       o = CAPTURE(o, FRAME_PROMISE);
     }

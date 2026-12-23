@@ -859,7 +859,7 @@ The bridge has a pointer for each handle, and an index of ids by address (`hosts
 
 ### Trays
 
-A side table has a key for each value. While the heap of a closed program fills up and takes much of the memory, a new record gets a **tray** in its place: only the values, and a pointer to a table of keys that never changes (`trays.h`). A cache of 2,048 steps leads from such a table to the one with a further key, once that has been asked for eight times. The tables are collected like other storage. A tray looks both empty and full, so the usual reads and stores have no test for it. It becomes a table if a step is refused.
+A side table has a key for each value. While the heap of a closed program fills up and takes much of the memory, a new record gets a **tray** in its place: only the values, and a pointer to a table of keys that never changes (`trays.h`). A cache of 2,048 steps leads from such a table to the one with a further key, once that has been asked for eight times. The tables are collected like other storage. A tray looks both empty and full, so the usual reads and stores have no test for it. It becomes a table if a step is refused. Of the arrays, only a match gets one, until it has an element there.
 
 In other programs, `{}` has room for four values. At such times, a place whose objects nearly all outgrow that gives them room for up to 16 (`fitted_object`).
 

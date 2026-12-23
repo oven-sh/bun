@@ -71,7 +71,7 @@ struct DanglingSearch {
     for (u32 n = 0; n < o.element_steps; n++)
       for (u64 k = 0; k < LEN(p); k++) add(follow(DATA(p) + k * o.element_size, ((Outline::Step*)R_P(o.steps))[o.fields + n]));
     for (u32 offset : o.tables)
-      if (Table* t = offset ? TABLE((TableRef*)(p + offset)) : 0) EACH_ENTRY(e, t) add(e->key & 1 ? 0 : e->key), add(e->value);
+      if (Table* t = offset ? TABLE((TableRef*)(p + offset)) : 0) each_in_table(t, [&](Key key, V value) { add(key & 1 ? 0 : key), add(value); });
   }
   void visit(P p) {
     u32 tag = TAG(p);

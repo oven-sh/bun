@@ -149,7 +149,9 @@ INLINE Table* keys_of(Table* t) { return t && is_tray(t) ? (Table*)R_P(t->index)
 INLINE V entry_value(Table* t, Entry* e) { return is_tray(t) ? ((Tray*)t)->values[e - keys_of(t)->entries] : e->value; }
 INLINE void each_in_table(Table* t, auto visit) { EACH_ENTRY(e, keys_of(t)) visit(+e->key, entry_value(t, e)); }
 OUTLINE u32 tray_set(TableRef*, Key, u32 hint, V);
-OUTLINE void tray_delete(TableRef*, Key);
+OUTLINE void tray_delete(TableRef*, Key), end_tray(TableRef*);
+// For the elements of an array.
+INLINE void need_table(TableRef* ref) { if (ref->table && is_tray(TABLE(ref))) end_tray(ref); }
 
 INLINE u32 entry_hash(Key key) { return key_on_heap(key) ? EXTRA(R_P(key)) >> 3 : key_hash(key); }
 INLINE u64 key_bit(Key key) { return 1ul << (entry_hash(key) >> 19 & 63); }
@@ -354,19 +356,20 @@ static void table_delete(TableRef* ref, Key key) {
 // An array keeps what is stored under a key that is no index in its side table.
 OUTLINE V stray_get(Table* t, V name) {
   Key key = key_of(name);
-  Entry* found = table_find(t, key);
-  return found ? found->value : HOLE;
+  Entry* found = table_find(keys_of(t), key);
+  return found ? entry_value(t, found) : HOLE;
 }
-OUTLINE __attribute__((pure)) V stray_at(Table* t, Key key) {
+OUTLINE __attribute__((pure)) V stray_at(Table* own, Key key) {
+  Table* t = keys_of(own);
   // It cannot make an index.
-  if (i64 n; UNLIKELY(!t->index && t->length >= MANY_KEYS) && (n = search_ascending_entries(t, key, 0)) != NEEDS_INDEX) return n < 0 ? HOLE : t->entries[n].value;
+  if (i64 n; UNLIKELY(!t->index && t->length >= MANY_KEYS) && (n = search_ascending_entries(t, key, 0)) != NEEDS_INDEX) return n < 0 ? HOLE : entry_value(own, t->entries + n);
   Entry* found = t->index ? table_search(t, key) : 0;
   if (!t->index) EACH_ENTRY(e, t) if (e->key == key) found = e;
-  return found ? found->value : HOLE;
+  return found ? entry_value(own, found) : HOLE;
 }
 OUTLINE void stray_set(TableRef* ref, V name, V value) {
   Key key = key_of(name);
-  value == HOLE ? table_delete(ref, key) : (void)table_set(ref, key, 0, value);
+  need_table(ref), value == HOLE ? table_delete(ref, key) : (void)table_set(ref, key, 0, value);
   if (Table* t = TABLE(ref); t && !t->index && t->length > 3 * SMALL_TABLE) index_table(t);
 }
 // A typed array has no property whose name spells a number.
@@ -397,7 +400,7 @@ static void far_pad(P a, u64 rep, u64 length) {
 // It stays as it is if there is no room.
 static void far_gather(P a, TableRef* ref, u32* far, u64 rep) {
   if (*far > MAX_LENGTH || (*far > MAX_PADDED / 4 && lacks_pages_for((rep >= AS_N ? 9ul : 5ul) * *far))) return;
-  far_pad(a, rep, std::exchange(*far, 0));
+  need_table(ref), far_pad(a, rep, std::exchange(*far, 0));
   B is_empty = true;
   EACH_ENTRY(e, TABLE(ref)) {
     if (u64 index = e->key & 1 ? (i32)e->key >> 1 : -1; index < LEN(a)) far_store(a, rep, index, e->value), e->key = 0;
@@ -413,7 +416,7 @@ static void far_set(P a, TableRef* ref, u32* far, u64 rep, u64 index, V value) {
 }
 static void far_resize(P a, TableRef* ref, u32* far, u64, u64 length) {
   WTF::Vector<Key> removed;
-  if (length < *far) EACH_ENTRY(e, TABLE(ref)) {
+  if (need_table(ref); length < *far) EACH_ENTRY(e, TABLE(ref)) {
     u64 index = e->key & 1 ? (i32)e->key >> 1 : name_index(e->key);
     if (index >= length && index < 0xffffffff) removed.append(e->key);
   }
@@ -811,6 +814,7 @@ static void reflect_trim(P o) {
   auto* ref = (TableRef*)(o + OUTLINE_OF(o).tables[0]);
   Table* t = TABLE(ref);
   if (!t || !t->length || t->length == t->capacity || t->length > 64) return;
+  if (makes_trays && OUTLINE_OF(o).element_size && make_tray(ref)) return;
   u64 size = sizeof(Table) + t->length * sizeof(Entry);
   Table* tight = (Table*)alloc(size);
   copy_bytes((P)tight, (P)t, size), tight->capacity = t->length, tight->index = 0, table_dealloc(t);

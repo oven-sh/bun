@@ -39,6 +39,15 @@ OUTLINE void end_tray(TableRef* ref) {
   each_in_table(tray, [&](Key key, V value) { t->entries[t->length++] = Entry { key, value }; });
   dealloc((P)tray), note_store(ref), ref->table = P_R((P)t);
 }
+// For the names of a match.
+OUTLINE B make_tray(TableRef* ref) {
+  Table *t = TABLE(ref), *keys = nullptr;
+  EACH_ENTRY(e, t) if (e->key & 1 || !(keys = keys_after(keys, e->key))) return false;
+  if (!keys || keys->length != t->length) return false;
+  Tray* tray = (Tray*)alloc(size_of_tray(t->length));
+  for (u32 n = 0; n < t->length; n++) set_in_tray(tray, n, t->entries[n].value);
+  return table_dealloc(t), set_tray(ref, tray, keys), true;
+}
 // The object has a tray, or no table yet.
 OUTLINE u32 tray_set(TableRef* ref, Key key, u32 hint, V value) {
   Tray* tray = (Tray*)TABLE(ref);

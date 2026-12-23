@@ -2002,7 +2002,10 @@ export class Emitter {
           ];
           return this.allocate(cls, fill, inline ? (bytes + 3) & ~3 : 0);
         };
-        const asks = spare === 48 && this.instance.fn.prelude && hasDirective(this.instance.fn, "use expected lengths");
+        const asks =
+          (spare === 48 || spare === 32) &&
+          this.instance.fn.prelude &&
+          hasDirective(this.instance.fn, "use expected lengths");
         if (!asks) return withRoom(spare);
         const short = when(native("expects_one_element"), withRoom(8), withRoom(16));
         return when(native("expects_short_list"), short, withRoom(spare));

@@ -59,7 +59,7 @@ struct Sieve {
         auto* steps = (Outline::Step*)R_P(o.steps);
         for (auto step : std::span(steps, o.fields)) reach(follow(p, step));
         for (auto step : std::span(steps + o.fields, o.element_steps)) for (u64 n = 0; n < LEN(p); n++) reach(follow(DATA(p) + n * o.element_size, step));
-        for (u32 offset : o.tables) if (offset) EACH_ENTRY(e, TABLE((TableRef*)(p + offset))) reach(e->key & 1 ? 0 : e->key), reach(e->value);
+        for (u32 offset : o.tables) if (offset) each_in_table(TABLE((TableRef*)(p + offset)), [&](Key key, V value) { reach(key & 1 ? 0 : key), reach(value); });
         if (values += o.fields; o.element_size) bytes += (u64)LEN(p) * o.element_size;
       } else if (tag - FUNCTION_TAG < 2) reach_body((Body*)(p + 4)), reach_all(p + 24, INFO(p)->captures);
       else if (tag == CELL_TAG) reach_all(p + 8, LEN(p));

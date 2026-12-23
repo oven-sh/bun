@@ -831,13 +831,19 @@ function namedCaptures(names, s) {
   forEachName(names, (name, n) => (groups[name] = capture(s, n) ?? groups[name]));
   return groups;
 }
+function startMatch(pattern, s) {
+  "use shared";
+  "use expected lengths";
+  return ($c_expect_length(pattern.groups), [capture(s, 0)]);
+}
 function lastMatch(pattern, s) {
   "use shared";
   // Many may be kept, and a closed program gives less room to a list that starts with an element.
-  const match = __open ? addCaptures([], pattern, s, 0) : addCaptures([capture(s, 0)], pattern, s, 1);
+  const match = __open ? addCaptures([], pattern, s, 0) : addCaptures(startMatch(pattern, s), pattern, s, 1);
   match.index = $c_re_capture(0);
   match.input = s;
   match.groups = pattern.names && namedCaptures(pattern.names, s);
+  if (!__open) $c_reflect_trim(match);
   if (!__mentions.indices || !hasFlag(pattern, "d")) return match;
   const indices = match.map((text, n) =>
     text === undefined ? text : [$c_re_capture(2 * n), $c_re_capture(2 * n + 1)],

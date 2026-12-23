@@ -69,6 +69,23 @@ if (name === "kinds") {
   const all = Array.from({ length: 5e4 * scale }, () => JSON.parse(page));
   for (let n = 0; n < all.length; n += 997) note(JSON.stringify(all[n]));
 }
+// The names of a match are in its side table if the program lists them.
+if (name === "listed") {
+  const all = [..."ab".repeat(2e3 + 1e6 * scale).matchAll(/\w/g)];
+  for (let n = 0; n < all.length; n += 1 + ((997 * scale) | 0)) {
+    const match = all[n];
+    for (let k = 0; k < 3; k++) {
+      const [kind, at] = [below(7), [1, -1, 0.5, 9, 3e6][below(5)]];
+      if (kind === 0) match[at] = "x" + n;
+      else if (kind === 1) match.title = "y" + n;
+      else if (kind === 2) delete match.groups;
+      else if (kind === 3) match.length = [0, 2, 4e6][below(3)];
+      else note(match[at] + ":" + match.index + match.title + match.input.length);
+    }
+    note(Object.keys(match).join());
+    match.length = 0;
+  }
+}
 if (name === "escaped") {
   const text = ("<".repeat(1e5 + 2e7 * scale) + "x".repeat(2000)).repeat(4).replaceAll("<", "&lt;");
   for (let n = text.length - 9; n > 0; n -= 99991) note(text.slice(n, n + 9));

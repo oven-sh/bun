@@ -60,6 +60,17 @@ export function placeInClusters(graph: SectionGraph, orderFile: string, isCode: 
   return places;
 }
 
+// Larger ones would spread the others over more pages.
+export const maxVariableBytes = 512;
+
+/** Each page that is written to is the process's own, and the small variables of a cluster would be on many. */
+export function variablesOfClusters(graph: SectionGraph, places: Map<number, Place>): string[] {
+  return [...places]
+    .filter(([node]) => /^\.(data|bss)$/.test(graph.output[node]!) && graph.size[node]! <= maxVariableBytes)
+    .sort(([, a], [, b]) => a.rank - b.rank)
+    .flatMap(([node]) => /^\.(?:data|bss)\.(.+)/.exec(graph.section[node]!)?.[1] ?? []);
+}
+
 /** Of a variable in static_tier/reads.h, which decides by it what to read from the disk. */
 export const rangesSection = ".data.Bun__StaticTier__clusters";
 // As clustersOf of scripts/orderfile/generate.ts numbers them: what most static programs enter, and what some do.

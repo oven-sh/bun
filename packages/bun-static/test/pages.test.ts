@@ -122,6 +122,33 @@ console.log(o.key7, process.argv[2] && [rarely(o), rarely(JSON.parse(JSON.string
     );
   });
 
+  test.each(["f.added = 1", "Object.setPrototypeOf(f, null)", "delete f.length"])(
+    "have the functions together for which a run does %s",
+    async change => {
+      const names = Array.from({ length: 20000 }, (_, n) => "f" + n);
+      const growth = await build(
+        `import { existsSync, readFileSync, writeFileSync } from "node:fs";
+${names.map((name, n) => `function ${name}() { return ${n}; }`).join("\n")}
+var all = [${names}];
+function copied() {
+  const sizes = readFileSync("/proc/self/smaps", "latin1").matchAll(/\\/main$[^]*?^Anonymous: *(\\d+)/gm);
+  return sizes.reduce((sum, [, size]) => sum + +size, 0);
+}
+function changeFrom(first) {
+  const before = copied();
+  for (let n = first; n < all.length; n += 50) { const f = all[n]; ${change}; }
+  return copied() - before;
+}
+console.log(all.reduce((sum, f) => sum + f(), process.argv.length));
+const growth = [changeFrom(0), process.argv[2] && changeFrom(1)];
+if (copied() && existsSync("kept")) writeFileSync("kept/growth", JSON.stringify(growth));`,
+        "growth",
+      );
+      const [recorded, other] = JSON.parse(growth);
+      expect(recorded).toBeLessThan(other / 2);
+    },
+  );
+
   test("have each long class of characters once", async () => {
     const forms = String.raw`\p{L}+N (?:a|\p{L}|\p{N})*?N (?<=\p{L})N(?!\p{Lu}) (\p{L})\1|N ^(?:\p{L}{2,3}\s?)+N$ [^\p{L}]?N\P{Lu} (?:(?:\p{L}|-)*,)*N`;
     const patterns = forms

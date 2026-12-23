@@ -14,7 +14,7 @@ import {
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { BuildError } from "../error.ts";
 import { isElfObject } from "./binary-reader.ts";
-import { placeInClusters, rangesOfClusters, rangesSection, type Place } from "./clusters.ts";
+import { placeInClusters, rangesOfClusters, rangesSection, variablesOfClusters, type Place } from "./clusters.ts";
 import { openElf } from "./elf-file.ts";
 import { readElfGraph } from "./elf-graph.ts";
 import { nameSections, splitMergeableSections } from "./elf-object-editor.ts";
@@ -72,6 +72,7 @@ function orderOf(graph: SectionGraph, byRank: Partition, model: FeatureModel, co
   const order = createSectionOrder(partition);
   order.clustered = { names: [], unnamed: new Map<string, Place>() };
   order.constants = new Map();
+  order.variables = variablesOfClusters(graph, places).filter(name => !groupOfName.has(name));
   for (let node = 0; node < graph.count; node++) {
     const group = groupOf(node);
     const place = isMovable(graph.output[node]!) ? places.get(node) : undefined;
@@ -182,6 +183,7 @@ export function elf(linker: Linker): LinkerFormat {
       // The first mention of a name counts.
       const lines = [
         ...namesOfClusters(order),
+        ...(order.variables ?? []),
         ...names.filter(isListed),
         commandOrder,
         ...names.filter(name => !isListed(name)),

@@ -1,3 +1,4 @@
+// Runs alone: it judges by the processor seconds of a check.
 // Several threads that need the same type at about the same time must not all work it out.
 import { afterAll, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";

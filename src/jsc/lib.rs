@@ -916,6 +916,8 @@ pub enum BuiltinName {
     fdIsWriteOnly,
     /// Private name (`$detail` in builtins); user code cannot set it.
     detail,
+    /// Private name (`$decode` in builtins); user code cannot set it.
+    decode,
 }
 
 #[allow(non_upper_case_globals)]

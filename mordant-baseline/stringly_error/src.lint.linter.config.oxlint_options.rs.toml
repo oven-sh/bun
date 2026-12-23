@@ -1,2 +1,2 @@
 [bun_lint]
-"stringly_error:src/lint/linter/config/oxlint_options.rs" = 14
+"stringly_error:src/lint/linter/config/oxlint_options.rs" = 17

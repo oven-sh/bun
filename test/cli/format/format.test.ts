@@ -9293,11 +9293,13 @@ module.exports = {};
     });
 
     const times = (count: number, text: string) => Buffer.alloc(text.length * count, text).toString();
+    // Windows and macOS have a larger stack.
+    const tooMany = isDebug || isASAN ? 50_000 : 500_000;
     test.each([
-      ["::", `a = ${times(500_000, "::")}b.c;`],
+      ["::", `a = ${times(tooMany, "::")}b.c;`],
       ["|> %", `a = b${times(50_000, " |> %")};`],
       ["do", `a = ${times(50_000, "do { b = ")}c${times(50_000, " }")};`],
-      ["throw", `a = ${times(50_000, "throw ")}b;`],
+      ["throw", `a = ${times(tooMany, "throw ")}b;`],
     ])("are an error when they're nested too deeply: %s", async (_, text) => {
       const result = await format({}, ["--stdin-filepath=a.js"], { stdin: text + "\n" });
       expect(result).toMatchObject({ stderr: problem("a.js", "The code is nested too deeply"), exitCode: 2 });

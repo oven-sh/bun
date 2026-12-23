@@ -1,6 +1,7 @@
 // For module-identity-*.test.ts. Each case of module-identity-cases.ts and module-identity-held-cases.ts is a project of its own. It runs under `bun test` and under `bun test --aot`, each run in a folder and a process
 // of its own: beside other cases most of what goes wrong here looks right. What `bun test` says is the specification: the SAID lines, how each test ends, the counts and the exit code.
 // Nothing else is held against that run, so it has to be whole: every test file that the command names has run, each test has its line, and the exit code is that of the failures counted.
+// A run that compiled nothing answers as `bun test` does. So where the two answers are the same, the build of the compiled run has to say that it hands over one program of those test files.
 //
 // ../module-identity.known.txt has one line for each case whose compiled run is not yet what it should be:
 //   <variant> | <case> | <class> | <first column that differs> | <number of columns that differ>
@@ -54,7 +55,14 @@ function filesNamed(lines: string[], isNotice: RegExp) {
 
 async function outcomeOf({ variant, files, args, env: ownEnv }: Case, ...flags: string[]) {
   using dir = tempDir("aot-module-identity", files);
-  const env = { ...bunEnv, NO_COLOR: "1", BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER: "0", ...ownEnv };
+  const env = {
+    ...bunEnv,
+    NO_COLOR: "1",
+    BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER: "0",
+    // With this word a build for a test run says what it hands over to the run. It changes nothing else, and `bun test` does not read it.
+    BUN_DEBUG_TEST_AOT_WORDS: "TestRunSaysItsForm",
+    ...ownEnv,
+  };
   const { stdout, stderr, exitCode } = await run(
     // A case takes up to ten seconds in a sanitizer build, and its one test has the default timeout of five.
     [bunExe(), "test", "--no-install", "--timeout=300000", ...flags, ...args],
@@ -73,16 +81,19 @@ async function outcomeOf({ variant, files, args, env: ownEnv }: Case, ...flags: 
   const runnerLines = lines.filter(line => !line.startsWith("SAID"));
   const count = (word: string) => lines.find(line => new RegExp(`^\\s*\\d+ ${word}$`).test(line))?.trim();
   const summary = lines.map(line => /^Ran (\d+) tests? across (\d+) files?\./.exec(line)).find(Boolean);
+  const handedOver = lines.map(line => /^AOT test run \| one program \| test files (\d+)$/.exec(line)).find(Boolean);
   return {
     answer: {
       said: lines.filter(line => line.startsWith("SAID")),
       tests: lines.filter(line => /^\((pass|fail|skip|todo)\) /.test(line)),
       counts: [count("pass"), count("fail")],
+      /** What the last line of a run that came to its end counts. */
+      ran: summary ? { tests: Number(summary[1]), files: Number(summary[2]) } : undefined,
       exitCode,
     },
-    /** What the last line of a run that came to its end counts. */
-    ran: summary ? { tests: Number(summary[1]), files: Number(summary[2]) } : undefined,
-    hasNotice: lines.some(line => isNotice.test(line)),
+    /** What the build of a compiled run says that it hands over: one program, of so many test files. `bun test` builds none. */
+    program: handedOver ? { testFiles: Number(handedOver[1]) } : undefined,
+    notices: lines.filter(line => isNotice.test(line)),
     filesNamed: filesNamed(lines, isNotice),
     errors: runnerLines.filter(line => error.test(line) && !notice.test(line)),
     hasCrashed: exitCode >= 128 || runnerLines.some(line => crash.test(line)),
@@ -143,7 +154,7 @@ async function dependencesOf(project: Case, said: string[], outcomeOfOther: (nam
 export function moduleIdentity(part: number, parts: number) {
   const cases = moduleIdentityCases();
   judge(
-    cases.filter((_, index) => index % parts === part - 1),
+    cases.filter((_, index) => index % parts === part - 1).map(listed => listed.project()),
     [...cases, ...heldNamespaceCases()],
     part === 1,
   );
@@ -159,7 +170,7 @@ export function heldNamespaces(part: number, parts: number) {
   );
 }
 
-function judge(cases: Case[], allCases: Case[], checksList: boolean) {
+function judge(cases: Case[], allCases: Pick<Case, "variant" | "name">[], checksList: boolean) {
   const keyOfCase = ({ variant, name }: Pick<Case, "variant" | "name">) => `${variant} | ${name}`;
   const keys = new Set(allCases.map(keyOfCase));
   const caseOf = new Map(cases.map(project => [keyOfCase(project), project]));
@@ -189,18 +200,23 @@ function judge(cases: Case[], allCases: Case[], checksList: boolean) {
     const key = keyOfCase(project);
     test.concurrent(key, async () => {
       const [plain, compiled] = await Promise.all([outcomeOnce(project), outcomeOnce(project, "--aot")]);
+      const testFiles = testFilesOf(project).length;
+      const withLastLines = (what: string, { lastLines }: Outcome) => [`${key}: ${what}`, ...lastLines].join("\n");
       // A project that prints nothing under `bun test`, or whose run there ends before its last test file, would pass for the wrong reason: a compiled run that
       // ends where it does answers the same.
-      expect({
+      const whole = {
         said: plain.answer.said.length > 0,
         hasCrashed: plain.hasCrashed,
-        ran: plain.ran,
+        ran: plain.answer.ran,
         exitCode: plain.answer.exitCode,
-      }).toEqual({
+        program: plain.program,
+      };
+      expect(whole, withLastLines("the run of `bun test` is not whole", plain)).toEqual({
         said: true,
         hasCrashed: false,
-        ran: { tests: plain.answer.tests.length, files: testFilesOf(project).length },
+        ran: { tests: plain.answer.tests.length, files: testFiles },
         exitCode: plain.answer.counts[1] === "0 fail" ? 0 : 1,
+        program: undefined,
       });
       if (compiled.hasCrashed)
         throw new Error(`${key}: crashed with exit code ${compiled.answer.exitCode}\n${compiled.lastLines.join("\n")}`);
@@ -219,27 +235,39 @@ function judge(cases: Case[], allCases: Case[], checksList: boolean) {
         );
 
       const differing = differingColumns(plain.answer.said, compiled.answer.said);
+      const errorsOfCompiledAlone = compiled.errors.filter(line => !plain.errors.includes(line));
+      const hasNotice = compiled.notices.length > 0;
       const howReported =
-        compiled.filesNamed.has(project.subject) || compiled.errors.some(line => !plain.errors.includes(line))
+        compiled.filesNamed.has(project.subject) || errorsOfCompiledAlone.length > 0
           ? "reported"
-          : compiled.hasNotice
+          : hasNotice
             ? "reported elsewhere"
             : "silent";
       const alwaysHasNotice = project.variant === "looped" || project.variant === "shared";
-      const found = !Bun.deepEquals(plain.answer, compiled.answer)
+      const isSame = Bun.deepEquals(plain.answer, compiled.answer);
+      // The same answer from a run that compiled nothing is the answer of `bun test` twice.
+      if (isSame)
+        expect(compiled.program, withLastLines("the run with --aot compiled no program", compiled)).toEqual({
+          testFiles,
+        });
+      const found = !isSame
         ? [key, howReported, differing[0]?.name ?? "tests or exit code", differing.length].join(" | ")
-        : compiled.hasNotice && !alwaysHasNotice
+        : hasNotice && !alwaysHasNotice
           ? `${key} | needless notice`
           : undefined;
       judged.set(key, found);
       if (rewrite) return;
 
       const listed = known.get(key);
+      const inBoth = (name: string, expected: unknown, printed: unknown) =>
+        `  ${name}: bun test ${expected} | --aot ${printed}`;
       const change = [
         `${key}: was ${classOf(listed)}, is ${classOf(found)}`,
-        ...differing
-          .slice(0, 12)
-          .map(column => `  ${column.name}: bun test ${column.expected} | --aot ${column.printed}`),
+        ...differing.slice(0, 12).map(column => inBoth(column.name, column.expected, column.printed)),
+        ...(["tests", "counts", "ran", "exitCode"] as const)
+          .filter(part => !Bun.deepEquals(plain.answer[part], compiled.answer[part]))
+          .map(part => inBoth(part, JSON.stringify(plain.answer[part]), JSON.stringify(compiled.answer[part]))),
+        ...[...compiled.notices, ...errorsOfCompiledAlone].slice(0, 4).map(line => `  --aot alone: ${line.trim()}`),
       ].join("\n");
       expect(found ?? `${key} | same`, change).toBe(listed ?? `${key} | same`);
     });

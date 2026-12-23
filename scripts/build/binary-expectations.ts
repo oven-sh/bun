@@ -23,7 +23,7 @@ import {
   replacedLibcAllocationSymbols,
   replacedOperatorNewSymbols,
 } from "./darwin-allocator.ts";
-import { definesLibcFunctions, libcFunctionsScriptPath, rustLtoInLink, versionScriptPath } from "./flags.ts";
+import { rustLtoInLink, unversionedScriptPaths, versionScriptPath } from "./flags.ts";
 
 export type BinaryFormat = "elf" | "macho" | "pe";
 
@@ -561,7 +561,7 @@ export function binaryExpectations(cfg: Config): BinaryExpectations {
         format,
         exports: {
           versionScript: versionScriptPath(cfg),
-          exact: definesLibcFunctions(cfg) ? versionScriptGlobals(libcFunctionsScriptPath(cfg)).patterns : [],
+          exact: unversionedScriptPaths(cfg).flatMap(path => versionScriptGlobals(path).patterns),
           patterns: [],
         },
         neededLibs: { names: neededLibs, exact: pinned, allowed: allowedLibs },

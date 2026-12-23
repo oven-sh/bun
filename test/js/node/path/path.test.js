@@ -100,8 +100,7 @@ for (const ns of ["posix", "win32"]) {
 }
 console.log(results.join("\\n"));`,
     ],
-    // Malloc=1 lets ASan builds see the freed JSC string; bmalloc has no SystemHeap on Windows.
-    env: isWindows ? bunEnv : { ...bunEnv, Malloc: "1", ASAN_OPTIONS: "detect_leaks=0" },
+    env: bunEnv,
     stdout: "pipe",
     stderr: "pipe",
   });

@@ -207,6 +207,17 @@ pub(crate) struct FFI {
     pub shared_code: ManuallyDrop<Cell<Option<TCC::CompiledCode>>>,
 }
 
+#[cfg(bun_asan)]
+impl Drop for FFI {
+    /// Tells LeakSanitizer that what a library that was not closed leaves behind is leaked on purpose.
+    fn drop(&mut self) {
+        let (functions, code) = (self.functions.take(), self.shared_code.take());
+        if !functions.is_empty() || code.is_some() {
+            bun_core::asan::ignore_object(Box::into_raw(Box::new((functions, code))).cast());
+        }
+    }
+}
+
 impl Default for FFI {
     fn default() -> Self {
         Self {

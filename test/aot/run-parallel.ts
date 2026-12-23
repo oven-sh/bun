@@ -318,10 +318,7 @@ const environment = {
   // A Bun that a signal ends starts a command that sends a report. It goes where scripts/runner.node.ts says, or nowhere.
   ...(!inherited.BUN_CRASH_REPORT_URL && { BUN_ENABLE_CRASH_REPORTING: "0" }),
   ...(isASAN && {
-    // The slow unwinder aborts in a frame of compiled code and cuts the report off.
-    ASAN_OPTIONS:
-      (inherited.ASAN_OPTIONS ?? "allow_user_segv_handler=1:disable_coredump=0:detect_leaks=0") +
-      ":fast_unwind_on_fatal=1",
+    ASAN_OPTIONS: inherited.ASAN_OPTIONS ?? "allow_user_segv_handler=1:disable_coredump=0:detect_leaks=0",
   }),
 };
 // A build is a user's build: with the two variables that Bun's tests run under it would find the modules of Bun's own tests.

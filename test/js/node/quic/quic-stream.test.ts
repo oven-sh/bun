@@ -2,7 +2,7 @@
 // `onwanttrailers`, records `trailers_pending` rather than `fin_pending`)
 // must deliver it with a FIN, never retract it with a RESET_STREAM.
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, expectRssDeltaBelow, runCommandMaxRSS, tempDir, withoutAsanQuarantine } from "harness";
+import { bunEnv, bunExe, expectRssDeltaBelow, isASAN, runCommandMaxRSS, tempDir, withoutAsanQuarantine } from "harness";
 import { createPrivateKey } from "node:crypto";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { once } from "node:events";
@@ -2612,10 +2612,11 @@ describe.concurrent("a queued body", () => {
   );
 
   test("is freed when the stream's FIN is sent, not when the stream is collected", async () => {
-    // Eight kept queues are 32 MiB.
-    await expectRssDeltaBelow(["--no-warnings", join(import.meta.dir, "outbound-body-release-fixture.ts"), "8"], {
+    // Eight kept queues are 32 MiB. ASAN's allocator grows by over 20 MiB with none kept, so it needs more streams.
+    const streams = isASAN ? "16" : "8";
+    await expectRssDeltaBelow(["--no-warnings", join(import.meta.dir, "outbound-body-release-fixture.ts"), streams], {
       release: 20,
-      debug: 20,
+      debug: isASAN ? 40 : 20,
     });
   }, 20_000);
 

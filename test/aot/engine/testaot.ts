@@ -34,9 +34,9 @@ export const engineTests =
   ].find(existsSync);
 const engineTestsOfBun = join(import.meta.dir, "..", "engine-tests");
 
-// Neither tool destroys its VM before it exits.
+// Neither tool destroys its VM before it exits, and neither has unwind tables.
 export const toolEnv = bunEnv.ASAN_OPTIONS
-  ? { ...bunEnv, ASAN_OPTIONS: `${bunEnv.ASAN_OPTIONS}:detect_leaks=0` }
+  ? { ...bunEnv, ASAN_OPTIONS: `${bunEnv.ASAN_OPTIONS}:detect_leaks=0:fast_unwind_on_fatal=1` }
   : bunEnv;
 
 // abort() prints nothing, and on Linux WTF's CRASH() is std::abort(). With handle_abort=1 a sanitizer prints the caller's stack.

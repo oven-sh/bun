@@ -38,9 +38,9 @@ export const engineTests =
       .map(path => join(path, "Source", "JavaScriptCore", "aot", "tests")),
   ].find(existsSync);
 
-/** For testaot and jsc, which exit without destroying their VM: LeakSanitizer would report that. The rule of shell_environment in toolchain.py. */
+/** For testaot and jsc, which exit without destroying their VM: LeakSanitizer would report that. They have no unwind tables. The rule of shell_environment in toolchain.py. */
 export const toolEnv = bunEnv.ASAN_OPTIONS
-  ? { ...bunEnv, ASAN_OPTIONS: `${bunEnv.ASAN_OPTIONS}:detect_leaks=0` }
+  ? { ...bunEnv, ASAN_OPTIONS: `${bunEnv.ASAN_OPTIONS}:detect_leaks=0:fast_unwind_on_fatal=1` }
   : bunEnv;
 
 /** Why no script of this folder can be started here, in words for whoever reads the log. */

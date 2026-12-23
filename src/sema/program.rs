@@ -385,7 +385,7 @@ impl<'s> ModuleTrees<'s> {
     /// `keep_list` for the text, except that `Files::free_text` can free it before the session ends.
     fn keep_text(&mut self, session: &'s Session) {
         if let Cow::Owned(owned) = &mut self.hir.text
-            && !owned.is_empty()
+            && owned.capacity() > 0
         {
             let kept = session.keep(Guarded::new(std::mem::take(owned)));
             let text = std::ptr::from_ref(kept.lock().as_slice());
@@ -1653,7 +1653,7 @@ impl<'u> Run<'u> {
 /// program's files are never dropped, so it would leak otherwise.
 fn keep_list<'s, T: Clone + Send + Sync + 'static>(session: &'s Session, list: &mut Cow<'s, [T]>) {
     if let Cow::Owned(owned) = list
-        && !owned.is_empty()
+        && owned.capacity() > 0
     {
         *list = Cow::Borrowed(session.keep(std::mem::take(owned)));
     }

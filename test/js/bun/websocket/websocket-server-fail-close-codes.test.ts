@@ -244,8 +244,7 @@ describe.concurrent.each(["ws", "wss"] as const)("%s: failing the connection", s
   });
 });
 
-// ASAN's per-allocation cap makes each allocation failure deterministic. `Malloc=1` routes WebKit's
-// allocations through the same capped allocator, which the text case needs.
+// ASAN's per-allocation cap makes each allocation failure deterministic.
 describe.skipIf(!isASAN)("when a receive buffer can't grow", () => {
   const MiB = 1024 * 1024;
   const CAP_MB = 4;
@@ -288,15 +287,8 @@ describe.skipIf(!isASAN)("when a receive buffer can't grow", () => {
       cmd: [bunExe(), path.join(import.meta.dir, "websocket-server-oom-fixture.ts")],
       env: {
         ...bunEnv,
-        Malloc: "1",
         WS_OOM_TLS: JSON.stringify(cert),
-        // With `Malloc=1`, LeakSanitizer would report WebKit's never-freed startup allocations.
-        ASAN_OPTIONS: [
-          bunEnv.ASAN_OPTIONS,
-          "allocator_may_return_null=1",
-          `max_allocation_size_mb=${CAP_MB}`,
-          "detect_leaks=0",
-        ]
+        ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "allocator_may_return_null=1", `max_allocation_size_mb=${CAP_MB}`]
           .filter(Boolean)
           .join(":"),
       },

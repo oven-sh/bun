@@ -249,12 +249,8 @@ test.skipIf(!isASAN || isWindows)(
   "worker.terminate() with a live Bun.$ arraybuffer redirect does not unpin a finalized ArrayBuffer",
   async () => {
     // During lastChanceToFinalize the JSC::ArrayBuffer impls are already
-    // deleted, so the teardown must not unpin through them. JSC memory is
-    // libpas-backed and invisible to ASAN, so force system malloc; leak
-    // detection stays off because Malloc=1 surfaces process-lifetime WTF
-    // allocations LSan would misreport.
-    await runTerminateScenario(
-      `
+    // deleted, so the teardown must not unpin through them.
+    await runTerminateScenario(`
       const out = new Uint8Array(1 << 16);
       const running = Bun.$\`sh -c "echo ok > flag.txt && exec sleep 100" > \${out}\`.nothrow();
       (async () => {
@@ -264,9 +260,7 @@ test.skipIf(!isASAN || isWindows)(
         await Bun.sleep(5);
       }
       postMessage("ok");
-    `,
-      { Malloc: "1", ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=0"].filter(Boolean).join(":") },
-    );
+    `);
   },
   LEAK_TEST_TIMEOUT,
 );

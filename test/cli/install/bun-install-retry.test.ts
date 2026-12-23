@@ -6,6 +6,8 @@ import { access, writeFile } from "fs/promises";
 import {
   bunExe,
   bunEnv as env,
+  isASAN,
+  isLinux,
   readdirSorted,
   tempDir,
   tls,
@@ -2460,5 +2462,87 @@ describe.concurrent("a locked optional dependency whose source cannot be read ag
       exitCode: 0,
     });
     expect([await p.locked(), await p.installed()]).toEqual([[], undefined]);
+  });
+});
+
+describe.concurrent.skipIf(!isASAN || !isLinux)("frees the task of a failed request", () => {
+  // The pool holds 128 tasks. LeakSanitizer only sees the rest, which are on the heap.
+  const names = Array.from({ length: 160 }, (_, i) => `dep-${i}`);
+  const filesWith = (specifierOf: (name: string) => string) => ({
+    "package.json": JSON.stringify({ dependencies: Object.fromEntries(names.map(name => [name, specifierOf(name)])) }),
+  });
+  const files = filesWith(() => "1.0.0");
+  const respond = (status: string, body = "") =>
+    `HTTP/1.1 ${status}\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`;
+
+  async function install(cwd: string, ...args: string[]) {
+    await using proc = spawn({
+      cmd: [bunExe(), "install", ...args],
+      cwd,
+      env: {
+        ...env,
+        BUN_CONFIG_HTTP_RETRY_COUNT: "0",
+        BUN_CONFIG_REGISTRY: "ftp://127.0.0.1/",
+        BUN_INSTALL_CACHE_DIR: join(cwd, ".cache"),
+        ASAN_OPTIONS: `${env.ASAN_OPTIONS}:detect_leaks=1:abort_on_error=1`,
+      },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    return { stderr, exitCode };
+  }
+
+  async function expectEveryRequestToFail(error: string, cwd: string, ...args: string[]) {
+    const { stderr, exitCode } = await install(cwd, ...args);
+    expect({ failures: stderr.split(error).length - 1, exitCode }, stderr).toEqual({
+      failures: names.length,
+      exitCode: 1,
+    });
+  }
+
+  describe.each([
+    ["gets an error status", "http", respond("404 Not Found"), " 404"],
+    ["gets no response", "http", "", "ConnectionClosed"],
+    ["has a URL that is not http", "ftp", "", "Expected tarball URL to start with"],
+  ])("for a tarball that %s", (_, scheme, response, error) => {
+    const listen = () =>
+      Bun.listen({
+        hostname: "127.0.0.1",
+        port: 0,
+        socket: {
+          data(socket, request) {
+            const name = /^GET \/(dep-\d+) /.exec(request.toString())?.[1];
+            const dist = { tarball: `${scheme}://127.0.0.1:${socket.localPort}/${name}.tgz` };
+            const manifest = { name, versions: { "1.0.0": { name, version: "1.0.0", dist } } };
+            socket.end(name ? respond("200 OK", JSON.stringify(manifest)) : response);
+          },
+        },
+      });
+
+    it.each(["hoisted", "isolated"])("in the %s linker", async linker => {
+      using server = listen();
+      using dir = tempDir("failed-tarball-leak", files);
+      const args = [`--registry=http://127.0.0.1:${server.port}/`, `--linker=${linker}`];
+      expect(await install(String(dir), ...args, "--lockfile-only")).toEqual({
+        stderr: expect.any(String),
+        exitCode: 0,
+      });
+      await expectEveryRequestToFail(error, String(dir), ...args);
+    });
+
+    it.if(scheme === "http")("while a URL dependency is resolved", async () => {
+      using server = listen();
+      using dir = tempDir(
+        "failed-tarball-leak",
+        filesWith(name => `http://127.0.0.1:${server.port}/${name}.tgz`),
+      );
+      await expectEveryRequestToFail(error, String(dir));
+    });
+  });
+
+  it("for a manifest whose URL is not http", async () => {
+    using dir = tempDir("failed-manifest-leak", files);
+    await expectEveryRequestToFail("Registry URL must be http", String(dir));
   });
 });

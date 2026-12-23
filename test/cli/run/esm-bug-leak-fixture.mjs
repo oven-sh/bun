@@ -3,7 +3,9 @@ const require = createRequire(import.meta.url);
 const dest = await import.meta.resolve("./esm-leak-fixture-large-ast.mjs");
 // ASAN's quarantine retains freed allocations (default 256 MB) so RSS deltas
 // run far higher under bun-asan; widen the threshold to avoid false positives.
-const isASAN = process.execPath.includes("bun-asan");
+const isASAN =
+  process.execPath.includes("bun-asan") ||
+  (process.execPath.includes("bun-debug") && require("bun:internal-for-testing").isASANEnabled());
 const rss = process.memoryUsage.rss;
 
 if (typeof Bun !== "undefined") Bun.gc(true);

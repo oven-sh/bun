@@ -4376,7 +4376,7 @@ it.concurrent(
         console.log("done");
       `,
       ],
-      env: { ...bunEnv, ...(isWindows ? {} : { Malloc: "1" }) },
+      env: bunEnv,
       stdout: "pipe",
       stderr: "pipe",
     });

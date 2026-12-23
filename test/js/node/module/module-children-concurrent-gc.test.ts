@@ -8,10 +8,9 @@
 // A require() of a child that is already listed appends nothing, so only many
 // different children make the Vector grow while the marker runs.
 //
-// This race is not reliably observable as a crash in the default build
-// because the prebuilt debug WebKit uses bmalloc (USE_SYSTEM_MALLOC=0), so
-// the freed Vector buffer is neither ASAN-poisoned nor scribbled and the
-// marker just re-reads still-valid JSCell pointers. The test is kept as a
+// Without ASAN this race is not reliably observable as a crash: the freed Vector
+// buffer is not scribbled, so the marker just re-reads still-valid JSCell
+// pointers. The test is kept as a
 // regression guard for the locking — it exercises every m_children mutation
 // site (append, setter clear, getter clear) under concurrent GC and asserts
 // the program still runs to completion with correct output.

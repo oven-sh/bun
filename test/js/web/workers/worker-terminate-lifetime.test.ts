@@ -1443,7 +1443,7 @@ describe.skipIf(!isASAN || isWindows)("Bun.serve request pools", () => {
     fetch(server.url).catch(() => {});
   `;
 
-  // Malloc=1 lets ASAN see a destructor touch the dead JSC VM. It needs leak detection off.
+  // ASAN reports a destructor that touches the dead JSC VM.
   test.concurrent(
     "keep a request that is in flight when the Worker is terminated",
     () =>
@@ -1458,7 +1458,7 @@ describe.skipIf(!isASAN || isWindows)("Bun.serve request pools", () => {
           `,
           "worker.ts": parkedServer(`postMessage("in flight");`),
         },
-        { Malloc: "1", ASAN_OPTIONS: asanOptions("detect_leaks=0") },
+        {},
       ),
     timeout,
   );
@@ -1476,6 +1476,30 @@ describe.skipIf(!isASAN || isWindows)("Bun.serve request pools", () => {
           "main.ts": parkedServer(`setImmediate(() => { console.log("ok"); process.exit(0); });`),
         },
         { ASAN_OPTIONS: asanOptions("detect_leaks=1"), LSAN_OPTIONS: "print_suppressions=0:suppressions=lsan.supp" },
+      ),
+    timeout,
+  );
+
+  test.concurrent(
+    "keep the body of a request whose handler exits",
+    () =>
+      run(
+        {
+          "main.ts": `
+            const server = Bun.serve({
+              port: 0,
+              fetch(request) {
+                if (request.body) console.log("ok");
+                process.exit(0);
+              },
+            });
+            await fetch(server.url, { method: "POST", body: "body" });
+          `,
+        },
+        {
+          ASAN_OPTIONS: asanOptions("detect_leaks=1"),
+          LSAN_OPTIONS: `print_suppressions=0:suppressions=${suppressions}`,
+        },
       ),
     timeout,
   );

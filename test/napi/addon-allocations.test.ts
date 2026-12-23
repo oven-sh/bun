@@ -189,9 +189,8 @@ describe.skipIf(isWindows || !compiler)("a native addon's allocations", () => {
       expect(result.stdout.split("\n")[0]).toBe("none missed");
     });
 
-    // AddressSanitizer sees the allocations of the engine if Malloc is set.
     test.skipIf(!isASAN)("the environment is there for the last finalizer of an external string", async () => {
-      const result = await run("last-name.js", [], { ...env, ADDON: addon, Malloc: "1" });
+      const result = await run("last-name.js", [], { ...env, ADDON: addon });
       expect(result).toEqual({
         stdout: expect.stringMatching(/^exit 0 0$/m),
         stderr: "",

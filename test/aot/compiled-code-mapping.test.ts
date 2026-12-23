@@ -625,10 +625,13 @@ test.skipIf(!isLinux)(
   async () => {
     using dir = tempDir("aot-callbacks-without-descriptors", {
       "program.ts": `import { CFunction, dlopen, FFIType, JSCallback } from "bun:ffi";
-import { openSync } from "node:fs";
+import { closeSync, openSync } from "node:fs";
 ${makes600Callbacks}let end = "no limit in sight";
-try { for (let n = 0; n < 5000; n++) openSync("/dev/null", "r"); } catch (error) { end = (error as { code: string }).code; }
+const opened: number[] = [];
+try { for (let n = 0; n < 5000; n++) opened.push(openSync("/dev/null", "r")); } catch (error) { end = (error as { code: string }).code; }
 console.log(end, make600Callbacks());
+// LeakSanitizer opens files at exit.
+for (const descriptor of opened) closeSync(descriptor);
 `,
     });
     const executable = await build(String(dir));

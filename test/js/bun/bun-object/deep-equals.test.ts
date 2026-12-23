@@ -1,4 +1,4 @@
-import { bunEnv, bunExe, isASAN, isWindows } from "harness";
+import { bunEnv, bunExe, isASAN } from "harness";
 import assert from "node:assert";
 import { createSecretKey } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -694,8 +694,7 @@ describe("a key that only one side enumerates", () => {
 // The object fast path used to recurse into nested values while walking the
 // structure's PropertyTable; a getter on a nested object that added or removed
 // properties on the parent rehashed that table and freed the vector being
-// iterated (heap-use-after-free). The child runs with Malloc=1 so JSC's
-// bmalloc routes through the system allocator and ASAN sees the freed table.
+// iterated (heap-use-after-free).
 describe.skipIf(!isASAN)("object mutated from a getter during comparison", () => {
   it("does not read freed property tables", async () => {
     const fixture = `
@@ -779,13 +778,7 @@ describe.skipIf(!isASAN)("object mutated from a getter during comparison", () =>
 
     await using proc = Bun.spawn({
       cmd: [bunExe(), "-e", fixture],
-      env: {
-        ...bunEnv,
-        ...(isWindows ? {} : { Malloc: "1" }),
-        // symbolize=0: symbolizing a failure report outlasts the test timeout.
-        // detect_leaks=0: Malloc=1 exposes JSC's never-freed startup allocations to LSAN.
-        ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "symbolize=0", "detect_leaks=0"].filter(Boolean).join(":"),
-      },
+      env: bunEnv,
       stdout: "pipe",
       stderr: "pipe",
     });

@@ -516,6 +516,7 @@ static void verify_exit(void);
   if (getenv(names.statistics)) fprintf(stderr, "collections: %lu\n", collections);
   if (const char* wanted = finished_tours ? getenv(names.statistics) : nullptr; wanted && !strcmp(wanted, "tours")) fprintf(stderr, "tours: %lu\n", finished_tours);
   if (const char* wanted = page_sleep ? getenv(names.statistics) : nullptr; wanted && !strcmp(wanted, "dormancy")) print_dormancy();
+  if (const char* wanted = objects_in_lanes ? getenv(names.statistics) : nullptr; wanted && !strcmp(wanted, "lanes")) fprintf(stderr, "objects in lanes: %lu\n", objects_in_lanes);
   if (program.has_system) Natives::Processes::finish(), Natives::Threads::finish();
   verify_exit();
   _exit(code);

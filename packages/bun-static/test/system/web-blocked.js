@@ -26,9 +26,10 @@ const waits = [
 // The engine's cannot wait in steps, or it would miss a notification of another thread.
 if (!process.env.ENGINE_AT) waits.push(inSteps(time => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, time)));
 let count = 0;
+fs.writeFileSync("large", new Uint8Array(9e6));
 for (const origin of [`http://127.0.0.1:${plain}`, `https://localhost:${secure}`]) {
   for (const wait of waits)
-    for (const body of ["abc", new Uint8Array(1e7)]) {
+    for (const body of ["abc", new Uint8Array(1e7), Bun.file("large")]) {
       const text = post(`${origin}/${++count}`, body);
       wait(`${count}`);
       log(fs.existsSync(`${count}`), await text);

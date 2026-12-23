@@ -293,8 +293,9 @@ function advanceLinks() {
       if (!link.user?.canSendAlone) return;
       const time = $prelude.clock(1) - link.socket.since;
       const hasAdvanced = link.socket.advance(link.user.stage === TUNNEL);
-      if (hasAdvanced) [lag, pause] = [Math.max(lag, time), 0];
-      else if (hasAdvanced === false) pause = Math.min(pause, Math.ceil(time / 16), MAX_PAUSE);
+      if (hasAdvanced === undefined) return;
+      if (hasAdvanced || link.user.upload?.sendFile()) [lag, pause] = [Math.max(lag, time), 0];
+      else pause = Math.min(pause, Math.ceil(time / 16), MAX_PAUSE);
     });
   } finally {
     ((isBlocked = false), $sys.setContext(context));
@@ -401,7 +402,8 @@ class Exchange {
   isCutShort;
   hasBody;
   hasTurn;
-  hasOwnCheck;
+  /** Whether the handshake calls a function of the program. */
+  callsCheck;
   proxy;
   proxyLines;
   abort = () => this.fail(this.plan.signal.reason, true);
@@ -481,8 +483,13 @@ class Exchange {
     try {
       if (this.stage !== DONE) this[event](value);
     } catch (error) {
-      isBlocked ? (this.link?.socket.close(), $prelude.soon(() => this.fail(error))) : this.fail(error, event === "data" && this.coding);
+      this.failInTurn(error, event === "data" && this.coding);
     }
+  }
+  failInTurn(error, isUrgent) {
+    if (!isBlocked) return this.fail(error, isUrgent);
+    this.link?.socket.close();
+    $prelude.soon(() => this.stage === DONE || this.fail(error));
   }
   error(code, message = MESSAGES[code] && `${code}: ${MESSAGES[code]}`, facts, Class = TypeError) {
     const { origin, href } = (!this.source && this.firstURL) || this.plan.url;
@@ -496,7 +503,7 @@ class Exchange {
 
   /** Whether there is more to send, and that needs no code of the program. */
   get canSendAlone() {
-    return !this.isSent && !this.streams && !this.source && !this.hasOwnCheck;
+    return !this.isSent && !this.streams && !this.source && !this.callsCheck;
   }
   turn() {
     if (waiting >= MAX_WAITING) return queued.push(this);
@@ -515,7 +522,7 @@ class Exchange {
     const hasSecurePeer = proxy ? proxy.protocol === "https:" : isSecure;
     const tls = isSecure || hasSecurePeer ? this.plan.tls() : null;
     if (tls === undefined) throw this.error("FailedToOpenSocket");
-    this.hasOwnCheck = !!tls?.checkServerIdentity;
+    this.callsCheck = !!tls?.checkServerIdentity;
     this.proxyLines = proxy
       ? missingLines(proxies.fields, { "Proxy-Authorization": credentialsOf(proxy) }) + linesOf(proxies.fields)
       : "";
@@ -594,7 +601,7 @@ class Exchange {
       if (hasRoom) this.drain();
       if (this.link && this.isPaused) this.pause();
     };
-    (this.upload = load.sinkTo(link.socket, end, error => this.fail(error))).begin();
+    (this.upload = load.sinkTo(link.socket, end, error => this.failInTurn(error))).begin(isBlocked);
   }
   drain() {
     this.watchTime();

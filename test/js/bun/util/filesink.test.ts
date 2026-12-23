@@ -1623,6 +1623,15 @@ describe.skipIf(!isLinux)("when the flush at the end of a tick fails", () => {
     expect(await fs.promises.writeFile("/dev/full", chunks()).catch(error => error.code)).toBe("ENOSPC");
   });
 
+  it("fs.promises.writeFile() reports it even if the iterable throws afterwards", async () => {
+    async function* chunks() {
+      yield "a";
+      await new Promise(setImmediate);
+      throw new Error("iterable");
+    }
+    expect(await fs.promises.writeFile("/dev/full", chunks()).catch(error => error.code)).toBe("ENOSPC");
+  });
+
   it.each([
     ["ENOSPC", undefined],
     ["ERR_REASON", Object.assign(new Error("destroyed"), { code: "ERR_REASON" })],

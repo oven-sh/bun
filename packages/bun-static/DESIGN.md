@@ -899,6 +899,15 @@ By the same measure, other long texts are not there twice:
 - The result of a replacement stays on the stack of `text.h`, which hands over its pages.
 - A text that grows gets room for all the memory that is left, which takes none until it is used.
 
+### Many steps
+
+A peer decides how many chunks a body has, and how many entries a form (`stepping.h`).
+
+- **A step of a stream** is one request and one callback, if only `for await` or, outside of parts, `await reader.read()` gets its promise. The promise and the result are static, so only the chunk has a handle.
+- **A step of a form** runs no code, so most need no request. In an open program, neither does waiting for a pending promise.
+- **A new chunk** of up to 1000 bytes crosses as a copy, if the argument of `enqueue` or `write` is itself the call of the built-in that makes it. Any other view shares its bytes, which takes two wrappers.
+- **Small views among very many handles** weigh next to nothing, and the search for cycles leaves them out.
+
 ### Many handles
 
 The bridge has a pointer for each handle, and an index of ids by address (`hosts.h`). A marking constraint keeps the objects alive, and a young collection only visits those that have been added since the last one.

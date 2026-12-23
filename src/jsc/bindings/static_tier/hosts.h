@@ -23,7 +23,9 @@ struct Hosts final : JSC::HeapObserver {
   static inline JSC::JSUint8Array** look_alikes;
   JSC::JSGlobalObject* realm = nullptr;
   JSC::Structure* structures[2] {};
-  B is_parking = false;
+  // These are parked for a trial, and no collection has taken their objects yet.
+  struct [[gnu::packed]] Trial { JSObject* object; u32 id; };
+  WTF::Vector<Trial> trials;
   // Which runs of slots have been set since the latest collection. The objects of the others are old.
   static constexpr u64 RUN = 256;
   WTF::Vector<u8> young;
@@ -103,19 +105,25 @@ struct Hosts final : JSC::HeapObserver {
     return view->mode() == JSC::FastTypedArray && view->lengthRaw() - 1 < MAX_PARKED && !o->isPreciseAllocation() ? 2 * view->lengthRaw() + (o->structure() == structures[1]) : 0;
   }
   void willGarbageCollect(void) final {}
-  // Nothing has been swept yet.
   void didGarbageCollect(JSC::CollectionScope) final {
     // The next check was planned for a smaller engine.
     if (realm->vm().heap.blockBytesAllocated() > 32 << 20) fresh_bytes = i64_max(fresh_bytes, FIRST_CHECK);
-    if (young.fill(false); !is_parking) return;
-    for (Slot& slot : slots) {
-      if (!slot.has_object() || realm->vm().heap.isMarked(slot.object)) continue;
+    young.fill(false), trials.removeAllMatching([&](Trial trial) { return !realm->vm().heap.isMarked(trial.object); });
+  }
+  // Takes how many there are, and how many bytes may be there twice. No code runs meanwhile.
+  void park(u64 count, i64 room) {
+    index.clear(), trials.reserveCapacity(count);
+    for (u32 id = 0; id < size(); id++) {
+      Slot& slot = slots[id];
+      u64 form = slot.has_object() ? form_of(slot.object) : 0, length = form >> 1;
+      if (!form || (length > MAX_IN_SLOT && (room -= length) < 0)) continue;
       auto* view = static_cast<JSC::JSUint8Array*>(slot.object);
-      u64 length = view->lengthRaw();
-      slot.object = (JSObject*)(1 | form_of(view) << 1 | (length > MAX_IN_SLOT ? (u64)fastMalloc(length) << 16 : 0));
-      memcpy(slot.bytes(), view->vector(), length), indexed--;
+      slot.object = (JSObject*)(1 | form << 1 | (length > MAX_IN_SLOT ? (u64)fastMalloc(length) << 16 : 0));
+      memcpy(slot.bytes(), view->vector(), length), trials.append(Trial { view, id }), indexed--;
     }
-    grow_index();
+    realm->vm().heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
+    for (Trial trial : trials) clear(trial.id), slots[trial.id].object = trial.object, young[trial.id / RUN] = true, indexed++;
+    trials.clear(), grow_index();
   }
   void connect(JSC::JSGlobalObject* global) {
     auto& vm = (realm = global)->vm();
@@ -125,7 +133,7 @@ struct Hosts final : JSC::HeapObserver {
       B skips_old = std::same_as<decltype(visitor), JSC::SlotVisitor&> && realm->vm().heap.collectionScope() == JSC::CollectionScope::Eden;
       for (u64 run = 0; run < young.size(); run++)
         for (u64 id = run * RUN, end = skips_old && !young[run] ? 0 : std::min(id + RUN, size()); id < end; id++)
-          if (Slot slot = slots[id]; slot.has_object() && !(is_parking && form_of(slot.object))) visitor.appendUnbarriered(slot.object);
+          if (Slot slot = slots[id]; slot.has_object()) visitor.appendUnbarriered(slot.object);
     })), JSC::ConstraintVolatility::GreyedByExecution));
   }
 };

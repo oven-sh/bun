@@ -91,7 +91,6 @@ RARE void end_pressure(void) {
 RARE void park_hosts(void) {
   Hosts& hosts = BRIDGE.hosts;
   auto* global = defaultGlobalObject(BRIDGE.realm);
-  auto& vm = BRIDGE.realm->vm();
   u64 least = STRESSING ? 1 : std::max<u64>(1 << 14, engine_size() >> 11), count = 0;
   if (hosts.indexed < least || BRIDGE.keeps_wrappers || BRIDGE.has_addresses || global->m_napiEnvs.size()) return;
   if (global->internalModuleRegistry()->internalField(InternalModuleRegistry::Field::BunFFI).get().isObject()) return;
@@ -102,7 +101,7 @@ RARE void park_hosts(void) {
   // The identity of a weak key matters.
   JSC::MarkedArgumentBuffer keys;
   if (count < least || each_weak_key([&](JSC::JSCell* key) { if (key->type() == JSC::Uint8ArrayType) keys.append(key); }) > MAX_WEAK_KEYS || keys.hasOverflowed()) return;
-  hosts.is_parking = true, vm.heap.collectNow(JSC::Sync, JSC::CollectionScope::Full), hosts.is_parking = false;
+  hosts.park(count, i64_max(known_level.left / 2, 4 << 20));
 }
 // On the engine's stack, between two messages. Each heap may be holding the garbage of the other.
 RARE void relieve_both(void) {

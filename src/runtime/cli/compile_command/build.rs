@@ -1,6 +1,6 @@
 use bun_aot::engine::{
-    EngineModuleId, ExecutableIdentity, TargetImageForm, describe_difference_of_runtime,
-    has_compiler, image_alignment, used_features,
+    EngineModuleId, ExecutableIdentity, RuntimeDifference, TargetImageForm,
+    find_difference_of_runtime, has_compiler, image_alignment, used_features,
 };
 use bun_aot::statistics::{log_part_outside_stages, log_time_outside_stages};
 use bun_ast::Loader;
@@ -35,7 +35,7 @@ use bun_trim::TrimPlan;
 
 use super::{
     AssetError, BundlerInputs, CompileFailure, CompileOutcome, CompileProduct, CompileRequest,
-    configuration, reports, trimming,
+    TemplateDifference, configuration, reports, trimming,
 };
 use crate::cli::build_command::{collect_compile_assets, to_embedded_name};
 use crate::cli::run_compiled;
@@ -531,37 +531,34 @@ fn check_template(path: &[u8]) -> Result<Target, CompileFailure> {
     }
 }
 
-fn find_difference(template: &Template) -> Option<Vec<u8>> {
-    let unreadable = || Some(b"its description of the run time can't be read".to_vec());
+fn find_difference(template: &Template) -> Option<TemplateDifference> {
+    let unreadable = Some(TemplateDifference::Runtime(RuntimeDifference::Unreadable));
     let Some(revision) = template
         .description
         .record(RuntimeDescription::HOST)
         .and_then(HostDescription::revision_in)
     else {
-        return unreadable();
+        return unreadable;
     };
-    let own_revision = bun_core::env::GIT_SHA.as_bytes();
-    if revision != own_revision {
-        let mut sentence = b"it is revision ".to_vec();
-        sentence.extend_from_slice(revision);
-        sentence.extend_from_slice(b" of Bun and this is ");
-        sentence.extend_from_slice(own_revision);
-        return Some(sentence);
+    if revision != bun_core::env::GIT_SHA.as_bytes() {
+        return Some(TemplateDifference::Revision(revision.to_vec()));
     }
     let own_stamp = bun_internal_modules_header.source_stamp;
     if template.stamp_of_builtin_modules != own_stamp {
-        return Some(b"its built-in modules have another text".to_vec());
+        return Some(TemplateDifference::BuiltinModules);
     }
     let Some(engine) = template.description.record(RuntimeDescription::ENGINE) else {
-        return unreadable();
+        return unreadable;
     };
     let Some(table) = template
         .description
         .record(RuntimeDescription::BUILTIN_TABLE)
     else {
-        return unreadable();
+        return unreadable;
     };
-    describe_difference_of_runtime(engine).or_else(|| describe_difference_of_runtime(table))
+    find_difference_of_runtime(engine)
+        .or_else(|| find_difference_of_runtime(table))
+        .map(TemplateDifference::Runtime)
 }
 
 fn build_program(
@@ -1145,7 +1142,7 @@ fn add_assets_under_root(
         let mut files = Vec::new();
         match collect_compile_assets(core::slice::from_ref(asset), b"", &mut files) {
             Err(_) if origin == AssetOrigin::Implicit => continue,
-            collected => collected.map_err(AssetError::NotCollected)?,
+            collected => collected?,
         }
 
         let asset_path = bun_paths::without_trailing_sep(asset);
@@ -1367,8 +1364,7 @@ fn add_assets_in_place(
     let mut added: std::collections::BTreeMap<Box<[u8]>, usize> = Default::default();
     for asset in assets {
         let mut files = Vec::new();
-        collect_compile_assets(core::slice::from_ref(asset), b"", &mut files)
-            .map_err(AssetError::NotCollected)?;
+        collect_compile_assets(core::slice::from_ref(asset), b"", &mut files)?;
 
         let asset_path = bun_paths::without_trailing_sep(asset);
         let asset_name = to_embedded_name(bun_paths::basename(asset_path));

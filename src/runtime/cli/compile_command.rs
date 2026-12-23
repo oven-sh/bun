@@ -11,11 +11,13 @@ mod trimming;
 
 use core::time::Duration;
 
+use bun_aot::engine::RuntimeDifference;
 use bun_aot::report::ReportMessage;
 use bun_bundler::aot::PluginSetup;
 use bun_bundler::bundle_v2::FileMap;
 use bun_bundler::options::OutputFile;
 use bun_bundler::transpiler::Transpiler;
+use bun_core::fmt::quote;
 use bun_exe_format::identity::IdentityError;
 use bun_options_types::WindowsOptions;
 use bun_options_types::aot_options::AotOptions;
@@ -134,20 +136,30 @@ pub(crate) struct CompileOutcome {
     pub(crate) check_time: Duration,
 }
 
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum AssetError {
+    #[error("failed to read the working directory: {0}")]
     WorkingDirectoryUnreadable(bun_sys::Error),
+    #[error("failed to read asset {}: {error}", quote(.asset))]
     Unreadable {
         asset: Box<[u8]>,
         error: bun_sys::Error,
     },
-    EmbedsAtEntryPoint {
-        asset: Box<[u8]>,
-    },
-    Collides {
-        asset: Box<[u8]>,
-        path: Box<[u8]>,
-    },
-    NotCollected(String),
+    #[error(
+        "asset {} would embed at the same path as the entry point; use a different outfile",
+        quote(.asset)
+    )]
+    EmbedsAtEntryPoint { asset: Box<[u8]> },
+    #[error("asset {} collides with another embedded file at {}", quote(.asset), quote(.path))]
+    Collides { asset: Box<[u8]>, path: Box<[u8]> },
+    #[error("asset {} is not a regular file or directory", quote(.asset))]
+    NeitherFileNorDirectory { asset: Box<[u8]> },
+}
+
+pub(crate) enum TemplateDifference {
+    Revision(Vec<u8>),
+    BuiltinModules,
+    Runtime(RuntimeDifference),
 }
 
 pub(crate) enum CompileFailure {
@@ -162,7 +174,7 @@ pub(crate) enum CompileFailure {
     },
     TemplateDiffers {
         path: Vec<u8>,
-        difference: Vec<u8>,
+        difference: TemplateDifference,
     },
     /// `files_checked`: 0 where the build ended before it had counted them.
     Build {

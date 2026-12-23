@@ -520,7 +520,7 @@ impl RunningFile {
         // What the file printed goes out ahead of the word that it is done, so that it is printed under the file's name.
         Output::flush();
         for refusal in crate::cli::run_compiled::refused_changes() {
-            link.emit(frame::Kind::RefusedChange, |wf| wf.str(&refusal));
+            link.emit(frame::Kind::RefusedChange, |wf| refusal.encode(wf));
         }
         let first_loads = first_loads(vm);
         link.emit(frame::Kind::FileDone, |wf| {

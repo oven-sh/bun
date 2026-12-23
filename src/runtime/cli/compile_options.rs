@@ -1,5 +1,6 @@
 use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicBool, Ordering};
+use std::io::Write as _;
 
 use bun_aot::engine::{self, RejectedOptionWord, StoredStringsForm};
 use bun_clap as clap;
@@ -284,7 +285,7 @@ pub(crate) enum OptionError<'a> {
     DeveloperWord {
         key: &'static str,
         word: Vec<u8>,
-        sentence: Vec<u8>,
+        refusal: WordRefusal<'a>,
     },
     Trim(TrimError),
     UnknownCompileKey {
@@ -294,6 +295,33 @@ pub(crate) enum OptionError<'a> {
     KeyBelongsInCompile {
         key: &'a [u8],
     },
+}
+
+pub(crate) enum WordRefusal<'a> {
+    Obfuscated,
+    Unreadable {
+        path: &'a [u8],
+        error: bun_sys::Error,
+    },
+    NotOdd,
+    NeedsCodeFromDisk,
+    TextOfEngine(Vec<u8>),
+}
+
+impl WordRefusal<'_> {
+    fn write_message(&self, out: &mut Vec<u8>) {
+        match self {
+            WordRefusal::Obfuscated => out.extend_from_slice(b"cannot be used with --obfuscate or --sourcemap=external, which keep the names of stack frames out of the executable"),
+            WordRefusal::Unreadable { path, error } => {
+                let _ = write!(out, "{} cannot be read: {error}", bstr::BStr::new(path));
+            }
+            WordRefusal::NotOdd => out.extend_from_slice(b"takes an odd number"),
+            WordRefusal::NeedsCodeFromDisk => out.extend_from_slice(
+                b"is for an executable that is built with --aot-allow-code-from-disk",
+            ),
+            WordRefusal::TextOfEngine(text) => out.extend_from_slice(text),
+        }
+    }
 }
 
 fn allowed_values(option: OptionName) -> &'static str {
@@ -454,11 +482,7 @@ impl OptionError<'_> {
                 out.extend_from_slice(b"\". Must be ");
                 out.extend_from_slice(allowed_values(*option).as_bytes());
             }
-            OptionError::DeveloperWord {
-                key,
-                word,
-                sentence,
-            } => {
+            OptionError::DeveloperWord { key, word, refusal } => {
                 if origin == RequestOrigin::BuildApi {
                     write_spelling(OptionName::Developer(*key), origin, out);
                 } else {
@@ -466,7 +490,7 @@ impl OptionError<'_> {
                     out.extend_from_slice(word);
                 }
                 out.extend_from_slice(b": ");
-                out.extend_from_slice(sentence);
+                refusal.write_message(out);
             }
             OptionError::Trim(error) => error.write_message(out),
             OptionError::UnknownCompileKey { key, suggestion } => {
@@ -811,7 +835,7 @@ pub(crate) fn apply_developer_word<'a>(
             return Err(OptionError::DeveloperWord {
                 key,
                 word: key.as_bytes().to_vec(),
-                sentence: b"cannot be used with --obfuscate or --sourcemap=external, which keep the names of stack frames out of the executable".to_vec(),
+                refusal: WordRefusal::Obfuscated,
             });
         }
         "symbols" => options.emits_symbols = true,
@@ -823,8 +847,7 @@ pub(crate) fn apply_developer_word<'a>(
                 OptionError::DeveloperWord {
                     key,
                     word: key.as_bytes().to_vec(),
-                    sentence: format!("{} cannot be read: {}", bstr::BStr::new(text), error)
-                        .into_bytes(),
+                    refusal: WordRefusal::Unreadable { path: text, error },
                 }
             })?;
         }
@@ -840,7 +863,7 @@ pub(crate) fn apply_developer_word<'a>(
             let invalid = OptionError::DeveloperWord {
                 key,
                 word: option_word(key, value),
-                sentence: b"takes an odd number".to_vec(),
+                refusal: WordRefusal::NotOdd,
             };
             options.check_order = order.ok().filter(is_permutation).ok_or(invalid)?;
         }
@@ -850,8 +873,7 @@ pub(crate) fn apply_developer_word<'a>(
                 return Err(OptionError::DeveloperWord {
                     key,
                     word: option_word(key, value),
-                    sentence: b"is for an executable that is built with --aot-allow-code-from-disk"
-                        .to_vec(),
+                    refusal: WordRefusal::NeedsCodeFromDisk,
                 });
             }
             options.isolates_code_from_disk = true;
@@ -903,7 +925,7 @@ fn add_engine_word<'a>(
         return Err(OptionError::DeveloperWord {
             key,
             word,
-            sentence,
+            refusal: WordRefusal::TextOfEngine(sentence),
         });
     }
     // A name that is written twice asks for nothing more.
@@ -1396,9 +1418,9 @@ fn exit_for_misplaced_program_file_flag() -> ! {
 /// `--no-aot` is a flag of `bun compile` alone: the other commands meet it among the flags they don't know.
 static WRITES_NO_AOT: AtomicBool = AtomicBool::new(false);
 
-fn unknown_flag_message(group: &FlagGroup, flag: &clap::UnknownLongFlag<'_>) -> Option<Vec<u8>> {
+fn reject_unknown_aot_flag(group: &FlagGroup, flag: &clap::UnknownLongFlag<'_>) {
     if !flag.name.starts_with(b"aot") {
-        return None;
+        return;
     }
     let mut message = Vec::new();
     if group
@@ -1407,7 +1429,7 @@ fn unknown_flag_message(group: &FlagGroup, flag: &clap::UnknownLongFlag<'_>) -> 
         .any(|param| param.names.long == Some(flag.name))
     {
         if flag.is_from_bun_options {
-            return None;
+            return;
         }
         message.extend_from_slice(b"--");
         message.extend_from_slice(flag.name);
@@ -1426,7 +1448,7 @@ fn unknown_flag_message(group: &FlagGroup, flag: &clap::UnknownLongFlag<'_>) -> 
     }
     message.extend_from_slice(b" The --aot flags for this command are ");
     message.extend_from_slice(group.flags.join(", ").as_bytes());
-    Some(message)
+    exit_with_message(&message);
 }
 
 #[cold]
@@ -1447,11 +1469,8 @@ pub(crate) fn reject_unknown_flags(cmd: Tag, unknown: &[clap::UnknownLongFlag<'s
     if unknown.iter().any(writes_no_aot) {
         WRITES_NO_AOT.store(true, Ordering::Relaxed);
     }
-    if let Some(message) = unknown
-        .iter()
-        .find_map(|flag| unknown_flag_message(group, flag))
-    {
-        exit_with_message(&message);
+    for flag in unknown {
+        reject_unknown_aot_flag(group, flag);
     }
 }
 

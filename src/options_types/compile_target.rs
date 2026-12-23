@@ -451,6 +451,12 @@ impl CompileTarget {
     }
 }
 
+impl fmt::Debug for CompileTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
 impl fmt::Display for CompileTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // bun-darwin-x64-baseline-v1.0.0

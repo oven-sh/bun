@@ -1,10 +1,10 @@
 use std::io::Write as _;
 
-use bun_core::fmt as bun_fmt;
+use bun_aot::engine::RuntimeDifference;
 use bun_exe_format::identity::IdentityError;
 use bun_options_types::compile_target::CompileTarget;
 
-use super::{AssetError, CompileFailure, RequestOrigin};
+use super::{CompileFailure, RequestOrigin, TemplateDifference};
 
 impl CompileFailure {
     // Lines without `error: `. The first is the error, a line that starts with `note: ` is a note.
@@ -45,15 +45,19 @@ impl CompileFailure {
             CompileFailure::TemplateDiffers { path, difference } => {
                 out.extend_from_slice(path);
                 out.extend_from_slice(b" can't run code compiled by this Bun: ");
-                out.extend_from_slice(difference);
+                write_difference(difference, out);
                 out.extend_from_slice(
                     b"\nnote: use a Bun built from the same sources with the same configuration",
                 );
             }
             CompileFailure::Build { .. } => {}
-            CompileFailure::Assets(error) => write_asset_error(error, out),
+            CompileFailure::Assets(error) => {
+                let _ = write!(out, "{error}");
+            }
             CompileFailure::Trim(error) => error.write_message(out),
-            CompileFailure::Executable(error) => out.extend_from_slice(error.slice()),
+            CompileFailure::Executable(error) => {
+                let _ = write!(out, "{error}");
+            }
             CompileFailure::Graph(error) => {
                 out.extend_from_slice(b"failed to create executable: ");
                 out.extend_from_slice(error.name().as_bytes());
@@ -77,31 +81,25 @@ impl CompileFailure {
     }
 }
 
-fn write_asset_error(error: &AssetError, out: &mut Vec<u8>) {
-    let _ = match error {
-        AssetError::WorkingDirectoryUnreadable(error) => {
-            write!(out, "failed to read the working directory: {error}")
+fn write_difference(difference: &TemplateDifference, out: &mut Vec<u8>) {
+    match difference {
+        TemplateDifference::Revision(revision) => {
+            out.extend_from_slice(b"it is revision ");
+            out.extend_from_slice(revision);
+            out.extend_from_slice(b" of Bun and this is ");
+            out.extend_from_slice(bun_core::env::GIT_SHA.as_bytes());
         }
-        AssetError::Unreadable { asset, error } => {
-            write!(
-                out,
-                "failed to read asset {}: {error}",
-                bun_fmt::quote(asset)
-            )
+        TemplateDifference::BuiltinModules => {
+            out.extend_from_slice(b"its built-in modules have another text");
         }
-        AssetError::EmbedsAtEntryPoint { asset } => write!(
-            out,
-            "asset {} would embed at the same path as the entry point; use a different outfile",
-            bun_fmt::quote(asset),
-        ),
-        AssetError::Collides { asset, path } => write!(
-            out,
-            "asset {} collides with another embedded file at {}",
-            bun_fmt::quote(asset),
-            bun_fmt::quote(path),
-        ),
-        AssetError::NotCollected(text) => out.write_all(text.as_bytes()),
-    };
+        TemplateDifference::Runtime(RuntimeDifference::Unreadable) => {
+            out.extend_from_slice(b"its description of the run time can't be read");
+        }
+        TemplateDifference::Runtime(RuntimeDifference::Fact { name, here, there }) => {
+            out.extend_from_slice(name);
+            let _ = write!(out, " is {there} there and {here} here");
+        }
+    }
 }
 
 fn write_overwrite(origin: RequestOrigin, outfile: &[u8], role: &[u8], out: &mut Vec<u8>) {

@@ -81,6 +81,44 @@ bool isDiagnosingLoadFailure();
 JSC::JSValue errorIfCodeOutsideImageIsRefused(JSC::JSGlobalObject*, ErrorCode, const WTF::String& path);
 // `bun test --aot` loads native addons that were not compiled with the program, and lists them at the end.
 bool letsTestRunLoadAddon(JSC::JSGlobalObject*, const WTF::String& path);
+// These two mirror the enums of the same names in src/runtime/cli/run_compiled.rs.
+enum class SourceRun : uint8_t {
+    PluginAnswers,
+    UnderQuery,
+    LoadedAgain,
+    Worker,
+};
+enum class RepeatedRun : uint8_t {
+    Failed,
+    PrivateCopy,
+    SecondInstance,
+    MockedDuringImport,
+    MockAddsNames,
+    LoadsItsImporter,
+    ExportsNamesOfMocks,
+    RunsAmongLoads,
+    RequireRejected,
+    AwaitsMockedAgain,
+    ResetWhileAwaiting,
+    BuiltinMockChanged,
+    TestFilesRunAgain,
+    LoadFailsToLink,
+    ResetUnderMock,
+    EarlierMockHasOriginal,
+    ThrewBehindAwait,
+    OriginalNotRequested,
+    PreloadMocksIt,
+    MockOfPreloadUndone,
+    FactoryNotSettled,
+    ImportedBelowOriginal,
+    MockedDuringFactory,
+    LoadedByHook,
+    MockedOverMockOfHook,
+    LaterRunMocked,
+    FactoryFailedInLaterRun,
+};
+void recordFileRunFromSource(JSC::JSGlobalObject*, const WTF::String& path, SourceRun why);
+void recordRepeatedFileRun(JSC::JSGlobalObject*, const WTF::String& path, RepeatedRun why);
 // Whether the executable contains a file at the path. A native addon there is not code from disk.
 bool isFileInExecutable(const WTF::String& path);
 // The same for a file that loads as a database or an HTML page under a computed name.

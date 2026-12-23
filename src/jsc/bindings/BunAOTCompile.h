@@ -49,7 +49,7 @@ extern "C" void Bun__AOT__freeResult(BunAOTResult*);
 extern "C" size_t Bun__AOT__imageAlignment();
 extern "C" void Bun__AOT__relocateImage(uint8_t* image, size_t size, uint64_t address);
 #endif
-extern "C" size_t Bun__AOT__describeDifferenceOfRuntime(const uint8_t* description, size_t size, uint8_t* message, size_t capacity);
+extern "C" bool Bun__AOT__findDifferenceOfRuntime(BunAOTBytes description, BunAOTBytes* name, uint64_t* here, uint64_t* there); // No name: the description can't be read.
 extern "C" BunAOTBytes Bun__AOT__describeRegExpSyntaxError(BunAOTBytes pattern, BunAOTBytes flags);
 extern "C" uint32_t Bun__AOT__classifyRegExpLiteral(BunAOTBytes pattern, BunAOTBytes flags);
 extern "C" BunAOTBytes Bun__AOT__describeRegExpConstructionError(BunAOTBytes pattern, BunAOTBytes flags);

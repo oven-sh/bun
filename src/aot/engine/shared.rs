@@ -19,6 +19,15 @@ pub struct RejectedOptionWord {
     pub sentence: Vec<u8>,
 }
 
+pub enum RuntimeDifference {
+    Unreadable,
+    Fact {
+        name: &'static [u8],
+        here: u64,
+        there: u64,
+    },
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum RegExpLiteralCreation {
     FromRecord,
@@ -67,19 +76,14 @@ pub fn image_alignment() -> usize {
     Bun__AOT__imageAlignment()
 }
 
-pub fn describe_difference_of_runtime(description: &[u8]) -> Option<Vec<u8>> {
-    let mut sentence = vec![0u8; 256];
-    // SAFETY: the engine reads `description.len()` bytes and writes at most `sentence.len()`.
-    let length = unsafe {
-        Bun__AOT__describeDifferenceOfRuntime(
-            description.as_ptr(),
-            description.len(),
-            sentence.as_mut_ptr(),
-            sentence.len(),
-        )
-    };
-    sentence.truncate(length);
-    (length > 0).then_some(sentence)
+pub fn find_difference_of_runtime(description: &[u8]) -> Option<RuntimeDifference> {
+    let (mut name, mut here, mut there) = (FfiSlice::new(&[]), 0, 0);
+    let differs =
+        Bun__AOT__findDifferenceOfRuntime(description.into(), &mut name, &mut here, &mut there);
+    differs.then(|| match name.as_slice() {
+        [] => RuntimeDifference::Unreadable,
+        name => RuntimeDifference::Fact { name, here, there },
+    })
 }
 
 pub fn describe_regexp_syntax_error(pattern: &[u8], flags: &[u8]) -> Option<&'static [u8]> {
@@ -129,12 +133,12 @@ unsafe extern "C" {
         stored: &mut StoredStrings,
         take: extern "C" fn(&mut StoredStrings, FfiSlice<'_>, FfiSlice<'_>),
     ) -> u32;
-    fn Bun__AOT__describeDifferenceOfRuntime(
-        description: *const u8,
-        size: usize,
-        message: *mut u8,
-        capacity: usize,
-    ) -> usize;
+    safe fn Bun__AOT__findDifferenceOfRuntime(
+        description: FfiSlice<'_>,
+        name: &mut FfiSlice<'static>,
+        here: &mut u64,
+        there: &mut u64,
+    ) -> bool;
     safe fn Bun__AOT__describeRegExpSyntaxError(
         pattern: FfiSlice<'_>,
         flags: FfiSlice<'_>,

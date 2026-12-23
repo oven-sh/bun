@@ -2,7 +2,9 @@
 
 use bstr::{BStr, BString};
 use bun_lint::fix::{Fix, SuggestionKind};
-use bun_lint::linter::{ConfigError, LintMessage, RuleId, Suggestion, Utf16Offsets};
+use bun_lint::linter::{
+    ConfigError, LintMessage, RuleId, Suggestion, Utf16Offsets, is_parse_error,
+};
 use bun_lint::options::Json;
 use bun_lint::runner::RuleEntry;
 use bun_lint::utils::sort;
@@ -70,9 +72,7 @@ impl Outcome {
         let mut fixes: Vec<_> = messages.iter().filter_map(fix_of).collect();
         Outcome {
             has_held_back_fix: messages.iter().any(|it| held_back(it).is_some()),
-            has_parse_errors: messages
-                .iter()
-                .any(|it| it.is_fatal && it.message.starts_with(b"Parsing error")),
+            has_parse_errors: messages.iter().any(is_parse_error),
             messages: messages
                 .iter()
                 .map(|it| Reported::new(entry, code, it))

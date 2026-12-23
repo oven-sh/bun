@@ -196,7 +196,7 @@ const SPELLINGS = {
     (text.has(/\bWebAssembly\b/) && text.has(".grow(")) ||
     runsWebAssembly(text),
   wasm: runsWebAssembly,
-  nativeCode: /"bun:ffi"|\bBun\.FFI\b|\bdlopen\b|\.node["`]/,
+  nativeCode: /"bun:ffi"|\bBun\.FFI\b|\bdlopen\b|(?<!(With\(|[=!]== )")\.node["`]/,
   moduleGraphs: /\bModuleGraph\b/,
   sendsJSON: (text: ProgramText) => text.has(/\bResponse\.json\b/) && !text.has("rawJSON"),
   stack: /\.stack\b(?!\.(push|pop|length)\b|\[)|\bstack\d* \} = (new |e)/,

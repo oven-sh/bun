@@ -65,6 +65,16 @@ const ways = {
   "cookie.value": [() => new Bun.Cookie("a", lend()), it => (it.value = "1")],
   "cookie.path": [() => new Bun.Cookie("a", "1", { path: lend("/") }), it => (it.path = "/")],
   "cookie.domain": [() => new Bun.Cookie("a", "1", { domain: lend() }), it => (it.domain = "a")],
+  "cookie.domain = undefined": [
+    () => new Bun.Cookie("a", "1", { domain: lend() }),
+    it => (it.domain = undefined),
+    it => it.domain === null,
+  ],
+  "cookie.domain = null": [
+    () => new Bun.Cookie("a", "1", { domain: lend() }),
+    it => (it.domain = null),
+    it => it.domain === null,
+  ],
   "mime.type": [() => Object.assign(new MIMEType("a/b"), { type: lend() }), it => (it.type = "a")],
   "url.href =": [() => changed("http://a/"), it => (it.href = "http://b/")],
   "url.hash =": [() => changed("http://a/"), it => (it.hash = "a"), it => it.href.endsWith("?a=1#a")],

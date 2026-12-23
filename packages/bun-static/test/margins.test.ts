@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { bunEnv, bunExe, isASAN, isMusl, tempDir } from "../../../test/harness";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
 /** The megabytes that each case has to do with. With 0, only its result counts. */
@@ -8,7 +9,9 @@ const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: 
 const LIMITS = {
   margins: { text: 0, texts: 0, decoding: 245, pieces: 200, letters: 160, normal: 0, numbers: 0, nested: 330, chain: 260, rows: 320, matches: 0, query: 220 },
   copies: { spread: 130, assign: 140, clone: 140, inspect: 250, variables: 250, cookies: 0, json5: 0, lengths: 200, form: 170, odd: 0 },
-  chunks: { chunks: 280 },
+  chunks: { chunks: 280, others: 0 },
+  sharing: { lifetimes: 0 },
+  trays: { changes: 0, columns: 270, kinds: 280, escaped: 470 },
 };
 /** Where only some kinds of programs have one. */
 const OWN_LIMITS: Record<string, Record<string, number>> = {
@@ -33,6 +36,26 @@ describe.skipIf(!hasTier).each(Object.keys(OWN_LIMITS))("no more memory than Bun
     await Promise.all(Object.keys(LIMITS).flatMap(p => [isASAN || build(p, p), build(p, p + "-checked", "--check")]));
   }, 900_000);
   afterAll(() => directory[Symbol.dispose]());
+
+  describe.if(without === "inference" && !isASAN)("with the engine", () => {
+    beforeAll(() => build("engine", "engine"), 300_000);
+    const within = (limit: number, name: string) => run(["./engine", name], { BUN_STATIC_MEMORY_MB: String(limit) });
+    test("starts no thread for malloc if there is plenty of memory", async () => {
+      expect((await within(4000, "threads")).join()).not.toContain("scavenger");
+    });
+    test("copies a large answer once", async () => {
+      const [length, peak] = await within(2000, "answer");
+      expect(length).toBe("200000000");
+      expect(+peak).toBeLessThan(480);
+    });
+    test.skipIf(isMusl || !hasTier || +readFileSync("/proc/sys/vm/max_map_count", "utf8") > 2 ** 20)(
+      "copies a string if it runs out of mappings",
+      async () => {
+        expect(await within(350, "mappings")).toEqual(["ab\n"]);
+      },
+      60_000,
+    );
+  });
 
   for (const [program, limits] of Object.entries(LIMITS))
     describe.each(Object.entries(limits))("%s", (name, usual) => {

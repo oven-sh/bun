@@ -516,7 +516,7 @@ public:
     u32* digests = (u32*)map_room(1ul << 31);
     Stack<R> texts;
     u32 digest_of(P s) {
-      static char block[BLOCK_ROOM];
+      NO_ROOT char block[BLOCK_ROOM];
       u32 digest = LEN(s);
       for (u64 n = 0; n * cold_block() < std::min<u64>(LEN(s), HUGE_TEXT); n++) {
         P at = is_rope(s) ? (in.work += unpack_block(block, s, n), block) : DATA(s) + (n * cold_block() << IS_WIDE(s));

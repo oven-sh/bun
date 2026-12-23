@@ -45,6 +45,10 @@ static B unmark(R cell) {
   return put_bit(live_bits, cell, false), true;
 }
 
+// In parts, a bit for each granule of a page. Its cards are such bits too.
+typedef u64 PageBits __attribute__((vector_size(PAGE / CARD), aligned(1), may_alias));
+#define BITS_OF_PAGE(table, n) (((PageBits*)(table))[n])
+
 // Allocation
 // In a small program, each size keeps its first page. If it is seldom used, most of that is never touched.
 static u32 home_pages[ALL_BINS];
@@ -277,6 +281,8 @@ INLINE B is_cell_asleep(R cell) { return is_asleep(cell) && PAGE_OF(cell)->size;
 // See mortal.h.
 OUTLINE void clear_dead_pieces(void);
 static B was_full, has_cleared_pieces;
+// How many are sorted out before any of them is looked at.
+constexpr u64 PAGES_AT_ONCE = 256;
 struct Marker {
   // What is collected. All else counts as marked.
   u32 low, size;
@@ -645,8 +651,8 @@ struct Marker {
 
   // The stack
 
-  // The cells that it points into, in order.
-  List<R> pinned;
+  // The cells that it points into, and a table of them.
+  List<R> pinned, pinned_table;
   std::bitset<4096> may_be_pinned;
   // Half of any number or foreign pointer is likely to hit a huge string. A true pointer far into one has 64 bits, unless a view starts there.
   static B is_stray(R cell, R word, P at) {
@@ -655,7 +661,7 @@ struct Marker {
   }
   // An owned array that "shift" has emptied may point at the end of its storage.
   template<typename Visit> void each_pointee(P from, P to, Visit visit) {
-    each_word(from, to, [&](R word, P at) {
+    each_word(from, to, [&](R word, P at) __attribute__((always_inline)) {
       if (R cell = cell_at(word); cell && !is_stray(cell, word, at)) visit(cell);
       if (R cell = UNLIKELY(UNTYPED(u32, at + 4) == (OWNS_DATA | SHIFTED)) ? cell_at(word - 1) : 0) visit(cell);
     });
@@ -673,15 +679,26 @@ struct Marker {
     std::ranges::sort(skipped), skipped.append(first_frame);
     for (P to : skipped) each_pointee(std::exchange(from, to + 4), to, [&](R cell) { work += 32, pinned.append(cell), may_be_pinned[cell / 16 % 4096] = true; });
     if (STRESSING && stress.seed && reason & AMID_OBJECT && !stress.below(4)) invent_stale_words();
-    std::ranges::sort(pinned), removeRepeatedElements(pinned);
+    tabulate_pinned();
   }
-  B is_unfinished(R cell) { return reason & AMID_OBJECT && may_be_pinned[cell / 16 % 4096] && std::ranges::binary_search(pinned, cell); }
+  R& entry_of_pinned(R cell) {
+    for (u64 n = cell * 0x9e3779b97f4a7c15 >> 32;; n++) if (R& entry = pinned_table[n & (pinned_table.size() - 1)]; !std::min(entry, entry ^ cell)) return entry;
+  }
+  // Each is then in the list once.
+  void tabulate_pinned(void) {
+    pinned_table.resize(std::bit_ceil(2 * pinned.size() + 1)), std::ranges::fill(pinned_table, 0);
+    u64 count = 0;
+    for (R cell : pinned) __builtin_prefetch(R_P(cell)), pinned[count] = cell, count += !std::exchange(entry_of_pinned(cell), cell);
+    pinned.shrink(count);
+  }
+  B is_unfinished(R cell) { return reason & AMID_OBJECT && may_be_pinned[cell / 16 % 4096] && entry_of_pinned(cell); }
   // Guessing would take all of their entries for strong. From here on, the pinned cells stay the same.
   void unpin_weak_tables(void) {
-    pinned.removeAllMatching([&](R cell) {
+    u64 count = pinned.removeAllMatching([&](R cell) {
       auto has_it = [&](Vector& list) { return std::ranges::contains(std::span(list.items, list.length), cell); };
       return has_objects(*PAGE_OF(cell)) && is_weak_table(R_P(cell)) && std::ranges::any_of(weak_tables_made, has_it) && (note_stores(R_P(cell), PAGE_OF(cell)->size), found.append(cell), true);
     });
+    if (count) tabulate_pinned();
   }
   void keep_pinned(void) {
     for (R cell : pinned) reason & AMID_OBJECT && has_objects(*PAGE_OF(cell)) ? set(cell) : keep_cell(cell);
@@ -725,29 +742,67 @@ struct Marker {
   void scan_words(P from, P to) {
     each_word(from, to, [&](R word, P at) { if (!((u64)at < HEAP && (u64)at >= IMAGE + 8 && scan_elements(at - 8)) && is_dead(word) && !(is_thorough() && is_number(at))) found.append(word); });
   }
+  // Several at a time, so that their cache misses overlap. There are no edges yet.
+  u64 postponed = 0;
+  Range* postponed_ranges(void) { return (Range*)(edges + 4 * MAX_EDGES); }
+  ALWAYS_INLINE void scan_later(R from, R to) {
+    __builtin_prefetch(R_P(from)), __builtin_prefetch(R_P(to - 1)), postponed_ranges()[postponed] = { from, to };
+    if (++postponed == 32) scan_postponed();
+  }
+  // Leaves those of the edges that are inside and have no mark.
+  R* keep_dead(R* end) {
+    R* out = edges;
+#pragma nounroll
+    for (u64 *bits = live_bits, shift = 3 + HAS_PARTS; R p : std::span(edges, append_inside(edges, end))) *out = p, out += !(bits[p >> shift >> 6] >> (p >> shift) % 64 & 1);
+    return out;
+  }
+  [[gnu::noinline]] void scan_postponed(void) {
+    static_assert(MAX_EDGES + MAX_SMALL / 4 + 32 <= 4 * MAX_EDGES);
+    R* out = edges;
+    auto sort_out = [&] { work += 2 * (out - edges), found.append(std::span(edges, keep_dead(std::exchange(out, edges)))); };
+    for (auto [from, to] : std::span(postponed_ranges(), std::exchange(postponed, 0))) {
+      if (from < HEAP || reason & MOVING || is_asleep(to + 63ul)) { scan_words(R_P(from), R_P(to)); continue; }
+      // Most are short, so this must not become a call. It reads past the end. The heap is followed by room for that, but it would wake a page.
+      for (u32 n = 0; n < to - from; n += 64) memcpy((P)out + n, R_P(from) + n, 64), ({ asm(""); });
+      if ((out += (to - from) / 4) >= edges + MAX_EDGES) sort_out();
+    }
+    if (out > edges) sort_out();
+  }
   void scan_card(u32 from) {
     work += 32;
-    if (from < HEAP) return scan_words(R_P(from), R_P(from) + CARD);
+    if (from < HEAP) return scan_later(from, from + CARD);
     if (!PAGE_OF(from)->size) return found_in_large.size() && found_in_large.last().to == from ? (void)(found_in_large.last().to += CARD) : found_in_large.append({ from, from + CARD });
     Page& page = *PAGE_OF(from);
     for (u32 cell = start_of_cell(from), to = std::min<u32>(from + CARD, (from & -PAGE) + page.carved); cell < to; cell += page.size)
       if (has_objects(page)) *top = cell, top += (cell < low || has_bit(live_bits, cell)) & (std::exchange(latest, cell) != cell);
-      else if (!is_dead(cell)) scan_words(R_P(std::max(cell, from)), R_P(std::min(cell + page.size, to)));
+      else if (!is_dead(cell)) scan_later(std::max(cell, from), std::min(cell + page.size, to));
   }
   void scan_cards(u64 at, u64 hits) {
     for (hits &= ~0ul / ((1 << HIT_BITS) - 1); hits; hits &= hits - 1) scan_card(at + first_of(hits) * CARD);
   }
   // The pages that have a card set, or an earlier one of these ages.
-  template<typename Visit> void each_written_page(u64 from, u64 to, u8 ages, Visit visit) {
+  [[gnu::noinline]] static u32* find_written_pages(u32* out, u64 first, u64 end, u8 ages) {
     auto has_any = [](u64 n, u64 count) __attribute__((always_inline)) {
       Chunk all {};
       for (u32 at = 0; at < count * PAGE / CARD; at += 16) all |= CHUNK(card_of(n * PAGE) + at);
       return hits_of(all != 0);
     };
-    for (u64 first = from / PAGE; first * PAGE < to; first += 8, work += 24)
+    for (; first < end; first += 8)
       if (UNTYPED(u64, card_ages + first) & ages * (~0ul / 255) || has_any(first, 8))
-        for (u64 n = first; n < first + 8 && n * PAGE < to; n++) if (card_ages[n] & ages || has_any(n, 1)) work += 32, visit(n);
+        for (u64 n = first; n < std::min(first + 8, end); n++) *out = n, out += !!((card_ages[n] & ages) | has_any(n, 1));
+    return out;
   }
+  void with_written_pages(u64 from, u64 to, u8 ages, auto visit) {
+    work += 3 * (to - from) / PAGE;
+    for (u64 first = from / PAGE, end = (to + PAGE - 1) / PAGE; first < end; first += PAGES_AT_ONCE) {
+      u32 room[PAGES_AT_ONCE + 16];
+      std::span pages(room, find_written_pages(room, first, std::min(first + PAGES_AT_ONCE, end), ages));
+      work += 32 * pages.size();
+      for (u64 n : pages) __builtin_prefetch(&BITS_OF_PAGE(earlier_cards, n)), __builtin_prefetch(live_bits + n * WORDS_OF_PAGE);
+      visit(pages);
+    }
+  }
+  void each_written_page(u64 from, u64 to, u8 ages, auto visit) { with_written_pages(from, to, ages, [&](std::span<u32> pages) { std::ranges::for_each(pages, visit); }); }
   // Nothing else tells a full collection where the image and the build point at the heap.
   void scan_fixed_cards(u64 from, u64 to) {
     u8 due = keeps_marks() ? 0 : is_young() ? RECENT_CARD : 255;
@@ -762,13 +817,15 @@ struct Marker {
         if (n < FIRST_PAGE || page_state[n] == USED) scan_cards(at, hits_of((is_new | (ages & due)) != 0));
       }
     });
+    // Those of the image may add to the stack, where the other cards keep a list.
+    scan_postponed();
   }
   // Young cells lie between the old ones, and most stores go to them. So only the cells that a bit falls into are read.
   static constexpr u32 CARD_WORDS = PAGE / CARD / 8;
-  void scan_short_cells(u64 n, const u64 (&written)[CARD_WORDS + 1]) {
+  void scan_short_cells(u64 n, const PageBits* cards) {
     u32 size = state.pages[n].size;
-    u64 near[CARD_WORDS + 1], inverse = UINT32_MAX / size + 1ul;
-    std::ranges::copy(written, near);
+    u64 written[CARD_WORDS + 1] {}, near[CARD_WORDS + 1] {}, inverse = UINT32_MAX / size + 1ul;
+    *(PageBits*)written = *(PageBits*)near = *cards;
     for (u32 left = (size + 11) / 16, step = 1; (step = std::min(step, left)); left -= step, step *= 2)
       for (u32 k = 0; k < CARD_WORDS; k++) near[k] |= near[k] >> step | near[k + 1] << (64 - step);
     R* out = top;
@@ -778,31 +835,37 @@ struct Marker {
         *out = n * PAGE + offset, out += !!(UNTYPED(u64, (P)written + first / 8) >> first % 8 & ((2ul << (last - first)) - 1));
       }
     if (has_objects(state.pages[n])) top = out;
-    else for (R cell : std::span(top, out)) scan_words(R_P(cell), R_P(cell) + size);
+    else for (R cell : std::span(top, out)) scan_later(cell, cell + size);
+  }
+  // Ages the cards of a page, and gives those that count for this collection. Returns whether they are to be read.
+  ALWAYS_INLINE B take_cards(u64 n, PageBits* due) {
+    static_assert(CARD == 8 * 16);
+    Page& page = state.pages[n];
+    PageBits written = *due = BITS_OF_PAGE(CARDS, n);
+    u64 wanted = -(u64)(!!(reason & AGAIN) & !!card_ages[n]);
+    B has_survivors = page_state[n] == USED && (page.size ? page.used : has_survived(page.head * PAGE)), ages = !(reason & AMID_EPOCH);
+    page_contents[n] = UNSEARCHED;
+    if (ages || !has_survivors) memset(card_of(n * PAGE), 0, PAGE / CARD), card_ages[n] = 0;
+    if (!has_survivors) return false;
+    if (HAS_PARTS) *due |= BITS_OF_PAGE(earlier_cards, n) & wanted;
+    if (HAS_PARTS && ages) BITS_OF_PAGE(earlier_cards, n) = written, card_ages[n] = __builtin_reduce_or(written) ? RECENT_CARD : 0;
+    return is_young() && (page.size ? !has_no_references(page) : !is_dead(page.head * PAGE));
+  }
+  void scan_page(u64 n, const PageBits* written) {
+    Page& page = state.pages[n];
+    if (HAS_PARTS && page.size - 1u < (has_objects(page) ? 768 : CARD)) return scan_short_cells(n, written);
+    for (u64 at = n * PAGE; at < (n + 1) * PAGE; at += 16 * CARD) {
+      Chunk cards = CHUNK((P)written + at % PAGE / CARD);
+      // A short cell starts in the same card or at the end of the one before.
+      typedef u16 Pairs __attribute__((vector_size(32), aligned(1), may_alias));
+      if (P marks = (P)live_bits + at / 64; page.size - 1u < CARD)
+        cards &= __builtin_convertvector((*(Pairs*)marks | (*(Pairs*)(marks - 2) & (u16)(65535 << (CARD - page.size) / 8))) != 0, Chunk);
+      scan_cards(at, hits_of(cards != 0));
+    }
   }
   void scan_own_cards(void) {
-    static_assert(CARD == 8 * 16);
-    each_written_page(first_own(), page_top * PAGE, RECENT_CARD, [&](u64 n) {
-      Page& page = state.pages[n];
-      if (has_large_build()) for (u64* table : { (u64*)CARDS, (u64*)earlier_cards, live_bits }) __builtin_prefetch(table + (n + 8) * CARD_WORDS);
-      u64 written[CARD_WORDS + 1] {}, any = 0, wanted = reason & AGAIN && card_ages[n] ? ~0ul : 0;
-      B has_survivors = page_state[n] == USED && (page.size ? page.used : has_survived(page.head * PAGE)), ages = !(reason & AMID_EPOCH);
-      memcpy(written, card_of(n * PAGE), PAGE / CARD), page_contents[n] = UNSEARCHED;
-      if (ages || !has_survivors) memset(card_of(n * PAGE), 0, PAGE / CARD), card_ages[n] = 0;
-      if (!has_survivors) return;
-      u64* earlier = (u64*)earlier_cards + n * CARD_WORDS;
-      for (u32 k = 0; k < CARD_WORDS * HAS_PARTS; k++) any |= written[k], written[k] |= (ages ? std::exchange(earlier[k], +written[k]) : earlier[k]) & wanted;
-      if (any && ages) card_ages[n] = RECENT_CARD;
-      if (!is_young() || (!page.size && is_dead(page.head * PAGE))) return;
-      if (HAS_PARTS && page.size - 1u < (has_objects(page) ? 768 : CARD)) return scan_short_cells(n, written);
-      for (u64 at = n * PAGE; at < (n + 1) * PAGE; at += 16 * CARD) {
-        Chunk cards = CHUNK((P)written + at % PAGE / CARD);
-        // A short cell starts in the same card or at the end of the one before.
-        typedef u16 Pairs __attribute__((vector_size(32), aligned(1), may_alias));
-        if (P marks = (P)live_bits + at / 64; page.size - 1u < CARD)
-          cards &= __builtin_convertvector((*(Pairs*)marks | (*(Pairs*)(marks - 2) & (u16)(65535 << (CARD - page.size) / 8))) != 0, Chunk);
-        scan_cards(at, hits_of(cards != 0));
-      }
+    with_written_pages(first_own(), page_top * PAGE, RECENT_CARD, [&](std::span<u32> pages) {
+      for (PageBits written; u64 n : pages) if (take_cards(n, &written)) scan_page(n, &written);
     });
   }
   // Of the objects that the cards have led to. Large storage is left to its own cards, unless it is new.
@@ -826,19 +889,32 @@ struct Marker {
   // From this position on. The keys are strings, so they lead to no object.
   // The other positions stay with their bodies.
   void settle_shapes(Vector& bodies, u64 kept, std::initializer_list<u64*> positions = {}) {
-    for (R at : std::span(bodies.items + kept, bodies.length - kept)) {
+    R* out = edges;
+    for (R *next = bodies.items + kept, *end = bodies.items + bodies.length; next < end;) {
+      auto ahead = [&](u64 n) { return (Body*)R_P(*std::min(next + n, end - 1)); };
+      // This reads bodies and shapes, and would wake them.
+      if (LIKELY(!sleeping_pages)) __builtin_prefetch(ahead(16)), __builtin_prefetch(SHAPE(ahead(8))), __builtin_prefetch(PROPERTIES(SHAPE(ahead(3))));
+      R at = *next++;
       if (is_asleep(at)) { bodies.items[kept++] = at; continue; }
       Shape* s = SHAPE((Body*)R_P(at));
-      if (!is_inside(at) || !is_dead(start_of_cell(at))) bodies.items[kept++] = at, keep_shape(s);
+      if (!is_inside(at) || !is_dead(start_of_cell(at))) bodies.items[kept++] = at, out = keep_shape(s, out);
       else for (destroy_shape(s), note_lost_shape(at); u64* position : positions) *position -= kept < *position;
     }
+    if (out > edges) flush(out);
     bodies.length = kept, drain();
   }
-  void keep_shape(Shape* s) {
-    if (is_asleep((u64)s)) return;
+  // Adds the keys to the edges.
+  R* keep_shape(Shape* s, R* out) {
+    if (is_asleep((u64)s)) return out;
     set(P_R((P)s)), set(s->properties), set(s->index), work += 32 + 4 * s->count;
-    if (is_cell_asleep(s->properties)) return;
-    for (auto [key, flags] : std::span(PROPERTIES(s), s->count)) if (!(key & 1)) mark(key);
+    if (is_cell_asleep(s->properties)) return out;
+#pragma nounroll
+    for (B at_once = STRESSING || reason & MOVING; auto [key, flags] : std::span(PROPERTIES(s), s->has_heap_keys || verifies ? s->count : 0)) {
+      R edge = key & ((key & 1) - 1);
+      if (at_once) mark(edge);
+      else if (*out++ = edge; UNLIKELY(out >= edges + MAX_EDGES)) out = flush(out);
+    }
+    return out;
   }
   // A root has pointed at those that are in use.
   void settle_shapes_of_owned(void) {
@@ -914,7 +990,7 @@ static void mark_roots(Marker& m, P frame) {
   m.scan_fixed_cards(IMAGE, (u64)NEW_SYMBOLS + symbol_bytes);
   if (m.reason & COMPLETELY) for (R at : std::span(cards_of_build.items, cards_of_build.length)) was_written(at) ? (void)0 : m.scan_card(at);
   else m.scan_fixed_cards(HEAP, HEAP + program.heap_size);
-  m.scan_own_cards(), m.unpin_weak_tables(), m.skip_old_storage(), m.keep_pinned();
+  m.scan_own_cards(), m.scan_postponed(), m.unpin_weak_tables(), m.skip_old_storage(), m.keep_pinned();
   for (R word : m.found) m.guess(word);
   for (auto [from, to] : m.found_in_large) m.guess_and_drain(R_P(from), R_P(to));
   HAS_PARTS ? m.guess(UNTYPED(R, R_P(parts.thrown))) : mark_regions(m);
@@ -957,10 +1033,12 @@ static void sweep_build(void) {
 #include "cold.h"
 #include "moving.h"
 // In parts, before a young collection: the survivors that are not old either lose their marks, or are taken for old.
+INLINE void review_page(u64 n, B again) {
+  if (again) BITS_OF_PAGE(live_bits, n) = BITS_OF_PAGE(older_bits, n) & BITS_OF_PAGE(ripe_bits, n);
+  else BITS_OF_PAGE(older_bits, n) = BITS_OF_PAGE(ripe_bits, n) = BITS_OF_PAGE(live_bits, n);
+}
 static void review_survivors(B again) {
-  for (u64 n = first_own() / PAGE; n < page_top; n++)
-    for (u64 at = n * Marker::CARD_WORDS, end = at + Marker::CARD_WORDS * state.pages[n].has_young; at < end; at++)
-      again ? live_bits[at] = older_bits[at] & ripe_bits[at] : older_bits[at] = ripe_bits[at] = live_bits[at];
+  for (u64 n = first_own() / PAGE, end = page_top; n < end; n++) if (state.pages[n].has_young) review_page(n, again);
 }
 // At rest, all survivors are taken for old. Until the next collection, the marks then say all that there is to know.
 static B are_ages_forgotten;

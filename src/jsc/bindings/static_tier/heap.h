@@ -357,6 +357,7 @@ static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
 // The lowest room for so many pages.
 static u64 find_pages(u64 count) {
   auto search = [](u64 start, u64 count) {
+    while (start + 8 <= page_top && UNTYPED(u64, page_state + start) == USED * (~0ul / 255)) start += 8;
     for (u64 n = count; n && start < page_top;) page_state[std::min(start + n - 1, PAGE_LIMIT)] == USED ? start += std::exchange(n, count) : n--;
     return start;
   };

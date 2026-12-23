@@ -23,12 +23,12 @@ impl<'a> SimpleArgument<'a> {
     }
 }
 
-/// Up to five characters. oxfmt counts bytes, so to it `/[“”]/` is long.
-fn is_short_pattern(pattern: &[u8], flavor: Flavor) -> bool {
-    match flavor.is_oxfmt() {
-        true => pattern.len() <= 5,
-        false => crate::ir::width::string_width(pattern) <= 5,
-    }
+/// The pattern of a regular expression that is up to five columns wide. oxfmt counted bytes up to 0.74, so to those
+/// `/[“”]/` is long.
+#[inline(never)]
+pub(crate) fn is_short_pattern(pattern: &[u8], flavor: Flavor) -> bool {
+    // Text is never wider than its byte length.
+    pattern.len() <= 5 || crate::ir::width::string_width_as(pattern, flavor) <= 5
 }
 
 fn is_simple(e: Expr<'_>, depth: u8, flavor: Flavor) -> bool {

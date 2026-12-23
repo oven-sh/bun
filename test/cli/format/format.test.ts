@@ -1617,6 +1617,71 @@ describe.concurrent("bun fmt", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  // oxfmt counted these in bytes up to 0.74 and counts columns since 0.75 (oxc-project/oxc#28098). Prettier never
+  // counted bytes. Here the oxfmt flavor follows 0.75, not 0.72.
+  test("with an oxfmt config, a short name, pattern or argument is measured in columns", async () => {
+    const target = "someVeryLongVariableNameForTheAssignmentTarget.someProperty";
+    // The statement as oxfmt 0.75.0 prints it, and as oxfmt 0.72.0 prints it.
+    const rows = [
+      [
+        'const s = (t: string) => t.trim().toLowerCase().replace(/[à-ÿ]/g, "");\n',
+        'const s = (t: string) =>\n  t\n    .trim()\n    .toLowerCase()\n    .replace(/[à-ÿ]/g, "");\n',
+      ],
+      [
+        `const q = text.replace(/[“”]/g, '"').replace(/\\s+/g, " ").trim();\n`,
+        `const q = text\n  .replace(/[“”]/g, '"')\n  .replace(/\\s+/g, " ")\n  .trim();\n`,
+      ],
+      [
+        "古.object({ aaaaaaaaaaaa: 1 })\n  .bbbbbbbbbbbbbbbbbb()\n  .cccccccccccccccccccc()\n  .ddddddddddddddddd();\n",
+        "古\n  .object({ aaaaaaaaaaaa: 1 })\n  .bbbbbbbbbbbbbbbbbb()\n  .cccccccccccccccccccc()\n  .ddddddddddddddddd();\n",
+      ],
+      ...["漢字漢字漢字漢字", "/漢字漢字漢字漢字/", "`漢字漢字漢字漢字`", "漢字漢字漢字漢字()"].map(argument => [
+        `${target} =\n  translateTheThing(${argument});\n`,
+        `${target} = translateTheThing(\n  ${argument},\n);\n`,
+      ]),
+    ];
+    const config = { ".oxfmtrc.json": `{ "printWidth": 80 }` };
+    const [columns, bytes] = [0, 1].map(version => ({ "a.ts": rows.map(row => row[version]).join("") }));
+    const result = await format({ ...config, ...bytes }, [], { reads: ["a.ts"] });
+    expect(result.files).toEqual(columns);
+    expect(result.exitCode).toBe(0);
+    // And what it prints is taken for formatted.
+    expect((await format({ ...config, ...columns }, ["--check", "a.ts"])).exitCode).toBe(0);
+  });
+
+  // oxfmt measures with the `unicode-width` crate. Each row is a text and the columns that the crate gives it, which
+  // Prettier does not: a call that ends in column 80 stays, and one column more breaks it, in oxfmt 0.72.0 too.
+  test.each([
+    ["U+17D8, a Khmer sign", "\u17D8", 3],
+    ["U+17A4, a Khmer letter", "\u17A4", 2],
+    ["a digit before U+FE0F", "1\uFE0F", 2],
+    ["a keycap without U+FE0F", "#\u20E3", 1],
+    ["U+261D, an emoji that is text by default", "\u261D", 1],
+    ["U+261D before a joiner and an emoji", "\u261D\u200D\u{1F600}", 3],
+    ["U+2764 before a joiner and an emoji", "\u2764\u200D\u{1F525}", 3],
+  ])("with an oxfmt config, %s is as wide as in oxfmt", async (_, text, columns) => {
+    const call = (width: number) => `ff(a, "${Buffer.alloc(width - 10 - columns, "x")}${text}");\n`;
+    const broken = call(81).replace("ff(a, ", "ff(\n  a,\n  ").replace(");", ",\n);");
+    const files = { ".oxfmtrc.json": `{ "printWidth": 80 }`, "a.js": call(80) + call(81) };
+    const result = await format(files, [], { reads: ["a.js"] });
+    expect(result.files["a.js"]).toBe(call(80) + broken);
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("--jsdoc measures a type in UTF-16 code units before it joins its lines", async () => {
+    // `é` as one character, and as `e` with U+0301: the same columns, 57 and 102 code units. oxfmt 0.75.0 prints the
+    // same with `jsdoc` and `printWidth: 80`. oxfmt 0.72.0 counts bytes and joins neither.
+    const comment = (literal: string) =>
+      `/**\n * @param {"${literal}"\n *   | "${literal}"\n *   | "${literal}"} a the thing\n */\n`;
+    const [composed, decomposed] = ["\u00E9".repeat(15), "e\u0301".repeat(15)];
+    const text = `${comment(composed)}function f(a) {}\n\n${comment(decomposed)}function g(a) {}\n`;
+    const joined = `/**\n * @param {"${composed}" | "${composed}" | "${composed}"} a The\n *   thing\n */\n`;
+    const kept = `/**\n * @param {"${decomposed}"\n *   | "${decomposed}"\n *   | "${decomposed}"} a\n *   the thing\n */\n`;
+    const result = await format({ "a.js": text }, ["--jsdoc"], { reads: ["a.js"] });
+    expect(result.files["a.js"]).toBe(`${joined}function f(a) {}\n\n${kept}function g(a) {}\n`);
+    expect(result.exitCode).toBe(0);
+  });
+
   test("formats `<!--` and `-->` comments in a script", async () => {
     // This is oxfmt 0.72's output unless noted otherwise. Prettier 3.9.9 can't parse these files.
     const rows = [

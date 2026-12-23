@@ -129,6 +129,15 @@ fn ends_ligature(before: &[u32], c: u32) -> bool {
     }
 }
 
+/// An emoji that takes a skin tone and is text without one. `emoji-regex` matches it alone, so it's two columns wide to
+/// Prettier. The `unicode-width` crate gives it one.
+fn is_text_by_default_for_oxfmt(c: u32) -> bool {
+    matches!(
+        c,
+        0x261D | 0x26F9 | 0x270C..=0x270D | 0x1F3CB..=0x1F3CC | 0x1F574..=0x1F575 | 0x1F590
+    )
+}
+
 fn width_of_characters(text: &[u8], flavor: Flavor) -> u32 {
     let chars: smallvec::SmallVec<[u32; 64]> =
         bstr::ByteSlice::chars(text).map(u32::from).collect();
@@ -150,19 +159,34 @@ fn width_of_characters(text: &[u8], flavor: Flavor) -> u32 {
                     c,
                     0x605 | 0x890..=0x891 | 0x8E2 | 0x200C..=0x200D | 0x2065..=0x2069
                 ));
+        let is_text_by_default =
+            is_in_ranges(NARROW_EMOJI, c) || (flavor.is_oxfmt() && is_text_by_default_for_oxfmt(c));
         let emoji_len = match emoji_len(&chars[i..]) {
             // No emoji that `emoji-regex` knows starts with a skin tone, so the joiner after it counts as a column.
             2.. if is_skin_tone(c) && !flavor.is_oxfmt() => 1,
+            // To the `unicode-width` crate it's the variation selector that makes an emoji of a digit, `#` or `*`. The
+            // keycap has no width.
+            _ if flavor.is_oxfmt() && matches!(c, 0x23 | 0x2A | 0x30..=0x39) => {
+                match chars.get(i + 1) {
+                    Some(&VARIATION_SELECTOR_16) => 2,
+                    _ => 0,
+                }
+            }
+            // And one that is text by default joins nothing unless a selector or a skin tone makes an emoji of it.
+            2.. if flavor.is_oxfmt()
+                && is_text_by_default
+                && !chars
+                    .get(i + 1)
+                    .is_some_and(|&next| next == VARIATION_SELECTOR_16 || is_skin_tone(next)) =>
+            {
+                1
+            }
             len => len,
         };
         match emoji_len {
             0 => {}
             len => {
-                width += if len == 1 && is_in_ranges(NARROW_EMOJI, c) {
-                    1
-                } else {
-                    2
-                };
+                width += if len == 1 && is_text_by_default { 1 } else { 2 };
                 i += len;
                 continue;
             }
@@ -172,6 +196,9 @@ fn width_of_characters(text: &[u8], flavor: Flavor) -> u32 {
             0..=0x1F | 0x7F..=0x9F => u32::from(control_character_has_width(flavor)),
             0x20..=0x7E => 1,
             0x300..=0x36F | 0xFE00..=0xFE0F => 0,
+            // The `unicode-width` crate counts what these two Khmer signs decompose to.
+            0x17A4 if flavor.is_oxfmt() => 2,
+            0x17D8 if flavor.is_oxfmt() => 3,
             _ if is_alef_of_ligature => 0,
             _ if flavor.is_oxfmt() && ends_ligature(&chars[..i - 1], c) => 0,
             _ if flavor.is_oxfmt() && is_in_ranges(OXFMT_ZERO_WIDTH, c) => 0,

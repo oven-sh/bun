@@ -5,6 +5,46 @@ const a = text.replace(/[éé]/g, "a").replace(/\s+/g, " ").trim();
 const b = text.replace(/[“”]/g, '"').replace(/\s+/g, " ").trim();
 const c = text.replace(/[ab]/g, "a").replace(/\s+/g, " ").trim();
 const d = text.replace(/é{5}/g, "a").replace(/\s+/g, " ").trim();
+const e = (t: string) => t.trim().toLowerCase().replace(/[à-ÿ]/g, "");
+const f = (t: string) => t.trim().toLowerCase().replace(/[̀-ͯ]/g, "");
+const g = text.replace(/漢字a/g, "a").replace(/\s+/g, " ").trim();
+const h = text
+  .replace(/[漢字]/g, "a")
+  .replace(/\s+/g, " ")
+  .trim();
+const i = text
+  .replace(/[​-‍]a/g, "a")
+  .replace(/\s+/g, " ")
+  .trim();
+const j = text
+  .replace(/abcde­/g, "a")
+  .replace(/\s+/g, " ")
+  .trim();
+const k = wrap(text.replace(/[à-ÿ]/g, "a").replace(/\s+/g, " "), other.trim());
+t.aa().bb().cc(/1️abcd/);
+t.aa().bb().cc(/1️abc/);
+t.aa()
+  .bb()
+  .cc(/#⃣abcx/);
+t.aa()
+  .bb()
+  .cc(/#⃣abcxx/);
+t.aa().bb().cc(/1️⃣abc/);
+t.aa()
+  .bb()
+  .cc(/1️⃣abcd/);
+t.aa().bb().cc(/៘៘/);
+t.aa().bb().cc(/៘ab/);
+t.aa().bb().cc(/ឤabc/);
+t.aa().bb().cc(/ឤabcd/);
+t.aa()
+  .bb()
+  .cc(/☝abcd/);
+t.aa()
+  .bb()
+  .cc(/☝abcde/);
+t.aa().bb().cc(/❤‍🔥ab/);
+t.aa().bb().cc(/❤‍🔥abc/);
 
 -------------------
 { printWidth: 100 }
@@ -13,5 +53,45 @@ const a = text.replace(/[éé]/g, "a").replace(/\s+/g, " ").trim();
 const b = text.replace(/[“”]/g, '"').replace(/\s+/g, " ").trim();
 const c = text.replace(/[ab]/g, "a").replace(/\s+/g, " ").trim();
 const d = text.replace(/é{5}/g, "a").replace(/\s+/g, " ").trim();
+const e = (t: string) => t.trim().toLowerCase().replace(/[à-ÿ]/g, "");
+const f = (t: string) => t.trim().toLowerCase().replace(/[̀-ͯ]/g, "");
+const g = text.replace(/漢字a/g, "a").replace(/\s+/g, " ").trim();
+const h = text
+  .replace(/[漢字]/g, "a")
+  .replace(/\s+/g, " ")
+  .trim();
+const i = text
+  .replace(/[​-‍]a/g, "a")
+  .replace(/\s+/g, " ")
+  .trim();
+const j = text
+  .replace(/abcde­/g, "a")
+  .replace(/\s+/g, " ")
+  .trim();
+const k = wrap(text.replace(/[à-ÿ]/g, "a").replace(/\s+/g, " "), other.trim());
+t.aa().bb().cc(/1️abcd/);
+t.aa().bb().cc(/1️abc/);
+t.aa()
+  .bb()
+  .cc(/#⃣abcx/);
+t.aa()
+  .bb()
+  .cc(/#⃣abcxx/);
+t.aa().bb().cc(/1️⃣abc/);
+t.aa()
+  .bb()
+  .cc(/1️⃣abcd/);
+t.aa().bb().cc(/៘៘/);
+t.aa().bb().cc(/៘ab/);
+t.aa().bb().cc(/ឤabc/);
+t.aa().bb().cc(/ឤabcd/);
+t.aa()
+  .bb()
+  .cc(/☝abcd/);
+t.aa()
+  .bb()
+  .cc(/☝abcde/);
+t.aa().bb().cc(/❤‍🔥ab/);
+t.aa().bb().cc(/❤‍🔥abc/);
 
 ===================== End =====================

@@ -45,6 +45,14 @@ const NOT_EVALUATED: u32 = u32::MAX;
 /// each bare import that can go, and `WALK_VISITS` more.
 const WALK_VISITS_PER_IMPORT: u64 = 32;
 const WALK_VISITS: u64 = 256;
+/// How many imports all the tries to take the place of imports above may read: this many for
+/// each import that the first walk read and for each import of the list, and
+/// `TAKEOVER_VISITS` more. Past it, the rest of the list stays as it is.
+const TAKEOVER_VISITS_PER_VISIT: u64 = 4;
+const TAKEOVER_VISITS: u64 = 64;
+/// A try that reads more than this many imports for each chunk that it has to find is reading
+/// the imports of a chunk with many, again each time: the next try is the last.
+const TRIAL_VISITS_PER_CHUNK: u64 = 8;
 /// Its own code can be suspended: the importers that wait for it are then not the ones a
 /// finished chunk would have had.
 const MAY_AWAIT: u8 = 1 << 0;
@@ -308,8 +316,8 @@ impl RedundantBareImports {
                 item: item as u32,
             });
         }
-        // Past this, the rest of the list stays as it is.
-        let budget = 4 * (self.counts.visits - visits_before + self.list.len() as u64) + 64;
+        let walked = self.counts.visits - visits_before + self.list.len() as u64;
+        let budget = TAKEOVER_VISITS_PER_VISIT * walked + TAKEOVER_VISITS;
 
         self.items.clear();
         let mut floor = 0;
@@ -353,9 +361,7 @@ impl RedundantBareImports {
                 continue;
             }
             // Only the start of an import's chunks is a place to stop, and each try walks
-            // again what the one before did: twice as many imports each time. A try that reads
-            // far more imports than it has chunks to find is reading those of a chunk with many,
-            // again each time, so the next one is the last.
+            // again what the one before did: twice as many imports each time.
             let root = self.list[item as usize];
             let mut reach = 1;
             let from = loop {
@@ -367,7 +373,7 @@ impl RedundantBareImports {
                     break from;
                 }
                 let visits = self.counts.visits - visits_before;
-                reach = match visits > 8 * u64::from(end - limit) {
+                reach = match visits > TRIAL_VISITS_PER_CHUNK * u64::from(end - limit) {
                     true => usize::MAX,
                     false => reach * 2,
                 };

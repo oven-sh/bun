@@ -4977,12 +4977,6 @@ describe("bundler", () => {
   };
   const pagesStdout = "leaf\nfirst\nsecond\n1 3\n1 3\n2";
   const pageScripts = ["/page1.js", "/page2.js", "/page3.js"];
-  const pageDocuments = Object.fromEntries(
-    pageScripts.map(script => [
-      script.replace(".js", ".html"),
-      `<!DOCTYPE html><html><head><script type="module" src=".${script}"></script></head><body></body></html>`,
-    ]),
-  );
 
   for (const target of ["bun", "node"] as const) {
     itBundled(`splitting/RedundantBareImport/DynamicImport_${target}`, {

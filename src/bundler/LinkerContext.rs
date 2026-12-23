@@ -761,7 +761,6 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     }
 
     fn find_last_function_of_names(&mut self) {
-        use bun_ast::{StmtData, StmtOrExpr};
         for (id, parts) in self.graph.ast.items_parts().iter().enumerate() {
             if !self.redeclares_function_in_module(id) || !self.graph.files_live.is_set(id) {
                 continue;
@@ -771,18 +770,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     continue;
                 }
                 for stmt in part.stmts.slice() {
-                    let name = match stmt.data {
-                        StmtData::SFunction(function) => function.func.name,
-                        StmtData::SExportDefault(export) => match export.value {
-                            StmtOrExpr::Stmt(Stmt {
-                                data: StmtData::SFunction(_),
-                                ..
-                            }) => Some(export.default_name),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    if let Some(name) = name {
+                    if let bun_ast::StmtData::SFunction(function) = stmt.data
+                        && let Some(name) = function.func.name
+                    {
                         let merged = self.graph.symbols.follow(name.ref_);
                         self.last_function_of_name.insert(merged, name.ref_);
                     }

@@ -2212,20 +2212,6 @@ describe("bundler", () => {
     outfile: "/out.mjs",
     run: { stdout: "entry\nfunction last plain label\n1 2 3 4 5 6 7 8 9" },
   });
-  itBundled("dce/TopLevelVarWithNameOfTopLevelFunctionInLazyFileOfDeclarations", {
-    files: {
-      "/entry.js": `console.log(...require("./lazy.mjs").read())`,
-      "/lazy.mjs": /* js */ `
-        var a = 1;
-        function f() {}
-        var f = 2, a = 3, b = 4;
-        var b = 5;
-        export function read() { return [f, a, b] }
-      `,
-    },
-    outfile: "/out.mjs",
-    run: { stdout: "2 3 5" },
-  });
   itBundled("dce/TopLevelVarWithNameOfTopLevelFunctionInEntryPointThatIsLoadedLazily", {
     files: {
       "/entry.js": `import("./lazy.mjs").then(() => console.log("done"))`,
@@ -2254,13 +2240,28 @@ describe("bundler", () => {
       run: { stdout: "function function\n1 2" },
     });
   }
-  itBundled("dce/TopLevelVarWithNameOfDefaultExportedFunction", {
-    files: {
-      "/entry.js": `import f from "./lib.mjs"; console.log(f)`,
-      "/lib.mjs": `export default function f() { return 1 } console.log(f()); { var f = 2 }`,
-    },
+  const clash = `function f() {} var f = 1; console.log(f);`;
+  for (const [name, files] of Object.entries<Record<string, string>>({
+    Export: { "/entry.js": `${clash} export {}` },
+    ExportDefault: { "/entry.js": `export default ${clash}` },
+    Import: { "/entry.js": `import "node:fs"; ${clash}` },
+    ImportMeta: { "/entry.js": `${clash} console.log(import.meta.url)` },
+    TopLevelAwait: { "/entry.js": `${clash} await 0` },
+    Extension: { "/entry.js": `import "./a.mjs"`, "/a.mjs": clash },
+    PackageType: { "/entry.js": clash, "/package.json": `{ "type": "module" }` },
+  })) {
+    itBundled("dce/TopLevelVarWithNameOfTopLevelFunctionInModuleStaysAnError" + name, {
+      files,
+      target: "node",
+      outfile: "/out.mjs",
+      run: { runtime: "node", error: "SyntaxError: Identifier 'f' has already been declared" },
+    });
+  }
+  itBundled("dce/TopLevelVarWithNameOfTopLevelFunctionInScriptWithDefinedImportMeta", {
+    files: { "/entry.js": `${clash} console.log(typeof URL_OF_BUNDLE)` },
+    define: { URL_OF_BUNDLE: "import.meta.url" },
     outfile: "/out.mjs",
-    run: { stdout: "1\n2" },
+    run: { stdout: "1\nstring" },
   });
   for (const format of ["esm", "cjs"] as const) {
     itBundled("dce/VarInCatchWithNameOfTopLevelFunction/" + format, {

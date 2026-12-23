@@ -2928,6 +2928,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    fn is_file_considered_esm(&self) -> bool {
+        self.has_es_module_syntax || self.is_file_considered_to_have_esm_exports
+    }
+
     /// In a module and in TypeScript, `a <!--b` means `a < !(--b)`. `-->` has no other meaning, and Bun allows it everywhere.
     #[cold]
     fn report_legacy_html_comment(&self, loc: bun_ast::Loc) {
@@ -2937,8 +2941,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             loc,
             len: text.len() as i32,
         };
-        let is_module = self.has_es_module_syntax || self.is_file_considered_to_have_esm_exports;
-        if is_open && (TYPESCRIPT || is_module) {
+        if is_open && (TYPESCRIPT || self.is_file_considered_esm()) {
             let place = if TYPESCRIPT {
                 "TypeScript"
             } else {
@@ -8279,7 +8282,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Scope is not `Clone` (Vec/HashMap members), so move it out and leave
         // a default behind. `to_ast` is terminal.
         let mut module_scope = core::mem::take(self.module_scope_mut());
-        module_scope.has_function_merged_with_var = self.has_top_level_function_merged_with_var;
+        // In a module it is a syntax error, and stays one.
+        module_scope.has_function_merged_with_var =
+            self.has_top_level_function_merged_with_var && !self.is_file_considered_esm();
 
         let uses_module_ref =
             self.symbols[self.module_ref.inner_index() as usize].use_count_estimate > 0;

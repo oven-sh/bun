@@ -346,7 +346,7 @@ pub struct Scope<'a> {
 
     pub is_after_const_local_prefix: bool,
 
-    /// Of a parsed file's module scope: a `var` has the name of a function, which module code rejects.
+    /// Of the module scope of a script: a `var` has the name of a function, which module code rejects.
     pub has_function_merged_with_var: bool,
 
     // This will be non-null if this is a TypeScript "namespace" or "enum"

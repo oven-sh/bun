@@ -348,14 +348,6 @@ impl AsciiStatus {
     }
 }
 
-/// Returned by classification functions that do not discriminate between utf8 and ascii.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum EncodingNonAscii {
-    Utf8,
-    Utf16,
-    Latin1,
-}
-
 #[inline]
 pub fn contains_char(self_: &[u8], char: u8) -> bool {
     index_of_char(self_, char).is_some()

@@ -241,14 +241,10 @@ fn trim<T: Copy + Into<u16>>(mut units: &[T], predicate: impl Fn(u16) -> bool) -
 }
 
 impl<'a> EncodedSlice<'a> {
-    #[inline]
+    #[inline(always)]
     pub fn code_units(self) -> CodeUnits<'a> {
         debug_assert!(!self.is_utf8());
-        if self.is_16bit() {
-            CodeUnits::U16(self.utf16_slice())
-        } else {
-            CodeUnits::U8(self.slice())
-        }
+        self.raw_code_units()
     }
 
     #[inline]
@@ -446,8 +442,10 @@ impl<'a> EncodedSlice<'a> {
 
     #[inline]
     fn eq_of_same_length(self, other: EncodedSlice<'_>) -> bool {
-        if !self.is_16bit() && !other.is_16bit() {
-            return bytes_eq(self.slice(), other.slice());
+        if let (CodeUnits::U8(a), CodeUnits::U8(b)) =
+            (self.raw_code_units(), other.raw_code_units())
+        {
+            return bytes_eq(a, b);
         }
         self.wide_eq_code_units(other)
     }
@@ -469,8 +467,10 @@ impl<'a> EncodedSlice<'a> {
 
     #[inline]
     fn eq_ignore_ascii_case_of_same_length(self, other: EncodedSlice<'_>) -> bool {
-        if !self.is_16bit() && !other.is_16bit() {
-            return latin1_eq_ignore_ascii_case(self.slice(), other.slice());
+        if let (CodeUnits::U8(a), CodeUnits::U8(b)) =
+            (self.raw_code_units(), other.raw_code_units())
+        {
+            return latin1_eq_ignore_ascii_case(a, b);
         }
         self.wide_eq_ignore_ascii_case(other)
     }
@@ -526,8 +526,10 @@ impl<'a> EncodedSlice<'a> {
     /// As `<` on the strings of JavaScript.
     #[inline]
     pub fn cmp_code_units(self, other: EncodedSlice<'_>) -> Ordering {
-        if !self.is_16bit() && !other.is_16bit() {
-            return cmp_short(self.slice(), other.slice());
+        if let (CodeUnits::U8(a), CodeUnits::U8(b)) =
+            (self.raw_code_units(), other.raw_code_units())
+        {
+            return cmp_short(a, b);
         }
         self.wide_cmp(other)
     }

@@ -307,6 +307,8 @@ impl core::ops::Deref for SharedString {
 /// rule. Glob-imported via `bun_core::WTFStringImplExt` so method-call syntax
 /// keeps working at every existing callsite.
 pub trait WTFStringImplExt {
+    /// Latin-1 or UTF-16.
+    fn code_units(&self) -> CodeUnits<'_>;
     fn to_encoded_slice(&self) -> EncodedSlice<'_>;
     fn to_utf8(&self) -> Utf8Bytes<'_>;
     fn to_owned_slice_z(&self) -> crate::ZBox;
@@ -351,8 +353,7 @@ impl WTFStringImplExt for WTFStringImplStruct {
     fn eq_ignore_ascii_case(&self, other: EncodedSlice<'_>) -> bool {
         #[inline(never)]
         fn compare_latin1(this: &WTFStringImplStruct, other: &[u8]) -> bool {
-            if this.is_8bit() {
-                let this = this.latin1_slice();
+            if let CodeUnits::U8(this) = this.code_units() {
                 return core::ptr::eq(this, other)
                     || (this.len() == other.len()
                         && code_units::latin1_eq_ignore_ascii_case(this, other));
@@ -368,6 +369,15 @@ impl WTFStringImplExt for WTFStringImplStruct {
                 CodeUnits::U8(other) => compare_latin1(self, other),
                 CodeUnits::U16(_) => compare_wide(self, other),
             }
+    }
+
+    #[inline(always)]
+    fn code_units(&self) -> CodeUnits<'_> {
+        if self.is_8bit() {
+            CodeUnits::U8(self.latin1_slice())
+        } else {
+            CodeUnits::U16(self.utf16_slice())
+        }
     }
 
     #[inline]
@@ -397,38 +407,30 @@ impl WTFStringImplExt for WTFStringImplStruct {
     /// Allocates a NUL-terminated UTF-8 copy.
     /// `.len()` excludes the sentinel.
     fn to_owned_slice_z(&self) -> crate::ZBox {
-        if self.is_8bit() {
-            if let Some(utf8) = strings::to_utf8_from_latin1_z(self.latin1_slice()) {
-                return utf8;
+        match self.code_units() {
+            CodeUnits::U8(latin1) => {
+                if let Some(utf8) = strings::to_utf8_from_latin1_z(latin1) {
+                    return utf8;
+                }
+                // ASCII: copy bytes; ZBox appends the NUL.
+                crate::ZBox::from_vec_with_nul(latin1.to_vec())
             }
-            // ASCII: copy bytes; ZBox appends the NUL.
-            return crate::ZBox::from_vec_with_nul(self.latin1_slice().to_vec());
+            CodeUnits::U16(utf16) => strings::to_utf8_alloc_z(utf16),
         }
-        strings::to_utf8_alloc_z(self.utf16_slice())
     }
 
     /// Avoid using this in code paths that are about to get the string as
     /// UTF-8; use `to_utf8` there instead.
     fn can_use_as_utf8(&self) -> bool {
-        self.is_8bit() && strings::is_all_ascii(self.latin1_slice())
+        matches!(self.code_units(), CodeUnits::U8(latin1) if strings::is_all_ascii(latin1))
     }
 
     fn utf8_byte_length(&self) -> usize {
-        if self.is_8bit() {
-            let input = self.latin1_slice();
-            if !input.is_empty() {
-                // latin1→utf8 length: each high byte becomes 2 utf8 bytes.
-                strings::element_length_latin1_into_utf8(input)
-            } else {
-                0
-            }
-        } else {
-            let input = self.utf16_slice();
-            if !input.is_empty() {
-                strings::element_length_utf16_into_utf8(input)
-            } else {
-                0
-            }
+        match self.code_units() {
+            CodeUnits::U8([]) | CodeUnits::U16([]) => 0,
+            // latin1→utf8 length: each high byte becomes 2 utf8 bytes.
+            CodeUnits::U8(input) => strings::element_length_latin1_into_utf8(input),
+            CodeUnits::U16(input) => strings::element_length_utf16_into_utf8(input),
         }
     }
 

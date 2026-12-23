@@ -14,9 +14,10 @@ use core::net::SocketAddr;
 use bun_boringssl::c::OwnedSslCtx;
 use bun_collections::LinearFifo;
 use bun_collections::linear_fifo::DynamicBuffer;
+use bun_core::String as BunString;
 use bun_core::scoped::ScopedFlag as _;
+use bun_core::strings::{self, CodeUnits};
 use bun_core::vec::{BorrowedBuf, BorrowedCursor};
-use bun_core::{String as BunString, strings};
 use bun_io::KeepAlive;
 use bun_jsc as jsc;
 use bun_jsc::virtual_machine::VirtualMachine;
@@ -1980,10 +1981,9 @@ impl FrameKind {
 impl<'a> From<&'a BunString> for Copy<'a> {
     /// Latin-1 or UTF-16.
     fn from(text: &'a BunString) -> Self {
-        if text.is_utf16() {
-            Copy::Utf16(text.utf16())
-        } else {
-            Copy::Latin1(text.latin1())
+        match text.code_units() {
+            CodeUnits::U16(utf16) => Copy::Utf16(utf16),
+            CodeUnits::U8(latin1) => Copy::Latin1(latin1),
         }
     }
 }

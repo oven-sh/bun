@@ -3,6 +3,7 @@
 use core::ops::Range;
 
 use bun_collections::smallvec::SmallVec;
+use bun_core::strings::CodeUnits;
 use bun_core::{EncodedSlice, String};
 
 use super::PatternError;
@@ -433,11 +434,9 @@ impl<'i> Parts<'i> {
 
     fn add_text(&mut self, ascii: EncodedSlice<'_>) -> Range<usize> {
         let start = self.text.len();
-        if ascii.is_16bit() {
-            let units = ascii.utf16_slice().iter();
-            self.text.extend(units.map(|&unit| unit as u8));
-        } else {
-            self.text.extend_from_slice(ascii.slice());
+        match ascii.code_units() {
+            CodeUnits::U16(units) => self.text.extend(units.iter().map(|&unit| unit as u8)),
+            CodeUnits::U8(units) => self.text.extend_from_slice(units),
         }
         start..self.text.len()
     }

@@ -18,6 +18,7 @@ use crate::webcore::jsc::{
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use bun_core as bun;
 use bun_core::Output;
+use bun_core::strings::CodeUnits;
 use bun_core::{
     CStrRef, EncodedSlice, LosslessFrom, String as BunString, Utf8Bytes, WTFStringImplExt as _,
     strings,
@@ -4968,11 +4969,8 @@ impl Any {
         let Any::WTFStringImpl(string) = self else {
             return None;
         };
-        if string.is_8bit() {
-            return None;
-        }
-        match string.utf16_slice() {
-            [0xFEFF, rest @ ..] => Some(rest),
+        match string.code_units() {
+            CodeUnits::U16([0xFEFF, rest @ ..]) => Some(rest),
             _ => None,
         }
     }

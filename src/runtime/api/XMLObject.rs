@@ -11,8 +11,9 @@
 //! accepts either shape and always emits well-formed XML or throws.
 
 use bun_collections::HashMap;
+use bun_core::StackCheck;
 use bun_core::String as BunString;
-use bun_core::{StackCheck, strings};
+use bun_core::strings::{self, CodeUnits};
 use bun_js_parser_jsc::ExprJsc;
 use bun_jsc::bindgen::{JsLocal, JsScope, StringOrJsBytes};
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsError, JsResult, wtf};
@@ -57,12 +58,12 @@ pub(crate) fn parse<'a>(
         }
         StringOrJsBytes::String(string) => {
             text = string;
-            if text.is_8bit() {
-                (text.latin1(), xml::InputEncoding::Latin1)
-            } else {
-                let units = text.utf16();
-                utf16 = Some(units);
-                (bun_core::slice_as_bytes(units), xml::InputEncoding::Text)
+            match text.code_units() {
+                CodeUnits::U8(latin1) => (latin1, xml::InputEncoding::Latin1),
+                CodeUnits::U16(units) => {
+                    utf16 = Some(units);
+                    (bun_core::slice_as_bytes(units), xml::InputEncoding::Text)
+                }
             }
         }
     };

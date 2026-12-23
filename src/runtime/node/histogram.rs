@@ -388,6 +388,12 @@ impl Histogram {
         true
     }
 
+    /// For the delays that the static tier has measured before the engine started.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(crate) fn record_repeatedly(&self, value: u64, count: u64) {
+        self.with(|state| state.histogram.record_n(value, count));
+    }
+
     pub(crate) fn enable(&self) -> bool {
         self.set_enabled(true)
     }

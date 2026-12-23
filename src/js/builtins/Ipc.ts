@@ -27,7 +27,7 @@ export function serialize(message: unknown, handle: unknown, options: unknown, h
   const serializeStatic = key && ((handle as object)[key] ?? $getPrototypeOf(handle)?.[key]);
   if (serializeStatic) {
     const sent = serializeStatic.$call(handle, (options as IpcSendOptions | undefined)?.keepOpen);
-    if (sent === undefined) throw $ERR_INVALID_HANDLE_TYPE();
+    if (sent === undefined || (sent && !sent.type)) throw $ERR_INVALID_HANDLE_TYPE();
     return (
       sent && [
         sent.native,

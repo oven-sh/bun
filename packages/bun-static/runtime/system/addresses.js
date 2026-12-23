@@ -120,7 +120,7 @@ class BlockList {
     return this.#rules.some(({ from, to }) => from <= key && key <= to);
   }
   get rules() {
-    return $prelude.engine("get", this, "rules");
+    return $prelude.engine("call", Reflect.get, undefined, $inEngine("node:net.BlockList").prototype, "rules", this);
   }
   toJSON() {
     return onReal(this, "toJSON");

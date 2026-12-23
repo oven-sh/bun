@@ -1669,9 +1669,15 @@ static int listenerCountForSignal(EventEmitter& eventEmitter, const Identifier& 
     return listenerCount;
 }
 
+// Of the main thread. A static program keeps copies of the lists.
+extern "C" {
+size_t Bun__Process__listenerChanges = 0;
+}
+
 static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& eventName, bool isAdded)
 {
     if (Bun__isMainThreadVM()) {
+        Bun__Process__listenerChanges++;
         if (eventName == "memoryPressure") {
             auto* global = eventEmitter.scriptExecutionContext()->globalObject();
             if (isAdded) {

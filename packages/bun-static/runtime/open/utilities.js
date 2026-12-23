@@ -132,24 +132,35 @@ implement(ArrayBuffer, {
 
 // node:util
 
-const hasTag = (x, tag) => !isProxy(x) && x[Symbol.toStringTag] === tag;
+/** It runs none of the program's code. */
+function hasTag(x, tag) {
+  for (let o = x; o && !isExotic(o); o = $prototypeOf(o)) {
+    const flags = $c_dyn_flags(o, Symbol.toStringTag);
+    if (flags >= 0) return flags < ACCESSOR && $c_dyn_own(o, Symbol.toStringTag) === tag;
+  }
+  return false;
+}
+/** The loader of src/loader.ts leaves its own extensible. Rollup freezes its imitations. */
+const isBareNamespace = o => !($state(o) & CLOSED) || Object.values(NAMESPACES).includes(o);
 /** The library marks the function that it gives to "crossesAs". */
 const hasBrand = (x, brand) => __inParts && $hasOwn(x, "$$makeReal") && x.$$makeReal?.brand === brand;
-const flavorOfFunction = x =>
-  typeof x === "function" && !$hasOwn(x, "$$boundTarget") ? FUNCTION_PROTOTYPES.indexOf($prototypeOf(x)) : 0;
+const flavorOfFunction = x => (typeof x === "function" && !$hasOwn(x, "$$boundTarget") ? flavorOf(x) : 0);
 const iterates = (x, test) => $hasOwn(x, "$$map") && test(x.$$map);
 for (const [kind, test] of Object.entries({
   ArrayBuffer: x => $hasOwn(x, "$$bytes") && !isSharedBuffer(x),
   SharedArrayBuffer: x => isSharedBuffer(x),
   ArgumentsObject: x => $is(x, "list") && !$is(x, "array"),
-  AsyncFunction: x => flavorOfFunction(x) % 2 === 1,
+  // Bun goes by the prototype, unless it is an async generator.
+  AsyncFunction: x =>
+    flavorOfFunction(x) === 3 ||
+    (typeof x === "function" && !$hasOwn(x, "$$boundTarget") && $prototypeOf(x) === FUNCTION_PROTOTYPES[1]),
   GeneratorFunction: x => flavorOfFunction(x) >= 2,
   GeneratorObject: x => $hasOwn(x, "$$frame"),
   MapIterator: x => iterates(x, isMap),
   SetIterator: x => iterates(x, isSet),
   WeakMap: x => $hasOwn(x, "$$weakMap"),
   WeakSet: x => $hasOwn(x, "$$weakSet"),
-  ModuleNamespaceObject: x => !$prototypeOf(x) && hasTag(x, "Module"),
+  ModuleNamespaceObject: isNamespace,
   External: () => false,
   CryptoKey: x => hasBrand(x, "CryptoKey"),
   KeyObject: x => hasBrand(x, "KeyObject"),
@@ -261,6 +272,8 @@ Object.assign(SYSTEM, {
     const next = () => (n < list.length ? { done: false, value: list[n++] } : { done: true, value: undefined });
     return { [Symbol.iterator]: () => ({ __proto__: null, next }) };
   },
+  isMapIterator: HOST["node:util.types"].isMapIterator,
+  isSetIterator: HOST["node:util.types"].isSetIterator,
   /** The count of the bytes of such an array, whatever it says of itself. */
   sizeOfView: x => ($is(x, "typed") ? x.length * x.$$size : 0),
   /** "ArrayBuffer.isView" does not know one that is too large to copy. */

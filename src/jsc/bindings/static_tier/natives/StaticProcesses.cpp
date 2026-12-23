@@ -505,6 +505,10 @@ static int awaitChild(int timeout, int process, int output, int errors)
     return poll(all, 3, timeout) <= 0 ? 0 : !!all[0].revents + 2 * !!all[1].revents + 4 * !!all[2].revents;
 }
 
+// How often the listeners of the engine's process have changed.
+extern "C" size_t Bun__Process__listenerChanges;
+static double listenerChanges() { return Bun__Process__listenerChanges; }
+
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(startupVariable), STATIC_NATIVE(startupOptions), STATIC_NATIVE(invokedName), STATIC_NATIVE(errnoDescription), STATIC_NATIVE(changeDirectory),
@@ -513,7 +517,7 @@ std::span<const Native> all()
         STATIC_NATIVE(sendSignal), STATIC_NATIVE(streamKind), STATIC_NATIVE(duplicateStream), STATIC_NATIVE(setStreamBlocking), STATIC_NATIVE(writeStream), STATIC_NATIVE(streamKeep), STATIC_NATIVE(streamTakeKept),
         STATIC_NATIVE(openTerminal), STATIC_NATIVE(resizeTerminal), STATIC_NATIVE(terminalFlags),
         STATIC_NATIVE(terminalSize), STATIC_NATIVE(terminalStateSize), STATIC_NATIVE(setTerminalMode), STATIC_NATIVE(sleepFor), STATIC_NATIVE(findProgram),
-        STATIC_NATIVE(inputFileOf), STATIC_NATIVE(startChild), STATIC_NATIVE(childDescriptor), STATIC_NATIVE(reapChild), STATIC_NATIVE(awaitChild) };
+        STATIC_NATIVE(inputFileOf), STATIC_NATIVE(startChild), STATIC_NATIVE(childDescriptor), STATIC_NATIVE(reapChild), STATIC_NATIVE(awaitChild), STATIC_NATIVE(listenerChanges) };
     return natives;
 }
 

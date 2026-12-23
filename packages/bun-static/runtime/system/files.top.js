@@ -2,13 +2,13 @@
 function $readableBytes(x) {
   if ($prelude.tellsItsLength(x)) return x;
   if (typeof x !== "object" || x === null) return;
-  if ($prelude.isTypedArray(x) && x instanceof Uint8Array) return $prelude.plainViewOf(x);
+  if (!$prelude.isHost(x)) return $prelude.plainViewOf(x);
   const isView = ArrayBuffer.isView(x);
   if (!isView && !require("node:util/types").isAnyArrayBuffer(x)) return;
-  const bytes = isView ? new Uint8Array(x.buffer, x.byteOffset, x.byteLength) : new Uint8Array(x);
+  const bytes = isView ? $prelude.localBytes(x) : new Uint8Array(x);
   if (!$prelude.isHost(bytes)) return bytes;
   // Only the engine has room for it.
-  if (bytes.length > 2 ** 29) return;
+  if (isView || bytes.length > 2 ** 29) return;
   const copy = Buffer.allocUnsafe(bytes.length);
   return (copy.set(bytes), copy);
 }

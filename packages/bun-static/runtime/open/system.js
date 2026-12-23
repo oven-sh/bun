@@ -373,7 +373,8 @@ function beginSetup() {
 }
 /** Above 0 while the library makes its own objects. Bun makes those natively, where a descriptor inherits nothing. */
 let making = 0;
-const fieldsOfDescriptor = d => (making && (hasAddedNames || isPolluted()) ? { __proto__: null, ...d } : d);
+const fieldsOfDescriptor = d =>
+  (making ? hasAddedNames || isPolluted() : hasAddedNames && $c_dyn_is_for_library()) ? { __proto__: null, ...d } : d;
 function giveLead() {
   "use rare";
   const context = $c_dyn_context();
@@ -1221,7 +1222,7 @@ function releaseUnused(isForced) {
 /** Whether it is a Uint8Array whose `length` is not up to a property or a subclass. */
 const tellsItsLength = x =>
   $is(x, "typed") &&
-  x.$$size === 1 &&
+  isBytes(x) &&
   ($prototypeOf(x) === Buffer.prototype || $prototypeOf(x) === Uint8Array.prototype) &&
   $c_dyn_flags(x, "length") < 0;
 
@@ -1386,9 +1387,16 @@ const SYSTEM = {
   /** Whether it is a Uint8Array that natives can take as it is. */
   isPlainBytes: x => !engineLeads && tellsItsLength(x),
   tellsItsLength,
-  /** The same bytes, without the "length", the constructor and the methods of a subclass. */
-  plainViewOf(x) {
-    if (!$is(x, "typed") || !x.length) return new Uint8Array(0);
+  basename: HOST["node:path"].basename,
+  isBytes: x => isBytes(x),
+  isSharedBuffer: x => isSharedBuffer(x),
+  /** A new Uint8Array of the bytes of a static view or buffer, whatever its properties and its prototype say. Otherwise undefined. */
+  plainViewOf(given) {
+    if (!$is(given, "object")) return;
+    if (isAnyBuffer(given)) return new Uint8Array(given.$$bytes.length && given);
+    const x = $hasOwn(given, "$$view") ? given.$$view : storageOf(given);
+    if (!$is(x, "typed")) return;
+    if (!x.length) return new Uint8Array(0);
     return attach(new Uint8Array(0), bufferOf(x), $c_bytes_offset(x, bufferOf(x).$$bytes), x.length * x.$$size);
   },
   copyOfRange(bytes, from, to) {

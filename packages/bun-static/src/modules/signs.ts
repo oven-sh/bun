@@ -26,7 +26,8 @@ const LOOKS_AT_LOADER =
 const HIDES_REQUESTS =
   /\bcreateRequire\b|\bimport\.meta\b(?!\.(url|dir|dirname|path|file|filename|main|env)\b)|\brequire\b(?!\(["'][^"']*["']\)|\.main)|\bimport\((?!["'][^"']*["']\))|\b(eval|with) ?\(/;
 /** What a bundle gets wrong even if it has one file. */
-const LOOKS_AT_ITSELF = /\b(require\.main|mainModule)\.require\b|\brequire\.cache\[__filename|^require = /m;
+const LOOKS_AT_ITSELF =
+  /\b(require\.main|mainModule)\.require\b|\brequire\.cache\[__filename|^require = |\brequire\.(cache|extensions) = /m;
 const CHANGES_LOADER =
   /\b(require\.(cache|extensions)|Module\.(_cache|_extensions|_resolveFilename|prototype\.require))\b|\bimport\(.\.[\w./-]+\?/;
 const SETS_GLOBALS = /(^|;) ?(import ?["'][^.]|(process\.env|global(This)?)\.\w+ ?(\?\?|\|\|)?=(?!=))/m;

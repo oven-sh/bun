@@ -16,7 +16,7 @@ export const patches: Area["patches"] = {
     ["Bun.stdin.stream()", `require("./standardInput").streamOfInput()`],
     ["native.$bunNativePtr", `require("./standardInput").handleOfInput()`],
     [/^ *const onConsoleError[^]*?\n    \}\n/m, ""],
-    [/\$bindgen\("node_path.bind.ts", "basenamePosix"\)/, `require("node:path").basename`],
+    [/\$bindgen\("node_path.bind.ts", "basenamePosix"\)/, "$$prelude.basename"],
   ],
   "internal/fs/streams": [
     ["Bun.file(fd).writer()", `require("./sinks").sinkOf(fd)`],

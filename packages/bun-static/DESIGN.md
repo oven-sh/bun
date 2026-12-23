@@ -24,38 +24,38 @@ Paths are relative to this directory. `static_tier/` and `BunStaticTier*` are in
 AOT (`bun compile`) removes the JIT, but its programs still start JavaScriptCore and keep their objects in its garbage-collected
 heap. The static tier decides types, layouts and lifetimes during the build, as a Rust compiler does, so that a program needs neither.
 
-| Requirement                                                                                                   | State                                                                           |
-| ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| Compile unmodified JavaScript and TypeScript. Annotations may help, and need not be pleasant to write by hand | Met for a subset                                                                |
-| Make machine code with the existing x64 and ARM64 back end, with no C compiler                                | Met, on Linux with glibc                                                        |
-| Fall back from static code to AOT to the interpreter. `--strict` makes that a build error                     | Met, but `--strict` aborts where the need depends on the input                  |
-| Fall back for one operation or function, never for the whole program                                          | Met for the main thread, but **open programs are slower than AOT**              |
-| Keep static objects out of the collected heap, and wrap them when the engine needs one                        | Met with a `Proxy`. Only arrays have a cell of their own                        |
-| Never abort on, or change the result of, a program that Bun runs                                              | **Not met.** The README lists the cases                                         |
-| Match the first prototype: 0.59 of AOT's CPU time and 1/17 of its memory on 28 packages                       | CPU is met on the packages for development, at 0.55. **Memory is not, at 1/11** |
-| Be part of `bun compile`                                                                                      | **Not started.** `cli.ts` is the only entry                                     |
+| Requirement | State |
+| --- | --- |
+| Compile unmodified JavaScript and TypeScript. Annotations may help, and need not be pleasant to write by hand | Met for a subset |
+| Make machine code with the existing x64 and ARM64 back end, with no C compiler | Met, on Linux with glibc |
+| Fall back from static code to AOT to the interpreter. `--strict` makes that a build error | Met, but `--strict` aborts where the need depends on the input |
+| Fall back for one operation or function, never for the whole program | Met for the main thread, but **open programs are slower than AOT** |
+| Keep static objects out of the collected heap, and wrap them when the engine needs one | Met with a `Proxy`. Only arrays have a cell of their own |
+| Never abort on, or change the result of, a program that Bun runs | **Not met.** The README lists the cases |
+| Match the first prototype: 0.59 of AOT's CPU time and 1/17 of its memory on 28 packages | CPU is met on the packages for development, at 0.55. **Memory is not, at 1/11** |
+| Be part of `bun compile` | **Not started.** `cli.ts` is the only entry |
 
 ### Terms
 
-| Term           | Meaning                                                                                                   |
-| -------------- | --------------------------------------------------------------------------------------------------------- |
-| engine         | JavaScriptCore and the rest of Bun, running code that AOT compiled                                        |
-| host object    | An object of the engine. Static code has a handle to it                                                   |
-| class          | A set of objects that inference does not tell apart, with one layout. Not a JavaScript `class`            |
-| instance       | One specialization of a function. Not an object                                                           |
-| slot           | Somewhere that has one inferred type: a field of a class, its elements, a parameter, a result or a global |
-| arm            | What an instruction does for one part of its operand's type                                               |
-| closed         | A program in which every class has a layout of its own. Sections 3 to 8 describe those                    |
-| in parts       | A program whose own code is compiled [without inference](#large-programs)                                 |
-| open           | An inferred program in which some objects are dynamic (section 9)                                         |
-| dynamic object | An object of the static heap that carries its keys and its prototype with it                              |
-| record         | Values at fixed offsets, with no keys: the variables of a large scope, or a [proven object](#records)     |
-| packed object  | A dynamic object with typed fields, by an [annotation](#annotations-in-parts) or a [guess](#packing)      |
-| image          | The heap that the build left behind, and the machine code                                                 |
-| prelude        | The standard library in `runtime/`, which is compiled with the program                                    |
-| stand-in       | A build-time object with the member names of a host API, and next to none of its data                     |
-| unit           | A function or top-level statement that was moved to the engine                                            |
-| exposed, shown | Given to the engine to do anything with, or only to read during one call                                  |
+| Term | Meaning |
+| --- | --- |
+| engine | JavaScriptCore and the rest of Bun, running code that AOT compiled |
+| host object | An object of the engine. Static code has a handle to it |
+| class | A set of objects that inference does not tell apart, with one layout. Not a JavaScript `class` |
+| instance | One specialization of a function. Not an object |
+| slot | Somewhere that has one inferred type: a field of a class, its elements, a parameter, a result or a global |
+| arm | What an instruction does for one part of its operand's type |
+| closed | A program in which every class has a layout of its own. Sections 3 to 8 describe those |
+| in parts | A program whose own code is compiled [without inference](#large-programs) |
+| open | An inferred program in which some objects are dynamic (section 9) |
+| dynamic object | An object of the static heap that carries its keys and its prototype with it |
+| record | Values at fixed offsets, with no keys: the variables of a large scope, or a [proven object](#records) |
+| packed object | A dynamic object with typed fields, by an [annotation](#annotations-in-parts) or a [guess](#packing) |
+| image | The heap that the build left behind, and the machine code |
+| prelude | The standard library in `runtime/`, which is compiled with the program |
+| stand-in | A build-time object with the member names of a host API, and next to none of its data |
+| unit | A function or top-level statement that was moved to the engine |
+| exposed, shown | Given to the engine to do anything with, or only to read during one call |
 
 ## 2. Overview
 
@@ -102,14 +102,14 @@ by a cycle, a module on demand, an import of CommonJS, a computed name or a look
 A program that stays a bundle gets calls that run its CommonJS files ahead of the first ES module that could tell, or where a later graph is asked for (`src/modules/order.ts`).
 Above 1 MB only the strong signs count, because the outline of parts knows the bundler's modules. A bundle above 16 MB stays, and so does one with something that only the bundler has, such as an addon, a macro or CSS.
 
-| File                | Does                                                                                                                                          |
-| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `bundle.ts`         | Bundles again until it has nothing more to learn. What only fails when it is loaded, such as a missing optional dependency, becomes a `throw` |
-| `computed.ts`       | Finds workers and the data to embed. In a bundle or a package, it gives a computed name a table of the files that it may mean                 |
-| `loader.ts`         | Edits a bundle: its helpers, `let`, `const` and each file's `import.meta`. This depends on how the bundler spells its output                  |
-| `sloppy.ts`         | Marks sloppy files with `"use sloppy"`, which lowering goes by, and rewrites `with`                                                           |
-| `modules/`          | The linker. It transpiles each file alone, resolves the exports as the specification does, and joins the source maps                          |
-| `runtime/loader.js` | What is left of loading, linking and evaluating. It is part of the program, so the snapshot runs it too                                       |
+| File | Does |
+| --- | --- |
+| `bundle.ts` | Bundles again until it has nothing more to learn. What only fails when it is loaded, such as a missing optional dependency, becomes a `throw` |
+| `computed.ts` | Finds workers and the data to embed. In a bundle or a package, it gives a computed name a table of the files that it may mean |
+| `loader.ts` | Edits a bundle: its helpers, `let`, `const` and each file's `import.meta`. This depends on how the bundler spells its output |
+| `sloppy.ts` | Marks sloppy files with `"use sloppy"`, which lowering goes by, and rewrites `with` |
+| `modules/` | The linker. It transpiles each file alone, resolves the exports as the specification does, and joins the source maps |
+| `runtime/loader.js` | What is left of loading, linking and evaluating. It is part of the program, so the snapshot runs it too |
 
 The linker is meant to cost inference nothing:
 
@@ -217,13 +217,13 @@ A closed program has no "any". The worst type is a long list of classes.
 
 ### Classes
 
-| Object                                | One class for each                                                        |
-| ------------------------------------- | ------------------------------------------------------------------------- |
-| `new F`                               | Prototype. For most built-ins and a `generic` constructor, also call site |
-| Literal with keys                     | List of keys, as a rule                                                   |
-| `{}`, array, closure                  | Place in the source, and context                                          |
-| Function or prototype of the snapshot | Object                                                                    |
-| Typed array                           | Kind                                                                      |
+| Object | One class for each |
+| --- | --- |
+| `new F` | Prototype. For most built-ins and a `generic` constructor, also call site |
+| Literal with keys | List of keys, as a rule |
+| `{}`, array, closure | Place in the source, and context |
+| Function or prototype of the snapshot | Object |
+| Typed array | Kind |
 
 Each field has one type for the whole run. Local values are more precise: a branch narrows them through `pi` instructions.
 A class also collects facts, such as `reflected`, `enumerated`, `deletes` and `attributed`. Each turns on a dynamic feature for that class only.
@@ -253,13 +253,13 @@ and a value from the engine (section 9).
 No reference is counted. The compiler frees what it proves an owner for, and the [collector](#tracing) takes the rest. A failed proof costs time, not correctness.
 This section has the proofs of inferred programs.
 
-| Strategy | Decided for each | In             | Condition                                                                                                                      |
-| -------- | ---------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| value    | class            | `plan.ts`      | Small, never written after construction, identity never observed, and in no union except with `null`, `undefined` or a boolean |
-| region   | class            | `plan.ts`      | Made inside `region()`, and not returned, thrown, or stored in anything that outlives it                                       |
-| stack    | allocation       | `ownership.ts` | Not stored, captured, returned or merged with another value, here or in a callee                                               |
-| unique   | class            | `emit.ts`      | No generated code takes a second reference                                                                                     |
-| traced   | class            |                | The default, and all strings and dynamic objects                                                                               |
+| Strategy | Decided for each | In | Condition |
+| --- | --- | --- | --- |
+| value | class | `plan.ts` | Small, never written after construction, identity never observed, and in no union except with `null`, `undefined` or a boolean |
+| region | class | `plan.ts` | Made inside `region()`, and not returned, thrown, or stored in anything that outlives it |
+| stack | allocation | `ownership.ts` | Not stored, captured, returned or merged with another value, here or in a callee |
+| unique | class | `emit.ts` | No generated code takes a second reference |
+| traced | class | | The default, and all strings and dynamic objects |
 
 ### Borrowing
 
@@ -312,15 +312,15 @@ The input or the output of a program is often the largest thing in its memory, s
 
 Everything is in the low 4 GB, so a stored reference is 32 bits, and the image needs no relocation (`static_tier/layout.h`).
 
-| Address      | Contents                                                            |
-| ------------ | ------------------------------------------------------------------- |
-| `0x2f8e0000` | The runtime's large tables                                          |
-| `0x30000000` | The snapshot's heap, copied on write                                |
-| `0x38000000` | Machine code, and somewhere behind it the desk                      |
-| `0x45800000` | The cards of a program that traces                                  |
-| `0x47800000` | Allocator state, and the table of runtime functions                 |
+| Address | Contents |
+| --- | --- |
+| `0x2f8e0000` | The runtime's large tables |
+| `0x30000000` | The snapshot's heap, copied on write |
+| `0x38000000` | Machine code, and somewhere behind it the desk |
+| `0x45800000` | The cards of a program that traces |
+| `0x47800000` | Allocator state, and the table of runtime functions |
 | `0x49000000` | The program's stack, 64 MB. Objects on it need 32-bit addresses too |
-| `0x4d000000` | The heap, 2.8 GB. About 400 MB under AddressSanitizer               |
+| `0x4d000000` | The heap, 2.8 GB. About 400 MB under AddressSanitizer |
 
 The executable and its embedded files have to end below these. They are reserved before any initializer runs, since the heap of libc may start among them.
 Under AddressSanitizer the first three are 512 MB higher, and the others 392 MB. On ARM64, a call that cannot reach its callee goes through a jump in the middle (`src/parts/island.ts`).
@@ -350,15 +350,15 @@ These make a bug of memory a little harder to use, and cost a few system calls (
 
 Each value gets the narrowest representation of its type.
 
-| In a register    | Stored                    | Holds                                                                    |
-| ---------------- | ------------------------- | ------------------------------------------------------------------------ |
-| `B`              | 1 byte                    | A boolean                                                                |
-| `i64`            | `i32` if the range allows | An integer                                                               |
-| `f64`            | `f64`                     | A double                                                                 |
-| `N`              | `N32` if the range allows | An integer, or a special value such as `undefined` or `NaN`              |
-| `P`              | `R`, 4 bytes              | A pointer, or 0 to 4 for `undefined`, `null`, `false`, `true` and a hole |
-| `V`              | 8 bytes                   | Anything: a `P`, or the bits of a double plus 2^32                       |
-| `S<id>`, `O<id>` | In place                  | A value class, and its optional form                                     |
+| In a register | Stored | Holds |
+| --- | --- | --- |
+| `B` | 1 byte | A boolean |
+| `i64` | `i32` if the range allows | An integer |
+| `f64` | `f64` | A double |
+| `N` | `N32` if the range allows | An integer, or a special value such as `undefined` or `NaN` |
+| `P` | `R`, 4 bytes | A pointer, or 0 to 4 for `undefined`, `null`, `false`, `true` and a hole |
+| `V` | 8 bytes | Anything: a `P`, or the bits of a double plus 2^32 |
+| `S<id>`, `O<id>` | In place | A value class, and its optional form |
 
 A field that always has the same value takes no space. `V` has no tag for integers, so an integer among doubles or references is converted on each access.
 
@@ -438,17 +438,17 @@ It has the inlined frames of each call, and what each is doing, so that those th
 
 Built-ins are JavaScript, so they are inferred, specialized and borrow-checked with the program. Each `new Map` gets its own key and value types, like a Rust generic.
 
-| File                                                               | Has                                                                                                |
-| ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------- |
-| `runtime/prelude.js`, `library.js`, `regexp.js`                    | The language's built-ins, and the core of `process` and `console`                                  |
-| `runtime/bigint.js`, `collections.js`                              | BigInt, iterator helpers, and the newer methods of `Map` and `Set`                                 |
-| `runtime/node.js`                                                  | The common parts of `Buffer`, `node:path` and `EventEmitter`                                       |
-| `runtime/loop.js`                                                  | Promise jobs, `process.nextTick` and timers                                                        |
-| `runtime/process.js`, `files.js`, `crypto.js`, `text.js`, `url.js` | The common parts of `process`, `console`, `node:fs`, hashes, decoders, collation and `URL`         |
-| `runtime/host.js`                                                  | The static half of the bridge, symbols and `Date`                                                  |
-| `runtime/spelled/`                                                 | Rarer built-ins and host APIs. A program gets a file if its source matches the pattern at the top  |
-| `runtime/open/`                                                    | What an open program has instead or besides. A declaration there replaces the one of the same name |
-| `runtime/engine.js`, `protocol.js`                                 | The engine's half, and what the two share                                                          |
+| File | Has |
+| --- | --- |
+| `runtime/prelude.js`, `library.js`, `regexp.js` | The language's built-ins, and the core of `process` and `console` |
+| `runtime/bigint.js`, `collections.js` | BigInt, iterator helpers, and the newer methods of `Map` and `Set` |
+| `runtime/node.js` | The common parts of `Buffer`, `node:path` and `EventEmitter` |
+| `runtime/loop.js` | Promise jobs, `process.nextTick` and timers |
+| `runtime/process.js`, `files.js`, `crypto.js`, `text.js`, `url.js` | The common parts of `process`, `console`, `node:fs`, hashes, decoders, collation and `URL` |
+| `runtime/host.js` | The static half of the bridge, symbols and `Date` |
+| `runtime/spelled/` | Rarer built-ins and host APIs. A program gets a file if its source matches the pattern at the top |
+| `runtime/open/` | What an open program has instead or besides. A declaration there replaces the one of the same name |
+| `runtime/engine.js`, `protocol.js` | The engine's half, and what the two share |
 
 `__native(real, ours)` leaves the real built-in in place during the build, and compiles `ours` for run time. The top of `prelude.js` explains the notation.
 
@@ -464,12 +464,12 @@ and `patterns.js`, `iterators.js`, `proxies.js` and `json.js` of `runtime/open` 
 
 A static host API takes the usual arguments, and passes the rest to the engine, which also words most errors. It is made in one of four ways:
 
-| Way                                                                               | Used for                                                                                        | Why                                                                                  |
-| --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| Prelude code over `static_tier/system.h`                                          | `URL`, collation, graphemes, hashes, files                                                      | Bun's parser, ICU and BoringSSL work without the engine, so the results are the same |
-| Prelude code over `static_tier/natives`, through `callNative`                     | `Intl`, `node:zlib`, more of `node:fs` and `node:os`                                            | The system library has them already. Arguments and results are copies                |
-| Prelude code alone                                                                | Timers, `EventTarget`, `AbortController`, `structuredClone`                                     | Bun's versions are made of the engine's objects                                      |
-| Bun's own source in `src/js`, which `src/library.ts` puts in front of the program | `node:stream`, `node:url`, `node:querystring`, and `node:zlib` if the source uses its internals | Packages depend on their internals                                                   |
+| Way | Used for | Why |
+| --- | --- | --- |
+| Prelude code over `static_tier/system.h` | `URL`, collation, graphemes, hashes, files | Bun's parser, ICU and BoringSSL work without the engine, so the results are the same |
+| Prelude code over `static_tier/natives`, through `callNative` | `Intl`, `node:zlib`, more of `node:fs` and `node:os` | The system library has them already. Arguments and results are copies |
+| Prelude code alone | Timers, `EventTarget`, `AbortController`, `structuredClone` | Bun's versions are made of the engine's objects |
+| Bun's own source in `src/js`, which `src/library.ts` puts in front of the program | `node:stream`, `node:url`, `node:querystring`, and `node:zlib` if the source uses its internals | Packages depend on their internals |
 
 The last way, `EventTarget`, `AbortController`, `structuredClone` and `util.promisify` need dynamic objects. All but `node:url` and `node:querystring` keep a program from being closed.
 
@@ -480,15 +480,15 @@ so each side's code works on the other's streams. A change to a compiled class i
 
 No build ends in plain `bun compile`. What cannot be decided during the build goes to the first of these that can do it:
 
-| Tier        | What                                                                              | How                                                                          |
-| ----------- | --------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| Static      | Classes that inference can describe                                               | Fixed layouts and direct calls                                               |
-| Static      | All other objects                                                                 | Shapes and inline caches, in the same heap and the same machine code         |
-| AOT         | A host API, or a built-in that the prelude lacks                                  | One request to the engine                                                    |
-| AOT         | A function that an `aot` rule names, or that has one of the few unsupported forms | A unit                                                                       |
-| AOT         | A worker thread                                                                   | The engine runs its modules, since static code has one thread                |
-| AOT         | Another module that `fork()` starts                                               | The image has one entry, so that process never maps it (`forks.ts`)          |
-| Interpreter | `eval` and `new Function`                                                         | [An evaluator over static objects](#code-from-strings), or else the engine's |
+| Tier | What | How |
+| --- | --- | --- |
+| Static | Classes that inference can describe | Fixed layouts and direct calls |
+| Static | All other objects | Shapes and inline caches, in the same heap and the same machine code |
+| AOT | A host API, or a built-in that the prelude lacks | One request to the engine |
+| AOT | A function that an `aot` rule names, or that has one of the few unsupported forms | A unit |
+| AOT | A worker thread | The engine runs its modules, since static code has one thread |
+| AOT | Another module that `fork()` starts | The image has one entry, so that process never maps it (`forks.ts`) |
+| Interpreter | `eval` and `new Function` | [An evaluator over static objects](#code-from-strings), or else the engine's |
 
 The second row is why the fallback could go. Moving hard code to the engine does not scale: its objects cross the bridge at a tenth of a microsecond or more
 for each access, and they make more code hard. A dynamic object costs a few nanoseconds, and the engine does not start.
@@ -560,11 +560,11 @@ A key that the program does not mention is a string of the heap, and compares by
 
 Such code mostly works on the program's objects, so in the engine it would make a request for each access. It goes to the first of these that can take it:
 
-| Text                                                                 | Becomes                                                                            | In                                             |
-| -------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------- |
-| What `Function` is given during the build                            | Part of the source. The initialization runs again, and the program can stay closed | `src/made.ts`                                  |
-| Nearly all of the language                                           | Instructions for an interpreter whose values are dynamic objects                   | `runtime/evaluator`, `static_tier/evaluator.h` |
-| Whatever may be invalid, and what the evaluator gives up on (`need`) | A request. So the engine words every syntax error                                  |                                                |
+| Text | Becomes | In |
+| --- | --- | --- |
+| What `Function` is given during the build | Part of the source. The initialization runs again, and the program can stay closed | `src/made.ts` |
+| Nearly all of the language | Instructions for an interpreter whose values are dynamic objects | `runtime/evaluator`, `static_tier/evaluator.h` |
+| Whatever may be invalid, and what the evaluator gives up on (`need`) | A request. So the engine words every syntax error | |
 
 It gives up on a direct `eval`, `import()`, `using`, an escape in a name, old octal and HTML syntax, a `var` that would outlive the text, a sloppy `arguments` that might be changed, and names that are declared in doubtful ways. That leaves one file of npm in 400. It also leaves a large text with many functions, one that spells what the program's built-ins lack, and one that looks like a script of its own (`texts.js`).
 
@@ -596,11 +596,11 @@ Without the system library, a module whose bytes are in the source is compiled w
 Inference needs the whole program in one thread's memory. And in an application with dynamic objects, it finds few types that make up for the lack of the system library, and of a profile. So a program that cannot be closed, and has more than 1.5 MB or a use for that library, is compiled **in parts** (`src/parts`, `static_tier/parts.h`).
 Only the prelude goes through inference. Unless the program is sealed, its own objects are all dynamic, and none of its code runs during the build.
 
-| Step    | What it does                                                                                              | Where                                         |
-| ------- | --------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
-| Outline | Workers scan (`scan.ts`) for what each top-level variable is: a constant, a function, lazy, or a variable | `outline.ts`                                  |
-| Lower   | Workers take about 128 KB of statements each, and make text in which a `Link` stands for each address     | `worker.ts`, `lower.ts`, `flow.ts`, `emit.ts` |
-| Link    | The links get addresses in the prelude's image, the workers assemble, and the code is laid out            | `link.ts`, `assemble.ts`                      |
+| Step | What it does | Where |
+| --- | --- | --- |
+| Outline | Workers scan (`scan.ts`) for what each top-level variable is: a constant, a function, lazy, or a variable | `outline.ts` |
+| Lower | Workers take about 128 KB of statements each, and make text in which a `Link` stands for each address | `worker.ts`, `lower.ts`, `flow.ts`, `emit.ts` |
+| Link | The links get addresses in the prelude's image, the workers assemble, and the code is laid out | `link.ts`, `assemble.ts` |
 
 - **No build uses what the build of another program has left.** `skim.ts` cuts the text without parsing it. The prelude is made meanwhile from the words of the text, and again if the parts turn out to need more.
 - **The prelude is linked from a stock** (`src/parts/stock`), which `build.ts` has compiled with every word spelled and every member of the system library supplied. The linker takes the procedures and built-ins that the program reaches, by the same rules as inference, and fills in what the code reads of the program: `__mentions` and the tables of `tables.ts`.
@@ -904,12 +904,12 @@ and `--without ownership` turns it off.
 - **The profile is no evidence.** It picks the sites, and the callee for which a result is proven. Any other callee leaves its result on the heap.
 - **The work is linear**, since each site and each function has a budget. A first pass runs beside the solver, and the second only repeats what its facts may help.
 
-| Home      | Each object is dead                        | Storage                                                                |
-| --------- | ------------------------------------------ | ---------------------------------------------------------------------- |
-| frame     | before the site runs again                 | the stack, or registers                                                |
-| region    | when the function returns, or a loop turns | young cells in piles by size, whose tops are one word that is put back |
-| caller    | as the call's own site says                | the caller's frame or region                                           |
-| coroutine | at a known suspension or exit              | a box that is dropped there                                            |
+| Home | Each object is dead | Storage |
+| --- | --- | --- |
+| frame | before the site runs again | the stack, or registers |
+| region | when the function returns, or a loop turns | young cells in piles by size, whose tops are one word that is put back |
+| caller | as the call's own site says | the caller's frame or region |
+| coroutine | at a known suspension or exit | a box that is dropped there |
 
 A home is a permission, so whatever does not fit goes to the heap.
 
@@ -937,12 +937,12 @@ became of each literal and class, and `--without embedding` leaves each record a
 - **A place owns its record** (`owners.ts`) if every store there is a move, every load a borrow, and no borrower can tell when it is overwritten. Nor may a borrower be all that keeps the owner alive across an `await` or a `yield`. A borrower of a record that never changes gets a copy instead.
 - **A record in a frame has no header either.** One that is only used in place is some registers. One on the heap or in the region is a cell, with a header of 8 bytes where an object has 20.
 
-| Owner                                                    | Where the fields are                           | A callee gets                                 |
-| -------------------------------------------------------- | ---------------------------------------------- | --------------------------------------------- |
-| A field of a record                                      | In that record                                 | Their address                                 |
-| A captured variable                                      | In the closure, or in the cell of the variable | Their address, or a copy if they never change |
-| A private field of any object                            | Under private keys of that object              | A copy, if they never change                  |
-| An array that is only pushed to, indexed and looped over | In its elements, row by row                    | A copy, if they never change                  |
+| Owner | Where the fields are | A callee gets |
+| --- | --- | --- |
+| A field of a record | In that record | Their address |
+| A captured variable | In the closure, or in the cell of the variable | Their address, or a copy if they never change |
+| A private field of any object | Under private keys of that object | A copy, if they never change |
+| An array that is only pushed to, indexed and looped over | In its elements, row by row | A copy, if they never change |
 
 These have to hold:
 
@@ -1076,12 +1076,12 @@ A large program nearly always uses files, processes or the network, and its firs
 which `src/system.ts` puts in front of it. That is ordinary JavaScript, compiled in parts too, and each file runs when something that it provides is first used.
 A module that the program does not name is left to the engine, and so is a file with a `Spelled` pattern that it does not match (`core.top.js`).
 
-| Layer                    | Has                                                                                                                                                              |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Bun's own `src/js`       | `fs`, `child_process`, `net`, `tls`, `http`, `zlib`, `tty`, `readline`, `async_hooks`, streams and `util.inspect`. A `*.build.ts` lists and patches them         |
-| `runtime/system`         | What those get from native code. Also second versions of what Bun makes of the engine's objects: `fetch`, web streams, `process`, `Bun.spawn` and some of `Intl` |
-| `static_tier/natives`    | Functions of numbers, strings and bytes. They call Bun's own code for files, spawning, compression, images, keys, the verification of certificates and text      |
-| `runtime/open/system.js` | The event loop, the asynchronous context, and the accessors that load the library                                                                                |
+| Layer | Has |
+| --- | --- |
+| Bun's own `src/js` | `fs`, `child_process`, `net`, `tls`, `http`, `zlib`, `tty`, `readline`, `async_hooks`, streams and `util.inspect`. A `*.build.ts` lists and patches them |
+| `runtime/system` | What those get from native code. Also second versions of what Bun makes of the engine's objects: `fetch`, web streams, `process`, `Bun.spawn` and some of `Intl` |
+| `static_tier/natives` | Functions of numbers, strings and bytes. They call Bun's own code for files, spawning, compression, images, keys, the verification of certificates and text |
+| `runtime/open/system.js` | The event loop, the asynchronous context, and the accessors that load the library |
 
 - **The engine can still start at any time.** What the library lacks, and most invalid arguments, go there. Descriptors stay in the library's `epoll`, which the engine's loop watches as one of its own (`Natives::Guest`).
   So an open socket or a child goes on as it was, and later ones are static too.
@@ -1112,6 +1112,9 @@ A module that the program does not name is left to the engine, and so is a file 
 - **`websocket.js` is a second client,** with the connections of `fetch` (`--without wss`). `handshake.js` leaves invalid arguments to the engine, and all of `wss:` once that leads.
 - **`printer.js` is a second version of the formatter of `console` and `Bun.inspect`,** and `equality.js` one of `deepEquals`. Bun's own are written against the engine's objects, so they cannot be shared. Frames and the differences of assertions come from Bun's code. A class counts as native, with getters that are printed as their values and objects that cannot be cloned, if its functions are in `runtime/system` (`$isOfLibrary`).
   A message is put together before any of it is written. A value that only the engine can print throws `NEEDS_ENGINE`, and the engine gets the whole call. The report of an uncaught error abridges such a value instead.
+- **The library and the loader go on with the original of a member that the program replaces,** as native code does (`replaced.js`, `static_tier/replaced.h`). Such a member has no memo, and the library shares no site with the program.
+  A read that misses looks at its return address. The prelude gets the original too, unless the language lets a built-in read that member for its caller. A program that replaces nothing only pays a test on the slow paths.
+- **Once the engine runs, it has the listeners of `process`.** Static code emits an event itself while its own list is the same, which it compares again after the engine has counted a change.
 - **Looking at a built-in does not start the engine.** The snapshot has the keys of the global object and of modules, and a function for each that the engine's has, which makes a request only when it is called.
   `loading.js` fails to find a package by itself where no directory could have it.
 - **An invalid argument gets its error from the library** if `refusals.js` knows both the function and the fault. It looks at a call only once that is on its way to the engine, so a valid call pays nothing.
@@ -1163,18 +1166,18 @@ A message is a flat list of numbers and strings, followed by a switch of stacks.
 A job settles the engine's copy of a pending promise, and the reactions of that copy then move to the front of the engine's queue (`overtake`), so that they come in that job's turn.
 Neither do `readUInt32LE`, `getUint32` and their kin. On an array of more than eight elements, static code runs `map`, `forEach` and six others itself (`walkHost`), and a stack trace lacks their frame.
 
-| Value                                                    | Crosses as                                                                                                     |
-| -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| Primitive                                                | A copy. Symbols keep their identity                                                                            |
-| Host object                                              | A handle. Each access is a request                                                                             |
+| Value | Crosses as |
+| --- | --- |
+| Primitive | A copy. Symbols keep their identity |
+| Host object | A handle. Each access is a request |
 | New result of `.json()`, `.bytes()`, a query or a parser | A static copy, if the source spells such a call. `GIVERS` lists the functions that keep no reference to theirs |
-| Static object                                            | A `Proxy` whose traps are requests. Its state stays static                                                     |
-| Static array                                             | A `StaticTierArray` in front of such a proxy, since native code does not take a proxy for an array             |
-| Static error                                             | Likewise a `StaticTierError`                                                                                   |
-| Static typed array                                       | A real one over the same bytes                                                                                 |
-| Static date, pattern, promise, URL or timer              | A real one, made from its state. In an open program it also gets the prototype and the properties              |
-| Static event, event target, signal or hash               | A real one, which has the state from then on (`realOf`)                                                        |
-| Built-in                                                 | The path by which the engine finds its own                                                                     |
+| Static object | A `Proxy` whose traps are requests. Its state stays static |
+| Static array | A `StaticTierArray` in front of such a proxy, since native code does not take a proxy for an array |
+| Static error | Likewise a `StaticTierError` |
+| Static typed array | A real one over the same bytes |
+| Static date, pattern, promise, URL or timer | A real one, made from its state. In an open program it also gets the prototype and the properties |
+| Static event, event target, signal or hash | A real one, which has the state from then on (`realOf`) |
+| Built-in | The path by which the engine finds its own |
 
 Bun's printers, its deep equality and its serializer read an object's internals, so they ask for a wrapper's **likeness** (`BunStaticTierLikeness.h`): a shallow copy of the right class, which keeps its identity and crosses back as the original.
 That of a plain object takes one request (`literalSender` in `runtime/host.js`). Its size counts towards the next collection.
@@ -1239,10 +1242,10 @@ In an open program, whatever crosses escapes, and that is all. The rest of this 
 
 The static half is ordinary prelude code, so inference sees what the engine can do. There are three ways to call it. **Use the first that is enough.**
 
-| Call                | Arguments               | Result                                           | Effect on types                         |
-| ------------------- | ----------------------- | ------------------------------------------------ | --------------------------------------- |
-| `ask`               | Primitives              | A string                                         | None on the program's objects           |
-| `showTo`            | Read during the call    | Anything, unless the caller narrows it           | The arguments' classes become reflected |
+| Call | Arguments | Result | Effect on types |
+| --- | --- | --- | --- |
+| `ask` | Primitives | A string | None on the program's objects |
+| `showTo` | Read during the call | Anything, unless the caller narrows it | The arguments' classes become reflected |
 | `forward`, `engine` | Kept, changed or called | Any primitive, host object or **exposed object** | Each exposed slot may hold any of those |
 
 The last feeds on itself. A result flows into generic code, a call on it exposes more arguments, and soon most classes are in most types.
@@ -1262,14 +1265,14 @@ The intended author is a tool or a model that reads `--explain` or `--propose`. 
 
 Once an object escapes, the solver has to assume that anything is stored in it. A declared struct moves that question to the stores: **the object itself refuses what its declaration lacks**, whoever asks.
 
-| File                            | Does                                                           |
-| ------------------------------- | -------------------------------------------------------------- |
-| `src/parts/annotations.ts`      | Reads directives and signatures, and lays out the fields       |
-| `src/parts/declared.ts`         | Lowers to `cast`, `packed`, `construct` and `init`             |
+| File | Does |
+| --- | --- |
+| `src/parts/annotations.ts` | Reads directives and signatures, and lays out the fields |
+| `src/parts/declared.ts` | Lowers to `cast`, `packed`, `construct` and `init` |
 | `src/parts/records/declared.ts` | Checks `owned`, and turns its uses into those of hidden fields |
-| `static_tier/declared.h`        | Enforces the rest, or notes what would hold                    |
-| `src/parts/proposals.ts`        | Picks what to observe, and prints it                           |
-| `src/parts/loans.ts`            | Checks `borrowed` with the prover of [ownership](#ownership)   |
+| `static_tier/declared.h` | Enforces the rest, or notes what would hold |
+| `src/parts/proposals.ts` | Picks what to observe, and prints it |
+| `src/parts/loans.ts` | Checks `borrowed` with the prover of [ownership](#ownership) |
 
 1. **The header names the struct, for good.** The fields follow the `Body` or its decoy, whatever becomes of that, so one comparison proves their offsets and types. Only an executable that observes unpacks a declared object, and it has no such code.
 2. **Code that does not know of packing cannot reach a field.** The shape lists each as an accessor, and the slots are a shared list of accessors that throw. So a shortcut that has been overlooked is an exception and not a wild store.
@@ -1310,30 +1313,30 @@ loads and stores (`src/parts/audit.ts`) and one for its owners (`drops.ts`), and
 
 ## 12. Decisions, and what was rejected
 
-| Decision                                                                    | Reason                                                           | Price                                    |
-| --------------------------------------------------------------------------- | ---------------------------------------------------------------- | ---------------------------------------- |
-| Inferred owners and a collector, not a borrow checker that rejects programs | Existing packages alias and mutate freely                        | Most classes of a package are traced     |
-| Start the engine lazily                                                     | An empty AOT program takes about 30 MB, several times the target | A second implementation of the built-ins |
-| Layouts of its own, not `JSObject`                                          | Four-byte headers and references, and values in place            | Sharing an object needs a wrapper        |
-| Fixed addresses                                                             | 32-bit references, and no relocation                             | Little ASLR, one thread, 2.8 GB          |
+| Decision | Reason | Price |
+| --- | --- | --- |
+| Inferred owners and a collector, not a borrow checker that rejects programs | Existing packages alias and mutate freely | Most classes of a package are traced |
+| Start the engine lazily | An empty AOT program takes about 30 MB, several times the target | A second implementation of the built-ins |
+| Layouts of its own, not `JSObject` | Four-byte headers and references, and values in place | Sharing an object needs a wrapper |
+| Fixed addresses | 32-bit references, and no relocation | Little ASLR, one thread, 2.8 GB |
 
-| Tried                                                                                         | Outcome                                                                                                                                             |
-| --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Generating C for clang                                                                        | The first prototype. It needed a C compiler and had no engine. B3's code took 13% more CPU at the switch, and being inside Bun adds a few MB        |
-| Inlined copies that call the function again when a check fails                                | Removed. A missed store makes an effect happen twice                                                                                                |
-| Restarting the program in AOT on an unsupported path                                          | Removed. It cannot work after the first output                                                                                                      |
-| Plain `bun compile` for a program that could not be closed                                    | Removed. It was always right and as fast as AOT, but no large program was static at all                                                             |
-| Moving each function with something unsupported to the engine                                 | Replaced with dynamic objects                                                                                                                       |
-| Copying arrays for a list of native APIs                                                      | Each new API broke. `StaticTierArray` replaced it                                                                                                   |
-| Splitting whenever it is possible                                                             | `long` ran 27 times slower than AOT, because its loop calls WebAssembly                                                                             |
-| Compiling a closed program in parts, for the system library                                   | Scripts that mostly do input and output took a third of the time and memory, but loops took 3.8x of AOT, and packages gained nothing                |
-| Full sparse arrays by default                                                                 | Code with `new Array(n)` ran up to 20 times slower. Counters need the `sparse` rule                                                                 |
-| B3 and Air                                                                                    | Replaced by AOT's back end, which needs a quarter of the CPU time. On 46 closed benchmarks on x64, its code is 14% smaller and takes 4% more cycles |
-| B3's loop versioning and unrolling, more register allocator options, a doubled inlining limit | No gain on the benchmarks                                                                                                                           |
-| In parts: a moving nursery                                                                    | Not built. Most collections come amid a job, where the prelude and the runtime rely on fixed addresses                                              |
-| Cheaper overflow checks on loop counters                                                      | No gain on crypto or navier-stokes                                                                                                                  |
-| Limiting copies by the number of callees along a context                                      | Inference gave up as before                                                                                                                         |
-| Loans that outlast dynamic reads, a larger `MAX_CLASSES`                                      | Under 1% on 14 open programs                                                                                                                        |
+| Tried | Outcome |
+| --- | --- |
+| Generating C for clang | The first prototype. It needed a C compiler and had no engine. B3's code took 13% more CPU at the switch, and being inside Bun adds a few MB |
+| Inlined copies that call the function again when a check fails | Removed. A missed store makes an effect happen twice |
+| Restarting the program in AOT on an unsupported path | Removed. It cannot work after the first output |
+| Plain `bun compile` for a program that could not be closed | Removed. It was always right and as fast as AOT, but no large program was static at all |
+| Moving each function with something unsupported to the engine | Replaced with dynamic objects |
+| Copying arrays for a list of native APIs | Each new API broke. `StaticTierArray` replaced it |
+| Splitting whenever it is possible | `long` ran 27 times slower than AOT, because its loop calls WebAssembly |
+| Compiling a closed program in parts, for the system library | Scripts that mostly do input and output took a third of the time and memory, but loops took 3.8x of AOT, and packages gained nothing |
+| Full sparse arrays by default | Code with `new Array(n)` ran up to 20 times slower. Counters need the `sparse` rule |
+| B3 and Air | Replaced by AOT's back end, which needs a quarter of the CPU time. On 46 closed benchmarks on x64, its code is 14% smaller and takes 4% more cycles |
+| B3's loop versioning and unrolling, more register allocator options, a doubled inlining limit | No gain on the benchmarks |
+| In parts: a moving nursery | Not built. Most collections come amid a job, where the prelude and the runtime rely on fixed addresses |
+| Cheaper overflow checks on loop counters | No gain on crypto or navier-stokes |
+| Limiting copies by the number of callees along a context | Inference gave up as before |
+| Loans that outlast dynamic reads, a larger `MAX_CLASSES` | Under 1% on 14 open programs |
 
 ## 13. Weaknesses of the design
 

@@ -218,6 +218,7 @@ const SPELLINGS = {
   warning: /"warning"/,
   bigViews: /\bBig(I|Ui)nt64Array\(/,
   parsesArguments: /\bparseArgs\b/,
+  changesOptions: /\bexecArgv( =|\.(push|unshift|splice)\(|\[|")/,
   listsHidden: /getOwnProperty(Names|Descriptors)|ownKeys/,
   showsHidden: /showHidden\b(?!: (false|!1))|%o|inspect\d*\(.{1,200}?, (true|!0)[,)]/,
   returnThis: /"return this"/,
@@ -728,7 +729,14 @@ export class Snapshot {
       ? [
           "open/parts.js",
           ...(this.parts.hasSystem
-            ? ["open/system.js", "open/signals.js", "open/utilities.js", "open/printing.js", "open/requests.js"]
+            ? [
+                "open/system.js",
+                "open/signals.js",
+                "open/utilities.js",
+                "open/printing.js",
+                "open/requests.js",
+                "open/replaced.js",
+              ]
             : []),
           ...(postsMessages(this.text) ? ["open/messages.js"] : []),
           ...(this.parts.hasSystem && this.text.has(USES_HASHES) ? ["open/hashes.js"] : []),

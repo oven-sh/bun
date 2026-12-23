@@ -13,6 +13,7 @@ import {
   type Args,
   type Reg,
 } from "../lower";
+import { loaderDeclarations } from "../modules/output";
 import { OpenLowering, usesTarget } from "../open/lower";
 import { positionOfAwait } from "../places";
 import { RUNTIME, SYSTEM_NATIVES } from "../runtime";
@@ -64,9 +65,8 @@ const BUILTINS = new Map<unknown, Link>(
 /** The system library goes on with these, with the functions of Math and with ArrayBuffer.isView if the program replaces them. */
 const KEPT_GLOBALS =
   `setTimeout setInterval setImmediate clearTimeout clearInterval clearImmediate queueMicrotask Promise URL
-  URLSearchParams AbortController AbortSignal Event EventTarget TextDecoder TextEncoder performance Buffer`.split(
-    /\s+/,
-  );
+  URLSearchParams AbortController AbortSignal Event EventTarget TextDecoder TextEncoder performance Buffer
+  structuredClone`.split(/\s+/);
 /** The prelude is compiled meanwhile, for these values and keys. A part that needs another makes that start again. */
 export const likelyValues = (system: string, hasSloppyCode: boolean, sealed?: boolean) => [
   ...`__annotations __later __module Object.prototype Map.prototype Set.prototype String.prototype Symbol.iterator
@@ -183,6 +183,12 @@ export interface Part {
 /** Each operand takes room in the frame until the last one is there. */
 const MAX_JOINED_SUMS = 11;
 
+function isOfLoader(n: Node, outline: SharedOutline) {
+  while (n.parent?.parent) n = n.parent;
+  const name = (n.id ?? n.declarations?.[0].id)?.name;
+  return !!name?.startsWith("__") && loaderDeclarations().has(name) && outline.variables.has("__addModule");
+}
+
 export class PartLowering extends OpenLowering {
   captured: Var[] = [];
   /** The one that it constructs. */
@@ -195,6 +201,8 @@ export class PartLowering extends OpenLowering {
   modestClosures = new Set<Reg>();
   /** As in "a && b", whose result is only "a" if that is no object. */
   falsyMoves?: Set<RegInstr> = undefined;
+  /** Whether it goes on with the original of a built-in that the program replaces. See static_tier/replaced.h. */
+  readsOriginals: boolean;
 
   constructor(
     public part: Part,
@@ -202,6 +210,7 @@ export class PartLowering extends OpenLowering {
   ) {
     super(part.snapshot, { fn, root: {} as any, allocates: !!fn.classNode }, 0);
     part.captures.set(fn, (this.captured = this.captures(fn)));
+    this.readsOriginals = part.isSystem || isOfLoader(fn.node, part.outline);
   }
   /** With the fields of flow.ts, so that all have one shape. */
   override newBlock() {

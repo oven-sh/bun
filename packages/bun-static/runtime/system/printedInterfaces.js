@@ -16,9 +16,9 @@ function label(printer, key, color = RESET) {
   printer.newLine();
   (printer.style(color), printer.add(key), printer.styled(DIM, ":"), printer.add(" "));
 }
-function printHeaders(printer, headers) {
+function printHeaders(printer, headers, toJSON = Headers.prototype.toJSON) {
   (printer.style(RESET), printer.add("Headers ", 8));
-  printer.withQuotedKeys(Headers.prototype.toJSON.call(headers));
+  printer.withQuotedKeys(toJSON.call(headers));
 }
 
 function printSize(printer, name, size) {
@@ -118,8 +118,10 @@ function printEvent(printer, event) {
 function printInterface(printer, o) {
   if (dataOf(o, Symbol.toStringTag) === "Glob") return (printer.record(o), true);
   switch (!$prelude.crossed(o) && interfaceOf(o)) {
-    case "Headers":
-      return (printHeaders(printer, o), true);
+    case "Headers": {
+      const { toJSON } = o;
+      return typeof toJSON === "function" && (printHeaders(printer, o, toJSON), true);
+    }
     case "FormData":
       return (printer.withQuotedKeys(o.toJSON()), true);
     case "URLSearchParams": {

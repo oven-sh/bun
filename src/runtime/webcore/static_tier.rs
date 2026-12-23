@@ -305,7 +305,7 @@ fn describe_response(global: &JSGlobalObject, value: JSValue) -> JsResult<JSValu
     Ok(out)
 }
 
-/// Gives a new Blob, Response or stream what its constructor does not take. The list is from `runtime/system`.
+/// Gives a new Blob, Response, histogram or stream what its constructor does not take. The list is from `runtime/system`.
 /// For a Headers, it has the new Response or Request that is to share them.
 /// For a new Response or Request, it may instead have the stream of its body, which may be in use,
 /// and whether the body has failed with the value that follows.
@@ -327,6 +327,14 @@ extern "C" fn Bun__StaticWeb__amend(
             list.apply_to_blob(&blob)?;
             let data = blob.store().map(|store| &store.data);
             return Ok(JSValue::from(matches!(data, Some(Data::File(_)))));
+        } else if let Some(histogram) = value.as_class_ref::<crate::node::histogram::Histogram>() {
+            let pairs = Amendments {
+                global,
+                list: list.at(0)?,
+            };
+            for at in (0..pairs.list.get_length(global)? as u32).step_by(2) {
+                histogram.record_repeatedly(pairs.number(at)?, pairs.number(at + 1)?);
+            }
         } else if let Some(headers) = HeadersRef::cast(global, value) {
             let owner = list.at(0)?;
             if let Some(response) = owner.as_class_ref::<Response>() {

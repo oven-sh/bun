@@ -132,6 +132,7 @@ function changePrototype(o, proto) {
       return "cyclic __proto__ value";
   if (__mentions.stack && o.$$frames && holderOfStack(proto) !== Error.prototype) ownStack(o);
   (keepSteps(o), keepTimer(o));
+  keepKind(o, proto);
   if (isWatched(o) && !$hasOwn(o, "$$interface") && !$hasOwn(o, "$$mirrored")) tellEngine("reparent", o, proto);
   if (engineLeads) reparentWithEngine(o, proto);
   else if (!isRemote(o)) $c_dyn_set_prototype(o, proto);
@@ -150,6 +151,7 @@ const preventExtensions = o =>
   isExotic(o) ? !!trap(o, "preventExtensions", Reflect.preventExtensions) : ($c_dyn_close(o, 0), true);
 const hasLastIndex = (o, key) => key === "lastIndex" && $is(o, "object") && $hasOwn(o, "$$pattern");
 const settleMember = (o, key) => {};
+const originalToCopy = (o, key) => {};
 function describe(subject, name) {
   "use shared";
   const [o, key] = [toObject(subject), propertyKey(name)];
@@ -158,6 +160,8 @@ function describe(subject, name) {
     return $is(o, "host") && found ? completed(toDescriptor(found)) : found;
   }
   settleMember(o, key);
+  const original = originalToCopy(o, key);
+  if (original) return describe(original, key);
   if (key === "stack") ownStack(o);
   if (hasLastIndex(o, key))
     return { value: o.$$lastIndex, writable: !hasFixedIndex(o), enumerable: false, configurable: false };

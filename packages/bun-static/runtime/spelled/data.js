@@ -22,7 +22,8 @@ function kindOf(x) {
     $hasOwn(x, "$$primitive") ||
     $hasOwn(x, "$$handled") ||
     $hasOwn(x, "$$bytes") ||
-    $hasOwn(x, "$$view");
+    $hasOwn(x, "$$view") ||
+    (__open && (isWeakTable(x) || $hasOwn(x, "$$frame")));
   return (!proto || proto === Object.prototype) && !hasSlots && !$hasOwn(x, "constructor") ? Kind.RECORD : Kind.OTHER;
 }
 /** Those of an array leave out its elements. */

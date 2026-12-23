@@ -1,6 +1,6 @@
 // What internal/util/inspect needs of native code.
 
-const { isMapIterator, isSetIterator } = require("node:util/types");
+const [isMapIterator, isSetIterator] = [$prelude.isMapIterator, $prelude.isSetIterator];
 const getter = (o, key) => {
   const { get } = Object.getOwnPropertyDescriptor(o, key);
   return x => get.call(x);

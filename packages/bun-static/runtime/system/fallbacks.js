@@ -1,7 +1,7 @@
 // What the prelude would ask of the engine comes here first. Undefined lets the request go on.
 
 const isCount = x => typeof x === "number" && x >>> 0 === x;
-const isOwnBuffer = x => !$prelude.isHost(x) && x instanceof Uint8Array && ArrayBuffer.isView(x);
+const isOwnBuffer = x => $prelude.isBytes(x) && x instanceof Uint8Array;
 /** It may be the original of a static one, which only the engine can tell. */
 const isEngineFunction = x => typeof x === "function" && $prelude.isHost(x);
 const ENCODINGS = /^(utf-?8|utf-?16le|ucs-?2|latin1|binary|ascii|hex|base64(url)?)$/;

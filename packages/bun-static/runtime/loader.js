@@ -865,13 +865,21 @@ function __loaderOf(module) {
   }
   return load;
 }
+var __setOnLoader = (load, key, value) =>
+  Object.defineProperty(load, key, { value, writable: true, enumerable: true, configurable: true });
 var __aboveLoaders = {
   __proto__: Function.prototype,
   get cache() {
     return CACHE ? __cache() : __require.cache;
   },
+  set cache(value) {
+    __setOnLoader(this, "cache", value);
+  },
   get extensions() {
     return HOOKS ? __Module._extensions : __require.extensions;
+  },
+  set extensions(value) {
+    __setOnLoader(this, "extensions", value);
   },
   get main() {
     return __mainModule;

@@ -40,6 +40,45 @@ class TurnBudget {
   }
 }
 
+const [GRACE_PERIOD, GRACE_BYTES, BYTES_PER_PERIOD, BULK] = [20, 2 ** 21, 2 ** 17, USUAL_PIPE / 2];
+/**
+ * A reader empties a pipe faster than its writer wakes up to fill it again. After unref(), that alone must not cut the input short.
+ * So this keeps the process alive while input comes in bulk. Its budget is never renewed, since the writer may never stop.
+ */
+class Grace {
+  #budget = GRACE_BYTES;
+  #hasInput;
+  #isInBulk = false;
+  /** The bytes of this period. */
+  #count = 0;
+  #timer;
+  constructor(hasInput) {
+    this.#hasInput = hasInput;
+  }
+  /** The first period does not end it, so the writer has a whole one after this turn. */
+  begin() {
+    if (this.#isInBulk && !this.#timer) ((this.#count = BULK), this.#wait());
+  }
+  #wait() {
+    if (this.#budget < BYTES_PER_PERIOD) return;
+    this.#budget -= BYTES_PER_PERIOD;
+    this.#timer = setTimeout(() => {
+      this.#isInBulk = this.#count >= BULK || this.#hasInput();
+      [this.#timer, this.#count] = [undefined, 0];
+      if (this.#isInBulk) this.#wait();
+    }, GRACE_PERIOD);
+  }
+  charge(count) {
+    this.#isInBulk ||= count >= BULK;
+    if (!this.#timer) return;
+    this.#count += count;
+    if ((this.#budget -= count) <= 0) this.end();
+  }
+  end() {
+    if (this.#timer) this.#timer = void clearTimeout(this.#timer);
+  }
+}
+
 /** This is also the "$bunNativePtr" of its stream, for process.stdin and internal/streams/native-readable. */
 class FileReader {
   #feed;
@@ -49,6 +88,7 @@ class FileReader {
   #guard;
   #watch;
   #budget = new TurnBudget();
+  #grace = new Grace(() => $sys.inputEvents(this.#fd) > 0);
   /** The position in a file, and the size that it had. */
   #at = 0;
   #size = 0;
@@ -168,16 +208,21 @@ class FileReader {
   }
   noteRelease() {
     this.#isReleased ||= this.#isHeld;
+    this.#isAwaited = false;
     this.#hold(false);
   }
   /** After a release, the process only stays while a read waits. */
   noteReads(isWaiting) {
     this.#isAwaited = isWaiting;
-    if (this.#isReleased) this.#hold(isWaiting);
+    this.#isReleased ? this.#hold(isWaiting) : this.#linger();
   }
   #hold(isHeld) {
     this.#isHeld = isHeld;
     this.#successor ? this.#successor.updateRef(isHeld) : this.#watch?.hold(isHeld);
+    this.#linger();
+  }
+  #linger() {
+    if (!this.#isHeld && this.#isArmed && !this.#isTerminal && this.#isAsked()) this.#grace.begin();
   }
   setFlowing(flows) {
     if (this.#successor) return this.#successor.setFlowing(flows);
@@ -224,9 +269,10 @@ class FileReader {
     if (errno) return this.#fail(errno, "epoll_ctl");
     [this.#isArmed, this.#armedAt] = [true, polling.count];
     if (!this.#isRival && this.#feed.target === 0) ((this.#isRival = true), rivals.push(this));
-    $prelude.awaitNextPoll();
+    ($prelude.awaitNextPoll(), this.#linger());
   }
   #disarm() {
+    this.#grace.end();
     if (this.#isRival) ((this.#isRival = false), rivals.splice(rivals.indexOf(this), 1));
     [this.#isArmed, this.#lateRound] = [false, 0];
     this.#watch?.want(0);
@@ -280,7 +326,7 @@ class FileReader {
     this.#limit -= count;
     this.#wasShort = count < SHORT_READ;
     if (isFile) [this.#at, this.#chunkSize] = [this.#at + count, USUAL_PIPE];
-    else this.#budget.charge(count);
+    else (this.#budget.charge(count), this.#grace.charge(count));
     if (room !== scratch && count === wanted) return room;
     const bytes = $sys.copyOfBytes(room, 0, count) ?? room.slice(0, count);
     if (count > USUAL_PIPE) $sys.discardBytes(room, 0, count);

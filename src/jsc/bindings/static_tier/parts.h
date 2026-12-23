@@ -461,6 +461,7 @@ OUTLINE V look_up(V v, Key key) {
   P start = start_of(v), o = start;
   i64 n = -1;
   if (const Field* f = field_of(o, key)) return read_field(o, *f);
+  if (is_replaced(start, key)) return HOLE;
   for (; o; o = R_P(body_of(o)->proto)) {
     if (shape_of(o)->flags & EXOTIC) return HOLE;
     if ((n = find_own(o, key)) >= 0) break;
@@ -517,6 +518,7 @@ OUTLINE V get_first(V v, V key, V site, V, V, V) {
   Body* b = (Body*)(v + 4);
   Shape* s = SHAPE(b);
   if (s->flags & EXOTIC) TAIL get_exotic(v, key, site, 0, 0, 0);
+  if (UNLIKELY(s->flags & BUILTIN && replaced_members)) TAIL through<get_counted>(v, key, site, 0, 0, 0);
   if (goes_without_memo(READS, s, key)) TAIL get_without_memo(v, key, 0, 0, 0, 0);
   if (s->flags & UNIQUE || !may_search_twice(b)) TAIL through<get_counted>(v, key, site, 0, 0, 0);
   i64 n = search_by_address(s, key);
@@ -663,9 +665,11 @@ static V part_get_column_at(V v, V site, V column, V, V, V) {
 
 INLINE void fill_builtin_cell(V address) {
   BuiltinCell* cell = (BuiltinCell*)address;
-  if (V holder = UNTYPED(V, R_P(cell->holder)); UNTYPED(V, cell) == HOLE && !is_hidden(cell->key) && dyn_state(holder) & BUILTIN)
+  if (V holder = UNTYPED(V, R_P(cell->holder)); UNTYPED(V, cell) == HOLE && !is_hidden(cell->key) && dyn_state(holder) & BUILTIN) {
     if (Memo* m = find_memo(READS, body_of(V_P(holder)), cell->key); m && m->key == cell->key && is_own(m))
       STORED(cell) = value_by(m, body_of(V_P(holder))), cell->next = std::exchange(builtin_cells, address);
+    else if (UNLIKELY(replaced_members)) fill_replaced_cell(cell, V_P(holder));
+  }
 }
 // Reads a member of a built-in, and leaves it in the cell for the next time.
 static V part_get_builtin(V v, V address, SPARE) {

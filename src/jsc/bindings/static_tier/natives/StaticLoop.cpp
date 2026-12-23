@@ -757,7 +757,19 @@ void awaitOutbox(int fd)
 static Value readSome(int fd, bool isSocket)
 {
     auto chunk = roomForInput();
+    // One read of a Unix socket goes on while the writer adds to it. After such a one, reads take what is queued. See TurnBudget in PipeReader.rs.
+    static uint64_t chasesWriter;
+    uint64_t bit = isSocket ? 0 : uint64_t(1) << (fd & 63);
+    if (int queued; chasesWriter & bit) {
+        if (ioctl(fd, FIONREAD, &queued) || queued >= 64 << 10)
+            chasesWriter &= ~bit;
+        else if (queued > 0 && std::cmp_less(queued, chunk.size()))
+            chunk = chunk.first(queued);
+    }
+    auto start = bit ? MonotonicTime::now() : MonotonicTime();
     int64_t count = checked([&] { return isSocket ? recv(fd, chunk.data(), chunk.size(), MSG_DONTWAIT) : read(fd, chunk.data(), chunk.size()); });
+    if (bit && count > 1024 && MonotonicTime::now() - start > 2_ms)
+        chasesWriter |= bit;
     if (std::cmp_greater(count, keptRoom))
         roomIsDue = MonotonicTime::now() + 1_s;
     return count < 0 ? Value(count) : Value(Buffer(std::span<const uint8_t>(chunk.first(count))));

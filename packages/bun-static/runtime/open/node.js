@@ -221,10 +221,23 @@ HOST["node:util.isDeepStrictEqual"] = function isDeepStrictEqual(a, b, options) 
     (options ? undefined : isSameData($any(a), $any(b), 0)) ?? !!forward(isDeepStrictEqual, undefined, a, b, options)
   );
 };
+const isBareNamespace = o => false;
+/** See "__namespace" in loader.js. */
+function isNamespace(x) {
+  "use shared";
+  const o = isProxy(x) ? x.$$target : x;
+  if (!$is(o, "object") || isExotic(o) || (o !== x && !($state(o) & CLOSED))) return false;
+  if ($c_dyn_flags(o, Symbol.toStringTag) !== (UNLISTED | READ_ONLY | PERMANENT)) return false;
+  if ($c_dyn_own(o, Symbol.toStringTag) !== "Module") return false;
+  const above = $prototypeOf(o);
+  return above ? !$prototypeOf(above) && $c_dyn_flags(above, "__esModule") >= ACCESSOR : isBareNamespace(o);
+}
 HOST["node:util.types"].isProxy = function test(x) {
   return (
     $runtimeOnly(),
-    $is(x, "host") ? !!forward(test, undefined, x) : isProxy(x) && x !== environment && !$hasOwn(x, "$$primitive")
+    $is(x, "host")
+      ? !!forward(test, undefined, x)
+      : isProxy(x) && x !== environment && !$hasOwn(x, "$$primitive") && !isNamespace(x)
   );
 };
 function hasOnlyElements(x) {
@@ -241,9 +254,12 @@ function isLiteral(x) {
     $prototypeOf(x) === Object.prototype &&
     (x.$$time ?? x.$$pattern ?? x.$$error ?? x.$$primitive ?? x.$$handled ?? x.$$bytes ?? x.$$view) === undefined &&
     !isMap(x) &&
-    !isSet(x)
+    !isSet(x) &&
+    !isWeakTable(x)
   );
 }
+const isWeakTable = x =>
+  __inParts ? $hasOwn(x, "$$weakMap") || $hasOwn(x, "$$weakSet") : isWeakMap(x) || isWeakSet(x);
 for (const kind of "RegExp Date Promise NativeError BoxedPrimitive StringObject NumberObject BooleanObject BigIntObject SymbolObject ArrayBuffer AnyArrayBuffer SharedArrayBuffer ArrayBufferView DataView WeakMap WeakSet".split(
   " ",
 ))

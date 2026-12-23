@@ -44,7 +44,7 @@ static i64 find_atom(Shape* s, Key key) {
 struct Inherited { u32 kind; B is_plain; V function; };
 // It does not read the key or the function that is expected, whose pages a run may have no other use for.
 static Inherited inherited_by(const Shape* s, Key key, R expected = 0) {
-  if (!is_of_struct(s) || !is_atom(key)) return {};
+  if (!is_of_struct(s) || !is_atom(key) || is_replaced(R_P(structs[s->declared].proto), key)) return {};
   for (P o = R_P(structs[s->declared].proto); o; o = R_P(body_of(o)->proto))
     if (i64 n = find_atom(shape_of(o), key); n >= 0) {
       u32 flags = PROPERTIES(shape_of(o))[n].flags;

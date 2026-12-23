@@ -120,18 +120,11 @@ fn apply_barrel_optimization_impl<'a>(
     if !is_explicit && !is_side_effects_false {
         return Ok(());
     }
-    // An entry point's exports are the public interface of the build. No file
-    // imports an entry point, so nothing seeds `requested_exports` for it and a
-    // deferred record would never be un-deferred. The linked output would then
-    // emit the export clause with the re-exported bindings shaken away.
-    if this
+    let is_entry_point = this
         .graph
         .entry_points
         .iter()
-        .any(|ep| ep.get() == source_index)
-    {
-        return Ok(());
-    }
+        .any(|ep| ep.get() == source_index);
 
     let ast = &mut result.ast;
     if ast.import_records.len() == 0 {
@@ -157,7 +150,7 @@ fn apply_barrel_optimization_impl<'a>(
 
     // `bun build` links a named re-export of this file only when a file asks for the name. The dev server
     // keeps more of them live (a merged statement, a name of an earlier build, every name for `import()`),
-    // so its loader checks none of them.
+    // so its loader checks none of them. A file that was saved is an entry point of the dev server's next build.
     if this.dev_server_handle().is_some() {
         for i in 0..ast.named_exports.count() {
             let entry = ast.named_exports.values()[i];
@@ -170,6 +163,14 @@ fn apply_barrel_optimization_impl<'a>(
                     .insert(import_record::Flags::IS_BARREL_REEXPORT);
             }
         }
+    }
+
+    // An entry point's exports are the public interface of the build. No file
+    // imports an entry point, so nothing seeds `requested_exports` for it and a
+    // deferred record would never be un-deferred. The linked output would then
+    // emit the export clause with the re-exported bindings shaken away.
+    if is_entry_point {
+        return Ok(());
     }
 
     // Check requested_exports to see which exports were already requested by

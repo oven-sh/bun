@@ -1477,6 +1477,41 @@ devTest("build error in a file imported by a 'use client' component", {
     await dev.fetch("/").equals("object");
   },
 });
+devTest("a 'use client' component with `export *` of a stylesheet is registered without running it", {
+  framework: minimalFramework,
+  files: {
+    "routes/manifest.ts": `
+      import { serverManifest } from "bun:bake/server";
+      export default function (req, meta) {
+        return Response.json(Object.keys(serverManifest).sort());
+      }
+    `,
+    "routes/index.ts": `
+      import * as Comp from "../Comp";
+      export default function (req, meta) {
+        return new Response(typeof Comp.Button);
+      }
+    `,
+    "Comp.ts": `
+      "use client";
+      export * from "./inner";
+      export * from "./card.module.css";
+      import { save } from "./actions";
+      export function Button() { return save; }
+    `,
+    "inner.ts": `
+      export const Inner = 1;
+    `,
+    "card.module.css": `.card { color: red; }`,
+    "actions.ts": `
+      export function save() { return 1 +; }
+    `,
+  },
+  async test(dev) {
+    expect((await dev.fetch("/")).status).toBe(500);
+    expect(await dev.fetch("/manifest").json()).toEqual(["Comp.ts#Button", "Comp.ts#Inner"]);
+  },
+});
 devTest("deinit with a free-list slot in DirectoryWatchStore.dependencies", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),

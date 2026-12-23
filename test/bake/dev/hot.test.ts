@@ -1499,3 +1499,174 @@ devTest("a hot update of a module that accepts it does not reload the page for a
     await c.expectMessage("lib Avocado", "loaded AvocadoBanana");
   },
 });
+
+devTest("a save of a barrel file with a re-export that no file asks for does not break the page", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["app.js"] }),
+    "components/package.json": `{ "name": "components", "sideEffects": false }`,
+    "components/index.js": `export { A } from "./a.js"; export { missing } from "./b.js";`,
+    "components/a.js": `export const A = "Apple";`,
+    "components/b.js": `export const B = "Banana";`,
+    "app.js": `
+      import { A } from "./components/index.js";
+      console.log("app " + A);
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("app Apple");
+    await c.expectReload(async () => {
+      await dev.write("components/index.js", `// saved\nexport { A } from "./a.js"; export { missing } from "./b.js";`);
+    });
+    await c.expectMessage("app Apple");
+  },
+});
+
+devTest("a hot update can remove an export that a file imported before a save made it CommonJS", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["app.js"] }),
+    "util.js": `
+      export const a = "Apple";
+      export const helper = "helper";
+    `,
+    "part.js": `
+      import { helper } from "./util.js";
+      console.log("part " + helper);
+    `,
+    "app.js": `
+      import { a } from "./util.js";
+      import "./part.js";
+      console.log("app " + a);
+      import.meta.hot.accept();
+    `,
+  },
+  async test(dev) {
+    // The client fails the test for a page reload.
+    await using c = await dev.client("/");
+    await c.expectMessage("part helper", "app Apple");
+    await dev.write("part.js", `module.exports = {}; console.log("part is CommonJS");`);
+    await c.expectMessage("part is CommonJS", "app Apple");
+    await dev.write("util.js", `export const a = "Avocado";`);
+    await c.expectMessage("app Avocado");
+  },
+});
+
+devTest("a hot update links a module that a save made an import() of a module, where it had an import statement", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["app.js"] }),
+    "lib.js": `export const a = "Apple";`,
+    "chart.js": `
+      import { a } from "./lib.js";
+      export const chart = "chart " + a;
+      import.meta.hot.accept();
+    `,
+    "app.js": `
+      import { chart } from "./chart.js";
+      console.log("app " + chart);
+      import.meta.hot.accept();
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/", { errors: [] });
+    await c.expectMessage("app chart Apple");
+    await dev.write(
+      "app.js",
+      `import("./chart.js").then(it => console.log("lazy " + it.chart)); import.meta.hot.accept();`,
+    );
+    await c.expectMessage("lazy chart Apple");
+    await c.expectReload(async () => {
+      await dev.write(
+        "chart.js",
+        `import { a, b } from "./lib.js"; export const chart = "chart " + a + b; import.meta.hot.accept();`,
+        { errors: null },
+      );
+    });
+    await c.expectErrorOverlay([noExport("lib.js", "b", "chart.js")]);
+  },
+});
+
+devTest("an import() that fails for two imports runs again after the hot update with the second export", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["app.js"] }),
+    "lib.js": `export const a = "Apple";`,
+    "other.js": `export const x = "x";`,
+    "part.js": `
+      import { a, b } from "./lib.js";
+      import { x, y } from "./other.js";
+      export const text = a + b + x + y;
+    `,
+    "app.js": `
+      try {
+        console.log("loaded " + (await import("./part.js")).text);
+      } catch (error) {
+        console.log("caught " + error.message);
+      }
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(`caught No matching export in "lib.js" for import "b" (imported by "part.js")`);
+    // No module of the page has loaded these files, so the server has the code and the page does nothing.
+    await dev.write("lib.js", `export const a = "Apple"; export const b = "Banana";`);
+    await c.expectReload(async () => {
+      await dev.write("other.js", `export const x = "x"; export const y = "y";`);
+    });
+    await c.expectMessage("loaded AppleBananaxy");
+  },
+});
+
+devTest("server: a module in a top-level await loads when a second save gives the export back", {
+  framework: minimalFramework,
+  files: {
+    "lib.ts": `
+      export const a = "a";
+      export const b = "b";
+    `,
+    "slow.ts": `
+      import { a, b } from "./lib";
+      console.log("slow waits");
+      await new Promise(resolve => (globalThis.release = resolve));
+      export const text = () => a + b;
+    `,
+    "routes/index.ts": `
+      import { text } from "../slow";
+      export default () => new Response("loaded " + text());
+    `,
+    "routes/release.ts": `
+      import { a } from "../lib";
+      export default () => (globalThis.release?.(), new Response("released " + a));
+    `,
+  },
+  async test(dev) {
+    // The server applies an update of a file when a route with it has loaded.
+    await dev.fetch("/release").equals("released a");
+    const response = fetch(new URL("/", dev.baseUrl));
+    await dev.output.waitForLine(/slow waits/);
+    await dev.patch("lib.ts", { find: "export const b", replace: "export const c" });
+    await dev.patch("lib.ts", { find: "export const c", replace: "export const b" });
+    await dev.fetch("/release").equals("released a");
+    // The body ran with the exports from before the saves, so the loader runs it again.
+    await dev.output.waitForLine(/slow waits/);
+    await dev.fetch("/release").equals("released a");
+    expect(await (await response).text()).toBe("loaded ab");
+  },
+});
+
+devTest("a hot update reaches both import statements of a file when one has a type attribute", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["app.js"] }),
+    "data.json": `{ "version": 1 }`,
+    "app.js": `
+      import data from "./data.json" with { type: "json" };
+      import { version } from "./data.json";
+      console.log("app " + data.version + version);
+      import.meta.hot.accept("./data.json", () => console.log("accepted " + data.version + version));
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("app 11");
+    await dev.write("data.json", `{ "version": 2 }`);
+    await c.expectMessage("accepted 22");
+  },
+});

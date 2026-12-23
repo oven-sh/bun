@@ -1920,7 +1920,42 @@ pub struct Eslint8 {
     parser_options: Json,
     is_espree: bool,
     /// [`Eslint8::edition`] without comments.
-    edition: Result<u32, Vec<u8>>,
+    edition: Result<u32, InvalidParserOptions>,
+}
+
+/// What espree throws about `parserOptions`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum InvalidParserOptions {
+    TypeOfEcmaVersion(Json),
+    EcmaVersion,
+    SourceType,
+    AllowReservedAfterEs3,
+    TypeOfAllowReserved,
+    ModuleBeforeEs2015,
+}
+
+impl InvalidParserOptions {
+    pub(crate) fn message(&self) -> Vec<u8> {
+        let parts: &[&[u8]] = match self {
+            Self::TypeOfEcmaVersion(value) => &[
+                b"ecmaVersion must be a number or \"latest\". Received value of type ",
+                type_of(value),
+                b" instead.",
+            ],
+            Self::EcmaVersion => &[b"Invalid ecmaVersion."],
+            Self::SourceType => &[b"Invalid sourceType."],
+            Self::AllowReservedAfterEs3 => {
+                &[b"`allowReserved` is only supported when ecmaVersion is 3"]
+            }
+            Self::TypeOfAllowReserved => {
+                &[b"`allowReserved`, when present, must be `true` or `false`"]
+            }
+            Self::ModuleBeforeEs2015 => &[
+                b"sourceType 'module' is not supported when ecmaVersion < 2015. Consider adding `{ ecmaVersion: 2015 }` to the parser options.",
+            ],
+        };
+        parts.concat()
+    }
 }
 
 /// `typeof value`
@@ -1933,20 +1968,13 @@ fn type_of(value: &Json) -> &'static [u8] {
     }
 }
 
-/// espree 9's `normalizeOptions`: the `ecmaVersion` passed to acorn, which is 3 or 5 to 15. `Err` holds what it throws.
-fn edition_of(options: &Json) -> Result<u32, Vec<u8>> {
+/// espree 9's `normalizeOptions`: the `ecmaVersion` passed to acorn, which is 3 or 5 to 15.
+fn edition_of(options: &Json) -> Result<u32, InvalidParserOptions> {
     let version = match options.get(b"ecmaVersion") {
         None => 5.0,
         Some(Json::Number(version)) => *version,
         Some(Json::String(version)) if version == b"latest" => 15.0,
-        Some(other) => {
-            return Err([
-                b"ecmaVersion must be a number or \"latest\". Received value of type ",
-                type_of(other),
-                b" instead.",
-            ]
-            .concat());
-        }
+        Some(other) => return Err(InvalidParserOptions::TypeOfEcmaVersion(other.clone())),
     };
     let version = if version >= 2015.0 {
         version - 2009.0
@@ -1954,24 +1982,24 @@ fn edition_of(options: &Json) -> Result<u32, Vec<u8>> {
         version
     };
     let Some(version) = (3..=15u32).find(|it| *it != 4 && f64::from(*it) == version) else {
-        return Err(b"Invalid ecmaVersion.".to_vec());
+        return Err(InvalidParserOptions::EcmaVersion);
     };
     let source_type = options.get(b"sourceType").map(Json::as_str);
     if !matches!(
         source_type,
         None | Some(Some(b"script" | b"module" | b"commonjs"))
     ) {
-        return Err(b"Invalid sourceType.".to_vec());
+        return Err(InvalidParserOptions::SourceType);
     }
     let allows_reserved = options.get(b"allowReserved");
     if version != 3 && allows_reserved.is_some_and(Json::is_truthy) {
-        return Err(b"`allowReserved` is only supported when ecmaVersion is 3".to_vec());
+        return Err(InvalidParserOptions::AllowReservedAfterEs3);
     }
     if allows_reserved.is_some_and(|it| it.as_bool().is_none()) {
-        return Err(b"`allowReserved`, when present, must be `true` or `false`".to_vec());
+        return Err(InvalidParserOptions::TypeOfAllowReserved);
     }
     if matches!(source_type, Some(Some(b"module"))) && version < 6 {
-        return Err(b"sourceType 'module' is not supported when ecmaVersion < 2015. Consider adding `{ ecmaVersion: 2015 }` to the parser options.".to_vec());
+        return Err(InvalidParserOptions::ModuleBeforeEs2015);
     }
     Ok(version)
 }
@@ -2038,8 +2066,7 @@ impl Eslint8 {
     }
 
     /// The `ecmaVersion` that acorn uses for a file whose `/* eslint-env */` comments list `in_file`: 3, or 5 to 15.
-    /// `Err` holds what espree throws about `parserOptions` before it parses anything.
-    pub(crate) fn edition(&self, in_file: &[&[u8]]) -> Result<u32, Vec<u8>> {
+    pub(crate) fn edition(&self, in_file: &[&[u8]]) -> Result<u32, InvalidParserOptions> {
         match in_file {
             [] => self.edition.clone(),
             in_file => edition_of(&self.resolve_parser_options(in_file)),

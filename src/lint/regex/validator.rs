@@ -60,7 +60,7 @@ impl Mode {
 }
 
 /// regexpp's `RegExpSyntaxError`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyntaxError {
     /// `Invalid regular expression: /(/: Unterminated group`
     pub message: String,
@@ -74,7 +74,7 @@ pub struct SyntaxError {
 }
 
 /// An `oxc_regular_expression` diagnostic, as of oxlint 1.87.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Oxc {
     /// Without `Invalid regular expression: `.
     pub message: Cow<'static, str>,

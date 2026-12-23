@@ -84,6 +84,7 @@ use crate::runner::RuleEntry;
 use bun_glob::Candidate;
 use bun_sort::SortByNumber;
 use cache::Cache;
+pub(crate) use eslintrc::InvalidParserOptions;
 pub use eslintrc::{Eslint8, LegacyFailure, LegacyFile, LegacyKind, LegacyOptions, LoadLegacy};
 pub use flat::{ConfigError, LoadLocatedPlugin, NamedPlugin};
 use ignore_lines::IgnoreLines;

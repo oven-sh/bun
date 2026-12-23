@@ -11,6 +11,7 @@
 
 use super::SyntaxError;
 use super::order::{self, Candidate, When};
+use super::problem::Estree;
 use crate::ast::{
     Expr, ExprKind, ExprTag, File, Handle, Member, Node, Param, Prop, Stmt, TypeParam,
 };
@@ -21,6 +22,7 @@ use bun_sema::hir::{
     self, BinOp, Chain, Diagnostic, Flags, FnBody, FnKind, MemberKind, ModifierKind, NameKind,
     PropKind, StmtKind, UnOp, VarKind,
 };
+use bun_sema::oxc_errors::Loop;
 
 /// `ts.SyntaxKind` of a node with modifiers, reduced to the kinds `checkModifiers` distinguishes.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -73,16 +75,6 @@ fn has_keyword(modifiers: &[hir::Modifier], keyword: Flags) -> bool {
         .any(|it| it.kind == ModifierKind::Keyword(keyword))
 }
 
-fn var_kind_text(kind: VarKind) -> &'static str {
-    match kind {
-        VarKind::Var => "var",
-        VarKind::Let => "let",
-        VarKind::Const => "const",
-        VarKind::Using => "using",
-        VarKind::AwaitUsing => "await using",
-    }
-}
-
 /// What has a heritage clause.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Head {
@@ -126,41 +118,29 @@ pub(super) fn first_error<'a>(file: &'a File<'a>, for_prettier: bool) -> Option<
 
 impl<'a> Checks<'a> {
     /// `throw createError(at, message)` while `node` is checked.
-    fn fail(&mut self, node: Span, at: u32, message: impl Into<Vec<u8>>) {
+    fn fail(&mut self, node: Span, at: u32, message: Estree) {
         self.fail_at_step(node, 0, at, message);
     }
 
     /// Like [`Checks::fail`], for a check that runs after the ones reported with `fail`. Such checks run in `step`
     /// order.
-    fn fail_at_step(&mut self, node: Span, step: u32, at: u32, message: impl Into<Vec<u8>>) {
+    fn fail_at_step(&mut self, node: Span, step: u32, at: u32, message: Estree) {
         self.fail_when(When::First, node, step, at, message);
     }
 
-    fn fail_when(
-        &mut self,
-        when: When,
-        node: Span,
-        step: u32,
-        at: u32,
-        message: impl Into<Vec<u8>>,
-    ) {
+    fn fail_when(&mut self, when: When, node: Span, step: u32, at: u32, message: Estree) {
         // Nodes synthesized from JSDoc aren't real syntax.
         if !self.file.is_in_jsdoc(at) {
             self.candidates.push(Candidate { node, when, step });
-            self.errors.push(SyntaxError {
-                at,
-                end: 0,
-                message: message.into(),
-                ..SyntaxError::default()
-            });
+            self.errors.push(SyntaxError::new(at, 0, message));
         }
     }
 
     /// `<>` at `at`.
     fn fail_for_empty_list(&mut self, when: When, at: u32) {
         let message = match when {
-            When::TypeParameters => "Type parameter list cannot be empty.",
-            _ => "Type argument list cannot be empty.",
+            When::TypeParameters => Estree::EmptyTypeParameters,
+            _ => Estree::EmptyTypeArguments,
         };
         self.fail_when(when, Span::empty(at), 0, at, message);
     }
@@ -212,17 +192,14 @@ impl<'a> Checks<'a> {
         (kind, parent_kind, node): (Kind, ParentKind, Span),
         modifiers: &[hir::Modifier],
         decorated: impl FnOnce(&Self) -> Decorated,
-        other: Option<(Flags, &str)>,
+        mut other: Option<(Flags, Estree)>,
     ) {
-        let on = |text: &str, modifier: Flags| {
-            ["'", hir::modifier_text(modifier), "' modifier ", text].concat()
-        };
         if kind == Kind::PropertyAssignment {
             if let Some(it) = modifiers
                 .iter()
                 .find(|it| matches!(it.kind, ModifierKind::Keyword(_)))
             {
-                self.fail(node, it.pos, on("cannot be used here.", it.kind.flag()));
+                self.fail(node, it.pos, Estree::ModifierHere(it.kind.flag()));
             }
             return;
         }
@@ -232,10 +209,8 @@ impl<'a> Checks<'a> {
         {
             let message = match decorated(self) {
                 Decorated::Validly => None,
-                Decorated::Overload => {
-                    Some("A decorator can only decorate a method implementation, not an overload.")
-                }
-                Decorated::Invalidly => Some("Decorators are not valid here."),
+                Decorated::Overload => Some(Estree::DecoratedOverload),
+                Decorated::Invalidly => Some(Estree::MisplacedDecorator),
             };
             if let Some(message) = message {
                 return self.fail(node, decorator.pos, message);
@@ -249,14 +224,14 @@ impl<'a> Checks<'a> {
             let message = if modifier != Flags::READONLY
                 && matches!(kind, Kind::PropertySignature | Kind::MethodSignature)
             {
-                on("cannot appear on a type member", modifier)
+                Estree::ModifierOnTypeMember(modifier)
             } else if modifier != Flags::READONLY
                 && kind == Kind::IndexSignature
                 && (modifier != Flags::STATIC || parent_kind != ParentKind::Class)
             {
-                on("cannot appear on an index signature", modifier)
+                Estree::ModifierOnIndexSignature(modifier)
             } else if kind == Kind::TypeParameter && !is(Flags::IN | Flags::OUT | Flags::CONST) {
-                on("cannot appear on a type parameter", modifier)
+                Estree::ModifierOnTypeParameter(modifier)
             } else if is(Flags::IN | Flags::OUT)
                 && (kind != Kind::TypeParameter
                     || !matches!(
@@ -264,10 +239,7 @@ impl<'a> Checks<'a> {
                         ParentKind::Class | ParentKind::InterfaceOrTypeAlias
                     ))
             {
-                on(
-                    "can only appear on a type parameter of a class, interface or type alias",
-                    modifier,
-                )
+                Estree::MisplacedVariance(modifier)
             } else if modifier == Flags::READONLY
                 && !matches!(
                     kind,
@@ -277,15 +249,12 @@ impl<'a> Checks<'a> {
                         | Kind::Parameter
                 )
             {
-                on(
-                    "can only appear on a property declaration or index signature.",
-                    modifier,
-                )
+                Estree::MisplacedReadonly
             } else if modifier == Flags::AMBIENT
                 && parent_kind == ParentKind::Class
                 && kind != Kind::PropertyDeclaration
             {
-                on("cannot appear on class elements of this kind.", modifier)
+                Estree::DeclareOnClassElement
             } else if modifier == Flags::ABSTRACT
                 && !matches!(
                     kind,
@@ -295,34 +264,31 @@ impl<'a> Checks<'a> {
                         | Kind::Accessor
                 )
             {
-                on(
-                    "can only appear on a class, method, or property declaration.",
-                    modifier,
-                )
+                Estree::MisplacedAbstract
             } else if is(Flags::STATIC | ACCESSIBILITY) && parent_kind == ParentKind::ModuleOrFile {
-                on("cannot appear on a module or namespace element.", modifier)
+                Estree::ModifierOnModuleElement(modifier)
             } else if modifier == Flags::ACCESSOR && kind != Kind::PropertyDeclaration {
-                on("can only appear on a property declaration.", modifier)
+                Estree::MisplacedAccessor
             } else if modifier == Flags::ASYNC
                 && !matches!(kind, Kind::MethodDeclaration | Kind::FunctionDeclaration)
             {
-                on("cannot be used here.", modifier)
+                Estree::ModifierHere(modifier)
             } else if kind == Kind::Parameter
                 && is(Flags::STATIC | Flags::EXPORT | Flags::AMBIENT | Flags::ASYNC)
             {
-                on("cannot appear on a parameter.", modifier)
+                Estree::ModifierOnParameter(modifier)
             } else if let Some(other) = (modifiers.iter()).find(|other| {
                 is(ACCESSIBILITY)
                     && other.pos != it.pos
                     && ACCESSIBILITY.intersects(other.kind.flag())
             }) {
-                return self.fail(node, other.pos, "Accessibility modifier already seen.");
-            } else if let Some((_, message)) = other.filter(|it| is(it.0)) {
-                message.to_owned()
+                return self.fail(node, other.pos, Estree::SecondAccessibility);
+            } else if let Some((_, message)) = other.take_if(|it| is(it.0)) {
+                message
             } else if parent_kind == ParentKind::ObjectLiteral
                 && (modifier != Flags::ASYNC || kind != Kind::MethodDeclaration)
             {
-                on("cannot be used here.", modifier)
+                Estree::ModifierHere(modifier)
             } else {
                 continue;
             };
@@ -372,11 +338,8 @@ impl<'a> Checks<'a> {
                         .and_then(<[_]>::first)
                         .map(|it| it.kind)
                     {
-                        Some(VarKind::Using) => {
-                            Some("'declare' modifier cannot appear on a 'using' declaration.")
-                        }
-                        Some(VarKind::AwaitUsing) => {
-                            Some("'declare' modifier cannot appear on a 'await using' declaration.")
+                        Some(kind @ (VarKind::Using | VarKind::AwaitUsing)) => {
+                            Some(Estree::DeclaredUsing(kind))
                         }
                         _ => None,
                     },
@@ -394,7 +357,7 @@ impl<'a> Checks<'a> {
                 StmtKind::Switch { cases, .. } => {
                     let cases = hir.cases.get(cases.range()).unwrap_or_default();
                     if cases.iter().filter(|it| it.test.is_none()).count() > 1 {
-                        self.fail(node, node.start, "A 'default' clause cannot appear more than once in a 'switch' statement.");
+                        self.fail(node, node.start, Estree::SecondDefaultClause);
                     }
                 }
                 StmtKind::Throw(thrown) => {
@@ -403,11 +366,7 @@ impl<'a> Checks<'a> {
                         .get(thrown.idx())
                         .is_none_or(|it| it.pos == it.end)
                     {
-                        self.fail(
-                            node,
-                            node.start,
-                            "A throw statement must throw an expression.",
-                        );
+                        self.fail(node, node.start, Estree::EmptyThrow);
                     }
                 }
                 StmtKind::Try { param, .. } => {
@@ -420,8 +379,13 @@ impl<'a> Checks<'a> {
                         let clause = Stmt::from_raw(self.file, i as u32)
                             .catch_clause_span()
                             .unwrap_or(node);
-                        let message = "Catch clause variable cannot have an initializer.";
-                        self.fail_when(When::CatchClause, clause, 0, self.start_of(init), message);
+                        self.fail_when(
+                            When::CatchClause,
+                            clause,
+                            0,
+                            self.start_of(init),
+                            Estree::CatchInitializer,
+                        );
                     }
                 }
                 StmtKind::Fn(func) => {
@@ -432,16 +396,16 @@ impl<'a> Checks<'a> {
                     let is_generator = func.flags.contains(Flags::GENERATOR);
                     let message = if has_keyword(modifiers, Flags::AMBIENT) {
                         if has_body {
-                            "An implementation cannot be declared in ambient contexts."
+                            Estree::AmbientImplementation
                         } else if has_keyword(modifiers, Flags::ASYNC) {
-                            "'async' modifier cannot be used in an ambient context."
+                            Estree::AmbientAsync
                         } else if is_generator {
-                            "Generators are not allowed in an ambient context."
+                            Estree::AmbientGenerator
                         } else {
                             continue;
                         }
                     } else if !has_body && is_generator {
-                        "A function signature cannot be declared as a generator."
+                        Estree::GeneratorSignature
                     } else {
                         continue;
                     };
@@ -450,8 +414,7 @@ impl<'a> Checks<'a> {
                 StmtKind::Var(list) => {
                     let is_statement = !self.is_in_head_of_loop(i);
                     if list.is_empty() && is_statement {
-                        let message = "A variable declaration list must have at least one variable declarator.";
-                        self.fail(node, node.start, message);
+                        self.fail(node, node.start, Estree::EmptyDeclarationList);
                     }
                     if has_keyword(modifiers, Flags::AMBIENT) {
                         list.iter()
@@ -459,10 +422,10 @@ impl<'a> Checks<'a> {
                     }
                 }
                 StmtKind::ForIn { left, .. } => {
-                    self.check_for_statement_declaration(node, left, "for...in")
+                    self.check_for_statement_declaration(node, left, Loop::ForIn)
                 }
                 StmtKind::ForOf { left, .. } => {
-                    self.check_for_statement_declaration(node, left, "for...of")
+                    self.check_for_statement_declaration(node, left, Loop::ForOf)
                 }
                 StmtKind::ImportEquals(import) => {
                     let is_alias = |it: &hir::ImportEquals| {
@@ -470,7 +433,7 @@ impl<'a> Checks<'a> {
                             && matches!(it.target, hir::ImportEqualsTarget::Entity(_))
                     };
                     if hir.import_equals.get(import.idx()).is_some_and(is_alias) {
-                        self.fail(node, node.start, "An import alias cannot use 'import type'");
+                        self.fail(node, node.start, Estree::TypeOnlyAlias);
                     }
                 }
                 _ => {}
@@ -483,38 +446,25 @@ impl<'a> Checks<'a> {
     }
 
     /// `checkForStatementDeclaration`
-    fn check_for_statement_declaration(&mut self, node: Span, left: hir::StmtId, name: &str) {
+    fn check_for_statement_declaration(&mut self, node: Span, left: hir::StmtId, kind: Loop) {
         let hir = &self.file.hir;
         let Some(left) = hir.stmts.get(left.idx()) else {
             return;
         };
-        let of = |start: &str, end: &str| [start, name, end].concat();
         match left.kind {
             StmtKind::Var(list) => {
                 let declarations = hir.var_decls.get(list.range()).unwrap_or_default();
                 let [declaration] = declarations else {
-                    let message = of(
-                        "Only a single variable declaration is allowed in a '",
-                        "' statement.",
-                    );
-                    return self.fail(node, left.start, message);
+                    return self.fail(node, left.start, Estree::LoopDeclarations(kind));
                 };
                 let start = hir
                     .pats
                     .get(declaration.pat.idx())
                     .map_or(left.start, |it| it.pos);
                 if declaration.init.is_some() {
-                    let message = of(
-                        "The variable declaration of a '",
-                        "' statement cannot have an initializer.",
-                    );
-                    self.fail(node, start, message);
+                    self.fail(node, start, Estree::LoopInitializer(kind));
                 } else if declaration.ty.is_some() {
-                    let message = of(
-                        "The variable declaration of a '",
-                        "' statement cannot have a type annotation.",
-                    );
-                    self.fail(node, start, message);
+                    self.fail(node, start, Estree::LoopTypeAnnotation(kind));
                 }
             }
             StmtKind::Expr(target) => {
@@ -523,11 +473,7 @@ impl<'a> Checks<'a> {
                     Some(hir::ExprKind::Object(_) | hir::ExprKind::Array(_))
                 ) && !self.file.is_parenthesized(target);
                 if !is_pattern && !self.is_valid_assignment_target(target) {
-                    let message = of(
-                        "The left-hand side of a '",
-                        "' statement must be a variable or a property access.",
-                    );
-                    self.fail(node, self.start_of(target), message);
+                    self.fail(node, self.start_of(target), Estree::LoopTarget(kind));
                 }
             }
             _ => {}
@@ -581,43 +527,27 @@ impl<'a> Checks<'a> {
         let is_definite = raw.flags.contains(Flags::DEFINITE);
         let is_identifier = matches!(name.kind, hir::PatKind::Ident(_));
         if is_definite && raw.init.is_some() {
-            let message =
-                "Declarations with initializers cannot also have definite assignment assertions.";
-            return self.fail(node, node.start, message);
+            return self.fail(node, node.start, Estree::DefiniteWithInitializer);
         }
         if is_definite && (!is_identifier || raw.ty.is_none()) {
-            let message =
-                "Declarations with definite assignment assertions must also have type annotations.";
-            return self.fail(node, node.start, message);
+            return self.fail(node, node.start, Estree::DefiniteWithoutType);
         }
         // A `catch` parameter isn't in a declaration list.
         if !matches!(statement.kind, StmtKind::Var(_)) {
             return;
         }
         let head_of = super::oxc::loop_with_head(self.file, list.idx());
-        let kind = var_kind_text(raw.kind);
         if matches!(raw.kind, VarKind::Using | VarKind::AwaitUsing) {
             match head_of {
                 Some(StmtKind::ForIn { .. }) => {
-                    let message = [
-                        "The left-hand side of a 'for...in' statement cannot be a '",
-                        kind,
-                        "' declaration.",
-                    ];
-                    return self.fail(node, statement.start, message.concat());
+                    return self.fail(node, statement.start, Estree::UsingInForIn(raw.kind));
                 }
                 Some(StmtKind::ForOf { .. }) => {}
                 _ if raw.init.is_none() => {
-                    return self.fail(
-                        node,
-                        node.start,
-                        ["'", kind, "' declarations must be initialized."].concat(),
-                    );
+                    return self.fail(node, node.start, Estree::UninitializedUsing(raw.kind));
                 }
                 _ if !is_identifier => {
-                    let message =
-                        ["'", kind, "' declarations may not have binding patterns."].concat();
-                    return self.fail(node, node.start, message);
+                    return self.fail(node, node.start, Estree::UsingPattern(raw.kind));
                 }
                 _ => {}
             }
@@ -628,15 +558,10 @@ impl<'a> Checks<'a> {
         let is_declared = has_keyword(self.modifiers(hir.stmt_modifiers(*list)), Flags::AMBIENT);
         let is_assignable = matches!(raw.kind, VarKind::Let | VarKind::Var);
         if is_definite && (is_declared || !is_assignable) {
-            let message = "A definite assignment assertion '!' is not permitted in this context.";
-            return self.fail(node, node.start, message);
+            return self.fail(node, node.start, Estree::MisplacedDefinite);
         }
         if is_declared && raw.init.is_some() && (is_assignable || raw.ty.is_some()) {
-            self.fail(
-                node,
-                node.start,
-                "Initializers are not permitted in ambient contexts.",
-            );
+            self.fail(node, node.start, Estree::AmbientInitializer);
         }
     }
 
@@ -666,28 +591,21 @@ impl<'a> Checks<'a> {
             let is_default_export =
                 has_keyword(modifiers, Flags::EXPORT) && has_keyword(modifiers, Flags::DEFAULT);
             if kind == Kind::ClassDeclaration && raw.name.is_none() && !is_default_export {
-                self.fail(
-                    node,
-                    node.start,
-                    "A class declaration without the 'default' modifier must have a name.",
-                );
+                self.fail(node, node.start, Estree::UnnamedClass);
             }
-            let message = "A class can only implement an identifier/qualified-name with optional type arguments.";
-            self.heritage(node, raw.implements, message);
+            self.heritage(node, raw.implements, &Estree::ImplementsExpression);
         }
         for raw in hir.interfaces {
             let Some(statement) = hir.stmts.get(raw.stmt.idx()) else {
                 continue;
             };
             let node = Span::new(statement.start, statement.loc.end);
-            let message = "Interface declaration can only extend an identifier/qualified name with optional type arguments.";
-            self.heritage(node, raw.extends, message);
+            self.heritage(node, raw.extends, &Estree::InterfaceExtendsExpression);
             // The HIR has no trace of an `implements` without elements.
             if let crate::ast::StmtKind::Interface(it) = Stmt::new(self.file, raw.stmt).kind() {
                 let after_head = it.body_span().start;
                 if self.token_at(after_head) == b"implements" {
-                    let message = "Interface declaration cannot have 'implements' clause.";
-                    self.fail_in_heritage(node, after_head, 0, message);
+                    self.fail_in_heritage(node, after_head, 0, Estree::InterfaceImplements);
                 }
             }
             // The elements of the clauses after the first `extends`. The parser has a diagnostic for a second
@@ -702,31 +620,26 @@ impl<'a> Checks<'a> {
                     .is_some_and(|it| it.ends_with(b"implements"))
                 {
                     let at = keyword - "implements".len() as u32;
-                    self.fail_in_heritage(
-                        node,
-                        at,
-                        0,
-                        "Interface declaration cannot have 'implements' clause.",
-                    );
+                    self.fail_in_heritage(node, at, 0, Estree::InterfaceImplements);
                 }
             }
         }
     }
 
     /// The elements of a heritage clause have to be entity names.
-    fn heritage(&mut self, node: Span, elements: hir::IdList<hir::TypeNodeId>, message: &str) {
+    fn heritage(&mut self, node: Span, elements: hir::IdList<hir::TypeNodeId>, message: &Estree) {
         let hir = &self.file.hir;
         let elements = hir.ids.get(elements.range()).unwrap_or_default();
         for element in elements.iter().filter_map(|&it| hir.types.get(it as usize)) {
             if matches!(element.kind, hir::TypeNodeKind::Heritage { .. }) {
-                self.fail_in_heritage(node, element.pos, 1, message);
+                self.fail_in_heritage(node, element.pos, 1, message.clone());
             }
         }
     }
 
     /// Records that a check of `node`'s heritage clauses fails at `at`. The clauses are checked in source order, after
     /// everything else about the node. `rank` orders checks that fail at the same offset.
-    fn fail_in_heritage(&mut self, node: Span, at: u32, rank: u32, message: impl Into<Vec<u8>>) {
+    fn fail_in_heritage(&mut self, node: Span, at: u32, rank: u32, message: Estree) {
         let step = at
             .saturating_sub(node.start)
             .saturating_mul(2)
@@ -808,45 +721,29 @@ impl<'a> Checks<'a> {
                 Kind::PropertyDeclaration => {
                     let is_definite = raw.flags.contains(Flags::DEFINITE);
                     if is_abstract && raw.init.is_some() {
+                        self.fail(node, self.start_of(raw.init), Estree::AbstractInitializer);
+                    } else if is_definite && is_abstract {
                         self.fail(
                             node,
-                            self.start_of(raw.init),
-                            "Abstract property cannot have an initializer.",
+                            skip_trivia(self.file.text(), name().end),
+                            Estree::MisplacedDefinite,
                         );
-                    } else if is_definite && is_abstract {
-                        let message =
-                            "A definite assignment assertion '!' is not permitted in this context.";
-                        self.fail(node, skip_trivia(self.file.text(), name().end), message);
                     } else if is_definite && raw.ty.is_none() {
-                        let message = "Declarations with definite assignment assertions must also have type annotations.";
-                        self.fail(node, node.start, message);
+                        self.fail(node, node.start, Estree::DefiniteWithoutType);
                     } else if is_definite && raw.init.is_some() {
-                        let message = "Declarations with initializers cannot also have definite assignment assertions.";
-                        self.fail(node, node.start, message);
+                        self.fail(node, node.start, Estree::DefiniteWithInitializer);
                     } else if raw.flags.contains(Flags::STRING_NAME)
                         && !raw.flags.contains(Flags::COMPUTED_NAME)
                         && member.key().is_some_and(|it| it.is("constructor"))
                     {
-                        self.fail(
-                            node,
-                            raw.name_pos,
-                            "Classes may not have a field named 'constructor'.",
-                        );
+                        self.fail(node, raw.name_pos, Estree::ConstructorField);
                     }
                 }
                 Kind::PropertySignature if raw.init.is_some() => {
-                    self.fail(
-                        node,
-                        self.start_of(raw.init),
-                        "A property signature cannot have an initializer.",
-                    );
+                    self.fail(node, self.start_of(raw.init), Estree::SignatureInitializer);
                 }
                 Kind::Accessor if class.is_some() && is_abstract && has_body => {
-                    self.fail(
-                        node,
-                        raw.name_pos,
-                        "An abstract accessor cannot have an implementation.",
-                    );
+                    self.fail(node, raw.name_pos, Estree::AbstractAccessorBody);
                 }
                 Kind::MethodDeclaration if is_abstract && has_body => {
                     // `declarationNameToString` includes the comments before the name.
@@ -854,12 +751,7 @@ impl<'a> Checks<'a> {
                     let text = bun_core::strings::trim_js_whitespace_start(
                         self.file.slice(Span::new(from, name().end)),
                     );
-                    let message = [
-                        b"Method '",
-                        text,
-                        b"' cannot have an implementation because it is marked abstract.",
-                    ];
-                    self.fail(node, raw.name_pos, message.concat());
+                    self.fail(node, raw.name_pos, Estree::AbstractMethodBody(text.into()));
                 }
                 _ => {}
             }
@@ -888,11 +780,11 @@ impl<'a> Checks<'a> {
             );
             // `checkParameter`
             let as_property = if function.kind != FnKind::Constructor || !has_body {
-                Some("A parameter property is only allowed in a constructor implementation.")
+                Some(Estree::ParameterPropertyOutsideConstructor)
             } else if raw.flags.contains(Flags::REST) {
-                Some("A parameter property cannot be a rest parameter.")
+                Some(Estree::RestParameterProperty)
             } else if is_pattern {
-                Some("A parameter property may not be declared using a binding pattern.")
+                Some(Estree::ParameterPropertyPattern)
             } else {
                 None
             };
@@ -1074,7 +966,7 @@ impl<'a> Checks<'a> {
                         object.span(),
                         i as u32,
                         prop.span().end.saturating_sub(1),
-                        "'{' expected.",
+                        Estree::MethodWithoutBody,
                     );
                 }
                 continue;
@@ -1082,16 +974,14 @@ impl<'a> Checks<'a> {
             if !prop.is_in_tree() {
                 continue;
             }
-            let of = match raw.kind {
-                PropKind::Init => "A property assignment",
-                PropKind::Shorthand => "A shorthand property assignment",
+            let message = match (raw.kind, self.byte(raw.postfix_token)) {
+                (PropKind::Init, b'?') => Estree::OptionalProperty,
+                (PropKind::Init, _) => Estree::DefiniteProperty,
+                (PropKind::Shorthand, b'?') => Estree::OptionalShorthand,
+                (PropKind::Shorthand, _) => Estree::DefiniteShorthand,
                 _ => continue,
             };
-            let token = match self.byte(raw.postfix_token) {
-                b'?' => " cannot have a question token.",
-                _ => " cannot have an exclamation token.",
-            };
-            self.fail(prop.span(), raw.postfix_token, [of, token].concat());
+            self.fail(prop.span(), raw.postfix_token, message);
         }
     }
 
@@ -1139,9 +1029,7 @@ impl<'a> Checks<'a> {
                 let is_chain = matches!(tag.tag(), ExprTag::Dot | ExprTag::Index | ExprTag::Call)
                     && tag.chain() != Chain::No;
                 if is_chain && !tag.is_parenthesized() {
-                    let message =
-                        "Tagged template expressions are not permitted in an optional chain.";
-                    self.fail(it.span(), it.span().start, message);
+                    self.fail(it.span(), it.span().start, Estree::TaggedChain);
                 }
             }
             Some(hir::ExprKind::PrivateIdentifier(_)) => {
@@ -1162,11 +1050,17 @@ impl<'a> Checks<'a> {
                     )
                 };
                 if left == it.id() && !is_in {
-                    let message = "Private identifiers cannot appear on the right-hand-side of an 'in' expression.";
-                    self.fail(parent.span(), it.span().start, message);
+                    self.fail(
+                        parent.span(),
+                        it.span().start,
+                        Estree::PrivateNameBeforeOperator,
+                    );
                 } else if right == it.id() && (is_in || !is_private(left)) {
-                    let message = "Private identifiers are only allowed on the left-hand-side of an 'in' expression.";
-                    self.fail(parent.span(), it.span().start, message);
+                    self.fail(
+                        parent.span(),
+                        it.span().start,
+                        Estree::PrivateNameAfterOperator,
+                    );
                 }
             }
             Some(hir::ExprKind::Unary { op, operand }) => {
@@ -1175,11 +1069,7 @@ impl<'a> Checks<'a> {
                     UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec
                 );
                 if is_update && !self.is_valid_assignment_target(operand) {
-                    self.fail(
-                        it.span(),
-                        self.start_of(operand),
-                        "Invalid left-hand side expression in unary operation",
-                    );
+                    self.fail(it.span(), self.start_of(operand), Estree::UpdateTarget);
                 }
             }
             Some(hir::ExprKind::ImportCall { args, phase }) => {
@@ -1196,11 +1086,7 @@ impl<'a> Checks<'a> {
                         || it.span().start,
                         |&third| self.start_of(hir::ExprId(third)),
                     );
-                    self.fail(
-                        it.span(),
-                        at,
-                        "Dynamic import requires exactly one or two arguments.",
-                    );
+                    self.fail(it.span(), at, Estree::ImportArguments);
                 }
             }
             _ => {}
@@ -1219,15 +1105,11 @@ impl<'a> Checks<'a> {
                     NameKind::ComputedString | NameKind::ComputedNumber
                 );
             if is_computed {
-                self.fail(
-                    node,
-                    raw.pos,
-                    "Computed property names are not allowed in enums.",
-                );
+                self.fail(node, raw.pos, Estree::ComputedEnumMember);
             } else if raw.name_kind == NameKind::NumericLiteral
                 || self.byte(raw.pos).is_ascii_digit()
             {
-                self.fail(node, raw.pos, "An enum member cannot have a numeric name.");
+                self.fail(node, raw.pos, Estree::NumericEnumMember);
             }
         }
         for (i, raw) in hir.mapped.iter().enumerate() {
@@ -1240,11 +1122,7 @@ impl<'a> Checks<'a> {
                 .iter()
                 .find(is_this)
                 .map_or_else(|| Span::empty(member.start), |it| Span::new(it.pos, it.end));
-            self.fail(
-                node,
-                member.start,
-                "A mapped type may not declare properties or methods.",
-            );
+            self.fail(node, member.start, Estree::MappedTypeMember);
         }
         for raw in hir.imports {
             let Some(statement) = hir.stmts.get(raw.stmt.idx()) else {
@@ -1252,13 +1130,13 @@ impl<'a> Checks<'a> {
             };
             let has_bindings = raw.namespace.is_some() || raw.has_named_imports;
             let message = if raw.type_only && raw.default.is_some() && has_bindings {
-                "A type-only import can specify a default import or named bindings, but not both."
+                Estree::TypeOnlyDefaultAndNamed
             } else if raw.phase == hir::ImportPhase::Defer && raw.has_named_imports {
-                "Named imports are not allowed in a deferred import."
+                Estree::DeferredNamedImports
             } else if raw.phase == hir::ImportPhase::Defer && raw.default.is_some() {
-                "Default imports are not allowed in a deferred import."
+                Estree::DeferredDefaultImport
             } else if raw.phase == hir::ImportPhase::Source && has_bindings {
-                "Named and namespace imports are not allowed in a source phase import."
+                Estree::SourcePhaseBindings
             } else {
                 continue;
             };
@@ -1274,9 +1152,11 @@ impl<'a> Checks<'a> {
                 .get(raw.export.idx())
                 .is_none_or(|it| it.spec.is_some());
             if !has_source && self.is_string_literal(raw.local_pos) {
-                let message =
-                    "A string literal cannot be used as a local exported binding without `from`.";
-                self.fail(Span::new(raw.start, raw.end), raw.local_pos, message);
+                self.fail(
+                    Span::new(raw.start, raw.end),
+                    raw.local_pos,
+                    Estree::ExportedString,
+                );
             }
         }
         if !hir.import_attributes.is_empty() && !self.for_prettier {
@@ -1300,7 +1180,7 @@ impl<'a> Checks<'a> {
             for value in attributes.entries().iter().filter_map(Prop::value) {
                 let start = value.outer_span().start;
                 if !self.is_string_literal(start) {
-                    self.fail(value.outer_span(), start, "String literal expected.");
+                    self.fail(value.outer_span(), start, Estree::StringLiteralExpected);
                 }
             }
         }
@@ -1359,7 +1239,7 @@ impl<'a> Checks<'a> {
 
     fn diagnostic(&mut self, it: &Diagnostic) {
         let at = it.start;
-        let in_heritage = |checks: &mut Self, at: u32, rank: u32, message: &str| {
+        let in_heritage = |checks: &mut Self, at: u32, rank: u32, message: Estree| {
             let Some((node, _)) = checks.declaration_with_head(at) else {
                 return;
             };
@@ -1369,12 +1249,7 @@ impl<'a> Checks<'a> {
             if is_clause
                 && checks.byte(skip_trivia(checks.file.text(), at + keyword.len() as u32)) == b'{'
             {
-                return checks.fail_in_heritage(
-                    node,
-                    at,
-                    0,
-                    [b"'", keyword, b"' list cannot be empty."].concat(),
-                );
+                return checks.fail_in_heritage(node, at, 0, Estree::EmptyHeritage(keyword.into()));
             }
             checks.fail_in_heritage(node, at, rank, message);
         };
@@ -1393,37 +1268,20 @@ impl<'a> Checks<'a> {
                     return;
                 };
                 if head == Head::Interface && keyword == b"implements" {
-                    return self.fail_in_heritage(
-                        node,
-                        start,
-                        0,
-                        "Interface declaration cannot have 'implements' clause.",
-                    );
+                    return self.fail_in_heritage(node, start, 0, Estree::InterfaceImplements);
                 }
-                self.fail_in_heritage(
-                    node,
-                    start,
-                    0,
-                    [b"'", keyword, b"' list cannot be empty."].concat(),
-                );
+                self.fail_in_heritage(node, start, 0, Estree::EmptyHeritage(keyword.into()));
             }
-            1172 => in_heritage(self, at, 1, "'extends' clause already seen."),
-            1173 => in_heritage(
-                self,
-                at,
-                1,
-                "'extends' clause must precede 'implements' clause.",
-            ),
-            1174 => in_heritage(self, at, 1, "Classes can only extend a single class."),
-            1175 => in_heritage(self, at, 1, "'implements' clause already seen."),
+            1172 => in_heritage(self, at, 1, Estree::SecondExtends),
+            1173 => in_heritage(self, at, 1, Estree::ExtendsAfterImplements),
+            1174 => in_heritage(self, at, 1, Estree::SecondBaseClass),
+            1175 => in_heritage(self, at, 1, Estree::SecondImplements),
             // `a?.b` as an element of a clause.
             2499 => {
-                let message = "Interface declaration can only extend an identifier/qualified name with optional type arguments.";
-                in_heritage(self, at, 1, message);
+                in_heritage(self, at, 1, Estree::InterfaceExtendsExpression);
             }
             2500 => {
-                let message = "A class can only implement an identifier/qualified-name with optional type arguments.";
-                in_heritage(self, at, 1, message);
+                in_heritage(self, at, 1, Estree::ImplementsExpression);
             }
             // A module specifier that isn't a string.
             1141 => {
@@ -1435,8 +1293,8 @@ impl<'a> Checks<'a> {
                         .is_some_and(|e| e.pos == at)
                 });
                 let message = match is_require {
-                    true => "String literal expected.",
-                    false => "Module specifier must be a string literal.",
+                    true => Estree::StringLiteralExpected,
+                    false => Estree::ModuleSpecifier,
                 };
                 self.fail(Span::empty(at), at, message);
             }
@@ -1450,12 +1308,7 @@ impl<'a> Checks<'a> {
                     .args
                     .first()
                     .map_or_else(|| self.token_at(at), |it| &it[..]);
-                let message = [
-                    b"'",
-                    name,
-                    b"' is not a valid meta-property for keyword 'import'.",
-                ]
-                .concat();
+                let message = Estree::ImportMetaProperty(name.into());
                 self.fail(Span::new(start, at), start, message);
             }
             // `import.defer` that isn't called, so the `(` is missing.
@@ -1465,9 +1318,7 @@ impl<'a> Checks<'a> {
                     && self.file.slice(Span::new(name, end)) == b"source"
                     && let Some(start) = self.import_before(name)
                 {
-                    let message =
-                        "'import.source' is only valid when called. Use 'import.source()' instead.";
-                    self.fail(Span::new(start, end), start, message);
+                    self.fail(Span::new(start, end), start, Estree::UncalledImportSource);
                 }
                 let Some(name) = end.checked_sub("defer".len() as u32) else {
                     return;
@@ -1480,10 +1331,8 @@ impl<'a> Checks<'a> {
                         .find(|it| it.span().start == start && !it.is_parenthesized())
                         .is_some_and(|it| matches!(it.parent(), Node::Expr(parent) if parent.tag() == ExprTag::Call));
                     let message = match is_in_call {
-                        true => "'defer' is not a valid meta-property for keyword 'import'.",
-                        false => {
-                            "'import.defer' is only valid when called. Use 'import.defer()' instead."
-                        }
+                        true => Estree::ImportMetaProperty(b"defer"[..].into()),
+                        false => Estree::UncalledImportDefer,
                     };
                     self.fail(Span::new(start, end), start, message);
                 }

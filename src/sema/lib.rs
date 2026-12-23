@@ -28,6 +28,7 @@ pub mod local;
 pub mod messages;
 pub mod module_format;
 pub mod node;
+pub mod oxc_errors;
 pub mod program;
 pub mod resolve;
 pub mod session;

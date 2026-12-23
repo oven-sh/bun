@@ -122,7 +122,7 @@ fn is_fatal(result: &LintResult) -> bool {
 /// True if the text can't be parsed. The message about an unreadable config comment is fatal too, but isn't a parse
 /// error.
 pub fn is_parse_error(message: &LintMessage) -> bool {
-    message.is_fatal && message.message.starts_with(b"Parsing error: ")
+    message.parse_failure().is_some()
 }
 
 /// True if the fixes that produced the text that `result` describes must be rolled back. Either the text doesn't parse,
@@ -132,12 +132,6 @@ pub fn is_parse_error(message: &LintMessage) -> bool {
 pub fn breaks_syntax(result: &LintResult, tolerated_before: usize) -> bool {
     is_fatal(result) && result.messages.iter().all(is_parse_error)
         || result.tolerated_errors > tolerated_before
-}
-
-/// oxlint's error for a name that's declared twice. It doesn't come from oxc's parser, which accepts such code.
-pub fn is_redeclaration(message: &LintMessage) -> bool {
-    message.message.starts_with(b"Parsing error: Identifier `")
-        && message.message.ends_with(b"` has already been declared")
 }
 
 /// The report to return when a pass's fixes are rolled back. `before` is the text before that pass. `was_fixed` tells

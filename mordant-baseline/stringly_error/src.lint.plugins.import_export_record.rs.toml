@@ -1,2 +1,0 @@
-[bun_lint_plugins]
-"stringly_error:src/lint/plugins/import_export_record.rs" = 1

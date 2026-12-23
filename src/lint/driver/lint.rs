@@ -18,8 +18,8 @@ use bun_lint::js_plugin::{Host, ParseAgain, Route};
 use bun_lint::language::Parser;
 use bun_lint::languages::{Dialect, LineBreaks, Parsed};
 use bun_lint::linter::{
-    Again, Ending, LintMessage, LintOptions, LintResult, LintStatus, ResolvedConfig, RuleId,
-    Suggestion, apply_fixes, is_parse_error, is_redeclaration, may_be_misread, redeclarations,
+    Again, Ending, LintMessage, LintOptions, LintResult, LintStatus, ParseFailure, ResolvedConfig,
+    RuleId, Suggestion, apply_fixes, may_be_misread, redeclarations,
 };
 use bun_lint::rule::{Kind, Plugin};
 use bun_lint_graph::Graph;
@@ -392,7 +392,7 @@ impl Context<'_, '_> {
         };
         // oxc's parser accepts a name that's declared twice, and oxlint writes `const a = 1; const a = 2;` for two
         // `var`s.
-        let is_rejected = |it: &LintMessage| is_parse_error(it) && !is_redeclaration(it);
+        let is_rejected = |it: &LintMessage| it.parse_failure() == Some(ParseFailure::Syntax);
         !result.messages.iter().any(is_rejected)
     }
 
@@ -982,6 +982,7 @@ fn too_deep() -> LintMessage {
         end: None,
         is_fatal: true,
         fix: None,
+        extras: ParseFailure::Syntax.extras(),
         ..LintMessage::default()
     }
 }

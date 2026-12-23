@@ -3,6 +3,7 @@
 //! `unambiguous` from eslint-module-utils.
 
 use bun_core::strings;
+use bun_lint::linter::{ParseError, parse_error};
 use bun_lint::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
@@ -35,14 +36,6 @@ pub(crate) enum ParseGoal {
     Module,
     /// `parse` returns `null` because the file is neither unambiguously a module nor has an `import()`.
     Null,
-}
-
-/// The error the parser throws: `message`, `lineNumber`, `column`.
-pub(crate) struct ParseError {
-    pub(crate) message: Box<[u8]>,
-    /// 0 if the error has no position.
-    pub(crate) line: u32,
-    pub(crate) column: u32,
 }
 
 pub(crate) struct Entry {
@@ -567,13 +560,8 @@ pub(crate) fn read<'a>(file: &'a File<'a>) -> ExportRecord {
         path: file.path().into(),
         ..ExportRecord::default()
     };
-    if let Some(err) = bun_lint::linter::parse_error(file) {
-        let message = err.message.strip_prefix(b"Parsing error: ");
-        export_map.errors.push(ParseError {
-            message: message.unwrap_or(&err.message).into(),
-            line: err.line,
-            column: err.column,
-        });
+    if let Some(err) = parse_error(file) {
+        export_map.errors.push(err);
         return export_map;
     }
     let has_dynamic_imports = process_dynamic_imports(file, &mut export_map.imports);

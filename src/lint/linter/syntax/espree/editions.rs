@@ -17,7 +17,9 @@ use crate::ast::{
 };
 use crate::language::{LanguageOptions, SourceType};
 use crate::linter::comment::parse_list_config;
+use crate::linter::config::InvalidParserOptions;
 use crate::linter::directives::Label;
+use crate::linter::syntax::problem::Acorn;
 use crate::options::Json;
 use crate::regex;
 use crate::tokens::skip_trivia;
@@ -42,7 +44,7 @@ fn environments_in_comments<'a>(file: &'a File<'a>) -> Vec<&'a [u8]> {
 }
 
 /// The error espree throws for invalid `parserOptions`, before it reads the file.
-pub(crate) fn invalid_parser_options<'a>(file: &'a File<'a>) -> Option<Vec<u8>> {
+pub(crate) fn invalid_parser_options<'a>(file: &'a File<'a>) -> Option<InvalidParserOptions> {
     let eslint_8 = file.language().eslint_8.as_deref()?;
     eslint_8.edition(&environments_in_comments(file)).err()
 }
@@ -78,16 +80,16 @@ fn statement_starting_with<'a>(it: Expr<'a>) -> Option<Stmt<'a>> {
 }
 
 /// acorn's message for the first thing in the string literal `source` that needs an edition later than `edition`.
-fn newer_in_string(source: &[u8], edition: u32) -> Option<&'static str> {
+fn newer_in_string(source: &[u8], edition: u32) -> Option<Acorn> {
     let mut rest = source;
     loop {
         let at = rest.iter().position(|it| matches!(it, b'\\' | 0xE2))?;
         rest = match rest.get(at..)? {
-            [b'\\', b'u', b'{', ..] if edition < 6 => return Some("Unexpected token"),
+            [b'\\', b'u', b'{', ..] if edition < 6 => return Some(Acorn::Unexpected),
             // A line separator after a backslash is a line continuation.
             [b'\\', 0xE2, 0x80, 0xA8 | 0xA9, after @ ..] | [b'\\', _, after @ ..] => after,
             [0xE2, 0x80, 0xA8 | 0xA9, ..] if edition < 10 => {
-                return Some("Unterminated string constant");
+                return Some(Acorn::UnterminatedString);
             }
             [_, after @ ..] => after,
             [] => return None,
@@ -134,7 +136,7 @@ impl<'a> Checks<'a, '_> {
     /// Before ES2015 the tokenizer reads `...` as three tokens.
     fn dots(&mut self, at: u32, edition: u32) {
         match edition < 6 {
-            true => self.fail(at, "Unexpected token ."),
+            true => self.fail(at, Acorn::UnexpectedToken(b"."[..].into())),
             false => self.unexpected(at),
         }
     }
@@ -250,7 +252,7 @@ impl<'a> Checks<'a, '_> {
     fn pattern_as_target(&mut self, target: Expr<'a>, noticed: u32) {
         if matches!(target.kind(), ExprKind::Array(_) | ExprKind::Object(_)) {
             self.when_read_to(noticed, |checks| {
-                checks.fail(target.span().start, "Assigning to rvalue")
+                checks.fail(target.span().start, Acorn::AssignedRvalue)
             });
         }
     }
@@ -307,7 +309,7 @@ impl<'a> Checks<'a, '_> {
                 self.unexpected(arrow.start + 1)
             }
             _ => self.when_read_to(arrow.start, |checks| {
-                checks.fail(start, "Assigning to rvalue")
+                checks.fail(start, Acorn::AssignedRvalue)
             }),
         }
     }
@@ -373,7 +375,7 @@ impl<'a> Checks<'a, '_> {
                 };
                 let span = key.span(file);
                 if key.is_private() {
-                    self.fail(span.start, "Unexpected character '#'");
+                    self.fail(span.start, Acorn::UnexpectedCharacter(b"#"[..].into()));
                 }
                 // acorn expects a method's parameters after the key.
                 if member.kind() == MemberKind::Property {
@@ -511,7 +513,7 @@ impl<'a> Checks<'a, '_> {
                 {
                     // `a ? .b`
                     let question = skip_trivia(text, before.outer_span().end);
-                    self.fail(question + 1, "Unexpected token .");
+                    self.fail(question + 1, Acorn::UnexpectedToken(b"."[..].into()));
                 }
             }
         }
@@ -528,18 +530,17 @@ impl<'a> Checks<'a, '_> {
                 if it.is_private_member()
                     && let Some(name) = it.member_name_start()
                 {
-                    self.fail(name, "Unexpected character '#'");
+                    self.fail(name, Acorn::UnexpectedCharacter(b"#"[..].into()));
                 }
             }
             for it in self.exprs_of(ExprTag::PrivateIdentifier) {
-                self.fail(it.span().start, "Unexpected character '#'");
+                self.fail(it.span().start, Acorn::UnexpectedCharacter(b"#"[..].into()));
             }
         }
         if file.language().source_type == SourceType::Module {
             for it in self.exprs_of(ExprTag::Await) {
                 if self.is_outside_functions(Node::Expr(it)) {
-                    let message = "Cannot use keyword 'await' outside an async function";
-                    self.fail(it.span().start, message);
+                    self.fail(it.span().start, Acorn::AwaitOutsideAsync);
                 }
             }
         }
@@ -563,13 +564,16 @@ impl<'a> Checks<'a, '_> {
             return;
         }
         for it in file.exprs_of_kind(ExprTag::Template) {
-            self.fail(it.span().start, "Unexpected character '`'");
+            self.fail(it.span().start, Acorn::UnexpectedCharacter(b"`"[..].into()));
         }
         for it in self.exprs_of(ExprTag::TaggedTemplate) {
             if let ExprKind::TaggedTemplate(call) = it.kind()
                 && let Some(template) = call.template()
             {
-                self.fail(template.span().start, "Unexpected character '`'");
+                self.fail(
+                    template.span().start,
+                    Acorn::UnexpectedCharacter(b"`"[..].into()),
+                );
             }
         }
         for it in file.exprs_of_kind(ExprTag::Spread) {
@@ -593,15 +597,11 @@ impl<'a> Checks<'a, '_> {
                     _ if edition >= 11 => self.second_argument_of_import(it, text),
                     None => self.unexpected(start),
                     // acorn parses it as an import declaration.
-                    Some(statement) if !matches!(statement.parent(), Node::File(_)) => self.fail(
-                        start,
-                        "'import' and 'export' may only appear at the top level",
-                    ),
+                    Some(statement) if !matches!(statement.parent(), Node::File(_)) => {
+                        self.fail(start, Acorn::NestedModuleSyntax)
+                    }
                     Some(_) if is_module => self.unexpected(self.after_token(start)),
-                    Some(_) => self.fail(
-                        start,
-                        "'import' and 'export' may appear only with 'sourceType: module'",
-                    ),
+                    Some(_) => self.fail(start, Acorn::ModuleSyntaxInScript),
                 }
             }
         }
@@ -622,7 +622,7 @@ impl<'a> Checks<'a, '_> {
         }
         match provided.next() {
             Some(_) => self.unexpected(comma),
-            None => self.fail(comma, "Trailing comma is not allowed in import()"),
+            None => self.fail(comma, Acorn::TrailingCommaInImport),
         }
     }
 
@@ -646,8 +646,7 @@ impl<'a> Checks<'a, '_> {
                     separator => separator,
                 };
                 if let Some(end) = end {
-                    let message = "Identifier directly after number";
-                    self.fail(it.span().start + end as u32, message);
+                    self.fail(it.span().start + end as u32, Acorn::NameAfterNumber);
                 }
             }
         }
@@ -687,21 +686,14 @@ impl<'a> Checks<'a, '_> {
             };
             let (pattern, flags, at) = (literal.pattern(), literal.flags(), it.span().start + 1);
             if flags.iter().any(|flag| since(*flag) > edition) {
-                self.fail(at, "Invalid regular expression flag");
+                self.fail(at, Acorn::InvalidRegexFlag);
             } else if let Err(error) = regex::validate_pattern(
                 pattern,
                 regex::Mode::from_flags(flags),
                 regex::Options::ecma_version(year),
                 &mut regex::Ignore,
             ) {
-                let message = [
-                    b"Invalid regular expression: /",
-                    pattern,
-                    b"/: ",
-                    error.reason().as_bytes(),
-                ]
-                .concat();
-                self.fail(at, message);
+                self.fail(at, Acorn::InvalidRegex(pattern.into(), error));
             }
         }
     }
@@ -745,7 +737,7 @@ impl<'a> Checks<'a, '_> {
         let word = self.token_at(at);
         let spaced = [b" ", word, b" "].concat();
         if strings::contains(ES5_KEYWORDS, &spaced) {
-            self.fail(at, [b"Unexpected keyword '", word, b"'"].concat());
+            self.fail(at, Acorn::UnexpectedKeyword(word.into()));
         } else if strings::contains(RESERVED_IN_ES3, &spaced) {
             self.reserved(at);
         }

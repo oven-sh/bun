@@ -15,6 +15,7 @@ use crate::tokens::{skip_trivia, token_len};
 use crate::utils::oxlint::{can_be_script_or_module, source_type};
 use bun_sema::atom::{Atom, known};
 use bun_sema::hir::{self, DiagnosticKind, PatKind, TypeNodeKind};
+use bun_sema::oxc_errors::Oxc;
 use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::cell::OnceCell;
@@ -71,7 +72,7 @@ impl<'a> Checks<'a> {
         matches!(self.goal, Goal::Module { .. })
     }
 
-    fn error(&self, at: u32, message: Vec<u8>) -> SyntaxError {
+    fn error(&self, at: u32, message: Oxc) -> SyntaxError {
         let rest = self.file.text().get(at as usize..).unwrap_or_default();
         SyntaxError::oxc_error(Span::new(at, at + token_len(rest) as u32), message)
     }
@@ -229,7 +230,7 @@ impl<'a> Checks<'a> {
             return false;
         }
         self.reported_by_parser.push(at);
-        let error = SyntaxError::oxc_error(Span::new(arrow, arrow + 2), "Unexpected token");
+        let error = SyntaxError::oxc_error(Span::new(arrow, arrow + 2), Oxc::UnexpectedToken);
         self.errors.push(error.stage(Stage::Fatal));
         true
     }
@@ -237,13 +238,9 @@ impl<'a> Checks<'a> {
     /// oxc's error for `pattern` when it parses it as a type: an object pattern as a type literal, an array pattern as
     /// a tuple.
     fn pattern_as_type(&self, pattern: Pat<'a>) -> Option<SyntaxError> {
-        let semicolon = |after: u32| {
-            let message =
-                "Expected a semicolon or an implicit semicolon after a statement, but found none";
-            SyntaxError::oxc_error(Span::empty(after), message)
-                .help("Try inserting a semicolon here")
-        };
-        let unexpected = |at: u32| self.error(at, b"Unexpected token".to_vec());
+        let semicolon =
+            |after: u32| SyntaxError::oxc_error(Span::empty(after), Oxc::MissingSemicolon);
+        let unexpected = |at: u32| self.error(at, Oxc::UnexpectedToken);
         match pattern.kind() {
             ast::PatKind::Object(properties) => properties.iter().find_map(|it| {
                 if it.is_rest() {
@@ -260,13 +257,9 @@ impl<'a> Checks<'a> {
                 let default = || {
                     it.default()?;
                     let (equals, ..) = self.token_after(element.span().end);
-                    let error = self.error(equals, b"Expected `,` or `]` but found `=`".to_vec());
+                    let error = self.error(equals, Oxc::ExpectedInList(']', b"="[..].into()));
                     let opening = Span::new(pattern.span().start, pattern.span().start + 1);
-                    Some(
-                        error
-                            .label_text("`,` or `]` expected")
-                            .and(opening, "Opened here"),
-                    )
+                    Some(error.and(opening))
                 };
                 self.pattern_as_type(element).or_else(default)
             }),
@@ -298,8 +291,7 @@ impl<'a> Checks<'a> {
             if token == b"?" {
                 (next, token, _) = self.token_after(next + 1);
             }
-            let message = [b"Expected `)` but found `", token, b"`"].concat();
-            (token != b")").then(|| self.error(next, message).label_text("`)` expected"))
+            (token != b")").then(|| self.error(next, Oxc::Expected(b")"[..].into(), token.into())))
         };
         let Some(error) = self.pattern_as_type(pattern).or_else(after_pattern) else {
             self.reported_by_parser.pop();
@@ -317,23 +309,17 @@ impl<'a> Checks<'a> {
             return;
         }
         self.reported_by_parser.push(at);
-        let error = match name == known::r#yield {
+        let message = match name == known::r#yield {
             true => {
-                let message = b"Cannot use `yield` as an identifier in a generator context";
                 let rest = self.file.text().get(at as usize..).unwrap_or_default();
-                let error = self.error(at, message.to_vec());
                 match self.has_operand_after(at + token_len(rest) as u32) {
-                    true => error.help(
-                        "Wrap this in parentheses if you want to use a `yield` expression here",
-                    ),
-                    false => error,
+                    true => Oxc::YieldBeforeOperand,
+                    false => Oxc::YieldInGenerator,
                 }
             }
-            false => {
-                let message = b"Cannot use `await` as an identifier in an async context";
-                self.error(at, message.to_vec())
-            }
+            false => Oxc::AwaitInAsync,
         };
+        let error = self.error(at, message);
         self.errors.push(error.stage(Stage::Parser));
     }
 
@@ -345,9 +331,7 @@ impl<'a> Checks<'a> {
             true => "yield",
             false => "await",
         };
-        let message =
-            format!("Identifier expected. '{word}' is a reserved word that cannot be used here.");
-        let error = self.error(at, message.into_bytes());
+        let error = self.error(at, Oxc::ReservedWordAsName(word.as_bytes().into()));
         self.errors.push(error.stage(Stage::Parser));
     }
 
@@ -393,17 +377,13 @@ impl<'a> Checks<'a> {
         ));
         let error = match is_single_statement_position {
             true if !is_on_line || matches!(token, b"" | b"}") => return,
-            true => {
-                let message = "Expected a semicolon or an implicit semicolon after a statement, but found none";
-                SyntaxError::oxc_error(Span::empty(after), message)
-                    .help("Try inserting a semicolon here")
-            }
+            true => SyntaxError::oxc_error(Span::empty(after), Oxc::MissingSemicolon),
             // oxc's lexer treats any escape, even a malformed one, as part of an identifier, and has already reported
             // it.
             false if token.starts_with(b"\\") => return,
             false => {
                 let label = Span::new(next, next + token.len() as u32);
-                SyntaxError::oxc_error(label, "Unexpected token")
+                SyntaxError::oxc_error(label, Oxc::UnexpectedToken)
             }
         };
         self.errors.push(error.stage(Stage::Fatal));
@@ -452,24 +432,21 @@ impl<'a> Checks<'a> {
         }
         // The decoded name, even if the source has an escape: `yi\u0065ld`
         let text = self.file.name(name).bytes();
-        let reserved = [b"The keyword '", text, b"' is reserved"].concat();
-        let error = if name != known::r#await {
-            let note = match self.strictness(node, at) {
+        let message = if name != known::r#await {
+            match self.strictness(node, at) {
                 Strict::No => return,
-                Strict::Class => "Classes are always strict mode code",
-                Strict::Module => "Modules are always strict mode code",
-                Strict::Directive => "This identifier is reserved in strict mode code",
-            };
-            self.error(at, reserved).note(note)
+                Strict::Class => Oxc::ReservedInClass(text.into()),
+                Strict::Module => Oxc::ReservedInModule(text.into()),
+                Strict::Directive => Oxc::ReservedInStrictMode(text.into()),
+            }
         } else if self.is_module() {
-            let note = "The identifier `await` is reserved in module code";
-            self.error(at, reserved).note(note)
+            Oxc::AwaitInModule
         } else if is_directly_in_static_block(node) {
-            let message = b"Cannot use await in class static initialization block";
-            self.error(at, message.to_vec())
+            Oxc::AwaitInStaticBlock
         } else {
             return;
         };
+        let error = self.error(at, message);
         self.errors.push(error);
     }
 
@@ -478,12 +455,12 @@ impl<'a> Checks<'a> {
             true => b"eval",
             false => b"arguments",
         };
-        let message = [b"Cannot assign to '", name, b"' in strict mode"].concat();
-        let error = self.error(at, message).note(match why {
-            Strict::Class => "Classes are always strict mode code",
-            Strict::Module => "Modules are always strict mode code",
-            Strict::Directive | Strict::No => "This is strict mode code",
-        });
+        let message = match why {
+            Strict::Class => Oxc::AssignedInClass,
+            Strict::Module => Oxc::AssignedInModule,
+            Strict::Directive | Strict::No => Oxc::AssignedInStrictMode,
+        };
+        let error = self.error(at, message(name.into()));
         self.errors.push(error);
     }
 
@@ -509,18 +486,10 @@ impl<'a> Checks<'a> {
                 Node::Func(func) if func.kind() != FnKind::Arrow => Some(None),
                 _ => None,
             });
-            let keyword = match declarator.flatten() {
-                None | Some(VarKind::Var) => return,
-                Some(VarKind::Let) => "let",
-                Some(VarKind::Const) => "const",
-                Some(VarKind::Using) => "using",
-                Some(VarKind::AwaitUsing) => "await using",
-            };
-            let message = format!(
-                "`let` cannot be declared as a variable name inside of a `{keyword}` declaration"
-            );
-            let error = self.error(at, message.into_bytes());
-            self.errors.push(error);
+            if let Some(kind) = declarator.flatten().filter(|it| *it != VarKind::Var) {
+                let error = self.error(at, Oxc::LexicalLet(kind));
+                self.errors.push(error);
+            }
         }
     }
 
@@ -542,9 +511,9 @@ impl<'a> Checks<'a> {
         }
         let mut below = node;
         for above in node.ancestors() {
-            let location = match above {
+            let message = match above {
                 Node::Func(func) if func.kind() == FnKind::StaticBlock => {
-                    "static initialization block"
+                    Oxc::ArgumentsInStaticBlock
                 }
                 Node::Func(func) if func.kind() != FnKind::Arrow => return,
                 Node::Member(member)
@@ -552,16 +521,14 @@ impl<'a> Checks<'a> {
                         && !member.flags().contains(Flags::ACCESSOR)
                         && member.init().map(Node::Expr) == Some(below) =>
                 {
-                    "class field initializer"
+                    Oxc::ArgumentsInField
                 }
                 _ => {
                     below = above;
                     continue;
                 }
             };
-            let message = format!("'arguments' is not allowed in {location}");
-            let help = "Assign the 'arguments' variable to a temporary variable outside";
-            let error = self.error(at, message.into_bytes()).help(help);
+            let error = self.error(at, message);
             return self.errors.push(error);
         }
     }
@@ -582,11 +549,8 @@ impl<'a> Checks<'a> {
                 .slice(Span::new(spec.local_pos, spec.end))
                 .to_vec(),
         };
-        let names: String = bstr::ByteSlice::chars(&names[..]).collect();
-        let message = b"A reserved word cannot be used as an exported binding without `from`";
-        let error = self.error(spec.local_pos, message.to_vec());
-        let help = format!("Did you mean `export {{ {names} }} from 'some-module'`?");
-        self.errors.push(error.help(help).stage(Stage::Parser));
+        let error = self.error(spec.local_pos, Oxc::ExportedReservedWord(names.into()));
+        self.errors.push(error.stage(Stage::Parser));
     }
 
     fn check(&mut self, role: Role, name: Atom, at: u32, node: Node<'a>) {

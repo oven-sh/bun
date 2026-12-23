@@ -12,6 +12,7 @@ mod names;
 mod targets;
 
 use super::espree::{self, CommonJsExtension, OxcPasses};
+use super::problem::{Acorn, Problem};
 use super::{Stage, SyntaxError, oxc_typescript};
 use crate::ast::{
     Class, Expr, ExprTag, File, FnBody, Func, Handle, ImportAttributes, KeyKind, Name, Node, Param,
@@ -26,8 +27,8 @@ use bun_sema::hir::{
     Diagnostic, DiagnosticKind, ExprKind, Flags, FnKind, Import, ImportPhase, Modifier,
     ModifierKind, ParamId, PatKind, StmtId, StmtKind, VarDecl, VarKind, rare,
 };
+use bun_sema::oxc_errors::{Loop, Oxc};
 use smallvec::SmallVec;
-use std::borrow::Cow;
 
 /// [`names::closest`]
 pub(super) fn closest<'a>(
@@ -81,23 +82,11 @@ fn misplaced_await_and_yield<'a>(file: &'a File<'a>, recorded: &[Diagnostic]) ->
             }
     });
     let error = |it: &Diagnostic| {
-        let (message, help): (&[u8], _) = match it.code {
-            1163 => (
-                b"A 'yield' expression is only allowed in a generator body.",
-                "Either remove this `yield` or change the enclosing function to a generator function (`function*`)",
-            ),
-            _ => (
-                b"`await` is only allowed within async functions and at the top levels of modules",
-                "Either remove this `await` or add the `async` keyword to the enclosing function",
-            ),
+        let message = match it.code {
+            1163 => Oxc::YieldOutsideGenerator,
+            _ => Oxc::AwaitOutsideAsync,
         };
-        let error = SyntaxError {
-            at: it.start,
-            end: 0,
-            message: message.to_vec(),
-            ..SyntaxError::default()
-        };
-        error.stage(Stage::Parser).help(Cow::Borrowed(help))
+        SyntaxError::new(it.start, 0, message).stage(Stage::Parser)
     };
     misplaced.map(error).collect()
 }
@@ -131,7 +120,7 @@ fn declaration_list<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
     let unexpected = |at: Span| {
         let error = match RESERVED.binary_search(&file.slice(at)).is_ok() {
             true => reserved_word(at, file.slice(at)),
-            false => SyntaxError::oxc_error(at, "Unexpected token"),
+            false => SyntaxError::oxc_error(at, Oxc::UnexpectedToken),
         };
         error.stage(Stage::Fatal)
     };
@@ -152,8 +141,8 @@ fn declaration_list<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
         let comma = skip_trivia(text, last.loc.end);
         (text.get(comma as usize) == Some(&b',')).then(|| unexpected(next_token(text, comma + 1)))
     });
-    let loops = [(StmtTag::ForIn, "in"), (StmtTag::ForOf, "of")];
-    let in_heads = loops.into_iter().flat_map(|(tag, word)| {
+    let loops = [(StmtTag::ForIn, Loop::ForIn), (StmtTag::ForOf, Loop::ForOf)];
+    let in_heads = loops.into_iter().flat_map(|(tag, kind)| {
         file.stmts_of_kind(tag).filter_map(move |it| {
             let (StmtKind::ForIn { left, .. } | StmtKind::ForOf { left, .. }) = it.try_raw()?.kind
             else {
@@ -161,8 +150,7 @@ fn declaration_list<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
             };
             let left = file.hir.stmts.get(left.idx())?;
             matches!(left.kind, StmtKind::Var(list) if list.len() != 1).then(|| {
-                let message =
-                    format!("Only a single declaration is allowed in a `for...{word}` statement");
+                let message = Oxc::LoopDeclarations(kind);
                 SyntaxError::oxc_error(Span::new(left.start, left.loc.end), message)
                     .stage(Stage::Parser)
             })
@@ -196,7 +184,7 @@ fn class_without_name<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
                 _ => start,
             };
             let keyword = Span::new(start, start + "class".len() as u32);
-            SyntaxError::oxc_error(keyword, "A class name is required.")
+            SyntaxError::oxc_error(keyword, Oxc::UnnamedClass)
         })
         .collect()
 }
@@ -240,15 +228,12 @@ fn declarations_without_initializer<'a>(
         .filter_map(|(i, it)| Some((bound.var_stmt.get(i)?, it)))
         .map(|(list, it)| {
             let message = match it.kind {
-                VarKind::Using | VarKind::AwaitUsing => {
-                    "Using declarations must have an initializer."
-                }
-                _ if is_pattern(it) => "Missing initializer in destructuring declaration",
-                _ => "Missing initializer in const declaration",
+                VarKind::Using | VarKind::AwaitUsing => Oxc::UninitializedUsing,
+                _ if is_pattern(it) => Oxc::UninitializedPattern,
+                _ => Oxc::UninitializedConst,
             };
-            let error = SyntaxError::oxc_error(Pat::new(file, it.pat).span(), message)
-                .help("Add an initializer (e.g. ` = undefined`) here")
-                .stage(Stage::Parser);
+            let error =
+                SyntaxError::oxc_error(Pat::new(file, it.pat).span(), message).stage(Stage::Parser);
             // By then oxc has read the whole pattern, and in a `for` head it's at the `;`.
             match is_pattern(it) || is_in_head(*list) {
                 true => error.noticed_at(skip_trivia(file.text(), it.loc.end)),
@@ -315,7 +300,7 @@ fn duplicate_parameters<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
             let name = rest.get(..token_len(rest)).unwrap_or_default();
             let len = name.len() as u32;
             let (first, again) = (Span::new(at, at + len), Span::new(again, again + len));
-            all.push(SyntaxError::redeclared("Identifier", name, first, again));
+            all.push(SyntaxError::redeclared(name, first, again));
         }
     }
     all
@@ -351,10 +336,7 @@ fn declare_in_ambient_context<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
     declared
         .map(|at| {
             let keyword = Span::new(at, at + "declare".len() as u32);
-            let message = "A 'declare' modifier cannot be used in an already ambient context.";
-            SyntaxError::oxc_error(keyword, message)
-                .code(1038)
-                .stage(Stage::Parser)
+            SyntaxError::oxc_error(keyword, Oxc::NestedDeclare).stage(Stage::Parser)
         })
         .collect()
 }
@@ -376,22 +358,15 @@ fn deferred_imports<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
     let is_deferred = |it: &&Import| it.phase == ImportPhase::Defer;
     let deferred = file.hir.imports.iter().filter(is_deferred);
     let rejected = deferred.filter_map(|it| {
-        let (message, code) = if it.default.is_some() {
-            (
-                "Default imports are not allowed in a deferred import.",
-                18058,
-            )
+        let message = if it.default.is_some() {
+            Oxc::DeferredDefaultImport
         } else if it.has_named_imports {
-            ("Named imports are not allowed in a deferred import.", 18059)
+            Oxc::DeferredNamedImports
         } else {
             return None;
         };
         let keyword = Span::new(it.clause_start, it.clause_start + "defer".len() as u32);
-        Some(
-            SyntaxError::oxc_error(keyword, message)
-                .code(code)
-                .stage(Stage::Parser),
-        )
+        Some(SyntaxError::oxc_error(keyword, message).stage(Stage::Parser))
     });
     rejected.collect()
 }
@@ -638,14 +613,13 @@ pub(super) fn name_of_token(text: &[u8]) -> String {
 }
 
 fn reserved_word(at: Span, word: &[u8]) -> SyntaxError {
-    let rest = b"' is a reserved word that cannot be used here.";
-    SyntaxError::oxc_error(at, [b"Identifier expected. '", word, rest].concat())
+    SyntaxError::oxc_error(at, Oxc::ReservedWordAsName(word.into()))
 }
 
 /// "Expected `wanted` but found `..`", at the token `at`.
 fn expected<'a>(file: &'a File<'a>, wanted: &str, at: Span) -> SyntaxError {
     let found = name_of_token(file.slice(at));
-    SyntaxError::expected(at, &["`", wanted, "`"].concat(), found.as_bytes())
+    SyntaxError::expected(at, wanted.as_bytes(), found.as_bytes())
 }
 
 /// The token after `at`, or the end of the text.
@@ -696,13 +670,11 @@ pub(super) fn private_name_as_operand<'a>(file: &'a File<'a>, name: Span) -> Opt
     let next = token_after(file, name);
     let error = match operator {
         b"!" | b"~" | b"typeof" | b"void" | b"delete" | b"await" | b"++" | b"--" => {
-            SyntaxError::oxc_error(name, "Unexpected token")
+            SyntaxError::oxc_error(name, Oxc::UnexpectedToken)
         }
-        b"+" | b"-" if !follows_operand() => SyntaxError::oxc_error(name, "Unexpected token"),
+        b"+" | b"-" if !follows_operand() => SyntaxError::oxc_error(name, Oxc::UnexpectedToken),
         b"+" | b"-" | b"*" | b"/" | b"%" | b"**" | b"<<" | b">>" | b">>>" | b"<" | b">" | b"<="
-        | b">=" | b"instanceof" | b"in" => {
-            SyntaxError::oxc_error(name, "Unexpected private identifier")
-        }
+        | b">=" | b"instanceof" | b"in" => SyntaxError::oxc_error(name, Oxc::MisplacedPrivateName),
         _ if file.slice(next) != b"in" => expected(file, "in", next),
         _ => return None,
     };
@@ -712,11 +684,9 @@ pub(super) fn private_name_as_operand<'a>(file: &'a File<'a>, name: Span) -> Opt
 /// The error for a closing tag whose name, at `closing`, differs from the name in the opening tag, at `opening`.
 #[optimize(size)]
 fn wrong_closing_tag<'a>(file: &'a File<'a>, closing: Span, opening: Span) -> SyntaxError {
-    let name = bstr::BStr::new(file.slice(opening));
-    let message = format!("Expected corresponding JSX closing tag for '{name}'.");
+    let message = Oxc::WrongClosingTag(file.slice(opening).into());
     SyntaxError::oxc_error(closing, message)
-        .label_text(format!("Expected `</{name}>`"))
-        .and(opening, "Opened here")
+        .and(opening)
         .noticed_at(closing.start)
 }
 
@@ -742,7 +712,7 @@ fn translate_jsx_error<'a>(
         let last = bun_core::strings::last_index_of_any(text, b">}").map_or(0, |it| it + 1);
         SyntaxError::oxc_error(
             Span::new(last as u32, text.len() as u32),
-            "Unexpected token",
+            Oxc::UnexpectedToken,
         )
     };
     Some(match it.code {
@@ -753,13 +723,9 @@ fn translate_jsx_error<'a>(
                 .iter()
                 .find(|it| it.close_pos.checked_add(2) == Some(label.start))?;
             let opening = Span::new(fragment.opening_end.checked_sub(2)?, fragment.opening_end);
-            SyntaxError::oxc_error(
-                label,
-                "Expected corresponding closing tag for JSX fragment.",
-            )
-            .label_text("Expected `</>`")
-            .and(opening, "Opened here")
-            .noticed_at(label.start)
+            SyntaxError::oxc_error(label, Oxc::WrongFragmentClosingTag)
+                .and(opening)
+                .noticed_at(label.start)
         }
         17014 => to_the_end(),
         // The element isn't closed. oxc compares the next closing tag with it, or reaches the end of the file.
@@ -784,26 +750,14 @@ fn translate_jsx_error<'a>(
                 opened_before(label.start - 2)?,
             )
         }
-        1381 | 1382 => {
-            let mut message = Vec::new();
-            bun_sema::messages::format(
-                &mut message,
-                bun_sema::messages::message(it.code)?.1,
-                &it.args,
-            );
-            SyntaxError::oxc_error(Span::empty(it.start), message)
-        }
+        1381 | 1382 => SyntaxError::oxc_error(Span::empty(it.start), it),
         2657 => {
             let is_first = |e: &&bun_sema::hir::Expr| {
                 e.pos == it.start && matches!(e.kind, bun_sema::hir::ExprKind::Jsx(_))
             };
             let first = hir.exprs.iter().filter(is_first).map(|it| it.end).min()?;
             let next = skip_trivia(text, first);
-            SyntaxError::oxc_error(
-                Span::new(next, next + 1),
-                "Adjacent JSX elements must be wrapped in an enclosing tag.",
-            )
-            .help("Did you want a JSX fragment `<>...</>`?")
+            SyntaxError::oxc_error(Span::new(next, next + 1), Oxc::AdjacentJsxElements)
         }
         _ => return None,
     })
@@ -818,7 +772,7 @@ fn translate_by_shape<'a>(file: &'a File<'a>, it: &Diagnostic, label: Span) -> O
     let before = |at: Span| file.token_before(at).map(|it| it.span());
     let text_before = |at: Span| before(at).map_or(&b""[..], slice);
     let after = |at: Span| token_after(file, at);
-    let unexpected = |at: Span| SyntaxError::oxc_error(at, "Unexpected token");
+    let unexpected = |at: Span| SyntaxError::oxc_error(at, Oxc::UnexpectedToken);
     let semicolon = SyntaxError::semicolon_after;
     let wanted = it.args.first().map_or(&b""[..], |it| &it[..]);
     let lacks_semicolon = matches!(it.code, 1434 | 1442) || it.code == 1005 && wanted == b";";
@@ -848,10 +802,7 @@ fn translate_by_shape<'a>(file: &'a File<'a>, it: &Diagnostic, label: Span) -> O
         && touches_number()
     {
         let first = Span::new(label.start, label.start + 1);
-        return Some(SyntaxError::oxc_error(
-            first,
-            "Invalid characters after number",
-        ));
+        return Some(SyntaxError::oxc_error(first, Oxc::NameAfterNumber));
     }
     // After `yield` oxc parses an operand, unless the expression can end there.
     if it.code == 1005
@@ -879,8 +830,10 @@ fn translate_by_shape<'a>(file: &'a File<'a>, it: &Diagnostic, label: Span) -> O
         let modifiers = file.tokens_before(open);
         let modifiers = modifiers.take_while(|it| is_modifier(it.text()));
         let start = modifiers.last().map_or(open.start, |it| it.span().start);
-        let message = "An index signature must have a type annotation.";
-        return Some(SyntaxError::oxc_error(Span::new(start, close.end), message).code(1021));
+        return Some(SyntaxError::oxc_error(
+            Span::new(start, close.end),
+            Oxc::IndexSignatureWithoutType,
+        ));
     }
     // After a class member that isn't a method, oxc expects a `;`, a line break or the `}`.
     if lacks_semicolon
@@ -904,19 +857,12 @@ fn translate_by_shape<'a>(file: &'a File<'a>, it: &Diagnostic, label: Span) -> O
     {
         let mut modifiers = (file.tokens_before(name)).take_while(|it| is_modifier(it.text()));
         if modifiers.any(|it| it.text() == b"static") {
-            let message = "Classes can't have a field named 'constructor'";
-            return Some(SyntaxError::oxc_error(name, message));
+            return Some(SyntaxError::oxc_error(name, Acorn::ConstructorField));
         }
     }
     // `let { ...{ a } } = b`, `let { ...[a] } = b`, `let { ...1 } = b`. TypeScript's parser parses the last two as a
     // key.
-    let invalid_rest = |target: Span| {
-        SyntaxError::oxc_error(
-            target,
-            "Invalid rest element target in destructuring pattern",
-        )
-        .help("Expected an identifier, like `...rest`.")
-    };
+    let invalid_rest = |target: Span| SyntaxError::oxc_error(target, Oxc::InvalidRestInPattern);
     if it.code == 1003 && text_before(label) == b"..." {
         let pair = match slice(label) {
             b"{" => Some((b'{', b'}')),
@@ -946,25 +892,18 @@ fn translate_by_shape<'a>(file: &'a File<'a>, it: &Diagnostic, label: Span) -> O
         && matches!(text_before(label), b"let" | b"var" | b"const" | b"using")
         && RESERVED.binary_search(&slice(label)).is_ok()
     {
-        let message = [
-            b"Identifier expected. '",
-            slice(label),
-            b"' is a reserved word that cannot be used here.",
-        ];
-        return Some(SyntaxError::oxc_error(label, message.concat()));
+        return Some(reserved_word(label, slice(label)));
     }
     // `yield` as the name of a TypeScript declaration in a generator.
     if slice(label) == b"yield"
         && (matches!(it.code, 2457 | 2427 | 2819)
             || it.code == 1003 && text_before(label) == b"enum")
     {
-        let message = "Cannot use `yield` as an identifier in a generator context";
-        return Some(SyntaxError::oxc_error(label, message));
+        return Some(SyntaxError::oxc_error(label, Oxc::YieldInGenerator));
     }
     match it.code {
         1132 if slice(label).starts_with(b"`") => {
-            let message = "Computed property names are not allowed in enums.";
-            return Some(SyntaxError::oxc_error(label, message).code(1164));
+            return Some(SyntaxError::oxc_error(label, Oxc::ComputedEnumMember));
         }
         1132 => return Some(unexpected(label)),
         // `a[]`
@@ -1005,9 +944,8 @@ fn translate_by_shape<'a>(file: &'a File<'a>, it: &Diagnostic, label: Span) -> O
         && let Some(open) = previous.filter(|it| slice(*it) == b"{")
         && text_before(open) == b"="
     {
-        let message = "JSX attributes must only be assigned a non-empty 'expression'.";
         let braces = Span::new(open.start, label.end);
-        return Some(SyntaxError::oxc_error(braces, message).code(17000));
+        return Some(SyntaxError::oxc_error(braces, Oxc::EmptyJsxAttribute));
     }
     // `typeof a.#b`, `A.#b`: TypeScript's parser reports these after the name.
     if label.is_empty()
@@ -1030,8 +968,7 @@ fn translate_by_shape<'a>(file: &'a File<'a>, it: &Diagnostic, label: Span) -> O
         && let Some(name) = previous.filter(|it| slice(*it) == b"await")
         && head_of_arrow(label.start).is_some()
     {
-        let message = "Cannot use `await` as an identifier in an async context";
-        return Some(SyntaxError::oxc_error(name, message));
+        return Some(SyntaxError::oxc_error(name, Oxc::AwaitInAsync));
     }
     // `({ a: 1 }) => 1`, `({ a: 1 } = 1) => 1`
     if it.code == 1003
@@ -1041,7 +978,7 @@ fn translate_by_shape<'a>(file: &'a File<'a>, it: &Diagnostic, label: Span) -> O
         let pattern = opener(file, label.start, (b'{', b'}'));
         let pattern = pattern.and_then(|it| closer(file, it, (b'{', b'}')));
         return Some(match pattern.map(|it| slice(after(it))) {
-            Some(b"=") => SyntaxError::oxc_error(label, "Cannot assign to this expression"),
+            Some(b"=") => SyntaxError::oxc_error(label, Oxc::CannotAssign),
             _ => semicolon(close.end),
         });
     }
@@ -1146,15 +1083,10 @@ fn translate_scanner_error<'a>(
         &rest[..len.map_or(1, char::len_utf8).min(rest.len())]
     };
     let invalid_character = |at: u32, len: u32| {
-        let message = [b"Invalid Character `", character_at(at), b"`"].concat();
+        let message = Oxc::InvalidCharacter(character_at(at).into());
         as_fatal(SyntaxError::oxc_error(Span::new(at, at + len), message))
     };
-    let after_number = |at: Span| {
-        as_fatal(SyntaxError::oxc_error(
-            at,
-            "Invalid characters after number",
-        ))
-    };
+    let after_number = |at: Span| as_fatal(SyntaxError::oxc_error(at, Oxc::NameAfterNumber));
     // The `\` of the escape that's invalid at `at`.
     let escape_before = |at: u32| {
         let before = text.get(..at as usize).unwrap_or_default();
@@ -1195,10 +1127,7 @@ fn translate_scanner_error<'a>(
             let last = file.token_before(Span::empty(end_of_text));
             let open = not_closed(last.map_or(0, |it| it.span().end as usize));
             let comment = Span::new(open.or_else(|| not_closed(0))? as u32, end_of_text);
-            as_recoverable(SyntaxError::oxc_error(
-                comment,
-                "Unterminated multiline comment",
-            ))
+            as_recoverable(SyntaxError::oxc_error(comment, Oxc::UnterminatedComment))
         }
         1002 => {
             let start = match token_up_to(it.start) {
@@ -1211,7 +1140,7 @@ fn translate_scanner_error<'a>(
                 start => start,
             };
             let string = Span::new(start, end_of_line(it.start));
-            as_fatal(SyntaxError::oxc_error(string, "Unterminated string"))
+            as_fatal(SyntaxError::oxc_error(string, Oxc::UnterminatedString))
         }
         1160 => {
             let is_open = |it: &&bun_sema::hir::Expr| {
@@ -1226,12 +1155,12 @@ fn translate_scanner_error<'a>(
                 .max()?;
             as_fatal(SyntaxError::oxc_error(
                 Span::new(template, end_of_text),
-                "Unterminated string",
+                Oxc::UnterminatedString,
             ))
         }
         1125 | 1198 | 1199 if escape.is_some() => {
             let escape = Span::new(escape?, label.end.max(it.start));
-            as_recoverable(SyntaxError::oxc_error(escape, "Invalid escape sequence"))
+            as_recoverable(SyntaxError::oxc_error(escape, Oxc::InvalidEscape))
         }
         1124 | 1125 | 1177 | 1178 => invalid_character(it.start, 0),
         6189 => invalid_character(it.start, 0),
@@ -1324,16 +1253,16 @@ fn escape_in_name<'a>(file: &'a File<'a>, at: u32) -> Vec<SyntaxError> {
         return vec![error];
     }
     if let Some(character) = character.filter(|_| hash.is_none()) {
-        let message = format!("Invalid Character `{character}`");
+        let message = Oxc::InvalidCharacter(character.encode_utf8(&mut [0; 4]).as_bytes().into());
         return vec![SyntaxError::oxc_error(Span::empty(end), message).stage(Stage::Fatal)];
     }
-    let escape = SyntaxError::oxc_error(Span::new(start, end), "Invalid Unicode escape sequence");
+    let escape = SyntaxError::oxc_error(Span::new(start, end), Oxc::InvalidUnicodeEscape);
     let mut all = vec![escape.stage(Stage::Parser).noticed_at(0)];
     // The following characters continue the identifier, which leaves the `}`.
     let after = end_of_name(text, end);
     if rest.starts_with(b"u{") && text.get(after as usize) == Some(&b'}') {
         let brace = Span::new(after, after + 1);
-        all.push(SyntaxError::oxc_error(brace, "Unexpected token").stage(Stage::Fatal));
+        all.push(SyntaxError::oxc_error(brace, Oxc::UnexpectedToken).stage(Stage::Fatal));
     }
     // The parser sees an identifier there. An operand before or after it on the same line is a separate statement.
     let semicolon = SyntaxError::semicolon_after;
@@ -1431,8 +1360,8 @@ pub(super) fn translate_typescript_error<'a>(
     if it.code == 1161 {
         let line = Span::new(it.start, end_of_line(file.text(), it.start));
         let rest = Span::new(it.start, file.text().len() as u32);
-        let lexer_error = SyntaxError::oxc_error(line, "Unterminated regular expression");
-        let parser_error = SyntaxError::oxc_error(rest, "Unexpected token").stage(Stage::Fatal);
+        let lexer_error = SyntaxError::oxc_error(line, Oxc::UnterminatedRegex);
+        let parser_error = SyntaxError::oxc_error(rest, Oxc::UnexpectedToken).stage(Stage::Fatal);
         return match unterminated_regex_context(file, it.start) {
             RegexContext::Nothing => {
                 vec![lexer_error.stage(Stage::Parser).noticed_at(0), parser_error]
@@ -1473,7 +1402,6 @@ fn translate_parser_error<'a>(
     let semicolon = SyntaxError::semicolon_after;
     let before = |at: Span| file.token_before(at).map_or(&b""[..], |it| it.text());
     let args: SmallVec<[&[u8]; 3]> = it.args.iter().map(|it| &**it).collect();
-    let text = |it: &[u8]| bstr::BStr::new(it).to_string();
     if let Some(error) = translate_jsx_error(file, it, label) {
         return Some(match error.oxc_details.stage {
             Stage::Semantic => error.stage(Stage::Fatal),
@@ -1487,7 +1415,7 @@ fn translate_parser_error<'a>(
         (1005, [b";", found]) => {
             let head = opener(file, it.start, (b'(', b')')).filter(|it| before(*it) == b"for");
             match head {
-                Some(_) => SyntaxError::expected(label, "`;`", found),
+                Some(_) => SyntaxError::expected(label, b";", found),
                 None => semicolon(file.end_of_token_before(it.start)),
             }
         }
@@ -1498,17 +1426,17 @@ fn translate_parser_error<'a>(
                 && !matches!(before(label), b")" | b"else" | b"do")
                 && file.hir.stmts.iter().any(|it| it.start == label.start) =>
         {
-            SyntaxError::oxc_error(token_after(file, label), "Unexpected token")
+            SyntaxError::oxc_error(token_after(file, label), Oxc::UnexpectedToken)
         }
         (1131 | 1434 | 1440, _) => semicolon(label.end),
-        (1209, _) => SyntaxError::oxc_error(label, "Invalid optional chain from new expression."),
+        (1209, _) => SyntaxError::oxc_error(label, Oxc::ChainAfterNew),
         // oxc still treats the word as the keyword.
         (1260, _) => {
-            let error = SyntaxError::oxc_error(label, "Keywords cannot contain escape characters");
+            let error = SyntaxError::oxc_error(label, Oxc::EscapedKeyword);
             return Some(error.stage(Stage::Parser));
         }
         (1109, _) if file.slice(label) == b"<!--" => {
-            SyntaxError::oxc_error(label, "HTML comments are not allowed in modules")
+            SyntaxError::oxc_error(label, Oxc::HtmlCommentInModule)
         }
         (1359, _) if matches!(before(label), b"function" | b"*") => {
             expected(file, "Identifier", label)
@@ -1519,52 +1447,35 @@ fn translate_parser_error<'a>(
         (1389, [word]) => reserved_word(label, word),
         (1034, _) => {
             let keyword = file.token_before(label).map_or(label, |it| it.span());
-            let message = "'super' can only be used with function calls or in property accesses";
-            return Some(
-                SyntaxError::oxc_error(keyword, message)
-                    .help("Replace with `super()` or `super.prop` or `super[prop]`")
-                    .stage(Stage::Parser),
-            );
+            return Some(SyntaxError::oxc_error(keyword, Oxc::BareSuper).stage(Stage::Parser));
         }
         (17006, [operator]) => {
-            let message = format!(
-                "A unary expression with the '{}' operator cannot be used as the left operand of an exponentiation expression",
-                text(operator)
-            );
-            return Some(
-                SyntaxError::oxc_error(label, message)
-                    .help("Wrap the unary expression in parentheses to make the precedence explicit")
-                    .stage(Stage::Parser),
-            );
+            let message = Oxc::UnaryBeforeExponent((*operator).into());
+            return Some(SyntaxError::oxc_error(label, message).stage(Stage::Parser));
         }
         (1144, _) => semicolon(file.end_of_token_before(it.start)),
-        (1005, [b"try" | b"export", ..]) => SyntaxError::oxc_error(label, "Unexpected token"),
+        (1005, [b"try" | b"export", ..]) => SyntaxError::oxc_error(label, Oxc::UnexpectedToken),
         (1351, _) => {
             let first = Span::new(label.start, label.start + 1);
-            SyntaxError::oxc_error(first, "Invalid characters after number")
+            SyntaxError::oxc_error(first, Oxc::NameAfterNumber)
         }
-        (1130, _) => SyntaxError::oxc_error(label, "Expected switch clause")
-            .label_text("`case` or `default` clause expected here")
-            .help("If this is intended to be the condition for the switch statement, add `case` before it."),
+        (1130, _) => SyntaxError::oxc_error(label, Oxc::ExpectedSwitchClause),
         (1472, _) => {
             let after = file.end_of_token_before(it.start);
             return Some(
-                SyntaxError::oxc_error(Span::new(after, after), "Missing catch or finally clause")
-                    .help("Either unwrap this try block or add catch / finally clause")
+                SyntaxError::oxc_error(Span::new(after, after), Oxc::TryWithoutHandler)
                     .stage(Stage::Parser),
             );
         }
         // oxc continues with the parameters.
         (1003, _) if matches!(before(label), b"function" | b"*") && file.slice(label) == b"(" => {
-            let help = "Function name is required in function declaration or named export";
-            let error = SyntaxError::oxc_error(label, "Expected function name").help(help);
+            let error = SyntaxError::oxc_error(label, Oxc::UnnamedFunction);
             return Some(error.stage(Stage::Parser));
         }
         (1003, _) if matches!(before(label), b"function" | b"*") => expected(file, "(", label),
         (1003, _) if before(label) == b"?." => {
             let chain = file.token_before(label).map_or(label, |it| it.span());
-            SyntaxError::oxc_error(chain, "Identifier expected after '?.'")
-                .help("Add an identifier after '?.'")
+            SyntaxError::oxc_error(chain, Oxc::ChainWithoutName)
         }
         (1128, _) if file.slice(label) == b"export" => {
             // In TypeScript, oxc consumes each modifier that's followed by a word (on the same line, except after
@@ -1572,7 +1483,9 @@ fn translate_parser_error<'a>(
             let is_before_word = |it: Span| {
                 let next = token_after(file, it);
                 let between = file.slice(it.between(next));
-                file.slice(next).first().is_some_and(|it| is_in_ascii_name(*it))
+                file.slice(next)
+                    .first()
+                    .is_some_and(|it| is_in_ascii_name(*it))
                     && (file.slice(it) == b"static"
                         || !bun_core::strings::contains_js_line_break(between))
             };
@@ -1580,7 +1493,7 @@ fn translate_parser_error<'a>(
             while !file.is_javascript() && is_modifier(file.slice(next)) && is_before_word(next) {
                 next = token_after(file, next);
             }
-            SyntaxError::oxc_error(next, "Unexpected token")
+            SyntaxError::oxc_error(next, Oxc::UnexpectedToken)
         }
         (1005, [expected, found, ..]) => {
             let pair = match *args.get(2).unwrap_or(expected) {
@@ -1606,41 +1519,47 @@ fn translate_parser_error<'a>(
                         (b">", Some(word)) => word.first().is_some_and(u8::is_ascii_alphanumeric),
                         _ => false,
                     };
-            let wanted = match (is_list, pair) {
-                (true, Some((_, close))) => format!("`,` or `{}`", close as char),
-                _ => format!("`{}`", text(expected)),
-            };
-            let error = SyntaxError::expected(label, &wanted, found);
             // `import(a b)`
             if let Some(import) = opened.and_then(|it| file.token_before(it))
                 && import.text() == b"import"
                 && *found != b"EOF"
             {
-                let end = file.token_before(label).map_or(label.start, |it| it.span().end);
-                let message = "Dynamic imports can only accept a module specifier and an optional set of attributes as arguments";
+                let end = file
+                    .token_before(label)
+                    .map_or(label.start, |it| it.span().end);
                 let call = Span::new(import.span().start, end);
-                return Some(SyntaxError::oxc_error(call, message).stage(Stage::Fatal));
+                return Some(
+                    SyntaxError::oxc_error(call, Oxc::ImportArguments).stage(Stage::Fatal),
+                );
             }
             let has_opener = match *found {
-                b"EOF" => *expected == b"}" && opened.is_some_and(|it| labels_opener_at_eof(file, it)),
+                b"EOF" => {
+                    *expected == b"}" && opened.is_some_and(|it| labels_opener_at_eof(file, it))
+                }
                 _ if *expected == b")" => opened.is_some_and(|it| before(it) != b"catch"),
                 _ => is_list || !it.related.is_empty(),
             };
+            let opened = opened.filter(|_| has_opener);
+            let question = match opened.is_none() && *expected == b":" {
+                true => question_mark(file, label.start),
+                false => None,
+            };
+            let message = match (is_list, pair) {
+                (true, Some((_, close))) => Oxc::ExpectedInList(close.into(), (*found).into()),
+                _ if question.is_some() => Oxc::ExpectedColon((*found).into()),
+                _ => Oxc::Expected((*expected).into(), (*found).into()),
+            };
             // Sort it by its own position, not by the other label's.
-            let error = error.noticed_at(label.start);
-            match opened.filter(|_| has_opener) {
-                Some(opened) => error.and(opened, "Opened here"),
-                None if *expected == b":" => match question_mark(file, label.start) {
-                    Some(question) => error.and(question, "Conditional starts here"),
-                    None => error,
-                },
+            let error = SyntaxError::oxc_error(label, message).noticed_at(label.start);
+            match opened.or(question) {
+                Some(other) => error.and(other),
                 None => error,
             }
         }
         (1003 | 1109 | 1110 | 1128 | 1134 | 1137 | 1138 | 1145 | 1478 | 18029, _)
             if label.end > label.start =>
         {
-            SyntaxError::oxc_error(label, "Unexpected token")
+            SyntaxError::oxc_error(label, Oxc::UnexpectedToken)
         }
         _ => return None,
     };
@@ -1667,17 +1586,18 @@ fn module_attributes<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
             if let Some(value) = value.filter(|it| !it.is_empty())
                 && !matches!(text.get(value.start as usize), Some(b'"' | b'\''))
             {
-                let message = "Only string literals are allowed as module attribute values.";
-                let error = SyntaxError::oxc_error(next_token(text, value.start), message);
-                all.push(error.help("Wrap this with quotes").stage(Stage::Fatal));
+                let error =
+                    SyntaxError::oxc_error(next_token(text, value.start), Oxc::NonStringAttribute);
+                all.push(error.stage(Stage::Fatal));
             } else if let Some(after) = value
                 .map(|it| (it, next_token(text, next_token(text, it.start).end)))
                 .and_then(|(value, after)| (after.start < value.end).then_some(after))
             {
                 // oxc reads one string token and nothing more.
                 let found = name_of_token(file.slice(after));
-                let error = SyntaxError::expected(after, "`,` or `}`", found.as_bytes())
-                    .and(Span::new(after_keyword, after_keyword + 1), "Opened here")
+                let message = Oxc::ExpectedInList('}', found.as_bytes().into());
+                let error = SyntaxError::oxc_error(after, message)
+                    .and(Span::new(after_keyword, after_keyword + 1))
                     .noticed_at(after.start);
                 all.push(error.stage(Stage::Fatal));
             }
@@ -1689,7 +1609,7 @@ fn module_attributes<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
             // oxc compares it with the previous occurrence, after it has read the value.
             match seen.iter_mut().find(|it| it.0 == name) {
                 Some(before) => {
-                    let error = SyntaxError::redeclared("Identifier", name.bytes(), before.1, key);
+                    let error = SyntaxError::redeclared(name.bytes(), before.1, key);
                     all.push(error.noticed_at(entry.span().end).stage(Stage::Parser));
                     before.1 = key;
                 }
@@ -1835,8 +1755,7 @@ fn reparse_like_oxc<'a>(file: &'a File<'a>, all: &mut Vec<SyntaxError>) {
     if all.iter().any(|it| it.oxc_details.stage == Stage::Fatal) {
         return;
     }
-    const AWAIT: &[u8] = b"Cannot use `await` as an identifier in an async context";
-    const YIELD: &[u8] = b"Cannot use `yield` as an identifier in a generator context";
+    let is_await = |it: &SyntaxError| matches!(it.problem, Problem::Oxc(Oxc::AwaitInAsync));
     let mut retained = Vec::new();
     // If oxc gives up during a reparse, it still reparses the next statement, and discards that fatal error with the
     // others. Its tree then has nothing for the failed statement.
@@ -1844,7 +1763,7 @@ fn reparse_like_oxc<'a>(file: &'a File<'a>, all: &mut Vec<SyntaxError>) {
     for span in &reparsed {
         // oxc truncates the error list to the length it had when it first reached the statement.
         let is_from_first_reading = |it: &&SyntaxError| {
-            is_discardable(it) && it.message != AWAIT && (first..span.start).contains(&it.at)
+            is_discardable(it) && !is_await(it) && (first..span.start).contains(&it.at)
         };
         retained.truncate(all.iter().filter(is_from_first_reading).count());
         let second = second_readings(file).find(|it| it.start == span.start);
@@ -1860,8 +1779,8 @@ fn reparse_like_oxc<'a>(file: &'a File<'a>, all: &mut Vec<SyntaxError>) {
         let is_repeated = |it: &SyntaxError| {
             is_discardable(it)
                 && (span.start..read_to).contains(&it.at)
-                && (it.oxc_details.code != 1036 || it.at != span.start)
-                && (second.is_none() || it.message != AWAIT)
+                && (it.problem != Problem::Oxc(Oxc::AmbientStatement) || it.at != span.start)
+                && (second.is_none() || !is_await(it))
         };
         let inside = all.iter().enumerate().filter(|it| is_repeated(it.1));
         retained.extend(inside.map(|it| it.0));
@@ -1882,13 +1801,13 @@ fn reparse_like_oxc<'a>(file: &'a File<'a>, all: &mut Vec<SyntaxError>) {
             return true;
         }
         // The semantic pass also reports these, with a different message.
-        let word = match &it.message[..] {
-            AWAIT => "await",
-            YIELD => "yield",
+        let word = match it.problem {
+            Problem::Oxc(Oxc::AwaitInAsync) => b"await",
+            Problem::Oxc(Oxc::YieldInGenerator | Oxc::YieldBeforeOperand) => b"yield",
             _ => return false,
         };
         let label = Span::new(it.at, it.end);
-        *it = SyntaxError::oxc_error(label, ["The keyword '", word, "' is reserved"].concat());
+        *it = SyntaxError::oxc_error(label, Acorn::ReservedKeyword(word[..].into()));
         true
     });
     if !last_reparse_errors.is_empty() {
@@ -1988,7 +1907,23 @@ pub(super) fn errors<'a>(
     {
         all.retain(|it| it.oxc_details.stage != Stage::Semantic);
     }
-    all.dedup_by(|a, b| a.at == b.at && a.order() == b.order() && a.message == b.message);
+    // `reparse_like_oxc` can repeat one of these without saying why the word is reserved.
+    let is_reserved = |it: &SyntaxError| match &it.problem {
+        Problem::Acorn(it) => matches!(it, Acorn::ReservedKeyword(_)),
+        Problem::Oxc(it) => matches!(
+            it,
+            Oxc::AwaitInModule
+                | Oxc::ReservedInClass(_)
+                | Oxc::ReservedInModule(_)
+                | Oxc::ReservedInStrictMode(_)
+        ),
+        _ => false,
+    };
+    all.dedup_by(|a, b| {
+        a.at == b.at
+            && a.order() == b.order()
+            && (a.problem == b.problem || is_reserved(a) && is_reserved(b))
+    });
     if let Some(fatal) = all
         .iter()
         .position(|it| it.oxc_details.stage == Stage::Fatal)

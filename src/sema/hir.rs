@@ -1815,7 +1815,7 @@ pub enum DiagnosticKind {
     /// `c.error`. Not suppressed by parse diagnostics.
     Checker,
     /// An error from oxc's parser that TypeScript leaves to its checker. Only `ParserFamily::Oxc` has these, and only
-    /// `bun lint` reads them. `bun_sema_parser`'s `oxc.rs` documents the fields.
+    /// `bun lint` reads them. The range is the first label.
     Oxc,
     /// Like `Oxc`, for an error where oxc's parser gives up.
     OxcFatal,
@@ -1839,6 +1839,8 @@ pub struct Diagnostic {
     /// `AddRelatedInfo`
     pub related: Vec<Diagnostic>,
     pub class: DiagnosticClass,
+    /// For [`DiagnosticKind::Oxc`], `OxcFatal` and `OxcSemantic`.
+    pub oxc: Option<Box<crate::oxc_errors::Recorded>>,
 }
 
 /// The class of a diagnostic whose creator names none.
@@ -1868,6 +1870,7 @@ impl Diagnostic {
             args: args.iter().map(|&arg| arg.into()).collect(),
             related: Vec::new(),
             class: default_class(kind),
+            oxc: None,
         }
     }
 

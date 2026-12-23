@@ -8,7 +8,9 @@
 //! TypeScript 7.1.1 has no 1021 any more. Its line stays: a compile build reports it for an index signature without a
 //! type in a class (`check_type_member_early_errors`), which Bun's transpiler doesn't parse.
 
+use crate::hir::{Flags, VarKind, modifier_text};
 use bun_core::strings;
+use std::borrow::Cow;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Category {
@@ -90,4 +92,72 @@ pub fn format(out: &mut Vec<u8>, text: &str, args: &[impl AsRef<[u8]>]) {
         }
     }
     out.extend_from_slice(rest);
+}
+
+/// A field of an [`error_table`](crate::error_table) row.
+pub trait Arg {
+    fn text(&self) -> Cow<'_, [u8]>;
+}
+
+impl Arg for Box<[u8]> {
+    fn text(&self) -> Cow<'_, [u8]> {
+        Cow::Borrowed(self)
+    }
+}
+
+impl Arg for char {
+    fn text(&self) -> Cow<'_, [u8]> {
+        self.to_string().into_bytes().into()
+    }
+}
+
+impl<T: Arg> Arg for Option<T> {
+    fn text(&self) -> Cow<'_, [u8]> {
+        self.as_ref().map(T::text).unwrap_or_default()
+    }
+}
+
+impl Arg for Flags {
+    fn text(&self) -> Cow<'_, [u8]> {
+        modifier_text(*self).as_bytes().into()
+    }
+}
+
+impl Arg for VarKind {
+    fn text(&self) -> Cow<'_, [u8]> {
+        Cow::Borrowed(match self {
+            VarKind::Var => b"var",
+            VarKind::Let => b"let",
+            VarKind::Const => b"const",
+            VarKind::Using => b"using",
+            VarKind::AwaitUsing => b"await using",
+        })
+    }
+}
+
+/// An enum of errors, a row each: the variant, its fields and its message, where `{0}` is the first field.
+#[macro_export]
+macro_rules! error_table {
+    ($(#[$meta:meta])* $vis:vis enum $Enum:ident {
+        $($Name:ident $(($($field:ident: $Type:ty),+))? = $message:literal,)+
+    }) => {
+        $(#[$meta])*
+        #[derive(Clone, PartialEq, Eq, Debug)]
+        $vis enum $Enum { $($Name $(($($Type),+))?,)+ }
+
+        impl $Enum {
+            $vis fn message(&self) -> Vec<u8> {
+                self.fill(match self { $(Self::$Name { .. } => $message,)+ })
+            }
+
+            fn fill(&self, text: &str) -> Vec<u8> {
+                let args: Vec<::std::borrow::Cow<'_, [u8]>> = match self {
+                    $(Self::$Name $(($($field),+))? => vec![$($($crate::messages::Arg::text($field)),+)?],)+
+                };
+                let mut out = Vec::new();
+                $crate::messages::format(&mut out, text, &args);
+                out
+            }
+        }
+    };
 }

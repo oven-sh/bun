@@ -428,7 +428,7 @@ fn error_in_script(content: &[u8], parse: Parse<'_>) -> (Vec<u8>, u32) {
     });
     error.map_or_else(
         || message_and_offset(SyntaxError(Message::CannotBeFormatted, 0)),
-        |it| (it.message, it.at),
+        |it| (it.message(), it.at),
     )
 }
 

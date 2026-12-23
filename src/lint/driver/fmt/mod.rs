@@ -950,7 +950,7 @@ fn print<'a>(
     if let Some(why) = rejection {
         return Err(Failure::Syntax(Problem::in_file(
             file,
-            &why.message,
+            &why.message(),
             why.at,
         )));
     }

@@ -13,6 +13,7 @@
 mod early;
 pub(super) mod editions;
 
+use super::problem::{Acorn, Problem};
 use super::{Stage, SyntaxError};
 use crate::ast::{
     Expr, ExprTag, File, Func, Handle, Node, Param, Pat, PatTag, Stmt, StmtKind, StmtTag, VarKind,
@@ -28,9 +29,9 @@ use bun_sema::atom::{Atom, known};
 use bun_sema::hir::{
     self, BinOp, Chain, Diagnostic, DiagnosticKind, Flags, FnKind, ModifierKind, UnOp,
 };
+use bun_sema::oxc_errors::Oxc;
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
-use std::borrow::Cow;
 
 struct Checks<'a, 'c> {
     file: &'a File<'a>,
@@ -69,59 +70,72 @@ pub(super) enum OxcPasses {
     ParserOfOxfmt,
 }
 
-/// Prefixes of the acorn messages for errors that Babel also has, that Babel either doesn't recover from or Prettier
-/// rethrows, and that Babel reports everywhere acorn does. Prettier formats a file whose only errors aren't listed
-/// here.
-const REJECTED_BY_BABEL: [&str; 48] = [
-    "A string literal cannot be used as an exported binding without `from`.",
-    "An export name cannot include a lone surrogate.",
-    "Assigning to rvalue",
-    "Async functions can only be declared at the top level or inside a block",
-    "Await expression cannot be a default value",
-    "Cannot use 'arguments' in class field initializer",
-    "Cannot use arguments in class static initialization block",
-    "Cannot use new with import",
-    "Classes can't have",
-    "Classes may not have a static property named prototype",
-    "Comma is not permitted after the rest element",
-    "Constructor can't",
-    "Duplicate constructor in the same class",
-    "Duplicate export 'default'",
-    "Duplicate regular expression flag",
-    "Identifier '#",
-    "Illegal 'use strict' directive in function with non-simple parameter list",
-    "Illegal newline after throw",
-    "Invalid regular expression flag",
-    "Label '",
-    "Leading decorators must be attached to a class declaration",
-    "Lexical declaration cannot appear in a single-statement context",
-    "Logical expressions and coalesce expressions cannot be mixed",
-    "Multiple default clauses",
-    "No line break is allowed before '=>'",
-    "Object pattern can't contain getter or setter",
-    "Only `import defer * as x` is valid",
-    "Optional chaining cannot appear in left-hand side",
-    "Optional chaining cannot appear in the tag of tagged template expressions",
-    "Private fields can not be deleted",
-    "Private fields can't be accessed on super",
-    "Redefinition of __proto__ property",
-    "Rest elements cannot have a default value",
-    "Sequence expressions cannot be directly nested inside JSX",
-    "Setter cannot use rest params",
-    "Shorthand property assignments are valid only in destructuring patterns",
-    "The left-hand side of a for-of loop may not be 'async'.",
-    "The only valid meta property for",
-    "Unsyntactic break",
-    "Unsyntactic continue",
-    "Using declaration",
-    "Yield expression cannot be a default value",
-    "`...` is not allowed in `import()`",
-    "`import()` requires exactly one or two arguments",
-    "getter should have no params",
-    "let is disallowed as a lexically bound name",
-    "setter should have exactly one param",
-    "super() call outside constructor of a subclass",
-];
+/// True for the acorn errors that Babel also has, that Babel either doesn't recover from or Prettier rethrows, and that
+/// Babel reports everywhere acorn does. Prettier formats a file whose only errors aren't listed here.
+fn is_rejected_by_babel(problem: &Problem) -> bool {
+    use Acorn::*;
+    match problem {
+        Problem::Acorn(DuplicateExport(name)) => **name == *b"default",
+        Problem::Acorn(
+            AccessorConstructor
+            | AccessorInPattern
+            | ArgumentsInField
+            | ArgumentsInStaticBlock
+            | AssignedChain
+            | AssignedRvalue
+            | AsyncBeforeOf
+            | AsyncConstructor
+            | AsyncFunctionAsBody
+            | AwaitDefault
+            | CommaAfterRest
+            | ConstructorField
+            | DeferredImport
+            | DeletedPrivateField
+            | DuplicateRegexFlag
+            | ExportedString
+            | GeneratorConstructor
+            | GetterParameters
+            | IllegalUseStrict
+            | ImportArguments
+            | ImportMetaProperty
+            | InvalidRegexFlag
+            | LeadingDecorators
+            | LexicalAsBody
+            | LexicalLet
+            | LineBreakAfterThrow
+            | LineBreakBeforeArrow
+            | LoneSurrogate
+            | MisplacedBreak
+            | MisplacedContinue
+            | MixedCoalesce
+            | NewImport
+            | NewMetaProperty
+            | PrivateConstructor
+            | PrivateFieldOnSuper
+            | RedeclaredLabel(_)
+            | RedeclaredPrivateName(_)
+            | RestDefault
+            | SecondConstructor
+            | SecondDefaultClause
+            | SecondProto
+            | SequenceInJsx
+            | SetterParameters
+            | SetterRest
+            | ShorthandInitializer
+            | SpreadInImport
+            | StaticPrototype
+            | StaticPrototypeField
+            | SuperCallOutsideConstructor
+            | TaggedChain
+            | TopLevelUsing
+            | UsingAsBody
+            | UsingInForIn
+            | UsingPattern
+            | YieldDefault,
+        ) => true,
+        _ => false,
+    }
+}
 
 /// The first TypeScript syntax in a JavaScript file. oxlint's parser doesn't accept it there and reports "Unexpected
 /// token".
@@ -139,12 +153,7 @@ pub(super) fn typescript_in_javascript<'a>(file: &'a File<'a>) -> Option<SyntaxE
         parser: Emulated::Acorn { is_whole: true },
     };
     checks.typescript_syntax(true);
-    checks.first.map(|it| SyntaxError {
-        at: it.1.at,
-        end: Diagnostic::NO_LENGTH,
-        message: b"Unexpected token".to_vec(),
-        ..SyntaxError::default()
-    })
+    (checks.first).map(|it| SyntaxError::new(it.1.at, Diagnostic::NO_LENGTH, Oxc::UnexpectedToken))
 }
 
 /// True if `statement` is an `import` or an `export`.
@@ -186,37 +195,19 @@ pub(super) fn module_syntax_in_commonjs<'a>(
         })
     };
     // The label covers the token at `at`.
-    let error = |at: u32, message: &str| {
-        let error = SyntaxError {
-            at,
-            end: 0,
-            message: message.into(),
-            ..SyntaxError::default()
-        };
-        error.stage(Stage::Parser)
-    };
-    let await_error = |at: u32, what: &str| {
-        let message =
-            format!("{what} only allowed within async functions and at the top levels of modules");
-        error(at, &message)
-            .help("Either remove this `await` or add the `async` keyword to the enclosing function")
-    };
+    let error = |at: u32, message: Oxc| SyntaxError::new(at, 0, message).stage(Stage::Parser);
     let mut all = Vec::new();
     let statements = file.body().iter().filter(is_module_syntax);
     for it in statements.filter(|_| extension == CommonJsExtension::Cjs) {
         let start = it.span().start;
         let rest = file.text().get(start as usize..).unwrap_or_default();
         all.push(match rest.starts_with(b"import") {
-            true => error(start, "Cannot use import statement outside a module"),
-            false => error(start, "Cannot use export statement outside a module"),
+            true => error(start, Oxc::ImportInCommonJs),
+            false => error(start, Oxc::ExportInCommonJs),
         });
     }
     for it in file.exprs_of_kind(ExprTag::ImportMeta) {
-        all.push(
-            SyntaxError::oxc_error(it.span(), "Unexpected import.meta expression")
-                .help("import.meta is only allowed in module code")
-                .stage(Stage::Parser),
-        );
+        all.push(SyntaxError::oxc_error(it.span(), Oxc::ImportMetaInScript).stage(Stage::Parser));
     }
     for it in file.exprs_of_kind(ExprTag::Await) {
         // `await` is an identifier there, and after an identifier these characters continue the expression.
@@ -229,7 +220,7 @@ pub(super) fn module_syntax_in_commonjs<'a>(
         let follows_await = !it.is_parenthesized()
             && matches!(it.parent(), Node::Expr(parent) if parent.tag() == ExprTag::Await);
         if !continues_expression && !follows_await && is_at_top_level(Node::Expr(it)) {
-            all.push(await_error(it.span().start, "`await` is"));
+            all.push(error(it.span().start, Oxc::AwaitOutsideAsync));
         }
     }
     if file.has_rare_syntax(hir::rare::AWAIT_USING) {
@@ -238,7 +229,7 @@ pub(super) fn module_syntax_in_commonjs<'a>(
             if first.is_some_and(|it| it.var_kind() == VarKind::AwaitUsing)
                 && is_at_top_level(Node::Stmt(it))
             {
-                all.push(await_error(it.span().start, "`await` is"));
+                all.push(error(it.span().start, Oxc::AwaitOutsideAsync));
             }
         }
     }
@@ -247,7 +238,7 @@ pub(super) fn module_syntax_in_commonjs<'a>(
             && is_at_top_level(Node::Stmt(it))
         {
             let keyword = skip_trivia(file.text(), it.span().start + 3);
-            all.push(await_error(keyword, "`for await` loops are"));
+            all.push(error(keyword, Oxc::ForAwaitOutsideAsync));
         }
     }
     all
@@ -508,11 +499,8 @@ pub(super) fn using_in_script<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
     if all.peek().is_none() || !is_script(file) || file.is_declaration_file() {
         return Vec::new();
     }
-    all.map(|it| {
-        let message = "'using' declarations are not allowed at the top level of a script";
-        SyntaxError::oxc_error(it.span(), message).help("Wrap this code in a block or use a module")
-    })
-    .collect()
+    all.map(|it| SyntaxError::oxc_error(it.span(), Oxc::TopLevelUsing))
+        .collect()
 }
 
 /// oxc's error for `export = a` at the top level of a file that also exports something else.
@@ -531,12 +519,7 @@ pub(super) fn export_assignment_with_other_exports<'a>(file: &'a File<'a>) -> Ve
         return Vec::new();
     }
     let error = |it: Stmt| {
-        let message =
-            "An export assignment cannot be used in a module with other exported elements";
-        SyntaxError::oxc_error(it.span(), message)
-            .code(2309)
-            .help("If you want to use `export =`, remove other `export`s and put all of them to the right hand value of `export =`. If you want to use `export`s, remove `export =` statement.")
-            .noticed_at(u32::MAX)
+        SyntaxError::oxc_error(it.span(), Oxc::ExportAssignmentWithExports).noticed_at(u32::MAX)
     };
     (file.body().iter().filter(is_assignment).map(error)).collect()
 }
@@ -560,23 +543,14 @@ pub(super) fn for_await_outside_async<'a>(file: &'a File<'a>) -> Vec<SyntaxError
         let function = Node::Stmt(it).enclosing_function();
         match function {
             Some(func) if func.kind() == FnKind::StaticBlock => {
-                let message = b"Cannot use 'for await' in class static initialization block";
-                return Some(SyntaxError::oxc_error(span, message));
+                return Some(SyntaxError::oxc_error(span, Oxc::ForAwaitInStaticBlock));
             }
             Some(func) if func.is_async() => return None,
             None if !is_script(file) => return None,
             _ => {}
         }
-        let error = SyntaxError {
-            at: skip_trivia(file.text(), span.start + 3),
-            end: 0,
-            message: b"`for await` loops are only allowed within async functions and at the top levels of modules"
-                .to_vec(),
-            ..SyntaxError::default()
-        };
-        let help =
-            "Either remove this `await` or add the `async` keyword to the enclosing function";
-        let error = error.stage(Stage::Parser).help(Cow::Borrowed(help));
+        let error =
+            SyntaxError::new(keyword as u32, 0, Oxc::ForAwaitOutsideAsync).stage(Stage::Parser);
         // oxc's parser only knows at the end of the file that it isn't a module.
         Some(match function {
             None => error.noticed_at(u32::MAX),
@@ -606,8 +580,7 @@ pub(super) fn with_in_strict_code<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
             let start = it.span().start;
             let keyword = Span::new(start, start + "with".len() as u32);
             // oxc reports it when it leaves the statement.
-            SyntaxError::oxc_error(keyword, "'with' statements are not allowed")
-                .noticed_at(it.span().end)
+            SyntaxError::oxc_error(keyword, Oxc::StrictWith).noticed_at(it.span().end)
         })
         .collect()
 }
@@ -679,34 +652,22 @@ impl<'a, 'c> Checks<'a, 'c> {
     }
 
     /// Records an error at `at`. If acorn would notice two errors at the same offset, the one recorded first wins.
-    fn fail(&mut self, at: u32, message: impl Into<Vec<u8>>) {
+    fn fail(&mut self, at: u32, message: impl Into<Problem>) {
         self.fail_for(Span::new(at, 0), message.into());
     }
 
     /// Like [`Checks::fail`], for an error that oxc labels up to `label.end`. See [`SyntaxError::end`].
-    fn fail_for(&mut self, label: Span, message: Vec<u8>) {
+    fn fail_for(&mut self, label: Span, message: Problem) {
         let Span { start: at, end } = label;
-        if self.is_babel()
-            && !(REJECTED_BY_BABEL.iter()).any(|it| message.starts_with(it.as_bytes()))
-        {
+        if self.is_babel() && !is_rejected_by_babel(&message) {
             return;
         }
         if self.is_oxc() {
-            return self.all.push(SyntaxError {
-                at,
-                end,
-                message,
-                ..SyntaxError::default()
-            });
+            return self.all.push(SyntaxError::new(at, end, message));
         }
         let noticed = self.noticed.max(at);
         if self.first.as_ref().is_none_or(|it| noticed < it.0) {
-            let error = SyntaxError {
-                at,
-                end,
-                message,
-                ..SyntaxError::default()
-            };
+            let error = SyntaxError::new(at, end, message);
             self.first = Some((noticed, error));
         }
     }
@@ -714,11 +675,6 @@ impl<'a, 'c> Checks<'a, 'c> {
     /// Records an error that's already in oxc's wording.
     fn report(&mut self, error: SyntaxError) {
         self.all.push(error);
-    }
-
-    /// For oxc: `name` is declared at `first` and again at `again`.
-    fn redeclared(&mut self, what: &str, name: &[u8], first: Span, again: Span) -> SyntaxError {
-        SyntaxError::redeclared(what, name, first, again)
     }
 
     /// Runs `check` and marks its errors as coming from oxc's parser.
@@ -782,18 +738,15 @@ impl<'a, 'c> Checks<'a, 'c> {
     fn unexpected(&mut self, at: u32) {
         let at = skip_trivia(self.file.text(), at);
         match self.token_at(at) {
-            [] => self.fail(at, "Unexpected token"),
+            [] => self.fail(at, Oxc::UnexpectedToken),
             [b'@', ..] | [b'#'] => self.unexpected_character(at),
             [b'\\', ..] if !self.is_unicode_escape(at) => self.unexpected_character(at),
-            token => self.fail(at, [b"Unexpected token ", token].concat()),
+            token => self.fail(at, Acorn::UnexpectedToken(token.into())),
         }
     }
 
     fn reserved(&mut self, at: u32) {
-        self.fail(
-            at,
-            [b"The keyword '", self.token_at(at), b"' is reserved"].concat(),
-        );
+        self.fail(at, Acorn::ReservedKeyword(self.token_at(at).into()));
     }
 
     /// True if a check for oxc can be skipped because the parser didn't see the `hir::rare` syntax `bit`. The checks
@@ -853,31 +806,25 @@ impl<'a, 'c> Checks<'a, 'c> {
                 {
                     token = self.after_token(token);
                 }
-                self.fail(token.min(at), "Unterminated string constant");
+                self.fail(token.min(at), Acorn::UnterminatedString);
             }
             1010 => {
                 let closed = strings::last_index_of(text, b"*/").map_or(0, |it| it + 2);
                 let start =
                     strings::index_of(&text[closed..], b"/*").map_or(at as usize, |it| closed + it);
-                self.fail(start as u32, "Unterminated comment");
+                self.fail(start as u32, Acorn::UnterminatedComment);
             }
             1160 => self.unterminated_template(at),
             // After the `/`.
-            1161 => self.fail(at + 1, "Unterminated regular expression"),
-            1121 | 1489 => self.fail(at, "Invalid number"),
-            1487 => self.fail(at, "Octal literal in strict mode"),
-            1488 => self.fail(at + 1, "Invalid escape sequence"),
+            1161 => self.fail(at + 1, Acorn::UnterminatedRegex),
+            1121 | 1489 => self.fail(at, Acorn::InvalidNumber),
+            1487 => self.fail(at, Acorn::StrictOctal),
+            1488 => self.fail(at + 1, Acorn::InvalidEscape),
             1127 | 18026 => self.unexpected_character(at),
-            1351 => self.fail(at, "Identifier directly after number"),
-            1381 => self.fail(
-                at,
-                "Unexpected token `}`. Did you mean `&rbrace;` or `{\"}\"}`?",
-            ),
-            1382 => self.fail(
-                at,
-                "Unexpected token `>`. Did you mean `&gt;` or `{\">\"}`?",
-            ),
-            6189 => self.fail(at, "Numeric separator must be exactly one underscore"),
+            1351 => self.fail(at, Acorn::NameAfterNumber),
+            1381 => self.fail(at, Acorn::BraceInJsxText),
+            1382 => self.fail(at, Acorn::AngleInJsxText),
+            6189 => self.fail(at, Acorn::DoubledSeparator),
             6188 => {
                 let before = text.get(..at as usize).unwrap_or_default();
                 let digits = before
@@ -887,13 +834,11 @@ impl<'a, 'c> Checks<'a, 'c> {
                     .count();
                 let number = &before[before.len() - digits..];
                 let message = match number {
-                    [b'0', b'0'..=b'9', ..] | [b'0'] => {
-                        "Numeric separator is not allowed in legacy octal numeric literals"
-                    }
+                    [b'0', b'0'..=b'9', ..] | [b'0'] => Acorn::SeparatorInOctal,
                     [] | [b'0', b'b' | b'B' | b'o' | b'O' | b'x' | b'X'] | [.., b'e' | b'E'] => {
-                        "Numeric separator is not allowed at the first of digits"
+                        Acorn::LeadingSeparator
                     }
-                    _ => "Numeric separator is not allowed at the last of digits",
+                    _ => Acorn::TrailingSeparator,
                 };
                 self.fail(at, message);
             }
@@ -901,10 +846,7 @@ impl<'a, 'c> Checks<'a, 'c> {
             1434 | 1435 => self.unexpected(self.after_token(at)),
             // acorn treats `enum` as a reserved word, not a keyword.
             1389 | 1390 if self.token_at(at) == b"enum" => self.reserved(at),
-            1389 | 1390 => self.fail(
-                at,
-                [b"Unexpected keyword '", self.token_at(at), b"'"].concat(),
-            ),
+            1389 | 1390 => self.fail(at, Acorn::UnexpectedKeyword(self.token_at(at).into())),
             1472 => {
                 let is_before =
                     |it: &&hir::Stmt| matches!(it.kind, hir::StmtKind::Try { .. }) && it.start < at;
@@ -916,7 +858,7 @@ impl<'a, 'c> Checks<'a, 'c> {
                     .filter(is_before)
                     .map(|it| it.start)
                     .max();
-                self.fail(start.unwrap_or(at), "Missing catch or finally clause");
+                self.fail(start.unwrap_or(at), Acorn::TryWithoutHandler);
             }
             _ => {
                 let at = skip_trivia(text, at);
@@ -949,20 +891,14 @@ impl<'a, 'c> Checks<'a, 'c> {
                     && starts_statement
                     && (token == b"export" || token == b"import" && !is_dynamic)
                 {
-                    self.fail(
-                        at,
-                        "'import' and 'export' may appear only with 'sourceType: module'",
-                    );
+                    self.fail(at, Acorn::ModuleSyntaxInScript);
                 } else if token == b"import"
                     && self.token_at(next) == b"."
                     && self.token_at(self.after_token(next)) != b"meta"
                 {
-                    self.fail(
-                        self.after_token(next),
-                        "The only valid meta property for import is 'import.meta'",
-                    );
+                    self.fail(self.after_token(next), Acorn::ImportMetaProperty);
                 } else if let Some(start) = assigned_to.filter(|_| is_assignment) {
-                    self.when_read_to(at, |checks| checks.fail(start, "Assigning to rvalue"));
+                    self.when_read_to(at, |checks| checks.fail(start, Acorn::AssignedRvalue));
                 } else {
                     self.unexpected(at);
                 }
@@ -1004,7 +940,7 @@ impl<'a, 'c> Checks<'a, 'c> {
                 .find(|&it| file.text().get(it as usize) == Some(&b'`'));
             return match quote {
                 Some(quote) => self.unexpected(quote),
-                None => self.fail(at, "Unterminated template"),
+                None => self.fail(at, Acorn::UnterminatedTemplate),
             };
         };
         let last = match template.kind {
@@ -1026,8 +962,8 @@ impl<'a, 'c> Checks<'a, 'c> {
             None => template.pos + 1,
         };
         match piece >= len {
-            true => self.fail(len, "Unterminated template literal"),
-            false => self.fail(piece, "Unterminated template"),
+            true => self.fail(len, Acorn::TemplateAtEnd),
+            false => self.fail(piece, Acorn::UnterminatedTemplate),
         }
     }
 
@@ -1049,10 +985,10 @@ impl<'a, 'c> Checks<'a, 'c> {
     fn unexpected_character(&mut self, at: u32) {
         let (at, rest) = match self.text_from(at) {
             [b'\\', b'u', ..] if self.is_unicode_escape(at) => {
-                return self.fail(at, "Invalid Unicode escape");
+                return self.fail(at, Acorn::InvalidUnicodeEscape);
             }
-            [b'\\', b'u', ..] => return self.fail(at + 2, "Bad character escape sequence"),
-            [b'\\', ..] => return self.fail(at + 1, "Expecting Unicode escape sequence \\uXXXX"),
+            [b'\\', b'u', ..] => return self.fail(at + 2, Acorn::BadCharacterEscape),
+            [b'\\', ..] => return self.fail(at + 1, Acorn::ExpectedUnicodeEscape),
             // acorn tries to read a private name.
             [b'#', rest @ ..] => (at + 1, rest),
             rest => (at, rest),
@@ -1064,12 +1000,7 @@ impl<'a, 'c> Checks<'a, 'c> {
             .map_or(1, char::len_utf8);
         self.fail(
             at,
-            [
-                b"Unexpected character '",
-                &rest[..len.min(rest.len())],
-                b"'",
-            ]
-            .concat(),
+            Acorn::UnexpectedCharacter(rest[..len.min(rest.len())].into()),
         );
     }
 
@@ -1164,7 +1095,7 @@ impl<'a, 'c> Checks<'a, 'c> {
             .map(|it| it.span().start)
             .min()
         {
-            self.fail(first, "Unexpected token <");
+            self.fail(first, Acorn::UnexpectedToken(b"<"[..].into()));
         }
     }
 
@@ -1220,7 +1151,7 @@ impl<'a, 'c> Checks<'a, 'c> {
             .chain(in_static_blocks)
             .min();
         if let Some(at) = first {
-            self.fail(at, "'return' outside of function");
+            self.fail(at, Acorn::ReturnOutsideFunction);
         }
     }
 
@@ -1230,17 +1161,14 @@ impl<'a, 'c> Checks<'a, 'c> {
             return;
         }
         if let Some(first) = file.body().iter().find(is_module_syntax) {
-            self.fail(
-                first.span().start,
-                "'import' and 'export' may appear only with 'sourceType: module'",
-            );
+            self.fail(first.span().start, Acorn::ModuleSyntaxInScript);
         }
         if let Some(first) = file
             .exprs_of_kind(ExprTag::ImportMeta)
             .map(|it| it.span().start)
             .min()
         {
-            self.fail(first, "Cannot use 'import.meta' outside a module");
+            self.fail(first, Acorn::ImportMetaInScript);
         }
     }
 
@@ -1287,17 +1215,15 @@ impl<'a, 'c> Checks<'a, 'c> {
                 continue;
             };
             match self.is_strict(Node::Expr(it)) {
-                true if self.is_oxc() => {
-                    self.fail(pos, "Delete of an unqualified identifier in strict mode.")
-                }
-                true => self.fail(it.span().start, "Deleting local variable in strict mode"),
+                true if self.is_oxc() => self.fail(pos, Oxc::StrictDelete),
+                true => self.fail(it.span().start, Acorn::StrictDelete),
                 false => {}
             }
         }
         if !file.hir.with_bodies.is_empty() && !self.is_oxc() {
             for it in file.stmts_of_kind(StmtTag::Block) {
                 if matches!(it.kind(), StmtKind::With { .. }) && self.is_strict(Node::Stmt(it)) {
-                    self.fail(it.span().start, "'with' in strict mode");
+                    self.fail(it.span().start, Acorn::StrictWith);
                 }
             }
         }
@@ -1339,19 +1265,12 @@ impl<'a, 'c> Checks<'a, 'c> {
         let literal = literal.map(|it| it.span());
         let literal = literal.filter(|literal| literal.contains_offset(it.start));
         let literal = literal.unwrap_or_else(|| Span::new(it.start, it.end.max(it.start + 1)));
-        let deprecated = "'0'-prefixed octal literals and octal escape sequences are deprecated";
-        let (message, help) = match it.code {
-            1489 => (
-                "Decimals with leading zeros are not allowed in strict mode",
-                "remove the leading zero",
-            ),
-            1488 => (
-                "Invalid escape sequence",
-                "\\8 and \\9 are not allowed in strict mode",
-            ),
-            _ => (deprecated, "for octal literals use the '0o' prefix instead"),
+        let message = match it.code {
+            1489 => Oxc::StrictLeadingZero,
+            1488 => Oxc::StrictEscape,
+            _ => Oxc::StrictOctal,
         };
-        self.report(SyntaxError::oxc_error(literal, message).help(help));
+        self.report(SyntaxError::oxc_error(literal, message));
     }
 
     /// Checks identifiers that are keywords in some contexts. Costs one comparison per identifier in the file.
@@ -1439,26 +1358,26 @@ impl<'a, 'c> Checks<'a, 'c> {
         };
         let is_in_static_block = function.is_some_and(|it| it.kind() == FnKind::StaticBlock);
         let message = if name == known::r#yield && function.is_some_and(Func::is_generator) {
-            "Cannot use 'yield' as identifier inside a generator"
+            Acorn::YieldInGenerator
         } else if name == known::r#await && function.is_some_and(Func::is_async) {
-            "Cannot use 'await' as identifier inside an async function"
+            Acorn::AwaitInAsync
         } else if name == known::arguments
             && matches!(
                 Self::this_scope(&mut self.tops, node),
                 Some(Node::Member(_))
             )
         {
-            "Cannot use 'arguments' in class field initializer"
+            Acorn::ArgumentsInField
         } else if name == known::arguments && is_in_static_block {
-            "Cannot use arguments in class static initialization block"
+            Acorn::ArgumentsInStaticBlock
         } else if name == known::r#await && is_in_static_block {
-            "Cannot use await in class static initialization block"
+            Acorn::AwaitInStaticBlock
         } else if name == known::r#await && self.source_type() == SourceType::Module {
             if self.is_oxc() {
                 self.reserved(at);
                 return true;
             }
-            "Cannot use keyword 'await' outside an async function"
+            Acorn::AwaitOutsideAsync
         } else if name == known::r#await
             || name == known::eval
             || name == known::arguments
@@ -1497,10 +1416,7 @@ impl<'a, 'c> Checks<'a, 'c> {
             _ => it.is_assignment_target(),
         };
         if is_written && self.is_strict(Node::Expr(it)) {
-            self.fail(
-                at,
-                [b"Assigning to ", self.token_at(at), b" in strict mode"].concat(),
-            );
+            self.fail(at, Acorn::StrictAssignment(self.token_at(at).into()));
         }
     }
 
@@ -1510,10 +1426,7 @@ impl<'a, 'c> Checks<'a, 'c> {
         }
         if name == known::eval || name == known::arguments {
             if self.is_strict(node) {
-                self.fail(
-                    at,
-                    [b"Binding ", self.token_at(at), b" in strict mode"].concat(),
-                );
+                self.fail(at, Acorn::StrictBinding(self.token_at(at).into()));
             }
         } else if name == known::let_ {
             let is_lexical = match node {
@@ -1533,7 +1446,7 @@ impl<'a, 'c> Checks<'a, 'c> {
                 _ => false,
             };
             if is_lexical {
-                self.fail(at, "let is disallowed as a lexically bound name");
+                self.fail(at, Acorn::LexicalLet);
             }
         }
     }
@@ -1582,7 +1495,7 @@ impl<'a, 'c> Checks<'a, 'c> {
                 && !self.is_strict(Node::Func(func));
             if !allows && func.is_in_tree() {
                 let body = func.body_span().map_or(at, |it| it.start);
-                self.when_read_to(body, |checks| checks.fail(at, "Argument name clash"));
+                self.when_read_to(body, |checks| checks.fail(at, Acorn::DuplicateParameter));
             }
         }
     }
@@ -1631,15 +1544,7 @@ impl<'a, 'c> Checks<'a, 'c> {
     }
 
     fn already_declared(&mut self, at: u32) {
-        self.fail(
-            at,
-            [
-                b"Identifier '",
-                self.token_at(at),
-                b"' has already been declared",
-            ]
-            .concat(),
-        );
+        self.fail(at, Acorn::Redeclared(self.token_at(at).into()));
     }
 
     /// Checks the declarations of one name in `scope`, in source order.

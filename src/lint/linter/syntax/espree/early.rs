@@ -12,6 +12,7 @@ use crate::ast::{
 };
 use crate::language::SourceType;
 use crate::linter::syntax::oxc::{closest, private_name_as_operand};
+use crate::linter::syntax::problem::{Acorn, Problem};
 use crate::linter::syntax::{Stage, SyntaxError};
 use crate::regex;
 use crate::tokens::skip_trivia;
@@ -20,6 +21,7 @@ use crate::utils::ancestor_memo::AncestorMemo;
 use bun_core::strings;
 use bun_sema::bind::Parent;
 use bun_sema::hir::{self, DiagnosticKind, Flags, ModifierKind, rare};
+use bun_sema::oxc_errors::{Loop, Oxc, Similar};
 use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -185,10 +187,7 @@ impl<'a> Checks<'a, '_> {
         }
         for name in names {
             if name.is_string() && has_lone_surrogate(file.slice(name.span())) {
-                self.fail(
-                    name.start(),
-                    "An export name cannot include a lone surrogate.",
-                );
+                self.fail(name.start(), Acorn::LoneSurrogate);
             }
         }
     }
@@ -210,9 +209,8 @@ impl<'a> Checks<'a, '_> {
                 && !target.is_parenthesized()
                 && self.token_at(target.span().start) == b"async"
             {
-                let message = "The left-hand side of a for-of loop may not be 'async'.";
                 match self.is_babel() {
-                    true => self.fail(target.span().start, message),
+                    true => self.fail(target.span().start, Acorn::AsyncBeforeOf),
                     // acorn expects the `=>`.
                     false => self.unexpected(expr.outer_span().start),
                 }
@@ -232,11 +230,10 @@ impl<'a> Checks<'a, '_> {
                 }
             ) && !it.is_parenthesized()
         };
-        let message = "Sequence expressions cannot be directly nested inside JSX";
         for &(id, ..) in file.hir.jsx_expressions {
             let it = Expr::from_raw(file, id.0);
             if is_sequence(it) {
-                self.fail(it.span().start, message);
+                self.fail(it.span().start, Acorn::SequenceInJsx);
             }
         }
         if file.hir.jsx.is_empty() {
@@ -248,7 +245,7 @@ impl<'a> Checks<'a, '_> {
                 && prop.is_jsx_attribute()
                 && let Some(value) = prop.value().filter(|it| is_sequence(*it))
             {
-                self.fail(value.span().start, message);
+                self.fail(value.span().start, Acorn::SequenceInJsx);
             }
         }
     }
@@ -264,8 +261,7 @@ impl<'a> Checks<'a, '_> {
             if let Some(export) = export.filter(|&at| self.token_at(at) == b"export")
                 && self.token_at(self.after_token(export)).starts_with(b"@")
             {
-                let message = "Leading decorators must be attached to a class declaration";
-                self.fail(export, message);
+                self.fail(export, Acorn::LeadingDecorators);
             }
         }
     }
@@ -347,10 +343,8 @@ impl<'a> Checks<'a, '_> {
         match target.kind() {
             ExprKind::Ident(_) => {}
             ExprKind::Dot { .. } | ExprKind::Index { .. } if !target.is_in_optional_chain() => {}
-            _ if target.is_in_optional_chain() => {
-                self.fail(start, "Optional chaining cannot appear in left-hand side")
-            }
-            _ => self.fail(start, "Assigning to rvalue"),
+            _ if target.is_in_optional_chain() => self.fail(start, Acorn::AssignedChain),
+            _ => self.fail(start, Acorn::AssignedRvalue),
         }
     }
 
@@ -367,14 +361,14 @@ impl<'a> Checks<'a, '_> {
             // `parenthesizedAssign`: a pattern can't be parenthesized, and inside a pattern only an identifier or a
             // member access can be.
             ExprKind::Object(_) | ExprKind::Array(_) if target.is_parenthesized() => {
-                self.fail(target.outer_span().start, "Assigning to rvalue");
+                self.fail(target.outer_span().start, Acorn::AssignedRvalue);
             }
             _ if depth > 0 && !is_simple && target.is_parenthesized() => {
-                self.fail(target.outer_span().start, "Assigning to rvalue");
+                self.fail(target.outer_span().start, Acorn::AssignedRvalue);
             }
             // A default is only allowed inside a pattern.
             ExprKind::Assign { .. } if depth == 0 => {
-                self.fail(target.span().start, "Assigning to rvalue")
+                self.fail(target.span().start, Acorn::AssignedRvalue)
             }
             ExprKind::Object(props) => {
                 for prop in props {
@@ -386,19 +380,19 @@ impl<'a> Checks<'a, '_> {
                             let key = prop
                                 .key()
                                 .map_or_else(|| prop.span().start, |it| it.span(self.file).start);
-                            self.fail(key, "Object pattern can't contain getter or setter");
+                            self.fail(key, Acorn::AccessorInPattern);
                         }
                         PropKind::Method => {
                             let function = prop.func().map_or_else(
                                 || value.span().start,
                                 |it| it.span_from_params().start,
                             );
-                            self.fail(function, "Assigning to rvalue");
+                            self.fail(function, Acorn::AssignedRvalue);
                         }
                         PropKind::Spread => {
                             self.to_assignable(value, depth + 1);
                             if matches!(value.kind(), ExprKind::Object(_) | ExprKind::Array(_)) {
-                                self.fail(value.span().start, "Unexpected token");
+                                self.fail(value.span().start, Acorn::Unexpected);
                             }
                             if !self.is_babel() {
                                 self.comma_after_rest(value.outer_span().end);
@@ -418,10 +412,7 @@ impl<'a> Checks<'a, '_> {
             ExprKind::Spread(argument) => {
                 self.to_assignable(argument, depth + 1);
                 if matches!(argument.kind(), ExprKind::Assign { .. }) {
-                    self.fail(
-                        argument.span().start,
-                        "Rest elements cannot have a default value",
-                    );
+                    self.fail(argument.span().start, Acorn::RestDefault);
                 }
                 // Babel recovers from this comma in a pattern that it first parsed as an expression.
                 if !self.is_babel() {
@@ -432,10 +423,7 @@ impl<'a> Checks<'a, '_> {
                 op, target: left, ..
             } => {
                 if op.is_some() {
-                    self.fail(
-                        left.span().end,
-                        "Only '=' operator can be used for specifying default value.",
-                    );
+                    self.fail(left.span().end, Acorn::CompoundDefault);
                 }
                 self.to_assignable(left, depth + 1);
             }
@@ -448,7 +436,7 @@ impl<'a> Checks<'a, '_> {
             // Babel recovers from a trailing comma.
             let next = self.file.text().get(self.after_token(comma) as usize);
             if !self.is_babel() || !matches!(next, Some(b']' | b'}' | b')')) {
-                self.fail(comma, "Comma is not permitted after the rest element");
+                self.fail(comma, Acorn::CommaAfterRest);
             }
         }
     }
@@ -460,7 +448,7 @@ impl<'a> Checks<'a, '_> {
             if let Some(default) = default {
                 let equals = checks.before_token(default.outer_span().start);
                 match checks.is_babel() {
-                    true => checks.fail(equals, "Rest elements cannot have a default value"),
+                    true => checks.fail(equals, Acorn::RestDefault),
                     false => checks.unexpected(equals),
                 }
             }
@@ -495,10 +483,7 @@ impl<'a> Checks<'a, '_> {
                 Some(arrow) => {
                     let noticed = arrow.arrow_span().map_or(raw.end, |it| it.start);
                     self.when_read_to(noticed, |checks| {
-                        checks.fail(
-                            pat.span().start,
-                            "Rest elements cannot have a default value",
-                        )
+                        checks.fail(pat.span().start, Acorn::RestDefault)
                     });
                 }
                 // Babel recovers from `...` errors in an arrow function's parameters.
@@ -579,17 +564,9 @@ impl<'a> Checks<'a, '_> {
             }
             match raw.kind {
                 VarKind::Const => self.unexpected(raw.loc.end),
-                VarKind::Using => {
-                    self.fail(raw.loc.end, "Missing initializer in using declaration")
-                }
-                VarKind::AwaitUsing => self.fail(
-                    raw.loc.end,
-                    "Missing initializer in await using declaration",
-                ),
-                _ => self.fail(
-                    raw.loc.end,
-                    "Complex binding patterns require an initialization value",
-                ),
+                VarKind::Using => self.fail(raw.loc.end, Acorn::UninitializedUsing),
+                VarKind::AwaitUsing => self.fail(raw.loc.end, Acorn::UninitializedAwaitUsing),
+                _ => self.fail(raw.loc.end, Acorn::UninitializedPattern),
             }
         }
         for it in file.stmts_of_kind(StmtTag::Var) {
@@ -630,16 +607,10 @@ impl<'a> Checks<'a, '_> {
                     && matches!(first.pat().kind(), PatKind::Ident(_))
                     && !self.is_strict(Node::Stmt(it));
                 if first.init().is_some() && !is_allowed {
-                    let name = if tag == StmtTag::ForIn {
-                        "for-in"
-                    } else {
-                        "for-of"
-                    };
-                    let message = [
-                        name,
-                        " loop variable declaration may not have an initializer",
-                    ]
-                    .concat();
+                    let message = Acorn::LoopInitializer(match tag {
+                        StmtTag::ForIn => Loop::ForIn,
+                        _ => Loop::ForOf,
+                    });
                     let stage = match tag == StmtTag::ForIn && first.var_kind() != VarKind::Var {
                         true => Stage::Parser,
                         false => Stage::Semantic,
@@ -663,16 +634,12 @@ impl<'a> Checks<'a, '_> {
         let is_at_top_of_script = matches!(it.parent(), Node::File(_))
             && file.language().source_type == SourceType::Script;
         if is_at_top_of_script || matches!(it.parent(), Node::Case(_)) {
-            let message = "Using declaration cannot appear in the top level when source type is `script` or in the bare case statement";
-            self.fail(start, message);
+            self.fail(start, Acorn::TopLevelUsing);
         }
         if let Node::Stmt(parent) = it.parent()
             && matches!(parent.kind(), StmtKind::ForIn { left, .. } if left == it)
         {
-            self.fail(
-                skip_trivia(file.text(), it.span().end),
-                "Using declaration is not allowed in for-in loops",
-            );
+            self.fail(skip_trivia(file.text(), it.span().end), Acorn::UsingInForIn);
         }
         let StmtKind::Var(list) = it.kind() else {
             return;
@@ -683,10 +650,7 @@ impl<'a> Checks<'a, '_> {
             .filter(|it| !matches!(it.kind(), PatKind::Ident(_)))
         {
             match self.is_babel() {
-                true => self.fail(
-                    pattern.span().start,
-                    "Using declaration cannot have destructuring patterns",
-                ),
+                true => self.fail(pattern.span().start, Acorn::UsingPattern),
                 false => self.unexpected(pattern.span().start),
             }
         }
@@ -734,15 +698,12 @@ impl<'a> Checks<'a, '_> {
             _ => false,
         };
         if self.is_babel() && is_lexical {
-            let message = "Lexical declaration cannot appear in a single-statement context";
-            return self.fail(start, message);
+            return self.fail(start, Acorn::LexicalAsBody);
         }
         if self.is_babel() {
             // Babel's other errors for misplaced functions apply only in strict mode or only in sloppy mode.
             if matches!(it.kind(), StmtKind::Fn(func) if func.is_async()) {
-                let message =
-                    "Async functions can only be declared at the top level or inside a block";
-                self.fail(start, message);
+                self.fail(start, Acorn::AsyncFunctionAsBody);
             }
             return;
         }
@@ -766,27 +727,18 @@ impl<'a> Checks<'a, '_> {
                 }
                 Some(VarKind::Const) => self.lexical_as_body(it),
                 Some(_) if self.is_oxc() => self.lexical_as_body(it),
-                Some(_) => self.fail(
-                    start,
-                    "Using declaration is not allowed in single-statement positions",
-                ),
+                Some(_) => self.fail(start, Acorn::UsingAsBody),
             },
             StmtKind::Class(class) if self.is_oxc() => {
                 let head = crate::span::Span::new(start, class.body_span().start);
-                self.report(
-                    SyntaxError::oxc_error(head, "Invalid class declaration")
-                        .help("Classes can only be declared at top level or inside a block")
-                        .stage(Stage::Parser),
-                );
+                self.report(SyntaxError::oxc_error(head, Oxc::ClassAsBody).stage(Stage::Parser));
             }
             StmtKind::Class(_) => self.unexpected(start),
             StmtKind::Fn(func) if self.is_oxc() && (func.is_async() || func.is_generator()) => {
                 let end = func.close_paren().map_or(start, |it| it + 1);
                 let message = match func.is_async() {
-                    true => {
-                        "Async functions can only be declared at the top level or inside a block"
-                    }
-                    false => "Generators can only be declared at the top level or inside a block",
+                    true => Oxc::AsyncFunctionAsBody,
+                    false => Oxc::GeneratorAsBody,
                 };
                 let head = crate::span::Span::new(start, end);
                 self.report(SyntaxError::oxc_error(head, message).stage(Stage::Parser));
@@ -819,18 +771,11 @@ impl<'a> Checks<'a, '_> {
                         _ => false,
                     };
                 if !is_allowed && self.is_oxc() {
-                    let help = match self.is_strict(Node::Stmt(parent)) {
-                        true => {
-                            "In strict mode code, functions can only be declared at top level or inside a block"
-                        }
-                        false => {
-                            "In non-strict mode code, functions can only be declared at top level, inside a block, or as the body of an if statement"
-                        }
+                    let message = match self.is_strict(Node::Stmt(parent)) {
+                        true => Oxc::StrictFunctionAsBody,
+                        false => Oxc::FunctionAsBody,
                     };
-                    self.report(
-                        SyntaxError::oxc_error(it.span(), "Invalid function declaration")
-                            .help(help),
-                    );
+                    self.report(SyntaxError::oxc_error(it.span(), message));
                 } else if !is_allowed {
                     self.unexpected(start);
                 } else if func.is_generator() {
@@ -847,14 +792,10 @@ impl<'a> Checks<'a, '_> {
             return self.unexpected(it.span().start);
         }
         let message = match it.flags().contains(Flags::AMBIENT) {
-            true => "Declaration cannot appear in a single-statement context",
-            false => "Lexical declaration cannot appear in a single-statement context",
+            true => Oxc::DeclarationAsBody,
+            false => Oxc::LexicalAsBody,
         };
-        self.report(
-            SyntaxError::oxc_error(it.span(), message)
-                .help("Wrap this declaration in a block statement")
-                .stage(Stage::Parser),
-        );
+        self.report(SyntaxError::oxc_error(it.span(), message).stage(Stage::Parser));
     }
 
     fn nested_module_syntax(&mut self) {
@@ -878,10 +819,7 @@ impl<'a> Checks<'a, '_> {
                 Parent::None | Parent::File
             );
             if is_module_syntax && is_nested && !self.file.is_in_jsdoc(raw.start) {
-                self.fail(
-                    raw.start,
-                    "'import' and 'export' may only appear at the top level",
-                );
+                self.fail(raw.start, Acorn::NestedModuleSyntax);
             }
         }
     }
@@ -914,13 +852,11 @@ impl<'a> Checks<'a, '_> {
                         true => name.span(),
                         false => operand.span(),
                     };
-                    let message =
-                        "The operand of a 'delete' operator cannot be a private identifier.";
-                    self.report(SyntaxError::oxc_error(label, message));
+                    self.report(SyntaxError::oxc_error(label, Oxc::DeletedPrivateField));
                     continue;
                 }
                 self.when_read_to(it.span().end, |checks| {
-                    checks.fail(it.span().start, "Private fields can not be deleted")
+                    checks.fail(it.span().start, Acorn::DeletedPrivateField)
                 });
             }
         }
@@ -929,8 +865,6 @@ impl<'a> Checks<'a, '_> {
     /// `import.meta` and `new.target` are the only meta properties acorn supports.
     fn meta_properties(&mut self) {
         let file = self.file;
-        let import_message = "The only valid meta property for import is 'import.meta'";
-        let new_message = "The only valid meta property for new is 'new.target'";
         for it in self.exprs_of(ExprTag::ImportCall) {
             let name = self.after_token(self.after_token(it.span().start));
             // Prettier enables these proposals in Babel, which accepts them only as the proposals spell them.
@@ -944,7 +878,7 @@ impl<'a> Checks<'a, '_> {
                 false => it.is_deferred_import_call(),
             };
             if is_rejected {
-                self.fail(name, import_message);
+                self.fail(name, Acorn::ImportMetaProperty);
             }
         }
         // In `import defer * as a from "a"`, acorn reads `defer` as the default import's name.
@@ -961,7 +895,7 @@ impl<'a> Checks<'a, '_> {
                 _ => has_namespace && !has_default,
             };
             if !is_valid || raw.has_named_imports {
-                self.fail(raw.clause_start, "Only `import defer * as x` is valid");
+                self.fail(raw.clause_start, Acorn::DeferredImport);
             }
         }
         for it in file
@@ -984,10 +918,10 @@ impl<'a> Checks<'a, '_> {
             let is_meta = it.code == 17012 && it.args.first().is_some_and(|it| **it == *b"meta");
             match self.token_at(keyword) {
                 b"import" if is_meta && !self.is_babel() => {
-                    self.fail(keyword, "'import.meta' must not contain escaped characters");
+                    self.fail(keyword, Acorn::EscapedImportMeta);
                 }
-                b"import" => self.fail(name, import_message),
-                b"new" => self.fail(name, new_message),
+                b"import" => self.fail(name, Acorn::ImportMetaProperty),
+                b"new" => self.fail(name, Acorn::NewMetaProperty),
                 _ => {}
             }
         }
@@ -999,7 +933,6 @@ impl<'a> Checks<'a, '_> {
         if self.lacks(rare::NEW_TARGET) {
             return;
         }
-        let new_message = "The only valid meta property for new is 'new.target'";
         for it in self.exprs_of(ExprTag::NewTarget) {
             // acorn has three checks for a `new.target` and throws at the first that fails, whatever their offsets.
             let name = self.after_token(self.after_token(it.span().start));
@@ -1008,42 +941,34 @@ impl<'a> Checks<'a, '_> {
                 Some(hir::ExprKind::NewTarget(name)) if file.name(name).bytes() == b"target"
             );
             if !is_target && self.is_oxc() {
-                let message = "The only valid meta property for new is new.target";
-                self.report(SyntaxError::oxc_error(it.span(), message).stage(Stage::Fatal));
+                self.report(
+                    SyntaxError::oxc_error(it.span(), Oxc::NewMetaProperty).stage(Stage::Fatal),
+                );
                 continue;
             }
             if !is_target || self.is_babel() && self.token_at(name) != b"target" {
-                self.fail(name, new_message);
+                self.fail(name, Acorn::NewMetaProperty);
                 continue;
             }
             if self.token_at(name) != b"target" && self.is_oxc() {
-                let message = "Keywords cannot contain escape characters";
                 let name = self.token_span(name);
-                self.report(SyntaxError::oxc_error(name, message).stage(Stage::Parser));
+                self.report(SyntaxError::oxc_error(name, Oxc::EscapedKeyword).stage(Stage::Parser));
                 continue;
             }
             if self.token_at(name) != b"target" {
-                self.fail(
-                    it.span().start,
-                    "'new.target' must not contain escaped characters",
-                );
+                self.fail(it.span().start, Acorn::EscapedNewTarget);
                 continue;
             }
             // `allowNewDotTarget`: in a non-arrow function, a field initializer or a static block.
             let is_allowed = Self::this_scope(&mut self.tops, Node::Expr(it)).is_some();
             // The top level of a CommonJS file is a function.
             if !is_allowed && self.source_type() != SourceType::CommonJs && self.is_oxc() {
-                let help = "new.target is only allowed in constructors, functions, and class field initializers";
                 self.report(
-                    SyntaxError::oxc_error(it.span(), "Unexpected new.target expression")
-                        .help(help)
+                    SyntaxError::oxc_error(it.span(), Oxc::NewTargetOutsideFunction)
                         .stage(Stage::Parser),
                 );
             } else if !is_allowed && self.source_type() != SourceType::CommonJs {
-                self.fail(
-                    it.span().start,
-                    "'new.target' can only be used in functions and class static block",
-                );
+                self.fail(it.span().start, Acorn::NewTargetOutsideFunction);
             }
         }
     }
@@ -1061,15 +986,15 @@ impl<'a> Checks<'a, '_> {
             }
             let is_valid = |flag: &u8| strings::contains_char(b"dgimsuvy", *flag);
             if !flags.iter().all(is_valid) {
-                self.fail(at, "Invalid regular expression flag");
+                self.fail(at, Acorn::InvalidRegexFlag);
             } else if flags
                 .iter()
                 .enumerate()
                 .any(|(i, flag)| flags[i + 1..].iter().any(|it| it == flag))
             {
-                self.fail(at, "Duplicate regular expression flag");
+                self.fail(at, Acorn::DuplicateRegexFlag);
             } else if strings::contains_char(flags, b'u') && strings::contains_char(flags, b'v') {
-                self.fail(at, "Invalid regular expression flag");
+                self.fail(at, Acorn::InvalidRegexFlag);
             } else if let Err(error) = regex::validate_pattern(
                 pattern,
                 regex::Mode::from_flags(flags),
@@ -1077,20 +1002,13 @@ impl<'a> Checks<'a, '_> {
                 &mut regex::Ignore,
             ) {
                 // regexpp words these differently from acorn.
-                let reason = match error.reason() {
+                let message = match error.reason() {
                     reason if reason.starts_with("Duplicated flag") => {
-                        "Duplicate regular expression modifiers"
+                        Acorn::DuplicateRegexModifiers(pattern.into())
                     }
-                    "Invalid empty flags" => "Invalid regular expression modifiers",
-                    reason => reason,
+                    "Invalid empty flags" => Acorn::InvalidRegexModifiers(pattern.into()),
+                    _ => Acorn::InvalidRegex(pattern.into(), error),
                 };
-                let message = [
-                    b"Invalid regular expression: /",
-                    pattern,
-                    b"/: ",
-                    reason.as_bytes(),
-                ]
-                .concat();
                 self.fail(at, message);
             }
         }
@@ -1117,51 +1035,34 @@ impl<'a> Checks<'a, '_> {
             if !flag.is_ascii() {
                 return self.report(SyntaxError::semicolon_after(at));
             }
-            let (message, help) = if !strings::contains_char(b"gimsuydv", *flag) {
-                let message = format!(
-                    "Unexpected flag {} in regular expression literal",
-                    *flag as char
-                );
-                (message, "The allowed flags are `gimsuydv`")
+            let message = if !strings::contains_char(b"gimsuydv", *flag) {
+                Oxc::InvalidRegexFlag(*flag as char)
             } else if strings::contains_char(&flags[..i], *flag) {
-                let message = format!(
-                    "Flag {} is mentioned twice in regular expression literal",
-                    *flag as char
-                );
-                (message, "Remove the duplicated flag here")
+                Oxc::DuplicateRegexFlag(*flag as char)
             } else {
                 continue;
             };
             self.report(
                 SyntaxError::oxc_error(Span::new(at, at + 1), message)
-                    .help(help)
                     .stage(Stage::Parser)
                     .noticed_at(0),
             );
         }
         if self.all.len() > before {
             return self
-                .report(SyntaxError::oxc_error(literal, "Unexpected token").stage(Stage::Fatal));
+                .report(SyntaxError::oxc_error(literal, Oxc::UnexpectedToken).stage(Stage::Fatal));
         }
         let both = strings::index_of_char_usize(flags, b'u')
             .zip(strings::index_of_char_usize(flags, b'v'));
         if let Some((u, v)) = both {
             let second = first_flag + u.max(v) as u32;
             self.report(
-                SyntaxError::oxc_error(
-                    Span::new(second, second + 1),
-                    "Invalid regular expression: Invalid unicode flags combination `u` and `v`",
-                )
-                .help("The `v` flag is a superset of `u`. Use only either of them")
-                .stage(Stage::Parser)
-                .noticed_at(literal.end),
+                SyntaxError::oxc_error(Span::new(second, second + 1), Oxc::RegexFlagCombination)
+                    .stage(Stage::Parser)
+                    .noticed_at(literal.end),
             );
-            let message =
-                "The 'u' and 'v' regular expression flags cannot be enabled at the same time";
             return self.report(
-                SyntaxError::oxc_error(literal, message)
-                    .code(1502)
-                    .help("v flag enables additional syntax over u flag")
+                SyntaxError::oxc_error(literal, Oxc::BothUnicodeFlags)
                     .stage(Stage::Parser)
                     .noticed_at(literal.end),
             );
@@ -1177,13 +1078,12 @@ impl<'a> Checks<'a, '_> {
             return;
         };
         let start = literal.start + 1;
-        let message = format!("Invalid regular expression: {}", regex_error.message);
         let marked = Span::new(start + regex_error.start, start + regex_error.end);
-        let mut error = SyntaxError::oxc_error(marked, message)
-            .help(regex_error.help)
-            .stage(Stage::Parser);
-        if let Some(also) = regex_error.also {
-            error = error.and(Span::new(start + also.0, start + also.1), "");
+        let also = regex_error.also;
+        let mut error =
+            SyntaxError::oxc_error(marked, Problem::OxcRegex(regex_error)).stage(Stage::Parser);
+        if let Some(also) = also {
+            error = error.and(Span::new(start + also.0, start + also.1));
         }
         self.report(error);
     }
@@ -1208,12 +1108,12 @@ impl<'a> Checks<'a, '_> {
             // acorn notices it at the second operator.
             if is_mixed(left) {
                 if let Some(operator) = it.operator_span() {
-                    self.fail(operator.start, "Logical expressions and coalesce expressions cannot be mixed. Wrap either by parentheses");
+                    self.fail(operator.start, Acorn::MixedCoalesce);
                 }
             } else if is_mixed(right)
                 && let Some(operator) = right.operator_span()
             {
-                self.fail(operator.start, "Logical expressions and coalesce expressions cannot be mixed. Wrap either by parentheses");
+                self.fail(operator.start, Acorn::MixedCoalesce);
             }
         }
         for it in self.exprs_of(ExprTag::TaggedTemplate) {
@@ -1225,16 +1125,10 @@ impl<'a> Checks<'a, '_> {
                 self.token_at(skip_trivia(file.text(), tag.outer_span().end)) == b"?.";
             if has_question_dot {
                 let template = self.after_token(skip_trivia(file.text(), tag.outer_span().end));
-                self.fail(
-                    template,
-                    "Optional chaining cannot appear in the tag of tagged template expressions",
-                );
+                self.fail(template, Acorn::TaggedChain);
             } else if tag.is_in_optional_chain() && !tag.is_parenthesized() {
                 let template = skip_trivia(file.text(), tag.outer_span().end);
-                self.fail(
-                    template,
-                    "Optional chaining cannot appear in the tag of tagged template expressions",
-                );
+                self.fail(template, Acorn::TaggedChain);
             }
         }
     }
@@ -1263,7 +1157,7 @@ impl<'a> Checks<'a, '_> {
                     && matches!(outer.kind(), ExprKind::New(call) if call.callee() == callee)
                 {
                     match self.is_babel() {
-                        true => self.fail(it.span().start, "Cannot use new with import"),
+                        true => self.fail(it.span().start, Acorn::NewImport),
                         false => self.unexpected(self.after_token(it.span().start)),
                     }
                 }
@@ -1278,10 +1172,7 @@ impl<'a> Checks<'a, '_> {
                 self.unexpected(self.after_token(self.after_token(it.span().start)));
             }
             if self.is_babel() && !matches!(provided.len(), 1 | 2) {
-                self.fail(
-                    it.span().start,
-                    "`import()` requires exactly one or two arguments",
-                );
+                self.fail(it.span().start, Acorn::ImportArguments);
             }
             if let Some(spread) = provided
                 .iter()
@@ -1289,7 +1180,7 @@ impl<'a> Checks<'a, '_> {
                 .find(|it| matches!(it.kind(), ExprKind::Spread(_)))
             {
                 match self.is_babel() {
-                    true => self.fail(spread.span().start, "`...` is not allowed in `import()`"),
+                    true => self.fail(spread.span().start, Acorn::SpreadInImport),
                     false => self.unexpected(spread.span().start),
                 }
             }
@@ -1306,14 +1197,14 @@ impl<'a> Checks<'a, '_> {
                 continue;
             };
             if let Some(second) = cases.iter().filter(|it| it.is_default()).nth(1) {
-                self.fail(second.span().start, "Multiple default clauses");
+                self.fail(second.span().start, Acorn::SecondDefaultClause);
             }
         }
         for it in file.stmts_of_kind(StmtTag::Throw) {
             if matches!(it.kind(), StmtKind::Throw(thrown) if thrown.is_missing()) {
                 self.fail(
                     it.span().start + "throw".len() as u32,
-                    "Illegal newline after throw",
+                    Acorn::LineBreakAfterThrow,
                 );
             }
         }
@@ -1335,14 +1226,13 @@ impl<'a> Checks<'a, '_> {
             let params = it.params();
             let wrong = match it.kind() {
                 FnKind::Getter if !params.is_empty() => {
-                    Some((it.span_from_params().start, "getter should have no params"))
+                    Some((it.span_from_params().start, Acorn::GetterParameters))
                 }
-                FnKind::Setter if params.len() != 1 => Some((
-                    it.span_from_params().start,
-                    "setter should have exactly one param",
-                )),
+                FnKind::Setter if params.len() != 1 => {
+                    Some((it.span_from_params().start, Acorn::SetterParameters))
+                }
                 FnKind::Setter => (params.first().filter(|it| it.is_rest()))
-                    .map(|it| (it.span().start, "Setter cannot use rest params")),
+                    .map(|it| (it.span().start, Acorn::SetterRest)),
                 _ => None,
             };
             if self.is_oxc()
@@ -1351,27 +1241,13 @@ impl<'a> Checks<'a, '_> {
             {
                 self.report(
                     match (it.kind(), params.len()) {
-                        (FnKind::Getter, _) => {
-                            let message = "A 'get' accessor must not have any formal parameters.";
-                            SyntaxError::oxc_error(list, message)
-                                .help("Remove these parameters here")
-                        }
+                        (FnKind::Getter, _) => SyntaxError::oxc_error(list, Oxc::GetterParameters),
                         (_, 1) => {
                             let rest = params.first().map_or(list, |it| it.span());
-                            SyntaxError::oxc_error(
-                                rest,
-                                "A 'set' accessor cannot have rest parameter.",
-                            )
+                            SyntaxError::oxc_error(rest, Oxc::SetterRest)
                         }
-                        (_, count) => {
-                            let message = "A 'set' accessor must have exactly one parameter.";
-                            SyntaxError::oxc_error(list, message)
-                                .code(1049)
-                                .help(match count {
-                                    0 => "Add a parameter here",
-                                    _ => "Remove parameters except the first one here",
-                                })
-                        }
+                        (_, 0) => SyntaxError::oxc_error(list, Oxc::SetterWithoutParameter),
+                        _ => SyntaxError::oxc_error(list, Oxc::SetterParameters),
                     }
                     .stage(Stage::Parser),
                 );
@@ -1393,14 +1269,16 @@ impl<'a> Checks<'a, '_> {
                     .find(|it| it.directive() == Some(b"use strict"))
             });
             let has_directive = directive.is_some();
-            let message =
-                "Illegal 'use strict' directive in function with non-simple parameter list";
             if let (true, Some(directive)) = (self.is_oxc(), directive) {
-                let help = "Wrap this function with an IIFE with a 'use strict' directive that returns this function";
-                self.report(SyntaxError::oxc_error(directive.span(), message).help(help));
+                self.report(SyntaxError::oxc_error(
+                    directive.span(),
+                    Oxc::IllegalUseStrict,
+                ));
             } else if has_directive {
                 let body = it.body_span().map_or(0, |it| it.start);
-                self.when_read_to(body, |checks| checks.fail(it.estree_span().start, message));
+                self.when_read_to(body, |checks| {
+                    checks.fail(it.estree_span().start, Acorn::IllegalUseStrict)
+                });
             }
         }
     }
@@ -1411,11 +1289,11 @@ impl<'a> Checks<'a, '_> {
         if self.lacks(rare::SUSPENDS_IN_PARAMETERS) {
             return;
         }
-        let words = [
-            (ExprTag::Yield, "Yield", "yield"),
-            (ExprTag::Await, "Await", "await"),
+        let messages = [
+            (ExprTag::Yield, Acorn::YieldDefault, Oxc::YieldInParameter),
+            (ExprTag::Await, Acorn::AwaitDefault, Oxc::AwaitInParameter),
         ];
-        for (tag, acorn_word, word) in words {
+        for (tag, acorn, oxc) in messages {
             for it in self.exprs_of(tag) {
                 // For oxc, neither `this` nor an index signature's key is a formal parameter, and a signature inside a
                 // parameter's type is still part of that parameter.
@@ -1437,16 +1315,8 @@ impl<'a> Checks<'a, '_> {
                 }
                 let span = it.span();
                 match for_oxc {
-                    true => {
-                        let message = format!("{word} expression not allowed in formal parameter");
-                        self.report(
-                            SyntaxError::oxc_error(span, message.clone()).label_text(message),
-                        );
-                    }
-                    false => {
-                        let message = format!("{acorn_word} expression cannot be a default value");
-                        self.fail(span.start, message);
-                    }
+                    true => self.report(SyntaxError::oxc_error(span, oxc.clone())),
+                    false => self.fail(span.start, acorn.clone()),
                 }
             }
         }
@@ -1486,9 +1356,11 @@ impl<'a> Checks<'a, '_> {
             if is_in_block(Node::Expr(it)) {
                 let start = it.span().start;
                 let keyword = crate::span::Span::new(start, start + 5);
-                let message = "Cannot use await in class static initialization block";
                 // oxc reports it after it has parsed the operand.
-                self.report(SyntaxError::oxc_error(keyword, message).noticed_at(it.span().end));
+                self.report(
+                    SyntaxError::oxc_error(keyword, Oxc::AwaitInStaticBlock)
+                        .noticed_at(it.span().end),
+                );
             }
         }
         for it in self.file.stmts_of_kind(StmtTag::Var) {
@@ -1496,8 +1368,7 @@ impl<'a> Checks<'a, '_> {
             if first.is_some_and(|it| it.var_kind() == VarKind::AwaitUsing)
                 && is_in_block(Node::Stmt(it))
             {
-                let message = b"Cannot use 'await using' in class static initialization block";
-                self.fail_for(it.span(), message.to_vec());
+                self.fail_for(it.span(), Oxc::AwaitUsingInStaticBlock.into());
             }
         }
     }
@@ -1543,22 +1414,20 @@ impl<'a> Checks<'a, '_> {
                 }
                 _ => None,
             };
-            let outside_constructor = "Super calls are not permitted outside constructors or in nested functions inside constructors.";
             if !allows_super && self.is_oxc() {
                 self.report(match call {
-                    Some(call) => SyntaxError::oxc_error(call.span(), outside_constructor).code(2337),
-                    None => SyntaxError::oxc_error(
-                        it.span(),
-                        "'super' can only be referenced in members of derived classes or object literal expressions.",
-                    ),
+                    Some(call) => {
+                        SyntaxError::oxc_error(call.span(), Oxc::SuperCallOutsideConstructor)
+                    }
+                    None => SyntaxError::oxc_error(it.span(), Oxc::SuperOutsideMethod),
                 });
                 continue;
             }
             if !allows_super {
                 match self.is_babel() && scope.is_some() {
                     // Prettier has Babel allow `super` at the top level, so only report it inside a function or field.
-                    true => self.fail(start, "super() call outside constructor of a subclass"),
-                    false => self.fail(start, "'super' keyword outside a method"),
+                    true => self.fail(start, Acorn::SuperCallOutsideConstructor),
+                    false => self.fail(start, Acorn::SuperOutsideMethod),
                 }
                 continue;
             }
@@ -1587,17 +1456,13 @@ impl<'a> Checks<'a, '_> {
             if let (true, Some(call), false) = (self.is_oxc(), call, is_in_constructor_of_subclass)
             {
                 self.report(match class_of_constructor {
-                    Some(class) => {
-                        let message = "'super' can only be referenced in a derived class.";
-                        SyntaxError::oxc_error(it.span(), message)
-                            .and(class.estree_span(), "class does not have `extends`")
-                            .help("either remove this super, or extend the class")
-                            .noticed_at(start)
-                    }
-                    None => SyntaxError::oxc_error(call.span(), outside_constructor).code(2337),
+                    Some(class) => SyntaxError::oxc_error(it.span(), Oxc::SuperCallInBaseClass)
+                        .and(class.estree_span())
+                        .noticed_at(start),
+                    None => SyntaxError::oxc_error(call.span(), Oxc::SuperCallOutsideConstructor),
                 });
             } else if is_called && !is_in_constructor_of_subclass {
-                self.fail(start, "super() call outside constructor of a subclass");
+                self.fail(start, Acorn::SuperCallOutsideConstructor);
             }
         }
     }
@@ -1639,14 +1504,6 @@ impl<'a> Checks<'a, '_> {
                 }
             })
         };
-        let undeclared = |name: &[u8]| {
-            [
-                b"Private field '",
-                name,
-                b"' must be declared in an enclosing class",
-            ]
-            .concat()
-        };
         for it in self.exprs_of(ExprTag::Dot) {
             let ExprKind::Dot { name, .. } = it.kind() else {
                 continue;
@@ -1657,13 +1514,11 @@ impl<'a> Checks<'a, '_> {
             if matches!(it.kind(), ExprKind::Dot { obj, .. } if matches!(obj.kind(), ExprKind::Super))
             {
                 match self.parser {
-                    Emulated::Babel => {
-                        self.fail(name.start(), "Private fields can't be accessed on super")
-                    }
+                    Emulated::Babel => self.fail(name.start(), Acorn::PrivateFieldOnSuper),
                     Emulated::Oxc(_) => {
-                        let message = "Private fields cannot be accessed on super";
                         self.report(
-                            SyntaxError::oxc_error(it.span(), message).stage(Stage::Parser),
+                            SyntaxError::oxc_error(it.span(), Oxc::PrivateFieldOnSuper)
+                                .stage(Stage::Parser),
                         );
                     }
                     Emulated::Acorn { .. } => self.unexpected(name.start()),
@@ -1680,23 +1535,22 @@ impl<'a> Checks<'a, '_> {
                     })
                     .last();
                 if self.is_oxc() && outermost.is_none() {
-                    let message = [
-                        b"Private identifier '",
-                        name.bytes(),
-                        b"' is not allowed outside class bodies",
-                    ];
-                    self.report(SyntaxError::oxc_error(name.span(), message.concat()));
+                    let message = Oxc::PrivateNameOutsideClass(name.bytes().into());
+                    self.report(SyntaxError::oxc_error(name.span(), message));
                     continue;
                 }
                 if self.is_oxc() {
-                    let error = SyntaxError::oxc_error(name.span(), undeclared(name.bytes()));
-                    let help = self.similar_private_name_help(Node::Expr(it), name.bytes());
-                    self.report(error.help(help));
+                    let similar = self.similar_private_name(Node::Expr(it), name.bytes());
+                    let message = Oxc::UndeclaredPrivateField(name.bytes().into(), similar);
+                    self.report(SyntaxError::oxc_error(name.span(), message));
                     continue;
                 }
                 let noticed = outermost.map_or(0, |it| it.span().end);
                 self.when_read_to(noticed, |checks| {
-                    checks.fail(name.start(), undeclared(name.bytes()))
+                    checks.fail(
+                        name.start(),
+                        Acorn::UndeclaredPrivateField(name.bytes().into()),
+                    )
                 });
             }
         }
@@ -1720,28 +1574,27 @@ impl<'a> Checks<'a, '_> {
                     matches!(outer, Node::Class(_)) && matches!(from, Node::Member(_))
                 });
                 if is_oxc && !is_in_class_body {
-                    let message = [
-                        b"Private identifier '",
-                        name.bytes(),
-                        b"' is not allowed outside class bodies",
-                    ];
-                    self.report(SyntaxError::oxc_error(it.span(), message.concat()));
+                    let message = Oxc::PrivateNameOutsideClass(name.bytes().into());
+                    self.report(SyntaxError::oxc_error(it.span(), message));
                     continue;
                 }
                 if is_oxc {
-                    let error = SyntaxError::oxc_error(it.span(), undeclared(name.bytes()));
-                    let help = self.similar_private_name_help(Node::Expr(it), name.bytes());
-                    self.report(error.help(help));
+                    let similar = self.similar_private_name(Node::Expr(it), name.bytes());
+                    let message = Oxc::UndeclaredPrivateField(name.bytes().into(), similar);
+                    self.report(SyntaxError::oxc_error(it.span(), message));
                     continue;
                 }
-                self.fail(it.span().start, undeclared(name.bytes()));
+                self.fail(
+                    it.span().start,
+                    Acorn::UndeclaredPrivateField(name.bytes().into()),
+                );
             }
         }
     }
 
-    /// For oxc: "Did you mean '#a'?", if a class enclosing `node` declares a private name similar to `name`. On a tie,
+    /// For oxc: a private name similar to `name` that a class enclosing `node` declares. On a tie,
     /// the inner class wins, then the earlier member.
-    fn similar_private_name_help(&mut self, node: Node<'a>, name: &[u8]) -> String {
+    fn similar_private_name(&mut self, node: Node<'a>, name: &[u8]) -> Option<Similar> {
         let mut inside = node;
         let classes = self.tops.outward(node).filter_map(|outer| {
             let from = std::mem::replace(&mut inside, outer);
@@ -1759,10 +1612,7 @@ impl<'a> Checks<'a, '_> {
                     _ => None,
                 })
         });
-        match closest(name, declared) {
-            Some(it) => format!("Did you mean '{}'?", bstr::BStr::new(it)),
-            None => String::new(),
-        }
+        closest(name, declared).map(|it| Similar(it.into()))
     }
 
     /// `parseClass`, `parseClassElement`
@@ -1800,21 +1650,16 @@ impl<'a> Checks<'a, '_> {
                     match (is_oxc, constructors) {
                         (true, 1) => first_constructor = self.token_span(name),
                         (true, 2) => {
-                            let message = "Multiple constructor implementations are not allowed.";
                             let again = self.token_span(name);
                             self.report(
-                                SyntaxError::oxc_error(first_constructor, message)
-                                    .label_text("constructor has already been declared here")
-                                    .and(again, "it cannot be redeclared here"),
+                                SyntaxError::oxc_error(first_constructor, Oxc::SecondConstructor)
+                                    .and(again),
                             );
                         }
                         _ => {}
                     }
                     if has_constructor && !is_oxc {
-                        self.fail(
-                            member.span().start,
-                            "Duplicate constructor in the same class",
-                        );
+                        self.fail(member.span().start, Acorn::SecondConstructor);
                     }
                     has_constructor = true;
                 }
@@ -1840,25 +1685,15 @@ impl<'a> Checks<'a, '_> {
                         if let (true, false, Some((first, was_static))) = (is_oxc, completes, first)
                         {
                             let again = key.span(file);
-                            let mut error =
-                                self.redeclared("Identifier", name.bytes(), first, again);
-                            if was_static != member.is_static() && !file.is_javascript() {
-                                error.message = [
-                                    b"Duplicate identifier `",
-                                    name.bytes(),
-                                    b"`. Static and instance elements cannot share the same private name.",
-                                ]
-                                .concat();
-                                error = error.code(2804);
-                            }
+                            let message =
+                                match was_static != member.is_static() && !file.is_javascript() {
+                                    true => Oxc::StaticAndInstanceName(name.bytes().into()),
+                                    false => Oxc::Redeclared(name.bytes().into()),
+                                };
+                            let error = SyntaxError::oxc_error(first, message).and(again);
                             self.report(error.noticed_at(u32::MAX));
                         } else if !completes {
-                            let message = [
-                                b"Identifier '",
-                                name.bytes(),
-                                b"' has already been declared",
-                            ]
-                            .concat();
+                            let message = Acorn::RedeclaredPrivateName(name.bytes().into());
                             self.fail(key.span(file).start, message);
                         }
                     }
@@ -1879,15 +1714,15 @@ impl<'a> Checks<'a, '_> {
             }
             if member.is_constructor() && self.is_oxc() {
                 if func.is_async() {
-                    self.fail(keyword.start(), "Constructor can't be an async method");
+                    self.fail(keyword.start(), Acorn::AsyncConstructor);
                 }
                 if func.is_generator() {
-                    self.fail(keyword.start(), "Constructor can't be a generator");
+                    self.fail(keyword.start(), Acorn::GeneratorConstructor);
                 }
             } else if member.is_constructor() && func.is_generator() {
-                self.fail(keyword.start(), "Constructor can't be a generator");
+                self.fail(keyword.start(), Acorn::GeneratorConstructor);
             } else if member.is_constructor() && func.is_async() {
-                self.fail(keyword.start(), "Constructor can't be an async method");
+                self.fail(keyword.start(), Acorn::AsyncConstructor);
             }
             return;
         };
@@ -1898,39 +1733,33 @@ impl<'a> Checks<'a, '_> {
         // oxc checks an `accessor`'s name only if it's private.
         let skips_name_check = self.is_oxc() && member.flags().contains(Flags::ACCESSOR);
         if matches!(key.kind(), KeyKind::Private(name) if name.is("#constructor")) {
-            self.fail(start, "Classes can't have an element named '#constructor'");
+            self.fail(start, Acorn::PrivateConstructor);
         } else if skips_name_check || is_declared && !(is_field && is_named("constructor")) {
             // Its name isn't checked.
         } else if is_field && is_named("constructor") {
-            self.fail(start, "Classes can't have a field named 'constructor'");
+            self.fail(start, Acorn::ConstructorField);
         } else if self.is_oxc() && member.is_static() && is_named("prototype") {
-            self.fail(
-                start,
-                "Classes may not have a static property named 'prototype'",
-            );
+            self.fail(start, Oxc::StaticPrototype);
         } else if is_field && member.is_static() && is_named("prototype") {
-            self.fail(start, "Classes can't have a static field named 'prototype'");
+            self.fail(start, Acorn::StaticPrototypeField);
         } else if !is_field && member.is_static() && is_named("prototype") {
-            self.fail(
-                start,
-                "Classes may not have a static property named prototype",
-            );
+            self.fail(start, Acorn::StaticPrototype);
         } else if member.is_static() || !is_named("constructor") {
             // Not a constructor.
         } else if matches!(member.kind(), MemberKind::Getter | MemberKind::Setter) {
-            self.fail(start, "Constructor can't have get/set modifier");
+            self.fail(start, Acorn::AccessorConstructor);
         } else if self.is_oxc() {
             // oxc reports both errors for `async *constructor() {}`.
             if member.func().is_some_and(Func::is_async) {
-                self.fail(start, "Constructor can't be an async method");
+                self.fail(start, Acorn::AsyncConstructor);
             }
             if member.func().is_some_and(Func::is_generator) {
-                self.fail(start, "Constructor can't be a generator");
+                self.fail(start, Acorn::GeneratorConstructor);
             }
         } else if member.func().is_some_and(Func::is_generator) {
-            self.fail(start, "Constructor can't be a generator");
+            self.fail(start, Acorn::GeneratorConstructor);
         } else if member.func().is_some_and(Func::is_async) {
-            self.fail(start, "Constructor can't be an async method");
+            self.fail(start, Acorn::AsyncConstructor);
         }
     }
 
@@ -1957,16 +1786,10 @@ impl<'a> Checks<'a, '_> {
             match enclosing {
                 Some(Node::Func(func)) if func.is_async() => {}
                 Some(Node::Func(func)) if func.kind() == FnKind::StaticBlock => {
-                    self.fail(
-                        start,
-                        "Cannot use await in class static initialization block",
-                    );
+                    self.fail(start, Acorn::AwaitInStaticBlock);
                 }
                 None if is_module => {}
-                _ if is_module => self.fail(
-                    start,
-                    "Cannot use keyword 'await' outside an async function",
-                ),
+                _ if is_module => self.fail(start, Acorn::AwaitOutsideAsync),
                 // After an identifier, these characters continue the expression.
                 _ if matches!(
                     self.token_at(operand.outer_span().start).first(),
@@ -1994,7 +1817,7 @@ impl<'a> Checks<'a, '_> {
                 continue;
             }
             if self.is_babel() {
-                self.fail(arrow.start, "No line break is allowed before '=>'");
+                self.fail(arrow.start, Acorn::LineBreakBeforeArrow);
                 continue;
             }
             // Empty parentheses can only be an arrow function's parameters, so acorn fails at the `)`.
@@ -2018,13 +1841,9 @@ impl<'a> Checks<'a, '_> {
         let is_oxc = self.is_oxc();
         let is_private_name = |at: u32| is_oxc && file.text().get(at as usize) == Some(&b'#');
         let private_key = |at: u32, name: &[u8]| {
-            let message = [
-                b"Private identifier '",
-                name,
-                b"' is not allowed in property names",
-            ];
+            let message = Oxc::PrivateNameAsKey(name.into());
             let key = crate::span::Span::new(at, at + name.len() as u32);
-            SyntaxError::oxc_error(key, message.concat()).stage(Stage::Parser)
+            SyntaxError::oxc_error(key, message).stage(Stage::Parser)
         };
         for (i, raw) in file.hir.props.iter().enumerate() {
             let is_default = raw.kind == PropKind::Shorthand
@@ -2059,23 +1878,16 @@ impl<'a> Checks<'a, '_> {
                 && !object.is_assignment_target()
             {
                 if let (true, Some(value)) = (self.is_oxc(), prop.value()) {
-                    let help = "Did you mean to use a ':'? An '=' can only follow a property name when the containing object literal is part of a destructuring pattern.";
                     self.report(
-                        SyntaxError::oxc_error(
-                            value.span(),
-                            "Invalid assignment in object literal",
-                        )
-                        .help(help)
-                        .stage(Stage::Parser)
-                        .noticed_at(u32::MAX),
+                        SyntaxError::oxc_error(value.span(), Oxc::ShorthandInitializer)
+                            .stage(Stage::Parser)
+                            .noticed_at(u32::MAX),
                     );
                     continue;
                 }
                 let equals = skip_trivia(file.text(), target.span().end);
-                let message =
-                    "Shorthand property assignments are valid only in destructuring patterns";
                 self.when_read_to(object.outer_span().end, |checks| {
-                    checks.fail(equals, message)
+                    checks.fail(equals, Acorn::ShorthandInitializer)
                 });
             }
             let is_proto = |it: Prop<'a>| {
@@ -2096,11 +1908,11 @@ impl<'a> Checks<'a, '_> {
                 let keys =
                     first.and_then(|it| Some((it.key()?.span(file), prop.key()?.span(file))));
                 if let (true, Some((first, again))) = (self.is_oxc(), keys) {
-                    let error = self.redeclared("Identifier", b"__proto__", first, again);
+                    let error = SyntaxError::redeclared(b"__proto__", first, again);
                     self.report(error);
                 } else if first.is_some() {
                     self.when_read_to(object.outer_span().end, |checks| {
-                        checks.fail(raw.pos, "Redefinition of __proto__ property")
+                        checks.fail(raw.pos, Acorn::SecondProto)
                     });
                 }
             }
@@ -2156,15 +1968,13 @@ impl<'a> Checks<'a, '_> {
                             continue;
                         }
                         if local.is_string() {
-                            let message = "A string literal cannot be used as an exported binding without `from`.";
                             self.when_read_to(it.span().end, |checks| {
-                                checks.fail(local.start(), message)
+                                checks.fail(local.start(), Acorn::ExportedString)
                             });
                         } else if !self.is_babel()
                             && file.top_level_scope().get_name(local.name()).is_none()
                         {
-                            let message =
-                                [b"Export '", local.bytes(), b"' is not defined"].concat();
+                            let message = Acorn::UndefinedExport(local.bytes().into());
                             self.when_read_to(file.text().len() as u32, |checks| {
                                 checks.fail(local.start(), message)
                             });
@@ -2197,7 +2007,7 @@ impl<'a> Checks<'a, '_> {
         crate::utils::sort::sort_unstable(&mut exported);
         for (first, second) in exported.iter().zip(exported.iter().skip(1)) {
             if first.0 == second.0 {
-                self.fail(second.1, [b"Duplicate export '", second.0, b"'"].concat());
+                self.fail(second.1, Acorn::DuplicateExport(second.0.into()));
             }
         }
     }
@@ -2243,8 +2053,8 @@ impl<'a> Checks<'a, '_> {
                     self.fail(
                         it.span().start,
                         match jump {
-                            Jump::Break => "Unsyntactic break",
-                            Jump::Continue => "Unsyntactic continue",
+                            Jump::Break => Acorn::MisplacedBreak,
+                            Jump::Continue => Acorn::MisplacedContinue,
                         },
                     );
                 }
@@ -2255,17 +2065,11 @@ impl<'a> Checks<'a, '_> {
     /// oxc's error for a `break` or `continue` without a target.
     fn oxc_jump_error(&mut self, it: Stmt<'a>, jump: Jump) {
         let Some(label) = it.label() else {
-            let (message, help) = match jump {
-                Jump::Break => (
-                    "Illegal break statement",
-                    "A `break` statement can only be used within an enclosing iteration or switch statement.",
-                ),
-                Jump::Continue => (
-                    "Illegal continue statement: no surrounding iteration statement",
-                    "A `continue` statement can only be used within an enclosing `for`, `while` or `do while` ",
-                ),
+            let message = match jump {
+                Jump::Break => Oxc::MisplacedBreak,
+                Jump::Continue => Oxc::MisplacedContinue,
             };
-            return self.report(SyntaxError::oxc_error(it.span(), message).help(help));
+            return self.report(SyntaxError::oxc_error(it.span(), message));
         };
         let mut crosses_function = false;
         let target = Node::Stmt(it).ancestors().find_map(|outer| match outer {
@@ -2279,16 +2083,13 @@ impl<'a> Checks<'a, '_> {
             _ => None,
         });
         self.report(match target {
-            None => SyntaxError::oxc_error(label.span(), "Use of undefined label"),
+            None => SyntaxError::oxc_error(label.span(), Oxc::UndefinedLabel),
             Some(_) if crosses_function => {
-                SyntaxError::oxc_error(label.span(), "Jump target cannot cross function boundary.")
+                SyntaxError::oxc_error(label.span(), Oxc::JumpOutOfFunction)
             }
-            Some(target) => SyntaxError::oxc_error(
-                target.span(),
-                "A `continue` statement can only jump to a label of an enclosing `for`, `while` or `do while` statement.",
-            )
-            .label_text("This is an non-iteration statement")
-            .and(label.span(), "for this label"),
+            Some(target) => {
+                SyntaxError::oxc_error(target.span(), Oxc::ContinueToNonLoop).and(label.span())
+            }
         });
     }
 
@@ -2339,12 +2140,14 @@ impl<'a> Checks<'a, '_> {
                     self.token_span(first.span().start),
                     self.token_span(it.span().start),
                 );
-                let error = self.redeclared("Label", label.bytes(), first, again);
+                let error =
+                    SyntaxError::oxc_error(first, Oxc::RedeclaredLabel(label.bytes().into()))
+                        .and(again);
                 self.report(error);
             } else {
                 self.fail(
                     it.span().start,
-                    [b"Label '", label.bytes(), b"' is already declared"].concat(),
+                    Acorn::RedeclaredLabel(label.bytes().into()),
                 );
             }
         }

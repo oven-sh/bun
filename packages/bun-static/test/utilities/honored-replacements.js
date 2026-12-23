@@ -42,6 +42,9 @@ log(await calls(EventTarget.prototype, "addEventListener", () => once(new EventT
 log(await calls(EventTarget.prototype, "addEventListener", () => addAbortListener(signal, () => {})));
 log(await calls(EventTarget.prototype, "addEventListener", () => sleep(1, 0, { signal })));
 log(await calls(Promise.prototype, "then", () => callbackify(async () => {})(() => {})));
+log(
+  await calls(Set.prototype, Symbol.iterator, () => new Headers(map).forEach(Array.from.bind(Array, set, undefined))),
+);
 const hostnameOf = () => urlToHttpOptions(new URL("http://a/")).hostname;
 log(await replacing(URL.prototype, "hostname", () => () => "replaced", hostnameOf));
 checkpoint();

@@ -189,7 +189,7 @@ function readerOf(fn: Fn, { isSystem, outline }: Part) {
   let top = fn.node;
   while (top.parent?.parent) top = top.parent;
   const name: string = (top.id ?? top.declarations?.[0].id)?.name ?? "";
-  if (name.endsWith("ForCaller")) return OF_PROGRAM;
+  if (name.endsWith("ForCaller") || fn.node.id?.name.endsWith("ForCaller")) return OF_PROGRAM;
   if (!isSystem) {
     const isOfLoader = name.startsWith("__") && loaderDeclarations().has(name) && outline.variables.has("__addModule");
     return isOfLoader ? FOR_NATIVE : OF_PROGRAM;

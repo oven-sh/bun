@@ -129,5 +129,18 @@ LL |     Failure { message: format!("cannot open {path}"), path }
    |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    = help: match on the variant of the error
 
-warning: 10 warnings emitted
+warning: this tells a failure apart by its text
+  --> $DIR/message_matched.rs:102:8
+   |
+LL |     Ok(text.starts_with("cannot"))
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: a text that gets here
+  --> $DIR/message_matched.rs:97:20
+   |
+LL |     Logged { text: format!("cannot open {path}") }
+   |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: match on the variant of the error
+
+warning: 11 warnings emitted
 

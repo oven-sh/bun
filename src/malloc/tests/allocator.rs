@@ -603,6 +603,30 @@ fn a_huge_block_grows_and_shrinks_where_it_is() {
     });
 }
 
+/// Rust takes the padding of a struct for never written, and the main heap reads a freed block before it clears it.
+#[test]
+fn a_zeroed_block_holds_zeros_where_structs_with_padding_were() {
+    const SLICE: usize = 64 * KIB;
+    // Miri's stand-in for what a freed block holds goes by the address, so these end on a slice of each kind.
+    for size in [16, 17, 18].map(|slices| slices * SLICE) {
+        let padded = mi_malloc(size).cast::<(u8, u64)>();
+        let units =
+            (padded.addr().next_multiple_of(4 * KIB)..padded.addr() + size).step_by(4 * KIB);
+        // SAFETY: the block has that many bytes, and each unit of 4 KiB begins in it. That is where the heap reads first.
+        unsafe {
+            padded.cast::<u8>().write_bytes(0xaa, size);
+            units.for_each(|unit| padded.with_addr(unit).write((1, 2)));
+        }
+        free(padded.cast());
+        let zeroed = mi_zalloc(size).cast::<u8>();
+        // Natively, another test may have taken the slices in between.
+        assert!(!cfg!(miri) || zeroed.addr() / SLICE == padded.addr() / SLICE);
+        // SAFETY: the block has that many bytes, and all of them are initialized.
+        assert!(unsafe { core::slice::from_raw_parts(zeroed, size) } == vec![0; size]);
+        free(zeroed.cast());
+    }
+}
+
 #[test]
 fn knows_its_own_memory() {
     let other = Box::new(0u8);

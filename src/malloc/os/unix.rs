@@ -531,14 +531,18 @@ pub(crate) fn resident_units(start: usize, count: usize, unit: usize) -> u64 {
 /// It times a read of each, to tell a page fault without `mincore`.
 ///
 /// # Safety
-/// The range must be whole system pages that are readable and the caller's.
+/// The range must be whole system pages that are writable and the caller's, with contents that nothing needs.
 pub(crate) unsafe fn absent_tail(start: usize, count: usize, unit: usize) -> usize {
     const FASTEST_FAULT_NS: u64 = 200;
-    if !cfg!(all(target_os = "linux", not(miri))) {
+    if !cfg!(target_os = "linux") {
         return 0;
     }
     // SAFETY: caller contract.
-    let is_zero = |index: &usize| unsafe { at::<u64>(start + index * unit).read_volatile() == 0 };
+    let is_zero = |index: &usize| unsafe {
+        let word = start + index * unit;
+        super::settle(word, size_of::<u64>());
+        at::<u64>(word).read_volatile() == 0
+    };
     let before = nanoseconds();
     let zeros = (0..count).rev().take_while(is_zero).count();
     if zeros == 0 {

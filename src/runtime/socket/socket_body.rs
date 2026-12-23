@@ -1564,7 +1564,7 @@ impl<const SSL: bool> NewSocket<SSL> {
     #[must_use]
     pub(crate) fn detach_for_reconnect(&self) -> bool {
         debug_assert!(!self.flags.get().contains(Flags::BYPASS_TLS));
-        if self.flags.get().contains(Flags::HELD_BY_SERVER) {
+        if (self.flags.get()).intersects(Flags::HELD_BY_SERVER | Flags::OVER_STREAM) {
             return false;
         }
         let old = self.socket.get();
@@ -2671,6 +2671,18 @@ impl<const SSL: bool> NewSocket<SSL> {
         }
     }
 
+    /// Whether one send can both run script and leave bytes unsent. A transport that runs script takes a whole write of
+    /// up to `i32::MAX` bytes or closes the socket, except during a handshake.
+    fn send_can_leave_a_tail_after_script(&self, len: usize) -> bool {
+        let socket = self.socket.get();
+        socket.write_runs_js()
+            && (len > i32::MAX as usize
+                || socket.ssl().is_some_and(|ssl| {
+                    // SAFETY: the socket has just given it out, and nothing has run since.
+                    boringssl_sys::SSL_is_init_finished(unsafe { &*ssl }) == 0
+                }))
+    }
+
     /// Sends the queue. Returns the errno of a send that failed for good, which drops the queue.
     fn send_queue(&self, record: fn(&mut PendingWrites, sys::SystemErrno)) -> c_int {
         let (sent, fatal_errno) = self.send_queued(|bytes| self.send(bytes));
@@ -3002,6 +3014,19 @@ impl<const SSL: bool> NewSocket<SSL> {
                 Err(errno) => WriteResult::SendFailed(errno),
             };
         }
+        // The unsent tail is read after the send, where script can `transfer()` or `resize()` its buffer.
+        let mut copy = Vec::new();
+        if matches!(
+            &buffer,
+            BlobOrStringOrBuffer::StringOrBuffer(StringOrBuffer::Buffer(_))
+        ) && self.send_can_leave_a_tail_after_script(bytes.len())
+        {
+            if copy.try_reserve_exact(bytes.len()).is_err() {
+                return WriteResult::OutOfMemory;
+            }
+            copy.extend_from_slice(bytes);
+            bytes = &copy;
+        }
         // Ahead of the send: a Duplex transport's `write()` can destroy the socket, and node:net reads the count there.
         self.count_written(bytes.len());
         let (sent, fatal_errno) = self.send(bytes);
@@ -3009,6 +3034,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             return WriteResult::SendFailed(fatal_errno);
         }
         if sent < bytes.len()
+            && !self.socket.get().is_detached()
             && (self.buffered_data_for_node_net)
                 .with_mut(|b| b.append_slice(&bytes[sent..]))
                 .is_err()
@@ -3597,12 +3623,20 @@ bitflags::bitflags! {
         const WRITE_ONLY_FD        = 1 << 18;
         /// C++ points at this socket for a node:http connection, or for the `ws` WebSocket made of it, until `Bun__NodeHTTPSocket__onClose`. The ext of the `us_socket_t` is uWS's.
         const HELD_BY_SERVER       = 1 << 19;
+        /// TLS over a JS stream. Its engine can still point at this socket after `close()` detached it.
+        const OVER_STREAM          = 1 << 29;
         /// TCP_NODELAY is known to be on, so asking for it again costs no syscall. node:net asks for each connection of an http.Server, and the accept has set it.
         const NO_DELAY = 1 << 30;
         /// The `ws` package's WebSocket on this connection has closed, and the kernel had taken everything it queued.
         const CLOSED_WITH_ALL_DATA_SENT = 1 << 31;
     }
 }
+
+// Two branches can each take the next free bit and merge without a conflict.
+const _: () = assert!(
+    Flags::all().bits().count_ones() as usize == <Flags as bitflags::Flags>::FLAGS.len(),
+    "two flags have the same bit"
+);
 
 impl Flags {
     fn initial(reject_unauthorized: bool) -> Flags {
@@ -3882,6 +3916,7 @@ pub(crate) fn upgrade_duplex_to_tls<'a>(
     let options = UpgradeOptions::from_js(global, options.to_js(), TlsRole::Client)?;
     // node:tls owns server-identity policy in its JS layer.
     let tls = options.new_socket(true);
+    tls.update_flags(|f| f.insert(Flags::OVER_STREAM));
     let tls_js_value = tls.get_this_value(global);
     TLSSocket::data_set_cached(tls_js_value, global, options.data);
     let server_verify = options.server_verify();

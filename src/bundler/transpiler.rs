@@ -2317,7 +2317,11 @@ impl<'a> Transpiler<'a> {
         self.options.transform_only = true;
         self.options.warn_about_weird_code = true;
 
-        self.options.no_bundle_trivia = self.options.trivia_options();
+        // A file that is not bundled has one form of source map, so this says whether it has one.
+        self.options.no_bundle_trivia = bun_ast::trivia::TriviaOptions {
+            source_map: self.options.has_source_maps_for_tools(),
+            ..self.options.trivia_options()
+        };
 
         let mut others = no_bundle::OtherOutputs::default();
         if self.options.validate_legal_comments(self.log()).is_ok() {

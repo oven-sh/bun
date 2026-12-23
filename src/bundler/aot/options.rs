@@ -73,7 +73,7 @@ pub(crate) fn options_from_bundler<'r>(
             jsx_has_side_effects: input.bundle_options.jsx.side_effects,
             has_no_bundle: input.aot.runs_tests || input.aot.runs_in_place,
             is_told_to_minify_syntax: input.bundle_options.minify_syntax
-                && !input.bundle_options.is_library,
+                && !input.bundle_options.library.is_library(),
             keeps_names: input.bundle_options.keep_names,
         },
         lists_modules: input.bundle_options.metafile,
@@ -99,7 +99,7 @@ fn report_unsupported_options(options: &BundleOptions<'_>, log: &Log) -> bool {
         define: _, drop: _, drop_labels: _, bundler_feature_flags: _, asset_naming: _,
         auto_import_jsx: _, jsx_preserve: _, allow_runtime: _,
         trim_unused_imports: _, ignore_dce_annotations: _, public_path: _, chunk_naming: _,
-        source_map: _, minify_whitespace: _, minify_syntax: _, is_library: _, minify_identifiers: _,
+        source_map: _, minify_whitespace: _, minify_syntax: _, library: _, minify_identifiers: _,
         minify_restructure: _,
         keep_names: _, css_chunking: _, css_target: _, code_splitting: _, split_require: _, min_chunk_size: _,
         fold_chunks: _, module_preload: _, react_fast_refresh: _, emit_dce_annotations: _,

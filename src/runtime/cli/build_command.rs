@@ -294,9 +294,6 @@ impl BuildCommand {
         }
         let drops_source_maps = writes_typed_files
             && this_transpiler.options.source_map == options::SourceMapOption::None;
-        if drops_source_maps {
-            this_transpiler.options.source_map = options::SourceMapOption::External;
-        }
 
         this_transpiler.options.compile_mode = if ctx.bundler_options.compile {
             options::CompileMode::Executable
@@ -357,7 +354,8 @@ impl BuildCommand {
         this_transpiler.options.split_require = ctx.bundler_options.split_require;
         this_transpiler.options.minify_syntax = ctx.bundler_options.minify_syntax;
         this_transpiler.options.minify_restructure = ctx.bundler_options.minify_restructure;
-        this_transpiler.options.is_library = ctx.bundler_options.dts;
+        this_transpiler.options.library =
+            options::Library::new(ctx.bundler_options.dts, writes_typed_files);
         this_transpiler.options.minify_whitespace = ctx.bundler_options.minify_whitespace;
         this_transpiler.options.minify_identifiers = ctx.bundler_options.minify_identifiers;
         this_transpiler.options.keep_names = ctx.bundler_options.keep_names;

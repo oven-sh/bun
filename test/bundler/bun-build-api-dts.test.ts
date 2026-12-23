@@ -117,6 +117,132 @@ export { join };
     expect(filesIn(join(root, "out"))).toEqual([...WRITTEN, "index.js.map"].sort());
   });
 
+  // Two modules declare `helper`, so the bundle renames one of them. Only a source map for other tools has `names`,
+  // and only that one follows the `sourceMappingURL` comment of dep.js.
+  const withSourceMaps = {
+    "tsconfig.json": project["tsconfig.json"],
+    "src/index.ts": `import { a } from "./a";
+import { b } from "./b";
+import { dep } from "./dep.js";
+export const sum: number = a() + b() + dep();
+`,
+    "src/a.ts": `const helper = (): number => 1;
+export const a = (): number => helper();
+`,
+    "src/b.ts": `const helper = (): number => 2;
+export const b = (): number => helper();
+`,
+    "src/index.js": `import { a } from "./a.js";
+import { b } from "./b.js";
+import { dep } from "./dep.js";
+export const sum = a() + b() + dep();
+`,
+    "src/a.js": `const helper = () => 1;
+export const a = () => helper();
+`,
+    "src/b.js": `const helper = () => 2;
+export const b = () => helper();
+`,
+    "src/dep.js": `export function dep() {
+  return 3;
+}
+//# sourceMappingURL=dep.js.map
+`,
+    "src/dep.d.ts": `export declare function dep(): number;\n`,
+    "src/dep.js.map": JSON.stringify({
+      version: 3,
+      sources: ["dep.source.js"],
+      sourcesContent: ["export function dep() {\n  return 3;\n}\n"],
+      names: [],
+      mappings: "AAAA;AACA;AACA",
+    }),
+    // A source map for other tools has `#` as `%23` in `sources`.
+    "src/pa#ge.css": `body { color: red }\n`,
+    "src/mapped.css": `a { color: blue }\n/*# sourceMappingURL=mapped.css.map */\n`,
+    "src/mapped.css.map": JSON.stringify({
+      version: 3,
+      sources: ["mapped.scss"],
+      sourcesContent: ["a { color: blue }\n"],
+      names: [],
+      mappings: "AAAA",
+    }),
+  };
+
+  test("a stylesheet gets the source map that it gets without dts", async () => {
+    using dir = tempDir("build-api-dts-css-sourcemap", withSourceMaps);
+    const root = String(dir);
+    const build = (outdir: string, options: Partial<Bun.BuildConfig>) =>
+      Bun.build({
+        entrypoints: ["src/index.ts", "src/pa#ge.css", "src/mapped.css"].map(path => join(root, path)),
+        outdir: join(root, outdir),
+        tsconfig: join(root, "tsconfig.json"),
+        ...options,
+      });
+    const sourceMaps = { sourcemap: "linked", inputSourcemaps: true } as const;
+    const plain = await build("plain", sourceMaps);
+    const built = await build("out", { ...sourceMaps, dts: true });
+    const withoutSourceMaps = await build("typed", { dts: true });
+    expect({ plain: plain.logs, built: built.logs, withoutSourceMaps: withoutSourceMaps.logs }).toEqual({
+      plain: [],
+      built: [],
+      withoutSourceMaps: [],
+    });
+    const typed = ["a.d.ts", "b.d.ts", "index.aot.ts", "index.d.ts", "index.js", "mapped.css", "pa#ge.css"];
+    expect(filesIn(join(root, "typed"))).toEqual(typed);
+    expect(withoutSourceMaps.outputs.map(output => output.kind)).not.toContain("sourcemap");
+    expect(filesIn(join(root, "out"))).toEqual([...typed, "index.js.map", "mapped.css.map", "pa#ge.css.map"].sort());
+    const read = (name: string) => readFileSync(join(root, name), "utf8");
+    for (const name of ["pa#ge.css", "pa#ge.css.map", "mapped.css", "mapped.css.map"]) {
+      expect({ name, text: read(`out/${name}`) }).toEqual({ name, text: read(`plain/${name}`) });
+    }
+    expect(JSON.parse(read("out/pa#ge.css.map")).sources).toEqual(["../src/pa%23ge.css"]);
+    expect(JSON.parse(read("out/mapped.css.map")).sources).toEqual(["../src/mapped.scss"]);
+    expect(read("out/pa#ge.css")).toContain("/*# sourceMappingURL=pa%23ge.css.map */");
+    // The .aot.ts file is made from the source map of the JavaScript, whether it was asked for or not.
+    const withoutComments = (text: string) => text.replace(/^\/\/# (debugId|sourceMappingURL)=.*\n/gm, "").trimEnd();
+    expect(withoutComments(read("out/index.aot.ts"))).toBe(withoutComments(read("typed/index.aot.ts")));
+  });
+
+  test.each<[string, string, Partial<Bun.BuildConfig>, string[]]>([
+    ["format: cjs", "src/index.ts", { format: "cjs", sourcemap: "external" }, ["a format other than esm"]],
+    ["format: iife", "src/index.ts", { format: "iife", sourcemap: "external" }, ["a format other than esm"]],
+    ["sourcemap: inline", "src/index.ts", { sourcemap: "inline" }, ["an inline source map"]],
+    ["sourcemap: external", "src/index.js", { sourcemap: "external" }, []],
+  ])(
+    "%s, %s: the source map of a bundle without an .aot.ts file is for other tools",
+    async (_, entry, options, skippedFor) => {
+      using dir = tempDir("build-api-dts-skipped-sourcemap", withSourceMaps);
+      const root = String(dir);
+      const built = await Bun.build({
+        entrypoints: [join(root, entry)],
+        outdir: join(root, "out"),
+        tsconfig: join(root, "tsconfig.json"),
+        inputSourcemaps: true,
+        dts: true,
+        ...options,
+      });
+      expect(built.logs.map(log => log.message)).toEqual(
+        skippedFor.map(
+          option =>
+            `the .aot.ts files that --aot compiles a package from are left out: they do not support ${option} yet`,
+        ),
+      );
+      const inline = readFileSync(join(root, "out/index.js"), "utf8").match(
+        /^\/\/# sourceMappingURL=data:application\/json;base64,(.+)$/m,
+      );
+      const map = JSON.parse(
+        options.sourcemap === "inline"
+          ? Buffer.from(inline![1], "base64").toString()
+          : readFileSync(join(root, "out/index.js.map"), "utf8"),
+      );
+      expect({ names: map.names, followsInputSourceMap: map.sources.includes("../src/dep.source.js") }).toEqual({
+        names: ["helper"],
+        followsInputSourceMap: true,
+      });
+      expect(filesIn(join(root, "out"))).not.toContain("index.aot.ts");
+    },
+  );
+
   test("a type error fails the build", async () => {
     using dir = tempDir("build-api-dts-error", {
       ...project,

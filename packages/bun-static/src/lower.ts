@@ -179,7 +179,15 @@ function mayPrecedeSuper(use: Node) {
   if (!closure) return false;
   const ready = afterSuper(fn.node.body);
   const mentions: Node[] = closure.parent.id?.v?.refs.map((r: Var["refs"][0]) => r.node) ?? [closure];
-  return ready === undefined || mentions.some(n => n !== closure.parent.id && n.start < ready);
+  const isOnlyKept = (n: Node) => n.parent.callee?.type === "Super" && constructsQuietly(fn.classNode.superClass);
+  return ready === undefined || mentions.some(n => n !== closure.parent.id && n.start < ready && !isOnlyKept(n));
+}
+/** Whether it names a base class whose constructor calls nothing. */
+function constructsQuietly({ v }: Node) {
+  if (!v || v.reassigned) return false;
+  const C = v.initializer ?? v.scope.node.body?.find?.((s: Node) => s.id?.name === v.name);
+  if (!/^Class/.test(C?.type) || C.superClass) return false;
+  return !C.body.body.some((m: Node) => m.kind === "constructor" && contains(m, n => !!(n.callee ?? n.tag)));
 }
 /** Whether the body of a loop runs at most once. */
 function leavesAtOnce(body: Node) {

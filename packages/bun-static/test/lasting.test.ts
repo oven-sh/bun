@@ -179,6 +179,16 @@ describe.concurrent.skipIf(!hasTier)("new symbols", () => {
     count: 2e6,
     end: "lengthFrom(first)",
   });
+  lasts("that are in their own values, beside such a chain", ALL, 40, {
+    start: `const [weak, first] = [new WeakMap(), Symbol(process.argv[2])];
+      let last = first;
+      const lengthFrom = key => (weak.has(key) ? 1 + lengthFrom(weak.get(key).key) : 0);`,
+    step: `const key = Symbol();
+      weak.set(n < 50 ? last : key, { key });
+      if (n < 50) last = key;`,
+    count: 2e6,
+    end: "lengthFrom(first)",
+  });
   lasts("that are the weak keys of large values", ALL, 60, {
     start: "const weak = new WeakMap();",
     step: "const key = Symbol(); sum += weak.set(key, new Array(20000).fill(n + 0.5)).get(key)[5];",

@@ -73,6 +73,17 @@ static struct SymbolSearch {
   WTF::Vector<Waiting> entries {};
   // As "live_bits", from "first_own" on.
   WTF::Vector<u64> aside {};
+  UNSANITIZED void scan(P at, u64 size) {
+    for (P end = at + size; at + 4 <= end; at += 4) if (R word = UNTYPED(R, at); is_new_symbol(word)) is_used[symbol_number(word)] = true;
+  }
+  // The values of these entries, and the small cells that have been marked since "aside" was copied. What this misses takes another round.
+  void follow(std::span<const Waiting> ready, std::span<const u64> bits) {
+    for (Waiting w : ready) if (Elements values(R_P(w.values ?: w.keys)); values.size) scan(values.at(w.at + !w.values), values.size);
+    for (u64 n = 0; n < bits.size(); n++)
+      for (u64 added = bits[n] & ~aside[n]; added; added &= added - 1)
+        // A cell may start in the middle of a granule.
+        if (R last = first_own() + (64 * n + std::countr_zero(added) + 1) * GRANULE - 1; PAGE_OF(last)->size && !has_no_references(*PAGE_OF(last))) scan(R_P(start_of_cell(last)), PAGE_OF(last)->size);
+  }
 }* symbol_search;
 static void clear_entry(Waiting w) {
   Elements keys(R_P(w.keys)), values(R_P(w.values ?: w.keys));
@@ -91,7 +102,7 @@ RARE void drop_symbol_entries(void) {
     return is_marked_cell(cell) && !(n / 64 < symbol_search->aside.size() && symbol_search->aside[n / 64] >> n % 64 & 1);
   };
   symbol_search = &search;
-  // Each round follows one more step from a value to a key. The last takes all values for alive.
+  // Each round follows some more steps from a value to a key. The last takes all values for alive.
   for (u32 rounds = 6; rounds--;) {
     search.entries.shrink(0), collect(AMID_OBJECT | FULLY);
     if (search.entries.isEmpty()) break;
@@ -134,10 +145,11 @@ static void settle_weakly(Marker& m) {
   for (u64 n = 0; n < hidden_lists.size(); n += 2) unreached.append(&hidden_lists[n]);
   auto mark = [&](V v) { m.mark(v); };
   SymbolSearch* search = m.verifies ? nullptr : symbol_search;
+  auto mark_entry = [&](Waiting w) __attribute__((always_inline)) { w.values ? (m.mark(w.key), w.each_value(mark)) : (m.mark_at(w.place()), m.mark_at(w.place() + 8)); };
   auto try_entry = [&](Waiting w) {
     if (m.work += 8; m.is_dead(w.key)) return false;
-    if (UNLIKELY(search) && is_new_symbol(w.key) && !search->is_used[symbol_number(w.key)]) return search->entries.append(w), true;
-    return w.values ? (m.mark(w.key), w.each_value(mark)) : (m.mark_at(w.place()), m.mark_at(w.place() + 8)), true;
+    if (UNLIKELY(search) && is_new_symbol(w.key)) return search->entries.append(w), true;
+    return mark_entry(w), true;
   };
   auto try_lists = [&](Hidden* h) {
     if (m.is_dead(h[0].list) && m.is_dead(h[1].list)) return false;
@@ -167,10 +179,18 @@ static void settle_weakly(Marker& m) {
     }
   };
   if (settle_entries(), m.idle_limit = 0; m.idle.size()) sift(m, waiting, unreached, [&] { m.finish(), settle_entries(); });
-  if (std::exchange(search, nullptr)) {
+  if (search) {
     std::span bits(live_bits + first_own() / GRANULE / 64, live_bits + page_top * PAGE / GRANULE / 64);
-    symbol_search->aside = std::span<const u64>(bits);
-    for (Waiting w : symbol_search->entries) try_entry(w);
+    // A stale word in a value makes a chain too.
+    for (u32 steps = 0; search; steps++) {
+      WTF::Vector<Waiting> ready;
+      search->aside = std::span<const u64>(bits);
+      search->entries.removeAllMatching([&](Waiting w) { return search->is_used[symbol_number(w.key)] && (ready.append(w), true); });
+      for (Waiting w : ready) mark_entry(w);
+      if (ready.isEmpty()) search = nullptr;
+      else if (m.finish(), settle_entries(); steps < 128) search->follow(ready.span(), bits);
+    }
+    for (Waiting w : symbol_search->entries) mark_entry(w);
     m.finish(), settle_entries();
     for (u64 n = 0; n < bits.size(); n++) symbol_search->aside[n] ^= bits[n];
   }

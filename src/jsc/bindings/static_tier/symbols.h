@@ -82,6 +82,8 @@ RARE void unpair_symbols(SymbolSet& is_used) {
 // A library that tries whether they can be makes one or two.
 constexpr u64 MIN_WEAKENED = 8;
 static u64 weakened_symbols, weak_symbols_due = 256;
+// Or that many, since a few survivors on each page would put it off.
+static u64 most_weakened = 1 << 15;
 // What waits for the end of a symbol goes only later, so a limit of twice the heap would never come down.
 INLINE void lower_weak_symbols_due(void) { weak_symbols_due = std::min<u64>(weak_symbols_due, state.used_pages + state.used_pages / 2 + 256); }
 // The other way round, since a pair keeps the weak entries of its symbol.
@@ -122,6 +124,7 @@ RARE void find_unused_symbols(B has_much_text = false, u32 reason = FULLY) {
   auto sweep = [&](u64 n) { if (!is_used[n]) vector_push(&unused_symbols, n), memset(numbered_symbol(n) + 4, 0, 12); };
   for (u32 n : std::span(far_symbols.items, far_symbols.length)) sweep(n);
   for (u64 n = symbol_bytes / 16; n--;) sweep(n);
+  if (has_weak_symbols) most_weakened = (1 << 15) + 2 * (symbol_bytes / 16 + far_symbols.length - unused_symbols.length) + marked_bytes / 512;
 }
 static void add_far_symbols(P example, u32 count) {
   while (count--) {
@@ -190,7 +193,7 @@ static P symbol_weaken(P symbol) {
   if (u64 n = symbol_number(P_V(symbol)); is_new_symbol(P_V(symbol))) weakened_symbols += std::exchange(latest, n) != n;
   if (weakened_symbols < MIN_WEAKENED || is_prebuilding) return symbol;
   suspect_pairs(8192 + 8 * state.used_pages);
-  if (lower_weak_symbols_due(); state.used_pages > weak_symbols_due) find_unused_symbols();
+  if (lower_weak_symbols_due(); state.used_pages > weak_symbols_due || weakened_symbols > most_weakened) find_unused_symbols();
   return symbol;
 }
 static P symbol_pair(P symbol, i64 id) { return BRIDGE.own_symbols.set(id, P_R(symbol)), BRIDGE.own_symbol_ids.set(P_R(symbol), id), symbol; }

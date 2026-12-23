@@ -8,18 +8,13 @@ use proc_macro::{Delimiter, Group, Ident, Spacing, Span, TokenStream, TokenTree}
 /// A precondition: each caller has to prove it.
 #[proc_macro_attribute]
 pub fn requires(clause: TokenStream, item: TokenStream) -> TokenStream {
-    on_function(item, |signature| {
-        Ok(signature.condition(clause, When::Entry))
-    })
+    on_function(item, Attribute::Condition(clause, When::Entry))
 }
 
 /// A postcondition. `result` is the return value, and `old(e)` is `e` at entry.
 #[proc_macro_attribute]
 pub fn ensures(clause: TokenStream, item: TokenStream) -> TokenStream {
-    on_function(
-        item,
-        |signature| Ok(signature.condition(clause, When::Exit)),
-    )
+    on_function(item, Attribute::Condition(clause, When::Exit))
 }
 
 /// A condition on `self` that holds for each value of a type, or a condition that holds before each
@@ -37,11 +32,7 @@ pub fn invariant(clause: TokenStream, item: TokenStream) -> TokenStream {
 /// function recurses. Comma-separated values are ordered lexicographically.
 #[proc_macro_attribute]
 pub fn decreases(clause: TokenStream, item: TokenStream) -> TokenStream {
-    let tokens: Tokens = item.clone().into_iter().collect();
-    on_function(item, |_| match measures(&tokens).next() {
-        Some(place) => Err(Refusal(place, Reason::SecondMeasure)),
-        None => Ok(measure(Span::call_site(), clause)),
-    })
+    on_function(item, Attribute::Decreases(clause))
 }
 
 /// Proof steps before a statement. Later attributes can use the names that they bind with `let`.
@@ -53,23 +44,14 @@ pub fn by(_: TokenStream, item: TokenStream) -> TokenStream {
 /// The prover assumes the other attributes and does not check the body. The argument is the reason.
 #[proc_macro_attribute]
 pub fn trusted(reason: TokenStream, item: TokenStream) -> TokenStream {
-    on_function(item, |_| {
-        let said = reason.to_string();
-        if !said.starts_with('"') || said.trim_matches('"').trim().is_empty() {
-            return Err(Refusal::here(Reason::UnexplainedTrust));
-        }
-        Ok(closure_marker("trusted", Span::call_site(), reason))
-    })
+    on_function(item, Attribute::Trusted(reason))
 }
 
 /// It writes only through its `&mut` parameters and keeps no pointer to them. It writes no cell and
 /// runs no callback.
 #[proc_macro_attribute]
 pub fn leaf(_: TokenStream, item: TokenStream) -> TokenStream {
-    let nothing = TokenStream::new();
-    on_function(item, |_| {
-        Ok(closure_marker("leaf", Span::call_site(), nothing))
-    })
+    on_function(item, Attribute::Leaf)
 }
 
 type Tokens = Vec<TokenTree>;
@@ -452,12 +434,38 @@ fn invariant_impl(item: &[TokenTree], clause: TokenStream) -> Option<TokenStream
     Some(template(here, &source, parts))
 }
 
+enum Attribute {
+    Condition(TokenStream, When),
+    Decreases(TokenStream),
+    Trusted(TokenStream),
+    Leaf,
+}
+
+impl Attribute {
+    fn into_marker(self, signature: &[TokenTree]) -> Result<TokenStream, Refusal> {
+        let parsed = Signature::of(signature)?;
+        let here = Span::call_site();
+        match self {
+            Attribute::Condition(clause, when) => Ok(parsed.condition(clause, when)),
+            Attribute::Decreases(clause) => match measures(signature).next() {
+                Some(place) => Err(Refusal(place, Reason::SecondMeasure)),
+                None => Ok(measure(here, clause)),
+            },
+            Attribute::Trusted(reason) => {
+                let said = reason.to_string();
+                if !said.starts_with('"') || said.trim_matches('"').trim().is_empty() {
+                    return Err(Refusal::here(Reason::UnexplainedTrust));
+                }
+                Ok(closure_marker("trusted", here, reason))
+            }
+            Attribute::Leaf => Ok(closure_marker("leaf", here, TokenStream::new())),
+        }
+    }
+}
+
 /// Expands the attributes in the body and puts the marker at its start, so the marker of the last
 /// attribute comes first.
-fn on_function(
-    item: TokenStream,
-    marker: impl FnOnce(Signature) -> Result<TokenStream, Refusal>,
-) -> TokenStream {
+fn on_function(item: TokenStream, attribute: Attribute) -> TokenStream {
     let item: Tokens = item.into_iter().collect();
     let Some((body, signature)) = item.split_last() else {
         return refused(&item, Reason::Misplaced);
@@ -493,7 +501,7 @@ fn on_function(
         start += 3;
     }
     code.splice(start..start, clauses.at_entry);
-    match Signature::of(signature).and_then(marker) {
+    match attribute.into_marker(signature) {
         Ok(marker) => {
             // Items of the body would shadow the names in the clause.
             // The span keeps the edition, which decides when temporaries are dropped.

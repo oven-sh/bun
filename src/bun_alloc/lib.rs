@@ -608,6 +608,9 @@ impl WTFStringImplStruct {
     pub(crate) const S_HASH_FLAG_8BIT_BUFFER: u32 = 1 << 2;
     pub(crate) const S_HASH_FLAG_STRING_KIND_IS_ATOM: u32 = 1 << 4;
     pub(crate) const S_HASH_FLAG_STRING_KIND_IS_SYMBOL: u32 = 1 << 5;
+    /// `s_hashMaskStringKind`: both flags are clear in a string that is in neither the atom table nor the symbol registry.
+    const S_HASH_MASK_STRING_KIND: u32 =
+        Self::S_HASH_FLAG_STRING_KIND_IS_ATOM | Self::S_HASH_FLAG_STRING_KIND_IS_SYMBOL;
     /// The bottom bit in the ref count indicates a static (immortal) string.
     pub(crate) const S_REF_COUNT_FLAG_IS_STATIC_STRING: u32 = 0x1;
     /// This allows us to ref / deref without disturbing the static string flag.
@@ -653,11 +656,16 @@ impl WTFStringImplStruct {
     ///
     /// Cross-language LTO does not inline the `Bun__WTFStringImpl__ref` C++
     /// shim into Rust callers (2151 out-of-line `callq` sites in the release
-    /// binary), so the one-instruction body is reimplemented here.
+    /// binary), so the body is reimplemented here.
     /// `Relaxed` matches WebKit's
     /// `m_state.exchangeAdd<MemoryOrder::Relaxed>(s_refCountIncrementBits)`.
+    /// The count of a static string is never written: every thread uses the same static atoms, and each write to one would take its cache line away from all the other threads.
     #[inline]
     pub fn r#ref(&self) {
+        let state = self.m_state.load(Ordering::Relaxed);
+        if Self::ref_count_half(state) & Self::S_REF_COUNT_FLAG_IS_STATIC_STRING != 0 {
+            return;
+        }
         let old = Self::ref_count_half(
             self.m_state
                 .fetch_add(Self::S_REF_COUNT_INCREMENT_BITS, Ordering::Relaxed),
@@ -671,23 +679,34 @@ impl WTFStringImplStruct {
     }
     /// Inline port of `WTF::StringImpl::deref()`.
     ///
-    /// Hot path is one `lock xadd`; only the last-ref branch crosses FFI
+    /// At most one `lock xadd`; only the last-ref branch crosses FFI
     /// to `StringImpl::destroy`. `Release` matches WebKit's `m_state.exchangeSub<MemoryOrder::Release>(s_refCountIncrementBits)`, which `hasOneRef()` and `~StringImpl()` acquire.
-    /// A static string never reaches `destroy`: the static flag makes its count odd, and one reference is `S_REF_COUNT_INCREMENT`.
     #[inline]
     pub fn deref(&self) {
-        // The only reference is subtracted too: the atom table of the process holds none, and takes one with `tryRef()` on any thread until the count is zero.
-        let old = Self::ref_count_half(
-            self.m_state
-                .fetch_sub(Self::S_REF_COUNT_INCREMENT_BITS, Ordering::Release),
-        );
-        debug_assert!(old > 0); // hasAtLeastOneRef
-        if old != Self::S_REF_COUNT_INCREMENT {
+        // One load: the count and the kind of the string are in the same word.
+        let state = self.m_state.load(Ordering::Relaxed);
+        let count = Self::ref_count_half(state);
+        if count & Self::S_REF_COUNT_FLAG_IS_STATIC_STRING != 0 {
             return;
+        }
+        // The only reference to a string that is neither an atom nor a symbol is not subtracted: the string is in no table, and only
+        // a thread that holds a reference can put it into one, so nobody else can reach it any more.
+        // The atom table and the symbol registry hold their strings without a reference, and `tryRef()` takes one on any thread until
+        // the count is zero. So an atom or a symbol is counted down atomically, as in `StringImpl::derefSlowCase()`.
+        let is_atom_or_symbol = (state as u32 & Self::S_HASH_MASK_STRING_KIND) != 0;
+        if count != Self::S_REF_COUNT_INCREMENT || is_atom_or_symbol {
+            let old = Self::ref_count_half(
+                self.m_state
+                    .fetch_sub(Self::S_REF_COUNT_INCREMENT_BITS, Ordering::Release),
+            );
+            debug_assert!(old > 0); // hasAtLeastOneRef
+            if old != Self::S_REF_COUNT_INCREMENT {
+                return;
+            }
         }
         // Last reference dropped — hand the impl to C++ for
         // destruction (handles substring/symbol/external buffer ownership).
-        // SAFETY: the count is zero, and nothing raises it again; `self` is not touched again after this call.
+        // SAFETY: no thread holds a reference or can get one: the count is zero, or it is one and no table has the string. `self` is not touched again after this call.
         unsafe { Bun__WTFStringImpl__destroy(self) };
     }
     /// Borrow `len` raw bytes from `m_ptr`. The `latin1` arm of the `repr(C)`
@@ -770,6 +789,92 @@ unsafe extern "C" {
     safe fn Bun__WTFStringImpl__ensureHash(this: &WTFStringImplStruct);
     safe fn WTFStringImpl__hash(this: &WTFStringImplStruct) -> u32;
     safe fn WTFStringImpl__borrowsCharacters(this: &WTFStringImplStruct) -> bool;
+}
+
+#[cfg(test)]
+mod wtf_string_impl_tests {
+    use super::{WTFStringImplPtr, WTFStringImplStruct};
+    use core::cell::Cell;
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    const STATIC: u32 = WTFStringImplStruct::S_REF_COUNT_FLAG_IS_STATIC_STRING;
+    const ONE: u32 = WTFStringImplStruct::S_REF_COUNT_INCREMENT;
+    const ATOM: u32 = WTFStringImplStruct::S_HASH_FLAG_STRING_KIND_IS_ATOM;
+    const SYMBOL: u32 = WTFStringImplStruct::S_HASH_FLAG_STRING_KIND_IS_SYMBOL;
+
+    thread_local! {
+        /// The state of the string that the `deref()` of this thread handed to `destroy`.
+        static STATE_AT_DESTROY: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    /// The C++ side is not linked into the tests of this crate. This stands in for it and records the call.
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__WTFStringImpl__destroy(this: *const WTFStringImplStruct) {
+        // SAFETY: `deref()` passes the string it was called on, and the test owns that string.
+        let state = unsafe { (*this).m_state.load(Ordering::Relaxed) };
+        STATE_AT_DESTROY.set(Some(state));
+    }
+
+    fn state_of(ref_count: u32, hash_and_flags: u32) -> u64 {
+        u64::from(ref_count) << 32 | u64::from(hash_and_flags)
+    }
+
+    fn string_with(state: u64) -> WTFStringImplStruct {
+        WTFStringImplStruct {
+            m_state: AtomicU64::new(state),
+            m_ptr: WTFStringImplPtr {
+                latin1: core::ptr::null(),
+            },
+            m_length: 0,
+        }
+    }
+
+    /// The state that `deref()` leaves in a string with this state, and the state that `destroy` saw if it was called.
+    fn deref(state: u64) -> (u64, Option<u64>) {
+        let string = string_with(state);
+        STATE_AT_DESTROY.set(None);
+        string.deref();
+        (
+            string.m_state.load(Ordering::Relaxed),
+            STATE_AT_DESTROY.take(),
+        )
+    }
+
+    #[test]
+    fn a_static_string_is_not_counted() {
+        for count in [STATIC, STATIC + ONE, STATIC + 3 * ONE] {
+            for kind in [0, ATOM, SYMBOL] {
+                let state = state_of(count, kind);
+                let string = string_with(state);
+                string.r#ref();
+                assert_eq!(string.m_state.load(Ordering::Relaxed), state);
+                assert_eq!(deref(state), (state, None));
+            }
+        }
+    }
+
+    #[test]
+    fn the_only_reference_is_counted_down_for_an_atom_or_a_symbol() {
+        let hash_and_flags = WTFStringImplStruct::S_HASH_FLAG_8BIT_BUFFER | 0x1234 << 8;
+        // No table holds the string, so nobody else can get a reference: it is destroyed with its count as it is.
+        let plain = state_of(ONE, hash_and_flags);
+        assert_eq!(deref(plain), (plain, Some(plain)));
+        // A table can give out a reference to an atom or a symbol until the count is zero.
+        for kind in [ATOM, SYMBOL] {
+            let dying = state_of(0, hash_and_flags | kind);
+            assert_eq!(
+                deref(state_of(ONE, hash_and_flags | kind)),
+                (dying, Some(dying))
+            );
+        }
+        // Another reference is left: counted down, and not destroyed.
+        for kind in [0, ATOM, SYMBOL] {
+            assert_eq!(
+                deref(state_of(2 * ONE, hash_and_flags | kind)),
+                (state_of(ONE, hash_and_flags | kind), None)
+            );
+        }
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────

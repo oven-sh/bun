@@ -35,6 +35,7 @@ const isWindows = process.platform === "win32";
 // To add a crate it must have at least one `#[test]` and link by itself.
 const windowsCrates = ["bun_iocp", "bun_malloc"];
 const crates = [
+  "bun_alloc",
   "bun_aot",
   "bun_base64",
   "bun_brotli",

@@ -497,8 +497,17 @@ function bridge(roots, units, open) {
   let doubts = 0;
   /** Looking for wrappers whose objects have no other owner is put off this often, once it has found few. */
   let pauses = 0;
+  /** Each goes through a whole heap, so the program goes on a little between them. */
+  let stepsLeft = 0;
+  function relieveFurther() {
+    if (--stepsLeft) return (collectBoth(false), weight() + ALLOWANCE / 32);
+    (binding.sweep(), request(Op.SWEEP, true));
+    return 1.25 * weight() + ALLOWANCE;
+  }
   /** Returns the weight at which to do this again. */
   function relieve(hasHeapGrown) {
+    if (stepsLeft && !hasHeapGrown && fullLimit > 0) return relieveFurther();
+    stepsLeft = 0;
     const [pagesBefore, before] = [request(Op.SWEEP), weight()];
     // A single new weak key may be why it has grown, and only `collectBoth` takes one that has survived a collection.
     const mayHaveKeys = hasHeapGrown && binding.anchorTied();
@@ -515,6 +524,7 @@ function bridge(roots, units, open) {
     // A heavy one that has gone since the last time would hide thousands.
     const mayHideSome = hasHeapGrown && weight() < lastingWeight - ALLOWANCE / 128;
     if (hasKeys || mayHideSome || weight() > (hasHeapGrown ? lastingWeight + ALLOWANCE / 128 : fullLimit)) {
+      if (keepsWrappers() && canWait) return ((stepsLeft = 2), looks ? weight() + ALLOWANCE / 32 : relieveFurther());
       collectBoth(true);
     } else if (hasHeapGrown && 8 * pages > 5 * pagesBefore && weight() < before - ALLOWANCE / 128) {
       // Otherwise the cycles that wrappers have held would count for the next limit.

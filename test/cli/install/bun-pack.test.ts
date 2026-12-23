@@ -36,7 +36,7 @@ import {
 } from "harness";
 import { mkfifo } from "mkfifo";
 import { constants } from "os";
-import { join } from "path";
+import { join, sep } from "path";
 
 // Runs `bun pm pack` for the package in `dir`, from `cwd`.
 // `out` and `err` are normalized for inline snapshots. The shasum, the integrity
@@ -6108,5 +6108,382 @@ describe.concurrent.each([
     const { out, err } = await packExpectError(dir);
     expect(err).toStartWith(`error: Failed to resolve workspace version for "a${spelled}b" in \`dependencies\``);
     expect(out + err).not.toMatch(unprintable);
+  });
+});
+
+describe.concurrent("a package from the registry", () => {
+  // Has the versions 1.0.0, 1.1.0 (`latest`) and 2.0.0 (`next`) of every name, so that each test
+  // can count the requests for a name of its own.
+  const versions = ["1.0.0", "1.1.0", "2.0.0"];
+  const requests: { pathname: string; accept: string | null; authorization: string | null }[] = [];
+  const tarballs = new Map<string, Promise<Uint8Array>>();
+  function tarball(name: string, version: string): Promise<Uint8Array> {
+    const id = `${name}@${version}`;
+    let bytes = tarballs.get(id);
+    if (!bytes) {
+      const archive = new Bun.Archive({ "package/package.json": JSON.stringify({ name, version }) });
+      tarballs.set(id, (bytes = archive.bytes("gzip")));
+    }
+    return bytes;
+  }
+  const sha512 = (bytes: Uint8Array) => "sha512-" + new Bun.CryptoHasher("sha512").update(bytes).digest("base64");
+
+  let server: ReturnType<typeof Bun.serve>;
+  let registry: string;
+  beforeAll(() => {
+    server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const pathname = decodeURIComponent(new URL(req.url).pathname);
+        const authorization = req.headers.get("authorization");
+        requests.push({ pathname, accept: req.headers.get("accept"), authorization });
+        if (pathname.startsWith("/@private/") && authorization !== "Bearer bunfig-token") {
+          return Response.json({ error: "unauthorized" }, { status: 401 });
+        }
+        const [, name, file] = pathname.match(/^\/((?:@[^/]+\/)?[^/]+)(?:\/-\/(.+))?$/) ?? [];
+        if (!name || name.includes("missing")) return Response.json({ error: "not found" }, { status: 404 });
+        if (file) {
+          const version = file.slice(file.lastIndexOf("-") + 1, -".tgz".length);
+          return new Response(await tarball(name, version));
+        }
+        const manifest = { name, "dist-tags": { latest: "1.1.0", next: "2.0.0" } as object, versions: {} as any };
+        // A mirror that lags behind its own dist-tags, and a registry that serves none.
+        if (name === "latest-is-unpublished") manifest["dist-tags"] = { latest: "9.0.0" };
+        if (name === "no-dist-tags") manifest["dist-tags"] = {};
+        for (const version of versions) {
+          manifest.versions[version] = {
+            name,
+            version,
+            ...(name.includes("deprecated-latest") && version === "1.1.0" && { deprecated: "use 2.0.0" }),
+            dist: {
+              tarball: `${registry}/${name}/-/${name.split("/").at(-1)}-${version}.tgz`,
+              // For a "damaged" package, the integrity of other bytes.
+              integrity: sha512(await tarball(name.replace("damaged", "intact"), version)),
+            },
+          };
+        }
+        return Response.json(manifest);
+      },
+    });
+    registry = server.url.origin;
+  });
+  afterAll(() => server?.stop(true));
+
+  const requestsFor = (name: string) => requests.filter(request => request.pathname.startsWith(`/${name}`));
+
+  async function download(cwd: string, args: string[], env: Record<string, string> = {}) {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "pm", "pack", ...args],
+      cwd,
+      stdout: "pipe",
+      stderr: "pipe",
+      stdin: "ignore",
+      env: { ...bunEnv, BUN_CONFIG_REGISTRY: registry, NPM_CONFIG_REGISTRY: registry, NO_COLOR: "1", ...env },
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  test.each([
+    ["exact-version@1.0.0", "exact-version", "1.0.0", "exact-version-1.0.0.tgz"],
+    ["no-version", "no-version", "1.1.0", "no-version-1.1.0.tgz"],
+    ["a-range@^1", "a-range", "1.1.0", "a-range-1.1.0.tgz"],
+    ["a-tag@next", "a-tag", "2.0.0", "a-tag-2.0.0.tgz"],
+    ["@scoped/name@<2", "@scoped/name", "1.1.0", "scoped-name-1.1.0.tgz"],
+    ["latest-is-unpublished", "latest-is-unpublished", "2.0.0", "latest-is-unpublished-2.0.0.tgz"],
+    ["no-dist-tags@latest", "no-dist-tags", "2.0.0", "no-dist-tags-2.0.0.tgz"],
+    // As `npm pack <name>`: only a `latest` that was typed names a deprecated version.
+    ["deprecated-latest", "deprecated-latest", "2.0.0", "deprecated-latest-2.0.0.tgz"],
+    ["typed-deprecated-latest@latest", "typed-deprecated-latest", "1.1.0", "typed-deprecated-latest-1.1.0.tgz"],
+  ])("%s is written as the registry has it, without a package.json", async (spec, name, version, filename) => {
+    using dir = tempDir("pack-spec", {});
+    const { stdout, stderr, exitCode } = await download(String(dir), [spec]);
+    const served = await tarball(name, version);
+    expect(stderr).toBe("");
+    expect(normalizeBunSnapshot(stdout, dir).replace(/^Packed size: \S+$/m, "Packed size: <packed size>")).toBe(
+      [
+        "bun pack <version> (<revision>)",
+        "",
+        filename,
+        "",
+        `Shasum: ${new Bun.CryptoHasher("sha1").update(served).digest("hex")}`,
+        `Integrity: ${sha512(served).slice(0, 20)}[...]${sha512(served).slice(-15)}`,
+        "Packed size: <packed size>",
+      ].join("\n"),
+    );
+    expect(readdirSync(String(dir))).toEqual([filename]);
+    expect(readFileSync(join(String(dir), filename)).equals(served)).toBe(true);
+    expect(requestsFor(name)).toEqual([
+      {
+        pathname: `/${name}`,
+        accept: "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*",
+        authorization: null,
+      },
+      { pathname: `/${name}/-/${name.split("/").at(-1)}-${version}.tgz`, accept: "*/*", authorization: null },
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("in a project, neither packs the project nor runs its scripts", async () => {
+    using dir = tempDir("pack-spec-project", {
+      "package.json": JSON.stringify({
+        name: "the-project",
+        version: "3.0.0",
+        scripts: { prepack: "echo ran > prepack-ran" },
+      }),
+    });
+    const { stdout, stderr, exitCode } = await download(String(dir), ["in-a-project@1.0.0", "--quiet"]);
+    expect(stderr).toBe("");
+    expect(stdout).toBe("in-a-project-1.0.0.tgz\n");
+    expect(readdirSync(String(dir)).sort()).toEqual(["in-a-project-1.0.0.tgz", "package.json"]);
+    expect(
+      readFileSync(join(String(dir), "in-a-project-1.0.0.tgz")).equals(await tarball("in-a-project", "1.0.0")),
+    ).toBe(true);
+    expect(exitCode).toBe(0);
+  });
+
+  // As `npm pack <name>`: the project decides nothing about a name.
+  test("a name is a package of the registry, whatever the project has for it", async () => {
+    using dir = tempDir("pack-spec-own-name", {
+      "package.json": JSON.stringify({
+        name: "own-name",
+        version: "1.0.0",
+        workspaces: ["packages/*"],
+        dependencies: { pinned: "^1.0.0" },
+        overrides: { overridden: "1.0.0" },
+      }),
+      "bun.lock": JSON.stringify({
+        lockfileVersion: 1,
+        workspaces: {
+          "": { name: "own-name", dependencies: { pinned: "^1.0.0" } },
+          "packages/member": { name: "member", version: "1.0.0" },
+        },
+        packages: {
+          member: ["member@workspace:packages/member"],
+          pinned: ["pinned@1.0.0", "", {}, "sha512-AA=="],
+        },
+      }),
+      "packages/member/package.json": JSON.stringify({ name: "member", version: "1.0.0" }),
+      "member/package.json": JSON.stringify({ name: "in-a-folder", version: "1.0.0" }),
+    });
+    for (const [spec, resolved] of [
+      ["own-name", "1.1.0"],
+      ["member", "1.1.0"],
+      ["pinned@^1.0.0", "1.1.0"],
+      ["overridden", "1.1.0"],
+    ]) {
+      const name = spec.split("@")[0];
+      const { stdout, stderr, exitCode } = await download(String(dir), [spec, "--quiet", "--destination", "out"]);
+      const written = join(String(dir), "out", `${name}-${resolved}.tgz`);
+      expect(stderr).toBe("");
+      expect(stdout).toBe(written + "\n");
+      expect(readFileSync(written).equals(await tarball(name, resolved))).toBe(true);
+      expect(requestsFor(name).map(request => request.pathname)).toEqual([
+        `/${name}`,
+        `/${name}/-/${name}-${resolved}.tgz`,
+      ]);
+      expect(exitCode).toBe(0);
+    }
+  });
+
+  test("in a workspace, the tarball goes to the folder the command ran in", async () => {
+    using dir = tempDir("pack-spec-workspace", {
+      "package.json": JSON.stringify({ name: "root", version: "1.0.0", workspaces: ["packages/*"] }),
+      "packages/member/package.json": JSON.stringify({ name: "member", version: "1.0.0" }),
+    });
+    const member = join(String(dir), "packages", "member");
+    const { stdout, stderr, exitCode } = await download(member, ["in-a-workspace@2.0.0", "--quiet"]);
+    expect(stderr).toBe("");
+    expect(stdout).toBe("in-a-workspace-2.0.0.tgz\n");
+    expect(readdirSync(member).sort()).toEqual(["in-a-workspace-2.0.0.tgz", "package.json"]);
+    expect(readdirSync(String(dir)).sort()).toEqual(["package.json", "packages"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("--dry-run downloads and checks the tarball, and does not write it", async () => {
+    using dir = tempDir("pack-spec-dry-run", {});
+    const { stdout, stderr, exitCode } = await download(String(dir), ["dry-run@1.0.0", "--dry-run", "--quiet"]);
+    expect(stderr).toBe("");
+    expect(stdout).toBe("dry-run-1.0.0.tgz\n");
+    expect(readdirSync(String(dir))).toEqual([]);
+    expect(requestsFor("dry-run").map(request => request.pathname)).toEqual([
+      "/dry-run",
+      "/dry-run/-/dry-run-1.0.0.tgz",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("--destination names the folder, which is created", async () => {
+    using dir = tempDir("pack-spec-destination", {});
+    const { stdout, stderr, exitCode } = await download(String(dir), [
+      "to-destination@1.0.0",
+      "--quiet",
+      "--destination",
+      "some/where",
+      "--ignore-scripts",
+    ]);
+    const written = join(String(dir), "some", "where", "to-destination-1.0.0.tgz");
+    expect(stderr).toBe("");
+    expect(stdout).toBe(written + "\n");
+    expect(readFileSync(written).equals(await tarball("to-destination", "1.0.0"))).toBe(true);
+    expect(exitCode).toBe(0);
+  });
+
+  test("--filename names the file", async () => {
+    using dir = tempDir("pack-spec-filename", {});
+    const { stdout, stderr, exitCode } = await download(String(dir), [
+      "to-filename@1.0.0",
+      "--quiet",
+      "--filename",
+      "other.tgz",
+    ]);
+    const written = join(String(dir), "other.tgz");
+    expect(stderr).toBe("");
+    expect(stdout).toBe(written + "\n");
+    expect(readdirSync(String(dir))).toEqual(["other.tgz"]);
+    expect(readFileSync(written).equals(await tarball("to-filename", "1.0.0"))).toBe(true);
+    expect(exitCode).toBe(0);
+  });
+
+  test("the scope's registry and token come from bunfig.toml", async () => {
+    using dir = tempDir("pack-spec-bunfig", {
+      "bunfig.toml": `[install.scopes]\n"@private" = { url = "${registry}", token = "bunfig-token" }\n`,
+    });
+    // The default registry has nothing.
+    const nowhere = { BUN_CONFIG_REGISTRY: `${registry}/missing/`, NPM_CONFIG_REGISTRY: `${registry}/missing/` };
+    const { stdout, stderr, exitCode } = await download(String(dir), ["@private/name@1.0.0", "--quiet"], nowhere);
+    expect(stderr).toBe("");
+    expect(stdout).toBe("private-name-1.0.0.tgz\n");
+    expect(
+      readFileSync(join(String(dir), "private-name-1.0.0.tgz")).equals(await tarball("@private/name", "1.0.0")),
+    ).toBe(true);
+    expect(requestsFor("@private/name").map(request => request.authorization)).toEqual([
+      "Bearer bunfig-token",
+      "Bearer bunfig-token",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a tarball that does not have the integrity of the manifest is not written", async () => {
+    using dir = tempDir("pack-spec-integrity", {});
+    const { stdout, stderr, exitCode } = await download(String(dir), ["damaged@1.0.0"]);
+    expect(stderr).toBe("error: Integrity check failed for tarball: damaged@1.0.0\n");
+    expect(normalizeBunSnapshot(stdout, dir)).toBe("bun pack <version> (<revision>)");
+    expect(readdirSync(String(dir))).toEqual([]);
+    expect(exitCode).toBe(1);
+  });
+
+  test.each([
+    [
+      "no-such-version@9.9.9",
+      `error: No version matching "9.9.9" found for specifier "no-such-version" (but package exists)\n`,
+    ],
+    ["no-such-tag@beta", `error: Package "no-such-tag" with tag "beta" not found, but package exists\n`],
+  ])("%s is an error", async (spec, message) => {
+    using dir = tempDir("pack-spec-not-found", {});
+    const { stderr, exitCode } = await download(String(dir), [spec]);
+    expect(stderr).toBe(message);
+    expect(readdirSync(String(dir))).toEqual([]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("a package that the registry does not have is an error", async () => {
+    using dir = tempDir("pack-spec-missing", {});
+    const { stderr, exitCode } = await download(String(dir), ["missing-package@1.0.0"]);
+    expect(stderr).toContain("404");
+    expect(stderr).toContain("'missing-package@1.0.0' does not exist in this registry");
+    expect(readdirSync(String(dir))).toEqual([]);
+    expect(exitCode).toBe(1);
+  });
+
+  function notFromRegistry(typed: string, kind: string) {
+    return `error: bun pm pack can only download a package from a registry, and "${typed}" is ${kind}\n`;
+  }
+
+  function otherFolder(folder: string) {
+    return `note: to pack that folder, run "bun pm pack" with --cwd "${folder}"\n`;
+  }
+
+  // None of these packs the project in the current folder instead.
+  test.each([
+    [["one@1.0.0", "two@1.0.0"], "error: bun pm pack downloads one package at a time, and got 2\n"],
+    [["./folder"], (dir: string) => notFromRegistry("./folder", "a folder") + otherFolder(join(dir, "folder"))],
+    [["file:folder"], (dir: string) => notFromRegistry("file:folder", "a folder") + otherFolder(join(dir, "folder"))],
+    [[".."], (dir: string) => notFromRegistry("..", "a folder") + otherFolder(join(dir, ".."))],
+    ...(isWindows
+      ? ([
+          [[".\\folder"], (dir: string) => notFromRegistry(".\\folder", "a folder") + otherFolder(join(dir, "folder"))],
+          [[".\\local.tgz"], notFromRegistry(".\\local.tgz", "a tarball file")],
+        ] as [string[], string | ((dir: string) => string)][])
+      : []),
+    [[""], "error: bun pm pack got an empty package name\n"],
+    [[" "], "error: bun pm pack got an empty package name\n"],
+    [["local.tgz"], notFromRegistry("local.tgz", "a tarball file")],
+    [["./local.tgz"], notFromRegistry("./local.tgz", "a tarball file")],
+    [["https://example.com/remote.tgz"], notFromRegistry("https://example.com/remote.tgz", "a tarball URL")],
+    [["github:owner/repo"], notFromRegistry("github:owner/repo", "a git repository")],
+    [["owner/repo"], notFromRegistry("owner/repo", "a git repository")],
+    [["alias@npm:target@1.0.0"], notFromRegistry("alias@npm:target@1.0.0", "an npm alias")],
+    [["name@workspace:*"], notFromRegistry("name@workspace:*", "a workspace")],
+    [
+      ["name@1.0.0", "--gzip-level", "5"],
+      "error: --gzip-level cannot be used with a package to download, because the tarball is written as the registry has it\n",
+    ],
+  ] as [string[], string | ((dir: string) => string)][])("%j is an error before any request", async (args, message) => {
+    let hits = 0;
+    await using idle = Bun.serve({
+      port: 0,
+      fetch() {
+        hits++;
+        return new Response("", { status: 500 });
+      },
+    });
+    using dir = tempDir("pack-spec-rejected", {
+      "package.json": JSON.stringify({ name: "the-project", version: "3.0.0" }),
+      "folder/package.json": JSON.stringify({ name: "in-folder", version: "1.0.0" }),
+      "local.tgz": "",
+    });
+    const before = readdirSync(String(dir)).sort();
+    const { stdout, stderr, exitCode } = await download(String(dir), args, {
+      BUN_CONFIG_REGISTRY: idle.url.origin,
+      NPM_CONFIG_REGISTRY: idle.url.origin,
+    });
+    expect(stderr).toBe(typeof message === "string" ? message : message(realpathSync(String(dir))));
+    expect(stdout).toBe("");
+    expect(readdirSync(String(dir)).sort()).toEqual(before);
+    expect(hits).toBe(0);
+    expect(exitCode).toBe(1);
+  });
+
+  test.each([
+    [".", (_: string) => "."],
+    ["./", (_: string) => "./"],
+    ["./.", (_: string) => "./."],
+    ["file:.", (_: string) => "file:."],
+    ["its absolute path", (dir: string) => dir],
+    ["its absolute path and a separator", (dir: string) => dir + sep],
+    ...(isWindows ? ([[".\\", (_: string) => ".\\"]] as [string, (dir: string) => string][]) : []),
+  ])("%s is still the current folder", async (_, typed) => {
+    using dir = tempDir("pack-spec-dot", {
+      "package.json": JSON.stringify({ name: "the-project", version: "3.0.0" }),
+    });
+    const { stdout, stderr, exitCode } = await download(String(dir), [typed(String(dir)), "--quiet"]);
+    expect(stderr).toBe("");
+    expect(stdout).toBe("the-project-3.0.0.tgz\n");
+    expect(tarballEntries(join(String(dir), "the-project-3.0.0.tgz"))).toEqual(["package/package.json"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.skipIf(isWindows)("a symlink to the current folder is still the current folder", async () => {
+    using dir = tempDir("pack-spec-symlink", {
+      "project/package.json": JSON.stringify({ name: "the-project", version: "3.0.0" }),
+    });
+    const project = join(String(dir), "project");
+    await symlink(project, join(String(dir), "link"));
+    const { stdout, stderr, exitCode } = await download(project, [join(String(dir), "link"), "--quiet"]);
+    expect(stderr).toBe("");
+    expect(stdout).toBe("the-project-3.0.0.tgz\n");
+    expect(readdirSync(project).sort()).toEqual(["package.json", "the-project-3.0.0.tgz"]);
+    expect(exitCode).toBe(0);
   });
 });

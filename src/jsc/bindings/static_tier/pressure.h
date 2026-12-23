@@ -19,6 +19,7 @@ static MemoryLevel give_back(i64 coming) {
 // The latest one, and how many bytes have been asked about since.
 NO_ROOT MemoryLevel known_level;
 NO_ROOT i64 asked_bytes;
+constexpr i64 PLENTY = 8l << 30;
 // Takes the bytes that are about to be touched. It only asks for collections, so it can be called anywhere.
 RARE void check_memory(i64 coming) {
   // Under stress, a run has to be the same on any machine.
@@ -27,6 +28,7 @@ RARE void check_memory(i64 coming) {
   if (level.left > 2 * level.reserve || level.left < -level.reserve) ceiling_bytes = 0;
   memory_ends_first = level.reserve && level.left > 0 && !is_short_of(level.left);
   has_little_memory = level.reserve && level.left < 256 << 20;
+  if (level.reserve && level.left < PLENTY && is_connected()) consider_scavenger();
   pressure_bar = i64_min(level.reserve, i64_max(pressure_bar, bar_below(level)));
   if (level.reserve && level.left - coming < pressure_bar && (level = give_back(coming)).left - coming < pressure_bar + std::abs(pressure_bar) / 2) {
     is_pressed = true, is_engine_pressed = is_connected();
@@ -44,18 +46,17 @@ RARE B has_memory_for(i64 bytes) {
   auto level = Natives::Memory::measure(bytes);
   return !level.reserve || level.left - bytes > level.reserve || level.left < 0;
 }
-// Bun's event loop would have started the thread that gives back what malloc has freed. One call of the engine can free much.
-RARE void need_scavenger(void) {
+// Bun's event loop would have started the thread that gives back what malloc has freed. One call of the engine can free gigabytes, however small its input.
+RARE void consider_scavenger(void) {
   NO_ROOT B has_it;
-  if (program.has_system && !is_launching && !std::exchange(has_it, true) && mi_on_thread_idle_start()) mi_on_thread_idle_end();
+  if (has_it || !program.has_system || is_launching) return;
+  if (auto level = Natives::Memory::measure(16 << 20); (has_it = level.reserve && level.left < PLENTY) && mi_on_thread_idle_start()) mi_on_thread_idle_end();
 }
 RARE B is_much_memory(i64 bytes) {
   if (is_prebuilding || has_finished) return false;
   if (STRESSING && stress.seed) return stress.below(2);
   if ((asked_bytes += bytes) > i64_max(known_level.left / 16, 2 << 20)) known_level = Natives::Memory::measure(bytes), asked_bytes = 0;
-  B is_short = known_level.reserve && known_level.left > -known_level.reserve && known_level.left < i64_max(16 * bytes, 2 * known_level.reserve);
-  if (is_short && is_connected()) need_scavenger();
-  return is_short;
+  return known_level.reserve && known_level.left > -known_level.reserve && known_level.left < i64_max(16 * bytes, 2 * known_level.reserve);
 }
 // For a long text that grows. Room takes no memory until it is used, so it gets enough not to move again.
 RARE u64 lasting_room(u64 length, u64 wide, u64 room) {

@@ -1154,7 +1154,7 @@ BINDING(connect) {
     return found == PART(Inherited) ? JSValue() : found;
   };
   isOrdinary = [](JSObject* o) { return call_part(PART(IsOrdinary), { o }).isTrue(); };
-  if (program.has_system && is_much(2 * (state.used_pages * PAGE + state.outside_bytes))) need_scavenger();
+  if (program.has_system && !is_launching) consider_scavenger();
   return BRIDGE.realm = realm, JSC::jsUndefined();
 }
 // Serves the request that the engine was started for, and returns when the program's top level has ended.

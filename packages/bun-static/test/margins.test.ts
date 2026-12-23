@@ -11,7 +11,7 @@ const LIMITS = {
   copies: { spread: 130, assign: 140, clone: 140, inspect: 250, variables: 250, cookies: 0, json5: 0, lengths: 200, form: 170, odd: 0 },
   chunks: { chunks: 280, others: 0 },
   sharing: { lifetimes: 0 },
-  trays: { changes: 0, columns: 270, kinds: 280, escaped: 470 },
+  trays: { changes: 0, columns: 270, kinds: 280, escaped: 470, listed: 250 },
 };
 /** Where only some kinds of programs have one. */
 const OWN_LIMITS: Record<string, Record<string, number>> = {
@@ -40,8 +40,9 @@ describe.skipIf(!hasTier).each(Object.keys(OWN_LIMITS))("no more memory than Bun
   describe.if(without === "inference" && !isASAN)("with the engine", () => {
     beforeAll(() => build("engine", "engine"), 300_000);
     const within = (limit: number, name: string) => run(["./engine", name], { BUN_STATIC_MEMORY_MB: String(limit) });
-    test("starts no thread for malloc if there is plenty of memory", async () => {
-      expect((await within(4000, "threads")).join()).not.toContain("scavenger");
+    test("only starts malloc's thread if one call could use up the memory", async () => {
+      expect((await within(16000, "threads")).join()).not.toContain("scavenger");
+      expect((await within(2000, "threads")).join()).toContain("scavenger");
     });
     test("copies a large answer once", async () => {
       const [length, peak] = await within(2000, "answer");

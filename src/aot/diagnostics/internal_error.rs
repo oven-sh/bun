@@ -82,6 +82,13 @@ pub(crate) enum RemovedModule {
     Number(u32),
 }
 
+#[cfg(test)]
+impl std::fmt::Debug for InternalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(BStr::new(&self.message()), f)
+    }
+}
+
 impl InternalError {
     pub(crate) fn stage(&self) -> Stage {
         match self {

@@ -1,3 +1,4 @@
+use bstr::BStr;
 use bun_ast::Loader;
 use bun_builtin_sources::Archive;
 use bun_sema::hir::FileKind;

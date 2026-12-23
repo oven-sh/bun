@@ -389,7 +389,7 @@ static bool isHeaderOfImage(const Program& header, i64 size)
 }
 
 // The image as the system has loaded it with the executable. It is for when the file cannot be read, since not every sandbox can move a mapping.
-static std::span<char> loaded;
+static std::span<char> imageInMemory;
 RARE bool canMoveMappings()
 {
     SetForScope keeps(errno, +errno);
@@ -402,19 +402,19 @@ RARE bool canMoveMappings()
 RARE bool moveLoadedImage(Program& header)
 {
     // The file may have been cut short.
-    if (!can_read((u64)&loaded.back() - 7))
+    if (!can_read((u64)&imageInMemory.back() - 7))
         return errno = ENOEXEC, false;
-    if (memcpy(&header, &loaded[HEADER_OFFSET], sizeof header); !isHeaderOfImage(header, loaded.size()))
+    if (memcpy(&header, &imageInMemory[HEADER_OFFSET], sizeof header); !isHeaderOfImage(header, imageInMemory.size()))
         return errno = ENOEXEC, false;
     auto move = [](u64 offset, u64 size, u64 to, bool isWritable) {
-        return !size || (mremap(&loaded[offset], size, size, MREMAP_MAYMOVE | MREMAP_FIXED, to) != MAP_FAILED && (!isWritable || !mprotect((P)to, size, PROT_READ | PROT_WRITE)));
+        return !size || (mremap(&imageInMemory[offset], size, size, MREMAP_MAYMOVE | MREMAP_FIXED, to) != MAP_FAILED && (!isWritable || !mprotect((P)to, size, PROT_READ | PROT_WRITE)));
     };
     if (header.notes_size)
-        notes = (u8*)&loaded[SEGMENT + header.data_size + header.code_size];
+        notes = (u8*)&imageInMemory[SEGMENT + header.data_size + header.code_size];
     if (!provideAddresses(header))
         return false;
-    memcpy((P)SHAPES, loaded.data() + SEGMENT + header.shapes, header.shapes_size);
-    memcpy((P)SHAPES + header.shapes_size, loaded.data() + header.heap_offset + header.heap_size, header.built_shapes_size);
+    memcpy((P)SHAPES, imageInMemory.data() + SEGMENT + header.shapes, header.shapes_size);
+    memcpy((P)SHAPES + header.shapes_size, imageInMemory.data() + header.heap_offset + header.heap_size, header.built_shapes_size);
     return move(SEGMENT, header.data_size, IMAGE, true) && move(SEGMENT + header.data_size, header.code_size, CODE, false) && move(header.heap_offset, header.heap_size, HEAP, true);
 }
 
@@ -424,12 +424,12 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
     if (getpagesize() > MAX_SYSTEM_PAGE)
         return "the page size of this kernel is too large";
     int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0 && (loaded.empty() || !canMoveMappings()))
+    if (fd < 0 && (imageInMemory.empty() || !canMoveMappings()))
         return strerror(errno);
     Program header;
     bool isValid = pread(fd, &header, sizeof header, offset + HEADER_OFFSET) == sizeof header && isHeaderOfImage(header, lseek(fd, 0, SEEK_END) - offset);
-    if (isValid && lean.is_on && !loaded.empty())
-        munmap(loaded.data(), loaded.size());
+    if (isValid && lean.is_on && !imageInMemory.empty())
+        munmap(imageInMemory.data(), imageInMemory.size());
     errno = isValid ? 0 : ENOEXEC;
     bool isMapped = isValid && provideAddresses(header)
         && mmap((P)IMAGE, header.data_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + SEGMENT) != MAP_FAILED
@@ -439,7 +439,7 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
         && (!header.built_shapes_size || mmap((P)SHAPES + header.shapes_size, header.built_shapes_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + header.heap_offset + header.heap_size) != MAP_FAILED)
         && (!header.heap_size || mmap((P)HEAP, header.heap_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + header.heap_offset) != MAP_FAILED);
     // Otherwise another path may lead to the file.
-    if (!isValid && !loaded.empty() && canMoveMappings())
+    if (!isValid && !imageInMemory.empty() && canMoveMappings())
         isMapped = moveLoadedImage(header), ahead.file = 0;
     const char* failure = isMapped ? nullptr : explainRefusal(errno);
     close(fd);
@@ -820,7 +820,7 @@ extern "C" void Bun__StaticTier__runEmbedded(int argc, char** argv, bool isEntry
         return;
     planPages();
     Bun__StaticTier__denyWriteExecute();
-    loaded = { loadedImage(), embedded.size };
+    imageInMemory = { loadedImage(), embedded.size };
     const char* failure = runImage(names.self, offsetOfImage(), argc, argv);
     // There may be no /proc, or its link may lead to ld.so. The caller chooses this path, so it is not for a process with more privileges.
     if (failure && (errno == ENOENT || errno == ENOEXEC) && !getauxval(AT_SECURE))

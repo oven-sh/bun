@@ -193,6 +193,8 @@ export const pins = {
         aarch64: "ac68372cf4a976e6a206858fd9b28c68e49d37d650b9b8653270038a6e7bc174",
       },
     },
+    // The oldest Alpine release that has each major. The images' own stops at an older one. Not edge: #50773.
+    alpineBranch: { "23": "v3.25" } as Record<string, `v${number}.${number}`>,
   },
   rust: {
     rustup: "1.28.2",
@@ -1072,17 +1074,19 @@ function llvm(image: Image): Tool {
     };
   }
   if (image.distro === "alpine") {
+    const branch = pins.llvm.alpineBranch[major];
+    if (!branch) throw new BuildError(`pins.llvm.alpineBranch names no branch of Alpine for LLVM ${major}`);
     return {
       name: "llvm",
       identity: packageDatabase,
       steps: [
         comment(
-          "Alpine's release stops at an older LLVM; newer majors are in edge/main. `@edge` is a tagged\n" +
-            "repository: apk takes a package from it only when asked for with the tag, so musl and libstdc++\n" +
-            "stay the release's. llvmN-dev is left out: it needs edge's python3.",
+          `Alpine ${image.release} stops at an older LLVM; ${branch} has this major. \`@llvm\` is a tagged repository:\n` +
+            "apk takes from it only what is asked for with the tag, and what that needs and the image's release\n" +
+            `lacks, so musl and libstdc++ stay ${image.release}'s. llvmN-dev is left out: it needs ${branch}'s python3.`,
         ),
-        appendLines("/etc/apk/repositories", [`@edge ${mirrors.alpine}/edge/main`]),
-        apkAdd([`llvm${major}@edge`, `clang${major}@edge`, `lld${major}@edge`, "scudo-malloc"], { update: true }),
+        appendLines("/etc/apk/repositories", [`@llvm ${mirrors.alpine}/${branch}/main`]),
+        apkAdd([`llvm${major}@llvm`, `clang${major}@llvm`, `lld${major}@llvm`, "scudo-malloc"], { update: true }),
         comment("llvm-symbolizer, llvm-objcopy and the rest are only versioned in /usr/bin."),
         addToPath(`/usr/lib/llvm${major}/bin`),
       ],

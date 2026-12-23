@@ -432,6 +432,7 @@ function bridge(roots, units, open) {
     (times.set(o, now), request(Op.RENEW, o, kind, now));
   }
   const giveBack = buffer => request(Op.DETACH, buffer);
+  const adopt = real => request(Op.RENEW, real, "properties");
 
   // The engine's collector does not know what wrappers and handles keep alive, so it is run when their weight has grown.
 
@@ -1714,7 +1715,8 @@ function bridge(roots, units, open) {
       pin: pinBuffer,
       /** For an object that only the library has. */
       withFirstMembers: o => Object.setPrototypeOf(o, firstPrototypeOf(Object.getPrototypeOf(o))),
-      pollStream: binding.pollStream,
+      watchReal: binding.watchReal,
+      takeQueueOfStream: binding.takeQueueOfStream,
       showUseOfStream: binding.showUseOfStream,
       endingOfStream: binding.endingOfStream,
       startWritable: binding.startWritable,
@@ -2007,7 +2009,7 @@ function bridge(roots, units, open) {
   // prettier-ignore
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow, pace,
     likenessOf, optionOf, isOrdinary, reclaim, giveBack, update, expectRealms, identify, traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
-    SERIALIZERS, replacements, open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
+    SERIALIZERS, replacements, adopt, open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
   if (open) binding.watchSources(copyIds, originals, times, decorations);
   if (open && units.length) binding.expectCode(false);
   const isWaiting = binding.run();

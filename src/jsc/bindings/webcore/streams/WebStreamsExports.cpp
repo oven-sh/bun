@@ -216,7 +216,7 @@ extern "C" void ReadableStream__markAsStaticBody(JSC::EncodedJSValue possibleRea
         stream->m_isStaticBody = true;
 }
 
-// The next five are for streams that stand for those of the static tier (packages/bun-static/runtime/system/mirrors.js).
+// The next six are for streams that stand for those of the static tier (packages/bun-static/runtime/system/mirrors.js).
 namespace StaticStreamFlag {
 static constexpr uint8_t Disturbed = 1 << 0;
 static constexpr uint8_t Locked = 1 << 1;
@@ -224,13 +224,20 @@ static constexpr uint8_t Consumed = 1 << 2;
 static constexpr uint8_t Readable = 1 << 3;
 static constexpr uint8_t WantsMore = 1 << 4;
 static constexpr uint8_t HasController = 1 << 5;
+static constexpr uint8_t Failing = 1 << 6;
+static constexpr uint8_t Idle = 1 << 7;
 }
 
-// The static source tracks its own start and pulls, so this also leaves the controller ready to call pull() again.
-extern "C" uint8_t ReadableStream__pollForStaticSource(JSC::EncodedJSValue possibleReadableStream)
+// The static source tracks its own start and pulls, so this also leaves a readable's controller ready to call pull() again.
+extern "C" uint8_t WebStream__pollForStaticTier(JSC::EncodedJSValue possibleStream)
 {
     using namespace StaticStreamFlag;
-    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
+    if (auto* stream = dynamicDowncast<JSWritableStream>(JSValue::decode(possibleStream))) {
+        if (stream->m_state != WritableStreamState::Writable)
+            return stream->m_state == WritableStreamState::Closed ? 0 : Failing;
+        return isWritableStreamLocked(stream) || writableStreamCloseQueuedOrInFlight(stream) || !stream->m_controller->m_queue.isEmpty() ? 0 : Idle;
+    }
+    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleStream));
     if (!stream)
         return 0;
     uint8_t flags = (stream->m_disturbed ? Disturbed : 0) | (isReadableStreamLocked(stream) ? Locked : 0) | (stream->m_state == ReadableStreamState::Readable ? Readable : 0);
@@ -257,6 +264,39 @@ extern "C" void ReadableStream__showStaticUse(JSC::EncodedJSValue possibleReadab
         stream->m_disturbed = true;
     if (flags & StaticStreamFlag::Consumed)
         stream->markConsumedAsBody();
+}
+
+// Empties the queue of an open, unlocked stream, and returns each chunk followed by its size. Undefined if the queue has to stay.
+extern "C" JSC::EncodedJSValue ReadableStream__takeQueueForStaticSource(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue possibleReadableStream)
+{
+    // The queue comes back whenever the reader is released, which would take quadratic time for a long one.
+    static constexpr size_t maxChunks = 16;
+    auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
+    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
+    if (!stream || stream->m_state != ReadableStreamState::Readable || isReadableStreamLocked(stream))
+        return JSValue::encode(jsUndefined());
+    if (stream->m_controllerKind == ControllerKind::Byte) {
+        auto* controller = uncheckedDowncast<JSReadableByteStreamController>(stream->m_controller.get());
+        if (controller->m_queue.isEmpty() && controller->m_pendingPullIntos.isEmpty())
+            RELEASE_AND_RETURN(scope, JSValue::encode(constructEmptyArray(globalObject, nullptr)));
+    }
+    if (stream->m_controllerKind != ControllerKind::Default)
+        return JSValue::encode(jsUndefined());
+    auto* controller = uncheckedDowncast<JSReadableStreamDefaultController>(stream->m_controller.get());
+    auto& queue = controller->m_queue;
+    if (queue.size() > maxChunks)
+        return JSValue::encode(jsUndefined());
+    auto* items = constructEmptyArray(globalObject, nullptr, 2 * queue.size());
+    RETURN_IF_EXCEPTION(scope, {});
+    controller->m_closeRequested = false;
+    for (unsigned i = 0; !queue.isEmpty();) {
+        for (JSValue item : { queue.peekQueueValue(), jsNumber(queue.first().size) }) {
+            items->putDirectIndex(globalObject, i++, item);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+        queue.dequeueValue(WTF::Locker { controller->cellLock() });
+    }
+    return JSValue::encode(items);
 }
 
 extern "C" JSC::EncodedJSValue WebStream__closedPromise(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue possibleStream)

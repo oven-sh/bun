@@ -23,6 +23,7 @@
 #include <JavaScriptCore/AOTObject.h>
 #include <JavaScriptCore/AOTStaticCode.h>
 #include <JavaScriptCore/AOTWasmInterface.h>
+#include <JavaScriptCore/ChainedWatchpoint.h>
 #include <JavaScriptCore/DeferTermination.h>
 #include <JavaScriptCore/DateInstance.h>
 #include <JavaScriptCore/HeapIterationScope.h>
@@ -286,7 +287,7 @@ template<auto target> static NEVER_INLINE decltype(target) addressInRuntime()
     decltype(target) volatile address = target;
     return address;
 }
-#define RUNTIME_ENTRIES(X) X(start) X(new_binding) X(expect_realms) X(anchor_wrapper) X(lasting_wasm_buffer) X(with_static_frames) X(handler_of) X(has_likeness) X(peek_member)
+#define RUNTIME_ENTRIES(X) X(start) X(new_binding) X(expect_realms) X(anchor_wrapper) X(lasting_wasm_buffer) X(with_static_frames) X(handler_of) X(is_pristine) X(has_likeness) X(peek_member)
 static constexpr struct CheckedEntries {
 #define X(name) decltype(&Checked::name) name = Checked::name;
     RUNTIME_ENTRIES(X)
@@ -530,6 +531,11 @@ extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue value)
     return likenessOf && OF_RUNTIME(handler_of)(JSC::asObject(JSC::JSValue::decode(value)));
 }
 
+extern "C" bool Bun__StaticTier__isPristine(JSC::EncodedJSValue value)
+{
+    return likenessOf && OF_RUNTIME(is_pristine)(JSC::asObject(JSC::JSValue::decode(value)));
+}
+
 template<typename T> constexpr char letterOf = std::is_void_v<T> ? 'v' : std::is_same_v<T, f64> ? 'd'
     : std::is_same_v<T, B>                                                                      ? 'b'
     : std::is_same_v<T, i32> || std::is_same_v<T, u32>                                          ? 'w'
@@ -723,6 +729,7 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__ownOrPrototype(JSC::JSGlobalObje
 extern "C" bool Bun__StaticTier__isOrdinary(JSC::JSObject*) { return true; }
 extern "C" bool Bun__StaticTier__hasLikeness(JSC::EncodedJSValue) { return false; }
 extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue) { return false; }
+extern "C" bool Bun__StaticTier__isPristine(JSC::EncodedJSValue) { return false; }
 extern "C" void Bun__StaticTier__expectRealms(bool) {}
 extern "C" void Bun__StaticTier__noteSource() {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__peek(JSC::JSObject*, JSC::EncodedJSValue) { return 0; }

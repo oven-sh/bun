@@ -13,7 +13,7 @@ enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 enum class Word { Return, Throw, Inherit, List, Get, Set, Call, UsualObject, Object, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
 static constexpr ASCIILiteral WORDS[] = { "return"_s, "throw"_s, "inherit"_s, "list"_s, "get"_s, "set"_s, "call"_s, "usual object"_s, "object"_s, "error"_s, "usual array"_s, "array"_s, "function"_s, "method"_s, "shared"_s, "buffer"_s, "view"_s, "promise"_s, "proxy"_s };
 // The arguments of `connect`.
-enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Relieve, Likeness, Option, IsOrdinary, Reclaim, GiveBack, Update, ExpectRealms, Identify, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, Serializers, Replacements, Count };
+enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Relieve, Likeness, Option, IsOrdinary, Reclaim, GiveBack, Update, ExpectRealms, Identify, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, Serializers, Replacements, Adopt, Count };
 // What a wrapper is taken to keep alive.
 constexpr u64 WRAPPER_BYTES = 1024;
 // In case it is far more, the engine also collects when the static heap has doubled and grown by this.
@@ -27,6 +27,7 @@ constexpr i64 ANCHOR_CREDIT = 1 << 15, MAX_WEAK_KEYS = 1 << 15;
 // In place of the node of an object that only the tables hold, and that no edge starts or ends at.
 constexpr i32 ISOLATED = 1;
 constexpr u32 UNMARKED = 256;
+constexpr u32 WATCHES_IN_GROUP = 256;
 
 struct Bridge {
   // A number, or a string or buffer.
@@ -50,6 +51,11 @@ struct Bridge {
   // The keys of those that jobs have got in this pause. See "keptByJobs" in engine.js.
   WTF::HashSet<u64> kept_by_jobs;
   B runs_code { false }, keeps_wrappers { false };
+  // See watch_real. A change fires the set of all, and that of the object's group of ids.
+  struct Watch { JSC::Weak<JSObject> object; B is_pristine; JSC::ChainedWatchpoint of_all, of_group; };
+  struct Watches { JSC::InlineWatchpointSet set { JSC::IsWatched }; std::unique_ptr<Watch> by_id[WATCHES_IN_GROUP]; };
+  JSC::InlineWatchpointSet all_watches { JSC::IsWatched };
+  WTF::Vector<std::unique_ptr<Watches>> watches;
   // See anchor_tied. Each new wrapper adds to the credit.
   B may_tie { false };
   i64 anchor_credit { ANCHOR_CREDIT };
@@ -430,6 +436,52 @@ OUTLINE void reclaim(u64 lent, u64 loans) {
   for (u64 n = loans, end = BRIDGE.loans.size(); scope.clearExceptionExceptTermination() && n < end; n++)
     if (auto* o = dynamicDowncast<JSC::JSArrayBuffer>(wrapper_at(BRIDGE.loans[n])); o && o->impl()->isDetached()) call_part(PART(GiveBack), { o });
   BRIDGE.depth--, BRIDGE.lent = lent, BRIDGE.loans.shrink(loans);
+}
+// Returns whether it has been fired, and makes it valid again.
+static B take_firing(JSC::InlineWatchpointSet& set) { return set.hasBeenInvalidated() && (std::destroy_at(&set), std::construct_at(&set, JSC::IsWatched)); }
+// A script may change the properties of the engine's object for a static one. It gets a structure of its own, which it then leaves.
+static void watch_real(JSObject* o, u32 id) {
+  auto& vm = BRIDGE.realm->vm();
+  B is_first = !o->structure()->didTransition();
+  if (o->structure()->isDictionary()) o->flattenDictionaryObject(vm);
+  o->convertToDictionary(vm), o->flattenDictionaryObject(vm);
+  if (BRIDGE.watches.size() <= id / WATCHES_IN_GROUP) BRIDGE.watches.grow(id / WATCHES_IN_GROUP + 1);
+  auto& group = BRIDGE.watches[id / WATCHES_IN_GROUP];
+  if (!group) group.reset(new Bridge::Watches);
+  // A watchpoint cannot be made for a set that has been fired.
+  B was_any = take_firing(BRIDGE.all_watches), was_in_group = take_firing(group->set);
+  auto* watch = new Bridge::Watch { JSC::Weak(o), is_first, { BRIDGE.realm, BRIDGE.all_watches }, { BRIDGE.realm, group->set } };
+  group->by_id[id % WATCHES_IN_GROUP].reset(watch);
+  o->structure()->addTransitionWatchpoint(&watch->of_all), o->structure()->addTransitionWatchpoint(&watch->of_group);
+  if (was_any) BRIDGE.all_watches.fireAll(vm, "changed");
+  if (was_in_group) group->set.fireAll(vm, "changed");
+}
+// Static code takes over what has changed in those.
+OUTLINE void adopt_changes(void) {
+  auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
+  if (scope.exception()) return;
+  JSC::MarkedArgumentBuffer changed;
+  take_firing(BRIDGE.all_watches);
+  for (auto& group : BRIDGE.watches) {
+    if (!group || !take_firing(group->set)) continue;
+    for (auto& watch : group->by_id) {
+      if (!watch || watch->of_all.isOnList()) continue;
+      if (watch->object) changed.append(watch->object.get());
+      watch = nullptr;
+    }
+  }
+  BRIDGE.depth++;
+  for (u64 n = 0; n < changed.size(); n++) {
+    if (!scope.exception()) call_part(PART(Adopt), { changed.at(n) }), scope.clearExceptionExceptTermination();
+    if (i32 id = BRIDGE.host_ids.get(JSC::asObject(changed.at(n))); id > 0) watch_real(JSC::asObject(changed.at(n)), id);
+  }
+  BRIDGE.depth--;
+}
+// Whether it would still have the structure of its class, but for watch_real.
+static B is_pristine(JSObject* o) {
+  u32 id = BRIDGE.host_ids.get(o), group = id / WATCHES_IN_GROUP;
+  auto* watch = group < BRIDGE.watches.size() && BRIDGE.watches[group] ? BRIDGE.watches[group]->by_id[id % WATCHES_IN_GROUP].get() : nullptr;
+  return watch && watch->object.get() == o && watch->is_pristine && watch->of_all.isOnList();
 }
 // A script may have changed a date that it hands back. Returns whether that is a copy.
 OUTLINE B update_original(JSObject* o) {
@@ -893,6 +945,7 @@ static void* serve(void) {
   if (exception) result = exception->value();
   B throws = exception;
   if (UNLIKELY(BRIDGE.lent > lent || BRIDGE.loans.size() > loans)) reclaim(lent, loans);
+  if (UNLIKELY(BRIDGE.all_watches.hasBeenInvalidated()) && !is_question) adopt_changes();
   if (UNLIKELY(is_too_long(result)))
     throws = true, result = is_question ? JSValue(JSC::jsString(BRIDGE.realm->vm(), String("RangeError  Out of memory"_s))) : JSC::createOutOfMemoryError(BRIDGE.realm);
   if (JSObject* o = result.getObject(); o && !hands_back(o) && UNLIKELY(o->isErrorInstance()) && (exception || word != Word::Get) && !static_id(o).isNumber()) note_crossing(o, true);
@@ -978,6 +1031,7 @@ BINDING(run) {
 BINDING(resume) {
   if (UNLIKELY(!BRIDGE.kept_by_jobs.isEmpty())) for (u64 key : std::exchange(BRIDGE.kept_by_jobs, {})) BRIDGE.loans.append(key - 1);
   if (UNLIKELY(BRIDGE.lent | BRIDGE.loans.size())) reclaim(0, 0);
+  if (UNLIKELY(BRIDGE.all_watches.hasBeenInvalidated())) adopt_changes();
   return start_message(), put(RETURN_OP), put_value(JSC::jsBoolean(Natives::Guest::isIdle())), await_reply([] { return programStack; });
 }
 BINDING(trackContexts) { return beginTrackingAsyncContexts(realm), JSC::jsUndefined(); }
@@ -990,6 +1044,7 @@ INLINE JSValue make_request(JSC::JSGlobalObject* realm, i32 op, u64 count, auto 
   if (BRIDGE.is_answering) return JSC::throwTypeError(realm, scope, "Statically compiled code cannot be called here"_s), JSValue();
   // No request of the program ends behind what a job of the engine does to a copy. That may still be reading its operands.
   if (UNLIKELY(BRIDGE.lent | BRIDGE.loans.size()) && !BRIDGE.depth && !BRIDGE.start && (op < NEW_OP || (op >= TICK_OP && op <= SETTLED_OP))) reclaim(0, 0);
+  if (UNLIKELY(BRIDGE.all_watches.hasBeenInvalidated()) && !BRIDGE.start && (op <= NEW_OP || (op >= TICK_OP && op <= SETTLED_OP))) adopt_changes();
   u64 room = 0;
   for (u64 n = 0; n < count; n++) {
     JSValue x = value_at(n);
@@ -1155,8 +1210,8 @@ BINDING(amend) {
   ReadableStream__markAsStaticBody(JSValue::encode(ARGUMENT(0)));
   return JSValue::decode(Bun__StaticWeb__amend(realm, JSValue::encode(ARGUMENT(0)), JSValue::encode(ARGUMENT(1))));
 }
-extern "C" uint8_t ReadableStream__pollForStaticSource(JSC::EncodedJSValue possibleReadableStream);
-BINDING(pollStream) { return JSC::jsNumber(ReadableStream__pollForStaticSource(JSValue::encode(ARGUMENT(0)))); }
+extern "C" JSC::EncodedJSValue ReadableStream__takeQueueForStaticSource(JSC::JSGlobalObject*, JSC::EncodedJSValue possibleReadableStream);
+BINDING(takeQueueOfStream) { return JSValue::decode(ReadableStream__takeQueueForStaticSource(realm, JSValue::encode(ARGUMENT(0)))); }
 extern "C" void ReadableStream__showStaticUse(JSC::EncodedJSValue possibleReadableStream, uint8_t flags);
 BINDING(showUseOfStream) { return ReadableStream__showStaticUse(JSValue::encode(ARGUMENT(0)), ARGUMENT(1).asNumber()), JSC::jsUndefined(); }
 extern "C" JSC::EncodedJSValue WebStream__closedPromise(JSC::JSGlobalObject*, JSC::EncodedJSValue possibleStream);
@@ -1164,11 +1219,7 @@ BINDING(endingOfStream) { return JSValue::decode(WebStream__closedPromise(realm,
 extern "C" void WritableStream__markAsStarted(JSC::EncodedJSValue possibleWritableStream);
 BINDING(startWritable) { return WritableStream__markAsStarted(JSValue::encode(ARGUMENT(0))), JSC::jsUndefined(); }
 extern "C" JSC::EncodedJSValue WritableStream__storedError(JSC::EncodedJSValue possibleWritableStream);
-// The second argument if it has none.
-BINDING(errorOfWritable) {
-  JSValue error = JSValue::decode(WritableStream__storedError(JSValue::encode(ARGUMENT(0))));
-  return error ? error : ARGUMENT(1);
-}
+BINDING(errorOfWritable) { return JSValue::decode(WritableStream__storedError(JSValue::encode(ARGUMENT(0)))) ?: JSC::jsUndefined(); }
 BINDING(offered) { return (*Natives::Handles<Natives::Offer>::all().extract(ARGUMENT(0).asNumber()).mapped())(realm); }
 BINDING(joinLoop) { return Natives::Guest::join(realm, ARGUMENT(0), ARGUMENT(1), ARGUMENT(2).isTrue()), JSC::jsUndefined(); }
 BINDING(finishJobs) { return Natives::Guest::finishJobs(), JSC::jsUndefined(); }
@@ -1194,6 +1245,7 @@ BINDING(watchSources) {
   return noteSource = note_source, JSC::jsUndefined();
 }
 BINDING(keepsWrappers) { return JSC::jsBoolean(BRIDGE.keeps_wrappers); }
+BINDING(watchReal) { return watch_real(JSC::asObject(ARGUMENT(0)), BRIDGE.host_ids.get(JSC::asObject(ARGUMENT(0)))), JSC::jsUndefined(); }
 // Takes whether all wrappers have to stay.
 BINDING(expectCode) {
   note_source();
@@ -1295,8 +1347,8 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   JSObject* binding = JSC::constructEmptyObject(realm);
 #define X(name) binding->putDirect(vm, JSC::Identifier::fromString(vm, #name ""_s), JSC::JSFunction::create(vm, realm, 0, #name ""_s, bound<Binding::name>, JSC::ImplementationVisibility::Private));
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
-  X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorTied)
-  X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(pollStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
+  X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(watchReal) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorTied)
+  X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
   X(originOf) X(callThen) X(blankBeside)
 #undef X
   return binding;

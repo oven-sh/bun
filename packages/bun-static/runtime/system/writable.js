@@ -217,7 +217,7 @@ class PipedWrite {
 }
 /** As JSStreamPipeToOperation.cpp, job for job. Undefined if the engine has the destination, or has to word an error. */
 function pipe(source, destination, options, throwsAtOnce) {
-  const sink = $writableStateOf(destination);
+  const sink = $writableStateOf(destination, !source.isLocked);
   if (!sink || !isDictionary(options)) return;
   const { preventAbort, preventCancel, preventClose, signal } = options ?? {};
   if (signal !== undefined && !(signal instanceof AbortSignal)) return;
@@ -307,7 +307,7 @@ function pipe(source, destination, options, throwsAtOnce) {
 function makeRealStream() {
   const sink = $writableStateOf(this);
   const mirror = (sink.mirror = new (require("./mirrors").SinkMirror)(sink));
-  return (mirror.takeQueue(), withOwnProperties(mirror.real, this));
+  return (mirror.takeQueue(), withOwnProperties(mirror.real, this, () => mirror.takeQueue()));
 }
 class WritableStream {
   #sink;
@@ -342,7 +342,11 @@ class WritableStream {
   }
   static {
     $hasWritableBrand = o => $isObject(o) && #sink in o;
-    asInterface(this, ($writableStateOf = o => ($isObject(o) && #sink in o && !o.#sink.hasMoved ? o.#sink : undefined)));
+    $writableStateOf = (o, isToLock) => {
+      const sink = $isObject(o) && #sink in o ? o.#sink : undefined;
+      return !sink?.hasMoved || (isToLock && sink.mirror.returnQueue()) ? sink : undefined;
+    };
+    asInterface(this, $writableStateOf);
     inspectsAs(
       this,
       o =>
@@ -378,7 +382,7 @@ class WritableStreamDefaultWriter {
   #pen;
   #stream;
   constructor(stream) {
-    const sink = $writableStateOf(stream);
+    const sink = $writableStateOf(stream, true);
     if (!sink) return constructInEngine(WritableStreamDefaultWriter, new.target, [stream]);
     [this.#pen, this.#stream] = [new Pen(sink), stream];
   }

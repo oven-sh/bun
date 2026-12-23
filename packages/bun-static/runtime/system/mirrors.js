@@ -1,19 +1,29 @@
 // The engine's streams for static ones. The engine has the locks and the queues, so that its native readers and writers
 // get each chunk when they would without this tier. The sources, the sinks and the timing of their steps stay here.
 
-const { OURS, nothing, constructInEngine, callInEngine, withFirstMembers } = require("./interfaces");
+const { nothing, constructInEngine, callInEngine, withFirstMembers } = require("./interfaces");
 const { OPEN, CLOSED, ERRORED, DONE, upon, react, Deferred, quietly, Lock } = require("./readable");
 
 /** As StaticStreamFlag in WebStreamsExports.cpp. */
-const [DISTURBED, LOCKED, CONSUMED, READABLE, WANTS_MORE, HAS_CONTROLLER] = [1, 2, 4, 8, 16, 32];
+const [DISTURBED, LOCKED, CONSUMED, READABLE, WANTS_MORE, HAS_CONTROLLER, FAILING, IDLE] = [1, 2, 4, 8, 16, 32, 64, 128];
 /** The result of "start", since the engine's stream is started natively and at once. */
 const NEVER = { __proto__: null, then: nothing };
 /** Chunks that are in the queue already keep their sizes, which are in the list. */
 const strategyFor = (highWaterMark, size, known) => ({
   __proto__: null,
   highWaterMark,
-  size: size && (chunk => (known.length ? known.shift() : size(chunk))),
+  size: size && (chunk => (known.length ? known.shift() : weigh(size, chunk))),
 });
+/** Above 0 while the engine is about to add a chunk to a queue, which has to stay there. */
+let weighings = 0;
+function weigh(size, chunk) {
+  weighings++;
+  try {
+    return +size(chunk);
+  } finally {
+    weighings--;
+  }
+}
 
 /**
  * While static code has locked the stream, this only shows its state. Otherwise the queue moves here.
@@ -48,7 +58,7 @@ class SourceMirror {
   }
   /** Returns the flags. After this, the engine calls "pull" the next time that it could, and does not wait for the last call. */
   #poll() {
-    return $prelude.engine("pollStream", this.real);
+    return $prelude.pollStream(this.real);
   }
   get isOpen() {
     return !!(this.#poll() & READABLE);
@@ -78,6 +88,18 @@ class SourceMirror {
     [source.outlet, source.hasMoved] = [this, true];
     this.pour();
     if (source.isClosing) this.close();
+  }
+  /** For static code that is about to lock the stream, so that its chunks need not cross. Returns whether it could. */
+  returnQueue() {
+    const source = this.#source;
+    const items = !weighings && source.state === OPEN && $prelude.engine("takeQueueOfStream", this.real);
+    if (!items) return false;
+    for (let n = 0, { length } = items; n < length; n += 2) source.queue.add(items[n], items[n + 1]);
+    this.#shown |= this.#poll() & DISTURBED;
+    [source.outlet, source.hasMoved] = [undefined, false];
+    if (this.#shown & DISTURBED) source.isDisturbed = true;
+    // That code may fail first.
+    return (react(DONE, () => source.hasMoved || this.takeQueue()), true);
   }
   pour() {
     const source = this.#source;
@@ -134,8 +156,9 @@ class SinkMirror {
   #isAborting = false;
   #hasCaughtUp = false;
   #aborted;
+  #size;
   constructor(sink) {
-    this.#sink = sink;
+    [this.#sink, this.#size] = [sink, sink.size];
     const steps = {
       __proto__: null,
       start: controller => ((this.#controller = withFirstMembers(controller)), this.#started.promise),
@@ -146,7 +169,7 @@ class SinkMirror {
     const strategy = strategyFor(sink.limit, sink.size, this.#sizes);
     this.real = constructInEngine(WritableStream, WritableStream, [steps, strategy]);
     if (sink.hasStarted) $prelude.engine("startWritable", this.real);
-    this.#writer = withFirstMembers(callInEngine("WritableStream", "getWriter", this.real, []));
+    this.#lock();
     const { signal } = this.#controller;
     signal.addEventListener("abort", () => {
       this.catchUp();
@@ -157,6 +180,9 @@ class SinkMirror {
     upon($prelude.engine("endingOfStream", this.real), undefined, () => this.catchUp());
     const end = () => this.#writer && this.#showEnding();
     react(sink.ending.promise, end, end);
+  }
+  #lock() {
+    this.#writer = withFirstMembers(callInEngine("WritableStream", "getWriter", this.real, []));
   }
   #showEnding() {
     const { state, closing, aborting, error } = this.#sink;
@@ -173,9 +199,8 @@ class SinkMirror {
   /** Gives the sink an error or an abort that has begun in the engine, which would wait for the current write to tell it. */
   catchUp() {
     const sink = this.#sink;
-    if (sink.state !== OPEN || this.#hasCaughtUp) return;
-    const error = $prelude.engine("errorOfWritable", this.real, OURS);
-    if (error === OURS) return;
+    if (sink.state !== OPEN || this.#hasCaughtUp || !($prelude.pollStream(this.real) & FAILING)) return;
+    const error = $prelude.engine("errorOfWritable", this.real);
     this.#hasCaughtUp = true;
     this.#isAborting ? quietly((this.#aborted = sink.abort(error))) : sink.fail(error);
   }
@@ -204,6 +229,14 @@ class SinkMirror {
     if (closing && sink.current === closing) sink.current = sink.closing;
     this.#showEnding();
     this.#writer = this.#writer.releaseLock();
+  }
+  /** As for a source, but only an empty one. */
+  returnQueue() {
+    const sink = this.#sink;
+    if (sink.state !== OPEN || sink.current || !($prelude.pollStream(this.real) & IDLE)) return false;
+    this.#lock();
+    [sink.hasMoved, sink.size] = [false, this.#size];
+    return (react(DONE, () => this.takeQueue()), true);
   }
 }
 

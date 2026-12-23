@@ -67,3 +67,34 @@ for (const crossed of [response => response, response => response.body]) {
   controller.error("of the sink");
   log(writer.desiredSize, await outcome(writer.closed));
 }
+
+// The queue goes back and forth with the lock.
+const readOne = new Function("s", "/* bun:jsc */ const r = s.getReader(); return r.read().finally(() => r.releaseLock())");
+for (const length of [5, 20]) {
+  let controller;
+  const stream = new ReadableStream({ start: c => void (controller = c) }, { highWaterMark: 100, size: n => n });
+  for (let n = 0; n < length; n++) controller.enqueue(n);
+  controller.close();
+  for (let n = 0; n <= length; n += 2) {
+    const [there, reader] = [await readOne(stream), stream.getReader()];
+    log(there, await reader.read(), controller.desiredSize, reader.releaseLock());
+  }
+}
+
+const spawnThere = new Function("command, options", "/* bun:jsc */ return Bun.spawn(command, options)");
+const failing = [
+  { pull: async c => (await turn(), c.enqueue("a"), c.error("late")) },
+  { start: c => (c.enqueue("a"), c.enqueue("b")), pull: () => Promise.reject("of a pull") },
+];
+process.on("unhandledRejection", () => {});
+for (const spawn of [Bun.spawn, spawnThere])
+  for (const source of failing) log(await spawn(["cat"], { stdin: new ReadableStream(source) }).stdout.text());
+
+{
+  const start = c => c.enqueue("<p>");
+  using server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(new ReadableStream({ start })) });
+  const controller = new AbortController();
+  const response = await fetch(server.url, { signal: controller.signal });
+  (controller.abort("of the signal"), await turn());
+  log(await outcome(Promise.try(() => new HTMLRewriter().transform(response).status)));
+}

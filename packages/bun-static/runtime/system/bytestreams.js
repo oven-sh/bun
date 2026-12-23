@@ -377,7 +377,7 @@ class ReadableStreamBYOBReader {
   #lock;
   #stream;
   constructor(stream) {
-    const source = $readableStateOf(stream);
+    const source = $readableStateOf(stream, true);
     if (!source) return constructInEngine(ReadableStreamBYOBReader, new.target, [stream]);
     if (!source.isOfBytes && !source.isLocked)
       throw new TypeError("A BYOB reader requires a ReadableStream with an underlying byte source");

@@ -19,5 +19,16 @@ const response = new Response(Buffer.from("\ufeffa", "utf16le"));
 log(response.body.locked, await response.text());
 log(attempt(() => new Response(Bun.file("/").stream()).clone()));
 
+// The server removes a header that no longer describes the body, in the middle of an iteration.
+{
+  const headers = { "accept": "a", "content-encoding": "gzip", "content-type": "t/t", "x": "y" };
+  using origin = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(Bun.gzipSync("a"), { headers }) });
+  const decoded = new Response(await (await fetch(origin.url)).blob(), { headers });
+  const keys = decoded.headers.keys();
+  log(keys.next(), keys.next());
+  using proxy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => decoded });
+  log(await (await fetch(proxy.url)).text(), [...keys]);
+}
+
 TextDecoder.prototype.decode = () => "replaced";
 log(await Array.fromAsync(new Blob(["a"]).stream().pipeThrough(new TextDecoderStream())));

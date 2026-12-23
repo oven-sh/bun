@@ -769,9 +769,13 @@ LARGE_TABLE(B, has_views, PAGE_LIMIT);
 // Each search begins an epoch. The views of a buffer are only on pages that have got one since the epoch in which it was made.
 LARGE_TABLE(u32, view_epochs, PAGE_LIMIT);
 static u32 view_epoch;
+// The latest views, with their epochs. Those of a new buffer are all here. Any of them may have been freed.
+static struct { R view; u32 epoch; } latest_views[32];
+static u32 view_count;
+INLINE auto& latest_view(u32 n) { return latest_views[(view_count - n) % std::size(latest_views)]; }
 INLINE void note_view(P view) {
   if (program.realm) has_views[(u64)view >> PAGE_BITS] = true;
-  if (UNLIKELY(view_epoch)) view_epochs[(u64)view >> PAGE_BITS] = view_epoch;
+  if (UNLIKELY(view_epoch)) view_epochs[(u64)view >> PAGE_BITS] = view_epoch, view_count++, latest_view(0) = { P_R(view), view_epoch };
 }
 // The EXTRA of a detached one, which keeps the allocation that its DATA points into, whoever owns that by now.
 constexpr u32 KEEPS_DATA = 1 << 8;

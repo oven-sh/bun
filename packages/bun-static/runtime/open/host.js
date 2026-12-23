@@ -267,6 +267,7 @@ function tellPrototype(o, proto, isCopied, crosses) {
 function renew(o, kind, state) {
   "use shared";
   if (kind === "date") o.$$time = numberOnly(state);
+  else if (kind === "properties") o.$$afterScript?.();
   else if (kind === "pattern" && $prototypeOf(o) !== RegExp.prototype)
     defineOwn(o, "lastIndex", { __proto__: null, value: state });
   else if (kind !== "query") o[kind === "url" ? "href" : "lastIndex"] = state;

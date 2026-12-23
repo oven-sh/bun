@@ -24,7 +24,7 @@ const nameInEngine = C => (/^(ArrayBufferSink|FetchSession|Image|Terminal)$/.tes
 const [interfaceTests, testedPrototypes] = [[], []];
 const addInterfaceTest = isOurs => interfaceTests.push(isOurs);
 const isOfInterface = x => interfaceTests.some(test => test(x));
-/** Gives a class the looks of an interface. Its members only run on what passes the test, and the engine has the listed methods. */
+/** Gives a class the looks of an interface. Its members only run on what passes the test, which also gets whether it is for a method. The engine has the listed methods. */
 function asInterface(C, isOurs, ...others) {
   const { prototype } = C;
   const name = nameInEngine(C);
@@ -43,7 +43,7 @@ function asInterface(C, isOurs, ...others) {
       const { length } = value;
       d.value = {
         [key](...args) {
-          const result = isOurs(this) && args.length >= length ? value.apply(this, args) : IN_ENGINE;
+          const result = isOurs(this, true) && args.length >= length ? value.apply(this, args) : IN_ENGINE;
           return result === IN_ENGINE ? callInEngine(name, key, this, args) : result;
         },
       }[key];
@@ -87,21 +87,59 @@ function inspectsAs(C, dataOf, whenTooDeep) {
   hide(C.prototype, key, Object.defineProperty(methods[key], "name", { value: "anonymous" }));
 }
 const hasInstance = Function.prototype[Symbol.hasInstance];
-/** Shows the engine what the program has added to an object, or to a subclass. A value may lead back to the object, so it is only read later. */
-function withOwnProperties(real, o) {
-  function show(key, enumerable) {
-    Reflect.defineProperty(real, key, { get: () => o[key], set: x => (o[key] = x), enumerable, configurable: true });
+/** What is added to an object, or to a subclass, stays there. The engine's object gets accessors, since a value may lead back to it. */
+class OwnProperties {
+  /** Of those accessors, by key. */
+  #getters = { __proto__: null };
+  /** Those of the object when it last crossed, until both objects are watched. */
+  #keys = [];
+  constructor(real, o) {
+    [this.real, this.o] = [real, o];
+    for (const key of keysOfSubclasses(o)) if (key !== "constructor") this.#show(key, false);
   }
-  let shown = [];
-  function update() {
-    const [before, keys] = [shown, (shown = Reflect.ownKeys(o))];
-    for (let n = 0; n < before.length; n++)
-      if (!Object.hasOwn(o, before[n])) Reflect.deleteProperty(real, before[n]);
+  #show(key, enumerable) {
+    const { real, o } = this;
+    // They must not lead a context of node:vm to the main realm.
+    const get = (this.#getters[key] = Object.setPrototypeOf(() => o[key], null));
+    const set = Object.setPrototypeOf(x => void Reflect.set(o, key, x), null);
+    Reflect.defineProperty(real, key, { __proto__: null, get, set, enumerable, configurable: true });
+  }
+  #forget(key) {
+    (delete this.#getters[key], Reflect.deleteProperty(this.real, key));
+  }
+  update() {
+    if (!this.#keys) return;
+    const { real, o } = this;
+    const [before, keys] = [this.#keys, (this.#keys = Reflect.ownKeys(o))];
+    for (let n = 0; n < before.length; n++) if (!Object.hasOwn(o, before[n])) this.#forget(before[n]);
     for (let n = 0; n < keys.length; n++)
-      if (keys[n] !== before[n]) show(keys[n], Object.getOwnPropertyDescriptor(o, keys[n]).enumerable);
+      if (keys[n] !== before[n]) this.#show(keys[n], Object.getOwnPropertyDescriptor(o, keys[n]).enumerable);
+    // Unlike native code, a script may keep the object and add to it.
+    if (!$prelude.engineRunsScripts()) return;
+    this.#keys = undefined;
+    $prelude.watchProperties(o, real, (key, d) => this.#follow(key, d), () => this.#adopt());
   }
-  for (const key of keysOfSubclasses(o)) if (key !== "constructor") show(key, false);
-  return (update(), $prelude.whenSent(o, update), real);
+  #follow(key, d) {
+    if (!d) return this.#forget(key);
+    const wasEnumerable = Object.getOwnPropertyDescriptor(this.o, key)?.enumerable;
+    const enumerable = Object.hasOwn(d, "enumerable") ? d.enumerable : !!wasEnumerable;
+    if (enumerable !== wasEnumerable) this.#show(key, enumerable);
+  }
+  #adopt() {
+    const { real, o } = this;
+    for (const key of Reflect.ownKeys(this.#getters)) if (!Object.hasOwn(real, key)) Reflect.deleteProperty(o, key);
+    for (const key of Reflect.ownKeys(real)) {
+      const d = { __proto__: null, ...Object.getOwnPropertyDescriptor(real, key) };
+      if (d.get && d.get === this.#getters[key]) continue;
+      const isNew = !Object.hasOwn(o, key);
+      if (Reflect.defineProperty(o, key, d) && !isNew) this.#show(key, d.enumerable);
+    }
+  }
+}
+/** The function runs before the object crosses again. */
+function withOwnProperties(real, o, prepare) {
+  const properties = new OwnProperties(real, o);
+  return (properties.update(), $prelude.whenSent(o, () => (properties.update(), prepare?.())), real);
 }
 function keysOfSubclasses(o) {
   const keys = [];

@@ -185,6 +185,7 @@ function mirrorInterface(prototype, name) {
 }
 const isBeingMade = o => making > 0 && $hasOwn(o, "$$interface");
 function changeMirrored(o, key, d) {
+  if ($hasOwn(o, "$$beforeChange")) return (o.$$beforeChange(key, d), true);
   if ($hasOwn(o, "$$interface")) {
     tellEngine("change", SYSTEM.original(o.$$interface).prototype, key, d && fromDescriptor(d), undefined, true);
     return true;
@@ -1076,6 +1077,13 @@ const SYSTEM = {
   mirrorInterface: (prototype, name) => mirrorInterface(prototype, name),
   /** For an object that has crossed. The function runs before each further time. */
   whenSent: (o, f) => void (o.$$whenSent = f),
+  pollStream: real => $c_host_poll_stream(real.$$id | 0),
+  engineRunsScripts: () => $c_host_runs_code(),
+  /** For such an object and the engine's. One function runs before static code changes a property, the other after a script has. */
+  watchProperties(o, real, beforeChange, afterScript) {
+    [o.$$twinIn, o.$$beforeChange, o.$$afterScript] = ["", beforeChange, afterScript];
+    ($c_dyn_watch(objectOnly(o)), engine("watchReal", real));
+  },
   bufferOfBytes: x => ($is(x, "typed") && x.$$size === 1 ? bufferOf(x) : undefined),
   numberForm: options => $c_dyn_number_form(options),
   numberInForm: (x, form) => $c_dyn_number_in_form(x, form | 0),

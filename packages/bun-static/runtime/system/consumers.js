@@ -112,7 +112,7 @@ function consumer(what, how) {
   const name = `readableStreamTo${what}`;
   return {
     [name](stream) {
-      const source = $readableStateOf(stream);
+      const source = $readableStateOf(stream, true);
       return source ? consume(source, how) : $inEngine(`Bun.${name}`)(stream);
     },
   }[name];

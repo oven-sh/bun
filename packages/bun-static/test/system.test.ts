@@ -35,6 +35,20 @@ describe.concurrent.skipIf(!hasTier)("the system library", () => {
   });
 });
 
+test.concurrent.skipIf(!hasTier)("a query has as many pairs as Bun's limit on lists allows", async () => {
+  using directory = tempDir("bun-static-system", {
+    "main.js": `const query = new URLSearchParams(await new Response("a&".repeat(4096)).text());
+      for (const grow of [() => query.append("a", ""), () => query.set("b", ""), () => new URLSearchParams(query + "&a")])
+        await Promise.try(grow).then(() => console.log("grown"), error => console.log(error.name, query.size));`,
+  });
+  const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+  const built = await run([bunExe(), cli, `${output}.js`, "-o", output, "--without", "inference"]);
+  expect(built).toMatchObject({ exitCode: 0 });
+  const variables = { BUN_GARBAGE_COLLECTOR_LEVEL: "0", BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT: "65536" };
+  expect(await run([output], variables)).toMatchObject({ stdout: "RangeError 4096\n".repeat(3), exitCode: 0 });
+  expect(await run([output])).toMatchObject({ stdout: "grown\n".repeat(3), exitCode: 0 });
+});
+
 test.concurrent.skipIf(!hasTier)("more files can wait to be uploaded than there are descriptors", async () => {
   using directory = tempDir("bun-static-system", {
     "main.js": `import fs from "node:fs";

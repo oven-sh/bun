@@ -1968,6 +1968,15 @@ pub(crate) fn bind_row(
                     let resolve_result = match resolve_result_ {
                         Ok(v) => v,
                         Err(err) => {
+                            if matches!(
+                                err,
+                                crate::Error::NoMatchingVersion | crate::Error::DistTagNotFound
+                            ) && uses_shipped_copy(this, dependency, version_was_replaced)
+                                && registry_sent_manifest(this, name)
+                            {
+                                bind_shipped_copy(this, id, dependency, version, success_fn)?;
+                                return Ok(Row::Done);
+                            }
                             let log_mark = this.log.msgs.len();
                             report_resolve_error(
                                 this, id, dependency, name, version, err, asked_by,
@@ -2006,7 +2015,14 @@ pub(crate) fn bind_row(
                     debug_assert!(task_id.get() != 0);
 
                     if this.has_created_network_task(task_id, dependency.behavior.requirement()) {
-                        if this.manifest_failures.contains_key(&task_id) {
+                        let failed = this.manifest_failures.get(&task_id);
+                        if let Some(cause) = failed.map(|failure| failure.cause) {
+                            if cause == package_manager_real::FailureCause::Missing
+                                && uses_shipped_copy(this, dependency, version_was_replaced)
+                            {
+                                bind_shipped_copy(this, id, dependency, version, success_fn)?;
+                                return Ok(Row::Done);
+                            }
                             report_manifest_failure(this, task_id, id, dependency, &name_str);
                             return Ok(Row::Done);
                         }
@@ -2323,6 +2339,11 @@ fn bind_row_without_manifest(
                 success_fn,
             ) {
                 Ok(v) => v,
+                Err(crate::Error::MissingPackageJSON)
+                    if uses_shipped_copy(this, dependency, version_was_replaced) =>
+                {
+                    return bind_shipped_copy(this, id, dependency, version, success_fn);
+                }
                 Err(crate::Error::MissingPackageJSON) => None,
                 Err(err) => return Err(err),
             };
@@ -3766,27 +3787,10 @@ fn get_or_put_resolved_package(
                     }
                 }
 
-                let mut package = Package::default();
-
-                {
-                    // Copied out of `string_bytes`, which `append` may grow.
-                    let name_slice: Vec<u8> = this.lockfile.str(&name).to_vec();
-                    let mut builder = this.lockfile.string_builder();
-
-                    package.name = builder.append::<SemverString>(&name_slice);
-                    package.name_hash = name_hash;
-
-                    package.resolution = Resolution::init(ResolutionTagged::Folder(
-                        builder.append::<SemverString>(&folder_path),
-                    ));
-
-                    package.scripts.filled = true;
-                    package.meta.set_has_install_script(false);
-                }
-
-                package = this.lockfile.append_package(&package).unwrap_or_oom();
-
-                break 'res FolderResolutionValue::NewPackageId(package.meta.id);
+                // Copied out of `string_bytes`, which `append` may grow.
+                let name_slice: Vec<u8> = this.lockfile.str(&name).to_vec();
+                let id = append_unread_folder(this, &name_slice, name_hash, &folder_path);
+                break 'res FolderResolutionValue::NewPackageId(id);
             };
 
             resolved_folder_package(this, res, dependency_id, success_fn)
@@ -3836,6 +3840,79 @@ fn get_or_put_resolved_package(
         }
 
         _ => Ok(None),
+    }
+}
+
+/// Appends a folder package without dependencies or scripts. Its path is recorded, never read.
+fn append_unread_folder(
+    this: &mut PackageManager,
+    name: &[u8],
+    name_hash: PackageNameHash,
+    folder_path: &[u8],
+) -> PackageID {
+    let mut package = Package::default();
+    {
+        let mut builder = this.lockfile.string_builder();
+
+        package.name = builder.append::<SemverString>(name);
+        package.name_hash = name_hash;
+
+        package.resolution = Resolution::init(ResolutionTagged::Folder(
+            builder.append::<SemverString>(folder_path),
+        ));
+
+        package.scripts.filled = true;
+        package.meta.set_has_install_script(false);
+    }
+    this.lockfile
+        .append_package(&package)
+        .unwrap_or_oom()
+        .meta
+        .id
+}
+
+/// Whether the copy in the parent's tarball stands in after a failed lookup. The runtime has the cache.
+#[inline]
+fn uses_shipped_copy(
+    this: &PackageManager,
+    dependency: &Dependency,
+    version_was_replaced: bool,
+) -> bool {
+    let behavior = dependency.behavior;
+    behavior.is_bundled()
+        && behavior.is_required()
+        && !behavior.is_peer()
+        && !version_was_replaced
+        && !this.options.runtime_auto_install
+}
+
+/// Whether the registry sent the manifest of `name` in this run. A cached one can be out of date.
+#[cold]
+fn registry_sent_manifest(this: &PackageManager, name: SemverString) -> bool {
+    let task_id = Task::Id::for_manifest(this.lockfile.str(&name));
+    (this.network_dedupe_map.get(&task_id))
+        .is_some_and(|entry| entry.manifest == crate::network_task::ManifestOrigin::Registry)
+}
+
+/// Binds a bundled dependency to the copy in its parent's tarball, as a bundled `file:` one is bound.
+#[cold]
+#[inline(never)]
+fn bind_shipped_copy(
+    this: &mut PackageManager,
+    id: DependencyID,
+    dependency: &Dependency,
+    version: &dependency::Version,
+    success_fn: SuccessFn,
+) -> crate::Result<()> {
+    let alias: Vec<u8> = this.lockfile.str(&dependency.name).to_vec();
+    let folder = [b"node_modules/", alias.as_slice()].concat();
+    let package_id = append_unread_folder(this, &alias, dependency.name_hash, &folder);
+    let bound = FolderResolutionValue::NewPackageId(package_id);
+    match resolved_folder_package(this, bound, id, success_fn)? {
+        Some(ResolvedPackageResult { new: Some(new) }) => {
+            on_first_resolution(this, version, &new.package)
+        }
+        _ => Ok(()),
     }
 }
 
@@ -4090,6 +4167,7 @@ fn peer_provided_from_above(
     let lists = lockfile.packages.items_dependencies();
     let names = lockfile.packages.items_name_hash();
     let owner = lockfile.get_parent_pkg_of_dependency(row)?;
+    let packages = lockfile.packages.items_resolution();
     let named = |package: PackageID, is_peer: bool| {
         lists[package]
             .ids()
@@ -4098,15 +4176,18 @@ fn peer_provided_from_above(
                     && deps[id].behavior.is_peer() == is_peer
                     && !deps[id].behavior.is_optional_peer()
             })
-            .filter_map(|id| resolutions[id].within(names))
-            .find(|&id| names[id] == name_hash)
+            .filter_map(|id| Some((id, resolutions[id].within(names)?)))
+            .find(|&(_, target)| names[target] == name_hash)
     };
-    if let Some(own) = named(owner, false) {
+    // `bind_shipped_copy` made it for one dependency. A peer asks the registry, as in npm.
+    let is_shipped_copy = |&(id, target): &(DependencyID, PackageID)| {
+        packages[target].tag == ResolutionTag::Folder && lockfile.takes_shipped_copy(id)
+    };
+    if let Some((_, own)) = named(owner, false) {
         return Some(own);
     }
 
     // A project's own peer dependency is resolved like one of its regular dependencies.
-    let packages = lockfile.packages.items_resolution();
     let is_project = |package: PackageID| {
         matches!(
             packages[package].tag,
@@ -4139,7 +4220,9 @@ fn peer_provided_from_above(
                     return Some(parent);
                 }
                 if !follows_peers
-                    && let Some(provided) = named(parent, false).or_else(|| named(parent, true))
+                    && let Some((_, provided)) = named(parent, false)
+                        .filter(|found| !is_shipped_copy(found))
+                        .or_else(|| named(parent, true))
                 {
                     return Some(provided);
                 }
@@ -4385,15 +4468,16 @@ fn highest_peer_candidate(
     name_hash: PackageNameHash,
     version: &dependency::Version,
 ) -> Option<PackageID> {
-    let &highest = lockfile.packages_named(name_hash).first()?;
-    let resolution = lockfile.packages.items_resolution().get(highest)?;
-    let same_kind = matches!(
-        (resolution.tag, version.tag()),
-        (ResolutionTag::Npm, dependency::version::Tag::Npm)
-            | (ResolutionTag::Git, dependency::version::Tag::Git)
-            | (ResolutionTag::Github, dependency::version::Tag::Github)
-    );
-    same_kind.then_some(highest)
+    let resolutions = lockfile.packages.items_resolution();
+    let same_kind = |&id: &PackageID| {
+        matches!(
+            (resolutions[id].tag, version.tag()),
+            (ResolutionTag::Npm, dependency::version::Tag::Npm)
+                | (ResolutionTag::Git, dependency::version::Tag::Git)
+                | (ResolutionTag::Github, dependency::version::Tag::Github)
+        )
+    };
+    (lockfile.packages_named(name_hash).iter().copied()).find(same_kind)
 }
 
 /// Returns true if only the peer dependencies of non-root packages resolve to `package_id`, which

@@ -139,6 +139,8 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       async (_, expected, files) => {
         using root = tempDir("bun-static-group", files);
         using server = await startIn(root);
+        // Swap is read at most every 50 ms, and a fast machine gets this far in less.
+        await Bun.sleep(70);
         await server.ask("/fill/370");
         expect(await waits(() => server.ask("/"))).toBe(expected);
       },

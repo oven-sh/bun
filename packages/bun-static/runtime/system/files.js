@@ -329,7 +329,8 @@ function request(name, call, callback) {
   $flushFileSinks?.();
   const { use, file, other, a, b, c, d } = call;
   areInline ??= $sys.filesAreInline();
-  const follows = changing.size && changing.has(file) && (!areInline || CHANGES.test(name) || /^read(File|Part)/.test(name));
+  const follows =
+    changing.size && changing.has(file) && (!areInline || CHANGES.test(name) || /^read(File|Part)/.test(name));
   const news = (answered ? 0 : FIRST) | (!areInline && isAmongMany() ? AMONG_MANY : 0);
   const reply = !follows && $sys.fileTry(use | news, name, file, other, a, b, c, d);
   if (reply) return deliver(callback, reply);

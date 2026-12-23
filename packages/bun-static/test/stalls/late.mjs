@@ -49,10 +49,10 @@ async function main(name) {
     if (wrong < 20) wrong = 0;
   } else if (name.startsWith("timeout")) {
     writeFileSync("large", Buffer.alloc(4e6));
-      if (name === "timeout-engine") await new Bun.Transpiler().transform("1");
-      const timer = setTimeout(() => wrong++, 20);
-      const done = times(100, async n => void (n ? await writeFile("file" + n, "a") : await Bun.file("large").bytes()));
-      (spin(1000), await done, clearTimeout(timer));
+    if (name === "timeout-engine") await new Bun.Transpiler().transform("1");
+    const timer = setTimeout(() => wrong++, 20);
+    const done = times(100, async n => void (n ? await writeFile("file" + n, "a") : await Bun.file("large").bytes()));
+    (spin(1000), await done, clearTimeout(timer));
   } else if (name === "meanwhile") {
     writeFileSync("large", Buffer.alloc(3e6));
     times(50, n => writeFile("file" + n, "a"));

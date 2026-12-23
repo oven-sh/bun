@@ -456,9 +456,15 @@ struct Pace {
         bool isChange;
     };
     std::vector<Active> active;
-    void remove(const Job& job) { std::erase_if(active, [&](auto& it) { return it.job == &job; }); }
+    void remove(const Job& job)
+    {
+        std::erase_if(active, [&](auto& it) { return it.job == &job; });
+    }
     // The others may hang, and then their threads are of no use for the next.
-    unsigned countOfQuick(MonotonicTime now) const { return std::ranges::count_if(active, [&](auto& it) { return now < it.start + 5_ms; }); }
+    unsigned countOfQuick(MonotonicTime now) const
+    {
+        return std::ranges::count_if(active, [&](auto& it) { return now < it.start + 5_ms; });
+    }
     // Calls that have waited here would start together, however far apart the program has made them. In Bun, the earlier one has had that long to finish.
     bool wouldOvertake(const Job& job, MonotonicTime now) const
     {

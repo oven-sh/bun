@@ -215,4 +215,15 @@ function peekAtLatestJob(f) {
   if (job) job.peek = f;
 }
 
-module.exports = { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, inThread, awaitFileJob, peekAtLatestJob, noteSent, polling };
+module.exports = {
+  READABLE,
+  WRITABLE,
+  FAILED,
+  HUNG_UP,
+  Watch,
+  inThread,
+  awaitFileJob,
+  peekAtLatestJob,
+  noteSent,
+  polling,
+};

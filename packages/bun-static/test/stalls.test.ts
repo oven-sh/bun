@@ -48,7 +48,8 @@ const FILTERS = [{}, { BUN_STATIC_TRUST_SECCOMP: "1" }];
 const WITH_PIPE = ["sh", "-c", 'mkfifo pipe && exec "$@"', "sh"];
 // In a new namespace, only the program's own threads count.
 const withThreads = (count: number) => ["timeout", "20", "unshare", "-Ur", "prlimit", "--nproc=" + count];
-const canLimit = canHold && !process.env.BUN_STATIC_TARGET && !isASAN && Bun.spawnSync([...withThreads(2), "true"]).success;
+const canLimit =
+  canHold && !process.env.BUN_STATIC_TARGET && !isASAN && Bun.spawnSync([...withThreads(2), "true"]).success;
 const printed = (line: string) => ({ stdout: line + "\n", stderr: "", exitCode: 0 });
 
 describe.concurrent.skipIf(!canHold).each(["parts", "closed,parts", "inference"])("without %s", without => {

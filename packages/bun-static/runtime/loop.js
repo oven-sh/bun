@@ -178,7 +178,11 @@ function drainJobs() {
   if (!engineLeads) reportRejections();
   // The top level and its jobs come before the first refill, and the batch behind that is never empty.
   else ($c_host_wake(Infinity, Guest.IS_AMONG_TASKS), leaveRest(Rest.REFILL | Rest.TASKS | (1 << 8)));
-  while (topLevels > 0 && timeouts.length + immediates.length + waitingTasks.length + lateFileJobs > 0 && !engineLeads) {
+  while (
+    topLevels > 0 &&
+    timeouts.length + immediates.length + waitingTasks.length + lateFileJobs > 0 &&
+    !engineLeads
+  ) {
     (runTimers(), reportRejections());
     if (topLevels > 0 && !engineLeads && (runDueTasks(), engineLeads)) leaveRest(Rest.WAIT_FOR_ENTRY);
   }

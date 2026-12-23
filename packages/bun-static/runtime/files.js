@@ -488,8 +488,14 @@ function takeFileJobs() {
       takeReply($c_native_take_number(count - 1) | 0, (count - 1) | 0);
     }
   } finally {
-    if (isTask && taken) ($push(waitingTasks, inCurrentContext(() => {})), engine("addTask", true));
-    if (isTask && (isFilePollPlanned = lateFileJobs > 0)) taken ? soon(takeFileJobs) : callNative(Native.expectPlainJob);
+    if (isTask && taken)
+      ($push(
+        waitingTasks,
+        inCurrentContext(() => {}),
+      ),
+        engine("addTask", true));
+    if (isTask && (isFilePollPlanned = lateFileJobs > 0))
+      taken ? soon(takeFileJobs) : callNative(Native.expectPlainJob);
   }
 }
 function planFilePoll() {
@@ -582,7 +588,9 @@ function readWhole(path, isBlob, fail, giveUp, takeBytes, takeText) {
   const isAlone = !isAmongManyCalls();
   const fd = isAlone && !changingJobs ? $c_sys_open_cached(path) : EAGAIN;
   const hasSize =
-    fd === EAGAIN && isAlone && (!changingJobs || (!$c_sys_cached_status(path, 1) && kindOfLastFile() === FILE_KINDS.isFile));
+    fd === EAGAIN &&
+    isAlone &&
+    (!changingJobs || (!$c_sys_cached_status(path, 1) && kindOfLastFile() === FILE_KINDS.isFile));
   const knownSize = hasSize ? $c_sys_status_field(SIZE_FIELD) : 0;
   if (fd === ENOENT) throwFileError(ENOENT, "open", path);
   if (fd >= 0 && takeText && $c_sys_status_field(SIZE_FIELD) >= 16) {

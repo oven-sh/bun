@@ -414,6 +414,8 @@ INLINE u32 next_import(const u16*& at) { return LIKELY(*at != 0xffff) ? *at++ : 
 static R* withheld;
 // Only for a collection of the build's heap, which does not look there.
 [[gnu::used]] static V withheld_values;
+// If not 0, "withheld" has a second entry for each module from here on, for when it starts.
+static u32 withheld_starts;
 OUTLINE void hand_over(u32 module) {
   if (!withheld || !withheld[module]) return;
   const R* at = (R*)R_P(withheld[module]);
@@ -428,6 +430,7 @@ static V run_module(V n) {
   // Nearly all have begun and not failed.
   const Progress* all = &PROGRESS(0);
   EACH_IMPORT(other, n) if (UNLIKELY(std::bit_cast<u32>(all[other]) - 1 >= ALL_STEPS) && (run_module(other), *throwing)) break;
+  if (UNLIKELY(withheld_starts) && !*throwing) hand_over(withheld_starts + n);
   if (!*throwing && (PROGRESS(n).steps = *module ? 2 : ALL_STEPS, *module)) note_start(n), generated<V>(*module), part_initialized(n), verify_end(n);
   if (!*throwing) return hand_over(n), 0;
   if (!module_errors) module_errors = new_list(0);
@@ -1323,6 +1326,7 @@ constexpr u64 DEEP = STACK_BOTTOM + (56 << 20);
 INLINE B is_stack_deep(void) { return UNLIKELY((u64)currentStackPointer() < DEEP); }
 #define OWN_FRAME ((u64*)__builtin_frame_address(0))
 static B may_loop(u64* fp, V f, V self, u32 count = 0, const V* args = nullptr);
+OUTLINE B may_loop_with(u64* fp, V f, V self, V list) { return may_loop(fp, f, self, 1, &list); }
 OUTLINE V loop_tail_call(u64* fp, V f, V self, V list), call_deeply(SIX);
 // Its caller need not check the stack.
 template<u32 n> static V call_with(SIX) {
@@ -1374,7 +1378,7 @@ INLINE V call_on_list(V f, V self, V list, V target) {
 }
 COUNTED(apply, V f, V self, V list, V is_new, V, V) {
   if (is_new ? !dyn_is_constructor(f) : !is_callable(f)) return complain(is_new ? NOT_A_CONSTRUCTOR : NOT_A_FUNCTION, f);
-  if (is_stack_deep() && !is_new && may_loop(OWN_FRAME, f, self)) return loop_tail_call(OWN_FRAME, f, self, list);
+  if (is_stack_deep() && !is_new && may_loop_with(OWN_FRAME, f, self, list)) return loop_tail_call(OWN_FRAME, f, self, list);
   return call_on_list(f, is_new ? 0 : self, list, is_new ? self : 0);
 }
 static V part_apply(V f, V self, V list, V is_new, V, V) {

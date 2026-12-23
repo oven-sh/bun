@@ -37,6 +37,8 @@ export interface Site {
   keepsResult?: boolean;
   /** The proof has left out a use behind a test that the object fails. drops.ts cannot tell that, and may refuse it. */
   isPruned?: boolean;
+  /** By their results, the calls that may find it inside of another object. No tail call among those can leave its frame. */
+  pins?: Reg[];
 }
 export interface Plan {
   /** By the register that the instruction sets. */

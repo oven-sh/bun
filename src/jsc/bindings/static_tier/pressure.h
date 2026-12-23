@@ -16,11 +16,14 @@ static MemoryLevel give_back(i64 coming) {
   refilled_pages = 0, purge(), purge_spans(), mi_collect(true), errno = error;
   return Natives::Memory::measure(coming);
 }
+// The latest one, and how many bytes have been asked about since.
+NO_ROOT MemoryLevel known_level;
+NO_ROOT i64 asked_bytes;
 // Takes the bytes that are about to be touched. It only asks for collections, so it can be called anywhere.
 RARE void check_memory(i64 coming) {
   // Under stress, a run has to be the same on any machine.
   if (is_prebuilding || has_finished || is_collecting || (STRESSING && !getenv("BUN_STATIC_MEMORY_MB"))) return;
-  auto level = Natives::Memory::measure(coming);
+  auto level = known_level = Natives::Memory::measure(coming);
   if (level.left > 2 * level.reserve || level.left < -level.reserve) ceiling_bytes = 0;
   memory_ends_first = level.reserve && level.left > 0 && !is_short_of(level.left);
   has_little_memory = level.reserve && level.left < 256 << 20;
@@ -38,6 +41,18 @@ RARE B has_memory_for(i64 bytes) {
   if (is_prebuilding || has_finished) return true;
   auto level = Natives::Memory::measure(bytes);
   return !level.reserve || level.left - bytes > level.reserve || level.left < 0;
+}
+RARE B is_much_memory(i64 bytes) {
+  if (is_prebuilding || has_finished) return false;
+  if (STRESSING && stress.seed) return stress.below(2);
+  if ((asked_bytes += bytes) > i64_max(known_level.left / 16, 2 << 20)) known_level = Natives::Memory::measure(bytes), asked_bytes = 0;
+  return known_level.reserve && known_level.left > -known_level.reserve && known_level.left < i64_max(16 * bytes, 2 * known_level.reserve);
+}
+// For a long text that grows. Room takes no memory until it is used, so it gets enough not to move again.
+RARE u64 lasting_room(u64 length, u64 wide, u64 room) {
+  if (!is_much_memory(length << wide) || known_level.left > (i64)(16 * length << wide)) return room;
+  u64 most = std::min<u64>(i64_max(known_level.left + known_level.reserve, 0) >> wide, MAX_LENGTH - 1 - length);
+  return most > room && !lacks_pages_for(3 * (length + most) << wide) ? most : room;
 }
 // From storage that is about to be freed. If memory is short, the bytes are never there twice.
 RARE void copy_for_good(P to, P from, u64 bytes) {
@@ -62,6 +77,7 @@ RARE void relieve_both(void) {
   BRIDGE.page_limit = UINT64_MAX, is_relieving_both = true;
   call_part(PART(Relieve), {});
   BRIDGE.limit = limit, BRIDGE.page_limit = next_page_limit(), is_relieving_both = is_engine_pressed = false;
+  if (twins) free_spent_texts();
   end_pressure();
 }
 

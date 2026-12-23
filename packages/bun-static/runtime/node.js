@@ -129,9 +129,25 @@ function localBytes(x, anyView) {
   const copy = $typed("Buffer", size);
   return ($c_host_view_copy(idOf(x) | 0, copy), copy);
 }
+const isWorthLending = x => $is(x, "host") && $c_host_view_size(idOf(x) | 0, 0) > HUGE;
+/** As bytesOf, for a caller that is done with them before the engine or the program's own code runs. */
+function borrowedBytes(data) {
+  const lent = $is(data, "host") && isWorthLending(data) ? $typed("Buffer", 0) : undefined;
+  return lent && $c_host_view_lend(idOf(data) | 0, lent) ? lent : bytesOf(data);
+}
+/** A long text is encoded straight into so many bytes. */
+function roomForUTF8(text) {
+  "use shared";
+  "use rare";
+  const size = $c_str_utf8_size(text);
+  return (size < 2 ** 29 ? needRoomForBytes(size) : throwTooLong(), size);
+}
+const encodedInto = (bytes, text) => ($c_str_utf8_into(text, bytes), bytes);
 /** Of a string or a view, to be read. */
 function bytesOf(data, encoding) {
   if (typeof data === "string") {
+    if (data.length > HUGE && isUTF8(textOnly(encoding) || "utf8"))
+      return encodedInto($typed("Buffer", roomForUTF8(data)), data);
     const binary = toBinary(data, textOnly(encoding) || "utf8");
     if (binary.length > HUGE) needRoomForBytes(binary.length);
     return filledWith($typed("Buffer", binary.length), binary);
@@ -222,7 +238,7 @@ Object.assign(HOST.Buffer, {
     if (!$is(out, "typed")) return hostOnly(onBytes(concat, Buffer, list, length));
     let at = 0;
     for (const given of list) {
-      const part = localBytes(given);
+      const part = $is(given, "host") && isWorthLending(given) ? borrowedBytes(given) : localBytes(given);
       if ($is(part, "typed")) at = (at + $c_bytes_move(out, at, part, 0, part.length)) >>> 0;
     }
     return out;

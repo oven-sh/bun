@@ -214,6 +214,8 @@ struct Level {
 };
 // Takes the bytes that are about to be used.
 Level measure(int64_t coming = 0);
+// Memory of its own that the kernel lists as shared.
+inline int64_t sharedBytes;
 // Whether it is time to measure again.
 bool isStale();
 // See pressure.h.

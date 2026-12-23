@@ -202,6 +202,16 @@ static P str_normalize(P s, u64 form) {
   if (!others) return s;
   UErrorCode error = U_ZERO_ERROR;
   auto* normalizer = std::array { unorm2_getNFCInstance, unorm2_getNFDInstance, unorm2_getNFKCInstance, unorm2_getNFKDInstance }[form & 3](&error);
+  // A long result is measured, and then written in its place.
+  if (U_SUCCESS(error) && LEN(s) > HUGE_TEXT) {
+    auto units = view_of(s).upconvertedCharacters();
+    i32 length = unorm2_normalize(normalizer, units.get(), LEN(s), nullptr, 0, &error);
+    if (std::exchange(error, U_ZERO_ERROR) != U_BUFFER_OVERFLOW_ERROR) return 0;
+    if (!str_fits(length, WIDE)) return EMPTY;
+    P whole = str_new(length, WIDE);
+    unorm2_normalize(normalizer, units.get(), LEN(s), (char16_t*)DATA(whole), length, &error);
+    return keep(P_V(s)), U_FAILURE(error) ? 0 : whole;
+  }
   WTF::Vector<char16_t, 64> out;
   // Without enough room, it does the work twice.
   out.reserveCapacity(std::min<u64>(LEN(s) + LEN(s) / 2, HUGE_TEXT));

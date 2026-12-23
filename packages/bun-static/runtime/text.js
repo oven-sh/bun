@@ -34,9 +34,9 @@ function decodeGroups(state, chunk, isLast) {
   "use rare";
   const [held, encoding] = [textOnly(state.held), textOnly(state.encoding)];
   if (isLast) state.held = "";
-  if (chunk.length > HUGE) needRoomForBytes(held.length + chunk.length);
-  const bytes = filledWith($typed("Buffer", held.length + chunk.length), held);
-  $c_bytes_move(bytes, held.length, chunk, 0, chunk.length);
+  if (held && chunk.length > HUGE) needRoomForBytes(held.length + chunk.length);
+  const bytes = held ? filledWith($typed("Buffer", held.length + chunk.length), held) : chunk;
+  if (held) $c_bytes_move(bytes, held.length, chunk, 0, chunk.length);
   let end = isLast ? bytes.length : bytes.length - (bytes.length % (encoding === "utf16le" ? 2 : 3));
   if (encoding === "utf16le" && !isLast && bytes[end - 1] >> 2 === 0x36) end -= 2;
   state.held = $c_bytes_text(bytes, end | 0, bytes.length, 0);
@@ -78,8 +78,10 @@ provideClass(
     get encoding() {
       return "utf-8";
     },
-    encode(text = "") {
-      const binary = utf8Of(`${text}`);
+    encode(given = "") {
+      const text = `${given}`;
+      if (text.length > HUGE) return encodedInto(new Uint8Array(roomForUTF8(text)), text);
+      const binary = utf8Of(text);
       return filledWith(new Uint8Array(binary.length), binary);
     },
     encodeInto(given, bytes) {
@@ -135,7 +137,9 @@ provideClass(
     decode: function decode(given, options) {
       if ($is(this, "host") || stateOf(this).other)
         return textOnly(forward(decode, this.$$decoding?.other ?? this, given, options));
-      const [state, isLast, input] = [stateOf(this), !options?.stream, localBytes(given, true)];
+      const [state, isLast] = [stateOf(this), !options?.stream];
+      const isLent = $is(given, "host") && isWorthLending(given) && $c_host_view_size(idOf(given) | 0, 0) < 2 ** 29;
+      const input = isLent ? undefined : localBytes(given, true);
       if (input !== undefined && !$is(input, "object")) refuse("decoder", "decode", input);
       if (options != null && typeof options !== "object" && typeof options !== "function")
         refuse("decoder", "decode", undefined, options);
@@ -147,7 +151,7 @@ provideClass(
       if (!isBuffer && $is(input, "object") && ($is(input, "host") || !ArrayBuffer.isView(input)))
         refuse("decoder", "decode", 0);
       const [bytes, { held }] = [
-        unshared(bytesOf(!isBuffer ? (input ?? "") : input.byteLength ? new Uint8Array(input) : "")),
+        unshared(borrowedBytes(isLent ? given : !isBuffer ? (input ?? "") : input.byteLength ? new Uint8Array(input) : "")),
         state,
       ];
       if (state.encoding === "latin1") return fromWindows1252(bytes);
@@ -221,7 +225,7 @@ provideClass(
           (__open && !$is(data, "host") && !ArrayBuffer.isView(data) && !(data instanceof ArrayBuffer)))
       )
         return typeof data === "string" ? data : refuse("string decoder", "write", data);
-      const bytes = bytesOf(data);
+      const bytes = borrowedBytes(data);
       if (state.encoding === "base64") return decodeGroups(state, bytes, false);
       return state.encoding === "utf8"
         ? decodeChunk(state, bytes, false, false)

@@ -177,6 +177,21 @@ static P str_of(StringView text) {
   copy_bytes(DATA(s), (P)text.rawCharacters(), text.sizeInBytes());
   return s;
 }
+INLINE P characters_of(const String& text) { return text.is8Bit() ? (P)text.span8().data() : (P)text.span16().data(); }
+INLINE B is_last_owner(const String& text) {
+  auto& impl = *text.impl();
+  return impl.hasOneRef() && !impl.isExternal() && !impl.isSubString() && !impl.isAtom();
+}
+// Of what a native has made. Nothing may read that afterwards.
+RARE P str_of_spent(String&& given) {
+  String text = WTF::move(given);
+  P from = characters_of(text);
+  if (!is_much(text.sizeInBytes()) || !is_last_owner(text) || !mi_is_in_heap_region(from)) return str_of(text);
+  P s = str_new(text.length(), !text.is8Bit());
+  return copy_for_good(DATA(s), from, text.sizeInBytes()), s;
+}
+INLINE P take_text(String& text) { return UNLIKELY(text.length() > HUGE_TEXT) ? str_of_spent(WTF::move(text)) : str_of(text); }
+RARE P twin_of(const String&);
 static JSValue call_part(JSObject* f, const JSC::ArgList& args) { return JSC::call(BRIDGE.realm, f, JSC::getCallData(f), JSC::jsUndefined(), args); }
 static JSValue call_part(JSObject* f, std::initializer_list<JSValue> values) {
   JSC::MarkedArgumentBuffer args;
@@ -420,9 +435,10 @@ static void release_later(P owner) {
 }
 INLINE void note_shared(P owner) { BRIDGE.shared.add(owner); }
 static String share_text(P s) {
-  auto share = [&](auto* units) -> String { return WTF::ExternalStringImpl::create(std::span(units, LEN(s)), s, [](void* owner, void*, unsigned) { release_later((P)owner); }); };
+  P owner = EXTRA(unowned(s)) & VIEW ? R_P(OWNER(s)) : s;
+  auto share = [&](auto* units) -> String { return WTF::ExternalStringImpl::create(std::span(units, LEN(s)), owner, [](void* owner, void*, unsigned) { release_later((P)owner); }); };
   BRIDGE.shared_text_bytes += LEN(s) << IS_WIDE(s);
-  return note_shared(s), IS_WIDE(s) ? share((const char16_t*)DATA(s)) : share((const Latin1Character*)DATA(s));
+  return note_shared(owner), IS_WIDE(s) ? share((const char16_t*)DATA(s)) : share((const Latin1Character*)DATA(s));
 }
 static void forget_long(auto& entry) { entry.text = {}, entry.string = nullptr; }
 static JSObject* share_bytes(P bytes, B is_shared) {
@@ -579,16 +595,16 @@ struct Message {
   static JSC::JSString* string(P s) {
     if ((u64)s < HEAP) return constant(s).string.get();
     if (CHARS(s); LEN(s) < 1024) return JSC::jsString(BRIDGE.realm->vm(), text_of(s));
-    B is_shared = HAS_PARTS && LEN(s) > 32 << 10 && !(EXTRA(s) & VIEW);
     auto& all = BRIDGE.long_strings;
     auto* found = std::ranges::find_if(all, [&](auto& entry) { return entry.string == s; });
     if (found == std::end(all)) {
       found--;
       for (auto& entry : all) if (!entry.string) forget_long(*(found = &entry));
+      B is_shared = (HAS_PARTS && LEN(s) > 32 << 10 && !(EXTRA(s) & VIEW)) || ((u64)DATA(s) >= HEAP && is_much(LEN(s) << IS_WIDE(s)));
       forget_long(*found), *found = { s, is_shared ? share_text(s) : text_of(s) };
     }
     std::rotate(all, found, found + 1);
-    return is_shared ? JSC::jsOwnedString(BRIDGE.realm->vm(), all->text) : JSC::jsString(BRIDGE.realm->vm(), all->text);
+    return all->text.impl()->isExternal() ? JSC::jsOwnedString(BRIDGE.realm->vm(), all->text) : JSC::jsString(BRIDGE.realm->vm(), all->text);
   }
   JSValue value() {
     Tag tag = (Tag)number();
@@ -769,10 +785,11 @@ INLINE P original_of_long(StringImpl* text) {
   for (auto& entry : BRIDGE.long_strings) if (text == entry.text.impl() && entry.string) return entry.string;
   return nullptr;
 }
+OUTLINE P long_without_copy(const String& text) { return original_of_long(text.impl()) ?: is_much(text.sizeInBytes()) ? twin_of(text) : nullptr; }
 static void put_text(const String& text) {
   // Keys are atoms on both sides.
   B is_key = text.length() - 1 < 64 && text.impl()->isAtom();
-  P s = is_key ? R_P(BRIDGE.atoms.get(text.impl())) : text.length() >= 1024 ? original_of_long(text.impl()) : nullptr;
+  P s = is_key ? R_P(BRIDGE.atoms.get(text.impl())) : text.length() >= 1024 ? long_without_copy(text) : nullptr;
   if (!s && (s = is_frugal && text.length() - 2 < 15 && text.is8Bit() && text.impl()->isAtom() ? shared_short_text((P)memcpy(std::array<char, 16>().data(), text.span8().data(), text.length()), text.length()) : str_of(text), is_key))
     if (P atom = interned(s); atom != s) constant(s = atom);
   BRIDGE.incoming.append(Bridge::Item { 0, s });
@@ -1069,6 +1086,7 @@ static JSValue await_reply(void* (*start)()) {
   if (!--BRIDGE.depth && realm->microtaskQueue().isEmpty()) {
     if (!BRIDGE.keeps_wrappers && !BRIDGE.may_tie) end_round();
     BRIDGE.addressed_by_modules.shrink(0);
+    if (UNLIKELY(twins)) free_spent_texts();
     if (UNLIKELY(BRIDGE.recent_size)) drop_recent_bytes();
     // If the engine knew of those bytes, it would collect during the call that takes them, and keep all of its arguments for long.
     if (UNLIKELY(BRIDGE.shared_text_bytes > 4 << 20)) {
@@ -1677,6 +1695,16 @@ static i64 host_view_size(u64 id, u64 mode) {
   auto* view = view_at(id);
   if (mode == 2) return view ? 0 : -1;
   return view && (!mode || view->type() == JSC::Uint8ArrayType) && view->byteLength() <= (u64)(program.realm ? MAX_LENGTH : MAX_BYTES) ? view->byteLength() : -1l;
+}
+// Gives its bytes to an empty Buffer, for as long as the engine does not run. Returns whether it did.
+static B host_view_lend(u64 id, P to) {
+  auto* view = view_at(id);
+  if (!view || view->isShared() || view->byteLength() >= MAX_LENGTH) return false;
+  // Some loops read a little past the end.
+  P from = (P)view->vector();
+  if (ASAN_ENABLED || program.inspects || !mi_is_in_heap_region(from)) return false;
+  u64 page = getpagesize(), end = (u64)from + view->byteLength();
+  return (-end % page >= 64 || mi_is_in_heap_region((P)end + 64)) && (bytes_free(to), note_view(to), set_bytes(to, view->byteLength(), from, 0), true);
 }
 static void host_view_copy(u64 id, P to) {
   if (auto* view = view_at(id); view && view->byteLength()) memmove(BYTES_OF(to), view->vector(), std::min<u64>(view->byteLength(), LEN(to)));

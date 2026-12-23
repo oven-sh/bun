@@ -330,7 +330,13 @@ NO_ROOT i64 fresh_bytes;
 // Whether memory is so short that a full collection is due, whether one of the engine is, and whether that is under way.
 NO_ROOT B is_pressed, is_engine_pressed, is_relieving_both;
 RARE void check_memory(i64 coming), relieve_both(void), copy_for_good(P to, P from, u64 bytes);
-RARE B has_memory_for(i64 bytes);
+RARE B has_memory_for(i64 bytes), is_much_memory(i64 bytes);
+RARE u64 lasting_room(u64 length, u64 wide, u64 room);
+// Whether it is worth some time not to have so many bytes twice.
+INLINE B is_much(u64 bytes) { return UNLIKELY(bytes >= 256 << 10) && is_much_memory(bytes); }
+// See twins.h.
+NO_ROOT struct Twins* twins;
+RARE void end_twin(u64 page), free_spent_texts(void);
 // Memory is also taken outside of this heap.
 INLINE void watch_memory(void) { if (UNLIKELY(Natives::Memory::isStale())) check_memory(0); }
 // All that have been taken, whether or not they are still in use. See rest.h.
@@ -445,6 +451,7 @@ OUTLINE P alloc_pages(u64 bytes, B zeroed) {
   return census ? count_allocation(start, size) : start;
 }
 OUTLINE void free_pages(u64 start, u64 count) {
+  if (UNLIKELY(twins) && count > 1) end_twin(start);
   state.used_pages -= count;
   if (start < first_own_page) return (void)memset(page_state + start, CLEAN, count);
   advise_size(start * PAGE, count * PAGE, MADV_NOHUGEPAGE);

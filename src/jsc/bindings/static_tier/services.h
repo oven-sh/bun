@@ -38,7 +38,7 @@ static f64 native_take_number(u64 n) {
   if (auto* x = native_result<bool>(n)) return *x;
   return native_result_bytes(n) ? (f64)native_result_bytes(n)->size() : NAN;
 }
-static P native_take_text(u64 n) { return native_result<String>(n) ? str_of(*native_result<String>(n)) : 0; }
+static P native_take_text(u64 n) { return native_result<String>(n) ? take_text(*native_result<String>(n)) : 0; }
 static void native_take_bytes(u64 n, P to) {
   if (auto x = native_result_bytes(n)) std::ranges::copy(x->first(std::min<u64>(x->size(), LEN(to))), BYTES_OF(to)), native_state().results[n] = Natives::Buffer();
 }

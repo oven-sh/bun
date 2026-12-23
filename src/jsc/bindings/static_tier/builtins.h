@@ -1203,9 +1203,12 @@ SHORTCUT(number_text) {
 SHORTCUT(to_fixed) { NEED(V_is_number(self) && V_is_number(a) && V_f64(a) >= 0 && V_f64(a) <= 100); return P_V(num_fixed(V_f64(self), V_f64(a))); }
 template<B upper> OUTLINE V change_letters(SIX) {
   if (IS_WIDE(self)) {
-    String whole = text_of(V_P(self));
+    String whole = LEN(self) > HUGE_TEXT ? view_of(V_P(self)).toStringWithoutCopying() : text_of(V_P(self));
     whole = upper ? whole.convertToUppercaseWithoutLocale() : whole.convertToLowercaseWithoutLocale();
-    if (str_fits(whole.length(), WIDE)) return P_V(str_of(whole));
+    if (str_fits(whole.length(), WIDE)) {
+      P changed = take_text(whole);
+      return keep(self), P_V(changed);
+    }
   }
   if (IS_WIDE(self) || !has_room(LEN(self))) TAIL counted<too_long<V, V, V, V, V, V>>(0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
   P changed = upper ? str_case(V_P(self), true) : str_new(LEN(self), 0);

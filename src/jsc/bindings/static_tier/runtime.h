@@ -542,6 +542,7 @@ PROCESS_VARIABLES
 BEGIN_UNSANITIZED
 #include "stale.h"
 #include "tracing.h"
+#include "twins.h"
 #include "weak.h"
 #include "idle.h"
 #include "mortal.h"

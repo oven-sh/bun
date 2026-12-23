@@ -151,6 +151,7 @@ struct Growth {
     u64 room = !growing || (length > 32 * HUGE_TEXT && 6 * (before + after) >= middle) ? 0 : length >= MAX_LENGTH / 2 ? i64_max(MAX_LENGTH - 1 - length, 0) : before && !front && LEN(buffer) == EXTRA(buffer) >> 3 ? length / 8 : length;
     // Where such sums fill the heap, a short append only takes the next power of two, which wastes nothing of a page.
     if (room && UNLIKELY(are_sums_kept()) && length < MAX_SMALL && after < length / 32 && !before && !front) room = ((std::bit_ceil((length << wide) + 64) - 32) >> wide) - length;
+    if (UNLIKELY(length > HUGE_TEXT) && growing && length < MAX_LENGTH) room = lasting_room(length, wide, room);
     front = before || front ? room / 2 : 0, buffer = make(length + room, wide);
     ((Sequence*)buffer)->data += front << wide, EXTRA(buffer) |= (length + room - front) << 3 | BUFFER, LEN(buffer) = length, data = DATA(buffer);
   }
@@ -936,11 +937,12 @@ static B may_hand_over(u64 bytes) {
 // Gives up the pages of the stack as it copies them, so that the text is never in memory twice. Null if it is to be copied as usual.
 RARE P text_hand_over(u64 from, u64 to) {
   u64 size = (to - from) << text_wide;
-  if (!is_text_mapped || !may_hand_over(size) || (text_wide && WTF::charactersAreAllLatin1(std::span((const char16_t*)text + from, to - from)))) return 0;
-  P s = str_new(to - from, text_wide), out = DATA(s);
-  for (u64 at = (u64)text + (from << text_wide), end = at + size, next; at < end; out += next - at, at = next) {
+  if (!is_text_mapped || !(may_hand_over(size) || is_much(size))) return 0;
+  B narrows = text_wide && WTF::charactersAreAllLatin1(std::span((const char16_t*)text + from, to - from));
+  P s = str_new(to - from, text_wide && !narrows), out = DATA(s);
+  for (u64 at = (u64)text + (from << text_wide), end = at + size, next; at < end; out += (next - at) >> narrows, at = next) {
     next = std::min(end, (at + MIN_HANDED_OVER) & -SEGMENT);
-    memcpy(out, (P)at, next - at);
+    narrows ? (void)std::copy((u16*)at, (u16*)next, out) : (void)memcpy(out, (P)at, next - at);
     if (u64 first = (at + SEGMENT - 1) & -SEGMENT, last = next & -SEGMENT; first < last) madvise((P)first, last - first, MADV_DONTNEED);
   }
   return s;
@@ -1042,6 +1044,8 @@ INLINE u64 encoded_size(P s) {
 }
 // At most the greatest length, which is what inference takes it for.
 static i64 str_utf8_size(P s) { return i64_min(stays_rope(s) ? size_of_rope(s) : !IS_WIDE(s) && is_ascii(DATA(s), LEN(s)) ? LEN(s) : encoded_size(s), MAX_LENGTH); }
+// There are as many bytes as that gives.
+static void str_utf8_into(P s, P bytes) { stays_rope(s) ? encode_rope(BYTES_OF(bytes), LEN(bytes), s) : (void)encode_to(BYTES_OF(bytes), s); }
 // Returns NUL-terminated UTF-8 for `dealloc`.
 static char* str_encode(P s, u64* length = nullptr) {
   char *bytes = alloc(3ul * LEN(s) + 1), *out = encode_to(bytes, s);

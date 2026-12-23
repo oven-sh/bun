@@ -885,6 +885,8 @@ function bufferSourceOf(o) {
 }
 function bufferOfText(text, encoding) {
   "use inline";
+  if (text.length > HUGE && (typeof encoding !== "string" || isUTF8(encoding)))
+    return encodedInto($typed("Buffer", roomForUTF8(text)), text);
   const binary = toBinary(text, typeof encoding === "string" ? textOnly(encoding) : "utf8");
   if (binary.length > HUGE) needRoomForBytes(binary.length);
   return filledWith($typed("Buffer", binary.length), binary);

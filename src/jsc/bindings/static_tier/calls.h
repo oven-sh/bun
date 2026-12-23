@@ -78,6 +78,7 @@ static V buffer_with(std::span<const u8> given, B is_plain = false) {
   // A huge result would be in memory twice. But if one follows another, the allocator needs those pages again.
   NO_ROOT MonotonicTime last_huge;
   B drops = given.size() >= 64 * MB && !is_prebuilding && std::exchange(last_huge, MonotonicTime::now()) + Seconds(given.size() / 250e6) < MonotonicTime::now();
+  drops = drops || (given.size() >= 64 * MB && is_much(given.size()));
   for (u64 at = 0, step = 8 * MB; at < given.size(); at += step) {
     const u8* from = given.data() + at;
     if (memcpy(BYTES_OF(bytes) + at, from, std::min(step, given.size() - at)); drops && at + step <= given.size()) advise((u64)from, (u64)from + step, MADV_DONTNEED);
@@ -127,6 +128,7 @@ static V value_of(const Natives::Value& value) {
   return list;
 }
 INLINE V value_or_number(const Natives::Value& value) { return std::holds_alternative<double>(value.held) ? f64_V(purify(*std::get_if<double>(&value.held))) : value_of(value); }
+INLINE V take_value(Natives::Value& value) { return std::holds_alternative<String>(value.held) ? P_V(take_text(*std::get_if<String>(&value.held))) : value_or_number(value); }
 static B exceeds_lengths(const Natives::Value& value) {
   if (auto* x = std::get_if<String>(&value.held)) return x->length() >= MAX_LENGTH;
   if (auto x = value.bytes()) return x->size() > MAX_BYTES;
@@ -203,7 +205,7 @@ static V call_native(V number, u64 count, P values) {
     ~Made() { if (!std::holds_alternative<double>(value.held)) std::destroy_at(&value); }
   } made { Natives::call(number, { given, count }) };
   if (UNLIKELY(may_lack_room(made.value)) && refuses_result(number, made.value)) return std::destroy_n(given, count), too_long();
-  V result = !std::holds_alternative<double>(made.value.held) && UNLIKELY(exceeds_lengths(made.value)) ? too_long() : value_or_number(made.value);
+  V result = !std::holds_alternative<double>(made.value.held) && UNLIKELY(exceeds_lengths(made.value)) ? too_long() : take_value(made.value);
   return std::destroy_n(given, count), result;
 }
 OUTLINE V apply_native(V number, V list) { return call_native(number, LEN(list), DATA(list)); }

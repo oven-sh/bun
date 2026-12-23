@@ -130,6 +130,7 @@ extern "C" void Bun__StaticWasm__image(std::pair<const uint8_t*, size_t>* found)
 extern "C" void Bun__StaticWasm__file(const uint8_t* path, size_t length, std::pair<const uint8_t*, size_t>* found);
 extern "C" void mi_on_thread_idle() noexcept;
 extern "C" void mi_collect(bool force) noexcept;
+extern "C" bool mi_is_in_heap_region(const void*) noexcept;
 extern "C" char* mi_heap_dump_json(bool withBlocks, bool hideAddresses) noexcept;
 extern "C" void* mi_zalloc(size_t) noexcept;
 extern "C" void mi_free(void*) noexcept;

@@ -2,9 +2,12 @@
 //! `internal/testutil/contentmappertest`. They run in this process. No test starts a program.
 
 use bun_core::strings;
-use bun_sema::content_mapper::{Call, CallError, Mapper, Method, Transport};
+use bun_sema::content_mapper::{
+    Call, CallError, Mapper, Method, RequestError, StartError, Transport,
+};
 use bun_sema::json::Json;
 use bun_threading::Guarded;
+use std::sync::Arc;
 
 /// `contentmappertest.NewSpawner`
 #[derive(Default)]
@@ -26,9 +29,20 @@ fn numbers(tuple: &[i64]) -> Json {
     Json::Array(tuple.iter().map(|&it| Json::Number(it as f64)).collect())
 }
 
-fn failed(detail: &str) -> CallError {
-    CallError::Failed {
-        detail: format!("ipc: remote error [-32603]: {detail}").into_bytes(),
+fn failed(text: &str) -> CallError {
+    CallError::Failed(RequestError::Remote {
+        code: -32603,
+        text: text.into(),
+    })
+}
+
+#[derive(Debug)]
+struct UnknownMapper;
+
+impl StartError for UnknownMapper {
+    fn message(&self, command: &[u8]) -> Vec<u8> {
+        let command = bstr::BStr::new(command);
+        format!("contentmappertest: unknown mapper command [{command}]").into_bytes()
     }
 }
 
@@ -92,13 +106,7 @@ impl Transport for TestMappers {
             | b"supplemental-diagnostics-mapper"
             | b"supplemental-globals-mapper"
             | b"supplemental-module-mapper" => b"mapper",
-            _ => {
-                let command = bstr::BStr::new(command);
-                let detail = format!("contentmappertest: unknown mapper command [{command}]");
-                return Err(CallError::NotStarted {
-                    detail: detail.into_bytes(),
-                });
-            }
+            _ => return Err(CallError::NotStarted(Arc::new(UnknownMapper))),
         };
         let text_of = |name: &[u8]| call.params.get(name).and_then(Json::as_str);
         let handle = text_of(b"projectHandle").unwrap_or_default();

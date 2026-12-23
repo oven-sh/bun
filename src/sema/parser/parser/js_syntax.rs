@@ -3,28 +3,6 @@
 use super::{Parser, ctx};
 use bun_sema::hir::*;
 
-/// Returns the error for the declaration `stmt` as a whole: its range, code and argument.
-fn js_declaration_error(
-    file: &FileBuilder,
-    stmt: &Stmt,
-) -> Option<((u32, u32), u32, &'static [u8])> {
-    let whole = (stmt.start, stmt.loc.end);
-    Some(match stmt.kind {
-        StmtKind::Fn(f) if !has_body_node(&file[f]) => (whole, 8017, b""),
-        StmtKind::Import(i) if file[i].type_only => (whole, 8006, b"import type"),
-        StmtKind::ExportNamed(e) if file[e].type_only => (whole, 8006, b"export type"),
-        StmtKind::ExportStar { type_only, .. } if type_only => (whole, 8006, b"export type"),
-        StmtKind::ImportEquals(_) => (whole, 8002, b""),
-        StmtKind::ExportAssign(_) => (whole, 8003, b""),
-        StmtKind::Interface(i) => ((file[i].name_pos, 0), 8006, b"interface"),
-        StmtKind::Module(m) if file[m].specifies_module => ((file[m].name_pos, 0), 8006, b"module"),
-        StmtKind::Module(m) => ((file[m].name_pos, 0), 8006, b"namespace"),
-        StmtKind::Enum(e) => ((file[e].name_pos, 0), 8006, b"enum"),
-        StmtKind::TypeAlias(a) => ((file[a].name_pos, 0), 8008, b""),
-        _ => return None,
-    })
-}
-
 impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `jsErrorAtRange`. An end of 0 means the end of the token at the start. `what` is the message's `{0}`, if it has
     /// one. Nothing inside a type is reported.
@@ -170,9 +148,24 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if let StmtKind::Fn(_) | StmtKind::Var(_) | StmtKind::Class(_) = stmt.kind {
             self.check_js_modifiers(self.f.stmt_modifiers(id), false);
         }
-        if let Some((at, code, what)) = js_declaration_error(&self.f, &stmt) {
-            self.js_error(at, code, what);
-        }
+        let (file, whole) = (&self.f, (stmt.start, stmt.loc.end));
+        let (at, code, what): (_, _, &[u8]) = match stmt.kind {
+            StmtKind::Fn(f) if !has_body_node(&file[f]) => (whole, 8017, b""),
+            StmtKind::Import(i) if file[i].type_only => (whole, 8006, b"import type"),
+            StmtKind::ExportNamed(e) if file[e].type_only => (whole, 8006, b"export type"),
+            StmtKind::ExportStar { type_only, .. } if type_only => (whole, 8006, b"export type"),
+            StmtKind::ImportEquals(_) => (whole, 8002, b""),
+            StmtKind::ExportAssign(_) => (whole, 8003, b""),
+            StmtKind::Interface(i) => ((file[i].name_pos, 0), 8006, b"interface"),
+            StmtKind::Module(m) if file[m].specifies_module => {
+                ((file[m].name_pos, 0), 8006, b"module")
+            }
+            StmtKind::Module(m) => ((file[m].name_pos, 0), 8006, b"namespace"),
+            StmtKind::Enum(e) => ((file[e].name_pos, 0), 8006, b"enum"),
+            StmtKind::TypeAlias(a) => ((file[a].name_pos, 0), 8008, b""),
+            _ => return,
+        };
+        self.js_error(at, code, what);
     }
 
     /// Checks a method or accessor in an object literal.

@@ -12,7 +12,9 @@ use bun_core::strings::{
 use bun_paths::{Path, path_buffer_pool, without_leading_dot_slash, without_leading_sep};
 use bun_sema::atom::Interner;
 use bun_sema::content_mapper::Processes;
-pub use bun_sema::content_mapper::{Call, CallError, Connection, Mapper, Transport};
+pub use bun_sema::content_mapper::{
+    Call, CallError, Connection, Mapper, RequestError, StartError, Transport,
+};
 use bun_sema::hir;
 pub use bun_sema::json::Json;
 use bun_sema::program::BuildFiles;

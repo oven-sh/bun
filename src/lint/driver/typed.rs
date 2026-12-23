@@ -670,7 +670,7 @@ fn note_invalid_tsconfig(context: &Context, rejected: &RejectedProgram) {
         let text = &text[..strings::index_of_char_usize(text, b'\n').unwrap_or(text.len())];
         let mut help = bstr::BStr::new(text).to_string();
         // `enhanceHelpDiagnosticMessage`
-        if strings::contains(text, b"Please remove it from your configuration.") {
+        if matches!(diagnostic.code, 5102 | 5108) {
             help.push_str(
                 "\nSee https://github.com/oxc-project/tsgolint/issues/351 for more information.",
             );

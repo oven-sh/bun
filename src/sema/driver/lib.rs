@@ -2726,19 +2726,13 @@ fn dependencies_not_installed(
         if strings::contains(&reported.path, b"/node_modules/") {
             continue;
         }
-        let before: &[u8] = match reported.code {
-            2307 => b"Cannot find module '",
-            2688 => b"Cannot find type definition file for '",
-            2882 => b"Cannot find module or type declarations for side-effect import of '",
-            _ => b"",
-        };
-        let specifier = match reported.text.strip_prefix(before) {
+        let specifier: &[u8] = match (reported.code, reported.args.first()) {
             // `console`, `Bun`, `bun:test`
-            _ if format::is_about_bun_types(reported) => b"bun'",
-            Some(specifier) if !before.is_empty() => specifier,
+            _ if format::is_about_bun_types(reported) => b"bun",
+            // `Cannot find module`, `Cannot find type definition file`, and the same for a side-effect import
+            (2307 | 2688 | 2882, Some(specifier)) => specifier,
             _ => continue,
         };
-        let specifier = &specifier[..strings::index_of_char_usize(specifier, b'\'').unwrap_or(0)];
         if specifier.is_empty()
             || bun_sema::resolve::is_relative(specifier)
             || strings::contains_char(specifier, b':')

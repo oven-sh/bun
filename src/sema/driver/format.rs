@@ -671,20 +671,17 @@ fn is_missing_bun_types(report: &Report) -> bool {
 
 /// True if `d` is about a global or module that `@types/bun` declares.
 pub(crate) fn is_about_bun_types(d: &Diagnostic) -> bool {
+    let name = d.args.first().map_or(&b""[..], |it| it);
     match d.code {
         // `Cannot find name 'console'. Do you need to change your target library? ..` `document` gets the same code,
         // but it isn't Bun's.
-        2584 => d.text.starts_with(b"Cannot find name 'console'."),
+        2584 => name == b"console",
         // `Cannot find module 'bun:test' or its corresponding type declarations.`
-        2307 => {
-            d.text.starts_with(b"Cannot find module 'bun:")
-                || d.text.starts_with(b"Cannot find module 'bun'")
-        }
+        2307 => name.starts_with(b"bun:") || name == b"bun",
         // `Cannot find name 'Bun'. Do you need to install type definitions for Bun? ..`
         2867 | 2868 => true,
-        2688 => d
-            .text
-            .starts_with(b"Cannot find type definition file for 'bun'."),
+        // `Cannot find type definition file for 'bun'.`
+        2688 => name == b"bun",
         _ => false,
     }
 }

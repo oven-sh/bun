@@ -6,7 +6,7 @@ S=${SITEBENCH_HOME:-$HOME/sitebench}; T=$S/toolchains; mkdir -p "$T"; cd "$T"
 NODE_VER=${NODE_VER:-v26.7.0}
 DENO_VER=${DENO_VER:-v2.9.5}
 BUN_REL=${BUN_REL:-1.3.14}
-PNPM_VER=${PNPM_VER:-11.21.0}
+PNPM_VER=${PNPM_VER:-12.26.0}
 YARN_VER=${YARN_VER:-1.22.22}
 NPM_VER=${NPM_VER:-12.0.2}
 echo "node=$NODE_VER deno=$DENO_VER bun-release=$BUN_REL pnpm=$PNPM_VER yarn=$YARN_VER npm=$NPM_VER"

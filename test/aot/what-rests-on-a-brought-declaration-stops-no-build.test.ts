@@ -322,12 +322,19 @@ const build = (folder: string, ...more: string[]) =>
     folder,
     env,
   );
-// `TS2322 at main.ts:2:7` for each error that a build prints: its code, and the file, line and column that the build names below its message.
-const errorsOf = (stderr: string) =>
-  stderr
-    .split(/^(?=error:)/m)
-    .filter(said => said.startsWith("error:"))
-    .map(said => `${said.split(":")[1].trim()} at ${/^ +at .*?([^\\/]+:\d+:\d+)$/m.exec(said)?.[1]}`);
+// What a build says: how it ends, and each error and each warning as `TS2322 at main.ts:2:7`, which is the code of the message and the file,
+// line and column that the build names below it. A message without a place is its code alone.
+function saidBy(built: { stderr: string; exitCode: number }) {
+  const messages = built.stderr.split(/^(?=(?:error|warn|note):)/m);
+  const under = (label: string) =>
+    messages
+      .filter(message => message.startsWith(`${label}:`))
+      .map(message => {
+        const place = /^ +at .*?([^\\/]+:\d+:\d+)$/m.exec(message)?.[1];
+        return message.split(":")[1].trim() + (place ? ` at ${place}` : "");
+      });
+  return { errors: under("error"), warnings: under("warn"), exitCode: built.exitCode };
+}
 
 describe.skipIf(!!unsupported)("a project without the types of Bun", () => {
   // Each case has a folder of its own, so these run beside one another, one for each slot.
@@ -336,8 +343,7 @@ describe.skipIf(!!unsupported)("a project without the types of Bun", () => {
       slot(async () => {
         using dir = tempDir("aot-rests-on-a-brought-declaration", files);
         const folder = String(dir);
-        const built = await build(folder);
-        expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+        expect(saidBy(await build(folder))).toEqual({ errors: [], warnings: [], exitCode: 0 });
         const ran = await spawned([join(folder, isWindows ? "main.exe" : "main")], folder, env);
         expect({ stdout: ran.stdout, stderr: ran.stderr, exitCode: ran.exitCode }).toEqual({
           stdout,
@@ -352,13 +358,12 @@ describe.skipIf(!!unsupported)("a project without the types of Bun", () => {
     test.concurrent(`stops: ${name}`, () =>
       slot(async () => {
         using dir = tempDir("aot-rests-on-a-brought-declaration", { ...others, "main.ts": text });
-        const built = await build(String(dir));
-        expect({ errors: errorsOf(built.stderr), exitCode: built.exitCode }).toEqual({ errors, exitCode: 1 });
+        expect(saidBy(await build(String(dir)))).toEqual({ errors, warnings: [], exitCode: 1 });
       }),
     );
   }
 
-  const refused = { errors: ["TS2367 at main.ts:2:13"], exitCode: 1 };
+  const refused = { errors: ["TS2367 at main.ts:2:13"], warnings: [], exitCode: 1 };
   // These run one after another, behind the cases above. The threads of a build that shares its processors with other builds run
   // less at the same time, and an answer that hangs on which of them is first shows less often.
   for (const [name, made] of Object.entries(madeInAnotherFile)) {
@@ -368,11 +373,8 @@ describe.skipIf(!!unsupported)("a project without the types of Bun", () => {
           "other.ts": `class Box {\n  count = 5;\n}\n${made}`,
           "main.ts": `import { n } from "./other";\nconsole.log(n === "five");\n`,
         });
-        const said: (typeof refused)[] = [];
-        for (const threads of [1, 16, 16, 16]) {
-          const built = await build(String(dir), `--aot-threads=${threads}`);
-          said.push({ errors: errorsOf(built.stderr), exitCode: built.exitCode });
-        }
+        const said: ReturnType<typeof saidBy>[] = [];
+        for (const threads of [1, 16, 16, 16]) said.push(saidBy(await build(String(dir), `--aot-threads=${threads}`)));
         expect(said).toEqual([refused, refused, refused, refused]);
       }),
     );

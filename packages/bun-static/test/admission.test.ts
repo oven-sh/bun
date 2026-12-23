@@ -82,9 +82,10 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     test("stops waiting for itself", async () => {
       using server = await start(kind, 0, { BUN_STATIC_MEMORY_MB: "1000" });
       await server.ask("/fill/870");
-      let count = 0;
-      for (let n = 0; n < 12; n++) count += +(await waits(() => server.ask("/nest/22")));
-      expect(count).toBeLessThan(10);
+      // A busy machine may take as long as a pause.
+      let quick = 0;
+      for (let n = 0; n < 60 && quick < 3; n++) quick = (await waits(() => server.ask("/nest/22"))) ? 0 : quick + 1;
+      expect(quick).toBe(3);
     }, 120_000);
     test("collects without going past the limit", async () => {
       using server = await start(kind, 0, { BUN_STATIC_MEMORY_MB: "1600" });

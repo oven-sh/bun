@@ -357,6 +357,19 @@ describe("Bun.Transpiler replMode", () => {
         ["switch (0) { case 0: function f() { return 1 } break; case 1: function f() { return 2 } } f()", "f()"],
         [2, 2],
       ],
+      [
+        "another that is not reached, in a function",
+        [
+          "function g() { out: { function f() { return 1 } break out; function f() { return 2 } } return f() } g()",
+          "g()",
+        ],
+        [2, 2],
+      ],
+      [
+        "another that is not reached, in a block",
+        ["out: { function f() { return 1 } break out; function f() { return 2 } } f()", "f()"],
+        [2, 2],
+      ],
       ["nothing, in a switch, and an assignment", ["switch (1) { case 1: function f() {} } f = 7; f", "f"], [7, 7]],
       [
         "a function",
@@ -422,6 +435,22 @@ describe("Bun.Transpiler replMode", () => {
         values.push(result?.value);
       }
       expect(values).toEqual(expected);
+    });
+
+    test("beside another that is not reached, in a function, with minified names", async () => {
+      const minifying = new Bun.Transpiler({ loader: "tsx", replMode: true, minify: { identifiers: true } });
+      const line =
+        "function g() { out: { function f() { return 1 } break out; function f() { return 2 } } return f() } g()";
+      const result = await vm.runInContext(minifying.transformSync(line), vm.createContext({}));
+      expect(result?.value).toBe(2);
+    });
+
+    // At the top level the parser stores the function of a case itself, so no declaration is kept for that.
+    test("beside another in a later case, one declaration is printed", () => {
+      const printed = transpiler.transformSync(
+        "switch (0) { case 0: function f() { return 1 } break; case 1: function f() { return 2 } } f()",
+      );
+      expect(printed.match(/function f\(/g)).toHaveLength(1);
     });
   });
 

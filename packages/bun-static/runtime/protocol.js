@@ -83,7 +83,7 @@ const Op = {
   KIND: 50,
   CONTENTS: 51,
   /** Takes so many steps of an iterator. For an array, returns the first index of a range that is no hole. */
-  SKIP: 60,
+  SKIP: 59,
   LEND: 52,
   ANCHOR: 53,
   RENEW: 54,

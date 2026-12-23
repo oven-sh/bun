@@ -105,6 +105,7 @@ pub fn with_front_end_inputs<R>(
         NonNull::from(&mut *bundle).cast(),
         MODULE_PREFIX,
         &inputs.options.user_defined_names,
+        inputs.options.runs_tests,
         NamesWanted {
             runs_in_place: inputs.options.runs_in_place,
             loads_code_from_disk: inputs.options.loads_code_from_disk,

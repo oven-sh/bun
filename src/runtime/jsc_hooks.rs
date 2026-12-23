@@ -2837,13 +2837,20 @@ fn css_module_exports(
     virtual_source: Option<&bun_ast::Source<'_>>,
     log: &bun_ast::Log,
 ) -> crate::Result<JSValue> {
-    use bun_bundler::css_module_graph::{Failure, load_exports, read};
+    use bun_bundler::css_module_graph::{Failure, HashedBelow, load_exports, read};
 
     let contents = match virtual_source {
         Some(source) => std::borrow::Cow::Borrowed(&*source.contents),
         None => read(path_text, log).ok_or(crate::Error::ParseError)?.into(),
     };
-    let exports = match load_exports(&mut CssModuleHost(jsc_vm), path_text, loader, &contents) {
+    // Also in a worker of a test.
+    let hashed_below =
+        match bun_jsc::virtual_machine::isBunTest.load(core::sync::atomic::Ordering::Relaxed) {
+            true => HashedBelow::PackageDirectory,
+            false => HashedBelow::WorkingDirectory,
+        };
+    let mut host = CssModuleHost(jsc_vm);
+    let exports = match load_exports(&mut host, hashed_below, path_text, loader, &contents) {
         Ok(exports) => exports,
         Err(Failure::StackOverflow) => return Err(global.throw_stack_overflow().into()),
         Err(Failure::Path(error)) => return Err(error.into()),

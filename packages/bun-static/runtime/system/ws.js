@@ -296,7 +296,7 @@ class Client extends Dialled {
       drain: () => this.tell(this.handlers.drain),
       close: () => (this.#deliverRest(), this.#finish()),
     };
-    ((this.readyState = OPEN), this.hold(this.#isHeld));
+    ((this.readyState = OPEN), this.hold(this.#isHeld), this.#connection.watchInPause());
     this.#rest = rest;
     (this.tell(this.handlers.open), $prelude.runJobs());
     if (!this.#isPaused || this.readyState !== OPEN) this.#deliverRest();

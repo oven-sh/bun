@@ -205,6 +205,7 @@ class WebSocket extends EventTarget {
     };
     this.#connection.handlers = { data: bytes => this.#take(bytes), close };
     [this.#state, this.#compression, this.#timer] = [OPEN, compression, clearTimeout(this.#timer)];
+    this.#connection.watchInPause();
     if (this.#isPaused) this.#connection.pause();
     if (rest.length) (this.#input.push(rest), this.#readSoon());
     this.#announce("open", new Event("open"));

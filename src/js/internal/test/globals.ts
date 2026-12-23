@@ -9,6 +9,11 @@ const saveProperties = require("internal/test/saved_properties");
 require("node:perf_hooks");
 require("node:worker_threads");
 
+// expect.extend writes to these three objects even when expect isn't on globalThis.
+const { expect } = require("bun:test");
+const expectPrototype = expect.prototype;
+const expectStaticPrototype = Object.getPrototypeOf(expect.not);
+
 // This module is evaluated before any test file runs. Test files can patch builtins later,
 // so only use what's captured here, $-private names and index loops.
 const { getOwnPropertyNames } = Object;
@@ -33,7 +38,8 @@ let env: Map<string, string | undefined>;
 let listeners: Map<string | symbol, Function[]>;
 
 function isTracked(object: object, key: PropertyKey) {
-  if (object === globalThis) return true;
+  if (object === globalThis || object === expect || object === expectPrototype || object === expectStaticPrototype)
+    return true;
   // Underscore-prefixed properties hold internal state, like `process._events`.
   if (typeof key === "string" && key.$charCodeAt(0) === 95) return false;
   return !((object === process || object === Bun) && skippedKeys.$has(key as string));
@@ -71,7 +77,7 @@ function restoreListeners() {
 // The first call takes the snapshot. Later calls restore it.
 export default function restoreGlobals() {
   if (!env) {
-    restoreProperties = saveProperties([globalThis], isTracked, isReplacedByWindow);
+    restoreProperties = saveProperties([globalThis, expect, expectStaticPrototype], isTracked, isReplacedByWindow);
     env = new Map();
     const keys = getOwnPropertyNames(process.env);
     for (let i = 0; i < keys.length; i++) env.$set(keys[i], process.env[keys[i]]);

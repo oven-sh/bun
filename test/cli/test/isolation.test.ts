@@ -1908,6 +1908,23 @@ describe.concurrent("bun test --isolate=modules", () => {
     );
   });
 
+  test("expect.extend does not add or replace matchers in the next file", async () => {
+    const file = `
+      import { expect, test } from "vitest";
+      test("matchers", () => {
+        expect(1).toBe(1);
+        expect([expect(1)._local, expect._local, expect.not._local]).toEqual([undefined, undefined, undefined]);
+        expect.extend({
+          _local() { return { pass: true, message: () => "" }; },
+          toBe() { return { pass: false, message: () => "overridden" }; },
+        });
+        expect(1)._local();
+        expect(1).not.toBe(1);
+      });
+    `;
+    await passes({ "a.test.js": file, "b.test.js": file }, 2);
+  });
+
   test("what a file did to the builtins, process.env and the listeners of process is undone", async () => {
     await passes(
       {

@@ -899,7 +899,8 @@ function restInEngine(isTimer) {
   SYSTEM_HOOKS.eachTurn?.($c_sys_clock(1));
   if (mayRestSoon && !isTimer) return;
   const delay = $c_sys_until_rest($c_sys_clock(1));
-  if ((mayRestSoon = delay < 2 ** 30 && !(isTimer && !delay))) afterInBackground(() => restInEngine(true), delay, false);
+  if ((mayRestSoon = delay < 2 ** 30 && !(isTimer && !delay)))
+    afterInBackground(() => restInEngine(true), delay, false);
   else if (!delay) rest();
 }
 /** A loop that has other work need not look for input again until then. */

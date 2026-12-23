@@ -21,7 +21,9 @@ async function compare(name: string, flags: string[], calls: unknown[][], fixed:
   await run([bunExe(), "build", "--compile", sourceOf(name), "--outfile", reference]);
   let successes = 0;
   for (const args of calls.map(args => args.flat().map(String))) {
-    const { lines, exitCode } = fixed[args[0]] ? { lines: fixed[args[0]], exitCode: 0 } : await run([reference, ...args]);
+    const { lines, exitCode } = fixed[args[0]]
+      ? { lines: fixed[args[0]], exitCode: 0 }
+      : await run([reference, ...args]);
     expect({ args, ...(await run([output, ...args])) }).toMatchObject({ args, lines, exitCode });
     if (lines.length && !exitCode) successes++;
   }
@@ -58,7 +60,7 @@ describe.concurrent.skipIf(!hasTier)("as in Bun", () => {
   test("what follows a task", async () => {
     using server = Bun.serve({ port: 0, fetch: () => new Response() });
     const kinds = ["stat", "thread", "lookup", "file", "fetch", "refused"];
-    const calls = product(kinds, ["reported", "fatal"], ["never", "first", "finished"], [server.url]);
+    const calls = product(kinds, ["reported", "fatal", "closed"], ["never", "first", "finished"], [server.url]);
     await compare("batches.mjs", PARTS, calls);
   });
 

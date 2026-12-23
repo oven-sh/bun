@@ -20,7 +20,9 @@ if (scene === "reported") process.on("unhandledRejection", reason => console.log
 start(() => {
   reach("finished");
   const [{ port1, port2 }, first, second] = [new MessageChannel(), new BroadcastChannel(""), new BroadcastChannel("")];
-  const promise = Promise.reject("task");
+  let promise = scene !== "closed" && Promise.reject("task");
+  const closed = new MessageChannel().port1;
+  (closed.addEventListener("close", () => void (promise ||= Promise.reject("close"))), closed.close());
   port1.onmessage = () => (console.log("message"), port1.close(), void Promise.reject("message").catch(console.log));
   first.onmessage = () => (console.log("broadcast"), first.close(), second.close(), void promise.catch(console.log));
   (setTimeout(console.log, 1, "timeout"), setImmediate(console.log, "immediate"));

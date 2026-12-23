@@ -89,6 +89,19 @@ fn data_is_fine(failure: &Failure) -> bool {
     failure.path == "index" || is_json(&failure.path) || is_json(&failure.message)
 }
 
+fn picked_words_are_flagged(failure: &Failure, is_long: bool) -> bool {
+    let start = if is_long { "cannot open" } else { "cannot" };
+    failure.message.starts_with(start)
+}
+
+fn is_hopeless(error: &str) -> bool {
+    error.starts_with("cannot")
+}
+
+fn one_caller_is_enough(failure: &Failure, line: &str) -> bool {
+    is_hopeless(&failure.message) || is_hopeless(line)
+}
+
 struct Logged {
     text: String,
 }

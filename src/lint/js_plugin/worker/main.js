@@ -391,15 +391,23 @@ function throwForTypes(error, wanted) {
 // What `getParserServices` of `@typescript-eslint/utils` throws, in every version. For oxlint the class precedes the message.
 const ofGetParserServices = /^(?:Error: )?You have used a rule which requires /;
 
+// `wanted` for an error that isn't thrown here. A rule can catch a `Refusal` and throw its message in an error of its own.
+function wantedBy(message) {
+  if (!ofGetParserServices.test(message)) return false;
+  return lastRefusal !== null && message.includes(lastRefusal.message) ? lastRefusal.what : true;
+}
+
 // See `FAILED` in `wire.rs`.
 function failureOf(error, position, message, line) {
-  return [position, message, line, wantedTypes.get(error) ?? ofGetParserServices.test(message)];
+  return [position, message, line, wantedTypes.get(error) ?? wantedBy(message)];
 }
 
 // What a rule reads from the types and isn't known here.
 class Refusal extends Error {}
+let lastRefusal = null;
 function refuse(what) {
   const message = `You have used a rule which requires type information that bun lint does not have: ${what}`;
+  lastRefusal = { what, message };
   throwForTypes(new Refusal(message), what);
 }
 

@@ -132,6 +132,10 @@ bun up
   Skip lifecycle scripts for all packages, including the project's <code>package.json</code> and trusted dependencies
 </ParamField>
 
+<ParamField path="--ignore-engines" type="boolean">
+  Don't check the version of Bun that package.json asks for
+</ParamField>
+
 <ParamField path="--concurrent-scripts" type="number">
   Maximum number of concurrent jobs for lifecycle scripts (default: 2x CPU cores)
 </ParamField>

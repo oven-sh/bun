@@ -14,7 +14,9 @@ use crate::package_manager::Options::LogLevel;
 use crate::package_manager::workspace_selection::{self, RootSelection};
 use crate::package_manager::{Importer, UpdateTargetWorkspace};
 use crate::package_manager_real::command_line_arguments::UpdateGroups;
-use crate::package_manager_real::install_with_manager::loaded_lockfile_name;
+use crate::package_manager_real::install_with_manager::{
+    check_declared_bun_before_exit, loaded_lockfile_name,
+};
 use crate::resolution::Tag as ResolutionTag;
 use crate::{DependencyID, PackageID, PackageManager, PackageNameHash};
 
@@ -297,10 +299,14 @@ fn exit_on_lockfile_load_failure(manager: &mut PackageManager, subject: &[u8]) -
     }
     let silent = manager.options.log_level == LogLevel::Silent;
     if !manager.options.do_.load_lockfile() {
+        check_declared_bun_before_exit(manager);
         missing(silent, subject);
     }
     let load_result = manager.load_lockfile_from_cwd::<true>();
     let lockfile_name = loaded_lockfile_name(&load_result);
+    if !matches!(load_result, crate::lockfile::LoadResult::Ok(_)) {
+        check_declared_bun_before_exit(manager);
+    }
     match load_result {
         crate::lockfile::LoadResult::Ok(_) => lockfile_name,
         crate::lockfile::LoadResult::NotFound => missing(silent, subject),

@@ -29,6 +29,20 @@ test("the workflows install the Bun the CI images install", () => {
   expect(versions.filter(version => !version.endsWith(`: ${pins.bun.version}`))).toEqual([]);
 });
 
+// A file that names no version builds the newest release, which is published minutes before its signature.
+test("the dockerhub image tests build the Bun the CI images install", () => {
+  const tests = join(root, "test/js/bun/test/parallel");
+  const versions = readdirSync(tests)
+    .filter(name => name.startsWith("test-docker-build-"))
+    .flatMap(name => {
+      const source = readFileSync(join(tests, name), "utf8");
+      const named = [...source.matchAll(/BUN_VERSION=(?:bun-v)?([\w.-]+)/g)].map(match => match[1]);
+      return (named.length ? named : ["no version"]).map(version => `${name}: ${version}`);
+    });
+  expect(versions.length).toBeGreaterThan(0);
+  expect(versions.filter(version => !version.endsWith(`: ${pins.bun.version}`))).toEqual([]);
+});
+
 test("the workflows that pin a nightly pin the one the CI images install", () => {
   const workflows = join(root, ".github/workflows");
   const nightlies = readdirSync(workflows)

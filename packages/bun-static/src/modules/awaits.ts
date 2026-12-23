@@ -1,7 +1,7 @@
 // In a bundle, a module awaits the promises of its imports. Bun runs all that are ready in one go, in the order in which it has found them.
 // So the wrappers that await become bodies for the algorithm of the specification. The outline of parts has no use for those anyway.
 
-import { awaits, isFunction, type Node } from "../scope";
+import { awaits, boundNames, children, isFunction, type Node } from "../scope";
 import type { Edit } from "../sloppy";
 import { reach } from "./graph";
 
@@ -15,47 +15,56 @@ export function* unitsOf(statements: Iterable<Node>): Generator<{ unit: Node; id
       else yield { unit, id: unit.id, value: unit.type === "VariableDeclarator" ? unit.init : unit };
 }
 
-export interface Code {
-  text: string;
-  body: Iterable<Node>;
-  /** Each word that stands for another. */
-  aliases?: string[][];
-}
-/**
- * In Bun, an import() does not wait for a module that awaits its promise. That one has to lead to it, which this tells by words.
- * The first file is that module, and the others are those that it loads.
- */
-export function unitsReached(files: Code[]) {
-  type Unit = { file?: Code; start?: number; end?: number; text: string };
-  const named = new Map<string, Unit[]>();
-  for (const file of files) {
-    for (const [name, text] of file.aliases ?? []) named.getOrInsert(name, []).push({ text });
-    for (const { unit, id, value } of unitsOf(file.body)) {
-      const name = unit.callee?.name === "__export" ? unit.arguments[0].name : id?.name;
-      const isRoot = !name || (file === files[0] && !!id && !!value && !isFunction(value));
-      const { start, end } = unit;
-      named.getOrInsert(isRoot ? "" : name, []).push({ file, start, end, text: file.text.slice(start, end) });
-    }
+const wordsOf = (text: string) =>
+  text
+    .replace(/\\u(?:\{([\dA-F]{1,5})\}|([\dA-F]{4}))/gi, (_, a, b) => String.fromCodePoint(parseInt(a ?? b, 16)))
+    .match(/(?<![\w$]|[^.]\.)[\w$\x80-\uffff]+/g) ?? [];
+/** Whether it may hand a value on while it is evaluated. */
+function acts(root: Node) {
+  for (let nodes = [root], n; (n = nodes.pop());) {
+    if (/^(Call|New|Assignment|Tagged|Import)/.test(n.type)) return true;
+    if (!isFunction(n)) for (const child of children(n)) nodes.push(child);
   }
-  const words = reach([""], word => named.get(word)?.flatMap(({ text }) => text.match(/[\w$]+/g) ?? []) ?? []);
-  const reached = Map.groupBy(
-    words.values().flatMap(word => named.get(word) ?? []),
-    ({ file }) => file,
-  );
-  return (file: Code, at: number) => !!reached.get(file)?.some(({ start, end }) => start! <= at && at < end!);
+  return false;
+}
+
+export interface Unit {
+  /** What it gives a value to. */
+  names: string[];
+  words: string[];
+}
+export const unitsIn = (text: string, body: Iterable<Node>) =>
+  Array.from(unitsOf(body), ({ unit, id = unit.callee?.name === "__export" && unit.arguments[0], value }) => ({
+    names: id ? boundNames(id).map(({ name }) => name as string) : [],
+    words: [...new Set(wordsOf(text.slice(unit.start, unit.end)))],
+    start: unit.start,
+    end: unit.end,
+    awaits: awaits(unit),
+    acts: !!value && acts(value),
+  }));
+/** In Bun, an import() does not wait for a module that awaits its promise. That one has to lead to it, which this tells by words. */
+export function unitsReached(roots: Unit[], units: Unit[]) {
+  const named = new Map<string, Unit[]>();
+  for (const unit of units) for (const name of unit.names) named.getOrInsert(name, []).push(unit);
+  return reach<Unit | string>(roots, from => (typeof from === "string" ? (named.get(from) ?? []) : from.words));
 }
 
 /**
  * As `__evaluate` of runtime/loader.js, but without an object for each module, of which there may be thousands.
  * The table has where each list starts, and then the lists: whether the module awaits, and its imports. An ancestor is 0 off the stack.
+ * An import() waits neither for its referrer, nor for the modules that are waiting for it and those above them. "Asking" is on its way to its first await.
+ * One of a module that awaits is a job ahead of the others, unless one of those is under way and has no more levels of files to read.
  */
-const EVALUATION = `var __State;
+const EVALUATION = `var __State, __Asking, __Flattest;
 function __Word(n) { return (__Table.charCodeAt(2 * n) << 15) | __Table.charCodeAt(2 * n + 1); }
-function __(n, gated) {
+function __(n, referrer, waiting) {
   const stack = [], column = () => new Int32Array(COUNT);
   const s = (__State ??= { visits: 0, root: column().fill(-1), ancestor: column(), order: column(), pending: column(), parents: new Map(), waiters: new Map(), errors: new Map() });
+  const gated = new Set(waiting.filter(k => s.order[k]));
+  for (const k of gated) for (const parent of s.parents.get(k) ?? []) gated.add(parent);
+  if (referrer >= 0 && s.order[referrer]) gated.add(referrer);
   try {
-    __Visit(s, s.root[n] < 0 ? n : s.root[n], stack, gated.filter(k => s.order[k]));
+    __Visit(s, s.root[n] < 0 ? n : s.root[n], stack, gated);
   } catch (error) {
     for (const k of stack) __Reject(s, k, error);
     throw error;
@@ -66,7 +75,18 @@ function __(n, gated) {
     s.order[root] ? __Add(s.waiters, root, answer) : answer();
   });
 }
-async function __Later(n, gated, scripts) { await 0; scripts?.(); await __(n, gated); }
+async function __Later(n, depth, referrer, waiting, scripts) {
+  if (__Asking >= 0) waiting.push(__Asking);
+  if (depth >= __Flattest) await 0;
+  await 0;
+  scripts?.();
+  await __(n, referrer, waiting);
+}
+async function __Turn(depth) {
+  if (!(depth >= __Flattest)) __Flattest = depth;
+  await 0;
+  __Flattest = void 0;
+}
 function __Add(lists, n, item) { lists.get(n)?.push(item) ?? lists.set(n, [item]); }
 function __Take(lists, n) { const list = lists.get(n) ?? []; lists.delete(n); return list; }
 function __Visit(s, n, stack, gated) {
@@ -80,7 +100,7 @@ function __Visit(s, n, stack, gated) {
     __Visit(s, k, stack, gated);
     if (errors.has(root[k])) throw errors.get(root[k]);
     if (ancestor[k] && ancestor[k] < ancestor[n] && stack.includes(k)) ancestor[n] = ancestor[k];
-    if (order[root[k]] && !gated.includes(k)) pending[n]++, __Add(s.parents, root[k], n);
+    if (order[root[k]] && !gated.has(k) && !gated.has(root[k])) pending[n]++, __Add(s.parents, root[k], n);
   }
   if (pending[n] || __Word(__Word(n))) order[n] = ++s.visits;
   if (!pending[n]) __Run(s, n);
@@ -90,7 +110,11 @@ function __Visit(s, n, stack, gated) {
     ancestor[k] = 0;
   }
 }
-function __Run(s, n) { return __Body(n)?.then(() => __Fulfill(s, n), error => __Reject(s, n, error)); }
+function __Run(s, n) {
+  const promise = __Body(n);
+  __Asking = -1;
+  return promise?.then(() => __Fulfill(s, n), error => __Reject(s, n, error));
+}
 function __Settle(s, n) {
   s.order[n] = 0;
   for (const waiter of __Take(s.waiters, n)) waiter();
@@ -115,7 +139,7 @@ function __Fulfill(s, n) {
     } catch (error) {
       __Reject(s, k, error);
     }
-}`.replace(/\bnew (?=Map|Int32Array)/g, "new globalThis.");
+}`.replace(/\bnew (?=Map|Set|Int32Array)/g, "new globalThis.");
 
 export class AwaitingModules {
   #wrappers: Set<string>;
@@ -127,12 +151,17 @@ export class AwaitingModules {
   awaiting = new Set<string>();
   edits: Edit[] = [];
 
-  constructor(source: string, wrappers: string[]) {
+  constructor(
+    private source: string,
+    wrappers: string[],
+  ) {
     this.#wrappers = new Set(wrappers);
     while (wrappers.length && source.includes(this.#stem)) this.#stem += "_";
   }
   has = (wrapper = "") => this.#wrappers.has(wrapper);
   #numberOf = (name: string) => this.#numbers.getOrInsert(name, this.#numbers.size);
+  /** With its escapes. */
+  nameOf = (n?: Node) => (n?.name ? this.source.slice(n.start, n.end) : "");
   #record(name: string, imports: string[]) {
     this.#numberOf(name);
     this.#imports.set(name, [...new Set(imports)].map(this.#numberOf));
@@ -140,21 +169,32 @@ export class AwaitingModules {
   /** The wrappers that a statement runs for import statements. */
   #importedBy({ expression: n }: Node, stated: string[]): string[] {
     const call = n?.type === "AwaitExpression" ? n.argument : n;
-    const name = call?.callee?.name;
-    if (name === "__promiseAll") return call.arguments[0].elements.map((item: Node) => (item.callee ?? item).name);
-    return name?.startsWith("init_") && stated.includes(name) && this.has(name) === (call !== n) ? [name] : [];
+    const name = this.nameOf(call?.callee);
+    if (name === "__promiseAll") {
+      // A file that is a bundle itself has wrappers of its own.
+      const names = call.arguments[0]?.elements?.map((item?: Node) => this.nameOf(item?.callee ?? item)) ?? [];
+      return names.some(this.has) ? names : [];
+    }
+    return name.startsWith("init_") && stated.includes(name) && this.has(name) === (call !== n) ? [name] : [];
   }
   /** "stated" has the wrappers of its imports, whose order the bundler does not keep. */
   addWrapped({ declarations: [{ id, init }] }: Node, stated: string[]) {
     const [[{ start, body }], imports] = [init.arguments, [...stated]];
+    const [name, awaited] = [this.nameOf(id), [] as Node[]];
     for (const s of body.body) {
       const names = this.#importedBy(s, stated);
       if (names.length) (imports.push(...names), this.edits.push([s.start, s.end, ""]));
-      else if (awaits(s)) this.awaiting.add(id.name);
+      else if (awaits(s)) awaited.push(s);
+    }
+    if (awaited.length) {
+      const words = new Set(awaited.flatMap(s => wordsOf(this.source.slice(s.start, s.end))));
+      const { start } = body.body.find((s: Node) => s === awaited[0] || words.has(s.expression?.left?.name));
+      this.awaiting.add(name);
+      this.edits.push([start, start, `${this.#stem}Asking = ${this.#numberOf(name)}; `]);
     }
     // The outline would take an arrow for a module without imports.
-    if (!this.awaiting.has(id.name)) this.edits.push([start, body.start, "function () "]);
-    this.#record(id.name, imports);
+    else this.edits.push([start, body.start, "function () "]);
+    this.#record(name, imports);
   }
   addFlat(statements: Iterator<Node>, stated: string[]) {
     const found = [...Iterator.from(statements).filter(s => this.#importedBy(s, stated).length)];
@@ -163,12 +203,15 @@ export class AwaitingModules {
     const key = `${found[0].start}`;
     this.#record(key, [...stated.filter(name => names.includes(name)), ...names]);
     for (const [n, { start, end }] of found.entries())
-      this.edits.push([start, end, n ? "" : `await ${this.#stem}(${this.#numberOf(key)}, []);`]);
+      this.edits.push([start, end, n ? "" : `await ${this.#stem}(${this.#numberOf(key)}, -1, []);`]);
   }
   /** For an import(). "scripts" runs its CommonJS files. */
-  request(wrapper: string, gated: string[], scripts?: string) {
-    return `${this.#stem}Later(${this.#numberOf(wrapper)}, [${gated.map(this.#numberOf)}]${scripts ? `, () => ${scripts}` : ""})`;
+  request(wrapper: string, depth: number, referrer = "", waiting: string[], scripts?: string) {
+    const from = this.has(referrer) ? this.#numberOf(referrer) : -1;
+    return `${this.#stem}Later(${this.#numberOf(wrapper)}, ${depth}, ${from}, [${waiting.map(this.#numberOf)}]${scripts ? `, () => ${scripts}` : ""})`;
   }
+  /** What the import() of any other file waits for. */
+  turn = (depth: number) => `${this.#stem}Turn(${depth})`;
   get declarations() {
     if (!this.#wrappers.size) return "";
     const names = [...this.#numbers.keys()];

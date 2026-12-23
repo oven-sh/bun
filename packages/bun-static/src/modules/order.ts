@@ -8,9 +8,9 @@ import { contentsOf, type Contents } from "../computed";
 import { isInModulePackage, nearest, returns } from "../loader";
 import { statementsOf } from "../parse";
 import { AHEAD, children, isFunction, type Node } from "../scope";
-import { findInCode, hasInCode } from "../skim";
+import { findInCode, hasInCode, testForCode } from "../skim";
 import { applyEdits, saysUseStrict, WITH, type Edit } from "../sloppy";
-import { AwaitingModules, unitsReached } from "./awaits";
+import { AwaitingModules, unitsIn, unitsReached } from "./awaits";
 import { reach } from "./graph";
 import { sectionsOf, type Section } from "./sections";
 
@@ -21,11 +21,13 @@ const SHARED =
 const ADDED =
   /\b(?:global|globalThis|(Object|Array|String|Number|Function|Promise|Symbol|RegExp|Map|Set|BigInt|Date|JSON|Math)(\.prototype)?)(?:\.([\w$]+) (?:\?\?|\|\|)?= |, "([\w$]+)", \{)/g;
 const WHOLE_BUILTIN = /\bimport (?:\* as )?([\w$]+)(?:, .*)? from "(?!(?:node:)?(?:path|url)")/gm;
-const WRAPPER = /^var ((?:require|init)_[\w$]+) = +(?:__(?:commonJS|esm)\w*\(.*|\(\) => \{\};)/m;
-const CALL = /\b(?:require|init)_[\w$]+(?=\(\)|,?\n)/g;
+const WRAPPER = /^var ((?:require|init)_(?:[\w$]|\\u\{\w+\})+) = +(?:__(?:commonJS|esm)\w*\(.*|\(\) => \{\};)/m;
+const CALL = /\b(?:require|init)_(?:[\w$]|\\u\{\w+\})+(?=\(\)|,?\n)/g;
 /** The bundler tries again if a wrapper that awaits is still on the stack. */
 const REQUEST =
-  /\((init_[\w$]+)\(\) \|\| Promise\.resolve\(\)\.then\(\1\)\)|(?<![\w$.])((?:require|init)_[\w$]+)\(\)(?! \{)/g;
+  /\((init_(?:[\w$]|\\u\{\w+\})+)\(\) \|\| Promise\.resolve\(\)\.then\(\1\)\)|(?<![\w$.])((?:require|init)_(?:[\w$]|\\u\{\w+\})+)\(\)(?! \{)/g;
+const PLAIN_REQUEST =
+  /\bPromise\.resolve\(\)(?=\.then\(\(\) => (?:\(|__toESM\()?((?:require_|init_|exports_)(?:[\w$]|\\u\{\w+\})+|\{\}\)))/g;
 const importsOf = (contents: Contents, path: string) =>
   contents.get(path)?.flatMap(({ file, kind }) => (kind === "import-statement" ? file : [])) ?? [];
 
@@ -88,14 +90,17 @@ export class Order {
     const scripts = Object.entries(metafile.inputs)
       .flatMap(([name, { format }]) => (format === "cjs" ? resolve(name) : []))
       .filter(path => imported.has(path));
-    const helpers = source.slice(0, Math.max(source.search(/\n\/\/ (?!@bun)/), 0));
+    const helpers = source.slice(0, Math.max(source.search(/\n\/[/*] (?!@bun)/), 0));
     this.#awaits = helpers.includes("var __esm = ") && source.includes(" = __esm(async ");
     if (!(scripts.length || this.#awaits) || !contents.has(entry)) return;
-    const all = Map.groupBy(sectionsOf(source, metafile), ({ path }) => path);
+    // Those sections are parsed, so one must not start in a template.
+    const isCode = this.#awaits ? testForCode(source) : undefined;
+    const all = Map.groupBy(sectionsOf(source, metafile, isCode), ({ path }) => path);
     for (const path of contents.keys()) {
       const sections = all.get(path) ?? [];
       const text = sections.map(({ start, end }) => source.slice(start, end)).join("");
-      modules.set(path, { path, sections, text, wrapper: WRAPPER.exec(text)?.[1], imports: [], scripts: 0n });
+      const [wrapper] = isCode ? findInCode(text, RegExp(WRAPPER, "gm")) : [WRAPPER.exec(text)];
+      modules.set(path, { path, sections, text, wrapper: wrapper?.[1], imports: [], scripts: 0n });
     }
     for (const [n, m] of scripts.map(path => modules.get(path)!).entries())
       if (m.text && isMarked(m.path, m.text)) m.scripts = m.bit = 1n << BigInt(n);
@@ -214,35 +219,49 @@ export class Order {
       for (const { start, end } of m.sections) {
         if (found.has(m.wrapper))
           for (const s of statementsOf(source, start, end))
-            if (s.declarations?.[0].id.name === m.wrapper) found.addWrapped(s, stated);
+            if (found.nameOf(s.declarations?.[0].id) === m.wrapper) found.addWrapped(s, stated);
         if (isEntry || !found.has(m.wrapper))
           found.addFlat(statementsOf(source, start, end), isEntry ? [m.wrapper!] : stated);
       }
     }
     return found;
   }
-  /** Tells which of those modules an import() at a position does not wait for. */
-  #gates({ awaiting, has }: AwaitingModules) {
-    const reached = new Map<Module, (at: number) => boolean>();
-    const reachedBy = (m: Module) => {
-      const loaded = reach([m.path], path => this.#contents.get(path)?.map(({ file }) => file) ?? []);
-      const [own, others] = [[m.path], [...loaded].slice(1)].map(paths => ({
-        text: this.source,
-        body: Iterator.from(paths)
-          .flatMap(path => this.#modules.get(path)?.sections ?? [])
-          .flatMap(({ start, end }) => statementsOf(this.source, start, end)),
-      }));
-      return unitsReached([own, others]).bind(null, others);
-    };
+  /** Tells which of those modules seem to await the import() at a position. */
+  #findWaiting({ awaiting }: AwaitingModules) {
+    const [units, reached] = [new Map<Module, ReturnType<typeof unitsIn>>(), new Map<Module, Set<unknown>>()];
+    const statementsIn = (m: Module) => m.sections.values().flatMap(s => statementsOf(this.source, s.start, s.end));
+    const unitsFor = (m: Module) => units.getOrInsertComputed(m, () => unitsIn(this.source, statementsIn(m)));
+    const named = (m: Module) => this.#contents.get(m.path)!.flatMap(({ file }) => this.#modules.get(file) ?? []);
+    const candidates = [...this.#modules.values()]
+      .filter(m => awaiting.has(m.wrapper!))
+      .map(m => ({ m, loaded: reach([m], named) }));
+    const graphs = new Map<Module, Set<Module>>();
     return (from: Module, root: Module, at: number) =>
-      postorder([root], m => m.imports.filter(other => has(other.wrapper)))
-        .filter(
-          m =>
-            m !== root && (m === from || (awaiting.has(m.wrapper!) && reached.getOrInsertComputed(m, reachedBy)(at))),
-        )
-        .map(m => m.wrapper!);
+      candidates.flatMap(({ m, loaded }) => {
+        if (m === root || !loaded.has(from)) return [];
+        if (!graphs.getOrInsertComputed(root, () => reach([root], m => m.imports)).has(m)) return [];
+        const found = reached.getOrInsertComputed(m, () =>
+          unitsReached(
+            unitsFor(m).filter(unit => unit.awaits),
+            [...loaded].flatMap(unitsFor),
+          ),
+        );
+        return unitsFor(from).some(unit => unit.start <= at && at < unit.end && found.has(unit)) ? m.wrapper! : [];
+      });
   }
-  #editsOfRequests() {
+  /** Tells how many levels of files an import() may have to read. Bun has no steady order among deeper graphs. */
+  #findDepths() {
+    const eager = new Set(this.#eager.map(m => m.path));
+    return ({ path }: Module) => {
+      const seen = new Set<string>();
+      const isNew = (path: string) => !eager.has(path) && !seen.has(path) && seen.add(path);
+      let depth = 0;
+      for (let level = [path].filter(isNew); level.length && ++depth < 4;)
+        level = level.flatMap(from => importsOf(this.#contents, from)).filter(isNew);
+      return depth;
+    };
+  }
+  #editsOfRequests(): Edit[] {
     const [modules, edits] = [postorder(this.#modules.values(), m => m.imports), [] as Edit[]];
     const importers = new Map(modules.map(m => [m, [] as Module[]]));
     for (const m of modules) for (const other of m.imports) importers.get(other)!.push(m);
@@ -271,8 +290,18 @@ export class Order {
       ) + "()";
 
     const [early, awaited] = [this.#belowScripts(), this.#findAwaiting()];
-    const gatedAt = this.#gates(awaited);
+    const [waitingAt, depthOf] = [this.#findWaiting(awaited), this.#findDepths()];
+    const laterOf = ({ path }: Module) =>
+      this.#contents.get(path)!.flatMap(i => (i.kind === "dynamic-import" && this.#modules.get(i.file)) || []);
+    const takesTurns = this.#awaits && modules.flatMap(laterOf).some(m => awaited.has(m.wrapper));
     for (const from of modules) {
+      const later = takesTurns ? laterOf(from) : [];
+      for (const { start, end } of later.length ? from.sections : [])
+        for (const { 0: call, 1: name, index } of findInCode(this.source.slice(start, end), PLAIN_REQUEST)) {
+          const root = later.find(m => m.wrapper === name);
+          if (root || !/^(require|init)_/.test(name))
+            edits.push([start + index, start + index + call.length, awaited.turn(root ? depthOf(root) : 0)]);
+        }
       const sites = new Map<string, [Module, string?]>();
       for (const { file, kind } of this.#contents.get(from.path)!) {
         const [root, isRequired] = [this.#modules.get(file), kind === "require-call"];
@@ -291,10 +320,17 @@ export class Order {
           if (!sites.has(name)) continue;
           const [[root, scripts], at] = [sites.get(name)!, start + index];
           const text = awaited.has(name)
-            ? awaited.request(name, gatedAt(from, root, at), scripts)
+            ? awaited.request(name, depthOf(root), from.wrapper, waitingAt(from, root, at), scripts)
             : `(${scripts}, ${call})`;
           edits.push([at, at + call.length, text]);
         }
+    }
+    // Such a wrapper no longer runs its imports. If a call of one is left, all stay as the bundler has made them.
+    if (this.#awaits) {
+      const rest = applyEdits(this.source, [...awaited.edits, ...edits]);
+      const isCode = testForCode(rest);
+      if (rest.matchAll(REQUEST).some(({ 1: retried, 2: name = retried, index }) => awaited.has(name) && isCode(index)))
+        return ((this.#awaits = false), this.#editsOfRequests());
     }
     const top = modules.reduce((at, m) => Math.min(at, m.sections[0]?.start ?? at), this.source.length);
     added += awaited.declarations;

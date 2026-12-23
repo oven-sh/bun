@@ -16,7 +16,7 @@ import { mayName, RENAMED } from "../open/eval";
 import { shownPath } from "../origins";
 import { isClass, isFunction, isHoistedClass, type Node, type Var } from "../scope";
 import { declarationsOf } from "../sloppy";
-import { unitsReached } from "./awaits";
+import { unitsIn, unitsReached } from "./awaits";
 import { Bindings, namesOf, type Binding, type Resolution } from "./bindings";
 import {
   constantOf,
@@ -327,16 +327,28 @@ class ModuleLinker {
     return (this.#imported.add(file), `() => ${this.#use(this.#names.namespace(file))}`);
   }
   #reached = new Map<File, (file: File, at: number) => boolean>();
+  #units = new Map<File, ReturnType<typeof unitsIn>>();
+  /** It only leaves out the functions that nothing below that module can get hold of. */
   #reachedBy = (module: File) => {
+    const unitsOf = (file: File) => this.#units.getOrInsertComputed(file, () => unitsIn(file.text, file.body));
+    const exportsOf = (file: File) =>
+      [...reach([file], f => f.stars.map(star => star.target))].flatMap(f => [...f.exports.keys()]);
     const aliasesOf = ({ imports, exports }: File) =>
-      [...imports, ...exports].map(([name, from]) => [
-        name,
-        typeof from === "string" ? from : (from.name ?? [...from.request.target.exports.keys()].join()),
-      ]);
-    const loaded = reach([module], f => this.graph.targetsOf(f, "statement", "require", "import"));
-    const codes = new Map(loaded.values().map(f => [f, { text: f.text, body: f.body, aliases: aliasesOf(f) }]));
-    const isReached = unitsReached([...codes.values()]);
-    return (file: File, at: number) => loaded.has(file) && isReached(codes.get(file)!, at);
+      [...imports, ...exports].map(([name, from]) => ({
+        names: [name],
+        words: typeof from === "string" ? [from] : from.name ? [from.name] : exportsOf(from.request.target),
+      }));
+    const loaded = [...reach([module], f => this.graph.targetsOf(f, "statement", "require", "import"))];
+    const units = loaded.flatMap(unitsOf);
+    const whole = new Set(loaded.flatMap(f => this.graph.targetsOf(f, "require", "import")));
+    const reached = unitsReached(
+      [
+        { names: [], words: [...whole].flatMap(exportsOf) },
+        ...units.filter(u => u.acts || u.awaits || !u.names.length),
+      ],
+      [...units, ...loaded.flatMap(aliasesOf)],
+    );
+    return (file: File, at: number) => unitsOf(file).some(u => u.start <= at && at < u.end && reached.has(u));
   };
   /** The modules that may be waiting for that `import()`. */
   #gated(file: File, { start }: Node) {

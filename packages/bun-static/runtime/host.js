@@ -284,6 +284,7 @@ function receiveOtherGift(kind) {
   "use reserve";
   "use shared";
   "use rare";
+  if (__mentions.writesInEngine) $c_host_expect_returns();
   if (kind === Gift.FULFILLED || kind === Gift.PROMISE) {
     const promise = newPromise();
     kind === Gift.PROMISE ? followInEngine(promise, hostOnly(receive()), x => x, true) : fulfill(promise, receive());

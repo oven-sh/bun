@@ -28,6 +28,13 @@ struct GiftBudget {
   // A list is not in both heaps for long, and neither is what it holds. See "clear_sent".
   ALWAYS_INLINE B take(u64 room, B is_list = false) { return (LIKELY(bytes + room <= granted) || ask(bytes + room, is_list ? 0 : room)) && (bytes += room, true); }
 };
+static u64 count_of_elements(JSObject* o) {
+  auto* storage = JSC::hasAnyArrayStorage(o->indexingType()) ? o->butterfly()->arrayStorage() : nullptr;
+  return storage ? storage->m_numValuesInVector + (storage->m_sparseMap ? storage->m_sparseMap->size() : 0) : o->getArrayLength();
+}
+// A long list that comes back would be there three times.
+NO_ROOT B gifts_may_come_back;
+static void host_expect_returns(void) { gifts_may_come_back = true; }
 // A gift is the end of its message.
 struct GiftWriter {
   struct Holder { JSObject* list; u32 length, left, cleared = 0, portions = 0; };
@@ -67,7 +74,7 @@ struct GiftWriter {
   ALWAYS_INLINE B add_members(JSObject* o, u64& room) {
     B is_plain = true;
     // Each index becomes a string.
-    if (JSC::hasIndexedProperties(o->indexingType())) return (o->getArrayLength() < GIFT_PORTION || !is_much(engine_size())) && add_members_slowly(o, room);
+    if (JSC::hasIndexedProperties(o->indexingType())) return (count_of_elements(o) < GIFT_PORTION || !is_much(engine_size())) && add_members_slowly(o, room);
     if (auto* compiled = as_compiled(o)) {
       auto add_field = [&](UniquedStringImpl& key, JSValue x) -> bool { return is_plain = add_member(&key, x, 0, room); };
       return !compiled->hasFlagsInOrderWord() && compiled->forEachFieldAsProperty(add_field, JSC::AOT::Object::SymbolKeys::Include) ? is_plain : add_members_slowly(o, room);
@@ -84,6 +91,7 @@ struct GiftWriter {
   ALWAYS_INLINE B start_list(JSObject* o) {
     if (!JSC::isJSArray(o) || !BRIDGE.realm->isOriginalArrayStructure(o->structure())) return false;
     u64 count = uncheckedDowncast<JSC::JSArray>(o)->length(), room = 0;
+    if (UNLIKELY(gifts_may_come_back) && count > 1024 && is_much(engine_size())) return false;
     for (u32 n = count; n--; room += room_for_member(o->getIndexQuickly(n))) if (!o->canGetIndexQuickly(n)) return false;
     return budget.take(room, true) && start_holder(Gift::List, o, count);
   }

@@ -130,6 +130,20 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     );
   });
 
+  test("and so does a dropped connection of node:sqlite", async () => {
+    await expectOutput(
+      `import { DatabaseSync } from "node:sqlite";
+      await Bun.$\`true\`;
+      const db = new DatabaseSync("data");
+      db.exec("create table t (a)");
+      (() => void new DatabaseSync("data").exec("begin; insert into t values (1)"))();
+      const write = 'new (require("bun:sqlite").Database)("data").run("pragma busy_timeout = 30000; delete from t")';
+      console.log(await Bun.spawn([process.env.BUN, "-e", write]).exited, db.prepare("select a from t").all().length);`,
+      "0 0\n",
+      { BUN: bunExe(), BUN_IDLE_GC_SECONDS: "0" },
+    );
+  });
+
   test("both tiers remember the same size of a Bun.file", async () => {
     await expectOutput(
       `import fs from "node:fs";

@@ -1,7 +1,7 @@
 // Databases, files and data formats without the engine. The programs are like those of system.test.ts.
 
 import { describe, expect, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync, statfsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statfsSync, symlinkSync } from "node:fs";
 import { release, tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir, tls } from "../../../test/harness";
@@ -24,17 +24,19 @@ async function run(cmd: string[], variables = {}) {
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr: stderr.replace(/^collections.*\n/gm, ""), exitCode, files: readdirSync(`${cwd}`).sort() };
 }
-async function build(source: string, output: string, ...flags: string[]) {
+const build = (source: string, output: string, ...flags: string[]) =>
+  buildWithout("inference", source, output, ...flags);
+async function buildWithout(without: string, source: string, output: string, ...flags: string[]) {
   const cli = join(import.meta.dir, "../cli.ts");
-  expect(await run([bunExe(), cli, source, "-o", output, "--without", "inference", ...flags])).toMatchObject({
+  expect(await run([bunExe(), cli, source, "-o", output, "--without", without, ...flags])).toMatchObject({
     exitCode: 0,
   });
 }
 
-async function expectOutput(text: string, stdout: string, variables = {}) {
+async function expectOutput(text: string, stdout: string, variables = {}, without = "inference") {
   using directory = tempDir("bun-static-storage", { "main.mjs": text });
   const output = `${directory}/main`;
-  await build(`${output}.mjs`, output);
+  await buildWithout(without, `${output}.mjs`, output);
   for (const cmd of [[bunExe(), `${output}.mjs`], [output]])
     expect(await run(cmd, variables)).toMatchObject({ stdout, stderr: "", exitCode: 0 });
 }
@@ -73,6 +75,8 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     const [source, output] = [join(PROGRAMS, name), `${directory}/main`];
     const checkpoints = readFileSync(source, "utf8").match(/\bcheckpoint\b/g)?.length ?? 1;
     const expected = await run([bunExe(), source]);
+    // Only the HTTP client of Bun logs these.
+    expected.stderr = expected.stderr.replace(/^Decompression error: \w+\n/gm, "");
     expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
     // Only the second reuses memory.
     for (const flags of [["--check"], []]) {
@@ -100,6 +104,275 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     const write = `new (require("bun:sqlite").Database)(process.argv[1]).run("pragma busy_timeout = 30000; delete from t")`;
     expect(await run([bunExe(), "-e", write, file])).toMatchObject({ stderr: "", exitCode: 0 });
   });
+
+  test.each([
+    ["bun:sqlite", "Database", ""],
+    ["node:sqlite", "DatabaseSync", ""],
+    ["node:sqlite", "DatabaseSync", "Bun.gc(true), await Bun.sleep(1);"],
+  ])("so does one that waits in the engine, with %s %s %s", async (module, name, aging) => {
+    await expectOutput(
+      `import { ${name} as Database } from "${module}";
+      const db = new Database("data");
+      db.exec("create table t (a); insert into t values (1), (2)");
+      async function drop() {
+        const statement = db.prepare("select a from t");
+        statement.iterate().next();
+        ${aging}
+        return typeof statement.get;
+      }
+      require("node:vm").runInThisContext(process.env.CODE);
+      await drop();
+      const write = 'new (require("bun:sqlite").Database)("data").run("pragma busy_timeout = 30000; delete from t")';
+      const { exitCode } = await Bun.$\`\${process.env.BUN} -e \${write}\`.nothrow();
+      console.log(exitCode, db.prepare("select a from t").all().length);`,
+      "0 0\n",
+      { BUN: bunExe(), CODE: "globalThis.hasEngine = Math.random()" },
+    );
+  });
+
+  test("and so does a dropped connection of node:sqlite", async () => {
+    await expectOutput(
+      `import { DatabaseSync } from "node:sqlite";
+      await Bun.$\`true\`;
+      const db = new DatabaseSync("data");
+      db.exec("create table t (a)");
+      (() => void new DatabaseSync("data").exec("begin; insert into t values (1)"))();
+      const write = 'new (require("bun:sqlite").Database)("data").run("pragma busy_timeout = 30000; delete from t")';
+      console.log(await Bun.spawn([process.env.BUN, "-e", write]).exited, db.prepare("select a from t").all().length);`,
+      "0 0\n",
+      { BUN: bunExe(), BUN_IDLE_GC_SECONDS: "0" },
+    );
+  });
+
+  test("both tiers remember the same size of a Bun.file", async () => {
+    await expectOutput(
+      `import fs from "node:fs";
+      const [sizeInEngine, writeInEngine] = require("node:vm").runInThisContext(process.env.CODE);
+      const streamed = async file => Buffer.concat(await Array.fromAsync(file.stream())).toString();
+      const fresh = () => (fs.writeFileSync("file", "abc"), Bun.file("file"));
+      let file = fresh();
+      file.size, await writeInEngine(file, "abcdef");
+      console.log(await streamed(file), await file.slice(1).text(), file.size);
+      file = fresh();
+      sizeInEngine(file), await Bun.write(file, "abcdef");
+      console.log(sizeInEngine(file));
+      file = fresh();
+      sizeInEngine(file), fs.writeFileSync("file", "abcdef");
+      console.log(await streamed(file), file.size);`,
+      "abcdef bcdef 6\n6\nabc 3\n",
+      { CODE: "[file => file.size, (file, text) => Bun.write(file, text)]" },
+    );
+  });
+
+  test("the engine's Bun.write leaves its destination alone if a static stream has failed or reads it", async () => {
+    await expectOutput(
+      `import fs from "node:fs";
+      const write = require("node:vm").runInThisContext(process.env.CODE);
+      fs.writeFileSync("file", Buffer.alloc(3e6));
+      const begun = Bun.file("file").stream();
+      const unreadable = Bun.file(fs.openSync("other", "w")).stream();
+      for (const stream of [begun, unreadable]) stream.getReader().releaseLock();
+      await new Promise(setImmediate);
+      for (const stream of [begun, unreadable]) console.log(await write(stream), fs.statSync("file").size);`,
+      "ERR_INVALID_STATE 3000000\nEBADF 3000000\n",
+      { CODE: "stream => Bun.write('file', stream).catch(error => error.code)" },
+    );
+  });
+
+  test("a Bun.file shares what it has seen with its copies in the engine", async () => {
+    await expectOutput(
+      `import fs from "node:fs";
+      const exists = require("node:vm").runInThisContext(process.env.CODE);
+      fs.writeFileSync("file", "abc");
+      const [a, b] = [Bun.file("file"), Bun.file("file")];
+      const copy = new Blob([b]);
+      await exists(new Blob([a]));
+      fs.unlinkSync("file");
+      console.log(await a.exists(), a.size, await exists(copy));
+      fs.writeFileSync("file", "abc"), b.size, fs.unlinkSync("file");
+      console.log(await exists(copy));
+      const cloned = Bun.file("file");
+      fs.writeFileSync("file", "abc"), new Response(cloned.stream()).clone(), fs.unlinkSync("file");
+      console.log(cloned.size);`,
+      "true 3 false\ntrue\n3\n",
+      { CODE: "file => file.exists()" },
+    );
+  });
+
+  test("a Bun.file remembers the time of what it has read, and nothing else", async () => {
+    await expectOutput(
+      `import fs from "node:fs";
+      async function read() {
+        for (const size of [3, 3e6]) for (const target of [() => "file", () => fs.openSync("file")]) {
+          fs.writeFileSync("file", Buffer.alloc(size)), fs.utimesSync("file", 5, 5.25), fs.readFileSync("file");
+          const file = Bun.file(target());
+          await file.bytes();
+          fs.writeFileSync("file", "a");
+          console.log(file.lastModified, fs.writeFileSync("file", "ab") ?? file.size);
+        }
+        const file = Bun.file("file");
+        await file.text(), file.lastModified, fs.unlinkSync("file");
+        console.log(await file.exists());
+      }
+      await read();
+      using server = Bun.serve({ port: 0, fetch: async () => new Response(await read()) });
+      await fetch(server.url);`,
+      `${"5250 2\n".repeat(4)}false\n`.repeat(2),
+    );
+  });
+
+  test("an empty slice crosses with its store", async () => {
+    await expectOutput(`console.log((await new Bun.Archive(new Blob(["abc"]).slice(1, 1)).bytes()).length);`, "0\n");
+  });
+
+  test("the end of a missing file limits a copy to it", async () => {
+    await expectOutput(
+      `await Bun.write("from", "abcd");
+      console.log(await Bun.write(Bun.file("to").slice(-2), Bun.file("from")));`,
+      "2\n",
+    );
+  });
+
+  testOfLimits("a Blob that only the engine has room for is written without a copy", async () => {
+    await expectOutput(
+      `const blob = new Blob([...Array(600).fill(Buffer.alloc(2 ** 20, "a")), "end"]);
+      const before = process.resourceUsage().maxRSS;
+      console.log(await Bun.write("new/file", blob), await Bun.file("new/file").slice(-4).text());
+      console.log(process.resourceUsage().maxRSS - before < 4e5);`,
+      "629145603 aend\ntrue\n",
+    );
+  });
+
+  test.skipIf(isASAN || !Bun.which("cc"))("a regular file is read again after EAGAIN", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": "console.log(await Bun.file(process.argv[2]).text())",
+      file: "hello",
+    });
+    const [output, file, supervisor] = ["main", "file", "supervisor"].map(name => `${directory}/${name}`);
+    const source = join(import.meta.dir, "../../../test/js/bun/io/fail-nth-read.c");
+    expect(await run(["cc", "-o", supervisor, source])).toMatchObject({ exitCode: 0 });
+    await build(`${output}.mjs`, output);
+    const [nth, EAGAIN] = ["1", "11"];
+    expect(await run([supervisor, file, nth, EAGAIN, "--", output, file])).toMatchObject({
+      stdout: "hello\n",
+      exitCode: 0,
+    });
+  });
+
+  test("an empty buffer is no path", async () => {
+    await expectOutput(
+      `import fs from "node:fs/promises";
+      console.log(await fs.rm(Buffer.alloc(0), { force: true }).catch(error => error.code));`,
+      "ERR_INVALID_ARG_TYPE\n",
+    );
+  });
+
+  test("a getter changes the bytes of an earlier argument", async () => {
+    await expectOutput(
+      `import fs from "node:fs";
+      let bytes;
+      function fresh(options = { maxByteLength: 3 }) {
+        bytes = new Uint8Array(new ArrayBuffer(3, options));
+        return (bytes.set([97, 98, 99]), bytes);
+      }
+      const options = { get flag() { return (bytes.buffer.resize(2), "w"); } };
+      const listWith = ([change, options]) => Object.defineProperty([fresh(options)], 1, { get: () => (change(), Buffer.from("z")) });
+      const show = () => console.log(fs.readFileSync("abc", "utf8"));
+      fs.writeFileSync(fresh(), "path", options), show();
+      fs.writeFileSync("abc", fresh(), options), show();
+      for (const change of [[() => bytes.buffer.resize(1)], [() => bytes.buffer.transfer(), {}]]) {
+        fs.writevSync(fs.openSync("abc", "w"), listWith(change)), show();
+        await Bun.write("abc", listWith(change)), show();
+      }`,
+      "path\nab\naz\nabcz\nz\nabcz\n",
+    );
+  });
+
+  test.skipIf(!Bun.which("mkfifo"))("writeFile of an iterable waits for room in a pipe", async () => {
+    await expectOutput(
+      `import fs from "node:fs";
+      Bun.spawnSync(["mkfifo", "pipe"]);
+      const fd = fs.openSync("pipe", fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+      const written = fs.promises.writeFile(fd, [Buffer.alloc(1e6), "end"]);
+      const reader = Bun.spawn(["sh", "-c", "head -c 1000003 pipe | tail -c 3"], { stderr: "ignore" });
+      await written;
+      console.log(await reader.stdout.text());`,
+      "end\n",
+    );
+  });
+
+  test("writeFile of a small stream rejects on a full disk", async () => {
+    await expectOutput(
+      `import fs from "node:fs";
+      import { Readable } from "node:stream";
+      fs.writeFileSync("file", "abc");
+      for (let n = 0; n < 2; n++) {
+        for (const make of [() => Bun.file("file").stream(), () => Readable.from(["a", "b"])])
+          console.log(await fs.promises.writeFile("/dev/full", make()).catch(error => error.code));
+        require("node:vm").runInThisContext(process.env.CODE);
+      }`,
+      "ENOSPC\n".repeat(4),
+      { CODE: "1" },
+    );
+  });
+
+  test("an embedded file can be used after it has crossed", async () => {
+    using assets = tempDir("bun-static-storage", { "a.txt": "abcdef" });
+    await expectOutput(
+      `import path from ${JSON.stringify(`${assets}/a.txt`)} with { type: "file" };
+      for (const name of [path, require("node:path").relative(".", path)]) for (const n of [0, 1]) {
+        const file = Bun.file(name);
+        const slice = file.slice(0, 5);
+        URL.createObjectURL([file, slice][n]);
+        console.log(file.size, await file.exists(), await slice.exists(), await file.slice(-50).text());
+      }`,
+      "6 true true abcdef\n".repeat(4),
+    );
+  });
+
+  test("an exported connection keeps its lock", async () => {
+    await expectOutput(
+      `import { Database } from "bun:sqlite";
+      const locked = db => (db.run("begin exclusive"), db);
+      export const kept = locked(new Database("file"));
+      setTimeout(() => Bun.gc(true), 1);
+      setTimeout(() => Bun.gc(true), 20);
+      setTimeout(() => {
+        try {
+          Bun.gc(true), locked(new Database("file"));
+        } catch (error) {
+          console.log(error.code);
+        }
+      }, 40);`,
+      "SQLITE_BUSY\n",
+      {},
+      "parts",
+    );
+  });
+
+  const LOCALE_FILES = "/usr/lib/locale/C.utf8";
+  test.skipIf(!existsSync(LOCALE_FILES)).each(["inference", "parts"])(
+    "the default locale follows setlocale without %s",
+    async without => {
+      using locales = tempDir("bun-static-storage", {});
+      symlinkSync(LOCALE_FILES, `${locales}/tr_TR`);
+      await expectOutput(
+        `import { dlopen } from "bun:ffi";
+      const { setlocale } = dlopen("libc.so.6", { setlocale: { args: ["int", "ptr"], returns: "ptr" } }).symbols;
+      const LC_CTYPE = 0;
+      const one = +!!setlocale(LC_CTYPE, Buffer.from("tr_TR\\0"));
+      const date = new Date(1e12 * one);
+      console.log(new Intl.DateTimeFormat().resolvedOptions().locale, new Intl.NumberFormat("xx").format(1234.5 * one));
+      console.log((1234 * one).toLocaleString(), (0.5 * one).toLocaleString(), (1234 * one).toLocaleString("en"));
+      console.log(date.toLocaleDateString(), date.toTimeString());
+      console.log(new Intl.DisplayNames(undefined, { type: "region" }).of("JP"));
+      console.log("i".repeat(one).toLocaleUpperCase(), "ça".repeat(one).localeCompare("cb"), new Intl.Collator().compare("ça", "cb"));`,
+        "tr-TR 1.234,5\n1.234 0,5 1,234\n9.9.2001 01:46:40 GMT+0000 (Eş Güdümlü Evrensel Zaman)\nJaponya\nİ 1 1\n",
+        { LOCPATH: `${locales}` },
+        without,
+      );
+    },
+  );
 
   test.skipIf(isASAN || !Bun.which("cc"))("calls on a slow disk go to threads", async () => {
     using directory = tempDir("bun-static-storage", {

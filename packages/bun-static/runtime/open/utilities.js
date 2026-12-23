@@ -210,6 +210,10 @@ Object.assign(SYSTEM, {
     SYSTEM_HOOKS.afterCollection?.()),
   /** Unlike that, it leaves what a WeakRef has shown in this turn. */
   collectFully: () => void $c_collect_all(),
+  collectYoung: () => void $c_settle(),
+  /** Once the engine has started, the timer of its collector calls the function. There is only one. */
+  eachTickOfEngine: f => void (engineLeads ? engine("eachTick", f) : $push(changes, $any(["eachTick", f]))),
+  usualLocale: () => usualLocale() || undefined,
   heapSize: () => 32768 * $c_dyn_used_pages(),
   /** Whatever has become of process.cwd. Undefined if only the engine knows. */
   directory: () => $c_sys_directory(),
@@ -248,6 +252,8 @@ Object.assign(SYSTEM, {
   ownBytesOf: x => ($is(x, "typed") ? unlessEmptyOrShared(x) : ownBytesBehind(x)),
   /** It keeps the members that Map.prototype starts with. */
   newPrivateMap: () => Object.setPrototypeOf(new Map(), PRIVATE_MAPS),
+  /** None of its elements is an accessor. */
+  isRegularArray: list => $is(list, "array") && $isRegular(list),
   /** For a spread or a pattern that does not hand the array to an iterator of the program's. */
   elementsOf(list) {
     if (!$is(list, "array") || $isUntouched(list)) return list;

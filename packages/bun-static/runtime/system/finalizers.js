@@ -50,24 +50,36 @@ function isAnyLocked() {
   for (const entries of [young, old]) for (const entry of entries) if (entry.resource.hasLock) return true;
   return false;
 }
-function lookAtLocks() {
+let paidAt = 0;
+/** Even that takes long in a large heap. */
+function lookAtYoung(now) {
+  if (now < paidAt) return;
+  const start = $prelude.clock(1);
+  ($prelude.collectYoung(), lookAtAll());
+  paidAt = start + 1000 * ($prelude.clock(1) - start - 5);
+}
+function lookAtLocks(now) {
+  // The larger the heap, the more time has to pay for a full collection.
+  if (now < lastLook + Math.max(pause, $sys.processFact(HEAP_SIZE) / BYTES_PER_MILLISECOND)) return lookAtYoung(now);
+  lastLook = now;
   ($prelude.collectFully(), lookAtAll());
   pause = isAnyLocked() ? Math.min(2 * pause, LONGEST_PAUSE) : LEAST_PAUSE;
 }
 const { eachTurn } = $prelude.hooks;
 $prelude.hooks.eachTurn = now => {
   eachTurn?.(now);
-  if (!mayLock) return;
-  // The larger the heap, the more time has to pay for a collection.
-  if (now >= nextLook)
-    nextLook = (lastLook ||= now) + Math.max(pause, $sys.processFact(HEAP_SIZE) / BYTES_PER_MILLISECOND);
+  if (mayLock) lookIfDue(now);
+};
+/** The loop of the engine knows nothing of "nextTurn". */
+const onTickOfEngine = () => lookIfDue($prelude.clock(1));
+function lookIfDue(now) {
   // A program that falls idle takes one more turn for this.
   $prelude.hooks.nextTurn = now < nextLook ? nextLook : 0;
   if (now < nextLook) return;
-  lastLook = now;
-  if (isAnyLocked()) $prelude.soon(lookAtLocks);
+  nextLook = now + Math.max(pause, (young.size + old.size) / 20);
+  if (isAnyLocked()) $prelude.soon(lookAtLocks, now);
   else pause = LEAST_PAUSE;
-};
+}
 
 /**
  * Calls "resource.release()" some time after the owner has gone, perhaps in a later call of this function.
@@ -77,7 +89,10 @@ $prelude.hooks.eachTurn = now => {
 function releaseWith(owner, resource, bytes) {
   const count = $sys.countNative(bytes);
   if ((credit++, count !== collections)) ((collections = count), lookAtSome());
-  mayLock ||= "hasLock" in resource;
+  if (!mayLock && (mayLock = "hasLock" in resource)) {
+    nextLook = (lastLook = $prelude.clock(1)) + LEAST_PAUSE;
+    $prelude.eachTickOfEngine(onTickOfEngine);
+  }
   const entry = new Entry(owner, resource, bytes);
   return (young.add(entry), entry);
 }

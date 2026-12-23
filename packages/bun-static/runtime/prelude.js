@@ -2188,11 +2188,16 @@ implement(Math, {
 const textOf = x => (x == null ? throwTypeError("undefined or null is not a string") : `${x}`);
 const notRegExp = (x, name) =>
   isRegExp(x) ? throwTypeError(`Argument to String.prototype.${name} cannot be a RegExp`) : `${x}`;
+/** The default locale is that too, unless native code has called setlocale(). */
+const isAmerican = locale =>
+  locale === undefined ? !__mentions.nativeCode || $c_sys_has_usual_locale() : locale === "en" || locale === "en-US";
+/** Empty if only the engine knows it. */
+const usualLocale = () => (isAmerican(undefined) ? "en-US" : "");
 function inLocale(name, change) {
   const original = String.prototype[name];
   return function (locale) {
     const s = textOf(this);
-    if (locale === undefined || locale === "en" || locale === "en-US") return change(s);
+    if (isAmerican(locale)) return change(s);
     if (typeof locale === "string" && locale.length < 6 && nativeNumber(Native.icuHasLocale, locale))
       return textOnly(
         nativeText(

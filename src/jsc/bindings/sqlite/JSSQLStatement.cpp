@@ -274,6 +274,23 @@ extern "C" NEVER_INLINE void Bun__closeAllSQLiteDatabasesForTermination(JSC::JSG
     }
 }
 
+extern "C" bool Bun__hasNodeSqliteTransaction(JSC::VM*);
+
+// For the static tier: whether a connection of this VM has a transaction open, if only that of an unfinished statement.
+// Not inlined, for the same reason.
+extern "C" NEVER_INLINE bool Bun__hasSQLiteTransaction([[maybe_unused]] JSC::JSGlobalObject* globalObject)
+{
+#if LAZY_LOAD_SQLITE
+    return false;
+#else
+    for (auto* record : WebCore::clientData(globalObject->vm())->sqliteDatabases()) {
+        if (record->db && sqlite3_txn_state(record->db.get(), nullptr) != SQLITE_TXN_NONE)
+            return true;
+    }
+    return Bun__hasNodeSqliteTransaction(&globalObject->vm());
+#endif
+}
+
 // The databases script of a Bun.ModuleGraph opened, when that graph is disposed: as close(true).
 extern "C" void Bun__closeSQLiteDatabasesOfGraphContext(WebCore::ScriptExecutionContextIdentifier graphContext)
 {

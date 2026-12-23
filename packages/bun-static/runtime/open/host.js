@@ -124,7 +124,7 @@ function sendObject(o) {
   else if (prototype === Object.prototype) $c_host_text("usual object");
   else if ($hasOwn(o, "$$view")) sendView(o.$$view, "DataView");
   else if ($hasOwn(o, "$$detached") && o.$$detached) sendCopy("detached");
-  else if ($hasOwn(o, "$$bytes")) ($c_host_text(kindOfBuffer(o)), $c_host_bytes(o.$$bytes));
+  else if ($hasOwn(o, "$$bytes")) sendBuffer(o, id);
   else if ($hasOwn(o, "$$pattern")) sendPattern(o.$$pattern, o.$$lastIndex);
   else if ($hasOwn(o, "$$primitive")) ($c_host_text("primitive"), send(o.$$primitive), $c_host_number(Tag.END));
   else if ($hasOwn(o, "$$time")) sendCopy("date", o.$$time);
@@ -267,6 +267,7 @@ function tellPrototype(o, proto, isCopied, crosses) {
 function renew(o, kind, state) {
   "use shared";
   if (kind === "date") o.$$time = numberOnly(state);
+  else if (kind === "properties") o.$$ownProperties?.adopt();
   else if (kind === "pattern" && $prototypeOf(o) !== RegExp.prototype)
     defineOwn(o, "lastIndex", { __proto__: null, value: state });
   else if (kind !== "query") o[kind === "url" ? "href" : "lastIndex"] = state;
@@ -296,6 +297,13 @@ function skipMembers(o, at, end) {
   if (!Array.isArray(o)) for (; at < end; at++) o.$$step();
   else while (at < end && !Object.hasOwn(o, at)) at++;
   return at;
+}
+function sendBuffer(o, id) {
+  "use reserve";
+  const isPinned = staysAttached(o);
+  if (isPinned) ($c_host_text("pinned"), $c_host_number(Tag.STATIC), $c_host_number(id));
+  ($c_host_text(kindOfBuffer(o)), $c_host_bytes(o.$$bytes));
+  if (isPinned) $c_host_number(Tag.END);
 }
 function sendView(view, name) {
   "use reserve";
@@ -335,6 +343,7 @@ function sendableOrAsItIs(x) {
 /** The real one would bring its prototype of the main realm, where the program has taken that away. */
 function realUnlessBare(o) {
   "use shared";
+  if ($hasOwn(o, "$$ownProperties")) o.$$ownProperties.whenSent();
   return isProxy(o) || leadsToBuiltin($prototypeOf(o)) ? (realOf(o) ?? o) : o;
 }
 /** A script may have put another bare object in between. */
@@ -421,8 +430,6 @@ function serveObject(request, o, values) {
       return contentsOf(o);
     case Op.SKIP:
       return skipMembers(o, numberOnly(name), numberOnly(value));
-    case Op.STAYS:
-      return staysAttached(o);
     case Op.DETACH:
       return detach(o, __mentions.wasm && !!o.$$latestOfMemory);
     case Op.SOURCE:
@@ -600,6 +607,7 @@ const isLocked = (o, key) => $is(o, "object") && isBuiltin(o) && textOnly(o.$$fo
 /** Those above the stand-ins for the engine's kinds of streams. */
 const TWIN_STAND_INS = __twinStandIns;
 const changeMirrored = (o, key, d) => false;
+const isBeingMade = o => false;
 const memberForEngine = (o, key) => {};
 const refuseIfSealed = (o, key, d) => {};
 const isSealedHolder = o => false;
@@ -610,6 +618,7 @@ const textOfAllFunctions = () => "";
 let hasAddedNames = false;
 function changeBuiltin(o, key, d, old) {
   "use shared";
+  if (isBeingMade(o)) return;
   $c_dyn_changes_builtin();
   if (o === Object.prototype && d && typeof key === "string" && $c_dyn_flags(o, key) < 0) hasAddedNames = true;
   if (isSealedHolder(o)) refuseIfSealed(o, key, d);

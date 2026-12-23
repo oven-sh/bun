@@ -992,15 +992,37 @@ static UNSANITIZED B dyn_detach(P bytes, u64 epoch) {
     LEN(o) = 0;
   };
   empty(bytes);
+  auto empty_if_live = [=](u32 view) __attribute__((always_inline)) {
+    u32 n = view >> PAGE_BITS, at = view % PAGE;
+    if (const Page& page = state.pages[n]; page_state[n] == USED && has_objects(page) && at < page.carved && !(at % page.size)) empty(R_P(view));
+  };
+  for (R* o = (R*)R_P(program.objects); from < HEAP && *o; o++) empty(R_P(*o));
+  if (latest_view(std::size(latest_views) - 1).epoch < epoch) {
+    for (u32 k = 0; latest_view(k).epoch >= epoch; k++) empty_if_live(latest_view(k).view);
+    return is_kept_by_views;
+  }
+  B makes_index = view_index.searched_pages > 16 * (view_index.pages + 1ul);
+  if (makes_index) drop_view_index(), view_index.entries = new WTF::Vector<u64>, view_index.epoch = view_epoch, epoch = 0;
+  else if (epoch < view_index.epoch) {
+    for (u64* at = std::ranges::lower_bound(*view_index.entries, from << 32); at < view_index.entries->end() && *at >> 32 < from + size; at++) empty_if_live(*at);
+    epoch = view_index.epoch;
+  }
   auto next = [](B* at) {
     if (B *own = has_views + first_own_page, *gap = own - pages_in_gap; at <= gap) at = (B*)memchr(at, true, gap - at) ?: own;
     return (B*)memchr(at, true, has_views + page_top - at);
   };
-  for (B* at = has_views + FIRST_PAGE; (at = next(at)); at++)
-    if (u64 n = at - has_views; view_epochs[n] >= epoch && std::exchange(*at, false) && page_state[n] == USED && has_objects(state.pages[n]))
-      for (P o = PAGE_START(n), end = o + state.pages[n].carved; o < end; o += state.pages[n].size)
-        if (has_tag(P_V(o), I8_TAG, BYTES_TAG) && (empty(o), LEN(o)) && !(EXTRA(o) & OWNS_DATA)) has_views[n] = true;
-  for (R* o = (R*)R_P(program.objects); from < HEAP && *o; o++) empty(R_P(*o));
+  view_index.pages = 0;
+  for (B* at = has_views + FIRST_PAGE; (at = next(at)); at++, view_index.pages++) {
+    u64 n = at - has_views;
+    if (view_epochs[n] < epoch || !std::exchange(*at, false) || page_state[n] != USED || !has_objects(state.pages[n])) continue;
+    view_index.searched_pages++;
+    for (P o = PAGE_START(n), end = o + state.pages[n].carved; o < end; o += state.pages[n].size) {
+      if (!has_tag(P_V(o), I8_TAG, BYTES_TAG) || !(empty(o), LEN(o)) || EXTRA(o) & OWNS_DATA) continue;
+      has_views[n] = true;
+      if (makes_index && !view_index.entries->tryAppend((u64)DATA(o) << 32 | P_R(o))) drop_view_index(), makes_index = false;
+    }
+  }
+  if (makes_index) std::ranges::sort(*view_index.entries);
   return is_kept_by_views;
 }
 static i64 dyn_view_epoch(void) { return view_epoch; }

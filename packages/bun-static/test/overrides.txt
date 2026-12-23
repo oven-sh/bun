@@ -87,6 +87,7 @@ hasOwn library.js open/objects.js
 hasOwnExit host.js open/host.js
 hasStep collections.js open/parts.js
 hasTag open/utilities.js spelled/types.js
+hasTooManyPairs open/system.js url.js
 hasWaiters open/library.js open/parts.js
 hashOf host.js open/library.js
 idOf host.js open/host.js
@@ -101,9 +102,11 @@ inspectedEvent node.js open/requests.js
 instanceOf host.js open/objects.js
 isAboutKey host.js open/host.js
 isArray host.js open/library.js
+isBeingMade open/host.js open/system.js
 isDescriptor files.js open/webassembly.js
 isInput spelled/crypto.js spelled/keys.js
 isKeptArguments open/library.js open/parts.js
+isListedKey open/objects.js url.js
 isLoopActive loop.js open/system.js
 isOnThread open/library.js open/system.js
 isOnlySealed open/host.js open/parts.js

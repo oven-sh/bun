@@ -157,6 +157,7 @@ export function emulateLoader({ source, origins, metafile }: Bundle, entry: stri
   const quotedPath = () => JSON.stringify(readsPaths ? file : virtualPath(file, entry));
   const main = /^export default (require_[\w$]+)\(\);$/m.exec(source.slice(-500))?.[1];
   const files = new Map<string, string>();
+  const databases: string[] = [];
   const exported = new Map<string, string>();
   /** These wait until every file is known. */
   const [imports, requires, joins]: Node[][] = [[], [], []];
@@ -313,7 +314,13 @@ export function emulateLoader({ source, origins, metafile }: Bundle, entry: stri
     }
     for (const d of s.declarations ?? s.specifiers ?? [s])
       for (const { name } of boundNames(d.id ?? d.local)) topLevel.add(name);
+    for (const d of s.declarations ?? [])
+      if (d.id.name && d.init?.type === "NewExpression" && /Database/.test(text(d.init.callee)))
+        databases.push(d.id.name);
   }
+  // An exported connection keeps its lock, but a variable that no function mentions would end with the top level.
+  const lasting = [...databases, ...exported.values()];
+  const keeper = lasting.length && /"(bun|node):sqlite"/.test(source) ? `\n;() => [${lasting}];` : "";
 
   for (const [name, at] of throwing)
     if (tried.has(name) && requests.get(name)! > 1 && name !== main) edits.push([at, at, `"${RUNS_AGAIN}";`]);
@@ -342,5 +349,5 @@ export function emulateLoader({ source, origins, metafile }: Bundle, entry: stri
   if (exportsValue) exported.set("default", isUnwrapped ? "__thisModule.exports" : `${main}()`);
   const served = /\bfetch\b/.test(source) && exported.get("default");
   const tail = served ? SERVE.replaceAll("__default", () => served) : "";
-  return applyEdits(source, [[top, top, declarationsOf(undeclared, source)], ...edits]) + tail;
+  return applyEdits(source, [[top, top, declarationsOf(undeclared, source)], ...edits]) + keeper + tail;
 }

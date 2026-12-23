@@ -2,6 +2,7 @@
 // Spelled: \bBun\b|["']bun["']|openAsBlob
 
 const { OPERATIONS, binding, contentsOf, start, parsed, fileOf } = require("./files");
+const { readInEngine } = require("./interfaces");
 const { newType, typeOfScript, isString, Part } = require("./contents");
 const { UNKNOWN, blobOf, partOf, realBlobOf } = require("./blobs");
 const [CHUNK, WITHOUT_WAITING] = [2 ** 18, 0o4400];
@@ -19,18 +20,53 @@ function errorOfBlob([errno, fd, message, code, shown, syscall], path) {
   return Object.assign(new Error(message), ...facts, { errno });
 }
 
+/** As Bun__StaticWeb__seenOfFile. */
+const seenOfFile = (real, step, argument) => $prelude.engine("seenOfFile", real, step, argument);
+/** The first three give the mode. SIZE_IF_SHARED is negative unless the argument has the same store. */
+const Seen = { MODE: 0, MEASURE: 1, SET_TIME: 2, FILE_SIZE: 3, OFFSET: 4, SIZE: 5, SIZE_IF_SHARED: 6, FORGET: 7 };
+const existsAs = kind => kind === REGULAR || kind === FIFO;
+
 /** A file, and what has been seen of it. A Blob shares it with its slices and copies. */
 class Store {
-  /** The upper bits of the mode, once it has been measured. */
-  kind;
-  mode = 0;
+  #mode = 0;
+  #size = UNKNOWN;
+  #time = UNKNOWN;
   /** Bun then prints the size of a slice. */
   wasCloned = false;
-  size = UNKNOWN;
-  #time = UNKNOWN;
+  /** Once anything of it has crossed: a Blob of the engine, whose store takes the place of this one. */
+  real;
+  /** The engine has found the file in the executable, so its Blobs have no such store. */
+  isInMemory = false;
+  /** How many ranges, streams and reads have had it. */
+  users = 0;
   constructor(target) {
     this.target = target;
     this.isEmbedded = typeof target === "string" && target.startsWith("/$" + "bunfs/");
+  }
+  /** The upper bits of the mode, once it has been measured. */
+  get kind() {
+    const { mode } = this;
+    return mode ? mode >> 12 : undefined;
+  }
+  get mode() {
+    return this.real ? seenOfFile(this.real, Seen.MODE) : this.#mode;
+  }
+  get size() {
+    return this.real ? seenOfFile(this.real, Seen.FILE_SIZE) : this.#size;
+  }
+  /** For apply_to_blob in static_tier.rs. */
+  amendments(isOfSlice) {
+    const modeOfClone = isOfSlice && this.wasCloned && this.status()?.reply[2];
+    return [this.real, this.#mode, this.#size, this.#time, modeOfClone];
+  }
+  /** The program has that Blob, and a write to it would give it another store. */
+  keepCopyOf(real) {
+    return ((this.real = $prelude.engine("copyOfBlob", $prelude.original("Blob"), real)), this);
+  }
+  /** The program gets "real". If only the Blob that crosses has this store, "follow" finds the engine's when it is needed. */
+  giveAway() {
+    if (this.isInMemory) return;
+    this.users > 1 || standardStores.includes(this) ? this.keepCopyOf(this.real) : (this.real = undefined);
   }
   get path() {
     return typeof this.target === "string" ? this.target : undefined;
@@ -44,17 +80,22 @@ class Store {
     if (!reply.pop()) return { kind: reply[2] >> 12, size: +reply[7], reply };
   }
   measure() {
+    if (this.real) return void seenOfFile(this.real, Seen.MEASURE);
     const status = this.status();
     if (!status) return;
-    [this.kind, this.mode] = [status.kind, +status.reply[2]];
-    this.size = status.kind === REGULAR || status.size > 0 ? status.size : UNKNOWN;
+    this.#mode = +status.reply[2];
+    this.#size = status.kind === REGULAR || status.size > 0 ? status.size : UNKNOWN;
     const time = status.reply[12] * 1000 + Math.floor(status.reply[13] / 1e6);
     this.#time = time < 0 ? time + 2 ** 52 : time;
   }
+  noteTime(time) {
+    this.real ? seenOfFile(this.real, Seen.SET_TIME, time) : (this.#time = time);
+  }
   forgetTime() {
-    this.#time = UNKNOWN;
+    this.noteTime(UNKNOWN);
   }
   get lastModified() {
+    if (this.real) return readInEngine("Blob", "lastModified", this.real);
     if (this.#time === UNKNOWN) this.measure();
     return this.#time;
   }
@@ -82,7 +123,7 @@ class Range {
   /** That size, if it is a slice that also has an end of its own. */
   askedSize = UNKNOWN;
   constructor(store) {
-    this.store = store;
+    ((this.store = store), store.users++);
   }
   copy() {
     return Object.assign(new Range(this.store), this);
@@ -91,10 +132,13 @@ class Range {
   get isOwnSlice() {
     return this.isSlice && (!this.endsLikeStream || this.askedSize !== UNKNOWN);
   }
+  get sizeOfRead() {
+    return this.endsLikeStream ? Math.min(this.size, this.askedSize) : this.size;
+  }
   /** What a read gets, or a copy, which goes on behind the end of a stream. The limit is infinite if there is none. */
   describe(isForCopy = false) {
     const [{ from }, isSlice] = [this, isForCopy ? this.isOwnSlice : this.isSlice];
-    const size = this.endsLikeStream && !isForCopy ? Math.min(this.size, this.askedSize) : this.size;
+    const size = isForCopy ? this.size : this.sizeOfRead;
     return {
       target: this.store.target,
       from: isSlice ? from : 0,
@@ -107,11 +151,21 @@ class Range {
     if (!isBounded) return;
     [this.isSlice, this.endsLikeStream, this.askedSize] = [this.from > 0 || size !== UNKNOWN, false, UNKNOWN];
   }
-  /** After a write. What was made of it before keeps the old store. Returns whether there was anything to forget. */
-  forgetSize() {
-    const { path, kind } = this.store;
-    if (this.isSlice || path === undefined || (this.size === UNKNOWN && kind !== REGULAR)) return false;
-    return ((this.store = new Store(path)), (this.size = UNKNOWN), true);
+  /** After a write. What was made of it before keeps the old store. */
+  forgetSize(real) {
+    const { path } = this.store;
+    if (this.isSlice || path === undefined || this.store.isInMemory) return;
+    if (real) return void seenOfFile(real, Seen.FORGET);
+    if (this.size === UNKNOWN && this.store.kind !== REGULAR) return;
+    [this.store, this.size] = [new Store(path), UNKNOWN];
+    this.store.users++;
+  }
+  /** Takes what the engine's Blob has seen of the file. */
+  follow(real) {
+    if (this.from) this.from = seenOfFile(real, Seen.OFFSET);
+    if ((this.size = seenOfFile(real, Seen.SIZE_IF_SHARED, this.store.real)) >= 0) return;
+    this.size = seenOfFile(real, Seen.SIZE);
+    this.store = new Store(this.store.target).keepCopyOf(real);
   }
   /** Undefined unless it is a regular file. */
   sizeOnDisk() {
@@ -125,10 +179,11 @@ class Range {
   #resolveSize() {
     const { store } = this;
     if (this.isSlice && this.size !== UNKNOWN) return;
-    if (store.kind === undefined || (store.kind === REGULAR && this.size === UNKNOWN)) store.measure();
-    if (store.kind === undefined) this.size = 0;
-    else if (store.size !== UNKNOWN)
-      this.size = Math.min(this.size, store.size - (this.from = Math.min(store.size, this.from)));
+    const { kind } = store;
+    if (kind === undefined || (kind === REGULAR && this.size === UNKNOWN)) store.measure();
+    const { size } = store;
+    if (size !== UNKNOWN) this.size = Math.min(this.size, size - (this.from = Math.min(size, this.from)));
+    else if (store.kind === undefined) this.size = 0;
   }
   /** The stream of a body ends where the file does now. */
   forBody() {
@@ -138,17 +193,22 @@ class Range {
     if (size) range.isOwnSlice ? (range.askedSize = Math.min(range.askedSize, size)) : (range.size = size);
     return range;
   }
-  askForSize() {
+  /** These two take the engine's Blob, if there is one. */
+  askForSize(real) {
+    if (real && (!this.isSlice || this.size === UNKNOWN)) {
+      const size = this.isSlice ? UNKNOWN : seenOfFile(real, Seen.SIZE);
+      return size === UNKNOWN ? readInEngine("Blob", "size", real) : size;
+    }
     if (this.size === UNKNOWN) return (this.#resolveSize(), this.size === UNKNOWN ? Infinity : this.size);
     if (!this.isSlice) return this.size;
     const status = this.store.status();
     if (status && status.kind !== REGULAR) return this.from + this.size < UNKNOWN ? this.size : Infinity;
     return status ? Math.min(this.size, Math.max(status.size - this.from, 0)) : 0;
   }
-  exists() {
+  exists(real) {
+    if (real) return existsAs((seenOfFile(real, Seen.MODE) || seenOfFile(real, Seen.MEASURE)) >> 12);
     const { store } = this;
-    if (store.kind === undefined) store.measure();
-    return store.kind === REGULAR || store.kind === FIFO;
+    return existsAs(store.kind ?? (store.measure(), store.kind));
   }
   /** A promise of what the function makes of the bytes, which are its own. If that is their text, a thread may have made it already. */
   read(convert, isForText) {
@@ -158,15 +218,20 @@ class Range {
     // As part_of_pipe.
     [call.c, call.d] = [this.store.kind === REGULAR || this.isOwnSlice ? this.size : call.b, this.store.mode];
     if (isForText) call.other = "text";
+    const { store } = this;
+    store.users++;
     call.convert = reply => {
+      store.noteTime(reply.pop());
       if (typeof reply[0] === "number") throw errorOfBlob(reply);
       if (typeof reply[0] === "string") return reply[0];
       const bytes = contentsOf(reply);
       return bytes ? convert(bytes) : this.makeReal().bytes().then(convert);
     };
     const { promise, resolve, reject } = Promise.withResolvers();
-    this.store.forgetTime();
     start("readPart", call, resolve, error => {
+      // Some file systems say this of a regular file, and Bun then tries again.
+      if (error?.code === "EAGAIN" && typeof target === "string" && this.store.status()?.kind === REGULAR)
+        return resolve(this.makeReal().bytes().then(convert));
       if (error?.code === "EISDIR")
         Object.assign(error, { message: "Directories cannot be read like files", path: this.store.path, errno: 0 });
       reject(error);
@@ -225,7 +290,31 @@ function piecesOfFile(fd, size, at, limit) {
       error => (close(), callback(null, error)),
     );
   }
-  return { pull, close, status: () => guard.release && new Store(fd).status() };
+  const descriptor = () => guard.release && fd;
+  /** Bun reads as soon as the stream has a reader. */
+  const tryToRead = () =>
+    guard.release &&
+    !reading &&
+    limit &&
+    at !== null &&
+    binding.readSync(fd, new Uint8Array(4096), 0, Math.min(limit, 4096), at);
+  return { pull, close, tryToRead, descriptor, status: () => guard.release && new Store(fd).status() };
+}
+/** The origin of their stream. */
+class OpenFile {
+  constructor(source, pieces) {
+    [this.source, this.pieces] = [source, pieces];
+  }
+  descriptor() {
+    return this.pieces.descriptor();
+  }
+  showFailure() {
+    try {
+      this.pieces.tryToRead();
+    } catch (error) {
+      (this.pieces.close(), this.source.fail(error));
+    }
+  }
 }
 /** The feed of a stream. */
 class FileFeed {
@@ -240,6 +329,7 @@ class FileFeed {
   isForSink = false;
   constructor(range) {
     const { store, size, isSlice } = range;
+    store.users++;
     [this.#store, this.#from, this.#isSlice] = [store, isSlice ? range.from : 0, range.isOwnSlice];
     this.#sizeOfPipe = isSlice || store.kind === REGULAR ? size : UNKNOWN;
     this.#size = !isSlice && !size ? range.sizeOnDisk() || UNKNOWN : Math.min(this.#sizeOfPipe, range.askedSize);
@@ -254,6 +344,13 @@ class FileFeed {
   }
   statusOfFile() {
     return this.#store.status();
+  }
+  /** As store_reads_repeatably, for a clone. */
+  readsRepeatably() {
+    const store = this.#store;
+    if (typeof store.target === "number") return false;
+    if (store.kind === undefined) store.measure();
+    return (store.kind ?? REGULAR) === REGULAR;
   }
   readsOnce() {
     return typeof this.#store.target === "number" || this.#store.yieldsOnce();
@@ -303,6 +400,7 @@ class FileFeed {
     source.limit = 0;
     source.onCancel = async () => void (await pieces.close());
     source.onCancel.statusOfFile = pieces.status;
+    if (pieces.tryToRead) source.origin = new OpenFile(source, pieces);
     source.onPull = () =>
       new Promise((resolve, reject) => {
         pieces.pull((bytes, error) => {

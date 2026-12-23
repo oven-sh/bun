@@ -90,10 +90,11 @@ function takeJobs(isOfPoll) {
   try {
     // The signal may come after its job has been taken.
     for (let done = $sys.takeJob(true); done; done = jobs.size && $sys.takeJob(false)) {
-      const { callback, context } = jobs.get(done[0]);
+      const { callback, context, peek } = jobs.get(done[0]);
       const task = done.length > 2 ? callback : withFile(callback);
       ($sys.setContext(context), isOfPoll ? $prelude.post(task, done[1]) : $prelude.soon(task, done[1]));
       (jobs.delete(done[0]), $prelude.hold(-1));
+      peek?.(done[1]);
       if ($prelude.shedLoad() === sheddings) continue;
       // The other results stay outside the heap until the program has dealt with these.
       ((jobWatch.turns = Infinity), $sys.setJobSignal());
@@ -123,9 +124,14 @@ function inThread(callback, native, ...args) {
     if (fd < 0 || watch.want(READABLE)) return $prelude.soon(callback, -24);
     (jobWatch = watch).context = undefined;
   }
-  jobs.set(++jobCount, { callback, args, context: $sys.context() });
+  jobs.set(++jobCount, { callback, args, context: $sys.context(), peek: undefined });
   $prelude.hold(1);
   $sys.startJob(jobCount, native, ...$prelude.elementsOf(args));
 }
+/** The function gets the result as soon as it is taken, and so must not run any code of the program. */
+function peekAtLatestJob(f) {
+  const job = jobs.get(jobCount);
+  if (job) job.peek = f;
+}
 
-module.exports = { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, inThread, noteSent, polling };
+module.exports = { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, inThread, peekAtLatestJob, noteSent, polling };

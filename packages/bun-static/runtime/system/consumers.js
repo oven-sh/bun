@@ -49,9 +49,8 @@ function readFeed(source, how) {
   if (!promise) return;
   source.takeFeed();
   source.isDisturbed = source.isHeld = true;
-  const end = () => ((source.isHeld = false), source.finish(), source.mirror?.update());
+  const end = () => ((source.isHeld = false), source.finish());
   if (isFulfilled(promise)) return (end(), promise);
-  source.mirror?.update();
   return upon(
     promise,
     value => (end(), value),
@@ -113,7 +112,7 @@ function consumer(what, how) {
   const name = `readableStreamTo${what}`;
   return {
     [name](stream) {
-      const source = $readableStateOf(stream);
+      const source = $readableStateOf(stream, true);
       return source ? consume(source, how) : $inEngine(`Bun.${name}`)(stream);
     },
   }[name];

@@ -210,6 +210,14 @@ static UCalendar* open_local_calendar(void) {
 // ICU may be given other data, with which a shortcut need not agree.
 static i8 sign_of_usual_data;
 static B has_usual_data(void) { return (sign_of_usual_data = sign_of_usual_data ?: getenv("ICU_DATA") ? -1 : 1) > 0; }
+// Only native code can call setlocale(). As for WTF::defaultLanguage(), the first answer stays.
+static i8 sign_of_usual_locale;
+OUTLINE i8 look_at_locale(void) {
+  std::string_view name = setlocale(LC_CTYPE, 0);
+  name = name.substr(0, name.find_first_of(".@"));
+  return sign_of_usual_locale = sign_of_usual_locale ?: name == "C" || name == "en_US" ? 1 : -1;
+}
+static B sys_has_usual_locale(void) { return LIKELY(sign_of_usual_locale > 0) || look_at_locale() > 0; }
 // In English. The low bits of `options` are the sensitivity: variant, base, accent or case. The next is `numeric`.
 static i64 str_collate(P a, P b, u64 options) {
   static UCollator* collators[8];
@@ -278,7 +286,7 @@ static P sys_zone_name(f64 time) {
   UErrorCode error = prepare_locales();
   static UCalendar* calendar = open_local_calendar();
   static NeverDestroyed<String> names[2];
-  if (!calendar) return 0;
+  if (!calendar || !sys_has_usual_locale()) return 0;
   ucal_setMillis(calendar, time, &error);
   B is_summer = ucal_get(calendar, UCAL_DST_OFFSET, &error);
   WTF::Vector<char16_t, 64> name;

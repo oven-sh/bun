@@ -48,7 +48,7 @@ class Walk {
     [this.name, this.listOf, this.shown, this.owner, this.kind] = [name, listOf, shown, owner, kind];
   }
   #moveTo(list) {
-    if (this.#list?.isOutdated) {
+    if (this.#list && (list ? list.beforeWithdrawal === this.#list : this.#list.isOutdated)) {
       const seen = new Set(this.#list.filter((_, n) => !(n & 1) && n < this.#at));
       const names = list ? list.filter((_, n) => !(n & 1)) : [...callInEngine(this.name, "keys", this.owner, [])];
       this.#at = Math.min(this.#at, 2 * (names.findLastIndex(key => seen.has(key)) + 1));

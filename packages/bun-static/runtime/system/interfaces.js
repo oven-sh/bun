@@ -24,7 +24,7 @@ const nameInEngine = C => (/^(ArrayBufferSink|FetchSession|Image|Terminal)$/.tes
 const [interfaceTests, testedPrototypes] = [[], []];
 const addInterfaceTest = isOurs => interfaceTests.push(isOurs);
 const isOfInterface = x => interfaceTests.some(test => test(x));
-/** Gives a class the looks of an interface. Its members only run on what passes the test, and the engine has the listed methods. */
+/** Gives a class the looks of an interface. Its members only run on what passes the test, which also gets whether it is for a method. The engine has the listed methods. */
 function asInterface(C, isOurs, ...others) {
   const { prototype } = C;
   const name = nameInEngine(C);
@@ -43,7 +43,7 @@ function asInterface(C, isOurs, ...others) {
       const { length } = value;
       d.value = {
         [key](...args) {
-          const result = isOurs(this) && args.length >= length ? value.apply(this, args) : IN_ENGINE;
+          const result = isOurs(this, true) && args.length >= length ? value.apply(this, args) : IN_ENGINE;
           return result === IN_ENGINE ? callInEngine(name, key, this, args) : result;
         },
       }[key];
@@ -60,9 +60,8 @@ function asBareInterface(C) {
   for (const key of Object.getOwnPropertyNames(prototype))
     if (key !== "constructor") Object.defineProperty(prototype, key, LISTED);
   tag(prototype, C.name);
-  $noteInterface(prototype);
-  // File has the prototype of Blob.
-  if (name !== C.name || name === "Blob") return $standsFor(C, name);
+  ($noteInterface(prototype), $prelude.mirrorInterface(prototype, name));
+  if (name !== C.name) return $standsFor(C, name);
   ($prelude.arrivesAs($prelude.original(name), C), $prelude.arrivesAs(enginePrototype(name), prototype));
   return hide(C, Symbol.hasInstance, function (o) {
     return this === C && $prelude.isHost(o) && $isEngineInstance(o, name) ? true : hasInstance.call(this, o);
@@ -88,13 +87,77 @@ function inspectsAs(C, dataOf, whenTooDeep) {
   hide(C.prototype, key, Object.defineProperty(methods[key], "name", { value: "anonymous" }));
 }
 const hasInstance = Function.prototype[Symbol.hasInstance];
-/** Shows the engine what the program has added to an object. A value may lead back to that, so it is only read later. */
-function withOwnProperties(real, o) {
-  for (const key of Reflect.ownKeys(o)) {
-    const { enumerable } = Object.getOwnPropertyDescriptor(o, key);
-    Reflect.defineProperty(real, key, { get: () => o[key], set: x => (o[key] = x), enumerable, configurable: true });
+const NO_KEYS = [];
+/** What is added to an object, or to a subclass, stays there. The engine's object gets accessors, since a value may lead back to it. */
+class OwnProperties {
+  /** Those of the object when it last crossed, until both objects are watched. */
+  #keys = NO_KEYS;
+  constructor(real, o, prepare) {
+    [this.real, this.o, this.prepare] = [real, o, prepare];
+    for (const key of keysOfSubclasses(o)) if (key !== "constructor") this.#show(key, false);
   }
-  return real;
+  #show(key, enumerable) {
+    const { real, o } = this;
+    // They must not lead a context of node:vm to the main realm.
+    const get = Object.setPrototypeOf(() => o[key], null);
+    const set = Object.setPrototypeOf(x => void Reflect.set(o, key, x), null);
+    $prelude.engine("showProperty", real, key, get, set, enumerable);
+  }
+  #forget(key) {
+    $prelude.engine("showProperty", this.real, key);
+  }
+  update() {
+    if (!this.#keys) return;
+    const { real, o } = this;
+    const [before, keys] = [this.#keys, (this.#keys = Reflect.ownKeys(o))];
+    for (let n = 0; n < before.length; n++) if (!Object.hasOwn(o, before[n])) this.#forget(before[n]);
+    for (let n = 0; n < keys.length; n++)
+      if (keys[n] !== before[n]) this.#show(keys[n], Object.getOwnPropertyDescriptor(o, keys[n]).enumerable);
+    // Unlike native code, a script may keep the object and add to it.
+    if (!$prelude.engineRunsScripts()) return;
+    this.#keys = undefined;
+    $prelude.watchProperties(o, real);
+  }
+  /** Before the object crosses again. */
+  whenSent() {
+    (this.update(), this.prepare?.());
+  }
+  /** Before static code changes a property. */
+  follow(key, d) {
+    if (!d) return this.#forget(key);
+    const wasEnumerable = Object.getOwnPropertyDescriptor(this.o, key)?.enumerable;
+    const enumerable = Object.hasOwn(d, "enumerable") ? d.enumerable : !!wasEnumerable;
+    if (enumerable !== wasEnumerable) this.#show(key, enumerable);
+  }
+  /** After a script has. */
+  adopt() {
+    const { real, o } = this;
+    const changes = $prelude.engine("changedProperties", real);
+    for (let n = 0, { length } = changes; n < length; n += 2) {
+      const key = changes[n];
+      const found = Object.getOwnPropertyDescriptor(real, key);
+      if (!found) {
+        (Reflect.deleteProperty(o, key), this.#forget(key));
+        continue;
+      }
+      const { enumerable } = found;
+      const d = changes[n + 1] ? { __proto__: null, enumerable } : { __proto__: null, ...found };
+      const isNew = !Object.hasOwn(o, key);
+      if (Reflect.defineProperty(o, key, d) && !isNew) this.#show(key, enumerable);
+    }
+  }
+}
+/** The function runs before the object crosses again. */
+function withOwnProperties(real, o, prepare) {
+  const properties = new OwnProperties(real, o, prepare);
+  return (properties.update(), $prelude.shareProperties(o, properties), real);
+}
+function keysOfSubclasses(o) {
+  const keys = [];
+  while ((o = Object.getPrototypeOf(o)))
+    if ($interfaces?.has(o)) return keys;
+    else if (o !== Object.prototype) keys.push(...Reflect.ownKeys(o));
+  return [];
 }
 const tag = (o, value) => Object.defineProperty(o, Symbol.toStringTag, { value, configurable: true });
 const hide = (o, key, value) => Object.defineProperty(o, key, { value, writable: true, configurable: true });
@@ -261,15 +324,10 @@ function compactOwned(chunks) {
     chunks.push(joinBytes(chunks.splice(-32)));
 }
 const LONG = 1024;
-let mostBytes;
 /** In a large heap, a look for room takes long. */
 let callsToNextLook = 0;
-/** Bun's tests lower that limit, to reach the errors without filling the memory. */
 function lacksRoom(bytes) {
-  const variable = name => $sys.startupVariable(`BUN_${name}`);
-  mostBytes ??=
-    (variable("GARBAGE_COLLECTOR_LEVEL") && +variable("FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT")) || 2 ** 31 - 1;
-  if (bytes > mostBytes || (!callsToNextLook && !$prelude.canGrowTo(2 * bytes))) return true;
+  if (bytes > $prelude.mostListBytes() || (!callsToNextLook && !$prelude.canGrowTo(2 * bytes))) return true;
   return ((callsToNextLook = (callsToNextLook - 1) & 15), false);
 }
 /** For a list that grows for as long as the program or its input likes. "size" is that of an entry in Bun, which ours don't exceed. */

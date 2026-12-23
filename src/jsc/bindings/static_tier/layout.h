@@ -296,7 +296,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(i16_prototype, "pInt16Array.prototype") X(u16_prototype, "pUint16Array.prototype") X(i32_prototype, "pInt32Array.prototype") \
   X(u32_prototype, "pUint32Array.prototype") X(f32_prototype, "pFloat32Array.prototype") X(f64_prototype, "pFloat64Array.prototype") \
   X(data_view_prototype, "pDataView.prototype") X(async_iterator_symbol, "pSymbol.asyncIterator") X(own_async_iterator, "pAsyncGenerator.prototype[Symbol.asyncIterator]") \
-  X(wasm_export, "qwasm_export 5 0") X(detached_key, "h$$detached") \
+  X(wasm_export, "qwasm_export 5 0") X(detached_key, "h$$detached") X(interface_key, "h$$interface") \
   X(buffer_prototype, "pBuffer.prototype") X(exec_key, "sexec") X(regexp_exec, "pRegExp#exec") X(in_context, "qin_context 2 0") X(resolver, "qresolver 2 0") X(reaction, "qreaction 5 0")
 
 #define RUNTIME_FUNCTIONS(X) \
@@ -358,12 +358,12 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(bytes_random, writes) X(num_radix, writes) X(bytes_find, reads) X(str_utf16, writes) X(bytes_utf16, writes) X(str_normalize, writes) X(str_collate, writes) \
   X(native_number, writes) X(native_text, writes) X(native_bytes, writes) X(native_call, writes) X(native_take_number, writes) X(native_take_text, writes) \
   X(native_take_bytes, writes) X(bytes_encode, writes) X(num_half, none) X(num_fused, none) X(sys_zone_offset_anywhen, writes) \
-  X(host_read_element, writes) X(host_read_member, writes) X(host_write_element, writes) X(host_lacks_global, writes) X(host_move_word, writes) \
+  X(host_read_element, writes) X(host_read_member, writes) X(host_write_element, writes) X(host_lacks_global, writes) X(host_runs_code, writes) X(host_poll_stream, writes) X(host_move_word, writes) \
   X(host_length, writes) X(host_method, writes) X(host_walker, writes) X(host_is_walkable, writes) X(host_access, writes) X(host_access_as, writes) \
   X(dyn_plan_copy, writes) X(dyn_offer_plan, writes) X(dyn_show_tables, writes) X(host_serializes, writes) X(host_is_leaf, writes) \
   X(dyn_note_instance_test, writes) X(dyn_note_absent_global, writes) X(dyn_forget_absent_globals, writes) X(dyn_copy_pattern, writes) X(typed_atomically, writes) X(host_atomically, writes) \
   X(host_kind, writes) X(host_origin, writes) X(native_call_on, writes) X(host_byte_count, writes) X(host_take_bytes, writes) X(host_read_result, writes) X(sys_write_bytes, writes) X(sys_write_text, writes) \
-  X(str_graphemes, writes) X(str_grapheme_start, writes) X(sys_zone_name, writes) X(url_parse, writes) X(url_part, writes) \
+  X(str_graphemes, writes) X(str_grapheme_start, writes) X(sys_zone_name, writes) X(sys_has_usual_locale, writes) X(url_parse, writes) X(url_part, writes) \
   X(typed_sort, writes) X(typed_find, reads) X(typed_convert, writes) X(typed_reverse, writes) X(text_order, writes) X(number_order, writes) X(str_of_units, writes) X(dyn_view_like, writes) \
   X(dyn_copy_numbers, writes) X(dyn_append, writes) X(dyn_reverse, writes) X(dyn_fill, writes) X(dyn_move, writes) X(dyn_find, reads) \
   X(host_take_text, writes) X(symbol_new, writes) X(symbol_at, reads) X(dead_code, exits) X(out_of_bounds, exits) X(sys_exit, exits) X(sys_trap, exits) X(sys_broken, exits)

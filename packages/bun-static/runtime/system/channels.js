@@ -11,6 +11,7 @@ const { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, noteSent } = require("./loop
 
 const [EBADF, EAGAIN, EPIPE, EPROTO, ENOTSOCK, ECONNRESET] = [-9, -11, -32, -71, -88, -104];
 const pendingError = fd => -Math.max($sys.socketOption(fd, 1, 4, -1), 0);
+const [TCP, TCP_INFO, TCP_CLOSE] = [6, 11, 7];
 const isSocket = fd => $sys.socketOption(fd, 1, 3, -1) > 0;
 
 const PLAIN = {};
@@ -134,6 +135,11 @@ class Channel {
     else if (typeof bytes === "number") this.#finish(bytes);
     else if (bytes.length) this.owner.onData(bytes, true);
     else this.#onEnd();
+  }
+  /** Even in a pause, passes on the next event of a connection that has been reset. Returns whether it has been. */
+  readAfterReset() {
+    const wasReset = this.fd >= 0 && $sys.socketOption(this.fd, TCP, TCP_INFO, -1) % 256 === TCP_CLOSE;
+    return wasReset && (this.#onReset(), true);
   }
   #onEnd() {
     if (this.wantsEnd && !this.unsent) this.#finish(0);
@@ -349,7 +355,7 @@ class SecureChannel {
     if (!this.hasReadGoodbye && !this.hasFailed) $sys.tlsFeed(this.id, input);
     if (input && has(this.owner, "onRecords")) this.owner.onRecords(input.length);
     // A stream below may answer inside a write, and that must not overtake what has been read.
-    if (!this.hasBegun || this.feeds++) return;
+    if (!this.hasBegun || this.isClosed || this.feeds++) return;
     try {
       this.isInEvent = !!isEvent;
       do ((this.feeds = 1), this.#read());
@@ -450,6 +456,9 @@ class SecureChannel {
   }
   pause(isPaused) {
     this.below.pause(isPaused);
+  }
+  readAfterReset() {
+    return this.below.readAfterReset();
   }
   hold(isHeld) {
     this.below.hold(isHeld);

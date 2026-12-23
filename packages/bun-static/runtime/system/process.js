@@ -206,7 +206,7 @@ const presentCode = () => process.exitCode ?? +$prelude.hasFailed();
 function emitExit(code) {
   if (isExiting) return;
   isExiting = true;
-  (emit("exit", code), hooks.uncork?.());
+  (emit("exit", code), hooks.uncork?.(), hooks.requests?.catchUp());
 }
 function reallyExit(given) {
   const code = Number.isInteger(given) ? given & 255 : 0;
@@ -214,7 +214,7 @@ function reallyExit(given) {
 }
 function exit(code) {
   hooks.uncork?.();
-  if ($prelude.engineLeads() && !isExiting) return $leaveToEngine("process.exit", code);
+  if ($prelude.engineLeads() && !isExiting) return (hooks.requests?.catchUp(), $leaveToEngine("process.exit", code));
   if (code != null) process.exitCode = Number.isSafeInteger(code) ? code & 255 : code;
   else if (presentCode()) process.exitCode = presentCode();
   emitExit(presentCode());

@@ -130,7 +130,7 @@ function changePrototype(o, proto) {
       return "cyclic __proto__ value";
   if (__mentions.stack && o.$$frames && proto !== Error.prototype && !(proto instanceof Error)) ownStack(o);
   (keepSteps(o), keepTimer(o));
-  if (isWatched(o)) tellEngine("reparent", o, proto);
+  if (isWatched(o) && !$hasOwn(o, "$$interface")) tellEngine("reparent", o, proto);
   if (engineLeads) reparentWithEngine(o, proto);
   else if (!isRemote(o)) $c_dyn_set_prototype(o, proto);
   return "";
@@ -253,7 +253,7 @@ function defineOwn(o, key, d) {
   // Most getters of the process stand for data, which a change of attributes keeps.
   if (wasAccessor && was[0] && isData(d) && !$hasOwn(d, "value") && o.$$path === '["process"]')
     d.value = $call(was[0], o);
-  if (isWatched(o) && !(old >= 0 && $hasOwn(d, "value") && d.value === was))
+  if (isWatched(o) && !(old >= 0 && $hasOwn(d, "value") && d.value === was && !$hasOwn(o, "$$ownProperties")))
     changeBuiltin(o, key, d, wasAccessor ? undefined : was);
   if (isLent(o, key)) return "";
   const flags =
@@ -368,6 +368,7 @@ const listOnly = x => ($is(x, "array") ? x : badReceiver());
 const isListed = (o, key) =>
   isExotic(o) || isRemote(o) ? !!describe(o, key)?.enumerable : !($c_dyn_flags(o, key) & UNLISTED);
 
+const isListedKey = (o, key) => isListed(o, key);
 const noteAbsent = (o, key) => {};
 /** In the order of dynamic.h. */
 const HOOKS = [
@@ -425,7 +426,7 @@ function isInstance(o, C) {
   if (!$is(o, "object")) return false;
   const { prototype } = C;
   if (!$is(prototype, "object")) throwTypeError("instanceof called on an object with an invalid prototype property.");
-  const hasTwin = $hasOwn(prototype, "$$twinIn");
+  const hasTwin = $hasOwn(prototype, "$$twinAt");
   for (; o; o = $prototypeOf(o)) {
     if (hasTwin && ($is(o, "host") || (isBuiltin(o) && isOfStream(o))))
       return !!forward(Object.prototype.isPrototypeOf, prototype, o);
@@ -780,13 +781,17 @@ __native(Object.getOwnPropertyDescriptor(Object.prototype, "__proto__").set, fun
   $nonnull(this, "Object.prototype.__proto__ called on null or undefined");
   if (proto === null || $is(proto, "object")) orThrow(changePrototype(this, proto));
 });
+/** Set by system.js. */
+let afterConstruction;
 function construct(F, args, target) {
   "use shared";
   if (!$c_dyn_is_constructor(F)) throwTypeError("Reflect.construct requires the first argument be a constructor");
   if (target !== F && !$c_dyn_is_constructor(target))
     throwTypeError("Reflect.construct requires the third argument be a constructor if present");
   if (!$is(args, "object")) throwTypeError("Reflect.construct requires the second argument be an object");
-  return $c_dyn_apply(F, undefined, listOf(args), target);
+  const made = $c_dyn_apply(F, undefined, listOf(args), target);
+  if (afterConstruction && target !== F) afterConstruction(made, F, target);
+  return made;
 }
 implement(Reflect, {
   construct: (F, args, ...target) => construct(F, args, target.length ? target[0] : F),

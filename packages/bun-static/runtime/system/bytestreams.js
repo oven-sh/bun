@@ -24,11 +24,9 @@ function detachable(buffer) {
 }
 const moved = buffer =>
   $prelude.isHost(buffer) ? buffer.transferToFixedLength() : transferToFixedLength.call(detachable(buffer));
-/** To detach a static buffer takes a search of the heap for its views, which is too slow for every chunk. It is copied instead. */
-function ownChunk(view) {
-  const { buffer, byteOffset, byteLength } = view;
-  if ($sys.areUsualBytes(view) && byteLength === detachable(buffer).byteLength) return copyOf(view);
-  const whole = copyOf(anyBytesIn($prelude.isHost(buffer) ? moved(buffer) : detachable(buffer)));
+function ownChunk({ buffer, byteOffset, byteLength }) {
+  if (!$prelude.isHost(buffer)) return new Uint8Array(moved(buffer), byteOffset, byteLength);
+  const whole = copyOf(anyBytesIn(moved(buffer)));
   return byteLength === whole.length ? whole : whole.subarray(byteOffset, byteOffset + byteLength);
 }
 const sizeOf = view => view.buffer.byteLength && view.byteLength;
@@ -62,10 +60,9 @@ class Target {
 class ByteSource extends Source {
   targets = [];
   #request;
-  #chunkSize;
   constructor(pull, cancel, limit, chunkSize) {
     super(pull, cancel, limit);
-    this.#chunkSize = chunkSize;
+    this.chunkSize = chunkSize;
   }
   get isOfBytes() {
     return true;
@@ -75,6 +72,12 @@ class ByteSource extends Source {
     const [first] = this.targets;
     if (first)
       return (this.#request ??= { source: this, view: first.bytes(first.filled, first.length), object: undefined });
+  }
+  /** Of a reader in the engine, or null. */
+  get requestInEngine() {
+    // A response must not pass chunks that are still here.
+    this.outlet?.pour();
+    return this.outlet?.controller.byobRequest ?? null;
   }
   #withdrawRequest() {
     if (this.#request) this.#request.source = this.#request.view = null;
@@ -103,7 +106,7 @@ class ByteSource extends Source {
     super.close();
   }
   read(request) {
-    const size = this.#chunkSize;
+    const size = this.chunkSize;
     if (size && this.state === OPEN && !this.queue.total)
       try {
         this.targets.push(new Target(new ArrayBuffer(size), 0, size, Uint8Array, 1));
@@ -117,7 +120,11 @@ class ByteSource extends Source {
       const error = new RangeError("Out of memory");
       throw (this.fail(error), error);
     }
-    if (bytes.length) this.queue.add(bytes, bytes.length);
+    if (!bytes.length) return;
+    const { outlet } = this;
+    if (outlet?.hasRoom) return outlet.controller.enqueue(bytes);
+    this.queue.add(bytes, bytes.length);
+    if (outlet) (outlet.pour(), this.pull());
   }
   #requeueOrphan() {
     const first = this.targets.shift();
@@ -133,7 +140,8 @@ class ByteSource extends Source {
       if (this.#request) (this.#withdrawRequest(), (first.buffer = moved(first.buffer)));
       if (first.isOrphan) this.#requeueOrphan();
     }
-    const { lock } = this;
+    const { lock, outlet } = this;
+    if (outlet) return this.#add(bytes);
     if (lock?.isBYOB) (this.#add(bytes), this.#commit(this.#fillTargets()));
     else {
       while (lock?.requests.length && this.queue.total) super.read(lock.requests.shift());
@@ -225,7 +233,7 @@ class ByteSource extends Source {
     first.filled += count;
     this.#withdrawRequest();
     if (this.state === CLOSED) {
-      if (first.isOrphan) targets.shift();
+      if (first.isOrphan) (targets.shift(), this.requestInEngine?.respond(0));
       if (lock?.isBYOB) this.#commit(targets.splice(0, lock.requests.length));
     } else if (first.isOrphan) (this.#requeueOrphan(), this.#commit(this.#fillTargets()));
     else if (first.filled >= first.minimum) {
@@ -257,12 +265,16 @@ class ByteSource extends Source {
       for (const branch of open) branch.close();
       for (const branch of open)
         if (value && branch === branches[n]) branch.respondWith(value);
-        else if (branch.targets.length) branch.respond(0);
+        else (branch.targets.length ? branch : branch.requestInEngine)?.respond(0);
       fork.settle();
     }
     const read = n => {
       const view = branches[n].request?.view;
-      if (fork.lock.isBYOB !== !!view) (fork.lock.release(), (fork.lock = new Lock(this, !!view)), fork.passErrorOn());
+      if (fork.lock.isBYOB !== !!view) {
+        // A stream that the engine has seen would move there once it is free.
+        ((this.isHeld = true), fork.lock.release(), (this.isHeld = false));
+        ((fork.lock = new Lock(this, !!view)), fork.passErrorOn());
+      }
       const request = {
         resolve: ({ value, done }) => (done ? linked(() => end(value, n)) : upon(DONE, () => share(value, n, !!view))),
         reject: nothing,
@@ -294,7 +306,9 @@ class ReadableByteStreamController {
   }
   get byobRequest() {
     const { request } = this.#source;
-    return request ? (request.object ??= new ReadableStreamBYOBRequest(OURS, request, this)) : null;
+    return request
+      ? (request.object ??= new ReadableStreamBYOBRequest(OURS, request, this))
+      : this.#source.requestInEngine;
   }
   get desiredSize() {
     return this.#source.desiredSize;
@@ -304,6 +318,7 @@ class ReadableByteStreamController {
   }
   enqueue(...args) {
     const [chunk] = args;
+    if ($prelude.canMoveBytes(chunk)) return void this.#open().enqueue($prelude.moveBytes(chunk));
     if (!args.length) throw new TypeError("Not enough arguments");
     if (!ArrayBuffer.isView(chunk)) throw notAView("buffer", chunk);
     if (!(chunk.buffer instanceof ArrayBuffer))
@@ -371,7 +386,7 @@ class ReadableStreamBYOBReader {
   #lock;
   #stream;
   constructor(stream) {
-    const source = $readableStateOf(stream);
+    const source = $readableStateOf(stream, true);
     if (!source) return constructInEngine(ReadableStreamBYOBReader, new.target, [stream]);
     if (!source.isOfBytes && !source.isLocked)
       throw new TypeError("A BYOB reader requires a ReadableStream with an underlying byte source");
@@ -407,4 +422,4 @@ class ReadableStreamBYOBReader {
 $provide("ReadableByteStreamController", ReadableByteStreamController);
 $provide("ReadableStreamBYOBReader", ReadableStreamBYOBReader);
 $provide("ReadableStreamBYOBRequest", ReadableStreamBYOBRequest);
-module.exports = { ByteSource, ReadableByteStreamController, ReadableStreamBYOBReader };
+module.exports = { ownChunk, ByteSource, ReadableByteStreamController, ReadableStreamBYOBReader };

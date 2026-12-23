@@ -286,6 +286,34 @@ function bridge(roots, units, open) {
   const compilePattern = RegExp.prototype.compile;
   const { transfer } = ArrayBuffer.prototype;
   const isDetached = o => isArrayBuffer(o) && Reflect.get(ArrayBuffer.prototype, "detached", o);
+  /** The buffers that unfinished calls of static code have. See system/attached.js. */
+  const pinnedBuffers = new WeakSet();
+  function pinBuffer(o, isPinned) {
+    if (!isArrayBuffer(o) || pinnedBuffers.has(o) === isPinned) return;
+    isPinned ? pinnedBuffers.add(o) : pinnedBuffers.delete(o);
+    binding.pinBuffer(o, isPinned);
+  }
+  /** A copy of the prototype of an interface, from before the program changed the library's. The library goes on using this one. */
+  const firstPrototypes = new Map();
+  /** By a locked method of such a prototype, an object with what static code reads in its place. */
+  const replacements = new WeakMap();
+  const firstPrototypeOf = o =>
+    firstPrototypes.getOrInsertComputed(o, () =>
+      Object.create(Object.getPrototypeOf(o), Object.getOwnPropertyDescriptors(o)),
+    );
+  /** For an object that the program never sees, so that its changes to the prototype do not apply. */
+  const withFirstMembers = o => Object.setPrototypeOf(o, firstPrototypeOf(Object.getPrototypeOf(o)));
+  /** See streamMirrors.js. One function takes the controller, and the other what lets the stream start. */
+  /** As in streamMirrors.js. One function takes all the steps of a stream, since each that crosses takes a wrapper. */
+  const Step = { CONTROLLER: 0, START: 1, CHUNK: 2, CLOSE: 3, ABORT: 4, SIGNAL: 5, ENDED: 6, FAILED: 7 };
+  const stepOf = (run, step) => value => run(step, value);
+  function newStream(name, steps, highWaterMark, size, take, takeStart) {
+    steps.start = controller => (take(withFirstMembers(controller)), new Promise(takeStart));
+    return new (firstAt(globalThis, name))(steps, { __proto__: null, highWaterMark, size });
+  }
+  function whenStreamEnds(stream, ...both) {
+    Reflect.apply(Promise.prototype.then, binding.endingOfStream(stream), both);
+  }
   /** What stands for the program's process.env, and a function that returns the object that has its variables. */
   let environment, currentVariables;
   function newEnvironment(variables, handler) {
@@ -308,6 +336,8 @@ function bridge(roots, units, open) {
         if (b !== undefined || (hasRealms && !o)) Reflect.setPrototypeOf(a, b ?? null);
         if (c) closing.add(a);
         return (undecorated.add(a), binding.followLater(), a);
+      case "pinned":
+        return (pinBuffer(a, true), a);
       case "pattern":
         if (times.get((o ??= new RegExp(a, b))) !== c || !open || !times.has(o))
           (times.set(o, c), o.lastIndex === c || Reflect.set(o, "lastIndex", c));
@@ -415,6 +445,10 @@ function bridge(roots, units, open) {
     (times.set(o, now), request(Op.RENEW, o, kind, now));
   }
   const giveBack = buffer => request(Op.DETACH, buffer);
+  /** By object and key, the descriptors of the accessors that stand for static properties. See OwnProperties. */
+  const shownProperties = new WeakMap();
+  const shownOn = real => shownProperties.getOrInsertComputed(real, () => ({ __proto__: null }));
+  const adopt = real => request(Op.RENEW, real, "properties");
 
   // The engine's collector does not know what wrappers and handles keep alive, so it is run when their weight has grown.
 
@@ -576,6 +610,26 @@ function bridge(roots, units, open) {
     const next = weight() + EARLY_ALLOWANCE / 4;
     return mayBeEarly && next < reliefLimit ? next : reliefLimit;
   }
+  let eachTick;
+  /** For how many ticks in a row a database of the engine has had a lock, and after how many to collect fully. */
+  let [lockedTicks, lockedLimit] = [0, 2];
+  const checksOfStreams = new WeakMap();
+  /** Bun's native code calls these. */
+  const nativeHooks = {
+    __proto__: null,
+    /** For `ask_static_tier` in ReadableStream.rs. */
+    beforeWrite: stream => checksOfStreams.get(stream)?.(),
+    /** Before the timer of the collector collects. A dropped statement or connection keeps its lock until its handle has gone too. */
+    tick(hasLock) {
+      eachTick?.();
+      if (!hasLock) return void ((lockedTicks = 0), (lockedLimit = 2));
+      beforeCollection();
+      request(Op.SWEEP);
+      if (++lockedTicks < lockedLimit || nanoseconds() < paidAt) return;
+      lockedLimit = lockedTicks + (lockedTicks < 64 ? lockedTicks : 64);
+      (collectBoth(true), collect(true));
+    },
+  };
   const isTooLong = x => typeof x === "string" && x.length >= 2 ** 19 && binding.isTooLong(x);
   const refuseLength = follower => request(Op.SETTLED, follower, false, new RangeError("Out of memory"));
   const unsubscribed = [];
@@ -1347,17 +1401,15 @@ function bridge(roots, units, open) {
       ? options
       : Object(options) === options && (ownValue(options, "transfer") ?? ownValue(options, "transferList"));
     if (!open || !Array.isArray(list)) return Reflect.apply(f, self, args);
-    const [moved, kept] = [[], []];
+    const moved = [];
     for (const o of list) {
       // The call throws there, and a sparse list may be very long.
       if (Object(o) !== o) break;
-      if (isArrayBuffer(o) && isStatic(o)) (request(Op.STAYS, o) ? kept : moved).push(o);
+      if (isArrayBuffer(o) && isStatic(o)) moved.push(o);
     }
-    for (const o of kept) binding.pinBuffer(o, true);
     try {
       return Reflect.apply(f, self, args);
     } finally {
-      for (const o of kept) binding.pinBuffer(o, false);
       for (const o of moved) if (isDetached(o)) request(Op.DETACH, o);
     }
   }
@@ -1761,6 +1813,7 @@ function bridge(roots, units, open) {
       },
       reflect(name, ...args) {
         if (name === "getPrototypeOf" && !(++climbs & 0xffff)) checkChain(args[0]);
+        args[0] = firstPrototypes.get(args[0]) ?? args[0];
         const isForWrapper = name === "set" && args.length > 3 && isWrapper(args[3]) && Object(args[0]) === args[0];
         const isElement = isForWrapper && ArrayBuffer.isView(args[0]) && /^(0|[1-9]\d*)$/.test(String(args[1]));
         return (isForWrapper && !isElement ? binding.store : Reflect[name])(...args);
@@ -1821,7 +1874,62 @@ function bridge(roots, units, open) {
       moduleCache: () => getBuiltinModule("module")._cache,
       describeResponse: binding.describeResponse,
       pairsInLines: text => text.split("\0").map(line => line.split("\n")),
-      amend: (o, ...list) => void binding.amend(o, list),
+      copyOfBlob: (Blob, blob) => new Blob([blob]),
+      seenOfFile: (blob, step, argument) => binding.seenOfFile(blob, step, argument),
+      beforeWrite: (stream, check) => void checksOfStreams.set(stream, check),
+      eachTick: f => void (eachTick = f),
+      isRegularArray(list) {
+        if (isProxy(list)) return false;
+        for (let n = 0; n < list.length; n++) if (ownValue(list, n) === undefined) return false;
+        return true;
+      },
+      /** Returns whether it is a Blob of a file on a disk. */
+      amend: (o, ...list) => binding.amend(o, list) === true,
+      pin: pinBuffer,
+      /** For an object that only the library has. */
+      newReadable(highWaterMark, size, run, isOpen, type, autoAllocateChunkSize) {
+        const [pull, cancel] = [() => run(Step.CHUNK), stepOf(run, Step.ABORT)];
+        const steps = { __proto__: null, pull, cancel, type, autoAllocateChunkSize };
+        const stream = newStream("ReadableStream", steps, highWaterMark, size, stepOf(run, Step.CONTROLLER), () => {});
+        if (isOpen) whenStreamEnds(stream, stepOf(run, Step.ENDED), stepOf(run, Step.FAILED));
+        return stream;
+      },
+      newWritable(highWaterMark, size, run, hasStarted) {
+        const take = controller => (
+          controller.signal.addEventListener("abort", () => run(Step.SIGNAL, controller.signal.reason)),
+          run(Step.CONTROLLER, controller)
+        );
+        const [write, close, abort] = [stepOf(run, Step.CHUNK), () => run(Step.CLOSE), () => run(Step.ABORT)];
+        const steps = { __proto__: null, write, close, abort };
+        const takeStart = start => hasStarted || run(Step.START, start);
+        const stream = newStream("WritableStream", steps, highWaterMark, size, take, takeStart);
+        if (hasStarted) binding.startWritable(stream);
+        return (whenStreamEnds(stream, undefined, () => run(Step.FAILED)), stream);
+      },
+      withFirstMembers,
+      lockWritable: stream => withFirstMembers(new (firstAt(globalThis, "WritableStreamDefaultWriter"))(stream)),
+      unlockWritable: writer => writer.releaseLock(),
+      watchReal: binding.watchReal,
+      /** Removes it if there is no getter. */
+      showProperty(real, key, get, set, enumerable) {
+        const shown = shownOn(real);
+        if (!get) return (delete shown[key], Reflect.deleteProperty(real, key));
+        Reflect.defineProperty(real, key, (shown[key] = { __proto__: null, get, set, enumerable, configurable: true }));
+      },
+      /** Each key that a script has added, removed or redefined, and then whether only its attributes differ. */
+      changedProperties(real) {
+        const [shown, changes] = [shownOn(real), []];
+        for (const key of Reflect.ownKeys(shown)) if (!Object.hasOwn(real, key)) changes.push(key, false);
+        for (const key of Reflect.ownKeys(real)) {
+          const d = Object.getOwnPropertyDescriptor(real, key);
+          const isShown = key in shown && ownValue(d, "get") === shown[key].get;
+          if (!isShown || d.enumerable !== shown[key].enumerable) changes.push(key, isShown);
+        }
+        return changes;
+      },
+      takeQueueOfStream: binding.takeQueueOfStream,
+      showUseOfStream: binding.showUseOfStream,
+      errorOfWritable: binding.errorOfWritable,
       claimInput: binding.claimInput,
       lendInput: binding.lendInput,
       handleOfStream: binding.handleOfStream,
@@ -1905,7 +2013,16 @@ function bridge(roots, units, open) {
                 mode & (typeof key === "string" ? 2 : 4) &&
                 (mode & 1 || Object.prototype.propertyIsEnumerable.call(o, key)),
             ),
-      change(o, key, given, old) {
+      changeInterface(o, key, given) {
+        const method = ownValue(firstPrototypeOf(o), key);
+        OPERATIONS.change(o, key, given);
+        if (typeof method !== "function" || ownValue(o, key) !== method) return;
+        const members = replacements.getOrInsert(method, { __proto__: null });
+        if (!(key in members)) members[key] = method;
+        Reflect.defineProperty(members, key, given ?? { value: undefined });
+      },
+      change(o, key, given, old, isOfInterface) {
+        if (isOfInterface) return OPERATIONS.changeInterface(o, key, given);
         if (key === "constructor") changeConstructor(o, given);
         if (key === "nextTick") OPERATIONS.prepareTicks();
         // Taking the samples later would run the program's code.
@@ -2104,7 +2221,7 @@ function bridge(roots, units, open) {
   // prettier-ignore
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow, pace,
     likenessOf, readerOf, optionOf, isOrdinary, reclaim, giveBack, update, expectRealms, identify, traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
-    SERIALIZERS, open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
+    SERIALIZERS, replacements, adopt, nativeHooks, open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
   if (open) binding.watchSources(copyIds, originals, times, decorations);
   if (open && units.length) binding.expectCode(false);
   /** What the entry awaits. */

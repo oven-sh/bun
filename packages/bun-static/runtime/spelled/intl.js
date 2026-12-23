@@ -7,7 +7,7 @@
 function setupOf(locales, options) {
   const tag =
     $is(locales, "array") && locales.length < 2 ? (locales.length ? (locales[0] ?? null) : undefined) : locales;
-  let setup = tag === undefined ? "en-US" : textOnly(tag);
+  let setup = tag === undefined ? usualLocale() : textOnly(tag);
   if (!setup || setup.includes("\n")) return;
   if (options === undefined) return setup;
   if (
@@ -34,7 +34,7 @@ function localeFor(tag) {
   const parts = nativeText(Native.icuCanonicalLocale, tag)?.split("-");
   if (!parts || parts.some(part => part.length < 2)) return "";
   for (; parts.length; parts.pop()) if (nativeNumber(Native.icuHasLocale, parts.join("-"))) return parts.join("-");
-  return "en-US";
+  return usualLocale();
 }
 class Format {
   /** Declared, since Object.prototype may have a setter by this name. */
@@ -193,7 +193,8 @@ implement(Number.prototype, {
   toLocaleString(locales, options) {
     const setup = setupOf(locales, options);
     if (setup === undefined) return textOnly(onBytes(Number.prototype.toLocaleString, this, locales, options));
-    if (setup === "en-US" && Number.isSafeInteger(this) && !Object.is(this, -0)) return $call(numberInEnglish, this);
+    if (setup === "en-US" && Number.isSafeInteger(this) && !Object.is(this, -0))
+      return $call(numberInEnglish, this, "en-US");
     return formatNumber(numberFormat(setup), this) ?? ask("this use of Intl", setup, "Number", "toLocaleString", this);
   },
 });

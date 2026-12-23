@@ -384,12 +384,6 @@ function spawn(first, second) {
   const plan = planOf(first, second, false);
   if (plan) return new Subprocess(plan);
   const options = optionsOf(first, second);
-  // To the engine, any static stream looks fresh.
-  const input =
-    !options.terminal && $readableStateOf?.(Array.isArray(options.stdio) ? options.stdio[0] : options.stdin);
-  if (input?.lock || input?.isDisturbed)
-    throw Object.assign(new Error("'stdin' ReadableStream has already been used"), { code: "ERR_INVALID_STATE" });
-  if (input) input.isForChild = true;
   return spawnOnTerminal(first, options) ?? spawnToFile(first, options) ?? $leaveToEngine("Bun.spawn", first, second);
 }
 function spawnSync(first, second) {
@@ -405,10 +399,15 @@ function spawnSync(first, second) {
   ];
   let [isLate, isFull, lacksRoom] = [false, false, false];
   let result;
-  if (timeout) ends[0] = $sys.childDescriptor(pid);
-  while (!isLate && !isFull && (ends[1] >= 0 || ends[2] >= 0 || (timeout && !result))) {
+  const { requests } = $prelude.hooks;
+  let pause = requests?.advance() ?? Infinity;
+  const watchesEnd = timeout || pause < Infinity;
+  if (watchesEnd) ends[0] = $sys.childDescriptor(pid);
+  while (!isLate && !isFull && (ends[1] >= 0 || ends[2] >= 0 || (watchesEnd && !result))) {
     const left = Math.max(Math.ceil(deadline - process.uptime() * 1e3), 0);
-    const ready = $sys.awaitChild(!timeout ? -1 : ends[0] < 0 ? Math.min(left, 10) : left, ends[0], ends[1], ends[2]);
+    const time = Math.min(left, pause, watchesEnd && !result && ends[0] < 0 ? 10 : Infinity);
+    const ready = $sys.awaitChild(time < Infinity ? time : -1, ends[0], ends[1], ends[2]);
+    if (pause < Infinity) pause = requests.advance();
     for (const n of [1, 2]) {
       const bytes = ready & (1 << n) ? $sys.readSome(ends[n]) : EAGAIN;
       if (bytes.length)
@@ -416,7 +415,7 @@ function spawnSync(first, second) {
       else if (bytes !== EAGAIN) close(n);
       if (sizes[n] > 2 ** 20 && !isFull) isFull = lacksRoom = $prelude.isHeapNearlyFull();
     }
-    if (timeout && (result ??= $sys.reapChild(pid, false))) close(0);
+    if (watchesEnd && (result ??= $sys.reapChild(pid, false))) close(0);
     isLate = !left;
   }
   if (!result && (isLate || isFull)) $sys.sendSignal(pid, plan.killSignal);

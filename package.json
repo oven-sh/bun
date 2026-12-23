@@ -76,6 +76,7 @@
     "node:test:cp": "bun ./scripts/fetch-node-test.ts ",
     "clean": "bun scripts/build/clean.ts",
     "pin-webkit": "bun ./scripts/pin-webkit.ts",
+    "import-jsc-stress-tests": "BUN_DEBUG_QUIET_LOGS=1 bun --silent run build:local ./scripts/import-jsc-stress-tests.ts",
     "sync-webkit-source": "bun ./scripts/sync-webkit-source.ts"
   }
 }

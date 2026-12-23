@@ -346,6 +346,9 @@ pub struct Scope<'a> {
 
     pub is_after_const_local_prefix: bool,
 
+    /// Of the module scope of a script: a `var` has the name of a function, which module code rejects.
+    pub has_function_merged_with_var: bool,
+
     // This will be non-null if this is a TypeScript "namespace" or "enum"
     pub ts_namespace: Option<&'a mut TSNamespaceScope>,
 }
@@ -374,6 +377,7 @@ impl<'a> Scope<'a> {
             forbid_arguments: false,
             strict_mode,
             is_after_const_local_prefix: false,
+            has_function_merged_with_var: false,
             ts_namespace: None,
         }
     }

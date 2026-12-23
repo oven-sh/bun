@@ -340,6 +340,24 @@ const programs: Record<
     output: "2 function 2function 2 function function 2 function object 2 3 3 2function",
     runs: ["run"],
   },
+  '"in" in a default argument in the initializer of a loop': {
+    code: `
+      function moved(o) { var f = function (a = "x" in o) { return a; }; while (o.y) o.y--; return f(); }
+      function written(o) { for (var f = function (a = "x" in o) { return a; }; ; ) return f(); }
+      for (function (a = "x" in {}) {}.key in { x: 1 }) console.log(moved({ x: 1 }), written({}));`,
+    output: "true false",
+  },
+  '"in" in JSX and in a decorator in the initializer of a loop': {
+    file: "entry.jsx",
+    code: `
+      /** @jsxRuntime classic */
+      /** @jsx h */
+      const h = (tag, props, ...children) => [props.a, props.b, ...children], o = { x: 1 };
+      for (var element = <a a={"x" in o} {..."y" in o || { b: 2 }}>{"y" in o}</a>; ; ) break;
+      for (var decorated = @("x" in o ? () => class { static is = "new" } : null) class {}; ; ) break;
+      for (<a a />.key in o) console.log(...element, decorated.is);`,
+    output: "true 2 false new",
+  },
   "a const enum of an earlier case": {
     file: "entry.ts",
     code: `

@@ -732,8 +732,11 @@ template<B is_method> OUTLINE V search_own(SIX) {
 }
 template<B is_method> OUTLINE V search_own_text(SIX) {
   V o = is_method ? self : a, name = is_method ? a : b;
-  if (guess_text_key(SHAPE(BODY(o)), name) >= 0 || find_heap_key(SHAPE(BODY(o)), V_P(name)) >= 0) return keep(o), 3;
-  Key key = key_of(name);
+  if (guess_text_key(SHAPE(BODY(o)), name) >= 0) return 3;
+  Key key = recognized_key(name);
+  if (key >= HEAP && guess_lasting_key(SHAPE(BODY(o)), key, name) >= 0) return 3;
+  if ((!key || key >= HEAP) && find_heap_key(SHAPE(BODY(o)), V_P(name)) >= 0) return keep(o), 3;
+  key = key ?: key_of(name);
   NEED(!may_be_unseen(key));
   return boolean(is_atom(key) ? has_atom(o, key) : key & 1 && has_key(o, key));
 }

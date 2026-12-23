@@ -1,6 +1,8 @@
 // clang-format off
 // The shortest ways to the properties of an object with a shape of its own.
 
+// Whether the string has its hash now. This makes no call.
+INLINE B gets_hash(V name) { return LIKELY(EXTRA(name) >> 3) || (is_easy_to_hash(V_P(name)) && hash_easily(V_P(name))); }
 // Where such a shape has that string of the heap. Negative if a first look does not tell.
 INLINE i64 guess_text_key(const Shape* s, V name) {
   // A loop over a larger one is better off without its index.

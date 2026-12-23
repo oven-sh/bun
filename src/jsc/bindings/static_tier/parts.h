@@ -449,7 +449,7 @@ static V part_module_wrapper(V f) { TAIL part_module(V_i64(CAPTURE(f, 0))); }
 // Properties. Code that is not hot has no sites, only keys.
 
 // A symbol or a BigInt is taken for an array, for which no memo or site is found.
-INLINE Body* quick_body(V v) { return check_alive(v), (Body*)(LEN(v) >= IMAGE ? v + 4 : SHORT_TAG(v) == STRING_TAG ? parts.string_prototype + 4 : SHORT_TAG(v) <= BYTES_TAG ? v + 16 : v); }
+INLINE Body* quick_body(V v) { return check_alive(v), (Body*)(LIKELY(LEN(v) >= IMAGE) ? v + 4 : SHORT_TAG(v) == STRING_TAG ? parts.string_prototype + 4 : SHORT_TAG(v) <= BYTES_TAG ? v + 16 : v); }
 // Or a hole. A private name that is missing is never remembered.
 INLINE V remembered(V v, Key key) { return LIKELY(V_is_ref(v)) ? recall(is_packed(V_P(v)) ? body_of(V_P(v)) : quick_body(v), key) : HOLE; }
 // The same after a lookup, unless that could run code. The key is an atom, and no length.
@@ -536,9 +536,27 @@ OUTLINE V get_rarely(V v, V key, V site, V, V, V) {
 }
 #define IF_REMEMBERED(v, key, found) \
   if (LIKELY(V_is_ref(v))) if (Body* body = quick_body(v); true) if (Memo* m = first_memo(READS, LAYOUT(body), key); LIKELY(is_for(m, LAYOUT(body), key))) if (V found = value_by(m, body); true)
-INLINE V part_get(V v, V key, SPARE) {
-  IF_REMEMBERED(v, key, found) return found;
+// The same if the Body is right behind the header. What anything else has there is no shape.
+#define IF_REMEMBERED_OF_OBJECT(v, key, found) \
+  if (LIKELY(V_is_ref(v))) if (Body* body = (check_alive(v), (Body*)(v + 4)); true) if (Memo* m = first_memo(READS, LAYOUT(body), key); LIKELY(is_for(m, LAYOUT(body), key))) if (V found = value_by(m, body); true)
+// One of the others in the row. Two that take turns would do nothing but trade places, so that is left to "find_memo" only now and then.
+INLINE Memo* other_memo(Memo* first, u64 layout, Key key) {
+  static u8 turn;
+#pragma unroll
+  for (u64 n = 1; n < 4; n++) if (Memo* m = beside(first, n); is_for(m, layout, key)) return __builtin_assume(m), LIKELY(turn += 16) ? m : 0;
+  return 0;
+}
+INLINE Memo* any_memo(Access access, const Body* b, Key key) {
+  Memo* first = first_memo(access, LAYOUT(b), key);
+  return is_for(first, LAYOUT(b), key) ? first : other_memo(first, LAYOUT(b), key);
+}
+OUTLINE V get_again(V v, V key, SPARE) {
+  if (LIKELY(V_is_ref(v))) if (Body* b = quick_body(v); Memo* m = any_memo(READS, b, key)) return value_by(m, b);
   TAIL get_rarely(v, key, 0, 0, 0, 0);
+}
+INLINE V part_get(V v, V key, SPARE) {
+  IF_REMEMBERED_OF_OBJECT(v, key, found) return found;
+  TAIL get_again(v, key, 0, 0, 0, 0);
 }
 // Some declared struct has this key, and the program does not observe.
 static V part_get_declared(V v, V key, SPARE) {
@@ -622,10 +640,11 @@ template<Home home> static V new_instance(V target, V fields) {
 }
 constexpr auto part_instance = new_instance<IN_HEAP>;
 static V part_get_accessor(V v, V key, SPARE) {
-  IF_REMEMBERED(v, key + UNUSUAL, pair) if (V getter = ELEMENT(pair, 0); LIKELY(getter && !is_at_limit())) {
-    state.call = 0;
-    TAIL DIRECT(getter)(getter, v, 0, 0, 0, 0);
-  }
+  if (LIKELY(V_is_ref(v))) if (Body* b = quick_body(v); true) if (Memo* m = first_memo(READS, LAYOUT(b), key); LIKELY(is_for(m, LAYOUT(b), key + UNUSUAL)))
+    if (V getter = ELEMENT(value_by(m, b), 0); LIKELY(getter && !is_at_limit())) {
+      state.call = 0;
+      TAIL DIRECT(getter)(getter, v, 0, 0, 0, 0);
+    }
   TAIL get_rarely(v, key, 0, 0, 0, 0);
 }
 // Such a site only ever finds the pair of an accessor.
@@ -650,7 +669,8 @@ static V part_get_at(V v, V site, SPARE) {
       TAIL DIRECT(getter)(getter, v, 0, 0, 0, 0);
     }
   }
-  TAIL get_rarely(v, key, wants_answer((Site*)site) ? site : 0, 0, 0, 0);
+  if (wants_answer((Site*)site)) TAIL get_rarely(v, key, site, 0, 0, 0);
+  TAIL get_again(v, key, 0, 0, 0, 0);
 }
 // The site is for what the column cannot have.
 static V part_get_column_at(V v, V site, V column, V, V, V) {
@@ -824,10 +844,22 @@ OUTLINE V search_by_heap_text(V v, V name, SPARE) {
   if (Memo* m = first_memo(READS, LAYOUT(v + 4), atom); LIKELY(is_for(m, LAYOUT(v + 4), atom))) return value_by(m, (Body*)(v + 4));
   TAIL get_by_atom(v, atom, 0, 0, 0, 0);
 }
+OUTLINE V get_by_recent_text(V v, V name, SPARE) {
+  __builtin_assume(name == (R)name);
+  Body* b = (Body*)(v + 4);
+  if (Key key = recognized_key(name); key >= HEAP) {
+    if (i64 n = guess_lasting_key(SHAPE(b), key, name); LIKELY(n >= 0)) return SLOT(b, n);
+  } else if (key) {
+    if (Memo* m = first_memo(READS, LAYOUT(b), key); LIKELY(is_for(m, LAYOUT(b), key))) return value_by(m, b);
+    TAIL get_by_atom(v, key, 0, 0, 0, 0);
+  }
+  TAIL search_by_heap_text(v, name, 0, 0, 0, 0);
+}
 OUTLINE V get_by_heap_text(V v, V name, SPARE) {
   Body* b = (Body*)(v + 4);
+  if (UNLIKELY(!gets_hash(name))) TAIL search_by_heap_text(v, name, 0, 0, 0, 0);
   if (i64 n = guess_text_key(SHAPE(b), name); n >= 0 && LIKELY(!(PROPERTIES(SHAPE(b))[n].flags & ACCESSOR))) return SLOT(b, n);
-  TAIL search_by_heap_text(v, name, 0, 0, 0, 0);
+  TAIL get_by_recent_text(v, name, 0, 0, 0, 0);
 }
 OUTLINE V get_computed_rarely(V v, V name, SPARE) {
   // What the first memo of a row lacks.
@@ -892,17 +924,21 @@ OUTLINE V get_variable(V v, V name, SPARE) {
   TAIL get_by_atom(v, name, 0, 0, 0, 0);
 }
 static V part_get_computed(V v, V name, SPARE) {
-  if (!V_is_number(name)) {
-    B is_ordinary = is_tagged(v, OBJECT_TAG, OBJECT_TAG);
-    if (LIKELY(name - IMAGE < CODE - IMAGE)) {
-      if (LIKELY(is_ordinary)) {
-        if (UNLIKELY(v == environment)) TAIL get_variable(v, name, 0, 0, 0, 0);
-        if (Memo* m = first_memo(READS, LAYOUT(v + 4), name); LIKELY(is_for(m, LAYOUT(v + 4), name))) return value_by(m, (Body*)(v + 4));
-        TAIL get_by_atom(v, name, 0, 0, 0, 0);
-      }
-      if (name != parts.length_key) IF_REMEMBERED(v, name, found) return found;
-    } else if (is_ordinary && is_text(name)) TAIL get_by_heap_text(v, name, 0, 0, 0, 0);
+  if (UNLIKELY(!V_is_ref(v))) TAIL get_computed_rarely(v, name, 0, 0, 0, 0);
+  if (check_alive(v); LIKELY(name - IMAGE < CODE - IMAGE)) {
+    if (UNLIKELY((R)v == environment)) TAIL get_variable(v, name, 0, 0, 0, 0);
+    IF_REMEMBERED_OF_OBJECT(v, name, found) return found;
+    if (SHORT_TAG(v) == OBJECT_TAG) {
+      if (Memo* m = other_memo(first_memo(READS, LAYOUT(v + 4), name), LAYOUT(v + 4), name)) return value_by(m, (Body*)(v + 4));
+      TAIL get_by_atom(v, name, 0, 0, 0, 0);
+    }
+    if (name != parts.length_key) IF_REMEMBERED(v, name, found) return found;
     TAIL get_computed_rarely(v, name, 0, 0, 0, 0);
+  }
+  if (!V_is_number(name)) {
+    if (UNLIKELY(SHORT_TAG(v) != OBJECT_TAG || !is_text(name))) TAIL get_computed_rarely(v, name, 0, 0, 0, 0);
+    if (EXTRA(name) >> 3 && !(SHAPE((Body*)(v + 4))->flags & UNIQUE)) TAIL get_by_recent_text(v, name, 0, 0, 0, 0);
+    TAIL get_by_heap_text(v, name, 0, 0, 0, 0);
   }
   if (u64 n = V_i64(name); is_tagged(v, ARRAY_TAG, ARRAY_TAG) && n < LEN(v) && i64_V(n) == name && ELEMENT(v, n) != HOLE) return ELEMENT(v, n);
   if (u64 n = V_i64(name); is_tagged(v, I8_TAG, BYTES_TAG) && n < LEN(v) && i64_V(n) == name) return typed_get(V_P(v), n);
@@ -932,6 +968,12 @@ INLINE B store_by(const Answer* a, Body* b, V value) {
   if (!a->mask) return part_store(b->slots + a->offset, value), true;
   set_shape(b, a->mask);
   return STORED(R_P(b->slots) + a->offset) = value, true;
+}
+INLINE B store_by(const Memo* m, Body* b, V value) {
+  u32 where = m->where, slots = b->slots;
+  if (is_own(m)) return LIKELY(where / 4 + 1 < b->room) && (part_store(slots + where, value), true);
+  u32 count = SHAPE(b)->count;
+  return LIKELY(2 * count + 1 < b->room) && (set_shape(b, where), part_store(slots + 8 * count, value), true);
 }
 template<B defines, B has_site, B quiet> INLINE V store_counted(V v, V where, V value) {
   Key key = has_site ? ((Site*)where)->answer.key : where;
@@ -969,7 +1011,7 @@ template<B defines, B has_site, B quiet = false> static V store_named(V v, V whe
     if (has_site && LIKELY(applies(&site->answer, b) && store_by(&site->answer, b, value))) return 0;
     Key key = has_site ? site->answer.key : where;
     if (Memo* m = first_memo(STORES, LAYOUT(b), key); LIKELY(is_for(m, LAYOUT(b), key + UNUSUAL * defines))) {
-      if (Answer answer = store_answer(m); LIKELY(store_by(&answer, b, value))) return has_site && wants_answer(site) ? answer_site(0, where, (V)m, 0, 0, 0) : 0;
+      if (LIKELY(store_by(m, b, value))) return has_site && wants_answer(site) ? answer_site(0, where, (V)m, 0, 0, 0) : 0;
       TAIL store_growing(v, (V)m, value);
     }
     if (!defines && is_packed(V_P(v))) TAIL store_packed<has_site, quiet>(v, where, value);
@@ -980,6 +1022,17 @@ template<B defines, B has_site, B quiet = false> static V store_named(V v, V whe
   TAIL counted<store_counted<defines, has_site, quiet>>(v, where, value);
 }
 constexpr auto part_set = store_named<false, false>, part_set_at = store_named<false, true>, part_define = store_named<true, false>, part_define_at = store_named<true, true>;
+// Whether nothing that it inherits from has a say about the key, even once a property in between is deleted.
+static B inherits_no_say(const Body* b, Key key) {
+  for (P o = R_P(b->proto); o; o = R_P(body_of(o)->proto)) {
+    Shape* s = shape_of(o);
+    if (TAG(o) != OBJECT_TAG || s->flags & EXOTIC || is_packed(o)) return false;
+    if (i64 n = is_atom(key) ? find_atom(s, key) : shape_find(s, key); n >= 0 && PROPERTIES(s)[n].flags & (ACCESSOR | READ_ONLY)) return false;
+  }
+  return true;
+}
+// Makes sure that "note_say" hears of it once that changes.
+static void rely_on_no_say(P o, Key key) { limit_retired_shapes(), watch_up_to(o, 0), buckets_of_additions[entry_hash(key) % BUCKETS] = true; }
 COUNTED(set_computed, V v, V name, V value) { return v < 2 ? complain(NOT_AN_OBJECT, v) : (dyn_set(v, name, value, false), 0); }
 OUTLINE V set_typed(V v, V n, V value) { return typed_set(V_P(v), n, V_f64(value)), 0; }
 template<auto otherwise> OUTLINE V set_packed_element(V v, V name, V value) {
@@ -1005,16 +1058,35 @@ template<auto otherwise> OUTLINE V set_by_integer(V v, V name, V value) {
   if (append_index((Body*)(v + 4), V_i64(name), value) || LIKELY(set_unremembered((Body*)(v + 4), 2 * V_i64(name) + 1, value, false))) return keep(v), 0;
   TAIL counted<otherwise>(v, name, value);
 }
+// After an assignment. If that has added a lasting key to a shared shape, it gets a memo.
+INLINE void note_lasting_addition(V v, const Body& before) {
+  Shape* s = SHAPE((Body*)(v + 4));
+  if (s->flags || s->parent != before.shape) return;
+  Key key = PROPERTIES(s)[s->count - 1].key;
+  // An array may have the same layout.
+  if (key_on_heap(key) && !may_be_index(key) && !find_memo(STORES, &before, key) && inherits_no_say(&before, key))
+    rely_on_no_say(V_P(v), key), remember_for_good(STORES, &before, key, P_R((P)s), false);
+}
 // "v" has the tag of an ordinary object.
 template<auto otherwise> OUTLINE V search_and_set_by_text(V v, V name, V value) {
   Key atom = 0;
-  if (set_by_text((Body*)(v + 4), V_P(name), value, false, atom)) return keep(v), 0;
+  if (Body before = *(Body*)(v + 4); set_by_text((Body*)(v + 4), V_P(name), value, false, atom)) return note_lasting_addition(v, before), keep(v), 0;
   if (atom) TAIL set_element<otherwise>(v, atom, value);
   TAIL counted<otherwise>(v, name, value);
 }
 template<auto otherwise> OUTLINE V set_by_heap_text(V v, V name, V value) {
   Body* b = (Body*)(v + 4);
-  if (i64 n = guess_text_key(SHAPE(b), name); n >= 0 && LIKELY(is_changeable(SHAPE(b)) && replace_plainly(b, n, value))) return 0;
+  if (UNLIKELY(!gets_hash(name))) TAIL search_and_set_by_text<otherwise>(v, name, value);
+  if (SHAPE(b)->flags) {
+    if (i64 n = guess_text_key(SHAPE(b), name); n >= 0 && LIKELY(is_changeable(SHAPE(b)) && replace_plainly(b, n, value))) return 0;
+  } else if (Key key = recognized_key(name)) {
+    if (Memo* m = first_memo(STORES, LAYOUT(b), key); is_for(m, LAYOUT(b), key)) {
+      if (LIKELY(store_by(m, b, value))) return 0;
+      TAIL store_growing(v, (V)m, value);
+    }
+    if (key < HEAP) [[clang::noinline]] TAIL set_element<otherwise>(v, key, value);
+    if (i64 n = guess_lasting_key(SHAPE(b), key, name); n >= 0 && LIKELY(n < b->room >> 1)) return part_store(b->slots + 8 * n, value);
+  }
   TAIL search_and_set_by_text<otherwise>(v, name, value);
 }
 template<auto otherwise> OUTLINE V set_numbered(V v, V name, V value) {
@@ -1023,22 +1095,26 @@ template<auto otherwise> OUTLINE V set_numbered(V v, V name, V value) {
   if (i64 n = V_i64(name); is_tagged(v, OBJECT_TAG, OBJECT_TAG) && i64_V(n) == name && fits_key(n)) TAIL set_by_integer<otherwise>(v, name, value);
   TAIL counted<otherwise>(v, name, value);
 }
-template<auto otherwise> static V set_element(V v, V name, V value) {
+template<auto otherwise> OUTLINE V set_other_element(V v, V name, V value) {
+  if (is_text(name) && is_tagged(v, OBJECT_TAG, OBJECT_TAG)) TAIL set_by_heap_text<otherwise>(v, name, value);
   if (u64 n = V_i64(name); LIKELY(is_tagged(v, ARRAY_TAG, BYTES_TAG) && i64_V(n) == name)) {
     if (SHORT_TAG(v) == ARRAY_TAG && !list_flags(V_P(v))) {
       if (n < LEN(v)) return V_is_number(value) ? UNTYPED(V, DATA(v) + 8 * n) = value, 0 : part_store(P_V(DATA(v)) + 8 * n, value);
       if (n == LEN(v) && n < EXTRA(v) >> 2) return ELEMENT(v, n) = value, LEN(v) = n + 1, 0;
       if (n - LEN(v) <= MAX_SKIPPED && n < 1 << 17) TAIL set_behind_end(v, n, value);
     } else if (SHORT_TAG(v) >= I8_TAG && n < LEN(v) && V_is_number(value)) TAIL set_typed(v, n, value);
-  } else if (Body* b = (Body*)(v + 4); name - IMAGE < CODE - IMAGE && is_tagged(v, OBJECT_TAG, OBJECT_TAG)) {
-    if (Memo* m = first_memo(STORES, LAYOUT(b), name); is_for(m, LAYOUT(b), name)) {
-      if (Answer answer = store_answer(m); store_by(&answer, b, value)) return 0;
-      TAIL store_growing(v, (V)m, value);
-    }
-    if (is_packed(V_P(v))) TAIL set_packed_element<otherwise>(v, name, value);
   } else if (V_is_number(name)) TAIL set_numbered<otherwise>(v, name, value);
   else if (is_tagged(v, ARRAY_TAG, ARRAY_TAG) && is_text(name)) TAIL set_spelled_element<otherwise>(v, name, value);
-  else if (is_tagged(v, OBJECT_TAG, OBJECT_TAG) && is_text(name)) TAIL set_by_heap_text<otherwise>(v, name, value);
+  TAIL counted<otherwise>(v, name, value);
+}
+template<auto otherwise> static V set_element(V v, V name, V value) {
+  if (UNLIKELY(name - IMAGE >= CODE - IMAGE) || UNLIKELY(!is_tagged(v, OBJECT_TAG, OBJECT_TAG))) TAIL set_other_element<otherwise>(v, name, value);
+  Body* b = (Body*)(v + 4);
+  if (Memo* m = first_memo(STORES, LAYOUT(b), name); LIKELY(is_for(m, LAYOUT(b), name)) || (m = other_memo(m, LAYOUT(b), name))) {
+    if (LIKELY(store_by(m, b, value))) return 0;
+    TAIL store_growing(v, (V)m, value);
+  }
+  if (is_packed(V_P(v))) TAIL set_packed_element<otherwise>(v, name, value);
   TAIL counted<otherwise>(v, name, value);
 }
 constexpr auto part_set_computed = set_element<set_computed_counted>;
@@ -1125,19 +1201,24 @@ OUTLINE V has_unremembered(V v, V name, SPARE) {
   Body* b = (Body*)(v + 4);
   B is_by_text = on_heap(name) && !(SHAPE(b)->flags & EXOTIC);
   if (is_by_text && (guess_text_key(SHAPE(b), name) >= 0 || find_heap_key(SHAPE(b), V_P(name)) >= 0)) return keep(v), true;
-  Key key = key_of(name);
+  Key key = (is_by_text ? recognized_key(name) : 0) ?: key_of(name);
   P start = is_by_text && key_on_heap(key) ? R_P(b->proto) : V_P(v);
   if (is_atom(key) && key != name) TAIL part_has(v, key, 0, 0, 0, 0);
   if (!is_atom(key) || goes_without_memo(READS, SHAPE((Body*)(v + 4)), key))
     if (V answer = search_chain(start, key, [](Body*, u32) { return 1ul; }, [] { return 0ul; }, [] { return (V)HOLE; }); LIKELY(answer != HOLE)) return keep(v), answer;
   TAIL through<has_counted>(v, name, 0, 0, 0, 0);
 }
-static V part_has(V v, V name, SPARE) {
+OUTLINE V has_rarely(V v, V name, SPARE) {
   if (V_is_number(name) && is_tagged(v, ARRAY_TAG, ARRAY_TAG)) if (u64 n = V_i64(name); n < LEN(v) && i64_V(n) == name && ELEMENT(v, n) != HOLE) return true;
   if (name - IMAGE < CODE - IMAGE && suits_memo(v, name))
     if (Memo* m = find_memo(READS, body_of(V_P(v)), name)) return m->where != REALM->undefined;
   if (is_tagged(v, OBJECT_TAG, OBJECT_TAG) && (is_text(name) || V_is_number(name))) TAIL has_unremembered(v, name, 0, 0, 0, 0);
   TAIL through<has_counted>(v, name, 0, 0, 0, 0);
+}
+static V part_has(V v, V name, SPARE) {
+  if (LIKELY(name - IMAGE < CODE - IMAGE)) if (LIKELY(V_is_ref(v)) && (check_alive(v), LIKELY((SHORT_TAG(v) | 2) == FUNCTION_TAG)))
+    if (Memo* m = first_memo(READS, LAYOUT(v + 4), name); LIKELY(is_for(m, LAYOUT(v + 4), name))) return m->where != REALM->undefined;
+  TAIL has_rarely(v, name, 0, 0, 0, 0);
 }
 static V part_has_column(V v, V key, V column, V, V, V) {
   if (wants_entry(v, column)) TAIL fill_column<part_has>(v, key, column, 0, 0, 0);
@@ -1230,12 +1311,10 @@ OUTLINE V note_descent(V v, V f) {
   auto& pair = descents_of(ancestor, f);
   return has_descents = true, pair = { Descent { ancestor | 1, R(f | answer) }, pair[0] }, answer;
 }
-static V part_instanceof(V v, V f) {
+OUTLINE V find_descent(V v, V f) {
   // Watching takes memory, which only pays for the tests that are frequent.
   constexpr u32 MISSES_PER_NOTE = 23;
   static u32 misses;
-  R ancestor = ancestor_of(v);
-  for (const Descent& known : descents_of(ancestor, f)) if (known.proto == (ancestor | 1) && (known.function ^ f) < 2) return known.function ^ f;
   if (LIKELY(is_tagged(f, FUNCTION_TAG, FUNCTION_TAG))) {
     Body* b = (Body*)(f + 4);
     Memo *method = first_memo(READS, LAYOUT(b), REALM->has_instance_key), *member = first_memo(READS, LAYOUT(b), REALM->prototype_key);
@@ -1249,6 +1328,11 @@ static V part_instanceof(V v, V f) {
     }
   }
   TAIL counted<instanceof_counted>(v, f);
+}
+static V part_instanceof(V v, V f) {
+  R ancestor = LIKELY(V_is_ref(v) && (HEADER(v) & (IS_BODILESS | 255)) == OBJECT_TAG) ? ((Body*)(v + 4))->proto : ancestor_of(v);
+  for (const Descent& known : descents_of(ancestor, f)) if (LIKELY(known.proto == (ancestor | 1) && (known.function ^ f) < 2)) return known.function ^ f;
+  TAIL find_descent(v, f);
 }
 // For a built-in class of a sealed program, and the cell of its prototype.
 COUNTED(instanceof_builtin, V v, V f, V cell) { return part_get_builtin(f, cell, 0, 0, 0, 0), dyn_instanceof(v, f); }
@@ -1328,7 +1412,7 @@ OUTLINE V loop_tail_call(u64* fp, V f, V self, V list), call_deeply(SIX);
 template<u32 n> static V call_with(SIX) {
   if (UNLIKELY(!is_callable(f))) TAIL counted<refuse_callee<NOT_A_FUNCTION>>(f, self, a, b, c, d);
   if (n <= 4) state.call = n;
-  if (is_stack_deep()) TAIL call_deeply(f, self, FIRST(n));
+  if (UNLIKELY(is_stack_deep())) TAIL call_deeply(f, self, FIRST(n));
   TAIL DIRECT(f)(f, self, FIRST(n));
 }
 INLINE V has_thrown(SIX) { return 0; }
@@ -1355,9 +1439,13 @@ template<u32 n> OUTLINE V invoke_slowly(SIX) {
   if (UNLIKELY(*throwing)) TAIL counted<has_thrown>(f, self, FIRST(0));
   TAIL call_with<n>(f, self, FIRST(n));
 }
+template<u32 n> OUTLINE V invoke_again(SIX) {
+  if (LIKELY(V_is_ref(self))) if (Body* body = quick_body(self); Memo* m = any_memo(READS, body, f)) TAIL call_with<n>(value_by(m, body), self, FIRST(n));
+  TAIL invoke_slowly<n>(f, self, FIRST(n));
+}
 template<u32 n> static V invoke_with(SIX) {
   IF_REMEMBERED(self, f, method) TAIL call_with<n>(method, self, FIRST(n));
-  TAIL invoke_slowly<n>(f, self, FIRST(n));
+  TAIL invoke_again<n>(f, self, FIRST(n));
 }
 #define BY_COUNT(name) constexpr auto part_##name##0 = name##_with<0>, part_##name##1 = name##_with<1>, part_##name##2 = name##_with<2>, part_##name##3 = name##_with<3>, part_##name##4 = name##_with<4>;
 BY_COUNT(call) BY_COUNT(new) BY_COUNT(invoke)
@@ -1419,8 +1507,9 @@ static B re_is_valid(P source, P flags) {
 // Operators. A test returns 0 or 1.
 
 static V part_truthy(V v) {
+  if (LIKELY(v < 16)) return v == 3;
   if (V_is_number(v)) return f64_truthy(V_f64(v));
-  return v < 16 ? v == 3 : SHORT_TAG(v) == STRING_TAG ? !!LEN(v) : SHORT_TAG(v) != ZERO_TAG;
+  return SHORT_TAG(v) == STRING_TAG ? !!LEN(v) : SHORT_TAG(v) != ZERO_TAG;
 }
 INLINE V part_kind(V v) {
   if (!V_is_ref(v)) return V_is_number(v) ? IS_NUMBER : !v ? IS_UNDEFINED : v == 1 ? IS_OBJECT : IS_BOOLEAN;
@@ -1445,10 +1534,17 @@ RARE V part_expect(V v, V type) {
   die("the compiler has made a mistake");
 }
 static V part_typeof(V v) { return parts.kinds[part_kind(v)]; }
+OUTLINE V has_same_content(V a, V b) { return (a >= HEAP || b >= HEAP) && dyn_same_text(V_P(a), V_P(b)); }
+static_assert(CODE <= 1 << 30);
 INLINE V part_seq(V a, V b) {
-  if (V_is_number(a | b)) return V_f64(a) == V_f64(b);
-  if (a == b || (a < HEAP && b < HEAP) || a < 16 || b < 16) return a == b;
-  return (SHORT_TAG(a) == STRING_TAG ? LEN(a) == LEN(b) : SHORT_TAG(a) >= BIGINT_TAG) && dyn_same_text(V_P(a), V_P(b));
+  if (LIKELY((a | b) < 1 << 30)) return a == b;
+  if (UNLIKELY(V_is_number(a | b))) return V_f64(a) == V_f64(b);
+  if (a == b) return true;
+  if (std::min(a, b) < 16) return false;
+  if (UNLIKELY(SHORT_TAG(a) != STRING_TAG)) return SHORT_TAG(a) >= BIGINT_TAG ? has_same_content(a, b) : 0;
+  if (LEN(a) != LEN(b) || SHORT_TAG(b) != STRING_TAG) return false;
+  if (UNLIKELY(LEN(a) > sizeof(Chunk) || IS_WIDE(a) | IS_WIDE(b))) return has_same_content(a, b);
+  return !hits_of((Chunk)(CHUNK(DATA(a)) != CHUNK(DATA(b))) & first_bytes(LEN(a)));
 }
 INLINE B is_simple(V v) { return !is_tagged(v, OBJECT_TAG, ZERO_TAG); }
 COUNTED(leq, V a, V b) { return is_simple(a) && is_simple(b) ? loose_equals(a, b) : helper(LOOSE_EQUALS, a, b) == 3; }

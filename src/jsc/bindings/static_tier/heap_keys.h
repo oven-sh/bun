@@ -1,18 +1,37 @@
 // clang-format off
 // Keys that the program makes or reads while it runs, and does not mention. See "Keys on the heap" in DESIGN.md.
 //
-// No memo or site has one. In a program in parts, objects that keep getting the same ones share a shape all the same.
+// No site has one, and only the memos that add one. In a program in parts, objects that keep getting the same ones share a shape all the same.
 // Such a shape only has lasting keys: copies that never move or die, and of which each text has only one.
 
 // Lasting keys
 
 static struct { Key* index; u32 mask, count; } lasting_keys;
 PROCESS_VARIABLES
-// By hash, with the last two places where a shape had it.
+// By hash, with the last two places where a shape had it. There are also the atoms that strings of the heap have turned out to spell.
 static struct { Key key; u16 position, earlier; } recent_keys[256];
 KEPT_VARIABLES
 INLINE u32 hash_of_text(Key key) { return EXTRA(R_P(key)) >> 3; }
 INLINE auto& recent_key(Key key) { return recent_keys[hash_of_text(key) % std::size(recent_keys)]; }
+// The lasting key or the atom with the text of that string of the heap, if a first look tells. Otherwise 0.
+INLINE Key recognized_key(V name) {
+  V key = recent_key(name).key;
+  if (key == name) return key;
+  // That is the hash and the width.
+  if (UNLIKELY(!key) || (EXTRA(key) ^ EXTRA(name)) & (~7u | WIDE) || UNLIKELY(LEN(key) != LEN(name))) return 0;
+  if (UNLIKELY(LEN(name) > sizeof(Chunk) || IS_WIDE(name))) return is_same_short_text(V_P(key), V_P(name)) ? key : 0;
+  return UNLIKELY(hits_of((Chunk)(CHUNK(DATA(key)) != CHUNK(DATA(name))) & first_bytes(LEN(name)))) ? 0 : key;
+}
+// Where the shape has that lasting key without attributes. Negative if a first look does not tell.
+INLINE i64 guess_lasting_key(const Shape* s, Key key, Key name) {
+  for (u64 n : { recent_key(name).position, recent_key(name).earlier })
+    if (LIKELY(n < s->count && UNTYPED(u64, PROPERTIES(s) + n) == key)) return n;
+  return -1;
+}
+INLINE i64 note_position(Key lasting, u32 n) { return recent_key(lasting) = { lasting, (u16)n, recent_key(lasting).position }, n; }
+INLINE void note_atom(V name, Key atom) {
+  if (EXTRA(name) >> 3) recent_key(name).key = atom;
+}
 // Where it is, or would go.
 static Key& place_of_lasting(Key key) {
   Probe at { lasting_keys.index, lasting_keys.mask, hash_of_text(key) };
@@ -26,7 +45,7 @@ static Key& place_of_lasting(Key key) {
 // The one with the same text, or 0.
 INLINE Key lasting_key(Key key) {
   Key recent = recent_key(key).key;
-  if (recent == key || (recent && hash_of_text(recent) == hash_of_text(key) && is_same_short_text(R_P(key), R_P(recent)))) return recent;
+  if (recent == key || (recent >= HEAP && hash_of_text(recent) == hash_of_text(key) && is_same_short_text(R_P(key), R_P(recent)))) return recent;
   return lasting_keys.count && lasting_keys.index[hash_of_text(key) & lasting_keys.mask] ? search_lasting_keys(key) : 0;
 }
 static void grow_lasting_keys(void) {

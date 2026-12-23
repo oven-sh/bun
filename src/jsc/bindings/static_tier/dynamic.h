@@ -261,8 +261,19 @@ INLINE void forget_key(Shape* s, Key key) {
 static void forget_keys(Shape* s) {
   for (u32 n = 0; s->flags & WATCHED && n < s->count; n++) forget_key(s, PROPERTIES(s)[n].key);
 }
+// The buckets of the keys that some memo adds, although it is on none of their lists. See "rely_on_no_say".
+static std::bitset<BUCKETS> buckets_of_additions;
+RARE void forget_additions(void) {
+  for (Memo& m : std::span(memos + MEMOS, memo_masks[STORES] / 16 + 1)) if (m.where >= IMAGE) m = {};
+  buckets_of_additions.reset();
+}
+// With such flags, the property has a say in stores to the objects that inherit it.
+INLINE void note_say(const Shape* s, Key key, u32 flags) {
+  if (UNLIKELY(flags & (ACCESSOR | READ_ONLY)) && s->flags & WATCHED && buckets_of_additions[entry_hash(key) % BUCKETS]) forget_additions();
+}
 RARE void forget_everything(void) {
   listing_changes++;
+  if (buckets_of_additions.any()) forget_additions();
   if (environment) std::ranges::fill(unset_variables, 0);
   if (watched_entries.length) forget_entries();
   forget_descents();
@@ -289,7 +300,7 @@ INLINE u64 layout_of(R shape, R proto) { return shape | (u64)proto << 32; }
 INLINE void set_shape(Body* b, R shape) { *(volatile u64*)b = layout_of(shape, b->proto); }
 INLINE B applies(const Answer* a, const Body* b) { return LAYOUT(a) == LAYOUT(b); }
 // Keys that are used together are mostly close in the image, and so are their memos.
-INLINE Memo* first_memo(Access access, u64 layout, Key key) { return (Memo*)((P)(memos + access * MEMOS) + (((layout * 0x9e3779b97f4a7c15 >> 45 & ~3) + key) & memo_masks[access])); }
+INLINE Memo* first_memo(Access access, u64 layout, Key key) { return (Memo*)((P)(memos + access * MEMOS) + (((layout * 0x9e3779b97f4a7c15 >> 45) + key) & memo_masks[access])); }
 INLINE B is_for(const Memo* m, u64 layout, Key key) { return LAYOUT(m) == layout && m->key == key; }
 INLINE Memo* beside(Memo* m, u64 n) { return (Memo*)((u64)m ^ 16 * n); }
 // Of either kind, or null.
@@ -302,7 +313,12 @@ INLINE Memo* find_memo(Access access, const Body* b, Key key) {
   return 0;
 }
 INLINE B is_own(const Memo* m) { return m->where < IMAGE; }
-INLINE V value_by(const Memo* m, const Body* b) { return UNTYPED(V, R_P(m->where + (b->slots & -(u32)is_own(m)))); }
+INLINE V value_by(const Memo* m, const Body* b) {
+  u32 own = b->slots + m->where;
+  // Or it would become a branch, which all reads share.
+  asm("" : "+r"(own));
+  return UNTYPED(V, R_P(__builtin_unpredictable(is_own(m)) ? own : m->where));
+}
 // Or a hole.
 INLINE V recall(const Body* b, Key key) {
   Memo* m = find_memo(READS, b, key);
@@ -345,7 +361,7 @@ OUTLINE void refill_site(Site* site, const Memo* m) {
 }
 // A site that sees many shapes changes its mind only now and then.
 static u8& site_misses = state.site_misses;
-INLINE B wants_answer(Site* site) { return UNLIKELY(!site->next || !(site_misses += 1)); }
+#define wants_answer(site) UNLIKELY(!(site)->next || !(site_misses += 1))
 INLINE void fill(Site* site, const Memo* m) {
   if (wants_answer(site)) refill_site(site, m);
 }
@@ -412,7 +428,8 @@ INLINE i64 search_in_strides(const Shape* s, Key key) {
   while (n + 8 <= s->count && !hits_of(hits(n) | hits(n + 2) | hits(n + 4) | hits(n + 6))) n += 8;
   return search_by_address(s, key, n);
 }
-INLINE i64 search_by_text(Shape*, Key);
+INLINE i64 search_by_text(Shape*, Key), note_position(Key, u32);
+INLINE void note_atom(V name, Key);
 OUTLINE i64 shape_search(Shape* s, Key key) {
   if (key_on_heap(key)) return s->has_heap_keys ? search_by_text(s, key) : -1;
   if (s->count <= MAX_UNINDEXED_KEYS) return search_by_address(s, key);
@@ -609,7 +626,7 @@ template<typename Change> static void reconfigure(Body* b, u32 from, u32 to, Cha
   }
   forget_tally(s = make_unique(b)), s->has_plain_names = false;
   for (Property* p = PROPERTIES(s) + from; p < PROPERTIES(s) + to; p++)
-    if (p->key) forget_key(s, p->key), p->flags = change(*p);
+    if (p->key) forget_key(s, p->key), p->flags = change(*p), note_say(s, p->key, p->flags);
 }
 INLINE void set_slots(Body* b, P slots, u64 capacity) { b->slots = P_R(slots), b->room = capacity << 1 | 1, note_store(&b->slots); }
 INLINE P alloc_slots(Body* b, u64 capacity) { return UNLIKELY((u64)b < STACK_BOTTOM) ? alloc_blank(8 * capacity) : alloc(8 * capacity); }
@@ -698,7 +715,7 @@ static void add_property(Body* b, Key key, V value, u32 flags) {
   if (UNLIKELY(s->name == ASCENDING) && s->count > 1 && !ascends(PROPERTIES(s)[s->count - 2].key, key)) s->name = NOT_ASCENDING;
   if (UNLIKELY(s->has_plain_names)) s->has_plain_names = !flags && is_text_key(key) && !may_be_index(key);
   if (s->index) shape_index(s, s->count - 1);
-  check_guard(b, key);
+  check_guard(b, key), note_say(s, key, flags);
   // A lookup that has gone on to a proxy is in no cache. For a built-in, see dyn_note_absent_global.
   if ((s->flags & (WATCHED | BUILTIN)) == WATCHED && b->proto && shape_of(R_P(b->proto))->flags & (EXOTIC ^ DECOY) && !is_hidden(key)) forget_listing(s);
   else forget_key(s, key);
@@ -1377,7 +1394,7 @@ INLINE V get_unremembered(P o, Key key) { return search_chain(o, key, plain_valu
 // Where an object has a key that is on the heap, given any string of the heap. This needs no look at the names of the image.
 INLINE i64 find_heap_key(Shape* s, P name) {
   if (!s->has_heap_keys) return -1;
-  if (i64 n = s->flags & UNIQUE || s->count > MAX_UNINDEXED_KEYS ? next_listed(PROPERTIES(s), s->count, P_V(name)) : -1; n >= 0) return n;
+  if (i64 n = s->flags & UNIQUE || s->count > MAX_UNINDEXED_KEYS ? next_listed(PROPERTIES(s), s->count, P_V(name)) : -1; n >= 0) return s->flags & UNIQUE ? n : note_position(P_R(name), n);
   return flatten(name), str_hash(name), search_by_text(s, P_R(name));
 }
 // Under a string of the heap, or a hole. "with_atom" takes over if the image has the same.
@@ -1385,7 +1402,7 @@ INLINE V get_by_text(P o, P name, auto with_atom) {
   Body* b = (Body*)(o + 4);
   if (i64 n = find_heap_key(SHAPE(b), name); n >= 0) return plain_value(b, n);
   Key key = key_of(P_V(name));
-  if (is_atom(key)) return with_atom(key);
+  if (is_atom(key)) return note_atom(P_V(name), key), with_atom(key);
   return get_unremembered(key & 1 || SHAPE(b)->flags & EXOTIC ? o : R_P(b->proto), key);
 }
 OUTLINE V get_by_text(P o, P name) { return get_by_text(o, name, [=](Key key) { return recall((Body*)(o + 4), key); }); }
@@ -1600,7 +1617,7 @@ INLINE B set_by_text(Body* b, P name, V value, B defines, Key& atom) {
   if (UNLIKELY(!is_changeable(SHAPE(b)))) return false;
   if (i64 n = find_heap_key(SHAPE(b), name); n >= 0) return LIKELY(replace_plainly(b, n, value));
   Key key = key_of(P_V(name));
-  if (is_atom(key)) return atom = key, false;
+  if (is_atom(key)) return note_atom(P_V(name), atom = key), false;
   return key & 1 ? set_unremembered(b, key, value, defines) : add_plainly(b, key, value, defines);
 }
 // From here to `dyn_offer`, they take `value`.

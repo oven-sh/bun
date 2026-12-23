@@ -1,0 +1,30 @@
+// Strings of the heap as keys, and the short ways into maps and sets.
+
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { bunExe, tempDir } from "../../../test/harness";
+import { buildInParts, hasTier, run } from "./comparing";
+
+describe.concurrent.skipIf(!hasTier)("lookups", () => {
+  for (const mode of ["plain", "checked", "profiled"])
+    test.each(["texts", "tables"])(
+      `%s, ${mode}`,
+      async name => {
+        using directory = tempDir("bun-static-lookups", {});
+        const [source, cwd] = [join(import.meta.dir, `lookups/${name}.cjs`), `${directory}`];
+        const [flags, variables] = [mode === "checked" ? ["--check"] : [], { SEALED: mode === "profiled" ? "1" : "" }];
+        if (mode === "profiled") {
+          const profile = join(cwd, "profile");
+          await run([await buildInParts(source, cwd, "--sealed", "--record", profile), "9"], cwd, variables);
+          flags.push("--sealed", "--profile", profile);
+        }
+        const exe = await buildInParts(source, cwd, ...flags);
+        for (const seed of ["1", "2"]) {
+          const expected = await run([bunExe(), source, seed], cwd, variables);
+          expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
+          expect(await run([exe, seed], cwd, variables)).toEqual(expected);
+        }
+      },
+      600_000,
+    );
+});

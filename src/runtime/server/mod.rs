@@ -2671,6 +2671,10 @@ impl AnyServer {
         any_server_dispatch!(self, |s| s.get_or_load_plugins(callback))
     }
 
+    pub(crate) fn plugin_define(&self) -> &[(Box<[u8]>, Box<[u8]>)] {
+        any_server_dispatch!(self, |s| s.plugin_define())
+    }
+
     pub(crate) fn append_static_route(
         &self,
         path: &[u8],

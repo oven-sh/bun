@@ -132,6 +132,7 @@ pub(super) fn ensure_route_is_bundled(
                                         dev.plugin_state = PluginState::Loaded;
                                         dev.plugins =
                                             ready.map(|ready| Plugins::Borrowed(ready.into()));
+                                        dev.apply_plugin_define();
                                     }
                                 }
                             }

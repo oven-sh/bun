@@ -487,3 +487,51 @@ test.concurrent("Bun.serve({ app }) reports an unsupported app router file", asy
   expect(stdout).toBe("200 page\n");
   expect(exitCode).toBe(0);
 });
+
+// The dev server of an `app` does not apply `[serve.static] define`, so a plugin does not get it as `build.config.define`.
+test.concurrent(
+  "Bun.serve({ app }) applies build.config.define of a [serve.static] plugin over its own defines",
+  async () => {
+    using dir = tempDir("bake-app-plugin-define", {
+      "bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]\n[serve.static.define]\nFROM_BUNFIG = '"bunfig"'\n`,
+      "plugin.ts": `
+      export default {
+        name: "define",
+        setup(build) {
+          globalThis.initial = build.config.define;
+          build.config.define = { ...build.config.define, FROM_PLUGIN: '"plugin"' };
+        },
+      };
+    `,
+      "server.ts": `export function render() { return new Response("ok"); }`,
+      "routes/index.ts": `export default () => new Response("ok");`,
+      "page.html": `<!DOCTYPE html><html><head><script type="module" src="./page.ts"></script></head><body></body></html>`,
+      "page.ts": `console.log("values:", [typeof FROM_BUNFIG, FROM_PLUGIN]);`,
+      "fixture.ts": `
+      import page from "./page.html";
+      const fsr = { root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" };
+      const server = Bun.serve({ port: 0, development: true, app: { framework: { fileSystemRouterTypes: [fsr] } } });
+      // The first HTML route of the server. It keeps the dev server of the app.
+      server.reload({ development: true, routes: { "/page": page }, fetch: () => new Response("fallback") });
+      const html = await (await fetch(new URL("/page", server.url))).text();
+      const script = await (await fetch(new URL(html.match(/<script[^>]*src="([^"]+)"/)[1], server.url))).text();
+      console.log(JSON.stringify({ initial: globalThis.initial ?? null, values: script.match(/"values:".*?\\]/)[0] }));
+      await server.stop(true);
+    `,
+    });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "fixture.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    expect({ stdout: stdout && JSON.parse(stdout.trim().split("\n").at(-1)!), exitCode }, stderr).toEqual({
+      stdout: { initial: null, values: `"values:", [typeof FROM_BUNFIG, "plugin"]` },
+      exitCode: 0,
+    });
+  },
+);

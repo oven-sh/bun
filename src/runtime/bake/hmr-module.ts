@@ -102,45 +102,11 @@ const linkOnly = new Set<HMRModule>();
 /** The modules outside the bundle that an `export *` loaded, for example "node:path". */
 const starBuiltins = new Map<Id, any>();
 
-/** The modules that the runtime loads for itself: the page, a route, the server entry point of a framework. */
-const roots = new Set<Id>();
-/**
- * For a module, the importers that named an export that it, or a module behind its `export *`, does not have.
- * They did not load it, so they are not in its `importers`.
- */
-const linkFailures = new Map<Id, Set<HMRModule>>();
-/** The errors of `missingExportError`. */
-const linkErrors = new WeakSet<object>();
-/**
- * For a module, the importers that had an import statement for it and have other code now. They stay in its
- * `importers`. One leaves this map where the loader adds it to `importers` again.
- */
-const staleImporters = new Map<HMRModule, Set<HMRModule>>();
-/** The loader asks this for each import. To read the size of a map costs more there. */
-let hasStaleImporters = false;
-/**
- * The modules whose body was in a top-level await when an import of `broken`, which is the module or one below it,
- * lost an export. An evaluation that starts later links for itself.
- */
-const unlinkedInAwait = new Map<HMRModule, { error: SyntaxError; broken: HMRModule }>();
-let hasUnlinkedInAwait = false;
-/**
- * Grows when a hot update takes export names from a module, or runs a module that does not link.
- * A load that waited for an import checks its link again.
- */
-let linkEpoch = 0;
-
-/** Loads a module that nothing in the bundle imports. */
-export function loadRoot(id: Id): HMRModule | Promise<HMRModule> {
-  roots.add(id);
-  return loadModuleAsync(id, false, null);
-}
-
 /** Given an Id, return the module namespace object.
  * For use in other functions in the HMR runtime.
  * Registers that module as a root. */
 export async function loadExports<T>(id: Id): Promise<T> {
-  const m = await loadRoot(id);
+  const m = await loadModuleAsync(id, false, null);
   return m.esm ? m.exports : m.cjs.exports;
 }
 
@@ -214,111 +180,21 @@ function findMissingExport(
   }
 }
 
-/** `bun build` reports this when it links the bundle. The dev server builds each file alone, so the loader does. */
-function missingExportError(importer: Id, dep: Id, name: string) {
-  const error = new SyntaxError(`No matching export in "${dep}" for import "${name}" (imported by "${importer}")`);
-  linkErrors.add(error);
-  return error;
-}
-
-/** Whether the code that `importer` has now can import `mod`. `mod.importers` also has the modules whose earlier code did. */
-function importsNow(importer: HMRModule, mod: HMRModule): boolean {
-  if (hasStaleImporters && staleImporters.get(mod)?.has(importer)) return false;
-  // The update that runs now can have code for `importer` without the import statement.
-  const unloaded = unloadedModuleRegistry[importer.id];
-  if (unloaded === importer.instantiated) return true;
-  // `require()` and `import()` are not in the list of a module.
-  if (!importer.esm || !(importer.imports as HMRModule[] | null)?.includes(mod)) return true;
-  for (const id of staticImportsOf(unloaded)) {
-    if (id === mod.id) return true;
-  }
-  return false;
-}
-
-/**
- * A hot update of `dep`, or of a module behind its `export *`, has to reach `importer`: code can catch the error
- * and go on, and `importer` did not load `dep`.
- */
-function noteLinkFailure(importer: HMRModule, dep: Id) {
-  const searched = new Set([dep]);
-  for (const id of searched) {
-    let importers = linkFailures.get(id);
-    if (!importers) linkFailures.set(id, (importers = new Set()));
-    importers.add(importer);
-    const unloaded = unloadedModuleRegistry[id];
-    if (Array.isArray(unloaded)) for (const star of unloaded[ESMProps.stars]) searched.add(star);
-  }
-}
-
-/**
- * The importers of `noteLinkFailure` for `id` that did not load since then and that link now. They leave
- * `linkFailures`. One that still names a missing export waits for the module that lacks it: to walk up from it
- * would reload the page for nothing.
- */
-function takeLinkFailures(id: Id): HMRModule[] | undefined {
-  const importers = linkFailures.get(id);
-  if (!importers) return;
-  const taken: HMRModule[] = [];
-  for (const importer of [...importers]) {
-    const unlinked = importer.state === State.Stale ? findUnlinkedImport(importer) : undefined;
-    if (unlinked === undefined) taken.push(importer);
-    else noteLinkFailure(importer, unlinked);
-  }
-  for (const [key, others] of linkFailures) {
-    for (const importer of taken) others.delete(importer);
-    if (others.size === 0) linkFailures.delete(key);
-  }
-  return taken.filter(importer => importer.state === State.Stale);
-}
-
-/** The first ES module that the code of `mod` imports a name from that it cannot export. */
-function findUnlinkedImport(mod: HMRModule): Id | undefined {
-  const unloaded = unloadedModuleRegistry[mod.id];
+/** The error for the first import of the code that `id` has now that names an export its module cannot have. */
+function findLinkError(id: Id): LinkError | undefined {
+  const unloaded = unloadedModuleRegistry[id];
   if (!Array.isArray(unloaded)) return;
   const deps = unloaded[ESMProps.imports];
   for (let i = 0; i < deps.length;) {
     const dep = deps[i] as Id;
     const namesEnd = i + 2 + (deps[i + 1] as number);
     const unloadedDep = unloadedModuleRegistry[dep];
-    if (Array.isArray(unloadedDep) && findMissingExport(unloadedDep, dep, deps, i + 2, namesEnd) !== undefined) {
-      return dep;
+    if (Array.isArray(unloadedDep)) {
+      const missing = findMissingExport(unloadedDep, dep, deps, i + 2, namesEnd);
+      if (missing !== undefined) return new LinkError(id, dep, missing);
     }
     i = namesEnd;
   }
-}
-
-/**
- * `failed` did not link, and links now. The modules above it got the error of its load: one caught it and went on
- * without the module, one threw an error of its own. They run again at the next load. On the server nothing
- * else makes them: an update runs only the modules that accept it.
- */
-function rerunAbove(failed: HMRModule, toDispose: Set<HMRModule>) {
-  const above = new Set(failed.importers);
-  for (const mod of above) {
-    if (mod.state !== State.Loaded && mod.state !== State.Error) continue;
-    mod.state = State.Stale;
-    if (mod.onDispose) toDispose.add(mod);
-    for (const importer of mod.importers) {
-      if (importsNow(importer, mod)) above.add(importer);
-    }
-  }
-}
-
-/** A hot update runs a module that accepts it, also one that no page or route imports now. Its imports need no export then. */
-function isLinkErrorOfOrphan(mod: HMRModule, error: unknown): boolean {
-  return typeof error === "object" && error !== null && linkErrors.has(error) && !isReachable(mod);
-}
-
-/** Whether a module of `roots` reaches `mod`. A file that no page or route imports now stays in the registry. */
-function isReachable(mod: HMRModule): boolean {
-  const above = new Set([mod]);
-  for (const it of above) {
-    if (roots.has(it.id)) return true;
-    for (const importer of it.importers) {
-      if (importsNow(importer, it)) above.add(importer);
-    }
-  }
-  return false;
 }
 
 interface HotAccept {
@@ -585,15 +461,12 @@ function prepareModule(mod: HMRModule | undefined, id: Id, isCommonJS: boolean, 
   } else if (mod.esm === isCommonJS) {
     mod.esm = !isCommonJS;
     mod.cjs = isCommonJS ? createCJSModule(mod) : null;
-    mod.exports = mod.namespace = mod.execute = null;
-    // A CommonJS module has no import statements.
-    if (mod.instantiated !== null) markStaleImporters(mod, mod.instantiated, null);
-    mod.instantiated = null;
+    // A CommonJS module has no list of imports.
+    mod.exports = mod.namespace = mod.execute = mod.instantiated = null;
     epoch++;
   }
   if (importer) {
     mod.importers.add(importer);
-    if (hasStaleImporters) staleImporters.get(mod)?.delete(importer);
   }
   return mod;
 }
@@ -610,7 +483,6 @@ function assertUnloadedESM(unloaded: UnloadedESM) {
 function reuse(mod: HMRModule, importer: HMRModule | null) {
   if (importer) {
     mod.importers.add(importer);
-    if (hasStaleImporters) staleImporters.get(mod)?.delete(importer);
   }
   if (mod.state === State.Pending && mod.execute === null && mod.esm) link(mod);
   return mod;
@@ -747,20 +619,16 @@ export function loadModuleAsync<IsUserDynamic extends boolean>(
       // A hot update can load the module again while this load waits. Then this load gives the result of that one.
       const { generation } = mod;
       const superseded = () => mod.loading ?? loadModuleAsync(id, false, null);
-      const linked = linkEpoch;
       result = Promise.all(list).then(
         list => {
           if (mod.generation !== generation) return superseded();
-          // Only when an import lost an export that this module names, or `unlinkAbove` made a module below it
-          // stale: to instantiate the module again leaves the partners of an import cycle with the first instance.
-          if (
-            linkEpoch === linked ||
-            (findUnlinkedImport(mod) === undefined && !list.some(dep => dep.state === State.Stale))
-          ) {
-            return evaluate(mod, loadOrEsmModule, list);
+          // A hot update can have taken an export that this module names while it waited.
+          const linkError = unloadedModuleRegistry[id] === loadOrEsmModule ? findLinkError(id) : undefined;
+          if (linkError) {
+            abandon(mod);
+            throw linkError;
           }
-          abandon(mod);
-          return loadModuleAsync(id, false, null);
+          return evaluate(mod, loadOrEsmModule, list);
         },
         e => {
           if (mod.generation !== generation) return superseded();
@@ -789,8 +657,6 @@ function instantiate(mod: HMRModule, unloaded: UnloadedESM, imports: HMRModule[]
   mod.imports = values;
   const execute = unloaded[ESMProps.load](mod);
   mod.imports = imports;
-  const previous = mod.instantiated;
-  if (previous !== null && previous !== unloaded) markStaleImporters(mod, previous, unloaded);
   mod.instantiated = unloaded;
   const namespace = (mod.namespace ??= {});
   const { reexports } = mod;
@@ -803,19 +669,6 @@ function instantiate(mod: HMRModule, unloaded: UnloadedESM, imports: HMRModule[]
     if (dropped) patchImporters(mod);
   }
   mod.execute = execute || noBody;
-}
-
-/** A hot update gave `mod` other code. See `staleImporters`. The loader has loaded the imports of `unloaded`. */
-function markStaleImporters(mod: HMRModule, previous: UnloadedESM, unloaded: UnloadedESM | null) {
-  const kept = new Set(staticImportsOf(unloaded ?? undefined));
-  for (const id of staticImportsOf(previous)) {
-    const dep = kept.has(id) ? undefined : registry.get(id);
-    if (!dep) continue;
-    let stale = staleImporters.get(dep);
-    if (!stale) staleImporters.set(dep, (stale = new Set()));
-    stale.add(mod);
-    hasStaleImporters = true;
-  }
 }
 
 /** Defines the exports of an ES module that are bindings of an import. See `HMRModule.reexports`. */
@@ -893,7 +746,6 @@ function link(root: HMRModule) {
         dep = prepareModule(dep, id, typeof unloadedDep === "function", mod);
       } else {
         dep.importers.add(mod);
-        if (hasStaleImporters) staleImporters.get(dep)?.delete(mod);
       }
       imports.push(dep);
       if (
@@ -908,6 +760,9 @@ function link(root: HMRModule) {
       continue;
     }
     stack.pop();
+    // The loader checks `root`, and the others only when it gets to them: a partner of the cycle runs before that.
+    const linkError = mod === root ? undefined : findLinkError(mod.id);
+    if (linkError) throw linkError;
     const values = imports.map(dep => linkedValue(dep, views));
     instantiate(mod, top.unloaded, imports, values);
     mod.bound = values;
@@ -958,7 +813,6 @@ function bindLinkedImporters(mod: HMRModule) {
 function evaluate(mod: HMRModule, unloaded: UnloadedESM, deps: HMRModule[]): HMRModule | Promise<HMRModule> {
   let namespace: any;
   try {
-    if (hasUnlinkedInAwait) unlinkedInAwait.delete(mod);
     const { bound } = mod;
     if (bound === null) {
       instantiate(mod, unloaded, deps, deps.map(getEsmExports));
@@ -985,35 +839,9 @@ function evaluate(mod: HMRModule, unloaded: UnloadedESM, deps: HMRModule[]): HMR
     if (promise) {
       // A module that imports this one while it waits in a top-level await is not in a cycle with it: it reads `null`, as before.
       if (mod.exports === namespace) mod.exports = null;
-      // A load that started later can stop before it instantiates the module: an import of the new code does not
-      // link, or threw. Then `mod.namespace` is still of this evaluation, and its code is not what the bundle has.
-      const { generation } = mod;
-      const superseded = () => (mod.state === State.Stale ? loadModuleAsync(mod.id, false, null) : replacement(mod));
       return promise.then(
-        () => {
-          if (mod.generation !== generation) return superseded();
-          // An entry of `unlinkedInAwait` is of the evaluation that `mod.namespace` is of.
-          const unlinked = hasUnlinkedInAwait && mod.namespace === namespace ? unlinkedInAwait.get(mod) : undefined;
-          if (!unlinked) return finishEvaluation(mod, namespace, shouldPatchImporters);
-          unlinkedInAwait.delete(mod);
-          // The next load runs the module again, and links it. Before that, what the body asked to dispose of.
-          const disposing = mod.onDispose ? disposeAndSettle(new Set([mod])) : undefined;
-          mod.state = State.Stale;
-          const next = () => {
-            // Another load of the module started while the callbacks ran.
-            if (mod.state !== State.Stale) return replacement(mod);
-            if (findUnlinkedImport(unlinked.broken) !== undefined) throw unlinked.error;
-            // A later update gave the export back. The body ran with the exports from before that.
-            return loadModuleAsync(mod.id, false, null);
-          };
-          return disposing ? disposing.then(next) : next();
-        },
-        e => {
-          if (mod.generation !== generation) return superseded();
-          if (mod.namespace !== namespace) return replacement(mod);
-          if (hasUnlinkedInAwait) unlinkedInAwait.delete(mod);
-          return failEvaluation(mod, namespace, e);
-        },
+        () => finishEvaluation(mod, namespace, shouldPatchImporters),
+        e => (mod.namespace === namespace ? failEvaluation(mod, namespace, e) : replacement(mod)),
       );
     }
     return finishEvaluation(mod, namespace, shouldPatchImporters);
@@ -1043,19 +871,11 @@ function replacement(mod: HMRModule): HMRModule | Promise<HMRModule> {
   return mod.loading ?? mod;
 }
 
-/** The load function or the body threw. The next load throws the same error, unless it is a link error. */
+/** The load function or the body threw. The next load throws the same error. */
 function failEvaluation(mod: HMRModule, namespace: any, e: unknown): never {
   if (mod.namespace === namespace) {
-    // The body got the link error of a module from `import()` or `require()`. It is not an error of this module:
-    // as after `abandon`, the next load runs it again, and that module links then or throws again.
-    if (typeof e === "object" && e !== null && linkErrors.has(e)) {
-      mod.state = State.Stale;
-      // The body runs again from the top. First what it asked to dispose of before it got the error.
-      if (mod.onDispose) disposeAndSettle(new Set([mod]));
-    } else {
-      mod.state = State.Error;
-      mod.failure = e;
-    }
+    mod.state = State.Error;
+    mod.failure = e;
     mod.execute = mod.bound = null;
     // Importers read the namespace of the evaluation before this one, if there is one.
     if (mod.exports === namespace) {
@@ -1220,26 +1040,30 @@ function parseEsmDependencies<T extends GenericModuleLoader<any>>(
   let list: ReturnType<T>[] = [];
   let isAsync = false;
   const { length } = deps;
-  while (i < length) {
-    const dep = deps[i] as string;
-    DEBUG.ASSERT(typeof dep === "string");
-    const namesEnd = i + 2 + (deps[i + 1] as number);
-    DEBUG.ASSERT(typeof deps[i + 1] === "number");
-    const unloaded = unloadedModuleRegistry[dep];
-    if (!unloaded) throwNotFound(dep, false);
-    // As a linker does, before the import runs. The names of a CommonJS module exist once it ran.
-    if (Array.isArray(unloaded)) {
-      const missing = findMissingExport(unloaded, dep, deps, i + 2, namesEnd);
-      if (missing !== undefined) {
-        noteLinkFailure(parent, dep);
-        throw missingExportError(parent.id, dep, missing);
-      }
-    }
-    i = namesEnd;
+  try {
+    while (i < length) {
+      const dep = deps[i] as string;
+      DEBUG.ASSERT(typeof dep === "string");
+      const namesEnd = i + 2 + (deps[i + 1] as number);
+      DEBUG.ASSERT(typeof deps[i + 1] === "number");
+      const promiseOrModule = enqueueModuleLoad(dep, false, parent);
+      list.push(promiseOrModule);
+      isAsync ||= promiseOrModule instanceof Promise;
 
-    const promiseOrModule = enqueueModuleLoad(dep, false, parent);
-    list.push(promiseOrModule);
-    isAsync ||= promiseOrModule instanceof Promise;
+      const unloaded = unloadedModuleRegistry[dep];
+      if (!unloaded) throwNotFound(dep, false);
+      // After the load of `dep` has `parent` as an importer, so that a hot update of `dep` reaches `parent`.
+      // The names of a CommonJS module exist once it ran.
+      if (Array.isArray(unloaded)) {
+        const missing = findMissingExport(unloaded, dep, deps, i + 2, namesEnd);
+        if (missing !== undefined) throw new LinkError(parent.id, dep, missing);
+      }
+      i = namesEnd;
+    }
+  } catch (e) {
+    // Nothing waits for the imports that load now. One that fails later is not an unhandled rejection.
+    if (isAsync) for (const it of list as unknown[]) if (it instanceof Promise) it.catch(noBody);
+    throw e;
   }
   return { list, isAsync };
 }
@@ -1377,7 +1201,7 @@ type HMREvent =
 
 interface HotUpdate {
   toReload: Set<HMRModule>;
-  toAccept: { cb: HotAccept; key: Id; importer: HMRModule }[];
+  toAccept: { cb: HotAccept; key: Id }[];
   toDispose: Set<HMRModule>;
   /** Updated modules with a path to a root that nothing on it accepts. */
   failures: Set<Id> | null;
@@ -1406,32 +1230,22 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
     }
 
     const existing = registry.get(key);
-    const queue: HMRModule[] = [];
-    if (existing) {
-      if (linkOnly.has(existing)) {
-        // It did not run. The loader instantiates the new code when it gets there.
-        if (existing.execute !== null) unlink(existing);
-      } else {
-        toReload.add(existing);
-        queue.push(existing);
-      }
+    if (!existing) continue;
+    if (linkOnly.has(existing)) {
+      // It did not run. The loader instantiates the new code when it gets there.
+      if (existing.execute !== null) unlink(existing);
+      continue;
     }
-    // After the modules that loaded `key`: the walk ends at a root that does not accept.
-    const unlinked = linkFailures.size > 0 ? takeLinkFailures(key) : undefined;
-    if (unlinked) for (const importer of unlinked) rerunAbove(importer, toDispose);
-    let boundary = key;
+
+    toReload.add(existing);
 
     // Discover all HMR boundaries
-    const visited = new Set<HMRModule>(queue);
+    const visited = new Set<HMRModule>();
+    const queue: HMRModule[] = [existing];
+    visited.add(existing);
     while (true) {
-      let mod = queue.shift();
-      if (!mod) {
-        mod = unlinked?.pop();
-        if (!mod) break;
-        if (visited.has(mod)) continue;
-        visited.add(mod);
-        boundary = mod.id;
-      }
+      const mod = queue.shift();
+      if (!mod) break;
 
       // Stop propagation if the module is self-accepting
       let hadSelfAccept = true;
@@ -1457,14 +1271,14 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
       // All importers will be visited
       if (hadSelfAccept && mod.importers.size === 0) {
         failures ??= new Set();
-        failures.add(boundary);
+        failures.add(key);
         continue outer;
       }
 
       for (const importer of mod.importers) {
         const cb = importer.depAccepts?.[acceptedIdOf(key)];
         if (cb) {
-          toAccept.push({ cb, key, importer });
+          toAccept.push({ cb, key });
         } else if (hadSelfAccept) {
           if (visited.has(importer)) continue;
           visited.add(importer);
@@ -1566,24 +1380,14 @@ function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
     mod.state = State.Stale;
     // `link` instantiated it from the code that this update replaces.
     if (mod.execute !== null) unlink(mod);
-    const { selfAccept, depAccepts } = mod;
+    const selfAccept = mod.selfAccept;
     mod.selfAccept = null;
     mod.depAccepts = null;
-    // It did not run, so it accepts the next update as it did this one.
-    const keepOrphan = () => {
-      mod.selfAccept = selfAccept;
-      mod.depAccepts = depAccepts;
-    };
 
     let modOrPromise: HMRModule | Promise<HMRModule>;
     try {
       modOrPromise = loadModuleAsync(mod.id, false, null);
     } catch (e) {
-      if (isLinkErrorOfOrphan(mod, e)) {
-        keepOrphan();
-        continue;
-      }
-      unlinkAboveFailed(mod, e);
       // The rest of the update still loads, or those modules would keep their old code.
       promises.push(Promise.reject(e));
       continue;
@@ -1595,22 +1399,12 @@ function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
     } else {
       DEBUG.ASSERT(modOrPromise instanceof Promise);
       promises.push(
-        (modOrPromise as Promise<HMRModule>).then(
-          mod => {
-            if (selfAccept) {
-              selfAccept(getEsmExports(mod));
-            }
-            return mod;
-          },
-          e => {
-            if (isLinkErrorOfOrphan(mod, e)) {
-              keepOrphan();
-              return mod;
-            }
-            unlinkAboveFailed(mod, e);
-            throw e;
-          },
-        ),
+        (modOrPromise as Promise<HMRModule>).then(mod => {
+          if (selfAccept) {
+            selfAccept(getEsmExports(mod));
+          }
+          return mod;
+        }),
       );
     }
   }
@@ -1631,7 +1425,7 @@ function sameNames(a: string[], b: string[]) {
  */
 function findNarrowedModules(modules: Record<Id, UnloadedModule>): Set<HMRModule> | undefined {
   let narrowed: Set<HMRModule> | undefined;
-  for (const id of Object.keys(modules)) {
+  for (const id in modules) {
     const before: UnloadedModule | undefined = unloadedModuleRegistry[id];
     const after = modules[id];
     const wasEsm = Array.isArray(before);
@@ -1647,7 +1441,6 @@ function findNarrowedModules(modules: Record<Id, UnloadedModule>): Set<HMRModule
     }
     staticExports.clear();
     if (!isNarrowed) continue;
-    linkEpoch++;
     const mod = registry.get(id);
     if (mod && mod.importers.size > 0) (narrowed ??= new Set()).add(mod);
   }
@@ -1655,94 +1448,38 @@ function findNarrowedModules(modules: Record<Id, UnloadedModule>): Set<HMRModule
 }
 
 /**
- * A hot update runs the modules of `toReload` and only binds their other importers to the new exports. An importer that
- * names an export that is gone keeps the exports it has, and the next load runs it and the modules above it again:
- * that load throws. Returns the error for the first one that the runtime can reach.
+ * A hot update runs the modules of `toReload` and only binds their other importers to the new exports. Returns
+ * whether one of those names an export that is gone. This reports no error: the next load of that importer does,
+ * if a page or route still imports it. The browser loads the page again for that. On the server the importer and
+ * the loaded modules above it run again at the next request.
  */
-function unlinkBrokenImporters(
-  narrowed: Set<HMRModule>,
-  toReload: Set<HMRModule>,
-  toDispose: Set<HMRModule>,
-): SyntaxError | undefined {
-  let error: SyntaxError | undefined;
+function unlinkImporters(narrowed: Set<HMRModule>, toReload: Set<HMRModule>, toDispose: Set<HMRModule>): boolean {
+  let found = false;
   // An `export *` forwards the names. The set grows while the loop runs.
   for (const source of narrowed) {
     findStarImporters(source, narrowed);
-    const unloaded = unloadedModuleRegistry[source.id];
-    if (!Array.isArray(unloaded)) continue;
     for (const importer of source.importers) {
-      const deps = importer.instantiated?.[ESMProps.imports];
       const { state } = importer;
-      // The loader links the modules that it runs.
-      if (!deps || (state !== State.Loaded && state !== State.Evaluating) || toReload.has(importer)) continue;
-      for (let i = 0; i < deps.length;) {
-        const namesEnd = i + 2 + (deps[i + 1] as number);
-        const missing =
-          deps[i] === source.id ? findMissingExport(unloaded, source.id, deps, i + 2, namesEnd) : undefined;
-        if (missing !== undefined) {
-          const linkError = missingExportError(importer.id, source.id, missing);
-          importer.updateImport = null;
-          if (unlinkAbove(importer, linkError, toDispose)) error ??= linkError;
-          break;
-        }
-        i = namesEnd;
-      }
+      if ((state !== State.Loaded && state !== State.Evaluating) || toReload.has(importer)) continue;
+      if (!findLinkError(importer.id)) continue;
+      if (side === "client") return true;
+      found = true;
+      rerunAbove(importer, toDispose);
     }
   }
-  return error;
+  return found;
 }
 
-/**
- * Makes `broken` and the modules above it run again at the next load. One that waits in a top-level await throws
- * `linkError` when its body completes. Returns whether a module of `roots` is above: a file that no page or route
- * imports now stays in the registry.
- */
-function unlinkAbove(broken: HMRModule, linkError: SyntaxError, toDispose: Set<HMRModule>): boolean {
-  let isReachable = false;
-  const above = new Set([broken]);
-  for (const mod of above) {
-    isReachable ||= roots.has(mod.id);
-    const { state } = mod;
-    if (state === State.Loaded) mod.state = State.Stale;
-    else if (state === State.Evaluating) {
-      unlinkedInAwait.set(mod, { error: linkError, broken });
-      hasUnlinkedInAwait = true;
+/** Server: only a request loads a module again. The next one runs `mod` and the loaded modules above it. */
+function rerunAbove(mod: HMRModule, toDispose: Set<HMRModule>) {
+  const above = new Set([mod]);
+  for (const it of above) {
+    if (it.state === State.Loaded) {
+      it.state = State.Stale;
+      if (it.onDispose) toDispose.add(it);
     }
-    // A load that waits for an import checks its link when the import has loaded: see `linkEpoch`.
-    if ((state === State.Loaded || state === State.Evaluating) && mod.onDispose) toDispose.add(mod);
-    for (const importer of mod.importers) {
-      if (importsNow(importer, mod)) above.add(importer);
-    }
+    for (const importer of it.importers) above.add(importer);
   }
-  return isReachable;
-}
-
-/**
- * A module that the update ran does not link, so it has the exports of its earlier code. The modules above it run
- * again at the next load, which throws `error` until the link holds.
- */
-function unlinkAboveFailed(mod: HMRModule, error: unknown) {
-  if (typeof error !== "object" || error === null || !linkErrors.has(error)) return;
-  const toDispose = new Set<HMRModule>();
-  unlinkAbove(mod, error as SyntaxError, toDispose);
-  // A load above `mod` that waits for another import sees that `mod` is stale.
-  linkEpoch++;
-  if (toDispose.size > 0) disposeAndSettle(toDispose);
-}
-
-/** Runs the dispose callbacks outside the dispose step of a hot update. The promise does not reject. */
-function disposeAndSettle(toDispose: Set<HMRModule>): Promise<void> {
-  let promises: Promise<void>[];
-  try {
-    promises = disposeModules(toDispose);
-  } catch (e) {
-    promises = [Promise.reject(e)];
-  }
-  return Promise.allSettled(promises).then(results => {
-    for (const result of results) {
-      if (result.status === "rejected") console.error(result.reason);
-    }
-  });
 }
 
 /** Called when modules are replaced. */
@@ -1758,10 +1495,10 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
 
   const { toReload, toAccept, toDispose, failures } = findBoundaries(modules, sourceMapId);
 
+  if (narrowed && unlinkImporters(narrowed, toReload, toDispose) && side === "client") return fullReload();
+
   // If roots were hit, print a nice message before reloading.
   if (failures) reportFailures(failures);
-
-  const linkError = narrowed && unlinkBrokenImporters(narrowed, toReload, toDispose);
 
   const disposePromises = disposeModules(toDispose);
   if (disposePromises.length > 0) {
@@ -1776,7 +1513,20 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
 
   const promises = reloadModules(toReload);
   if (promises.length > 0) {
-    await Promise.all(promises);
+    try {
+      await Promise.all(promises);
+    } catch (e) {
+      // The browser loads the page again for any error. On the server the modules above one that does not link
+      // would go on with its earlier exports, where a missing name was `undefined` before the loader checked.
+      if (side === "server" && e instanceof LinkError) {
+        const above = new Set<HMRModule>();
+        for (const mod of toReload) if (mod.state === State.Stale) rerunAbove(mod, above);
+        for (const result of await Promise.allSettled(disposeModules(above))) {
+          if (result.status === "rejected") console.error(result.reason);
+        }
+      }
+      throw e;
+    }
   }
   for (const mod of toReload) {
     const { selfAccept } = mod;
@@ -1785,9 +1535,7 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
   }
 
   // Call all accept callbacks
-  for (const { cb: cbEntry, key, importer } of toAccept) {
-    // `unlinkBrokenImporters` left it with the exports that have the name. The next load runs it again.
-    if (linkError && importer.state === State.Stale) continue;
+  for (const { cb: cbEntry, key } of toAccept) {
     const { cb: cbFn, modules, single } = cbEntry;
     cbFn(single ? getEsmExports(registry.get(key)!) : createAcceptArray(modules, key));
   }
@@ -1797,9 +1545,6 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
   }
 
   emitEvent("bun:afterUpdate", null);
-
-  // The rest of the update is in place. The server goes on with it, and the page loads again.
-  if (linkError) throw linkError;
 }
 
 function patchImporters(mod: HMRModule) {
@@ -1860,6 +1605,18 @@ export function fullReload() {
     emitEvent("bun:beforeFullReload", null);
   } catch {}
   location.reload();
+}
+
+/**
+ * `bun build` reports this when it links the bundle. The dev server builds each file alone, so the loader does.
+ * It is a load error like one that the body of a module throws, and gets what the loader does for those.
+ */
+class LinkError extends SyntaxError {
+  constructor(importer: Id, dep: Id, name: string) {
+    super(`No matching export in "${dep}" for import "${name}" (imported by "${importer}")`);
+    // The terminal prints the name of the class of an error that has no name of its own.
+    Object.defineProperty(this, "name", { value: "SyntaxError" });
+  }
 }
 
 class AsyncImportError extends Error {

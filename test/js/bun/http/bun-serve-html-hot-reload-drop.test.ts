@@ -93,10 +93,9 @@ for (const name of ["a", "b", "c"]) {
   while (!readFileSync(process.env.BUN_WATCHER_TRACE, "utf8").includes("/" + name + ".js")) checkDeadline(name);
 }
 
-// With the quotes: the minified runtime of the bundle can have "new" before a name that starts with one of the letters.
 let text;
-while (!(text = await bundle()).includes('"new c"')) checkDeadline("the bundle");
-console.log(text.match(/"new [abc]"/g).map(it => it.slice(1, -1)).sort().join());
+while (!(text = await bundle()).includes("new c")) checkDeadline("the bundle");
+console.log(text.match(/new [abc]\\b/g).sort().join());
 `,
   });
 

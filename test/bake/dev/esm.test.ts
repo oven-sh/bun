@@ -3347,7 +3347,7 @@ const linkCases: Record<
   "ts": {
     entry: "app.ts",
     files: {
-      "lib.ts": `console.log("FAIL: lib ran"); ${lib}`,
+      "lib.ts": lib,
       "app.ts": `import { a, missing } from "./lib"; console.log(a + missing);`,
     },
     missing: ["lib.ts", "missing", "app.ts"],
@@ -3393,6 +3393,18 @@ const linkCases: Record<
       "app.js": `import { a } from "./a.js"; console.log(a);`,
     },
     missing: ["a.js", "missing", "b.js"],
+  },
+  // A partner of an import cycle runs before the loader gets to the module with the import: the loader checks the
+  // modules of a cycle when it declares them.
+  "cycle-partner": {
+    entry: "app.js",
+    files: {
+      "a.js": `import "./b.js"; import "./c.js"; export const a = 1; console.log("FAIL: a ran");`,
+      "b.js": `import { a } from "./a.js"; console.log("FAIL: b ran");`,
+      "c.js": `import { missing } from "./a.js"; console.log("FAIL: c ran");`,
+      "app.js": `import "./a.js";`,
+    },
+    missing: ["a.js", "missing", "c.js"],
   },
   "top-level-await": {
     entry: "app.js",
@@ -3808,6 +3820,28 @@ for (const [title, kind] of [
     },
   });
 }
+
+// The loader asks for an import and then checks its names, so that a hot update of the module reaches the importer.
+// `bun build` does not run a module of a bundle that does not link.
+devTest("the module of an import without an export runs before the error, and its own error is the one reported", {
+  files: {
+    "runs/index.html": emptyHtmlFile({ scripts: ["app.js"] }),
+    "runs/lib.js": `console.log("lib ran"); ${lib}`,
+    "runs/app.js": `import { a, missing } from "./lib.js"; console.log("FAIL: app ran");`,
+    "throws/index.html": emptyHtmlFile({ scripts: ["app.js"] }),
+    "throws/lib.js": `${lib} throw new Error("lib throws");`,
+    "throws/app.js": `import { a, missing } from "./lib.js"; console.log("FAIL: app ran");`,
+  },
+  async test(dev) {
+    {
+      await using c = await dev.client("/runs", {
+        errors: [`SyntaxError: No matching export in "runs/lib.js" for import "missing" (imported by "runs/app.js")`],
+      });
+      await c.expectMessage("lib ran");
+    }
+    await using c = await dev.client("/throws", { errors: ["error: lib throws"] });
+  },
+});
 
 devTest("BUN_FEATURE_FLAG_DISABLE_DEV_SERVER_LINK turns the error for an import without an export off", {
   env: { BUN_FEATURE_FLAG_DISABLE_DEV_SERVER_LINK: "1" },

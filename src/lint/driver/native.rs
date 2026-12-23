@@ -152,7 +152,9 @@ impl Problem {
                 // ESLint indents with tabs.
                 &strings::replace_owned(strings::trim(&why.message(), b"\n"), b"\t", b"  "),
             ],
-            Problem::RuleThrows { id, thrown } => &[b"Invalid options for ", id, b"\n  ", &thrown.message()],
+            Problem::RuleThrows { id, thrown } => {
+                &[b"Invalid options for ", id, b"\n  ", &thrown.message()]
+            }
             Problem::WildcardWithOtherConfig { id, flavor, file } => &[
                 b"\"",
                 id,

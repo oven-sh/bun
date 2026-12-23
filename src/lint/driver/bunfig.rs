@@ -117,7 +117,7 @@ impl Reason {
             } => {
                 let mut message = [b"Unknown key \"", &key[..], b"\" in [", section, b"]"].concat();
                 if let Some(meant) = meant {
-                    message.extend_from_slice(&[b"\n  Did you mean \"", &meant[..], b"\"?"].concat());
+                    message.extend([b"\n  Did you mean \"", &meant[..], b"\"?"].concat());
                 }
                 message
             }

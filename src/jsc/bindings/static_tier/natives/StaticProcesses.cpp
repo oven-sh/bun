@@ -509,6 +509,8 @@ static int awaitChild(int timeout, int process, int output, int errors)
 // How often the listeners of the engine's process have changed.
 extern "C" size_t Bun__Process__listenerChanges;
 static double listenerChanges() { return Bun__Process__listenerChanges; }
+extern "C" std::atomic<bool> Bun__Process__addsQuietly;
+static void addQuietly(bool isOn) { Bun__Process__addsQuietly.store(isOn, std::memory_order_relaxed); }
 
 std::span<const Native> all()
 {
@@ -518,7 +520,7 @@ std::span<const Native> all()
         STATIC_NATIVE(sendSignal), STATIC_NATIVE(streamKind), STATIC_NATIVE(duplicateStream), STATIC_NATIVE(openInput), STATIC_NATIVE(setStreamBlocking), STATIC_NATIVE(writeStream), STATIC_NATIVE(streamKeep), STATIC_NATIVE(streamTakeKept),
         STATIC_NATIVE(openTerminal), STATIC_NATIVE(resizeTerminal), STATIC_NATIVE(terminalFlags),
         STATIC_NATIVE(terminalSize), STATIC_NATIVE(terminalStateSize), STATIC_NATIVE(setTerminalMode), STATIC_NATIVE(sleepFor), STATIC_NATIVE(findProgram),
-        STATIC_NATIVE(inputFileOf), STATIC_NATIVE(startChild), STATIC_NATIVE(childDescriptor), STATIC_NATIVE(reapChild), STATIC_NATIVE(awaitChild), STATIC_NATIVE(listenerChanges) };
+        STATIC_NATIVE(inputFileOf), STATIC_NATIVE(startChild), STATIC_NATIVE(childDescriptor), STATIC_NATIVE(reapChild), STATIC_NATIVE(awaitChild), STATIC_NATIVE(listenerChanges), STATIC_NATIVE(addQuietly) };
     return natives;
 }
 

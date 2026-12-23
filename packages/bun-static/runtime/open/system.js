@@ -1257,7 +1257,6 @@ const SYSTEM = {
   report: error => void report(error),
   /** For an error that nothing has taken, once it is printed. A server outlasts one that is not fatal. */
   noteError,
-  holdTimeoutsOfTask,
   hasFailed: () => hasFailed,
   hasDrained: () => hasDrained,
   /** A timeout of node:vm ends the function, but not its caller. */

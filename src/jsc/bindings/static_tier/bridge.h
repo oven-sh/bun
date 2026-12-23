@@ -1211,8 +1211,8 @@ BINDING(amend) {
   ReadableStream__markAsStaticBody(JSValue::encode(ARGUMENT(0)));
   return JSValue::decode(Bun__StaticWeb__amend(realm, JSValue::encode(ARGUMENT(0)), JSValue::encode(ARGUMENT(1))));
 }
-extern "C" JSC::EncodedJSValue Bun__StaticWeb__seenOfFile(JSC::JSGlobalObject*, JSC::EncodedJSValue blob, JSC::EncodedJSValue change, JSC::EncodedJSValue other);
-BINDING(seenOfFile) { return JSValue::decode(Bun__StaticWeb__seenOfFile(realm, JSValue::encode(ARGUMENT(0)), JSValue::encode(ARGUMENT(1)), JSValue::encode(ARGUMENT(2)))); }
+extern "C" double Bun__StaticWeb__seenOfFile(JSC::EncodedJSValue blob, uint8_t step, JSC::EncodedJSValue argument);
+BINDING(seenOfFile) { return JSC::jsNumber(Bun__StaticWeb__seenOfFile(JSValue::encode(ARGUMENT(0)), ARGUMENT(1).asNumber(), JSValue::encode(ARGUMENT(2)))); }
 extern "C" JSC::EncodedJSValue ReadableStream__takeQueueForStaticSource(JSC::JSGlobalObject*, JSC::EncodedJSValue possibleReadableStream);
 BINDING(takeQueueOfStream) { return JSValue::decode(ReadableStream__takeQueueForStaticSource(realm, JSValue::encode(ARGUMENT(0)))); }
 extern "C" void ReadableStream__showStaticUse(JSC::EncodedJSValue possibleReadableStream, uint8_t flags);

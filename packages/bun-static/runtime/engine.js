@@ -1739,10 +1739,16 @@ function bridge(roots, units, open) {
       describeResponse: binding.describeResponse,
       pairsInLines: text => text.split("\0").map(line => line.split("\n")),
       copyOfBlob: (Blob, blob) => new Blob([blob]),
-      seenOfFile: (blob, change, other) => binding.seenOfFile(blob, change, other),
+      seenOfFile: (blob, step, argument) => binding.seenOfFile(blob, step, argument),
       beforeWrite: (stream, check) => void checksOfStreams.set(stream, check),
       eachTick: f => void (eachTick = f),
-      amend: (o, ...list) => void binding.amend(o, list),
+      isRegularArray(list) {
+        if (isProxy(list)) return false;
+        for (let n = 0; n < list.length; n++) if (ownValue(list, n) === undefined) return false;
+        return true;
+      },
+      /** Returns whether it is a Blob of a file on a disk. */
+      amend: (o, ...list) => binding.amend(o, list) === true,
       pin: pinBuffer,
       /** For an object that only the library has. */
       newReadable: (highWaterMark, size, take, pull, cancel, type, autoAllocateChunkSize) =>

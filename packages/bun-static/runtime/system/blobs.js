@@ -2,13 +2,11 @@
 // Spelled: Blob\b|\bFile\b|stream/consumers
 
 // prettier-ignore
-const { IN_ENGINE, OURS, newInEngine, readInEngine, callInEngine, amended, constructInEngine, withOwnProperties, asInterface, hide, codedTypeError, bytesIn, copyOf, decodeText, encodeText, joinBytes } = require("./interfaces");
+const { IN_ENGINE, OURS, newInEngine, readInEngine, callInEngine, constructInEngine, withOwnProperties, asInterface, hide, codedTypeError, bytesIn, copyOf, decodeText, encodeText, joinBytes } = require("./interfaces");
 const { NO_TYPE, NO_BYTES, typeOfScript, isString, Part, partOfBytes } = require("./contents");
 
 /** Also the time of what has none. */
 const UNKNOWN = 2 ** 52 - 1;
-/** A flag of a property. A missing one has all of them. */
-const ACCESSOR = 8;
 
 /** Before a getter or a conversion, which may change those buffers. */
 function copyChunks(chunks, from) {
@@ -24,7 +22,8 @@ function joined(list) {
   if (whole) return partOfBytes(copyOf(whole));
   if (!Array.isArray(list) || $prelude.partsOfProxy(list)) return list;
   const [{ length }, chunks] = [list, []];
-  let [isForEngine, isRegular, copied, characters] = [false, $prelude.isRegularArray(list), 0, 0];
+  let [isForEngine, copied, characters] = [false, 0, 0];
+  let isRegular = $prelude.isRegularArray(list) || ($prelude.isHost(list) && $prelude.engine("isRegularArray", list));
   for (let n = 0; n < length; n++) {
     if (!isRegular) copied = copyChunks(chunks, copied);
     const item = list[n];
@@ -37,7 +36,7 @@ function joined(list) {
     else {
       if ($isObject(item)) copied = copyChunks(chunks, copied);
       chunks.push(`${item}`);
-      isRegular &&= $prelude.isRegularArray(list);
+      if ($isObject(item)) isRegular &&= $prelude.isRegularArray(list);
     }
     characters += (part ? part.isAscii : typeof chunks[n] === "string") ? chunks[n].length : NaN;
   }
@@ -78,12 +77,14 @@ function amendedBlob(real, part) {
         ...range.store.amendments(range.isSlice),
       ]
     : [];
-  return amended(real, mime.given, mime.given === mime.header, mime.isCustom, part.typeWasSet, part.facts, ...extent);
+  const type = [mime.given, mime.given === mime.header, mime.isCustom, part.typeWasSet];
+  if ($prelude.engine("amend", real, ...type, part.facts, ...extent)) range.store.real ??= real;
+  else if (range) range.store.isInMemory = true;
+  return real;
 }
 function realBlobOf(part) {
   const { range, name, lastModified } = part;
   const real = amendedBlob(range ? $inEngine("Bun.file")(range.store.target) : realBytesOf(part), part);
-  if (range) range.store.real ??= real;
   if (part.isFile) return constructInEngine(File, File, [[real], part.shownName ?? "", { lastModified }]);
   if (name !== undefined) real.name = name;
   return real;
@@ -96,15 +97,17 @@ function makeRealBlob() {
   return withOwnProperties(real, this);
 }
 /** Once the engine has a Blob of a file, it alone remembers the size. */
-const realFileOf = (blob, { range }) => range && !range.store.isEmbedded && $prelude.crossed(blob);
-function currentPartOf(o, wasWritten = false) {
+const realFileOf = (blob, { range }) =>
+  range && !range.store.isEmbedded && !range.store.isInMemory && $prelude.crossed(blob);
+function currentPartOf(o) {
   const part = storedPartOf(o);
   const real = part?.range && realFileOf(o, part);
-  return (real && part.range.follow(real, wasWritten), part);
+  return (real && part.range.follow(real), part);
 }
 /** The program writes to its file, so the size that was asked for is out of date. */
 function forgetSize(blob) {
-  currentPartOf(blob, true)?.range?.forgetSize();
+  const part = storedPartOf(blob);
+  part?.range?.forgetSize(realFileOf(blob, part));
 }
 
 const wholeNumber = x => Math.trunc(x) || 0;
@@ -160,8 +163,7 @@ class Blob {
     return require("./writes").unlink(this, ...args);
   }
   exists() {
-    if (realFileOf(this, this.#part)) return IN_ENGINE;
-    return Promise.resolve(this.#part.range?.exists() ?? true);
+    return Promise.resolve(this.#part.range?.exists(realFileOf(this, this.#part)) ?? true);
   }
   formData() {
     return require("./forms").formOfBlob(partOf(this));
@@ -189,8 +191,7 @@ class Blob {
   }
   get size() {
     const part = this.#part;
-    if (!part.range) return part.bytes.length;
-    return realFileOf(this, part) ? readInEngine("Blob", "size", this) : part.range.askForSize();
+    return part.range ? part.range.askForSize(realFileOf(this, part)) : part.bytes.length;
   }
   slice(start = undefined, end, type) {
     return blobOf(sliceOf(currentPartOf(this), start, end, type));

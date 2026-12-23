@@ -325,6 +325,8 @@ extern "C" fn Bun__StaticWeb__amend(
             list.apply_to_body(&*request)?;
         } else if let Some(blob) = value.as_class_ref::<Blob>() {
             list.apply_to_blob(&blob)?;
+            let data = blob.store().map(|store| &store.data);
+            return Ok(JSValue::from(matches!(data, Some(Data::File(_)))));
         } else if let Some(headers) = HeadersRef::cast(global, value) {
             let owner = list.at(0)?;
             if let Some(response) = owner.as_class_ref::<Response>() {
@@ -339,42 +341,35 @@ extern "C" fn Bun__StaticWeb__amend(
     })
 }
 
-/// The offset and the size of a Blob of a file, the mode and the size that its store has seen, and whether `other` has that store, with commas.
-/// `change` is true after a write to the Blob, null to measure the file, or the time that a read has seen.
+/// Asks or tells a Blob of a file what has been seen of that. `step` is one of `Seen` in bunfile.js.
 #[unsafe(no_mangle)]
-extern "C" fn Bun__StaticWeb__seenOfFile(
-    global: &JSGlobalObject,
-    value: JSValue,
-    change: JSValue,
-    other: JSValue,
-) -> JSValue {
+extern "C" fn Bun__StaticWeb__seenOfFile(value: JSValue, step: u8, argument: JSValue) -> f64 {
     let Some(blob) = value.as_class_ref::<Blob>() else {
-        return JSValue::UNDEFINED;
+        return 0.0;
     };
-    if change == JSValue::TRUE {
-        super::blob::forget_size_of_file(&blob);
-    }
     let Some(Data::File(file)) = blob.store().map(|store| &store.data) else {
-        return JSValue::UNDEFINED;
+        return 0.0;
     };
-    if change.is_null() {
-        super::blob::resolve_file_stat(file);
-    } else if let Some(time) = change.get_number() {
-        file.set_last_modified(time as u64);
+    let size = blob.size.get() as f64;
+    match step {
+        1 => super::blob::resolve_file_stat(file),
+        2 => file.set_last_modified(argument.get_number().unwrap_or(0.0) as u64),
+        3 => return file.max_size() as f64,
+        4 => return blob.offset.get() as f64,
+        5 => return size,
+        6 => {
+            let is_same = argument.as_class_ref::<Blob>().is_some_and(|other| {
+                matches!(other.store().map(|store| &store.data), Some(Data::File(it)) if core::ptr::eq(it, file))
+            });
+            return if is_same { size } else { -1.0 };
+        }
+        7 => {
+            super::blob::forget_size_of_file(&blob);
+            return 0.0;
+        }
+        _ => {}
     }
-    let is_same = other.as_class_ref::<Blob>().is_some_and(|other| {
-        matches!(other.store().map(|store| &store.data), Some(Data::File(it)) if core::ptr::eq(it, file))
-    });
-    let mode = file.seekable().map_or(0, |_| file.mode());
-    let (offset, size) = (blob.offset.get(), blob.size.get());
-    let text = format!(
-        "{offset},{size},{mode},{},{}",
-        file.max_size(),
-        u8::from(is_same)
-    );
-    bun_jsc::to_js_host_call(global, || {
-        bun_string_jsc::create_utf8_for_js(global, text.as_bytes())
-    })
+    file.seekable().map_or(0.0, |_| file.mode().into())
 }
 
 struct Amendments<'a> {

@@ -81,6 +81,7 @@ const Op = {
   TIMER: 32,
   SETTLED: 33,
   FRAMES: 70,
+  JOINT: 71,
   /** Which of the engine's classes an object would have, and what that would hold. */
   KIND: 50,
   CONTENTS: 51,
@@ -98,6 +99,8 @@ const Op = {
   /** The engine's code has changed a member of MIRRORED. Takes the object or its path, the key, and the fields of the change. */
   MIRROR: 60,
 };
+/** The steps of a joint collection, for Op.JOINT. */
+const Joint = { YOUNG: 0, FULL: 1, EXACT: 2, END: 3 };
 /**
  * Each tier has its own version of these objects, and a member that decides how to connect has to be the same in both.
  * A line has the paths of objects and then their keys. No keys stand for all.

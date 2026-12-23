@@ -103,10 +103,26 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
     expect(await resultOf("pauses.js", mode)).toBeLessThan(10);
   });
 
+  test.each(["open", "parts"] as const)("the cycles of a script go without a full collection, %s", async mode => {
+    const { long, sum } = await resultOf("script-pauses.js", mode);
+    expect(sum).toBe(8000 * 4950);
+    expect(long).toBeLessThan(5);
+  });
+
+  test.each(["open", "parts"] as const)("contexts that are used once go early, %s", async mode => {
+    expect(await resultOf("contexts.js", mode)).toBeLessThan(isASAN ? Infinity : 55);
+  });
+
   test("a WeakRef does not bring back what tracing has freed", async () => {
     const { cleared, ...rest } = await resultOf("targets.js", "parts");
     expect(rest).toMatchObject({ broken: 0, lost: 0 });
     expect(cleared).toBeGreaterThan(1000);
+  });
+
+  test.each(["closed", "open", "parts"] as const)("cycles do not each mark a large heap, %s", async mode => {
+    const { long, sum } = await resultOf("host-pauses.js", mode);
+    expect(sum).toBe(8000 * 4950);
+    expect(long).toBeLessThan(5);
   });
 
   test("the lists that tracing makes keep no cycles alive", async () => {

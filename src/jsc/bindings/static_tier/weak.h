@@ -52,12 +52,14 @@ struct Waiting {
 static struct Question {
   Hidden lists[4];
   WTF::Function<void(Marker&, std::span<Waiting>)> answer;
-  // For "answer": marks the values of all entries, whatever their keys.
-  WTF::Function<void()> hold_entries {};
+  // Called before anything is marked. Only a full collection hides the arrays.
+  WTF::Function<void(Marker&)> prepare {};
+  // For "answer", once it has marked something. Returns the entries that wait then.
+  WTF::Function<std::span<Waiting>()> go_on {};
 }* question;
 // The arrays of the two maps of objects that the bridge has exposed, and that of its handles. Only for the next question.
 static Hidden bridge_lists[3];
-static void ask(Question asked) { std::ranges::fill(bridge_lists, Hidden {}), question = &asked, collect(FULLY), question = nullptr; }
+static void ask(Question asked, u32 reason = FULLY) { std::ranges::fill(bridge_lists, Hidden {}), question = &asked, collect(reason), question = nullptr; }
 
 // A WeakRef in parts is a table with one key. These are pairs of such a table, if the last trace has found its key loose, and the node that decides on that.
 static VectorOf<R> loose_targets;
@@ -126,6 +128,7 @@ RARE void drop_symbol_entries(void) {
 
 static void hide_weak_lists(Marker& m) {
   if (question || symbol_search) m.idle_limit = 0;
+  if (question && question->prepare) question->prepare(m);
   if (m.is_young()) return;
   hidden_lists = { (Hidden*)Scratch::malloc(weak_lists.length * sizeof(Hidden)), weak_lists.length };
   for (u64 n = 0; n < weak_lists.length; n++) hidden_lists[n] = hide(m, weak_lists.items[n]);
@@ -199,13 +202,7 @@ static void settle_weakly(Marker& m) {
     for (Hidden h : question->lists) if (h.list) m.mark(h.list);
     m.finish();
     for (Hidden h : question->lists) if (h.list) LEN(R_P(h.list)) = h.length;
-    question->hold_entries = [&] {
-      List<Waiting> seen;
-      for (Hidden* h : unreached) m.mark(h->list);
-      for (; m.finish(), settle_entries(), waiting.size(); waiting.shrink(0))
-        for (Waiting w : waiting) w.each_value(mark), seen.append(w);
-      for (Waiting w : seen) waiting.append(w);
-    };
+    question->go_on = [&] { return m.finish(), settle_entries(), waiting.mutableSpan(); };
     question->answer(m, waiting.mutableSpan());
     for (Hidden h : question->lists) if (h.list) *m.top++ = h.list.word;
     m.finish(), settle_entries();
@@ -225,21 +222,6 @@ static void dyn_drop_unheld(P list) {
 static void weak_note_tables(P objects, P ids, P handles) {
   for (u32 n = 0; P map : { objects, ids }) bridge_lists[n++].list = HAS_PARTS ? +(R)FIELD(P_V(map), 0) : P_R(map);
   bridge_lists[2].list = P_R(handles);
-}
-// Takes ids and their objects. One that nothing else leads to cannot be sent again, so the engine's next collection may take its wrapper.
-static void dyn_hold_owned(P pairs) {
-  WTF::Vector<i64> held;
-  // The bridge settles before and after this. Only some of those have to be full collections too.
-  i64 credit = settling_work - full_work / 4;
-  ask({ { { P_R(pairs) }, bridge_lists[0], bridge_lists[1] }, [&](Marker& m, auto) {
-    // One of them may lead to another.
-    for (u32 n = 1; n < LEN(pairs); n += 2) if (m.is_dead(ELEMENT(pairs, n))) *m.top++ = word_for(ELEMENT(pairs, n));
-    // The engine may still have the key of a weak entry, or lead to its collection.
-    question->hold_entries();
-    for (u32 n = 0; n < LEN(pairs); n += 2) if (!m.is_dead(ELEMENT(pairs, n + 1))) held.append(V_i64(ELEMENT(pairs, n)));
-  } });
-  end_round(), settling_work = credit;
-  for (i64 id : held) wrapper_at(id);
 }
 static void each_reference(P o, auto visit) {
   auto each = [&](P at, u64 count) { for (u64 n = 0; n < count; n++) visit(UNTYPED(V, at + 8 * n)); };
@@ -287,11 +269,16 @@ struct LooseGraph {
     each_reference(R_P(p), [&](V v) __attribute__((always_inline)) { if (v - HEAP < UPPER_END - HEAP) visit(v); });
     if (UNLIKELY(entries.size())) for (Edge entry : std::ranges::equal_range(entries, p.word, {}, &Edge::from)) visit(address_for(entry.to));
   }
+  // The search gives up at a listed object that adds more references than this.
+  u64 most_references = INT64_MAX;
+  V too_large = 0;
   void find_objects(std::span<V> listed) {
     u64 references = 0;
     auto reach = [&](V v) { if (is_loose(v) && (references++, !has_bit(seen, v))) put_bit(seen, v, true), pending.append(v); };
     std::ranges::sort(entries, {}, &Edge::from);
-    for (V v : listed) for (reach(v); pending.size();) each_successor(pending.takeLast(), reach);
+    for (V v : listed)
+      for (u64 limit = (reach(v), references + most_references); pending.size();)
+        if (each_successor(pending.takeLast(), reach); references > limit) return void(too_large = v);
     u64 first = m.low / GRANULE / 64, end = page_top * PAGE / GRANULE / 64, count = 0;
     ranks = (u32*)Scratch::malloc(4 * (end - first)) - first;
     auto count_bits = [&](u64 from, u64 to) { for (u64 n = from; n < to; n++) if (seen[n]) ranks[n] = count, count += std::popcount(seen[n]); };

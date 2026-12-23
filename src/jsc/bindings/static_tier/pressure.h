@@ -104,7 +104,7 @@ RARE void park_hosts(void) {
   Hosts& hosts = BRIDGE.hosts;
   auto* global = defaultGlobalObject(BRIDGE.realm);
   u64 least = STRESSING ? 1 : std::max<u64>(1 << 14, engine_size() >> 11), count = 0;
-  if (hosts.indexed < least || BRIDGE.keeps_wrappers || BRIDGE.has_addresses || global->m_napiEnvs.size()) return;
+  if (hosts.indexed < least || BRIDGE.has_realms || BRIDGE.has_addresses || global->m_napiEnvs.size()) return;
   if (global->internalModuleRegistry()->internalField(InternalModuleRegistry::Field::BunFFI).get().isObject()) return;
   hosts.structures[0] = BRIDGE.realm->typedArrayStructure(JSC::TypeUint8, false), hosts.structures[1] = global->JSBufferSubclassStructure();
   if (!Hosts::look_alikes) Hosts::look_alikes = new JSC::JSUint8Array*[2 * Hosts::MAX_PARKED + 2] {};

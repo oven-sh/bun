@@ -1272,7 +1272,10 @@ A busy server gets several such pauses a second, so they are kept short: the pro
 A wrapper that an addon has tied something to stays as long as its object (`anchor_wrapper`).
 A buffer that static code gives to `ptr` of `bun:ffi` stays while the caller's frame does, as in Bun (`keep_addressed`). A frame that makes a tail call does not count. The latest megabyte of small ones stays until the turn ends (`keep_recent_bytes`), and the functions that lead to `ptr` [hold their variables](#held-variables). With `bun:ffi`, an object of the program that may lead to bytes is no value and is not on the stack, so that it keeps them.
 With `node:vm`, a wrapper may hold a whole context, so the growth of the heap of the engine forces a collection too.
-Any code but Bun's own may make wrappers weak keys, or give them private fields. Once the engine gets some (`note_source`), those that it has tied so stay in the same way (`anchor_tied`). If there are too many, all stay, which takes about 500 bytes for each live object that has crossed.
+Any code but Bun's own may make wrappers weak keys, or give them private fields. Once the engine gets some (`note_source`), those that it has tied so stay in the same way (`anchor_tied`). If there are too many, or with `node:vm`, only a **joint collection** takes wrappers (`joint.h`, `relieveJointly`).
+It marks the static heap without the tables, copies the paths among what is left into the engine's heap, and collects that. Either half may be young, and takes what is old for alive, so that short-lived cycles and contexts go without a look at a large heap.
+A wrapper stays with its static object only if a new one could be told from it: if it is a weak key, has private fields or can be called. A full trace that the growth of a heap has not forced takes up to three entries that lead to very much for alive.
+Any program, also a closed one, changes to joint collections once its tables keep growing next to a heap that takes about 10 ms to mark. The static half of a full one is not incremental.
 
 Static code runs its own jobs, ticks and timers until the first request that is more than an `ask`. From then on the engine runs the event loop, with an entry of its own for each static job, tick and timer.
 While it has no other microtasks, static jobs run one after another without a switch.
@@ -1290,7 +1293,7 @@ With the system library, the engine hears of less:
 - **Work that Bun does on another thread** is often done at once. Its callback is then a task (`soon`) that comes behind the next immediates. Unlike an immediate, it does not keep a loop going that has failed.
 - **A dispatch** whose target crosses in a listener is finished by the engine, from the next listener on (`finish_dispatch`).
 
-Once an open program uses `node:vm`, which native code reports before it makes a context or sets a time limit, three things change. A wrapper lives as long as its object, since a context is found by it. A timeout unwinds the static frames above it by failing their requests.
+Once an open program uses `node:vm`, which native code reports before it makes a context or sets a time limit, three things change. Wrappers are left to joint collections, since a context is found by one. A timeout unwinds the static frames above it by failing their requests.
 In the parts of a program that names `node:vm`, the limit of the stack is a variable, which loops check too. The engine raises it while it wants to terminate (`setStaticStackLimit`), and the program's handlers then pass the exception on. The runtime's calls of accessors and bound functions look at it too (`call_at_limit`).
 In open programs as well, so do the loops of built-ins over iterators, array-likes and sparse arrays (`stopIfLate`). They only stop 100,000 turns or 200 ms of CPU time later, since the system library uses them.
 And `BunStaticTierGuard.h` does a script's reads and stores in the script's own realm, so that the traps hand it nothing of the main one.

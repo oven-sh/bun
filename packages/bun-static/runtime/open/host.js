@@ -76,14 +76,6 @@ function followerOf(handle) {
   $push(listOnly((handle.$$followers ??= $any([]))), follower);
   return (engine("watch", handle), follower);
 }
-function holdOwned() {
-  "use shared";
-  "use rare";
-  const pairs = [];
-  $reserve(pairs, 2 * exposed.size);
-  for (const [id, o] of exposed) ($push(pairs, id), $push(pairs, o));
-  (noteTables(), $c_dyn_hold_owned(pairs));
-}
 /** For `mirror` in engine.js. */
 function traceTables() {
   "use shared";
@@ -399,7 +391,7 @@ const callForEngine = (f, self, values) =>
 function serveObject(request, o, values) {
   "use shared";
   const [, name, value] = values;
-  if (request === Op.TRACE) return o ? holdOwned() : traceTables();
+  if (request === Op.TRACE) return traceTables();
   if (request === Op.MIRROR) return o === "env" ? takeVariable(textOnly(name), value) : takeChange(o, values);
 
   if (!$is(o, "object")) return cannot("this request of the engine");

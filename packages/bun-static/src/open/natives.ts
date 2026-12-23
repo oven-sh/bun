@@ -107,7 +107,6 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_is_constructor: pure("v", BOOLEAN),
   dyn_apply: runs("fvav", ANY),
   dyn_evaluate: runs("aavv", ANY),
-  dyn_hold_owned: runs("a", VOID),
   dyn_may_evaluate: pure("", BOOLEAN),
   dyn_is_atom: pure("v", BOOLEAN),
   dyn_is_sloppy_text: pure("v", BOOLEAN),

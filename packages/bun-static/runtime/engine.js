@@ -202,7 +202,7 @@ function bridge(roots, units, open) {
     if (binding.isDeep()) throw new RangeError("Maximum call stack size exceeded.");
     nameAll();
     hasRealms = true;
-    if (open) binding.expectCode(true);
+    if (open) (binding.expectCode(true), binding.allowScripts(ALLOWANCE));
     binding.expectRealms();
   }
   /** A session waits for the handshake only of a TLSSocket, and the system library has a class of its own. */
@@ -500,7 +500,7 @@ function bridge(roots, units, open) {
     return 64 * count;
   }
   const { nanoseconds } = Bun;
-  /** Whether a wrapper stays as long as its object. Never in a closed program. */
+  /** Whether only `relieveJointly` takes wrappers. */
   const { keepsWrappers } = binding;
   /** When the program will have run for long enough to pay for the last full or early collection. */
   let paidAt = 0;
@@ -558,46 +558,72 @@ function bridge(roots, units, open) {
   }
   /** Signs that the heap grows for other reasons: wrappers were dropped on the way, or collecting it has freed little. */
   let doubts = 0;
-  /** Looking for wrappers whose objects have no other owner is put off this often, once it has found few. */
-  let pauses = 0;
-  /** Each goes through a whole heap, so the program goes on a little between them. */
-  let stepsLeft = 0;
-  function relieveFurther() {
-    if (--stepsLeft) return (collectBoth(false), weight() + ALLOWANCE / 32);
-    (binding.sweep(), request(Op.SWEEP, true));
-    return 1.25 * weight() + ALLOWANCE;
+  /** About the bytes of the engine and the tables, after the last collection that was full there, and the last that was full in both heaps. */
+  let [afterFull, afterWhole] = [0, 0];
+  /** A full collection of the engine alone has freed little, so this many are full in both. */
+  let wholesLeft = 0;
+  let [youngTime, jointLimit] = [0, 0];
+  const jointSize = () => binding.survivingSize() + lastingWeight / 4;
+  /** See joint.h. Returns the weight at which to do this again. */
+  function relieveJointly(atOnce) {
+    if (isSweepNext && !atOnce) return ((isSweepNext = false), binding.sweep(), jointLimit);
+    const [start, before, work] = [nanoseconds(), jointSize(), binding.markingWork()];
+    if (!jointLimit) afterFull = afterWhole = binding.survivingSize();
+    const takesWhole = wholesLeft > 0 || afterFull + 8 * (afterFull - afterWhole) > work;
+    // The engine's own collections make wrappers old.
+    const hasOldWrappers = lastingWeight > 6 * afterFull + work / 4;
+    const isFull = atOnce || hasOldWrappers || before > 1.5 * afterFull + ALLOWANCE + (takesWhole ? work / 16 : 0);
+    const isWhole = atOnce || (isFull && takesWhole);
+    request(Op.JOINT, atOnce ? Joint.EXACT : isWhole ? Joint.FULL : Joint.YOUNG);
+    const looseBytes = binding.collectJointly(isFull, atOnce);
+    if (atOnce) binding.sweep();
+    const heapBytes = 32768 * request(Op.JOINT, Joint.END);
+    // The next limit of the static heap must not count what has been let go of.
+    if (atOnce) request(Op.SWEEP, 8 * looseBytes > heapBytes);
+    [lastingWeight, fullLimit, isSweepNext] = [weight(), ALLOWANCE, isFull && !atOnce];
+    const after = jointSize();
+    if (isWhole) ((afterWhole = after), wholesLeft--);
+    else if (isFull && 4 * (before - after) < before - afterFull) wholesLeft = 8;
+    if (isFull) afterFull = after;
+    // Even a young collection reads each weak table, and all of a dictionary that has changed. A single slow one must not raise the peak.
+    const took = isFull ? youngTime : nanoseconds() - start;
+    const allowance = ALLOWANCE / 2 + lastingWeight / 8 + (took < youngTime ? took : youngTime) / 3;
+    youngTime = took;
+    binding.allowScripts(2 * allowance);
+    jointLimit = lastingWeight + allowance;
+    return isSweepNext ? lastingWeight + ALLOWANCE / 32 : jointLimit;
   }
   /** Returns the weight at which to do this again. */
   function relieve(hasHeapGrown) {
-    if (stepsLeft && !hasHeapGrown && fullLimit > 0) return relieveFurther();
-    stepsLeft = 0;
+    // The limit is 0 if the program has asked for it.
+    if (keepsWrappers()) return relieveJointly(hasHeapGrown || !fullLimit);
     const [pagesBefore, before] = [request(Op.SWEEP), weight()];
     // A single new weak key may be why it has grown, and only `collectBoth` takes one that has survived a collection.
     const mayHaveKeys = hasHeapGrown && binding.anchorTied();
     const hasKeys = mayHaveKeys && before !== lastingWeight;
-    // Looking takes a full collection of the static heap. The limit is 0 if the program has asked for one.
-    const canWait = !hasHeapGrown && fullLimit > 0;
-    if (keepsWrappers() && pauses <= 0 && canWait && before < 2048 * pagesBefore) return 4096 * pagesBefore;
-    const looks = keepsWrappers() && !hasKeys && pauses-- <= 0;
-    if (looks) (request(Op.TRACE, true), collect(false));
-    else if (!keepsWrappers() && !mayHaveKeys) collect(hasHeapGrown);
+    if (!mayHaveKeys) collect(hasHeapGrown);
     const pages = request(Op.SWEEP);
-    if (looks && weight() > before - (before - lastingWeight) / 4) pauses = 16;
+    // Each of the collections to come would mark all of a large heap.
+    if (!hasHeapGrown && fullLimit && weight() > fullLimit && binding.markingWork() > LONG_MARKING) {
+      (binding.watchSources(copyIds, originals, times, decorations), binding.keepWrappers());
+      return ((isSweepNext = false), relieveJointly(false));
+    }
     // A few dozen new objects in the tables may be why the heap has grown.
     // A heavy one that has gone since the last time would hide thousands.
     const mayHideSome = hasHeapGrown && weight() < lastingWeight - ALLOWANCE / 128;
     if (hasKeys || mayHideSome || weight() > (hasHeapGrown ? lastingWeight + ALLOWANCE / 128 : fullLimit)) {
-      if (keepsWrappers() && canWait) return ((stepsLeft = 2), looks ? weight() + ALLOWANCE / 32 : relieveFurther());
       collectBoth(true);
     } else if (hasHeapGrown && 8 * pages > 5 * pagesBefore && weight() < before - ALLOWANCE / 128) {
       // Otherwise the cycles that wrappers have held would count for the next limit.
       doubts = doubts > 1 || request(Op.SWEEP, true) ? 0 : 2;
     }
     if (!hasHeapGrown) doubts++;
-    return 1.25 * weight() + ALLOWANCE + (looks ? 4096 * pages : 0);
+    return 1.25 * weight() + ALLOWANCE;
   }
   const EARLY_ALLOWANCE = 3 << 19;
   const SMALL_HEAPS = 64 << 20;
+  /** About ten milliseconds. */
+  const LONG_MARKING = 24 << 20;
   let reliefLimit = ALLOWANCE;
   let lastWait = 0;
   /** The last young collection has left enough for a full one. */
@@ -613,7 +639,9 @@ function bridge(roots, units, open) {
   function pace(hasHeapGrown, sizeOfHeaps, haveSurvivorsGrown) {
     beforeCollection();
     // See relieve_both in static_tier/pressure.h.
-    if (sizeOfHeaps === undefined) return (request(Op.SWEEP), (fullLimit = 0), collectBoth(true));
+    if (sizeOfHeaps === undefined)
+      return (request(Op.SWEEP), (fullLimit = 0), keepsWrappers() ? relieveJointly(true) : collectBoth(true));
+    if (keepsWrappers()) return haveSurvivorsGrown && !hasHeapGrown ? jointLimit || reliefLimit : relieve(hasHeapGrown);
     // The heap of the engine may be held by a few light cycles.
     if (haveSurvivorsGrown && !keepsWrappers() && sweepsLittle(sizeOfHeaps)) {
       (collectBoth(true, true), (isFullNext = isSweepNext = false));

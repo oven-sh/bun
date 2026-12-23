@@ -130,8 +130,16 @@ struct Bridge {
   // Nothing holds it, so it tells that the collector has run.
   JSC::Weak<JSObject> sentinel;
   // The engine may have a wrapper as a weak key, so one that was sent stays until the turn ends or `collect` runs.
-  // A context of node:vm is found by such a key. So with several realms, a wrapper stays as long as its object.
   WTF::Vector<JSC::Strong<JSObject>> recently_sent;
+  // See joint.h. The ids of the wrappers that have been made since its last collection.
+  struct Joint* joint { nullptr };
+  WTF::Vector<i32> young_wrappers;
+  // How many of "collected" the program may release at this message.
+  i64 releases_left { INT64_MAX };
+  // The turn that has replied with its last trace. That says nothing about a later one.
+  u64 traced_in { 0 };
+  // See expect_realms.
+  u64 scripts { 0 }, script_limit { 0 };
   // See `host_stops_loop`.
   u64 late_turns { 0 };
   // See `program_has_room`.
@@ -233,6 +241,8 @@ static B allows_timeouts;
 static void host_allow_timeouts(void) { allows_timeouts = true; }
 static void expect_realms(B has_timeout) {
   if (B refuses = has_timeout && !allows_timeouts; refuses || !BRIDGE.has_realms) call_part(PART(ExpectRealms), { JSC::jsBoolean(refuses) });
+  // A wrapper may hold a whole context, which would get old in the engine's next collection. So a joint one comes first.
+  if (BRIDGE.keeps_wrappers && ++BRIDGE.scripts > 3 && BRIDGE.limit != UINT64_MAX && BRIDGE.realm->vm().heap.totalBytesAllocated() > BRIDGE.script_limit) BRIDGE.limit = 0;
 }
 
 // Tables
@@ -336,8 +346,10 @@ static i64 each_weak_key(auto visit, i64 most = MAX_WEAK_KEYS) {
   });
   return most - left;
 }
+// A private field changes the structure. That of an error has changed once from the start.
+INLINE B has_changed(JSC::Structure* s) { return s->didTransition() && s->previousID() != BRIDGE.error_structure; }
 // Code may tie something to a wrapper, as a weak key or as the private field of a subclass. Once there is any but Bun's own, all wrappers are held between the bridge's own collections.
-// This comes before each of those, so that it only takes the others. If they cannot be told apart cheaply, all stay as long as their objects.
+// This comes before each of those, so that it only takes the others. If they cannot be told apart cheaply, joint.h takes over.
 RARE void anchor_tied(void) {
   if (!BRIDGE.may_tie || BRIDGE.keeps_wrappers) return;
   i64 before = BRIDGE.anchored.size();
@@ -364,10 +376,8 @@ RARE void anchor_tied(void) {
     auto* url = dynamicDowncast<JSURL>(o);
     return url ? url->m_searchParams && (has_queries || !link_query(url->m_searchParams.get(), url)) : !o->inherits<JSURLSearchParams>();
   };
-  // A private field changes the structure. That of an error has changed once from the start.
-  auto has_changed = [](JSC::Structure* s) { return s->didTransition() && s->previousID() != BRIDGE.error_structure; };
   for (auto& entry : BRIDGE.wrappers.values()) if (JSObject* o = entry.object.get(); o && (may_own_key(o, o->type()) || has_changed(o->structure()))) anchor_wrapper(o);
-  // Only a full collection takes an anchored one. If that is over a quarter of them, "dyn_hold_owned" costs less.
+  // Only a full collection takes an anchored one. If that is over a quarter of them, joint collections cost less.
   // It also does if many keys are read for each few new wrappers, as when those are heavy.
   BRIDGE.anchor_credit = std::min(BRIDGE.anchor_credit - 4 * (BRIDGE.anchored.size() - before) - keys / 32, ANCHOR_CREDIT);
   BRIDGE.keeps_wrappers = keys > MAX_WEAK_KEYS || BRIDGE.anchor_credit < 0;
@@ -403,6 +413,10 @@ RARE void find_collected(void) {
 }
 // See weak.h.
 static void drop_loose_targets(std::span<const u8> is_alive);
+// See joint.h.
+static u64 collect_jointly(B is_full, B at_once);
+static i64 marking_work(void);
+OUTLINE B provokes_joint(void);
 // See webassembly.h.
 struct Marker;
 namespace WebAssembly {
@@ -740,7 +754,8 @@ struct Message {
     JSC::Weak<JSObject> weak(o);
     auto& entry = BRIDGE.wrappers.add(table_key(id), Bridge::Wrapper {}).iterator->value;
     BRIDGE.weight += weight - entry.weight, BRIDGE.anchor_credit++;
-    return hold_wrapper(entry = { WTF::move(weak), weight, 0, false }), entry.is_new = true, o;
+    if (UNLIKELY(BRIDGE.joint)) BRIDGE.young_wrappers.append(id);
+    return hold_wrapper(entry = { WTF::move(weak), weight, 0 });
   }
 };
 // The first value is the name of the operation.
@@ -773,7 +788,7 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
   if (UNLIKELY(BRIDGE.addressed.size())) drop_addressed((u64)programStack);
   if (UNLIKELY(BRIDGE.dropped_bytes > 16 << 20) && !(flags & IS_QUESTION) && !BRIDGE.start) free_released();
   if (UNLIKELY(BRIDGE.may_have_lost_symbols) && !(flags & IS_QUESTION) && !BRIDGE.start) unpair_lost_symbols();
-  if (UNLIKELY(!BRIDGE.sentinel)) find_collected();
+  if (UNLIKELY(!BRIDGE.sentinel) && !BRIDGE.joint) find_collected();
   if (std::exchange(BRIDGE.has_promises, false)) {
     call_part(PART(Follow), {});
     RETURN_IF_EXCEPTION(scope, );
@@ -783,7 +798,8 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
   if (UNLIKELY(is_engine_pressed) && !(flags & IS_QUESTION)) RELEASE_AND_RETURN(scope, relieve_both());
   B has_grown = pages_in_use() > BRIDGE.page_limit || ((BRIDGE.keeps_wrappers || BRIDGE.may_tie) && BRIDGE.page_limit != UINT64_MAX && has_engine_grown());
   B has_survivors = have_survivors_grown() && BRIDGE.page_limit != UINT64_MAX;
-  if (LIKELY(BRIDGE.weight <= BRIDGE.limit && !has_grown && !has_survivors) || flags & IS_QUESTION || BRIDGE.start) return;
+  if (UNLIKELY(BRIDGE.keeps_wrappers) && BRIDGE.limit != UINT64_MAX && provokes_joint()) BRIDGE.limit = 0;
+  if (LIKELY(BRIDGE.weight <= BRIDGE.limit && !has_grown && !has_survivors) || flags & IS_QUESTION || BRIDGE.start || BRIDGE.traced_in == BRIDGE.turns) return;
   u64 next = 2 * std::exchange(BRIDGE.limit, UINT64_MAX);
   u64 page_limit = std::exchange(BRIDGE.page_limit, UINT64_MAX);
   JSValue limit = call_part(PART(Relieve), { JSC::jsBoolean(has_grown), JSC::jsNumber(engine_size() + pages_in_use() * PAGE), JSC::jsBoolean(has_survivors) });
@@ -1072,7 +1088,7 @@ RARE void report_watched(void) {
 }
 // Before the program goes on, it hears what other code has done to the members of MIRRORED in protocol.js.
 INLINE void check_watched(void) {
-  if (UNLIKELY(BRIDGE.may_tie || BRIDGE.keeps_wrappers) && !BRIDGE.start && UNLIKELY(differs(BRIDGE.watched))) report_watched();
+  if (UNLIKELY(BRIDGE.may_tie) && !BRIDGE.start && UNLIKELY(differs(BRIDGE.watched))) report_watched();
 }
 // A request runs below the call of `request` that the engine waits in, and a reply ends that call. Returns the stack to go on with.
 static void* serve(void) {
@@ -1432,7 +1448,7 @@ BINDING(wasmMemory) { return real_wasm_memory(realm, ARGUMENT(0).asNumber()); }
 BINDING(expectRealms) { return JSC::AOT::setStaticStackLimit(realm->vm(), state.stack_limit), BRIDGE.has_realms = true, StaticTierGuard::install(realm->vm(), realm, PART(Traps), PART(Inherited)), JSC::jsUndefined(); }
 BINDING(countReparenting) { return JSC::jsNumber(++StaticTierGuard::reparentings); }
 // See anchor_tied.
-OUTLINE void note_source(void) { if (!BRIDGE.keeps_wrappers && !std::exchange(BRIDGE.may_tie, true)) hold_all(); }
+OUTLINE void note_source(void) { if (!std::exchange(BRIDGE.may_tie, true) && !BRIDGE.keeps_wrappers) hold_all(); }
 // Takes an object with a static id. False if that is no wrapper.
 BINDING(anchorWrapper) {
   JSObject* o = JSC::asObject(ARGUMENT(0));
@@ -1455,10 +1471,17 @@ BINDING(watchObject) {
   for (u32 n = 1; n < frame->argumentCount(); n++) it.names.append(JSC::Identifier::fromString(realm->vm(), JSC::asString(ARGUMENT(n))->tryGetValue().data));
   return watch_object(it), BRIDGE.watched_objects.append(std::move(it)), join_watched(), JSC::jsUndefined();
 }
-BINDING(hasOtherCode) { return JSC::jsBoolean(BRIDGE.may_tie || BRIDGE.keeps_wrappers); }
+BINDING(hasOtherCode) { return JSC::jsBoolean(BRIDGE.may_tie); }
 BINDING(keepsWrappers) { return JSC::jsBoolean(BRIDGE.keeps_wrappers); }
 BINDING(watchReal) { return watch_real(JSC::asObject(ARGUMENT(0)), BRIDGE.hosts.id_of(JSC::asObject(ARGUMENT(0)))), JSC::jsUndefined(); }
-// Takes whether all wrappers have to stay.
+// Takes whether the engine has to look at old objects too, and whether the program has to release all at once. Returns how many static bytes only the tables had.
+BINDING(collectJointly) { return JSC::jsNumber(collect_jointly(ARGUMENT(0).isTrue(), ARGUMENT(1).isTrue())); }
+BINDING(keepWrappers) { return BRIDGE.keeps_wrappers = true, hold_all(), JSC::jsUndefined(); }
+BINDING(markingWork) { return JSC::jsNumber(marking_work()); }
+BINDING(survivingSize) { return JSC::jsNumber(realm->vm().heap.sizeAfterLastCollection()); }
+// Takes the bytes that the engine may allocate until a new context leads to a joint collection.
+BINDING(allowScripts) { return BRIDGE.scripts = 0, BRIDGE.script_limit = realm->vm().heap.totalBytesAllocated() + ARGUMENT(0).asNumber(), JSC::jsUndefined(); }
+// Takes whether only joint collections may take wrappers.
 BINDING(expectCode) {
   note_source();
   if (BRIDGE.runs_code = true; ARGUMENT(0).isTrue() && !std::exchange(BRIDGE.keeps_wrappers, true)) hold_all();
@@ -1582,6 +1605,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(observe) X(watchObject) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
   X(claimInput) X(lendInput) X(handleOfStream) X(continueStream)
   X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(removeAbortAlgorithm) X(addTask)
+  X(collectJointly) X(keepWrappers) X(markingWork) X(survivingSize) X(allowScripts)
 #undef X
   return binding;
 }
@@ -1622,6 +1646,7 @@ static P host_take_text(void) { return take_item().pointer; }
 // The id of an object that has no wrapper any more, or 0. A message that is still being read may be about to make a new one.
 static i64 host_collected(void) {
   while (UNLIKELY(BRIDGE.collected.size()) && !BRIDGE.start) {
+    if (BRIDGE.releases_left-- <= 0) return BRIDGE.releases_left = 16, 0;
     u64 key = BRIDGE.collected.takeLast();
     if (auto found = BRIDGE.wrappers.find(key); found != BRIDGE.wrappers.end() && !found->value.object)
       return BRIDGE.weight -= found->value.weight, BRIDGE.wrappers.remove(found), (i32)(key - 1);

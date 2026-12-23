@@ -459,6 +459,23 @@ function settleLargeHeap() {
   lastSettling = $min(500 * ($c_sys_clock(1) - start), $c_dyn_used_pages()) | 0;
   return $min(before, lastSettling);
 }
+/** The static half of a joint collection. */
+function traceJointly(extent) {
+  "use shared";
+  "use rare";
+  let at = (noteTables(), $c_dyn_trace_tables(extent));
+  while (!__inParts && at >= 0) at = $c_dyn_name_loose(numberOnly($at(exposed.$$keys, at)) | 0);
+}
+function releaseDeadHandles() {
+  "use shared";
+  "use rare";
+  for (let id; (id = $c_dyn_dead_handle());)
+    if (handles[id] !== undefined && $c_host_release(id, 0)) ($put(handles, id, undefined), handleCount--);
+  // A sweep would only make the next ones old.
+  sweepAt = fullSweepAt = $max(fullSweepAt, handleCount + 65536);
+  $truncate(youngIds, 0);
+  return $c_dyn_used_pages();
+}
 
 // Requests to the engine
 
@@ -528,7 +545,8 @@ function awaitEngine() {
         continue;
       }
       // Nothing may cross in the middle of a collection.
-      if (request !== Op.TRACE && request !== Op.SWEEP && !isOwnTask(request)) (takeContext(), (hasContext = true));
+      if (request !== Op.TRACE && request !== Op.SWEEP && request !== Op.JOINT && !isOwnTask(request))
+        (takeContext(), (hasContext = true));
       result = sendable(__open && isOwnTask(request) ? serveOwnTask(request, values) : serve(request, values));
       if (hasContext) giveContext();
       $c_host_text(replyName);
@@ -813,6 +831,8 @@ function serve(request, values) {
       return void (name
         ? timersInEngine.get(numberOnly(o) | 0)?.$$cancel()
         : timersInEngine.get(numberOnly(o) | 0)?.$$fire());
+    case Op.JOINT:
+      return o === Joint.END ? releaseDeadHandles() : traceJointly(numberOnly(o) & 3);
     case Op.SWEEP:
       // What was let go of would be traced again.
       return o ? collectsMuch() : usedPages();

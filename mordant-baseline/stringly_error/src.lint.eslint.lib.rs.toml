@@ -1,2 +1,0 @@
-[bun_lint_eslint]
-"stringly_error:src/lint/eslint/lib.rs" = 1

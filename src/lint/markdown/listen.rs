@@ -29,7 +29,7 @@
 
 use crate::document::{Document, Loc, Node, OutOfRange};
 use bun_format::markdown::ast::Kind;
-use bun_lint::context::Cx;
+use bun_lint::context::{Cx, RuleError};
 use bun_lint::rule::{Message, Rule, When};
 use bun_lint::span::{Position, Span};
 
@@ -284,15 +284,6 @@ fn submit<'a, 'c>(
     }
 }
 
-#[cold]
-#[inline(never)]
-fn out_of_range(error: &OutOfRange) -> String {
-    format!(
-        "Index out of range (requested index {}, but source text has length {}).",
-        error.index, error.length
-    )
-}
-
 /// Walks the tree in ESLint's order and calls `rule` for every node that one of its selectors matches.
 pub(crate) fn walk<'c, R>(rule: &'c R, cx: &'c Cx<'_, R>)
 where
@@ -311,7 +302,7 @@ trait Calls<'c, 'a> {
         context: &mut Context<'c>,
     ) -> Result<(), OutOfRange>;
     fn report(&self, span: Span, message: &'static Message) -> bun_lint::context::Report<'a>;
-    fn throw(&self, at: Span, message: String);
+    fn throw(&self, at: Span, error: RuleError);
 }
 
 struct Walked<'c, 'a, R: Listens + Rule> {
@@ -334,8 +325,8 @@ impl<'c, 'a, R: Listens + Rule> Calls<'c, 'a> for Walked<'c, 'a, R> {
         self.cx.report(span, message)
     }
 
-    fn throw(&self, at: Span, message: String) {
-        self.cx.throw(at, "RangeError", message);
+    fn throw(&self, at: Span, error: RuleError) {
+        self.cx.throw(at, error);
     }
 }
 
@@ -386,8 +377,8 @@ fn walk_for<'c>(document: &'c Document<'c>, listeners: &[Listener], rule: &mut d
                     (phase, listener.is_complex_selector),
                 );
             }
-            if let Err(error) = thrown {
-                rule.throw(node.span(), out_of_range(&error));
+            if let Err(OutOfRange { index, length }) = thrown {
+                rule.throw(node.span(), RuleError::IndexOutOfRange { index, length });
                 return false;
             }
         }

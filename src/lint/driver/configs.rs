@@ -603,7 +603,7 @@ impl OxlintConfigError {
         const NO_PATHS: &[u8] = b" (strings/paths are not supported).";
         let parts: &[&[u8]] = match self {
             OxlintConfigError::Json(error) => &[&error.message(path)],
-            OxlintConfigError::Invalid(error) => &[&error.message],
+            OxlintConfigError::Invalid(error) => &[&error.message()],
             OxlintConfigError::NotObject => &[
                 b"Failed to parse oxlint config ",
                 path,
@@ -2175,13 +2175,7 @@ impl<'l> Loader<'l> {
 
     /// Adds where the mistake is to `error`. That's `file` (the config file), bunfig.toml or `--rule`.
     pub(crate) fn prefix_with_source(&self, file: Option<&[u8]>, error: ConfigError) -> Fatal {
-        let why = &error.message[..];
-        // ESLint 9's wording first, then ESLint 8's.
-        let is_about = |id: &[u8]| {
-            let mentions = |before: &[u8]| strings::contains(why, &[before, id, b"\""].concat());
-            mentions(b"Key \"rules\": Key \"")
-                || why.starts_with(b"CLIOptions") && mentions(b"Configuration for rule \"")
-        };
+        let is_about = |id: &[u8]| error.rule() == Some(id);
         let rule = self.options.rule.iter().position(|it| is_about(&it.0));
         let mut override_rules = self.options.overrides.iter().flat_map(|it| &it.rules);
         let locations = &self.options.bunfig_rules;

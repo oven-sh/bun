@@ -1,2 +1,2 @@
 [bun_lint]
-"stringly_error:src/lint/linter/config/eslintrc.rs" = 10
+"stringly_error:src/lint/linter/config/eslintrc.rs" = 1

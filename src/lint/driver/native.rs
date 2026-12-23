@@ -12,11 +12,12 @@ use bun_lint::js_plugin::{Plugin as JsPlugin, PluginError};
 use bun_lint::json::object;
 use bun_lint::language::Tool;
 use bun_lint::linter::{
-    EntryPart, Missing, NamedPlugin, OptionMistake, Registry, RuleId, Step, mistake_in_options,
-    oxlint_category, parse_rule_id, severity_of, write_json,
+    EntryPart, InvalidOptions, Missing, NamedPlugin, OptionMistake, Registry, RuleId, Step,
+    mistake_in_options, oxlint_category, parse_rule_id, severity_of, write_json,
 };
 use bun_lint::options::Json;
-use bun_lint::rule::{Frameworks, Meta, Plugin};
+use bun_lint::rule::{Frameworks, Meta, OptionsError, Plugin};
+use std::sync::Arc;
 
 /// An invalid rule setting, or a plugin that can't be used.
 #[derive(Clone)]
@@ -52,11 +53,11 @@ pub(crate) enum Problem {
     InvalidOption(OptionMistake),
     PluginSchemaRejects {
         id: Vec<u8>,
-        lines: Vec<u8>,
+        why: InvalidOptions,
     },
     RuleThrows {
         id: Vec<u8>,
-        thrown: Vec<u8>,
+        thrown: Arc<OptionsError>,
     },
     /// `file` is relative to the working directory.
     WildcardWithOtherConfig {
@@ -143,15 +144,15 @@ impl Problem {
                 b"/*\"?",
             ],
             Problem::InvalidSeverity { id, value } => &[&invalid_severity(id, value)],
-            Problem::InvalidOption(mistake) => &[&mistake.message],
-            Problem::PluginSchemaRejects { id, lines } => &[
+            Problem::InvalidOption(mistake) => &[&mistake.message()],
+            Problem::PluginSchemaRejects { id, why } => &[
                 b"Invalid options for ",
                 id,
                 b"\n",
                 // ESLint indents with tabs.
-                &strings::replace_owned(strings::trim(lines, b"\n"), b"\t", b"  "),
+                &strings::replace_owned(strings::trim(&why.message(), b"\n"), b"\t", b"  "),
             ],
-            Problem::RuleThrows { id, thrown } => &[b"Invalid options for ", id, b"\n  ", thrown],
+            Problem::RuleThrows { id, thrown } => &[b"Invalid options for ", id, b"\n  ", &thrown.message()],
             Problem::WildcardWithOtherConfig { id, flavor, file } => &[
                 b"\"",
                 id,
@@ -506,10 +507,10 @@ fn check(
                 Some(Severity::Off) => continue,
                 Some(_) => match rule.validate(given) {
                     Ok(()) => continue,
-                    Err(lines) => {
+                    Err(why) => {
                         let id = id.clone();
                         return Err(Mistake {
-                            problem: Problem::PluginSchemaRejects { id, lines },
+                            problem: Problem::PluginSchemaRejects { id, why },
                             at: rule_location
                                 .map(|it| it.offsets.find(&[Step::Index(1)], EntryPart::Value)),
                         });
@@ -563,7 +564,7 @@ fn check(
         }
         // Some errors get past the schema, like an invalid selector or regular expression.
         if let Some(Err(thrown)) = entry.map(|it| linter.validate(it, given)) {
-            let id = id.clone();
+            let (id, thrown) = (id.clone(), Arc::new(thrown));
             return Err(Mistake {
                 problem: Problem::RuleThrows { id, thrown },
                 at: rule_location.map(|it| it.offsets.find(&[Step::Index(1)], EntryPart::Value)),

@@ -1,8 +1,8 @@
 //! Compares a test case's recorded ESLint output with what's reported now.
 
-use bstr::BString;
+use bstr::{BStr, BString};
 use bun_lint::fix::{Fix, SuggestionKind};
-use bun_lint::linter::{LintMessage, RuleId, Suggestion, Utf16Offsets};
+use bun_lint::linter::{ConfigError, LintMessage, RuleId, Suggestion, Utf16Offsets};
 use bun_lint::options::Json;
 use bun_lint::runner::RuleEntry;
 use bun_lint::utils::sort;
@@ -226,7 +226,7 @@ fn in_order(messages: &[Reported]) -> Vec<&Reported> {
 
 /// Why a case fails.
 pub enum Problem {
-    OptionsRefused(BString),
+    OptionsRefused(ConfigError),
     NotInProgram,
     ParseErrors,
     MessagesDiffer {
@@ -268,7 +268,7 @@ impl Problem {
 
     pub fn details(&self) -> String {
         match self {
-            Problem::OptionsRefused(error) => format!("  {error}"),
+            Problem::OptionsRefused(error) => format!("  {}", BStr::new(&error.message())),
             Problem::NotInProgram | Problem::ParseErrors => String::new(),
             Problem::MessagesDiffer { expected, actual } => {
                 let (expected, actual) = (in_order(expected), in_order(actual));

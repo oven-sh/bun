@@ -1,2 +1,0 @@
-[bun_lint_plugins]
-"stringly_error:src/lint/plugins/rules/bun_no_restricted_text.rs" = 1

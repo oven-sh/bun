@@ -10,9 +10,11 @@
 #[path = "oxlint_categories.rs"]
 mod categories;
 
-use super::flat::{ConfigError, Reader};
+use super::error::ConfigError;
+use super::flat::Reader;
 use super::ignore_lines::IgnoreLines;
 use super::merge::RuleSetting;
+use super::oxlint_options::SerdeError;
 use super::{Config, ConfigObject, GlobalIgnores, Pattern, oxlint_options, presets, shape};
 use crate::context::Severity;
 use crate::fix::SuggestionKind;
@@ -528,7 +530,7 @@ impl Rc<'_, '_> {
     }
 
     /// Rejects the options in `rules` (as written) that an oxlint rule doesn't accept. oxlint reports all the errors
-    /// together, sorted by text, even for a rule that's off.
+    /// together, even for a rule that's off.
     ///
     /// `plugins` are the plugins that are on here. oxlint doesn't check the options of another plugin's rule, going by
     /// the name as written: with `"plugins": []` it skips `@typescript-eslint/no-unused-vars` but checks
@@ -539,7 +541,7 @@ impl Rc<'_, '_> {
         plugins: &[Vec<u8>],
     ) -> Result<(), ConfigError> {
         let js_plugins = &self.reader.js_plugins;
-        let mut refusals: Vec<Vec<u8>> = Vec::new();
+        let mut refusals = Vec::new();
         for &(id, setting) in rules {
             if find_js_rule(js_plugins, id).is_some() {
                 continue;
@@ -559,24 +561,13 @@ impl Rc<'_, '_> {
                 && is_in_oxlint(&plugin, name, &key)
                 && let Some(why) = oxlint_options::options_error(&key, options.unwrap_or_default())
             {
-                let start: &[u8] = b"Invalid configuration for rule `";
-                let name = parse_rule_id(&key).1;
-                refusals.push(match &*plugin {
-                    b"eslint" => [start, name, b"`:\n", &why].concat(),
-                    b"jsx-a11y" => [start, b"jsx_a11y/", name, b"`:\n", &why].concat(),
-                    b"react-perf" => [start, b"react_perf/", name, b"`:\n", &why].concat(),
-                    plugin => [start, plugin, b"/", name, b"`:\n", &why].concat(),
-                });
+                refusals.push((plugin[..].into(), parse_rule_id(&key).1.into(), why));
             }
         }
         if refusals.is_empty() {
             return Ok(());
         }
-        crate::utils::sort::sort(&mut refusals);
-        refusals.dedup();
-        Err(ConfigError {
-            message: refusals.join(&b"\n\n"[..]),
-        })
+        Err(ConfigError::InvalidOxlintOptions(refusals))
     }
 
     fn rules(&mut self, json: &Json) -> Result<Vec<RuleSetting>, ConfigError> {
@@ -640,27 +631,11 @@ impl Rc<'_, '_> {
                 continue;
             };
             let alias = plugin.get(b"name").and_then(Json::as_str);
-            let loaded = load(directory, specifier, alias).map_err(|why| {
-                let why = why.message();
-                ConfigError::new(&[b"Failed to load JS plugin: ", specifier, b"\n  ", &why])
-            })?;
+            let loaded = load(directory, specifier, alias)
+                .map_err(|why| ConfigError::JsPluginNotLoaded(specifier.into(), why))?;
             let name = &loaded.name[..];
             if PLUGIN_NAMES.contains(&name) {
-                return Err(ConfigError::new(&[
-                    b"Plugin name '",
-                    name,
-                    b"' is reserved, and cannot be used for JS plugins.\n\nThe '",
-                    name,
-                    b"' plugin is built in. To use an external '",
-                    name,
-                    b"' plugin instead, provide a custom alias:\n\n\"jsPlugins\": [{ \"name\": \"",
-                    name,
-                    b"-js\", \"specifier\": \"eslint-plugin-",
-                    name,
-                    b"\" }]\n\nThen reference rules using your alias:\n\n\"rules\": {\n  \"",
-                    name,
-                    b"-js/rule-name\": \"error\"\n}",
-                ]));
+                return Err(ConfigError::ReservedPluginName(name.into()));
             }
             let all = &mut self.reader.js_plugins;
             if !all.iter().any(|it| it.name == loaded.name) {
@@ -679,13 +654,13 @@ impl Rc<'_, '_> {
         role: FileRole,
     ) -> Result<Vec<WrittenRule>, ConfigError> {
         if json.as_object().is_none() {
-            return Err(ConfigError::new(&[b"Unexpected non-object config."]));
+            return Err(ConfigError::NonObjectConfig);
         }
         if !bun_core::StackCheck::init().is_safe_to_recurse() {
-            return Err(ConfigError::new(&[b"Too many levels of \"extends\"."]));
+            return Err(ConfigError::TooManyExtends);
         }
         if role == FileRole::Extended {
-            shape::check(json)?;
+            shape::check(json).map_err(ConfigError::Unparsable)?;
         }
         // A plugin that an override lists is available everywhere.
         self.load_js_plugins(json, directory)?;
@@ -712,11 +687,7 @@ impl Rc<'_, '_> {
                 continue;
             };
             if name.starts_with(b"eslint:") {
-                return Err(ConfigError::new(&[
-                    b"Unsupported named config \"",
-                    name,
-                    b"\" in extends. Oxlint does not support ESLint shared configs. If this is a file path, add a file extension (e.g., \".json\").",
-                ]));
+                return Err(ConfigError::NamedConfig(name.into()));
             }
             if let Some(objects) = presets::find(name) {
                 for object in &objects {
@@ -727,23 +698,12 @@ impl Rc<'_, '_> {
             }
             let portable = paths::portable(directory, name);
             let Some(extended) = (self.load)(directory, &portable) else {
-                return Err(ConfigError::new(&[
-                    b"Failed to load config \"",
-                    name,
-                    b"\" to extend from.",
-                ]));
+                return Err(ConfigError::ExtendedFileNotFound(name.into()));
             };
             let file = paths::resolve(directory, &portable);
             let read = self.file(&extended, paths::dirname(&file), FileRole::Extended);
             extended_rules.push(read.map_err(|error| {
-                ConfigError::new(&[
-                    b"invalid config file ",
-                    directory,
-                    b"/",
-                    name,
-                    b": ",
-                    &error.message,
-                ])
+                ConfigError::InExtendedFile(directory.into(), name.into(), Box::new(error))
             })?);
         }
         let categories = json.get(b"categories");
@@ -760,11 +720,7 @@ impl Rc<'_, '_> {
                     _ => crate::linter::severity_of(severity),
                 };
                 let Some(severity) = severity else {
-                    return Err(ConfigError::new(&[
-                        b"Key \"categories\": Key \"",
-                        category,
-                        b"\": Expected severity.",
-                    ]));
+                    return Err(ConfigError::InvalidCategory(category[..].into()));
                 };
                 all.retain(|it| it.0 != *category);
                 all.push((category.clone(), severity));
@@ -906,11 +862,8 @@ impl Rc<'_, '_> {
                 .or_else(|| plugin_entry.strip_prefix(b"oxlint-plugin-"))
                 .unwrap_or(plugin_entry);
             if !PLUGIN_NAMES.contains(&name) {
-                return Err(ConfigError::new(&[
-                    b"Failed to parse config with error Error(\"Unknown plugin: '",
-                    plugin_entry,
-                    b"'.\", line: 0, column: 0)",
-                ]));
+                let why = SerdeError::UnknownPlugin(plugin_entry.to_vec());
+                return Err(ConfigError::Unparsable(why));
             }
             names.push(name.to_vec());
         }
@@ -1336,6 +1289,6 @@ impl Config {
 
     /// Returns oxlint's error for the shape of `json`, a whole `.oxlintrc.json`, before its contents are interpreted.
     pub fn check_shape_for_oxlint(json: &Json) -> Result<(), ConfigError> {
-        shape::check(json)
+        shape::check(json).map_err(ConfigError::Unparsable)
     }
 }

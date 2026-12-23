@@ -191,6 +191,8 @@ INLINE P take_cell(u32 bin);
 static B is_collecting, is_flattening;
 // The second of each is from the build.
 static Vector permanent_cells[2], unique_bodies[2];
+// How many of each have been there since one epoch has ended, and since two have.
+static struct Survivors { u64 bodies, permanent; } survived_once, survived_twice;
 static Vector cards_of_build, shapes_of_owned;
 INLINE B is_framed(V v) { return v - STACK_BOTTOM < HEAP - STACK_BOTTOM; }
 // The first frame only links to the engine's stack.
@@ -612,13 +614,16 @@ INLINE B is_far_index(u64 index, u64 dense) {
 NO_ROOT u64 expected_length;
 // The latest lengths that have left an array sparse although there would have been room.
 NO_ROOT u32 postponed_lengths[16], postponements;
+// The most that was left of a gigabyte when such a length was set. What was in use by then is no padding.
+NO_ROOT i64 room_before_padding;
 constexpr u64 HOLES_PER_ELEMENT = 512;
 static void array_expect(u64 length) { expected_length = length; }
 // A length that is far beyond the elements is often only meant as a limit.
 RARE B is_far_long_length(P a, u64 length) {
   if (length > MAX_PADDED) return is_far(length, LEN(a), 0);
   if ((length == std::exchange(expected_length, 0) && state.used_pages * PAGE + 8 * length < 2ul << 30) || length <= HOLES_PER_ELEMENT * LEN(a) || length <= EXTRA(a) >> 2) return false;
-  if (length <= MAX_PADDED / 4 && state.used_pages * PAGE < 512 << 20 && !lacks_pages_for(16 * length)) return false;
+  room_before_padding = i64_max(room_before_padding, (1 << 30) - state.used_pages * PAGE);
+  if (length <= MAX_PADDED / 4 && state.used_pages * PAGE + room_before_padding < 1536 << 20 && !lacks_pages_for(16 * length)) return false;
   return postponed_lengths[postponements++ % std::size(postponed_lengths)] = length, true;
 }
 // As is_far, for one that is sparse. A length that was meant as room shows by being used.

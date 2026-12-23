@@ -361,7 +361,6 @@ INLINE void shape_index(Shape* s, u32 n) {
   *at = (at.hash & ~at.mask) | (n + 1);
 }
 // Such an object needs no index while it has no gaps or is used in order. Otherwise the result is NEEDS_INDEX.
-constexpr i64 NEEDS_INDEX = -2;
 PROCESS_VARIABLES
 static u32 latest_ascending;
 KEPT_VARIABLES
@@ -370,7 +369,7 @@ INLINE i64 search_ascending(const Shape* s, Key key) {
   if (!(key & 1) || key < p->key || key > p[s->count - 1].key) return -1;
   for (u32 n : { (key - p->key) / 2, latest_ascending, latest_ascending + 1, s->count - 1 })
     if (n < s->count && p[n].key == key) return latest_ascending = n;
-  return NEEDS_INDEX;
+  return s->count > MOST_INDEXED_IN_ORDER ? search_in_order(p, s->count, key) : NEEDS_INDEX;
 }
 // Makes the index if there is none, and goes as far as it takes.
 OUTLINE i64 search_shape_fully(Shape* s, Key key) {
@@ -645,6 +644,11 @@ OUTLINE void grow_properties(Body* b) {
   if (live >= MAX_PROPERTIES) die("out of memory: too many properties");
   // Wherever a dictionary has left the shared shapes, it stays just below a power of two. Just above, its index would be twice as large.
   u32 capacity = HAS_PARTS && s->has_heap_keys && live == s->count ? std::bit_ceil(live + 5) - 4 : 2 * live + 4;
+  if (live >= MANY_KEYS && !s->ascends) {
+    u32 n = 0;
+    while (n < live && goes_on_ascending(s, n, PROPERTIES(s)[n].key)) n++;
+    s->ascends = n == live;
+  }
   s->count = live, forget_tally(s), note_store(&s->properties);
   dealloc_unless_image(std::exchange(s->properties, copy_properties(s, s->capacity = std::min(capacity, MAX_PROPERTIES))));
   dealloc_unless_image(std::exchange(s->index, 0));
@@ -903,6 +907,17 @@ RARE void spill(P a) {
   else add_property(b, REALM->length_key, f64_V(LEN(a)), length_flags(a));
   add_shape_flags(b, IRREGULAR | SPILLED);
 }
+// For one that has no property left. The shortest ways of parts are only for an array with that shape. The collector frees the other.
+RARE void restore_empty_shape(Body* b) {
+  Vector& all = unique_bodies[0];
+  for (u64 n = all.length; n-- && n + 4096 > all.length;) {
+    if (all.items[n] != P_R((P)b)) continue;
+    memmove(all.items + n, all.items + n + 1, 4 * (--all.length - n));
+    for (u64* count : { &survived_once.bodies, &survived_twice.bodies }) *count -= n < *count;
+    forget_tally(SHAPE(b)), b->shape = REALM->empty_shape;
+    return;
+  }
+}
 // Makes a sparse array dense again if it has enough elements for that.
 static void gather_elements(P a) {
   Body* b = body_of(a);
@@ -915,6 +930,7 @@ static void gather_elements(P a) {
     else if (key_index(p.key) < length && p.flags == (s->flags & (READ_ONLY | PERMANENT))) replace_at(DATA(a) + 8 * key_index(p.key), SLOT(b, n)), remove_property(b, n);
   grow_properties(b), grow_slots(b);
   s->flags &= s->flags & ODD ? ~SPILLED : ~(SPILLED | IRREGULAR);
+  if (HAS_PARTS && length > FREELY_PADDED && s->flags == UNIQUE && !s->count) restore_empty_shape(b);
 }
 // It stops at an element that cannot be deleted.
 static void set_length(P a, u64 length) {

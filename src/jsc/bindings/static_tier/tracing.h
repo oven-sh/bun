@@ -1090,8 +1090,7 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   until_collection = allowance = i64_max(allowance, (2 << HAS_PARTS) * (state.stack_top - (u64)__builtin_frame_address(0)));
 }
 OUTLINE void mark_and_sweep(u32 reason) {
-  // How many of the unique bodies and the permanent cells have been there since one epoch has ended, and since two have.
-  static struct Counts { u64 bodies, permanent; } once, twice;
+  Survivors &once = survived_once, &twice = survived_twice;
   B is_due = (HAS_PARTS ? old_bytes() + is_growing * (allowance - until_collection) > full_at : is_full_due(reason)) || (STRESSING && stress.seed && !stress.below(8));
   is_due |= trimmed_bytes > (4 << 20) + 2 * full_work;
   if ((reason & FOR_OWNERS && settling_work <= 0) || (is_due && !(program.tours && leaves_to_tour(reason)))) reason |= FULLY;
@@ -1113,7 +1112,7 @@ OUTLINE void mark_and_sweep(u32 reason) {
   if (!m.is_young()) HAS_PARTS ? (void)0 : std::swap(live_bits, older_bits), clear(live_bits);
   else if (HAS_PARTS) review_survivors(reason & AGAIN);
   if (is_touring) m.is_young() ? copy_cards() : end_tour(m);
-  Counts old = !m.is_young() ? Counts {} : reason & AGAIN ? twice : once;
+  Survivors old = !m.is_young() ? Survivors {} : reason & AGAIN ? twice : once;
   if (reason & FOR_OWNERS) clear(lone_bits);
   if (reason & MOVING) Mover::loosen_pages(reason);
   auto& [debt, gain] = sifting[m.is_young()];

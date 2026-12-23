@@ -259,6 +259,12 @@ Bun.serve({
   `http3: true`.
 </Note>
 
+One UDP socket receives the packets of every HTTP/3 connection, and the kernel drops packets that arrive while its receive buffer is full. Bun asks the operating system for a receive buffer of 1 MiB. Linux limits that request to `net.core.rmem_max`. If your server handles many HTTP/3 connections and that limit is lower, raise it:
+
+```sh
+sysctl -w net.core.rmem_max=1048576
+```
+
 ---
 
 ## HTTP/2

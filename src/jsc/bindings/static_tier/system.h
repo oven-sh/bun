@@ -14,10 +14,20 @@ struct Path {
 template<typename Call> INLINE i64 checked_call(Call call) {
   for (;;) if (i64 result = call(); result >= 0 || errno != EINTR) return result < 0 ? -errno : result;
 }
+// Once the program holds a few files, it may well take all that it can get.
+RARE void keep_spare_descriptors(void) {
+  rlimit limit;
+  if (std::exchange(spareDescriptors.isSettled, true) || program.has_system || getrlimit(RLIMIT_NOFILE, &limit)) return;
+  int model = open("/", O_PATH | O_CLOEXEC), first = std::min<rlim_t>(limit.rlim_cur, 64) - std::size(spareDescriptors.all);
+  for (int& fd : spareDescriptors.all) if ((fd = fcntl(model, F_DUPFD_CLOEXEC, first)) >= 0) spareDescriptors.count++; else break;
+  close(model);
+}
 // Bun raises the limit when it starts.
 static int open_file(const char* path, int flags, int mode) {
   rlimit limit;
-  if (int fd = open(path, flags, mode); fd >= 0 || errno != EMFILE || getrlimit(RLIMIT_NOFILE, &limit)) return fd;
+  int fd = open(path, flags, mode);
+  if (fd >= 8) keep_spare_descriptors();
+  if (fd >= 0 || errno != EMFILE || getrlimit(RLIMIT_NOFILE, &limit)) return fd;
   limit.rlim_cur = limit.rlim_max;
   return setrlimit(RLIMIT_NOFILE, &limit), open(path, flags, mode);
 }

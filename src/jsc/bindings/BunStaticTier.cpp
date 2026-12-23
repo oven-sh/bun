@@ -186,6 +186,12 @@ extern "C" void openDevNullIfStdioIsClosed(int fd);
     char beBun[16] = "BUN_BE_BUN", self[16] = "/proc/self/exe", statistics[24] = "BUN_STATIC_STATS", command[16] = "--static-tier", fork[12] = "--bun-fork=", noOrphans[28] = "BUN_FEATURE_FLAG_NO_ORPHANS";
 } names;
 static thread_local bool awaitsEngine;
+// The engine cannot start without a few descriptors. With the system library, Natives::Processes keeps those.
+static struct {
+    int all[8];
+    unsigned count;
+    bool isSettled;
+} spareDescriptors;
 // Only the thread that has the bridge has this.
 static thread_local JSC::JSValue (*likenessOf)(JSC::JSObject*);
 static JSC::JSValue (*optionOf)(JSC::JSObject*, JSC::JSValue, JSC::JSValue);
@@ -418,6 +424,8 @@ static void enterImage(decltype(&Fast::start) start)
 #endif
     if (program.has_system)
         Natives::Processes::beforeEngine();
+    for (spareDescriptors.isSettled = true; spareDescriptors.count;)
+        close(spareDescriptors.all[--spareDescriptors.count]);
     Bun::suspendFirstFaultHandler();
     awaitsEngine = true;
 }

@@ -110,8 +110,10 @@ void start()
     noteDirectory();
     // Away from the numbers that a parent passes.
     int model = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    for (int& fd : spareDescriptors)
-        fd = fcntl(model, F_DUPFD_CLOEXEC, 56);
+    for (int& fd : spareDescriptors) {
+        if ((fd = fcntl(model, F_DUPFD_CLOEXEC, 56)) < 0)
+            fd = fcntl(model, F_DUPFD_CLOEXEC, 24);
+    }
     close(model);
     Loop::start();
     signalPipe();

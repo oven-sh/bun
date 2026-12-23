@@ -14,7 +14,6 @@ pub(super) enum DevHandlerId {
     ReportError,
     UnrefSourceMap,
     NotFound,
-    Request,
 }
 
 /// DNS-rebinding guard for `/_bun/...`, the HTML routes and the HMR WebSocket. A rebound origin (`attacker.com` →
@@ -163,17 +162,17 @@ pub(super) fn on_dev_route<const SSL: bool, const ID: DevHandlerId>(
     dev: &mut DevServer,
     req: &Request,
     res: &bun_uws_sys::response::Response<SSL>,
-) -> JsResult<()> {
+) {
     let resp = AnyResponse::from(res);
     if !is_allowed_dev_host(dev, req) {
         host_forbidden(resp);
-        return Ok(());
+        return;
     }
     if matches!(ID, DevHandlerId::ReportError | DevHandlerId::UnrefSourceMap)
         && !is_allowed_dev_origin(req)
     {
         origin_forbidden(resp);
-        return Ok(());
+        return;
     }
     match ID {
         DevHandlerId::JsRequest => on_js_request(dev, req, resp),
@@ -182,9 +181,7 @@ pub(super) fn on_dev_route<const SSL: bool, const ID: DevHandlerId>(
         DevHandlerId::ReportError => ErrorReportRequest::run(dev, req, res),
         DevHandlerId::UnrefSourceMap => UnrefSourceMapRequest::run(dev, req, res),
         DevHandlerId::NotFound => on_not_found(dev, req, resp),
-        DevHandlerId::Request => return on_request(dev, req, resp),
     }
-    Ok(())
 }
 
 fn on_not_found(_: &mut DevServer, _: &Request, resp: AnyResponse) {
@@ -302,42 +299,65 @@ fn on_src_request(_dev: &mut DevServer, req: &Request, resp: AnyResponse) {
     resp.end(b"TODO", false);
 }
 
-fn on_request(dev: &mut DevServer, req: &Request, resp: AnyResponse) -> JsResult<()> {
-    let pathname = extract_pathname_from_url(req.url());
-    let matched = dev.router.match_slow(pathname, &mut Default::default());
-    if let Some(route_index) = matched {
-        let route_bundle_index =
-            dev.get_or_put_route_bundle(route_bundle::UnresolvedIndex::Framework(route_index));
-        let mut ctx = RequestEnsureRouteBundledCtx {
-            req,
-            resp,
-            kind: deferred_request::HandlerKind::ServerHandler,
-            route_bundle_index,
-        };
-        let rbi = ctx.route_bundle_index;
-        return match ensure_route_is_bundled(dev, rbi, &mut ctx) {
-            Err(jsc::JsError::OutOfMemory) => bun_core::out_of_memory(),
-            bundled => bundled,
-        };
-    }
-
-    if !dev
-        .server
-        .as_ref()
-        .expect("infallible: server bound")
-        .config()
-        .on_request
-        .is_empty()
-    {
-        dev.server
-            .as_mut()
-            .expect("infallible: server bound")
-            .on_request(req, resp);
+/// The "/*" handler: a page, then the "/*" route of the server, then its `fetch`.
+///
+/// Takes a pointer because a handler of the server can call `server.reload()`, which borrows the dev server. No borrow
+/// of it is live while such a handler runs. One still is while a page renders.
+///
+/// # Safety
+/// `dev` is valid, and nothing borrows it.
+pub(super) unsafe fn on_request(
+    dev: *mut DevServer,
+    req: &Request,
+    resp: AnyResponse,
+) -> JsResult<()> {
+    // SAFETY: the caller's contract. The borrow ends with the call.
+    let Some(server) = on_page_request(unsafe { &mut *dev }, req, resp)? else {
         return Ok(());
+    };
+    match server.on_star_route(req, resp) {
+        crate::server::StarRoute::Answered => return Ok(()),
+        crate::server::StarRoute::Html(html) => {
+            // SAFETY: the caller's contract. No handler ran.
+            let dev = unsafe { &mut *dev };
+            return Ok(dev.respond_for_html_bundle(&html, req, resp)?);
+        }
+        crate::server::StarRoute::None => {}
     }
-
-    send_built_in_not_found(resp);
+    if server.config().on_request.is_empty() {
+        send_built_in_not_found(resp);
+    } else {
+        server.on_request(req, resp);
+    }
     Ok(())
+}
+
+/// Returns the server if no page matches, for it to answer the request.
+fn on_page_request(
+    dev: &mut DevServer,
+    req: &Request,
+    resp: AnyResponse,
+) -> JsResult<Option<AnyServer>> {
+    if !is_allowed_dev_host(dev, req) {
+        host_forbidden(resp);
+        return Ok(None);
+    }
+    let pathname = extract_pathname_from_url(req.url());
+    let Some(route_index) = dev.router.match_slow(pathname, &mut Default::default()) else {
+        return Ok(Some(dev.server.expect("infallible: server bound")));
+    };
+    let route_bundle_index =
+        dev.get_or_put_route_bundle(route_bundle::UnresolvedIndex::Framework(route_index));
+    let mut ctx = RequestEnsureRouteBundledCtx {
+        req,
+        resp,
+        kind: deferred_request::HandlerKind::ServerHandler,
+        route_bundle_index,
+    };
+    match ensure_route_is_bundled(dev, route_bundle_index, &mut ctx) {
+        Err(jsc::JsError::OutOfMemory) => bun_core::out_of_memory(),
+        bundled => bundled.map(|()| None),
+    }
 }
 
 fn send_built_in_not_found(resp: AnyResponse) {

@@ -265,7 +265,7 @@ impl Entry {
         self.cached_kind()
     }
 
-    /// See [`Entry::kind`].
+    /// The path of what this symlink leads to, or "". See [`Entry::kind`].
     pub fn symlink<R: EntryKindResolver>(&self, fs: &R, store_fd: bool) -> &'static [u8] {
         let mut paths = self.lock();
         match self.stat_if_needed(&mut paths, fs, store_fd) {

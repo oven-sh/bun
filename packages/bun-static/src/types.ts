@@ -367,7 +367,6 @@ const KINDS: Record<string, [number, string[]]> = {
   "%array": [0, ["array"]],
   "%list": [0, ["array"]],
   "%typed": [0, ["typed"]],
-  "%bytes": [STRING, ["typed"]],
   "%indexed": [0, ["array", "typed"]],
   "%object": [0, ["object", "array", "typed", "function"]],
 };

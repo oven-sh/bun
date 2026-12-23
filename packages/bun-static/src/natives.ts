@@ -9,7 +9,7 @@ const VOID = T.make(T.UNDEF);
 const POSITION = T.int(-1, T.MAX_LENGTH);
 
 /** What generated code checks that an operand is, unless its type says so. */
-export const OPERAND_KINDS: Record<string, string> = { s: "string", t: "%typed", b: "%bytes" };
+export const OPERAND_KINDS: Record<string, string> = { s: "string", t: "%typed" };
 /** One letter per parameter: integer, double, any pointer, or one of those. Pointers are borrowed, and a string result is owned. */
 const native = (params: string, result: T.Type) => ({ params, result });
 const LIBM =
@@ -43,7 +43,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   bytes_offset: native("tt", T.int(0, T.MAX_BUFFER)),
   bytes_lengthen: native("ti", VOID),
   bytes_copy: native("titi", VOID),
-  bytes_get: native("biii", T.int(0, 2 ** 32 - 1)),
+  bytes_get: native("tiii", T.int(0, 2 ** 32 - 1)),
   bytes_set: native("tiiii", VOID),
   bytes_get_float: native("tiii", DOUBLE),
   bytes_set_float: native("tiiid", VOID),

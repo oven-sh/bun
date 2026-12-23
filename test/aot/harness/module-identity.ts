@@ -1,7 +1,7 @@
 // For module-identity-*.test.ts. Each case of module-identity-cases.ts and module-identity-held-cases.ts is a project of its own. It runs under `bun test` and under `bun test --aot`, each run in a folder and a process
 // of its own: beside other cases most of what goes wrong here looks right. What `bun test` says is the specification: the SAID lines, how each test ends, the counts and the exit code.
 // Nothing else is held against that run, so it has to be whole: every test file that the command names has run, each test has its line, and the exit code is that of the failures counted.
-// A run that compiled nothing answers as `bun test` does. So where the two answers are the same, the build of the compiled run has to say that it hands over one program of those test files.
+// The other run has to be compiled: its build says that it hands over one program of those test files. A run that compiled nothing answers as `bun test` does.
 //
 // ../module-identity.known.txt has one line for each case whose compiled run is not yet what it should be:
 //   <variant> | <case> | <class> | <first column that differs> | <number of columns that differ>
@@ -9,8 +9,9 @@
 //   reported elsewhere  The answer differs, and no notice names that file.
 //   silent              The answer differs and nothing says so.
 //   needless notice     The answer is the same and the run prints a notice anyway, so the line names no column. Not for `looped` and `shared` cases: every compiled run of those prints a warning.
+// A column is a word of a SAID line. Behind those come four more, for the rest of the answer: `tests`, `counts`, `last line` and `exit code`.
 // A case fails when its line is not the listed one. So it fails when it was right and now differs, when it was reported and is now silent, when it differs in other columns, and
-// when it is listed and has come right. A crash always fails and is never listed. Nor is a `held` case whose answer
+// when it is listed and has come right. A crash always fails and is never listed. Nor is a run with --aot that is not one program of the test files, nor a `held` case whose answer
 //   depends on a cache       Three reads of one property differ within a line, or differ from those of the run in which nothing read the property before.
 //   depends on a collection  The lines that precede any write through a kept instance differ from those of the run that keeps every instance.
 // BUN_AOT_REWRITE_MODULE_IDENTITY=1 rewrites the lines of the cases that ran. Read the diff of the list: a line that turns from `reported` to `silent` is a regression.
@@ -135,6 +136,23 @@ const comparedLines = (said: string[], isCompared: (title: string) => boolean) =
 
 type Outcome = Awaited<ReturnType<typeof outcomeOf>>;
 
+/** The rest of an answer, as four more columns behind those of its SAID lines: a listed line counts them too. */
+function differingParts(plain: Outcome["answer"], compiled: Outcome["answer"]) {
+  const parts = [
+    ["tests", "tests"],
+    ["counts", "counts"],
+    ["ran", "last line"],
+    ["exitCode", "exit code"],
+  ] as const;
+  return parts
+    .filter(([part]) => !Bun.deepEquals(plain[part], compiled[part]))
+    .map(([part, name]) => ({
+      name,
+      expected: JSON.stringify(plain[part]),
+      printed: JSON.stringify(compiled[part]),
+    }));
+}
+
 async function dependencesOf(project: Case, said: string[], outcomeOfOther: (name: string) => Promise<Outcome>) {
   const found: { failure: Dependence; columns: string[] }[] = [];
   if (project.variant !== "held") return found;
@@ -220,6 +238,9 @@ function judge(cases: Case[], allCases: Pick<Case, "variant" | "name">[], checks
       });
       if (compiled.hasCrashed)
         throw new Error(`${key}: crashed with exit code ${compiled.answer.exitCode}\n${compiled.lastLines.join("\n")}`);
+      // A run that compiled nothing answers as `bun test` does, and a program of other test files answers for another project. Neither is a difference that the list can hold.
+      const notCompiled = withLastLines("the run with --aot is not one compiled program of the test files", compiled);
+      expect(compiled.program, notCompiled).toEqual({ testFiles });
 
       const dependencesUnder = (said: string[], ...flags: string[]) =>
         dependencesOf(project, said, name =>
@@ -234,7 +255,9 @@ function judge(cases: Case[], allCases: Pick<Case, "variant" | "name">[], checks
             .join("\n"),
         );
 
-      const differing = differingColumns(plain.answer.said, compiled.answer.said);
+      const columns = differingColumns(plain.answer.said, compiled.answer.said);
+      const parts = differingParts(plain.answer, compiled.answer);
+      const differing = [...columns, ...parts];
       const errorsOfCompiledAlone = compiled.errors.filter(line => !plain.errors.includes(line));
       const hasNotice = compiled.notices.length > 0;
       const howReported =
@@ -244,14 +267,9 @@ function judge(cases: Case[], allCases: Pick<Case, "variant" | "name">[], checks
             ? "reported elsewhere"
             : "silent";
       const alwaysHasNotice = project.variant === "looped" || project.variant === "shared";
-      const isSame = Bun.deepEquals(plain.answer, compiled.answer);
-      // The same answer from a run that compiled nothing is the answer of `bun test` twice.
-      if (isSame)
-        expect(compiled.program, withLastLines("the run with --aot compiled no program", compiled)).toEqual({
-          testFiles,
-        });
-      const found = !isSame
-        ? [key, howReported, differing[0]?.name ?? "tests or exit code", differing.length].join(" | ")
+      // Two runs can break the same words into other lines: then no column differs.
+      const found = !Bun.deepEquals(plain.answer, compiled.answer)
+        ? [key, howReported, differing[0]?.name ?? "SAID lines", differing.length].join(" | ")
         : hasNotice && !alwaysHasNotice
           ? `${key} | needless notice`
           : undefined;
@@ -259,14 +277,11 @@ function judge(cases: Case[], allCases: Pick<Case, "variant" | "name">[], checks
       if (rewrite) return;
 
       const listed = known.get(key);
-      const inBoth = (name: string, expected: unknown, printed: unknown) =>
-        `  ${name}: bun test ${expected} | --aot ${printed}`;
       const change = [
         `${key}: was ${classOf(listed)}, is ${classOf(found)}`,
-        ...differing.slice(0, 12).map(column => inBoth(column.name, column.expected, column.printed)),
-        ...(["tests", "counts", "ran", "exitCode"] as const)
-          .filter(part => !Bun.deepEquals(plain.answer[part], compiled.answer[part]))
-          .map(part => inBoth(part, JSON.stringify(plain.answer[part]), JSON.stringify(compiled.answer[part]))),
+        ...[...columns.slice(0, 12), ...parts].map(
+          column => `  ${column.name}: bun test ${column.expected} | --aot ${column.printed}`,
+        ),
         ...[...compiled.notices, ...errorsOfCompiledAlone].slice(0, 4).map(line => `  --aot alone: ${line.trim()}`),
       ].join("\n");
       expect(found ?? `${key} | same`, change).toBe(listed ?? `${key} | same`);

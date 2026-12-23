@@ -843,9 +843,10 @@ declare module "bun" {
 
     /**
      * Properties of the array that a query resolves to, next to the rows.
-     * They are accessors on the prototype, not own properties, so
-     * `console.log`, `Object.keys`, `JSON.stringify` and spreading only see
-     * the rows.
+     * `count`, `command`, `lastInsertRowid` and `affectedRows` are own
+     * enumerable properties: `console.log`, `Object.keys` and an object spread
+     * list them next to the rows. `columns` and `statement` are accessors on
+     * the prototype. `JSON.stringify` and an array spread only see the rows.
      *
      * A query with several statements (`.simple()`, a MySQL `CALL`) resolves
      * to a plain array of results. The metadata is on each inner array.

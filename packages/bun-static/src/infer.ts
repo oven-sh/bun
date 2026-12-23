@@ -102,6 +102,8 @@ export class Class {
   reflected = false;
   enumerated = false;
   deletesComputed = false;
+  /** It may get a property in front of an accessor that it inherits, under a computed key. */
+  hidesAccessors = false;
   frozen = false;
   /** Property attributes are set or asked for at run time. */
   attributed = false;
@@ -1389,6 +1391,19 @@ export class Inference {
       !code.fn.classNode
     );
   }
+  #mayHide(c: Class, key: Key) {
+    this.read(c.facts);
+    return c.hidesAccessors && this.#unwritableAbove(c).includes(key);
+  }
+  /** The keys of the accessors and read-only properties of those of its prototypes that the program made. */
+  #unwritableAbove(c: Class): Key[] {
+    if (this.snapshot.open) return [];
+    return this.#chain(c).flatMap(p =>
+      p === c || !p.singleton
+        ? []
+        : [...this.snapshot.properties(p.singleton)].flatMap(([k, d]) => (d.writable ? [] : [k])),
+    );
+  }
   #set(i: Instr): Type {
     const [object, index] = i.args;
     const constant = keyOf(index) !== undefined;
@@ -1425,6 +1440,8 @@ export class Inference {
           if (isNever(t) || (c.indexed && (name === "length" || isIndex(name)))) continue;
           c.indexed && changesProtocol(name) ? this.write(c.computed, t) : this.#assign(this.field(c, name), t);
         }
+        if (i.x && !c.hidesAccessors && this.#unwritableAbove(c).some(name => admits(keys, name)))
+          this.#learn(c, "hidesAccessors", true);
         // A key such as undefined reads the same entry as its name.
         if (c.kind === "typed") this.write(c.unconverted, value);
         if (open || !c.indexed) this.write(open ? c.computed : c.elements, rest);
@@ -1433,7 +1450,9 @@ export class Inference {
       } else {
         let d = c.accessors.get(key!) ?? (c.singleton && this.snapshot.properties(c.singleton).get(key!));
         const isInherited = !d;
-        for (let o = c.proto; o && !d && !i.x; o = Object.getPrototypeOf(o)) d = this.snapshot.properties(o).get(key!);
+        const isOwn = i.x || (this.current.fn.prelude && this.current.fn.name.startsWith("storeOverAccessor"));
+        for (let o = c.proto; o && !d && !isOwn; o = Object.getPrototypeOf(o))
+          d = this.snapshot.properties(o).get(key!);
         if (key === "stack" && d === this.snapshot.properties(this.snapshot.realm.Error.prototype).get(key))
           d = undefined;
         // The build may have defined it in front of what they inherit.
@@ -1463,6 +1482,8 @@ export class Inference {
           (arm.key === undefined || isChosen(index)) && (value.cls.length || value.bits & T.NULL)
             ? this.fail("changing a prototype at run time", arm)
             : this.#refuse(arm, "storePrototype");
+        else if (isInherited && (d?.set || (d && !d.writable && this.snapshot.mixed)) && this.#mayHide(c, key!))
+          this.call(arm, this.typeOf(this.snapshot.prelude("hidingSetter")(d, key, !!isQuiet(i))), type, [value], c);
         else if (d?.set && !i.x) this.call(arm, this.typeOf(d.set), type, [value], c);
         else if (d && !d.writable && !i.x && this.snapshot.mixed && !c.fields.get(key!)?.defined && !c.unsure.has(key!))
           this.#refuse(arm);

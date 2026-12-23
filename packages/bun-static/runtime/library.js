@@ -367,6 +367,25 @@ function describer(d) {
     });
   return describers.get(d);
 }
+const hidingSetters = new Map();
+/** Called by the compiler. The result stands for the setter of an inherited accessor, which an object may have hidden. */
+function hidingSetter(d, key, isQuiet) {
+  const { set } = d;
+  function storeOverAccessor(value) {
+    if (!$hasOwn(this, key)) return void (set ? $call(set, this, value) : throwReadOnly());
+    const found = $raw("ownValue", this, key);
+    if (found instanceof Accessor) found.$$set ? $call(found.$$set, this, value) : throwReadOnly();
+    else $raw("set", this, key, value);
+  }
+  function storeOverAccessorQuietly(value) {
+    "use sloppy";
+    if (!$hasOwn(this, key)) return void (set && $call(set, this, value));
+    const found = $raw("ownValue", this, key);
+    found instanceof Accessor ? found.$$set && $call(found.$$set, this, value) : $raw("set", this, key, value);
+  }
+  if (!hidingSetters.has(d)) hidingSetters.set(d, [storeOverAccessor, storeOverAccessorQuietly]);
+  return hidingSetters.get(d)[+isQuiet];
+}
 const isElementKey = key => key === "length" || (typeof key === "string" && `${key >>> 0}` === key);
 const isNameOrLength = key => key === "name" || key === "length";
 /** Why a property that is not configurable cannot become `d`, or "". */

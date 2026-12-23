@@ -197,25 +197,26 @@ const WRITTEN_IN_PLACE_OF: &[(BuiltinId, &[BuiltinId])] = &[
 ];
 
 const DECORATOR_HELPERS: &[BuiltinId] = &[
-    BuiltinId::CompilerHelpersApplyAccessorDecorators,
-    BuiltinId::CompilerHelpersApplyClassDecorators,
-    BuiltinId::CompilerHelpersApplyFieldDecorators,
     BuiltinId::CompilerHelpersApplyMethodDecorators,
-    BuiltinId::CompilerHelpersApplyPrivateAccessorDecorators,
-    BuiltinId::CompilerHelpersApplyPrivateFieldDecorators,
-    BuiltinId::CompilerHelpersApplyPrivateMethodDecorators,
+    BuiltinId::CompilerHelpersCheckInitializer,
     BuiltinId::CompilerHelpersCreateDecoratorMetadata,
+    BuiltinId::CompilerHelpersCreateDecoratorMetadataUnderAnySymbol,
     BuiltinId::CompilerHelpersCreateElement,
-    BuiltinId::CompilerHelpersCreatePrivateStorage,
     BuiltinId::CompilerHelpersDecorateClass,
     BuiltinId::CompilerHelpersDecorateMethod,
     BuiltinId::CompilerHelpersDecorateParameter,
     BuiltinId::CompilerHelpersDecorateProperty,
     BuiltinId::CompilerHelpersDefineMetadata,
-    BuiltinId::CompilerHelpersKeepInitializerLists,
-    BuiltinId::CompilerHelpersRunInitializers,
-    BuiltinId::CompilerHelpersRunValueInitializers,
+    BuiltinId::CompilerHelpersGetterOfHolder,
+    BuiltinId::CompilerHelpersIsObject,
+    BuiltinId::CompilerHelpersNameDecorated,
+    BuiltinId::CompilerHelpersRequireFunction,
+    BuiltinId::CompilerHelpersRequireObject,
+    BuiltinId::CompilerHelpersRequireObjectOfPrivateTest,
+    BuiltinId::CompilerHelpersRequirePrivateState,
     BuiltinId::CompilerHelpersSetDecoratorMetadata,
+    BuiltinId::CompilerHelpersSetDecoratorMetadataUnderSetSymbol,
+    BuiltinId::CompilerHelpersSetterOfHolder,
 ];
 
 const ITERATION_HELPERS: &[BuiltinId] = &[

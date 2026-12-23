@@ -1,4 +1,4 @@
-// Keep in sync with src/runtime.js (__legacyDecorateClassTS through __decorateElement). The functions of `context.access` are anonymous there, so they are assigned to members: an object literal would name them.
+// Keep in sync with src/runtime.js (__legacyDecorateClassTS through __decorateElement).
 // Plain Bun has these functions in bun:wrap, and programs look for its frames above a decorator: the first statement of each says so, of the functions inside them too.
 
 export function decorateClass(decorators: any, target: any): any {
@@ -84,9 +84,16 @@ function expectFunction(value: any): any {
   return value !== undefined && typeof value !== "function" ? throwTypeError("Function expected") : value;
 }
 
-export function createDecoratorMetadata(base: any): any {
+// The program calls a standard decorator itself (src/aot/lower/decorators/standard.rs), and the helpers below stay around that call.
+export function createDecoratorMetadata(heritage: any): any {
   ("frames are of bun:wrap");
-  return Object.create(base?.[metadataSymbol()] ?? null);
+  return Object.create(heritage?.[Symbol.for("Symbol.metadata")] ?? null);
+}
+
+/** For a program that can lay a getter under the key, set `Symbol.metadata`, or has code that the compiler does not read. */
+export function createDecoratorMetadataUnderAnySymbol(heritage: any): any {
+  ("frames are of bun:wrap");
+  return Object.create(heritage?.[metadataSymbol()] ?? null);
 }
 
 export function setDecoratorMetadata(target: any, metadata: any): any {
@@ -94,109 +101,49 @@ export function setDecoratorMetadata(target: any, metadata: any): any {
   return defineNormalProperty(target, metadataSymbol(), metadata);
 }
 
+/** Whether `Symbol.metadata` is set to a symbol of its own, which then holds `metadata`. The program stores a static field if not. */
+export function setDecoratorMetadataUnderSetSymbol(target: any, metadata: any): boolean {
+  ("frames are of bun:wrap");
+  const symbol = metadataSymbol();
+  if (symbol === Symbol.for("Symbol.metadata")) return false;
+  defineNormalProperty(target, symbol, metadata);
+  return true;
+}
+
+export function nameDecorated(target: any, name: any): void {
+  ("frames are of bun:wrap");
+  setFunctionName(target, name);
+}
+
+export function checkInitializer(isDone: any, initializer: any): void {
+  ("frames are of bun:wrap");
+  isDone ? throwTypeError("Already initialized") : expectFunction(initializer || null);
+}
+
+export function requireFunction(value: any): void {
+  ("frames are of bun:wrap");
+  expectFunction(value);
+}
+
+export function requireObject(value: any): void {
+  ("frames are of bun:wrap");
+  if (value !== undefined && (typeof value !== "object" || value === null)) throwTypeError("Object expected");
+}
+
+export function getterOfHolder(holder: any, name: any): any {
+  ("frames are of bun:wrap");
+  return Object.getOwnPropertyDescriptor(holder, name)!.get;
+}
+
+export function setterOfHolder(holder: any, name: any): any {
+  ("frames are of bun:wrap");
+  return Object.getOwnPropertyDescriptor(holder, name)!.set;
+}
+
+// A method, a getter or a setter whose decorators can return a function goes through this helper: the compiler knows what it does to the member.
 export function createElement(kind: any, name: any, isStatic: any, isPrivate: any): any {
   ("frames are of bun:wrap");
   return { kind, name, isStatic, isPrivate };
-}
-
-export function createPrivateStorage(test: any, get: any, set: any): any {
-  ("frames are of bun:wrap");
-  return { test, get, set };
-}
-
-function createClassContext(name: any, done: any, metadata: any, initializers: any): any {
-  ("frames are of bun:wrap");
-  return {
-    kind: "class",
-    name,
-    metadata,
-    addInitializer: (initializer: any) => {
-      ("frames are of bun:wrap");
-      return done._ ? throwTypeError("Already initialized") : initializers.push(expectFunction(initializer || null));
-    },
-  };
-}
-
-function createContext(element: any, done: any, metadata: any, initializers: any, access: any): any {
-  ("frames are of bun:wrap");
-  const context = createClassContext(element.name, done, metadata, initializers);
-  context.kind = element.kind;
-  context.static = element.isStatic;
-  context.private = element.isPrivate;
-  context.access = access;
-  return context;
-}
-
-function requirePrivateState(test: any, object: any, action: string): any {
-  ("frames are of bun:wrap");
-  return (Object(object) === object && test.call(object)) || throwTypeError("Cannot " + action);
-}
-
-function testPrivateState(test: any, object: any): any {
-  ("frames are of bun:wrap");
-  return Object(object) !== object ? throwTypeError('Cannot use the "in" operator on this value') : test.call(object);
-}
-
-function createPublicAccess(name: any): any {
-  ("frames are of bun:wrap");
-  const access: any = {};
-  access.has = (object: any) => {
-    ("frames are of bun:wrap");
-    return name in object;
-  };
-  access.get = (object: any) => {
-    ("frames are of bun:wrap");
-    return object[name];
-  };
-  access.set = (object: any, value: any) => {
-    ("frames are of bun:wrap");
-    return (object[name] = value);
-  };
-  return access;
-}
-
-function createPrivateAccess(test: any, accessors: any): any {
-  ("frames are of bun:wrap");
-  const access: any = {};
-  access.has = (object: any) => {
-    ("frames are of bun:wrap");
-    return testPrivateState(test, object);
-  };
-  access.get = (object: any) => {
-    ("frames are of bun:wrap");
-    requirePrivateState(test, object, "read from private field");
-    return accessors.get.call(object);
-  };
-  access.set = (object: any, value: any) => {
-    ("frames are of bun:wrap");
-    requirePrivateState(test, object, "write to private field");
-    accessors.set.call(object, value);
-    return value;
-  };
-  return access;
-}
-
-function takeAccessorResult(result: any, descriptor: any, valueInitializers: any): void {
-  ("frames are of bun:wrap");
-  if (result === undefined) return;
-  if (typeof result !== "object" || result === null) throwTypeError("Object expected");
-  let part;
-  expectFunction((part = result.get)) && (descriptor.get = part);
-  expectFunction((part = result.set)) && (descriptor.set = part);
-  expectFunction((part = result.init)) && valueInitializers.unshift(part);
-}
-
-export function applyClassDecorators(decorators: any, target: any, name: any, metadata: any, initializers: any): any {
-  ("frames are of bun:wrap");
-  setFunctionName(target, name);
-  for (let i = decorators.length - 1; i >= 0; i--) {
-    const done: any = {};
-    const result = (0, decorators[i])(target, createClassContext(name, done, metadata, initializers));
-    done._ = 1;
-    expectFunction(result) && (target = result);
-  }
-  setDecoratorMetadata(target, metadata);
-  return target;
 }
 
 export function applyMethodDecorators(
@@ -228,159 +175,37 @@ export function applyMethodDecorators(
         ("frames are of bun:wrap");
         return object[name];
       };
-    const result = (0, decorators[i])(descriptor[key], createContext(element, done, metadata, initializers, access));
+    const context = {
+      kind,
+      name,
+      metadata,
+      addInitializer: (initializer: any) => {
+        ("frames are of bun:wrap");
+        return done._ ? throwTypeError("Already initialized") : initializers.push(expectFunction(initializer || null));
+      },
+      static: element.isStatic,
+      private: element.isPrivate,
+      access,
+    };
+    const result = (0, decorators[i])(descriptor[key], context);
     done._ = 1;
     expectFunction(result) && (descriptor[key] = result);
   }
   Object.defineProperty(holder, name, descriptor);
 }
 
-export function applyPrivateMethodDecorators(
-  decorators: any,
-  value: any,
-  element: any,
-  test: any,
-  metadata: any,
-  initializers: any,
-): any {
+// The three below are what `access` of a private member asks before it reaches the member.
+export function isObject(value: any): boolean {
   ("frames are of bun:wrap");
-  const kind = element.kind;
-  setFunctionName(value, (kind === "setter" ? "set " : kind === "getter" ? "get " : "") + element.name);
-  for (let i = decorators.length - 1; i >= 0; i--) {
-    const done: any = {};
-    const access: any = {};
-    access.has = (object: any) => {
-      ("frames are of bun:wrap");
-      return testPrivateState(test, object);
-    };
-    if (kind === "method")
-      access.get = (object: any) => {
-        ("frames are of bun:wrap");
-        requirePrivateState(test, object, "access private method");
-        return value;
-      };
-    if (kind === "getter")
-      access.get = (object: any) => {
-        ("frames are of bun:wrap");
-        requirePrivateState(test, object, "read from private field");
-        return value.call(object);
-      };
-    if (kind === "setter")
-      access.set = (object: any, next: any) => {
-        ("frames are of bun:wrap");
-        requirePrivateState(test, object, "write to private field");
-        value.call(object, next);
-        return next;
-      };
-    const result = (0, decorators[i])(value, createContext(element, done, metadata, initializers, access));
-    done._ = 1;
-    expectFunction(result) && (value = result);
-  }
-  return value;
+  return Object(value) === value;
 }
 
-export function applyFieldDecorators(
-  decorators: any,
-  element: any,
-  metadata: any,
-  valueInitializers: any,
-  extraInitializers: any,
-): void {
+export function requireObjectOfPrivateTest(object: any): void {
   ("frames are of bun:wrap");
-  const name = element.name;
-  for (let i = decorators.length - 1; i >= 0; i--) {
-    const done: any = {};
-    const access = createPublicAccess(name);
-    const result = (0, decorators[i])(undefined, createContext(element, done, metadata, extraInitializers, access));
-    done._ = 1;
-    expectFunction(result) && valueInitializers.unshift(result);
-  }
+  if (Object(object) !== object) throwTypeError('Cannot use the "in" operator on this value');
 }
 
-export function applyPrivateFieldDecorators(
-  decorators: any,
-  element: any,
-  storage: any,
-  metadata: any,
-  valueInitializers: any,
-  extraInitializers: any,
-): void {
+export function requirePrivateState(found: any, action: string): void {
   ("frames are of bun:wrap");
-  for (let i = decorators.length - 1; i >= 0; i--) {
-    const done: any = {};
-    const access = createPrivateAccess(storage.test, storage);
-    const result = (0, decorators[i])(undefined, createContext(element, done, metadata, extraInitializers, access));
-    done._ = 1;
-    expectFunction(result) && valueInitializers.unshift(result);
-  }
-}
-
-export function applyAccessorDecorators(
-  decorators: any,
-  holder: any,
-  element: any,
-  metadata: any,
-  valueInitializers: any,
-  extraInitializers: any,
-): void {
-  ("frames are of bun:wrap");
-  const name = element.name;
-  const own: any = Object.getOwnPropertyDescriptor(holder, name);
-  const descriptor: any = { get: own.get, set: own.set, enumerable: true, configurable: true };
-  for (let i = decorators.length - 1; i >= 0; i--) {
-    const done: any = {};
-    const context = createContext(element, done, metadata, extraInitializers, createPublicAccess(name));
-    const result = (0, decorators[i])({ get: descriptor.get, set: descriptor.set }, context);
-    done._ = 1;
-    takeAccessorResult(result, descriptor, valueInitializers);
-  }
-  Object.defineProperty(holder, name, descriptor);
-}
-
-export function applyPrivateAccessorDecorators(
-  decorators: any,
-  element: any,
-  storage: any,
-  metadata: any,
-  valueInitializers: any,
-  extraInitializers: any,
-): any {
-  ("frames are of bun:wrap");
-  const descriptor: any = { get: storage.get, set: storage.set };
-  for (let i = decorators.length - 1; i >= 0; i--) {
-    const done: any = {};
-    const context = createContext(
-      element,
-      done,
-      metadata,
-      extraInitializers,
-      createPrivateAccess(storage.test, descriptor),
-    );
-    const result = (0, decorators[i])({ get: descriptor.get, set: descriptor.set }, context);
-    done._ = 1;
-    takeAccessorResult(result, descriptor, valueInitializers);
-  }
-  return descriptor;
-}
-
-// No decorator adds an initializer once its member is decorated. Empty lists are dropped, and the list of lists with them.
-export function keepInitializerLists(lists: any): any {
-  ("frames are of bun:wrap");
-  let kept: any;
-  for (let i = 0, count = lists.length; i < count; i++) {
-    if (lists[i].length) kept = lists;
-    else lists[i] = undefined;
-  }
-  return kept;
-}
-
-export function runInitializers(initializers: any, receiver: any): void {
-  ("frames are of bun:wrap");
-  for (let i = 0, count = initializers.length; i < count; i++) initializers[i].call(receiver);
-}
-
-export function runValueInitializers(initializers: any, receiver: any, value: any): any {
-  ("frames are of bun:wrap");
-  for (let i = 0, count = initializers.length; i < count; i++) value = initializers[i].call(receiver, value);
-  return value;
+  if (!found) throwTypeError("Cannot " + action);
 }

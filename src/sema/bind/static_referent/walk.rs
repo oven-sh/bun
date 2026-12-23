@@ -83,12 +83,41 @@ fn find_value_of_call(hir: &File<'_>, bound: &Bound<'_>, function: FnId) -> Opti
     }
 }
 
+/// The parameter that every `return` of the function names, where one of them ends its body.
 fn find_index_of_returned_parameter(
     hir: &File<'_>,
     bound: &Bound<'_>,
     function: FnId,
 ) -> Option<usize> {
-    let mut returned = hir.skip_type_assertions(find_only_returned_value(hir, bound, function)?);
+    if hir[function]
+        .flags
+        .intersects(Flags::ASYNC | Flags::GENERATOR)
+    {
+        return None;
+    }
+    let mut index = None;
+    let mut ends_body = false;
+    for statement in bound.ids(bound.fns[function.idx()].returns) {
+        let StmtKind::Return(value) = hir[statement].kind else {
+            return None;
+        };
+        let returned = find_index_of_parameter_named(hir, bound, function, value.some()?)?;
+        if index.is_some_and(|known| known != returned) {
+            return None;
+        }
+        index = Some(returned);
+        ends_body |= bound.parent_of_stmt(statement) == Parent::FnBody(function);
+    }
+    index.filter(|_| ends_body)
+}
+
+fn find_index_of_parameter_named(
+    hir: &File<'_>,
+    bound: &Bound<'_>,
+    function: FnId,
+    returned: ExprId,
+) -> Option<usize> {
+    let mut returned = hir.skip_type_assertions(returned);
     while let ExprKind::Binary {
         op: BinOp::Comma,
         right,

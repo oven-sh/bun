@@ -1,5 +1,5 @@
 use super::*;
-use crate::ir::{ClassSlot, PrivateStatePart};
+use crate::ir::{AccessPart, ClassSlot, PrivateStatePart};
 use crate::link::key_context;
 use crate::link::testing::{
     Projects, SHARED_NAME_IMPORTERS, application_file, find_synthetic_export, in_application,
@@ -219,7 +219,12 @@ fn next_function_key(key: FunctionKey) -> Option<FunctionKey> {
             let call = ExprId(1);
             FunctionKey::ExportSetter { file, call }
         }
-        FunctionKey::ExportSetter { .. } => return None,
+        FunctionKey::ExportSetter { .. } => FunctionKey::InitializerAdder(CLASS),
+        FunctionKey::InitializerAdder(_) => {
+            let (member, part) = (MemberId(1), AccessPart::Has);
+            FunctionKey::DecoratorAccess { file, member, part }
+        }
+        FunctionKey::DecoratorAccess { .. } => return None,
     })
 }
 
@@ -298,7 +303,8 @@ fn next_variable_key(key: VariableKey) -> Option<VariableKey> {
         VariableKey::HasSeveralInstances(_) => VariableKey::EvaluationMark(FILE),
         VariableKey::EvaluationMark(_) => VariableKey::AddedStatic(SYMBOL),
         VariableKey::AddedStatic(_) => VariableKey::PrototypeMaker(SYMBOL),
-        VariableKey::PrototypeMaker(_) => return None,
+        VariableKey::PrototypeMaker(_) => VariableKey::DecoratorMetadata(CLASS),
+        VariableKey::DecoratorMetadata(_) => return None,
     })
 }
 

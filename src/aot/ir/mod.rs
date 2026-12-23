@@ -55,7 +55,7 @@ pub use ids::{
     ABSENT_WORD, BlockId, DataId, EvalScopeId, ExpectedResultId, FunctionId, Id, LayoutId,
     ModuleFailureId, ModuleId, PropertyKeyId, StringId, TypeId, TypeSiteId, ValueId, VariableId,
 };
-pub use keys::{ClassSlot, FunctionKey, LayoutKey, PrivateStatePart, VariableKey};
+pub use keys::{AccessPart, ClassSlot, FunctionKey, LayoutKey, PrivateStatePart, VariableKey};
 pub use name_class::classify_name;
 pub use packed_function::PackedFunction;
 pub use packed_layout::{PackScratch, PackedLayout};

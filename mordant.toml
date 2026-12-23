@@ -29,7 +29,7 @@ cell-types = ["JsCell", "RacyCell", "AtomicCell"]
 # Strings, for the lints that follow an error message.
 text-types = [
     "string::String", "SharedString", "MutableString", "ArenaString", "StringView", "EncodedSlice", "Utf8Bytes",
-    "ZStr", "ZBox", "BStr", "BString", "BabyVec", "RawSlice", "StoreStr",
+    "ZStr", "ZBox", "BStr", "BString", "BabyVec", "RawSlice", "StoreStr", "StringOr*", "Utf8WithString",
 ]
 logged-messages = ["bun_ast::Data::text", "bun_sema_driver::Diagnostic::text"]
 # Stores each field in an array of its own.

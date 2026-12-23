@@ -225,6 +225,18 @@ fn read(home: &str, run: &dyn Fn(&str) -> Vec<u8>) -> Result<OpenError, Read> {
     }
 }
 
+fn read_by_pointer(run: fn(&str) -> Vec<u8>) -> Read {
+    Read::SaidByGitIsFine(run("git status"))
+}
+
+fn beside_a_cause(it: Result<u32, (String, std::io::Error)>) -> Result<u32, Read> {
+    it.map_err(|(path, _)| Read::Missing(path))
+}
+
+fn describing_is_fine(_: &Read, reason: &mut String) {
+    reason.push_str("cannot read the file");
+}
+
 fn ping() -> impl Copy {
     pong
 }

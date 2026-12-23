@@ -1362,6 +1362,7 @@ template<u32 n> static V invoke_with(SIX) {
 #define BY_COUNT(name) constexpr auto part_##name##0 = name##_with<0>, part_##name##1 = name##_with<1>, part_##name##2 = name##_with<2>, part_##name##3 = name##_with<3>, part_##name##4 = name##_with<4>;
 BY_COUNT(call) BY_COUNT(new) BY_COUNT(invoke)
 #include "rosters.h"
+#include "stretches.h"
 constexpr auto part_need_class = part_new0;
 // Their caller has set state.call and state.arguments.
 constexpr auto part_call = call_with<5>, part_new = new_with<5>;

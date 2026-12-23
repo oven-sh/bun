@@ -46,6 +46,10 @@ test.concurrent.skipIf(!hasTier).each([
   ["a direct eval", "console.log((text => eval(text))(process.argv[2]));"],
   ["a formula", "for (const { length } of process.argv) console.log(isFinite(Math.fround(length)));"],
   ["the name of a rare formula", "for (const { tanh, length } of process.argv) console.log(tanh(length * 2));"],
+  [
+    "a stretch that reads a property of a number",
+    "const wrap = x => ({ x: x.value ?? x }); function f(n) { let sum = 0; for (let k = 0; k < n; k++) sum += wrap(k * 2).x; return sum; } console.log(f(process.argv.length));",
+  ],
   ["an argument by name", "console.log(process.argv.map(function (name) { return arguments[name]; }));"],
   ["import.meta", "console.log(typeof import.meta[process.argv[2]]);"],
 ])(

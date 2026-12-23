@@ -462,9 +462,9 @@ function consult(id: number) {
     );
   });
 }
-function otherFunction(id: number) {
+function otherFunction(id: number, maxSize = MAX_INLINED_SOURCE) {
   const found = consult(id);
-  if (found && found.fn.size < MAX_INLINED_SOURCE) return (found.flow ??= takeFlow(id));
+  if (found && found.fn.size < maxSize) return (found.flow ??= takeFlow(id));
 }
 
 /** As if each block had its group, but were cold. */

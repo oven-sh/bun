@@ -1,5 +1,5 @@
 use crate::mal_prelude::*;
-use bun_core::string_joiner::{StringJoiner, Watcher};
+use bun_core::string_joiner::StringJoiner;
 use bun_sourcemap::{LineColumnOffset, LineColumnOffsetOptional};
 
 use crate::chunk::ChunkOutput;
@@ -15,12 +15,7 @@ pub(crate) fn post_process_css_chunk<'r, 'a: 'r>(
     chunk: &Chunk<'a>,
     output: &mut ChunkOutput<'r, '_>,
 ) -> Result<(), crate::Error> {
-    // Avoid FRU `..Default::default()` — StringJoiner impls Drop (E0509).
     let mut j = StringJoiner::default();
-    j.watcher = Watcher {
-        input: chunk.unique_key,
-        ..Default::default()
-    };
 
     let mut line_offset: LineColumnOffsetOptional =
         if chunk.content.sourcemap(&c.options) != options::SourceMapOption::None {

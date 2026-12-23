@@ -153,13 +153,12 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             let import_id: &[u8] = *import_id; // must be given '[N][]const u8'
             let ref_ = self.new_symbol(SymbolKind::Import, import_id)?;
             if self.hot_reloading {
-                self.get_symbol(ref_).namespace_alias =
-                    Some(bun_alloc::ast_box(G::NamespaceAlias {
-                        namespace_ref,
-                        alias: bun_ast::StoreStr::new(import_id),
-                        import_record_index: record,
-                        ..Default::default()
-                    }));
+                self.get_symbol(ref_).namespace_alias = Some(self.bump.alloc(G::NamespaceAlias {
+                    namespace_ref,
+                    alias: bun_ast::StoreStr::new(import_id),
+                    import_record_index: record,
+                    ..Default::default()
+                }));
             }
             *out_ref = self.new_expr(E::ImportIdentifier {
                 ref_,
@@ -250,17 +249,9 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
         });
 
         let mut top_level_symbols_to_parts = TopLevelSymbolToParts::default();
-        let generated_len = self.current_scope.generated.len();
-        top_level_symbols_to_parts.ensure_total_capacity(generated_len);
-        // `ArrayHashMap` keeps keys/values in private `Vec`s and rebuilds
-        // hashes on every `put_assume_capacity`, so a plain pre-reserved
-        // insert loop suffices (and `re_index` is a no-op here). `Vec` is
-        // move-only, so allocate a fresh one per key.
         for &ref_ in self.current_scope.generated.slice() {
-            top_level_symbols_to_parts
-                .put_assume_capacity(ref_, bun_alloc::AstAlloc::vec_from_slice(&[1]));
+            top_level_symbols_to_parts.push(ref_, 1);
         }
-        top_level_symbols_to_parts.re_index();
 
         // For more details on this section, look at js_parser.toAST
         // This is mimicking how it calls ImportScanner

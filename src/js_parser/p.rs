@@ -1904,15 +1904,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return None;
         }
 
-        // Add everything in the file to the histogram
+        // Add everything in the file but its comments to the histogram
         let mut freq = *renamed;
-
-        freq.scan(&self.source.contents, 1);
-
-        // Subtract out all comments
-        for comment_range in self.lexer.all_comments.iter() {
-            freq.scan(self.source.text_for_range(*comment_range), -1);
-        }
+        freq.scan_except(&self.source.contents, &self.lexer.all_comments);
 
         // Subtract out all import paths
         for record in self.import_records.items() {
@@ -2534,7 +2528,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if self.options.features.hot_module_reloading {
                 let symbol = &mut self.symbols[ref_.inner_index() as usize];
                 if symbol.namespace_alias.is_none() {
-                    symbol.namespace_alias = Some(bun_alloc::ast_box(js_ast::NamespaceAlias {
+                    symbol.namespace_alias = Some(self.arena.alloc(js_ast::NamespaceAlias {
                         namespace_ref,
                         alias: js_ast::StoreStr::new(alias_name),
                         import_record_index: import_record_i,
@@ -3813,7 +3807,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if self.options.features.hot_module_reloading {
                     let symbol = &mut self.symbols[r#ref.inner_index() as usize];
                     if symbol.namespace_alias.is_none() {
-                        symbol.namespace_alias = Some(bun_alloc::ast_box(js_ast::NamespaceAlias {
+                        symbol.namespace_alias = Some(self.arena.alloc(js_ast::NamespaceAlias {
                             namespace_ref: stmt.namespace_ref,
                             alias: js_ast::StoreStr::new(b"default"),
                             import_record_index: stmt.import_record_index,
@@ -3896,7 +3890,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if self.options.features.hot_module_reloading {
                 let symbol = &mut self.symbols[r#ref.inner_index() as usize];
                 if symbol.namespace_alias.is_none() {
-                    symbol.namespace_alias = Some(bun_alloc::ast_box(js_ast::NamespaceAlias {
+                    symbol.namespace_alias = Some(self.arena.alloc(js_ast::NamespaceAlias {
                         namespace_ref: stmt.namespace_ref,
                         alias: js_ast::StoreStr::new(alias),
                         import_record_index: stmt.import_record_index,
@@ -8179,6 +8173,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut top_level_symbols_to_parts = bun_ast::ast_result::TopLevelSymbolToParts::default();
 
         if self.options.bundle {
+            let declared = parts.iter().map(|it| it.declared_symbols.top_level_count());
+            top_level_symbols_to_parts = bun_ast::ast_result::TopLevelSymbolToParts::with_capacity(
+                declared.sum::<usize>() + 1,
+            );
+
             // Each part tracks the other parts it depends on within this file
             // closure captures (top_level, symbols) via the `ctx` arg of
             // `for_each_top_level_symbol`, since the iterator borrows `parts` while the
@@ -8203,19 +8202,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // declarations with the same name, for example.
                         let r#ref = js_ast::symbol::follow_symbols(ctx.symbols, input);
 
-                        ctx.top_level
-                            .entry(r#ref)
-                            .or_insert_with(bun_alloc::AstAlloc::vec)
-                            .push(ctx.part_index);
+                        ctx.top_level.push(r#ref, ctx.part_index);
                     },
                 );
             }
 
             // Pulling in the exports of this module always pulls in the export part
-            top_level_symbols_to_parts
-                .entry(self.exports_ref)
-                .or_insert_with(bun_alloc::AstAlloc::vec)
-                .push(js_ast::NAMESPACE_EXPORT_PART_INDEX);
+            top_level_symbols_to_parts.push(self.exports_ref, js_ast::NAMESPACE_EXPORT_PART_INDEX);
         }
 
         let force_cjs_to_esm = self.unwrap_all_requires

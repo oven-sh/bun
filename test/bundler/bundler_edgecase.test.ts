@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
+import { bunEnv, bunExe, compileFixture, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/commands";
@@ -5477,3 +5477,309 @@ for (const backend of ["api", "cli"] as const) {
     });
   });
 }
+
+describe("bundler", () => {
+  // Each file is found through the one before it, so the earlier resolution is always known.
+  itBundled("edgecase/SameSpecifierResolvesByDirectoryKindAndAttribute", {
+    files: {
+      "/entry.js": `import v from "pkg"; import d from "./d.json"; import "./b.js"; console.log(v, d);`,
+      "/b.js": `import d from "./d.json" with { type: "text" }; import "./c.js"; console.log(require("pkg"), d);`,
+      "/c.js": `import v from "pkg"; import d from "./d.json"; import "./sub/e.js"; console.log(v, d);`,
+      "/sub/e.js": `import v from "pkg"; import d from "./d.json"; console.log(v, d);`,
+      "/d.json": `1e1`,
+      "/sub/d.json": `2`,
+      "/node_modules/pkg/package.json": `{ "exports": { "import": "./i.js", "require": "./r.js" } }`,
+      "/node_modules/pkg/i.js": `export default "import";`,
+      "/node_modules/pkg/r.js": `module.exports = "require";`,
+      "/sub/node_modules/pkg/index.js": `export default "nested";`,
+    },
+    run: { stdout: "nested 2\nimport 10\nrequire 1e1\nimport 10" },
+  });
+
+  test.concurrent("edgecase/SameSpecifierResolvesByTarget", async () => {
+    using dir = tempDir("bundler-specifier-target", {
+      "server.js": `import v from "pkg"; import page from "./index.html"; console.log(v, page);`,
+      "index.html": `<script type="module" src="./client.js"></script>`,
+      // Puts the server's file in the browser's graph too.
+      "client.js": `import "./node_modules/pkg/s.js"; import "./late.js";`,
+      "late.js": `import v from "pkg"; console.log(v);`,
+      "node_modules/pkg/package.json": `{ "exports": { "browser": "./b.js", "default": "./s.js" } }`,
+      "node_modules/pkg/b.js": `export default "for browser";`,
+      "node_modules/pkg/s.js": `export default "for server";`,
+    });
+    const { outputs } = await Bun.build({ entrypoints: [join(String(dir), "server.js")], target: "bun" });
+    const texts = await Promise.all(outputs.map(it => it.text()));
+    expect(
+      texts
+        .join("")
+        .match(/for (browser|server)/g)!
+        .sort(),
+    ).toEqual(["for browser", "for server"]);
+  });
+
+  // The parser reads the comments of `a < b` twice: first as type arguments.
+  test.concurrent("edgecase/CommentsDoNotPickMinifiedNames", async () => {
+    async function build(comment: string) {
+      using dir = tempDir("bundler-comment-names", {
+        "entry.ts": `${comment}export function f(a, b) { return ${comment}${comment} a < ${comment} b; }${comment}`,
+      });
+      const { outputs } = await Bun.build({ entrypoints: [join(String(dir), "entry.ts")], minify: true });
+      return outputs[0].text();
+    }
+    expect(await build(`/* ${Buffer.alloc(1024, "Z")} */`)).toBe(await build(""));
+  });
+
+  for (const late of [false, true])
+    itBundled(`edgecase/NamesAskedOfExportStarsOneAfterAnother${late ? "ResolvedByPlugin" : ""}`, {
+      plugins(build) {
+        if (late) build.onResolve({ filter: /inner/ }, async () => undefined);
+      },
+      files: {
+        "/entry.js": `import { a } from "pkg"; import "./second.js"; console.log(a);`,
+        "/second.js": `import { b } from "pkg"; import "./third.js"; console.log(b);`,
+        "/third.js": `import { c, named } from "pkg"; console.log(c, named);`,
+        "/node_modules/pkg/package.json": `{ "sideEffects": false }`,
+        "/node_modules/pkg/index.js": `export * from "./a.js"; export * from "./inner.js"; export { named } from "./named.js";`,
+        "/node_modules/pkg/inner.js": `export { b } from "./b.js"; export { c } from "./c.js";`,
+        ...Object.fromEntries(
+          ["a", "b", "c", "named"].map(it => [`/node_modules/pkg/${it}.js`, `export const ${it} = "${it}";`]),
+        ),
+      },
+      run: { stdout: "c named\nb\na" },
+    });
+
+  // Until held.js is answered, inner.js is asked for single names. Only the request for `b` brings in `c`.
+  itBundled("edgecase/NamesAskedOfExportStarWhilePluginHoldsAnImport", {
+    plugins(build) {
+      const { promise, resolve } = Promise.withResolvers<undefined>();
+      build.onResolve({ filter: /^\.\/inner/ }, () => undefined);
+      build.onResolve({ filter: /^\.\/held/ }, () => promise);
+      build.onResolve({ filter: /^\.\/release/ }, () => void resolve(undefined));
+    },
+    files: {
+      "/entry.js": `import { b } from "pkg"; console.log(b);`,
+      "/node_modules/pkg/package.json": `{ "sideEffects": false }`,
+      "/node_modules/pkg/index.js": `export * from "./inner.js"; import "./held.js";`,
+      "/node_modules/pkg/inner.js": `import "./late.js"; export { a } from "./a.js"; import { b, c } from "./deep.js"; export { b }; console.log(c);`,
+      "/node_modules/pkg/late.js": `import { a, b } from "./index.js"; import "./release.js"; export default a + b;`,
+      "/node_modules/pkg/deep.js": `export { b } from "./b.js"; export { c } from "./c.js";`,
+      ...Object.fromEntries(
+        ["a", "b", "c", "held", "release"].map(it => [`/node_modules/pkg/${it}.js`, `export const ${it} = "${it}";`]),
+      ),
+    },
+    run: { stdout: "c\nb" },
+  });
+
+  // a.ts is found through the barrel, so `b` is always asked for after the barrel deferred it.
+  itBundled("edgecase/UnusedAbsoluteImportOfBarrelIsNoDependency", ({ root }) => ({
+    files: {
+      "/entry.ts": `import "./other.ts"; require("./user.ts");`,
+      "/other.ts": `export type T = 1; await 0; console.log("other");`,
+      "/user.ts": `import { a } from "./pkg/index.ts"; console.log(a());`,
+      "/pkg/package.json": `{ "name": "pkg", "sideEffects": false }`,
+      "/pkg/index.ts": `
+        import { T } from ${JSON.stringify(join(root, "other.ts"))};
+        export { a } from "./a.ts";
+        export { b } from "./b.ts";
+      `,
+      "/pkg/a.ts": `import { b } from "./index.ts"; export const a = () => b;`,
+      "/pkg/b.ts": `export const b = "b";`,
+    },
+    run: { stdout: "other\nb" },
+  }));
+
+  // The output is the same either way, so only the time shows it.
+  test.serial("edgecase/ManyExportStarsTakeLinearTime", async () => {
+    const count = isDebug ? 5_000 : 20_000;
+    const names = Array.from({ length: 1_000 }, (_, i) => `a${i}`).join();
+    async function cpuTime(clause: string) {
+      const line = `export ${clause} from "./empty.js";\n`;
+      using dir = tempDir("bundler-many-export-stars", {
+        "entry.js": `import { ${names} } from "./barrel.js"; console.log(a0);`,
+        "barrel.js": `export * from "./lib.js";` + Buffer.alloc(count * line.length, line),
+        "lib.js": `export let ${names};`,
+        "empty.js": `export {};`,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build", "entry.js", "--minify-whitespace"],
+        env: bunEnv,
+        cwd: String(dir),
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "var a0;console.log(a0);\n", stderr: "", exitCode: 0 });
+      return Number(proc.resourceUsage()!.cpuTime.total);
+    }
+    const [stars, withoutStars] = await Promise.all([cpuTime("*"), cpuTime("{}")]);
+    const clockTicks = 50_000;
+    expect(stars).toBeLessThan(withoutStars * 2 + clockTicks);
+  });
+
+  // `Bun.build` looks again for a directory that was missing. Here it is made while second.js is parsed.
+  describe("edgecase/SameSpecifierFindsDirectoryMadeBy", () => {
+    const files = (inSecond: string) => ({
+      "tsconfig.json": `{ "compilerOptions": { "paths": { "@/*": ["./made/*", "./fallback/*"] } } }`,
+      "fallback/v.js": `export default "fallback";`,
+      "entry.js": `import v from "@/v"; import "./second.js"; console.log(v);`,
+      "second.js": `import v from "@/v"; console.log(v); ${inSecond}`,
+    });
+    async function bundledValues(dir: string, plugins: Bun.BunPlugin[] = []) {
+      const { outputs } = await Bun.build({ entrypoints: [join(dir, "entry.js")], plugins });
+      return (await outputs[0].text()).match(/"(fallback|made)"/g);
+    }
+    const expected = [`"fallback"`, `"made"`];
+
+    test.serial("Macro", async () => {
+      using dir = tempDir("bundler-specifier-macro", {
+        ...files(`import { make } from "./macro.js" with { type: "macro" }; make();`),
+        "macro.js": `export const make = () => Bun.write(import.meta.dir + "/made/v.js", 'export default "made";');`,
+      });
+      expect(await bundledValues(String(dir))).toEqual(expected);
+    });
+
+    const canCompileAddon = !isWindows && ["cc", "clang", "gcc"].some(name => Bun.which(name));
+    test.serial.skipIf(!canCompileAddon)("NativePlugin", async () => {
+      using dir = tempDir("bundler-specifier-native", {
+        ...files(""),
+        "staged/v.js": `export default "made";`,
+        "addon.c": ({ root }) => `
+          #include <stdio.h>
+          const char *BUN_PLUGIN_NAME = "make";
+          void *napi_register_module_v1(void *env, void *exports) { return exports; }
+          void make(void *args, void *result) { rename("${root}/staged", "${root}/made"); }
+        `,
+      });
+      const addon = { exports: {} };
+      process.dlopen(addon, compileFixture(join(String(dir), "addon.c")));
+      const plugin: Bun.BunPlugin = {
+        name: "make",
+        setup(build) {
+          build.onBeforeParse({ filter: /second\.js$/ }, { napiModule: addon.exports, symbol: "make" });
+        },
+      };
+      expect(await bundledValues(String(dir), [plugin])).toEqual(expected);
+    });
+  });
+
+  // Serial, because another build in this process can clear the cache too.
+  test.serial.each(["macro", "plugin"])("edgecase/SameSpecifierFindsFileWrittenBy %s", async writer => {
+    using dir = tempDir("bundler-specifier-written", {
+      "entry.js": `import "./lib/m"; import "./late.js";`,
+      "lib/m.js": `console.log("old file");`,
+      "late.js": `import "./lib/m"; import { write } from "./macro.js" with { type: "macro" }; write();`,
+      "macro.js": `
+        import { writeFileSync } from "node:fs";
+        export function write() {
+          writeFileSync(import.meta.dir + "/lib/m.tsx", 'console.log("new file");');
+          // Not in the cached listing, so the directory is read again.
+          Bun.resolveSync("./lib/m.tsx", import.meta.dir);
+        }`,
+    });
+    async function load() {
+      await Bun.write(join(String(dir), "lib/m.tsx"), `console.log("new file");`);
+      // A later build reads the directory again.
+      await Bun.build({ entrypoints: [join(String(dir), "lib/m.js")] });
+      return { contents: `import "./lib/m";` };
+    }
+    const plugin: Bun.BunPlugin = { name: "write", setup: build => void build.onLoad({ filter: /late\.js$/ }, load) };
+    const { outputs } = await Bun.build({
+      entrypoints: [join(String(dir), "entry.js")],
+      plugins: writer === "plugin" ? [plugin] : [],
+    });
+    expect((await outputs[0].text()).match(/(old|new) file/g)).toEqual(["old file", "new file"]);
+  });
+
+  itBundled("edgecase/SameSpecifierWithQueryStaysItsOwnModule", {
+    files: {
+      "/entry.js": `import a from "./m.js"; import b from "./m.js?x"; import c from "./c.js"; console.log(c === a, c === b);`,
+      "/c.js": `export { default } from "./m.js?x";`,
+      "/m.js": `export default {};`,
+    },
+    run: { stdout: "false true" },
+  });
+
+  test.concurrent("edgecase/SourceMapsOfManyFilesWithDeadOnes", async () => {
+    const live = Array.from({ length: 40 }, (_, i) => `console.log(${i});`);
+    using dir = tempDir("bundler-live-maps", {
+      "entry.js": `import { unused } from "dead";` + live.map((_, i) => `import "./m${i}.js";`).join(""),
+      "node_modules/dead/package.json": `{ "name": "dead", "sideEffects": ["*.css"] }`,
+      "node_modules/dead/index.js": `import "./a.css"; export const unused = 1;`,
+      "node_modules/dead/a.css": `a { color: red }`,
+      ...Object.fromEntries(live.map((code, i) => [`m${i}.js`, code])),
+    });
+    const { outputs } = await Bun.build({
+      entrypoints: [join(String(dir), "entry.js")],
+      outdir: join(String(dir), "out"),
+      sourcemap: "external",
+      minify: { whitespace: true },
+    });
+    const [js, css] = await Promise.all(
+      [".js.map", ".css.map"].map(end => outputs.find(it => it.path.endsWith(end))!.json()),
+    );
+    expect(js.sourcesContent).toEqual(live);
+    expect(js.mappings).toStartWith("AAAA,QAAQ,IAAI,CAAC,ECAb,QAAQ,IAAI,CAAC,");
+    expect(css.sourcesContent).toEqual([`a { color: red }`]);
+  });
+
+  // Among more than 32 files, a large one gets its line offsets and is printed apart from the others.
+  test.concurrent.each([
+    ["alone", "", "AAEA,QAAQ,IAAI,CAAC"],
+    ["after a small one", `import "./small.js";`, "AAAA,QAAQ,IAAI,CAAC,ECEb,QAAQ,IAAI,CAAC"],
+  ])("edgecase/SourceMapOfLargeFileWithDeadOnes %s", async (_, imports, mappings) => {
+    const dead = Array.from({ length: 40 }, (_, i) => `m${i}.js`);
+    using dir = tempDir("bundler-large-map", {
+      "entry.js": `import { unused } from "dead";${imports}\n// ${Buffer.alloc(128 * 1024, "x")}\nconsole.log(1);`,
+      "small.js": `console.log(0);`,
+      "node_modules/dead/package.json": `{ "name": "dead", "sideEffects": false }`,
+      "node_modules/dead/index.js": dead.map(name => `import "./${name}";`).join("") + `export const unused = 1;`,
+      ...Object.fromEntries(dead.map(name => [`node_modules/dead/${name}`, `export {};`])),
+    });
+    const { outputs } = await Bun.build({
+      entrypoints: [join(String(dir), "entry.js")],
+      sourcemap: "external",
+      minify: { whitespace: true },
+    });
+    expect((await outputs[0].sourcemap!.json()).mappings).toBe(mappings);
+  });
+
+  // With 600 files, the linker's batches end at other files on 2 threads than on 8.
+  test.concurrent.each(["", "--minify --splitting"])("edgecase/OutputIsTheSameOnAnyNumberOfThreads %s", async flags => {
+    const names = Array.from({ length: 600 }, (_, i) => `m${i}`);
+    using dir = tempDir("bundler-threads", {
+      "entry.js": `import { one } from "./one.js"; import("./all.js").then(all => console.log(Object.values(all).reduce((sum, f) => sum + f(), one)));`,
+      "one.js": `export const one = 1;`,
+      "all.js": names.map(name => `export { f as ${name} } from "./${name}.js";`).join("\n"),
+      ...Object.fromEntries(
+        names.map((name, i) => [
+          `${name}.js`,
+          i % 50 === 49
+            ? `module.exports = { f: () => ${i} };`
+            : `import { one } from "./one.js"; export function f(n = ${i}) { return n * one; }`,
+        ]),
+      ),
+    });
+    async function run(threads: string, ...args: string[]) {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), ...args],
+        env: { ...bunEnv, UV_THREADPOOL_SIZE: threads },
+        cwd: String(dir),
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      return stdout;
+    }
+    async function build(threads: string) {
+      const out = join(String(dir), `out${threads}`);
+      await run(threads, "build", "./entry.js", "--sourcemap", `--outdir=${out}`, ...flags.split(" ").filter(Boolean));
+      return Promise.all(
+        readdirSync(out)
+          .sort()
+          .map(async name => [name, await Bun.file(join(out, name)).text()]),
+      );
+    }
+    const [few, many] = await Promise.all([build("2"), build("8")]);
+    expect(many).toEqual(few);
+    expect(await run("2", "./out8/entry.js")).toBe("179701\n");
+  });
+});

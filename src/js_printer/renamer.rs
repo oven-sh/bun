@@ -182,7 +182,7 @@ pub struct MinifyRenamer {
     pub(crate) kept_names: Option<KeptNames>,
 }
 
-pub(crate) type TopLevelSymbolSlotMap = HashMap<Ref, usize>;
+pub(crate) type TopLevelSymbolSlotMap = bun_hash::FxHashMap<Ref, usize>;
 
 impl MinifyRenamer {
     pub fn init(
@@ -274,7 +274,11 @@ impl MinifyRenamer {
         }
 
         if let Some(i) = symbol.nested_scope_slot() {
-            let slot = &mut self.slots[ns][i as usize];
+            let slots = &mut self.slots[ns];
+            if slots.len() <= i as usize {
+                slots.resize(i as usize + 1, SymbolSlot::default());
+            }
+            let slot = &mut slots[i as usize];
             slot.count += count;
             if symbol.must_start_with_capital_letter_for_jsx() {
                 slot.needs_capital_for_jsx = true;
@@ -286,41 +290,38 @@ impl MinifyRenamer {
             stable_source_index: stable_source_indices[ref_.source_index() as usize],
             ref_,
             count,
+            namespace: ns,
+            needs_capital_for_jsx: symbol.must_start_with_capital_letter_for_jsx(),
         });
     }
 
-    pub fn allocate_top_level_symbol_slots(
-        &mut self,
-        symbols: &symbol::Map,
-        top_level_symbols: &[StableSymbolCount],
-    ) {
+    /// Adds what `other` accumulated for the symbols of nested scopes.
+    pub fn add_nested_counts(&mut self, other: &MinifyRenamer) {
+        for (ns, counted) in &other.slots {
+            for (slot, counted) in self.slots[ns][..counted.len()].iter_mut().zip(counted) {
+                slot.count += counted.count;
+                slot.needs_capital_for_jsx |= counted.needs_capital_for_jsx;
+            }
+        }
+    }
+
+    pub fn allocate_top_level_symbol_slots(&mut self, top_level_symbols: &[StableSymbolCount]) {
         // Upper bound (a ref can repeat across files); sizes the map and the
         // default namespace, where nearly all top-level symbols live, once.
         self.top_level_symbol_to_slot
-            .ensure_total_capacity(top_level_symbols.len());
+            .reserve(top_level_symbols.len());
         self.slots[SlotNamespace::Default].reserve(top_level_symbols.len());
         for stable in top_level_symbols {
-            let symbol: &Symbol = symbols.get_const(stable.ref_).unwrap();
-            let ns = symbol.slot_namespace();
-            let must_start_with_capital = symbol.must_start_with_capital_letter_for_jsx();
-            let slots = &mut self.slots[ns];
-
-            let gpe = self.top_level_symbol_to_slot.get_or_put(stable.ref_);
-            if gpe.found_existing {
-                let slot = &mut slots[*gpe.value_ptr];
-                slot.count += stable.count;
-                if must_start_with_capital {
-                    slot.needs_capital_for_jsx = true;
-                }
-            } else {
-                *gpe.value_ptr = slots.len();
-                slots.push(SymbolSlot {
-                    name: InlineString::default(),
-                    count: stable.count,
-                    needs_capital_for_jsx: must_start_with_capital,
-                    pinned: false,
+            let slots = &mut self.slots[stable.namespace];
+            let index = *self
+                .top_level_symbol_to_slot
+                .entry(stable.ref_)
+                .or_insert_with(|| {
+                    slots.push(SymbolSlot::default());
+                    slots.len() - 1
                 });
-            }
+            slots[index].count += stable.count;
+            slots[index].needs_capital_for_jsx |= stable.needs_capital_for_jsx;
         }
     }
 
@@ -427,11 +428,27 @@ pub struct StableSymbolCount {
     pub(crate) stable_source_index: u32,
     pub(crate) ref_: Ref,
     pub(crate) count: u32,
+    namespace: SlotNamespace,
+    needs_capital_for_jsx: bool,
 }
 
 pub(crate) type StableSymbolCountArray = Vec<StableSymbolCount>;
 
 impl StableSymbolCount {
+    /// One entry per symbol, where its first one is. `allocate_top_level_symbol_slots` makes the same of both lists.
+    pub fn sum_by_symbol(counts: &[Self]) -> Vec<Self> {
+        let mut index_of = bun_hash::FxHashMap::<Ref, usize>::default();
+        let mut sums: Vec<Self> = Vec::new();
+        for it in counts {
+            let index = *index_of.entry(it.ref_).or_insert_with(|| {
+                sums.push(Self { count: 0, ..*it });
+                sums.len() - 1
+            });
+            sums[index].count += it.count;
+        }
+        sums
+    }
+
     /// What is used the most comes first.
     pub fn order(&self) -> (Reverse<u32>, u32, u32) {
         (
@@ -873,16 +890,6 @@ impl<'a> NumberRenamer<'a> {
         if let Some(row) = self.row(ref_.source_index()) {
             store_name(&mut self.names[row], ref_.inner_index(), name);
         }
-    }
-
-    pub fn add_top_level_declared_symbols(
-        &mut self,
-        symbols: &symbol::Map,
-        declared_symbols: &js_ast::DeclaredSymbolList,
-    ) {
-        js_ast::DeclaredSymbol::for_each_top_level_symbol(declared_symbols, self, |r, ref_| {
-            r.add_top_level_symbol(symbols, ref_)
-        });
     }
 
     /// Takes the names a `NestedRenamer` over this renamer assigned.
@@ -1434,25 +1441,29 @@ pub fn for_each_reserved_name_in_scope<'a>(
     symbols: &symbol::Map<'a>,
     f: &mut impl FnMut(&'a [u8]),
 ) {
-    for member in scope.members.values() {
-        let symbol: &Symbol = symbols.get_const(member.ref_).unwrap();
-        if symbol.kind == symbol::Kind::Unbound || symbol.must_not_be_renamed() {
-            f(symbol.original_name);
+    // No recursion: this thread's stack can be smaller than that of the thread that parsed the file.
+    let mut pending = vec![scope];
+    while let Some(scope) = pending.pop() {
+        for member in scope.members.values() {
+            let symbol: &Symbol = symbols.get_const(member.ref_).unwrap();
+            if symbol.kind == symbol::Kind::Unbound || symbol.must_not_be_renamed() {
+                f(symbol.original_name);
+            }
         }
-    }
 
-    for ref_ in scope.generated.slice() {
-        let symbol: &Symbol = symbols.get_const(*ref_).unwrap();
-        if symbol.kind == symbol::Kind::Unbound || symbol.must_not_be_renamed() {
-            f(symbol.original_name);
+        for ref_ in scope.generated.slice() {
+            let symbol: &Symbol = symbols.get_const(*ref_).unwrap();
+            if symbol.kind == symbol::Kind::Unbound || symbol.must_not_be_renamed() {
+                f(symbol.original_name);
+            }
         }
-    }
 
-    // Keep traversing down the scope tree toward a direct "eval" or a "with" to get all reserved names
-    if scope.contains_direct_eval || scope.contains_with {
-        for child in scope.children() {
-            if child.contains_direct_eval || child.contains_with {
-                for_each_reserved_name_in_scope(child, symbols, f);
+        // Keep traversing down the scope tree toward a direct "eval" or a "with" to get all reserved names
+        if scope.contains_direct_eval || scope.contains_with {
+            for child in scope.children().rev() {
+                if child.contains_direct_eval || child.contains_with {
+                    pending.push(child);
+                }
             }
         }
     }

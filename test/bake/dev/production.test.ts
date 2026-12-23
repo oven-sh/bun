@@ -698,6 +698,30 @@ export default function () {
     expect(exitCode).toBe(1);
   });
 
+  test.concurrent('a missing export is reported ahead of `export * as` of a "use client" file', async () => {
+    using dir = tempDir("bake-production-missing-export", {
+      "server.ts": `export function registerClientReference(value) { return value; }`,
+      "routes/index.js": `import "../first.js"; import { Dialog } from "../ui.js"; export default () => Dialog;`,
+      "first.js": `import { missing } from "./empty.js"; console.log(missing);`,
+      "empty.js": `export {};`,
+      "ui.js": `export * as Dialog from "./dialog.js";`,
+      "dialog.js": `"use client"; export function Root() {}`,
+      "app.ts": `
+        const fsr = { root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" };
+        const serverComponents = { separateSSRGraph: true, serverRuntimeImportSource: "./server.ts" };
+        export default { app: { framework: { fileSystemRouterTypes: [fsr], serverComponents } } };
+      `,
+    });
+
+    const { exitCode, stderr } = await Bun.$`${bunExe()} build --app ./app.ts`
+      .cwd(String(dir))
+      .env(bunEnv)
+      .quiet()
+      .throws(false);
+    expect(stderr.toString()).toContain('No matching export in "empty.js" for import "missing"');
+    expect(exitCode).toBe(1);
+  });
+
   test("builds a framework without server components and keeps its client entry point", async () => {
     using dir = tempDir("bake-production-custom-framework", {
       "client.ts": `console.log("client loaded");`,

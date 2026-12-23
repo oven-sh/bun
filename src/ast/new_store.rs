@@ -337,7 +337,10 @@ macro_rules! thread_local_ast_store {
                 }
             }
 
-            #[inline]
+            // A copy for each place that makes a node adds up in the binary.
+            #[cfg_attr(not(bun_asan), inline(never))]
+            // ASAN gives the `value` of each call its own stack slot, in the parser's recursive frames.
+            #[cfg_attr(bun_asan, inline)]
             pub fn append<T: $crate::new_store::StoredIn<Backing>>(
                 value: T,
             ) -> $crate::StoreRef<T> {

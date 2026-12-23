@@ -2,16 +2,11 @@ use crate::mal_prelude::*;
 use bun_alloc::ArenaVecExt as _;
 use bun_collections::{ArrayHashMap, AutoBitSet, VecExt, index_sort};
 use bun_sort::SortByNumber;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::Ordering;
 
 use crate::LinkerContext;
-use crate::js_meta;
 use crate::linker_context_mod::{ChunkMeta, ChunkMetaMap, debug};
-use crate::linker_graph::is_external_dynamic_import;
-use crate::{
-    Chunk, CrossChunkImportItem, Index, IndexInt, Ref, RefImportData, ResolvedExports, StableRef,
-    WrapKind, chunk,
-};
+use crate::{Chunk, CrossChunkImportItem, Index, IndexInt, Ref, StableRef, WrapKind, chunk};
 
 pub(crate) fn compute_cross_chunk_dependencies<'a>(
     c: &mut LinkerContext<'_, 'a>,
@@ -32,278 +27,264 @@ pub(crate) fn compute_cross_chunk_dependencies<'a>(
         })
         .collect();
 
-    {
-        let module_preload = c.module_preload();
-        let ast = c.graph.ast.split_mut();
-        let (meta, files) = (&c.graph.meta, &c.graph.files);
+    let files_by_chunk = chunks.iter().map(|chunk| match chunk.content {
+        chunk::Content::Javascript(_) => chunk.files_with_parts_in_chunk.keys(),
+        _ => &[],
+    });
+    let linker = &*c;
+    let mut uses = linker.map_batches_by_chunk(files_by_chunk, |chunk_index, files| {
+        walk_files(linker, chunk_index, files)
+    });
 
-        let mut cross_chunk_dependencies = CrossChunkDependencies {
-            chunks,
-            chunk_meta: &mut chunk_metas,
-            parts: ast.parts,
-            import_records: ast.import_records,
-            flags: meta.items_flags(),
-            ast_flags: ast.flags,
-            entry_point_chunk_indices: files.items_entry_point_chunk_index(),
-            imports_to_bind: meta.items_imports_to_bind(),
-            wrapper_refs: ast.wrapper_ref,
-            exports_refs: ast.exports_ref,
-            sorted_and_filtered_export_aliases: meta.items_sorted_and_filtered_export_aliases(),
-            resolved_exports: meta.items_resolved_exports(),
-            entry_point_kinds: files.items_entry_point_kind(),
-            parts_live: &c.graph.parts_live,
-            preload_entries: module_preload.then_some(&c.preload_entries),
-            chunks_runtime_ref: c.chunks_runtime_ref,
-            symbols: &c.graph.symbols,
-        };
+    // Only now does every symbol have its chunk.
+    linker.map_batches(uses.iter_mut().flatten(), |batch, _| {
+        batch.keep_symbols_of_other_chunks(linker)
+    });
 
-        for (idx, chunk) in chunks.iter().enumerate() {
-            cross_chunk_dependencies.walk(chunk, idx);
+    for (chunk_index, (batches, chunk_meta)) in uses.into_iter().zip(&mut chunk_metas).enumerate() {
+        for batch in batches {
+            for &ref_ in batch.symbols.keys() {
+                chunk_meta.imports.put(ref_, ());
+            }
+
+            // Rewrite external dynamic imports to point to the chunk for that entry point
+            for (source_index, import_record_id) in batch.imports_of_chunks {
+                let import_record = &mut c.graph.ast.items_import_records_mut()
+                    [source_index as usize][import_record_id as usize];
+                // Several parts can have the record.
+                if !import_record.source_index.is_valid() {
+                    continue;
+                }
+                let other_chunk_index = c.graph.files.items_entry_point_chunk_index()
+                    [import_record.source_index.get() as usize]
+                    .load(Ordering::Relaxed);
+                import_record.path.text = chunks[other_chunk_index as usize].unique_key;
+                import_record.path.pretty = chunks[other_chunk_index as usize].id_key;
+                import_record.source_index = Index::INVALID;
+                import_record
+                    .flags
+                    .insert(bun_ast::ImportRecordFlags::IMPORTS_CHUNK);
+
+                // Track this cross-chunk dynamic import so we make sure to
+                // include its hash when we're calculating the hashes of all
+                // dependencies of this chunk.
+                if other_chunk_index as usize != chunk_index {
+                    let deps = if import_record.kind == bun_ast::ImportKind::Require {
+                        &mut chunk_meta.require_imports
+                    } else {
+                        &mut chunk_meta.dynamic_imports
+                    };
+                    deps.put(other_chunk_index, ());
+                }
+            }
         }
+        add_uses_of_entry_point(c, &chunks[chunk_index], chunk_meta);
     }
 
     compute_cross_chunk_dependencies_with_chunk_metas(c, chunks, &mut chunk_metas)
 }
 
-struct CrossChunkDependencies<'a, 'bump> {
-    chunk_meta: &'a mut [ChunkMeta],
-    chunks: &'a [Chunk<'bump>],
-    parts: &'a [bun_ast::PartList<'bump>],
-    import_records: &'a mut [bun_ast::import_record::List<'bump>],
-    flags: &'a [js_meta::Flags],
-    ast_flags: &'a [crate::bundled_ast::Flags],
-    entry_point_chunk_indices: &'a [AtomicU32],
-    imports_to_bind: &'a [RefImportData],
-    wrapper_refs: &'a [Ref],
-    exports_refs: &'a [Ref],
-    sorted_and_filtered_export_aliases: &'a [js_meta::SortedAndFilteredExportAliases],
-    resolved_exports: &'a [ResolvedExports],
-    entry_point_kinds: &'a [crate::EntryPoint::Kind],
-    parts_live: &'a [AutoBitSet],
-    preload_entries: Option<&'a AutoBitSet>,
-    chunks_runtime_ref: Ref,
-    symbols: &'a bun_ast::symbol::Map<'a>,
+/// What the live parts of some consecutive files of a chunk refer to.
+struct BatchUses {
+    chunk_index: usize,
+    symbols: ChunkMetaMap,
+    /// (source index, import record index)
+    imports_of_chunks: Vec<(IndexInt, u32)>,
 }
 
-impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
-    // Called once per chunk from the sequential loop above. Writes:
-    // `self.chunk_meta[chunk_index]` (per-chunk disjoint),
-    // `self.import_records[source_index][rec].{path,source_index}` (per-chunk
-    // disjoint via `chunk.files_with_parts_in_chunk`),
-    // `symbols.assign_chunk_index(ref)` (Relaxed atomic store to
-    // `Symbol.chunk_index: AtomicU32`; per-symbol-ref disjoint by chunk
-    // membership — debug-asserted in `assign_chunk_index`).
-    fn walk(&mut self, chunk: &Chunk, chunk_index: usize) {
-        let deps = self;
-        let symbols = deps.symbols;
-        let chunks = deps.chunks;
-        let chunk_meta = &mut deps.chunk_meta[chunk_index];
-        // Go through `chunk_meta.imports` / `chunk_meta.dynamic_imports`.
-        let entry_point_chunk_indices = deps.entry_point_chunk_indices;
+impl BatchUses {
+    fn keep_symbols_of_other_chunks(&mut self, c: &LinkerContext) {
+        self.symbols.retain(|&ref_, _| {
+            c.graph
+                .symbol(ref_)
+                .chunk_index()
+                .is_some_and(|it| it as usize != self.chunk_index)
+        });
+    }
+}
 
-        // Go over each file in this chunk
-        for &source_index in chunk.files_with_parts_in_chunk.keys() {
-            // TODO: make this switch
-            if matches!(chunk.content, chunk::Content::Css(_)) {
+/// Runs in parallel. It only writes the atomic `Symbol.chunk_index` of what `files` declare.
+fn walk_files(c: &LinkerContext, chunk_index: usize, files: &[IndexInt]) -> BatchUses {
+    let symbols = &c.graph.symbols;
+    let mut uses = BatchUses {
+        chunk_index,
+        symbols: ChunkMetaMap::default(),
+        imports_of_chunks: Vec::new(),
+    };
+    for &source_index in files {
+        // Go over each part in this file that's marked for inclusion in this chunk
+        let parts = c.graph.ast.items_parts()[source_index as usize].as_slice();
+        let parts_live = &c.graph.parts_live[source_index as usize];
+        let import_records = c.graph.ast.items_import_records()[source_index as usize].as_slice();
+        let imports_to_bind = &c.graph.meta.items_imports_to_bind()[source_index as usize];
+        let wrap = c.graph.meta.items_flags()[source_index as usize].wrap;
+        let wrapper_ref = c.graph.ast.items_wrapper_ref()[source_index as usize];
+
+        for (part_index, part) in parts.iter().enumerate() {
+            if !parts_live.is_set(part_index) {
                 continue;
             }
-            if !matches!(chunk.content, chunk::Content::Javascript(_)) {
-                continue;
-            }
 
-            // Go over each part in this file that's marked for inclusion in this chunk
-            let parts = deps.parts[source_index as usize].as_slice();
-            let parts_live = &deps.parts_live[source_index as usize];
-            let import_records = deps.import_records[source_index as usize].as_mut_slice();
-            let imports_to_bind = &deps.imports_to_bind[source_index as usize];
-            let wrap = deps.flags[source_index as usize].wrap;
-            let wrapper_ref = deps.wrapper_refs[source_index as usize];
-
-            for (part_index, part) in parts.iter().enumerate() {
-                if !parts_live.is_set(part_index) {
-                    continue;
+            for &import_record_id in part.import_record_indices.slice() {
+                let record = &import_records[import_record_id as usize];
+                if record.source_index.is_valid()
+                    && c.is_external_dynamic_import(record, source_index)
+                {
+                    uses.imports_of_chunks
+                        .push((source_index, import_record_id));
                 }
+            }
 
-                // Rewrite external dynamic imports to point to the chunk for that entry point
-                for &import_record_id in part.import_record_indices.slice() {
-                    let import_record = &mut import_records[import_record_id as usize];
-                    if import_record.source_index.is_valid()
-                        && is_external_dynamic_import(
-                            /* code_splitting */ true,
-                            deps.entry_point_kinds,
-                            import_record,
-                            source_index,
-                        )
-                    {
-                        let other_chunk_index = entry_point_chunk_indices
-                            [import_record.source_index.get() as usize]
-                            .load(Ordering::Relaxed);
-                        import_record.path.text = chunks[other_chunk_index as usize].unique_key;
-                        import_record.path.pretty = chunks[other_chunk_index as usize].id_key;
-                        import_record.source_index = Index::INVALID;
-                        import_record
-                            .flags
-                            .insert(bun_ast::ImportRecordFlags::IMPORTS_CHUNK);
+            // Remember what chunk each top-level symbol is declared in. Symbols
+            // with multiple declarations such as repeated "var" statements with
+            // the same name should already be marked as all being in a single
+            // chunk. In that case this will overwrite the same value below which
+            // is fine.
+            symbols.assign_chunk_index(&part.declared_symbols, chunk_index as u32);
 
-                        // Track this cross-chunk dynamic import so we make sure to
-                        // include its hash when we're calculating the hashes of all
-                        // dependencies of this chunk.
-                        if other_chunk_index as usize != chunk_index {
-                            let deps = if import_record.kind == bun_ast::ImportKind::Require {
-                                &mut chunk_meta.require_imports
-                            } else {
-                                &mut chunk_meta.dynamic_imports
-                            };
-                            deps.put(other_chunk_index, ());
-                        }
+            let used_refs = part.symbol_uses.keys();
+
+            // Record each symbol used in this part. This will later be matched up
+            // with our map of which chunk a given symbol is declared in to
+            // determine if the symbol needs to be imported from another chunk.
+            'refs: for &ref_ in used_refs {
+                let ref_to_use = {
+                    let mut ref_to_use = ref_;
+                    let mut symbol = symbols.get_const(ref_to_use).unwrap();
+
+                    // Ignore unbound symbols
+                    if symbol.kind == bun_ast::symbol::Kind::Unbound {
+                        continue 'refs;
                     }
-                }
 
-                // Remember what chunk each top-level symbol is declared in. Symbols
-                // with multiple declarations such as repeated "var" statements with
-                // the same name should already be marked as all being in a single
-                // chunk. In that case this will overwrite the same value below which
-                // is fine.
-                symbols.assign_chunk_index(&part.declared_symbols, chunk_index as u32);
+                    // Ignore symbols that are going to be replaced by undefined
+                    if symbol.import_item_status == bun_ast::ImportItemStatus::Missing {
+                        continue 'refs;
+                    }
 
-                let used_refs = part.symbol_uses.keys();
+                    // If this is imported from another file, follow the import
+                    // reference and reference the symbol in that file instead
+                    if let Some(import_data) = imports_to_bind.get(&ref_to_use) {
+                        ref_to_use = import_data.data.import_ref;
+                        symbol = symbols.get_const(ref_to_use).unwrap();
+                    } else if wrap == WrapKind::Cjs && ref_to_use.eql(wrapper_ref) {
+                        // The only internal symbol that wrapped CommonJS files export
+                        // is the wrapper itself.
+                        continue 'refs;
+                    }
 
-                // Record each symbol used in this part. This will later be matched up
-                // with our map of which chunk a given symbol is declared in to
-                // determine if the symbol needs to be imported from another chunk.
-                'refs: for &ref_ in used_refs {
-                    let ref_to_use = {
-                        let mut ref_to_use = ref_;
-                        let mut symbol = symbols.get_const(ref_to_use).unwrap();
-
-                        // Ignore unbound symbols
-                        if symbol.kind == bun_ast::symbol::Kind::Unbound {
-                            continue 'refs;
-                        }
-
-                        // Ignore symbols that are going to be replaced by undefined
+                    // If this is an ES6 import from a CommonJS file, it will become a
+                    // property access off the namespace symbol instead of a bare
+                    // identifier. In that case we want to pull in the namespace symbol
+                    // instead. The namespace symbol stores the result of "require()".
+                    if let Some(namespace_alias) = &symbol.namespace_alias {
+                        // Nothing declares the namespace of a file without exports.
                         if symbol.import_item_status == bun_ast::ImportItemStatus::Missing {
                             continue 'refs;
                         }
-
-                        // If this is imported from another file, follow the import
-                        // reference and reference the symbol in that file instead
-                        if let Some(import_data) = imports_to_bind.get(&ref_to_use) {
-                            ref_to_use = import_data.data.import_ref;
-                            symbol = symbols.get_const(ref_to_use).unwrap();
-                        } else if wrap == WrapKind::Cjs && ref_to_use.eql(wrapper_ref) {
-                            // The only internal symbol that wrapped CommonJS files export
-                            // is the wrapper itself.
-                            continue 'refs;
-                        }
-
-                        // If this is an ES6 import from a CommonJS file, it will become a
-                        // property access off the namespace symbol instead of a bare
-                        // identifier. In that case we want to pull in the namespace symbol
-                        // instead. The namespace symbol stores the result of "require()".
-                        if let Some(namespace_alias) = &symbol.namespace_alias {
-                            // Nothing declares the namespace of a file without exports.
-                            if symbol.import_item_status == bun_ast::ImportItemStatus::Missing {
-                                continue 'refs;
-                            }
-                            ref_to_use = namespace_alias.namespace_ref;
-                        }
-                        ref_to_use
-                    };
-
-                    if cfg!(debug_assertions) {
-                        let name = symbols.get_const(ref_to_use).unwrap().original_name;
-                        debug!(
-                            "Cross-chunk import: {} {:?}",
-                            bstr::BStr::new(name),
-                            ref_to_use,
-                        );
+                        ref_to_use = namespace_alias.namespace_ref;
                     }
+                    ref_to_use
+                };
 
-                    // We must record this relationship even for symbols that are not
-                    // imports. Due to code splitting, the definition of a symbol may
-                    // be moved to a separate chunk than the use of a symbol even if
-                    // the definition and use of that symbol are originally from the
-                    // same source file.
-                    chunk_meta.imports.put(ref_to_use, ());
+                if cfg!(debug_assertions) {
+                    let name = symbols.get_const(ref_to_use).unwrap().original_name;
+                    debug!(
+                        "Cross-chunk import: {} {:?}",
+                        bstr::BStr::new(name),
+                        ref_to_use,
+                    );
                 }
+
+                // We must record this relationship even for symbols that are not
+                // imports. Due to code splitting, the definition of a symbol may
+                // be moved to a separate chunk than the use of a symbol even if
+                // the definition and use of that symbol are originally from the
+                // same source file.
+                uses.symbols.put(ref_to_use, ());
             }
         }
+    }
+    uses
+}
 
-        // Include the exports if this is an entry point chunk
-        if matches!(chunk.content, chunk::Content::Javascript(_)) {
-            if chunk.entry_point.is_entry_point() {
-                let flags = deps.flags[chunk.entry_point.source_index() as usize];
-                let default_is_namespace = LinkerContext::chunk_default_export_is_namespace(
-                    flags,
-                    deps.ast_flags[chunk.entry_point.source_index() as usize],
-                );
-                if flags.wrap != WrapKind::Cjs {
-                    let resolved_exports =
-                        &deps.resolved_exports[chunk.entry_point.source_index() as usize];
-                    let sorted_and_filtered_export_aliases = &deps
-                        .sorted_and_filtered_export_aliases
+fn add_uses_of_entry_point(c: &LinkerContext, chunk: &Chunk, chunk_meta: &mut ChunkMeta) {
+    let symbols = &c.graph.symbols;
+
+    // Include the exports if this is an entry point chunk
+    if matches!(chunk.content, chunk::Content::Javascript(_)) {
+        if chunk.entry_point.is_entry_point() {
+            let flags = c.graph.meta.items_flags()[chunk.entry_point.source_index() as usize];
+            let default_is_namespace = LinkerContext::chunk_default_export_is_namespace(
+                flags,
+                c.graph.ast.items_flags()[chunk.entry_point.source_index() as usize],
+            );
+            if flags.wrap != WrapKind::Cjs {
+                let resolved_exports = &c.graph.meta.items_resolved_exports()
+                    [chunk.entry_point.source_index() as usize];
+                let sorted_and_filtered_export_aliases =
+                    &c.graph.meta.items_sorted_and_filtered_export_aliases()
                         [chunk.entry_point.source_index() as usize];
-                    for alias in sorted_and_filtered_export_aliases.iter() {
-                        if default_is_namespace && **alias == *b"default" {
+                for alias in sorted_and_filtered_export_aliases.iter() {
+                    if default_is_namespace && **alias == *b"default" {
+                        continue;
+                    }
+                    let export_ = resolved_exports.get(alias).unwrap();
+                    let mut target_ref = export_.data.import_ref;
+
+                    // If this is an import, then target what the import points to
+                    if let Some(import_data) = c.graph.meta.items_imports_to_bind()
+                        [export_.data.source_index.get() as usize]
+                        .get(&target_ref)
+                    {
+                        target_ref = import_data.data.import_ref;
+                    }
+
+                    // If this is an ES6 import from a CommonJS file, it will become a
+                    // property access off the namespace symbol instead of a bare
+                    // identifier. In that case we want to pull in the namespace symbol
+                    // instead. The namespace symbol stores the result of "require()".
+                    let symbol = symbols.get_const(target_ref).unwrap();
+                    if let Some(namespace_alias) = &symbol.namespace_alias {
+                        if symbol.import_item_status == bun_ast::ImportItemStatus::Missing {
                             continue;
                         }
-                        let export_ = resolved_exports.get(alias).unwrap();
-                        let mut target_ref = export_.data.import_ref;
-
-                        // If this is an import, then target what the import points to
-                        if let Some(import_data) = deps.imports_to_bind
-                            [export_.data.source_index.get() as usize]
-                            .get(&target_ref)
-                        {
-                            target_ref = import_data.data.import_ref;
-                        }
-
-                        // If this is an ES6 import from a CommonJS file, it will become a
-                        // property access off the namespace symbol instead of a bare
-                        // identifier. In that case we want to pull in the namespace symbol
-                        // instead. The namespace symbol stores the result of "require()".
-                        let symbol = symbols.get_const(target_ref).unwrap();
-                        if let Some(namespace_alias) = &symbol.namespace_alias {
-                            if symbol.import_item_status == bun_ast::ImportItemStatus::Missing {
-                                continue;
-                            }
-                            target_ref = namespace_alias.namespace_ref;
-                        }
-
-                        if cfg!(debug_assertions) {
-                            let name = symbols.get_const(target_ref).unwrap().original_name;
-                            debug!("Cross-chunk export: {}", bstr::BStr::new(name),);
-                        }
-
-                        chunk_meta.imports.put(target_ref, ());
+                        target_ref = namespace_alias.namespace_ref;
                     }
-                }
 
-                if let Some(preload_entries) = deps.preload_entries
-                    && preload_entries.is_set(chunk.entry_point.source_index() as usize)
-                {
-                    let chunks_ref = symbols.follow(deps.chunks_runtime_ref);
-                    chunk_meta.imports.put(chunks_ref, ());
-                }
+                    if cfg!(debug_assertions) {
+                        let name = symbols.get_const(target_ref).unwrap().original_name;
+                        debug!("Cross-chunk export: {}", bstr::BStr::new(name),);
+                    }
 
-                // Ensure "exports" is included if the current output format needs it
-                // https://github.com/evanw/esbuild/blob/v0.27.2/internal/linker/linker.go#L1049-L1051
-                if flags.force_include_exports_for_entry_point || default_is_namespace {
-                    chunk_meta.imports.put(
-                        deps.exports_refs[chunk.entry_point.source_index() as usize],
-                        (),
-                    );
+                    chunk_meta.imports.put(target_ref, ());
                 }
+            }
 
-                // Include the wrapper if present
-                // https://github.com/evanw/esbuild/blob/v0.27.2/internal/linker/linker.go#L1053-L1056
-                if flags.wrap != WrapKind::None {
-                    chunk_meta.imports.put(
-                        deps.wrapper_refs[chunk.entry_point.source_index() as usize],
-                        (),
-                    );
-                }
+            if c.module_preload()
+                && c.preload_entries
+                    .is_set(chunk.entry_point.source_index() as usize)
+            {
+                let chunks_ref = symbols.follow(c.chunks_runtime_ref);
+                chunk_meta.imports.put(chunks_ref, ());
+            }
+
+            // Ensure "exports" is included if the current output format needs it
+            // https://github.com/evanw/esbuild/blob/v0.27.2/internal/linker/linker.go#L1049-L1051
+            if flags.force_include_exports_for_entry_point || default_is_namespace {
+                chunk_meta.imports.put(
+                    c.graph.ast.items_exports_ref()[chunk.entry_point.source_index() as usize],
+                    (),
+                );
+            }
+
+            // Include the wrapper if present
+            // https://github.com/evanw/esbuild/blob/v0.27.2/internal/linker/linker.go#L1053-L1056
+            if flags.wrap != WrapKind::None {
+                chunk_meta.imports.put(
+                    c.graph.ast.items_wrapper_ref()[chunk.entry_point.source_index() as usize],
+                    (),
+                );
             }
         }
     }
@@ -396,6 +377,16 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
 ) -> Result<(), bun_alloc::AllocError> {
     let mut inert: Option<AutoBitSet> = None;
 
+    let mut js_chunks_of_entry_point: Vec<Vec<u32>> = vec![Vec::new(); c.graph.entry_points.len()];
+    for (chunk_index, chunk) in chunks.iter().enumerate() {
+        if matches!(chunk.content, chunk::Content::Javascript(_)) {
+            let mut bits = chunk.entry_bits.iterator::<true, true>();
+            while let Some(entry_point_id) = bits.next() {
+                js_chunks_of_entry_point[entry_point_id].push(chunk_index as u32);
+            }
+        }
+    }
+
     // Mark imported symbols as exported in the chunk from which they are declared
     // The loop body also indexes chunk_metas[other_chunk_index] /
     // chunks[other_chunk_index], so iterate by index and re-borrow per access.
@@ -456,19 +447,9 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
         // these chunks are evaluated for their side effects too.
         if chunks[chunk_index].entry_point.is_entry_point() {
             let entry_point_id = chunks[chunk_index].entry_point.entry_point_id();
-            for other_chunk_index in 0..chunks.len() {
+            for &other_chunk_index in &js_chunks_of_entry_point[entry_point_id as usize] {
+                let other_chunk_index = other_chunk_index as usize;
                 if other_chunk_index == chunk_index
-                    || !matches!(
-                        chunks[other_chunk_index].content,
-                        chunk::Content::Javascript(_)
-                    )
-                {
-                    continue;
-                }
-
-                if !chunks[other_chunk_index]
-                    .entry_bits
-                    .is_set(entry_point_id as usize)
                     || chunks[chunk_index]
                         .content
                         .javascript()

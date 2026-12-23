@@ -83,6 +83,17 @@ fn resolve_barrel_export(
     })
 }
 
+/// If not, the file is no barrel, and a request for its exports ends there.
+pub(crate) fn has_re_exports(ast: &JSAst::BundledAst) -> bool {
+    !ast.export_star_import_records.is_empty()
+        || (ast.named_exports.values().iter()).any(|it| ast.named_imports.contains(&it.ref_))
+}
+
+fn ends_requests(graph: &crate::Graph::Graph, source_index: u32) -> bool {
+    (graph.input_files.items_flags().get(source_index as usize))
+        .is_some_and(|flags| flags.contains(InputFileFlags::ENDS_EXPORT_REQUESTS))
+}
+
 /// Analyze a parsed file to determine if it's a barrel and mark unneeded
 /// import records as is_unused so they won't be resolved. Runs BEFORE resolution.
 ///
@@ -108,6 +119,9 @@ fn apply_barrel_optimization_impl<'a>(
     let parse_task::ResultValue::Success(result) = &mut parse_result.value else {
         return Ok(());
     };
+    if !result.has_re_exports {
+        return Ok(());
+    }
     let source_index = result.source.index.0;
 
     let is_explicit = if let Some(oi) = this.transpiler().options.optimize_imports {
@@ -134,12 +148,6 @@ fn apply_barrel_optimization_impl<'a>(
     }
 
     let ast = &mut result.ast;
-    if ast.import_records.len() == 0 {
-        return Ok(());
-    }
-    if ast.named_exports.count() == 0 && ast.export_star_import_records.len() == 0 {
-        return Ok(());
-    }
 
     // Verify pure barrel: all named exports must be re-exports
     for entry in ast.named_exports.values() {
@@ -482,6 +490,10 @@ pub(crate) fn schedule_barrel_deferred_imports(
             continue;
         };
 
+        if dev_handle.is_none() && ends_requests(&this.graph, target) {
+            continue;
+        }
+
         let (_, value) = RequestedExports::entry(&mut this.requested_exports, target);
         if ni.alias_is_star {
             *value = RequestedExports::All;
@@ -653,7 +665,9 @@ pub(crate) fn schedule_barrel_deferred_imports(
     // but B hadn't been parsed when A's BFS ran, so B's export * records
     // were empty and the propagation stopped.
     let this_source_index = result_source_index;
-    if let Some(existing) = RequestedExports::lookup(&this.requested_exports, this_source_index) {
+    if !ends_requests(&this.graph, this_source_index)
+        && let Some(existing) = RequestedExports::lookup(&this.requested_exports, this_source_index)
+    {
         match existing {
             RequestedExports::All => queue.push(BarrelWorkItem {
                 barrel_source_index: this_source_index,
@@ -723,7 +737,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
             }
         }
 
-        if barrel_idx as usize >= this.graph.ast.len() {
+        if barrel_idx as usize >= this.graph.ast.len() || ends_requests(&this.graph, barrel_idx) {
             qi += 1;
             continue;
         }
@@ -825,11 +839,16 @@ pub(crate) fn schedule_barrel_deferred_imports(
             &this.graph.ast.items_named_imports()[barrel_idx as usize],
         );
         let Some(resolution) = resolution else {
+            if this.settled_export_stars.contains(&barrel_idx) {
+                qi += 1;
+                continue;
+            }
             // Name not in named re-exports — might come from export *.
             // Clone the small u32 slice so iterating it doesn't
             // alias the mutable `barrel_ir` borrow taken inside the loop.
             let star_records: Vec<u32> =
                 this.graph.ast.items_export_star_import_records()[barrel_idx as usize].to_vec();
+            let mut is_settled = dev_handle.is_none() && !star_records.is_empty();
             for star_idx in star_records {
                 let barrel_ir = &mut this.graph.ast.items_import_records_mut()[barrel_idx as usize];
                 if star_idx as usize >= barrel_ir.len() {
@@ -842,12 +861,24 @@ pub(crate) fn schedule_barrel_deferred_imports(
                 let star_rec_si = this.graph.ast.items_import_records()[barrel_idx as usize]
                     .as_slice()[star_idx as usize]
                     .source_index;
-                if star_rec_si.is_valid() {
+                if !star_rec_si.is_valid() {
+                    // A plugin may still resolve it.
+                    is_settled = false;
+                } else if !ends_requests(&this.graph, star_rec_si.get())
+                    && !matches!(
+                        RequestedExports::lookup(&this.requested_exports, star_rec_si.get()),
+                        Some(RequestedExports::All)
+                    )
+                {
+                    is_settled = false;
                     queue.push(BarrelWorkItem {
                         barrel_source_index: star_rec_si.get(),
                         export: RequestedExport::Named(alias),
                     });
                 }
+            }
+            if is_settled {
+                this.settled_export_stars.put(barrel_idx, ());
             }
             qi += 1;
             continue;
@@ -911,10 +942,22 @@ pub(crate) fn schedule_barrel_deferred_imports(
             // order (#40657).
             if went_live {
                 let named_imports = &this.graph.ast.items_named_imports()[barrel_idx as usize];
-                for ni in named_imports.values() {
-                    if ni.import_record_index != resolution.import_record_index {
-                        continue;
-                    }
+                let by_record = this
+                    .barrel_imports_by_record
+                    .entry(barrel_idx)
+                    .or_insert_with(|| {
+                        let records = named_imports
+                            .values()
+                            .iter()
+                            .map(|it| it.import_record_index);
+                        let mut pairs: Vec<(u32, u32)> = records.zip(0..).collect();
+                        pairs.sort_numbers();
+                        pairs
+                    });
+                let record = resolution.import_record_index;
+                let first = by_record.partition_point(|it| it.0 < record);
+                for &(_, index) in by_record[first..].iter().take_while(|it| it.0 == record) {
+                    let ni = &named_imports.values()[index as usize];
                     if ni.alias_is_star {
                         queue.push(BarrelWorkItem {
                             barrel_source_index: rec_si.get(),

@@ -364,9 +364,9 @@ INLINE void watch_memory(void) { if (UNLIKELY(Natives::Memory::isStale())) check
 static u64 pages_since_rest;
 static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
   if (zeroed && UNLIKELY(refilled_pages) && to - from >= (256 << 10) / PAGE && to < PAGE_LIMIT && were_hardly_used(from, to)) stop_refilling();
+  if (i64 fresh = std::count(page_state + from, page_state + std::min(to, PAGE_LIMIT), CLEAN) * PAGE; UNLIKELY((fresh_bytes += fresh) > FIRST_CHECK)) check_memory(fresh);
   // Nothing may purge between this and the loop.
   if (may_be_unmapped(to * PAGE) && !map_pages(from, to + 1)) die("out of memory");
-  if (i64 fresh = std::count(page_state + from, page_state + to, CLEAN) * PAGE; UNLIKELY((fresh_bytes += fresh) > FIRST_CHECK)) check_memory(fresh);
   for (u64 n = from; n < to; n++) {
     if (page_state[n] == DIRTY) {
       dirty_pages -= !!dirty_pages;
@@ -726,7 +726,7 @@ static void array_expect(u64 length) { expected_length = length; }
 // A length that is far beyond the elements is often only meant as a limit.
 RARE B is_far_long_length(P a, u64 length) {
   if (length > MAX_PADDED) return is_far(length, LEN(a), 0);
-  if ((length == std::exchange(expected_length, 0) && (i64)(8 * length + (HEAP_END - HEAP) / 4) < room_in_heap()) || length <= HOLES_PER_ELEMENT * LEN(a) || length <= EXTRA(a) >> 2) return false;
+  if ((length == std::exchange(expected_length, 0) && (i64)(8 * length + (last_heap_end() - HEAP) / 4) < room_in_heap()) || length <= HOLES_PER_ELEMENT * LEN(a) || length <= EXTRA(a) >> 2) return false;
   if (length <= 2 * gathered_length && 2 * length >= gathered_length) {
     if (was_padding_used()) return trusted_padding = { 0, length }, false;
     gathered_length = 0;

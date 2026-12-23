@@ -78,7 +78,7 @@ INLINE B has_many_free_pages(void) { return page_top > std::max(first_own_page, 
 static P new_span(u32 size, B zeroed) {
   u32 count = span_pages(size);
   // Only a large cell can go to the shelf.
-  if (lacks_pages_for(count * PAGE) || (HAS_PARTS && size > MAX_SMALL && !memory_ends_first && !upper_size && is_short_of((HEAP_END - HEAP) * 2 / 3))) return 0;
+  if (lacks_pages_for(count * PAGE) || (HAS_PARTS && size > MAX_SMALL && !memory_ends_first && !upper_size && is_short_of((last_heap_end() - HEAP) * 2 / 3))) return 0;
   // Purging gives no addresses back.
   if (sparse_spans.free_pages > (i64)page_limit() / 8) return 0;
   // Its cells count instead, or each collection would wait for all holes to be filled and for more spans.

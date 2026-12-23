@@ -5,6 +5,7 @@
 #include "OwnedFd.h"
 #include "WebViewHost.h"
 #include "ipc_protocol.h"
+#include <wtf/URL.h>
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -238,6 +239,7 @@ void WebViewHost::navigateIPC(const WTF::String& urlString)
         return;
     }
     m_navPending = true;
+    m_navTargetUrl = WTF::URL(WTF::URL(), nsurl.absoluteString());
     m_webview.loadRequest(objc::NSURLRequest::fromURL(nsurl));
 }
 
@@ -651,11 +653,26 @@ void WebViewHost::resize(uint32_t width, uint32_t height)
 
 void WebViewHost::goBack()
 {
-    if (m_webview.canGoBack()) m_webview.goBack();
+    if (!m_webview.canGoBack()) return;
+    auto from = url();
+    m_webview.goBack();
+    traversalStarted(from, true);
 }
 void WebViewHost::goForward()
 {
-    if (m_webview.canGoForward()) m_webview.goForward();
+    if (!m_webview.canGoForward()) return;
+    auto from = url();
+    m_webview.goForward();
+    traversalStarted(from, false);
+}
+// -[WKWebView URL] names the entry a traversal goes to as soon as it is asked for.
+void WebViewHost::traversalStarted(const WTF::String& from, bool back)
+{
+    auto to = url();
+    // Unchanged: a second traversal before the first has committed goes to the same entry.
+    if (to == from) return;
+    m_traversalUrl = to;
+    m_traversalIsBack = back;
 }
 void WebViewHost::reload() { m_webview.reload(); }
 
@@ -694,7 +711,7 @@ static WTF::Vector<uint8_t, 512> pack2(const WTF::String& a, const WTF::String& 
 // Sending the event first means both are in the same onData batch, processed
 // in order, callback fires before the promise microtask runs.
 
-void WebViewHost::onNavigationFinished()
+void WebViewHost::reportNavigation()
 {
     // NavEvent is unsolicited — fires for back()/forward()/reload() too,
     // which Ack immediately and don't set m_navPending. The parent updates
@@ -706,8 +723,46 @@ void WebViewHost::onNavigationFinished()
     hostWriter()->sendReply(m_viewId, Reply::NavDone, payload.span().data(), static_cast<uint32_t>(payload.size()));
 }
 
+void WebViewHost::onNavigationFinished()
+{
+    m_provisionalLoading = false;
+    m_documentLoading = false;
+    reportNavigation();
+}
+
+void WebViewHost::onProvisionalNavigationStarted() { m_provisionalLoading = true; }
+
+void WebViewHost::onNavigationCommitted()
+{
+    m_provisionalLoading = false;
+    m_documentLoading = true;
+    m_traversalUrl = WTF::String();
+}
+
+// A #fragment navigation and a traversal inside a document both arrive as SessionStatePop (3), then as AnchorNavigation (0).
+void WebViewHost::onSameDocumentNavigation(long type)
+{
+    constexpr long sessionStatePop = 3;
+    if (type != sessionStatePop) return;
+    auto traversalUrl = std::exchange(m_traversalUrl, WTF::String());
+    if (!m_navPending) return;
+    // A document load that is in progress ends the navigation, and a target with no fragment always loads one.
+    if (m_provisionalLoading || m_documentLoading || !m_navTargetUrl.hasFragmentIdentifier()) return;
+    auto current = url();
+    // WebKit can drop a traversal for the navigation behind it. A back traversal that ran leaves an entry to go forward to.
+    bool traversalRan = !m_traversalIsBack || m_webview.canGoForward();
+    // goBack() and goForward() are acknowledged before they run. This commit is theirs, and the one of navigate() follows it.
+    if (traversalRan && !traversalUrl.isNull() && current == traversalUrl) return;
+    // Fragment-blind: the document drops a text directive, and a popstate listener can rewrite the hash.
+    if (!WTF::equalIgnoringFragmentIdentifier(WTF::URL(WTF::URL(), current), m_navTargetUrl)) return;
+    reportNavigation();
+}
+
 void WebViewHost::onNavigationFailed(const WTF::String& err)
 {
+    m_provisionalLoading = false;
+    m_documentLoading = false;
+    m_traversalUrl = WTF::String();
     // The event fires the callback; NavFailed settles the navigate slot and
     // is gated on m_navPending because the delegate also fails for
     // navigations no IPC navigate owns (reload, back/forward, the page).

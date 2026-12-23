@@ -1,5 +1,6 @@
 use core::fmt::Write as _;
 
+use bstr::BStr;
 use bun_core::strings;
 
 use crate::expression::{ALL_DAYS, ALL_HOURS, values};
@@ -44,15 +45,26 @@ pub fn task_xml(job: &Registration<'_>) -> Result<String, TooManyTriggers> {
     ))
 }
 
-/// What to reject with for the stderr of a `schtasks /create` that failed. Empty if it printed nothing.
-pub fn explain_failure(stderr: &[u8]) -> &[u8] {
+#[derive(thiserror::Error, Debug, PartialEq, Eq)]
+pub enum CreateError {
+    #[error(
+        "Failed to register cron job: your Windows account's Security Identifier (SID) could not be resolved. \
+        This typically happens on headless servers or CI where the process runs under a service account. \
+        To fix this, either run Bun as a regular user account, or create the scheduled task manually with: \
+        schtasks /create /xml <file> /tn <name> /ru SYSTEM /f"
+    )]
+    UnresolvedAccount,
+    #[error("{}", BStr::new(.0))]
+    Stderr(Box<[u8]>),
+}
+
+/// What to reject with for the stderr of a `schtasks /create` that failed. `None` if it printed nothing.
+pub fn explain_failure(stderr: &[u8]) -> Option<CreateError> {
     if strings::contains(stderr, b"No mapping between account names") {
-        return b"Failed to register cron job: your Windows account's Security Identifier (SID) could not be resolved. \
-            This typically happens on headless servers or CI where the process runs under a service account. \
-            To fix this, either run Bun as a regular user account, or create the scheduled task manually with: \
-            schtasks /create /xml <file> /tn <name> /ru SYSTEM /f";
+        return Some(CreateError::UnresolvedAccount);
     }
-    strings::trim(stderr, b" \t\n\r\x0b\x0c")
+    let stderr = strings::trim(stderr, b" \t\n\r\x0b\x0c");
+    (!stderr.is_empty()).then(|| CreateError::Stderr(stderr.into()))
 }
 
 const EVERY_DAY: &str = "      <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>\n";

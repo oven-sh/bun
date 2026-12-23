@@ -60,10 +60,18 @@ fn start(timer: &OwnedTimer, ms: u32) {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
-    /// With what the timeout's message says about how far it got.
-    Connecting(&'static str),
+    Connecting(Stage),
     Connected,
     Failed,
+}
+
+/// How far it got.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Dial,
+    Startup,
+    Authentication,
+    SessionSetup,
 }
 
 pub trait TimedConnection: AnyRefCounted {
@@ -81,18 +89,12 @@ pub trait TimedConnection: AnyRefCounted {
     }
 
     /// The timeout that counts now. 0 ms: none.
-    fn timeout(&self) -> (ConnTimeoutKind, u32, &'static str) {
+    fn timeout(&self) -> (ConnTimeoutKind, u32) {
         let timers = self.timers();
         match self.phase() {
-            Phase::Connecting(stage) => (
-                ConnTimeoutKind::Connection,
-                timers.connection_timeout_ms,
-                stage,
-            ),
-            Phase::Connected if !self.is_busy() => {
-                (ConnTimeoutKind::Idle, timers.idle_timeout_ms, "")
-            }
-            _ => (ConnTimeoutKind::Idle, 0, ""),
+            Phase::Connecting(_) => (ConnTimeoutKind::Connection, timers.connection_timeout_ms),
+            Phase::Connected if !self.is_busy() => (ConnTimeoutKind::Idle, timers.idle_timeout_ms),
+            _ => (ConnTimeoutKind::Idle, 0),
         }
     }
 
@@ -103,15 +105,23 @@ pub trait TimedConnection: AnyRefCounted {
         }
         let timer = &self.timers().timer;
         timer.disarm();
-        let (_, ms, _) = self.timeout();
+        let (_, ms) = self.timeout();
         if ms != 0 {
             start(timer, ms);
         }
     }
 
     fn on_connection_timeout(self: RefPtr<Self>) {
-        let (kind, ms, stage) = self.timeout();
+        let (kind, ms) = self.timeout();
         if ms != 0 {
+            let stage = match self.phase() {
+                Phase::Connecting(Stage::Startup) => {
+                    " (sent startup message, but never received response)"
+                }
+                Phase::Connecting(Stage::Authentication) => " (during authentication)",
+                Phase::Connecting(Stage::SessionSetup) => " (during session setup)",
+                Phase::Connecting(Stage::Dial) | Phase::Connected | Phase::Failed => "",
+            };
             self.fail_timeout(kind, format_args!("{}", fmt_conn_timeout(kind, ms, stage)));
         }
     }

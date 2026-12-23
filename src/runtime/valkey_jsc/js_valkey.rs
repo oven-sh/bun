@@ -798,8 +798,8 @@ impl JSValkeyClient {
             .enqueue_task(jsc::Task::from_boxed(task));
     }
 
-    fn dial_failure(&self, message: &str) -> Strong {
-        Strong::create(self.closed_error(message), &self.global_object)
+    fn dial_failure(&self, error: &valkey::DialError<'_>) -> Strong {
+        Strong::create(self.closed_error(&error.to_string()), &self.global_object)
     }
 
     fn open_socket(&self, hold: RefPtr<Hold>) -> Result<(), (RefPtr<Hold>, Option<Strong>)> {
@@ -831,7 +831,7 @@ impl JSValkeyClient {
                     self._secure.set(ctx.map(|ctx| (hash, ctx)));
                 }
                 let Some((_, secure)) = self._secure.get() else {
-                    let failure = self.dial_failure("Failed to create TLS context");
+                    let failure = self.dial_failure(&valkey::DialError::TlsContext);
                     // Only the VM's termination fails a rejection, and that stays pending.
                     let _ = self.fail(failure.get());
                     return Err((hold, Some(failure)));
@@ -847,8 +847,8 @@ impl JSValkeyClient {
             (groups.valkey_group::<false>(loop_)).connect::<_, false>(None, target, 0, hold)
         };
         dialed.map_err(|hold| {
-            let message = self.address.connect_error(bun_sys::last_error() as i32);
-            (hold, message.map(|message| self.dial_failure(&message)))
+            let error = self.address.connect_error(bun_sys::last_error() as i32);
+            (hold, error.map(|error| self.dial_failure(&error)))
         })
     }
 
@@ -897,7 +897,7 @@ impl JSValkeyClient {
 
     /// What a command is rejected with outright, if it can neither be sent nor wait.
     pub(crate) fn rejection(&self, global: &JSGlobalObject) -> Option<JSValue> {
-        let message = self.client.get().rejection()?;
+        let message = self.client.get().rejection()?.message();
         let error = RedisError::ConnectionClosed;
         Some(valkey_error_to_js(global, message.as_bytes(), error))
     }
@@ -977,14 +977,15 @@ impl JSValkeyClient {
     ) -> JsResult<()> {
         let global = &self.global_object;
         let _exit = match event {
-            Event::Ignored | Event::Broken { .. } | Event::Busy(_) => None,
+            Event::Ignored | Event::Broken(_) | Event::Busy(_) => None,
             _ => Some(self.vm.enter_event_loop_scope()),
         };
         match event {
             Event::Ignored | Event::PatternMessage => Ok(()),
-            Event::Broken { message, error } => {
-                debug!("failed: {}: {:?}", bstr::BStr::new(&message), error);
-                self.fail(valkey_error_to_js(global, &message, error))
+            Event::Broken(fault) => {
+                let (message, error) = (fault.message(), fault.error());
+                debug!("failed: {}: {:?}", bstr::BStr::new(message), error);
+                self.fail(valkey_error_to_js(global, message, error))
             }
             Event::Busy(message) => {
                 let error = RedisError::ConnectionClosed;
@@ -1483,12 +1484,12 @@ impl<const SSL: bool> SocketHandler<SSL> {
         code: i32,
     ) -> JsResult<()> {
         let this = &hold.client;
-        let message = match socket.dns_error() {
+        let error = match socket.dns_error() {
             0 => this.address.connect_error(code),
             code => this.address.lookup_error(code),
         };
-        if let Some(message) = message {
-            dial.failure = Some(this.dial_failure(&message));
+        if let Some(error) = error {
+            dial.failure = Some(this.dial_failure(&error));
         }
         Self::on_close(hold, dial)
     }

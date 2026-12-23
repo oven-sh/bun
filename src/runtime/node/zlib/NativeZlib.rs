@@ -5,7 +5,7 @@ use bun_zlib::deflate::{self, Flush};
 use bun_zlib::{Deflater, GZIP_ID, Inflater, inflate};
 
 use crate::node::node_zlib_binding::{
-    CompressionContext, Error, NodeMode, SpareCodecMemory, Unseen, Z_BUF_ERROR,
+    CompressionContext, Error, NodeMode, SpareCodecMemory, Unseen,
 };
 
 mod _impl {
@@ -151,7 +151,7 @@ mod _impl {
                 .context
                 .set_params(level, strategy);
             if let Err(err) = result {
-                self.emit_error(global, this_value.to_js(), &err);
+                self.emit_error(global, this_value.to_js(), err);
             }
             Ok(())
         }
@@ -221,30 +221,6 @@ pub(crate) struct Context {
     write_result: Result<[usize; 2], Error>,
 }
 
-const Z_MEM_ERROR: c_int = -4;
-
-/// `default` is for what zlib has no message of its own for.
-fn zlib_error(error: bun_zlib::Error, default: &'static str) -> Error {
-    use bun_zlib::Error::*;
-    let (err, code) = match error {
-        InvalidParameter | InvalidState | Internal => (-2, c"Z_STREAM_ERROR"),
-        Damaged(_) | WrongDictionary => (-3, c"Z_DATA_ERROR"),
-        Alloc(_) => (Z_MEM_ERROR, c"Z_MEM_ERROR"),
-        InputAfterFinish => (Z_BUF_ERROR, c"Z_BUF_ERROR"),
-    };
-    let msg = match error {
-        Damaged(damage) => damage.message(),
-        InvalidState => "stream error",
-        InputAfterFinish => "buffer error",
-        _ => default,
-    };
-    Error {
-        msg: msg.as_bytes(),
-        err,
-        code,
-    }
-}
-
 impl Context {
     fn new(mode: NodeMode) -> Self {
         Self {
@@ -304,9 +280,7 @@ impl Context {
         });
 
         match self.set_dictionary() {
-            Err(Error {
-                err: Z_MEM_ERROR, ..
-            }) => Err(bun_alloc::AllocError.into()),
+            Err(Error::ZlibSetDictionary(error @ bun_zlib::Error::Alloc(_))) => Err(error),
             _ => Ok(()),
         }
     }
@@ -330,10 +304,7 @@ impl Context {
             }
             _ => Ok(()),
         }
-        .map_err(|error| Error {
-            msg: b"Failed to set dictionary",
-            ..zlib_error(error, "")
-        })
+        .map_err(Error::ZlibSetDictionary)
     }
 
     fn set_params(&mut self, level: c_int, strategy: c_int) -> Result<(), Error> {
@@ -351,7 +322,7 @@ impl Context {
             }
             _ => Err(bun_zlib::Error::Internal),
         };
-        if set().map_err(|error| zlib_error(error, "Failed to set parameters"))? {
+        if set().map_err(Error::ZlibSetParams)? {
             self.level = level;
         }
         Ok(())
@@ -381,13 +352,11 @@ impl Context {
     }
 
     fn step(&mut self, input: &mut &[u8], mut out: BorrowedCursor<'_, u8>) -> Result<(), Error> {
-        const Z_NEED_DICT: c_int = 2;
-        let failed = |error| zlib_error(error, "Zlib error");
         let inflater = match &mut self.state {
-            None => return Err(failed(bun_zlib::Error::Internal)),
+            None => return Err(Error::Zlib(bun_zlib::Error::Internal)),
             Some(State::Deflate(deflater)) => {
                 let result = self.put_aside.deflate(deflater, input, out, self.flush);
-                return result.map_err(failed);
+                return result.map_err(Error::Zlib);
             }
             Some(State::Inflate(inflater)) => inflater,
         };
@@ -398,11 +367,10 @@ impl Context {
             } else {
                 inflater.inflate(input, out.reborrow())
             };
-            match status.map_err(failed)? {
+            match status.map_err(Error::Zlib)? {
                 inflate::Status::NeedsDictionary => {
-                    let needs = |message| Error::init(message, Z_NEED_DICT, c"Z_NEED_DICT");
                     if self.dictionary.is_empty() {
-                        return Err(needs(c"Missing dictionary"));
+                        return Err(Error::ZlibMissingDictionary);
                     }
                     let result = if gives_dictionary {
                         inflater.set_dictionary(&self.dictionary)
@@ -410,8 +378,8 @@ impl Context {
                         Err(bun_zlib::Error::WrongDictionary)
                     };
                     result.map_err(|error| match error {
-                        bun_zlib::Error::WrongDictionary => needs(c"Bad dictionary"),
-                        error => failed(error),
+                        bun_zlib::Error::WrongDictionary => Error::ZlibBadDictionary,
+                        error => Error::Zlib(error),
                     })?;
                 }
                 // Another member of the archive, or trailing garbage. Trailing zero bytes are padding.
@@ -425,8 +393,7 @@ impl Context {
                 inflate::Status::NeedsInput
                     if self.flush == Flush::Finish && out.capacity() != 0 =>
                 {
-                    let message = c"unexpected end of file";
-                    return Err(Error::init(message, Z_BUF_ERROR, c"Z_BUF_ERROR"));
+                    return Err(Error::UnexpectedEof);
                 }
                 _ => return Ok(()),
             }
@@ -491,7 +458,7 @@ impl CompressionContext for Context {
         match self.state.as_mut()? {
             State::Deflate(deflater) => Some(match deflater.deflate_whole(input, out) {
                 Ok(()) => Ok(0),
-                Err(error) => Err(zlib_error(error, "Zlib error")),
+                Err(error) => Err(Error::Zlib(error)),
             }),
             State::Inflate(inflater) => {
                 let left = inflate_all(inflater, input, out, max, is_gzip, &self.dictionary);
@@ -539,12 +506,7 @@ impl CompressionContext for Context {
             (NodeMode::UNZIP { .. }, _) => {}
             (_, Some(State::Deflate(deflater))) => deflater.reset(),
             (_, Some(State::Inflate(inflater))) => inflater.reset(),
-            (_, None) => {
-                return Err(zlib_error(
-                    bun_zlib::Error::Internal,
-                    "Failed to reset stream",
-                ));
-            }
+            (_, None) => return Err(Error::ZlibResetBeforeInit),
         }
         self.set_dictionary()
     }

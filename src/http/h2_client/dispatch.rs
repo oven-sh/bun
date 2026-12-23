@@ -32,7 +32,7 @@ pub(crate) fn parse_frames(session: &mut ClientSession, buf: &[u8]) -> usize {
                 consumed += FRAME_HEADER_SIZE + payload.len();
             }
             Ok(NextFrame::NeedHeader | NextFrame::Partial { .. }) => break,
-            Err(err) => session.fatal_error = Some(error_for(err.code)),
+            Err(err) => session.fatal_error = Some(error_for(err.code())),
         }
     }
     consumed
@@ -69,22 +69,22 @@ fn dispatch_frame(session: &mut ClientSession, header: &FrameHeader, payload: &[
 
     let frame = match Frame::parse(header, payload, usize::MAX) {
         Ok(frame) => frame,
-        Err(err) if err.stream_id == 0 => {
-            session.fatal_error = Some(error_for(err.code));
+        Err(err) if err.stream_id() == 0 => {
+            session.fatal_error = Some(error_for(err.code()));
             return;
         }
         Err(err) => {
             match session
                 .streams
-                .get(&err.stream_id)
+                .get(&err.stream_id())
                 .map(AliasableBox::as_ptr)
             {
                 Some(stream_ptr) => {
                     let stream = stream_mut(stream_ptr);
-                    session.rst_stream(stream, err.code);
-                    stream.fatal_error = Some(error_for(err.code));
+                    session.rst_stream(stream, err.code());
+                    stream.fatal_error = Some(error_for(err.code()));
                 }
-                None if is_idle_stream(session, err.stream_id) => {
+                None if is_idle_stream(session, err.stream_id()) => {
                     session.fatal_error = Some(crate::Error::HTTP2ProtocolError);
                 }
                 None => {}

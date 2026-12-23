@@ -587,7 +587,7 @@ impl Connection {
                     break;
                 }
                 Err(e) => {
-                    self.send_go_away(sink, e.code, e.reason.as_bytes());
+                    self.send_go_away(sink, e.code(), e.reason());
                     return Feed {
                         consumed: offset,
                         end: FeedEnd::Fatal,
@@ -681,11 +681,11 @@ impl Connection {
         }
         let frame = match Frame::parse(hdr, payload, self.max_settings.get() as usize) {
             Ok(frame) => frame,
-            Err(e) if e.stream_id == 0 => {
-                self.send_go_away(sink, e.code, e.reason.as_bytes());
+            Err(e) if e.stream_id() == 0 => {
+                self.send_go_away(sink, e.code(), e.reason());
                 return true;
             }
-            Err(e) => return self.handle_stream_error(sink, &e),
+            Err(e) => return self.handle_stream_error(sink, e),
         };
         match frame {
             Frame::Settings(entries) => self.handle_settings(sink, entries),
@@ -723,14 +723,14 @@ impl Connection {
     }
 
     /// A frame that is invalid by itself only resets a stream that can still be reset (§5.1).
-    fn handle_stream_error(&self, sink: &impl Sink, e: &FrameError) -> bool {
-        match self.streams.inbound(e.stream_id) {
+    fn handle_stream_error(&self, sink: &impl Sink, e: FrameError) -> bool {
+        match self.streams.inbound(e.stream_id()) {
             Some(s) if !s.was_reset() => {
-                self.reset_stream(sink, e.stream_id, e.code);
+                self.reset_stream(sink, e.stream_id(), e.code());
                 false
             }
-            None if !self.has_existed(e.stream_id) => {
-                self.send_go_away(sink, e.code, e.reason.as_bytes());
+            None if !self.has_existed(e.stream_id()) => {
+                self.send_go_away(sink, e.code(), e.reason());
                 true
             }
             _ => self.note_glitch(sink),
@@ -1372,7 +1372,7 @@ impl Connection {
         let data = match frame::unpadded_range(hdr, payload.first().copied()) {
             Ok(range) => range,
             Err(e) => {
-                self.send_go_away(sink, e.code, e.reason.as_bytes());
+                self.send_go_away(sink, e.code(), e.reason());
                 return StreamedDataStart::Fatal;
             }
         };

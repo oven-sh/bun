@@ -321,10 +321,41 @@ unsafe extern "C" fn alpn_select_cb(
     }
 }
 
+#[derive(Clone, Copy)]
+enum BuildError {
+    USockets(uws::create_bun_socket_error_t),
+    /// Of `ERR_get_error`.
+    BoringSsl(u32),
+    CipherPolicy,
+    Groups,
+    Alpn,
+    NoServername,
+    BindHostname,
+}
+
+impl BuildError {
+    fn message(self) -> &'static [u8] {
+        match self {
+            Self::USockets(err) => err.message().unwrap_or_default(),
+            Self::BoringSsl(packed) => {
+                // SAFETY: the options name no file, so it is no system error, and the other reasons are static.
+                let reason = unsafe { ssl::ERR_reason_error_string(packed) };
+                reason.to_cstr().to_bytes()
+            }
+            Self::CipherPolicy => b"failed to apply cipher policy",
+            Self::Groups => b"invalid TLS groups list",
+            Self::Alpn => b"failed to set ALPN protocols",
+            Self::NoServername => b"verifyHostname requires a non-empty servername",
+            Self::BindHostname => b"failed to bind hostname for certificate verification",
+        }
+    }
+}
+
 impl TlsContext {
     /// Throws what Node throws: https://github.com/nodejs/node/blob/v26.5.0/src/quic/endpoint.cc#L1198-L1203
     pub(super) fn new(global: &JSGlobalObject, config: &TlsConfig) -> JsResult<Self> {
-        Self::build(config).map_err(|reason| {
+        Self::build(config).map_err(|err| {
+            let reason = bstr::BStr::new(err.message());
             global
                 .err(
                     bun_jsc::ErrorCode::INVALID_STATE,
@@ -334,7 +365,7 @@ impl TlsContext {
         })
     }
 
-    fn build(config: &TlsConfig) -> Result<Self, &'static str> {
+    fn build(config: &TlsConfig) -> Result<Self, BuildError> {
         let mut err = uws::create_bun_socket_error_t::none;
         let options = uws::SocketContext::BunSocketContextOptions {
             cert: Some(&*config.certs_pem).into(),
@@ -359,12 +390,12 @@ impl TlsContext {
             }
         };
         let Some(owned) = built else {
-            // SAFETY: the options name no file, so it is no system error, and the other reasons are static.
-            let reason = unsafe { ssl::ERR_reason_error_string(ssl::ERR_get_error()) };
+            let packed = ssl::ERR_get_error();
             ssl::ERR_clear_error();
-            // Without a message of its own, the reason is BoringSSL's.
-            let reason = err.message().unwrap_or_else(|| reason.to_cstr().to_bytes());
-            return Err(core::str::from_utf8(reason).unwrap_or_default());
+            return Err(match err {
+                uws::create_bun_socket_error_t::none => BuildError::BoringSsl(packed),
+                err => BuildError::USockets(err),
+            });
         };
         let ctx = owned.as_ptr();
         let mut this = TlsContext { ctx: owned, side };
@@ -377,12 +408,12 @@ impl TlsContext {
                     || ssl::SSL_CTX_set_max_proto_version(ctx, ssl::TLS1_3_VERSION) != 1
                     || us_ssl_ctx_set_verify_signature_algorithms(ctx) != 1
                 {
-                    return Err("failed to apply cipher policy");
+                    return Err(BuildError::CipherPolicy);
                 }
             }
             if let Some(groups) = &config.groups {
                 if ssl::SSL_CTX_set1_groups_list(ctx, groups.as_ptr().cast()) != 1 {
-                    return Err("invalid TLS groups list");
+                    return Err(BuildError::Groups);
                 }
             }
 
@@ -412,7 +443,7 @@ impl TlsContext {
                     && ssl::SSL_CTX_set_alpn_protos(ctx, config.alpn.as_ptr(), config.alpn.len())
                         != 0
                 {
-                    return Err("failed to set ALPN protocols");
+                    return Err(BuildError::Alpn);
                 }
                 let mode = if config.verify_peer_strict {
                     ssl::SSL_VERIFY_PEER
@@ -423,7 +454,7 @@ impl TlsContext {
                 if config.verify_hostname {
                     let host = &config.servername[..config.servername.len() - 1];
                     if host.is_empty() {
-                        return Err("verifyHostname requires a non-empty servername");
+                        return Err(BuildError::NoServername);
                     }
                     let param = ssl::SSL_CTX_get0_param(ctx);
                     // BoringSSL's set1_host only matches DNS SANs. OpenSSL's SSL_set1_host, which Node calls, tries an IP first.
@@ -441,7 +472,7 @@ impl TlsContext {
                         ),
                     };
                     if bound != 1 {
-                        return Err("failed to bind hostname for certificate verification");
+                        return Err(BuildError::BindHostname);
                     }
                 }
             }
@@ -570,12 +601,12 @@ pub(super) fn validation_error_strings(code: i32) -> (&'static str, &'static str
     (name, reason.to_str().unwrap_or(""))
 }
 
-pub(super) fn validation_error(ssl: &ssl::SSL) -> Option<(&'static str, &'static str)> {
+pub(super) fn validation_error(ssl: &ssl::SSL) -> Option<i32> {
     let code = ssl::SSL_get_verify_result(ssl);
     if code == 0 {
         return None;
     }
-    Some(validation_error_strings(code as i32))
+    Some(code as i32)
 }
 
 pub(super) fn ephemeral_key_info(

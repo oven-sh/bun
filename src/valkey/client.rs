@@ -287,10 +287,7 @@ pub enum Event<P> {
     Subscribed(Acked<P>),
     Unsubscribed(Acked<P>),
     /// For [`Client::fail`].
-    Broken {
-        message: Box<[u8]>,
-        error: RedisError,
-    },
+    Broken(Fault),
     /// The server cannot take the handshake now: for [`Client::abandon_handshake`], else as [`Event::Broken`].
     Busy(Box<[u8]>),
     /// The server does not send to `channel` on this connection.
@@ -364,15 +361,75 @@ pub enum Reason {
     RetriesUsedUp,
 }
 
-fn broken<P>(message: &[u8], error: RedisError) -> Event<P> {
-    Event::Broken {
-        message: message.into(),
-        error,
+/// Why the connection cannot go on.
+pub enum Fault {
+    Unreadable(RedisError),
+    UnreadableBuffered(RedisError),
+    HelloRefused(Box<[u8]>),
+    HelloNotOk,
+    HelloUnexpected,
+    NoResp3,
+    SelectRefused(Box<[u8]>),
+    SelectNotOk,
+    SelectUnexpected,
+    SubscriberRefused(Box<[u8]>),
+    SubscribedOverResp2,
+    UnexpectedPush,
+}
+
+impl Fault {
+    pub fn message(&self) -> &[u8] {
+        match self {
+            Self::Unreadable(_) => b"Failed to read data (stack path)",
+            Self::UnreadableBuffered(_) => b"Failed to read data (buffer path)",
+            Self::HelloRefused(reply)
+            | Self::SelectRefused(reply)
+            | Self::SubscriberRefused(reply) => reply,
+            Self::HelloNotOk => b"Authentication failed (unexpected response)",
+            Self::HelloUnexpected => b"Authentication failed with unexpected response",
+            Self::NoResp3 => b"Server does not support RESP3",
+            Self::SelectNotOk => b"SELECT command failed with non-OK response",
+            Self::SelectUnexpected => b"Received non-SELECT response while in the SELECT state.",
+            Self::SubscribedOverResp2 => {
+                b"Subscriptions need RESP3, but this connection uses RESP2"
+            }
+            Self::UnexpectedPush => b"Unexpected push message kind without promise",
+        }
+    }
+
+    pub fn error(&self) -> RedisError {
+        match self {
+            Self::Unreadable(error) | Self::UnreadableBuffered(error) => *error,
+            Self::HelloRefused(_) | Self::HelloNotOk | Self::HelloUnexpected => {
+                RedisError::AuthenticationFailed
+            }
+            Self::NoResp3 | Self::SubscribedOverResp2 => RedisError::UnsupportedProtocol,
+            Self::SelectRefused(_) => RedisError::InvalidCommand,
+            Self::SelectNotOk | Self::SelectUnexpected => RedisError::InvalidResponse,
+            Self::SubscriberRefused(_) => RedisError::ServerError,
+            Self::UnexpectedPush => RedisError::InvalidResponseType,
+        }
     }
 }
 
-/// An error reply to the handshake. One that passes is not `error`: script can try again.
-fn refused<P>(message: &[u8], error: RedisError) -> Event<P> {
+/// Why a command cannot be sent or queued now.
+#[derive(Debug, Copy, Clone)]
+pub enum Rejection {
+    Failed,
+    NoOfflineQueue,
+}
+
+impl Rejection {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Failed => "Connection has failed",
+            Self::NoOfflineQueue => "Connection is closed and offline queue is disabled",
+        }
+    }
+}
+
+/// An error reply to the handshake. One that passes is no `fault`: script can try again.
+fn refused<P>(message: &[u8], fault: fn(Box<[u8]>) -> Fault) -> Event<P> {
     const PASSING: [&[u8]; 5] = [
         b"LOADING ",
         b"BUSY ",
@@ -383,7 +440,7 @@ fn refused<P>(message: &[u8], error: RedisError) -> Event<P> {
     if PASSING.iter().any(|prefix| message.starts_with(prefix)) {
         Event::Busy(message.into())
     } else {
-        broken(message, error)
+        Event::Broken(fault(message.into()))
     }
 }
 
@@ -722,12 +779,11 @@ impl<P> Client<P> {
         pending
     }
 
-    /// Why a command cannot be sent or queued now.
-    pub fn rejection(&self) -> Option<&'static str> {
+    pub fn rejection(&self) -> Option<Rejection> {
         if self.has_failed() {
-            Some("Connection has failed")
+            Some(Rejection::Failed)
         } else if !self.is_connected() && !self.config.enable_offline_queue {
-            Some("Connection is closed and offline queue is disabled")
+            Some(Rejection::NoOfflineQueue)
         } else {
             None
         }
@@ -892,7 +948,7 @@ impl<P> Client<P> {
                     }
                     Err(error) => {
                         *data = &[];
-                        return Some(broken(b"Failed to read data (stack path)", error));
+                        return Some(Event::Broken(Fault::Unreadable(error)));
                     }
                 }
             }
@@ -900,7 +956,7 @@ impl<P> Client<P> {
                 Ok(value) => value?,
                 Err(error) => {
                     *input = Input::Borrowed(&[]);
-                    return Some(broken(b"Failed to read data (buffer path)", error));
+                    return Some(Event::Broken(Fault::UnreadableBuffered(error)));
                 }
             },
         };
@@ -964,18 +1020,16 @@ impl<P> Client<P> {
     }
 
     fn on_hello(&self, value: RESPValue) -> Handshake<P> {
-        use RedisError::{AuthenticationFailed, UnsupportedProtocol};
         let refusal = match value {
             RESPValue::Error(message) => {
                 // Redis 5 has no HELLO. It echoes the arguments, and the password is one.
                 let echo = strings::split_once(&message, b", with args beginning with");
                 let message = echo.map_or(&*message, |(message, _)| message);
-                refused(message, AuthenticationFailed)
+                refused(message, Fault::HelloRefused)
             }
-            RESPValue::SimpleString(ref text) if **text != *b"OK" => broken(
-                b"Authentication failed (unexpected response)",
-                AuthenticationFailed,
-            ),
+            RESPValue::SimpleString(ref text) if **text != *b"OK" => {
+                Event::Broken(Fault::HelloNotOk)
+            }
             RESPValue::Map(ref map)
                 if map.iter().any(|entry| {
                     matches!(
@@ -985,13 +1039,10 @@ impl<P> Client<P> {
                     )
                 }) =>
             {
-                broken(b"Server does not support RESP3", UnsupportedProtocol)
+                Event::Broken(Fault::NoResp3)
             }
             RESPValue::SimpleString(_) | RESPValue::Map(_) => return self.greeted(value),
-            _ => broken(
-                b"Authentication failed with unexpected response",
-                AuthenticationFailed,
-            ),
+            _ => Event::Broken(Fault::HelloUnexpected),
         };
         Handshake::Refused(Step::Hello, refusal)
     }
@@ -1018,18 +1069,12 @@ impl<P> Client<P> {
                 self.write_select();
                 return self.greeted(*hello);
             }
-            RESPValue::Error(message) => refused(&message, RedisError::InvalidCommand),
-            RESPValue::SimpleString(_) => broken(
-                b"SELECT command failed with non-OK response",
-                RedisError::InvalidResponse,
-            ),
-            _ => broken(
-                b"Received non-SELECT response while in the SELECT state.",
-                RedisError::InvalidResponse,
-            ),
+            RESPValue::Error(message) => refused(&message, Fault::SelectRefused),
+            RESPValue::SimpleString(_) => Event::Broken(Fault::SelectNotOk),
+            _ => Event::Broken(Fault::SelectUnexpected),
         };
         // Else no `connect()` would ever succeed again.
-        if let Event::Broken { .. } = refusal {
+        if let Event::Broken(_) = refusal {
             self.database = self.config.database;
         }
         Handshake::Refused(Step::Select(hello), refusal)
@@ -1074,10 +1119,9 @@ impl<P> Client<P> {
         match value {
             RESPValue::Push(push) => self.on_push(push),
             // The request it answers stays in flight: `fail` rejects it first.
-            RESPValue::Error(message) if self.is_subscriber() => Event::Broken {
-                message,
-                error: RedisError::ServerError,
-            },
+            RESPValue::Error(message) if self.is_subscriber() => {
+                Event::Broken(Fault::SubscriberRefused(message))
+            }
             value => self.answer(value),
         }
     }
@@ -1172,10 +1216,7 @@ impl<P> Client<P> {
         {
             // `fail` rejects it first.
             self.in_flight.push_front(InFlight::Ack(request));
-            return broken(
-                b"Subscriptions need RESP3, but this connection uses RESP2",
-                RedisError::UnsupportedProtocol,
-            );
+            return Event::Broken(Fault::SubscribedOverResp2);
         }
         let Request {
             promise,
@@ -1258,10 +1299,7 @@ impl<P> Client<P> {
             None | Some(InFlight::Plain(..)) if !self.is_subscriber() && !self.is_restoring() => {
                 self.answer(RESPValue::Push(push))
             }
-            _ => broken(
-                b"Unexpected push message kind without promise",
-                RedisError::InvalidResponseType,
-            ),
+            _ => Event::Broken(Fault::UnexpectedPush),
         }
     }
 }

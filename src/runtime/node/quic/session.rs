@@ -202,8 +202,8 @@ pub(super) struct HskSnapshot {
     sni: Option<Vec<u8>>,
     cipher: Option<Vec<u8>>,
     alpn: Option<Vec<u8>>,
-    /// `(code name, reason)`, as node reports them.
-    validation: Option<(&'static str, &'static str)>,
+    /// An `X509_V_ERR_*`.
+    validation: Option<i32>,
     peer_cert_der: Option<Vec<u8>>,
     local_cert_der: Option<Vec<u8>>,
     ephemeral: Option<(&'static str, Option<&'static str>, u32)>,
@@ -235,6 +235,30 @@ pub(super) enum Initiator {
     Remote,
 }
 
+pub(super) enum CloseReason {
+    Peer(Vec<u8>),
+    Script(Vec<u8>),
+    Lsquic(Vec<u8>),
+    NoApplicationProtocol,
+    HandshakeFailed,
+    HandshakeTimedOut,
+    CertificateRequired,
+    BadCertificate,
+}
+
+impl CloseReason {
+    fn message(&self) -> &[u8] {
+        match self {
+            Self::Peer(reason) | Self::Script(reason) | Self::Lsquic(reason) => reason,
+            Self::NoApplicationProtocol => b"no application protocol",
+            Self::HandshakeFailed => b"handshake failed",
+            Self::HandshakeTimedOut => b"handshake timed out",
+            Self::CertificateRequired => b"peer did not provide a certificate",
+            Self::BadCertificate => b"peer certificate verification failed",
+        }
+    }
+}
+
 pub(super) enum SessionEvent {
     HandshakeDone {
         ok: bool,
@@ -242,7 +266,7 @@ pub(super) enum SessionEvent {
     PeerClose {
         kind: ErrorKind,
         code: u64,
-        reason: Vec<u8>,
+        reason: CloseReason,
     },
     Closed,
     StreamReady {
@@ -337,8 +361,8 @@ pub(crate) struct QuicSession {
     /// RTT after the data because its stream close is ack-gated).
     pending_graceful: Cell<Option<(ErrorKind, u64, Vec<u8>)>>,
     pub(super) verneg: Cell<Option<(u32, u32)>>,
-    peer_close: Cell<Option<(ErrorKind, u64, Vec<u8>)>>,
-    self_close: Cell<Option<(ErrorKind, u64, Vec<u8>)>>,
+    peer_close: Cell<Option<(ErrorKind, u64, CloseReason)>>,
+    self_close: Cell<Option<(ErrorKind, u64, CloseReason)>>,
     datagram_drop_newest: Cell<bool>,
     qlog_enabled: Cell<bool>,
     qlog_fin_sent: Cell<bool>,
@@ -1324,14 +1348,12 @@ impl QuicSession {
         // Node reports both fields only on failure -- the JS 'auto' rejection
         // gates on `validationErrorReason !== undefined` -- and a server with
         // no client certificate reports X509_V_ERR_UNSPECIFIED.
-        let pair = match snap_validation {
-            Some(pair) => Some(pair),
-            None if self.is_server() && !have_peer_cert => {
-                Some(tls::validation_error_strings(tls::X509_V_ERR_UNSPECIFIED))
-            }
+        let validation = match snap_validation {
+            Some(code) => Some(code),
+            None if self.is_server() && !have_peer_cert => Some(tls::X509_V_ERR_UNSPECIFIED),
             None => None,
         };
-        let (verify_reason, verify_code) = match pair {
+        let (verify_reason, verify_code) = match validation.map(tls::validation_error_strings) {
             Some((code, reason)) => (
                 bun_core::String::static_(reason.as_bytes())
                     .to_js(global)
@@ -1378,7 +1400,7 @@ impl QuicSession {
             self.self_close.set(Some((
                 ErrorKind::Transport,
                 CRYPTO_ERROR_CERTIFICATE_REQUIRED,
-                b"peer did not provide a certificate".to_vec(),
+                CloseReason::CertificateRequired,
             )));
             if let Some(c) = self.conn() {
                 c.abort_error(
@@ -1463,7 +1485,7 @@ impl QuicSession {
             );
             self.emit_qlog(global, &chunk, true);
         }
-        let (error_type, code, reason): (i32, u64, Option<Vec<u8>>) = match taken {
+        let (error_type, code, reason): (i32, u64, Option<CloseReason>) = match taken {
             Some((ErrorKind::Transport, code, reason)) => (0, code, Some(reason)),
             Some((ErrorKind::Application, code, reason)) => (1, code, Some(reason)),
             None => match self
@@ -1480,8 +1502,8 @@ impl QuicSession {
         // would never settle. Report and carry on with undefined.
         let code_js = JSValue::from_uint64_no_truncate(global, code).or_report();
         let reason_js = reason
-            .filter(|r| !r.is_empty())
-            .map(|r| bun_string_jsc::create_utf8_for_js(global, &r).or_report())
+            .filter(|r| !r.message().is_empty())
+            .map(|r| bun_string_jsc::create_utf8_for_js(global, r.message()).or_report())
             .unwrap_or(JSValue::UNDEFINED);
         let endpoint = self.endpoint.get();
         if !endpoint.is_null() {
@@ -1566,7 +1588,8 @@ impl QuicSession {
                 .map(|v| bun_core::String::from_js(v, global).map(|s| s.to_owned_slice()))
                 .transpose()?
                 .unwrap_or_default();
-            self.self_close.set(Some((kind, code, reason.clone())));
+            self.self_close
+                .set(Some((kind, code, CloseReason::Script(reason.clone()))));
         }
         reason.push(0);
         Ok((kind, code, reason))
@@ -2072,21 +2095,21 @@ impl QuicSession {
             self.discard();
             return;
         }
-        let (code, reason): (u64, &[u8]) = if error_code & PEER_CLOSE_BIT != 0 {
+        let (code, reason) = if error_code & PEER_CLOSE_BIT != 0 {
             // The client closed mid-handshake. Its code settles `closed`, as in Node.
-            (error_code & !PEER_CLOSE_BIT, b"")
+            (error_code & !PEER_CLOSE_BIT, CloseReason::Peer(Vec::new()))
         } else if error_code == 0 {
             // The peer went away without a frame. Node reports a clean close, not an error.
-            (0, b"")
+            (0, CloseReason::Peer(Vec::new()))
         } else if error_code == CRYPTO_ERROR_NO_APPLICATION_PROTOCOL {
-            (error_code, b"no application protocol")
+            (error_code, CloseReason::NoApplicationProtocol)
         } else {
-            (error_code, b"handshake failed")
+            (error_code, CloseReason::HandshakeFailed)
         };
         self.push_event(SessionEvent::PeerClose {
             kind: ErrorKind::Transport,
             code,
-            reason: reason.to_vec(),
+            reason,
         });
         self.push_event(SessionEvent::Closed);
         self.schedule_process();
@@ -2112,7 +2135,7 @@ impl QuicSession {
             self.self_close.set(Some((
                 ErrorKind::Transport,
                 CRYPTO_ERROR_BAD_CERTIFICATE,
-                b"peer certificate verification failed".to_vec(),
+                CloseReason::BadCertificate,
             )));
             conn.abort_error(
                 ErrorKind::Transport,
@@ -2129,22 +2152,22 @@ impl QuicSession {
 fn map_conn_status(
     (status, msg, local_error): (c_int, Vec<u8>, Option<u64>),
     handshake_reported: bool,
-) -> (i32, u64, Option<Vec<u8>>) {
+) -> (i32, u64, Option<CloseReason>) {
     match (status, local_error) {
         // lsquic reports an error that fails the handshake, such as a TLS alert, as a version negotiation failure.
         (lsquic::LSCONN_ST_ERROR | lsquic::LSCONN_ST_VERNEG_FAILURE, Some(code)) => {
-            (0, code, Some(msg))
+            (0, code, Some(CloseReason::Lsquic(msg)))
         }
         // Node rejects `opened` with a transport error.
         (lsquic::LSCONN_ST_TIMED_OUT, _) if !handshake_reported => (
             0,
             CRYPTO_ERROR_HANDSHAKE_FAILURE,
-            Some(b"handshake timed out".to_vec()),
+            Some(CloseReason::HandshakeTimedOut),
         ),
         (lsquic::LSCONN_ST_TIMED_OUT, _) => (3, 0, None),
         (lsquic::LSCONN_ST_VERNEG_FAILURE, _) => (2, 0, None),
         (lsquic::LSCONN_ST_RESET | lsquic::LSCONN_ST_HSK_FAILURE | lsquic::LSCONN_ST_ERROR, _) => {
-            (0, 1, Some(msg))
+            (0, 1, Some(CloseReason::Lsquic(msg)))
         }
         _ => (0, 0, None),
     }
@@ -2176,7 +2199,7 @@ impl QuicSession {
                 _ => ErrorKind::Transport,
             },
             code,
-            reason: reason.as_slice().to_vec(),
+            reason: CloseReason::Peer(reason.as_slice().to_vec()),
         });
     }
 

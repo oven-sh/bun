@@ -807,9 +807,11 @@ impl CompileC {
         // TinyCC now manages relocation memory internally
         if dangerously_run_without_jit_protections(|| state.relocate()).is_err() {
             if !self.has_deferred_errors() {
-                self.deferred_errors.set(vec![Box::<[u8]>::from(
-                    &b"tcc_relocate returned a negative value"[..],
-                )]);
+                global_this.throw(format_args!(
+                    "1 errors while compiling {}\ntcc_relocate returned a negative value\n",
+                    BStr::new(self.source.first().as_bytes())
+                ));
+                return Err(crate::Error::JSError);
             }
             return Err(crate::Error::DeferredErrors);
         }
@@ -1153,8 +1155,8 @@ impl FFI {
 
             let function_pointer = match function.compile(napi_env) {
                 Ok(Ok(function_pointer)) => function_pointer,
-                Ok(Err(msg)) => {
-                    let res = EncodedSlice::utf8(&msg).to_error_instance(global_this);
+                Ok(Err(err)) => {
+                    let res = EncodedSlice::utf8(err.message()).to_error_instance(global_this);
                     return Err(global_this.throw_value(res));
                 }
                 Err(err) => {
@@ -1899,6 +1901,28 @@ impl Default for Function {
     }
 }
 
+pub(crate) enum WrapperError {
+    TinyCC(Box<[u8]>),
+    AddNapiEnv,
+    Compile,
+    AddSymbol,
+    Relocate,
+    MissingSymbol,
+}
+
+impl WrapperError {
+    fn message(&self) -> &[u8] {
+        match self {
+            Self::TinyCC(message) => message,
+            Self::AddNapiEnv => b"Failed to add NAPI env symbol",
+            Self::Compile => b"Failed to compile source code",
+            Self::AddSymbol => b"Failed to compile: TinyCC produced no output",
+            Self::Relocate => b"tcc_relocate returned a negative value",
+            Self::MissingSymbol => b"missing generated symbol in source code",
+        }
+    }
+}
+
 impl Function {
     pub(crate) fn needs_handle_scope(&self) -> bool {
         for arg in self.arg_types.iter() {
@@ -1917,7 +1941,7 @@ impl Function {
     pub(crate) fn compile(
         &mut self,
         napi_env: Option<NonNull<c_void>>,
-    ) -> crate::Result<Result<NonNull<c_void>, Box<[u8]>>> {
+    ) -> crate::Result<Result<NonNull<c_void>, WrapperError>> {
         let mut source_code: Vec<u8> = Vec::new();
         self.print_source_code(&mut source_code)?;
 
@@ -1932,11 +1956,9 @@ impl Function {
             output_type: TCC::OutputFormat::Memory,
         };
         let messages = TCC::ErrorMessages::default();
-        let fail = |fallback: &[u8]| {
-            Ok(Err(messages
-                .take()
-                .pop()
-                .unwrap_or_else(|| fallback.into())))
+        let fail = |fallback| {
+            let last = messages.take().pop();
+            Ok(Err(last.map_or(fallback, WrapperError::TinyCC)))
         };
         let state = match TCC::CompilationContext::init::<false>(&config, &messages) {
             Ok(s) => s,
@@ -1949,7 +1971,7 @@ impl Function {
                 .add_symbol(zstr!("Bun__thisFFIModuleNapiEnv"), env.as_ptr())
                 .is_err()
             {
-                return fail(b"Failed to add NAPI env symbol");
+                return fail(WrapperError::AddNapiEnv);
             }
         }
 
@@ -1959,7 +1981,7 @@ impl Function {
             .compile_string(ZStr::from_slice_with_nul(&source_code[..]))
             .is_err()
         {
-            return fail(b"Failed to compile source code");
+            return fail(WrapperError::Compile);
         }
 
         CompilerRT::inject(&state);
@@ -1969,16 +1991,16 @@ impl Function {
             .add_symbol(&self.base_name, self.symbol_from_dynamic_library.unwrap())
             .is_err()
         {
-            return fail(b"Failed to compile: TinyCC produced no output");
+            return fail(WrapperError::AddSymbol);
         }
 
         // TinyCC now manages relocation memory internally
         if dangerously_run_without_jit_protections(|| state.relocate()).is_err() {
-            return fail(b"tcc_relocate returned a negative value");
+            return fail(WrapperError::Relocate);
         }
 
         let Some(symbol) = state.get_symbol(zstr!("JSFunctionCall")) else {
-            return fail(b"missing generated symbol in source code");
+            return fail(WrapperError::MissingSymbol);
         };
 
         self.compiled_code = Some(state.into_compiled_code());

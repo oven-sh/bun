@@ -138,10 +138,47 @@ impl Command {
 /// What the promise rejects with.
 #[derive(thiserror::Error, Debug)]
 enum Failure {
-    #[error("{0}")]
-    Text(&'static str),
-    #[error("Failed to spawn process: {}", BStr::new(.0))]
-    Spawn(&'static [u8]),
+    #[cfg(not(any(target_os = "macos", windows)))]
+    #[error("crontab not found in PATH")]
+    NoCrontab,
+    #[cfg(windows)]
+    #[error("Could not find 'schtasks' in PATH")]
+    NoSchtasks,
+    #[cfg(target_os = "macos")]
+    #[error("HOME environment variable not set")]
+    NoHomeToWritePlist,
+    #[cfg(target_os = "macos")]
+    #[error("HOME not set")]
+    NoHomeToDeletePlist,
+    #[cfg(target_os = "macos")]
+    #[error("Failed to create ~/Library/LaunchAgents directory")]
+    CreateLaunchAgents,
+    #[cfg(target_os = "macos")]
+    #[error("Failed to find a private temporary directory for the logs")]
+    NoLogDirectory,
+    #[cfg(not(target_os = "macos"))]
+    #[error("Out of memory")]
+    NameTempFile,
+    #[cfg_attr(
+        not(any(target_os = "macos", windows)),
+        error("Failed to create temp file")
+    )]
+    #[cfg_attr(target_os = "macos", error("Failed to create plist file"))]
+    #[cfg_attr(windows, error("Failed to create temp XML file"))]
+    CreateFile,
+    #[cfg_attr(
+        not(any(target_os = "macos", windows)),
+        error("Failed to write temp file")
+    )]
+    #[cfg_attr(target_os = "macos", error("Failed to write plist"))]
+    #[cfg_attr(windows, error("Failed to write temp XML file"))]
+    WriteFile,
+    #[error("Failed to spawn process: {}", .0.name())]
+    PrepareSpawn(bun_spawn::Error),
+    #[error("Failed to spawn process: {}", BStr::new(.0.name()))]
+    Spawn(sys::Error),
+    #[error("Failed to start reading the output")]
+    StartReading,
     #[error("Failed to read process output: {}", BStr::new(.0.name()))]
     Read(sys::Error),
     #[error("Process exited with code {0}")]
@@ -151,17 +188,11 @@ enum Failure {
     #[error("Failed to wait for the process: {}", BStr::new(.0.name()))]
     Wait(sys::Error),
     #[cfg(windows)]
-    #[error("{}", BStr::new(.0))]
-    Stderr(Box<[u8]>),
+    #[error(transparent)]
+    Schtasks(#[from] bun_cron::schtasks::CreateError),
     #[cfg(windows)]
     #[error(transparent)]
     TooManyTriggers(#[from] bun_cron::schtasks::TooManyTriggers),
-}
-
-impl From<&'static str> for Failure {
-    fn from(text: &'static str) -> Failure {
-        Failure::Text(text)
-    }
 }
 
 /// The command to run, or `None` to resolve the promise.
@@ -273,7 +304,7 @@ impl OsJob {
             let path = vm.env_loader().map.get(b"PATH").unwrap_or(b"");
             let found = bun_which::which(path, b"", b"schtasks");
             (
-                found.ok_or("Could not find 'schtasks' in PATH")?,
+                found.ok_or(Failure::NoSchtasks)?,
                 vm.env_loader().map.to_envp(),
             )
         };
@@ -295,8 +326,8 @@ impl OsJob {
         let env = Some(envp.as_list());
 
         let mut spawned = spawn::spawn_process(&options, argv.as_list(), env)
-            .map_err(|err| Failure::Spawn(err.name().as_bytes()))?
-            .map_err(|err| Failure::Spawn(err.name()))?;
+            .map_err(Failure::PrepareSpawn)?
+            .map_err(Failure::Spawn)?;
 
         let mut child = Child::OutputEnded(Ok(Vec::new()));
         if let Some(pipe) = spawned.stdout.take().or_else(|| spawned.stderr.take()) {
@@ -305,7 +336,7 @@ impl OsJob {
             let read = self
                 .output
                 .start_exclusive_pipe(bun_io::js_vm_ctx(), pipe)
-                .map_err(|_| "Failed to start reading the output")?;
+                .map_err(|_| Failure::StartReading)?;
             child = (self.take_output(read)).map_or(Child::Running, Child::OutputEnded);
         }
         self.step.set(Some((step, child)));
@@ -403,9 +434,9 @@ fn after(step: Step, exit: Result<(), Failure>, output: sys::Result<Vec<u8>>) ->
     };
     #[cfg(windows)]
     if let Failure::Exited(_) = failure
-        && let explained @ [_, ..] = bun_cron::schtasks::explain_failure(&output)
+        && let Some(explained) = bun_cron::schtasks::explain_failure(&output)
     {
-        return Err(Failure::Stderr(explained.into()));
+        return Err(explained.into());
     }
     Err(failure)
 }
@@ -416,28 +447,25 @@ fn write_file(
     path: &[u8],
     (flag, mode): (i32, sys::Mode),
     contents: &[u8],
-    [create_failed, write_failed]: [&'static str; 2],
 ) -> Result<OwnedFile, Failure> {
     let flags = sys::O::WRONLY | sys::O::CREAT | flag;
     let tmp = sys::Tmpfile::open(Fd::cwd(), ZBox::from_bytes(path), flags, mode)
-        .map_err(|_| create_failed)?;
-    tmp.file.write_all(contents).map_err(|_| write_failed)?;
+        .map_err(|_| Failure::CreateFile)?;
+    tmp.file
+        .write_all(contents)
+        .map_err(|_| Failure::WriteFile)?;
     Ok(tmp.close())
 }
 
 /// Under a name that cannot be guessed.
 #[cfg(not(target_os = "macos"))]
-fn write_temp_file(
-    suffix: &str,
-    contents: &[u8],
-    errors: [&'static str; 2],
-) -> Result<OwnedFile, Failure> {
+fn write_temp_file(suffix: &str, contents: &[u8]) -> Result<OwnedFile, Failure> {
     let mut buf = bun_paths::path_buffer_pool::get();
     let name = FileSystem::tmpname(suffix.as_bytes(), &mut buf.0, bun_core::fast_random())
-        .map_err(|_| "Out of memory")?;
+        .map_err(|_| Failure::NameTempFile)?;
     let dir = bun_resolver::fs::RealFS::platform_temp_dir();
     let path = Path::resolve(&[bun_core::top_level_dir(), dir, name.as_bytes()]);
-    write_file(&path, (sys::O::EXCL, 0o600), contents, errors)
+    write_file(&path, (sys::O::EXCL, 0o600), contents)
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -472,7 +500,7 @@ mod backend {
     fn find() -> Result<Vec<u8>, Failure> {
         let path = bun_core::env_var::PATH.get().unwrap_or(b"/usr/bin:/bin");
         let found = bun_which::which(path, b"", b"crontab");
-        Ok(found.ok_or("crontab not found in PATH")?.to_vec())
+        Ok(found.ok_or(Failure::NoCrontab)?.to_vec())
     }
 
     impl Step {
@@ -500,8 +528,7 @@ mod backend {
                 }
                 None => "bun-cron-rm-tmp",
             };
-            let errors = ["Failed to create temp file", "Failed to write temp file"];
-            let file = write_temp_file(suffix, &table, errors)?;
+            let file = write_temp_file(suffix, &table)?;
             let path = file.to_vec();
             let step = Step::Install(file);
             Ok(Some(Command::new(&[&find()?, &path], step)))
@@ -534,17 +561,15 @@ mod backend {
     }
 
     pub(super) fn register(job: &Registration<'_>) -> Result<Command, Failure> {
-        let home = HOME.get().ok_or("HOME environment variable not set")?;
+        let home = HOME.get().ok_or(Failure::NoHomeToWritePlist)?;
         (Fd::cwd().make_path(&[home, b"/Library/LaunchAgents"].concat()))
-            .map_err(|_| "Failed to create ~/Library/LaunchAgents directory")?;
+            .map_err(|_| Failure::CreateLaunchAgents)?;
         let mut logs = bun_paths::path_buffer_pool::get();
-        let logs = sys::darwin_user_temp_dir(&mut logs)
-            .ok_or("Failed to find a private temporary directory for the logs")?;
+        let logs = sys::darwin_user_temp_dir(&mut logs).ok_or(Failure::NoLogDirectory)?;
         let plist = write_file(
             &plist_path(home, &job.title),
             (sys::O::TRUNC, 0o644),
             bun_cron::launchd::plist(job, logs).as_bytes(),
-            ["Failed to create plist file", "Failed to write plist"],
         )?;
         Ok(bootout(&job.title, Step::BootoutOld(plist)))
     }
@@ -591,7 +616,7 @@ mod backend {
                 }
                 Step::Bootstrap => Ok(None),
                 Step::Bootout(title) => {
-                    let home = HOME.get().ok_or("HOME not set")?;
+                    let home = HOME.get().ok_or(Failure::NoHomeToDeletePlist)?;
                     let _ = sys::unlink(&plist_path(home, &title));
                     Ok(None)
                 }
@@ -622,11 +647,7 @@ mod backend {
 
     pub(super) fn register(job: &Registration<'_>) -> Result<Command, Failure> {
         let xml = bun_cron::schtasks::task_xml(job)?;
-        let errors = [
-            "Failed to create temp XML file",
-            "Failed to write temp XML file",
-        ];
-        let file = write_temp_file("bun-cron-xml-tmp", xml.as_bytes(), errors)?;
+        let file = write_temp_file("bun-cron-xml-tmp", xml.as_bytes())?;
         let (path, name) = (file.to_vec(), format!("bun-cron-{}", job.title));
         let argv = [
             &b"schtasks"[..],

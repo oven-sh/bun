@@ -441,7 +441,7 @@ pub(crate) struct NewSocket<const SSL: bool> {
     /// Owned copy of the handshake verify error, so `getAuthorizationError()`
     /// keeps its verdict after detach (the live error borrows the `SSL`, and
     /// EPROTO reasons are stack-copied in uSockets).
-    pub(crate) verify_error: JsCell<Option<StoredVerifyError>>,
+    pub(crate) verify_error: JsCell<Option<Box<StoredVerifyError>>>,
 }
 
 /// Associated `Socket` handler type.
@@ -1902,7 +1902,7 @@ impl<const SSL: bool> NewSocket<SSL> {
 
         let mut authorized = success == 1;
         let mut hostname_mismatch = false;
-        let mut hostname_mismatch_message: Option<Box<[u8]>> = None;
+        let mut verify_error = None;
         // `server_identity` failed the handshake: the verdict and error of the check below.
         let rejected_in_handshake = SSL
             && success == 0
@@ -1920,28 +1920,22 @@ impl<const SSL: bool> NewSocket<SSL> {
                 if rejected_in_handshake || !uws::check_server_identity(ssl, hostname) {
                     authorized = false;
                     hostname_mismatch = true;
-                    hostname_mismatch_message = Some(
-                        bun_boringssl::server_identity_mismatch_message(ssl, hostname)
-                            .into_bytes()
-                            .into_boxed_slice(),
-                    );
+                    verify_error = Some(StoredVerifyError::IdentityMismatch(
+                        bun_boringssl::server_identity_mismatch(ssl, hostname),
+                    ));
                 }
             }
         }
 
         let verify_failed = SSL && ssl_error.error_no != 0 && !rejected_in_handshake;
 
-        self.verify_error.set(if verify_failed {
-            Some(StoredVerifyError {
-                code: Box::from(ssl_error.code_bytes()),
+        if verify_failed {
+            verify_error = Some(StoredVerifyError::USockets {
+                code: ssl_error.code_bytes(),
                 reason: Box::from(ssl_error.reason_bytes()),
-            })
-        } else {
-            hostname_mismatch_message.map(|message| StoredVerifyError {
-                code: Box::from(&b"ERR_TLS_CERT_ALTNAME_INVALID"[..]),
-                reason: message,
-            })
-        });
+            });
+        }
+        self.verify_error.set(verify_error.map(Box::new));
 
         // node:tls closes its own sockets, and nothing marks the ones its servers accept.
         let failed_native_client = SSL
@@ -2463,10 +2457,19 @@ impl<const SSL: bool> NewSocket<SSL> {
     }
 
     fn stored_verify_error_to_js(&self, global: &JSGlobalObject) -> Option<JSValue> {
-        self.verify_error.get().as_ref().map(|stored| {
+        self.verify_error.get().as_deref().map(|stored| {
+            let (code, message) = match stored {
+                StoredVerifyError::USockets { code, reason } => {
+                    (BunString::clone_utf8(code), BunString::clone_utf8(reason))
+                }
+                StoredVerifyError::IdentityMismatch(mismatch) => (
+                    BunString::static_("ERR_TLS_CERT_ALTNAME_INVALID"),
+                    BunString::create_format(format_args!("{mismatch}")),
+                ),
+            };
             let err = SystemError {
-                code: BunString::clone_utf8(&stored.code),
-                message: BunString::clone_utf8(&stored.reason),
+                code,
+                message,
                 ..Default::default()
             };
             err.to_error_instance(global)
@@ -3542,9 +3545,12 @@ impl<const SSL: bool> bun_event_loop::BoxedTask for DeferredWriteCompletion<SSL>
     }
 }
 
-pub(crate) struct StoredVerifyError {
-    pub code: Box<[u8]>,
-    pub reason: Box<[u8]>,
+pub(crate) enum StoredVerifyError {
+    USockets {
+        code: &'static [u8],
+        reason: Box<[u8]>,
+    },
+    IdentityMismatch(bun_boringssl::IdentityMismatch),
 }
 
 // ──────────────────────────────────────────────────────────────────────────

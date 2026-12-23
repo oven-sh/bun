@@ -126,7 +126,7 @@ mod handshake {
             let mut out = Vec::new();
             last = handshake
                 .authenticate(request, None, &mut out)
-                .map_err(|refusal| refusal.error);
+                .map_err(|refusal| refusal.error());
             assert_eq!(last == Ok(true), !out.is_empty());
         }
         (handshake, last)

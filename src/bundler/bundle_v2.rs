@@ -461,7 +461,7 @@ pub mod bv2_impl {
         pub struct CacheEntry {
             pub kind: CacheKind,
             /// Whether the loader of the file is TypeScript.
-            pub is_typescript: bool,
+            pub can_export_types: bool,
         }
         /// INTERNAL_PREFIX ++ "/asset" = "/_bun/asset".
         pub(crate) const ASSET_PREFIX: &str = "/_bun/asset";
@@ -6636,7 +6636,7 @@ pub mod bv2_impl {
                         if !matches!(ctx.plugin_answer, PluginAnswer::Path(_))
                             && let Some(entry) = dev_server.is_file_cached(path.text, bake_graph)
                         {
-                            if entry.is_typescript {
+                            if entry.can_export_types {
                                 import_record
                                     .flags
                                     .insert(bun_ast::ImportRecordFlags::IMPORTS_CACHED_TYPESCRIPT);

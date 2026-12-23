@@ -189,7 +189,7 @@ impl<'arena> BundledAst<'arena> {
             exports_kind: self.exports_kind,
             named_exports: &self.named_exports,
             export_star_import_records: &self.export_star_import_records,
-            is_lifted_commonjs: self.flags.contains(Flags::COMMONJS_LIFTED_TO_ESM),
+            force_cjs_to_esm: self.flags.contains(Flags::FORCE_CJS_TO_ESM),
         }
     }
 

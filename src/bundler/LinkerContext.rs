@@ -3135,10 +3135,10 @@ struct ImportMatcher<'m, 'a> {
 pub(crate) fn reexport_can_be_type(
     is_exported: bool,
     imports_typescript: impl FnOnce() -> bool,
-    is_typescript: bool,
+    can_export_types: bool,
     is_unread: impl FnOnce() -> bool,
 ) -> bool {
-    is_exported && (imports_typescript() || (is_typescript && is_unread()))
+    is_exported && (imports_typescript() || (can_export_types && is_unread()))
 }
 
 /// Whether no code reads the import as a value.

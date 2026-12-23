@@ -1433,58 +1433,61 @@ function sameNames(a: string[], b: string[]) {
 }
 
 /**
- * Called before `modules` replace what the registry has. Returns the loaded modules whose importers can now name an
- * export that is gone: an ES module with fewer export names, with other `export *` sources, or that was CommonJS.
+ * Called before `modules` replace what the registry has. Returns the loaded modules whose export names change: an
+ * ES module with other names or other `export *` sources, or a module that changes between ES module and CommonJS.
  */
-function findNarrowedModules(modules: Record<Id, UnloadedModule>): Set<HMRModule> | undefined {
-  let narrowed: Set<HMRModule> | undefined;
+function findRenamedModules(modules: Record<Id, UnloadedModule>): Set<HMRModule> | undefined {
+  let renamed: Set<HMRModule> | undefined;
   for (const id in modules) {
     const before: UnloadedModule | undefined = unloadedModuleRegistry[id];
     const after = modules[id];
     const wasEsm = Array.isArray(before);
     const isEsm = Array.isArray(after);
     if (!wasEsm && !isEsm) continue;
-    // A module that the bundle did not have has no importers.
-    let isNarrowed = isEsm && before !== undefined;
-    if (wasEsm && isEsm) {
-      const sameStars = sameNames(before[ESMProps.stars], after[ESMProps.stars]);
-      if (sameStars && sameNames(before[ESMProps.exports], after[ESMProps.exports])) continue;
-      const names = new Set(after[ESMProps.exports]);
-      isNarrowed = !sameStars || before[ESMProps.exports].some(name => !names.has(name));
+    if (
+      wasEsm &&
+      isEsm &&
+      sameNames(before[ESMProps.stars], after[ESMProps.stars]) &&
+      sameNames(before[ESMProps.exports], after[ESMProps.exports])
+    ) {
+      continue;
     }
     staticExports.clear();
-    if (!isNarrowed) continue;
     const mod = registry.get(id);
-    if (mod && mod.importers.size > 0) (narrowed ??= new Set()).add(mod);
+    if (mod && mod.importers.size > 0) (renamed ??= new Set()).add(mod);
   }
-  return narrowed;
+  return renamed;
 }
 
 /**
- * A hot update only binds the importers of a module that it does not run to the new exports. Returns the ones that
- * ran and whose code names an export that is gone.
+ * A hot update only binds the importers of a module that it does not run to the new exports. Returns the importers
+ * for which the new names change whether they link: one that ran and names an export that is gone, and one that
+ * did not load and has all its names now.
  */
-function findBrokenImporters(narrowed: Set<HMRModule>): HMRModule[] {
-  const broken: HMRModule[] = [];
+function findRelinkedImporters(renamed: Set<HMRModule>): HMRModule[] {
+  const relinked: HMRModule[] = [];
   // An `export *` forwards the names. The set grows while the loop runs.
-  for (const source of narrowed) {
-    findStarImporters(source, narrowed);
+  for (const source of renamed) {
+    findStarImporters(source, renamed);
     for (const importer of source.importers) {
       const { state } = importer;
-      if ((state === State.Loaded || state === State.Evaluating) && findLinkError(importer.id)) broken.push(importer);
+      const ran = state === State.Loaded || state === State.Evaluating;
+      if (!ran && (state !== State.Stale || !importer.esm)) continue;
+      if (ran === (findLinkError(importer.id) !== undefined)) relinked.push(importer);
     }
   }
-  return broken;
+  return relinked;
 }
 
 /**
- * Server: only a request loads a module again. The next one runs the loaded modules above `mod`, and `mod` if it
- * is loaded. `toDispose` gets the ones that have dispose callbacks.
+ * Server: only a request loads a module again. The next one runs the modules above `mod` that ran, and `mod` if it
+ * ran. `toDispose` gets the ones that have dispose callbacks.
  */
 function invalidateAbove(mod: HMRModule, toDispose: Set<HMRModule>) {
   const above = new Set([mod]);
   for (const it of above) {
-    if (it.state === State.Loaded) {
+    // A module in `State.Error` can have the error of an `import()` or a `require()` of a module below it.
+    if (it.state === State.Loaded || it.state === State.Error) {
       it.state = State.Stale;
       if (it.onDispose) toDispose.add(it);
     }
@@ -1493,18 +1496,20 @@ function invalidateAbove(mod: HMRModule, toDispose: Set<HMRModule>) {
 }
 
 /**
- * Server: a module that an update ran and that did not load has the exports of its earlier code. The modules above
- * it would go on with those, so the next request runs them again and fails as the update did.
+ * Server: the modules above a module of the update keep what they have of its earlier load. The next request runs
+ * them again if the module did not load and now has the exports of its earlier code, or if it loads now and did
+ * not before (`unloaded`).
  */
-function invalidateAboveFailed(toReload: Set<HMRModule>) {
+function invalidateAboveReloaded(toReload: Set<HMRModule>, unloaded: HMRModule[]) {
   const toDispose = new Set<HMRModule>();
   for (const mod of toReload) if (mod.state === State.Stale) invalidateAbove(mod, toDispose);
+  for (const mod of unloaded) if (mod.state === State.Loaded) invalidateAbove(mod, toDispose);
   for (const promise of disposeModules(toDispose)) promise.catch(e => console.error(e));
 }
 
 /** Called when modules are replaced. */
 export async function replaceModules(modules: Record<Id, UnloadedModule>, sourceMapId?: SourceMapURL) {
-  const narrowed = findNarrowedModules(modules);
+  const renamed = findRenamedModules(modules);
   Object.assign(unloadedModuleRegistry, modules);
 
   compileModuleSources(modules);
@@ -1514,12 +1519,13 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
   emitEvent("bun:beforeUpdate", null);
 
   const { toReload, toAccept, toDispose, failures } = findBoundaries(modules, sourceMapId);
+  const unloaded = side === "server" ? Array.from(toReload).filter(mod => mod.state === State.Stale) : [];
 
-  const broken = narrowed ? findBrokenImporters(narrowed) : undefined;
-  if (broken && broken.length > 0) {
+  const relinked = renamed ? findRelinkedImporters(renamed) : undefined;
+  if (relinked && relinked.length > 0) {
     // This reports no error. The next load of the importer does, if a page or route still imports it.
     if (side === "client") return fullReload();
-    for (const importer of broken) invalidateAbove(importer, toDispose);
+    for (const importer of relinked) invalidateAbove(importer, toDispose);
   }
 
   // If roots were hit, print a nice message before reloading.
@@ -1537,20 +1543,22 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
   }
 
   const promises = reloadModules(toReload);
-  if (promises.length > 0) {
-    try {
-      await Promise.all(promises);
-    } catch (e) {
-      // The browser loads the page again.
-      if (side === "server") {
-        invalidateAboveFailed(toReload);
-        // A module that still loads can fail after this one.
-        Promise.allSettled(promises).then(() => invalidateAboveFailed(toReload));
+  let failed: PromiseRejectedResult | undefined;
+  if (side === "client") {
+    if (promises.length > 0) await Promise.all(promises); // the page reloads if one rejects
+  } else {
+    if (promises.length > 0) {
+      // A request fails for a route above a module that did not load, also while the rest of the update loads.
+      for (const promise of promises) promise.catch(() => invalidateAboveReloaded(toReload, unloaded));
+      // The modules that load still get their importers and their accept callbacks.
+      for (const result of await Promise.allSettled(promises)) {
+        if (result.status === "rejected") failed ??= result;
       }
-      throw e;
     }
+    invalidateAboveReloaded(toReload, unloaded);
   }
   for (const mod of toReload) {
+    if (failed && mod.state !== State.Loaded) continue;
     const { selfAccept } = mod;
     if (selfAccept && selfAccept !== implicitAcceptFunction) continue;
     patchImporters(mod);
@@ -1560,9 +1568,11 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
   for (const { cb: cbEntry, key, importer } of toAccept) {
     // `invalidateAbove` disposed of the run that the callback is of. The next request runs the module again.
     if (importer.state === State.Stale) continue;
+    if (failed && registry.get(key)!.state !== State.Loaded) continue;
     const { cb: cbFn, modules, single } = cbEntry;
     cbFn(single ? getEsmExports(registry.get(key)!) : createAcceptArray(modules, key));
   }
+  if (failed) throw failed.reason;
 
   if (refreshRuntime) {
     refreshRuntime.performReactRefresh();

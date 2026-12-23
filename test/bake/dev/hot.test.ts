@@ -1701,6 +1701,138 @@ for (const [when, accepted, saves] of [
   });
 }
 
+// The link error leaves the body of the route, or the route goes on with what its code did about the error. A hot
+// update on the server runs only the modules that accept it, so the loader has to make the route run again.
+const repairs = {
+  "adds the export": ["lib.ts", `export const a = "a"; export const b = "b";`, "ab"],
+  "removes the import": ["part.ts", `import { a } from "./lib"; export const text = () => a;`, "a"],
+} as const;
+for (const [how, load, before] of [
+  ["gets the error from await import()", `const { text } = await import("../part");`, null],
+  ["gets the error from require()", `const { text } = require("../part");`, null],
+  [
+    "catches the error of import()",
+    `let text; try { ({ text } = await import("../part")); } catch { text = () => "fallback"; }`,
+    "fallback",
+  ],
+] as const) {
+  for (const [repair, [file, content, after]] of Object.entries(repairs)) {
+    devTest(`server: a route that ${how} of a module that does not link runs again when a save ${repair}`, {
+      framework: minimalFramework,
+      files: {
+        "lib.ts": `export const a = "a";`,
+        "part.ts": `
+          import { a, b } from "./lib";
+          export const text = () => a + b;
+        `,
+        "routes/index.ts": `
+          globalThis.open = (globalThis.open ?? 0) + 1;
+          import.meta.hot.dispose(() => { globalThis.open--; });
+          ${load}
+          export default () => new Response(text() + " open: " + globalThis.open);
+        `,
+      },
+      async test(dev) {
+        for (let i = 0; i < 2; i++) {
+          if (before === null) expect((await dev.fetch("/")).status).toBe(500);
+          else await dev.fetch("/").equals(before + " open: 1");
+        }
+        await dev.write(file, content);
+        await dev.fetch("/").equals(after + " open: 1");
+      },
+    });
+  }
+}
+
+devTest("a hot update that adds the export that an import() failed for loads the page again", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["app.js"] }),
+    "lib.js": `
+      export const a = "Apple";
+      console.log("lib " + a);
+      import.meta.hot.accept();
+    `,
+    "part.js": `
+      import { a, b } from "./lib.js";
+      export const text = a + b;
+    `,
+    "app.js": `
+      import "./lib.js";
+      try {
+        console.log("loaded " + (await import("./part.js")).text);
+      } catch (error) {
+        console.log("caught " + error.message);
+      }
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("lib Apple", `caught No matching export in "lib.js" for import "b" (imported by "part.js")`);
+    // The import() still fails. The client fails the test for a page reload.
+    await dev.patch("lib.js", { find: `"Apple"`, replace: `"Avocado"` });
+    await c.expectMessage("lib Avocado");
+    await c.expectReload(async () => {
+      await dev.patch("lib.js", { find: `"Avocado";`, replace: `"Avocado"; export const b = "Banana";` });
+    });
+    await c.expectMessage("lib Avocado", "loaded AvocadoBanana");
+  },
+});
+
+devTest("server: an update that one module of it does not link for still calls the accept callback of another", {
+  framework: minimalFramework,
+  files: {
+    "lib.ts": `
+      export const a = "a1";
+      export const b = "b";
+    `,
+    "store.ts": `
+      import { a } from "./lib";
+      export let value = a;
+      import.meta.hot.accept("./lib", lib => { value = lib.a; });
+    `,
+    "routes/index.ts": `
+      import { value } from "../store";
+      export default () => new Response(value);
+    `,
+    "routes/other.ts": `
+      import { b } from "../lib";
+      import.meta.hot.accept();
+      export default () => new Response(b);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("a1");
+    await dev.fetch("/other").equals("b");
+    await dev.write("lib.ts", `export const a = "a2";`);
+    await dev.fetch("/").equals("a2");
+    expect((await dev.fetch("/other")).status).toBe(500);
+  },
+});
+
+devTest("server: the accept callback of a module does not run for an update in which the accepted module throws", {
+  framework: minimalFramework,
+  files: {
+    "lib.ts": `export const a = "a1";`,
+    "store.ts": `
+      import { a } from "./lib";
+      export const read = () => a + " accepted: " + (globalThis.accepted ?? 0);
+      import.meta.hot.accept("./lib", () => { globalThis.accepted = (globalThis.accepted ?? 0) + 1; });
+    `,
+    "routes/index.ts": `
+      import { read } from "../store";
+      export default () => new Response(read());
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("a1 accepted: 0");
+    await dev.write("lib.ts", `export const a = "a2"; throw new Error("lib throws");`, { errors: null });
+    await dev.output.waitForLine(/lib throws/);
+    await dev.fetch("/").equals("a1 accepted: 0");
+    await dev.write("lib.ts", `export const a = "a3";`);
+    await dev.fetch("/").equals("a3 accepted: 1");
+  },
+});
+
 devTest("import() of a module that throws gives a promise that rejects", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["app.js"] }),

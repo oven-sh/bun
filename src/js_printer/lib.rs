@@ -7710,9 +7710,9 @@ pub(crate) mod __gated_printer {
                     }
                     self.print(b",");
                 }
-                // `bun build` makes a file like this CommonJS when a file imports its default, and reports no
-                // missing export for it. The runtime takes the list of names as not complete.
-                if ast.is_lifted_commonjs {
+                // `bun build` reports no missing export for a file like this. The runtime takes the list of
+                // names as not complete.
+                if ast.force_cjs_to_esm {
                     had_any_stars = true;
                     self.print_newline();
                     self.print_indent();
@@ -8484,8 +8484,8 @@ pub struct BundledAstView<'a> {
     pub exports_kind: js_ast::ExportsKind,
     pub named_exports: &'a js_ast::NamedExports,
     pub export_star_import_records: &'a [u32],
-    /// See `Ast::commonjs_lifted_to_esm`.
-    pub is_lifted_commonjs: bool,
+    /// The linker reports no missing export for the file.
+    pub force_cjs_to_esm: bool,
 }
 
 /// Without a source map.

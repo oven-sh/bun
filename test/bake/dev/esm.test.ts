@@ -3693,6 +3693,16 @@ const linkCases: Record<
     },
     logs: "undefinedundefinedundefined",
   },
+  // A file of these packages with ES module syntax: `bun build` reports no name of it either.
+  "forced-commonjs-with-exports": {
+    entry: "app.js",
+    files: {
+      "node_modules/react/package.json": `{ "name": "react", "version": "19.0.0", "main": "index.js" }`,
+      "node_modules/react/index.js": `export const a = "Apple"; export default { a };`,
+      "app.js": `import React, { missing } from "react"; console.log(typeof missing + typeof React);`,
+    },
+    logs: "undefinedobject",
+  },
   // The names of a CommonJS module are not known before it runs.
   "commonjs": {
     entry: "app.js",

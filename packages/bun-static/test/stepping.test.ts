@@ -81,16 +81,19 @@ describe.skipIf(!hasTier).each(["parts", "parts,closed", "inference"])("many sma
       "very many arrays do not crowd the index of handles",
       async () => {
         await build("index");
-        expect(+(await run(["./index"])).stdout).toBeLessThan(20);
+        expect(+(await run(["./index"])).stdout).toBeLessThan(10);
       },
       300_000,
     );
 
     describe.skipIf(isASAN)("the program's own chunks", () => {
-      let explanation: string;
-      beforeAll(async () => void (explanation = JSON.stringify(await build("chunks", "--explain"))), 300_000);
+      beforeAll(() => build("chunks"), 300_000);
       const isClosed = without === "parts";
-      test.if(isClosed)("leave it closed", () => expect(explanation).not.toContain("some objects are dynamic"));
+      test.if(isClosed)(
+        "leave it closed",
+        async () => expect(JSON.stringify(await build("values", "--explain"))).not.toContain("objects are dynamic"),
+        300_000,
+      );
       test.each(isClosed ? ["loop", "sink", "promises"] : ["loop", "sink"])(
         "take little memory if they are kept, by %s",
         async how => expect(await peakOf(["./chunks", how, "keep", "2000000", "12"])).toBeLessThan(300),

@@ -1562,6 +1562,132 @@ describe.concurrent("test environment", () => {
     expect(exitCode).toBe(0);
   });
 
+  // A module registers the DOM, and without --isolate it isn't evaluated again for the next file.
+  describe("a DOM that a test file registers over its environment stays for later files", () => {
+    const ownDOM = `
+      const own = { environment: "own", location: { href: "own:" }, HTMLElement: class {} };
+      own.document = { defaultView: own };
+    `;
+    const byAssignment = "own.window = own; Object.assign(globalThis, own);";
+    // `close` is a name that only the environment has.
+    const logDOM = `
+      import "./dom.js";
+      import { test } from "bun:test";
+      test("environment", () => {
+        console.log(environment, location.href, document.defaultView.environment, typeof window, typeof close);
+      });
+    `;
+
+    test.each([
+      [
+        // Like @happy-dom/global-registrator. `window` is globalThis in both DOMs.
+        "defineProperty",
+        `Object.assign(own, { window: globalThis, self: globalThis });
+         for (const key of Object.keys(own))
+           Object.defineProperty(globalThis, key, { value: own[key], writable: true, enumerable: true, configurable: true });`,
+        "happy-dom",
+      ],
+      ["assignment", byAssignment, "happy-dom"],
+      ["assignment", byAssignment, "jsdom"],
+    ])("by %s", async (_, register, environment) => {
+      using dir = tempDir("test-environment", {
+        ...fakePackages,
+        "dom.js": ownDOM + register,
+        "1.test.js": `// ${VITEST} ${environment}\n${logDOM}`,
+        "2.test.js": logDOM,
+        "3.test.js": `// ${VITEST} jsdom\n${logDOM}`,
+        "4.test.js": `// ${VITEST} happy-dom\n${logDOM}`,
+        "5.test.js": `// ${VITEST} node\n${logDOM}`,
+      });
+      const { stdout, stderr, exitCode } = await bunTest(String(dir));
+      expect(stdout.map(line => line.replace(/^(open \S+).*/, "$1"))).toEqual([
+        `open ${environment}#1`,
+        "own own: own object function",
+        ...Array(4).fill("own own: own object undefined"),
+      ]);
+      expect(summary(stderr)).toEqual(["5 pass", "0 fail"]);
+      expect(exitCode).toBe(0);
+    });
+
+    test("also if the next file asks for another environment", async () => {
+      using dir = tempDir("test-environment", {
+        ...fakePackages,
+        "dom.js": ownDOM + byAssignment,
+        "1.test.js": `// ${VITEST} happy-dom\n${logDOM}`,
+        "2.test.js": `// ${VITEST} jsdom\n${logDOM}`,
+      });
+      const { stdout, stderr, exitCode } = await bunTest(String(dir));
+      expect(stdout.map(line => line.replace(/^(open \S+).*/, "$1"))).toEqual([
+        "open happy-dom#1",
+        "own own: own object function",
+        "own own: own object undefined",
+      ]);
+      expect(summary(stderr)).toEqual(["2 pass", "0 fail"]);
+      expect(exitCode).toBe(0);
+    });
+
+    test("without a name that the file has deleted", async () => {
+      using dir = tempDir("test-environment", {
+        ...fakePackages,
+        "dom.js": ownDOM + byAssignment,
+        "1.test.js": `// ${VITEST} happy-dom
+          import "./dom.js";
+          import { test } from "bun:test";
+          test("stub", () => {
+            globalThis.matchMedia = () => {};
+            delete globalThis.matchMedia;
+          });`,
+        "2.test.js": `import { test } from "bun:test";
+          test("environment", () => console.log(environment, typeof matchMedia));`,
+      });
+      const { stdout, stderr, exitCode } = await bunTest(String(dir));
+      expect(stdout.filter(line => !line.startsWith("open "))).toEqual(["own undefined"]);
+      expect(summary(stderr)).toEqual(["2 pass", "0 fail"]);
+      expect(exitCode).toBe(0);
+    });
+
+    test("but not with --isolate", async () => {
+      using dir = tempDir("test-environment", {
+        ...fakePackages,
+        "dom.js": ownDOM + byAssignment,
+        "1.test.js": `// ${VITEST} happy-dom\n${logDOM}`,
+        "2.test.js": logEnvironment,
+      });
+      const { stdout, stderr, exitCode } = await bunTest(String(dir), "--isolate");
+      expect(stdout.filter(line => !/^(open|abort|close) /.test(line))).toEqual([
+        "own own: own object function",
+        "2.test.js node ",
+      ]);
+      expect(summary(stderr)).toEqual(["2 pass", "0 fail"]);
+      expect(exitCode).toBe(0);
+    });
+
+    test.each([
+      ["a document without a window", "{ defaultView: null }"],
+      ["the document of some window", "{ defaultView: { HTMLElement: class {} } }"],
+    ])("but not single names or %s", async (_, document) => {
+      using dir = tempDir("test-environment", {
+        ...fakePackages,
+        "1.test.js": `// ${VITEST} happy-dom
+          import { test } from "bun:test";
+          test("stubs", () => {
+            globalThis.document = ${document};
+            Object.defineProperty(globalThis, "matchMedia", { value: () => {}, configurable: true });
+          });`,
+        "2.test.js": `import { test } from "bun:test";
+          test("environment", () => console.log(typeof document, typeof matchMedia, typeof window));`,
+        "3.test.js": `// ${VITEST} jsdom\n${logEnvironment}`,
+      });
+      const { stdout, stderr, exitCode } = await bunTest(String(dir));
+      expect(stdout.filter(line => !line.startsWith("open "))).toEqual([
+        "undefined undefined undefined",
+        expect.stringContaining("3.test.js jsdom#1 "),
+      ]);
+      expect(summary(stderr)).toEqual(["3 pass", "0 fail"]);
+      expect(exitCode).toBe(0);
+    });
+  });
+
   // With --isolate no other file runs on a file's global, so the names of its window are never taken off it.
   describe("the names of a window stay on the global of its file", () => {
     // --parallel prints its workers' stdout on stderr.

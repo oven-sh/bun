@@ -306,9 +306,6 @@ pub mod ssl_wrapper {
         })
     }
 
-    /// `US_SSL_FATAL_ERROR_REASON_MAX` in openssl.cpp.
-    const FATAL_ERROR_REASON_MAX: usize = 256;
-
     /// Boxed: the `SSL` and its BIO hold pointers into the state, so the state must not move.
     pub struct SSLWrapper {
         inner: AliasableBox<Inner>,
@@ -451,13 +448,13 @@ pub mod ssl_wrapper {
 
     /// What `trigger_handshake_callback` reports.
     #[derive(Clone, Copy)]
-    enum HandshakeOutcome<'a> {
+    enum HandshakeOutcome {
         /// A handshake or a renegotiation finished.
         Established,
         /// `set_inline_reject` stopped the handshake on the peer's chain.
         InlineRejected,
         /// `SSL_do_handshake` failed, or `SSL_read` on the established session. Carries the queued reason of a fatal failure.
-        HandshakeError(Option<&'a core::ffi::CStr>),
+        HandshakeError(Option<core::num::NonZeroU32>),
         /// We closed before the first handshake finished.
         Aborted,
         /// The peer's close_notify ended the first handshake.
@@ -841,11 +838,7 @@ pub mod ssl_wrapper {
             }
         }
 
-        fn trigger_handshake_callback(
-            &self,
-            handler: &mut dyn Handler,
-            outcome: HandshakeOutcome<'_>,
-        ) {
+        fn trigger_handshake_callback(&self, handler: &mut dyn Handler, outcome: HandshakeOutcome) {
             if self.flags.closed_notified() {
                 return;
             }
@@ -855,7 +848,7 @@ pub mod ssl_wrapper {
                     (false, self.verify_error())
                 }
                 HandshakeOutcome::HandshakeError(Some(reason)) => {
-                    (false, us_ssl_protocol_error(reason.into()))
+                    (false, us_ssl_protocol_error(reason))
                 }
                 // node:tls reads a failure with no error after end() as its own close.
                 HandshakeOutcome::Aborted => (false, us_bun_verify_error_t::default()),
@@ -891,20 +884,11 @@ pub mod ssl_wrapper {
         }
 
         /// The SSL's X509 verdict. Shutdown state does not change it.
-        fn verify_error(&self) -> us_bun_verify_error_t<'static> {
+        fn verify_error(&self) -> us_bun_verify_error_t {
             match self.ssl_ref() {
                 Some(ssl) => us_ssl_socket_verify_error_from_ssl(ssl),
                 None => us_bun_verify_error_t::default(),
             }
-        }
-
-        /// Why the `SSL_*` call that just returned failed. Clears the thread's queue.
-        fn take_queued_error(buf: &mut [u8; FATAL_ERROR_REASON_MAX]) -> Option<&core::ffi::CStr> {
-            // SAFETY: buf is a valid mutable buffer for `buf.len()` bytes.
-            if unsafe { us_ssl_take_error_reason(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
-                return None;
-            }
-            core::ffi::CStr::from_bytes_until_nul(buf).ok()
         }
 
         /// BoringSSL verifies only in the first handshake, which only this call drives.
@@ -966,8 +950,7 @@ pub mod ssl_wrapper {
                 let err = boring_sys::SSL_get_error(ssl, result);
                 let is_fatal =
                     err == boring_sys::SSL_ERROR_SSL || err == boring_sys::SSL_ERROR_SYSCALL;
-                let mut reason_buf = [0u8; FATAL_ERROR_REASON_MAX];
-                let fatal_reason = Self::take_queued_error(&mut reason_buf).filter(|_| is_fatal);
+                let fatal_reason = us_ssl_take_error().filter(|_| is_fatal);
                 if err == boring_sys::SSL_ERROR_ZERO_RETURN {
                     // Remotely-Initiated Shutdown
                     // See: https://www.openssl.org/docs/manmaster/man3/SSL_shutdown.html
@@ -1023,7 +1006,7 @@ pub mod ssl_wrapper {
         }
 
         /// Drops the connection with its queued flight unsent: no TLS alert, and no close_notify the peer couldn't read.
-        fn abandon_handshake(&self, handler: &mut dyn Handler, outcome: HandshakeOutcome<'_>) {
+        fn abandon_handshake(&self, handler: &mut dyn Handler, outcome: HandshakeOutcome) {
             boring_sys::ERR_clear_error();
             // Not only skipped by the caller: a re-entered `handle_traffic` flushes the queue.
             self.ciphertext.outgoing.borrow_mut().clear();
@@ -1115,8 +1098,7 @@ pub mod ssl_wrapper {
                             self.handle_end_of_renegotiation(handler);
                         }
                         // Taken now: the callbacks below run JS, which can change the queue.
-                        let mut reason_buf = [0u8; FATAL_ERROR_REASON_MAX];
-                        let reason = Self::take_queued_error(&mut reason_buf).filter(|_| is_fatal);
+                        let reason = us_ssl_take_error().filter(|_| is_fatal);
                         if is_fatal {
                             // Before the data callback: an owner that is done there must not keep this wrapper.
                             self.flags.set_fatal_error(true);

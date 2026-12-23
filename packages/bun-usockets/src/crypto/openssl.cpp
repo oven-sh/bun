@@ -62,11 +62,6 @@ extern "C" {
  * plaintext. Same shape for open/writable/close/end.
  * ────────────────────────────────────────────────────────────────────────── */
 
-/* Capacity of the parked fatal-error reason (ERR_error_string_n output).
- * OpenSSL formats "error:...:reason" strings well under this; anything
- * longer is truncated by ERR_error_string_n itself (always NUL-terminated). */
-#define US_SSL_FATAL_ERROR_REASON_MAX 256
-
 struct loop_ssl_data : us_allocated_t {
   char *ssl_read_input;
   us_unique_ptr<char, us_free> ssl_read_output;
@@ -78,15 +73,12 @@ struct loop_ssl_data : us_allocated_t {
   us_unique_ptr<BIO_METHOD, BIO_meth_free> shared_biom;
   us_bio_ptr shared_rbio;
   us_bio_ptr shared_wbio;
-  /* The OpenSSL error string of the fatal SSL error that is about to close
+  /* The packed code of the fatal SSL error that is about to close
    * the current socket (set in the SSL_ERROR_SSL branch immediately before
    * ssl_close, consumed by the handshake-failure dispatch inside that
    * ssl_close, cleared after use). Lets 'wrong version number' and friends
-   * reach the JS 'tlsClientError' / client error the way Node reports them.
-   * A longer reason is truncated: every writer goes through
-   * ERR_error_string_n, which NUL-terminates and truncates to the buffer
-   * size (OpenSSL's own error strings stay well under it). */
-  char ssl_last_fatal_error[US_SSL_FATAL_ERROR_REASON_MAX];
+   * reach the JS 'tlsClientError' / client error the way Node reports them. */
+  uint32_t ssl_last_fatal_error;
   /* The socket that parked ssl_last_fatal_error. The scratch is per-loop, so
    * a reason parked by one socket must never be reported for another (a
    * server and a client in the same process share this loop). */
@@ -1726,11 +1718,8 @@ int us_ssl_ctx_add_ca_cert(SSL_CTX *ctx, const char *content) {
 
 /* node:tls `pfx` support: parse a PKCS#12 blob and hand back PEM-encoded
  * key / certificate / extra-chain strings the regular key/cert/ca options can
- * consume. Returns 1 on success; the three out-strings are libc malloc'd (not
- * us_malloc) because the Rust caller releases them with libc free(), also after
- * a failure, which returns 0 and sets *err_reason to a static tag: "parse" (not
- * PKCS#12), "mac" (bad passphrase / corrupt), "key" (no private key),
- * "cert" (no certificate). */
+ * consume. The three out-strings are libc malloc'd (not us_malloc) because the
+ * Rust caller releases them with libc free(), also after a failure. */
 static int pem_from_bio(BIO *bio, char **out, size_t *out_len) {
   char *mem = NULL;
   long n = BIO_get_mem_data(bio, &mem);
@@ -1744,55 +1733,47 @@ static int pem_from_bio(BIO *bio, char **out, size_t *out_len) {
   return 1;
 }
 
-int us_ssl_parse_pkcs12(const char *data, size_t len, const char *pass,
-                        char **out_key, size_t *out_key_len,
-                        char **out_cert, size_t *out_cert_len,
-                        char **out_ca, size_t *out_ca_len,
-                        const char **err_reason) {
+enum us_pkcs12_error_t us_ssl_parse_pkcs12(const char *data, size_t len, const char *pass,
+                                           char **out_key, size_t *out_key_len,
+                                           char **out_cert, size_t *out_cert_len,
+                                           char **out_ca, size_t *out_ca_len) {
   *out_key = *out_cert = *out_ca = NULL;
   *out_key_len = *out_cert_len = *out_ca_len = 0;
-  *err_reason = NULL;
   if (len > INT_MAX) {
     /* BIO_new_mem_buf takes an int; a negative value would mean
      * "treat as a NUL-terminated string", silently misparsing the blob. */
-    *err_reason = "parse";
-    return 0;
+    return US_PKCS12_ERROR_PARSE;
   }
   us_bio_ptr in{BIO_new_mem_buf(data, (int)len)};
   if (!in) {
-    *err_reason = "parse";
-    return 0;
+    return US_PKCS12_ERROR_PARSE;
   }
   us_unique_ptr<PKCS12, PKCS12_free> p12{d2i_PKCS12_bio(in.get(), NULL)};
   if (!p12) {
-    *err_reason = "parse";
     ERR_clear_error();
-    return 0;
+    return US_PKCS12_ERROR_PARSE;
   }
   EVP_PKEY *parsed_pkey = NULL;
   X509 *parsed_cert = NULL;
   STACK_OF(X509) *parsed_extra = NULL;
   if (!PKCS12_parse(p12.get(), pass ? pass : "", &parsed_pkey, &parsed_cert, &parsed_extra)) {
-    *err_reason = "mac";
     ERR_clear_error();
-    return 0;
+    return US_PKCS12_ERROR_MAC;
   }
   us_unique_ptr<EVP_PKEY, EVP_PKEY_free> pkey{parsed_pkey};
   us_x509_ptr cert{parsed_cert};
   us_x509_stack_ptr extra{parsed_extra};
   if (!pkey || !cert) {
-    *err_reason = pkey ? "cert" : "key";
     ERR_clear_error();
-    return 0;
+    return pkey ? US_PKCS12_ERROR_NO_CERT : US_PKCS12_ERROR_NO_KEY;
   }
   us_bio_ptr kb{BIO_new(BIO_s_mem())};
   us_bio_ptr cb{BIO_new(BIO_s_mem())};
   if (!kb || !cb || !PEM_write_bio_PrivateKey(kb.get(), pkey.get(), NULL, NULL, 0, NULL, NULL) ||
       !PEM_write_bio_X509(cb.get(), cert.get()) || !pem_from_bio(kb.get(), out_key, out_key_len) ||
       !pem_from_bio(cb.get(), out_cert, out_cert_len)) {
-    *err_reason = "parse";
     ERR_clear_error();
-    return 0;
+    return US_PKCS12_ERROR_PARSE;
   }
   if (extra && sk_X509_num(extra.get()) > 0) {
     if (us_bio_ptr ab{BIO_new(BIO_s_mem())}) {
@@ -1803,7 +1784,7 @@ int us_ssl_parse_pkcs12(const char *data, size_t len, const char *pass,
     }
   }
   ERR_clear_error();
-  return 1;
+  return US_PKCS12_ERROR_NONE;
 }
 
 SSL_CTX *us_ssl_ctx_from_options(struct us_bun_socket_context_options_t options,
@@ -1936,7 +1917,7 @@ void us_internal_ssl_detach(struct us_socket_t *s) {
      * socket reusing this address would report it as its own failure. */
     struct loop_ssl_data *loop_ssl_data = (struct loop_ssl_data *)s->group->loop->data.ssl_data;
     if (loop_ssl_data && loop_ssl_data->ssl_last_fatal_error_owner == (void *)s) {
-      loop_ssl_data->ssl_last_fatal_error[0] = 0;
+      loop_ssl_data->ssl_last_fatal_error = 0;
       loop_ssl_data->ssl_last_fatal_error_owner = NULL;
     }
   }
@@ -1999,18 +1980,7 @@ static long us_internal_verify_peer_certificate(const SSL *ssl, long def) {
 struct us_bun_verify_error_t us_ssl_socket_verify_error_from_ssl(SSL *ssl) {
   long x509_verify_error =
       us_internal_verify_peer_certificate(ssl, X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT);
-  if (x509_verify_error == X509_V_OK)
-    return (struct us_bun_verify_error_t){.error = 0, .code = NULL, .reason = NULL};
-  /* Only us_cert_verify_cb sets this one: no X509_VERIFY_PARAM here carries a host. */
-  if (x509_verify_error == X509_V_ERR_HOSTNAME_MISMATCH) {
-    return (struct us_bun_verify_error_t){
-        .error = X509_V_ERR_HOSTNAME_MISMATCH,
-        .code = "ERR_TLS_CERT_ALTNAME_INVALID",
-        .reason = "Hostname/IP does not match certificate's altnames"};
-  }
-  const char *reason = X509_verify_cert_error_string(x509_verify_error);
-  const char *code = us_X509_error_code(x509_verify_error);
-  return (struct us_bun_verify_error_t){.error = (int)x509_verify_error, .code = code, .reason = reason};
+  return (struct us_bun_verify_error_t){.error = (int)x509_verify_error, .ssl_error = 0};
 }
 
 /* A sent FIN, a sent close_notify or a fatal error says nothing about the
@@ -2019,7 +1989,7 @@ struct us_bun_verify_error_t us_ssl_socket_verify_error_from_ssl(SSL *ssl) {
  * (https://github.com/nodejs/node/blob/v26.3.0/src/crypto/crypto_tls.cc#L1840-L1853). */
 static struct us_bun_verify_error_t us_internal_ssl_verify_error(struct us_socket_t *s) {
   if (!s->ssl || !s_ssl(s) || us_socket_is_closed(s)) {
-    return (struct us_bun_verify_error_t){.error = 0, .code = NULL, .reason = NULL};
+    return (struct us_bun_verify_error_t){.error = 0, .ssl_error = 0};
   }
   return us_ssl_socket_verify_error_from_ssl(s_ssl(s));
 }
@@ -2030,7 +2000,7 @@ static struct us_bun_verify_error_t us_internal_ssl_verify_error(struct us_socke
 static struct us_bun_verify_error_t ssl_failed_handshake_verify_error(struct us_socket_t *s) {
   struct us_ssl_rare_t *rare = s->ssl ? us_ssl_rare(s_ssl(s)) : NULL;
   if (us_internal_ssl_is_shut_down(s) && !(rare && rare->peer_chain_checked)) {
-    return (struct us_bun_verify_error_t){.error = 0, .code = NULL, .reason = NULL};
+    return (struct us_bun_verify_error_t){.error = 0, .ssl_error = 0};
   }
   return us_internal_ssl_verify_error(s);
 }
@@ -2038,7 +2008,7 @@ static struct us_bun_verify_error_t ssl_failed_handshake_verify_error(struct us_
 /* ── Handshake state machine ─────────────────────────────────────────────── */
 
 /* The oldest entry, like node (crypto_tls.cc#L860), but the SSL library's first: BoringSSL queues the cipher's BAD_DECRYPT ahead of node's name for a bad record. */
-int us_ssl_take_error_reason(char *reason, size_t length) {
+uint32_t us_ssl_take_error(void) {
   uint32_t picked = ERR_peek_error();
   for (uint32_t queued; (queued = ERR_get_error()) != 0;) {
     if (ERR_GET_LIB(queued) == ERR_LIB_SSL) {
@@ -2047,21 +2017,17 @@ int us_ssl_take_error_reason(char *reason, size_t length) {
     }
   }
   ERR_clear_error();
-  if (!picked) return 0;
-  ERR_error_string_n(picked, reason, length);
-  return 1;
+  return picked;
 }
 
-/* A fatal protocol error. `reason` is borrowed: the owner copies it before its handshake callback returns. */
-struct us_bun_verify_error_t us_ssl_protocol_error(const char *reason) {
-  return (struct us_bun_verify_error_t){.error = -71, .code = "EPROTO", .reason = reason};
+/* A fatal protocol error. */
+struct us_bun_verify_error_t us_ssl_protocol_error(uint32_t ssl_error) {
+  return (struct us_bun_verify_error_t){.error = -71, .ssl_error = ssl_error};
 }
 
 /* The peer left before the handshake finished. */
 struct us_bun_verify_error_t us_ssl_peer_disconnected_error(void) {
-  return (struct us_bun_verify_error_t){
-      .error = -46, .code = "ECONNRESET",
-      .reason = "Client network socket disconnected before secure TLS connection was established"};
+  return (struct us_bun_verify_error_t){.error = -46, .ssl_error = 0};
 }
 
 /* Park the fatal OpenSSL reason behind a failed SSL_* call where the
@@ -2072,9 +2038,11 @@ struct us_bun_verify_error_t us_ssl_peer_disconnected_error(void) {
 static void ssl_park_fatal_reason(struct us_socket_t *s) {
   struct loop_ssl_data *loop_ssl_data =
       (struct loop_ssl_data *) s->group->loop->data.ssl_data;
-  if (loop_ssl_data && s->ssl_handshake_state == HANDSHAKE_PENDING &&
-      us_ssl_take_error_reason(loop_ssl_data->ssl_last_fatal_error, sizeof(loop_ssl_data->ssl_last_fatal_error))) {
-    loop_ssl_data->ssl_last_fatal_error_owner = s;
+  if (loop_ssl_data && s->ssl_handshake_state == HANDSHAKE_PENDING) {
+    if (uint32_t ssl_error = us_ssl_take_error()) {
+      loop_ssl_data->ssl_last_fatal_error = ssl_error;
+      loop_ssl_data->ssl_last_fatal_error_owner = s;
+    }
   }
   ERR_clear_error();
   s->ssl_fatal_error = 1;
@@ -2090,15 +2058,14 @@ static void ssl_park_fatal_reason(struct us_socket_t *s) {
 static int ssl_dispatch_parked_reason(struct us_socket_t *s) {
   struct loop_ssl_data *loop_ssl_data =
       (struct loop_ssl_data *) s->group->loop->data.ssl_data;
-  if (!loop_ssl_data || !loop_ssl_data->ssl_last_fatal_error[0] ||
+  if (!loop_ssl_data || !loop_ssl_data->ssl_last_fatal_error ||
       loop_ssl_data->ssl_last_fatal_error_owner != (void *)s) {
     return 0;
   }
-  char reason[sizeof(loop_ssl_data->ssl_last_fatal_error)];
-  memcpy(reason, loop_ssl_data->ssl_last_fatal_error, sizeof(reason));
-  loop_ssl_data->ssl_last_fatal_error[0] = 0;
+  uint32_t ssl_error = loop_ssl_data->ssl_last_fatal_error;
+  loop_ssl_data->ssl_last_fatal_error = 0;
   loop_ssl_data->ssl_last_fatal_error_owner = NULL;
-  us_dispatch_handshake(s, 0, us_ssl_protocol_error(reason));
+  us_dispatch_handshake(s, 0, us_ssl_protocol_error(ssl_error));
   return 1;
 }
 
@@ -2119,7 +2086,7 @@ static void ssl_trigger_handshake(struct us_socket_t *s, int success) {
         (struct loop_ssl_data *)s->group->loop->data.ssl_data;
     if (loop_ssl_data &&
         loop_ssl_data->ssl_last_fatal_error_owner == (void *)s) {
-      loop_ssl_data->ssl_last_fatal_error[0] = 0;
+      loop_ssl_data->ssl_last_fatal_error = 0;
       loop_ssl_data->ssl_last_fatal_error_owner = NULL;
     }
     /* The peer never derived the keys our Finished would have carried, so a
@@ -2698,8 +2665,7 @@ static struct us_socket_t *ssl_report_finished_handshake(struct us_socket_t *s, 
 static struct us_socket_t *ssl_fail_established_session(struct us_socket_t *s, struct loop_ssl_data *loop_ssl_data,
                                                         char *output, int read) {
   /* Taken now: the JS below can change the thread's queue. */
-  char reason[US_SSL_FATAL_ERROR_REASON_MAX];
-  int has_reason = us_ssl_take_error_reason(reason, sizeof(reason));
+  uint32_t ssl_error = us_ssl_take_error();
   s = ssl_report_finished_handshake(s, loop_ssl_data, 0);
   if (!s) return NULL;
   s->ssl_handshake_state = HANDSHAKE_COMPLETED;
@@ -2710,8 +2676,8 @@ static struct us_socket_t *ssl_fail_established_session(struct us_socket_t *s, s
     if (!s || ssl_gone(s)) return NULL;
   }
   s->ssl_fatal_error = 1;
-  if (has_reason) {
-    us_dispatch_handshake(s, 0, us_ssl_protocol_error(reason));
+  if (ssl_error) {
+    us_dispatch_handshake(s, 0, us_ssl_protocol_error(ssl_error));
     if (ssl_gone(s)) return NULL;
   }
   ssl_close(s, 0, NULL);
@@ -2897,7 +2863,7 @@ restart:
           ssl_park_fatal_reason(s);
         }
         ssl_close(s, 0, NULL);
-        loop_ssl_data->ssl_last_fatal_error[0] = 0;
+        loop_ssl_data->ssl_last_fatal_error = 0;
         return NULL;
       } else {
         /* A suspended handshake reads nothing, so buffer its input until the SNICallback answers.

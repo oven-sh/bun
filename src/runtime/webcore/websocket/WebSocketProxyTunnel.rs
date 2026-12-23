@@ -280,7 +280,7 @@ impl ssl_wrapper::Handler for &WebSocketProxyTunnel {
         let Some(upgrade_client) = self.upgrade_client() else {
             self.renegotiation_ended.set(success);
             if !success && let Some(ws) = self.connected_websocket() {
-                ws.report_tls_error(&ssl_error);
+                ws.report_tls_error(ssl_error);
             }
             return;
         };

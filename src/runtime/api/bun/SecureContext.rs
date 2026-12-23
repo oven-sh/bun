@@ -165,9 +165,8 @@ impl SecureContext {
         let mut key = MallocPem::default();
         let mut cert = MallocPem::default();
         let mut ca = MallocPem::default();
-        let mut err_reason = None;
         // SAFETY: the buffers are live for the call.
-        let ok = unsafe {
+        let error = unsafe {
             c::us_ssl_parse_pkcs12(
                 pfx_bytes.as_ptr().cast(),
                 pfx_bytes.len(),
@@ -180,25 +179,24 @@ impl SecureContext {
                 &raw mut cert.len,
                 &raw mut ca.ptr,
                 &raw mut ca.len,
-                &mut err_reason,
             )
         };
-        if ok == 0 {
-            let message = match err_reason.map(|reason| reason.to_cstr().to_bytes()) {
-                Some(b"key") => "Unable to load private key from PFX data",
-                Some(b"cert") => "Unable to load certificate from PFX data",
-                Some(b"mac") => "PFX MAC verification failed - is the passphrase correct?",
-                _ => "Unable to load PFX certificate",
-            };
-            return Err(global.throw(format_args!("{message}")));
-        }
-        let result = JSValue::create_empty_object(global, 0);
-        for (name, pem) in [(&b"key"[..], &key), (b"cert", &cert), (b"ca", &ca)] {
-            if let Some(pem) = pem.bytes() {
-                result.put(global, name, EncodedSlice::latin1(pem).to_js(global));
+        let message = match error {
+            c::us_pkcs12_error_t::none => {
+                let result = JSValue::create_empty_object(global, 0);
+                for (name, pem) in [(&b"key"[..], &key), (b"cert", &cert), (b"ca", &ca)] {
+                    if let Some(pem) = pem.bytes() {
+                        result.put(global, name, EncodedSlice::latin1(pem).to_js(global));
+                    }
+                }
+                return Ok(result);
             }
-        }
-        Ok(result)
+            c::us_pkcs12_error_t::no_key => "Unable to load private key from PFX data",
+            c::us_pkcs12_error_t::no_cert => "Unable to load certificate from PFX data",
+            c::us_pkcs12_error_t::mac => "PFX MAC verification failed - is the passphrase correct?",
+            c::us_pkcs12_error_t::parse => "Unable to load PFX certificate",
+        };
+        Err(global.throw(format_args!("{message}")))
     }
 
     /// `tls.createSecureContext()` / `new tls.SecureContext()` entry - builds a context that owns its

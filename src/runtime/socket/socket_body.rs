@@ -438,9 +438,7 @@ pub(crate) struct NewSocket<const SSL: bool> {
     /// here so a single `onClose` can retire both — no `Handlers.clone()`,
     /// no second context.
     pub(crate) twin: SocketOwnerRef<Self, SSL>,
-    /// Owned copy of the handshake verify error, so `getAuthorizationError()`
-    /// keeps its verdict after detach (the live error borrows the `SSL`, and
-    /// EPROTO reasons are stack-copied in uSockets).
+    /// The handshake verify error, so `getAuthorizationError()` keeps its verdict after detach.
     pub(crate) verify_error: JsCell<Option<Box<StoredVerifyError>>>,
 }
 
@@ -1930,10 +1928,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         let verify_failed = SSL && ssl_error.error_no != 0 && !rejected_in_handshake;
 
         if verify_failed {
-            verify_error = Some(StoredVerifyError::USockets {
-                code: ssl_error.code_bytes(),
-                reason: Box::from(ssl_error.reason_bytes()),
-            });
+            verify_error = Some(StoredVerifyError::USockets(ssl_error));
         }
         self.verify_error.set(verify_error.map(Box::new));
 
@@ -2020,7 +2015,7 @@ impl<const SSL: bool> NewSocket<SSL> {
 
         let result: JSValue = match handler {
             // `call_error_handler` below takes it.
-            Handler::Error => super::uws_jsc::verify_error_to_js(&ssl_error, &global),
+            Handler::Error => super::uws_jsc::verify_error_to_js(ssl_error, &global),
             // open callback only have 1 parameters and its the socket
             // you should use getAuthorizationError and authorized getter to get those values in this case
             Handler::Open => {
@@ -2049,7 +2044,7 @@ impl<const SSL: bool> NewSocket<SSL> {
                             JSValue::NULL
                         }
                     } else {
-                        super::uws_jsc::verify_error_to_js(&ssl_error, &global)
+                        super::uws_jsc::verify_error_to_js(ssl_error, &global)
                     };
 
                 match callback.call(
@@ -2457,22 +2452,14 @@ impl<const SSL: bool> NewSocket<SSL> {
     }
 
     fn stored_verify_error_to_js(&self, global: &JSGlobalObject) -> Option<JSValue> {
-        self.verify_error.get().as_deref().map(|stored| {
-            let (code, message) = match stored {
-                StoredVerifyError::USockets { code, reason } => {
-                    (BunString::clone_utf8(code), BunString::clone_utf8(reason))
-                }
-                StoredVerifyError::IdentityMismatch(mismatch) => (
-                    BunString::static_("ERR_TLS_CERT_ALTNAME_INVALID"),
-                    BunString::create_format(format_args!("{mismatch}")),
-                ),
-            };
-            let err = SystemError {
-                code,
-                message,
+        Some(match self.verify_error.get().as_deref()? {
+            StoredVerifyError::USockets(err) => super::uws_jsc::verify_error_to_js(*err, global),
+            StoredVerifyError::IdentityMismatch(mismatch) => SystemError {
+                code: BunString::static_("ERR_TLS_CERT_ALTNAME_INVALID"),
+                message: BunString::create_format(format_args!("{mismatch}")),
                 ..Default::default()
-            };
-            err.to_error_instance(global)
+            }
+            .to_error_instance(global),
         })
     }
 
@@ -2507,16 +2494,7 @@ impl<const SSL: bool> NewSocket<SSL> {
                 .unwrap_or(JSValue::NULL);
         }
 
-        let code: &[u8] = ssl_error.code_bytes();
-        let reason: &[u8] = ssl_error.reason_bytes();
-
-        let fallback = SystemError {
-            code: BunString::clone_utf8(code),
-            message: BunString::clone_utf8(reason),
-            ..Default::default()
-        };
-
-        fallback.to_error_instance(global)
+        super::uws_jsc::verify_error_to_js(ssl_error, global)
     }
 
     pub(crate) fn write(
@@ -3546,10 +3524,7 @@ impl<const SSL: bool> bun_event_loop::BoxedTask for DeferredWriteCompletion<SSL>
 }
 
 pub(crate) enum StoredVerifyError {
-    USockets {
-        code: &'static [u8],
-        reason: Box<[u8]>,
-    },
+    USockets(uws::us_bun_verify_error_t),
     IdentityMismatch(bun_boringssl::IdentityMismatch),
 }
 

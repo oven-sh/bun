@@ -260,7 +260,7 @@ interface ClientHandlers extends Omit<ServerHandlers, "close"> {
   ): Pick<NativeStreamOptions, "deflate"> | undefined;
   body(this: WebSocket, chunk: Buffer | null, aborted: boolean, reset: boolean): void;
   open(this: WebSocket): void;
-  error(this: WebSocket, error: NativeError, viaProxy: boolean): void;
+  error(this: WebSocket, error: NativeError, viaProxy: boolean, whileReading: boolean): void;
   conclude(this: WebSocket, code: number, reason: string): void;
   close(this: WebSocket): void;
   write(this: WebSocket, chunk: Buffer): void;
@@ -1924,7 +1924,7 @@ const clientHandlers: ClientHandlers = {
       req.emit("close");
     }
   },
-  error(error, viaProxy) {
+  error(error, viaProxy, whileReading) {
     const { code } = error;
 
     if (this._readyState !== CONNECTING) {
@@ -1952,7 +1952,7 @@ const clientHandlers: ClientHandlers = {
     // Through a proxy, the proxy is the only host the client looks up and connects to.
     const proxyUrl = viaProxy ? this[kProxyUrl] : undefined;
     const dialled = proxyUrl !== undefined && URL.canParse(proxyUrl) ? proxyUrl : native.url;
-    emitErrorAndClose(this, (identityError as Error) || connectError(dialled, error));
+    emitErrorAndClose(this, (identityError as Error) || connectError(dialled, error, whileReading));
   },
   // The peer's Close frame was received and ours was sent.
   conclude(code, reason) {
@@ -2135,7 +2135,7 @@ function keepIdentityError(websocket: WebSocket, tls: NativeTlsOptions): NativeT
   });
 }
 
-function connectError(dialled: string, error: NativeError): Error {
+function connectError(dialled: string, error: NativeError, whileReading: boolean): Error {
   const { code } = error;
   if (code === undefined) {
     return error;
@@ -2148,7 +2148,7 @@ function connectError(dialled: string, error: NativeError): Error {
 
   if (detail) {
     err = new Error(detail);
-    if (detail.startsWith("read ")) err.syscall = "read";
+    if (whileReading) err.syscall = "read";
   } else if (code === "ECONNRESET") {
     err = new Error("socket hang up");
   } else if (code === "HPE_INVALID_CONSTANT") {

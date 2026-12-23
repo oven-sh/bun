@@ -1359,16 +1359,8 @@ impl<const SSL: bool> SocketHandler<SSL> {
             "onHandshake: {} error={} reason={} code={}",
             success,
             ssl_error.error_no,
-            bstr::BStr::new(
-                ssl_error
-                    .reason
-                    .map_or(b"no reason" as &[u8], |reason| reason.to_cstr().to_bytes())
-            ),
-            bstr::BStr::new(
-                ssl_error
-                    .code
-                    .map_or(b"no code" as &[u8], |code| code.to_cstr().to_bytes())
-            ),
+            ssl_error,
+            bstr::BStr::new(ssl_error.code_bytes()),
         );
         let this = &hold.client;
         // uSockets reports a handshake that our own close cut short.
@@ -1382,7 +1374,7 @@ impl<const SSL: bool> SocketHandler<SSL> {
                 // only reject the connection if reject_unauthorized == true
                 if ssl_error.error_no != 0 {
                     // Certificate chain validation failed.
-                    return Self::fail_handshake_with_verify_error(this, &ssl_error);
+                    return Self::fail_handshake_with_verify_error(this, ssl_error);
                 }
 
                 // Certificate chain is valid; verify the hostname matches the
@@ -1405,7 +1397,7 @@ impl<const SSL: bool> SocketHandler<SSL> {
         } else if let Some(in_flight) = this.client.with_mut(Client::session_broke) {
             // uSockets closes the socket next. No scope: script sees these once it has.
             let global = &this.global_object;
-            let error = crate::socket::uws_jsc::verify_error_to_js(&ssl_error, global);
+            let error = crate::socket::uws_jsc::verify_error_to_js(ssl_error, global);
             this.dial.fail(Strong::create(error, global));
             return this.reject_all(in_flight, error);
         } else if ssl_error.error_no == uws::us_bun_verify_error_t::HOSTNAME_MISMATCH {
@@ -1414,14 +1406,14 @@ impl<const SSL: bool> SocketHandler<SSL> {
             return Self::fail_handshake_with_altname_error(this, hostname);
         } else if ssl_error.error_no == uws::us_bun_verify_error_t::PEER_DISCONNECTED {
             // How a full server looks over TLS.
-            let error = crate::socket::uws_jsc::verify_error_to_js(&ssl_error, &this.global_object);
+            let error = crate::socket::uws_jsc::verify_error_to_js(ssl_error, &this.global_object);
             let _exit = this.vm.enter_event_loop_scope();
             return this.fail_for_now(error);
         } else {
             // if we are here is because the server rejected us, and the error_no is the cause of
             // this no matter if reject_unauthorized is false, because we were disconnected by the
             // server
-            return Self::fail_handshake_with_verify_error(this, &ssl_error);
+            return Self::fail_handshake_with_verify_error(this, ssl_error);
         }
         Ok(())
     }
@@ -1460,7 +1452,7 @@ impl<const SSL: bool> SocketHandler<SSL> {
 
     fn fail_handshake_with_verify_error(
         this: &JSValkeyClient,
-        ssl_error: &uws::us_bun_verify_error_t,
+        ssl_error: uws::us_bun_verify_error_t,
     ) -> JsResult<()> {
         let ssl_js_value =
             crate::socket::uws_jsc::verify_error_to_js(ssl_error, &this.global_object);

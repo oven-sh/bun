@@ -537,7 +537,7 @@ impl PostgresSQLConnection {
         if success != 1
             || (ssl_error.error_no != 0 && verifies_certificate(&self.tls_config, ssl_mode))
         {
-            let v = verify_error_to_js(&ssl_error, self.global());
+            let v = verify_error_to_js(ssl_error, self.global());
             self.fail_with_js_value(v);
             return;
         }
@@ -564,7 +564,7 @@ impl PostgresSQLConnection {
             if hostname.is_empty()
                 || !ssl.is_some_and(|ssl| uws::check_server_identity(ssl, hostname))
             {
-                let v = verify_error_to_js(&ssl_error, self.global());
+                let v = verify_error_to_js(ssl_error, self.global());
                 self.fail_with_js_value(v);
                 return;
             }

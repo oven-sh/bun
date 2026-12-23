@@ -180,6 +180,14 @@ export const isNamedPipeSocket = b.fn({ args: { socket: SocketHandle }, returns:
 /** Node's `handle.hasPendingRead()`: data, a FIN or an error that the loop has not polled for yet. */
 export const hasPendingRead = b.fn({ args: { socket: SocketHandle }, returns: b.bool });
 export const getBytesRead = b.fn({ args: { socket: SocketHandle }, returns: b.f64 });
+/** For `node:net`, where the address is link-local: `{ address, family, port }` as Node.js prints it, with the zone. `undefined` when there is none to read. */
+const zonedName = {
+  ...js,
+  args: { socket: SocketHandle },
+  returns: b.any.returning("object", "undefined"),
+} as const;
+export const getSockName = b.fn(zonedName);
+export const getPeerName = b.fn(zonedName);
 
 // `bun:internal-for-testing`
 export const createSocketPair = b.fn({ ...js, returns: b.array(b.i32) });

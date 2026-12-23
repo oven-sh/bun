@@ -33,6 +33,13 @@ const appFlags = { lenientHttpFlags: b.u8, httpAllowHalfOpen: b.bool } as const;
 export const setServerAppFlags = b.fn({ args: { server: BunServer, ...appFlags } });
 /** 0 means the option is not set. */
 export const setServerMaxHeadersCount = b.fn({ args: { server: BunServer, maxHeadersCount: b.u32 } });
+/** For `http.Server#address()` on a link-local address: `{ address, family, port }` with the zone, as Node.js prints it. `undefined` when there is none to read. */
+export const getServerAddress = b.fn({
+  args: { server: BunServer },
+  returns: b.any.returning("object", "undefined"),
+  capability: "js",
+  throws: true,
+});
 /** `onClientError(socketHandle, errorCode, rawPacket)`. */
 export const setServerCustomOptions = b.fn({
   args: {

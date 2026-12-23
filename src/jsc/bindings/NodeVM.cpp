@@ -308,8 +308,8 @@ JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, c
         unlinkedProgramCodeBlock = cache->getUnlinkedProgramCodeBlock(vm, programExecutable, sourceCode, {}, error);
     }
 
-    // The code cache and cachedData do not tell code for a `with` scope from other code of the same source. The function
-    // is tested, not the program: a second parse of a provider (getBytecode()) gives a function the features of the first.
+    // The code cache gives an executable that has the with-scope taint code for a `with` scope. cachedData is accepted
+    // whether or not it is such code, so its block can lack the taint: then the source is compiled for the extensions.
     if (hasContextExtensions && unlinkedProgramCodeBlock && unlinkedProgramCodeBlock->numberOfFunctionExprs() && !(unlinkedProgramCodeBlock->functionExpr(0)->lexicallyScopedFeatures() & TaintedByWithScopeLexicallyScopedFeature)) {
         // A parse sets the provider's `//# sourceURL` directives. They stay as the replaced block left them: unset, if it was cachedData.
         String sourceURLDirective = sourceCode.provider()->sourceURLDirective();
@@ -383,8 +383,8 @@ JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, c
 
     if (bytecodeAccepted == TriState::Indeterminate) {
         if (options.produceCachedData) {
-            // With context extensions this parse, which can be the provider's first, is tainted too: getBytecode() looks
-            // for a scope extension, and the parsing context has it.
+            // With context extensions the data is code for a `with` scope: getBytecode() looks for a scope extension,
+            // and the parsing context has it.
             RefPtr<JSC::CachedBytecode> producedBytecode = getBytecode(hasContextExtensions ? options.parsingContext : globalObject, JSC::SourceCodeType::ProgramType, sourceCode);
             if (producedBytecode) {
                 JSC::JSUint8Array* buffer = createCachedDataBuffer(globalObject, producedBytecode->span());
@@ -1701,7 +1701,13 @@ JSC_DEFINE_HOST_FUNCTION(vmModuleCompileFunction, (JSGlobalObject * globalObject
         }
     }
 
-    options.parsingContext->setGlobalScopeExtension(functionScope);
+    // Only a `with` scope adds names to the realm. A realm that has a scope extension of any kind compiles its programs,
+    // indirect evals and Functions for a `with` scope from then on, and such code does not take the bytecode of
+    // `bun build --bytecode`.
+    if (functionScope->isWithScope())
+        options.parsingContext->setGlobalScopeExtension(functionScope);
+    else
+        options.parsingContext->clearGlobalScopeExtension();
 
     // Create the function using constructAnonymousFunction with the appropriate scope chain
     JSFunction* function = constructAnonymousFunction(globalObject, ArgList(constructFunctionArgs), sourceOrigin, WTF::move(options), JSC::SourceTaintedOrigin::Untainted, functionScope);

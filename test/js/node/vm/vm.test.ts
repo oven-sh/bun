@@ -185,6 +185,174 @@ describe("vm", () => {
       expect(exitCode).toBe(0);
     });
 
+    // compileFunction() leaves its context extension on the realm it compiles for. In a Script, an indirect eval or a
+    // Function that the realm runs from then on, a bare call of a function found on the extension has the extension
+    // as `this`. The engine compiles such code another way than code for a realm without an extension, so each source
+    // here runs in both kinds of realm, in both orders. cachedData is code of the kind of the realm that produced it,
+    // and it is accepted (cachedDataRejected is false) in a realm of the other kind too, which then runs code of its
+    // own kind. A process of its own: the realm must start without an extension.
+    test.concurrent("code that runs in a realm with a context extension is compiled for it", async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const vm = require("node:vm");
+          const extension = {
+            getThis() { return this; },
+            getThisStrict() { "use strict"; return this; },
+          };
+          const name = value =>
+            value === extension ? "extension" : value === globalThis ? "globalThis" : String(value);
+          const run = script => name(script.runInThisContext());
+          const call = callee => "typeof " + callee + " === 'function' ? " + callee + "() : 'no extension'";
+          const sources = [
+            call("getThis"),
+            call("getThisStrict"),
+            // The second compile of a Script's source skips the bodies of its functions.
+            "(function () { return (() => " + call("getThis") + ")(); })()",
+          ];
+
+          // Before the realm has an extension.
+          const early = sources.map(source => new vm.Script(source));
+          const before = {
+            scripts: early.map(run),
+            eval: name((0, eval)(sources[0] + " // eval")),
+            Function: name(new Function("return " + sources[0] + ";")()),
+          };
+          const earlyCachedData = early.map(script => script.createCachedData());
+
+          // A function with a context extension for another realm, made from the cachedData of such a function.
+          // The data is produced for the realm of the function, and it is taken in this realm, which has no
+          // extension yet. Then the same from data that was produced without the extension.
+          const functionOptions = { parsingContext: vm.createContext({}), contextExtensions: [extension] };
+          const fromCachedData = (source, producerOptions) => {
+            const { cachedData } = vm.compileFunction(source, [], { ...producerOptions, produceCachedData: true });
+            const consumer = vm.compileFunction(source, [], { ...functionOptions, cachedData });
+            return [consumer.cachedDataRejected, name(consumer())];
+          };
+          before.functionFromCachedData = fromCachedData("return getThis();", functionOptions);
+          before.functionFromPlainCachedData = fromCachedData("return getThis(); // plain", {
+            parsingContext: functionOptions.parsingContext,
+          });
+
+          vm.compileFunction("return 1", [], { contextExtensions: [extension] });
+
+          const result = {
+            before,
+            // Sources that the realm has not seen.
+            first: ["getThis()", "getThisStrict()"].map(source => run(new vm.Script(source))),
+            // What ran before: the same Script objects, new ones of their sources, the texts of the eval and of the
+            // Function, and Scripts made with the cachedData of before.
+            sameScripts: early.map(run),
+            sameSources: sources.map(source => run(new vm.Script(source))),
+            eval: name((0, eval)(sources[0] + " // eval")),
+            Function: name(new Function("return " + sources[0] + ";")()),
+            fromEarlyCachedData: sources.map((source, i) => {
+              const consumer = new vm.Script(source, { cachedData: earlyCachedData[i] });
+              return [consumer.cachedDataRejected, run(consumer)];
+            }),
+          };
+
+          // The other way round: with the extension first, then in a new context, which has none.
+          const late = sources.map(source => new vm.Script(source + " // late"));
+          result.late = late.map(script => [run(script), name(script.runInNewContext()), run(script)]);
+          result.fromLateCachedData = late.map((script, i) => {
+            const consumer = new vm.Script(sources[i] + " // late", { cachedData: script.createCachedData() });
+            return [consumer.cachedDataRejected, name(consumer.runInNewContext()), run(consumer)];
+          });
+          console.log(JSON.stringify(result));`,
+        ],
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).toBe("");
+      expect(JSON.parse(stdout)).toEqual({
+        before: {
+          scripts: ["no extension", "no extension", "no extension"],
+          eval: "no extension",
+          Function: "no extension",
+          functionFromCachedData: [false, "extension"],
+          functionFromPlainCachedData: [false, "extension"],
+        },
+        first: ["extension", "extension"],
+        sameScripts: ["extension", "extension", "extension"],
+        sameSources: ["extension", "extension", "extension"],
+        eval: "extension",
+        Function: "extension",
+        fromEarlyCachedData: [
+          [false, "extension"],
+          [false, "extension"],
+          [false, "extension"],
+        ],
+        late: [
+          ["extension", "no extension", "extension"],
+          ["extension", "no extension", "extension"],
+          ["extension", "no extension", "extension"],
+        ],
+        fromLateCachedData: [
+          [false, "no extension", "extension"],
+          [false, "no extension", "extension"],
+          [false, "no extension", "extension"],
+        ],
+      });
+      expect(exitCode).toBe(0);
+    });
+
+    // The bytecode of `bun build --bytecode` is code for a realm without a context extension. A realm that has one
+    // does not take it: it compiles the module from its source, for the extension. compileFunction() without context
+    // extensions leaves the realm without one, so its modules keep running their bytecode.
+    test.concurrent("a module built with --bytecode is compiled for the context extension of its realm", async () => {
+      using dir = tempDir("vm-context-extension-bytecode", {
+        "module.js": `module.exports = function (extension) {
+  const name = value => (value === extension ? "extension" : value === globalThis ? "globalThis" : String(value));
+  return name(getThis()) + " " + name(getThisStrict());
+};
+`,
+        "main.cjs": `const vm = require("node:vm");
+const extension = {
+  getThis() { return this; },
+  getThisStrict() { "use strict"; return this; },
+};
+// Without the extension the two functions are globals.
+if (process.argv[2] === "extension") vm.compileFunction("return 1", [], { contextExtensions: [extension] });
+else Object.assign(globalThis, extension);
+if (process.argv[2] === "no-extension") vm.compileFunction("return 1");
+console.log(require("./out/module.js")(extension));
+`,
+      });
+      const run = async (args: string[], env: Record<string, string> = {}) => {
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), ...args],
+          cwd: String(dir),
+          env: { ...bunEnv, ...env },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout, stderr, exitCode };
+      };
+
+      const built = await run(["build", "--bytecode", "--format=cjs", "--target=bun", "--outdir", "out", "module.js"]);
+      expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      expect(await Bun.file(join(String(dir), "out", "module.js.jsc")).exists()).toBe(true);
+
+      const [plain, afterCompileFunction, extended] = await Promise.all([
+        run(["main.cjs"], { BUN_JSC_verboseDiskCache: "1" }),
+        run(["main.cjs", "no-extension"], { BUN_JSC_verboseDiskCache: "1" }),
+        run(["main.cjs", "extension"]),
+      ]);
+      // A realm without an extension runs the bytecode, also after a compileFunction() without context extensions.
+      for (const result of [plain, afterCompileFunction]) {
+        expect(result.stderr).toContain("[Disk Cache] Cache hit for sourceCode");
+        expect({ stdout: result.stdout, exitCode: result.exitCode }).toEqual({
+          stdout: "globalThis undefined\n",
+          exitCode: 0,
+        });
+      }
+      expect(extended).toEqual({ stdout: "extension extension\n", stderr: "", exitCode: 0 });
+    });
+
     // Security tests
     test("Template literal attack should not break out of sandbox", () => {
       const before = globalThis.hacked;

@@ -76,23 +76,24 @@ const FULL_HELPER = `(cb, file, mod) => (parent = null) => {
   const path = filename.slice(0, filename.lastIndexOf("/"));
   return { id: parent ? filename : ".", path, exports: {}, filename, loaded: true, parent, children: [], paths: [path + "/node_modules"] };
 }`;
-/** The prototype lets a printer show the values, as `__aboveNamespaces` of runtime/loader.js does. */
+/** The prototype lets a printer show the values, as `__aboveNamespaces` of runtime/loader.js does. A prebuilt value may use a function of the entry, but no object. */
 const EXPORT_HELPER = `(target, all, isOpen) => {
   for (var name in all) __defProp(target, name, { get: all[name], enumerable: true });
   __defProp(target, Symbol.toStringTag, { value: "Module" });
-  Object.setPrototypeOf(target, __aboveExports);
+  Object.setPrototypeOf(target, __aboveExports());
   isOpen || Object.freeze(target);
 };
-var __aboveExports = {
-  __proto__: null,
-  [Symbol.for("nodejs.util.inspect.custom")]() {
-    return __defProp(Object.assign(Object.create(Object.create(null)), this), Symbol.toStringTag, { value: "Module" });
+var __aboveExports = ((above) => above).bind(null, Object.create(null, {
+  [Symbol.for("nodejs.util.inspect.custom")]: {
+    value() {
+      return __defProp(Object.assign(Object.create(Object.create(null)), this), Symbol.toStringTag, { value: "Module" });
+    },
   },
-}`;
+}))`;
 /** For `__toCommonJS`. To change the prototype at run time would take dynamic objects. */
 const withClosedResult = (helper: string) =>
   helper
-    .replace("__defProp({}, ", "__defProp(Object.isFrozen(from) ? Object.create(__aboveExports) : {}, ")
+    .replace("__defProp({}, ", "__defProp(Object.isFrozen(from) ? Object.create(__aboveExports()) : {}, ")
     .replace(
       "__moduleCache.set(",
       `if (Object.isFrozen(from)) Object.freeze(__defProp(entry, Symbol.toStringTag, { value: "Module" })); $&`,
@@ -302,7 +303,9 @@ export function emulateLoader(
   /** The namespaces that get more names later. */
   const extended = new Set(source.matchAll(/__reExport\(([\w$]+)/g).map(([, name]) => name));
   // Bun lets a program set that.
-  const marksNamespaces = /\.__esModule = (?<!exports\d*\.__esModule = )/.test(source);
+  const marksNamespaces = /\.__esModule = (?<!exports\d*\.__esModule = )|\.assign\([\w$]+, \{\s*__esModule:/.test(
+    source,
+  );
   let [hasNamespaces, converter]: [boolean, Node?] = [false];
 
   const isExact = source.length < MAX_EXACT_SOURCE;
@@ -311,7 +314,7 @@ export function emulateLoader(
       isBundled &&
       source
         .slice(end, s.start)
-        .match(/(?<=^\/\/ ).+/gm)
+        .match(/(?<=^\/\/ ).+|(?<=^\/\* ).+(?= \*\/$)/gm)
         ?.findLast(existsSync);
     [file, end] = [comment ? resolve(comment) : file, s.end];
     if (/^(Import|Export)/.test(s.type)) edits.push([s.start, s.start, LINK]);
@@ -365,6 +368,8 @@ export function emulateLoader(
   for (const [name, at] of throwing)
     if (tried.has(name) && requests.get(name)! > 1 && name !== main) edits.push([at, at, `"${RUNS_AGAIN}";`]);
   // The bundler may use these without declaring them.
+  if (helpers.has("__esm") && !topLevel.has("__promiseAll") && source.includes("await __promiseAll("))
+    edits.push([top, top, "function __promiseAll(list) { return Promise.all(list); }\n"]);
   for (const [n, path] of stars) {
     if (topLevel.has(n.name)) continue;
     const names =

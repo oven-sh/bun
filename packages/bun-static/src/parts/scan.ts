@@ -318,8 +318,10 @@ export function scan(source: string, from: number, to: number, impostors: string
   function declarator(d: Node, kind: string) {
     const [{ name }, { init }] = [d.id, d];
     const isImport = name && init && noteImport(name, d, init);
+    // It gives the prototype of namespaces (loader.ts), and runs none of the program's code.
+    const isOurs = name === "__aboveExports";
     // The modules of library.ts cannot see the program.
-    if (!isImport && !d.id.elements?.[0]?.name?.startsWith("__compiled_")) noteRunning(d);
+    if (!isImport && !isOurs && !d.id.elements?.[0]?.name?.startsWith("__compiled_")) noteRunning(d);
     for (const id of boundNames(d.id)) declare(id.name, kind, name ? d : id);
     if (name && !init && kind === "var") tell("bare", name, true);
     if (name && init && !isImport) tell("define", name, claimant.claimOf(init));
@@ -339,7 +341,7 @@ export function scan(source: string, from: number, to: number, impostors: string
     if (!name || !init || kind.includes("using")) return;
     const constant = literal(init);
     if (constant && survivesJSON(constant.value)) hope(name, d, "dropped", { kind: "constant", ...constant });
-    else if (isInert(init)) lazily(name, d);
+    else if (isOurs || isInert(init)) lazily(name, d);
   }
 
   let previous: Node | undefined;

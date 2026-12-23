@@ -1,6 +1,7 @@
 // The rules of the formats one at a time, in streams made by hand.
 import { describe, expect, test } from "bun:test";
 import { once } from "node:events";
+import { join } from "node:path";
 import zlib from "node:zlib";
 import { Engine, inflate, nothing, piecesOf, Z_BLOCK, Z_FINISH, Z_SYNC_FLUSH, type Mode } from "./engine";
 import { input } from "./inputs";
@@ -833,10 +834,23 @@ describe("Bun.inflateSync() and Bun.gunzipSync() take the container from windowB
     }
   });
 
+  test("and the types declare the values that they take", async () => {
+    const types = await Bun.file(join(import.meta.dir, "../../../../../packages/bun-types/bun.d.ts")).text();
+    const options = types.slice(types.indexOf("interface ZlibDecompressionOptions {"));
+    const union = /^ +windowBits\?:([^;]+);/m.exec(options)?.[1] ?? "";
+    const declared = [...union.matchAll(/-?\d+/g)].map(Number).sort((a, b) => a - b);
+    const taken: number[] = [];
+    for (let windowBits = -70; windowBits <= 70; windowBits++) {
+      const results = [Bun.inflateSync, Bun.gunzipSync].flatMap(decompress => resultsOf(decompress, windowBits));
+      if (!results.includes(invalid)) taken.push(windowBits);
+    }
+    expect(declared).toEqual(taken);
+  });
+
   test.each([-9, -10, 25, 41])("and let a stream refer to all of its own output, with windowBits %d", windowBits => {
     const data = input("prose", 4000);
     const compressed = windowBits < 0 ? Bun.deflateSync(data) : Bun.gzipSync(data);
-    expect(Buffer.from(Bun.inflateSync(compressed, { windowBits: windowBits as 25 }))).toEqual(data);
+    expect(Buffer.from(Bun.inflateSync(compressed, { windowBits }))).toEqual(data);
   });
 
   test("also if their buffer grows in the middle of a stored block", () => {

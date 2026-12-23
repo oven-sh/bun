@@ -6,7 +6,7 @@
 //!
 //! One thing can't be detected here: serde_json doesn't treat `1.0` as an integer.
 
-use super::rust_regex;
+use super::{rust_regex, shape};
 use crate::options::Json;
 use bun_core::strings;
 use std::io::Write;
@@ -36,10 +36,8 @@ enum Type {
     /// A pattern for Rust's `regex`, with what the rule puts before and after it.
     Regex(Vec<u8>, Vec<u8>),
     Optional(Box<Type>),
-    /// With the expected-type text, if it isn't "a sequence".
-    Seq(Box<Type>, Option<Vec<u8>>),
-    /// With the expected-type text, if it isn't "a map".
-    Map(Box<Type>, Option<Vec<u8>>),
+    Seq(Box<Type>, Expected),
+    Map(Box<Type>, Expected),
     /// An enum whose variants have no fields.
     Enum(Vec<&'static [u8]>),
     /// A string that's one of these. Any other string fails with the text, where `$` is replaced by the string.
@@ -47,8 +45,8 @@ enum Type {
     Struct(Struct),
     /// Trailing elements can be missing.
     Tuple(Vec<Type>),
-    /// With the message for when no variant matches.
-    Untagged(Vec<u8>, Vec<Type>),
+    /// With the error for when no variant matches.
+    Untagged(SerdeError, Vec<Type>),
     /// The first type that matches, or else the last type's error.
     OneOf(Vec<Type>),
     /// The type chosen by the value's kind. A map gets the struct's error, and anything else fails with the text.
@@ -250,12 +248,13 @@ impl Reader<'_> {
             b'[' => {
                 let item = Box::new(self.ty());
                 self.at += 1;
-                Type::Seq(item, self.quoted())
+                let expected = self.quoted().map(Expected::Custom);
+                Type::Seq(item, expected.unwrap_or(Expected::Sequence))
             }
             b'{' => {
                 let value = Box::new(self.ty());
                 self.at += 1;
-                Type::Map(value, self.quoted())
+                Type::Map(value, self.quoted().map_or(Expected::Map, Expected::Custom))
             }
             b'<' => {
                 let words = self.words();
@@ -267,12 +266,12 @@ impl Reader<'_> {
             b'(' => Type::Struct(self.structure()),
             b'#' => Type::Tuple(self.list()),
             b'|' => {
-                let text = self.quoted().unwrap_or_else(|| {
+                let error = self.quoted().map(SerdeError::Custom).unwrap_or_else(|| {
                     let name = self.until(b" ");
                     self.at += 1;
-                    [b"data did not match any variant of untagged enum ", name].concat()
+                    SerdeError::NoVariantMatches(name)
                 });
-                Type::Untagged(text, self.list())
+                Type::Untagged(error, self.list())
             }
             b'/' => Type::OneOf(self.list()),
             b'%' => Type::ByKind(self.quoted().unwrap_or_default(), self.list()),
@@ -463,21 +462,297 @@ fn unexpected(value: &Json) -> Vec<u8> {
     out
 }
 
-pub(super) type Checked = Result<(), Vec<u8>>;
-
-/// serde's `invalid_type`
-#[optimize(size)]
-pub(super) fn wrong_type(value: &Json, expected: &[u8]) -> Vec<u8> {
-    let found = unexpected(value);
-    [b"invalid type: ", &found[..], b", expected ", expected].concat()
+/// serde's `Expected`
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Expected {
+    Boolean,
+    Character,
+    String,
+    Float,
+    /// The Rust type's name.
+    Integer(&'static str),
+    Unit,
+    Sequence,
+    Tuple,
+    Map,
+    SingleKey,
+    StringOrMap,
+    Struct(Vec<u8>),
+    SeverityName,
+    SeverityNumber,
+    Global,
+    Rules,
+    Path,
+    JestVersion,
+    ReactVersion,
+    /// What oxlint printed for the rule, from `oxlint_fields.txt`.
+    Custom(Vec<u8>),
 }
 
-fn invalid_type(value: &Json, expected: &[u8]) -> Checked {
+impl Expected {
+    fn message(&self) -> Vec<u8> {
+        let text: &[u8] = match self {
+            Expected::Boolean => b"a boolean",
+            Expected::Character => b"a character",
+            Expected::String => b"a string",
+            Expected::Float => b"f64",
+            Expected::Integer(name) => name.as_bytes(),
+            Expected::Unit => b"unit",
+            Expected::Sequence => b"a sequence",
+            Expected::Tuple => b"a tuple",
+            Expected::Map => b"a map",
+            Expected::SingleKey => b"map with a single key",
+            Expected::StringOrMap => b"string or map",
+            Expected::Struct(name) => &[b"struct ", &name[..]].concat(),
+            Expected::SeverityName => b"`allow`, `off`, `warn`, `deny` or `error`",
+            Expected::SeverityNumber => b"`0`, `1` or `2`",
+            Expected::Global => b"'readonly', 'writable', 'off', or a boolean",
+            Expected::Rules => b"Record<string, SeverityConf | [SeverityConf, ...any[]]>",
+            Expected::Path => b"path string",
+            Expected::JestVersion => b"Expected Jest version as a number or string",
+            Expected::ReactVersion => br#"a version string like "18.2.0" or "17.0""#,
+            Expected::Custom(text) => text,
+        };
+        text.to_vec()
+    }
+}
+
+/// Why oxlint's deserializer rejects a value.
+#[derive(Clone, Debug)]
+pub enum SerdeError {
+    InvalidType(Json, Expected),
+    InvalidValue(Json, Expected),
+    TooLong(usize),
+    /// A sequence of `len` elements for the struct `name`, which has `count` fields.
+    TooShort {
+        len: usize,
+        name: Vec<u8>,
+        count: usize,
+    },
+    /// With the known ones.
+    UnknownVariant(Vec<u8>, Vec<&'static [u8]>),
+    /// With the known ones.
+    UnknownField(Vec<u8>, Vec<&'static [u8]>),
+    /// In a struct that another one is flattened into.
+    UnusedField(Vec<u8>),
+    DuplicateField(&'static [u8]),
+    MissingField(&'static [u8]),
+    /// With the untagged enum's name.
+    NoVariantMatches(&'static [u8]),
+    /// What oxlint printed for the rule, from `oxlint_fields.txt`.
+    Custom(Vec<u8>),
+    /// [`Type::Words`]
+    UnknownWord {
+        custom: Vec<u8>,
+        word: Vec<u8>,
+    },
+    /// [`Type::FunctionNames`]
+    InvalidFunctionName {
+        custom: Vec<u8>,
+        name: Vec<u8>,
+        why: Box<rust_regex::SyntaxError>,
+    },
+    InvalidRegex(Box<rust_regex::SyntaxError>),
+
+    // A rule's options as a whole
+    TakesNoOptions,
+    InFirstOption(Box<SerdeError>, Json),
+    InOptions(Box<SerdeError>, Json),
+    InFirstElement(Box<SerdeError>),
+    InSecondElement(Box<SerdeError>),
+    NeitherElement,
+    MoreThanTwoElements,
+
+    // Rules that have their own checks
+    SortOrderLength(usize),
+    SortOrderRepeats,
+    LogicalAssignmentShape,
+    OptionsWithoutAlways,
+    /// With the option's name.
+    InNoUnusedVars(&'static str, Box<SerdeError>),
+    NotOneOf(&'static [&'static [u8]], Vec<u8>),
+    NotAString(Json),
+    NotAStringOrObject(Json),
+    NotABooleanOrString(Json),
+    NoObjectOrProperty,
+    AllowObjectsWithoutProperty,
+    AllowObjectsWithObject,
+    AllowPropertiesWithoutObject,
+    AllowPropertiesWithProperty,
+
+    // The rest of the config file
+    UnknownPlugin(Vec<u8>),
+    InvalidGlobal,
+    InvalidGlob(shape::InvalidGlob),
+    UnknownSeverityName(Vec<u8>),
+    UnknownSeverityNumber(f64),
+    NotASeverity(Json),
+    EmptyRuleSetting,
+    NotARuleSetting(Json),
+    NegativeJestVersion(f64),
+    InvalidJestVersion(Vec<u8>),
+    EmptyReactVersion,
+    InvalidReactMajor,
+    InvalidReactMinor,
+    InvalidReactPatch,
+    LongReactVersion,
+}
+
+impl SerdeError {
+    #[optimize(size)]
+    pub(super) fn message(&self) -> Vec<u8> {
+        use SerdeError::*;
+        let digits = |it: &usize| it.to_string().into_bytes();
+        let number = |it: &f64| compact(&Json::Number(*it));
+        let debug = |text: &[u8]| {
+            let mut out = Vec::new();
+            write_debug(&mut out, text);
+            out
+        };
+        let severity: &[u8] = b"Failed to parse rule severity, expected ";
+        let parts: &[&[u8]] = match self {
+            InvalidType(found, expected) => &[
+                b"invalid type: ",
+                &unexpected(found),
+                b", expected ",
+                &expected.message(),
+            ],
+            InvalidValue(found, expected) => &[
+                b"invalid value: ",
+                &unexpected(found),
+                b", expected ",
+                &expected.message(),
+            ],
+            TooLong(len) => &[
+                b"invalid length ",
+                &digits(len),
+                b", expected fewer elements in array",
+            ],
+            TooShort { len, name, count } => &[
+                b"invalid length ",
+                &digits(len),
+                b", expected struct ",
+                name,
+                b" with ",
+                &digits(count),
+                if *count == 1 { b" element" } else { b" elements" },
+            ],
+            UnknownVariant(name, known) => &[
+                b"unknown variant `",
+                name,
+                b"`, ",
+                &expected_one_of(known, "there are no variants"),
+            ],
+            UnknownField(key, known) => &[
+                b"unknown field `",
+                key,
+                b"`, ",
+                &expected_one_of(known, "there are no fields"),
+            ],
+            UnusedField(key) => &[b"unknown field `", key, b"`"],
+            DuplicateField(name) => &[b"duplicate field `", name, b"`"],
+            MissingField(name) => &[b"missing field `", name, b"`"],
+            NoVariantMatches(name) => &[b"data did not match any variant of untagged enum ", name],
+            Custom(text) => &[text],
+            UnknownWord { custom, word } => &[&strings::replace_owned(custom, b"$", word)],
+            InvalidFunctionName { custom, name, why } => {
+                &[&strings::replace_owned(custom, b"$", name), &why.message()]
+            }
+            InvalidRegex(why) => &[&why.message()],
+            TakesNoOptions => &[b"This rule does not accept configuration options."],
+            InFirstOption(why, first) => &[
+                &why.message(),
+                b"\n  received config: `",
+                &displayed_value(first),
+                b"`",
+            ],
+            InOptions(why, all) => &[&why.message(), b", received `", &displayed_value(all), b"`"],
+            InFirstElement(why) => &[b"Error deserializing first tuple element: ", &why.message()],
+            InSecondElement(why) => &[b"Error deserializing second tuple element: ", &why.message()],
+            NeitherElement => {
+                &[b"Expected configuration to match either the first or second tuple type"]
+            }
+            MoreThanTwoElements => &[b"Expected at most 2 elements in the configuration array"],
+            SortOrderLength(len) => &[
+                b"memberSyntaxSortOrder must contain exactly 4 kinds, got ",
+                &digits(len),
+            ],
+            SortOrderRepeats => {
+                &[b"memberSyntaxSortOrder must contain 4 unique kinds, but duplicates were found"]
+            }
+            LogicalAssignmentShape => {
+                &[br#"expected [], ["always"], ["never"], or ["always", options]"#]
+            }
+            OptionsWithoutAlways => &[br#"options object is only valid with "always""#],
+            InNoUnusedVars(name, why) => &[
+                b"Invalid '",
+                name.as_bytes(),
+                b"' option for no-unused-vars: ",
+                &why.message(),
+            ],
+            NotOneOf(known, text) => &[b"Expected  or ", &known.join(&b" or "[..]), b", got ", text],
+            NotAString(it) => &[b"Expected a string, got ", &compact(it)],
+            NotAStringOrObject(it) => &[b"Expected a string or an object, got ", &compact(it)],
+            NotABooleanOrString(it) => &[b"Expected a boolean or string, got ", &compact(it)],
+            NoObjectOrProperty => &[b"expected either `object` or `property`"],
+            AllowObjectsWithoutProperty => &[b"`allowObjects` requires `property`"],
+            AllowObjectsWithObject => &[b"`allowObjects` cannot be used with `object`"],
+            AllowPropertiesWithoutObject => &[b"`allowProperties` requires `object`"],
+            AllowPropertiesWithProperty => &[b"`allowProperties` cannot be used with `property`"],
+            UnknownPlugin(name) => &[b"Unknown plugin: '", name, b"'."],
+            InvalidGlobal => &[b"Invalid global value"],
+            InvalidGlob(why) => &[&why.message()],
+            UnknownSeverityName(name) => &[
+                severity,
+                br#"one of "allow", "off", "deny", "error" or "warn", but got "#,
+                &debug(name),
+            ],
+            UnknownSeverityNumber(it) if is_integer(*it) && *it < 0.0 => {
+                &[severity, b"one of `0`, `1` or `2`, but got a negative number"]
+            }
+            UnknownSeverityNumber(it) => {
+                &[severity, b"one of `0`, `1` or `2`, but got ", &number(it)]
+            }
+            NotASeverity(it) => {
+                let mut text = [severity, b"a string or a number, but got "].concat();
+                shape::write_debug_of_value(&mut text, it);
+                return text;
+            }
+            EmptyRuleSetting => &[
+                br#"Failed to rule value "[]" with error "Type should be `[SeverityConf, ...any[]`""#,
+            ],
+            NotARuleSetting(it) => &[
+                b"Failed to rule value ",
+                &debug(&compact(it)),
+                b" with error \"Type should be `SeverityConf | [SeverityConf, ...any[]]`\"",
+            ],
+            NegativeJestVersion(it) => &[b"Jest version cannot be negative: ", &number(it)],
+            InvalidJestVersion(text) => &[b"Invalid Jest version string: ", &debug(text)],
+            EmptyReactVersion => &[b"version string cannot be empty for settings.react.version"],
+            InvalidReactMajor => &[b"invalid major version in settings.react.version"],
+            InvalidReactMinor => &[b"invalid minor version in settings.react.version"],
+            InvalidReactPatch => &[b"invalid patch version in settings.react.version"],
+            LongReactVersion => &[
+                b"version string in settings.react.version has too many components, expected major.minor.patch",
+            ],
+        };
+        parts.concat()
+    }
+}
+
+pub(super) type Checked = Result<(), SerdeError>;
+
+/// serde's `invalid_type`
+pub(super) fn wrong_type(value: &Json, expected: Expected) -> SerdeError {
+    SerdeError::InvalidType(value.clone(), expected)
+}
+
+pub(super) fn invalid_type(value: &Json, expected: Expected) -> Checked {
     Err(wrong_type(value, expected))
 }
 
-fn too_long(len: usize) -> Checked {
-    Err(format!("invalid length {len}, expected fewer elements in array").into_bytes())
+fn invalid_value(value: &Json, expected: Expected) -> Checked {
+    Err(SerdeError::InvalidValue(value.clone(), expected))
 }
 
 /// serde's `OneOf`. `none` is the text for an empty list of names.
@@ -498,22 +773,20 @@ fn check_enum(variants: &[&'static [u8]], value: &Json) -> Checked {
         Json::String(name) => (&name[..], None),
         Json::Object(entries) => match &entries[..] {
             [(name, content)] => (&name[..], Some(content)),
-            _ => return Err(b"invalid value: map, expected map with a single key".to_vec()),
+            _ => return invalid_value(&Json::Object(Vec::new()), Expected::SingleKey),
         },
-        _ => return invalid_type(value, b"string or map"),
+        _ => return invalid_type(value, Expected::StringOrMap),
     };
     if !variants.contains(&name) {
-        let known = expected_one_of(variants, "there are no variants");
-        return Err([b"unknown variant `", name, b"`, ", &known].concat());
+        return Err(SerdeError::UnknownVariant(name.to_vec(), variants.to_vec()));
     }
     match content {
         None | Some(Json::Null) => Ok(()),
-        Some(content) => invalid_type(content, b"unit"),
+        Some(content) => invalid_type(content, Expected::Unit),
     }
 }
 
 fn check_struct(it: &Struct, value: &Json) -> Checked {
-    let expected = || [b"struct ", &it.name[..]].concat();
     let entries = match value {
         // A sequence is read field by field.
         Json::Array(items) if !it.has_flattened => {
@@ -522,23 +795,22 @@ fn check_struct(it: &Struct, value: &Json) -> Checked {
                 match items.get(at) {
                     Some(item) => check(&field.ty, item)?,
                     None if it.has_no_defaults || field.is_needed_in_sequence => {
-                        let count = own().count();
-                        let elements = if count == 1 { "element" } else { "elements" };
-                        let mut text = format!("invalid length {at}, expected ").into_bytes();
-                        text.extend_from_slice(&expected());
-                        text.extend_from_slice(format!(" with {count} {elements}").as_bytes());
-                        return Err(text);
+                        return Err(SerdeError::TooShort {
+                            len: at,
+                            name: it.name.clone(),
+                            count: own().count(),
+                        });
                     }
                     None => {}
                 }
             }
             return match items.len() > own().count() {
-                true => too_long(items.len()),
+                true => Err(SerdeError::TooLong(items.len())),
                 false => Ok(()),
             };
         }
         Json::Object(entries) => entries,
-        _ => return invalid_type(value, &expected()),
+        _ => return invalid_type(value, Expected::Struct(it.name.clone())),
     };
     let place_of = |key: &[u8]| it.fields.iter().position(|field| field.name == key);
     let mut seen: Vec<usize> = Vec::new();
@@ -548,9 +820,8 @@ fn check_struct(it: &Struct, value: &Json) -> Checked {
                 if it.ignores_unknown_fields || it.has_flattened {
                     continue;
                 }
-                let names: Vec<&[u8]> = it.fields.iter().map(|field| field.name).collect();
-                let known = expected_one_of(&names, "there are no fields");
-                return Err([b"unknown field `", &key[..], b"`, ", &known].concat());
+                let names = it.fields.iter().map(|field| field.name).collect();
+                return Err(SerdeError::UnknownField(key.clone(), names));
             };
             let field = &it.fields[at];
             if field.is_flattened != is_flattened {
@@ -559,7 +830,7 @@ fn check_struct(it: &Struct, value: &Json) -> Checked {
             let at = at.saturating_add_signed(field.alias_of);
             if seen.contains(&at) {
                 let name = it.fields.get(at).map_or(field.name, |field| field.name);
-                return Err([b"duplicate field `", name, b"`"].concat());
+                return Err(SerdeError::DuplicateField(name));
             }
             seen.push(at);
             check(&field.ty, item)?;
@@ -572,11 +843,11 @@ fn check_struct(it: &Struct, value: &Json) -> Checked {
         && !it.ignores_unknown_fields
         && let Some((key, _)) = entries.iter().find(|entry| place_of(&entry.0).is_none())
     {
-        return Err([b"unknown field `", &key[..], b"`"].concat());
+        return Err(SerdeError::UnusedField(key.clone()));
     }
     let mut fields = it.fields.iter().enumerate();
     match fields.find(|(at, field)| field.presence == Presence::Required && !seen.contains(at)) {
-        Some((_, field)) => Err([b"missing field `", field.name, b"`"].concat()),
+        Some((_, field)) => Err(SerdeError::MissingField(field.name)),
         None => Ok(()),
     }
 }
@@ -585,17 +856,13 @@ const SORT_ORDER: [&[u8]; 4] = [b"none", b"all", b"multiple", b"single"];
 
 fn check_sort_order(value: &Json) -> Checked {
     let Json::Array(items) = value else {
-        return invalid_type(value, b"a sequence");
+        return invalid_type(value, Expected::Sequence);
     };
     items
         .iter()
         .try_for_each(|it| check_enum(&SORT_ORDER, it))?;
     if items.len() != SORT_ORDER.len() {
-        let text = format!(
-            "memberSyntaxSortOrder must contain exactly 4 kinds, got {}",
-            items.len()
-        );
-        return Err(text.into_bytes());
+        return Err(SerdeError::SortOrderLength(items.len()));
     }
     let name_of = |it: &Json| match it {
         Json::Object(entries) => entries.first().map(|it| it.0.clone()),
@@ -604,10 +871,7 @@ fn check_sort_order(value: &Json) -> Checked {
     let is_listed = |name: &[u8]| items.iter().any(|it| name_of(it).as_deref() == Some(name));
     match SORT_ORDER.iter().all(|name| is_listed(name)) {
         true => Ok(()),
-        false => Err(
-            b"memberSyntaxSortOrder must contain 4 unique kinds, but duplicates were found"
-                .to_vec(),
-        ),
+        false => Err(SerdeError::SortOrderRepeats),
     }
 }
 
@@ -632,67 +896,64 @@ fn check(ty: &Type, value: &Json) -> Checked {
         | (Type::Null | Type::Optional(_), Json::Null)
         | (Type::Str, Json::String(_))
         | (Type::Float, Json::Number(_)) => Ok(()),
-        (Type::Bool, _) => invalid_type(value, b"a boolean"),
-        (Type::Null, _) => invalid_type(value, b"unit"),
-        (Type::Float, _) => invalid_type(value, b"f64"),
+        (Type::Bool, _) => invalid_type(value, Expected::Boolean),
+        (Type::Null, _) => invalid_type(value, Expected::Unit),
+        (Type::Float, _) => invalid_type(value, Expected::Float),
         (Type::Only(wanted), _) => match value.as_bool() == Some(*wanted) {
             true => Ok(()),
-            false => invalid_type(value, b"a boolean"),
+            false => invalid_type(value, Expected::Boolean),
         },
         (Type::Char, Json::String(text)) => {
             if std::str::from_utf8(text).is_ok_and(|it| it.chars().count() == 1) {
                 return Ok(());
             }
-            let mut out = b"invalid value: string ".to_vec();
-            write_debug(&mut out, text);
-            out.extend_from_slice(b", expected a character");
-            Err(out)
+            invalid_value(value, Expected::Character)
         }
-        (Type::Char, _) => invalid_type(value, b"a character"),
+        (Type::Char, _) => invalid_type(value, Expected::Character),
         (Type::Integer(at), _) => {
             let (name, least, greatest) = INTEGERS.get(*at).copied().unwrap_or(INTEGERS[3]);
             match value {
                 Json::Number(it) if is_integer(*it) && (least..=greatest).contains(it) => Ok(()),
                 Json::Number(it) if is_integer(*it) => {
-                    let mut out = b"invalid value: integer `".to_vec();
-                    write_number(&mut out, *it);
-                    out.extend_from_slice(&[b"`, expected ", name.as_bytes()].concat());
-                    Err(out)
+                    invalid_value(value, Expected::Integer(name))
                 }
-                _ => invalid_type(value, name.as_bytes()),
+                _ => invalid_type(value, Expected::Integer(name)),
             }
         }
         (Type::Regex(prefix, suffix), Json::String(pattern_text)) => {
             let pattern = [&prefix[..], pattern_text, suffix].concat();
-            rust_regex::syntax_error(&pattern).map_or(Ok(()), |why| Err(why.message()))
+            let why = rust_regex::syntax_error(&pattern).map(Box::new);
+            why.map(SerdeError::InvalidRegex).map_or(Ok(()), Err)
         }
         (Type::Words(words, text), Json::String(word)) => match words.contains(&&word[..]) {
             true => Ok(()),
-            false => Err(strings::replace_owned(text, b"$", word)),
+            false => Err(SerdeError::UnknownWord {
+                custom: text.clone(),
+                word: word.clone(),
+            }),
         },
-        (Type::Str | Type::Regex(..) | Type::Words(..), _) => invalid_type(value, b"a string"),
+        (Type::Str | Type::Regex(..) | Type::Words(..), _) => invalid_type(value, Expected::String),
         (Type::Optional(inner), _) => check(inner, value),
         (Type::Seq(item, _), Json::Array(items)) => items.iter().try_for_each(|it| check(item, it)),
-        (Type::Seq(_, expected), _) => {
-            invalid_type(value, expected.as_deref().unwrap_or(b"a sequence"))
-        }
         (Type::Map(item, _), Json::Object(entries)) => {
             entries.iter().try_for_each(|it| check(item, &it.1))
         }
-        (Type::Map(_, expected), _) => invalid_type(value, expected.as_deref().unwrap_or(b"a map")),
+        (Type::Seq(_, expected) | Type::Map(_, expected), _) => {
+            invalid_type(value, expected.clone())
+        }
         (Type::Enum(variants), _) => check_enum(variants, value),
         (Type::Struct(it), _) => check_struct(it, value),
         (Type::Tuple(types), Json::Array(items)) => {
             (types.iter().zip(items)).try_for_each(|(ty, item)| check(ty, item))?;
             match items.len() > types.len() {
-                true => too_long(items.len()),
+                true => Err(SerdeError::TooLong(items.len())),
                 false => Ok(()),
             }
         }
-        (Type::Tuple(_), _) => invalid_type(value, b"a tuple"),
-        (Type::Untagged(text, variants), _) => match variants.iter().any(matches_type) {
+        (Type::Tuple(_), _) => invalid_type(value, Expected::Tuple),
+        (Type::Untagged(error, variants), _) => match variants.iter().any(matches_type) {
             true => Ok(()),
-            false => Err(text.clone()),
+            false => Err(error.clone()),
         },
         (Type::OneOf(types), _) => {
             let mut last = Ok(());
@@ -713,48 +974,41 @@ fn check(ty: &Type, value: &Json) -> Checked {
                     _ => {}
                 }
             }
-            Err(text.clone())
+            Err(SerdeError::Custom(text.clone()))
         }
         (Type::SortOrder, _) => check_sort_order(value),
         (Type::Severity, Json::String(it)) => {
             if matches!(&it[..], b"allow" | b"off" | b"warn" | b"deny" | b"error") {
                 return Ok(());
             }
-            let mut out = b"invalid value: string ".to_vec();
-            write_debug(&mut out, it);
-            out.extend_from_slice(b", expected `allow`, `off`, `warn`, `deny` or `error`");
-            Err(out)
+            invalid_value(value, Expected::SeverityName)
         }
         (Type::Severity, Json::Number(it)) if is_integer(*it) && *it >= 0.0 => {
             if *it <= 2.0 {
                 return Ok(());
             }
-            let mut out = b"invalid value: integer `".to_vec();
-            write_number(&mut out, *it);
-            out.extend_from_slice(b"`, expected `0`, `1` or `2`");
-            Err(out)
+            invalid_value(value, Expected::SeverityNumber)
         }
-        (Type::Severity, _) => {
-            Err(b"data did not match any variant of untagged enum Repr".to_vec())
-        }
+        (Type::Severity, _) => Err(SerdeError::NoVariantMatches(b"Repr")),
         (Type::Both(first, second), _) => check(first, value).and_then(|()| check(second, value)),
         (Type::Range(least, greatest, text), Json::Number(it))
             if !(*least..=*greatest).contains(it) =>
         {
-            Err(text.clone())
+            Err(SerdeError::Custom(text.clone()))
         }
         (Type::FunctionNames(text), Json::Array(items)) => (items.iter().filter_map(Json::as_str))
             .try_for_each(|name| {
-                let why = rust_regex::syntax_error(&pattern_of_function_name(name));
+                let why = rust_regex::syntax_error(&pattern_of_function_name(name)).map(Box::new);
                 why.map_or(Ok(()), |why| {
-                    Err([strings::replace_owned(text, b"$", name), why.message()].concat())
+                    let (custom, name) = (text.clone(), name.to_vec());
+                    Err(SerdeError::InvalidFunctionName { custom, name, why })
                 })
             }),
         (Type::Range(..) | Type::FunctionNames(_), _) => Ok(()),
         (Type::NotTrue(text, inner), _) => {
             check(inner, value)?;
             match value {
-                Json::Bool(true) => Err(text.clone()),
+                Json::Bool(true) => Err(SerdeError::Custom(text.clone())),
                 _ => Ok(()),
             }
         }
@@ -769,52 +1023,37 @@ pub(super) fn check_as(notation: &'static [u8], value: &Json) -> Checked {
 
 /// `logical-assignment-operators` checks the shape of its options itself.
 fn check_logical_assignment_operators(options: &[Json]) -> Checked {
-    let shape = || Err(br#"expected [], ["always"], ["never"], or ["always", options]"#.to_vec());
     let (mode, more) = match options {
         [mode @ Json::String(_)] => (mode, None),
         [mode @ Json::String(_), more @ Json::Object(_)] => (mode, Some(more)),
-        _ => return shape(),
+        _ => return Err(SerdeError::LogicalAssignmentShape),
     };
     check_enum(&[b"always", b"never"], mode)?;
     match more {
         None => Ok(()),
-        Some(_) if mode.as_str() == Some(b"never") => {
-            Err(br#"options object is only valid with "always""#.to_vec())
-        }
+        Some(_) if mode.as_str() == Some(b"never") => Err(SerdeError::OptionsWithoutAlways),
         Some(more) => check_as(b"(L enforceForIfStatements:b)", more),
     }
 }
 
 /// `no-unused-vars` reads its options by hand, in this order.
 fn check_no_unused_vars(option: &Json) -> Checked {
-    let invalid_option = |name: &str, why: &[&[u8]]| {
-        let start: [&[u8]; 3] = [
-            b"Invalid '",
-            name.as_bytes(),
-            b"' option for no-unused-vars: ",
-        ];
-        Err([&start[..], why].concat().concat())
-    };
-    let word = |name: &str, value: &Json, known: &[&[u8]], takes_booleans: bool| match value {
+    type Words = &'static [&'static [u8]];
+    let invalid_option = |name, why| Err(SerdeError::InNoUnusedVars(name, Box::new(why)));
+    let word = |name, value: &Json, known: Words, takes_booleans: bool| match value {
         Json::String(text) if known.contains(&&text[..]) => Ok(()),
-        Json::String(text) => {
-            let known = known.join(&b" or "[..]);
-            invalid_option(name, &[b"Expected  or ", &known, b", got ", text])
-        }
+        Json::String(text) => invalid_option(name, SerdeError::NotOneOf(known, text.clone())),
         Json::Bool(_) if takes_booleans => Ok(()),
-        other => invalid_option(name, &[b"Expected a string, got ", &compact(other)]),
+        other => invalid_option(name, SerdeError::NotAString(other.clone())),
     };
-    let vars: &[&[u8]] = &[b"all", b"local"];
+    let vars: Words = &[b"all", b"local"];
     match option {
         Json::Null => return Ok(()),
         Json::String(_) => return word("vars", option, vars, false),
         Json::Object(_) => {}
-        other => {
-            let why: [&[u8]; 2] = [b"Expected a string or an object, got ", &compact(other)];
-            return invalid_option("vars", &why);
-        }
+        other => return invalid_option("vars", SerdeError::NotAStringOrObject(other.clone())),
     }
-    let steps: [(&str, &[&[u8]], bool); 7] = [
+    let steps: [(&str, Words, bool); 7] = [
         ("vars", vars, false),
         ("varsIgnorePattern", &[], false),
         ("args", &[b"after-used", b"all", b"none"], false),
@@ -828,21 +1067,20 @@ fn check_no_unused_vars(option: &Json) -> Checked {
             (None, _) => {}
             (Some(value), []) => {
                 if let Some(why) = value.as_str().and_then(rust_regex::syntax_error) {
-                    return invalid_option(name, &[&why.message()]);
+                    return invalid_option(name, SerdeError::InvalidRegex(Box::new(why)));
                 }
             }
             (Some(value), known) => word(name, value, known, takes_booleans)?,
         }
     }
-    let fixes: &[&[u8]] = &[b"off", b"suggestion", b"fix", b"safe-fix"];
+    let fixes: Words = &[b"off", b"suggestion", b"fix", b"safe-fix"];
     for name in ["fix.imports", "fix.variables"] {
         let key = name.as_bytes().get(4..).unwrap_or_default();
         match option.get(b"fix").and_then(|it| it.get(key)) {
             None => {}
             Some(value @ Json::String(_)) => word(name, value, fixes, false)?,
             Some(other) => {
-                let why: [&[u8]; 2] = [b"Expected a boolean or string, got ", &compact(other)];
-                return invalid_option(name, &why);
+                return invalid_option(name, SerdeError::NotABooleanOrString(other.clone()));
             }
         }
     }
@@ -866,23 +1104,21 @@ fn check_restricted_property(entry: &Json) -> Checked {
         value.is_some_and(|it| *it != Json::Null)
     };
     let (object, property, allow_objects, allow_properties) = (has(0), has(1), has(3), has(4));
-    let property_error: &[u8] = match (object, property) {
-        (false, false) => b"expected either `object` or `property`",
-        (true, false) if allow_objects => b"`allowObjects` requires `property`",
-        (true, true) if allow_objects => b"`allowObjects` cannot be used with `object`",
-        (false, true) if allow_properties => b"`allowProperties` requires `object`",
-        (true, true) if allow_properties => b"`allowProperties` cannot be used with `property`",
+    Err(match (object, property) {
+        (false, false) => SerdeError::NoObjectOrProperty,
+        (true, false) if allow_objects => SerdeError::AllowObjectsWithoutProperty,
+        (true, true) if allow_objects => SerdeError::AllowObjectsWithObject,
+        (false, true) if allow_properties => SerdeError::AllowPropertiesWithoutObject,
+        (true, true) if allow_properties => SerdeError::AllowPropertiesWithProperty,
         _ => return Ok(()),
-    };
-    Err(property_error.to_vec())
+    })
 }
 
-/// oxlint's error for the `options` of the rule that `oxlint_rule_key` writes as `key`: the lines below "Invalid
-/// configuration for rule". `None` if it accepts them.
-pub(super) fn options_error(key: &[u8], options: &[Json]) -> Option<Vec<u8>> {
+/// oxlint's error for the `options` of the rule that `oxlint_rule_key` writes as `key`. `None` if it accepts them.
+pub(super) fn options_error(key: &[u8], options: &[Json]) -> Option<SerdeError> {
     let first = options.first()?;
     let Some((&how, text)) = row(key).and_then(<[u8]>::split_first) else {
-        return Some(b"  This rule does not accept configuration options.".to_vec());
+        return Some(SerdeError::TakesNoOptions);
     };
     let rule = in_pascal_case(key);
     let (at, rule) = (0, &rule[..]);
@@ -910,22 +1146,14 @@ pub(super) fn options_error(key: &[u8], options: &[Json]) -> Option<Vec<u8>> {
             let [one, other] = &types[..] else {
                 return None;
             };
-            let of = |which: &str, checked: Checked| {
-                checked.map_err(|why| {
-                    let start = format!("Error deserializing {which} tuple element: ");
-                    [start.as_bytes(), &why].concat()
-                })
-            };
+            let in_first = |why| SerdeError::InFirstElement(Box::new(why));
+            let in_second = |why| SerdeError::InSecondElement(Box::new(why));
             match options {
                 [only] if check(one, only).is_ok() || check(other, only).is_ok() => Ok(()),
-                [_] => Err(
-                    b"Expected configuration to match either the first or second tuple type"
-                        .to_vec(),
-                ),
-                [first, second] => {
-                    of("first", check(one, first)).and_then(|()| of("second", check(other, second)))
-                }
-                _ => Err(b"Expected at most 2 elements in the configuration array".to_vec()),
+                [_] => Err(SerdeError::NeitherElement),
+                [first, second] => (check(one, first).map_err(in_first))
+                    .and_then(|()| check(other, second).map_err(in_second)),
+                _ => Err(SerdeError::MoreThanTwoElements),
             }
         }
         b'L' => check_logical_assignment_operators(options),
@@ -934,22 +1162,8 @@ pub(super) fn options_error(key: &[u8], options: &[Json]) -> Option<Vec<u8>> {
     };
     let why = checked.err()?;
     Some(match how {
-        b'f' => [
-            b"  ",
-            &why[..],
-            b"\n  received config: `",
-            &displayed_value(first),
-            b"`",
-        ]
-        .concat(),
-        b'w' | b'L' => [
-            b"  ",
-            &why[..],
-            b", received `",
-            &displayed_value(&all()),
-            b"`",
-        ]
-        .concat(),
-        _ => [b"  ", &why[..]].concat(),
+        b'f' => SerdeError::InFirstOption(Box::new(why), first.clone()),
+        b'w' | b'L' => SerdeError::InOptions(Box::new(why), all()),
+        _ => why,
     })
 }

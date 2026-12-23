@@ -199,9 +199,7 @@ fn is_agent_for_oxlint() -> bool {
 
 /// `error` is an invalid config found while resolving a file that uses `loaded`. With an oxlint config the message goes
 /// to stdout and has to match oxlint's, so it isn't changed.
-fn invalid_config(loader: &Loader, loaded: &Loaded, error: &[u8]) -> Fatal {
-    let message = error.to_vec();
-    let error = ConfigError { message };
+fn invalid_config(loader: &Loader, loaded: &Loaded, error: ConfigError) -> Fatal {
     match loaded.flavor {
         Flavor::Eslint | Flavor::EslintRc => {
             loader.prefix_with_source(loaded.file.as_deref(), error)
@@ -332,11 +330,11 @@ impl Fatal {
             Fatal::NoLintField(path) => {
                 &[b"Expected a `lint` field in the default export of ", path]
             }
-            Fatal::InvalidConfig(error) => &[&error.message],
+            Fatal::InvalidConfig(error) => &[&error.message()],
             Fatal::InvalidConfigFile(path, error) => {
-                &[b"Invalid config in ", path, b"\n", &error.message]
+                &[b"Invalid config in ", path, b"\n", &error.message()]
             }
-            Fatal::InvalidRuleFlag(error) => &[b"Invalid config in --rule\n", &error.message],
+            Fatal::InvalidRuleFlag(error) => &[b"Invalid config in --rule\n", &error.message()],
             Fatal::InvalidOxlintConfig(path, why) => &[
                 b"Cannot use the configuration file ",
                 path,
@@ -933,7 +931,7 @@ impl Run<'_> {
         let route = loaded.routes(config, &path);
         // For files that ESLint lints, it reports an invalid config itself.
         if let Some(error) = config.error.as_ref().filter(|_| route != Route::Eslint) {
-            return Err(invalid_config(loader, &loaded, error));
+            return Err(invalid_config(loader, &loaded, error.clone()));
         }
         if route == Route::Unsupported && config.route_without_processor(&path) == Route::Eslint {
             context.needs_eslint.lock().push((path, loaded.flavor));
@@ -1104,7 +1102,7 @@ impl Run<'_> {
         let invalid = targets.iter().find_map(|target| match &target.status {
             Status::Matched(config) if target.route() != Route::Eslint => {
                 let error = config.error.as_ref()?;
-                Some(invalid_config(loader, &target.loaded, error))
+                Some(invalid_config(loader, &target.loaded, error.clone()))
             }
             _ => None,
         });
@@ -1843,7 +1841,7 @@ impl Run<'_> {
         let thrown = results.iter().filter(|it| it.thrown.is_some());
         let first = thrown.min_by(|a, b| strings::order_utf16(&a.path, &b.path));
         if let Some(thrown) = first.and_then(|it| it.thrown.as_ref()) {
-            return self.fail(thrown);
+            return self.fail(&thrown.message());
         }
 
         let (mut fixed, mut fixes) = (0, 0);

@@ -40,6 +40,9 @@ pub enum NativePlugins {
     Only(Vec<Box<[u8]>>),
 }
 
+/// A name that isn't one of [`NativePlugins::names`].
+pub struct UnknownPlugin<'n>(pub &'n [u8]);
+
 impl NativePlugins {
     /// The names [`NativePlugins::Only`] accepts.
     pub fn names() -> impl Iterator<Item = &'static str> {
@@ -47,9 +50,8 @@ impl NativePlugins {
         replaceable.map(|it| it.prefix())
     }
 
-    /// Parses `true`, `false`, or a comma-separated list of names. Returns `Err` with the first name that isn't one of
-    /// [`NativePlugins::names`].
-    pub fn parse(text: &[u8]) -> Result<NativePlugins, &[u8]> {
+    /// Parses `true`, `false`, or a comma-separated list of names.
+    pub fn parse(text: &[u8]) -> Result<NativePlugins, UnknownPlugin<'_>> {
         match text {
             b"true" => return Ok(NativePlugins::All),
             b"false" => return Ok(NativePlugins::None),
@@ -61,7 +63,7 @@ impl NativePlugins {
             names.map(
                 |name| match NativePlugins::names().any(|it| it.as_bytes() == name) {
                     true => Ok(Box::from(name)),
-                    false => Err(name),
+                    false => Err(UnknownPlugin(name)),
                 },
             );
         Ok(NativePlugins::Only(names.collect::<Result<_, _>>()?))

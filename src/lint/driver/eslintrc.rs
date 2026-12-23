@@ -5,8 +5,10 @@ use crate::run::{Environment, Fatal};
 use crate::{evaluate, fs, paths};
 use bun_core::strings;
 use bun_lint::json::{self, Notation, object};
+use bun_lint::linter::config::LoadError;
 use bun_lint::linter::{LegacyFailure, LegacyFile, LegacyKind, json_parse, write_json};
 use bun_lint::options::Json;
+use std::sync::Arc;
 
 /// In priority order. If a directory has several, the first one wins.
 pub(crate) const NAMES: [&[u8]; 7] = [
@@ -74,11 +76,15 @@ fn cannot_read(path: &[u8], why: Unreadable) -> Fatal {
     Fatal::CannotReadEslintrc(path.to_vec(), why)
 }
 
-/// A failure for something that exists but can't be used.
-fn failed(message: Vec<u8>) -> LegacyFailure {
-    LegacyFailure {
-        message,
-        is_missing: false,
+impl LoadError for Fatal {
+    fn message(&self) -> Vec<u8> {
+        Fatal::message(self)
+    }
+}
+
+impl From<Fatal> for LegacyFailure {
+    fn from(error: Fatal) -> LegacyFailure {
+        LegacyFailure::Unreadable(Arc::new(error))
     }
 }
 
@@ -161,14 +167,14 @@ impl Modules<'_> {
     ) -> Result<Json, LegacyFailure> {
         match self.find(&keys, from, entry) {
             Ok(Some(found)) => match error_of(&found) {
-                Some(why) => Err(LegacyFailure {
-                    message: why.to_vec(),
-                    is_missing: found.get(b"$missing").is_some(),
+                Some(why) => Err(match found.get(b"$missing") {
+                    Some(_) => LegacyFailure::Missing(why.to_vec()),
+                    None => LegacyFailure::Thrown(why.to_vec()),
                 }),
                 None => Ok(found),
             },
-            Ok(None) => Err(failed(NOT_LOADED.to_vec())),
-            Err(why) => Err(failed(why.message())),
+            Ok(None) => Err(LegacyFailure::NotLoaded),
+            Err(why) => Err(why.into()),
         }
     }
 }
@@ -441,8 +447,8 @@ pub(crate) fn load(
             let file = paths::resolve(paths::dirname(from), request);
             // It can be read without running JavaScript.
             if is_path && fs::is_file(&file) && !is_program(&file) {
-                let Some(config) = read(&file, modules).map_err(|it| failed(it.message()))? else {
-                    return Err(failed(Unreadable::LacksField.message(&file)));
+                let Some(config) = read(&file, modules)? else {
+                    return Err(cannot_read(&file, Unreadable::LacksField).into());
                 };
                 return Ok(object(vec![
                     (b"path", Json::String(file)),
@@ -459,7 +465,7 @@ pub(crate) fn load(
             ) && modules.registry.replaces_plugin(short);
             match modules.loaded([b"plugins", &directory, request], from, entry) {
                 // An installed package takes precedence over the built-in implementation, because it also has configs.
-                Err(failure) if failure.is_missing && is_built_in => Ok(built_in(request)),
+                Err(LegacyFailure::Missing(_)) if is_built_in => Ok(built_in(request)),
                 loaded => loaded,
             }
         }

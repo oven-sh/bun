@@ -383,7 +383,7 @@ fn run_case(
     if let Some(error) = &config.error
         && !has_null(case.get(b"options"))
     {
-        return Ok(Some(Problem::OptionsRefused(error.clone().into())));
+        return Ok(Some(Problem::OptionsRefused(error.clone())));
     }
     let in_directory = |directory: &[u8]| match filename.first() {
         Some(b'<' | b'/') => Some(filename.to_vec()),

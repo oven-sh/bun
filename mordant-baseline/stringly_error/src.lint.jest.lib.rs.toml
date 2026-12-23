@@ -1,2 +1,0 @@
-[bun_lint_jest]
-"stringly_error:src/lint/jest/lib.rs" = 1

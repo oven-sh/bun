@@ -34,10 +34,10 @@ const RESTRICTED: &Message = &Message::new("restricted", "`{{text}}` matches the
 const RESTRICTED_WITH_MESSAGE: &Message = &Message::new("restrictedWithMessage", "{{message}}");
 
 /// Compiles the regular expression of one `patterns` element.
-fn regex_of(pattern: &Object) -> Result<Regex, Vec<u8>> {
+fn regex_of(pattern: &Object) -> Result<Regex, OptionsError> {
     let source = pattern.str("pattern").unwrap_or_default();
     Regex::new(source, pattern.str("flags").unwrap_or("u"))
-        .map_err(|error| format!("Invalid pattern \"{source}\": {error}").into_bytes())
+        .map_err(|error| OptionsError::Pattern(source.into(), Box::new(error)))
 }
 
 fn patterns_of<'o>(options: &Options<'o>) -> impl Iterator<Item = Object<'o>> {
@@ -85,7 +85,7 @@ impl Rule for NoRestrictedText {
         NoRestrictedText { patterns: patterns_of(options).filter_map(pattern_of).collect() }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+    fn validate(options: &Options) -> Result<(), OptionsError> {
         patterns_of(options).try_for_each(|it| regex_of(&it).map(|_| ()))
     }
 

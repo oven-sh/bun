@@ -1,2 +1,0 @@
-[bun_lint_typescript]
-"stringly_error:src/lint/typescript/lib.rs" = 1

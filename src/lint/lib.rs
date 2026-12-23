@@ -61,7 +61,9 @@ pub mod prelude {
     pub use crate::no_state;
     pub use crate::options::{Json, Object, Options};
     pub use crate::regex::Regex;
-    pub use crate::rule::{Fixable, Kind, Message, Meta, NodeTags, On, Presets, Rule, When};
+    pub use crate::rule::{
+        Fixable, Kind, Message, Meta, NodeTags, On, OptionsError, Presets, Rule, When,
+    };
     pub use crate::semantic::{
         Declaration, DeclarationKind, Reference, ReferenceFlags, Scope, ScopeKind, Symbol,
         Variable, VariableKind,

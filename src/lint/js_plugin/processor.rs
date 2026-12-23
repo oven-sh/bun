@@ -11,8 +11,8 @@ use super::wire::{self, result};
 use crate::context::Severity;
 use crate::fix::{Fix, SuggestionKind};
 use crate::linter::{
-    Data, Extras, LintMessage, LintStatus, NotNumbers, RuleId, Suggestion, Suppression,
-    SuppressionKind, Utf16Offsets, write_json,
+    Data, Extras, LintMessage, NotNumbers, RuleId, Suggestion, Suppression, SuppressionKind,
+    Thrown, Utf16Offsets, write_json,
 };
 use crate::options::Json;
 use crate::span::Span;
@@ -224,23 +224,23 @@ pub fn write_messages(
     out.push(b']');
 }
 
-impl From<PluginError> for LintStatus {
-    fn from(error: PluginError) -> LintStatus {
-        LintStatus::Thrown(error.message())
+impl From<PluginError> for Box<Thrown> {
+    fn from(error: PluginError) -> Box<Thrown> {
+        Box::new(Thrown::Plugin(error))
     }
 }
 
 impl Host<'_> {
     /// ESLint's `_verifyWithFlatConfigArrayAndProcessor` for the file at `path`. `lint` gets whether the processor has
-    /// `supportsAutofix` and the blocks. It returns JSON with what [`write_messages`] writes for each block, or
-    /// [`LintStatus::Thrown`]. Returns ESLint's messages about `text`, for [`read_messages`].
+    /// `supportsAutofix` and the blocks. It returns JSON with what [`write_messages`] writes for each block, or the
+    /// thrown error. Returns ESLint's messages about `text`, for [`read_messages`].
     pub fn process(
         &self,
         processor: &Processor,
         path: &[u8],
         text: &[u8],
-        lint: &mut (dyn FnMut(bool, Vec<Block>) -> Result<Vec<u8>, LintStatus> + Send),
-    ) -> Result<Json, LintStatus> {
+        lint: &mut (dyn FnMut(bool, Vec<Block>) -> Result<Vec<u8>, Box<Thrown>> + Send),
+    ) -> Result<Json, Box<Thrown>> {
         let mut outcome = Err(PluginError::Protocol.into());
         // Both calls have to go to the same realm, because a processor remembers a file's blocks.
         self.engine.with_vm(text.len(), &mut |vm| {
@@ -292,8 +292,8 @@ impl Host<'_> {
         processor: &Processor,
         path: &[u8],
         text: &[u8],
-        lint: &mut (dyn FnMut(bool, Vec<Block>) -> Result<Vec<u8>, LintStatus> + Send),
-    ) -> Result<Json, LintStatus> {
+        lint: &mut (dyn FnMut(bool, Vec<Block>) -> Result<Vec<u8>, Box<Thrown>> + Send),
+    ) -> Result<Json, Box<Thrown>> {
         let returned = self.call_processor(vm, call::PREPROCESS, processor, path, text)?;
         let Some(mut parts) = returned.into_array() else {
             return Err(PluginError::Protocol.into());

@@ -45,9 +45,9 @@ impl Rule for NoRestrictedSyntax {
         NoRestrictedSyntax { restrictions }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+    fn validate(options: &Options) -> Result<(), OptionsError> {
         for source in options.all().iter().filter_map(selector_of) {
-            Selector::parse(source).map_err(|error| error.message())?;
+            Selector::parse(source).map_err(OptionsError::Selector)?;
         }
         Ok(())
     }

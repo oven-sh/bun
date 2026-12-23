@@ -11,7 +11,8 @@
 //! 3. [`Legacy::convert`]: one flat config object per element.
 //! 4. [`resolve`]: for the elements that apply to a file, what ESLint 8's `Linter` does with `env` and `parserOptions`.
 
-use super::flat::{ConfigError, LoadLocatedPlugin, Reader};
+use super::error::ConfigError;
+use super::flat::{LoadLocatedPlugin, Reader};
 use super::ignore_lines::IgnoreLines;
 use super::merge::RuleSetting;
 use super::rc::strings_of;
@@ -28,6 +29,7 @@ use crate::linter::{schema, write_json};
 use crate::options::Json;
 use crate::paths::{self, Style};
 use bun_core::strings;
+use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 /// A config file, or something treated as one: `.eslintignore`, the command line.
@@ -56,13 +58,39 @@ pub enum LegacyKind {
     Parser,
 }
 
+/// The error of whoever reads the files. Its type is in a crate that depends on this one.
+pub trait LoadError: Send + Sync {
+    fn message(&self) -> Vec<u8>;
+}
+
+impl fmt::Debug for dyn LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        bstr::BStr::new(&self.message()).fmt(f)
+    }
+}
+
 /// Why something a file refers to can't be used.
-pub struct LegacyFailure {
-    /// `error.message`. For a config that was found but can't be read, it includes `Cannot read config file: ` and the
-    /// path.
-    pub message: Vec<u8>,
-    /// Nothing was found under that name: `MODULE_NOT_FOUND` for the module itself, not for something it requires.
-    pub is_missing: bool,
+#[derive(Clone, Debug)]
+pub enum LegacyFailure {
+    /// Nothing was found under that name: `MODULE_NOT_FOUND` for the module itself, not for something it requires. With
+    /// `error.message`.
+    Missing(Vec<u8>),
+    /// `error.message`
+    Thrown(Vec<u8>),
+    /// The script that loads it has nothing for it.
+    NotLoaded,
+    /// [`LoadLegacy`] can't read or run a file.
+    Unreadable(Arc<dyn LoadError>),
+}
+
+impl LegacyFailure {
+    pub fn message(&self) -> Vec<u8> {
+        match self {
+            Self::Missing(text) | Self::Thrown(text) => text.clone(),
+            Self::NotLoaded => b"The file could not be loaded.".to_vec(),
+            Self::Unreadable(error) => error.message(),
+        }
+    }
 }
 
 /// Resolves something a file refers to. It gets the kind, the name, the [`LegacyFile::path`] of the referring file, and
@@ -99,7 +127,7 @@ const DOT_PATTERNS: [&[u8]; 3] = [b".*", b"!.eslintrc.*", b"!../"];
 const DEFAULT_PATTERNS: [&[u8]; 1] = [b"/**/node_modules/*"];
 
 /// The name of the element built from the command-line flags.
-const COMMAND_LINE: &[u8] = b"CLIOptions";
+pub(super) const COMMAND_LINE: &[u8] = b"CLIOptions";
 
 fn put(json: &mut Json, key: &[u8], value: Json) {
     if !matches!(json, Json::Object(_)) {
@@ -333,90 +361,8 @@ fn is_file_path(name: &[u8]) -> bool {
 
 // ───────────────────────────── ESLint's messages ─────────────────────────────
 
-/// An ESLint error. What `_loadExtends` adds to the message of an error with a `messageTemplate` isn't printed.
-struct Thrown {
-    message: Vec<u8>,
-    has_template: bool,
-}
-
-/// `messages/extend-config-missing.js`
-fn config_missing(name: &[u8], importer: &[u8]) -> ConfigError {
-    ConfigError::new(&[
-        b"ESLint couldn't find the config \"",
-        name,
-        b"\" to extend from. Please check that the name of the config is correct.\n\nThe config \"",
-        name,
-        b"\" was referenced from the config file in \"",
-        importer,
-        b"\".",
-    ])
-}
-
-/// `messages/plugin-invalid.js`
-fn plugin_invalid(name: &[u8], importer: &[u8]) -> ConfigError {
-    let without_prefix = name.strip_prefix(b"plugin:").unwrap_or(name);
-    ConfigError::new(&[
-        b"\"",
-        name,
-        b"\" is invalid syntax for a config specifier.\n\n* If your intention is to extend from a configuration exported from the plugin, add the configuration name after a slash: e.g. \"",
-        name,
-        b"/myConfig\".\n* If this is the name of a shareable config instead of a plugin, remove the \"plugin:\" prefix: i.e. \"",
-        without_prefix,
-        b"\".\n\n\"",
-        name,
-        b"\" was referenced from the config file in \"",
-        importer,
-        b"\".",
-    ])
-}
-
-/// `messages/plugin-missing.js`
-fn plugin_missing(request: &[u8], from: &[u8], importer: &[u8]) -> Vec<u8> {
-    [
-        b"ESLint couldn't find the plugin \"",
-        request,
-        b"\".\n\n(The package \"",
-        request,
-        b"\" was not found when loaded as a Node module from the directory \"",
-        from,
-        b"\".)\n\nIt's likely that the plugin isn't installed correctly.\n\nThe plugin \"",
-        request,
-        b"\" was referenced from the config file in \"",
-        importer,
-        b"\".",
-    ]
-    .concat()
-}
-
-/// `messages/whitespace-found.js`
-fn whitespace_found(request: &[u8]) -> Vec<u8> {
-    [
-        b"ESLint couldn't find the plugin \"",
-        request,
-        b"\". because there is whitespace in the name. Please check your configuration and remove all whitespace from the plugin name.",
-    ]
-    .concat()
-}
-
-/// `messages/plugin-conflict.js`. Each entry is the plugin's file and the name of the element that has it.
-fn plugin_conflict(id: &[u8], plugins: [(&[u8], &[u8]); 2]) -> Vec<u8> {
-    let mut message = [
-        b"ESLint couldn't determine the plugin \"",
-        id,
-        b"\" uniquely.\n",
-    ]
-    .concat();
-    for (file, importer) in plugins {
-        message.extend_from_slice(&[b"\n- ", file, b" (loaded in \"", importer, b"\")"].concat());
-    }
-    message.extend_from_slice(
-        b"\n\nPlease remove the \"plugins\" setting from either config or remove either plugin installation.",
-    );
-    message
-}
-
 /// `JSON.stringify(value)`. A function has no JSON form.
-fn printed(value: &Json) -> Vec<u8> {
+pub(super) fn printed(value: &Json) -> Vec<u8> {
     if value.get(b"$unserializable").is_some() {
         return b"undefined".to_vec();
     }
@@ -426,7 +372,7 @@ fn printed(value: &Json) -> Vec<u8> {
 }
 
 /// `util.inspect(value)` with `"` instead of `'`, on one line.
-fn inspect(value: &Json, depth: usize, out: &mut Vec<u8>) {
+pub(super) fn inspect(value: &Json, depth: usize, out: &mut Vec<u8>) {
     let is_identifier = |key: &[u8]| {
         key.first().is_some_and(|it| !it.is_ascii_digit())
             && (key.iter()).all(|it| it.is_ascii_alphanumeric() || matches!(it, b'_' | b'$'))
@@ -462,31 +408,70 @@ fn inspect(value: &Json, depth: usize, out: &mut Vec<u8>) {
 
 // ───────────────────────────── `validateConfigSchema` ─────────────────────────────
 
-/// How `formatErrors` prints an error of the `type` keyword.
-fn wrong_type(field: &[u8], expected: &[u8], value: &Json) -> Vec<u8> {
-    [
-        b"Property \"",
-        field,
-        b"\" is the wrong type (expected ",
-        expected,
-        b" but got `",
-        &printed(value),
-        b"`)",
-    ]
-    .concat()
+/// One of Ajv's errors, with the field and its value.
+#[derive(Clone, Debug)]
+pub enum SchemaProblem {
+    WrongType(Vec<u8>, Expected, Json),
+    UnexpectedProperty(Vec<u8>),
+    LacksFiles(Vec<u8>, Json),
+    NoItems(Vec<u8>, Json),
+    NotStringOrStrings(Vec<u8>, Json),
 }
 
-/// How it prints an error of any other keyword.
-fn invalid(field: &[u8], message: &[u8], value: &Json) -> Vec<u8> {
-    [b"\"", field, b"\" ", message, b". Value: ", &printed(value)].concat()
+impl SchemaProblem {
+    /// `formatErrors`
+    pub(super) fn message(&self) -> Vec<u8> {
+        let (field, message, value): (_, &[u8], _) = match self {
+            Self::WrongType(field, expected, value) => {
+                let expected: &[u8] = match expected {
+                    Expected::Boolean => b"boolean",
+                    Expected::String | Expected::Strings | Expected::StringsRequired => b"string",
+                    Expected::StringOrNull => b"string/null",
+                    Expected::Object => b"object",
+                    Expected::Array | Expected::Overrides => b"array",
+                };
+                return [
+                    b"Property \"",
+                    &field[..],
+                    b"\" is the wrong type (expected ",
+                    expected,
+                    b" but got `",
+                    &printed(value),
+                    b"`)",
+                ]
+                .concat();
+            }
+            Self::UnexpectedProperty(field) => {
+                return [b"Unexpected top-level property \"", &field[..], b"\""].concat();
+            }
+            Self::LacksFiles(at, it) => (at, b"should have required property 'files'", it),
+            Self::NoItems(at, it) => (at, b"should NOT have fewer than 1 items", it),
+            Self::NotStringOrStrings(at, it) => {
+                (at, b"should match exactly one schema in oneOf", it)
+            }
+        };
+        [
+            b"\"",
+            &field[..],
+            b"\" ",
+            message,
+            b". Value: ",
+            &printed(value),
+        ]
+        .concat()
+    }
+}
+
+fn wrong_type(field: &[u8], expected: Expected, value: &Json) -> SchemaProblem {
+    SchemaProblem::WrongType(field.to_vec(), expected, value.clone())
 }
 
 /// `#/definitions/stringOrStrings`, or `stringOrStringsRequired`, which has `minItems`: 1.
-fn string_or_strings(field: &[u8], value: &Json, min_items: usize) -> Vec<Vec<u8>> {
+fn string_or_strings(field: &[u8], value: &Json, min_items: usize) -> Vec<SchemaProblem> {
     let list_error = match value {
         Json::String(_) => return Vec::new(),
         Json::Array(items) if items.len() < min_items => {
-            invalid(field, b"should NOT have fewer than 1 items", value)
+            SchemaProblem::NoItems(field.to_vec(), value.clone())
         }
         Json::Array(items) => {
             let Some((at, item)) = (items.iter().enumerate()).find(|it| it.1.as_str().is_none())
@@ -494,20 +479,20 @@ fn string_or_strings(field: &[u8], value: &Json, min_items: usize) -> Vec<Vec<u8
                 return Vec::new();
             };
             let field = [field, b"[", at.to_string().as_bytes(), b"]"].concat();
-            wrong_type(&field, b"string", item)
+            wrong_type(&field, Expected::String, item)
         }
-        _ => wrong_type(field, b"array", value),
+        _ => wrong_type(field, Expected::Array, value),
     };
     vec![
-        wrong_type(field, b"string", value),
+        wrong_type(field, Expected::String, value),
         list_error,
-        invalid(field, b"should match exactly one schema in oneOf", value),
+        SchemaProblem::NotStringOrStrings(field.to_vec(), value.clone()),
     ]
 }
 
 /// The type that a config property must have.
-#[derive(Copy, Clone)]
-enum Expected {
+#[derive(Copy, Clone, Debug)]
+pub enum Expected {
     Boolean,
     String,
     StringOrNull,
@@ -547,12 +532,11 @@ const OVERRIDE_PROPERTIES: [(&[u8], Expected); 2] = [
     (b"files", Expected::StringsRequired),
 ];
 
-/// Ajv's errors for `json`, which is at `at` in a config, as `formatErrors` prints them. It stops at the first invalid
-/// property.
-fn schema_errors(json: &Json, at: &[u8], own: &[(&[u8], Expected); 2]) -> Vec<Vec<u8>> {
+/// Ajv's errors for `json`, which is at `at` in a config. It stops at the first invalid property.
+fn schema_errors(json: &Json, at: &[u8], own: &[(&[u8], Expected); 2]) -> Vec<SchemaProblem> {
     let entries = match json.as_object() {
         Some(entries) if json.get(b"$unserializable").is_none() => entries,
-        _ => return vec![wrong_type(at, b"object", json)],
+        _ => return vec![wrong_type(at, Expected::Object, json)],
     };
     let field = |key: &[u8]| match at {
         b"" => key.to_vec(),
@@ -561,33 +545,30 @@ fn schema_errors(json: &Json, at: &[u8], own: &[(&[u8], Expected); 2]) -> Vec<Ve
     let properties = || own.iter().chain(&PROPERTIES);
     let is_known = |key: &[u8]| key == b"$globsOfBun" || properties().any(|known| known.0 == key);
     if let Some((key, _)) = entries.iter().find(|it| !is_known(&it.0)) {
-        return vec![[b"Unexpected top-level property \"", &field(key)[..], b"\""].concat()];
+        return vec![SchemaProblem::UnexpectedProperty(field(key))];
     }
     for &(key, expected) in properties() {
         let field = field(key);
         let Some(value) = json.get(key) else {
             if matches!(expected, Expected::StringsRequired) {
-                return vec![invalid(at, b"should have required property 'files'", json)];
+                return vec![SchemaProblem::LacksFiles(at.to_vec(), json.clone())];
             }
             continue;
         };
-        let check_type = |has_type: bool, name: &[u8]| match has_type {
+        let check_type = |has_type: bool| match has_type {
             true => Vec::new(),
-            false => vec![wrong_type(&field, name, value)],
+            false => vec![wrong_type(&field, expected, value)],
         };
         let problems = match expected {
-            Expected::Boolean => check_type(value.as_bool().is_some(), b"boolean"),
-            Expected::String => check_type(value.as_str().is_some(), b"string"),
-            Expected::StringOrNull => check_type(
-                value.as_str().is_some() || *value == Json::Null,
-                b"string/null",
-            ),
-            Expected::Object => check_type(value.as_object().is_some(), b"object"),
-            Expected::Array => check_type(value.as_array().is_some(), b"array"),
+            Expected::Boolean => check_type(value.as_bool().is_some()),
+            Expected::String => check_type(value.as_str().is_some()),
+            Expected::StringOrNull => check_type(value.as_str().is_some() || *value == Json::Null),
+            Expected::Object => check_type(value.as_object().is_some()),
+            Expected::Array => check_type(value.as_array().is_some()),
             Expected::Strings => string_or_strings(&field, value, 0),
             Expected::StringsRequired => string_or_strings(&field, value, 1),
             Expected::Overrides => match value.as_array() {
-                None => vec![wrong_type(&field, b"array", value)],
+                None => vec![wrong_type(&field, expected, value)],
                 Some(items) => (items.iter().enumerate())
                     .map(|(index, item)| {
                         let at = [&field[..], b"[", index.to_string().as_bytes(), b"]"].concat();
@@ -620,11 +601,7 @@ fn validate_schema(json: &Json, context: &Context) -> Result<(), ConfigError> {
         true => &context.path,
         false => &context.name,
     };
-    let mut message = [b"ESLint configuration in ", &source[..], b" is invalid:\n"].concat();
-    for problem in problems {
-        message.extend_from_slice(&[b"\t- ", &problem[..], b".\n"].concat());
-    }
-    Err(ConfigError { message })
+    Err(ConfigError::InvalidSchema(source[..].into(), problems))
 }
 
 // ───────────────────────────── `validateRuleOptions` ─────────────────────────────
@@ -646,31 +623,20 @@ enum Definition<'r> {
     Native,
 }
 
-/// `validateRuleOptions` without a source. `Ok` holds the severity, `Err` the message.
+/// `validateRuleOptions` without a source.
 fn validate_rule(
     id: &[u8],
     value: &Json,
     definition: Definition,
     major: u8,
-) -> Result<Severity, Vec<u8>> {
+) -> Result<Severity, ConfigError> {
     let items: &[Json] = match value {
         Json::Array(items) => items,
         value => std::slice::from_ref(value),
     };
-    let fail =
-        |lines: &[u8]| Err([b"Configuration for rule \"", id, b"\" is invalid:\n", lines].concat());
     let Some(severity) = items.first().and_then(severity_of) else {
-        let mut passed = Vec::new();
-        match items.first() {
-            Some(first) => inspect(first, 0, &mut passed),
-            None => passed.extend_from_slice(b"undefined"),
-        }
-        return fail(&[
-            b"\tSeverity should be one of the following: 0 = off, 1 = warn, 2 = error (you passed '",
-            &passed[..],
-            b"').\n",
-        ]
-        .concat());
+        let passed = items.first().cloned();
+        return Err(ConfigError::InvalidLegacySeverity(id.into(), passed));
     };
     let options = items.get(1..).unwrap_or_default();
     if severity == Severity::Off {
@@ -692,17 +658,9 @@ fn validate_rule(
             None => Ok(()),
         },
     };
-    let Err(lines) = validated else {
-        return Ok(severity);
-    };
-    // ESLint 8's message doesn't include the unexpected property.
-    let mut retained_lines = Vec::with_capacity(lines.len());
-    for line in
-        strings::split(&lines, b"\n").filter(|it| !it.is_empty() && !it.starts_with(b"\t\t"))
-    {
-        retained_lines.extend_from_slice(&[line, b"\n"].concat());
-    }
-    fail(&retained_lines)
+    validated.map(|()| severity).map_err(|why| {
+        ConfigError::InvalidLegacyOptions(id.into(), why.without_unexpected_properties())
+    })
 }
 
 /// True if the plugin that ESLint calls `id` is built in, fully or partly, and the built-in rules replace it.
@@ -860,7 +818,7 @@ struct PluginUse {
     /// `importerName`
     importer: Vec<u8>,
     /// An index into [`Legacy::plugins`]. `Err` holds what ESLint throws for a file that the element applies to.
-    plugin: Result<usize, Thrown>,
+    plugin: Result<usize, ConfigError>,
 }
 
 /// `DependentParser`
@@ -868,7 +826,7 @@ struct ParserUse {
     /// Its `languageOptions.parser` value.
     name: Json,
     /// `$parser`, unless Bun replaces the parser. `Err` holds what ESLint throws for a file that uses this parser.
-    location: Result<Option<Json>, Vec<u8>>,
+    location: Result<Option<Json>, ConfigError>,
 }
 
 /// `ConfigArrayElement`
@@ -960,10 +918,7 @@ impl<'c> Legacy<'_, '_, 'c> {
         let is_from_bunfig = json.get(b"$globsOfBun").is_some();
         for pattern in files.iter().chain(&excluded).filter(|_| !is_from_bunfig) {
             if paths::is_absolute_as(Style::Windows, pattern) || strings::contains(pattern, b"..") {
-                return Err(ConfigError::new(&[
-                    b"Invalid override pattern (expected relative path not containing '..'): ",
-                    pattern,
-                ]));
+                return Err(ConfigError::InvalidOverridePattern(pattern[..].into()));
             }
         }
         let read = |pattern: &[u8]| match is_from_bunfig {
@@ -993,14 +948,10 @@ impl<'c> Legacy<'_, '_, 'c> {
         let id = shorthand_name(&request, b"eslint-plugin");
         let importer = context.name.clone();
         if (0..name.len()).any(|at| strings::js_whitespace_len(&name[at..]) > 0) {
-            let thrown = Thrown {
-                message: whitespace_found(&request),
-                has_template: true,
-            };
             return PluginUse {
                 id,
                 importer,
-                plugin: Err(thrown),
+                plugin: Err(ConfigError::WhitespaceFound(request.into())),
             };
         }
         let (from, entry) = (context.plugins_from, context.entry);
@@ -1021,22 +972,16 @@ impl<'c> Legacy<'_, '_, 'c> {
             }
         };
         let plugin = match self.plugins.get(at).map(|it| &it.answer) {
-            Some(Err(failure)) if failure.is_missing => Err(Thrown {
-                message: plugin_missing(&request, from, &importer),
-                has_template: true,
+            Some(Err(LegacyFailure::Missing(_))) => Err(ConfigError::PluginMissing {
+                request: request.into(),
+                from: from.into(),
+                importer: importer[..].into(),
             }),
-            Some(Err(failure)) => Err(Thrown {
-                message: [
-                    b"Failed to load plugin '",
-                    name,
-                    b"' declared in '",
-                    &importer,
-                    b"': ",
-                    &failure.message,
-                ]
-                .concat(),
-                has_template: false,
-            }),
+            Some(Err(failure)) => Err(ConfigError::LegacyPluginNotLoaded(
+                name.into(),
+                importer[..].into(),
+                failure.clone(),
+            )),
             _ => Ok(at),
         };
         PluginUse {
@@ -1055,15 +1000,10 @@ impl<'c> Legacy<'_, '_, 'c> {
         let mut plugins: Vec<PluginUse> = Vec::with_capacity(names.len());
         for name in names {
             let Some(name) = name.as_str() else {
-                return Err(ConfigError::new(&[
-                    b"The \"path\" argument must be of type string. Received ",
-                    &printed(name),
-                ]));
+                return Err(ConfigError::PluginNameIsNotAString(name.clone()));
             };
             if is_file_path(name) {
-                return Err(ConfigError::new(&[
-                    b"Plugins array cannot includes file paths.",
-                ]));
+                return Err(ConfigError::PathInPlugins);
             }
             let plugin = self.plugin(name, context);
             match plugins.iter_mut().find(|it| it.id == plugin.id) {
@@ -1083,15 +1023,11 @@ impl<'c> Legacy<'_, '_, 'c> {
             },
             Err(failure) => ParserUse {
                 name: text(name),
-                location: Err([
-                    b"Failed to load parser '",
-                    name,
-                    b"' declared in '",
-                    &context.name,
-                    b"': ",
-                    &failure.message,
-                ]
-                .concat()),
+                location: Err(ConfigError::ParserNotLoaded(
+                    name.into(),
+                    context.name[..].into(),
+                    failure,
+                )),
             },
         }
     }
@@ -1134,17 +1070,16 @@ impl<'c> Legacy<'_, '_, 'c> {
     /// `_loadExtends`
     fn extends(&mut self, name: &[u8], context: &Context<'c>) -> Result<(), ConfigError> {
         if !bun_core::StackCheck::init().is_safe_to_recurse() {
-            return Err(ConfigError::new(&[
-                &context.name,
-                b":\n\tToo many levels of \"extends\".",
-            ]));
+            let why = Box::new(ConfigError::TooManyExtends);
+            return Err(ConfigError::InElement(context.name[..].into(), why));
         }
-        let referenced = |message: &[u8]| {
+        let missing = |importer: &[u8]| ConfigError::ConfigMissing(name.into(), importer.into());
+        let referenced = |error| {
             let from = match context.path.is_empty() {
                 true => &context.name,
                 false => &context.path,
             };
-            ConfigError::new(&[message, b"\nReferenced from: ", from])
+            ConfigError::ReferencedFrom(from[..].into(), Box::new(error))
         };
         let inner = |path: Vec<u8>, what: &[u8]| Context {
             path,
@@ -1155,7 +1090,7 @@ impl<'c> Legacy<'_, '_, 'c> {
             let flag = match name {
                 b"eslint:recommended" => eslint8::RECOMMENDED,
                 b"eslint:all" => eslint8::ALL,
-                _ => return Err(config_missing(name, &context.name)),
+                _ => return Err(missing(&context.name)),
             };
             let rules = eslint8::rules_with(flag, self.options.eslint_major)
                 .map(|it| (it.as_bytes().to_vec(), text(b"error")));
@@ -1164,19 +1099,20 @@ impl<'c> Legacy<'_, '_, 'c> {
         }
         if name.starts_with(b"plugin:") {
             let Some(slash) = strings::last_index_of_char(name, b'/') else {
-                return Err(plugin_invalid(name, &context.path));
+                let importer = context.path[..].into();
+                return Err(ConfigError::PluginInvalid(name.into(), importer));
             };
             let (plugin_name, config_name) = (&name[b"plugin:".len()..slash], &name[slash + 1..]);
             if is_file_path(plugin_name) {
-                return Err(referenced(b"'extends' cannot use a file path for plugins."));
+                return Err(referenced(ConfigError::PathInExtends));
             }
             let used = self.plugin(plugin_name, context);
             let at = match used.plugin {
                 Ok(at) => at,
-                Err(thrown) if thrown.has_template => {
-                    return Err(ConfigError::new(&[&thrown.message]));
+                Err(error @ ConfigError::LegacyPluginNotLoaded(..)) => {
+                    return Err(referenced(error));
                 }
-                Err(thrown) => return Err(referenced(&thrown.message)),
+                Err(has_template) => return Err(has_template),
             };
             let what = [b"plugin:", &used.id[..], b"/", config_name].concat();
             let answer = self.answer(at);
@@ -1188,12 +1124,12 @@ impl<'c> Legacy<'_, '_, 'c> {
             );
             if let Some(config) = answer.and_then(|it| it.get(b"configs")?.get(config_name)) {
                 let mut config = config.clone();
-                validate_schema(&config, &inner).map_err(|it| referenced(&it.message))?;
+                validate_schema(&config, &inner).map_err(referenced)?;
                 return self.object_data(&mut config, &inner);
             }
             return match presets::find(&what).filter(|_| is_built_in) {
                 Some(objects) => self.preset(objects, &inner),
-                None => Err(config_missing(name, &context.path)),
+                None => Err(missing(&context.path)),
             };
         }
         // The request has to be spelled the way `extend` in evaluate-eslintrc.js stores it. Keep the two in sync.
@@ -1205,9 +1141,9 @@ impl<'c> Legacy<'_, '_, 'c> {
             normalize_package_name(name, b"eslint-config")
         };
         let loaded = (self.load)(LegacyKind::Config, &request, &context.path, context.entry);
-        let mut loaded = loaded.map_err(|failure| match failure.is_missing {
-            true => config_missing(name, &context.path),
-            false => referenced(&failure.message),
+        let mut loaded = loaded.map_err(|failure| match failure {
+            LegacyFailure::Missing(_) => missing(&context.path),
+            failure => referenced(ConfigError::ExtendedConfigNotLoaded(failure)),
         })?;
         let file = loaded.get(b"path").and_then(Json::as_str);
         let inner = inner(
@@ -1215,7 +1151,7 @@ impl<'c> Legacy<'_, '_, 'c> {
             &request,
         );
         let mut config = take(&mut loaded, b"config").unwrap_or(Json::Null);
-        validate_schema(&config, &inner).map_err(|it| referenced(&it.message))?;
+        validate_schema(&config, &inner).map_err(referenced)?;
         self.object_data(&mut config, &inner)
     }
 
@@ -1417,6 +1353,7 @@ impl<'c> Legacy<'_, '_, 'c> {
         let major = self.options.eslint_major;
         for element in elements {
             let name = &element.name[..];
+            let in_element = |error| ConfigError::InElement(name.into(), Box::new(error));
             for (id, _) in element
                 .env
                 .as_ref()
@@ -1426,12 +1363,7 @@ impl<'c> Legacy<'_, '_, 'c> {
                 if self.member(named, b"environments", id).is_none()
                     && !eslint8::has_environment(id)
                 {
-                    return Err(ConfigError::new(&[
-                        name,
-                        b":\n\tEnvironment key \"",
-                        id,
-                        b"\" is unknown\n",
-                    ]));
+                    return Err(in_element(ConfigError::UnknownEnvironment(id[..].into())));
                 }
             }
             for (id, value) in element
@@ -1441,29 +1373,20 @@ impl<'c> Legacy<'_, '_, 'c> {
                 .unwrap_or_default()
             {
                 if Global::from_config_value(value).is_none() {
-                    let mut value_text = Vec::new();
-                    write_js_string(&mut value_text, value);
-                    return Err(ConfigError::new(&[
-                        b"ESLint configuration of global '",
-                        id,
-                        b"' in ",
-                        name,
-                        b" is invalid:\n'",
-                        &value_text,
-                        b"' is not a valid configuration for a global (use 'readonly', 'writable', or 'off')",
-                    ]));
+                    return Err(ConfigError::InvalidGlobal {
+                        id: id[..].into(),
+                        element: name.into(),
+                        value: value.clone(),
+                    });
                 }
             }
             if let Some(processor) = element.processor.as_deref().filter(|it| !it.is_empty())
                 && self.member(named, b"processors", processor).is_none()
             {
-                return Err(ConfigError::new(&[
-                    b"ESLint configuration of processor in '",
-                    name,
-                    b"' is invalid: '",
-                    processor,
-                    b"' was not found.",
-                ]));
+                return Err(ConfigError::UnknownProcessor {
+                    processor: processor.into(),
+                    element: name.into(),
+                });
             }
             for (id, value) in element
                 .rules
@@ -1476,8 +1399,7 @@ impl<'c> Legacy<'_, '_, 'c> {
                     Some(_) => Definition::Missing,
                     None => definition_of(id, &has_plugin, &self.reader.js_plugins, major),
                 };
-                validate_rule(id, value, definition, major)
-                    .map_err(|message| ConfigError::new(&[name, b":\n\t", &message]))?;
+                validate_rule(id, value, definition, major).map_err(in_element)?;
             }
         }
         Ok(())
@@ -1599,13 +1521,6 @@ impl<'c> Legacy<'_, '_, 'c> {
         let mut own: Vec<(&[u8], Json)> = Vec::new();
         if let Some(parser) = &element.parser {
             language_options.push((b"parser", parser.name.clone()));
-            let (location, error) = match &parser.location {
-                Ok(location) => (location.clone().unwrap_or(Json::Null), Json::Null),
-                Err(error) => (Json::Null, text(error)),
-            };
-            own.push((b"parserError", error));
-            // Set it even if there's none, so an earlier element's `$parser` no longer applies.
-            flat.push((b"$parser", location));
         }
         let mut error = None;
         if let Some(uses) = &element.plugins {
@@ -1615,7 +1530,7 @@ impl<'c> Legacy<'_, '_, 'c> {
                 let answer = match &used.plugin {
                     Ok(at) => self.answer(*at),
                     Err(thrown) => {
-                        error.get_or_insert_with(|| thrown.message.clone());
+                        error.get_or_insert_with(|| thrown.clone());
                         None
                     }
                 };
@@ -1690,6 +1605,9 @@ impl<'c> Legacy<'_, '_, 'c> {
             pattern.is_universal = false;
         }
         read.rules = settings;
+        // Set it even if there's none, so an earlier element's `$parser` no longer applies.
+        read.parser_location =
+            (element.parser.take()).map(|it| Ok(it.location?.unwrap_or(Json::Null)));
         read.settings = (element.settings.take()).and_then(super::ConfigObject::settings_of);
         if error.is_some() {
             read.error = error;
@@ -1729,11 +1647,11 @@ impl<'c> Legacy<'_, '_, 'c> {
                     };
                     let criteria = [&earlier.criteria[..], &later.criteria].concat();
                     let mut read = self.object(Json::Object(Vec::new()), &criteria, base_path)?;
-                    read.error = Some(plugin_conflict(
-                        &used.id,
+                    read.error = Some(ConfigError::PluginConflict(
+                        used.id[..].into(),
                         [
-                            (&file[..], &used.importer[..]),
-                            (&other_file[..], &other.importer[..]),
+                            (file[..].into(), used.importer[..].into()),
+                            (other_file.into(), other.importer[..].into()),
                         ],
                     ));
                     self.reader.objects.push(read);
@@ -1920,7 +1838,42 @@ pub struct Eslint8 {
     parser_options: Json,
     is_espree: bool,
     /// [`Eslint8::edition`] without comments.
-    edition: Result<u32, Vec<u8>>,
+    edition: Result<u32, InvalidParserOptions>,
+}
+
+/// What espree throws about `parserOptions`.
+#[derive(Clone, Debug)]
+pub(crate) enum InvalidParserOptions {
+    TypeOfEcmaVersion(Json),
+    EcmaVersion,
+    SourceType,
+    AllowReservedAfterEs3,
+    TypeOfAllowReserved,
+    ModuleBeforeEs2015,
+}
+
+impl InvalidParserOptions {
+    pub(crate) fn message(&self) -> Vec<u8> {
+        let parts: &[&[u8]] = match self {
+            Self::TypeOfEcmaVersion(value) => &[
+                b"ecmaVersion must be a number or \"latest\". Received value of type ",
+                type_of(value),
+                b" instead.",
+            ],
+            Self::EcmaVersion => &[b"Invalid ecmaVersion."],
+            Self::SourceType => &[b"Invalid sourceType."],
+            Self::AllowReservedAfterEs3 => {
+                &[b"`allowReserved` is only supported when ecmaVersion is 3"]
+            }
+            Self::TypeOfAllowReserved => {
+                &[b"`allowReserved`, when present, must be `true` or `false`"]
+            }
+            Self::ModuleBeforeEs2015 => &[
+                b"sourceType 'module' is not supported when ecmaVersion < 2015. Consider adding `{ ecmaVersion: 2015 }` to the parser options.",
+            ],
+        };
+        parts.concat()
+    }
 }
 
 /// `typeof value`
@@ -1933,20 +1886,13 @@ fn type_of(value: &Json) -> &'static [u8] {
     }
 }
 
-/// espree 9's `normalizeOptions`: the `ecmaVersion` passed to acorn, which is 3 or 5 to 15. `Err` holds what it throws.
-fn edition_of(options: &Json) -> Result<u32, Vec<u8>> {
+/// espree 9's `normalizeOptions`: the `ecmaVersion` passed to acorn, which is 3 or 5 to 15.
+fn edition_of(options: &Json) -> Result<u32, InvalidParserOptions> {
     let version = match options.get(b"ecmaVersion") {
         None => 5.0,
         Some(Json::Number(version)) => *version,
         Some(Json::String(version)) if version == b"latest" => 15.0,
-        Some(other) => {
-            return Err([
-                b"ecmaVersion must be a number or \"latest\". Received value of type ",
-                type_of(other),
-                b" instead.",
-            ]
-            .concat());
-        }
+        Some(other) => return Err(InvalidParserOptions::TypeOfEcmaVersion(other.clone())),
     };
     let version = if version >= 2015.0 {
         version - 2009.0
@@ -1954,24 +1900,24 @@ fn edition_of(options: &Json) -> Result<u32, Vec<u8>> {
         version
     };
     let Some(version) = (3..=15u32).find(|it| *it != 4 && f64::from(*it) == version) else {
-        return Err(b"Invalid ecmaVersion.".to_vec());
+        return Err(InvalidParserOptions::EcmaVersion);
     };
     let source_type = options.get(b"sourceType").map(Json::as_str);
     if !matches!(
         source_type,
         None | Some(Some(b"script" | b"module" | b"commonjs"))
     ) {
-        return Err(b"Invalid sourceType.".to_vec());
+        return Err(InvalidParserOptions::SourceType);
     }
     let allows_reserved = options.get(b"allowReserved");
     if version != 3 && allows_reserved.is_some_and(Json::is_truthy) {
-        return Err(b"`allowReserved` is only supported when ecmaVersion is 3".to_vec());
+        return Err(InvalidParserOptions::AllowReservedAfterEs3);
     }
     if allows_reserved.is_some_and(|it| it.as_bool().is_none()) {
-        return Err(b"`allowReserved`, when present, must be `true` or `false`".to_vec());
+        return Err(InvalidParserOptions::TypeOfAllowReserved);
     }
     if matches!(source_type, Some(Some(b"module"))) && version < 6 {
-        return Err(b"sourceType 'module' is not supported when ecmaVersion < 2015. Consider adding `{ ecmaVersion: 2015 }` to the parser options.".to_vec());
+        return Err(InvalidParserOptions::ModuleBeforeEs2015);
     }
     Ok(version)
 }
@@ -2038,8 +1984,7 @@ impl Eslint8 {
     }
 
     /// The `ecmaVersion` that acorn uses for a file whose `/* eslint-env */` comments list `in_file`: 3, or 5 to 15.
-    /// `Err` holds what espree throws about `parserOptions` before it parses anything.
-    pub(crate) fn edition(&self, in_file: &[&[u8]]) -> Result<u32, Vec<u8>> {
+    pub(crate) fn edition(&self, in_file: &[&[u8]]) -> Result<u32, InvalidParserOptions> {
         match in_file {
             [] => self.edition.clone(),
             in_file => edition_of(&self.resolve_parser_options(in_file)),
@@ -2092,13 +2037,13 @@ impl Eslint8 {
     }
 
     /// Returns the setting that `/* eslint id: value */` gives the rule: the severity and all its options, regardless
-    /// of the config files. `js` is the rule, if it belongs to a JavaScript plugin. `Err` holds ESLint's message.
+    /// of the config files. `js` is the rule, if it belongs to a JavaScript plugin.
     pub(crate) fn inline_setting(
         &self,
         id: &[u8],
         value: &Json,
         js: Option<&js_plugin::Rule>,
-    ) -> Result<Vec<Json>, Vec<u8>> {
+    ) -> Result<Vec<Json>, ConfigError> {
         let mut value = value.clone();
         if let Some(major) = self.typescript_eslint {
             migrate_setting_to_v8(major, id, &mut value);
@@ -2150,10 +2095,14 @@ impl ResolvedConfig {
 /// Does what `_verifyWithoutProcessors` in ESLint's `Linter` does with a file's merged config before it parses. An
 /// environment sets the ECMAScript version and defines variables, and the config's own settings override that. `Err`
 /// means the file's parser couldn't be loaded.
-pub(super) fn resolve(language_options: &mut Json, major: u8) -> Result<Eslint8, Vec<u8>> {
+pub(super) fn resolve(
+    language_options: &mut Json,
+    parser: Option<&Result<Json, ConfigError>>,
+    major: u8,
+) -> Result<Eslint8, ConfigError> {
     let own = take(language_options, OWN).unwrap_or(Json::Null);
-    if let Some(error) = own.get(b"parserError").and_then(Json::as_str) {
-        return Err(error.to_vec());
+    if let Some(Err(error)) = parser {
+        return Err(error.clone());
     }
     let env = language_options.get(b"$env").and_then(Json::as_object);
     let ids = own.get(b"plugins").and_then(Json::as_array);

@@ -12,6 +12,7 @@
 mod parse;
 mod tree;
 
+use bun_lint::language::InvalidLanguageOptions;
 use bun_lint::languages::{Configured, Language, LineBreaks, Parsed, Rejection, SyntaxError};
 use bun_lint::options::Json as Value;
 use bun_lint::rule::Plugin;
@@ -63,14 +64,14 @@ impl Language for Json {
             b"json5" => Mode::Json5,
             _ => Mode::Json,
         };
-        let invalid = |message: &str| Err(Rejection::Invalid(message.into()));
+        let invalid = |why| Err(Rejection::Invalid(why));
         let allows_trailing_commas = match options.get(b"allowTrailingCommas") {
             None => false,
             Some(Value::Bool(_)) if mode != Mode::Jsonc => {
-                return invalid("allowTrailingCommas option is only available in JSONC.");
+                return invalid(InvalidLanguageOptions::AllowTrailingCommasOutsideJsonc);
             }
             Some(Value::Bool(allows)) => *allows,
-            Some(_) => return invalid("allowTrailingCommas must be a boolean if provided."),
+            Some(_) => return invalid(InvalidLanguageOptions::AllowTrailingCommas),
         };
         Ok(std::sync::Arc::new(Options {
             mode,

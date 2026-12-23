@@ -212,10 +212,7 @@ fn configuration_case(registry: &Registry, case: &Json) -> Json {
                         (b"path", Json::String(path)),
                         (b"config", config),
                     ])),
-                    _ => Err(LegacyFailure {
-                        message: [&b"There is no "[..], &path].concat(),
-                        is_missing: true,
-                    }),
+                    _ => Err(LegacyFailure::Missing(path)),
                 }
             },
             &mut |_, _| Err(js_plugin::PluginError::NotFound(Vec::new())),
@@ -224,7 +221,7 @@ fn configuration_case(registry: &Registry, case: &Json) -> Json {
     };
     let config = match config {
         Ok(config) => config,
-        Err(error) => return object(vec![(b"error", Json::String(error.message))]),
+        Err(error) => return object(vec![(b"error", Json::String(error.message()))]),
     };
     let status = |file: &[u8]| match config.get(registry, file) {
         FileConfig::External => Json::String(b"external".to_vec()),

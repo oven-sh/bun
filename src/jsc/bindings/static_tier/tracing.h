@@ -1289,6 +1289,7 @@ OUTLINE void collect(u32 reason) {
   INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason);
   if (UNLIKELY(ceiling_bytes | is_pressed)) stay_below_ceiling(before * PAGE);
   if (program.piece_count && !has_finished) clear_dead_pieces();
+  if (STRESSING && stress.seed > 1 && is_connected() && !has_finished && !stress.below(16 + collections / 4)) collect_engine_too();
   if (UNLIKELY(is_pressed)) end_pressure();
   else if (UNLIKELY(has_lasting_room) && marked_bytes > 16 << 20) check_memory(0);
   else if (program.has_system && !is_launching) watch_memory();

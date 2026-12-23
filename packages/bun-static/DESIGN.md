@@ -839,7 +839,7 @@ Parsed data and short slices are made for speed at first. While a heap of more t
 
 ### Twins
 
-A long string that crosses from the engine would be in both heaps. If a copy would take more than a 16th of the memory that is left, the two share their pages instead (`twins.h`): the characters move to shared memory in steps of 2 MB, and that is mapped both at the engine's address and into a cell. The cell keeps the engine's string alive. When it is freed, malloc gets private pages again. The system counts such pages twice in the RSS, but once against a limit. There are no twins with a sanitizer, with fences, or where `mremap` is refused.
+A long string that crosses from the engine would be in both heaps. If a copy would take more than a 16th of the memory that is left, the two share their pages instead (`twins.h`): the characters move to shared memory in steps of 2 MB, and that is mapped both at the engine's address and into a cell. The cell keeps the engine's string alive. When it is freed, malloc gets private pages again. The system counts such pages twice in the RSS, but once against a limit. There are no twins with a sanitizer, with fences, or where `mremap` is refused. A step that fails makes a copy, and no new ones are made in a process with 32,768 mappings.
 
 By the same measure, other long texts are not there twice:
 

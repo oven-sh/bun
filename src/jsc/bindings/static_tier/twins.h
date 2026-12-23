@@ -3,12 +3,12 @@
 
 struct Twins {
   // Each splits two mappings, and a process only gets so many.
-  static constexpr u64 MOST = 4096, STEP = 2 << 20;
+  static constexpr u64 MOST = 4096, MOST_MAPPINGS = 1 << 15, STEP = 2 << 20;
   // The characters in the cell are as far into a page as the engine's. Whole pages are shared, from "head" on.
   struct Twin {
     String text;
     P cell, data;
-    u64 head, size;
+    u64 head, size, earlier_forks;
     P theirs(void) const { return characters_of(text); }
   };
   // By the engine's address, and that by the first page of the cell.
@@ -17,20 +17,34 @@ struct Twins {
   // Freeing one may run the code of an addon, so that waits for the engine's stack.
   WTF::Vector<String> spent;
   B is_refused = false;
+  u64 attempts = 0, mappings = 0;
+  // A child may have the same pages.
+  static inline std::atomic<u64> forks;
 
   static P map(P at, u64 size, int sharing) { return (P)mmap(at, size, PROT_READ | PROT_WRITE, sharing | MAP_ANONYMOUS | MAP_NORESERVE | (at ? MAP_FIXED : 0), -1, 0); }
-  static void make_blank(P at, u64 size) {
-    if (map(at, size, MAP_PRIVATE) != at) die("out of memory");
-    madvise(at, size, MADV_NOHUGEPAGE);
-  }
+  static B make_blank(P at, u64 size) { return map(at, size, MAP_PRIVATE) == at && (madvise(at, size, MADV_NOHUGEPAGE), true); }
   // Each step leaves the engine's characters as they are, since another thread may be reading them.
-  static void replace(P at, P pages, u64 moved, u64 size) { if (mremap(pages, moved, size, MREMAP_MAYMOVE | MREMAP_FIXED, at) != at) die("out of memory"); }
+  static B replace(P at, P pages, u64 moved, u64 size) {
+    if (mremap(pages, moved, size, MREMAP_MAYMOVE | MREMAP_FIXED, at) == at) return true;
+    // An old kernel leaves a gap if it fails.
+    if (madvise(at, size, MADV_NORMAL) && errno == ENOMEM) make_blank(at, size) ? (void)memcpy(at, pages, size) : die("out of memory");
+    return false;
+  }
+  // Those that a twin has split do not always join again.
+  static u64 count_mappings(void) {
+    char lines[4096];
+    int file = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    u64 count = 0;
+    for (ssize_t size; (size = read(file, lines, sizeof lines)) > 0;) count += std::count(lines, lines + size, '\n');
+    return file < 0 ? MOST_MAPPINGS : (close(file), count);
+  }
   // A sandbox may lack some of this.
   Twins() {
     u64 page = getpagesize();
     P trial = map(0, 2 * page, MAP_SHARED);
     is_refused = trial == MAP_FAILED || mremap(trial, 0, page, MREMAP_MAYMOVE | MREMAP_FIXED, trial + page) != trial + page || (*(volatile char*)trial = 1, !((volatile char*)trial)[page]);
     if (trial != MAP_FAILED) munmap(trial, 2 * page);
+    pthread_atfork([] { forks++; }, nullptr, nullptr);
   }
   // The last one that has any of these bytes.
   Twin* at(P from, u64 bytes) {
@@ -39,35 +53,42 @@ struct Twins {
   }
   P add(const String& text) {
     P theirs = characters_of(text);
-    u64 bytes = text.sizeInBytes(), page = getpagesize(), wide = !text.is8Bit(), length = text.length() + (page >> wide);
+    u64 bytes = text.sizeInBytes(), page = STRESSING && stress.seed % 4 == 3 ? MAX_SYSTEM_PAGE : getpagesize(), wide = !text.is8Bit(), length = text.length() + (page >> wide);
     if (Twin* twin = at(theirs, bytes)) {
       B is_part = theirs >= twin->theirs() && theirs + bytes <= twin->theirs() + twin->text.sizeInBytes() && text.is8Bit() == twin->text.is8Bit();
       return is_part && PAGE_OF(twin->cell)->used != EVICTABLE ? str_view(twin->cell, twin->data + (theirs - twin->theirs()), text.length()) : 0;
     }
     // Other memory could be that of a file.
-    if (is_refused || all.size() >= MOST || length >= MAX_LENGTH || (u64)theirs & wide || !mi_is_in_heap_region(theirs)) return 0;
+    if (is_refused || all.size() >= MOST || length >= MAX_LENGTH || bytes < 2 * page || (u64)theirs & wide || !mi_is_in_heap_region(theirs) || !keeps_characters(text)) return 0;
+    if (++attempts % 2048 == 0) mappings = count_mappings();
+    if (mappings >= MOST_MAPPINGS) return 0;
     u64 head = -(u64)theirs % page, size = (bytes - head) & -page;
     P pages = map(0, size, MAP_SHARED);
     if (pages == MAP_FAILED) return 0;
     P cell = long_string(length, wide), data = DATA(cell) + ((u64)theirs - (u64)DATA(cell)) % page;
-    memset(DATA(cell), 0, page), memset(DATA(cell) + bytes, 0, page), replace(data + head, pages, size, size);
+    memset(DATA(cell), 0, page), memset(DATA(cell) + bytes, 0, page);
+    if (!replace(data + head, pages, size, size)) return munmap(pages, size), str_view(cell, (P)memcpy(data, theirs, bytes), text.length());
     memcpy(data, theirs, head), memcpy(data + head + size, theirs + head + size, bytes - head - size);
+    // A step that fails has made a copy.
     for (u64 n = head, count; (count = std::min(STEP, head + size - n)); n += count) memcpy(data + n, theirs + n, count), replace(theirs + n, data + n, 0, count);
-    all.emplace(theirs, Twin { text, cell, data, head, size }), addresses.add((u64)cell / PAGE, theirs), Natives::Memory::sharedBytes += size;
+    all.emplace(theirs, Twin { text, cell, data, head, size, forks }), addresses.add((u64)cell / PAGE, theirs), Natives::Memory::sharedBytes += size;
     return str_view(cell, data, text.length());
   }
   // The allocator gets back memory like that which it gave.
   void remove(P address) {
-    auto [text, cell, data, head, size] = std::move(all.extract(address).mapped());
+    auto [text, cell, data, head, size, earlier_forks] = std::move(all.extract(address).mapped());
     P theirs = address + head, ours = data + head;
-    if (is_last_owner(text)) make_blank(theirs, size);
-    else {
-      P pages = map(0, size, MAP_PRIVATE);
-      if (pages == MAP_FAILED) die("out of memory");
-      for (u64 n = 0, count; (count = std::min(STEP, size - n)); n += count) memcpy(pages + n, ours + n, count), replace(theirs + n, pages + n, count, count), madvise(ours + n, count, MADV_REMOVE);
+    u64 done = is_last_owner(text) && make_blank(theirs, size) ? size : 0;
+    if (P pages = done ? (P)MAP_FAILED : map(0, size, MAP_PRIVATE); pages != MAP_FAILED) {
+      for (u64 count; (count = std::min(STEP, size - done)) && replace(theirs + done, (P)memcpy(pages + done, ours + done, count), count, count); done += count)
+        if (forks == earlier_forks) madvise(ours + done, count, MADV_REMOVE);
+      if (done < size) munmap(pages + done, size - done);
     }
-    make_blank(ours, size), Natives::Memory::sharedBytes -= size;
-    if (text.impl()->isExternal() || text.impl()->isSubString()) spent.append(WTF::move(text));
+    if (!make_blank(ours, size) && (munmap(ours, size), !make_blank(ours, size))) die("out of memory");
+    Natives::Memory::sharedBytes -= done;
+    // Without mappings to spare, it never gets them back.
+    if (done < size) text.impl()->ref();
+    else if (text.impl()->isExternal() || text.impl()->isSubString() || text.impl()->isAtom()) spent.append(WTF::move(text));
   }
 };
 RARE void free_spent_texts(void) { std::exchange(twins->spent, {}); }

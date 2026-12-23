@@ -44,11 +44,18 @@ RARE B has_memory_for(i64 bytes) {
   auto level = Natives::Memory::measure(bytes);
   return !level.reserve || level.left - bytes > level.reserve || level.left < 0;
 }
+// Bun's event loop would have started the thread that gives back what malloc has freed. One call of the engine can free much.
+RARE void need_scavenger(void) {
+  NO_ROOT B has_it;
+  if (program.has_system && !is_launching && !std::exchange(has_it, true) && mi_on_thread_idle_start()) mi_on_thread_idle_end();
+}
 RARE B is_much_memory(i64 bytes) {
   if (is_prebuilding || has_finished) return false;
   if (STRESSING && stress.seed) return stress.below(2);
   if ((asked_bytes += bytes) > i64_max(known_level.left / 16, 2 << 20)) known_level = Natives::Memory::measure(bytes), asked_bytes = 0;
-  return known_level.reserve && known_level.left > -known_level.reserve && known_level.left < i64_max(16 * bytes, 2 * known_level.reserve);
+  B is_short = known_level.reserve && known_level.left > -known_level.reserve && known_level.left < i64_max(16 * bytes, 2 * known_level.reserve);
+  if (is_short && is_connected()) need_scavenger();
+  return is_short;
 }
 // For a long text that grows. Room takes no memory until it is used, so it gets enough not to move again.
 RARE u64 lasting_room(u64 length, u64 wide, u64 room) {
@@ -77,12 +84,16 @@ RARE void collect_engine(void) {
   auto level = give_back(0);
   is_engine_pressed = level.left < level.reserve, pressure_bar = i64_min(level.reserve, bar_below(level));
 }
-// After the collection.
-RARE void end_pressure(void) {
+// After a collection of the program's heap.
+RARE void collect_engine_too(void) {
   // A message that is being read may point at the engine's bytes.
   NO_ROOT u64 last_turn;
-  if (is_engine_pressed && !is_relieving_both && (u64)__builtin_frame_address(0) < HEAP && BRIDGE.taken == BRIDGE.incoming.size() && std::exchange(last_turn, BRIDGE.turns) != BRIDGE.turns)
+  if (!is_relieving_both && (u64)__builtin_frame_address(0) < HEAP && BRIDGE.taken == BRIDGE.incoming.size() && std::exchange(last_turn, BRIDGE.turns) != BRIDGE.turns)
     switchStack(&programStack, engineStack, [] { return collect_engine(), programStack; });
+}
+// After the collection.
+RARE void end_pressure(void) {
+  if (is_engine_pressed) collect_engine_too();
   rest_tracing(), Bun__StaticCodec__freeSpare(), mi_on_thread_idle();
   auto level = give_back(0);
   is_pressed = false, pressure_bar = i64_min(level.reserve, bar_below(level)), plan_check(level.left);

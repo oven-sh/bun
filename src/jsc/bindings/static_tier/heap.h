@@ -329,11 +329,11 @@ constexpr i64 FIRST_CHECK = 16 << 20;
 NO_ROOT i64 fresh_bytes;
 // Whether memory is so short that a full collection is due, whether one of the engine is, and whether that is under way.
 NO_ROOT B is_pressed, is_engine_pressed, is_relieving_both;
-RARE void check_memory(i64 coming), expect_memory(i64 coming), relieve_both(void), collect_engine(void), park_hosts(void), copy_for_good(P to, P from, u64 bytes);
+RARE void check_memory(i64 coming), expect_memory(i64 coming), relieve_both(void), collect_engine(void), collect_engine_too(void), need_scavenger(void), park_hosts(void), copy_for_good(P to, P from, u64 bytes);
 RARE B has_memory_for(i64 bytes), is_much_memory(i64 bytes);
 RARE u64 lasting_room(u64 length, u64 wide, u64 room);
 // Whether it is worth some time not to have so many bytes twice.
-INLINE B is_much(u64 bytes) { return UNLIKELY(bytes >= 256 << 10) && is_much_memory(bytes); }
+INLINE B is_much(u64 bytes) { return UNLIKELY(bytes >= (STRESSING ? 40 : 256) << 10) && is_much_memory(bytes); }
 // See twins.h.
 NO_ROOT struct Twins* twins;
 RARE void end_twin(u64 page), free_spent_texts(void);

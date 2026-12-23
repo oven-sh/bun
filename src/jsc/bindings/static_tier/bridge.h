@@ -179,9 +179,15 @@ static P str_of(StringView text) {
   return s;
 }
 INLINE P characters_of(const String& text) { return text.is8Bit() ? (P)text.span8().data() : (P)text.span16().data(); }
+// Some only point at memory that is not theirs.
+static B keeps_characters(const String& text) {
+  auto* impl = text.impl();
+  if (impl->isSubString()) return keeps_characters(*(StringImpl**)((P)impl + StringImpl::headerSize<StringImpl*>()));
+  return impl->bufferOwnership() != StringImpl::BufferInternal || (u64)(characters_of(text) - (P)impl) <= sizeof *impl;
+}
 INLINE B is_last_owner(const String& text) {
   auto& impl = *text.impl();
-  return impl.hasOneRef() && !impl.isExternal() && !impl.isSubString() && !impl.isAtom();
+  return impl.hasOneRef() && !impl.isExternal() && !impl.isSubString() && !impl.isAtom() && keeps_characters(text);
 }
 // Of what a native has made. Nothing may read that afterwards.
 RARE P str_of_spent(String&& given) {
@@ -1148,8 +1154,7 @@ BINDING(connect) {
     return found == PART(Inherited) ? JSValue() : found;
   };
   isOrdinary = [](JSObject* o) { return call_part(PART(IsOrdinary), { o }).isTrue(); };
-  // Bun's event loop would have started the thread that gives back what malloc has freed. One call can free much.
-  if (program.has_system && !is_launching && mi_on_thread_idle_start()) mi_on_thread_idle_end();
+  if (program.has_system && is_much(2 * (state.used_pages * PAGE + state.outside_bytes))) need_scavenger();
   return BRIDGE.realm = realm, JSC::jsUndefined();
 }
 // Serves the request that the engine was started for, and returns when the program's top level has ended.

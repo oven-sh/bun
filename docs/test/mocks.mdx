@@ -750,7 +750,9 @@ Call `mock.restore()` in an `afterEach` block, or in your test preload script, i
 
 ### Cleanup After Each Test File
 
-When a test file ends, Bun restores any spies that are still active and clears every mock's recorded calls. Return values and implementations set with `mockReturnValue()`, `mockImplementation()` and similar methods stay until you reset the mock. A mock in a module that several test files import keeps them from one file to the next.
+When a test file ends, Bun restores any spies that are still active and clears every mock's recorded calls. If your code has put something else in a spy's place, Bun leaves it there. A spy that a module still holds calls the original function again.
+
+On other mocks, return values and implementations set with `mockReturnValue()`, `mockImplementation()` and similar methods stay until you reset the mock. A mock in a module that several test files import keeps them from one file to the next.
 
 Spies and mocks made in a `--preload` script, or in one of its `beforeAll()` hooks, aren't restored or cleared. They stay the same for every test file.
 

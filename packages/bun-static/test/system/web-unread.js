@@ -3,21 +3,6 @@ import { once } from "node:events";
 import net from "node:net";
 import { checkpoint, log } from "./common.js";
 
-if (process.env.ECHO) {
-  const body = new ReadableStream({ pull: controller => controller.enqueue(new Uint8Array(2 ** 16)) });
-  globalThis.response = await fetch(process.env.ECHO, { method: "POST", body });
-  await once(process, "beforeExit");
-  process.exit();
-}
-const echo = net.createServer(socket => {
-  socket.write("HTTP/1.1 200 OK\r\n\r\n");
-  socket.on("error", () => {}).pipe(socket);
-});
-await once(echo.listen(0, "127.0.0.1"), "listening");
-const env = { ...process.env, ECHO: `http://127.0.0.1:${echo.address().port}/` };
-log("stalled", await Bun.spawn([process.execPath, process.argv[1]], { env, timeout: 3e4 }).exited);
-echo.close();
-
 let closed;
 const server = net.createServer(socket => {
   closed = new Promise(resolve => socket.on("error", () => {}).on("close", resolve));

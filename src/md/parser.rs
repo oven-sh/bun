@@ -18,6 +18,8 @@ pub(crate) const MARK_HIDES: u8 = 1 << 3;
 /// One of `Extensions::span_bytes`.
 pub(crate) const MARK_EXTENSION: u8 = 1 << 4;
 pub(crate) const MARK_OTHER: u8 = 1 << 5;
+/// `\n`: it joins the lines of a block.
+pub(crate) const MARK_LINE_END: u8 = 1 << 6;
 use bun_core::StackCheck;
 
 use super::helpers;
@@ -111,7 +113,10 @@ pub(crate) struct Parser<'a> {
     pub(crate) ref_def_labels: bun_collections::StringSet,
 
     // State
-    pub(crate) last_line_has_list_loosening_effect: bool,
+    // `NO_BLANK_LINE`, or the lowest index in `containers` of a list that the empty line before this one can make loose.
+    pub(crate) blank_line_in_list: u32,
+    // How many of the open containers the last blank line has the marker or the indentation of.
+    pub(crate) blank_line_marks: u32,
     pub(crate) last_list_item_starts_with_two_blank_lines: bool,
     // The last of `blocks` is the opener of a list item.
     pub(crate) last_header_opens_list_item: bool,
@@ -139,6 +144,9 @@ pub(crate) struct Parser<'a> {
     // The labels of the footnotes that are defined, normalized.
     pub(crate) footnote_labels: bun_collections::StringSet,
 }
+
+/// `Parser::blank_line_in_list` when the line before is not an empty line in a list item.
+pub(crate) const NO_BLANK_LINE: u32 = u32::MAX;
 
 #[derive(Default)]
 pub(crate) struct SourceTracking {
@@ -297,7 +305,8 @@ impl<'a> Parser<'a> {
             table_alignments: [Align::Default; TABLE_MAXCOLCOUNT as usize],
             ref_defs: Vec::new(),
             ref_def_labels: bun_collections::StringSet::new(),
-            last_line_has_list_loosening_effect: false,
+            blank_line_in_list: NO_BLANK_LINE,
+            blank_line_marks: 0,
             last_list_item_starts_with_two_blank_lines: false,
             last_header_opens_list_item: false,
             last_line_is_only_a_task_mark: false,
@@ -333,6 +342,7 @@ impl<'a> Parser<'a> {
         for c in [b'\\', b'&', b'!', 0, b'\n'] {
             map[c as usize] = MARK_OTHER;
         }
+        map[b'\n' as usize] |= MARK_LINE_END;
         map[b'*' as usize] = MARK_DELIMITER;
         map[b'_' as usize] = MARK_DELIMITER;
         map[b'`' as usize] = MARK_HIDES;

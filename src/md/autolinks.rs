@@ -31,17 +31,7 @@ pub(crate) fn is_emph_boundary_resolved(
             if !check_left_boundary(content, al.beg, false) {
                 // Left boundary failed strict check, emphasis char caused the relaxed match.
                 // Verify it's actually resolved.
-                let mut found_resolved = false;
-                for d in resolved {
-                    if d.pos < al.beg
-                        && al.beg - 1 < d.pos + d.count
-                        && (d.open_count + d.close_count > 0)
-                    {
-                        found_resolved = true;
-                        break;
-                    }
-                }
-                if !found_resolved {
+                if !is_in_resolved_run(resolved, al.beg - 1) {
                     return false;
                 }
             }
@@ -52,23 +42,51 @@ pub(crate) fn is_emph_boundary_resolved(
         let next = content[al.end];
         if next == b'*' || next == b'_' || next == b'~' {
             if !check_right_boundary(content, al.end, false) {
-                let mut found_resolved = false;
-                for d in resolved {
-                    if d.pos <= al.end
-                        && al.end < d.pos + d.count
-                        && (d.open_count + d.close_count > 0)
-                    {
-                        found_resolved = true;
-                        break;
-                    }
-                }
-                if !found_resolved {
+                if !is_in_resolved_run(resolved, al.end) {
                     return false;
                 }
             }
         }
     }
     true
+}
+
+/// Whether the byte at `pos` is in a delimiter run that is paired.
+fn is_in_resolved_run(resolved: &[EmphDelim], pos: usize) -> bool {
+    let after = resolved.partition_point(|d| d.pos <= pos);
+    resolved[..after]
+        .last()
+        .is_some_and(|d| pos < d.pos + d.count && d.open_count + d.close_count > 0)
+}
+
+/// The first delimiter run in the link that emphasis pairs with one outside of it.
+pub(crate) fn split_pair_in(al: Autolink, resolved: &[EmphDelim]) -> Option<usize> {
+    // The runs in the link that are still open, and how many of their characters are.
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let first = resolved.partition_point(|d| d.pos < al.beg);
+    for d in &resolved[first..] {
+        if d.pos >= al.end {
+            break;
+        }
+        // This run closes all of the open ones before it closes one outside of the link.
+        let first_to_close = open.first().map_or(d.pos, |&(pos, _)| pos);
+        let mut to_close = d.close_count;
+        while to_close > 0 {
+            let Some((_, chars)) = open.last_mut() else {
+                return Some(first_to_close);
+            };
+            let closed = to_close.min(*chars);
+            to_close -= closed;
+            *chars -= closed;
+            if *chars == 0 {
+                open.pop();
+            }
+        }
+        if d.open_count > 0 {
+            open.push((d.pos, d.open_count));
+        }
+    }
+    open.first().map(|&(pos, _)| pos)
 }
 
 #[derive(Copy, Clone)]

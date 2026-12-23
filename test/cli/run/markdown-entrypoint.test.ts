@@ -65,6 +65,10 @@ describe("bun <file.md>", () => {
     expect(await runMd(["> A quote", ">", "> > Nested quote", ""].join("\n"))).toMatchSnapshot();
   });
 
+  test("keeps a code span that goes over a line ending on its line and in its blockquote", async () => {
+    expect(Bun.stripANSI(await runMd("> see `bun\n> run` now\n"))).toBe("│ see bun run now\n");
+  });
+
   test("renders horizontal rules", async () => {
     expect(await runMd(["above", "", "---", "", "below", ""].join("\n"))).toMatchSnapshot();
   });
@@ -232,6 +236,24 @@ describe("bun <file.md>", () => {
     // No escape characters expected
     expect(stdout).not.toContain("\x1b[");
     expect(stdout).toMatchSnapshot();
+    expect(exitCode).toBe(0);
+  });
+
+  test("draws an HTML block in a list item and in a block quote with the indent and the bar of its container", async () => {
+    using dir = tempDir("md-html-block-", {
+      "doc.md": "- para\n  <details>\n  <summary>\n  x\n  </summary>\n- next\n\n> <div>\n",
+    });
+    const env: NodeJS.Dict<string> = { ...bunEnv, NO_COLOR: "1", COLUMNS: "80" };
+    delete env.FORCE_COLOR;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "./doc.md"],
+      env,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, _stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout).toBe("  * para\n    <details>\n    <summary>\n    x\n    </summary>\n  * next\n\n| <div>\n");
     expect(exitCode).toBe(0);
   });
 

@@ -112,6 +112,9 @@ messages! {
     UnclosedInterpolation = "Unclosed interpolation",
     UnclosedString = "Unclosed string",
 
+    // Flow
+    TopLevelAwait = "The flow parser only has top-level await in .mjs files",
+
     // Style sheets
     AtRuleWithoutName = "Expected a name after \"@\"",
     NeitherDeclarationNorRule = "Expected a declaration or a rule",

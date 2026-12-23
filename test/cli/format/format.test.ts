@@ -9057,7 +9057,7 @@ class E {}
     ["babel-ts", "a.js", 'export /* a */ * as b from "c"', 'export /* a */ * as b from "c";'],
     ["espree", "a.js", 'export /* a */ * as b from "c"', 'export * as /* a */ b from "c";'],
     ["meriyah", "a.js", "a = /** @type {B} */ (c);", "a = /** @type {B} */ (c);"],
-    ["espree", "a.js", "a = /** @type {B} */ (c);", "a = /** @type {B} */ c;"],
+    ["typescript", "a.ts", "a = /** @type {B} */ (c);", "a = /** @type {B} */ c;"],
     [
       "typescript",
       "a.js",
@@ -9069,6 +9069,27 @@ class E {}
     const result = await format({ ".prettierrc": config, [name]: `${code}\n` }, [name], { reads: [name] });
     expect(result.files).toEqual({ [name]: `${printed}\n` });
     expect(result.exitCode).toBe(0);
+  });
+
+  // Prettier drops the parentheses, and with them the cast.
+  test.each(["typescript", "oxc-ts", "espree", "flow"])(
+    "`parser: %s` keeps a type cast in JavaScript",
+    async parser => {
+      const code = "a = /** @type {B} */ (c).d;\n";
+      const files = { "a.js": code, "b.jsx": code, "c.mjs": code, "d.cjs": code };
+      expect(await different(files, ["--parser", parser, ...Object.keys(files)])).toEqual([]);
+    },
+  );
+
+  // Prettier prints `(await)(a)();` for the first, which a module can't have.
+  test.each([
+    ["a.js", "await (a)();\n", "", 2],
+    ["a.js", "await (a)();\nvar await;\n", "(await)(a)();\nvar await;\n", 0],
+    ["a.mjs", "await (a)();\n", "await a();\n", 0],
+    ["a.cjs", "await (a)();\n", "(await)(a)();\n", 0],
+  ])("`parser: flow` doesn't take a top-level `await` for a name: %s %j", async (name, stdin, raw, exitCode) => {
+    const result = await format({}, ["--parser", "flow", `--stdin-filepath=${name}`], { stdin });
+    expect(result).toMatchObject({ raw, exitCode });
   });
 
   test("the language of a code block or a script decides on its parser", async () => {
@@ -12355,8 +12376,13 @@ describe.concurrent("line breaks, byte order marks and encodings", () => {
     ],
     [
       "a.cjs",
-      "async function a() {\n  «b  (); <!-- c\n  d  ();»\n}\n",
+      "async function a() {\n  «b  () <!-- c\n  d  ();»\n}\n",
       "async function a() {\n  b(); <!-- c\n  d();\n}\n",
+    ],
+    [
+      "a.cjs",
+      "async function a() {\n  «for await (b of  c);»\n}\n",
+      "async function a() {\n  for await (b of c);\n}\n",
     ],
     [
       "a.js",
@@ -12379,8 +12405,8 @@ describe.concurrent("line breaks, byte order marks and encodings", () => {
 
   // Prettier prints `(await)[(b, c)];`.
   test("a range that is neither a module nor a script by itself is refused", async () => {
-    const stdin = "async function a() {\n  await  [b, c];\n  <!-- d\n  e;\n}\n";
-    const result = await format({}, ["--range-start=23", "--range-end=50", "--stdin-filepath=a.cjs"], { stdin });
+    const stdin = "async function a() {\n  await  [b, c]\n  <!-- d\n  e;\n}\n";
+    const result = await format({}, ["--range-start=23", "--range-end=49", "--stdin-filepath=a.cjs"], { stdin });
     expect(result).toMatchObject({ raw: "", exitCode: 2 });
   });
 

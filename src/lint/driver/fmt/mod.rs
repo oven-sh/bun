@@ -27,11 +27,11 @@ use bun_format::options::{Code, Goal, ParsePart, PartError, ProgramKind, ScriptL
 use bun_format::pragma::BeforeParsing;
 use bun_format::range::ParseRange;
 use bun_format::settled::Verdict;
-use bun_format::syntax_error::SyntaxError;
+use bun_format::syntax_error::{Message, SyntaxError};
 use bun_format::tailwind::Tailwind;
 use bun_format::verify::Program;
 use bun_format::{FormatError, FormatOptions, Scratch};
-use bun_lint::ast::File;
+use bun_lint::ast::{ExprTag, File, Node, Stmt, StmtKind, StmtTag};
 use bun_lint::js_plugin::{HEAVY, Unformatted};
 use bun_lint::json::{Notation, parse_as};
 use bun_lint::language::{LanguageOptions, Parser, ParserChoice, PrettierParser};
@@ -337,6 +337,18 @@ fn grammars(parser: PrettierParser, path: &[u8], text: &[u8]) -> &'static [Gramm
     }
 }
 
+/// `flow-parser` takes this `await` for a name. Where a name fits, Prettier turns `await (a);` into `(await)(a);`.
+fn top_level_await_for_flow<'a>(file: &'a File<'a>) -> Option<SyntaxError> {
+    if file.has_parse_errors() || file.language().parser_choice != ParserChoice::Named {
+        return None;
+    }
+    let is_for_await = |it: &Stmt| matches!(it.kind(), StmtKind::ForOf { is_await: true, .. });
+    let loops = file.stmts_of_kind(StmtTag::ForOf).filter(is_for_await);
+    let mut all = (file.exprs_of_kind(ExprTag::Await).map(Node::Expr)).chain(loops.map(Node::Stmt));
+    let found = all.find(|it| it.enclosing_function().is_none())?;
+    Some(SyntaxError(Message::TopLevelAwait, found.span().start))
+}
+
 /// How a file is parsed and formatted.
 #[derive(Copy, Clone)]
 struct How<'h> {
@@ -387,15 +399,12 @@ impl<'h> How<'h> {
         let dialect = match parser {
             PrettierParser::BabelFlow => Dialect::flow(is_script),
             PrettierParser::Flow => {
-                let gaps = match (parser_choice, self.range, kind) {
-                    (ParserChoice::Named, None, _) => FlowGaps::Rejected,
-                    (ParserChoice::Named, Some(_), _) => FlowGaps::OnlyNewTargetIsRejected,
-                    (_, _, ProgramKind::Module) => FlowGaps::AcceptedAsInModule,
-                    _ => FlowGaps::AcceptedAsInScript,
+                let gaps = match (parser_choice, self.range) {
+                    (ParserChoice::Named, None) => FlowGaps::Rejected,
+                    (ParserChoice::Named, Some(_)) => FlowGaps::OnlyNewTargetIsRejected,
+                    (ParserChoice::Inferred, _) => FlowGaps::Accepted,
                 };
-                let mut dialect = Dialect::flow_parser(self.path, gaps);
-                dialect.script &= !matches!(self.range, Some(ParseRange::WithTopLevelAwait));
-                dialect
+                Dialect::flow_parser(self.path, gaps, is_script)
             }
             _ if is_read_like_oxc => Dialect {
                 ecmascript: options.dialect.ecmascript || is_javascript(self.path),
@@ -957,6 +966,13 @@ fn format(
         }
         false => text,
     };
+    if parser == PrettierParser::Flow
+        && !ends_in(name, b".mjs")
+        && strings::contains(&text, b"await")
+        && let Some(error) = with_file(&first, &text, |file, _, _| top_level_await_for_flow(file))
+    {
+        return Err(Failure::Syntax(syntax_error_at(&text, error)));
+    }
     if !parser.is_flow()
         && !resolved.frontend.omits_final_newline()
         && !scratch.ignores_settled

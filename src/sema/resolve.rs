@@ -754,7 +754,7 @@ impl Dialect {
 
     /// Prettier's `flow`: `flow-parser` itself, which goes by the file's name. `path` is empty if it has none. A script
     /// can have `import` and `export` too.
-    pub fn flow_parser(path: &[u8], gaps: FlowGaps) -> Dialect {
+    pub fn flow_parser(path: &[u8], gaps: FlowGaps, script: bool) -> Dialect {
         let file = match path.is_empty() || path.ends_with(b".flow") {
             true => FlowFile::Declarations,
             false => FlowFile::Code,
@@ -762,7 +762,7 @@ impl Dialect {
         Dialect {
             family: ParserFamily::FlowParser(gaps),
             flow: Some(file),
-            ..Dialect::espree(!path.ends_with(b".mjs"))
+            ..Dialect::espree(script)
         }
     }
 }
@@ -773,9 +773,7 @@ pub enum FlowGaps {
     Rejected,
     /// For a range of a file, which is out of its context. Prettier's tests expect this one error.
     OnlyNewTargetIsRejected,
-    /// `<!--` doesn't start a comment.
-    AcceptedAsInModule,
-    AcceptedAsInScript,
+    Accepted,
 }
 
 /// What `flow-parser` takes a file for.

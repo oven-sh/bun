@@ -25,11 +25,15 @@ fn awaits_at_top_level_of<'a>(range: Span, file: &'a File<'a>) -> bool {
         .any(|it| !range.contains(it.span()))
 }
 
+fn has_html_comment<'a>(range: Span, file: &'a File<'a>) -> bool {
+    (file.comments_by_id()).any(|it| range.contains(it.span()) && !it.text().starts_with(b"/"))
+}
+
 /// How to parse the text of a range.
 #[derive(Copy, Clone)]
 pub enum ParseRange {
     LikeFile,
-    /// It's in an async function. Prettier turns its `await [a, b];` into `await[(a, b)];` in a CommonJS file.
+    /// For a part of an async function. Prettier turns its `await [a, b];` into `await[(a, b)];` in a CommonJS file.
     WithTopLevelAwait,
 }
 
@@ -72,8 +76,8 @@ pub fn format_with_cursor<'a>(
         return Err(FormatError::SyntaxError);
     }
 
-    let (range, how) = calculate_range(file, start as u32, end as u32)
-        .unwrap_or_else(|| (Span::empty(first as u32), ParseRange::LikeFile));
+    let range = calculate_range(file, start as u32, end as u32)
+        .unwrap_or_else(|| Span::empty(first as u32));
     let (start, end) = (range.start as usize, range.end as usize);
     let (Some(before), Some(slice), Some(after)) =
         (text.get(..start), text.get(start..end), text.get(end..))
@@ -102,7 +106,13 @@ pub fn format_with_cursor<'a>(
             ..options.clone()
         };
         let mut result = Err(FormatError::SyntaxError);
-        for how in [how, ParseRange::LikeFile] {
+        // A script takes `await` for a name, and a module takes `<!--` for operators.
+        let keeps_meaning = |how: &ParseRange| match how {
+            ParseRange::LikeFile => !awaits_at_top_level_of(range, file),
+            ParseRange::WithTopLevelAwait => !has_html_comment(range, file),
+        };
+        let both = [ParseRange::LikeFile, ParseRange::WithTopLevelAwait];
+        for how in both.into_iter().filter(keeps_meaning) {
             parse(slice, how, &mut |slice_file| {
                 result = format_with(
                     slice_file,
@@ -115,8 +125,7 @@ pub fn format_with_cursor<'a>(
                     },
                 );
             });
-            // A script has `<!--` comments, but it takes `await` for a name.
-            if result != Err(FormatError::SyntaxError) || awaits_at_top_level_of(range, file) {
+            if result != Err(FormatError::SyntaxError) {
                 break;
             }
         }
@@ -487,13 +496,8 @@ fn find_sibling_ancestors<'a>(
     Some((start_node, end_node))
 }
 
-/// Prettier's `calculateRange`. Returns the span to format so that `start..end` is covered, and
-/// how to parse it.
-fn calculate_range<'a>(
-    file: &'a File<'a>,
-    mut start: u32,
-    mut end: u32,
-) -> Option<(Span, ParseRange)> {
+/// Prettier's `calculateRange`. Returns the span to format so that `start..end` is covered.
+fn calculate_range<'a>(file: &'a File<'a>, mut start: u32, mut end: u32) -> Option<Span> {
     let text = file.text();
     // Trim whitespace from both ends of the range.
     let selected = text.get(start as usize..end as usize)?;
@@ -522,18 +526,8 @@ fn calculate_range<'a>(
                 && !is_part_of_parent(node)
         })?;
     }
-    let range = Span::new(
+    Some(Span::new(
         loc_start(start_node).min(loc_start(end_node)),
         start_node.span().end.max(end_node.span().end),
-    );
-    let function = start_path.iter().find_map(|&node| match node {
-        AstNodes::Function(func) | AstNodes::ArrowFunctionExpression(func) => {
-            (loc_start(node) < range.start).then_some(func)
-        }
-        _ => None,
-    });
-    match function.is_some_and(|func| func.is_async()) {
-        true => Some((range, ParseRange::WithTopLevelAwait)),
-        false => Some((range, ParseRange::LikeFile)),
-    }
+    ))
 }

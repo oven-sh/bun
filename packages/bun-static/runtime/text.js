@@ -43,7 +43,7 @@ function decodeGroups(state, chunk, isLast) {
   return textOfBytes(bytes, 0, end | 0, encoding);
 }
 /** A sum does not ask for room by itself. */
-const withEnd = (text, end) => (text.length > HUGE && end ? [text, end].join("") : text + end);
+const withEnd = (text, end) => (text.length + end.length > HUGE && end ? [text, end].join("") : text + end);
 const WINDOWS_1252 = "€\x81‚ƒ„…†‡ˆ‰Š‹Œ\x8dŽ\x8f\x90‘’“”•–—˜™š›œ\x9džŸ";
 function fromWindows1252(bytes) {
   "use rare";
@@ -186,73 +186,147 @@ for (const name of ["TextEncoder", "TextDecoder"])
   });
 
 const makeSlot = o => o;
+const setSplitter = (o, state) => Object.defineProperty(o, "$$splitter", { value: state, configurable: true });
+__native(setSplitter, (o, state) => ((o.$$splitter = state), o));
+const decoderClass = () => __module("node:string_decoder").StringDecoder;
 function makeRealDecoder() {
-  return decoderInEngine(this);
-}
-function decoderInEngine(decoder) {
-  const state = stateOf(decoder);
+  const state = this.$$splitter;
   if (state.other) return state.other;
-  const other = (state.other = hostOnly(engine("new", __module("node:string_decoder").StringDecoder, state.encoding)));
+  const other = (state.other = hostOnly(engine("new", decoderClass(), state.encoding)));
   return (other.write(bytesOf(state.held, "latin1")), other);
 }
-function stateOfDecoder(decoder) {
-  if (__open && ($runtimeOnly(), !decoder?.$$decoding))
-    throw new CodedTypeError('Value of "this" must be of type StringDecoder', "ERR_INVALID_THIS");
-  return stateOf(decoder);
+function decoderEncoding(given) {
+  if (given == null || given === "utf8") return "utf8";
+  const name = typeof given === "string" ? textOnly($c_str_case(given, 0)) : "?";
+  if (name === "utf8" || name === "utf-8") return "utf8";
+  if (isLatin1(name)) return "latin1";
+  if (isUTF16(name) && name !== "utf16-le") return "utf16le";
+  if (name === "hex" || name === "ascii" || name === "base64" || name === "base64url") return name;
+  throw new CodedTypeError(`Unknown encoding: ${given}`, "ERR_UNKNOWN_ENCODING");
+}
+/** Of the character, or the group of Base64, that starts with these bytes. */
+function sizeOfSequence(encoding, start) {
+  if (!start) return 0;
+  if (encoding === "utf8") return start < "\xe0" ? 2 : start < "\xf0" ? 3 : 4;
+  return encoding === "utf16le" ? (start.length > 1 ? 4 : 2) : 3;
+}
+/** How many bytes at the end begin a sequence that is cut off. */
+function sizeOfTail(encoding, bytes, from) {
+  const [end, count] = [bytes.length, bytes.length - from];
+  if (encoding === "utf16le") return count & 1 || (count && bytes[end - 1] >> 2 === 0x36 ? 2 : 0);
+  if (encoding !== "utf8") return encoding === "base64" || encoding === "base64url" ? count % 3 : 0;
+  for (let size = 1; size < 4 && size <= count; size++) {
+    const byte = bytes[end - size] | 0;
+    if (byte >> 6 !== 2) return byte >= 256 - (128 >> size) && byte < 0xf8 ? size : 0;
+  }
+  return 0;
+}
+/** "lastChar" is never cleared. */
+const noteSequence = (state, start) => (state.last = start + textOnly(state.last).slice(start.length));
+/** Splitter::split in Bun's splitter.rs. The state changes first, since the text can be too long. */
+function decodeNext(state, bytes, offset, isLast) {
+  const encoding = textOnly(state.encoding);
+  let [head, from] = [textOnly(state.held), $min(offset, bytes.length)];
+  if (head) {
+    const size = sizeOfSequence(encoding, head);
+    while (head.length < size && from < bytes.length && (encoding !== "utf8" || bytes[from] >> 6 === 2))
+      head += $c_str_unit(bytes[from++] & 255);
+    noteSequence(state, head);
+    if (head.length < size && from === bytes.length && !isLast) return ((state.held = head), "");
+  }
+  const end = (bytes.length - sizeOfTail(encoding, bytes, from)) | 0;
+  const tail = end < bytes.length ? $c_bytes_text(bytes, end, bytes.length, 0) : "";
+  if (tail) noteSequence(state, tail);
+  state.held = isLast ? "" : tail;
+  const body = textOnly(textOfBytes(bytes, from | 0, isLast ? bytes.length : end, encoding));
+  return head ? withEnd(textOnly(textOfBytes(bytesOf(head, "latin1"), 0, head.length, encoding)), body) : body;
+}
+function splitterOf(decoder, method) {
+  const state = ($runtimeOnly(), decoder?.$$splitter);
+  // Only what a call without "new" has left is inherited.
+  if (state && (!__open || (state.owner ?? decoder) === decoder)) return state;
+  throw new CodedTypeError(`Can only call StringDecoder.${method} on instances of StringDecoder`, "ERR_INVALID_THIS");
+}
+const isAttachedView = x =>
+  $is(x, "typed") ? !isEmptied(x) : ArrayBuffer.isView(x) && !(__open && x.buffer?.detached);
+const viewToDecode = x => (isAttachedView(x) ? x : throwTypeError("Expected Uint8Array"));
+/** Whether a chunk of UTF-8 leaves the decoder as it is. */
+function endsWhole(state, bytes) {
+  "use inline";
+  if (state.held || state.encoding !== "utf8" || (__open && state.other)) return false;
+  if (bytes.$$format !== 1 || bytes.length < 4 || bytes.length > HUGE) return false;
+  // None of the last three bytes starts a sequence that goes further.
+  const zeros = ~$c_bytes_get(bytes, bytes.length - 4, 4, 1);
+  return (zeros & 0xc0) !== 0 && (zeros & 0xe000) !== 0 && (zeros & 0xf00000) !== 0;
+}
+function needArguments(given, count) {
+  if (given < count) throw new CodedTypeError("Not enough arguments", "ERR_MISSING_ARGS");
 }
 // Old code calls this constructor on an object of its own.
 provideClass(
   "node:string_decoder.StringDecoder",
   function (given) {
-    if (__open && !$is(this, "object")) return new (__module("node:string_decoder").StringDecoder)(given);
-    const encoding = given == null || isUTF8(given) || given === "UTF-8" ? "utf8" : isLatin1(given) ? "latin1" : given;
-    setState(this, { held: "", encoding, other: undefined });
-    if (__open && this.constructor === __module("node:string_decoder").StringDecoder) makeSlot(this, makeRealDecoder);
-    const isOurs =
-      encoding === "utf8" ||
-      encoding === "latin1" ||
-      encoding === "hex" ||
-      encoding === "ascii" ||
-      encoding === "base64";
-    this.encoding = isOurs
-      ? encoding
-      : __mixed
-        ? textOnly(decoderInEngine(this).encoding)
-        : $c_sys_trap("this encoding");
+    if (__open && (!$is(this, "object") || this === decoderClass())) return new (decoderClass())(given);
+    if (__open && $is(this, "host")) return forward(decoderClass(), this, given);
+    const encoding = decoderEncoding(given);
+    const owner = __open && new.target ? this : undefined;
+    if (__open && !owner) {
+      Object.defineProperty(this, "encoding", {
+        value: encoding,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+      if (this.$$splitter?.owner === this) return this;
+    }
+    setSplitter(this, { held: "", last: "\0\0\0\0", encoding, owner, other: undefined });
+    if (__open && new.target === decoderClass()) makeSlot(this, makeRealDecoder);
     if (__open) return this;
   },
   {
-    write(data) {
-      const state = stateOfDecoder(this);
-      if (state.other) return textOnly(state.other.write(data));
-      if (
-        !$is(data, "typed") &&
-        (!$is(data, "object") ||
-          (__open && !$is(data, "host") && !ArrayBuffer.isView(data) && !(data instanceof ArrayBuffer)))
-      )
-        return typeof data === "string" ? data : refuse("string decoder", "write", data);
-      const bytes = bytesOf(data);
-      if (state.encoding === "base64") return decodeGroups(state, bytes, false);
-      return state.encoding === "utf8"
-        ? decodeChunk(state, bytes, false, false)
-        : textOfBytes(bytes, 0, bytes.length, textOnly(state.encoding));
+    write: function write(data) {
+      "use method";
+      if (__open && $is(this, "host")) return arguments.length ? forward(write, this, data) : forward(write, this);
+      const state = splitterOf(this, "write");
+      if ($is(data, "typed") && endsWhole(state, data)) return $c_bytes_text(data, 0, data.length, 1);
+      if (data === undefined) needArguments(arguments.length, 1);
+      if (typeof data === "string") return data;
+      if (!isAttachedView(data))
+        return __open ? engine("new", decoderClass()).write(data) : refuse("string decoder", "write", data);
+      return __open && state.other ? textOnly(state.other.write(data)) : decodeNext(state, bytesOf(data), 0, false);
     },
-    end(...args) {
-      const [data] = args;
-      const [state, text] = [stateOfDecoder(this), data === undefined ? "" : textOnly(this.write(data))];
-      if (state.encoding === "base64" && !state.other) return withEnd(text, decodeGroups(state, bytesOf(""), true));
-      return withEnd(text, state.other ? textOnly(state.other.end()) : decodeChunk(state, bytesOf(""), true, false));
+    end: function end(...args) {
+      "use method";
+      if (__open && $is(this, "host")) return forward(end, this, ...args);
+      const [state, data] = [splitterOf(this, "end"), args[0]];
+      if ($is(data, "typed") && endsWhole(state, data)) return $c_bytes_text(data, 0, data.length, 1);
+      if (__open && state.other) return textOnly(state.other.end(...args));
+      return decodeNext(state, bytesOf(args.length ? viewToDecode(args[0]) : ""), 0, true);
     },
-    text(bytes, offset) {
-      return decoderInEngine(this).text(bytes, offset);
+    text: function text(...args) {
+      "use method";
+      if (__open && $is(this, "host")) return forward(text, this, ...args);
+      const state = splitterOf(this, "text");
+      needArguments(args.length, 2);
+      const [view, offset] = [viewToDecode(args[0]), +args[1] | 0];
+      if (offset < 0 || !isAttachedView(view)) return "";
+      if (__open && state.other) return textOnly(state.other.text(view, offset));
+      return decodeNext(state, bytesOf(view), offset, false);
     },
-    encoding: undefined,
   },
 );
-for (const name of ["lastChar", "lastNeed", "lastTotal"])
+for (const name of ["lastChar", "lastNeed", "lastTotal", "encoding"])
   addMembers("node:string_decoder.StringDecoder.prototype", {
     get [name]() {
-      return decoderInEngine(this)[name];
+      const state = this?.$$splitter;
+      if (!state || (__open && state.owner !== this))
+        return throwTypeError(`The StringDecoder.${name} getter can only be used on instances of StringDecoder`);
+      if (name === "encoding") return state.encoding;
+      $runtimeOnly();
+      if (__open && state.other) return state.other[name];
+      if (name === "lastChar") return bytesOf(textOnly(state.last), "latin1");
+      const held = textOnly(state.held);
+      return sizeOfSequence(state.encoding, held) - (name === "lastNeed" ? held.length : 0);
     },
   });
 

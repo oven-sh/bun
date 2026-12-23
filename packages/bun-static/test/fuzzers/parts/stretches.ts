@@ -10,7 +10,8 @@ const FORMS: Record<string, string[]> = {
     X ¦ N + N ¦ N - N ¦ N * N ¦ N / N ¦ N % N ¦ N | N ¦ N >>> N ¦ -N ¦ +C ¦ C ? N : N ¦ O.a ¦ O.b ¦ O.c ?? N ¦ O.g ¦ I.size() ¦ I.total ¦ I.secret ¦ A[0] ¦ A[1] ¦ A[2] ?? N ¦ A[X]
     A.length ¦ F(N) ¦ Math.max(N, N) ¦ Math.floor(N) ¦ Math.imul(N, N) ¦ sum_$(N, N, N) ¦ sum_$(...A) ¦ sum_$(N, ...A) ¦ total_$(A) ¦ counted_$(A) ¦ first_$(A) ¦ scaled_$(N, O) ¦ scaled_$(N)
     maybe_$(N)?.a ¦ twice_$(F, N) ¦ s.charCodeAt(N) ¦ s.length ¦ rounds_$(N).a ¦ bump_$(O).a ¦ O.a++ ¦ x = N ¦ y += N ¦ kept_$.a ¦ log(N) ¦ counter_$(N)() ¦ checked_$(N).a ¦ guarded_$(N) ¦ stepped_$(N)
-    C * N ¦ (x * N).c ?? N ¦ picked_$(N, N, N) ¦ picked_$(N) ¦ last_$(N, N, N) ¦ last_$(...A) ¦ R.get(N) ¦ R.get(x)`),
+    C * N ¦ (x * N).c ?? N ¦ picked_$(N, N, N) ¦ picked_$(N) ¦ last_$(N, N, N) ¦ last_$(...A) ¦ R.get(N) ¦ R.get(x)
+    ({ pack: (...all) => all }).pack(log(N)).length ¦ ({ wrap: a => ({ a }) }).wrap(C ? log(N) : N).a`),
   R: split("x & 7 ? tree_$ : leaf_$(y) ¦ x & 7 ? map_$ : leaf_$(N) ¦ C ? tree_$ : leaf_$(N) ¦ C ? leaf_$(N) : map_$"),
   C: split(`
     x < y ¦ N < N ¦ N >= N ¦ N === N ¦ N == N ¦ O === O ¦ O !== p ¦ O == null ¦ !O ¦ !N ¦ C && C ¦ C || C ¦ typeof O === "object" ¦ typeof F === "function"

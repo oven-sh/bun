@@ -159,6 +159,17 @@ describe.concurrent.skipIf(!hasTier).each([
     walk(1e5), walk(1);`;
     await collectionsOf(source, isProfiled, flags);
   });
+  test("a stretch does not start between a read of a method that is left out and its call", async () => {
+    const source = `const notes = [];
+    function first(n) { return { pack: (...all) => all }.pack(notes.push(n)).length; }
+    function second(n) { return { wrap: x => ({ x }) }.wrap(n % 2 ? notes.pop() : 1).x; }
+    function third(n) { ({ drop: (...all) => all }).drop(notes.at?.(n)); }
+    const all = new Map([[0, first], [1, second], [2, third]]);
+    let sum = 0;
+    for (let n = 0; n < 3e4; n++) sum += all.get(n % 3)(n) ?? 0;
+    console.log(sum);`;
+    await collectionsOf(source, isProfiled, flags);
+  });
   test("a getter is read from objects of several shapes, and changes", async () => {
     const source = `class Base { x = 1; get place() { return { x: this.x }; } }
     const all = [..."abcdef"].map(key => new (class extends Base { [key] = 1; })());

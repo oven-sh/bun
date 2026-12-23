@@ -1077,7 +1077,8 @@ export class PartEmitter {
       mayLoop: !this.around.stops,
       allows: (i, isOuter) =>
         !isOuter || !(fused?.has(i) || appends?.shares.has(i) || appends?.sites.has(i) || appends?.operands.has(i)),
-      hasValue: r => ![methods, unmade, scalars, generators].some(all => all?.has(r)) && !values.get(r)?.lent,
+      hasValue: r =>
+        ![methods, unmade, scalars, generators, this.#unread].some(all => all?.has(r)) && !values.get(r)?.lent,
       hasScalars: r => !!scalars?.has(r),
       isRare(flow, { id }) {
         const counts = profile?.countsOf(flow.code.id, flow.blocks.length);
@@ -3333,6 +3334,8 @@ export class PartEmitter {
     return struct ? this.#made(this.#stub("pack", made, f(), this.#address(`D${struct.number}`))) : made;
   }
 
+  /** The registers that have undefined in place of a function, since its calls have no use for it. */
+  #unread = new Set<Reg>();
   #getProven(i: RegInstr, object: Value, key: Value): Value | undefined {
     const { slot, isAbsent, subject, result } = i.fact!;
     if (nameIn(key) === undefined || !runsNoCode(i) || this.around.records || mayBePacked(nameIn(key)!, slot)) return;
@@ -3347,6 +3350,7 @@ export class PartEmitter {
     const isLength = key.constant === "length" && may === MAY.string;
     if (!(isIdle || isAbsent || isLength || (slot !== undefined && may === MAY.object))) return;
     if (!this.#refuseNullish(object, "get", key)) return;
+    if (isIdle && !this.#body.call) this.#unread.add(i.dst);
     if (isIdle || isAbsent) return UNDEFINED;
     if (isLength) return { type: INT, rep: "I", line: this.#field(this.#as(object, "V"), 4) };
     return this.#made(this.#loadProperty(...this.#provenSlot(object)));

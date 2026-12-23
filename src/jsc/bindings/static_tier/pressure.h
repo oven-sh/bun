@@ -20,6 +20,7 @@ RARE void check_memory(i64 coming) {
   if (is_prebuilding || has_finished || is_collecting || STRESSING) return;
   auto level = Natives::Memory::measure(coming);
   if (level.left > 2 * level.reserve || level.left < -level.reserve) ceiling_bytes = 0;
+  memory_ends_first = level.reserve && level.left > 0 && !is_short_of(level.left);
   has_little_memory = level.reserve && level.left < 256 << 20;
   pressure_bar = i64_min(level.reserve, i64_max(pressure_bar, bar_below(level)));
   if (level.reserve && level.left - coming < pressure_bar && (level = give_back(coming)).left - coming < pressure_bar + std::abs(pressure_bar) / 2) {

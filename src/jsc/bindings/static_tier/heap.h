@@ -414,6 +414,8 @@ constexpr u64 MIN_MEDIUM = 2049, MAX_MEDIUM = 32 << 10, SPAN_BIN = BINS - 1;
 NO_ROOT B uses_spans;
 // Whether the process could not take another 256 MB. What only pays in a large heap then starts sooner.
 NO_ROOT B has_little_memory;
+// Whether the memory will run out before the heap does.
+NO_ROOT B memory_ends_first;
 OUTLINE P take_from_span(u64 bytes), alloc_in_span(u64 bytes);
 INLINE B is_span(const Page& page) { return page.bin == SPAN_BIN; }
 INLINE B suits_span(u64 bytes) { return UNLIKELY(bytes - MIN_MEDIUM < MAX_MEDIUM - MIN_MEDIUM && uses_spans); }

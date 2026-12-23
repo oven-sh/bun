@@ -986,7 +986,7 @@ OUTLINE u64 sweep_span(Marker& m, u64 last, Usage& usage) {
 }
 static Usage sweep_pages(Marker& m) {
   Usage usage {}, of_spans {};
-  before_sweeping_spans();
+  close_spans();
   allocate_from(first_own() / PAGE), young_bulk = marked_bulk = 0;
   if (shelf.text) shelf.text = shelf.evictable = 0;
   std::ranges::fill(partial, 0), std::ranges::fill(state.current, &no_page), std::ranges::fill(state.free, 0);
@@ -1084,7 +1084,7 @@ OUTLINE void mark_and_sweep(u32 reason) {
   fit_mark_stack(), recall_ages();
   Marker m { low, page_top * PAGE - low + 1, reason };
   auto clear = [&](u64* bits) { m.cleared(bits); };
-  is_collecting = true, collections++, end_runs();
+  is_collecting = true, collections++, end_runs(), close_spans();
   std::ranges::fill(dropped_boxes, 0), empty_region();
   if (!m.is_young()) HAS_PARTS ? (void)0 : std::swap(live_bits, older_bits), clear(live_bits);
   else if (HAS_PARTS) review_survivors(reason & AGAIN);

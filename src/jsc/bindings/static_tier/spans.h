@@ -20,7 +20,7 @@ INLINE Spans& spans_for(u64 size) { return spans_by_size[8 * (span_shift(size) -
 static P new_span(u32 size) {
   u32 count = span_pages(size);
   // Only a large cell can go to the shelf.
-  if (lacks_pages_for(count * PAGE) || (HAS_PARTS && size > MAX_SMALL && is_short_of((HEAP_END - HEAP) * 2 / 3))) return 0;
+  if (lacks_pages_for(count * PAGE) || (HAS_PARTS && size > MAX_SMALL && !memory_ends_first && is_short_of((HEAP_END - HEAP) * 2 / 3))) return 0;
   // Its cells count instead, or each collection would wait for all holes to be filled and for more spans.
   until_collection += count * PAGE;
   P start = take_pages(count * PAGE, false);
@@ -53,7 +53,8 @@ OUTLINE P alloc_in_span(u64 bytes) {
 }
 static void drop_in_span(P cell) { HEADER(cell) = 0, UNTYPED(P, cell + 8) = std::exchange(spans_for(PAGE_OF(cell)->size).dropped, cell); }
 
-static void before_sweeping_spans(void) {
+// Before marking, since the marks tell which cells are free, and again before the sweep.
+static void close_spans(void) {
   if (medium_pages = 0; uses_spans) for (Spans& s : spans_by_size) s.at = s.end = s.dropped = 0, s.partial.length = 0;
 }
 // Each size keeps some room, so they have to be a good part of the heap. The tools know no spans.

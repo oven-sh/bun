@@ -8235,6 +8235,43 @@ pub fn write_all_to_stdio(fd: Fd, mut bytes: &[u8]) -> Maybe<()> {
     Ok(())
 }
 
+/// Repeats `read` until stdin has input or is at its end: it shares O_NONBLOCK with whoever else has it open.
+fn waiting_for_stdin(mut read: impl FnMut() -> Maybe<usize>) -> Maybe<usize> {
+    loop {
+        match read() {
+            Err(err) if err.is_retry() => {}
+            result => return result,
+        }
+        #[cfg(unix)]
+        {
+            let mut pfd = [posix::PollFd {
+                fd: Fd::stdin().native(),
+                events: posix::POLL_IN,
+                revents: 0,
+            }];
+            // macOS misses the end of a FIFO, and can't watch /dev/tty.
+            posix::poll(&mut pfd, if cfg!(target_os = "macos") { 100 } else { -1 })?;
+            if pfd[0].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+                continue;
+            }
+        }
+        std::thread::sleep(core::time::Duration::from_millis(10));
+    }
+}
+
+/// Blocks. `Ok(0)` is the end of the input.
+pub fn read_stdin(buf: &mut [u8]) -> Maybe<usize> {
+    waiting_for_stdin(|| read(Fd::stdin(), buf))
+}
+
+pub fn read_stdin_to_end() -> Maybe<Vec<u8>> {
+    let mut all = Vec::new();
+    read_fill_vec(&mut all, 8192, |mut dst, _| {
+        waiting_for_stdin(|| read_buf(Fd::stdin(), dst.reborrow()))
+    })?;
+    Ok(all)
+}
+
 #[cfg(unix)]
 #[bun_core::define_linked(bun_core)]
 fn __bun_sys_tty_winsize(fd: Fd) -> Option<bun_core::Winsize> {
@@ -8284,8 +8321,8 @@ fn __bun_sys_isatty(fd: Fd) -> bool {
     isatty(fd)
 }
 #[bun_core::define_linked(bun_core)]
-fn __bun_sys_read(fd: Fd, buf: &mut [u8]) -> bun_core::CrateResult<usize> {
-    read(fd, buf).map_err(|_| bun_core::Error::Unexpected)
+fn __bun_sys_read_stdin(buf: &mut [u8]) -> bun_core::CrateResult<usize> {
+    read_stdin(buf).map_err(|_| bun_core::Error::Unexpected)
 }
 
 // (former `__bun_uws_stat_file` provider deleted — body moved DOWN into

@@ -1,7 +1,9 @@
 import { SyncSubprocess } from "bun";
 import { describe, expect, test } from "bun:test";
-import { rmSync, writeFileSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir, tmpdirSync } from "harness";
+import { constants, rmSync, writeFileSync } from "fs";
+import { open, readFile } from "fs/promises";
+import { bunEnv, bunExe, isLinux, isWindows, tempDir, tmpdirSync } from "harness";
+import { mkfifo } from "mkfifo";
 import { tmpdir } from "os";
 import { join, sep } from "path";
 
@@ -323,6 +325,65 @@ describe("echo | bun run -", () => {
   }
 
   group(run);
+});
+
+test.concurrent.skipIf(isWindows).each([
+  [["repl"], "40 + 2\n", expect.stringContaining("42")],
+  [["-p", "prompt()"], "answer\n", "Prompt answer\n"],
+  [["-p", "confirm()"], "y\n", "Confirm [y/N] true\n"],
+  [["-p", "alert(), prompt()"], "\nanswer\n", "Alert [Enter] Prompt answer\n"],
+  // These print nothing first, so only Linux tells when they read.
+  ...(isLinux
+    ? [
+        [["-"], "console.log(1 + 1)", "2\n"],
+        [["run", "-"], "console.log(1 + 1)", "2\n"],
+        [["fmt", "--stdin-filepath", "a.ts"], "const   a = 1", "const a = 1;\n"],
+      ]
+    : []),
+])("bun %j waits for input on a stdin that does not block", async (args, input, output) => {
+  using dir = tempDir("stdin-does-not-block", {});
+  const fifo = join(String(dir), "stdin");
+  mkfifo(fifo);
+  await using reader = await open(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
+  await using writer = await open(fifo, constants.O_WRONLY);
+  // Bun.spawn clears O_NONBLOCK on what it passes as stdin.
+  await using proc = Bun.spawn({
+    cmd: ["sh", "-c", 'exec "$@" <&3', "sh", bunExe(), ...args],
+    env: { ...bunEnv, HOME: String(dir) },
+    cwd: String(dir),
+    stdio: ["ignore", "pipe", "pipe", reader.fd],
+  });
+  const [asks, prints] = proc.stdout.tee();
+  if (isLinux) {
+    const polls = process.arch === "x64" ? /^(7|271) / : /^73 /;
+    const syscall = () => readFile(`/proc/${proc.pid}/syscall`, "utf8").catch(() => "");
+    while (proc.exitCode === null && proc.signalCode === null && !polls.test(await syscall())) await Bun.sleep(1);
+  } else {
+    await asks.getReader().read();
+  }
+  await writer.write(input);
+  await writer.close();
+  const [stdout, stderr, exitCode] = await Promise.all([prints.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: output, stderr: "", exitCode: 0 });
+});
+
+test.concurrent.skipIf(isWindows).each([
+  [["-"], "", "failed to read the script from stdin"],
+  [["run", "-"], "", "failed to read the script from stdin"],
+  [["repl"], expect.stringContaining("Welcome"), "failed to read from stdin"],
+])("bun %j says why stdin cannot be read", async (args, output, message) => {
+  using dir = tempDir("stdin-is-a-directory", {});
+  await using proc = Bun.spawn({
+    cmd: ["sh", "-c", 'exec "$@" < /', "sh", bunExe(), ...args],
+    env: { ...bunEnv, HOME: String(dir) },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: output,
+    stderr: `EISDIR: Is a directory: ${message} (read)\n`,
+    exitCode: 1,
+  });
 });
 
 test("process._eval (undefined for normal run)", async () => {

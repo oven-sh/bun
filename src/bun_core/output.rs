@@ -365,11 +365,6 @@ pub mod windows_stdio {
             Fd::INVALID
         });
 
-        // SAFETY: BUFFERED_STDIN is a static initialized at startup before use.
-        unsafe {
-            (*BUFFERED_STDIN.get()).fd = Fd::stdin();
-        }
-
         // https://learn.microsoft.com/en-us/windows/console/setconsoleoutputcp
         const CP_UTF8: u32 = 65001;
         CONSOLE_OUTPUT_CODEPAGE.store(c::GetConsoleOutputCP(), Ordering::Relaxed);
@@ -2098,168 +2093,88 @@ pub fn err_fmt(formatter: impl fmt::Display) {
 // Stdin readers (CYCLEBREAK §Dispatch cold path)
 //
 // The concrete `File.Reader` lives in bun_sys; bun_core routes
-// the underlying `read(2)` through `__bun_sys_read` so the
+// the underlying `read(2)` through `__bun_sys_read_stdin` so the
 // `prompt`/`init`/`publish` callers can read stdin without naming bun_sys.
 // ──────────────────────────────────────────────────────────────────────────
 
-static BUFFERED_STDIN: crate::RacyCell<BufferedStdin> = crate::RacyCell::new(BufferedStdin {
-    fd: {
-        #[cfg(windows)]
-        {
-            Fd::INVALID // set in WindowsStdio.init
-        }
-        #[cfg(not(windows))]
-        {
-            Fd::stdin()
-        }
-    },
-    buf: [0; 4096],
+static BUFFERED_STDIN: Mutex<BufferedStdin> = Mutex::new(BufferedStdin {
+    buf: [0; BufferedStdin::CAPACITY],
     start: 0,
     end: 0,
+    skips_newline: false,
 });
 
-/// `bun.deprecated.BufferedReader(4096, File.Reader)` over the process stdin.
-/// Layout is local to bun_core; bun_sys never casts into this (it only fills
-/// `.fd` during Windows startup).
-#[repr(C)]
-pub struct BufferedStdin {
-    pub(crate) fd: Fd,
-    pub(crate) buf: [u8; 4096],
-    pub(crate) start: usize,
-    pub(crate) end: usize,
+struct BufferedStdin {
+    buf: [u8; Self::CAPACITY],
+    start: usize,
+    end: usize,
+    skips_newline: bool,
 }
 
 impl BufferedStdin {
-    /// Fill `dest` from the buffer, refilling from
-    /// the underlying fd until `dest` is full or EOF. Returns `Ok(0)` on EOF.
-    ///
-    /// Matches std `BufferedReader.read` fill-to-completion semantics
-    /// (loops on the underlying fd), not POSIX partial-read.
-    pub fn read(&mut self, dest: &mut [u8]) -> crate::CrateResult<usize> {
-        let mut written: usize = 0;
-        loop {
-            let current = &self.buf[self.start..self.end];
-            if !current.is_empty() {
-                let n = current.len().min(dest.len() - written);
-                dest[written..written + n].copy_from_slice(&current[..n]);
-                self.start += n;
-                written += n;
-                if written == dest.len() {
-                    return Ok(written);
-                }
-            }
-            let remaining = dest.len() - written;
-            if remaining >= self.buf.len() {
-                // Large dest tail: bypass the buffer.
-                let n = crate::__bun_sys_read(self.fd, &mut dest[written..])?;
-                if n == 0 {
-                    return Ok(written);
-                }
-                written += n;
-                if written == dest.len() {
-                    return Ok(written);
-                }
-                continue;
-            }
-            self.end = crate::__bun_sys_read(self.fd, &mut self.buf)?;
+    const CAPACITY: usize = 4096;
+
+    /// `Err` on I/O error *or* EOF (`EndOfStream`). An empty buffer is filled with at most `refill` bytes.
+    fn read_byte(&mut self, refill: usize) -> crate::CrateResult<u8> {
+        if self.start == self.end {
+            self.end = crate::__bun_sys_read_stdin(&mut self.buf[..refill])?;
             self.start = 0;
             if self.end == 0 {
-                return Ok(written);
+                return Err(crate::CrateError::EndOfStream);
             }
         }
-    }
-
-    /// Read one byte — `Err` on I/O error *or* EOF (`EndOfStream`).
-    pub fn read_byte(&mut self) -> crate::CrateResult<u8> {
-        if self.start < self.end {
-            let b = self.buf[self.start];
-            self.start += 1;
-            return Ok(b);
+        let byte = self.buf[self.start];
+        self.start += 1;
+        if core::mem::take(&mut self.skips_newline) && byte == b'\n' {
+            return self.read_byte(refill);
         }
-        let mut one = [0u8; 1];
-        match self.read(&mut one)? {
-            0 => Err(crate::CrateError::EndOfStream),
-            _ => Ok(one[0]),
-        }
-    }
-
-    /// Appends bytes (not
-    /// including `delimiter`) into `out`; errors with `StreamTooLong`
-    /// semantics if `out.len()` would exceed `max_size`.
-    pub(crate) fn read_until_delimiter_array_list(
-        &mut self,
-        out: &mut Vec<u8>,
-        delimiter: u8,
-        max_size: usize,
-    ) -> crate::CrateResult<()> {
-        out.clear();
-        loop {
-            if out.len() >= max_size {
-                return Err(crate::CrateError::StreamTooLong);
-            }
-            let b = self.read_byte()?;
-            if b == delimiter {
-                return Ok(());
-            }
-            out.push(b);
-        }
+        Ok(byte)
     }
 }
 
-/// Unbuffered stdin byte reader.
-/// Each `take_byte` is a 1-byte blocking read on the process stdin.
-pub struct StdinReader {
-    fd: Fd,
-}
+/// Reads stdin byte by byte, so that the rest is left to whoever reads next.
+pub struct StdinReader;
 
 impl StdinReader {
     /// Read one byte — `Err` on I/O error *or* EOF.
     #[inline]
     pub fn take_byte(&mut self) -> crate::CrateResult<u8> {
-        let mut one = [0u8; 1];
-        match crate::__bun_sys_read(self.fd, &mut one)? {
-            0 => Err(crate::CrateError::EndOfStream),
-            _ => Ok(one[0]),
-        }
+        BUFFERED_STDIN.lock().read_byte(1)
+    }
+
+    /// After a `\r` that ended a line, without waiting for a `\n`. From a Unix terminal that would be the next Enter.
+    pub fn skip_newline(&mut self) {
+        BUFFERED_STDIN.lock().skips_newline = cfg!(windows) || !is_stdin_tty();
     }
 }
 
-/// Fresh, unbuffered stdin
-/// reader. Used by `alert()`/`confirm()` which read a handful of bytes.
+/// Used by `alert()`/`confirm()` which read a handful of bytes.
 #[inline]
 pub fn stdin_reader() -> StdinReader {
-    StdinReader { fd: Fd::stdin() }
+    StdinReader
 }
 
-/// `bun.Output.buffered_stdin` — raw pointer to the process-global 4 KiB
-/// buffered stdin. Used by `prompt()`/`bun init`/`bun publish` line reads.
-///
-/// Returns `*mut` (not `&'static mut`) to avoid handing out two live aliasing
-/// `&mut` to the same static (PORTING.md §Forbidden); callers materialise the
-/// `&mut` at the use site.
-///
-/// SAFETY: the static is single-threaded by construction (only ever touched
-/// from the main JS/CLI thread while blocked on user input).
-#[inline]
-pub fn buffered_stdin() -> *mut BufferedStdin {
-    BUFFERED_STDIN.get()
-}
-
-/// `bun.Output.buffered_stdin.reader()` — same accessor as [`buffered_stdin`].
-#[inline]
-pub fn buffered_stdin_reader() -> *mut BufferedStdin {
-    buffered_stdin()
-}
-
-/// Convenience for `bun.Output.buffered_stdin.reader().readUntilDelimiterArrayList`.
-#[inline]
+/// Fills `out` up to `delimiter` (not included), which the last line of a pipe or a file may lack.
 pub fn buffered_stdin_read_until_delimiter(
     out: &mut Vec<u8>,
     delimiter: u8,
     max_size: usize,
 ) -> crate::CrateResult<()> {
-    // SAFETY: single-threaded static; only live `&mut` for this call's duration.
-    unsafe { (*buffered_stdin()).read_until_delimiter_array_list(out, delimiter, max_size) }
+    let mut stdin = BUFFERED_STDIN.lock();
+    out.clear();
+    loop {
+        if out.len() >= max_size {
+            return Err(crate::CrateError::StreamTooLong);
+        }
+        match stdin.read_byte(BufferedStdin::CAPACITY) {
+            Ok(b) if b == delimiter => return Ok(()),
+            Ok(b) => out.push(b),
+            Err(crate::CrateError::EndOfStream) if !out.is_empty() && !is_stdin_tty() => {
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// https://gist.github.com/christianparpart/d8a62cc1ab659194337d73e399004036

@@ -34,6 +34,17 @@ interface Environment {
   close(): void | Promise<void>;
 }
 
+type Failure =
+  | { failure: "no-package" }
+  | { failure: "no-export"; name: "JSDOM" | "Window" }
+  | { failure: "bad-options"; error: Error }
+  | { failure: "cannot-define"; key: string; error: Error }
+  | { failure: "thrown"; error: unknown };
+
+function isFailure(result: object): result is Failure {
+  return $getByIdDirect(result as Failure, "failure") !== undefined;
+}
+
 // Always copied from the window, even when `globalThis` already has them.
 // prettier-ignore
 const KEYS = [
@@ -296,9 +307,9 @@ function acceptInstancesOfTestFiles() {
   }
 }
 
-function createJSDOM(requireFromTest: NodeJS.Require, exports: any, options: any): Environment | string {
+function createJSDOM(requireFromTest: NodeJS.Require, exports: any, options: any): Environment | Failure {
   const { CookieJar, JSDOM, ResourceLoader, VirtualConsole } = exports;
-  if (typeof JSDOM !== "function") return "the package does not export JSDOM";
+  if (typeof JSDOM !== "function") return { failure: "no-export", name: "JSDOM" };
   const {
     html = "<!DOCTYPE html>",
     userAgent,
@@ -397,9 +408,9 @@ function nextTurn() {
   return new NativePromise<void>(resolve => void nativeSetTimeout(resolve, 1));
 }
 
-function createHappyDOM(_: NodeJS.Require, exports: any, options: any): Environment | string {
+function createHappyDOM(_: NodeJS.Require, exports: any, options: any): Environment | Failure {
   const Window = windowClassOfHappyDOM(exports);
-  if (typeof Window !== "function") return "the package does not export Window";
+  if (typeof Window !== "function") return { failure: "no-export", name: "Window" };
   const win = new Window({
     ...options,
     console,
@@ -518,7 +529,7 @@ function find(name: string, file: string, outlivesTestFiles: boolean) {
   try {
     packagePath = requireFromTest.resolve(name);
   } catch {
-    return `cannot find package "${name}"\nnote: to install it, run "bun add -d ${name}"`;
+    return { failure: "no-package" } as Failure;
   }
   return {
     packagePath,
@@ -558,7 +569,7 @@ function open(
   // With --isolate every file has a new global. Loaded into that, the package would be evaluated and compiled again for each file.
   const lasting = keep || sharesGlobal ? undefined : lastingCopyOfThisModule();
   const found = (lasting ? lasting.find : find)(name, file, !keep);
-  if (typeof found === "string") return found;
+  if (isFailure(found)) return found;
   // happy-dom's window has the classes of the global that the package is loaded into.
   const forgetTestFile = name === "happy-dom" ? lasting?.acceptValuesOfTestFile(classesOfArguments()) : undefined;
   const { packagePath, requireFromTest } = found;
@@ -573,11 +584,11 @@ function open(
   try {
     options = optionsText === undefined ? undefined : JSON.parse(optionsText);
   } catch (error) {
-    return `its options are not JSON: ${(error as Error).message}`;
+    return { failure: "bad-options", error } as Failure;
   }
   const exports = found.load(isForSameFile);
   const environment = (name === "jsdom" ? createJSDOM : createHappyDOM)(requireFromTest, exports, options ?? {});
-  if (typeof environment === "string") return environment;
+  if (isFailure(environment)) return environment;
   if (keep) kept.$set(id, environment);
   if (forgetTestFile) {
     const { close } = environment;
@@ -628,7 +639,7 @@ function enter(name: string, environment: Environment, keep: boolean) {
       $Object.$defineProperty(globalThis, key, descriptor);
     } catch (error) {
       for (let j = defined.length; j--;) putBack(defined[j], originals[j]);
-      return `cannot define "${key}" on globalThis: ${(error as Error).message}`;
+      return { failure: "cannot-define", key, error } as Failure;
     }
     $arrayPush(defined, key);
     $arrayPush(originals, original);
@@ -727,6 +738,29 @@ function installOnSharedGlobal(environment: Environment) {
   currentWindowProperties = properties;
 }
 
+function describe(name: string, failure: Failure) {
+  switch (failure.failure) {
+    case "no-package":
+      return `cannot find package "${name}"\nnote: to install it, run "bun add -d ${name}"`;
+    case "no-export":
+      return `the package does not export ${failure.name}`;
+    case "bad-options":
+      return `its options are not JSON: ${failure.error.message}`;
+    case "cannot-define":
+      return `cannot define "${failure.key}" on globalThis: ${failure.error.message}`;
+    case "thrown":
+      return String((failure.error as Error)?.message ?? failure.error);
+  }
+}
+
+function report(name: string, file: string, isFromComment: boolean, failure: Failure) {
+  const message = `Cannot set up the "${name}" test environment for "${file}": ${describe(name, failure)}`;
+  if (isFromComment) return message;
+  const error = new Error(message);
+  captureStackTrace(error, setup);
+  throw error;
+}
+
 function setupSharedGlobal(
   name: "node" | "jsdom" | "happy-dom",
   optionsText: string | undefined,
@@ -736,20 +770,16 @@ function setupSharedGlobal(
   if (name === "node") return uninstallFromSharedGlobal();
   // A window keeps what it reads from globalThis, such as `URL`, which mustn't be from the last file's window.
   if (!isOpeningAgain) currentWindowProperties = undefined;
-  let result;
+  let result: Environment | Failure;
   try {
     result = open(name, optionsText, file, false, () => {}, true);
   } catch (error) {
     if (!isFromComment) throw error;
-    result = String((error as Error)?.message ?? error);
+    result = { failure: "thrown", error };
   }
-  if (typeof result === "string") {
+  if (isFailure(result)) {
     uninstallFromSharedGlobal();
-    const message = `Cannot set up the "${name}" test environment for "${file}": ${result}`;
-    if (isFromComment) return message;
-    const error = new Error(message);
-    captureStackTrace(error, setup);
-    throw error;
+    return report(name, file, isFromComment, result);
   }
   const environment = result;
   installOnSharedGlobal(environment);
@@ -785,13 +815,13 @@ function setup(
   if (name === "node") return last && leaveLast();
   if (!last && "document" in globalThis) return;
 
-  let result;
+  let result: Environment | Failure;
   try {
     result = open(name, optionsText, file, keep, () => last && leaveLast());
   } catch (error) {
     if (last) leaveLast();
     if (!isFromComment) throw error;
-    result = String((error as Error)?.message ?? error);
+    result = { failure: "thrown", error };
   }
   if (last) {
     const { environment, teardown } = last;
@@ -802,14 +832,8 @@ function setup(
     leaveLast();
     if ("document" in globalThis) return;
   }
-  if (typeof result !== "string") result = enter(name, result, keep);
-  if (typeof result !== "string") return result;
-
-  const message = `Cannot set up the "${name}" test environment for "${file}": ${result}`;
-  if (isFromComment) return message;
-  const error = new Error(message);
-  captureStackTrace(error, setup);
-  throw error;
+  const entered = isFailure(result) ? result : enter(name, result, keep);
+  return isFailure(entered) ? report(name, file, isFromComment, entered) : entered;
 }
 
 setup.find = find;

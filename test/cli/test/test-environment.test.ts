@@ -743,6 +743,7 @@ describe.concurrent("test environment", () => {
           for (const key of ["get", "set", "value", "writable", "enumerable", "configurable"]) patch(Object.prototype, key, refuse);
           for (const key of ["defineProperty", "deleteProperty", "getOwnPropertyDescriptor", "ownKeys"]) patch(Reflect, key, refuse);
           for (const key of ["getOwnPropertyNames", "getOwnPropertySymbols", "keys", "getOwnPropertyDescriptor", "defineProperty"]) patch(Object, key, refuse);
+          patch(Object.prototype, "failure", refuse);
           patch(globalThis, "Map", refuse);
           patch(globalThis, "Set", refuse);
           patch(globalThis, "Object", refuse);

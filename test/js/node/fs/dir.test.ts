@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -34,6 +34,19 @@ describe("fs.opendir", () => {
     } finally {
       fs.rmSync(file, { force: true });
     }
+  });
+
+  it.each(["", "missing", "new\nline"])("the error for %j names opendir alone", async missing => {
+    const message = `ENOENT: no such file or directory, opendir '${missing}'`;
+    expect(() => fs.opendirSync(missing)).toThrow(expect.objectContaining({ message }));
+    await expect(fs.promises.opendir(missing)).rejects.toMatchObject({ message });
+  });
+
+  it("the error doesn't depend on process.binding", () => {
+    using _ = spyOn(process, "binding").mockImplementation(() => {
+      throw new Error("replaced");
+    });
+    expect(() => fs.opendirSync("missing")).toThrow("ENOENT: no such file or directory, opendir 'missing'");
   });
 });
 

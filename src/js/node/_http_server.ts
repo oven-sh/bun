@@ -1077,7 +1077,7 @@ function listenInCluster(server, tls, port, host, socketPath, ipv6Only, fd) {
       server[kClusterPendingBind] = undefined;
       if (errno) {
         const ex = new ExceptionWithHostPort(errno, "bind", address, queryPort);
-        if (typeof reply?.bunHint === "string") ex.message += `\n  note: ${reply.bunHint}`;
+        if (reply?.schedulingConflict) require("internal/net/errors").explainSchedulingConflict(ex);
         publishListenError(server, ex);
         server.emit("error", ex);
         return;

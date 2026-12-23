@@ -727,10 +727,15 @@ class CopySource {
   }
 
   /** The query is cancelled, or what it was made on ends. */
-  abandon(why: string) {
+  abandon(endedScope?: string) {
+    const why = whyAbandoned(endedScope);
     this.query.reject(new PostgresError("COPY to stdout failed: " + why, { code: "ERR_POSTGRES_QUERY_CANCELLED" }));
     this.query.cancel();
   }
+}
+
+function whyAbandoned(endedScope?: string) {
+  return endedScope === undefined ? "Query cancelled" : `the ${endedScope} ended before the COPY stream did`;
 }
 
 /** @returns false when the socket is to be paused until pull() */
@@ -785,10 +790,15 @@ class CopySink {
     handle.setCopy(onCopyIn.bind(this), true);
   }
 
-  /** The query is cancelled, or what it was made on ends. CopyFail goes out now, or when the server asks for the data. */
-  abandon(why: string) {
-    this.failure ??= why;
-    this.handle?.copyFail(why);
+  /** The query is cancelled, or what it was made on ends. */
+  abandon(endedScope?: string) {
+    this.fail(whyAbandoned(endedScope));
+  }
+
+  /** CopyFail goes out now, or when the server asks for the data. */
+  fail(message: string) {
+    this.failure ??= message;
+    this.handle?.copyFail(message);
   }
 
   start(controller: WritableStreamDefaultController) {
@@ -824,7 +834,7 @@ class CopySink {
     try {
       if (reason !== undefined) message = String(reason);
     } catch {}
-    this.abandon(message);
+    this.fail(message);
     return this.query.$then(noop, noop);
   }
 }

@@ -1877,6 +1877,10 @@ describe("node:http", () => {
     it("should provide globalAgent", () => {
       expect(globalAgent instanceof Agent).toBe(true);
     });
+
+    it("quotes an invalid agent as it was given", () => {
+      expect(() => request({ agent: " must be of type " as any })).toThrow("(' must be of type ')");
+    });
   });
 
   describe("ClientRequest.signal", () => {

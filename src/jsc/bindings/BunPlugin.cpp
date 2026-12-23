@@ -1141,13 +1141,11 @@ static JSObject* objectWithExports(Zig::GlobalObject* globalObject, const Vector
     return object;
 }
 
-static constexpr ASCIILiteral missingExportMessage = "\" export is defined on the mock of \""_s;
-
 static bool isMissingExportError(JSC::VM& vm, JSValue error)
 {
     auto* instance = dynamicDowncast<JSC::ErrorInstance>(error);
-    JSValue message = instance ? instance->getDirect(vm, vm.propertyNames->message) : JSValue();
-    return message && message.isString() && asString(message)->tryGetValue().data.contains(missingExportMessage);
+    JSValue mock = instance ? instance->getDirect(vm, WebCore::builtinNames(vm).detailPrivateName()) : JSValue();
+    return mock && mock.inherits<JSModuleMock>();
 }
 
 static String messageOfUninitializedVariableError(JSC::VM& vm, JSValue error)
@@ -2236,9 +2234,9 @@ __attribute__((minsize)) JSValue JSModuleMock::callFactory(Zig::GlobalObject* gl
 
         JSC::Exception* thrown = scope.exception();
         auto* error = thrown ? dynamicDowncast<JSC::ErrorInstance>(thrown->value()) : nullptr;
-        JSValue message = error ? error->getDirect(vm, vm.propertyNames->message) : JSValue();
+        JSValue asyncModule = error ? error->getDirect(vm, WebCore::builtinNames(vm).detailPrivateName()) : JSValue();
         String path = specifier->tryGetValue().data;
-        if (message && message.isString() && asString(message)->tryGetValue().data.startsWith(makeString("require() async module \""_s, originalModuleKey(path), '"')) && scope.tryClearException()) [[unlikely]]
+        if (asyncModule && asyncModule.isString() && asString(asyncModule)->tryGetValue().data == originalModuleKey(path) && scope.tryClearException()) [[unlikely]]
             throwException(globalObject, scope, Bun::createAsyncModuleRequiredError(globalObject, path));
         return file;
     }
@@ -3283,7 +3281,7 @@ bool JSModuleMock::getOwnPropertySlot(JSObject* object, JSC::JSGlobalObject* glo
     StringBuilder message;
     message.append("No \""_s);
     message.append(StringView(propertyName.uid()));
-    message.append(missingExportMessage);
+    message.append("\" export is defined on the mock of \""_s);
     message.append(written);
     message.append("\". Did you forget to return it from the "_s);
     message.append(function);
@@ -3292,7 +3290,9 @@ bool JSModuleMock::getOwnPropertySlot(JSObject* object, JSC::JSGlobalObject* glo
     message.append("(\""_s);
     message.append(written);
     message.append("\", async importOriginal => ({\n  ...(await importOriginal()),\n}));\n"_s);
-    scope.throwException(globalObject, JSC::createError(globalObject, message.toString()));
+    JSObject* error = JSC::createError(globalObject, message.toString());
+    error->putDirect(vm, WebCore::builtinNames(vm).detailPrivateName(), mock, JSC::PropertyAttribute::DontEnum | 0);
+    scope.throwException(globalObject, error);
     return false;
 }
 

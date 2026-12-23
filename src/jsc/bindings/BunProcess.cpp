@@ -677,8 +677,8 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
             errorBuilder.append("error code "_s);
             errorBuilder.append(WTF::String::number(errorId));
         }
-        if (WTF::String unresolved = nodeExeImports.unresolvedImportError(nullptr); !unresolved.isNull())
-            errorBuilder.append(" "_s, unresolved, "."_s);
+        if (nodeExeImports.hasUnresolvedImport(nullptr))
+            errorBuilder.append(" "_s, nodeExeImports.describeUnresolvedImport(), "."_s);
 
         WTF::String msg = errorBuilder.toString();
 #else
@@ -694,8 +694,8 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
     }
 
 #if OS(WINDOWS)
-    if (WTF::String unresolved = nodeExeImports.unresolvedImportError(library.get()); !unresolved.isNull()) {
-        return throwError(globalObject, scope, ErrorCode::ERR_DLOPEN_FAILED, makeString("Cannot load native addon "_s, filename, ": "_s, unresolved));
+    if (nodeExeImports.hasUnresolvedImport(library.get())) {
+        return throwError(globalObject, scope, ErrorCode::ERR_DLOPEN_FAILED, makeString("Cannot load native addon "_s, filename, ": "_s, nodeExeImports.describeUnresolvedImport()));
     }
 #endif
 

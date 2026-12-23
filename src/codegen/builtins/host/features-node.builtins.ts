@@ -125,6 +125,7 @@ export default b.declarations(
       "appendFileSync",
       "chmodSync",
       "closeSync",
+      "describeErrno",
       "existsSync",
       "fstatSync",
       "lstatSync",

@@ -2788,6 +2788,30 @@ describe("'online' precedes the worker's first message", () => {
   });
 });
 
+describe("MODULE_NOT_FOUND", () => {
+  test.each([
+    ["missing.js", { "package.json": "{" }],
+    ...(isWindows
+      ? []
+      : [
+          ['quo"te.js', {}],
+          ["new\nline.js", {}],
+        ]),
+  ] as [string, Record<string, string>][])("names the whole of %j beside %j", async (name, files) => {
+    using dir = tempDir("worker-missing-entry", files);
+    const path = join(String(dir), name);
+    const [{ message, code }] = await once(new Worker(path), "error");
+    expect({ message, code }).toEqual({ message: `Cannot find module '${path}'`, code: "MODULE_NOT_FOUND" });
+  });
+
+  test("is not given to an error that only reads like a missing entry point", async () => {
+    const text = 'Could not find the entry point "x"';
+    const worker = new Worker(`throw new Error(${JSON.stringify(text)})`, { eval: true });
+    const [{ message, code }] = await once(worker, "error");
+    expect({ message, code }).toEqual({ message: text, code: undefined });
+  });
+});
+
 // ─── worker teardown vs. work still in flight ────────────────────────────────
 // Each of these terminates a worker (or exits the process) while some off-thread
 // or cross-thread work of that worker is still pending. They exercise the

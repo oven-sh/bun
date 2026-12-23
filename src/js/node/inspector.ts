@@ -38,6 +38,15 @@ const closeNodeInspector = $newCppFunction("BunDebugger.cpp", "jsFunction_closeN
 
 let activeInspectorUrl: string | undefined;
 
+// Node prints the libuv one-liner ("address already in use"), not the full
+// Bun.serve message, in "Starting inspector on ... failed:".
+function listenErrorDetail(error: unknown): string {
+  const code = (error as { code?: string } | null)?.code;
+  if (code === "EADDRINUSE") return "address already in use";
+  if (code === "EACCES") return "permission denied";
+  return `${(error as Error)?.message ?? error}`;
+}
+
 function open(port?: number, host?: string, wait?: boolean) {
   if (activeInspectorUrl !== undefined) {
     throw $ERR_INSPECTOR_ALREADY_ACTIVATED();
@@ -73,10 +82,7 @@ function open(port?: number, host?: string, wait?: boolean) {
   } catch (e) {
     // Node prints one diagnostic line and returns instead of throwing when the
     // socket cannot be bound, so a caller can retry with a different port.
-    const raw = (e as Error)?.message ?? String(e);
-    const prefix = "Failed to start inspector: ";
-    const detail = raw.startsWith(prefix) ? raw.slice(prefix.length) : raw;
-    process.stderr.write(`Starting inspector on ${hostname}:${portNumber} failed: ${detail}\n`);
+    process.stderr.write(`Starting inspector on ${hostname}:${portNumber} failed: ${listenErrorDetail(e)}\n`);
     return disposable;
   }
   if (resolvedUrl === undefined) {

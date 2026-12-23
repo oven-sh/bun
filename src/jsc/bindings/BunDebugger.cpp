@@ -730,7 +730,9 @@ struct NodeInspectorState {
     WTF::Lock lock;
     WTF::Condition condition;
     WTF::String url;
+    // `message` and `code` of what starting the server threw.
     WTF::String error;
+    WTF::String errorCode;
     bool serverStarted { false };
     // Owned by the debugger thread's VM; process-lifetime once set (the
     // debugger thread is never joined).
@@ -746,7 +748,7 @@ static NodeInspectorState& nodeInspectorState()
 }
 
 // Called by internal/debugger.ts on the debugger thread once the node:inspector
-// server is listening (url, controlCallback) or failed to start ("", undefined, error).
+// server is listening (url, controlCallback) or failed to start ("", undefined, error, errorCode).
 JSC_DECLARE_HOST_FUNCTION(jsFunctionReportNodeInspectorServerStarted);
 JSC_DEFINE_HOST_FUNCTION(jsFunctionReportNodeInspectorServerStarted, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
@@ -757,6 +759,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReportNodeInspectorServerStarted, (JSGlobalOb
     RETURN_IF_EXCEPTION(scope, {});
     JSValue controlCallbackValue = callFrame->argument(1);
     String error = callFrame->argument(2).isUndefined() ? String() : callFrame->argument(2).toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    String errorCode = callFrame->argument(3).getString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
 
     // Empty url with no error is the "close" acknowledgement from the
@@ -775,6 +779,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReportNodeInspectorServerStarted, (JSGlobalOb
         Locker<Lock> locker(state.lock);
         state.url = url.isolatedCopy();
         state.error = error.isolatedCopy();
+        state.errorCode = errorCode.isolatedCopy();
         if (controlCallbackValue.isCallable()) {
             state.controlCallback = { vm, controlCallbackValue };
         }
@@ -880,6 +885,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_openNodeInspector, (JSGlobalObject * globalO
 
     String resolvedUrl;
     String error;
+    String errorCode;
     {
         Locker<Lock> locker(state.lock);
         // internal/debugger.ts's try/catch guarantees this is signalled on
@@ -890,14 +896,17 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_openNodeInspector, (JSGlobalObject * globalO
         }
         resolvedUrl = state.url.isolatedCopy();
         error = state.error.isolatedCopy();
+        errorCode = state.errorCode.isolatedCopy();
     }
 
     if (!error.isEmpty()) {
-        throwException(globalObject, scope, createError(globalObject, makeString("Failed to start inspector: "_s, error)));
+        auto* thrown = createError(globalObject, error);
+        thrown->putDirect(vm, Identifier::fromString(vm, "code"_s), jsString(vm, errorCode));
+        throwException(globalObject, scope, thrown);
         return {};
     }
     if (resolvedUrl.isEmpty()) {
-        throwException(globalObject, scope, createError(globalObject, "Failed to start inspector: the inspector server did not start"_s));
+        throwException(globalObject, scope, createError(globalObject, "the inspector server did not start"_s));
         return {};
     }
 
@@ -1005,7 +1014,7 @@ extern "C" void Bun__startJSDebuggerThread(Zig::GlobalObject* debuggerGlobalObje
     arguments.append(jsBoolean(isAutomatic));
     arguments.append(jsBoolean(isUrlServer));
     arguments.append(jsBoolean(isNodeInspector));
-    arguments.append(JSFunction::create(vm, debuggerGlobalObject, 3, String("reportNodeInspectorServerStarted"_s), jsFunctionReportNodeInspectorServerStarted, ImplementationVisibility::Public));
+    arguments.append(JSFunction::create(vm, debuggerGlobalObject, 4, String("reportNodeInspectorServerStarted"_s), jsFunctionReportNodeInspectorServerStarted, ImplementationVisibility::Public));
 
     JSC::call(debuggerGlobalObject, debuggerDefaultFn, arguments, "Bun__initJSDebuggerThread - debuggerDefaultFn"_s);
     scope.assertNoException();

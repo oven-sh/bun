@@ -32,8 +32,8 @@ use crate::process_env::SharedEnvStore;
 use crate::virtual_machine::VirtualMachine;
 use crate::web_worker::{self, ProcessEnv, StartError, WebWorker, WorkerKind, WorkerThread};
 use crate::{
-    BuiltinName, ErrorCode, JSGlobalObject, JSObject, JSPromise, JSPromiseStrong, JSValue, JsRef,
-    JsResult, MarkedList, Stopped, WeakDomContext,
+    BuiltinName, ErrorCode, JSGlobalObject, JSObject, JSPromise, JSPromiseStrong, JSValue, JsError,
+    JsRef, JsResult, LogJsc as _, MarkedList, Stopped, WeakDomContext,
 };
 
 #[derive(Default)]
@@ -123,18 +123,30 @@ fn convert_file_url<'a>(heap: &JsHeap<'a>, specifier: &mut BunString) -> Result<
     Ok(())
 }
 
-impl<'a> crate::bindgen::IntoError<'a> for StartError {
+const FAILED_TO_START: &str = "Failed to spawn worker thread";
+
+impl StartError {
     #[cold]
-    fn into_error(self, heap: &JsHeap<'a>) -> Error<'a> {
+    fn into_error<'a>(self, cx: &mut JsScope<'a>) -> Error<'a> {
         match self {
-            Self::InvalidExecArgv(argument) => heap.error_with_code(
+            Self::InvalidExecArgv(argument) => cx.heap.error_with_code(
                 ErrorCode::ERR_WORKER_INVALID_EXEC_ARGV,
                 format_args!(
                     "Initiated Worker with invalid execArgv flags: {}",
                     bstr::BStr::new(argument.as_bytes())
                 ),
             ),
-            Self::Other(message) => heap.type_error(format_args!("{message}")),
+            Self::RefusedPreload(refusal) => cx.heap.type_error(format_args!("{refusal}")),
+            Self::UnresolvedPreload(log) => {
+                let global = cx.global();
+                let error = log.to_js(global, format_args!("Error resolving Worker entry point"));
+                match error.and_then(|error| error.to_bun_string(global)) {
+                    Ok(text) => cx.heap.type_error(format_args!("{text}")),
+                    Err(JsError::OutOfMemory) => bun_core::out_of_memory(),
+                    Err(error) => error.into(),
+                }
+            }
+            Self::NoThread => cx.heap.type_error(format_args!("{FAILED_TO_START}")),
         }
     }
 }
@@ -203,41 +215,50 @@ impl ErrorReport {
         cx: &mut JsScope<'a>,
         kind: WorkerKind,
     ) -> core::result::Result<JsWrapper<'a, Event>, Stopped> {
-        const FAILED_TO_START: &str = "Failed to spawn worker thread";
-        let error_or_message = match (self, kind == WorkerKind::Node) {
+        let (message, error) = match (self, kind == WorkerKind::Node) {
             (Self::Uncaught { message, value }, _) => {
-                let value = value.map(|it| it.into_js(cx)).transpose()?;
-                value.flatten().ok_or(message)
+                match value.map(|it| it.into_js(cx)).transpose()?.flatten() {
+                    Some(value) => (BunString::EMPTY, value),
+                    None => (message, JsLocal::NULL),
+                }
             }
-            (Self::OutOfMemory, true) => Ok(cx.heap.create_error_for_limit()),
-            (Self::OutOfMemory, false) => Err(BunString::create_format(format_args!(
-                "RangeError: Out of memory: {}",
-                cx.heap.describe_limit()
-            ))),
+            (Self::NoEntryPoint { specifier, message }, _) => {
+                let message = string_or_empty(cx, message)?;
+                let specifier = string_or_empty(cx, BunString::clone_utf8(&specifier))?;
+                let event = ErrorEvent::create(&cx.heap, message, JsLocal::NULL);
+                (event.as_value()).define(&cx.heap, BuiltinName::detail, specifier, Enumerable::No);
+                return Ok(event);
+            }
+            (Self::OutOfMemory, true) => (BunString::EMPTY, cx.heap.create_error_for_limit()),
+            (Self::OutOfMemory, false) => {
+                let limit = cx.heap.describe_limit();
+                let message = format_args!("RangeError: Out of memory: {limit}");
+                (BunString::create_format(message), JsLocal::NULL)
+            }
             (Self::FailedToStart, true) => {
                 let message = format_args!("{FAILED_TO_START}");
                 let error = cx.global().create_type_error_instance(message);
-                Ok(JsLocal::new(&cx.heap, error))
+                (BunString::EMPTY, JsLocal::new(&cx.heap, error))
             }
-            (Self::FailedToStart, false) => Err(BunString::create_format(format_args!(
-                "TypeError: {FAILED_TO_START}"
-            ))),
-            (Self::InitFailed(reason), true) => {
+            (Self::FailedToStart, false) => {
+                let message = format_args!("TypeError: {FAILED_TO_START}");
+                (BunString::create_format(message), JsLocal::NULL)
+            }
+            (Self::InitFailed(errno), true) => {
                 let error = ErrorCode::ERR_WORKER_INIT_FAILED.fmt(
                     cx.global(),
-                    format_args!("Worker initialization failure: {reason}"),
+                    format_args!("Worker initialization failure: {}", <&str>::from(errno)),
                 );
                 cx.take_termination()?;
-                Ok(JsLocal::new(&cx.heap, error))
+                (BunString::EMPTY, JsLocal::new(&cx.heap, error))
             }
-            (Self::InitFailed(reason), false) => Err(BunString::create_format(format_args!(
-                "Error: Worker initialization failure: {reason}"
-            ))),
+            (Self::InitFailed(errno), false) => {
+                let errno = <&str>::from(errno);
+                let message = format_args!("Error: Worker initialization failure: {errno}");
+                (BunString::create_format(message), JsLocal::NULL)
+            }
         };
-        let (message, error) = match error_or_message {
-            Ok(error) => (cx.heap.empty_string(), error),
-            Err(message) => (string_or_empty(cx, message)?, JsLocal::NULL),
-        };
+        let message = string_or_empty(cx, message)?;
         Ok(ErrorEvent::create(&cx.heap, message, error))
     }
 }
@@ -619,7 +640,7 @@ impl Worker {
                 mailbox: Mailbox::new(id, vm, data),
                 is_unrefed: requested.is_unrefed,
             };
-            Some(WebWorker::create(vm, plan).map_err(|it| it.into_error(&cx.heap))?)
+            Some(WebWorker::create(vm, plan).map_err(|it| it.into_error(cx))?)
         };
 
         let has_thread = thread.is_some();

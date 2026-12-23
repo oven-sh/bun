@@ -329,6 +329,49 @@ const noUnusedExpressions = {
   },
 };
 
+function isMessage(node, localsWithMessage) {
+  while (isErasedWrapper(node) || node?.type === "ChainExpression") node = node.expression;
+  if (localsWithMessage.has(node)) return true;
+  return node?.type === "MemberExpression" && !node.computed && node.property.name === "message";
+}
+
+/** The text that a call looks into: `a` in `a.includes(b)`, `re.test(a)` and `StringPrototypeIncludes.$call(a, b)`. */
+function searchedText({ callee, arguments: [first, second] }) {
+  if (callee.property?.name === "$call") callee = callee.object;
+  const { name } = callee.property ?? callee;
+  if (/^(includes|startsWith|endsWith|indexOf|match|search|replace|replaceAll)$/.test(name)) return callee.object;
+  if (/^(test|exec|StringPrototype(Includes|StartsWith|EndsWith|IndexOf|Match|Search|Replace(All)?))$/.test(name))
+    return first;
+  if (/^RegExpPrototype(Test|Exec)$/.test(name)) return second;
+}
+
+const noMessageMatch = {
+  meta: {
+    type: "problem",
+    docs: { description: "Disallow telling errors apart by their message." },
+    messages: { matched: "Tell errors apart by their `code` or class, not by their message." },
+    schema: [],
+  },
+  create(context) {
+    const locals = new Set();
+    const check = node => isMessage(node, locals) && context.report({ node, messageId: "matched" });
+    return {
+      VariableDeclarator(node) {
+        const local = isMessage(node.init, locals)
+          ? node.id
+          : node.id.properties?.find(it => it.key?.name === "message")?.value;
+        for (const { name, references } of context.sourceCode.getDeclaredVariables(node))
+          if (name === local?.name) for (const { identifier } of references) locals.add(identifier);
+      },
+      BinaryExpression({ operator, left, right }) {
+        if (/^[!=]==?$/.test(operator) && typeof right.value === "string" && right.value !== "") check(left);
+      },
+      SwitchStatement: node => check(node.discriminant),
+      CallExpression: node => check(searchedText(node)),
+    };
+  },
+};
+
 export default {
   meta: {
     name: "bun",
@@ -336,5 +379,6 @@ export default {
   rules: {
     "no-duplicate-conditional-property-access": noDuplicateConditionalPropertyAccess,
     "no-unused-expressions": noUnusedExpressions,
+    "no-message-match": noMessageMatch,
   },
 };

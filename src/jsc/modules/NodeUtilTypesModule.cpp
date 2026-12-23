@@ -940,6 +940,16 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsError,
 
     return JSValue::encode(jsBoolean(false));
 }
+JSC_DEFINE_HOST_FUNCTION(jsFunctionIsStackOverflowError, (JSC::JSGlobalObject*, JSC::CallFrame* callframe))
+{
+    auto* error = dynamicDowncast<JSC::ErrorInstance>(callframe->argument(0));
+    return JSValue::encode(jsBoolean(error && error->isStackOverflowError()));
+}
+JSC_DEFINE_HOST_FUNCTION(jsFunctionIsOutOfMemoryError, (JSC::JSGlobalObject*, JSC::CallFrame* callframe))
+{
+    auto* error = dynamicDowncast<JSC::ErrorInstance>(callframe->argument(0));
+    return JSValue::encode(jsBoolean(error && error->isOutOfMemoryError()));
+}
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsNativeError,
     (JSC::JSGlobalObject * globalObject,
         JSC::CallFrame* callframe))

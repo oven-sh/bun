@@ -37,7 +37,7 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
   public [_waiter]: ((err: Error | null, connection: any) => void) | null;
   public [_settled]: Promise<void> | null;
   /// What is behind the stream of a query with SQLQueryFlags.copy. No other query has the property.
-  declare public [_copy]: { attach(handle: Handle): void; abandon(why: string): void };
+  declare public [_copy]: { attach(handle: Handle): void; abandon(endedScope?: string): void };
 
   public readonly [_adapter]: DatabaseAdapter<any, any, Handle>;
 
@@ -212,7 +212,7 @@ class Query<T, Handle extends BaseQueryHandle<any>> extends PublicPromise<T> {
 
     this[_queryStatus] |= SQLQueryStatus.cancelled;
     if (this[_flags] & SQLQueryFlags.copy) {
-      this[_copy].abandon("Query cancelled");
+      this[_copy].abandon();
     }
 
     const waiter = this[_waiter];

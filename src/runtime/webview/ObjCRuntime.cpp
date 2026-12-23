@@ -9,6 +9,7 @@
 #include <wtf/NeverDestroyed.h>
 #include <wtf/HashMap.h>
 #include <mutex>
+#include <stdio.h>
 
 namespace Bun {
 
@@ -297,6 +298,12 @@ static id windowScreen(id, SEL)
 
 // --- Loading ---------------------------------------------------------------
 
+static bool loadFailed(const char* why)
+{
+    fprintf(stderr, "webview-host: %s\n", why);
+    return false;
+}
+
 bool ObjCRuntime::load()
 {
     using namespace objc;
@@ -304,8 +311,7 @@ bool ObjCRuntime::load()
     // --- dlopen frameworks ------------------------------------------------
     void* libobjc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY | RTLD_LOCAL);
     if (!libobjc) {
-        m_loadError = WTF::String::fromUTF8(dlerror());
-        return false;
+        return loadFailed(dlerror());
     }
 
     // AppKit pulls in Foundation (NSString, NSURL, NSWindow, NSBitmapImageRep).
@@ -314,8 +320,7 @@ bool ObjCRuntime::load()
     void* appkit = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_LAZY | RTLD_LOCAL);
     void* webkit = dlopen("/System/Library/Frameworks/WebKit.framework/WebKit", RTLD_LAZY | RTLD_LOCAL);
     if (!appkit || !webkit) {
-        m_loadError = WTF::String::fromUTF8(dlerror());
-        return false;
+        return loadFailed(dlerror());
     }
 
     // --- libobjc ----------------------------------------------------------
@@ -323,8 +328,7 @@ bool ObjCRuntime::load()
     do {                                                            \
         var = reinterpret_cast<decltype(var)>(dlsym(handle, name)); \
         if (!var) {                                                 \
-            m_loadError = "missing symbol: " name ""_s;             \
-            return false;                                           \
+            return loadFailed("missing symbol: " name);             \
         }                                                           \
     } while (0)
 
@@ -351,8 +355,7 @@ bool ObjCRuntime::load()
     SYM(m_autoreleasePoolPush, libobjc, "objc_autoreleasePoolPush");
     SYM(m_autoreleasePoolPop, libobjc, "objc_autoreleasePoolPop");
     if (!msgSend) {
-        m_loadError = "missing symbol: objc_msgSend"_s;
-        return false;
+        return loadFailed("missing symbol: objc_msgSend");
     }
 
 #undef SYM
@@ -372,8 +375,7 @@ bool ObjCRuntime::load()
     do {                                               \
         var = getClass(name);                          \
         if (!var) {                                    \
-            m_loadError = "missing class: " name ""_s; \
-            return false;                              \
+            return loadFailed("missing class: " name); \
         }                                              \
     } while (0)
 
@@ -454,8 +456,7 @@ bool ObjCRuntime::load()
         dlsym(RTLD_DEFAULT, "CFRelease"));
     if (!NSEvent::s_CGEventCreateScrollWheelEvent || !NSEvent::s_CGEventSetLocation
         || !NSEvent::s_CGMainDisplayID || !NSEvent::s_CGDisplayBounds || !NSEvent::s_CFRelease) {
-        m_loadError = "missing CoreGraphics symbols"_s;
-        return false;
+        return loadFailed("missing CoreGraphics symbols");
     }
 
     CLS(WKWebViewConfiguration::cls, "WKWebViewConfiguration");
@@ -523,8 +524,7 @@ bool ObjCRuntime::load()
     Class nsobject = getClass("NSObject");
     NavigationDelegate::cls = allocateClassPair(nsobject, "BunWKNavigationDelegate", 0);
     if (!NavigationDelegate::cls) {
-        m_loadError = "failed to allocate delegate class"_s;
-        return false;
+        return loadFailed("failed to allocate delegate class");
     }
     // Type encodings: v = void, @ = id, : = SEL.
     addMethod(NavigationDelegate::cls, sel("webView:didFinishNavigation:"),
@@ -550,8 +550,7 @@ bool ObjCRuntime::load()
     // --- register BunHostWindow : NSWindow -------------------------------
     NSWindow::hostCls = allocateClassPair(NSWindow::cls, "BunHostWindow", 0);
     if (!NSWindow::hostCls) {
-        m_loadError = "failed to allocate window class"_s;
-        return false;
+        return loadFailed("failed to allocate window class");
     }
     addMethod(NSWindow::hostCls, sel("noResponderFor:"),
         reinterpret_cast<IMP>(windowNoResponderFor), "v@::");

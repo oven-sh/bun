@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 e8e5781f2703c8509bbb7d1d4964fa1c6624fc9915e678dd0ad837b861885ff9.
+// Written against that file with the SHA-256 a783504c5252d80b7235b4f2c03803ca44971346bfa41e04deb9cd6d0285585d.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -326,14 +326,7 @@ function ClientRequest(
     // Explicitly pass through this statement as agent will not be used
     // when createConnection is provided.
   } else if (typeof agent.addRequest !== "function") {
-    // node renders ['Agent-like Object', 'undefined', 'false'] as "must be one of ..."
-    // (none of the entries are type names); Bun's native formatter always says
-    // "must be of type ...", so patch the fixed prefix while keeping its
-    // "Received ..." rendering of the offending value.
-    // https://github.com/nodejs/node/blob/v26.3.0/lib/_http_client.js#L168-L170
-    const err = $ERR_INVALID_ARG_TYPE("options.agent", ["Agent-like Object", "undefined", "false"], agent);
-    err.message = err.message.replace(" must be of type ", " must be one of ");
-    throw err;
+    throw $ERR_INVALID_ARG_TYPE("options.agent", ["Agent-like Object", "undefined", "false"], agent);
   }
   this.agent = agent as $Node.Agent | null | undefined;
 

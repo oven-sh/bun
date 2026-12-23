@@ -26,7 +26,8 @@ JSValue Error::toJS(VM& vm, JSGlobalObject* globalObject) const
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
     // Map error type to appropriate error code
-    ErrorCode errorCode;
+    ErrorCode errorCode = ErrorCode::ERR_SECRETS_PLATFORM_ERROR;
+    String message = platformMessage;
     switch (type) {
     case ErrorType::NotFound:
         errorCode = ErrorCode::ERR_SECRETS_NOT_FOUND;
@@ -45,11 +46,33 @@ JSValue Error::toJS(VM& vm, JSGlobalObject* globalObject) const
             errorCode = ErrorCode::ERR_SECRETS_ACCESS_DENIED;
         }
         break;
+    case ErrorType::None:
     case ErrorType::PlatformError:
-        errorCode = ErrorCode::ERR_SECRETS_PLATFORM_ERROR;
         break;
-    default:
-        errorCode = ErrorCode::ERR_SECRETS_PLATFORM_ERROR;
+    case ErrorType::Unavailable:
+#if OS(DARWIN)
+        message = "Security framework not available"_s;
+#elif OS(WINDOWS)
+        message = "Credential Manager not available"_s;
+#else
+        message = "libsecret not available"_s;
+#endif
+        break;
+    case ErrorType::KeychainDenied:
+        errorCode = ErrorCode::ERR_SECRETS_ACCESS_DENIED;
+        message = "Keychain access denied. In CI environments, use {allowUnrestrictedAccess: true} option."_s;
+        break;
+    case ErrorType::CreateQueryFailed:
+        message = "Failed to create query"_s;
+        break;
+    case ErrorType::CreatePasswordFailed:
+        message = "Failed to create query or password data"_s;
+        break;
+    case ErrorType::CreateUpdateFailed:
+        message = "Failed to create update dictionary"_s;
+        break;
+    case ErrorType::StoreFailed:
+        message = "Failed to store password"_s;
         break;
     }
 

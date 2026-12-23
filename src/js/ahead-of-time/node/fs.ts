@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/fs.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 391a2c740c17c25977978983b86383138f13e17050b6604e60e5d49a7aad8ea1.
+// Written against that file with the SHA-256 605d98dff1adc563c03ab82b8cb9d464852ea0aeaa000e821b1397e88a672ac5.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:fs"
@@ -1106,9 +1106,7 @@ function opendirSync(path, options?) {
   return new Dir(1, path, options);
 }
 
-// Reshape a stat error as node's eager opendir error. Stat errors arrive as
-// "ECODE: <description>, stat '<path>'"; pull out just the description before
-// re-prefixing (avoids "EACCES: EACCES: ...").
+// Reshape a stat error as node's eager opendir error.
 interface SystemError extends Error {
   errno?: number;
   syscall?: string;
@@ -1117,8 +1115,8 @@ interface SystemError extends Error {
 
 function opendirStatError(err: SystemError, path: PathLike) {
   err.syscall = "opendir";
-  const description = err.message.replace(/^[A-Z]+: /, "").replace(/, l?stat '.*'$/, "");
-  err.message = `${err.code}: ${description}, opendir '${path}'`;
+  const describeErrno = $bindgen("node_fs_binding.bind.ts", "describeErrno") as (errno: number) => string;
+  err.message = `${err.code}: ${describeErrno(err.errno!)}, opendir '${path}'`;
   return err;
 }
 

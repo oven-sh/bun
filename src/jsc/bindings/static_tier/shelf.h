@@ -27,7 +27,7 @@ OUTLINE Shelved& place_on_shelf(P s) {
   if (ROPE(s)->right >= shelf.length || shelf.items[ROPE(s)->right].rope != P_R(s)) die("a string is not on the shelf");
   return shelf.items[ROPE(s)->right];
 }
-INLINE R shelved_cell(R rope) { return !rope || ROPE(R_P(rope))->left == P_R(EMPTY) ? 0 : ROPE(R_P(rope))->left; }
+INLINE R shelved_cell(R rope) { return !rope || ROPE(R_P(rope))->left == P_R(EMPTY) ? R(0) : ROPE(R_P(rope))->left; }
 static P shelved_characters(P s) { return place_on_shelf(s).characters; }
 // As "str_matches". A search among many long strings would otherwise bring them all back.
 OUTLINE B matches_on_shelf(P s, P part, u64 at) {
@@ -53,7 +53,7 @@ static void take_from_shelf(P s) {
     memcpy(DATA(flat), characters, bytes_of_text(s)), release_storage(characters, bytes_of_text(s));
     characters = DATA(flat), ROPE(s)->left = P_R(flat);
   }
-  ((Sequence*)s)->data = P_R(characters), ROPE(s)->right = ROPE(s)->kind = 0, note_store(s + 16);
+  point_data(s, characters), ROPE(s)->right = ROPE(s)->kind = 0, note_store(s + 16);
 }
 // Only the caller has its address, so it need not wait for the end of the job. The earlier one, if any, may be the same.
 OUTLINE P shelve_new_string(P s, P earlier) {
@@ -78,7 +78,7 @@ static void sweep_shelf(Marker& m) {
 }
 // A request that is refused anyway must leave the strings where they are. Any small cell could take their room, and a read cannot throw.
 RARE B would_eviction_help(u64 bytes) {
-  for (u64 n = std::max(first_own_page, FIRST_PAGE), run = 0; shelf.length && n < PAGE_LIMIT; n++) {
+  for (u64 n = std::max(first_own_page, FIRST_PAGE), run = 0; shelf.length && n < page_limit(); n++) {
     B stays = page_state[n] == USED && (state.pages[n].size || state.pages[state.pages[n].head].used != EVICTABLE);
     if ((run = stays ? 0 : run + PAGE) >= bytes) return true;
   }
@@ -88,7 +88,7 @@ RARE B would_eviction_help(u64 bytes) {
 RARE void evict_strings(void) {
   if (is_collecting) return;
   int error = errno;
-  auto cell_of = [](u64 n) -> R { return n < shelf.length ? shelved_cell(shelf.items[n].rope) : 0; };
+  auto cell_of = [](u64 n) -> R { return n < shelf.length ? shelved_cell(shelf.items[n].rope) : R(0); };
   for (u64 n = 0; n < shelf.length; n++) {
     R cell = cell_of(n);
     if (!cell || PAGE_OF(cell)->used != EVICTABLE) continue;

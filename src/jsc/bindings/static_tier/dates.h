@@ -54,7 +54,7 @@ struct DateFields {
 OUTLINE f64 time_of_arguments(B is_local, V a, V b, V c, V d) {
   DateFields fields;
   V args[] = { a, b, c, d };
-  u32 count = state.call;
+  u32 count = argument_count();
   if (count < 2 || count > std::size(fields.values)) return NAN;
 #pragma nounroll
   for (u32 n = 0; n < count; n++) if (!fields.take(n, UNTYPED(V, (count > 4 ? state.arguments : args) + n))) return NAN;
@@ -128,8 +128,8 @@ OUTLINE f64 time_of_text(V s) {
   return keep(s), time != time ? INVALID_TIME : is_local ? from_local(time) : time;
 }
 SHORTCUT(date_new) {
-  NEED(state.call >> 32 == f && !is_prebuilding);
-  f64 time = (u32)state.call != 1 ? time_of_arguments(true, a, b, c, d) : V_is_number(a) ? V_f64(a) : is_text(a) ? time_of_text(a) : time_of(a);
+  NEED(new_target() == f && !is_prebuilding);
+  f64 time = argument_count() != 1 ? time_of_arguments(true, a, b, c, d) : V_is_number(a) ? V_f64(a) : is_text(a) ? time_of_text(a) : time_of(a);
   NEED(is_settled_time(time));
   return new_object(shapes.date, 1, with(clipped_time(time)), parts.date_prototype);
 }

@@ -95,8 +95,8 @@ SHORTCUT(tagged_text) {
 
 // Or a hole.
 INLINE V plain_prototype(V o) {
-  R proto = is_local(o) ? body_of(V_P(o))->proto : parts.steps_prototype;
-  return proto == parts.steps_prototype ? HOLE : proto ?: 1;
+  R proto = is_local(o) ? body_of(V_P(o))->proto : R(parts.steps_prototype);
+  return proto == parts.steps_prototype ? HOLE : +proto ?: 1;
 }
 template<B is_method, B converts> static V get_prototype(SIX) {
   V o = is_method ? self : a, proto = plain_prototype(o);
@@ -117,7 +117,7 @@ SHORTCUT(is_prototype_of) {
 SHORTCUT(set_prototype) {
   NEED(!the_bridge && is_ordinary(a) && (b == 1 || is_object(b)));
   Body* body = body_of(V_P(a));
-  if ((body->proto ?: 1) == b) return a;
+  if ((body->proto ?: R(1)) == b) return a;
   NEED(!SHAPE(body)->flags && !(known_summary(SHAPE(body)) & WITH_SLOT));
   for (V above = b; V_is_ref(above); above = body_of(V_P(above))->proto) NEED(above != a);
   dyn_set_prototype(V_P(a), b);
@@ -168,7 +168,7 @@ SHORTCUT(describe) {
   Key key = own_key(b);
   NEED(!may_be_unseen(key));
   i64 flags = own_flags(V_P(a), key);
-  V found = flags < 0 ? 0 : descriptor_of(V_P(a), key & 1 ? b : key, flags);
+  V found = flags < 0 ? 0 : descriptor_of(V_P(a), key & 1 ? b : +key, flags);
   return keep(a), found;
 }
 constexpr auto part_reflect_describe = part_describe;
@@ -196,7 +196,7 @@ constexpr auto part_define_property = define_property<false>, part_reflect_defin
 static struct { R from, to; } closed_shapes[32];
 INLINE auto& closed_shape(R from) { return closed_shapes[from * 0x9e3779b1 >> 27]; }
 OUTLINE V close_first(V o, u32 flags, R from) {
-  B is_shared = !(shape_of(V_P(o))->flags & UNIQUE);
+  B is_shared = !(shape_of(V_P(o))->flags & UNIQUE) && body_of(V_P(o))->shape < UPPER;
   dyn_close(V_P(o), flags);
   if (Body* b = body_of(V_P(o)); is_shared && !(SHAPE(b)->flags & UNIQUE) && !fact_rows && !is_prebuilding) closed_shape(from) = { from, b->shape };
   return o;
@@ -206,8 +206,8 @@ template<u32 flags> static V restrict_object(SIX) {
   NEED(is_record(a) ? !is_packed(V_P(a)) : is_regular(a) && is_ordinary(a));
   Body* body = (Body*)(a + (SHORT_TAG(a) == ARRAY_TAG ? 16 : 4));
   if (!(~SHAPE(body)->flags & (flags | CLOSED))) return a;
-  R from = body->shape + flags / READ_ONLY;
-  return LIKELY(closed_shape(from).from == from) ? (set_shape(body, closed_shape(from).to), a) : close_first(a, flags, from);
+  R from = body->shape.word + flags / READ_ONLY;
+  return LIKELY(closed_shape(from).from == from && !(body->shape.word & 2)) ? (set_shape(body, closed_shape(from).to), a) : close_first(a, flags, from);
 }
 constexpr auto part_freeze = restrict_object<READ_ONLY | PERMANENT>, part_seal = restrict_object<PERMANENT>, part_prevent_extensions = restrict_object<0>;
 SHORTCUT(is_frozen) {

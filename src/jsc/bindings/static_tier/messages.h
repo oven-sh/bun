@@ -85,7 +85,7 @@ struct Departure {
   JSValue shaped(V x, Shape* s) {
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto& structures = known().structures;
-    auto found = structures.find(P_R((P)s));
+    auto found = structures.find(word_for(P_R((P)s)));
     B is_known = found != structures.end(), is_in_order = true;
     JSObject* o = note(x, is_known ? JSC::constructEmptyObject(vm, found->value.get()) : JSC::constructEmptyObject(realm, realm->objectPrototype(), s->count ?: 1));
     for (u32 n = 0; n < s->count; n++) {
@@ -100,7 +100,7 @@ struct Departure {
     }
     if (is_known || !is_in_order || o->structure()->isDictionary() || o->structure()->outOfLineCapacity()) return o;
     if (structures.size() > MAX_KNOWN_NAMES / 4) structures.clear();
-    return structures.set(P_R((P)s), JSC::Strong<JSC::Structure>(vm, o->structure())), o;
+    return structures.set(word_for(P_R((P)s)), JSC::Strong<JSC::Structure>(vm, o->structure())), o;
   }
   JSValue list(V x, u32 count, B are_numbers) {
     auto scope = DECLARE_THROW_SCOPE(vm);

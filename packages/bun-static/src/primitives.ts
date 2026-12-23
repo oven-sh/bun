@@ -48,6 +48,7 @@ import {
 } from "./lir";
 import type { Rep } from "./plan";
 import { FUNCTIONS, RUNTIME } from "./runtime";
+import { BOX, type Form } from "./words";
 
 const MIN = -(2n ** 63n);
 export const IMMORTAL = -(2 ** 31);
@@ -96,13 +97,14 @@ const NARROW: Record<Rep, string> = {
   u16: "16Z",
   i16: "16S",
   u32: "",
-  R: "",
   i32: "",
   N32: "",
 };
+const FORMS: Record<Rep, Form> = { R: "Cell", slots: "Slots", data: "Data" };
 /** Integers of every width are 64 bits once they are loaded. */
 export function load(p: Place): Node {
   if (STRUCTS.has(p.rep)) return tuple(partsOf(p)!.map(load));
+  if (p.rep in FORMS) return node("Load" + FORMS[p.rep], "i", [p.base], accessOf(p));
   if (!(p.rep in NARROW)) return node("Load", KINDS[p.rep] ?? "i", [p.base], accessOf(p));
   const word = node(`Load${NARROW[p.rep]}`, "w", [p.base], accessOf(p));
   return p.rep === "B" ? word : /^[iN]/.test(p.rep) ? signed(word) : unsigned(word);
@@ -114,7 +116,7 @@ const cardAt = (address: Node) => place("u8", shr(address, Math.log2(RUNTIME.CAR
 export function store(p: Place, value: Operand): Node {
   if (STRUCTS.has(p.rep)) return seq(partsOf(p)!.map((part, n) => store(part, (value as Node).args[n])));
   const isFresh = p.base === NEW || p.base.op === "slot" || p.base === int(RUNTIME.STATE);
-  if (isFresh || !/^[PRV]$/.test(p.rep) || typeof value !== "object" || value.op === "Const")
+  if (isFresh || !/^([PRV]|slots|data)$/.test(p.rep) || typeof value !== "object" || value.op === "Const")
     return plainStore(p, value);
   return once(value, v =>
     once(p.base, base => [plainStore({ ...p, base }, v), plainStore(cardAt(add(base, p.offset)), 255)]),
@@ -122,11 +124,12 @@ export function store(p: Place, value: Operand): Node {
 }
 export function plainStore(p: Place, value: Operand): Node {
   if (STRUCTS.has(p.rep)) return seq(partsOf(p)!.map((part, n) => plainStore(part, (value as Node).args[n])));
+  if (p.rep in FORMS) return node("Store" + FORMS[p.rep], "v", [int(value), p.base], accessOf(p));
   if (!(p.rep in NARROW)) return node("Store", "v", [constant(KINDS[p.rep] ?? "i", value), p.base], accessOf(p));
   const word = typeof value === "object" ? low(value) : constant("w", value);
   return node(`Store${NARROW[p.rep].slice(0, -1)}`, "v", [word, p.base], accessOf(p));
 }
-export const increase = (p: Place, by: number) => plainStore(p, add(low(load(p)), by));
+export const increase = (p: Place, by: number) => plainStore(p, add(p.rep in FORMS ? load(p) : low(load(p)), by));
 export const state = (name: string, rep: Rep = "i64", offset = 0) =>
   place(rep, RUNTIME.STATE, RUNTIME[`&state.${name}`] - RUNTIME.STATE + offset, name);
 
@@ -151,14 +154,14 @@ export function native(name: string, ...operands: Operand[]): Node {
 const shared = (body: (x: Node) => Code) => (x: Node) => once(x, body);
 const same = (x: Node) => x;
 export const isInteger = (n: Node) => ge(n, MIN + 8n);
-export const isNumber = (x: Node, rep: Rep = "V") => (rep === "N" ? ge(x, MIN + 5n) : not(below(x, 2 ** 32)));
+export const isNumber = (x: Node, rep: Rep = "V") => (rep === "N" ? ge(x, MIN + 5n) : not(below(x, BOX)));
 export const isReference = (x: Node, rep: Rep = "V") =>
-  rep === "P" ? not(below(low(x), 16)) : below(sub(sar(x, 4), 1), 2 ** 28 - 1);
+  rep === "P" ? not(below(x, 16)) : below(sub(sar(x, 8), 1), BOX / 2 ** 8 - 1);
 /** From -2^53 up to 2^53 - 1, which a double holds exactly. */
 export const isSafe = (x: Node) => below(add(sar(x, 53), 1), 2);
-const box = (x: Node) => add(bits(x), 2 ** 32);
+const box = (x: Node) => add(bits(x), BOX);
 /** NaN for what is not a number, but one that must not be boxed again. */
-export const unbox = (x: Node) => bits(sub(x, 2 ** 32));
+export const unbox = (x: Node) => bits(sub(x, BOX));
 const codeOf = (n: Node) => bitAnd(n, 7);
 const special = (p: Node) => add(p, MIN);
 const numberOfCode = shared(code =>
@@ -276,7 +279,7 @@ export const max = (a: Node, b: Node) => node("Select", "i", [gt(a, b), a, b]);
 export const HEADER = (p: Node) => place("i32", p, 0, "header");
 export const tagOf = (p: Node) => node("Load16Z", "w", [p], accessOf(HEADER(p)));
 export const LENGTH = (p: Node) => place("u32", p, 4, "length");
-export const DATA = (p: Node) => place("R", p, 8, "data");
+export const DATA = (p: Node) => place("data", p, 8, "data");
 export const EXTRA = (p: Node) => place("u32", p, 12, "extra");
 /** Where those of a typed array are. It takes the place of both. */
 export const bytesOf = (view: Node) => load(place("i64", view, 8, "data"));
@@ -300,6 +303,7 @@ export function binOf(size: number) {
   );
 }
 
+export const wordFor = (p: Node) => (p.op === "Const" ? p : unsigned(node("NarrowCell", "w", [p])));
 const freeList = (bin: Operand) => place("R", shl(int(bin), 2), RUNTIME["&state.free"], "free");
 /** 0 for a large allocation. */
 const binAt = (p: Node) =>
@@ -311,13 +315,11 @@ export const setLeastCell = (size: number) => void (leastCell = size);
 /** As `new_cell`. Neighboring cells are the rule, so the run is shifted past each. */
 export function newCell(o: Node, size: number): Code {
   const bin = binOf(Math.max(size, leastCell));
-  const kind = bin - RUNTIME.BINS;
-  const cellSize = kind <= 16 ? 4 * kind : (5 + ((kind - 17) % 4)) << (4 + ((kind - 17) >> 2));
-  const [free, first] = [state("runs", "i64", 16 * bin), state("runs", "u32", 16 * bin + 8)];
+  const [free, first, step] = [0, 8, 16].map(offset => state("runs", "i64", 24 * bin + offset));
   return once(load(free), cells =>
     when(
       likely(ne(bitAnd(cells, 1), 0)),
-      [set(o, load(first)), store(free, shr(cells, 1)), store(first, add(o, cellSize))],
+      [set(o, load(first)), store(free, shr(cells, 1)), store(first, add(o, load(step)))],
       set(o, native("refill", bin)),
     ),
   );
@@ -330,7 +332,7 @@ export function reuseCell(o: Node, size: number): Code {
 /** The cell may be old, and filling it again has no barrier. */
 export const recycle = (o: Node, size?: number) =>
   once(size ? int(binOf(Math.max(size, leastCell))) : binAt(o), n => [
-    plainStore(place("i64", o, 0), shl(load(freeList(n)), 32)),
+    plainStore(place("i64", o, 0), shl(wordFor(load(freeList(n))), 32)),
     plainStore(cardAt(o), 255),
     plainStore(freeList(n), o),
   ]);
@@ -339,6 +341,8 @@ export const newInArena = (o: Node, size: number): Code => [
   set(o, load(state("arena.next"))),
   when(unlikely(gt(add(o, size), load(state("arena.end")))), set(o, native("arena_refill"))),
   store(state("arena.next"), add(o, size)),
+  // See references.h.
+  size % 16 > 0 && when(unlikely(ne(shr(o, 32), 0)), store(state("arena.next"), add(o, (size + 15) & -16))),
 ];
 export function tableGet(table: Node, key: number, hint: number, isExpected = false): Node {
   const n = load(state("table_hints", "u32", 4 * hint));
@@ -474,7 +478,7 @@ export const IN_LINE: Record<string, (...args: Node[]) => Node> = {
       ? native("bytes_set", view, at, size, big, value)
       : once(add(bytesOf(view), at), to => bytesAt(to, size, big).map((p, n) => store(p, shr(value, 8 * n)))),
   re_search: (code, ...rest) =>
-    once(load(place("R", add(bytesOf(code), shl(lengthOf(code), 2)), -4, "constant")), entry =>
+    once(load(place("u32", add(bytesOf(code), shl(lengthOf(code), 2)), -4, "constant")), entry =>
       choose(ne(entry, 0), node("CCall", "i", [entry, ...rest], "writes"), native("re_search", code, ...rest)),
     ),
   re_capture: n => load(registerAt(n)),

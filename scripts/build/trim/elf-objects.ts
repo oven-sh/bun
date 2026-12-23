@@ -11,7 +11,9 @@ export const isCode = (output: string) => output === ".text" || output.startsWit
 export const isMovable = (output: string) => isCode(output) || output === ".rodata" || output === ".bun_builtins";
 export const mayMove = /^\.(text|rodata|bun_builtins)(\.|$)/;
 export const isOrdinary = (output: string) => isMovable(output) || [".data", ".data.rel.ro", ".bss"].includes(output);
-export const ignoredOutputs = /^\.(debug|gdb_index|symtab|strtab|comment|shstrtab|eh_frame|rela|tbss)/;
+// The static tier's list of its own instructions keeps none of them (static_tier/sites.h).
+export const ignoredOutputs =
+  /^\.(debug|gdb_index|symtab|strtab|comment|shstrtab|eh_frame|rela|tbss)|^static_tier_sites$/;
 
 const STB_GLOBAL = 1;
 const EM_X86_64 = 62;

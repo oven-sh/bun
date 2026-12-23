@@ -530,7 +530,7 @@ SHORTCUT(bind_context) {
   return BODY(bound)->slots = bound + 40, BODY(bound)->room = 2 << 1, bound;
 }
 ONLY_COUNTED(in_context, SIX) {
-  auto [count, args] = std::pair { (u32)state.call, state.arguments };
+  auto [count, args] = std::pair { argument_count(), state.arguments };
   V outer = is_stack_low() ? overflow_counted(0) : current_context();
   if (*throwing) return 0;
   state.call = count, state.arguments = args;
@@ -566,7 +566,7 @@ static void dyn_run_jobs(u64 stops_at_tick) {
   B overflows = is_stack_low();
   do {
     V job = job_loop.job = ELEMENT(jobs, 0);
-    if (--LEN(jobs)) ((Sequence*)jobs)->data += 8, EXTRA(jobs) = (EXTRA(jobs) - 4) | SHIFTED;
+    if (--LEN(jobs)) shift_data(jobs, 8), EXTRA(jobs) = (EXTRA(jobs) - 4) | SHIFTED;
     UNLIKELY(overflows) ? overflow_counted(0) : call<0>(job, 0);
     if (keep(job), UNLIKELY(*throwing)) break;
     context_handle = 0, pause_between_jobs(allowance >> 3);
@@ -691,8 +691,8 @@ INLINE void resolve_or_reject(V promise, V value, B fails) { call<2>(fails ? par
 
 // Of a frame that waits, this is the return address of its `await`, and its value is the promise if there is one. The other states are below.
 #define AWAITS_AT(frame) UNTYPED(u32, (frame) + 28)
-// A frame IS_CALLING until it suspends. An item is the value of a step, without the object around it.
-enum { IS_CALLING, HAS_VALUE, HAS_ITEM, HAS_PROMISE };
+// A frame IS_CALLING until it suspends. An item is the value of a step, without the object around it. With any of these, the capture passes for a number.
+enum { IS_CALLING, HAS_VALUE = 1 << (ADDRESS_BITS - 32), HAS_ITEM, HAS_PROMISE };
 // In Bun, a `for await` over a generator or a synchronous iterable goes on in the context that ended the step. Its AWAITS_AT has this bit.
 constexpr u32 FOLLOWS_CONTEXT = 1u << 31;
 INLINE B is_frame(V sink) { return SHORT_TAG(sink) == FUNCTION_TAG; }
@@ -808,7 +808,7 @@ SHORTCUT(with_resolvers) {
   return new_object(parts.resolvers_shape, 3, with(promise, resolve, reject));
 }
 SHORTCUT(promise) {
-  NEED(state.call >> 32 == f && can_call(a));
+  NEED(new_target() == f && can_call(a));
   auto [promise, resolve, reject] = new_resolvers();
   call_in_frame<PROMISE_FRAME, 2>(a, 0, resolve, reject);
   if (*throwing) call<1>(reject, 0, part_catch());

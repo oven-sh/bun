@@ -1,6 +1,7 @@
 // Text to machine code that is not yet linked, and the notes by which it is unwound.
 
 import { HOME } from "../home";
+import { isSite } from "../words";
 import { bytesOf, NO_WORDS, packLive, readUnlinked, zigzag } from "../stale";
 import { CHECKERS } from "../tools";
 import { BUILT, SELDOM, UNUSED } from "./groups";
@@ -41,7 +42,7 @@ export interface Piece {
   leads?: (string | undefined)[];
 }
 export interface Assembled {
-  /** A row for each piece. Its last five columns are offsets in the lists below, and a last row has the ends of those. */
+  /** A row for each piece. Its last six columns are offsets in the lists below, and a last row has the ends of those. */
   pieces: Uint32Array;
   code: Uint8Array;
   /** For each direct call, its end and its callee. */
@@ -54,10 +55,12 @@ export interface Assembled {
   frames: Uint32Array;
   /** From `packLive`. */
   live: Uint8Array;
+  /** The end and the note of each. See sites.h. */
+  sites: Uint32Array;
   /** For linked.ts. */
   originals: Translated;
 }
-export const [PROCEDURE, PIECE, GROUP, ALIGNMENT, CODE, CALLS, NOTES, FRAMES, LIVE, COLUMNS] = Array(10).keys();
+export const [PROCEDURE, PIECE, GROUP, ALIGNMENT, CODE, CALLS, NOTES, FRAMES, LIVE, SITES, COLUMNS] = Array(11).keys();
 /** As in AOTStaticCode.h. */
 export const [END, CALLEE, NOTE, HANDLER, FIXUP] = [0, 1, 2, 3, 4];
 
@@ -158,7 +161,7 @@ export function countLeads(functions: Translated, leads: Leads) {
 export function assemble(functions: Translated, runs?: Uint8Array, shared?: Leads): Assembled {
   const piecesOf = ({ group, calls }: Procedure, whole: Piece) =>
     (runs && group !== UNUSED) || shared ? split(whole, note => calls[note] >> 1, runs, MACHINE, shared) : [whole];
-  const [rows, calls, leadOfCall, notes, frames, packed]: number[][] = [[], [], [], [], [], []];
+  const [rows, calls, leadOfCall, notes, frames, packed, sites]: number[][] = [[], [], [], [], [], [], []];
   const [numbers, distinct] = [new Map<number, Map<string, number>>(), [] as Lead[]];
   function numberOf(bytes: string | undefined, callee: number, group: number) {
     if (!bytes) return 0;
@@ -170,19 +173,31 @@ export function assemble(functions: Translated, runs?: Uint8Array, shared?: Lead
   let size = 0;
   functions.forEach(([p, saves, whole], procedure) =>
     piecesOf(p, whole).forEach(({ group, alignment, code, fixups, leads, live = NO_WORDS }, piece) => {
-      rows.push(procedure, piece, group, alignment, size, calls.length, notes.length, frames.length, packed.length);
+      rows.push(
+        procedure,
+        piece,
+        group,
+        alignment,
+        size,
+        calls.length,
+        notes.length,
+        frames.length,
+        packed.length,
+        sites.length,
+      );
       size += (codes.push(code), code.length);
       noteOf(piece && !p.hasTrap ? "" : p.name, p, saves, fixups, notes);
       packLive(live, saves, packed);
       for (let at = 0; at < fixups.length; at += FIXUP) {
         const [end, note] = [fixups[at + END], fixups[at + NOTE]];
+        if (isSite(note)) sites.push(end, note);
         if (fixups[at + CALLEE]) calls.push(end, fixups[at + CALLEE]);
         if (fixups[at + CALLEE]) leadOfCall.push(numberOf(leads?.[at / FIXUP], fixups[at + CALLEE], group));
         for (let n = p.frames[note]; n < p.frames[note + 1]; n += 2) frames.push(end, p.frames[n], p.frames[n + 1]);
       }
     }),
   );
-  rows.push(0, 0, 0, 0, size, calls.length, notes.length, frames.length, packed.length);
+  rows.push(0, 0, 0, 0, size, calls.length, notes.length, frames.length, packed.length, sites.length);
   return {
     pieces: new Uint32Array(rows),
     code: new Uint8Array(Bun.concatArrayBuffers(codes)),
@@ -192,6 +207,7 @@ export function assemble(functions: Translated, runs?: Uint8Array, shared?: Lead
     notes: new Uint8Array(notes),
     frames: new Uint32Array(frames),
     live: new Uint8Array(packed),
+    sites: new Uint32Array(sites),
     originals: process.env.BUN_STATIC_VERIFY ? functions : [],
   };
 }

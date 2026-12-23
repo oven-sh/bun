@@ -1,5 +1,6 @@
 // Cuts a function's machine code into pieces, so that the blocks which few runs need are not on the pages of those which all need.
 
+import { isSite } from "../words";
 import { moveRows } from "../stale";
 import { ARM64 } from "./arm64";
 import { CALLEE, END, FIXUP, HANDLER, NOTE, type Piece } from "./assemble";
@@ -219,7 +220,7 @@ function piecesOf(blocks: Block[], first: number, groupOf: (call: number) => num
     for (const b of blocks) {
       b.group = -1;
       for (const { call } of b.instructions)
-        if (call !== undefined) b.group = Math.min(b.group >>> 0, read(groupOf(call) % SELDOM));
+        if (call !== undefined && groupOf(call) >= 0) b.group = Math.min(b.group >>> 0, read(groupOf(call) % SELDOM));
     }
     blocks[0].group = first;
     inferGroups(blocks);
@@ -276,7 +277,8 @@ export function split(
   const calls = whole.fixups;
   const found = blocksOf(code, calls, machine);
   if (!found) return [whole];
-  const groupAt = (call: number) => groupOf(calls[call + NOTE]);
+  // A site is listed like a call, but does not tell when it runs.
+  const groupAt = (call: number) => (isSite(calls[call + NOTE]) ? -1 : groupOf(calls[call + NOTE]));
   let { blocks } = found;
   for (const b of leads ? blocks : [])
     for (const i of b.instructions) {

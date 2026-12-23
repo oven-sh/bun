@@ -36,7 +36,7 @@ static struct {
   u64 heap, drops, searches;
   f64 time;
   u32 kind, lent, turn;
-  struct { u32 slot, size, cell; } loans[CHECKING ? LENT_FRAMES / 2 : 1];
+  struct { u32 slot, size; R cell; } loans[CHECKING ? LENT_FRAMES / 2 : 1];
   B is_taken[CHECKING ? LENT_FRAMES : 1];
 } dangling;
 LARGE_TABLE(u16, dangling_visits, 1 << 18);
@@ -72,7 +72,7 @@ template<Pile pile> [[clang::preserve_most]] OUTLINE P add_to_pile(u64 size) {
   return raise_top(pile), cell;
 }
 template<Pile pile> INLINE P take_owned(u64 size) {
-  R cell = piles[pile][top_of(pile)];
+  Address cell = piles[pile][top_of(pile)];
   if (UNLIKELY(!cell || (pile >= VIEWS && !(HEADER(R_P(cell)) & IS_PILED)) || (!PILE_SIZES[pile] && size_of_cell(cell) - size > 3 * size))) {
     u32 bin = bin_of(size) + (pile < VIEWS) * BINS;
     return is_shut(pile) && size <= MAX_SMALL && has_cell(bin) ? take_from_run(bin) : add_to_pile<pile>(size);
@@ -87,7 +87,7 @@ template<Pile first> INLINE P owned_cell(u64 size) {
 [[clang::preserve_most]] OUTLINE void release_piles(void) {
   for (u32 pile = 0; pile < PILES; pile++)
 #pragma nounroll
-    for (u16& floor = pile_floors[pile]; floor < top_of(pile); floor++) ((volatile R*)piles[pile])[floor] = 0;
+    for (u16& floor = pile_floors[pile]; floor < top_of(pile); floor++) ((volatile u32*)piles[pile])[floor] = 0;
   bare_region = state.region;
 }
 // Leaves all that is in use to the collector. This comes before any code that no proof has looked at.

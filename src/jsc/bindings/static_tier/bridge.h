@@ -20,7 +20,7 @@ constexpr u64 WRAPPER_BYTES = 1024;
 constexpr u64 SPARE_PAGES = (64 << 20) / PAGE;
 // Or has taken half the room that was left. Nothing else may collect while only the engine's strings arrive.
 INLINE u64 next_page_limit(void) {
-  i64 left = PAGE_LIMIT - std::max(first_own_page, FIRST_PAGE) - state.used_pages;
+  i64 left = last_page_limit() - std::max(first_own_page, FIRST_PAGE) - state.used_pages;
   return pages_in_use() + std::clamp<i64>(left / 2, SPARE_PAGES / 4, pages_in_use() + SPARE_PAGES);
 }
 constexpr i64 ANCHOR_CREDIT = 1 << 15, MAX_WEAK_KEYS = 1 << 15;
@@ -92,8 +92,8 @@ struct Bridge {
   HashMap<JSC::Symbol*, i32> symbol_ids;
   HashMap<JSC::Symbol*, String> unsent_symbols;
   // Those of the program. These do not keep them: see unpair_symbols.
-  HashMap<u32, R> own_symbols;
-  HashMap<R, u32> own_symbol_ids;
+  HashMap<u32, Address> own_symbols;
+  HashMap<Address, u32> own_symbol_ids;
   u32 last_symbol_id { 0 };
   // See unpair_lost_symbols.
   u32 lasting_symbols { 0 };
@@ -860,7 +860,7 @@ static void prepare_object(JSObject* o) {
 }
 RARE u64 room_for_long(JSValue x, u64 length) {
   // The engine's strings may be four times as long.
-  if (length >= MAX_LENGTH) return HEAP_END;
+  if (length >= MAX_LENGTH) return UPPER_END;
   if (x.isSymbol()) return 0;
   auto* text = JSC::asString(x)->tryGetValueImpl();
   return text && original_of_long(text) ? 0 : (with_fence(16 + (length << !JSC::asString(x)->is8Bit())) + PAGE - 1) & -PAGE;
@@ -872,7 +872,7 @@ INLINE u64 room_to_cross(JSValue x) {
 }
 // Nothing collects on the engine's stack, so `host_switch` does it. This comes before the message is started.
 RARE B program_has_room(u64 bytes) {
-  if (bytes >= HEAP_END) return false;
+  if (bytes >= UPPER_END) return false;
   if (!STRESSING && !lacks_pages_for(bytes + ROOM_FOR_ERROR)) return true;
   void* waiting = engineStack;
   BRIDGE.wanted_room = bytes, switchStack(&engineStack, nullptr, [] { return programStack; });
@@ -1210,7 +1210,7 @@ INLINE JSValue make_request(JSC::JSGlobalObject* realm, i32 op, u64 count, auto 
     if (JSObject* o = x.getObject(); o && o != BRIDGE.gift) prepare_object(o);
     if (!x.isCell() || x.isObject()) continue;
     room += room_to_cross(x);
-    if (UNLIKELY(x.isSymbol()) && room < HEAP_END) prepare_symbol(JSC::asSymbol(x));
+    if (UNLIKELY(x.isSymbol()) && room < UPPER_END) prepare_symbol(JSC::asSymbol(x));
   }
   RETURN_IF_EXCEPTION(scope, {});
   // An error would give a script the main realm.

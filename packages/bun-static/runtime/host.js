@@ -176,7 +176,8 @@ function passingSymbol(key, description) {
     pruneSymbolsAt = passingSymbols.size + (passingSymbols.size >> 2) + 4096;
   }
   const symbol = newSymbol(description, key);
-  return (passingSymbols.set(key, ($c_address_of(symbol) - $c_address_of(Symbol.iterator)) | 0), symbol);
+  const distance = (($c_address_of(symbol) / 16) | 0) - (($c_address_of(Symbol.iterator) / 16) | 0);
+  return (passingSymbols.set(key, distance | 0), symbol);
 }
 const registeredSymbol = name => symbolFor(`@${name}`, name);
 __native(Symbol, function (description) {

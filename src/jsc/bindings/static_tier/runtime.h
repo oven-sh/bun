@@ -7,19 +7,21 @@ INLINE i64 f64_i64(f64 x) { return _mm_cvttsd_si64(_mm_set_sd(x)); }
 #else
 INLINE i64 f64_i64(f64 x) { return fabs(x) < 0x1p63 ? (i64)x : INT64_MIN; }
 #endif
-INLINE P R_P(R x) { return (P)(u64)x; }
-INLINE R P_R(P x) { return (u64)x; }
+INLINE P R_P(Address x) { return (P)x; }
+INLINE Address P_R(P x) { return (u64)x; }
 INLINE V P_V(P x) { return (V)x; }
 INLINE P V_P(V x) { return (P)x; }
 INLINE B P_is_ref(P x) { return (u64)x >= 16; }
-INLINE B V_is_ref(V x) { return x - 16 < (1ul << 32) - 16; }
-INLINE B V_is_number(V x) { return x >> 32; }
+INLINE u32 argument_count(void) { return state.call % (1 << TARGET_SHIFT); }
+INLINE V new_target(void) { return state.call >> TARGET_SHIFT; }
+INLINE B V_is_ref(V x) { return x - 16 < (1ul << ADDRESS_BITS) - 16; }
+INLINE B V_is_number(V x) { return x >> ADDRESS_BITS; }
 INLINE V f64_V(f64 x) {
-  V v = __builtin_bit_cast(u64, x) + (1ul << 32);
-  __builtin_assume(v >> 32);
+  V v = __builtin_bit_cast(u64, x) + (1ul << ADDRESS_BITS);
+  __builtin_assume(v >> ADDRESS_BITS);
   return v;
 }
-INLINE f64 V_f64(V x) { return from_bits(x - (1ul << 32)); }
+INLINE f64 V_f64(V x) { return from_bits(x - (1ul << ADDRESS_BITS)); }
 INLINE V i64_V(i64 x) { return f64_V(x); }
 INLINE i64 V_i64(V x) { return f64_i64(V_f64(x)); }
 INLINE B N_is_int(N x) { return x >= INT64_MIN + 8; }
@@ -565,7 +567,8 @@ OUTLINE u32 prepare_start(void) {
   for (Page*& page : state.current) page = &no_page;
   for (u64 size = 0; size <= MAX_TABULATED; size += 4) state.bins[size / 4] = computed_bin(size);
   memset(state.mask, 255, 16);
-  for (u32 n = 0; Vector* v : { &state.re_stack, &retired_shapes, &weak_lists, permanent_cells, unique_bodies, &arena_chunks }) *v = Vector { (u32*)state.first_storage[n++], 0, FIRST_STORAGE / 4 };
+  auto lend = [n = 0]<typename T>(VectorOf<T>& v) mutable { v = { (T*)state.first_storage[n++], 0, FIRST_STORAGE / sizeof(T) }; };
+  lend(state.re_stack), lend(retired_shapes), lend(weak_lists), lend(permanent_cells[0]), lend(unique_bodies[0]), lend(arena_chunks);
   start_text();
   start_tracing();
   if (program.prebuilt != RESTORES) leave_gap();

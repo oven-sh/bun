@@ -15,6 +15,7 @@ import { packSource } from "../source";
 import type { LiveTable } from "../stale";
 import { imageOf, progress, writeSymbols } from "../tools";
 import { TYPEOF } from "../types";
+import { BOX, HEAP_FIELDS } from "../words";
 import { placeDeclaration, positionAt } from "./annotations";
 import { B, BL } from "./arm64";
 import {
@@ -28,6 +29,7 @@ import {
   NOTES,
   PIECE,
   PROCEDURE,
+  SITES,
   type Assembled,
 } from "./assemble";
 import { DOUBTS } from "./doubts";
@@ -114,6 +116,8 @@ type Gathered = {
 export class Linker {
   descriptions = new Map<number, Linked>();
   prelude!: Stages["data"];
+  /** The last run of columns. Each begins with the one before it and its own end. */
+  #columns = 0;
   #parts: (CompiledPart & { numbers: Int32Array; assembled?: Promise<Assembled> })[] = [];
   /** Each link has a number, a name, the first group that needs it, and an address. */
   #numbers = new Map<string, number>();
@@ -414,7 +418,7 @@ export class Linker {
     const variable = (value: number) => variables[variables.push(image.holds(image.array([value, 0]), "V")) - 1];
     const wordsOf = (x: number | string | string[]) =>
       typeof x === "object"
-        ? [Number(BigInt(x[0]) & 0xffffffffn), Number(BigInt(x[0]) >> 32n) + 1]
+        ? [Number(BigInt(x[0]) & 0xffffffffn), Number(BigInt(x[0]) >> 32n) + BOX / 2 ** 32]
         : [typeof x === "string" ? place(this.#numbers.get(x)!) : x, 0];
     const { graph } = this.front.outline;
     const cells = new Map<string, number>();
@@ -541,7 +545,7 @@ export class Linker {
         ]);
         // See static_tier/idioms.h.
         const matcher = new Uint32Array(image.slice(list + 8, list + 12).buffer)[0] + 32;
-        image.words(matcher, 0, 2 ** 30 + (code?.[0] ?? 0));
+        image.words(matcher, 0, 2 ** 30 + 2 ** 16 + (code?.[0] ?? 0));
         if (isUsed) this.#literals.set(code!, matcher);
         return list;
       },
@@ -558,8 +562,10 @@ export class Linker {
       K: () => {
         const stride = this.#savesPages && sizeOfColumns >= ROOMY_COLUMNS ? COLUMN_STRIDE : 4 * COLUMN_STRIDE;
         sizeOfColumns += 4 * stride;
+        if (image.reserve(0) !== endOfColumns) this.#columns = image.array([this.#columns, 0]);
         image.array(Array(image.reserve(0) === endOfColumns ? stride : RUNTIME.COLUMN).fill(-1));
-        return (endOfColumns = image.reserve(0)) - 4 * RUNTIME.COLUMN;
+        image.words(this.#columns + 4, (endOfColumns = image.reserve(0)));
+        return endOfColumns - 4 * RUNTIME.COLUMN;
       },
       ...rosterPlacers(image, link => place(this.#numbers.get(link)!)),
       g: () => variable(0),
@@ -652,7 +658,7 @@ export class Linker {
       groups.push(mark ? this.#searched(mark) : UNUSED);
     });
     order.sort((a, b) => this.#placeOf(groups[b]) - this.#placeOf(groups[a]));
-    const { code, live, starts } = linkProcedures([prelude.unlinked, matchers.unlinked], order, noted);
+    const { code, live, sites, starts } = linkProcedures([prelude.unlinked, matchers.unlinked], order, noted);
     if (prelude.original) {
       const placed = new Set(order);
       const originals = originalsOf(prelude.original, names, starts, RUNTIME.CODE).filter((_, n) => placed.has(n));
@@ -663,7 +669,7 @@ export class Linker {
     for (const [at, n] of prelude.fixups) this.#image.words(at, starts[n]);
     for (const [at, n] of matchers.fixups) this.#image.words(at, starts[first + n]);
     const common = starts[order.find(n => this.#isCommon(groups[n]))!];
-    return { code, live, starts, common, symbols: order.map(n => [starts[n], names[n]] as const) };
+    return { code, live, sites, starts, common, symbols: order.map(n => [starts[n], names[n]] as const) };
   }
   /** Those that have all of their addresses by now. Shapes get theirs last. */
   #assemble() {
@@ -728,7 +734,7 @@ export class Linker {
     const gathered = await this.#gather();
     this.front[Symbol.dispose]();
     progress(`emitted ${data.length} bytes of data`);
-    const { code, notes, symbols, rare } = this.#join(inferred.code, inferred.live, gathered, traces);
+    const { code, notes, symbols, rare } = this.#join(inferred.code, inferred.live, inferred.sites, gathered, traces);
     if (rare) this.#reads.push([inferred.common, rare, AT_ONCE]);
     if (reads) image.words(reads, ...this.#reads.flat());
     if (options.keep) writeFileSync(join(options.keep, "removed.txt"), this.#removed());
@@ -743,6 +749,8 @@ export class Linker {
         moves: +!this.front.options.without?.includes("moving"),
         compresses: +!this.front.options.without?.includes("compression"),
         compresses_at_work: +!this.front.options.without?.includes("cold"),
+        ...HEAP_FIELDS,
+        columns: this.#columns,
         finds_dangling: +FINDS_DANGLING,
         trims: +!this.front.options.without?.includes("trimming"),
         tours: +!!this.front.options.withTours,
@@ -755,6 +763,7 @@ export class Linker {
         code,
         notes,
         kinds: image.kinds(data.length),
+        sites: inferred.sites,
         live: inferred.live.finish(),
         quotes: Buffer.alloc(0),
         source: kept,
@@ -855,7 +864,13 @@ export class Linker {
     }
     return all;
   }
-  #join(first: Buffer, live: LiveTable, { assembled, functions, leads, table }: Gathered, traces: FrameTable) {
+  #join(
+    first: Buffer,
+    live: LiveTable,
+    sites: number[],
+    { assembled, functions, leads, table }: Gathered,
+    traces: FrameTable,
+  ) {
     const [image, parts, checking] = [this.#image, this.#parts, !!this.front.options.check];
     // All that follows is by the number of a piece.
     const count = assembled.reduce((sum, { pieces }) => sum + pieces.length / COLUMNS - 1, 0);
@@ -977,6 +992,8 @@ export class Linker {
       code.set(own.code.subarray(pieces[row + CODE], pieces[next + CODE]), at);
       for (let from = pieces[row + NOTES], to = noteStarts[n]; from < pieces[next + NOTES];)
         notes[to++] = own.notes[from++];
+      for (let site = pieces[row + SITES]; site < pieces[next + SITES]; site += 2)
+        sites.push(at + own.sites[site], own.sites[site + 1]);
       for (let call = pieces[row + CALLS]; call < pieces[next + CALLS]; call += 2) {
         const [end, callee, lead] = [at + calls[call], calls[call + 1], leadOfCall[call >> 1]];
         const target =

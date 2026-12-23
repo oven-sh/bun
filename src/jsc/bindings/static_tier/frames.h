@@ -174,7 +174,7 @@ static P dyn_frames(u64 limit, V above, u64 walk, V awaits) {
     static struct { u32 pc, offset_at; } recent[128];
     auto& known = recent[key_hash(pc) % std::size(recent)];
     if (known.pc != pc) known = { pc, 0 }, each_frame(pc, [&](const Frame& f) { if (f.flags & TRACKED) known.offset_at = f.callee; });
-    ELEMENT(out, LEN(out)++) = known.offset_at && fp ? UNTYPED(R, fp + UNTYPED(i32, R_P(known.offset_at))) : 0;
+    ELEMENT(out, LEN(out)++) = known.offset_at && fp ? UNTYPED(R, fp + UNTYPED(i32, R_P(known.offset_at))) : R(0);
   });
   for (u32 n = count; n < count + waiting; n++)
     if (V waiter = ELEMENT(V_P(awaits), n - count); V_is_number(waiter)) KEY_AT(trace, n) = V_f64(waiter);
@@ -340,7 +340,7 @@ static P dyn_frames_text(P list, u64 is_report) {
     if (!f || !(is_fixed = is_function(f) && count < 30 && (n < 3 || (KEY_AT(trace, n - 3) & ~AWAITS_THERE) < IN_TEXT))) continue;
     P name = own_text(f, "name");
     is_fixed = P_V(name) < HEAP && !own_text(f, "displayName");
-    facts[count++] = 2 * n + (f == ELEMENT(list, 1)), facts[count++] = P_R(name), facts[count++] = INFO(f)->to;
+    facts[count++] = 2 * n + (f == ELEMENT(list, 1)), facts[count++] = word_for(P_R(name)), facts[count++] = INFO(f)->to;
   }
   for (auto& known : recent)
     if (is_fixed && known.trace && str_equals(R_P(known.trace), trace) && !memcmp(known.facts, facts, sizeof facts)) return V_P(known.text);

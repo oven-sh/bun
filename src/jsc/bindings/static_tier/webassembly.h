@@ -346,7 +346,7 @@ INLINE V call_export(SIX) {
   const Type& type = *row.type;
   if (UNLIKELY(type.has_vectors || is_stack_low())) return throw_trap(type.has_vectors ? Trap::TypeErrorInvalidValueUse : Trap::StackOverflow);
   u64 few[FIRST_ON_STACK], *words = UNLIKELY(type.on_stack) ? (u64*)__builtin_alloca(8 * (FIRST_ON_STACK + type.on_stack)) : few;
-  u32 count = state.call;
+  u32 count = argument_count();
   const V first[] = { a, b, c, d }, *args = count > 4 ? state.arguments : first;
   // A conversion may change the list that has the arguments.
   for (u32 n = 0; auto at : type.parameters) words[at.word] = n < count ? UNTYPED(V, args + n++) : 0;
@@ -733,7 +733,7 @@ static B wasm_open_window(P record, P window, u32 pages) {
   u64 start = roundUpToMultipleOf(step, find_pages(count + step - 1));
   state.used_pages -= count, pages_since_rest -= count, until_collection += size;
   claim_pages(start, start, start + count, true), state.pages[start].is_bytes = true;
-  for (u64 n = start; n < start + count; n++) blank_pages[n] = true;
+  for (u64 n = start; n < std::min(start + count, LOWER_PAGES); n++) blank_pages[n] = true;
   world->windows.append(start * PAGE), world->window_bytes.used += size;
   if (!alias(thing_of<Memory>(record).base, PAGE_START(start), size)) return end_alias(PAGE_START(start), size), false;
   return set_bytes(window, 0, PAGE_START(start), OWNS_BYTES), true;

@@ -21,7 +21,7 @@ INLINE P contents_of(V buffer) {
 INLINE P empty_view(i32 tag, R prototype, V buffer = 0) {
   P view = new_cell(40, true);
   *(Typed*)view = Typed { { tag }, 0, view + 32 };
-  UNTYPED(V, view + 32) = buffer, set_body(view + 16, buffer ? shapes.view : REALM->empty_shape, prototype, P_R(view + 32), 1 << 1);
+  UNTYPED(V, view + 32) = buffer, set_body(view + 16, buffer ? shapes.view : R(REALM->empty_shape), prototype, P_R(view + 32), 1 << 1);
   return view;
 }
 static P new_view(i32 tag, R prototype, u64 count) {
@@ -54,7 +54,7 @@ OUTLINE V view_of_arguments(i32 tag, V source, V start, V count) {
   return view_over(tag, prototype_of_views(tag), source, offset, count ? V_i64(count) : (LEN(bytes) - offset) >> std::countr_zero(size));
 }
 template<i32 tag> static V construct_view(SIX) {
-  V view = state.call >> 32 == f ? view_of_arguments(tag, a, b, c) : 0;
+  V view = new_target() == f ? view_of_arguments(tag, a, b, c) : 0;
   NEED(view);
   return view;
 }
@@ -94,7 +94,7 @@ SHORTCUT(typed_from) {
 }
 SHORTCUT(data_view_new) {
   P bytes = contents_of(a);
-  NEED(state.call >> 32 == f && bytes && (!b || is_count(b, LEN(bytes))) && (!c || is_count(c, LEN(bytes))));
+  NEED(new_target() == f && bytes && (!b || is_count(b, LEN(bytes))) && (!c || is_count(c, LEN(bytes))));
   u64 offset = b ? V_i64(b) : 0;
   V view = view_over(U8_TAG, parts.bytes_prototype, a, offset, c ? V_i64(c) : LEN(bytes) - offset);
   NEED(view);

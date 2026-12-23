@@ -1,6 +1,7 @@
 // Functions of static_tier/layout.h or primitives.ts that the prelude calls as `$c_name(...)`.
 
 import * as T from "./types";
+import { BOX } from "./words";
 
 const DOUBLE = T.make(T.DOUBLE);
 const STRING = T.make(T.STR);
@@ -103,7 +104,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   str_float: native("s", DOUBLE),
   text_quote: native("is", T.LENGTH),
   array_expect: native("i", VOID),
-  address_of: native("p", T.int(0, 2 ** 32 - 1)),
+  address_of: native("p", T.int(0, BOX - 1)),
   text_begin: native("", T.LENGTH),
   text_reset: native("i", VOID),
   text_add: native("is", T.LENGTH),

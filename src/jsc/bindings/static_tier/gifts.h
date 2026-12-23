@@ -11,7 +11,7 @@ constexpr u64 GIFT_PORTION = 1 << 16, GIFT_LEVELS = 16;
 constexpr u64 USUAL_GIFT_ITEMS = 4 << 20, MAX_HEAP_FOR_GIFTS = 1 << 30;
 
 // Generous, in bytes of the program's heap. That of an object is without its members, and also does for a handle.
-INLINE u64 room_for_text(u64 length, B is_narrow) { return length >= MAX_LENGTH ? HEAP_END : 48 + (length << !is_narrow) + length / 2; }
+INLINE u64 room_for_text(u64 length, B is_narrow) { return length >= MAX_LENGTH ? UPPER_END : 48 + (length << !is_narrow) + length / 2; }
 INLINE u64 room_for_member(JSValue x) { return !x.isCell() ? 16 : x.isString() ? room_for_text(JSC::asString(x)->length(), JSC::asString(x)->is8Bit()) : 160; }
 // What all parts of a gift need together.
 struct GiftBudget {
@@ -19,7 +19,7 @@ struct GiftBudget {
   B was_refused = false;
   NEVER_INLINE B ask(u64 total, u64 doubled) {
     total += total / 8;
-    was_refused = was_refused || total >= HEAP_END || !has_room(total) || (doubled > 2 << 20 && !has_memory_for(2 * doubled));
+    was_refused = was_refused || total >= UPPER_END || !has_room(total) || (doubled > 2 << 20 && !has_memory_for(2 * doubled));
     return !was_refused && (granted = total);
   }
   // The heap has those members by now, and they have mostly taken far less.

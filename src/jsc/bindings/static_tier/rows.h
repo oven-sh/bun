@@ -33,7 +33,7 @@ OUTLINE V record_by_names(Databases::Row& row, u64 how, V names, R prototype) {
     if (!x) return 0;
     put_member(o, (key_at(names, n), ELEMENT(names, n)), x);
   }
-  if (Shape* s = SHAPE(BODY(o)); !s->flags && s->count == count && count <= MAX_LATE_KEYS) row.shape = P_R((P)s);
+  if (Shape* s = SHAPE(BODY(o)); !s->flags && s->count == count && count <= MAX_LATE_KEYS) row.shape = word_for(P_R((P)s));
   return o;
 }
 // Unless it is a list, it has the prototype of the model. "names" is an array in which this keeps those of the columns.
@@ -50,8 +50,8 @@ static V make_row(i64 statement, u64 how, V names, V model) {
   if (!is_record(model)) return 0;
   for (; LEN(names) < count; row->shape = 0) part_push(names, P_V(str_of(Databases::nameOfColumn(statement, LEN(names)))));
   if (!row->shape) return record_by_names(*row, how, names, BODY(model)->proto);
-  RELEASE_ASSERT(((Shape*)R_P(row->shape))->count == count);
-  V o = new_object(row->shape, count, with_all(0, 0, count), BODY(model)->proto);
+  RELEASE_ASSERT(((Shape*)R_P(address_for(row->shape)))->count == count);
+  V o = new_object(address_for(row->shape), count, with_all(0, 0, count), BODY(model)->proto);
   for (u64 n = 0; n < count; n++) if (V x = value_of_column(row->columns[n], how); set_field(o, n, x), !x) return 0;
   return o;
 }

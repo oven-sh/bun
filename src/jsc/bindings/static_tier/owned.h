@@ -30,7 +30,7 @@ static V part_owned_cell(V value) { return new_record<IN_REGION>(1, with(value))
 MAKES_RECORDS(part_owned_make, IN_REGION)
 static V part_owned_record(V count) { return new_record<IN_REGION>(count, with_all(0, 0, count)); }
 static V part_owned_rest(V from, V, V a, V b, V c, V d) {
-  u32 count = state.call;
+  u32 count = argument_count();
   if (count > 4 || count < from) return part_rest(from, 0, a, b, c, d);
   for (count -= from; from--;) a = b, b = c, c = d;
   V list = owned_array_of(a, b, c, d);
@@ -40,7 +40,7 @@ static V part_owned_rest0(V, V, V a, V b, V c, V d) { return part_owned_rest(0, 
 constexpr auto part_owned_instance = new_instance<IN_REGION>;
 
 // With --check, a drop leaves nothing that could pass for an object. The first takes an address, plus its size << 32.
-static V part_drop_framed(V place) { return FINDS_DANGLING ? end_loan_of(place) : place && memset(R_P((R)place), 0xdb, place >> 32); }
+static V part_drop_framed(V place) { return FINDS_DANGLING ? end_loan_of(place) : place && memset(R_P((u32)place), 0xdb, place >> 32); }
 static V part_drop_region(V tops) {
   if (FINDS_DANGLING) return drop_piles_for_good(tops);
   for (u32 pile = 0; pile < PILES; pile++)

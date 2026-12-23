@@ -109,10 +109,10 @@ function kindsOfProven({ may, kind, functions }: Proven) {
 const BY_LINK: Record<string, number> = { s: STRING, f: tagged(TAG.function), p: REFERENCE };
 const STUBS = ["", ...FUNCTIONS.keys().map(name => name.replace(/^part_/, ""))];
 
-const BOX = 2n ** 32n;
-const ADDRESSES = [RUNTIME.IMAGE, RUNTIME.HEAP - 8, RUNTIME.HEAP, 2 ** 31, 0xfffe0000].map(BigInt);
+const BOX = 2n ** BigInt(RUNTIME.ADDRESS_BITS);
+const ADDRESSES = [RUNTIME.IMAGE, RUNTIME.HEAP - 8, RUNTIME.HEAP, 2 ** 31, 0xfffe0000, 2 ** 32, 2 ** 34].map(BigInt);
 const NUMBERS = [0n, 0x3ff00000n, 0x7ff80000n, 0x80000000n, 0xfff80000n].flatMap(high =>
-  [0n, 1n, 2n, 3n, 4n, 5n, 64n, ...ADDRESSES].map(low => (high + 1n) * BOX + low),
+  [0n, 1n, 2n, 3n, 4n, 5n, 64n, ...ADDRESSES].map(low => (high << 32n) + BOX + low),
 );
 const kindsOfConstant = (n: bigint) => (n < 5n ? 1 << Number(n) : n === BOX ? LEAST : n > BOX ? NUMBER : ALL);
 const isConstant = (term: Term | undefined, n: number | bigint) => term?.op === "Const" && term.x === `${n}`;
@@ -304,6 +304,7 @@ class Audit extends Terms {
   /** Whether a test of some bits of the field has had that outcome. */
   #hasTested(base: Term, offset: number, wanted: boolean, bits?: number) {
     const after = (test: Term, outcome: boolean, [o]: Term[]) => {
+      if (test.op === "Equal" && isConstant(test.args[1], 0)) [test, outcome] = [test.args[0], !outcome];
       const word = !bits ? test : test.op === "BitAnd" && isConstant(test.args[1], bits) && test.args[0];
       return +!(outcome === wanted && word && fieldOf(word, o, offset));
     };
@@ -439,8 +440,8 @@ class Audit extends Terms {
   /** Of the address that a cache gives: (slots & mask) + offset. */
   #siteOf(address: Term) {
     const [masked, offset] = bare(address).op === "Add" ? bare(address).args : [];
-    const site = masked?.op === "BitAnd" && offset.args[0];
-    return site && site.op === "Link" && fieldOf(offset, site, 12) && fieldOf(masked.args[1], site, 8)
+    const site = masked?.op === "BitAnd" && masked.args[1].op === "SExt32" && bare(offset).args[0];
+    return site && site.op === "Link" && fieldOf(offset, site, 12) && fieldOf(masked.args[1].args[0], site, 8)
       ? site
       : undefined;
   }
@@ -499,9 +500,9 @@ class Audit extends Terms {
     }
     if (fixed && (fixed.op === "Slot" ? size < 8 : !BY_LINK[fixed.x[0]])) return false;
 
-    const site = !fixed && this.#siteOf(rest[0]);
+    const site = !fixed && this.#siteOf(access.args[0]);
     if (site) {
-      const slots = bare(rest[0]).args[0].args[0];
+      const slots = bare(access.args[0].args[0].args[0]);
       return (writes || !this.#isFresh(slots) || !this.#matchesSite(slots.args[0], +slots.x - 8, site)) && "a cache";
     }
     const bytes = take(t => t.op === "Load" && !t.isWord && t.x === "8" && this.#is(t.args[0], TYPED));
@@ -515,7 +516,13 @@ class Audit extends Terms {
     if (rest.length) return "a known form";
     if (object.op === "Load" && isConstant(object.args[0], RUNTIME["&state.arguments"])) {
       const call = this.pure("Const", [], `${RUNTIME["&state.call"]}`);
-      return !this.#holds("Below", [], (a, b) => isConstant(a, offset / 8) && fieldOf(b, call, 0)) && "an argument";
+      return (
+        !this.#holds(
+          "Below",
+          [],
+          (a, b) => isConstant(a, offset / 8) && b.op === "BitAnd" && fieldOf(b.args[0], call, 0),
+        ) && "an argument"
+      );
     }
     if (object.op === "Parameter" && !+object.x && offset % 8 === 0 && offset >= CAPTURES)
       return offset >= CAPTURES + 8 * this.captures && "a capture";
@@ -683,7 +690,7 @@ class Audit extends Terms {
     if (used.some(value => this.#mayBeUnset(value) && !this.#isSet(value))) return "a value";
     // The program could read the address of an object from there.
     if (op === "Store" && isDouble(first()) && !this.#isNumeric(first())) return "a number";
-    if (op.startsWith("Load") || op.startsWith("Store")) return this.#access(this.at(this.#line));
+    if (op.startsWith("Load") || op.startsWith("Store")) return this.#access(bare(this.at(this.#line)));
     // The runtime stores where it is told to.
     if (stub === "store") return this.#access({ ...this.at(this.#line), op: "Store", x: "0" });
     // The strings of one character.

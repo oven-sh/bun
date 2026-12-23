@@ -3,9 +3,9 @@
 
 // A key is an integer n as 2n + 1, a symbol, a string of the image, or a heap string that equals none of those.
 // Every name that the program mentions is in the image, so it compares by address.
-typedef u32 Key;
+typedef Word<true> Key;
 // Whether it is such a string. A symbol may be there too: see symbols.h.
-INLINE B key_on_heap(Key key) { return !(key & 1) && key >= HEAP && LIKELY(TAG(R_P(key)) == STRING_TAG); }
+INLINE B key_on_heap(Key key) { return !(key & 1) && key.word >= HEAP && LIKELY(TAG(R_P(key)) == STRING_TAG); }
 INLINE B fits_key(i64 n) { return (u64)n + (1 << 30) < 1u << 31; }
 // The integer of at most ten digits that prints as `s`, or INT64_MIN.
 // Of up to eight digits in Latin-1, all at once. Otherwise -1.
@@ -35,7 +35,7 @@ INLINE void count_as_built(u32 cause) { state.counting = { cause ? 0 : 2u, !!cau
 INLINE void note_use(u32 hash) {
   if (UNLIKELY(marks) && !state.counting.cause) marks[(hash * 0x9e3779b1 >> 7) % MARKS] = 1;
 }
-INLINE P find_atom_in(R table, u32 mask, P s, u32 hash) {
+INLINE P find_atom_in(u32 table, u32 mask, P s, u32 hash) {
   for (u32 at = hash;; at++) {
     // The top of the hash is there too, so that a miss touches no other page.
     u32 entry = ((u32*)R_P(table))[at & mask];
@@ -69,17 +69,17 @@ static P key_slice(P s, u64 from, u64 to) {
 }
 OUTLINE Key other_key(V name);
 INLINE Key key_of(V name) {
-  if (!V_is_ref(name)) return V_is_number(name) && V_i64(name) == V_f64(name) && fits_key(V_i64(name)) ? 2 * V_i64(name) + 1 : other_key(name);
+  if (!V_is_ref(name)) return V_is_number(name) && V_i64(name) == V_f64(name) && fits_key(V_i64(name)) ? Key(2 * (u32)V_i64(name) + 1) : other_key(name);
   P s = V_P(name);
   if (TAG(s) != STRING_TAG) return name;
-  if (UNLIKELY(LEN(s) && (u8)(*CHARS(s) - '-') <= '9' - '-') && fits_key(spelled_integer(s))) return 2 * spelled_integer(s) + 1;
+  if (UNLIKELY(LEN(s) && (u8)(*CHARS(s) - '-') <= '9' - '-') && fits_key(spelled_integer(s))) return 2 * (u32)spelled_integer(s) + 1;
   return P_R(interned(s));
 }
 OUTLINE Key other_key(V name) { return key_of(P_V(to_string(name))); }
 
 // A set of keys in the image: a mask, then pairs of a key and a number that is not 0.
 INLINE u32 key_hash(Key key) { return key * 0x9e3779b1 >> 7; }
-INLINE u32 image_lookup(R set, Key key) {
+INLINE u32 image_lookup(u32 set, Key key) {
   const u32* words = (u32*)R_P(set);
   for (u32 at = key_hash(key);; at++) {
     const u32* pair = words + 1 + 2 * (at & words[0]);
@@ -91,7 +91,7 @@ INLINE u32 image_lookup(R set, Key key) {
 #define NO_INDEX ((u64)INT64_MIN)
 OUTLINE u64 long_name_index(V name) {
   Key key = key_of(name);
-  if (key & 1) return (i32)key >> 1;
+  if (key & 1) return (i32)key.word >> 1;
   P s = R_P(key);
   u64 index = 0, digits = 0;
   if (TAG(s) == STRING_TAG && LEN(s) == 10)
@@ -122,7 +122,7 @@ struct Probe {
   [[gnu::always_inline]] u32& operator*() const { return index[at & mask]; }
   [[gnu::always_inline]] B step(void) { return UNLIKELY((at += stride) == hash + most_neighbors()); }
   [[gnu::always_inline]] void next(V key) { if (step()) stride = stride_of(index, key); }
-  [[gnu::always_inline]] void next_for(Key key) { next(key_on_heap(key) ? key : key + (1ul << 32)); }
+  [[gnu::always_inline]] void next_for(Key key) { next(key_on_heap(key) ? +key : key.word + (1ul << ADDRESS_BITS)); }
   // From here on, the word of a deleted entry is used again. Or a key that comes and goes would leave a longer and longer trail.
   [[gnu::always_inline]] B is_far(void) const { return UNLIKELY(at - hash >= most_neighbors() / 2); }
 };
@@ -147,7 +147,7 @@ INLINE B is_tray(Table* t) { return UNLIKELY(!t->capacity); }
 INLINE Table* keys_of(Table* t) { return t && is_tray(t) ? (Table*)R_P(t->index) : t; }
 // Takes an entry of its keys.
 INLINE V entry_value(Table* t, Entry* e) { return is_tray(t) ? ((Tray*)t)->values[e - keys_of(t)->entries] : e->value; }
-INLINE void each_in_table(Table* t, auto visit) { EACH_ENTRY(e, keys_of(t)) visit(+e->key, entry_value(t, e)); }
+INLINE void each_in_table(Table* t, auto visit) { EACH_ENTRY(e, keys_of(t)) visit(Key(e->key), entry_value(t, e)); }
 OUTLINE u32 tray_set(TableRef*, Key, u32 hint, V);
 OUTLINE void tray_delete(TableRef*, Key), end_tray(TableRef*);
 // For the elements of an array.
@@ -158,7 +158,7 @@ INLINE u64 key_bit(Key key) { return 1ul << (entry_hash(key) >> 19 & 63); }
 // The engine compares a key once, however often it is looked up. Only a collection frees or moves a string that is not on the pile.
 RARE B same_long_key(Key a, Key b) {
   NO_ROOT struct { Key a, b; u32 length; u64 collection; } equal[32];
-  auto& known = equal[(a + b) * 0x9e3779b1u >> 27];
+  auto& known = equal[(a.word + b.word) * 0x9e3779b1u >> 27];
   if (known.a == a && known.b == b && known.length == LEN(R_P(a)) && known.length == LEN(R_P(b)) && known.collection == collections) return true;
   if (!str_equals(R_P(a), R_P(b))) return false;
   if (!((HEADER(R_P(a)) | HEADER(R_P(b))) & IS_PILED)) known = { a, b, LEN(R_P(a)), collections };
@@ -168,10 +168,12 @@ INLINE B same_key(Key a, Key b) {
   return a == b || (key_on_heap(a) && key_on_heap(b) && entry_hash(a) == entry_hash(b) && (UNLIKELY(LEN(R_P(a)) > MAX_SMALL) ? same_long_key(a, b) : str_equals(R_P(a), R_P(b))));
 }
 INLINE u32 index_mask(Table* t) { return ~0u >> (__builtin_clz(t->capacity) - 1); }
+// The index has offsets.
+INLINE Entry* entry_at(Table* t, u32 offset) { return (Entry*)((P)t + offset); }
 static void index_insert(Table* t, Entry* e) {
   Probe at { (u32*)R_P(t->index), index_mask(t), entry_hash(e->key) };
-  while (*at && (!at.is_far() || ((Entry*)R_P(*at))->key)) at.next_for(e->key);
-  *at = P_R((P)e);
+  while (*at && (!at.is_far() || entry_at(t, *at)->key)) at.next_for(e->key);
+  *at = (P)e - (P)t;
 }
 OUTLINE void index_table(Table* t) {
   u64 bytes = 4 * (index_mask(t) + 1ul);
@@ -185,9 +187,9 @@ constexpr u32 MANY_KEYS = 1 << 12, MOST_INDEXED_IN_ORDER = 1 << 24;
 template<typename T> OUTLINE i64 search_in_order(const T* all, u64 count, Key key) {
   for (u64 low = 0, high = count - 1, round = 0;; round++) {
     if (high - low < 2) return all[low].key == key ? low : all[high].key == key ? high : -1;
-    u64 n = std::clamp(low + (round & 1 ? (high - low) / 2 : (high - low) * (key - all[low].key) / (all[high].key - all[low].key)), low + 1, high - 1);
+    u64 n = std::clamp(low + (round & 1 ? (high - low) / 2 : (high - low) * (key.word - all[low].key.word) / (all[high].key.word - all[low].key.word)), low + 1, high - 1);
     if (!all[n].key || all[n].key == key) return all[n].key ? n : NEEDS_INDEX;
-    (all[n].key < key ? low : high) = n;
+    (all[n].key.word < key.word ? low : high) = n;
   }
 }
 // A table of the heap with room for MANY_KEYS has a word behind its entries: how many of them are known to ascend.
@@ -206,20 +208,20 @@ OUTLINE Entry* table_search(Table* t, Key key) {
   }
   if (!t->index) return search_unindexed(t, key);
   for (Probe at { (u32*)R_P(t->index), index_mask(t), entry_hash(key) };; at.next_for(key)) {
-    Entry* e = (Entry*)R_P(*at);
-    if (!e || same_key(key, e->key)) return e;
+    if (!*at) return 0;
+    if (Entry* e = entry_at(t, *at); same_key(key, e->key)) return e;
   }
 }
 // As "search_ascending".
 INLINE i64 search_ascending_entries(Table* t, Key key, u32 most_indexed = MOST_INDEXED_IN_ORDER) {
   const Entry* all = t->entries;
-  u32 count = t->length, first = all->key, last = all[count - 1].key;
+  u32 count = t->length, first = all->key.word, last = all[count - 1].key.word;
   if (count < MANY_KEYS || (u64)t < HEAP || !(first & last & 1)) return NEEDS_INDEX;
   for (u32 n = ASCENDING_ENTRIES(t) ?: 1; n < count; n++)
-    if (!(all[n - 1].key & 1) || all[n].key <= all[n - 1].key) return NEEDS_INDEX;
+    if (!(all[n - 1].key & 1) || all[n].key.word <= all[n - 1].key.word) return NEEDS_INDEX;
   ASCENDING_ENTRIES(t) = count;
-  if (!(key & 1) || key < first || key > last) return -1;
-  for (u32 n : { (key - first) / 2, count - 1 }) if (n < count && all[n].key == key) return n;
+  if (!(key & 1) || key.word < first || key.word > last) return -1;
+  for (u32 n : { (key.word - first) / 2, count - 1 }) if (n < count && all[n].key == key) return n;
   return count > most_indexed ? search_in_order(all, count, key) : NEEDS_INDEX;
 }
 OUTLINE Entry* search_unindexed(Table* t, Key key) {
@@ -232,13 +234,14 @@ static u8 key_places[256];
 INLINE auto table_glance(Table* t, Key key, auto found, auto missing, auto unsure) {
   u32 hash = key_hash(key);
   if (!t || !(t->seen >> (hash >> 19) & 1)) return missing();
-  u32 n = key & 1 ? key >> 1 : key_places[hash >> 17];
+  u32 n = key & 1 ? key.word >> 1 : key_places[hash >> 17];
   if (n < t->length && t->entries[n].key == key) return found(t->entries + n);
   if (t->index) {
 #pragma nounroll
     for (u32 at = hash, mask = index_mask(t); at != hash + std::min<u32>(4, most_neighbors()); at++) {
-      Entry* e = (Entry*)R_P(((u32*)R_P(t->index))[at & mask]);
-      if (!e) return missing();
+      u32 offset = ((u32*)R_P(t->index))[at & mask];
+      if (!offset) return missing();
+      Entry* e = entry_at(t, offset);
       if (e->key == key) return found(e);
     }
     return unsure();
@@ -287,7 +290,7 @@ INLINE Key first_listed(const void* of, u32 count, auto listed_at) {
   while (now.named < count && !(listed_at(now.named) && may_be_index(listed_at(now.named)))) now.named++;
   while (now.first < count && !listed_at(now.first)) now.first++;
   if (count > 16) tally = now;
-  return now.named == count && now.first < count ? listed_at(now.first) : 0;
+  return now.named == count && now.first < count ? listed_at(now.first) : Key(0);
 }
 INLINE void table_dealloc(Table* t) {
   forget_tally(t);
@@ -362,7 +365,7 @@ OUTLINE V stray_get(Table* t, V name) {
 // Elements that were appended are in order. This does not search.
 INLINE Entry* guess_stray(Table* t, Key key) {
   if (!t || !t->index || !t->length) return 0;
-  u32 n = t->length - 1 + (key >> 1) - (t->entries[t->length - 1].key >> 1);
+  u32 n = t->length - 1 + (key.word >> 1) - (t->entries[t->length - 1].key.word >> 1);
   return n < t->length && t->entries[n].key == key ? t->entries + n : 0;
 }
 OUTLINE __attribute__((pure)) V stray_at(Table* own, Key key) {
@@ -411,7 +414,7 @@ static void far_gather(P a, TableRef* ref, u32* far, u64 rep) {
   need_table(ref), far_pad(a, rep, std::exchange(*far, 0));
   B is_empty = true;
   EACH_ENTRY(e, TABLE(ref)) {
-    if (u64 index = e->key & 1 ? (i32)e->key >> 1 : -1; index < LEN(a)) far_store(a, rep, index, e->value), e->key = 0;
+    if (u64 index = e->key & 1 ? (i32)e->key.word >> 1 : -1; index < LEN(a)) far_store(a, rep, index, e->value), e->key = 0;
     else is_empty = false;
   }
   if (is_empty && ref->table) table_dealloc((Table*)R_P(std::exchange(ref->table, 0)));
@@ -429,7 +432,7 @@ static void far_thin(P a, TableRef* ref, u32* far, u64 rep, u64 deleted) {
   auto thin = [&]<typename T>(T hole) {
     if (!is_thin(a, hole)) return;
     for (u64 n = MIN_FAR + 1; n < LEN(a); n++)
-      if (T bits = ((T*)DATA(a))[n]; bits != hole) stray_set(ref, f64_V(n), rep == AS_N32 ? N_V(N32_N(bits)) : rep == AS_N ? N_V(bits) : bits), ((T*)DATA(a))[n] = hole;
+      if (T bits = ((T*)DATA(a))[n]; bits != hole) stray_set(ref, f64_V(n), rep == AS_N32 ? N_V(N32_N(bits)) : rep == AS_N ? N_V(bits) : sizeof(T) == 4 ? address_for((u32)bits) : bits), ((T*)DATA(a))[n] = hole;
     *far = i64_max(*far, LEN(a)), cut_thin(a, sizeof(T));
   };
   rep >= AS_N ? thin(((u64*)DATA(a))[deleted]) : thin(((u32*)DATA(a))[deleted]);
@@ -437,21 +440,21 @@ static void far_thin(P a, TableRef* ref, u32* far, u64 rep, u64 deleted) {
 static void far_resize(P a, TableRef* ref, u32* far, u64, u64 length) {
   WTF::Vector<Key> removed;
   if (need_table(ref); length < *far) EACH_ENTRY(e, TABLE(ref)) {
-    u64 index = e->key & 1 ? (i32)e->key >> 1 : name_index(e->key);
+    u64 index = e->key & 1 ? (i32)e->key.word >> 1 : name_index(e->key);
     if (index >= length && index < 0xffffffff) removed.append(e->key);
   }
   *far = (*far ? length > MIN_FAR + 1 && length > LEN(a) : is_far_length(a, length)) ? length : 0;
   for (Key key : removed) table_delete(ref, key);
 }
 
-OUTLINE V inherited_get(R members, V name) {
+OUTLINE V inherited_get(u32 members, V name) {
   Key key = key_of(name);
   V member = image_lookup(members, key);
   return member;
 }
 
 PURE i64 array_find(P list, P item) {
-  const wchar_t *items = (wchar_t*)DATA(list), *found = LEN(list) ? wmemchr(items, P_R(item), LEN(list)) : 0;
+  const wchar_t *items = (wchar_t*)DATA(list), *found = LEN(list) ? wmemchr(items, word_for(P_R(item)), LEN(list)) : 0;
   return found ? found - items : -1;
 }
 
@@ -490,12 +493,12 @@ enum { UNLISTED = 1, READ_ONLY = 2, PERMANENT = 4, ACCESSOR = 8, CLOSED = 16, PR
 typedef struct Member { Key key; u32 offset; u16 rep, flags; } Member;
 typedef struct Description {
   // `index` leads from a key to its member. `builtins` has the keys of built-in prototypes, whose values are not compiled in.
-  R members, index, builtins, proto;
+  u32 members, index, builtins; R proto;
   u32 table, attributes;
   // The keys that an error does not list, and the flags of own properties that have no member. Either may be 0.
-  R error, implicit;
+  u32 error, implicit;
   // Leads from some of the keys of `builtins` to what stands for their values.
-  R inherited;
+  u32 inherited;
   // `delegate` is the offset of a prototype made at run time, or 0.
   u32 delegate;
   // The number of listed members and their keys. 0 if one of them may be an index, or for an error.
@@ -679,7 +682,7 @@ OUTLINE B refuses_change(TableRef* attributes, V name, B exists, B deletes) {
   return refuses;
 }
 static i64 get_attributes(P o, V name) {
-  Key key = name ? key_of(name) : WHOLE;
+  Key key = name ? key_of(name) : Key(WHOLE);
   u32 flags = flags_of(o, key, find_member(o, key)) | implicit_flags(o, key);
   return flags;
 }
@@ -720,7 +723,7 @@ OUTLINE u32 store_key(P o, Key key, V value, B defines) {
 }
 INLINE Key guarded_key(P o) {
   const Description* d = &DESCRIPTIONS[TAG(o)];
-  return d->guarded ?: d->guarded_at_first && !UNTYPED(R, o + d->attributes) ? d->guarded_at_first : 0;
+  return d->guarded ?: d->guarded_at_first && !UNTYPED(R, o + d->attributes) ? d->guarded_at_first : Key(0);
 }
 INLINE u32 store_plainly(P o, Key key, V value, B defines) {
   const Description* d = &DESCRIPTIONS[TAG(o)];
@@ -776,10 +779,10 @@ OUTLINE void reflect_delete(P o, V name) {
 
 enum { INHERITED = 1, ALSO_UNLISTED = 2, SYMBOLS = 4, ALSO_SYMBOLS = 8, ONLY_FIRST = 16 };
 INLINE u64 key_position(Key key) {
-  u64 n = key & 1 ? (i32)key >> 1 : TAG(R_P(key)) == STRING_TAG && LEN(R_P(key)) == 10 ? spelled_integer(R_P(key)) : -1;
+  u64 n = key & 1 ? (i32)key.word >> 1 : TAG(R_P(key)) == STRING_TAG && LEN(R_P(key)) == 10 ? spelled_integer(R_P(key)) : -1;
   return n < UINT32_MAX ? n : UINT32_MAX;
 }
-static int by_position(const void* a, const void* b) { return key_position(UNTYPED(R, a)) < key_position(UNTYPED(R, b)) ? -1 : 1; }
+template<typename T> static int by_position(const void* a, const void* b) { return key_position(UNTYPED(T, a)) < key_position(UNTYPED(T, b)) ? -1 : 1; }
 INLINE void add_key(P out, P receiver, P holder, Key key, const Member* m, u32 mode) {
   if (!(mode & ALSO_SYMBOLS) && (!(key & 1) && TAG(R_P(key)) != STRING_TAG) != !!(mode & SYMBOLS)) return;
   if (!(mode & ALSO_UNLISTED) && flags_of(holder, key, m) & UNLISTED) return;
@@ -821,9 +824,9 @@ OUTLINE void reflect_any_keys(P out, P receiver, u32 mode) {
       UNTYPED(R, at) = UNTYPED(R, names -= 4);
       UNTYPED(R, names) = key;
     }
-    if (names > first && !std::is_sorted((R*)first, (R*)names, [](R a, R b) { return key_position(a) < key_position(b); })) qsort(first, (names - first) / 4, 4, by_position);
+    if (names > first && !std::is_sorted((R*)first, (R*)names, [](R a, R b) { return key_position(a) < key_position(b); })) qsort(first, (names - first) / 4, 4, by_position<Key>);
     for (LEN(out) = start; first < end; note_store(first), first += 4, LEN(out)++)
-      if (Key key = UNTYPED(R, first); key & 1) UNTYPED(R, first) = P_R(str_integer((i32)key >> 1));
+      if (Key key = UNTYPED(R, first); key & 1) UNTYPED(R, first) = P_R(str_integer((i32)key.word >> 1));
     keep(P_V(o));
   }
 }
@@ -852,7 +855,7 @@ OUTLINE void reflect_first_key(P out, P o) {
   const Description* d = DESCRIPTION(o);
   if (!d->listed || (d->attributes && attributes_ref(o)->table)) return;
   Table* t = table_of(o);
-  Key key = t ? first_listed(t, t->length, [t](u32 n) { return is_text_key(t->entries[n].key) ? t->entries[n].key : 0; }) : 0;
+  Key key = t ? first_listed(t, t->length, [t](u32 n) { return is_text_key(t->entries[n].key) ? t->entries[n].key : Key(0); }) : Key(0);
   if ((key || !t) && UNTYPED(u32, R_P(d->listed))) key = UNTYPED(Key, R_P(d->listed) + 4);
   if (key) array_reserve(out, LEN(out) + 1, 4), note_store(DATA(out) + 4ul * LEN(out)), UNTYPED(Key, DATA(out) + 4ul * LEN(out)++) = key;
 }

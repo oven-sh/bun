@@ -310,23 +310,43 @@ The input or the output of a program is often the largest thing in its memory, s
 
 ### Address space
 
-Everything is in the low 4 GB, so a stored reference is 32 bits, and the image needs no relocation (`static_tier/layout.h`).
+A stored reference is 32 bits, and the image needs no relocation (`static_tier/layout.h`). Only [a heap that outgrows them](#the-upper-heap) leaves the low 4 GB.
 
-| Address      | Contents                                                            |
-| ------------ | ------------------------------------------------------------------- |
-| `0x2f8e0000` | The runtime's large tables                                          |
-| `0x30000000` | The snapshot's heap, copied on write                                |
-| `0x38000000` | Machine code, and somewhere behind it the desk                      |
-| `0x45800000` | The cards of a program that traces                                  |
-| `0x47800000` | Allocator state, and the table of runtime functions                 |
-| `0x49000000` | The program's stack, 64 MB. Objects on it need 32-bit addresses too |
-| `0x4d000000` | The heap, 2.8 GB. About 400 MB under AddressSanitizer               |
+| Address       | Contents                                                            |
+| ------------- | ------------------------------------------------------------------- |
+| `0x2e460000`  | The runtime's large tables                                          |
+| `0x30000000`  | The snapshot's heap, copied on write                                |
+| `0x38000000`  | Machine code, and somewhere behind it the desk                      |
+| `0x45800000`  | The cards of a program that traces                                  |
+| `0x55800000`  | Allocator state, and the table of runtime functions                 |
+| `0x59800000`  | The program's stack, 64 MB. Objects on it need 32-bit addresses too |
+| `0x5d800000`  | The heap, 2.5 GB. About 400 MB under AddressSanitizer               |
+| `0x100000000` | The upper heap, up to 20 GB. It is not reserved                     |
 
 The executable and its embedded files have to end below these. They are reserved before any initializer runs, since the heap of libc may start among them.
-Under AddressSanitizer the first three are 512 MB higher, and the others 392 MB. On ARM64, a call that cannot reach its callee goes through a jump in the middle (`src/parts/island.ts`).
+Under AddressSanitizer all of them lie between `0x4f000000` and 2 GB, and there is no upper heap. On ARM64, a call that cannot reach its callee goes through a jump in the middle (`src/parts/island.ts`).
 
 The heap has pages of 8 KB, each with cells of one size. Anything above 8 KB takes whole pages.
 Those of the system may have up to 64 KB, as on some kernels for ARM64, and one is only given back if all of it is free. A huge page then has 32 or 512 MB, so the open end of the heap gets those from 240 MB on, or never.
+
+### The upper heap
+
+A heap that has no room left below 4 GB goes on above, in steps (`upper.h`). Nothing moves, and no object changes its size.
+A register, a `P` and a `V` always have the address. Only words of 32 bits in memory have other forms, which no lower address has (`references.h`):
+
+| Word                          | Below 4 GB  | Above                                                                                                                         |
+| ----------------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| A cell or a key (`R`, `Key`)  | The address | Bit 1 is set, and it counts steps of 16 bytes. Strings and storage are at multiples of 32, which leaves odd keys for integers |
+| The slots of an object        | The address | Like a cell. Those within the object are odd, and count from the word itself                                                  |
+| The data of a string or array | The address | The high bits, which make a number below all that is mapped. The header has the other 14                                      |
+
+- **An access is a _site_:** an ordinary load or store that a jump fits into. The first step makes each a jump to a stub that knows all forms (`sites.h`). Nothing else changes, so frames stay valid. Comparing, hashing and copying take only the word.
+- **Generated code** has one operation for each access (`src/words.ts`), so the optimizer treats it like any load. `lowering.h` makes it a site. With a back end that has none, it gets a test instead.
+- **The runtime** has sites on x64, in inline assembly. For a word that may be in a register, that is an instruction that does nothing. On ARM64 and in a position-independent build, it tests a bit.
+- **No code is ever writable.** A copy of its pages is patched, made executable and moved over them with `mremap`. Where `mprotect` may not do that, the copy is a `memfd`. If neither is allowed, the step is refused.
+- **Conservative scans** try each reading of a word (`each_upper_reading`).
+- **From the first step on,** cells do not move, and there are no tours and no new shelving. So garbage alone does not start it (`plan_room`).
+- **A step that the system refuses,** as under `ulimit -v`, makes it [a full heap](#a-full-heap).
 
 ### Mitigations
 
@@ -357,7 +377,7 @@ Each value gets the narrowest representation of its type.
 | `f64`            | `f64`                     | A double                                                                 |
 | `N`              | `N32` if the range allows | An integer, or a special value such as `undefined` or `NaN`              |
 | `P`              | `R`, 4 bytes              | A pointer, or 0 to 4 for `undefined`, `null`, `false`, `true` and a hole |
-| `V`              | 8 bytes                   | Anything: a `P`, or the bits of a double plus 2^32                       |
+| `V`              | 8 bytes                   | Anything: a `P`, or the bits of a double plus 2^36                       |
 | `S<id>`, `O<id>` | In place                  | A value class, and its optional form                                     |
 
 A field that always has the same value takes no space. `V` has no tag for integers, so an integer among doubles or references is converted on each access.
@@ -810,6 +830,8 @@ A typed array has a pointer of 64 bits where a list has its data and its capacit
 - **Lengths.** An `ArrayBuffer` ends at 4 GB, and a view at 2^29 elements. A closed or open program that mentions narrow views may have those up to 4 GB. Such a length may equal a shape. So no site is filled for a layout that a long view spells (`note_long_view`), and a guess of the shape alone also tests the tag. Parts have neither, so there a longer view is the engine's, over the same bytes.
 
 ### A full heap
+
+The heap is full at 22 GB, or when the system refuses more. Shelving and eviction come earlier, to put off [the upper heap](#the-upper-heap).
 
 In parts, long strings can leave the heap for memory from `malloc` (`shelf.h`). `--without` `compression`, `moving` or `ropes` turns that off.
 
@@ -1346,7 +1368,7 @@ loads and stores (`src/parts/audit.ts`) and one for its owners (`drops.ts`), and
 13. **An instruction that may reach a hook, an accessor or an entry is marked `"runs"`.** It ends every loan that a store could end, and may throw.
 14. **A cache keeps its prototype alive, and a watched shape is not reused** until every cache has been cleared.
 15. **No JavaScript of the engine runs while a message to the program is being written**, and nothing allocates in its heap on the program's stack.
-16. **Everything from `STACK_BOTTOM` to `HEAP_END` can be read.** Hoisted loads rest on it. A page there may be read-only or given back with `madvise`, but never unmapped or `PROT_NONE`, so there are no unreadable guard pages.
+16. **Everything from `STACK_BOTTOM` to `heap_end()` can be read.** Hoisted loads rest on it. A page there may be read-only or given back with `madvise`, but never unmapped or `PROT_NONE`, so there are no unreadable guard pages.
 
 ## 12. Decisions, and what was rejected
 
@@ -1355,7 +1377,7 @@ loads and stores (`src/parts/audit.ts`) and one for its owners (`drops.ts`), and
 | Inferred owners and a collector, not a borrow checker that rejects programs | Existing packages alias and mutate freely                        | Most classes of a package are traced     |
 | Start the engine lazily                                                     | An empty AOT program takes about 30 MB, several times the target | A second implementation of the built-ins |
 | Layouts of its own, not `JSObject`                                          | Four-byte headers and references, and values in place            | Sharing an object needs a wrapper        |
-| Fixed addresses                                                             | 32-bit references, and no relocation                             | Little ASLR, one thread, 2.8 GB          |
+| Fixed addresses                                                             | 32-bit references, and no relocation                             | Little ASLR, one thread, 22 GB           |
 
 | Tried                                                                                         | Outcome                                                                                                                                             |
 | --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |

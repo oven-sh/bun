@@ -79,8 +79,8 @@ static V entry(V f, V self, u64 count, const V* args, V target) {
 }
 INLINE V direct_entry(SIX) {
   V held[] = { a, b, c, d };
-  u32 count = state.call;
-  return entry(f, self, count, count > 4 ? state.arguments : held, state.call >> 32);
+  u32 count = argument_count();
+  return entry(f, self, count, count > 4 ? state.arguments : held, new_target());
 }
 INLINE V throw_value(V error) { return STORED(R_P(REALM->thrown)) = error, THROWING = true, 0; }
 // A generator passes whether to go on, to return or to throw, and a value. It does so even after the end.
@@ -192,7 +192,7 @@ struct [[gnu::packed, gnu::may_alias]] Cache {
   // With OTHERWISE, it is a guess for dictionaries and prototypes.
   u16 position;
 };
-enum : R { OTHERWISE = 1, NO_SHAPE = ~0u };
+enum : u32 { OTHERWISE = 1, NO_SHAPE = ~0u };
 INLINE B has_shape(V v, R shape) { return V_is_ref(v) && ((Body*)(v + 4))->shape == shape; }
 INLINE B is_ordinary(V v) { return has_tag(v, OBJECT_TAG, OBJECT_TAG) && !is_packed(V_P(v)) && !is_bodiless(V_P(v)); }
 // Where many shapes pass, to fill the cache at each miss costs more than it saves.
@@ -216,7 +216,7 @@ OUTLINE i64 search_name(Shape* s, P constant, Cache& cache) {
   i64 n = (str_hash(R_P(name)), shape_search(s, name));
   if (n < 0) return n;
   if (s->flags & UNIQUE && lasting_key(name) == name) note_store(&(PROPERTIES(s)[n].key = name));
-  return cache = { cache.shape & OTHERWISE ? +cache.shape : NO_SHAPE, (u16)n }, n;
+  return cache = { cache.shape.word & OTHERWISE ? cache.shape.word : NO_SHAPE, (u16)n }, n;
 }
 INLINE i64 find_name(Shape* s, P constant, Cache& cache) {
   if (!s->has_heap_keys) return -1;
@@ -226,12 +226,12 @@ INLINE i64 find_name(Shape* s, P constant, Cache& cache) {
 OUTLINE V member_of(V v, P constant, Cache& cache) {
   P o = start_of(v);
   if (V name = UNTYPED(V, constant); name < HEAP) return get_key(o, name, v, nullptr);
-  if (cache.shape & OTHERWISE && has_shape(v, cache.shape - OTHERWISE)) o = R_P(((Body*)(v + 4))->proto);
+  if (cache.shape.word & OTHERWISE && has_shape(v, address_for(cache.shape.word - OTHERWISE))) o = R_P(((Body*)(v + 4))->proto);
   for (Body* b; o; o = R_P(b->proto)) {
     Shape* s = SHAPE((b = body_of(o)));
     i64 n = find_name(s, constant, cache);
     if (s->flags & EXOTIC || (n >= 0 && PROPERTIES(s)[n].flags & (+ACCESSOR | LAZY))) return str_hash(V_P(UNTYPED(V, constant))), get_slowly(o, UNTYPED(V, constant), v);
-    if (is_due(cache) && is_ordinary(v) && !(s->flags & UNIQUE)) n < 0 ? fill_cache(cache, b->shape + OTHERWISE, cache.position) : fill_cache(cache, b->shape, n);
+    if (is_due(cache) && is_ordinary(v) && !(s->flags & UNIQUE)) n < 0 ? fill_cache(cache, b->shape.word + OTHERWISE, cache.position) : fill_cache(cache, b->shape, n);
     if (n >= 0) return SLOT(b, n);
   }
   return 0;
@@ -251,16 +251,16 @@ template<B is_strict> OUTLINE void set_member(V v, P constant, V value, Cache& c
     return is_strict ? set_key(v, name, value, false, nullptr) : (Quietly {}, set_key(v, name, value, false, nullptr));
   }
   if (str_hash(R_P(name)); is_ordinary(v) && is_changeable(SHAPE(b))) {
-    Shape* next = cache.shape & OTHERWISE && cache.shape != NO_SHAPE ? (Shape*)R_P(cache.shape - OTHERWISE) : nullptr;
+    Shape* next = cache.shape.word & OTHERWISE && cache.shape != NO_SHAPE ? (Shape*)R_P(address_for(cache.shape.word - OTHERWISE)) : nullptr;
     if (next && next->parent == b->shape) {
-      if (Answer answer { .mask = P_R((P)next), .offset = 8 * next->count - 8 }; lets_add(b, name)) return store_as(&answer, b, value);
+      if (Answer answer { .mask = word_for(P_R((P)next)), .offset = 8 * next->count - 8 }; lets_add(b, name)) return store_as(&answer, b, value);
     } else if (i64 n = find_name(SHAPE(b), constant, cache); n >= 0) {
       if (!PROPERTIES(SHAPE(b))[n].flags) {
         if (!SHAPE(b)->flags) fill_cache(cache, b->shape, n);
         return own_slots(b), replace_at(R_P(b->slots) + 8 * n, value);
       }
     } else if (R before = b->shape; settle_name(constant), add_plainly(b, UNTYPED(V, constant), value, false)) {
-      if (!SHAPE(b)->flags && SHAPE(b)->parent == before) fill_cache(cache, b->shape + OTHERWISE, 0);
+      if (!SHAPE(b)->flags && SHAPE(b)->parent == before) fill_cache(cache, b->shape.word + OTHERWISE, 0);
       return;
     }
   }

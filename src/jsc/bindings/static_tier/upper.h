@@ -1,0 +1,79 @@
+// clang-format off
+// A heap that outgrows the addresses below 4 GB goes on above them. See "The upper heap" in DESIGN.md.
+// Nothing is reserved for that. It is mapped in steps, and a heap that the system refuses one is full like any other.
+
+PROCESS_VARIABLES
+static B was_heap_refused;
+// The tables of the collector are for the addresses below this.
+static u64 end_of_marks;
+KEPT_VARIABLES
+INLINE B may_extend_heap(void) { return UPPER_END > UPPER && !has_finished && !census && !zones && !program.finds_dangling && may_go_outside(); }
+INLINE u64 last_page_limit(void) { return may_extend_heap() && !was_heap_refused ? PAGE_LIMIT : page_limit(); }
+
+INLINE u64 size_of_marks(u64 end) { return 3 * (end / 64) + end / CARD + SEGMENT; }
+static void place_marks(P room, u64 end) {
+  u64 size = (end_of_marks = end) / 64;
+  live_bits = (u64*)room, older_bits = (u64*)(room + size), lone_bits = (u64*)(room + 2 * size), earlier_cards = (u8*)room + 3 * size;
+  // In parts, each takes half as much.
+  ripe_bits = older_bits + size / 16;
+}
+static B extend_marks(u64 end) {
+  if (end <= end_of_marks) return true;
+  P room = (P)mmap(0, size_of_marks(end), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (room == MAP_FAILED) return false;
+  madvise(room, size_of_marks(end), MADV_NOHUGEPAGE);
+  auto tables = [] { return std::array { (u64*)earlier_cards, live_bits, older_bits, lone_bits, ripe_bits }; };
+  auto before = tables();
+  u64 size = size_of_marks(end_of_marks);
+  place_marks(room, end);
+  for (u32 k = 0; k < 4 + HAS_PARTS; k++)
+    for (u64 n = IMAGE / PAGE, words = k ? WORDS_OF_PAGE : Marker::CARD_WORDS, *to = tables()[k]; (n = past_gap(n == CODE / PAGE ? FIRST_PAGE : n)) < page_top; n++)
+      for (u64 at = n * words; at < (n + 1) * words; at++) if (before[k][at]) to[at] = before[k][at];
+  return munmap(std::min(before[1], before[2]), size), true;
+}
+
+// Under a limit on addresses, a step must leave what its collections are going to map.
+static B may_map_heap_to(u64 end) {
+  u64 size = end - heap_end() + size_of_marks(end) + i64_max(0, mark_stack_for(end) / 4 * 5 - mark_stack_size) + (64 << 20);
+  void* room = mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  return room != MAP_FAILED && !munmap(room, size);
+}
+// As below, a little more is readable than is used.
+static B map_heap_to(u64 end) {
+  if (!may_map_heap_to(end)) return false;
+  P from = R_P(heap_end() + MAX_SYSTEM_PAGE);
+  u64 size = end - heap_end();
+  P room = (P)mmap(from, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (room == MAP_FAILED) return false;
+  if (room != from || !extend_marks(end) || (!upper_size && !Patcher().run())) return munmap(room, size), false;
+  // With the largest pages, a huge one has 512 MB.
+  if (getpagesize() > 16 << 10) madvise(room, size, MADV_NOHUGEPAGE);
+  else if (HAS_PARTS) madvise(room, size, MADV_HUGEPAGE);
+  if (Marker none {}; is_touring) end_tour(none);
+  if (!upper_size) clear_columns();
+  return state.upper_size = upper_size = end - UPPER, true;
+}
+static B extend_heap_to(u64 least) {
+  constexpr u64 step = 64 << 20;
+  if (least <= heap_end()) return true;
+  if (!may_extend_heap() || least > UPPER_END) return false;
+  SetForScope keeps(errno, +errno);
+  least = (std::max(least, UPPER + 1) + step - 1) & -step;
+  for (u64 spare = state.used_pages * PAGE / 4 & -step; (was_heap_refused = !map_heap_to(std::min(least + spare, UPPER_END))); spare = spare / 2 & -step)
+    if (!spare) return false;
+  return true;
+}
+// Returns whether so many bytes fit behind all that is in use. It does not collect.
+RARE B extend_heap(u64 bytes) { return !is_collecting && bytes < UPPER_END && extend_heap_to((page_top + 2) * PAGE + bytes); }
+// The same question, but it does not start an upper heap.
+RARE B could_extend_heap(u64 bytes) {
+  if (upper_size || was_heap_refused || !may_extend_heap()) return extend_heap(bytes);
+  SetForScope keeps(errno, +errno);
+  return may_map_heap_to(UPPER + bytes);
+}
+// At the end of a collection: the bytes that are left. Garbage is no reason to start an upper heap, unless collections would take most of the time.
+static i64 plan_room(Marker& m) {
+  u64 used = state.used_pages * PAGE;
+  if (upper_size || !m.is_young()) extend_heap_to(std::min(HEAP + used + used / (upper_size ? 4 : 16), UPPER_END));
+  return heap_end() - HEAP - used;
+}

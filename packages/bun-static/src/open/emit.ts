@@ -59,6 +59,7 @@ import {
   DATA,
   EXTRA,
   HEADER,
+  increase,
   isNonzero,
   isNumber,
   isReference,
@@ -74,6 +75,7 @@ import {
   toInt32,
   unbox,
   type Place,
+  wordFor,
 } from "../primitives";
 import { RUNTIME } from "../runtime";
 import { isHidden, type Key } from "../snapshot";
@@ -141,15 +143,15 @@ const boxed = (v: Value) => as(v, "V");
 const storeWords = (o: Node, offset: number, words: (Node | number)[], body: number): Code =>
   words.map((x, n) =>
     n === body
-      ? store(word(o, offset + 4 * n, "i64"), bitOr(int(x), shl(int(words[n + 1]), 32)))
-      : n !== body + 1 && store(word(o, offset + 4 * n), x),
+      ? store(word(o, offset + 4 * n, "i64"), bitOr(int(x), shl(wordFor(int(words[n + 1])), 32)))
+      : n !== body + 1 && store(word(o, offset + 4 * n, n === body + 2 ? "slots" : n === body - 2 ? "data" : "u32"), x),
   );
 const elementAt = (array: Node) => place("V", add(load(DATA(array)), mul(INDEX, 8)), 0, "element");
 const GETTER = variable("getter");
 const findsGetter = (pair: Node) => seq(set(GETTER, load(word(load(DATA(pair)), 0, "V"))), ne(GETTER, 0));
 const BYTES: T.Kind = { bits: 0, has: c => c.name === "Uint8Array" || c.name === "Buffer" };
 const byteOf = (array: Node) => place("u8", add(bytesOf(array), INDEX), 0);
-const listFlags = (array: Node) => load(word(load(word(array, 16)), 0));
+const listFlags = (array: Node) => load(word(load(word(array, 16, "R")), 0));
 const allFlags = (array: Node) => bitOr(listFlags(array), load(word(RUNTIME["&state.list_flags"], 0)));
 /** Whether it can be the key of a site. */
 const isName = (key?: Key): key is Key =>
@@ -471,7 +473,7 @@ export class OpenEmitter extends Emitter {
       eq(MEMO_KEY, add(key, defines ? UNUSUAL : 0)),
       mayDoSo,
     );
-    const end = shl(load(word(load(word(body, 0)), 4)), 3);
+    const end = shl(load(word(load(word(body, 0, "R")), 4)), 3);
     return when(
       this.hasParts ? NO : isKnown,
       when(
@@ -831,7 +833,7 @@ export class OpenEmitter extends Emitter {
   }
   #enter(callee: Node, receiver: Node, args: Node[], target?: Node): Node {
     const list = args.length ? listSlot("arguments", 8 * args.length) : int(0);
-    const field = (base: Node, offset: number) => load(place("R", base, offset, "constant"));
+    const field = (base: Node, offset: number) => load(place("u32", base, offset, "constant"));
     const info = field(callee, 20);
     const entry = this.hasParts ? field(field(info, INFO.kind), KIND.entry) : field(info, OWN_KIND + KIND.entry);
     const enter = node(
@@ -1045,7 +1047,7 @@ export class OpenEmitter extends Emitter {
   }
   #tryCreate(proto: Node, room: number) {
     // Its `expected`, below a `credit` that is full. With `has_plain_tag`, it is left to the runtime.
-    const expected = sub(load(word(load(word(proto, 4)), 28, "u16")), 0xff00);
+    const expected = sub(load(word(load(word(proto, 4, "R")), 28, "u16")), 0xff00);
     const isSame = room > 2 ? eq(expected, room) : below(expected, 3);
     return when(
       likely(and(isReference(proto), eq(this.#tagOf(proto), TAG.object), isSame)),
@@ -1078,7 +1080,7 @@ export class OpenEmitter extends Emitter {
     if (i.x === "dyn_instance") return this.#instanceFor(boxed(a), this.#roomFor(i));
     if (i.x === "dyn_create" && a.type.cls.length) return this.#create(boxed(a), this.#roomFor(i));
     if (i.x !== "dyn_prototype" || this.#isCompact) return;
-    const proto = load(word(boxed(a), 8));
+    const proto = load(word(boxed(a), 8, "R"));
     const hasOne = and(this.#hasBodyInFront(boxed(a)), ne(proto, 0));
     return choose(likely(hasOne), proto, native(i.x, boxed(a)));
   }
@@ -1140,7 +1142,7 @@ export class OpenEmitter extends Emitter {
     if (!model) return;
     return [
       this.#isLike(object, model),
-      word(load(word(boxed(object), 12)), 8 * Object.keys(model).indexOf(key as string), "V"),
+      word(load(word(boxed(object), 12, "slots")), 8 * Object.keys(model).indexOf(key as string), "V"),
     ];
   }
   #infoOf(closure: Instr) {
@@ -1212,7 +1214,7 @@ export class OpenEmitter extends Emitter {
               choose(
                 this.isKind(a, "%indexed"),
                 listFlags(boxed(a)),
-                choose(this.isKind(a, "%object"), load(word(load(word(boxed(a), 4)), 0)), 0),
+                choose(this.isKind(a, "%object"), load(word(load(word(boxed(a), 4, "R")), 0)), 0),
               ),
               127,
             ),
@@ -1315,7 +1317,7 @@ export class OpenEmitter extends Emitter {
                 0,
               ),
           !!i.x && [
-            store(HEADER(NEW), TAG.arguments),
+            increase(HEADER(NEW), TAG.arguments - TAG.array),
             [4, 8, 12].map(at => store(word(NEW, 12 + at), load(word(image.address(i.x), at)))),
           ],
           args.length > 0 && store(LENGTH(NEW), args.length),

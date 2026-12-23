@@ -1,0 +1,114 @@
+// A heap that outgrows the addresses below 4 GB. See "The upper heap" in DESIGN.md.
+
+import { describe, expect, test } from "bun:test";
+import { totalmem } from "node:os";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { hasTier } from "./tier";
+
+const CLI = join(import.meta.dir, "../cli.ts");
+const [HELD, MIXED] = ["held", "mixed"].map(name => join(import.meta.dir, `upper/${name}.mjs`));
+const MODES = ["parts", "closed,parts", "inference"];
+
+async function run(cwd: string, cmd: string[], variables = {}) {
+  await using proc = Bun.spawn({ cmd, cwd: `${cwd}`, env: { ...bunEnv, ...variables }, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+  return stdout.trim();
+}
+const build = (cwd: string, source: string, without: string, variables = {}) =>
+  run(cwd, [bunExe(), CLI, source, "-o", "main", `--without=${without}`], variables);
+
+// AddressSanitizer has its shadow there.
+describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
+  test.skipIf(totalmem() < 15 * 2 ** 30).each(MODES)(
+    "takes what does not fit below 4 GB, without %s",
+    async without => {
+      using cwd = tempDir("bun-static-upper", {});
+      await build(cwd, HELD, without);
+      // The lists go on past 8 GB.
+      for (const [kind, megabytes] of Object.entries({ nodes: "3500", texts: "3500", lists: "7500" }))
+        expect(await run(cwd, ["./main", kind, megabytes])).toBe(megabytes);
+    },
+    600_000,
+  );
+
+  test.skipIf(totalmem() < 15 * 2 ** 30)(
+    "ends with an error under a limit on addresses",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {
+        "main.js": `
+          const [all, bytes] = [[], Buffer.alloc(2e8, 97)];
+          try { for (;;) all.push(bytes.toString("latin1")); } catch (error) { console.log(error.name, all.length > 16); }`,
+      });
+      await build(cwd, "main.js", "inference");
+      expect(await run(cwd, ["sh", "-c", "ulimit -v 12000000; ./main"])).toBe("RangeError true");
+    },
+    600_000,
+  );
+
+  test.skipIf(totalmem() < 15 * 2 ** 30)(
+    "does not collect after each job for strings that it cannot shelve",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {
+        "main.mjs": `
+        const bytes = Buffer.alloc(1e5, 97), all = Array.from({ length: 32000 }, () => bytes.toString("latin1"));
+        for (let n = 0; n < 2000; n++) {
+          if (n % 100 === 0) for (let k = 0; k < 1000; k++) globalThis.last = bytes.toString("latin1");
+          await new Promise(setImmediate);
+        }
+        console.log(all.length);`,
+      });
+      await build(cwd, "main.mjs", "inference");
+      const output = await run(cwd, ["sh", "-c", "./main 2>&1"], { BUN_STATIC_STATS: "1" });
+      expect(+/collections: (\d+)/.exec(output)![1]).toBeLessThan(500);
+    },
+    600_000,
+  );
+
+  test.skipIf(!Bun.which("cc"))(
+    "where memory may not become executable",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {
+        "strict.c": `
+          #include <errno.h>
+          #include <linux/filter.h>
+          #include <linux/seccomp.h>
+          #include <sys/mman.h>
+          #include <sys/prctl.h>
+          #include <sys/syscall.h>
+          #include <unistd.h>
+          __attribute__((constructor)) static void start(void) {
+            struct sock_filter filter[] = {
+              BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),
+              BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mprotect, 0, 3),
+              BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 32),
+              BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, 0, 1),
+              BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+              BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+            };
+            struct sock_fprog program = { 6, filter };
+            if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program)) _exit(9);
+          }`,
+      });
+      await run(cwd, ["cc", "-shared", "-fPIC", "strict.c", "-o", "strict.so"]);
+      await build(cwd, HELD, "parts", { BUN_STATIC_LOWER_HEAP: "3" });
+      expect(await run(cwd, ["./main", "nodes", "50"], { LD_PRELOAD: "./strict.so" })).toBe("50");
+    },
+    600_000,
+  );
+
+  test.concurrent.each(MODES)(
+    "may begin at any point, without %s",
+    async without => {
+      using cwd = tempDir("bun-static-upper", {});
+      const expected = await run(cwd, [bunExe(), MIXED, "5"]);
+      for (const variables of [{}, { BUN_STATIC_NO_SITES: "1" }])
+        for (const room of ["0.01", "3"]) {
+          await build(cwd, MIXED, without, { ...variables, BUN_STATIC_LOWER_HEAP: room });
+          expect(await run(cwd, ["./main", "5"])).toBe(expected);
+        }
+    },
+    600_000,
+  );
+});

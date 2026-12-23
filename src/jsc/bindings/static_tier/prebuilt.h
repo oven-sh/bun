@@ -57,7 +57,7 @@ template<typename Inner> static u64 digest_with(V v, Inner of_inner) {
     auto [key, flags] = PROPERTIES(SHAPE(b))[n];
     if (!key || flags & LAZY) continue;
     if (is_function(v) && (key == parts.name_key || key == parts.length_key || (key == REALM->prototype_key && (verifies || is_bare_prototype(SLOT(b, n), v))))) continue;
-    add((key & 1 ? key : digest_of_leaf(key)) + flags), add_value(SLOT(b, n));
+    add((key & 1 ? +key : digest_of_leaf(key)) + flags), add_value(SLOT(b, n));
   }
   for (const Field& f : fields_of(p)) add(digest_of_leaf(f.key)), add_value(value_in(p, f));
   if (is_function(v)) add((u64)INFO(p)), add_all(p + 24, INFO(p)->captures);
@@ -65,7 +65,7 @@ template<typename Inner> static u64 digest_with(V v, Inner of_inner) {
   else if (is_tagged(v, I8_TAG, BYTES_TAG)) for (u8 byte : TAG(p) == BYTES_TAG ? std::span<u8>((u8*)BYTES_OF(p), +LEN(p)) : bytes_in(v)) add(byte);
   return digest;
 }
-typedef HashMap<R, u64> Digests;
+typedef HashMap<u32, u64> Digests;
 // Of all that a value holds, but for built-ins. It does not depend on addresses in the heap.
 static u64 digest_of(V v, Digests& seen, u32 depth = 0) {
   if (!has_contents(v)) return digest_of_leaf(v);
@@ -86,11 +86,11 @@ struct Prebuild {
   B& was_tried_in_full(u64 step) { return is_left(step + 4); }
   // A top-level function is at its own address. "time" is that of its declaration, or 0 if it is lazy.
   struct Variable { V value; u32 module, time; B is_shared; };
-  HashMap<R, Variable> variables;
-  struct Use { R at; V value; u64 digest; };
+  HashMap<u32, Variable> variables;
+  struct Use { u32 at; V value; u64 digest; };
   WTF::Vector<Use> uses;
   // An object is final once code at run time could see it, and no step may change it then. "at" is the first variable that leads to it.
-  struct Final { R object, at; u64 digest; };
+  struct Final { u32 object, at; u64 digest; };
   WTF::Vector<Final> finals;
   u8* is_final;
   // A store to a final object that changes nothing now may still undo a change at run time, so each run repeats it.
@@ -98,21 +98,21 @@ struct Prebuild {
   WTF::Vector<Repeat> repeats;
   B may_repeat;
   // A time is an index of this, from 1. "changes" are those to objects of its own module.
-  struct Step { u32 at, kind, module; B has_run; WTF::Vector<R> uses; WTF::Vector<Final> changes; u32 pages = 0; };
+  struct Step { u32 at, kind, module; B has_run; WTF::Vector<u32> uses; WTF::Vector<Final> changes; u32 pages = 0; };
   WTF::Vector<Step> history { Step {} };
   // How many more words may be read to find those. Beyond it, an object is taken to change.
   i64 allowance = 4 << 20;
   // From src/parts/stores.ts. An edge leads from a statement to what it may store to, and from an object to what holds it.
   WTF::Vector<std::pair<u32, u32>> statements, edges;
-  struct Path { u32 target; B is_doubtful; R at; std::span<const Key> keys; };
+  struct Path { u32 target; B is_doubtful; u32 at; std::span<const Key> keys; };
   // Each has its number of keys in front of those.
   WTF::Vector<u32> paths;
   // Where a module may let other code run: at a step, or at an import if that is 0.
   struct Pause { u32 step, time, progress; };
   // As "declared" of a Plan.
-  struct Declared { R at; u32 module, progress; };
+  struct Declared { u32 at; u32 module, progress; };
   WTF::Vector<Declared> declared;
-  struct Module { B was_run, has_code, is_held_up, has_left, alters; u32 start, end; WTF::Vector<R> unfinished; WTF::Vector<Pause> pauses; };
+  struct Module { B was_run, has_code, is_held_up, has_left, alters; u32 start, end; WTF::Vector<u32> unfinished; WTF::Vector<Pause> pauses; };
   WTF::Vector<Module> modules;
   WTF::Vector<P> of_system;
   u32 step, kind, module;
@@ -123,20 +123,20 @@ struct Prebuild {
   struct Child { pid_t id; int socket; } spare;
   u64 failed;
   // The variables that a recorded run has given another value than its build, and the steps that it has not finished.
-  HashSet<R> unsteady;
+  HashSet<u32> unsteady;
   B takes_all_precautions;
   // For a build that verifies.
   B lists_digests;
   Digests seen;
   // A digest that is a hole stands for any value.
-  HashMap<R, std::pair<u64, const char*>> expected;
+  HashMap<u32, std::pair<u64, const char*>> expected;
   // By the number of a module plus 1, the name of the step that it is in, if the build has run that.
   HashMap<u32, const char*> running;
   // For one that records: the initializers and variables that are still to be guessed at, and all that another build will evaluate.
   B is_guessing;
   std::span<std::pair<u32, u32>> guesses;
   // With 1 added, it also has the variables that are withheld.
-  HashSet<R> built;
+  HashSet<u32> built;
 };
 static Prebuild* prebuild;
 
@@ -173,10 +173,10 @@ static void dyn_note_module(P o) {
   i64 n = is_function(P_V(o)) ? shape_find(shape_of(o), REALM->prototype_key) : -1;
   if (n >= 0 && !(PROPERTIES(shape_of(o))[n].flags & LAZY) && is_record(SLOT(body_of(o), n))) dyn_note_module(V_P(SLOT(body_of(o), n)));
 }
-static void make_final(R at) {
+static void make_final(u32 at) {
   auto& b = *prebuild;
   auto note = [&](V o) {
-    if (u8 bit = 1 << (o >> 2 & 7); !(b.is_final[o >> 5] & bit)) b.is_final[o >> 5] |= bit, b.finals.append({ (R)o, at, 0 });
+    if (u8 bit = 1 << (o >> 2 & 7); !(b.is_final[o >> 5] & bit)) b.is_final[o >> 5] |= bit, b.finals.append({ (u32)o, at, 0 });
     return o;
   };
   u64 n = b.finals.size();
@@ -187,12 +187,12 @@ static void finish_variables(u32 module) {
   if (!prebuild->is_trying) std::ranges::for_each(std::exchange(prebuild->modules[module].unfinished, {}), make_final);
 }
 static B is_unchanged(const Prebuild::Repeat& repeat) { return std::ranges::all_of(repeat.digests, [](auto& d) { return digest_of(d.first) == d.second; }); }
-static void watch_own_objects(R at, V value) {
+static void watch_own_objects(u32 at, V value) {
   auto& b = *prebuild;
   auto& watched = b.history.last().changes;
-  HashSet<R> seen;
+  HashSet<u32> seen;
   auto note = [&](V o) {
-    if (!(b.is_final[o >> 5] & 1 << (o >> 2 & 7)) && seen.add(o).isNewEntry) watched.append({ (R)o, at, 0 });
+    if (!(b.is_final[o >> 5] & 1 << (o >> 2 & 7)) && seen.add(o).isNewEntry) watched.append({ (u32)o, at, 0 });
     return o;
   };
   u64 n = watched.size(), digest;
@@ -231,7 +231,7 @@ class StaleSteps {
   // What any statement that is left may change, since nothing says who calls the functions that store to it.
   HashSet<u32> exposed;
   // By their descriptions.
-  HashMap<R, WTF::Vector<R>> closures;
+  HashMap<u32, WTF::Vector<u32>> closures;
   // How many more objects the paths may lead to by a key or from a root that stands for many.
   // Loose paths have their own, or they would leave none for the stores that are known.
   i64 allowance = 4 << 20, other_allowance = allowance;
@@ -240,7 +240,7 @@ class StaleSteps {
   WTF::Vector<Progress> progress;
   // Empty until that precaution is taken.
   WTF::Vector<u32> cycles;
-  struct Left { u32 time; const char* reason; R subject; };
+  struct Left { u32 time; const char* reason; u32 subject; };
   // How many of the edges are in order.
   u64 sorted = 0;
   u32 depth = 0;
@@ -278,7 +278,7 @@ class StaleSteps {
     B is_there = path.keys[n] == LOOSE, leads = false;
     if (is_there && !is_data(o)) return false;
     SetForScope deeper(depth, depth + 1);
-    look_into(o, is_there ? BELOW : path.keys[n], n, path.keys.size(), [&](V inner, u64 next) { return leads |= follow_loose(path, inner, next, seen); });
+    look_into(o, is_there ? Key(BELOW) : path.keys[n], n, path.keys.size(), [&](V inner, u64 next) { return leads |= follow_loose(path, inner, next, seen); });
     if (!is_there || (is_object(o) && shape_of(V_P(o))->flags & READ_ONLY)) return leads;
     return b.edges.append({ path.target, o }), true;
   }
@@ -297,10 +297,10 @@ class StaleSteps {
     P p = V_P(o);
     if (key == IF_RECORD) return !is_object(o) && go_on(o, n + 1), true;
     if (key == RECEIVERS) {
-      WTF::Vector<R> all;
+      WTF::Vector<u32> all;
       for (auto edge : edges_from(o)) if (allowance-- > 0 && is_object(edge.second)) all.append(edge.second);
       while (all.size()) {
-        R holder = all.takeLast();
+        u32 holder = all.takeLast();
         for (auto [_, heir] : edges_from(holder)) if (allowance-- > 0 && is_object(heir) && body_of(R_P(heir))->proto == holder) all.append(heir);
         if (shape_find(shape_of(R_P(holder)), REALM->constructor_key) < 0) go_on(holder, n + 1);
       }
@@ -378,16 +378,16 @@ class StaleSteps {
   // A step that makes a closure over an object, or puts a function into its value, is taken not to have looked into that.
   B only_keeps(u32 time, V used) {
     WTF::Vector<V> held;
-    for (R at : b.history[time].uses)
+    for (u32 at : b.history[time].uses)
       if (auto own = b.variables.get(at); own.time == time && has_contents(own.value) && (is_function(own.value) || is_function(used))) held.append(own.value);
     for (u32 n = 0; n < held.size() && held.size() < 256 && !held.contains(used); n++)
       if (LEN(held[n]) < 256 || LEN(held[n]) >= IMAGE) digest_with(held[n], [&](V inner) { return held.size() < 256 && held.appendIfNotContains(inner); });
     return held.contains(used);
   }
-  std::pair<const char*, R> reason_to_leave(u32 time) {
+  std::pair<const char*, u32> reason_to_leave(u32 time) {
     auto& step = b.history[time];
     if (progress[step.module].is_held_up) return { "follows", 0 };
-    for (R at : step.uses) {
+    for (u32 at : step.uses) {
       auto variable = b.variables.get(at);
       if (variable.time && b.is_left(b.history[variable.time].at)) return { "reads", at };
       if (variable.module != step.module && variable.module < cycles.size() && cycles[step.module] && cycles[step.module] == cycles[variable.module] && !is_function(variable.value)) return { "cycle", at };
@@ -402,7 +402,7 @@ class StaleSteps {
   }
   void resolve_all(B of_callbacks) {
     for (auto rest = b.paths.span(); rest.size(); rest = rest.subspan(3 + rest[2]))
-      if (u32 target = (rest[0] - 1) | 1; (target == CALLBACKS) == of_callbacks) resolve({ target, !(rest[0] & 1), rest[1], rest.subspan(3, rest[2]) });
+      if (u32 target = (rest[0] - 1) | 1; (target == CALLBACKS) == of_callbacks) resolve({ target, !(rest[0] & 1), rest[1], { (Key*)rest.data() + 3, rest[2] } });
   }
   WTF::Vector<Left> find_stale(void) {
     WTF::Vector<Left> found;
@@ -418,7 +418,7 @@ class StaleSteps {
           found.append({ time, reason, subject });
           b.is_left(step.at) = b.shared->starts_over = goes_on = true;
           spread(step.at, { step.module, time });
-          for (auto& change : step.changes) for (R node : { change.object, change.at }) spread(node, { step.module, time });
+          for (auto& change : step.changes) for (u32 node : { change.object, change.at }) spread(node, { step.module, time });
         }
         progress[step.module] = { time, progress[step.module].is_held_up || step.kind == MEMBER, time };
       }
@@ -440,7 +440,7 @@ class StaleSteps {
 
 public:
   void leave(void) {
-    for (auto& final : b.finals) if (is_function(final.object)) closures.add((u64)INFO(R_P(final.object)), WTF::Vector<R>()).iterator->value.append(final.object);
+    for (auto& final : b.finals) if (is_function(final.object)) closures.add((u64)INFO(R_P(final.object)), WTF::Vector<u32>()).iterator->value.append(final.object);
     sort_edges();
     resolve_all(false);
     for (auto& [at, variable] : b.variables) if (has_contents(variable.value)) b.edges.append({ variable.value, at });
@@ -517,11 +517,11 @@ static void end_step(void) {
   if (!b.step) return;
   if (b.is_trying) {
     if (*throwing) leave_step("throws", 0);
-    for (R queue : { parts.jobs, parts.ticks, parts.rejections, parts.immediates, parts.tasks }) if (LEN(R_P(queue))) leave_step("queues", 0);
+    for (u32 queue : { parts.jobs, parts.ticks, parts.rejections, parts.immediates, parts.tasks }) if (LEN(R_P(queue))) leave_step("queues", 0);
     if (context_handle) leave_step("context", 0);
     if (state.used_pages > b.pages + MAX_STEP_PAGES) leave_step("grows", 0);
     if (b.step < CODE) b.was_tried_in_full(b.step) = true;
-    R changed = 0;
+    u32 changed = 0;
     for (auto [at, value, digest] : b.uses)
       if (digest && digest != digest_of(value)) {
         b.is_left(changed = at) = true, b.shared->starts_over |= b.variables.get(at).is_shared;
@@ -593,7 +593,7 @@ static V part_end_step(V module) {
   return end_step(), note_pause(0, module), prebuild->modules[module].has_code = true;
 }
 
-static void note_variable(R at, const Prebuild::Variable& variable, B is_own) {
+static void note_variable(u32 at, const Prebuild::Variable& variable, B is_own) {
   auto& b = *prebuild;
   B is_mutable = has_state(variable.value);
   if (b.is_trying && is_mutable && !is_own) {
@@ -606,7 +606,7 @@ static void note_variable(R at, const Prebuild::Variable& variable, B is_own) {
   b.uses.append({ at, variable.value, !is_watched ? 0 : b.is_trying && !b.is_guessing ? digest_of(variable.value) : 1 });
 }
 // One that is lazy is older than the step that comes across it.
-static void add_variable(R at, V value, u32 module, B is_lazy) {
+static void add_variable(u32 at, V value, u32 module, B is_lazy) {
   auto& b = *prebuild;
   B is_here = b.step < CODE && module == b.module;
   note_variable(at, b.variables.set(at, Prebuild::Variable { value, module, is_lazy ? 0 : (u32)b.history.size() - 1, false }).iterator->value, b.step >= CODE || (is_here && !is_lazy && b.kind != EFFECT));
@@ -632,7 +632,7 @@ static V part_noting_reveal(V at) {
   return part_reveal(at);
 }
 // With the build's memory, a variable that has no value yet would have had one, unless it is withheld.
-RARE void note_early_use(R at) {
+RARE void note_early_use(u32 at) {
   if (is_prebuilding) leave_step("reads", at);
   if (prebuild->built.contains(at + 1)) return;
   if (auto name = prebuild->expected.take(at).second) report_mismatch(name, "had another value");
@@ -645,7 +645,7 @@ static V part_checked_variable(V at) {
 }
 RARE V unset_variable(V at) { return is_prebuilding ? part_checked_variable(at) : (part_at_run_time(at), UNTYPED(V, at) = 0); }
 static V part_variable(V at) { return LIKELY(UNTYPED(V, at) != HOLE) ? UNTYPED(V, at) : unset_variable(at); }
-RARE void note_declaration(R at, u32 module, B is_lazy) {
+RARE void note_declaration(u32 at, u32 module, B is_lazy) {
   auto& b = *prebuild;
   V value = UNTYPED(V, R_P(at));
   if (is_prebuilding) {
@@ -711,11 +711,11 @@ static BitVector modules_seen_early(const WTF::Vector<u32>& counts) {
 }
 // A statement that is left may look at a variable that its module sets later, or throw. So that only gets its value once a run is past the statement.
 // Returns those variables.
-static WTF::Vector<R> withhold_variables(void) {
+static WTF::Vector<u32> withhold_variables(void) {
   auto& b = *prebuild;
   for (auto& module : b.modules) module.pauses.removeAllMatching([](auto& pause) { return pause.step && UNTYPED(V, R_P(pause.step)) == boolean(true); });
-  WTF::Vector<std::tuple<u32, u32, R>> all;
-  WTF::Vector<std::pair<u32, R>> first;
+  WTF::Vector<std::tuple<u32, u32, u32>> all;
+  WTF::Vector<std::pair<u32, u32>> first;
   WTF::Vector<u32> counts(b.modules.size(), [](size_t) { return 0; });
   for (auto [at, module, progress] : b.declared) {
     auto variable = b.variables.get(at);
@@ -730,7 +730,7 @@ static WTF::Vector<R> withhold_variables(void) {
   if (all.isEmpty()) return {};
   std::ranges::sort(all);
   array_reserve(V_P(withheld_values = new_list(0)), all.size(), 8);
-  WTF::Vector<R> words(b.modules.size() + withheld_starts, [](size_t) { return 0; });
+  WTF::Vector<u32> words(b.modules.size() + withheld_starts, [](size_t) { return 0; });
   for (u32 n = 0; n < all.size();) {
     u32 module = std::get<0>(all[n]);
     words[module] = words.size();
@@ -738,11 +738,11 @@ static WTF::Vector<R> withhold_variables(void) {
     for (u32 pause = 0; pause <= (module < b.modules.size() ? b.modules[module].pauses.size() : 0); pause++, words.append(0))
       for (; n < all.size() && all[n] < std::tuple(module, pause + 1, 0u); n++) {
         V value = part_push(withheld_values, b.variables.get(std::get<2>(all[n])).value);
-        words.appendList({ std::get<2>(all[n]), (R)value, (R)(value >> 32) });
+        words.appendList({ std::get<2>(all[n]), (u32)value, (u32)(value >> 32) });
       }
   }
-  std::ranges::copy(words, withheld = (R*)malloc(words.sizeInBytes()));
-  for (R& start : std::span(withheld, b.modules.size() + withheld_starts)) if (start) start = P_R((P)(withheld + start));
+  std::ranges::copy(words, withheld = (u32*)malloc(words.sizeInBytes()));
+  for (u32& start : std::span(withheld, b.modules.size() + withheld_starts)) if (start) start = P_R((P)(withheld + start));
   return all.map([](auto& entry) { return std::get<2>(entry); });
 }
 // A module is finished if nothing is left of it or of its imports.
@@ -763,7 +763,7 @@ static void prune_modules(void) {
     u32 n = work.takeLast(), first = work.size();
     if (PROGRESS(n).steps || has_moved.set(n)) continue;
     const u16 *from = (u16*)MODULE(n), *at = from + 2;
-    ((R*)R_P(parts.modules))[n] = P_R(start + 2 * all.size());
+    ((u32*)R_P(parts.modules))[n] = P_R(start + 2 * all.size());
     all.append(std::span(from, at));
     for (u32 other; from = at, other = next_import(at);) if (!PROGRESS(other).steps) all.append(std::span(from, at)), work.append(other);
     do all.append(0); while (all.size() % 2);
@@ -818,8 +818,8 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
   auto next = [] { u32 word = 0; return fread_unlocked(&word, 4, 1, stdin) ? word : 0; };
   auto& b = *(prebuild = new Prebuild {});
   b.lists_digests = next(), b.takes_all_precautions = next();
-  while (R at = next()) b.unsteady.add(at);
-  while (R at = next()) b.declared.append({ at, next(), next() });
+  while (u32 at = next()) b.unsteady.add(at);
+  while (u32 at = next()) b.declared.append({ at, next(), next() });
   b.modules.fill({}, next());
   pure_natives = new WTF::Vector<u32>(next(), [&](size_t) { return next(); });
   WTF::Vector<std::pair<u32, u32>> plan, stretches;
@@ -882,7 +882,7 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
   if (zones && !zones->are_planned() && state.used_pages * PAGE > MIN_ZONED) zones->plan(), b.shared->starts_over = true, _exit(0);
   purge();
   end_tracing();
-  for (R at : unset) UNTYPED(V, R_P(at)) = HOLE;
+  for (u32 at : unset) UNTYPED(V, R_P(at)) = HOLE;
   std::ranges::fill(partial, 0), std::ranges::fill(state.current, &no_page);
   // The file need not have the pages that only garbage has used.
   while (page_top > FIRST_PAGE + 1 && page_state[page_top - 1] == CLEAN) page_top--;
@@ -910,9 +910,9 @@ static void start_from_build(void) {
 #endif
   if (program.prebuilt == PREBUILDS) run_prebuild();
   if (program.prebuilt == VERIFIES)
-    for (prebuild = new Prebuild {}; UNTYPED(R, at); at += 13 + strlen((P)at + 12)) {
-      if (!at[12]) prebuild->built.add(+UNTYPED(R, at));
-      else prebuild->expected.add(+UNTYPED(R, at), std::pair { +UNTYPED(u64, at + 4), (P)at + 12 });
+    for (prebuild = new Prebuild {}; UNTYPED(u32, at); at += 13 + strlen((P)at + 12)) {
+      if (!at[12]) prebuild->built.add(+UNTYPED(u32, at));
+      else prebuild->expected.add(+UNTYPED(u32, at), std::pair { +UNTYPED(u64, at + 4), (P)at + 12 });
     }
   // The engine has its own way out.
   if (program.prebuilt == VERIFIES) (ASAN_ENABLED ? atexit : at_quick_exit)(verify_exit);

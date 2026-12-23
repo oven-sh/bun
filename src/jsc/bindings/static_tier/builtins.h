@@ -33,7 +33,7 @@ INLINE B is_usual(V v) {
 INLINE B has_usual_protocol(V v) { return LIKELY(is_plain_list(v)) || (is_regular(v) && ((Body*)(v + 16))->proto == REALM->array); }
 INLINE B is_changeable(V v) { return is_tagged(v, ARRAY_TAG, ARRAY_TAG) && !list_flags(V_P(v)); }
 // Whether a shortcut may make so many elements, and a copy of them. Otherwise the prelude asks for room.
-INLINE B plainly_fits(u64 count) { return LIKELY(count <= 1 << 17) || (page_top + 4) * PAGE + 16 * count < HEAP_END; }
+INLINE B plainly_fits(u64 count) { return LIKELY(count <= 1 << 17) || (page_top + 4) * PAGE + 16 * count < heap_end(); }
 INLINE B can_call(V f) { return is_callable(f) && !is_stack_low(); }
 // In place of a count that is already in the state.
 constexpr u32 AS_ANNOUNCED = ~0u;
@@ -168,12 +168,12 @@ SHORTCUT(bind) {
   TAIL bind_any(f, self, a, b, c, d);
 }
 // To be read before anything is allocated: state.arguments is no root, and nothing else may point at their list.
-INLINE const V* all_arguments(const V* first) { return (u32)state.call > 4 ? state.arguments : first; }
+INLINE const V* all_arguments(const V* first) { return argument_count() > 4 ? state.arguments : first; }
 COUNTED(bound, SIX) {
   const V first[] = { a, b, c, d }, *args = all_arguments(first);
-  V callee = CAPTURE(f, 0), target = state.call >> 32, list = new_list((u32)state.call + 4);
+  V callee = CAPTURE(f, 0), target = new_target(), list = new_list(argument_count() + 4);
   for (u32 n = 2; n < INFO(f)->captures; n++) part_push(list, CAPTURE(f, n));
-  for (u32 n = 0, count = state.call; n < count; n++) part_push(list, UNTYPED(V, args + n));
+  for (u32 n = 0, count = argument_count(); n < count; n++) part_push(list, UNTYPED(V, args + n));
   V result = call_on_list(callee, target ? 0 : +CAPTURE(f, 1), list, target == f ? callee : target);
   return keep(list), result;
 }
@@ -191,7 +191,7 @@ static V part_stoppable_bound(SIX) {
 OUTLINE V new_wrapper(SIX);
 // For all but a plain call of String or Number.
 template<B is_primitive(V)> OUTLINE V wrap_if_new(SIX) {
-  NEED(state.call == (f << 32 | 1) && is_primitive(a));
+  NEED(state.call == (f << TARGET_SHIFT | 1) && is_primitive(a));
   TAIL new_wrapper(f, self, a, b, c, d);
 }
 MAKER(to_object) {
@@ -267,8 +267,8 @@ SHORTCUT(array_push) {
   if (UNLIKELY(!is_changeable(self))) TAIL push_far(f, self, a, b, c, d);
   if (LIKELY(state.call == 1)) return part_push(self, a), f64_V(LEN(self));
   const V first[] = { a, b, c, d }, *args = all_arguments(first);
-  array_reserve(V_P(self), (u64)LEN(self) + (u32)state.call, 8);
-  for (u32 n = 0, count = state.call; n < count; n++) ELEMENT(self, LEN(self)++) = UNTYPED(V, args + n);
+  array_reserve(V_P(self), (u64)LEN(self) + argument_count(), 8);
+  for (u32 n = 0, count = argument_count(); n < count; n++) ELEMENT(self, LEN(self)++) = UNTYPED(V, args + n);
   return f64_V(LEN(self));
 }
 SHORTCUT(array_pop) { NEED(is_changeable(self)); return LEN(self) ? element_or_undefined(self, --LEN(self)) : 0; }
@@ -350,11 +350,11 @@ SHORTCUT(array_sort) {
   u64 keys[256], count = LEN(self), wide = 0;
   for (u64 n = 0; n < count; n++) {
     V s = ELEMENT(self, n);
-    keys[n] = (__builtin_bswap64(UNTYPED(u32, CHARS(s))) & ~(~0ul >> 8 * i64_min(LEN(s), 4))) | s, wide |= IS_WIDE(s);
+    keys[n] = (__builtin_bswap64(UNTYPED(u32, CHARS(s))) & ~(~0ul >> 8 * i64_min(LEN(s), 4))) | word_for(s), wide |= IS_WIDE(s);
   }
-  std::sort(keys, keys + count, [wide](u64 x, u64 y) { return !wide && (x ^ y) >> 32 ? x < y : str_compare(R_P((R)x), R_P((R)y)) < 0; });
+  std::sort(keys, keys + count, [wide](u64 x, u64 y) { return !wide && (x ^ y) >> 32 ? x < y : str_compare(R_P(address_for(x)), R_P(address_for(y))) < 0; });
   note_stores(DATA(self), 8 * count);
-  for (u64 n = 0; n < count; n++) ELEMENT(self, n) = (R)keys[n];
+  for (u64 n = 0; n < count; n++) ELEMENT(self, n) = address_for(keys[n]);
   return self;
 }
 SHORTCUT(array_at) {
@@ -364,7 +364,7 @@ SHORTCUT(array_at) {
 }
 MAKER(array_new) {
   u64 length = V_i64(a);
-  NEED((state.call == 1 || state.call == (f << 32 | 1)) && length <= 1024 && i64_V(length) == a && !state.list_flags);
+  NEED((state.call == 1 || state.call == (f << TARGET_SHIFT | 1)) && length <= 1024 && i64_V(length) == a && !state.list_flags);
   V list = length <= 4 ? new_list<home>(4) : new_list<home>(length);
 #pragma clang loop unroll(disable) vectorize(disable)
   for (u64 n = 0; n < length; n++) ELEMENT(list, n) = HOLE;
@@ -668,7 +668,7 @@ template<B keys, B values, Home home, Home inner> static V list_properties(SIX) 
   }
   for (u32 n = 0; n < s->count; n++)
     if (Property p = PROPERTIES(s)[n]; are_all_listed || is_listed(p)) {
-      V item = !values ? p.key : !keys ? FIELD(a, n) : (inner == IN_HEAP ? array_of<V, V> : owned_array_of<V, V>)((V)p.key, (V)FIELD(a, n));
+      V item = !values ? +p.key : !keys ? FIELD(a, n) : (inner == IN_HEAP ? array_of<V, V> : owned_array_of<V, V>)((V)p.key, (V)FIELD(a, n));
       ELEMENT(out, LEN(out)++) = item;
     }
   return keep(a), out;
@@ -713,7 +713,7 @@ PROCESS_VARIABLES
 // Whether a shared shape has an atom, in the lowest bit.
 static u64 owned_atoms[256];
 KEPT_VARIABLES
-INLINE u64 own_question(R shape, Key key) { return shape | (u64)key << 32; }
+INLINE u64 own_question(R shape, Key key) { return shape.word | (u64)key.word << 32; }
 INLINE u64& own_answer(u64 question) { return owned_atoms[question * 0x9e3779b97f4a7c15 >> 56]; }
 INLINE B has_atom(V o, Key key) {
   if (SHAPE(BODY(o))->flags & UNIQUE) return has_key(o, key);
@@ -889,7 +889,7 @@ OUTLINE void plan_copy(CopyPlan* plan, R to, R from, R except) {
 }
 alignas(64) static CopyPlan copy_plans[1024];
 INLINE CopyPlan* plan_of(R to, R from, R except) {
-  u32 at = (to + 7 * from + except) * 0x9e3779b1 >> 22;
+  u32 at = (to.word + 7 * from.word + except.word) * 0x9e3779b1 >> 22;
   auto fits = [=](CopyPlan* plan) { return plan->to == to && plan->from == from && plan->except == except; };
   CopyPlan* plan = copy_plans + at;
   if (UNLIKELY(!fits(plan)) && (std::swap(*plan, copy_plans[at ^ 1]), !fits(plan))) plan_copy(plan, to, from, except);
@@ -914,7 +914,7 @@ INLINE void copy_values(V to, const CopyPlan* plan, P values) {
 // The keys of "shape", for a literal or an instance.
 COUNTED(define_all, V to, V shape, V count, V values, V spare) {
   Body* b = BODY(to);
-  if (R filled = b->shape == REALM->empty_shape ? shape : SHORT_TAG(to) == OBJECT_TAG ? filled_shape(SHAPE(b), shape) : 0) begin_copy(b, filled, 0, count, spare), store_all(R_P(b->slots), V_P(values), count);
+  if (R filled = b->shape == REALM->empty_shape ? R(shape) : SHORT_TAG(to) == OBJECT_TAG ? filled_shape(SHAPE(b), shape) : R(0)) begin_copy(b, filled, 0, count, spare), store_all(R_P(b->slots), V_P(values), count);
   else if (CopyPlan* plan = SHORT_TAG(to) == OBJECT_TAG ? plan_of(b->shape, shape, FIELDS) : 0; LIKELY(plan && plan->result && (b->proto == object_prototype || plan->after <= b->room >> 1)))
     begin_copy(b, plan->result, plan->before, plan->after, spare), copy_values(to, plan, V_P(values));
   else for (u32 n = 0; n < count && !*throwing; n++) {
@@ -1363,7 +1363,7 @@ INLINE void keep_registers(u64 groups) {
 }
 INLINE void dyn_matched(V s, u64 groups) {
   keep_registers(latest_match.groups = std::min(groups, RE_REGISTERS / 2));
-  V whole = EXTRA(s) & VIEW ? (flatten(s), OWNER(s)) : s;
+  V whole = EXTRA(s) & VIEW ? +(flatten(s), OWNER(s)) : s;
   if (HEADER(whole) & IS_PILED) fits_text(LEN(s) << IS_WIDE(s)) ? whole = 0, copy_chunks(DESK.matched, DATA(s), LEN(s) << IS_WIDE(s)) : (void)unowned(V_P(whole));
   latest_match.piece = *(Sequence*)s;
   if (latest_match.text != whole) part_store((V)&latest_match.text, whole);

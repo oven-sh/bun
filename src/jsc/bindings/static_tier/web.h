@@ -109,7 +109,7 @@ static V part_plain_pairs(V bytes) {
 static V part_texts_of_record(V o) {
   Shape* s = record_shape(o);
   for (u32 n = 0; s && n < s->count; n++) if (!is_text(SLOT(BODY(o), n))) return 0;
-  return s ? P_V(list_from(2 * s->count, [&](u64 n) -> V { return n & 1 ? +SLOT(BODY(o), n / 2) : PROPERTIES(s)[n / 2].key; })) : 0;
+  return s ? P_V(list_from(2 * s->count, [&](u64 n) -> V { return n & 1 ? +SLOT(BODY(o), n / 2) : +PROPERTIES(s)[n / 2].key; })) : 0;
 }
 // Whether it is a string that is valid, and needs no trimming.
 static V part_is_field_value(V v) {

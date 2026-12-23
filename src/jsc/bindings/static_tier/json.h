@@ -66,7 +66,7 @@ struct JSONWriter {
   P limit = gap ? 0 : draft.limit() - MEMBER_ROOM;
   [[gnu::noinline]] P characters(P at, P s) {
     if (LEN(s) <= MAX_DRAFTED * !IS_WIDE(s)) return escape(at, false, s, 0, LEN(s));
-    return postponed += LEN(s), gaps++, wide |= IS_WIDE(s), __builtin_prefetch(R_P(((Sequence*)s)->data)), *at = 0, UNTYPED(R, at + 1) = P_R(s), at + 5;
+    return postponed += LEN(s), gaps++, wide |= IS_WIDE(s), __builtin_prefetch(R_P(((Sequence*)s)->data_word)), *at = 0, UNTYPED(R, at + 1) = P_R(s), at + 5;
   }
   [[gnu::noinline]] P any_string(P at, P s) {
     // A compressed one stays as it is.

@@ -149,7 +149,7 @@ static V part_quick_hash(V kind, V input, V seed, V is_short) {
 // Roughly what "value_of" takes. A small cell is rounded up.
 static u64 room_for(const Natives::Value& value) {
   auto cell = [](u64 size) { return 32 + size + std::min(size, PAGE); };
-  if (auto* x = std::get_if<String>(&value.held)) return x->length() < MAX_LENGTH ? cell(x->sizeInBytes()) : HEAP_END;
+  if (auto* x = std::get_if<String>(&value.held)) return x->length() < MAX_LENGTH ? cell(x->sizeInBytes()) : UPPER_END;
   if (auto x = value.bytes()) return cell(goes_outside(x->size()) && makes_room_outside(x->size()) ? 0 : x->size());
   auto* items = std::get_if<Natives::List>(&value.held);
   u64 size = items ? cell(8 * items->size()) : 0;
@@ -160,7 +160,7 @@ static u64 room_for(const Natives::Value& value) {
 INLINE B may_lack_room(const Natives::Value& value) {
   if (std::holds_alternative<double>(value.held)) return false;
   auto* text = std::get_if<String>(&value.held);
-  return text ? text->length() > 1 << 19 : 4 * page_top > 3 * FIRST_PAGE + PAGE_LIMIT;
+  return text ? text->length() > 1 << 19 : 4 * page_top > 3 * FIRST_PAGE + LOWER_PAGES;
 }
 // A large result is only refused where that leaves nothing half done, as it would on a connection. Returns whether to throw.
 OUTLINE B refuses_result(u32 number, Natives::Value& value) {

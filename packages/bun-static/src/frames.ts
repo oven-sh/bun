@@ -6,6 +6,7 @@ import { isConstructor } from "./open/lower";
 import { lastUpTo, lineStarts, type Origin, type Origins } from "./origins";
 import { ACTIONS, CALLBACK, frameName, NEW, NOWHERE, placeAt, positionOf } from "./places";
 import { RUNTIME } from "./runtime";
+import { isSite } from "./words";
 import { isCoroutine, type Fn } from "./scope";
 import type { Snapshot } from "./snapshot";
 import { LiveTable, packLive, readUnlinked, zigzag, type Unlinked } from "./stale";
@@ -235,13 +236,14 @@ export function linkProcedures(units: Uint8Array[], order: number[], noted: (add
   for (const p of placed) length = (p.offset = length) + ((p.code.length + 15) & ~15);
   if (process.arch === "arm64" && length >= 2 ** 27) throw new Error("unsupported: this much machine code");
   const code = Buffer.alloc(length);
-  const live = new LiveTable();
+  const [live, sites] = [new LiveTable(), [] as number[]];
   for (const p of placed) live.add(RUNTIME.CODE + p.offset, new Uint8Array(packLive(p.live, p.saves, [])));
   for (const { offset, first, fixups, code: bytes } of placed) {
     code.set(bytes, offset);
     for (let n = 0; n < fixups.length; n += 4) {
       const [end, callee, note] = [offset + fixups[n], fixups[n + 1], fixups[n + 2]];
-      if (note && !first) noted(RUNTIME.CODE + end, note);
+      if (isSite(note)) sites.push(end, note);
+      else if (note && !first) noted(RUNTIME.CODE + end, note);
       if (!callee) continue;
       // Such code has no handlers. A jump has an offset in its target there.
       const distance = procedures[first + callee - 1].offset + fixups[n + 3] - end;
@@ -249,5 +251,5 @@ export function linkProcedures(units: Uint8Array[], order: number[], noted: (add
       code.writeInt32LE(bits, end - 4);
     }
   }
-  return { code, live, starts: procedures.map(p => RUNTIME.CODE + p.offset) };
+  return { code, live, sites, starts: procedures.map(p => RUNTIME.CODE + p.offset) };
 }

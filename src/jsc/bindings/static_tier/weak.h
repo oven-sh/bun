@@ -18,7 +18,7 @@ struct Elements {
   P at(u64 n) { return data + n * size; }
   V first(u64 n) { return steps.empty() ? 0 : follow(at(n), steps[0]); }
   // A list of symbols has no steps.
-  V key(u64 n) { return steps.empty() && size >= 4 ? UNTYPED(R, at(n)) : first(n); }
+  V key(u64 n) { return steps.empty() && size >= 4 ? +UNTYPED(R, at(n)) : first(n); }
   void each(u64 n, auto visit) { for (auto step : steps) visit(follow(at(n), step)); }
 };
 // Or -1.
@@ -60,7 +60,7 @@ static Hidden bridge_lists[3];
 static void ask(Question asked) { std::ranges::fill(bridge_lists, Hidden {}), question = &asked, collect(FULLY), question = nullptr; }
 
 // A WeakRef in parts is a table with one key. These are pairs of such a table, if the last trace has found its key loose, and the node that decides on that.
-static Vector loose_targets;
+static VectorOf<R> loose_targets;
 // The engine has freed what their handles stood for, so they must not come back while they wait for the next collection here.
 static void drop_loose_targets(std::span<const u8> is_alive) {
   for (u64 n = 0, end = std::exchange(loose_targets.length, 0); n < end; n += 2)
@@ -74,7 +74,7 @@ static struct SymbolSearch {
   // As "live_bits", from "first_own" on.
   WTF::Vector<u64> aside {};
   UNSANITIZED void scan(P at, u64 size) {
-    for (P end = at + size; at + 4 <= end; at += 4) if (R word = UNTYPED(R, at); is_new_symbol(word)) is_used[symbol_number(word)] = true;
+    for (P end = at + size; at + 4 <= end; at += 4) each_symbol_at(at, end, [&](Address symbol) { is_used[symbol_number(symbol)] = true; });
   }
   // The values of these entries, and the small cells that have been marked since "aside" was copied. What this misses takes another round.
   void follow(std::span<const Waiting> ready, std::span<const u64> bits) {
@@ -82,7 +82,7 @@ static struct SymbolSearch {
     for (u64 n = 0; n < bits.size(); n++)
       for (u64 added = bits[n] & ~aside[n]; added; added &= added - 1)
         // A cell may start in the middle of a granule.
-        if (R last = first_own() + (64 * n + std::countr_zero(added) + 1) * GRANULE - 1; PAGE_OF(last)->size && !has_no_references(*PAGE_OF(last))) scan(R_P(start_of_cell(last)), PAGE_OF(last)->size);
+        if (Address last = first_own() + (64 * n + std::countr_zero(added) + 1) * GRANULE - 1; PAGE_OF(last)->size && !has_no_references(*PAGE_OF(last))) scan(R_P(start_of_cell(last)), PAGE_OF(last)->size);
   }
 }* symbol_search;
 static void clear_entry(Waiting w) {
@@ -95,9 +95,9 @@ static void clear_entry(Waiting w) {
 RARE void drop_symbol_entries(void) {
   SymbolSearch search { no_symbols() };
   // The engine may still have these.
-  if (the_bridge) for (R own : BRIDGE.own_symbols.values()) if (is_new_symbol(own)) search.is_used[symbol_number(own)] = true;
+  if (the_bridge) for (Address own : BRIDGE.own_symbols.values()) if (is_new_symbol(own)) search.is_used[symbol_number(own)] = true;
   auto is_used = [&](Waiting w) -> B { return search.is_used[symbol_number(w.key)]; };
-  auto is_searched = [](R cell) {
+  auto is_searched = [](Address cell) {
     u64 n = (cell - first_own()) / GRANULE;
     return is_marked_cell(cell) && !(n / 64 < symbol_search->aside.size() && symbol_search->aside[n / 64] >> n % 64 & 1);
   };
@@ -107,15 +107,16 @@ RARE void drop_symbol_entries(void) {
     search.entries.shrink(0), collect(AMID_OBJECT | FULLY);
     if (search.entries.isEmpty()) break;
     if (!rounds) search.aside.clear();
-    WTF::Vector<std::pair<R, R>> blanked;
+    WTF::Vector<std::pair<P, u32>> blanked;
     blanked.reserveInitialCapacity(search.entries.size());
     auto blank = [&](R list, u32 at) {
       Elements all(R_P(list));
-      for (P word = all.at(at); word + 4 <= all.at(at + 1); word += 4) if (R was = UNTYPED(R, word); is_new_symbol(was)) blanked.append({ P_R(word), was }), UNTYPED(R, word) = 0;
+      for (P word = all.at(at); word + 4 <= all.at(at + 1); word += 4)
+        each_symbol_at(word, all.at(at + 1), [&](Address) { if (u32 was = UNTYPED(u32, word)) blanked.append({ word, was }), UNTYPED(u32, word) = 0; });
     };
     for (Waiting w : search.entries) if (blank(w.keys, w.at); rounds) blank(w.values ?: w.keys, w.at + !w.values);
     note_used_symbols(search.is_used, (P)__builtin_frame_address(0), is_searched);
-    for (auto [word, was] : blanked) UNTYPED(R, R_P(word)) = was;
+    for (auto [word, was] : blanked) UNTYPED(u32, word) = was;
     if (std::ranges::all_of(search.entries, is_used)) break;
     if (rounds && std::ranges::any_of(search.entries, is_used)) continue;
     for (rounds = 0; Waiting w : search.entries) if (!is_used(w)) clear_entry(w);
@@ -206,7 +207,7 @@ static void settle_weakly(Marker& m) {
       for (Waiting w : seen) waiting.append(w);
     };
     question->answer(m, waiting.mutableSpan());
-    for (Hidden h : question->lists) if (h.list) *m.top++ = h.list;
+    for (Hidden h : question->lists) if (h.list) *m.top++ = h.list.word;
     m.finish(), settle_entries();
   }
   m.weak_edges.shrink(0);
@@ -222,7 +223,7 @@ static void dyn_drop_unheld(P list) {
 // The bridge
 
 static void weak_note_tables(P objects, P ids, P handles) {
-  for (u32 n = 0; P map : { objects, ids }) bridge_lists[n++].list = HAS_PARTS ? (R)FIELD(P_V(map), 0) : P_R(map);
+  for (u32 n = 0; P map : { objects, ids }) bridge_lists[n++].list = HAS_PARTS ? +(R)FIELD(P_V(map), 0) : P_R(map);
   bridge_lists[2].list = P_R(handles);
 }
 // Takes ids and their objects. One that nothing else leads to cannot be sent again, so the engine's next collection may take its wrapper.
@@ -232,7 +233,7 @@ static void dyn_hold_owned(P pairs) {
   i64 credit = settling_work - full_work / 4;
   ask({ { { P_R(pairs) }, bridge_lists[0], bridge_lists[1] }, [&](Marker& m, auto) {
     // One of them may lead to another.
-    for (u32 n = 1; n < LEN(pairs); n += 2) if (m.is_dead(ELEMENT(pairs, n))) *m.top++ = ELEMENT(pairs, n);
+    for (u32 n = 1; n < LEN(pairs); n += 2) if (m.is_dead(ELEMENT(pairs, n))) *m.top++ = word_for(ELEMENT(pairs, n));
     // The engine may still have the key of a weak entry, or lead to its collection.
     question->hold_entries();
     for (u32 n = 0; n < LEN(pairs); n += 2) if (!m.is_dead(ELEMENT(pairs, n + 1))) held.append(V_i64(ELEMENT(pairs, n)));
@@ -276,14 +277,15 @@ struct LooseGraph {
   List<Edge> entries {}, edges {};
   List<Group> groups {};
   List<Start> starts {};
-  List<u32> pending {}, open {}, found {};
+  List<R> pending {};
+  List<u32> open {}, found {};
   u32 closings = 0, nodes = ISOLATED;
 
   B is_loose(V v) { return m.is_dead(v) && TAG(v) != STRING_TAG; }
-  u32 rank(R p) { return ranks[p / GRANULE / 64] + std::popcount(seen[p / GRANULE / 64] & ((1ul << p / GRANULE % 64) - 1)); }
+  u32 rank(Address p) { return ranks[p / GRANULE / 64] + std::popcount(seen[p / GRANULE / 64] & ((1ul << p / GRANULE % 64) - 1)); }
   void each_successor(R p, auto visit) {
-    each_reference(R_P(p), [&](V v) __attribute__((always_inline)) { if (v - HEAP < HEAP_END - HEAP) visit(v); });
-    if (UNLIKELY(entries.size())) for (Edge entry : std::ranges::equal_range(entries, p, {}, &Edge::from)) visit(entry.to);
+    each_reference(R_P(p), [&](V v) __attribute__((always_inline)) { if (v - HEAP < UPPER_END - HEAP) visit(v); });
+    if (UNLIKELY(entries.size())) for (Edge entry : std::ranges::equal_range(entries, p.word, {}, &Edge::from)) visit(address_for(entry.to));
   }
   void find_objects(std::span<V> listed) {
     u64 references = 0;
@@ -369,7 +371,7 @@ static void trace_listed(std::span<V> listed, P held, Vector& words) {
   ask({ { { P_R(held) }, bridge_lists[0], bridge_lists[1], bridge_lists[2] }, [&](Marker& m, std::span<Waiting> waiting) {
     LooseGraph graph { m };
     // The engine may still have the key of such an entry, or the collection.
-    for (Waiting w : waiting) w.each_value([&](V v) { if (graph.is_loose(v)) graph.entries.append({ w.key, (R)v }); });
+    for (Waiting w : waiting) w.each_value([&](V v) { if (graph.is_loose(v)) graph.entries.append({ w.key.word, word_for(v) }); });
     for (Hidden h : hidden_lists) LEN(R_P(h.list)) = h.length;
     graph.find_objects(listed);
     for (V v : listed) if (graph.is_loose(v)) graph.find_groups(v);

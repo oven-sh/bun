@@ -57,10 +57,10 @@ struct Outside {
   static void put_back(Range& range, Holes& holes) { if (auto [from, to] = std::exchange(range, {}); from < to) holes.add(from, to); }
   void put_all_back(void) { put_back(freed, dirty), put_back(run, is_run_clean ? clean : dirty); }
   // Only a full collection looks at the first so many.
-  Vector keepers {};
+  VectorOf<R> keepers {};
   u64 old_keepers = 0;
   // Those of them whose owners have freed the block since the last collection. Each has the next in "start".
-  R spare_keepers = 0;
+  Address spare_keepers = 0;
 
   // For each LEAST_BLOCK, the block that starts in it, and for each STRETCH, the one that goes on into it.
   static constexpr u64 TABLE_SIZE = MOST / LEAST_BLOCK * sizeof(R);
@@ -72,12 +72,12 @@ struct Outside {
   }
   B has(const void* p) { return (u64)p - (u64)base < extent; }
   // Of the block that has this address, or else 0.
-  [[gnu::noinline]] R keeper_at(const void* p) {
+  [[gnu::noinline]] Address keeper_at(const void* p) {
     u64 at = (P)p - base, n = at / LEAST_BLOCK;
     R cell = starts()[n];
     if (cell && KEEPER(cell).start > at) cell = 0;
     while (!cell && n % (STRETCH / LEAST_BLOCK)) cell = starts()[--n];
-    return (cell = cell ?: covers()[at / STRETCH]) && at - KEEPER(cell).start < KEEPER(cell).size() ? cell : 0;
+    return (cell = cell ?: covers()[at / STRETCH]) && at - KEEPER(cell).start < KEEPER(cell).size() ? +cell : 0;
   }
 
   B map_up_to(u64 end) {
@@ -182,7 +182,7 @@ OUTLINE P alloc_outside(u64 bytes, B zeroed) {
   int error = errno;
   u64 start = (outside = outside ?: new Outside)->take(size, zeroed);
   if (errno = error; !start) return 0;
-  R cell = outside->spare_keepers;
+  Address cell = outside->spare_keepers;
   if (cell) outside->spare_keepers = KEEPER(cell).start;
   else cell = P_R(take_storage(bin_of(sizeof(Keeper)))), vector_push(&outside->keepers, cell);
   outside->enter(KEEPER(cell) = { 0, size / Keeper::UNIT, count_large_cell(size), start }, cell);
@@ -192,7 +192,7 @@ OUTLINE P alloc_outside(u64 bytes, B zeroed) {
   if (HAS_PARTS) limit_peak();
   return outside->base + start;
 }
-static B is_marked_cell(R);
+static B is_marked_cell(Address);
 // The keeper is left to the collector, or to the next block.
 OUTLINE void free_outside(P p) {
   R cell = outside->keeper_at(p);

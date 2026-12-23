@@ -153,6 +153,7 @@ import { Turns } from "./turns";
 import * as T from "./types";
 import { constantOf, isNever, type Type } from "./types";
 import { complaintOf, OFFENDER, quotedNode } from "./wording";
+import { HEAP_FIELDS } from "./words";
 
 /** An expression without side effects. */
 export interface Value {
@@ -877,16 +878,11 @@ export class Emitter {
     const operands = measuredOperands(i).map(v => this.value(v));
     if (i.op === "call" || i.op === "new") {
       // The lists are on the heap, which a recursion that passes long ones fills before the stack.
-      // Lists that keep growing do not fit the holes between the earlier ones, and get to its end sooner.
-      const most = Math.floor(0.9 * (2 ** 32 - RUNTIME.HEAP));
-      const fillsHeap = and(
-        or(
-          gt(load(state("used_pages")), most >>> RUNTIME.PAGE_BITS),
-          gt(load(DATA(as(operands[0], "P"))), RUNTIME.HEAP + most),
-        ),
-        below(slot("top", 4), sub(load(state("stack_top")), 2 ** 17)),
-      );
       const count = lengthOf(as(operands[0], "P"));
+      const fillsHeap = and(
+        below(slot("top", 4), sub(load(state("stack_top")), 2 ** 17)),
+        native("lists_fill_heap", count),
+      );
       const [isTooLong, refuse] = [gt(count, RUNTIME.MAX_ARGUMENTS), this.#throw(call("stack_overflow", []))];
       // Other callers stay small enough to be inlined, unless a recursion may go on until one of them throws.
       this.#probesDepth ??=
@@ -1009,7 +1005,7 @@ export class Emitter {
   }
   /** Zero while the array is dense. */
   #farLength(array: Value, c: Class) {
-    return place("R", array.code, this.plan.layout(c).far, "far");
+    return place("u32", array.code, this.plan.layout(c).far, "far");
   }
   #length(array: Value, c?: Class): Code {
     const dense = this.made(lengthOf(array.code), "i64");
@@ -2591,6 +2587,7 @@ export class Emitter {
       checking: +this.checking,
       tags: plan.tags.size + 16,
       outlines: image.array(outlines),
+      ...HEAP_FIELDS,
       regions_hold: +plan.arena
         .values()
         .some(c => c.attributed || plan.layout(c).table || plan.slots(c).some(s => plan.isTraced(s.type))),

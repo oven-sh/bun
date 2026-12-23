@@ -56,8 +56,8 @@ static V kept_pattern(V source, V flags) {
   return state.call = call, state.arguments = args, re;
 }
 SHORTCUT(regexp_new) {
-  B is_new = state.call >> 32 == f;
-  NEED((is_new || !(state.call >> 32)) && (!b || is_text(b)));
+  B is_new = new_target() == f;
+  NEED((is_new || !(new_target())) && (!b || is_text(b)));
   V source = a;
   if (!is_text(a)) {
     NEED(!(flags_of_pattern(a) & IS_FOREIGN) && (is_new || b) && look(a, parts.match_symbol) == parts.regexp_match);

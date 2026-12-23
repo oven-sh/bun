@@ -3,6 +3,8 @@
 //
 // That covers split.ts, leads.ts, island.ts, the notes and the fixups, whether or not the code ever runs. So it shares nothing with them.
 
+import { isSite } from "../words";
+
 export interface Original {
   name: string;
   code: Uint8Array;
@@ -215,7 +217,7 @@ export function checkLinked(linked: Buffer, functions: Iterable<Original>, notes
         length = Math.min(length, step.constant + pagesAfter(whole, step));
     const code = whole.subarray(0, length);
     const [calls, seen] = [new Map<number, number>(), new Set<number>()];
-    for (let at = 0; at < fixups.length; at += 4) calls.set(fixups[at], at);
+    for (let at = 0; at < fixups.length; at += 4) if (!isSite(fixups[at + 2])) calls.set(fixups[at], at);
     let [from, to] = [0, f.entry];
     const pending: [Step, Step][] = [];
     const follow = (a: number, b: number, flags = -1) =>

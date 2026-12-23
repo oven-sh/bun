@@ -33,7 +33,7 @@ function bytesOfDataView(w: Writer, self: Value, need: Need) {
   const word = (base: Line, offset: number) => w.load("Load w", base, offset, PLACE.fixed);
   w.needTag(self, TAG.object, need);
   need(w.op("Equal", word(o, 4), word(w.int(RUNTIME["&state.data_view_shape"]), 0)));
-  const line = w.load("Load i", w.op("ZExt32", word(o, 12)), 0, PLACE.fixed);
+  const line = w.load("Load i", w.load("LoadSlots", o, 12, PLACE.fixed), 0, PLACE.fixed);
   return (w.needTag({ type: ANY, rep: "V", line }, BYTES, need), line);
 }
 

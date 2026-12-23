@@ -6,7 +6,8 @@
 // Without a function, that kind is of own keys whose positions are learned, and "answer" is 1 once they have been.
 struct Roster {
   struct Listed { Key key; u16 position, kind; };
-  R answer, zero, function, entries;
+  Stored answer;
+  R function, entries;
   u16 count, misses;
   std::span<Listed> keys() const { return { (Listed*)(this + 1), count }; }
   B learns() const { return keys()[0].kind & CLAIMS_ANSWER; }
@@ -36,7 +37,7 @@ static B learn_positions(Shape* s, Roster* roster) {
   for (auto listed : roster->keys()) if (!has_plainly(s, found_in(listed))) return false;
   R* entries = (R*)R_P(roster->entries);
   if (std::exchange(roster->answer, 1))
-    for (u32 n = 0; n < COLUMN; n++) if (entries[n] < REFUSED_ENTRY && entries[n] / 4 % COLUMN == n) entries[n] = REFUSED_ENTRY;
+    for (u32 n = 0; n < COLUMN; n++) if (entries[n].word < REFUSED_ENTRY && entries[n].word / 4 % COLUMN == n) entries[n] = REFUSED_ENTRY;
   for (auto& listed : roster->keys()) listed = found_in(listed);
   return true;
 }
@@ -57,7 +58,7 @@ static B has_own_keys(Shape* s, Roster* roster, R& entry) {
 // Or 0. The entry is emptied when that may change.
 static V watched_member(Shape* s, Claim claim, R& entry) {
   if (!is_of_struct(s) || s->flags & DECLARED || relied_keys.length > 2 * MAX_RELIED_KEYS || !holds(claim, s, true)) return 0;
-  Inherited member = inherited_by(s, claim.key, claim.kind & CLAIMS_ANSWER ? 0 : claim.where);
+  Inherited member = inherited_by(s, claim.key, claim.kind & CLAIMS_ANSWER ? R(0) : claim.where);
   if (u32 n = member.is_plain ? key_hash(claim.key) % BUCKETS : 0; member.is_plain && buckets_of_stores[n]) buckets_of_stores[n] = false, clear_bucket(n);
   return rely_on(claim.key, P_R((P)&entry)), member.function;
 }
@@ -66,7 +67,7 @@ static B inherits_member(Shape* s, Roster* roster, R& entry) {
   V f = watched_member(s, { key, position, kind, roster->function }, entry);
   if (f && kind & CLAIMS_ANSWER) {
     if (roster->answer ? f != roster->answer : (u64)INFO(f) != roster->function) return false;
-    roster->answer = f, note_store(&roster->answer);
+    roster->answer = f;
   }
   return f;
 }

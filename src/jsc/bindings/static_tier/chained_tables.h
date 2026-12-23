@@ -9,7 +9,7 @@ struct __attribute__((packed, may_alias)) EntrySteps { V map, kind, index, seria
 INLINE ChainedTable* chained_table(V o) {
   if (!has_tag(o, OBJECT_TAG, OBJECT_TAG)) return 0;
   if (Shape* s = SHAPE(BODY(o)); UNLIKELY(s->count < 7 || PROPERTIES(s)[0].key != REALM->keys_key || PROPERTIES(s)[6].key != REALM->oldest_key)) return 0;
-  __builtin_assume(BODY(o)->slots);
+  __builtin_assume(BODY(o)->slots.word);
   return (ChainedTable*)R_P(BODY(o)->slots);
 }
 

@@ -68,7 +68,7 @@ RARE void purge_spans(u64 pages) {
       while (at < end && !has_bit(live_bits, at)) at += size;
       if (from + step > at) continue;
       madvise((P)from, (at & -step) - from, MADV_DONTNEED);
-      for (u64 n = from / PAGE; small_pages.to && n < at / PAGE; n++) blank_pages[n] = true;
+      for (u64 n = from / PAGE; small_pages.to && n < std::min(at / PAGE, LOWER_PAGES); n++) blank_pages[n] = true;
     }
   }
   errno = error;
@@ -78,11 +78,9 @@ INLINE B has_many_free_pages(void) { return page_top > std::max(first_own_page, 
 static P new_span(u32 size, B zeroed) {
   u32 count = span_pages(size);
   // Only a large cell can go to the shelf.
-  if (lacks_pages_for(count * PAGE) || (HAS_PARTS && size > MAX_SMALL && !memory_ends_first && is_short_of((HEAP_END - HEAP) * 2 / 3))) return 0;
+  if (lacks_pages_for(count * PAGE) || (HAS_PARTS && size > MAX_SMALL && !memory_ends_first && !upper_size && is_short_of((HEAP_END - HEAP) * 2 / 3))) return 0;
   // Purging gives no addresses back.
-  if (sparse_spans.free_pages > (i64)PAGE_LIMIT / 8) return 0;
-  // Ordinary cells fit between the remnants, and their survivors keep less.
-  if (remnant_pages && !STRESSING && (remnant_pages > state.used_pages / 16 || (has_many_free_pages() && find_pages(count) + count > page_top))) return 0;
+  if (sparse_spans.free_pages > (i64)page_limit() / 8) return 0;
   // Its cells count instead, or each collection would wait for all holes to be filled and for more spans.
   until_collection += count * PAGE;
   P start = take_pages(count * PAGE, zeroed);

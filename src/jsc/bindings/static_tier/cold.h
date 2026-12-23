@@ -94,7 +94,7 @@ static void expand(P s) {
   if (is_shelved(s)) return take_from_shelf(s);
   P flat = string_apart(LEN(s), IS_WIDE(s));
   for (u64 n = 0; n < count_blocks(s); n++) unpack_block(DATA(flat) + (n * cold_block() << IS_WIDE(s)), s, n);
-  ((Sequence*)s)->data = P_R(DATA(flat)), ROPE(s)->left = P_R(flat), ROPE(s)->right = 0, note_store(s + 16);
+  point_data(s, DATA(flat)), ROPE(s)->left = P_R(flat), ROPE(s)->right = 0, note_store(s + 16);
 }
 
 // Reading a string that stays compressed
@@ -127,7 +127,7 @@ static B may_copy_cold(P s, u64 count) {
 }
 // The characters from there to the end of their block, which is not within a pair. They last until another string is unpacked.
 static Sequence cold_piece(P s, u64 from, B overlaps = false) {
-  u64 n = from / cold_block(), skipped = from - n * cold_block(), key = collections << 52 | n << 32 | P_R(s);
+  u64 n = from / cold_block(), skipped = from - n * cold_block(), key = collections << 52 | n << 32 | word_for(P_R(s));
   if (key != state.cold_key) reading_credit -= unpack_block(DESK.cold.text, s, n), state.cold_key = key;
   Sequence piece { {}, length_of_block(s, n) - skipped, P_R(DESK.cold.text + (skipped << IS_WIDE(s))), IS_WIDE(s) };
   if (u64 own = cold_block() - skipped; !overlaps && piece.length > own) piece.length = own + is_pair((P)&piece, own - 1);

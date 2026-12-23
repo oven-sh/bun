@@ -15,19 +15,19 @@ INLINE u32 hash_of_text(Key key) { return EXTRA(R_P(key)) >> 3; }
 INLINE auto& recent_key(Key key) { return recent_keys[hash_of_text(key) % std::size(recent_keys)]; }
 // Where it is, or would go.
 static Key& place_of_lasting(Key key) {
-  Probe at { lasting_keys.index, lasting_keys.mask, hash_of_text(key) };
+  Probe at { (u32*)lasting_keys.index, lasting_keys.mask, hash_of_text(key) };
   while (*at && !same_key(key, *at)) at.next(key);
-  return *at;
+  return (Key&)*at;
 }
 [[clang::preserve_most]] OUTLINE Key search_lasting_keys(Key key) {
   Key found = place_of_lasting(key);
-  return found ? recent_key(key).key = found : 0;
+  return found ? recent_key(key).key = found : Key(0);
 }
 // The one with the same text, or 0.
 INLINE Key lasting_key(Key key) {
   Key recent = recent_key(key).key;
   if (recent == key || (recent && hash_of_text(recent) == hash_of_text(key) && is_same_short_text(R_P(key), R_P(recent)))) return recent;
-  return lasting_keys.count && lasting_keys.index[hash_of_text(key) & lasting_keys.mask] ? search_lasting_keys(key) : 0;
+  return lasting_keys.count && lasting_keys.index[hash_of_text(key) & lasting_keys.mask] ? search_lasting_keys(key) : Key(0);
 }
 static void grow_lasting_keys(void) {
   std::span old(lasting_keys.index, lasting_keys.count ? lasting_keys.mask + 1 : 0);
@@ -97,7 +97,7 @@ KEPT_VARIABLES
 static void charge_for_shape(u64 bytes) { (is_frugal && bytes_of_free_shapes < i64_min(state.used_pages * PAGE / 256, 2 << 20) ? bytes_of_free_shapes : bytes_of_late_shapes) += bytes; }
 INLINE B earns_shape(Shape* from, Key key, u32 flags) {
   if (from->count >= MAX_LATE_KEYS && flags != GAP && (from->has_heap_keys || key_on_heap(key))) return false;
-  u32 step = ((P_R((P)from) + flags) * 0x85ebca6b + entry_hash(key)) * 0x9e3779b1 >> 4, doublings = bytes_of_late_shapes / BYTES_PER_DOUBLING;
+  u32 step = (((u32)P_R((P)from) + flags) * 0x85ebca6b + entry_hash(key)) * 0x9e3779b1 >> 4, doublings = bytes_of_late_shapes / BYTES_PER_DOUBLING;
   auto &first = votes_for_steps[step >> 20], &second = votes_for_steps[step >> 12 & 255], &votes = first.step == step || (second.step != step && !first.count) ? first : second;
   if (votes.step != step && votes.count) return votes.count--, false;
   // Where a step has only just been granted, the next one is most likely as regular.

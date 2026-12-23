@@ -166,6 +166,10 @@ export class Terms {
       if (op === "Const") return this.pure(words[0] === "d" ? "Double" : op, [], words[1], words[0] === "w");
       if (op === "Slot") return this.#make(op, [], words[0], false, line);
       if (op === "Invoke") return this.#make(op, all(5), words[1], false, line);
+      // The audit sees a word of words.ts as if it were its address.
+      if (/^Load[A-Z]/.test(op)) return this.pure("ZExt32", [this.#make("Load", all(0, 1), words[1], true, line)]);
+      if (op === "StoreCell")
+        return this.#make("Store", [this.at(+words[1]), this.pure("Trunc", all(0, 1))], words[2], true, line);
       if (op.startsWith("Load"))
         return this.#make(op, all(-3, -2), words.at(-2)!, op !== "Load" || words[0] === "w", line);
       if (op.startsWith("Store")) return this.#make(op, all(0, 2).reverse(), words[2], this.at(+words[0]).isWord, line);

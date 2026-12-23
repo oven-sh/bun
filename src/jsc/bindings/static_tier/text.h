@@ -9,7 +9,7 @@ typedef struct Owner { R string; } Owner;
 #define OWNER(s) (((Owner*)((s) + 16))->string)
 #define EMPTY ((P)IMAGE + 256 * 20)
 // A long string may have no characters yet. DATA is for one that is known to be short, new or flattened. See ropes.h.
-INLINE B is_rope(auto s) { return !((Sequence*)s)->data; }
+INLINE B is_rope(auto s) { return !((Sequence*)s)->data_word; }
 RARE __attribute__((preserve_most)) void flatten_rope(P);
 INLINE void flatten(auto s) {
   if (UNLIKELY(is_rope(s))) flatten_rope((P)s);
@@ -80,7 +80,7 @@ OUTLINE P str_wide_unit(u32 code) {
   if (UNLIKELY(!HEADER(s))) {
     *(Sequence*)s = Sequence { { IMMORTAL | STRING_TAG }, 1, P_R(s + 16), WIDE };
     str_put(s, 0, code);
-    ((Sequence*)s)->data = P_R(find_atom(s) + 16);
+    point_data(s, find_atom(s) + 16);
   }
   return DATA(s) - 16;
 }
@@ -138,7 +138,7 @@ struct Growth {
   B growing = EXTRA(buffer) & BUFFER && (!before || !offset) && (!after || offset + middle == LEN(buffer));
   ALWAYS_INLINE B claims_room() {
     if (!growing || wide != IS_WIDE(buffer) || before > front || LEN(buffer) + after > EXTRA(buffer) >> 3) return false;
-    ((Sequence*)buffer)->data -= before << wide, EXTRA(buffer) += before << 3, LEN(buffer) += before + after;
+    shift_data(buffer, -(i64)(before << wide)), EXTRA(buffer) += before << 3, LEN(buffer) += before + after;
     return data = DATA(main) - (before << wide), true;
   }
   // Whether a new buffer is to have room. Several sums may be tried before one of them goes on, but not all of those in a loop should copy.
@@ -153,7 +153,7 @@ struct Growth {
     if (room && UNLIKELY(are_sums_kept()) && length < MAX_SMALL && after < length / 32 && !before && !front) room = ((std::bit_ceil((length << wide) + 64) - 32) >> wide) - length;
     if (UNLIKELY(length > HUGE_TEXT) && growing && length < MAX_LENGTH) room = lasting_room(length, wide, room);
     front = before || front ? room / 2 : 0, buffer = make(length + room, wide);
-    ((Sequence*)buffer)->data += front << wide, EXTRA(buffer) |= (length + room - front) << 3 | BUFFER, LEN(buffer) = length, data = DATA(buffer);
+    shift_data(buffer, front << wide), EXTRA(buffer) |= (length + room - front) << 3 | BUFFER, LEN(buffer) = length, data = DATA(buffer);
   }
 };
 #include "ropes.h"
@@ -335,7 +335,7 @@ INLINE u64 narrow_length(u64 count, P* parts) {
 }
 // A shelved rope has its buffer but no address, so it never does.
 static_assert(2 * MAX_LENGTH < HEAP);
-INLINE B ends_buffer(P s, P buffer, u32 wide) { return R_P(((Sequence*)s)->data) + (LEN(s) << wide) == DATA(buffer) + (LEN(buffer) << wide); }
+INLINE B ends_buffer(P s, P buffer, u32 wide) { return R_P(((Sequence*)s)->data()) + (LEN(s) << wide) == DATA(buffer) + (LEN(buffer) << wide); }
 // A string that is added to over and over is a view of a buffer with room. Each step makes a new view, so nothing has to own the old one.
 INLINE B can_grow(P s, u64 more, u32 wide = 0) {
   P buffer = (EXTRA(s) & 7) == (VIEW | wide) ? R_P(OWNER(s)) : EMPTY;

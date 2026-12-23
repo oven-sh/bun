@@ -207,7 +207,8 @@ Value* load(Line* line) {
     return rely_on(known->block), known->value;
   }
   Value* value = new Value(Load, line->kind);
-  if (line->spelled != Load) {
+  if (line->spelled > Load && line->spelled <= LoadData) value->bound({0, value->max = BOX - 1});
+  else if (line->spelled != Load) {
     double count = line->spelled < Load16Z ? 1 << 8 : 1 << 16, low = line->spelled == Load8S || line->spelled == Load16S ? -count / 2 : 0;
     value->bound({low, low + count - 1});
   }
@@ -220,9 +221,9 @@ void note_write(const Line* line) {
     if (stores ? line->number == CONTENTS : setup.keeps_layouts(line->number)) change(current, line->place);
     else current->layouts = change(current);
   }
-  if (line->spelled != Store) return;
+  if (!stores || line->spelled > StoreCell) return;
   Value *value = operand(line, 0), *base = operand(line, 1);
-  Known* stored = note(values.place(Load, value->kind, base, line->tail, 0));
+  Known* stored = note(values.place(line->spelled == Store ? Load : LoadCell, value->kind, base, line->tail, 0));
   stored->value = value, stored->memory = current->memory;
 }
 Value* compute(Line* line) {

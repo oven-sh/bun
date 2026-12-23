@@ -11,14 +11,14 @@ NO_ROOT u32 sheddings;
 // A gap that would not take a large body counts half. Not less, since a heap that is mostly empty may have nothing else.
 RARE u64 useful_room(void) {
   u64 room = 0, run = 0;
-  for (u64 n = std::max(first_own_page, FIRST_PAGE); n <= PAGE_LIMIT; n++)
-    if (n < PAGE_LIMIT && page_state[n] != USED) run += PAGE;
+  for (u64 n = std::max(first_own_page, FIRST_PAGE); n <= page_limit(); n++)
+    if (n < page_limit() && page_state[n] != USED) run += PAGE;
     else room += run < WANTED_ROOM / 16 ? run / 2 : run, run = 0;
   return room;
 }
 RARE void review_room(void) {
   using namespace Natives::Network;
-  u64 room = useful_room(), usual = std::clamp(room, WANTED_ROOM - conceded_room, WANTED_ROOM);
+  u64 room = could_extend_heap(WANTED_ROOM) ? WANTED_ROOM : useful_room(), usual = std::clamp(room, WANTED_ROOM - conceded_room, WANTED_ROOM);
   auto has_grown = [&] { return (room = useful_room()) < usual * 7 / 8; };
   if (!mayResetClients()) usual = std::min(room, usual);
   else if (room < usual * 3 / 4 && (collect(AMID_OBJECT), has_grown()) && (collect(AMID_OBJECT | FULLY), has_grown()) && (evict_strings(), has_grown())) {
@@ -30,6 +30,6 @@ RARE void review_room(void) {
 static B has_free_kilobytes(u64 count) { return !is_short_of(count << 10); }
 // Before the program takes on more work. It may collect. Returns how often it has found the heap too full.
 static i64 shed_load(void) {
-  if (UNLIKELY(page_top * PAGE + WANTED_ROOM > HEAP_END) && std::abs((i64)state.used_pages - reviewed_pages) >= review_step && !STRESSING) review_room();
+  if (UNLIKELY(page_top * PAGE + WANTED_ROOM > heap_end()) && std::abs((i64)state.used_pages - reviewed_pages) >= review_step && !STRESSING) review_room();
   return sheddings;
 }

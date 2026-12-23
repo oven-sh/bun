@@ -7,6 +7,7 @@
 
 import { FUNCTIONS, RUNTIME } from "../runtime";
 import type { RegInstr } from "../ssa";
+import { BOX } from "../words";
 import type { IrInstr } from "./ir";
 import { FIRST_FUNCTION, FOR_CALLER } from "./outline";
 import { NO_PLAN, ownedStub, type Depth, type Plan, type Site } from "./owned";
@@ -171,7 +172,7 @@ class Code {
     });
     this.#tops = new Set(this.#drops.values());
   }
-  #isPrimitive = (bits: string) => (isNaN(+bits) ? this.linkAt(bits)?.[0] === "s" : +bits < 16 || +bits >= 2 ** 32);
+  #isPrimitive = (bits: string) => (isNaN(+bits) ? this.linkAt(bits)?.[0] === "s" : +bits < 16 || +bits >= BOX);
   #stubAt = (n: Line) => (this.#words[n][0] === "Invoke" && NAMES[+this.#words[n][2]]) || "";
   #settersOf = (holder: Holder) => (holder < 0 ? (this.#setters[~holder] ?? NONE) : [holder]);
   #usersOf(holder: Holder) {
@@ -200,7 +201,7 @@ class Code {
   }
   /** The object that an address belongs to. */
   #rootOf(n: Line): Line {
-    return /^(Add|Trunc|ZExt32|Load)$/.test(this.#words[n][0]) ? this.#rootOf(this.#reads[n][0]) : n;
+    return /^(Add|Trunc|ZExt32|Load(Cell|Slots|Data)?)$/.test(this.#words[n][0]) ? this.#rootOf(this.#reads[n][0]) : n;
   }
 
   /** "end" is that of the instruction which makes it. "isOfOther" tells the lines behind a test that it fails. */

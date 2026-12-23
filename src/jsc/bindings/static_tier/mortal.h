@@ -7,21 +7,21 @@
 // See "piece" in src/image.ts. They are in the order of their addresses. The rest of the image is always in use.
 struct ImagePiece {
   enum Kind : u32 { OBJECT, STORAGE, BYTES };
-  R at;
+  u32 at;
   u32 kind : 2, size : 30;
 
   B is_cleared_object(void) const { return kind == OBJECT && !HEADER(R_P(at)); }
   // Whether it keeps any cell alive.
   UNSANITIZED B is_root(void) const {
-    for (R p = at; p < at + size; p += 4)
+    for (u32 p = at; p < at + size; p += 4)
       if (!was_written(p)) p |= CARD - 4;
-      else if (UNTYPED(R, R_P(p)) - first_own() < page_top * PAGE - first_own()) return true;
+      else if (upper_size || UNTYPED(u32, R_P(p)) - first_own() < page_top * PAGE - first_own()) return true;
     return false;
   }
   void clear(void) const {
     // It may be among the "unique_bodies".
     Body* body = kind == OBJECT && program.realm && is_object(at) ? body_of(R_P(at)) : nullptr;
-    R shape = body ? body->shape : 0;
+    R shape = body ? body->shape : R(0);
     if (memset(R_P(at), 0, size); body) body->shape = shape;
   }
 };
@@ -34,38 +34,39 @@ struct ImageSearch {
   u64 suspects = 0;
   // A bit for each word of the pieces that have not been reached, and for each cell that has.
   u8* unreached = (u8*)Scratch::calloc(program.data_size / 32 + 1);
-  u32 low = first_own(), size = page_top * PAGE - low;
+  u64 low = first_own(), size = page_top * PAGE - low;
   // Most searches touch little of it.
   std::span<char> room_of_seen { map_room(size / GRANULE / 8 + 8), size / GRANULE / 8 + 8 };
   u64* seen = (u64*)room_of_seen.data() - low / GRANULE / 64;
   ~ImageSearch() { munmap(room_of_seen.data(), room_of_seen.size()); }
   // The long ones come last, since the search makes resident what it reads, and may end without them.
   List<const ImagePiece*> pending, long_pending;
-  R* top = mark_stack;
+  R* top = (R*)mark_stack;
 
   void flip(const ImagePiece& piece) {
     for (u32 n = (piece.at - IMAGE) / 4, end = n + piece.size / 4; n < end; n++) unreached[n / 8] ^= 1 << n % 8;
   }
-  [[gnu::noinline]] void reach_piece(R p) {
+  [[gnu::noinline]] void reach_piece(u32 p) {
     const ImagePiece* piece = &std::ranges::upper_bound(pieces, p, {}, &ImagePiece::at)[-1];
     flip(*piece), (piece->size > PAGE ? long_pending : pending).append(piece), suspects -= std::exchange(is_suspect[piece - pieces.data()], false);
   }
-  ALWAYS_INLINE void reach(R p, P at = nullptr) {
-    if (u32 n = (p - (R)IMAGE) / 4; n < program.data_size / 4) return unreached[n / 8] >> n % 8 & 1 && !is_number(at) ? reach_piece(p) : void();
+  ALWAYS_INLINE void reach(Address p, P at = nullptr) {
+    if (u64 n = (p - IMAGE) / 4; n < program.data_size / 4) return unreached[n / 8] >> n % 8 & 1 && !is_number(at) ? reach_piece(p) : void();
     if (p - low >= size || page_state[p / PAGE] != USED) return;
-    R cell = start_of_cell(p);
+    Address cell = start_of_cell(p);
     if (has_bit(live_bits, cell) && !has_bit(seen, cell) && !has_no_references(*PAGE_OF(cell)) && !is_number(at)) put_bit(seen, cell, true), *top++ = cell;
   }
   [[gnu::noinline]] UNSANITIZED void scan(const void* from, const void* to) {
     work += 64 + ((P)to - (P)from);
-    for (P at = (P)(((u64)from + 3) & -4); at + 4 <= to; at += 4) reach(UNTYPED(R, at), at);
+    for (P at = (P)(((u64)from + 3) & -4); at + 4 <= to; at += 4)
+      if (reach(UNTYPED(u32, at), at); UNLIKELY(upper_size)) each_upper_reading(at, [&](Address p) { reach(p, at); });
   }
-  void scan_vector(const Vector& v) { scan(v.items, v.items + v.length); }
+  void scan_vector(const auto& v) { for (Address p : std::span(v.items, v.length)) work += 4, reach(p); }
   // About the time that it has taken, in cycles.
   u64 work = program.data_size;
   // For "mark_bridge".
   B is_inside(V v) { return V_is_ref(v); }
-  void guess(R p) { reach(p); }
+  void guess(Address p) { reach(p); }
   void mark(V v) { if (V_is_ref(v)) reach(v); }
 
   void scan_roots(P frame) {
@@ -73,7 +74,7 @@ struct ImageSearch {
     each_stale_word([&](P at) { if (at >= frame) skipped.append(at); });
     std::ranges::sort(skipped), skipped.append(first_frame);
     for (P to : skipped) scan(std::exchange(frame, to + 4), to);
-    R from = IMAGE;
+    u32 from = IMAGE;
     for (auto& piece : pieces) scan(R_P(std::exchange(from, piece.at + piece.size)), R_P(piece.at));
     // The lists of all objects and of the pieces come last.
     scan(R_P(from), R_P(program.objects)), scan(NEW_SYMBOLS, NEW_SYMBOLS + symbol_bytes);
@@ -84,12 +85,12 @@ struct ImageSearch {
   // Whether a piece that has not been reached leads to a very long chain of cells that have not either.
   B starts_chain(const ImagePiece& piece) {
     constexpr u32 LONG = 1 << 12;
-    R* next = top = mark_stack;
+    R* next = top = (R*)mark_stack;
     u32 depth = 0;
     for (scan(R_P(piece.at), R_P(piece.at) + piece.size); next < top && depth < LONG; depth++)
       for (R* end = top; next < end; next++) scan(R_P(*next), R_P(*next) + size_of_cell(*next));
     // Another piece may lead there too.
-    if (depth == LONG) for (R cell : std::span(mark_stack, top)) put_bit(seen, cell, false);
+    if (depth == LONG) for (R cell : std::span((R*)mark_stack, top)) put_bit(seen, cell, false);
     return depth == LONG;
   }
   // Returns whether it has cleared any.
@@ -97,7 +98,7 @@ struct ImageSearch {
     for (u64 n = 0; n < pieces.size(); n++) suspects += is_suspect[n] = pieces[n].kind != ImagePiece::BYTES && (suspects_all || pieces[n].is_root()) && !pieces[n].is_cleared_object();
     if (!suspects) return false;
     for (auto& piece : pieces) if (piece.kind != ImagePiece::BYTES) flip(piece);
-    for (scan_roots(frame); suspects && (pending.size() || long_pending.size() || top > mark_stack);) {
+    for (scan_roots(frame); suspects && (pending.size() || long_pending.size() || top > (R*)mark_stack);) {
       // Mostly, the image leads to all of them without the heap.
       if (auto& list = pending.size() ? pending : long_pending; list.size()) {
         const ImagePiece* piece = list.takeLast();
@@ -105,7 +106,7 @@ struct ImageSearch {
         continue;
       }
       R batch[32], *end = batch;
-      while (end < std::end(batch) && top > mark_stack) __builtin_prefetch(R_P(*end++ = *--top));
+      while (end < std::end(batch) && top > (R*)mark_stack) __builtin_prefetch(R_P(*end++ = *--top));
       for (R cell : std::span(batch, end)) scan(R_P(cell), R_P(cell) + size_of_cell(cell));
     }
     // See "keepUnread" in src/image.ts, which cannot look into every object.
@@ -123,7 +124,7 @@ OUTLINE void clear_dead_pieces(void) {
   static u32 due;
   // A cache that is replaced leaves the heap about twice as large, and no more. So allocation pays for a search too, more slowly while those are in vain.
   static i64 paid_at, fruitless;
-  u32 live = (marked_bytes + marked_bulk) / PAGE, next = live + i64_min(3 * live, (PAGE_LIMIT - FIRST_PAGE - state.used_pages) / 3);
+  u32 live = (marked_bytes + marked_bulk) / PAGE, next = live + i64_min(3 * live, (last_page_limit() - FIRST_PAGE - state.used_pages) / 3);
   if (std::exchange(has_cleared_pieces, false)) due = std::min(due, next);
   // The build does not see an addon whose path is computed.
   if (Bun__process_dlopen_count && !program.sees_deaths) return;

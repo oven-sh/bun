@@ -96,7 +96,7 @@ RARE __attribute__((preserve_most)) void flatten_rope(P s) {
     P data = sum.data + (next.from << wide);
     if (!is_draft(s)) next.descend();
     if (LEN(sum.buffer) >= HUGE_TEXT) PAGE_OF(data)->starts_view = true;
-    ((Sequence*)s)->data = P_R(data), ROPE(s)->left = P_R(sum.buffer), ROPE(s)->right = 0, note_store(s + 16);
+    point_data(s, data), ROPE(s)->left = P_R(sum.buffer), ROPE(s)->right = 0, note_store(s + 16);
   }
 }
 // The last chance to collect before a new rope is copied, which may well get as long as the last one.
@@ -139,7 +139,7 @@ static struct { u32 key, copied; } recent_operands[1024];
 // What sums with a long operand have taken since that collection.
 static struct { i64 collection, marked_then, taken; B seem_kept; } long_sums;
 KEPT_VARIABLES
-static B is_marked_cell(R);
+static B is_marked_cell(Address);
 OUTLINE B has_many_copies(P s, u64 length) {
   if (long_sums.collection != collections) long_sums = { collections, marked_bytes, 0, long_sums.taken && 2 * ((i64)marked_bytes - long_sums.marked_then) > long_sums.taken };
   if (long_sums.taken += length; !long_sums.seem_kept && !STRESSING) return false;

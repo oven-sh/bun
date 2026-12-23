@@ -24,7 +24,7 @@ struct Sieve {
     list.shrink(from);
   }
   // Of so many values in front of this address, how many are left.
-  [[gnu::noinline, gnu::flatten]] static u64 skip_numbers(R end, u64 count, u32 size) {
+  [[gnu::noinline, gnu::flatten]] static u64 skip_numbers(u32 end, u64 count, u32 size) {
     while (count > 16 && !Marker::has_any_of_sixteen(end - 8 * count, HEAP, size)) count -= 16;
     return count;
   }
@@ -41,13 +41,13 @@ struct Sieve {
     };
     auto reach_all = [&](P at, u64 count) __attribute__((always_inline)) {
       for (values += count; count; count--, at += 8) {
-        if (UNLIKELY(count > 16) && count % 16 == 1) at += 8 * count, count = skip_numbers(P_R(at), count, size), at -= 8 * count;
+        if (UNLIKELY(count > 16) && count % 16 == 1 && !upper_size) at += 8 * count, count = skip_numbers(P_R(at), count, size), at -= 8 * count;
         reach(UNTYPED(V, at));
       }
     };
     auto reach_body = [&](Body* b) __attribute__((always_inline)) { if (reach(b->proto); b->room) reach_all(R_P(b->slots), SHAPE(b)->count); };
     // As in "drain_as".
-    for (R* next = start; P p = R_P(root); root = next < end ? *next++ : 0) {
+    for (R* next = start; P p = R_P(root); root = next < end ? *next++ : R(0)) {
       if (u32 tag = TAG(p); tag - OBJECT_TAG < 2) {
         if (!is_bodiless(p)) reach_body((Body*)(p + 4));
         if (!is_packed(p)) continue;
@@ -59,7 +59,7 @@ struct Sieve {
         auto* steps = (Outline::Step*)R_P(o.steps);
         for (auto step : std::span(steps, o.fields)) reach(follow(p, step));
         for (auto step : std::span(steps + o.fields, o.element_steps)) for (u64 n = 0; n < LEN(p); n++) reach(follow(DATA(p) + n * o.element_size, step));
-        for (u32 offset : o.tables) if (offset) each_in_table(TABLE((TableRef*)(p + offset)), [&](Key key, V value) { reach(key & 1 ? 0 : key), reach(value); });
+        for (u32 offset : o.tables) if (offset) each_in_table(TABLE((TableRef*)(p + offset)), [&](Key key, V value) { reach(key & 1 ? Key(0) : key), reach(value); });
         if (values += o.fields; o.element_size) bytes += (u64)LEN(p) * o.element_size;
       } else if (tag - FUNCTION_TAG < 2) reach_body((Body*)(p + 4)), reach_all(p + 24, INFO(p)->captures);
       else if (tag == CELL_TAG) reach_all(p + 8, LEN(p));
@@ -83,15 +83,15 @@ struct Sieve {
     rim.shrink(0), ends.shrink(0), held.shrink(0), freed = 0;
     flip_once(roots, 0, false);
     u64 count = roots.size();
-    R* end = mark_stack;
+    R* end = (R*)mark_stack;
     work += 200 * count;
     for (u64 n = 0; n < count; n++) {
       __builtin_prefetch(R_P(roots[std::min(n + 8, count - 1)])), end = walk(roots[n], end);
-      if (24 * (i64)rim.size() > freed + max_loss) return flip_marks({ mark_stack, end }), flip_marks(roots.mutableSpan()), roots.shrink(0), false;
+      if (24 * (i64)rim.size() > freed + max_loss) return flip_marks({ (R*)mark_stack, end }), flip_marks(roots.mutableSpan()), roots.shrink(0), false;
     }
     hold_keys(waiting);
     for (Hidden* h : unreached) if (!m.is_dead(h->list)) held.append(h->list);
-    flip_marks({ mark_stack, end });
+    flip_marks({ (R*)mark_stack, end });
     for (R p : rim) if (m.is_dead(p)) shared.append(p);
     flip_marks(roots.mutableSpan().first(count));
     return held.isEmpty() && roots.size() == count;
@@ -101,7 +101,7 @@ struct Sieve {
     vector_push(&remains, roots.size());
     for (u32 n = 0; n < roots.size(); n++) mark_stack[n] = std::exchange(HEADER(R_P(roots[n])), n);
     for (u32 n = 0; u32 end : ends)
-      for (vector_push(&remains, end - n); n < end; n++) vector_push(&remains, m.is_dead(rim[n]) ? HEADER(R_P(rim[n])) : (m.pin(rim[n]), rim[n]));
+      for (vector_push(&remains, end - n); n < end; n++) vector_push(&remains, m.is_dead(rim[n]) ? R(HEADER(R_P(rim[n]))) : (m.pin(rim[n]), rim[n]));
     for (auto& [place, value] : m.idle)
       if (m.is_dead(value)) m.pin(place), vector_push(&remains, place), vector_push(&remains, HEADER(R_P(std::exchange(value, 0))));
     for (u32 n = 0; n < roots.size(); n++) HEADER(R_P(roots[n])) = mark_stack[n];
@@ -133,8 +133,8 @@ OUTLINE void leave_remains(void) {
     P list = take_from_run(bin);
     return HEADER(list) = CELL_TAG, LEN(list) = count, P_V(list);
   };
-  Vector plan = std::exchange(remains, {}), lists {};
-  R* at = plan.items + 1;
+  VectorOf<Address> plan = std::exchange(remains, {}), lists {};
+  Address* at = plan.items + 1;
   for (; lists.length < *plan.items; at += 1 + *at) vector_push(&lists, !*at ? 0 : *at == 1 && at[1] >= HEAP ? at[1] : make(*at));
   for (at = plan.items + 1; V list : std::span(lists.items, lists.length))
     if (u32 left = *at++; left == 1 && *at >= HEAP) at++;

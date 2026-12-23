@@ -491,6 +491,7 @@ async function compileImage(bundle: Bundle, plan: Plan, options: CompileOptions)
   const quotes = new QuoteTable();
   const {
     code: inferred,
+    sites,
     live,
     starts,
   } = linkProcedures([await assembling], order, (address, note) => {
@@ -517,6 +518,7 @@ async function compileImage(bundle: Bundle, plan: Plan, options: CompileOptions)
     {
       data,
       code,
+      sites,
       notes: Buffer.alloc(0),
       kinds: emitter.image.kinds(data.length),
       live: live.finish(),

@@ -3,6 +3,7 @@
 import { NO, NOTHING, YES, int, wordsOf, type Node, type Procedure } from "./lir";
 import { sanitized } from "./runtime";
 import { unsetReads } from "./verify";
+import { WORD_OPERATION } from "./words";
 
 export type Line = (string | number | bigint | Line)[];
 /** A procedure, or one inlined copy of it. */
@@ -392,7 +393,14 @@ function splitSlots(lines: Line[], variables: number) {
     for (const field of fields) {
       for (const line of field)
         if ((line[0] as string).startsWith("Store")) line.splice(0, 5, "Set", line[1], variables);
-        else line.splice(0, 5, "Get", line[0] === "Load" ? line[1] : "w", variables);
+        else
+          line.splice(
+            0,
+            5,
+            "Get",
+            line[0] === "Load" ? line[1] : WORD_OPERATION.test(line[0] as string) ? "i" : "w",
+            variables,
+          );
       variables++;
     }
   }

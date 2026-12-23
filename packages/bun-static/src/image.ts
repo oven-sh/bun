@@ -4,6 +4,7 @@ import type { Class } from "./infer";
 import { flagsOf, type Plan, type Rep } from "./plan";
 import { RUNTIME } from "./runtime";
 import { NeedsRunTime, type Key } from "./snapshot";
+import { BOX } from "./words";
 
 const { IMAGE, SEGMENT } = RUNTIME;
 const IMAGE_LIMIT = RUNTIME.WIDE_UNITS - IMAGE;
@@ -243,7 +244,7 @@ export class Image {
       case "V":
         if (typeof value !== "number") return this.words(at, this.storedAddress(value));
         view.setFloat64(offset, value, true);
-        return this.words(at + 4, view.getUint32(offset + 4, true) + 1);
+        return this.words(at + 4, view.getUint32(offset + 4, true) + BOX / 2 ** 32);
       case "N":
       case "i64":
         return view.setBigInt64(offset, code < 0 ? BigInt(value) : -(2n ** 63n) + BigInt(code), true);

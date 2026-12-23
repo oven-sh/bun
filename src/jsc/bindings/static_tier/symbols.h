@@ -17,31 +17,41 @@ static u64 numbered_symbols;
 static u64 lasting_bytes = SEGMENT;
 static Vector refusals;
 static B is_passing_symbol(Key key) {
-  u32 offset = key - P_R(NEW_SYMBOLS);
-  if (offset < lasting_bytes || offset >= symbol_bytes) return key >= HEAP && !(key & 1) && !key_on_heap(key);
+  u64 offset = key - P_R(NEW_SYMBOLS);
+  if (offset < lasting_bytes || offset >= symbol_bytes) return key.word >= HEAP && !(key & 1) && !key_on_heap(key);
   // Many symbols need not mean many keys.
   if (static u32 spare_shapes = 256; spare_shapes) return spare_shapes--, false;
   while (refusals.length <= offset / 16) vector_push(&refusals, 0);
   if (refusals.items[offset / 16]++ < 8) return true;
   return lasting_bytes = 2 * (u64)offset, false;
 }
-static B is_marked_cell(R);
+static B is_marked_cell(Address);
 INLINE u64 symbol_number(V v) { return (v - (u64)NEW_SYMBOLS) / 16; }
 // A bit for each number, up to that of the last far one.
 NO_ROOT Vector far_bits;
 INLINE B is_far_symbol(u64 n) { return n / 32 < far_bits.length && far_bits.items[n / 32] >> n % 32 & 1; }
 INLINE B is_new_symbol(V v) { return v - (u64)NEW_SYMBOLS < symbol_bytes || is_far_symbol(symbol_number(v)); }
+// Those that a word of an unknown kind may stand for, or be half of.
+UNSANITIZED INLINE void each_symbol_at(P at, P end, auto visit) {
+  auto consider = [&](Address p) { if (is_new_symbol(p)) visit(p); };
+  u32 word = UNTYPED(u32, at);
+  if (UNLIKELY(upper_size) && at + 8 <= end && is_upper(UNTYPED(u64, at))) consider(UNTYPED(u64, at));
+  if (UNLIKELY(upper_size) && word & 2 && is_upper(upper_address(word))) consider(upper_address(word));
+  consider(word);
+}
 typedef std::vector<bool> SymbolSet;
 INLINE SymbolSet no_symbols(void) { return SymbolSet(std::max<u64>(symbol_bytes / 16, 32 * far_bits.length)); }
 // Right after a collection, "is_searched" tells the cells that count. False if it has given up.
-RARE B note_used_symbols(SymbolSet& is_used, P frame, B (*is_searched)(R), B has_much_text = false) {
+RARE B note_used_symbols(SymbolSet& is_used, P frame, B (*is_searched)(Address), B has_much_text = false) {
   typedef u32 Words __attribute__((vector_size(256), aligned(1), may_alias));
   u32 first = P_R(NEW_SYMBOLS), size = 16 * is_used.size();
+  B has_upper = first + 16 * is_used.size() >= UPPER;
   auto skip = [=](P at, P end) UNSANITIZED {
-    while (at + sizeof(Words) <= end && __builtin_reduce_min(*(Words*)at - first) >= size) at += sizeof(Words);
+    while (!has_upper && at + sizeof(Words) <= end && __builtin_reduce_min(*(Words*)at - first) >= size) at += sizeof(Words);
     return at;
   };
   auto scan = [=, &is_used](P at, P end) UNSANITIZED {
+    for (; UNLIKELY(has_upper) && at < end; at += 4) each_symbol_at(at, end, [&](Address symbol) { is_used[symbol_number(symbol)] = true; });
     while (at < end) {
       at = skip(at, end);
       for (P stop = at + i64_min(end - at, 4 * sizeof(Words)); at < stop; at += 4) if (u32 offset = UNTYPED(u32, at) - first; UNLIKELY(offset < size)) is_used[offset / 16] = true;
@@ -59,7 +69,7 @@ RARE B note_used_symbols(SymbolSet& is_used, P frame, B (*is_searched)(R), B has
   if (scan_heap(false); has_much_text) {
     // Without the pages that start with a string, it may already be clear that there is little to free. The next search can then wait.
     if (8 * (i64)(std::count(is_used.begin(), is_used.begin() + symbol_bytes / 16, false) + far_symbols.length - unused_symbols.length) * longest_description < described)
-      return described = -i64_min(state.used_pages, (PAGE_LIMIT - FIRST_PAGE - state.used_pages) / 8) * (i64)PAGE / 2, false;
+      return described = -i64_min(state.used_pages, (last_page_limit() - FIRST_PAGE - state.used_pages) / 8) * (i64)PAGE / 2, false;
     scan_heap(true);
   }
   return true;
@@ -67,11 +77,11 @@ RARE B note_used_symbols(SymbolSet& is_used, P frame, B (*is_searched)(R), B has
 // Any number in a message may be the id of one.
 INLINE void each_symbol_under_way(auto visit) {
   for (auto items : { BRIDGE.outgoing.span(), BRIDGE.incoming.subspan(std::min<u64>(BRIDGE.taken, BRIDGE.incoming.size())) })
-    for (auto item : items) if (R own = item.number >= 1 && item.number <= INT32_MAX ? BRIDGE.own_symbols.get(item.number) : 0; is_new_symbol(own)) visit(own);
+    for (auto item : items) if (Address own = item.number >= 1 && item.number <= INT32_MAX ? BRIDGE.own_symbols.get(item.number) : 0; is_new_symbol(own)) visit(own);
 }
 // Nobody can tell if a symbol of the engine arrives as another one the next time, once the program has lost the first.
 RARE void unpair_symbols(SymbolSet& is_used) {
-  each_symbol_under_way([&](R own) { is_used[symbol_number(own)] = true; });
+  each_symbol_under_way([&](Address own) { is_used[symbol_number(own)] = true; });
   BRIDGE.own_symbols.removeIf([&](auto& pair) {
     if (!is_new_symbol(pair.value) || is_used[symbol_number(pair.value)]) return false;
     if (auto* theirs = BRIDGE.symbols.take(table_key(pair.key))) BRIDGE.symbol_ids.remove(theirs), JSC::gcUnprotect(theirs);
@@ -90,7 +100,7 @@ INLINE void lower_weak_symbols_due(void) { weak_symbols_due = std::min<u64>(weak
 RARE void unpair_lost_symbols(void) {
   auto& vm = BRIDGE.realm->vm();
   HashSet<u32> kept;
-  each_symbol_under_way([&](R own) { kept.add(BRIDGE.own_symbol_ids.get(own)); });
+  each_symbol_under_way([&](Address own) { kept.add(BRIDGE.own_symbol_ids.get(own)); });
   each_weak_key([&](JSC::JSCell* key) { if (u32 id = key->isSymbol() ? BRIDGE.symbol_ids.get(JSC::asSymbol(key)) : 0) kept.add(id); }, INT64_MAX);
   // The key of a property is not a cell.
   WTF::Vector<std::pair<u32, Ref<WTF::SymbolImpl>>> loosened;
@@ -128,7 +138,10 @@ RARE void find_unused_symbols(B has_much_text = false, u32 reason = FULLY) {
 }
 static void add_far_symbols(P example, u32 count) {
   while (count--) {
-    P symbol = (P)memset(new_cell(16, true), 0, 16);
+    auto blank = [](u64 size) { return (P)memset(new_cell(size, true), 0, size); };
+    P symbol = upper_size ? nullptr : blank(16);
+    // A key of the upper heap is at a multiple of 32, like all the cells of its page. That heap may just have begun.
+    if (upper_size) symbol = blank(32);
     HEADER(symbol) = HEADER(example);
     u64 n = (symbol - NEW_SYMBOLS) / 16;
     for (Vector* list : { &far_symbols, &unused_symbols }) vector_push(list, n);
@@ -179,12 +192,12 @@ static P symbol_new(P example, P description) {
   }
   return UNLIKELY(STRESSING || lacks_symbols()) ? search_and_take_symbol(example, false) : take_symbol(example);
 }
-// The new one at that distance, or undefined if that is not in use.
+// The new one at that distance in steps of 16 bytes, or undefined if that is not in use.
 static P symbol_behind(P example, i64 distance) {
   numbered_symbols += !distance;
-  u32 offset = example + distance - NEW_SYMBOLS;
+  u64 offset = (P_R(example) / 16 + distance) * 16 - P_R(NEW_SYMBOLS);
   P symbol = NEW_SYMBOLS + offset;
-  return (offset < symbol_bytes || is_far_symbol(offset / 16)) && !(offset % 16) && HEADER(symbol) == HEADER(example) && (UNTYPED(u32, symbol + 4) || UNTYPED(u64, symbol + 8)) ? symbol : 0;
+  return (offset < symbol_bytes || is_far_symbol(offset / 16)) && HEADER(symbol) == HEADER(example) && (UNTYPED(u32, symbol + 4) || UNTYPED(u64, symbol + 8)) ? symbol : 0;
 }
 // It is about to be the key of a weak entry, whose value may be large.
 static P symbol_weaken(P symbol) {

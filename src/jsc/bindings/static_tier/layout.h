@@ -12,9 +12,9 @@ typedef uint64_t u64;
 typedef float f32;
 typedef double f64;
 typedef bool B;
-// A pointer, or 0 undefined, 1 null, 2 false, 3 true, 4 hole. R is the same in storage.
+// A pointer, or 0 undefined, 1 null, 2 false, 3 true, 4 hole. R is the same in storage. See references.h.
 typedef char* P;
-typedef u32 R;
+typedef u64 Address;
 // An integer, or the minimum plus one of the codes above, 5 for NaN or 6 for -0. N32 is the same in storage.
 typedef i64 N;
 typedef i32 N32;
@@ -33,9 +33,9 @@ template<typename T> struct __attribute__((packed, may_alias)) Untyped { T v; };
 #define UNTYPED(type, p) (((Untyped<type>*)(p))->v)
 #define SAFE 9007199254740991
 
-// Every object is in the low 4 GB, so a stored reference takes 32 bits. Bun itself is below IMAGE, and so is the length of any value in parts.
-constexpr u64 IMAGE = ASAN_ENABLED ? 0x50000000 : 0x30000000, CODE = IMAGE + (128 << 20), STATE = CODE + ((ASAN_ENABLED ? 128 : 248) << 20);
-constexpr u64 STACK_BOTTOM = STATE + (24 << 20), HEAP = STACK_BOTTOM + (64 << 20);
+// A stored reference takes 32 bits, and in the low 4 GB it is the address. Bun itself is below IMAGE, and so is the length of any value in parts.
+constexpr u64 IMAGE = ASAN_ENABLED ? 0x50000000 : 0x30000000, CODE = IMAGE + (128 << 20), STATE = CODE + ((ASAN_ENABLED ? 128 : 472) << 20);
+constexpr u64 STACK_BOTTOM = STATE + ((ASAN_ENABLED ? 24 : 64) << 20), HEAP = STACK_BOTTOM + (64 << 20);
 // From here on, tail calls go through a loop. See tails.h, and frames.h for other code.
 constexpr u64 DEEP = STACK_BOTTOM + (56 << 20);
 // The pages of the system may be up to this large.
@@ -44,17 +44,23 @@ constexpr u64 MAX_SYSTEM_PAGE = 1 << 16;
 constexpr u64 LIBRARY_STACK = 1 << 20;
 // Behind the heap come a page that can be used and one that cannot. The sanitizer's shadow memory begins at 2 GB.
 constexpr u64 HEAP_END = ASAN_ENABLED ? 0x7ff00000 : (1ul << 32) - 2 * MAX_SYSTEM_PAGE;
+// A heap that outgrows that goes on above 4 GB, where ASan has its shadow. See upper.h and references.h.
+constexpr u64 UPPER = 1ul << 32, UPPER_END = ASAN_ENABLED ? HEAP_END : 24ul << 30, UPPER_BIAS = 8 * HEAP + 16 - UPPER;
+static_assert((UPPER_END + UPPER_BIAS) / 8 < HEAP_END || ASAN_ENABLED);
+constexpr u32 ADDRESS_BITS = 36, LEAST_DATA = 1 << 21, DATA_BITS = 14, TARGET_SHIFT = 64 - ADDRESS_BITS;
+// See sites.h.
+constexpr u64 SITE_NOTE = 1 << 30;
 // An empty array of owned.h has room for so many elements.
 constexpr u64 OWNED_ROOM = 12;
 // A page of zeros, which is where the number 0 points. A check of a tag or a shape need not rule that out first.
-constexpr u64 BLANK = ASAN_ENABLED ? 0 : 1ul << 32;
+constexpr u64 BLANK = ASAN_ENABLED ? 0 : 1ul << ADDRESS_BITS;
 constexpr u64 SHADOW = !ASAN_ENABLED ? 0 : JSC::isX86_64() ? 0x7fff8000 : 1ul << 36;
 // See stress.h. It works without the sanitizer too, whose frames pin more than those of a release.
 #ifndef STATIC_TIER_STRESS
 #define STATIC_TIER_STRESS ASAN_ENABLED
 #endif
 constexpr B CAN_STRESS = STATIC_TIER_STRESS;
-constexpr u64 PAGE_BITS = 13, PAGE = 1 << PAGE_BITS, FIRST_PAGE = HEAP >> PAGE_BITS, PAGE_LIMIT = HEAP_END >> PAGE_BITS;
+constexpr u64 PAGE_BITS = 13, PAGE = 1 << PAGE_BITS, FIRST_PAGE = HEAP >> PAGE_BITS, PAGE_LIMIT = UPPER_END >> PAGE_BITS, LOWER_PAGES = HEAP_END >> PAGE_BITS;
 constexpr u64 STACK_GUARD = 8 << 20, MAX_SMALL = 8192, MAX_TABULATED = 1024, FIRST_STORAGE = 256 << 10, BINS = 48, RE_REGISTERS = 4096, COLD_BLOCK = 32 << 10;
 // Each size has pages for text, for objects and for storage. To touch fewer of them, only a program in parts keeps the first and the last apart.
 constexpr u64 ALL_BINS = 3 * BINS;
@@ -82,10 +88,12 @@ constexpr u64 SOURCE_BLOCK = 4096;
 // The strings of one wide character are made on demand, but behave as those of the image.
 constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
 
+#include "references.h"
+
 #define PROGRAM_FIELDS(X) \
   X(interface) X(data_size) X(code_size) X(checking) X(atoms) \
   X(atom_mask) X(inspects) X(results) X(results_size) X(descriptions) X(objects) X(pieces) X(piece_count) X(sees_deaths) X(run) X(set_globals) \
-  X(outlines) X(tags) X(regions_hold) X(moves) X(compresses) X(compresses_at_work) X(trims) X(tours) X(finds_dangling) X(realm) X(parts) X(notes_size) X(frames) X(quotes) X(source) X(source_length) X(live_words) X(word_kinds) X(has_system) X(max_bytes) X(acts_large) X(has_ropes) X(prebuilt) X(prebuilt_size) X(heap_offset) X(heap_size) X(recorded_patterns) X(reads) X(maps_by_page) X(rare_atoms) X(rare_atom_mask) X(atom_filter) X(atom_filter_size)
+  X(outlines) X(tags) X(regions_hold) X(moves) X(compresses) X(compresses_at_work) X(trims) X(tours) X(finds_dangling) X(columns) X(sites) X(site_count) X(realm) X(parts) X(notes_size) X(frames) X(quotes) X(source) X(source_length) X(live_words) X(word_kinds) X(has_system) X(max_bytes) X(acts_large) X(has_ropes) X(prebuilt) X(prebuilt_size) X(heap_offset) X(heap_size) X(recorded_patterns) X(reads) X(maps_by_page) X(rare_atoms) X(rare_atom_mask) X(atom_filter) X(atom_filter_size) X(lower_room)
 
 // What separately compiled code calls. See parts.h.
 #define WITH_COUNTS(Y, X, name) Y(X, name##0) Y(X, name##1) Y(X, name##2) Y(X, name##3) Y(X, name##4) Y(X, name)
@@ -328,7 +336,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(bytes_get_float, reads) X(round_counter, writes) X(check_alive, writes) X(refill, writes) X(begin_turns, writes) X(end_turn, writes) X(scrub_stack, writes) X(spoil, writes) \
   X(begin_setup, writes) X(end_setup, writes) X(weak_note_tables, writes) X(weak_watch, writes) X(weak_next_dead, writes) X(weak_link, writes) X(weak_trace, writes) \
   X(collect_all, writes) X(settle_all, writes) X(sys_pause, writes) X(sys_hurry, writes) X(sys_note_keys, writes) X(has_room, writes) X(has_room_for_bytes, writes) X(is_nearly_full, writes) X(shed_load, writes) X(has_free_kilobytes, writes) X(str_fits, writes) X(str_utf8_fits, writes) X(bytes_text_fits, writes) \
-  X(arena_refill, writes) X(arena_own, writes) X(arena_enter, writes) X(arena_leave, writes) X(array_free, writes) X(bytes_free, writes) X(bytes_lengthen, writes) \
+  X(arena_refill, writes) X(arena_own, writes) X(lists_fill_heap, writes) X(arena_enter, writes) X(arena_leave, writes) X(array_free, writes) X(bytes_free, writes) X(bytes_lengthen, writes) \
   X(array_grow, writes) X(array_trim, writes) X(array_zeroed, writes) X(bytes_adopt, writes) X(bytes_view, writes) X(bytes_copy, writes) X(bytes_set, writes) \
   X(bytes_set_float, writes) X(str_wide_unit, writes) X(str_slice, writes) X(str_excerpt, writes) X(str_concat, writes) X(str_add, writes) \
   X(array_rotate, writes) X(array_sink, writes) X(typed_move, writes) X(typed_repeat, writes) X(str_repeat, writes) X(str_find_last, reads) X(str_digits, reads) \
@@ -380,8 +388,8 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
 constexpr u32 MEMOS = 16384, READS_MASK = 16 * 4095, STORES_MASK = 16 * 2047;
 
 #define SHARED_CONSTANTS(X) \
-  X(INTERFACE) X(SHADOW) X(STACK_BOTTOM) X(LARGE_TABLES) X(IMAGE) X(CODE) X(STATE) X(HEAP) X(HEAP_END) X(PAGE_BITS) X(MAX_SMALL) X(BINS) X(RE_REGISTERS) X(SEGMENT) X(HEADER_OFFSET) X(SOURCE_BLOCK) \
-  X(sizeof(Page)) X(&state.functions) X(&state.stack_top) X(&state.free) X(&state.runs) X(&state.allocated) X(WIDE_UNITS) X(&state.used_pages) X(&state.arena.next) \
+  X(INTERFACE) X(SHADOW) X(STACK_BOTTOM) X(LARGE_TABLES) X(IMAGE) X(CODE) X(STATE) X(HEAP) X(HEAP_END) X(UPPER_END) X(UPPER_BIAS) X(ADDRESS_BITS) X(LEAST_DATA) X(DATA_BITS) X(TARGET_SHIFT) X(SITE_NOTE) X(FORM_SHIFT) X(PAGE_BITS) X(MAX_SMALL) X(BINS) X(RE_REGISTERS) X(SEGMENT) X(HEADER_OFFSET) X(SOURCE_BLOCK) \
+  X(sizeof(Page)) X(&state.functions) X(&state.stack_top) X(&state.upper_size) X(&state.free) X(&state.runs) X(&state.allocated) X(WIDE_UNITS) X(&state.used_pages) X(&state.arena.next) \
   X(&state.arena.end) X(&state.re_stack) X(&state.re_stack.capacity) X(&state.re_registers) \
   X(STRUCT_SHIFT) X(MAX_DECLARED) X(IS_BODILESS) X(SHAPE_BITS) X(HIDES_THIS) X(INHERITS_ROOM) \
   X(MIN_FAR) X(FREELY_PADDED) X(MIN_TRIMMED) X(MAX_ARGUMENTS) X(LIBRARY_STACK) X(OWNED_ROOM) X(&state.region) X(&state.is_overdue) X(CARD) X(CARDS)  X(&state.list_flags) X(&state.data_view_shape) X(&state.site_misses) X(&state.memos) X(MEMOS) X(READS_MASK) X(STORES_MASK) X(&state.stack_limit) X(&state.waiter) X(&state.plain_layout) X(&state.is_in_message) X(&state.table_hints) X(&state.pages) X(&state.call) X(&state.arguments) X(VENEER) X(BLANK) X(ABSENT) X(COLUMN) X(COLUMN_ABSENT) X(CLAIMS_WRITES) X(CLAIMS_INSIDE) X(CLAIMS_METHOD) X(CLAIMS_GETTER) X(CLAIMS_NOTHING_ABOVE) X(CLAIMS_ABOVE) X(CLAIMS_ORIGIN) X(CLAIMS_ANSWER) X(FACT_ROWS) X(MARKS)
@@ -393,7 +401,8 @@ struct Program {
   PROGRAM_FIELDS(X)
 #undef X
 };
-typedef struct Vector { u32* items; u64 length, capacity; } Vector;
+template<typename T> struct VectorOf { T* items; u64 length, capacity; };
+typedef VectorOf<u32> Vector;
 typedef struct Page {
   u8 bin;
   // In a string of at least HUGE_TEXT characters.
@@ -416,9 +425,9 @@ typedef struct Page {
   union { u32 next, count, copied; };
 } Page;
 // A byte for each so many. A store of a reference sets the bit for its 16 bytes, or all eight. See tracing.h.
-constexpr u64 CARD = 128, CARDS = STATE - (1ul << 32) / CARD;
+constexpr u64 CARD = 128, CARDED = std::bit_ceil(std::max(UPPER, UPPER_END)), CARDS = STATE - CARDED / CARD;
 // It allocates from up to 64 neighboring cells, with a bit for each one that is free.
-struct Run { u64 free; R first; u32 size; };
+struct Run { u64 free; Address first; u64 size; };
 
 // Where the runtime puts text for a while. That may be a stranger's, so its address differs from run to run. See chance.h.
 struct Desk {
@@ -465,7 +474,7 @@ struct State {
   uintptr_t stack_limit;
   // While the program writes or reads a message, all of the prelude may use the reserve of the stack.
   u64 is_in_message;
-  // The number of arguments, plus new.target << 32. If there are more than four, all of them are in memory.
+  // The number of arguments, plus new.target << TARGET_SHIFT. If there are more than four, all of them are in memory.
   // It outlasts the call, so it is no root. A callee reads new.target before it allocates.
   u64 call;
   // See region.h.
@@ -484,6 +493,8 @@ struct State {
   alignas(64) Page pages[PAGE_LIMIT];
   // For six of the runtime's own vectors, which then seldom need `malloc`.
   char first_storage[6][FIRST_STORAGE];
+  // A copy for generated code.
+  u64 upper_size;
   // For a run in which nothing moves.
   Desk fixed_desk;
   // The rest is read-only once the program runs.
@@ -502,7 +513,7 @@ static_assert(STATE + sizeof(State) + STACK_GUARD < STACK_BOTTOM);
 
 // Room for the runtime's largest variables. In .bss, they would take as much of the file of every executable that Bun compiles.
 struct LargeTables {
-  typedef char ByPage[(1ul << 32) / PAGE];
+  typedef char ByPage[(PAGE_LIMIT + SEGMENT) & -SEGMENT];
   // These go from the build to each run, as KEPT_VARIABLES do, but are no roots.
   ByPage page_state, page_contents, has_views;
   char dependents[4 << 16], yarr_entries[24 << 16];

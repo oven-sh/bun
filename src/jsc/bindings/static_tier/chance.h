@@ -33,8 +33,10 @@ static void choose_layout(void) {
   // Text spells many of these addresses, and would pass for stale words.
   B has_gap = program.heap_size < (HEAP_END - HEAP) / 4 && !(given && getenv("BUN_STATIC_STALE"));
   if (has_gap) state.gap = HUGE_PAGE + (dice[1] % slide & -HUGE_PAGE);
+  // A test of the upper heap leaves so many bytes below it.
+  if (program.lower_room && UPPER_END > UPPER && !program.inspects && !program.finds_dangling) state.gap = (HEAP_END - SEGMENT - HEAP - roundUpToMultipleOf(HUGE_PAGE, (u64)program.heap_size) - program.lower_room) & -SEGMENT;
   // Strings point into the desk, so it takes a 32-bit address that the code has left.
-  if (u64 first = CODE + program.code_size + SEGMENT, last = CARDS - sizeof(Desk) - SEGMENT; first < last) {
+  if (u64 first = end_of_stubs() + SEGMENT, last = CARDS - sizeof(Desk) - SEGMENT; first < last) {
     state.desk = (Desk*)((first + dice[4] % (last - first)) & -page);
     if (mprotect(state.desk, sizeof(Desk), PROT_READ | PROT_WRITE)) die("out of memory");
   }

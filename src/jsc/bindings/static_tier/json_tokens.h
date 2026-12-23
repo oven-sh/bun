@@ -123,7 +123,7 @@ template<typename Unit> struct Tokens {
     P key = R_P(guess), from = (P)(t.units + t.at + 1);
     if (sizeof(Unit) == 1 && key && t.at + 1 + LEN(key) < t.length && from[LEN(key)] == '"' && !hits_of((Chunk)(CHUNK(from) != CHUNK(DATA(key))) & first_bytes(LEN(key)))) t.at += LEN(key) + 2;
     else if (u64 start = t.at; (key = t.template string<true>()) && LEN(key) <= 16 && t.at - start == LEN(key) + 2 && !(EXTRA(key) & 7) && (!HAS_PARTS || (u64)key < HEAP)) guess = P_R(key);
-    last_key = P_R(key) * 0x9e3779b1 >> 24;
+    last_key = (u32)P_R(key) * 0x9e3779b1 >> 24;
     return key && t.take() == ':' ? (keep(P_V(s)), key) : 0;
   }
 };

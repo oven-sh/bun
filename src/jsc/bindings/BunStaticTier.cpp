@@ -269,6 +269,7 @@ template struct CounterOfAssertNoGC<&JSC::AssertNoGC::s_scopeReentryCount>;
 static NEVER_INLINE pid_t callFork() { return fork(); }
 static pid_t fork_process() { return JSC::callRemovable<Bun::Feature::Spawn, JSC::RemovedFeatureStub::Abort, callFork>(); }
 
+#include "static_tier/sites.h"
 #include "static_tier/chance.h"
 
 // The variables in these sections go from the build to each run, and are roots. See prebuilt.h and tracing.h.
@@ -317,7 +318,7 @@ static int reserveAddresses()
     static bool isReserved;
     if (isReserved)
         return 0;
-    constexpr u64 size = (BLANK ?: HEAP_END) + MAX_SYSTEM_PAGE - LARGE_TABLES;
+    constexpr u64 size = HEAP_END + MAX_SYSTEM_PAGE - LARGE_TABLES;
     void* base = mmap((P)LARGE_TABLES, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (base == MAP_FAILED)
         return errno;
@@ -382,7 +383,7 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
         && !mprotect((P)LARGE_TABLES, sizeof(LargeTables), PROT_READ | PROT_WRITE)
         && !mprotect((P)WIDE_UNITS, CODE - WIDE_UNITS, PROT_READ | PROT_WRITE)
         && !mprotect((P)STATE, sizeof(State), PROT_READ | PROT_WRITE)
-        && (!BLANK || !mprotect((P)BLANK, MAX_SYSTEM_PAGE, PROT_READ))
+        && (!BLANK || mmap((P)BLANK, MAX_SYSTEM_PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == (P)BLANK)
         && !mprotect((P)STACK_BOTTOM, HEAP_END + MAX_SYSTEM_PAGE - STACK_BOTTOM, PROT_READ | PROT_WRITE)
         && (!header.heap_size || mmap((P)HEAP, header.heap_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + header.heap_offset) != MAP_FAILED);
     const char* failure = isMapped ? nullptr : explainRefusal(errno, !refusal);
@@ -605,6 +606,7 @@ static void describe(void* const* checked)
 }
 
 #include "static_tier/engines.h"
+#include "static_tier/lowering.h"
 
 static std::string readInput()
 {
@@ -624,6 +626,16 @@ static void assemble(bool links)
     WTF::Vector<std::string_view> functions;
     for (size_t at = 0, end; (end = text.find("\n\n", at)) != text.npos; at = end + 2)
         functions.append(std::string_view(text).substr(at, end - at));
+#if defined(JSC_STATIC_CODE_HAS_SITES)
+    bool makesSites = !links && !getenv("BUN_STATIC_NO_SITES");
+#else
+    bool makesSites = false;
+#endif
+    WTF::Vector<std::string> lowered(functions.size(), [&](size_t n) { return WordLowering(makesSites).run(functions[n]); });
+    for (size_t n = 0; n < functions.size(); n++) {
+        if (lowered[n].size())
+            functions[n] = lowered[n];
+    }
     auto code = links ? JSC::callRemovable<JSC::RemovableFeature::ImageCompiler, JSC::RemovedFeatureStub::Abort, JSC::AOT::compileStaticCode>(functions.span(), (u32)CODE)
                       : JSC::callRemovable<JSC::RemovableFeature::ImageCompiler, JSC::RemovedFeatureStub::Abort, JSC::AOT::compileUnlinkedStaticCode>(functions.span());
     fwrite(code.span().data(), 1, code.size(), stdout);

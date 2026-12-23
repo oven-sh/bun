@@ -110,7 +110,7 @@ export default b.declarations(
   // expect() answers an Expect. A matcher answers undefined, a promise of it, or an object of one of the runner's classes: expect.bind.ts.
   // spyOn() and mock() answer a mock function: JSMockFunction in JSMockFunction.cpp. What lies below mock is not marked: mock.module() goes to the loader.
   // structuredClone() answers a copy of the class that the original is of, so the original has shown that class.
-  // What os answers is numbers, strings, and ordinary objects and arrays of them: node_os.rs.
+  // What os answers is numbers, strings, and ordinary objects and arrays of them: node_os.rs. The row of userInfo() names its Buffers.
   // The object of node:fs has the methods that node_fs_binding.bind.ts lists. parseArgs() hands back strings and what it was handed.
   // A MIMEType and its MIMEParams hold strings: MIMEType.rs.
   // The mark on a class stands for all that lies below it.

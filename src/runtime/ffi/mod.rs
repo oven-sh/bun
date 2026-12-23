@@ -83,31 +83,43 @@ mod dom_call_slowpath {
     }
 }
 
-/// Get the last dynamic-library loading error message in a cross-platform way.
-/// On POSIX systems, this calls `dlerror()`.
-/// On Windows, this uses `GetLastError()` and formats the error code.
-/// Returns an owned byte string (heap-copied since `dlerror()`'s storage is
-/// not stable across calls).
-pub(crate) fn get_dl_error() -> Box<[u8]> {
+/// Why a library was not loaded.
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub(crate) enum OpenError {
+    #[error("File name too long")]
+    NameTooLong,
     #[cfg(windows)]
-    {
-        let err = bun_sys::windows::GetLastError();
-        format!("error code {}", err as u32)
-            .into_bytes()
-            .into_boxed_slice()
-    }
+    #[error("error code {0}")]
+    Win32(u32),
+    /// What `dlerror()` said.
     #[cfg(not(windows))]
-    {
-        // SAFETY: dlerror is safe to call from any thread
-        let msg: &[u8] = unsafe {
-            let p = libc::dlerror();
-            if !p.is_null() {
-                bun_core::ffi::cstr(p).to_bytes()
-            } else {
-                b"unknown error"
+    #[error("{}", bstr::BStr::new(.0))]
+    Loader(Box<[u8]>),
+    #[cfg(not(windows))]
+    #[error("unknown error")]
+    Unknown,
+}
+
+impl OpenError {
+    /// Right after the `DynLib::open` that failed with `errno`.
+    pub(crate) fn last(errno: bun_sys::E) -> Self {
+        if errno == bun_sys::E::ENAMETOOLONG {
+            return Self::NameTooLong;
+        }
+        #[cfg(windows)]
+        {
+            Self::Win32(bun_sys::windows::GetLastError() as u32)
+        }
+        #[cfg(not(windows))]
+        {
+            // SAFETY: dlerror is safe to call from any thread
+            let text = unsafe { libc::dlerror() };
+            if text.is_null() {
+                return Self::Unknown;
             }
-        };
-        Box::<[u8]>::from(msg)
+            // SAFETY: the text ends with NUL and lives until the next call into the loader.
+            Self::Loader(unsafe { bun_core::ffi::cstr(text) }.to_bytes().into())
+        }
     }
 }
 

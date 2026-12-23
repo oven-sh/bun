@@ -48,7 +48,7 @@ unsafe extern "C" {
     fn pthread_jit_write_protect_np(enable: c_int);
 }
 
-use super::get_dl_error;
+use super::OpenError;
 
 /// Run a function that needs to write to JIT-protected memory.
 ///
@@ -1489,38 +1489,37 @@ impl FFI {
 
         throw_if_disabled(global)?;
         let dylib: bun_sys::DynLib = 'brk: {
-            // SAFETY: none to give. Whoever calls `dlopen` of `bun:ffi` answers for the library.
-            let open = |path: &[u8]| unsafe { bun_sys::DynLib::open(path) };
+            let open = |path: &[u8]| {
+                // SAFETY: none to give. Whoever calls `dlopen` of `bun:ffi` answers for the library.
+                unsafe { bun_sys::DynLib::open(path) }.map_err(OpenError::last)
+            };
             // First try using the name directly
-            match open(name) {
+            let error = match open(name) {
                 Ok(d) => break 'brk d,
-                Err(_) => {
-                    // if that fails, try resolving the filepath relative to the current working directory
-                    let cwd = Fs::FileSystem::get().top_level_dir();
-                    match open(&bun_resolver::resolve_keeping_sep(&[cwd, name])) {
-                        Ok(d) => break 'brk d,
-                        Err(_) => {
-                            // Then, if that fails, report an error with the library name and system error
-                            let dlerror_msg = get_dl_error();
+                Err(error) => error,
+            };
+            // if that fails, try resolving the filepath relative to the current working directory
+            let cwd = Fs::FileSystem::get().top_level_dir();
+            let path = bun_resolver::resolve_keeping_sep(&[cwd, name]);
+            let error_in_cwd = match open(&path) {
+                Ok(d) => break 'brk d,
+                Err(error) => error,
+            };
 
-                            let mut msg = Vec::new();
-                            let _ = write!(
-                                &mut msg,
-                                "Failed to open library \"{}\": {}",
-                                BStr::new(name),
-                                BStr::new(&dlerror_msg)
-                            );
-                            let system_error = SystemError {
-                                code: bun_core::String::clone_utf8(b"ERR_DLOPEN_FAILED"),
-                                message: bun_core::String::clone_utf8(&msg),
-                                syscall: bun_core::String::clone_utf8(b"dlopen"),
-                                ..Default::default()
-                            };
-                            return Ok(system_error.to_error_instance(global));
-                        }
-                    }
-                }
+            let describe = |library: &[u8], error: &OpenError| {
+                format!("Failed to open library \"{}\": {error}", BStr::new(library))
+            };
+            let mut msg = describe(name, &error);
+            if error_in_cwd != error {
+                msg = msg + "\n" + &describe(&path, &error_in_cwd);
             }
+            let system_error = SystemError {
+                code: bun_core::String::clone_utf8(b"ERR_DLOPEN_FAILED"),
+                message: bun_core::String::clone_utf8(msg.as_bytes()),
+                syscall: bun_core::String::clone_utf8(b"dlopen"),
+                ..Default::default()
+            };
+            return Ok(system_error.to_error_instance(global));
         };
 
         let mut size = symbols.values().len();

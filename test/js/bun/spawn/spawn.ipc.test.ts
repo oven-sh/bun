@@ -5,7 +5,7 @@ import { bunEnv, bunExe, gcTick, isDebug, isLinux, isMacOS, isWindows, libcPathF
 import { spawn as nodeSpawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import type { Readable } from "node:stream";
+import type { Duplex, Readable } from "node:stream";
 import { buffer } from "node:stream/consumers";
 import path from "path";
 
@@ -80,6 +80,9 @@ async function runReceiver(serialization: "json" | "advanced", senderSource: str
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout: stdout.split("\n").filter(Boolean), stderr, exitCode };
 }
+
+// Sender code. What the receiver prints before it closes the channel is ahead of this line.
+const marksClose = `process.on("exit", () => writeSync(2, "closed\\n"));`;
 
 describe.each(["advanced", "json"])("ipc mode %s", mode => {
   it("the subprocess should be defined and the child should send", done => {
@@ -198,6 +201,23 @@ describe.each(["advanced", "json"])("ipc mode %s", mode => {
           : { name: "DataCloneError", message: "The object can not be cloned." },
     });
   });
+
+  it.concurrent("send() rejects a function and leaves the channel usable", async () => {
+    const sender = `
+      for (const callable of [function named() {}, class Named {}, new Proxy(() => {}, {})]) {
+        try {
+          send(callable);
+        } catch (error) {
+          send([error.code]);
+        }
+      }
+    `;
+    expect(await runReceiver(mode as "json" | "advanced", sender, 3)).toEqual({
+      stdout: [...Array(3).fill('MESSAGE ["ERR_INVALID_ARG_TYPE"]'), "SENDER_EXIT 42"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 });
 
 describe("ipc mode json", () => {
@@ -232,8 +252,53 @@ describe("ipc mode json", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
     expect(stdout.trim()).toBe("CHILD_EXIT 42");
-    expect(stderr).toBe("");
+    expect(stderr).toMatch(/^warn: Closed the IPC channel of process \d+: "" is not valid JSON\n$/);
     expect(exitCode).toBe(0);
+  });
+
+  it.concurrent("warns of a child's message that does not parse, and closes the channel", async () => {
+    // The second message is a blank line.
+    const sender = marksClose + `send(process.pid); send({ toJSON() {} }); send("lost");`;
+    const { stdout, stderr, exitCode } = await runReceiver("json", sender);
+    expect(stdout).toEqual([expect.stringMatching(/^MESSAGE \d+$/), "SENDER_EXIT 42"]);
+    const pid = stdout[0].slice("MESSAGE ".length);
+    expect(stderr).toBe(`warn: Closed the IPC channel of process ${pid}: "" is not valid JSON\nclosed\n`);
+    expect(exitCode).toBe(0);
+  });
+
+  const digits = Buffer.alloc(98, "1").toString();
+  // On Windows the pipe has a framing of its own, which write() leaves out.
+  it.concurrent.skipIf(isWindows).each([
+    ["an internal message", "\x02{a", `"{a"`],
+    ["100 bytes", `[${digits}1`, `"[${digits}1"`],
+    ["101 bytes", `[${digits}11`, `"[${digits}1"...`],
+    ["a character across the 100th byte", `[${digits}\u00e9`, `"[${digits}"...`],
+    ["control characters", '"\x1b[2J\x7f\u009b\u202e<red>', String.raw`"\"\u001B[2J\x7f\u009b\u202e<red>"`],
+  ])("quotes the start of a line that does not parse: %s", async (_, line, quoted) => {
+    const { stdout, stderr, exitCode } = await runReceiver(
+      "json",
+      `write(Buffer.from(${JSON.stringify(line + "\n")}));`,
+    );
+    expect(stdout).toEqual(["SENDER_EXIT 42"]);
+    expect(stderr).toEndWith(`: ${quoted} is not valid JSON\n`);
+    expect(exitCode).toBe(0);
+  });
+
+  it.concurrent.skipIf(isWindows)("says nothing of the rest of the read after disconnect()", async () => {
+    expect(await runReceiver("json", `write(Buffer.from("1\\n{a\\n"));`, 1)).toEqual({
+      stdout: ["MESSAGE 1", "SENDER_EXIT 42"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  it.concurrent.each(["a", "\u00e9"])("closes the channel on a message over the max string length: %s", async first => {
+    const sender = marksClose + `send("${first}" + Buffer.alloc(${maxStringLength}, "a"));`;
+    expect(await runReceiver("json", sender)).toEqual({
+      stdout: ["SENDER_EXIT 42"],
+      stderr: "IPC message is too long.\nclosed\n",
+      exitCode: 0,
+    });
   });
 
   it.concurrent.skipIf(isWindows)("closes the channel when an unterminated line exceeds the length limit", async () => {
@@ -379,6 +444,38 @@ describe("ipc mode advanced", () => {
     expect(stderr).toContain("Unable to deserialize data.");
   });
 
+  it.concurrent.skipIf(isWindows)("says why it closes the channel on bytes that are not a frame", async () => {
+    expect(await runReceiver("advanced", marksClose + `write(Buffer.from('{"a":1}\\n'));`)).toEqual({
+      stdout: ["SENDER_EXIT 42"],
+      stderr: `IPC message is not in Bun's "advanced" serialization format: it starts with byte 123.\nclosed\n`,
+      exitCode: 0,
+    });
+  });
+
+  it.concurrent.skipIf(isWindows).each([
+    ["7b2261223a317d0a", `IPC message is not in Bun's "advanced" serialization format: it starts with byte 123.\n`],
+    ["02ffffffff", "IPC message is too long.\n"],
+  ])("a child says why it closes the channel on %s, and goes on", async (hex, reason) => {
+    const source = `process.on("message", () => {}); process.on("disconnect", () => console.log("disconnect"));`;
+    using child = nodeSpawn(bunExe(), ["-e", source], {
+      env: { ...bunEnv, NODE_CHANNEL_FD: "3", NODE_CHANNEL_SERIALIZATION_MODE: "advanced" },
+      stdio: ["ignore", "pipe", "pipe", "pipe"],
+    });
+    const channel = child.stdio[3] as Duplex;
+    channel.on("error", () => {}).resume();
+    channel.write(Buffer.from(hex, "hex"));
+    const [stdout, stderr, [exitCode]] = await Promise.all([
+      buffer(child.stdout!),
+      buffer(child.stderr!),
+      once(child, "exit"),
+    ]);
+    expect({ stdout: String(stdout), stderr: String(stderr), exitCode }).toEqual({
+      stdout: "disconnect\n",
+      stderr: reason,
+      exitCode: 0,
+    });
+  });
+
   it.skipIf(isWindows)("rejects a Buffer envelope whose buffer list holds a non-Uint8Array view", async () => {
     // Frame type 4 carries a [message, buffers] envelope and the receiver puts
     // Buffer.prototype on every entry of `buffers`. Only Uint8Arrays may be
@@ -468,7 +565,8 @@ describe("ipc mode advanced", () => {
       const header = `write(Buffer.from([0x02, 0x01, 0x00, 0x01, 0x00]));`;
       expect(await runReceiver("advanced", header + flood)).toEqual({
         stdout: ["SENDER_EXIT 42"],
-        stderr: "",
+        // On Windows the framing of the pipe rejects these bytes first.
+        stderr: isWindows ? "" : "IPC message is too long.\n",
         exitCode: 0,
       });
     },
@@ -587,6 +685,46 @@ describe.skipIf(isWindows).each(["advanced", "json"] as const)("a child's last m
       const proc = Bun.spawn(child);
     `);
   });
+});
+
+// The waiter thread, which only Linux has, reports the exit before the loop has polled the channel.
+it.concurrent.skipIf(!isLinux).each([
+  ["warns", "", [expect.stringMatching(/^warn: Closed the IPC channel of process \d+: "{a" is not valid JSON$/)]],
+  ["is silent after disconnect()", "subprocess.disconnect();", []],
+])("a line that does not parse and is read after the exit of the child %s", async (_, onMessage, warnings) => {
+  const parent = `
+    ${until}
+    const isReaped = ({ pid }) => {
+      try {
+        return !process.kill(pid, 0);
+      } catch {
+        return true;
+      }
+    };
+    const proc = Bun.spawn({
+      cmd: ["sh", "-c", "printf '1\\n{a\\n' >&3"],
+      serialization: "json",
+      ipc(message, subprocess) {
+        console.log(message, subprocess.connected);
+        ${onMessage}
+      },
+    });
+    const next = Bun.spawn({ cmd: ["cat"], stdin: "pipe" });
+    until(() => isReaped(proc));
+    // The thread posts each exit before it waits for the next process.
+    next.kill("SIGKILL");
+    until(() => isReaped(next));
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", parent],
+    env: { ...bunEnv, BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1", BUN_GARBAGE_COLLECTOR_LEVEL: "1" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout).toBe("1 false\n");
+  expect(stderr.split("\n").filter(line => line && !line.startsWith("WARNING: ASAN interferes"))).toEqual(warnings);
+  expect(exitCode).toBe(0);
 });
 
 // EVFILT_PROC refuses a process that is gone. A pidfd takes it, so Linux shows what to expect.

@@ -9294,7 +9294,7 @@ module.exports = {};
 
     const times = (count: number, text: string) => Buffer.alloc(text.length * count, text).toString();
     // Windows and macOS have a larger stack.
-    const tooMany = isDebug || isASAN ? 50_000 : 500_000;
+    const tooMany = isDebug ? 50_000 : 500_000;
     test.each([
       ["::", `a = ${times(tooMany, "::")}b.c;`],
       ["|> %", `a = b${times(50_000, " |> %")};`],

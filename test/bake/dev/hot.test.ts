@@ -1758,3 +1758,85 @@ devTest("server: a module that waits for an import is not instantiated again whe
     expect(await (await response).text()).toBe("items: item");
   },
 });
+
+devTest("a module that no module imports now and that does not link still accepts the updates that reach it", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["app.ts"] }),
+    "util.ts": `
+      export const a = "Apple";
+      export const helper = "helper";
+    `,
+    "chart.ts": `
+      import { a } from "./util";
+      console.log("chart " + a);
+      import.meta.hot.accept();
+    `,
+    "widget.ts": `
+      import { helper } from "./util";
+      console.log("widget " + helper);
+      import.meta.hot.accept();
+    `,
+    "app.ts": `
+      import "./chart";
+      import "./widget";
+      console.log("app");
+      import.meta.hot.accept();
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("chart Apple", "widget helper", "app");
+    await dev.write("app.ts", `import "./chart"; console.log("app again"); import.meta.hot.accept();`);
+    await c.expectMessage("app again");
+    await dev.write("util.ts", `export const a = "Avocado";`);
+    await c.expectMessage("chart Avocado");
+    // The update does not go on from `widget.ts` to the module that imported it.
+    await dev.write("util.ts", `export const a = "Apricot";`);
+    await c.expectMessage("chart Apricot");
+  },
+});
+
+devTest(
+  "server: a route that waits for an import fails when a save gives a module below it an import without an export",
+  {
+    framework: minimalFramework,
+    files: {
+      "lib.ts": `export const a = "a";`,
+      "part.ts": `
+      import { a } from "./lib";
+      export const text = () => a;
+    `,
+      "db.ts": `
+      console.log("db waits");
+      await new Promise(resolve => (globalThis.release = resolve));
+    `,
+      "routes/index.ts": `
+      import { text } from "../part";
+      import "../db";
+      export default () => new Response(text());
+    `,
+      "routes/uses.ts": `
+      import { text } from "../part";
+      export default () => new Response("uses " + text());
+    `,
+      "routes/release.ts": `
+      export default () => (globalThis.release?.(), new Response("released"));
+    `,
+    },
+    async test(dev) {
+      // The server applies an update of a file when a route with it has loaded.
+      await dev.fetch("/uses").equals("uses a");
+      await dev.fetch("/release").equals("released");
+      const response = fetch(new URL("/", dev.baseUrl));
+      await dev.output.waitForLine(/db waits/);
+      await dev.write("part.ts", `import { a, b } from "./lib"; export const text = () => a + b;`);
+      await dev.output.waitForLine(/No matching export in "lib\.ts" for import "b" \(imported by "part\.ts"\)/);
+      await dev.fetch("/release").equals("released");
+      // Not the text of the code before the save.
+      expect((await response).status).toBe(500);
+      await dev.write("lib.ts", `export const a = "a"; export const b = "b";`);
+      await dev.fetch("/release").equals("released");
+      await dev.fetch("/").equals("ab");
+    },
+  },
+);

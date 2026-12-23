@@ -124,7 +124,10 @@ let hasStaleImporters = false;
  */
 const unlinkedInAwait = new Map<HMRModule, { error: SyntaxError; broken: HMRModule }>();
 let hasUnlinkedInAwait = false;
-/** Grows when a hot update takes export names from a module. A load that waited for an import checks its link again. */
+/**
+ * Grows when a hot update takes export names from a module, or runs a module that does not link.
+ * A load that waited for an import checks its link again.
+ */
 let linkEpoch = 0;
 
 /** Loads a module that nothing in the bundle imports. */
@@ -975,6 +978,8 @@ function evaluate(mod: HMRModule, unloaded: UnloadedESM, deps: HMRModule[]): HMR
           const disposing = mod.onDispose ? disposeAndSettle(new Set([mod])) : undefined;
           mod.state = State.Stale;
           const next = () => {
+            // Another load of the module started while the callbacks ran.
+            if (mod.state !== State.Stale) return replacement(mod);
             if (findUnlinkedImport(unlinked.broken) !== undefined) throw unlinked.error;
             // A later update gave the export back. The body ran with the exports from before that.
             return loadModuleAsync(mod.id, false, null);
@@ -1529,15 +1534,23 @@ function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
     mod.state = State.Stale;
     // `link` instantiated it from the code that this update replaces.
     if (mod.execute !== null) unlink(mod);
-    const selfAccept = mod.selfAccept;
+    const { selfAccept, depAccepts } = mod;
     mod.selfAccept = null;
     mod.depAccepts = null;
+    // It did not run, so it accepts the next update as it did this one.
+    const keepOrphan = () => {
+      mod.selfAccept = selfAccept;
+      mod.depAccepts = depAccepts;
+    };
 
     let modOrPromise: HMRModule | Promise<HMRModule>;
     try {
       modOrPromise = loadModuleAsync(mod.id, false, null);
     } catch (e) {
-      if (isLinkErrorOfOrphan(mod, e)) continue;
+      if (isLinkErrorOfOrphan(mod, e)) {
+        keepOrphan();
+        continue;
+      }
       unlinkAboveFailed(mod, e);
       // The rest of the update still loads, or those modules would keep their old code.
       promises.push(Promise.reject(e));
@@ -1558,7 +1571,10 @@ function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
             return mod;
           },
           e => {
-            if (isLinkErrorOfOrphan(mod, e)) return mod;
+            if (isLinkErrorOfOrphan(mod, e)) {
+              keepOrphan();
+              return mod;
+            }
             unlinkAboveFailed(mod, e);
             throw e;
           },
@@ -1677,6 +1693,8 @@ function unlinkAboveFailed(mod: HMRModule, error: unknown) {
   if (typeof error !== "object" || error === null || !linkErrors.has(error)) return;
   const toDispose = new Set<HMRModule>();
   unlinkAbove(mod, error as SyntaxError, toDispose);
+  // A load above `mod` that waits for another import sees that `mod` is stale.
+  linkEpoch++;
   if (toDispose.size > 0) disposeAndSettle(toDispose);
 }
 

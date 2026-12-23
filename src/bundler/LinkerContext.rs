@@ -4263,8 +4263,8 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
     }
 }
 
-/// Whether `file` is where the relative import path `specifier` of `importer` leads with no mapping:
-/// that path, the path with another extension or with one more, or the `index` file of that directory.
+/// Whether `file` is where the relative import path `specifier` of `importer` leads with no mapping: that
+/// path with an extension more or with another extension of a script, or the `index` file of that directory.
 #[inline(never)]
 fn path_leads_to_file(importer: &[u8], specifier: &[u8], file: &[u8]) -> bool {
     if !specifier.starts_with(b".") {
@@ -4272,12 +4272,17 @@ fn path_leads_to_file(importer: &[u8], specifier: &[u8], file: &[u8]) -> bool {
     }
     let path = bun_paths::Path::resolve(&[bun_paths::dirname_or_root(importer), specifier]);
     let path: &[u8] = &path;
-    fn without_extension(path: &[u8]) -> &[u8] {
-        &path[..path.len() - bun_paths::extension(path).len()]
-    }
-    let file = without_extension(file);
+    // "./lib.js" can name lib.ts. The ".node" of "./lib.node" is a part of the name.
+    let extension = bun_paths::extension(path);
+    let without_extension = match extension {
+        b".js" | b".jsx" | b".mjs" | b".cjs" | b".ts" | b".tsx" | b".mts" | b".cts" => {
+            &path[..path.len() - extension.len()]
+        }
+        _ => path,
+    };
+    let file = &file[..file.len() - bun_paths::extension(file).len()];
     file == path
-        || file == without_extension(path)
+        || file == without_extension
         || (file.strip_suffix(b"index"))
             .is_some_and(|directory| bun_paths::without_trailing_sep(directory) == path)
 }

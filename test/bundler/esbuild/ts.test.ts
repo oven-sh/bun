@@ -625,17 +625,18 @@ describe("bundler", () => {
     });
   }
   // TypeScript reads the types of impl.ts, and the bundle has another file in its place.
-  for (const [name, replacement] of [
-    ["WithAnotherName", "impl.browser.ts"],
-    ["InAnotherDirectory", "browser/impl.ts"],
+  for (const [name, original, replacement] of [
+    ["WithAnotherName", "impl", "impl.browser.ts"],
+    ["InAnotherDirectory", "impl", "browser/impl.ts"],
+    ["WithAShorterName", "impl.node", "impl.ts"],
   ] as const) {
     itBundled(`ts/ExportErasedFromTSFileThatBrowserMapReplaces${name}`, {
       files: {
         "/entry.ts": `import { T, run } from "./barrel"; console.log(typeof T, run)`,
-        "/barrel.ts": `export { T, run } from "./impl"`,
-        "/impl.ts": `export interface T {}; export const run = 1`,
+        "/barrel.ts": `export { T, run } from "./${original}"`,
+        [`/${original}.ts`]: `export interface T {}; export const run = 1`,
         [`/${replacement}`]: `export const run = 2`,
-        "/package.json": `{ "browser": { "./impl.ts": "./${replacement}" } }`,
+        "/package.json": `{ "browser": { "./${original}.ts": "./${replacement}" } }`,
       },
       target: "browser",
       run: { stdout: "undefined 2" },

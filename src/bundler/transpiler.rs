@@ -2260,7 +2260,6 @@ impl<'a> Transpiler<'a> {
         // snapshot entry points so the `&mut self` resolver call
         // does not conflict with the `&self.options` borrow.
         let entries: Vec<Box<[u8]>> = self.options.entry_points.to_vec();
-        let top_level_dir = Fs::FileSystem::get().top_level_dir();
         let mut skipped: Vec<String> = Vec::new();
 
         self.resolve_queue.reserve(entries.len());
@@ -2269,15 +2268,17 @@ impl<'a> Transpiler<'a> {
 
             let _reset = bun_ast::StoreResetGuard::new();
 
+            // A shell passes on a pattern that matches nothing, and `src/*` matches more than files.
+            let is_left_by_glob = || {
+                bun_glob::detect_glob_syntax(&bun_paths::to_portable(entry_point))
+                    || bun_sys::lstat(&bun_core::ZBox::from_bytes(entry_point))
+                        .map_or_else(|err| err.get_errno() == bun_sys::E::EACCES, |_| true)
+            };
             let result = match self._resolve_entry_point(entry, None) {
                 Ok(r) => r,
                 Err(err) => {
                     let failure = EntryPointFailure { err, entry_point };
-                    let path = bun_paths::Path::resolve(&[top_level_dir, entry_point]);
-                    // A shell passes on a pattern that matches nothing, and `src/*` matches more than files.
-                    if bun_glob::detect_glob_syntax(&bun_paths::to_portable(entry_point))
-                        || bun_sys::lstat(&path).is_ok()
-                    {
+                    if is_left_by_glob() {
                         skipped.push(failure.to_string());
                     } else {
                         (self.log()).add_error_fmt(
@@ -2290,11 +2291,18 @@ impl<'a> Transpiler<'a> {
                 }
             };
 
-            if result.path_const().is_none() && result.path_pair.primary.namespace != b"node" {
+            let is_disabled = result.path_const().is_none();
+            if is_disabled && result.path_pair.primary.namespace != b"node" {
                 skipped.push(format!(
                     "Cannot use \"{}\" as an entry point: the \"browser\" field in package.json disables it",
                     bstr::BStr::new(entry_point),
                 ));
+                continue;
+            }
+            // For browsers, all that is missing under `fs/` resolves to a builtin.
+            if (is_disabled || result.flags.is_external()) && is_left_by_glob() {
+                let err = resolver::Error::ModuleNotFound.into();
+                skipped.push(EntryPointFailure { err, entry_point }.to_string());
                 continue;
             }
             let Ok(result) = self.reject_unbundleable_entry_point(result, entry_point) else {

@@ -1858,7 +1858,10 @@ describe.concurrent("modules that fail to print", () => {
 describe.concurrent("--no-bundle with an entry point that gives no output", () => {
   const image = "data:image/png;base64,iVBORw0KGgo=";
   const files = {
-    "package.json": JSON.stringify({ browser: { "./disabled.ts": false }, imports: { "#fs": "node:fs" } }),
+    "package.json": JSON.stringify({
+      browser: { "./disabled.ts": false },
+      imports: { "#fs": "node:fs", "#fs/*": "node:fs" },
+    }),
     "a.ts": "export const a: number = 1;\n",
     "bad.ts": "const = ;\n",
     "disabled.ts": "export const disabled: number = 1;\n",
@@ -1910,6 +1913,7 @@ describe.concurrent("--no-bundle with an entry point that gives no output", () =
       [notFound("./missing.ts")],
     ],
     ["two of them", ["./m1.ts", "./m2.ts", "--outdir=o"], [notFound("./m1.ts"), notFound("./m2.ts")]],
+    ["an empty argument", ["./a.ts", "", "--outdir=o"], [notFound("")]],
     ["a package that is not installed", ["not-installed"], [notFound("not-installed")]],
     ["a builtin with no polyfill for the browser", ["--target=browser", "fs"], [builtin("fs")]],
     ['an "imports" alias of a builtin', ["--target=bun", "./a.ts", "#fs", "--outdir=o"], [builtin("#fs")]],
@@ -1931,6 +1935,51 @@ describe.concurrent("--no-bundle with an entry point that gives no output", () =
     ]);
     expect(beside).toMatchObject({ stderr: `warn: ${message}\n`, exitCode: 0, created: ["o", "o/a.js"] });
     expect(alone).toEqual(failsWith(message));
+  });
+
+  test.each([
+    ["browser", "fs/*.tsx"],
+    ["bun", "#fs/*.tsx"],
+  ])("a pattern that resolves to a builtin for %s is skipped too: %s", async (target, pattern) => {
+    expect(await build([`--target=${target}`, "a.ts", pattern, "--outdir=o"])).toMatchObject({
+      stderr: `warn: ${notFound(pattern)}\n`,
+      exitCode: 0,
+      created: ["o", "o/a.js"],
+    });
+  });
+
+  test
+    .skipIf(isWindows)
+    .each([
+      ["a broken link under fs/", "fs/link"],
+      ["a folder above a link", "inner/../beside"],
+      ...(isRoot ? [] : [["a name in a folder that can only be listed", "listed/name"]]),
+    ])("%s is skipped too", async (_, entryPoint) => {
+    using dir = tempDir("no-bundle-no-output-links", {
+      "a.ts": files["a.ts"],
+      "fs/readme.txt": "",
+      "outer/inner/readme.txt": "",
+      "outer/beside/readme.txt": "",
+      "listed/name/readme.txt": "",
+    });
+    fs.symlinkSync("nowhere", join(String(dir), "fs", "link"));
+    fs.symlinkSync("outer/inner", join(String(dir), "inner"));
+    fs.chmodSync(join(String(dir), "listed"), 0o444);
+    try {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build", "--no-bundle", "a.ts", entryPoint, "--outdir=o"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(stderr).toBe(`warn: ${notFound(entryPoint)}\n`);
+      expect(fs.readdirSync(join(String(dir), "o"))).toEqual(["a.js"]);
+      expect(exitCode).toBe(0);
+    } finally {
+      fs.chmodSync(join(String(dir), "listed"), 0o755);
+    }
   });
 
   test.each([

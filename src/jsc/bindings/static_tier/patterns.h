@@ -324,7 +324,13 @@ RARE i64 re_hand_over(const i32* code, u64 size_and_bits, P data, u64 origin_and
     if (!is_early) start = from = yarr_remembered_start(flat, (P)&text, from);
   });
   i64 at = start > length ? -1 : !takes_over ? RE_GO_ON - (start - from) : yarr_run(p, (P)&text, from, sticky);
-  return count > 1024 ? delete_program(p) : (void)(handed_at(code) = { code, p, known.hard_below, known.hasty }), at;
+  // The latest one always stays, since compiling it takes far less than another budget.
+  constexpr u64 MAX_KEPT_SOURCE = 1 << 15;
+  u64 kept = count;
+  for (Handed& other : re_handed)
+    if (other.yarr && kept + other.yarr->length > MAX_KEPT_SOURCE) delete_program(std::exchange(other, {}).yarr);
+    else if (other.yarr) kept += other.yarr->length;
+  return handed_at(code) = { code, p, known.hard_below, known.hasty }, at;
 }
 // Why a pattern is invalid.
 static P re_problem(P source, P flags) {

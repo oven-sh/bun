@@ -1808,7 +1808,7 @@ INLINE void re_grant(const i32* code, u64 size, P s, B is_early) {
   u64 weight = code[size - 2] < 0 ? size : std::min(size, 4ul * code[size - 3]);
   re_is_early = is_early;
   if (!is_early && re_is_patient) re_budget = 128 * (512 + size) + 256l * LEN(s);
-  else re_budget = (handed_at(code).code == code ? 1024 : 128 * (512 + weight)) + (is_early ? 16l : 64l) * LEN(s);
+  else re_budget = (handed_at(code).code == code ? std::max<u64>(1024, weight / 4) : 128 * (512 + weight)) + (is_early ? 16l : 64l) * LEN(s);
 }
 // The attempt at `from` has used up the budget. With RE_GO_ON, it is to be made again.
 RARE i64 re_overspend(const i32* code, u64 size, P s, i64 from, i64 last) {

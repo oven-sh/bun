@@ -93,6 +93,7 @@ class Channel {
     this.watch = new Watch(fd, events => this.#onEvents(events));
     this.isSocket = this.watch.takesStaleInput = !!isConnecting || isSocket(fd);
     this.#update();
+    if (fd > 2) $optional("./module-graphs")?.own(this, channel => channel.close(false));
   }
   /** Whether native code may write to the descriptor. */
   get isReady() {
@@ -211,6 +212,7 @@ class Channel {
   }
   close(resets) {
     if (this.fd < 0) return;
+    $optional("./module-graphs")?.disown(this);
     (this.watch.want(0), noteSent());
     if (resets) $sys.socketResetOnClose(this.fd);
     if (this.fd > 2) $sys.closeDescriptor(this.fd);

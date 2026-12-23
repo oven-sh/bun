@@ -21,7 +21,7 @@ class JSCStackFrame;
 
 class CallSite final : public JSC::JSNonFinalObject {
 public:
-    enum class Flags {
+    enum class Flags : unsigned {
         IsStrict = 1,
         IsEval = 2,
         IsConstructor = 4,
@@ -56,6 +56,9 @@ public:
         return callSite;
     }
 
+    // For a frame that is not the engine's.
+    static CallSite* create(JSC::JSGlobalObject*, const WTF::String& functionName, const WTF::String& sourceURL, WTF::OptionSet<Flags>);
+
     DECLARE_INFO;
 
     static JSC::Structure* createStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSValue prototype)
@@ -89,6 +92,8 @@ public:
     void setColumnNumber(OrdinalNumber columnNumber) { m_columnNumber = columnNumber; }
     void setSourceURL(JSC::VM& vm, JSC::JSString* sourceURL) { m_sourceURL.set(vm, this, sourceURL); }
 
+    // What a stack trace shows for its source URL.
+    WTF::String displayPath(const WTF::String& url) const;
     void formatAsString(JSC::VM& vm, JSC::JSGlobalObject* globalObject, WTF::StringBuilder& sb);
 
 private:

@@ -200,6 +200,11 @@ export const DEFAULT = "__dflt";
 /** The transpiler makes up the second name. */
 export const isDefault = (name: string) => name === DEFAULT || name === "input_default";
 const OF_WRAPPER = /^(exports|require|module|__filename|__dirname)$/;
+/** Of `import.meta`. */
+export const setsRequire = (n: Node) =>
+  n.parent.property?.name === "require" &&
+  n.parent.parent.left === n.parent &&
+  n.parent.parent.type === "AssignmentExpression";
 const THIS_FILE = /^(new URL\(|[\w.]*fileURLToPath\()?(import\.meta\.(url|path|filename)|__filename)\)?$/;
 const INJECTED =
   /^#!.*|var \{require\}=import\.meta;|var (__dirname = ""|(__dirname = "", )?__filename = "input\.\w+");/g;
@@ -472,16 +477,17 @@ export class File {
       id => id.name === "require" && (id.v ? this.seesWrapper : !this.imports.has("require")),
     );
     const isFixed = !free.some(id => id.written || id.v);
-    const isAllConstant = (n: Node) => {
+    const isAllConstant = (n: Node, replaces = true) => {
       const v: Var | undefined = n.parent.init === n ? n.parent.id.v : undefined;
       const uses = v ? v.refs.map(ref => ref.node) : [n];
       const isKept = v?.reassigned || [...this.exports.values()].includes(v?.name!);
-      return !uses.map(use => this.#requireAt(use, !v?.reassigned)).includes(false) && !isKept;
+      return !uses.map(use => this.#requireAt(use, replaces && !v?.reassigned)).includes(false) && !isKept;
     };
     for (const id of free) if (!this.#requireAt(id, isFixed)) this.loaders.push(id);
+    const keepsMeta = !this.metas.some(setsRequire);
     for (const n of this.metas)
       if (memberOf(n) === "require")
-        isAllConstant(n.parent) ? this.makers.set(n.parent, false) : this.loaders.push(n.parent);
+        isAllConstant(n.parent, keepsMeta) ? this.makers.set(n.parent, false) : this.loaders.push(n.parent);
     for (const n of this.#calls) {
       const callee = n.callee?.expressions?.at(-1) ?? n.callee;
       if (!callee) {

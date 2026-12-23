@@ -1,3 +1,7 @@
+/** A module may first be used inside a Bun.ModuleGraph, which must not own what it makes for everyone. */
+function $newForAll(C, options) {
+  return $prelude.outsideContexts(() => new C(options));
+}
 /** Makes members of a module that get their values when they are first read. */
 function $lazyMembers(exports, keys, valueOf) {
   for (const key of keys) {
@@ -76,9 +80,6 @@ function $leavesTlsServers() {
 function $leavesHttpClasses(makesPlainServer = false) {
   const sharing = $optional("./sharing");
   return $isClusterWorker() || (!!sharing && !(sharing.ownsHttpClasses ??= makesPlainServer));
-}
-function $isInModuleGraph() {
-  return !!$optional("./module-graphs")?.isInside();
 }
 /** Frameworks put the prototypes of a module under each request, so they have to see the classes that their servers use. */
 function $classOfServers(key, Ours) {

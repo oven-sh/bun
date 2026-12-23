@@ -117,17 +117,19 @@ function atOnce(name, mode) {
     const { holdViews, releaseViews } = require("./attached");
     const call = holdViews({ views: $prelude.isHost(data) ? data : input, place: 0 });
     return new Promise(resolve => {
+      resolve = $unlessDisposed(resolve);
+      const answer = result => (releaseViews(call), resolve(result));
       // A short input can expand to any size.
-      if (input.length <= 4096 && mode === ZSTD_ENCODE) $prelude.soon(resolve, $sys.codecWhole(id, input, 2 ** 28));
+      if (input.length <= 4096 && mode === ZSTD_ENCODE) $prelude.soon(answer, $sys.codecWhole(id, input, 2 ** 28));
       else
         require("./loop").inThread(
-          x => resolve(typeof x === "number" && x !== ENOMEM ? undefined : x),
+          x => answer(typeof x === "number" && x !== ENOMEM ? undefined : x),
           $sys.codecWhole,
           id,
           input,
           2 ** 28,
         );
-    }).then(result => (releaseViews(call), finish(result)));
+    }).then(finish);
   };
   return Object.defineProperty(f, "name", { value: name });
 }

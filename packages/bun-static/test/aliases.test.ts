@@ -6,7 +6,7 @@ import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
 
-type Program = { source: string; input?: string; without?: string; entry?: string; warning?: string };
+type Program = { source: string; input?: string; without?: string; entry?: string };
 const PROGRAMS: Record<string, Program> = {
   "os.cpus under another name": {
     source: `const { cpus: list } = require("os"); console.log(typeof list()[0].model);`,
@@ -51,10 +51,9 @@ const PROGRAMS: Record<string, Program> = {
       `return /(b)/.test("abc") && RegExp.$1`,
       `var o = {}; o[Symbol.split] = () => "own"; return "a".split(o)`,
       `var log = console.log; console.log = () => {}; console.log("hidden"); console.log = log`,
-      `var trim = String.prototype.trim; String.prototype.trim = function () { return trim.call(this) }; return " a".trim()`,
+      `var trim = String.prototype.trim; String.prototype.trim = function () { console.log("trims"); return trim.call(this) }; return " a".trim()`,
       `console.group("a"); console.log("b"); console.groupEnd()`,
     ]),
-    warning: "warn: statically compiled code does not see what code from a string has done to String.prototype.trim\n",
   },
   "an argument that is stored before it is counted": {
     source: `function add() { arguments[arguments.length] = "last"; arguments.length++; console.log(...arguments); }
@@ -100,7 +99,7 @@ const PROGRAMS: Record<string, Program> = {
 
 test.concurrent.skipIf(!hasTier).each(Object.entries(PROGRAMS))(
   "%s",
-  async function check(name, { source, input = "[]", without, entry = "main.js", warning = "" }): Promise<void> {
+  async function check(name, { source, input = "[]", without, entry = "main.js" }): Promise<void> {
     using directory = tempDir("bun-static-aliases", { [entry]: source, "input.json": "[]" });
     async function run(...cmd: string[]) {
       if (isASAN) cmd.unshift("setarch", "-R");
@@ -114,8 +113,7 @@ test.concurrent.skipIf(!hasTier).each(Object.entries(PROGRAMS))(
     await Bun.write(`${directory}/input.json`, input);
     const expected = await run(bunExe(), "./" + entry);
     expect(expected).toMatchObject({ exitCode: 0 });
-    expect(await run("./main")).toEqual({ ...expected, stderr: expected.stderr + warning });
-    if (built.stdout.includes("would start the engine"))
-      await check(name, { source, input, without: "parts", entry, warning });
+    expect(await run("./main")).toEqual(expected);
+    if (built.stdout.includes("would start the engine")) await check(name, { source, input, without: "parts", entry });
   },
 );

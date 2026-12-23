@@ -30,7 +30,7 @@ function digest(algorithm, source) {
   if (!name) return;
   // The copy that a thread would need takes about as long.
   const result = $sys.digestOf($sys.digestNamed(name), data).buffer;
-  return new Promise(resolve => $prelude.soon(resolve, result));
+  return new Promise(resolve => $prelude.soon($unlessDisposed(resolve), result));
 }
 $provide("SubtleCrypto.prototype.digest", subtleMethod("digest", digest));
 
@@ -94,7 +94,7 @@ function use(operation, key, parameters, finish, data, signature) {
     }
     const result = $sys.subtleUse(operation, key.sealed, data, signature, ...rest);
     if (key.name === "AES-KW") settle(result);
-    else $prelude.soon(settle, result);
+    else $prelude.soon($unlessDisposed(settle), result);
   });
 }
 function transformer(operation, algorithms) {

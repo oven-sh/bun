@@ -72,7 +72,7 @@ export const likelyValues = (system: string, hasSloppyCode: boolean, sealed?: bo
   ...`__annotations __later __module Object.prototype Map.prototype Set.prototype String.prototype Symbol.iterator
   appendHole badReceiver copyExcept countKeys disposerOf filled firstNames flattened hasOwn hasPrivateField importModule
   imported iterateAsync linkClass nameFunction namesOf newAsyncGenerator newPrivateName optionsIfSeen preparePrivate
-  prototypeToExtend readGlobal rejectPromise setLiteralPrototype staticKey stepsDirectly storeFor suppress tail takeNothing takeRest
+  prototypeToExtend readGlobal holderOfGlobal rejectPromise setLiteralPrototype staticKey stepsDirectly storeFor suppress tail takeNothing takeRest
   template throwAbout throwNeedsNewFor throwReferenceError throwTypeError toKey METHODS.adopt METHODS.fail METHODS.finish
   METHODS.sent Symbol.dispose Symbol.asyncDispose REFUSALS REFUSALS[0] NOTHING_LEFT PASSING_PROTOTYPES[0] PASSING_PROTOTYPES[1]`.split(
     /\s+/,
@@ -132,12 +132,13 @@ function numberOfNative(name: string) {
   return SYSTEM_NATIVES.get(name)!;
 }
 /** What the classes above ask of a snapshot. */
-export const standInFor = (script: string) =>
+export const standInFor = (script: string, runsScripts = false) =>
   ({
     open: true,
     mixed: true,
     script,
     seesGlobalObject: true,
+    runsScripts,
     realm: globalThis,
     prelude: ofPrelude,
     hasGlobal: (name: string) => name in globalThis,

@@ -91,6 +91,9 @@ class IndexSteps extends Steps {
         : $isSparse(list)
           ? (stopIfLate(), SPARSE.length(list))
           : lengthOfList(list));
+    // If a getter of the length has finished this, only the present item is left.
+    if (more && this.$$index === 2147483647)
+      this.$$list = { length: 0, [next]: this.$$kind !== "keys" && $item(list, next) };
     this.$$index = more ? next : 2147483647;
     return more;
   }

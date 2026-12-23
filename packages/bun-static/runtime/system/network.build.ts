@@ -56,11 +56,12 @@ const mirrors = (module: string) =>
 /** What replaces a method gets the objects of both tiers, but only has the original of its own. */
 const acceptsOthers = (path: string): Patch => [
   new RegExp(
-    `^(?:${path.split(".")[1]}\\.prototype\\.\\w+ = )${path.startsWith("https") ? "?" : ""}function (${new Map(MIRRORED()).get(path)!.join("|")})\\(([^=)]*).*`,
+    `^(?:${path.split(".")[1]}\\.prototype\\.\\w+ = )${path.startsWith("https") ? "?" : ""}function (${new Map(MIRRORED()).get(path)!.join("|")})\\(.*`,
     "gm",
   ),
-  `$& const theirs = $mirrors?.otherMethodFor("${path}", "$1", this); if (theirs) return theirs.call(this, $2);`,
+  `$& const theirs = $mirrors?.otherMethodFor("${path}", "$1", this); if (theirs) return theirs.apply(this, arguments);`,
 ];
+const agentForAll: Patch = ["globalAgent: new Agent(", "globalAgent: $newForAll(Agent, "];
 const serverOfEngine = (module: string, condition = "$isClusterWorker()"): Patch => [
   /^function Server\(.*/m,
   `$& if (${condition}) return $madeByEngine("node:${module}.Server", arguments, new.target, Server);`,
@@ -85,6 +86,7 @@ export const patches: Area["patches"] = {
     ["socket.$write(", "socket.writeBuffered("],
     ["Bun.listen(", `require("./handles").listen(`],
     [/\$bindgen\("SocketAddress.*\)/, `$inEngine("node:net.SocketAddress")`],
+    acceptsOthers("net.Server.prototype"),
     standsFor("net", "Socket Server"),
     forEngine("Socket", "Send", `function (keepsOpen) { return require("./handles").sendSocket(this, keepsOpen); }`),
     onlyForEngine("Server", "Send", `function () { return require("./handles").sendServer(this); }`),
@@ -125,7 +127,10 @@ export const patches: Area["patches"] = {
     ["new Server(", `new (require("./servers").serverClass(options))(`],
     ["parsers.max = max;", `parsers.max = max; $prelude.callLater("node:http", "setMaxIdleHTTPParsers", max);`],
     forEngine("Agent", "Agents", `() => [Agent, require("node:https").Agent]`),
-    [/^  (WebSocket|CloseEvent|MessageEvent)\b/gm, "get $1() { return globalThis.$1; }"],
+    [
+      /^  (WebSocket|CloseEvent|MessageEvent)\b/gm,
+      'get $1() { return globalThis.$1; }, set $1(value) { Object.defineProperty(this, "$1", { value, writable: true }); }',
+    ],
     atEnd(
       `const messages = { IncomingMessage, OutgoingMessage };
       $lazyMembers(http_exports, Object.keys(messages), key => $classOfServers("node:http." + key, messages[key]));
@@ -135,6 +140,7 @@ export const patches: Area["patches"] = {
   ],
   "node:https": [
     ownParts,
+    agentForAll,
     serverOfEngine("https", `require("./servers").needsEngine(options)`),
     // A client does not load the servers.
     [
@@ -152,6 +158,7 @@ export const patches: Area["patches"] = {
   ],
   "node/_http_agent": [
     [/\.\.\.this\.options\b/g, "...($mirrors ? $mirrors.toSpread(this.options) : this.options)"],
+    agentForAll,
     acceptsOthers("_http_agent.Agent.prototype"),
     mirrors("_http_agent"),
   ],

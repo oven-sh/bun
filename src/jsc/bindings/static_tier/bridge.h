@@ -7,13 +7,13 @@ using JSC::JSObject, JSC::JSValue;
 
 // As in protocol.js.
 enum class Tag { Undefined, Null, False, True, Number, String, BigInt, Symbol, Host, HostFunction, Static, Shared, HostLarge, SomeObject, Builtin, End, Record = 40, List };
-enum { RETURN_OP, THROW_OP, CALL_OP = 8, NEW_OP, INSPECT_OP = 20, TICK_OP = 31, SETTLED_OP = 33 };
+enum { RETURN_OP, THROW_OP, CALL_OP = 8, NEW_OP, INSPECT_OP = 20, TRACE_OP = 29, SWEEP_OP, TICK_OP, SETTLED_OP = 33, PASS_TIMER_OP = 86 };
 enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 // The operations and the kinds of object that are handled here. engine.js has the others.
 enum class Word { Return, Throw, Inherit, List, Get, Set, Call, UsualObject, Object, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
 static constexpr ASCIILiteral WORDS[] = { "return"_s, "throw"_s, "inherit"_s, "list"_s, "get"_s, "set"_s, "call"_s, "usual object"_s, "object"_s, "error"_s, "usual array"_s, "array"_s, "function"_s, "method"_s, "shared"_s, "buffer"_s, "view"_s, "promise"_s, "proxy"_s };
 // The arguments of `connect`.
-enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Relieve, Likeness, Reader, Option, IsOrdinary, Reclaim, GiveBack, Update, ExpectRealms, Identify, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, Serializers, Replacements, Adopt, NativeHooks, Count };
+enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Relieve, Likeness, Reader, Option, IsOrdinary, IsNamespace, Reclaim, GiveBack, Update, ExpectRealms, Identify, ExpectChanges, FollowModule, PollSettings, Request, TellChange, TellDisposal, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, Serializers, Replacements, Adopt, NativeHooks, Count };
 // What a wrapper is taken to keep alive.
 constexpr u64 WRAPPER_BYTES = 1024;
 // In case it is far more, the engine also collects when the static heap has doubled and grown by this.
@@ -57,6 +57,11 @@ struct Bridge {
   JSC::InlineWatchpointSet all_watches { JSC::IsWatched };
   WTF::Vector<std::unique_ptr<Watches>> watches;
   WTF::BitVector watched_ids;
+  // See changes.h.
+  struct Changes* changes { nullptr };
+  // See callForTimer.
+  u64 timer_depth { ~0ul };
+  JSValue timer_argument;
   // See anchor_tied. Each new wrapper adds to the credit.
   B may_tie { false };
   i64 anchor_credit { ANCHOR_CREDIT };
@@ -141,14 +146,6 @@ struct Bridge {
   struct Storage { RefPtr<JSC::ArrayBuffer> buffer; JSC::Strong<JSObject> view; };
   HashMap<void*, Storage> recent_bytes, earlier_bytes;
   u64 recent_size { 0 };
-  // See check_watched. engine.js keeps the objects and their values alive.
-  typedef u64 Chunk __attribute__((vector_size(16), may_alias));
-  struct WatchedChunk { Chunk mask, value; const Chunk* at; };
-  // Those that are "behind" may have been freed unless the others are unchanged.
-  struct WatchedChunks { WTF::Vector<WatchedChunk> own, behind; };
-  struct WatchedObject : WatchedChunks { JSObject* holder; WTF::Vector<JSC::Identifier> names; JSC::Strong<JSObject> extra; };
-  WTF::Vector<WatchedObject> watched_objects;
-  WatchedChunks watched;
 };
 static Bridge* the_bridge;
 RARE void make_bridge(void) { the_bridge = new Bridge; }
@@ -959,74 +956,7 @@ static JSValue perform(Word word, B is_question) {
   }
   return call_part(is_question ? PART(Answer) : PART(Serve), values);
 }
-// A chunk is aligned, so it is readable even where it has bytes of a neighbor.
-SUPPRESS_ASAN static void watch_bytes(WTF::Vector<Bridge::WatchedChunk>& chunks, const void* start, u64 size) {
-  for (u64 address = (u64)start; address < (u64)start + size; address++) {
-    auto* at = (const Bridge::Chunk*)(address & -16);
-    if (chunks.isEmpty() || chunks.last().at != at) chunks.append({ {}, *at, at });
-    chunks.last().mask[address / 8 % 2] |= 0xfful << address % 8 * 8;
-  }
-}
-SUPPRESS_ASAN static inline B differs(const WTF::Vector<Bridge::WatchedChunk>& chunks) {
-  Bridge::Chunk bits {};
-  for (auto& chunk : chunks) bits |= (*chunk.at ^ chunk.value) & chunk.mask;
-  return bits[0] | bits[1];
-}
-INLINE B differs(const Bridge::WatchedChunks& chunks) { return differs(chunks.own) || differs(chunks.behind); }
-// Finds the bytes that a change to one of its names has to reach, or to any if it has none.
-RARE void watch_object(Bridge::WatchedObject& it) {
-  auto& vm = it.holder->vm();
-  // The structure, and the butterfly or else the order and the shape.
-  auto watch_header = [&](JSObject* o) { watch_bytes(it.own, o, 4), watch_bytes(it.own, (P)o + 8, 8); };
-  it.own.shrink(0), it.behind.shrink(0);
-  JSObject* plain = it.holder;
-  if (auto* o = as_compiled(plain)) {
-    unsigned attributes;
-    auto values = it.names.map([&](auto& name) { return o->getDirectFromNativeCode(vm, name, &attributes); });
-    B watches_all = values.isEmpty();
-    WTF::Vector<u64> offsets;
-    for (auto& field : o->layout().fields()) {
-      if (field.isAccessor() || field.isPrivate()) continue;
-      if (JSValue value = o->read(field); !value || values.contains(value)) offsets.append(field.slot.offset), watches_all |= field.isOutOfLine();
-    }
-    watch_header(o), std::ranges::sort(offsets);
-    if (watches_all) watch_bytes(it.own, (P)o + 16, o->cellSize() - 16);
-    else for (u64 offset : offsets) if (offset >= 16 && offset < o->cellSize()) watch_bytes(it.own, (P)o + offset, 8 - offset % 8);
-    if (watches_all && o->extension()) watch_bytes(it.behind, o->extension(), o->extension()->sizeInBytes());
-    if (!(plain = o->extraProperties())) return;
-    it.extra.set(vm, plain);
-  }
-  watch_header(plain);
-  auto* structure = plain->structure();
-  WTF::Vector<JSC::PropertyOffset> offsets;
-  if (it.names.isEmpty()) structure->forEachProperty(vm, [&](auto& entry) { return offsets.append(entry.offset()), true; });
-  for (auto& name : it.names) if (auto offset = structure->get(vm, name); JSC::isValidOffset(offset)) offsets.append(offset);
-  std::ranges::sort(offsets);
-  for (auto offset : offsets) watch_bytes(JSC::isInlineOffset(offset) ? it.own : it.behind, plain->locationForOffset(offset), 8);
-  // A dictionary keeps its structure when it gets another name.
-  if (structure->isDictionary() && (it.names.isEmpty() || offsets.size() < it.names.size())) watch_bytes(it.behind, (P)structure + JSC::Structure::propertyHashOffset(), 4);
-}
-RARE void join_watched(void) {
-  BRIDGE.watched.own.shrink(0), BRIDGE.watched.behind.shrink(0);
-  for (auto& it : BRIDGE.watched_objects) BRIDGE.watched.own.appendVector(it.own), BRIDGE.watched.behind.appendVector(it.behind);
-}
-RARE void report_watched(void) {
-  auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
-  // A report may load a module, which moves the list.
-  auto& all = BRIDGE.watched_objects;
-  for (u64 n = 0; n < all.size() && !scope.exception(); n++) {
-    if (!differs(all[n])) continue;
-    watch_object(all[n]), join_watched();
-    BRIDGE.depth++, call_part(observer, { JSC::jsUndefined(), JSC::jsUndefined(), JSC::jsNumber(n) }), BRIDGE.depth--;
-    // The stack may have been too deep. No structure has this id.
-    if (scope.exception()) all[n].own[0].value = {}, join_watched();
-    scope.clearExceptionExceptTermination();
-  }
-}
-// Before the program goes on, it hears what other code has done to the members of MIRRORED in protocol.js.
-INLINE void check_watched(void) {
-  if (UNLIKELY(BRIDGE.may_tie || BRIDGE.keeps_wrappers) && !BRIDGE.start && UNLIKELY(differs(BRIDGE.watched))) report_watched();
-}
+#include "changes.h"
 // A request runs below the call of `request` that the engine waits in, and a reply ends that call. Returns the stack to go on with.
 static void* serve(void) {
   void* waiting = engineStack;
@@ -1046,9 +976,9 @@ static void* serve(void) {
   if (exception && is_question && !exception->value().isString()) die("unsupported: a question that the engine could not take");
   if (exception) result = exception->value();
   B throws = exception;
-  if (!is_question) check_watched();
   if (UNLIKELY(BRIDGE.lent > lent || BRIDGE.loans.size() > loans)) reclaim(lent, loans);
   if (UNLIKELY(BRIDGE.all_watches.hasBeenInvalidated()) && !is_question) adopt_changes();
+  if (UNLIKELY(BRIDGE.changes) && !is_question) tell_changes();
   if (UNLIKELY(is_too_long(result)))
     throws = true, result = is_question ? JSValue(JSC::jsString(BRIDGE.realm->vm(), String("RangeError  Out of memory"_s))) : JSC::createOutOfMemoryError(BRIDGE.realm);
   if (JSObject* o = result.getObject(); o && !hands_back(o) && UNLIKELY(o->isErrorInstance()) && (exception || word != Word::Get) && !static_id(o).isNumber()) note_crossing(o, true);
@@ -1127,6 +1057,8 @@ BINDING(connect) {
     return found == PART(Inherited) ? JSValue() : found;
   };
   isOrdinary = [](JSObject* o) { return call_part(PART(IsOrdinary), { o }).isTrue(); };
+  isNamespace = [](JSObject* o) { return call_part(PART(IsNamespace), { o }).isTrue(); };
+  noteStore = note_store, noteDisposal = [] { call_part(PART(TellDisposal), {}); };
   return BRIDGE.realm = realm, JSC::jsUndefined();
 }
 // Serves the request that the engine was started for, and returns when the program's top level has ended.
@@ -1141,7 +1073,7 @@ BINDING(resume) {
   if (UNLIKELY(!BRIDGE.kept_by_jobs.isEmpty())) for (u64 key : std::exchange(BRIDGE.kept_by_jobs, {})) BRIDGE.loans.append(key - 1);
   if (UNLIKELY(BRIDGE.lent | BRIDGE.loans.size())) reclaim(0, 0);
   if (UNLIKELY(BRIDGE.all_watches.hasBeenInvalidated())) adopt_changes();
-  check_watched();
+  if (UNLIKELY(BRIDGE.changes)) tell_changes();
   return start_message(), put(RETURN_OP), put_value(JSC::jsBoolean(Natives::Guest::isIdle())), await_reply([] { return programStack; });
 }
 BINDING(trackContexts) { return beginTrackingAsyncContexts(realm), JSC::jsUndefined(); }
@@ -1155,7 +1087,7 @@ INLINE JSValue make_request(JSC::JSGlobalObject* realm, i32 op, u64 count, auto 
   // No request of the program ends behind what a job of the engine does to a copy. That may still be reading its operands.
   if (UNLIKELY(BRIDGE.lent | BRIDGE.loans.size()) && !BRIDGE.depth && !BRIDGE.start && (op < NEW_OP || (op >= TICK_OP && op <= SETTLED_OP))) reclaim(0, 0);
   if (UNLIKELY(BRIDGE.all_watches.hasBeenInvalidated()) && !BRIDGE.start && (op <= NEW_OP || (op >= TICK_OP && op <= SETTLED_OP))) adopt_changes();
-  if (op <= NEW_OP || (op >= TICK_OP && op <= SETTLED_OP)) check_watched();
+  if (UNLIKELY(BRIDGE.changes) && !BRIDGE.start && op != TRACE_OP && op != SWEEP_OP) tell_changes();
   u64 room = 0;
   for (u64 n = 0; n < count; n++) {
     JSValue x = value_at(n);
@@ -1368,7 +1300,60 @@ BINDING(wasmMemory) { return real_wasm_memory(realm, ARGUMENT(0).asNumber()); }
 BINDING(expectRealms) { return JSC::AOT::setStaticStackLimit(realm->vm(), state.stack_limit), BRIDGE.has_realms = true, StaticTierGuard::install(realm->vm(), realm, PART(Traps), PART(Inherited)), JSC::jsUndefined(); }
 BINDING(countReparenting) { return JSC::jsNumber(++StaticTierGuard::reparentings); }
 // See anchor_tied.
-OUTLINE void note_source(void) { if (!BRIDGE.keeps_wrappers && !std::exchange(BRIDGE.may_tie, true)) hold_all(); }
+OUTLINE void expect_ties(void) { if (!BRIDGE.keeps_wrappers && !std::exchange(BRIDGE.may_tie, true)) hold_all(); }
+static void note_source(void) {
+  auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
+  KeepLastMatch kept { BRIDGE.realm };
+  if (expect_ties(); (!BRIDGE.changes || CHANGES.followed.isEmpty()) && !scope.exception()) call_part(PART(ExpectChanges), {}), scope.clearExceptionExceptTermination();
+}
+// See changes.h. A key is a string or a symbol.
+BINDING(followObject) { return follow_object(JSC::asObject(ARGUMENT(0))), JSC::jsUndefined(); }
+BINDING(followGetter) { return CHANGES.getter.set(realm->vm(), JSC::asObject(ARGUMENT(0))), CHANGES.call = JSC::getCallData(ARGUMENT(0)), JSC::jsUndefined(); }
+BINDING(reserveTimer) { return JSC::jsNumber(Bun__Timer__reserveId(ARGUMENT(0).asNumber())); }
+// Calls a function. Each tier has its own timers and numbers for them, so what that does with timers is passed on to static code.
+// Behind it is the first argument that static code has given. Any other number is the engine's, unless it has been reserved.
+BINDING(callForTimer) {
+  passTimer = [](JSC::CallFrame* frame, ASCIILiteral name, JSC::EncodedJSValue* result) {
+    if (BRIDGE.timer_depth != BRIDGE.depth) return false;
+    // The reply may make a timer for a static one.
+    SetForScope passes(BRIDGE.timer_depth, ~0ul);
+    if (JSValue id = frame->argument(0); name[0] == 'c' && (id.isNumber() || id.isString())) {
+      auto scope = DECLARE_THROW_SCOPE(BRIDGE.realm->vm());
+      double number = id.toNumber(BRIDGE.realm);
+      RETURN_IF_EXCEPTION(scope, (*result = {}, true));
+      JSValue is_static = call_part(PART(Request), { JSC::jsNumber(PASS_TIMER_OP), BRIDGE.realm->globalThis(), JSC::jsNumber(JSC::purifyNaN(number)), BRIDGE.timer_argument });
+      RETURN_IF_EXCEPTION(scope, (*result = {}, true));
+      if (!is_static.isTrue()) return false;
+    }
+    JSC::MarkedArgumentBuffer values;
+    values.append(JSC::jsNumber(PASS_TIMER_OP)), values.append(BRIDGE.realm->globalThis()), values.append(JSC::jsString(BRIDGE.realm->vm(), String(name)));
+    for (u32 n = 0; n < frame->argumentCount(); n++) values.append(frame->uncheckedArgument(n));
+    return *result = JSValue::encode(call_part(PART(Request), values)), true;
+  };
+  SetForScope passes(BRIDGE.timer_depth, BRIDGE.depth);
+  SetForScope argument(BRIDGE.timer_argument, ARGUMENT(1));
+  return call_part(JSC::asObject(ARGUMENT(0)), {});
+}
+// Whether an object holds a value for the key, which a lazy member does once it has been read. Without one, whether a script has declared it with let, const or class.
+BINDING(holds) {
+  auto scope = DECLARE_THROW_SCOPE(realm->vm());
+  auto key = ARGUMENT(0).toPropertyKey(realm);
+  RETURN_IF_EXCEPTION(scope, {});
+  JSObject* o = ARGUMENT(1).getObject();
+  return JSC::jsBoolean(o ? !!o->getDirect(realm->vm(), key) : realm->globalLexicalEnvironment()->symbolTable()->contains(key.impl()));
+}
+BINDING(followGlobal) {
+  auto scope = DECLARE_THROW_SCOPE(realm->vm());
+  auto key = ARGUMENT(0).toPropertyKey(realm);
+  RETURN_IF_EXCEPTION(scope, {});
+  return JSC::jsNumber(follow_global(key, ARGUMENT(1).isTrue()));
+}
+BINDING(forgetChange) {
+  auto scope = DECLARE_THROW_SCOPE(realm->vm());
+  auto key = ARGUMENT(1).toPropertyKey(realm);
+  RETURN_IF_EXCEPTION(scope, {});
+  return forget_change(JSC::asObject(ARGUMENT(0)), key), JSC::jsUndefined();
+}
 // Returns whether wrappers outlast the engine's own collections.
 BINDING(anchorTied) { return anchor_tied(), JSC::jsBoolean(BRIDGE.keeps_wrappers || BRIDGE.may_tie); }
 // Takes `own_tables`, which have to stay alive.
@@ -1377,18 +1362,12 @@ BINDING(watchSources) {
   return noteSource = note_source, JSC::jsUndefined();
 }
 BINDING(observe) { return JSC::gcProtect(observer = JSC::asObject(ARGUMENT(0))), Bun__showLoadedModulesToStaticTier(realm), JSC::jsUndefined(); }
-// Takes an object, and the names if not all count. The observer knows it by its position.
-BINDING(watchObject) {
-  Bridge::WatchedObject it { {}, ARGUMENT(0) == realm->globalThis() ? realm : JSC::asObject(ARGUMENT(0)), {}, {} };
-  for (u32 n = 1; n < frame->argumentCount(); n++) it.names.append(JSC::Identifier::fromString(realm->vm(), JSC::asString(ARGUMENT(n))->tryGetValue().data));
-  return watch_object(it), BRIDGE.watched_objects.append(std::move(it)), join_watched(), JSC::jsUndefined();
-}
 BINDING(hasOtherCode) { return JSC::jsBoolean(BRIDGE.may_tie || BRIDGE.keeps_wrappers); }
 BINDING(keepsWrappers) { return JSC::jsBoolean(BRIDGE.keeps_wrappers); }
 BINDING(watchReal) { return watch_real(JSC::asObject(ARGUMENT(0)), BRIDGE.host_ids.get(JSC::asObject(ARGUMENT(0)))), JSC::jsUndefined(); }
 // Takes whether all wrappers have to stay.
 BINDING(expectCode) {
-  note_source();
+  expect_ties();
   if (BRIDGE.runs_code = true; ARGUMENT(0).isTrue() && !std::exchange(BRIDGE.keeps_wrappers, true)) hold_all();
   return JSC::jsUndefined();
 }
@@ -1499,7 +1478,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
   X(turns) X(finishJobs) X(reportRejections) X(isIdle) X(microtasks) X(overtake) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(watchReal) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorTied)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
-  X(observe) X(watchObject) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside)
+  X(observe) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(reserveTimer) X(callForTimer) X(forgetChange)
   X(claimInput) X(lendInput) X(handleOfStream) X(continueStream)
   X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(removeAbortAlgorithm) X(addTask)
 #undef X
@@ -1581,6 +1560,7 @@ INLINE Bun::JSNextTickQueue* tick_queue(void) { return is_connected() ? unchecke
 static B host_has_ticks(void) { return tick_queue() && !tick_queue()->isEmpty(); }
 static B host_runs_ticks(void) { return tick_queue() && tick_queue()->isRunning(); }
 // Whether a script of node:vm below the caller has run out of time.
+static B host_has_graphs(void) { return hasGraphs; }
 static B host_is_stopping(void) { return is_connected() && (BRIDGE.realm->vm().traps().needHandling(JSC::VMTraps::NeedTermination) || BRIDGE.realm->vm().hasTerminationRequest()); }
 // Lets such a script go on, if there is one. It throws when it has ended.
 static B host_cancel_stop(void) {

@@ -286,6 +286,29 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await program.compare([text, tls.cert, tls.key])).toBe("200 true true\n".repeat(2));
   });
 
+  test("an authority that the engine adds to a static context holds in static code", async () => {
+    const source = `import https from "node:https";
+      import tls from "node:tls";
+      const [, , text, cert, key] = process.argv;
+      const server = https.createServer({ cert, key });
+      await new Promise(done => server.listen(0, "127.0.0.1", done));
+      const secureContext = tls.createSecureContext();
+      const connect = () =>
+        new Promise(done =>
+          tls
+            .connect({ secureContext, host: "127.0.0.1", port: server.address().port }, () => done("trusted"))
+            .on("error", error => done(error.code)),
+        );
+      console.log(await connect());
+      new Function("given", "pem", text)(secureContext, cert);
+      console.log(await connect());
+      process.exit();`;
+    using program = await built(source, ["--without=inference"]);
+    const text = '/* bun:jsc */ process.getBuiltinModule("bun:jsc"); with (given) context.addCACert(pem);';
+    for (const code of [text, text.replace("(pem)", "(Buffer.from(pem))"), text.replace("(pem)", "([pem])")])
+      expect(await program.compare([code, tls.cert, tls.key])).toBe("DEPTH_ZERO_SELF_SIGNED_CERT\ntrusted\n");
+  });
+
   /** Static code, and the text that "engine" evaluates with its argument as "given". */
   const CASES: Record<string, [string, string]> = {
     "an older kind of subclass": [

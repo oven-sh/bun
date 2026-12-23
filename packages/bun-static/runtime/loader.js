@@ -561,6 +561,9 @@ var __aboveNamespaces = Object.create(null, {
     get() {
       return (MARKS && __marked.includes(this)) || undefined;
     },
+    set(isMarked) {
+      if (MARKS) isMarked ? __mark(this) : (__marked = __marked.filter(other => other !== this));
+    },
   },
   [Symbol.for("nodejs.util.inspect.custom")]: {
     value() {
@@ -609,7 +612,7 @@ function __exoticParts(members, tag) {
   __membersOf.set(target, members);
   const traps = {
     get: (_, key, self) => (key in members ? members[key] : Reflect.get(target, key, self)),
-    set: () => false,
+    set: (_, key, value, self) => key === "__esModule" && !(key in members) && Reflect.set(target, key, value, self),
     ownKeys: () => [...names, Symbol.toStringTag],
     getOwnPropertyDescriptor: (_, key) => (refresh(key), Reflect.getOwnPropertyDescriptor(target, key)),
     defineProperty(_, key, wanted) {

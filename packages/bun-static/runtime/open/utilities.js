@@ -60,7 +60,7 @@ function finishPattern(pattern) {
 
 /** Only the engine follows a change of the zone. */
 const hasOtherZone = () =>
-  __mentions.timeZone
+  __mentions.timeZone || hasTakenZone
     ? (engineLeads && $c_host_has_other_zone()) ||
       changes.some(change => change[0] === "environment" && change[1] === "TZ")
     : __mentions.loadsEnvironment && !!environment && environment.TZ !== firstZone();

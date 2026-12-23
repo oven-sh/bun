@@ -44,6 +44,12 @@ export function nearest(name: string, path: string): string {
 export const isInModulePackage = (path: string) => /"type":\s*"module"/.test(nearest("package.json", path));
 /** In front of the statements of an entry that is CommonJS. */
 export const COMMON_JS_ENTRY = "/* CommonJS */";
+/** Ends a program whose engine may load modules that the compiler has not seen. */
+export const READS_DISK = "/* code from disk */";
+/** Text that the build has not seen may replace the methods of the built-ins. */
+export const FOLDS_NO_METHOD = "/* methods may be replaced */";
+/** Whether something may declare global variables that the global object lacks. */
+export const runsScripts = (source: string) => source.includes("runInThisContext") || source.includes(READS_DISK);
 
 /** In front of what may be an import or an export, so that those are found without another parse of everything. */
 export const LINK = `/*${crypto.randomUUID()}*/`;

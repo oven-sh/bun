@@ -62,12 +62,14 @@ class Writer {
     this.#fd = fd;
     this.#kind = kind;
     this.#guard = guardOf(fd);
+    $optional("./module-graphs")?.own(this, writer => writer.#close());
     this.#isPrompt = isPrompt || kind === TERMINAL;
     if (kept) this.#keep(kept);
     return this;
   }
   #close() {
     if (this.#fd < 0) return;
+    $optional("./module-graphs")?.disown(this);
     this.#watch = void this.#watch?.want(0);
     if (this.#buffered) $sys.streamTakeKept(this.#fd, new Uint8Array((this.#buffered = 0)));
     $sys.closeDescriptor(this.#fd);

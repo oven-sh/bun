@@ -5,6 +5,7 @@
 function join(isAtStart) {
   $prelude.hooks.loading = undefined;
   const cluster = require("node:cluster");
+  $prelude.expectHandles();
   if ($sys.startupVariable("NODE_UNIQUE_ID") === undefined && (isAtStart || !("NODE_UNIQUE_ID" in process.env)))
     return void delete cluster.worker;
   const keys = [...$prelude.engine("call", Object.keys, undefined, cluster)];

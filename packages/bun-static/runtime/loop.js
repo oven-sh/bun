@@ -358,6 +358,8 @@ const TimerIs = {
   UNNUMBERED: 16384,
   /** As `is_housekeeping`. Not even a top-level await waits for it. */
   BACKGROUND: 32768,
+  /** The engine's code has started it, and no timer of the engine has its number. */
+  RESERVED: 65536,
 };
 const timerHas = (timer, bit) => (timer.$$timerState & bit) !== 0;
 const markTimer = (timer, bit, isOn) =>
@@ -701,6 +703,10 @@ function startFakeTimer(name, ...args) {
   return start && forward(start, undefined, ...args);
 }
 const isOwnTimer = x => x instanceof Timer || (__open && $is(x, "object") && $hasOwn(x, "$$timerState"));
+/** One Bun.ModuleGraph cannot reach the timers of another by their numbers. */
+function isOfOtherGraph(timer) {
+  return false;
+}
 function clearTimer(clear, x, isImmediate) {
   if (!x) return;
   if ($is(x, "host"))
@@ -710,7 +716,7 @@ function clearTimer(clear, x, isImmediate) {
   else if (isOwnTimer(x) && x.$$delay < 0 === isImmediate) x.$$cancel();
 }
 function clearNumbered(timer) {
-  if (!timer || !timerHas(timer, TimerIs.NUMBERED)) return;
+  if (!timer || !timerHas(timer, TimerIs.NUMBERED) || isOfOtherGraph(timer)) return;
   (timer.$$cancel(), numberedTimers.delete(timer.$$number));
   (markTimer(timer, TimerIs.NUMBERED, false), markTimer(timer, TimerIs.UNNUMBERED, true));
 }

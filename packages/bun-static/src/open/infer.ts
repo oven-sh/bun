@@ -5,6 +5,7 @@
 // a dynamic object, passed to a dynamic function or thrown within that type.
 
 import { types } from "node:util";
+import { runInNewContext } from "node:vm";
 import {
   Class,
   Field,
@@ -19,9 +20,10 @@ import {
   type Step,
 } from "../infer";
 import { evaluates, mayEvaluate, MIRRORED } from "../library";
+import { FOLDS_NO_METHOD, READS_DISK } from "../loader";
 import { DENSE, hasDirective, implicitVar, type Code } from "../lower";
 import { children, HIDDEN, isFunction, PRIVATE, type Fn, type Node } from "../scope";
-import { isHidden, type Changes, type Key, type Snapshot } from "../snapshot";
+import { isHidden, LINKED_GLOBAL, type Changes, type Key, type Snapshot } from "../snapshot";
 import { base, type Instr } from "../ssa";
 import * as T from "../types";
 import { filter, instanceOf, join, make, NEVER, type Type } from "../types";
@@ -45,6 +47,7 @@ const OF_NETWORK = /^(globalThis|(node:)?(net|tls|https?|http2|_http_agent|dgram
 const DEFINED_IN_TEXT = /\bdefineProperty\((?<=['"`].{0,200})[^,\n]*, *\\?["'](\w+)/g;
 const DELETED_IN_TEXT = /\bdelete (?<=['"\x60].{0,200})[\w.]+\.(\w+)/g;
 const ITERATOR_PROTOTYPE = /getPrototypeOf\((\[[^\]]*\]|new \w+Array\b[^.[]*)[.[]|\(\)\.__proto__/;
+let languageGlobals: Set<string> | undefined;
 
 /** Among the changed keys of a built-in: any that the source offers. */
 const OFFERED = Symbol();
@@ -111,6 +114,8 @@ export class OpenInference extends Inference {
   #isSpelled = (name: string) => this.#spelled.has(name) || this.snapshot.words.has(name);
   /** The members of built-ins that code in a string seems to assign, if there is such code. */
   #changedByText?: Set<Key>;
+  #readsDisk = !this.snapshot.parts && this.snapshot.text.has(READS_DISK);
+  #foldsNoMethod = !this.snapshot.parts && this.snapshot.text.has(FOLDS_NO_METHOD);
   /** The keys of MIRRORED, if the engine may run code that the build has not seen. */
   #mirrored?: Set<Key>;
   #unspelled = new Map<string, unknown[]>();
@@ -124,8 +129,8 @@ export class OpenInference extends Inference {
     if (snapshot.isSmall && !snapshot.parts && evaluates(snapshot.text.own))
       this.#changedByText = new Set(
         snapshot.smallSource
-          .matchAll(/\b(\w+)(?:\.prototype)?\.(\w+) *=[^=]/g)
-          .flatMap(([, root, key]) => (root in realm ? [key] : [])),
+          .matchAll(/\b(?:(?:require|getBuiltinModule)\([^()]+\)|(\w+))(?:\.prototype)?\.(\w+) *=[^=]/g)
+          .flatMap(([, root, key]) => (!root || root in realm ? [key] : [])),
       ).union(
         new Set(
           [DEFINED_IN_TEXT, DELETED_IN_TEXT].flatMap(p =>
@@ -537,7 +542,22 @@ export class OpenInference extends Inference {
     if (this.#mirrored?.has(key) && OF_NETWORK.test(`${this.snapshot.paths.get(o)?.[0]}`)) return true;
     // Programs patch these far more often, and gain little from a constant.
     const isHost = this.snapshot.standIns.has(o) || this.snapshot.hosts.has(o);
+    if (this.#readsDisk && (isHost || this.#isOpenToEngine(o as object, key))) return true;
+    if (this.#foldsNoMethod && typeof key === "string" && /^[a-z]/.test(key) && key !== "eval")
+      if (this.snapshot.paths.has(o as object) && typeof Object.getOwnPropertyDescriptor(o, key)?.value === "function")
+        return true;
     return (isHost && isAliased) || ((isHost || isAliased) && this.read(this.#stored(key)) !== NEVER);
+  }
+  /** AOT locks the other members of the language's own objects. */
+  #isOpenToEngine(o: object, key: Key) {
+    const { realm } = this.snapshot;
+    if (typeof key !== "string" || o === realm.Object.prototype || !this.snapshot.paths.has(o)) return false;
+    if (o === realm)
+      return (
+        !LINKED_GLOBAL.test(key) &&
+        (/^[a-z]/.test(key) || !(languageGlobals ??= new Set(runInNewContext("Reflect.ownKeys(this)"))).has(key))
+      );
+    return !(key in o) || /^(random|now|isError|stackTraceLimit|prepareStackTrace|captureStackTrace)$/.test(key);
   }
   /** Whether Object.prototype may get a setter for it, or have it read-only. */
   #mayBeIntercepted(key: Key) {

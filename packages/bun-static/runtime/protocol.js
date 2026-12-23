@@ -95,7 +95,29 @@ const Op = {
   OWN: 58,
   /** The engine's code has changed a member of MIRRORED. Takes the object or its path, the key, and the fields of the change. */
   MIRROR: 60,
+  /** The engine is about to run code other than its own. */
+  SHARE: 80,
+  /** The engine's version of a built-in has changed, or its process.env has. */
+  CHANGED: 81,
+  CHANGED_VARIABLE: 82,
+  /** What static code has at that place of a module. */
+  OWN_VERSION: 83,
+  /** The engine's code has changed a setting of a module. */
+  REPEAT: 84,
+  /** The engine has made a standard stream. */
+  STREAM: 85,
+  /** Static code has called the replacement of a function for timers, which calls the original. */
+  PASS_TIMER: 86,
+  /** A function of a module has been replaced, and will return objects of the engine's classes. */
+  ACCEPT: 87,
 };
+/** What a member was before such a change. */
+const Former = { ABSENT: 0, LAZY: 1, ACCESSOR: 2, DATA: 3 };
+/** These are added to that. The first is for a new value that the engine has made itself, the second if static code may have heard of it. */
+const Change = { IS_ORIGINAL: 4, IS_REPEATED: 8 };
+/** What static code has made of it. After the last, each tier has its own value again. */
+const Taken = { NOT: 0, AS_GIVEN: 1, BACK: 2 };
+const TIMER_NAMES = "setTimeout setInterval setImmediate clearTimeout clearInterval clearImmediate";
 /**
  * Each tier has its own version of these objects, and a member that decides how to connect has to be the same in both.
  * A line has the paths of objects and then their keys. No keys stand for all.
@@ -104,6 +126,7 @@ const Op = {
  */
 const MIRRORED = `net: connect createConnection
 net.Socket.prototype: connect
+net.Server.prototype: listen
 tls: connect createSecureContext checkServerIdentity
 http: request get ClientRequest
 https: request get globalAgent

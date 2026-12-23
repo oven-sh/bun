@@ -116,7 +116,9 @@ function changePrototype(o, proto) {
   if (isExotic(o))
     return trap(o, "setPrototypeOf", Reflect.setPrototypeOf, proto)
       ? ""
-      : "Proxy 'setPrototypeOf' returned false indicating it could not set the prototype value. The operation was expected to succeed";
+      : o === proto && $is(o, "host")
+        ? "cyclic __proto__ value"
+        : "Proxy 'setPrototypeOf' returned false indicating it could not set the prototype value. The operation was expected to succeed";
   if ($prototypeOf(o) === proto)
     return (
       unfinishedReparentings &&
@@ -128,8 +130,7 @@ function changePrototype(o, proto) {
     throwTypeError("Cannot change the prototype of a built-in in a sealed program");
   if ($state(o) & CLOSED) return READ_ONLY_TEXT;
   for (let above = proto; above; above = $prototypeOf(above))
-    if (above === o || ($is(above, "host") && exposedIds.has(o) && engine("inherits", above, o)))
-      return "cyclic __proto__ value";
+    if (above === o || ($is(above, "host") && engine("inherits", above, o))) return "cyclic __proto__ value";
   if (__mentions.stack && o.$$frames && holderOfStack(proto) !== Error.prototype) ownStack(o);
   (keepSteps(o), keepTimer(o));
   keepKind(o, proto);
@@ -262,6 +263,8 @@ function defineOwn(o, key, d) {
   if (isWatched(o) && !(old >= 0 && $hasOwn(d, "value") && d.value === was && !$hasOwn(o, "$$ownProperties")))
     changeBuiltin(o, key, d, wasAccessor ? undefined : was);
   if (isLent(o, key)) return "";
+  if (isWatched(o) && (wasAccessor || $hasOwn(d, "get")) && isBuiltin(o))
+    keepFirstGetter(o, key, wasAccessor && was[0]);
   const flags =
     flagFrom(d.enumerable, old, UNLISTED) |
     flagFrom(d.configurable, old, PERMANENT) |
@@ -290,6 +293,24 @@ function passesDefinitions({ $$handler: handler }) {
   for (let o = handler; o; o = $prototypeOf(o)) if (isExotic(o)) return false;
   return !("getOwnPropertyDescriptor" in handler || "defineProperty" in handler);
 }
+function keepFirstGetter(o, key, get) {
+  "use shared";
+  if (!$hasOwn(o, "$$firstGetters")) o.$$firstGetters = $create(null);
+  o.$$firstGetters[key] ??= get || false;
+}
+/** Whether the program has defined the getter of a built-in. Bun's "self" would keep its setter. */
+const hasGivenGetter = (o, key) =>
+  key !== "self" &&
+  $hasOwn(o, "$$firstGetters") &&
+  key in o.$$firstGetters &&
+  o.$$firstGetters[key] !== $c_dyn_own(o, key)[0];
+/** Whether a variable that only the engine has is an accessor, or cannot be written. */
+function isGuardedGlobal(o, key) {
+  "use shared";
+  if (!engineLeads || !isRemote(o) || o.$$path !== '["globalThis"]') return false;
+  const d = describe(o, key);
+  return !!d && !d.writable;
+}
 function setProperty(start, key, value, receiver) {
   "use shared";
   for (let o = start; o && o !== REMOTE; o = $prototypeOf(o)) {
@@ -302,13 +323,16 @@ function setProperty(start, key, value, receiver) {
     if (o === receiver && isTypedIndex(o, key)) return ($c_dyn_put(o, key, +value, 0), "");
     const flags = $c_dyn_flags(o, key);
     if (flags < 0 && isTypedIndex(o, key)) return "";
+    if (flags < 0 && o === receiver && isGuardedGlobal(o, key))
+      return inEngine("set", o, key, value, o) ? "" : READ_ONLY_TEXT;
     if (flags < 0) continue;
     if (flags & READ_ONLY)
       return key === "length" && $is(start, "array") ? "Array length is not writable" : READ_ONLY_TEXT;
     if (!(flags & ACCESSOR)) break;
     const set = $c_dyn_own(o, key)[1];
     // Such a getter stands for data that the build cannot know.
-    if (!set && o === receiver && (isRemote(o) || o.$$path === '["process"]')) return defineOwn(o, key, plainly(value));
+    if (!set && o === receiver && (isRemote(o) || o.$$path === '["process"]') && !hasGivenGetter(o, key))
+      return defineOwn(o, key, plainly(value));
     if (isWatched(receiver)) $c_dyn_changes_builtin();
     return set ? ($call(set, receiver, value), "") : READ_ONLY_TEXT;
   }

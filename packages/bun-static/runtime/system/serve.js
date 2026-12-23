@@ -490,6 +490,6 @@ function create(options) {
   if (listener.configure(options) && listener.listen()) return listener.server;
 }
 $provide("Bun.serve", function serve(given) {
-  const options = readOptions(given);
+  const options = !$isInModuleGraph() && readOptions(given);
   return (options && start() && create(options)) || $inEngine("Bun.serve")(...arguments);
 });

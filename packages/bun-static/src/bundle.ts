@@ -29,6 +29,7 @@ import {
   LINK,
   nearest,
   packageOf,
+  READS_DISK,
   returns,
 } from "./loader";
 import { UNCOUNTED, withCountedMembers } from "./modules/enums";
@@ -183,7 +184,7 @@ function revealImports(path: string, source: string, workers: string[], entry: s
       )) &&
     (THIS_FILE.test(text(n.arguments[0])) || THIS_DIRECTORY.test(text(n.arguments[0])));
   const declaresRequire = (n: Node) => n.type === "VariableDeclarator" && (makesRequire(n.init) || isHolder(n));
-  const requires = new Set(["import.meta.require"]);
+  const requires = new Set(/import\.meta\.require\s*=[^=]/.test(source) ? [] : ["import.meta.require"]);
   const shadowed = new Map<number, Set<number>>();
   /** Minified code has many variables of each name. */
   const isShadowed = (callee: Node) =>
@@ -1068,6 +1069,9 @@ export async function flatten(
   let mark = !isCommonJS && LOADS_STREAMS.test(imports.concat(written).join("")) ? `\n${IMPORTS_STREAMS}\n` : "";
   const named = written.concat(links.map(s => `module("${s.source?.value}")`));
   if (LOADS_OPERATORS.test(named.join(""))) mark += `\n${IMPORTS_OPERATORS}\n`;
+  // These settings have their defaults in a program that does not spell them.
+  if (open && options.allowCodeFromDisk)
+    mark += `\n${READS_DISK}\n/* defaultMaxListeners captureRejections INSPECT_MAX_BYTES */\n`;
   const flat = imports.join("") + parts.join("") + source.slice(at) + mark;
   return { source: withDefaultMode(flat, files.origins), ...files };
 }
@@ -1167,7 +1171,7 @@ function readsReplaced(source: string, namespace: string, module: string) {
     .some(([, member]) => source.includes(namespace + member));
 }
 const CALLS_SYNC =
-  /\bsyncBuiltinESMExports\d*(\)?(\?\.)?\(| as |: [\w$]+[^{}]*\} = )|module"\)\.syncBuiltinESMExports\b/;
+  /\bsyncBuiltinESMExports\d*(\)?(\?\.)?\(| as |: [\w$]+[^{}]*\} = )|\.syncBuiltinESMExports\b|\["syncBuiltinESMExports"\]/;
 export const syncsExports = (source: string) => source.includes("syncBuiltinESMExports") && CALLS_SYNC.test(source);
 /** What `variablesFor` gives, with the name and the value of a named import. */
 const DECLARED_IMPORT =

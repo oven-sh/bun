@@ -2,6 +2,7 @@
 #include "napi.h"
 
 #include "BunProcess.h"
+#include "BunStaticTierLikeness.h"
 #include "GeneratedGlobalScope.h"
 #include "BunCompiledModules.h"
 #include "BunSignalActions.h"
@@ -5928,7 +5929,7 @@ JSC_DEFINE_CUSTOM_GETTER(processTitle, (JSC::JSGlobalObject * globalObject, JSC:
     RELEASE_AND_RETURN(scope, JSValue::encode(result));
 }
 
-JSC_DEFINE_CUSTOM_SETTER(setProcessTitle, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName))
+JSC_DEFINE_CUSTOM_SETTER(setProcessTitle, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName key))
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -5941,6 +5942,7 @@ JSC_DEFINE_CUSTOM_SETTER(setProcessTitle, (JSC::JSGlobalObject * globalObject, J
     RETURN_IF_EXCEPTION(scope, false);
     BunString str = Bun::toString(wtfStr);
     Bun__Process__setTitle(globalObject, &str);
+    Bun__StaticTier__noteStore(thisObject, key);
     return true;
 }
 

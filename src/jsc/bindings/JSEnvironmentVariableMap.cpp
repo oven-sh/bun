@@ -2,6 +2,7 @@
 #include "ZigGlobalObject.h"
 
 #include "helpers.h"
+#include "BunStaticTierLikeness.h"
 #include "JSEnvironmentVariableMap.h"
 #include "RemovableFeatures.h"
 
@@ -43,8 +44,6 @@ extern "C" bool Bun__getEnvValue(JSGlobalObject* globalObject, const EncodedSlic
 extern "C" void Bun__setEnvValue(JSGlobalObject* globalObject, const BunString* name, const BunString* value);
 extern "C" bool Bun__Node__ProcessPendingDeprecation;
 extern "C" bool isBunTest;
-
-extern "C" void Bun__StaticTier__observe(JSC::JSGlobalObject*, JSC::EncodedJSValue object, const WTF::String& name, JSC::EncodedJSValue value);
 
 namespace Bun {
 
@@ -209,9 +208,7 @@ bool JSEnvironmentVariableMap::put(JSCell* cell, JSGlobalObject* globalObject, P
     // PutById: a dictionary after 512 properties, not 128.
     PutPropertySlot ownSlot(cell, slot.isStrictMode(), PutPropertySlot::PutById);
     auto* thisObject = static_cast<JSEnvironmentVariableMap*>(cell);
-
-    Bun__StaticTier__observe(globalObject, JSValue::encode(cell), String(uid), JSValue::encode(string));
-    RETURN_IF_EXCEPTION(scope, false);
+    Bun__StaticTier__noteStore(thisObject, propertyName);
 
     // Node's RealEnvStore::Set name-matches TZ on every write, so delete-then-set still
     // updates Date caches. putDirect bypasses the accessor so the side effect fires once.
@@ -266,17 +263,16 @@ bool JSEnvironmentVariableMap::putByIndex(JSCell* cell, JSGlobalObject* globalOb
     // and coercion rules apply.
     JSString* string = coerceEnvValue(globalObject, scope, value);
     RETURN_IF_EXCEPTION(scope, false);
-    Bun__StaticTier__observe(globalObject, JSValue::encode(cell), String::number(index), JSValue::encode(string));
-    RETURN_IF_EXCEPTION(scope, false);
+    if (Bun__StaticTier__isRunning()) [[unlikely]]
+        Bun__StaticTier__noteStore(asObject(cell), Identifier::from(vm, index));
     RELEASE_AND_RETURN(scope, Base::putByIndex(cell, globalObject, index, string, shouldThrow));
 }
 
 bool JSEnvironmentVariableMap::deletePropertyByIndex(JSCell* cell, JSGlobalObject* globalObject, unsigned index)
 {
-    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    Bun__StaticTier__observe(globalObject, JSValue::encode(cell), String::number(index), JSValue::encode(jsUndefined()));
-    RETURN_IF_EXCEPTION(scope, false);
-    RELEASE_AND_RETURN(scope, Base::deletePropertyByIndex(cell, globalObject, index));
+    if (Bun__StaticTier__isRunning()) [[unlikely]]
+        Bun__StaticTier__noteStore(asObject(cell), Identifier::from(globalObject->vm(), index));
+    return Base::deletePropertyByIndex(cell, globalObject, index);
 }
 
 static bool isHandedBackByCompiledObjects(JSObject* environment, JSGlobalObject* globalObject, PropertyName propertyName)
@@ -335,6 +331,7 @@ bool JSEnvironmentVariableMap::defineOwnProperty(JSObject* object, JSGlobalObjec
         JSString* string = coerceEnvValue(globalObject, scope, descriptor.value());
         RETURN_IF_EXCEPTION(scope, false);
         PropertyDescriptor variable(string, 0);
+        Bun__StaticTier__noteStore(object, propertyName);
         RELEASE_AND_RETURN(scope, JSObject::defineOwnProperty(object, globalObject, propertyName, variable, shouldThrow));
     }
 
@@ -411,11 +408,7 @@ bool JSEnvironmentVariableMap::deleteProperty(JSCell* cell, JSGlobalObject* glob
     } else if (isProxyEnvVarName(vm, uid)) {
         removeNativeEnvValue(globalObject, String(uid));
     }
-
-    if (uid) {
-        Bun__StaticTier__observe(globalObject, JSValue::encode(cell), String(uid), JSValue::encode(jsUndefined()));
-        RETURN_IF_EXCEPTION(scope, false);
-    }
+    Bun__StaticTier__noteStore(asObject(cell), propertyName);
 
     RELEASE_AND_RETURN(scope, Base::deleteProperty(cell, globalObject, propertyName, slot));
 }

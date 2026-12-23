@@ -1,6 +1,7 @@
 #include "root.h"
 
 #include "ModuleGraph.h"
+#include "BunStaticTierLikeness.h"
 #include "ZigGlobalObject.h"
 #include "BunClientData.h"
 #include "BunProcess.h"
@@ -620,6 +621,7 @@ void JSModuleGraph::finishCreation(VM& vm, JSGlobalObject* globalObject)
     Base::finishCreation(vm);
     ASSERT(inherits(info()));
     m_requireMap.set(vm, this, JSMap::create(vm, globalObject->mapStructure()));
+    Bun__StaticTier__noteGraph();
     setOverlaySlot(vm, overlay(), moduleGraphSlotName(vm), this);
     m_context->setModuleGraph(globalObject, this);
     // The graph's context travels with the async context: the top-level code of the graph's
@@ -725,7 +727,10 @@ void JSModuleGraph::dispose(Zig::GlobalObject* globalObject)
     // Everything the graph's script opened goes: servers, sockets, timers, in-flight requests,
     // child processes, workers.
     m_context->stop(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     clearRequireCache(globalObject);
+    RETURN_IF_EXCEPTION(scope, );
+    RELEASE_AND_RETURN(scope, Bun__StaticTier__noteDisposal());
 }
 
 void JSModuleGraph::clearRegistry()

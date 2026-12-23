@@ -85,7 +85,8 @@ class NodeHTTPServerSocket {
     [this.#socket, this.#isIdle] = isSecure ? [channel.below, false] : [channel, true];
     [this.#server, this.#handle, this.#channel] = [server, handle, channel];
     handle.channel = channel.owner = this;
-    [this.#socket.watch.context, this.#socket.drainsOnReset] = [undefined, false];
+    this.#socket.watch.context = $optional("./module-graphs")?.contextOfOwner(this.#socket);
+    this.#socket.drainsOnReset = false;
     this.#parser = $sys.requestParser(require("./http").defaultHeaderSize());
     (channel.hold(false), this.updateHold(), corkable.add(this), $sys.markFramed(channel.fd, true));
   }

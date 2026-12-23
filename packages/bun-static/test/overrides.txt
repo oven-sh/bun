@@ -17,6 +17,7 @@ TYPE_NAMES open/parts.js open/webassembly.js
 WeakMap library.js open/parts.js
 WeakSet library.js open/parts.js
 abortSignal open/events.js open/signals.js
+acceptClasses open/host.js open/system.js
 addAbortAlgorithm open/events.js open/signals.js
 addReaction open/library.js open/parts.js
 addTimeout loop.js open/system.js
@@ -59,6 +60,7 @@ defineProperties library.js open/objects.js
 defineProperty library.js open/objects.js
 describe library.js open/objects.js
 describeValue open/objects.js prelude.js
+dispatchInGraph open/events.js open/system.js
 drainJobs loop.js open/system.js
 dropImmediate loop.js open/system.js
 engine host.js open/host.js open/system.js
@@ -94,6 +96,7 @@ idOf host.js open/host.js
 idleTimer loop.js open/system.js
 importModule open/host.js open/system.js
 inCurrentContext loop.js open/host.js open/system.js
+inGraphOf open/events.js open/system.js
 inLaterTurn open/webassembly.js wasm.js
 inRejectionContext open/host.js open/system.js
 inheritsOnlyObject open/objects.js open/requests.js
@@ -105,10 +108,12 @@ isArray host.js open/library.js
 isBareNamespace open/node.js open/utilities.js
 isBeingMade open/host.js open/system.js
 isDescriptor files.js open/webassembly.js
+isInDisposedGraph open/events.js open/system.js
 isInput spelled/crypto.js spelled/keys.js
 isKeptArguments open/library.js open/parts.js
 isListedKey open/objects.js url.js
 isLoopActive loop.js open/system.js
+isOfOtherGraph loop.js open/system.js
 isOnThread open/library.js open/system.js
 isOnlySealed open/host.js open/parts.js
 isOrdinaryData open/objects.js process.js
@@ -127,6 +132,7 @@ isStillListed open/objects.js prelude.js
 isStillOwn open/objects.js prelude.js
 iterate open/library.js prelude.js
 iterates open/utilities.js spelled/types.js
+joinGraph open/events.js open/system.js
 keepIdleTimer loop.js open/system.js
 keepImport open/host.js open/parts.js
 keepMatch open/parts.js regexp.js
@@ -160,6 +166,7 @@ monitorError node.js open/events.js
 moveHandler open/events.js open/signals.js
 namesInText evaluator/entry.js open/host.js
 namesOf open/objects.js prelude.js
+namesOfOwnModules open/host.js open/system.js
 newAsyncGenerator open/generators.js prelude.js
 newGenerator open/generators.js prelude.js
 newHandle host.js open/host.js
@@ -182,6 +189,7 @@ originalToCopy open/objects.js open/replaced.js
 otherDecoder open/signals.js text.js
 ourVersionOf host.js open/signals.js
 ownKeys library.js open/objects.js
+ownModule open/host.js open/system.js
 ownNames library.js open/objects.js
 ownSymbols library.js open/objects.js
 ownValue open/objects.js prelude.js
@@ -193,6 +201,7 @@ prepareForEngine crypto.js open/node.js
 presentExport open/parts.js open/system.js
 print open/printing.js process.js
 prototypeOf host.js open/objects.js
+putVariable host.js open/host.js
 quotesSource open/objects.js prelude.js
 rawTextOf open/json.js prelude.js
 readAll files.js open/webassembly.js
@@ -254,6 +263,7 @@ tagged open/webassembly.js prelude.js
 taggedTextOfObject open/library.js prelude.js
 takeContext host.js open/system.js
 takeMirrored open/host.js open/system.js
+takeStream open/host.js open/system.js
 tasks open/parts.js open/system.js
 textOf prelude.js spelled/blobs.js
 textOfAllFunctions open/host.js open/parts.js

@@ -36,7 +36,7 @@ function withMembers(C) {
   return (tagged(C.prototype, C.name), C);
 }
 function Stats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, atimeMs, mtimeMs, ctimeMs, birthtimeMs) {
-  const s = new.target ? this : Object.create(Stats.prototype);
+  const s = new.target === Stats ? this : $nativeInstance(this, new.target, Stats);
   ((s.dev = dev), (s.ino = ino), (s.mode = mode), (s.nlink = nlink), (s.uid = uid), (s.gid = gid), (s.rdev = rdev));
   ((s.size = size), (s.blksize = blksize), (s.blocks = blocks));
   ((s.atimeMs = atimeMs), (s.mtimeMs = mtimeMs), (s.ctimeMs = ctimeMs), (s.birthtimeMs = birthtimeMs));
@@ -50,10 +50,12 @@ const statsOf = r => new Stats(+r[0], r[2], r[3], r[4], r[5], +r[6], r[8], +r[1]
 const wholeMsAt = (r, n) => BigInt(r[n] * 1e3 + (r[n] < 0 ? Math.ceil : Math.floor)(r[n + 1] / 1e6));
 const nsAt = (r, n) => BigInt(r[n]) * 1000000000n + BigInt(r[n + 1]);
 function BigIntStats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, ...times) {
-  if (dev === undefined) return;
+  const s = $nativeInstance(this, new.target, BigIntStats);
+  if (dev === undefined) return s;
   const ms = times.map(ns => Number(ns) / 1e6);
-  Object.assign(this, new Stats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, ...ms));
-  [this.atimeNs, this.mtimeNs, this.ctimeNs, this.birthtimeNs] = times;
+  Object.assign(s, new Stats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, ...ms));
+  [s.atimeNs, s.mtimeNs, s.ctimeNs, s.birthtimeNs] = times;
+  return s;
 }
 withMembers(BigIntStats);
 function exactStatsOf(r) {

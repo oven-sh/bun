@@ -40,7 +40,7 @@ function planOf(first, second, isSync) {
   const command = Array.isArray(first) ? first : options.cmd;
   if (!Array.isArray(command) || !command.length || command.length > 1e6) return;
   const { argv0, cwd, env, signal, onExit, cgroup, stdio = [options.stdin, options.stdout, options.stderr] } = options;
-  if (options.ipc || options.terminal || options.onDisconnect) return;
+  if (options.ipc || options.terminal || options.onDisconnect || (!isSync && $isInModuleGraph())) return;
   const [uid, gid, killSignal] = [idOf(options.uid), idOf(options.gid), numberOf(options.killSignal)];
   const timeout = options.timeout === Infinity ? 0 : (options.timeout ?? 0);
   if (uid === undefined || gid === undefined || !killSignal || !Number.isSafeInteger(timeout) || timeout < 0) return;
@@ -397,6 +397,7 @@ function spawn(first, second) {
   const plan = !isForEngine(first, second) && planOf(first, second, false);
   if (plan) return new Subprocess(plan);
   const options = optionsOf(first, second);
+  if (plan === undefined && options.ipc) $prelude.expectHandles();
   return spawnOnTerminal(first, options) ?? spawnToFile(first, options) ?? $leaveToEngine("Bun.spawn", first, second);
 }
 function spawnSync(first, second) {

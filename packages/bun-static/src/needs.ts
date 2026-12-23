@@ -1,5 +1,6 @@
 // Whether a small program is worth the system library. See "Small programs" in DESIGN.md.
 
+import { syncsExports } from "./bundle";
 import { isCompiledWithProgram, isMostlyStatic } from "./library";
 import { testForCode } from "./skim";
 import { Snapshot } from "./snapshot";
@@ -56,7 +57,7 @@ export function needsSystemLibrary(source: string, { modules, members }: SystemL
   const [text, words, isCode] = [new ProgramText(source), new Set(source.match(/[\w$]+/g)), testForCode(source)];
   const has = (pattern: string | RegExp) =>
     source.matchAll(new RegExp(pattern, "g")).some(({ index }) => isCode(index));
-  if (has(WATCHES_OUTPUT) || has(FALLS_BACK)) return true;
+  if (has(WATCHES_OUTPUT) || has(FALLS_BACK) || syncsExports(source)) return true;
 
   const loaded = new Set(text.all(LOADS_MODULE).map(name => (name.includes(":") ? name : `node:${name}`)));
   if (loaded.has("node:bun")) words.add("Bun");

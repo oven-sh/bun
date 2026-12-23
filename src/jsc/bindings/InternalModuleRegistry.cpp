@@ -1,4 +1,5 @@
 #include "InternalModuleRegistry.h"
+#include "BunStaticTierLikeness.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/BuiltinUtils.h>
 #include <JavaScriptCore/JSFunction.h>
@@ -380,9 +381,10 @@ Structure* InternalModuleRegistry::createStructure(VM& vm, JSGlobalObject* globa
     return Structure::create(vm, globalObject, jsNull(), TypeInfo(InternalFieldTupleType, StructureFlags), info(), 0, 0);
 }
 
-extern "C" void Bun__StaticTier__observe(JSGlobalObject*, EncodedJSValue object, const String& name, EncodedJSValue value);
+extern "C" void Bun__StaticTier__observe(JSGlobalObject*, const String& name, EncodedJSValue module, bool isNested);
 
 // Statically compiled code has its own copies of these. See MIRRORED in packages/bun-static/runtime/protocol.js.
+// Compiled modules load each other without this registry, so the ones that call them are listed too.
 static void showToStaticTier(JSGlobalObject* globalObject, InternalModuleRegistry::Field id, JSValue module, bool isNested = false)
 {
     using enum InternalModuleRegistry::Field;
@@ -394,6 +396,9 @@ static void showToStaticTier(JSGlobalObject* globalObject, InternalModuleRegistr
         { NodeHttpAgent, "_http_agent"_s },
         { NodeHttp2, "http2"_s },
         { NodeHttpClient, "_http_client"_s },
+        { NodeHttpServer, "_http_server"_s },
+        { NodeChildProcess, "child_process"_s },
+        { NodeCluster, "cluster"_s },
         { NodeTLSWrap, "_tls_wrap"_s },
         { ThirdpartyWS, "ws"_s },
         { NodeDgram, "dgram"_s },
@@ -402,7 +407,7 @@ static void showToStaticTier(JSGlobalObject* globalObject, InternalModuleRegistr
     };
     for (auto [other, name] : names) {
         if (other == id)
-            Bun__StaticTier__observe(globalObject, JSValue::encode(isNested ? jsNull() : jsUndefined()), name, JSValue::encode(module));
+            Bun__StaticTier__observe(globalObject, name, JSValue::encode(module), isNested);
     }
 }
 
@@ -491,6 +496,8 @@ JSValue DeclaredModuleLoad::requireNamedAtRunTime(Zig::GlobalObject* globalObjec
         }
     }
     JSValue module = requireField(globalObject, field);
+    if (module && id < InternalModuleRegistryConstants::moduleCount && Bun__StaticTier__isRunning()) [[unlikely]]
+        Bun__StaticTier__noteModule(JSValue::encode(module), String::fromUTF8(publicModuleName(id)));
     if (module && globalObject->vm().hasCompiledCode()) [[unlikely]]
         JSC::AOT::willExposeBuiltinModuleToNativeCode(globalObject, field);
     return module;

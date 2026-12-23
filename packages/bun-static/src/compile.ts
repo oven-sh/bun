@@ -40,8 +40,8 @@ import { CODE_FILE, forkedBy, otherSpellings, seemsToFork } from "./forks";
 import { FrameTable, linkProcedures, ownerOf } from "./frames";
 import { TARGET } from "./home";
 import { Inference } from "./infer";
-import { withCompiledModules } from "./library";
-import { homeOf, virtualPath } from "./loader";
+import { evaluates, withCompiledModules } from "./library";
+import { FOLDS_NO_METHOD, homeOf, virtualPath } from "./loader";
 import { OF_ENVIRONMENT } from "./modules/file";
 import { resolveName } from "./modules/graph";
 import { mayNeedItOften, needsSystemLibrary, type Made } from "./needs";
@@ -253,6 +253,7 @@ async function tryInParts(bundle: Bundle, program: string, options: CompileOptio
     inParts: linker.descriptions.size,
   };
 }
+const READS_INPUT = /\b(readFile(Sync)?\d*|Bun\.file|fetch)\(|\bstdin\b/;
 /** Some objects are dynamic. */
 function planOpen(
   flat: string,
@@ -303,7 +304,7 @@ function reasonForSystem(source: string, plan: Plan, options: CompileOptions) {
 /** The plan of a program that is better off open, although it may then start the engine. */
 function planIfComputing({ source, origins }: Bundle, signatures: string, options: CompileOptions, made: Made) {
   if (source.length > MAX_COMPUTING_SOURCE || options.noFunctionSource || syncsExports(source)) return;
-  const flat = captureScopesForEval(withCompiledModules(source), origins);
+  const flat = captureScopesForEval(withCompiledModules(source, options.allowCodeFromDisk), origins);
   const mayNeedLibraryOften = mayNeedItOften(source, wholeLibrary(options), made);
   delete made.snapshot;
   try {
@@ -426,7 +427,11 @@ export async function compileProgram(entry: string, signatures: string, options:
   if (usesSystem && !computing) await releaseAttempts();
   const hasSystem = wantsSystem || (usesSystem && !computing);
   const flat = captureScopesForEval(
-    hasSystem ? withNamespaces(bundle.source) : hasModules ? withCompiledModules(bundle.source) : bundle.source,
+    hasSystem
+      ? withNamespaces(bundle.source)
+      : hasModules
+        ? withCompiledModules(bundle.source, options.allowCodeFromDisk)
+        : bundle.source,
     bundle.origins,
   );
   progress(`bundled ${flat.length} characters`);
@@ -442,7 +447,15 @@ export async function compileProgram(entry: string, signatures: string, options:
     bundle.source.length > MIN_DYNAMIC_SOURCE &&
     hasMuchDynamicCode(plan) &&
     !mostlyComputes(plan, false);
-  const attempt = async (runsNothing?: boolean, plan = planOpen(flat, signatures, options, runsNothing)) =>
+  // A program that computes needs its constants. If text replaces one, that is an error, as with AOT.
+  const planForInput = (runsNothing?: boolean) => {
+    const plan = planOpen(flat, signatures, options, runsNothing);
+    const { own } = plan.inference.snapshot.text;
+    return evaluates(own) && own.has(READS_INPUT) && !USES_NO_HEAP.test(flat) && !mostlyComputes(plan, false)
+      ? planOpen(flat + "\n" + FOLDS_NO_METHOD, signatures, options, runsNothing)
+      : plan;
+  };
+  const attempt = async (runsNothing?: boolean, plan = planForInput(runsNothing)) =>
     isFasterInParts(plan) ? undefined : compileImage(bundle, plan, options);
   try {
     const image = await attempt(options.without?.includes("snapshot"), computing).catch(error =>

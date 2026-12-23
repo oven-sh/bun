@@ -256,7 +256,7 @@ function setAwaited(signal, isAwaited) {
   if (!signals.length) awaitedSignals.delete(time);
 }
 HOST["AbortSignal.timeout"] = function timeout(delay) {
-  if (($runtimeOnly(), typeof delay !== "number" || !(delay >= 0 && delay < 2 ** 31)))
+  if (($runtimeOnly(), typeof delay !== "number" || !(delay >= 0 && delay < 2 ** 31)) || graphOf($c_dyn_context()))
     return forward(timeout, this, delay);
   const [signal, time] = [newSignal(false, undefined), dueIn($max(delay | 0, 1)) - lostTime];
   [signal.$$deadline, signal.$$timeoutContext, signal.$$isAwaited] = [time, $c_dyn_context(), false];

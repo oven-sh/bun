@@ -272,6 +272,7 @@ class MessageChannel {
     [first.other, second.other] = [second, first];
     (stateOf(this.#port1).adopt(first), stateOf(this.#port2).adopt(second));
     $prelude.crossesAs(this, makeRealChannel);
+    if ($isInModuleGraph()) stateOf(this.#port1).move();
   }
   get port1() {
     return this.#port1;

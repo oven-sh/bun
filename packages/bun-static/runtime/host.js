@@ -793,6 +793,8 @@ function serve(request, values) {
       return void environments.delete(o);
     case Op.VARIABLE:
       return environments.get(o)(name, values.length > 2, value);
+    case Op.CHANGED_VARIABLE:
+      return takeVariable(textOnly(o), name);
     case Op.NOW:
       return $c_sys_clock(1);
     case Op.FAIL:
@@ -1098,9 +1100,21 @@ function inspect(subject, request, name, a, b) {
 
 const DAY = 86400000;
 const DATE_FIELDS = ["FullYear", "Month", "Date", "Hours", "Minutes", "Seconds", "Milliseconds", "Day"];
+let hasTakenZone = false;
 const hasOtherZone = () =>
+  hasTakenZone ||
   (__mentions.timeZone && engineLeads) ||
   ((__mentions.timeZone || __mentions.loadsEnvironment) && !!environment && environment.TZ !== firstZone());
+/** One that the engine has set or deleted in its process.env. */
+function takeVariable(name, value) {
+  "use shared";
+  "use rare";
+  if (name === "TZ") hasTakenZone = true;
+  putVariable(name, value === undefined ? value : textOnly(value));
+}
+function putVariable(name, value) {
+  value === undefined ? delete readEnvironment()[name] : $define(readEnvironment(), name, value);
+}
 let zoneVariable;
 function firstZone() {
   "use shared";
@@ -1316,11 +1330,21 @@ globalThis.Date = Object.defineProperties(Date, {
   ),
 });
 
+/** The iterator and its `next` are read before a constructor runs. */
+function startedIteration(items) {
+  const key = items[Symbol.asyncIterator] != null ? Symbol.asyncIterator : Symbol.iterator;
+  const iterator = items[key]();
+  const { next } = iterator;
+  const close = () => (iterator.return == null ? {} : iterator.return());
+  return { __proto__: null, [key]: () => ({ next: () => $call(next, iterator), return: close }) };
+}
 async function collectAsync(C, items, f, self) {
   if (f !== undefined) $callable(f, "Array.fromAsync requires that the second argument, when provided, be a function");
   const iterates = (items[Symbol.asyncIterator] ?? items[Symbol.iterator]) != null;
   const length = iterates ? 0 : arrayLength(lengthOfAny(items));
-  const other = __open && C !== Array && $c_dyn_is_constructor(C) && (iterates ? new C() : new C(length));
+  const isOther = __open && C !== Array && $c_dyn_is_constructor(C);
+  if (isOther && iterates) items = startedIteration(items);
+  const other = isOther && (iterates ? new C() : new C(length));
   const out = [];
   if (iterates)
     for await (const item of items) {

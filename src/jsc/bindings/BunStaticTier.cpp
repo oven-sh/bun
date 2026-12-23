@@ -17,10 +17,13 @@
 #include "JS2Native.h"
 #include "JSNextTickQueue.h"
 #include "NodeAsyncHooks.h"
+#include "CallSite.h"
 #include "ZeroStack.h"
 #include <bitset>
 #include <wtf/HashCountedSet.h>
+#include <wtf/Bag.h>
 #include <wtf/Box.h>
+#include <wtf/Deque.h>
 #include <JavaScriptCore/AOTImage.h>
 #include <JavaScriptCore/AOTObject.h>
 #include <JavaScriptCore/AOTStaticCode.h>
@@ -117,6 +120,7 @@ extern "C" char __start_static_tier_bss[], __stop_static_tier_bss[], __start_sta
 extern "C" char __start_static_tier_checked_bss[], __stop_static_tier_checked_bss[], __start_static_tier_checked_data[], __stop_static_tier_checked_data[];
 extern "C" size_t Bun__process_dlopen_count;
 extern "C" void Bun__ageNextTickQueue();
+extern "C" uint64_t Bun__Timer__reserveId(uint64_t least);
 extern "C" void Bun__showLoadedModulesToStaticTier(JSC::JSGlobalObject*);
 extern "C" JSC::EncodedJSValue Bun__StaticTier__askPlugins(JSC::JSGlobalObject*, const BunString* name, const BunString* importer, int32_t kind);
 extern "C" size_t Bun__StaticCodec__compress(const std::pair<char*, size_t>& input, std::pair<char*, size_t>&& output);
@@ -200,8 +204,24 @@ static thread_local JSC::JSValue (*likenessOf)(JSC::JSObject*);
 static thread_local JSC::JSValue (*readerOf)(JSC::JSObject*, uint32_t);
 static JSC::JSValue (*optionOf)(JSC::JSObject*, JSC::JSValue, JSC::JSValue);
 static bool (*isOrdinary)(JSC::JSObject*);
+static bool (*isNamespace)(JSC::JSObject*);
 // Only an open program has this.
 static void (*noteSource)();
+static void (*noteDisposal)();
+static bool hasGraphs;
+static bool (*passTimer)(JSC::CallFrame*, WTF::ASCIILiteral, JSC::EncodedJSValue*);
+// For a call of engine.js in the middle of other code, which may be about to read RegExp.$1.
+struct KeepLastMatch {
+    JSC::JSGlobalObject* realm;
+    JSC::RegExpCachedResult match { realm->regExpGlobalData().cachedResult() };
+    ~KeepLastMatch()
+    {
+        realm->regExpGlobalData().cachedResult() = match;
+        realm->vm().writeBarrier(realm);
+    }
+};
+static void (*noteModule)(JSC::JSValue, const WTF::String&);
+static void (*noteStore)(JSC::JSObject*, const JSC::PropertyName&);
 // The same goes for "observe" of engine.js.
 static JSC::JSObject* observer;
 
@@ -299,7 +319,7 @@ template<auto target> static NEVER_INLINE decltype(target) addressInRuntime()
     decltype(target) volatile address = target;
     return address;
 }
-#define RUNTIME_ENTRIES(X) X(start) X(new_binding) X(expect_realms) X(anchor_wrapper) X(lasting_wasm_buffer) X(with_static_frames) X(handler_of) X(native_hooks) X(is_pristine) X(has_likeness) X(peek_member)
+#define RUNTIME_ENTRIES(X) X(start) X(new_binding) X(expect_realms) X(anchor_wrapper) X(lasting_wasm_buffer) X(with_static_frames) X(add_static_sites) X(note_capture) X(handler_of) X(native_hooks) X(is_pristine) X(has_likeness) X(peek_member)
 static constexpr struct CheckedEntries {
 #define X(name) decltype(&Checked::name) name = Checked::name;
     RUNTIME_ENTRIES(X)
@@ -494,14 +514,21 @@ extern "C" void Bun__StaticTier__noteSource()
         noteSource();
 }
 
-extern "C" void Bun__StaticTier__observe(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue object, const WTF::String& name, JSC::EncodedJSValue value)
+extern "C" void Bun__StaticTier__noteStore(JSC::JSObject* object, const JSC::PropertyName& key)
+{
+    if (likenessOf && noteStore)
+        noteStore(object, key);
+}
+
+extern "C" void Bun__StaticTier__observe(JSC::JSGlobalObject* globalObject, const WTF::String& name, JSC::EncodedJSValue module, bool isNested)
 {
     if (!likenessOf || !observer || observer->globalObject() != globalObject)
         return;
     JSC::MarkedArgumentBuffer args;
-    args.append(JSC::JSValue::decode(object));
     args.append(JSC::jsString(globalObject->vm(), name));
-    args.append(JSC::JSValue::decode(value));
+    args.append(JSC::JSValue::decode(module));
+    args.append(JSC::jsBoolean(isNested));
+    KeepLastMatch kept { globalObject };
     JSC::call(globalObject, observer, JSC::getCallData(observer), JSC::jsUndefined(), args);
 }
 
@@ -538,6 +565,47 @@ extern "C" void Bun__StaticTier__addFrames(JSC::JSObject* error, WTF::String* st
         *stack = OF_RUNTIME(with_static_frames)(error, *stack, count);
 }
 
+extern "C" void Bun__StaticTier__addCallSites(JSC::JSObject* error, JSC::MarkedArgumentBuffer* sites)
+{
+    if (likenessOf)
+        OF_RUNTIME(add_static_sites)(error, *sites);
+}
+
+extern "C" void Bun__StaticTier__noteCapture(JSC::JSObject* error)
+{
+    if (likenessOf)
+        OF_RUNTIME(note_capture)(error);
+}
+
+extern "C" void Bun__StaticTier__noteModule(JSC::EncodedJSValue module, const WTF::String& name)
+{
+    if (likenessOf && noteModule)
+        noteModule(JSC::JSValue::decode(module), name);
+}
+
+extern "C" void Bun__StaticTier__noteImport(const WTF::String& key)
+{
+    if (likenessOf && noteModule && key.startsWith("node:"_s))
+        noteModule(JSC::jsNull(), key);
+}
+
+extern "C" void Bun__StaticTier__noteGraph()
+{
+    if (likenessOf)
+        hasGraphs = true;
+}
+
+extern "C" bool Bun__StaticTier__passTimer(JSC::CallFrame* frame, WTF::ASCIILiteral name, JSC::EncodedJSValue* result)
+{
+    return likenessOf && passTimer && passTimer(frame, name, result);
+}
+
+extern "C" void Bun__StaticTier__noteDisposal()
+{
+    if (likenessOf && noteDisposal)
+        noteDisposal();
+}
+
 extern "C" JSC::EncodedJSValue Bun__StaticTier__optionOf(JSC::JSObject* wrapper, JSC::EncodedJSValue key, JSC::EncodedJSValue receiver)
 {
     return JSC::JSValue::encode(optionOf(wrapper, JSC::JSValue::decode(key), JSC::JSValue::decode(receiver)));
@@ -551,6 +619,11 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__ownOrPrototype(JSC::JSGlobalObje
 extern "C" bool Bun__StaticTier__isOrdinary(JSC::JSObject* wrapper)
 {
     return isOrdinary(wrapper);
+}
+
+extern "C" bool Bun__StaticTier__isNamespace(JSC::JSObject* object)
+{
+    return Bun__StaticTier__isWrapper(JSC::JSValue::encode(object)) && isNamespace(object);
 }
 
 extern "C" bool Bun__StaticTier__hasLikeness(JSC::EncodedJSValue value)
@@ -760,13 +833,15 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__optionOf(JSC::JSObject*, JSC::En
 extern "C" JSC::EncodedJSValue Bun__StaticTier__ownOrPrototype(JSC::JSGlobalObject*, JSC::JSObject*, const JSC::PropertyName&) { return 0; }
 extern "C" bool Bun__StaticTier__isOrdinary(JSC::JSObject*) { return true; }
 extern "C" JSC::EncodedJSValue Bun__StaticTier__readerOf(JSC::EncodedJSValue, uint32_t) { return JSC::encodedJSUndefined(); }
+extern "C" bool Bun__StaticTier__isNamespace(JSC::JSObject*) { return false; }
 extern "C" bool Bun__StaticTier__hasLikeness(JSC::EncodedJSValue) { return false; }
 extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue) { return false; }
 extern "C" bool Bun__StaticTier__isPristine(JSC::EncodedJSValue) { return false; }
 extern "C" void Bun__StaticTier__expectRealms(bool) {}
 extern "C" void Bun__StaticTier__noteSource() {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__hooks() { return 0; }
-extern "C" void Bun__StaticTier__observe(JSC::JSGlobalObject*, JSC::EncodedJSValue, const WTF::String&, JSC::EncodedJSValue) {}
+extern "C" void Bun__StaticTier__noteStore(JSC::JSObject*, const JSC::PropertyName&) {}
+extern "C" void Bun__StaticTier__observe(JSC::JSGlobalObject*, const WTF::String&, JSC::EncodedJSValue, bool) {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__peek(JSC::JSObject*, JSC::EncodedJSValue) { return 0; }
 extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue) {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__lastingWasmBuffer(JSC::ArrayBuffer*) { return {}; }
@@ -790,6 +865,13 @@ extern "C" bool Bun__StaticTier__isRunning() { return false; }
 extern "C" bool Bun__StaticTier__wasKeptWaiting(int, double) { return false; }
 extern "C" bool Bun__StaticTier__hasFrames() { return false; }
 extern "C" void Bun__StaticTier__addFrames(JSC::JSObject*, WTF::String*, unsigned) {}
+extern "C" void Bun__StaticTier__addCallSites(JSC::JSObject*, JSC::MarkedArgumentBuffer*) {}
+extern "C" void Bun__StaticTier__noteCapture(JSC::JSObject*) {}
+extern "C" void Bun__StaticTier__noteDisposal() {}
+extern "C" void Bun__StaticTier__noteGraph() {}
+extern "C" bool Bun__StaticTier__passTimer(JSC::CallFrame*, WTF::ASCIILiteral, JSC::EncodedJSValue*) { return false; }
+extern "C" void Bun__StaticTier__noteModule(JSC::EncodedJSValue, const WTF::String&) {}
+extern "C" void Bun__StaticTier__noteImport(const WTF::String&) {}
 extern "C" const char* Bun__StaticTier__workingDirectory() { return nullptr; }
 extern "C" void Bun__StaticTier__runEmbedded(int, char**, bool) {}
 extern "C" void Bun__StaticTier__runBeforeInitializers(int, char**) {}

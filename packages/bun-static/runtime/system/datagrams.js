@@ -272,7 +272,7 @@ function nameOf(fd, ofPeer) {
 }
 
 function udpSocket(options) {
-  const config = configOf(options);
+  const config = $isInModuleGraph() ? undefined : configOf(options);
   const fd = config && $sys.udpOpen(config.hostname, config.port, config.flags);
   if (fd < 0) {
     const [code, address] = [errnoName(fd), config.hostname];

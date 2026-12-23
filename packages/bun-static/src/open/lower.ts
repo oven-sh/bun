@@ -372,7 +372,13 @@ export class OpenLowering extends Lowering {
       return (this.checkReady(id), this.#store(id.v, captureKey(id.v), value));
     if (id.v) return super.write(id, value);
     if (!this.fn.isSloppy) this.read(id);
-    return this.emit("set", [this.const(this.snapshot.realm), this.const(id.name), value]);
+    return this.emit("set", [this.#holderOfGlobal(id.name), this.const(id.name), value]);
+  }
+  #holderOfGlobal(name: string) {
+    const { snapshot } = this;
+    return snapshot.runsScripts && !snapshot.hasGlobal(name)
+      ? this.helper("holderOfGlobal", this.const(name))
+      : this.const(snapshot.realm);
   }
   override parameters(args: Args, named?: Reg[]) {
     this.#stopIfAsked();
@@ -400,7 +406,9 @@ export class OpenLowering extends Lowering {
   override typeofOperand(n: Node): Reg {
     const { snapshot } = this;
     if (!this.#isGlobalProperty(n) || n.name === "require" || snapshot.hasGlobal(n.name)) return this.expr(n);
-    return snapshot.seesGlobalObject ? this.get(this.const(snapshot.realm), this.const(n.name)) : this.const(undefined);
+    return snapshot.seesGlobalObject
+      ? this.get(this.#holderOfGlobal(n.name), this.const(n.name))
+      : this.const(undefined);
   }
   /** Of a class or a literal that the build has made. */
   #impliedConstant(v: Var) {

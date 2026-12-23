@@ -90,6 +90,7 @@ __native(
 const PUBLIC_ANNOTATIONS = { region: __annotations.region, noHeap: __annotations.noHeap };
 Object.assign(__annotations, {
   twin: (o, module, path) => void (markTwin(o, module, path), twins.push(o)),
+  own: (name, module) => void (OWN_MODULES[name] = module),
   realm: () => globalThis,
   symbol: symbolOfModule,
   engineModule: name => ($runtimeOnly(), engine("module", name)),

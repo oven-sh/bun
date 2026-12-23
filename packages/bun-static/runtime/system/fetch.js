@@ -30,7 +30,7 @@ function isWatched(more = "") {
   const { env } = process;
   // Bun reads neither a replaced process.env nor what that inherits.
   if (env !== $firstEnv || Object.getPrototypeOf(env) !== Object.prototype || $prelude.isPolluted()) return true;
-  if ($prelude.isInGraph()) return true;
+  if ($isInModuleGraph()) return true;
   hasOptions ??= $hasEngineOptions() || mayWaitForTrust(env) || VARIABLES.some(name => $sys.startupVariable(name));
   if (hasOptions || VARIABLES.some(name => env[name])) return true;
   const channels = $prelude.engineLeads() && $prelude.knownModule(["diagnostics", "channel"].join("_"));

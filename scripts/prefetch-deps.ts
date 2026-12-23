@@ -29,6 +29,7 @@ import { resolveConfig, type Config, type PartialConfig } from "./build/config.t
 import { resolveToolchain } from "./build/configure.ts";
 import { allDeps } from "./build/deps/index.ts";
 import {
+  HttpStatusError,
   downloadRetry,
   downloadWithRetry,
   extractTarGz,
@@ -174,7 +175,7 @@ async function fetchOne(item: Item): Promise<void> {
       // else (CDN outage, TLS, disk write) means a real failure that would
       // leave the cache silently incomplete; fail loud so the bake operator
       // sees it instead of shipping an empty image.
-      if (err instanceof Error && /\bHTTP 404\b/.test(err.message)) {
+      if (err instanceof HttpStatusError && err.status === 404) {
         console.log(`  (skip — no artifact at ${item.url})`);
         missing++;
         return;

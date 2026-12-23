@@ -141,7 +141,7 @@ async function init(): Promise<Lambda> {
   try {
     file = await import(filePath);
   } catch (cause) {
-    if (cause instanceof Error && cause.message.startsWith("Cannot find module")) {
+    if (cause instanceof ResolveMessage && cause.code === "ERR_MODULE_NOT_FOUND" && cause.specifier === filePath) {
       return throwError("FileDoesNotExist", `Did not find a file named '${fileName}'`);
     }
     return throwError("InitError", cause);

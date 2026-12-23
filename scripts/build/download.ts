@@ -162,6 +162,15 @@ export const downloadRetry: RetryPolicy = {
   backoffMs: attempt => Math.min(1000 * 2 ** (attempt - 1), 30_000),
 };
 
+export class HttpStatusError extends BuildError {
+  readonly status: number;
+
+  constructor(url: string, { status, statusText }: Response) {
+    super(`HTTP ${status} ${statusText} for ${url}`);
+    this.status = status;
+  }
+}
+
 /**
  * Download a URL to a file with retry. Atomic: temp file → rename on success.
  *
@@ -210,7 +219,7 @@ export async function downloadWithRetry(
     try {
       const res = await fetch(url, { headers: { "User-Agent": "bun-build-system" } });
       if (!res.ok || res.body === null) {
-        lastError = new BuildError(`HTTP ${res.status} ${res.statusText} for ${url}`);
+        lastError = new HttpStatusError(url, res);
         // 4xx is deterministic (bad URL, missing artifact) and won't succeed
         // on retry, except 408/429, which are the server asking for exactly
         // that. Loop on those, 5xx, and network errors.
@@ -243,7 +252,7 @@ export async function downloadWithRetry(
 
   // 4xx or a wrong sha256: throw that error directly — wrapping it in "after N attempts"
   // is misleading (we only made one), and callers (prefetch-deps.ts) need to
-  // distinguish 404 from transient failures by message.
+  // distinguish 404 from transient failures.
   if (permanent) throw lastError;
 
   throw new BuildError(`Failed to download after ${maxAttempts} attempts: ${url}`, {
@@ -424,7 +433,7 @@ export async function extractZip(zipPath: string, dest: string): Promise<void> {
 function prebuiltDownloadError(name: string, url: string, cause: unknown): Error {
   const message = cause instanceof Error ? cause.message : String(cause);
   // 404 only: a 403/429 is GitHub rate-limiting us, not a deleted release.
-  const missing = message.includes("HTTP 404");
+  const missing = cause instanceof HttpStatusError && cause.status === 404;
   if (name === "WebKit" && missing && url.includes("/autobuild-preview-pr-")) {
     return new BuildError(`WebKit preview release is gone: ${message}`, {
       cause,

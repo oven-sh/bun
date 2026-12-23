@@ -697,7 +697,7 @@ describe("workload groups", () => {
     );
     expect({ results, failures }).toEqual({
       results: [0, 10, undefined, 30],
-      failures: [{ name: "run 2", message: "run 2 broke" }],
+      failures: [{ name: "run 2", error: new Error("run 2 broke") }],
     });
   });
 

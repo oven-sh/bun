@@ -108,7 +108,28 @@ export interface FoundTool {
  */
 interface Rejection {
   path: string;
-  reason: string;
+  found: { version: string } | NoVersion;
+}
+
+type NoVersion =
+  | { failure: "missing" | "unknown" }
+  | { failure: "spawn"; error: Error }
+  | { failure: "exited"; status: number | null; output: string }
+  | { failure: "unparsed"; output: string };
+
+function describeNoVersion(result: NoVersion): string {
+  switch (result.failure) {
+    case "missing":
+      return "missing";
+    case "unknown":
+      return "of no known version";
+    case "spawn":
+      return `spawn failed: ${result.error.message}`;
+    case "exited":
+      return `exited ${result.status}: ${result.output || "(no output)"}`;
+    case "unparsed":
+      return `no X.Y.Z in output: ${result.output || "(empty)"}`;
+  }
 }
 
 /**
@@ -147,7 +168,7 @@ export function checkImageTools(toolchain: {
   cmake: string | undefined;
   clangVersion: string | undefined;
 }): void {
-  const tools: [name: string, expected: string, actual: { version: string } | { reason: string }][] = [
+  const tools: [name: string, expected: string, actual: { version: string } | NoVersion][] = [
     ["bun", pins.bun.version, getToolVersion(toolchain.bun, "--version")],
     // CI runs the build with the image's node.
     ["node", pins.nodejs.version, { version: process.versions.node }],
@@ -158,18 +179,18 @@ export function checkImageTools(toolchain: {
     tools.push([
       "cmake",
       pins.cmake.version,
-      cmake === undefined ? { reason: "missing" } : getToolVersion(cmake, "--version"),
+      cmake === undefined ? { failure: "missing" } : getToolVersion(cmake, "--version"),
     ]);
   }
   // An explicit LLVM directory is its own pin (see toolchainOverride).
   if (toolchainOverride.llvm === undefined) {
     const version = toolchain.clangVersion;
-    tools.push(["clang", pins.llvm.version, version === undefined ? { reason: "of no known version" } : { version }]);
+    tools.push(["clang", pins.llvm.version, version === undefined ? { failure: "unknown" } : { version }]);
   }
   for (const [name, expected, actual] of tools) {
     if (!("version" in actual) || actual.version !== expected) {
       throw new BuildError(
-        `${name} is ${"version" in actual ? actual.version : actual.reason}, and scripts/build/ci-images/spec.ts pins ${expected}`,
+        `${name} is ${"version" in actual ? actual.version : describeNoVersion(actual)}, and scripts/build/ci-images/spec.ts pins ${expected}`,
         { hint: "This machine was not started from the image the spec describes." },
       );
     }
@@ -202,14 +223,10 @@ function isExecutable(p: string): boolean {
   }
 }
 
-/**
- * Get the version of a tool. Returns the parsed X.Y.Z, or a diagnostic
- * string describing why parsing failed (starts with a digit → version,
- * otherwise → failure reason for the rejection log).
- */
-function getToolVersion(exe: string, versionArg: string): { version: string } | { reason: string } {
+/** The parsed X.Y.Z. */
+function getToolVersion(exe: string, versionArg: string): { version: string } | NoVersion {
   const result = askVersion(exe, versionArg);
-  if ("reason" in result) return result;
+  if ("failure" in result) return result;
   // Some tools print their version to stderr instead of stdout. Check both.
   const version = parseVersion(result.stdout) ?? parseVersion(result.stderr);
   if (version !== undefined) return { version };
@@ -217,15 +234,15 @@ function getToolVersion(exe: string, versionArg: string): { version: string } | 
   // actionable instead of just "could not parse".
   const output = (result.stdout + result.stderr).trim().slice(0, 200);
   if (result.status !== 0) {
-    return { reason: `exited ${result.status}: ${output || "(no output)"}` };
+    return { failure: "exited", status: result.status, output };
   }
-  return { reason: `no X.Y.Z in output: ${output || "(empty)"}` };
+  return { failure: "unparsed", output };
 }
 
 function askVersion(
   exe: string,
   versionArg: string,
-): { stdout: string; stderr: string; status: number | null } | { reason: string } {
+): { stdout: string; stderr: string; status: number | null } | NoVersion {
   // stdio ignore on stdin: on Windows CI the parent's stdin can be a
   // handle that blocks the child's CRT init. --version never reads stdin.
   // 30s timeout: cold start of a large binary (clang is 100+ MB) through
@@ -236,7 +253,7 @@ function askVersion(
     stdio: ["ignore", "pipe", "pipe"],
   });
   if (result.error) {
-    return { reason: `spawn failed: ${result.error.message}` };
+    return { failure: "spawn", error: result.error };
   }
   return { stdout: result.stdout ?? "", stderr: result.stderr ?? "", status: result.status };
 }
@@ -285,7 +302,7 @@ export function toolIdentities(cfg: Config): [file: string, content: string][] {
 export function toolIdentity(exe: string): string {
   const result = askVersion(exe, "--version");
   const line =
-    "reason" in result
+    "failure" in result
       ? undefined
       : `${result.stdout}\n${result.stderr}`
           .split("\n")
@@ -293,7 +310,7 @@ export function toolIdentity(exe: string): string {
           .find(l => /\d+\.\d+/.test(l));
   if (line === undefined) {
     throw new BuildError(`Cannot tell which ${exe} this is`, {
-      hint: `\`${exe} --version\` ${"reason" in result ? result.reason : "printed no version"}`,
+      hint: `\`${exe} --version\` ${"failure" in result ? describeNoVersion(result) : "printed no version"}`,
     });
   }
   return line;
@@ -345,12 +362,8 @@ export function findTool(spec: ToolSpec): FoundTool | undefined {
 
       if (spec.version !== undefined) {
         const v = getToolVersion(full, versionArg);
-        if ("reason" in v) {
-          rejections.push({ path: full, reason: v.reason });
-          continue;
-        }
-        if (!satisfiesRange(v.version, spec.version)) {
-          rejections.push({ path: full, reason: `version ${v.version} does not satisfy ${spec.version}` });
+        if ("failure" in v || !satisfiesRange(v.version, spec.version)) {
+          rejections.push({ path: full, found: v });
           continue;
         }
         return { path: full, version: v.version };
@@ -366,7 +379,9 @@ export function findTool(spec: ToolSpec): FoundTool | undefined {
 
     let hint = spec.hint ?? "";
     if (rejections.length > 0) {
-      hint += (hint ? "\n" : "") + "Found but rejected:\n" + rejections.map(r => `  ${r.path}: ${r.reason}`).join("\n");
+      const why = ({ found }: Rejection) =>
+        "failure" in found ? describeNoVersion(found) : `version ${found.version} does not satisfy ${spec.version}`;
+      hint += (hint ? "\n" : "") + "Found but rejected:\n" + rejections.map(r => `  ${r.path}: ${why(r)}`).join("\n");
     }
     if (rejections.length === 0 && searchPaths.length > 0) {
       hint +=

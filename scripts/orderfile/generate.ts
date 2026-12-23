@@ -304,7 +304,7 @@ export function runCommandAsync(
       detached: !windows,
     });
 
-    let stopped: string | undefined;
+    let stopped: "timeout" | "abort" | undefined;
     let escalation: ReturnType<typeof setTimeout> | undefined;
     const signalGroup = (signal: NodeJS.Signals) => {
       try {
@@ -314,7 +314,7 @@ export function runCommandAsync(
         // Already gone.
       }
     };
-    const stop = (why: string) => {
+    const stop = (why: typeof stopped) => {
       if (stopped !== undefined) return;
       stopped = why;
       signalGroup("SIGTERM");
@@ -327,11 +327,8 @@ export function runCommandAsync(
     child.stdout.on("data", keep);
     child.stderr.on("data", keep);
 
-    const timer =
-      options.timeout === undefined
-        ? undefined
-        : setTimeout(() => stop(`timed out after ${options.timeout! / 1000} s`), options.timeout);
-    const abort = () => stop("stopped with the rest of its group");
+    const timer = options.timeout === undefined ? undefined : setTimeout(() => stop("timeout"), options.timeout);
+    const abort = () => stop("abort");
     options.signal?.addEventListener("abort", abort);
     const release = () => {
       clearTimeout(timer);
@@ -344,7 +341,9 @@ export function runCommandAsync(
     const settle = (status: number | null, signal: NodeJS.Signals | null) => {
       release();
       if (status === 0) resolve({ status, output });
-      else if (stopped !== undefined) reject(new Error(`${label}: ${stopped}\n${output}`));
+      else if (stopped === "timeout")
+        reject(new Error(`${label}: timed out after ${options.timeout! / 1000} s\n${output}`));
+      else if (stopped === "abort") reject(new Error(`${label}: stopped with the rest of its group\n${output}`));
       else if (signal) reject(new Error(`${label}: killed by ${signal}\n${output}`));
       else resolve({ status, output });
     };
@@ -916,7 +915,7 @@ export interface GroupPolicy {
 export interface GroupResult<T> {
   /** By index; `undefined` where the run failed. */
   results: (T | undefined)[];
-  failures: { name: string; message: string }[];
+  failures: { name: string; error: Error }[];
 }
 
 /**
@@ -950,7 +949,7 @@ export async function runGroup<T>(
         new Error(
           `the ${group} workloads did not finish in ${policy.timeoutMs / 1000} s ` +
             `(${finished} of ${names.length} had)` +
-            (failures.length ? `; the first failure:\n${failures[0]!.message}` : ""),
+            (failures.length ? `; the first failure:\n${failures[0]!.error.message}` : ""),
         ),
       ),
     policy.timeoutMs,
@@ -966,32 +965,34 @@ export async function runGroup<T>(
       const i = next++;
       const name = names[i]!;
       const required = policy.required.has(name);
-      let failure: string | undefined;
+      let failure: Error | undefined;
       for (let attempt = 1; attempt <= (required ? 2 : 1) && !controller.signal.aborted; attempt++) {
         try {
           results[i] = await run(i, controller.signal);
           // Said even though it passed: a required run that fails every other time is news.
-          if (failure !== undefined) console.warn(`warning: ${name} passed on its second try; the first:\n${failure}`);
+          if (failure) console.warn(`warning: ${name} passed on its second try; the first:\n${failure.message}`);
           failure = undefined;
           break;
         } catch (error) {
-          failure = (error as Error).message;
+          failure = error as Error;
         }
       }
       // A run the group stopped on its way out did not fail on its own account.
       if (controller.signal.aborted) return;
       finished++;
       if (failure === undefined) continue;
-      failures.push({ name, message: failure });
+      failures.push({ name, error: failure });
       if (required) {
         stop(
-          new Error(`${name} failed twice, and the ${group} workloads are not worth tracing without it:\n${failure}`),
+          new Error(
+            `${name} failed twice, and the ${group} workloads are not worth tracing without it:\n${failure.message}`,
+          ),
         );
       } else if (failures.length > policy.maxFailures) {
         stop(
           new Error(
             `${failures.length} of the ${names.length} ${group} workloads failed ` +
-              `(${failures.map(f => f.name).join(", ")}); the first:\n${failures[0]!.message}`,
+              `(${failures.map(f => f.name).join(", ")}); the first:\n${failures[0]!.error.message}`,
           ),
         );
       }
@@ -1213,7 +1214,7 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
           `warning: what only these ${step.group} workloads enter is missing from the order file: ` +
             failures.map(failure => failure.name).join(", "),
         );
-        for (const failure of failures) console.warn(failure.message);
+        for (const failure of failures) console.warn(failure.error.message);
       }
       // sameCode compared the group's executable with the profile byte for byte;
       // what only shows at run time (a load address the tracer got wrong) shows here.

@@ -508,7 +508,13 @@ function nodeClientTlsToNative(options) {
  */
 function tlsHandshakeError(
   verifyError:
-    | { code?: string; reason?: string; message?: string; $detail?: Record<"library" | "function" | "reason", string> }
+    | {
+        code?: string;
+        reason?: string;
+        message?: string;
+        /** A string on a WebSocket's error, which comes here if a listener throws it. */
+        $detail?: string | Record<"library" | "function" | "reason", string>;
+      }
     | null
     | undefined,
 ) {
@@ -524,7 +530,7 @@ function tlsHandshakeError(
     // ERR_SSL_<REASON> whatever the library:
     // https://github.com/nodejs/node/blob/v26.3.0/src/crypto/crypto_tls.cc#L876-L891
     const detail = verifyError!.$detail;
-    if (detail) {
+    if ($isObject(detail)) {
       err.library = detail.library;
       err.function = detail.function;
       err.reason = detail.reason;

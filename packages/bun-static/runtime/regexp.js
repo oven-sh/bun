@@ -728,6 +728,7 @@ const EMOJI_BY_KIND =
   "(?=[^]\\p{Emoji_Modifier})\\p{RGI_Emoji_Modifier_Sequence}|" +
   "(?=\\p{RI})\\p{RGI_Emoji_Flag_Sequence}|\\p{RGI_Emoji_Tag_Sequence}|" +
   "[\\p{Emoji_Presentation}--\\p{RI}]|[^\\0-~\\p{Emoji_Presentation}]\\ufe0f))";
+const EMOJI_START = "(?![\\0-~](?!\\ufe0f))\\p{Emoji}";
 /** In parts a pattern is dynamic. Without a type, its texts would have the methods that the program has given to strings. */
 const hasFlag = (pattern, flag) => textOnly(pattern.flags).includes(flag);
 function sourceForYarr(pattern) {
@@ -748,8 +749,7 @@ function sourceForYarr(pattern) {
     if (place < 0) continue;
     // Where no emoji starts, the class does without them.
     const others = set.slice(0, place) + "[]" + set.slice(place + EMOJI.length);
-    out +=
-      source.slice(from, start) + "(?:(?=" + EMOJI_BY_KIND + ")" + set + "|(?!" + EMOJI_BY_KIND + ")" + others + ")";
+    out += source.slice(from, start) + "(?:(?=" + EMOJI_START + ")" + set + "|(?!" + EMOJI_START + ")" + others + ")";
     from = at + 1;
   }
   return out + source.slice(from);

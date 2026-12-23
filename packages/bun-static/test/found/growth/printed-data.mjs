@@ -1,4 +1,4 @@
-// default, open
+// inferred, open
 import { inspect } from "node:util";
 
 const one = process.argv.length - 1;

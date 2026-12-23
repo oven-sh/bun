@@ -14,6 +14,7 @@ use crate::lockfile::tree;
 use crate::package_install;
 use crate::package_installer::{
     DeferredLinks, NodeModulesFolder, PackageInstaller, RootContents, TreeContext,
+    copy_folders_again,
 };
 use crate::package_manager::{self, WorkspaceFilter};
 use crate::package_manager_real::run_tasks::{Caller, run_tasks};
@@ -282,6 +283,8 @@ pub(crate) fn install_hoisted_packages(
                     .then(|| DeferredLinks::init(&this.lockfile)),
                 node_modules: NodeModulesFolder::default(),
                 root_contents,
+                refreshes_copy: false,
+                copied_from: None,
                 summary: &mut summary,
                 successfully_installed: IdSet::init_empty(pkg_len)?,
                 tree_ids_to_trees_the_id_depends_on,
@@ -350,7 +353,7 @@ pub(crate) fn install_hoisted_packages(
                 link_deferred(this, &mut installer, log_level)?;
             }
 
-            installer.node_modules.set_path(relative_path);
+            installer.set_tree_path(&this.lockfile, tree_id, relative_path);
             installer.node_modules.tree_id = tree_id;
             installer.set_inside_replaced_folder(&this.lockfile, tree_id);
             installer.set_outlived_root(&this.lockfile, tree_id, relative_path);
@@ -423,6 +426,7 @@ pub(crate) fn install_hoisted_packages(
         // need to make sure bins are linked before completing any remaining scripts.
         // this can happen if a package fails to download
         installer.link_remaining_bins(this);
+        installer.complete_copies_before_scripts(this, log_level);
         installer.complete_remaining_scripts(this, log_level);
 
         // .monotonic is okay because this value is only accessed on this thread.
@@ -431,6 +435,8 @@ pub(crate) fn install_hoisted_packages(
 
             this.sleep();
         }
+        let failed = copy_folders_again(&installer.summary.copied_folders);
+        installer.summary.fail += failed;
         installer.link_bins_after_scripts(this);
         // Bin linking reads `successfully_installed`, so move it into the summary only afterwards.
         installer.summary.successfully_installed =
@@ -441,5 +447,21 @@ pub(crate) fn install_hoisted_packages(
         }
     }
 
+    if packages_to_install.is_none() && log_level.is_verbose() {
+        warn_about_copied_links();
+    }
+
     Ok(summary)
+}
+
+fn warn_about_copied_links() {
+    let Some(file_system) = package_install::FILE_SYSTEM_WITHOUT_LINKS.get() else {
+        return;
+    };
+    bun_core::warn!(
+        "this file system ({}) supports neither symlinks nor junctions, so packages are copied instead of linked",
+        bun_core::fmt::escape_control_chars(file_system.as_bytes()),
+    );
+    bun_core::note!("run \"bun install\" again after changing a workspace or \"link:\" dependency");
+    Output::flush();
 }

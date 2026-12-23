@@ -458,15 +458,18 @@ pub struct FILE_FS_VOLUME_INFORMATION {
     pub VolumeLabel: [WCHAR; 1],
 }
 
-/// `FILE_FS_ATTRIBUTE_INFORMATION` (`ntifs.h`). `FileSystemName` is variable-length, like `VolumeLabel` above. Here it has room
-/// for the names of NTFS and ReFS.
+/// `FILE_FS_ATTRIBUTE_INFORMATION` (`ntifs.h`). `FileSystemName` is variable-length in the header;
+/// `FileSystemNameLength` is its full length in bytes, even where the buffer truncated it.
 #[repr(C)]
 pub struct FILE_FS_ATTRIBUTE_INFORMATION {
     pub FileSystemAttributes: ULONG,
     pub MaximumComponentNameLength: i32,
     pub FileSystemNameLength: ULONG,
-    pub FileSystemName: [WCHAR; 4],
+    pub FileSystemName: [WCHAR; 16],
 }
+
+/// In `FILE_FS_ATTRIBUTE_INFORMATION::FileSystemAttributes` (`winnt.h`).
+pub const FILE_SUPPORTS_REPARSE_POINTS: ULONG = 0x0000_0080;
 
 /// In `FILE_FS_DEVICE_INFORMATION::Characteristics` (`wdm.h`).
 pub const FILE_REMOTE_DEVICE: ULONG = 0x10;
@@ -488,7 +491,7 @@ const _: () = {
     assert!(core::mem::size_of::<FILE_FS_SIZE_INFORMATION>() == 24);
     assert!(core::mem::size_of::<FILE_FS_DEVICE_INFORMATION>() == 8);
     assert!(core::mem::size_of::<FILE_FS_VOLUME_INFORMATION>() == 24);
-    assert!(core::mem::size_of::<FILE_FS_ATTRIBUTE_INFORMATION>() == 20);
+    assert!(core::mem::size_of::<FILE_FS_ATTRIBUTE_INFORMATION>() == 44);
     assert!(core::mem::offset_of!(FILE_FS_VOLUME_INFORMATION, VolumeSerialNumber) == 8);
 };
 

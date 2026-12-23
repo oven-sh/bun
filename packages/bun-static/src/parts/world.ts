@@ -39,7 +39,7 @@ const FLOWS = `
 global
   %reject(_)                       keep a; r = undefined
   rejectPromise METHODS.fail(_, _) keep b; r = unknown
-  METHODS.adopt METHODS.mode stepsDirectly takeNothing nameFunction preparePrivate sealBuiltins leadsTo swapContext()  r = unknown
+  METHODS.adopt METHODS.mode stepsDirectly takeNothing nameFunction preparePrivate sealBuiltins leadsOf nextLead swapContext()  r = unknown
   iteratorResult(_)                r = a
   __later(_)                       a(undefined); r = k
   template(_, _)                   reshape a b; a.raw = b; r = a

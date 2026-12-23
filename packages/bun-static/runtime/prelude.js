@@ -2765,27 +2765,49 @@ const newPromise = () => new Promise(INTERNAL);
 const HAS_LEADS = !__inParts && __mentions.leads;
 /** Where slots have no types, a pending promise keeps it in that of its value. */
 const firstLead = promise => (__open ? promise.$$value : promise.$$lead);
-/** One that the engine waits for leads to itself. */
+/** One that the engine waits for leads to itself. The last lead of one that the loader watches is `leadMark`. */
 function noteLead(promise, next) {
   if (promise.$$state !== PENDING) return;
-  if (firstLead(promise) !== undefined) $push((promise.$$leads ??= []), next);
+  if (firstLead(promise) !== undefined) addLead(promise, next);
   else if (__open) promise.$$value = next;
   else promise.$$lead = next;
 }
-/** For the loader: whether the goal waits for a promise, as JavaScriptCore would find. Undefined if the trail is lost. */
-function leadsTo(first, goal) {
-  const found = [first];
-  let isLost = false;
-  for (let at = 0; at < found.length && at < 4096; at++) {
-    const promise = found[at];
-    if (promise === goal) return true;
-    if (!(promise instanceof Promise) || promise.$$state !== PENDING) continue;
+let leadMark;
+function addLead(promise, next) {
+  if (hasLeadMark(promise)) $push(jobs, announceLead);
+  $push((promise.$$leads ??= []), next);
+}
+function hasLeadMark(promise) {
+  const others = promise.$$leads;
+  return !!leadMark && (others ? others[others.length - 1] : firstLead(promise)) === leadMark;
+}
+const watchLeads = promise => void (hasLeadMark(promise) || noteLead(promise, (leadMark ??= newPromise())));
+function findLeads(first) {
+  const [found, seen] = [[], new Set()];
+  for (let at = 0, promise = first; promise; promise = found[at++]) {
+    if (promise.$$state !== PENDING) continue;
     const others = promise.$$leads;
-    for (let n = 0, next = firstLead(promise); next; next = others?.[n++])
-      if (next === promise) isLost = true;
-      else if (!found.includes(next)) $push(found, next);
+    for (let n = 0, next = firstLead(promise); next !== undefined; next = others?.[n++]) {
+      const lead = next === promise ? first : next;
+      if (lead !== leadMark && !seen.has(lead)) (seen.add(lead), $push(found, lead));
+    }
   }
-  return isLost ? undefined : false;
+  return found;
+}
+/** For the loader: the promises that wait for one, as JavaScriptCore would find. It is among them if the trail is lost. */
+function leadsOf(first, watches) {
+  const found = findLeads(first, watches);
+  for (let at = 0, promise = first; watches && promise; promise = found[at++])
+    if (promise.$$state === PENDING) watchLeads(promise);
+  return found;
+}
+let leadSignal;
+/** For the loader: it is fulfilled when something new waits for a promise that is watched. */
+const nextLead = () => (leadSignal ??= newPromise());
+function announceLead() {
+  const signal = leadSignal;
+  leadSignal = undefined;
+  if (signal) resolvePromise(signal, undefined);
 }
 /** For the loader, which runs the modules of an import() in none. */
 function swapContext(context) {

@@ -711,7 +711,8 @@ function sinkFunctions(scope: Scope) {
 /** A call by which the loader uses a function of the prelude. It does without that where the engine runs it. */
 export function loaderCall({ type, expression: call }: Node): Node | undefined {
   const holder = type === "ChainExpression" && call.callee?.object;
-  if (holder?.name === "__later" && !holder.v && /^(leadsTo|swapContext)$/.test(call.callee.property.name)) return call;
+  if (holder?.name === "__later" && !holder.v && /^(leadsOf|nextLead|swapContext)$/.test(call.callee.property.name))
+    return call;
 }
 /** The assignment in a call that `withNamespaces` has made of an import. */
 export const syncedImport = ({ callee, arguments: args }: Node) =>

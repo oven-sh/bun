@@ -68,6 +68,7 @@ evaluateText evaluator/entry.js open/host.js
 fieldsOfDescriptor open/objects.js open/system.js
 filled open/arrays.js prelude.js
 filteredSteps collections.js open/parts.js
+findLeads open/parts.js prelude.js
 finishPattern open/parts.js open/utilities.js
 finishTurn loop.js open/system.js
 firstNames open/objects.js prelude.js
@@ -142,7 +143,6 @@ kindOfBuffer open/host.js open/utilities.js
 lastExactStatus files.js open/parts.js
 laterSteps collections.js open/parts.js
 latestMatch open/parts.js regexp.js
-leadsTo open/parts.js prelude.js
 leastSweep host.js open/parts.js
 lengthOfAny open/arrays.js prelude.js
 lifted open/parts.js prelude.js
@@ -267,6 +267,7 @@ unusualView open/parts.js prelude.js
 valueOfStep collections.js open/parts.js
 waitsForScript open/events.js open/signals.js
 warnOfLeak node.js open/events.js open/system.js
+watchLeads open/parts.js prelude.js
 watchedEnvironment library.js open/host.js open/parts.js
 weakTargetOf host.js open/system.js
 wrap open/objects.js prelude.js

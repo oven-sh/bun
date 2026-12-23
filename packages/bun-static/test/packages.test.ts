@@ -444,6 +444,11 @@ agrees("the text of a function requires as it was written", {
   "main.mjs": `import f from "p/a.cjs"; console.log(new Function("require", "return " + f)(() => ({ sep: 1 }))(), f());`,
   "p/a.cjs": `module.exports = () => require("path").sep;`,
 });
+agrees("the text of a function keeps a require of its own", {
+  "main.mjs": `import { f } from "p/a.mjs"; import g from "p/b.cjs"; for (const h of [f, g]) console.log(new Function("return " + h)()());`,
+  "p/a.mjs": `export function f() { function __module(name) { return name; } return __module("a") + __module("b"); }`,
+  "p/b.cjs": `module.exports = () => 'var fs = __require("fs");';`,
+});
 
 // Cycles in a package without side effects
 
@@ -516,3 +521,68 @@ agrees("an import() waits for a referrer that was not pending yet", {
   "p/early.mjs": `import { load } from "./root.mjs"; load(); for (let n = 0; n < 1000; n++) await 0;`,
   "p/plugin.mjs": `import "./root.mjs"; console.log("plugin");`,
 });
+agrees("a require in a job keeps its context", {
+  "main.mjs": `import { AsyncLocalStorage } from "node:async_hooks"; import load from "p/load.cjs";
+  (globalThis.storage = new AsyncLocalStorage()).run(1, load);`,
+  "p/load.cjs": `module.exports = () => Promise.resolve().then(() => require("./a.cjs")).then(() => import("./a.cjs"));`,
+  "p/a.cjs": `module.exports = console.log(storage.getStore());`,
+});
+agrees(
+  "an import() in the handler of a server waits for the module that has started it",
+  {
+    "main.mjs": `import("p/core.mjs");`,
+    "p/core.mjs": `import { start } from "./start.mjs"; await new Promise(start); export const late = ["late"];`,
+    "p/start.mjs": `export async function start(goOn) {
+      const answer = async () => (await Bun.sleep(1), setImmediate(setImmediate, goOn), new Response((await import("./plugin.mjs")).text));
+      using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: answer });
+      console.log(await (await fetch(server.url)).text());
+    }`,
+    "p/plugin.mjs": `import { late } from "./core.mjs"; export const text = late[0];`,
+  },
+  [PARTS, SEALED],
+);
+
+// Bun finishes these if its files take long enough.
+
+const CYCLE = {
+  "main.mjs": `import("p/core.mjs").then(() => console.log("done"));`,
+  "p/start.mjs": `export const start = () => import("./plugin.mjs"), preload = () => void import("./above.mjs");`,
+  "p/plugin.mjs": `import "./core.mjs"; console.log("plugin");`,
+  "p/above.mjs": `import "./plugin.mjs";`,
+};
+const TURN = "await new Promise(resolve => setImmediate(resolve));";
+for (const [when, text] of Object.entries({
+  "in a later turn": `const loading = start(); ${TURN} await loading;`,
+  "step by step": `const a = start(); a.catch(() => {}); ${TURN} const b = Promise.all([a]); ${TURN} await (async () => b)();`,
+  "behind another import()": `preload(); ${TURN} await start();`,
+  "in many ways": `const loading = start(); await Promise.all(Array.from({ length: 5000 }, () => loading.then(() => 1)));`,
+}))
+  agrees(
+    `an import() does not wait for a module that awaits it ${when}`,
+    { ...CYCLE, "p/core.mjs": `import { preload, start } from "./start.mjs"; ${text}` },
+    EVERY_LOADER,
+    "plugin\ndone\n",
+  );
+agrees(
+  "a cycle is not entered by the wrong one of two import()s",
+  {
+    ...CYCLE,
+    "main.mjs": `Promise.all([import("p/above.mjs"), import("p/core.mjs")]).then(() => console.log("done"));`,
+    "p/core.mjs": `await import("./plugin.mjs");`,
+  },
+  [INFERRED, LINKED, SEALED],
+  "plugin\ndone\n",
+);
+agrees("a cycle that always waits for itself still does", {
+  ...CYCLE,
+  "main.mjs": `import("p/plugin.mjs").then(() => console.log("done"));`,
+  "p/core.mjs": `console.log("core"); await import("./plugin.mjs");`,
+});
+agrees(
+  "a deferred import() does not wait for a module that awaits it",
+  {
+    "main.mjs": `export const early = [1]; console.log((await import.defer("./plugin.mjs")).value);`,
+    "plugin.mjs": `import { early } from "./main.mjs"; await 0; export const value = early;`,
+  },
+  [LINKED],
+);

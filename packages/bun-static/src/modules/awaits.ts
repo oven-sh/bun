@@ -61,10 +61,10 @@ export function unitsReached(roots: Unit[], units: Unit[]) {
  * It may take some jobs until a module awaits the promise, so one that would wait for a module that began before it asks again.
  * A line with a word in capitals at its end is only for the programs that need it.
  */
-const EVALUATION = `var __State, __Asking, __Flattest, __UnderWay, __LastEnd;
+const EVALUATION = `var __State, __Asking, __Flattest;
 function __Word(n) { return (__Table.charCodeAt(2 * n) << 15) | __Table.charCodeAt(2 * n + 1); }
 function __(n, referrer, waiting) {
-  const stack = [], column = () => new Int32Array(COUNT);
+  const stack = [], column = () => new Int32Array(COUNT + 1);
   const s = (__State ??= { visits: 0, root: column().fill(-1), ancestor: column(), order: column(), pending: column(), parents: new Map(), waiters: new Map(), errors: new Map() });
   const gated = __Gated(s, referrer, waiting);
   const end = (__LastEnd = [0]); // LEADS
@@ -87,18 +87,6 @@ function __Gated(s, referrer, waiting) {
   if (referrer >= 0 && s.order[referrer] && s.root[referrer] === referrer) gated.add(referrer);
   return gated;
 }
-function __Waiting(promise, guessed) { // LEADS
-  const found = []; // LEADS
-  for (const [k, body] of __UnderWay) if (LATER.leadsTo?.(promise, body) ?? guessed.includes(k)) found.push(k); // LEADS
-  return found; // LEADS
-} // LEADS
-function __Meets(s, n, since, seen) { // LEADS
-  const root = s.root[n]; // LEADS
-  if (seen.has(n) || seen.has(root)) return false; // LEADS
-  if ((seen.add(n), root >= 0)) return s.order[root] > 0 && s.order[root] <= since; // LEADS
-  for (let at = __Word(n) + 1; at < __Word(n + 1); at++) if (__Meets(s, __Word(at), since, seen)) return true; // LEADS
-  return false; // LEADS
-} // LEADS
 function __Later(n, depth, referrer, waiting, scripts) {
   const outer = LATER.swapContext?.(void 0); // CONTEXTS
   const own = [], promise = __Load(n, depth, referrer, waiting, scripts, own);
@@ -108,17 +96,21 @@ function __Later(n, depth, referrer, waiting, scripts) {
 }
 async function __Load(n, depth, referrer, waiting, scripts, own) {
   if (referrer >= 0 && !__State?.order[referrer]) referrer = -1; // LEADS
-  const since = __LastEnd; // LEADS
+  const earlier = __LastEnd, number = (__Asked = (__Asked ?? 0) + 1), guessed = waiting; // LEADS
   if (__Asking >= 0) waiting.push(__Asking);
   if (depth >= __Flattest) await 0;
   await 0;
   if (__UnderWay?.size && __State.root[n] < 0) { // LEADS
-    if (since && __Meets(__State, n, since[0], __Gated(__State, referrer, __Waiting(own[0], waiting)))) // LEADS
+    if (earlier && __Meets(__State, n, earlier[0], __Gated(__State, referrer, __Waiting(own[0], guessed, false)))) // LEADS
       for (let job = 0; job < (waiting.length ? 256 : 32); job++) await 0; // LEADS
-    waiting = __Waiting(own[0], waiting); // LEADS
+    waiting = __Waiting(own[0], guessed, false); // LEADS
   } // LEADS
+  const races = __Asked > number || (__Arrived ?? 0) + 1 !== number, since = __State?.visits ?? 0; // LEADS
+  if (!(__Arrived > number)) __Arrived = number; // LEADS
   scripts?.();
-  await __(n, referrer, waiting);
+  const done = __(n, referrer, waiting);
+  __Watch(__State, { n: __State.root[n], promise: own[0], guessed, since, end: __State.visits, races }); // LEADS
+  await done;
 }
 async function __Turn(depth) {
   if (!(depth >= __Flattest)) __Flattest = depth;
@@ -151,7 +143,7 @@ function __Visit(s, n, stack, gated) {
 function __Run(s, n) {
   const promise = __Body(n);
   __Asking = -1;
-  if (promise) (__UnderWay ??= new Map()).set(n, promise); // LEADS
+  if (promise) (__UnderWay ??= new Set()).add(n), (__Bodies ??= new Map()).set(promise, n); // LEADS
   return promise?.then(() => __Fulfill(s, n), error => __Reject(s, n, error));
 }
 function __Settle(s, n) {
@@ -179,7 +171,64 @@ function __Fulfill(s, n) {
     } catch (error) {
       __Reject(s, k, error);
     }
-}`.replace(/\bnew (?=Map|Set|Int32Array)/g, "new globalThis.");
+}`;
+/** As `__waitingFor` and `__untie` of runtime/loader.js. The number behind the last module stands for those that are no longer waited for. */
+const LEADS = `
+var __UnderWay, __Bodies, __LastEnd, __Asked, __Arrived, __Watched, __Patience;
+function __Waiting(promise, guessed, watches) {
+  const leads = LATER.leadsOf?.(promise, watches), found = [];
+  if (watches) __Patience -= (leads?.length ?? 0) + 8;
+  if (leads) for (const lead of leads) if (__Bodies?.has(lead)) found.push(__Bodies.get(lead));
+  if (!leads || leads.includes(promise)) for (const k of guessed) if (__UnderWay?.has(k)) found.push(k);
+  return found;
+}
+function __Meets(s, n, since, seen) {
+  const root = s.root[n];
+  if (seen.has(n) || seen.has(root)) return false;
+  if ((seen.add(n), root >= 0)) return s.order[root] > 0 && s.order[root] <= since;
+  for (let at = __Word(n) + 1; at < __Word(n + 1); at++) if (__Meets(s, __Word(at), since, seen)) return true;
+  return false;
+}
+function __Watch(s, own) {
+  if (!s.order[own.n]) return;
+  if (own.end === own.since) own.guessed = [];
+  if (!__Watched) __Watched = new Set(), __Follow(s);
+  if (own.end > own.since || __Watched.size < 256) {
+    __Patience = __Watched.size ? __Patience + 1024 : 1 << 18;
+    __Watched.add(own);
+    __Add(s.waiters, own.n, () => void __Watched.delete(own));
+  }
+  __Untie(s, own);
+}
+async function __Follow(s) {
+  for (let next; (next = LATER.nextLead?.()); ) {
+    await next;
+    for (const own of __Watched) {
+      if (__Patience <= 0) break;
+      __Untie(s, own);
+    }
+  }
+}
+function __MightSkip({ order }, k, parent, isWaiting) {
+  for (const { since, end, races } of __Watched)
+    if (order[parent] > since && order[parent] <= end) return order[k] <= since || (races && isWaiting);
+  return false;
+}
+function __Untie(s, own) {
+  const waiting = __Waiting(own.promise, own.guessed, true);
+  if (!waiting.length) return;
+  const above = __Gated(s, -1, waiting), below = new Set([own.n]), freed = [];
+  for (const n of below) {
+    __Patience -= above.size;
+    for (const k of above) {
+      const parents = s.parents.get(k);
+      if (!parents?.includes(n)) continue;
+      if (!__MightSkip(s, k, n, waiting.includes(k))) below.add(k);
+      else while (parents.includes(n)) parents.splice(parents.indexOf(n), 1), freed.push(n);
+    }
+  }
+  if (freed.length) s.parents.set(COUNT, freed), __Fulfill(s, COUNT);
+}`;
 
 export class AwaitingModules {
   #wrappers: Set<string>;
@@ -270,7 +319,9 @@ export class AwaitingModules {
       LEADS: this.#requested.values().some(name => this.#imports.get(name)?.some(k => this.has(names[k]))),
       CONTEXTS: HAS_CONTEXTS.test(this.source),
     };
-    const text = EVALUATION.replace(/^(.*) \/\/ ([A-Z]+)\n/gm, (_, line, need) => (needs[need] ? line + "\n" : ""));
+    const text = (EVALUATION + (needs.LEADS ? LEADS : ""))
+      .replace(/\bnew (?=Map|Set|Int32Array)/g, "new globalThis.")
+      .replace(/^(.*) \/\/ ([A-Z]+)\n/gm, (_, line, need) => (needs[need] ? line + "\n" : ""));
     return `${text.replaceAll("__", stem).replaceAll("LATER", "__later").replaceAll("COUNT", `${names.length}`)}
 var ${stem}Table = "${table.join("")}";
 function ${stem}Body(${stem}Number) {\n  switch (${stem}Number) {\n${cases.join("")}  }\n}\n`;

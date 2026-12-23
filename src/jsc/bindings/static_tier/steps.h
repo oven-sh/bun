@@ -647,8 +647,14 @@ RARE void squeeze_rejection_contexts(void) {
 static void subscribe(V promise, V reaction) {
   if (is_vacant(promise)) return subscribe_to_vacant<queue_job>(promise, reaction);
   FIELD(promise, PROMISE_IS_HANDLED) = 3;
-  if (V others = FIELD(promise, PROMISE_REACTION))
-    return (void)(has_several_reactions(promise) ? part_push(others, reaction) : set_field(promise, PROMISE_REACTION, array_of(others, reaction)));
+  if (V others = FIELD(promise, PROMISE_REACTION)) {
+    // As "addReaction" of the prelude.
+    B has_several = has_several_reactions(promise);
+    if (LIKELY((has_several ? +ELEMENT(others, LEN(others) - 1) : others) != parts.helpers[LEAD_MARK]))
+      return (void)(has_several ? part_push(others, reaction) : set_field(promise, PROMISE_REACTION, array_of(others, reaction)));
+    has_several ? (void)(ELEMENT(others, LEN(others) - 1) = reaction) : (void)set_field(promise, PROMISE_REACTION, reaction);
+    return queue_job(parts.helpers[ANNOUNCE_LEAD]);
+  }
   for (P list = R_P(parts.rejections); LEN(list) && FIELD(+ELEMENT(list, LEN(list) - 1), PROMISE_IS_HANDLED) != 2;) ELEMENT(list, --LEN(list)) = 0;
   for (P list = R_P(parts.rejection_contexts); LEN(list) && FIELD(+ELEMENT(list, LEN(list) - 2), PROMISE_IS_HANDLED) == 3; LEN(list) -= 2)
     ELEMENT(list, LEN(list) - 1) = 0, ELEMENT(list, LEN(list) - 2) = 0;
@@ -1027,12 +1033,13 @@ static V dyn_awaits(V o, u64 limit) {
   }
   return P_V(out);
 }
-// For "leadsTo" of the prelude: 1 if the goal waits for that promise, 0 if not, and -1 if a reaction does not tell what it settles.
-static i64 dyn_leads_to(V first, V goal) {
-  WTF::Vector<V> sinks { first };
+// The promises that wait for one. That is among them if a reaction does not tell what it settles.
+static WTF::Vector<V> leads_of(V first) {
+  WTF::Vector<V> sinks { first }, found;
+  HashSet<V> seen { first };
   auto is_closure = [](V f) { return has_tag(f, FUNCTION_TAG, FUNCTION_TAG); };
   auto is_promise = [](V v) { return has_tag(v, OBJECT_TAG, OBJECT_TAG) && begins_like(v, shapes.promise); };
-  auto add = [&](V sink) { return sink && (sinks.appendIfNotContains(sink), true); };
+  auto add = [&](V sink) { return V_is_ref(sink) && (!seen.add(sink).isNewEntry || (sinks.append(sink), true)); };
   // The prelude's reactions capture the next promise. Its Promise.all has that behind a handler, which is not itself a resolver.
   auto add_captured = [&](this auto&& again, V f, V promise, B is_handler, u32 depth) -> B {
     if (!is_closure(f)) return f != promise && is_promise(f) && add(f);
@@ -1044,9 +1051,9 @@ static i64 dyn_leads_to(V first, V goal) {
     return has_any;
   };
   B is_lost = false;
-  for (u32 at = 0; at < sinks.size() && at < 4096; at++) {
+  for (u32 at = 0; at < sinks.size(); at++) {
     V sink = sinks[at];
-    if (sink == goal) return 1;
+    if (at && is_promise(sink)) found.append(sink);
     if (is_closure(sink) && INFO(sink)->captures > FRAME_PROMISE) add(CAPTURE(sink, FRAME_PROMISE));
     V all = is_promise(sink) ? +FIELD(sink, PROMISE_REACTION) : 0;
     for (u32 n = 0; all && n < (has_several_reactions(sink) ? LEN(all) : 1); n++) {
@@ -1054,11 +1061,18 @@ static i64 dyn_leads_to(V first, V goal) {
       u64 info = is_closure(f) ? (u64)INFO(f) : 0;
       if (info == parts.reaction) add(CAPTURE(f, REACTION_NEXT)), add_captured(CAPTURE(f, REACTION_TO_VALUE), sink, true, 2);
       else if (info == parts.follower || info == parts.unwrapper) add(CAPTURE(f, 0));
-      else if (info != parts.arrival) is_lost |= !add_captured(f, sink, false, 4);
+      else if (info != parts.arrival) is_lost |= f != parts.helpers[LEAD_MARK] && !add_captured(f, sink, false, 4);
       else if (V_i64(GATHERED(CAPTURE(f, 0), GATHERED_KIND)) <= GATHERS_OUTCOMES) add(GATHERED(CAPTURE(f, 0), GATHERED_PROMISE));
     }
   }
-  return -(i64)is_lost;
+  if (is_lost) found.append(first);
+  return found;
+}
+// Cells may move while the list is made, so it looks twice.
+static V dyn_leads(V first) {
+  V out = P_V(dyn_array(leads_of(first).size()));
+  for (V promise : leads_of(first)) part_push(out, promise);
+  return out;
 }
 
 // Async generators, while they have one request at a time.

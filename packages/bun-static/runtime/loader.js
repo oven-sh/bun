@@ -277,8 +277,8 @@ async function __loadInSteps(n, gated, own) {
   const outcome = __loadRoot(n, () => __isSync && __evaluate(n, gated));
   await __whenLoaded(outcome);
   __outcomeOf(outcome);
-  if (LEADS && __isInDoubt(n, own, gated)) for (let job = 0; job < 256; job++) await 0;
-  __evaluate(n, LEADS && __modules[n].status < EVALUATING ? __gatedBy(own, gated) : gated);
+  if (LEADS && __isInDoubt(own)) for (let job = 0; job < 256; job++) await 0;
+  LEADS ? __evaluateFor(own) : __evaluate(n, gated);
   await (AWAITS ? __completion(n) : 0);
   for (let job = 0; job < 2; job++) await 0;
 }
@@ -324,32 +324,112 @@ function __run(m) {
   m.run = undefined;
   if (run) run();
 }
-/** The promises of the bodies that are under way. */
-var __underWay = new Map();
-var __noteBody = (m, promise) => (__underWay.set(m, promise), promise);
-/** An import() waits neither for a referrer that was pending, which is listed first, nor for the modules that wait for it. The others listed only seem to. */
-function __gatedBy({ promise, wasPending }, listed) {
-  const gated = [];
-  for (const [m, body] of __underWay) {
-    const waits = __later.leadsTo?.(promise, body);
-    const n = waits === false ? -1 : __modules.indexOf(m);
-    if (waits ?? listed.includes(n, 1)) gated.push(n);
-  }
-  for (const n of gated) for (const k of __modules[n].parents) if (!gated.includes(k)) gated.push(k);
-  if (wasPending && __modules[listed[0]].root === listed[0]) gated.push(listed[0]);
-  return gated;
+/** The modules that have begun to await, by the promises of their bodies. */
+var __bodies = new Map();
+var __noteBody = (m, promise) => (__bodies.set(promise, __modules.indexOf(m)), promise);
+var __isUnderWay = n => __modules[n].order > 0 && !__modules[n].pending;
+/** How many import()s have been called, and the number of the latest that got to its modules. */
+var __asked = 0;
+var __arrived = 0;
+/** The referrer is listed first, and then the modules that seem to wait for the import(). */
+function __newRequest(n, listed) {
+  const referrer = listed.length > 0 && __modules[listed[0]].order > 0 ? listed[0] : -1;
+  return {
+    n,
+    referrer,
+    guessed: listed.slice(1),
+    number: ++__asked,
+    promise: undefined,
+    since: 0,
+    end: 0,
+    races: false,
+  };
+}
+function __waitingFor({ promise, guessed }, watches) {
+  const [leads, found] = [__later.leadsOf?.(promise, watches), []];
+  if (watches) __patience -= (leads?.length ?? 0) + 8;
+  if (leads) for (const lead of leads) if (__bodies.has(lead)) found.push(__bodies.get(lead));
+  if (!leads || leads.includes(promise)) for (const n of guessed) if (__isUnderWay(n)) found.push(n);
+  return found;
+}
+function __withParents(modules) {
+  const found = new Set(modules);
+  for (const n of found) for (const k of __modules[n].parents) found.add(k);
+  return found;
+}
+/** An import() waits neither for a referrer that was pending, nor for the modules that wait for it. */
+function __gatedBy(own) {
+  const gated = __withParents(__waitingFor(own, false));
+  return own.referrer >= 0 && __modules[own.referrer].root === own.referrer ? gated.add(own.referrer) : gated;
 }
 /** Whether it would wait for a module that only seems to wait for it. Bun reads files meanwhile, so that one gets some more jobs. */
-function __isInDoubt(n, own, listed) {
-  if (__modules[n].status >= EVALUATING || !listed.some((k, at) => at && __underWay.has(__modules[k]))) return false;
-  const [gated, reached] = [__gatedBy(own, listed), new Set([n])];
+function __isInDoubt(own) {
+  if (__modules[own.n].status >= EVALUATING || !own.guessed.some(__isUnderWay)) return false;
+  const [gated, reached] = [__gatedBy(own), new Set([own.n])];
   for (const k of reached) {
     const m = __modules[k];
-    if (gated.includes(k) || gated.includes(m.root)) continue;
-    if (m.order && listed.includes(k, 1)) return true;
+    if (gated.has(k) || gated.has(m.root)) continue;
+    if (m.order && own.guessed.includes(k)) return true;
     if (m.status < EVALUATING || __modules[m.root].order) for (const next of m.imports) reached.add(next);
   }
   return false;
+}
+
+// In Bun, it depends on the time that files take whether a module awaits an import() early enough. Here it is never too late.
+
+/** The import()s that wait for their modules, and how much work may go into looking at them again. */
+var __watched = new Set();
+var __patience = 0;
+var __isWatching = false;
+function __evaluateFor(own) {
+  own.races = __asked > own.number || __arrived + 1 !== own.number;
+  __arrived = Math.max(__arrived, own.number);
+  own.since = __visits;
+  __evaluate(own.n, __modules[own.n].status < EVALUATING ? [...__gatedBy(own)] : []);
+  own.end = __visits;
+  const root = __modules[__modules[own.n].root];
+  if (!root.order) return;
+  // A guess is not enough to undo what another import() has decided.
+  if (own.end === own.since) own.guessed = [];
+  // Of a crowd that asks for the same modules, most are only looked at once.
+  if (own.end > own.since || __watched.size < 256) {
+    __patience = __watched.size ? __patience + 1024 : 1 << 18;
+    __watched.add(own);
+    root.waiters.push(() => void __watched.delete(own));
+  }
+  if (!__isWatching) __followLeads();
+  __untie(own);
+}
+async function __followLeads() {
+  __isWatching = true;
+  for (let next; (next = __later.nextLead?.());) {
+    await next;
+    for (const own of __watched) {
+      if (__patience <= 0) break;
+      __untie(own);
+    }
+  }
+}
+/** Whether Bun might have begun the one module before an import() came to the other. */
+function __mightSkip(k, parent, isWaiting) {
+  for (const { since, end, races } of __watched)
+    if (parent.order > since && parent.order <= end) return __modules[k].order <= since || (races && isWaiting);
+  return false;
+}
+function __untie(own) {
+  const [waiting, freed] = [__waitingFor(own, true), []];
+  if (!waiting.length) return;
+  const [above, below] = [__withParents(waiting), new Set([__modules[own.n].root])];
+  for (const n of below) {
+    __patience -= above.size;
+    for (const k of above) {
+      const { parents } = __modules[k];
+      if (!parents.includes(n)) continue;
+      if (!__mightSkip(k, __modules[n], waiting.includes(k))) below.add(k);
+      else while (parents.includes(n)) (parents.splice(parents.indexOf(n), 1), freed.push(n));
+    }
+  }
+  __release(freed);
 }
 /** The body of a module that awaits. */
 var __awaiting = (n, body) => () =>
@@ -389,7 +469,6 @@ function __resumeFrom(first) {
 }
 function __settle(m) {
   m.order = 0;
-  if (LEADS) __underWay.delete(m);
   for (const waiter of m.waiters) waiter();
 }
 function __reject(m, error) {
@@ -403,8 +482,11 @@ function __reject(m, error) {
 function __fulfill(m) {
   if (m.hasFailed) return;
   __settle(m);
+  __release(m.parents);
+}
+function __release(parents) {
   const ready = [];
-  __gather(m, ready);
+  __gather(parents, ready);
   for (const next of ready.sort((a, b) => a.order - b.order))
     try {
       if (next.hasFailed) continue;
@@ -414,12 +496,12 @@ function __fulfill(m) {
       __reject(next, error);
     }
 }
-function __gather(m, ready) {
-  for (const k of m.parents) {
+function __gather(parents, ready) {
+  for (const k of parents) {
     const parent = __modules[k];
     if (parent.hasFailed || __modules[parent.root].hasFailed || --parent.pending) continue;
     ready.push(parent);
-    if (!parent.awaits) __gather(parent, ready);
+    if (!parent.awaits) __gather(parent.parents, ready);
   }
 }
 function __completion(n) {
@@ -459,7 +541,13 @@ function __evaluateDeferred(n) {
   if (!__canRunNow(n, ++__walks)) throw new TypeError("Unable to synchronously evaluate deferred module");
   __evaluate(n, []);
 }
-async function __importDeferred(n, namespace) {
+function __importDeferred(n, namespace) {
+  const own = LEADS && __newRequest(n, []);
+  const promise = __loadDeferred(n, namespace, own);
+  if (LEADS) own.promise = promise;
+  return promise;
+}
+async function __loadDeferred(n, namespace, own) {
   for (let job = 0; job < 8; job++) await 0;
   if (NESTS) {
     const outcome = __loadRoot(n, () => {});
@@ -468,7 +556,7 @@ async function __importDeferred(n, namespace) {
   if (__modules[n].hasFailed) throw __modules[n].error;
   const awaiting = [];
   __findAwaiting(n, awaiting, ++__walks);
-  await Promise.all(awaiting.map(k => (__evaluate(k, []), __completion(k))));
+  await Promise.all(awaiting.map(k => (LEADS ? __evaluateFor({ ...own, n: k }) : __evaluate(k, []), __completion(k))));
   return __deferred(n, namespace);
 }
 var __deferredNamespaces = new Map();
@@ -494,7 +582,7 @@ var __leadingLoad;
 var __requiring = 0;
 function __loadLater(n, gated) {
   const outer = CONTEXTS && __later.swapContext?.(undefined);
-  const own = LEADS && { promise: undefined, wasPending: gated.length > 0 && __modules[gated[0]].order > 0 };
+  const own = LEADS && __newRequest(n, gated);
   if (NESTS) __modules[n].isAskedFor ||= __requiring > 0;
   const promise = NESTS ? __loadInSteps(n, gated, own) : __loadInLevels(n, gated, own);
   if (LEADS) own.promise = promise;
@@ -526,8 +614,8 @@ async function __loadInLevels(n, gated, own) {
   while (__leadingLoad && __leadingLoad !== load) await 0;
   __leadingLoad = undefined;
   __finishLoad(load);
-  if (LEADS && __isInDoubt(n, own, gated)) for (let job = 0; job < 256; job++) await 0;
-  __evaluate(n, LEADS && __modules[n].status < EVALUATING ? __gatedBy(own, gated) : gated);
+  if (LEADS && __isInDoubt(own)) for (let job = 0; job < 256; job++) await 0;
+  LEADS ? __evaluateFor(own) : __evaluate(n, gated);
   await (AWAITS ? __completion(n) : 0);
   for (let job = 0; job < 2; job++) await 0;
 }

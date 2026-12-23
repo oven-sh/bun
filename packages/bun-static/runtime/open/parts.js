@@ -463,9 +463,19 @@ function hasWaiters() {
   return false;
 }
 const noteFollower = () => {};
-function leadsTo(first, goal) {
-  const answer = $c_dyn_leads_to(first, goal);
-  return answer < 0 ? undefined : answer > 0;
+function findLeads(first, watches) {
+  const found = $c_dyn_leads(first);
+  if (found[found.length - 1] !== first || (engineLeads && !watches)) return found;
+  // Only the engine can hide a trail, and not a server that waits for its handler.
+  for (let at = 0; at < found.length; at++) if (found[at].$$handled === 1) return found;
+  return ($pop(found), found);
+}
+/** The last reaction of a promise that the loader watches. The next one takes its place. */
+const LEAD_MARK = () => {};
+function watchLeads(promise) {
+  const others = promise.$$first;
+  if (others === undefined) promise.$$first = LEAD_MARK;
+  else if (($is(others, "array") ? others[others.length - 1] : others) !== LEAD_MARK) addReaction(promise, LEAD_MARK);
 }
 const noteSpecies = o => void (o === Promise && $c_dyn_distrust_species());
 function clonePlainly(x, copies, depth) {
@@ -494,7 +504,10 @@ function attachRejectionContexts() {
 }
 function addReaction(promise, reaction) {
   const others = promise.$$first;
-  if ($is(others, "array")) $push(others, $any(reaction));
+  if ($is(others, "array")) {
+    if (others[others.length - 1] === LEAD_MARK) ($pop(others), $push(jobs, announceLead));
+    $push(others, $any(reaction));
+  } else if (others === LEAD_MARK) ((promise.$$first = reaction), $push(jobs, announceLead));
   else promise.$$first = $any([others, reaction]);
 }
 function settle(promise, state) {
@@ -657,6 +670,8 @@ const HELPERS = [
   returnQuietly,
   item => stepsOf(flattenable(item, false)),
   steps => !!steps.$$step(),
+  LEAD_MARK,
+  announceLead,
 ];
 
 // Sealed built-ins. See src/parts/sealed.ts.

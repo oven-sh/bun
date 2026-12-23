@@ -1556,8 +1556,7 @@ mod safe_libc {
 
 // ── Darwin `$NOCANCEL` syscall variants
 // — the plain libc symbols are pthread cancellation points; a cancelled thread
-// torn down mid-syscall leaks fds / corrupts state. Bun always uses the
-// non-cancellable variants on macOS (`bun.darwin.nocancel`).
+// torn down mid-syscall leaks fds / corrupts state.
 #[cfg(target_os = "macos")]
 mod nocancel {
     use core::ffi::c_int;

@@ -19,7 +19,7 @@ static u64 innermost_loop;
 static B may_loop(u64* fp, V f, V self, u32 count, const V* args) {
   // An object may be in a frame that would be left. A call that may find one inside of another is no tail call.
   // The address of a record without a header has one more bit.
-  auto is_lent = [](V v) { return (v &= ~(1ul << 32)) >= STACK_BOTTOM && v < innermost_loop; };
+  auto is_lent = [](V v) { return (v &= ~(1ul << ADDRESS_BITS)) >= STACK_BOTTOM && v < innermost_loop; };
   for (u32 n = 0; n < count; n++) if (is_lent(UNTYPED(V, args + n))) return false;
   return !is_lent(f) && !is_lent(self) && (*fp == innermost_loop || is_tail_call(return_address(fp)));
 }

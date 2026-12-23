@@ -840,17 +840,19 @@ fn immutability<'a>(file: &'a File<'a>, finding: &Finding, out: &mut Rendered) {
                      owned and pass an update callback, or use local state",
                 );
             }
-            if let Some(Message::CannotBeModified { name }) = out.original() {
+            if let Some(Message::CannotBeModified { variable }) = out.original() {
                 let origin = out
                     .primary_span()
-                    .and_then(|at| declaration_named(file, at, name));
-                out.also(origin, format!("`{name}` originates here"));
+                    .and_then(|at| declaration_named(file, at, variable));
+                out.also(origin, format!("`{variable}` originates here"));
             }
         }
         // `variable_accessed_before_declaration`, which isn't passed the variable's declaration.
         Reason::AccessedBeforeDeclaration => {
             let variable = match &finding.description {
-                Some(Description::AccessedBeforeDeclaration { name }) => Some(format!("`{name}`")),
+                Some(Description::AccessedBeforeDeclaration { variable }) => {
+                    Some(format!("`{variable}`"))
+                }
                 _ => None,
             };
             out.message = Cow::Borrowed("Cannot access variable while it is being initialized");
@@ -882,13 +884,14 @@ fn immutability<'a>(file: &'a File<'a>, finding: &Finding, out: &mut Rendered) {
 
 fn declared_here<'a>(file: &'a File<'a>, out: &mut Rendered) {
     if let Some(
-        Message::ReassignedAfterRender { name } | Message::ReassignedInAsyncFunction { name },
+        Message::ReassignedAfterRender { variable }
+        | Message::ReassignedInAsyncFunction { variable },
     ) = out.original()
     {
         let declaration = out
             .primary_span()
-            .and_then(|at| declaration_named(file, at, name));
-        out.also(declaration, format!("`{name}` is declared here"));
+            .and_then(|at| declaration_named(file, at, variable));
+        out.also(declaration, format!("`{variable}` is declared here"));
     }
 }
 
@@ -912,9 +915,9 @@ fn known_mutable_function<'a>(file: &'a File<'a>, out: &mut Rendered) {
 
 /// `global_reassignment`
 fn globals(out: &mut Rendered) {
-    if let Some(Message::CannotBeReassigned { name }) = out.original() {
+    if let Some(Message::CannotBeReassigned { variable }) = out.original() {
         out.help = Cow::Owned(format!(
-            "Variable `{name}` is declared outside of the component/hook. Reassigning this value during render is a side \
+            "Variable `{variable}` is declared outside of the component/hook. Reassigning this value during render is a side \
              effect which can cause unpredictable behavior. If this variable is used in rendering, use useState instead. \
              Otherwise, update it in an effect"
         ));

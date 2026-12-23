@@ -12,7 +12,8 @@ const read = (file: string) =>
   readFileSync(path.join(src, file), "utf8")
     .replace(/^\s*\/\/.*$/gm, "")
     .replace(/\\\r?\n\s*/g, "")
-    .replace(/`?\{\w*\}`?/g, "{}");
+    // The compiler puts the backticks around a `variable` before it formats the text.
+    .replace(/`\{variable\}`|\{\w*\}/g, "{}");
 
 test("the React Compiler has each text that bun lint knows it by", () => {
   const compiler = Array.from(new Bun.Glob("react_compiler/**/*.rs").scanSync(src), read).join("\n");

@@ -182,8 +182,8 @@ texts! {
         MayBeComponent { name } = "{name} may be a component",
         ModifiesProps =
             "Modifying component props or hook arguments is not allowed. Consider using a local variable instead",
-        AccessedBeforeDeclaration { name } = "`{name}` is accessed before it is declared, which prevents the earlier \
-            access from updating when this value changes over time",
+        AccessedBeforeDeclaration { variable } = "`{variable}` is accessed before it is declared, which prevents the \
+            earlier access from updating when this value changes over time",
         ImpureFunction { name } = "`{name}` is an impure function. "
             "Calling an impure function can produce unstable results that update unpredictably when the component \
             happens to re-render. \
@@ -212,11 +212,11 @@ texts! {
         DependenciesDiffer = "Could not preserve existing manual memoization",
         MissingDependency { name, hint } = "Missing dependency `{name}`{hint}",
         InferredDependencies { list } = "Inferred dependencies: `{list}`",
-        CannotBeModified { name } = "`{name}` cannot be modified",
-        CannotBeReassigned { name } = "`{name}` cannot be reassigned",
+        CannotBeModified { variable } = "`{variable}` cannot be modified",
+        CannotBeReassigned { variable } = "`{variable}` cannot be reassigned",
         AccessedBeforeDeclaration { variable } = "{variable} accessed before it is declared",
-        ReassignedAfterRender { name } = "Cannot reassign `{name}` after render completes",
-        ReassignedInAsyncFunction { name } = "Cannot reassign `{name}`",
+        ReassignedAfterRender { variable } = "Cannot reassign `{variable}` after render completes",
+        ReassignedInAsyncFunction { variable } = "Cannot reassign `{variable}`",
         Modifies { variable } = "This modifies {variable}",
         RefUpdate = "Cannot update ref during render",
         RefPassedToFunction = "Passing a ref to a function may read its value during render",

@@ -98,6 +98,36 @@ describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
     600_000,
   );
 
+  test.concurrent(
+    "does not have to begin while cells move",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {
+        "main.mjs": `
+        const all = [];
+        for (let n = 0; n < 9000; n++) if ((all.push({ n, text: "text " + n }), n % process.argv[2] === 0)) await new Promise(setImmediate);
+        console.log(all.at(-1).text);`,
+      });
+      await run(cwd, [bunExe(), CLI, "main.mjs", "-o", "main", "--without=inference", "--check"], {
+        BUN_STATIC_LOWER_HEAP: "0.5",
+      });
+      for (const BUN_STATIC_STRESS of ["1", "3"])
+        for (const step of ["10", "500"])
+          expect(await run(cwd, ["./main", step], { BUN_STATIC_STRESS })).toBe("text 8999");
+    },
+    600_000,
+  );
+
+  test.concurrent.each(MODES)(
+    "has symbols, without %s",
+    async without => {
+      using cwd = tempDir("bun-static-upper", {});
+      const source = join(import.meta.dir, "outside/symbols.mjs");
+      await build(cwd, source, without, { BUN_STATIC_LOWER_HEAP: "6", BUN_STATIC_ACT_LARGE: "1" });
+      expect(await run(cwd, ["./main", "400000"])).toBe(await run(cwd, [bunExe(), source, "400000"]));
+    },
+    600_000,
+  );
+
   test.concurrent.each(MODES)(
     "may begin at any point, without %s",
     async without => {

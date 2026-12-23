@@ -37,7 +37,7 @@ export type { PooledConnection };
 /// What the native connections of both drivers have.
 type NativeConnection = $Bindgen.MySQLConnection;
 
-/// A driver ignores the trailing arguments it does not take.
+/// Both drivers list each of these, in this order.
 export type NativeCreateConnection<ConnectionHandle> = (
   hostname: string,
   port: number,
@@ -460,7 +460,7 @@ async function createPooledConnectionHandle<ConnectionHandle extends NativeConne
     channelBinding === "disable" ? 0 : channelBinding === "require" ? 2 : 1,
     transform?.column.from,
     login.saslprep ? prepared : password,
-    describeAddress(adapter.connectionInfo, dialedHost, dialedPort, dialedPath),
+    describeAddress(dialedHost, dialedPort, dialedPath, adapter.whyLocalhost),
   );
 }
 
@@ -485,6 +485,8 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
   implements DatabaseAdapter<PooledConnection, ConnectionHandle, QueryHandle>
 {
   public readonly connectionInfo: DefinedPostgresOrMySQLOptions;
+  /// Set if nothing in the options names a server.
+  public readonly whyLocalhost: string | undefined;
   public readonly supportsReservedConnections = true;
 
   abstract readonly createNativeConnection: NativeCreateConnection<ConnectionHandle>;
@@ -556,9 +558,10 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
     }
   }
 
-  constructor(connectionInfo: DefinedPostgresOrMySQLOptions) {
+  constructor(connectionInfo: DefinedPostgresOrMySQLOptions, whyLocalhost: string | undefined) {
     super();
     this.connectionInfo = connectionInfo;
+    this.whyLocalhost = whyLocalhost;
     this.ownerGraphFrame = AsyncContextFrame.currentGraphFrame();
     this.callbackAsyncContext =
       $getByIdDirect(connectionInfo, "onconnect") || $getByIdDirect(connectionInfo, "onclose")

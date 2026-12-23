@@ -1,6 +1,6 @@
 import { SQL } from "bun";
-import { afterAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { isWindows, tempDir } from "harness";
+import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { once } from "node:events";
 import net from "node:net";
 import { untilRefused } from "../../_util/until-refused";
@@ -1698,7 +1698,7 @@ describe("SQL adapter environment variable precedence", () => {
       const port = await closedPort();
       const mysql = { adapter: "mysql" } as const;
       // A label over 63 bytes is refused without asking the network.
-      const secret = Buffer.alloc(64, "s").toString();
+      const [secret, label] = ["s", "l"].map(letter => Buffer.alloc(64, letter).toString());
       const cause = "getaddrinfo ENOTFOUND";
       type Row = { env?: Record<string, string>; url?: string; options?: SQL.Options; to: string; cause?: string };
       const rows: Row[] = [
@@ -1726,6 +1726,8 @@ describe("SQL adapter environment variable precedence", () => {
         { url: "mysql://user:pw@127.0.0.1/d", to: `127.0.0.1:${port}` },
         { options: { hostname: `postgres://user:${secret}@h.com/d` }, to: `[REDACTED]:${port}`, cause },
         { options: { hostname: `${secret}.com=` }, to: `[REDACTED]:${port}`, cause },
+        { options: { hostname: `${secret}.com/d` }, to: `[REDACTED]:${port}`, cause },
+        { options: { hostname: `40.${label}.40.%50.%41` }, to: `40.${label}.40.%50.%41:${port}`, cause },
         { options: { ...mysql, hostname: `user:${secret}@h.com` }, to: `[REDACTED]:${port}`, cause },
         { url: `postgres://user%3A${secret}%40h.com/d`, to: `[REDACTED]:${port}`, cause },
         { url: `Host=h;Password=${secret}.com`, to: `[REDACTED]:${port}`, cause },
@@ -1763,21 +1765,34 @@ describe("SQL adapter environment variable precedence", () => {
 
     test("does not depend on methods that the program replaced", async () => {
       const port = await closedPort();
-      await using named = new SQL({ hostname: `user:${Buffer.alloc(64, "s")}@h.com`, port, max: 1 });
-      await using unnamed = new SQL({ port, max: 1 });
-      const replaced = [
-        spyOn(WeakMap.prototype, "get"),
-        spyOn(RegExp.prototype, "test"),
-        spyOn(RegExp.prototype, "exec"),
-      ];
-      for (const method of replaced) method.mockImplementation(() => null as any);
-      // The dial starts within the call.
-      const dials = [named.connect(), unnamed.connect()];
-      for (const method of replaced) method.mockRestore();
-      expect(await Promise.all(dials.map(dial => dial.catch(error => error.message)))).toEqual([
-        `Failed to connect to [REDACTED]:${port}: getaddrinfo ENOTFOUND`,
-        `Failed to connect to localhost:${port} (DATABASE_URL is not set): ECONNREFUSED`,
-      ]);
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "--no-env-file",
+          "-e",
+          `const { exec } = RegExp.prototype;
+          RegExp.prototype.exec = WeakMap.prototype.get = WeakMap.prototype.set = () => null;
+          const { SQL } = Bun;
+          RegExp.prototype.exec = exec;
+          const named = new SQL({ hostname: "user:${Buffer.alloc(64, "s")}@h.com", port: ${port}, max: 1 });
+          const unnamed = new SQL({ port: ${port}, max: 1 });
+          /input/.test("input");
+          await named.connect().catch(() => console.log(RegExp.input));
+          RegExp.prototype.exec = RegExp.prototype.test = () => null;
+          for (const sql of [named, unnamed]) console.log(await sql.connect().catch(error => error.message));`,
+        ],
+        env: { ...bunEnv, ...Object.fromEntries(SQL_ENV_VARS.map(name => [name, undefined])) },
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({
+        stdout:
+          `input\n` +
+          `Failed to connect to [REDACTED]:${port}: getaddrinfo ENOTFOUND\n` +
+          `Failed to connect to localhost:${port} (DATABASE_URL is not set): ECONNREFUSED\n`,
+        stderr: "",
+        exitCode: 0,
+      });
     });
 
     test("keeps its address when it comes out of the password function of another client", async () => {

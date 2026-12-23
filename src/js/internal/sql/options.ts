@@ -671,14 +671,14 @@ const inspectOptionsDescriptor = {
 function parseOptions(
   stringOrUrlOrOptions: Bun.SQL.Options | string | URL | undefined,
   definitelyOptionsButMaybeEmpty: Bun.SQL.Options,
-): DefinedOptions {
+): { options: DefinedOptions; whyLocalhost: string | undefined } {
   const [adapter, options, target, requireTLS, passedOver, whyNoTarget] = resolveTarget(
     stringOrUrlOrOptions,
     definitelyOptionsButMaybeEmpty,
   );
 
   if (adapter === "sqlite") {
-    return parseSQLiteOptions(target, options);
+    return { options: parseSQLiteOptions(target, options), whyLocalhost: undefined };
   }
 
   // The rest of this function is logic specific to postgres/mysql/mariadb (they have the same options object)
@@ -943,29 +943,33 @@ function parseOptions(
     ret.transform = transform;
   }
 
+  let why: string | undefined;
   if (path) {
     ret.path = path;
   } else if (!namedHost && target === null) {
-    let why = whyNoTarget;
+    why = whyNoTarget;
     if (namedHost === "") why = `${prefix}${envVar(prefix + "HOST") === "" ? "" : "_"}HOST is empty`;
     if (options.hostname === "" || options.host === "") why = "the host name is empty";
     if (options.url === "") why = "the URL is empty";
-    whyLocalhost.set(ret, why);
   }
 
-  return ret;
+  return { options: ret, whyLocalhost: why };
 }
 
-/** For the options in which nothing names a server. */
-const whyLocalhost = new WeakMap<object, string | undefined>();
-const WeakMapPrototypeGet = WeakMap.prototype.get;
-const RegExpPrototypeExec = RegExp.prototype.exec;
+/** Has `@`, `/`, `=` or `%40`. No RegExp: a program can replace its methods, and a match stays in `RegExp.input`. */
+function isURLOrCredentials(hostname: string): boolean {
+  for (let i = 0; i < hostname.length; i++) {
+    const c = hostname[i];
+    if (c === "@" || c === "/" || c === "=") return true;
+    if (c === "0" && i >= 2 && hostname[i - 1] === "4" && hostname[i - 2] === "%") return true;
+  }
+  return false;
+}
 
-function describeAddress(options: DefinedPostgresOrMySQLOptions, hostname: string, port: number, path: string): string {
+function describeAddress(hostname: string, port: number, path: string, whyLocalhost: string | undefined): string {
   if (path) return path;
-  // A URL or credentials in the place of a host name.
-  const shown = RegExpPrototypeExec.$call(/[@/=]|%40/, hostname) ? REDACTED : hostname;
-  const why = hostname === "localhost" && WeakMapPrototypeGet.$call(whyLocalhost, options);
+  const shown = isURLOrCredentials(hostname) ? REDACTED : hostname;
+  const why = hostname === "localhost" && whyLocalhost;
   return `${shown}:${port}${why ? ` (${why})` : ""}`;
 }
 

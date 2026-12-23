@@ -1310,6 +1310,7 @@ dependencies = [
  "bun_sort",
  "bun_text_diff",
  "bun_zstd",
+ "hashbrown 0.15.5",
  "smallvec",
 ]
 

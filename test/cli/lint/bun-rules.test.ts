@@ -323,6 +323,71 @@ const rules: Record<string, Case[]> = {
     `const Math = { max: () => 1 };\na.repeat(Math.max(b - c));`,
   ],
 
+  "no-redos": [
+    { code: `«/^(a+)+$/».test(text);`, ids: ["exponential"] },
+    { code: `«/a+$/».test(text);`, ids: ["polynomial"] },
+    `«new RegExp("a+$")»;`,
+    `«RegExp("a+$", undefined)»;`,
+    `«new globalThis.RegExp("^(a|A)*$", "i")»;`,
+    'const word = "a+";\n«new RegExp(`^(${word})*$`)»;',
+    "«new RegExp(String.raw`\\s+$`)»;",
+    `«new RegExp(/a+/.source + "$")»;`,
+    `«new RegExp(/^(a|A)*$/, "i")»;`,
+    `new RegExp(«/a+$/»);`,
+    `«new RegExp(/a+$/, "g")»;`,
+    `new RegExp(/a+$/, "y");`,
+    `new RegExp(/a+$/ as RegExp, "y");`,
+    `new RegExp(«/a+$/», undefined);`,
+    `new RegExp(«/a+$/», flags);`,
+    `let flags = "y";\nflags = "";\nnew RegExp(«/a+$/», flags);`,
+    `function f(RegExp) {\n  new RegExp(«/a+$/», "y");\n}`,
+    { code: `«new RegExp(/(a|A)*$/, "i")»;`, ids: ["exponential"] },
+    `«new RegExp(/a+$/.source, "g")»;`,
+    `«new RegExp((/a+$/ as RegExp).source!)»;`,
+    `«new RegExp(new RegExp("a+$").source)»;`,
+    `«new RegExp(new RegExp("a+$"), "g")»;`,
+    `const re = «/a+$/»;\nnew RegExp(re, "g");\nnew RegExp(re.source, "g");\nnew RegExp(re.source!);`,
+    `const re = «/a+$/»;\n«new RegExp(re.source + "|b")»;`,
+    `const re = /a+$/y;\nnew RegExp(re);\n«new RegExp(re.source)»;`,
+    {
+      code: `const re = «/(a|A)*$/»;\n«new RegExp(re, "i")»;\n«new RegExp(re.source, "i")»;`,
+      ids: ["polynomial", "exponential", "exponential"],
+    },
+    {
+      code: `const re = «/[\\q{ab}]+$/v»;\nnew RegExp(re, "gv");\n«new RegExp(re, "")»;`,
+      options: [{ reportUnknown: true }],
+      ids: ["unknown", "polynomial"],
+    },
+    {
+      code: `const re = /^[\\q{ab}]+$/;\n«new RegExp(re, "v")»;`,
+      options: [{ reportUnknown: true }],
+      ids: ["unknown"],
+    },
+    `«(RegExp)("a+$")»;`,
+    `«new (RegExp as any)("a+$")»;`,
+    `interface RegExp {}\n«new RegExp("a+$")»;`,
+    `function f(RegExp) {\n  new (RegExp as any)("a+$");\n}`,
+    `new RegExp("^" + (/a+$/ as RegExp).source);`,
+    `new RegExp("a+$").source;`,
+    `new Pattern("a+$", RegExp);`,
+    `new RegExp("^" + /a+$/.source);`,
+    `new RegExp("^(a|A)*$");`,
+    `new RegExp("a+$", "y");`,
+    `new RegExp("a+$", flags);`,
+    `new RegExp("a+$", ...rest);`,
+    `new RegExp(pattern);`,
+    `new RegExp();`,
+    `function f(RegExp) {\n  new RegExp("a+$");\n}`,
+    { code: `[«/a+$/», «/a+a+$/», «/(a+)+$/»];`, options: [{ maxComplexity: "linear" }] },
+    { code: `[/a+$/, «/a+a+$/», «/(a+)+$/»];`, options: [{ maxComplexity: "quadratic" }] },
+    { code: `[/a+$/, /a+a+$/, «/(a+)+$/»];`, options: [{ maxComplexity: "polynomial" }] },
+    `/^\\p{RGI_Emoji}+$/v;`,
+    { code: `«/^\\p{RGI_Emoji}+$/v»;`, options: [{ reportUnknown: true }], ids: ["unknown"] },
+    {
+      code: `new RegExp("(a+$");\nnew RegExp("a+$", "x");\nnew RegExp("a+$", "uv");`,
+      options: [{ reportUnknown: true }],
+    },
+  ],
   "no-redundant-catch-type": [
     { code: `try {} catch (error: «unknown») {}`, output: `try {} catch (error) {}` },
     { code: `try {} catch (error : «unknown» ) {}`, output: `try {} catch (error ) {}` },
@@ -2361,6 +2426,464 @@ const reported = (stdout: string, file = "a.js") =>
   (JSON.parse(stdout) as { filePath: string; messages: (Message & { message: string })[] }[])
     .filter(it => basename(it.filePath) === file)
     .flatMap(it => it.messages.map(it => `${it.line} ${it.ruleId}`));
+
+describe.concurrent("bun/no-redos", () => {
+  /** The message for each pattern. */
+  async function analyze(patterns: (RegExp | string)[]) {
+    const files = {
+      "bunfig.toml": `[lint.rules]\n"bun/no-redos" = ["error", { reportUnknown = true }]\n`,
+      "a.js": patterns.map(it => `use(${it});\n`).join(""),
+    };
+    const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js"]);
+    const messages: { ruleId: string | null; line: number; message: string }[] = JSON.parse(stdout)[0].messages;
+    expect(messages.filter(it => it.ruleId === null)).toEqual([]);
+    expect(exitCode).toBe(1);
+    return patterns.map((_, i) => messages.find(it => it.ruleId === "bun/no-redos" && it.line === i + 1)?.message);
+  }
+
+  const complexities: Record<string, Record<string, (RegExp | string)[]>> = {
+    "ambiguity": {
+      "linear": [/^foo$/, /^((fi|bu)z{2}){1,2}$/, /^(a+b)*$/, /^a*b*$/, /^(aa)*b(aa)*$/, /^(a()*a)*$/, /^(a?)*$/],
+      "O(n^2)": [/^a*a*$/, /^a*aa*$/, /^.*a.*a$/s, /^(.a)*a(.a)*a$/s, /^(aa)*(aaa)*$/, /^a*?a*?$/],
+      "O(n^3)": [/^.*a.*a.*a$/s, /^a*a*b*b*$/],
+      "O(n^6)": [/^a*a*a*a*a*a*$/],
+      "exponential": [/^(a|a)*$/, /^((a)*)*$/, /^(a|b|ab)*$/, /^(aa|b|aab)*$/, /^(a(|))*$/, /^(a?a?)*$/],
+    },
+    "the matcher stops at the first success": {
+      "linear": [/(a*)*/, /(a|a)*/, /^(?:.|.)*$/s, /|(a|a)*c/, /^(?:.*|(a|a)*c)$/s, /(?:(a|a)*c)??/],
+      "exponential": [/^(?:.|.)*$/, /(a|a)*c|/, /^(?:(a|a)*c|.*)$/s, /(?:(a|a)*c)?/],
+    },
+    "what is between two loops": {
+      "linear": [/^\d+\.\d+$/, /=\w+;/, /^(?:[^"\\]|\\.)*"/, /\w+(?:-\w+)*/, /^a+Aa+$/],
+      "O(n^2)": [
+        /^\d+\.?\d+$/,
+        /^\d+(?:\.|)\d+$/,
+        /(?:=|a)\w+;/,
+        /\b[\w-]+;/,
+        /(?:a+b)+/,
+        /^a+Aa+$/i,
+        /^s+ſs+$/iu,
+        /^[^é]+ü[^é]+$/,
+      ],
+      "exponential": [/^(?:[^"]|\\.)*"/, /^(?:ab?|b)*$/, /^(?:a{1,2})*$/],
+    },
+    "only paths that fail multiply": {
+      "linear": [/""".*?"""/s, /(\W)\1*/, /^([ \t]*)#.*(?:\n\1 .+)*/m],
+      // What follows the loop can fail, or succeeds only as a lookahead.
+      "O(n^2)": [/""".*?"""!/s, /".*?"(?=ab)/, /^(?:(?=a*b)a)*/, /^(?:a*b|a)*/, /"([^[]*)\[[^]*?\]\1"/],
+    },
+    "the search for the start": {
+      "linear": [/\s+/, /^\s+$/, /\s+$/y, /^a+$/m, /"[^"]*"/, /\b\w+@/, /(?<!\s)\s+$/],
+      "O(n^2)": [/\s+$/, /^\s+|\s+$/g, /^\s+a/m, /<[^>]*>/, /\w+@/, /foo.+bar/],
+    },
+    "assertions": {
+      "linear": [
+        /^([a:]|\b)*$/,
+        /^(?:(?!ab).)*$/,
+        /^(?=.*a)(?=.*b).*$/,
+        /^(?=(?:a|a)*)c/,
+        /^(?:(?!ab)a|ab|b)*$/,
+        /^(?:(?<=a)b|a)*$/,
+        /^(?:(?<=^|\s)\w+\s*)*$/,
+        /^a*$(?<=a)/,
+        /^(\w+\b\s?)*$/,
+      ],
+      "O(n^2)": [
+        /^a+(?!a*b)/,
+        /^a*(?<=a)a*$/,
+        /^a*(?=a*$)/,
+        /^(.+?)aa\b[^@]*@/s,
+        /^(?:a(?<=^a*))*$/,
+        /^.*$(?<=^a*a*bc)/,
+        /(?<=\s+)\W\W!/,
+      ],
+      "O(n^3)": [/c?a+(?<=ba*)$/],
+      "exponential": [/^(?=(?:a|a)*$)/, /^(?!(?:a|a)*b)/, /^(?:a|(?<=a)a)*$/, /^.*(?<=^(?:a|a)*bc)d/, /^(\w+\B)*$/],
+    },
+    "backreferences": {
+      "linear": [/^([a-z]+)=\1$/, /(['"]).*?\1/, /^(a|aa)\1*$/, /^(?:(a)\1|aA)*$/, /^(?:([aA])\1)*$/i],
+      "O(n^2)": [/^((?:a|b)*)\1$/, /(\*|_)(?=\S)([^\r]*?\S)\1/, /<(\w+)>.*?<\/\1>/, /^(\w)\1=.+\s*$/],
+      "exponential": [
+        /^(?:-(\ba)\1|-aa)*$/,
+        /^(?:(a)\1|aA)*$/i,
+        /^(?:\1a|a)*(b)$/,
+        /(?<q>["'])(?:\\.|(?!\k<q>).)*\k<q>/,
+        /^(\w)(?:\1+)+$/,
+      ],
+      // Both are linear. The second looks quadratic for 800 characters.
+      "unknown": [/^(?=(a*))\1a*b/, /(\w{20})\1{40}!|(?=\w|\w*@)!/],
+    },
+    "counts": {
+      "linear": [/^(?:a|a){3}$/, /^[a-z]{1,64}@[a-z]{1,255}$/, /[a-z0-9]{30,}/, /\d{1,50}x/, /\s{0,4999}$/],
+      "O(n^2)": [/\s{0,5000}$/, /^(?:a{300}a*a*)?$/],
+      "O(n^8)": [/^(\w{1,100}){1,8}$/],
+      "exponential": [/^(?:a|a){1,40}$/, /^(a?){30}a{30}$/, /^(a?){50}a{50}$/, /^(\w+\s?){1,50}$/],
+      // Exponential, but only with more than 5,000 characters after the run.
+      "unknown": [/^(a+)+.{0,5000}$/s],
+    },
+    "the match only fails when a count runs out": {
+      linear: [/^(?:.|\n){1,100}$/, /^(?:.|\s){1,100}/, /^(?:.|\s){1,20}$/],
+      exponential: [/^(?:.|\s){0,100}$/, /^(a+?){32}/],
+    },
+    "the match only fails below the least count": {
+      linear: [/^(a+?){16,64}/],
+      exponential: [/^(a+?){32,64}/],
+    },
+    "the match only fails when a count of 5,000 or more runs out": {
+      linear: [/^(?:.|\n){1,5000}$/, /^(?:.|\s){1,5000}/],
+      exponential: [/^(?:.|\s){1,5000}$/],
+    },
+    "counts that add up to 65,536 and to one more": {
+      exponential: [/^(?:a{1,60536}){0}(?:.|\s){1,5000}$/],
+      unknown: [/^(?:a{1,60537}){0}(?:.|\s){1,5000}$/],
+    },
+    "only later required iterations can be empty": {
+      linear: [/^(?:(?:a|(?<=aa)){2,9}b)*$/, /^(?:a|(?<=aa)){4,9}b$/, /^(?:(?:a|(?=b)){4,9}b)*$/],
+      exponential: [/^(?:(?:a|(?<=aa)){3,9}b)*$/, /^(?:(?:(?<!aa)a|(?<=aa)|(?<=aa)){9}b)*$/],
+    },
+    "only a separator makes a count run out": {
+      exponential: [/^(?:\S+\s*){1,100}$/],
+    },
+    "a lookahead limits the length": {
+      linear: [/^(?=.{1,16}$)(\w+\s?)*$/],
+      exponential: [/^(?=.{1,32}$)(\w+\s?)*$/, /^(?=.{40}$)(\w+-?)+$/, /^(?!.{60})(?:\w{2,}-?)+$/],
+    },
+    "only one letter of the pump explodes within the length": {
+      exponential: [/^(?=.{1,64}$)(?:\d{1,3},?)+$/],
+    },
+    "an exact count makes an explosion constant": {
+      linear: [/^(a+)+a{10}/],
+      exponential: [/^(a+)+a{40}/],
+    },
+    "required iterations before a count that explodes": {
+      linear: [/^(?:\d+\.){3,9}(?:\w|\d){1,10}$/],
+      exponential: [/^(?:\d+\.){3,9}(?:\w|\d){1,64}$/, /^(?:[a-f]{2}:){9}(?:\w|\d){40}@/],
+    },
+    "an explosion that levels off is not quadratic": {
+      "O(n^3)": [/(?:ab|ab){1,22}$/],
+      "exponential": [/(?:\w|\d){1,23}@/],
+    },
+    "a long input does not make a polynomial exponential": {
+      "O(n^4)": [/^(?:a|a){1,9}a*a*a*a*b{200}/],
+    },
+    "an input that exceeds a large count does not make a polynomial exponential": {
+      "O(n^6)": [/^a*a*a*a*a*a*x|^(?:(?!aa)a|a(?=a))*c{0,5000}$/],
+    },
+    "set operations": {
+      linear: [/^([^\w--\d]|a)*$/v, /^([\w&&\d]|a)*$/v, /^([\w--k]|K)*$/iv, /^([^\P{Lu}]|a)*$/iu, /^([_^-é]|!)*$/i],
+      exponential: [
+        /^([^\w--\d]|1)*$/v,
+        /^([[^a]&&[^b]]|c)*$/v,
+        /^([\q{a|b}]|B)*$/iv,
+        /^([^\P{Lu}]|a)*$/iv,
+        /^([à-é]|É)*$/i,
+        /^([𐐀-𐐅]|𐐨)*$/iv,
+        // JavaScriptCore rejects this valid class.
+        String.raw`/^([\s[a--b]]|a)*$/v`,
+      ],
+      unknown: [/^([\q{}]|a)*$/v, `/[a${Buffer.alloc(3 * 200, "--b")}]+$/v`],
+    },
+    "many set operations on large sets": {
+      "O(n^2)": [`/[\\S${Buffer.alloc(3 * 5000, "[a]")}]+$/v`],
+    },
+    "characters": {
+      "linear": [
+        /^(\w|\W)*$/iu,
+        /^(é|É)*$/,
+        /^(k|\x4B)*$/,
+        /^(s|ſ)*$/i,
+        /^(\p{Lu}|\p{Ll})*$/u,
+        /^(\P{L}|あ)*$/u,
+        /\p{RGI_Emoji}/v,
+        /^(?i:id)-\d+\p{RGI_Emoji}/v,
+        /^([\w--\d]|1)*$/v,
+        /^((?-i:a)|(?-i:A))*$/i,
+        /^([😀]|[😁])*$/u,
+        /^(.|\n)*a/,
+      ],
+      "exponential": [
+        /^(a|B|Ab)*$/i,
+        /^(é|É)*$/i,
+        /^(s|ſ)*$/iu,
+        /^(\p{Lu}|\p{Ll})*$/iu,
+        /^(\p{L}|あ)*$/u,
+        /^([\w&&\d]|1)*$/v,
+        /^((?i:a)|A)*$/,
+        /^([😀]|[😁])*$/,
+        /^((?s:.)|\n)*a/,
+        /^(\s|\xA0)*$/,
+        /^(𐐀|𐐨)*$/iu,
+      ],
+      // No string has the two halves as two characters in a row.
+      "unknown": [/^(?:[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDBFF]|[\uDC00-\uDFFF])*$/u],
+    },
+    "what has to be measured": {
+      "linear": [/^(?:\d{1,3},?){1,10}:[a-f]{64}$/],
+      "O(n^2)": [/(.*,) \1$/, /(\w)\1.*?!\w{0,100}/],
+      "O(n^3)": [/(\w+)\1$/],
+      "exponential": [/^\d*(?<=--(?:\w+)+)!/, /^(\d).*(?<=^(?:a+)+xyz)=\1/, /^(\w)\1(a+)+.{0,50}$/s],
+    },
+    "steps that wobble with the length of the input do not grow": {
+      "O(n^2)": [/^(.+)\1{2,}$/],
+      // It is linear.
+      "unknown": [/^(.{1,9})\1{2,}$/],
+    },
+    "a backreference to a long text": {
+      "O(n^2)": [/<(abcdefgh[^>]+)>.*<\/\1>/, /(abcdefghijkl\w*=).*\1/],
+    },
+    "a long text, a lookahead that succeeds and a loop after the backreference": {
+      "O(n^2)": [/(?=<a)x|<(abcdefgh[^>]+)>.*<\/\1>(?:y+)+/],
+    },
+    "an input that no string has does not hide one that is measured": {
+      exponential: [
+        /^(?:(?:\u{D800}\u{DC00}|\u{D800}|\u{DC00})*|(\w)\1(a+)+)$/u,
+        /^(?:(\w)\1(a+)+|(?:\u{D800}\u{DC00}|\u{D800}|\u{DC00})*)$/u,
+        /^(?:😀|😀)*$/,
+      ],
+      unknown: [/^\u{DC00}\u{D800}(?:a|a){1,40}$/u, /^(?:\u{D800}\u{DC00}|\u{D800}|\u{DC00})*$/v],
+    },
+    "too many counts to unroll": {
+      "O(n^2)": [/a[^a]{1,4000}a|b[^b]{1,4000}b|c[^c]{1,4000}c|foo\(\s*[^)]{1,4000}\s*\)/],
+    },
+    "text after a loop in a lookbehind": {
+      "O(n^2)": [/(?<=<abcdef[^>]* ghijkl=)\w+/, /(?<=<a\b[^>]* src=")[^"]*(?=")/],
+      // The loop stops at the `=` before. The match succeeds at once.
+      "unknown": [/(?<=<a[^>=]* b=)\w+/, /(?<!<a[^>]* b=)\w+/],
+    },
+    "an anchor lets engines skip a lookbehind": {
+      unknown: [/(?<=<a[^>]* b=)\w$/, /\b(?<=[^]*=)=x/],
+    },
+    "near the limits": {
+      "O(n^2)": [
+        /^(?=.{10}T).*\s+$/,
+        // Too long for the cache.
+        new RegExp(`(?<${Buffer.alloc(1 << 14, "a")}>a+)$`),
+      ],
+      "O(n^6)": [new RegExp(`^${Array(10).fill("(?:\\w|-){1,9}").join("")}$`)],
+      "exponential": [/^(?=.{7}-)(\w+-?)+$/, /^(?=.{8}-)(\w+-?)+$/],
+    },
+    "a large look-ahead DFA": {
+      exponential: [/^(\w)\1(a+)+.{0,100}$/s],
+    },
+    "only the letters of the first witness fit in the budget": {
+      "O(n^5)": [
+        /\W[^"]*(?:(?:b+ü{2,}[ab])b*s){2}(?:[^é]){2,}(?:(?:.\S{2}[^é]{0}){2,}\S*a+|[^"]0)|A(?!(?:..b+|).+)[\w=].+a{2}/iu,
+      ],
+    },
+    "a backreference to one character": {
+      "O(n^2)": [/(\w)\1*$/, /(\W)\w*\1?\w*!$/],
+      "exponential": [
+        /^(.)(?:\1|a)*$/,
+        /^(.)(?:(?!\1)\w|\d)*$/,
+        /^(.)(?:\w|\w|\w|\w){8}(?:\w|\w|\w|\w){8}(?:\1|(?!\1).)*$/,
+      ],
+      // Inputs with few different characters are fast, which says nothing about the others.
+      "unknown": [/%(\W)(?:(?!\1)[^])*\1/],
+    },
+    "a lookahead keeps alternatives apart": {
+      linear: [/^(?:ab|(?!ab)[^])*c/, /^(?:.{20}d|(?:ab|(?!ab)[^])*c)/],
+      exponential: [/^(?:ab|(?!ac)[^])*c/, /^(?:.{20}d|(?:\w|\w|\w|\w){8}(?:\w|\w|\w|\w){8}(?:ab|(?!ab)[^])*c)/],
+    },
+    "around 64 different characters": {
+      "exponential": [62, 63, 64, 65, 200].map(length => {
+        const text = String.fromCharCode(...Array.from({ length }, (_, i) => 0x4e00 + i));
+        return new RegExp(`^${text}(?=${text.at(-1)}{2})(${text.at(-1)}+)+$`);
+      }),
+    },
+    "a quantifier after a bracket or a backslash": {
+      "linear": [/(?<!(\+)\1)/, /(?<!([*])\1)/],
+      "O(n^2)": [/\[+$/, /\\+$/, /[[]+$/, /[\]]+$/, /[\\]+$/, /[^]+a/, /[[a]b]+$/v],
+    },
+    "many alternatives in a loop": {
+      exponential: [
+        new RegExp(
+          `^(?:${Array.from({ length: 200 }, (_, i) => `${(i % 36).toString(36)}word${i}`).join("|")}|\\w+)*$`,
+        ),
+      ],
+    },
+    "too much work in a class": {
+      "O(n^2)": [/[\p{Zs}\p{Zs}]+$/u],
+      "unknown": [new RegExp(`[${Array(500).fill("\\p{Zs}").join("")}]+$`, "u")],
+    },
+    "too much work in a loop": {
+      unknown: [/(?:(?:a{1000}){1000}b*)+$/],
+    },
+    "too much work": {
+      unknown: [
+        /(?:a{1000}){1000}b/,
+        /(a\2)(b\1)*$/,
+        new RegExp(Array.from({ length: 200 }).reduce<string>(it => `(?:${it})*`, "a") + "$"),
+      ],
+    },
+  };
+
+  test.each(Object.entries(complexities))("%s", async (_, table) => {
+    const patterns = Object.values(table).flat();
+    const found = (await analyze(patterns)).map(it => (it ? (/take (\S+) time/.exec(it)?.[1] ?? "unknown") : "linear"));
+    expect(patterns.map((it, i) => `${it} ${found[i]}`)).toEqual(
+      Object.entries(table).flatMap(([complexity, all]) => all.map(it => `${it} ${complexity}`)),
+    );
+  });
+
+  test("the same pattern with other flags or options has its own result", async () => {
+    const code = `export const a = [/a+$/, /a+$/y];\nexport const b = /a+$/;\n`;
+    const files = {
+      "bunfig.toml": `[lint.rules]\n"bun/no-redos" = "error"\n`,
+      "a.js": code,
+      "b.js": `/* eslint bun/no-redos: ["error", { "maxComplexity": "quadratic" }] */\n${code}`,
+    };
+    const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js", "b.js"]);
+    expect([reported(stdout), reported(stdout, "b.js")]).toEqual([["1 bun/no-redos", "2 bun/no-redos"], []]);
+    expect(exitCode).toBe(1);
+  });
+
+  test.each(["linear", "quadratic"])("a lower degree does not hide a higher one with %s", async maxComplexity => {
+    const files = {
+      ".eslintrc.json": JSON.stringify({ rules: { "bun/no-redos": [2, { maxComplexity }] } }),
+      "a.js": `${/(?=.*alpha)(?=.*beta).*gamma.*delta.*omega.*sigma/};`,
+    };
+    const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js"]);
+    const input = `"b".repeat(n) + "betalpha" + "gamma".repeat(n) + "delta".repeat(n) + "omega".repeat(n)`;
+    expect(JSON.parse(stdout)[0].messages).toMatchObject([
+      { message: `This regular expression can take O(n^5) time on input like \`${input}\`.` },
+    ]);
+    expect(exitCode).toBe(1);
+  });
+
+  test.each(["linear", "quadratic", "polynomial"])("an explosion is found with %s", async maxComplexity => {
+    const files = {
+      ".eslintrc.json": JSON.stringify({ rules: { "bun/no-redos": [2, { maxComplexity }] } }),
+      "a.js": `${/^(.{1,32})(?:-?\1)+$/};`,
+    };
+    const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js"]);
+    expect(JSON.parse(stdout)[0].messages).toMatchObject([{ messageId: "exponential" }]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("growth that is allowed does not use up the budget", async () => {
+    const rules = { "bun/no-redos": [2, { maxComplexity: "quadratic", reportUnknown: true }] };
+    const files = {
+      ".eslintrc.json": JSON.stringify({ env: { es2022: true }, rules }),
+      "a.js": `${/a(?:\b[^a]|a{0,50}(?=\wb))*"*$/s};\n${/(a+)+$/};`,
+    };
+    const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js"]);
+    expect(reported(stdout)).toEqual(["2 bun/no-redos"]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("many references to a group that is nested too deeply", async () => {
+    const times = (text: string, count: number) => Buffer.alloc(text.length * count, text);
+    const files = {
+      ".eslintrc.json": JSON.stringify({ rules: { "bun/no-redos": [2, { reportUnknown: true }] } }),
+      "a.js": `/${times("(?:", 400)}(a)${times("\\1", 20_000)}${times(")", 400)}b+$/;`,
+    };
+    const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js"]);
+    expect(JSON.parse(stdout)[0].messages).toMatchObject([{ messageId: "unknown" }]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("a pattern that is too deep for the parser is not called safe", async () => {
+    const files = {
+      ".eslintrc.json": JSON.stringify({ rules: { "bun/no-redos": [2, { reportUnknown: true }] } }),
+      "a.js": `RegExp("a+${Buffer.alloc(300_000, "(")}b${Buffer.alloc(300_000, ")")}");`,
+    };
+    const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js"]);
+    expect(JSON.parse(stdout)[0].messages).toMatchObject([{ messageId: "unknown" }]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("a pattern of more than a megabyte is not parsed", async () => {
+    // The parser would reject both at once.
+    const files = {
+      ".eslintrc.json": JSON.stringify({ rules: { "bun/no-redos": [2, { reportUnknown: true }] } }),
+      "a.js": [2 ** 20, 2 ** 20 + 1].map(length => `RegExp("${Buffer.alloc(length, "+")}");\n`).join(""),
+    };
+    const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js"]);
+    expect(JSON.parse(stdout)[0].messages).toMatchObject([{ line: 2, messageId: "unknown" }]);
+    expect(exitCode).toBe(1);
+  });
+
+  const doubled = (name: string, length: number) =>
+    Array.from({ length }, (_, i) => `const ${name}${i + 1} = ${name}${i} + ${name}${i};`).join(" ");
+
+  test.each(["bun/no-redos", "no-misleading-character-class"])("%s gives up on constants that double", async rule => {
+    const files = {
+      ".eslintrc.json": JSON.stringify({ env: { es2022: true }, rules: { [rule]: 2 } }),
+      "a.js": [
+        `const a0 = ""; ${doubled("a", 40)}`,
+        // At the limit of 2 ** 14 variables, and one more.
+        `RegExp(a13 + a0 + "[👍]+$");`,
+        `RegExp(a13 + a0 + a0 + "[👍]+$");`,
+        `RegExp(a40 + "[👍]+$");`,
+      ].join("\n"),
+    };
+    const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js"]);
+    expect(reported(stdout)).toEqual([`2 ${rule}`]);
+    expect(exitCode).toBe(1);
+  });
+
+  test.each(["bun/no-redos", "no-misleading-character-class"])("%s gives up sooner on large constants", async rule => {
+    const text = `"${Buffer.alloc(2 ** 16, "a")}"`;
+    const files = {
+      ".eslintrc.json": JSON.stringify({ env: { es2022: true }, rules: { [rule]: 2 } }),
+      "a.js": [
+        `const a0 = ${text} && "", b0 = String(${text}) && ""; ${doubled("a", 8)} ${doubled("b", 7)}`,
+        // The limit is 2 ** 24 bytes. The result of a call counts too.
+        `RegExp(a7 + a0 + "[👍]+$");`,
+        `RegExp(a8 + a0 + "[👍]+$");`,
+        `RegExp(b6 + a0 + "[👍]+$");`,
+        `RegExp(b7 + a0 + "[👍]+$");`,
+      ].join("\n"),
+    };
+    const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js"]);
+    expect(reported(stdout)).toEqual([`2 ${rule}`, `4 ${rule}`]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("a variable that is modified has no value", async () => {
+    const code = [
+      `var a = "a+$"; RegExp(a);`,
+      `var b = "a+$"; b = "b"; RegExp(b);`,
+      `let c = ""; c += "y"; RegExp("a+$", c);`,
+      `const d = { source: "a+$" }; RegExp(d.source);`,
+      `const e = { source: "a+$" }; e.source = "e"; RegExp(e.source);`,
+      `const f = b + "$"; RegExp(f);`,
+      `let g0 = ""; g0 = "g"; ${doubled("g", 40)} RegExp(g40 + "a+$");`,
+      `let h0 = ""; ${doubled("h", 10)} RegExp(h10 + "a+$");`,
+    ].join("\n");
+    const files = {
+      ".eslintrc.json": JSON.stringify({ env: { es2022: true }, rules: { "bun/no-redos": 2 } }),
+      "a.js": code,
+    };
+    const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js"]);
+    expect(reported(stdout)).toEqual(["1 bun/no-redos", "4 bun/no-redos", "8 bun/no-redos"]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("nothing is measured once the worst growth is proved", async () => {
+    // Measuring finds a longer input, with an `a` before each backslash.
+    expect(await analyze([/([´'])(?:(?!\1)[^\\\r\n]|\\.)*\1/])).toEqual([
+      'This regular expression can take O(n^2) time on input like `"\\\\\'".repeat(n)`.',
+    ]);
+  });
+
+  test("the message has the number of repetitions if it comes from a count", async () => {
+    expect(await analyze([/^(?:.|\s){0,100}$/, /^(?=.{1,30}$)(\w+\s?)*$/])).toEqual([
+      'This regular expression can take exponential time on input like `"a" + " ".repeat(101)`.',
+      'This regular expression can take exponential time on input like `"a".repeat(29) + "!"`.',
+    ]);
+  });
+
+  test("the message has an input that is slow", async () => {
+    expect(await analyze([/^(\w+\s?)*$/, /\s+$/, /^x=a*a*;b*b*$/, /^("\\\n\xA0|"\\\n\xA0)*$/, /[\q{ab}]+$/v])).toEqual([
+      'This regular expression can take exponential time on input like `"a".repeat(n) + "!"`.',
+      'This regular expression can take O(n^2) time on input like `" ".repeat(n) + "a"`.',
+      'This regular expression can take O(n^3) time on input like `"x=" + "a".repeat(n) + ";" + "b".repeat(n) + "a"`.',
+      'This regular expression can take exponential time on input like `"\\"\\\\\\n\\u{a0}".repeat(n) + "a"`.',
+      "Could not determine how long this regular expression can take.",
+    ]);
+  });
+});
 
 describe.concurrent("the bun plugin", () => {
   const name = "bun/no-eager-dynamic-import";

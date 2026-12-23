@@ -1714,12 +1714,17 @@ INLINE B re_attempt(const i32* code, P s, i64 from) {
   return (state.re_registers[1] = (IS_WIDE(s) ? re_run<u16> : re_run<u8>)(code, code + 1 + code[2], s, from)) >= 0 && re_budget >= 0;
 }
 // Some of the programs that have been handed over, which Yarr keeps compiled. Another may have that address by now.
-NO_ROOT struct Handed { const i32* code; struct YarrProgram* yarr; } re_handed[16];
+// Yarr has had no quick answer for a text whose length is `hard_below` this. If waiting has not helped either, the next searches are `hasty`.
+NO_ROOT struct Handed { const i32* code; struct YarrProgram* yarr; u32 hard_below, hasty; } re_handed[16];
+// Whether the second part of this search's budget is the large one.
+NO_ROOT B re_is_patient;
 INLINE Handed& handed_at(const i32* code) { return re_handed[(u32)(u64)code * 0x9e3779b1 >> 28]; }
 // About what it takes Yarr to compile the source, and to fill its table for the whole text. It comes in two parts, and the early one needs no table.
 INLINE void re_grant(const i32* code, u64 size, P s, B is_early) {
   u64 weight = code[size - 2] < 0 ? size : std::min(size, 4ul * code[size - 3]);
-  re_is_early = is_early, re_budget = (handed_at(code).code == code ? 1024 : 128 * (512 + weight)) + (is_early ? 16l : 64l) * LEN(s);
+  re_is_early = is_early;
+  if (!is_early && re_is_patient) re_budget = 128 * (512 + size) + 256l * LEN(s);
+  else re_budget = (handed_at(code).code == code ? 1024 : 128 * (512 + weight)) + (is_early ? 16l : 64l) * LEN(s);
 }
 // The attempt at `from` has used up the budget. With RE_GO_ON, it is to be made again.
 RARE i64 re_overspend(const i32* code, u64 size, P s, i64 from, i64 last) {

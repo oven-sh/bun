@@ -272,18 +272,21 @@ RARE i64 re_hand_over(const i32* code, u64 size_and_bits, P data, u64 origin_and
   auto* p = new (fastMalloc(sizeof(YarrProgram) + 2 * count)) YarrProgram { 0, YARR_MARK, 0, JSC::Yarr::parseFlags(flags.toString())->toRaw(), count };
   for (u32 n = 0; n < count; n++) ((u16*)(p + 1))[n] = source ? str_code(source, n) : UNTYPED(u16, (P)(code + re_end(code, size)) + 2 * n);
   B is_interpreted = size_and_bits & RE_IS_INTERPRETED;
-  if (Handed known = std::exchange(handed_at(code), {}); known.yarr) {
+  B was_patient = std::exchange(re_is_patient, false);
+  Handed known = std::exchange(handed_at(code), {});
+  if (known.yarr) {
     B is_same = known.yarr->length == count && known.yarr->flags == p->flags && !memcmp(known.yarr + 1, p + 1, 2 * count);
     delete_program(is_same ? std::exchange(p, known.yarr) : known.yarr);
     // It has had the small budget of another pattern.
-    if (!is_same && known.code == code && is_interpreted) return delete_program(p), RE_GO_ON;
+    if (!is_same && known.code == code && is_interpreted) return delete_program(p), re_is_patient = true, RE_GO_ON;
+    if (!is_same || length >= known.hard_below) known = {};
   }
   Sequence text { { IMMORTAL | STRING_TAG }, length, P_R(data), size_and_bits / 2 & WIDE };
   // After one match that took the whole budget, the next one in that text is likely to. The addresses are only compared.
   static struct { const i32* code; P data; u64 length; i64 from; } spent;
   B follows = spent.code == code && spent.data == data && spent.length == length && spent.from < from;
-  // Nor is it worth waiting with hardly any of the text left.
-  B is_early = size_and_bits & 1 && !follows && length - from >= length / 256, sticky = from == last;
+  B is_early = size_and_bits & 1 && !follows, sticky = from == last;
+  if (is_interpreted && was_patient && !(size_and_bits & 1)) known.hasty = 31;
   B takes_over = !is_early;
   i64 start = from;
   // How far the search had come when it got its latest budget, and the lengths of all that it has got.
@@ -296,13 +299,24 @@ RARE i64 re_hand_over(const i32* code, u64 size_and_bits, P data, u64 origin_and
     auto* flat = form->m_flatProgram.get();
     // Where Yarr counts turns, it may give up on a match that this search would find. So that is put off as long as possible.
     B is_thorough = flat && !flat->jitCountsTurns;
+    // It is not worth waiting with hardly any of the text left.
+    B is_near_end = length - from < length / 256;
+    auto flat_of_search = [&] { return (form = yarr_form(p, sticky)) ? form->m_flatProgram.get() : nullptr; };
+    if (is_early && is_thorough && is_near_end) is_early = false, takes_over = true, flat = flat_of_search();
     if (is_early) {
       start = yarr_first_start(*form, (P)&text, from);
       takes_over = is_thorough && !sticky && (start > from + 64 || flat->skipsStartsBehindFailedRuns);
+      // If it counts turns, an answer that is not quick may take a million of them.
+      if (!is_thorough && start <= last && (is_interpreted || is_near_end)) {
+        if (!known.hard_below && (flat = flat_of_search()))
+          if (auto found = yarr_quick_start(flat, (P)&text, start)) return takes_over = true, (void)(start = from = *found);
+        known.hard_below = known.hard_below ?: is_interpreted * (2 * length + 16);
+        re_is_patient = !known.hasty, known.hasty -= !!known.hasty;
+      }
       if (!takes_over) return;
     } else if (!is_interpreted && from > progress.from && progress.granted < 1 << 22 && yarr_lacks_table(flat, length)) {
       // Yarr would make much the same search as compiled code, but slowly.
-      if (auto known = progress.granted ? std::nullopt : yarr_quick_start(flat, (P)&text, from)) return (void)(start = from = *known);
+      if (auto found = progress.granted ? std::nullopt : yarr_quick_start(flat, (P)&text, from)) return (void)(start = from = *found);
       return takes_over = false, (void)(progress = { from, progress.granted + length + 512 });
     } else if (is_thorough) spent = { code, data, length, from };
     // Yarr always tries such a pattern where a search starts, and the engine may never get to this place.
@@ -310,7 +324,7 @@ RARE i64 re_hand_over(const i32* code, u64 size_and_bits, P data, u64 origin_and
     if (!is_early) start = from = yarr_remembered_start(flat, (P)&text, from);
   });
   i64 at = start > length ? -1 : !takes_over ? RE_GO_ON - (start - from) : yarr_run(p, (P)&text, from, sticky);
-  return count > 1024 ? delete_program(p) : (void)(handed_at(code) = { code, p }), at;
+  return count > 1024 ? delete_program(p) : (void)(handed_at(code) = { code, p, known.hard_below, known.hasty }), at;
 }
 // Why a pattern is invalid.
 static P re_problem(P source, P flags) {

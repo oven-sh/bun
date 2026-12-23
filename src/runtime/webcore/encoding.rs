@@ -325,7 +325,9 @@ fn to_string_comptime<const ENCODING: u8>(
     input: &[u8],
     global: &JSGlobalObject,
 ) -> JsResult<JSValue> {
-    to_bun_string_comptime::<ENCODING>(input).into_js(global)
+    let string = to_bun_string_comptime::<ENCODING>(input).into_js(global)?;
+    bun_jsc::JSString::did_decode(string, global);
+    Ok(string)
 }
 
 pub(crate) fn to_bun_string(input: &[u8], encoding: Encoding) -> BunString {

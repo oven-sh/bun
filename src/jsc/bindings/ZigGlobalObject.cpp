@@ -77,6 +77,7 @@
 #include "JavaScriptCore/VM.h"
 #include "AsyncContextFrame.h"
 #include "BunClientData.h"
+#include "DecodedString.h"
 #include "BunHeapSampler.h"
 #include "bun_malloc.h"
 #include "BunObject.h"
@@ -2211,7 +2212,7 @@ JSC_DEFINE_HOST_FUNCTION(functionATOB,
         return {};
     }
 
-    RELEASE_AND_RETURN(throwScope, JSValue::encode(jsString(vm, result.releaseReturnValue())));
+    RELEASE_AND_RETURN(throwScope, JSValue::encode(Bun::jsDecodedString(vm, result.releaseReturnValue())));
 }
 
 JSC_DEFINE_HOST_FUNCTION(functionReportError,

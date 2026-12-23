@@ -14,6 +14,7 @@
 #include "JavaScriptCore/JSCJSValue.h"
 
 #include "JSBuffer.h"
+#include "DecodedString.h"
 #include "BunString.h"
 
 #include "JavaScriptCore/ArgList.h"
@@ -2309,7 +2310,7 @@ JSC::EncodedJSValue jsBufferToStringFromBytes(JSGlobalObject* lexicalGlobalObjec
         }
 
         memcpy(data.data(), bytes.data(), bytes.size());
-        return JSValue::encode(jsString(vm, WTF::move(str)));
+        return JSValue::encode(Bun::jsDecodedString(vm, WTF::move(str)));
     }
     case BufferEncodingType::ucs2:
     case BufferEncodingType::utf16le: {
@@ -2323,7 +2324,7 @@ JSC::EncodedJSValue jsBufferToStringFromBytes(JSGlobalObject* lexicalGlobalObjec
             return Bun::ERR::MEMORY_ALLOCATION_FAILED(scope, lexicalGlobalObject);
         }
         memcpy(reinterpret_cast<void*>(data.data()), bytes.data(), u16length * 2);
-        return JSValue::encode(jsString(vm, WTF::move(str)));
+        return JSValue::encode(Bun::jsDecodedString(vm, WTF::move(str)));
     }
     case BufferEncodingType::ascii: {
         std::span<Latin1Character> data;
@@ -2332,7 +2333,7 @@ JSC::EncodedJSValue jsBufferToStringFromBytes(JSGlobalObject* lexicalGlobalObjec
             return Bun::ERR::MEMORY_ALLOCATION_FAILED(scope, lexicalGlobalObject);
         }
         Bun__encoding__writeLatin1(byteCast<Latin1Character>(bytes.data()), bytes.size(), byteCast<uint8_t>(data.data()), data.size(), static_cast<uint8_t>(encoding));
-        return JSValue::encode(jsString(vm, WTF::move(str)));
+        return JSValue::encode(Bun::jsDecodedString(vm, WTF::move(str)));
     }
 
     case WebCore::BufferEncodingType::utf8:
@@ -2341,7 +2342,7 @@ JSC::EncodedJSValue jsBufferToStringFromBytes(JSGlobalObject* lexicalGlobalObjec
     case WebCore::BufferEncodingType::hex: {
         constexpr size_t lengthOfLongestDigest = 64;
         if (bytes.size() <= lengthOfLongestDigest && encoding == BufferEncodingType::base64)
-            return JSValue::encode(jsString(vm, WTF::base64EncodeToString(bytes)));
+            return JSValue::encode(Bun::jsDecodedString(vm, WTF::base64EncodeToString(bytes)));
         if (bytes.size() <= lengthOfLongestDigest && encoding == BufferEncodingType::hex) {
             std::span<Latin1Character> digits;
             auto text = String::createUninitialized(bytes.size() * 2, digits);
@@ -2352,7 +2353,7 @@ JSC::EncodedJSValue jsBufferToStringFromBytes(JSGlobalObject* lexicalGlobalObjec
                 *next++ = digit(byte >> 4);
                 *next++ = digit(byte & 15);
             }
-            return JSValue::encode(jsString(vm, WTF::move(text)));
+            return JSValue::encode(Bun::jsDecodedString(vm, WTF::move(text)));
         }
         EncodedJSValue res = Bun__encoding__toString(bytes.data(), bytes.size(), lexicalGlobalObject, static_cast<uint8_t>(encoding));
         RETURN_IF_EXCEPTION(scope, {});

@@ -3,6 +3,7 @@
 #include "Bindgen/IDLConvert.h"
 #include "BunString.h"
 #include "CanStayInClone.h"
+#include "DecodedString.h"
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/StringConstructor.h>
 #include <wtf/UnalignedAccess.h>
@@ -134,6 +135,11 @@ extern "C" StringImpl* JSC__JSValue__toStringImpl(EncodedJSValue value, JSGlobal
 extern "C" EncodedJSValue JSC__JSString__adopt(JSGlobalObject* globalObject, StringImpl* string)
 {
     return JSValue::encode(jsString(globalObject->vm(), String(adoptRef(*string))));
+}
+
+extern "C" void JSC__JSString__didDecode(JSString* string, JSGlobalObject* globalObject)
+{
+    didDecodeString(globalObject->vm(), string);
 }
 
 // It refs `string` before it allocates.

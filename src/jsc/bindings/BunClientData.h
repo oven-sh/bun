@@ -316,6 +316,9 @@ public:
 
     // Counts `delete require.cache[key]`, also of a key that is not there.
     uint32_t requireCacheDeletions { 0 };
+
+    // See didDecodeString().
+    size_t unreportedStringBytes { 0 };
     // Boxed, because a sweep can remove one module's record while another's is in use.
     WTF::HashMap<const Bun::JSCommonJSModule*, std::unique_ptr<Bun::RepeatedRequests>> repeatedRequests;
 

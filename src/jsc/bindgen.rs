@@ -364,6 +364,13 @@ impl<'a> JsHeap<'a> {
             .ok_or_else(|| self.string_too_long())
     }
 
+    /// See [`JSString::did_decode`].
+    #[inline]
+    pub fn did_decode_string(&self, string: JsLocal<'a, JSString>) -> JsLocal<'a, JSString> {
+        JSString::did_decode(string.to_js(), self.global_object());
+        string
+    }
+
     #[inline]
     pub fn empty_string(&self) -> JsLocal<'a, JSString> {
         JsLocal::from_raw(JSValue::js_empty_string(self.global_object()))

@@ -269,11 +269,12 @@ impl TextDecoder {
             self.lead_byte = None;
             self.lead_surrogate = None;
         }
-        if stream {
-            self.decode_slice::<false>(heap, chunk)
+        let string = if stream {
+            self.decode_slice::<false>(heap, chunk)?
         } else {
-            self.decode_slice::<true>(heap, chunk)
-        }
+            self.decode_slice::<true>(heap, chunk)?
+        };
+        Ok(heap.did_decode_string(string))
     }
 
     /// An answer that is too long or cannot be allocated changes nothing that is carried to the next chunk, unless encoding_rs has read this one.

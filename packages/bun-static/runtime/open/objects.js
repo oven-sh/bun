@@ -129,11 +129,17 @@ function changePrototype(o, proto) {
     if (above === o || ($is(above, "host") && exposedIds.has(o) && engine("inherits", above, o)))
       return "cyclic __proto__ value";
   if (__mentions.stack && o.$$frames && proto !== Error.prototype && !(proto instanceof Error)) ownStack(o);
-  keepSteps(o);
+  (keepSteps(o), keepTimer(o));
   if (isWatched(o)) tellEngine("reparent", o, proto);
   if (engineLeads) reparentWithEngine(o, proto);
   else if (!isRemote(o)) $c_dyn_set_prototype(o, proto);
   return "";
+}
+/** The loop goes on calling these. */
+function keepTimer(o) {
+  if (!(o instanceof Timer) || !$hasOwn(o, "$$timerState")) return;
+  [o.$$start, o.$$fire, o.$$stop, o.$$cancel, o.$$hold] = [o.$$start, o.$$fire, o.$$stop, o.$$cancel, o.$$hold];
+  [o.$$change, o.$$moveToEngine, o.$$noteMove, o.$$send] = [o.$$change, o.$$moveToEngine, o.$$noteMove, o.$$send];
 }
 /** Only a dynamic object has a state, and the build may have closed one with a fixed layout. */
 const isExtensible = o =>

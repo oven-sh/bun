@@ -1156,6 +1156,7 @@ Neither do `readUInt32LE`, `getUint32` and their kin. On an array of more than e
 
 Bun's printers, its deep equality and its serializer read an object's internals, so they ask for a wrapper's **likeness** (`BunStaticTierLikeness.h`): a shallow copy of the right class, which keeps its identity and crosses back as the original.
 That of a plain object takes one request (`literalSender` in `runtime/host.js`). Its size counts towards the next collection.
+A getter may change what has yet to be cloned, so the serializer takes the members of a likeness one at a time (`readerOf`).
 
 A built-in that static code has too must be recognized when the engine sends it. Looking up all of them at the start would load most of Bun's modules. So each has a **mark**, which is the name of its class or else its longest key, and is looked up when something with that mark first crosses (`identify`).
 All are looked up before the program changes one or gets another realm, and before the engine can run any code but Bun's own, which might put a polyfill in the place of one.
@@ -1184,7 +1185,9 @@ With the system library, the engine hears of less:
 - **When the engine gives static code a turn,** it says whether it has ticks or jobs. If not, static code runs its own, and goes on with its next timer or event, up to its first request (`finishAlone`). The engine then ends the turn. If the request came from a job, it begins with the other jobs.
 - **The engine's ticks and jobs have no request below them,** as they have no script below them in Bun.
   So to run them in the middle of a turn, static code replies early and leaves its stack as it is (`pauseTurn`). The engine's loop runs them, and then resumes it (`Guest::finishTurn`). The entry and a timer that the engine has can pause too.
-- **The turn in which the engine starts** goes on where it was. Static code fires the rest of its timeouts itself, and the rest of its immediates are all that the engine's first turn has.
+- **The turn in which the engine starts** goes on where it was. Static code serves the rest of its events and timeouts itself, and tells the engine which other steps are left (`Rest`, `run_static_entry`).
+  That works because the static loop has the steps of Bun's: `drainJobs` follows `Run::start`, `runBatches` follows `EventLoop::tick`, and `runTimers` follows `auto_tick_active`. They decide when a rejection counts as unhandled, and what still runs after a fatal error.
+- **A dispatch** whose target crosses in a listener is finished by the engine, from the next listener on (`finish_dispatch`).
 
 Once an open program uses `node:vm`, which native code reports before it makes a context or sets a time limit, three things change. A wrapper lives as long as its object, since a context is found by it. A timeout unwinds the static frames above it by failing their requests.
 In the parts of a program that names `node:vm`, the limit of the stack is a variable, which loops check too. The engine raises it while it wants to terminate (`setStaticStackLimit`), and the program's handlers then pass the exception on. The runtime's calls of accessors and bound functions look at it too (`call_at_limit`).

@@ -1,0 +1,68 @@
+// Each program in scenes/ has to print what Bun prints and end with its code, wherever the engine starts.
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+
+async function run(cmd: string[]) {
+  await using proc = Bun.spawn({ cmd: isASAN ? ["setarch", "-R", ...cmd] : cmd, stderr: "pipe", env: bunEnv });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { lines: stdout.split("\n").slice(0, -1), stderr, exitCode };
+}
+const sourceOf = (name: string) => join(import.meta.dir, "scenes", name);
+async function compare(name: string, flags: string[], calls: unknown[][]) {
+  using directory = tempDir("bun-static-scenes", {});
+  const [cli, output] = [join(import.meta.dir, "../cli.ts"), join(`${directory}`, "main")];
+  expect(await run([bunExe(), cli, sourceOf(name), "-o", output, "--check", ...flags])).toMatchObject({ exitCode: 0 });
+  // An entry that waits for another file runs in a task, unlike that of an executable.
+  const bundle = `${output}.mjs`;
+  await run([bunExe(), "build", sourceOf(name), "--target=bun", "--outfile", bundle]);
+  let successes = 0;
+  for (const args of calls.map(args => args.flat().map(String))) {
+    const { lines, exitCode } = await run([bunExe(), bundle, ...args]);
+    expect({ args, ...(await run([output, ...args])) }).toMatchObject({ args, lines, exitCode });
+    if (lines.length && !exitCode) successes++;
+  }
+  expect(successes).toBeGreaterThan(0);
+}
+const product = (...lists: unknown[][]) =>
+  lists.reduce<unknown[][]>((all, list) => all.flatMap(args => list.map(item => [...args, item])), [[]]);
+const seeds = (count: number) => [...Array(count).keys()];
+const [PARTS, OPEN] = [["--without=inference"], ["--without=closed"]];
+
+describe.concurrent.skipIf(!hasTier)("as in Bun", () => {
+  test("rejections, fatal errors and exits", () => {
+    const features = [[], ["listeners", "chains"], ["listeners", "await", "odd"], ["await", "odd"]];
+    return compare("endings.mjs", PARTS, product(seeds(16), [-1, 0, 2, 6], features));
+  });
+
+  test.each([
+    ["closed", []],
+    ["open", OPEN],
+  ])("rejections and timers that are not referenced, %s", (_, flags) =>
+    compare("plain-endings.mjs", flags, product(seeds(40), [-1, 0, 2, 5])),
+  );
+
+  test("getters that change what is being cloned", () =>
+    compare("clones.mjs", PARTS, product(["clone", "serialize", "engine", "transfer", "port"], [0, 1, 2])));
+
+  test("the private fields of timers", () => compare("timers.mjs", PARTS, product(["never", "first", "later"])));
+
+  test("storages that are disabled", () =>
+    compare("storages.mjs", PARTS, product(["static"], [[], "static", "engine", ["static", "engine"]])));
+
+  test.each([
+    ["parts", PARTS],
+    ["open", OPEN],
+  ])("a dispatch or an abort that the engine joins, %s", (_, flags) =>
+    compare("listeners.mjs", flags, product(["target", "port", "channel"], ["", "outside", "inside", "calls"])),
+  );
+
+  test("timers that are traced", () => compare("traced.mjs", PARTS, [[], ["first"]]));
+
+  test("single cases", async () => {
+    const { lines: names } = await run([bunExe(), sourceOf("cases.mjs")]);
+    await compare("cases.mjs", PARTS, product(names, ["", "first"]));
+  });
+});

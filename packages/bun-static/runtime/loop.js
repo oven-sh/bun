@@ -22,8 +22,6 @@ let topLevels = 0;
 let engineAwaits = false;
 const beginTopLevel = () => void topLevels++;
 const endTopLevel = () => void (!--topLevels && engineAwaits && engine("endTopLevel"));
-const waitsForAnything = () => topLevels > 0;
-const hasTimersToRun = () => heldTimers > 0 || (waitsForAnything() && timeouts.length + immediates.length > 0);
 function finishTopLevel() {
   while (isInJob && jobs.length && !engineLeads) runInOwnContext($shift(jobs));
   isInJob = false;
@@ -125,8 +123,23 @@ function finishTurn() {
     if (engineLeads) return runJobsEarly(loaderJobs);
   } while (ticks.length);
   if (failedStream) reportFailedWrite();
-  for (const promise of rejections) if (!promise.$$handled) uncaught(rejectionOf(promise));
+}
+/** As `unhandled_error_counter`. Only immediates, and a top level that awaits, keep the loop going then. */
+let hasFailed = false;
+/** As `is_event_loop_alive_excluding_immediates` and `is_event_loop_alive`. */
+const isLoopActive = () => !hasFailed && heldTimers > 0;
+const isLoopAlive = () => immediates.length > 0 || isLoopActive();
+/** As `handleRejectedPromises`. */
+function reportRejections() {
+  "use shared";
+  if (engineLeads) return leaveRest(Rest.REJECTIONS);
+  for (const promise of rejections) {
+    if (promise.$$handled) continue;
+    (printUncaught(rejectionOf(promise)), (hasFailed = true));
+    if (exitCode !== undefined) exitCode = 1;
+  }
   $truncate(rejections, 0);
+  if (hasEntryFailed) $c_sys_exit(1);
 }
 /** Nothing is left that could settle what a top level awaits. */
 function reportUnsettled(isQuiet) {
@@ -137,14 +150,46 @@ function reportUnsettled(isQuiet) {
   $c_sys_write(2, "Warning: Detected unsettled top-level await at file://");
   ($c_sys_write(2, __inParts ? scriptPath() : (__script ?? "")), $c_sys_write(2, "\n\n"));
 }
-/** The compiler calls this behind the top level. */
+/** Whether this turn is one of `wait_for_entry_point`. It is not if the entry ends in a task, which Bun runs before it. */
+let awaitsEntry = false;
+/** As `Run::start`. The compiler calls this behind the top level. */
 function drainJobs() {
-  (finishTopLevel(), finishTurn());
-  while (hasTimersToRun() && !engineLeads) runTimers();
-  if (engineLeads) leaveToEngine();
-  else if (topLevels > 0) reportUnsettled(false);
-  if (exitCode !== undefined) $c_sys_exit(exitCode | 0);
+  (finishTopLevel(), finishTurn(), reportRejections(), (awaitsEntry = true));
+  while (topLevels > 0 && timeouts.length + immediates.length > 0 && !engineLeads) (runTimers(), reportRejections());
+  for (awaitsEntry = false; isLoopAlive() && !engineLeads; runTimers()) if (rejections.length) reportRejections();
+  if (engineLeads) leaveLoop();
+  if (topLevels > 0 && !hasFailed) reportUnsettled(false);
+  reportRejections();
+  if (hasFailed || exitCode !== undefined) $c_sys_exit(hasFailed ? 1 : exitCode | 0);
 }
+/** What the engine has to do of the turn that it has started in, as in src/jsc/event_loop.rs. The next byte counts the refills so far. */
+// prettier-ignore
+const Rest = { TASKS: 1, REFILL: 2, POLL: 4, REJECTIONS: 8, WAIT_FOR_ENTRY: 16, END_OF_TURN: 32, END_OF_BEFORE_EXIT: 64, IMMEDIATES: 128 };
+let restOfTurn = 0;
+const leaveRest = steps => void (restOfTurn |= steps);
+/** How many of the engine's first immediates stand for timers of that turn. */
+let timersOfTurn = 0;
+function leaveLoop() {
+  if (!(restOfTurn & Rest.WAIT_FOR_ENTRY)) leaveRest(Rest.END_OF_TURN);
+  ($c_host_leave_turn(restOfTurn, timersOfTurn | 0), leaveToEngine());
+}
+/** As in natives/Natives.h. */
+const Guest = {
+  KEEPS_ALIVE: 1,
+  EXPECTS_EVENTS: 2,
+  HAS_DUE_IMMEDIATES: 4,
+  HAS_NEW_IMMEDIATES: 8,
+  IS_AMONG_JOBS: 16,
+  IS_AMONG_IMMEDIATES: 32,
+  IS_DRAINING: 128,
+  PAUSES: 256,
+  HAS_FAILED: 512,
+  HAS_PRINTED_ERROR: 1024,
+  HAS_DRAINED: 2048,
+  IS_COMMON_JS: 4096,
+  HAS_REJECTIONS_OF_TASKS: 8192,
+  IS_AMONG_TASKS: 16384,
+};
 /** Comes before the first request that is more than a question. */
 function handOver() {
   "use reserve";
@@ -154,11 +199,13 @@ function handOver() {
   if (__open && !__inParts ? __mentions.timeLimits : __mentions.vm) $c_host_allow_timeouts();
   beforeHandOver();
   const now = $c_sys_clock(1);
-  while (hasDueTimeout() && !keepsTimeouts()) nextTimeout().$$moveToEngine(-1);
-  while (immediates.length && !keepsImmediates()) $shift(immediates).$$moveToEngine(-1);
+  for (; hasDueTimeout() && !keepsTimeouts(); timersOfTurn++) nextTimeout().$$moveToEngine(-1);
+  for (; immediates.length && !keepsImmediates(); $shift(immediates).$$moveToEngine(-1))
+    if (dueImmediates > 0) (dueImmediates--, (timersOfTurn += +timerHas($at(immediates, 0), TimerIs.WAITING)));
+  if (timersOfTurn || (hasBegunImmediates && !keepsImmediates())) leaveRest(Rest.IMMEDIATES);
   while (timeouts.length && !keepsTimeouts()) {
     const timer = nextTimeout();
-    timer.$$moveToEngine($max(Math.ceil(timer.$$due - now), 1));
+    timer.$$moveToEngine($max(Math.ceil(timer.$$due - now), 0));
   }
   if (hasTicked) (engine("prepareTicks", isInJob), (loaderJobs = $c_host_microtasks() - announcedJobs));
   // Making a stream puts EventEmitter.prototype above the process.
@@ -168,7 +215,13 @@ function handOver() {
   afterHandOver(now);
 }
 const beforeHandOver = () => {};
-const afterHandOver = began => {};
+function afterHandOver(began) {
+  if (!hasFailed) return;
+  const code = engine("get", process, "exitCode");
+  $c_host_wake(Infinity, Guest.HAS_FAILED | Guest.HAS_PRINTED_ERROR);
+  // The program may have set it since.
+  if (code !== undefined) engine("set", process, "exitCode", exitCode);
+}
 /** Whether they stay in the heap below when the engine leads. */
 const keepsTimeouts = () => false;
 const keepsImmediates = () => false;
@@ -227,11 +280,30 @@ function nextTimeout() {
 /** The time at which this turn of the loop looked at the timeouts. */
 let dueUntil = 0;
 const hasDueTimeout = () => timeouts.length > 0 && $at(timeouts, 0).$$due <= dueUntil;
+/** How many of the first ones belong to this turn of the loop. */
+let dueImmediates = 0;
+/** From the first immediate of a turn up to its timeouts. */
+let hasBegunImmediates = false;
+/** Behind an immediate that throws, the ticks and the jobs wait for the next one. */
+let hasThrown = false;
+function runImmediates() {
+  "use shared";
+  // The engine is told of them all.
+  for (dueImmediates = immediates.length; dueImmediates > 0 && !engineLeads;) {
+    dueImmediates--;
+    if (!mayRunImmediate($at(immediates, 0))) $shift(immediates).$$stop(true);
+    else if (((hasThrown = false), $shift(immediates).$$fire(), !hasThrown || !dueImmediates)) finishTurn();
+  }
+}
+const mayRunImmediate = timer => timerHas(timer, TimerIs.WAITING) && (timerHas(timer, TimerIs.HELD) || isLoopActive());
+/** As `auto_tick_active`. */
 function runTimers() {
   "use shared";
-  for (let n = immediates.length; n > 0 && immediates.length; n--) ($shift(immediates).$$fire(), finishTurn());
-  if (!timeouts.length || !hasTimersToRun()) return;
-  if (!immediates.length) $c_sys_sleep($max($at(timeouts, 0).$$due - $c_sys_clock(1), 0));
+  ((hasBegunImmediates = true), runImmediates(), (hasBegunImmediates = false));
+  if (engineLeads) return leaveRest(Rest.POLL);
+  if (!timeouts.length) return;
+  if (!immediates.length && !rejections.length && (awaitsEntry ? topLevels > 0 : isLoopActive()))
+    $c_sys_sleep($max($at(timeouts, 0).$$due - $c_sys_clock(1), 0));
   for (dueUntil = $c_sys_clock(1); hasDueTimeout(); finishTurn()) $at(timeouts, 0).$$fire();
 }
 /** Equal delays keep their order even if the clock has not moved. */
@@ -240,10 +312,20 @@ const dueIn = delay => (lastDue = $max($c_sys_clock(1), lastDue + 1e-5)) + delay
 // prettier-ignore
 const TimerIs = {
   WAITING: 1, HELD: 2, FIRING: 4, REPEATING: 8, EXACT: 16, POSTPONED: 32, MOVED: 64, SENT: 128,
-  /** Its "_idleTimeout" is -1, so it does not start again. */
-  LAST: 256,
+  /** Only a "_repeat" that its callback sets starts it again. */
+  CLEARED: 256,
   /** An interval, by its own callback. */
   REFRESHED: 512,
+  /** The program has asked for its number. */
+  NUMBERED: 1024,
+  /** It has "$$fields", since the program has set one. */
+  EDITED: 2048,
+  /** It holds the loop again when it starts. */
+  RELEASED: 4096,
+  /** Its "$$callback" passes arguments on. Given true, that returns the function and the arguments. */
+  WRAPPED: 8192,
+  /** As in Bun, its number clears it only once. */
+  UNNUMBERED: 16384,
 };
 const timerHas = (timer, bit) => (timer.$$timerState & bit) !== 0;
 const markTimer = (timer, bit, isOn) =>
@@ -296,7 +378,8 @@ class Timer {
       this.$$number,
       delay,
       timerHas(this, TimerIs.REPEATING) && timerHas(this, TimerIs.EXACT),
-      timerHas(this, TimerIs.HELD),
+      // A timeout that is due fires in any case.
+      timerHas(this, TimerIs.HELD) || (delay < 0 && this.$$delay >= 0),
     );
   }
   $$noteMove(isExact) {
@@ -321,18 +404,17 @@ class Timer {
       markTimer(this, TimerIs.POSTPONED, false);
       if (left > 0) return this.$$moveToEngine(left);
     }
+    if (!this.$$callback) return this.$$cancel();
     const repeats = timerHas(this, TimerIs.REPEATING);
     if (!repeats) this.$$stop(timerHas(this, TimerIs.EXACT));
-    else if (timerHas(this, TimerIs.LAST)) this.$$stop(false);
     else if (!timerHas(this, TimerIs.EXACT)) (this.$$stop(false), this.$$start());
     this.$$timerState = (this.$$timerState & ~TimerIs.REFRESHED) | TimerIs.FIRING;
     try {
       callTimer(this);
     } finally {
-      // The callback may have cleared or refreshed it, or set its "_repeat" to null.
-      if (repeats && !timerHas(this, TimerIs.REPEATING | TimerIs.REFRESHED)) this.$$stop(false);
-      if (timerHas(this, TimerIs.FIRING) && !timerHas(this, TimerIs.WAITING)) numberedTimers.delete(this.$$number);
+      if (timerHas(this, TimerIs.EDITED)) heedFields?.(this, repeats);
       markTimer(this, TimerIs.FIRING, false);
+      if (timerHas(this, TimerIs.NUMBERED) && !timerHas(this, TimerIs.WAITING)) noteNumber(this);
       if (this.$$delay < 0) ((this.$$callback = undefined), (this.$$timerContext = undefined));
     }
   }
@@ -340,13 +422,14 @@ class Timer {
     "use shared";
     if (isHeirOfTimer(this)) return;
     if (timerHas(this, TimerIs.WAITING)) (this.$$stop(false), dropImmediate(this));
-    numberedTimers.delete(this.$$number);
-    this.$$callback = undefined;
-    if (timerHas(this, TimerIs.FIRING)) markTimer(this, TimerIs.FIRING, false);
+    if (timerHas(this, TimerIs.NUMBERED) && !timerHas(this, TimerIs.FIRING)) numberedTimers.delete(this.$$number);
+    if (this.$$delay < 0) this.$$callback = undefined;
+    this.$$timerState = (this.$$timerState & ~TimerIs.FIRING) | TimerIs.CLEARED;
   }
   $$hold(isHeld) {
     "use shared";
-    if (isHeirOfTimer(this)) return this;
+    if (isHeirOfTimer(this) || (isHeld && timerHas(this, TimerIs.RELEASED))) return this;
+    markTimer(this, TimerIs.RELEASED, false);
     if (
       engineLeads &&
       timerHas(this, TimerIs.MOVED) &&
@@ -392,15 +475,25 @@ class Timer {
     this.$$cancel();
   }
   [Symbol.toPrimitive]() {
-    if (timerHas(this, TimerIs.WAITING)) numberedTimers.set(this.$$number, this);
+    if (this.$$delay >= 0 && !timerHas(this, TimerIs.NUMBERED | TimerIs.UNNUMBERED) && !isHeirOfTimer(this))
+      (markTimer(this, TimerIs.NUMBERED, true), noteNumber(this));
     return this.$$number;
   }
 }
+function noteNumber(timer) {
+  "use shared";
+  if (timerHas(timer, TimerIs.WAITING | TimerIs.FIRING)) return void numberedTimers.set(timer.$$number, timer);
+  numberedTimers.delete(timer.$$number);
+  keepIdleTimer(timer);
+}
+/** A timeout that has fired may be cleared by its number, and then "refresh" does nothing. The number must not keep it. */
+const keepIdleTimer = timer => {};
+const idleTimer = number => {};
 /** The engine's timer takes the current context, which has to be the one that made this timer. */
 function startInOwnContext(timer) {
   if (!__open || !__mentions.context) return void timer.$$start();
   const restore = inCurrentContext(() => {});
-  runInOwnContext(() => (timer.$$timerContext(), timer.$$start()));
+  runInOwnContext(() => (timer.$$timerContext?.(), timer.$$start()));
   restore();
 }
 /** An interval starts again before its callback. */
@@ -408,6 +501,7 @@ const hasRestarted = timer =>
   timerHas(timer, TimerIs.FIRING) && timerHas(timer, TimerIs.REPEATING) && timerHas(timer, TimerIs.WAITING);
 /** The last "_idleStart" that was read, with its fraction. Next.js copies it to the timeouts that must fire right behind that one. */
 let exactStart = 0;
+const heedStart = (timer, start) => void (Number.isFinite(start) && moveStart(timer, $min(+start, 2 ** 42)));
 function moveStart(timer, start) {
   const delay = timer.$$delay;
   let due = (start === Math.floor(exactStart) ? (exactStart += 1e-5) : $max(start, -delay)) + delay;
@@ -421,6 +515,52 @@ function moveStart(timer, start) {
   timer.$$delay = delay;
   markTimer(timer, TimerIs.EXACT, false);
 }
+/** As in src/runtime/timer/TimeoutObject.rs, they only count when it is refreshed, and after its callback. */
+function fieldsOfTimer(timer) {
+  "use shared";
+  (markTimer(timer, TimerIs.EDITED, true), (heedFields = finishEditedTimer));
+  return (timer.$$fields ??= { idleTimeout: timer.$$delay, repeat: usualRepeat(timer), call: undefined });
+}
+const usualRepeat = timer => (timerHas(timer, TimerIs.REPEATING) ? timer.$$delay : null);
+/** Only a program that sets a field has this code. */
+let heedFields;
+const mayStartAgain = timer =>
+  !timerHas(timer, TimerIs.CLEARED) &&
+  (!timerHas(timer, TimerIs.EDITED) ||
+    (timer.$$fields?.idleTimeout !== -1 && !(timerHas(timer, TimerIs.REPEATING) && timer.$$fields?.repeat === null)));
+function holdAgain(timer) {
+  if (timerHas(timer, TimerIs.RELEASED)) (markTimer(timer, TimerIs.RELEASED, false), timer.$$hold(true));
+}
+function finishEditedTimer(timer, wasInterval) {
+  if (!wasInterval) return makeInterval(timer, timer.$$fields);
+  if (mayStartAgain(timer)) return holdAgain(timer);
+  if (!timerHas(timer, TimerIs.REFRESHED)) timer.$$stop(false);
+  if (!timerHas(timer, TimerIs.WAITING)) return;
+  if (timerHas(timer, TimerIs.HELD)) (timer.$$hold(false), markTimer(timer, TimerIs.RELEASED, true));
+  if (timer.$$givenDue === timer.$$due) heedStart(timer, timer.$$givenStart);
+}
+function makeInterval(timer, fields) {
+  const { idleTimeout, repeat } = fields;
+  if (repeat === null || typeof idleTimeout !== "number" || idleTimeout === -1) return;
+  fields.idleTimeout = repeat;
+  if (repeat !== -1) timer.$$stop(false);
+  beforeNewDelay(timer);
+  timer.$$delay = typeof repeat === "number" && !(repeat < 1 || repeat > 2 ** 31 - 1) ? repeat | 0 : 1;
+  (markTimer(timer, TimerIs.REPEATING, true), markTimer(timer, TimerIs.EXACT, false));
+  if (repeat !== -1) (markTimer(timer, TimerIs.CLEARED, false), startAgain(timer));
+}
+function startAgain(timer) {
+  startInOwnContext(timer);
+  if (timerHas(timer, TimerIs.NUMBERED)) noteNumber(timer);
+}
+/** The callback, then its arguments. */
+const callOf = timer =>
+  timer.$$fields?.call ?? (timerHas(timer, TimerIs.WRAPPED) ? timer.$$callback(true) : [timer.$$callback]);
+/** What "_onTimeout" was set to. A promise is what Bun.sleep has there. */
+function callGiven() {
+  const [f, ...args] = this.$$fields.call;
+  f instanceof Promise ? f.$$state === PENDING && resolvePromise(f, undefined) : $call(f, this, ...args);
+}
 class Timeout extends Timer {
   get _idleStart() {
     exactStart = this.$$due - this.$$delay;
@@ -428,48 +568,39 @@ class Timeout extends Timer {
   }
   set _idleStart(start) {
     if (isHeirOfTimer(this)) return;
-    if (timerHas(this, TimerIs.WAITING) && Number.isFinite(start)) moveStart(this, $min(+start, 2 ** 42));
+    if (timerHas(this, TimerIs.WAITING) && !hasRestarted(this)) heedStart(this, start);
     [this.$$givenStart, this.$$givenDue] = [start, this.$$due];
   }
   get _idleTimeout() {
-    return timerHas(this, TimerIs.LAST) ? -1 : this.$$delay;
+    return timerHas(this, TimerIs.EDITED) ? this.$$fields?.idleTimeout : this.$$delay;
   }
-  set _idleTimeout(delay) {
-    beforeNewDelay(this);
-    markTimer(this, TimerIs.LAST, delay === -1);
-    if (delay >= 0) ((this.$$delay = delayOf(delay)), markTimer(this, TimerIs.EXACT, false));
-    else if (delay !== -1) this.$$cancel();
-    else if (hasRestarted(this) && !isHeirOfTimer(this))
-      timerHas(this, TimerIs.REFRESHED) ? this.$$hold(false) : this.$$stop(false);
+  set _idleTimeout(value) {
+    fieldsOfTimer(this).idleTimeout = value;
   }
   get _repeat() {
-    return timerHas(this, TimerIs.REPEATING) ? this.$$delay : null;
+    return timerHas(this, TimerIs.EDITED) ? this.$$fields?.repeat : usualRepeat(this);
   }
-  set _repeat(delay) {
-    // The engine's interval has to be stopped when it fires next.
-    if (delay == null && timerHas(this, TimerIs.REPEATING)) markTimer(this, TimerIs.EXACT, false);
-    markTimer(this, TimerIs.REPEATING, delay != null);
-    if (timerHas(this, TimerIs.LAST)) return;
-    if (timerHas(this, TimerIs.REPEATING)) this._idleTimeout = delay;
-    if (timerHas(this, TimerIs.REPEATING) && timerHas(this, TimerIs.FIRING) && !timerHas(this, TimerIs.WAITING))
-      this.$$start();
+  set _repeat(value) {
+    fieldsOfTimer(this).repeat = value;
   }
   get _onTimeout() {
-    const run = this.$$callback;
-    return run ? () => void $call(run, this) : null;
+    return callOf(this)[0];
   }
   set _onTimeout(f) {
-    typeof f === "function" ? (this.$$callback = f) : this.$$cancel();
+    (fieldsOfTimer(this).call = callOf(this))[0] = f;
+    ((this.$$callback = f ? callGiven : undefined), (this.$$timerContext = undefined));
   }
   close() {
     return (this.$$cancel(), this);
   }
   refresh() {
     if (isHeirOfTimer(this)) return this;
-    if (timerHas(this, TimerIs.LAST | TimerIs.FIRING)) {
-      if (timerHas(this, TimerIs.LAST)) return this;
+    if (timerHas(this, TimerIs.CLEARED | TimerIs.EDITED | TimerIs.FIRING)) {
+      if (!mayStartAgain(this)) return this;
+      holdAgain(this);
       if (timerHas(this, TimerIs.REPEATING)) markTimer(this, TimerIs.REFRESHED, true);
-      if (hasRestarted(this) && this.$$givenDue !== this.$$due) {
+      if (hasRestarted(this)) {
+        if (this.$$givenDue !== undefined) this.$$givenDue = undefined;
         // An interval of the engine starts again without a new "$$due".
         if (engineLeads && timerHas(this, TimerIs.MOVED)) this.$$due = $c_sys_clock(1) + this.$$delay;
         return this;
@@ -487,7 +618,7 @@ class Timeout extends Timer {
     else if (engineLeads && timerHas(this, TimerIs.MOVED) && timerHas(this, TimerIs.EXACT))
       ((this.$$due = $c_sys_clock(1) + this.$$delay), engine("changeTimer", this.$$number, "refresh"));
     else if (this.$$place >= 0) ((this.$$due = dueIn(this.$$delay)), noteNewDue(this));
-    else if (this.$$callback) (this.$$stop(false), startInOwnContext(this));
+    else (this.$$stop(false), startAgain(this));
     return this;
   }
 }
@@ -514,39 +645,60 @@ function delayOf(given) {
 }
 const callbackOnly = (f, module, name) => ($runtimeOnly(), typeof f === "function" ? f : refuse(module, name, f));
 const callerWithAll = (f, args) =>
-  function () {
+  function (isAsked) {
+    if (isAsked) return [f, ...args];
     $call(f, this, ...args);
   };
 const callerWithOne = (f, x) =>
-  function () {
+  function (isAsked) {
+    if (isAsked) return [f, x];
     $call(f, this, x);
   };
 function startTimer(name, given, delay, ...args) {
   const f = callbackOnly(given, "globalThis", name);
   const run = args.length > 1 ? callerWithAll(f, args) : args.length ? callerWithOne(f, args[0]) : f;
-  return newTimer(run, name === "setImmediate" ? -1 : delayOf(delay), name === "setInterval");
+  const timer = newTimer(run, name === "setImmediate" ? -1 : delayOf(delay), name === "setInterval");
+  if (args.length) markTimer(timer, TimerIs.WRAPPED, true);
+  return timer;
 }
 /** In parts, the spelling alone does not leave the timers to the engine. */
-const startFakeTimer = (name, ...args) => (engineLeads ? engine("fakeTimer", name)?.(...args) : undefined);
+function startFakeTimer(name, ...args) {
+  const start = engineLeads && engine("fakeTimer", name, __mentions.tracedTimers);
+  return start && forward(start, undefined, ...args);
+}
+const isOwnTimer = x => x instanceof Timer || (__open && $is(x, "object") && $hasOwn(x, "$$timerState"));
 function clearTimer(clear, x, isImmediate) {
   if (x == null) return;
-  if ($is(x, "host")) return void forward(clear, undefined, x);
-  const timer = typeof x === "number" || (typeof x === "string" && `${+x}` === x) ? numberedTimers.get(+x) : x;
-  if (timer instanceof Timer && timer.$$delay < 0 === isImmediate) timer.$$cancel();
+  if ($is(x, "host"))
+    return void ((__mentions.tracedTimers && startFakeTimer(clear.name, x)) || forward(clear, undefined, x));
+  if (typeof x === "number" || (typeof x === "string" && `${+x}` === x))
+    clearNumbered(numberedTimers.get(+x) ?? idleTimer(+x));
+  else if (isOwnTimer(x) && x.$$delay < 0 === isImmediate) x.$$cancel();
+}
+function clearNumbered(timer) {
+  if (!timer || !timerHas(timer, TimerIs.NUMBERED)) return;
+  (timer.$$cancel(), numberedTimers.delete(timer.$$number));
+  (markTimer(timer, TimerIs.NUMBERED, false), markTimer(timer, TimerIs.UNNUMBERED, true));
 }
 function later(delay, value) {
   const promise = ($runtimeOnly(), newPromise());
   newTimer(() => void resolvePromise(promise, value), delay, false);
   return promise;
 }
-// The test runner replaces the engine's.
+/** An immediate stands for a task of Bun's, which does not keep a loop going that has failed. */
+function afterTask(value) {
+  const promise = ($runtimeOnly(), newPromise());
+  newTimer(() => void ((hasFailed && !topLevels) || resolvePromise(promise, value)), -1, false);
+  return promise;
+}
+// The test runner replaces the engine's, and so does node:trace_events.
 if (!__mentions.fakeTime)
   provide("", {
     setTimeout: (f, delay, ...args) =>
-      (__mentions.testRunner && startFakeTimer("setTimeout", f, delay, ...args)) ||
+      ((__mentions.testRunner || __mentions.tracedTimers) && startFakeTimer("setTimeout", f, delay, ...args)) ||
       startTimer("setTimeout", f, delay, ...args),
     setInterval: (f, delay, ...args) =>
-      (__mentions.testRunner && startFakeTimer("setInterval", f, delay, ...args)) ||
+      ((__mentions.testRunner || __mentions.tracedTimers) && startFakeTimer("setInterval", f, delay, ...args)) ||
       startTimer("setInterval", f, delay, ...args),
     setImmediate: (f, ...args) => startTimer("setImmediate", f, 0, ...args),
     clearTimeout: x => clearTimer(clearTimeout, x, false),

@@ -6,7 +6,7 @@ $provide("ModuleGraph.cpp:jsFunctionIsFrameOfStoppedModuleGraph", nothing);
 $provide("ModuleGraph.cpp:jsFunctionModuleGraphOfFrame", nothing);
 $provide("ModuleGraph.cpp:jsFunctionModuleGraphFrameOfFrame", nothing);
 $provide("BunProcess.cpp:jsFunctionReportUncaughtException", $prelude.report);
-$provide("reportError", $prelude.reportAndGoOn);
+$provide("reportError", $prelude.report);
 $provide("Bun.pathToFileURL", function pathToFileURL(path) {
   return require("./urls").urlOfPath(path) ?? $inEngine("Bun.pathToFileURL")(...arguments);
 });

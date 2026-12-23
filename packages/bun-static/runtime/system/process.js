@@ -200,7 +200,9 @@ $provide("process.kill", function kill(pid, signal) {
 
 // Exiting
 
-let [isExiting, isHandling, isExitCalled, hasDrained] = [false, false, false, false];
+let [isExiting, isHandling] = [false, false];
+/** An error only changes `process.exitCode` if the program has set that. */
+const presentCode = () => process.exitCode ?? +$prelude.hasFailed();
 function emitExit(code) {
   if (isExiting) return;
   isExiting = true;
@@ -210,16 +212,13 @@ function reallyExit(given) {
   const code = Number.isInteger(given) ? given & 255 : 0;
   $prelude.engineLeads() ? $leaveToEngine("process.reallyExit", code) : $prelude.exit(code);
 }
-let hasOutlasted = false;
 function exit(code) {
   hooks.uncork?.();
-  if (hasOutlasted) process.exitCode ??= 1;
   if ($prelude.engineLeads() && !isExiting) return $leaveToEngine("process.exit", code);
   if (code != null) process.exitCode = Number.isSafeInteger(code) ? code & 255 : code;
-  isExitCalled = !isExiting && !hasDrained;
-  emitExit(process.exitCode ?? 0);
-  isExitCalled = false;
-  process.reallyExit(process.exitCode ?? 0);
+  else if (presentCode()) process.exitCode = presentCode();
+  emitExit(presentCode());
+  process.reallyExit(presentCode());
 }
 $provide("process.exit", exit);
 $provide("process.reallyExit", reallyExit);
@@ -228,7 +227,7 @@ $provideAccessor(
   () => isExiting,
   () => {},
 );
-hooks.drained = () => void ((hasDrained = true), emit("beforeExit", process.exitCode ?? 0));
+hooks.drained = () => void emit("beforeExit", process.exitCode ?? 0);
 hooks.finish = () => {
   emitExit(process.exitCode ?? 0);
   // A listener has started it, and it would run what they have left behind.
@@ -244,36 +243,23 @@ function whileHandling(...args) {
   }
 }
 const printReport = error => $prelude.printError(require("./printedErrors").reportOf(error));
-const endAsFailed = () => (emitExit((process.exitCode = 1)), reallyExit(process.exitCode));
-function outlasts(error) {
-  if (isExiting || !$prelude.outlastsError(endAsFailed)) return false;
-  printReport(error);
-  // Only a program that has set the code sees it change.
-  if (process.exitCode !== undefined) process.exitCode = 1;
-  // An engine that starts later has not heard of the error.
-  if (!hasOutlasted) process.prependListener("beforeExit", endAsFailed);
-  return (hasOutlasted = true);
-}
-function fail(error, code, goesOn) {
-  printReport(error);
-  if (isExitCalled && code === 1) return void (process.exitCode = code);
-  const end = () => (emitExit((process.exitCode = code)), reallyExit(process.exitCode));
-  goesOn && !isExiting ? $prelude.soon(end) : end();
-}
-function uncaught(error, origin = "uncaughtException", goesOn) {
-  if (isHandling) return fail(error, 7);
-  if (typeof process._fatalException !== "function") reallyExit(6);
-  if (forwarders && $leaveToEngine("process.hasUncaughtExceptionCaptureCallback")) return $prelude.report(error);
+/** As `Bun__Process__exit`. */
+const quit = code => (emitExit((process.exitCode = code)), reallyExit(process.exitCode));
+/** As `VirtualMachine::uncaught_exception`. */
+function uncaught(error, origin = "uncaughtException", isOfEntry) {
+  if (isHandling) return (printReport(error), quit(7));
+  if (forwarders) return $prelude.report(error);
+  if (typeof process._fatalException !== "function") quit(6);
   whileHandling("uncaughtExceptionMonitor", error, origin);
   if (whileHandling("uncaughtException", error, origin)) return;
-  if (origin !== "uncaughtException" || !outlasts(error)) fail(error, 1, goesOn);
+  printReport(error);
+  isOfEntry || $prelude.hasDrained() ? quit(1) : $prelude.noteError(true);
 }
-hooks.hearsRejections = () => events.has("unhandledRejection");
-hooks.handled = promise => void emit("rejectionHandled", promise);
-hooks.rejected = (reason, promise) => {
-  if (emit("unhandledRejection", reason, promise) || outlasts(reason)) return;
-  ($sys.setContext(undefined), printReport(reason), endAsFailed());
-};
+function rejected(reason, promise) {
+  if (emit("unhandledRejection", reason, promise)) return;
+  ($sys.setContext(undefined), $prelude.noteError(true), printReport(reason));
+}
+hooks.handled = promise => require("./mail").postOwn(() => emit("rejectionHandled", promise));
 
 // Warnings
 
@@ -311,5 +297,5 @@ function onWarning(warning) {
 if ($sys.startupVariable("NODE_NO_WARNINGS") !== "1" && !hooks.isQuiet())
   events.set("warning", [{ listener: onWarning, isOnce: false }]);
 
-module.exports = { SIGNALS, uncaught, openChannel };
+module.exports = { SIGNALS, uncaught, rejected, openChannel };
 if ($prelude.engineLeads()) hooks.handOver();

@@ -30,7 +30,6 @@ export const patches: Area["patches"] = {
   ],
   "node:stream/consumers": [["new Blob(", `new (require("./blobs").Blob)(`]],
   "internal/fixed_queue": [[/\$newArrayWithSize/g, "new Array"]],
-  "node:timers/promises": [[/globalThis\.(\w+)/g, `require("./signals").timers.$1`]],
   "internal/streams/native-readable": [
     [/\$newCppFunction\([^)]*\)/, `require("./adapters").transferToNativeReadable`],
     [/\$putByIdDirectPrivate\(.*/, `require("./interfaces").hide(stream, "$$bunNativePtr", bunNativePtr);`],

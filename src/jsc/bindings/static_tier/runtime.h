@@ -491,6 +491,7 @@ static P sys_read(P path) {
 }
 static f64 started;
 static void host_wake(f64 due, u64 news) { Natives::Guest::wakeAt(due + started, news | (careful_switches ? Natives::Guest::HasAskedToCollect : 0)); }
+static void host_leave_turn(u64 steps, u64 timers) { Natives::Guest::restOfTurn = { (uint8_t)steps, (uint8_t)(steps >> 8), (uint32_t)timers }; }
 static f64 sys_clock(B monotonic) {
   if (UNLIKELY(is_prebuilding)) leave_step("sys_clock", 0);
   struct timespec now;

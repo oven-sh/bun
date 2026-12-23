@@ -87,6 +87,10 @@ impl Event {
         self.has(Flags::IMMEDIATE_PROPAGATION_STOPPED)
     }
 
+    pub(super) fn set_trusted(&self) {
+        self.set(Flags::TRUSTED, true);
+    }
+
     pub(super) fn set_untrusted(&self) {
         self.set(Flags::TRUSTED, false);
     }

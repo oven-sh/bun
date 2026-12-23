@@ -170,6 +170,7 @@ const SPELLINGS = {
   iteratorPrototypes:
     /PrototypeOf\((.*(\.iterator\]|\.(values|keys|entries|matchAll))\(|\w*\b[iI]t(er\w*)?\d*\))|\(\)\.__proto__|\bIterator\.prototype(?!\.\w+[.;,)])|Object\.prototype(\.|, ")return/,
   testRunner: (text: ProgramText) => text.has(/\buseFakeTimers\b/) && text.has(/"bun:test"\)|\bBun\.jest\(/),
+  tracedTimers: /\bnode\.async_hooks\b/,
   indices: /\bindices\b/,
   rawJSON: /\brawJSON\b/,
   lastMatch:

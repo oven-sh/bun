@@ -44,11 +44,9 @@ $provide("addEventListener", function addEventListener(type, listener) {
   if (!calls.has(entry)) calls.set(entry, $prelude.defer(original, type, listener, { capture, once, passive }));
 });
 $provide("removeEventListener", function removeEventListener(type, listener) {
-  // A dispatch of the stand-in may be under way although the engine has started.
-  const isOrdinary = typeof type === "string" && isPlain(listener, arguments[2]);
-  if (standIn && isOrdinary) remove.call(standIn, type, listener, arguments[2]);
-  if (!isOrdinary || !isForStandIn(this, type))
+  if (!isForStandIn(this, type) || !isPlain(listener, arguments[2]))
     $prelude.original("removeEventListener").apply(receiver(this), arguments);
+  else if (standIn) remove.call(standIn, type, listener, arguments[2]);
 });
 $provide("dispatchEvent", function dispatchEvent(event) {
   return isForStandIn(this, $prelude.typeOfIdleEvent(event))

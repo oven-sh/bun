@@ -1,0 +1,152 @@
+// Each runs in a process of its own, with or without the engine.
+import { pbkdf2 } from "node:crypto";
+import { once } from "node:events";
+import { stat, writeSync } from "node:fs";
+import { connect, createServer } from "node:net";
+import { deserialize, serialize } from "node:v8";
+import { runInThisContext } from "node:vm";
+import { markAsUncloneable, MessageChannel } from "node:worker_threads";
+
+const log = (...args) => writeSync(1, `${args.join(" ")}\n`);
+const show = x => new Function("x", "/* bun:jsc */")(x);
+const sleep = () => new Promise(resolve => setTimeout(resolve, 10));
+function withTimeout(f) {
+  globalThis.timed = () => (f(), log("not stopped"));
+  try {
+    runInThisContext("timed()", { timeout: 100 });
+  } catch (error) {
+    log(error.code);
+  }
+}
+function attempt(f) {
+  try {
+    log(f());
+  } catch (error) {
+    log(error.code, error.message);
+  }
+}
+function forever() {
+  for (;;);
+}
+const cases = {
+  "a timeout in a listener"() {
+    const target = new EventTarget();
+    (target.addEventListener("a", forever), target.addEventListener("a", () => log("second")));
+    withTimeout(() => target.dispatchEvent(new Event("a")));
+  },
+  "a timeout in an abort"() {
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal]);
+    controller.signal.addEventListener("abort", forever);
+    controller.signal.addEventListener("abort", () => log("second"));
+    signal.onabort = () => log("dependent");
+    new ReadableStream().pipeTo(new WritableStream(), { signal }).catch(log);
+    withTimeout(() => controller.abort("reason"));
+  },
+  async "a timeout in the abort of a stream"() {
+    const writer = new WritableStream({ start: ({ signal }) => void (signal.onabort = forever) }).getWriter();
+    await null;
+    withTimeout(() => writer.abort("reason"));
+    await writer.closed.catch(log);
+  },
+  "a listener that stops the event of an abort"() {
+    const controller = new AbortController();
+    controller.signal.addEventListener("abort", event => event.stopImmediatePropagation());
+    new ReadableStream().pipeTo(new WritableStream(), controller).catch(log);
+    (controller.signal.dispatchEvent(new Event("abort")), log("not aborted"));
+    setTimeout(() => controller.abort("reason"), 5);
+  },
+  "a pipe whose signal the engine gets"() {
+    const controller = new AbortController();
+    controller.signal.addEventListener("abort", event => event.stopImmediatePropagation(), true);
+    new ReadableStream().pipeTo(new WritableStream(), controller).catch(log);
+    (show(controller.signal), controller.abort("reason"));
+  },
+  async "a dependent whose source the engine has, after collections"() {
+    const controller = new AbortController();
+    AbortSignal.any([controller.signal]).onabort = () => log("dependent");
+    controller.signal.onabort = () => log("source");
+    show(controller.signal);
+    for (let n = 0; n < 5; n++) (await sleep(), Bun.gc(true));
+    controller.abort();
+  },
+  "input that arrives in the last event, which starts the engine"() {
+    let peer;
+    const server = createServer(socket => ((peer = socket.setNoDelay().unref()).write("first"), server.unref()));
+    server.listen(0, "127.0.0.1", () => {
+      const socket = connect(server.address().port, "127.0.0.1");
+      socket.once("data", () => (socket.unref(), show(), peer.on("data", log), socket.write("second"), log("last")));
+    });
+  },
+  async "the immediate of a task comes before any input"() {
+    const server = createServer().listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const socket = connect(server.address().port, "127.0.0.1").setNoDelay();
+    const [[peer]] = await Promise.all([once(server, "connection"), once(socket, "connect")]);
+    let received = 0;
+    peer.on("data", bytes => (received += bytes.length));
+    for (let n = 0; n < 30; n++) {
+      await new Promise(resolve => (n % 5 ? stat(".", resolve) : pbkdf2("a", "b", 25000, 32, "sha256", resolve)));
+      socket.write("a");
+      await new Promise(setImmediate);
+      log(received <= n);
+    }
+    (socket.destroy(), peer.destroy(), server.close());
+  },
+  "timers with another prototype"() {
+    for (const prototype of [null, {}]) {
+      const change = timer => Object.setPrototypeOf(timer, prototype);
+      const interval = change(setInterval(() => (log("interval"), clearInterval(interval)), 1));
+      clearTimeout(change(setTimeout(() => log("cleared"), 1)));
+      change(setImmediate(() => log("immediate")));
+    }
+  },
+  "clones of built-ins without a prototype"() {
+    const values = [[1], new ArrayBuffer(1), new DataView(new ArrayBuffer(1)), Promise.resolve(), (function* () {})()];
+    for (const value of values) attempt(() => structuredClone(Object.setPrototypeOf(value, null)).constructor.name);
+    attempt(() => deserialize(serialize([values[0], { get a() {} }]))[0]);
+  },
+  "what is marked as uncloneable"() {
+    for (const value of [{}, [], new Map(), new Set(), new Date(0)])
+      (markAsUncloneable(value), attempt(() => serialize([value]).length), attempt(() => structuredClone([value])));
+  },
+  "a global listener that starts the engine"() {
+    const third = () => log("third");
+    addEventListener("a", () => log("once"), { once: true, capture: true });
+    addEventListener("a", event => (show(), log("first"), removeEventListener("a", third), event.preventDefault()));
+    addEventListener("a", event => log("second", event.eventPhase, event.defaultPrevented), { once: true });
+    addEventListener("a", third);
+    for (let n = 0; n < 2; n++) log(dispatchEvent(new Event("a", { cancelable: true })));
+  },
+  "missing arguments"() {
+    const target = new EventTarget();
+    for (const key of ["addEventListener", "removeEventListener", "dispatchEvent"])
+      for (const args of [[], ["a"], ["a", 1]]) attempt(() => target[key](...args));
+  },
+  async "a port that moves after its peer has closed"() {
+    let { port1, port2 } = new MessageChannel();
+    for (const name of ["first", "moved"]) {
+      port1.on("message", log).on("close", () => log("closed", name));
+      (port2.close(), await sleep());
+      if (name === "first") port1 = structuredClone(port1, { transfer: [port1] });
+    }
+    port1.close();
+  },
+  async "a finalizer comes before the immediates"() {
+    const registry = new FinalizationRegistry(() => (isCalled = true));
+    let isCalled = false;
+    for (let n = 0; n < 8; n++) registry.register([n]);
+    Bun.gc(true);
+    await new Promise(setImmediate);
+    log(isCalled, registry.unregister(registry));
+  },
+  "a rejection that a message handles"() {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => (promise.catch(log), port1.close());
+    port2.postMessage(1);
+    const promise = Promise.reject("handled");
+  },
+};
+const [name, engineAt] = process.argv.slice(2);
+if (engineAt) show();
+name ? await cases[name]() : Object.keys(cases).forEach(name => log(name));

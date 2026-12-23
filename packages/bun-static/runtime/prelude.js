@@ -411,11 +411,19 @@ const copyOfError = error =>
       ? hostOnly(engine("error", textOnly(error.name), textOnly(error.message), framesOf(error, 0)))
       : "uncaught exception";
 const reportable = error => (__mentions.uncaught ? error : $is(error, "object") ? copyOfError(error) : error);
-const rejectModule = (promise, error) =>
-  void (engineLeads ? engine("raise", reportable(error)) : rejectPromise(promise, error));
+let hasEntryFailed = false;
+function rejectModule(promise, error) {
+  if (engineLeads) engine("failTopLevel", reportable(error));
+  else ((hasEntryFailed = true), rejectPromise(promise, error));
+}
+/** Outside of parts, nothing is below to catch it. So the process ends at once, as in Node.js. */
 function uncaught(error) {
   "use shared";
   if (engineLeads) engine("throw", reportable(error));
+  (printUncaught(error), $c_sys_exit(1));
+}
+function printUncaught(error) {
+  "use shared";
   const text = error instanceof Error ? error.message : error;
   const name = error instanceof Error && error.name;
   $c_sys_write(2, `${typeof name === "string" && name !== "Error" ? name : "error"}: `);
@@ -423,7 +431,6 @@ function uncaught(error) {
     2,
     `${typeof text === "string" ? text : "uncaught exception"}${error instanceof Error ? framesOf(error, 1) : ""}\n`,
   );
-  $c_sys_exit(1);
 }
 
 // Conversions
@@ -2555,6 +2562,7 @@ function settle(promise, state) {
 function subscribe(promise, reaction) {
   // Only the engine has subscribed so far.
   if (promise.$$handled === 1 && promise.$$state === REJECTED) engine("handle", promise);
+  else if (typeof promise.$$handled === "number" && promise.$$handled > 1) engine("handle", promise.$$handled);
   promise.$$handled = true;
   if (promise.$$state !== PENDING) {
     if (promise.$$state === REJECTED) while (rejections.at(-1)?.$$handled) rejections.pop();

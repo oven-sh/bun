@@ -500,6 +500,8 @@ const doors = {
 };
 if (process.env.ENGINE === "early") (0, eval)("/* bun:jsc */ setTimeout(() => {}, 50)");
 (async () => {
+  // A rejection is reported in the next turn.
+  const turns = setInterval(() => {});
   for (const name of process.argv[2] ? [process.argv[2]] : Object.keys(doors)) {
     try {
       console.log(name, typeof (await doors[name]()));
@@ -507,4 +509,5 @@ if (process.env.ENGINE === "early") (0, eval)("/* bun:jsc */ setTimeout(() => {}
       console.log(name, "throws");
     }
   }
+  clearInterval(turns);
 })();

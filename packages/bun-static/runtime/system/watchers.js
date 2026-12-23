@@ -148,7 +148,7 @@ function watch(given, options, listener) {
     isRecursive,
   );
   if (errno) throw watchError(errno, `${path}`);
-  signal?.addEventListener("abort", watcher.abort);
+  signal?.addEventListener("abort", watcher.abort, { $kFollows: true });
   return (isHeld && watcher.ref(), watcher);
 }
 

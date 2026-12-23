@@ -1,4 +1,4 @@
-// structuredClone, as src/jsc/webcore/structured_clone. It gives up at what only the engine knows.
+// structuredClone, as src/jsc/webcore/structured_clone. It gives up at what only the engine knows, unless it has run code of the program.
 
 const types = require("node:util/types");
 
@@ -16,8 +16,7 @@ const read = (C, key, o) => Reflect.get(C.prototype, key, o);
 /** What node:worker_threads has marked. */
 let uncloneable;
 $provide("node:worker_threads.markAsUncloneable", function markAsUncloneable(x) {
-  if ($isObject(x) && !Array.isArray(x) && !types.isAnyArrayBuffer(x) && !ArrayBuffer.isView(x))
-    (uncloneable ??= new WeakSet()).add(x);
+  if ($isObject(x) && !types.isAnyArrayBuffer(x) && !ArrayBuffer.isView(x)) (uncloneable ??= new WeakSet()).add(x);
   $inEngine("node:worker_threads.markAsUncloneable")(x);
 });
 
@@ -60,7 +59,13 @@ const isOpaque = x =>
   types.isGeneratorObject(x) ||
   types.isMapIterator(x) ||
   types.isSetIterator(x) ||
+  $prelude.kindToPrint(x) === "Timer" ||
   $prelude.isWasmInstance(x);
+/** Of an object that looks ordinary. */
+const hasLostPrototype = x =>
+  isOpaque(x) ||
+  !["Object", "Proxy"].includes($prelude.kindToPrint(x)) ||
+  require("./interfaces").isOfInterface(x);
 const RECORDS = ["Dirent", "Stats", "BigIntStats", "StatFs", "BigIntStatFs"];
 /** Whether a class of the library has made it, in place of one whose objects are more than their properties. */
 function isOfNativeClass(x) {
@@ -95,11 +100,33 @@ const MIN_MOVED = 2 ** 16;
 const { transfer: transferBuffer } = ArrayBuffer.prototype;
 const { includes } = Array.prototype;
 
+const isIndex = key => `${key >>> 0}` === key && key !== "4294967295";
+/** They are all plain, and there is no hole. */
+const hasOnlyElements = x =>
+  $prelude.isRegular(x) && $prelude.addedKeys(x).every(key => key === "length") && !includes.call(x, undefined);
+/** Its members may be elsewhere too, so the engine must not clone it by itself. */
+function isContainerOfEngine(x) {
+  if (!$prelude.isHost(x) || types.isProxy(x)) return false;
+  if (Array.isArray(x) || types.isMap(x) || types.isSet(x)) return true;
+  return (Object.getPrototypeOf(x) ?? Object.prototype) === Object.prototype && !(Symbol.toStringTag in x);
+}
+/** Whether "copyOfError" runs no code of the program. */
+const isInertError = error =>
+  ["name", "message", "stack"].every(key => {
+    let found;
+    for (let o = error; o && !found; o = Object.getPrototypeOf(o))
+      if (types.isProxy(o)) return false;
+      else found = Object.getOwnPropertyDescriptor(o, key);
+    return !found || (Object.hasOwn(found, "value") && !$isObject(found.value));
+  });
+
 class Copier {
   copies = new Map();
   /** Those whose buffer is its own copy. They are too, until nothing can fail and the buffer moves. */
   waitingViews = [];
   #depth = 0;
+  /** Grows whenever code of the program may run, which must not run again. */
+  calls = 0;
   copy(x) {
     if (typeof x !== "object" || x === null) {
       if (typeof x === "function" || typeof x === "symbol") throw refusal();
@@ -117,9 +144,8 @@ class Copier {
   }
   #object(x) {
     if (uncloneable?.has(x) || $prelude.partsOfProxy(x)) throw refusal();
-    if ($prelude.isNative(x)) return this.#keep(x, this.#native(x));
+    if ($prelude.isNative(x) && !(this.calls && isContainerOfEngine(x))) return this.#keep(x, this.#native(x));
     if (Array.isArray(x)) return this.#array(x, this.#keep(x, Array(x.length)));
-    const prototype = Object.getPrototypeOf(x);
     if (types.isMap(x)) {
       const copy = this.#keep(x, new Map());
       Map.prototype.forEach.call(x, (value, key) => copy.set(this.copy(key), this.copy(value)));
@@ -130,39 +156,67 @@ class Copier {
       Set.prototype.forEach.call(x, value => copy.add(this.copy(value)));
       return this.#properties(x, copy);
     }
-    const isOrdinary = !(Symbol.toStringTag in x) && Object.prototype.toString.call(x) === "[object Object]";
-    const leaf = isOrdinary && prototype === Object.prototype && !ArrayBuffer.isView(x) ? undefined : this.#leaf(x);
+    const isBare = $prelude.isBare(x);
+    const leaf = !isBare && this.#leaf(x);
     if (leaf) return this.#keep(x, leaf);
-    if (!isOrdinary || types.isProxy(x))
-      throw isOpaque(x) || isOfNativeClass(x) || require("./interfaces").isOfInterface(x) ? refusal() : UNKNOWN;
-    return this.#properties(x, this.#keep(x, {}));
+    const looksOrdinary = !(Symbol.toStringTag in x) && Object.prototype.toString.call(x) === "[object Object]";
+    if (looksOrdinary && !types.isProxy(x) && (isBare || !hasLostPrototype(x)))
+      return this.#properties(x, this.#keep(x, {}));
+    if (isOpaque(x) || isOfNativeClass(x) || require("./interfaces").isOfInterface(x)) throw refusal();
+    return this.calls && isBare ? this.#properties(x, this.#keep(x, {})) : this.#keep(x, this.#unknown(x));
+  }
+  #unknown(x) {
+    if (!this.calls) throw UNKNOWN;
+    return $prelude.engine("call", $prelude.engine("original", "structuredClone"), undefined, x);
+  }
+  #member(x, key, copy) {
+    let value = $prelude.dataValue(x, key);
+    if (value === undefined) {
+      const found = Object.getOwnPropertyDescriptor(x, key);
+      if (!found) return;
+      value = Object.hasOwn(found, "value") ? found.value : (this.calls++, x[key]);
+    }
+    if (key in copy) define(copy, key, this.copy(value), true);
+    else copy[key] = this.copy(value);
   }
   #array(x, copy) {
-    // Otherwise it has nothing but plain elements, and no hole.
-    if (x.length < 4 || $prelude.addedKeys(x).some(key => key !== "length") || includes.call(x, undefined))
-      return this.#properties(x, copy);
-    for (let n = 0; n < copy.length; n++)
-      if (!Object.hasOwn(x, n)) continue;
-      else if (n in copy) define(copy, n, this.copy(x[n]), true);
-      else copy[n] = this.copy(x[n]);
+    const [{ length }, { calls }] = [copy, this];
+    let n = 0;
+    if (length >= 4 && hasOnlyElements(x)) {
+      for (; n < length && this.calls === calls; n++)
+        if (!Object.hasOwn(x, n)) continue;
+        else if (n in copy) define(copy, n, this.copy(x[n]), true);
+        else copy[n] = this.copy(x[n]);
+      if (this.calls === calls) return copy;
+    }
+    let [indices, at, listedIn] = [[], 0];
+    for (let holes = 0; n < length; n++)
+      if (Object.hasOwn(x, n)) this.#member(x, `${n}`, copy);
+      // To list the elements is in vain if code runs soon.
+      else if (listedIn === this.calls || holes++ >= indices.length) {
+        if (listedIn !== this.calls)
+          [indices, at, holes, listedIn] = [Object.getOwnPropertyNames(x).filter(isIndex), 0, 0, this.calls];
+        while (at < indices.length && indices[at] < n) at++;
+        n = (at < indices.length ? indices[at] : length) - 1;
+      }
+    for (const key of Object.keys(x)) if (!isIndex(key)) this.#member(x, key, copy);
     return copy;
   }
   #properties(x, copy) {
-    for (const key of Object.keys(x))
-      if (!Object.hasOwn(x, key)) continue;
-      else if (key in copy) define(copy, key, this.copy(x[key]), true);
-      else copy[key] = this.copy(x[key]);
+    for (const key of Object.keys(x)) this.#member(x, key, copy);
     return copy;
   }
   #leaf(x) {
     if (types.isDate(x)) return new Date(Date.prototype.getTime.call(x));
     if (types.isRegExp(x)) return new RegExp(x);
-    if (types.isNativeError(x)) return copyOfError(x);
+    if (types.isNativeError(x)) return ((this.calls += +!isInertError(x)), copyOfError(x));
     if (types.isArrayBuffer(x)) {
+      if (!(x instanceof ArrayBuffer)) return this.#unknown(x);
       if (read(ArrayBuffer, "detached", x)) throw refusal();
       return new Uint8Array(new Uint8Array(x)).buffer;
     }
     if (ArrayBuffer.isView(x)) {
+      if (!types.isTypedArray(x) && !(x instanceof DataView)) return this.#unknown(x);
       const [viewOf, buffer] = partsOfView(x);
       const copy = this.copy(buffer);
       return copy === buffer ? (this.waitingViews.push([x, viewOf, buffer]), x) : viewOf(copy);
@@ -170,12 +224,13 @@ class Copier {
     if (types.isBoxedPrimitive(x)) return Object(this.copy(primitiveIn(x)));
   }
   #native(x) {
-    if ($prelude.isHost(x)) throw UNKNOWN;
+    if ($prelude.isHost(x)) return this.#unknown(x);
     if ($hasPortBrand?.(x))
       throw refusal("Object that needs transfer was found in message but not listed in transferList");
     const copy = $hasBlobBrand?.(x) ? require("./blobs").cloneOfBlob(x) : require("./signals").cloneOfException(x);
     if (copy) return copy;
-    throw x instanceof URL || x instanceof URLSearchParams ? refusal() : UNKNOWN;
+    if (x instanceof URL || x instanceof URLSearchParams) throw refusal();
+    return this.#unknown(x);
   }
 }
 
@@ -190,7 +245,10 @@ function transferList(given = []) {
     else return;
   if (list.length < 2 || new Set(list).size === list.length) return list;
 }
-/** The copy is in an array. Each port of the list becomes the next of the successors, unless the check then throws. */
+/**
+ * The copy is in an array. Each port of the list becomes the next of the successors, unless the check then throws.
+ * If a getter has left the list to the engine, the copy has the listed objects themselves, and is followed by the list.
+ */
 function clone(x, list, successors, check) {
   const copier = new Copier();
   if (successors) list.filter($hasPortBrand).forEach((port, n) => copier.copies.set(port, successors[n]));
@@ -200,12 +258,18 @@ function clone(x, list, successors, check) {
     const copy = copier.copy(x);
     if (!list?.length) return [copy];
     // A getter has started it, and may have marked what is listed.
-    if ($prelude.engineLeads()) return;
+    if ($prelude.engineLeads()) {
+      const restorer = new Copier();
+      restorer.calls = 1;
+      for (const item of list) restorer.copies.set(copier.copies.get(item), item);
+      return [restorer.copy(copy), list];
+    }
     check?.();
     const buffers = list.filter(types.isArrayBuffer);
     if (buffers.some(buffer => buffer.detached))
       throw refusal("ArrayBuffer in transfer list was detached during serialization");
     const mover = new Copier();
+    mover.calls = copier.calls;
     for (const buffer of buffers)
       if (copier.copies.get(buffer) === buffer) mover.copies.set(buffer, transferBuffer.call(buffer));
       else transferBuffer.call(buffer, 0);
@@ -227,7 +291,9 @@ function cloneWithOptions(x, options, hasOptions) {
   if ($isObject(transfer) && !Array.isArray(transfer) && typeof transfer[Symbol.iterator] === "function")
     return [structuredClone(x, { transfer: [...transfer] })];
   const list = transferList(transfer);
-  if (list && list.every(types.isArrayBuffer)) return (!list.length && plainClone(x)) || clone(x, list);
+  if (!list?.every(types.isArrayBuffer)) return;
+  const result = (!list.length && plainClone(x)) || clone(x, list);
+  return result?.length > 1 ? [structuredClone(result[0], { transfer: list })] : result;
 }
 
 module.exports = { clone, plainClone, cloneWithOptions, transferList, refusal };

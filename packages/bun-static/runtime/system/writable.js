@@ -125,7 +125,12 @@ class Sink {
     );
   }
   abort(reason) {
-    if (!this.hasEnded()) this.aborter.abort(reason);
+    return $prelude.despiteTimeout(
+      () => this.hasEnded() || this.aborter.abort(reason),
+      () => this.finishAbort(reason),
+    );
+  }
+  finishAbort(reason) {
     if (this.hasEnded()) return Promise.resolve();
     const { promise } = (this.aborting ??= { ...Promise.withResolvers(), isFirst: this.state === OPEN });
     return (this.fail(reason), promise);
@@ -227,7 +232,7 @@ function pipe(source, destination, options, throwsAtOnce) {
     end(() => Promise.all(both()), reason);
   }
   if (isAborted) return (abort(), result.promise);
-  signal?.addEventListener("abort", abort, { $kResistStopPropagation: true });
+  signal?.addEventListener("abort", abort, { $kFollows: true });
   const sourceFailed = error => end(!preventAbort && (() => sink.abort(error)), error);
   const sinkFailed = error => end(!preventCancel && (() => source.cancel(error)), error);
   const close = () =>

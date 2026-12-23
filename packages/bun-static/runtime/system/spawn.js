@@ -211,7 +211,7 @@ class Subprocess {
     // Whoever reads "stdio" has to close those.
     this.#guards = this.#ends.filter((fd, n) => n > 2 && fd && plan.stdio[n] !== "socket-fd").map(guardOf);
     const timer = timeout ? setTimeout(stop, timeout) : undefined;
-    if (signal) signal.addEventListener("abort", stop);
+    if (signal) signal.addEventListener("abort", stop, { $kFollows: "natively" });
 
     const fd = $sys.childDescriptor(pid);
     const check = () => {

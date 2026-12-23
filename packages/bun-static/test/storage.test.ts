@@ -450,6 +450,20 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     ),
   );
 
+  test("beside the engine, a chain of calls does not make timeouts ever later", () =>
+    expectOutput(
+      `import { stat } from "node:fs/promises";
+      new Function("/* bun:jsc */")();
+      let most = 0;
+      for (let round = 0; round < 100; round++) {
+        let [count, hasFired] = [0, false];
+        setTimeout(() => (hasFired = true), 1), Bun.sleepSync(2);
+        while ((await stat("."), !hasFired)) most = Math.max(most, ++count);
+      }
+      console.log(most < 30 || most);`,
+      "true\n",
+    ));
+
   test("the immediate that follows a call comes before input", () =>
     expectOutput(
       `${INPUT}

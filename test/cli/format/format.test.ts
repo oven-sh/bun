@@ -7816,7 +7816,7 @@ const b = (x: mixed): implies x is { a: () => void } => true;
     ["babel-ts", "a.js", 'export /* a */ * as b from "c"', 'export /* a */ * as b from "c";'],
     ["espree", "a.js", 'export /* a */ * as b from "c"', 'export * as /* a */ b from "c";'],
     ["meriyah", "a.js", "a = /** @type {B} */ (c);", "a = /** @type {B} */ (c);"],
-    ["espree", "a.js", "a = /** @type {B} */ (c);", "a = /** @type {B} */ c;"],
+    ["typescript", "a.ts", "a = /** @type {B} */ (c);", "a = /** @type {B} */ c;"],
     [
       "typescript",
       "a.js",
@@ -7829,6 +7829,16 @@ const b = (x: mixed): implies x is { a: () => void } => true;
     expect(result.files).toEqual({ [name]: `${printed}\n` });
     expect(result.exitCode).toBe(0);
   });
+
+  // Prettier drops the parentheses, and with them the cast.
+  test.each(["typescript", "oxc-ts", "espree", "flow"])(
+    "`parser: %s` keeps a type cast in JavaScript",
+    async parser => {
+      const code = "a = /** @type {B} */ (c).d;\n";
+      const files = { "a.js": code, "b.jsx": code, "c.mjs": code, "d.cjs": code };
+      expect(await different(files, ["--parser", parser, ...Object.keys(files)])).toEqual([]);
+    },
+  );
 
   test("the language of a code block or a script decides on its parser", async () => {
     const fenced = (blocks: string[][], at: 1 | 2) =>

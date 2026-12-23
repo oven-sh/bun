@@ -614,7 +614,7 @@ const mirrors = {
   ubuntu: { x64: "http://archive.ubuntu.com/ubuntu", aarch64: "http://ports.ubuntu.com/ubuntu-ports" },
 } as const;
 
-/** Alpine and Homebrew name LLVM's packages by its major, and so does clang its own directories. */
+/** Homebrew names LLVM's formula by its major, and so does clang its own directories. */
 const llvmMajor = pins.llvm.version.split(".")[0]!;
 
 /**
@@ -1039,10 +1039,17 @@ function cmake(image: LinuxImage): Tool {
 
 /**
  * clang, lld and the LLVM tools: the exact release on Debian and Ubuntu, from
- * LLVM's own build of it, and on Windows, from Scoop. LLVM has no build for
- * musl or for an Intel Mac, and neither Alpine nor Homebrew can be asked for a
- * patch release, only for a major; scripts/build/tools.ts is what decides
- * whether the compiler it finds is close enough to the pin.
+ * LLVM's own build of it, and on Windows, from Scoop. LLVM has no build for an
+ * Intel Mac, and Homebrew can only be asked for a major, not for a patch
+ * release; scripts/build/tools.ts is what decides whether the compiler it
+ * finds is close enough to the pin.
+ *
+ * An Alpine image has the LLVM of its own release instead, whichever major
+ * that is. LLVM has no build for musl, and a release of Alpine stops at the
+ * major of its day, so the pinned one would have to come from the repository
+ * of another release. Nothing there needs it: no step on an Alpine machine
+ * configures a full build, and the tests take the clang and lld that are there.
+ * What looks for the pinned LLVM during a bake, `prefetch` leaves out on Alpine.
  */
 function llvm(image: Image): Tool {
   const { version } = pins.llvm;
@@ -1072,21 +1079,8 @@ function llvm(image: Image): Tool {
     };
   }
   if (image.distro === "alpine") {
-    return {
-      name: "llvm",
-      identity: packageDatabase,
-      steps: [
-        comment(
-          "Alpine's release stops at an older LLVM; newer majors are in edge/main. `@edge` is a tagged\n" +
-            "repository: apk takes a package from it only when asked for with the tag, so musl and libstdc++\n" +
-            "stay the release's. llvmN-dev is left out: it needs edge's python3.",
-        ),
-        appendLines("/etc/apk/repositories", [`@edge ${mirrors.alpine}/edge/main`]),
-        apkAdd([`llvm${major}@edge`, `clang${major}@edge`, `lld${major}@edge`, "scudo-malloc"], { update: true }),
-        comment("llvm-symbolizer, llvm-objcopy and the rest are only versioned in /usr/bin."),
-        addToPath(`/usr/lib/llvm${major}/bin`),
-      ],
-    };
+    // The unversioned packages are the release's default major, with every tool in /usr/bin. Alpine's lld loads libscudo.so.
+    return { name: "llvm", identity: packageDatabase, steps: [apkAdd(["llvm", "clang", "lld", "scudo-malloc"])] };
   }
   return {
     name: "llvm",
@@ -1648,9 +1642,15 @@ function sshClient(image: LinuxImage): Tool {
  * decided by the commit being built, not by this file, so a dependency bump
  * does not rename an image (see `prefetchTriggerVersion`). The commit is
  * cloned for it and the clone is removed: nothing of it belongs in the image.
+ *
+ * An Alpine image gets no dependency sources. Only a full build reads them,
+ * and no step on an Alpine machine configures one. Fetching them would also
+ * stop the bake: scripts/prefetch-deps.ts looks for the pinned LLVM, which
+ * `llvm` does not install there.
  */
 function prefetch(image: BakedImage): Tool {
   const windows = image.os === "windows";
+  const alpine = image.os === "linux" && image.distro === "alpine";
   const clone = windows ? "C:/bun-checkout" : "/var/tmp/bun-checkout";
   const sources = locations.prefetch[image.os];
   const cache = locations.installCache[image.os];
@@ -1662,11 +1662,15 @@ function prefetch(image: BakedImage): Tool {
       run("git", "init", "--quiet", clone),
       run("git", "-C", clone, "fetch", "--quiet", "--depth=1", "https://github.com/oven-sh/bun.git", commit),
       run("git", "-C", clone, "checkout", "--quiet", "FETCH_HEAD"),
-      comment("Dependency sources, read-only, so a build downloads none."),
-      directory(sources),
-      inDirectory(clone, [run("bun", "scripts/prefetch-deps.ts", sources)]),
-      windows ? run("attrib", "+R", `${sources}/*`, "/S", "/D") : mode("a-w", sources, { recursive: true }),
-      setEnvironment("BUN_BUILD_PREFETCH_DIR", sources),
+      ...(alpine
+        ? []
+        : [
+            comment("Dependency sources, read-only, so a build downloads none."),
+            directory(sources),
+            inDirectory(clone, [run("bun", "scripts/prefetch-deps.ts", sources)]),
+            windows ? run("attrib", "+R", `${sources}/*`, "/S", "/D") : mode("a-w", sources, { recursive: true }),
+            setEnvironment("BUN_BUILD_PREFETCH_DIR", sources),
+          ]),
       ...(windows
         ? []
         : [

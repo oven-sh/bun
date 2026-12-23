@@ -27,13 +27,14 @@ import {
   Other,
   plainSources,
   run,
+  toolOnPath,
   writeLinkInputs,
 } from "./toy-program.ts";
 
-const tools = Object.fromEntries(["clang", "clang-cl", "lld-link", "llvm-lib", "llvm-cxxfilt", "llvm-undname"].map(name => [name, Bun.which(name)]));
-export const nm = Bun.which("llvm-nm");
-export const objcopy = Bun.which("llvm-objcopy");
-export const rustc = Bun.which("rustc");
+const tools = Object.fromEntries(["clang", "clang-cl", "lld-link", "llvm-lib", "llvm-cxxfilt", "llvm-undname"].map(name => [name, toolOnPath(name)]));
+export const nm = toolOnPath("llvm-nm");
+export const objcopy = toolOnPath("llvm-objcopy");
+export const rustc = toolOnPath("rustc");
 const sysroot = isWindows ? undefined : detectWindowsSysroot();
 
 export type Machine = "x64" | "arm64";

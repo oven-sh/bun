@@ -111,7 +111,7 @@ function bytesToSend(method, data, offset, length, encoding) {
     const bytes = isText ? Buffer.from(data) : require("./contexts").ownBytes(data);
     if (offset === undefined && length === undefined) return bytes;
     const from = offset === undefined ? 0 : offset;
-    if (isOffset(from, bytes.length) && (length === undefined || isUpTo(length, bytes.length - from)))
+    if (isUpTo(from, bytes.length) && (length === undefined || isUpTo(length, bytes.length - from)))
       return bytes.subarray(from, length === undefined ? bytes.length : from + length);
   }
   return bytesByEngine(method, data, offset, length, encoding);

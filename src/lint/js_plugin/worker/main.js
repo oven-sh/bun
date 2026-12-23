@@ -218,8 +218,12 @@ function fileOfPlugin(directory, specifier) {
       file = Bun.resolveSync(wanted, directory);
     } catch {
       // Bun has the same code for an invalid URL and for a name that is too long, without `requireStack`.
-      if (error instanceof ResolveMessage ? error.requireStack : error?.code === "MODULE_NOT_FOUND")
-        notFound.add(error);
+      // A `file:` URL is no name: what is missing is the file, which the error has.
+      const isMissing =
+        error instanceof ResolveMessage
+          ? error.requireStack && error.specifier === wanted
+          : error?.code === "MODULE_NOT_FOUND";
+      if (isMissing) notFound.add(error);
       throw error;
     }
   }

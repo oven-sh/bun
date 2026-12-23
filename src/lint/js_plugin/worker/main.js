@@ -203,7 +203,7 @@ async function locatedPlugin(location, prefix) {
 
 const isPathOfPlugin = specifier => /^\.{0,2}[\\/]/u.test(specifier) || nodePath.isAbsolute(specifier);
 
-// What `fileOfPlugin` has thrown for a name or a path that nothing has.
+// What `fileOfPlugin` has thrown for a name that nothing has.
 const notFound = new WeakSet();
 
 // The file that `specifier` is: a path, relative to `directory`, or a package that is looked for from there.
@@ -217,9 +217,12 @@ function fileOfPlugin(directory, specifier) {
     try {
       file = Bun.resolveSync(wanted, directory);
     } catch {
-      // Bun has the same code for an invalid URL and for a name that is too long, without `requireStack`.
-      if (error instanceof ResolveMessage ? error.requireStack : error?.code === "MODULE_NOT_FOUND")
-        notFound.add(error);
+      // Bun has the same code for a URL and for a name that is too long.
+      const isMissing =
+        error instanceof ResolveMessage
+          ? error.requireStack && error.specifier === specifier
+          : error?.code === "MODULE_NOT_FOUND";
+      if (isMissing) notFound.add(error);
       throw error;
     }
   }

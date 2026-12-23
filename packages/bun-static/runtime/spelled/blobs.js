@@ -1,7 +1,6 @@
 // Reading the whole of Bun.file or Bun.stdin, and Bun.write. For any other member, the engine makes its own file.
 // Spelled, without the system library: ^(?![^]*(\bstructuredClone\b|[dD]eep(Strict)?Equal|\bBlob\.prototype\b|s3:|S3))[^]*\bBun\.(file|write|stdin|argv)\b
 
-const EAGAIN = -11;
 const isPlainPath = path =>
   isOnDisk(path) &&
   path.length > 0 &&
@@ -57,21 +56,36 @@ function readSmall(path) {
 function readCached(path) {
   "use shared";
   const fd = isPlainPath(path) ? $c_sys_open_cached(path) : -1;
-  if (fd < 0) return;
-  const bytes = $typed("Buffer", $min(sizeOfFile(fd), 2 ** 20) >>> 0);
-  if ($c_sys_read_cached(fd, bytes)) return bytes;
+  if (fd >= 0) return cachedBytes(fd);
 }
 /** The second function, if any, makes the same of a text in ASCII as the first would of its bytes. */
 const reader = (convert, convertText) =>
   function read() {
     if (($runtimeOnly(), $is(this, "host") || !$is(this, "object"))) return forward(read, this);
     const file = this.$$file ?? badReceiver();
-    // All the clients of a server would wait for a slow disk.
-    const isServing = engineLeads && $c_host_is_serving();
     const promise = newPromise();
-    const bytes = typeof file !== "string" ? undefined : isServing ? readCached(file) : readSmall(file);
     const narrow = x => convert(ownBytes(x, !!convertText));
     const inEngine = () => followInEngine(promise, hostOnly(onBytes(readBytes, this)), narrow, false);
+    const settleWith = read => {
+      try {
+        fulfill(promise, convert(read()));
+      } catch (error) {
+        if (__open) noteNativeRejection(promise, error);
+        rejectPromise(promise, error);
+      }
+    };
+    if (!inlinesFiles() && typeof file === "string" && isPlainPath(file) && !(engineLeads && $c_host_has_server())) {
+      const fail = rejecterOf(promise);
+      try {
+        readWhole(file, true, fail, inEngine, bytes => answerLater(() => settleWith(() => bytes)), undefined);
+      } catch (error) {
+        fail(error);
+      }
+      return promise;
+    }
+    // All the clients of a server would wait for a slow disk.
+    const mustNotWait = !inlinesFiles() || (engineLeads && $c_host_is_serving());
+    const bytes = typeof file !== "string" ? undefined : mustNotWait ? readCached(file) : readSmall(file);
     const take = () => {
       const text = $c_native_take_text(0);
       return convertText && text ? convertText(text) : convert(takeBytesOfFile());
@@ -79,7 +93,7 @@ const reader = (convert, convertText) =>
     if (
       typeof file === "string" &&
       !bytes &&
-      (isServing || !isPlainPath(file) || $c_sys_status(-1, file, 1) !== ENOENT)
+      (mustNotWait || !isPlainPath(file) || $c_sys_status(-1, file, 1) !== ENOENT)
     )
       return engineLeads && isPlainPath(file) && $c_host_has_server()
         ? readOnThread(promise, textOnly(file), convertText ? "text" : "buffer", take, inEngine)
@@ -87,15 +101,7 @@ const reader = (convert, convertText) =>
     const finish = () => {
       if (file === 0 && (engineLeads || timeouts.length + immediates.length + waitingTasks.length > 0))
         return void inEngine();
-      try {
-        fulfill(
-          promise,
-          convert(bytes ?? (typeof file === "string" ? throwFileError(ENOENT, "open", file) : readInput())),
-        );
-      } catch (error) {
-        if (__open) noteNativeRejection(promise, error);
-        rejectPromise(promise, error);
-      }
+      settleWith(() => bytes ?? (typeof file === "string" ? throwFileError(ENOENT, "open", file) : readInput()));
     };
     return (soon(finish), promise);
   };
@@ -106,6 +112,15 @@ const textOf = bytes =>
       : bytes.toString("utf8", bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0),
   );
 const readBytes = reader(bytes => new Uint8Array(bytes.buffer));
+/** The engine gets what is not a regular file, and words an error. */
+function writeOnThread(write, path, data) {
+  const [promise, size] = [newPromise(), data.length];
+  startChange("writeRegular", path, data, 0, 0, count => {
+    if (!errnoOfReply(count)) return answerLater(() => fulfill(promise, size));
+    followInEngine(promise, hostOnly(forward(write, undefined, path, data)), x => numberOnly(x), false);
+  });
+  return promise;
+}
 
 if (__mixed) {
   classOfFiles = () => Blob;
@@ -168,14 +183,17 @@ if (__mixed) {
       return newFile(path);
     },
     write: function write(path, data, options) {
-      const isUsual = ($runtimeOnly(), isPlainPath(path) && options === undefined && !mayBlock(path));
+      const isUsual = ($runtimeOnly(), isPlainPath(path) && options === undefined);
       if (
         isUsual &&
         (typeof data === "string" || ($is(data, "typed") && isBytes(data))) &&
         data.length &&
         !engineLeads
       ) {
-        const [bytes, fd] = [bytesOf(data), $c_sys_file(FileCall.OPEN, textOnly(path), "", OVERWRITING, 0o664)];
+        // Bun writes fewer at once too.
+        if (!inlinesFiles() && data.length >= 2 ** 18) return writeOnThread(write, textOnly(path), dataToWrite(data));
+        const bytes = bytesOf(data);
+        const fd = mayBlock(path) ? -1 : $c_sys_file(FileCall.OPEN, textOnly(path), "", OVERWRITING, 0o664);
         try {
           if (fd >= 0) return (overwrite(fd, bytes), Promise.resolve(bytes.length));
         } catch {

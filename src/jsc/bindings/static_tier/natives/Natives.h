@@ -12,6 +12,7 @@
 #include <wtf/BitVector.h>
 #include <wtf/text/CString.h>
 
+struct statx;
 struct us_loop_t;
 struct us_socket_t;
 
@@ -235,6 +236,8 @@ void reviewAdmission();
 bool isServing();
 // Whether the files that threads read could pile up. That includes a server that is new, or whose clients are silent.
 bool hasServer();
+// How many calls on files are on their way, outside servers.
+inline unsigned pacedJobs;
 void noteClient(int fd);
 // Before the engine's loop first runs.
 void followEngine();
@@ -281,8 +284,16 @@ uint64_t unansweredBytes(int fd, unsigned unread);
 bool resetSomeClients(bool sparesAnswered);
 }
 namespace Files {
-// Whether this thread runs a job that was started while the main thread was serving.
+// For "--file-calls inline", in parts.
+inline bool areInline;
+// Whether this thread runs a job that was started while the main thread was serving. Without "areInline", any job counts.
 inline thread_local bool worksForServer;
+// Whether this thread takes turns with the loop on one core.
+inline thread_local bool sharesCore;
+// Whether a seccomp filter might kill for a call that Bun would not make.
+bool mayBeFiltered();
+// Of a local file whose name the kernel has in memory. Returns 0, -ENOENT, or -EAGAIN if a thread has to ask.
+int cachedStatus(const char* path, bool follows, struct statx&);
 struct LentPath {
     const char* data;
     size_t count;
@@ -290,7 +301,7 @@ struct LentPath {
 extern "C" bool Bun__StaticFiles__isOnlyOnDisk(LentPath);
 extern "C" void Bun__StaticFiles__prepare(bool isEmbedded);
 extern "C" int64_t Bun__StaticFiles__read(int fd, LentPath room);
-// A descriptor, if that is a small local file which the kernel seems to have in memory. Otherwise -1, and a thread has to read it.
+// A descriptor, if that is a small local file which the kernel seems to have in memory. Otherwise an error as above.
 int openCached(const char* path, size_t& size);
 // Whether it has had just so many bytes at hand. Closes it.
 bool readCached(int fd, Bytes);

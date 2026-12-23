@@ -1407,6 +1407,8 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   if (i64 gone = m.is_young() ? 0 : i64_min(std::exchange(trimmed_bytes, 0), before - usage.live); gone > 0 && !HAS_PARTS) before -= gone, peak_bytes -= gone, peak_live -= gone;
   lately_trimmed -= std::clamp<i64>(young / 32, 0, lately_trimmed);
   allowance = HAS_PARTS ? pace_parts(m, usage, before, young, room) : pace(m, usage, before, young, room);
+  // What waits for calls on files would be marked again and again, while their results die at once.
+  if (i64 least = i64_min(Natives::Loop::pacedJobs * 8192l, i64_min(6 << 20, room / 16)); least > allowance && !STRESSING) allowance = least;
   if (is_launching) pace_launch(m);
   else if (program.tours) allowance = pace_pauses(m, usage, before, allocated, start);
   if (program.tours && m.is_young() && !STRESSING) note_surge(usage.live - before, start);

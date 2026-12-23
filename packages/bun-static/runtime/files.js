@@ -2,7 +2,7 @@
 
 /** As in `sys_file`. */
 const FileCall = { OPEN: 0, CLOSE: 1, ACCESS: 2, MKDIR: 3, RMDIR: 4, UNLINK: 5, RENAME: 6, CHMOD: 7, TRUNCATE: 8 };
-const [ENOENT, EFAULT, EEXIST, EINVAL] = [-2, -14, -17, -22];
+const [ENOENT, EAGAIN, EFAULT, EEXIST, EINVAL] = [-2, -11, -14, -17, -22];
 const [O_DIRECTORY, FILE_ERRORS] = [__data.O_DIRECTORY, __data.errors.split("\n")];
 /** As in `sys_status`. */
 const [MODE_FIELD, SIZE_FIELD] = [1, 8];
@@ -200,8 +200,7 @@ const writer = usual => [
         isUpTo(modeIn(options), 0o777))),
   (path, data, options) => {
     const [flag, encoding] = [flagIn(options, usual) ?? usual, encodingIn(options)];
-    const isPlain = typeof data === "string" && isUTF8(encoding ?? "utf8") && $c_str_is_plain(data);
-    const bytes = isPlain ? data : bytesOf(data, encoding);
+    const bytes = dataToWrite(data, encoding);
     const write = fd => (flag === "w" ? overwrite(fd, bytes) : writeAll(fd, bytes));
     withFile(
       path,
@@ -445,23 +444,262 @@ function readForServer(readFile, path, encoding) {
   const inEngine = () => followInEngine(promise, hostOnly(forward(readFile, undefined, path, encoding)), narrow, false);
   return readOnThread(promise, path, encoding == null ? "buffer" : textOnly(encoding), take, inEngine);
 }
-// Until the engine leads, there is no other input to wait for, so these do the work at once and only answer later.
+
+// Asynchronous calls, until the engine leads. What the kernel does not have in its caches takes a thread.
+
+const inlinesFiles = () => __inlinesFiles || (__inParts && nativeNumber(Native.filesAreInline) === 1);
+/** As in system/files.js. */
+let answeredCalls = 0;
+let overlappingCalls = 0;
+function isAmongManyCalls() {
+  "use shared";
+  const overlaps = answeredCalls + fileJobs.size >= 4;
+  overlappingCalls = (overlaps ? $min(overlappingCalls + 1, 256) : $max(overlappingCalls - 1, 0)) | 0;
+  return overlappingCalls > (overlaps ? 128 : 240);
+}
+/** Calls back in a later turn. */
+function answerLater(f) {
+  const isFirst = !answeredCalls;
+  answeredCalls = (answeredCalls + 1) | 0;
+  soon(isFirst ? () => void ((answeredCalls = 0), f()) : f);
+}
+/** By the id of a job: who gets its reply, and what its thread is reading. */
+const fileJobs = new Map();
+const lentToJobs = new Map();
+let lastFileJob = 0;
+/** The timer that looks for replies, and how long it has paused. */
+let fileJobTimer;
+let fileJobPause = 0;
+function takeReply(id, count) {
+  const receive = fileJobs.get(id);
+  (fileJobs.delete(id), lentToJobs.delete(id), receive?.(count));
+}
+/** There is no other input, so the loop waits here. That of the engine only does for a moment, and then looks from time to time. */
+function takeFileJobs() {
+  "use shared";
+  const idle = immediates.length + waitingTasks.length ? 0 : timeouts.length ? $at(timeouts, 0).$$due - $c_sys_clock(1) : 2 ** 30;
+  let [taken, count] = [0, 0];
+  while (taken < 32 && (count = callNative(Native.takePlainJob, taken || fileJobPause ? 0 : engineLeads ? 1 : idle)))
+    (taken++, takeReply($c_native_take_number(count - 1) | 0, (count - 1) | 0));
+  fileJobPause = taken || !engineLeads ? 0 : $min(fileJobPause + 1, 20);
+  fileJobTimer = fileJobs.size ? newTimer(takeFileJobs, fileJobPause || -1, false) : undefined;
+}
+function beginFileJob(name, path, a, b, isLong, receive) {
+  "use shared";
+  fileJobs.set((lastFileJob = (lastFileJob + 1) | 0), receive);
+  $c_native_number(0, isLong || isAmongManyCalls() ? -1 : answeredCalls);
+  ($c_native_number(1, lastFileJob), $c_native_number(2, Native.filePlainJob));
+  ($c_native_text(3, name), $c_native_text(4, path), $c_native_number(6, a), $c_native_number(7, b));
+}
+function expectReply(count) {
+  "use shared";
+  if (count) return takeReply(lastFileJob, count);
+  if (fileJobPause) (fileJobTimer?.$$cancel(), (fileJobTimer = undefined), (fileJobPause = 0));
+  fileJobTimer ??= newTimer(takeFileJobs, -1, false);
+}
+/** Calls back, perhaps at once, with the length of the reply of filePlainJob in StaticFiles.cpp. */
+function startFileJob(name, path, other, a, b, receive) {
+  beginFileJob(name, path, a, b, name === "rm" && a > 0, receive);
+  // The callback has what is filled, and may free it.
+  if (name !== "fill") lentToJobs.set(lastFileJob, other);
+  expectReply(
+    typeof other === "string"
+      ? $c_native_call_on_text(Native.startPlainJob | 0, 8, 5, other)
+      : $c_native_call_on(Native.startPlainJob | 0, 8, 5, other, 5, other),
+  );
+}
+const errnoOfReply = count => $c_native_take_number(count - 1) | 0;
+function checkReply(count) {
+  "use shared";
+  const text = n => $c_native_take_text(n) ?? "";
+  if (errnoOfReply(count)) throwFileError(errnoOfReply(count), text(0), text(1), text(2));
+}
+/** An answer from the caches would nearly always overtake these. */
+let changingJobs = 0;
+const triesCache = () => !isAmongManyCalls() && !changingJobs;
+function startChange(name, path, other, a, b, receive) {
+  changingJobs = (changingJobs + 1) | 0;
+  startFileJob(name, path, other, a, b, count => void ((changingJobs = (changingJobs - 1) | 0), receive(count)));
+}
+/** "fail" also gets what "take" throws. */
+const replyTaker = (fail, take) => count => {
+  try {
+    (checkReply(count), take(count));
+  } catch (error) {
+    fail(error);
+  }
+};
+const onThread = (name, path, other, a, b, fail, take) => startFileJob(name, path, other, a, b, replyTaker(fail, take));
+const changeOnThread = (name, path, other, a, b, fail, take) =>
+  startChange(name, path, other, a, b, replyTaker(fail, take));
+/** Calls back with the result of sys_status. */
+function askStatus(path, follows, receive) {
+  const result = triesCache() ? $c_sys_cached_status(path, follows) : EAGAIN;
+  if (result !== EAGAIN) return void receive(result);
+  startFileJob(follows ? "stat" : "lstat", path, "", 0, 0, count => {
+    ($c_native_take_status(), receive(errnoOfReply(count)));
+  });
+}
+/** Of a descriptor from sys_open_cached. Undefined unless the kernel has all of it in memory. */
+function cachedBytes(fd) {
+  "use shared";
+  const bytes = $typed("Buffer", $c_sys_status_field(SIZE_FIELD) >>> 0);
+  if ($c_sys_read_cached(fd, bytes)) return bytes;
+}
+function bytesOfReply(count) {
+  "use shared";
+  const size = $c_native_take_number(0);
+  if (size >= 0) {
+    if (size > HUGE) needRoomForBytes(size);
+    const bytes = $typed("Buffer", size >>> 0);
+    return ($c_native_take_bytes(0, bytes), bytes);
+  }
+  if (count < 3) return;
+  // What a pipe had comes as a copy in memory, if it is that much.
+  const fd = $c_native_take_number(1) | 0;
+  try {
+    return readAll(fd) ?? refuseLargeFile();
+  } finally {
+    closeFile(fd);
+  }
+}
+/**
+ * "takeText", if any, may get the file as UTF-8. "giveUp" is for one that is too large, and with "isBlob" for any unusual one.
+ * A thread reads a large file right into the heap, so that takes a second job.
+ */
+function readWhole(path, isBlob, fail, giveUp, takeBytes, takeText) {
+  const fd = triesCache() ? $c_sys_open_cached(path) : EAGAIN;
+  if (fd === ENOENT) throwFileError(ENOENT, "open", path);
+  if (fd >= 0 && takeText && $c_sys_status_field(SIZE_FIELD) >= 16) {
+    const text = $c_sys_cached_text(fd, $c_sys_status_field(SIZE_FIELD) | 0);
+    if (text !== undefined) return void takeText(text);
+  } else if (fd >= 0) {
+    const bytes = cachedBytes(fd);
+    if (bytes) return void takeBytes(bytes);
+  }
+  const takeAll = count => {
+    const bytes = bytesOfReply(count);
+    bytes ? takeBytes(bytes) : giveUp();
+  };
+  const readAgain = () => onThread("readFile", path, "buffer", 0, 0, fail, takeAll);
+  onThread("readSmall", path, takeText ? "utf8" : "buffer", +isBlob, 0, fail, count => {
+    const text = takeText && $c_native_take_text(0);
+    if (takeText && text !== undefined) return void takeText(text);
+    const size = $c_native_take_number(0);
+    if (count < 3 || !(size >= 0)) return takeAll(count);
+    if (!size || size > (__leavesBytes ? 2 ** 29 : MAX_BYTES)) return void giveUp();
+    let blank = takeText && size < 2 ** 29 ? $c_sys_blank_text(size | 0) : undefined;
+    if (takeText && blank !== undefined)
+      return onThread("fill", path, textOnly(blank), 0, 0, fail, () => {
+        const filled = textOnly(blank);
+        blank = undefined;
+        const text = $c_sys_filled_text(filled, $c_native_take_number(0) | 0);
+        text === undefined ? readAgain() : takeText(text);
+      });
+    if (size > HUGE) needRoomForBytes(size);
+    const bytes = $typed("Buffer", size >>> 0);
+    onThread("fill", path, bytes, 0, 0, fail, () => void ($c_native_take_number(0) ? takeBytes(bytes) : readAgain()));
+  });
+}
+const readerOfEngine = () => __module("node:fs/promises").readFile;
+/** ASCII stays a string. */
+const dataToWrite = (data, encoding) =>
+  typeof data === "string" && isUTF8(encoding ?? "utf8") && $c_str_is_plain(data) ? data : bytesOf(data, encoding);
+const threadedWriter = (name, usual) => (done, fail, path, data, options) => {
+  const [flags, mode] = [openFlags(flagIn(options, usual) ?? usual) | 0, numberOnly(modeIn(options) ?? 0o666) | 0];
+  changeOnThread(name, path, dataToWrite(data, encodingIn(options)), flags, mode, fail, () => done(undefined));
+};
+const threadedStatter = (syscall, follows) => (done, fail, path, options) => {
+  const [mayLack, isExact] = [options?.throwIfNoEntry === false, !!lastExactStatus && !!options?.bigint];
+  askStatus(path, follows, result => {
+    try {
+      if (mayLack && result === ENOENT) return done(undefined);
+      (succeeded(result, syscall, path), done(lastExactStatus && isExact ? lastExactStatus() : lastStatus()));
+    } catch (error) {
+      fail(error);
+    }
+  });
+};
+/** Each does what its namesake in FILE_FUNCTIONS does. It throws, or calls one of the two functions, perhaps at once. */
+const THREADED_FILE_FUNCTIONS = {
+  readFile(done, fail, path, options) {
+    const encoding = encodingIn(options);
+    const giveUp = () => {
+      if (encoding != null || !leavesBytes()) return refuseLargeFile();
+      const settled = (isFulfilled, x) => (isFulfilled ? done(hostOnly(x)) : fail(x));
+      sendFollower(hostOnly(onBytes($fold(readerOfEngine), undefined, path)), settled, false);
+    };
+    const take = bytes => done(encoding == null ? bytes : textOfBytes(bytes, 0, bytes.length, textOnly(encoding)));
+    readWhole(path, false, fail, giveUp, take, encoding != null && isUTF8(encoding) ? done : undefined);
+  },
+  writeFile: threadedWriter("writeFile", "w"),
+  appendFile: threadedWriter("appendFile", "a"),
+  stat: threadedStatter("stat", 1),
+  lstat: threadedStatter("lstat", 0),
+  readdir(done, fail, path, options) {
+    const hasKinds = !!options?.withFileTypes;
+    onThread("readdir", path, "utf8", 0, +hasKinds, fail, count => {
+      const out = [];
+      for (let n = 0; n < count - 1; n += hasKinds ? 3 : 1) {
+        const name = $c_native_take_text(n) ?? "";
+        // From UV_DIRENT_* to FILE_KINDS.
+        $push(out, hasKinds ? newEntry(path, name, (0x62c1a48f >> (4 * $c_native_take_number(n + 1))) & 15) : name);
+      }
+      done(out);
+    });
+  },
+  mkdir(done, fail, path, options) {
+    const isDeep = !!options?.recursive;
+    changeOnThread("mkdir", path, "", +isDeep, 0o777, fail, () => done(isDeep ? $c_native_take_text(0) : undefined));
+  },
+  readlink: (done, fail, path) =>
+    onThread("readlink", path, "utf8", 0, 0, fail, () => done($c_native_take_text(0) ?? "")),
+  chmod: (done, fail, path, mode) => changeOnThread("chmod", path, "", 0, mode | 0, fail, () => done(undefined)),
+  rmdir: (done, fail, path) => changeOnThread("rmdir", path, "", 0, 0, fail, () => done(undefined)),
+  unlink: (done, fail, path) => changeOnThread("unlink", path, "", 0, 0, fail, () => done(undefined)),
+  access: (done, fail, path, mode) => onThread("access", path, "", mode | 0, 0, fail, () => done(null)),
+  rename(done, fail, path, to) {
+    if (textOnly(to).includes("\0")) throwFileError(EFAULT, "rename", path, textOnly(to));
+    changeOnThread("rename", path, textOnly(to), 0, 0, fail, () => done(undefined));
+  },
+};
+const rejecterOf = promise => error =>
+  answerLater(() => void (__open && noteNativeRejection(promise, error), rejectPromise(promise, error)));
+
+// With "inlinesFiles", they do the work at once and only answer later.
 const mayBlock = path =>
   typeof path !== "string" ||
   (!$c_sys_status(-1, path, 1) &&
     kindOfLastFile() !== FILE_KINDS.isFile &&
     kindOfLastFile() !== FILE_KINDS.isDirectory);
 for (const [name, [takes, run]] of Object.entries(FILE_FUNCTIONS)) {
-  const [opens, narrow] = [name.endsWith("File"), narrowerFor(name)];
+  const [opens, narrow, start] = [name.endsWith("File"), narrowerFor(name), THREADED_FILE_FUNCTIONS[name]];
   HOST[`node:fs/promises.${name}`] = function call(path, ...rest) {
     "use list";
-    if (($runtimeOnly(), engineLeads || !takes(path, ...rest) || (opens && mayBlock(path)))) {
+    $runtimeOnly();
+    if (
+      engineLeads ||
+      typeof path !== "string" ||
+      !takes(path, ...rest) ||
+      (opens && inlinesFiles() && mayBlock(path))
+    ) {
       if (__mixed && !__open && name === "readFile" && isOnDisk(path) && engineLeads && $c_host_has_server())
         if ((rest[0] == null || typeof rest[0] === "string" || $is(rest[0], "object")) && hasOnlyEncoding(rest[0]))
           return readForServer(call, textOnly(path), encodingIn(rest[0]));
       const promise = fallBack(call, undefined, path, ...rest);
       if (__open && (name !== "readFile" || rest.length)) return promise;
       return followInEngine(newPromise(), hostOnly(promise), x => narrow(x, rest[0]), false);
+    }
+    if (!inlinesFiles()) {
+      const promise = newPromise();
+      const fail = rejecterOf(promise);
+      try {
+        if (path.includes("\0")) throwFileError(EFAULT, name, path);
+        start(value => answerLater(() => void resolvePromise(promise, value)), fail, path, rest[0], rest[1]);
+      } catch (error) {
+        fail(error);
+      }
+      return promise;
     }
     try {
       return afterTask(run(path, rest[0], rest[1]));

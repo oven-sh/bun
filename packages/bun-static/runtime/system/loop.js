@@ -187,17 +187,27 @@ $prelude.hooks.someJobHas = (test, most) => {
   });
   return found;
 };
-/** As in "inThread(result => {}, $sys.sync, fd)". The function must not touch a Handles. */
-function inThread(callback, native, ...args) {
+/** Returns its id, unless it has failed. */
+function addJob(callback, args) {
   if (!jobWatch) {
     const fd = $sys.jobSignal();
     const watch = new Watch(fd, takeJobs).inBackground();
-    if (fd < 0 || watch.want(READABLE)) return $prelude.soon(callback, -24);
+    if (fd < 0 || watch.want(READABLE)) return void $prelude.soon(callback, -24);
     (jobWatch = watch).context = undefined;
   }
   jobs.set(++jobCount, { callback, args, context: $sys.context(), peek: undefined });
-  $prelude.hold(1);
-  $sys.startJob(jobCount, native, ...$prelude.elementsOf(args));
+  return ($prelude.hold(1), jobCount);
+}
+/** As in "inThread(result => {}, $sys.sync, fd)". The function must not touch a Handles. */
+function inThread(callback, native, ...args) {
+  if (addJob(callback, args)) $sys.startJob(jobCount, native, ...$prelude.elementsOf(args));
+}
+/** The same for a call on a file. If its reply comes soon, this returns that and does not call back. See awaitOrAdd in StaticLoop.cpp. */
+function awaitFileJob(callback, place, name, { file, other, a, b, c, d }) {
+  const id = addJob(callback, [name, file, other]);
+  const reply = id && $sys.awaitJob(place, id, $sys.fileJob, name, file, other, a, b, c, d);
+  if (reply) (jobs.delete(id), $prelude.hold(-1));
+  return reply;
 }
 /** The function gets the result as soon as it is taken, and so must not run any code of the program. */
 function peekAtLatestJob(f) {
@@ -205,4 +215,4 @@ function peekAtLatestJob(f) {
   if (job) job.peek = f;
 }
 
-module.exports = { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, inThread, peekAtLatestJob, noteSent, polling };
+module.exports = { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, inThread, awaitFileJob, peekAtLatestJob, noteSent, polling };

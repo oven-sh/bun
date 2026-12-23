@@ -95,7 +95,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
 #define PROGRAM_FIELDS(X) \
   X(interface) X(data_size) X(code_size) X(checking) X(atoms) \
   X(atom_mask) X(inspects) X(results) X(results_size) X(descriptions) X(objects) X(pieces) X(piece_count) X(sees_deaths) X(run) X(set_globals) \
-  X(outlines) X(tags) X(regions_hold) X(moves) X(compresses) X(compresses_at_work) X(trims) X(tours) X(finds_dangling) X(max_position) X(too_long) X(shapes) X(shapes_size) X(built_shapes_size) X(sites) X(site_count) X(realm) X(parts) X(notes_size) X(frames) X(quotes) X(source) X(source_length) X(live_words) X(word_kinds) X(has_system) X(max_bytes) X(acts_large) X(has_ropes) X(prebuilt) X(prebuilt_size) X(heap_offset) X(heap_size) X(recorded_patterns) X(reads) X(maps_by_page) X(rare_atoms) X(rare_atom_mask) X(atom_filter) X(atom_filter_size) X(lower_room) X(upper_trial)
+  X(outlines) X(tags) X(regions_hold) X(moves) X(compresses) X(compresses_at_work) X(trims) X(tours) X(finds_dangling) X(max_position) X(too_long) X(shapes) X(shapes_size) X(built_shapes_size) X(sites) X(site_count) X(realm) X(parts) X(notes_size) X(frames) X(quotes) X(source) X(source_length) X(live_words) X(word_kinds) X(has_system) X(max_bytes) X(acts_large) X(has_ropes) X(prebuilt) X(prebuilt_size) X(heap_offset) X(heap_size) X(recorded_patterns) X(reads) X(maps_by_page) X(inlines_files) X(rare_atoms) X(rare_atom_mask) X(atom_filter) X(atom_filter_size) X(lower_room) X(upper_trial)
 
 // What separately compiled code calls. See parts.h.
 #define WITH_COUNTS(Y, X, name) Y(X, name##0) Y(X, name##1) Y(X, name##2) Y(X, name##3) Y(X, name##4) Y(X, name)
@@ -372,6 +372,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(host_wake, writes) X(host_leave_turn, writes) X(host_has_other_zone, writes) X(host_has_server, writes) X(host_is_serving, writes) \
   X(host_is_promise, writes) X(host_view_size, writes) X(host_view_copy, writes) X(host_view_lend, writes) X(host_is_traced, writes) X(host_note_key, writes) X(host_expect_returns, writes) X(str_utf8_into, writes) X(text_is_much, writes) X(big_operate, writes) X(big_compare, reads) X(big_truncate, writes) \
   X(big_of_number, writes) X(big_number, reads) X(big_text, writes) X(big_parse, writes) X(sys_file, writes) X(sys_transfer, writes) X(sys_open_cached, writes) X(sys_read_cached, writes) \
+  X(sys_cached_status, writes) X(sys_cached_text, writes) X(sys_blank_text, writes) X(sys_filled_text, writes) X(native_call_on_text, writes) X(native_take_status, writes) \
   X(sys_status, writes) X(sys_status_field, writes) X(sys_entries, writes) X(sys_link, writes) X(sys_file_text, writes) X(sys_real_path, writes) X(sys_fact, writes) X(sys_sleep, writes) X(sys_until_rest, writes) X(sys_rest, writes) \
   X(bytes_hash_key, writes) X(bytes_hash_text, writes) X(sys_uuid, writes) X(date_text, writes) X(re_skip_wide, reads) X(re_seek_wide, reads) \
   X(bytes_random, writes) X(num_radix, writes) X(bytes_find, reads) X(str_utf16, writes) X(bytes_utf16, writes) X(str_normalize, writes) X(str_collate, writes) \

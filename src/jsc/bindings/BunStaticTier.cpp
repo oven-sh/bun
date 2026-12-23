@@ -498,6 +498,8 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
     signal(SIGXFSZ, SIG_IGN);
     if (isBeforeMain)
         expectCrashes();
+    if (header.inlines_files)
+        Natives::Files::areInline = true;
     if (header.has_system)
         Natives::Processes::start();
 #if ASSERT_ENABLED

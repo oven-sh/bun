@@ -14,6 +14,7 @@
 #include <bun-usockets/src/internal/internal.h>
 #include <condition_variable>
 #include <deque>
+#include <linux/futex.h>
 #include <list>
 #include <map>
 #include <poll.h>
@@ -365,7 +366,8 @@ static double nextEvent(int timeout, bool onlyOfBatch)
     return events ? batch[0].data.fd * 65536.0 + events : nextEvent(0, true);
 }
 
-static bool startThread(void* (*run)(void*))
+// The stack is as in Bun's pool. It would be whatever "ulimit -s" says.
+static bool startThread(void* (*run)(void*), void* argument = nullptr, size_t stackSize = 4 << 20)
 {
     sigset_t all, old;
     pthread_t thread;
@@ -373,11 +375,10 @@ static bool startThread(void* (*run)(void*))
     for (int fault : { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGSYS })
         sigdelset(&all, fault);
     pthread_sigmask(SIG_SETMASK, &all, &old);
-    // As in Bun's pool. The default is whatever "ulimit -s" says.
     pthread_attr_t attributes;
     pthread_attr_init(&attributes);
-    pthread_attr_setstacksize(&attributes, 4 << 20);
-    bool hasStarted = !pthread_create(&thread, &attributes, run, nullptr) && !pthread_detach(thread);
+    pthread_attr_setstacksize(&attributes, stackSize);
+    bool hasStarted = !pthread_create(&thread, &attributes, run, argument) && !pthread_detach(thread);
     pthread_attr_destroy(&attributes);
     pthread_sigmask(SIG_SETMASK, &old, nullptr);
     return hasStarted;
@@ -396,6 +397,13 @@ struct Job : std::vector<Argument> {
     int watched = -1;
     std::list<Job>::iterator place;
     bool isOfServer = false;
+    // If a Helper has made the call, and that has been suspended.
+    bool hasBegun = false;
+    // See Pace.
+    bool isPaced = false;
+    // See startPlainJob.
+    bool isPlain = false;
+    String copies[2];
     Finished finished;
 };
 static thread_local Job* jobOfThread;
@@ -403,11 +411,31 @@ extern "C" void** Bun__StaticLoop__suspended() { return jobOfThread ? &jobOfThre
 // Either Bun__StaticLoop__resume follows, perhaps before this returns, or the result is false and the wait is over.
 extern "C" bool Bun__StaticFiles__park(void* suspended, Job*);
 
+// Outside servers, a few threads make quick calls on files as fast as the loop takes the results. More would only cost time and memory.
+// So the next one stands by, and looks from time to time. Meanwhile no other is woken.
+struct Pace {
+    static constexpr Seconds nap = 200_us;
+    std::atomic<uint32_t> hasStandby = 0;
+    // Of the jobs that threads are on.
+    unsigned count = 0;
+    Seconds usualTime;
+    MonotonicTime lastEnd;
+    // When the loop last added one or copied a file.
+    MonotonicTime lastUse;
+    // While one stands by, the loop leaves new ones here. The lock of the pool would be on another core each time.
+    struct alignas(128) {
+        std::mutex lock;
+        bool isOpen = false;
+        std::list<Job> jobs;
+    } inbox;
+};
+
 struct Pool {
     // It spins briefly. A loop that sleeps for the lock loses the time of many small jobs.
     Pool() { *lock.native_handle() = PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP; }
     static constexpr unsigned maxThreads = 16;
     bool isWaking = false;
+    Pace pace;
     std::mutex lock;
     // The last one gets the next job, so that few threads hold memory.
     std::vector<std::condition_variable*> sleepers;
@@ -418,13 +446,16 @@ struct Pool {
     unsigned computations = 0;
     // The loop takes all at once, and goes through them without the lock.
     std::list<Job> finished, taken;
+    // Likewise for takePlainJob, which waits for the number to be 1.
+    std::list<Job> finishedPlain, takenPlain;
+    std::atomic<uint32_t> hasPlain = 0;
     // Of the files that the loop has yet to copy. And since when it could have copied the next.
     size_t bytesAhead = 0;
     MonotonicTime waitsSince;
     bool isFarAhead() const { return bytesAhead > 8 << 20; }
     // For the paused threads, which count as idle.
     std::condition_variable hasCaughtUp;
-    unsigned threads = 0, idle = 0, paused = 0;
+    unsigned threads = 0, starting = 0, idle = 0, paused = 0;
     int signal = -1;
     // For Bun__StaticLoop__watch: a poller within that of the loop, and the last job that it got for each descriptor.
     std::atomic<int> watches = -1;
@@ -434,6 +465,14 @@ static Pool& pool()
 {
     static NeverDestroyed<Pool> pool;
     return pool;
+}
+// With the lock of the pool.
+static void emptyInbox()
+{
+    auto& pace = pool().pace;
+    std::unique_lock locker(pace.inbox.lock);
+    if (pace.inbox.isOpen = pace.hasStandby; !pace.inbox.jobs.empty())
+        pool().waiting.splice(pool().waiting.end(), pace.inbox.jobs), pace.lastUse = MonotonicTime::now();
 }
 static int jobSignal()
 {
@@ -455,12 +494,35 @@ static bool isComputation(Arguments job)
     return area == Area::Crypto || area == Area::KeyObjects || area == Area::WebCrypto;
 }
 
+// Returns false once the time is over.
+static bool waitWhile(std::atomic<uint32_t>& word, uint32_t value, Seconds most = Seconds::infinity())
+{
+    int64_t time = std::clamp(most, 0_s, 1000_h).nanosecondsAs<int64_t>();
+    timespec limit { time / 1'000'000'000, time % 1'000'000'000 };
+    return time && (!syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE, value, most.isInfinity() ? nullptr : &limit) || errno != ETIMEDOUT);
+}
+static void wake(std::atomic<uint32_t>& word) { syscall(SYS_futex, &word, FUTEX_WAKE_PRIVATE, 1); }
+
+static void* runJobs(void*);
+static void addThread()
+{
+    // As many calls may hang as in Bun.
+    auto isBelow = [](unsigned most) { return pool().threads < most + pool().computations; };
+    if ((isBelow(Pool::maxThreads) || (pool().waiting.front().isPaced && isBelow(Bun__StaticTier__threadCount()))) && startThread(runJobs))
+        pool().threads++, pool().starting++;
+}
+
 // To wake a thread takes longer than many a job. So one wakes at a time, and wakes the next if there is still work.
 static void unlockAndWake(std::unique_lock<std::mutex>& locker)
 {
-    if (pool().paused && !pool().isWaking && !pool().waiting.empty() && !pool().isFarAhead())
+    if (pool().waiting.empty() || (pool().pace.hasStandby && pool().waiting.front().isPaced))
+        return locker.unlock();
+    // Likewise, each starts the next.
+    if (pool().threads && !pool().idle && !pool().starting)
+        addThread();
+    if (pool().paused && !pool().isWaking && !pool().isFarAhead())
         return pool().isWaking = true, locker.unlock(), pool().hasCaughtUp.notify_one();
-    if (pool().isWaking || pool().waiting.empty() || pool().sleepers.empty())
+    if (pool().isWaking || pool().sleepers.empty())
         return locker.unlock();
     auto* sleeper = pool().sleepers.back();
     pool().sleepers.pop_back(), pool().isWaking = true;
@@ -475,7 +537,7 @@ static size_t sizeOfFile(const Job& job, const Value& result)
         return 0;
     auto* text = std::get_if<String>(&reply->front().held);
     size_t size = text ? text->length() : reply->front().bytes().value_or(Bytes()).size();
-    return size >= 16 << 10 && isFileJob(job) ? size : 0;
+    return (job.isPaced ? size >= 1024 : size >= 16 << 10 && isFileJob(job)) ? size : 0;
 }
 // Threads read faster than the loop copies, so a file for each client would pile up.
 // But a loop that is busy with something else takes them all in one turn, or may be waiting for a later job. It only gets one short pause.
@@ -495,25 +557,56 @@ static void pauseWhileLoopCopies(std::unique_lock<std::mutex>& locker, size_t si
     }
 }
 
+static Value makeCall(Job& job)
+{
+    SetForScope current(jobOfThread, &job);
+    SetForScope way(Files::worksForServer, job.isOfServer);
+    return call(job[1].as<unsigned>(), Arguments(job).subspan(2));
+}
+static void noteResult(Job& job, Value&& value)
+{
+    job.finished.sizeOfFile = sizeOfFile(job, value);
+    // The number of the function is for "refuses_result".
+    job.finished.result = { job[0].number, Value(), job[1].number };
+    job.finished.result[1] = std::move(value);
+}
+// With the lock. Returns whether the loop has to be told.
+static bool addFinished(Job& job)
+{
+    auto& list = job.isPlain ? pool().finishedPlain : pool().finished;
+    list.splice(list.end(), pool().running, job.place);
+    if (job.finished.sizeOfFile && !pool().bytesAhead)
+        pool().waitsSince = MonotonicTime::now();
+    pool().bytesAhead += job.finished.sizeOfFile;
+    if (job.isPlain)
+        pool().hasPlain = 1;
+    return list.size() == 1;
+}
+static void tellLoop(bool isPlain) { isPlain ? wake(pool().hasPlain) : void(eventfd_write(pool().signal, 1)); }
+
 static void runNextJob(std::unique_lock<std::mutex>& locker)
 {
     auto place = pool().waiting.begin();
     pool().running.splice(pool().running.end(), pool().waiting, place);
     auto& job = *place;
-    unlockAndWake(locker);
-    // The number of the function is for "refuses_result".
-    List result { job[0].number, Value(), job[1].number };
+    auto& pace = pool().pace;
+    bool isPaced = job.isPaced;
+    pace.count += isPaced, unlockAndWake(locker);
+    auto start = isPaced ? MonotonicTime::now() : MonotonicTime();
+    Value result;
     job.place = place;
     do {
-        jobOfThread = &job, Files::worksForServer = job.isOfServer;
-        result[1] = call(job[1].as<unsigned>(), Arguments(job).subspan(2));
-        jobOfThread = nullptr, Files::worksForServer = false;
+        if (!std::exchange(job.hasBegun, false))
+            result = makeCall(job);
         if (job.suspended && Bun__StaticFiles__park(job.suspended, &job))
-            return locker.lock();
+            return locker.lock(), void(pace.count -= isPaced);
     } while (job.suspended);
-    size_t size = sizeOfFile(job, result[1]);
-    job.finished = { std::move(result), size };
+    noteResult(job, std::move(result));
+    size_t size = job.finished.sizeOfFile;
+    auto end = isPaced ? MonotonicTime::now() : start;
     locker.lock();
+    if (isPaced)
+        pace.count--, pace.lastEnd = end, pace.usualTime += (std::min(end - start, 1_ms) - pace.usualTime) / 32;
     if (isComputation(job)) {
         // This thread goes on with the next.
         if (!pool().deferred.empty())
@@ -521,49 +614,85 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
         else
             pool().computations--;
     }
-    pool().finished.splice(pool().finished.end(), pool().running, place);
-    if (size && !pool().bytesAhead)
-        pool().waitsSince = MonotonicTime::now();
-    pool().bytesAhead += size;
-    if (pool().finished.size() == 1) {
+    if (bool isPlain = job.isPlain; addFinished(job)) {
         // The loop would wake only to wait for the lock. Its next job needs no new thread, since this one is about to look.
         pool().idle++, locker.unlock();
-        eventfd_write(pool().signal, 1);
+        tellLoop(isPlain);
         locker.lock(), pool().idle--;
     }
     // With smaller ones, the pauses cost a third more CPU time.
-    if (size >= 384 << 10 && pool().threads)
+    if (size >= 384 << 10 && pool().threads && !isPaced)
         pauseWhileLoopCopies(locker, size);
+}
+
+// Whether the caller should take the next job, perhaps after it has stood by. Or else it may sleep.
+static bool findsJob(std::unique_lock<std::mutex>& locker)
+{
+    auto& pace = pool().pace;
+    for (bool hasNapped = false;; hasNapped = true) {
+        if (pace.hasStandby && pool().waiting.empty())
+            emptyInbox();
+        if (!pool().waiting.empty() && !pool().waiting.front().isPaced)
+            return true;
+        auto now = MonotonicTime::now();
+        size_t results = pool().finished.size() + pool().finishedPlain.size();
+        if (pool().waiting.empty()) {
+            // A loop that has yet to take so many is probably adding more.
+            if (results < 16 || now > pace.lastUse + Pace::nap)
+                return false;
+        } else {
+            // A loop that is busy with something else may be waiting for a later job, so the room grows meanwhile.
+            double room = std::max((now - pace.lastUse).milliseconds(), 16.0) * (256 << 10);
+            bool isAhead = pool().bytesAhead > room && now < pace.lastEnd + 20_ms;
+            bool areEnough = pace.count >= 1 + pace.usualTime / 8_us && !(hasNapped && now > pace.lastEnd + Pace::nap);
+            if (!isAhead && !areEnough)
+                return true;
+        }
+        if (pace.hasStandby)
+            return false;
+        pace.hasStandby = 1, emptyInbox(), locker.unlock();
+        waitWhile(pace.hasStandby, 1, Pace::nap);
+        locker.lock(), pace.hasStandby = 0, emptyInbox();
+    }
+}
+// For a loop that has no results left.
+static void unlockAndHurry(std::unique_lock<std::mutex>& locker)
+{
+    auto& pace = pool().pace;
+    if (pace.hasStandby)
+        emptyInbox();
+    if (pace.hasStandby != 1 || pace.count || pool().waiting.empty() || pool().bytesAhead)
+        return unlockAndWake(locker);
+    pace.hasStandby = 2, locker.unlock(), wake(pace.hasStandby);
 }
 
 static void* runJobs(void*)
 {
     std::condition_variable hasWork;
     std::unique_lock locker(pool().lock);
-    for (;; runNextJob(locker)) {
+    for (pool().starting--;; runNextJob(locker)) {
         pool().idle++;
-        for (bool hasSpare = true; pool().waiting.empty();) {
-            if (std::ranges::find(pool().sleepers, &hasWork) == pool().sleepers.end())
-                pool().sleepers.push_back(&hasWork);
+        for (bool hasSpare = true; !findsJob(locker);) {
+            pool().sleepers.insert(hasSpare ? pool().sleepers.end() : pool().sleepers.begin(), &hasWork);
             // Or this thread would keep what its last job has freed.
             bool isParked = mi_on_thread_idle_start();
             // The steady clock would need a newer glibc.
             auto soon = std::chrono::system_clock::now() + std::chrono::milliseconds(200);
             bool isLate = hasSpare ? hasWork.wait_until(locker, soon) == std::cv_status::timeout : (hasWork.wait(locker), false);
-            pool().isWaking = false;
+            pool().isWaking = false, std::erase(pool().sleepers, &hasWork);
             if (isParked)
                 mi_on_thread_idle_end();
             if (isLate)
                 Bun__StaticCodec__freeSpare(), hasSpare = false;
         }
-        std::erase(pool().sleepers, &hasWork), pool().idle--;
+        pool().idle--;
     }
 }
 
 void eachTextOfJobs(const std::function<void(const void*)>& visit)
 {
     std::unique_lock locker(pool().lock);
-    for (auto* jobs : { &pool().waiting, &pool().running, &pool().deferred, &pool().finished, &pool().taken }) {
+    for (auto* jobs : { &pool().waiting, &pool().running, &pool().deferred, &pool().pace.inbox.jobs, &pool().finished, &pool().taken }) {
         for (auto& job : *jobs) {
             for (auto& argument : job)
                 visit(argument.text.rawCharacters());
@@ -574,7 +703,7 @@ void eachTextOfJobs(const std::function<void(const void*)>& visit)
 bool someJobMayHave(Bytes bytes)
 {
     std::unique_lock locker(pool().lock);
-    for (auto* jobs : { &pool().waiting, &pool().running, &pool().deferred }) {
+    for (auto* jobs : { &pool().waiting, &pool().running, &pool().deferred, &pool().pace.inbox.jobs }) {
         if (jobs->size() > bytes.size() / 256 || std::ranges::any_of(*jobs, [&](auto& job) { return has(job, bytes); }))
             return true;
     }
@@ -584,20 +713,31 @@ bool someJobMayHave(Bytes bytes)
 // For a job that has just been added.
 static void findThread(std::unique_lock<std::mutex>& locker)
 {
-    if (pool().waiting.size() > pool().idle && pool().threads < Pool::maxThreads + pool().computations)
-        pool().threads += startThread(runJobs);
+    if (!pool().threads || (!pool().waiting.back().isPaced && !pool().waiting.front().isPaced && pool().waiting.size() > pool().idle))
+        addThread();
     if (!pool().threads)
         runNextJob(locker);
     unlockAndWake(locker);
 }
 
-// The caller keeps the strings and the bytes alive.
-static Value startJob(Arguments job)
+static std::list<Job> newJob(Arguments given)
 {
-    RELEASE_ASSERT(job.size() >= 2);
+    RELEASE_ASSERT(given.size() >= 2);
     std::list<Job> added;
-    added.emplace_back(job.begin(), job.end()).isOfServer = hasServer();
+    added.emplace_back(given.begin(), given.end()).isOfServer = !Files::areInline || hasServer();
+    return added;
+}
+static Value addJob(std::list<Job> added)
+{
+    auto& job = added.front();
+    if (auto& inbox = pool().pace.inbox; job.isPaced) {
+        std::unique_lock locker(inbox.lock);
+        if (pacedJobs++; inbox.isOpen)
+            return inbox.jobs.splice(inbox.jobs.end(), added), Value();
+    }
     std::unique_lock locker(pool().lock);
+    if (pool().pace.hasStandby)
+        emptyInbox();
     if (isComputation(job)) {
         if (pool().computations >= Bun__StaticTier__threadCount()) {
             pool().deferred.splice(pool().deferred.end(), added);
@@ -607,16 +747,212 @@ static Value startJob(Arguments job)
     }
     // Or a lookup or a hash would wait for the pause of each file ahead of it.
     auto place = pool().paused && !isFileJob(job) ? std::ranges::find_if(pool().waiting, [](auto& other) { return isFileJob(other); }) : pool().waiting.end();
+    if (job.isPaced)
+        pool().pace.lastUse = MonotonicTime::now();
     pool().waiting.splice(place, added);
     findThread(locker);
     return {};
 }
+// The caller keeps the strings and the bytes alive.
+static Value startJob(Arguments given) { return addJob(newJob(given)); }
 
 extern "C" void Bun__StaticLoop__resume(Job* job)
 {
     std::unique_lock locker(pool().lock);
     pool().waiting.splice(pool().waiting.end(), pool().running, job->place);
     findThread(locker);
+}
+
+// Most calls on files come one at a time, and take less than it does to wake another core, and then the loop.
+// So a helper makes them on the loop's own core, while the loop waits a moment. To spin would cost more, and to yield loses a whole slice on a busy machine.
+struct Helper {
+    enum State : uint32_t {
+        Idle,
+        Busy,
+        Awaited,
+        // The loop has gone on, and the job ends like one of the pool.
+        Late,
+    };
+    std::atomic<uint32_t> state = Idle;
+    std::atomic<pid_t> thread = 0;
+    Job* job = nullptr;
+    Value result;
+    // These are the loop's.
+    int core = -1;
+    MonotonicTime lateSince;
+
+    static void* run(void* given)
+    {
+        auto& self = *static_cast<Helper*>(given);
+        for (self.thread = syscall(SYS_gettid), Files::sharesCore = true;; self.work()) {
+            while (self.state == Idle) {
+                if (waitWhile(self.state, Idle, 200_ms))
+                    continue;
+                bool isParked = mi_on_thread_idle_start();
+                if (waitWhile(self.state, Idle); isParked)
+                    mi_on_thread_idle_end();
+            }
+        }
+    }
+    void work()
+    {
+        result = makeCall(*job);
+        job->hasBegun = job->suspended;
+        for (uint32_t before = state; before != Late;) {
+            if (state.compare_exchange_weak(before, Idle))
+                return before == Awaited ? wake(state) : void();
+        }
+        std::unique_lock locker(pool().lock);
+        Job& late = *job;
+        noteResult(late, std::exchange(result, {})), state = Idle;
+        if (late.suspended)
+            locker.unlock(), Bun__StaticLoop__resume(&late);
+        else if (bool isPlain = late.isPlain; addFinished(late))
+            locker.unlock(), tellLoop(isPlain);
+    }
+    // With -1, it may run wherever the loop may.
+    void moveTo(int wanted)
+    {
+        if (wanted == core || wanted >= CPU_SETSIZE || !thread || Files::mayBeFiltered())
+            return;
+        cpu_set_t cores {};
+        if ((core = wanted) < 0)
+            syscall(SYS_sched_getaffinity, 0, sizeof cores, &cores);
+        else
+            CPU_SET(wanted, &cores);
+        syscall(SYS_sched_setaffinity, thread.load(), sizeof cores, &cores);
+    }
+    // Returns false if it is late, and has taken the job.
+    bool make(std::list<Job>& added, MonotonicTime end)
+    {
+        static const bool mayMove = !Files::mayBeFiltered();
+        if (mayMove)
+            moveTo(sched_getcpu());
+        job = &added.front(), state = Busy, wake(state);
+        uint32_t before = Busy;
+        if (!state.compare_exchange_strong(before, Awaited))
+            return true;
+        while (state == Awaited && waitWhile(state, Awaited, end - MonotonicTime::now())) {
+        }
+        if (state == Idle)
+            return true;
+        moveTo(-1), lateSince = end;
+        std::unique_lock locker(pool().lock);
+        if (!state.compare_exchange_strong(before = Awaited, Late))
+            return true;
+        job->place = added.begin();
+        return pool().running.splice(pool().running.end(), added), false;
+    }
+    // Another only starts in the place of those that seem to hang.
+    static Helper* find(MonotonicTime now)
+    {
+        static Helper* all[4];
+        for (auto*& helper : all) {
+            if (!helper && !startThread(run, helper = new Helper, ASAN_ENABLED ? 8 << 20 : 1 << 20))
+                delete std::exchange(helper, nullptr);
+            if (!helper || helper->state == Idle)
+                return helper;
+            if (now < helper->lateSince + 100_ms)
+                break;
+        }
+        return nullptr;
+    }
+};
+
+// The last job that the loop has not waited for, until it takes the result. The calls that overlap with it are faster side by side.
+static const Job* lastUnawaited;
+static void dropFirst(std::list<Job>& taken)
+{
+    if (&taken.front() == lastUnawaited)
+        lastUnawaited = nullptr;
+    pacedJobs -= taken.front().isPaced, taken.pop_front();
+    // Other cores have written all of this. Each step needs the one that has been fetched the last time.
+    auto fetch = [](auto items) {
+        for (size_t at = 0; at < std::min<size_t>(items.size_bytes() + 63, 1024); at += 64)
+            __builtin_prefetch(reinterpret_cast<const char*>(items.data()) + at, 1);
+    };
+    if (taken.size() < 3)
+        return;
+    auto next = taken.begin();
+    if (auto* reply = std::get_if<List>(&next->finished.result[1].held))
+        fetch(std::span(*reply));
+    fetch(std::span((++next)->finished.result));
+    fetch(std::span(reinterpret_cast<const char*>(&*++next) - 2 * sizeof(void*), sizeof(Job)));
+}
+// "place" says how many calls have been answered since the loop last came round. It is negative if this one should not be waited for.
+static Value awaitOrAdd(std::list<Job> added, int place)
+{
+    // For one call, and for all those before it.
+    constexpr Seconds patience = 1_ms, patienceSoFar = 200_us;
+    static Seconds spent;
+    static int lastPlace;
+    static MonotonicTime overlapsUntil;
+    static bool wasServing;
+    if (static unsigned calls; !Files::areInline && (place >= 0 || !(calls++ % 16)))
+        wasServing = isServing();
+    // Clients would wait too, and their calls would not overlap.
+    if (Files::areInline || wasServing)
+        return addJob(std::move(added));
+    if (place >= 0 && place <= std::exchange(lastPlace, place) && (!place || !lastUnawaited))
+        spent = {};
+    auto* job = &added.front();
+    auto now = MonotonicTime::now();
+    bool mayWait = place >= 0 && spent < patienceSoFar && !(lastUnawaited && now < overlapsUntil);
+    if (Helper* helper = mayWait ? Helper::find(now) : nullptr) {
+        bool isMade = helper->make(added, now + patience);
+        spent += MonotonicTime::now() - now;
+        if (isMade && !job->suspended)
+            return std::exchange(helper->result, {});
+    }
+    lastUnawaited = job, overlapsUntil = now + 10 * patience;
+    if (added.empty())
+        return {};
+    return job->isPaced = true, addJob(std::move(added));
+}
+// Takes that place in front of the arguments of startJob. Returns the result if it comes soon, and then takeJob does not.
+static Value awaitJob(Arguments given)
+{
+    RELEASE_ASSERT(given.size() >= 3);
+    return awaitOrAdd(newJob(given.subspan(1)), given[0].as<int>());
+}
+
+// The same for a program without the system library, whose loop has no poller. The first two arguments of the function are texts, and are copied.
+static Value startPlainJob(Arguments given)
+{
+    RELEASE_ASSERT(given.size() >= 5);
+    auto added = newJob(given.subspan(1));
+    auto& job = added.front();
+    job.isPlain = true;
+    for (unsigned n : { 0, 1 })
+        job[2 + n].text = job.copies[n] = job[2 + n].text.toString();
+    return awaitOrAdd(std::move(added), given[0].as<int>());
+}
+static void noteCopy(const Finished&);
+// The list that a job has returned, and then its id. Or nothing, after at most so many milliseconds.
+static Value takePlainJob(double timeout)
+{
+    auto& taken = pool().takenPlain;
+    if (taken.empty() && !pool().hasPlain && timeout > 0) {
+        std::unique_lock locker(pool().lock);
+        unlockAndHurry(locker);
+        // As in nextEvent.
+        sigset_t none {}, blocked {};
+        pthread_sigmask(SIG_SETMASK, &none, &blocked);
+        waitWhile(pool().hasPlain, 0, Seconds::fromMilliseconds(timeout));
+        pthread_sigmask(SIG_SETMASK, &blocked, nullptr);
+    }
+    if (taken.empty()) {
+        if (!pool().hasPlain)
+            return {};
+        std::unique_lock locker(pool().lock);
+        taken.swap(pool().finishedPlain), pool().hasPlain = 0;
+    }
+    if (taken.front().finished.sizeOfFile)
+        noteCopy(taken.front().finished);
+    auto& result = taken.front().finished.result;
+    List reply = std::get<List>(std::move(result[1].held));
+    reply.push_back(result[0]), dropFirst(taken);
+    return reply;
 }
 
 // If no thread can be started to wait for the descriptor of a suspended job, the loop does. Returns an errno.
@@ -662,7 +998,7 @@ static size_t keptBytes;
 static void noteCopy(const Finished& job)
 {
     std::unique_lock locker(pool().lock);
-    pool().bytesAhead -= job.sizeOfFile, pool().waitsSince = MonotonicTime::now();
+    pool().bytesAhead -= job.sizeOfFile, pool().pace.lastUse = pool().waitsSince = MonotonicTime::now();
     unlockAndWake(locker);
 }
 // Only a result that finds no other sets the signal, so whoever clears it has to take them all, or set it again.
@@ -676,11 +1012,11 @@ static Value takeJob(bool clearsSignal)
     if (taken.empty()) {
         std::unique_lock locker(pool().lock);
         if (pool().finished.empty())
-            return unlockAndWake(locker), Value();
+            return unlockAndHurry(locker), Value();
         taken.swap(pool().finished);
     }
     Finished job = std::move(taken.front().finished);
-    taken.pop_front();
+    dropFirst(taken);
     if (!job.sizeOfFile)
         return std::move(job.result);
     if (keptBytes + job.sizeOfFile > maxKeptBytes)
@@ -817,7 +1153,7 @@ std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
         STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(wasKeptWaiting), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
-        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop) };
+        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob) };
     return natives;
 }
 

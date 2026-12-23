@@ -177,7 +177,7 @@ const optionsIfSeen = options =>
   isAsForDecoding(Uint8Array.prototype, "setFromHex")
     ? undefined
     : options;
-const isOnThread = buffer => false;
+const isOnThread = buffer => changingJobs > 0;
 const staysAttached = buffer => false;
 const BYTES_OF_DETACHED = new Bytes(0);
 /** After this, a detached buffer's memory only stays for as long as one of its views does, or the engine uses it. */

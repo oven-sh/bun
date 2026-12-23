@@ -168,6 +168,7 @@ function planClosed(
     assumeEnv: !!options.assumeEnv,
     signatures,
     mixed: !options.strict,
+    inlinesFiles: !!options.inlinesFiles,
     origins: options.origins,
     sharesHashes,
     leavesBytes,
@@ -190,6 +191,7 @@ function planClosed(
 const openOptions = (flat: string, options: CompileOptions) => ({
   mixed: true,
   open: true,
+  inlinesFiles: !!options.inlinesFiles,
   origins: options.origins,
   sharesHashes: SHARES_HASHES.test(flat),
   script: EMBEDDED + options.script,

@@ -10,8 +10,8 @@ INLINE Natives::Value& native_argument(u64 n) { return native_state().given[n % 
 static void native_number(u64 n, f64 x) { native_argument(n) = x; }
 static void native_text(u64 n, P s) { native_argument(n) = text_of(s); }
 static void native_bytes(u64 n, P bytes) { native_argument(n) = Natives::Buffer(std::span((const u8*)BYTES_OF(bytes), LEN(bytes))); }
-// Returns how many results there are. Undefined is none. The arguments at two positions may be the program's own bytes.
-static i64 native_call_on(u64 number, u64 count, u64 first, P input, u64 second, P output) {
+// Returns how many results there are. Undefined is none.
+INLINE i64 native_call_with(u64 number, u64 count, auto lend) {
   Natives::Argument given[Natives::maxArguments];
   RELEASE_ASSERT(count <= std::size(given));
   for (u64 n = 0; n < count; n++) {
@@ -20,7 +20,7 @@ static i64 native_call_on(u64 number, u64 count, u64 first, P input, u64 second,
     if (auto* x = std::get_if<String>(held)) given[n].text = *x;
     if (auto* x = std::get_if<Natives::Buffer>(held)) given[n].bytes = x->mutableSpan();
   }
-  if (first < count && second < count) given[first].bytes = { (u8*)BYTES_OF(input), LEN(input) }, given[second].bytes = { (u8*)BYTES_OF(output), LEN(output) };
+  lend(given);
   Natives::Value result = Natives::call(number, { given, count });
   for (u64 n = 0; n < count; n++) native_argument(n) = {};
   auto& results = native_state().results;
@@ -28,6 +28,16 @@ static i64 native_call_on(u64 number, u64 count, u64 first, P input, u64 second,
   if (auto* list = std::get_if<Natives::List>(&result.held)) results = std::move(*list);
   else if (result.held.index()) results.push_back(std::move(result));
   return std::min<u64>(results.size(), MAX_LENGTH);
+}
+// The arguments at two positions may be the program's own bytes.
+static i64 native_call_on(u64 number, u64 count, u64 first, P input, u64 second, P output) {
+  return native_call_with(number, count, [&](Natives::Argument* given) {
+    if (first < count && second < count) given[first].bytes = { (u8*)BYTES_OF(input), LEN(input) }, given[second].bytes = { (u8*)BYTES_OF(output), LEN(output) };
+  });
+}
+// Or one may be its own text.
+static i64 native_call_on_text(u64 number, u64 count, u64 at, P s) {
+  return native_call_with(number, count, [&](Natives::Argument* given) { given[at % Natives::maxArguments].text = view_of(s); });
 }
 static i64 native_call(u64 number, u64 count) { return native_call_on(number, count, -1, 0, -1, 0); }
 template<typename T> INLINE T* native_result(u64 n) { return n < native_state().results.size() ? std::get_if<T>(&native_state().results[n].held) : nullptr; }
@@ -39,6 +49,12 @@ static f64 native_take_number(u64 n) {
   return native_result_bytes(n) ? (f64)native_result_bytes(n)->size() : NAN;
 }
 static P native_take_text(u64 n) { return native_result<String>(n) ? take_text(*native_result<String>(n)) : 0; }
+// For sys_status_field.
+static void native_take_status(void) {
+  struct statx s {};
+  if (auto x = native_result_bytes(0); x && x->size() == sizeof s) memcpy(&s, x->data(), sizeof s);
+  keep_status(s);
+}
 static void native_take_bytes(u64 n, P to) {
   if (auto x = native_result_bytes(n)) std::ranges::copy(x->first(std::min<u64>(x->size(), LEN(to))), BYTES_OF(to)), native_state().results[n] = Natives::Buffer();
 }

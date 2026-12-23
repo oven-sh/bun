@@ -38,11 +38,14 @@ OUTLINE V exact_status(const struct statx& s, V prototype) {
   for (u32 n = 0; n < 18; n++) values[n] = n && numbers[n] == numbers[n - 1] ? values[n - 1] : new_bigint(numbers[n]);
   return new_object(parts.exact_status_shape, 18, with_all(18, (V)values, 18), prototype);
 }
+// If "is_exact" is null, it only asks the caches of the kernel.
 static V part_file_status(V path, V follows, V is_exact, V prototype) {
   NO_ROOT struct statx s;
   static B is_refused;
   if (is_refused || !is_tagged(prototype, OBJECT_TAG, OBJECT_TAG) || !take_path(path)) return 0;
-  if (i64 error = system_call(SYS_statx, AT_FDCWD, DESK.path, follows == 3 ? 0 : AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS | STATX_BTIME, (u64)&s))
+  if (is_exact == 1) {
+    if (i64 error = Natives::Files::cachedStatus(DESK.path, follows == 3, s)) return usual_failure(error);
+  } else if (i64 error = system_call(SYS_statx, AT_FDCWD, DESK.path, follows == 3 ? 0 : AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS | STATX_BTIME, (u64)&s))
     return is_refused = error > 0 || error == -ENOSYS || error == -EOPNOTSUPP || error == -EPERM || error == -EINVAL, usual_failure(error);
   if (!(s.stx_mask & STATX_BTIME)) s.stx_btime = {};
   if (is_exact == 3) return exact_status(s, prototype);

@@ -751,6 +751,7 @@ export class Linker {
         finds_dangling: +FINDS_DANGLING,
         trims: +!this.front.options.without?.includes("trimming"),
         tours: +!!this.front.options.withTours,
+        inlines_files: +!!options.inlinesFiles,
         recorded_patterns,
         reads,
         maps_by_page: +(this.#savesPages && !!options.mapByPage && !reads),

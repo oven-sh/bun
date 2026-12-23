@@ -52,6 +52,8 @@ export interface PartOptions {
   withTours?: boolean;
   /** See static_tier/pages.h. */
   mapByPage?: boolean;
+  /** Whether the loop makes the asynchronous calls on local files itself, and so waits for their disk. */
+  inlinesFiles?: boolean;
   /** The text of the signatures. */
   rules?: string;
   /** Make an executable that enforces no annotations, but notes in this file which would hold. See proposals.ts. */

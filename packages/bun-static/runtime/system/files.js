@@ -299,37 +299,55 @@ function fail(errno, reply) {
   throw errorOf(errno, reply);
 }
 const abortError = signal => $makeAbortError(undefined, { cause: signal.reason });
-/** By file: how many changes threads are making. Later ones and reads of the content follow them there, or they would nearly always overtake. */
+/** By file: how many changes threads are making. Later calls follow them there, or they would nearly always overtake. */
 const changing = new Map();
 const CHANGES = /^(write|append|f(data)?sync|f?truncate|close|rename|unlink)/;
-/** Who gets the first reply of the calls that have been made without a thread since the loop last came round. */
+let areInline;
+/** How many calls have been answered at once since the loop last came round, and who gets the first reply. */
+let answered = 0;
 let firstCallback;
-const FIRST = 32;
+/** How many are on threads, and how many have lately been made beside several others. */
+let [pending, overlaps] = [0, 0];
+/** If that goes on, threads have the next replies ready while the program deals with one. */
+function isAmongMany() {
+  if (answered + pending >= 4) return overlaps > 255 || ++overlaps > 128;
+  return overlaps > 0 && --overlaps > 240;
+}
+const [FIRST, AMONG_MANY] = [32, 128];
 function deliverFirst(reply) {
   const callback = firstCallback;
-  firstCallback = undefined;
+  ((firstCallback = undefined), (answered = 0));
   $prelude.noteFileTask();
   callback(reply);
 }
 const deliver = (callback, reply) =>
-  $prelude.soon(firstCallback ? callback : ((firstCallback = callback), deliverFirst), reply);
+  $prelude.soon(answered++ ? callback : ((firstCallback = callback), deliverFirst), reply);
+const listOf = (name, reply) => (typeof reply === "number" ? [name, "", "", reply] : reply);
 /** Calls back with the reply, in a later turn. */
 function request(name, call, callback) {
   // A thread would hardly get there before what a FileSink has kept.
   $flushFileSinks?.();
   const { use, file, other, a, b, c, d } = call;
-  const follows = changing.size && changing.has(file) && (CHANGES.test(name) || /^read(File|Part)/.test(name));
-  const reply = !follows && $sys.fileTry(firstCallback ? use : use | FIRST, name, file, other, a, b, c, d);
+  const follows =
+    changing.size &&
+    changing.has(file) &&
+    (!$sys.filesAreInline() || CHANGES.test(name) || /^read(File|Part)/.test(name));
+  const news = (answered ? 0 : FIRST) | (isAmongMany() ? AMONG_MANY : 0);
+  const reply = !follows && $sys.fileTry(use | news, name, file, other, a, b, c, d);
   if (reply) return deliver(callback, reply);
-  const changes = CHANGES.test(name) && changing.getOrInsert(file, { count: 0 });
-  if (changes) changes.count++;
+  let changes;
   function finish(reply) {
+    pending--;
     if (changes && !--changes.count) changing.delete(file);
     $prelude.noteFileTask();
-    callback(typeof reply === "number" ? [name, "", "", reply] : reply);
+    callback(listOf(name, reply));
   }
+  const place = follows || use >= WAITING || file === 0 || news & AMONG_MANY ? -1 : answered;
   // Only a thread can find a pipe in the place of a Blob's file.
-  require("./loop").inThread(finish, $sys.fileJob, name === "readPart" ? "awaitPart" : name, file, other, a, b, c, d);
+  const early = require("./loop").awaitFileJob(finish, place, name === "readPart" ? "awaitPart" : name, call);
+  if (early) return deliver(callback, listOf(name, early));
+  pending++;
+  if (CHANGES.test(name)) (changes = changing.getOrInsert(file, { count: 0 })).count++;
 }
 const closeUnclaimed = fd => $sys.closeDescriptor(fd);
 function start(name, call, resolve, reject, key) {
@@ -479,19 +497,24 @@ binding.writeSync = function (fd, data, from, count, position) {
   );
 };
 
-for (const [key, syscall, ask] of [
-  ["stat", "stat", path => statusOf(path, true, false)],
-  ["lstat", "lstat", path => statusOf(path, false, false)],
-  ["readlink", "readlink", path => $sys.fileLink(path)],
-  ["realpathNative", "realpath", path => $sys.fileRealPath(path)],
+const realPathOf = path => $sys.fileRealPath(path);
+for (const [key, syscall, ask, askCache] of [
+  ["stat", "stat", path => statusOf(path, true, false), path => statusOf(path, true, null)],
+  ["lstat", "lstat", path => statusOf(path, false, false), path => statusOf(path, false, null)],
+  ["readlink", "readlink", path => $sys.fileLink(path), () => false],
+  ["realpathNative", "realpath", realPathOf, path => $sys.fileIsCached(path) && realPathOf(path)],
 ]) {
   const slowly = binding[key];
   binding[key] = (...args) => {
     const path = args[0];
     const isPlain = args[1] === undefined && typeof path === "string" && !$flushFileSinks;
-    const found = isPlain && $sys.fileIsAtHand(path, !firstCallback) && ask(path);
+    const found =
+      isPlain &&
+      ((areInline ??= $sys.filesAreInline())
+        ? $sys.fileIsAtHand(path, !answered) && ask(path)
+        : !isAmongMany() && !(changing.size && changing.has(path)) && askCache(path));
     if (!found) return slowly(...args);
-    $sys.fileIsDone();
+    if (areInline) $sys.fileIsDone();
     return new Promise((resolve, reject) =>
       deliver(
         $unlessDisposed(typeof found === "number" ? () => reject(plainError(found, syscall, path)) : resolve),

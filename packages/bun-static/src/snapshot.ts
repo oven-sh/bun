@@ -130,6 +130,8 @@ export interface SnapshotOptions {
   sharesHashes?: boolean;
   /** Whether the bytes of a very large file stay in the engine. */
   leavesBytes?: boolean;
+  /** As in the options of the build. A program in parts has that in its header. */
+  inlinesFiles?: boolean;
   /** Whether there are dynamic objects. */
   open?: boolean;
   /** Leave all of the initialization to run time. */
@@ -693,6 +695,7 @@ export class Snapshot {
   mixed = false;
   sharesHashes = false;
   leavesBytes = false;
+  inlinesFiles = false;
   #maxText?: number;
   /**
    * Every string is shorter. The engine has 2 ** 31, but where types are inferred, a little less keeps the neighbors of a
@@ -1389,6 +1392,7 @@ export class Snapshot {
       __implementation: (native: unknown) => this.natives.get(native),
       __sharesHashes: this.sharesHashes,
       __leavesBytes: this.leavesBytes,
+      __inlinesFiles: this.inlinesFiles,
       __inParts: !!this.parts,
       __maxBytes: this.maxBytes,
       __maxPosition: this.maxPosition,

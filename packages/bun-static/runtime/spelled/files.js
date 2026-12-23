@@ -1,9 +1,9 @@
-// The functions of node:fs that take a callback. As with promises, they do the work at once and only answer later.
+// The functions of node:fs that take a callback. They work as those with promises do.
 // Spelled, without the system library: "(node:)?fs"
 
 for (const [name, [takes, run]] of Object.entries(FILE_FUNCTIONS)) {
   const opens = name.endsWith("File");
-  const most = run.length;
+  const [most, start] = [run.length, THREADED_FILE_FUNCTIONS[name]];
   HOST[`node:fs.${name}`] = takesCallback(function call(path, ...rest) {
     "use list";
     const [a, b, c] = ($runtimeOnly(), rest);
@@ -13,17 +13,19 @@ for (const [name, [takes, run]] of Object.entries(FILE_FUNCTIONS)) {
     if (
       !isUsual ||
       engineLeads ||
+      typeof path !== "string" ||
       !takes(path, first, second) ||
       textOnly(path).includes("\0") ||
-      (opens && mayBlock(path)) ||
+      (opens && inlinesFiles() && mayBlock(path)) ||
       first?.throwIfNoEntry === false
     )
       return void fallBack(call, undefined, path, ...rest);
+    const done = result => answerLater(() => void (result === null ? callback(null) : callback(null, result)));
+    const fail = error => answerLater(() => void callback(error));
     try {
-      const result = run(path, first, second);
-      soon(() => void (result === null ? callback(null) : callback(null, result)));
+      inlinesFiles() ? done(run(path, first, second)) : start(done, fail, path, first, second);
     } catch (error) {
-      soon(() => void callback(error));
+      fail(error);
     }
   });
 }

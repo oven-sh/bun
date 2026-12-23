@@ -61,18 +61,16 @@ static B read_exactly(int fd, P to, u64 size) {
   iovec pieces[] = { { to, size }, { &more, 1 } };
   return checked_call([&] { return preadv(fd, pieces, 2, 0); }) == (i64)size;
 }
-static i64 sys_open_cached(P name) {
-  size_t size;
-  return Natives::Files::openCached(Path(name), size);
-}
 static B sys_read_cached(i64 fd, P bytes) { return Natives::Files::readCached(fd, { (u8*)BYTES_OF(bytes), LEN(bytes) }); }
 INLINE B is_read_at_once(u64 size) { return size >= 16 && size < TOO_LONG && (size < MAX_LENGTH ? !cannot_get_pages_for(4 * size) : has_room(4 * size)); }
-// Of a file in UTF-8, or null. ASCII is read into the string itself. Other bytes are freed once they are decoded, if they are many.
-static P sys_file_text(i64 fd, u64 size) {
-  if (!is_read_at_once(size)) return 0;
-  P bytes = str_new(size, 0), s = 0;
+// Room for the bytes of a file, or null.
+static P sys_blank_text(u64 size) { return is_read_at_once(size) ? str_new(size, 0) : 0; }
+// Of those bytes in UTF-8, or null. ASCII is the string itself. Other bytes are freed once they are decoded, if they are many.
+static P sys_filled_text(P bytes, B is_read) {
+  u64 size = LEN(bytes);
+  P s = 0;
   B is_replaced = false;
-  if (read_exactly(fd, DATA(bytes), size)) s = is_ascii(DATA(bytes), size) ? bytes : decode_exactly((u8*)DATA(bytes), size, &is_replaced);
+  if (is_read) s = is_ascii(DATA(bytes), size) ? bytes : decode_exactly((u8*)DATA(bytes), size, &is_replaced);
   if (s != bytes && !PAGE_OF(bytes)->size) dealloc(bytes);
   // Much spare room would last as long as the text.
   if (!HAS_PARTS || !is_replaced || LEN(s) >= size - size / 4 || lacks_pages_for(16 + 2 * size)) return s;
@@ -81,9 +79,25 @@ static P sys_file_text(i64 fd, u64 size) {
   if (!PAGE_OF(s)->size) dealloc(s);
   return exact;
 }
+static P sys_file_text(i64 fd, u64 size) {
+  P bytes = sys_blank_text(size);
+  return bytes ? sys_filled_text(bytes, read_exactly(fd, DATA(bytes), size)) : 0;
+}
+// Closes the file.
+static P sys_cached_text(i64 fd, u64 size) {
+  P bytes = sys_blank_text(size);
+  return bytes ? sys_filled_text(bytes, Natives::Files::readCached(fd, { (u8*)DATA(bytes), size })) : (close(fd), nullptr);
+}
 // Behind the fields of a Stats are the halves of those that a double may round.
 static f64 status[24];
 static f64 sys_status_field(u64 n) { return status[n % std::size(status)]; }
+static i64 keep_status(const struct statx& s) {
+  auto time = [](statx_timestamp t) { return t.tv_sec * 1e3 + t.tv_nsec / 1e6; };
+  f64 fields[] = { makedev(s.stx_dev_major, s.stx_dev_minor), s.stx_mode, s.stx_nlink, s.stx_uid, s.stx_gid, makedev(s.stx_rdev_major, s.stx_rdev_minor), s.stx_blksize,
+    s.stx_ino, s.stx_size, s.stx_blocks, time(s.stx_atime), time(s.stx_mtime), time(s.stx_ctime), time(s.stx_btime),
+    s.stx_atime.tv_sec, s.stx_atime.tv_nsec, s.stx_mtime.tv_sec, s.stx_mtime.tv_nsec, s.stx_ctime.tv_sec, s.stx_ctime.tv_nsec, s.stx_btime.tv_sec, s.stx_btime.tv_nsec, s.stx_ino >> 32, (u32)s.stx_ino };
+  return std::ranges::copy(fields, status), 0;
+}
 // Of a path if `fd` is negative.
 static i64 sys_status(i64 fd, P name, B follows) {
   struct statx s;
@@ -91,11 +105,17 @@ static i64 sys_status(i64 fd, P name, B follows) {
   if (path.has_nul()) return -EFAULT;
   int flags = fd >= 0 ? AT_EMPTY_PATH : follows ? 0 : AT_SYMLINK_NOFOLLOW;
   if (i64 error = checked_call([&] { return syscall(SYS_statx, fd < 0 ? AT_FDCWD : fd, (const char*)path, flags, STATX_BASIC_STATS | STATX_BTIME, &s); })) return error;
-  auto time = [](statx_timestamp t) { return t.tv_sec * 1e3 + t.tv_nsec / 1e6; };
-  f64 fields[] = { makedev(s.stx_dev_major, s.stx_dev_minor), s.stx_mode, s.stx_nlink, s.stx_uid, s.stx_gid, makedev(s.stx_rdev_major, s.stx_rdev_minor), s.stx_blksize,
-    s.stx_ino, s.stx_size, s.stx_blocks, time(s.stx_atime), time(s.stx_mtime), time(s.stx_ctime), time(s.stx_btime),
-    s.stx_atime.tv_sec, s.stx_atime.tv_nsec, s.stx_mtime.tv_sec, s.stx_mtime.tv_nsec, s.stx_ctime.tv_sec, s.stx_ctime.tv_nsec, s.stx_btime.tv_sec, s.stx_btime.tv_nsec, s.stx_ino >> 32, (u32)s.stx_ino };
-  return std::ranges::copy(fields, status), 0;
+  return keep_status(s);
+}
+static i64 sys_cached_status(P name, B follows) {
+  struct statx s;
+  return Natives::Files::cachedStatus(Path(name), follows, s) ?: keep_status(s);
+}
+// Its size goes to the status.
+static i64 sys_open_cached(P name) {
+  size_t size = 0;
+  int fd = Natives::Files::openCached(Path(name), size);
+  return status[8] = size, fd;
 }
 // Each entry is its type as a letter, its name and a slash. Null on an error.
 static P sys_entries(i64 fd) {

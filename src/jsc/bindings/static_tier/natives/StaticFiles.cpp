@@ -73,7 +73,7 @@ struct Detour {
     explicit Detour([[maybe_unused]] size_t size)
     {
 #if CPU(X86_64)
-        if (size < least || !worksForServer)
+        if (size < least || !worksForServer || sharesCore)
             return;
         static const bool isAMD = [] {
             unsigned vendor = 0;
@@ -248,15 +248,44 @@ static List fileTakeRead(uint64_t number)
     return reply;
 }
 
-// A thread costs several times as much as most calls, so it only gets those that can wait for something other than a local disk.
+// A thread costs more than most calls, so the loop makes those that the kernel answers from its caches.
+
+// It ends with a zero, which is all on a failure. A small program may never need malloc, which takes a megabyte to start.
+static Vector<char, 8192> textOfKernel(const char* path)
+{
+    Vector<char, 8192> text;
+    char chunk[4096];
+    if (int fd = open(path, O_RDONLY | O_CLOEXEC); fd >= 0) {
+        for (ssize_t count; (count = read(fd, chunk, sizeof chunk)) > 0;)
+            text.append(std::span(chunk, count));
+        close(fd);
+    }
+    text.append(0);
+    return text;
+}
+
+// A filter cannot be asked what it kills for. That may include the question for a filter, and a child that would try the calls.
+bool mayBeFiltered()
+{
+    static const bool isTrusted = !strcmp(getenv("BUN_STATIC_TRUST_SECCOMP") ?: "", "1");
+    if (isTrusted)
+        return false;
+    static bool hasFilter = !strstr(textOfKernel("/proc/self/status").begin(), "\nSeccomp:\t0");
+    // Native code may add one at any time.
+    return hasFilter || (hasFilter = prctl(PR_GET_SECCOMP));
+}
 
 struct Mounts {
     // Any call on the first can wait, and a read or a write on the second.
-    std::vector<dev_t> remote, generated;
+    Vector<dev_t, 32> remote, generated;
     time_t expiry = 0;
     bool isKnown = false;
     // Those that open a file without a wait, and take RWF_NOWAIT. On the second, a read sometimes stores its time.
-    std::vector<uint64_t> withoutAtime {}, withRelatime {};
+    Vector<uint64_t, 16> withoutAtime {}, withRelatime {};
+    // Those that have the status of a file along with its name.
+    Vector<uint64_t, 32> local {};
+    // Whether one of the others might ask a server for it, even with AT_STATX_DONT_SYNC.
+    bool mayAskServer = false;
 };
 static const Mounts& mounts()
 {
@@ -265,17 +294,9 @@ static const Mounts& mounts()
     clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
     if (now.tv_sec < found->expiry)
         return found;
-    std::string table;
-    char chunk[4096];
-    if (int fd = open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC); fd >= 0) {
-        for (ssize_t count; (count = read(fd, chunk, sizeof chunk)) > 0;)
-            table.append(chunk, count);
-        close(fd);
-    }
-    found.get() = { {}, {}, now.tv_sec + 5, !table.empty() };
-    // A filter might kill for the calls of "openCached".
-    bool hasFilter = prctl(PR_GET_SECCOMP);
-    for (char *rest = table.data(), *line; (line = strsep(&rest, "\n"));) {
+    auto table = textOfKernel("/proc/self/mountinfo");
+    found.get() = { {}, {}, now.tv_sec + 5, table.size() > 1 };
+    for (char *rest = table.begin(), *line; (line = strsep(&rest, "\n"));) {
         const char *type = strstr(line, " - "), *device = strchr(line, ':');
         if (!type || !device)
             continue;
@@ -284,19 +305,22 @@ static const Mounts& mounts()
         char* colon;
         unsigned high = strtoul(device, &colon, 10);
         auto isOneOf = [&](std::string_view names) { return names.contains(std::string_view(type + 2, strcspn(type + 3, " ") + 2)); };
-        if (!hasFilter && isOneOf(" ext4 xfs btrfs f2fs ")) {
+        if (isOneOf(" ext2 ext3 ext4 xfs btrfs f2fs overlay tmpfs ramfs rootfs squashfs erofs "))
+            found->local.append(strtoul(line, nullptr, 10));
+        if (isOneOf(" ext4 xfs btrfs f2fs ")) {
             // A space in a path is escaped.
             std::string_view options(line, type);
             for (int field = 0; field < 5; field++)
                 options.remove_prefix(options.find(' ') + 1);
             if (bool never = options.starts_with("ro") || options.contains(",noatime"); never || options.contains(",relatime"))
-                (never ? found->withoutAtime : found->withRelatime).push_back(strtoul(line, nullptr, 10));
+                (never ? found->withoutAtime : found->withRelatime).append(strtoul(line, nullptr, 10));
         }
         if (isOneOf(" ext2 ext3 ext4 xfs btrfs f2fs zfs bcachefs overlay tmpfs ramfs rootfs devtmpfs devpts squashfs erofs vfat "))
             continue;
         // Nearly every machine with systemd has this one, which only leads to binfmt_misc.
         bool isGenerated = (isOneOf(" autofs ") && strstr(line, " / /proc/sys/fs/binfmt_misc ")) || isOneOf(" proc sysfs cgroup cgroup2 debugfs tracefs securityfs selinuxfs configfs pstore efivarfs bpf mqueue hugetlbfs nsfs fusectl binfmt_misc ");
-        (isGenerated ? found->generated : found->remote).push_back(makedev(high, strtoul(colon + 1, nullptr, 10)));
+        found->mayAskServer |= !isGenerated && !isOneOf(" nfs nfs4 autofs virtiofs rpc_pipefs ") && strncmp(type + 3, "fuse", 4);
+        (isGenerated ? found->generated : found->remote).append(makedev(high, strtoul(colon + 1, nullptr, 10)));
     }
     return found;
 }
@@ -322,53 +346,102 @@ static bool mayLackPages(int fd, uint64_t size)
     uint64_t range[] = { 0, size }, counts[5];
     return syscall(cachestat, fd, range, counts, 0) ? errno != ENOSYS : counts[0] * getpagesize() < size;
 }
+// Older headers have no stx_mnt_id.
+static uint64_t mountOf(const struct statx& s) { return std::bit_cast<std::array<uint64_t, 32>>(s)[18]; }
+// Without a call of its file system.
+static uint64_t mountOf(int fd)
+{
+    auto facts = textOfKernel(("/proc/self/fdinfo/" + std::to_string(fd)).c_str());
+    const char* line = strstr(facts.begin(), "mnt_id:");
+    return line ? strtoul(line + strlen("mnt_id:"), nullptr, 10) : -1;
+}
+int cachedStatus(const char* path, bool follows, struct statx& s)
+{
+    static bool isUnknownCall;
+    if (isUnknownCall || !*path || mayBeFiltered() || !Bun__StaticFiles__isOnlyOnDisk({ path, strlen(path) }))
+        return -EAGAIN;
+    // Really opening a FIFO, a device or a remote file would have effects, or wait.
+    int fd = find(AT_FDCWD, path, inCache, O_PATH | (follows ? 0 : O_NOFOLLOW));
+    if (isUnknownCall = fd == -ENOSYS || fd == -EINVAL; fd < 0)
+        return fd == -ENOENT ? fd : -EAGAIN;
+    constexpr unsigned withMount = 0x1000;
+    auto& table = mounts();
+    bool isLocal = table.isKnown && (!table.mayAskServer || std::ranges::count(table.local, mountOf(fd)))
+        && !syscall(SYS_statx, fd, "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_BASIC_STATS | STATX_BTIME | withMount, &s)
+        && std::ranges::count(table.local, mountOf(s));
+    return syscall(SYS_close, fd), isLocal ? 0 : -EAGAIN;
+}
 int openCached(const char* path, size_t& size)
 {
-    auto& table = mounts();
-    if ((table.withoutAtime.empty() && table.withRelatime.empty()) || !Bun__StaticFiles__isOnlyOnDisk({ path, strlen(path) }))
-        return -1;
-    // Really opening a FIFO, a device or a remote file would have effects, or wait.
-    int fd = find(AT_FDCWD, path, inCache, O_PATH);
-    if (fd < 0)
-        return -1;
-    constexpr unsigned withMount = 0x1000;
+    // Where hardly any file fits, most attempts are left out.
+    static unsigned misses;
+    if (++misses > 32 && misses % 7)
+        return -EAGAIN;
     struct statx s;
-    bool isSmall = !syscall(SYS_statx, fd, "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_BASIC_STATS | withMount, &s)
-        && S_ISREG(s.stx_mode) && s.stx_size && s.stx_size <= 1 << 20;
-    // Older headers have no stx_mnt_id.
-    auto isOn = [&](const std::vector<uint64_t>& ids) { return std::ranges::count(ids, std::bit_cast<std::array<uint64_t, 32>>(s)[18]); };
-    bool fits = isSmall && (isOn(table.withoutAtime) || (isOn(table.withRelatime) && !needsNewAtime(s)));
+    if (int error = cachedStatus(path, true, s))
+        return misses = error == -ENOENT ? 0 : misses, error;
+    auto& table = mounts();
+    bool fits = S_ISREG(s.stx_mode) && s.stx_size && s.stx_size <= 1 << 20
+        && (std::ranges::count(table.withoutAtime, mountOf(s)) || (std::ranges::count(table.withRelatime, mountOf(s)) && !needsNewAtime(s)));
     // With O_NONBLOCK, it does not wait for the holder of a lease.
-    if (close(fd); !fits || (fd = find(AT_FDCWD, path, inCache, O_RDONLY | O_NONBLOCK | O_NOCTTY)) < 0)
-        return -1;
+    int fd = fits ? find(AT_FDCWD, path, inCache, O_RDONLY | O_NONBLOCK | O_NOCTTY) : -1;
+    if (fd < 0)
+        return -EAGAIN;
     timeSeen = s.stx_mtime;
-    return mayLackPages(fd, size = s.stx_size) ? (close(fd), -1) : fd;
+    return mayLackPages(fd, size = s.stx_size) ? (close(fd), -EAGAIN) : (misses = 0, fd);
 }
 bool readCached(int fd, Bytes bytes)
 {
     char more;
     iovec pieces[] = { { bytes.data(), bytes.size() }, { &more, 1 } };
     bool isWhole = syscall(SYS_preadv2, fd, pieces, 2, 0l, 0l, RWF_NOWAIT) == std::ssize(bytes);
-    return close(fd), isWhole;
+    return syscall(SYS_close, fd), isWhole;
 }
-// As fileJob, or nothing.
-static Value cachedContent(const Argument& file, const Argument& encoding)
+static Value failure(StringView call, std::string_view path, int error) { return List { call.toString(), decode(path), String(""_s), error }; }
+static Value success(Value&& result)
+{
+    List reply;
+    return reply.reserve(3), reply.push_back(std::move(result)), reply.emplace_back(0), std::move(reply);
+}
+// These two reply as fileJob, or with nothing.
+static Value cachedContent(const Argument& file, StringView encoding)
 {
     std::string path = file.utf8();
     size_t size = 0;
     int fd = path.contains('\0') ? -1 : openCached(path.c_str(), size);
     if (fd < 0)
+        return fd == -ENOENT ? failure("open"_s, path, fd) : Value();
+    std::span<Latin1Character> characters;
+    RefPtr storage = StringImpl::tryCreateUninitialized(size, characters);
+    if (!storage)
+        return close(fd), Value();
+    Bytes bytes = byteCast<uint8_t>(characters);
+    if (!readCached(fd, bytes))
         return {};
-    Buffer bytes(size);
-    if (!readCached(fd, bytes.mutableSpan()))
-        return {};
-    if (encoding.text != "buffer"_s && encoding.text != "text"_s) {
-        String text = textOf(bytes.mutableSpan(), encoding.text);
-        return text.isEmpty() ? Value() : Value(List { std::move(text), 0 });
-    }
-    List reply;
-    return reply.reserve(3), reply.emplace_back(std::move(bytes)), reply.emplace_back(0), std::move(reply);
+    if ((encoding == "utf8"_s || encoding == "text"_s) && !simdutf::validate_ascii_with_errors(byteCast<char>(bytes.data()), size).error)
+        return success(String(std::move(storage)));
+    if (encoding == "buffer"_s || encoding == "text"_s)
+        return success(Block { { bytes.data(), [storage = std::move(storage)](uint8_t*) {} }, size });
+    String text = textOf(bytes, encoding);
+    return text.isEmpty() ? Value() : success(std::move(text));
 }
+static Value cachedAnswer(Arguments call)
+{
+    auto name = call[0].text;
+    // Other modes may need a list of access from the disk. And this asks for the real user.
+    bool asksForName = ((name == "access"_s && !call[3].number) || name == "exists"_s) && !mayBeFiltered() && getuid() == geteuid();
+    if (!asksForName && name != "stat"_s && name != "lstat"_s)
+        return {};
+    std::string path = call[1].utf8();
+    struct statx s;
+    int error = path.contains('\0') ? -EAGAIN : cachedStatus(path.c_str(), name != "lstat"_s, s);
+    if (error != -ENOENT)
+        return error ? Value() : callNative(fileJob, call);
+    return name == "exists"_s ? success(0) : asksForName || call[3].number ? failure(name, path, error)
+                                                                           : Value();
+}
+
+// With "areInline", a thread only gets the calls that can wait for something other than a local disk.
 
 // As in files.js.
 enum Use { Name,
@@ -390,7 +463,7 @@ static bool mayWaitAt(int fd, const char* path, int use)
     if (s.stx_size > 4 << 20 && (use & Freeing || (use & Closing && !s.stx_nlink)))
         return true;
     use %= Freeing;
-    auto isOn = [&](const std::vector<dev_t>& devices) { return std::ranges::count(devices, makedev(s.stx_dev_major, s.stx_dev_minor)); };
+    auto isOn = [&](auto& devices) { return std::ranges::count(devices, makedev(s.stx_dev_major, s.stx_dev_minor)); };
     if (S_ISLNK(s.stx_mode) || isOn(mounts().remote))
         return true;
     if (use < Opening)
@@ -402,12 +475,12 @@ static bool mayWait(const Argument& file, int use, bool onlyReads = false)
 {
     if (use % Freeing == Waiting || !mounts().isKnown)
         return true;
-    if (use < Opening && mounts().remote.empty())
+    if (use < Opening && mounts().remote.isEmpty())
         return false;
     if (isDescriptor(file))
         return mayWaitAt(file.as<int>(), "", use);
     std::string path = file.utf8();
-    if (mounts().remote.empty())
+    if (mounts().remote.isEmpty())
         return mayWaitAt(AT_FDCWD, path.c_str(), use);
     // A link can lead anywhere, so this asks the kernel's cache of names, which never waits. Nor does a search that stays on a local mount.
     int fd = find(AT_FDCWD, path.c_str(), inCache);
@@ -431,7 +504,7 @@ static bool mayWait(const Argument& file, int use, bool onlyReads = false)
 }
 
 // With its size, a file takes one read and no spare room. Returns nothing if it has to be read in the usual way.
-static ALWAYS_INLINE Value knownContent(const Argument& file, StringView encoding)
+static ALWAYS_INLINE Value knownContent(const Argument& file, StringView encoding, size_t size)
 {
     bool isText = encoding == "utf8"_s || encoding == "utf-8"_s;
     if (file.text.isNull() || !(isText || encoding == "buffer"_s))
@@ -442,7 +515,7 @@ static ALWAYS_INLINE Value knownContent(const Argument& file, StringView encodin
         return {};
     List reply;
     reply.reserve(2);
-    bool isRead = Bun__StaticFiles__readExactly(&reply, fd, knownSize, isText, isText);
+    bool isRead = Bun__StaticFiles__readExactly(&reply, fd, size, isText, isText);
     if (syscall(SYS_close, fd); !isRead)
         return {};
     return reply.emplace_back(0), std::move(reply);
@@ -507,27 +580,44 @@ static struct InlineTime {
 // If so, fileIsDone has to follow the call.
 static bool fileIsAtHand(Argument path, bool isFirst) { return inlineTime.begin(isFirst) && !mayWait(path, Name, true); }
 static void fileIsDone() { inlineTime.end(); }
+static bool filesAreInline() { return areInline; }
+static bool fileIsCached(std::string path)
+{
+    struct statx s;
+    return !cachedStatus(path.c_str(), true, s);
+}
 // As in files.js and bunfile.js. They come with the use.
-constexpr int First = 32, EvenInServers = 64;
+constexpr int First = 32, EvenInServers = 64, AmongMany = 128;
 // Takes the use in front of the arguments of fileJob, and returns nothing if that has to be given to a thread.
 static Value fileTry(Arguments given)
 {
     RELEASE_ASSERT(given.size() > 4);
-    int use = given[0].as<int>() & ~(First | EvenInServers);
+    int use = given[0].as<int>() & ~(First | EvenInServers | AmongMany);
     prepare(given[2]);
     auto name = given[1].text;
+    bool readsAll = name == "readFile"_s || (name == "readPart"_s && given.size() > 5 && given[5].number < 0);
+    bool triesCache = readsAll && !given[4].as<int64_t>() && !isDescriptor(given[2]);
+    if (!(triesCache && Loop::isServing())) {
+        if (!areInline && !(given[0].as<int>() & EvenInServers)) {
+            if (given[0].as<int>() & AmongMany)
+                return {};
+            Value reply = triesCache ? cachedContent(given[2], given[3].text) : cachedAnswer(given.subspan(1));
+            if (name == "readPart"_s)
+                addTime(reply);
+            return reply;
+        }
+        triesCache = false;
+    }
     int flags = name == "readFile"_s || name == "open"_s || name == "writeFile"_s || name == "appendFile"_s ? given[4].as<int>() : 0;
     bool onlyReads = name == "stat"_s || name == "lstat"_s || name == "access"_s || name == "readdir"_s || name == "readlink"_s
         || ((name == "readFile"_s || name == "open"_s) && !(flags & O_CREAT));
     bool frees = flags & O_TRUNC || name == "unlink"_s || name == "rm"_s || name == "writeBlob"_s || name.endsWith("truncate"_s);
-    bool readsAll = name == "readFile"_s || (name == "readPart"_s && given.size() > 5 && given[5].number < 0);
-    bool triesCache = readsAll && !given[4].as<int64_t>() && !isDescriptor(given[2]) && Loop::isServing();
     if (!inlineTime.begin(given[0].as<int>() & First, triesCache || given[0].as<int>() & EvenInServers))
         return {};
     SetForScope scope(wantsTime, name == "readPart"_s);
     timeSeen.reset();
     if (triesCache) {
-        Value reply = cachedContent(given[2], given[3]);
+        Value reply = cachedContent(given[2], given[3].text);
         inlineTime.end();
         if (wantsTime)
             addTime(reply);
@@ -538,13 +628,50 @@ static Value fileTry(Arguments given)
     bool needsThread = mayWait(given[2], use | (frees ? Freeing : 0) | (name == "close"_s ? Closing : 0), onlyReads)
         || (use == TwoNames && mayWait(given[3], use | Freeing));
     inlineTime.gainsFromThread |= needsThread;
-    Value reply = !needsThread && knownSize && !flags && name == "readFile"_s ? knownContent(given[2], given[3].text) : Value();
+    Value reply = !needsThread && knownSize && !flags && name == "readFile"_s ? knownContent(given[2], given[3].text, knownSize) : Value();
     if (!needsThread && !reply.held.index())
         reply = callNative(fileJob, given.subspan(1));
     inlineTime.end();
     if (wantsTime)
         addTime(reply);
     return reply;
+}
+
+// As fileJob, with a few more operations, for runtime/files.js. A text in the place of bytes is ASCII, or is to be filled.
+static Value filePlainJob(std::string name, Argument file, Argument other, double a, double b)
+{
+    std::string path = file.utf8();
+    bool hasData = name == "fill" || name == "appendFile" || name.starts_with("write");
+    if (hasData && !other.text.isNull() && other.text.is8Bit())
+        other = { 0, {}, spanConstCast<uint8_t>(byteCast<uint8_t>(other.text.span8())) };
+    // Replies whether the file has had just so many bytes.
+    if (name == "fill") {
+        int fd = open(path.c_str(), O_RDONLY | O_NOCTTY | O_CLOEXEC);
+        if (fd < 0)
+            return success(0);
+        Bytes rest = other.bytes;
+        for (int64_t count; !rest.empty() && (count = checked([&] { return pread(fd, rest.data(), rest.size(), other.bytes.size() - rest.size()); })) > 0;)
+            rest = rest.subspan(count);
+        char more;
+        bool isWhole = rest.empty() && !pread(fd, &more, 1, other.bytes.size());
+        return close(fd), success(isWhole);
+    }
+    if (name != "stat" && name != "lstat" && name != "readSmall" && name != "writeRegular")
+        return fileJob(name, file, other, a, b, 0, 0);
+    struct statx s;
+    int error = checked([&] { return syscall(SYS_statx, AT_FDCWD, path.c_str(), name == "lstat" ? AT_SYMLINK_NOFOLLOW : 0, STATX_BASIC_STATS | STATX_BTIME, &s); });
+    bool isRegular = !error && S_ISREG(s.stx_mode);
+    if (name == "writeRegular")
+        return isRegular || error ? fileJob("writeFile", file, other, O_WRONLY | O_CREAT | O_TRUNC, 0666, 0, 0) : failure("open"_s, path, -EINVAL);
+    if (name != "readSmall")
+        return error ? failure(StringView::fromLatin1(name.c_str()), path, error) : success(Buffer(asByteSpan(s)));
+    // In place of the content, it replies with three items for a large file, which are its size, and for an unusual one if "a" says so.
+    if (error == -ENOENT)
+        return failure("open"_s, path, error);
+    if (isRegular ? s.stx_size > 256 << 10 : a)
+        return List { isRegular ? s.stx_size : 0, 0, 0 };
+    Value reply = isRegular && s.stx_blocks && s.stx_size ? knownContent(file, other.text, s.stx_size) : Value();
+    return reply.held.index() ? std::move(reply) : fileJob("readFile", file, { 0, "buffer"_s, {} }, 0, 0, 0, 0);
 }
 
 static int fileDuplicate(int fd)
@@ -570,7 +697,8 @@ static void notifierRemove(int fd, int watch) { inotify_rm_watch(fd, watch); }
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(fileJob), STATIC_NATIVE(fileCall), STATIC_NATIVE(fileTry), STATIC_NATIVE(fileIsAtHand), STATIC_NATIVE(fileIsDone), STATIC_NATIVE(fileDuplicate), STATIC_NATIVE(fileSkip),
-        STATIC_NATIVE(notifierOpen), STATIC_NATIVE(notifierAdd), STATIC_NATIVE(notifierRemove), STATIC_NATIVE(fileOfferRead), STATIC_NATIVE(fileTakeRead) };
+        STATIC_NATIVE(notifierOpen), STATIC_NATIVE(notifierAdd), STATIC_NATIVE(notifierRemove), STATIC_NATIVE(fileOfferRead), STATIC_NATIVE(fileTakeRead),
+        STATIC_NATIVE(filesAreInline), STATIC_NATIVE(fileIsCached), STATIC_NATIVE(filePlainJob) };
     return natives;
 }
 

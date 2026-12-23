@@ -1,0 +1,18 @@
+{
+  "why": "A known difference from `bun test`, and not one of its answers: the last test file gets the package back that ran before the mocks, with its importer. `bun test` runs the package once more.",
+  "printed": [
+    "SAID sale runs aR",
+    "SAID a aR,aR,aF aR",
+    "SAID tax runs",
+    "SAID a actual 1",
+    "SAID tax runs",
+    "SAID sale runs 2",
+    "SAID b 2,2,1 2",
+    "SAID sale runs cR",
+    "SAID c cR,cR,cF cR",
+    "SAID d 2,2,2 2",
+    "SAID d actual 3"
+  ],
+  "tests": ["(pass) a", "(pass) b", "(pass) c", "(pass) d"],
+  "exitCode": 0
+}

@@ -1,0 +1,6 @@
+{
+  "why": "A known difference from `bun test`, and not one of its answers: the last test file gets the package back that ran before the mocks, with its importer. `bun test` runs the package once more.",
+  "printed": ["fx runs", "a patch", "fx runs", "b fx", "c fx"],
+  "tests": ["(pass) a", "(pass) b", "(pass) c"],
+  "exitCode": 0
+}

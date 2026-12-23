@@ -285,7 +285,7 @@ static JSC::EncodedJSValue keyToRequire(Zig::GlobalObject* globalObject, JSC::JS
     return JSC::JSValue::encode(given == resolved ? key : jsString(vm, given));
 }
 
-extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
+static JSC::EncodedJSValue resolveForRequire(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -457,6 +457,25 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
         RELEASE_AND_RETURN(scope, keyToRequire(globalObject, asString(JSC::JSValue::decode(result)), from));
 
     scope.release();
+    return result;
+}
+
+extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(lexicalGlobalObject));
+    JSC::EncodedJSValue result = resolveForRequire(lexicalGlobalObject, callFrame);
+    RETURN_IF_EXCEPTION(scope, {});
+
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    bool isRequireDotResolve = callFrame->argument(3).isTrue();
+    JSValue fromValue = callFrame->argument(1);
+    if (Bun::isBunTest && !isRequireDotResolve && fromValue.isString()) [[unlikely]] {
+        String key = asString(JSC::JSValue::decode(result))->value(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        String from = asString(fromValue)->value(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        Bun::willRequireInTest(globalObject, dynamicDowncast<Bun::JSCommonJSModule>(callFrame->argument(5)), from, key);
+    }
     return result;
 }
 

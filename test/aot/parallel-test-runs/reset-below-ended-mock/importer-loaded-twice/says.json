@@ -1,0 +1,21 @@
+{
+  "why": "A known difference from `bun test`, and not one of its answers: after vi.resetModules() the importer runs once more from source.",
+  "printed": [
+    "SAID base runs",
+    "SAID target runs",
+    "SAID account runs",
+    "SAID base runs",
+    "SAID target runs",
+    "SAID account runs",
+    "SAID a 3",
+    "SAID account runs",
+    "SAID b 3",
+    "SAID adapter runs",
+    "SAID c 130",
+    "SAID account runs",
+    "SAID credentials runs",
+    "SAID d 3"
+  ],
+  "tests": ["(pass) first file", "(pass) second file", "(pass) third file", "(pass) last file"],
+  "exitCode": 0
+}

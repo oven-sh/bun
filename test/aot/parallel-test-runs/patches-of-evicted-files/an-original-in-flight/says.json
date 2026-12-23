@@ -1,0 +1,16 @@
+{
+  "why": "A known difference from `bun test`, and not one of its answers: the mocked file is loaded while an import() of it is in flight: it runs more often, and the test file that mocks it reads the mock where `bun test` reads the original. The run says so in a notice.",
+  "printed": [
+    "SAID low runs",
+    "SAID top runs",
+    "SAID user runs",
+    "SAID a top(low),top,1,low",
+    "SAID b hit,top,topName 2 mocked top undefined",
+    "SAID user runs",
+    "SAID b2 mocked top,top,3,mocked low",
+    "SAID b3 mocked top top true",
+    "SAID c top(low),top,4,low hit,top,topName"
+  ],
+  "tests": ["(pass) a", "(pass) b", "(pass) c"],
+  "exitCode": 0
+}

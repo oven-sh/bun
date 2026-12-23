@@ -5743,6 +5743,53 @@ describe("bundler", () => {
     await loadsLast(String(dir), count, bunExe());
   });
 
+  // In Bun, the chunk of hub.js may be at any of its 80 imports, so the chunk of page.js keeps 79 of them and two
+  // can go. That is not worth the work on a list of 82, so it also keeps its import of the chunk of hub.js, which
+  // the chunk of reads-hub.js would evaluate first. In Node.js they all go.
+  for (const target of ["bun", "node"] as const) {
+    test.concurrent(`splitting/RedundantBareImport/KeptWhereFewImportsCanGo_${target}`, async () => {
+      const leaves = Array.from({ length: 80 }, (_, i) => i);
+      using dir = tempDir("splitting-few-can-go", {
+        "entry.js": `
+          export const page = () => import("./page.js");
+          export const others = [() => import("./uses-hub.js"), () => import("./uses-reads-hub.js")];
+          export const each = [${leaves.map(i => `() => import("./uses${i}.js")`).join(", ")}];
+        `,
+        "page.js": `import "./hub.js"; import { sum } from "./reads-hub.js"; console.log("page", sum);`,
+        "hub.js": `
+          ${leaves.map(i => `import { v${i} } from "./leaf${i}.js";`).join("\n")}
+          export const hub = ${leaves.map(i => `v${i}`).join(" + ")};
+          console.log("hub");
+        `,
+        "reads-hub.js": `import { hub } from "./hub.js"; export const sum = hub; console.log("reads-hub");`,
+        "uses-hub.js": `import { hub } from "./hub.js"; console.log(hub);`,
+        "uses-reads-hub.js": `import { sum } from "./reads-hub.js"; console.log(sum);`,
+        ...Object.fromEntries(
+          leaves.flatMap(i => [
+            [`leaf${i}.js`, `export const v${i} = ${i}; console.log("leaf");`],
+            [`uses${i}.js`, `import { v${i} } from "./leaf${i}.js"; console.log(v${i});`],
+          ]),
+        ),
+        "package.json": `{ "type": "module" }`,
+        "run.js": `const { page } = await import("./out/entry.js"); await page();`,
+      });
+      const result = await Bun.build({
+        entrypoints: [join(String(dir), "entry.js")],
+        outdir: join(String(dir), "out"),
+        splitting: true,
+        target,
+      });
+      expect(result.logs).toEqual([]);
+      const texts = await Promise.all(result.outputs.map(output => output.text()));
+      expect(bareImportsIn(texts.filter(text => text.includes(`console.log("page"`)))).toBe(target === "bun" ? 81 : 0);
+      expect(await run([(target === "node" && nodeExe()) || bunExe(), "run.js"], String(dir), env)).toEqual({
+        stdout: "leaf\n".repeat(80) + "hub\nreads-hub\npage 3160\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+  }
+
   // What one bare import would save is not worth a walk of the 300 imports of the chunk below it: the chunk of
   // page.js keeps its import of the chunk of setup.js, which the chunk of all.js would evaluate first.
   test.concurrent("splitting/RedundantBareImport/KeptWhereTheWalkIsOutOfProportion", async () => {

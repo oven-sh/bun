@@ -54,10 +54,14 @@ const MAX_LOAD_DEPTH: usize = 250;
 
 const NOT_EVALUATED: u32 = u32::MAX;
 
-/// How many imports the walk of an entry point's list may read, and how long the list may be:
-/// this many for each bare import that can go, and `WALK_VISITS` more.
+/// How many imports of other chunks the walk of an entry point's list may read: this many for
+/// each bare import that can go, and `WALK_VISITS` more.
 const WALK_VISITS_PER_IMPORT: u64 = 32;
 const WALK_VISITS: u64 = 256;
+/// How long the list may be, likewise. To decide on one import of the list costs about a
+/// fifth of what one bare import costs to make, sort and print.
+const LIST_ITEMS_PER_IMPORT: u64 = 4;
+const LIST_ITEMS: u64 = 64;
 
 /// Its own code can be suspended: the importers that wait for it are then not the ones a
 /// finished chunk would have had.
@@ -555,7 +559,8 @@ impl RedundantBareImports {
         // that can go: what a few of them would save is not worth a list or a walk of
         // thousands of chunks.
         let walk_budget = WALK_VISITS_PER_IMPORT * can_go as u64 + WALK_VISITS;
-        if can_go == 0 || self.list.len() as u64 > walk_budget {
+        let longest_list = LIST_ITEMS_PER_IMPORT * can_go as u64 + LIST_ITEMS;
+        if can_go == 0 || self.list.len() as u64 > longest_list {
             let reason = match can_go {
                 0 => Kept::NotFirstImport,
                 _ => Kept::OutOfBudget,

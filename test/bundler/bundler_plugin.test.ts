@@ -533,6 +533,25 @@ describe("bundler", () => {
       },
     };
   });
+  itBundled("plugin/DataURLNamespaceAcceptsVirtualPath", {
+    files: {
+      "index.ts": `
+        import virtual from "./value?dataurl";
+        import inline from "data:text/javascript,export default 'inline';";
+        console.log(virtual, inline);
+      `,
+    },
+    plugins(builder) {
+      builder.onResolve({ filter: /\?dataurl$/ }, args => ({ path: args.path, namespace: "dataurl" }));
+      builder.onLoad({ filter: /\?dataurl$/, namespace: "dataurl" }, args => ({
+        contents: `export default ${JSON.stringify(args.path)}`,
+        loader: "js",
+      }));
+    },
+    run: {
+      stdout: "./value?dataurl inline",
+    },
+  });
   // Control for NamespaceSamePathDistinctModules: two specifiers that resolve
   // to the SAME (namespace, path) pair are still one module (onLoad fires once,
   // a single evaluation).

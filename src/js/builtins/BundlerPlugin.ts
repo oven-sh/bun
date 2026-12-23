@@ -493,10 +493,6 @@ export function runSetupFunction(
           throw new TypeError('onResolve plugin "path" must be absolute when the namespace is "file"');
         }
       }
-      if (!external && namespace === "dataurl" && !path.startsWith("data:")) {
-        throw new TypeError('onResolve plugin "path" must start with "data:" when the namespace is "dataurl"');
-      }
-
       args.resolved = {
         path,
         namespace,
@@ -769,7 +765,7 @@ export function runOnResolvePlugins(
       // resolve() also gives data URLs, and the polyfills of Node.js modules.
       const isLoadedByBun =
         namespace === "file" ||
-        namespace === "dataurl" ||
+        (namespace === "dataurl" && path.startsWith("data:")) ||
         (namespace === "node" && path.startsWith("/bun-vfs$$/node_modules/"));
       if (!isLoadedByBun && !this.onLoad?.$has(namespace)) {
         throw new TypeError(

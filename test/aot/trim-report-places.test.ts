@@ -393,21 +393,35 @@ describe.concurrent("what the program uses has a place where the compiler found 
   const used = (uses: string[], item: string) =>
     uses.filter(line => line === `uses ${item}` || line.startsWith(`uses ${item} at `));
 
-  test("a member, its holder and a module that the program names have the place in the program", async () => {
+  test("a member, its holder and a method that the program names have the place in the program", async () => {
     const uses = await usesOf();
     expect({
       member: used(uses, "Bun Glob"),
       holder: used(uses, "global Bun"),
       method: used(uses, "console log"),
-      module: used(uses, "module node:url"),
-      binding: used(uses, "node:url fileURLToPath"),
     }).toEqual({
       member: ["uses Bun Glob at main.ts:3:17"],
       holder: ["uses global Bun at main.ts:3:17"],
       method: ["uses console log at main.ts:3:1"],
-      module: ["uses module node:url at main.ts:1:1"],
-      binding: ["uses node:url fileURLToPath at main.ts:1:1"],
     });
+  });
+
+  // The compiler records no place for an import statement. What a file imports has the start of that file, as on a `kept` line.
+  const imported = (uses: string[]) => [...used(uses, "module node:url"), ...used(uses, "node:url fileURLToPath")];
+  test.failing(
+    "a module that the program imports, and what it imports of it, have the place of the import statement: not yet: the place is the start of the file",
+    async () => {
+      expect(imported(await usesOf())).toEqual([
+        "uses module node:url at main.ts:2:1",
+        expect.stringMatching(/^uses node:url fileURLToPath at main\.ts:2:\d+$/),
+      ]);
+    },
+  );
+  test("a module that the program imports: what the report says today", async () => {
+    expect(imported(await usesOf())).toEqual([
+      "uses module node:url at main.ts:1:1",
+      "uses node:url fileURLToPath at main.ts:1:1",
+    ]);
   });
 
   test.failing(

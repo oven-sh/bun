@@ -304,13 +304,20 @@ const [{ get: MAP_GET, set: MAP_SET, forEach: MAP_WALK }, { forEach: SET_WALK }]
   FIRST_METHODS.Set,
 ];
 const hasSlotsOfBuiltin = x =>
-  $hasOwn(x, "$$keys") ||
-  $hasOwn(x, "$$values") ||
-  $hasOwn(x, "$$error") ||
-  $hasOwn(x, "$$pattern") ||
-  $hasOwn(x, "$$bytes") ||
-  $hasOwn(x, "$$primitive") ||
-  $hasOwn(x, "$$time");
+  $c_dyn_has_slots(objectOnly(x)) &&
+  ($hasOwn(x, "$$keys") ||
+    $hasOwn(x, "$$values") ||
+    $hasOwn(x, "$$error") ||
+    $hasOwn(x, "$$pattern") ||
+    $hasOwn(x, "$$bytes") ||
+    $hasOwn(x, "$$view") ||
+    $hasOwn(x, "$$primitive") ||
+    $hasOwn(x, "$$time") ||
+    $hasOwn(x, "$$handled") ||
+    $hasOwn(x, "$$step") ||
+    $hasOwn(x, "$$isCopied") ||
+    $hasOwn(x, "$$timerState") ||
+    kindOf(x) !== "Object");
 /** Undefined unless it is an array or a literal that the runtime can copy. */
 const clonePlainly = (x, copies, depth) => {};
 /** The objects that the latest clone has met. */

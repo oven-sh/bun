@@ -59,7 +59,13 @@ const isOpaque = x =>
   types.isGeneratorObject(x) ||
   types.isMapIterator(x) ||
   types.isSetIterator(x) ||
+  $prelude.kindToPrint(x) === "Timer" ||
   $prelude.isWasmInstance(x);
+/** Of an object that looks ordinary. */
+const hasLostPrototype = x =>
+  isOpaque(x) ||
+  !["Object", "Proxy"].includes($prelude.kindToPrint(x)) ||
+  require("./interfaces").isOfInterface(x);
 const RECORDS = ["Dirent", "Stats", "BigIntStats", "StatFs", "BigIntStatFs"];
 /** Whether a class of the library has made it, in place of one whose objects are more than their properties. */
 function isOfNativeClass(x) {
@@ -140,7 +146,6 @@ class Copier {
     if (uncloneable?.has(x) || $prelude.partsOfProxy(x)) throw refusal();
     if ($prelude.isNative(x) && !(this.calls && isContainerOfEngine(x))) return this.#keep(x, this.#native(x));
     if (Array.isArray(x)) return this.#array(x, this.#keep(x, Array(x.length)));
-    const prototype = Object.getPrototypeOf(x);
     if (types.isMap(x)) {
       const copy = this.#keep(x, new Map());
       Map.prototype.forEach.call(x, (value, key) => copy.set(this.copy(key), this.copy(value)));
@@ -151,12 +156,14 @@ class Copier {
       Set.prototype.forEach.call(x, value => copy.add(this.copy(value)));
       return this.#properties(x, copy);
     }
-    const isOrdinary = !(Symbol.toStringTag in x) && Object.prototype.toString.call(x) === "[object Object]";
-    const leaf = isOrdinary && prototype === Object.prototype && !ArrayBuffer.isView(x) ? undefined : this.#leaf(x);
+    const isBare = $prelude.isBare(x);
+    const leaf = !isBare && this.#leaf(x);
     if (leaf) return this.#keep(x, leaf);
-    if (isOrdinary && !types.isProxy(x)) return this.#properties(x, this.#keep(x, {}));
+    const looksOrdinary = !(Symbol.toStringTag in x) && Object.prototype.toString.call(x) === "[object Object]";
+    if (looksOrdinary && !types.isProxy(x) && (isBare || !hasLostPrototype(x)))
+      return this.#properties(x, this.#keep(x, {}));
     if (isOpaque(x) || isOfNativeClass(x) || require("./interfaces").isOfInterface(x)) throw refusal();
-    return this.calls && $prelude.isBare(x) ? this.#properties(x, this.#keep(x, {})) : this.#keep(x, this.#unknown(x));
+    return this.calls && isBare ? this.#properties(x, this.#keep(x, {})) : this.#keep(x, this.#unknown(x));
   }
   #unknown(x) {
     if (!this.calls) throw UNKNOWN;
@@ -204,10 +211,12 @@ class Copier {
     if (types.isRegExp(x)) return new RegExp(x);
     if (types.isNativeError(x)) return ((this.calls += +!isInertError(x)), copyOfError(x));
     if (types.isArrayBuffer(x)) {
+      if (!(x instanceof ArrayBuffer)) return this.#unknown(x);
       if (read(ArrayBuffer, "detached", x)) throw refusal();
       return new Uint8Array(new Uint8Array(x)).buffer;
     }
     if (ArrayBuffer.isView(x)) {
+      if (!types.isTypedArray(x) && !(x instanceof DataView)) return this.#unknown(x);
       const [viewOf, buffer] = partsOfView(x);
       const copy = this.copy(buffer);
       return copy === buffer ? (this.waitingViews.push([x, viewOf, buffer]), x) : viewOf(copy);

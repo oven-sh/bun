@@ -25,8 +25,6 @@ struct Span {
 struct Error {
     kind: ErrorKind,
     span: Span,
-    /// The span of the first of two conflicting items.
-    original: Option<Span>,
 }
 
 type Parsed<T> = Result<T, Error>;
@@ -102,15 +100,15 @@ enum ErrorKind {
     #[error("dangling flag negation operator")]
     FlagDanglingNegation,
     #[error("duplicate flag")]
-    FlagDuplicate,
+    FlagDuplicate { original: Span },
     #[error("flag negation operator repeated")]
-    FlagRepeatedNegation,
+    FlagRepeatedNegation { original: Span },
     #[error("expected flag but got end of regex")]
     FlagUnexpectedEof,
     #[error("unrecognized flag")]
     FlagUnrecognized,
     #[error("duplicate capture group name")]
-    GroupNameDuplicate,
+    GroupNameDuplicate { original: Span },
     #[error("empty capture group name")]
     GroupNameEmpty,
     #[error("invalid capture group character")]
@@ -204,11 +202,7 @@ fn is_capture_char(c: char, is_first: bool) -> bool {
 
 #[optimize(size)]
 fn error<T>(span: Span, kind: ErrorKind) -> Parsed<T> {
-    Err(Error {
-        kind,
-        span,
-        original: None,
-    })
+    Err(Error { kind, span })
 }
 
 #[optimize(size)]
@@ -360,11 +354,7 @@ impl<'p> Parser<'p> {
     #[optimize(size)]
     fn defer_error(&mut self, span: Span, kind: ErrorKind) {
         if self.deferred_error.is_none() {
-            self.deferred_error = Some(Error {
-                kind,
-                span,
-                original: None,
-            });
+            self.deferred_error = Some(Error { kind, span });
         }
     }
 
@@ -583,12 +573,8 @@ impl<'p> Parser<'p> {
             let at = Span { start, end: start };
             return error(at, ErrorKind::GroupNameEmpty);
         }
-        if let Some(known) = self.capture_names.iter().find(|it| it.0 == name) {
-            return Err(Error {
-                kind: ErrorKind::GroupNameDuplicate,
-                span,
-                original: Some(known.1),
-            });
+        if let Some(&(_, original)) = self.capture_names.iter().find(|it| it.0 == name) {
+            return error(span, ErrorKind::GroupNameDuplicate { original });
         }
         self.capture_names.push((name, span));
         Ok(())
@@ -605,15 +591,11 @@ impl<'p> Parser<'p> {
             if !matches!(c, '-' | 'i' | 'm' | 's' | 'U' | 'u' | 'R' | 'x') {
                 return error(span, ErrorKind::FlagUnrecognized);
             }
-            if let Some(known) = items.iter().find(|it| it.0 == c) {
-                return Err(Error {
-                    kind: match c {
-                        '-' => ErrorKind::FlagRepeatedNegation,
-                        _ => ErrorKind::FlagDuplicate,
-                    },
-                    span,
-                    original: Some(known.1),
-                });
+            if let Some(&(_, original)) = items.iter().find(|it| it.0 == c) {
+                return match c {
+                    '-' => error(span, ErrorKind::FlagRepeatedNegation { original }),
+                    _ => error(span, ErrorKind::FlagDuplicate { original }),
+                };
             }
             items.push((c, span));
             if !self.bump() {
@@ -1042,12 +1024,11 @@ fn describe(pattern: &[u8], error: &Error) -> Vec<u8> {
         _ => line_count.to_string().len(),
     };
     // In pattern order.
-    let spans: Vec<Span> = match error.original {
-        Some(original) if original.start.offset <= error.span.start.offset => {
-            vec![original, error.span]
-        }
-        Some(original) => vec![error.span, original],
-        None => vec![error.span],
+    let spans: Vec<Span> = match error.kind {
+        ErrorKind::FlagDuplicate { original }
+        | ErrorKind::FlagRepeatedNegation { original }
+        | ErrorKind::GroupNameDuplicate { original } => vec![original, error.span],
+        _ => vec![error.span],
     };
     let is_multi_line = strings::contains_char(pattern, b'\n');
     let divider = [b'~'; 79];

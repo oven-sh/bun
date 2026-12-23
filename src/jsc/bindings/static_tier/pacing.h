@@ -92,6 +92,7 @@ static void note_time(MonotonicTime start, u32 reason, Seconds toured) {
 static void purge_unneeded(MonotonicTime now, u32 reason) {
   static u64 least, rounds;
   static MonotonicTime since;
+  if (outside) outside->purge_unneeded(now);
   if (!rounds++) least = dirty_pages, since = STRESSING ? MonotonicTime() : now;
   least = std::min(least, dirty_pages);
   // If they are needed after all, the faults take under 1% of that time.

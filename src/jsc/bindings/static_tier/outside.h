@@ -115,6 +115,15 @@ struct Outside {
     }
   }
   void purge_surplus(void) { if ((i64)dirty_bytes() > most_dirty_bytes()) purge(); }
+  // As "purge_unneeded" does for pages, before a collection frees more.
+  u64 least_dirty = 0, rounds = 0;
+  MonotonicTime since;
+  void purge_unneeded(MonotonicTime now) {
+    if (!rounds++) least_dirty = dirty_bytes(), since = now;
+    least_dirty = std::min(least_dirty, dirty_bytes());
+    if (rounds < 16 || now < since + 500_us * (dirty_bytes() / PAGE)) return;
+    if (rounds = 0; least_dirty > (768 << 10) + state.outside_bytes / 32) purge();
+  }
   // Or 0.
   u64 take(u64 size, B zeroed) {
     if (run.to - run.from < size && !start_run(size, zeroed)) return 0;

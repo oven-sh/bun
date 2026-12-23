@@ -11,10 +11,8 @@ use crate::{ParseUrl, ParseUrlResultHint, ParsedSourceMap, SourceMapLoadHint, de
 
 /// A `sourceMappingURL` comment that can name a map file: [`is_last_comment`], and its URL is not a `data:` URL.
 pub(crate) struct Link<'a> {
-    /// The file that has the comment. Its text is 8-bit: the loader does not decode a `// @bun` file.
-    pub text: &'a [u8],
-    /// The index in `text` of the line break before the comment.
-    pub line_break: usize,
+    /// The text of the file that has the comment.
+    pub source: &'a bun_core::String,
     pub url: Utf8Bytes<'a>,
 }
 
@@ -106,7 +104,8 @@ pub(crate) fn load(
     // Without a named file there is nothing to choose, and `<source_filename>.map` is the map as it is.
     let file_id = linked
         .as_ref()
-        .and_then(|(link, _)| debug_id::above_comment(link.text, link.line_break));
+        .and_then(|(link, _)| debug_id::of_file(link.source));
+    let file_id = file_id.as_deref();
     let is_sidecar_first = match (&linked, &sidecar) {
         (Some((_, linked)), Some(sidecar)) => {
             bun_paths::basename(linked) == bun_paths::basename(sidecar)

@@ -1384,8 +1384,22 @@ static i64 match_again(P s, i64 at, u32 group) {
   return at;
 }
 
+// What this search may still spend before Yarr takes over. Each character that a run could give back costs 1.
+static i64 re_budget;
+static B re_is_early;
+// Where it has started.
+static u64 re_origin;
+// Behind the letters is "stacksRounds" of runtime/regexp.js.
+static u32 re_flags;
+// In words, which is more than Yarr would take. It takes over from there. As in src/patterns.ts.
+INLINE u64 re_max_stack(u32 flags) { return 1 << (flags >> 26 & 1 ? 27 : 21); }
+RARE B re_grow_stack(void) {
+  if (state.re_stack.length > re_max_stack(re_flags) && re_budget < INT64_MAX / 2) return re_budget = -1, re_is_early = false;
+  return vector_grow(&state.re_stack), true;
+}
+// The entry is left out if that has spent the budget, since nothing goes back after that.
 INLINE void re_push(i32 where, i32 at, i32 lowest) {
-  if (UNLIKELY(state.re_stack.length + 3 > state.re_stack.capacity)) vector_grow(&state.re_stack);
+  if (UNLIKELY(state.re_stack.length + 3 > state.re_stack.capacity) && !re_grow_stack()) return;
   u32* top = state.re_stack.items + (state.re_stack.length += 3);
   top[-3] = where, top[-2] = at, top[-1] = lowest;
 }
@@ -1394,13 +1408,10 @@ INLINE B re_rejects(const i32* pc, i32 c) {
   while (1 << *pc & (1 << RE_SAVE | 1 << RE_UNSET | 1 << RE_BOUNDARY | 1 << RE_START)) pc += 2;
   return *pc == RE_CHAR ? pc[1] != c : *pc == RE_RUN ? pc[2] && (c < 0 || !in_set(pc, c)) : *pc == RE_END && !pc[1] && c >= 0;
 }
-// What this search may still spend before Yarr takes over. Each character that a run could give back costs 1.
-static i64 re_budget;
-static B re_is_early;
 // The instruction behind the pattern's first choice, if that is a run without a bound, and where that run has last ended.
 static const i32* re_behind_lead;
 static i64 re_lead_end;
-constexpr i64 RE_ROUND_COST = 4;
+constexpr i64 RE_ROUND_COST = 4, RE_RETRY_COST = 2;
 template<typename Unit> __attribute__((aligned(64))) static i64 re_run(const i32* code, const i32* pc, P s, i64 at) {
   u64 bottom = state.re_stack.length;
   const Unit* units = (Unit*)DATA(s);
@@ -1473,7 +1484,9 @@ template<typename Unit> __attribute__((aligned(64))) static i64 re_run(const i32
       i32* top = (i32*)state.re_stack.items + state.re_stack.length - 3;
       if ((ok = top[0] >= 0)) pc = code + top[0], at = top[1];
       else state.re_registers[~top[0]] = top[1];
-      if (!ok || top[1]-- == top[2]) state.re_stack.length -= 3;
+      if (ok && top[1]-- != top[2]) break;
+      state.re_stack.length -= 3;
+      if (ok && UNLIKELY((re_budget -= RE_RETRY_COST) < 0)) return state.re_stack.length = bottom, -1;
     }
   }
 }
@@ -1553,7 +1566,7 @@ constexpr i32 YARR_MARK = 255;
 static i64 yarr_search(P code, P s, i64 from, B sticky);
 INLINE void note_search(P pattern, P s);
 constexpr i64 RE_GO_ON = -2;
-RARE i64 re_hand_over(const i32* code, u64 size_and_bits, P data, u64 length, i64 from, i64 last);
+RARE i64 re_hand_over(const i32* code, u64 size_and_bits, P data, u64 origin_and_length, i64 from, i64 last);
 // What src/patterns.ts knows of a compiled pattern. It is only worth finding out once a search has taken a while.
 struct Shortcuts {
   // If the pattern fails behind this first repetition, it does from anywhere in it.
@@ -1644,7 +1657,7 @@ INLINE B re_attempt(const i32* code, P s, i64 from) {
 INLINE void re_grant(u64 size, P s, B is_early) { re_is_early = is_early, re_budget = 128 * (512 + size) + (is_early ? 16l : 256l) * LEN(s); }
 // The attempt at `from` has used up the budget. With RE_GO_ON, it is to be made again.
 RARE i64 re_overspend(const i32* code, u64 size, P s, i64 from, i64 last) {
-  i64 at = re_hand_over(code, 4 * size + 2 * IS_WIDE(s) + re_is_early, DATA(s), LEN(s), from, last);
+  i64 at = re_hand_over(code, 4 * size + 2 * IS_WIDE(s) + re_is_early, DATA(s), re_origin << 32 | LEN(s), from, last);
   if (at == RE_GO_ON) re_grant(size, s, false), std::fill_n(state.re_registers, 2 * code[0], -1);
   return at;
 }
@@ -1709,7 +1722,7 @@ OUTLINE i64 re_search(P pattern, P s, i64 from, B sticky) {
   i64 last = LEN(s) - (i64)first[2];
   if (sticky || (*start == RE_START && !start[1])) last = i64_min(last, from);
   from = i64_max(from, 0);
-  if (code[LEN(pattern) - 3]) re_grant(LEN(pattern), s, true);
+  if (code[LEN(pattern) - 3]) re_grant(LEN(pattern), s, true), re_origin = from, re_flags = code[LEN(pattern) - 2];
   else re_budget = INT64_MAX;
   auto starts_with_anything = [&] { return *start == RE_RUN && start[3] >= MAX_LENGTH && in_set(start, ' ') && in_set(start, 'a'); };
   for (i64 cost = 256 + 2 * LEN(pattern), patience = from + cost; from <= last; from++) {

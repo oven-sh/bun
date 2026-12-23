@@ -181,7 +181,10 @@ function watchSignal(number) {
 }
 $provide("process._kill", function _kill(pid, signal) {
   if (forwarders || arguments.length < 2) return $leaveToEngine("process._kill", ...arguments);
-  return $sys.sendSignal(pid | 0, signal | 0);
+  const errno = $sys.sendSignal((pid |= 0), signal | 0);
+  // In Bun, one to itself is a task from now on, which the end of no later call passes.
+  if (signalWatch && (pid <= 0 || pid === process.pid)) signalWatch.callback();
+  return errno;
 });
 $provide("process.kill", function kill(pid, signal) {
   const number =

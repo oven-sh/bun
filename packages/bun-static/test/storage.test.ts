@@ -423,6 +423,47 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     ),
   );
 
+  const INPUT = `import { once } from "node:events";
+    import { stat } from "node:fs/promises";
+    import net from "node:net";
+    const server = net.createServer().listen("socket");
+    const reader = net.connect("socket");
+    const [writer] = await once(server, "connection");
+    server.close();
+    await Bun.sleep(1);`;
+  test.each([
+    ["input", 'once(reader, "data")', 'writer.write("a")', 18],
+    ["a signal", 'once(process, "SIGUSR2")', 'process.kill(process.pid, "SIGUSR2")', 0],
+  ])("a chain of calls does not run far ahead of %s", (_, receive, send, most) =>
+    expectOutput(
+      `${INPUT}
+      let late = 0;
+      for (let round = 0; round < 50; round++) {
+        await stat("."), await stat(".");
+        let [count, isThere] = [0, false];
+        ${receive}.then(() => (isThere = true)), ${send};
+        while ((await stat("."), !isThere)) count++;
+        late += count > ${most};
+      }
+      console.log(late), process.exit();`,
+      "0\n",
+    ),
+  );
+
+  test("the immediate that follows a call comes before input", () =>
+    expectOutput(
+      `${INPUT}
+      const winners = new Set();
+      for (let round = 0; round < 20; round++) {
+        await stat("."), await stat(".");
+        const both = [once(reader, "data"), new Promise(done => setImmediate(done, "immediate"))];
+        writer.write("input"), Bun.sleepSync(1);
+        winners.add("" + (await Promise.race(both))), await Promise.all(both);
+      }
+      console.log(...winners), process.exit();`,
+      "immediate\n",
+    ));
+
   test("a collection does not revive the loop for a FileHandle that was closed", () =>
     expectOutput(
       `import { open } from "node:fs/promises";

@@ -899,6 +899,9 @@ function restInEngine(isTimer) {
 }
 /** A loop that has other work need not look for input again until then. */
 let quietUntil = 0;
+/** Whether a call on a file has ended in this turn, and a count of such turns. Bun looks for input after nine at most. */
+let hadFileTask = false;
+let fileTurns = 0;
 let hasPosted = false;
 /** In Bun and Node.js nothing arrives between a task and its immediates. So the poll waits for those, but not twice in a row. */
 let hasPutOffPoll = false;
@@ -1446,6 +1449,7 @@ const SYSTEM = {
     $c_dyn_changes_builtin();
     eventSources += numberOnly(difference);
   },
+  noteFileTask: () => void (hadFileTask = true),
   noteKeys: () => void (hasKeys = true),
   isHeapNearlyFull,
   /** When its count changes, clients have been reset. Their memory is only freed once the loop has noticed that. */

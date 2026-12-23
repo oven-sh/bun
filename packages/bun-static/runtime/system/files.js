@@ -306,6 +306,7 @@ const FIRST = 32;
 function deliverFirst(reply) {
   const callback = firstCallback;
   firstCallback = undefined;
+  $prelude.noteFileTask();
   callback(reply);
 }
 const deliver = (callback, reply) =>
@@ -322,6 +323,7 @@ function request(name, call, callback) {
   if (changes) changes.count++;
   function finish(reply) {
     if (changes && !--changes.count) changing.delete(file);
+    $prelude.noteFileTask();
     callback(typeof reply === "number" ? [name, "", "", reply] : reply);
   }
   // Only a thread can find a pipe in the place of a Blob's file.

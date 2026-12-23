@@ -30,6 +30,12 @@ export function unusualUse({ inference, owner }: Plan, i: Instr, callee: string)
       return "the own properties of an error";
   }
 
+  // In Bun, an error has its own.
+  if (i.op === "new" && isA(i.type, Error))
+    for (const c of i.type.cls)
+      for (let o = c.proto; c.fields.has(HIDDEN + "error") && o && o !== Error.prototype; o = Object.getPrototypeOf(o))
+        if (Object.hasOwn(o, "stack")) return "a stack on the prototype of an error";
+
   const defines = callee.endsWith(",defineProperty") && second;
   const assigned =
     callee === "Object,value,assign" &&

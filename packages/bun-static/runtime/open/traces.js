@@ -218,6 +218,19 @@ function captureStack(o) {
 const lacksStack = o => $hasOwn(o, "$$error") && o.$$frames !== null && !o.$$hadStack && !$hasOwn(o, "stack");
 /** An error gets its `stack` when that is first looked for. */
 const ownStack = o => void ($is(o, "object") && lacksStack(o) && captureStack(o));
+function holderOfStack(start) {
+  let o = start;
+  while ($is(o, "object") && o !== Error.prototype && !$is(o, "host") && !isExotic(o) && !$hasOwn(o, "stack"))
+    o = $prototypeOf(o);
+  return o;
+}
+/** For `in`, which has found one. In Bun, `Error.prototype` has none. */
+function hasRealStack(start) {
+  "use shared";
+  if (holderOfStack(start) !== Error.prototype) return true;
+  for (let o = start; $is(o, "object"); o = $prototypeOf(o)) if (lacksStack(o)) return true;
+  return false;
+}
 const hasLazyStack = (o, key) => __mentions.stackKey && key === "stack" && $is(o, "object") && lacksStack(o);
 implement(Error, {
   captureStackTrace(o, above) {

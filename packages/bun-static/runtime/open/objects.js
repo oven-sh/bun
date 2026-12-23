@@ -130,7 +130,7 @@ function changePrototype(o, proto) {
   for (let above = proto; above; above = $prototypeOf(above))
     if (above === o || ($is(above, "host") && exposedIds.has(o) && engine("inherits", above, o)))
       return "cyclic __proto__ value";
-  if (__mentions.stack && o.$$frames && proto !== Error.prototype && !(proto instanceof Error)) ownStack(o);
+  if (__mentions.stack && o.$$frames && holderOfStack(proto) !== Error.prototype) ownStack(o);
   keepSteps(o);
   if (isWatched(o) && !$hasOwn(o, "$$mirrored")) tellEngine("reparent", o, proto);
   if (engineLeads) reparentWithEngine(o, proto);

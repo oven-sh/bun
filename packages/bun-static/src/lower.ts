@@ -2232,6 +2232,12 @@ export class Lowering {
       this.if(this.is(b, "%object"), undefined, () =>
         this.refuse(`${OFFENDER} is not an Object.${left.slot ? QUOTES_NOTHING : QUOTES_IN}`, b),
       );
+      if (left.value === "stack" && this.snapshot.open && !this.fn.prelude)
+        return this.if(
+          this.emit("has", [b, a]),
+          () => this.helper("hasRealStack", b),
+          () => this.const(false),
+        );
       return left.slot ? this.hasPrivate(b, left.private) : this.emit("has", [b, a]);
     }
     return op in COMPARISONS ? this.emit(COMPARISONS[op], [a, b]) : this.emit("binary", [a, b], op);

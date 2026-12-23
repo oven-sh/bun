@@ -21,7 +21,7 @@ import {
 import { COUNT_BYTES, NATIVES } from "./natives";
 import { ACTIONS, places, TAIL_CALL } from "./places";
 import { RUNTIME } from "./runtime";
-import { HIDDEN, isFunction, prefixOfName, type Fn, type Node, type Var } from "./scope";
+import { contains, HIDDEN, isFunction, prefixOfName, type Fn, type Node, type Var } from "./scope";
 import { functionName, isHidden, MAKER, type Global, type Key, type Snapshot } from "./snapshot";
 import { base, dropRepeated, EMPTY, Instr, isQuiet, toSSA, type Block, type RegBlock } from "./ssa";
 import * as T from "./types";
@@ -1766,7 +1766,12 @@ export class Inference {
   /** Transpiled classes take `Error.call(this) || this` and give it their prototype. A closed program can only do that to `this`. */
   #restoresPrototype({ node }: Instr) {
     if (this.snapshot.open || !this.snapshot.realm.__mentions.restoresPrototype) return false;
-    return this.current.fn.prelude || /^(Logical|Call)Expression$/.test(node.parent.type);
+    if (!this.current.fn.prelude && !/^(Logical|Call)Expression$/.test(node.parent.type)) return false;
+    let user = this.current;
+    while (user.fn.prelude && user.caller) user = user.caller;
+    const setsOne = (n: Node) => /setPrototypeOf|^__proto__$/.test(n.name);
+    const callsHelper = (n: Node) => !!n.callee?.v?.value && contains(n.callee.v.value, setsOne);
+    return (user.fn.node.setsPrototype ??= contains(user.fn.node, n => setsOne(n) || callsHelper(n)));
   }
   #new(i: Instr): Type {
     const args = i.args.slice(2).map(a => a.type);

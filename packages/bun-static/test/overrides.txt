@@ -100,6 +100,7 @@ inspect host.js open/host.js
 inspectedEvent node.js open/requests.js
 instanceOf host.js open/objects.js
 isAboutKey host.js open/host.js
+isAddition files.js open/host.js
 isArray host.js open/library.js
 isBeingMade open/host.js open/system.js
 isDescriptor files.js open/webassembly.js
@@ -150,6 +151,7 @@ loadArrivals host.js open/signals.js
 local open/library.js prelude.js
 makeSlot open/node.js text.js
 mappedSteps collections.js open/parts.js
+mayInheritOptions files.js open/host.js
 memberForEngine open/host.js open/system.js
 monitorError node.js open/events.js
 moveHandler open/events.js open/signals.js

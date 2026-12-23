@@ -331,6 +331,12 @@ async function withTerminalRepl(
   }
 }
 
+// `bun repl` uses the legacy decorators whatever the tsconfig.json of its directory says. This
+// one keeps a session on them if the prompt starts to read it.
+const legacyDirectory = {
+  "tsconfig.json": JSON.stringify({ compilerOptions: { experimentalDecorators: true } }),
+};
+
 describe.concurrent("Bun REPL", () => {
   describe("basic evaluation", () => {
     test("prints the value of each evaluated line", async () => {
@@ -909,14 +915,60 @@ describe.concurrent("Bun REPL", () => {
       expect(stderr).toBe("");
       expect(exitCode).toBe(0);
     });
+
+    test("a class with a legacy decorator keeps its own temporaries after a later one", async () => {
+      using dir = tempDir("repl-legacy-temporaries", legacyDirectory);
+      const { outputs, stderr, exitCode } = await runRepl(
+        [
+          "function dec() {}; var k1 = 'a', k2 = 'b', x = 1",
+          // The key of a decorated field is read through a temporary.
+          "class A { @dec [k1] = 1 }",
+          "class B { @dec [k2] = 2 }",
+          "[Object.keys(new A()), Object.keys(new B())]",
+          // So is the initializer of a field, when the constructor has a parameter that it names.
+          "class C { @dec y = 'c' + x; constructor(x) {} }",
+          "class D { @dec y = 'd' + x; constructor(x) {} }",
+          "[new C(0).y, new D(0).y]",
+          "Object.keys(globalThis).filter(name => /\\$\\d+$/.test(name))",
+          ".exit",
+        ],
+        { cwd: String(dir) },
+      );
+      expect({ keys: outputs[3], initializers: outputs[6], temporaries: outputs[7], stderr, exitCode }).toEqual({
+        keys: '[\n  [ "a" ], [ "b" ]\n]',
+        initializers: '[ "c1", "d1" ]',
+        temporaries: "[]",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test("a class declaration with a legacy decorator reports the class", async () => {
+      using dir = tempDir("repl-legacy-class", legacyDirectory);
+      const { outputs, stderr, exitCode } = await runRepl(
+        [
+          "function dec() {}",
+          "class M { @dec m() {} }",
+          "class F { @dec p = 1 }",
+          "class SF { @dec static s = 1 }",
+          "class R { m(@dec x) {} }",
+          ".exit",
+        ],
+        { cwd: String(dir) },
+      );
+      expect(outputs).toEqual(["undefined", "[class M]", "[class F]", "[class SF]", "[class R]"]);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+    });
   });
 
   describe("-e / --eval and -p / --print", () => {
-    async function runReplWith(args: string[]) {
+    async function runReplWith(args: string[], cwd?: string) {
       await using proc = Bun.spawn({
         cmd: [bunExe(), "repl", ...args],
         stdout: "pipe",
         stderr: "pipe",
+        cwd,
         env: { ...bunEnv, NO_COLOR: "1" },
       });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -993,6 +1045,15 @@ describe.concurrent("Bun REPL", () => {
       expect(exitCode).toBe(0);
     });
 
+    test("-p prints the class for a class declaration with a legacy decorator", async () => {
+      using dir = tempDir("repl-print-class", legacyDirectory);
+      const { stdout, stderr, exitCode } = await runReplWith(
+        ["-p", "function dec() {} class M { @dec m() {} }"],
+        String(dir),
+      );
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "[class M]\n", stderr: "", exitCode: 0 });
+    });
+
     test("-e with thrown error writes to stderr and exits with code 1", async () => {
       const { stdout, stderr, exitCode } = await runReplWith(["-e", "throw new Error('boom')"]);
       expect(stdout).toBe("");
@@ -1049,6 +1110,15 @@ describe.concurrent("Bun REPL", () => {
       expect(stdout).toBe('timer\n"result"\n');
       expect(stderr).toBe("");
       expect(exitCode).toBe(0);
+    });
+
+    test("-e keeps the stack of a lowered `using` out of the global object", async () => {
+      const { stdout, stderr, exitCode } = await runReplWith([
+        "-e",
+        `using resource = { [Symbol.dispose]() { console.log("disposed") } };
+         console.log(Object.keys(globalThis).filter(name => name.startsWith("__bun_temp_ref")));`,
+      ]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "[]\ndisposed\n", stderr: "", exitCode: 0 });
     });
 
     test("-e supports require()", async () => {
@@ -1149,6 +1219,26 @@ describe.todoIf(isWindows).concurrent("Bun REPL (Terminal)", () => {
       // Should be back at a clean prompt
       send("1 + 1\n");
       await waitFor("2");
+    });
+  });
+
+  test("a line stopped with Ctrl+C still disposes its own `using`", async () => {
+    await withTerminalRepl(async ({ send, waitFor, proc }) => {
+      const resource = (name: string) => `{ async [Symbol.asyncDispose]() { log.push("dispose ${name}") } }`;
+      // The immediate runs in the loop that waits for the line, which is where the REPL takes a SIGINT.
+      send(
+        `globalThis.log = []; globalThis.release = Promise.withResolvers(); await using a = ${resource("a")}; ` +
+          `await new Promise(resolve => setImmediate(resolve)); console.log("hold" + "ing"); ` +
+          `await release.promise; log.push("a done")\n`,
+      );
+      await waitFor("holding");
+      // The line stays suspended and holds `a`. The next line runs to its end.
+      proc.kill("SIGINT");
+      await waitFor(/\u276f|> /);
+      send(`await using b = ${resource("b")}; log.push("b done")\n`);
+      send('release.resolve(); await new Promise(resolve => setImmediate(resolve)); "l" + "og: " + log.join(", ")\n');
+      const output = stripAnsi(await waitFor(/"log: [^"]*"/));
+      expect(output.match(/"log: [^"]*"/)![0]).toBe('"log: b done, dispose b, a done, dispose a"');
     });
   });
 

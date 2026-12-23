@@ -2600,6 +2600,7 @@ function readDeepMembers(text) {
         break;
       }
       if (lastOfJSON() !== ($is(holder, "array") ? 93 : 125)) refuseJSON(text);
+      if ($is(holder, "plain")) $c_reflect_trim(holder);
       ($c_json_take(text, 0), $pop(holders), (value = holder));
     }
   }

@@ -116,10 +116,13 @@ static Value codecOneShot(bool isGzip, Bytes input, int level)
 }
 static uint32_t codecChecksum(Bytes bytes, uint32_t start) { return Bun__StaticCodec__crc32(lend(bytes), start); }
 
+extern "C" void mi_collect(bool) noexcept;
+static void releaseMemory() { mi_collect(true); }
+
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(codecOpen), STATIC_NATIVE(codecClose), STATIC_NATIVE(codecStep), STATIC_NATIVE(codecReset),
-        STATIC_NATIVE(codecChange), STATIC_NATIVE(codecWhole), STATIC_NATIVE(codecDrain), STATIC_NATIVE(codecOneShot), STATIC_NATIVE(codecChecksum) };
+        STATIC_NATIVE(codecChange), STATIC_NATIVE(codecWhole), STATIC_NATIVE(releaseMemory), STATIC_NATIVE(codecDrain), STATIC_NATIVE(codecOneShot), STATIC_NATIVE(codecChecksum) };
     return natives;
 }
 

@@ -36,6 +36,8 @@ RARE void check_memory(i64 coming) {
   }
   plan_check(level.left - coming);
 }
+// For code that takes memory elsewhere, and cannot collect meanwhile.
+RARE void expect_memory(i64 coming) { if (check_memory(coming); is_pressed) collect(AMID_OBJECT); }
 // For what has a slower way that takes less.
 RARE B has_memory_for(i64 bytes) {
   if (is_prebuilding || has_finished) return true;
@@ -52,7 +54,7 @@ RARE B is_much_memory(i64 bytes) {
 RARE u64 lasting_room(u64 length, u64 wide, u64 room) {
   if (!is_much_memory(length << wide) || known_level.left > (i64)(16 * length << wide)) return room;
   u64 most = std::min<u64>(i64_max(known_level.left + known_level.reserve, 0) >> wide, MAX_LENGTH - 1 - length);
-  return most > room && !lacks_pages_for(3 * (length + most) << wide) ? most : room;
+  return most > room && !lacks_pages_for(3 * (length + most) << wide) ? (has_lasting_room = true, most) : room;
 }
 // From storage that is about to be freed. If memory is short, the bytes are never there twice.
 RARE void copy_for_good(P to, P from, u64 bytes) {
@@ -64,18 +66,50 @@ RARE void copy_for_good(P to, P from, u64 bytes) {
   }
   errno = error;
 }
+// On the engine's stack, for static code that takes long to send its next message. It runs no code of either side.
+RARE void collect_engine(void) {
+  auto& vm = BRIDGE.realm->vm();
+  if (!vm.currentThreadIsHoldingAPILock() || !vm.heap.hasAccess() || vm.heap.isDeferred() || vm.heap.currentThreadIsDoingGCWork()) return;
+  for (auto& entry : BRIDGE.long_strings) forget_long(entry);
+  vm.heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
+  if (twins) free_spent_texts();
+  mi_on_thread_idle();
+  auto level = give_back(0);
+  is_engine_pressed = level.left < level.reserve, pressure_bar = i64_min(level.reserve, bar_below(level));
+}
 // After the collection.
 RARE void end_pressure(void) {
+  // A message that is being read may point at the engine's bytes.
+  NO_ROOT u64 last_turn;
+  if (is_engine_pressed && !is_relieving_both && (u64)__builtin_frame_address(0) < HEAP && BRIDGE.taken == BRIDGE.incoming.size() && std::exchange(last_turn, BRIDGE.turns) != BRIDGE.turns)
+    switchStack(&programStack, engineStack, [] { return collect_engine(), programStack; });
   rest_tracing(), Bun__StaticCodec__freeSpare(), mi_on_thread_idle();
   auto level = give_back(0);
   is_pressed = false, pressure_bar = i64_min(level.reserve, bar_below(level)), plan_check(level.left);
+}
+// See hosts.h.
+RARE void park_hosts(void) {
+  Hosts& hosts = BRIDGE.hosts;
+  auto* global = defaultGlobalObject(BRIDGE.realm);
+  auto& vm = BRIDGE.realm->vm();
+  u64 least = STRESSING ? 1 : std::max<u64>(1 << 14, engine_size() >> 11), count = 0;
+  if (hosts.indexed < least || BRIDGE.keeps_wrappers || BRIDGE.has_addresses || global->m_napiEnvs.size()) return;
+  if (global->internalModuleRegistry()->internalField(InternalModuleRegistry::Field::BunFFI).get().isObject()) return;
+  hosts.structures[0] = BRIDGE.realm->typedArrayStructure(JSC::TypeUint8, false), hosts.structures[1] = global->JSBufferSubclassStructure();
+  if (!Hosts::look_alikes) Hosts::look_alikes = new JSC::JSUint8Array*[2 * Hosts::MAX_PARKED + 2] {};
+  for (auto slot : hosts.slots)
+    if (u64 form = slot.has_object() ? hosts.form_of(slot.object) : 0; form && (count++, !Hosts::look_alikes[form])) JSC::gcProtect(Hosts::look_alikes[form] = hosts.make(form));
+  // The identity of a weak key matters.
+  JSC::MarkedArgumentBuffer keys;
+  if (count < least || each_weak_key([&](JSC::JSCell* key) { if (key->type() == JSC::Uint8ArrayType) keys.append(key); }) > MAX_WEAK_KEYS || keys.hasOverflowed()) return;
+  hosts.is_parking = true, vm.heap.collectNow(JSC::Sync, JSC::CollectionScope::Full), hosts.is_parking = false;
 }
 // On the engine's stack, between two messages. Each heap may be holding the garbage of the other.
 RARE void relieve_both(void) {
   if (BRIDGE.page_limit == UINT64_MAX || BRIDGE.start) return;
   u64 limit = std::exchange(BRIDGE.limit, UINT64_MAX);
   BRIDGE.page_limit = UINT64_MAX, is_relieving_both = true;
-  call_part(PART(Relieve), {});
+  park_hosts(), call_part(PART(Relieve), {});
   BRIDGE.limit = limit, BRIDGE.page_limit = next_page_limit(), is_relieving_both = is_engine_pressed = false;
   if (twins) free_spent_texts();
   end_pressure();

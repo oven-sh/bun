@@ -1453,7 +1453,11 @@ const SYSTEM = {
   hasFreeKilobytes: count => $c_has_free_kilobytes(numberOnly(count) >>> 0),
   canGrowTo: bytes => canGrowTo(numberOnly(bytes)),
   needRoom: bytes => needRoom(numberOnly(bytes)),
-  needRoomToCopy: count => needRoomToCopy(numberOnly(count)),
+  /** Takes how many members the record has with this one. */
+  addMember(record, key, value, count) {
+    if (!(numberOnly(count) & 16383)) needRoomToGrow(64 * numberOnly(count));
+    $define(objectOnly(record), textOnly(key), value);
+  },
   /** As "soon", but before the immediates that are waiting. */
   post: (f, value) => ((hasPosted = true), SYSTEM.soon(f, value)),
   noteMail: isThere => void (hasMail = !!isThere),

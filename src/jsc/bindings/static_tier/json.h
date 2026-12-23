@@ -15,7 +15,8 @@ struct Sheet {
     if (!has_pages || !grow_in_place(start, bytes)) {
       B is_refused = !most || !has_room(bytes) || (STRESSING && stress.seed > 1 && !FENCING && !stress.below(16));
       if (is_refused && start + 16 + more <= end) return most = 0, start + 16;
-      P pages = (P)memcpy((collect_before(bytes), alloc_pages(bytes, false)), start, used);
+      P pages = (collect_before(bytes), alloc_pages(bytes, false));
+      has_pages && used >= 16 << 20 ? copy_for_good(pages, start, used) : (void)memcpy(pages, start, used);
       abandon(), start = pages;
     }
     return has_pages = true, is_owned = false, end = start + bytes, start + used;
@@ -486,8 +487,8 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
   static constexpr u32 LONG_SOURCE = 64 << 10;
   [[gnu::noinline]] static V read_in_frame(V source) {
     V stack = new_list(28), result = JSONReader { source, stack }.whole();
-    // It is as large as the longest array, and its address stays in the holes of later frames.
-    if (is_tight) discard_list(stack);
+    // A stale word could keep it.
+    if (UNLIKELY(EXTRA(stack) >> 2 > 1 << 20)) array_free(V_P(stack)), LEN(stack) = EXTRA(stack) = 0, set_data(V_P(stack), V_P(stack) + 32);
     return result;
   }
   // Much of the reader's frames is never written. What earlier calls have left there would keep the last document alive while this one grows.

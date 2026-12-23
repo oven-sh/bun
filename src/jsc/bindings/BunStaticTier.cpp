@@ -760,6 +760,7 @@ extern "C" JSC::JSObject* Bun__StaticTier__takeExchange(JSC::JSGlobalObject*) { 
 extern "C" JSC::EncodedJSValue Bun__StaticTier__likenessOf(JSC::JSGlobalObject*, JSC::EncodedJSValue value) { return value; }
 extern "C" JSC::EncodedJSValue Bun__StaticTier__optionOf(JSC::JSObject*, JSC::EncodedJSValue, JSC::EncodedJSValue) { return {}; }
 extern "C" JSC::EncodedJSValue Bun__StaticTier__ownOrPrototype(JSC::JSGlobalObject*, JSC::JSObject*, const JSC::PropertyName&) { return 0; }
+extern "C" JSC::JSObject* Bun__StaticTier__withoutElements(JSC::JSGlobalObject*, JSC::JSObject* object) { return object; }
 extern "C" bool Bun__StaticTier__isOrdinary(JSC::JSObject*) { return true; }
 extern "C" JSC::EncodedJSValue Bun__StaticTier__readerOf(JSC::EncodedJSValue, uint32_t) { return JSC::encodedJSUndefined(); }
 extern "C" bool Bun__StaticTier__hasLikeness(JSC::EncodedJSValue) { return false; }

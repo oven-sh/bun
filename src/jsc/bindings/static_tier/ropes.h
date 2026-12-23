@@ -121,8 +121,8 @@ OUTLINE B fills_window(P s, u64 from, u64 count) {
     P piece = s, third = s;
     for (u32 steps = 0; is_sum(piece) && steps < 40; third = ++steps == 2 ? piece : third)
       piece = R_P(at < ROPE(piece)->split ? ROPE(piece)->left : (at -= ROPE(piece)->split, ROPE(piece)->right));
-    // The next sum probably has that piece too.
-    if (is_sum(piece)) flatten(third);
+    // The next sum probably has that piece too. A huge one must not be copied twice, with no collection in between.
+    if (is_sum(piece)) flatten(LEN(s) > 4 * HUGE_TEXT ? s : third);
   }
   return copy_range(DESK.window, IS_WIDE(s), s, from, count), true;
 }

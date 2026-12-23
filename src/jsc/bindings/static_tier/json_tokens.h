@@ -9,7 +9,11 @@ static u8 last_key;
 // Whether the next array of a function with "use expected lengths" only needs room for two elements. It is just a hint.
 static B is_next_list_short;
 static B expects_short_list(void) { return is_next_list_short; }
-static void expect_length(u64 length) { is_next_list_short = is_frugal && (length <= 2 || length > 6); }
+// How many fewer than four elements it has room for.
+NO_ROOT u8 unwanted_room;
+static B expects_one_element(void) { return unwanted_room == 3; }
+static P dyn_expected_array(void) { return empty_array(4 - unwanted_room); }
+static void expect_length(u64 length) { is_next_list_short = is_frugal && (length <= 2 || length > 6), unwanted_room = is_next_list_short ? 3 - (length == 2) : 0; }
 template<typename Unit> struct Tokens {
   P s;
   const Unit* units = (Unit*)DATA(s);
@@ -101,8 +105,9 @@ template<typename Unit> struct Tokens {
   }
   // Of a list that ends soon. Otherwise 3.
   OUTLINE u64 guess_length(const Unit* units, u64 rest) {
-    for (u64 n = 1, length = 1; n < std::min<u64>(rest, 48) && length < 3; length += units[n++] == ',') if (units[n] == ']') return length;
-    return 3;
+    u64 length = 1;
+    for (u64 n = 1; n < std::min<u64>(rest, 48) && length < 3 && units[n] != ']';) length += units[n++] == ',';
+    return length;
   }
   OUTLINE V leaf(P s) {
     Tokens t { s };

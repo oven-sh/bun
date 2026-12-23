@@ -166,6 +166,8 @@ INLINE P str_of_two_chunks(P data, u64 length) {
 }
 // A large heap that grows takes the time to share slices of two characters, and to make parsed data compact, as the engine does. See "Little memory" in DESIGN.md.
 static B is_frugal;
+// A text may be taking memory without new pages. See "lasting_room".
+NO_ROOT B has_lasting_room;
 OUTLINE P shared_short_text(P data, u64 length);
 INLINE u64 least_fresh_slice(void) { return 2 + is_frugal; }
 OUTLINE P str_slice_any(P s, i64 from, i64 to) {

@@ -164,7 +164,7 @@ INLINE B may_lack_room(const Natives::Value& value) {
 }
 // A large result is only refused where that leaves nothing half done, as it would on a connection. Returns whether to throw.
 OUTLINE B refuses_result(u32 number, Natives::Value& value) {
-  static constexpr std::string_view throwers[] = { "fileCall", "codecOneShot", "bytesCopy", "bytesFromBase64", "formPairs", "formParts", "textStrip", "textWrap", "textSlice", "dataTokens", "markdownToHTML", "escapedHTML" };
+  static constexpr std::string_view throwers[] = { "fileCall", "codecOneShot", "bytesCopy", "bytesFromBase64", "formPairs", "formParts", "textStrip", "textWrap", "textSlice", "dataTokens", "variablesIn", "markdownToHTML", "escapedHTML" };
   u64 size = room_for(value);
   if (LIKELY(has_room(size))) return false;
   auto name = Natives::nameOf(number);

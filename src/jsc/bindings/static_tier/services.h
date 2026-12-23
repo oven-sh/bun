@@ -88,7 +88,7 @@ static B put_quietly(JSValue x) {
   // Noting that an error crosses allocates, and so does looking for a built-in.
   if (JSObject* o = x.getObject(); o && (o->isErrorInstance() || may_be_unnamed(o))) return false;
   start_message();
-  return text ? (put(Tag::String), BRIDGE.incoming.append(Bridge::Item { 0, str_of(text) })) : put_value(x), true;
+  return text ? (put(Tag::String), BRIDGE.incoming.append(Bridge::Item { 0, str_of_kept(*const_cast<StringImpl*>(text)) })) : put_value(x), true;
 }
 #define EACH_VIEW X(Int8, i8) X(Uint8, u8) X(Int16, i16) X(Uint16, u16) X(Int32, i32) X(Uint32, u32) X(Float32, f32) X(Float64, f64)
 static B host_read_element(u64 id, u64 n) {
@@ -133,11 +133,11 @@ static i64 host_method(u64 id, P key) {
   auto& member = member_for(o, P_R(key));
   JSValue x = member.above ? known_member(o, member, key) : JSValue();
   if (!x || !x.isCell() || x.asCell()->type() != JSC::JSFunctionType) return 0;
-  if (member.id >= BRIDGE.hosts.size() || BRIDGE.hosts[member.id].get() != x.asCell()) member.id = std::max(BRIDGE.host_ids.get(JSC::asObject(x)), 0);
+  if (member.id >= BRIDGE.hosts.size() || BRIDGE.hosts[member.id].object != x.asCell()) member.id = std::max(BRIDGE.hosts.id_of(JSC::asObject(x)), 0);
   return member.id;
 }
 static B host_write_element(u64 id, u64 n, f64 x) {
-  auto* view = view_at(id);
+  auto* view = real_view_at(id);
   switch (view && n < view->length() ? view->type() : JSC::ObjectType) {
 #define X(name, type) case JSC::name##ArrayType: return ((type*)view->vector())[n] = std::is_integral_v<type> ? (type)JSC::toInt32(x) : (type)x, true;
   EACH_VIEW
@@ -230,7 +230,7 @@ RARE u8 access_of(JSObject* f, JSObject* view) {
 static f64 host_access_as(u64 access, u64 id, f64 a, f64 b, u64 truths) {
   JSObject* o = BRIDGE.hosts[id].get();
   B is_view = access & VIEW_ACCESS, writes = access & WRITING_ACCESS;
-  if (!o || access < BUFFER_ACCESS || o->type() != (is_view ? JSC::DataViewType : JSC::Uint8ArrayType)) return NAN;
+  if (!o || (writes && BRIDGE.hosts[id].is_parked()) || access < BUFFER_ACCESS || o->type() != (is_view ? JSC::DataViewType : JSC::Uint8ArrayType)) return NAN;
   auto* view = uncheckedDowncast<JSC::JSArrayBufferView>(o);
   u64 size = 1 << (access & 3), spare = 64 - 8 * size, bits = 0;
   f64 at = writes && !is_view ? b : a, value = is_view ? b : a;
@@ -283,7 +283,7 @@ OUTLINE f64 atomically_as(i64 format, void* data, u64 at, u64 operation, f64 x, 
 }
 static f64 typed_atomically(P view, i64 format, u64 at, u64 operation, f64 x, f64 y) { return at < LEN(view) ? atomically_as(format, BYTES_OF(view), at, operation, x, y) : NAN; }
 static f64 host_atomically(u64 id, u64 at, u64 operation, f64 x, f64 y) {
-  auto* view = view_at(id);
+  auto* view = real_view_at(id);
   auto type = view && at < view->length() ? JSC::typedArrayType(view->type()) : JSC::NotTypedArray;
   if (!JSC::isInt(type) || JSC::isClamped(type)) return NAN;
   return atomically_as((JSC::isSigned(type) ? -1 : 1) * (i64)JSC::elementSize(type), view->vector(), at, operation, x, y);

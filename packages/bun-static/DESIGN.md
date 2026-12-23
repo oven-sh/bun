@@ -549,7 +549,7 @@ They are traced. `static_tier/dynamic.h` has the common operations, and calls `H
 
 A key that the program does not mention is a string of the heap, and compares by its text. No cache has one. A shape says whether it has any, so that a lookup passes most prototypes without a search (`static_tier/heap_keys.h`).
 
-- **In a program in parts, objects share shapes with such keys,** as the rows of a table or the records of a JSON file should. A shared shape has a **lasting key**: the one permanent copy of that text.
+- **In a program in parts, objects share shapes with such keys,** as the rows of a table or the records of a JSON file should. So do those of an open program while its heap fills up. A shared shape has a **lasting key**: the one permanent copy of that text.
 - **A step has to be earned,** since anyone may have chosen the keys and a shared shape is never freed. An object gets a shape of its own until the same step has been asked for 32 times. That number doubles with every 16 KB of such shapes and keys, so they stay below half a megabyte, and a step that is really frequent still gets its shape after any flood.
 - **A name that is put together from constants** is replaced by a string of the image, if its variables are what the compiler expects (`src/parts/names.ts`).
 - **An object that loses a key** keeps a shared shape. A private name that no code has takes the place, since the slots of parts must not move. That step is earned in the same way, and so are those that follow it once they have taken 2 MB.
@@ -828,7 +828,7 @@ In parts, long strings can leave the heap for memory from `malloc` (`shelf.h`). 
 The limit is that of the tightest control group, or else the machine's memory (`natives/StaticMemory.h`). What other processes and sockets of the group use counts against it, and so does what this one has in swap. The pages of files do not, nor those that have been freed lazily. A process looks again after using a quarter of its room, and a small one that ends soon never looks. All of the following happens in the last eighth.
 
 - **It frees what it can** (`pressure.h`): first free pages, then the garbage of both heaps. That is repeated whenever half of the rest is used, so data that is alive costs a few collections. Garbage among live cells gives no pages back, so later collections come before its holes are used up (`ceiling_bytes`).
-- **It avoids second copies.** A large array gives up its old pages as it moves, and a large result of the engine stays a handle.
+- **It avoids second copies.** A large array gives up its old pages as it moves, and a large record of the engine stays a handle.
 - **Clients wait** (`natives/StaticAdmission.h`), also when the heap is nearly full. Both event loops pass over the events that would accept a TCP client or read from a client. Writes, timers, closes and the program's own connections go on, since they free memory. For a second afterwards, only one client at a time may send more than its share, so that uploads end. The one that has got furthest comes first.
 - **A client that has waited starts its timeouts again** (`wasKeptWaiting`): those of sockets, handshakes, requests and HTTP/2. The program's own timers know nothing of it.
 - **No pause lasts.** What the program holds may only be freed by further input. So after 400 ms it gets another quarter of what is left. If less than 1 KB has stayed for each event, as with a cache that grows slowly, clients neither wait nor are reset. A pause also ends if the buffers of the sockets are what grows.
@@ -836,6 +836,24 @@ The limit is that of the tightest control group, or else the machine's memory (`
 - **In the last 64th,** at most 32 MB, a pause that has not helped resets the eighth of the clients that have sent most or have most output waiting. Those that have had their answer are spared until the last quarter of that. That needs a limit at which the process would be killed, and a process that uses most of it.
 
 Parsed data and short slices are made for speed at first. While a heap of more than 48 MB (8 MB with little memory) keeps an eighth of what is made, short strings are shared, and parsed records and lists get no spare room (`is_frugal`).
+
+### Twins
+
+A long string that crosses from the engine would be in both heaps. If a copy would take more than a 16th of the memory that is left, the two share their pages instead (`twins.h`): the characters move to shared memory in steps of 2 MB, and that is mapped both at the engine's address and into a cell. The cell keeps the engine's string alive. When it is freed, malloc gets private pages again. The system counts such pages twice in the RSS, but once against a limit. There are no twins with a sanitizer, with fences, or where `mremap` is refused.
+
+By the same measure, other long texts are not there twice:
+
+- A result of native code gives up its pages while it is copied, and the engine reads a string of the program where it is.
+- Decoders read the engine's bytes in place.
+- A text that grows gets room for all the memory that is left, which takes none until it is used.
+
+### Many handles
+
+The bridge has a pointer for each handle, and an index of ids by address (`hosts.h`). A marking constraint keeps the objects alive, and a young collection only visits those that have been added since the last one.
+
+- **Parking.** If memory is short, a collection takes the Buffers and Uint8Arrays of less than 512 bytes that only their handles lead to, and their bytes stay in the table. Static code reads them there. One that is written or sent gets a new object. Nothing can tell, since weak keys are left out, and nothing is parked in a program that has loaded an addon or `bun:ffi`.
+- **The search for cycles** then leaves out handles whose objects lead to no others.
+- **A gift is taken apart as it is read.** Its long lists lose what the program has got, and the engine collects between two portions.
 
 ### Spans
 

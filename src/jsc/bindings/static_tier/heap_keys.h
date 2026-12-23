@@ -1,7 +1,7 @@
 // clang-format off
 // Keys that the program makes or reads while it runs, and does not mention. See "Keys on the heap" in DESIGN.md.
 //
-// No memo or site has one. In a program in parts, objects that keep getting the same ones share a shape all the same.
+// No memo or site has one. In a program in parts, or while a heap fills up, objects that keep getting the same ones share a shape all the same.
 // Such a shape only has lasting keys: copies that never move or die, and of which each text has only one.
 
 // Lasting keys

@@ -110,6 +110,8 @@ function atOnce(name, mode) {
     const finish = result => {
       $sys.codecClose(id);
       if (result === ENOMEM) throw new RangeError("Out of memory");
+      // The output may have been too long. Its memory is still with malloc then.
+      if (!result && input.length > 2 ** 12) $sys.releaseMemory();
       if (!result) return $inEngine(`Bun.${name}`)(input, ...rest);
       return mode < BROTLI_DECODE ? new Uint8Array(result[0].buffer) : result[0];
     };

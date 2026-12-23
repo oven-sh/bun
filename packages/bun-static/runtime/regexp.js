@@ -833,7 +833,8 @@ function namedCaptures(names, s) {
 }
 function lastMatch(pattern, s) {
   "use shared";
-  const match = addCaptures([], pattern, s, 0);
+  // Many may be kept, and a closed program gives less room to a list that starts with an element.
+  const match = __open ? addCaptures([], pattern, s, 0) : addCaptures([capture(s, 0)], pattern, s, 1);
   match.index = $c_re_capture(0);
   match.input = s;
   match.groups = pattern.names && namedCaptures(pattern.names, s);

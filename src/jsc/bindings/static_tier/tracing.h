@@ -1290,6 +1290,7 @@ OUTLINE void collect(u32 reason) {
   if (UNLIKELY(ceiling_bytes | is_pressed)) stay_below_ceiling(before * PAGE);
   if (program.piece_count && !has_finished) clear_dead_pieces();
   if (UNLIKELY(is_pressed)) end_pressure();
+  else if (UNLIKELY(has_lasting_room) && marked_bytes > 16 << 20) check_memory(0);
   else if (program.has_system && !is_launching) watch_memory();
   if (UNLIKELY(remains.length)) leave_remains(), scrub_stack();
   if (state.used_pages > (4 << 20) / PAGE || STRESSING) wipe_ended_frames(), scrub_stack();

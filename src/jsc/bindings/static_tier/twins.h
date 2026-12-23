@@ -71,11 +71,12 @@ struct Twins {
   }
 };
 RARE void free_spent_texts(void) { std::exchange(twins->spent, {}); }
-// On the engine's stack. Null if it is to be copied.
+// It does not collect. Null if the string is to be copied.
 RARE P twin_of(const String& text) {
   if (ASAN_ENABLED || FENCING || program.inspects) return 0;
   SetForScope error(errno, errno);
-  return twins = twins ?: new Twins, free_spent_texts(), twins->add(text);
+  if (twins && (u64)__builtin_frame_address(0) >= HEAP) free_spent_texts();
+  return (twins = twins ?: new Twins)->add(text);
 }
 // Takes the first page of a cell that is freed.
 RARE void end_twin(u64 page) {

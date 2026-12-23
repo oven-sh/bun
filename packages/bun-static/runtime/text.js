@@ -151,7 +151,9 @@ provideClass(
       if (!isBuffer && $is(input, "object") && ($is(input, "host") || !ArrayBuffer.isView(input)))
         refuse("decoder", "decode", 0);
       const [bytes, { held }] = [
-        unshared(borrowedBytes(isLent ? given : !isBuffer ? (input ?? "") : input.byteLength ? new Uint8Array(input) : "")),
+        unshared(
+          borrowedBytes(isLent ? given : !isBuffer ? (input ?? "") : input.byteLength ? new Uint8Array(input) : ""),
+        ),
         state,
       ];
       if (state.encoding === "latin1") return fromWindows1252(bytes);

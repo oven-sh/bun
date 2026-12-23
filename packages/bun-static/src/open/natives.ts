@@ -16,6 +16,7 @@ const pure = (params: string, result: Result) => ({ params, result, runs: false 
 const runs = (params: string, result: Result) => ({ params, result, runs: true });
 
 export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
+  dyn_blank_handle: pure("", OBJECT),
   dyn_create: pure("v", OBJECT),
   dyn_like: pure("oo", OBJECT),
   dyn_is_like: pure("vo", BOOLEAN),

@@ -34,7 +34,7 @@ function getInEngine(handle, key) {
 function newHandle(id, isFunction) {
   "use reserve";
   const handle = !isFunction
-    ? $c_dyn_exotic($create(null), 1)
+    ? $c_dyn_exotic($c_dyn_blank_handle(), 1)
     : $c_dyn_exotic(function (...args) {
         "use factory";
         "use rare";
@@ -94,14 +94,17 @@ function holdOwned() {
 function traceTables() {
   "use shared";
   const [held, ids] = [[], []];
+  for (const id of exposed.keys()) $push(ids, id);
+  for (let id = 0; id < handles.length; id++)
+    if (handles[id] !== undefined && ($c_host_is_traced(id, handleCount | 0) || isPinned(handles[id]))) $push(ids, id);
   // If it grew, a word left on the stack could make a root of its former elements.
-  $reserve(held, exposed.size + handleCount + exposedIds.size);
-  for (const [id, o] of exposed) ($push(ids, id), $push(held, o));
-  for (let id = 0; id < handles.length; id++) if (handles[id] !== undefined) ($push(ids, id), $push(held, handles[id]));
+  $reserve(held, ids.length + exposedIds.size);
+  for (const o of exposed.values()) $push(held, o);
+  for (let n = exposed.size; n < ids.length; n++) $push(held, handles[numberOnly(ids[n]) | 0]);
   for (const o of exposedIds.keys()) $push(held, o);
   const words = (noteTables(), $c_dyn_trace(held));
   const out = new Int32Array(2 + ids.length + words.length);
-  [out[0], out[1]] = [exposed.size, handleCount];
+  [out[0], out[1]] = [exposed.size, ids.length - exposed.size];
   for (let n = 0; n < ids.length; n++) out[2 + n] = numberOnly(ids[n]);
   for (let n = 0; n < words.length; n++) out[2 + ids.length + n] = numberOnly(words[n]);
   return out;

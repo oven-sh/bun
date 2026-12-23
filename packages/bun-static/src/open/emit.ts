@@ -50,7 +50,7 @@ import {
   type Node,
   type Procedure,
 } from "../lir";
-import { captureKey, DENSE, FRAME_KEYS, IDLE_SLOTS, isIdleKey, Lowering, MAX_IDLE } from "../lower";
+import { captureKey, DENSE, FRAME_KEYS, hasDirective, IDLE_SLOTS, isIdleKey, Lowering, MAX_IDLE } from "../lower";
 import type { Ownership } from "../ownership";
 import { targets, written } from "../plan";
 import {
@@ -1290,6 +1290,8 @@ export class OpenEmitter extends Emitter {
         );
       }
       case "array":
+        if (!args.length && this.instance.fn.prelude && hasDirective(this.instance.fn, "use expected lengths"))
+          return this.#make(native("dyn_expected_array"));
         return this.#make(
           this.#isCompact || args.length > 16
             ? native("dyn_array", args.length || 4)

@@ -144,6 +144,7 @@ function encodeForm(text) {
   }
   return out + binary.slice(from);
 }
+/** Each name is followed by its text. */
 function newPairs() {
   "use shared";
   return [];
@@ -158,7 +159,7 @@ function pushPair(pairs, name, text) {
 function addPair(query, name, text) {
   "use shared";
   const pairs = pairsOf(query);
-  if ((pairs.length & 255) === 255 && !canGrowTo(16 * pairs.length)) throwTooLong();
+  if ((pairs.length & 511) === 510 && !canGrowTo(16 * pairs.length)) throwTooLong();
   pushPair(pairs, name, text);
   query.$$isChanged = true;
 }
@@ -205,14 +206,15 @@ function sequenceOnly(x) {
 function keepPairs(query, test) {
   const pairs = pairsOf(query);
   let count = 0;
-  for (let i = 0; i < pairs.length; i++) if (test($at(pairs, i), i)) $swap(pairs, count++, i);
+  for (let i = 0; i < pairs.length; i += 2)
+    if (test(pairs, i)) ($swap(pairs, count++, i), $swap(pairs, count++, i + 1));
   $truncate(pairs, count);
   query.$$isChanged = true;
 }
 function needRoomForPairs(count) {
   "use shared";
   "use rare";
-  isHeapNearlyFull() ? throwTooLong() : needRoom($min(16 * count, 2 ** 32 - 1));
+  isHeapNearlyFull() ? throwTooLong() : needRoom($min(32 * count, 2 ** 32 - 1));
 }
 function parseQuery(pairs, text) {
   "use shared";
@@ -239,22 +241,27 @@ function replaceQuery(query, text) {
 function textOfQuery(query) {
   "use shared";
   let out = "";
-  for (const { name, text } of pairsOf(query)) out += `${out && "&"}${encodeForm(name)}=${encodeForm(text)}`;
+  for (let i = 0, pairs = pairsOf(query); i < pairs.length; i += 2)
+    out += `${out && "&"}${encodeForm($at(pairs, i))}=${encodeForm($at(pairs, i + 1))}`;
   return out;
 }
 function pairTest(key, value) {
   const [name, text] = [wellFormed(key), optionalText(value)];
-  return pair => pair.name === name && (text === undefined || pair.text === text);
+  return (pairs, i) => $at(pairs, i) === name && (text === undefined || $at(pairs, i + 1) === text);
+}
+function findPair(pairs, test) {
+  for (let i = 0; i < pairs.length; i += 2) if (test(pairs, i)) return i;
+  return -1;
 }
 class PairSteps extends Steps {
   constructor(query, kind) {
     super();
     this.$$pairs = pairsOf(query);
     this.$$kind = kind;
-    this.$$index = -1;
+    this.$$index = -2;
   }
   $$step() {
-    return this.$$index + 1 < this.$$pairs.length && ((this.$$index = (this.$$index + 1) & 536870911), true);
+    return this.$$index + 2 < this.$$pairs.length && ((this.$$index = (this.$$index + 2) & 536870911), true);
   }
   next() {
     if (!(this instanceof PairSteps))
@@ -262,7 +269,7 @@ class PairSteps extends Steps {
     return this.$$step() ? { value: this.$$current(), done: false } : { value: undefined, done: true };
   }
   $$current() {
-    const { name, text } = this.$$pairs[this.$$index];
+    const [name, text] = [this.$$pairs[this.$$index] ?? "", this.$$pairs[this.$$index + 1] ?? ""];
     return this.$$kind === "keys" ? name : this.$$kind === "values" ? text : [name, text];
   }
 }
@@ -290,26 +297,31 @@ provideClass(
     },
     delete(key, value = undefined) {
       const test = pairTest(key, value);
-      keepPairs(this, pair => !test(pair));
+      keepPairs(this, (pairs, i) => !test(pairs, i));
     },
     get(key) {
       const test = pairTest(key);
-      for (const pair of pairsOf(this)) if (test(pair)) return pair.text;
-      return null;
+      const at = findPair(pairsOf(this), test);
+      return at < 0 ? null : $at(pairsOf(this), at + 1);
     },
     getAll(key) {
       const [test, out] = [pairTest(key), []];
-      for (const pair of pairsOf(this)) if (test(pair)) $push(out, pair.text);
+      for (let i = 0, pairs = pairsOf(this); i < pairs.length; i += 2)
+        if (test(pairs, i)) $push(out, $at(pairs, i + 1));
       return out;
     },
     has(key, value = undefined) {
-      return pairsOf(this).some(pairTest(key, value));
+      return findPair(pairsOf(this), pairTest(key, value)) >= 0;
     },
     set(key, value) {
       setPair(this, wellFormed(key), wellFormed(value));
     },
     sort() {
-      pairsOf(this).sort((a, b) => (a.name < b.name ? -1 : 0));
+      const [pairs, names, texts] = [pairsOf(this), [], []];
+      for (let i = 0; i < pairs.length; i += 2) (pushText(names, $at(pairs, i)), pushText(texts, $at(pairs, i + 1)));
+      const order = orderOfTexts(names);
+      $truncate(pairs, 0);
+      for (let n = 0; n < order.length; n++) pushPair(pairs, $at(names, order[n] | 0), $at(texts, order[n] | 0));
       this.$$isChanged = true;
     },
     entries() {
@@ -323,13 +335,14 @@ provideClass(
     },
     forEach(f, self = undefined) {
       if (typeof f !== "function") refuse("query", "forEach", f);
-      for (const { name, text } of pairsOf(this)) $call(f, self, text, name, this);
+      for (let i = 0, pairs = pairsOf(this); i < pairs.length; i += 2)
+        $call(f, self, $at(pairs, i + 1), $at(pairs, i), this);
     },
     toString() {
       return textOfQuery(this);
     },
     get size() {
-      return pairsOf(this).length;
+      return pairsOf(this).length >> 1;
     },
   },
 );

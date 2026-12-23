@@ -898,6 +898,17 @@ function bridge(roots, units, open) {
         string.splice(string.indexOf("stack") >>> 0, 0, ...Object.keys(this.trace));
       return [...new Set(keys.concat(string, symbol))];
     }
+    /** For UtilInspect.cpp: an empty array that has the other keys of this one. */
+    withoutElements() {
+      const copy = [];
+      for (const key of open ? request(Op.KEYS, this.proxy, true) : request(Op.KEYS, this.proxy))
+        if (key !== "length")
+          Reflect.defineProperty(copy, key, {
+            __proto__: null,
+            enumerable: Reflect.getOwnPropertyDescriptor(this.proxy, key)?.enumerable,
+          });
+      return copy;
+    }
     isExtensible(target) {
       if (this.closed) return false;
       if (!request(Op.IS_CLOSED, this.proxy)) return true;
@@ -2164,7 +2175,7 @@ function bridge(roots, units, open) {
       step(iterator, next, end) {
         const result = call(next, iterator);
         if (Object(result) !== result) throw new TypeError("Iterator result interface is not an object.");
-        return result.done ? end : result.value;
+        return result.done ? end : GIVERS.has(next) ? binding.give(result.value) : result.value;
       },
       callMember: (module, path, ...args) => quietly(() => memberAt(module, path)(...args)),
       expectCopies: () => ((hasCopies = true), new Map(loadedModules).forEach(joinCopies)),

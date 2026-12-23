@@ -162,6 +162,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_masks: native("i", T.INT32),
   host_enter: native("i", VOID),
   host_view_size: native("ii", POSITION),
+  host_is_traced: native("ii", T.make(T.BOOL)),
   host_view_copy: native("it", VOID),
   host_view_lend: native("it", T.make(T.BOOL)),
   host_take_number: native("", DOUBLE),

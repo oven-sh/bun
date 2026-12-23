@@ -29,13 +29,17 @@ constexpr i32 ISOLATED = 1;
 constexpr u32 UNMARKED = 256;
 constexpr u32 WATCHES_IN_GROUP = 256;
 
+extern "C" bool mi_on_thread_idle_start() noexcept;
+extern "C" void mi_on_thread_idle_end() noexcept;
+
+#include "hosts.h"
+
 struct Bridge {
   // A number, or a string or buffer.
   struct Item { f64 number; P pointer; };
   struct Constant { JSC::Strong<JSC::JSString> string; Word word; JSC::Strong<JSC::Unknown> builtin; };
-  // It is new until it has been looked up.
-  struct Wrapper { JSC::Weak<JSObject> object; u64 weight, round : 63, is_new : 1; };
-  struct Weakened { u32 id; B is_isolated; JSObject* address; JSC::Weak<JSObject> object; };
+  struct Wrapper { JSC::Weak<JSObject> object; u64 weight, round; };
+  struct Weakened { u32 id; B is_isolated; JSC::Weak<JSObject> object; };
 
   // Where objects of one structure have a key, in themselves or in their prototype. For a method, also what the program has in its place.
   struct Member { JSC::Strong<JSC::Structure> structure, above; Key key; JSC::PropertyOffset offset; JSC::Strong<JSObject> method; V handle; u32 id; };
@@ -88,11 +92,8 @@ struct Bridge {
   HashMap<JSC::Symbol*, i32> symbol_ids;
   HashMap<JSC::Symbol*, String> unsent_symbols;
 
-  // By id. There is no object 0.
-  WTF::Vector<JSC::Strong<JSObject>> hosts;
+  Hosts hosts;
   WTF::Vector<u32> free_ids;
-  // An id, or the complement of a built-in's position.
-  HashMap<JSObject*, i32> host_ids;
   // A built-in that has no position yet is a constructor, or has one of these keys.
   WTF::Vector<JSC::Identifier> marks;
   // Some forms of objects that have none. After a collection, another structure may have the id.
@@ -192,6 +193,8 @@ RARE P str_of_spent(String&& given) {
 }
 INLINE P take_text(String& text) { return UNLIKELY(text.length() > HUGE_TEXT) ? str_of_spent(WTF::move(text)) : str_of(text); }
 RARE P twin_of(const String&);
+// Of a string that something else keeps.
+INLINE P str_of_kept(StringImpl& text) { return (is_much(text.length() << !text.is8Bit()) ? twin_of(&text) : nullptr) ?: str_of(text); }
 static JSValue call_part(JSObject* f, const JSC::ArgList& args) { return JSC::call(BRIDGE.realm, f, JSC::getCallData(f), JSC::jsUndefined(), args); }
 static JSValue call_part(JSObject* f, std::initializer_list<JSValue> values) {
   JSC::MarkedArgumentBuffer args;
@@ -410,17 +413,13 @@ static u64 bytes_behind(JSObject* o) {
 }
 INLINE u64 host_weight(u64 id) { return WRAPPER_BYTES / 4 + BRIDGE.sizes[id] / 16 + BRIDGE.watched_ids.get(id) * WRAPPER_BYTES / 2; }
 static i32 host_id(JSObject* o) {
-  return BRIDGE.host_ids.ensure(o, [&] {
-    if (BRIDGE.free_ids.isEmpty()) BRIDGE.free_ids.append(BRIDGE.hosts.size()), BRIDGE.hosts.grow(BRIDGE.hosts.size() + 1), BRIDGE.sizes.append(0), BRIDGE.accesses.append(0);
-    i32 id = BRIDGE.free_ids.takeLast();
-    BRIDGE.hosts[id].set(BRIDGE.realm->vm(), o), BRIDGE.accesses[id] = 0;
-    u32 size = BRIDGE.sizes[id] = std::min<u64>(o == BRIDGE.deserialized.object ? std::exchange(BRIDGE.deserialized, {}).bytes : bytes_behind(o), UINT32_MAX);
-    BRIDGE.sent_bytes += size, BRIDGE.held_bytes += size, BRIDGE.weight += host_weight(id);
-    return id;
-  }).iterator->value;
-}
-static void forget_host(JSObject* o, i32 id) {
-  if (auto found = BRIDGE.host_ids.find(o); found != BRIDGE.host_ids.end() && found->value == id) BRIDGE.host_ids.remove(found);
+  if (i32 known = BRIDGE.hosts.id_of(o)) return known;
+  if (BRIDGE.free_ids.isEmpty()) BRIDGE.free_ids.append(BRIDGE.hosts.size()), BRIDGE.hosts.add_slot(), BRIDGE.sizes.append(0), BRIDGE.accesses.append(0);
+  i32 id = BRIDGE.free_ids.takeLast();
+  BRIDGE.hosts.set(id, o), BRIDGE.accesses[id] = 0;
+  u32 size = BRIDGE.sizes[id] = std::min<u64>(o == BRIDGE.deserialized.object ? std::exchange(BRIDGE.deserialized, {}).bytes : bytes_behind(o), UINT32_MAX);
+  BRIDGE.sent_bytes += size, BRIDGE.held_bytes += size, BRIDGE.weight += host_weight(id);
+  return id;
 }
 static void add_symbol(JSC::Symbol* symbol, i32 id) {
   JSC::gcProtect(symbol);
@@ -561,6 +560,7 @@ static void keep_recent_bytes(JSObject* o) {
 }
 OUTLINE void drop_recent_bytes(void) { BRIDGE.recent_bytes.clear(), BRIDGE.earlier_bytes.clear(), BRIDGE.recent_size = 0; }
 OUTLINE void keep_addressed(JSObject* buffer) {
+  BRIDGE.has_addresses = true;
   keep_recent_bytes(buffer);
   u64 frame = 0, site = 0;
   B is_module = false;
@@ -610,7 +610,7 @@ struct Message {
     Tag tag = (Tag)number();
     if (tag == Tag::Number) return JSC::jsNumber(JSC::purifyNaN(number()));
     if (tag == Tag::String) return string();
-    if (tag == Tag::Host) return BRIDGE.hosts[number()].get() ?: JSC::jsUndefined();
+    if (tag == Tag::Host) return BRIDGE.hosts.real(number()) ?: JSC::jsUndefined();
     if (tag == Tag::Static) return object();
     return tag == Tag::Undefined ? JSC::jsUndefined() : tag == Tag::Null ? JSC::jsNull() : tag <= Tag::True ? JSC::jsBoolean(tag == Tag::True) : other(tag);
   }
@@ -754,6 +754,7 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
     RETURN_IF_EXCEPTION(scope, );
   }
   if (BRIDGE.turns % 16 == 0) watch_memory();
+  if (STRESSING && stress.seed > 1 && !(flags & IS_QUESTION) && !BRIDGE.start && !stress.below(64 + BRIDGE.turns / 8)) park_hosts();
   if (UNLIKELY(is_engine_pressed) && !(flags & IS_QUESTION)) RELEASE_AND_RETURN(scope, relieve_both());
   B has_grown = pages_in_use() > BRIDGE.page_limit || ((BRIDGE.keeps_wrappers || BRIDGE.may_tie) && BRIDGE.page_limit != UINT64_MAX && has_engine_grown());
   B has_survivors = have_survivors_grown() && BRIDGE.page_limit != UINT64_MAX;
@@ -821,7 +822,7 @@ static B may_have_mark(JSObject* o) {
 static B may_be_unnamed(JSObject* o) {
   if (BRIDGE.marks.isEmpty() || o->type() == JSC::ProxyObjectType) return false;
   B is_function = JSC::isFunctionType(o->type()) || o->structure()->typeInfo().overridesGetCallData();
-  return (is_function || may_have_mark(o)) && !BRIDGE.host_ids.contains(o) && !static_id(o).isNumber();
+  return (is_function || may_have_mark(o)) && !BRIDGE.hosts.id_of(o) && !static_id(o).isNumber();
 }
 // As prepare_symbol.
 static void prepare_object(JSObject* o) {
@@ -1115,7 +1116,7 @@ BINDING(connect) {
   auto& vm = realm->vm();
   for (int n = 0; n < (int)Part::Count; n++) JSC::gcProtect(BRIDGE.parts[n] = JSC::asObject(ARGUMENT(n)));
   // In a debug build, making a Strong any earlier would initialize the engine.
-  BRIDGE.hosts.grow(1), BRIDGE.members.grow(512);
+  BRIDGE.hosts.connect(realm), BRIDGE.members.grow(512);
   WTF::getTimeZoneOverride(BRIDGE.first_zone);
   Bun::resumeFirstFaultHandler();
   Natives::Loop::followEngine();
@@ -1147,6 +1148,8 @@ BINDING(connect) {
     return found == PART(Inherited) ? JSValue() : found;
   };
   isOrdinary = [](JSObject* o) { return call_part(PART(IsOrdinary), { o }).isTrue(); };
+  // Bun's event loop would have started the thread that gives back what malloc has freed. One call can free much.
+  if (program.has_system && !is_launching && mi_on_thread_idle_start()) mi_on_thread_idle_end();
   return BRIDGE.realm = realm, JSC::jsUndefined();
 }
 // Serves the request that the engine was started for, and returns when the program's top level has ended.
@@ -1321,10 +1324,10 @@ BINDING(idOf) { return ARGUMENT(0).isObject() ? static_id(JSC::asObject(ARGUMENT
 BINDING(handlerOf) { return (ARGUMENT(0).isObject() ? handler_of(JSC::asObject(ARGUMENT(0))) : nullptr) ?: JSC::jsUndefined(); }
 BINDING(newWrapper) { return new_wrapper(JSC::asObject(ARGUMENT(0)), ARGUMENT(1).asNumber()); }
 BINDING(wrapperAt) { return wrapper_at(ARGUMENT(0).asNumber()) ?: JSC::jsUndefined(); }
-BINDING(hostAt) { return BRIDGE.hosts[ARGUMENT(0).asNumber()].get() ?: JSC::jsUndefined(); }
+BINDING(hostAt) { return BRIDGE.hosts.real(ARGUMENT(0).asNumber()) ?: JSC::jsUndefined(); }
 BINDING(setKnownLength) { return downcast<StaticTierArray>(ARGUMENT(0))->setKnownLength(ARGUMENT(1).asNumber()), ARGUMENT(1); }
 BINDING(setPosition) {
-  if (JSObject* o = ARGUMENT(0).getObject(); o && BRIDGE.host_ids.get(o) >= 0) JSC::gcProtect(o), BRIDGE.host_ids.set(o, ~(i32)ARGUMENT(1).asNumber());
+  if (JSObject* o = ARGUMENT(0).getObject(); o && BRIDGE.hosts.id_of(o) >= 0) JSC::gcProtect(o), BRIDGE.hosts.add_builtin(o, ARGUMENT(1).asNumber());
   return JSC::jsUndefined();
 }
 BINDING(setMarks) {
@@ -1492,7 +1495,7 @@ BINDING(loosen) {
 }
 // The next collection may take this object although it has a handle. Also takes whether that is isolated.
 BINDING(weaken) {
-  if (u32 id = ARGUMENT(0).asNumber(); BRIDGE.hosts[id]) BRIDGE.weakened.append({ id, ARGUMENT(1).isTrue(), nullptr, {} });
+  if (u32 id = ARGUMENT(0).asNumber(); BRIDGE.hosts[id].has_object()) BRIDGE.weakened.append({ id, ARGUMENT(1).isTrue(), {} });
   return JSC::jsUndefined();
 }
 // Takes for each node of the last trace whether it has survived.
@@ -1503,7 +1506,7 @@ BINDING(collect) {
   if (!ARGUMENT(1).isObject()) anchor_tied();
   if (!BRIDGE.keeps_wrappers || ARGUMENT(1).isObject()) end_round();
   auto weakened = std::exchange(BRIDGE.weakened, {});
-  for (auto& [id, is_isolated, address, object] : weakened) object = JSC::Weak(address = BRIDGE.hosts[id].get()), BRIDGE.hosts[id].clear();
+  for (auto& [id, is_isolated, object] : weakened) object = JSC::Weak(BRIDGE.hosts[id].get()), BRIDGE.hosts.clear(id);
   auto loosened = std::exchange(BRIDGE.loosened, {});
   for (u64 key : loosened) BRIDGE.anchored.remove(key);
   if (!ARGUMENT(0).isTrue()) vm.heap.collectSync();
@@ -1511,7 +1514,7 @@ BINDING(collect) {
   // A native object lets go of what it holds when it is swept.
   else vm.heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
   u64 left_out = 0;
-  for (auto& [id, is_isolated, address, object] : weakened) object ? left_out += is_isolated, BRIDGE.hosts[id].set(vm, address) : forget_host(address, id);
+  for (auto& [id, is_isolated, object] : weakened) if (object) left_out += is_isolated, BRIDGE.hosts.set(id, object.get());
   for (u64 key : loosened) if (auto found = BRIDGE.wrappers.find(key); found != BRIDGE.wrappers.end() && found->value.object) anchor_wrapper(found->value.object.get());
   if (BRIDGE.keeps_wrappers || BRIDGE.may_tie) hold_all();
   find_collected();
@@ -1588,12 +1591,25 @@ static void measure_again(JSObject* o, u64 id) {
 }
 // Frees an id that is not used any more, or whose object is gone. Returns whether it did.
 static B host_release(u64 id, B is_unused) {
-  JSObject* o = BRIDGE.hosts[id].get();
-  if (o) measure_again(o, id);
+  JSObject* o = BRIDGE.hosts[id].object;
+  if (BRIDGE.hosts[id].has_object()) measure_again(o, id);
   if (o && (!is_unused || BRIDGE.start)) return false;
-  if (o) forget_host(o, id), BRIDGE.hosts[id].clear(), BRIDGE.dropped_bytes += BRIDGE.sizes[id];
+  if (o) BRIDGE.hosts.clear(id), BRIDGE.dropped_bytes += BRIDGE.sizes[id];
   BRIDGE.lasting_bytes = std::min(BRIDGE.lasting_bytes, BRIDGE.held_bytes -= BRIDGE.sizes[id]);
   return BRIDGE.weight -= host_weight(id), BRIDGE.watched_ids.clear(id), BRIDGE.free_ids.append(id), true;
+}
+// To look for cycles takes far more memory than the handles do. If that is short, it leaves out those whose objects lead to no others.
+static B host_is_traced(u64 id, u64 count) {
+  NO_ROOT u64 asked_in;
+  NO_ROOT B is_short;
+  if (std::exchange(asked_in, BRIDGE.turns) != BRIDGE.turns) is_short = count > 1 << 16 && is_much(64 * count);
+  if (BRIDGE.hosts[id].is_parked()) return false;
+  JSObject* o = is_short ? BRIDGE.hosts[id].get() : nullptr;
+  if (!o || o->structure()->outOfLineSize()) return true;
+  if (JSC::isTypedArrayType(o->type())) return false;
+  if (!JSC::isJSArray(o) || !BRIDGE.realm->isOriginalArrayStructure(o->structure()) || o->getArrayLength() > 16) return true;
+  for (u32 n = 0; n < o->getArrayLength(); n++) if (!o->canGetIndexQuickly(n) || o->getIndexQuickly(n).isObject()) return true;
+  return false;
 }
 // A small cycle can hold much of the engine's memory.
 static void host_tidy(void) {
@@ -1666,7 +1682,7 @@ static B host_is_promise(u64 id) { return BRIDGE.hosts[id] && BRIDGE.hosts[id]->
 
 // Or a hole.
 static V host_primitive(JSValue x) {
-  if (auto* text = x.isString() ? JSC::asString(x)->tryGetValueImpl() : nullptr) return str_fits(text->length(), !text->is8Bit()) ? P_V(str_of(text)) : HOLE;
+  if (auto* text = x.isString() ? JSC::asString(x)->tryGetValueImpl() : nullptr) return str_fits(text->length(), !text->is8Bit()) ? P_V(str_of_kept(*const_cast<StringImpl*>(text))) : HOLE;
   return x.isNumber() ? f64_V(purify(x.asNumber())) : x.isBoolean() ? 2 + x.isTrue() : x.isUndefinedOrNull() ? x.isNull() : HOLE;
 }
 // A primitive or a method that has been read before needs no request. Or a hole.
@@ -1689,6 +1705,7 @@ static V host_get_member(P handle, Key key) {
 // The bytes of the engine's views need no request.
 
 INLINE JSC::JSArrayBufferView* view_at(u64 id) { return dynamicDowncast<JSC::JSArrayBufferView>(BRIDGE.hosts[id].get()); }
+INLINE JSC::JSArrayBufferView* real_view_at(u64 id) { return BRIDGE.hosts[id].is_parked() ? nullptr : view_at(id); }
 // In bytes. Negative if it is no view, or with `only_bytes` no Uint8Array.
 // Mode 1 only takes a Uint8Array. Mode 2 only asks whether it is a view, however large.
 static i64 host_view_size(u64 id, u64 mode) {
@@ -1698,7 +1715,7 @@ static i64 host_view_size(u64 id, u64 mode) {
 }
 // Gives its bytes to an empty Buffer, for as long as the engine does not run. Returns whether it did.
 static B host_view_lend(u64 id, P to) {
-  auto* view = view_at(id);
+  auto* view = real_view_at(id);
   if (!view || view->isShared() || view->byteLength() >= MAX_LENGTH) return false;
   // Some loops read a little past the end.
   P from = (P)view->vector();
@@ -1711,8 +1728,8 @@ static void host_view_copy(u64 id, P to) {
 }
 // False unless it is an element of a typed array of numbers.
 static B host_set_byte(P handle, u64 n, f64 x) {
-  JSObject* o = BRIDGE.hosts[V_i64(SLOT(body_of(handle), 0))].get();
-  auto* view = o && JSC::isTypedArrayType(o->type()) ? uncheckedDowncast<JSC::JSArrayBufferView>(o) : nullptr;
+  auto slot = BRIDGE.hosts[V_i64(SLOT(body_of(handle), 0))];
+  auto* view = slot.has_object() && JSC::isTypedArrayType(slot.object->type()) ? uncheckedDowncast<JSC::JSArrayBufferView>(slot.object) : nullptr;
   if (!view || n >= view->length()) return false;
   switch (view->type()) {
 #define X(name) case JSC::name##ArrayType: return ((JSC::name##Adaptor::Type*)view->vector())[n] = JSC::name##Adaptor::toNativeFromDouble(x), true;

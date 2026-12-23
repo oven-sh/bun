@@ -493,12 +493,36 @@ function spread(to, from) {
 function copyExcept(to, source, except) {
   "use shared";
   if (!source) return;
+  if (isLongAndFull(source) && !mayNameElement(except)) return copyByIndex(to, source, true);
   const from = toObject(source);
   keys: for (const key of keysToCopy(from, WITH_NAMES | WITH_SYMBOLS)) {
     if (except)
       for (const other of except) if ((typeof other === "string" ? other : propertyKey(other)) === key) continue keys;
     if (isStillOwn(from, key)) $define(to, key, from[key]);
   }
+}
+/** Whether it is long, and its listed keys are all of its indices. Those would take far more memory than it does. */
+const isLongAndFull = x =>
+  typeof x === "string" ? x.length > 1024 : $is(x, "array") && x.length > 1024 && isFullList(x);
+function isFullList(list) {
+  "use shared";
+  "use sparse";
+  if (!isOrdinaryData(list) || $isSparse(list)) return false;
+  for (let i = 0; i < list.length; i++) if (!$present(list, i)) return false;
+  return !$c_dyn_added_keys(list).length;
+}
+function mayNameElement(keys) {
+  if (keys) for (const key of keys) if (typeof key !== "string" || isArrayIndex(key)) return true;
+  return false;
+}
+function copyByIndex(to, from, defines) {
+  "use shared";
+  "use rare";
+  const length = numberOnly(from.length) | 0;
+  if (length > HUGE / 8) needRoomToGrow(($is(to, "indexed") ? 24 : 72) * length);
+  for (let i = 0; i < length; i++)
+    if (defines) $define(to, i, from[i]);
+    else if (typeof from === "string" || isStillOwn(objectOnly(from), i)) to[i] = from[i];
 }
 function keysToCopy(o, mode, isList) {
   const keys = listOnly(listKeys(o, isProxy(o) ? mode | WITH_UNLISTED : mode));
@@ -737,6 +761,10 @@ implement(Object, {
     const to = toObject(target);
     for (const source of sources) {
       if (!source || $c_dyn_assign(to, source)) continue;
+      if (isLongAndFull(source)) {
+        copyByIndex(to, source, false);
+        continue;
+      }
       const from = toObject(source);
       for (const key of keysToCopy(from, WITH_NAMES | WITH_SYMBOLS, $is(to, "indexed")))
         if (isStillOwn(from, key)) to[key] = from[key];

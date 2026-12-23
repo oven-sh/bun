@@ -703,7 +703,7 @@ OUTLINE P name_without_owner(P s) {
 INLINE B ascends(Key before, Key key) { return before && (!(before & 1) || (key & 1 && key > before)); }
 static void add_property(Body* b, Key key, V value, u32 flags) {
   Shape* s = SHAPE(b);
-  Shape* next = !(s->flags & UNIQUE) && (is_atom(key) || key < 2 * 16 || (HAS_PARTS && !(key & 1))) && s->count < MAX_SHARED_KEYS ? transition(s, key, flags) : 0;
+  Shape* next = !(s->flags & UNIQUE) && (is_atom(key) || key < 2 * 16 || ((HAS_PARTS || is_frugal) && !(key & 1))) && s->count < MAX_SHARED_KEYS ? transition(s, key, flags) : 0;
   if (!next && (s = make_unique(b), s->count == s->capacity)) grow_properties(b);
   if (b->room >> 1 <= s->count) grow_slots(b);
   SLOT(b, s->count) = value;
@@ -1173,6 +1173,8 @@ static void dyn_set_prototype(P o, V proto) {
   if (TAG(o) > ARRAY_TAG || (TAG(o) == ARRAY_TAG && !guard_above(o))) add_shape_flags(b, IRREGULAR | ODD);
 }
 // `o` is a new object or closure. A handle has the next tag.
+// Most only ever have their id.
+static P dyn_blank_handle(void) { return dyn_object(REALM->empty_shape, 0, 1); }
 static P dyn_exotic(P o, B is_host) {
   Body* b = body_of(o);
   *b = Body { REALM->empty_shape, 0, b->slots, b->room };

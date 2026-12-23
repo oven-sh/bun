@@ -316,7 +316,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(word_error, writes) X(quoted_text, writes) X(json_problem, writes) X(dyn_is_bare, reads) X(dyn_distrust_patterns, writes) X(dyn_changes_builtin, writes) X(dyn_note_module, writes) \
   X(settle, writes) X(dyn_start, reads) X(dyn_frames, writes) X(dyn_awaits, writes) X(dyn_frames_text, writes) X(dyn_sites, writes) X(frames_capture, writes) X(frames_text, writes) X(re_is_valid, reads) X(re_recorded, reads) X(re_note_new, writes) X(re_compile, writes) X(re_problem, writes) \
   X(dyn_find_key, writes) X(dyn_entry_steps, writes) X(dyn_next_entry, writes) \
-  X(dyn_stamp, writes) X(dyn_append_view, writes) X(dyn_is_record, writes) X(dyn_first_key, writes) X(dyn_count_keys, writes) X(reflect_count, writes) X(reflect_trim, writes) X(expect_length, writes) X(expects_short_list, writes) X(tail_loop, writes) X(dyn_tail_loop, writes) \
+  X(dyn_stamp, writes) X(dyn_append_view, writes) X(dyn_is_record, writes) X(dyn_first_key, writes) X(dyn_count_keys, writes) X(reflect_count, writes) X(reflect_trim, writes) X(expect_length, writes) X(dyn_expected_array, writes) X(expects_one_element, writes) X(dyn_blank_handle, writes) X(expects_short_list, writes) X(tail_loop, writes) X(dyn_tail_loop, writes) \
   X(math_cbrt, none) X(math_sin, none) X(math_cos, none) X(math_tan, none) X(math_asin, none) X(math_acos, none) X(math_atan, none) \
   X(math_sinh, none) X(math_cosh, none) X(math_tanh, none) X(math_exp, none) X(math_expm1, none) X(math_log, none) X(math_log2, none) \
   X(math_log10, none) X(math_log1p, none) X(math_atan2, none) X(math_hypot, none) X(f64_mod, none) X(f64_pow, none) X(f64_min, none) \

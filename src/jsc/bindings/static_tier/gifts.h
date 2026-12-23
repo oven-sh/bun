@@ -17,16 +17,20 @@ INLINE u64 room_for_member(JSValue x) { return !x.isCell() ? 16 : x.isString() ?
 struct GiftBudget {
   u64 bytes = 0, granted = 1 << 19;
   B was_refused = false;
-  NEVER_INLINE B ask(u64 total) {
+  NEVER_INLINE B ask(u64 total, u64 doubled) {
     total += total / 8;
-    was_refused = was_refused || total >= HEAP_END || !has_room(total) || (total > 2 << 20 && !has_memory_for(2 * total));
+    was_refused = was_refused || total >= HEAP_END || !has_room(total) || (doubled > 2 << 20 && !has_memory_for(2 * doubled));
     return !was_refused && (granted = total);
   }
-  ALWAYS_INLINE B take(u64 room) { return (LIKELY(bytes + room <= granted) || ask(bytes + room)) && (bytes += room, true); }
+  // The heap has those members by now, and they have mostly taken far less.
+  u64 spent = 0;
+  void settle(void) { spent = std::min(spent, bytes), bytes -= spent, granted -= std::exchange(spent, 0); }
+  // A list is not in both heaps for long, and neither is what it holds. See "clear_sent".
+  ALWAYS_INLINE B take(u64 room, B is_list = false) { return (LIKELY(bytes + room <= granted) || ask(bytes + room, is_list ? 0 : room)) && (bytes += room, true); }
 };
 // A gift is the end of its message.
 struct GiftWriter {
-  struct Holder { JSObject* list; u32 length, left; };
+  struct Holder { JSObject* list; u32 length, left, cleared = 0, portions = 0; };
   // Without a key, it has an index. The root keeps all of these alive.
   struct Member { StringImpl* key; JSValue value; u32 index; };
   JSValue root;
@@ -79,7 +83,7 @@ struct GiftWriter {
     if (!JSC::isJSArray(o) || !BRIDGE.realm->isOriginalArrayStructure(o->structure())) return false;
     u64 count = uncheckedDowncast<JSC::JSArray>(o)->length(), room = 0;
     for (u32 n = count; n--; room += room_for_member(o->getIndexQuickly(n))) if (!o->canGetIndexQuickly(n)) return false;
-    return budget.take(room) && start_holder(Gift::List, o, count);
+    return budget.take(room, true) && start_holder(Gift::List, o, count);
   }
   ALWAYS_INLINE B is_enough(void) const { return may_come_back ? sent > USUAL_GIFT_ITEMS / 3 || holders.size() >= GIFT_LEVELS : sent > USUAL_GIFT_ITEMS && state.used_pages * PAGE > MAX_HEAP_FOR_GIFTS; }
   void add(JSValue x) {
@@ -96,17 +100,31 @@ struct GiftWriter {
       BRIDGE.incoming.append(Bridge::Item { (f64)bytes_behind(o), (P)(buffer ? buffer->impl()->data() : uncheckedDowncast<JSC::JSArrayBufferView>(o)->vector()) });
     } else put_value(x);
   }
+  // If memory is short, long lists lose what the program has read, so that the engine's collector can take that.
+  void clear_sent(void) {
+    B is_short = is_much(std::max(budget.bytes, engine_size()));
+    if (budget.settle(); !is_short) return;
+    check_memory(0);
+    for (Holder& holder : holders.mutableSpan().first(std::min<u64>(holders.size(), GIFT_LEVELS))) {
+      JSObject* o = holder.list;
+      if (!o || !holder.portions++ || JSC::isCopyOnWrite(o->indexingMode()) || JSC::hasAnyArrayStorage(o->indexingType())) continue;
+      auto* words = (volatile u64*)o->butterfly();
+      u64 page = getpagesize(), from = std::max(((u64)words + page - 1) & -page, (u64)(words + holder.cleared) & -page);
+      while (holder.cleared + 1 < holder.length - holder.left) words[holder.cleared++] = 0;
+      if (u64 to = (u64)(words + holder.cleared) & -page; from < to) SetForScope(errno, errno), madvise((P)from, to - from, MADV_DONTNEED);
+    }
+  }
   // Returns the value that the next portion starts with, if there is one.
   JSValue add_portion(JSValue x) {
     do {
-      x.isObject() ? add(x) : put_value(x);
+      x.isObject() ? add(x) : put_value(x), budget.spent += room_for_member(x);
       while (holders.size() && !holders.last().left) holders.removeLast();
       if (holders.isEmpty()) return JSC::ensureStillAliveHere(root), JSValue();
       Holder& holder = holders.last();
       if (u32 n = holder.length - holder.left--; holder.list) x = holder.list->getIndexQuickly(n);
       else {
         Member member = members.takeLast();
-        put_text(member.key ? String(member.key) : String::number(member.index)), x = member.value;
+        budget.spent += 96, put_text(member.key ? String(member.key) : String::number(member.index)), x = member.value;
       }
     } while (BRIDGE.incoming.size() < (STRESSING ? 64 : GIFT_PORTION));
     return sent += BRIDGE.incoming.size(), start(Gift::More), x;
@@ -123,7 +141,8 @@ static void put_gift(JSValue x) {
 static void host_take_more(u64 may_come_back) {
   rest_of_gift->writer.may_come_back = may_come_back;
   switchStack(&programStack, engineStack, [] {
-    start_message();
+    start_message(), rest_of_gift->writer.clear_sent();
+    if (UNLIKELY(is_engine_pressed)) collect_engine(), is_engine_pressed = false;
     if (!(rest_of_gift->next = rest_of_gift->writer.add_portion(rest_of_gift->next))) drop_rest_of_gift();
     return programStack;
   });

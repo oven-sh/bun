@@ -324,7 +324,7 @@ static P sys_zone_name(f64 time) {
 static StringImpl* last_url;
 INLINE P last_href(void) {
   StringView text = *last_url;
-  return LIKELY(text.is8Bit()) ? str_of(text) : str_of(StringImpl::create8BitIfPossible(text.span16()).get());
+  return LIKELY(text.is8Bit()) ? str_of_kept(*last_url) : str_narrowed(text.span16().data(), text.length());
 }
 // Most URLs of the web are spelled as the parser would write them, but for the slash of an empty path. Null if that is not certain.
 static P url_as_given(P s) {
@@ -359,7 +359,13 @@ static P url_as_given(P s) {
   return s;
 }
 static P url_parse_fully(P text, P base, B has_base) {
-  StringImpl* url = Bun__StaticTier__parseURL(text_of(text).impl(), has_base ? text_of(base).impl() : 0);
+  // The parser only keeps a text that needs no escapes. For another, it takes many times the memory.
+  B is_lent = UNLIKELY(LEN(text) > HUGE_TEXT) && !view_of(text).containsOnlyASCII();
+  if (is_lent) expect_memory(24ul * LEN(text));
+  String given = is_lent ? view_of(text).toStringWithoutCopying() : text_of(text);
+  StringImpl* url = Bun__StaticTier__parseURL(given.impl(), has_base ? text_of(base).impl() : 0);
+  if (is_lent && !given.impl()->hasOneRef()) url = Bun__StaticTier__parseURL(text_of(text).impl(), has_base ? text_of(base).impl() : 0);
+  keep(P_V(text));
   if (!url) return 0;
   last_url = url;
   // No URL is empty, so that stands for one without room.

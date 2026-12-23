@@ -352,6 +352,7 @@ function cloneOf(x, copies, depth) {
   const isRecord =
     $is(x, "array") || (!$is(x, "indexed") && (!base || base === Object.prototype) && !hasSlotsOfBuiltin(x));
   if (!isCollection && !isRecord && !$hasOwn(x, "$$time")) return cloneLeaf(x, copies);
+  if ($is(x, "array") && isFullList(x)) return cloneElements(x, copies, depth);
   const out = $any(
     isRecord ? ($is(x, "array") ? [] : {}) : !isCollection ? new Date(+x.$$time) : isMap(x) ? new Map() : new Set(),
   );
@@ -369,6 +370,19 @@ function cloneOf(x, copies, depth) {
       $c_dyn_flags(x, key) & ACCESSOR ? (isPlain = false) : $define(out, key, inner(x[key]));
   if ($is(x, "array")) out.length = x.length;
   return isPlain ? out : copies;
+}
+function cloneElements(list, copies, depth) {
+  "use expected lengths";
+  $c_expect_length(list.length);
+  const out = [];
+  needRoomToCopy(list.length, true);
+  ($reserve(out, list.length), $call(MAP_SET, copies, list, $any(out)));
+  for (let i = 0; i < list.length; i++) {
+    const copy = cloneOf($at(list, i), copies, depth + 1);
+    if (copy === copies) return copies;
+    $push(out, copy);
+  }
+  return out;
 }
 const cloneLeaf = (x, copies) => copies;
 HOST.structuredClone = (...args) => {

@@ -388,7 +388,7 @@ fn import_to_link(
         // The HMR lowering merged the statements of a path. `import` has the record of its own statement.
         (ast.import_records.as_slice())
             .get(import.import_record_index as usize)
-            .is_some_and(|own| own.flags.contains(ImportRecordFlags::IS_BARREL_UNREQUESTED))
+            .is_some_and(|own| own.flags.contains(ImportRecordFlags::IS_BARREL_REEXPORT))
             || reexport_can_be_type(
                 import.is_exported,
                 imports_typescript,

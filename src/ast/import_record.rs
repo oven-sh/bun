@@ -141,9 +141,9 @@ bitflags::bitflags! {
         const WRAP_WITH_TO_ESM = 1 << 12;
         const WRAP_WITH_TO_COMMONJS = 1 << 13;
 
-        /// Dev server: no file asked for an export of this record of a barrel file. The barrel
-        /// optimization would defer it, but the HMR lowering merged it with an import that is needed.
-        const IS_BARREL_UNREQUESTED = 1 << 14;
+        /// Dev server: a named re-export of a file that the barrel optimization applies to.
+        /// `bun build` defers the record until a file asks for one of its names.
+        const IS_BARREL_REEXPORT = 1 << 14;
 
         /// The linker pointed `path` at another output chunk (a split
         /// `import()` / `require()`): `text` is its path, `pretty` its id; `source_index` is cleared.

@@ -1287,3 +1287,215 @@ for (const [state, slowImports, routeImports] of [
     },
   });
 }
+
+devTest("a hot update still reaches a module through a file that an earlier save stopped importing", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["app.ts"] }),
+    "constants.ts": `export const k = 1;`,
+    "format.ts": `
+      import { k } from "./constants";
+      export const f = () => "f" + k;
+    `,
+    "chart.ts": `
+      import { k } from "./constants";
+      export const c = () => "c" + k;
+    `,
+    "app.ts": `
+      import { f } from "./format";
+      import { c } from "./chart";
+      console.log("app " + f() + c());
+      import.meta.hot.accept();
+    `,
+  },
+  async test(dev) {
+    // The client fails the test for a page reload.
+    await using c = await dev.client("/");
+    await c.expectMessage("app f1c1");
+    await dev.write("app.ts", `import { c } from "./chart"; console.log("app " + c()); import.meta.hot.accept();`);
+    await c.expectMessage("app c1");
+    await dev.write("constants.ts", `export const k = 2;`);
+    await c.expectMessage("app c2");
+  },
+});
+
+devTest("a hot update that removes an export runs a module that accepts it and that no module imports now", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["app.ts"] }),
+    "util.ts": `
+      export const a = "Apple";
+      export const helper = "helper";
+    `,
+    "widget.ts": `
+      import { helper } from "./util";
+      console.log("widget " + helper);
+      import.meta.hot.accept();
+    `,
+    "app.ts": `
+      import { a } from "./util";
+      import "./widget";
+      console.log("app " + a);
+      import.meta.hot.accept();
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("widget helper", "app Apple");
+    await dev.write("app.ts", `import { a } from "./util"; console.log("app " + a); import.meta.hot.accept();`);
+    await c.expectMessage("app Apple");
+    // `widget.ts` accepts the update and names the export that is gone.
+    await dev.write("util.ts", `export const a = "Avocado";`);
+    await c.expectMessage("app Avocado");
+  },
+});
+
+devTest("a hot update can remove an export and the import of the only module that names it", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["app.ts"] }),
+    "util.ts": `
+      export const a = "Apple";
+      export const helper = "helper";
+    `,
+    "part.ts": `
+      import { helper } from "./util";
+      console.log("part " + helper);
+    `,
+    "app.ts": `
+      import { a } from "./util";
+      import "./part";
+      console.log("app " + a);
+      import.meta.hot.accept();
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("part helper", "app Apple");
+    {
+      await using _ = await dev.batchChanges();
+      await dev.write("util.ts", `export const a = "Avocado";`);
+      await dev.write(
+        "app.ts",
+        `import { a } from "./util"; globalThis.read = () => console.log("read " + a); import.meta.hot.accept();`,
+      );
+    }
+    // The update runs both modules, in an order that is not fixed.
+    await c.js`read()`;
+    await c.expectMessage("read Avocado");
+  },
+});
+
+devTest("an import() that fails for a name behind an `export *` runs again after the hot update with the export", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["app.js"] }),
+    "lib.js": `export const a = "Apple";`,
+    "barrel.js": `export * from "./lib.js";`,
+    "part.js": `
+      import { a, b } from "./barrel.js";
+      export const text = a + b;
+    `,
+    "app.js": `
+      try {
+        console.log("loaded " + (await import("./part.js")).text);
+      } catch (error) {
+        console.log("caught " + error.message);
+      }
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(`caught No matching export in "barrel.js" for import "b" (imported by "part.js")`);
+    await c.expectReload(async () => {
+      await dev.write("lib.js", `export const a = "Apple"; export const b = "Banana";`);
+    });
+    await c.expectMessage("loaded AppleBanana");
+  },
+});
+
+devTest("server: an update that breaks the import of one route still calls the accept callback of another module", {
+  framework: minimalFramework,
+  files: {
+    "lib.ts": `
+      export const a = "a1";
+      export const b = "b";
+    `,
+    "store.ts": `
+      import { a } from "./lib";
+      export let value = a;
+      import.meta.hot.accept("./lib", lib => { value = lib.a; });
+    `,
+    "routes/index.ts": `
+      import { value } from "../store";
+      export default () => new Response(value);
+    `,
+    "routes/other.ts": `
+      import { b } from "../lib";
+      export default () => new Response(b);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("a1");
+    await dev.fetch("/other").equals("b");
+    await dev.write("lib.ts", `export const a = "a2";`);
+    await dev.fetch("/").equals("a2");
+    expect((await dev.fetch("/other")).status).toBe(500);
+  },
+});
+
+devTest("server: an update reaches a module that accepts it, also after another route failed to import the file", {
+  framework: minimalFramework,
+  files: {
+    "lib.ts": `export const a = "Apple";`,
+    "title.ts": `
+      import { a } from "./lib";
+      export const title = a + "!";
+      import.meta.hot.accept();
+    `,
+    "routes/index.ts": `
+      import { title } from "../title";
+      export default () => new Response(title);
+    `,
+    "routes/other.ts": `
+      import { a, missing } from "../lib";
+      export default () => new Response(a + missing);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("Apple!");
+    expect((await dev.fetch("/other")).status).toBe(500);
+    await dev.write("lib.ts", `export const a = "Avocado";`);
+    await dev.fetch("/").equals("Avocado!");
+  },
+});
+
+devTest("a hot update of a module that accepts it does not reload the page for an import() that still fails", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["app.js"] }),
+    "lib.js": `
+      export const a = "Apple";
+      console.log("lib " + a);
+      import.meta.hot.accept();
+    `,
+    "part.js": `
+      import { a, b } from "./lib.js";
+      export const text = a + b;
+    `,
+    "app.js": `
+      import "./lib.js";
+      try {
+        console.log("loaded " + (await import("./part.js")).text);
+      } catch (error) {
+        console.log("caught " + error.message);
+      }
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("lib Apple", `caught No matching export in "lib.js" for import "b" (imported by "part.js")`);
+    // The client fails the test for a page reload.
+    await dev.patch("lib.js", { find: `"Apple"`, replace: `"Avocado"` });
+    await c.expectMessage("lib Avocado");
+    await c.expectReload(async () => {
+      await dev.patch("lib.js", { find: `"Avocado";`, replace: `"Avocado"; export const b = "Banana";` });
+    });
+    await c.expectMessage("lib Avocado", "loaded AvocadoBanana");
+  },
+});

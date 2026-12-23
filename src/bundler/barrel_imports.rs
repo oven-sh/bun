@@ -155,6 +155,23 @@ fn apply_barrel_optimization_impl<'a>(
         return Ok(());
     }
 
+    // `bun build` links a named re-export of this file only when a file asks for the name. The dev server
+    // keeps more of them live (a merged statement, a name of an earlier build, every name for `import()`),
+    // so its loader checks none of them.
+    if this.dev_server_handle().is_some() {
+        for i in 0..ast.named_exports.count() {
+            let entry = ast.named_exports.values()[i];
+            if let Some(imp) = ast.named_imports.get(&entry.ref_)
+                && let Some(record) =
+                    (ast.import_records.as_mut_slice()).get_mut(imp.import_record_index as usize)
+            {
+                record
+                    .flags
+                    .insert(import_record::Flags::IS_BARREL_REEXPORT);
+            }
+        }
+    }
+
     // Check requested_exports to see which exports were already requested by
     // files parsed before this barrel. scheduleBarrelDeferredImports records
     // requests eagerly as each file is processed, so we don't need to scan
@@ -205,7 +222,6 @@ fn apply_barrel_optimization_impl<'a>(
         }
     }
 
-    let mut has_unrequested = false;
     // When HMR is active, ConvertESMExportsForHmr deduplicates import records
     // by path — two `export { ... } from './utils.js'` blocks get merged into
     // one record. The surviving record might be the one barrel optimization
@@ -227,7 +243,6 @@ fn apply_barrel_optimization_impl<'a>(
         }
 
         // Add all records sharing a needed path to the needed set.
-        let mut unrequested: Vec<u32> = Vec::new();
         for entry in ast.named_exports.values() {
             if let Some(imp) = ast.named_imports.get(&entry.ref_) {
                 if (imp.import_record_index as usize) < ast.import_records.len() {
@@ -235,28 +250,18 @@ fn apply_barrel_optimization_impl<'a>(
                         ast.import_records.as_slice()[imp.import_record_index as usize]
                             .path
                             .text,
-                    ) && !needed_records.contains(&imp.import_record_index)
-                    {
-                        unrequested.push(imp.import_record_index);
+                    ) {
+                        needed_records.put(imp.import_record_index, ());
                     }
                 }
             }
-        }
-        // Without the merge these records would be deferred, and no build would link their names.
-        // The file is parsed again for each build, as with a deferred record: another file can ask for one.
-        for index in unrequested {
-            needed_records.put(index, ());
-            ast.import_records.as_mut_slice()[index as usize]
-                .flags
-                .insert(import_record::Flags::IS_BARREL_UNREQUESTED);
-            has_unrequested = true;
         }
     }
 
     // Defer unneeded named re-export records: is_unused keeps them out of
     // resolution and linking, is_barrel_deferred lets un_defer_record tell them
     // from the records the parser marked is_unused.
-    let mut has_deferrals = has_unrequested;
+    let mut has_deferrals = false;
     // Borrowck: collect (ref_, import_record_index)
     // pairs first so we can mutate `ast.import_records` without aliasing
     // `ast.named_exports`/`ast.named_imports`.
@@ -748,9 +753,6 @@ pub(crate) fn schedule_barrel_deferred_imports(
         let RequestedExport::Named(alias) = item_export else {
             let mut un_deferred: Vec<u32> = Vec::new();
             for idx in 0..barrel_ir.len() {
-                barrel_ir.as_mut_slice()[idx]
-                    .flags
-                    .remove(import_record::Flags::IS_BARREL_UNREQUESTED);
                 if un_defer_record(barrel_ir, idx) {
                     un_deferred.push(idx as u32);
                 }
@@ -885,16 +887,8 @@ pub(crate) fn schedule_barrel_deferred_imports(
                     && un_defer_record(barrel_ir, idx)
                 {
                     un_deferred.push(idx as u32);
-                    barrel_ir.as_mut_slice()[idx]
-                        .flags
-                        .insert(import_record::Flags::IS_BARREL_UNREQUESTED);
                 }
             }
-        }
-        if record_idx < barrel_ir.len() {
-            barrel_ir.as_mut_slice()[record_idx]
-                .flags
-                .remove(import_record::Flags::IS_BARREL_UNREQUESTED);
         }
         let went_live = un_defer_record(barrel_ir, record_idx);
         if went_live {

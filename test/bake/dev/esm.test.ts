@@ -3540,8 +3540,31 @@ const linkCases: Record<
     },
     logs: "Apple16",
   },
-  // The dev server makes one import of the statements of a path. The barrel optimization defers each statement
-  // whose names no file asks for, so `bun build` does not link them.
+  // `bun build` links a re-export of a barrel file when a file asks for the name. The dev server keeps more of them:
+  // the statements of a path are one import there, and `import()` asks for every name.
+  "barrel-nested": {
+    entry: "app.js",
+    files: {
+      "node_modules/pkg/package.json": `{ "name": "pkg", "version": "1.0.0", "main": "index.js", "sideEffects": false }`,
+      "node_modules/pkg/index.js": `export { A } from "./sub.js"; export { missing } from "./sub.js";`,
+      "node_modules/pkg/sub.js": `export { A } from "./a.js"; export { missing } from "./b.js";`,
+      "node_modules/pkg/a.js": `export const A = "Apple";`,
+      "node_modules/pkg/b.js": `export const B = "Banana";`,
+      "app.js": `import { A } from "pkg"; console.log(A);`,
+    },
+    logs: "Apple",
+  },
+  "barrel-import-call": {
+    entry: "app.js",
+    files: {
+      "node_modules/pkg/package.json": `{ "name": "pkg", "version": "1.0.0", "main": "index.js", "sideEffects": false }`,
+      "node_modules/pkg/index.js": `export { A } from "./a.js"; export { missing } from "./b.js";`,
+      "node_modules/pkg/a.js": `export const A = "Apple";`,
+      "node_modules/pkg/b.js": `export const B = "Banana";`,
+      "app.js": `const { A } = await import("pkg"); console.log(A);`,
+    },
+    logs: "Apple",
+  },
   "barrel-merged": {
     entry: "app.js",
     files: {
@@ -3614,6 +3637,15 @@ const linkCases: Record<
     },
     logs: "Apple",
   },
+  // The bundle leaves the other module of this `export *` out, so the names of the module are not all known.
+  "export-star-disabled": {
+    entry: "app.js",
+    files: {
+      "ui.js": `export * from "fs"; export const x = 1;`,
+      "app.js": `import { x, readFileSync } from "./ui.js"; console.log(x + typeof readFileSync);`,
+    },
+    logs: "1undefined",
+  },
   // The names of a CommonJS module are not known before it runs.
   "commonjs": {
     entry: "app.js",
@@ -3660,6 +3692,30 @@ const linkCases: Record<
     },
     logs: "Appleundefined",
     onlyBuildFails: `No matching export in "lib.js" for import "missing"`,
+  },
+  // The loader checks no re-export of a barrel file: see "barrel-nested".
+  "barrel-missing": {
+    entry: "app.js",
+    files: {
+      "node_modules/pkg/package.json": `{ "name": "pkg", "version": "1.0.0", "main": "index.js", "sideEffects": false }`,
+      "node_modules/pkg/index.js": `export { A } from "./a.js"; export { missing } from "./b.js";`,
+      "node_modules/pkg/a.js": `export const A = "Apple";`,
+      "node_modules/pkg/b.js": `export const B = "Banana";`,
+      "app.js": `import { A, missing } from "pkg"; console.log(A + missing);`,
+    },
+    logs: "Appleundefined",
+    onlyBuildFails: `No matching export in "b.js" for import "missing"`,
+  },
+  // As "export-star-disabled": the dev server has no module for a stylesheet.
+  "export-star-stylesheet": {
+    entry: "app.js",
+    files: {
+      "card.module.css": `.card { color: red; }`,
+      "ui.js": `export * from "./card.module.css"; export const x = 1;`,
+      "app.js": `import { x, card } from "./ui.js"; console.log("x=" + x);`,
+    },
+    logs: "x=1",
+    onlyBuildFails: `No matching export in "ui.js" for import "card"`,
   },
   // The module of a file without statements, or of JSON, has no list of names.
   "empty": {

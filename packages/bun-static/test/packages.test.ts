@@ -102,6 +102,16 @@ agrees(
   },
   [INFERRED, PARTS],
 );
+agrees(
+  "the import() of such a script gets all of its exports",
+  {
+    "main.mjs": `import("p/script.cjs").then(() => import("p/later.mjs"));`,
+    "p/script.cjs": `exports.early = 1; require("./inner.mjs"); exports.late = 2;`,
+    "p/inner.mjs": `import { early } from "./script.cjs"; console.log(early);`,
+    "p/later.mjs": `import { late } from "./script.cjs"; console.log(late);`,
+  },
+  [INFERRED, PARTS],
+);
 
 // Dead zones
 

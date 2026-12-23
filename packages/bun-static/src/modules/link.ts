@@ -682,9 +682,9 @@ class ModuleLinker {
         : `${this.#names.nameFor(file, isData ? "data" : "require")}()`;
     const mayBeGone = this.#shares && file.isOwn && !isData;
     let text = `const __value = ${mayBeGone ? "__isGone ? void 0 : " : ""}${loaded};`;
-    // A load inside of the file has made its record already.
+    // A load inside of the file has made its record already. An import() of the file itself replaces that.
     if (this.graph.nesting.length)
-      text += `if (__modules[${this.#numbers.get(file)}].steps.record.isDone) return${copy ? " void __exportsOf(__value, false)" : ""};`;
+      text += `if (__modules[${this.#numbers.get(file)}].steps.record.isDone && !__modules[${this.#numbers.get(file)}].isAskedFor) return${copy ? " void __exportsOf(__value, false)" : ""};`;
     if (copy)
       text += `${copy} = ${mayBeGone ? "__isGone ? Object.create(null) : " : ""}__exportsOf(__value, ${heedsMark});`;
     for (const [key, { name, flag }] of members) {

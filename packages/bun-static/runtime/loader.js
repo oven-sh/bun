@@ -19,6 +19,7 @@ function __addModule(path, imports, awaits, make, link, run) {
     isGone: false,
     isEmpty: false,
     hasRun: false,
+    isAskedFor: false,
     error: undefined,
     walk: 0,
     index: 0,
@@ -458,7 +459,8 @@ function __deferred(n, namespace) {
 var __leadingLoad;
 /** How many ES modules are being required. */
 var __requiring = 0;
-var __loadLater = (n, gated) => (NESTS ? __loadInSteps(n, gated) : __loadInLevels(n, gated));
+var __loadLater = (n, gated) =>
+  NESTS ? ((__modules[n].isAskedFor = true), __loadInSteps(n, gated)) : __loadInLevels(n, gated);
 /** This takes as many jobs as it does in an executable of AOT. */
 async function __loadInLevels(n, gated) {
   const load = __startLoad(n, false);

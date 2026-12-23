@@ -2751,7 +2751,7 @@ describe.concurrent("bun fmt", () => {
     test("a script with a mustache isn't wrapped where a line break ends a statement", async () => {
       // Prettier 3.10.3 prints `return⏎a;` and `a⏎++;`.
       const words = "accessor async break continue return throw using yield".split(" ");
-      const codes = ["a ++", "a --", "aaa => b", ...words.map(word => `${word} a`)];
+      const codes = ["a ++", "a --", "aaa => b", "return/* a */ b", ...words.map(word => `${word} a`)];
       const files = Object.fromEntries(codes.map((code, index) => [`${index}.hbs`, `<script>${code}; {{c}}</script>`]));
       const result = await formatChecked(files, ["--print-width=5"], { reads: Object.keys(files) });
       expect(Object.values(result.files)).toEqual(codes.map(code => `<script\n>${code}; {{c}}</script>`));

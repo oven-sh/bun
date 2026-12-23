@@ -20,6 +20,46 @@ async function run(cwd: string, cmd: string[], variables = {}) {
 const build = (cwd: string, source: string, without: string, variables = {}) =>
   run(cwd, [bunExe(), CLI, source, "-o", "main", `--without=${without}`], variables);
 
+describe.skipIf(!hasTier).each(MODES)("a large heap, without %s", without => {
+  async function bytesFor(expression: string, count: number) {
+    using cwd = tempDir("bun-static-upper", {
+      "main.js": `
+        const [all, filler] = [[], "abcdefghi".repeat(1000)];
+        for (let n = 0; n < +process.argv[2]; n++) all.push(${expression});
+        console.log(all.filter(x => (x.length ?? x.get("b")) > 1).length);`,
+    });
+    await build(cwd, "main.js", without);
+    await using proc = Bun.spawn({ cmd: ["./main", `${count}`], cwd: `${cwd}`, env: bunEnv });
+    expect([await proc.stdout.text(), await proc.exited]).toEqual([`${count}\n`, 0]);
+    return proc.resourceUsage()!.maxRSS / count;
+  }
+  test.concurrent.skipIf(isASAN)(
+    "has little padding behind strings",
+    async () => expect(await bytesFor("(n + filler).toUpperCase()", 1e5)).toBeWithin(1000, 11500),
+    600_000,
+  );
+  test.concurrent.skipIf(isASAN)(
+    "has no tables for small maps",
+    async () => expect(await bytesFor('new Map().set("a", n).set("b", 2)', 5e6)).toBeWithin(50, 190),
+    600_000,
+  );
+  test.concurrent.each([
+    ["spans", ["1000", "8"]],
+    ["few", ["1"]],
+  ])(
+    "runs %s.mjs",
+    async (name, args) => {
+      using cwd = tempDir("bun-static-upper", {});
+      const source = join(import.meta.dir, `upper/${name}.mjs`);
+      for (const variables of isASAN ? [{}] : [{}, { BUN_STATIC_LOWER_HEAP: "6" }]) {
+        await build(cwd, source, without, { ...variables, BUN_STATIC_ACT_LARGE: "1" });
+        expect(await run(cwd, ["./main", ...args])).toBe(await run(cwd, [bunExe(), source, ...args]));
+      }
+    },
+    600_000,
+  );
+});
+
 // AddressSanitizer has its shadow there.
 describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
   test.skipIf(totalmem() < 15 * 2 ** 30).each(MODES)(
@@ -43,6 +83,35 @@ describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
           try { for (;;) all.push(bytes.toString("latin1")); } catch (error) { console.log(error.name, all.length > 16); }`,
       });
       await build(cwd, "main.js", "inference");
+      expect(await run(cwd, ["sh", "-c", "ulimit -v 12000000; ./main"])).toBe("RangeError true");
+    },
+    600_000,
+  );
+
+  test.skipIf(totalmem() < 15 * 2 ** 30).each(MODES)(
+    "refuses an array that does not fit at its end, without %s",
+    async without => {
+      using cwd = tempDir("bun-static-upper", {
+        "main.js": `
+          const all = [];
+          try { for (;;) all.push(new Array(+process.argv[2]).fill(0.5)); } catch (error) { console.log(error.name, all.length > 16); }`,
+      });
+      await build(cwd, "main.js", without);
+      expect(await run(cwd, ["sh", "-c", "ulimit -v 12000000; ./main 25000000"])).toBe("RangeError true");
+    },
+    600_000,
+  );
+
+  test.skipIf(totalmem() < 15 * 2 ** 30)(
+    "refuses a body whose number does not fit at its end",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {
+        "main.mjs": `
+          const [all, bytes] = [[], Buffer.alloc(5e7, "1")];
+          try { for (;;) all.push(bytes.toString("latin1", 0, 1e7)); } catch {}
+          console.log(await new Response(bytes).json().catch(error => error.name), all.length > 300);`,
+      });
+      await build(cwd, "main.mjs", "inference");
       expect(await run(cwd, ["sh", "-c", "ulimit -v 12000000; ./main"])).toBe("RangeError true");
     },
     600_000,

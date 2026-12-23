@@ -840,6 +840,10 @@ impl Run<'_> {
         if let Some(error) = config.error.as_ref().filter(|_| route != Route::Eslint) {
             return Err(Fatal(invalid_config(loader, &loaded, error)));
         }
+        let outside = (context.svelte)
+            .config_outside_components(&path, config, context.cwd)
+            .filter(|_| route == Route::Native);
+        let config = outside.as_ref().unwrap_or(config);
         if route == Route::Unsupported && config.route_without_processor(&path) == Route::Eslint {
             context.needs_eslint.lock().push((path, loaded.flavor));
             return Ok(Linted {
@@ -1037,6 +1041,17 @@ impl Run<'_> {
         });
         if let Some(error) = invalid {
             return Err(Fatal(error));
+        }
+        for target in &mut targets {
+            let outside = match &target.status {
+                Status::Matched(config) if target.route() == Route::Native => {
+                    (context.svelte).config_outside_components(&target.path, config, context.cwd)
+                }
+                _ => None,
+            };
+            if let Some(config) = outside {
+                target.status = Status::Matched(config);
+            }
         }
         let (supported, unsupported): (Vec<Target>, Vec<Target>) =
             targets

@@ -835,7 +835,7 @@ impl Context<'_, '_> {
             },
             ..options
         };
-        let mut result = self.linter.lint(file, config, &options);
+        let mut result = self.lint_parsed(file, config, &options);
         if config.language.is_oxlint() {
             unused_directives_as_oxlint(&mut result, as_what.script.is_some());
         }

@@ -1064,6 +1064,17 @@ impl<'a> File<'a> {
         self.svelte().map(Component::context)
     }
 
+    /// [`SvelteContext`] of a file that isn't a component. `None` if no eslint-plugin-svelte rule is replaced on it. The
+    /// [`runes`](SvelteContext::runes) and the [`kit_file_type`](SvelteContext::kit_file_type) aren't set.
+    pub fn svelte_context_of_script(&self) -> Option<&SvelteContext> {
+        self.svelte_context_of_script.get().map(|it| &**it)
+    }
+
+    /// Only the first call has an effect.
+    pub fn set_svelte_context_of_script(&self, context: SvelteContext) {
+        let _ = self.svelte_context_of_script.set(Box::new(context));
+    }
+
     /// `svelteParseContext.runes` from svelte-eslint-parser's services: [`SvelteContext::runes`], or else whether an
     /// `Identifier` in ESLint's tree of the component is a rune's name (`hasRunesSymbol`), including a type parameter
     /// of `generics`. `None` if Svelte has no runes, before 5.

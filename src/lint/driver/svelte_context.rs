@@ -8,11 +8,13 @@
 use crate::fs;
 use crate::paths;
 use bun_collections::StringHashMap;
+use bun_core::strings;
 use bun_lint::ast::svelte::{KitFileType, SvelteContext};
 use bun_lint::ast::{Expr, ExprKind, File, KeyKind, Node, PatKind, PropKind, StmtKind, VarKind};
 use bun_lint::linter::{LintMessage, ResolvedConfig};
 use bun_lint::options::Json;
 use bun_lint::semantic::Declaration;
+use bun_semver::{SlicedString, Version};
 use bun_threading::Guarded;
 use std::sync::Arc;
 
@@ -33,8 +35,13 @@ pub(crate) struct Contexts {
 /// which it does before parsing the component.
 pub(crate) type SvelteConfig = Result<Arc<Json>, Box<LintMessage>>;
 
-/// [`SvelteContext::svelte_version`] and [`SvelteContext::compiler_version`].
-type SvelteVersion = (Option<Box<str>>, Option<Box<str>>);
+#[derive(Clone)]
+struct SvelteVersion {
+    /// [`SvelteContext::svelte_version`]
+    major: Option<Box<str>>,
+    /// [`SvelteContext::compiler_version`]
+    of_package: Option<Box<str>>,
+}
 
 /// What a directory finds in its ancestors, itself first.
 struct Above {
@@ -90,6 +97,34 @@ impl Contexts {
         config
     }
 
+    /// The context of the file at `path`, which `config` lints and which isn't a component:
+    /// [`File::svelte_context_of_script`].
+    pub(crate) fn context_of_script(
+        &self,
+        path: &[u8],
+        config: &ResolvedConfig,
+        cwd: &[u8],
+    ) -> SvelteContext {
+        let path = paths::resolve(cwd, path);
+        let version = self.svelte_version(config, &path);
+        SvelteContext {
+            svelte_version: version.major,
+            compiler_version: version.of_package,
+            kit_version: self.above(paths::dirname(&path)).kit_version.clone(),
+            ..SvelteContext::default()
+        }
+    }
+
+    /// The version of the package whose directory is `package`, unless it's a prerelease.
+    pub(crate) fn version_of_package(&self, package: &[u8]) -> Option<[u64; 3]> {
+        let version = version_of(&*self.package_json(package)?)?;
+        if strings::contains_char(&version, b'-') {
+            return None;
+        }
+        let version = Version::parse_exact(SlicedString::init(&version, &version))?;
+        Some([version.major, version.minor, version.patch])
+    }
+
     /// The context of the component at `path`, which `config` lints with `svelte_config` from
     /// [`Contexts::svelte_config`]. `runes` is the runes mode set by the options, the config or `<svelte:options>`.
     pub(crate) fn context_of(
@@ -100,21 +135,21 @@ impl Contexts {
         cwd: &[u8],
     ) -> SvelteContext {
         let path = paths::resolve(cwd, path);
-        let (svelte_version, compiler_version) = self.svelte_version(config, &path);
+        let version = self.svelte_version(config, &path);
         let above = self.above(paths::dirname(&path));
         let kit_file_type = above.kit_version.as_ref().and_then(|_| {
             kit_file_type(&path, config, svelte_config, above.project_root.as_deref())
         });
         SvelteContext {
-            runes: runes.filter(|_| svelte_version.as_deref().is_some_and(|it| it != "3/4")),
-            svelte_version,
-            compiler_version,
+            runes: runes.filter(|_| version.major.as_deref().is_some_and(|it| it != "3/4")),
+            svelte_version: version.major,
+            compiler_version: version.of_package,
             kit_version: above.kit_version.clone(),
             kit_file_type,
         }
     }
 
-    /// True if `getSvelteKitContext` throws for the component at `path`: in a SvelteKit project whose routes aren't a
+    /// True if `getSvelteKitContext` throws for the file at `path`: in a SvelteKit project whose routes aren't a
     /// string, `routes?.replace` isn't a function.
     pub(crate) fn has_kit_routes_error(
         &self,
@@ -124,9 +159,8 @@ impl Contexts {
         cwd: &[u8],
     ) -> bool {
         let path = paths::resolve(cwd, path);
-        let routes = routes(config, svelte_config);
-        self.above(paths::dirname(&path)).kit_version.is_some()
-            && routes.is_some_and(|it| it.as_str().is_none())
+        routes(config, svelte_config).is_some_and(|it| it.as_str().is_none())
+            && self.above(paths::dirname(&path)).kit_version.is_some()
     }
 
     /// `getSvelteVersion`: the version of the `svelte` that the eslint-plugin-svelte module resolves, or the one the
@@ -144,11 +178,14 @@ impl Contexts {
         let installed = (self.node_module(from, b"svelte"))
             .and_then(|it| version_of(&*self.package_json(&it)?));
         let version = match installed {
-            Some(version) => (
-                svelte_major(&version),
-                std::str::from_utf8(&version).ok().map(Box::from),
-            ),
-            None => (Some("5".into()), None),
+            Some(version) => SvelteVersion {
+                major: svelte_major(&version),
+                of_package: std::str::from_utf8(&version).ok().map(Box::from),
+            },
+            None => SvelteVersion {
+                major: Some("5".into()),
+                of_package: None,
+            },
         };
         self.svelte_versions.lock().put(from, version.clone());
         version

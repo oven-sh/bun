@@ -81,14 +81,16 @@ impl Context<'_, '_> {
         file: Text,
         path: &[u8],
         text: &[u8],
-        config: &ResolvedConfig,
+        config: &Arc<ResolvedConfig>,
     ) -> LintResult {
         if !config.is_javascript() {
             return needs_eslint();
         }
         let (len, fixes) = (file.physical_path_len, file.fixes);
+        let outside = (self.svelte).config_outside_components(path, config, self.cwd);
+        let native = outside.as_ref().unwrap_or(config);
         // Text that only the config's parser can parse goes to ESLint's own `Linter`, which has that parser.
-        self.verify_block_if_read(path, len, text, config, (fixes, None))
+        self.verify_block_if_read(path, len, text, native, (fixes, None))
             .unwrap_or_else(|| match loaded.for_eslint {
                 Some(_) => {
                     let it = Text { path, text, ..file };
@@ -112,7 +114,7 @@ impl Context<'_, '_> {
         &self,
         loaded: &Loaded,
         file: Text,
-        config: &ResolvedConfig,
+        config: &Arc<ResolvedConfig>,
         block: &Block,
     ) -> LintResult {
         let (path, text) = match block {
@@ -154,7 +156,7 @@ impl Context<'_, '_> {
         &self,
         loaded: &Loaded,
         it: Text,
-        config: &ResolvedConfig,
+        config: &Arc<ResolvedConfig>,
     ) -> LintResult {
         match config.route_without_processor(it.path) {
             Route::Eslint if loaded.for_eslint.is_some() => {
@@ -190,7 +192,7 @@ impl Context<'_, '_> {
         &self,
         loaded: &Loaded,
         it: Text,
-        config: &ResolvedConfig,
+        config: &Arc<ResolvedConfig>,
         processor: &Processor,
     ) -> LintResult {
         let path = paths::to_native(it.path.to_vec());
@@ -403,7 +405,7 @@ impl Context<'_, '_> {
     }
 
     /// ESLint's `_verifyWithFlatConfigArray`.
-    fn verify_routed(&self, loaded: &Loaded, it: Text, config: &ResolvedConfig) -> LintResult {
+    fn verify_routed(&self, loaded: &Loaded, it: Text, config: &Arc<ResolvedConfig>) -> LintResult {
         let route = loaded.routes(config, it.path);
         if route == Route::Eslint {
             return self.verify_with_eslint(loaded, it, config).0;

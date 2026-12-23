@@ -365,6 +365,7 @@ pub(crate) fn lint(
     let (mut by_eslint, mut not_linted) = (Kinds::default(), Kinds::default());
     let mut all_loaded: Vec<&Arc<Loaded>> = vec![&own];
     let mut seen = FxHashSet::default();
+    let svelte = crate::svelte::Shared::default();
     // Some files are skipped only because the `eslint` package isn't installed. Components are only linted where it is.
     let (mut lacks_eslint, mut has_components) = (false, false);
     for target in &targets {
@@ -376,6 +377,12 @@ pub(crate) fn lint(
         let is_component = crate::svelte::is_native(&target.path, config)
             && crate::fs::read(&target.path)
                 .map_or(true, |text| crate::svelte::is_reproduced(&text));
+        let outside = svelte.config_outside_components(&target.path, config, cwd);
+        let outside =
+            (outside.as_ref()).filter(|_| matches!(route, Route::Native | Route::Processor));
+        let config = outside.map_or(config, |it| {
+            crate::svelte::config_for_file(it, &target.path)
+        });
         match route {
             Route::Eslint if !is_component => {
                 files += 1;

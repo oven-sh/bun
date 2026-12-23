@@ -325,7 +325,7 @@ const PLUGINS: Record<string, string> = {
 /** The index's note on a plugin's rules, shown before their table. */
 const NOTES: Record<string, string> = {
   svelte:
-    "The rules of `eslint-plugin-svelte`. Bun runs them in the place of the package's on the Svelte components that an ESLint config lints with `svelte-eslint-parser`, under whatever name the config gives the plugin. See [Svelte](/lint/plugins#svelte).\n\n",
+    "The rules of `eslint-plugin-svelte`. Bun runs them in the place of the package's on the Svelte components that an ESLint config lints with `svelte-eslint-parser`, and on other files if they match the installed version, under whatever name the config gives the plugin. See [Svelte](/lint/plugins#svelte).\n\n",
 };
 
 /** Contents of `index.mdx`: a table of every rule, grouped by plugin. */

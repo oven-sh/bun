@@ -69,8 +69,8 @@ pub use registry::{
     parse_rule_id,
 };
 pub use resolved::{
-    ConfiguredJsRule, ConfiguredRule, Entry, FormattingRule, LinterOptions, ResolvedConfig,
-    severity_of,
+    ConfiguredJsRule, ConfiguredRule, Entry, FormattingRule, LinterOptions, Package,
+    ResolvedConfig, severity_of,
 };
 use resolved::{Prepared, Skipped, Slot};
 pub use schema::{EntryPart, OptionMistake, Step, mistake_in_options, schema_and_defaults};

@@ -568,7 +568,7 @@ fn check_and_lint_in(
                     parse_again: Some(&parse_again),
                     ..options
                 };
-                let mut result = context.linter.lint(file, config, &options);
+                let mut result = context.lint_parsed(file, config, &options);
                 if file.is_too_large_for_flow_analysis() {
                     result.messages.insert(0, too_large_for_flow_analysis());
                 }

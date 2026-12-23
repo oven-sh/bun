@@ -1,5 +1,7 @@
-//! eslint-plugin-svelte 3.23.1's rules, on natively linted Svelte components: each reads the component as
-//! svelte-eslint-parser 1.9 presents it (`bun_lint::ast::svelte`) and reports in component positions.
+//! eslint-plugin-svelte 3.23.1's rules. On natively linted Svelte components each reads the component as
+//! svelte-eslint-parser 1.9 presents it (`bun_lint::ast::svelte`) and reports in component positions. On other files
+//! they run where the package's [version](VERSIONS) is known, apart from what a rule [leaves to the
+//! package](bun_lint::rule::Left).
 //!
 //! Ports of the rules of https://github.com/sveltejs/eslint-plugin-svelte, Copyright (c) 2021 Yosuke Ota, under the MIT
 //! License: see LICENSE.md.
@@ -17,6 +19,13 @@ mod reactive;
 mod stores;
 mod style;
 mod variables;
+
+/// The versions of eslint-plugin-svelte whose rules report what these do in a file that isn't a component, unless a
+/// rule's [`Left::equal_to`](bun_lint::rule::Left) says otherwise.
+pub const VERSIONS: bun_lint::rule::Versions = bun_lint::rule::Versions {
+    from: [3, 23, 1],
+    before: [3, 25, 0],
+};
 
 bun_lint::rules! {
     comment_directive::CommentDirective,

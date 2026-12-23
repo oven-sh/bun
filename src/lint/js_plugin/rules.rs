@@ -92,6 +92,12 @@ impl Rule {
     pub(crate) fn location(&self) -> Option<&[u8]> {
         self.about().location.as_deref()
     }
+
+    /// The file of that module, with the path as Node.js writes it.
+    pub fn module(&self) -> Option<Vec<u8>> {
+        let location = crate::json::parse(self.location()?)?;
+        Some(location.get(b"module")?.as_str()?.to_vec())
+    }
 }
 
 impl Plugin {

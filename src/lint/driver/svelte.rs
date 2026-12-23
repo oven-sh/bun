@@ -37,10 +37,10 @@ use bun_lint::ast::{ExprKind, File, Node, StmtKind, VarKind};
 use bun_lint::context::Severity;
 use bun_lint::fix::Fix;
 use bun_lint::js_plugin::{self, Route};
-use bun_lint::language::{Global, LanguageOptions, Parser, SourceType};
+use bun_lint::language::{ConfigFlavor, Global, LanguageOptions, Parser, SourceType};
 use bun_lint::linter::{
-    Again, ConfiguredJsRule, Entry, LintMessage, LintResult, LintStatus, ResolvedConfig, RuleId,
-    ThrownWhile, parse_error,
+    Again, ConfiguredJsRule, Entry, LintMessage, LintOptions, LintResult, LintStatus, Package,
+    ResolvedConfig, RuleId, ThrownWhile, parse_error,
 };
 use bun_lint::options::Json;
 use bun_lint::rule::Plugin;
@@ -72,6 +72,8 @@ pub(crate) struct Shared {
     /// For each component config, the config with the [native rules](native_for) replacing eslint-plugin-svelte's, and
     /// their names.
     with_natives: Guarded<Vec<(Arc<ResolvedConfig>, Arc<ResolvedConfig>, Vec<Box<[u8]>>)>>,
+    /// The same for each config of files that aren't components: see [`Shared::with_natives_outside`].
+    with_natives_outside: Guarded<Vec<(Arc<ResolvedConfig>, Option<Arc<ResolvedConfig>>)>>,
     contexts: crate::svelte_context::Contexts,
     /// `bun lint --run-eslint-tests --svelte-plugin=<module>`: the eslint-plugin-svelte module to use where a config
     /// has none. The cases of rules that compile a component were recorded with its `svelte/compiler`.
@@ -129,7 +131,8 @@ impl Residual {
     /// get what only svelte-eslint-parser provides. The native rules run on the native program, which has types where
     /// the config asks for them.
     pub(crate) fn for_script(config: &ResolvedConfig) -> Option<Residual> {
-        Residual::with(config, false)
+        let with_types = config_with_types(config);
+        Residual::with(with_types.map_or(config, |it| &**it), false)
     }
 
     /// With `for_components`, the native rules that need types are included and the native eslint-plugin-svelte rules
@@ -208,6 +211,7 @@ impl Residual {
         let mut added = (turned_on.iter())
             .filter_map(|id| config.find_js_rule(id).flatten())
             .filter(|rule| of.as_ref().is_none_or(|it| !it.has(&rule.id)))
+            .filter(|rule| config.named_rule(&rule.id).is_none())
             .filter(|rule| !(for_components && native_for(config, rule).is_some()))
             .peekable();
         if added.peek().is_none() {
@@ -259,8 +263,58 @@ pub(crate) fn is_typed_by_comments(target: &Target, allows: bool) -> bool {
     let Ok(text) = crate::fs::read(&target.path) else {
         return false;
     };
+    let with_types = config_with_types(config).filter(|_| !is_component);
+    let config = with_types.unwrap_or(config);
     Residual::with_comment_rules(None, config, &text, (allows, is_component))
         .is_some_and(|it| it.is_typed)
+}
+
+/// The config of the `.svelte.js` and `.svelte.ts` files that `config` applies to and that aren't type checked here, if
+/// they get types: the one in which no native rule replaces eslint-plugin-svelte's. ESLint's parser creates a TypeScript
+/// program for the package's rules, whose libraries are globals too, and rejects a file that's in none.
+fn config_with_types(config: &ResolvedConfig) -> Option<&Arc<ResolvedConfig>> {
+    let package = config.package.as_ref()?;
+    config.language.wants_types.then_some(&package.config)
+}
+
+/// The config of the file `text`, which `config` applies to and which isn't a component: another one if the text may
+/// mention what a rule that's [left to the package](bun_lint::rule::Left) looks for.
+fn config_for_text<'c>(config: &'c Arc<ResolvedConfig>, text: &[u8]) -> &'c Arc<ResolvedConfig> {
+    // The code may spell it with an escape.
+    let has_escapes = || strings::contains_char(text, b'\\');
+    match &config.package {
+        Some(package)
+            if !package.mentions.is_empty() && (has_escapes() || mentions_any(package, text)) =>
+        {
+            &package.config_with_left
+        }
+        _ => config,
+    }
+}
+
+fn mentions_any(package: &Package, text: &[u8]) -> bool {
+    let mut mentions = package.mentions.iter();
+    mentions.any(|it| strings::contains(text, it.as_bytes()))
+}
+
+/// The config whose rules run on the file at `path`, which has the config `config` from
+/// [`Shared::config_outside_components`].
+pub(crate) fn config_for_file<'c>(
+    config: &'c Arc<ResolvedConfig>,
+    path: &[u8],
+) -> &'c Arc<ResolvedConfig> {
+    let is_checked_here = config.has_enabled(|it| it.triggers_type_check());
+    let with_types = config_with_types(config).filter(|_| !is_checked_here);
+    if let Some(with_types) = with_types.filter(|_| is_script(path, config)) {
+        return with_types;
+    }
+    match &config.package {
+        Some(package) if !package.mentions.is_empty() => match crate::fs::read(path) {
+            Ok(text) if mentions_any(package, &text) => &package.config_with_left,
+            _ => config,
+        },
+        _ => config,
+    }
 }
 
 /// True if a JavaScript plugin rule may read types from typescript-eslint's parser services when `config` has ESLint's
@@ -311,6 +365,15 @@ fn hosted_in(config: &ResolvedConfig) -> impl Iterator<Item = &ConfiguredJsRule>
 /// True if a rule that's on for the components of `config` [runs in the host](runs_in_host).
 pub(crate) fn has_hosted_rules(config: &ResolvedConfig) -> bool {
     hosted_in(config).next().is_some()
+}
+
+/// True if `rule` of `plugin`, which is loaded from the eslint-plugin-svelte package, is the package's own rule, and not
+/// one that the config has put in its place. Modules export the package's rules, unless it's a bundle.
+fn is_own_rule(plugin: &js_plugin::Plugin, rule: &js_plugin::Rule) -> bool {
+    match rule.module() {
+        Some(module) => is_svelte_plugin_module(&module),
+        None => plugin.rules.iter().all(|it| it.module().is_none()),
+    }
 }
 
 /// The native rule that replaces `rule` on natively linted components, if `rule` is an eslint-plugin-svelte rule with a
@@ -401,6 +464,14 @@ pub(crate) fn is_svelte_plugin_module(path: &[u8]) -> bool {
     package.is_some_and(|it| it.starts_with(b"/node_modules/eslint-plugin-svelte/"))
 }
 
+/// The directory of the eslint-plugin-svelte package that the module at `path` is part of.
+fn directory_of_svelte_plugin(path: &[u8]) -> Option<Vec<u8>> {
+    let path = paths::from_native(path);
+    let at = strings::last_index_of(&path, b"/node_modules/eslint-plugin-svelte/")?;
+    let directory = path.get(..at + b"/node_modules/eslint-plugin-svelte".len())?;
+    Some(directory.to_vec())
+}
+
 /// The eslint-plugin-svelte rules that read types from typescript-eslint's parser services.
 const TYPED: &[&str] = &[
     "no-unused-props",
@@ -435,37 +506,100 @@ impl Shared {
         if let Some(found) = all.iter().find(|it| Arc::ptr_eq(&it.0, base)) {
             return (Arc::clone(&found.1), found.2.clone());
         }
-        let answered: Vec<(Arc<js_plugin::Rule>, &'static RuleEntry)> = (base.js_rules.iter())
-            .filter_map(|it| {
-                let rule = &it.configured.rule;
-                Some((Arc::clone(rule), native_for(base, rule)?))
-            })
-            .collect();
-        let is_answered =
-            |rule: &Arc<js_plugin::Rule>| answered.iter().any(|it| Arc::ptr_eq(&it.0, rule));
-        let unconfigured: Vec<(Arc<js_plugin::Rule>, &'static RuleEntry)> =
-            (base.js_plugins.iter())
-                .flat_map(|plugin| plugin.rules.iter())
-                .filter(|rule| !is_answered(rule))
-                .filter_map(|rule| Some((Arc::clone(rule), native_for(base, rule)?)))
-                .collect();
-        let config = match answered.is_empty() && unconfigured.is_empty() {
-            true => Arc::clone(base),
-            false => {
-                let mut config = (**base).clone();
-                for (rule, entry) in &answered {
-                    config.answer_for(rule, entry);
-                }
-                for (rule, entry) in &unconfigured {
-                    config.answer_for_unconfigured(rule.id[..].into(), entry);
-                }
-                Arc::new(config)
-            }
+        let (config, names) = match answered(base, &|rule| native_for(base, rule)) {
+            Some((config, names)) => (Arc::new(config), names),
+            None => (Arc::clone(base), Vec::new()),
         };
-        let mut names: Vec<Box<[u8]>> = answered.iter().map(|it| it.0.id.clone()).collect();
-        sort::sort_unstable(&mut names);
         all.push((Arc::clone(base), Arc::clone(&config), names.clone()));
         (config, names)
+    }
+
+    /// The config of the file at `path`, or of a processor's block with that name, which isn't a component and has the
+    /// config `base`: with the [native rules](native_for) replacing eslint-plugin-svelte's. `None` if they don't, in
+    /// which case the package's rules run as any other plugin's do.
+    pub(crate) fn config_outside_components(
+        &self,
+        path: &[u8],
+        base: &Arc<ResolvedConfig>,
+        cwd: &[u8],
+    ) -> Option<Arc<ResolvedConfig>> {
+        if path.ends_with(b".svelte")
+            || base.route_without_processor(path) != Route::Native
+            || base.package.is_some()
+        {
+            return None;
+        }
+        let config = self.with_natives_outside(base)?;
+        // svelte-eslint-parser fails if it can't read the Svelte config, and every rule does if its routes are no string.
+        let svelte_config = match is_script(path, base) {
+            true => (self.contexts)
+                .svelte_config(path, &base.language.parser_options, cwd)
+                .ok()?,
+            false => Arc::new(Json::Null),
+        };
+        let fails = (self.contexts).has_kit_routes_error(path, base, &svelte_config, cwd);
+        (!fails).then_some(config)
+    }
+
+    /// `base`, a config of files that aren't components, with the [native rules](native_for) replacing the
+    /// eslint-plugin-svelte rules they port. The rules decide per file whether they run, as the package's do. If one of
+    /// them isn't equal to the package's on every file, the config has [another](ResolvedConfig::package) for
+    /// the rest. `None` if no rule is replaced: the package's version isn't one that the ports [are equal
+    /// to](bun_lint_svelte::VERSIONS), or the config isn't an `eslint.config.js` of ESLint 9 or later.
+    fn with_natives_outside(&self, base: &Arc<ResolvedConfig>) -> Option<Arc<ResolvedConfig>> {
+        let mut all = self.with_natives_outside.lock();
+        if let Some(found) = all.iter().find(|it| Arc::ptr_eq(&it.0, base)) {
+            return found.1.clone();
+        }
+        let made = self.make_natives_outside(base).map(Arc::new);
+        all.push((Arc::clone(base), made.clone()));
+        made
+    }
+
+    fn make_natives_outside(&self, base: &Arc<ResolvedConfig>) -> Option<ResolvedConfig> {
+        // `no-inner-declarations` is the installed ESLint's, and 8's is another rule.
+        if base.flavor != ConfigFlavor::Eslint || base.language.eslint_major < 9 {
+            return None;
+        }
+        let mut ports: Vec<Port> = Vec::new();
+        for plugin in &base.js_plugins {
+            let directory = plugin
+                .module
+                .as_deref()
+                .and_then(directory_of_svelte_plugin);
+            let version = directory.and_then(|it| self.contexts.version_of_package(&it));
+            let Some(version) = version.filter(|it| bun_lint_svelte::VERSIONS.contains(*it)) else {
+                continue;
+            };
+            let own = plugin.rules.iter().filter(|it| is_own_rule(plugin, it));
+            ports.extend(own.filter_map(|rule| {
+                Some(Port {
+                    rule: Arc::clone(rule),
+                    entry: native_for(base, rule)?,
+                    version,
+                })
+            }));
+        }
+        let port_of =
+            |rule: &Arc<js_plugin::Rule>| ports.iter().find(|it| Arc::ptr_eq(&it.rule, rule));
+        let (mut config, _) = answered(base, &|rule| Some(port_of(rule)?.entry))?;
+        let is_left = |it: &Port| {
+            let left = it.entry.meta.left_to_package;
+            let reads_types = base.language.wants_types && it.entry.meta.runs_where_types_are();
+            left.filter(|left| reads_types || !left.equal_to.contains(it.version))
+        };
+        let mentions: Vec<&'static str> = (ports.iter())
+            .filter_map(|it| Some(is_left(it)?.mentions))
+            .collect();
+        let is_replaced = |it: &&Port| is_left(it).is_none();
+        let others = answered(base, &|rule| Some(port_of(rule).filter(is_replaced)?.entry));
+        config.package = Some(Arc::new(Package {
+            config: Arc::clone(base),
+            config_with_left: others.map_or_else(|| Arc::clone(base), |it| Arc::new(it.0)),
+            mentions,
+        }));
+        // The package's schemas have accepted the options.
+        (config.error == base.error).then_some(config)
     }
 
     /// [`Residual::of`] for the components that `config` applies to.
@@ -504,7 +638,15 @@ impl Shared {
         if let Some(found) = scripts.iter().find(|it| Arc::ptr_eq(&it.0, base)) {
             return Some(Arc::clone(&found.1));
         }
-        let config = Arc::new(with_globals(base, &RUNES));
+        let mut config = with_globals(base, &RUNES);
+        config.package = config.package.map(|it| {
+            Arc::new(Package {
+                config: Arc::new(with_globals(&it.config, &RUNES)),
+                config_with_left: Arc::new(with_globals(&it.config_with_left, &RUNES)),
+                mentions: it.mentions.clone(),
+            })
+        });
+        let config = Arc::new(config);
         scripts.push((Arc::clone(base), Arc::clone(&config)));
         Some(config)
     }
@@ -543,6 +685,48 @@ impl Shared {
         });
         config
     }
+}
+
+/// An eslint-plugin-svelte rule with its native port, and the package's version.
+struct Port {
+    rule: Arc<js_plugin::Rule>,
+    entry: &'static RuleEntry,
+    version: [u64; 3],
+}
+
+/// `base` with native rules replacing the JavaScript plugin rules that `native_of` has one for, and the names of the
+/// ones it configures. The ones it doesn't configure are included too, turned off, under every name a plugin gives them,
+/// so a comment can turn them on. `None` if there are none.
+fn answered(
+    base: &ResolvedConfig,
+    native_of: &dyn Fn(&Arc<js_plugin::Rule>) -> Option<&'static RuleEntry>,
+) -> Option<(ResolvedConfig, Vec<Box<[u8]>>)> {
+    let answered: Vec<(Arc<js_plugin::Rule>, &'static RuleEntry)> = (base.js_rules.iter())
+        .filter_map(|it| {
+            let rule = &it.configured.rule;
+            Some((Arc::clone(rule), native_of(rule)?))
+        })
+        .collect();
+    let is_answered =
+        |rule: &Arc<js_plugin::Rule>| answered.iter().any(|it| Arc::ptr_eq(&it.0, rule));
+    let unconfigured: Vec<(Arc<js_plugin::Rule>, &'static RuleEntry)> = (base.js_plugins.iter())
+        .flat_map(|plugin| plugin.rules.iter())
+        .filter(|rule| !is_answered(rule))
+        .filter_map(|rule| Some((Arc::clone(rule), native_of(rule)?)))
+        .collect();
+    if answered.is_empty() && unconfigured.is_empty() {
+        return None;
+    }
+    let mut config = base.clone();
+    for (rule, entry) in &answered {
+        config.answer_for(rule, entry);
+    }
+    for (rule, entry) in &unconfigured {
+        config.answer_for_unconfigured(rule.id[..].into(), entry);
+    }
+    let mut names: Vec<Box<[u8]>> = answered.iter().map(|it| it.0.id.clone()).collect();
+    sort::sort_unstable(&mut names);
+    Some((config, names))
 }
 
 /// `base` with `names` added as read-only globals, unless it already has them.
@@ -724,6 +908,44 @@ impl Context<'_, '_> {
         hosted_in(config).filter(is_run).collect()
     }
 
+    /// [`Linter::lint`](bun_lint::linter::Linter::lint) for any file. One that isn't a component gets what the native
+    /// `svelte/*` rules need to know about it, and another config if a rule is [left to the
+    /// package](bun_lint::rule::Left) there.
+    pub(crate) fn lint_parsed<'f>(
+        &self,
+        file: &'f File<'f>,
+        config: &ResolvedConfig,
+        options: &LintOptions,
+    ) -> LintResult {
+        let has_svelte_rules = || {
+            config
+                .configured()
+                .any(|it| it.entry.meta.plugin == Plugin::Svelte)
+        };
+        if file.svelte().is_some() || !config.has_named_rules || !has_svelte_rules() {
+            return self.linter.lint(file, config, options);
+        }
+        let contexts = &self.svelte.contexts;
+        file.set_svelte_context_of_script(contexts.context_of_script(
+            file.path(),
+            config,
+            self.cwd,
+        ));
+        let Some(package) = &config.package else {
+            return self.linter.lint(file, config, options);
+        };
+        let config = match file.mentions_any(&package.mentions) {
+            true => &package.config_with_left,
+            false => config,
+        };
+        let result = self.linter.lint(file, config, options);
+        // The package's rule words the error that its options throw differently.
+        match result.status {
+            LintStatus::Thrown(_) => self.linter.lint(file, &package.config, options),
+            _ => result,
+        }
+    }
+
     /// Same for the `.svelte.js` or `.svelte.ts` file `text`, with `config` from [`Shared::config_for_script`].
     fn script_residual(&self, config: &Arc<ResolvedConfig>, text: &[u8]) -> Option<Arc<Residual>> {
         let of = self.svelte.script_residual(config);
@@ -785,7 +1007,10 @@ impl Context<'_, '_> {
         config: &Arc<ResolvedConfig>,
         on_circular_fixes: &dyn Fn(&[u8]),
     ) -> Option<FileResult> {
-        let residual = (self.script_residual(config, &text)).filter(|_| {
+        let config_for = |text: &[u8]| {
+            config_with_types(config).unwrap_or_else(|| config_for_text(config, text))
+        };
+        let residual = (self.script_residual(config_for(&text), &text)).filter(|_| {
             loaded.for_eslint.is_some() && loaded.routes(config, path) == Route::Native
         });
         let Some(first) = residual else {
@@ -807,9 +1032,16 @@ impl Context<'_, '_> {
             // A fix can change what the comments turn on. If it turns off something they turned on, ESLint leaves it
             // off.
             &mut |text, _| {
-                let residual = self.script_residual(config, text);
-                let residual = residual.as_ref().unwrap_or(&first);
-                self.verify_script_with(loaded, path, text, config, residual)
+                let verify = |config: &Arc<ResolvedConfig>| {
+                    let residual = self.script_residual(config, text);
+                    let residual = residual.as_ref().unwrap_or(&first);
+                    self.verify_script_with(loaded, path, text, config, residual)
+                };
+                let result = verify(config_for(text));
+                match (&result.status, &config.package) {
+                    (LintStatus::Thrown(_), Some(package)) => verify(&package.config),
+                    _ => result,
+                }
             },
         ))
     }

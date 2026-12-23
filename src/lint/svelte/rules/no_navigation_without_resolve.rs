@@ -4,7 +4,7 @@ use bun_core::strings;
 use bun_lint::ast::svelte::variables::DefNode;
 use bun_lint::ast::svelte::{Role, SvelteKind, SvelteNode, SvelteTag};
 use bun_lint::prelude::*;
-use bun_lint::rule::Plugin;
+use bun_lint::rule::{Left, Plugin, Versions};
 use bun_lint::types::{Type, TypeFlags};
 use bun_lint::utils::eslint_utils::{ReferenceKind, ReferenceTracker, TraceMap};
 use smallvec::{SmallVec, smallvec};
@@ -284,7 +284,9 @@ impl NoNavigationWithoutResolve {
 /// distinguishes it from types it only includes, such as `Pathname`. With `nullish`, `null` and `undefined` are allowed
 /// and removed from the type.
 fn is_allowed_type(mut ty: Type<'_>, nullish: bool) -> bool {
-    let Some(types) = ty.file().types() else {
+    // On a file with types that isn't a component, the package's rule runs if the config asks for them.
+    let is_component = ty.file().svelte().is_some();
+    let Some(types) = ty.file().types().filter(|_| is_component) else {
         return false;
     };
     if nullish {
@@ -460,7 +462,15 @@ impl Rule for NoNavigationWithoutResolve {
         Kind::Suggestion,
     )
     .recommended()
-    .uses_types();
+    .uses_types()
+    .left_to_package(Left {
+        mentions: "$app/navigation",
+        // 3.24 follows members, such as `goto(paths.home)`.
+        equal_to: Versions {
+            before: [3, 24, 0],
+            ..crate::VERSIONS
+        },
+    });
     const ON: On = On::new()
         .svelte_nodes(&[SvelteTag::Attribute, SvelteTag::ShorthandAttribute])
         .finish();
@@ -485,7 +495,8 @@ impl Rule for NoNavigationWithoutResolve {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<State> {
-        if file.svelte().is_none() || !should_run(file, CONDITIONS) {
+        let can_report = file.svelte().is_some() || file.mentions("$app/navigation");
+        if !can_report || !should_run(file, CONDITIONS) {
             return None;
         }
         let mut resolves = Vec::new();

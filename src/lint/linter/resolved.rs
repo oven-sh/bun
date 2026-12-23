@@ -215,6 +215,19 @@ pub(crate) fn find_js_rule<'p>(
     }
 }
 
+/// What a config in which native rules replace eslint-plugin-svelte's has for the files on which the package's rules
+/// run.
+#[derive(Clone)]
+pub struct Package {
+    /// The config in which none of them is replaced.
+    pub config: Arc<ResolvedConfig>,
+    /// The config of the files that mention one of `mentions`, in which only the rules that are never
+    /// [left](crate::rule::Left) to the package are replaced.
+    pub config_with_left: Arc<ResolvedConfig>,
+    /// [`Left::mentions`](crate::rule::Left::mentions)
+    pub mentions: Vec<&'static str>,
+}
+
 /// State shared by every file that uses a config.
 #[derive(Clone)]
 pub(super) struct Prepared {
@@ -299,6 +312,8 @@ pub struct ResolvedConfig {
     pub foreign_plugins: Vec<Box<[u8]>>,
     /// An `eslint.config.js`'s plugins as `--print-config` prints them (`prefix:name@version`), without ESLint's own.
     pub printed_plugins: Vec<Box<[u8]>>,
+    /// Set if native rules replace eslint-plugin-svelte's here and the files aren't components.
+    pub package: Option<Arc<Package>>,
     /// Tells whether any enabled rule is skipped for this file. If so, we can't know that an `eslint-disable` without
     /// rule names is unused.
     pub skipped: Skipped,

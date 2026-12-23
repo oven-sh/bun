@@ -451,6 +451,31 @@ pub enum When {
     Last,
 }
 
+/// Versions of a package: `major.minor.patch`.
+#[derive(Copy, Clone, Debug)]
+pub struct Versions {
+    pub from: [u64; 3],
+    pub before: [u64; 3],
+}
+
+impl Versions {
+    pub fn contains(&self, version: [u64; 3]) -> bool {
+        self.from <= version && version < self.before
+    }
+}
+
+/// The files that aren't Svelte components, such as `a.ts` and `a.svelte.ts`, on which eslint-plugin-svelte's rule runs
+/// instead of its port: the ones where the package's rule can report and may read types, or isn't of a version the port
+/// is equal to. On the others the port runs, and reports nothing where the package's rule can't.
+#[derive(Copy, Clone, Debug)]
+pub struct Left {
+    /// The package's rule only reports in a file that [mentions](crate::ast::File::mentions) this.
+    pub mentions: &'static str,
+    /// The versions of the package whose rule reports what the port does, in a file without types that isn't a
+    /// component.
+    pub equal_to: Versions,
+}
+
 /// ESLint's `meta`.
 #[derive(Copy, Clone, Debug)]
 pub struct Meta {
@@ -477,6 +502,8 @@ pub struct Meta {
     /// The rule only replaces a package's rule for some files. For the others it calls `File::hand_back`, and the
     /// package's rule runs.
     pub hands_back: bool,
+    /// [`Meta::left_to_package`]
+    pub left_to_package: Option<Left>,
     /// Upstream sets `fixable`, but the rule never attaches a fix. `--rules` and the docs don't list it as fixable.
     pub never_fixes: bool,
     /// [`Meta::hints`]
@@ -506,6 +533,7 @@ impl Meta {
             feeds_processor: false,
             follows_oxlint: false,
             hands_back: false,
+            left_to_package: None,
             never_fixes: false,
             has_hints: false,
             languages: &[],
@@ -582,9 +610,11 @@ impl Meta {
         matches!(self.types, TypeUse::Required)
     }
 
-    /// True if enabling this rule gets a file type checked, provided the file's config asks for types.
+    /// True if enabling this rule gets a file that isn't a component type checked, provided the file's config asks for
+    /// types. A rule that [runs where types are](Meta::runs_where_types_are) only uses them on a component: see
+    /// [`Left`].
     pub const fn triggers_type_check(&self) -> bool {
-        matches!(self.types, TypeUse::Required | TypeUse::Optional)
+        matches!(self.types, TypeUse::Required | TypeUse::Optional) && !self.runs_where_types_are()
     }
 
     /// True for an eslint-plugin-svelte rule that [uses types](Meta::uses_types). On a component whose config creates a
@@ -612,6 +642,12 @@ impl Meta {
 
     pub const fn hands_back(mut self) -> Meta {
         self.hands_back = true;
+        self
+    }
+
+    /// In a file that isn't a component, eslint-plugin-svelte's rule can report what its port doesn't. See [`Left`].
+    pub const fn left_to_package(mut self, left: Left) -> Meta {
+        self.left_to_package = Some(left);
         self
     }
 

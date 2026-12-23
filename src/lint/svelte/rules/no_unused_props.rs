@@ -2,7 +2,7 @@ use crate::conditions::{Condition, should_run};
 use bun_lint::ast::svelte::shared::{IgnoreWarning, IgnoreWarnings};
 use bun_lint::ast::svelte::{RUNES, SVELTE_GLOBALS, SvelteTag};
 use bun_lint::prelude::*;
-use bun_lint::rule::Plugin;
+use bun_lint::rule::{Left, Plugin};
 use bun_lint::types::{ObjectFlags, TsSymbol, Type, TypeFlags};
 use rustc_hash::FxHashSet;
 
@@ -336,7 +336,11 @@ fn declared_names<'a>(props: List<'a, PatProp<'a>>) -> Option<(Vec<&'a [u8]>, Ve
 impl Rule for NoUnusedProps {
     const META: Meta = Meta::plugin(Plugin::Svelte, "no-unused-props", Kind::Suggestion)
         .recommended()
-        .uses_types();
+        .uses_types()
+        .left_to_package(Left {
+            mentions: "$props",
+            equal_to: crate::VERSIONS,
+        });
     const ON: On = On::new().var_decls().finish();
     type State<'a> = State;
 

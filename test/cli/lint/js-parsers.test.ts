@@ -5325,6 +5325,384 @@ function probed(raw: string): Probed {
   return JSON.parse(messages.find((it: { ruleId: string }) => it.ruleId === "probe/component").message);
 }
 
+// Files that aren't components, linted with eslint-plugin-svelte as `svelte` and as `sv`, whose configs turn its rules on
+// for every file. A native rule's JavaScript throws, except for the ones in `more`. `version` is the package's.
+function outsideComponents(
+  texts: Record<string, string>,
+  rules: Record<string, unknown>,
+  more = "",
+  version = "3.23.1",
+) {
+  return {
+    ...svelteParser,
+    ...typescriptParser,
+    ...sveltePorts(more),
+    "node_modules/eslint-plugin-svelte/package.json": JSON.stringify({
+      name: "eslint-plugin-svelte",
+      version,
+      main: "index.js",
+    }),
+    "package.json": JSON.stringify({ name: "app", devDependencies: { "@sveltejs/kit": "^2.5.0" } }),
+    "eslint.config.mjs": `
+      import parser from "svelte-eslint-parser";
+      import svelte from "eslint-plugin-svelte";
+      import * as ts from "@typescript-eslint/parser";
+      export default [
+        {
+          plugins: { svelte, sv: svelte },
+          linterOptions: { reportUnusedDisableDirectives: "error" },
+          rules: ${JSON.stringify(rules)},
+        },
+        { files: ["**/*.ts"], languageOptions: { parser: ts } },
+        { files: ["**/*.svelte.ts", "**/*.svelte.js"], languageOptions: { parser, parserOptions: { parser: ts } } },
+      ];`,
+    ...texts,
+  };
+}
+
+// Reports that it runs, on each file.
+const runsInJavaScript = `{
+  meta: { schema: [{ type: "object" }] },
+  create: ({ report }) => ({ Program: node => report({ node, message: "in JavaScript" }) }),
+}`;
+
+const everyPort = {
+  ...Object.fromEntries(
+    [
+      "comment-directive",
+      "infinite-reactive-loop",
+      "no-at-debug-tags",
+      "no-at-html-tags",
+      "no-dom-manipulating",
+      "no-dupe-else-if-blocks",
+      "no-dupe-on-directives",
+      "no-dupe-style-properties",
+      "no-dupe-use-directives",
+      "no-export-load-in-svelte-module-in-kit-pages",
+      "no-immutable-reactive-statements",
+      "no-inspect",
+      "no-navigation-without-resolve",
+      "no-not-function-handler",
+      "no-object-in-text-mustaches",
+      "no-raw-special-elements",
+      "no-reactive-functions",
+      "no-reactive-literals",
+      "no-reactive-reassign",
+      "no-shorthand-style-property-overrides",
+      "no-store-async",
+      "no-svelte-internal",
+      "no-unknown-style-directive-property",
+      "no-unnecessary-state-wrap",
+      "no-unused-props",
+      "no-unused-svelte-ignore",
+      "no-useless-children-snippet",
+      "no-useless-mustaches",
+      "prefer-svelte-reactivity",
+      "prefer-writable-derived",
+      "require-each-key",
+      "require-event-dispatcher-types",
+      "require-store-reactive-access",
+      "system",
+      "valid-each-key",
+      "valid-prop-names-in-kit-pages",
+    ].map(it => [`svelte/${it}`, "error"]),
+  ),
+  "svelte/no-inner-declarations": ["error", "both"],
+};
+
+// The rules that `sveltePorts` leaves out.
+const otherPorts = `"no-navigation-without-resolve": here("no-navigation-without-resolve", [{ type: "object" }]),
+      "no-unused-props": here("no-unused-props"), "require-store-reactive-access": here("require-store-reactive-access"),`;
+
+const navigating = `import { goto } from "$app/navigation";
+import { resolve } from "$app/paths";
+const paths = { home: resolve("/") };
+goto(paths.home);
+`;
+
+// What ESLint 10.16.0 with svelte-eslint-parser 1.13.0, svelte 5.60.2 and eslint-plugin-svelte 3.23.1 reports on each.
+describe.concurrent("eslint-plugin-svelte's native rules on files that aren't components", () => {
+  const plain = `import { goto, pushState } from "$app/navigation";
+import { resolve } from "$app/paths";
+import { readable } from "svelte/store";
+import { x } from "svelte/internal";
+export const paths = { home: resolve("/") };
+goto(resolve("/")); goto("/a"); goto(paths.home); pushState("", {}); pushState("/b", {});
+export const store = readable(x, async () => {});
+if (x) { function inner() {} var local = new Map(); local.set(1, 2); }
+export const $inspect = x, $props = x;
+$inspect(paths); $: $props();
+// eslint-disable-next-line svelte/no-store-async
+readable(1, async () => {});
+// eslint-disable-next-line svelte/no-store-async
+readable(1, () => {});
+`;
+  const inPlain = [
+    "4:1-4:37 2 svelte/no-svelte-internal Using svelte/internal is prohibited. This will be removed in Svelte 6.",
+    "6:26-6:30 2 svelte/no-navigation-without-resolve Unexpected goto() call without resolve().",
+    "6:38-6:48 2 svelte/no-navigation-without-resolve Unexpected goto() call without resolve().",
+    "6:80-6:84 2 svelte/no-navigation-without-resolve Unexpected pushState() call without resolve().",
+    "7:34-7:39 2 svelte/no-store-async Do not pass async functions to svelte stores.",
+    "8:30-8:52 2 svelte/no-inner-declarations Move variable declaration to program root.",
+    "13:1 2 null Unused eslint-disable directive (no problems were reported from 'svelte/no-store-async').",
+    "12:13-12:18 2 svelte/no-store-async Do not pass async functions to svelte stores. [suppressed]",
+  ];
+  const module = `import { SvelteSet } from "svelte/reactivity";
+export const map = new Map();
+const url = new URL("https://a.b"); url.host = "c";
+const date = new Date(); date.setDate(1);
+let wrapped = $state(new SvelteSet());
+let size = $state(0);
+$effect(() => { size = wrapped.size; });
+$inspect(size);
+// eslint-disable-next-line svelte/prefer-svelte-reactivity
+const quiet = new Set(); quiet.clear();
+const { a } = $props();
+`;
+  const inModule = [
+    "2:20-2:29 2 svelte/prefer-svelte-reactivity Found a mutable instance of the built-in Map class. Use SvelteMap instead.",
+    "4:14-4:24 2 svelte/prefer-svelte-reactivity Found a mutable instance of the built-in Date class. Use SvelteDate instead.",
+    "5:22-5:37 2 svelte/no-unnecessary-state-wrap SvelteSet is already reactive, $state wrapping is unnecessary.",
+    "6:5-6:21 2 svelte/prefer-writable-derived Prefer using writable $derived instead of $state and $effect",
+    "8:1-8:9 2 svelte/no-inspect Do not use $inspect directive",
+    "10:15-10:24 2 svelte/prefer-svelte-reactivity Found a mutable instance of the built-in Set class. Use SvelteSet instead. [suppressed]",
+  ];
+  // The rules about markup, `$:` and routes stay silent on all of them, and so do the rules about runes on the first two.
+  test.each([
+    ["a.ts", plain, inPlain],
+    ["a.js", plain, inPlain],
+    ["a.svelte.ts", module, inModule],
+    ["a.svelte.js", module, inModule],
+  ])(
+    "report on %s without its JavaScript",
+    async (name, text, expected) => {
+      const files = outsideComponents({ [name]: text }, everyPort, otherPorts);
+      const result = await lint(files, ["-f", "json", name]);
+      expect(places(result.raw)).toEqual(expected);
+      expect(result.exitCode).toBe(1);
+    },
+    timeout,
+  );
+
+  test(
+    "run as a comment configures them, under any plugin name",
+    async () => {
+      const text = `/* eslint svelte/no-navigation-without-resolve: ["error", { "ignoreGoto": true }], sv/no-svelte-internal: "warn", svelte/no-svelte-internal: "off" */
+import { goto, pushState } from "$app/navigation";
+import "svelte/internal";
+goto("/a"); pushState("/b", {});
+`;
+      const files = outsideComponents({ "a.ts": text }, { "svelte/no-svelte-internal": "error" }, otherPorts);
+      const result = await lint(files, ["-f", "json", "a.ts"]);
+      expect(places(result.raw)).toEqual([
+        "3:1-3:26 1 sv/no-svelte-internal Using svelte/internal is prohibited. This will be removed in Svelte 6.",
+        "4:23-4:27 2 svelte/no-navigation-without-resolve Unexpected pushState() call without resolve().",
+      ]);
+      expect(result.exitCode).toBe(1);
+    },
+    timeout,
+  );
+
+  test(
+    "reject a comment's options like the package's",
+    async () => {
+      const text = `/* eslint svelte/no-inner-declarations: ["error", "neither"] */
+import "svelte/internal";
+`;
+      const files = outsideComponents({ "a.ts": text }, everyPort, otherPorts);
+      const result = await lint(files, ["-f", "json", "a.ts"]);
+      expect(places(result.raw)).toEqual([
+        `1:1-1:64 2 svelte/no-inner-declarations Inline configuration for rule "svelte/no-inner-declarations" is invalid:\n\tValue "neither" should be equal to one of the allowed values.\n`,
+        "2:1-2:26 2 svelte/no-svelte-internal Using svelte/internal is prohibited. This will be removed in Svelte 6.",
+      ]);
+      expect(result.exitCode).toBe(1);
+    },
+    timeout,
+  );
+
+  // 3.24 allows `goto(paths.home)`, which 3.23.1 reports, as the native rule does.
+  test.each([
+    ["3.23.1", "4:6-4:16 2 svelte/no-navigation-without-resolve Unexpected goto() call without resolve()."],
+    ["3.24.1", "1:1-5:1 2 svelte/no-navigation-without-resolve in JavaScript"],
+  ])(
+    "leave svelte/no-navigation-without-resolve to the package's from 3.24 on, where it can report: %s",
+    async (version, expected) => {
+      const texts = { "a.ts": navigating, "b.ts": "export const a = 1;\n" };
+      const rules = { "svelte/no-navigation-without-resolve": "error", "svelte/no-svelte-internal": "error" };
+      const more = `"no-navigation-without-resolve": ${runsInJavaScript},`;
+      const result = await lint(outsideComponents(texts, rules, more, version), ["-f", "json", "a.ts", "b.ts"]);
+      const [, second] = JSON.parse(result.raw);
+      expect({ first: places(result.raw), second: second.messages }).toEqual({ first: [expected], second: [] });
+      expect(result.exitCode).toBe(1);
+    },
+    timeout,
+  );
+
+  test.each([
+    ["3.22.0", "10.0.0"],
+    ["3.23.0", "10.0.0"],
+    ["3.25.0", "10.0.0"],
+    ["4.0.0", "10.0.0"],
+    ["3.23.1", "8.57.1"],
+  ])(
+    "leave everything to a package whose rules may differ: %s with ESLint %s",
+    async (version, eslint) => {
+      const more = `"no-svelte-internal": ${runsInJavaScript}, "no-at-html-tags": ${runsInJavaScript},`;
+      const rules = { "svelte/no-svelte-internal": "error", "svelte/no-at-html-tags": "error" };
+      const files = {
+        ...outsideComponents({ "a.ts": 'import "svelte/internal";\n' }, rules, more, version),
+        "node_modules/eslint/package.json": JSON.stringify({ name: "eslint", version: eslint, main: "index.js" }),
+      };
+      const result = await lint(files, ["-f", "json", "a.ts"]);
+      expect(places(result.raw)).toEqual([
+        "1:1-2:1 2 svelte/no-svelte-internal in JavaScript",
+        "1:1-2:1 2 svelte/no-at-html-tags in JavaScript",
+      ]);
+      expect(result.exitCode).toBe(1);
+    },
+    timeout,
+  );
+
+  test(
+    "leave a rule that reads types to the package's, on a file with types",
+    async () => {
+      const more = `"no-navigation-without-resolve": ${runsInJavaScript},`;
+      const files = outsideComponents(
+        { "a.ts": navigating },
+        { "svelte/no-navigation-without-resolve": "error" },
+        more,
+      );
+      files["eslint.config.mjs"] = files["eslint.config.mjs"].replace(
+        "languageOptions: { parser: ts } }",
+        "languageOptions: { parser: ts, parserOptions: { projectService: true } } }",
+      );
+      const result = await lint(files, ["-f", "json", "a.ts"]);
+      expect(places(result.raw)).toEqual(["1:1-5:1 2 svelte/no-navigation-without-resolve in JavaScript"]);
+      expect(result.exitCode).toBe(1);
+    },
+    timeout,
+  );
+
+  // ESLint's parser creates a TypeScript program for it, whose libraries decide which globals the rules find.
+  test(
+    "leave a Svelte module that gets types to the package's rules in ESLint",
+    async () => {
+      const inEslint = `{ create: ({ report }) => ({ Line: () => report({ line: 1, message: "in ESLint" }) }) }`;
+      const files = {
+        ...outsideComponents(
+          { "a.svelte.ts": "export const map = new Map();\n" },
+          { "svelte/prefer-svelte-reactivity": "error" },
+          `"prefer-svelte-reactivity": ${inEslint},`,
+        ),
+        "node_modules/svelte-eslint-parser/index.js": `
+          module.exports = { meta: { name: "svelte-eslint-parser", version: "1.9.0" }, parseForESLint: text => ({ ast: { lines: text.split("\\n") } }) };`,
+      };
+      // The fake `eslint` reads one object.
+      files["eslint.config.mjs"] = `
+        import parser from "svelte-eslint-parser";
+        import svelte from "eslint-plugin-svelte";
+        export default [{
+          files: ["**/*.svelte.ts"],
+          languageOptions: { parser, parserOptions: { projectService: true } },
+          plugins: { svelte },
+          rules: { "svelte/prefer-svelte-reactivity": "error" },
+        }];`;
+      const result = await lint(files, ["-f", "json", "a.svelte.ts"]);
+      expect(summary(result.raw)).toBe("a.svelte.ts: 1:1 svelte/prefer-svelte-reactivity in ESLint");
+      expect(result.exitCode).toBe(1);
+    },
+    timeout,
+  );
+
+  test(
+    "leave the error for a pattern that isn't valid to the package's rule",
+    async () => {
+      const rules = { "svelte/no-unknown-style-directive-property": ["error", { ignoreProperties: ["/(/"] }] };
+      const result = await lint(outsideComponents({ "a.ts": "export const a = 1;\n" }, rules), ["-f", "json", "a.ts"]);
+      expect(result.stderr).toContain("no-unknown-style-directive-property ran in ESLint");
+      expect(result.exitCode).toBe(2);
+    },
+    timeout,
+  );
+
+  test(
+    "run on what a processor finds in a file",
+    async () => {
+      const text = 'import "svelte/internal";\n';
+      const files = outsideComponents({ "a.ts": text }, { "svelte/no-svelte-internal": "error" });
+      files["eslint.config.mjs"] = files["eslint.config.mjs"].replace(
+        "export default [",
+        `const whole = { preprocess: text => [text, { text, filename: "b.js" }], postprocess: found => found.flat() };
+      export default [{ files: ["a.ts"], plugins: { own: { processors: { whole } } }, processor: "own/whole" },`,
+      );
+      const result = await lint(files, ["-f", "json", "a.ts"]);
+      const reported =
+        "1:1-1:26 2 svelte/no-svelte-internal Using svelte/internal is prohibited. This will be removed in Svelte 6.";
+      expect(places(result.raw)).toEqual([reported, reported]);
+      expect(result.exitCode).toBe(1);
+    },
+    timeout,
+  );
+
+  test(
+    "don't replace a rule of another plugin with the same name",
+    async () => {
+      const rules = { "svelte/no-svelte-internal": "error", "sv/no-svelte-internal": "error" };
+      const files = outsideComponents({ "a.ts": 'import "svelte/internal";\n' }, rules);
+      files["eslint.config.mjs"] = files["eslint.config.mjs"].replace(
+        "plugins: { svelte, sv: svelte }",
+        `plugins: { svelte: { rules: { "no-svelte-internal": ${runsInJavaScript} } }, sv: svelte }`,
+      );
+      const result = await lint(files, ["-f", "json", "a.ts"]);
+      expect(places(result.raw)).toEqual([
+        "1:1-2:1 2 svelte/no-svelte-internal in JavaScript",
+        "1:1-1:26 2 sv/no-svelte-internal Using svelte/internal is prohibited. This will be removed in Svelte 6.",
+      ]);
+      expect(result.exitCode).toBe(1);
+    },
+    timeout,
+  );
+
+  test(
+    "stay silent without the Svelte or SvelteKit version they need",
+    async () => {
+      const rules = { "svelte/no-navigation-without-resolve": "error", "svelte/prefer-svelte-reactivity": "error" };
+      const files = {
+        ...outsideComponents(
+          { "a.ts": navigating, "b.svelte.ts": "export const map = new Map();\n" },
+          rules,
+          otherPorts,
+        ),
+        "node_modules/svelte/package.json": JSON.stringify({ name: "svelte", version: "4.2.19" }),
+        "package.json": JSON.stringify({ name: "app" }),
+      };
+      const result = await lint(files, ["-f", "json", "a.ts", "b.svelte.ts"]);
+      expect(summary(result.raw)).toBe("");
+      expect(result.exitCode).toBe(0);
+    },
+    timeout,
+  );
+
+  test(
+    "are native to --doctor, except for one that the package runs on some file",
+    async () => {
+      const rules = { "svelte/no-svelte-internal": "error", "svelte/no-navigation-without-resolve": "error" };
+      const counted = async (texts: Record<string, string>) => {
+        const files = outsideComponents(texts, rules, otherPorts, "3.24.1");
+        const { rules: listed } = JSON.parse((await lint(files, ["--doctor", "-f", "json", "src"])).raw);
+        return { native: listed.native, javascript: listed.javascript };
+      };
+      const native = ["svelte/no-navigation-without-resolve", "svelte/no-svelte-internal"];
+      expect(await counted({ "src/a.ts": "export const a = 1;\n" })).toEqual({ native, javascript: {} });
+      expect(await counted({ "src/a.ts": "export const a = 1;\n", "src/b.ts": navigating })).toEqual({
+        native,
+        javascript: { "eslint-plugin-svelte": ["svelte/no-navigation-without-resolve"] },
+      });
+    },
+    timeout,
+  );
+});
+
 describe.concurrent("eslint-plugin-svelte's native rules", () => {
   test(
     "replace the package's rules on a component, under any plugin name, and leave ESLint the rest",

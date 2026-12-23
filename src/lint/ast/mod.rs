@@ -286,6 +286,8 @@ pub struct File<'a> {
     pub(crate) svelte_has_rune: OnceCell<bool>,
     /// [`File::svelte_shared`]
     pub(crate) svelte_shared: Cell<Option<&'a svelte::shared::Shared>>,
+    /// [`File::svelte_context_of_script`]: boxed, because most files have none.
+    pub(crate) svelte_context_of_script: OnceCell<Box<svelte::SvelteContext>>,
     /// [`File::in_language`]
     parsed: Option<(&'a crate::languages::Parsed, crate::source::LineBreaks)>,
     language: &'a LanguageOptions,
@@ -368,6 +370,7 @@ impl<'a> File<'a> {
             svelte_variables: OnceCell::new(),
             svelte_has_rune: OnceCell::new(),
             svelte_shared: Cell::new(None),
+            svelte_context_of_script: OnceCell::new(),
             parsed: None,
             path,
         }

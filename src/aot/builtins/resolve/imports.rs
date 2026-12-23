@@ -7,7 +7,7 @@ use crate::builtins::table::{
 };
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Decl, Parent};
-use bun_sema::hir::{ExprId, ExprKind, Flags, ImportId};
+use bun_sema::hir::{ExprId, ExprKind, Flags, ImportId, MemberKey, PropKey};
 use bun_sema::import_sites::ImportSiteKind;
 use smallvec::SmallVec;
 
@@ -276,6 +276,38 @@ impl Resolver<'_, '_> {
         (table::entry(table::canonical_id(stub)).holder == Some(receiver)).then_some(receiver)
     }
 
+    /// The exports that only the namespace of "vitest" holds load chai, which no file has to name.
+    /// Such a site counts as `export *`, which hands on the functions that load by name.
+    pub(super) fn may_load_chai(&self, site: ImportSiteKind, module: RuntimeModule) -> bool {
+        if module != RuntimeModule::BunTestVitest {
+            return false;
+        }
+        let hir = self.input.hir;
+        let namespace = table::canonical_id(table::namespace_of(module));
+        let loads_chai = |name: Atom| {
+            let export = (self.input.names.get(name)).map(|it| table::find_export(namespace, it));
+            matches!(export, Some(ExportLookup::HeldByNamespace))
+        };
+        match site {
+            ImportSiteKind::ExportFrom(export) => {
+                (hir[export].items.iter()).any(|it| !hir[it].type_only && loads_chai(hir[it].local))
+            }
+            ImportSiteKind::Import(import) if hir[import].namespace.is_none() => {
+                (hir[import].named.iter())
+                    .any(|it| !hir[it].type_only && loads_chai(hir[it].imported))
+            }
+            // Even `typeof` reads the export.
+            ImportSiteKind::Import(_) | ImportSiteKind::ImportCall(_) => {
+                let expressions = (0..hir.exprs.len() as u32).map(ExprId);
+                (expressions.filter_map(|it| hir.member_key(it)))
+                    .any(|(_, key)| matches!(key, MemberKey::Name(name) if loads_chai(name)))
+                    || (hir.pat_props.iter())
+                        .any(|it| matches!(it.key, PropKey::Name(name) if loads_chai(name)))
+            }
+            _ => false,
+        }
+    }
+
     #[rustfmt::skip]
     pub(super) fn visit_import_sites(&mut self) {
         let input = self.input;
@@ -287,6 +319,9 @@ impl Resolver<'_, '_> {
                 continue;
             }
             match site {
+                _ if self.may_load_chai(site, module) => {
+                    self.expose(table::canonical_id(namespace));
+                }
                 ImportSiteKind::ImportCall(call) if self.is_import_awaited_at_once(call) => {}
                 ImportSiteKind::MockModule(mock) if self.may_take_original(mock) => {
                     self.expose(table::canonical_id(namespace));

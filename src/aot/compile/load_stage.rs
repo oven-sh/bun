@@ -1671,6 +1671,11 @@ mod tests {
             (r#"await vi.importActual("./helper.cjs");"#, PLAIN, false),
             (r#"await vi.importActual("node:module");"#, PLAIN, false),
             (r#"vi.resetModules();"#, PLAIN, false),
+            (r#"export { expect } from "vitest";"#, PLAIN, true),
+            (r#"export { assert } from "vitest";"#, PLAIN, false),
+            (r#"export { should as must } from "vitest";"#, PLAIN, false),
+            (r#"typeof (await import("vitest")).expect;"#, PLAIN, true),
+            (r#"typeof (await import("vitest")).assert;"#, PLAIN, false),
         ];
         let mut wrong = Vec::new();
         for (head, (helper, text), stays) in runs {

@@ -66,7 +66,16 @@ async function formatWithPrettier() {
     config === null
       ? createRequire(nodePath.join(cwd, "noop.js")).resolve("prettier/package.json")
       : nativePath(config, nodePath);
-  let ofFiles = usesConfig ? await prettier.resolveConfig(filepath, { config: configFile, editorconfig }) : null;
+  const failForEveryFile = error => {
+    if (looksAtStdin || printsStdin) throw error;
+    return INVALID + messageOf(error);
+  };
+  let ofFiles = null;
+  try {
+    if (usesConfig) ofFiles = await prettier.resolveConfig(filepath, { config: configFile, editorconfig });
+  } catch (error) {
+    return failForEveryFile(error);
+  }
   if (config === null && Object.keys(ofFiles ?? {}).length === 0) ofFiles = null;
   let options = { ...ofFiles, ...flags };
   if (precedence === "file-override") options = { ...flags, ...ofFiles };
@@ -93,6 +102,12 @@ async function formatWithPrettier() {
     const name = String(error?.constructor?.name);
     if (name.startsWith("UndefinedParserError")) return NO_PARSER;
     if (name.startsWith("ConfigError")) return INVALID + error.message;
+    try {
+      // Without a text, Prettier only loads the plugins.
+      if (!error?.loc) await prettier.format("", options);
+    } catch {
+      return failForEveryFile(error);
+    }
     throw error;
   }
 }

@@ -6101,6 +6101,8 @@ ${packages["node_modules/prettier/index.cjs"]}`;
         [unknown, ["--check"], [`a.md: ${noParser}`, `b.md: ${noParser}`], 0],
         [throws("ConfigError$1", "A."), [], ["A."], 2],
         [invalid, [], ["Invalid a value. B."], 2],
+        [`() => ""; exports.resolveConfig = ${throws("A", "B.")}`, [], ["B."], 2],
+        ['text => { if (text) throw "A."; }', [], ["a.md: A.", "b.md: A."], 2],
         [
           '() => { throw Object.assign(new Error("Invalid a value."), { loc: {} }); }',
           ["a.md"],
@@ -6364,6 +6366,18 @@ module.exports = {
         async () => {
           const result = await format(project, ["--config=/dev/null", "--plugin=tools/up.cjs", "-l", "a.up"]);
           expect(result).toMatchObject({ stdout: "a.up", exitCode: 1 });
+        },
+        longer,
+      );
+
+      test(
+        "says once that a plugin can't be loaded",
+        async () => {
+          const files = { ...project, ...lists("./tools/up.cjs"), "tools/up.cjs": 'throw new Error("A.");' };
+          const before = (dir: string) => writeFileSync(join(dir, "a.png"), Buffer.from([0xff]));
+          const result = await format(files, [], { before });
+          expect(result.stderr.match(/^error: .*/gm)).toEqual(["error: A."]);
+          expect(result.exitCode).toBe(2);
         },
         longer,
       );

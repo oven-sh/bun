@@ -30,7 +30,7 @@ pub enum Unformatted {
     NotUtf8,
     /// Prettier's `UndefinedParserError`, except with `looksAtStdin`.
     NoParser,
-    /// The `error.message` of an error in the options, at which Prettier's CLI stops.
+    /// The `error.message` of an error in the options, the config or a plugin, at which Prettier's CLI stops.
     Invalid(Vec<u8>),
     /// With `debugCheck`: formatting the output changes it.
     Unstable,

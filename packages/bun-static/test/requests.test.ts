@@ -170,6 +170,11 @@ const PROGRAMS: Record<string, Files> = {
     "app.mjs": `import { type } from "os"; console.log(type());`,
     "node_modules/patcher/index.js": `require("os").type = () => "patched";`,
   },
+  "also in the modules that have no prefix": {
+    "main.mjs": `import "patcher"; await import("./app.mjs");`,
+    "app.mjs": `import { createWebSocketStream } from "ws"; import { stream } from "undici"; console.log(createWebSocketStream(), stream());`,
+    "node_modules/patcher/index.js": `require("ws").createWebSocketStream = () => "ws"; require("undici").stream = () => "undici";`,
+  },
   "a namespace that exports a function of CommonJS is its receiver": {
     "main.mjs": `import "app/index.mjs";`,
     "node_modules/app/index.mjs": `import * as all from "./all.mjs"; import { kind } from "./lib.cjs"; console.log(all.read(), kind?.());`,

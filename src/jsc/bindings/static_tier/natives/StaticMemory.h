@@ -5,6 +5,13 @@ namespace Memory {
 
 constexpr int64_t plenty = 1ll << 56;
 
+// Not explicit_bzero(), which needs glibc 2.25.
+static void wipeBytes(void* bytes, size_t size)
+{
+    memset(bytes, 0, size);
+    asm volatile("" : : "r"(bytes) : "memory");
+}
+
 // A small file of the kernel's. It is empty if it cannot be read.
 struct Report {
     char text[4096];
@@ -17,7 +24,7 @@ struct Report {
             close(fd);
     }
     // The text is on the program's stack, where it could pass for references.
-    ~Report() { explicit_bzero(text, strlen(text)); }
+    ~Report() { wipeBytes(text, strlen(text)); }
     const char* after(const char* label) const
     {
         const char* found = strstr(text, label);
@@ -75,7 +82,7 @@ static void findLimit()
         bool canSwap = machine.totalswap && (limit.isUnified ? setting("/memory.swap.max") > 0 : setting("/memory.memsw.limit_in_bytes") > most);
         limit.bytes = bytes, limit.isFatal = bytes == most && !canSwap, memcpy(limit.group, folder, sizeof folder);
     }
-    explicit_bzero(folder, sizeof folder);
+    wipeBytes(folder, sizeof folder);
 }
 
 // Without the pages of files, which the kernel can drop. It is 0 if unknown.

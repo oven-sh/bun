@@ -2752,7 +2752,7 @@ describe.concurrent("bun fmt", () => {
     test("a script with a mustache isn't wrapped where a line break ends a statement", async () => {
       // Prettier 3.10.3 prints `return⏎a;` and `a⏎++;`.
       const words = "accessor async break continue return throw using yield".split(" ");
-      const codes = ["a ++", "a --", "aaa => b", ...words.map(word => `${word} a`)];
+      const codes = ["a ++", "a --", "aaa => b", "return/* a */ b", ...words.map(word => `${word} a`)];
       const files = Object.fromEntries(codes.map((code, index) => [`${index}.hbs`, `<script>${code}; {{c}}</script>`]));
       const result = await formatChecked(files, ["--print-width=5"], { reads: Object.keys(files) });
       expect(Object.values(result.files)).toEqual(codes.map(code => `<script\n>${code}; {{c}}</script>`));
@@ -8821,6 +8821,8 @@ const b = (x: mixed): implies x is { a: () => void } => true;
       "class A { export a() {} }",
       'import typeof a = require("b");',
       'declare module "a" { opaque type B; }',
+      'declare module "a" { let b!: C; }',
+      "declare class A { #a: B }",
       'declare module "a" { component B(in: c); }',
       'declare module "a" { hook useB(?c): d; }',
     ];
@@ -9013,7 +9015,8 @@ class E {}
     [flow, "x = (writeonly a) => (writeonly) => b", "x = (writeonly a) => (writeonly) => b;"],
     [noSemi, "class A { a(): B; is(): C; extends(): D }", "class A {\n  a(): B;\n  is(): C;\n  extends(): D\n}"],
     [noSemi, "class A { a: B; is: C; extends: D }", "class A {\n  a: B\n  is: C;\n  extends: D\n}"],
-    [noSemi, "class A { a: () => B; is: C }", "class A {\n  a: () => B;\n  is: C\n}"],
+    [noSemi, "class A { a: ?() => B; is: C }", "class A {\n  a: ?() => B;\n  is: C\n}"],
+    [noSemi, "class A { a: () => void; is: C }", "class A {\n  a: () => void\n  is: C\n}"],
     [
       noSemi,
       "class A { /* prettier-ignore */ a(): B; is: C }",

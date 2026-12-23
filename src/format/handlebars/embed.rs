@@ -200,7 +200,7 @@ impl Scanner {
                         && !before.ends_with(b":")
                 }
                 // A comment, a regular expression or an end tag in JSX.
-                Place::Code if *byte == b'/' => next != b'*',
+                Place::Code if *byte == b'/' => next != b'*' || ends_with_restricted_word(before),
                 Place::Code if !byte.is_ascii_whitespace() => {
                     matches!(&[*byte, next], b"++" | b"--" | b"=>")
                 }

@@ -301,13 +301,6 @@ fn report_unhandled_error(vm: &jsc::VirtualMachine, global: &JSGlobalObject, val
     }
 }
 
-/// Rejects reads of a request body that outgrew `maxRequestBodySize`.
-fn request_body_too_large() -> Body::ValueError {
-    Body::ValueError::Message(BunString::static_(
-        "Request body exceeded maxRequestBodySize",
-    ))
-}
-
 /// Fails an unread body that outgrew `maxRequestBodySize`, or a first read from an abort listener would find it empty.
 #[cold]
 #[inline(never)]
@@ -318,7 +311,7 @@ fn fail_unread_oversized_body(body: Option<&mut Body::Value>, global_this: &JSGl
             _ => false,
         };
         if untouched {
-            let _ = body.to_error_instance(request_body_too_large(), global_this);
+            let _ = body.to_error_instance(Body::ValueError::RequestBodyTooLarge, global_this);
         }
     }
 }
@@ -2114,7 +2107,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     /// Rejects reads of a request body that will never complete.
     fn request_body_error(&self) -> Body::ValueError {
         if self.flags.request_body_refused() {
-            return request_body_too_large();
+            return Body::ValueError::RequestBodyTooLarge;
         }
         Body::ValueError::AbortReason(jsc::CommonAbortReason::ConnectionClosed)
     }

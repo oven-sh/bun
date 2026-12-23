@@ -354,7 +354,7 @@ function cloneOf(x, copies, depth) {
   if (!isCollection && !isRecord && !$hasOwn(x, "$$time")) return cloneLeaf(x, copies);
   if ($is(x, "array") && isFullList(x)) return cloneElements(x, copies, depth);
   const out = $any(
-    isRecord ? ($is(x, "array") ? [] : {}) : !isCollection ? new Date(+x.$$time) : isMap(x) ? new Map() : new Set(),
+    isRecord ? ($is(x, "array") ? [] : {}) : !isCollection ? new Date(+timeOf(x)) : isMap(x) ? new Map() : new Set(),
   );
   let isPlain = !!$call(MAP_SET, copies, x, out);
   const inner = value => {

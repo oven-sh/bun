@@ -1264,7 +1264,7 @@ function Date(...args) {
   const x = !args.length
     ? now()
     : !$is(first, "host") && first instanceof Date && args.length === 1
-      ? first.$$time
+      ? (syncCopy(first, false), first.$$time)
       : toPrimitive(first, $is(first, "host") || args.length > 1 ? "number" : "default");
   this.$$time =
     args.length > 1
@@ -1273,7 +1273,16 @@ function Date(...args) {
         ? parseDate(x)
         : clipTime(+x);
 }
-const timeOf = date => date?.$$time ?? throwTypeError("Type error");
+/** A script of node:vm may keep the copy of a date, a URL or a query. So this comes before each look at one, and after each change. */
+function syncCopy(o, hasChanged) {
+  "use inline";
+  if (__open && __mentions.vm && exposesObjects) syncWithScripts(o, hasChanged);
+}
+const timeOf = date => (syncCopy(date, false), date?.$$time ?? throwTypeError("Type error"));
+function changeTime(date, time) {
+  "use inline";
+  return ((date.$$time = time), syncCopy(date, true), time);
+}
 function dateAsJSON(o) {
   "use visible";
   const time = toPrimitiveOrSymbol(o, "number");
@@ -1316,12 +1325,12 @@ for (const name of Object.getOwnPropertyNames(globalThis.Date.prototype).filter(
         return first === undefined && second === undefined
           ? ask("this method of a date", time, name)
           : showTo(method, this, ...args);
-      if (name === "setTime") return (this.$$time = clipTime(+first));
-      if (!isField) return (this.$$time = +ask("this method of a date", time, name, +first));
+      if (name === "setTime") return changeTime(this, clipTime(+first));
+      if (!isField) return changeTime(this, +ask("this method of a date", time, name, +first));
       if (args.length === 1 && typeof first === "number" && time === time)
-        return (this.$$time = withField(time, name, field, isLocal, first));
+        return changeTime(this, withField(time, name, field, isLocal, first));
       const changed = withFields(time, name, field, isLocal, args.length, ...args);
-      return time !== time && field ? NaN : (this.$$time = changed);
+      return time !== time && field ? NaN : changeTime(this, changed);
     },
   };
   const { [name]: method } = kind === "set" || kind === "toLocale" ? withArguments : withoutArguments;

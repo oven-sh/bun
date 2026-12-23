@@ -149,6 +149,8 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_release: native("ii", T.make(T.BOOL)),
   host_may_stop: native("", T.make(T.BOOL)),
   host_is_stopping: native("", T.make(T.BOOL)),
+  host_shares_copies: native("", T.make(T.BOOL)),
+  host_copy_turn: native("i", T.INT32),
   host_stops_loop: native("", T.make(T.BOOL)),
   host_allow_timeouts: native("", VOID),
   host_cancel_stop: native("", T.make(T.BOOL)),

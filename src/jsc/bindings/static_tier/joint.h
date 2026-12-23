@@ -117,8 +117,7 @@ static B has_own_state(JSObject* o) {
   if (has_changed(o->structure()) || o->structure() == BRIDGE.realm->callableProxyObjectStructure()) return true;
   if (handler_of(o) || JSC::isTypedArrayTypeIncludingDataView(o->type()) || o->type() == JSC::JSPromiseType) return false;
   if (auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(o)) return buffer->impl()->isDetached();
-  JSValue sent = o->type() == JSC::JSDateType ? uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->get(o) : JSC::jsUndefined();
-  return !sent.isNumber() || sent.asNumber() != uncheckedDowncast<JSC::DateInstance>(o)->internalNumber();
+  return o->type() != JSC::JSDateType || may_be_ahead(o);
 }
 struct JointCollection {
   using Entry = decltype(Bridge::wrappers)::KeyValuePairType;

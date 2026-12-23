@@ -34,6 +34,7 @@ function validURL(text, base) {
 }
 function hrefOf(url) {
   "use shared";
+  syncCopy(url, false);
   const [href, query] = [url.$$href ?? badReceiver(), url.$$query];
   if (!query?.$$isChanged) return href;
   query.$$isChanged = false;
@@ -42,6 +43,7 @@ function hrefOf(url) {
 function changeURL(url, href) {
   if (url.$$query) replaceQuery(url.$$query, $c_url_part(href, SEARCH, 0, ""));
   url.$$href = href;
+  syncCopy(url, true);
 }
 provideClass(
   "URL",
@@ -59,7 +61,8 @@ provideClass(
       return hrefOf(this);
     },
     set href(text) {
-      changeURL(this, validURL(wellFormed(text)));
+      const href = validURL(wellFormed(text));
+      (syncCopy(this, false), changeURL(this, href));
     },
     get origin() {
       return $c_url_part(hrefOf(this), SEARCH + 1, 0, "");
@@ -82,7 +85,9 @@ URL_PARTS.forEach((name, part) =>
 );
 addMembers("URL.prototype", {
   get searchParams() {
-    return (this.$$query ??= new URLSearchParams($c_url_part(hrefOf(this), SEARCH, 0, "")));
+    const query = (this.$$query ??= new URLSearchParams($c_url_part(hrefOf(this), SEARCH, 0, "")));
+    if (__open && __mentions.vm) query.$$wholeURL = this;
+    return query;
   },
   toJSON() {
     return hrefOf(this);
@@ -242,6 +247,7 @@ function replaceQuery(query, text) {
 }
 function textOfQuery(query) {
   "use shared";
+  syncCopy(query, false);
   let out = "";
   for (let i = 0, pairs = pairsOf(query); i < pairs.length; i += 2)
     out += `${out && "&"}${encodeForm($at(pairs, i))}=${encodeForm($at(pairs, i + 1))}`;
@@ -344,7 +350,7 @@ provideClass(
       return textOfQuery(this);
     },
     get size() {
-      return pairsOf(this).length >> 1;
+      return (syncCopy(this, false), pairsOf(this).length >> 1);
     },
   },
 );
@@ -352,11 +358,15 @@ for (const [name, { value: run }] of Object.entries(
   Object.getOwnPropertyDescriptors(HOST["URLSearchParams.prototype"]),
 )) {
   const length = run?.length;
+  const changes = ["append", "delete", "set", "sort"].includes(name);
   const { [name]: method } = {
     [name](...args) {
       if ($is(this, "host")) return forward(method, this, ...args);
       if (!(this instanceof URLSearchParams)) return refuse("query prototype", name);
-      return args.length < length ? refuse("query", name, ...args) : $call(run, this, ...args);
+      if (args.length < length) return refuse("query", name, ...args);
+      const result = (syncCopy(this, false), $call(run, this, ...args));
+      if (changes) syncCopy(this, true);
+      return result;
     },
   };
   if (run) HOST["URLSearchParams.prototype"][name] = Object.defineProperty(method, "length", { value: length });

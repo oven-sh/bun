@@ -353,8 +353,10 @@ function bridge(roots, units, open) {
       case "query":
         if (o && times.get(o) !== a) {
           const { keys, delete: remove, append } = URLSearchParams.prototype;
-          for (const name of new Set(keys.call(o))) remove.call(o, name);
-          for (const [name, value] of new URLSearchParams(a)) append.call(o, name, value);
+          const now = stateOf(o, kind);
+          const same = a.startsWith(`${now}&`) ? now.length : 0;
+          if (!same) for (const name of new Set(keys.call(o))) remove.call(o, name);
+          for (const [name, value] of new URLSearchParams(a.slice(same))) append.call(o, name, value);
         }
         return (times.set((o ??= new URLSearchParams(a)), a), o);
     }
@@ -430,9 +432,42 @@ function bridge(roots, units, open) {
     return kind === "url" ? URL.prototype.toString.call(o) : URLSearchParams.prototype.toString.call(o);
   }
   /** If the program has changed the original too, that may have been later. */
-  function update(o, kind = "date") {
+  function update(o, kind) {
     const now = stateOf(o, kind);
     if (request(Op.RENEW, o, kind, now, times.get(o))) times.set(o, now);
+  }
+  const STATEFUL = [undefined, "date", "pattern", "url", "query"];
+  function handBack(o, number, hasProperties) {
+    if (number && hasChanged({ o, kind: STATEFUL[number] })) update(o, STATEFUL[number]);
+    if (!hasProperties || handedBack.has(o) || handedBack.add(o).size > 1) return;
+    // One may lead to the next.
+    try {
+      for (const copy of handedBack) giveProperties(copy);
+    } finally {
+      handedBack.clear();
+    }
+  }
+  const handedBack = new Set();
+  /** With several realms, the properties that a copy had when it last agreed with its object. */
+  const agreed = new WeakMap();
+  function noteProperties(o) {
+    const all = new Map();
+    for (const key of binding.addedKeys(o)) all.set(key, Reflect.getOwnPropertyDescriptor(o, key));
+    return (agreed.set(o, all), all);
+  }
+  const FIELDS = ["value", "writable", "get", "set", "enumerable", "configurable"];
+  /** Static code gets those that a script has changed. */
+  function giveProperties(o) {
+    const [before, now] = [agreed.get(o), noteProperties(o)];
+    for (const key of before?.keys() ?? []) if (!now.has(key)) request(Op.DELETE, o, key);
+    for (const [key, d] of now) {
+      const old = before?.get(key);
+      if (old && FIELDS.every(name => Object.is(old[name], d[name]))) continue;
+      // One from before the first context may be out of date.
+      if (!before && decorations.get(o)?.includes(key) && request(Op.FLAGS, o, key) >= 0) continue;
+      if (!old) decorations.getOrInsert(o, []).push(key);
+      request(Op.DEFINE, o, key, ...Object.entries(d).flat());
+    }
   }
   /** At the end of a request, static code gets what that has changed in the copies. */
   function reclaim(from, to) {
@@ -731,6 +766,7 @@ function bridge(roots, units, open) {
   const decorations = new WeakMap();
   /** Gives a copy the prototype and the properties of its static object. */
   function decorate(o) {
+    if (hasRealms) giveProperties(o);
     const [known, items, keys] = [decorations.get(o), request(Op.DECORATIONS, o), []];
     reparentCopy(o, items[0]);
     for (let at = 1; at < items.length;) {
@@ -747,6 +783,7 @@ function bridge(roots, units, open) {
     for (let n = 0; known && n < known.length; n++)
       if (known[n] !== keys[n] && request(Op.FLAGS, o, known[n]) < 0) Reflect.deleteProperty(o, known[n]);
     if (known || keys.length) decorations.set(o, keys);
+    if (hasRealms) noteProperties(o);
     if (!closing.size || !closing.delete(o)) return;
     if (Object.hasOwn(o, "lastIndex") && request(Op.FLAGS, o, "lastIndex") & 2)
       Reflect.defineProperty(o, "lastIndex", { writable: false });
@@ -2421,6 +2458,7 @@ function bridge(roots, units, open) {
         if (typeof copy === "number") copy = wrapperAt(copy);
         if (copy && !isWrapper(copy)) return (reparentCopy(copy, prototype), true);
       },
+      touch() {},
       recompiled(id, source, flags) {
         const copy = wrapperAt(id);
         if (!times.has(copy)) return;
@@ -2677,7 +2715,7 @@ function bridge(roots, units, open) {
   if (!isTracing) [traps.apply, traps.applySlowly] = [binding.apply, traps.apply];
   // prettier-ignore
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow, pace,
-    likenessOf, readerOf, optionOf, isOrdinary, reclaim, giveBack, update, expectRealms, identify, traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
+    likenessOf, readerOf, optionOf, isOrdinary, reclaim, giveBack, handBack, expectRealms, identify, traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
     SERIALIZERS, replacements, adopt, nativeHooks, open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
   if (open) binding.watchSources(copyIds, originals, times, decorations);
   if (open) binding.observe(observer);

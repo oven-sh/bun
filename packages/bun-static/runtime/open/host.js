@@ -257,6 +257,39 @@ function tellPrototype(o, proto, isCopied, crosses) {
   if ($hasOwn(o, "$$real") && o.$$real && !leadsToBuiltin(proto)) engine("reparented", o.$$real, proto);
   return isCopied && !!engine("reparented", crosses ? o : exposedIds.get(o), proto);
 }
+let isSyncing = false;
+/** The copy that was compared last, and when. */
+let [syncedId, syncedTurn] = [0, 0];
+/** A copy follows its object when it is sent, and the object follows the copy when that request ends. */
+function syncWithScripts(o, hasChanged) {
+  "use shared";
+  if (isSyncing || !$is(o, "object") || !$c_host_shares_copies()) return;
+  const other = o.$$wholeURL ?? o.$$query;
+  const [id, otherId] = [(exposedIds.get(o) ?? 0) | 0, other ? (exposedIds.get(other) ?? 0) | 0 : 0];
+  if (!id && !otherId) return;
+  const turn = $c_host_copy_turn(id || otherId);
+  if (!hasChanged && (turn < 0 || (turn === syncedTurn && (id || otherId) === syncedId))) return;
+  try {
+    isSyncing = true;
+    engine("touch", id && o, otherId && other);
+    // One may have changed the other.
+    if (id && otherId) engine("touch", o, other);
+  } finally {
+    isSyncing = false;
+  }
+  [syncedId, syncedTurn] = [id || otherId, $c_host_copy_turn(id || otherId)];
+}
+function renewIfUnchanged(o, kind, values) {
+  "use shared";
+  const wasSyncing = isSyncing;
+  try {
+    isSyncing = true;
+    if (values.length > 3 && !sameValueZero(stateOfOriginal(o, kind), values[3])) return false;
+    return (renew(o, kind, values[2]), true);
+  } finally {
+    isSyncing = wasSyncing;
+  }
+}
 function renew(o, kind, state) {
   "use shared";
   if (kind === "date") o.$$time = numberOnly(state);
@@ -405,7 +438,7 @@ function serveObject(request, o, values) {
       if (!$is(o, "host")) return void o.$$onSettled?.(!!name, value);
       return settleNow($shift(listOnly(o.$$followers)), !!name, value);
     case Op.RENEW:
-      return (values.length < 4 || sameValueZero(stateOfOriginal(o, name), values[3])) && (renew(o, name, value), true);
+      return renewIfUnchanged(o, name, values);
     case Op.ANCHOR:
       return void (o.$$anchor = name);
     case Op.LEND:
@@ -451,6 +484,8 @@ function serveObject(request, o, values) {
     case Op.DECORATIONS:
       return listDecorations(o);
   }
+  // If the program deletes it, so must the copy.
+  if (__mentions.vm && isCopiedKind(o)) hasDecorated = o.$$wasDecorated = true;
   const d = $create(null);
   for (let n = 2; n < values.length; n += 2) d[values[n]] = values[n + 1];
   return !defineOwn(o, propertyKey(keyOnly(name)), d);

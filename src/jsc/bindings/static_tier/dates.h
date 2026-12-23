@@ -6,8 +6,11 @@ enum DateField { DATE_YEAR, DATE_MONTH, DATE_DAY, DATE_HOURS, DATE_MINUTES, DATE
 
 // A local time is a little beyond its universal time, so this stops short of the ends.
 INLINE B is_usual_time(f64 time) { return fabs(time) < 8.6e15; }
+// See `syncCopy` in host.js.
+OUTLINE __attribute__((preserve_most)) B is_exposed(V v) { return !BRIDGE.exposed_ids || dyn_table(TABLE_GET, 0, BRIDGE.exposed_ids, v, 0); }
+INLINE B may_have_copy(V v) { return UNLIKELY(shares_dates) && is_exposed(v); }
 // NaN for anything but a date.
-INLINE f64 time_of(V v) { return begins_like(v, shapes.date) ? V_f64(FIELD(v, 0)) : NAN; }
+INLINE f64 time_of(V v) { return begins_like(v, shapes.date) && !may_have_copy(v) ? V_f64(FIELD(v, 0)) : NAN; }
 INLINE V set_time(V date, f64 time) { return set_field(date, 0, f64_V(time)), f64_V(time); }
 
 // Local time

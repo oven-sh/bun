@@ -55,7 +55,7 @@ struct Bridge {
   WTF::Vector<i32> loans;
   // The keys of those that jobs have got in this pause. See "keptByJobs" in engine.js.
   WTF::HashSet<u64> kept_by_jobs;
-  B runs_code { false }, keeps_wrappers { false };
+  B runs_code { false }, shares_copies { false }, keeps_wrappers { false };
   // Whether native code may know where the bytes of a view are.
   B has_addresses { false };
   // See watch_real. A change fires the set of all, and that of the object's group of ids.
@@ -238,6 +238,8 @@ RARE B is_overdue(void) {
 }
 // Whether the program's code has the checks at which a timeout of node:vm stops it.
 static B allows_timeouts;
+// Whether a script of node:vm may have the copy of a date.
+static B shares_dates;
 static void host_allow_timeouts(void) { allows_timeouts = true; }
 static void expect_realms(B has_timeout) {
   if (B refuses = has_timeout && !allows_timeouts; refuses || !BRIDGE.has_realms) call_part(PART(ExpectRealms), { JSC::jsBoolean(refuses) });
@@ -502,13 +504,22 @@ OUTLINE void note_kept_buffer(i32 id) {
   if (BRIDGE.kept_by_jobs.size() > 2 * BRIDGE.wrappers.size()) BRIDGE.kept_by_jobs.removeIf([](u64 key) { return !BRIDGE.wrappers.contains(key); });
   BRIDGE.kept_by_jobs.add(table_key(id));
 }
+// Whether it is a copy whose properties a script may have changed.
+static B may_have_properties(JSObject* o) {
+  if (!o->structure()->didTransition()) return false;
+  auto type = o->type();
+  B is_copied = JSC::isTypedArrayTypeIncludingDataView(type) || type == JSC::ArrayBufferType || type == JSC::JSPromiseType || o->inherits<JSC::JSWrapperObject>();
+  JSValue id = is_copied || uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->has(o) ? static_id(o) : JSC::jsUndefined();
+  return id.isNumber() && id.asNumber() > 0;
+}
 // Static code gets what has changed in the copies since those marks.
 OUTLINE void reclaim(u64 lent, u64 loans) {
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
   BRIDGE.depth++;
   if (BRIDGE.lent > lent) call_part(PART(Reclaim), { JSC::jsNumber(lent), JSC::jsNumber(BRIDGE.lent) });
   for (u64 n = loans, end = BRIDGE.loans.size(); scope.clearExceptionExceptTermination() && n < end; n++)
-    if (auto* o = dynamicDowncast<JSC::JSArrayBuffer>(wrapper_at(BRIDGE.loans[n])); o && o->impl()->isDetached()) call_part(PART(GiveBack), { o });
+    if (JSObject* o = wrapper_at(BRIDGE.loans[n]); o && o->type() == JSC::ArrayBufferType && uncheckedDowncast<JSC::JSArrayBuffer>(o)->impl()->isDetached()) call_part(PART(GiveBack), { o });
+    else if (o && BRIDGE.has_realms && may_have_properties(o)) call_part(PART(Update), { o, JSC::jsNumber(0), JSC::jsBoolean(true) });
   BRIDGE.depth--, BRIDGE.lent = lent, BRIDGE.loans.shrink(loans);
 }
 // Returns whether it has been fired, and makes it valid again.
@@ -564,17 +575,29 @@ static B is_pristine(JSObject* o) {
   auto* watch = group < BRIDGE.watches.size() && BRIDGE.watches[group] ? BRIDGE.watches[group]->by_id[id % WATCHES_IN_GROUP].get() : nullptr;
   return watch && watch->object.get() == o && watch->is_pristine && watch->of_all.isOnList();
 }
-// A script may have changed a date that it hands back. Returns whether that is a copy.
-OUTLINE B update_original(JSObject* o) {
+// Whether it is a copy with something that its object lacks. For a URL or a query, only engine.js can tell.
+static B may_be_ahead(JSObject* o) {
   JSValue sent = uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->get(o);
   if (sent.isUndefined()) return false;
-  if (f64 now = uncheckedDowncast<JSC::DateInstance>(o)->internalNumber(); now == sent.asNumber() || (std::isnan(now) && std::isnan(sent.asNumber()))) return true;
-  auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
-  if (scope.exception()) return false;
-  BRIDGE.depth++, call_part(PART(Update), { o }), BRIDGE.depth--;
-  return scope.clearExceptionExceptTermination();
+  if (o->type() != JSC::JSDateType) return o->type() != JSC::RegExpObjectType || uncheckedDowncast<JSC::RegExpObject>(o)->getLastIndex() != sent;
+  f64 now = uncheckedDowncast<JSC::DateInstance>(o)->internalNumber();
+  return now != sent.asNumber() && !(std::isnan(now) && std::isnan(sent.asNumber()));
 }
-INLINE B hands_back(JSObject* o) { return UNLIKELY(o->type() == JSC::JSDateType && BRIDGE.runs_code) && update_original(o); }
+// A script may have changed a copy that it hands back.
+OUTLINE void update_original(JSObject* o) {
+  using Bun::Bindgen::Generated::JSURL, Bun::Bindgen::Generated::JSURLSearchParams;
+  // As in STATEFUL of engine.js.
+  i32 kind = o->type() == JSC::JSDateType ? 1 : o->type() == JSC::RegExpObjectType ? 2 : o->type() <= JSC::LastJSCObjectType ? 0 : o->inherits<JSURL>() ? 3 : o->inherits<JSURLSearchParams>() ? 4 : 0;
+  B is_ahead = kind && may_be_ahead(o), has_properties = BRIDGE.has_realms && may_have_properties(o);
+  if (!is_ahead && !has_properties) return;
+  auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
+  if (scope.exception()) return;
+  BRIDGE.depth++, call_part(PART(Update), { o, JSC::jsNumber(is_ahead * kind), JSC::jsBoolean(has_properties) }), BRIDGE.depth--;
+  scope.clearExceptionExceptTermination();
+}
+INLINE void hand_back(JSObject* o) {
+  if (auto type = o->type(); UNLIKELY(BRIDGE.runs_code) && (type == JSC::JSDateType || (BRIDGE.has_realms && type != JSC::FinalObjectType && type != JSC::ProxyObjectType))) update_original(o);
+}
 
 // `ptr` of bun:ffi keeps a buffer until its caller returns, or calls it from the same place again. To FFIPointerRoots, all static code is one such place.
 
@@ -735,11 +758,13 @@ struct Message {
         args.append(operand);
       }
       at++;
+      if (UNLIKELY(BRIDGE.has_realms) && BRIDGE.loans.size() < 1 << 16) BRIDGE.loans.append(id);
       if (known && word != Word::Other) return known;
       JSValue copy = call_part(PART(Copy), args);
       RETURN_IF_EXCEPTION(scope, {});
       if (!(o = copy.getObject())) return copy;
       BRIDGE.has_promises |= word == Word::Promise;
+      if (UNLIKELY(BRIDGE.has_realms) && word == Word::Other) BRIDGE.shares_copies = true, shares_dates |= o->type() == JSC::JSDateType;
     } else if (!o) {
       JSValue target = word <= Word::Error ? JSC::constructEmptyObject(realm) : word <= Word::Array ? JSC::constructEmptyArray(realm, nullptr) : call_part(PART(Target), { JSC::jsBoolean(word == Word::Function) });
       RETURN_IF_EXCEPTION(scope, {});
@@ -1114,7 +1139,7 @@ static void* serve(void) {
   if (UNLIKELY(BRIDGE.all_watches.hasBeenInvalidated()) && !is_question) adopt_changes();
   if (UNLIKELY(is_too_long(result)))
     throws = true, result = is_question ? JSValue(JSC::jsString(BRIDGE.realm->vm(), String("RangeError  Out of memory"_s))) : JSC::createOutOfMemoryError(BRIDGE.realm);
-  if (JSObject* o = result.getObject(); o && !hands_back(o) && UNLIKELY(o->isErrorInstance()) && (exception || word != Word::Get) && !static_id(o).isNumber()) note_crossing(o, true);
+  if (JSObject* o = result.getObject(); o && (hand_back(o), UNLIKELY(o->isErrorInstance())) && (exception || word != Word::Get) && !static_id(o).isNumber()) note_crossing(o, true);
   if (UNLIKELY(result.isSymbol())) prepare_symbol(JSC::asSymbol(result));
   if (JSObject* o = result.getObject(); o && o != BRIDGE.gift) prepare_object(o);
   engineStack = waiting;
@@ -1224,7 +1249,7 @@ INLINE JSValue make_request(JSC::JSGlobalObject* realm, i32 op, u64 count, auto 
   u64 room = 0;
   for (u64 n = 0; n < count; n++) {
     JSValue x = value_at(n);
-    if (n && x.isObject()) hands_back(JSC::asObject(x));
+    if (n && x.isObject()) hand_back(JSC::asObject(x));
     if (JSObject* o = x.getObject(); o && o != BRIDGE.gift) prepare_object(o);
     if (!x.isCell() || x.isObject()) continue;
     room += room_to_cross(x);
@@ -1446,6 +1471,16 @@ BINDING(lend) { return JSC::jsNumber(BRIDGE.lent <= 1024 ? BRIDGE.lent++ : 1024)
 BINDING(blankError) { return JSC::ErrorInstance::create(realm, String(), static_cast<JSC::ErrorType>(ARGUMENT(0).asNumber()), {}, String(), String()); }
 BINDING(wasmMemory) { return real_wasm_memory(realm, ARGUMENT(0).asNumber()); }
 BINDING(expectRealms) { return JSC::AOT::setStaticStackLimit(realm->vm(), state.stack_limit), BRIDGE.has_realms = true, StaticTierGuard::install(realm->vm(), realm, PART(Traps), PART(Inherited)), JSC::jsUndefined(); }
+// The keys of a copy, but for those that its class makes.
+BINDING(addedKeys) {
+  auto& vm = realm->vm();
+  JSC::PropertyNameArrayBuilder names(vm, JSC::PropertyNameMode::StringsAndSymbols, JSC::PrivateSymbolMode::Exclude);
+  JSC::asObject(ARGUMENT(0))->structure()->getPropertyNamesFromStructure(vm, names, JSC::DontEnumPropertiesMode::Include);
+  JSC::MarkedArgumentBuffer keys;
+  for (auto& name : names) keys.append(JSC::identifierToSafePublicJSValue(vm, name));
+  if (keys.hasOverflowed()) die("out of memory");
+  return JSC::constructArray(realm, (JSC::ArrayAllocationProfile*)nullptr, keys);
+}
 BINDING(countReparenting) { return JSC::jsNumber(++StaticTierGuard::reparentings); }
 // See anchor_tied.
 OUTLINE void note_source(void) { if (!std::exchange(BRIDGE.may_tie, true) && !BRIDGE.keeps_wrappers) hold_all(); }
@@ -1605,7 +1640,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(observe) X(watchObject) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
   X(claimInput) X(lendInput) X(handleOfStream) X(continueStream)
   X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(removeAbortAlgorithm) X(addTask)
-  X(collectJointly) X(keepWrappers) X(markingWork) X(survivingSize) X(allowScripts)
+  X(collectJointly) X(keepWrappers) X(markingWork) X(survivingSize) X(allowScripts) X(addedKeys)
 #undef X
   return binding;
 }
@@ -1731,6 +1766,14 @@ static B begin_setup(void) {
 }
 static void end_setup(void) {
   if (!is_prebuilding && !--setups && defers_termination) BRIDGE.realm->vm().traps().undoDeferTermination(JSC::VMTraps::DeferAction::DeferForAWhile);
+}
+// These two are for `syncWithScripts` in open/host.js. No request can start within a message.
+static B host_shares_copies(void) { return is_connected() && BRIDGE.shares_copies && !state.is_in_message && BRIDGE.outgoing.size() == BRIDGE.start && !host_is_stopping(); }
+// Negative for a date whose copy has not changed.
+static i64 host_copy_turn(u64 id) {
+  auto found = BRIDGE.wrappers.find(table_key(id));
+  JSObject* o = found == BRIDGE.wrappers.end() ? nullptr : found->value.object.get();
+  return o && o->type() == JSC::JSDateType && !may_be_ahead(o) ? -1 : BRIDGE.turns & INT32_MAX;
 }
 // For each turn of a built-in's loop that may never end. The system library has to go on after a timeout, so this lets very many pass.
 static B host_stops_loop(void) { return UNLIKELY(is_stopping()) && !setups && !state.is_in_message && (++BRIDGE.late_turns % 100000 == 0 || (BRIDGE.late_turns % 16 == 0 && is_overdue())); }

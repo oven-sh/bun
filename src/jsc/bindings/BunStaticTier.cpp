@@ -30,6 +30,7 @@
 #include <JavaScriptCore/ChainedWatchpoint.h>
 #include <JavaScriptCore/DeferTermination.h>
 #include <JavaScriptCore/DateInstance.h>
+#include <JavaScriptCore/RegExpObject.h>
 #include <JavaScriptCore/HeapIterationScope.h>
 #include <JavaScriptCore/JSArrayBuffer.h>
 #include <JavaScriptCore/JSBoundFunction.h>

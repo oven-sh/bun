@@ -27,6 +27,7 @@ template<B is_key, i32 sign> INLINE u64 site_for(u64 x) {
 // A cell of the upper heap is at a multiple of 16. Its word has bit 1 set, which no cell below has, and is not less than HEAP.
 // Strings and storage are at multiples of 32, so their words are even. That leaves the odd ones for other uses.
 INLINE Address upper_address(u64 word) { return 8 * (word + (word & 1)) - UPPER_BIAS; }
+INLINE u32 upper_word(Address address) { return (u32)((address + UPPER_BIAS) / 8 - (address >> 4 & 1)); }
 template<B is_even = false> INLINE u32 word_for(Address address) {
 #if RUNTIME_HAS_SITES
   if (!__builtin_constant_p(address < UPPER)) return (u32)site_for<is_even, -1>(address);
@@ -35,7 +36,7 @@ template<B is_even = false> INLINE u32 word_for(Address address) {
   if (address % 16) __builtin_trap();
   // Any object may be looked up as a key. No key is in its page, then.
   if (is_even) address &= -32;
-  return (u32)((address + UPPER_BIAS) / 8 - (address >> 4 & 1));
+  return upper_word(address);
 }
 template<B is_even = false> INLINE Address address_for(u32 word) {
 #if RUNTIME_HAS_SITES
@@ -76,9 +77,10 @@ struct Slots {
     asm inline(SITE(LONG_MOVE "%1, %k0") : "=r"(address) : "m"(word), [form] "i"(SLOTS_WORD));
     return address;
 #else
-    return LIKELY(!(word & 3)) ? word : word & 1 ? (Address)this + word - 1 : upper_address(word);
+    return LIKELY(!(word & 3)) ? word : tested();
 #endif
   }
+  [[gnu::always_inline]] Address tested(void) const { return word & 1 ? (Address)this + word - 1 : word & 2 ? upper_address(word) : word; }
   [[gnu::always_inline]] void operator=(Address address) {
 #if RUNTIME_HAS_SITES
     if (!__builtin_constant_p(address < UPPER)) asm inline(SITE(LONG_MOVE "%k1, %0") : "=m"(word) : "r"(address), [form] "i"(SLOTS_WORD));

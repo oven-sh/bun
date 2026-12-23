@@ -25,7 +25,7 @@ struct Sieve {
   }
   // Of so many values in front of this address, how many are left.
   [[gnu::noinline, gnu::flatten]] static u64 skip_numbers(u32 end, u64 count, u32 size) {
-    while (count > 16 && !Marker::has_any_of_sixteen(end - 8 * count, HEAP, size)) count -= 16;
+    while (count > 16 && !Marker::has_any_of_sixteen(u32(end - 8 * count), (u32)HEAP, size)) count -= 16;
     return count;
   }
   // The marks are only borrowed.

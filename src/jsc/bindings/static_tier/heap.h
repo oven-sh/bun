@@ -657,9 +657,10 @@ struct Sequence {
     asm inline(SITE(LONG_MOVE "%1, %k0") : "=r"(data) : "m"(data_word), "m"(header), [form] "i"(DATA_WORD));
     return data;
 #else
-    return LIKELY(data_word >= LEAST_DATA) || !data_word ? data_word : upper_data(header.bits, data_word);
+    return LIKELY(data_word >= LEAST_DATA) ? data_word : tested_data();
 #endif
   }
+  [[gnu::always_inline]] Address tested_data(void) const { return data_word - 1 < LEAST_DATA - 1 ? upper_data(header.bits, data_word) : data_word; }
   [[gnu::always_inline]] void point_at(Address data) {
     if (UNLIKELY(data >> 32)) header.bits ^= (header.bits ^ (u32)data << STRUCT_SHIFT) & DATA_IN_HEADER, data >>= DATA_BITS;
     data_word = (u32)data;

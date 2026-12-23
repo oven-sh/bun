@@ -469,13 +469,13 @@ struct Marker {
     }
     return out;
   }
+  static constexpr auto leads_on = [] {
+    std::array<i8, 256> masks {};
+    for (u32 bin = 0; bin < ALL_BINS; bin++) masks[bin] = -(bin - BINS < BINS || bin == VIEW_SIZE / 4);
+    return masks;
+  }();
   // Leaves those that are newly marked and may lead on. Neighbors tend to share a word of marks, so it works in four places at once.
   template<u32 granule> ALWAYS_INLINE void mark_edges(u32* end) {
-    static constexpr auto leads_on = [] {
-      std::array<i8, 256> masks {};
-      for (u32 bin = 0; bin < ALL_BINS; bin++) masks[bin] = -(bin - BINS < BINS || bin == VIEW_SIZE / 4);
-      return masks;
-    }();
     auto mark = [bits = live_bits](u64 p) __attribute__((always_inline)) -> u32 {
       u64 n = p / granule, was = bits[n / 64], now = bits[n / 64] = was | 1ul << n % 64;
       return p & leads_on[PAGE_OF(p)->bin] & -(was < now);
@@ -540,15 +540,20 @@ struct Marker {
     return append_some(out, moves ? v.at + Words { 0, 8, 16, 24 } : low_halves(v.at), are_inside(v.at, low, size) & first_words(v.count));
   }
   static B has_any_of_sixteen(u32 at, u32 low, u32 size) { return hits_of(are_inside(at, low, size) | are_inside(at + 32, low, size) | are_inside(at + 64, low, size) | are_inside(at + 96, low, size)); }
+  static B has_any_of_sixteen(Address at, u64 low, u64 size) {
+    B has_any = false;
+    for (u32 n = 0; n < 128; n += 8) has_any |= UNTYPED(V, at + n) - low < size;
+    return has_any;
+  }
   // Whether the values in its page can be skipped. Constants from the build are stored without the barrier, and short storage may rely on its object's card.
-  B lacks_references(u32 value) {
+  template<typename Place> B lacks_references(Place value) {
     if (value < low || value % 8 || PAGE_OF(value)->size - 1u < 8 * MAX_RESCANNED || reason & COMPLETELY || is_prebuilding || verifies) return false;
     // After a slice, new cells go on filling the same pages.
     if (reason & IN_SLICE && PAGE_OF(value)->size) return false;
     Contents& known = page_contents[value / PAGE];
-    for (u32 at = value & -PAGE; known == UNSEARCHED; work += 32) {
+    for (Place at = value & -PAGE; known == UNSEARCHED; work += 32) {
       __builtin_prefetch(R_P(at) + 1024), __builtin_prefetch(R_P(at) + 1088);
-      known = has_any_of_sixteen(at, low, size) ? SOME_REFERENCES : (at += 128) % PAGE ? UNSEARCHED : NO_REFERENCES;
+      known = has_any_of_sixteen(at, (Place)low, (Place)size) ? SOME_REFERENCES : (at += 128) % PAGE ? UNSEARCHED : NO_REFERENCES;
     }
     return known == NO_REFERENCES;
   }
@@ -662,47 +667,105 @@ struct Marker {
   }
 
   // The same with an upper heap, whose addresses do not fit into those vectors. Nothing moves then, and there are no slices.
+  // Its edges are addresses, and its usual paths have no sites, which would all be jumps by now.
+  [[gnu::noinline]] Address* flush_upper(Address* end) {
+    Address* first = (Address*)edges;
+    if (STRESSING || reason & FOR_OWNERS) {
+      for (Address v : std::span(first, end))
+        STRESSING && v >= first_own() && (cell_at(v) != v || !HEADER(v)) ? report_misuse("a live object holds a free one", R_P(v), stress.holder) : mark_loosely(v);
+      return first;
+    }
+    u32* out = top;
+    for (u64 *bits = live_bits, shift = 3 + HAS_PARTS; Address v : std::span(first, end)) {
+      u64 n = v >> shift, was = bits[n / 64], now = bits[n / 64] = was | 1ul << n % 64;
+      *out = v >> 32 ? upper_word(v) : v, out += (was != now) & leads_on[PAGE_OF(v)->bin];
+    }
+    return top = out, first;
+  }
+  struct UpperValues { Address at; u64 count; };
+  List<UpperValues> upper_lists;
+  [[gnu::noinline]] void add_upper_lists(void) {
+    Address *first = (Address*)edges, *out = first;
+    for (u64 low = this->low, size = this->size; upper_lists.size() && out < first + MAX_EDGES / 2;) {
+      UpperValues v = upper_lists.takeLast();
+      if (v.count > 256) upper_lists.append({ v.at + 8 * 256, std::exchange(v.count, 256) - 256 });
+      if (lacks_references(v.at) && lacks_references(v.at + 8 * v.count - 8)) continue;
+      if (upper_lists.size()) __builtin_prefetch(R_P(upper_lists.last().at));
+      for (work += 2 * v.count; v.count--; v.at += 8) *out = UNTYPED(V, v.at), out += *out - low < size;
+    }
+    work += 4 * (out - first), flush_upper(out);
+  }
   [[gnu::noinline]] void drain_upper(void) {
-    auto add = [&](V v) __attribute__((always_inline)) {
-      if (!is_inside(v)) return;
-      if (STRESSING && v >= first_own() && (cell_at(v) != v || !HEADER(v))) report_misuse("a live object holds a free one", R_P(v), stress.holder);
-      if (reason & FOR_OWNERS || has_objects(*PAGE_OF(v)) || PAGE_OF(v)->bin == bin_of(VIEW_SIZE)) mark_loosely(v);
-      else set_loosely(v);
+    const u64 low = this->low, size = this->size, first_inferred = program.realm ? SYMBOL_TAG : OBJECT_TAG;
+    Address *out = (Address*)edges, *full = out + MAX_EDGES / 2, *batch = out + MAX_EDGES;
+    u64 values = 0;
+    // Only words of cells get here, and those that are less than the heap.
+    auto widen = [](u64 word) __attribute__((always_inline)) { return word & 2 && word >= HEAP ? upper_address(word) : word; };
+    auto add = [&](V v) __attribute__((always_inline)) { *out = v, out += v - low < size; };
+    auto make_room = [&] __attribute__((always_inline)) { if (STRESSING || UNLIKELY(out >= full)) out = flush_upper(out); };
+    auto add_all = [&](Address at, u64 count) __attribute__((always_inline)) {
+      if (UNLIKELY(count > 2 * MAX_SHORT)) return add_many(at, count);
+#pragma nounroll
+      for (values += count; count--; at += 8) add(UNTYPED(V, at));
     };
-    auto add_all = [&](P at, u64 count) { for (work += 4 * count; count--; at += 8) add(UNTYPED(V, at)); };
-    auto add_body = [&](Body* b) {
-      if (add(b->proto); b->room & 1) set_loosely(b->slots);
-      if (b->room) add_all(R_P(b->slots), SHAPE(b)->count);
+    static_assert(5 * MAX_EDGES * sizeof(u32) + 2 * ROUND * sizeof(UpperValues) <= SEGMENT);
+    UpperValues *later = (UpperValues*)edges - 2 * ROUND, *end_of_later = later;
+    auto add_later = [&](Address at, u64 count) __attribute__((always_inline)) { __builtin_prefetch(R_P(at)), *end_of_later++ = { at, count }; };
+    auto add_body = [&](Body* b) __attribute__((always_inline)) {
+      u32 proto = b->proto.word, room = b->room;
+      if (UNLIKELY(proto >= HEAP)) add(widen(proto));
+      if (!room) return;
+      Address slots = b->slots.tested(), count = ((Shape*)R_P(widen(b->shape.word)))->count;
+      room & 1 ? (set_loosely(slots), add_later(slots, count)) : add_all(slots, count);
     };
-    for (u32* batch = edges; u64 length = std::min<u64>(top - mark_stack, 2 * AHEAD);) {
+    for (; top != mark_stack || upper_lists.size(); out = flush_upper(out)) {
+      if (UNLIKELY(upper_lists.size()) && (top < mark_stack + ROUND || upper_lists.size() > 4 * ROUND)) add_upper_lists();
+      u64 length = std::min<u64>(top - mark_stack, ROUND);
       top -= length, work += 32 * length;
-      for (u64 n = 0; n < length; n++) __builtin_prefetch(R_P(address_for(batch[n] = top[n])));
-      for (u32 word : std::span(batch, length)) {
-        P p = R_P(address_for(word));
+      auto fetch = [&](u64 n) { __builtin_prefetch(R_P(batch[n])), __builtin_prefetch(R_P(batch[n]) + 56); };
+      std::transform(top, top + length, batch, widen);
+      for (u64 n = 0; n < std::min(length, AHEAD); n++) fetch(n);
+      for (u64 n = 0; UNLIKELY(weak_edges.size()) && n < length; n++)
+        for (u32 at = weak_head(batch[n]); at--; at = weak_edges[at].next) if (weak_edges[at].key == batch[n]) mark(weak_edges[at].value);
+      for (u64 n = 0; n < length; n++, make_room()) {
+        Address o = batch[n];
+        P p = (fetch(n + AHEAD), R_P(o));
         if (STRESSING) stress.holder = p;
-        for (u32 at = weak_edges.size() ? weak_head(P_R(p)) : 0; at--; at = weak_edges[at].next) if (weak_edges[at].key == word) mark(weak_edges[at].value);
-        if (u32 tag = TAG(p); tag >= (program.realm ? SYMBOL_TAG : OBJECT_TAG)) {
-          const Outline& o = OUTLINE_OF(p);
-          for (auto step : std::span((Outline::Step*)R_P(o.steps), o.fields)) add(follow(p, step));
-          if (o.has_storage) add_storage<true>(p, nullptr);
+        if (u32 tag = TAG(p); tag >= first_inferred) {
+          const Outline& outline = OUTLINE_OF(p);
+          auto add_field = [&](Address at, Outline::Step step) __attribute__((always_inline)) { add(step.shift ? widen(UNTYPED(u32, at + step.offset)) : UNTYPED(V, at + step.offset)), make_room(); };
+#pragma nounroll
+          for (auto step : std::span((Outline::Step*)R_P(outline.steps), outline.fields)) add_field(o, step);
+          if (!outline.has_storage) continue;
+          if (outline.tables[0] | outline.tables[1] || outline.is_typed || EXTRA(p) & SHIFTED) { add_storage<true>(p, nullptr); continue; }
+          Address data = ((Sequence*)p)->tested_data(), end = data + (u64)LEN(p) * outline.element_size;
+          if (values += (u64)LEN(p) * outline.element_steps; EXTRA(p) & OWNS_DATA) set_loosely(data);
+          for (auto step : std::span((Outline::Step*)R_P(outline.steps) + outline.fields, outline.element_steps))
+            for (Address at = data; at < end; at += outline.element_size) add_field(at, step);
         } else if (tag - OBJECT_TAG < 2) {
           if (!is_bodiless(p)) add_body((Body*)(p + 4));
           if (!is_packed(p)) continue;
           const Declaration& d = declaration_for(p);
-          for (u32 k = 0; k < d.halves; k++) add(UNTYPED(R, p + d.start + 8 * d.values + 4 * k));
-          if (add_all(p + d.start, d.values); parts.observations) observe_survivor(d);
+#pragma nounroll
+          for (u32 k = 0; k < d.halves; k++) add(widen(UNTYPED(u32, p + d.start + 8 * d.values + 4 * k))), make_room();
+          if (add_all(o + d.start, d.values); UNLIKELY(parts.observations)) observe_survivor(d);
         } else if (tag - FUNCTION_TAG < 2) {
-          if (((Body*)(p + 4))->slots.word - 1 < idle_limit) hide_idle(p);
-          add_all(p + 24, INFO(p)->captures), add_body((Body*)(p + 4));
-        } else if (tag == STRING_TAG) !(EXTRA(p) & VIEW) ? (void)0 : is_rope(p) ? (add(ROPE(p)->left), add(ROPE(p)->right)) : set(OWNER(p));
-        else if (tag - ARRAY_TAG <= BYTES_TAG - ARRAY_TAG) {
-          set_loosely(any_storage_of(p)), add_body((Body*)(p + 16));
-          if (is_weak_table(p)) weak_tables.append(P_R(p));
-          else if (tag < I8_TAG) add_all(DATA(p), LEN(p));
-        } else if (tag == CELL_TAG) add_all(p + 8, LEN(p));
+          if (UNLIKELY(((Body*)(p + 4))->slots.word - 1 < idle_limit)) hide_idle(p);
+          add_all(o + 24, INFO(p)->captures), add_body((Body*)(p + 4));
+        } else if (tag == STRING_TAG) !(EXTRA(p) & VIEW) ? (void)0 : is_rope(p) ? (add(ROPE(p)->left), add(ROPE(p)->right)) : set_loosely(widen(OWNER(p).word));
+        else if (tag - ARRAY_TAG < I8_TAG - ARRAY_TAG) {
+          Address data = ((Sequence*)p)->tested_data();
+          if (add_body((Body*)(p + 16)); EXTRA(p) & OWNS_DATA) set_loosely(UNLIKELY(EXTRA(p) & SHIFTED) ? storage_of(p) : data);
+          if (UNLIKELY(is_weak_table(p))) weak_tables.append(o);
+          else LEN(p) > MAX_SHORT ? upper_lists.append({ data, LEN(p) }) : EXTRA(p) & OWNS_DATA ? add_later(data, LEN(p)) : add_all(data, LEN(p));
+        } else if (tag == CELL_TAG) add_all(o + 8, LEN(p));
+        else if (tag - I8_TAG <= BYTES_TAG - I8_TAG) set_loosely(bytes_kept_by(p)), add_body((Body*)(p + 16));
       }
+      for (auto [at, count] : std::span(later, std::exchange(end_of_later, later))) add_all(at, count), make_room();
     }
+    work += 4 * values;
   }
+  [[gnu::noinline]] void add_many(Address at, u64 count) { for (work += 4 * count; count--; at += 8) mark_loosely(UNTYPED(V, at)); }
 
   // Guesses. Nothing says which words of a root are references, so any that could be one is taken for one.
 
@@ -953,7 +1016,7 @@ struct Marker {
     };
     for (u32 *at = mark_stack, *end = std::exchange(top, mark_stack); at < end; at++) {
       P o = R_P(address_for(*at));
-      __builtin_prefetch(R_P(at[12]));
+      __builtin_prefetch(R_P(address_for(at[12])));
       if (!is_unfinished(P_R(o))) LIKELY(!has_much(o)) || *at < HEAP || is_dead(guess_storage(o)) ? (void)(*top++ = *at) : scan_words(o + 4, o + size_of_cell(P_R(o)));
     }
   }

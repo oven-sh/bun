@@ -710,7 +710,10 @@ impl Check<'_> {
     /// `path`, for a system call. A file's name ends at a NUL, and on Windows at the `:` that names one of its streams.
     fn native_path(&self) -> bun_sys::Maybe<&[u8]> {
         let path = host::to_native(&self.path);
-        if contains_char(path, 0) || cfg!(windows) && contains_char(basename(path), b':') {
+        if host::is_refused(path)
+            || contains_char(path, 0)
+            || cfg!(windows) && contains_char(basename(path), b':')
+        {
             return Err(bun_sys::Error::from_code(E::EINVAL, Tag::open));
         }
         Ok(path)

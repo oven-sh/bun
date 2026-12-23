@@ -25,6 +25,7 @@ import {
 import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
 import { measureCommand, workRatio } from "../../aot/analysis-scaling/measure-check";
+import { unsupported } from "../../aot/harness/commands";
 import { endChildren, longLimit, spawn } from "../children";
 import { modulesInCycles } from "./differential";
 
@@ -37740,6 +37741,328 @@ export const a: string = [fromPaths, fromRootDirs, fromReference, fromReferenceP
           rootDirs.map(path => `error TS5116: Network path '${path}' is not supported.`),
         );
         expect(exitCode).toBe(1);
+      });
+    });
+
+    // Each of these paths leads to files that exist, so they would be found if they were looked for.
+    describe("a network path that only the project names", () => {
+      /** `dir` through its drive's administrative share, or on POSIX with a second `/`. */
+      const onServer = (dir: { toString(): string }) => {
+        const real = realpathSync(String(dir)).replaceAll("\\", "/");
+        return isWindows ? `//localhost/${real[0]}$${real.slice(2)}` : `/${real}`;
+      };
+      const server = () =>
+        tempDir("bun-check", {
+          "tsconfig.json": tsconfig,
+          "x.d.ts": `export declare const x: number;\n`,
+          "wrong.ts": `export const wrong: string = 1;\n`,
+          "base.json": `{ "compilerOptions": { "noUnusedLocals": true } }`,
+          "args.txt": "--noUnusedLocals",
+        });
+      const codesOf = (output: string) => output.match(/TS\d+/g) ?? [];
+      const imports = (specifier: string) =>
+        `import { x } from ${JSON.stringify(specifier)};\nexport const a: string = x;\n`;
+      const withOptions = (options: object) =>
+        JSON.stringify({ compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, ...options } });
+      const withPackage = (fields: object) => ({
+        "a.ts": imports("p"),
+        "node_modules/p/package.json": JSON.stringify({ name: "p", ...fields }),
+      });
+      const unusedLocal = `const unused = 1;\nexport {};\n`;
+
+      test.each<[string, (at: string) => Record<string, string>, string[]]>([
+        ["an import", at => ({ "a.ts": imports(`${at}/x`) }), ["TS2307"]],
+        ["an import with backslashes", at => ({ "a.ts": imports(`${at}/x`.replaceAll("/", "\\")) }), ["TS2307"]],
+        ["an import type", at => ({ "a.ts": `export type X = typeof import("${at}/x");\n` }), ["TS2307"]],
+        ["`/// <reference types>`", at => ({ "a.ts": `/// <reference types="${at}/x" />\n` }), ["TS2688"]],
+        ["`types` in tsconfig.json", at => ({ "tsconfig.json": withOptions({ types: [`${at}/x`] }) }), ["TS2688"]],
+        [
+          "an import and `paths` together",
+          at => ({ "tsconfig.json": withOptions({ paths: { "@*": ["/*"] } }), "a.ts": imports(`@${at.slice(1)}/x`) }),
+          ["TS2307"],
+        ],
+        ["`types` in a package.json", at => withPackage({ types: `${at}/x.d.ts` }), ["TS2307"]],
+        ["`main` in a package.json", at => withPackage({ main: `${at}/x.js` }), ["TS2307"]],
+        ["`typesVersions`", at => withPackage({ typesVersions: { "*": { "*": [`${at}/x`] } } }), ["TS2307"]],
+        [
+          "`tsconfig` in a package.json",
+          at => ({
+            ...withPackage({ tsconfig: `${at}/base.json` }),
+            "tsconfig.json": JSON.stringify({ ...JSON.parse(tsconfig), extends: "p" }),
+            "a.ts": unusedLocal,
+          }),
+          ["TS6053"],
+        ],
+      ])("isn't read: %s", async (_, files, codes) => {
+        using remote = server();
+        using dir = project(files(onServer(remote)));
+        const { stdout, exitCode } = await check(dir);
+        expect(codesOf(stdout)).toEqual(codes);
+        expect(exitCode).toBe(1);
+      });
+
+      test
+        .skipIf(!isWindows)
+        .each([
+          "//?/UNC/",
+          "//./UNC/",
+          "/??/UNC/",
+          "\\??\\UNC\\",
+          "/a/../??/UNC/",
+          "/Device/Mup/",
+          "/a/../Device/Mup/",
+          "/\\",
+        ])("isn't read if it starts with %s", async prefix => {
+        using remote = server();
+        using dir = project({ "a.ts": imports(`${prefix}${onServer(remote).slice(2)}/x`) });
+        const { stdout, exitCode } = await check(dir);
+        expect(codesOf(stdout)).toEqual(["TS2307"]);
+        expect(exitCode).toBe(1);
+      });
+
+      // If it were, root would leave a directory in `/`.
+      test.skipIf(isRoot)("isn't where an incremental check saves its results", async () => {
+        using dir = project({});
+        const toRoot = repeat("../", realpathSync(String(dir)).split(/[\\/]/).filter(Boolean).length);
+        // Neither is TS5116, which only looks at how the path starts. On Windows `..` can't leave the drive.
+        const tsBuildInfoFile = (isWindows ? "/Device/Mup" : `\${configDir}/${toRoot}??/UNC`) + "/localhost/none/info";
+        writeFileSync(join(String(dir), "tsconfig.json"), withOptions({ incremental: true, tsBuildInfoFile }));
+        const { stdout, exitCode } = await check(dir, ["--incremental"]);
+        expect(stdout).toMatch(/TS5033: Could not write file '.*': .*(EINVAL|invalid argument)/i);
+        expect(exitCode).toBe(1);
+      });
+
+      test.each([
+        ["a file", (at: string) => `"${at}/wrong.ts"`, "TS5116"],
+        ["a project", (at: string) => `-p "${at}/base.json"`, "TS5116"],
+        ["a project after `=`", (at: string) => `"--project=${at}/base.json"`, "TS5116"],
+        ["another response file", (at: string) => `"@${at}/args.txt"`, "TS5083"],
+      ])("isn't read if a response file has it as %s", async (_, text, code) => {
+        using remote = server();
+        using dir = project({ "args.txt": text(onServer(remote)) });
+        const { stdout, exitCode } = await check(dir, ["@args.txt"]);
+        expect(codesOf(stdout)).toEqual([code]);
+        expect(exitCode).toBe(1);
+      });
+
+      test.skipIf(!isWindows)("isn't read if a response file has it as a project after three separators", async () => {
+        using remote = server();
+        using dir = project({ "args.txt": `-p "/\\\\${onServer(remote).slice(2)}/base.json"` });
+        const { stdout, exitCode } = await check(dir, ["@args.txt"]);
+        expect(codesOf(stdout)).toEqual(["TS5116"]);
+        expect(exitCode).toBe(1);
+      });
+
+      test("is read if a response file has it and -p is on the same server", async () => {
+        using remote = server();
+        using dir = project({ "args.txt": `"${onServer(remote)}/wrong.ts"` });
+        const { stdout, exitCode } = await check(dir, ["@args.txt", "-p", onServer(remote)]);
+        expect(codesOf(stdout)).toEqual(["TS2322"]);
+        expect(exitCode).toBe(1);
+      });
+
+      test.skipIf(!isWindows).each(["\\\\?\\", "//?/", "\\??\\"])(
+        "isn't confused with a local argument that starts with %s",
+        async prefix => {
+          using dir = project({ "a.ts": unusedLocal, "args.txt": "--noUnusedLocals" });
+          const { stdout, exitCode } = await check(dir, [`@${prefix}${realpathSync(String(dir))}\\args.txt`]);
+          expect(codesOf(stdout)).toEqual(["TS6133"]);
+          expect(exitCode).toBe(1);
+        },
+      );
+
+      test.skipIf(!isWindows)("is read by `bun build --check` next to a file of the bundle", async () => {
+        using remote = tempDir("bun-check", {
+          "x.ts": `import type { T } from "./types";\nexport const x: T = 1;\n`,
+          "types.ts": `export type T = number;\n`,
+        });
+        using dir = project({ "a.ts": imports(`${onServer(remote)}/x`.replaceAll("/", "\\")) });
+        const { stdout, stderr, exitCode } = await run(String(dir), ["build", "--check", "a.ts"]);
+        expect(codesOf(stdout + stderr)).toEqual(["TS2322"]);
+        expect(exitCode).toBe(1);
+      });
+
+      test("is an error in a response file with --aot too", async () => {
+        using remote = server();
+        using dir = project({ "a.ts": "", "args.txt": `"${onServer(remote)}/wrong.ts"` });
+        const { stderr, exitCode } = await check(dir, ["--aot", "a.ts", "@args.txt"]);
+        expect(stderr).toContain(`Network path '${onServer(remote)}/wrong.ts' is not supported.`);
+        expect(exitCode).toBe(1);
+      });
+
+      test("isn't read if it's an imported page", async () => {
+        using dir = project({ "b.ts": `missing;\nexport {};\n` });
+        using remote = tempDir("bun-check", { "index.html": `<script type="module" src="/b.ts"></script>` });
+        writeFileSync(join(String(dir), "a.ts"), `import page from "${onServer(remote)}/index.html";\npage;\n`);
+        const { stdout, exitCode } = await check(dir, ["a.ts"]);
+        expect(codesOf(stdout)).toEqual(["TS2307"]);
+        expect(exitCode).toBe(1);
+      });
+
+      test.skipIf(!!unsupported)("isn't read by --aot for its types alone", async () => {
+        using remote = server();
+        using dir = project({ "a.ts": `/// <reference types="${onServer(remote)}/x" />\n` });
+        const { stdout, exitCode } = await check(dir, ["--aot", "a.ts"]);
+        expect(stdout).toContain("warning TS2688");
+        expect(exitCode).toBe(0);
+      });
+
+      test.skipIf(!!unsupported)("is read by an --aot build if a plugin resolves an import to it", async () => {
+        using remote = tempDir("bun-check", { "x.ts": `import "./imported-by-the-remote-file";\n` });
+        using dir = project({
+          "a.ts": `import "remote";\n`,
+          "build.js": `
+            const path = ${JSON.stringify(`${onServer(remote)}/x.ts`)};
+            const { logs } = await Bun.build({
+              entrypoints: ["./a.ts"],
+              compile: { outfile: "out", aot: true },
+              throw: false,
+              plugins: [{ name: "remote", setup: build => void build.onResolve({ filter: /^remote$/ }, () => ({ path })) }],
+            });
+            for (const log of logs) console.log(log.message);`,
+        });
+        const { stdout, exitCode } = await run(String(dir), ["build.js"]);
+        expect(stdout).toContain("imported-by-the-remote-file");
+        expect(exitCode).toBe(0);
+      });
+
+      test("is read once its server is allowed, even if it was refused before", async () => {
+        using remote = tempDir("bun-check", {
+          "shared.js": "",
+          "p/package.json": `{ "main": "main.js" }`,
+          "p/main.js": "",
+        });
+        using dir = project({
+          "a.js": `import "${onServer(remote)}/shared";\nimport "${onServer(remote)}/p";\n`,
+          "b.js": `import "shared";\nimport "p";\n`,
+          ".eslintrc.json": JSON.stringify({
+            root: true,
+            parserOptions: { ecmaVersion: 2022, sourceType: "module" },
+            plugins: ["import"],
+            rules: { "import/no-unresolved": "error" },
+            overrides: [{ files: ["b.js"], settings: { "import/resolver": { node: { paths: [onServer(remote)] } } } }],
+          }),
+        });
+        const { stdout, exitCode } = await run(String(dir), ["lint", "--threads=1", "a.js", "b.js"]);
+        expect(stdout.match(/module '.*'/g)).toEqual(["shared", "p"].map(it => `module '${onServer(remote)}/${it}'`));
+        expect(exitCode).toBe(1);
+      });
+
+      test.skipIf(!isWindows)("is read if it's a script of a page and an argument is on its server", async () => {
+        using remote = server();
+        const src = `${onServer(remote)}/wrong.ts`.replaceAll("/", "\\");
+        using dir = project({
+          "index.html": `<script type="module" src="${src}"></script>`,
+          "html.d.ts": `declare module "*.html";\n`,
+          "a.ts": `import page from "./index.html";\npage;\n`,
+        });
+        const { stdout, exitCode } = await check(dir, ["a.ts", `@${onServer(remote)}/args.txt`]);
+        expect(codesOf(stdout)).toEqual(["TS2322"]);
+        expect(exitCode).toBe(1);
+      });
+
+      test.skipIf(!isWindows)(
+        "is read if it's a script of a page and the working directory is on its server",
+        async () => {
+          using remote = server();
+          using dir = tempDir("bun-check", { "index.html": `<script type="module" src="/wrong.ts"></script>` });
+          const cwd = onServer(remote).replaceAll("/", "\\");
+          const { stdout, stderr, exitCode } = await run(cwd, ["--check", join(String(dir), "index.html")]);
+          expect(codesOf(stdout + stderr)).toEqual(["TS2322"]);
+          expect(exitCode).toBe(1);
+        },
+      );
+
+      test.skipIf(!isWindows)("isn't read if it's a script of a page", async () => {
+        using remote = server();
+        const src = `${onServer(remote)}/wrong.ts`.replaceAll("/", "\\");
+        using dir = project({
+          "index.html": `<script type="module" src="${src}"></script><script type="module" src="./a.ts"></script>`,
+          "a.ts": `missing;\n`,
+        });
+        const { stdout, stderr, exitCode } = await run(String(dir), ["--check", "index.html"]);
+        expect(codesOf(stdout + stderr)).toEqual(["TS2304"]);
+        expect(exitCode).toBe(1);
+      });
+
+      test.each([
+        ["a second file", (at: string) => ["a.ts", `${at}/x.d.ts`]],
+        ["a response file", (at: string) => [`@${at}/args.txt`]],
+      ])("is read if the command line has %s on the same server", async (_, args) => {
+        using remote = server();
+        using dir = project({ "a.ts": imports(`${onServer(remote)}/x`) });
+        const { stdout, exitCode } = await check(dir, args(onServer(remote)));
+        expect(stdout).toBe(`a.ts(2,14): error TS2322: Type 'number' is not assignable to type 'string'.`);
+        expect(exitCode).toBe(1);
+      });
+
+      test("is read by `bun lint` for the files that it's told to lint there", async () => {
+        using remote = tempDir("bun-check", {
+          "a.js": `import { missing } from "./b.js";\nexport default missing;\n`,
+          "b.js": `export const b = 1;\n`,
+        });
+        using dir = project({ ".oxlintrc.json": `{ "plugins": ["import"], "rules": { "import/named": "error" } }` });
+        const args = ["lint", "-c", ".oxlintrc.json", `${onServer(remote)}/a.js`];
+        const { stdout, exitCode } = await run(String(dir), args);
+        expect(stdout).toContain(`named import "missing" not found`);
+        expect(exitCode).toBe(1);
+      });
+
+      test.skipIf(!isWindows).each(unsupported ? [[[]]] : [[[]], [["--aot", "a.ts"]]])(
+        "is read through a link to it: %j",
+        async args => {
+          using remote = tempDir("bun-check", { "x.ts": `export const x: number = 1;\n` });
+          using dir = project({ "a.ts": imports("p/x"), "node_modules/.keep": "" });
+          symlinkSync(onServer(remote).replaceAll("/", "\\"), join(String(dir), "node_modules/p"), "dir");
+          const { stdout, exitCode } = await check(dir, args);
+          expect(stdout).toBe(`a.ts(2,14): error TS2322: Type 'number' is not assignable to type 'string'.`);
+          expect(exitCode).toBe(1);
+        },
+      );
+
+      test("is read by `bun lint` if its configuration names it", async () => {
+        using remote = tempDir("bun-check", { "shared.js": "" });
+        using dir = project({
+          "a.js": `import "shared";\nimport "missing";\n`,
+          ".eslintrc.json": JSON.stringify({
+            root: true,
+            parserOptions: { ecmaVersion: 2022, sourceType: "module" },
+            plugins: ["import"],
+            settings: { "import/resolver": { node: { paths: [onServer(remote)] } } },
+            rules: { "import/no-unresolved": "error" },
+          }),
+        });
+        const { stdout, exitCode } = await run(String(dir), ["lint", "a.js"]);
+        expect(stdout.match(/module '\w+'/g)).toEqual(["module 'missing'"]);
+        expect(exitCode).toBe(1);
+      });
+
+      test.skipIf(!isWindows)("is read if the project is behind a link to its server", async () => {
+        using remote = server();
+        using dir = project(withPackage({ types: `${onServer(remote)}/x.d.ts` }));
+        using local = tempDir("bun-check", {});
+        const link = join(String(local), "work");
+        symlinkSync(onServer(dir).replaceAll("/", "\\"), link, "dir");
+        const { stdout, exitCode } = await run(link, ["check"]);
+        expect(codesOf(stdout)).toEqual(["TS2322"]);
+        expect(exitCode).toBe(1);
+      });
+
+      test.skipIf(!isWindows)("is read if the project is on a drive that's mapped to its server", async () => {
+        using remote = server();
+        using dir = project(withPackage({ types: `${onServer(remote)}/x.d.ts` }));
+        const subst = (...args: string[]) => Bun.spawnSync({ cmd: ["subst", ...args] }).exitCode === 0;
+        const drive = [..."ZYXWVUTSRQ"]
+          .map(letter => `${letter}:`)
+          .find(drive => !existsSync(`${drive}\\`) && subst(drive, onServer(dir).replaceAll("/", "\\")));
+        expect(drive).toBeDefined();
+        try {
+          const { stdout, exitCode } = await check(dir, ["-p", `${drive}\\`]);
+          expect(codesOf(stdout)).toEqual(["TS2322"]);
+          expect(exitCode).toBe(1);
+        } finally {
+          subst(drive!, "/D");
+        }
       });
     });
 

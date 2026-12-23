@@ -692,7 +692,21 @@ INLINE i64 mix(u64 bits) { return (bits ^ bits >> 32) * 0x9e3779b97f4a7c15 >> 35
 // This one, found by search, takes 1.2 at every size up to a million. It is worse for some distances between addresses.
 INLINE i64 hash_bits(V v) { return V_is_number(v) ? (v ^ v >> 32) * 0xc375d3390972e715 >> 35 : mix(v); }
 // image.ts computes the same.
-OUTLINE i64 str_rehash(P s) {
+INLINE u32 hash_with(u32 hash, u64 eight) { return ((hash ^ hash >> 15) + (u32)eight * 0x85ebca6b + __builtin_rotateleft32((u32)(eight >> 32) * 0xc2b2ae35, 13)) * 0x9e3779b1; }
+INLINE u32 keep_hash(P s, u32 hash) {
+  hash = (hash ^ hash >> 15) * 0x9e3779b1;
+  return (EXTRA(s) |= (hash ^ hash >> 16) << 3) >> 3;
+}
+INLINE B is_easy_to_hash(P s) { return LEN(s) && !IS_WIDE(s) && !is_rope(s); }
+INLINE u32 hash_easily(P s) {
+  u32 hash = LEN(s);
+  u64 left = LEN(s);
+  P at = DATA(s);
+#pragma nounroll
+  for (; left > 8; at += 8, left -= 8) hash = hash_with(hash, UNTYPED(u64, at));
+  return keep_hash(s, hash_with(hash, UNTYPED(u64, at) & UNTYPED(u64, state.mask + 16 - left)));
+}
+OUTLINE i64 hash_any_text(P s) {
   // The mover indexes a table again, and the hash of a shelved key happens to be zero.
   if (UNLIKELY(is_rope(s)) && is_collecting) return 0;
   flatten(s);
@@ -700,16 +714,15 @@ OUTLINE i64 str_rehash(P s) {
 #pragma nounroll
   for (u64 at = 0, length = LEN(s); at < length; at += 8) {
     u64 mask = UNTYPED(u64, state.mask + 16 - i64_min(length - at, 8)), word = UNTYPED(u64, DATA(s) + at) & mask;
-    auto add = [&](u64 eight) { hash = ((hash ^ hash >> 15) + (u32)eight * 0x85ebca6b + __builtin_rotateleft32((u32)(eight >> 32) * 0xc2b2ae35, 13)) * 0x9e3779b1; };
     if (UNLIKELY(IS_WIDE(s))) {
       word = __builtin_bit_cast(u64, __builtin_convertvector(units_at(s, at), HalfChunk)) & mask;
-      if (u64 high = __builtin_bit_cast(u64, __builtin_convertvector(units_at(s, at) >> 8, HalfChunk)) & mask) add(high);
+      if (u64 high = __builtin_bit_cast(u64, __builtin_convertvector(units_at(s, at) >> 8, HalfChunk)) & mask) hash = hash_with(hash, high);
     }
-    add(word);
+    hash = hash_with(hash, word);
   }
-  hash = (hash ^ hash >> 15) * 0x9e3779b1;
-  return (EXTRA(s) |= (hash ^ hash >> 16) << 3) >> 3;
+  return keep_hash(s, hash);
 }
+OUTLINE i64 str_rehash(P s) { return LIKELY(is_easy_to_hash(s)) ? hash_easily(s) : hash_any_text(s); }
 INLINE i64 str_hash(P s) { return EXTRA(s) >> 3 ?: str_rehash(s); }
 // Of a few of the bytes, of which there are at least two.
 INLINE u32 hash_of_samples(P data, u64 size) {

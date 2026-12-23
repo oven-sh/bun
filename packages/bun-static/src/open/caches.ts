@@ -51,7 +51,7 @@ export const [MEMO_KEY, MEMO_WHERE] = [8, 12].map(offset => load(word(MEMO, offs
 /** Sets MEMO as `first_memo` does, and tells whether it is about this body. Only parts have larger tables. */
 export function findsMemo(access: "reads" | "stores", body: Node, key: Node) {
   const [first, mask] = access === "reads" ? [0, RUNTIME.READS_MASK] : [16 * RUNTIME.MEMOS, RUNTIME.STORES_MASK];
-  const hash = bitAnd(low(shr(mul(load(word(body, 0, "i64")), 0x9e3779b97f4a7c15n), 45)), ~3);
+  const hash = low(shr(mul(load(word(body, 0, "i64")), 0x9e3779b97f4a7c15n), 45));
   const at = add(add(load(state("memos")), first), unsigned(bitAnd(add(hash, low(key)), mask)));
   return seq(set(MEMO, at), hits(body, MEMO, 0));
 }

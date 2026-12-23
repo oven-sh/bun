@@ -1191,7 +1191,7 @@ impl<'c> Legacy<'_, '_, 'c> {
                 validate_schema(&config, &inner).map_err(|it| referenced(&it.message))?;
                 return self.object_data(&mut config, &inner);
             }
-            return match presets::find(&what).filter(|_| is_built_in) {
+            return match presets::find(&what, self.reader.registry).filter(|_| is_built_in) {
                 Some(objects) => self.preset(objects, &inner),
                 None => Err(config_missing(name, &context.path)),
             };

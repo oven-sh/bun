@@ -717,7 +717,7 @@ impl Rc<'_, '_> {
                     b"\" in extends. Oxlint does not support ESLint shared configs. If this is a file path, add a file extension (e.g., \".json\").",
                 ]));
             }
-            if let Some(objects) = presets::find(name) {
+            if let Some(objects) = presets::find(name, self.reader.registry) {
                 for object in &objects {
                     let object = self.reader.object(object)?;
                     self.reader.objects.push(object);

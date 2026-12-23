@@ -12007,6 +12007,307 @@ export const b7 = row !== null && row.deep !== null && row.deep.c === "x";
       });
     });
 
+    // typescript-eslint 8.73 added this rule. The other built-in rules are those of 8.71.
+    describe("no-unsafe-class-instance-assignment", () => {
+      const id = "@typescript-eslint/no-unsafe-class-instance-assignment";
+      const text = `class Point { x = 0 }
+export const literal: Point = { x: 1 }
+export const instance: Point = new Point()
+declare const plain: { x: number };
+export const points: Point[] = [plain, new Point()];
+`;
+      const expected = [
+        "2:31 This object literal is used where an instance of class \`Point\` is expected.",
+        "5:33 This value is used where an instance of class \`Point\` is expected, but was not created by its constructor.",
+      ];
+      // The package's rule, which needs `checker.getContextualType()`. A rule in JavaScript can't call that.
+      const theirs = `{ meta: { schema: [] }, create: context => ({ Program(node) { context.report({ node, message: "theirs" }); } }) }`;
+      const eslintConfig = (setting: string) => `export default [{
+        files: ["**/*.ts"],
+        plugins: { "@typescript-eslint": { meta: { name: "@typescript-eslint/eslint-plugin", version: "8.76.0" }, rules: { "no-unsafe-class-instance-assignment": ${theirs} } } },
+        languageOptions: { parser: { meta: { name: "typescript-eslint/parser" } }, parserOptions: { projectService: true } },
+        rules: { ${JSON.stringify(id)}: ${setting} },
+      }];`;
+      const oxlintrc = JSON.stringify({
+        plugins: ["typescript"],
+        categories: { correctness: "off" },
+        rules: { "typescript/no-unsafe-class-instance-assignment": "error" },
+      });
+      const bunfig = (setting: string) =>
+        `[lint]\ntypeAware = true\n\n[lint.rules]\n${JSON.stringify(id)} = ${setting}\n`;
+      const project = { "tsconfig.json": files["tsconfig.json"], "a.ts": text };
+      /** `<line>:<column> <message>` of each report of the `unix` format, and what follows the reports. */
+      const run = async (config: Record<string, string>, ...flags: string[]) => {
+        const { raw, stderr, exitCode } = await lint({ ...project, ...config }, ["-f", "unix", ...flags, "a.ts"], {
+          mayFail: true,
+        });
+        const reports = [...raw.matchAll(/a\.ts:(\d+:\d+): (.*) \[Error\/.*\]/g)].map(it => `${it[1]} ${it[2]}`);
+        return { reports, stderr, exitCode };
+      };
+
+      test.each([
+        ["an ESLint config", { "eslint.config.js": eslintConfig(`"error"`) }, []],
+        ["only a bunfig.toml", { "bunfig.toml": bunfig(`"error"`) }, []],
+        ["an .oxlintrc.json and --type-aware", { ".oxlintrc.json": oxlintrc }, ["--type-aware"]],
+      ])("reports a value that isn't an instance of the class, with %s", async (_, config, flags) => {
+        expect(await run(config, ...flags)).toEqual({
+          reports: expected,
+          stderr: expect.not.stringContaining("error:"),
+          exitCode: 1,
+        });
+      });
+
+      test("with an .oxlintrc.json it needs --type-aware, like the other rules with types", async () => {
+        expect(await run({ ".oxlintrc.json": oxlintrc })).toEqual({ reports: [], stderr: "", exitCode: 0 });
+      });
+
+      test("--no-native-plugin-rules runs the package's rule instead", async () => {
+        const { reports, exitCode } = await run(
+          { "eslint.config.js": eslintConfig(`"error"`) },
+          "--no-native-plugin-rules",
+        );
+        expect({ reports, exitCode }).toEqual({ reports: ["1:1 theirs"], exitCode: 1 });
+      });
+
+      test("it takes no options", async () => {
+        const [eslint, ours] = await Promise.all([
+          run({ "eslint.config.js": eslintConfig(`["error", { allow: [] }]`) }),
+          run({ "bunfig.toml": bunfig(`["error", { allow = [] }]`) }),
+        ]);
+        expect(eslint).toEqual({
+          reports: [],
+          stderr: expect.stringContaining(`Value [{"allow":[]}] should NOT have more than 0 items.`),
+          exitCode: 2,
+        });
+        expect(ours).toEqual({
+          reports: [],
+          stderr: expect.stringContaining(`error: ${id} takes no options`),
+          exitCode: 2,
+        });
+      });
+
+      // `// <column> <what>, ..` at the end of a line lists what the line reports: `literal` is the message about an
+      // object literal, `value` the other one.
+      const marked = (text: string) =>
+        text.split("\n").flatMap((line, i) =>
+          (line.split(" // ")[1]?.split(", ") ?? []).map(it => {
+            const [column, what] = it.split(" ");
+            return `${i + 1}:${column} ${what}`;
+          }),
+        );
+      const kinds = async (files: Record<string, string>, name: string, ...flags: string[]) => {
+        const { raw } = await lint(files, ["-f", "unix", ...flags, name]);
+        return [...raw.matchAll(/:(\d+:\d+): This (object literal|value) is used where .* \[Error\/.*\]/g)].map(
+          it => `${it[1]} ${it[2] === "value" ? "value" : "literal"}`,
+        );
+      };
+      const strict = {
+        strict: true,
+        noEmit: true,
+        target: "esnext",
+        module: "esnext",
+        moduleResolution: "bundler",
+        lib: ["esnext"],
+        types: [],
+      };
+
+      // typescript-eslint's tests don't have all of these. What's expected here follows from its code.
+      test("every place that expects a type is checked", async () => {
+        const sites = `class Point { x = 0 }
+declare const plain: { x: number };
+declare const plains: { x: number }[];
+declare const ok: boolean;
+declare function draw(...points: Point[]): void;
+declare let p: Point;
+declare let q: Point | undefined;
+declare const points: Point[];
+declare const holder: { p?: Point };
+export const fromArray: Point[] = [plain, ...plains]; // 36 value
+export const fromObject: { p: Point; q: Point } = { p: plain, q: { x: 1 } }; // 56 value, 66 literal
+export const fromArrow = (): Point => plain; // 39 value
+p = plain; // 5 value
+q ||= plain; // 7 value
+q &&= plain; // 7 value
+q ??= plain; // 7 value
+draw(plain, ...plains); // 6 value
+new Set<Point>([plain]); // 17 value
+p = ok ? plain : new Point(); // 10 value
+export const fromLogical: Point | false = ok && plain; // 49 value
+p = q ?? plain; // 10 value
+p = (draw(), plain, plain); // 21 value
+p = plain as Point; // 5 value
+p = <Point>plain; // 12 value
+export const fromSatisfies = plain satisfies Point; // 30 value
+export const fromConst: Point = { x: 1 } as const; // 33 value, 33 literal
+export function* fromYield(): Generator<Point> { yield plain; } // 56 value
+export function fromReturn(): Point { return plain; } // 46 value
+export function fromParam(a: Point = plain) { return a; } // 38 value
+export class FromMember { static a: Point = plain; b: Point = plain; accessor c: Point = plain; } // 45 value, 63 value, 90 value
+export const [fromArrayPattern = plain]: Point[] = points; // 34 value
+export const { p: fromObjectPattern = plain } = holder; // 39 value
+[p = plain] = points; // 6 value
+({ p: p = plain } = holder); // 11 value
+({ p = plain } = holder);
+for ([p = plain] of [points]) draw(p); // 11 value
+export const inferred = { x: 1 };
+`;
+        const jsx = `declare global {
+  namespace JSX {
+    interface Element {}
+    interface ElementChildrenAttribute { children: {} }
+  }
+}
+class Point { x = 0 }
+declare const plain: { x: number };
+declare const plains: { x: number }[];
+declare function One(props: { at?: Point; children?: Point }): JSX.Element;
+declare function Many(props: { children: Point[] }): JSX.Element;
+export const attribute = <One at={plain} />; // 35 value
+export const child = <One>{plain}</One>; // 28 value
+export const instances = <One at={new Point()}>{new Point()}</One>;
+export const spreadAttribute = <One {...{ at: plain }} />; // 47 value
+export const spreadChild = <Many>{...plains}</Many>;
+export const children = <Many>{plain}{new Point()}</Many>; // 32 value
+export const empty = <One>{}</One>;
+`;
+        const files = {
+          "tsconfig.json": JSON.stringify({ compilerOptions: { ...strict, jsx: "preserve" } }),
+          ".oxlintrc.json": oxlintrc,
+          "sites.ts": sites,
+          "jsx.tsx": jsx,
+        };
+        const [inSites, inJsx] = await Promise.all([
+          kinds(files, "sites.ts", "--type-aware"),
+          kinds(files, "jsx.tsx", "--type-aware"),
+        ]);
+        expect(inSites).toEqual(marked(sites));
+        expect(inJsx).toEqual(marked(jsx));
+      });
+
+      test("in JavaScript, the type comes from JSDoc, and a cast is checked like an `as`", async () => {
+        const text = `export class Point { x = 0 }
+/** @type {{ x: number }} */
+const plain = { x: 1 };
+/** @param {Point} point */
+function take(point) { return point; }
+/** @type {Point} */
+export const a = { x: 1 }; // 18 literal
+export const b = { x: 1 };
+export const c = /** @type {Point} */ (plain); // 40 value
+export const d = /** @type {Point} */ ({ x: 1 }); // 40 literal
+take(/** @type {Point} */ (plain)); // 28 value
+take(/** @satisfies {Point} */ (plain)); // 32 value, 33 value
+take(plain); // 6 value
+/** @type {Point} */
+export const e = /** @type {{ x: number }} */ (new Point()); // 47 value
+export const f = /** @type {Point} */ (new Point());
+`;
+        const files = {
+          "package.json": `{ "type": "module" }`,
+          "tsconfig.json": JSON.stringify({ compilerOptions: { ...strict, allowJs: true, checkJs: true } }),
+          "main.mjs": text,
+        };
+        const eslintConfig = `export default [{
+          files: ["**/*.mjs"],
+          plugins: { "@typescript-eslint": { meta: { name: "@typescript-eslint/eslint-plugin" } } },
+          languageOptions: { parser: { meta: { name: "typescript-eslint/parser" } }, parserOptions: { projectService: true } },
+          rules: { ${JSON.stringify(id)}: "error" },
+        }];`;
+        const [forOxlint, ours, forEslint] = await Promise.all([
+          kinds({ ...files, ".oxlintrc.json": oxlintrc }, "main.mjs", "--type-aware"),
+          kinds({ ...files, "bunfig.toml": bunfig(`"error"`) }, "main.mjs"),
+          kinds({ ...files, "eslint.config.js": eslintConfig }, "main.mjs"),
+        ]);
+        expect(forOxlint).toEqual(marked(text));
+        expect(ours).toEqual(marked(text));
+        // typescript-eslint's tree has no node for a cast. The operand is checked against the type it's cast to, and the
+        // cast against nothing.
+        expect(forEslint).toEqual(marked(text).filter(it => it !== "12:32 value" && it !== "15:47 value"));
+      });
+
+      test("a member of a union is compared with the members of the union that's expected", async () => {
+        const text = `class Point { x = 0 }
+class Other { y = 0 }
+class Third { x = 0 }
+declare const plain: { x: number };
+declare const either: Point | Other;
+declare const mixed: Point | { x: number };
+declare const third: Third | Other;
+declare function draw(shape: Point | Other | undefined): void;
+draw(either);
+draw(plain); // 6 value
+draw(mixed); // 6 value
+draw(third); // 6 value
+draw(undefined);
+export function generic<T extends { x: number }>(value: T, more: T | Other) {
+  const a: T | Point = value; // 24 value
+  const b: T | Other | Point = more; // 32 value
+  const c: T | Other = more;
+  return [a, b, c];
+}
+`;
+        const files = {
+          "tsconfig.json": JSON.stringify({ compilerOptions: strict }),
+          ".oxlintrc.json": oxlintrc,
+          "a.ts": text,
+        };
+        expect(await kinds(files, "a.ts", "--type-aware")).toEqual(marked(text));
+      });
+
+      // typescript-eslint 8.76.0 does the same: what the subclass extends is an intersection, which isn't a class.
+      test("an instance of a class that extends a mixin is reported", async () => {
+        const text = `class Model { id = 0 }
+type Constructor = new (...args: any[]) => object;
+function Timestamped<Base extends Constructor>(Base: Base) {
+  return class extends Base { createdAt = new Date(); };
+}
+class Post extends Timestamped(Model) {}
+class Draft extends Model {}
+declare function save(model: Model): void;
+save(new Post()); // 6 value
+save(new Draft());
+`;
+        const files = {
+          "tsconfig.json": JSON.stringify({ compilerOptions: strict }),
+          ".oxlintrc.json": oxlintrc,
+          "a.ts": text,
+        };
+        expect(await kinds(files, "a.ts", "--type-aware")).toEqual(marked(text));
+      });
+
+      test("typescript-eslint/disable-type-checked turns it off without the package", async () => {
+        const config = (more: string) => `export default [
+          {
+            files: ["**/*.ts", "**/*.js"],
+            plugins: { "@typescript-eslint": { meta: { name: "@typescript-eslint/eslint-plugin" } } },
+            languageOptions: { parser: { meta: { name: "typescript-eslint/parser" } }, parserOptions: { projectService: true } },
+            rules: { ${JSON.stringify(id)}: "error" },
+          },${more}
+        ];`;
+        const files = {
+          "tsconfig.json": JSON.stringify({ compilerOptions: { ...strict, allowJs: true, checkJs: true } }),
+          "a.ts": "class Point { x = 0 }\nexport const a: Point = { x: 1 };\n",
+          "b.js": "class Point { x = 0 }\n/** @type {Point} */\nexport const a = { x: 1 };\n",
+        };
+        const found = async (more: string, ...flags: string[]) => {
+          const { raw, stderr } = await lint({ ...files, "eslint.config.js": config(more) }, [
+            "-f",
+            "unix",
+            ...flags,
+            "a.ts",
+            "b.js",
+          ]);
+          // A rule that's on for a file that gets no types is skipped with a warning.
+          return { reports: [...raw.matchAll(/([ab]\.[jt]s:\d+:\d+): /g)].map(it => it[1]), stderr };
+        };
+        const off = `{ files: ["**/*.js"], extends: ["typescript-eslint/disable-type-checked"] },`;
+        const quiet = expect.not.stringContaining("Skipped");
+        expect(await found("")).toEqual({ reports: ["a.ts:2:25", "b.js:3:18"], stderr: quiet });
+        expect(await found(off)).toEqual({ reports: ["a.ts:2:25"], stderr: quiet });
+        expect(await found(off, "--type-aware")).toEqual({ reports: ["a.ts:2:25"], stderr: quiet });
+      });
+    });
+
     // TypeScript 7 treats `/** @type {T} */ (e)` in JavaScript as `(e as T)`.
     describe("a JSDoc cast", () => {
       const project = {

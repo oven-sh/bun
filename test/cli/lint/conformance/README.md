@@ -8,7 +8,7 @@ commits, and `licenses/` has the license of each (MIT, and Apache 2.0 for `@esli
 |                           | version | rules | cases |
 | ------------------------- | ------- | ----- | ----- |
 | eslint                    | 10.12.0 | 218   | 22797 |
-| typescript-eslint         | 8.71.1  | 136   | 29865 |
+| typescript-eslint         | 8.71.1  | 137   | 30009 |
 | eslint-plugin-react-hooks | 7.0.0   | 2     | 1325  |
 | eslint-plugin-import      | 2.32.0  | 41    | 2451  |
 | eslint-plugin-n           | 18.4.1  | 4     | 1530  |
@@ -28,6 +28,16 @@ optional chain short-circuits (typescript-eslint#12927). Its cases, here and in 
 One of these cases fails, and 28 in `more/reviews` (with `--every-typed=1`: the sample of `expected-more.txt` has two of them),
 because upstream's fix is wrong there. Upstream makes `foo?.bar && b` of `a && (foo && foo.bar && b)`, which loses the `a`, and
 `(a && foo?.bar` of `(a && foo) && foo.bar`, which loses a parenthesis.
+
+`no-unsafe-class-instance-assignment` follows typescript-eslint 8.76.0. 8.71.1 doesn't have the rule: 8.73.0 added it, and 8.76.0
+stops it from comparing a recursive type with itself without end (typescript-eslint#13229). Its fixture is what
+`extract-typescript-eslint.ts` records from a checkout of the tag `v8.76.0`: 144 cases, all with types. They are linted in the
+project of 8.71.1 that the bundle has. The `tsconfig.json` of 8.76.0 also has `esModuleInterop`, and none of the cases imports
+anything. The checkout of 8.71.1 can't record the fixture with only the rule and its tests added: the rule uses
+`defineRuleListener`, which 8.71.1 doesn't have. `sync.ts` without arguments writes the bundle from one checkout and drops this
+fixture. Add it again with `sync.ts --file`: `../conformance.test.ts` runs this rule's suite by itself and fails without it.
+A type that nests more than 1,000 levels deep is taken for infinite, and nothing is reported where one is expected. 8.76.0
+follows such a type until its stack overflows.
 
 The commits of eslint and typescript-eslint are `main`, a few commits after the release: the tests come from there. What is
 recorded is what the release reports: `lib` of eslint 10.12.0 and the rules of typescript-eslint 8.71.1 as they are published. The cases of a plugin's rule are those of the plugin, of eslint-plugin-import-x for `import`, and

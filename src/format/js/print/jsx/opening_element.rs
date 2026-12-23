@@ -161,7 +161,7 @@ impl<'a> Format<'a> for FormatOpeningElement<'a> {
                     let bracket_same_line = match attributes.is_empty() {
                         true => !name_has_comments,
                         false => {
-                            f.options().bracket_same_line.value()
+                            f.options().has_jsx_bracket_on_same_line()
                                 && !last_attribute_has_trailing_comments
                         }
                     };

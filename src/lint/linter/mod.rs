@@ -74,8 +74,8 @@ pub use resolved::{
 use resolved::{Prepared, Skipped, Slot};
 pub use schema::{EntryPart, OptionMistake, Step, mistake_in_options, schema_and_defaults};
 pub use syntax::{
-    Rejection, TypesInJavaScript, is_flow_file, may_be_misread, oxfmt_rejection, parse_error,
-    parse_errors, prettier_rejection, redeclarations, rejected_by_prettier_with,
+    Rejection, is_flow_file, may_be_misread, oxfmt_rejection, parse_error, parse_errors,
+    prettier_rejection, redeclarations,
 };
 
 use crate::ast::File;

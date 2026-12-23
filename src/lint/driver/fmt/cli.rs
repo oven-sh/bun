@@ -158,7 +158,7 @@ const PRETTIER_COMPAT: &[Param] = &[
     clap::param!(
         "--experimental-operator-position <where>  <b>end<r> <d>(default)<r> or <b>start<r>"
     ),
-    clap::param!("--jsx-bracket-same-line         The old name of <b>--bracket-same-line<r>"),
+    clap::param!("--jsx-bracket-same-line         Like <b>--bracket-same-line<r>, for JSX only"),
     clap::param!("--cache                         No effect. Every run formats every file"),
     clap::param!("--cache-location <path>         No effect"),
     clap::param!("--cache-strategy <strategy>     No effect"),

@@ -13,11 +13,11 @@
 mod early;
 pub(super) mod editions;
 
-use super::{Stage, SyntaxError};
+use super::{Reporters, Stage, SyntaxError};
 use crate::ast::{
     Expr, ExprTag, File, Func, Handle, Node, Param, Pat, PatTag, Stmt, StmtKind, StmtTag, VarKind,
 };
-use crate::language::SourceType;
+use crate::language::{PrettierParser, SourceType};
 use crate::semantic::{Declaration, Scope, ScopeKind};
 use crate::span::Span;
 use crate::tokens::{skip_trivia, token_len};
@@ -67,6 +67,69 @@ pub(super) enum OxcPasses {
     Parser,
     /// oxfmt tells oxc's parser not to parse regular expressions.
     ParserOfOxfmt,
+}
+
+/// An error of whichever parser its check runs for.
+#[derive(Copy, Clone)]
+enum Problem<'a> {
+    AwaitOutsideAsync,
+    DeclarationWithoutName,
+    DecoratedParameter,
+    DecoratorWithoutParentheses,
+    DuplicateAttribute(&'a [u8]),
+    EscapeInJsxName,
+    EscapedKeyword,
+    ImportAssertion,
+    ImportMetaInCommonJs,
+    InitializerInSignature,
+    KeywordAsName,
+    MisplacedModifier,
+    ModifierOutOfOrder,
+    ModuleWithoutStringName,
+    PatternAfterRest,
+    PrivateNameAsKey,
+    ReturnOutsideFunction,
+    SeveralLoopVariables,
+    UsingInCase,
+}
+
+impl Problem<'_> {
+    fn message(self) -> Vec<u8> {
+        let message = match self {
+            Problem::AwaitOutsideAsync => {
+                "'await' is only allowed within async functions and at the top levels of modules"
+            }
+            Problem::DeclarationWithoutName => {
+                "A declaration without the 'default' modifier must have a name"
+            }
+            Problem::DecoratedParameter => "Decorators cannot be used to decorate this parameter",
+            Problem::DecoratorWithoutParentheses => {
+                "Leading decorators must be attached to a class declaration"
+            }
+            Problem::DuplicateAttribute(key) => {
+                return [b"Duplicate attribute key '", key, b"'"].concat();
+            }
+            Problem::EscapeInJsxName => "JSX names cannot contain escape sequences",
+            Problem::EscapedKeyword => "Keywords cannot contain escape characters",
+            Problem::ImportAssertion => "Import assertions have been replaced by import attributes",
+            Problem::ImportMetaInCommonJs => "import.meta is only allowed in module code",
+            Problem::InitializerInSignature => {
+                "A parameter initializer is only allowed in a function or constructor implementation"
+            }
+            Problem::KeywordAsName => "A reserved word cannot be used as a name",
+            Problem::MisplacedModifier => "This modifier cannot appear here",
+            Problem::ModifierOutOfOrder => "The order of these modifiers is `const`, `in`, `out`",
+            Problem::ModuleWithoutStringName => {
+                "`module ... {}` declarations must have a string name"
+            }
+            Problem::PatternAfterRest => "Invalid rest operator's argument",
+            Problem::PrivateNameAsKey => "Unexpected private name",
+            Problem::ReturnOutsideFunction => "'return' outside of function",
+            Problem::SeveralLoopVariables => "Only a single variable declaration is allowed here",
+            Problem::UsingInCase => "A 'using' declaration in a 'case' needs a block",
+        };
+        message.into()
+    }
 }
 
 /// Prefixes of the acorn messages for errors that Babel also has, that Babel either doesn't recover from or Prettier
@@ -163,19 +226,9 @@ fn is_module_syntax(statement: &Stmt) -> bool {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum CommonJsExtension {
-    Cjs,
-    /// `import` and `export` are allowed, and compile to `require` and `exports`.
-    Cts,
-}
-
-/// oxlint's parser errors for module-only syntax in a file whose extension makes it CommonJS. The parser continues
-/// after each one.
-pub(super) fn module_syntax_in_commonjs<'a>(
-    file: &'a File<'a>,
-    extension: CommonJsExtension,
-) -> Vec<SyntaxError> {
+/// oxc's parser errors for module-only syntax in a file that it's told is CommonJS. The parser continues after each
+/// one.
+pub(super) fn module_syntax_in_commonjs<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
     let tops = std::cell::RefCell::new(Tops::default());
     // oxc parses the parameters of a non-async arrow function in the enclosing context.
     let is_at_top_level = |node: Node<'a>| {
@@ -203,7 +256,9 @@ pub(super) fn module_syntax_in_commonjs<'a>(
     };
     let mut all = Vec::new();
     let statements = file.body().iter().filter(is_module_syntax);
-    for it in statements.filter(|_| extension == CommonJsExtension::Cjs) {
+    // In TypeScript, `import` and `export` compile to `require` and `exports`.
+    let is_yuku = file.language().prettier_parser == Some(PrettierParser::YukuTs);
+    for it in statements.filter(|_| file.is_javascript() || is_yuku) {
         let start = it.span().start;
         let rest = file.text().get(start as usize..).unwrap_or_default();
         all.push(match rest.starts_with(b"import") {
@@ -215,7 +270,8 @@ pub(super) fn module_syntax_in_commonjs<'a>(
         all.push(
             SyntaxError::oxc_error(it.span(), "Unexpected import.meta expression")
                 .help("import.meta is only allowed in module code")
-                .stage(Stage::Parser),
+                .stage(Stage::Parser)
+                .reported_by(Reporters::Oxc),
         );
     }
     for it in file.exprs_of_kind(ExprTag::Await) {
@@ -258,22 +314,18 @@ pub(super) fn module_syntax_in_commonjs<'a>(
 /// Prettier runs Babel with error recovery and ignores errors that only apply in strict mode, redeclared or undeclared
 /// names, misplaced `return`, `import` and `export`, and more. It's meant to format code that isn't quite right. So
 /// this only reports errors that Prettier is known to throw. It doesn't use the file's scopes.
-///
-/// `finds_candidates` is `false` only in a test that checks it makes no difference.
-pub(super) fn babel_rejection<'a>(
-    file: &'a File<'a>,
-    finds_candidates: bool,
-) -> Option<SyntaxError> {
-    let candidates = finds_candidates.then(|| Candidates::scan(file));
+pub(super) fn babel_rejection<'a>(file: &'a File<'a>) -> Option<SyntaxError> {
+    let candidates = Candidates::scan(file);
     let mut checks = Checks {
         file,
-        candidates: candidates.as_ref(),
+        candidates: Some(&candidates),
         tops: Tops::default(),
         first: None,
         all: Vec::new(),
         noticed: 0,
         parser: Emulated::Babel,
     };
+    checks.returns();
     checks.keywords_as_identifiers();
     checks.early_errors();
     checks.first.map(|it| it.1)
@@ -345,8 +397,7 @@ const CACHE_DEPTH: usize = 16;
 /// The expressions that [`babel_rejection`] needs to look at. Nothing else in `bun fmt` needs the file's expressions
 /// indexed by kind, and sorting all of them costs ten times as much as the checks.
 ///
-/// If a check starts looking at more expressions of a kind, add them HERE. `prettier-refusals.mjs` compares the results
-/// with and without candidates.
+/// If a check starts looking at more expressions of a kind, add them HERE.
 struct Candidates {
     /// `(2 * kind + 1 if in an optional chain, expression index)`. Sorted, which matches the order of
     /// [`File::exprs_of_kind`].
@@ -486,9 +537,11 @@ pub(super) fn first_error<'a>(
     checks.strict_mode();
     checks.octals_in_strict_code();
     checks.keywords_as_identifiers();
-    checks.parameters();
+    if checks.tracks_names() {
+        checks.parameters();
+    }
     checks.early_errors();
-    if parser_error.is_none() {
+    if parser_error.is_none() && checks.tracks_names() {
         checks.redeclarations();
     }
     checks.first.map(|it| it.1)
@@ -668,6 +721,21 @@ impl<'a, 'c> Checks<'a, 'c> {
         matches!(self.parser, Emulated::Oxc(_))
     }
 
+    /// True if Prettier reads the file with `parser`.
+    fn is_for(&self, parser: PrettierParser) -> bool {
+        self.file.language().prettier_parser == Some(parser)
+    }
+
+    /// Decorators, `accessor` and the phases of imports, which acorn lacks.
+    fn has_stage_3_syntax(&self) -> bool {
+        self.is_babel() || self.is_oxc() || self.is_for(PrettierParser::Meriyah)
+    }
+
+    /// Prettier turns meriyah's `lexical` off.
+    fn tracks_names(&self) -> bool {
+        !self.is_for(PrettierParser::Meriyah)
+    }
+
     /// Like [`File::exprs_of_kind`], but limited to the [`Candidates`] if there are any.
     fn exprs_of(&self, tag: ExprTag) -> impl Iterator<Item = Expr<'a>> + use<'a, 'c> {
         let file = self.file;
@@ -685,12 +753,20 @@ impl<'a, 'c> Checks<'a, 'c> {
 
     /// Like [`Checks::fail`], for an error that oxc labels up to `label.end`. See [`SyntaxError::end`].
     fn fail_for(&mut self, label: Span, message: Vec<u8>) {
-        let Span { start: at, end } = label;
         if self.is_babel()
             && !(REJECTED_BY_BABEL.iter()).any(|it| message.starts_with(it.as_bytes()))
         {
             return;
         }
+        self.record(label, message);
+    }
+
+    fn reject(&mut self, at: u32, problem: Problem) {
+        self.record(Span::new(at, 0), problem.message());
+    }
+
+    fn record(&mut self, label: Span, message: Vec<u8>) {
+        let Span { start: at, end } = label;
         if self.is_oxc() {
             return self.all.push(SyntaxError {
                 at,
@@ -1205,9 +1281,16 @@ impl<'a, 'c> Checks<'a, 'c> {
         None
     }
 
-    fn returns(&mut self) {
+    pub(super) fn returns(&mut self) {
         let file = self.file;
-        if file.language().has_function_scope_at_top_level() {
+        let parser = file.language().prettier_parser;
+        let allows_at_top_level = match parser {
+            None => file.language().has_function_scope_at_top_level(),
+            Some(PrettierParser::Acorn) => true,
+            Some(_) => self.is_babel() || file.language().source_type == SourceType::CommonJs,
+        };
+        // ESLint's acorn and flow-parser then allow it in a static block too.
+        if allows_at_top_level && matches!(parser, None | Some(PrettierParser::Flow)) {
             return;
         }
         let in_static_blocks = (file.hir.fns.iter().enumerate())
@@ -1215,12 +1298,12 @@ impl<'a, 'c> Checks<'a, 'c> {
             .map(|it| Func::from_raw(file, it.0 as u32))
             .filter(|it| it.is_in_tree())
             .filter_map(|it| Self::first_return(it.body_statements()?.iter()));
-        let first = Self::first_return(file.body().iter())
+        let first = Self::first_return(file.body().iter().filter(|_| !allows_at_top_level))
             .into_iter()
             .chain(in_static_blocks)
             .min();
         if let Some(at) = first {
-            self.fail(at, "'return' outside of function");
+            self.reject(at, Problem::ReturnOutsideFunction);
         }
     }
 
@@ -1391,6 +1474,7 @@ impl<'a, 'c> Checks<'a, 'c> {
         for it in file.stmts_of_kind(StmtTag::Labeled) {
             if let Some(hir::StmtKind::Labeled { label, .. }) = it.try_raw().map(|it| it.kind)
                 && label.is_keyword_identifier()
+                && !(label == known::arguments && self.has_stage_3_syntax())
             {
                 self.is_reserved(Node::Stmt(it), it.span().start, label);
             }
@@ -1453,7 +1537,11 @@ impl<'a, 'c> Checks<'a, 'c> {
             "Cannot use arguments in class static initialization block"
         } else if name == known::r#await && is_in_static_block {
             "Cannot use await in class static initialization block"
-        } else if name == known::r#await && self.source_type() == SourceType::Module {
+        } else if name == known::r#await
+            && self.source_type() == SourceType::Module
+            // `allowReserved`
+            && !self.is_for(PrettierParser::Acorn)
+        {
             if self.is_oxc() {
                 self.reserved(at);
                 return true;

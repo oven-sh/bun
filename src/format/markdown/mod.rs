@@ -205,6 +205,7 @@ pub fn parse_to_mdast(text: &[u8], with: Extensions, tree: &mut ast::Tree) -> Op
 pub(crate) enum EmbeddedParser {
     /// `babel`, `typescript`
     Script(ScriptLanguage),
+    Flow,
     Json(json::Parser),
     Css(css::Parser),
     Html(html::Parser),
@@ -230,6 +231,7 @@ pub(crate) fn infer_parser(language: &[u8]) -> Option<EmbeddedParser> {
         b"jsonc"
         | b"code-snippets"
         | b"code-workspace"
+        | b"hujson"
         | b"sublime-build"
         | b"sublime-color-scheme"
         | b"sublime-commands"
@@ -249,7 +251,8 @@ pub(crate) fn infer_parser(language: &[u8]) -> Option<EmbeddedParser> {
         | b"gs" | b"jake" | b"jsb" | b"jscad" | b"jsfl" | b"jslib" | b"jsm" | b"jspre" | b"jss"
         | b"mjs" | b"njs" | b"pac" | b"sjs" | b"ssjs" | b"xsjs" | b"xsjslib" | b"start.frag"
         | b"end.frag" | b"wxs" => EmbeddedParser::Script(ScriptLanguage::JavaScript),
-        b"typescript" | b"tsx" | b"ts" | b"typescriptreact" | b"cts" | b"mts" | b"angular-ts" => {
+        b"flow" | b"js.flow" => EmbeddedParser::Flow,
+        b"typescript" | b"tsx" | b"ts" | b"typescriptreact" | b"cts" | b"mts" => {
             EmbeddedParser::Script(ScriptLanguage::TypeScript)
         }
         b"graphql" | b"gql" | b"graphqls" => EmbeddedParser::GraphQl,
@@ -326,6 +329,7 @@ fn format_embedded(
         // A plugin's language, which oxfmt supports too.
         b"svelte" if options.svelte.is_on => EmbeddedParser::Svelte,
         _ if is_oxfmt => oxfmt_parser_for(language)?,
+        b"angular-ts" => EmbeddedParser::Script(ScriptLanguage::TypeScript),
         b"angular-html" => EmbeddedParser::Html(html::Parser::Angular),
         _ => infer_parser(language)?,
     };
@@ -349,10 +353,17 @@ fn format_embedded(
     {
         return None;
     }
+    // Prettier keeps the name of the Markdown file for these.
+    let parser_name: Option<&[u8]> = match (parser, language) {
+        (EmbeddedParser::Flow, _) => Some(b"flow"),
+        (_, b"ts" | b"typescript" | b"tsx") => None,
+        (EmbeddedParser::Script(ScriptLanguage::TypeScript), _) if !is_oxfmt => Some(b"typescript"),
+        _ => None,
+    };
     let options = FormatOptions {
         line_width: LineWidth(width.clamp(1, u32::MAX as usize) as u32),
         line_ending: LineEnding::Lf,
-        parser: None,
+        parser: parser_name.map(Into::into),
         filepath: None,
         range_start: None,
         range_end: None,
@@ -398,17 +409,18 @@ fn format_embedded(
             let scratch = &mut Default::default();
             format_in(code, &options, scratch, &mut out, mode, format_block).is_ok()
         }
-        EmbeddedParser::Script(script) => {
+        EmbeddedParser::Script(_) | EmbeddedParser::Flow => {
             // The file name identifies the dialect.
-            let path: &[u8] = match (script, language) {
-                (ScriptLanguage::JavaScript, b"javascript" | b"js") if is_oxfmt => b"dummy.js",
-                (ScriptLanguage::JavaScript, b"mjs") if is_oxfmt => b"dummy.mjs",
-                (ScriptLanguage::JavaScript, b"cjs") if is_oxfmt => b"dummy.cjs",
-                (ScriptLanguage::JavaScript, _) => b"dummy.jsx",
-                (ScriptLanguage::TypeScript, b"tsx") => b"dummy.tsx",
-                (ScriptLanguage::TypeScript, b"mts") if is_oxfmt => b"dummy.mts",
-                (ScriptLanguage::TypeScript, b"cts") if is_oxfmt => b"dummy.cts",
-                (ScriptLanguage::TypeScript, _) => b"dummy.ts",
+            let path: &[u8] = match language {
+                _ if parser_name.is_some() => b"dummy.md",
+                b"javascript" | b"js" if is_oxfmt => b"dummy.js",
+                b"mjs" if is_oxfmt => b"dummy.mjs",
+                b"cjs" if is_oxfmt => b"dummy.cjs",
+                b"tsx" => b"dummy.tsx",
+                b"mts" => b"dummy.mts",
+                b"cts" => b"dummy.cts",
+                b"ts" | b"typescript" | b"angular-ts" => b"dummy.ts",
+                _ => b"dummy.jsx",
             };
             match (format_block, options.format_javascript) {
                 (Some(format), _) => format(path, code, &options, &mut out),

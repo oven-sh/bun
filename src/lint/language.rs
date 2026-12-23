@@ -60,6 +60,83 @@ pub enum Parser {
     Other,
 }
 
+/// Prettier's parsers for JavaScript and TypeScript. `bun fmt` reads, rejects and prints a file the way one of them does.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum PrettierParser {
+    Babel,
+    BabelFlow,
+    BabelTs,
+    Flow,
+    TypeScript,
+    Acorn,
+    Espree,
+    Meriyah,
+    Oxc,
+    OxcTs,
+    Yuku,
+    YukuTs,
+}
+
+impl PrettierParser {
+    /// `name` is a value of Prettier's `parser` option.
+    pub fn from_name(name: &[u8]) -> Option<PrettierParser> {
+        Some(match name {
+            b"babel" => PrettierParser::Babel,
+            b"babel-flow" => PrettierParser::BabelFlow,
+            b"babel-ts" => PrettierParser::BabelTs,
+            b"flow" => PrettierParser::Flow,
+            b"typescript" => PrettierParser::TypeScript,
+            b"acorn" => PrettierParser::Acorn,
+            b"espree" => PrettierParser::Espree,
+            b"meriyah" => PrettierParser::Meriyah,
+            b"oxc" => PrettierParser::Oxc,
+            b"oxc-ts" => PrettierParser::OxcTs,
+            b"yuku" => PrettierParser::Yuku,
+            b"yuku-ts" => PrettierParser::YukuTs,
+            _ => return None,
+        })
+    }
+
+    /// It's `@babel/parser`. The others produce ESTree's tree.
+    pub fn is_babel(self) -> bool {
+        use PrettierParser::{Babel, BabelFlow, BabelTs};
+        matches!(self, Babel | BabelFlow | BabelTs)
+    }
+
+    pub fn is_flow(self) -> bool {
+        matches!(self, PrettierParser::BabelFlow | PrettierParser::Flow)
+    }
+
+    /// Prettier's `isTypeScript`.
+    pub fn is_typescript(self) -> bool {
+        use PrettierParser::{BabelTs, OxcTs, TypeScript, YukuTs};
+        matches!(self, BabelTs | OxcTs | TypeScript | YukuTs)
+    }
+
+    /// It knows strict mode, so telling what it rejects takes the file's scopes.
+    pub fn needs_scopes(self) -> bool {
+        use PrettierParser::{Acorn, Espree, Meriyah};
+        matches!(self, Acorn | Espree | Meriyah)
+    }
+
+    /// It comes with `@prettier/plugin-oxc` or `@prettier/plugin-yuku`.
+    pub fn is_from_plugin(self) -> bool {
+        use PrettierParser::{Oxc, OxcTs, Yuku, YukuTs};
+        matches!(self, Oxc | OxcTs | Yuku | YukuTs)
+    }
+}
+
+/// How a file got its [`PrettierParser`].
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub enum ParserChoice {
+    /// From its name or from the language around it. Some syntax that the parser lacks is accepted, such as `assert {}`
+    /// and `import source`, and `babel-ts` rejects what `typescript` rejects.
+    #[default]
+    Inferred,
+    /// From the `parser` option.
+    Named,
+}
+
 /// Controls whether a file's globals come from the declarations in its program's types. See
 /// [`File::inferred_globals`](crate::ast::File).
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
@@ -252,6 +329,9 @@ pub struct LanguageOptions {
     /// [`parse_error`](crate::linter::parse_error). `false` with an oxlint config, because oxlint has its own parser
     /// and no `parser` option. Then only files that Bun can't parse are rejected.
     pub rejects_what_parser_rejects: bool,
+    /// Only set by `bun fmt`.
+    pub prettier_parser: Option<PrettierParser>,
+    pub parser_choice: ParserChoice,
     pub flavor: ConfigFlavor,
     /// Set with [`ConfigFlavor::BuiltIn`] when each file's syntax decides whether it's a module. `self` then applies to
     /// files with module syntax, and this copy applies to files without it, which are CommonJS.
@@ -535,6 +615,8 @@ impl LanguageOptions {
                 .iter()
                 .any(|key| is_truthy(parser_options.get(key))),
             rejects_what_parser_rejects: true,
+            prettier_parser: None,
+            parser_choice: ParserChoice::Inferred,
             flavor: ConfigFlavor::Eslint,
             without_module_syntax: None,
             has_oxc_scopes: false,
@@ -734,6 +816,8 @@ impl Default for LanguageOptions {
             isolated_declarations: false,
             wants_types: false,
             rejects_what_parser_rejects: true,
+            prettier_parser: None,
+            parser_choice: ParserChoice::Inferred,
             flavor: ConfigFlavor::Eslint,
             without_module_syntax: None,
             has_oxc_scopes: false,

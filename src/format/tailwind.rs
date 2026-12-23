@@ -83,7 +83,8 @@ pub enum Oxc {
     Absent,
     /// It's listed before the plugin that sorts classes, which reads its tree.
     Before,
-    /// It's listed after that plugin and overrides it, so nothing is sorted in the files that it parses.
+    /// It's listed after that plugin and overrides it, so nothing is sorted in the files that it parses. Also
+    /// `@prettier/plugin-yuku` in any position, because that plugin doesn't know its parsers.
     After,
 }
 

@@ -37,7 +37,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// What `parseUpdateExpression` does at a `<`.
     pub(crate) fn jsx_element_or_fragment(&mut self) -> ExprId {
         if self.recovers() && !self.is_at_jsx_element() {
-            return match self.is_ecmascript {
+            return match self.lx.is_in_ecmascript_file() {
                 // In ECMAScript a JSX element is a primary expression, and this isn't one.
                 true => self.missing_expression(1109),
                 false => self.update_expression_at_less_than(),
@@ -487,10 +487,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     }
 
     /// True if a `#name` is a JSX name whose text includes the `#`, as before TypeScript 7.1, whose `ScanJsxIdentifier`
-    /// took a private identifier for an identifier.
+    /// took a private identifier for an identifier. The printer would drop it.
     #[inline(always)]
     fn reads_private_names_as_jsx_names(&self) -> bool {
-        self.options.dialect.is_typescript_5() || self.options.is_before_typescript_7_1
+        (self.options.dialect.is_typescript_5() || self.options.is_before_typescript_7_1)
+            && !self.options.attach_comments
     }
 
     /// `scanJsxIdentifier`
@@ -685,9 +686,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             true if name == known::empty => {
                 self.add_expr(ExprKind::Missing, self.pos(), self.full_start())
             }
-            // oxc accepts `a-b.c`.
+            // oxc and Prettier's parsers accept `a-b.c`.
             true if self.token() == T::Dot
-                && self.options.dialect.is_oxc()
+                && (self.options.dialect.is_oxc() || self.options.attach_comments)
                 && !bun_core::strings::contains_char(self.lx.text_of(name), b':') =>
             {
                 self.finish_expr(ExprKind::Ident(name), start)
@@ -919,7 +920,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     /// Parses the expression between braces. `parseJsxExpression` stays in the element's context.
     fn jsx_expression(&mut self) -> ExprId {
-        match self.is_ecmascript {
+        match self.lx.is_in_ecmascript_file() {
             true => self.expression_allowing_in(),
             false => self.expression(),
         }

@@ -484,7 +484,7 @@ impl<'a> Emitter<'a, '_> {
                 .is_empty()
         };
         let is_bracket_on_same_line = attributes.is_empty()
-            || (options.bracket_same_line.value()
+            || (options.has_jsx_bracket_on_same_line()
                 && !(node.has(flag::COMMENT) && attributes.last().is_some_and(has_comment_after)));
         let line = match options.attribute_position {
             AttributePosition::Multiline => LineMode::Hard,

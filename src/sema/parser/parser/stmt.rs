@@ -7,6 +7,7 @@ use crate::token::T;
 use crate::{Goal, Rejection};
 use bun_sema::atom::{Atom, known};
 use bun_sema::hir::*;
+use bun_sema::resolve::ParserFamily;
 
 /// Where a node's first token starts (`pos`), and `node.Pos()` (`full`).
 #[derive(Copy, Clone)]
@@ -183,6 +184,15 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 T::OpenBrace | T::OpenBracket => true,
                 // acorn's `isLet`
                 T::In | T::InstanceOf if is_ecmascript => false,
+                // Babel's `isReservedWordOnNewLineAfterLet`, which meriyah and oxfmt's oxc have too.
+                token
+                    if token.is_reserved_word()
+                        && p.newline_before()
+                        && p.options.attach_comments
+                        && p.options.dialect.family != ParserFamily::Estree =>
+                {
+                    false
+                }
                 token if is_ecmascript && !p.options.compiles => token.is_identifier_or_keyword(),
                 _ => p.is_binding_identifier(),
             }

@@ -1054,7 +1054,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 }
                 Some(_) => false,
             };
-            if may_end_at_brace && !self.is_ecmascript {
+            if may_end_at_brace && !self.lx.takes_all_of_ecmascript() {
                 self.reject(Rejection::Reported);
             }
             if allow_ambiguity {

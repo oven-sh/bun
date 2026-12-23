@@ -3,7 +3,7 @@
 //! oxc parses the left side as an expression and converts it once it reaches the operator (`CoverGrammar` in its
 //! source). Most failures are fatal, so the parser stops there and reports nothing after them.
 
-use super::{Stage, SyntaxError};
+use super::{Reporters, Stage, SyntaxError};
 use crate::ast::{
     Chain, Expr, ExprKind, ExprTag, File, List, Node, Prop, PropKind, StmtKind, StmtTag, UnOp,
 };
@@ -65,6 +65,13 @@ impl Problem {
             | Problem::DefaultWithOperator
             | Problem::BadRest
             | Problem::CommaAfterRest => Stage::Parser,
+        }
+    }
+
+    fn reporters(self) -> Reporters {
+        match self {
+            Problem::CannotAssign | Problem::CommaAfterRest => Reporters::OxcYuku,
+            _ => Reporters::OxcYukuBabel,
         }
     }
 }
@@ -325,6 +332,7 @@ pub(super) fn errors<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
             SyntaxError::oxc_error(it.label, it.problem.message())
                 .help(Cow::Borrowed(it.problem.help()))
                 .stage(it.problem.stage())
+                .reported_by(it.problem.reporters())
                 .noticed_at(it.noticed)
         })
         .collect()

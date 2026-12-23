@@ -33,16 +33,17 @@ use bun_format::{FormatError, FormatOptions, Scratch};
 use bun_lint::ast::File;
 use bun_lint::js_plugin::{HEAVY, Unformatted};
 use bun_lint::json::{Notation, parse_as};
-use bun_lint::language::{LanguageOptions, Parser, SourceType};
-use bun_lint::linter::TypesInJavaScript;
+use bun_lint::language::{LanguageOptions, Parser, ParserChoice, PrettierParser};
 use bun_lint::utils::text::ends_with_ignore_ascii_case as ends_in;
 use bun_sema::atom::{Intern, Interner, InternerPerThread};
 use bun_sema::bind::{BindOptions, Recycled, bind, bind_for_format_in, try_bind_for_format_in};
 use bun_sema::hir::Diagnostic;
-use bun_sema::resolve::{Dialect, SummaryOptions};
+use bun_sema::resolve::{
+    Dialect, ParserFamily, ScriptKind, SummaryOptions, is_declaration_file_name, is_javascript,
+};
 use bun_sema::session::Session;
 use bun_sema::util::FxHashMap;
-use bun_sema_parser::Summary;
+use bun_sema_parser::{Language as Grammar, Summary};
 use bun_threading::Guarded;
 use cli::{LogLevel, Options};
 pub(crate) use config::duplicated_mapping_key;
@@ -225,14 +226,15 @@ fn cannot_resolve_parser(parser: &[u8]) -> Vec<u8> {
 
 /// The error for passing `--parser` together with a directory.
 fn cannot_force_parser_on(directory_argument: &[u8], parser: &[u8]) -> Vec<u8> {
+    let script = PrettierParser::from_name(parser);
     let extension: Option<&[u8]> = match parser {
-        b"typescript" | b"babel-ts" | b"oxc-ts" => Some(b"ts"),
+        _ if script.is_some_and(PrettierParser::is_typescript) => Some(b"ts"),
+        _ if script.is_some() => Some(b"js"),
         b"markdown" | b"remark" => Some(b"md"),
         b"glimmer" => Some(b"hbs"),
         b"json-stringify" => Some(b"json"),
         b"angular" | b"lwc" => Some(b"html"),
         _ if parser.starts_with(b"__") => None,
-        _ if Kind::from_parser(parser) == Some(Kind::Script) => Some(b"js"),
         // The other parsers are named after their extension: css, json5, yaml, vue, graphql.
         _ => Some(parser),
     };
@@ -264,31 +266,64 @@ struct Piped<'p> {
     text: Vec<u8>,
     /// Its name in error messages.
     display_name: &'p [u8],
-    /// The file names to parse it as. The first one that parses wins.
-    paths: &'p [&'p [u8]],
+    /// `--stdin-filepath`
+    path: Option<&'p [u8]>,
 }
 
-/// [`Piped::paths`] for code that has no file name. These only tell the parser which syntax to expect. No config ever
-/// sees them. Prettier's TypeScript parsers use the extension to decide whether JSX is allowed, and try both without
-/// one.
-fn syntaxes_to_try(parser: &[u8], text: &[u8]) -> &'static [&'static [u8]] {
+/// The parser that Prettier reads `text`, the script at `path`, with.
+fn parser_of_script(path: &[u8], text: &[u8], options: &FormatOptions) -> PrettierParser {
+    // oxfmt doesn't parse Flow.
+    let knows_flow = !options.flavor.is_oxfmt();
+    let named = (options.parser.as_deref()).and_then(PrettierParser::from_name);
+    let parser = named.unwrap_or_else(|| match ScriptKind::from_file_name(path) {
+        Some(ScriptKind::Ts | ScriptKind::Tsx) => PrettierParser::TypeScript,
+        _ if knows_flow && ends_in(path, b".js.flow") => PrettierParser::Flow,
+        _ => PrettierParser::Babel,
+    });
     match parser {
-        b"typescript" | b"oxc-ts" if !bun_format::html::is_probably_jsx(text) => {
-            &[b"stdin.ts", b"stdin.tsx"]
+        PrettierParser::Babel if knows_flow && bun_lint::linter::is_flow_file(text, path) => {
+            PrettierParser::BabelFlow
         }
-        b"typescript" | b"oxc-ts" | b"babel-ts" => &[b"stdin.tsx", b"stdin.ts"],
-        _ if Kind::from_parser(parser) == Some(Kind::Script) => &[b"stdin.js"],
-        _ => &[b""],
+        parser => parser,
     }
 }
 
-/// What to parse the file at `path` as, in order, until it parses without errors. Like Prettier's parsers, it tries a
-/// module first, then a script.
+/// Prettier's `getSourceType` and `SOURCE_TYPE_COMBINATIONS`: what to parse the file at `path` as, in order, until it
+/// parses without errors.
 fn program_kinds(path: &[u8]) -> &'static [ProgramKind] {
     match path {
         _ if ends_in(path, b".mjs") || ends_in(path, b".mts") => &[ProgramKind::Module],
-        _ if ends_in(path, b".cjs") || ends_in(path, b".cts") => &[ProgramKind::Script],
-        _ => &[ProgramKind::Module, ProgramKind::Script],
+        _ if ends_in(path, b".cjs") || ends_in(path, b".cts") => &[ProgramKind::CommonJs],
+        _ => &[ProgramKind::Module, ProgramKind::CommonJs],
+    }
+}
+
+/// The same for types and JSX: Prettier's `optionsCombinations`, `getParseOptionsCombinations` and
+/// `getLanguageCombinations`.
+fn grammars(parser: PrettierParser, path: &[u8], text: &[u8]) -> &'static [Grammar] {
+    use Grammar::{Declaration, Jsx, Ts, Tsx};
+    use PrettierParser::{BabelTs, TypeScript};
+    let is_dts_file = || {
+        [&b".d.ts"[..], b".d.mts", b".d.cts"]
+            .iter()
+            .any(|it| ends_in(path, it))
+    };
+    let is_probably_jsx = || bun_format::html::is_probably_jsx(text);
+    match (parser, ScriptKind::from_file_name(path)) {
+        _ if !parser.is_typescript() => &[Jsx],
+        // Prettier tries both for any name, and takes a broken element for a type assertion.
+        (BabelTs, Some(ScriptKind::Ts)) => &[Ts, Tsx],
+        (BabelTs, None) => &[Tsx, Ts],
+        // Prettier takes `f<T>(a)` for comparisons even in a file with types.
+        (TypeScript, Some(ScriptKind::Js | ScriptKind::Jsx)) => &[Jsx, Tsx],
+        (TypeScript, Some(ScriptKind::Ts)) if is_declaration_file_name(path) => &[Declaration],
+        (TypeScript, None) if is_probably_jsx() => &[Tsx, Ts],
+        (TypeScript, None) => &[Ts, Tsx],
+        (_, Some(ScriptKind::Ts)) if is_dts_file() => &[Declaration],
+        (_, Some(ScriptKind::Ts)) => &[Ts],
+        (_, Some(_)) => &[Tsx],
+        (_, None) if is_probably_jsx() => &[Tsx, Ts, Declaration],
+        (_, None) => &[Ts, Tsx, Declaration],
     }
 }
 
@@ -296,9 +331,9 @@ fn program_kinds(path: &[u8]) -> &'static [ProgramKind] {
 #[derive(Copy, Clone)]
 struct How<'h> {
     path: &'h [u8],
+    parser: PrettierParser,
     kind: ProgramKind,
-    /// Parse it as Flow.
-    is_flow: bool,
+    grammar: Grammar,
     resolved: &'h Resolved,
     verifies: bool,
     /// Interns the names in a file with syntax errors. They're freed when the run ends.
@@ -307,39 +342,72 @@ struct How<'h> {
     memory: &'h Session,
 }
 
-impl How<'_> {
-    /// Returns the language, dialect and parse options for the file.
-    fn language_and_dialect(&self) -> (LanguageOptions, Dialect, SummaryOptions) {
-        let path = self.path;
-        let is_typescript = [&b".ts"[..], b".tsx", b".mts", b".cts"]
-            .iter()
-            .any(|it| ends_in(path, it));
+impl<'h> How<'h> {
+    /// Returns the language, the parse options, and the name that our parser gets for the file.
+    fn language_and_options(&self) -> (LanguageOptions, SummaryOptions, &'h [u8]) {
+        let How { parser, kind, .. } = *self;
+        // oxfmt uses oxc's parser, like oxlint.
         let is_oxfmt = self.resolved.options.flavor.is_oxfmt();
+        let is_read_by_oxfmt = is_oxfmt && !parser.is_flow();
+        let named = (self.resolved.options.parser.as_deref()).and_then(PrettierParser::from_name);
+        // The language of a code block is passed on as `parser`.
+        let parser_choice = match named == Some(parser) && !self.resolved.options.is_in_markdown {
+            true => ParserChoice::Named,
+            false => ParserChoice::Inferred,
+        };
+        let is_read_like_oxc = is_oxfmt
+            || parser.is_from_plugin()
+            || (parser, parser_choice) == (PrettierParser::BabelTs, ParserChoice::Named);
         let language = LanguageOptions {
-            // oxfmt uses oxc's parser, like oxlint.
-            rejects_what_parser_rejects: !is_oxfmt,
-            parser: if is_typescript {
+            rejects_what_parser_rejects: !is_read_like_oxc,
+            prettier_parser: (!is_read_by_oxfmt).then_some(parser),
+            parser_choice,
+            parser: if parser.is_typescript() {
                 Parser::TypeScript
             } else {
                 Parser::Espree
             },
-            source_type: match self.kind {
-                ProgramKind::Script => SourceType::Script,
-                ProgramKind::Module => SourceType::Module,
-            },
+            source_type: kind,
+            jsx: true,
             ..LanguageOptions::default()
         };
-        let options = language.parse_options(path);
-        let is_script = self.kind == ProgramKind::Script;
-        let dialect = match self.is_flow {
-            true if bun_format::flow::is_parsed_by_babel_flow(&self.resolved.options, path) => {
-                Dialect::flow(is_script)
-            }
-            true => Dialect::flow_parser(is_script),
-            false if is_oxfmt => options.dialect,
-            false => Dialect::babel(is_script),
+        let options = language.parse_options(self.path);
+        let is_script = kind != ProgramKind::Module;
+        let dialect = match parser {
+            PrettierParser::BabelFlow => Dialect::flow(is_script),
+            PrettierParser::Flow => Dialect::flow_parser(is_script),
+            _ if is_read_like_oxc => Dialect {
+                ecmascript: options.dialect.ecmascript || is_javascript(self.path),
+                ..options.dialect
+            },
+            PrettierParser::Babel => Dialect::babel(is_script),
+            _ if parser_choice == ParserChoice::Inferred => Dialect::babel(is_script),
+            PrettierParser::Meriyah => Dialect {
+                family: ParserFamily::Meriyah,
+                ..options.dialect
+            },
+            _ => options.dialect,
         };
-        (language, dialect, options)
+        let script_kind = match self.grammar {
+            Grammar::Declaration => None,
+            Grammar::Ts => Some(ScriptKind::Ts),
+            Grammar::Tsx => Some(ScriptKind::Tsx),
+            Grammar::Js | Grammar::Jsx | Grammar::Json => Some(ScriptKind::Jsx),
+        };
+        // Our parser goes by the name for declaration files, and for oxc's source type.
+        let name: &[u8] = match (script_kind, is_script) {
+            _ if is_read_by_oxfmt => self.path,
+            (None, false) => b"a.d.mts",
+            (None, true) => b"a.d.cts",
+            (Some(_), false) => b"a.mts",
+            (Some(_), true) => b"a.cts",
+        };
+        let options = SummaryOptions {
+            dialect,
+            script_kind,
+            ..options
+        };
+        (language, options, name)
     }
 }
 
@@ -349,11 +417,11 @@ fn with_tree<'h, R>(
     text: &[u8],
     then: impl FnOnce(Summary<'_, 'h>, &dyn Intern, &LanguageOptions) -> R,
 ) -> R {
-    let (language, dialect, options) = how.language_and_dialect();
+    let (language, options, name) = how.language_and_options();
     bun_sema_parser::with_summary_in_place(
-        SummaryOptions { dialect, ..options },
+        options,
         (how.memory.arena(), how.memory),
-        how.path,
+        name,
         text,
         how.atoms.for_current_thread(),
         true,
@@ -372,12 +440,8 @@ fn with_file<R>(
     let arena = session.arena();
     with_tree(how, text, |mut summary, atoms, language| {
         // Telling which imports are used needs symbols.
-        let needs_symbols = how
-            .resolved
-            .options
-            .sort_imports
-            .as_deref()
-            .is_some_and(|it| it.needs_symbols());
+        let needs_symbols = how.parser.needs_scopes()
+            || (how.resolved.options.sort_imports.as_deref()).is_some_and(|it| it.needs_symbols());
         let mut recycled = Recycled::for_current_thread();
         // Use the tree in place, where the parser built it, if that's enough.
         if !needs_symbols
@@ -538,8 +602,13 @@ fn parse_code(
 ) {
     let how = How {
         path: code.path,
+        parser: code.parser,
         kind: code.kind,
-        is_flow: false,
+        grammar: match ScriptKind::from_file_name(code.path) {
+            Some(ScriptKind::Ts) => Grammar::Ts,
+            Some(ScriptKind::Tsx) => Grammar::Tsx,
+            _ => Grammar::Jsx,
+        },
         resolved,
         verifies: false,
         atoms,
@@ -552,22 +621,26 @@ fn parse_code(
 fn parse_parts(text: &[u8], then: &mut dyn FnMut(ParsePart<'_>)) {
     let names = Session::new();
     let (atoms, plain) = (Interner::new_in(&names), Resolved::default());
-    let how = |path| How {
+    let how = |(path, parser, grammar)| How {
         path,
+        parser,
         kind: ProgramKind::Module,
-        is_flow: false,
+        grammar,
         resolved: &plain,
         verifies: false,
         atoms: &atoms,
         memory: &names,
     };
-    let [javascript, typescript] =
-        [&b"dummy.js"[..], b"dummy.ts"].map(|path| (path, how(path).language_and_dialect()));
+    let [javascript, typescript] = [
+        (&b"dummy.js"[..], PrettierParser::Babel, Grammar::Jsx),
+        (b"dummy.ts", PrettierParser::BabelTs, Grammar::Ts),
+    ]
+    .map(|it| (it.0, how(it).language_and_options()));
     let mut parts = bun_sema_parser::Parts::of(text);
     then(&mut |part, then| {
-        let (part_language, (path, (language, dialect, _))) = match part.language {
-            ScriptLanguage::TypeScript => (bun_sema_parser::Language::Ts, &typescript),
-            ScriptLanguage::JavaScript => (bun_sema_parser::Language::Js, &javascript),
+        let (part_language, (path, (language, options, _))) = match part.language {
+            ScriptLanguage::TypeScript => (Grammar::Ts, &typescript),
+            ScriptLanguage::JavaScript => (Grammar::Js, &javascript),
         };
         let part = bun_sema_parser::Part {
             goal: match part.goal {
@@ -579,7 +652,7 @@ fn parse_parts(text: &[u8], then: &mut dyn FnMut(ParsePart<'_>)) {
             until: part.until,
         };
         let is_bound = parts.parse(
-            *dialect,
+            options.dialect,
             part_language,
             part,
             |summary, atoms, code, end| {
@@ -641,7 +714,6 @@ fn format(
             b"This file is UTF-16. bun fmt only reads UTF-8",
         )));
     }
-    // `name` decides the kind of file. `path` decides whether it's TypeScript.
     let name = options
         .filepath
         .as_deref()
@@ -823,30 +895,27 @@ fn format(
         BeforeParsing::LeaveUnchanged => return Ok((text.to_vec(), options.cursor_offset)),
         BeforeParsing::Format(text) => text,
     };
-    // `babel` hands a Flow file to `babel-flow`, which reads the contents of `/*:: */` and `/*: */` as code.
-    let is_flow = match options.parser.as_deref() {
-        Some(b"flow" | b"babel-flow") => true,
-        // oxfmt doesn't parse Flow.
-        Some(b"babel") | None => {
-            !options.flavor.is_oxfmt()
-                && (bun_lint::linter::is_flow_file(&text, name)
-                    || (options.parser.is_none() && ends_in(name, b".js.flow")))
-        }
-        Some(_) => false,
+    let parser = parser_of_script(name, &text, options);
+    let (kinds, grammars) = (program_kinds(name), grammars(parser, name, &text));
+    let first = How {
+        path: name,
+        parser,
+        kind: kinds.first().copied().unwrap_or(ProgramKind::Module),
+        grammar: grammars.first().copied().unwrap_or_default(),
+        resolved,
+        verifies,
+        atoms,
+        memory,
     };
-    let has_comment_types = is_flow
-        && bun_format::flow::is_parsed_by_babel_flow(options, path)
-        && bun_format::flow::may_have_comment_types(&text);
+    // `babel-flow` reads the contents of `/*:: */` and `/*: */` as code.
+    let has_comment_types =
+        parser == PrettierParser::BabelFlow && bun_format::flow::may_have_comment_types(&text);
     let text = match has_comment_types {
         true => {
             let how = How {
-                path,
                 kind: ProgramKind::Module,
-                is_flow,
-                resolved,
                 verifies: false,
-                atoms,
-                memory,
+                ..first
             };
             with_file(&how, &text, |file, _, _| {
                 bun_format::flow::uncommented(file)
@@ -855,38 +924,26 @@ fn format(
         }
         false => text,
     };
-    if !is_flow
+    if !parser.is_flow()
         && !resolved.frontend.omits_final_newline()
         && !scratch.ignores_settled
         && feature_flag::BUN_FEATURE_FLAG_DISABLE_SETTLED_FORMAT::get() != Some(true)
+        && let Some(out) = format_unsettled(&first, &text, scratch)
     {
-        let how = How {
-            path,
-            kind: (program_kinds(name).first().copied()).unwrap_or(ProgramKind::Module),
-            is_flow,
-            resolved,
-            verifies,
-            atoms,
-            memory,
-        };
-        if let Some(out) = format_unsettled(&how, &text, scratch) {
-            return Ok((out, None));
-        }
+        return Ok((out, None));
     }
     let mut first_failure = None;
-    for &kind in program_kinds(name) {
-        let how = How {
-            path,
-            kind,
-            is_flow,
-            resolved,
-            verifies,
-            atoms,
-            memory,
-        };
-        match format_as(&how, &text, scratch) {
-            Err(failure @ Failure::Syntax(_)) => _ = first_failure.get_or_insert(failure),
-            done => return done,
+    for &kind in kinds {
+        for &grammar in grammars {
+            let how = How {
+                kind,
+                grammar,
+                ..first
+            };
+            match format_as(&how, &text, scratch) {
+                Err(failure @ Failure::Syntax(_)) => _ = first_failure.get_or_insert(failure),
+                done => return done,
+            }
         }
     }
     Err(first_failure.unwrap_or(Failure::Bug))
@@ -933,19 +990,10 @@ fn print<'a>(
         return Err(Failure::Syntax(Problem::new(NESTED_TOO_DEEPLY)));
     };
     let options = &how.resolved.options;
-    // `babel` rejects TypeScript syntax. The parsers that accept it have to be selected by name.
-    let accepts_types = matches!(
-        options.parser.as_deref(),
-        Some(b"flow" | b"babel-flow" | b"typescript" | b"babel-ts")
-    );
-    let types = match accepts_types {
-        true => TypesInJavaScript::Tolerated,
-        false => TypesInJavaScript::Rejected,
-    };
     let rejection = match (options.flavor, how.resolved.frontend) {
         (FormatFlavor::Oxfmt, Frontend::FormatterTests) if !file.has_parse_errors() => None,
         (FormatFlavor::Oxfmt, _) => bun_lint::linter::oxfmt_rejection(file),
-        (FormatFlavor::Prettier, _) => bun_lint::linter::prettier_rejection(file, types),
+        (FormatFlavor::Prettier, _) => bun_lint::linter::prettier_rejection(file),
     };
     if let Some(why) = rejection {
         return Err(Failure::Syntax(Problem::in_file(
@@ -1082,12 +1130,14 @@ pub fn format_for_tests(
         width.saturating_add(9),
         width / 2,
     ];
+    // The checks that name a parser have the output of the one that doesn't.
     let does_agree = agrees(text, options)
-        && widths.into_iter().all(|width| {
-            let mut options = options.clone();
-            let width = format!("{width}");
-            options.set(b"printWidth", width.as_bytes()).is_err() || agrees(output, &options)
-        });
+        && (options.parser.is_some()
+            || widths.into_iter().all(|width| {
+                let mut options = options.clone();
+                let width = format!("{width}");
+                options.set(b"printWidth", width.as_bytes()).is_err() || agrees(output, &options)
+            }));
     match does_agree {
         true => formatted,
         false => Err(FormatFailure::Bug),
@@ -1542,7 +1592,7 @@ impl Run<'_> {
         let piped = Piped {
             text,
             display_name: name,
-            paths: &[&path],
+            path: Some(&path),
         };
         self.print_stdin(configs, piped, options)
     }
@@ -1611,11 +1661,10 @@ impl Run<'_> {
             return self.out;
         }
         tailwind::only_where_sorted(&mut options.options, Some(kind));
-        let paths = syntaxes_to_try(&parser, &text);
         let piped = Piped {
             text,
             display_name: b"stdin",
-            paths,
+            path: None,
         };
         self.print_stdin(configs, piped, options)
     }
@@ -1683,7 +1732,7 @@ impl Run<'_> {
         let Piped {
             text,
             display_name: name,
-            paths,
+            path,
         } = piped;
         let is_read_only = self.options.check || self.options.list_different;
         let exits_zero_on_error = configs.flavor() == Flavor::Prettier && is_read_only;
@@ -1695,21 +1744,9 @@ impl Run<'_> {
         let verifies = self.options.debug_check && !is_read_only;
         let mut scratch = Scratches::default();
         let mut format_text = |options: &Resolved| {
-            let mut first_failure = None;
-            for path in paths {
-                match format(
-                    path,
-                    &text,
-                    options,
-                    (&Interner::new_in(&names), &names),
-                    &mut scratch,
-                    verifies,
-                ) {
-                    Err(failure @ Failure::Syntax(_)) => _ = first_failure.get_or_insert(failure),
-                    done => return done,
-                }
-            }
-            Err(first_failure.unwrap_or(Failure::Bug))
+            let names = (&Interner::new_in(&names) as &dyn Intern, &names);
+            let path = path.unwrap_or_default();
+            format(path, &text, options, names, &mut scratch, verifies)
         };
         let mut formatted = format_text(&options);
         if let Some(tailwind) = options
@@ -1754,11 +1791,7 @@ impl Run<'_> {
                     self.out.exit_code = 1;
                 }
             }
-            Ok(_) if verifies => {
-                let has_file_name = !self.options.formats_unnamed_stdin();
-                let path = paths.first().filter(|_| has_file_name);
-                self.out.stdout = Self::name_of_stdin(path.copied());
-            }
+            Ok(_) if verifies => self.out.stdout = Self::name_of_stdin(path),
             Ok((formatted, cursor)) => {
                 self.out.stdout = formatted;
                 // Like Prettier, print the cursor's new offset.
@@ -2592,8 +2625,9 @@ impl Run<'_> {
             };
             return match &scope.config {
                 Some(config) => {
-                    let display_name = paths::relative(&environment.cwd, &config.path);
-                    self.log(&display_name);
+                    // Prettier's `printToScreen`, for every log level.
+                    self.out.stdout = paths::relative(&environment.cwd, &config.path);
+                    self.out.stdout.push(b'\n');
                     self.out
                 }
                 None => {

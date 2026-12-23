@@ -26,6 +26,7 @@ use bun_format::sort_imports::{Settings as SortSettings, SortImports};
 use bun_format::tailwind::Oxc;
 use bun_lint::glob::Picomatch;
 use bun_lint::json::{self, Notation};
+use bun_lint::language::PrettierParser;
 use bun_lint::linter::config::{glob_error, strings_of};
 use bun_lint::linter::write_json;
 use bun_lint::options::Json;
@@ -242,8 +243,9 @@ fn patterns_of<'t>(all: impl Iterator<Item = &'t [u8]>, flavor: Flavor) -> Vec<P
 }
 
 const TAILWIND_PLUGIN: &[u8] = b"prettier-plugin-tailwindcss";
-/// It parses JavaScript and TypeScript with another parser, but the output is the same.
+/// They parse JavaScript and TypeScript with another parser, but the output is the same.
 const OXC_PLUGIN: &[u8] = b"@prettier/plugin-oxc";
+const YUKU_PLUGIN: &[u8] = b"@prettier/plugin-yuku";
 /// See [`Configs::formats_svelte`].
 const SVELTE_PLUGIN: &[u8] = b"prettier-plugin-svelte";
 /// See `src/format/json/sort_package_json/npm.rs`.
@@ -270,6 +272,7 @@ pub(super) fn is_built_in_plugin(name: &[u8]) -> bool {
         || name == b"prettier-plugin-organize-imports"
         || name == TAILWIND_PLUGIN
         || name == OXC_PLUGIN
+        || name == YUKU_PLUGIN
         || name == SVELTE_PLUGIN
         || name == PACKAGE_JSON_PLUGIN
 }
@@ -282,6 +285,7 @@ fn name_of(plugin: &Json) -> Option<&[u8]> {
     match plugin.as_str() {
         None if has(b"options", b"tailwindConfig") => Some(TAILWIND_PLUGIN),
         None if has(b"parsers", b"oxc") => Some(OXC_PLUGIN),
+        None if has(b"parsers", b"yuku") => Some(YUKU_PLUGIN),
         None if has(b"parsers", b"svelte") => Some(SVELTE_PLUGIN),
         None if has(b"options", b"packageSortOrder") => Some(PACKAGE_JSON_PLUGIN),
         name => name,
@@ -290,13 +294,13 @@ fn name_of(plugin: &Json) -> Option<&[u8]> {
 
 /// See [`Oxc`]. `plugins` is in list order.
 fn oxc_among<'p>(plugins: impl Iterator<Item = &'p [u8]>) -> Oxc {
-    let mut oxc = Oxc::Absent;
+    let (mut oxc, mut is_yuku) = (Oxc::Absent, false);
     for name in plugins.map(package_of) {
-        oxc = match (name == OXC_PLUGIN, oxc) {
-            (true, _) => Oxc::After,
-            (false, Oxc::After) if name == TAILWIND_PLUGIN => Oxc::Before,
-            (false, oxc) => oxc,
-        };
+        match &*name {
+            OXC_PLUGIN | YUKU_PLUGIN => (oxc, is_yuku) = (Oxc::After, name == YUKU_PLUGIN),
+            TAILWIND_PLUGIN if oxc == Oxc::After && !is_yuku => oxc = Oxc::Before,
+            _ => {}
+        }
     }
     oxc
 }
@@ -1865,8 +1869,10 @@ impl<'c> Configs<'c> {
         let config_oxc = self
             .plugins_for(scope, path)
             .map_or(Oxc::Absent, |it| it.oxc);
+        let is_from_plugin =
+            |it| PrettierParser::from_name(it).is_some_and(PrettierParser::is_from_plugin);
         match config_oxc {
-            _ if parser.is_some_and(|it| !it.starts_with(b"oxc")) => Oxc::Absent,
+            _ if parser.is_some_and(|it| !is_from_plugin(it)) => Oxc::Absent,
             // Code in MDX is always parsed with Babel.
             _ if path.is_some_and(|it| it.ends_with(b".mdx")) => Oxc::Absent,
             Oxc::Absent => oxc_among(self.options.plugins.iter().map(|it| &it[..])),

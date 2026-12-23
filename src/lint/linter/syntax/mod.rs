@@ -18,10 +18,10 @@ mod typescript_estree;
 use super::message::{Details, LintMessage, NotNumbers};
 use crate::ast::{File, Stmt, StmtTag};
 use crate::context::Severity;
-use crate::language::{Parser, SourceType};
+use crate::language::{Parser, ParserChoice, PrettierParser, SourceType};
 use crate::span::Span;
 use crate::tokens::{skip_trivia, token_len};
-use bun_sema::hir::{Diagnostic, DiagnosticKind, StmtKind, rare};
+use bun_sema::hir::{Diagnostic, DiagnosticKind, Reporters, StmtKind, rare};
 use oxc::OxcTool;
 use std::borrow::Cow;
 
@@ -49,6 +49,7 @@ struct OxcDetails {
     help: Cow<'static, str>,
     note: Cow<'static, str>,
     stage: Stage,
+    reporters: Reporters,
     /// The offset oxlint sorts this error by when it prints a file's errors, if that isn't the start of the last label.
     /// `u32::MAX` means oxc reports it after it has finished the file.
     noticed: Option<u32>,
@@ -156,6 +157,27 @@ impl SyntaxError {
     fn stage(mut self, stage: Stage) -> SyntaxError {
         self.oxc_details.stage = stage;
         self
+    }
+
+    fn reported_by(mut self, reporters: Reporters) -> SyntaxError {
+        self.oxc_details.reporters = reporters;
+        self
+    }
+
+    /// For an error of oxc's parser.
+    fn is_reported_by(&self, parser: PrettierParser) -> bool {
+        let is_among = |reporters: Reporters| match parser {
+            PrettierParser::BabelTs => {
+                matches!(reporters, Reporters::OxcYukuBabel | Reporters::OxcBabel)
+            }
+            PrettierParser::YukuTs => {
+                matches!(reporters, Reporters::OxcYukuBabel | Reporters::OxcYuku)
+            }
+            // The rest of what `yuku-ts` accepts is TypeScript.
+            PrettierParser::Yuku => reporters != Reporters::Oxc,
+            _ => true,
+        };
+        is_among(self.oxc_details.reporters) && is_among(reporters_of_code(self.oxc_details.code))
     }
 
     /// [`OxcDetails::noticed`]
@@ -490,6 +512,7 @@ pub(super) fn is_flow<'a>(file: &'a File<'a>) -> bool {
 /// Prettier's `isFlowFile`. If true, Prettier parses the file with `babel-flow` instead of `babel`. That's the case if
 /// a comment before the code has `@flow` or `@noflow`, or the file name ends with `.js.flow`.
 pub fn is_flow_file(text: &[u8], path: &[u8]) -> bool {
+    let text = bun_core::strings::without_utf8_bom(text);
     let after_shebang = match text.starts_with(b"#!") {
         true => bun_core::strings::index_of_any(text, b"\n\r").unwrap_or(text.len()),
         false => 0,
@@ -514,22 +537,6 @@ pub fn is_flow_file(text: &[u8], path: &[u8]) -> bool {
     path.ends_with(b".js.flow")
 }
 
-/// How to treat TypeScript syntax in a JavaScript file: `var a: T`, `a as T`, `interface A {}`, `class A<T> {}`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TypesInJavaScript {
-    /// `babel` throws. Prettier picks `babel` for a `.js`, `.jsx`, `.mjs` or `.cjs` file and for a `js` block in
-    /// Markdown.
-    Rejected,
-    /// The user explicitly chose `flow`, `babel-flow`, `typescript` or `babel-ts` as the parser. Some of Prettier's own
-    /// tests do too and list `babel` as failing: `js/babel-plugins/typescript.js` is `const x: number = 0;`.
-    Tolerated,
-}
-
-/// True if Prettier refuses to format the file. `types` controls how TypeScript syntax in JavaScript is treated.
-pub fn rejected_by_prettier_with<'a>(file: &'a File<'a>, types: TypesInJavaScript) -> bool {
-    prettier_rejection(file, types).is_some()
-}
-
 /// The reason Prettier refuses to format a file.
 pub struct Rejection {
     /// Doesn't include the position. For a TypeScript file this is Prettier's wording. For a JavaScript file it's the
@@ -537,11 +544,6 @@ pub struct Rejection {
     pub message: Vec<u8>,
     /// Byte offset in the file.
     pub at: u32,
-}
-
-/// Like [`rejected_by_prettier_with`], but returns the reason.
-pub fn prettier_rejection<'a>(file: &'a File<'a>, types: TypesInJavaScript) -> Option<Rejection> {
-    rejection(file, types, true)
 }
 
 /// The reason oxfmt refuses to format a file, which is the first error oxc's parser reports. The file must have been
@@ -555,28 +557,67 @@ pub fn oxfmt_rejection<'a>(file: &'a File<'a>) -> Option<Rejection> {
     })
 }
 
-fn rejection<'a>(
-    file: &'a File<'a>,
-    types: TypesInJavaScript,
-    finds_candidates: bool,
-) -> Option<Rejection> {
-    let from_diagnostic = |it: &Diagnostic| {
-        let mut message = Vec::new();
-        match bun_sema::messages::message(it.code) {
-            Some((_, text)) => bun_sema::messages::format(&mut message, text, &it.args),
-            None => message.extend_from_slice(b"Unexpected token"),
-        }
-        Rejection {
-            message,
-            at: it.start,
-        }
-    };
+/// Who has the errors with the code `TS(code)`, at most.
+fn reporters_of_code(code: u16) -> Reporters {
+    match code {
+        // Signatures and tuples: `(a? = 1)`, `(a?, b)`, `get a<T>()`, `[a: boolean]: 1`, `(...a?)`
+        1015 | 1016 | 1051 | 1093 | 1094 | 1095 | 1222 | 1268 | 1337 | 5085 => Reporters::Oxc,
+        1021 | 1047 => Reporters::OxcYuku,
+        // `this` as a parameter of a constructor, of an arrow function
+        2681 => Reporters::Oxc,
+        2730 => Reporters::OxcBabel,
+        // What can't be ambient: a statement, a generator, an initializer, a body, `using`
+        1035 | 1036 | 1038 | 1221 => Reporters::Oxc,
+        1039 | 1040 | 1183 | 1545 | 1546 => Reporters::OxcBabel,
+        // Names that a declaration can't have: `class any {}`
+        2368 | 2398 | 2414 | 2427 | 2431 | 2457 => Reporters::Oxc,
+        // Modifiers, `?` and `!` in the wrong place or order
+        1255 | 1277 | 18010 => Reporters::Oxc,
+        1029 | 1079 | 1243 | 1276 | 1354 | 2206 | 2207 | 18019 => Reporters::OxcBabel,
+        // `import` and `export` in a namespace
+        1063 | 1147 | 1194 | 1316 | 1319 => Reporters::OxcBabel,
+        _ => Reporters::OxcYukuBabel,
+    }
+}
+
+/// `@prettier/plugin-oxc` runs the same pass as oxfmt. yuku and Babel report most of what oxc reports, so its errors
+/// stand in for theirs. For Babel, [`espree::babel_rejection`] has the rest.
+fn rejection_like_oxc<'a>(file: &'a File<'a>, parser: PrettierParser) -> Option<SyntaxError> {
+    let (parser_errors, stop) = parser_errors_for_oxc(file);
+    let all = oxc::errors(file, parser_errors, stop.map(|it| it.0), OxcTool::Oxfmt);
+    (all.into_iter().next())
+        .or_else(|| (parser.is_typescript()).then(|| typescript_estree::first_error(file, true))?)
+}
+
+fn from_diagnostic(it: &Diagnostic) -> Rejection {
+    let mut message = Vec::new();
+    match bun_sema::messages::message(it.code) {
+        Some((_, text)) => bun_sema::messages::format(&mut message, text, &it.args),
+        None => message.extend_from_slice(b"Unexpected token"),
+    }
+    Rejection {
+        message,
+        at: it.start,
+    }
+}
+
+/// The reason Prettier refuses to format the file, which [`File::prettier_parser`] has read.
+pub fn prettier_rejection<'a>(file: &'a File<'a>) -> Option<Rejection> {
+    let parser = file.prettier_parser();
     let from_syntax_error = |it: SyntaxError| Rejection {
         message: it.message,
         at: it.at,
     };
-    // `import a from "a" assert { .. }` is accepted. `typescript` accepts it. `babel` doesn't, but Prettier's own tests
-    // format such JavaScript files with other parsers, and rejecting them wouldn't help anyone.
+    let babel_error = || espree::babel_rejection(file).map(from_syntax_error);
+    if parser.is_from_plugin() {
+        return (rejection_like_oxc(file, parser).map(from_syntax_error))
+            .or_else(|| typescript_syntax(file));
+    }
+    if parser.needs_scopes() {
+        let parser_error = first_parser_error(file).map(|it| (it, it.map_or(0, |it| it.start)));
+        return espree::first_error(file, parser_error).map(from_syntax_error);
+    }
+    // `typescript` accepts `import a from "a" assert { .. }`. `babel_rejection` decides it for the others.
     let is_reported = |it: &&Diagnostic| {
         it.kind == DiagnosticKind::Parse && it.code != 2880 && !file.is_in_jsdoc(it.start)
     };
@@ -595,19 +636,32 @@ fn rejection<'a>(
             });
         }
     }
-    if !file.is_javascript() {
-        return typescript_estree::first_error(file, true).map(from_syntax_error);
+    if (parser, file.language().parser_choice) == (PrettierParser::BabelTs, ParserChoice::Named) {
+        return (rejection_like_oxc(file, parser).map(from_syntax_error)).or_else(babel_error);
     }
-    let babel_error = || espree::babel_rejection(file, finds_candidates).map(from_syntax_error);
-    if file.is_flow() || is_flow_file(file.text(), file.path()) {
+    if parser.is_typescript() {
+        let error = typescript_estree::first_error(file, true).map(from_syntax_error);
+        // The driver reads a JavaScript file that fails the rest again, as TSX.
+        if error.is_some() || !file.is_javascript() {
+            return error;
+        }
+    }
+    if file.is_flow() {
         return babel_error();
     }
-    // Rejected even where types are tolerated: `type A = 1`, `a!`, a function without a body, decorators on both sides
-    // of `export`.
-    let is_strict = types == TypesInJavaScript::Rejected;
+    // Babel throws immediately at code it can't parse. It recovers from an early error, and Prettier throws that one at
+    // the end.
+    typescript_syntax(file).or_else(babel_error)
+}
+
+/// The first TypeScript syntax in a JavaScript file.
+fn typescript_syntax<'a>(file: &'a File<'a>) -> Option<Rejection> {
+    if !file.is_javascript() {
+        return None;
+    }
     let is_typescript = |it: &&Diagnostic| {
-        (is_strict && it.kind == DiagnosticKind::Js
-            || matches!(it.kind, DiagnosticKind::Js | DiagnosticKind::Grammar)
+        (it.kind == DiagnosticKind::Js
+            || it.kind == DiagnosticKind::Grammar
                 && matches!(it.code, 1206 | 8008 | 8013 | 8017 | 8038))
             && !file.is_in_jsdoc(it.start)
     };
@@ -629,16 +683,10 @@ fn rejection<'a>(
             _ => None,
         }
     };
-    let typescript_diagnostic = all_diagnostics
-        .clone()
+    let typescript_diagnostic = (file.hir.diagnostics.iter())
         .filter(is_typescript)
         .min_by_key(|it| it.start);
-    let declaration_rejection = match is_strict {
-        true => file.body().iter().find_map(reject_declaration),
-        false => None,
-    };
-    // Babel throws immediately at code it can't parse. It recovers from an early error, and Prettier throws that one at
-    // the end.
+    let declaration_rejection = file.body().iter().find_map(reject_declaration);
     [
         typescript_diagnostic.map(from_diagnostic),
         declaration_rejection,
@@ -646,5 +694,4 @@ fn rejection<'a>(
     .into_iter()
     .flatten()
     .min_by_key(|it| it.at)
-    .or_else(babel_error)
 }

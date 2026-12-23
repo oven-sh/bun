@@ -172,6 +172,30 @@ describe("bundler", () => {
     },
   });
 
+  itBundled("allow-unresolved/TemplateJoinedWithString", {
+    files: {
+      "/entry.js": /* js */ `
+        export const tail = x => require.resolve(\`./a/\${x}.min\` + ".js");
+        export const head = x => require.resolve("./" + \`a/\${x}.min.js\`);
+      `,
+    },
+    outdir: "/out",
+    allowUnresolved: ["./a/*.min.js"],
+  });
+
+  itBundled("allow-unresolved/TemplateJoinedWithStringDoesNotMatch", {
+    files: {
+      "/entry.js": /* js */ `
+        export const load = x => import(\`./a/\${x}.js\` + ".map");
+      `,
+    },
+    outdir: "/out",
+    allowUnresolved: ["./a/*.js"],
+    bundleErrors: {
+      "/entry.js": ["will not be bundled"],
+    },
+  });
+
   // 13. Multiple interpolations
   itBundled("allow-unresolved/MultipleInterpolations", {
     files: {

@@ -21,7 +21,6 @@ import { globAllSources } from "../../../scripts/glob-sources.ts";
 //   x.resolve_rope_if_needed(bump)   → let x = x.flattened(bump);
 //   x.slice(bump)                    → x.flattened(bump).string(bump)
 //   x.is_identifier(bump)            → is_identifier(x.flattened(bump).slice8())
-//   x.to_utf8(bump)                  → x.flattened(bump).string(bump)
 //   e_string_mut()                   → e_string() (a `StoreRef`, read it only)
 
 const root = path.resolve(import.meta.dir, "..", "..", "..");
@@ -66,12 +65,6 @@ const BANNED: { name: string; re: RegExp; hint: string }[] = [
     name: "E::String::is_identifier(bump)",
     re: /\.is_identifier\(\s*[A-Za-z_]/g,
     hint: "is_identifier(flattened(bump).slice8())",
-  },
-  {
-    // `bun_core::String::to_utf8()` takes no argument and is fine.
-    name: "E::String::to_utf8(bump)",
-    re: /\.to_utf8\(\s*[A-Za-z_]/g,
-    hint: "flattened(bump).string(bump)",
   },
   {
     name: "ExprData::e_string_mut",

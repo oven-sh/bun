@@ -344,3 +344,63 @@ describe("bundler", () => {
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
   });
 });
+
+describe("all of a joined string is read", () => {
+  itBundled("string/JoinedFeatureFlag", {
+    files: {
+      "/entry.js": /* js */ `
+        import { feature } from "bun:bundle";
+        console.log(feature("A" + "B") ? "on" : "off", feature("C" + "D") ? "on" : "off");
+      `,
+    },
+    features: ["AB", "C"],
+    minifySyntax: true,
+    run: { stdout: "on off" },
+  });
+
+  itBundled("string/JoinedKeyOfMacroResult", {
+    files: {
+      "/entry.js": /* js */ `
+        import { get } from "./macro.js" with { type: "macro" };
+        const { ["a" + "b"]: value } = get();
+        console.log(value);
+      `,
+      "/macro.js": `export const get = () => ({ a: 1, ab: 2 });`,
+    },
+    backend: "cli",
+    minifySyntax: true,
+    run: { stdout: "2" },
+  });
+
+  itBundled("string/JoinedHotAcceptSpecifier", {
+    files: {
+      "/entry.js": `import "./a"; import "./ab"; import.meta.hot.accept("./a" + "b", () => {});`,
+      "/a.js": `console.log("a");`,
+      "/ab.js": `console.log("ab");`,
+    },
+    format: "internal_bake_dev",
+    minifySyntax: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js").match(/\.acceptSpecifiers\("(.*?)"/)![1]).toBe("ab.js");
+    },
+  });
+
+  itBundled("string/JoinedInitialStateInRefreshSignature", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        import { useState } from "react";
+        export function A() { const [s] = useState("a" + "b"); return s; }
+        export function B() { const [s] = useState("a" + "c"); return s; }
+        export function C() { const [s] = useState("ac"); return s; }
+      `,
+    },
+    reactFastRefresh: true,
+    packages: "external",
+    minifySyntax: true,
+    onAfterBundle(api) {
+      const [ab, ac, literal] = api.readFile("/out.js").match(/"[\w+/]{11}="/g)!;
+      expect(ac).not.toBe(ab);
+      expect(ac).toBe(literal);
+    },
+  });
+});

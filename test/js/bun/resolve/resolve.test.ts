@@ -2038,6 +2038,30 @@ describe("wildcard imports/exports with `.js` → `.ts` rewrite", () => {
   });
 });
 
+test.concurrent.each(["source", "bundle"])("require.resolve() reads all of a joined string in a %s", async mode => {
+  using dir = tempDir("require-resolve-joined", {
+    "entry.cjs": `
+      const paths = [
+        require.resolve("./a" + "b"),
+        require.resolve("./a" + "b" + ".js"),
+        require.resolve(process.argv.length ? "./a" + "b" : "./a"),
+        (() => { const name = "ab"; return require.resolve("./" + name); })(),
+      ];
+      console.log(paths.map(path => require("node:path").basename(path)).join());
+    `,
+    "a.js": "",
+    "ab.js": "",
+  });
+  if (mode === "bundle") {
+    await Bun.build({ entrypoints: [join(String(dir), "entry.cjs")], outdir: String(dir), target: "bun" });
+  }
+  expect(await runWildcardScript(String(dir), mode === "bundle" ? "entry.js" : "entry.cjs")).toEqual({
+    stdout: "ab.js,ab.js,ab.js,ab.js",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 // The TypeScript extension rewrite (`import "./x.js"` finds `x.ts`) uses the
 // same table as esbuild's `rewrittenFileExtensions`, plus Bun's `.js` → `.mts`.
 // It applies to relative imports and to every `exports`/`imports` target,

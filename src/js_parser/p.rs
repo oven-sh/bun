@@ -863,7 +863,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             match &tmpl.head {
                 js_ast::e::TemplateContents::Cooked(head) => {
-                    buf.extend_from_slice(head.string(self.arena));
+                    buf.extend_from_slice(head.flattened(self.arena).string(self.arena));
                 }
                 js_ast::e::TemplateContents::Raw(_) => return b"", // shouldn't happen post-visit but be safe
             }
@@ -871,7 +871,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 buf.push(0); // \x00 placeholder per interpolation
                 match &part.tail {
                     js_ast::e::TemplateContents::Cooked(tail) => {
-                        buf.extend_from_slice(tail.string(self.arena));
+                        buf.extend_from_slice(tail.flattened(self.arena).string(self.arena));
                     }
                     js_ast::e::TemplateContents::Raw(_) => return b"", // raw tail — treat as opaque
                 }
@@ -1631,7 +1631,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             arg.data
                 .e_string()
                 .expect("infallible: variant checked")
-                .string(self.arena),
+                .slice(self.arena),
         );
         self.import_records.items_mut()[import_record_index as usize]
             .flags
@@ -7416,7 +7416,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return;
         }
         // match `data` by value (it is `Copy`) so the `StoreRef<_>`
-        // payloads bind owned + `mut`, letting `to_utf8` mutate the EString in
+        // payloads bind owned + `mut`, letting `slice` mutate the EString in
         // place and `arr.items.slice_mut()` write through `DerefMut` into the
         // underlying arena slots.
         match call.args.at(0).data {
@@ -7455,12 +7455,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         str_: &mut E::String,
         loc: bun_ast::Loc,
     ) -> Option<js_ast::ExprData> {
-        str_.to_utf8(self.arena);
-        let specifier = str_.data;
+        let specifier = str_.slice(self.arena);
 
         let import_record_index = 'found: {
             for (i, import_record) in self.import_records.items().iter().enumerate() {
-                if strings::eql(&specifier, import_record.path.text) {
+                if strings::eql(specifier, import_record.path.text) {
                     break 'found i;
                 }
             }

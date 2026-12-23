@@ -4,6 +4,7 @@ import type { Reg } from "../lower";
 import type { Body } from "./bodies";
 import { leafOf, madeBy, Prover, sortOf, Summary, Walk, type Hold } from "./borrows";
 import { dropsOf } from "./coroutines";
+import type { Target } from "./facts";
 import {
   flagsOf,
   IS_ASYNC,
@@ -57,6 +58,8 @@ export interface Lot {
   loop?: number;
   box?: Site["box"];
   pins?: Reg[];
+  /** In a ring of tail calls. */
+  mayGoRound?: boolean;
   /** Its bit among the offers of the function. */
   bit: number;
 }
@@ -140,7 +143,9 @@ export class Planner {
         ?.get(i.index)
         ?.find(lot => lot.made === made);
       lots.push(
-        lot && !this.prover.isDoubtful(lot.summary) ? ((lot.bit = 0), lot) : this.#follow(body, i, maker, made, from),
+        lot && !lot.mayGoRound && !this.prover.isDoubtful(lot.summary)
+          ? ((lot.bit = 0), lot)
+          : this.#follow(body, i, maker, made, from),
       );
     }
   }
@@ -198,17 +203,18 @@ export class Planner {
       for (const hold of this.#results.getOrInsertComputed(target, resultsOf))
         found(i, op === "runtime" ? x : target, hold);
   }
-  /** Whether only tail calls may lead from one of these back to its function. */
-  #closesRing(first: Body, calls: IrInstr[]) {
-    const bodies = new Set([first]);
-    for (const body of bodies)
+  /** Whether only tail calls may lead from one of these back to its function. They may get a closure to call. */
+  #closesRing(first: Body, calls: IrInstr[], closure?: Target) {
+    const bodies = new Map([[first, 0]]);
+    for (const [body, distance] of bodies)
       for (const i of this.#lastCalls.getOrInsertComputed(body, lastCallsOf)) {
         if (body === first && !calls.includes(i)) continue;
         const probe = new Walk(this.prover, body, new Summary());
-        for (const target of probe.targetsOf(i) ?? [probe.guessOf(i)]) {
-          if (target === first.fn.id) return true;
+        const guess = () => probe.guessOf(i) || (distance > 1 || body.methodOf(i) ? undefined : closure);
+        for (const target of probe.targetsOf(i) ?? [guess()]) {
+          if (!target || target === first.fn.id || /\.(call|apply)$/.test(`${target}`)) return true;
           const next = typeof target === "number" && bodies.size < MAX_RING && this.prover.bodyOf(target);
-          if (next) bodies.add(next);
+          if (next) bodies.getOrInsert(next, distance + 1);
         }
       }
     return false;
@@ -252,7 +258,8 @@ export class Planner {
     if (!summary.needsRegion) {
       const calls = [...walk.holds.keys()].flatMap(r => body.usersOf(r)).filter(i => i.op === "call");
       // Each round would keep a frame.
-      if (calls.length && this.#closesRing(body, calls)) summary.needsRegion = true;
+      if (calls.length && !body.facts.cannotRecurse && this.#closesRing(body, calls, (made as Hold).sort?.target))
+        lot.mayGoRound = summary.needsRegion = true;
       else if (summary.isInside || (from && from.summary.isInside)) lot.pins = [instr, ...calls].map(i => i.dst);
     }
     const isSingle = !overlaps && !lot.isInner && !summary.needsRegion;

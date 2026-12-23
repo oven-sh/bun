@@ -28,6 +28,7 @@ static void choose_layout(void) {
   if (!dice[0] || program.prebuilt == PREBUILDS) return;
   u64 page = getpagesize();
   state.stack_top -= SEGMENT + (dice[0] % STACK_SLIDE & -16);
+  if ((CAN_STRESS || program.checking) && getenv("BUN_STATIC_DEEP")) state.stack_top -= HEAP - DEEP;
   // Text spells many of these addresses, and would pass for stale words.
   B has_gap = program.heap_size < (HEAP_END - HEAP) / 4 && !(given && getenv("BUN_STATIC_STALE"));
   if (has_gap) state.gap = HUGE_PAGE + (dice[1] % slide & -HUGE_PAGE);

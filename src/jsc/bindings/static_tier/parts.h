@@ -1321,8 +1321,6 @@ static V part_check_stack(SIX) {
   if (LIKELY((u64)currentStackPointer() >= state.stack_limit)) return 0;
   TAIL counted<overflow_in_call>(f, self, a, b, c, d);
 }
-// From here on, tail calls go through a loop. See tails.h, and frames.h for other code.
-constexpr u64 DEEP = STACK_BOTTOM + (56 << 20);
 INLINE B is_stack_deep(void) { return UNLIKELY((u64)currentStackPointer() < DEEP); }
 #define OWN_FRAME ((u64*)__builtin_frame_address(0))
 static B may_loop(u64* fp, V f, V self, u32 count = 0, const V* args = nullptr);

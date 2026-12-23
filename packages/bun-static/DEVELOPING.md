@@ -175,6 +175,10 @@ Results on tuned programs have not carried over to others, so keep a set aside b
 | What was generated?                                                   | `--keep <directory>` writes `program.ir`, `perf.map` and the engine's program                                                                                                                                                                                                       |
 | Where is the time?                                                    | `perf script -F ip`. Look up addresses from `0x38000000` in `perf.map`, and those below in `bun-profile`                                                                                                                                                                            |
 
+### Tail calls
+
+With `BUN_STATIC_DEEP=1`, a program that checks or is sanitized starts so deep in its stack that every tail call of a ring goes through the loop.
+
 ### Audit
 
 `BUN_STATIC_AUDIT=1` checks the lines of each function in parts for memory safety (`src/parts/audit.ts`), and fails the build at the first

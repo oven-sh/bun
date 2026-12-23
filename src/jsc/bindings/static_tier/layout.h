@@ -36,6 +36,8 @@ template<typename T> struct __attribute__((packed, may_alias)) Untyped { T v; };
 // Every object is in the low 4 GB, so a stored reference takes 32 bits. Bun itself is below IMAGE, and so is the length of any dynamic value.
 constexpr u64 IMAGE = ASAN_ENABLED ? 0x50000000 : 0x30000000, CODE = IMAGE + (128 << 20), STATE = CODE + ((ASAN_ENABLED ? 128 : 248) << 20);
 constexpr u64 STACK_BOTTOM = STATE + (24 << 20), HEAP = STACK_BOTTOM + (64 << 20);
+// From here on, tail calls go through a loop. See tails.h, and frames.h for other code.
+constexpr u64 DEEP = STACK_BOTTOM + (56 << 20);
 // The pages of the system may be up to this large.
 constexpr u64 MAX_SYSTEM_PAGE = 1 << 16;
 // Behind the heap come a page that can be used and one that cannot. The sanitizer's shadow memory begins at 2 GB.

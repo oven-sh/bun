@@ -94,15 +94,6 @@ function passesNamespace({ identifiers, imports, requests, computedImports }: Fi
 }
 
 /** What the program's own files can see of the loader. */
-/** Whether it gives one right to a function of another file that may look at it closely. */
-const showsNamespace = ({ identifiers, imports }: File) =>
-  identifiers.some(({ name, v, parent: { callee } }) => {
-    const given = !v && imports.get(name);
-    if (!callee || !given || given.name || !given.request.target.loader) return false;
-    const target = imports.get((callee.object ?? callee).name)?.request.target;
-    return !!target?.isOwn && REFLECTS.test(target.text);
-  });
-
 function featuresOf(graph: Graph) {
   const own = graph.files.filter(file => file.isOwn);
   const modules = own
@@ -133,8 +124,7 @@ function featuresOf(graph: Graph) {
     HOOKS: hooks,
     CACHE: hooks || (handsOn && graph.spells(/\.cache\b|"cache"|\bcache(:.*)? \} = /)),
     LOOKS_AT_REQUIRE: handsOn && graph.spells(/\b(cache|extensions|main|paths)\b/),
-    REFLECTS:
-      graph.spells(REFLECTS) && own.some(file => (REFLECTS.test(file.text) ? passesNamespace : showsNamespace)(file)),
+    REFLECTS: graph.spells(REFLECTS) && own.some(file => REFLECTS.test(file.text) && passesNamespace(file)),
     READS_DISK: graph.host.readsDisk || graph.hasPlugins,
     RUNS_DISK: graph.host.runsDisk,
     PLUGINS: graph.hasPlugins,

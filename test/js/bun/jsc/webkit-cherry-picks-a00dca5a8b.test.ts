@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, isArm64, isGlibc } from "harness";
 
 // Coverage for the fixes of upstream JavaScriptCore that Bun's fork picked ahead of the sync that contains them
 // (oven-sh/WebKit#1237). Each case names its upstream commit. Without the fix, each gave a wrong answer or stopped
@@ -8,6 +8,7 @@ import { bunEnv, bunExe } from "harness";
 // toString() replaced, and instanceof in code of two realms.
 // One pick has no case: a WebAssembly function that suspends took the frame to return to for none when the low 32
 // bits of its address were zero (7d9c61ff8c), and a test cannot put a frame at such an address.
+// The second join() case is for a fix that upstream has on Safari's branch only (oven-sh/WebKit#1239).
 
 async function run(cmd: string[], options: { env?: Record<string, string> } = {}) {
   await using proc = Bun.spawn({
@@ -273,8 +274,7 @@ describe.concurrent("upstream JavaScriptCore fixes picked ahead of the sync", ()
   // array still has that storage and that length. A toString() can free the storage and give the array another kind,
   // of the same length, at the same address: join() went on and read the header of the new storage as elements. It
   // compares the identity of the array's shape too now (a49c7a4366). That stops this program, and not every one: a
-  // collection inside toString() can hand the same identity to the new shape (WebKit bug 329388), which no step of
-  // this case does.
+  // collection inside toString() can hand the same identity to the new shape, which the next case does.
   test("join() sees that a toString() of an element gave the array storage of another kind at the same address", async () => {
     const body = `
       const half = 65536;
@@ -322,6 +322,85 @@ describe.concurrent("upstream JavaScriptCore fixes picked ahead of the sync", ()
       stderr: "",
       exitCode: 0,
     });
+  });
+
+  // The identity of a shape is the address of the shape, and the array is all that holds its shape. This toString()
+  // first gives the array another shape and lets a collection free the old one. The shape that the storage of the other
+  // kind then needs is made where the old one was, so the array has the storage, the length and the identity that join()
+  // remembers. join() compares the kind of the storage, which the array holds itself (WebKit/WebKit@e31485e25298).
+  // `sameStorage` and `sameShape` say that all of this came about: where one is false, the case has shown nothing.
+  test("join() sees the storage of another kind at the same address, also under a shape with the identity of the old one", async () => {
+    const body = `
+      const { jscDescribe, edenGC } = require("bun:jsc");
+      // The address of the storage of an object, and the identity of its shape.
+      const seen = object => {
+        const found = /with butterfly (0x[0-9a-f]+).*StructureID: (\\d+)/.exec(jscDescribe(object));
+        return { storage: found[1], shape: found[2] };
+      };
+      const half = 65536;
+      const length = 131072;
+      const filled = 0x4141;
+      // Shapes that stay: the place of the array's shape is then the first free one after the collection.
+      const shapes = [];
+      for (let i = 0; i < 8000; i++) {
+        const object = {};
+        object["p" + i] = i;
+        shapes.push(object);
+      }
+      const kept = [];
+      for (let i = 0; i < 4; i++)
+        kept.push(new ArrayBuffer(2 * 1024 * 1024 + 4096 * i));
+      for (let i = 0; i < 8; i++)
+        kept.push(new Array(half + 2));
+      const first = Object.create(Array.prototype);
+      const second = Object.create(Array.prototype);
+      // The shapes of an object that becomes a prototype are made here, and not between the steps below.
+      Object.setPrototypeOf({}, first);
+      Object.setPrototypeOf({}, second);
+      const spare = new Array(half + 2);
+      const array = new Array(length);
+      spare[0] = {};
+      for (let i = 1; i < half + 2; i++)
+        spare[i] = i;
+      // Writes over the part of the stack that may still hold the address of a shape.
+      function scrub(depth) {
+        return depth > 0 ? scrub(depth - 1) + 1 : 0;
+      }
+      let after;
+      array[0] = {
+        toString() {
+          Object.setPrototypeOf(array, second); // Nothing holds the shape that join() remembers any more.
+          scrub(600);
+          edenGC(); // Frees that shape.
+          array.length = length + 1; // The four steps of the case above.
+          array.length = half;
+          array.length = 2 ** 31; // The shape of the other kind is made where the freed one was.
+          array.length = length;
+          after = seen(array);
+          return "x";
+        },
+      };
+      for (let i = 1; i < filled; i++)
+        array[i] = i;
+      spare.length = half + 3;
+      edenGC();
+      Object.setPrototypeOf(array, first); // Makes the shape that join() remembers.
+      const before = seen(array);
+      scrub(600);
+      const joined = array.join(",");
+      const elements = ["x"];
+      for (let i = 1; i < filled; i++)
+        elements.push(i);
+      return {
+        sameStorage: before.storage === after.storage,
+        sameShape: before.shape === after.shape,
+        asWritten: joined === elements.join(",") + Buffer.alloc(length - filled, ",").toString(),
+      };
+    `;
+    const { result, stderr, exitCode } = await evaluate(body);
+    expect({ asWritten: result?.asWritten, stderr, exitCode }).toEqual({ asWritten: true, stderr: "", exitCode: 0 });
+    // The heap is known to lie this way with glibc on x64. Another allocator may put the storage elsewhere.
+    if (isGlibc && !isArm64) expect(result).toMatchObject({ sameStorage: true, sameShape: true });
   });
 
   // `value instanceof C` first asks whether C has a Symbol.hasInstance other than the default one of the realm that

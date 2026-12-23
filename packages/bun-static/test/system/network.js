@@ -39,6 +39,7 @@ log(
   Array.from({ length: 3000 }, (_, n) => net.isIP(Array.from({ length: n % 8 }, () => pick(PIECES)).join(""))).join(""),
 );
 const list = new net.BlockList();
+console.log(JSON.stringify({ list }), String(list));
 (list.addSubnet("10.1.2.3", 13),
   list.addSubnet("fc00::", 7, "ipv6"),
   list.addAddress("::1", "ipv6"),

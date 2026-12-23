@@ -7,7 +7,7 @@ HOST["SubtleCrypto.prototype"] = {
     const bytes = !$is(data, "host") && data instanceof ArrayBuffer ? new Uint8Array(data) : data;
     if (!size || size === 28 || !$is(bytes, "typed") || engineLeads || this !== crypto.subtle)
       return hostOnly(fallBack(digest, this, name, data));
-    return later(-1, bufferOf(digestOf(newContext(size), size, bytesOf(bytes))));
+    return afterTask(bufferOf(digestOf(newContext(size), size, bytesOf(bytes))));
   },
 };
 addMembers("node:crypto", {

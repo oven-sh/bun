@@ -630,6 +630,7 @@ function idleTimer(number) {
 }
 /** What "soon" was given, each with its argument and its context. */
 const tasks = [];
+const soon = f => void SYSTEM.soon(f);
 function runTask() {
   "use shared";
   if (!tasks.length) return;
@@ -640,7 +641,10 @@ function runTask() {
 let standIns = 0;
 /** The number of the last timer that was made while a task kept the loop alive. */
 let lastBesideTask = 0;
+/** How many of the first ones have lost their task to "runTasksForEngine". */
+let spentStandIns = 0;
 function runStandIn() {
+  if (spentStandIns) return void (spentStandIns--, standIns--);
   // Tasks do not keep a loop going that has failed.
   if (--standIns >= immediates.length && hasFailed && !waitsForAnything()) return;
   ((openTaskBegan = lastBesideTask = timerCount), beginTask(), runTask());
@@ -829,7 +833,8 @@ function catchUp(isForEngine) {
 }
 function runTasksForEngine() {
   openTaskBegan = timerCount;
-  for (let n = tasks.length; n > 0; n -= 3) (beginTask(), runTask(), finishEngineTurn(), finishEngineTask());
+  for (let n = tasks.length; n > 0 && tasks.length; n -= 3)
+    (spentStandIns++, beginTask(), runTask(), finishEngineTurn(), finishEngineTask());
   if (openTaskBegan >= 0) noteEndOfTask();
 }
 function rest() {
@@ -930,7 +935,11 @@ const hasEntryFailedInTask = () => !!failureOfEntry && !awaitsEntry;
 /** As `auto_tick`. */
 function finishTurnOfEntry() {
   ((awaitsEntry = true), finishLoopTurn());
-  if (awaitsEntry) ((awaitsEntry = false), reportRejections());
+  // Behind a task, the entry is looked at before the next poll.
+  if (engineLeads && openTaskBegan >= 0)
+    restOfTurn = (restOfTurn & ~Rest.POLL) | Rest.WAIT_FOR_ENTRY | (beforeTask ? 0 : Rest.TASKS);
+  else if (awaitsEntry) reportRejections();
+  awaitsEntry = false;
 }
 /** As `wait_for_entry_point`. */
 function waitForEntry() {
@@ -944,8 +953,15 @@ function waitForEntry() {
   }
   leaveRest(Rest.WAIT_FOR_ENTRY);
 }
+/** As in Node.js, the listeners of a rejection may give the loop more to do. */
+function awaitsReport() {
+  "use shared";
+  for (const promise of rejections) if (!promise.$$handled) return !hasFailed;
+  return false;
+}
 function runWhileAlive() {
-  while (!engineLeads && isLoopAlive()) ((hasMail || hasJobs()) && runBatches(), finishLoopTurn());
+  for (let isAlive = isLoopAlive(); isAlive && !engineLeads; isAlive = isLoopAlive() || awaitsReport())
+    ((hasMail || hasJobs()) && runBatches(), finishLoopTurn());
 }
 /** As `on_before_exit`, or `unsettled_entry_point` if the entry still waits. */
 function windDown() {

@@ -264,7 +264,7 @@ const CLASSES_PER_WORK = 32;
 const READERS =
   /^(console\.\w+|structuredClone|Bun\.(inspect|deepEquals)|node:util\.(inspect|format|isDeepStrictEqual))$/;
 /** Under the `closed` rule, printing can still start the engine, which then has the event loop. */
-const LOOP_REQUESTS = /^(return|endTopLevel|prepareTicks|(start|stop|change)Timer|error|raise|throw|handle)$/;
+const LOOP_REQUESTS = /^(return|(end|fail)TopLevel|prepareTicks|(start|stop|change)Timer|addTask|error|throw|handle)$/;
 const MAX_KEY_ARMS = 4;
 /** As the key of an arm: any string or symbol that is no index. */
 export const ANY_NAME = Symbol("any name");

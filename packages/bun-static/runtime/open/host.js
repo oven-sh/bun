@@ -291,6 +291,12 @@ function contentsOf(o) {
   else $call(Set.prototype.forEach, o, value => void $push(items, value));
   return items;
 }
+function skipMembers(o, at, end) {
+  "use rare";
+  if (!Array.isArray(o)) for (; at < end; at++) o.$$step();
+  else while (at < end && !Object.hasOwn(o, at)) at++;
+  return at;
+}
 function sendView(view, name) {
   "use reserve";
   // It cannot have a buffer, and nothing may throw in the middle of a message.
@@ -413,6 +419,8 @@ function serveObject(request, o, values) {
       return kindOf(o);
     case Op.CONTENTS:
       return contentsOf(o);
+    case Op.SKIP:
+      return skipMembers(o, numberOnly(name), numberOnly(value));
     case Op.STAYS:
       return staysAttached(o);
     case Op.DETACH:

@@ -101,7 +101,7 @@ function inThread(callback, native, ...args) {
   if (!jobWatch) {
     const fd = $sys.jobSignal();
     const watch = new Watch(fd, takeJobs).inBackground();
-    if (fd < 0 || watch.want(READABLE)) return void setImmediate(callback, -24);
+    if (fd < 0 || watch.want(READABLE)) return $prelude.soon(callback, -24);
     (jobWatch = watch).context = undefined;
   }
   jobs.set(++jobCount, { callback, args, context: $sys.context() });

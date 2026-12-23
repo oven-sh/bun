@@ -189,7 +189,7 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
 - In `bun:jsc`, `edenGC` collects only the engine's objects, and `heapStats` counts only those, as does a heap snapshot. `heapSize` and `heapStats` include the size of the static heap only in a program in parts. The `arrayBuffers` and `external` of `process.memoryUsage()` leave out small static buffers.
 - What a program drops without allocating stays until it allocates again or calls `Bun.gc(true)`, however long it is idle.
 - A getter or a `toJSON` may run twice if a call goes to the engine after all.
-- As in Node.js, a paused socket does not notice a reset.
+- As in Node.js, what a listener of `unhandledRejection` starts keeps the process alive, and a paused socket does not notice a reset.
 - What has arrived of a body can be read after its connection has failed, if the stream has had a reader by then.
 - Cancelling one clone of a body that is still arriving does not wait for the other clone, unless the body is one of the engine's own.
 - [test/fuzzers/system/known.ts](test/fuzzers/system/known.ts) has smaller differences.

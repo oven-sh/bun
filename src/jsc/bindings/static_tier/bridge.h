@@ -1162,6 +1162,7 @@ BINDING(addAbortAlgorithm) {
 BINDING(removeAbortAlgorithm) { return downcast<Bun::Bindgen::Generated::JSAbortSignal>(ARGUMENT(0))->removeAbortAlgorithm(realm, ARGUMENT(1).asNumber()), JSC::jsUndefined(); }
 BINDING(offered) { return (*Natives::Handles<Natives::Offer>::all().extract(ARGUMENT(0).asNumber()).mapped())(realm); }
 BINDING(joinLoop) { return Natives::Guest::join(realm, ARGUMENT(0), ARGUMENT(1), ARGUMENT(2).isTrue()), JSC::jsUndefined(); }
+BINDING(addTask) { return Natives::Guest::addTask(realm, ARGUMENT(0), ARGUMENT(1).isTrue()), JSC::jsUndefined(); }
 BINDING(finishJobs) { return Natives::Guest::finishJobs(), JSC::jsUndefined(); }
 BINDING(isInTurn) { return JSC::jsBoolean(Natives::Guest::isInTurn); }
 BINDING(isIdle) { return JSC::jsBoolean(Natives::Guest::isIdle()); }
@@ -1290,7 +1291,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(turns) X(finishJobs) X(isInTurn) X(isIdle) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorTied)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(offered)
   X(originOf) X(callThen) X(blankBeside)
-  X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(removeAbortAlgorithm)
+  X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(removeAbortAlgorithm) X(addTask)
 #undef X
   return binding;
 }

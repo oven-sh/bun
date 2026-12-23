@@ -46,6 +46,15 @@ describe.concurrent.skipIf(!hasTier)("as in Bun", () => {
     compare("plain-endings.mjs", flags, product(seeds(40), [-1, 0, 2, 5])),
   );
 
+  test.each([
+    ["closed", []],
+    ["open", OPEN],
+    ["parts", PARTS],
+  ])("the results of other threads, %s", (_, flags) => {
+    const scenes = ["plain", "endless", "late", "immediates", "awaited"];
+    return compare("tasks.mjs", flags, product(seeds(8), scenes, ["never", "first", "started", "finished"]));
+  });
+
   test("getters that change what is being cloned", () =>
     compare("clones.mjs", PARTS, product(["clone", "serialize", "engine", "transfer", "port"], [0, 1, 2])));
 

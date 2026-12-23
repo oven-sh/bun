@@ -179,25 +179,25 @@ class Copier {
     else copy[key] = this.copy(value);
   }
   #array(x, copy) {
-    const [{ length }, { calls }] = [copy, this];
-    let n = 0;
-    if (hasOnlyElements(x)) {
-      for (; n < length && this.calls === calls; n++)
-        if (!Object.hasOwn(x, n)) continue;
-        else if (n in copy) define(copy, n, this.copy(x[n]), true);
-        else copy[n] = this.copy(x[n]);
-      if (this.calls === calls) return copy;
-    }
+    const { length } = copy;
+    let [isPlain, seenIn, nextLook] = [false, this.calls, 0];
     let [indices, at, listedIn] = [[], 0];
-    for (let holes = 0; n < length; n++)
-      if (Object.hasOwn(x, n)) this.#member(x, `${n}`, copy);
-      // To list the elements is in vain if code runs soon.
-      else if (listedIn === this.calls || holes++ >= indices.length) {
-        if (listedIn !== this.calls)
-          [indices, at, holes, listedIn] = [Object.getOwnPropertyNames(x).filter(isIndex), 0, 0, this.calls];
+    for (let n = 0, holes = 0; n < length; n++) {
+      // To look again is in vain if more code runs soon.
+      if (seenIn !== this.calls) [isPlain, seenIn, nextLook] = [false, this.calls, n + (length >>> 5)];
+      if (n === nextLook) isPlain = hasOnlyElements(x);
+      if (!Object.hasOwn(x, n)) {
+        if (listedIn !== seenIn) {
+          if (holes++ < 32 * indices.length) continue;
+          [indices, at, holes, listedIn] = [Object.getOwnPropertyNames(x).filter(isIndex), 0, 0, seenIn];
+        }
         while (at < indices.length && indices[at] < n) at++;
         n = (at < indices.length ? indices[at] : length) - 1;
-      }
+      } else if (!isPlain) this.#member(x, `${n}`, copy);
+      else if (n in copy) define(copy, n, this.copy(x[n]), true);
+      else copy[n] = this.copy(x[n]);
+    }
+    if (isPlain && seenIn === this.calls) return copy;
     for (const key of Object.keys(x)) if (!isIndex(key)) this.#member(x, key, copy);
     return copy;
   }

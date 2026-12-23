@@ -321,6 +321,8 @@ extern bool isCalledByLoop;
 // Whether the engine runs the ticks and the jobs of such a pause.
 bool isPaused();
 void wakeAt(double due, unsigned news);
+// For a program without the system library. The function runs its first task. "isDue" is for all so far.
+void addTask(JSC::JSGlobalObject*, JSC::JSValue runTask, bool isDue);
 void finishJobs();
 // The program runs ticks, or jobs that have followed one.
 bool isDraining();

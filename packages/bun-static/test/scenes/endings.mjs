@@ -16,12 +16,13 @@ function step(text) {
 process.nextTick(() => {});
 if (!engineAt) startEngine();
 
-const [storage, unhandled, names] = [new AsyncLocalStorage(), [], new Map()];
+const [storage, unhandled, names, deadlines] = [new AsyncLocalStorage(), [], new Map(), new Map()];
 if (has("listeners")) {
   process.on("uncaughtException", (error, origin) => step(`${origin} ${error}`));
-  process.on("unhandledRejection", (error, promise) =>
-    step(`rejected ${error} ${names.get(promise)} in ${storage.getStore()}`),
-  );
+  process.on("unhandledRejection", (error, promise) => {
+    clearTimeout(deadlines.get(promise));
+    step(`rejected ${error} ${names.get(promise)} in ${storage.getStore()}`);
+  });
 }
 process.on("rejectionHandled", promise => step(`handled ${names.get(promise)}`));
 let drains = 0;
@@ -70,10 +71,10 @@ const kindsOfActs = kinds.filter(kind => has("listeners") || (kind !== "cleared"
 class Derived extends Promise {}
 function act(name, seed, depth) {
   const below = numbersFrom(seed);
-  if (!below(3)) unhandled.pop()?.catch(() => {});
+  if (!below(3)) (clearTimeout(deadlines.get(unhandled.at(-1))), unhandled.pop()?.catch(() => {}));
   if (!below(has("listeners") ? 2 : 5)) {
     const promise = (has("odd") && !below(4) ? Derived : Promise).reject(name);
-    (names.set(promise, name), unhandled.push(promise));
+    (names.set(promise, name), unhandled.push(promise), deadlines.set(promise, setTimeout(spin, 2000)));
   }
   const odd = has("odd") ? below(50) : -1;
   if (odd === 0 || odd === 3) process.exitCode = odd;

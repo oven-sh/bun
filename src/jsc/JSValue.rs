@@ -2329,6 +2329,7 @@ impl JSValue {
         host_fn::from_js_host_call(global, || Bun__StaticTier__likenessOf(global, self))
     }
     /// For an object of the static tier that is being cloned: a function that gives its members, or `undefined` if its likeness will do.
+    /// `null` says that it does, and that to read it runs no code.
     pub(crate) fn static_tier_reader(
         self,
         global: &JSGlobalObject,

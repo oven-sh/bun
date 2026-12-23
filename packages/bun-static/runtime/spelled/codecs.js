@@ -16,6 +16,7 @@ function closeUnused(isForced) {
 }
 const resultsOf = count => Array.from({ length: count }, (_, n) => $c_native_take_text(n) ?? $c_native_take_number(n));
 __annotations.codecs = {
+  soon: f => ($runtimeOnly(), soon(f)),
   open(mode, parameters, size, dictionary) {
     if (($runtimeOnly(), tokens.length >= tokenLimit)) {
       if (!areLasting) closeUnused(false);

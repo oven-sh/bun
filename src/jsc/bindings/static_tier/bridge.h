@@ -547,6 +547,7 @@ struct Message {
       if ((Tag)BRIDGE.outgoing[at].number != Tag::Record && (Tag)BRIDGE.outgoing[at].number != Tag::List) return value();
       JSObject* o = (Tag)number() == Tag::List ? (JSObject*)JSC::constructEmptyArray(realm, nullptr) : JSC::constructEmptyObject(realm);
       if (!o || (made.append(o), made.hasOverflowed())) die("out of memory");
+      RETURN_IF_EXCEPTION(scope, {});
       // See PRINTED_ELEMENTS. The wrapper also keeps those that are left out.
       f64 size = number();
       if (size < 0) uncheckedDowncast<JSC::JSArray>(o)->setLength(realm, -size), BRIDGE.copied_bytes += 128 * (u64)-size, size = 102;

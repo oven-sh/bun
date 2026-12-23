@@ -97,6 +97,16 @@ test.concurrent.skipIf(!hasTier || isASAN).each(["parts", "parts,closed"])(
   },
 );
 
+// Only a build with assertions validates.
+test.concurrent.skipIf(!hasTier)("checks for exceptions while it cuts a list for a printer", async () => {
+  using directory = tempDir("bun-static-compute", {
+    "main.mjs": `console.log(Bun.inspect(Array.from({ length: 100 * process.argv.length }, (_, id) => ({ id }))));`,
+  });
+  const exe = `${directory}/main`;
+  await run(bunExe(), join(import.meta.dir, "../cli.ts"), `${exe}.mjs`, "-o", exe, "--without", "parts");
+  expect((await run("env", "BUN_JSC_validateExceptionChecks=1", exe)).stdout).toContain("100 more items");
+});
+
 const COLUMNS = JSON.stringify(Array.from({ length: 60 }, (_, n) => `column${n}`));
 test.concurrent.skipIf(!hasTier || isASAN).each([
   [

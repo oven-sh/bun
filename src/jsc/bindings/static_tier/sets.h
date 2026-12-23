@@ -18,14 +18,19 @@ OUTLINE B are_all_in(V set, V other, B wanted) {
   for (V t = FIELD(set, 0), n = 0; t && n < LEN(t); n++) if (V key = ELEMENT(t, n); key != HOLE && is_in_set(other, key) != wanted) return false;
   return true;
 }
-// Adds the keys of "set" that are in the other, or those that are not.
+// Adds the keys of "set" that are in the other, or those that are not. The result is 0 if they are too many.
 OUTLINE V add_those_in(V out, V set, V other, B wanted) {
-  for (V t = FIELD(set, 0), n = 0; t && n < LEN(t); n++) if (V key = ELEMENT(t, n); key != HOLE && (!other || is_in_set(other, key) == wanted)) put_entry(out, SET_TABLE, key, 0);
+  for (V t = FIELD(set, 0), n = 0; t && n < LEN(t); n++) if (V key = ELEMENT(t, n); key != HOLE && (!other || is_in_set(other, key) == wanted) && !put_entry(out, SET_TABLE, key, 0)) return 0;
   return out;
 }
 INLINE V empty_set(void) { return new_object(shapes.tables[SET_TABLE], 1, with(0ul), parts.set_prototype); }
 #define NEED_SETS NEED(begins_like(self, shapes.tables[SET_TABLE]) && is_plain_set(a))
-SHORTCUT(set_union) { NEED_SETS; return add_those_in(copy_table<SET_TABLE>(empty_set(), self), a, 0, true); }
+SHORTCUT(set_union) {
+  NEED_SETS;
+  V out = add_those_in(copy_table<SET_TABLE>(empty_set(), self), a, 0, true) ?: too_long();
+  PROPAGATE;
+  return out;
+}
 SHORTCUT(set_intersection) { NEED_SETS; return size_of_set(a) < size_of_set(self) ? add_those_in(empty_set(), a, self, true) : add_those_in(empty_set(), self, a, true); }
 template<B is_symmetric> static V set_difference(SIX) {
   NEED_SETS;
@@ -35,7 +40,11 @@ template<B is_symmetric> static V set_difference(SIX) {
     copy_table<SET_TABLE>(out, self);
     for (V t = FIELD(a, 0), n = 0; t && n < LEN(t); n++) if (ELEMENT(t, n) != HOLE) on_table(TABLE_DELETE, SET_TABLE, out, ELEMENT(t, n), 0);
   }
-  return is_symmetric ? add_those_in(out, a, self, false) : out;
+  if (is_symmetric && !add_those_in(out, a, self, false)) {
+    too_long();
+    PROPAGATE;
+  }
+  return out;
 }
 constexpr auto part_set_difference = set_difference<false>, part_symmetric_difference = set_difference<true>;
 SHORTCUT(is_subset) { NEED_SETS; return boolean(size_of_set(self) <= size_of_set(a) && are_all_in(self, a, true)); }

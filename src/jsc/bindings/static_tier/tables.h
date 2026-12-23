@@ -184,8 +184,8 @@ INLINE V put_entry_of(V o, u32 kind, V key, V value, B refuses = false) {
   }
   return append_entry(t, key, width_of(kind) ? value : 0, width_of(kind)), o;
 }
-// A width that is known saves registers and shifts.
-OUTLINE V put_entry(V o, u32 kind, V key, V value) { return kind == SET_TABLE ? put_entry_of(o, SET_TABLE, key, value) : put_entry_of(o, kind, key, value); }
+// A width that is known saves registers and shifts. The result is 0 if the table is as large as one can be.
+[[nodiscard]] OUTLINE V put_entry(V o, u32 kind, V key, V value) { return kind == SET_TABLE ? put_entry_of(o, SET_TABLE, key, value, true) : put_entry_of(o, kind, key, value, true); }
 // For a part. The kind is in place of the function.
 OUTLINE V put_or_throw(SIX) {
   if (LIKELY(f == SET_TABLE ? put_entry_of(self, SET_TABLE, a, 0, true) : put_entry_of(self, f, a, b, true))) return self;
@@ -355,11 +355,10 @@ template<TableKind kind, Home home = IN_HEAP> OUTLINE V filled_table(SIX) {
   else if (!is_copy && count > 4) rebuild_table(o, kind, i64_min(count, 1024));
   if (is_copy) return copy_table<kind>(o, a);
   for (u32 n = 0; n < LEN(items); n++)
-    if (V item = element_or_undefined(items, n); width) put_entry(o, kind, element_or_undefined(item, 0), element_or_undefined(item, 1));
-    else if (UNLIKELY(n >> 16) && is_stuck(FIELD(o, 0), item)) {
+    if (V item = element_or_undefined(items, n); width ? !put_entry(o, kind, element_or_undefined(item, 0), element_or_undefined(item, 1)) : (UNLIKELY(n >> 16) && is_stuck(FIELD(o, 0), item)) || !put_entry(o, kind, item, 0)) {
       too_long();
       PROPAGATE;
-    } else put_entry(o, kind, item, 0);
+    }
   return keep(items), o;
 }
 template<TableKind kind> static V new_table(SIX) {

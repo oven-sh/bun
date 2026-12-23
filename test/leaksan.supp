@@ -114,3 +114,7 @@ leak:bun_runtime::cli::multi_run::run
 # NAPI weak finalizers which enqueue Box<NapiFinalizerTask> into the event
 # loop; the loop is already exiting so they never drain.
 leak:Bun__napi_enqueue_finalizer
+# test/integration/jsdom/jsdom.test.ts, test/js/third_party/vitest/vitest.test.ts —
+# the addon owns this reference, and only its napi_delete_reference frees it. napi-rs
+# addons (canvas, rollup) make one for each class when they load and never delete it.
+leak:^napi_create_reference$

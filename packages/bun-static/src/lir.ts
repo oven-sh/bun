@@ -164,6 +164,8 @@ export function choose(condition: Node, a: Node, other: Operand): Node {
   return condition === YES ? a : condition === NO ? b : node("if", a.kind, [condition, a, b]);
 }
 export const not = (a: Node) => choose(a, NO, YES);
+/** The heap of a load of what another thread changes. */
+export const VOLATILE = 1 << 24;
 export const and = (...all: Node[]) => all.reduceRight((rest, a) => (rest === YES ? a : choose(a, rest, NO)), YES);
 export const or = (...all: Node[]) => all.reduceRight((rest, a) => (rest === NO ? a : choose(a, YES, rest)), NO);
 export const [likely, unlikely] = ["likely", "unlikely"].map(

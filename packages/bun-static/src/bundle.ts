@@ -18,7 +18,7 @@ import {
 } from "./computed";
 import { MACROS } from "./home";
 import { bundlePages, pagesIn, type Pages } from "./html";
-import { isProvided, replaceInCode } from "./library";
+import { isProvided, LIMITS_FROM_DISK, replaceInCode } from "./library";
 import {
   COMMON_JS_ENTRY,
   emulateLoader,
@@ -1076,6 +1076,7 @@ export async function flatten(
   let mark = !isCommonJS && LOADS_STREAMS.test(imports.concat(written).join("")) ? `\n${IMPORTS_STREAMS}\n` : "";
   const named = written.concat(links.map(s => `module("${s.source?.value}")`));
   if (LOADS_OPERATORS.test(named.join(""))) mark += `\n${IMPORTS_OPERATORS}\n`;
+  if (options.allowCodeFromDisk && !options.without?.includes("timeouts")) mark += `\n${LIMITS_FROM_DISK}\n`;
   const flat = imports.join("") + parts.join("") + source.slice(at) + mark;
   return { source: withDefaultMode(flat, files.origins), ...files };
 }

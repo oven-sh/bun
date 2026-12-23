@@ -826,8 +826,8 @@ function hideOuter(scope, outer) {
 }
 /** Where node:vm may set a time limit, each function, turn of a loop and handler starts with this. */
 function stopIfAsked() {
-  "use shared";
-  if ($c_host_is_stopping()) throw "Script execution was terminated";
+  "use inline";
+  if ($c_host_may_stop()) throw "Script execution was terminated";
 }
 /** Old code finds the global object this way. */
 const returnsGlobal = () => globalThis;

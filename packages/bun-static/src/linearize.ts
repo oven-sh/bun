@@ -1,6 +1,6 @@
 // Trees to the lines that AOTStaticCode.cpp reads. The back end has no inliner and does not split stack slots, so both happen here.
 
-import { NO, NOTHING, YES, int, wordsOf, type Node, type Procedure } from "./lir";
+import { NO, NOTHING, VOLATILE, YES, int, wordsOf, type Node, type Procedure } from "./lir";
 import { sanitized } from "./runtime";
 import { unsetReads } from "./verify";
 import { WORD_OPERATION } from "./words";
@@ -336,6 +336,8 @@ export function linearize(
     const print = (...line: Line) => (out.line(line), [count++] as Line);
     for (const line of head.concat(rewrite?.(root.name, lines) ?? lines)) {
       if (!line.length) continue;
+      // With a heap of its own, no earlier load stands for this one.
+      if (line[0] === "Load" && line.at(-1) === VOLATILE) line[line.length - 1] = VOLATILE + count;
       if (sanitized && /^(Load|Store)/.test(line[0] as string))
         line[line.length - 3] = sanitized(line.at(-3) as Line, line.at(-2) as number, print);
       out.line(line);

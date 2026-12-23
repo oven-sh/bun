@@ -1,6 +1,7 @@
 // Representations, memory, and the fast paths of the runtime in src/jsc/bindings/static_tier.
 import {
   OOPS,
+  VOLATILE,
   add,
   and,
   below,
@@ -398,6 +399,10 @@ export const characterAt = (s: Node, n: Node) =>
 
 /** The natives of natives.ts that need no call. */
 export const IN_LINE: Record<string, (...args: Node[]) => Node> = {
+  host_may_stop() {
+    const { base, offset } = state("stack_limit");
+    return unlikely(lt(node("Load", "i", [base], [offset, VOLATILE]), 0));
+  },
   f64_min: extreme("f64_min", lt),
   f64_max: extreme("f64_max", gt),
   sqrt: x => node("Sqrt", "d", [x]),

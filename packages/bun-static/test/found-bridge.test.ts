@@ -105,13 +105,20 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
 
   test.each(["parts", "inference"])("code from disk may set a timeout, without %s", async mode => {
     using directory = tempDir("bun-static-found", {
-      "program/main.mjs": `(await import(process.argv[2])).default(n => n + 1);`,
+      "program/main.mjs": `(await import(process.argv[2])).default(n => n + 1, {
+        empty() { for (;;); },
+        sums() { for (let n = 0, sum = 0, list = new Float64Array(8); sum >= 0; n++) sum += list[n & 7]; },
+        scans() { for (let list = [1, 2]; list[0]; ) for (let n = 0; n < list.length; n++) list[n] |= n; },
+        returns() { const list = [1, 2]; for (let n = 0; n < list.length; n++) n -= list[0]; },
+        catches() { for (;;) try { for (;;); } catch {} },
+        recurs: () => (function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); })(100),
+      });`,
       "plugin.mjs": `import { runInNewContext } from "node:vm";
-        export default next => {
-          for (const code of ["for (;;);", "for (;;) next(1);"])
+        export default (next, endless) => {
+          for (const code of ["for (;;);", "for (;;) next(1);", ...Object.keys(endless).map(name => name + "()")])
             try {
               console.log(runInNewContext("next(1)", { next }, { timeout: 60_000 }));
-              runInNewContext(code, { next }, { timeout: 20 });
+              runInNewContext(code, { next, ...endless }, { timeout: 20 });
             } catch (error) {
               console.log(error.code);
             }
@@ -121,7 +128,7 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     const flags = ["-o", exe, "--without", mode, "--allow-code-from-disk"];
     expect(await run(bunExe(), cli, `${directory}/program/main.mjs`, ...flags)).toMatchObject({ exitCode: 0 });
     expect(await run(exe, `${directory}/plugin.mjs`)).toMatchObject({
-      stdout: "2\nERR_SCRIPT_EXECUTION_TIMEOUT\n".repeat(2),
+      stdout: "2\nERR_SCRIPT_EXECUTION_TIMEOUT\n".repeat(8),
       stderr: "",
       exitCode: 0,
     });

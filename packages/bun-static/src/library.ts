@@ -22,6 +22,8 @@ export const OPEN_PRELUDE = files(
 /** Bun also has its own versions of a few packages. */
 const PACKAGES = "abort-controller|node-fetch|isomorphic-fetch|@vercel/fetch|vercel_fetch|utf-8-validate";
 export const isProvided = (name: string) => isBuiltin(name) || PACKAGES.split("|").includes(name);
+/** The build cannot see what that code spells. */
+export const LIMITS_FROM_DISK = "/* Code from disk may call vm.runInNewContext() with a timeout. */";
 export const NAMES_VM = /["'\x60](node:)?vm["'\x60]|\.runIn(New|This)Context\(/;
 /** A loader that is given something other than a literal, or is passed on. */
 export const COMPUTES_MODULES =

@@ -12,6 +12,7 @@
 import { REACH } from "./image";
 import type { Instance } from "./infer";
 import type { Line } from "./linearize";
+import { VOLATILE } from "./lir";
 import { RUNTIME } from "./runtime";
 import type { Instr } from "./ssa";
 import { constantOf } from "./types";
@@ -414,7 +415,7 @@ class Track {
     if (isLoad(line)) {
       // Heap 0 overlaps all others.
       const [base, offset, heap] = line.slice(-3);
-      if (this.#heaps.has(0) || (heap ? this.#heaps.has(heap) : this.#heaps.size)) return false;
+      if (heap === VOLATILE || this.#heaps.has(0) || (heap ? this.#heaps.has(heap) : this.#heaps.size)) return false;
       return this.#canRead(base as Line, offset as number, b);
     }
     return !/^U?(Div|Mod)$/.test(line[0] as string) || kindOf(line) === "d" || this.#canDivide(line, b);

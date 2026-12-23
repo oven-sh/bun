@@ -9,6 +9,7 @@ on:
     paths:
       - "tools/mordant/**"
       - "scripts/rust-mordant.ts"
+      - "scripts/build/**"
       - ".github/workflows/mordant.yml"
 
 concurrency:

@@ -225,15 +225,6 @@ jobs:
         if: steps.mordant-bin.outputs.cache-hit != 'true'
         run: bun scripts/rust-mordant.ts --prove --build
 
-      - name: Save the mordant binaries
-        if: steps.mordant-bin.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ env.BIN }}/cargo-mordant
-            ${{ env.BIN }}/mordant-driver
-          key: ${{ steps.mordant-bin.outputs.cache-primary-key }}
-
       - name: mordant prove
         # No results are kept: each run proves everything. The script fetches
         # the z3 of tools/mordant/z3.txt, in seconds.

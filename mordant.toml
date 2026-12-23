@@ -374,8 +374,11 @@ in = [
     "posix_signal_handler", "abort_handler::posix_handler", "repl::sigint_handler", "ctrl_c::handler",
     "waiter_thread_posix::wakeup", "Bun__onPosixSignal", "signal::raise", "signal::unblock", "util::c_environ",
     "Global::raise_default_action", "remove_unfinished_files", "draft::abort",
+    "stopped_builds::handle_interruption", "current_work::describe_*",
 ]
 effects = ["allocate", "lock", "reenter"]
+# Its `OnceLock` is set before there is any work to describe.
+stops-at = ["current_work::milliseconds_now"]
 
 # The collector and the heap snapshot ask for these.
 [[mordant.effects.never]]

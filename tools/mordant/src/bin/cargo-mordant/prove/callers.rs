@@ -11,7 +11,7 @@ use serde_json::Value as Json;
 
 use super::Error;
 use crate::protocol::record;
-use crate::{Metadata, Package, Target, option_values};
+use crate::{Metadata, Package, Target, extra_filename, option_values};
 
 const SELECTIONS: [&str; 13] = [
     "--lib",
@@ -41,6 +41,14 @@ pub fn workspace_args(meta: &Metadata, args: &[OsString]) -> Option<Vec<OsString
 pub fn unpublished(meta: &Metadata) -> OsString {
     let members = meta.packages.iter().filter(|it| is_unpublished(it));
     env::join_paths(members.filter_map(|it| it.manifest_path.parent())).unwrap_or_default()
+}
+
+/// The record is named like the metadata. A DLL has no `lib` prefix, and comes with other files.
+fn record_of_macro(message: &Json, file: &Path) -> PathBuf {
+    let name = message["target"]["name"].as_str().unwrap_or_default();
+    let name = name.replace('-', "_");
+    let extra = extra_filename(message).unwrap_or_default();
+    file.with_file_name(format!("lib{name}{extra}.{}", record::EXTENSION))
 }
 
 fn is_unpublished(package: &Package) -> bool {
@@ -149,7 +157,8 @@ impl Records {
                     .map_err(Error::UnlistedBuildScript)?
                     .map(|it| it.map(|it| it.path()).unwrap_or_default())
                     .find(|it| it.extension() == Some(record::EXTENSION.as_ref())),
-                kind if kind == Some("proc-macro") || file.ends_with(".rmeta") => {
+                Some("proc-macro") => Some(record_of_macro(message, file.as_ref())),
+                _ if file.ends_with(".rmeta") => {
                     Some(Path::new(&file).with_extension(record::EXTENSION))
                 }
                 _ => None,
@@ -250,5 +259,22 @@ impl Records {
                 && members.any(|it| !used.contains(&(&package.id, &it.id)))
         });
         packages.map(|it| it.name.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_macro_has_the_same_record_on_each_host() {
+        let windows = ["a_b-1.dll", "a_b-1.dll.lib", "a_b-1.dll.exp", "a_b-1.pdb"];
+        for files in [&["liba_b-1.so"][..], &["liba_b-1.rmeta"], &windows] {
+            let message = serde_json::json!({ "target": { "name": "a-b" }, "filenames": files });
+            for file in files {
+                let record = record_of_macro(&message, file.as_ref());
+                assert_eq!(record, Path::new("liba_b-1.proof"));
+            }
+        }
     }
 }

@@ -220,10 +220,19 @@ fn item_entries(
 
 fn item_lines(records: &[BuiltinUseRecord], is_in_bun: impl Fn(Position) -> bool) -> Vec<Item> {
     let mut items: Vec<Item> = Vec::new();
-    let global_object_has_escaped = records.iter().any(|record| {
-        record.builtin == BuiltinId::GlobalThis.to_wire()
-            && record.uses.contains(BuiltinUse::ESCAPED)
-    });
+    let mut escaped: Vec<BuiltinId> = records
+        .iter()
+        .filter(|record| record.uses.contains(BuiltinUse::ESCAPED))
+        .filter_map(|record| builtin_of(record.builtin))
+        .collect();
+    escaped.shared_sort_unstable();
+    let has_escaped_holder = |id: BuiltinId| {
+        let holder = table::entry(id).holder;
+        holder.is_some_and(|holder| {
+            let is_listed = |holder: BuiltinId| escaped.binary_search(&holder).is_ok();
+            is_listed(holder) || is_listed(table::canonical_id(holder))
+        })
+    };
     for record in records {
         let Some(id) = builtin_of(record.builtin) else {
             continue;
@@ -233,14 +242,9 @@ fn item_lines(records: &[BuiltinUseRecord], is_in_bun: impl Fn(Position) -> bool
             continue;
         }
         let has_escaped = record.uses.contains(BuiltinUse::ESCAPED);
-        let is_member = match table::entry(id).holder {
-            None => false,
-            Some(BuiltinId::GlobalThis) => global_object_has_escaped,
-            Some(_) => true,
-        };
-        // In one of Bun's own modules the place of a member that escapes is where its holder escapes: it names no member.
+        // The place of a member of a holder that escapes may be where the holder escapes. In one of Bun's own modules that names no member.
         let position = position_of(record.witness.location)
-            .filter(|&position| !(is_member && has_escaped && is_in_bun(position)));
+            .filter(|&position| !(has_escaped && has_escaped_holder(id) && is_in_bun(position)));
         push_item(&mut items, id, position);
         push_item(&mut items, table::root_of(id), None);
         if has_escaped {

@@ -348,6 +348,26 @@ fn member_that_escapes_has_a_position_in_the_program_only() {
 }
 
 #[test]
+fn member_that_escapes_alone_has_its_position_in_buns_modules_too() {
+    let escaped = BuiltinUse::READ | BuiltinUse::ESCAPED;
+    let records = [
+        use_at(BuiltinId::Console, BuiltinUse::READ, location(RUNTIME, 9)),
+        use_at(BuiltinId::ConsoleLog, escaped, location(RUNTIME, 3)),
+    ];
+    assert_eq!(
+        items_and_positions(&records),
+        [
+            line("uses console log", at(RUNTIME, 3)),
+            line(
+                "uses console.log (escapes, so any member may be used)",
+                None
+            ),
+            line("uses global console", at(RUNTIME, 9)),
+        ]
+    );
+}
+
+#[test]
 fn global_is_a_member_where_the_global_object_escapes() {
     let escaped = BuiltinUse::READ | BuiltinUse::ESCAPED;
     let place = location(RUNTIME, 9);
@@ -381,6 +401,7 @@ fn item_line_ends_with_shown_position() {
             location(PROGRAM, LINE_2_COLUMN_14),
         ),
         // Bun's own module escapes the holder: the place names no member.
+        use_at(BuiltinId::Console, escaped, NO_LOCATION),
         use_at(BuiltinId::ConsoleWarn, escaped, location(RUNTIME, 0)),
         // A module without a text has no line to show.
         use_at(
@@ -402,6 +423,7 @@ fn item_line_ends_with_shown_position() {
         lines_and_positions(&entries),
         [
             line("uses Bun serve", at(MODULE_WITHOUT_TEXT, 3)),
+            line("uses console (escapes, so any member may be used)", None),
             line(
                 "uses console log at src/a.ts:2:14",
                 at(PROGRAM, LINE_2_COLUMN_14)

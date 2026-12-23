@@ -5480,6 +5480,60 @@ describe("bundler", () => {
     }
   }
 
+  // The same where no file with a chunk that e.js loads names l.js: what such a file imports is an import of the
+  // files that import it.
+  const reachesL: Record<string, Record<string, string>> = {
+    // r.js prints nothing, so it has no chunk.
+    ThroughFileThatPrintsNothing: {
+      "/e.js": entryUnderSharedChunk["/e.js"] + `import "./r.js";`,
+      "/r.js": `import "./l.js";`,
+    },
+    // The chunk of f.js runs nothing and e.js uses nothing of it, so e.js does not import it.
+    ThroughChunkThatRunsNothing: {
+      "/e.js": entryUnderSharedChunk["/e.js"] + `import "./f.js";`,
+      "/f.js": `import "./r.js"; export const f = 1;`,
+      "/r.js": `import "./l.js";`,
+      "/w.js": `import { f } from "./f.js"; console.log(f); await 0;`,
+    },
+    // And that chunk imports another one that runs nothing, from which e.js uses nothing either.
+    ThroughTwoChunksThatRunNothing: {
+      "/e.js": entryUnderSharedChunk["/e.js"] + `import "./f.js";`,
+      "/f.js": `import { g } from "./g.js"; export const f = () => g;`,
+      "/g.js": `import "./r.js"; export const g = 1;`,
+      "/r.js": `import "./l.js";`,
+      "/w.js": `import { f } from "./f.js"; console.log(f()); await 0;`,
+      "/v.js": `import { g } from "./g.js"; console.log(g); await 0;`,
+    },
+    // e.js prints nothing itself. Its chunk has the code of the two files that only it imports.
+    FromTargetThatPrintsNothing: {
+      "/e.js": `import "./q.js"; import "./l.js"; import "./q2.js";`,
+      "/q.js": `import "./p0.js"; import { p } from "./p.js"; globalThis.later = () => p();`,
+      "/q2.js": `console.log("e sees", globalThis.L);`,
+    },
+  };
+  for (const [name, files] of Object.entries(reachesL)) {
+    itBundled(`splitting/RedundantBareImport/LoadThatTheLinkerDoesNotSee/${name}`, {
+      files: {
+        ...entryUnderSharedChunk,
+        "/main.js": `import "./hook.js";` + entryUnderSharedChunk["/main.js"],
+        "/hook.js": `globalThis.hook = () => import("./e.js"); export {};`,
+        "/z.js": `import "./hook.js"; await 0;`,
+        "/c.js": `${unseenLoads.ComputedRequire.c} ${c}`,
+        ...files,
+      },
+      runtimeFiles: pkg("module", `globalThis.hook(); export {};`),
+      entryPoints: ["/main.js", "/x.js", "/y.js", "/z.js", ...["/w.js", "/v.js"].filter(file => file in files)],
+      external: ["pkg"],
+      splitting: true,
+      target: "bun",
+      outdir: "/out",
+      onAfterBundle(api) {
+        expect(importedChunks(api, "e")).toEqual(["p0+p", "bare l"]);
+      },
+      run: { file: "/out/main.js", env, stdout: "l\ne sees set\nc\np0\nmain 2" },
+    });
+  }
+
   // A require() of a package that was not found prints a `throw`: it loads nothing.
   itBundled("splitting/RedundantBareImport/AfterRequireOfMissingPackage", {
     files: {
@@ -5614,9 +5668,9 @@ describe("bundler", () => {
   }
   const bareImportsIn = (texts: string[]) =>
     texts.reduce((sum, text) => sum + (text.match(/^import\s*"\.\/[^"]+";$/gm)?.length ?? 0), 0);
-  async function buildChain(dir: string, target: "bun" | "node" | "browser") {
+  async function buildChain(dir: string, target: "bun" | "node" | "browser", entries = ["entry.js"]) {
     const result = await Bun.build({
-      entrypoints: [join(dir, "entry.js")],
+      entrypoints: entries.map(entry => join(dir, entry)),
       outdir: join(dir, "out"),
       external: ["pkg"],
       splitting: true,
@@ -5655,6 +5709,21 @@ describe("bundler", () => {
     expect(await buildChain(String(dir), "bun")).toBe(0);
     await loadsLast(String(dir), 20, bunExe());
   });
+  // A require() of one user entry point can come while the chunks of the other are being evaluated. Bun evaluates
+  // an import() made inside it at once, so each target keeps its list. Node.js leaves that import() for later.
+  for (const target of ["bun", "node"] as const) {
+    test.concurrent(`splitting/RedundantBareImport/ChainOfTargetsOfTwoUserEntryPoints_${target}`, async () => {
+      const { "entry.js": routes, ...files } = chainOfTargets(20);
+      using dir = tempDir("splitting-chain", {
+        ...files,
+        "routes.js": routes,
+        "entry.js": `export * from "./routes.js";`,
+        "other.js": `export { load0 } from "./routes.js";`,
+      });
+      expect(await buildChain(String(dir), target, ["entry.js", "other.js"])).toBe(target === "bun" ? 189 : 0);
+      await loadsLast(String(dir), 20, (target === "node" && nodeExe()) || bunExe());
+    });
+  }
   test.concurrent("splitting/RedundantBareImport/ChainOfTargetsKeptForBrowser", async () => {
     using dir = tempDir("splitting-chain", chainOfTargets(20));
     expect(await buildChain(String(dir), "browser")).toBe(189);

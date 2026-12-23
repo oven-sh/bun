@@ -22,7 +22,8 @@
 //!   Every file then has what its own imports name, as in the unbundled program, which is all
 //!   that the unbundled program has in such a load. The chunks that it loads say which files
 //!   those are, not the entry bits: a fold takes the bit of an entry point off a file that it
-//!   still loads.
+//!   still loads. A chunk that runs nothing is not always one of them: what its files import
+//!   counts as imported by the files that import them.
 //! - Where the linker sees a `require()` that can start one, no list gets shorter: a split
 //!   `require()`, or the `require()` of a module that is not bundled. And the file of a user
 //!   entry point can be the target of one that it does not see (`LOADED_BY_REQUIRE`).
@@ -64,9 +65,9 @@ const WALK_VISITS: u64 = 256;
 const MAY_AWAIT: u8 = 1 << 0;
 /// A `require()` of the file of a user entry point can evaluate it before returning, while a
 /// chunk that it imports, or that imports it, is at its own imports: the entry point leads to
-/// it through `import` and `import()`. That only meets a chunk at its imports if another user
-/// entry point leads to the chunk too: one that is loaded runs nothing when it is required
-/// again.
+/// it through `import`, and in Bun through `import()`. That only meets a chunk at its imports
+/// if another user entry point leads to the chunk too: one that is loaded runs nothing when it
+/// is required again.
 const LOADED_BY_REQUIRE: u8 = 1 << 1;
 const ENTRY_POINT: u8 = 1 << 2;
 
@@ -156,7 +157,8 @@ pub(crate) struct RedundantBareImports {
     entry_imports: Vec<u32>,
     /// Per chunk, the chunks with a file that imports one of its files, where the importer's
     /// chunk prints nothing for that import: only an import of an entry point's chunk stands
-    /// for it.
+    /// for it. Also where the import is that of a file between the two that has no chunk, or
+    /// whose chunk runs nothing.
     bare_importers: Lists,
 
     // Scratch for `remove_from`. `seen` and `candidate_of` hold the index of the entry point.
@@ -217,11 +219,13 @@ impl RedundantBareImports {
                 != crate::EntryPoint::Kind::UserSpecified
     }
 
-    /// `evaluation_rank`: scratch, `u32::MAX` for every chunk.
+    /// `inert`, `chunk_of_file`: of `inert_chunks`. `evaluation_rank`: scratch, `u32::MAX` for
+    /// every chunk.
     pub(crate) fn new(
         c: &LinkerContext,
         chunks: &[Chunk],
         chunk_metas: &[ChunkMeta],
+        inert: &AutoBitSet,
         chunk_of_file: &[u32],
         evaluation_rank: &mut [u32],
     ) -> RedundantBareImports {
@@ -300,40 +304,42 @@ impl RedundantBareImports {
 
         Self::find_loaded_by_require(c, chunks, chunk_metas, chunk_of_file, &mut flags);
 
-        // A file that prints nothing has no chunk. What it loads counts as loaded by the files
-        // that load it, and by the entry point if it is one.
-        let mut owner_of_file = chunk_of_file.to_vec();
-        for (chunk_index, chunk) in chunks.iter().enumerate() {
-            let owner = &mut owner_of_file[chunk.entry_point.source_index() as usize];
-            if chunk.content.is_javascript() && chunk.is_entry_point() && *owner == u32::MAX {
-                *owner = chunk_index as u32;
-            }
-        }
+        // A file that prints nothing has no chunk, and a chunk that runs nothing is not in the
+        // list of an entry point that uses nothing of it. What a file of either loads counts as
+        // loaded by the files that load it. Each chunk passes such a file once. The file of an
+        // entry point is never one: the linker gives it a part.
         let mut bare_importers: Vec<(u32, u32)> = Vec::new();
         let mut passed_for = vec![u32::MAX; chunk_of_file.len()];
+        let mut paired_for = vec![u32::MAX; count];
         let mut passed: Vec<u32> = Vec::new();
-        for source_index in c.graph.reachable_files.iter() {
-            let file = source_index.get();
-            let importer = owner_of_file[file as usize];
-            if importer == u32::MAX {
+        for (chunk_index, chunk) in chunks.iter().enumerate() {
+            let chunk::Content::Javascript(js) = &chunk.content else {
                 continue;
-            }
-            let printed = &chunks[importer as usize]
-                .content
-                .javascript()
-                .imports_from_other_chunks;
-            passed.push(file);
+            };
+            let importer = chunk_index as u32;
+            let printed = &js.imports_from_other_chunks;
+            passed.extend_from_slice(chunk.files_with_parts_in_chunk.keys());
             while let Some(loader) = passed.pop() {
                 c.for_each_file_loaded_by(loader, |other_file| {
                     let other = chunk_of_file[other_file as usize];
-                    if other == u32::MAX {
-                        if core::mem::replace(&mut passed_for[other_file as usize], file) != file {
-                            passed.push(other_file);
-                        }
-                    } else if other != importer
-                        && printed.get(&other).is_none_or(|it| it.is_empty())
+                    let passes = if other == u32::MAX {
+                        true
+                    } else if other == importer
+                        || printed.get(&other).is_some_and(|it| !it.is_empty())
                     {
-                        bare_importers.push((other, importer));
+                        false
+                    } else {
+                        if core::mem::replace(&mut paired_for[other as usize], importer) != importer
+                        {
+                            bare_importers.push((other, importer));
+                        }
+                        inert.is_set(other as usize)
+                    };
+                    if passes
+                        && core::mem::replace(&mut passed_for[other_file as usize], importer)
+                            != importer
+                    {
+                        passed.push(other_file);
                     }
                 });
             }
@@ -387,8 +393,11 @@ impl RedundantBareImports {
     ) {
         const NO_OWNER: u32 = u32::MAX;
         const MANY_OWNERS: u32 = u32::MAX - 1;
+        /// On an edge: a `require()` that evaluates its start does not evaluate its end.
+        const DEFERRED: u32 = 1 << 31;
 
         // A user entry point that awaits cannot be `require()`d.
+        let targets = c.graph.ast.items_target();
         let file_flags = c.graph.meta.items_flags();
         let entry_point_kinds = c.graph.files.items_entry_point_kind();
         let user_entry_points = chunks
@@ -434,7 +443,12 @@ impl RedundantBareImports {
             if chunk.is_entry_point() {
                 pairs.push((from, node_of(chunk.entry_point.source_index())));
             }
-            pairs.extend(meta.dynamic_imports.keys().iter().map(|&to| (from, to)));
+            // Node.js leaves an `import()` made inside a `require()` for later.
+            let deferred = match targets[chunk.entry_point.source_index() as usize].is_bun() {
+                true => 0,
+                false => DEFERRED,
+            };
+            pairs.extend(meta.dynamic_imports.keys().iter().map(|&to| (from, to | deferred)));
         }
         for source_index in c.graph.reachable_files.iter() {
             let from = node_of(source_index.get());
@@ -464,8 +478,8 @@ impl RedundantBareImports {
                 .filter(move |&entry_point| entry_point != chunk_index && entry_point < count)
         };
 
-        // Per node, the one user entry point that leads to it, and whether one that does can be
-        // `require()`d.
+        // Per node, the one user entry point that leads to it, and whether a `require()` of one
+        // evaluates it before returning.
         let both = |a: (u32, bool), b: (u32, bool)| {
             let owner = match (a.0, b.0) {
                 (NO_OWNER, other) | (other, NO_OWNER) => other,
@@ -481,8 +495,11 @@ impl RedundantBareImports {
         }
         while !stack.is_empty() {
             while let Some(node) = stack.pop() {
-                for &other in edges.of(node as usize) {
-                    let led_to = both(owners[other as usize], owners[node as usize]);
+                for &edge in edges.of(node as usize) {
+                    let other = edge & !DEFERRED;
+                    let (owner, required) = owners[node as usize];
+                    let led_to = (owner, required && edge & DEFERRED == 0);
+                    let led_to = both(owners[other as usize], led_to);
                     if core::mem::replace(&mut owners[other as usize], led_to) != led_to {
                         stack.push(other);
                     }

@@ -1,0 +1,15 @@
+{'targets': [
+     {'target_name': 'liba', 'type': 'static_library', 'sources': ['a.c'], 'dependencies': ['b', 'hard', 'settings'], 'export_dependent_settings': ['b'],
+      'direct_dependent_settings': {'include_dirs': ['inc_a'], 'defines': ['DIRECT_A']}, 'link_settings': {'libraries': ['-lm'], 'library_dirs': ['ld_a']}},
+     {'target_name': 'b', 'type': 'static_library', 'sources': ['b.c'], 'product_name': 'bee', 'product_prefix': 'pre',
+      'direct_dependent_settings': {'defines': ['DIRECT_B']}, 'all_dependent_settings': {'defines': ['ALL_B']}, 'link_settings': {'libraries': ['-ldl', '-lm']}},
+     {'target_name': 'hard', 'type': 'static_library', 'hard_dependency': 1, 'sources': ['h.c']},
+     {'target_name': 'settings', 'type': 'none', 'toolset': 'host', 'toolsets': ['host', 'target'], 'dependencies': ['linked'], 'dependencies_traverse': 0, 'direct_dependent_settings': {'defines': ['FROM_NONE']}},
+     {'target_name': 'shared', 'type': 'shared_library', 'product_prefix': 'lib', 'sources': ['s.c'], 'dependencies': ['behind_shared'], 'link_settings': {'libraries': ['-lrt']}},
+     {'target_name': 'linked', 'type': 'static_library', 'sources': ['h.c'], 'dependencies': ['linked', 'only_original'], 'variables': {'prune_self_dependency': 1}},
+     {'target_name': 'only_original', 'type': 'static_library', 'sources': ['h.c']},
+     {'target_name': 'group', 'type': 'none', 'dependencies': ['dropped']},
+     {'target_name': 'dropped', 'type': 'static_library', 'sources': ['unused.c'], 'variables': {'link_dependency': 1}},
+     {'target_name': 'behind_shared', 'type': 'static_library', 'sources': ['h.c']},
+     {'target_name': 'unused', 'type': 'static_library', 'sources': ['unused.c'], 'direct_dependent_settings': {'defines': ['UNUSED']}},
+   ]}

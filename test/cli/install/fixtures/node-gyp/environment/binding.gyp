@@ -1,0 +1,3 @@
+{'variables': {'opt%': 'default', 'num%': 0, 'bare%': 0, 'env_opt%': 'none', 'from_defines%': 'none', 'many%': []},
+     'targets': [{'target_name': 'a', 'sources': ['a.c', 'b.cc'], 'defines': ['OPT=<(opt)', 'OWN=<(own_config)', 'ENV=<(env_opt)', 'GD=<(from_defines)', 'ARCH=<(target_arch)', '<@(many)'], 'cflags': ['-DM=$(MY_VAR)', '-DN=${MY_VAR}', '-DO=$(NOT_SET)', '-DQ="x y"', '`echo -DBACKTICK`'],
+       'conditions': [['num==3', {'defines': ['NUM3']}], ['bare==1', {'defines': ['BARE']}]], 'dependencies': ['s']}, {'target_name': 's', 'type': 'static_library', 'sources': ['a.c']}]}

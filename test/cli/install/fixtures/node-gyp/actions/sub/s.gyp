@@ -1,0 +1,3 @@
+{'targets': [{'target_name': 'header', 'type': 'none', 'hard_dependency': 1, 'direct_dependent_settings': {'include_dirs': ['<(SHARED_INTERMEDIATE_DIR)/inc']},
+      'actions': [{'action_name': 'h', 'inputs': ['in.txt'], 'outputs': ['<(SHARED_INTERMEDIATE_DIR)/inc/made.h', '<(SHARED_INTERMEDIATE_DIR)/inc/more/also.h'], 'message': 'Making in <(CONFIGURATION_NAME)',
+        'action': ['sh', 'make.sh', '<@(_outputs)']}]}]}

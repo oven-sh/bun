@@ -35,10 +35,10 @@ beforeAll(() => {
   spawnSync({
     // Same invocation as napi-app's install script, minus `clean` and scoped
     // to one target (node-gyp forwards trailing args as make/msbuild targets).
-    cmd: [bunExe(), "--bun", "node-gyp", "configure", "build", "--debug", "-j", "max", addonName],
+    cmd: [bunExe(), "--bun", "x", "node-gyp", "configure", "build", "--debug", "-j", "max", addonName],
     cwd: napiAppDir,
     stderr: "inherit",
-    env: bunEnv,
+    env: { ...bunEnv, BUN_FEATURE_FLAG_EXPERIMENTAL_NODE_GYP: "1" },
     stdout: "inherit",
     stdin: "inherit",
   });

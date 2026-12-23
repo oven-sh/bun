@@ -78,7 +78,7 @@ async function build(srcDir: string, tmpDir: string, buildMode: BuildMode): Prom
     cmd: [
       bunExe(),
       "--bun",
-      "run",
+      "x",
       "node-gyp",
       "rebuild",
       buildMode == BuildMode.debug ? "--debug" : "--release",
@@ -86,7 +86,8 @@ async function build(srcDir: string, tmpDir: string, buildMode: BuildMode): Prom
       "max",
     ],
     cwd: tmpDir,
-    env: bunEnv,
+    // buildStandaloneAddons() uses the node-gyp package.
+    env: { ...bunEnv, BUN_FEATURE_FLAG_EXPERIMENTAL_NODE_GYP: "1" },
     stdin: "inherit",
     stdout: "pipe",
     stderr: "pipe",
@@ -102,6 +103,7 @@ async function build(srcDir: string, tmpDir: string, buildMode: BuildMode): Prom
     console.error(`build failed: ${exitCode}, bailing out`);
     process.exit(1);
   }
+  expect(await Bun.file(join(tmpDir, "build/bun-gyp.json")).exists()).toBe(true);
 
   const description = `build ${basename(srcDir)} in ${BuildMode[buildMode]} mode`;
 

@@ -56,6 +56,7 @@ bun_dotenv.workspace = true
 bun_event_loop.workspace = true
 bun_exe_format.workspace = true
 bun_glob.workspace = true
+bun_gyp.workspace = true
 bun_highway.workspace = true
 bun_histogram.workspace = true
 bun_hpack.workspace = true

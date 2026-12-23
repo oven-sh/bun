@@ -36,10 +36,10 @@ const KEY_QUERY_VALUE: DWORD = 0x01;
 const RRF_RT_REG_SZ: DWORD = 0x02;
 const RRF_RT_DWORD: DWORD = 0x18;
 
-pub(super) struct Key(HANDLE);
+pub struct Key(HANDLE);
 
 impl Key {
-    pub(super) fn open(path: &WStr) -> Option<Self> {
+    pub fn open(path: &WStr) -> Option<Self> {
         let mut key = ptr::null_mut();
         // SAFETY: `path` is NUL-terminated, and `key` is a valid out-param.
         let status = unsafe {
@@ -83,7 +83,7 @@ impl Key {
     }
 
     /// WTF-8.
-    pub(super) fn query_string(&self, name: &WStr) -> Option<Vec<u8>> {
+    pub fn query_string(&self, name: &WStr) -> Option<Vec<u8>> {
         let value = self.query_wide_string(name)?;
         Some(wtf16::decode_until_nul(value.into_iter()))
     }

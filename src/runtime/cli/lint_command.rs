@@ -162,9 +162,8 @@ fn run_script(script: &Script) -> Result<Vec<u8>, Vec<u8>> {
     let input: Vec<&[u8]> = std::iter::once(script.head).chain(parts).collect();
     let run = |loads_all: bool| {
         let adapt = |variables: &mut bun_dotenv::Map| {
-            Script::NOT_INHERITED
-                .iter()
-                .for_each(|name| variables.remove(name));
+            // ESLint and Prettier run a config file in their own process, so it sees all the others.
+            variables.remove_not_inherited();
             if loads_all {
                 variables.put(b"BUN_FEATURE_FLAG_DISABLE_DEFERRED_REQUIRE", b"1");
             }

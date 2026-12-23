@@ -10,6 +10,7 @@ members = [
   "src/css",
   "src/errno",
   "src/glob",
+  "src/gyp",
   "src/global_allocator",
   "src/http",
   "src/install",
@@ -402,6 +403,7 @@ bun_collections = { path = "src/collections" }
 bun_css = { path = "src/css" }
 bun_errno = { path = "src/errno" }
 bun_glob = { path = "src/glob" }
+bun_gyp = { path = "src/gyp" }
 bun_http = { path = "src/http" }
 bun_install = { path = "src/install" }
 bun_parsers = { path = "src/parsers" }

@@ -507,8 +507,8 @@ function whileUnclaimed(stream, f, otherwise) {
 }
 function makeRealStream() {
   const source = $readableStateOf(this);
-  // Behind a mirror, the engine's sinks would not see the start of a slice of a pipe.
-  if (source.isWatched && !source.isLocked && source.feed?.needsReader?.()) source.feed.useReader(source);
+  // That of a pipe is handed over even if it is watched. Behind a mirror, the engine's sinks would not see the start of a slice.
+  if (!source.isLocked && source.feed?.needsReader?.()) source.feed.useReader(source);
   const continued = source !== unclaimed && source.fileStream?.handOver();
   if (continued) return amended(continued, source.facts);
   const moved = !source.isLocked && !source.isWatched && source.feed?.makeReal?.();

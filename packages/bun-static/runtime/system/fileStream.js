@@ -66,13 +66,14 @@ class FileStream {
     const [source, { reader }] = [this.#source, this];
     if (source.state !== OPEN || source.isHeld || source.isConsumed || reader.isDone) return;
     const real = source.feed?.makeReal() ?? reader.realRest().stream();
-    const realReader = source.feed ? undefined : callInEngine("ReadableStream", "getReader", real, []);
+    const lock = () => callInEngine("ReadableStream", "getReader", real, []);
+    const realReader = source.feed ? undefined : lock();
     const [state, awaited] = this.#awaited ? $prelude.stateOfPromise(this.#awaited) : [];
     const chunks = [...source.queue.items.filter((_, n) => n % 2 === 0), state === 1 && awaited, reader.drain()];
     (source.queue.clear(), (this.#awaited = undefined));
     source.onPull = () => new Deferred().promise;
     const successor = $prelude.engine("continueStream", real, source.isDisturbed, ...chunks.filter(Boolean));
-    if (source.lock) this.#serveLock(real, realReader);
+    if (source.lock) this.#serveLock(real, reader.isReleased ? (realReader.releaseLock(), lock()) : realReader);
     else (realReader?.releaseLock(), this.#move(real));
     return (reader.passTo(successor), real);
   }
@@ -85,16 +86,14 @@ class FileStream {
   /** Until its lock is released, the source passes all on to that reader of the engine's. */
   #serveLock(real, realReader) {
     const source = this.#source;
-    let [lastRead, waiting] = [DONE, 0];
-    const count = difference => this.reader.noteReads((waiting += difference) > 0);
+    let lastRead = DONE;
     const fail = error => source.lock && source.fail(error);
     source.read = request => {
       source.isDisturbed = true;
-      count(1);
       react(
         (lastRead = promiseOf(realReader.read())),
-        ({ value, done }) => (count(-1), done && source.finish(), request.resolve({ value, done })),
-        error => (count(-1), fail(error), request.reject(error)),
+        ({ value, done }) => (done && source.finish(), request.resolve({ value, done })),
+        error => (fail(error), request.reject(error)),
       );
     };
     source.onCancel = reason => promiseOf(realReader.cancel(reason));

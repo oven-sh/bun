@@ -166,6 +166,9 @@ class FileReader {
     this.#isReleased = false;
     this.#hold(isHeld);
   }
+  get isReleased() {
+    return this.#isReleased;
+  }
   noteRelease() {
     this.#isReleased ||= this.#isHeld;
     this.#hold(false);
@@ -205,10 +208,11 @@ class FileReader {
     const file = $inEngine("Bun.file")(this.#isTerminal || target === 0 ? target : this.#fd);
     return this.#limit < Infinity ? file.slice(this.#at, this.#at + this.#limit) : file.slice(this.#at);
   }
-  /** Leaves the rest to that handle of the engine's, which has been started if this one has. */
+  /** Leaves the rest to that handle of the engine's, which has been started and released if this one has. */
   passTo(successor) {
     const isArmed = this.#isArmed;
-    (this.#close(), (this.#successor = successor).updateRef(this.#isHeld));
+    (this.#close(), (this.#successor = successor));
+    this.#isReleased ? (this.#isReleased = false) : successor.updateRef(this.#isHeld);
     // That one waits for an event until it has been paused. This one would not.
     if (!isArmed) successor.setFlowing(false);
     successor.setFlowing(this.#flow !== PAUSED);

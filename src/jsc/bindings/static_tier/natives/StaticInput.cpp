@@ -84,8 +84,11 @@ JSC::JSValue lend(JSC::JSGlobalObject* realm, JSC::JSValue getStream)
 {
     auto* global = defaultGlobalObject(realm);
     auto* blob = downcast<Bindgen::Generated::JSBlob>(global->m_bunStdin.getInitializedOnMainThread(global));
-    if (JSC::JSValue made = blob->m_stream.get())
+    if (JSC::JSValue made = blob->m_stream.get()) {
+        if (auto* stream = dynamicDowncast<WebCore::JSReadableStream>(made))
+            stream->m_isStaticInput = true;
         return made.isCallable() ? JSC::jsUndefined() : made;
+    }
     blob->m_stream.set(realm->vm(), blob, getStream);
     return JSC::jsUndefined();
 }
@@ -103,6 +106,7 @@ JSC::JSValue continueStream(JSC::JSGlobalObject* realm, JSC::CallFrame* frame)
     if (!stream)
         return JSC::throwTypeError(realm, scope), JSC::JSValue();
     stream->m_disturbed = frame->argument(1).isTrue();
+    stream->m_isStaticInput = true;
     for (size_t n = 2; n < frame->argumentCount() && stream->m_controllerKind == WebStreams::ControllerKind::Default; n++) {
         auto* controller = uncheckedDowncast<WebCore::JSReadableStreamDefaultController>(stream->m_controller.get());
         WebStreams::readableStreamDefaultControllerEnqueue(realm, controller, frame->argument(n));

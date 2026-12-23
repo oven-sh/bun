@@ -3343,6 +3343,30 @@ describe("bundler", () => {
     run: { stdout: "key=a,stable,a,2,a!,b" },
   });
 
+  itBundled("minify/PathInInlinedConstantIsBundled", {
+    files: {
+      "/entry.js": /* js */ `
+        import { load } from "./macro.js" with { type: "macro" };
+        const config = load();
+        let x;
+        console.log((await Promise.all([
+          () => { let all = config; let path = [all.a, 1][0].path; return x = import(path); },
+          () => { let list = config.list; let path = [list[0], 1][0].path; return x = import(path); },
+          () => { const a = load().a; let i = 0; let path = [a][i].path; return x = import(path); },
+          () => { const names = "ab"; let i = 0; let name = names[i][0]; return x = name == "a" ? { a: 1 } : "REMOVE"; },
+          () => { let i = 0; let path = DEFINED.list[i][0]; return x = path == "." ? { a: 1 } : "REMOVE"; },
+        ].map(f => f()))).map(it => it.a).join());
+      `,
+      "/macro.js": `export const load = () => ({ a: { path: "./a.js" }, list: [{ path: "./a.js" }] });`,
+      "/a.js": `export const a = 1;`,
+    },
+    define: { DEFINED: `{ "list": ["./a.js"] }` },
+    outfile: "/out/entry.js",
+    minifySyntax: true,
+    dce: true,
+    run: { stdout: "1,1,1,1,1" },
+  });
+
   itBundled("minify/InlinedMacroIsCalled", {
     files: {
       "/entry.js": /* js */ `

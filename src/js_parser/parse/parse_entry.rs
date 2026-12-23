@@ -240,6 +240,7 @@ impl Options<'_, '_> {
                 auto_polyfill_require: f.auto_polyfill_require,
                 dont_bundle_twice: f.dont_bundle_twice,
                 code_coverage: f.code_coverage,
+                would_minify_syntax: f.would_minify_syntax,
                 lists_loads: f.lists_loads,
                 defers_requires: f.defers_requires,
                 unwrap_commonjs_packages: f.unwrap_commonjs_packages,
@@ -1259,6 +1260,12 @@ impl<'a, 'log> Parser<'a, 'log> {
         }
         p.scan_for_rebound_exports(stmts);
 
+        // After the scans above, which do not look past counters.
+        let stmts = match p.options.features.code_coverage {
+            Some(add) => p.add_counters(add, directives, stmts),
+            None => stmts,
+        };
+
         // Bind symbols in a second pass over the AST. I started off doing this in a
         // single pass, but it turns out it's pretty much impossible to do this
         // correctly while handling arrow functions because of the grammar
@@ -1307,7 +1314,17 @@ impl<'a, 'log> Parser<'a, 'log> {
             }
 
             // When tree shaking is enabled, each top-level statement is potentially a separate part.
+            let mut done = 0;
             for (i, stmt) in stmts.iter().enumerate() {
+                // A counter moves with its statement.
+                if stmt.as_count().is_some()
+                    && (stmts.get(i + 1))
+                        .is_some_and(|it| !matches!(it.data, js_ast::StmtData::SEnum(_)))
+                {
+                    continue;
+                }
+                let with_counter = &stmts[core::mem::replace(&mut done, i + 1)..=i];
+
                 let moved_parts = match mock_hoist_order.map(|order| order[i]) {
                     Some(MockHoistOrder::BeforeHoisted) => Some(&mut before),
                     Some(MockHoistOrder::Hoisted) => Some(&mut hoisted_mocks),
@@ -1315,7 +1332,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                     Some(MockHoistOrder::InPlace) | None => None,
                 };
                 if let Some(moved_parts) = moved_parts {
-                    let sliced = arena.alloc_slice_copy(&[*stmt]);
+                    let sliced = arena.alloc_slice_copy(with_counter);
                     p.append_part(moved_parts, sliced)?;
                     continue;
                 }
@@ -1323,6 +1340,9 @@ impl<'a, 'log> Parser<'a, 'log> {
                 match &stmt.data {
                     js_ast::StmtData::SLocal(local) => {
                         if (local.decls.len_u32() as usize) > 1 {
+                            if let [counter, _] = *with_counter {
+                                p.append_part(&mut parts, arena.alloc_slice_copy(&[counter]))?;
+                            }
                             for decl in local.decls.slice() {
                                 let _local = S::Local {
                                     kind: local.kind,
@@ -1335,7 +1355,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                                 p.append_part(&mut parts, sliced)?;
                             }
                         } else {
-                            let sliced = arena.alloc_slice_copy(&[*stmt]);
+                            let sliced = arena.alloc_slice_copy(with_counter);
                             p.append_part(&mut parts, sliced)?;
                         }
                     }
@@ -1359,7 +1379,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                             &mut parts
                         };
 
-                        let sliced = arena.alloc_slice_copy(&[*stmt]);
+                        let sliced = arena.alloc_slice_copy(with_counter);
                         p.append_part(parts_list, sliced)?;
                     }
 
@@ -1369,7 +1389,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                         // https://github.com/kysely-org/kysely/issues/412
                         let should_move = !p.options.bundle && class.class.can_be_moved();
 
-                        let sliced = arena.alloc_slice_copy(&[*stmt]);
+                        let sliced = arena.alloc_slice_copy(with_counter);
                         let appended = p.append_part(&mut parts, sliced)?;
 
                         if should_move && appended {
@@ -1382,7 +1402,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                         // This automatically resolves some cyclical import issues in packages like luxon
                         // https://github.com/oven-sh/bun/issues/1961
                         let should_move = !p.options.bundle && value.can_be_moved();
-                        let sliced = arena.alloc_slice_copy(&[*stmt]);
+                        let sliced = arena.alloc_slice_copy(with_counter);
                         let appended = p.append_part(&mut parts, sliced)?;
 
                         if should_move && appended {
@@ -1394,6 +1414,10 @@ impl<'a, 'log> Parser<'a, 'log> {
                             p.is_labeled_function_beside_variable(name.ref_)
                         }) =>
                     {
+                        if let [counter, _] = *with_counter {
+                            let in_place = [counter, p.s(S::Empty {}, stmt.loc)];
+                            p.append_part(&mut parts, arena.alloc_slice_copy(&in_place))?;
+                        }
                         let sliced = arena.alloc_slice_copy(&[*stmt]);
                         if p.append_part(&mut parts, sliced)? {
                             before.push(parts.pop().expect("infallible: part was appended"));
@@ -1414,7 +1438,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                         p.current_scope.next_child = p.index_of_enum_scope_at(stmt.loc) + 1;
                     }
                     _ => {
-                        let sliced = arena.alloc_slice_copy(&[*stmt]);
+                        let sliced = arena.alloc_slice_copy(with_counter);
                         p.append_part(&mut parts, sliced)?;
                     }
                 }

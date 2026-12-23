@@ -842,6 +842,8 @@ pub enum InstructionValue {
         loc: Option<SourceLocation>,
     },
     Debugger {
+        /// In its place: `E::Special::Count`.
+        counter: Option<u32>,
         loc: Option<SourceLocation>,
     },
     StartMemoize {

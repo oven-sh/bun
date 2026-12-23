@@ -2066,6 +2066,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     } else {
                         TestRunRole::Import
                     },
+                    coverage: None,
                     keep_json_and_toml_as_one_statement: true,
                     allow_bytecode_cache: true,
                     set_breakpoint_on_first_line,
@@ -2090,6 +2091,14 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 if let Some(own) = own {
                     parse_options.apply_aot_package_config(&own);
                 }
+
+                let syntax = (loader, parse_options.ts_config);
+                let loading = jsc_vm.coverage.get().map(|it| match virtual_source {
+                    Some(_) => it.will_load(path.text, syntax, bun_code_coverage::Origin::Memory),
+                    None => it.will_load(path.text, syntax, bun_code_coverage::Origin::Disk),
+                });
+                let coverage = loading.as_ref().filter(|it| it.is_covered);
+                parse_options.coverage = coverage.map(|it| it.add_counters());
 
                 // Both the file-only and transpiled arms hit the same
                 // `parse_internal` body, so
@@ -2307,6 +2316,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         source_code: bun_core::String::clone_latin1(&source.contents),
                         source_url: input_specifier.create_if_different(path.text),
                         already_bundled: true,
+                        coverage: coverage.map(|it| it.count_as_written(&source.contents)),
                         bytecode_cache,
                         is_commonjs_module,
                         ..Default::default()
@@ -2322,6 +2332,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                             source_url: input_specifier.create_if_different(path.text),
                             is_commonjs_module: true,
                             tag: ResolvedSourceTag::Javascript,
+                            coverage: coverage.map(|it| it.count_as_written(&source.contents)),
                             ..Default::default()
                         });
                     }
@@ -2373,6 +2384,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     } else {
                         None
                     };
+                    let coverage = entry.take_coverage(coverage, &parse_result);
                     let source_code = core::mem::take(&mut entry.output_code);
                     // When the cached entry was detected as
                     // CJS but lives inside a `"type":"module"` package, emit
@@ -2407,6 +2419,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         source_url: input_specifier.create_if_different(path.text),
                         is_commonjs_module: system == ModuleSystem::CommonJs,
                         module_info,
+                        coverage,
                         tag,
                         bytecode_cache: node_compile_cache_blob.unwrap_or_default(),
                         ..Default::default()
@@ -2454,6 +2467,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         printer_slot.set(Some(printer))
                     });
                 printer.ctx.reset();
+                let mut coverage = cache.will_print(coverage, &parse_result);
                 {
                     let mapper = jsc_vm.source_map_handler(&cache, system);
                     let print_result = jsc_vm.transpiler.get().print_with_source_map(
@@ -2464,6 +2478,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         bun_js_printer::Format::EsmAscii,
                         &mapper,
                         module_info.as_deref_mut(),
+                        coverage.as_mut().map(|it| &mut it.placed),
                     );
                     drop(data_url_body);
                     // The printer never took ownership of `module_info`;
@@ -2480,6 +2495,8 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     use bun_bundler::analyze_transpiled_module::ModuleInfoExt;
                     mi.into_deserialized()
                 });
+
+                let coverage = coverage.map(|it| it.finish(printer.ctx.get_written()));
 
                 // Watcher path uses ref-counted source.
                 if jsc_vm.is_watcher_enabled() {
@@ -2501,6 +2518,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         )
                         .map_err(|_| global_object.throw_string_too_long())?;
                     resolved_source.module_info = module_info;
+                    resolved_source.coverage = coverage;
                     resolved_source.bytecode_cache = node_compile_cache_blob.unwrap_or_default();
                     return Ok(resolved_source);
                 }
@@ -2562,6 +2580,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 return Ok(ResolvedSource {
                     source_url: input_specifier.create_if_different(path.text),
                     module_info,
+                    coverage,
                     tag,
                     bytecode_cache: node_compile_cache_blob.unwrap_or_default(),
                     ..ResolvedSource::printed(printed_ast, source_code)
@@ -4124,46 +4143,84 @@ fn transpile_error_value(
     }
 }
 
-/// What `bun test --coverage` runs of the file at `path` with the text `source`: what the transpiler prints. Its source map is saved as for a
-/// file that is loaded.
+/// What `bun test --coverage` runs of the file at `path` with the text `source`. Unlike a load, it saves nothing and calls no macro.
 pub(crate) fn transpile_as_loaded(
-    global: &JSGlobalObject,
     path: &[u8],
+    loader: Loader,
     source: &[u8],
-) -> Option<ResolvedSource> {
-    let jsc_vm = global.bun_vm();
-    let virtual_source = bun_ast::Source::init_path_string(path, source);
-    let log = bun_ast::Log::init();
+) -> Option<Box<bun_code_coverage::CountedText>> {
+    use bun_bundler::transpiler::{ParseOptions, Transpiler};
+
+    let jsc_vm = VirtualMachine::get();
+    let (arena, log) = (bun_alloc::Arena::new(), bun_ast::Log::init());
     let fs_path = Fs::Path::init(path);
-    let loaders = &jsc_vm.transpiler.get().options.loaders;
-    let loader = loaders.get(fs_path.name().ext).copied()?;
-    if !loader.is_java_script_like() {
-        return None;
-    }
-    let _reset_arena = ArenaResetGuard::new(jsc_vm);
-    let extra = TranspileExtra {
-        path: fs_path,
-        loader: Cell::new(loader),
-        module_type: Cell::new(ModuleType::Unknown),
-        contents: Contents::Other,
-    };
-    let specifier = bun_core::StringView::from_bytes(path);
-    let args = TranspileArgs {
-        specifier: path,
-        referrer: b"",
-        input_specifier: &specifier,
+    let own_config = jsc_vm.log.redirect_to(&log, || {
+        (jsc_vm.transpiler).with_mut(|t| t.find_aot_package_config(path, loader))
+    });
+    let mut ast_memory = bun_ast::ASTMemoryAllocator::borrowing(&arena);
+    let _ast_scope = ast_memory.enter();
+    let virtual_source = bun_ast::Source::init_path_string(path, source);
+    let of_vm = jsc_vm.transpiler.get();
+    let mut transpiler = Box::new(Transpiler::for_worker(of_vm, of_vm.arena, of_vm.log()));
+    transpiler.options.no_macros = true;
+    let mut parse_options = ParseOptions {
+        arena: &arena,
         log: &log,
+        path: fs_path,
+        loader,
+        dirname_fd: bun_sys::Fd::INVALID,
+        file_descriptor: None,
+        opened_file: None,
+        macro_remappings: Default::default(),
+        jsx: transpiler.options.jsx.clone(),
+        ts_config: transpiler.options.ts_config,
         virtual_source: Some(&virtual_source),
-        global_object: global,
-        flags: FetchFlags::Transpile,
-        extra: &extra,
+        data_url_body: None,
+        dont_bundle_twice: true,
+        allow_commonjs: true,
+        module_type: ModuleType::Unknown,
+        test_role: TestRunRole::Import,
+        coverage: None,
+        keep_json_and_toml_as_one_statement: true,
+        allow_bytecode_cache: false,
+        set_breakpoint_on_first_line: false,
+        runtime_transpiler_cache: None,
+        remove_cjs_module_wrapper: false,
+        macro_last_argument: None,
+        replace_exports: None,
     };
-    let transpiled = transpile_source_code::<false>(jsc_vm, &args).ok()?;
-    if !transpiled.is_commonjs_module {
-        // The file has run, as compiled code.
-        jsc_vm.source_mappings.store_waiting(path);
+    if let Some(own) = own_config {
+        parse_options.apply_aot_package_config(&own);
     }
-    Some(transpiled)
+    let syntax = (loader, parse_options.ts_config);
+    let loading =
+        (jsc_vm.coverage.get()?).will_load(path, syntax, bun_code_coverage::Origin::Memory);
+    parse_options.coverage = Some(loading.add_counters());
+    let mut parsed = transpiler.parse(parse_options, None)?;
+    let counters = parsed.ast.coverage_counters?;
+    bun_bundler::Linker::link::<false, true>(
+        &log,
+        &transpiler.options,
+        &fs_path,
+        &mut parsed,
+        &jsc_vm.origin,
+        options::ImportPathFormat::AbsolutePath,
+    )
+    .ok()?;
+    let mut coverage = loading.will_print(loader, source, Some(counters));
+    let mut printer = bun_js_printer::BufferPrinter::init(bun_js_printer::BufferWriter::init());
+    transpiler
+        .print_with_source_map(
+            &arena,
+            parsed,
+            &mut printer,
+            bun_js_printer::Format::EsmAscii,
+            &Cell::new(None),
+            None,
+            Some(&mut coverage.placed),
+        )
+        .ok()?;
+    Some(coverage.finish(printer.ctx.get_written()))
 }
 
 /// BunCompiledModules.cpp. An error of the class that `bun run` throws at the import of a file of data that its parser refuses, with the place that the parser named at the build. Empty where the build kept nothing under the path.

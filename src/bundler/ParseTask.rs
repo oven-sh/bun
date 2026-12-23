@@ -104,6 +104,7 @@ pub struct ParseTask<'a> {
     pub(crate) package_version: ast::StoreStr,
     pub(crate) package_name: ast::StoreStr,
     pub(crate) is_entry_point: bool,
+    pub(crate) coverage: Option<bun_ast::coverage::AddCounters>,
     /// The import of this HTML file waits for the onLoad plugins: see `BundleV2::html_import_after_on_load`.
     pub(crate) on_load_decides_html_import: bool,
 }
@@ -277,6 +278,7 @@ impl<'a> ParseTask<'a> {
             },
             stage: ParseTaskStage::NeedsSourceCode,
             is_entry_point: false,
+            coverage: None,
             on_load_decides_html_import: false,
             import_attributes: None,
             plugin_data: resolve_result.plugin_data,
@@ -322,6 +324,7 @@ impl Default for ParseTask<'_> {
             package_version: ast::StoreStr::EMPTY,
             package_name: ast::StoreStr::EMPTY,
             is_entry_point: false,
+            coverage: None,
             on_load_decides_html_import: false,
             import_attributes: None,
             plugin_data: None,
@@ -621,6 +624,7 @@ pub mod parse_worker {
             package_version: ast::StoreStr::EMPTY,
             package_name: ast::StoreStr::EMPTY,
             is_entry_point: false,
+            coverage: None,
             on_load_decides_html_import: false,
             import_attributes: None,
             plugin_data: None,
@@ -2168,6 +2172,9 @@ pub mod parse_worker {
         opts.apply_ts_config(task.ts_config);
         opts.features.unwrap_commonjs_packages = topts.unwrap_commonjs_packages;
         opts.features.no_macros = topts.no_macros;
+        if let Some(add_counters) = task.coverage {
+            opts.features.count_coverage(add_counters);
+        }
         // Modeled as
         // `Option<Box<StringSet>>` on both sides, so we deep-clone (small —
         // CLI-supplied flag set). PERF: retype

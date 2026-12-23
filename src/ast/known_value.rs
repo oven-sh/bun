@@ -127,7 +127,8 @@ pub fn to_boolean_with_side_effects(data: &ExprData, stack_check: StackCheck) ->
             E::Special::ModuleExports
             | E::Special::ResolvedSpecifierString(_)
             | E::Special::InlinedMacroResult
-            | E::Special::HotData => return None,
+            | E::Special::HotData
+            | E::Special::Count(_) => return None,
             E::Special::HotAccept | E::Special::HotAcceptVisited | E::Special::HotEnabled => {
                 Known::constant(true)
             }

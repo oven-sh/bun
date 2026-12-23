@@ -90,6 +90,7 @@ namespace Bun {
 class FFIPointerRoots;
 class StrongRootBlock;
 struct IsolatedInternalModule;
+class CountedText;
 
 struct IsolatedSource {
     // A Zig::SourceProvider.
@@ -309,6 +310,9 @@ public:
     // after every swap.
     WTF::HashMap<WTF::String, Bun::IsolatedSource> isolationSourceProviderCache;
     Vector<Bun::IsolatedInternalModule> isolationInternalModules;
+
+    // `bun test --aot --coverage`, by module
+    Vector<std::unique_ptr<Bun::CountedText>> countedCompiledFiles;
 
     void reconcileWeakReferencesAtGCEnd(JSC::VM&, JSC::CollectionScope) final;
 

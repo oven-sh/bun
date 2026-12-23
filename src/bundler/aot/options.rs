@@ -114,7 +114,7 @@ fn report_unsupported_options(options: &BundleOptions<'_>, log: &Log) -> bool {
         bytecode_order: _, compile_target_builtins: _, metafile: _, metafile_json_path: _,
         metafile_markdown_path: _, serve_plugins: _, bunfig_path: _, unwrap_commonjs_packages: _,
         supports_multiple_outputs: _, rewrite_jest_for_tests: _, vitest_globals: _,
-        test_file_imports_vitest: _, own_test_globals: _, code_coverage: _, defers_requires: _, debugger: _,
+        test_file_imports_vitest: _, own_test_globals: _, defers_requires: _, debugger: _,
         warn_about_weird_code: _,
     } = options;
 

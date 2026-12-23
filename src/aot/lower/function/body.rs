@@ -3,6 +3,7 @@ use bun_sema::hir::{ExprId, ExprKind, FnBody, FnId};
 use crate::builtins::SourceDialect;
 use crate::ir::FunctionId;
 use crate::ir::generated::RuntimeErrorKind;
+use crate::lower::counted_places::CountedNode;
 use crate::lower::module::{self, LibraryFunctionForm};
 use crate::lower::{FileLowering, FunctionLowering};
 
@@ -12,7 +13,6 @@ impl FileLowering<'_, '_, '_, '_> {
         let top = self.bound.fns[source.idx()].scope;
         let mut lowering = FunctionLowering::begin_in_place(self, function);
         lowering.returned = returned;
-        lowering.count_function(source);
         match module::library_function_form(lowering.file, source) {
             Some(LibraryFunctionForm::NakedConstructor) => {
                 let new_target = lowering.builder.new_target();
@@ -23,7 +23,6 @@ impl FileLowering<'_, '_, '_, '_> {
         }
         lowering.lower_parameters(source);
         lowering.emit_coroutine_start();
-        lowering.count_generator_body(source);
         lowering.emit_fast_path(source);
         lowering.begin_self_tail_loop(source);
         lowering.lower_function_body(source);
@@ -49,6 +48,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(crate) fn lower_function_body(&mut self, source: FnId) {
         match self.file.hir[source].body {
             FnBody::Block(statements) => {
+                self.count(CountedNode::Body(source));
                 self.give_list_to_scope(self.file.bound.fns[source.idx()].scope, statements);
                 self.lower_statements(statements);
                 self.emit_empty_return();

@@ -67,6 +67,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 p.current_scope.is_after_const_local_prefix = was_after_after_const_local_prefix;
                 stmts.push(*stmt);
             }
+            StmtData::SExpr(it) if it.value.as_count().is_some() => {
+                p.current_scope.is_after_const_local_prefix = was_after_after_const_local_prefix;
+                stmts.push(*stmt);
+            }
             StmtData::STypeScript(_) => {
                 p.current_scope.is_after_const_local_prefix = was_after_after_const_local_prefix;
             }
@@ -450,7 +454,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     _ => None,
                 }
                 .filter(|_| !p.options.features.minify_identifiers);
-                let written = *expr;
+                let written = expr.without_counters();
                 p.visit_expr(expr);
                 p.keep_unnamed(written, expr);
                 match expr.data {
@@ -1604,9 +1608,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.visit_expr(val);
 
             // Returning undefined is implicit, except that an async generator awaits it
-            if matches!(val.data, js_ast::ExprData::EUndefined(_))
+            if matches!(val.without_counters().data, js_ast::ExprData::EUndefined(_))
                 && !p.fn_or_arrow_data_visit.is_async_generator
             {
+                let mut val = *val;
+                while let Some(counted) = val.as_counted() {
+                    stmts.extend(counted.left.as_count().map(Stmt::count));
+                    val = counted.right;
+                }
                 data.value = None;
             }
         }

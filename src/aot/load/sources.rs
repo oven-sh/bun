@@ -24,6 +24,7 @@ use crate::builtins::{Resolved, ResolvedBuiltins, RuntimeFunction, RuntimeModule
 use crate::diagnostics::{FileDiagnostic, LoadMessages};
 use crate::load::contents::FileContents;
 use crate::load::contents::load_names::NamedModule;
+use crate::load::counted_places::CountedFile;
 use crate::load::module_paths::compute_display_path;
 #[cfg(test)]
 use crate::load::project::ProjectId;
@@ -104,6 +105,7 @@ pub(crate) struct ParsedSource {
     pub contents: FileContents,
     pub of_run: FileOfRun,
     pub byte_count: usize,
+    pub counted: Option<CountedFile>,
     pub diagnostics: Vec<FileDiagnostic>,
 }
 
@@ -127,6 +129,7 @@ impl ParsedSource {
             contents: FileContents::default(),
             of_run: FileOfRun::default(),
             byte_count: 0,
+            counted: None,
             diagnostics: Vec::new(),
         }
     }
@@ -365,13 +368,6 @@ impl Sources {
 
     pub fn diagnostic_path(&self, file: FileId) -> &[u8] {
         &self.entries[file.idx()].diagnostic_path
-    }
-
-    pub fn is_in_coverage_report(&self, file: FileId) -> bool {
-        let path = self.diagnostic_path(file);
-        self.kind(file) == SourceKind::Program
-            && !bun_core::strings::contains(path, b"/node_modules/")
-            && !bun_core::strings::contains(path, b"\\node_modules\\")
     }
 
     fn find_source_path(&self, file: FileId) -> Option<Vec<u8>> {

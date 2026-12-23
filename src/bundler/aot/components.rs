@@ -104,6 +104,7 @@ fn create_task(context: &BuildContext, file: &ComponentFile<'_>) -> ParseTask<'s
         source_index: Index::init(SOURCE_INDEX),
         ts_config: ts_config_of(file.settings),
         is_entry_point: file.is_entry_point,
+        coverage: file.coverage,
         ..Default::default()
     }
 }

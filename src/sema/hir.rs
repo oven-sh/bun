@@ -1720,6 +1720,8 @@ pub mod rare {
     /// An `import` or an `export` in a JavaScript file may be inside a block, a function or the body of a statement.
     /// Only set for oxc's dialect.
     pub const NESTED_MODULE_SYNTAX: u32 = 1 << 13;
+    /// `bun test --aot --coverage` counts how often the parts of the file run.
+    pub const COUNTED: u32 = 1 << 14;
     /// Something other than a plain name or member is assigned to, incremented or decremented (`[a] = b`, `a?.b = 1`,
     /// `a()++`), or the head of a `for-in` / `for-of` is an expression.
     pub const ODD_TARGET: u32 = 1 << 16;

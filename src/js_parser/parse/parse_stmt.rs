@@ -57,9 +57,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     // spread across sibling monomorphizations that fault-around drags in.
 
     #[inline]
-    fn t_semicolon(p: &mut Self) -> Result<Stmt> {
+    fn t_semicolon(p: &mut Self, loc: bun_ast::Loc) -> Result<Stmt> {
         p.lexer.next()?;
-        Ok(Stmt::empty())
+        Ok(p.s(S::Empty {}, loc))
     }
 
     #[inline]
@@ -398,6 +398,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                     }
                 }
+                p.save_span_of_list(clause_loc);
                 cases.push(js_ast::Case {
                     value,
                     body: bun_ast::StoreSlice::from_bump(body),
@@ -1083,7 +1084,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                     let mut expr =
                         p.parse_async_prefix_expr(async_range, Level::Comma, EFlags::None)?;
+                    let rest = p.lexer.loc();
                     p.parse_suffix(&mut expr, Level::Comma, None, EFlags::None)?;
+                    p.save_span_of_operand(expr.loc, async_range.loc, rest);
                     p.lexer.expect_or_insert_semicolon()?;
                     let value = js_ast::StmtOrExpr::Expr(expr);
                     return Ok(p.s(
@@ -2117,13 +2120,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return Err(crate::Error::StackOverflow);
         }
 
-        if self.lexer.has_no_side_effects_comment_before {
-            return self.parse_stmt_after_no_side_effects_comment(opts);
+        if self.lexer.has_no_side_effects_comment_before || self.spans.is_some() {
+            return self.parse_annotated_stmt(opts);
         }
+        self.parse_stmt_by_token(opts)
+    }
 
+    #[inline(never)]
+    pub(crate) fn parse_stmt_by_token(
+        &mut self,
+        opts: &mut ParseStatementOptions<'a>,
+    ) -> Result<Stmt> {
         let loc = self.lexer.loc();
         match self.lexer.token {
-            T::TSemicolon => Self::t_semicolon(self),
+            T::TSemicolon => Self::t_semicolon(self, loc),
             T::TAt => Self::t_at(self, opts),
 
             T::TExport => Self::t_export(self, opts, loc),

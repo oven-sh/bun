@@ -4,7 +4,7 @@ use bun_sema::check::aot::ObjectMemberKind;
 use bun_sema::fold::{TreeNode, push_children};
 use bun_sema::hir::{
     ClassId, ExprId, ExprKind, Flags, FnBody, FnId, IdList, NodeData, PatId, PatKind, StmtId,
-    StmtKind, VarDeclId, VarKind,
+    StmtKind, VarDecl, VarDeclId, VarKind,
 };
 use bun_sema::program::Sym;
 use smallvec::SmallVec;
@@ -135,6 +135,22 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         declaration: VarDeclId,
         behind: IdList<StmtId>,
     ) {
+        let (file, counted) = (&*self.file, self.counted_expression);
+        let VarDecl { pat, init, .. } = file.hir[declaration];
+        // A name that is looked up is looked up first.
+        if file.counts_executions()
+            && file
+                .bound
+                .dynamic_lookup_scope(NodeData::Pat(pat))
+                .is_none()
+        {
+            self.enter_counted_expression(init);
+        }
+        self.lower_counted_declaration(declaration, behind);
+        self.leave_counted_expression(counted);
+    }
+
+    fn lower_counted_declaration(&mut self, declaration: VarDeclId, behind: IdList<StmtId>) {
         let (hir, bound) = (self.file.hir, self.file.bound);
         let decl = hir[declaration];
         if decl.flags.contains(Flags::AMBIENT) || self.is_unread_export(decl.pat) {
@@ -276,10 +292,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             id: symbol,
         };
         if copy.wraps_unmarked_answer {
-            let inputs = file.inputs;
             // A coverage report counts the calls of a helper.
-            if inputs.options.counts_executions && inputs.sources.is_in_coverage_report(holder.file)
-            {
+            if file.counts_executions() {
                 return false;
             }
             let assigned = match hir[copy.written].kind {

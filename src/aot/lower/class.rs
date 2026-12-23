@@ -30,11 +30,10 @@ pub(crate) use self::fields::static_field_position;
 pub(in crate::lower) use self::fields::{declare_initializer, is_called_by_evaluated_text};
 pub(in crate::lower) use self::plan::{
     brand_is_of_methods, class_slots, decorators_of, find_fields_evaluated_in_constructor,
-    find_fields_under_signed_members, find_first_of_more_private_names,
-    find_keys_that_hold_decorators, find_what_is_printed_for_each_object, has_decorators,
+    find_fields_under_signed_members, find_first_of_more_private_names, has_decorators,
     has_instance_brand, has_private_static_storage, is_auto_accessor, is_declaration_only,
-    is_decorated_private_name, is_derived_class, is_filled_by_decorators,
-    is_printed_as_getter_and_setter, list_more_private_names, runtime_members,
+    is_decorated_private_name, is_derived_class, is_filled_by_decorators, list_more_private_names,
+    runtime_members,
 };
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -42,32 +41,6 @@ pub(in crate::lower) enum ClassTransform {
     None,
     Standard,
     Legacy,
-}
-
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub(in crate::lower) enum PrintedConstructor {
-    None,
-    Written(FnId),
-    Made,
-}
-
-pub(in crate::lower) struct PrintedForEachObject {
-    pub(in crate::lower) constructor: PrintedConstructor,
-    pub(in crate::lower) stands_at_statement: bool,
-    pub(in crate::lower) fields_given_a_value: SmallVec<[MemberId; 2]>,
-}
-
-pub(in crate::lower) struct KeyThatHoldsDecorators {
-    pub(in crate::lower) member: MemberId,
-    pub(in crate::lower) members_without_a_key: SmallVec<[MemberId; 2]>,
-    pub(in crate::lower) lists: usize,
-    pub(in crate::lower) stands_behind_text_of_class: bool,
-}
-
-impl KeyThatHoldsDecorators {
-    pub(in crate::lower) fn shows_place_of_class(&self) -> bool {
-        self.lists > 1 || !self.stands_behind_text_of_class
-    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]

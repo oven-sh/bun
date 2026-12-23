@@ -134,6 +134,7 @@ pub(crate) struct ParserSnapshot<'a> {
     should_fold_typescript_constant_expressions: bool,
     fn_or_arrow_data_parse: FnOrArrowDataParse,
     latest_arrow_arg_loc: bun_ast::Loc,
+    spans: Option<Box<js_ast::coverage::Spans>>,
     forbid_suffix_after_as_loc: bun_ast::Loc,
     after_arrow_body_loc: bun_ast::Loc,
     esm_import_keyword: bun_ast::Range,
@@ -232,6 +233,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) latest_arrow_arg_loc: bun_ast::Loc,
     /// The right operand of the last binary expression that was in parentheses.
     pub(crate) latest_parenthesized_right_loc: bun_ast::Loc,
+    pub(crate) spans: Option<Box<js_ast::coverage::Spans>>,
+    pub(crate) coverage_counters: Option<u32>,
     pub(crate) forbid_suffix_after_as_loc: bun_ast::Loc,
     /// The parse pass builds the tree of scopes, and the visit pass opens them again.
     pub(crate) current_scope: &'a mut js_ast::Scope<'a>,
@@ -264,6 +267,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
 
     pub(crate) has_classic_runtime_warned: bool,
     pub(crate) macro_call_count: MacroCallCountType,
+    /// While it is visited. What is inside of it has no position.
+    pub(crate) macro_result_loc: bun_ast::Loc,
 
     pub(crate) hoisted_ref_for_sloppy_mode_block_fn: RefRefMap,
     /// Variables, classes and enums that keep a block-level function of their name from being hoisted,
@@ -744,6 +749,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             return;
         }
         self.reported_stack_overflow.set(true);
+        let loc = loc.to_nullable().unwrap_or(self.macro_result_loc);
         self.log()
             .add_error(Some(self.source), loc, b"Maximum call stack size exceeded");
     }
@@ -952,8 +958,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         arg: Expr,
         leaf: &mut impl FnMut(&mut Self, Expr) -> Expr,
     ) -> Option<Expr> {
-        let js_ast::ExprData::EIf(first) = arg.data else {
-            return Some(leaf(self, arg));
+        let js_ast::ExprData::EIf(first) = arg.without_counters().data else {
+            return Some(arg.with_counted_value(leaf(self, arg.without_counters())));
         };
         if !self.stack_check.is_safe_to_recurse() || self.reported_stack_overflow.get() {
             self.report_stack_overflow(arg.loc);
@@ -964,12 +970,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         loop {
             link.yes = self.transpose_each_branch(link.yes, leaf)?;
             let no = link.no;
-            let js_ast::ExprData::EIf(next) = no.data else {
-                link.no = leaf(self, no);
-                return Some(root);
+            let js_ast::ExprData::EIf(next) = no.without_counters().data else {
+                link.no = no.with_counted_value(leaf(self, no.without_counters()));
+                return Some(arg.with_counted_value(root));
             };
-            link.no = Expr::init(E::If { ..*next }, no.loc);
-            link = link.no.data.e_if().expect("infallible: variant checked");
+            let next = Expr::init(E::If { ..*next }, no.loc);
+            link.no = no.with_counted_value(next);
+            link = next.data.e_if().expect("infallible: variant checked");
         }
     }
 
@@ -2215,8 +2222,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 && !used_as.is_assigned_or_deleted()
                 && !self.could_be_shadowed_by_direct_eval(ref_)
             {
+                let data = replacement.data;
                 self.ignore_usage(ref_);
-                return replacement;
+                if let js_ast::ExprData::EInlinedEnum(inlined) = data {
+                    let data = inlined.value.data;
+                    return self.wrap_inlined_enum(Expr { loc, data }, inlined.comment.slice());
+                }
+                return Expr { loc, data };
             }
             if used_as.is_assigned()
                 && let Some(target) = self.assign_to_const_value(ref_, loc)
@@ -4943,6 +4955,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         self.visit_stmts_and_prepend_temp_refs(&mut part_stmts, &mut opts);
 
+        // The end of what is printed is no place for a counter: it moves if a source map or a wrapper is added.
+        if let ([_, removed], [left]) = (&*stmts, &*part_stmts)
+            && left.as_count().is_some()
+        {
+            part_stmts.push(self.s(S::Block::default(), removed.loc));
+        }
+
         // Insert any relocated variable statements now
         if !self.relocated_top_level_vars.is_empty() {
             let mut already_declared = RefMap::default();
@@ -5378,7 +5397,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     pub(crate) fn visit_value_of_binding(&mut self, binding: Binding, value: &mut Expr) {
-        let written = *value;
+        let written = value.without_counters();
         self.propagate_name_of_binding(binding, value);
         self.visit_expr(value);
         if let js_ast::binding::Data::BIdentifier(_) = binding.data {
@@ -5387,7 +5406,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     pub(crate) fn visit_value_of_target(&mut self, target: &Expr, value: &mut Expr) {
-        let written = *value;
+        let written = value.without_counters();
         self.propagate_name_of_target(target, value);
         self.visit_expr(value);
         if let js_ast::ExprData::EIdentifier(_) = target.data {
@@ -5402,7 +5421,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         value: &Expr,
         name: impl FnOnce(&Self) -> Option<E::EString>,
     ) {
-        if let js_ast::ExprData::EClass(_) = value.data {
+        if let js_ast::ExprData::EClass(_) = value.without_counters().data {
             self.name_to_keep = name(self);
         }
     }
@@ -7206,6 +7225,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 .should_fold_typescript_constant_expressions,
             fn_or_arrow_data_parse: self.fn_or_arrow_data_parse.clone(),
             latest_arrow_arg_loc: self.latest_arrow_arg_loc,
+            spans: self.spans.take(),
             forbid_suffix_after_as_loc: self.forbid_suffix_after_as_loc,
             after_arrow_body_loc: self.after_arrow_body_loc,
             esm_import_keyword: self.esm_import_keyword,
@@ -7251,6 +7271,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             snapshot.should_fold_typescript_constant_expressions;
         self.fn_or_arrow_data_parse = snapshot.fn_or_arrow_data_parse;
         self.latest_arrow_arg_loc = snapshot.latest_arrow_arg_loc;
+        self.spans = snapshot.spans;
         self.forbid_suffix_after_as_loc = snapshot.forbid_suffix_after_as_loc;
         self.after_arrow_body_loc = snapshot.after_arrow_body_loc;
         self.esm_import_keyword = snapshot.esm_import_keyword;
@@ -8344,6 +8365,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             uses_module_ref,
             uses_exports_ref,
             uses_require_ref,
+            coverage_counters: self.coverage_counters,
             commonjs_module_exports_assigned_deoptimized: self
                 .commonjs_module_exports_assigned_deoptimized,
             top_level_await_keyword: if self.options.bundle {
@@ -8646,6 +8668,8 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             allocated_names: BumpVec::new_in(arena),
             latest_arrow_arg_loc: bun_ast::Loc::EMPTY,
             latest_parenthesized_right_loc: bun_ast::Loc::EMPTY,
+            spans: opts.features.code_coverage.map(|_| Box::default()),
+            coverage_counters: None,
             forbid_suffix_after_as_loc: bun_ast::Loc::EMPTY,
             symbols: BumpVec::with_capacity_in(estimated_symbol_count, arena),
             ts_use_counts: BumpVec::new_in(arena),
@@ -8664,6 +8688,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             in_branch_condition: false,
             has_classic_runtime_warned: false,
             macro_call_count: 0,
+            macro_result_loc: bun_ast::Loc::EMPTY,
             hoisted_ref_for_sloppy_mode_block_fn: Default::default(),
             names_that_stop_block_fn: Default::default(),
             has_typescript_commonjs_syntax: false,

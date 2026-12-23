@@ -83,9 +83,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // @(Expression) — parenthesized, any expression allowed
         if p.lexer.token == T::TOpenParen {
+            let start = p.lexer.loc();
             p.lexer.next()?;
             let expr = p.parse_expr(Level::Lowest)?;
             p.lexer.expect(T::TCloseParen)?;
+            p.save_span_of_operand(expr.loc, start, p.lexer.loc());
             return Ok(expr);
         }
 

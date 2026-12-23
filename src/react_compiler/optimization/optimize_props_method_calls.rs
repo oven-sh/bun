@@ -32,8 +32,13 @@ pub(crate) fn optimize_props_method_calls(func: &mut HirFunction, env: &Environm
             if should_replace {
                 // Take the old value out, replacing with a temporary.
                 // The if-let is guaranteed to match since we checked above.
-                let old =
-                    std::mem::replace(&mut instr.value, InstructionValue::Debugger { loc: None });
+                let old = std::mem::replace(
+                    &mut instr.value,
+                    InstructionValue::Debugger {
+                        counter: None,
+                        loc: None,
+                    },
+                );
                 match old {
                     InstructionValue::MethodCall {
                         property,

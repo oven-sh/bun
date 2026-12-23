@@ -120,6 +120,17 @@ describe("Bun.build", () => {
     expect(render(component.default)).toMatchSnapshot(`foo.svelte - server-side (${target})`);
   });
 
+  it("does not put the source maps of Svelte into those of the build", async () => {
+    const res = await Bun.build({
+      entrypoints: [fixturePath("foo.svelte")],
+      external: ["svelte"],
+      sourcemap: "external",
+      plugins: [SveltePlugin()],
+    });
+    const { sourcesContent } = await res.outputs.find(output => output.kind === "sourcemap")!.json();
+    expect(sourcesContent).toEqual([expect.not.stringContaining("sourceMappingURL")]);
+  });
+
   it("Generates client-side code when targeting 'browser'", async () => {
     const res = await Bun.build({
       entrypoints: [fixturePath("foo.svelte")],

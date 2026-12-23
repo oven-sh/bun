@@ -538,8 +538,7 @@ const viewOfSpecies = (view, length) => checkedView(new (speciesOfView(view))(le
 const viewCallback = (f, name) =>
   typeof f === "function" ? f : throwTypeError(`TypedArray.prototype.${name} callback must be a function`);
 /** A view that is too long for parts is the engine's. An element of it costs far less than a call from there. */
-const isLongView = x =>
-  $is(x, "host") && !$c_host_view_size(idOf(x) | 0, 2) && $c_host_view_size(idOf(x) | 0, 0) < 0;
+const isLongView = x => $is(x, "host") && !$c_host_view_size(idOf(x) | 0, 2) && $c_host_view_size(idOf(x) | 0, 0) < 0;
 function walkView(name, view, args) {
   "use shared";
   const [length, f, second] = [view.length >>> 0 || 2 ** 32, nth(args, 0), nth(args, 1)];

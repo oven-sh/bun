@@ -4,13 +4,19 @@ for (const name of ["forEach", "some", "find", "findIndex", "findLast", "findLas
   for (const rest of [[], [self]]) {
     const seen = [];
     try {
-      bytes[name](function (...args) {
-        if (seen.push([this === self, args.pop() === bytes, args]) > 3) throw seen;
-      }, ...rest);
+      bytes[name](
+        function (...args) {
+          if (seen.push([this === self, args.pop() === bytes, args]) > 3) throw seen;
+        },
+        ...rest,
+      );
     } catch (thrown) {
       console.log(name, JSON.stringify(thrown));
     }
   }
 // Each call from the engine would leave garbage there.
 const before = process.memoryUsage.rss();
-console.log(bytes.every((_, n) => n < 2e7), process.memoryUsage.rss() - before < 1e8);
+console.log(
+  bytes.every((_, n) => n < 2e7),
+  process.memoryUsage.rss() - before < 1e8,
+);

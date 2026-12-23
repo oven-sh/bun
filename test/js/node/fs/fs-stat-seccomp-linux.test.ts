@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isLinux, tempDir, tempDirWithFiles, tls } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, runBunInstall, tempDir, tempDirWithFiles, tls } from "harness";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
@@ -95,12 +95,16 @@ int main(int argc, char **argv) {
 `;
 
 const TRAP = 0;
+// The helper keeps the low 16 bits, so the syscall returns 0 and does nothing.
+const SUCCESS = 0x10000;
 // Linux errno values (identical on x86_64 and aarch64).
 const EPERM = 1;
+const EIO = 5;
 const EACCES = 13;
 const EINVAL = 22;
 const ENOSPC = 28;
 const ENOSYS = 38;
+const ENOTSUP = 95;
 // Driver-internal code that leaks to userspace; above EHWPOISON (133), the
 // last errno bun's SystemErrno table declares.
 const ENOTSUPP = 524;
@@ -162,6 +166,139 @@ async function runBunUnderSeccomp(
 function runUnderSeccomp(bin: string, errno: number, snippet: string, args: string[] = []) {
   return runBunUnderSeccomp(bin, errno, ["-e", snippet, ...args]);
 }
+
+// As on a FUSE file system that only truncates in open().
+describe.skipIf(!isLinux)("replacing a file when ftruncate fails", () => {
+  const helperBin = tryBuildHelper("__NR_ftruncate");
+  const snippet = `
+    const fs = require("node:fs");
+    const [source] = process.argv.slice(1);
+    const writers = {
+      "writeFileSync": file => fs.writeFileSync(file, fs.readFileSync(source)),
+      "promises.writeFile": file => fs.promises.writeFile(file, fs.readFileSync(source)),
+      "Bun.write bytes": file => Bun.write(file, fs.readFileSync(source)),
+      "Bun.write file": file => Bun.write(file, Bun.file(source)),
+      "copyFileSync": file => fs.copyFileSync(source, file),
+      "promises.copyFile": file => fs.promises.copyFile(source, file),
+      "cpSync": file => fs.cpSync(source, file),
+      "promises.cp": file => fs.promises.cp(source, file),
+    };
+    const results = {};
+    for (const [name, write] of Object.entries(writers)) {
+      try {
+        await write(name);
+        results[name] = fs.readFileSync(name, "utf8");
+      } catch (error) {
+        results[name] = [error.code, error.syscall, error.path].join(" ");
+      }
+    }
+    console.log(JSON.stringify(results));
+  `;
+  const names = [...snippet.matchAll(/^ +"(.+)": file =>/gm)].map(([, name]) => name);
+
+  async function expectResults(source: string, old: string | undefined, expected: (name: string) => string) {
+    using dir = tempDir("replace-ftruncate-fails", {
+      "new.txt": "new",
+      "empty.txt": "",
+      ...(old && Object.fromEntries(names.map(name => [name, old]))),
+    });
+    const out = await runBunUnderSeccomp(helperBin!, EIO, ["-e", snippet, source], { cwd: String(dir) });
+    if (out == null) {
+      console.warn("SKIP ftruncate seccomp: seccomp not permitted in this environment");
+      return;
+    }
+    expect(out.stderr).toBe("");
+    expect(JSON.parse(out.stdout)).toEqual(Object.fromEntries(names.map(name => [name, expected(name)])));
+    expect(out.exitCode).toBe(0);
+  }
+
+  describe.each([
+    ["new.txt", "new"],
+    ["empty.txt", ""],
+  ])("with %s", (source, contents) => {
+    test.concurrent.skipIf(!helperBin).each(["old and long", "old", "o", undefined])("over %p", old => {
+      // As in Node, a copy does not truncate in open(): it may be onto the source.
+      const isLonger = (old ?? "").length > contents.length;
+      return expectResults(source, old, name => {
+        if (isLonger && name.includes("copyFile")) return `EIO copyfile ${source}`;
+        if (isLonger && name.includes("cp")) return `EIO ftruncate ${name}`;
+        return contents;
+      });
+    });
+  });
+
+  test.concurrent.skipIf(!helperBin)("Bun.write fails if room that it reserved stays", async () => {
+    using dir = tempDir("reserved-ftruncate-fails", { "source.bin": Buffer.alloc(4 * 1024 * 1024) });
+    const script = `
+      const fd = fs.openSync("source.bin");
+      fs.readSync(fd, Buffer.alloc(1));
+      await Bun.write("copy.bin", Bun.file(fd)).catch(error => console.log(error.code, error.syscall, error.path));
+    `;
+    const out = await runBunUnderSeccomp(helperBin!, EIO, ["-e", script], { cwd: String(dir) });
+    if (out != null) expect(out).toEqual({ stdout: "EIO ftruncate copy.bin\n", stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent.skipIf(!helperBin).each([
+    ["fails if package.json gets shorter", 200, 1],
+    ["works if package.json gets longer", 0, 0],
+  ])("bun pm trust %s", async (_, padding, exitCode) => {
+    using dir = tempDir("trust-ftruncate-fails", {
+      "package.json": JSON.stringify({ dependencies: { dep: "file:./dep" } }) + Buffer.alloc(padding, " "),
+      "dep/package.json": JSON.stringify({ name: "dep", scripts: { postinstall: "exit 0" } }),
+    });
+    await runBunInstall(bunEnv, String(dir));
+    const out = await runBunUnderSeccomp(helperBin!, EIO, ["pm", "trust", "dep"], { cwd: String(dir) });
+    if (out == null) return;
+    expect(out.stderr.includes("failed to write package.json")).toBe(exitCode === 1);
+    expect(out.exitCode).toBe(exitCode);
+  });
+});
+
+describe.skipIf(!isLinux)("a copy that fails before its first byte", () => {
+  const helperBin = tryBuildHelper("__NR_copy_file_range");
+
+  test.concurrent.skipIf(!helperBin).each(["copyFileSync", "cpSync"])("%s keeps the destination", async copy => {
+    using dir = tempDir("copy-fails-at-once", { "new.txt": "new", "old.txt": "old and long" });
+    const script = `try { fs.${copy}("new.txt", "old.txt") } catch (error) { console.log(error.code) }`;
+    const out = await runBunUnderSeccomp(helperBin!, EIO, ["-e", script], { cwd: String(dir) });
+    // A file system that clones does not get that far.
+    if (out == null || out.stdout === "") return;
+    expect(out).toEqual({ stdout: "EIO\n", stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "old.txt"), "utf8")).toBe("old and long");
+  });
+});
+
+describe.skipIf(!isLinux)("replacing a file with nothing when truncate is missing", () => {
+  const helperBin = tryBuildHelper("__NR_truncate");
+
+  test.concurrent.skipIf(!helperBin).each([ENOSYS, ENOTSUP])("Bun.write empties it (errno %d)", async errno => {
+    using dir = tempDir("replace-truncate-missing", { "old.txt": "old" });
+    const script = `await Bun.write("old.txt", new Blob([]))`;
+    const out = await runBunUnderSeccomp(helperBin!, errno, ["-e", script], { cwd: String(dir) });
+    if (out == null) return;
+    expect(out).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "old.txt"), "utf8")).toBe("");
+  });
+});
+
+// On XFS and btrfs the clone of an empty file succeeds and changes nothing.
+describe.skipIf(!isLinux)("a clone over a longer file", () => {
+  const helperBin = tryBuildHelper("__NR_ioctl", "0x40049409 /* FICLONE */");
+
+  test.concurrent
+    .skipIf(!helperBin)
+    .each([
+      `fs.copyFileSync("empty.txt", "old.txt")`,
+      `fs.copyFileSync("empty.txt", "old.txt", fs.constants.COPYFILE_FICLONE_FORCE)`,
+      `fs.cpSync("empty.txt", "old.txt")`,
+    ])("%s leaves nothing behind", async script => {
+    using dir = tempDir("clone-over-longer", { "empty.txt": "", "old.txt": "old" });
+    const out = await runBunUnderSeccomp(helperBin!, SUCCESS, ["-e", script], { cwd: String(dir) });
+    if (out == null) return;
+    expect(out).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "old.txt"), "utf8")).toBe("");
+  });
+});
 
 // Reproduces the seccomp class of failures documented in libuv's
 // deps/uv/src/unix/fs.c: statx under a seccomp filter that does not

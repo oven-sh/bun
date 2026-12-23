@@ -4674,7 +4674,6 @@ impl NodeFS {
                 broke = true;
                 break 'toplevel;
             }
-            *wrote += amt as u64;
             remain = remain.saturating_sub(amt as u64);
 
             let mut slice = read.filled();
@@ -4693,6 +4692,7 @@ impl NodeFS {
                     broke = true;
                     break 'toplevel;
                 }
+                *wrote += written as u64;
                 slice = &slice[written..];
             }
         }
@@ -4714,7 +4714,6 @@ impl NodeFS {
                 if amt == 0 {
                     break;
                 }
-                *wrote += amt as u64;
 
                 let mut slice = read.filled();
                 while !slice.is_empty() {
@@ -4728,6 +4727,7 @@ impl NodeFS {
                             });
                         }
                     };
+                    *wrote += written as u64;
                     slice = &slice[written..];
                     if written == 0 {
                         break 'outer;
@@ -4768,6 +4768,55 @@ impl NodeFS {
             }
         }
         Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn copy_file_using_copy_file_range(
+        src: &ZStr,
+        dest: &ZStr,
+        src_fd: FD,
+        dest_fd: FD,
+        size: usize,
+        wrote: &mut u64,
+    ) -> Maybe<ret::CopyFile> {
+        let mut offsets = sys::linux::CopyOffsets::default();
+        let mut remain = size;
+        while sys::copy_file::can_use_copy_file_range_syscall() {
+            // Linux Kernel 5.3 or later
+            // Not supported in gVisor
+            let written = sys::linux::copy_file_range(
+                src_fd.native(),
+                dest_fd.native(),
+                Some(&mut offsets),
+                if size == 0 { sys::page_size() } else { remain },
+                0,
+            );
+            if let Some(err) =
+                Maybe::<ret::CopyFile>::errno_sys_p(written, sys::Tag::copy_file_range, dest)
+            {
+                match err.get_errno() {
+                    E::EINTR => continue,
+                    // EINVAL: eCryptfs and other filesystems may not support copy_file_range
+                    E::EXDEV | E::EINVAL => break,
+                    E::ENOSYS | E::EOPNOTSUPP => {
+                        sys::copy_file::disable_copy_file_range_syscall();
+                        break;
+                    }
+                    _ => return err,
+                }
+            }
+            *wrote += written as u64;
+            remain = remain.saturating_sub(written as usize);
+            // A size of 0 may be unknown: copy until EOF
+            if written == 0 || (size > 0 && remain == 0) {
+                return Ok(());
+            }
+        }
+        // The file positions have not moved, so this starts over.
+        *wrote = 0;
+        Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(
+            src, dest, src_fd, dest_fd, size, wrote,
+        )
     }
 
     pub(crate) fn copy_file(&mut self, args: &args::CopyFile, _: Flavor) -> Maybe<ret::CopyFile> {
@@ -4925,16 +4974,16 @@ impl NodeFS {
                         Ok(result) => sys::File::from_fd(result),
                         Err(err) => return Err(err.with_path(args.dest.slice())),
                     };
-                    let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
-
-                    return Self::copy_file_using_read_write_loop(
+                    let mut wrote = 0;
+                    let copied = Self::copy_file_using_read_write_loop(
                         src,
                         dest,
                         src_fd,
-                        out.file.fd(),
+                        dest_file.fd(),
                         stat_.st_size.max(0) as usize,
-                        &mut out.wrote,
+                        &mut wrote,
                     );
+                    return finish_copy(copied, &dest_file, dest, &stat_, wrote);
                 }
             }
 
@@ -5009,7 +5058,7 @@ impl NodeFS {
                     });
                 }
             }
-            let _ = sys::ftruncate(dest_fd, 0);
+            sys::cut_to_length(dest_fd, 0)?;
 
             // FreeBSD 13+ has copy_file_range(2). Try the kernel-side copy
             // first; fall back to read/write on cross-device or unsupported
@@ -5093,8 +5142,6 @@ impl NodeFS {
             let dest_file = sys::File::from_fd(sys::open(dest, flags, stat_.st_mode as Mode)?);
             let dest_fd = dest_file.fd();
 
-            let mut size: usize = stat_.st_size.max(0) as usize;
-
             // https://manpages.debian.org/testing/manpages-dev/ioctl_ficlone.2.en.html
             if args.mode.is_force_clone() {
                 if let Some(err) = Maybe::<ret::CopyFile>::errno_sys_p(
@@ -5107,105 +5154,25 @@ impl NodeFS {
                     let _ = sys::unlink(dest);
                     return err;
                 }
-                let _ = sys::fchmod(dest_fd, stat_.st_mode as u32);
-                return Ok(());
+                return finish_clone(&dest_file, dest, src_fd, &stat_);
             }
 
             // If we know it's a regular file and ioctl_ficlone is available, attempt to use it.
             if sys::S::ISREG(stat_.st_mode as u32) && sys::copy_file::can_use_ioctl_ficlone() {
                 let rc = sys::linux::ioctl_ficlone(dest_fd, src_fd);
                 if rc == 0 {
-                    let _ = sys::fchmod(dest_fd, stat_.st_mode as u32);
-                    return Ok(());
+                    return finish_clone(&dest_file, dest, src_fd, &stat_);
                 }
                 // If this fails for any reason, we say it's disabled
                 // We don't want to add the system call overhead of running this function on a lot of files that don't support it
                 sys::copy_file::disable_ioctl_ficlone();
             }
 
-            let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
-
-            let mut offsets = sys::linux::CopyOffsets::default();
-
-            if !sys::copy_file::can_use_copy_file_range_syscall() {
-                return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(
-                    src,
-                    dest,
-                    src_fd,
-                    dest_fd,
-                    size,
-                    &mut out.wrote,
-                );
-            }
-
-            if size == 0 {
-                // copy until EOF
-                loop {
-                    // Linux Kernel 5.3 or later
-                    // Not supported in gVisor
-                    let written = sys::linux::copy_file_range(
-                        src_fd.native(),
-                        dest_fd.native(),
-                        Some(&mut offsets),
-                        sys::page_size(),
-                        0,
-                    );
-                    if let Some(err) = Maybe::<ret::CopyFile>::errno_sys_p(
-                        written,
-                        sys::Tag::copy_file_range,
-                        dest,
-                    ) {
-                        match err.get_errno() {
-                            E::EINTR => continue,
-                            E::EXDEV | E::ENOSYS | E::EINVAL | E::EOPNOTSUPP => {
-                                if matches!(err.get_errno(), E::ENOSYS | E::EOPNOTSUPP) {
-                                    sys::copy_file::disable_copy_file_range_syscall();
-                                }
-                                return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(src, dest, src_fd, dest_fd, size, &mut out.wrote);
-                            }
-                            _ => return err,
-                        }
-                    }
-                    // wrote zero bytes means EOF
-                    if written == 0 {
-                        break;
-                    }
-                    out.wrote = out.wrote.saturating_add(written as u64);
-                }
-            } else {
-                while size > 0 {
-                    let written = sys::linux::copy_file_range(
-                        src_fd.native(),
-                        dest_fd.native(),
-                        Some(&mut offsets),
-                        size,
-                        0,
-                    );
-                    if let Some(err) = Maybe::<ret::CopyFile>::errno_sys_p(
-                        written,
-                        sys::Tag::copy_file_range,
-                        dest,
-                    ) {
-                        match err.get_errno() {
-                            E::EINTR => continue,
-                            E::EXDEV | E::ENOSYS | E::EINVAL | E::EOPNOTSUPP => {
-                                if matches!(err.get_errno(), E::ENOSYS | E::EOPNOTSUPP) {
-                                    sys::copy_file::disable_copy_file_range_syscall();
-                                }
-                                return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(src, dest, src_fd, dest_fd, size, &mut out.wrote);
-                            }
-                            _ => return err,
-                        }
-                    }
-                    if written == 0 {
-                        break;
-                    }
-                    out.wrote = out.wrote.saturating_add(written as u64);
-                    size = size.saturating_sub(written as usize);
-                }
-            }
-
-            return Ok(());
+            let size = stat_.st_size.max(0) as usize;
+            let mut wrote = 0;
+            let copied =
+                Self::copy_file_using_copy_file_range(src, dest, src_fd, dest_fd, size, &mut wrote);
+            return finish_copy(copied, &dest_file, dest, &stat_, wrote);
         }
 
         #[cfg(windows)]
@@ -6622,6 +6589,24 @@ impl NodeFS {
         pathbuf: &mut Path,
         args: &args::WriteFile,
     ) -> Maybe<ret::WriteFile> {
+        let flags = args.flag.as_int();
+        // O_APPEND writes at EOF, so it keeps O_TRUNC. O_EXCL makes a new file.
+        if flags & (sys::O::APPEND | sys::O::EXCL) == 0 {
+            // Keeping the existing blocks allocated makes rewriting a large file cheaper.
+            match Self::open_and_write_file(pathbuf, args, flags & !sys::O::TRUNC) {
+                // Some file systems only truncate in open().
+                Err(err) if err.syscall == sys::Tag::ftruncate => {}
+                result => return result,
+            }
+        }
+        Self::open_and_write_file(pathbuf, args, flags)
+    }
+
+    fn open_and_write_file(
+        pathbuf: &mut Path,
+        args: &args::WriteFile,
+        flags: i32,
+    ) -> Maybe<ret::WriteFile> {
         let opened;
         let file: &sys::File = match &args.file {
             PathOrFileDescriptor::Path(p) => {
@@ -6629,13 +6614,6 @@ impl NodeFS {
                     return Err(error);
                 }
                 let path = p.slice_z(pathbuf);
-                // O_TRUNC is dropped on purpose: keeping the existing blocks
-                // allocated makes rewriting a large file cheaper, and the resize
-                // below sets the final size. O_APPEND writes at EOF, so it keeps it.
-                let mut flags = args.flag.as_int();
-                if (flags & sys::O::APPEND) == 0 {
-                    flags &= !sys::O::TRUNC;
-                }
                 match sys::openat(args.dirfd, path, flags, args.mode) {
                     Err(err) => return Err(err.with_path(p.slice())),
                     Ok(fd) => {
@@ -6654,6 +6632,15 @@ impl NodeFS {
 
         let mut buf = args.data.slice();
         let mut written: usize = 0;
+
+        let replaces = (args.flag.as_int() & sys::O::TRUNC) != 0
+            && matches!(args.file, PathOrFileDescriptor::Path(_));
+
+        // A file that is mapped somewhere can be written but not cut, so find out before it is touched.
+        #[cfg(windows)]
+        if replaces && sys::is_longer_than(file.fd(), buf.len() as u64) {
+            sys::ftruncate(file.fd(), buf.len() as i64)?;
+        }
 
         // Attempt to pre-allocate large files
         // Worthwhile after 6 MB at least on ext4 linux
@@ -6716,12 +6703,8 @@ impl NodeFS {
         // Resize only when the flags asked to truncate (the open above dropped
         // O_TRUNC): `r+` & co. overwrite in place, and Node never resizes a
         // descriptor it was handed.
-        if (args.flag.as_int() & sys::O::TRUNC) != 0
-            && matches!(args.file, PathOrFileDescriptor::Path(_))
-        {
-            // If this errors, we silently ignore it.
-            // Not all files are seekable (and thus, not all files can be truncated).
-            let _ = sys::ftruncate(file.fd(), (written as u64 & ((1u64 << 63) - 1)) as i64);
+        if replaces && let Err(err) = sys::cut_to_length(file.fd(), written as u64) {
+            write_err.get_or_insert_with(|| with_path_like(err, &args.file));
         }
 
         if let Some(err) = write_err {
@@ -7609,17 +7592,16 @@ impl NodeFS {
                 }
 
                 let dest_file = self.cp_open_dest_with_mkdir(dest, flags, stat_.st_mode as Mode)?;
-                let dest_fd = dest_file.fd();
-                let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
-
-                return Self::copy_file_using_read_write_loop(
+                let mut wrote = 0;
+                let copied = Self::copy_file_using_read_write_loop(
                     src,
                     dest,
                     src_fd,
-                    dest_fd,
+                    dest_file.fd(),
                     stat_.st_size.max(0) as usize,
-                    &mut out.wrote,
+                    &mut wrote,
                 );
+                return finish_copy(copied, &dest_file, dest, &stat_, wrote);
             }
 
             // we fallback to copyfile() when the file is > 128 KB and clonefile fails
@@ -7694,109 +7676,19 @@ impl NodeFS {
             let dest_file = self.cp_open_dest_with_mkdir(dest, flags, stat_.st_mode as Mode)?;
             let dest_fd = dest_file.fd();
 
-            let mut size: usize = stat_.st_size.max(0) as usize;
-
             if sys::S::ISREG(stat_.st_mode as u32) && sys::copy_file::can_use_ioctl_ficlone() {
                 let rc = sys::linux::ioctl_ficlone(dest_fd, src_fd);
                 if rc == 0 {
-                    let _ = sys::fchmod(dest_fd, stat_.st_mode as u32);
-                    return Ok(());
+                    return finish_clone(&dest_file, dest, src_fd, &stat_);
                 }
                 sys::copy_file::disable_ioctl_ficlone();
             }
 
-            let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
-
-            let mut offsets = sys::linux::CopyOffsets::default();
-
-            if !sys::copy_file::can_use_copy_file_range_syscall() {
-                return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(
-                    src,
-                    dest,
-                    src_fd,
-                    dest_fd,
-                    size,
-                    &mut out.wrote,
-                );
-            }
-
-            if size == 0 {
-                // copy until EOF
-                loop {
-                    // Linux Kernel 5.3 or later
-                    // Not supported in gVisor
-                    let written = sys::linux::copy_file_range(
-                        src_fd.native(),
-                        dest_fd.native(),
-                        Some(&mut offsets),
-                        sys::page_size(),
-                        0,
-                    );
-                    if let Some(err) = Maybe::<ret::CopyFile>::errno_sys_p(
-                        written,
-                        sys::Tag::copy_file_range,
-                        dest.as_bytes(),
-                    ) {
-                        match err.get_errno() {
-                            // EINVAL: eCryptfs and other filesystems may not support copy_file_range
-                            // XDEV: cross-device copy not supported
-                            // NOSYS: syscall not available
-                            // OPNOTSUPP: filesystem doesn't support this operation
-                            E::EXDEV | E::ENOSYS | E::EINVAL | E::EOPNOTSUPP => {
-                                if matches!(err.get_errno(), E::ENOSYS | E::EOPNOTSUPP) {
-                                    sys::copy_file::disable_copy_file_range_syscall();
-                                }
-                                return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(src, dest, src_fd, dest_fd, size, &mut out.wrote);
-                            }
-                            _ => return err,
-                        }
-                    }
-                    // wrote zero bytes means EOF
-                    if written == 0 {
-                        break;
-                    }
-                    out.wrote = out.wrote.saturating_add(written as u64);
-                }
-            } else {
-                while size > 0 {
-                    // Linux Kernel 5.3 or later
-                    // Not supported in gVisor
-                    let written = sys::linux::copy_file_range(
-                        src_fd.native(),
-                        dest_fd.native(),
-                        Some(&mut offsets),
-                        size,
-                        0,
-                    );
-                    if let Some(err) = Maybe::<ret::CopyFile>::errno_sys_p(
-                        written,
-                        sys::Tag::copy_file_range,
-                        dest.as_bytes(),
-                    ) {
-                        match err.get_errno() {
-                            // EINVAL: eCryptfs and other filesystems may not support copy_file_range
-                            // XDEV: cross-device copy not supported
-                            // NOSYS: syscall not available
-                            // OPNOTSUPP: filesystem doesn't support this operation
-                            E::EXDEV | E::ENOSYS | E::EINVAL | E::EOPNOTSUPP => {
-                                if matches!(err.get_errno(), E::ENOSYS | E::EOPNOTSUPP) {
-                                    sys::copy_file::disable_copy_file_range_syscall();
-                                }
-                                return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(src, dest, src_fd, dest_fd, size, &mut out.wrote);
-                            }
-                            _ => return err,
-                        }
-                    }
-                    // wrote zero bytes means EOF
-                    if written == 0 {
-                        break;
-                    }
-                    out.wrote = out.wrote.saturating_add(written as u64);
-                    size = size.saturating_sub(written as usize);
-                }
-            }
-
-            return Ok(());
+            let size = stat_.st_size.max(0) as usize;
+            let mut wrote = 0;
+            let copied =
+                Self::copy_file_using_copy_file_range(src, dest, src_fd, dest_fd, size, &mut wrote);
+            return finish_copy(copied, &dest_file, dest, &stat_, wrote);
         }
 
         #[cfg(target_os = "freebsd")]
@@ -7857,18 +7749,17 @@ impl NodeFS {
                 }
             }
 
-            let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
-
             let size: usize = stat_.st_size.max(0) as usize;
+            let mut wrote: u64 = 0;
 
             // FreeBSD 13+ has copy_file_range(2).
             let mut off_in: i64 = 0;
             let mut off_out: i64 = 0;
-            'cfr: loop {
+            let copied = loop {
                 let want = if size == 0 {
                     (i32::MAX - 1) as usize
                 } else {
-                    size.saturating_sub(out.wrote as usize)
+                    size.saturating_sub(wrote as usize)
                 };
                 let rc: isize = sys::freebsd::copy_file_range(
                     src_fd.native(),
@@ -7881,17 +7772,23 @@ impl NodeFS {
                 match sys::get_errno(rc) {
                     E::SUCCESS => {
                         if rc == 0 {
-                            return Ok(());
+                            break Ok(());
                         }
-                        out.wrote = out.wrote.saturating_add(rc as u64);
-                        if size != 0 && out.wrote >= size as u64 {
-                            return Ok(());
+                        wrote = wrote.saturating_add(rc as u64);
+                        if size != 0 && wrote >= size as u64 {
+                            break Ok(());
                         }
                     }
                     E::EINTR => continue,
-                    E::EXDEV | E::EINVAL | E::EOPNOTSUPP | E::ENOSYS | E::EBADF => break 'cfr,
+                    E::EXDEV | E::EINVAL | E::EOPNOTSUPP | E::ENOSYS | E::EBADF => {
+                        // The file positions have not moved, so this starts over.
+                        wrote = 0;
+                        break Self::copy_file_using_read_write_loop(
+                            src, dest, src_fd, dest_fd, size, &mut wrote,
+                        );
+                    }
                     e => {
-                        return Err(sys::Error {
+                        break Err(sys::Error {
                             errno: e as _,
                             syscall: sys::Tag::copyfile,
                             path: dest.as_bytes().into(),
@@ -7899,16 +7796,8 @@ impl NodeFS {
                         });
                     }
                 }
-            }
-
-            return Self::copy_file_using_read_write_loop(
-                src,
-                dest,
-                src_fd,
-                dest_fd,
-                size,
-                &mut out.wrote,
-            );
+            };
+            return finish_copy(copied, &dest_file, dest, &stat_, wrote);
         }
 
         #[cfg(windows)]
@@ -8501,31 +8390,36 @@ fn is_device(mode: Mode) -> bool {
     sys::S::ISCHR(mode) || sys::S::ISBLK(mode)
 }
 
-/// A copy's destination, opened without `O_TRUNC`: cut to what was written however the copy ends.
+/// For a destination that was opened without `O_TRUNC`: cuts it to what was written, unless the copy failed to start.
 #[cfg(unix)]
-struct CopyDest {
-    file: sys::File,
-    mode: Mode,
+fn finish_copy(
+    copied: Maybe<()>,
+    file: &sys::File,
+    dest: &ZStr,
+    source: &sys::Stat,
     wrote: u64,
+) -> Maybe<()> {
+    if wrote == 0 && copied.is_err() {
+        return copied;
+    }
+    let cut = sys::cut_to_length(file.fd(), wrote);
+    let _ = sys::fchmod(file.fd(), source.st_mode as Mode);
+    copied?;
+    cut.map_err(|err| err.with_path(dest.as_bytes()))
 }
 
-#[cfg(unix)]
-impl CopyDest {
-    fn new(file: sys::File, mode: Mode) -> Self {
-        Self {
-            file,
-            mode,
-            wrote: 0,
+/// FICLONE leaves what a longer destination has behind the end of the source.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn finish_clone(file: &sys::File, dest: &ZStr, src_fd: FD, source: &sys::Stat) -> Maybe<()> {
+    if sys::is_longer_than(file.fd(), source.st_size as u64) {
+        // Or the source has grown since.
+        let len = sys::fstat(src_fd)?.st_size as u64;
+        if sys::is_longer_than(file.fd(), len) {
+            return finish_copy(Ok(()), file, dest, source, len);
         }
     }
-}
-
-#[cfg(unix)]
-impl Drop for CopyDest {
-    fn drop(&mut self) {
-        let _ = sys::ftruncate(self.file.fd(), (self.wrote & ((1u64 << 63) - 1)) as i64);
-        let _ = sys::fchmod(self.file.fd(), self.mode);
-    }
+    let _ = sys::fchmod(file.fd(), source.st_mode as Mode);
+    Ok(())
 }
 
 struct DeleteTreeStackItem {

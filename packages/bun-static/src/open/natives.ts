@@ -113,6 +113,7 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_trace: pure("a", ({ dynamic }) => T.instanceOf(dynamic.array)),
   dyn_frames: pure("iviv", ({ dynamic }) => T.instanceOf(dynamic.array)),
   dyn_awaits: pure("vi", ({ any }) => any),
+  dyn_leads_to: pure("vv", () => T.int(-1, 1)),
   dyn_frames_text: pure("ai", () => T.make(T.STR)),
   dyn_sites: pure("a", ({ dynamic }) => T.instanceOf(dynamic.array)),
   dyn_table: runs("iivvv", ANY),

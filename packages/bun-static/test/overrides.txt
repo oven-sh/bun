@@ -142,6 +142,7 @@ kindOfBuffer open/host.js open/utilities.js
 lastExactStatus files.js open/parts.js
 laterSteps collections.js open/parts.js
 latestMatch open/parts.js regexp.js
+leadsTo open/parts.js prelude.js
 leastSweep host.js open/parts.js
 lengthOfAny open/arrays.js prelude.js
 lifted open/parts.js prelude.js

@@ -17,6 +17,7 @@ import {
   isInField,
   lasting,
   needsCell,
+  loaderCall,
   originalNames,
   privateMembers,
 } from "./scope";
@@ -1475,6 +1476,10 @@ export class Lowering {
   protected ifPlain(value: Reg, then: (plain: Reg) => void) {
     this.if(this.helper("lacksThen", value), () => void then(this.helper("notPromise", value)));
   }
+  #subscribe(promise: Reg) {
+    if (!this.fn.node.generator && this.snapshot.prelude("HAS_LEADS")) this.helper("noteLead", promise, this.promise);
+    this.helper("subscribe", promise, this.frame);
+  }
   await(value: Reg, mayGoOn = this.mayGoOn): Reg {
     const [result, settled, done] = [this.nextReg++, this.newBlock(), this.newBlock()];
     const whereAllowed = (attempt: () => void) => (mayGoOn ? attempt() : this.#ifAwaited(attempt));
@@ -1489,7 +1494,7 @@ export class Lowering {
       this.#makePromise();
       this.move(this.frame, this.emit("closure", [this.const(0), this.const(undefined)], this.#lateFrame));
     });
-    this.helper("subscribe", promise, this.frame);
+    this.#subscribe(promise);
     this.suspend(true);
     this.fallInto(settled);
     this.emit("mov", [this.helper("settledValue", promise)], null, result);
@@ -1725,7 +1730,7 @@ export class Lowering {
   }
   protected stepInContext(isDirect: Reg, given: Reg) {
     const promise = this.helper("toAwaited", given);
-    this.helper("subscribe", promise, this.frame);
+    this.#subscribe(promise);
     this.suspend();
     this.helper("adoptContext", isDirect, promise);
     return this.helper("iteratorResult", this.helper("settledValue", promise));
@@ -2264,6 +2269,8 @@ export class Lowering {
     return value;
   }
   evaluate(n: Node): Reg {
+    const call = loaderCall(n);
+    if (call) return this.helper(call.callee.property.name, ...call.arguments.map((a: Node) => this.expr(a)));
     switch (n.type) {
       case "Literal": {
         if (!n.regex) return this.const(n.value);

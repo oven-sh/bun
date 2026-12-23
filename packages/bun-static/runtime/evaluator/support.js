@@ -149,6 +149,7 @@ function resumeAfter(value, frame) {
   subscribe(promise, frame);
   return promise;
 }
+const noteAwaiter = (promise, owner) => void noteLead(promise, owner);
 function outcomeOf(promise, isStep) {
   adoptContext(isStep, promise);
   return settledValue(promise);

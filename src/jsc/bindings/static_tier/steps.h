@@ -1027,6 +1027,39 @@ static V dyn_awaits(V o, u64 limit) {
   }
   return P_V(out);
 }
+// For "leadsTo" of the prelude: 1 if the goal waits for that promise, 0 if not, and -1 if a reaction does not tell what it settles.
+static i64 dyn_leads_to(V first, V goal) {
+  WTF::Vector<V> sinks { first };
+  auto is_closure = [](V f) { return has_tag(f, FUNCTION_TAG, FUNCTION_TAG); };
+  auto is_promise = [](V v) { return has_tag(v, OBJECT_TAG, OBJECT_TAG) && begins_like(v, shapes.promise); };
+  auto add = [&](V sink) { return sink && (sinks.appendIfNotContains(sink), true); };
+  // The prelude's reactions capture the next promise. Its Promise.all has that behind a handler, which is not itself a resolver.
+  auto add_captured = [&](this auto&& again, V f, V promise, B is_handler, u32 depth) -> B {
+    if (!is_closure(f)) return f != promise && is_promise(f) && add(f);
+    if ((u64)INFO(f) == parts.resolver) return !is_handler && add(CAPTURE(first_resolver(f), 0));
+    if (is_of_part(f) || is_evaluated_frame(f)) return !is_handler && INFO(f)->captures > FRAME_PROMISE && CAPTURE(f, FRAME_VALUE) == promise && add(f);
+    B has_any = false, is_reaction = false;
+    for (u32 n = 0; n < INFO(f)->captures; n++) is_reaction |= CAPTURE(f, n) == promise;
+    for (u32 n = 0; depth && !INFO(f)->to && n < INFO(f)->captures; n++) has_any |= again(CAPTURE(f, n), promise, is_reaction, depth - 1);
+    return has_any;
+  };
+  B is_lost = false;
+  for (u32 at = 0; at < sinks.size() && at < 4096; at++) {
+    V sink = sinks[at];
+    if (sink == goal) return 1;
+    if (is_closure(sink) && INFO(sink)->captures > FRAME_PROMISE) add(CAPTURE(sink, FRAME_PROMISE));
+    V all = is_promise(sink) ? +FIELD(sink, PROMISE_REACTION) : 0;
+    for (u32 n = 0; all && n < (has_several_reactions(sink) ? LEN(all) : 1); n++) {
+      V f = has_several_reactions(sink) ? +ELEMENT(all, n) : all;
+      u64 info = is_closure(f) ? (u64)INFO(f) : 0;
+      if (info == parts.reaction) add(CAPTURE(f, REACTION_NEXT)), add_captured(CAPTURE(f, REACTION_TO_VALUE), sink, true, 2);
+      else if (info == parts.follower || info == parts.unwrapper) add(CAPTURE(f, 0));
+      else if (info != parts.arrival) is_lost |= !add_captured(f, sink, false, 4);
+      else if (V_i64(GATHERED(CAPTURE(f, 0), GATHERED_KIND)) <= GATHERS_OUTCOMES) add(GATHERED(CAPTURE(f, 0), GATHERED_PROMISE));
+    }
+  }
+  return -(i64)is_lost;
+}
 
 // Async generators, while they have one request at a time.
 

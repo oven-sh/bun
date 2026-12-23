@@ -2761,8 +2761,42 @@ const FULFILLED = 1;
 const REJECTED = 2;
 const INTERNAL = {};
 const newPromise = () => new Promise(INTERNAL);
+/** Whether a promise knows those that wait for it. In parts, its reactions tell. */
+const HAS_LEADS = !__inParts && __mentions.leads;
+/** Where slots have no types, a pending promise keeps it in that of its value. */
+const firstLead = promise => (__open ? promise.$$value : promise.$$lead);
+/** One that the engine waits for leads to itself. */
+function noteLead(promise, next) {
+  if (promise.$$state !== PENDING) return;
+  if (firstLead(promise) !== undefined) $push((promise.$$leads ??= []), next);
+  else if (__open) promise.$$value = next;
+  else promise.$$lead = next;
+}
+/** For the loader: whether the goal waits for a promise, as JavaScriptCore would find. Undefined if the trail is lost. */
+function leadsTo(first, goal) {
+  const found = [first];
+  let isLost = false;
+  for (let at = 0; at < found.length && at < 4096; at++) {
+    const promise = found[at];
+    if (promise === goal) return true;
+    if (!(promise instanceof Promise) || promise.$$state !== PENDING) continue;
+    const others = promise.$$leads;
+    for (let n = 0, next = firstLead(promise); next; next = others?.[n++])
+      if (next === promise) isLost = true;
+      else if (!found.includes(next)) $push(found, next);
+  }
+  return isLost ? undefined : false;
+}
+/** For the loader, which runs the modules of an import() in none. */
+function swapContext(context) {
+  if (!__open) return;
+  const outer = currentContext();
+  return (enterContext(context), outer);
+}
 function settle(promise, state) {
   promise.$$state = state;
+  if (HAS_LEADS && !__open) promise.$$lead = undefined;
+  if (HAS_LEADS && promise.$$leads) promise.$$leads = undefined;
   noteContext(promise);
   const first = promise.$$first;
   if (first === undefined) return;
@@ -2798,6 +2832,7 @@ function resolvePromise(promise, value) {
   if (value instanceof Promise) {
     if (value === promise) return rejectPromise(promise, new TypeError("Cannot resolve a promise with itself"));
     const inner = value;
+    if (HAS_LEADS) noteLead(inner, promise);
     return $push(jobs, () => subscribe(inner, () => follow(promise, inner)));
   }
   let then;
@@ -2833,9 +2868,10 @@ function resolveAwaited(promise, value, enter) {
   }
   const method = then;
   if (typeof method !== "function") fulfill(promise, value);
-  else if (value instanceof Promise && isPlainPromise(value, method) && (!__open || value.constructor === Promise))
+  else if (value instanceof Promise && isPlainPromise(value, method) && (!__open || value.constructor === Promise)) {
+    if (HAS_LEADS) noteLead(value, promise);
     $push(jobs, () => passWaiter(promise, value));
-  else {
+  } else {
     const first = __open ? (enter ?? inCurrentContext(enterNothing)) : undefined;
     $push(jobs, () => (__open && first !== enterNothing && first(), callAwaitedThen(promise, method, value, first)));
   }
@@ -2900,6 +2936,7 @@ function execute(promise, executor) {
 /** The engine's `finally`, which takes fewer ticks than the specified one. */
 function afterEither(promise, f) {
   const next = newPromise();
+  if (HAS_LEADS) noteLead(promise, next);
   subscribe(promise, () => {
     try {
       afterFinally(promise, next, f());
@@ -2918,6 +2955,7 @@ function afterFinally(promise, next, given) {
     (!__open || $is(result, "host") || (isPromise(result) && result.constructor === Promise));
   const awaited = !isPlain ? newPromise() : __open && !$is(result, "host") ? result : toPromise(result);
   if (!isPlain) callAwaitedThen(awaited, then, result, enterNothing);
+  if (HAS_LEADS) noteLead(awaited, next);
   subscribe(awaited, () =>
     awaited.$$state === REJECTED ? rejectPromise(next, rejectionOf(awaited)) : follow(next, promise),
   );
@@ -2928,12 +2966,14 @@ class Promise {
     this.$$state = PENDING;
     this.$$handled = false;
     this.$$reason = this.$$first = this.$$others = undefined;
+    if (HAS_LEADS && !__open) this.$$lead = this.$$leads = undefined;
     if (this.constructor !== Promise) $unsupported("extending Promise");
     if (executor !== INTERNAL) execute(this, executor);
   }
   then(onValue, onError) {
     if (!(this instanceof Promise)) return throwTypeError("|this| is not a Promise");
     const next = newPromise();
+    if (HAS_LEADS) noteLead(this, next);
     subscribe(this, () => {
       try {
         if (this.$$state === FULFILLED && typeof onValue === "function")
@@ -3019,6 +3059,7 @@ function gather(C, items, each, finish) {
     for (const item of items) {
       const promise = toPromise(item);
       $push(promises, promise);
+      if (HAS_LEADS && each !== follow) noteLead(promise, all);
       subscribe(promise, () => {
         if (all.$$state === PENDING) each(all, promise);
         if (all.$$state === PENDING && ++arrived === promises.length) finish(all, promises);

@@ -868,6 +868,7 @@ function serve(request, values) {
       );
     const tell =
       __open && __mentions.unhandled && __mentions.context ? () => inRejectionContext(o, settleCopy) : settleCopy;
+    if (HAS_LEADS) noteLead(o, o);
     if (isJob) subscribe(o, tell);
     o.$$handled = handled;
     return void (isJob || tell());

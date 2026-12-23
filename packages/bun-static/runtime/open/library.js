@@ -307,8 +307,10 @@ function resolvePromise(promise, given) {
   }
   const method = then;
   if (typeof method !== "function") fulfill(promise, value);
-  else if (isPlainPromise(value, method)) $push(jobs, () => subscribe(value, () => follow(promise, value)));
-  else
+  else if (isPlainPromise(value, method)) {
+    if (HAS_LEADS) noteLead(value, promise);
+    $push(jobs, () => subscribe(value, () => follow(promise, value)));
+  } else
     $push(
       jobs,
       inCurrentContext(() => callThen(promise, method, value)),
@@ -353,13 +355,15 @@ function combine(C, items, kind) {
       waiting++;
       const next = ownPromise($call(wrap, C, item));
       if (__mentions.stack && C === Promise) noteFollower(next, promise);
+      let last;
       if (kind === "allSettled")
-        next.then(
+        last = next.then(
           // In parts, a stack trace finds the promise among the captures.
           value => promise && keep({ status: "fulfilled", value }),
           reason => keep({ status: "rejected", reason }),
         );
-      else next.then(kind === "all" ? keep : resolve, kind === "any" ? keep : reject);
+      else last = next.then(kind === "all" ? keep : resolve, kind === "any" ? keep : reject);
+      if (HAS_LEADS && kind !== "race" && kind !== "any" && isPromise(last)) noteLead(last, promise);
     }
     arrive();
   } catch (error) {
@@ -381,6 +385,7 @@ class Promise {
     const C = constructor === Promise && !speciesChanged ? Promise : speciesOfClass(constructor, Promise);
     const other = C === Promise ? undefined : capabilityOf(C);
     const next = other ? other.promise : newPromise();
+    if (HAS_LEADS) noteLead(this, next);
     subscribe(this, () => {
       try {
         const f = this.$$state === FULFILLED ? onValue : onError;

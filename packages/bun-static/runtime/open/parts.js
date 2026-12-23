@@ -463,6 +463,10 @@ function hasWaiters() {
   return false;
 }
 const noteFollower = () => {};
+function leadsTo(first, goal) {
+  const answer = $c_dyn_leads_to(first, goal);
+  return answer < 0 ? undefined : answer > 0;
+}
 const noteSpecies = o => void (o === Promise && $c_dyn_distrust_species());
 function clonePlainly(x, copies, depth) {
   const out = ($runtimeOnly(), $c_dyn_plain_copy(x));

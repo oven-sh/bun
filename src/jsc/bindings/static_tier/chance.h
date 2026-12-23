@@ -8,6 +8,12 @@ constexpr u64 STACK_SLIDE = 4 << 20, HEAP_SLIDE = (ASAN_ENABLED ? 16 : 512) << 2
 static void forbid_stores(u64 from, u64 to) {
   if (mprotect((P)from, to - from, PROT_READ)) die("out of memory");
 }
+// See src/relocated.lds. In Bun itself, ld.so is not done with these until each function has been called.
+extern "C" char bun_relocated_begin[], bun_relocated_end[];
+INLINE void protect_relocated(void) {
+  for (auto* entry = _DYNAMIC; entry->d_tag; entry++)
+    if (entry->d_tag == DT_FLAGS && entry->d_un.d_val & DF_BIND_NOW) mprotect(bun_relocated_begin, bun_relocated_end - bun_relocated_begin, PROT_READ);
+}
 RARE void map_first_of_heap(void) {
   u64 from = HEAP + program.heap_size, to = std::min((from + state.gap + 3 * HUGE_PAGE - 1) & -HUGE_PAGE, HEAP_END + SEGMENT);
   if (state.heap_end = to - SEGMENT; !map_at(from, to - from)) die("out of memory");

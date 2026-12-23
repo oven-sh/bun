@@ -61,7 +61,7 @@ import { Plan } from "./plan";
 import { brokenNoHeapContracts, leftToCollector, locate, summaryOf } from "./report";
 import { RUNTIME } from "./runtime";
 import { originalNames, useNames } from "./scope";
-import { addSegments, keepVersions } from "./segments";
+import { addSegments, bindAtOnce, keepVersions } from "./segments";
 import { BrokenRule, namesForEngine, rulesOf } from "./signatures";
 import { forgetSnapshots, NeedsRunTime, SHARES_HASHES, SMALL_SOURCE, Snapshot, type Changes } from "./snapshot";
 import { EMPTY, type Instr } from "./ssa";
@@ -579,6 +579,7 @@ function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions:
     fields[24] = plansReads;
     fields.fill(0, 32);
     if (isComplete) {
+      bindAtOnce(fd);
       keepVersions(fd, at + name.length + fields.length, 64);
       const code = size + padding.length + image[0].length + image[1].length;
       const loaded = addSegments(fd, at, [size + padding.length, code, code + fieldOf(image, "code_size")], alignment);

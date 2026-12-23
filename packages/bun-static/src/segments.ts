@@ -5,7 +5,8 @@ import { RUNTIME } from "./runtime";
 
 /** The last is only for those tools, which keep what a segment covers, and its alignment. pages.h knows it too. */
 const [LOAD, DYNAMIC, NOTE, TABLE, OF_IMAGE] = [1, 2, 4, 6, 0x6fb00003];
-const VERSIONS = 0x6ffffffc;
+/** Tags of the dynamic section, and a flag. */
+const [OLD_HASH, FLAGS, NEW_HASH, VERSIONS, BIND_NOW] = [4, 30, 0x6ffffef5, 0x6ffffffc, 8];
 const [READABLE, EXECUTABLE, ENTRY_SIZE] = [4, 1, 56];
 /** The words of an entry behind its type and flags. */
 const [OFFSET, ADDRESS, SIZE_IN_FILE, SIZE, ALIGNMENT] = [8, 16, 32, 40, 48];
@@ -15,6 +16,10 @@ const get = (entry: Buffer, word: number) => Number(entry.readBigUInt64LE(word))
 const set = (entry: Buffer, word: number, value: number) => entry.writeBigUInt64LE(BigInt(value), word);
 const covers = (entry: Buffer, from: number, to: number) =>
   get(entry, OFFSET) <= from && to <= get(entry, OFFSET) + get(entry, SIZE_IN_FILE);
+function read(fd: number, from: number, count: number) {
+  const bytes = Buffer.alloc(count);
+  return (readSync(fd, bytes, 0, count, from), bytes);
+}
 function entriesOf(elf: Buffer) {
   const table = elf.subarray(get(elf, 32));
   const length = table.length < ENTRY_SIZE * elf.readUInt16LE(56) ? 0 : elf.readUInt16LE(56);
@@ -66,21 +71,17 @@ export function addSegments(fd: number, mark: number, starts: number[], alignmen
  * So that gets the address of a copy, in "size" bytes of data at the offset "room".
  */
 export function keepVersions(fd: number, room: number, size: number) {
-  const read = (from: number, count: number, bytes = Buffer.alloc(count)) => (
-    readSync(fd, bytes, 0, count, from),
-    bytes
-  );
-  const entries = entriesOf(read(0, RUNTIME.SEGMENT));
+  const entries = entriesOf(read(fd, 0, RUNTIME.SEGMENT));
   const [loads, dynamic] = [entries.filter(e => typeOf(e) === LOAD), entries.find(e => typeOf(e) === DYNAMIC)];
   if (!dynamic) return;
   function convert(value: number, from: number, to: number) {
     const home = loads.find(e => get(e, from) <= value && value < get(e, from) + get(e, SIZE_IN_FILE))!;
     return value - get(home, from) + get(home, to);
   }
-  const tags = read(get(dynamic, OFFSET), get(dynamic, SIZE_IN_FILE));
+  const tags = read(fd, get(dynamic, OFFSET), get(dynamic, SIZE_IN_FILE));
   for (let at = 0; at < tags.length; at += 16) {
     if (get(tags, at) !== VERSIONS) continue;
-    const versions = read(convert(get(tags, at + 8), ADDRESS, OFFSET), size);
+    const versions = read(fd, convert(get(tags, at + 8), ADDRESS, OFFSET), size);
     // Each has 20 bytes, with the count of its names, the distance to them and that to the next one.
     let last = 0;
     while (last + 20 <= size && versions.readUInt32LE(last + 16)) last += versions.readUInt32LE(last + 16);
@@ -90,6 +91,19 @@ export function keepVersions(fd: number, room: number, size: number) {
     writeSync(fd, versions, 0, size, room);
     writeSync(fd, tags, 0, tags.length, get(dynamic, OFFSET));
   }
+}
+
+/** Has ld.so look up all functions as the executable starts, so that static_tier/chance.h can make their table read-only. */
+export function bindAtOnce(fd: number) {
+  const dynamic = entriesOf(read(fd, 0, RUNTIME.SEGMENT)).find(e => typeOf(e) === DYNAMIC);
+  if (!dynamic) return;
+  const tags = read(fd, get(dynamic, OFFSET), get(dynamic, SIZE_IN_FILE));
+  const all = Array.from({ length: tags.length / 16 }, (_, n) => tags.subarray(16 * n));
+  const [flags, oldHash, newHash] = [FLAGS, OLD_HASH, NEW_HASH].map(tag => all.find(e => typeOf(e) === tag));
+  if (flags) flags[8] |= BIND_NOW;
+  // There is no room for another tag, and ld.so only reads one of the hash tables.
+  else if (oldHash && newHash) (set(oldHash, 0, FLAGS), set(oldHash, 8, BIND_NOW));
+  writeSync(fd, tags, 0, tags.length, get(dynamic, OFFSET));
 }
 
 /** For when more is appended. */

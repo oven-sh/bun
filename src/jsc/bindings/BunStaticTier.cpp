@@ -451,6 +451,7 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
     program = header;
     argumentCount = argc;
     arguments = argv;
+    protect_relocated();
     choose_layout();
     // Nor would a small heap fill one.
     u64 ownHeap = roundUpToMultipleOf(MAX_SYSTEM_PAGE, HEAP + header.heap_size);

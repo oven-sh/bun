@@ -372,6 +372,7 @@ These make a bug of memory a little harder to use, and cost a few system calls (
   That is made of huge pages, so that time and memory do not depend on it. It has only 8 bits, but what counts against input is its width: a guess hits at best 1 run in 256, or 1 in 512 for each MB that the input and its copies take.
   A store to either gap faults. A load must not, since [hoisted loads](#7-code-generation) may go anywhere in the stack or the heap. A heap that has passed half of its addresses takes its gap back, but only cells that fit into it can use it.
 - The runtime's buffers for text, JSON, paths and reads from pipes are on the _desk_, at any page that the code has left. Put new ones there (`Desk` in `layout.h`).
+- The executable binds its imports as it starts (`bindAtOnce`), and then makes the GOT and the rest of Bun's `src/relocated.lds` read-only.
 - The table of runtime functions is read-only. No page is both writable and executable, and as in AOT, `PR_SET_MDWE` keeps it so from the start (Linux 6.7; children do not inherit it).
 - **Still fixed:** the code, the snapshot, the prebuilt heap, the cards and the allocator's state. All but the code are writable, and hold addresses of code or of the heap.
   So one read at a chosen address reveals the rest, and so much data that it spans the gap needs no address. Nor does what a program writes to a buffer from the build.

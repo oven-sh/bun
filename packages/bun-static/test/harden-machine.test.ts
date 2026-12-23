@@ -148,6 +148,21 @@ describe.concurrent.skipIf(!described.includes("INTERFACE"))("mitigations", () =
       expect(first.some(at => at > RUNTIME.CODE && at < RUNTIME.CARDS)).toBe(true);
     });
 
+  for (const [name, flags] of Object.entries({ ...MODES, sealed: ["--sealed"] }))
+    test("what ld.so has filled in is read-only, " + name, async () => {
+      using cwd = tempDir("bun-static-relocated", { "main.mjs": MAPS });
+      await build(cwd, "main.mjs", ...flags);
+      const [file, maps] = [Buffer.from(await Bun.file(join(cwd, "main")).arrayBuffer()), await mapsOf(cwd)];
+      const word = (at: number) => file.readUIntLE(at, 6);
+      let dynamic = word(32);
+      while (file.readUInt32LE(dynamic) !== 2) dynamic += 56;
+      const tags: Record<number, number> = {};
+      for (let at = word(dynamic + 8); word(at); at += 16) tags[word(at)] = word(at + 8);
+      const { 2: sizeOfRelocations, 3: got, 25: initializers, 26: finalizers } = tags;
+      const addresses = [word(dynamic + 16), got, got + 16 + sizeOfRelocations / 3, initializers, finalizers];
+      expect(addresses.map(at => maps.find(m => m.to > at)!.rights)).toEqual(addresses.map(() => "r--"));
+    });
+
   for (const [name, flags] of Object.entries(MODES))
     test.skipIf(isASAN || !Bun.which("cc"))("memory cannot become executable, as in AOT, " + name, async () => {
       using cwd = tempDir("bun-static-mdwe", {

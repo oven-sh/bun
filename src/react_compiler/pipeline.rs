@@ -28,8 +28,8 @@ use crate::hir::environment::{Environment, OutputMode};
 use crate::hir::environment_config::EnvironmentConfig;
 
 use crate::codegen::{self, Codegen, CodegenFunction, OutlinedFunction};
-use crate::collections::IndexMap;
-use crate::hir::{StoreStr, VariableBinding};
+use crate::collections::{IdBitSet, IndexMap};
+use crate::hir::{IdentifierId, StoreStr, VariableBinding};
 use crate::imports::ProgramContext;
 use crate::lowering::{self, FunctionNode};
 use crate::program::Host;
@@ -368,8 +368,8 @@ fn run_hir_passes(
     env: &mut Environment,
     context: &mut ProgramContext,
 ) -> Result<(crate::hir::reactive::ReactiveFunction, HashSet<String>), CompilerError> {
-    run_analysis_passes(hir, env, context, None)?;
-    run_reactive_scope_passes(hir, env, context)
+    let reactive_by_throw = run_analysis_passes(hir, env, context, None)?;
+    run_reactive_scope_passes(hir, env, context, &reactive_by_throw)
 }
 
 /// Whether [`run_reactive_scope_passes`] is to follow, by what is known of the function when all
@@ -384,7 +384,7 @@ pub(crate) fn run_analysis_passes(
     env: &mut Environment,
     context: &mut ProgramContext,
     is_followed: Option<IsFollowed<'_>>,
-) -> Result<(), CompilerError> {
+) -> Result<IdBitSet<IdentifierId>, CompilerError> {
     pass!(
         env,
         "PruneMaybeThrows",
@@ -582,8 +582,9 @@ pub(crate) fn run_analysis_passes(
         env.config.validate_exhaustive_effect_dependencies.is_some() || is_followed(hir, env)
     });
 
+    let mut reactive_by_throw = IdBitSet::new();
     if is_reactivity_used {
-        pass!(
+        reactive_by_throw = pass!(
             env,
             "InferReactivePlaces",
             crate::inference::infer_reactive_places(hir, env)
@@ -615,7 +616,7 @@ pub(crate) fn run_analysis_passes(
         ));
     }
 
-    Ok(())
+    Ok(reactive_by_throw)
 }
 
 /// The passes from the inference of reactive scopes to the last validation, which is of the
@@ -624,6 +625,7 @@ pub(crate) fn run_reactive_scope_passes(
     hir: &mut crate::hir::HirFunction,
     env: &mut Environment,
     context: &mut ProgramContext,
+    reactive_by_throw: &IdBitSet<IdentifierId>,
 ) -> Result<(crate::hir::reactive::ReactiveFunction, HashSet<String>), CompilerError> {
     if env.enable_memoization() {
         pass!(
@@ -716,7 +718,7 @@ pub(crate) fn run_reactive_scope_passes(
     pass!(
         env,
         "PropagateScopeDependenciesHIR",
-        crate::inference::propagate_scope_dependencies_hir(hir, env)
+        crate::inference::propagate_scope_dependencies_hir(hir, env, reactive_by_throw)
     )?;
 
     let mut reactive_fn = pass!(

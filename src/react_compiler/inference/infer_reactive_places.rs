@@ -14,13 +14,15 @@
 //! 4. Mutation with reactive operands
 //! 5. Conditional assignment based on reactive control flow
 
+use crate::collections::IdBitSet;
 use crate::diagnostics::CompilerDiagnostic;
 use crate::hir::dominator::post_dominator_frontiers;
-use crate::hir::environment::Environment;
+use crate::hir::environment::{Environment, OutputMode};
 use crate::hir::object_shape::HookKind;
 use crate::hir::visitors;
 use crate::hir::{
-    BlockId, Effect, FunctionId, HirFunction, IdentifierId, InstructionValue, Place, Terminal, Type,
+    BasicBlock, BlockId, Effect, FunctionId, HirFunction, IdentifierId, InstructionKind,
+    InstructionValue, Place, Terminal, Type,
 };
 
 use crate::utils::DisjointSet;
@@ -34,10 +36,11 @@ use crate::inference::infer_reactive_scope_variables::find_disjoint_mutable_valu
 /// Infer which places in a function are reactive.
 ///
 /// Corresponds to TS `inferReactivePlaces(fn: HIRFunction): void`.
+/// Returns the identifiers that are reactive only by what a `try` block may throw.
 pub(crate) fn infer_reactive_places(
     func: &mut HirFunction,
     env: &mut Environment,
-) -> Result<(), CompilerDiagnostic> {
+) -> Result<IdBitSet<IdentifierId>, CompilerDiagnostic> {
     let aliased_identifiers = find_disjoint_mutable_values(func, env);
     let identifier_count = env.identifiers.len();
     let mut reactive_map = ReactivityMap::new(aliased_identifiers, identifier_count);
@@ -81,13 +84,36 @@ pub(crate) fn infer_reactive_places(
         control_tests.of_block[block_id.0 as usize] = (start, tests.len() as u32);
     }
 
+    // Not in upstream, which caches `ok` of `try { f(prop); ok = 1 } catch { ok = 0 }` forever. Each instruction of a `try`
+    // branches to the handler, and that also hides the tests around it. The linter reports what upstream does.
+    let may_throw = |block: &BasicBlock| {
+        matches!(
+            block.terminal,
+            Terminal::MaybeThrow {
+                handler: Some(_),
+                ..
+            }
+        )
+    };
+    let follows_throws =
+        env.output_mode != OutputMode::Lint && func.body.blocks.values().any(may_throw);
+    // Upstream's result. Throws are followed from there.
+    let mut without_throws: Option<Vec<bool>> = None;
+    // The blocks where it can differ between renders whether they throw, and those that these control.
+    let mut reactive_throws = IdBitSet::<BlockId>::new();
+    let is_controlled_by = |blocks: &IdBitSet<BlockId>, block_id: BlockId| {
+        (frontiers.get(block_id).into_iter().flatten()).any(|&it| blocks.contains(it))
+    };
+
     // Fixpoint iteration — compute reactive set
     let mut is_settled = false;
     loop {
         reactive_map.start_round();
         stable_sidemap.start_round();
         for (block_id, block) in &func.body.blocks {
-            let has_reactive_control = control_tests.any_is_reactive(*block_id, &mut reactive_map);
+            let depends_on_throw = is_controlled_by(&reactive_throws, *block_id);
+            let has_reactive_control =
+                depends_on_throw || control_tests.any_is_reactive(*block_id, &mut reactive_map);
 
             // Process phi nodes
             for phi in &block.phis {
@@ -105,7 +131,9 @@ pub(crate) fn infer_reactive_places(
                     reactive_map.mark_reactive(phi.place.identifier);
                 } else {
                     for (pred, _operand) in &phi.operands {
-                        if control_tests.any_is_reactive(*pred, &mut reactive_map) {
+                        if reactive_throws.contains(*pred)
+                            || control_tests.any_is_reactive(*pred, &mut reactive_map)
+                        {
                             reactive_map.mark_reactive(phi.place.identifier);
                             break;
                         }
@@ -114,6 +142,7 @@ pub(crate) fn infer_reactive_places(
             }
 
             // Process instructions
+            let mut is_block_reactive = has_reactive_control;
             for instr_id in &block.instructions {
                 let instr = &func.instructions[instr_id.0 as usize];
 
@@ -154,8 +183,15 @@ pub(crate) fn infer_reactive_places(
                             has_reactive_input = true;
                         }
                     }
+                    InstructionValue::StoreLocal { lvalue, .. }
+                    | InstructionValue::StoreContext { lvalue, .. }
+                        if lvalue.kind == InstructionKind::Catch =>
+                    {
+                        has_reactive_input |= depends_on_throw;
+                    }
                     _ => {}
                 }
+                is_block_reactive |= has_reactive_input;
 
                 if has_reactive_input {
                     // Mark lvalues reactive (unless stable)
@@ -197,26 +233,44 @@ pub(crate) fn infer_reactive_places(
                     }
                 }
             }
+
+            if without_throws.is_some()
+                && (depends_on_throw || (may_throw(block) && is_block_reactive))
+                && !reactive_throws.contains(*block_id)
+            {
+                reactive_throws.insert(*block_id);
+                reactive_map.has_changes = true;
+                reactive_map.has_changed_what_was_read = true;
+            }
         }
 
         let had_changes = reactive_map.snapshot();
         debug_assert!(!is_settled || !had_changes && stable_sidemap.changed == Changed::Nothing);
-        if !had_changes || is_settled {
-            break;
-        }
+        let was_settled = !had_changes || is_settled;
         // A round that has changed nothing after it had read it reads the same again, and so
         // writes the same again.
         is_settled = !reactive_map.has_changed_what_was_read
             && stable_sidemap.changed != Changed::WhatWasRead;
-        if is_settled && !cfg!(debug_assertions) {
-            break;
+        if was_settled || (is_settled && !cfg!(debug_assertions)) {
+            if !follows_throws || without_throws.is_some() {
+                break;
+            }
+            without_throws = Some(reactive_map.reactive_ids());
+            is_settled = false;
         }
     }
 
     // Now apply reactive flags by replaying the traversal pattern.
-    apply_reactive_flags_replay(func, env, &reactive_map.reactive_ids(), &stable_sidemap);
+    let reactive_ids = reactive_map.reactive_ids();
+    apply_reactive_flags_replay(func, env, &reactive_ids, &stable_sidemap);
 
-    Ok(())
+    let mut reactive_by_throw = IdBitSet::new();
+    for (id, was_reactive) in without_throws.into_iter().flatten().enumerate() {
+        if reactive_ids[id] && !was_reactive {
+            reactive_by_throw.insert(IdentifierId(id as u32));
+        }
+    }
+    Ok(reactive_by_throw)
 }
 
 // =============================================================================

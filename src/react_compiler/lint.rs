@@ -168,13 +168,13 @@ fn run(
         true => None,
         false => Some(&is_followed),
     };
-    pipeline::run_analysis_passes(&mut hir, env, context, is_followed)?;
+    let reactive_by_throw = pipeline::run_analysis_passes(&mut hir, env, context, is_followed)?;
     if late_passes.run(&hir, env) {
         debug_assert!(
             was_followed.get(),
             "an error was recorded after the question"
         );
-        pipeline::run_reactive_scope_passes(&mut hir, env, context)?;
+        pipeline::run_reactive_scope_passes(&mut hir, env, context, &reactive_by_throw)?;
     }
     match env.has_errors() {
         true => Err(env.take_errors()),

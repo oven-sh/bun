@@ -39,6 +39,7 @@ use crate::optimization::dead_code_elimination::find_semantic_only_caught_instru
 pub(crate) fn propagate_scope_dependencies_hir(
     func: &mut HirFunction,
     env: &mut Environment,
+    reactive_by_throw: &IdBitSet<IdentifierId>,
 ) -> Result<(), CompilerDiagnostic> {
     let used_outside_declaring_scope = find_temporaries_used_outside_declaring_scope(func, env)?;
     let temporaries = collect_temporaries_sidemap(func, env, &used_outside_declaring_scope);
@@ -49,8 +50,13 @@ pub(crate) fn propagate_scope_dependencies_hir(
         hoistable_objects,
     } = collect_optional_chain_sidemap(func, env);
 
-    let (working, registry) =
-        collect_hoistable_and_propagate(func, env, &temporaries, &hoistable_objects);
+    let (working, registry) = collect_hoistable_and_propagate(
+        func,
+        env,
+        &temporaries,
+        &hoistable_objects,
+        reactive_by_throw,
+    );
     let hoistable_property_loads = {
         // Convert to scope-keyed map
         let mut keyed: IdMap<ScopeId, &NodeSet> = IdMap::new();
@@ -1241,6 +1247,7 @@ fn get_assumed_invoked_functions_impl(
 fn collect_non_nulls_in_blocks(
     func: &HirFunction,
     env: &Environment,
+    reactive_by_throw: &IdBitSet<IdentifierId>,
     ctx: &CollectHoistableContext,
     registry: &mut PropertyPathRegistry,
 ) -> IdMap<BlockId, BlockInfo> {
@@ -1315,20 +1322,24 @@ fn collect_non_nulls_in_blocks(
                 if ctx.assumed_invoked_fns.contains(&lowered_func.func) {
                     let inner_func = &env.functions[lowered_func.func.0 as usize];
                     // Build nested fn immutable context
-                    let nested_fn_immutable_context: HashSet<IdentifierId> =
-                        if ctx.nested_fn_immutable_context.is_some() {
-                            // Already in a nested fn context, use existing
-                            ctx.nested_fn_immutable_context.unwrap().clone()
-                        } else {
-                            inner_func
-                                .context
-                                .iter()
-                                .filter(|place| {
-                                    is_immutable_at_instr(place.identifier, instr.id, env, ctx)
-                                })
-                                .map(|place| place.identifier)
-                                .collect()
-                        };
+                    let nested_fn_immutable_context: HashSet<IdentifierId> = if ctx
+                        .nested_fn_immutable_context
+                        .is_some()
+                    {
+                        // Already in a nested fn context, use existing
+                        ctx.nested_fn_immutable_context.unwrap().clone()
+                    } else {
+                        inner_func
+                            .context
+                            .iter()
+                            .filter(|place| {
+                                // Render must not read the `error.message` of a callback: it is null unless something threw.
+                                !reactive_by_throw.contains(place.identifier)
+                                    && is_immutable_at_instr(place.identifier, instr.id, env, ctx)
+                            })
+                            .map(|place| place.identifier)
+                            .collect()
+                    };
                     let inner_assumed = get_assumed_invoked_functions(inner_func, env);
                     let inner_ctx = CollectHoistableContext {
                         temporaries: ctx.temporaries,
@@ -1337,8 +1348,13 @@ fn collect_non_nulls_in_blocks(
                         nested_fn_immutable_context: Some(&nested_fn_immutable_context),
                         assumed_invoked_fns: &inner_assumed,
                     };
-                    let inner_nodes =
-                        collect_non_nulls_in_blocks(inner_func, env, &inner_ctx, registry);
+                    let inner_nodes = collect_non_nulls_in_blocks(
+                        inner_func,
+                        env,
+                        reactive_by_throw,
+                        &inner_ctx,
+                        registry,
+                    );
                     // Propagate non-null from inner function
                     let inner_working = propagate_non_null(inner_func, &inner_nodes, registry);
                     // Get hoistables from inner function's entry block (after propagation)
@@ -1558,6 +1574,7 @@ fn collect_hoistable_and_propagate(
     env: &Environment,
     temporaries: &IdMap<IdentifierId, ReactiveScopeDependency>,
     hoistable_from_optionals: &IdMap<BlockId, ReactiveScopeDependency>,
+    reactive_by_throw: &IdBitSet<IdentifierId>,
 ) -> (IdMap<BlockId, NodeSet>, PropertyPathRegistry) {
     let mut registry = PropertyPathRegistry::new();
     let assumed_invoked_fns = get_assumed_invoked_functions(func, env);
@@ -1584,7 +1601,7 @@ fn collect_hoistable_and_propagate(
         assumed_invoked_fns: &assumed_invoked_fns,
     };
 
-    let nodes = collect_non_nulls_in_blocks(func, env, &ctx, &mut registry);
+    let nodes = collect_non_nulls_in_blocks(func, env, reactive_by_throw, &ctx, &mut registry);
     let working = propagate_non_null(func, &nodes, &mut registry);
 
     (working, registry)

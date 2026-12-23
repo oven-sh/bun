@@ -689,10 +689,10 @@ impl OptionsError {
                 error,
             } => format!(
                 "SyntaxError: Error while loading rule 'markdown/{rule}': Invalid regular expression: /{pattern}/{flags}: {}",
-                error.reason()
+                error.reason
             )
             .into_bytes(),
-            OptionsError::Selector(error) => error.message().to_vec(),
+            OptionsError::Selector(error) => error.message(),
         }
     }
 }

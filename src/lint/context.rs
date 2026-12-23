@@ -204,8 +204,8 @@ impl RuleError {
             .into_bytes(),
             // Where the run ends, "error:" is printed in place of a plain `Error:`.
             RuleError::Selector(error) => match tool {
-                Tool::Eslint => error.message().to_vec(),
-                Tool::Oxlint => [b"Error: ", error.message()].concat(),
+                Tool::Eslint => error.message(),
+                Tool::Oxlint => [&b"Error: "[..], &error.message()].concat(),
             },
             RuleError::Js(printed) => printed.clone(),
         }

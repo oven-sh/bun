@@ -1,2 +1,0 @@
-[bun_lint]
-"message_matched:src/lint/linter/config/rust_regex.rs" = 1

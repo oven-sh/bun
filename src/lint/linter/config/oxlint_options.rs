@@ -550,10 +550,9 @@ pub enum SerdeError {
     InvalidFunctionName {
         custom: Vec<u8>,
         name: Vec<u8>,
-        why: Vec<u8>,
+        why: Box<rust_regex::SyntaxError>,
     },
-    /// [`rust_regex::syntax_error`]
-    InvalidRegex(Vec<u8>),
+    InvalidRegex(Box<rust_regex::SyntaxError>),
 
     // A rule's options as a whole
     TakesNoOptions,
@@ -584,8 +583,7 @@ pub enum SerdeError {
     // The rest of the config file
     UnknownPlugin(Vec<u8>),
     InvalidGlobal,
-    /// [`shape::glob_error`]
-    InvalidGlob(Vec<u8>),
+    InvalidGlob(shape::InvalidGlob),
     UnknownSeverityName(Vec<u8>),
     UnknownSeverityNumber(f64),
     NotASeverity(Json),
@@ -923,7 +921,7 @@ fn check(ty: &Type, value: &Json) -> Checked {
         }
         (Type::Regex(prefix, suffix), Json::String(pattern_text)) => {
             let pattern = [&prefix[..], pattern_text, suffix].concat();
-            let why = rust_regex::syntax_error(&pattern);
+            let why = rust_regex::syntax_error(&pattern).map(Box::new);
             why.map(SerdeError::InvalidRegex).map_or(Ok(()), Err)
         }
         (Type::Words(words, text), Json::String(word)) => match words.contains(&&word[..]) {
@@ -999,7 +997,7 @@ fn check(ty: &Type, value: &Json) -> Checked {
         }
         (Type::FunctionNames(text), Json::Array(items)) => (items.iter().filter_map(Json::as_str))
             .try_for_each(|name| {
-                let why = rust_regex::syntax_error(&pattern_of_function_name(name));
+                let why = rust_regex::syntax_error(&pattern_of_function_name(name)).map(Box::new);
                 why.map_or(Ok(()), |why| {
                     let (custom, name) = (text.clone(), name.to_vec());
                     Err(SerdeError::InvalidFunctionName { custom, name, why })
@@ -1068,7 +1066,7 @@ fn check_no_unused_vars(option: &Json) -> Checked {
             (None, _) => {}
             (Some(value), []) => {
                 if let Some(why) = value.as_str().and_then(rust_regex::syntax_error) {
-                    return invalid_option(name, SerdeError::InvalidRegex(why));
+                    return invalid_option(name, SerdeError::InvalidRegex(Box::new(why)));
                 }
             }
             (Some(value), known) => word(name, value, known, takes_booleans)?,

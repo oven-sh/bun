@@ -120,23 +120,37 @@ fn known_keys(
     Err(unknown(key.clone(), known))
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct InvalidGlob {
+    glob: Box<[u8]>,
+    unclosed: Unclosed,
+}
+
+impl InvalidGlob {
+    pub fn message(&self) -> Vec<u8> {
+        let (glob, Unclosed { kind, at }) = (&self.glob[..], self.unclosed);
+        let (what, open, close) = match kind {
+            UnclosedKind::Class => ("character class", '[', ']'),
+            UnclosedKind::Braces => ("brace expansion", '{', '}'),
+            UnclosedKind::Escape => {
+                let why = format!(
+                    "`: trailing backslash at byte {at} has no character to escape (to match a literal '\\', use '\\\\')"
+                );
+                return [b"Invalid glob pattern `", glob, why.as_bytes()].concat();
+            }
+        };
+        let why = format!(
+            "`: unclosed {what} at byte {at}; missing '{close}' (to match a literal '{open}', escape it as '\\{open}' or '[{open}]')"
+        );
+        [b"Invalid glob pattern `", glob, why.as_bytes()].concat()
+    }
+}
+
 /// The error that oxlint and oxfmt give for the pattern `glob`. `None` if they accept it.
-pub fn glob_error(glob: &[u8]) -> Option<Vec<u8>> {
-    let Unclosed { kind, at } = unclosed(glob)?;
-    let (what, open, close) = match kind {
-        UnclosedKind::Class => ("character class", '[', ']'),
-        UnclosedKind::Braces => ("brace expansion", '{', '}'),
-        UnclosedKind::Escape => {
-            let why = format!(
-                "`: trailing backslash at byte {at} has no character to escape (to match a literal '\\', use '\\\\')"
-            );
-            return Some([b"Invalid glob pattern `", glob, why.as_bytes()].concat());
-        }
-    };
-    let why = format!(
-        "`: unclosed {what} at byte {at}; missing '{close}' (to match a literal '{open}', escape it as '\\{open}' or '[{open}]')"
-    );
-    Some([b"Invalid glob pattern `", glob, why.as_bytes()].concat())
+pub fn glob_error(glob: &[u8]) -> Option<InvalidGlob> {
+    let unclosed = unclosed(glob)?;
+    let glob = glob.into();
+    Some(InvalidGlob { glob, unclosed })
 }
 
 /// Checks a value that both a file and an override can have.

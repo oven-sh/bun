@@ -52,7 +52,7 @@ pub use fixer::{
     is_redeclaration, verify_and_fix,
 };
 pub use globals::{CommentGlobal, GlobalVariable};
-pub use json_v8::parse as json_parse;
+pub use json_v8::{Error as JsonParseError, parse as json_parse};
 pub use levn::parse_object as parse_levn_object;
 pub use levn::parse_rules as parse_levn_rules;
 pub use message::{
@@ -1662,7 +1662,7 @@ impl<'c, 'a, S: RuleSet> Inline<'_, 'c, 'a, S> {
         let rules = match comment::parse_json_like_config(self.file.slice_of_comment(comment.value))
         {
             Ok(rules) => rules,
-            Err(message) => return self.fatal(comment, message),
+            Err(error) => return self.fatal(comment, error.message()),
         };
         let eslint_8 = self.config.language.eslint_8.as_deref();
         for (id, value) in rules {

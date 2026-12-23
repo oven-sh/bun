@@ -1896,7 +1896,8 @@ impl<'l> Loader<'l> {
                     )
                 })?;
                 let for_oxlint = || {
-                    json_for_oxlint(path, &text).map_err(|why| {
+                    json_for_oxlint(&text).map_err(|why| {
+                        let why = why.message(path);
                         Fatal([b"Cannot use the configuration file ", path, b":\n", &why].concat())
                     })
                 };

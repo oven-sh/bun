@@ -124,6 +124,10 @@ impl Dialect {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("The file is too large or nested too deeply.")]
+struct TooLarge;
+
 pub struct Markdown;
 
 impl bun_lint::languages::Language for Markdown {
@@ -151,7 +155,7 @@ impl bun_lint::languages::Language for Markdown {
         // Any text is valid Markdown, so the parser's size and depth limits are the only way to fail.
         let Some(mdast) = Mdast::parse(text, dialect.unwrap_or_default()) else {
             return Err(vec![SyntaxError {
-                message: b"The file is too large or nested too deeply.".to_vec(),
+                reason: Box::new(TooLarge),
                 line: 1,
                 column: 1,
             }]);

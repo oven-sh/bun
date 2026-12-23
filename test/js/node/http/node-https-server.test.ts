@@ -732,7 +732,7 @@ describe("https.createServer forwards every TLS server option", () => {
   });
 });
 
-// Node needs the listener, so it answers only where it gets called. Here the server has always answered.
+// Node needs the listener, so it answers only where it gets called. Here a server whose event has no listener at all has always answered.
 describe.concurrent.each([
   ["http", "connection"],
   ["https", "connection"],
@@ -810,6 +810,580 @@ test.concurrent.each(["http", "https"])("an %s server answers after a prepended 
     stderr: "",
     exitCode: 0,
   });
+});
+
+// Both give the server an emit that is not EventEmitter.prototype.emit. It answers all the same.
+test.concurrent.each([
+  ["http", "connection", "events.captureRejections"],
+  ["http", "connection", "a wrapper of server.emit"],
+  ["https", "secureConnection", "events.captureRejections"],
+  ["https", "secureConnection", "a wrapper of server.emit"],
+])("an %s server without a '%s' listener answers under %s", async (protocol, event, under) => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `if (${under === "events.captureRejections"}) require("node:events").captureRejections = true;
+      const module = require("node:${protocol}");
+      const server = module.createServer(${protocol === "https" ? JSON.stringify(validCert) : "{}"}, (req, res) => res.end("ok"));
+      if (${under !== "events.captureRejections"}) {
+        const emit = server.emit;
+        server.emit = function () { return emit.apply(this, arguments); };
+      }
+      server.removeAllListeners("${event}");
+      server.listen(0, "127.0.0.1", () => {
+        module.get({ port: server.address().port, host: "127.0.0.1", rejectUnauthorized: false, agent: false }, res => {
+          res.on("data", chunk => console.log(String(chunk))).on("end", () => server.close());
+        });
+      });`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+});
+
+// The listener lists the connection, and then reads server.timeout. Bun: uWS parses the connection all the same, as it always has.
+test.concurrent.each(["http", "https"])(
+  "an %s server answers when its own listener throws part of the way",
+  async protocol => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const module = require("node:${protocol}");
+      process.on("uncaughtException", err => console.log(err.message));
+      const server = module.createServer(${protocol === "https" ? JSON.stringify(validCert) : "{}"}, (req, res) => res.end("ok"));
+      let reads = 0;
+      Object.defineProperty(server, "timeout", { get() { throw new Error("timeout read " + ++reads); } });
+      server.listen(0, "127.0.0.1", () => {
+        module.get({ port: server.address().port, host: "127.0.0.1", rejectUnauthorized: false, agent: false }, res => {
+          res.on("data", chunk => console.log(String(chunk))).on("end", () => server.close());
+        });
+      });`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "timeout read 1\nok\n", stderr: "", exitCode: 0 });
+  },
+);
+
+// As in Node, the server's own listener attaches the parser. A program that put another listener in its place has the socket to itself
+// until it calls the saved one. The expectations are Node v26.12.1's, but where a comment says "Bun".
+describe.concurrent.each([
+  ["http", "connection"],
+  ["https", "secureConnection"],
+] as const)("an %s server whose '%s' listener a program replaced", (protocol, event) => {
+  const prefix = "PROXY TCP4 203.0.113.7 198.51.100.1 51234 443\r\n";
+  const get = (path: string, close = true) =>
+    `GET ${path} HTTP/1.1\r\nHost: x\r\n${close ? "Connection: close\r\n" : ""}\r\n`;
+  type Hand = (socket: net.Socket) => void;
+
+  function createServer(seen: string[]) {
+    const onRequest: http.RequestListener = (req, res) => {
+      seen.push(`${req.method} ${req.url}`);
+      let body = "";
+      req.on("data", chunk => (body += chunk)).on("end", () => res.end(`<${req.url}${body && " " + body}>`));
+    };
+    return protocol === "http" ? http.createServer(onRequest) : https.createServer(validCert, onRequest);
+  }
+
+  // A server with `replacement` in the place of its own listener, the requests that its handler gets, and what calls the saved listener.
+  function replaceListener(replacement: (socket: net.Socket, hand: Hand) => void) {
+    const seen: string[] = [];
+    const server = createServer(seen);
+    const saved = server.listeners(event);
+    server.removeAllListeners(event);
+    const hand: Hand = socket => saved.forEach(listener => listener.call(server, socket));
+    server.on(event, (socket: net.Socket) => replacement(socket, hand));
+    return { server, seen, hand };
+  }
+
+  const connect = (port: number) =>
+    protocol === "http"
+      ? net.connect(port, "127.0.0.1")
+      : tls.connect({ port, host: "127.0.0.1", rejectUnauthorized: false });
+
+  // Writes each text and awaits each function in between. Resolves at the close with the status codes and the bodies that arrived.
+  function exchange(port: number, steps: (string | ((client: net.Socket) => unknown))[], end = false) {
+    const { promise, resolve } = Promise.withResolvers<string>();
+    const client = connect(port);
+    let received = "";
+    client.on("data", chunk => (received += chunk.toString("latin1")));
+    client.on("error", () => {});
+    client.on("close", () => {
+      const parts = [...received.matchAll(/HTTP\/1\.1 (\d+)|<[^>]*>/g)];
+      resolve(parts.map(part => part[1] ?? part[0]).join(" "));
+    });
+    client.once(protocol === "http" ? "connect" : "secureConnect", async () => {
+      for (const step of steps) {
+        if (typeof step === "function") await step(client);
+        else client.write(step);
+      }
+      if (end) client.end();
+    });
+    return promise;
+  }
+
+  test.each(["data", "readable"] as const)(
+    "a '%s' reader takes a prefix off the socket before the parser reads it",
+    async reader => {
+      let handed = Promise.withResolvers<void>();
+      // Like a PROXY protocol gate: a connection that doesn't start with the prefix is destroyed.
+      const { server, seen } = replaceListener((socket, hand) => {
+        const take = (head: Buffer) => {
+          const text = head.toString("latin1");
+          if (!text.startsWith("PROXY ")) return void socket.destroy();
+          socket.unshift(head.subarray(text.indexOf("\r\n") + 2));
+          hand(socket);
+          handed.resolve();
+        };
+        if (reader === "readable") return void socket.once("readable", () => take(socket.read()));
+        socket.once("data", chunk => {
+          socket.pause();
+          take(chunk);
+          socket.resume();
+        });
+      });
+      const port = await listen(server);
+
+      const answers = [await exchange(port, [prefix + get("/a")]), await exchange(port, [get("/b")])];
+      // The request arrives when the saved listener has the socket.
+      handed = Promise.withResolvers<void>();
+      answers.push(await exchange(port, [prefix, () => handed.promise, get("/c")]));
+      answers.push(await exchange(port, [prefix + get("/d", false), client => once(client, "data"), get("/e")]));
+      answers.push(await exchange(port, [prefix + get("/f", false) + get("/g")]));
+      const post = "POST /h HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nConnection: close\r\n\r\nHELLO";
+      answers.push(await exchange(port, [prefix + post]));
+      expect(answers).toEqual(["200 </a>", "", "200 </c>", "200 </d> 200 </e>", "200 </f> 200 </g>", "200 </h HELLO>"]);
+      expect(seen).toEqual(["GET /a", "GET /c", "GET /d", "GET /e", "GET /f", "GET /g", "POST /h"]);
+      await once(server.close(), "close");
+    },
+  );
+
+  test("gets no parser while the saved listener is not called", async () => {
+    let read = "";
+    const { server, seen } = replaceListener(socket => {
+      socket.on("data", chunk => (read += chunk));
+      socket.on("end", () => socket.end());
+    });
+    const port = await listen(server);
+    expect(await exchange(port, [get("/a", false)], true)).toBe("");
+    expect({ read, seen }).toEqual({ read: get("/a", false), seen: [] });
+    await once(server.close(), "close");
+  });
+
+  test.each(["at once", "in a tick", "in an immediate", "behind a promise"])(
+    "answers when the saved listener is called %s",
+    async when => {
+      const { server, seen } = replaceListener((socket, hand) => {
+        if (when === "at once") hand(socket);
+        else if (when === "in a tick") process.nextTick(hand, socket);
+        else if (when === "in an immediate") setImmediate(hand, socket);
+        else void Promise.resolve(socket).then(hand);
+      });
+      const parsers: string[] = [];
+      server.on("request", req => parsers.push(typeof (req.socket as any).parser.execute));
+      const port = await listen(server);
+      expect(await exchange(port, [get("/a")])).toBe("200 </a>");
+      expect(seen).toEqual(["GET /a"]);
+      // Bun: the native parser has the connection if the saved listener is called inside the event. Any later call gets Node's parser.
+      expect(parsers).toEqual([when === "at once" ? "undefined" : "function"]);
+      await once(server.close(), "close");
+    },
+  );
+
+  // Bun: so it is for https too, where Node's handler runs twice.
+  test("a second call of the saved listener adds no second parser", async () => {
+    const { server, seen } = replaceListener((socket, hand) => {
+      setImmediate(() => {
+        hand(socket);
+        hand(socket);
+      });
+    });
+    const port = await listen(server);
+    expect(await exchange(port, [get("/a")])).toBe("200 </a>");
+    expect(seen).toEqual(["GET /a"]);
+    await once(server.close(), "close");
+  });
+
+  test.each([
+    ["inside the event", false],
+    ["inside the event", true],
+    ["later", false],
+    ["later", true],
+  ] as const)("another server that gets the socket %s answers (listening: %p)", async (when, listening) => {
+    const otherSeen: string[] = [];
+    const other = createServer(otherSeen);
+    if (listening) await listen(other);
+    const { server, seen } = replaceListener(socket => {
+      if (when === "later") setImmediate(() => other.emit(event, socket));
+      else other.emit(event, socket);
+    });
+    const port = await listen(server);
+    expect(await exchange(port, [get("/a")])).toBe("200 </a>");
+    expect({ seen, otherSeen }).toEqual({ seen: [], otherSeen: ["GET /a"] });
+    if (listening) await once(other.close(), "close");
+    await once(server.close(), "close");
+  });
+
+  test("a socket without a parser has no timeout, and no sweep of the server closes it", async () => {
+    const held = Promise.withResolvers<net.Socket>();
+    const state: Record<string, unknown> = {};
+    const { server, hand } = replaceListener(socket => {
+      state.parser = (socket as any).parser ?? null;
+      state.timeout = socket.timeout ?? 0;
+      state.timeoutListeners = socket.listenerCount("timeout");
+      held.resolve(socket);
+    });
+    server.timeout = 60_000;
+    const port = await listen(server);
+    const answer = exchange(port, [get("/a")]);
+    const socket = await held.promise;
+    const counted = Promise.withResolvers<number>();
+    server.getConnections((_, count) => counted.resolve(count));
+    state.connections = await counted.promise;
+    server.closeIdleConnections();
+    server.closeAllConnections();
+    state.destroyed = socket.destroyed;
+    expect(state).toEqual({ parser: null, timeout: 0, timeoutListeners: 0, connections: 1, destroyed: false });
+
+    hand(socket);
+    expect(await answer).toBe("200 </a>");
+    await once(server.close(), "close");
+  });
+
+  test("the parser reads below an encoding that the listener set", async () => {
+    const handed = Promise.withResolvers<void>();
+    const { server } = replaceListener((socket, hand) => {
+      socket.setEncoding("utf8");
+      // The first read is the line of the gate alone.
+      socket.once("data", () => {
+        socket.pause();
+        hand(socket);
+        socket.resume();
+        handed.resolve();
+      });
+    });
+    const bodies: string[] = [];
+    server.on("request", req => {
+      const chunks: Buffer[] = [];
+      req.on("data", chunk => chunks.push(chunk)).on("end", () => bodies.push(Buffer.concat(chunks).toString("hex")));
+    });
+    const port = await listen(server);
+    // No UTF-8: a decoder would make three bytes of each of the first two.
+    const body = Buffer.from([0xff, 0xfe, 0x41]);
+    const head = `POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n`;
+    const answer = await exchange(port, [prefix, () => handed.promise, head, client => void client.write(body)]);
+    expect({ status: answer.split(" ")[0], bodies }).toEqual({ status: "200", bodies: ["fffe41"] });
+    await once(server.close(), "close");
+  });
+
+  // Bun: the connection fails. Node's parser fails an assertion, which ends the process.
+  test("a string that the socket decoded before the parser had it is no input for the parser", async () => {
+    const { server, seen } = replaceListener((socket, hand) => {
+      socket.setEncoding("utf8");
+      socket.once("readable", () => hand(socket));
+    });
+    const errors: string[] = [];
+    server.on("clientError", (error: NodeJS.ErrnoException, socket) => {
+      errors.push(error.code!);
+      socket.destroy();
+    });
+    const port = await listen(server);
+    expect(await exchange(port, [get("/a")])).toBe("");
+    expect({ errors, seen }).toEqual({ errors: ["ERR_HTTP_SOCKET_ENCODING"], seen: [] });
+    await once(server.close(), "close");
+  });
+
+  test("answers when server.emit holds the event back", async () => {
+    const seen: string[] = [];
+    const server = createServer(seen);
+    const emit = server.emit;
+    server.emit = function (this: http.Server, name: string, ...args: unknown[]) {
+      if (name !== event) return emit.call(this, name, ...args);
+      setImmediate(() => emit.call(this, name, ...args));
+      return true;
+    } as typeof server.emit;
+    const parsers: string[] = [];
+    server.on("request", req => parsers.push(typeof (req.socket as any).parser.execute));
+    const port = await listen(server);
+    expect(await exchange(port, [get("/a")])).toBe("200 </a>");
+    expect(seen).toEqual(["GET /a"]);
+    // Bun: Node's parser, as for every call of the server's listener that comes later than the event.
+    expect(parsers).toEqual(["function"]);
+    await once(server.close(), "close");
+  });
+
+  test("a listener ahead of the server's own gets the socket without a parser", async () => {
+    const seen: string[] = [];
+    const server = createServer(seen);
+    const state: Record<string, unknown> = { read: 0 };
+    server.prependListener(event, (socket: net.Socket) => {
+      state.parser = (socket as any).parser ?? null;
+      try {
+        socket.setEncoding("latin1");
+        state.setEncoding = "ok";
+      } catch (error) {
+        state.setEncoding = (error as NodeJS.ErrnoException).code;
+      }
+      socket.on("data", chunk => (state.read = (state.read as number) + chunk.length));
+    });
+    const port = await listen(server);
+    expect(await exchange(port, [get("/a")])).toBe("200 </a>");
+    expect(seen).toEqual(["GET /a"]);
+    // Bun: such a reader has always got the reads of a plain connection. In Node the parser alone gets them, as on a TLSSocket here.
+    expect(state).toEqual({ parser: null, setEncoding: "ok", read: protocol === "http" ? get("/a").length : 0 });
+    await once(server.close(), "close");
+  });
+});
+
+test.concurrent.each([
+  ["http", "connection"],
+  ["https", "secureConnection"],
+])(
+  "an %s server leaves the connection alone when the listener in the place of its own throws",
+  async (protocol, event) => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const module = require("node:${protocol}");
+      process.on("uncaughtException", err => console.log(err.message));
+      const server = module.createServer(${protocol === "https" ? JSON.stringify(validCert) : "{}"}, (req, res) => res.end("ok"));
+      server.removeAllListeners("${event}");
+      server.on("${event}", socket => {
+        socket.resume().on("end", () => socket.end());
+        throw new Error("gate");
+      });
+      server.listen(0, "127.0.0.1", () => {
+        const options = { port: server.address().port, host: "127.0.0.1", rejectUnauthorized: false };
+        const client = require("node:${protocol === "https" ? "tls" : "net"}").connect(options, () => {
+          client.end("GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n");
+        });
+        let received = "";
+        client.on("data", chunk => (received += chunk));
+        client.on("close", () => {
+          console.log(JSON.stringify(received));
+          server.close();
+        });
+      });`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: 'gate\n""\n', stderr: "", exitCode: 0 });
+  },
+);
+
+// Bun: a socket of the server's that nobody reads closes with its connection, and emits no 'error'. Node emits ECONNRESET.
+test("a socket that the server left without a parser closes when its peer resets the connection", async () => {
+  const server = http.createServer(() => {});
+  const held = Promise.withResolvers<net.Socket>();
+  server.removeAllListeners("connection");
+  server.on("connection", socket => held.resolve(socket.on("error", () => {})));
+  const client = net.connect(await listen(server), "127.0.0.1");
+  client.on("error", () => {});
+  // Linux accepts a connection when its first bytes arrive.
+  client.write("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+  const socket = await held.promise;
+  const closed = Promise.withResolvers<void>();
+  socket.on("close", () => closed.resolve());
+  client.resetAndDestroy();
+  await closed.promise;
+  await once(server.close(), "close");
+});
+
+test("a connection whose parser came with a later call of the saved listener reports a reset like any other", async () => {
+  const server = http.createServer((req, res) => res.end("ok"));
+  const saved = server.listeners("connection");
+  server.removeAllListeners("connection");
+  server.on("connection", socket => void setImmediate(() => saved.forEach(listener => listener.call(server, socket))));
+  const client = net.connect(await listen(server), "127.0.0.1");
+  client.on("error", () => {});
+  client.write("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+  await once(client, "data");
+  const reported = once(server, "clientError");
+  client.resetAndDestroy();
+  const [error, socket] = await reported;
+  expect(error.code).toBe("ECONNRESET");
+  socket.destroy();
+  await once(server.close(), "close");
+});
+
+test.concurrent(
+  "server.unref() keeps a connection whose parser came with a later call of the saved listener",
+  async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const http = require("node:http");
+      const server = http.createServer((req, res) => {
+        server.unref();
+        console.log("unref");
+        req.resume().on("end", () => res.end("answered"));
+      });
+      const saved = server.listeners("connection");
+      server.removeAllListeners("connection");
+      server.on("connection", socket => setImmediate(() => saved.forEach(listener => listener.call(server, socket))));
+      server.listen(0, "127.0.0.1", () => console.log(server.address().port));`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const stdout = proc.stdout.getReader();
+    const decoder = new TextDecoder();
+    let text = "";
+    const line = async () => {
+      while (!text.includes("\n")) {
+        const { value, done } = await stdout.read();
+        if (done) break;
+        text += decoder.decode(value, { stream: true });
+      }
+      const [first, ...rest] = text.split("\n");
+      text = rest.join("\n");
+      return first;
+    };
+    const client = net.connect(Number(await line()), "127.0.0.1");
+    let received = "";
+    client.on("data", chunk => (received += chunk));
+    client.on("error", () => {});
+    const closed = once(client, "close");
+    client.write("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nConnection: close\r\n\r\n");
+    // Only the pending request holds the process now.
+    expect(await line()).toBe("unref");
+    client.write("HELLO");
+    await closed;
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect({ answer: received.split("\r\n\r\n")[1], stderr, exitCode }).toEqual({
+      answer: "answered",
+      stderr: "",
+      exitCode: 0,
+    });
+  },
+);
+
+// Bun: server.unref() has always let go of the sockets of the server too. In Node each socket holds the process.
+test.concurrent("server.unref() lets go of a socket that has no parser", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const http = require("node:http");
+      const server = http.createServer(() => {});
+      server.removeAllListeners("connection");
+      server.on("connection", socket => {
+        socket.on("data", () => {
+          console.log("held");
+          client.unref();
+          server.unref();
+        });
+      });
+      let client;
+      server.listen(0, "127.0.0.1", () => {
+        client = require("node:net").connect(server.address().port, "127.0.0.1", () => client.write("x"));
+      });`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "held\n", stderr: "", exitCode: 0 });
+});
+
+// What findhit-proxywrap does to an http.Server: its listener hides the events of the socket, reads the PROXY line with 'readable',
+// puts the rest back and emits the saved listeners under another name.
+test("a PROXY protocol gate in the place of the 'connection' listener reads the header and refuses a connection without one", async () => {
+  const seen: string[] = [];
+  await using server = http.createServer((req, res) => {
+    seen.push(`${req.url} from ${req.socket.remoteAddress}:${req.socket.remotePort}`);
+    res.end("served");
+  });
+  for (const listener of server.listeners("connection")) server.on("proxiedConnection", listener as () => void);
+  server.removeAllListeners("connection");
+  server.on("connection", socket => {
+    const emit = socket.emit;
+    const hidden: [string | symbol, ...unknown[]][] = [];
+    socket.emit = function (name: string | symbol, ...args: unknown[]) {
+      hidden.push([name, ...args]);
+      if (name === "readable") onReadable();
+      return true;
+    } as typeof socket.emit;
+    let head = Buffer.alloc(0);
+    const onReadable = () => {
+      for (let chunk; (chunk = socket.read()) !== null;) {
+        head = Buffer.concat([head, chunk]);
+        const text = head.toString("latin1");
+        if (!text.startsWith("PROXY")) {
+          socket.destroy();
+          // The listeners of the socket get what it emitted meanwhile.
+          socket.emit = emit;
+          for (const event of hidden.splice(0)) emit.apply(socket, event);
+          return;
+        }
+        const end = text.indexOf("\r\n");
+        if (end === -1) continue;
+        socket.removeListener("readable", onReadable);
+        const [, , address, , port] = text.slice(0, end).split(" ");
+        Object.defineProperty(socket, "remoteAddress", { get: () => address, configurable: true });
+        Object.defineProperty(socket, "remotePort", { get: () => Number(port), configurable: true });
+        socket.emit = emit;
+        socket.unshift(head.subarray(end + 2));
+        server.emit("proxiedConnection", socket);
+        return;
+      }
+    };
+    socket.on("readable", onReadable);
+  });
+  const port = await listen(server);
+
+  const request = (head: string) => {
+    const { promise, resolve } = Promise.withResolvers<string>();
+    let received = "";
+    const client = net.connect(port, "127.0.0.1", () => {
+      client.write(head + "GET /path HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    });
+    client.on("data", chunk => (received += chunk));
+    client.on("error", () => {});
+    client.on("close", () => resolve(received.split("\r\n\r\n")[1] ?? ""));
+    return promise;
+  };
+  expect([await request("PROXY TCP4 203.0.113.7 198.51.100.1 51234 443\r\n"), await request("")]).toEqual([
+    "served",
+    "",
+  ]);
+  expect(seen).toEqual(["/path from 203.0.113.7:51234"]);
+});
+
+// Bun only: listen({ tls }) gives a server without TLS options its 'secureConnection' listener.
+test("listen({ tls }) adds the server's 'secureConnection' listener once, and not again behind a program that replaced it", async () => {
+  let requests = 0;
+  const server = http.createServer((req, res) => {
+    requests++;
+    res.end("ok");
+  });
+  const listenTLS = async () => {
+    await once(server.listen({ port: 0, host: "127.0.0.1", tls: validCert }), "listening");
+    return (server.address() as AddressInfo).port;
+  };
+  expect(await tlsRequest(await listenTLS())).toEndWith("\r\n\r\nok");
+
+  server.removeAllListeners("secureConnection");
+  server.on("secureConnection", socket => socket.once("data", () => socket.end()));
+  await once(server.close(), "close");
+  expect(await tlsRequest(await listenTLS())).toBe("");
+  expect({ requests, listeners: server.listenerCount("secureConnection") }).toEqual({ requests: 1, listeners: 1 });
+  await once(server.close(), "close");
 });
 
 test("a listening http server takes a TLSSocket that is emitted as 'connection' before its handshake", async () => {

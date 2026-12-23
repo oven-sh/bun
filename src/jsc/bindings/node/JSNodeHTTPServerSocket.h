@@ -86,6 +86,8 @@ public:
         }
         m_currentResponse.set(vm, this, response);
     }
+    /* A 'connection' or 'secureConnection' listener of the server takes the connection (HttpContextData::nodeHttpListenersAttachParser): uWS parses it from here on. False if it is closed, if its TLS session isn't established, or if its socket has had reads, behind which a parser would start inside the stream. */
+    bool attachParser();
     /* Stop parsing further HTTP requests on this connection (Node frees the
      * parser when 'close' is emitted on the socket). */
     void stopHTTPParsing();

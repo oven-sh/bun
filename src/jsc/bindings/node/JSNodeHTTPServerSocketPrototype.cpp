@@ -37,7 +37,7 @@ JSC_DECLARE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketFinishParsing);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketDetachParser);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketDetachParserAfterRead);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketCloseIfIdle);
-JSC_DECLARE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketCopyAccessors);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketAttachParser);
 JSC_DECLARE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterResponse);
 JSC_DECLARE_CUSTOM_GETTER(jsNodeHttpServerSocketGetterDuplex);
 JSC_DECLARE_CUSTOM_SETTER(jsNodeHttpServerSocketSetterDuplex);
@@ -69,7 +69,7 @@ static const JSC::HashTableValue JSNodeHTTPServerSocketPrototypeTableValues[] = 
     { "detachParserAfterRead"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | JSC::PropertyAttribute::DontEnum), JSC::NoIntrinsic, { JSC::HashTableValue::NativeFunctionType, jsFunctionNodeHTTPServerSocketDetachParserAfterRead, 0 } },
     { "finishParsing"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | JSC::PropertyAttribute::DontEnum), JSC::NoIntrinsic, { JSC::HashTableValue::NativeFunctionType, jsFunctionNodeHTTPServerSocketFinishParsing, 0 } },
     { "closeIfIdle"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | JSC::PropertyAttribute::DontEnum), JSC::NoIntrinsic, { JSC::HashTableValue::NativeFunctionType, jsFunctionNodeHTTPServerSocketCloseIfIdle, 0 } },
-    { "copyAccessors"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | JSC::PropertyAttribute::DontEnum), JSC::NoIntrinsic, { JSC::HashTableValue::NativeFunctionType, jsFunctionNodeHTTPServerSocketCopyAccessors, 2 } },
+    { "attachParser"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | JSC::PropertyAttribute::DontEnum), JSC::NoIntrinsic, { JSC::HashTableValue::NativeFunctionType, jsFunctionNodeHTTPServerSocketAttachParser, 2 } },
     { "closeError"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::ReadOnly), JSC::NoIntrinsic, { JSC::HashTableValue::GetterSetterType, jsNodeHttpServerSocketGetterCloseError, noOpSetter } },
     { "peerEnded"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::ReadOnly), JSC::NoIntrinsic, { JSC::HashTableValue::GetterSetterType, jsNodeHttpServerSocketGetterPeerEnded, noOpSetter } },
     { "finSent"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::ReadOnly), JSC::NoIntrinsic, { JSC::HashTableValue::GetterSetterType, jsNodeHttpServerSocketGetterFinSent, noOpSetter } },
@@ -177,15 +177,20 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketDetachParserAfterRead, (J
     return JSValue::encode(JSC::jsUndefined());
 }
 
+// attachParser(socket, accessors): uWS parses the connection from here on (JSNodeHTTPServerSocket::attachParser), or the call returns false. The socket gets the first three accessors of `accessors` here:
 // Object.defineProperties() reads three descriptors and allocates three GetterSetters for each connection.
-JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketCopyAccessors, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketAttachParser, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* thisObject = dynamicDowncast<JSNodeHTTPServerSocket>(callFrame->thisValue());
+    if (!thisObject || !thisObject->attachParser()) [[unlikely]] {
+        return JSValue::encode(JSC::jsBoolean(false));
+    }
     auto* to = callFrame->argument(0).getObject();
     auto* from = callFrame->argument(1).getObject();
     if (!to || !from || from->structure()->isCompiledStructure()) [[unlikely]] {
-        return JSValue::encode(JSC::jsUndefined());
+        return JSValue::encode(JSC::jsBoolean(true));
     }
     struct Accessor {
         JSC::Identifier name;
@@ -209,12 +214,19 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketCopyAccessors, (JSC::JSGl
             to->putDirectNonIndexAccessor(vm, name, getterSetter, attributes);
             continue;
         }
+        // A listener that ran ahead of the server's has defined this name on the socket.
+        JSC::PropertySlot slot(to, JSC::PropertySlot::InternalMethodType::GetOwnProperty);
+        bool isOwn = to->methodTable()->getOwnPropertySlot(to, globalObject, name, slot);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (isOwn) {
+            continue;
+        }
         JSC::PropertyDescriptor descriptor;
         descriptor.setAccessorDescriptor(getterSetter, attributes);
         to->methodTable()->defineOwnProperty(to, globalObject, name, descriptor, true);
         RETURN_IF_EXCEPTION(scope, {});
     }
-    return JSValue::encode(JSC::jsUndefined());
+    return JSValue::encode(JSC::jsBoolean(true));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionNodeHTTPServerSocketFinishParsing, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))

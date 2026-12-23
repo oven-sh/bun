@@ -95,6 +95,9 @@ private:
 
     /* Seconds a connection may stay silent before it's closed, 0 for never. node:http runs its own timers and leaves it at 0. */
     uint8_t idleTimeout = 0;
+    /* node:http: a connection is parsed once a 'connection' or 'secureConnection' listener of its server attaches the parser, as in Node.js.
+     * Set with the filter that makes the sockets those events carry. Without it every connection is parsed from its first read. */
+    bool nodeHttpListenersAttachParser = false;
     uint64_t maxHeaderSize = 0; // 0 means no limit
     /* Bun.serve answers 413 to a larger Content-Length, so such a request gets no automatic 100 Continue. */
     uint64_t maxRequestBodySize = UINT64_MAX;

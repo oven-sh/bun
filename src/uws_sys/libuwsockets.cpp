@@ -171,6 +171,9 @@ extern "C"
   void uws_app_set_flags(const uws_any_app_t *app, uint8_t lenient_http_flags, bool http_allow_half_open) {
     withApp(app, [&](auto *uwsApp) { uwsApp->setFlags(lenient_http_flags, http_allow_half_open); });
   }
+  void uws_app_node_http_listeners_attach_parser(const uws_any_app_t *app) {
+    withApp(app, [&](auto *uwsApp) { uwsApp->setNodeHttpListenersAttachParser(); });
+  }
 
   void uws_app_destroy(int ssl, uws_app_t *app)
   {

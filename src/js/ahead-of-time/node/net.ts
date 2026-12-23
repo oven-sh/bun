@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 88feb706acae20efb346e18da1cb93a8e59ccae3dddb701f54aaa6c68e36adbf.
+// Written against that file with the SHA-256 e22a8c144ccb617cf1bfc794910527cb9c59cfd56c311a811c8658482e9ee26e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1726,8 +1726,9 @@ const SocketHandlers = {
       if (server) {
         // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1214-L1232
         if (!self.destroyed && self._releaseControl()) {
-          server[bunSocketServerOptions]?.[kOnSecure]?.(server, self);
-          server.emit("secureConnection", self);
+          const onSecure = server[bunSocketServerOptions]?.[kOnSecure];
+          if (onSecure !== undefined) onSecure(server, self);
+          else server.emit("secureConnection", self);
         }
       }
       if (self.destroyed) return;
@@ -1947,8 +1948,9 @@ function onconnection(this: ListenerHandle, err: number, clientHandle: $Node.Soc
 
   // Node reports a throwing 'connection' listener as uncaughtException and keeps the socket.
   try {
-    options[kOnAccepted]?.(self, _socket);
-    self.emit("connection", _socket);
+    const onAccepted = options[kOnAccepted];
+    if (onAccepted !== undefined) onAccepted(self, _socket);
+    else self.emit("connection", _socket);
   } catch (e) {
     reportUncaughtException(e);
   }
@@ -3919,7 +3921,7 @@ Object.defineProperty(Server.prototype, "listening", {
 });
 
 // node:http's listener is uWS's. Returns the handler table for the handles it accepts and their first `data`, where open() looks for the listener.
-// The two functions get (server, socket) ahead of 'connection' and of 'secureConnection'.
+// The two functions get (server, socket) in place of the emit of 'connection' and of 'secureConnection', and emit the event themselves: what they do behind it depends on what its listeners did.
 // onQueuedWrites gets them in place of onSecure, for a session that starts behind queued writes.
 Server.prototype[kForeignListener] = function (SocketClass, onAccepted, onSecure, psk, onQueuedWrites) {
   this[bunSocketServerOptions] = {

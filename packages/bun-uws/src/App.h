@@ -299,6 +299,11 @@ public:
         httpContext->enableNodeHttpCompat(hooks);
     }
 
+    /* See HttpContextData::nodeHttpListenersAttachParser. Applies to the connections that are accepted from here on. */
+    void setNodeHttpListenersAttachParser() {
+        httpContext->getSocketContextData()->nodeHttpListenersAttachParser = true;
+    }
+
     TemplatedApp &&setUsingCustomExpectHandler(bool value) {
         httpContext->getSocketContextData()->flags.usingCustomExpectHandler = value;
         return std::move(*this);

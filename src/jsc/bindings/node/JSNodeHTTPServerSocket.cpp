@@ -173,6 +173,29 @@ void JSNodeHTTPServerSocket::detachParser(bool restOfReadTaken)
 }
 
 template<bool SSL>
+static bool attachParserTo(us_socket_t* socket)
+{
+    using Data = uWS::HttpResponseData<SSL>;
+    auto* data = reinterpret_cast<uWS::NodeHttpResponseData<SSL>*>(us_socket_ext(socket));
+    if (!data->filteredOpen || data->bytesRead != 0) {
+        return false;
+    }
+    data->state &= ~Data::HTTP_NODE_PARSER_UNATTACHED;
+    // What HttpContext::onOpen does for a connection that is parsed from its first read.
+    data->lastMessageStartMs = uWS::nodeCompatMonotonicMs();
+    data->isIdle = true;
+    return true;
+}
+
+bool JSNodeHTTPServerSocket::attachParser()
+{
+    if (isClosed()) {
+        return false;
+    }
+    return is_ssl ? attachParserTo<true>(socket) : attachParserTo<false>(socket);
+}
+
+template<bool SSL>
 static void setResponseTrailers(us_socket_t* socket, std::string_view trailers)
 {
     auto* httpResponseData = reinterpret_cast<uWS::NodeHttpResponseData<SSL>*>(us_socket_ext(socket));

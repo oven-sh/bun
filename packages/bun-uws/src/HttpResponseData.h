@@ -237,6 +237,9 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
             | HTTP_NODE_CLOSE_AFTER_MESSAGE | HTTP_NODE_CLOSE_AFTER_DRAIN | HTTP_NODE_PEER_ENDED
             | HTTP_NODE_HALF_CLOSED | HTTP_NODE_RAW_READS | HTTP_NODE_SHUTDOWN_AFTER_DRAIN
             | HTTP_NODE_NOTIFY_READ_PARSED,
+
+        /* node:http: no listener of the server has attached the parser yet (HttpContextData::nodeHttpListenersAttachParser). As for a detached parser, nothing is parsed and the socket's handle gets every read. */
+        HTTP_NODE_PARSER_UNATTACHED = HTTP_NODE_PARSING_STOPPED | HTTP_NODE_PARSER_DETACHED | HTTP_NODE_RAW_READS,
     };
 
     /* Why reads are paused. HttpResponse::pauseReads() and resumeReads() keep the socket paused while any reason is set. */

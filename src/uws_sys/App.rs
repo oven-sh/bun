@@ -153,6 +153,11 @@ impl<const SSL: bool> App<SSL> {
         c::uws_app_set_flags(&self.as_any(), lenient_http_flags, http_allow_half_open)
     }
 
+    /// node:http: a connection that is accepted from here on is parsed once a listener of its server attaches the parser. Until then its socket gets every read.
+    pub fn node_http_listeners_attach_parser(&self) {
+        c::uws_app_node_http_listeners_attach_parser(&self.as_any())
+    }
+
     /// Seconds a connection may stay silent before uWS closes it, 0 for never. `Response::timeout` overrides it for one request.
     pub fn set_idle_timeout(&self, seconds: u8) {
         c::uws_app_set_idle_timeout(&self.as_any(), seconds)
@@ -451,6 +456,7 @@ mod c {
             lenient_http_flags: u8,
             http_allow_half_open: bool,
         );
+        pub(super) safe fn uws_app_node_http_listeners_attach_parser(app: &AnyApp<'_>);
         pub(super) safe fn uws_app_set_idle_timeout(app: &AnyApp<'_>, seconds: u8);
         pub(super) safe fn uws_app_set_max_http_header_size(app: &AnyApp<'_>, max_header_size: u64);
         pub(super) safe fn uws_app_set_max_request_body_size(

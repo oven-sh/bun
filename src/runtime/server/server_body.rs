@@ -1015,6 +1015,7 @@ impl<const SSL: bool> NewServer<SSL> {
 
     /// node:http: makes the connection's socket handle at TCP accept. node:net's `open` handler emits 'connection'.
     fn on_accept(&self, socket: *mut c_void) -> JsResult<()> {
+        // Without a socket, no listener attaches the parser: the connection gets no answer, and closes at its peer's FIN or with the server.
         if self.js_value_for_dispatch().is_none() {
             return Ok(());
         }
@@ -2296,7 +2297,7 @@ impl<const SSL: bool> NewServer<SSL> {
         // Once per native server: `bun --hot` gets here again, and the filter reads the config at call time.
         if self.node_socket_config.get().is_none() {
             let filter = |this: &Self, socket: *mut uws_sys::us_socket_t, event| {
-                // `2` is the accept, before a TLS handshake. Plain TCP waits for `1`: uWS counts the connection as idle from there, so a listener's `server.close()` closes it.
+                // `2` is the accept, before a TLS handshake. Plain TCP waits for `1`, where the connection has the state that its 'connection' listener attaches the parser to.
                 if event == if SSL { 2 } else { 1 } {
                     crate::dispatch::fold(this.on_accept(socket.cast::<c_void>()));
                 }
@@ -2304,6 +2305,8 @@ impl<const SSL: bool> NewServer<SSL> {
             // SAFETY: the app is a field of the server, which is dropped as described in `set_routes`. Only this
             // filter runs script, and `node_socket_config` ensures that no filter is added after it.
             unsafe { app.filter(self, filter) };
+            // The sockets that the filter makes are what 'connection' and 'secureConnection' carry.
+            app.node_http_listeners_attach_parser();
         }
         Self::js_gc_socket_handlers_set(server_js, global, handlers.cell());
         Self::js_gc_socket_data_set(server_js, global, data);

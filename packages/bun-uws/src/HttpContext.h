@@ -173,7 +173,13 @@ private:
 
             /* Call filter */
             httpResponseData->filteredOpen = true;
-            httpResponseData->isIdle = fromSocket(s)->isNodeHttp();
+            const bool isNodeHttp = fromSocket(s)->isNodeHttp();
+            if (isNodeHttp && httpContextData->nodeHttpListenersAttachParser) {
+                /* The 'secureConnection' listener attaches the parser, below. */
+                httpResponseData->state |= HttpResponseData<SSL>::HTTP_NODE_PARSER_UNATTACHED;
+            } else {
+                httpResponseData->isIdle = isNodeHttp;
+            }
             for (auto &f : httpContextData->filterHandlers) {
                 f((HttpResponse<SSL> *) s, 1);
             }
@@ -205,11 +211,14 @@ private:
         /* Any connected socket should timeout until it has a request */
         ((HttpResponse<SSL> *) s)->setTimeout(httpContextData->idleTimeout);
 
-        /* node:http compat: the headers/request timeout window opens at accept
+        /* node:http compat: the headers/request timeout window opens with the parser
          * (mirrors the parser-initialize timestamp in Node's ConnectionsList),
-         * so a client that connects and never sends anything still expires. */
+         * so a client that connects and never sends anything still expires.
+         * A listener that attaches the parser opens it then. */
         if constexpr (IsNodeHttp) {
-            ((HttpResponseData<SSL, true> *) us_socket_ext(s))->lastMessageStartMs = nodeCompatMonotonicMs();
+            if (!httpContextData->nodeHttpListenersAttachParser) {
+                ((HttpResponseData<SSL, true> *) us_socket_ext(s))->lastMessageStartMs = nodeCompatMonotonicMs();
+            }
         }
 
         /* A pause for backed-up responses, parked requests or an unread body lifts when response bytes
@@ -240,8 +249,13 @@ private:
         /* ...and open (TLS: once the handshake completes, in onHandshake) */
         if(!SSL) {
             ((AsyncSocketData<SSL> *) us_socket_ext(s))->filteredOpen = true;
-            /* node:http: a connection that has received nothing is idle (nodejs/node 417aacbc365). */
-            ((AsyncSocketData<SSL> *) us_socket_ext(s))->isIdle = IsNodeHttp;
+            if (IsNodeHttp && httpContextData->nodeHttpListenersAttachParser) {
+                /* The filter emits 'connection', whose listener attaches the parser. */
+                ((HttpResponseData<SSL> *) us_socket_ext(s))->state |= HttpResponseData<SSL>::HTTP_NODE_PARSER_UNATTACHED;
+            } else {
+                /* node:http: a connection that has received nothing is idle (nodejs/node 417aacbc365). */
+                ((AsyncSocketData<SSL> *) us_socket_ext(s))->isIdle = IsNodeHttp;
+            }
             for (auto &f : httpContextData->filterHandlers) {
                 f((HttpResponse<SSL> *) s, 1);
             }
@@ -1086,7 +1100,8 @@ private:
 
             /* The socket that 'connect' or 'upgrade' got is half-open, like Node's: the FIN ends its readable side, and its owner decides when to end it. */
             const bool leaveAfterBody = (httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_LEAVE_AFTER_BODY) != 0;
-            if (httpResponseData->isParserDetached() || leaveAfterBody) {
+            /* A connection that got no socket (the VM runs no more script) has no owner to end it, and closes below. */
+            if ((httpResponseData->isParserDetached() && httpResponseData->socketData) || leaveAfterBody) {
                 httpResponseData->state |= HttpResponseData<SSL>::HTTP_NODE_PEER_ENDED;
                 if (httpResponseData->socketData) {
                     httpContextData->nodeHttpHooks->onPeerEnded(httpResponseData->socketData);

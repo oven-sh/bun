@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 432b88ecde78cba7c5a0de17e3f806e749b32aea639cda9d0846265b05fcf943.
+// Written against that file with the SHA-256 aa9ea365aa5ae5230cc7c38eea1a2fa8fc3e948b2570fa96cc6580d46869595f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -235,6 +235,7 @@ function closeHandle(handle: $Node.NodeHTTPServerSocket) {
 }
 const kHttpAllowHalfOpen = Symbol("http.server.httpAllowHalfOpen");
 const kMaxHeadersCount = Symbol("http.server.maxHeadersCount");
+const kSecureListenersAdded = Symbol("http.server.secureListenersAdded");
 
 // node.http trace events ('http.server.request' b/e). The agent module is
 // created when a server listens, and emission is gated per-request on the
@@ -547,18 +548,93 @@ function normalizeServerTls(tls: $Node.HttpServerTLSOptions) {
   return tls;
 }
 
-// uWS parses the connections it accepts. Every other Duplex gets Node's connection listener.
+// As in Node, the server's own listener attaches the parser: uWS's to a connection that the server has just accepted (`kHandedOff` is undefined until then), Node's connection listener to every other Duplex.
 function connectionListener(this: $Node.HttpServer, socket: $Node.HttpServerSocket) {
-  // A socket that 'connect' or 'upgrade' got is a connection like any other when it's emitted again.
-  if (staysWithNativeParser(socket)) return;
+  if (socket[kHandedOff] === undefined && socket[kHandle] !== undefined) {
+    if (socket.server === this) {
+      // A TLSSocket gets its parser in 'secureConnection'.
+      if (!socket.encrypted) nativeConnectionListener(this, socket);
+      else if (socket._secureEstablished) attachSecureConnection(this, socket);
+      return;
+    }
+    // uWS would give its requests to the server that accepted it.
+    if (!holdConnection(socket)) return;
+  } else if (staysWithNativeParser(socket)) {
+    // A socket that 'connect' or 'upgrade' got is a connection like any other when it's emitted again.
+    return;
+  }
+  const isHeld = socket[kHeld] !== undefined;
+  if (isHeld && !takesParser(socket)) return;
   const tlsServer = this[tlsSymbol];
-  // Its 'connection' listener wraps the socket in a TLSSocket, which comes back as 'secureConnection'.
-  if (tlsServer) tlsServer.emit("connection", socket);
+  // Its 'connection' listener wraps the socket in a TLSSocket, which comes back as 'secureConnection'. A TLSSocket that this server held has its session.
+  if (tlsServer && !(isHeld && socket.encrypted)) tlsServer.emit("connection", socket);
   else connectionListenerInternal(this, socket);
 }
 
 function secureConnectionListener(this: $Node.HttpServer, socket: $Node.HttpServerSocket) {
-  if (!staysWithNativeParser(socket)) connectionListenerInternal(this, socket);
+  if (socket[kHandedOff] === undefined && socket[kHandle] !== undefined) {
+    if (socket.server === this) {
+      if (socket._secureEstablished) attachSecureConnection(this, socket);
+      return;
+    }
+    if (!holdConnection(socket)) return;
+  } else if (staysWithNativeParser(socket)) {
+    return;
+  }
+  if (socket[kHeld] !== undefined && !takesParser(socket)) return;
+  connectionListenerInternal(this, socket);
+}
+
+// On a socket that the program got without a parser: the server that accepted it. A later call of a server's listener gives it Node's parser, and a call after that adds none: in Node the first parser reads the whole stream.
+const kHeld = Symbol("http.server.socketHeld");
+function takesParser(socket: $Node.HttpServerSocket) {
+  if (socket.parser instanceof HTTPParser) return false;
+  if (socket[kHandleClosed] !== undefined) {
+    // From here on it is a connection like every socket that has a parser: it holds the process, and reports a failed connection.
+    const accepted = socket[kHeld]!;
+    if (accepted[kHandedOffSockets].delete(socket) && accepted._unref) socket.ref();
+    socket[kHandleClosed] = undefined;
+  }
+  return true;
+}
+
+// No listener attached a parser: uWS lets go of the connection, and the socket is the program's, like the one that 'upgrade' gets. False if the connection is closed.
+function holdConnection(socket: $Node.HttpServerSocket) {
+  const http = socket[kHandle]!;
+  if (http.leaveHttp(false)) leftHttp(socket);
+  else if (http.closed) return false;
+  // Behind socket.end() uWS keeps the connection. It parses nothing, and the socket gets every read.
+  else socket[kHandedOff] = true;
+  const server = socket.server as $Node.HttpServer;
+  socket[kHeld] = server;
+  // As for a socket of 'upgrade': server.unref() lets go of it, and it closes with its connection when nobody reads it.
+  server[kHandedOffSockets].add(socket);
+  if (server._unref) socket.unref();
+  socket[kHandleClosed] = destroyUnreadSocket;
+  return true;
+}
+
+// No listener of `event` attached a parser, so the program has the connection, as in Node. Not in Node: a server answers whose event has no listener at all, or whose own listener a throw kept from running or from finishing.
+function settleUnattached(
+  server: $Node.HttpServer,
+  socket: $Node.HttpServerSocket,
+  hadListeners: boolean,
+  threw: boolean,
+  event: "connection" | "secureConnection",
+  ownListener: (this: $Node.HttpServer, socket: $Node.HttpServerSocket) => void,
+) {
+  if (threw && server[kTrackedConnections].has(socket)) {
+    // The server's own listener threw part of the way. uWS parses the connection all the same, as it always has.
+    socket[kHandedOff] = false;
+    socket[kHandle]!.attachParser();
+    return;
+  }
+  const answers = threw
+    ? server.listenerCount(event, ownListener) > 0
+    : !hadListeners && server.listenerCount(event) === 0;
+  if (!answers) holdConnection(socket);
+  else if (socket.encrypted) attachSecureConnection(server, socket);
+  else nativeConnectionListener(server, socket);
 }
 
 // A socket whose reads the program took is handed over here, like one that 'upgrade' got.
@@ -741,6 +817,7 @@ declare global {
       [kConstructed]?: boolean;
       [kHttpAllowHalfOpen]: boolean;
       [kMaxHeadersCount]: number | null;
+      [kSecureListenersAdded]?: boolean;
       [kOptimizeEmptyRequests]: boolean;
       [kRealListen](
         tls: HttpServerTLSOptions | null,
@@ -792,6 +869,7 @@ declare global {
       [kUpgradeRequest]?: IncomingMessage;
       [kFinishedAtClose]: ServerResponse | undefined;
       [kHandleClosed]?: (this: HttpServerSocket) => void;
+      [kHeld]?: HttpServer;
     }
 
     type HttpUpgradeStream = UpgradeStream;
@@ -1640,8 +1718,9 @@ Server.prototype[kRealListen] = function (
   {
     // What the first connection and the first request need, so that neither waits for it.
     loadNet(tls);
-    // The constructor adds them for TLS options of its own. listen({ tls }) comes without.
-    if (tls && this.listenerCount("secureConnection", secureConnectionListener) === 0) {
+    // The constructor adds them for TLS options of its own. A server without gets them at its first listen({ tls }), and never again: a program can have removed them since.
+    if (tls && !this[tlsSymbol] && !this[kSecureListenersAdded]) {
+      this[kSecureListenersAdded] = true;
       this.prependListener("secureConnection", secureConnectionListener);
       this.prependListener("tlsClientError", onTLSClientError);
     }
@@ -2231,8 +2310,8 @@ function applyServerCustomOptions(server: $Node.HttpServer) {
   const { 0: handlers, 1: data } = require("node:net").Server.prototype[kForeignListener].$call(
     server,
     SocketClass,
-    attachConnection,
-    attachSecureConnection,
+    emitConnection,
+    emitSecureConnection,
     tls?.[kPsk],
     attachUnparsedConnection,
   );
@@ -2714,6 +2793,12 @@ function connectionListenerInternal(server: $Node.HttpServer, socket: $Node.Http
   parser.onIncoming = parserOnIncoming.bind(undefined, server, socket, state);
 
   socket.on("resume", onSocketResume);
+  // Node's parser reads from the handle, below a decoder that the socket's previous owner set. What the decoder has made already goes to executeParser() as a string.
+  const readable = socket._readableState;
+  if (readable?.decoder && readable.length === 0) {
+    readable.decoder = null;
+    readable.encoding = null;
+  }
   socket.setEncoding = socketSetEncoding;
 
   socket._paused = false;
@@ -2823,6 +2908,8 @@ function executeParser(
   state: ConnectionState,
   d: Buffer,
 ) {
+  // A decoder made this of bytes that came before the parser had the socket. Node's parser fails an assertion here.
+  if (typeof d === "string") return socketOnError.$call(socket, $ERR_HTTP_SOCKET_ENCODING());
   // The event loop read this from a descriptor: no function of the program's is running, and no tick has more bytes for the parser.
   parser._consumed = readInProgress.socket === socket && readInProgress.chunk === d && (socket as any)._handle?.fd >= 0;
   const ret = parser.execute(d);
@@ -3500,8 +3587,8 @@ function loadNet(tls: $Node.HttpServerTLSOptions | null) {
   if (tls) TLSSocket ??= require("node:tls").TLSSocket;
 }
 
-// uWS parses the connection whatever a program did to the server's listeners, so this is none of them.
-function attachConnection(server: $Node.HttpServer, socket: $Node.HttpServerSocket) {
+// node:net calls this for a connection that uWS accepted, in place of its own emit. uWS parses nothing of the connection until a listener attaches the parser.
+function emitConnection(server: $Node.HttpServer, socket: $Node.HttpServerSocket) {
   const http = httpConnectionOf(socket._handle)!;
   socket[kHandle] = http;
   http.duplex = socket;
@@ -3511,15 +3598,38 @@ function attachConnection(server: $Node.HttpServer, socket: $Node.HttpServerSock
     socket._SNICallback = server._SNICallback;
     noWriteCallback ??= socket._writableState.writecb;
     socket.resetAndDestroy = resetAndDestroyNotTCP;
-  } else {
-    if (server[kListenerGeneration]?.isUnix) socket.resetAndDestroy = resetAndDestroyNotTCP;
-    nativeConnectionListener(server, socket);
+    // The parser comes with 'secureConnection'.
+    server.emit("connection", socket);
+    return;
+  }
+  if (server[kListenerGeneration]?.isUnix) socket.resetAndDestroy = resetAndDestroyNotTCP;
+  let hadListeners = false;
+  let threw = true;
+  try {
+    hadListeners = server.emit("connection", socket);
+    threw = false;
+  } finally {
+    if (socket[kHandedOff] === undefined && socket[kHandle] !== undefined) {
+      settleUnattached(server, socket, hadListeners, threw, "connection", connectionListener);
+    }
   }
 }
 
-// The TLSSocket over a stream that was emitted as 'connection' comes here too.
+// The same for 'secureConnection'. The TLSSocket over a stream that was emitted as 'connection' comes here too, and uWS has no connection for it.
+function emitSecureConnection(server: $Node.HttpServer, socket: $Node.HttpServerSocket) {
+  let hadListeners = false;
+  let threw = true;
+  try {
+    hadListeners = server.emit("secureConnection", socket);
+    threw = false;
+  } finally {
+    if (socket[kHandedOff] === undefined && socket[kHandle] !== undefined) {
+      settleUnattached(server, socket, hadListeners, threw, "secureConnection", secureConnectionListener);
+    }
+  }
+}
+
 function attachSecureConnection(server: $Node.HttpServer, socket: $Node.HttpServerSocket) {
-  if (socket[kHandle] === undefined) return;
   // What the peer's FIN ends is uWS's decision while it parses the connection, as on a plain one.
   socket.allowHalfOpen = true;
   socket[kSharesWrites] = true;
@@ -3527,10 +3637,14 @@ function attachSecureConnection(server: $Node.HttpServer, socket: $Node.HttpServ
   nativeConnectionListener(server, socket);
 }
 
+// A session that starts behind queued writes gets no 'secureConnection'. uWS counts its connection as an open one, and parses nothing.
 function attachUnparsedConnection(server: $Node.HttpServer, socket: $Node.HttpServerSocket) {
-  if (socket[kHandle] === undefined) return;
+  const http = socket[kHandle];
+  if (http === undefined) return;
   // For the timeouts and closeAllConnections().
   server[kTrackedConnections].add(socket);
+  socket[kHandedOff] = false;
+  http.attachParser();
   leaveUnparsed(socket);
 }
 
@@ -3555,7 +3669,7 @@ function resetAndDestroyNotTCP(): never {
   throw $ERR_INVALID_HANDLE_TYPE();
 }
 
-// Node's connectionListenerInternal, for a connection that uWS parses.
+// Node's connectionListenerInternal, for a connection that uWS parses from here on.
 function nativeConnectionListener(server: $Node.HttpServer, socket: $Node.HttpServerSocket) {
   server[kTrackedConnections].add(socket);
   // Keep a shorter timeout that a 'connection' listener armed. It may have fired during the handshake, so restart it.
@@ -3587,8 +3701,11 @@ function nativeConnectionListener(server: $Node.HttpServer, socket: $Node.HttpSe
   socket[kDetachedWhileClosing] = undefined;
   socket[kConnectionState] = undefined;
   socket[kHandedOff] = false;
-  // In Node an assignment to one of these throws in strict mode. Here a server's socket has always kept the value.
-  socket[kHandle]!.copyAccessors(socket, assignablePeerAddress!);
+  // In Node an assignment to one of these accessors throws in strict mode. Here a server's socket has always kept the value.
+  socket[kHandle]!.attachParser(socket, assignablePeerAddress!);
+  // A listener that ran ahead of the server's has a reader on the socket, which 'newListener' did not announce. Not the reader that a TLSSocket got in 'connection': it has never had the reads.
+  const events = socket._events as any;
+  if (!socket.encrypted && (events.data !== noopOnData || events.readable !== undefined)) unconsume(socket);
   socket.$ownReadableState = socket._readableState;
   if (IS_COMPILED_AHEAD_OF_TIME) socket.$resumeUnlessFlowing = resumeUnlessFlowing;
 }

@@ -2507,8 +2507,8 @@ declare namespace $Node {
     /** Whether the connection ended in the middle of a message. */
     finishParsing(): boolean;
     closeIfIdle(): boolean;
-    /** Defines the first three accessors of `from` on `to`. */
-    copyAccessors(to: object, from: object): void;
+    /** A listener of the server takes the connection: uWS parses it from here on, and `socket` gets the first three accessors of `accessors` under the names that it doesn't own. False for a closed connection, and for one whose socket has had reads. */
+    attachParser(socket?: object, accessors?: object): boolean;
   }
 
   interface Timeout {

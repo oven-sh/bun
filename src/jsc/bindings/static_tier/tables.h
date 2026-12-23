@@ -154,7 +154,9 @@ OUTLINE V rebuild_table(V o, u32 kind, u64 wanted) {
   V old = FIELD(o, 0);
   if (old && is_at_its_end(old)) die("out of memory: too many entries");
   // A cache gets here over and over. An iterator only needs the serial numbers of the old table, so that may hand over its storage.
-  B reuses = old >= HEAP + program.heap_size && room == room_in(old, width) && 16 * room > MAX_SMALL && kind < WEAK_MAP_TABLE && !is_prebuilding;
+  B reuses = old >= HEAP + program.heap_size && 16 * room > MAX_SMALL && kind < WEAK_MAP_TABLE && !is_prebuilding;
+  // The largest would find no room beside the one before.
+  if (reuses && room != room_in(old, width)) reuses = room >= MAX_TABLE_ROOM / 4 && room == 2 * room_in(old, width) && grow_in_place(DATA(old), (8 * room << width) + 8 * room);
   if (!reuses) collect_before((8 * room << width) + 8 * room);
   // This may collect, so it comes before two tables have one storage.
   V serials = old ? SERIALS(old) : 0;

@@ -251,6 +251,8 @@ Object.assign(SYSTEM, {
   ownBytesOf: x => ($is(x, "typed") ? unlessEmptyOrShared(x) : ownBytesBehind(x)),
   /** It keeps the members that Map.prototype starts with. */
   newPrivateMap: () => Object.setPrototypeOf(new Map(), PRIVATE_MAPS),
+  /** None of its elements is an accessor. */
+  isRegularArray: list => $is(list, "array") && $isRegular(list),
   /** For a spread or a pattern that does not hand the array to an iterator of the program's. */
   elementsOf(list) {
     if (!$is(list, "array") || $isUntouched(list)) return list;

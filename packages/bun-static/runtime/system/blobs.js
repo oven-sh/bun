@@ -24,11 +24,9 @@ function joined(list) {
   if (whole) return partOfBytes(copyOf(whole));
   if (!Array.isArray(list) || $prelude.partsOfProxy(list)) return list;
   const [{ length }, chunks] = [list, []];
-  let [isForEngine, hasBuffer, copied, characters] = [false, false, 0, 0];
+  let [isForEngine, isRegular, copied, characters] = [false, $prelude.isRegularArray(list), 0, 0];
   for (let n = 0; n < length; n++) {
-    if (n && typeof chunks[n - 1] === "object") hasBuffer = true;
-    if (hasBuffer && ($prelude.isHost(list) || $prelude.flagsOf(list, `${n}`) & ACCESSOR))
-      copied = copyChunks(chunks, copied);
+    if (!isRegular) copied = copyChunks(chunks, copied);
     const item = list[n];
     const part = typeof item === "object" && partOf(item);
     if (part && length === 1) return part.copy();
@@ -39,6 +37,7 @@ function joined(list) {
     else {
       if ($isObject(item)) copied = copyChunks(chunks, copied);
       chunks.push(`${item}`);
+      isRegular &&= $prelude.isRegularArray(list);
     }
     characters += (part ? part.isAscii : typeof chunks[n] === "string") ? chunks[n].length : NaN;
   }
@@ -89,7 +88,7 @@ function makeRealBlob() {
 const realFileOf = (blob, { range }) => range && !range.store.isEmbedded && $prelude.crossed(blob);
 function currentPartOf(o, wasWritten = false) {
   const part = storedPartOf(o);
-  const real = part && realFileOf(o, part);
+  const real = part?.range && realFileOf(o, part);
   return (real && part.range.follow(real, wasWritten), part);
 }
 /** The program writes to its file, so the size that was asked for is out of date. */
@@ -180,8 +179,9 @@ class Blob {
     this.#name = [value];
   }
   get size() {
-    if (realFileOf(this, this.#part)) return readInEngine("Blob", "size", this);
-    return this.#part.range ? this.#part.range.askForSize() : this.#part.bytes.length;
+    const part = this.#part;
+    if (!part.range) return part.bytes.length;
+    return realFileOf(this, part) ? readInEngine("Blob", "size", this) : part.range.askForSize();
   }
   slice(start = undefined, end, type) {
     return blobOf(sliceOf(currentPartOf(this), start, end, type));

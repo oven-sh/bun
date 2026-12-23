@@ -1,8 +1,8 @@
 # require("bun").serve({ port: 0, http2: true })
-# The link leaves the call to unseen code and reads no operand: the call may meet every condition on its options, the one on `app` too.
+# The link leaves the call to unseen code. The text says that the callee is Bun.serve, and the literal that is written in the call has no `app`.
 # RUN: features
-# CHECK: feature Interpreter by BunServe
-# CHECK: feature Temporal by BunServe
+# CHECK-NOT: feature Interpreter by BunServe
+# CHECK-NOT: feature Temporal by BunServe
 
 layout L0 module=m0 fields=[{key="port" declared={type=anything} flags=[IsRequired]}, {key="http2" declared={type=anything} flags=[IsRequired]}]
 module m0 path="/app/main.cjs" displayPath="main.cjs" kind=CommonJs body=f0

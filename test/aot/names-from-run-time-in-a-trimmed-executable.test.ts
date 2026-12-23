@@ -102,7 +102,7 @@ console.log("reached the end");
 process.exit(0);
 `;
 
-// Streams need parts of Bun.serve, so a stream keeps those parts. It keeps nothing of what else Bun.serve needs.
+// Streams need parts of Bun.serve, so a stream keeps those parts. It keeps nothing of what the options of a server may ask for.
 const evaluatesBesideStream = `new ReadableStream({ start(controller) { controller.close(); } });
 try {
   new Function(process.argv[2])();
@@ -139,7 +139,7 @@ if (!canTrim)
   );
 
   test(
-    "a function that stays and would come to what is removed throws",
+    "a function that stays throws where it would come to what is removed",
     () =>
       slot(async () => {
         using dir = tempDir("names-from-run-time", { "program.js": evaluatesBesideStream });
@@ -161,15 +161,21 @@ if (!canTrim)
             bunEnv,
           ),
         );
-        const serves = ["", 'tls: { key: "x", cert: "y" }, ', "development: true, "].map(
-          options => `Bun.serve({ port: 0, ${options}fetch() { return new Response("x"); } }).stop();`,
-        );
-        // console.table is the engine's function, and what prints the table is Bun's.
-        for (const text of [...serves, "console.table([{ a: 1 }]);"]) {
+        const serves = (options: string) =>
+          `Bun.serve({ port: 0, ${options}fetch() { return new Response("x"); } }).stop();`;
+        const texts = [
+          // A server that asks for nothing of what is removed starts. One in development has no /bun:info route.
+          [serves(""), "returned\n"],
+          [serves("development: true, "), "returned\n"],
+          [serves("http2: true, "), "threw ERR_FEATURE_REMOVED\n"],
+          // console.table is the engine's function, and what prints the table is Bun's.
+          ["console.table([{ a: 1 }]);", "threw ERR_FEATURE_REMOVED\n"],
+        ];
+        for (const [text, stdout] of texts) {
           const ran = await spawned([join(folder, "trimmed"), text], folder, bunEnv);
           expect({ text, stdout: ran.stdout, stderr: ran.stderr, exitCode: ran.exitCode }).toEqual({
             text,
-            stdout: "threw ERR_FEATURE_REMOVED\n",
+            stdout,
             stderr: "",
             exitCode: 0,
           });

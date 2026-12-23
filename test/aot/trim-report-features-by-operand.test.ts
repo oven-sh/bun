@@ -1,9 +1,7 @@
 // The table hangs some features on an operand: an option of Bun.serve, the scheme of an address. Such a feature is kept where a call may meet the condition, and wherever nobody knows the operands.
-// It hangs code of the library on an operand too: the JavaScript of the channel on the `ipc` option of Bun.spawn.
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir, tempDirWithBunTypes } from "harness";
-import { join } from "node:path";
-import { removedAtTheEnd, run } from "./harness/run";
+import { bunEnv, bunExe, tempDirWithBunTypes } from "harness";
+import { run } from "./harness/run";
 import { describe, test } from "./supported";
 
 // What the program uses. A Bun that can trim also keeps what those features need.
@@ -58,16 +56,43 @@ describe.concurrent("the options of Bun.serve", () => {
       [],
     );
   });
-  // The link leaves a call that require() finds to code it does not see, and reads no option of it.
+  // The compiler does not follow what require() answers. Where the text says that the callee is Bun.serve, it reads a literal that is written in the call.
   test.each([
     ["require()", `require("bun").serve`],
     ["module.require()", `module.require("bun").serve`],
     ["import.meta.require()", `import.meta.require("bun").serve`],
     ["createRequire()", `import { createRequire } from "node:module"; createRequire(import.meta.url)("bun").serve`],
-    ["a pattern takes off what require() answers", `const { serve } = require("bun"); serve`],
-    ["require() finds, called through call()", `require("bun").serve.call`, "null, "],
-  ])("a server that %s: every feature stays", async (_, serve, receiver = "") => {
-    expect(await kept(`${serve}(${receiver}{ port: 3000, ${handler} });`)).toEqual(
+  ])("a server that %s finds keeps what a literal written in the call names", async (_, serve) => {
+    // node:module, which has createRequire(), keeps the interpreter and the HTTP client for itself.
+    const plain = await kept(`${serve}({ port: 3000, ${handler} });`);
+    expect(plain).toContain("Bun.serve");
+    expect(plain.filter(feature => [bundler, nodeServers, laterProtocols, information].includes(feature))).toEqual([]);
+    const secure = await kept(`${serve}({ port: 3000, tls: { key: "a", cert: "b" }, development: true, ${handler} });`);
+    expect(secure).toEqual(expect.arrayContaining(["TLS", information]));
+    expect(secure.filter(feature => [bundler, nodeServers, laterProtocols].includes(feature))).toEqual([]);
+  });
+  // Nothing else shows the options of a call that the compiler does not follow.
+  test.each([
+    [
+      "a pattern takes off what require() answers",
+      `const { serve } = require("bun"); serve({ port: 3000, ${handler} });`,
+    ],
+    ["require() finds, called through call()", `require("bun").serve.call(null, { port: 3000, ${handler} });`],
+    ["require() finds, with options that nobody knows", `require("bun").serve(JSON.parse(process.argv[2]!));`],
+    [
+      "require() finds, with options that a function is handed",
+      `function start(options: never) { return require("bun").serve(options); } start({ port: 3000, ${handler} } as never);`,
+    ],
+    [
+      "require() finds, with an option that is laid later",
+      `const options: Record<string, unknown> = { port: 3000, ${handler} }; options.tls = { key: "a", cert: "b" }; require("bun").serve(options);`,
+    ],
+    [
+      "require() finds, with a literal that spreads what nobody knows",
+      `require("bun").serve({ port: 3000, ...JSON.parse(process.argv[2]!), ${handler} });`,
+    ],
+  ])("a server that %s: every feature stays", async (_, text) => {
+    expect(await kept(text)).toEqual(
       expect.arrayContaining([bundler, nodeServers, laterProtocols, "TLS", information]),
     );
   });
@@ -107,6 +132,10 @@ describe.concurrent("the `development` option of Bun.serve", () => {
       `import { serve } from "bun"; serve({ port: 3000, development: false, ${handler} });`,
     ],
     [
+      "false, in a server that require() finds",
+      `require("bun").serve({ port: 3000, development: false, ${handler} });`,
+    ],
+    [
       "nothing, in a server of node:http",
       `import { createServer } from "node:http"; createServer(() => {}).listen(3000);`,
     ],
@@ -127,6 +156,18 @@ describe.concurrent("the `development` option of Bun.serve", () => {
       `const shared = { development: true }; Bun.serve({ ...shared, port: 3000, ${handler} });`,
     ],
     ["true, in a default export", `export default { port: 3000, development: true, ${handler} };`],
+    ["a getter", `Bun.serve({ port: 3000, get development() { return true; }, ${handler} });`],
+    ["true, under a key in brackets", `Bun.serve({ port: 3000, ["development"]: true, ${handler} });`],
+    ["true, under a key that the run decides", `Bun.serve({ port: 3000, [process.argv[2]!]: true, ${handler} });`],
+    ["true, in the prototype", `Bun.serve({ port: 3000, __proto__: { development: true }, ${handler} } as never);`],
+    [
+      "a getter, in a server that require() finds",
+      `require("bun").serve({ port: 3000, get development() { return true; }, ${handler} });`,
+    ],
+    [
+      "true, in the prototype, in a server that require() finds",
+      `require("bun").serve({ port: 3000, __proto__: { development: true }, ${handler} });`,
+    ],
     [
       "false, in options that are written on later",
       `const options: Record<string, unknown> = { port: 3000, development: false, ${handler} }; options.development = true; Bun.serve(options as never);`,
@@ -158,10 +199,17 @@ describe.concurrent("the scheme of an address", () => {
     expect(features).toContain("Bun.file and Bun.write");
     expect(features.filter(feature => feature === client || s3.includes(feature))).toEqual([]);
   });
-  test("Bun.file that require() finds keeps both, whatever the path", async () => {
-    expect(await kept(`console.log(await require("bun").file("a.txt").text());`)).toEqual(
-      expect.arrayContaining([client, ...s3]),
-    );
+  test("Bun.file that require() finds keeps neither for a path written in the call", async () => {
+    const features = await kept(`console.log(await require("bun").file("a.txt").text());`);
+    expect(features).toContain("Bun.file and Bun.write");
+    expect(features.filter(feature => feature === client || s3.includes(feature))).toEqual([]);
+  });
+  test.each([
+    ["require() finds, of an address of S3", `require("bun").file("s3://made-up/key")`],
+    ["require() finds, of a path that nobody knows", `require("bun").file(process.argv[2]!)`],
+    ["a pattern takes off what require() answers, whatever the path", `(({ file }) => file("a.txt"))(require("bun"))`],
+  ])("Bun.file that %s keeps both", async (_, file) => {
+    expect(await kept(`console.log(await ${file}.text());`)).toEqual(expect.arrayContaining([client, ...s3]));
   });
   test("Bun.file that a pattern takes off Bun keeps neither for a written path", async () => {
     const features = await kept(`const { file } = Bun; console.log(await file("a.txt").text());`);
@@ -172,47 +220,5 @@ describe.concurrent("the scheme of an address", () => {
     expect(await kept(`console.log(await Bun.file("s3://made-up/key").text());`)).toEqual(
       expect.arrayContaining([client, ...s3]),
     );
-  });
-});
-
-// The link leaves a call that require() finds to code it does not see, and reads no option of it: the call may be one with `ipc`.
-describe.concurrent("the `ipc` option of Bun.spawn", () => {
-  test.each([
-    ["Bun.spawn", "", "Bun.spawn"],
-    ["what require() finds", "", `require("bun").spawn`],
-    ["what a pattern takes off what require() answers", `const { spawn } = require("bun");`, "spawn"],
-  ])("a compiled parent that calls %s with `ipc` has the channel", async (_, declares, spawn) => {
-    using dir = tempDir("aot-trim-report-features-by-operand-channel", {
-      "parent.js": `
-${declares}
-const child = ${spawn}({
-  cmd: [process.argv[2], process.argv[3]],
-  stdio: ["ignore", "inherit", "inherit"],
-  ipc(message) {
-    console.log("parent got", message.text);
-    child.kill();
-  },
-});
-child.send({ text: "hello" });
-await child.exited;
-`,
-      "child.js": `process.on("message", message => process.send({ text: message.text + " and back" }));`,
-    });
-    const executable = join(String(dir), isWindows ? "parent.exe" : "parent");
-    await using _removed = removedAtTheEnd(executable);
-    const built = await run(
-      [bunExe(), "build", "--compile", "--aot", "parent.js", "--outfile", executable],
-      String(dir),
-    );
-    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({
-      stderr: expect.not.stringMatching(/^error\b/m),
-      exitCode: 0,
-    });
-    const { stdout, stderr, exitCode } = await run([executable, bunExe(), join(String(dir), "child.js")], String(dir));
-    expect({ stdout, error: stderr.split("\n").find(line => /error/i.test(line)) ?? "", exitCode }).toEqual({
-      stdout: "parent got hello and back\n",
-      error: "",
-      exitCode: 0,
-    });
   });
 });

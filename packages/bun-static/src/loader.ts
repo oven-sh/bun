@@ -89,8 +89,14 @@ var __aboveExports = {
     return __defProp(Object.assign(Object.create(Object.create(null)), this), Symbol.toStringTag, { value: "Module" });
   },
 }`;
-/** For `__toCommonJS`. */
-const REQUIRED_NAMESPACE = `if (Object.isFrozen(from)) __export(entry, {}); `;
+/** For `__toCommonJS`. To change the prototype at run time would take dynamic objects. */
+const withClosedResult = (helper: string) =>
+  helper
+    .replace("__defProp({}, ", "__defProp(Object.isFrozen(from) ? Object.create(__aboveExports) : {}, ")
+    .replace(
+      "__moduleCache.set(",
+      `if (Object.isFrozen(from)) Object.freeze(__defProp(entry, Symbol.toStringTag, { value: "Module" })); $&`,
+    );
 /** The bundler makes an import of a `require` of or in these packages. */
 const REACT = /\/node_modules\/(react(-dom|-is|-refresh|-client|-server)?|scheduler)\//;
 /** An import from CommonJS has the value that the file left. A getter still waits for its first use. */
@@ -297,7 +303,7 @@ export function emulateLoader(
   const extended = new Set(source.matchAll(/__reExport\(([\w$]+)/g).map(([, name]) => name));
   // Bun lets a program set that.
   const marksNamespaces = /\.__esModule = (?<!exports\d*\.__esModule = )/.test(source);
-  let [hasNamespaces, cachesRequired] = [false, 0];
+  let [hasNamespaces, converter]: [boolean, Node?] = [false];
 
   const isExact = source.length < MAX_EXACT_SOURCE;
   for (const s of statementsOf(source)) {
@@ -326,7 +332,7 @@ export function emulateLoader(
       hasNamespaces = !!replace(init, EXPORT_HELPER);
     else if (helper === "__toESM" && IMPORT_HELPER.match(/(?<![".])__\w+/g)!.every(name => topLevel.has(name)))
       replace(init, IMPORT_HELPER);
-    else if (helper === "__toCommonJS") cachesRequired = s.start + text(s).indexOf("__moduleCache.set(from, entry)");
+    else if (helper === "__toCommonJS") converter = init;
     else if (s.type === "ExportDefaultDeclaration" && isUnwrapped) replace(s, "");
     else visit(s, !!wrapper);
     if (hasNamespaces && s.expression?.callee?.name === "__export") {
@@ -355,8 +361,7 @@ export function emulateLoader(
   const lasting = [...databases, ...exported.values()];
   const keeper = lasting.length && /"(bun|node):sqlite"/.test(source) ? `\n;() => [${lasting}];` : "";
 
-  if (hasNamespaces && source.startsWith("__moduleCache", cachesRequired))
-    edits.push([cachesRequired, cachesRequired, REQUIRED_NAMESPACE]);
+  if (hasNamespaces && converter) replace(converter, withClosedResult(text(converter)));
   for (const [name, at] of throwing)
     if (tried.has(name) && requests.get(name)! > 1 && name !== main) edits.push([at, at, `"${RUNS_AGAIN}";`]);
   // The bundler may use these without declaring them.

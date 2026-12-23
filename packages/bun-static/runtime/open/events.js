@@ -247,6 +247,7 @@ provideClass(
         once: !!options?.once,
         passive: !!options?.passive,
         signal,
+        target: signal && this,
         resists: !!options?.$kResistStopPropagation,
         follows: options?.$kFollows,
         isRemoved: false,
@@ -254,7 +255,7 @@ provideClass(
       };
       if (signal?.$$aborted || findListener(this, type, callback, entry.capture)) return;
       this.$$listeners.push(entry);
-      if (signal) (signal.$$onAbort ??= new Map()).set(entry, this);
+      if (signal && (signal.$$onAbort ??= new Set()).add(entry).size > 64) dropLostTargets(signal);
       (listenersChanged(this), listenersChanged(signal));
     },
     removeEventListener(type, callback, options = undefined) {
@@ -377,7 +378,23 @@ function controllerInEngine(signal) {
   return (moveListeners(signal, real), controller);
 }
 function removeDependents(signal) {
-  if (signal.$$onAbort) for (const [entry, target] of signal.$$onAbort) removeEntry(target, entry);
+  if (signal.$$onAbort) for (const entry of signal.$$onAbort) removeEntry(entry.target, entry);
+}
+let [dependentLimit, dependentPages] = [4096, 1024];
+/** A lasting signal must not keep the targets that it would remove listeners from. */
+function dropLostTargets(signal) {
+  "use shared";
+  "use rare";
+  const entries = signal.$$onAbort;
+  if (entries.size < dependentLimit && $c_dyn_used_pages() < dependentPages) return;
+  // Once the engine has the listeners, the target no longer leads to their entries.
+  const loose = listOnly($any([]));
+  for (const entry of entries) if (!entry.target.$$real) $push(loose, entry);
+  for (const entry of loose) entries.delete(entry);
+  $c_dyn_drop_unheld(loose);
+  for (const entry of loose) if (entry) entries.add(entry);
+  dependentLimit = 2 * entries.size + 64 * $c_dyn_used_pages() + 4096;
+  dependentPages = 2 * $c_dyn_used_pages() + 1024;
 }
 function announceAbort(signal) {
   removeDependents(signal);

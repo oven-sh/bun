@@ -129,8 +129,8 @@ class NodeHTTPServerSocket {
   }
   onData(bytes) {
     this.#read(bytes);
-    // Before any other input, which may be that of a client in this process.
-    if (this.#closing) ($prelude.runJobs(), this.#reportClose());
+    // Before any other input, which may be that of a client in this process. It is a task in Bun, and so may not follow a fatal error.
+    if (this.#closing && ($prelude.runJobs(), !$prelude.hasFailed() && !$prelude.engineLeads())) this.#reportClose();
   }
   #read(bytes) {
     const handle = this.#handle;
@@ -388,7 +388,8 @@ class NodeHTTPServerSocket {
     this.#channel.close(resets);
     this.#closeError = errno;
     this.#closing = this.#release();
-    $prelude.soon(() => this.#reportClose());
+    const report = () => this.#reportClose();
+    $prelude.engineLeads() ? require("./mail").postOwn(report) : $prelude.soon(report);
   }
   #reportClose() {
     const responses = this.#closing;

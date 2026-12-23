@@ -69,7 +69,7 @@ let isPollDue = false;
 $prelude.hooks.beforePoll = () => void ([isPollDue, polling.round] = [true, 0]);
 $prelude.pollWith((timeout, round, hasImmediates, onlyOfBatch) => {
   polling.hasImmediates = !!hasImmediates;
-  if (!round) [hasSent, isPollDue, polling.round] = [false, false, 0];
+  if (!round) [hasSent, isPollDue, polling.round] = [hasSent && !!onlyOfBatch, false, 0];
   else if (round !== polling.round) {
     const event = $sys.nextEvent(0, true);
     if (event >= 0) return serve(event, round);

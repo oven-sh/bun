@@ -280,7 +280,7 @@ function makeRealResponse() {
   const { status, statusText, method, url, redirected } = state;
   const { facts, sizeHint } = state.body;
   return state.move(this, (body, headers) => {
-    const real = newInEngine("Response", body, { __proto__: null, statusText, headers, method });
+    const real = $prelude.engine("newResponse", body, statusText, headers, method);
     return amended(state.shareHeaders(real), status, url, redirected, state.fields?.facts, facts, sizeHint);
   });
 }

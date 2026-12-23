@@ -1084,6 +1084,17 @@ function bridge(roots, units, open) {
     // False means that the program has not looked at the value. Otherwise its toJSON has run already.
     return jsonResponse(text === false ? value : { toJSON() {} }, options);
   }
+  const [{ stringify }, { __lookupGetter__ }] = [JSON, Object.prototype];
+  const isInert = o => !isProxy(o) && !isStatic(o);
+  const dataAt = (o, key) => (__lookupGetter__.call(o, key) ? undefined : o[key]);
+  const isLeaf = x => x === null || typeof x === "string" || typeof x === "number" || typeof x === "boolean";
+  /** Not with a date or a BigInt, whose toJSON only the program knows. */
+  function isFlat(o) {
+    if (typeof o !== "object" || !o) return isLeaf(o);
+    if (!isInert(o) || Object.getPrototypeOf(o) !== Object.prototype || "toJSON" in o) return false;
+    for (const key in o) if (!isLeaf(dataAt(o, key))) return false;
+    return true;
+  }
   const addInspector = f => typeof f === "function" && (INSPECTORS.add(f), SPECIAL.add(f));
   [console.table, tableOf, Bun.deepMatch, ...TESTS, ...MOVERS].forEach(addInspector);
   /** Nothing else has the results of these. See static_tier/gifts.h. */
@@ -1876,6 +1887,15 @@ function bridge(roots, units, open) {
       describeResponse: binding.describeResponse,
       pairsInLines: text => text.split("\0").map(line => line.split("\n")),
       amend: (o, ...list) => void binding.amend(o, list),
+      /** Static options would need a wrapper, and a request for each of them. */
+      newResponse: (body, statusText, headers, method) =>
+        OPERATIONS.new(Response, body, { __proto__: null, statusText, headers, method }),
+      /** Undefined unless all items are flat, like the rows of a query. So nothing of the program runs. */
+      textOfRows(list) {
+        if (!isInert(list) || "toJSON" in list) return;
+        for (let n = 0; n < list.length; n++) if (!isFlat(dataAt(list, n))) return;
+        return stringify(list);
+      },
       bytesInMemory: blob => Bun.peek(new Blob([blob]).bytes()),
       giveNative: (file, name, list) => binding.native(file + ":" + name)([...list]),
       /** A call of the wrapper itself is slower, and has a frame that would show in the stacks of errors. */

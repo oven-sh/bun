@@ -2458,8 +2458,13 @@ function writeJSON(at, x, gap, indent, depth, replacer, names, ancestor) {
   const inner = gap && indent + gap;
   if ($is(x, "array") || ((__open ? isExotic(x) : $is(x, "host")) && isArray(x))) {
     if ($isSparse(x)) SPARSE.limit(x);
+    const n = $is(x, "array") && (!__open || $isRegular(x)) ? x.length : lengthToWrite(x);
+    if (__inParts && $is(x, "host") && n > 3 && !gap && !replacer && !names) {
+      const text = engine("textOfRows", x);
+      if (typeof text === "string") return $c_text_add(at, text);
+    }
     const first = (at = $c_text_unit(at, 91));
-    for (let i = 0, n = $is(x, "array") && (!__open || $isRegular(x)) ? x.length : lengthToWrite(x); i < n; i++) {
+    for (let i = 0; i < n; i++) {
       at = $c_text_add(i ? $c_text_unit(at, 44) : at, inner);
       const given = !$is(x, "array") || (__open && !$isRegular(x)) ? x[i] : i < x.length ? $at(x, i) : undefined;
       if (!replacer && typeof given === "number") at = $c_text_number(at, given);

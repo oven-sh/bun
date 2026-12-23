@@ -22,6 +22,7 @@ const STARTS_ENGINE = {
   globals: true,
   texts: false,
   posted: true,
+  rows: true,
 };
 for (const [name, startsEngine] of Object.entries(STARTS_ENGINE))
   test.concurrent.skipIf(!hasTier).each([[[...PARTS, "--check"]], [PARTS], [[]]])(`${name} %j`, async flags => {
@@ -51,6 +52,14 @@ test.concurrent.skipIf(!hasTier).each([
   [
     "ticks",
     `vm.runInThisContext("1"); let n = 0; for (; n < 2000; n++) await new Promise(f => process.nextTick(f)); console.log(n);`,
+  ],
+  [
+    "rows that become JSON",
+    `const rows = vm.runInThisContext("Array.from({ length: 2000 }, (_, id) => ({ id, name: 'a' }))"); console.log(JSON.parse(JSON.stringify({ rows })).rows.length);`,
+  ],
+  [
+    "the options of responses",
+    `const read = vm.runInThisContext("r => r.status / 5"); let sum = 0; for (let n = 0; n < 40; n++) sum += read(new Response("a", { status: 250 })); console.log(sum);`,
   ],
 ])("%s take no requests", async (_, code) => {
   using directory = tempDir("bun-static-in-place", { "main.js": `import vm from "node:vm"; ${code}` });

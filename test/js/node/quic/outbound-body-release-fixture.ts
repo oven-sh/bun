@@ -1,6 +1,6 @@
 // The server answers each of argv[2] streams with a 4 MiB setBody(). Both ends
 // keep every stream object, so the GC can't free a finished stream's queue.
-// Prints the RSS growth after the first stream as { deltaMiB }.
+// Prints the growth in resident memory after the first stream as { deltaMiB }.
 import { createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -39,17 +39,27 @@ async function fetchOne() {
   if (arrived !== body.byteLength) throw new Error(`got ${arrived} of ${body.byteLength} bytes`);
 }
 
-// Bun.gc(true) leaves returning freed pages to the OS to background scavengers. Bun.shrink() does it as soon as the VM is idle.
-async function rss() {
-  Bun.gc(true);
-  Bun.shrink();
-  await new Promise(resolve => setImmediate(resolve));
+// RssAnon: the RSS also counts binary pages that first-run code maps. Not smaps_rollup: torvalds/linux 6d065f507d82.
+function residentBytes(): number {
+  if (process.platform === "linux") {
+    const anonymous = /^RssAnon:\s+(\d+) kB$/m.exec(readFileSync("/proc/self/status", "utf8"));
+    // Linux before 4.5 and gVisor have no RssAnon.
+    if (anonymous) return Number(anonymous[1]) * 1024;
+  }
   return process.memoryUsage.rss();
 }
 
+// Bun.gc(true) leaves returning freed pages to the OS to background scavengers. Bun.shrink() does it as soon as the VM is idle.
+async function resident() {
+  Bun.gc(true);
+  Bun.shrink();
+  await new Promise(resolve => setImmediate(resolve));
+  return residentBytes();
+}
+
 await fetchOne();
-const before = await rss();
+const before = await resident();
 for (let i = 0; i < Number(process.argv[2]); i++) await fetchOne();
-console.log(JSON.stringify({ deltaMiB: ((await rss()) - before) / (1024 * 1024) }));
+console.log(JSON.stringify({ deltaMiB: ((await resident()) - before) / (1024 * 1024) }));
 client.destroy();
 server.destroy();

@@ -204,6 +204,8 @@ class Subprocess {
     const { signal, onExit, killSignal, timeout } = plan;
     let isStopped = false;
     const stop = () => void (this.killed || ((isStopped = true), $sys.sendSignal(pid, killSignal)));
+    // The program can dispatch that event too.
+    const abort = () => void (signal.aborted && stop());
     [this.#pid, this.#slots, this.#killSignal] = [pid, plan.slots, killSignal];
     this.#ends = Array.from(ends, (fd, n) =>
       fd < 0 ? undefined : n > 2 ? fd : n ? new Output(fd, plan, stop) : sinkToChild(fd, SOCKET),
@@ -211,7 +213,7 @@ class Subprocess {
     // Whoever reads "stdio" has to close those.
     this.#guards = this.#ends.filter((fd, n) => n > 2 && fd && plan.stdio[n] !== "socket-fd").map(guardOf);
     const timer = timeout ? setTimeout(stop, timeout) : undefined;
-    if (signal) signal.addEventListener("abort", stop);
+    if (signal) signal.addEventListener("abort", abort, { $kResistStopPropagation: true });
 
     const fd = $sys.childDescriptor(pid);
     const check = () => {
@@ -220,7 +222,7 @@ class Subprocess {
       [this.#status, this.#usage] = result;
       this.#waiter instanceof Watch ? this.#waiter.want(0) : clearInterval(this.#waiter);
       if (fd >= 0) $sys.closeDescriptor(fd);
-      if (signal) signal.removeEventListener("abort", stop);
+      if (signal) signal.removeEventListener("abort", abort);
       (clearTimeout(timer), (this.#waiter = undefined));
       if (isStopped) for (const n of [1, 2]) this.#ends[n]?.collect();
       // The exit destroys the stream that has to report a failed write.
@@ -380,8 +382,18 @@ function spawnToFile(first, options) {
     closeSync(fd);
   }
 }
+const ACCESSOR = 8;
+const hasWaiterThread = $sys.startupVariable("BUN_FEATURE_FLAG_FORCE_WAITER_THREAD") !== undefined;
+/** Only the engine calls each getter once, and in Bun's order. */
+function isForEngine(first, second) {
+  const options = Array.isArray(first) ? second : first;
+  if (hasWaiterThread || !$isObject(options) || $prelude.isHost(options)) return hasWaiterThread;
+  return (
+    !!$prelude.partsOfProxy(options) || Object.keys(options).some(key => $prelude.flagsOf(options, key) & ACCESSOR)
+  );
+}
 function spawn(first, second) {
-  const plan = planOf(first, second, false);
+  const plan = !isForEngine(first, second) && planOf(first, second, false);
   if (plan) return new Subprocess(plan);
   const options = optionsOf(first, second);
   // To the engine, any static stream looks fresh.
@@ -393,7 +405,7 @@ function spawn(first, second) {
   return spawnOnTerminal(first, options) ?? spawnToFile(first, options) ?? $leaveToEngine("Bun.spawn", first, second);
 }
 function spawnSync(first, second) {
-  const plan = planOf(first, second, true);
+  const plan = !isForEngine(first, second) && planOf(first, second, true);
   if (!plan) return $leaveToEngine("Bun.spawnSync", first, second);
   const [pid, ends] = start(plan);
   const close = n => ends[n] >= 0 && ($sys.closeDescriptor(ends[n]), (ends[n] = -1));

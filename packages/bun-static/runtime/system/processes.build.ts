@@ -44,7 +44,6 @@ export const patches: Area["patches"] = {
       `get WriteStream() { return prototypeOfWriteStream.get(), tty.WriteStream = WriteStream; },
       set WriteStream(value) { Reflect.defineProperty(tty, "WriteStream", { value, writable: true }); },`,
     ],
-  "node:readline": [[`require("internal/util/inspect")`, "nodeInspect"]],
   ],
   "internal/repl/node-inspect": [
     [`require("internal/util/inspect")`, `require("node:util")`],

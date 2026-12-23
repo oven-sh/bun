@@ -264,7 +264,7 @@ impl Debugger {
 
                     let now = bun_core::Timespec::now(bun_core::TimespecMockMode::ForceRealTime);
                     let timeout = deadline.duration(&now.min_ignore_epoch(deadline));
-                    this.uws_loop().tick_with_timeout(Some(&timeout), now.ns());
+                    this.event_loop().poll(Some(&timeout), now.ns());
 
                     if bun_core::Environment::ENABLE_LOGS {
                         bun_core::scoped_log!(

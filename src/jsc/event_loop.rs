@@ -81,6 +81,9 @@ pub struct EventLoop {
     /// See `TaskTag::is_plugin_request`: as other threads post them, and as this thread has taken them.
     concurrent_plugin_requests: ConcurrentQueue,
     plugin_requests: UnsafeCell<Queue>,
+    /// See `TaskTag::runs_after_poll`: as other threads post them, and as [`Self::poll`] has taken them.
+    pub(crate) concurrent_after_poll_tasks: ConcurrentQueue,
+    after_poll_tasks: UnsafeCell<Queue>,
     /// How many more times this `tick()` takes what other threads posted to `concurrent_plugin_requests`.
     plugin_request_refills_left: Cell<u32>,
     /// Set only on Bun.spawnSync's isolated loop: how other threads reach *this*
@@ -131,6 +134,8 @@ impl EventLoop {
             concurrent_tasks: ConcurrentQueue::default(),
             concurrent_plugin_requests: ConcurrentQueue::default(),
             plugin_requests: UnsafeCell::new(Queue::init()),
+            concurrent_after_poll_tasks: ConcurrentQueue::default(),
+            after_poll_tasks: UnsafeCell::new(Queue::init()),
             plugin_request_refills_left: Cell::new(Self::CONCURRENT_REFILLS_PER_TICK),
             isolated_poster: OnceCell::new(),
             global: Cell::new(None),
@@ -275,6 +280,7 @@ bun_core::declare_linked! {
         vm: &VirtualMachine,
         counter: &mut u32,
     ) -> Result<(), Stopped>;
+    fn __bun_run_task_after_poll(task: Task, el: &EventLoop, vm: &VirtualMachine);
     /// `ImmediateObject::run`: returns whether the caller still has to run the microtask checkpoint.
     fn __bun_run_immediate_task(task: QueuedImmediate, vm: &VirtualMachine) -> bool;
     /// `ImmediateObject::release_unrun`, while `RuntimeState` is still installed.
@@ -749,9 +755,16 @@ impl EventLoop {
 
     /// Any thread.
     pub(crate) fn post(&self, task: ConcurrentTask::OwnedConcurrentTask) {
-        match task.tag().is_plugin_request() {
-            true => self.concurrent_plugin_requests.push(task),
-            false => self.concurrent_tasks.push(task),
+        match task.tag() {
+            tag if tag.is_plugin_request() => self.concurrent_plugin_requests.push(task),
+            tag if tag.runs_after_poll() => self.concurrent_after_poll_tasks.push(task),
+            // An exit does not overtake one that the same thread has posted before.
+            bun_event_loop::task_tag::ProcessWaiterThreadTask
+                if !self.concurrent_after_poll_tasks.is_empty() =>
+            {
+                self.concurrent_after_poll_tasks.push(task)
+            }
+            _ => self.concurrent_tasks.push(task),
         }
     }
 
@@ -949,7 +962,8 @@ impl EventLoop {
                 self.concurrent_plugin_requests.pop_batch(),
             );
             let _ = self.promote_yield_tasks();
-            while let Some(task) = self.next_task() {
+            self.take_after_poll_tasks();
+            while let Some(task) = self.next_task().or_else(|| self.next_after_poll_task()) {
                 // SAFETY: JS thread, heap alive; `task` just left the queue.
                 unsafe { self.release_task_unrun(task) };
             }
@@ -973,7 +987,11 @@ impl EventLoop {
     }
 
     pub(crate) fn is_drained(&self) -> bool {
-        !self.has_pending_tasks() && self.immediate_task_count() == 0
+        !self.has_pending_tasks()
+            && self.immediate_task_count() == 0
+            && self.concurrent_after_poll_tasks.is_empty()
+            // SAFETY: a read of the length.
+            && unsafe { &*self.after_poll_tasks.get() }.readable_length() == 0
     }
 
     pub fn enqueue_immediate_task(&self, task: QueuedImmediate) {
@@ -1011,6 +1029,36 @@ impl EventLoop {
             let _ = tasks.write_item(task);
         }
         true
+    }
+
+    /// Waits for I/O and dispatches it. See [`uws::Loop::tick_with_timeout`].
+    #[inline]
+    pub fn poll(&self, timeout: Option<&bun_core::Timespec>, now_ns: u64) {
+        if !self.concurrent_after_poll_tasks.is_empty() {
+            return self.poll_ahead_of_tasks();
+        }
+        self.uws_loop.tick_with_timeout(timeout, now_ns);
+    }
+
+    /// Only a poll that starts after a task was posted has all the I/O that was ready by then.
+    #[cold]
+    fn poll_ahead_of_tasks(&self) {
+        self.take_after_poll_tasks();
+        self.uws_loop.tick_without_idle();
+        while let Some(task) = self.next_after_poll_task() {
+            __bun_run_task_after_poll(task, self, self.vm_ref());
+        }
+    }
+
+    fn take_after_poll_tasks(&self) {
+        // SAFETY: tasks are only moved between queues.
+        let tasks = unsafe { &mut *self.after_poll_tasks.get() };
+        Self::take_concurrent_tasks(tasks, self.concurrent_after_poll_tasks.pop_batch());
+    }
+
+    fn next_after_poll_task(&self) -> Option<Task> {
+        // SAFETY: the borrow ends before the caller runs the task.
+        unsafe { &mut *self.after_poll_tasks.get() }.read_item()
     }
 
     /// `tickImmediateTasks` — swaps the two
@@ -1271,7 +1319,7 @@ impl EventLoop {
             // `tick()` below can start work (e.g. a --hot reload) whose only wake
             // source is a cross-thread `wakeup()`; bound the park, same as the GC
             // timerfd used to.
-            loop_.tick_with_timeout(
+            self.poll(
                 Some(&bun_core::Timespec { sec: 1, nsec: 0 }),
                 uws::NOW_NS_UNKNOWN,
             );

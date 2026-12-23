@@ -1353,6 +1353,15 @@ fn spawn_maybe_sync(
             Subprocess::js::terminal_set_cached(out, cx.global(), terminal_js_value);
         }
 
+        // `on_process_exit` reads stdout and stderr itself.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if subprocess.ipc().is_some()
+            || (subprocess.stdio_pipes.get().iter())
+                .any(|pipe| matches!(pipe, ExtraPipe::OwnedFd(_)))
+        {
+            subprocess.process.reap_after_poll();
+        }
+
         match subprocess.process.watch_even_if_gone() {
             sys::Result::Ok(()) => {}
             sys::Result::Err(_) => {

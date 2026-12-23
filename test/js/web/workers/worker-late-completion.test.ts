@@ -229,6 +229,15 @@ const ROWS: Row[] = [
     skip: !isLinux && !isAndroid,
   },
   {
+    name: "exit of a child with an IPC channel, which the waiter thread leaves to the loop",
+    worker: `const child = Bun.spawn({ cmd: ["true"], ipc() {} });`,
+    untilPosted: `while (!require("node:fs").readFileSync("/proc/" + child.pid + "/stat", "latin1").includes(") Z ")) Bun.sleepSync(1);`,
+    onExit: `require("node:child_process").execFile(process.execPath, ["-e", "0"], () => {});`,
+    weak: "ProcessZombieTask",
+    env: { BUN_GARBAGE_COLLECTOR_LEVEL: "0", BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1" },
+    skip: !isLinux && !isAndroid,
+  },
+  {
     name: "BroadcastChannel message from another thread",
     // The oldest channel gets a message first, and the gate does not hold what is for the parent.
     prelude: `data.posted = new Int32Array(new SharedArrayBuffer(4));

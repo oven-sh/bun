@@ -95,6 +95,7 @@ pub mod task_tag {
         PosixSignalTask,
         MemoryPressureTask,
         ProcessWaiterThreadTask,
+        ProcessZombieTask,
         FlushPendingFileSinkTask,
         RunTestsTask,
         RuntimeTranspilerStore,
@@ -227,6 +228,12 @@ impl TaskTag {
     #[inline]
     pub fn is_plugin_request(self) -> bool {
         self == task_tag::BundleV2PluginResolve || self == task_tag::BundleV2PluginLoad
+    }
+
+    /// Stands in for an event of the poll: it belongs to no context, and is no reason to poll once more.
+    #[inline]
+    pub fn runs_after_poll(self) -> bool {
+        self == task_tag::ProcessZombieTask
     }
 
     /// The tag's identifier, for diagnostics.

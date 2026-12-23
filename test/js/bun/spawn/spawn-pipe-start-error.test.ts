@@ -124,6 +124,10 @@ test.skipIf(!isWindows || !isDebug)("spawn: kills the child if its IPC channel f
 // nothing to reap, as when a tracer has yet to let go of the zombie.
 //
 // PIDFD_OPEN_ESRCH=1 fails every pidfd_open with ESRCH, as when something else has reaped the child.
+//
+// FAIL_WAITID=ENOSYS fails every waitid(), as a sandbox can. FAIL_WAITID=EINTR interrupts it unless it is a retry.
+//
+// STOP_TRACED=1 makes the parent the tracer of the process, and stops it.
 const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
 
 const SHIM_C = /* c */ `
@@ -138,6 +142,7 @@ const SHIM_C = /* c */ `
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -223,11 +228,26 @@ static void fail_pidfd_open(unsigned error) {
 
 __attribute__((constructor)) static void on_load(void) {
   if (getenv("PIDFD_OPEN_ESRCH")) fail_pidfd_open(ESRCH);
+  if (getenv("STOP_TRACED") && ptrace(PTRACE_TRACEME, 0, 0, 0) == 0) raise(SIGUSR1);
+}
+
+static __thread int is_retry;
+
+int waitid(idtype_t type, id_t id, siginfo_t *info, int options) {
+  static int (*real_waitid)(idtype_t, id_t, siginfo_t *, int);
+  const char *error = getenv("FAIL_WAITID");
+  if (error && (strcmp(error, "ENOSYS") == 0 || (is_retry = !is_retry))) {
+    errno = strcmp(error, "ENOSYS") == 0 ? ENOSYS : EINTR;
+    return -1;
+  }
+  if (!real_waitid) real_waitid = (int (*)(idtype_t, id_t, siginfo_t *, int))dlsym(RTLD_NEXT, "waitid");
+  return real_waitid(type, id, info, options);
 }
 
 pid_t wait4(pid_t pid, int *status, int options, struct rusage *usage) {
   static pid_t (*real_wait4)(pid_t, int *, int, struct rusage *);
   static int waits;
+  is_retry = 0;
   if (getenv("LOSE_PIDFD_OPEN") && syscall(SYS_gettid) == getpid()) {
     int nth = waits++;
     if (nth == 0) {
@@ -609,6 +629,89 @@ test.skipIf(!isLinux || !cc)("a child that Bun.spawnSync gave up doesn't keep th
   });
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
   expect({ stdout, exitCode }).toEqual({ stdout: "ENOSPC\n", exitCode: 13 });
+});
+
+// After ENOSYS the thread reaps the child itself, and the exit is reported before the loop has polled the channel.
+test.skipIf(!isLinux || !cc).concurrent.each([
+  ["ENOSYS", "advanced", "reaped"],
+  ["ENOSYS", "json", "reaped"],
+  ["EINTR", "json", "zombie"],
+])("the last messages arrive if the waiter thread's waitid fails with %s (%s)", async (error, serialization, state) => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const env = { ...process.env, LD_PRELOAD: undefined };
+       const messages = [];
+       const { promise: disconnected, resolve: onDisconnect } = Promise.withResolvers();
+       const child = Bun.spawn({
+         cmd: [process.execPath, "-e", "process.send('first'); process.send({ second: 2 }); process.send('last');"],
+         env,
+         serialization: ${JSON.stringify(serialization)},
+         ipc: (message, subprocess) => messages.push([message, subprocess === child]),
+         onDisconnect,
+       });
+       function state() {
+         try {
+           const stat = require("node:fs").readFileSync("/proc/" + child.pid + "/stat", "latin1");
+           // With one thread left.
+           return /^\\d+ \\(.*\\) Z (?:-?\\d+ ){16}1 /s.test(stat) ? "zombie" : "running";
+         } catch {
+           return "reaped";
+         }
+       }
+       for (const deadline = Date.now() + 30_000; state() === "running"; Bun.sleepSync(1)) {
+         if (Date.now() > deadline) throw new Error("the child is still running");
+       }
+       // The thread looks at its processes in the order they came, and this call waits for it to get to the last one.
+       Bun.spawnSync({ cmd: ["true"], env, timeout: 30_000 });
+       const before = state();
+       await disconnected;
+       console.log(JSON.stringify({ before, messages, exitCode: await child.exited, connected: child.connected }));`,
+    ],
+    env: {
+      ...bunEnv,
+      BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1",
+      FAIL_EPOLL_CTL: "pty-writer-mod",
+      FAIL_WAITID: error,
+      LD_PRELOAD: join(String(dir), "shim.so"),
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const messages = ["first", { second: 2 }, "last"].map(message => [message, true]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: JSON.stringify({ before: state, messages, exitCode: 0, connected: false }) + "\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+// waitid() tells a tracer of the stop, whatever it asks for.
+test.skipIf(!isLinux || !cc)("the waiter thread does not take a traced child that has stopped for dead", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const env = { PATH: process.env.PATH };
+       const traced = { ...env, LD_PRELOAD: ${JSON.stringify(join(String(dir), "shim.so"))}, STOP_TRACED: "1" };
+       const child = Bun.spawn({ cmd: ["true"], env: traced, ipc() {} });
+       const state = () => /\\) (\\w) /.exec(require("node:fs").readFileSync("/proc/" + child.pid + "/stat", "latin1"))[1];
+       for (const deadline = Date.now() + 30_000; state() !== "t"; Bun.sleepSync(1)) {
+         if (Date.now() > deadline) throw new Error("the state of the child is " + state());
+       }
+       await Bun.spawn({ cmd: ["true"], env, ipc() {} }).exited;
+       child.kill("SIGKILL");
+       await child.exited;
+       console.log(child.signalCode);`,
+    ],
+    env: { ...bunEnv, BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "SIGKILL\n", stderr: "", exitCode: 0 });
 });
 
 // The event loop watched fd 0 for its exit.

@@ -690,7 +690,11 @@ impl CreateCommand {
                 {
                     // The copy of a read-only file is read-only.
                     let path = Path::from_parts(&[destination, b"package.json"]);
-                    let _ = bun_sys::chmod(&path, stat.st_mode as bun_core::Mode | 0o200);
+                    if let Ok(copy) = bun_sys::lstat(&path)
+                        && bun_sys::is_regular_file(copy.st_mode as _)
+                    {
+                        let _ = bun_sys::chmod(&path, copy.st_mode as bun_core::Mode | 0o200);
+                    }
                     let (contents, file) = bun_sys::File::open(&path, bun_sys::O::RDWR, 0)
                         .and_then(|file| Ok((file.read_to_end()?, file)))
                         .unwrap_or_else(|err| {
@@ -1318,9 +1322,14 @@ fn file_copier_copy(
             let infile = bun_sys::openat(entry.dir, entry.basename, bun_sys::O::RDONLY, 0)
                 .map(bun_sys::CloseOnDrop::new)?;
 
-            // What was executable stays executable.
-            if let Ok(stat) = infile.stat() {
-                let _ = bun_sys::fchmod(outfile.fd(), stat.st_mode as bun_core::Mode);
+            // What was executable stays executable, but the destination gains no reader or writer.
+            if let Ok(stat) = infile.stat()
+                && let Ok(destination) = outfile.stat()
+            {
+                let had = destination.st_mode as bun_core::Mode;
+                let executable_if_readable = (had & 0o044) >> 2;
+                let mode = stat.st_mode as bun_core::Mode & (!0o077 | had | executable_if_readable);
+                let _ = bun_sys::fchmod(outfile.fd(), mode);
             }
 
             if let Err(err) = CopyFile::copy_file(infile.fd(), outfile.fd()) {

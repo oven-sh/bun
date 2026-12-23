@@ -188,7 +188,7 @@ method lookups into direct calls.
 A dead one would still be a root, and the first node of a linked queue would keep all later ones. So the image lists its _pieces_: storage, and the objects that are not constants anywhere.
 Each time the heap has grown fourfold, or at a full collection once allocation has paid for it, a conservative search from all other roots clears the pieces that point at the heap and are not reached (`static_tier/mortal.h`).
 It ends once it has reached them all, which mostly takes none of the heap. With `--check`, it runs often and clears any dead piece.
-A program that spells `WeakRef` or `FinalizationRegistry`, or has an addon or `bun:ffi`, only clears a piece that starts a chain of thousands of cells, since the image lacks the fields and variables that only the build uses.
+A program that spells `WeakRef` or `FinalizationRegistry`, or has an addon or `bun:ffi`, only clears a piece that starts a chain of thousands of cells, and none that a field or a variable leads to which only the build uses (`keepUnread`).
 
 **Where the snapshot stops decides how well a program compiles.** Most classes and prototypes that are made at run time are dynamic,
 and the whole of a CommonJS dependency is inside one top-level statement. Two things push the stop later:
@@ -1227,6 +1227,7 @@ A global variable of the program is told to the engine at each store. One that i
 Each side keeps what it has sent in a table. An exposed object is released when its wrapper is collected, and the bridge forces a collection when the tables or the static heap have grown.
 A handle is released when only the table still has it.
 For cycles through both heaps, the forced collection first asks which static objects only the tables hold (`trace_listed`), and copies the edges among them into the engine's heap. Its collector then decides for both.
+A closed program that has shown no such cycles only asks once its heaps have doubled and it has more wrappers (`doesWithoutTrace`).
 Those objects may be most of the program's state, so the graph is first reduced to the paths among what is in the tables (`LooseGraph`): a cycle becomes one node, and so does all that only one node leads to, and dead ends are left out.
 While the heaps are small, this happens much sooner, if a young collection leaves much in the tables. The size of what survives puts off the next one, so that tracing takes about a tenth of the elapsed time at most. After one that has freed little, the tables have to grow twice as much (`pace` in `runtime/engine.js`).
 A busy server gets several such pauses a second, so they are kept short: the program goes on a little between the young collection, the full one, and the engine's sweep.

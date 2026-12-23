@@ -667,6 +667,10 @@ declare const either: Shape | Store;
       ],
       ["(services, node) => services.esTreeNodeToTSNodeMap.get(node).kind", "Node.kind"],
       ["(services, node) => services.tsNodeToESTreeNodeMap.get(node)", "tsNodeToESTreeNodeMap.get"],
+      [
+        `services => { try { services.program.emit; } catch (error) { error.message = "a: " + error.message; throw error; } }`,
+        "Program.emit",
+      ],
     ])(
       "a rule that reads anything else is skipped, and the error says what it read: %s",
       async (reads, named) => {

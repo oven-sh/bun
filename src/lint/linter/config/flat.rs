@@ -38,7 +38,7 @@ impl ConfigError {
 /// Loads a JavaScript plugin: [`Host::load_located`](crate::js_plugin::Host). It gets the plugin's `$jsPlugins` entry
 /// and the prefix of its rules.
 pub type LoadLocatedPlugin<'l> =
-    dyn FnMut(&Json, &[u8]) -> Result<Arc<js_plugin::Plugin>, Vec<u8>> + 'l;
+    dyn FnMut(&Json, &[u8]) -> Result<Arc<js_plugin::Plugin>, js_plugin::PluginError> + 'l;
 
 /// State collected while the objects are read.
 pub(super) struct Reader<'r> {
@@ -1085,6 +1085,7 @@ impl Reader<'_> {
                 || location.get(b"described").is_some()
             {
                 self.js_plugins.push(load(location, prefix).map_err(|why| {
+                    let why = why.message();
                     ConfigError::new(&[b"Failed to load the plugin \"", prefix, b"\": ", &why])
                 })?);
                 self.js_plugin_location_indices.push(location_index as u32);

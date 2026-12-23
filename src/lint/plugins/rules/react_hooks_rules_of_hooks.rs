@@ -674,8 +674,23 @@ pub struct State<'a> {
     starts: Vec<usize>,
 }
 
-/// The hint for a conditional hook. Points at the condition or early return that decides whether `func` calls `hook`.
-fn why_conditional<'a>(hook: Expr<'a>, func: Func<'a>) -> Option<String> {
+/// What makes a hook conditional.
+enum Conditional {
+    Condition { line: u32 },
+    EarlyReturn { line: u32 },
+}
+
+impl Conditional {
+    fn hint(self) -> String {
+        match self {
+            Self::Condition { line } => format!("Depends on the condition on line {line}."),
+            Self::EarlyReturn { line } => format!("The return on line {line} can skip this hook."),
+        }
+    }
+}
+
+/// The condition or early return that decides whether `func` calls `hook`.
+fn why_conditional<'a>(hook: Expr<'a>, func: Func<'a>) -> Option<Conditional> {
     let file = hook.file();
     let mut inner = Node::Expr(hook);
     for outer in inner.ancestors().take_while(|it| *it != Node::Func(func)) {
@@ -697,9 +712,7 @@ fn why_conditional<'a>(hook: Expr<'a>, func: Func<'a>) -> Option<String> {
         };
         if decides {
             let line = file.line_of(outer.span().start);
-            return Some(format!(
-                "Depends on the condition on line {line}."
-            ));
+            return Some(Conditional::Condition { line });
         }
         inner = outer;
     }
@@ -708,9 +721,7 @@ fn why_conditional<'a>(hook: Expr<'a>, func: Func<'a>) -> Option<String> {
         .filter(|it| it.span().end <= hook.span().start)
         .min_by_key(|it| it.span().start)?;
     let line = file.line_of(early.span().start);
-    Some(format!(
-        "The return on line {line} can skip this hook."
-    ))
+    Some(Conditional::EarlyReturn { line })
 }
 
 impl Rule for RulesOfHooks {
@@ -1086,7 +1097,8 @@ impl RulesOfHooks {
                         function_name.map_or(&b""[..], |it| cx.slice(it.span())),
                     )
                     .hint_with(|| {
-                        why_conditional(hook, func?).filter(|_| message.text == CONDITIONAL.text)
+                        let why = why_conditional(hook, func?).filter(|_| message.text == CONDITIONAL.text);
+                        why.map(Conditional::hint)
                     });
             }
         }

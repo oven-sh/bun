@@ -849,7 +849,7 @@ impl<S: RuleSet> Linter<S> {
                     }
                     Err(failure) => {
                         let asks_for_types = |it: &RunningJs| {
-                            host.asks_for_types(&it.configured.rule, &failure.message)
+                            host.asks_for_types(&it.configured.rule, &failure.error)
                         };
                         let at = failure.rule.map(|it| it as usize);
                         if let Some(at) =
@@ -859,8 +859,7 @@ impl<S: RuleSet> Linter<S> {
                             if can_have_types && !had_asked[at] {
                                 continue;
                             }
-                            let unknown =
-                                js_plugin::Host::unknown_type_information(&failure.message);
+                            let unknown = js_plugin::Host::unknown_type_information(&failure.error);
                             if waits_for_types && unknown.is_none() {
                                 return needs_types();
                             }
@@ -869,9 +868,8 @@ impl<S: RuleSet> Linter<S> {
                             for failure in std::iter::once(&failure).chain(&failure.others) {
                                 let at = failure.rule.map_or(usize::MAX, |it| it as usize);
                                 if let Some(it) = running_js.get(at) {
-                                    let message = &failure.message;
                                     let unknown =
-                                        js_plugin::Host::unknown_type_information(message);
+                                        js_plugin::Host::unknown_type_information(&failure.error);
                                     skip(&it.configured.rule, unknown);
                                     stopped[at] = true;
                                 }
@@ -1390,7 +1388,7 @@ fn js_failure(
     config: &ResolvedConfig,
 ) -> Result<LintMessage, Vec<u8>> {
     let error = ThrownError {
-        error_text: &failure.message,
+        error_text: &failure.error.message(),
         at: failure.at,
         rule: rule.map(|it| &it.configured.rule.id[..]),
     };

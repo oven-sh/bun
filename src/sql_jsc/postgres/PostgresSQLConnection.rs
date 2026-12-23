@@ -1439,9 +1439,7 @@ impl PostgresSQLConnection {
                 .backend_key_data
                 .set(Some(protocol::BackendKeyData::decode_internal(reader)?)),
             b'E' => self.on_error_response(protocol::ErrorResponse::decode_internal(reader)?),
-            b'N' => {
-                protocol::NoticeResponse::decode_internal(reader)?;
-            }
+            b'N' => protocol::NoticeResponse::skip(reader)?,
             b'G' | b'H' => {
                 reader.skip_message()?;
                 self.on_copy_response(c == b'G')?;

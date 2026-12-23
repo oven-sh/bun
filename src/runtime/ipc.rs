@@ -156,9 +156,8 @@ pub enum IPCDecodeError {
     /// There werent enough bytes, recall this function again when new data is available.
     #[error("NotEnoughBytes")]
     NotEnoughBytes,
-    /// The quoted start of the line.
     #[error("InvalidJson")]
-    InvalidJson(String),
+    InvalidJson(LineStart),
     /// The first byte of the frame.
     #[error("UnknownType")]
     UnknownType(u8),
@@ -169,6 +168,32 @@ pub enum IPCDecodeError {
     Stopped,
     #[error("{0:?}")]
     Js(JsError),
+}
+
+#[derive(Debug)]
+pub struct LineStart {
+    bytes: Box<[u8]>,
+    line_len: usize,
+}
+
+impl LineStart {
+    fn of(line: &[u8]) -> Self {
+        const MAX_BYTES: usize = 100;
+        Self {
+            bytes: strings::truncate_to_char_boundary(line, MAX_BYTES).into(),
+            line_len: line.len(),
+        }
+    }
+}
+
+impl core::fmt::Display for LineStart {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        EscapeControlChars(quote(&self.bytes)).fmt(f)?;
+        if self.bytes.len() < self.line_len {
+            f.write_str("...")?;
+        }
+        Ok(())
+    }
 }
 
 impl From<JsError> for IPCDecodeError {
@@ -480,14 +505,10 @@ mod json {
 
     #[cold]
     fn parse_failure(line: &[u8]) -> IPCDecodeError {
-        const MAX_QUOTED_BYTES: usize = 100;
         if BunString::utf16_transcode_too_long(line) {
             return IPCDecodeError::TooLong;
         }
-        let start = strings::truncate_to_char_boundary(line, MAX_QUOTED_BYTES);
-        let ellipsis = if start.len() < line.len() { "..." } else { "" };
-        let start = EscapeControlChars(quote(start));
-        IPCDecodeError::InvalidJson(format!("{start}{ellipsis}"))
+        IPCDecodeError::InvalidJson(LineStart::of(line))
     }
 
     pub(super) fn serialize(
@@ -989,7 +1010,7 @@ impl SendQueueOwner {
         }
     }
 
-    fn report_invalid_json(self, start: &str) -> JsResult<()> {
+    fn report_invalid_json(self, start: &LineStart) -> JsResult<()> {
         match self {
             // Unlike in Node.js, this does not end the parent.
             SendQueueOwner::Subprocess(p) => {

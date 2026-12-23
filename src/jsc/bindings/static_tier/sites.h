@@ -253,11 +253,12 @@ class Patcher {
       size += stub.jump(write(stub, trial, site.form, size), 0) - trial;
     }
     u64 end = stubs + (size = (size + page - 1) & -page);
-    if (size += size_of_copies, routines.clear(); sites.isEmpty()) return true;
+    if (size += size_of_copies; sites.isEmpty()) return true;
     return end <= (is_nearby ? std::min(NEARBY + ROOM_NEARBY, (u64)__executable_start) : end_of_stubs()) && end < sites[0].address + Stub::REACH && sites.last().address + 4 < stubs + Stub::REACH;
   }
   void fill(u8* copy) {
     u8 *first = copy + size_of_copies, *at = first;
+    routines.clear();
     for (Site* site = sites.begin(); auto [start, end] : stretches) {
       for (memcpy(copy, (P)start, end - start); site < sites.end() && site->address < end; site++) {
         Stub stub((u8*)(u64)site->address);

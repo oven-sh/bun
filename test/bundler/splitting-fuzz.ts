@@ -34,8 +34,9 @@ type Graph = { files: Record<string, string>; entries: string[] };
 /**
  * `more`: also the shapes that only `checkRedundantImports` looks at. `checkGraph` compares a bundle with the unbundled
  * program, which they would make differ for reasons that have nothing to do with folding.
+ * `requires: false`: no module calls require().
  */
-function generateGraph(seed: number, more = false): Graph {
+function generateGraph(seed: number, { more = false, requires = true } = {}): Graph {
   const rnd = rng(seed);
   const int = (n: number) => Math.floor(rnd() * n);
   const chance = (p: number) => rnd() < p;
@@ -66,7 +67,7 @@ function generateGraph(seed: number, more = false): Graph {
       }
     }
   }
-  const requirable = [...Array(n).keys()].filter(i => i !== 0 && !reachesAwait.has(i));
+  const requirable = requires ? [...Array(n).keys()].filter(i => i !== 0 && !reachesAwait.has(i)) : [];
   const pure = new Set<number>();
   for (let i = 1; i < n; i++) if (!awaits.has(i) && chance(0.25)) pure.add(i);
 
@@ -100,12 +101,9 @@ function generateGraph(seed: number, more = false): Graph {
     // A module that reaches an `await` cannot be require()d.
     bareImports.push(wanted && (!reachesAwait.has(k) || reachesAwait.has(i)) ? [k] : []);
   }
-  // The require() calls that a module makes while it is evaluated.
-  const requires: { file: number; target: number }[] = [];
-
   const files: Record<string, string> = {};
   for (let i = 0; i < n; i++) {
-    let src = `import { note, read, attempt, later${more ? ", pending, settled" : ""} } from "./log.ts";\n`;
+    let src = `import { note, read, attempt, later } from "./log.ts";\n`;
     const importsItself = later() < 0.1 && !pure.has(i);
     if (importsItself) src += `import * as self${i} from "./f${i}.ts";\n`;
     for (const k of bareImports[i]) src += `import "./f${k}.ts";\n`;
@@ -143,65 +141,26 @@ function generateGraph(seed: number, more = false): Graph {
         if (chance(0.5)) uses.push(`read("f${i}<f${j}", () => get${j}())`);
         if (chance(0.2)) uses.push(`read("f${i}<C${j}", () => new C${j}().tag())`);
         for (const l of loaders) {
-          if (l.file === j && chance(0.5)) {
+          if (l.file === j && chance(0.5))
             uses.push(`read("f${i}<load${l.file}_${l.target}", () => load${l.file}_${l.target}())`);
-            requires.push({ file: i, target: l.target });
-          }
         }
       }
       for (const l of loaders) {
-        if (l.file === i && chance(0.35)) {
-          uses.push(`read("f${i}<load${i}_${l.target}", () => load${i}_${l.target}())`);
-          requires.push({ file: i, target: l.target });
-        }
+        if (l.file === i && chance(0.35)) uses.push(`read("f${i}<load${i}_${l.target}", () => load${i}_${l.target}())`);
       }
       if (requirable.length && chance(0.25)) {
         const t = requirable[int(requirable.length)];
-        if (t !== i) {
-          uses.push(`read("f${i}<require${t}", () => require("./f${t}.ts").get${t}())`);
-          requires.push({ file: i, target: t });
-        }
+        if (t !== i) uses.push(`read("f${i}<require${t}", () => require("./f${t}.ts").get${t}())`);
       }
       for (const use of uses) src += use + ";\n";
       if (chance(0.2)) {
         const t = 1 + int(n - 1);
-        if (t !== i) {
-          src += more
-            ? `later(() => import("./f${t}.ts").then(async m => (await settled(), read("f${i}~import${t}", () => m.get${t}()))));\n`
-            : `later(() => import("./f${t}.ts").then(m => read("f${i}~import${t}", () => m.get${t}())));\n`;
-        }
+        if (t !== i)
+          src += `later(() => import("./f${t}.ts").then(m => read("f${i}~import${t}", () => m.get${t}())));\n`;
       }
       src += `note("f${i}:done");\n`;
     }
     files[`f${i}.ts`] = src;
-  }
-  // One import() that nothing awaits, made while a module is evaluated. Bun evaluates the target at once where a
-  // require() is loading that module, and then finds the modules that led to the require() half way through their
-  // imports. Two such import()s would be pending together, and so would one and a module that awaits: what runs
-  // first then is up to the loader.
-  if (more && awaits.size === 0 && requires.length && extra() < 0.8) {
-    const call = requires[Math.floor(extra() * requires.length)];
-    const leadsToCall = new Set([call.file]);
-    for (let changed = true; changed;) {
-      changed = false;
-      for (let i = 1; i < n; i++) {
-        if (!leadsToCall.has(i) && [...staticImports[i], ...bareImports[i]].some(j => leadsToCall.has(j))) {
-          leadsToCall.add(i);
-          changed = true;
-        }
-      }
-    }
-    leadsToCall.delete(call.target);
-    leadsToCall.delete(0);
-    const among = extra() < 0.7 && leadsToCall.size ? [...leadsToCall] : [...Array(n).keys()].slice(1);
-    const target = among[Math.floor(extra() * among.length)];
-    const done = `note("f${call.target}:done");\n`;
-    if (target !== call.target && files[`f${call.target}.ts`].includes(done)) {
-      files[`f${call.target}.ts`] = files[`f${call.target}.ts`].replace(
-        done,
-        `pending(import("./f${target}.ts"));\n` + done,
-      );
-    }
   }
   files["log.ts"] = `
 const lines: string[] = [];
@@ -217,11 +176,7 @@ export function attempt<T>(what: string, make: () => T): T | undefined {
   try { return make(); } catch { lines.push(what + "=!"); return undefined; }
 }
 export function later(thunk: () => Promise<unknown>) { thunks.push(thunk); }
-const waiting: Promise<unknown>[] = [];
-export function pending(load: Promise<unknown>) { waiting.push(load.catch(() => {})); }
-export async function settled() { while (waiting.length) await waiting.pop(); }
 export async function finish() {
-  if (waiting.length) await settled();
   for (let i = 0; i < thunks.length; i++) { note("later" + i); await thunks[i](); }
   console.log(lines.join("\\n"));
 }
@@ -364,16 +319,20 @@ function bareImports(dir: string) {
  * so that each has run before it; the shorter list must run the same chunks in the same order. A bundle for Node.js
  * is run by Node.js where there is one.
  *
- * The graphs have split require()s, an import() made inside one, top-level awaits, imports for side effects alone
- * and import cycles. They have no external modules and no second user entry point that shares code with the first,
- * and never two import()s pending together: which of those is evaluated first is not something the shorter list keeps.
+ * The graphs have top-level awaits, imports for side effects alone and import cycles. They have no external modules
+ * and no second user entry point that shares code with the first, and never two import()s pending together: which of
+ * those is evaluated first is not something the shorter list keeps.
+ *
+ * `requires`: modules call require(). For Bun that makes split require()s, and such a build keeps every bare import:
+ * `dropped` is then 0. For Node.js a require() stays in the chunk that calls it.
  */
 export async function checkRedundantImports(
   bun: string,
   seed: number,
   target: "bun" | "node" = "bun",
+  requires = target === "node",
 ): Promise<ImportsResult> {
-  const graph = generateGraph(seed, true);
+  const graph = generateGraph(seed, { more: true, requires });
   using dir = tempDir("splitting-fuzz-imports", {
     ...graph.files,
     "package.json": `{ "type": "module" }`,

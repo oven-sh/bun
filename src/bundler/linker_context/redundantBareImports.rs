@@ -10,11 +10,17 @@
 //! - the next import that stays evaluates it first, then what the list had between the two, in
 //!   that order.
 //!
-//! Both hold whatever was loaded before, as long as each loaded chunk has finished. Where a chunk
-//! can be met half way through its imports, the bare import stays (see `remove_from`). That
-//! takes a `require()`: one that the linker sees, or one of the file of a user entry point. A
-//! call through a value that is not a binding, to code that makes an `import()` while some other
-//! `require()` is loading, is not followed.
+//! Both hold whatever was loaded before, as long as each loaded chunk has finished. A chunk is
+//! only met half way through its imports where a `require()` loads an ES module: Bun evaluates
+//! what that module imports, and each `import()` made while it loads, before the `require()`
+//! returns.
+//!
+//! - With a split `require()` in the build, every list stays whole: the code that it runs can
+//!   make any `import()` of the build, through a value that the linker does not follow.
+//! - Code that the linker does not see can `require()` the file of a user entry point. The
+//!   chunks that this can meet at their imports stay (`LOADED_BY_REQUIRE`). Here an `import()`
+//!   made through such a value is not followed: nothing in the build says that there is a
+//!   `require()` at all.
 //!
 //! Which of two `import()`s that are pending at the same time gets evaluated first is not kept:
 //! a loader that takes one level of imports per turn finishes the shorter list sooner.
@@ -51,13 +57,11 @@ const WALK_VISITS: u64 = 256;
 /// Its own code can be suspended: the importers that wait for it are then not the ones a
 /// finished chunk would have had.
 const MAY_AWAIT: u8 = 1 << 0;
-/// A `require()` can evaluate it before returning, while a chunk that it imports, or that
-/// imports it, is at its own imports. Bun evaluates an `import()` made while a `require()` is
-/// loading before that `require()` returns, so what counts is all that the target leads to
-/// through `import`, `require()` and `import()`. The target is that of a split `require()`, or
-/// a user entry point: code that the linker does not see can `require()` its output file. That
-/// only meets a chunk at its imports if another user entry point leads to the chunk too: one
-/// that is loaded runs nothing when it is required again.
+/// A `require()` of the file of a user entry point can evaluate it before returning, while a
+/// chunk that it imports, or that imports it, is at its own imports: the entry point leads to
+/// it through `import` and `import()`. That only meets a chunk at its imports if another user
+/// entry point leads to the chunk too: one that is loaded runs nothing when it is required
+/// again.
 const LOADED_BY_REQUIRE: u8 = 1 << 1;
 const ENTRY_POINT: u8 = 1 << 2;
 
@@ -135,7 +139,7 @@ enum Kept {
 /// Built once per link, when the first entry point has a bare import that may be redundant.
 #[derive(Default)]
 pub(crate) struct RedundantBareImports {
-    /// Per chunk. Empty if every chunk may await.
+    /// Per chunk. Empty if no list may get shorter.
     flags: Vec<u8>,
     /// The `import` statements of each chunk that is not an entry point, in order.
     imports: Lists,
@@ -207,8 +211,10 @@ impl RedundantBareImports {
         chunk_of_file: &[u32],
         evaluation_rank: &mut [u32],
     ) -> RedundantBareImports {
-        // A top-level `await` in `--banner` or `--footer` is in every chunk.
-        if c.options.raw_text_module_syntax().top_level_await {
+        // A top-level `await` in `--banner` or `--footer` is in every chunk. And a split
+        // `require()` can evaluate any `import()` target while any chunk is at its imports.
+        let has_split_require = (chunk_metas.iter()).any(|meta| meta.require_imports.count() > 0);
+        if has_split_require || c.options.raw_text_module_syntax().top_level_await {
             return RedundantBareImports::default();
         }
         let count = chunks.len();
@@ -337,11 +343,7 @@ impl RedundantBareImports {
             user_entry_point_count += 1;
             any_can_be_required |= can_be_required;
         }
-        let some_meets_another = user_entry_point_count > 1 && any_can_be_required;
-        let has_split_require = chunk_metas
-            .iter()
-            .any(|meta| meta.require_imports.count() > 0);
-        if !has_split_require && !some_meets_another {
+        if user_entry_point_count < 2 || !any_can_be_required {
             return;
         }
 
@@ -354,7 +356,6 @@ impl RedundantBareImports {
             chunk_index => chunk_index,
         };
         let mut pairs: Vec<(u32, u32)> = Vec::new();
-        let mut loaded = vec![false; node_count];
         let mut stack: Vec<u32> = Vec::new();
         for (chunk_index, (chunk, meta)) in chunks.iter().zip(chunk_metas).enumerate() {
             let chunk::Content::Javascript(js) = &chunk.content else {
@@ -370,12 +371,6 @@ impl RedundantBareImports {
                 pairs.push((from, node_of(chunk.entry_point.source_index())));
             }
             pairs.extend(meta.dynamic_imports.keys().iter().map(|&to| (from, to)));
-            for &target in meta.require_imports.keys() {
-                pairs.push((from, target));
-                if !core::mem::replace(&mut loaded[target as usize], true) {
-                    stack.push(target);
-                }
-            }
         }
         for source_index in c.graph.reachable_files.iter() {
             let from = node_of(source_index.get());
@@ -404,28 +399,6 @@ impl RedundantBareImports {
                 .map(|entry_point_id| chunk_of_entry_point[entry_point_id] as usize)
                 .filter(move |&entry_point| entry_point != chunk_index && entry_point < count)
         };
-
-        while !stack.is_empty() {
-            while let Some(node) = stack.pop() {
-                if let Some(flags) = flags.get_mut(node as usize) {
-                    *flags |= LOADED_BY_REQUIRE;
-                }
-                for &other in edges.of(node as usize) {
-                    if !core::mem::replace(&mut loaded[other as usize], true) {
-                        stack.push(other);
-                    }
-                }
-            }
-            for chunk_index in 0..count {
-                if !loaded[chunk_index] && entry_points_of(chunk_index).any(|it| loaded[it]) {
-                    loaded[chunk_index] = true;
-                    stack.push(chunk_index as u32);
-                }
-            }
-        }
-        if !some_meets_another {
-            return;
-        }
 
         // Per node, the one user entry point that leads to it, and whether one that does can be
         // `require()`d.

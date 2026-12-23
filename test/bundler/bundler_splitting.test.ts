@@ -5245,6 +5245,19 @@ describe("bundler", () => {
       entryPoints: ["/e.js"],
       imports: { e: ["p0+p", "bare c", "bare l"] },
     },
+    // What d.js calls is a value: the linker does not see that the require() of d.js makes an import() of e.js.
+    // Every list of a build with a split require() stays whole.
+    DynamicImportByCallbackInsideSplitRequire: {
+      files: {
+        "/main.js": `import "./hook.js";` + entryUnderSharedChunk["/main.js"],
+        "/hook.js": `globalThis.hook = () => import("./e.js"); export {};`,
+        "/z.js": `import "./hook.js"; await 0;`,
+        "/c.js": `require("./d.js"); ${c}`,
+        "/d.js": `globalThis.hook(); export {};`,
+      },
+      entryPoints: ["/z.js"],
+      imports: { e: ["p0+p", "bare c", "bare l"] },
+    },
     // The linker does not see what loads e.js here, but e.js is a user entry point.
     ComputedRequire: {
       files: { "/c.js": requiresEByName + c },
@@ -5349,9 +5362,10 @@ describe("bundler", () => {
       files: { "/c.js": importsE + c },
       imports: { e: ["p0+p"] },
     },
+    // The linker does not see that d.js makes no import() of e.js, by a value, while the require() loads it.
     SplitRequireOfSomethingElse: {
       files: { "/c.js": `require("./d.js"); ${importsE} ${c}`, "/d.js": `export {};` },
-      imports: { e: ["p0+p"] },
+      imports: { e: ["p0+p", "bare c", "bare l"] },
     },
     // A file here awaits, so the chunk of c.js may be passed over while it waits for the package.
     ExternalImport: {
@@ -5778,20 +5792,21 @@ describe("bundler", () => {
   });
 
   // Random graphs (splitting-fuzz.ts), each bundled with every bare import and without the redundant ones: both
-  // print the same. In 298, 1019 and 4287 a require() loads an entry point while a chunk above it is at its imports,
-  // and in 1741 a module that is being require()d makes an import().
-  for (const [seed, target, dropped] of [
-    [269, "bun", 8],
-    [298, "bun", 0],
-    [1019, "bun", 0],
-    [1741, "bun", 0],
-    [4287, "bun", 0],
-    [27, "node", 8],
-    [47, "node", 15],
-    [4287, "node", 3],
+  // print the same. With `requires`, modules call require(). In 298, 1019 and 4287 one then loads an entry point
+  // while a chunk above it is at its imports: for Bun, where that is a split require(), no import is left out.
+  for (const [seed, target, requires, dropped] of [
+    [6, "bun", false, 4],
+    [90, "bun", false, 4],
+    [298, "bun", true, 0],
+    [1019, "bun", true, 0],
+    [4287, "bun", true, 0],
+    [27, "node", true, 8],
+    [178, "node", true, 6],
+    [4287, "node", true, 2],
   ] as const) {
-    test.concurrent(`splitting/RedundantBareImport: graph ${seed} prints the same for ${target}`, async () => {
-      expect(await checkRedundantImports(bunExe(), seed, target)).toEqual({
+    const name = `graph ${seed}${requires ? "" : " without require()"} prints the same for ${target}`;
+    test.concurrent(`splitting/RedundantBareImport: ${name}`, async () => {
+      expect(await checkRedundantImports(bunExe(), seed, target, requires)).toEqual({
         seed,
         status: "ok",
         dropped,

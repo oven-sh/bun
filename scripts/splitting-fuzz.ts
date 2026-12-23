@@ -6,8 +6,10 @@
 import { resolve } from "node:path";
 import { checkGraph, checkRedundantImports } from "../test/bundler/splitting-fuzz";
 
-const [bun, count = "100", first = "1", mode] = process.argv.slice(2);
-if (!bun || (mode !== undefined && mode !== "imports")) {
+const words = process.argv.slice(2);
+const mode = words.at(-1) === "imports" ? words.pop() : undefined;
+const [bun, count = "100", first = "1", ...rest] = words;
+if (!bun || rest.length || !/^\d+$/.test(count) || !/^\d+$/.test(first)) {
   console.error("usage: bun scripts/splitting-fuzz.ts <bun> <graphs> [first seed] [imports]");
   process.exit(1);
 }
@@ -18,7 +20,8 @@ if (mode === "imports") {
   for (let seed = Number(first); seed < end; seed += 4) {
     const batch = [];
     for (let s = seed; s < Math.min(end, seed + 4); s++) {
-      batch.push(checkRedundantImports(target, s, "bun"), checkRedundantImports(target, s, "node"));
+      // For Bun a build with a require() keeps every import: one graph in four says that it still builds and runs.
+      batch.push(checkRedundantImports(target, s, "bun", s % 4 === 0), checkRedundantImports(target, s, "node"));
     }
     for (const [index, result] of (await Promise.all(batch)).entries()) {
       tally[result.status]++;

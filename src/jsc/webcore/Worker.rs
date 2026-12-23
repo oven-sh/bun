@@ -31,7 +31,7 @@ use crate::generated_bindgen::worker::{
 };
 use crate::js_object::Enumerable;
 use crate::process_env::SharedEnvStore;
-use crate::virtual_machine::{VirtualMachine, runtime_hooks};
+use crate::virtual_machine::{MainEntryPoint, NodeMain, VirtualMachine, runtime_hooks};
 use crate::web_worker::{self, ProcessEnv, StartError, WebWorker, WorkerKind, WorkerThread};
 use crate::{
     BuiltinName, ErrorCode, JSGlobalObject, JSObject, JSPromise, JSPromiseStrong, JSValue, JsRef,
@@ -666,6 +666,13 @@ impl Worker {
         options: JsLocal<'a>,
         rest: &[JsLocal<'a>],
     ) -> Result<'a, Object<'a>> {
+        let main = VirtualMachine::get().main_entry_point.get();
+        if main == MainEntryPoint::Node(NodeMain::BuildSnapshot) {
+            return Err(cx.heap.error_with_code(
+                ErrorCode::NOT_SUPPORTED_IN_SNAPSHOT,
+                format_args!("Creating workers is not supported in startup snapshot"),
+            ));
+        }
         let owner = rest.first().and_then(|it| it.downcast::<JSObject>());
         if owner.is_none()
             && let Some(worker) = cx.construct_experimental_web_worker(new_target.frame())?

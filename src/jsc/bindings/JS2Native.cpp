@@ -5,6 +5,7 @@
 #include <JavaScriptCore/JSFunction.h>
 #include <JavaScriptCore/JSGlobalObject.h>
 
+#include "StartupSnapshot.h"
 #include "ZigGlobalObject.h"
 
 #include "GeneratedJS2Native.h"
@@ -22,6 +23,8 @@ JSC::JSValue nativeBinding(JSC::JSGlobalObject* globalObject, uint32_t index)
     return JS2NativeGenerated::callJS2Native(index, uncheckedDowncast<Zig::GlobalObject>(globalObject));
 }
 
+uint32_t numberOfNativeBindings() { return JS2NATIVE_COUNT; }
+
 // This is the implementation of the generated $lazy
 JSC_DEFINE_HOST_FUNCTION(jsDollarLazy, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
@@ -31,7 +34,10 @@ JSC_DEFINE_HOST_FUNCTION(jsDollarLazy, (JSC::JSGlobalObject * lexicalGlobalObjec
     ASSERT_WITH_MESSAGE(target.isInt32(), "In call to $lazy: expected Int32, got %s", makeUTF8CString(target.toWTFString(lexicalGlobalObject)).legacyCStringPointer());
 #endif
 
-    return JSValue::encode(nativeBinding(lexicalGlobalObject, target.asInt32()));
+    JSValue binding = nativeBinding(lexicalGlobalObject, target.asInt32());
+    if (StartupSnapshot::isBuilding()) [[unlikely]]
+        StartupSnapshot::didCreateBinding(lexicalGlobalObject, target.asInt32(), binding);
+    return JSValue::encode(binding);
 }
 
 } // namespace JS2Native

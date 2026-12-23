@@ -1080,7 +1080,7 @@ JSC_DEFINE_CUSTOM_GETTER(capturedObjectStackGetter, (JSGlobalObject * globalObje
     return JSValue::encode(stack);
 }
 
-JSC_DEFINE_CUSTOM_GETTER(resolveMessageStackGetter, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, PropertyName name))
+__attribute__((minsize)) JSC_DEFINE_CUSTOM_GETTER(resolveMessageStackGetter, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, PropertyName name))
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);

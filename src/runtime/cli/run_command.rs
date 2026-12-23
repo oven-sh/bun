@@ -942,6 +942,10 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                 ctx,
             )?;
         }
+        // As in Node.js, the builder runs without preloads.
+        if matches!(main, BootMain::Node(NodeMain::BuildSnapshot)) {
+            ctx.preloads.clear();
+        }
 
         // The shell does not need to initialize JSC (saves 1-3ms).
         if let BootMain::File {
@@ -1593,6 +1597,8 @@ impl Run<'_> {
                 !crate::cli::check_command::check_project_before(&ctx.args, watching)
             }
         };
+        let is_building_snapshot =
+            vm.main_entry_point.get() == MainEntryPoint::Node(NodeMain::BuildSnapshot);
         let loaded = (!has_type_errors).then(|| vm.load_entry_point(entry));
         match loaded {
             None => {}
@@ -1681,6 +1687,10 @@ impl Run<'_> {
                 }
                 vm.on_before_exit();
             }
+
+            if is_building_snapshot {
+                cli::startup_snapshot::run_serialize_callbacks(vm);
+            }
         }
 
         if !vm.log.msgs.is_empty() {
@@ -1700,6 +1710,9 @@ impl Run<'_> {
             vm.exit_handler.exit_code.set(1);
         }
         vm.on_exit();
+        if is_building_snapshot {
+            cli::startup_snapshot::write(vm);
+        }
 
         if ANY_UNHANDLED.load(Ordering::Relaxed) {
             if !had_unhandled {
@@ -3070,6 +3083,19 @@ impl RunCommand {
         }
     }
 
+    /// Returns where the command line still names the program.
+    pub(crate) fn exec_startup_snapshot_if_used(ctx: &mut ContextData, tag: CommandTag) {
+        if !node_module_flags::USES_STARTUP_SNAPSHOT.load(Ordering::Relaxed) {
+            return;
+        }
+        let subcommand_arg_count =
+            usize::from(tag == CommandTag::RunCommand).min(ctx.positionals.len());
+        if let Some(main) = cli::startup_snapshot::prepare(ctx, subcommand_arg_count) {
+            ctx.positionals.drain(..subcommand_arg_count);
+            Self::exec_node_main(ctx, main);
+        }
+    }
+
     /// `node` argv0 emulation. Port of `execAsIfNode`.
     pub(crate) fn exec_as_if_node(ctx: &mut ContextData) -> crate::Result<()> {
         // SAFETY: single-threaded CLI startup; `PRETEND_TO_BE_NODE` is set in
@@ -3101,6 +3127,8 @@ impl RunCommand {
             Output::println(format_args!("{}", cli::node_options::bash_completion()));
             Global::exit(0);
         }
+
+        Self::exec_startup_snapshot_if_used(ctx, CommandTag::RunAsNodeCommand);
 
         let first = ctx.positionals.first().map_or(&b""[..], |it| it);
         let has_file_arg = !first.is_empty() && first != b"-";

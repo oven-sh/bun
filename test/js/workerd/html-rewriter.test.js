@@ -1839,6 +1839,120 @@ describe("HTMLRewriter", () => {
       return rw;
     }));
 
+  // on() parses on the caller's stack. 32 nested "(" take about 91 KB (release), and a native function can get 64 KB.
+  it.concurrent("a nested selector throws a RangeError when on() has too little stack left for it", async () => {
+    using dir = tempDir("html-rewriter-selector-little-stack", {
+      // In a Worker, because on the main thread JS runs out of stack long before native code does.
+      "selector-little-stack-fixture.js": `
+        import { isMainThread, parentPort, Worker } from "node:worker_threads";
+
+        const nested = (open, depth) =>
+          Buffer.alloc(open.length * depth, open).toString() + "b" + Buffer.alloc(depth, ")").toString();
+        // The name, the selector, and whether on() may refuse it for lack of stack.
+        const cases = [
+          ["p", "p", false],
+          ["p:nth-child(2)", "p:nth-child(2)", false],
+          ["b:not(p:nth-child(2))", "b:not(p:nth-child(2))", false],
+          [":not( x 3", nested(":not(", 3), true],
+          [":not( x 32", nested(":not(", 32), true],
+          ["a:not(b, x 32", nested("a:not(b,", 32), true],
+          [":host( x 32", nested(":host(", 32), true],
+          [":not( x 33", nested(":not(", 33), false],
+        ];
+
+        // Calls on() from the deepest frame of a dive to the stack limit, then from every 16th frame on the way up.
+        function probe(enter) {
+          const rewriter = new HTMLRewriter();
+          const handlers = {};
+          const outcomes = [];
+          const refusedAtDeepestFrame = [];
+          let pending = cases.length;
+          let frames = 0;
+          function dive() {
+            try {
+              dive();
+            } catch {}
+            if (pending === 0 || frames++ % 16 !== 0) return;
+            for (let i = 0; i < cases.length; i++) {
+              if (outcomes[i] !== undefined) continue;
+              try {
+                rewriter.on(cases[i][1], handlers);
+                outcomes[i] = "accepted";
+              } catch (e) {
+                if (cases[i][2] && e instanceof RangeError && e.message === "Maximum call stack size exceeded.") {
+                  if (frames === 1) refusedAtDeepestFrame.push(cases[i][0]);
+                  continue;
+                }
+                outcomes[i] = e.name + ": " + e.message;
+              }
+              pending--;
+            }
+          }
+          enter(dive);
+          return { outcomes: Object.fromEntries(cases.map(([name], i) => [name, outcomes[i]])), refusedAtDeepestFrame };
+        }
+
+        function run() {
+          const plain = probe(dive => dive());
+          // While Bun reports a listener's error, a native function gets 64 KB. dispatchEvent() runs the handler.
+          let errorHandlerRuns = 0;
+          const inErrorHandler = probe(dive => {
+            process.once("uncaughtException", () => {
+              errorHandlerRuns++;
+              dive();
+            });
+            const target = new EventTarget();
+            target.addEventListener("x", () => {
+              throw new Error("uncaught");
+            });
+            target.dispatchEvent(new Event("x"));
+          });
+          return {
+            plain: plain.outcomes,
+            inErrorHandler: inErrorHandler.outcomes,
+            refusedInErrorHandler: inErrorHandler.refusedAtDeepestFrame,
+            errorHandlerRuns,
+          };
+        }
+
+        if (isMainThread) {
+          new Worker(new URL(import.meta.url)).on("message", result => console.log(JSON.stringify(result)));
+        } else {
+          parentPort.postMessage(run());
+        }
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "selector-little-stack-fixture.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const outcomes = {
+      "p": "accepted",
+      "p:nth-child(2)": "accepted",
+      "b:not(p:nth-child(2))": "accepted",
+      ":not( x 3": "accepted",
+      ":not( x 32": "accepted",
+      "a:not(b, x 32": "accepted",
+      ":host( x 32": "HTMLRewriterError: Unsupported pseudo-class or pseudo-element in selector.",
+      ":not( x 33": "HTMLRewriterError: Selector is nested too deeply.",
+    };
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout:
+        JSON.stringify({
+          plain: outcomes,
+          inErrorHandler: outcomes,
+          // On Windows a Worker has megabytes of stack below its deepest JS frame.
+          refusedInErrorHandler: isWindows ? [] : [":not( x 3", ":not( x 32", "a:not(b, x 32", ":host( x 32"],
+          errorHandlerRuns: 1,
+        }) + "\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   it("rejects a selector that is nested too deeply", async () => {
     const nested = (open, depth) => open.repeat(depth) + "b" + ")".repeat(depth);
     for (const open of [":not(", ":not(/*)*/", ":not(.a\\)", `:not([a=")"]`, `:not([a='\\')']`]) {

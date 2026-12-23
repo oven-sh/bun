@@ -286,15 +286,46 @@ fn find_macho_file_identity(file: &mut builtins::Image<'_>) -> Result<[u8; 16], 
     find_uuid(header.ncmds, &commands)
 }
 
+/// The bytes of a Mach-O UUID that are no part of the identity. They tell apart the executables that are made of one
+/// Bun. ld64.lld begins every UUID with `LLD?UU1D`, so for a Bun that it linked these are `LD`, `UU` and `D`, and the
+/// identity keeps all that the linker hashed.
+pub const UUID_BYTES_OUTSIDE_IDENTITY: [usize; 5] = [1, 2, 4, 5, 7];
+
+/// Where a Mach-O file has its UUID.
+pub fn find_macho_uuid(file: &[u8]) -> Option<Range<usize>> {
+    if ExecutableFormat::from_magic(file) != Some(ExecutableFormat::MachO) {
+        return None;
+    }
+    let header: mach_header_64 = bun_core::read_prefix(file)?;
+    let commands = file.get(size_of::<mach_header_64>()..)?;
+    let commands = commands.get(..header.sizeofcmds as usize)?;
+    let uuid = find_uuid_in_commands(header.ncmds, commands).ok()?;
+    Some(size_of::<mach_header_64>() + uuid.start..size_of::<mach_header_64>() + uuid.end)
+}
+
 fn find_uuid(command_count: u32, commands: &[u8]) -> Result<[u8; 16], IdentityError> {
+    let uuid = find_uuid_in_commands(command_count, commands)?;
+    let mut id = [0; 16];
+    id.copy_from_slice(&commands[uuid]);
+    for position in UUID_BYTES_OUTSIDE_IDENTITY {
+        id[position] = 0;
+    }
+    Ok(id)
+}
+
+fn find_uuid_in_commands(
+    command_count: u32,
+    commands: &[u8],
+) -> Result<Range<usize>, IdentityError> {
     let mut visited_count = 0u32;
     for command in LoadCommandIterator::new(command_count, commands) {
         visited_count += 1;
         if command.cmd() != LC::UUID {
             continue;
         }
-        if let Some(command) = command.cast::<UuidCommand>() {
-            return Ok(command.uuid);
+        if command.cast::<UuidCommand>().is_some() {
+            let start = command.offset + core::mem::offset_of!(UuidCommand, uuid);
+            return Ok(start..start + size_of::<[u8; 16]>());
         }
     }
     if visited_count < command_count {
@@ -477,6 +508,7 @@ mod tests {
 
     const BUILD_ID: &[u8] = b"0123456789abcdefghij";
     const IDENTITY: [u8; 16] = *b"0123456789abcdef";
+    const MACHO_IDENTITY: [u8; 16] = *b"0\x00\x003\x00\x006\x0089abcdef";
 
     const NT_GNU_ABI_TAG: u32 = 1;
     const BUILD_ID_NOTE: Note<'static> = (GNU_NOTE_NAME, NT_GNU_BUILD_ID, BUILD_ID);
@@ -880,16 +912,39 @@ mod tests {
             (LC::SEGMENT_64, &[0; 64]),
             (LC::UUID, &IDENTITY),
         ]);
-        assert_eq!(find_identity(&macho), Ok(IDENTITY));
+        assert_eq!(find_identity(&macho), Ok(MACHO_IDENTITY));
+        let uuid = find_macho_uuid(&macho).unwrap();
+        assert_eq!(uuid.start, size_of::<mach_header_64>() + 2 * 72 + 8);
+        assert_eq!(macho[uuid], IDENTITY);
+    }
+
+    #[test]
+    fn macho_identity_is_the_uuid_without_the_name_of_the_executable() {
+        for position in 0..IDENTITY.len() {
+            let mut uuid = IDENTITY;
+            uuid[position] ^= 0xff;
+            let identity = find_identity(&macho_with_commands(&[(LC::UUID, &uuid)]));
+            if UUID_BYTES_OUTSIDE_IDENTITY.contains(&position) {
+                assert_eq!(identity, Ok(MACHO_IDENTITY), "{position}");
+            } else {
+                assert_ne!(identity, Ok(MACHO_IDENTITY), "{position}");
+                assert!(identity.is_ok(), "{position}");
+            }
+        }
     }
 
     #[test]
     fn macho_without_usable_uuid() {
-        let command_lists: [&[(u32, &[u8])]; 4] = [
+        let mut only_name = [0; 16];
+        for position in UUID_BYTES_OUTSIDE_IDENTITY {
+            only_name[position] = 0xff;
+        }
+        let command_lists: [&[(u32, &[u8])]; 5] = [
             &[],
             &[(LC::SEGMENT_64, &[0; 64])],
             &[(LC::UUID, &IDENTITY[..8])],
             &[(LC::UUID, &[0; 16])],
+            &[(LC::UUID, &only_name)],
         ];
         for commands in command_lists {
             assert_eq!(
@@ -1009,18 +1064,19 @@ mod tests {
 
     #[test]
     fn failed_reads() {
+        let macho = macho_with_commands(&[(LC::UUID, &IDENTITY)]);
         let files = [
-            (elf_with_notes(&[BUILD_ID_NOTE], 4), 4),
-            (macho_with_commands(&[(LC::UUID, &IDENTITY)]), 3),
-            (pe_with_guid(IDENTITY), 7),
+            (elf_with_notes(&[BUILD_ID_NOTE], 4), 4, IDENTITY),
+            (macho, 3, MACHO_IDENTITY),
+            (pe_with_guid(IDENTITY), 7, IDENTITY),
         ];
-        for (file, read_count) in &files {
+        for (file, read_count, identity) in &files {
             let identity_with_reads = |limit| with_image(file, limit, find_file_identity);
             assert_eq!(identity_with_reads(0), Err(UnrecognizedExecutable));
             for limit in 1..*read_count {
                 assert_eq!(identity_with_reads(limit), Err(Malformed));
             }
-            assert_eq!(identity_with_reads(*read_count), Ok(IDENTITY));
+            assert_eq!(identity_with_reads(*read_count), Ok(*identity));
         }
     }
 

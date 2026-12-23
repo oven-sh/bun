@@ -3,12 +3,14 @@
 use std::borrow::Cow;
 
 use crate::builtins::Image;
-use crate::identity::find_rest_of_gnu_build_id;
+use crate::identity::{UUID_BYTES_OUTSIDE_IDENTITY, find_macho_uuid, find_rest_of_gnu_build_id};
 use crate::image::{KnownSection, read_bytes_at};
 use crate::section::find_known_section;
 use bun_sha_hmac::sha::SHA256;
 
 pub const SIZE: usize = 16;
+/// As much of a name as a Mach-O UUID has room for beside the identity.
+pub const MACHO_NAME_SIZE: usize = UUID_BYTES_OUTSIDE_IDENTITY.len();
 const OFFSET_IN_SECTION: usize = 16;
 const CHUNK_SIZE: usize = 4 << 20;
 
@@ -99,9 +101,24 @@ fn write_into_gnu_build_id(template: &mut [u8], id: &[u8; SIZE]) {
     }
 }
 
+/// macOS tells programs apart by the UUID, for local network privacy among other things, and every executable would have
+/// its template's. A file without a UUID stays as it is.
+pub fn write_into_macho_uuid(file: &mut [u8], name: [u8; MACHO_NAME_SIZE]) {
+    let Some(uuid) = find_macho_uuid(file) else {
+        return;
+    };
+    let uuid = &mut file[uuid];
+    for (position, byte) in UUID_BYTES_OUTSIDE_IDENTITY.into_iter().zip(name) {
+        uuid[position] = byte;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::identity::find_file_identity;
+    use crate::image::Architecture;
+    use crate::macho_ranges::tests::toy_macho;
 
     fn compute(payload: &[u8]) -> [u8; SIZE] {
         compute_of_parts(&[payload])
@@ -162,5 +179,59 @@ mod tests {
     fn file_that_is_no_executable_takes_no_name() {
         assert!(!write(&mut [0u8; 64], &[1; SIZE]));
         assert!(!write(&mut [], &[1; SIZE]));
+    }
+
+    fn identity(file: &[u8]) -> [u8; 16] {
+        let mut read = |offset: usize, out: &mut [u8]| read_bytes_at(file, offset, out);
+        let image = &mut Image {
+            len: file.len(),
+            read: &mut read,
+        };
+        find_file_identity(image).unwrap()
+    }
+
+    #[test]
+    fn macho_name_is_written_beside_the_identity() {
+        for architecture in [Architecture::X86_64, Architecture::Aarch64] {
+            let template = toy_macho(architecture);
+            let uuid = find_macho_uuid(&template).unwrap();
+            let mut named = template.clone();
+            write_into_macho_uuid(&mut named, *b"named");
+            let changed: Vec<usize> = (0..template.len())
+                .filter(|&at| template[at] != named[at])
+                .collect();
+            assert_eq!(
+                changed,
+                UUID_BYTES_OUTSIDE_IDENTITY.map(|position| uuid.start + position)
+            );
+            assert_eq!(identity(&named), identity(&template));
+
+            let mut renamed = named.clone();
+            write_into_macho_uuid(&mut renamed, *b"other");
+            assert_ne!(renamed[uuid.clone()], named[uuid]);
+            assert_eq!(identity(&renamed), identity(&template));
+            write_into_macho_uuid(&mut renamed, *b"named");
+            assert!(renamed == named);
+        }
+    }
+
+    #[test]
+    fn file_without_macho_uuid_stays_as_it_is() {
+        let template = toy_macho(Architecture::Aarch64);
+        let uuid = find_macho_uuid(&template).unwrap();
+        let command = uuid.start - 2 * size_of::<u32>();
+        let mut other_command = template.clone();
+        other_command[command..][..size_of::<u32>()].copy_from_slice(&0x7fu32.to_le_bytes());
+        let mut files = [
+            other_command,
+            template[..uuid.end - 1].to_vec(),
+            b"\x7fELF".repeat(64),
+            Vec::new(),
+        ];
+        for file in &mut files {
+            let before = file.clone();
+            write_into_macho_uuid(file, *b"named");
+            assert!(*file == before);
+        }
     }
 }

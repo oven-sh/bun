@@ -1858,6 +1858,34 @@ devTest("server: an update does not call the accept callback of a run that it di
   },
 });
 
+// `guard.ts` is above `broken.ts`, which links again, and the update also runs `guard.ts` because it accepts `lib.ts`.
+devTest("server: a module above an importer that links again keeps the accept callback of the update that runs it", {
+  framework: minimalFramework,
+  files: {
+    "lib.ts": `export const a = "a1";`,
+    "broken.ts": `
+      import { a, b } from "./lib";
+      export const text = a + b;
+    `,
+    "guard.ts": `
+      import { a } from "./lib";
+      let text = "fallback";
+      try { ({ text } = require("./broken")); } catch {}
+      export const read = () => a + " " + text + " accepted: " + (globalThis.accepted ?? 0);
+      import.meta.hot.accept(() => { globalThis.accepted = (globalThis.accepted ?? 0) + 1; });
+    `,
+    "routes/index.ts": `
+      import { read } from "../guard";
+      export default () => new Response(read());
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("a1 fallback accepted: 0");
+    await dev.write("lib.ts", `export const a = "a2"; export const b = "b";`);
+    await dev.fetch("/").equals("a2 a2b accepted: 1");
+  },
+});
+
 // `bad.ts` did not load, for a name of another file. The update gives it no reason to run anything again.
 for (const [edit, next] of [
   ["changes a value", `export const a = "a2"; export const extra = 1;`],

@@ -124,6 +124,7 @@ function linger(fd, isHeld, callback) {
   const onData = bytes => channel.pause((count += bytes.length) >= MAX_LINGERED);
   const channel = new (require("./channels").Channel)(fd, { onData, onClose });
   const timer = $prelude.setTimeout(onClose, LINGER_TIME);
+  channel.watchesInPause = true;
   (channel.hold(false), channel.end(), isHeld || timer.unref());
   return { timer, reset: () => channel.fd < 0 || onClose(0, true) };
 }
@@ -604,7 +605,7 @@ $provide("Bun.listen", function listen(options) {
 
 $provide("Bun.connect", function connect(options) {
   const config = configOf(options);
-  if (!config || ($optional("./name-statistics") && !config.unix && !$sys.dnsFamily(config.hostname)))
+  if (!config || (!config.unix && $optional("./name-statistics")?.counts(config.hostname)))
     return $leaveToEngine("Bun.connect", options);
   const { unix, hostname, port } = config;
   const [socket, settlers] = [new TCPSocket(config), Promise.withResolvers()];

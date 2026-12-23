@@ -86,6 +86,7 @@ function proxyFrom(given, usualTLS) {
 function planOf(address, options) {
   const url = URL.parse(address);
   if (!url || url.href.includes("#") || isWatched(CHANNELS) || $isInModuleGraph()) return;
+  if ($optional("./name-statistics")?.counts(url.hostname)) return;
   if (process.env.BUN_CONFIG_WS_HANDSHAKE_TIMEOUT || process.env.BUN_CONFIG_WS_CLOSE_TIMEOUT) return;
   if (/^https?:$/.test(url.protocol)) url.protocol = url.protocol.replace("http", "ws");
   const [isKnown, isSecure, isLocal] = /^ws(s)?(\+unix)?:$/.exec(url.protocol) ?? [];

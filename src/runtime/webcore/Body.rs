@@ -151,6 +151,8 @@ pub struct PendingValue {
     pub(crate) content_type: Option<Box<blob::BlobContentType>>,
 
     pub(crate) action: Action,
+    /// The bytes cannot be lifted out of the stream any more.
+    pub(crate) had_reader_before_body: bool,
     pub(crate) is_being_cloned: bool,
 }
 
@@ -256,6 +258,7 @@ impl PendingValue {
             facts: BodyFacts::empty(),
             content_type: None,
             action: Action::None,
+            had_reader_before_body: false,
             is_being_cloned: false,
         }
     }
@@ -996,7 +999,10 @@ impl Value {
         readable: ReadableStream,
         global_this: &JSGlobalObject,
     ) -> Value {
-        Value::Locked(PendingValue::from_stream(readable, global_this))
+        Value::Locked(PendingValue {
+            had_reader_before_body: readable.has_started_native_source(),
+            ..PendingValue::from_stream(readable, global_this)
+        })
     }
 
     /// The producer has the whole body. It replaces the pending state, and the reader that waited for it gets it.

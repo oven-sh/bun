@@ -456,6 +456,10 @@ class JSModuleNamespaceObject;
 class JSSourceCode;
 }
 
+namespace Zig {
+void overrideModuleExport(JSC::JSGlobalObject*, JSC::JSModuleNamespaceObject*, const JSC::Identifier& name, JSC::JSValue);
+}
+
 namespace Bun {
 JSC::JSValue runVirtualModule(Zig::GlobalObject*, BunString* specifier, bool& wasModuleMock, Zig::BunPlugin::OnLoad::Matches& onLoad);
 JSC::JSValue findModuleMock(Zig::GlobalObject*, const BunString* specifier);
@@ -504,5 +508,5 @@ void evictModulesThatHaveLoaded(Zig::GlobalObject*);
 void evictModuleThatNothingFetches(Zig::GlobalObject*, const JSC::Identifier& key);
 JSC::Structure* createModuleMockStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSValue prototype);
 // The name of the module that the loader makes of the file.
-String pathAndQueryOfFileURL(const URL&);
+String fileURLToModuleKey(const URL&);
 }

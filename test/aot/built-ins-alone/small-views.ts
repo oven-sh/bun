@@ -151,11 +151,35 @@ const timingSafeEqual: Route[] = [
   [view => nodeCrypto.timingSafeEqual(eight(), view)],
 ];
 const crc32: Route[] = [[view => require("node:zlib").crc32(view)]];
+// Eight bytes are no histogram, which native code finds out.
+const importHistogram: Route[] = [
+  [
+    view => {
+      try {
+        require("node:perf_hooks").importHistogram(view);
+      } catch {}
+    },
+  ],
+];
+const websocketMask: Route[] = [
+  [view => require("node:http").websocketMask(view, eight().subarray(0, 4), eight(), 0, 8)],
+  [view => require("node:http").websocketMask(eight(), view, eight(), 0, 8), () => new Uint8Array(4)],
+  [view => require("node:http").websocketMask(eight(), eight().subarray(0, 4), view, 0, 8)],
+];
+const fillRandom: Route[] = [
+  [view => new (require("node:wasi").WASI)({ version: "preview1" }).bindings.randomFillSync(view)],
+];
 const routes: Record<string, Route[]> = {
   "native:Bindgen:Crypto.bind.ts:timingSafeEqual": timingSafeEqual,
   "%NativeFunctions%.CryptoBindTsTimingSafeEqual": timingSafeEqual,
   "native:Bindgen:node_zlib_binding.bind.ts:crc32": crc32,
   "%NativeFunctions%.Node_zlib_bindingBindTsCrc32": crc32,
+  "native:Bindgen:histogram.bind.ts:importRecordable": importHistogram,
+  "%NativeFunctions%.HistogramBindTsImportRecordable": importHistogram,
+  "native:Bindgen:node_http_binding.bind.ts:websocketMask": websocketMask,
+  "%NativeFunctions%.Node_http_bindingBindTsWebsocketMask": websocketMask,
+  "native:Bindgen:CryptoInternals.bind.ts:fillRandom": fillRandom,
+  "%NativeFunctions%.CryptoInternalsBindTsFillRandom": fillRandom,
   "%NativeZlib%.prototype.writeAllSync": [[view => require("node:zlib").gzipSync(view)]],
   "%NativeBrotli%.prototype.writeAllSync": [[view => require("node:zlib").brotliCompressSync(view)]],
   "%NativeZstd%.prototype.writeAllSync": [[view => require("node:zlib").zstdCompressSync(view)]],
@@ -237,6 +261,10 @@ for (const name of ["MD4", "MD5", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512"
 }
 
 const byZip = "internal/zip has asked the view for its buffer by then, or has made it itself";
+const handshakeOnlyReason =
+  "node:tls calls it in a later turn, on a connection; it takes its bytes as importRecordable does";
+const dtlsOnlyReason =
+  "only node:dtls holds it, which a compiled program cannot load; it takes its bytes as %SecureContext%.prototype.setTicketKeys does";
 const notCalled: Record<string, string> = {
   "%TypedArray%": "it throws whatever it is handed",
   "%LinkTimeConstant:isTypedArrayOutOfBounds%": "no name of a program leads to it",
@@ -251,10 +279,20 @@ const notCalled: Record<string, string> = {
   "%ZipWriter%.prototype.finish": byZip,
   "%ZipWriter%.prototype.pass": byZip,
   "%ZipEncoder%.prototype.push": "internal/zip calls it in a later tick, when the view has been weighed",
+  "native:Bindgen:socket_body.bind.ts:answerTLSCallback": handshakeOnlyReason,
+  "%NativeFunctions%.Socket_bodyBindTsAnswerTLSCallback": handshakeOnlyReason,
+  "native:Bindgen:socket_body.bind.ts:writeBypassingTLS": handshakeOnlyReason,
+  "%NativeFunctions%.Socket_bodyBindTsWriteBypassingTLS": handshakeOnlyReason,
+  "%DTLSContext%.prototype.setALPN": dtlsOnlyReason,
+  "%DTLSContext%.prototype.setPSK": dtlsOnlyReason,
+  "%DTLSContext%.prototype.setTicketKeys": dtlsOnlyReason,
+  "%DTLSSessionHandle%.prototype.exportKeyingMaterial": dtlsOnlyReason,
+  "%DTLSSessionHandle%.prototype.send": dtlsOnlyReason,
   "Atomics.wait": "it asks for shared memory, which never lies in the cell",
   "Atomics.waitAsync": "it asks for shared memory, which never lies in the cell",
 };
-const isForTestsOfBunAlone = (path: string) => /(ArchiveInternals|InternalSourceMap|[Bb]un_string_jsc|[Dd]ecodeURIComponentSIMD)/.test(path);
+const isForTestsOfBunAlone = (path: string) =>
+  /(ArchiveInternals|InternalSourceMap|[Bb]un_string_jsc|[Dd]ecodeURIComponentSIMD)/.test(path);
 
 function callWith(entry: Listed, row: Row, taker: Operand, view: ArrayBufferView): boolean {
   const callee = reach(entry.token) as any;

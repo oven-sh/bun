@@ -254,7 +254,18 @@ impl MessageParser {
                     OtherElement
                 }
             }
-            AfterWord => match cursor.skip_while(is_blank)? {
+            AfterWord => match cursor.skip_while(|byte| byte == b' ')? {
+                b'\t' => {
+                    // llhttp, and so a proxy that uses it, reads this as another coding than `chunked`.
+                    if self.lists_codings {
+                        self.check_coding_after_chunked(cursor)?;
+                        if self.is_request() {
+                            self.flag_of_word = Flags::empty();
+                        }
+                    }
+                    cursor.bump();
+                    AfterWord
+                }
                 b'\r' | b'\n' => Value,
                 b',' => {
                     if self.lists_codings {

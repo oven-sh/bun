@@ -9,9 +9,9 @@ use crate::resolver::Resolver;
 
 pub struct EsmFailure {
     pub(crate) resolution: Resolution,
-    pub(crate) package_json: &'static PackageJSON,
-    /// What was looked up: "./x" in "exports" or "#x" in "imports".
-    pub(crate) key: Box<[u8]>,
+    /// Where and what was looked up: "./x" in "exports" or "#x" in "imports".
+    /// `None` for a package that an executable has looked up in itself.
+    pub(crate) lookup: Option<(&'static PackageJSON, Box<[u8]>)>,
 }
 
 impl EsmFailure {
@@ -27,8 +27,7 @@ impl Resolver<'_> {
     pub fn explain_esm_failure(&mut self, kind: ImportKind) -> Box<[Data]> {
         let Some(EsmFailure {
             resolution,
-            package_json,
-            key,
+            lookup: Some((package_json, key)),
         }) = self.esm_failure.take()
         else {
             return Box::default();

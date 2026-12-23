@@ -24,6 +24,7 @@
 const common = require('../common');
 const assert = require('assert');
 const util = require('util');
+const errors = require('internal/errors');
 const context = require('vm').runInNewContext;
 
 // isArray
@@ -73,11 +74,10 @@ assert.strictEqual(util.toUSVString('string\ud801'), 'string\ufffd');
     util.types.isNativeError({ __proto__: Error.prototype }),
     false
   );
-  // skipped because errors is from internal
-  // assert.strictEqual(
-  //   util.types.isNativeError(new errors.codes.ERR_IPC_CHANNEL_CLOSED()),
-  //   true
-  // );
+  assert.strictEqual(
+    util.types.isNativeError(new errors.codes.ERR_IPC_CHANNEL_CLOSED()),
+    true
+  );
 }
 
 assert.throws(() => {
@@ -87,3 +87,13 @@ assert.throws(() => {
   message: 'The "str" argument must be of type string.' +
            common.invalidArgTypeHelper({})
 });
+
+// stripVTControlCharacters: fast path returns input when no ANSI codes
+assert.strictEqual(util.stripVTControlCharacters('hello'), 'hello');
+assert.strictEqual(util.stripVTControlCharacters(''), '');
+
+// stripVTControlCharacters: strips 7-bit ESC sequences
+assert.strictEqual(util.stripVTControlCharacters('\u001B[31mfoo\u001B[39m'), 'foo');
+
+// stripVTControlCharacters: strips 8-bit CSI sequences
+assert.strictEqual(util.stripVTControlCharacters('\u009B31mfoo\u009B39m'), 'foo');

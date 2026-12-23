@@ -7,6 +7,7 @@ const {
   checkShouldUseProxy,
   kWaitForProxyTunnel,
   kPerRequestCheckServerIdentity,
+  redactInvalidProxyUrl,
 } = require("internal/http");
 const { getLazy, kEmptyObject, once, builtinChannel } = require("internal/shared");
 const { validateNumber, validateOneOf, validateString } = require("internal/validators");
@@ -16,6 +17,7 @@ const handleHasPendingRead: (handle: unknown) => boolean = $bindgen("socket_body
 
 const kOnKeylog = Symbol("onkeylog");
 const kRequestOptions = Symbol("requestOptions");
+const { asyncWrap } = require("internal/shared");
 const kRequestAsyncResource = Symbol("requestAsyncResource");
 // The frame of the Bun.ModuleGraph an Agent was made in, if any. Its sockets are opened in that
 // graph's context (or the host's), not in that of whichever request needed one: a disposed graph's
@@ -125,6 +127,8 @@ function Agent(options): void {
       const reqAsyncRes = req[kRequestAsyncResource];
       if (reqAsyncRes) {
         // Run request within the original async context.
+        const { hooks } = asyncWrap;
+        if (hooks !== undefined) reqAsyncRes.runInAsyncScope(hooks.resetSocket, undefined, socket);
         reqAsyncRes.runInAsyncScope(setRequestSocket, undefined, this, req, socket);
         req[kRequestAsyncResource] = null;
       } else {
@@ -161,6 +165,7 @@ function Agent(options): void {
     }
 
     this.freeSockets[name] = freeSockets;
+    asyncWrap.hooks?.releaseSocket(socket);
     socket._httpMessage = null;
     this.removeSocket(socket, options);
 
@@ -182,10 +187,8 @@ function maybeEnableKeylog(this: Agent, eventName) {
     this[kOnKeylog] = function onkeylog(keylog) {
       agent.emit("keylog", keylog, this);
     };
-    // Existing sockets will start listening on keylog now. agent.sockets
-    // maps names to socket arrays, so flatten before attaching (upstream
-    // iterates the outer object and calls .on() on the arrays).
-    for (const socket of Object.values(this.sockets).flat() as any[]) {
+    // Existing sockets will start listening on keylog now. Both maps hold arrays of sockets keyed by name.
+    for (const socket of [...Object.values(this.freeSockets), ...Object.values(this.sockets)].flat() as any[]) {
       socket.on("keylog", this[kOnKeylog]);
     }
   }
@@ -297,6 +300,15 @@ Agent.prototype.addRequest = function addRequest(req, options, port /* legacy */
 
   // Reusing a socket from the pool.
   if (socket) {
+    const { highWaterMark } = options;
+    if (highWaterMark != null && socket.writableHighWaterMark !== highWaterMark) {
+      $debug("sync reused socket HWM (request=%d)", highWaterMark);
+      socket._writableState.highWaterMark = highWaterMark;
+    }
+  }
+
+  if (socket) {
+    asyncWrap.hooks?.resetSocket(socket);
     this.reuseSocket(socket, req);
     setRequestSocket(this, req, socket);
     this.sockets[name].push(socket);
@@ -622,11 +634,15 @@ function setRequestSocket(agent, req, socket) {
   socket.setTimeout(req.timeout);
 }
 
-// Like Node.js: NODE_USE_ENV_PROXY opts the global agents into proxying via
-// the HTTP_PROXY/HTTPS_PROXY/NO_PROXY environment variables.
+// Like Node.js: --use-env-proxy or NODE_USE_ENV_PROXY opts the global agents into
+// proxying via the HTTP_PROXY/HTTPS_PROXY/NO_PROXY environment variables.
 function shouldUseEnvProxy() {
+  const flags = require("internal/options").getOptionNames();
+  const on = flags.lastIndexOf("--use-env-proxy");
+  const off = flags.lastIndexOf("--no-use-env-proxy");
+  if (off > on) return false;
   const value = process.env.NODE_USE_ENV_PROXY;
-  if (Boolean(value) === false || value === "0") {
+  if (on === -1 && (Boolean(value) === false || value === "0")) {
     return false;
   }
   // Like Node.js's startup EnvHttpProxyAgent setup: configured proxy URLs are
@@ -634,10 +650,10 @@ function shouldUseEnvProxy() {
   const httpProxy = process.env.http_proxy || process.env.HTTP_PROXY;
   const httpsProxy = process.env.https_proxy || process.env.HTTPS_PROXY;
   if (httpProxy && URL.canParse(httpProxy) === false) {
-    throw $ERR_INVALID_URL(httpProxy);
+    throw $ERR_INVALID_URL(redactInvalidProxyUrl(httpProxy));
   }
   if (httpsProxy && URL.canParse(httpsProxy) === false) {
-    throw $ERR_INVALID_URL(httpsProxy);
+    throw $ERR_INVALID_URL(redactInvalidProxyUrl(httpsProxy));
   }
   return true;
 }

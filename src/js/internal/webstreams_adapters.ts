@@ -14,7 +14,7 @@ const Duplex = require("internal/streams/duplex");
 const { destroyer } = require("internal/streams/destroy");
 const { addAbortSignal } = require("internal/streams/add-abort-signal");
 const { isDestroyed, isReadable, isWritable, isWritableEnded } = require("internal/streams/utils");
-const { kEmptyObject, reportUncaughtException } = require("internal/shared");
+const { kEmptyObject } = require("internal/shared");
 const { validateBoolean, validateObject, validateOneOf } = require("internal/validators");
 const { isAnyArrayBuffer } = require("node:util/types");
 const eos = require("internal/streams/end-of-stream");
@@ -45,7 +45,7 @@ class ReadableFromWeb extends Readable {
   #stream: ReadableStream | undefined;
   // node-fetch, undici: `stream` is a Response body, which text(), json(), ... lock for good.
   #responseBody: boolean;
-  // Readable.fromWeb() of a native stream passes the reader it took at the call, which is never released, as in Node.
+  // Readable.fromWeb() passes the reader it took at the call, which is never released, as in Node.
   #lockedForGood: boolean;
 
   constructor(options: StreamReadableFromReadableStreamOptions, stream: ReadableStream, reader?: DefaultReader) {
@@ -60,6 +60,11 @@ class ReadableFromWeb extends Readable {
     this.#closed = false;
     this.#responseBody = responseBody;
     this.#lockedForGood = reader !== undefined;
+    if (reader) {
+      PromisePrototypeThen.$call(reader.closed, undefined, error => {
+        if (!this.#closed) this.#handleError(reader, error);
+      });
+    }
     // Not through super(): an aborted signal calls _destroy() at once, which reads the fields above.
     if (signal) addAbortSignal(signal, this);
   }
@@ -127,7 +132,9 @@ class ReadableFromWeb extends Readable {
       try {
         callback(error);
       } catch (error) {
-        reportUncaughtException(error);
+        process.nextTick(() => {
+          throw error;
+        });
       }
     };
     if (!this.#closed) {
@@ -202,6 +209,85 @@ function handleKnownInternalErrors(cause: Error | null | undefined): Error | nul
 }
 
 const noop = () => {};
+
+type WriteRequest = {
+  pending: number;
+  failed: boolean;
+  failure: unknown;
+  resolve(): void;
+  reject(error: unknown): void;
+};
+
+function writableStreamDefaultWriterWriteWithRequest(
+  writer: WritableStreamDefaultWriter,
+  chunk: unknown,
+  request: WriteRequest,
+) {
+  const promise = writer.write(chunk);
+  if ($peekPromiseStatus(promise) === 2) {
+    $pokePromiseAsHandled(promise);
+    request.failed = true;
+    request.failure = $peekPromiseSettledValue(promise);
+    return;
+  }
+  request.pending++;
+  PromisePrototypeThen.$call(
+    promise,
+    () => request.resolve(),
+    error => request.reject(error),
+  );
+}
+
+// One write or writev batch is in flight at a time.
+class WriteTracker implements WriteRequest {
+  pending = 0;
+  failed = false;
+  failure: unknown = undefined;
+  callback: $Node.ErrorCallback | undefined = undefined;
+  #getDestination: () => $Node.Writable;
+
+  constructor(getDestination: () => $Node.Writable) {
+    this.#getDestination = getDestination;
+  }
+
+  resolve() {
+    if (--this.pending === 0) this.settle();
+  }
+
+  reject(error: unknown) {
+    if (!this.failed) {
+      this.failed = true;
+      this.failure = error;
+    }
+    this.resolve();
+  }
+
+  settle() {
+    const { callback, failure } = this;
+    this.callback = undefined;
+    this.failed = false;
+    this.failure = undefined;
+    const done = () => {
+      try {
+        callback!(failure as Error);
+      } catch (error) {
+        process.nextTick(() => destroyer(this.#getDestination(), error as Error));
+      }
+    };
+    if (failure !== undefined) queueMicrotask(done);
+    else done();
+  }
+}
+
+function dispatchWrite(writer: WritableStreamDefaultWriter, chunk: unknown, tracker: WriteTracker) {
+  writableStreamDefaultWriterWriteWithRequest(writer, chunk, tracker);
+  if (tracker.pending === 0) tracker.settle();
+}
+
+function dispatchWritev(writer: WritableStreamDefaultWriter, chunks: { chunk: unknown }[], tracker: WriteTracker) {
+  for (let i = 0; i < chunks.length; i++) writableStreamDefaultWriterWriteWithRequest(writer, chunks[i].chunk, tracker);
+  if (tracker.pending === 0) tracker.settle();
+}
 
 function newWritableStreamFromStreamWritable(streamWritable: $Node.Writable) {
   // Not using the internal/streams/utils isWritableNodeStream utility
@@ -341,6 +427,8 @@ function newStreamWritableFromWritableStream(
   const writer = writableStream.getWriter();
   let closed = false;
 
+  const writeTracker = new WriteTracker(() => writable);
+
   const writable = new Writable({
     highWaterMark,
     objectMode,
@@ -348,30 +436,8 @@ function newStreamWritableFromWritableStream(
     signal,
 
     writev(chunks, callback) {
-      function done(error?: Error | null) {
-        try {
-          callback(error);
-        } catch (error) {
-          // In a next tick because this is happening within
-          // a promise context, and if there are any errors
-          // thrown we don't want those to cause an unhandled
-          // rejection. Let's just escape the promise and
-          // handle it separately.
-          process.nextTick(() => destroyer(writable, error as Error));
-        }
-      }
-
-      PromisePrototypeThen.$call(
-        writer.ready,
-        () => {
-          return PromisePrototypeThen.$call(
-            SafePromiseAllReturnVoid(chunks, data => writer.write(data.chunk)),
-            done,
-            done,
-          );
-        },
-        done,
-      );
+      writeTracker.callback = callback;
+      dispatchWritev(writer, chunks, writeTracker);
     },
 
     write(chunk, encoding, callback) {
@@ -390,21 +456,8 @@ function newStreamWritableFromWritableStream(
         }
       }
 
-      function done(error?: Error | null) {
-        try {
-          callback(error);
-        } catch (error) {
-          destroyer(writable, error as Error);
-        }
-      }
-
-      PromisePrototypeThen.$call(
-        writer.ready,
-        () => {
-          return PromisePrototypeThen.$call(writer.write(chunk), done, done);
-        },
-        done,
-      );
+      writeTracker.callback = callback;
+      dispatchWrite(writer, chunk, writeTracker);
     },
 
     destroy(error, callback) {
@@ -622,13 +675,12 @@ function newStreamReadableFromReadableStream(
   );
   if (nativeReadable) return nativeReadable;
 
-  // A native stream that something has started is locked from here on too, like one that gave up its handle.
-  const reader = readableStream.$bunNativePtr !== undefined ? readableStream.getReader() : undefined;
+  const reader = readableStream.getReader();
   try {
     return new ReadableFromWeb({ highWaterMark, encoding, objectMode, signal }, readableStream, reader);
   } catch (error) {
     // Nothing else can close the source of a stream that stays locked.
-    reader?.cancel(error);
+    reader.cancel(error);
     throw error;
   }
 }
@@ -725,6 +777,8 @@ function newStreamDuplexFromReadableWritablePair(
   let writableClosed = false;
   let readableClosed = false;
 
+  const writeTracker = new WriteTracker(() => duplex);
+
   const duplex = new Duplex({
     allowHalfOpen,
     highWaterMark,
@@ -734,30 +788,8 @@ function newStreamDuplexFromReadableWritablePair(
     signal,
 
     writev(chunks, callback) {
-      function done(error?: Error | null) {
-        try {
-          callback(error);
-        } catch (error) {
-          // In a next tick because this is happening within
-          // a promise context, and if there are any errors
-          // thrown we don't want those to cause an unhandled
-          // rejection. Let's just escape the promise and
-          // handle it separately.
-          process.nextTick(() => destroyer(duplex, error as Error));
-        }
-      }
-
-      PromisePrototypeThen.$call(
-        writer.ready,
-        () => {
-          return PromisePrototypeThen.$call(
-            SafePromiseAllReturnVoid(chunks, data => writer.write(data.chunk)),
-            done,
-            done,
-          );
-        },
-        done,
-      );
+      writeTracker.callback = callback;
+      dispatchWritev(writer, chunks, writeTracker);
     },
 
     write(chunk, encoding, callback) {
@@ -776,21 +808,8 @@ function newStreamDuplexFromReadableWritablePair(
         }
       }
 
-      function done(error?: Error | null) {
-        try {
-          callback(error);
-        } catch (error) {
-          destroyer(duplex, error as Error);
-        }
-      }
-
-      PromisePrototypeThen.$call(
-        writer.ready,
-        () => {
-          return PromisePrototypeThen.$call(writer.write(chunk), done, done);
-        },
-        done,
-      );
+      writeTracker.callback = callback;
+      dispatchWrite(writer, chunk, writeTracker);
     },
 
     final(callback) {
@@ -888,6 +907,7 @@ function newStreamDuplexFromReadableWritablePair(
 }
 
 export default {
+  writableStreamDefaultWriterWriteWithRequest,
   newWritableStreamFromStreamWritable,
   newReadableStreamFromStreamReadable,
   newStreamWritableFromWritableStream,

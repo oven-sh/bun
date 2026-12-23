@@ -262,9 +262,17 @@ pub(crate) fn remove_rows(image: &mut [u8], bun_address: u32) -> Result<(), Erro
         return Ok(());
     };
     let section = find_section_that_ends_with(&headers, directory).ok_or(Error::SectionExists)?;
-    let size = directory.size - rows.len() as u32;
+    let removed = rows.len() as u32;
+    let size = directory.size - removed;
     image[rows].fill(0);
-    resize_table(image, &mut headers, section, size);
+    let used = effective_virtual_size(&headers.sections[section]);
+    let pages = |size| align_up_u32(size, headers.optional.section_alignment);
+    if pages(used - removed)? == pages(used)? {
+        resize_table(image, &mut headers, section, size);
+    } else {
+        // A cut has left only these rows in the last page, and Windows loads no image with a gap between two sections.
+        set_directory(image, &mut headers, DataDirectory { size, ..directory });
+    }
     Ok(())
 }
 

@@ -387,9 +387,9 @@ impl<'r, const SSL: bool> Routes<'r> for WebSocketRouter<'r, SSL> {
         ) where
             H: Fn(*mut U, &Request, WebSocketUpgrade<'_, SSL>) + Copy + 'static,
         {
-            if prepare_upgrade(req) {
-                // SAFETY: `context` comes from `for_web_sockets`, and lives as long as the app.
-                let context = unsafe { &*context.cast() };
+            // SAFETY: `context` comes from `for_web_sockets`, and lives as long as the app.
+            let context = unsafe { &*context.cast() };
+            if prepare_upgrade(req, context) {
                 // SAFETY: `cb` is only registered on an `App<SSL>`, so `res` is a `Response<SSL>`.
                 let res = unsafe { &*ptr::from_ref(res).cast() };
                 thunk::zst::<H>()(data.cast(), req, (res, context))

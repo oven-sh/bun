@@ -1,4 +1,4 @@
-// Ported from Node.js v26.3.0 lib/internal/repl/completion.js for Bun's node:repl.
+// Ported from Node.js v26.12.1 lib/internal/repl/completion.js for Bun's node:repl.
 // Attribution: derived from Node.js, MIT licensed (Node.js contributors).
 // prettier-ignore
 const primordials = require("internal/repl/node-primordials");
@@ -37,12 +37,10 @@ const {
 const {
   kContextId,
   getREPLResourceName,
-  globalBuiltins,
+  getGlobalBuiltins,
   getReplBuiltinLibs,
   fixReplRequire,
 } = require("internal/repl/utils");
-
-const { sendInspectorCommand } = require("internal/repl/node-shims");
 
 const { isProxy } = require("internal/repl/node-shims");
 
@@ -113,24 +111,11 @@ function isNotLegacyObjectPrototypeMethod(str: string) {
   );
 }
 
-function getGlobalLexicalScopeNames(contextId: unknown): string[] {
-  return sendInspectorCommand(
-    session => {
-      let names: string[] = [];
-      session.post(
-        "Runtime.globalLexicalScopeNames",
-        {
-          executionContextId: contextId,
-        },
-        (error, result) => {
-          if (!error) names = result.names;
-        },
-      );
-      return names;
-    },
-    () => [],
-  );
-}
+const getGlobalLexicalScopeNames: (context: unknown) => string[] = $newCppFunction(
+  "NodeVM.cpp",
+  "jsFunctionGlobalLexicalScopeNames",
+  1,
+);
 
 function filteredOwnPropertyNames(obj: object | null | undefined): string[] {
   if (!obj) return [];
@@ -409,7 +394,7 @@ function complete(this: $Node.REPLServer, line: string, callback: Parameters<$No
         // When the context is not `global`, builtins are not own
         // properties of it.
         // `globalBuiltins` is a `SafeSet`, not an Array-like.
-        ArrayPrototypePush(contextOwnNames, ...globalBuiltins);
+        ArrayPrototypePush(contextOwnNames, ...getGlobalBuiltins());
       }
       ArrayPrototypePush(completionGroups, contextOwnNames);
       if (filter !== "") addCommonWords(completionGroups);

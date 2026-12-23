@@ -39,22 +39,41 @@ struct CacheState {
     /// Portable mode: keys use paths relative to `dir`, so the cache
     /// survives moving the tree (NODE_COMPILE_CACHE_PORTABLE / {portable}).
     portable: bool,
+    read_only: bool,
     entries: HashMap<u64, Entry, IdentityContext<u64>>,
 }
 
 struct Entry {
     /// `path.text` of the module (absolute file path).
     filename: Box<[u8]>,
-    system: ModuleSystem,
+    kind: CacheKind,
     code_hash: [u8; HASH_SIZE],
     code_size: u32,
     /// Post-transpile text; `None` when the module never transpiled
     /// successfully (parse error) — mirrors Node's "not initialized" state.
     code: Option<Box<[u8]>>,
-    /// Deserialized bytecode blob handed to JSC (the cache was accepted).
-    /// Kept alive for the process — `ZigSourceProvider` wraps it, no copy.
+    /// Deserialized cache payload: JSC bytecode for `CommonJs`/`Esm` (the
+    /// cache was accepted — `ZigSourceProvider` wraps it, no copy), the
+    /// transpiled source for `StrippedTypeScript`.
     blob: Option<AlignedBlob>,
+    /// `StrippedTypeScript`: what is to be persisted for `code`.
+    transpiled: Option<Box<[u8]>>,
     persisted: bool,
+}
+
+impl Entry {
+    fn new(filename: &[u8], kind: CacheKind, code_hash: [u8; HASH_SIZE], code_size: u32) -> Self {
+        Self {
+            filename: filename.into(),
+            kind,
+            code_hash,
+            code_size,
+            code: None,
+            blob: None,
+            transpiled: None,
+            persisted: false,
+        }
+    }
 }
 
 /// 128-byte-aligned blob. JSC's bytecode decoder reads the blob in place and
@@ -145,10 +164,31 @@ fn errno_tail(e: &sys::Error) -> String {
     }
 }
 
-/// Human-readable module name for logs: plain path for CommonJS, `file://`
-/// URL for ESM — matching Node's output.
-fn display_name(filename: &[u8], system: ModuleSystem) -> String {
-    if system == ModuleSystem::CommonJs {
+/// Node's `CachedCodeType`; the discriminants feed the cache key so each
+/// (path, type) pair gets its own cache file. `Esm`/`CommonJs` keep the byte
+/// values of the old `is_cjs as u8` salt so existing cache dirs stay valid.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheKind {
+    Esm = 0,
+    CommonJs = 1,
+    /// Transpilation cache for TypeScript sources (`kStrippedTypeScript`):
+    /// `code` is the TypeScript, the payload is an entry of the transpiler's cache.
+    StrippedTypeScript = 2,
+}
+
+impl From<ModuleSystem> for CacheKind {
+    fn from(system: ModuleSystem) -> Self {
+        match system {
+            ModuleSystem::CommonJs => Self::CommonJs,
+            ModuleSystem::Esm => Self::Esm,
+        }
+    }
+}
+
+/// Human-readable module name for logs: plain path for CommonJS and
+/// transpilation entries, `file://` URL for ESM — matching Node's output.
+fn display_name(filename: &[u8], kind: CacheKind) -> String {
+    if kind != CacheKind::Esm {
         filename.as_bstr().to_string()
     } else if cfg!(windows) {
         let mut bytes = Vec::with_capacity(filename.len() + 8);
@@ -163,10 +203,11 @@ fn display_name(filename: &[u8], system: ModuleSystem) -> String {
     }
 }
 
-fn type_name(system: ModuleSystem) -> &'static str {
-    match system {
-        ModuleSystem::CommonJs => "CommonJS",
-        ModuleSystem::Esm => "ESM",
+fn type_name(kind: CacheKind) -> &'static str {
+    match kind {
+        CacheKind::CommonJs => "CommonJS",
+        CacheKind::Esm => "ESM",
+        CacheKind::StrippedTypeScript => "StrippedTypeScript",
     }
 }
 
@@ -182,8 +223,8 @@ fn sha256(bytes: &[u8]) -> [u8; HASH_SIZE] {
 
 /// First 8 digest bytes of `SHA256(type byte || filename)`: the in-memory map
 /// key and the on-disk entry name (16 hex chars).
-fn cache_key(filename: &[u8], system: ModuleSystem) -> u64 {
-    let type_byte: [u8; 1] = [(system == ModuleSystem::CommonJs) as u8];
+fn cache_key(filename: &[u8], kind: CacheKind) -> u64 {
+    let type_byte: [u8; 1] = [kind as u8];
     let mut ctx = core::mem::MaybeUninit::<boring::SHA256_CTX>::uninit();
     let mut out = [0u8; HASH_SIZE];
     boring::SHA256_Init(&mut ctx);
@@ -205,7 +246,7 @@ fn hex(digest: &[u8; HASH_SIZE]) -> String {
 /// Portable mode keys on the path relative to the cache dir (Node parity).
 /// Falls back to absolute keys when no relative form exists (e.g. different
 /// Windows drives, where `relative` returns `to` unchanged — Node parity).
-fn key_for(state: &CacheState, filename: &[u8], system: ModuleSystem) -> u64 {
+fn key_for(state: &CacheState, filename: &[u8], kind: CacheKind) -> u64 {
     if state.portable {
         let rel: &[u8] = &bun_paths::Path::relative(&state.dir, filename);
         if !rel.is_empty() && !bun_paths::is_absolute(rel) {
@@ -214,31 +255,33 @@ fn key_for(state: &CacheState, filename: &[u8], system: ModuleSystem) -> u64 {
                 rel.as_bstr(),
                 state.dir.as_bstr()
             );
-            return cache_key(rel, system);
+            return cache_key(rel, kind);
         }
     }
-    cache_key(filename, system)
+    cache_key(filename, kind)
 }
 
-/// `v<bun version>-<arch>-<revision>-<uid>`, mirroring Node's
-/// `$VERSION-$ARCH-$CACHE_VERSION_TAG-$UID` shape. The revision changes with
+/// Node's `$VERSION-$ARCH-$CACHE_DATA_VERSION_TAG-$UID`. The third part changes with
 /// every Bun build, so a stale JSC bytecode format can never be loaded.
-fn version_tag() -> String {
-    let sha = if bun_core::env::GIT_SHA_SHORT.is_empty() {
-        "dev"
-    } else {
-        bun_core::env::GIT_SHA_SHORT
-    };
-    let arch = std::env::consts::ARCH;
-    let version = bun_core::Global::package_json_version;
+fn version_tag(portable: bool) -> String {
+    let build = format!(
+        "{}-{}",
+        bun_core::Global::package_json_version,
+        bun_core::env::GIT_SHA
+    );
+    let tag = format!(
+        "v{}-{}-{:016x}",
+        bun_core::env::REPORTED_NODEJS_VERSION,
+        bun_core::env::ARCH.node_name(),
+        bun_wyhash::hash(build.as_bytes())
+    );
     #[cfg(not(windows))]
-    {
-        format!("v{}-{}-{}-{}", version, arch, sha, sys::c::getuid())
+    if !portable {
+        return format!("{tag}-{}", sys::c::getuid());
     }
     #[cfg(windows)]
-    {
-        format!("v{}-{}-{}", version, arch, sha)
-    }
+    let _ = portable;
+    tag
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -249,7 +292,7 @@ pub enum EnableResult {
     Failed { message: String },
     Enabled { directory: Vec<u8> },
     AlreadyEnabled { directory: Option<Vec<u8>> },
-    Disabled,
+    Disabled { message: &'static str },
 }
 
 #[inline]
@@ -260,6 +303,10 @@ pub fn is_enabled() -> bool {
 /// `NODE_COMPILE_CACHE_PORTABLE=1` (exact match, like Node).
 fn portable_from_env() -> bool {
     env_var::NODE_COMPILE_CACHE_PORTABLE::get() == Some(b"1")
+}
+
+fn read_only_from_env() -> bool {
+    env_var::NODE_COMPILE_CACHE_READONLY::get() == Some(b"1")
 }
 
 /// One-time env-driven initialization; called from the module fetch path.
@@ -279,7 +326,7 @@ pub fn init_from_env_once() {
                 ENABLED.store(1, Ordering::Relaxed);
                 return;
             }
-            let _ = enable_with_dir(dir, portable_from_env());
+            let _ = enable_with_dir(dir, portable_from_env(), read_only_from_env());
         } else {
             ENABLED.store(1, Ordering::Relaxed);
         }
@@ -306,13 +353,19 @@ fn init_logging_once() {
 /// `module.enableCompileCache(dir | {directory, portable})`. `None` values
 /// resolve like Node: dir from `NODE_COMPILE_CACHE` else the tmpdir default;
 /// portable from `NODE_COMPILE_CACHE_PORTABLE=1`.
-pub fn enable(explicit_dir: Option<&[u8]>, portable: Option<bool>) -> EnableResult {
+pub fn enable(
+    explicit_dir: Option<&[u8]>,
+    portable: Option<bool>,
+    read_only: Option<bool>,
+) -> EnableResult {
     init_logging_once();
     if env_var::NODE_DISABLE_COMPILE_CACHE::get().is_some() {
         cclog!("[compile cache] Disabled by NODE_DISABLE_COMPILE_CACHE.\n");
         // A previously-uninitialized state stays off.
         let _ = ENABLED.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
-        return EnableResult::Disabled;
+        return EnableResult::Disabled {
+            message: "Disabled by NODE_DISABLE_COMPILE_CACHE",
+        };
     }
 
     if is_enabled() {
@@ -334,7 +387,11 @@ pub fn enable(explicit_dir: Option<&[u8]>, portable: Option<bool>) -> EnableResu
             }
         },
     };
-    enable_with_dir(dir, portable.unwrap_or_else(portable_from_env))
+    enable_with_dir(
+        dir,
+        portable.unwrap_or_else(portable_from_env),
+        read_only.unwrap_or_else(read_only_from_env),
+    )
 }
 
 /// Node's `os.tmpdir()` order on POSIX: TMPDIR -> TMP -> TEMP -> /tmp.
@@ -355,17 +412,30 @@ fn platform_tmp_dir() -> &'static [u8] {
     bun_sys::windows::private_folder::TemporaryFolder::of(preferred).path()
 }
 
-fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
-    let tag = version_tag();
+fn enable_with_dir(dir: &[u8], portable: bool, read_only: bool) -> EnableResult {
+    let result = try_enable_with_dir(dir, portable, read_only);
+    if let EnableResult::Failed { message } = &result {
+        cclog!("[compile cache] {message}\n");
+    }
+    result
+}
+
+fn try_enable_with_dir(dir: &[u8], portable: bool, read_only: bool) -> EnableResult {
+    // The folder has to belong to the real user, who could put bytecode there.
+    if !env_var::is_trusted() {
+        return EnableResult::Disabled {
+            message: "Disabled under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set",
+        };
+    }
+    let tag = version_tag(portable);
     let path_too_long = || EnableResult::Failed {
         message: "Cannot create cache directory: path too long".to_string(),
     };
 
     // Resolve `dir` to an absolute path against the process cwd.
-    let resolved;
     let mut cwd_buf = bun_paths::path_buffer_pool::get();
-    let abs: &[u8] = if bun_paths::is_absolute(dir) {
-        dir
+    let resolved = if bun_paths::is_absolute(dir) {
+        bun_resolver::resolve_keeping_sep(&[dir])
     } else {
         let cwd_len = match sys::getcwd(&mut cwd_buf[..]) {
             Ok(n) => n,
@@ -375,9 +445,9 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
                 };
             }
         };
-        resolved = bun_resolver::resolve_keeping_sep(&[&cwd_buf[..cwd_len], dir]);
-        &resolved
+        bun_resolver::resolve_keeping_sep(&[&cwd_buf[..cwd_len], dir])
     };
+    let abs: &[u8] = &resolved;
     if abs.len() + 1 + tag.len() + 2 > MAX_PATH_BYTES {
         return path_too_long();
     }
@@ -392,9 +462,32 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
         tagged.as_bstr()
     );
 
+    let failed = |message: String| EnableResult::Failed { message };
+    for (scope, name, is_needed) in [
+        (sys::permission::Scope::FileSystemWrite, "write", !read_only),
+        (sys::permission::Scope::FileSystemRead, "read", true),
+    ] {
+        if is_needed && !sys::permission::is_granted(scope, &tagged) {
+            return failed(format!(
+                "Skipping compile cache because {name} permission for {} is not granted",
+                tagged.as_bstr()
+            ));
+        }
+    }
+
     let cwd = sys::Dir::cwd();
     let dir_flags = O::RDONLY | O::CLOEXEC | O::NOFOLLOW;
     let opened = match cwd.open_at_with(&tagged, dir_flags) {
+        Err(_) if read_only => {
+            cclog!(
+                "[compile cache] read-only cache directory {}...not found\n",
+                tagged.as_bstr()
+            );
+            return failed(format!(
+                "Cache directory does not exist (read-only): {}",
+                tagged.as_bstr()
+            ));
+        }
         Err(e) if e.get_errno() == sys::E::ENOENT => cwd
             .make_path(&tagged)
             .and_then(|()| cwd.open_at_with(&tagged, dir_flags)),
@@ -431,10 +524,17 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
             };
         }
     }
-    cclog!(
-        "[compile cache] creating cache directory {}...success\n",
-        tagged.as_bstr()
-    );
+    if read_only {
+        cclog!(
+            "[compile cache] read-only cache directory {}...found\n",
+            tagged.as_bstr()
+        );
+    } else {
+        cclog!(
+            "[compile cache] creating cache directory {}...success\n",
+            tagged.as_bstr()
+        );
+    }
 
     let directory = abs.to_vec();
     {
@@ -458,6 +558,7 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
             dir: tagged.as_bytes().into(),
             dir_handle,
             portable,
+            read_only,
             entries: HashMap::new(),
         });
         ENABLED.store(2, Ordering::Relaxed);
@@ -491,6 +592,7 @@ pub fn fetch(
     if !is_enabled() || filename.is_empty() || !bun_paths::is_absolute(filename) {
         return None;
     }
+    let kind = CacheKind::from(system);
     let Ok(code_size) = u32::try_from(code.len()) else {
         return None;
     };
@@ -498,7 +600,7 @@ pub fn fetch(
 
     let mut guard = STATE.lock();
     let state = guard.as_mut()?;
-    let key = key_for(state, filename, system);
+    let key = key_for(state, filename, kind);
 
     if let Some(entry) = state.entries.get(&key) {
         if entry.code_hash == code_hash && entry.code_size == code_size {
@@ -510,23 +612,16 @@ pub fn fetch(
         }
     }
 
-    let mut entry = Entry {
-        filename: filename.into(),
-        system,
-        code_hash,
-        code_size,
-        code: None,
-        blob: None,
-        persisted: false,
-    };
+    let mut entry = Entry::new(filename, kind, code_hash, code_size);
 
     read_cache_file(state, key, &mut entry, Some(code));
 
     let result = if entry.blob.is_some() {
+        // Node: compile_cache.cc `V8 code cache for %s %s was accepted`.
         cclog!(
-            "[compile cache] code cache for {} {} was accepted, keeping the in-memory entry\n",
-            type_name(system),
-            display_name(filename, system)
+            "[compile cache] V8 code cache for {} {} was accepted, keeping the in-memory entry\n",
+            type_name(kind),
+            display_name(filename, kind)
         );
         entry
             .blob
@@ -534,11 +629,13 @@ pub fn fetch(
             .map(|b| crate::resolved_source::Bytecode::persistent(b.as_slice()))
     } else {
         cclog!(
-            "[compile cache] code cache for {} {} was not initialized, initializing the in-memory entry\n",
-            type_name(system),
-            display_name(filename, system)
+            "[compile cache] V8 code cache for {} {} was not initialized, initializing the in-memory entry\n",
+            type_name(kind),
+            display_name(filename, kind)
         );
-        entry.code = Some(code.into());
+        if !state.read_only {
+            entry.code = Some(code.into());
+        }
         None
     };
     if let Some(old) = state.entries.insert(key, entry) {
@@ -557,26 +654,82 @@ pub fn note_parse_failure(filename: &[u8], system: ModuleSystem) {
     if !is_enabled() || filename.is_empty() || !bun_paths::is_absolute(filename) {
         return;
     }
+    let kind = CacheKind::from(system);
     let mut guard = STATE.lock();
     let Some(state) = guard.as_mut() else { return };
-    let key = key_for(state, filename, system);
+    let key = key_for(state, filename, kind);
     if state.entries.contains_key(&key) {
         return;
     }
-    let mut entry = Entry {
-        filename: filename.into(),
-        system,
-        code_hash: [0u8; HASH_SIZE],
-        code_size: 0,
-        code: None,
-        blob: None,
-        persisted: false,
-    };
+    let mut entry = Entry::new(filename, kind, [0u8; HASH_SIZE], 0);
     // The read is attempted (and logged) like Node; without current code the
     // stored entry can never validate, so this only populates the log.
     read_cache_file(state, key, &mut entry, None);
     entry.blob = None;
     state.entries.insert(key, entry);
+}
+
+/// What `read` makes of the transpiled form of the TypeScript `source` (`kStrippedTypeScript`). After a miss, `save_transpiled` takes it.
+pub(crate) fn fetch_transpiled<T>(
+    filename: &[u8],
+    source: &[u8],
+    read: impl FnOnce(&[u8]) -> Option<T>,
+) -> Option<T> {
+    let code_size = u32::try_from(source.len()).ok()?;
+    let code_hash = sha256(source);
+    let kind = CacheKind::StrippedTypeScript;
+
+    let mut guard = STATE.lock();
+    let state = guard.as_mut()?;
+    let key = key_for(state, filename, kind);
+
+    let mut entry = match state.entries.remove(&key) {
+        Some(entry) if entry.code_hash == code_hash && entry.code_size == code_size => entry,
+        _ => {
+            let mut entry = Entry::new(filename, kind, code_hash, code_size);
+            read_cache_file(state, key, &mut entry, Some(source));
+            entry
+        }
+    };
+    let result = match (&entry.blob, &entry.transpiled) {
+        (Some(blob), _) => read(blob.as_slice()),
+        (None, Some(transpiled)) => read(transpiled),
+        (None, None) => None,
+    };
+    if result.is_some() {
+        cclog!(
+            "[compile cache] retrieving transpile cache for {} {}...success\n",
+            type_name(kind),
+            display_name(filename, kind)
+        );
+    } else {
+        cclog!(
+            "[compile cache] no transpile cache for {} {}\n",
+            type_name(kind),
+            display_name(filename, kind)
+        );
+        entry.blob = None;
+        entry.code = Some(source.into());
+    }
+    state.entries.insert(key, entry);
+    result
+}
+
+pub(crate) fn save_transpiled(filename: &[u8], transpiled: Box<[u8]>) {
+    let kind = CacheKind::StrippedTypeScript;
+    let mut guard = STATE.lock();
+    let Some(state) = guard.as_mut() else { return };
+    let key = key_for(state, filename, kind);
+    let Some(entry) = state.entries.get_mut(&key) else {
+        return;
+    };
+    cclog!(
+        "[compile cache] saving transpilation cache for {} {}\n",
+        type_name(kind),
+        display_name(filename, kind)
+    );
+    entry.transpiled = Some(transpiled);
+    entry.persisted = false;
 }
 
 fn cache_basename(key: u64) -> [u8; 16] {
@@ -601,8 +754,8 @@ fn read_cache_file(state: &CacheState, key: u64, entry: &mut Entry, code: Option
             state.dir.as_bstr(),
             SEP as char,
             basename.as_bstr(),
-            type_name(entry.system),
-            display_name(&entry.filename, entry.system)
+            type_name(entry.kind),
+            display_name(&entry.filename, entry.kind)
         );
     }
     // Emits `line` + lazily-built `tail` once the outcome is known.
@@ -810,14 +963,8 @@ fn generate_bytecode(format: Format, code: &[u8], url: &[u8]) -> Option<Box<[u8]
                         let url = BunString::clone_utf8(&job.url);
                         // No bytecode optimizer: it doubles the write that lands after
                         // `exit` on every cold start. `bun build --bytecode` pays it once.
-                        let result = crate::cached_bytecode::__bun_jsc_generate_cached_bytecode(
-                            job.format,
-                            &job.code,
-                            &url,
-                            u32::MAX,
-                            false,
-                            None,
-                        );
+                        let result =
+                            crate::cached_bytecode::generate(job.format, &job.code, &url, u32::MAX);
                         let _ = job.resp.send(result);
                     }
                 });
@@ -843,14 +990,15 @@ fn generate_bytecode(format: Format, code: &[u8], url: &[u8]) -> Option<Box<[u8]
 
 /// One unit of persist work, snapshotted out of `STATE` so bytecode generation runs with the lock
 /// dropped. `code` is moved out (concurrent `fetch` sees `code: None` and skips). Keys hash
-/// `(system, filename)` — not content — so Phase 3 re-checks `code_hash` before touching the entry.
+/// `(kind, filename)` — not content — so Phase 3 re-checks `code_hash` before touching the entry.
 struct PersistJob {
     key: u64,
     code: Box<[u8]>,
     filename: Box<[u8]>,
-    system: ModuleSystem,
+    kind: CacheKind,
     code_size: u32,
     code_hash: [u8; HASH_SIZE],
+    transpiled: Option<Box<[u8]>>,
 }
 
 /// Phase 1 (locked): decide what needs persisting and move the source code
@@ -859,9 +1007,9 @@ fn collect_persist_jobs(state: &mut CacheState) -> Vec<PersistJob> {
     let mut jobs = Vec::new();
     let logging = LOG_ENABLED.load(Ordering::Relaxed);
     for (&key, entry) in state.entries.iter_mut() {
-        let tname = type_name(entry.system);
+        let tname = type_name(entry.kind);
         let name = if logging {
-            display_name(&entry.filename, entry.system)
+            display_name(&entry.filename, entry.kind)
         } else {
             String::new()
         };
@@ -876,7 +1024,9 @@ fn collect_persist_jobs(state: &mut CacheState) -> Vec<PersistJob> {
             cclog!("[compile cache] skip persisting {tname} {name} because cache was the same\n");
             continue;
         }
-        let Some(code) = entry.code.take() else {
+        let is_initialized =
+            entry.kind != CacheKind::StrippedTypeScript || entry.transpiled.is_some();
+        let Some(code) = entry.code.take_if(|_| is_initialized) else {
             cclog!(
                 "[compile cache] skip persisting {tname} {name} because the cache was not initialized\n"
             );
@@ -886,9 +1036,10 @@ fn collect_persist_jobs(state: &mut CacheState) -> Vec<PersistJob> {
             key,
             code,
             filename: entry.filename.clone(),
-            system: entry.system,
+            kind: entry.kind,
             code_size: entry.code_size,
             code_hash: entry.code_hash,
+            transpiled: entry.transpiled.clone(),
         });
     }
     jobs
@@ -903,9 +1054,9 @@ fn write_persist_job_locked(
     blob: &[u8],
 ) -> Result<(), ()> {
     let logging = LOG_ENABLED.load(Ordering::Relaxed);
-    let tname = type_name(job.system);
+    let tname = type_name(job.kind);
     let name = if logging {
-        display_name(&job.filename, job.system)
+        display_name(&job.filename, job.kind)
     } else {
         String::new()
     };
@@ -999,18 +1150,26 @@ fn persist_pass() {
     let jobs = {
         let mut guard = STATE.lock();
         let Some(state) = guard.as_mut() else { return };
+        if state.read_only {
+            cclog!("[compile cache] read-only, skipping persistence\n");
+            return;
+        }
         collect_persist_jobs(state)
     };
 
     // Phase 2: generate bytecode, unlocked.
     let mut generated: Vec<(PersistJob, Option<Box<[u8]>>)> = Vec::with_capacity(jobs.len());
-    for job in jobs {
-        let blob = generate_bytecode(job.system.into(), &job.code, &job.filename);
+    for mut job in jobs {
+        let blob = match job.kind {
+            CacheKind::StrippedTypeScript => job.transpiled.take(),
+            CacheKind::CommonJs => generate_bytecode(Format::Cjs, &job.code, &job.filename),
+            CacheKind::Esm => generate_bytecode(Format::Esm, &job.code, &job.filename),
+        };
         if blob.is_none() {
             cclog!(
                 "[compile cache] generating cache for {} {} failed, skipping\n",
-                type_name(job.system),
-                display_name(&job.filename, job.system)
+                type_name(job.kind),
+                display_name(&job.filename, job.kind)
             );
         }
         generated.push((job, blob));
@@ -1098,8 +1257,9 @@ pub fn persist_now() {
 #[unsafe(no_mangle)]
 pub extern "C" fn Bun__NodeCompileCache__enable(
     dir: Option<&BunString>,
-    // -1 = not specified (fall back to NODE_COMPILE_CACHE_PORTABLE).
+    // -1 = not specified (fall back to the environment).
     portable: i32,
+    read_only: i32,
     out_directory: &mut core::mem::MaybeUninit<BunString>,
     out_message: &mut core::mem::MaybeUninit<BunString>,
 ) -> i32 {
@@ -1107,11 +1267,8 @@ pub extern "C" fn Bun__NodeCompileCache__enable(
     let dir_slice = dir_utf8.as_ref().map(|d| d.slice());
     let result = enable(
         dir_slice,
-        if portable < 0 {
-            None
-        } else {
-            Some(portable != 0)
-        },
+        (portable >= 0).then_some(portable != 0),
+        (read_only >= 0).then_some(read_only != 0),
     );
     match result {
         EnableResult::Failed { message } => {
@@ -1128,10 +1285,8 @@ pub extern "C" fn Bun__NodeCompileCache__enable(
             }
             STATUS_ALREADY_ENABLED
         }
-        EnableResult::Disabled => {
-            out_message.write(BunString::clone_utf8(
-                b"Disabled by NODE_DISABLE_COMPILE_CACHE",
-            ));
+        EnableResult::Disabled { message } => {
+            out_message.write(BunString::clone_utf8(message.as_bytes()));
             STATUS_DISABLED
         }
     }

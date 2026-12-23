@@ -110,36 +110,6 @@ namespace WebCore {
 using namespace JSC;
 using namespace Bun::WebStreams;
 
-// WebIDL argument conversion for read(view, options): `min` is [EnforceRange] unsigned long
-// long, defaulting to 1. Throws; the promise-returning caller converts that to a rejection.
-struct BYOBReadArguments {
-    JSC::JSArrayBufferView* view { nullptr };
-    uint64_t min { 1 };
-};
-static BYOBReadArguments convertBYOBReadArguments(JSC::VM& vm, JSGlobalObject* globalObject, JSValue viewValue, JSValue options)
-{
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    BYOBReadArguments result;
-    result.view = dynamicDowncast<JSArrayBufferView>(viewValue);
-    if (!result.view) {
-        throwTypeError(globalObject, scope, "ReadableStreamBYOBReader.prototype.read requires an ArrayBufferView"_s);
-        return result;
-    }
-    if (options.isUndefinedOrNull())
-        return result;
-    if (!options.isObject()) {
-        throwTypeError(globalObject, scope, "ReadableStreamBYOBReader.prototype.read options must be an object"_s);
-        return result;
-    }
-    JSValue minValue = asObject(options)->get(globalObject, builtinNames(vm).minPublicName());
-    RETURN_IF_EXCEPTION(scope, result);
-    if (minValue.isUndefined())
-        return result;
-    result.min = convertToIntegerEnforceRange<uint64_t>(*globalObject, minValue);
-    RETURN_IF_EXCEPTION(scope, result);
-    return result;
-}
-
 static JSC_DECLARE_HOST_FUNCTION(jsReadableStreamBYOBReaderPrototypeFunction_cancel);
 static JSC_DECLARE_HOST_FUNCTION(jsReadableStreamBYOBReaderPrototypeFunction_read);
 static JSC_DECLARE_HOST_FUNCTION(jsReadableStreamBYOBReaderPrototypeFunction_releaseLock);
@@ -179,7 +149,7 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSReadableStreamBYOBRead
 
     auto* stream = dynamicDowncast<JSReadableStream>(callFrame->argument(0));
     if (!stream)
-        return throwVMTypeError(lexicalGlobalObject, scope, "ReadableStreamBYOBReader constructor requires a ReadableStream as its first argument"_s);
+        return Bun::ERR::INVALID_ARG_INSTANCE(scope, lexicalGlobalObject, "stream"_s, "ReadableStream"_s, callFrame->argument(0));
 
     auto* structure = structureForNewTarget(vm, constructor, lexicalGlobalObject, asObject(callFrame->newTarget()));
     RETURN_IF_EXCEPTION(scope, {});
@@ -323,7 +293,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsReadableStreamBYOBReaderPrototypeGetter_closed, (JSGl
 {
     const auto* reader = dynamicDowncast<JSReadableStreamBYOBReader>(JSValue::decode(thisValue));
     if (!reader) [[unlikely]]
-        return JSValue::encode(promiseRejectedWith(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "The 'closed' getter can only be used on a ReadableStreamBYOBReader"_s)));
+        return JSValue::encode(promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_THIS, "Value of \"this\" must be of type ReadableStreamBYOBReader"_s)));
     return JSValue::encode(reader->m_closedPromise.get());
 }
 
@@ -333,7 +303,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamBYOBReaderPrototypeFunction_cancel, (JS
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* reader = dynamicDowncast<JSReadableStreamBYOBReader>(callFrame->thisValue());
     if (!reader) [[unlikely]]
-        RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "ReadableStreamBYOBReader.prototype.cancel can only be called on a ReadableStreamBYOBReader"_s))));
+        RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_THIS, "Value of \"this\" must be of type ReadableStreamBYOBReader"_s))));
     if (!reader->m_stream)
         RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: The reader is not attached to a stream"_s))));
     auto* promise = readableStreamReaderGenericCancel(lexicalGlobalObject, reader, callFrame->argument(0));
@@ -347,29 +317,59 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamBYOBReaderPrototypeFunction_read, (JSGl
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* reader = dynamicDowncast<JSReadableStreamBYOBReader>(callFrame->thisValue());
     if (!reader) [[unlikely]]
-        RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "ReadableStreamBYOBReader.prototype.read can only be called on a ReadableStreamBYOBReader"_s))));
+        RELEASE_AND_RETURN(scope, JSValue::encode(promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_THIS, "Value of \"this\" must be of type ReadableStreamBYOBReader"_s))));
 
     // WebIDL: a promise-returning operation turns argument-conversion failures into rejections.
     RELEASE_AND_RETURN(scope, JSValue::encode(promiseFromSteps(lexicalGlobalObject, [&] -> JSPromise* {
         auto scope = DECLARE_THROW_SCOPE(vm);
-        BYOBReadArguments arguments = convertBYOBReadArguments(vm, lexicalGlobalObject, callFrame->argument(0), callFrame->argument(1));
-        RETURN_IF_EXCEPTION(scope, nullptr);
-        JSArrayBufferView* view = arguments.view;
-        uint64_t minRequested = arguments.min;
-
-        if (!view->byteLength())
-            RELEASE_AND_RETURN(scope, promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: The view passed to read() must have a non-zero byteLength"_s)));
+        JSValue viewValue = callFrame->argument(0);
+        JSValue options = callFrame->argument(1);
+        auto* view = dynamicDowncast<JSArrayBufferView>(viewValue);
+        if (!view) {
+            Bun::ERR::INVALID_ARG_INSTANCE(scope, lexicalGlobalObject, "view"_s, "Buffer, TypedArray, or DataView"_s, viewValue);
+            return nullptr;
+        }
+        if (!options.isUndefinedOrNull() && !options.isObject()) {
+            Bun::ERR::INVALID_ARG_TYPE(scope, lexicalGlobalObject, "options"_s, "object"_s, options);
+            return nullptr;
+        }
         RefPtr<ArrayBuffer> viewedBuffer = view->possiblySharedBuffer();
-        if (!viewedBuffer || !viewedBuffer->byteLength())
-            RELEASE_AND_RETURN(scope, promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: The view passed to read() is backed by a zero-length ArrayBuffer"_s)));
-        if (viewedBuffer->isDetached() || view->isDetached())
-            RELEASE_AND_RETURN(scope, promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: The view passed to read() is backed by a detached ArrayBuffer"_s)));
-        if (!minRequested)
-            RELEASE_AND_RETURN(scope, promiseRejectedWith(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "The 'min' option must be greater than 0"_s)));
-        TypedArrayType viewType = typedArrayType(view->type());
-        uint64_t minLimit = viewType == TypeDataView ? static_cast<uint64_t>(view->byteLength()) : static_cast<uint64_t>(view->length());
-        if (minRequested > minLimit)
-            RELEASE_AND_RETURN(scope, promiseRejectedWith(lexicalGlobalObject, createRangeError(lexicalGlobalObject, "The 'min' option cannot be larger than the view passed to read()"_s)));
+        if (viewedBuffer && viewedBuffer->isShared()) {
+            Bun::ERR::INVALID_ARG_VALUE(scope, lexicalGlobalObject, "view"_s, view, "must not be backed by a SharedArrayBuffer"_s);
+            return nullptr;
+        }
+
+        JSValue minValue = jsUndefined();
+        if (options.isObject()) {
+            minValue = asObject(options)->get(lexicalGlobalObject, builtinNames(vm).minPublicName());
+            RETURN_IF_EXCEPTION(scope, nullptr);
+        }
+        if (!view->byteLength() || !viewedBuffer || !viewedBuffer->byteLength() || view->isDetached()) {
+            Bun::throwError(lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: View or Viewed ArrayBuffer is zero-length or detached"_s);
+            return nullptr;
+        }
+        uint64_t minRequested = 1;
+        if (!minValue.isUndefinedOrNull()) {
+            if (!minValue.isNumber()) {
+                Bun::ERR::INVALID_ARG_TYPE(scope, lexicalGlobalObject, "options.min"_s, "number"_s, minValue);
+                return nullptr;
+            }
+            double min = minValue.asNumber();
+            if (!std::isfinite(min) || std::trunc(min) != min) {
+                Bun::ERR::INVALID_ARG_VALUE(scope, lexicalGlobalObject, "options.min"_s, minValue, "must be an integer"_s);
+                return nullptr;
+            }
+            if (min <= 0) {
+                Bun::ERR::INVALID_ARG_VALUE(scope, lexicalGlobalObject, "options.min"_s, minValue, "must be greater than 0"_s);
+                return nullptr;
+            }
+            bool isDataView = typedArrayType(view->type()) == TypeDataView;
+            if (min > static_cast<double>(isDataView ? view->byteLength() : view->length())) {
+                Bun::ERR::OUT_OF_RANGE(scope, lexicalGlobalObject, "options.min"_s, isDataView ? "<= view.byteLength"_s : "<= view.length"_s, minValue);
+                return nullptr;
+            }
+            minRequested = static_cast<uint64_t>(min);
+        }
         if (!reader->m_stream)
             RELEASE_AND_RETURN(scope, promiseRejectedWith(lexicalGlobalObject, Bun::createError(lexicalGlobalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: The reader is not attached to a stream"_s)));
 

@@ -774,7 +774,7 @@ test("an HTTP/3 sessionTicket resumes", async () => {
   const [sessionTicket] = await Promise.all([ticket.promise, issuer.opened]);
 
   await using session = await connect(server.address!, { ...trusted, sessionTicket });
-  const response = Promise.withResolvers<NodeJS.Dict<string | string[]>>();
+  const response = Promise.withResolvers<NodeJS.Dict<string | string[] | number>>();
   const request = await session.createBidirectionalStream({
     headers: { ":method": "GET", ":path": "/early", ":scheme": "https", ":authority": "localhost" },
     onheaders: headers => response.resolve({ ...headers }),
@@ -785,6 +785,6 @@ test("an HTTP/3 sessionTicket resumes", async () => {
   expect({ protocol, earlyDataAccepted, responseHeaders }).toEqual({
     protocol: "h3",
     earlyDataAccepted: true,
-    responseHeaders: { ":status": "200", "x-path": "/early" },
+    responseHeaders: { ":status": 200, "x-path": "/early" },
   });
 });

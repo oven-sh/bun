@@ -113,6 +113,7 @@ export default b.declarations(
     "Crypto.prototype.subtle",
     "CryptoKey",
     "SubtleCrypto",
+    "SubtleCrypto.supports",
     ...methodsOfSubtleCrypto.map(name => `SubtleCrypto.prototype.${name}`),
   ),
   extendAll(["CryptoObject", "CryptoGlobal"], "Crypto"),
@@ -135,6 +136,19 @@ export default b.declarations(
 
   extendAll(["Url"], "Bun.pathToFileURL", "URL", "URLSearchParams"),
   extendAll(["Events"], "CloseEvent", "CustomEvent", "ErrorEvent", "Event", "MessageEvent"),
+  extendAll(
+    ["Events"],
+    ...nativeBindings(
+      "Bindgen",
+      "EventTarget.bind.ts",
+      "addNodeStyleListener",
+      "callAbortListener",
+      "emitEvent",
+      "eventNames",
+      "removeListenersOfType",
+      "weakHandlerSymbol",
+    ),
+  ),
   extendAll(abortSignalFeatures, "AbortSignal", "AbortController"),
   extendAll(["Headers"], "Headers"),
   extendAll(["FormData", "Bodies"], "FormData"),
@@ -177,6 +191,7 @@ export default b.declarations(
   extendAll(
     ["Bodies", "WebStreams"],
     "Blob.prototype.stream",
+    "Blob.prototype.textStream",
     "Request.prototype.body",
     "Request.prototype.textStream",
     "Response.prototype.body",

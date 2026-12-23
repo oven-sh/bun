@@ -9,6 +9,7 @@ mod transcode;
 use core::cell::Cell;
 
 use bun_core::EncodedSlice;
+use bun_core::strings::CodeUnits;
 use bun_jsc::bindgen::{BufferSource, JsHeap, JsLocal, JsPayload, JsScope, JsWrapper, Result};
 use bun_jsc::js_object::Enumerable;
 use bun_jsc::{BuiltinName, ErrorCode, JSArrayBufferView, JSObject, JSString};
@@ -136,13 +137,13 @@ impl StringDecoder {
         cx: &mut JsScope<'a>,
         buf: Option<JsLocal<'a>>,
     ) -> Result<'a, Text<'a>> {
-        let this = Self::of_receiver(cx, this, "write")?.payload_guard();
+        let this = Self::of_receiver(cx, this)?.payload_guard();
         let buf = buf.ok_or_else(|| cx.heap.not_enough_arguments())?;
         if let Some(view) = attached_view(buf) {
             return this.decode_view(&cx.heap, view, 0, Incomplete::Hold);
         }
         buf.as_string().ok_or_else(|| {
-            cx.throw_invalid_arg_type(c"buf", c"Buffer, TypedArray, or DataView", buf)
+            cx.throw_invalid_arg_instance(c"buf", c"Buffer, TypedArray, or DataView", buf)
                 .into()
         })
     }
@@ -153,7 +154,7 @@ impl StringDecoder {
         cx: &mut JsScope<'a>,
         buf: Option<JsLocal<'a>>,
     ) -> Result<'a, Text<'a>> {
-        let this = Self::of_receiver(cx, this, "end")?.payload_guard();
+        let this = Self::of_receiver(cx, this)?.payload_guard();
         let heap = &cx.heap;
         match buf {
             Some(buf) => this.decode_view(heap, require_view(heap, buf)?, 0, Incomplete::Flush),
@@ -168,7 +169,7 @@ impl StringDecoder {
         buf: JsLocal<'a>,
         offset: Option<JsLocal<'a>>,
     ) -> Result<'a, Text<'a>> {
-        let this = Self::of_receiver(cx, this, "text")?.payload_guard();
+        let this = Self::of_receiver(cx, this)?.payload_guard();
         let offset = offset.ok_or_else(|| cx.heap.not_enough_arguments())?;
         let view = require_view(&cx.heap, buf)?;
         let offset = match offset.as_int32() {
@@ -182,14 +183,10 @@ impl StringDecoder {
     }
 
     #[inline(always)]
-    fn of_receiver<'a>(
-        cx: &mut JsScope<'a>,
-        this: JsLocal<'a>,
-        method: &'static str,
-    ) -> Result<'a, JsWrapper<'a, Self>> {
+    fn of_receiver<'a>(cx: &mut JsScope<'a>, this: JsLocal<'a>) -> Result<'a, JsWrapper<'a, Self>> {
         match this.as_wrapper() {
             Some(decoder) => Ok(decoder),
-            None => Self::left_by_call(cx, this, method),
+            None => Self::left_by_call(cx, this),
         }
     }
 
@@ -197,7 +194,6 @@ impl StringDecoder {
     fn left_by_call<'a>(
         cx: &mut JsScope<'a>,
         this: JsLocal<'a>,
-        method: &'static str,
     ) -> Result<'a, JsWrapper<'a, Self>> {
         if let Some(this) = this.downcast::<JSObject>()
             && let Some(decoder) = this.get_if_exists(cx, BuiltinName::decode)?
@@ -207,7 +203,7 @@ impl StringDecoder {
         }
         Err(cx.heap.error_with_code(
             ErrorCode::INVALID_THIS,
-            format_args!("Can only call StringDecoder.{method} on instances of StringDecoder"),
+            format_args!("Value of \"this\" must be of type StringDecoder"),
         ))
     }
 
@@ -282,11 +278,13 @@ impl StringDecoder {
 
 #[inline(always)]
 fn parse_encoding<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, Encoding> {
-    let name = value.as_string().and_then(JsLocal::flat_latin1);
-    match name.and_then(|name| Encoding::named(name.characters())) {
-        Some(encoding) => Ok(encoding),
-        None => parse_encoding_slow(cx, value),
+    if let Some(name) = value.as_string()
+        && let CodeUnits::U8(name) = name.characters(&cx.heap)?.units()
+        && let Some(encoding) = Encoding::named(name)
+    {
+        return Ok(encoding);
     }
+    parse_encoding_slow(cx, value)
 }
 
 #[inline(never)]

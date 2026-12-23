@@ -228,7 +228,7 @@ export interface BuiltinModuleText {
 
 // The index that src/codegen/bundle-modules.ts writes and src/exe_format/builtins.rs reads.
 const builtinModulesMagic = "BUNBLTNS";
-const builtinModulesVersion = 2;
+const builtinModulesVersion = 3;
 const builtinModulesHeaderBytes = 48;
 const versionOffset = 8;
 const moduleCountOffset = 16;

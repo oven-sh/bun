@@ -60,6 +60,13 @@ Zig::SourceProvider* IsolatedModuleCache::lookup(JSC::VM& vm, const WTF::String&
         }
         source.isModuleUnloaded = false;
     }
+    // A module with a sourceMappingURL comment is transpiled again when the source maps switch asks another thing of it than it did then.
+    if (provider->m_ownSourceMap != BunOwnSourceMapBinding::None) {
+        BunString borrowedKey = Bun::toString(key);
+        bool kept = provider->m_ownSourceMap == BunOwnSourceMapBinding::Kept;
+        if (Bun__VM__sourceMapsApplyTo(WebCore::clientData(vm)->bunVM, &borrowedKey) != kept)
+            return nullptr;
+    }
     return provider;
 }
 

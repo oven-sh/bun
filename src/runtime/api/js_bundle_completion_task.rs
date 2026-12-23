@@ -1116,6 +1116,7 @@ impl JSBundleCompletionTask {
         // `transpiler.env` is the dotenv loader installed by
         // `Transpiler::init`; non-null and valid for `'a`.
         transpiler.resolver.env_loader = NonNull::new(transpiler.env);
+        transpiler.resolver.ignores_preserve_symlinks_main = true;
         // `Resolver.opts` is the resolver-crate subset
         // — re-project from the now-mutated `transpiler.options`.
         transpiler.sync_resolver_opts();
@@ -1181,6 +1182,7 @@ impl JSBundleCompletionTask {
             main_fields: Vec::new(),
             extension_order: Vec::new(),
             env_files: Vec::new(),
+            env_files_extend_defaults: false,
             conditions: config.conditions.keys().to_vec(),
             // Use the config value, which `configure_bundler` reapplies anyway.
             ignore_dce_annotations: config.ignore_dce_annotations,

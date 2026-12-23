@@ -5,6 +5,7 @@ import {
   gcTick as _gcTick,
   bunEnv,
   bunExe,
+  expectToEndAtThrow,
   getMaxFD,
   isAndroid,
   isDebug,
@@ -2125,7 +2126,8 @@ describe.skipIf(!isPosix)("file status flags handed to the child", () => {
 
   it.concurrent("the ipc fd is blocking", async () => {
     await using proc = spawn({
-      cmd: [bunExe(), probe, "3"],
+      // Without the variable, so that the probe leaves the descriptor as it came.
+      cmd: ["env", "-u", "NODE_CHANNEL_FD", bunExe(), probe, "3"],
       env: bunEnv,
       stdout: "pipe",
       stderr: "pipe",
@@ -3098,6 +3100,10 @@ it.concurrent.skipIf(!isWindows)("large output is read in 128 KiB chunks", async
   expect(Buffer.concat(chunks).equals(new Uint8Array(createSequence().buffer))).toBe(true);
   expect(chunks.map(chunk => chunk.length)).toContain(128 * 1024);
   expect(await proc.exited).toBe(0);
+});
+
+it("an uncaught throw in onExit ends the process", async () => {
+  await expectToEndAtThrow(`Bun.spawn({ cmd: [process.execPath, "-e", ""], onExit: boom });`);
 });
 
 // The child would start with an empty stdin and end without an error.

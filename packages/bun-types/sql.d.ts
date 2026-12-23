@@ -583,7 +583,7 @@ declare module "bun" {
        * same as `{ ca: Bun.file(path) }`, and selects `"verify-full"`.
        *
        * `true` and an options object ask for at least `"require"`. An object
-       * with `ca`, `caFile`, `checkServerIdentity` or
+       * with `ca`, `caFile`, `crl`, `checkServerIdentity` or
        * `rejectUnauthorized: true` raises a mode below `"verify-ca"` to
        * `"verify-full"`. Without `rejectUnauthorized`,
        * `NODE_TLS_REJECT_UNAUTHORIZED=0` turns certificate verification off in

@@ -69,6 +69,7 @@ const kEnded = 1 << 30;
 // TODO(benjamingr) it is likely slower to do it this way than with free functions
 function makeBitMapDescriptor(bit) {
   return {
+    __proto__: null,
     enumerable: false,
     get() {
       return (this[kState] & bit) !== 0;
@@ -735,7 +736,7 @@ function clearBuffer(stream, state) {
 
     if (i === buffered.length) {
       resetBuffer(state);
-    } else if (i > 256) {
+    } else if (i > 256 && i * 2 >= buffered.length) {
       buffered.splice(0, i);
       state.bufferedIndex = 0;
     } else {

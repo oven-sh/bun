@@ -129,6 +129,7 @@ cluster._setupWorker = function () {
       if (callback !== undefined) {
         callbacks.$delete(ack);
         callback.$call(this, message, handle);
+        process.emit("internalMessage", message, handle);
         return;
       }
     }

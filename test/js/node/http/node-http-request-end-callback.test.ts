@@ -107,6 +107,9 @@ it("the callback of end() is called without an error when the request is destroy
     request.on("error", (error: NodeJS.ErrnoException) => events.push(error.code));
     await once(request, "socket");
     await once(request.socket!, "connect");
+    // Winsock takes a write of any size whole until the socket is full.
+    const filler = Buffer.alloc(1 << 20);
+    while (request.socket!.write(filler)) {}
     // The peer doesn't read, so this stays in the socket.
     request.write(Buffer.alloc(32 << 20));
     request.end((...args: unknown[]) => events.push(args));
@@ -180,3 +183,36 @@ it("the callback of end() gets no error when the server has reset the connection
     server.close();
   }
 });
+
+it.each(["has ended", "is about to end"])(
+  "a failed last write is an 'error' of the request whose response %s",
+  async state => {
+    const agent = new http.Agent({ keepAlive: true });
+    const server = createServer(peer => {
+      peer.on("error", () => {});
+      peer.once("data", () => peer.write("HTTP/1.1 413 Too Large\r\nContent-Length: 0\r\n\r\n"));
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    try {
+      const request = http.request({
+        host: "127.0.0.1",
+        port: (server.address() as AddressInfo).port,
+        method: "POST",
+        agent,
+      });
+      request.flushHeaders();
+      const [response] = await once(request, "response");
+      if (state === "has ended") await once(response.resume(), "end");
+      await new Promise(resolve => setImmediate(resolve));
+      const socket = request.socket!;
+      socket._write = socket._writev = (...args: any[]) => args.at(-1)(new Error("write failed"));
+      const closed = failed(request);
+      response.resume();
+      request.end("body");
+      await closed;
+    } finally {
+      agent.destroy();
+      server.close();
+    }
+  },
+);

@@ -1,7 +1,7 @@
 import { internalModuleBytecode } from "bun:internal-for-testing";
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isDebug } from "harness";
-import { encodeLazyFunctionTable, findLazyFunctions } from "../../src/codegen/lazy-function-table";
+import { encodeLazyFunctionTable, findLazyFunctions, LazyFunctionKind } from "../../src/codegen/lazy-function-table";
 
 const wrap = (body: string) => `(function (){"use strict";${body}})\n`;
 const lazyFunctionsOf = (body: string) => {
@@ -24,7 +24,7 @@ test.skipIf(isDebug)("the lazy function table of every internal module agrees wi
   expect(lazyFunctionCount).toBeGreaterThan(1000);
 });
 
-test("top-level functions are lazy, nested and non-plain ones are not", () => {
+test("functions and methods in the scope of the module are lazy, those in another scope are not", () => {
   const { functions } = lazyFunctionsOf(`
 var a = 1;
 function declared(x, y) { return a + x + y + 1000000; }
@@ -42,8 +42,74 @@ return a`);
   expect(functions).toEqual([
     "(x, y) { return a + x + y + 1000000; }",
     "() { return function inner() { return a + 2000000; }; }",
+    "() { return a + 3000000000; }",
+    "() { yield a + 4000000000; }",
+    "() { return function inMethod() { return a + 7000000; }; }",
+    "() { return a + 8; }",
+    "() { return function inClass() { return a + 9000000; }; }",
     "() { return a + 12000000; }",
   ]);
+});
+
+test("members of classes and of object literals", () => {
+  const source = wrap(`
+var key = 1;
+class Base { constructor(a) { this.a = a + 1000000; } static constructor() { return 2000000000; } }
+class Derived extends Base {
+  #field = () => { return 3000000000; };
+  static { key = function inStaticBlock() { return 4000000000; }; }
+  static static() { return 5000000000; }
+  constructor(a, b) { super(a + b + 6000000); }
+  get get() { return this.#field() + 7; }
+  set [key](value) { super.a = value + 8; }
+  async *#method(a) { yield new Derived(a, 9); }
+  async = function inField() { return 10000000000; };
+}
+var { get, set: renamed = { async() { return 11000000000; } } } = { ...{ get(a) { return a + 12000000; } }, get set() { return 13000000000; } };
+return renamed`);
+  const { Method, BaseConstructor, DerivedConstructor } = LazyFunctionKind;
+  expect(
+    findLazyFunctions(source)!.functions.map(fn => [
+      source.slice(fn.parametersStart, fn.closeBrace + 1),
+      fn.kind,
+      fn.containsSuper,
+      fn.capturedClassName && source.substr(fn.capturedClassName.start, fn.capturedClassName.length),
+    ]),
+  ).toEqual([
+    ["(a) { this.a = a + 1000000; }", BaseConstructor, false, null],
+    ["() { return 2000000000; }", Method, false, null],
+    ["() { return 5000000000; }", Method, false, "Derived"],
+    ["(a, b) { super(a + b + 6000000); }", DerivedConstructor, true, null],
+    ["() { return this.#field() + 7; }", Method, false, null],
+    ["(value) { super.a = value + 8; }", Method, true, null],
+    ["(a) { yield new Derived(a, 9); }", Method, false, null],
+    ["() { return 11000000000; }", Method, false, null],
+    ["(a) { return a + 12000000; }", Method, false, null],
+    ["() { return 13000000000; }", Method, false, null],
+  ]);
+});
+
+test("only the await of the function itself counts", () => {
+  const { functions } = findLazyFunctions(
+    wrap(`
+async function awaits(a) { return await a + 1000000; }
+async function loops(a) { for await (const b of a); }
+async function inArrow(a) { return async () => await a; }
+async function inBlock(a) { return async b => { await b; }; }
+async function inMethod(a) { return { async *[a]() { await a; }, async: a.await }; }
+async function afterInner(a) { call(async function () {}, await a); }
+async function* generator(a) { yield await a + 1000000; }`),
+  )!;
+  expect(functions.map(fn => fn.awaits)).toEqual([true, true, false, false, false, true, false]);
+});
+
+test("a class does not hide its name from the methods of another class", () => {
+  const owners = (body: string) => findLazyFunctions(wrap(body))!.functions.map(fn => fn.ownsCapturedNames);
+  const classes = `
+class A { method() { return new B(1000000); } other() { return 1000000000000; } }
+class B { method() { return new A(1000000); } }`;
+  expect(owners(classes)).toEqual([true, false, true]);
+  expect(owners(classes + `function plain() { return 1000000000000; }`)).toEqual([false, false, false, true]);
 });
 
 test("parameters count up to the first default or rest parameter", () => {

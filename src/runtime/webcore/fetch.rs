@@ -43,6 +43,8 @@ pub(crate) use self::fetch_session::FetchSession;
 pub(crate) mod request_init;
 use self::request_init::{HeadersInit, InitSources, Input, flag};
 
+#[path = "fetch/node_mode.rs"]
+pub(crate) mod node_mode;
 #[path = "fetch/proxy_testing.rs"]
 pub(crate) mod proxy_testing;
 
@@ -250,6 +252,7 @@ fn file_url_unreadable_error(file_blob: &Blob, global_this: &JSGlobalObject) -> 
 
 pub(crate) fn preconnect(cx: &mut JsScope<'_>, url: &BunString) -> JsResult<()> {
     let global_object = cx.global();
+    crate::permission::check(global_object, crate::permission::Scope::Net, b"")?;
 
     let url_str = bun_url::href_from_string(url);
 
@@ -514,6 +517,15 @@ fn fetch_impl(
         url_type = URLType::Blob;
     }
 
+    if url_type == URLType::Remote
+        && let Some(cause) =
+            crate::permission::denied_error(global_this, crate::permission::Scope::Net, url.href)?
+    {
+        let err = global_this.create_type_error_instance(format_args!("fetch failed"));
+        err.put(global_this, b"cause", cause);
+        return Ok(JSPromise::rejected_promise(global_this, err).to_js());
+    }
+
     // **Start with the harmless ones.**
 
     let sources = InitSources {
@@ -577,6 +589,22 @@ fn fetch_impl(
                 fetch_session::SessionHold::from_js(global_this, value).map(Some)
             },
         )?,
+    };
+    let mut dispatcher_proxies = None;
+    let mut uses_dispatcher = false;
+    let session_hold = match session_hold {
+        None if node_mode::is_on() => match node_mode::route(global_this, &sources)? {
+            Some(route) => {
+                dispatcher_proxies = route.proxies;
+                uses_dispatcher = true;
+                Some(fetch_session::SessionHold::from_js(
+                    global_this,
+                    route.session,
+                )?)
+            }
+            None => None,
+        },
+        hold => hold,
     };
     let session = session_hold.as_ref();
 
@@ -740,6 +768,9 @@ fn fetch_impl(
                 unix_socket_path = session.unix().into();
             }
         }
+        if proxy_option.is_some() || !unix_socket_path.is_empty() {
+            dispatcher_proxies = None;
+        }
         let proxy_option = match (proxy_option, session.and_then(|c| c.proxy())) {
             (None, Some(fetch_session::ProxyOption::Explicit { .. })) if request_has_unix => None,
             (None, Some(from_session)) => Some(from_session.clone()),
@@ -767,6 +798,12 @@ fn fetch_impl(
             }
         }
     }
+
+    // A dispatcher's TLS options are for the origin.
+    let proxy_tls = (uses_dispatcher && !request_has_tls).then(|| http::ProxyTls {
+        props: crate::socket::http_client_defaults(vm),
+        reject_unauthorized: vm.get_tls_reject_unauthorized(),
+    });
 
     let pool = session.map(|c| c.pool()).unwrap_or_default();
 
@@ -797,10 +834,14 @@ fn fetch_impl(
     //
     // body: BodyInit | null | undefined;
     //
+    let mut body_is_string = false;
     let mut body = sources
         .member(
             |object| match object.fast_get(global_this, jsc::BuiltinName::Body)? {
-                Some(body) => HTTPRequestBody::from_js(&ctx.js_thread(context), body).map(Some),
+                Some(body) => {
+                    body_is_string = body.is_string();
+                    HTTPRequestBody::from_js(&ctx.js_thread(context), body).map(Some)
+                }
                 None => Ok(None),
             },
             |req| {
@@ -877,6 +918,13 @@ fn fetch_impl(
         None => None,
     };
     drop(headers_init);
+    if node_mode::is_on()
+        && let Some(given_headers) = headers_value
+        && given_headers.is_object()
+        && let Some(headers) = &mut headers
+    {
+        node_mode::restore_header_name_case(global_this, headers, given_headers)?;
+    }
 
     if proxy.is_some() && !unix_socket_path.is_empty() {
         let err = ctx.to_type_error(
@@ -1006,6 +1054,13 @@ fn fetch_impl(
             };
             file_path.add_current_drive();
             let temp_file_path: &[u8] = &file_path;
+            if let Some(err) = crate::permission::denied_error(
+                global_this,
+                crate::permission::Scope::FileSystemRead,
+                temp_file_path,
+            )? {
+                return Ok(JSPromise::rejected_promise(global_this, err).to_js());
+            }
 
             url_string = bun_url::file_url_from_string(&StringView::borrow_utf8(temp_file_path));
 
@@ -1155,6 +1210,7 @@ fn fetch_impl(
                     .is_some_and(|env_proxy| env_proxy.is_https());
             if proxy.is_none()
                 && !env_proxy_is_tls
+                && dispatcher_proxies.is_none()
                 && compress.is_none()
                 && http::SendFile::is_eligible(&url)
             {
@@ -1215,8 +1271,10 @@ fn fetch_impl(
             let rf_args = node::fs::args::ReadFile {
                 encoding: Encoding::Buffer,
                 path: PathOrFileDescriptor::Fd(opened_file.fd()),
-                offset: blob_offset,
-                max_size: Some(blob_size),
+                extent: node::fs::args::ReadFileExtent::Part {
+                    offset: blob_offset,
+                    max_size: blob_size,
+                },
                 ..Default::default()
             };
             let res = node_fs.read_file(&rf_args, node::fs::Flavor::Sync);
@@ -1447,6 +1505,14 @@ fn fetch_impl(
 
     let url_len = url.href.len();
     let mut request_headers = headers.take().unwrap_or_default();
+    if node_mode::is_on() {
+        node_mode::add_default_headers(
+            &mut request_headers,
+            &ZigURL::parse(&url_proxy_buffer[..url_len]),
+            body_is_string,
+            disable_decompression,
+        );
+    }
     let fetch_options = FetchOptions {
         method: method.to_ref(&mut request_headers),
         url_len,
@@ -1465,6 +1531,8 @@ fn fetch_impl(
             fetch_tasklet::ProxyPolicy::Explicit {
                 respect_no_proxy: proxy_respects_no_proxy,
             }
+        } else if let Some(settings) = dispatcher_proxies {
+            fetch_tasklet::ProxyPolicy::Settings(settings)
         } else if proxy_direct {
             fetch_tasklet::ProxyPolicy::Direct
         } else {
@@ -1474,6 +1542,7 @@ fn fetch_impl(
         url_proxy_buffer: url_proxy_buffer.into_boxed_slice(),
         signal,
         ssl_config: ssl_config.take(),
+        proxy_tls,
         upgraded_connection,
         forced_protocol,
         compress,

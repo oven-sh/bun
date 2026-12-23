@@ -1,5 +1,5 @@
 import { describe, expect, it, test } from "bun:test";
-import { bunEnv, bunExe, isIPv6, isMacOS, isWindows } from "harness";
+import { bunEnv, bunExe, expectToEndAtThrow, isIPv6, isLinux, isMacOS, isWindows } from "harness";
 import * as dgram from "node:dgram";
 
 test("Symbol.asyncDispose doesn't pass a promise-settling internal to a patched Function.prototype.bind", async () => {
@@ -178,3 +178,78 @@ function getInterface() {
 
   return "::%lo";
 }
+
+test("an uncaught throw in a 'message' listener ends the process", async () => {
+  await expectToEndAtThrow(`
+    const dgram = require("node:dgram");
+    const rx = dgram.createSocket("udp4").on("message", boom);
+    rx.bind(0, "127.0.0.1", () => {
+      const tx = dgram.createSocket("udp4");
+      setInterval(() => tx.send("hi", rx.address().port, "127.0.0.1"), 20);
+    });`);
+});
+
+test("membership and option errors read as in Node", async () => {
+  const socket = dgram.createSocket("udp4");
+  const message = fn => {
+    try {
+      return fn();
+    } catch (e) {
+      return e.message;
+    }
+  };
+  expect([
+    message(() => socket.remoteAddress()),
+    message(() => socket.setTTL(0)),
+    message(() => socket.setMulticastInterface("nope")),
+    message(() => socket.addMembership(1)),
+  ]).toEqual(["Not connected", "setTTL EINVAL", "setMulticastInterface EINVAL", "addMembership EINVAL"]);
+  socket.bindSync();
+  expect([
+    message(() => socket.setBroadcast(true)),
+    message(() => socket.addMembership("224.0.0.114", "nope")),
+    message(() => socket.addMembership("224.0.0.114", "::1")),
+    message(() => socket.addSourceSpecificMembership("nope", "232.1.1.1")),
+  ]).toEqual([undefined, "addMembership EINVAL", "addMembership EINVAL", "addSourceSpecificMembership EINVAL"]);
+  socket.close();
+  expect(message(() => socket.addMembership())).toBe("Not running");
+});
+
+test.each([
+  ["addMembership", ["ff02::fb"]],
+  ["dropMembership", ["ff02::fb"]],
+  ["addSourceSpecificMembership", ["2001:db8::1", "ff3e::1234"]],
+  ["dropSourceSpecificMembership", ["2001:db8::1", "ff3e::1234"]],
+])("%s() treats an interface with an underscore in its name like any other", async (method, args) => {
+  const outcome = async name => {
+    await using socket = dgram.createSocket("udp6");
+    if (isIPv6()) socket.bindSync();
+    try {
+      socket[method](...args, `::%${name}`);
+    } catch (error) {
+      return error.code;
+    }
+  };
+  expect(await outcome("no_such")).toBe(await outcome("nosuch"));
+});
+
+test.each([
+  ["::%br_lan", "EBADF"],
+  ["1.2.3.4%x", "EINVAL"],
+])("setMulticastInterface(%j) before bind() fails with %s", async (address, code) => {
+  await using socket = dgram.createSocket("udp6");
+  expect(() => socket.setMulticastInterface(address)).toThrow(`setMulticastInterface ${code}`);
+});
+
+test("connectSync() to an address of the other family says why it fails", async () => {
+  await using socket = dgram.createSocket("udp4");
+  expect(() => socket.connectSync(9, "::1")).toThrow("connect EINVAL ::1:9");
+});
+
+// The others ask for SO_BROADCAST when something is sent.
+test.skipIf(!isLinux)("a connect that fails says why", async () => {
+  const expected = { code: "EACCES", syscall: "connect", address: "127.255.255.255", port: 9 };
+  await using socket = dgram.createSocket("udp4");
+  expect(() => socket.connectSync(9, "127.255.255.255")).toThrow(expect.objectContaining(expected));
+  expect(await new Promise(resolve => socket.connect(9, "127.255.255.255", resolve))).toMatchObject(expected);
+});

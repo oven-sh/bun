@@ -56,7 +56,7 @@ test("a name that its importer cannot reach is not found below the working direc
   for (const folder of ["a/b", "a", ".", "elsewhere", "bare"]) {
     const plain = await run([bunExe(), "run", join(root, "a/b/entry.mjs")], join(root, folder), bunEnv);
     expect(plain.exitCode).toBe(0);
-    expect(plain.stdout).toContain("made from __filename, a hidden file: throws MODULE_NOT_FOUND");
+    expect(plain.stdout).toContain("made from __filename, a hidden file: throws ERR_PACKAGE_PATH_NOT_EXPORTED");
     const compiled = await run([executable], join(root, folder), bunEnv);
     expect({ folder, stdout: compiled.stdout.split("\n"), exitCode: compiled.exitCode }).toEqual({
       folder,

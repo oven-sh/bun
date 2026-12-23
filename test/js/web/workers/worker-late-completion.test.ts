@@ -475,6 +475,7 @@ describe.skipIf(isWindows)("terminate() waits for work that cannot be cancelled"
         const { Worker } = require("node:worker_threads");
         const w = new Worker(
           'require("node:fs").readFile(require("node:worker_threads").workerData, () => {});',
+          // Piping them posts to the worker, which the gate holds until a teardown that only this thread starts.
           { eval: true, stdout: true, stderr: true, workerData: ${JSON.stringify(fifo)} },
         );
         w.on("error", e => { console.error("worker error:", e); process.exitCode = 1; });

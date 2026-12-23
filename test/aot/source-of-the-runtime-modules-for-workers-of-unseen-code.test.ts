@@ -14,7 +14,7 @@ function countModulesWithSource(executable: Buffer): number {
     if (start + headerSize > executable.length) break;
     const field = (index: number) => executable.readUInt32LE(start + magic.length + index * 4);
     const [version, moduleCount, modulesOffset, dataOffset, dataLength] = [0, 2, 3, 6, 7].map(field);
-    if (version !== 2 || modulesOffset !== headerSize) continue;
+    if (version !== 3 || modulesOffset !== headerSize) continue;
     if (modulesOffset + moduleCount * recordSize > dataOffset) continue;
     if (start + dataOffset + dataLength > executable.length) continue;
     const lengthOf = (index: number) => executable.readUInt32LE(start + modulesOffset + index * recordSize + 20);

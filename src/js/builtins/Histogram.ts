@@ -1,4 +1,4 @@
-type Histogram = import("node:perf_hooks").Histogram;
+type Histogram = import("node:perf_hooks").Histogram & Record<"ewmaErrorRate" | "kurtosis" | "skewness", number>;
 
 // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/histogram.js#L65
 $overriddenName = "[nodejs.util.inspect.custom]";
@@ -15,6 +15,8 @@ export function inspectCustom(this: Histogram, depth: number, options) {
     mean: this.mean,
     exceeds: this.exceeds,
     stddev: this.stddev,
+    skewness: this.skewness,
+    kurtosis: this.kurtosis,
     count: this.count,
     percentiles: this.percentiles,
   };

@@ -320,6 +320,7 @@ describe("AbortController GC", () => {
       run(`
         const controller = new AbortController();
         const target = new EventTarget();
+        require("node:events").setMaxListeners(20, target);
         let calls = 0;
         (() => {
           for (let i = 0; i < 20; i++) {

@@ -300,7 +300,7 @@ static JSPromise* transformChunk(JSGlobalObject* globalObject, JSTransformStream
 
     // A readable that errored from outside left the writable open: the chunk before this one was abandoned.
     if (!coder || stream->m_nativeStateReleasePending) [[unlikely]]
-        RELEASE_AND_RETURN(scope, promiseRejectedWith(globalObject, createTypeError(globalObject, "Cannot enqueue a chunk into a TransformStream whose readable side is closed or has already requested close"_s)));
+        RELEASE_AND_RETURN(scope, promiseRejectedWith(globalObject, Bun::createError(globalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Cannot enqueue a chunk into a TransformStream whose readable side is closed or has already requested close"_s)));
 
     if (inputLen > kAsyncCodecThreshold) {
         auto* promise = JSPromise::create(vm, globalObject->promiseStructure());

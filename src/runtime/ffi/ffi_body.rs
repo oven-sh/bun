@@ -934,12 +934,23 @@ impl StringArray {
 impl FFI {
     pub(crate) fn cc<'a>(cx: &mut JsScope<'a>, options: JsLocal<'a>) -> JsResult<JSValue> {
         let global_this = cx.global();
+        crate::permission::check(global_this, crate::permission::Scope::Ffi, b"")?;
         if !global_this.bun_vm().allow_ffi_cc() {
             return Err(global_this
                 .err(
                     ErrorCode::FFI_CC_DISABLED,
                     format_args!(
                         "Cannot compile C code because the bun:ffi C compiler is disabled."
+                    ),
+                )
+                .throw());
+        }
+        if !bun_core::env_var::is_trusted() {
+            return Err(global_this
+                .err(
+                    ErrorCode::FFI_CC_DISABLED,
+                    format_args!(
+                        "Cannot compile C code under setuid, setgid or file capabilities, or with BUN_UNTRUSTED_CALLER set, because the caller can change the files that the compiler reads."
                     ),
                 )
                 .throw());
@@ -1206,6 +1217,7 @@ impl FFI {
         callback: JsLocal<'a>,
     ) -> JsResult<JSValue> {
         let global_this = cx.global();
+        crate::permission::check(global_this, crate::permission::Scope::Ffi, b"")?;
         let interface = options.to_js();
         let js_callback = callback.to_js();
         jsc::mark_binding();
@@ -1417,6 +1429,7 @@ impl FFI {
         symbols: JsLocal<'a>,
     ) -> JsResult<JSValue> {
         let global = cx.global();
+        crate::permission::check(global, crate::permission::Scope::Ffi, b"")?;
         let Some(name_slice) = name else {
             return Err(global.throw_invalid_arguments(format_args!(
                 "dlopen() expects a library path or name as its first argument"
@@ -1488,16 +1501,30 @@ impl FFI {
         }
 
         throw_if_disabled(global)?;
+        if !bun_core::env_var::can_load_library(name) {
+            return Ok(global
+                .err(
+                    ErrorCode::DLOPEN_FAILED,
+                    format_args!(
+                        "The path of a library must be absolute under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set"
+                    ),
+                )
+                .to_js());
+        }
         let dylib: bun_sys::DynLib = 'brk: {
             // SAFETY: none to give. Whoever calls `dlopen` of `bun:ffi` answers for the library.
             let open = |path: &[u8]| unsafe { bun_sys::DynLib::open(path) };
             // First try using the name directly
             match open(name) {
                 Ok(d) => break 'brk d,
-                Err(_) => {
+                Err(error) => {
                     // if that fails, try resolving the filepath relative to the current working directory
                     let cwd = Fs::FileSystem::get().top_level_dir();
-                    match open(&bun_resolver::resolve_keeping_sep(&[cwd, name])) {
+                    let retried = match bun_core::env_var::is_trusted() {
+                        true => open(&bun_resolver::resolve_keeping_sep(&[cwd, name])),
+                        false => Err(error),
+                    };
+                    match retried {
                         Ok(d) => break 'brk d,
                         Err(_) => {
                             // Then, if that fails, report an error with the library name and system error
@@ -1592,6 +1619,7 @@ impl FFI {
         symbols: JsLocal<'a>,
     ) -> JsResult<JSValue> {
         let global = cx.global();
+        crate::permission::check(global, crate::permission::Scope::Ffi, b"")?;
         let object_value = symbols.to_js();
         jsc::mark_binding();
 
@@ -1664,6 +1692,7 @@ impl FFI {
         name: Option<bun_core::String>,
     ) -> JsResult<JSValue> {
         let global = cx.global();
+        crate::permission::check(global, crate::permission::Scope::Ffi, b"")?;
         let options = options.to_js();
         jsc::mark_binding();
 

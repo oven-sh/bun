@@ -186,6 +186,11 @@ impl ReadableStream {
         Self::from_tag(tag, self.value, ptr)
     }
 
+    pub(crate) fn has_started_native_source(&self) -> bool {
+        !matches!(self.ptr, SourcePtr::JavaScript)
+            && (self.tag_if_unstarted()).is_some_and(|it| matches!(it.ptr, SourcePtr::JavaScript))
+    }
+
     /// An unread stream of a file ends at the size that somebody has asked for. This lets it end where the file does now, or the slice, for
     /// what copies it: a file that has grown would be cut off without an error.
     pub(crate) fn extend_to_end_of_file(&self) {

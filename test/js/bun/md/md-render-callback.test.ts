@@ -1,5 +1,6 @@
 import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
+import { bunRunWithWasmMemory } from "harness";
 
 const Markdown = Bun.markdown;
 
@@ -464,6 +465,24 @@ describe("Bun.markdown buffer input", () => {
     let during: number | undefined;
     Markdown.render(view, { heading: () => ((during = heapStats().extraMemorySize), "") });
     expect(during! - before).toBeLessThan(view.length / 2);
+  });
+
+  test("a large input without an ArrayBuffer is read at call time", () => {
+    const input = new Uint8Array(2000).fill(10);
+    new TextEncoder().encodeInto("# Hello\n\nworld\n", input);
+    const result = Markdown.render(input, {
+      heading: (children: string) => (new Uint8Array(input.buffer.transfer()).fill(65), `<h1>${children}</h1>`),
+    });
+    expect(input.byteLength).toBe(0);
+    expect(result).toBe("<h1>Hello</h1>world");
+  });
+
+  test.concurrent("a view of a WebAssembly.Memory that a callback grows is read at call time", async () => {
+    const script = `
+      const { written } = new TextEncoder().encodeInto("# Hello\\n\\nworld\\n", new Uint8Array(memory.buffer));
+      console.log(Bun.markdown.render(new Uint8Array(memory.buffer, 0, written), { heading: text => (grow(), text + " ") }));
+    `;
+    expect(await bunRunWithWasmMemory(script)).toSpawn("Hello world");
   });
 
   // `resize()` unmaps the trimmed pages.

@@ -1,6 +1,9 @@
 #include "NodeVMScript.h"
+#include "BunDebugger.h"
+#include "NodeCommandLine.h"
 #include "CodeGenerationFromStrings.h"
 #include "BunClientData.h"
+#include <wtf/SetForScope.h>
 
 #include "ErrorCode.h"
 
@@ -139,6 +142,7 @@ constructScript(JSGlobalObject* globalObject, CallFrame* callFrame, JSValue newT
 
     RefPtr fetcher(NodeVMScriptFetcher::create(vm, importer, jsUndefined()));
 
+    setDefaultLoaderReferrer(globalObject, *fetcher, options.filename);
     SourceCode source = makeSource(sourceString, JSC::SourceOrigin(sourceOriginURL(vm, options.filename), *fetcher), JSC::SourceTaintedOrigin::Untainted, options.filename, providerStartPosition(options.lineOffset, options.columnOffset));
 
     NodeVMScript* script = NodeVMScript::create(vm, globalObject, structure, WTF::move(source), WTF::move(options));
@@ -324,6 +328,8 @@ static JSC::EncodedJSValue runInContext(NodeVMGlobalObject* globalObject, NodeVM
     JSValue result {};
     {
         NodeVMRunTermination termination(globalObject, timeoutOf(options), options.breakOnSigint);
+        if (globalObject->hasDebugger() && !JSC::isFeatureRemoved(Bun::Feature::Inspector)) [[unlikely]]
+            inspectorWillRunInVMContext(globalObject, script->source().providerID());
         result = script->evaluate(globalObject, exception);
         // Node performs the afterEvaluate microtask checkpoint inside the timeout/SIGINT scope, so a
         // `timeout` also bounds microtasks the script scheduled on the context's own queue. A script cut
@@ -337,6 +343,7 @@ static JSC::EncodedJSValue runInContext(NodeVMGlobalObject* globalObject, NodeVM
     if (exception) [[unlikely]] {
         // Node only decorates the error stack with the source line when
         // displayErrors is not false (lib/vm.js decorateErrorStack).
+        SetForScope stackHeaderScope(defaultGlobalObject(vm)->readsStackHeaderWithoutScript, timeoutOf(options) || options.breakOnSigint);
         if (options.displayErrors && handleException(globalObject, vm, exception, scope)) {
             return {};
         }
@@ -377,6 +384,9 @@ JSC_DEFINE_HOST_FUNCTION(scriptRunInThisContext, (JSGlobalObject * globalObject,
     JSValue result {};
     {
         NodeVMRunTermination termination(globalObject, timeoutOf(options), options.breakOnSigint);
+        // node --inspect-brk --eval
+        if (globalObject->hasDebugger() && Bun__pretendsToBeNode && !JSC::isFeatureRemoved(Bun::Feature::Inspector)) [[unlikely]]
+            inspectorWillRunEntryPointScript(globalObject);
         result = script->evaluate(globalObject, exception);
         termination.finish(scope);
     }
@@ -385,6 +395,7 @@ JSC_DEFINE_HOST_FUNCTION(scriptRunInThisContext, (JSGlobalObject * globalObject,
     if (exception) [[unlikely]] {
         // Node only decorates the error stack with the source line when
         // displayErrors is not false (lib/vm.js decorateErrorStack).
+        SetForScope stackHeaderScope(defaultGlobalObject(vm)->readsStackHeaderWithoutScript, timeoutOf(options) || options.breakOnSigint);
         if (options.displayErrors && handleException(globalObject, vm, exception, scope)) {
             return {};
         }
@@ -396,15 +407,15 @@ JSC_DEFINE_HOST_FUNCTION(scriptRunInThisContext, (JSGlobalObject * globalObject,
     RELEASE_AND_RETURN(scope, JSValue::encode(result));
 }
 
+// In Node these are own properties of a script, so nothing else has them.
 JSC_DEFINE_CUSTOM_GETTER(scriptGetSourceMapURL, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValueEncoded, PropertyName))
 {
     VM& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue thisValue = JSValue::decode(thisValueEncoded);
     auto* script = dynamicDowncast<NodeVMScript>(thisValue);
-    if (!script) [[unlikely]] {
-        return throwThisIsNotAScript(globalObject, scope, thisValue);
-    }
+    if (!script) [[unlikely]]
+        return encodedJSUndefined();
 
     // Populated by the compile in the constructor (a CodeCache hit copies it over too).
     String url = script->source().provider()->sourceMappingURLDirective();
@@ -421,9 +432,8 @@ JSC_DEFINE_CUSTOM_GETTER(scriptGetCachedData, (JSGlobalObject * globalObject, JS
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue thisValue = JSValue::decode(thisValueEncoded);
     auto* script = dynamicDowncast<NodeVMScript>(thisValue);
-    if (!script) [[unlikely]] {
-        return throwThisIsNotAScript(globalObject, scope, thisValue);
-    }
+    if (!script) [[unlikely]]
+        return encodedJSUndefined();
 
     scope.assertNoExceptionExceptTermination();
     auto* buffer = script->getBytecodeBuffer();
@@ -438,9 +448,8 @@ JSC_DEFINE_CUSTOM_GETTER(scriptGetCachedDataProduced, (JSGlobalObject * globalOb
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue thisValue = JSValue::decode(thisValueEncoded);
     auto* script = dynamicDowncast<NodeVMScript>(thisValue);
-    if (!script) [[unlikely]] {
-        return throwThisIsNotAScript(globalObject, scope, thisValue);
-    }
+    if (!script) [[unlikely]]
+        return encodedJSUndefined();
 
     scope.assertNoExceptionExceptTermination();
     return JSValue::encode(jsBoolean(script->cachedDataProduced()));
@@ -452,9 +461,8 @@ JSC_DEFINE_CUSTOM_GETTER(scriptGetCachedDataRejected, (JSGlobalObject * globalOb
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue thisValue = JSValue::decode(thisValueEncoded);
     auto* script = dynamicDowncast<NodeVMScript>(thisValue);
-    if (!script) [[unlikely]] {
-        return throwThisIsNotAScript(globalObject, scope, thisValue);
-    }
+    if (!script) [[unlikely]]
+        return encodedJSUndefined();
 
     switch (script->cachedDataRejected()) {
     case TriState::True:

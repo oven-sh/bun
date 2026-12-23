@@ -49,8 +49,8 @@ static void dispatchDigest(PAL::CryptoDigest::Algorithm algorithm,
         digest->addBytes(moved.begin(), moved.size());
         auto result = digest->computeHash();
         ScriptExecutionContext::postTaskTo(context.identifier(),
-            [callback = WTF::move(callback), result = WTF::move(result)](auto&) {
-                callback(result);
+            [callback = WTF::move(callback), result = WTF::move(result)](auto&) mutable {
+                callback(WTF::move(result));
             });
         return;
     }
@@ -62,8 +62,8 @@ static void dispatchDigest(PAL::CryptoDigest::Algorithm algorithm,
             digest->addBytes(message.begin(), message.size());
             auto result = digest->computeHash();
             ScriptExecutionContext::postTaskTo(contextIdentifier,
-                [callback = WTF::move(callback), result = WTF::move(result)](auto&) {
-                    callback(result);
+                [callback = WTF::move(callback), result = WTF::move(result)](auto&) mutable {
+                    callback(WTF::move(result));
                 });
         });
 }

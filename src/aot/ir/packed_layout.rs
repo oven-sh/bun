@@ -41,6 +41,7 @@ impl PackScratch {
 pub(super) struct WordReader<'a>(core::slice::Iter<'a, u32>);
 
 impl WordReader<'_> {
+    #[optimize(speed)]
     pub(super) fn next(&mut self) -> u32 {
         *self.0.next().expect("a packed record has its words")
     }

@@ -27,7 +27,7 @@ const PromisePrototypeThen = $Promise.prototype.$then;
 
 let addAbortListener;
 let AsyncResource;
-let enabledHooksExist;
+let asyncWrap;
 
 function isRequest(stream) {
   return stream.setHeader && typeof stream.abort === "function";
@@ -48,8 +48,8 @@ function bindAsyncResource(fn, type) {
 // binds an AsyncResource so hooks see STREAM_END_OF_STREAM events.
 function hasAsyncContext() {
   if ($getInternalField($asyncContext, 0) !== undefined) return true;
-  enabledHooksExist ??= require("internal/async_hooks").enabledHooksExist;
-  return enabledHooksExist();
+  const { hooks } = (asyncWrap ??= require("internal/shared").asyncWrap);
+  return hooks !== undefined && hooks.enabledHooksExist();
 }
 
 /**

@@ -26,10 +26,12 @@ use crate::bindgen::{
     Error, IntoError as _, JsHeap, JsLocal, JsNewTarget, JsScope, JsWrapper, Result,
 };
 use crate::generated_bindgen::event::EventName;
-use crate::generated_bindgen::worker::{ThreadCpuUsage, WorkerHeapStatistics, js_Worker as js};
+use crate::generated_bindgen::worker::{
+    EventLoopTimes, ThreadCpuUsage, WorkerHeapStatistics, js_Worker as js,
+};
 use crate::js_object::Enumerable;
 use crate::process_env::SharedEnvStore;
-use crate::virtual_machine::VirtualMachine;
+use crate::virtual_machine::{VirtualMachine, runtime_hooks};
 use crate::web_worker::{self, ProcessEnv, StartError, WebWorker, WorkerKind, WorkerThread};
 use crate::{
     BuiltinName, ErrorCode, JSGlobalObject, JSObject, JSPromise, JSPromiseStrong, JSValue, JsRef,
@@ -103,13 +105,18 @@ fn read_filename<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, Bun
             return Err((cx.throw_invalid_arg_type(c"filename", expected, value)).into());
         }
     };
+    check_code_generation_allowed(&cx.heap, &filename)?;
+    Ok(filename)
+}
+
+fn check_code_generation_allowed<'a>(heap: &JsHeap<'a>, filename: &BunString) -> Result<'a, ()> {
     // `eval: true` of node:worker_threads arrives as a blob: URL.
     if (filename.starts_with_ascii(b"data:") || filename.starts_with_ascii(b"blob:"))
         && bun_core::code_generation_from_strings_by_flags() == CodeGenerationFromStrings::Strict
     {
-        return Err(cx.heap.code_generation_from_strings_error());
+        return Err(heap.code_generation_from_strings_error());
     }
-    Ok(filename)
+    Ok(())
 }
 
 fn convert_file_url<'a>(heap: &JsHeap<'a>, specifier: &mut BunString) -> Result<'a, ()> {
@@ -127,12 +134,9 @@ impl<'a> crate::bindgen::IntoError<'a> for StartError {
     #[cold]
     fn into_error(self, heap: &JsHeap<'a>) -> Error<'a> {
         match self {
-            Self::InvalidExecArgv(argument) => heap.error_with_code(
+            Self::InvalidOptions(message) => heap.error_with_code(
                 ErrorCode::ERR_WORKER_INVALID_EXEC_ARGV,
-                format_args!(
-                    "Initiated Worker with invalid execArgv flags: {}",
-                    bstr::BStr::new(argument.as_bytes())
-                ),
+                format_args!("{}", bstr::BStr::new(&message)),
             ),
             Self::Other(message) => heap.type_error(format_args!("{message}")),
         }
@@ -147,6 +151,7 @@ impl Answer {
     fn into_js<'a>(self, heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a>> {
         match self {
             Self::Nothing => Ok(JsLocal::UNDEFINED),
+            Self::Boolean(value) => Ok(JsLocal::boolean(value)),
             Self::Text(text) => Ok(heap.create_string(text)?.as_value()),
             Self::HeapStatistics {
                 size,
@@ -184,7 +189,7 @@ impl ThrownValue {
         mut self,
         cx: &mut JsScope<'a>,
     ) -> core::result::Result<Option<JsLocal<'a>>, Stopped> {
-        let value = match self.clone.consume(&cx.heap, None) {
+        let value = match self.clone.consume(cx, None) {
             Ok(value) => value,
             Err(failure) => return failure.catch(cx).map(|()| None),
         };
@@ -204,6 +209,8 @@ impl ErrorReport {
         kind: WorkerKind,
     ) -> core::result::Result<JsWrapper<'a, Event>, Stopped> {
         const FAILED_TO_START: &str = "Failed to spawn worker thread";
+        const HEAP_SIZE_LIMIT: &str =
+            "Worker terminated due to reaching memory limit: JS heap out of memory";
         let error_or_message = match (self, kind == WorkerKind::Node) {
             (Self::Uncaught { message, value }, _) => {
                 let value = value.map(|it| it.into_js(cx)).transpose()?;
@@ -213,6 +220,15 @@ impl ErrorReport {
             (Self::OutOfMemory, false) => Err(BunString::create_format(format_args!(
                 "RangeError: Out of memory: {}",
                 cx.heap.describe_limit()
+            ))),
+            (Self::HeapSizeLimit, true) => {
+                let message = format_args!("{HEAP_SIZE_LIMIT}");
+                let error = ErrorCode::ERR_WORKER_OUT_OF_MEMORY.fmt(cx.global(), message);
+                cx.take_termination()?;
+                Ok(JsLocal::new(&cx.heap, error))
+            }
+            (Self::HeapSizeLimit, false) => Err(BunString::create_format(format_args!(
+                "RangeError: {HEAP_SIZE_LIMIT}"
             ))),
             (Self::FailedToStart, true) => {
                 let message = format_args!("{FAILED_TO_START}");
@@ -250,7 +266,8 @@ impl Worker {
         }
     }
 
-    fn with_running_thread<R>(&self, f: impl FnOnce(&WorkerThread) -> R) -> Option<R> {
+    /// `None` once it has reported its end.
+    pub(crate) fn with_running_thread<R>(&self, f: impl FnOnce(&WorkerThread) -> R) -> Option<R> {
         match &*self.thread.borrow() {
             ThreadState::Running(thread) => Some(f(thread)),
             ThreadState::Closing(_) | ThreadState::Released => None,
@@ -354,6 +371,7 @@ impl Worker {
             ("exposeNumericValues", c"options.exposeNumericValues"),
         ];
         let cx = cx.default_realm();
+        let mut exposes_numeric_values = false;
         if !options.is_undefined() {
             cx.validate_object(options, c"options")?;
             let options = options.downcast::<JSObject>().expect("it is valid");
@@ -362,9 +380,14 @@ impl Worker {
                 if !value.is_undefined() && !value.to_js().is_boolean() {
                     return Err(cx.throw_invalid_arg_type(name, c"boolean", value).into());
                 }
+                // It is the last.
+                exposes_numeric_values = value.to_boolean();
             }
         }
-        self.ask(cx, Question::HeapSnapshot)
+        let question = Question::HeapSnapshot {
+            exposes_numeric_values,
+        };
+        self.ask(cx, question)
     }
 
     pub(crate) fn get_heap_statistics<'a>(&self, cx: &mut JsScope<'a>) -> Result<'a, JsLocal<'a>> {
@@ -385,8 +408,33 @@ impl Worker {
         self.ask(cx, Question::StopCpuProfile)
     }
 
+    /// With two numbers it starts, and the answer is whether it did. Without, it stops, and the answer is the profile.
+    pub(crate) fn heap_profile_internal<'a>(
+        &self,
+        cx: &mut JsScope<'a>,
+        interval: JsLocal<'a>,
+        stack_depth: JsLocal<'a>,
+    ) -> Result<'a, JsLocal<'a>> {
+        let (interval, stack_depth) = (interval.to_js(), stack_depth.to_js());
+        let question = match (interval.get_number(), stack_depth.get_number()) {
+            (Some(interval), Some(stack_depth)) => Question::StartHeapProfile {
+                interval: (interval as usize).max(1),
+                stack_depth: stack_depth as u32,
+            },
+            _ => Question::StopHeapProfile,
+        };
+        self.ask(cx, question)
+    }
+
     pub(crate) fn cpu_usage_internal<'a>(&self, cx: &mut JsScope<'a>) -> Result<'a, JsLocal<'a>> {
         self.ask(cx, Question::CpuUsage)
+    }
+
+    pub(crate) fn loop_times_internal<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a>> {
+        match self.with_running_thread(|it| it.idle_and_active_time()) {
+            Some(Some((idle, active))) => EventLoopTimes { idle, active }.into_js(heap),
+            _ => Ok(JsLocal::NULL),
+        }
     }
 
     // ── for the inspector ──
@@ -433,6 +481,19 @@ impl Worker {
             let event = report.into_event(cx, self.kind)?;
             cx.with_async_context(stores, |cx| EventTarget::dispatch(target, cx, event))
         })
+    }
+
+    /// Whether or not it has been terminated.
+    fn fail_without_script(&self, vm: &VirtualMachine, message: BunString) -> Completion {
+        drop((vm.child_workers).with_mut(|it| it.fetch_swap_remove(&self.id)));
+        let result = self.with_object(|cx, target, stores| {
+            let message = string_or_empty(cx, message)?;
+            let event = ErrorEvent::create(&cx.heap, message, JsLocal::NULL);
+            event.payload_guard().make_cancelable();
+            cx.with_async_context(stores, |cx| EventTarget::fire(target, cx, event))
+        });
+        self.this_value.downgrade();
+        result
     }
 
     /// Returns whether to go on in the next turn.
@@ -544,6 +605,7 @@ impl ToParentTask {
             ToParent::Online => worker.dispatch_open_event(),
             ToParent::Error(report) => worker.dispatch_error_event(report),
             ToParent::Answer(id, answer) => return worker.resolve(global, id, answer),
+            ToParent::NoScript(message) => worker.fail_without_script(vm, message),
             ToParent::Destroyed {
                 exit_code,
                 stopped_by_parent,
@@ -554,6 +616,49 @@ impl ToParentTask {
 }
 
 impl Worker {
+    fn create(
+        context: &WeakDomContext,
+        id: u32,
+        kind: WorkerKind,
+        name: Option<SharedString>,
+        thread: Option<WorkerThread>,
+    ) -> Rc<Self> {
+        context.create_active_object(|_, context| Worker {
+            context,
+            this_value: JsRef::empty(),
+            id,
+            kind,
+            name,
+            thread: RefCell::new(thread.map_or(ThreadState::Released, ThreadState::Running)),
+            was_terminated: Cell::new(false),
+            taken: RefCell::default(),
+            unanswered: RefCell::default(),
+            next_request_id: Cell::new(0),
+        })
+    }
+
+    /// For `--experimental-web-worker`. It has no thread, and gets `error` in a task.
+    pub(super) fn without_script<'a>(heap: &JsHeap<'a>, url: &BunString) -> Result<'a, Object<'a>> {
+        check_code_generation_allowed(heap, url)?;
+        let message =
+            BunString::create_format(format_args!("Failed to fetch the worker script: {url}"));
+        let (context, vm) = (WeakDomContext::current(heap), VirtualMachine::get());
+        let id = super::DomContext::generate_identifier();
+        let worker = Self::create(&context, id, WorkerKind::Web, None, None);
+        (vm.child_workers).with_mut(|it| it.insert(id, Rc::clone(&worker)));
+        let task = ToParentTask::new(id, ToParent::NoScript(message));
+        vm.event_loop().enqueue_task(Task::from_boxed(task));
+        let is_wanted = !context.has_stopped_active_objects();
+        let target = EventTarget::new(context, &OVERRIDES);
+        let this = js::create(heap, target, WorkerRef(worker));
+        this.set_js_ref_weak();
+        (this.payload_guard().this_value).keep_object_if(|| is_wanted);
+        if let Some(stores) = heap.async_local_stores() {
+            js::set_async_context(this, heap, stores);
+        }
+        Ok(this)
+    }
+
     pub(crate) fn constructor<'a>(
         cx: &mut JsScope<'a>,
         new_target: JsNewTarget<'a, WorkerRef>,
@@ -561,22 +666,39 @@ impl Worker {
         options: JsLocal<'a>,
         rest: &[JsLocal<'a>],
     ) -> Result<'a, Object<'a>> {
+        let owner = rest.first().and_then(|it| it.downcast::<JSObject>());
+        if owner.is_none()
+            && let Some(worker) = cx.construct_experimental_web_worker(new_target.frame())?
+        {
+            return (worker.as_wrapper()).ok_or_else(|| transfer_list::type_error(&cx.heap));
+        }
         let context = WeakDomContext::current(&cx.heap);
         let mut specifier = read_filename(cx, filename)?;
         let node_worker = match *rest {
             [node_worker] => Some(node_worker),
             _ => None,
         };
+        let kind = node_worker.map_or(WorkerKind::Web, |_| WorkerKind::Node);
+        let mut is_marked = |key| match owner.filter(|_| kind == WorkerKind::Node) {
+            Some(owner) => owner.get(cx, key).map(|it| !it.is_undefined()),
+            None => Ok(false),
+        };
+        let is_module_hooks_thread = is_marked(BuiltinName::isModuleHooksThread)?;
+        let is_experimental_web_worker = is_marked(BuiltinName::webWorkerURL)?;
+        let hooks = runtime_hooks();
+        (hooks.check_worker_permission)(cx.global())?;
         let (mut requested, structure, env, data) = MarkedList::scope(|list| {
             let mut requested = match options.downcast() {
-                Some(options) => Requested::read(cx, options, list)?,
+                Some(options) => Requested::read(cx, options, kind, list)?,
                 None => Requested::default(),
             };
             // Nothing from here on can be taken back.
             let structure = new_target.structure(cx)?;
-            let env = match core::mem::take(&mut requested.env) {
+            let env = match &mut requested.env {
                 RequestedEnv::Shared => ProcessEnv::Shared(SharedEnvStore::ensure(cx)?),
-                RequestedEnv::Given(variables) => ProcessEnv::Given(variables),
+                RequestedEnv::Given(variables) | RequestedEnv::CopyOfParent(variables) => {
+                    ProcessEnv::Given(core::mem::take(variables))
+                }
                 RequestedEnv::OfParent => ProcessEnv::OfParent,
             };
             let mut worker_data = requested.worker_data;
@@ -598,7 +720,6 @@ impl Worker {
             VirtualMachine::get(),
             super::DomContext::generate_identifier(),
         );
-        let kind = node_worker.map_or(WorkerKind::Web, |_| WorkerKind::Node);
         let name = requested.options.name.clone();
         let thread = if context.has_stopped_active_objects() {
             None
@@ -610,11 +731,15 @@ impl Worker {
             (preloads.iter_mut()).try_for_each(|it| convert_file_url(&cx.heap, it))?;
             cx.heap.check_termination()?;
             requested.options.kind = kind;
+            requested.options.is_module_hooks_thread = is_module_hooks_thread;
+            requested.options.is_experimental_web_worker = is_experimental_web_worker;
             let plan = web_worker::Plan {
                 id,
                 specifier: &specifier,
                 preloads,
                 options: requested.options,
+                has_own_node_options: matches!(requested.env, RequestedEnv::Given(_))
+                    && kind == WorkerKind::Node,
                 env,
                 mailbox: Mailbox::new(id, vm, data),
                 is_unrefed: requested.is_unrefed,
@@ -623,18 +748,7 @@ impl Worker {
         };
 
         let has_thread = thread.is_some();
-        let worker = context.create_active_object(|_, context| Worker {
-            context,
-            this_value: JsRef::empty(),
-            id,
-            kind,
-            name,
-            thread: RefCell::new(thread.map_or(ThreadState::Released, ThreadState::Running)),
-            was_terminated: Cell::new(false),
-            taken: RefCell::default(),
-            unanswered: RefCell::default(),
-            next_request_id: Cell::new(0),
-        });
+        let worker = Self::create(&context, id, kind, name, thread);
         if has_thread {
             (vm.child_workers).with_mut(|it| it.insert(id, Rc::clone(&worker)));
         }
@@ -646,6 +760,9 @@ impl Worker {
             js::set_async_context(this, &cx.heap, stores);
         }
 
+        if is_module_hooks_thread {
+            return Ok(this);
+        }
         let announced = node_worker.unwrap_or(this.as_value().as_value());
         (cx.heap.check_termination())
             .and_then(|()| cx.emit_worker_event(announced))

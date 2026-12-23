@@ -34,11 +34,13 @@ export const QuicSession = b.class({
   proto: {
     applicationOptions: { returns: b.any.returning("object"), ...js },
     destroy: { ...js, args: { options: b.any } },
+    getAlpnProtocol: { returns: b.any.returning("string", "null"), ...js },
     getCertificate: certificate,
     getEphemeralKey: objectIfOpen,
     getLocalAddress: address,
     getPeerCertificate: certificate,
     getRemoteAddress: address,
+    getServername: { returns: b.any.returning("string", "boolean", "null"), ...js },
     gracefulClose: { ...js, args: { options: b.any } },
     localTransportParams: objectIfOpen,
     openStream: { ...objectIfOpen, args: { direction: b.any, body: b.any }, passThis: true },

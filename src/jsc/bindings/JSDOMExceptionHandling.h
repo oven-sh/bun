@@ -52,7 +52,7 @@ String makeThisTypeErrorMessage(ASCIILiteral interfaceName, ASCIILiteral functio
 WEBCORE_EXPORT JSC::EncodedJSValue throwThisTypeError(JSC::JSGlobalObject&, JSC::ThrowScope&, ASCIILiteral interfaceName, ASCIILiteral attributeName);
 // Without a scope, a generated host function jumps to these and needs no frame for them.
 JSC::EncodedJSValue throwThisTypeError(JSC::JSGlobalObject&, ASCIILiteral interfaceName, ASCIILiteral functionName);
-JSC::EncodedJSValue throwThisTypeError(JSC::JSGlobalObject&, ASCIILiteral message);
+JSC::EncodedJSValue throwPrivateNameError(JSC::JSGlobalObject&, ASCIILiteral memberOrClass);
 void throwSetterTypeError(JSC::JSGlobalObject&, const JSC::ClassInfo*, JSC::PropertyName attributeName);
 JSC::EncodedJSValue throwNotEnoughArgumentsError(JSC::JSGlobalObject&);
 

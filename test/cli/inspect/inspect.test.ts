@@ -23,7 +23,7 @@ await probe.stop();
  * Get a function that creates a random `.sock` file in the specified temporary directory.
  */
 const randomSocketPathFn = (tempdir: string) => (): string =>
-  join(tempdir, Math.random().toString(36).substring(2, 15) + ".sock");
+  join(String(tempdir), Math.random().toString(36).substring(2, 15) + ".sock");
 
 describe("websocket", () => {
   const tests = [
@@ -313,10 +313,10 @@ describe("websocket", () => {
 describe("http metadata endpoint", () => {
   let metadataInspectee: Subprocess | undefined;
 
-  async function spawnInspectee(): Promise<URL> {
+  async function spawnInspectee(flags = ["--inspect=127.0.0.1:0"]): Promise<URL> {
     metadataInspectee = spawn({
       cwd: import.meta.dir,
-      cmd: [bunExe(), "--inspect=127.0.0.1:0", "inspectee.js"],
+      cmd: [bunExe(), ...flags, "inspectee.js"],
       env: bunEnv,
       stdout: "ignore",
       stderr: "pipe",
@@ -372,6 +372,26 @@ describe("http metadata endpoint", () => {
     const named = await fetch(endpoint, { headers: { "Host": `inspector.example:${port}` } });
     expect(await named.text()).toBe("");
     expect(named.status).toBe(400);
+  });
+
+  test("answers 400 to the Host that can lead elsewhere", async () => {
+    const { port } = await spawnInspectee();
+    const statuses: Record<string, number> = {
+      "[::1]": 200,
+      "localhost6": 400,
+      "0.0.0.0": 400,
+      "0.1.2.3": 400,
+      "[::]": 400,
+      "[::ffff:0.0.0.0]": 400,
+      "[::ffff:0.1.2.3]": 400,
+      "rebound.example@127.0.0.1": 400,
+    };
+    const seen: Record<string, number> = {};
+    for (const host in statuses) {
+      const headers = { "Host": `${host}:${port}` };
+      seen[host] = (await fetch(`http://127.0.0.1:${port}/json/version`, { headers })).status;
+    }
+    expect(seen).toEqual(statuses);
   });
 
   test("serves /json/version only to allowed web origins", async () => {
@@ -642,7 +662,7 @@ test.todo("junit reporter", async () => {
   const [socket, subprocess] = await Promise.all([
     connect(`unix://${path}`, resolve),
     spawn({
-      cmd: [bunExe(), "--inspect-wait=unix:" + path, "test", join(tempdir, "a.test.js")],
+      cmd: [bunExe(), "--inspect-wait=unix:" + path, "test", join(String(tempdir), "a.test.js")],
       env: bunEnv,
       stdout: "inherit",
       stderr: "inherit",

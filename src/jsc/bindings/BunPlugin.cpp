@@ -489,12 +489,12 @@ static String withBackslashes(const String& path)
 }
 #endif
 
-// pathAndQueryOfFileURL() returns null if a percent escape in the specifier doesn't decode to UTF-8. Retry with every "%" escaped.
+// fileURLToModuleKey() returns null if a percent escape in the specifier doesn't decode to UTF-8. Retry with every "%" escaped.
 static String relativeSpecifierToPathAndQuery(const URL& base, const String& specifier)
 {
-    String path = Bun::pathAndQueryOfFileURL(URL(base, specifier));
+    String path = Bun::fileURLToModuleKey(URL(base, specifier));
     if (path.isNull()) [[unlikely]]
-        path = Bun::pathAndQueryOfFileURL(URL(base, makeStringByReplacingAll(specifier, "%"_s, "%25"_s)));
+        path = Bun::fileURLToModuleKey(URL(base, makeStringByReplacingAll(specifier, "%"_s, "%25"_s)));
     return path;
 }
 
@@ -999,7 +999,7 @@ static ExportVariable findExportVariable(JSC::JSGlobalObject* globalObject, JSC:
 }
 
 // JSModuleNamespaceObject::overrideExportValue() only writes to a module environment, which does not have the variable of a re-exported `import source` binding.
-static void overrideModuleExport(JSC::JSGlobalObject* globalObject, JSC::JSModuleNamespaceObject* moduleNamespace, const JSC::Identifier& name, JSValue value)
+void overrideModuleExport(JSC::JSGlobalObject* globalObject, JSC::JSModuleNamespaceObject* moduleNamespace, const JSC::Identifier& name, JSValue value)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -4945,7 +4945,7 @@ __attribute__((minsize)) static bool resolveModuleMockSpecifier(Zig::GlobalObjec
             scope.throwException(globalObject, JSC::createTypeError(globalObject, "Invalid \"file:\" URL"_s));
             return false;
         }
-        specifier = Bun::pathAndQueryOfFileURL(fileURL);
+        specifier = Bun::fileURLToModuleKey(fileURL);
         specifierString = jsString(vm, specifier);
 #if ENABLE(AOT)
         // A compiled importer that uses this name is linked to the file, so it gets the mock.
@@ -9916,10 +9916,13 @@ extern "C" bool Bun__hasOnLoad(Zig::GlobalObject* globalObject, const BunString*
 
 namespace Bun {
 
-String pathAndQueryOfFileURL(const URL& url)
+// The resolver splits a key at "?" only, so a fragment goes where the query does.
+String fileURLToModuleKey(const URL& url)
 {
     String path = url.fileSystemPath();
-    return path.isNull() || url.query().isEmpty() ? path : makeString(path, url.queryWithLeadingQuestionMark());
+    if (path.isNull() || (url.query().isEmpty() && url.fragmentIdentifier().isEmpty()))
+        return path;
+    return makeString(path, '?', url.query(), url.fragmentIdentifier().isEmpty() ? StringView() : url.fragmentIdentifierWithLeadingNumberSign());
 }
 
 #if ENABLE(AOT)

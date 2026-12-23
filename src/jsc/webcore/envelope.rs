@@ -6,9 +6,9 @@ use bun_removable_features::removable_body_behind_value;
 use super::event::Event;
 use super::message_event::MessageEvent;
 use super::message_pipe::{End, TransferredPort};
-use super::message_port::{MessagePort, MessagePortRef};
-use super::structured_clone::{Failure, Message, Purpose, Result, TransferList, each_in};
-use crate::bindgen::{JsHeap, JsLocal, JsScope, JsWrapper};
+use super::message_port::MessagePort;
+use super::structured_clone::{Failure, Message, Purpose, Result, TransferList, each_in, port_of};
+use crate::bindgen::{self, Callable, IntoError as _, JsHeap, JsLocal, JsScope, JsWrapper};
 use crate::generated_bindgen::event::EventName;
 use crate::{JSArray, MarkedList, Stopped, WeakDomContext};
 
@@ -38,7 +38,7 @@ impl Envelope {
         };
         (this.message).write(cx, value, Purpose::POST_MESSAGE, transfer_list)?;
         if transfer_list.is_some() {
-            let ports = each_in(transfer_list).filter_map(JsLocal::as_wrapper::<MessagePortRef>);
+            let ports = each_in(transfer_list).filter_map(|it| port_of(&cx.heap, it));
             this.ports = ports
                 .map(|it| MessagePort::disentangle(it, &cx.heap))
                 .collect();
@@ -63,7 +63,7 @@ impl Envelope {
     #[cold]
     fn open_with_ports<'a>(
         self,
-        heap: &JsHeap<'a>,
+        cx: &mut JsScope<'a>,
         context: &WeakDomContext,
         others: Others,
     ) -> Result<(JsLocal<'a>, Option<JsLocal<'a, JSArray>>)> {
@@ -72,16 +72,17 @@ impl Envelope {
             let ports: Vec<_> = ports.into_iter().map(|it| Cell::new(Some(it))).collect();
             let result = MarkedList::scope(|objects| {
                 objects.push_empty_slots(ports.len());
-                let port_at = |index: usize| {
+                let port_at = |heap: &JsHeap<'a>, index: usize| {
                     if let Some(port) = ports.get(index)?.take() {
                         let port = MessagePort::create(heap, context, port.into_end());
                         objects.set(index, port.as_value().as_value());
                     }
                     objects.get(index)
                 };
-                let value = message.consume(heap, Some(&port_at))?;
+                let value = message.consume(cx, Some(&port_at))?;
+                let heap = &cx.heap;
                 let list = (others == Others::Listed)
-                    .then(|| MessageEvent::list_ports(heap, &port_at))
+                    .then(|| MessageEvent::list_ports(heap, &|index| port_at(heap, index)))
                     .transpose();
                 let list = list.map_err(|error| match error.is_taken_termination() {
                     true => Failure::TerminationTaken,
@@ -99,58 +100,76 @@ impl Envelope {
     #[inline]
     pub(super) fn into_value<'a>(
         mut self,
-        heap: &JsHeap<'a>,
+        cx: &mut JsScope<'a>,
         context: &WeakDomContext,
     ) -> Result<JsLocal<'a>> {
         if self.ports.is_empty() {
-            return self.message.consume(heap, None);
+            return self.message.consume(cx, None);
         }
-        Ok(self.open_with_ports(heap, context, Others::Abandoned)?.0)
+        Ok(self.open_with_ports(cx, context, Others::Abandoned)?.0)
     }
 
-    /// As [`event_for`].
+    /// For `message`.
     #[inline]
     pub(super) fn into_event<'a>(
         mut self,
         cx: &mut JsScope<'a>,
         context: &WeakDomContext,
-    ) -> core::result::Result<JsWrapper<'a, Event>, Stopped> {
-        if self.ports.is_empty() {
-            let data = self.message.consume(&cx.heap, None);
-            return event_for(cx, data);
+    ) -> Result<JsWrapper<'a, Event>> {
+        let (data, ports) = match self.ports.is_empty() {
+            true => (self.message.consume(cx, None)?, None),
+            false => self.open_with_ports(cx, context, Others::Listed)?,
+        };
+        let event = MessageEvent::create(&cx.heap, EventName::Message, data);
+        ports.inspect(|&it| MessageEvent::set_ports(event, &cx.heap, it));
+        Ok(event.base())
+    }
+
+    /// The value, made in the `vm` context of `wrap`. `wrapped` gets what that returns for each port.
+    #[cold]
+    pub(super) fn into_value_in_vm_context<'a>(
+        self,
+        cx: &mut JsScope<'a>,
+        context: &WeakDomContext,
+        wrap: JsLocal<'a, Callable>,
+        wrapped: MarkedList<'_, JsLocal<'a>>,
+    ) -> bindgen::Result<'a, JsLocal<'a>> {
+        let Self { mut message, ports } = self;
+        let first = wrapped.len();
+        for port in ports {
+            let port = MessagePort::create(&cx.heap, context, port.into_end());
+            wrapped.push(wrap.call(cx, JsLocal::UNDEFINED, &[port.as_value().as_value()])?);
         }
-        let heap = &cx.heap;
-        let opened = self.open_with_ports(heap, context, Others::Listed);
-        let event = opened.map(|(data, ports)| {
-            let event = MessageEvent::create(heap, EventName::Message, data);
-            ports.inspect(|&it| MessageEvent::set_ports(event, heap, it));
-            event.base()
-        });
-        event.or_else(|failure| message_error_for(cx, failure))
+        let realm = (wrap.as_value().downcast()).and_then(|it| cx.in_realm_of(it));
+        let realm = &realm.expect("a function has one").heap;
+        (message.consume_in_vm_context(realm, Some(&|_, index| wrapped.get(first + index))))
+            .map_err(|failure| failure.into_error(realm))
     }
 }
 
-/// `message`, or `messageerror` if there is no `data`.
-#[inline]
-pub(super) fn event_for<'a>(
-    cx: &mut JsScope<'a>,
-    data: Result<JsLocal<'a>>,
-) -> core::result::Result<JsWrapper<'a, Event>, Stopped> {
-    let heap = &cx.heap;
-    match data {
-        Ok(data) => Ok(MessageEvent::create(heap, EventName::Message, data).base()),
-        Err(failure) => message_error_for(cx, failure),
-    }
-}
-
+/// `catch (error)`. A termination is taken.
 #[cold]
-fn message_error_for<'a>(
+pub(super) fn caught<'a>(
+    cx: &mut JsScope<'a>,
+    error: bindgen::Error<'a>,
+) -> core::result::Result<JsLocal<'a>, Stopped> {
+    let error = error.into_js_error(cx.global());
+    cx.take_termination()?;
+    let value = cx.global().take_error(error);
+    if value.is_termination_exception() {
+        return Err(Stopped);
+    }
+    Ok(JsLocal::new(&cx.heap, value))
+}
+
+/// `messageerror` of a port or a channel. As in Node, its `data` is the error.
+#[cold]
+pub(super) fn message_error_for<'a>(
     cx: &mut JsScope<'a>,
     failure: Failure,
 ) -> core::result::Result<JsWrapper<'a, Event>, Stopped> {
-    failure.catch(cx)?;
-    let (heap, name) = (&cx.heap, EventName::MessageError);
-    Ok(MessageEvent::create(heap, name, JsLocal::NULL).base())
+    let error = caught(cx, failure.into_error(&cx.heap))?;
+    Ok(MessageEvent::create(&cx.heap, EventName::MessageError, error).base())
 }
 
 /// It never moves more than a block to grow, and it gives back the blocks that have been read.

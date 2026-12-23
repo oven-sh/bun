@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/http.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c4f873b1a7f9049bdd75c6dce36d6d8d2afa9c7e4d469da4535e4580135809ff.
+// Written against that file with the SHA-256 1ca0ac9f0975b414154cc131edc1795aae7cfc0bc64447aa16d25ec925f71693.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 const { isIPv4 } = require("internal/net/isIP");
@@ -204,7 +204,7 @@ function onDataIncomingMessage(
   // inactivity timeout (socket.setTimeout / server.timeout) further out, like
   // Node.js does for reads on the socket.
   const socket = this.socket;
-  if (socket?.timeout) socket._unrefTimer?.();
+  if (socket?.timeout || socket?._parent) socket._unrefTimer?.();
   return takeBodyDataInFull(this, socket, chunk, isLast);
 }
 
@@ -362,7 +362,19 @@ const getMaxHTTPHeaderSize: () => number = $bindgen("node_http_binding.bind.ts",
 const RE_CONN_CLOSE = /(?:^|\W)close(?:$|\W)/i;
 const kOutHeaders = Symbol("kOutHeaders");
 const kNeedDrain = Symbol("kNeedDrain");
-const kFinishesWithoutLastWrite = Symbol("kFinishesWithoutLastWrite");
+const kWritableFinished = Symbol("kWritableFinished");
+const kEndCallbacks = Symbol("kEndCallbacks");
+const kFlushError = Symbol("kFlushError");
+
+// As for a Writable: null once the message has finished, or else the error that kept it from being flushed.
+function flushEndCallbacks(msg: $Node.OutgoingMessage, err: Error | null): void {
+  if (err === null) msg[kWritableFinished] = true;
+  else msg[kFlushError] = err;
+  const callbacks = msg[kEndCallbacks];
+  if (!callbacks) return;
+  msg[kEndCallbacks] = null;
+  for (let i = 0; i < callbacks.length; i++) callbacks[i](err);
+}
 const kFailHeldWrites = Symbol("kFailHeldWrites");
 const kError = Symbol("kError");
 const kErrored = Symbol("errored");
@@ -418,6 +430,7 @@ declare global {
       setTimeout?(msecs: number, callback?: () => void): this | undefined;
       destroySoon?(): void;
       _unrefTimer?(): void;
+      _parent?: Socket | null;
       /** The HTTP side of the connection, while the native listener parses it. */
       [kHandle]?: NodeHTTPServerSocket;
       [kCloseCallback]?: (this: HttpSocket) => void;
@@ -479,8 +492,9 @@ declare global {
       [kUniqueHeaders]?: Set<string> | null;
       /** Of a `ServerResponse`. */
       [kHandle]?: NodeHTTPResponse | null;
-      /** Only `ServerResponse.prototype` has it, until the message fails what it holds. */
-      [kFinishesWithoutLastWrite]?: boolean;
+      [kWritableFinished]: boolean;
+      [kEndCallbacks]: HttpWriteCallback[] | null;
+      [kFlushError]: Error | null;
       /** What a `ClientRequest` was destroyed with. */
       [kError]?: Error | null;
       /** Whether the message held anything. */
@@ -705,6 +719,7 @@ export {
   emitErrorNextTickIfErrorListenerNT,
   eofInProgress,
   fakeSocketSymbol,
+  flushEndCallbacks,
   getMaxHTTPHeaderSize,
   httpServerParts,
   isTlsSymbol,
@@ -714,10 +729,11 @@ export {
   kChunkedLength,
   kCloseCallback,
   kCorked,
+  kEndCallbacks,
   kError,
   kErrored,
   kFailHeldWrites,
-  kFinishesWithoutLastWrite,
+  kFlushError,
   kHandle,
   kHeaderSource,
   kHighWaterMark,
@@ -738,6 +754,7 @@ export {
   kUniqueHeaders,
   kUpgradeStream,
   kWaitForProxyTunnel,
+  kWritableFinished,
   loadAllOfNodeHttp,
   noBodySymbol,
   nop,

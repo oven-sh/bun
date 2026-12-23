@@ -51,6 +51,17 @@ private:
     bool m_isConverted { false };
 };
 
+// Node.js's `EXTERN_APEX`. A longer string is external and does not count toward the heap limit.
+static constexpr size_t externalStringThreshold = 0xFBEE9;
+RefPtr<WTF::StringImpl> tryCreateUninitializedExternalString(size_t length, std::span<Latin1Character>&);
+RefPtr<WTF::StringImpl> tryCreateUninitializedExternalString(size_t length, std::span<char16_t>&);
+ALWAYS_INLINE RefPtr<WTF::StringImpl> tryCreateUninitializedStringForBytes(size_t length, auto& characters)
+{
+    if (length > externalStringThreshold) [[unlikely]]
+        return tryCreateUninitializedExternalString(length, characters);
+    return WTF::StringImpl::tryCreateUninitialized(length, characters);
+}
+
 // Pre-hashed and never atomized in place, so any number of threads may hold
 // the result and use it as a property key. Copies only atoms, symbols and substrings.
 Ref<WTF::StringImpl> makeThreadShareable(WTF::StringImpl&);

@@ -38,6 +38,18 @@ const tmpdir = require('./tmpdir');
 const bits = ['arm64', 'loong64', 'mips', 'mipsel', 'ppc64', 'riscv64', 's390x', 'x64']
   .includes(process.arch) ? 64 : 32;
 const hasIntl = !!process.config.variables.v8_enable_i18n_support;
+const hasV8Sandbox = !!process.config.variables.v8_enable_sandbox;
+
+// small-icu doesn't support non-English locales
+const hasFullICU = (() => {
+  try {
+    const january = new Date(9e8);
+    const spanish = new Intl.DateTimeFormat('es', { month: 'long' });
+    return spanish.format(january) === 'enero';
+  } catch {
+    return false;
+  }
+})();
 
 const {
   atob,
@@ -54,38 +66,24 @@ if (isMainThread)
 
 const noop = () => {};
 
+// Whether the executable is linked against the shared library i.e. libnode.
+const usesSharedLibrary = process.config.variables.node_shared;
 const hasCrypto = Boolean(process.versions.openssl) &&
                   !process.env.NODE_SKIP_CRYPTO;
 
 const hasSQLite = Boolean(process.versions.sqlite);
+const hasFFI = Boolean(process.config.variables.node_use_ffi);
+const hasPerfetto = Boolean(process.config.variables.v8_use_perfetto);
 
 // Node gates these on build variables (v8_enable_temporal_support and
 // --localstorage-file). Bun has no equivalent knobs, so feature-detect.
 const hasTemporal = typeof globalThis.Temporal === 'object' && globalThis.Temporal !== null;
 const hasLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')?.enumerable === true;
 
-// Synthesize OPENSSL_VERSION_NUMBER format with the layout 0xMNN00PPSL
-const opensslVersionNumber = (major = 0, minor = 0, patch = 0) => {
-  assert(major >= 0 && major <= 0xf);
-  assert(minor >= 0 && minor <= 0xff);
-  assert(patch >= 0 && patch <= 0xff);
-  return (major << 28) | (minor << 20) | (patch << 4);
-};
-
 // https://github.com/electron/electron/blob/5680c628b6718385bbd975b51ec2640aa7df226b/patches/node/fix_crypto_tests_to_run_with_bssl.patch#L21
 const openSSLIsBoringSSL = process.versions.boringssl !== undefined;
 
-let OPENSSL_VERSION_NUMBER;
-const hasOpenSSL = (major = 0, minor = 0, patch = 0) => {
-  if (!hasCrypto) return false;
-  if (OPENSSL_VERSION_NUMBER === undefined) {
-    const regexp = /(?<m>\d+)\.(?<n>\d+)\.(?<p>\d+)/;
-    const { m, n, p } = process.versions.openssl.match(regexp).groups;
-    OPENSSL_VERSION_NUMBER = opensslVersionNumber(m, n, p);
-  }
-  return OPENSSL_VERSION_NUMBER >= opensslVersionNumber(major, minor, patch);
-};
-
+const hasDtls = hasCrypto && !!process.features.dtls;
 const hasQuic = hasCrypto && !!process.features.quic;
 
 function parseTestMetadata(filename = process.argv[1]) {
@@ -111,11 +109,6 @@ function parseTestMetadata(filename = process.argv[1]) {
       .filter(Boolean);
   }
 
-  // Bun: node:test files re-spawn as `bun test <file>` when a flag needs it.
-  if (source.includes('node:test')) {
-    flags = flags.concat('test');
-  }
-
   const envStart = source.search(/\/\/ Env:\s+/) + 8;
   let envs = {};
   if (envStart !== 7) {
@@ -132,6 +125,14 @@ function parseTestMetadata(filename = process.argv[1]) {
 
   return { flags, envs };
 }
+
+// Bun: Node.js runs its tests from the root of its repository, which test/js/node stands in for.
+if (isMainThread && process.argv.length === 2 && process.cwd() === path.resolve(__dirname, '../../../../..')) {
+  process.chdir(path.resolve(__dirname, '..', '..'));
+}
+
+// Bun: tools/test.py sets it.
+if (isMainThread) process.env.TEST_THREAD_ID ??= '0';
 
 // Check for flags. Skip this for workers (both, the `cluster` module and
 // `worker_threads`) and child processes.
@@ -172,13 +173,11 @@ if (process.argv.length === 2 &&
         continue;
       }
       if ((flag === "--expose-gc" || flag === "--expose_gc") && process.versions.bun) {
-        // onGCSweepSync (common/gc.js) clears [[KeptAlive]] then collects and
-        // checks onGC()'s WeakRefs synchronously, so ongc() fires before gc()
-        // returns and upstream onGC's one-setImmediate contract holds
-        // regardless of FinalizationRegistry-vs-setImmediate task ordering.
-        const { onGCSweepSync } = require('./gc');
-        const { releaseWeakRefs } = require('bun:jsc');
-        globalThis.gc ??= () => { Bun.gc(true); onGCSweepSync(releaseWeakRefs, Bun.gc); };
+        globalThis.gc ??= (options) => {
+          Bun.gc(true);
+          if (options?.execution === 'async') return Promise.resolve();
+        };
+        require('v8').setFlagsFromString('--expose-gc'); // For workers and vm contexts.
         break;
       }
       if ((flag === "--expose-externalize-string" || flag === "--expose_externalize_string") && process.versions.bun) {
@@ -195,15 +194,6 @@ if (process.argv.length === 2 &&
           }
           return true;
         };
-        break;
-      }
-      if ((flag === "--experimental-sqlite" || flag === "--no-experimental-sqlite") && process.versions.bun) {
-        // node:sqlite is always available in Bun; the Node experimental gate
-        // does not exist, so don't re-spawn just to pass the flag through.
-        continue;
-      }
-      if (flag === "test") {
-        process.env.SKIP_FLAG_CHECK = "1";
         break;
       }
       flagsTriggerSpawn = true;
@@ -250,6 +240,11 @@ if (process.versions.bun &&
   installBunExposeInternalsRequireInterceptor();
 }
 
+// So do the children a test spawns with the flag and arguments of their own.
+if (process.versions.bun && isMainThread && process.execArgv.includes('--expose-internals')) {
+  installBunExposeInternalsRequireInterceptor();
+}
+
 // Serve require("internal/*") from bun's internal module registry
 // (via bun:internal-for-testing, which is expose-internals-gated:
 // always available in debug builds, BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING=1
@@ -264,12 +259,20 @@ function installBunExposeInternalsRequireInterceptor() {
   let requireVendoredNodeInternal;
   const mergedInternals = { __proto__: null };
   BunModule.prototype.require = function require(id) {
+    if (typeof id === 'string' && id.startsWith('node:internal/')) {
+      id = id.slice('node:'.length);
+    }
     if (typeof id === 'string' && id.startsWith('internal/')) {
       exposedInternals ??= originalRequire.call(this, 'bun:internal-for-testing').exposedInternals;
-      // Pure-JS node internals vendored under common/nodeinternals/ (webidl,
-      // socket_list, fs/utils, webcrypto helpers). undefined = not vendored.
+      // Pure-JS node internals vendored under common/nodeinternals/ (fs/utils,
+      // webcrypto helpers). undefined = not vendored.
       requireVendoredNodeInternal ??= originalRequire.call(this, path.join(__dirname, 'nodeinternals.js')).requireVendoredNodeInternal;
-      const exposed = exposedInternals[id];
+      let exposed = exposedInternals[id];
+      if (id === 'internal/options' && !process.execArgv.includes('--expose-internals')) {
+        // This interceptor stands in for the flag where the test was not re-spawned with it.
+        const { getOptionValue } = exposed;
+        exposed = { ...exposed, getOptionValue: (name) => name === '--expose-internals' || getOptionValue(name) };
+      }
       if (exposed !== undefined) {
         // A native entry may cover only part of the module's surface; fill
         // the gaps from the vendored port, with the real implementations
@@ -293,6 +296,7 @@ function installBunExposeInternalsRequireInterceptor() {
       if (vendored !== undefined) {
         return vendored;
       }
+      return originalRequire.call(this, id);
     }
     return originalRequire.apply(this, arguments);
   };
@@ -545,11 +549,8 @@ if (global.ReadableStream) {
 }
 
 if (global.Storage) {
-  knownGlobals.push(
-    global.localStorage,
-    global.sessionStorage,
-    global.Storage,
-  );
+  knownGlobals.push(global.sessionStorage, global.Storage);
+  if (hasLocalStorage) knownGlobals.push(global.localStorage);
 }
 
 function allowGlobals(...allowlist) {
@@ -562,13 +563,22 @@ if (process.env.NODE_TEST_KNOWN_GLOBALS !== '0') {
     allowGlobals(...knownFromEnv);
   }
 
+  // Bun: more of the built-in globals are enumerable than in Node.js.
+  // The timer functions are left out: node:trace_events replaces them with wrappers.
+  const enumerableInNode = new Set([
+    'atob', 'btoa', 'clearImmediate', 'crypto', 'fetch', 'global', 'navigator', 'performance', 'queueMicrotask',
+    'sessionStorage', 'setImmediate', 'structuredClone',
+  ]);
+  const builtinGlobals = new Set();
+  for (const val in global) if (!enumerableInNode.has(val)) builtinGlobals.add(val);
+
   function leakedGlobals() {
     const leaked = [];
 
     for (const val in global) {
       // globalThis.crypto is a getter that throws if Node.js was compiled
       // without OpenSSL.
-      if (val !== 'crypto' && !knownGlobals.includes(global[val])) {
+      if (!builtinGlobals.has(val) && !knownGlobals.includes(global[val])) {
         leaked.push(val);
       }
     }
@@ -576,14 +586,12 @@ if (process.env.NODE_TEST_KNOWN_GLOBALS !== '0') {
     return leaked;
   }
 
-  // --- Commmented out for Bun ---
-  // process.on('exit', function() {
-  //   const leaked = leakedGlobals();
-  //   if (leaked.length > 0) {
-  //     assert.fail(`Unexpected global(s) found: ${leaked.join(', ')}`);
-  //   }
-  // });
-  // --- Commmented out for Bun ---
+  process.on('exit', function() {
+    const leaked = leakedGlobals();
+    if (leaked.length > 0) {
+      assert.fail(`Unexpected global(s) found: ${leaked.join(', ')}`);
+    }
+  });
 }
 
 const mustCallChecks = [];
@@ -714,24 +722,13 @@ function canCreateSymLink() {
   return true;
 }
 
-function getCallSite(top) {
-  const originalStackFormatter = Error.prepareStackTrace;
-  Error.prepareStackTrace = (err, stack) => `${stack[0].getFileName()}:${stack[0].getLineNumber()}:${stack[0].getColumnNumber()}`;
-  const err = new Error();
-  Error.captureStackTrace(err, top);
-  // With the V8 Error API, the stack is not formatted until it is accessed
-  err.stack; // eslint-disable-line no-unused-expressions
-  Error.prepareStackTrace = originalStackFormatter;
-  return err.stack;
-}
-
 function mustNotCall(msg) {
-  const callSite = getCallSite(mustNotCall);
+  const callSite = getCallSites()[1];
   return function mustNotCall(...args) {
     const argsInfo = args.length > 0 ?
       `\ncalled with arguments: ${args.map((arg) => inspect(arg)).join(', ')}` : '';
     assert.fail(
-      `${msg || 'function should not have been called'} at ${callSite}` +
+      `${msg || 'function should not have been called'} at ${callSite.scriptName}:${callSite.lineNumber}` +
       argsInfo);
   };
 }
@@ -945,6 +942,24 @@ function skipIfSQLiteMissing() {
   }
 }
 
+function skipIfFFIMissing() {
+  if (!hasFFI) {
+    skip('missing FFI');
+  }
+}
+
+function skipIfPerfettoEnabled() {
+  if (hasPerfetto) {
+    skip('Perfetto is enabled');
+  }
+}
+
+function skipIfPerfettoDisabled() {
+  if (!hasPerfetto) {
+    skip('Perfetto is disabled');
+  }
+}
+
 function getArrayBufferViews(buf) {
   const { buffer, byteOffset, byteLength } = buf;
 
@@ -958,6 +973,7 @@ function getArrayBufferViews(buf) {
     Uint16Array,
     Int32Array,
     Uint32Array,
+    Float16Array,
     Float32Array,
     Float64Array,
     BigInt64Array,
@@ -1017,23 +1033,16 @@ function invalidArgTypeHelper(input) {
     return ` Received function ${input.name}`;
   }
   if (typeof input === 'object') {
-    if (input.constructor?.name) {
-      return ` Received an instance of ${input.constructor.name}`;
+    const name = input.constructor?.name;
+    if (typeof name === 'string' && name !== '') {
+      return ` Received an instance of ${name}`;
     }
     return ` Received ${inspect(input, { depth: -1 })}`;
-  }
-  if (typeof input === 'string') {
-    input.length > 28 && (input = `${input.slice(0, 25)}...`);
-    if (input.indexOf("'") === -1) {
-      return ` Received type string ('${input}')`;
-    }
-    return ` Received type string (${JSON.stringify(input)})`;
   }
 
   let inspected = inspect(input, { colors: false });
   if (inspected.length > 28) { inspected = `${inspected.slice(inspected, 0, 25)}...`; }
 
-  if (inspected.startsWith("'") && inspected.endsWith("'")) inspected = `"${inspected.slice(1, inspected.length - 1)}"`; // BUN: util.inspect uses ' but bun uses " for strings
   return ` Received type ${typeof input} (${inspected})`;
 }
 
@@ -1193,10 +1202,50 @@ function expectRequiredModule(mod, expectation, checkESModule = true) {
   assert.deepStrictEqual(clone, { ...expectation });
 }
 
+// Extract the entries of the rendered "Require stack:" list (each shown as
+// "- <path>") from an error message or a process output string.
+function expectRequireStack(output, expected) {
+  const lines = output.replace(/\r/g, '').split('\n');
+  const start = lines.indexOf('Require stack:');
+  if (start === -1) {
+    assert.deepStrictEqual([], expected);
+    return;
+  }
+  const stack = [];
+  for (let i = start + 1; i < lines.length && lines[i].startsWith('- '); i++) {
+    stack.push(lines[i].slice(2));
+  }
+  assert.deepStrictEqual(stack, expected);
+}
+
+function expectRequiredTLAError(err, stack) {
+  const message = /require\(\) cannot be used on an ESM graph with top-level await/;
+  if (typeof err === 'string') {
+    assert.match(err, /ERR_REQUIRE_ASYNC_MODULE/);
+    assert.match(err, message);
+    if (stack) {
+      expectRequireStack(err, stack);
+    }
+  } else {
+    assert.strictEqual(err.code, 'ERR_REQUIRE_ASYNC_MODULE');
+    assert.match(err.message, message);
+    if (stack) {
+      assert.deepStrictEqual(err.requireStack, stack);
+    }
+  }
+}
+
 function sleepSync(ms) {
   const sab = new SharedArrayBuffer(4);
   const i32 = new Int32Array(sab);
   Atomics.wait(i32, 0, 0, ms);
+}
+
+function resolveBuiltBinary(binary) {
+  if (isWindows) {
+    binary += '.exe';
+  }
+  return path.join(path.dirname(process.execPath), binary);
 }
 
 const common = {
@@ -1209,18 +1258,22 @@ const common = {
   escapePOSIXShell,
   expectsError,
   expectRequiredModule,
+  expectRequiredTLAError,
   expectWarning,
   gcUntil,
   getArrayBufferViews,
   getBufferSources,
-  getCallSite,
   getPrintedStackTrace,
   getTTYfd,
   hasIntl,
+  hasV8Sandbox,
+  hasFullICU,
   hasCrypto,
-  hasOpenSSL,
+  hasDtls,
   hasQuic,
   hasSQLite,
+  hasFFI,
+  hasPerfetto,
   hasTemporal,
   hasLocalStorage,
   hasMultiLocalhost,
@@ -1249,6 +1302,7 @@ const common = {
   isOpenBSD,
   isMacOS,
   isPi,
+  isRiscv64,
   isSunOS,
   isWindows,
   localIPv6Hosts,
@@ -1260,11 +1314,13 @@ const common = {
   nodeProcessAborted,
   openSSLIsBoringSSL,
   PIPE,
+  expectRequireStack,
   parseTestMetadata,
   platformTimeout,
   printSkipMessage,
   pwdCommand,
   requireNoPackageJSONAbove,
+  resolveBuiltBinary,
   hasInspector,
   runWithInvalidFD,
   skip,
@@ -1272,10 +1328,14 @@ const common = {
   skipIfDumbTerminal,
   skipIfEslintMissing,
   skipIfInspectorDisabled,
+  skipIfFFIMissing,
   skipIfSQLiteMissing,
+  skipIfPerfettoEnabled,
+  skipIfPerfettoDisabled,
   skipIfWorker,
   sleepSync,
   spawnPromisified,
+  usesSharedLibrary,
 
   get enoughTestMem() {
     return require('os').totalmem() > 0x70000000; /* 1.75 Gb */
@@ -1301,14 +1361,6 @@ const common = {
     });
   },
 
-  get hasOpenSSL3() {
-    return hasOpenSSL(3);
-  },
-
-  get hasOpenSSL31() {
-    return hasOpenSSL(3, 1);
-  },
-
   get isInsideDirWithUnusualChars() {
     return __dirname.includes('%') ||
            (!isWindows && __dirname.includes('\\')) ||
@@ -1316,10 +1368,6 @@ const common = {
            __dirname.includes('\n') ||
            __dirname.includes('\r') ||
            __dirname.includes('\t');
-  },
-
-  get hasOpenSSL32() {
-    return hasOpenSSL(3, 2);
   },
 
   get inFreeBSDJail() {
@@ -1507,43 +1555,9 @@ function installBunExposeInternalsShim() {
         loader: "object",
         exports: { getDefaultHighWaterMark: require("node:stream").getDefaultHighWaterMark },
       }));
-      // node's internal/net: normalizedArgsSymbol is a module-private symbol in
-      // Bun's node:net. Recover the real one from a real _normalizeArgs result
-      // rather than minting a look-alike.
-      build.module("internal/net", () => {
-        const net = require("node:net");
-        const probe = net._normalizeArgs([]);
-        const normalizedArgsSymbol = Object.getOwnPropertySymbols(probe).find(
-          s => s.description === "normalizedArgs",
-        );
-        return { loader: "object", exports: { normalizedArgsSymbol } };
-      });
-      // node's internal/options: map the few CLI options vendored http tests ask
-      // about onto the equivalent runtime values. Unknown options return undefined.
       build.module("internal/options", () => ({
         loader: "object",
-        exports: {
-          getOptionValue(name) {
-            switch (name) {
-              case "--expose-internals":
-                // This shim is only installed for tests whose Flags line
-                // carries --expose-internals, so the answer is always true.
-                return true;
-              case "--max-http-header-size":
-                return require("node:http").maxHeaderSize;
-              case "--insecure-http-parser":
-                return process.execArgv.includes("--insecure-http-parser");
-              case "--test-isolation": {
-                // Present in execArgv when a `// Flags:` respawn passed it
-                // through; node's default is "process".
-                const arg = process.execArgv.find(a => a.startsWith("--test-isolation="));
-                return arg ? arg.slice("--test-isolation=".length) : "process";
-              }
-              default:
-                return undefined;
-            }
-          },
-        },
+        exports: require("internal/options"),
       }));
     },
   });

@@ -93,6 +93,39 @@ describe("bundler", () => {
       stdout: "efbbbf61620a\nefbbbf61620a\nefbbbf61620a\nfffe61006200\nfffe61006200\nfffe000180810a\nfffe000180810a",
     },
   });
+  // `readFile` copies an embedded file into the view under `buffer` of its options, and calls a function there with the size.
+  itBundled("compile/EmbeddedFileIsReadIntoBufferOption", {
+    compile: true,
+    files: {
+      "/entry.ts": /* js */ `
+        import { readFile, readFileSync, promises } from "fs";
+        import path from "./t.txt" with { type: "file" };
+        const viaCallback = options => new Promise((resolve, reject) => readFile(path, options, (err, data) => (err ? reject(err) : resolve(data))));
+        const forms = {
+          readFileSync: async options => readFileSync(path, options),
+          readFile: viaCallback,
+          "promises.readFile": options => promises.readFile(path, options),
+        };
+        for (const [form, read] of Object.entries(forms)) {
+          const target = Buffer.alloc(16, "-");
+          const data = await read({ buffer: target });
+          const sizes = [];
+          const viaFunction = await read({ buffer: size => (sizes.push(size), Buffer.alloc(size)), encoding: "utf8" });
+          const tooSmall = await read({ buffer: Buffer.alloc(3) }).then(() => "read", err => err.code);
+          console.log(form, data.buffer === target.buffer, target.toString(), viaFunction, sizes, tooSmall);
+        }
+      `,
+      "/t.txt": "hello world",
+    },
+    outfile: "dist/out",
+    run: {
+      stdout: [
+        "readFileSync true hello world----- hello world [ 11 ] ERR_INVALID_ARG_VALUE",
+        "readFile true hello world----- hello world [ 11 ] ERR_INVALID_ARG_VALUE",
+        "promises.readFile true hello world----- hello world [ 11 ] ERR_INVALID_ARG_VALUE",
+      ].join("\n"),
+    },
+  });
   itBundled("compile/WorkerRelativePathNoExtension", {
     backend: "cli",
     compile: true,

@@ -414,7 +414,7 @@ impl HttpThread {
             self.ensure_https_context_init();
 
             'custom_ctx: {
-                let Some(tls) = client.tls_props.clone() else {
+                let Some(tls) = client.socket_tls_props().cloned() else {
                     break 'custom_ctx;
                 };
                 if !tls.get().requires_custom_request_ctx {
@@ -427,6 +427,8 @@ impl HttpThread {
                 client.set_custom_ssl_ctx(ctx.clone());
                 return Self::dial(https_context_mut(&ctx), client);
             }
+            // The hop in front of a redirect can have had one.
+            client.custom_ssl_ctx = None;
             return Self::dial(&mut self.https_context, client);
         }
         Self::dial(&mut self.http_context, client)
@@ -968,6 +970,10 @@ mod _event_loop_draft {
                         std::thread::park();
                     }
                 }
+                #[cfg(not(windows))]
+                if OPEN_SOCKETS_REQUESTED.load(Ordering::Relaxed) {
+                    list_open_sockets(uws_loop);
+                }
                 self.drain_events();
                 self.free_dead_ssl_contexts();
                 assert_request_sockets_alive(self);
@@ -995,6 +1001,52 @@ static SHUTDOWN_DONE: (bun_threading::Guarded<bool>, bun_threading::Condvar) = (
     bun_threading::Guarded::new(false),
     bun_threading::Condvar::new(),
 );
+
+#[cfg(not(windows))]
+static OPEN_SOCKETS_REQUESTED: AtomicBool = AtomicBool::new(false);
+#[cfg(not(windows))]
+static OPEN_SOCKETS: (
+    Guarded<Option<Vec<(uws::OpenSocket, bool)>>>,
+    bun_threading::Condvar,
+) = (Guarded::new(None), bun_threading::Condvar::new());
+
+#[cfg(not(windows))]
+#[cold]
+fn list_open_sockets(uws_loop: &uws::Loop) {
+    let mut sockets = Vec::new();
+    uws_loop.for_each_socket(&mut |socket, open| {
+        let is_pooled = match open.kind {
+            uws::SocketKind::HttpClientTls => {
+                NewHttpContext::<true>::is_pooled(uws::SocketHandler::from(socket))
+            }
+            _ => NewHttpContext::<false>::is_pooled(uws::SocketHandler::from(socket)),
+        };
+        sockets.push((open, !is_pooled));
+    });
+    let mut reply = OPEN_SOCKETS.0.lock();
+    OPEN_SOCKETS_REQUESTED.store(false, Ordering::Relaxed);
+    *reply = Some(sockets);
+    OPEN_SOCKETS.1.notify_all();
+}
+
+/// The connections of the HTTP thread, and whether each is in use. For one thread only.
+#[cfg(not(windows))]
+pub fn open_sockets() -> Vec<(uws::OpenSocket, bool)> {
+    if INBOX.uws_loop.load(Ordering::Acquire).is_null() {
+        return Vec::new();
+    }
+    let mut reply = OPEN_SOCKETS.0.lock();
+    *reply = None;
+    OPEN_SOCKETS_REQUESTED.store(true, Ordering::Relaxed);
+    HttpThread::wakeup();
+    // It is parked once the process exits.
+    while reply.is_none()
+        && (OPEN_SOCKETS.1)
+            .timed_wait_guarded(&mut reply, 1_000_000_000)
+            .is_ok()
+    {}
+    reply.take().unwrap_or_default()
+}
 
 /// Whether [`init`] has run; [`crate::http_thread`] panics before that.
 pub fn is_initialized() -> bool {

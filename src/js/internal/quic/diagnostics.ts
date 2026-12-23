@@ -1,4 +1,4 @@
-// Ported from Node.js lib/internal/quic/diagnostics.js (v26.3.0).
+// Ported from Node.js lib/internal/quic/diagnostics.js (v26.12.1).
 const { builtinChannel } = require("internal/shared");
 
 const onEndpointCreatedChannel = builtinChannel("quic.endpoint.created");
@@ -9,6 +9,7 @@ const onEndpointErrorChannel = builtinChannel("quic.endpoint.error");
 const onEndpointBusyChangeChannel = builtinChannel("quic.endpoint.busy.change");
 const onEndpointClientSessionChannel = builtinChannel("quic.session.created.client");
 const onEndpointServerSessionChannel = builtinChannel("quic.session.created.server");
+const onSessionApplicationChannel = builtinChannel("quic.session.application");
 const onSessionOpenStreamChannel = builtinChannel("quic.session.open.stream");
 const onSessionReceivedStreamChannel = builtinChannel("quic.session.received.stream");
 const onSessionSendDatagramChannel = builtinChannel("quic.session.send.datagram");
@@ -43,6 +44,7 @@ export default {
   onEndpointBusyChangeChannel,
   onEndpointClientSessionChannel,
   onEndpointServerSessionChannel,
+  onSessionApplicationChannel,
   onSessionOpenStreamChannel,
   onSessionReceivedStreamChannel,
   onSessionSendDatagramChannel,

@@ -136,6 +136,14 @@ pub struct NqVtable<Owner = c_void, ConnCtx = c_void, StreamCtx = c_void> {
         old_peer: &PathAddr,
     ),
     pub on_origin: extern "C" fn(conn_ctx: &ConnCtx, chunk: FfiSlice<'_>, fin: c_int),
+    pub on_h3_settings: extern "C" fn(
+        conn_ctx: &ConnCtx,
+        max_field_section_size: u64,
+        qpack_max_table_capacity: u64,
+        qpack_blocked_streams: u64,
+        enable_connect_protocol: c_int,
+        h3_datagram: c_int,
+    ),
     pub lookup_cert: extern "C" fn(
         owner: Option<&Owner>,
         local: *const sockaddr,
@@ -175,7 +183,7 @@ unsafe extern "C" {
     pub fn lsquic_ssl_to_conn<'a>(ssl: *const SSL) -> Option<&'a lsquic_conn>;
     safe fn lsquic_conn_get_info(c: &Conn, info: &mut ConnInfo) -> c_int;
     safe fn lsquic_conn_transport_params(
-        c: &Conn,
+        c: &lsquic_conn,
         peer: c_int,
         out: &mut NqTransportParams,
     ) -> c_int;
@@ -203,7 +211,7 @@ unsafe extern "C" {
     fn lsquic_conn_abort_error(
         c: &lsquic_conn,
         is_app: c_int,
-        code: c_uint,
+        code: u64,
         reason: Option<CStrRef<'_>>,
     );
     fn lsquic_conn_ack_now(c: &Conn);
@@ -270,12 +278,14 @@ unsafe extern "C" {
     fn us_nq_settings_set_max_udp_payload_size_rx(s: *mut lsquic_engine_settings, v: u16);
     fn us_nq_settings_set_datagrams(s: *mut lsquic_engine_settings, v: c_int);
     fn us_nq_settings_set_h3_datagram(s: *mut lsquic_engine_settings, v: c_int);
+    fn us_nq_settings_set_ext_http_prio(s: *mut lsquic_engine_settings, v: c_int);
     fn us_nq_settings_set_send_prst(s: *mut lsquic_engine_settings, v: c_int);
     fn us_nq_settings_set_honor_prst(s: *mut lsquic_engine_settings, v: c_int);
     fn us_nq_settings_set_sreset_burst(s: *mut lsquic_engine_settings, v: c_uint);
     fn us_nq_settings_set_sreset_rate(s: *mut lsquic_engine_settings, v: f64);
     fn us_nq_settings_set_h3_connect_protocol(s: *mut lsquic_engine_settings, v: c_int);
     pub fn us_nq_settings_set_preferred_address(s: *mut lsquic_engine_settings, addr: *const u8);
+    safe fn lsquic_engine_verneg_count(e: &lsquic_engine) -> u64;
     safe fn lsquic_engine_sreset_stats(e: &lsquic_engine, sent: &mut u64, limited: &mut u64);
     fn us_nq_settings_set_max_datagram_frame_size(s: *mut lsquic_engine_settings, v: u16);
     fn us_nq_settings_set_max_h3_header_pairs(s: *mut lsquic_engine_settings, v: u16);
@@ -387,6 +397,7 @@ settings_setters! {
     max_udp_payload_size_rx => us_nq_settings_set_max_udp_payload_size_rx : u16,
     datagrams => us_nq_settings_set_datagrams : c_int,
     h3_datagram => us_nq_settings_set_h3_datagram : c_int,
+    ext_http_prio => us_nq_settings_set_ext_http_prio : c_int,
     send_prst => us_nq_settings_set_send_prst : c_int,
     honor_prst => us_nq_settings_set_honor_prst : c_int,
     sreset_burst => us_nq_settings_set_sreset_burst : c_uint,
@@ -472,6 +483,10 @@ impl EngineCell {
             unsafe { lsquic_engine_cid_in_use(e, cid.as_ptr(), cid.len()) != 0 }
         })
     }
+    /// The Version Negotiation packets that were sent.
+    pub fn verneg_count(&self) -> Option<u64> {
+        Some(lsquic_engine_verneg_count(self.engine()?))
+    }
     /// The stateless resets that were sent, and those that the rate limit held back.
     pub fn sreset_stats(&self) -> Option<(u64, u64)> {
         let engine = self.engine()?;
@@ -489,6 +504,11 @@ impl lsquic_conn {
         // SAFETY: lsquic always points both into the conn, and they are copied at once.
         unsafe { (*local, *peer) }
     }
+    /// A mini conn has those of the ClientHello, once TLS has parsed it.
+    pub fn peer_transport_params(&self) -> Option<NqTransportParams> {
+        let mut out = NqTransportParams::default();
+        (lsquic_conn_transport_params(self, 1, &mut out) == 1).then_some(out)
+    }
 }
 
 impl Deref for MiniConn {
@@ -500,7 +520,7 @@ impl Deref for MiniConn {
 
 impl MiniConn {
     /// Makes the conn skip its TLS handshake and answer with a transport CONNECTION_CLOSE.
-    pub fn refuse(&self, code: c_uint) {
+    pub fn refuse(&self, code: u64) {
         // SAFETY: for a mini conn, lsquic only stores the code and sets flags.
         unsafe { lsquic_conn_abort_error(self, 0, code, None) }
     }
@@ -539,7 +559,7 @@ impl Conn {
         // SAFETY: as in `close`.
         unsafe { lsquic_conn_abort_silent(self) }
     }
-    pub fn abort_error(&self, kind: ErrorKind, code: c_uint, reason: &CStr) {
+    pub fn abort_error(&self, kind: ErrorKind, code: u64, reason: &CStr) {
         let is_app = (kind == ErrorKind::Application) as c_int;
         // SAFETY: as above.
         unsafe { lsquic_conn_abort_error(self, is_app, code, Some(reason.into())) }
@@ -614,10 +634,6 @@ impl Conn {
     pub fn info(&self) -> Option<ConnInfo> {
         let mut out = ConnInfo::default();
         (lsquic_conn_get_info(self, &mut out) == 0).then_some(out)
-    }
-    pub fn peer_transport_params(&self) -> Option<NqTransportParams> {
-        let mut out = NqTransportParams::default();
-        (lsquic_conn_transport_params(self, 1, &mut out) == 1).then_some(out)
     }
 }
 
@@ -745,7 +761,7 @@ impl Stream {
 
 impl HeaderSet {
     /// h3 permits bytes that are not valid UTF-8, so the JS boundary picks the
-    /// encoding (latin1, as node does for HTTP headers).
+    /// encoding (latin1, as node does for HTTP headers). A name ends in `+`, or in `-` if the field is over a limit.
     pub fn pairs(&self) -> Vec<Vec<u8>> {
         let mut len: usize = 0;
         let p = us_nq_hset_pairs(self, &mut len);

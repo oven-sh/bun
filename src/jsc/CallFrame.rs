@@ -86,6 +86,7 @@ impl<'a> ArgumentsSlice<'a> {
         matches!(self.call, CallKind::Async { .. })
     }
 
+    #[inline]
     pub fn eat(&mut self) {
         if self.remaining().is_empty() {
             return;

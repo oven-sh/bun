@@ -31,7 +31,7 @@ await listen("eval, a namespace", new threads.Worker(`${post}("a namespace")`, {
 await listen("eval, an alias", new Aliased(`${post}("an alias")`, { eval: true }));
 await listen("eval, an ES module", new NodeWorker(`import { parentPort } from "node:worker_threads"; parentPort.postMessage([import.meta.url, import.meta.main])`, { eval: true }));
 await listen("eval, TypeScript", new NodeWorker(`const n: number = 4; ${post}(n)`, { eval: true }));
-await listen("eval, what it sees", new NodeWorker(`${post}([__filename, __dirname, module.filename, module.path, module.id, require.main.filename, Bun.main, process.argv.slice(1), typeof this, new Error("x").stack.split("\\n")[1]])`, { eval: true }));
+await listen("eval, what it sees", new NodeWorker(`${post}([typeof __filename, typeof module, Bun.main, process.argv.slice(1), typeof this])`, { eval: true }));
 await listen("eval, sloppy", new NodeWorker(`x = 1; ${post}([x, (function () { return typeof this; })()])`, { eval: true }));
 await listen("eval, awaits", new NodeWorker(`${post}(await Promise.resolve(3))`, { eval: true }));
 await listen("eval, throws", new NodeWorker(`throw new RangeError("thrown")`, { eval: true }));

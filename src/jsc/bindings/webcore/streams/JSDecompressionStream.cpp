@@ -51,7 +51,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDecompressionStreamPrototype_inspectCustom, (JSGlobal
     JSValue thisValue = callFrame->thisValue();
     auto* thisObject = dynamicDowncast<JSDecompressionStream>(thisValue);
     if (!thisObject) [[unlikely]]
-        return Bun::ERR::INVALID_THIS(scope, lexicalGlobalObject, "DecompressionStream"_s);
+        return Bun::ERR::PRIVATE_MEMBER_RECEIVER(scope, lexicalGlobalObject, "#transform"_s);
     JSObject* data = constructEmptyObject(lexicalGlobalObject);
     Bun::putDirectNamed(vm, data, "readable"_s, thisObject->m_readable.get() ? JSValue(thisObject->m_readable.get()) : jsUndefined());
     Bun::putDirectNamed(vm, data, "writable"_s, thisObject->m_writable.get() ? JSValue(thisObject->m_writable.get()) : jsUndefined());
@@ -168,7 +168,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsDecompressionStreamPrototypeGetter_readable, (JSGloba
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = dynamicDowncast<JSDecompressionStream>(JSValue::decode(thisValue));
     if (!stream) [[unlikely]]
-        return Bun::ERR::INVALID_THIS(scope, lexicalGlobalObject, "DecompressionStream"_s);
+        return Bun::ERR::PRIVATE_MEMBER_RECEIVER(scope, lexicalGlobalObject, "#transform"_s);
     return JSValue::encode(stream->m_readable.get());
 }
 
@@ -178,7 +178,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsDecompressionStreamPrototypeGetter_writable, (JSGloba
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* stream = dynamicDowncast<JSDecompressionStream>(JSValue::decode(thisValue));
     if (!stream) [[unlikely]]
-        return Bun::ERR::INVALID_THIS(scope, lexicalGlobalObject, "DecompressionStream"_s);
+        return Bun::ERR::PRIVATE_MEMBER_RECEIVER(scope, lexicalGlobalObject, "#transform"_s);
     return JSValue::encode(stream->m_writable.get());
 }
 

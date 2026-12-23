@@ -110,10 +110,7 @@ if (common.isWindows) {
 }
 
 // https://github.com/nodejs/node/issues/45380
-// Deviation: on Windows bun's process.env is a Proxy (case-insensitive
-// lookups) rather than the POSIX exotic object, and structured clone rejects
-// Proxies with DataCloneError. Tracked as a known Windows-only gap.
-if (!common.isWindows) {
+{
   const env = structuredClone(process.env);
   // deepEqual(), not deepStrictEqual(), because of different prototypes.
   // eslint-disable-next-line no-restricted-properties

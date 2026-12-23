@@ -168,6 +168,15 @@ pub(crate) extern "C" fn Bun__ForceFileSinkToBeSynchronousForProcessObjectStdio(
     }
 }
 
+/// Whether `jsvalue` is a sink that has written all it was given.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__FileSink__isIdle(jsvalue: JSValue) -> bool {
+    jsvalue
+        .as_class_ref::<JSSink>()
+        .and_then(|js_sink| js_sink.with_taken_sink(|sink| !sink.writer.has_pending_data()))
+        .unwrap_or(false)
+}
+
 impl FileSink {
     fn force_sync(&self) {
         self.force_sync.set(true);

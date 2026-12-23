@@ -144,6 +144,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.emit_convert(value, position, cause)
     }
 
+    #[optimize(speed)]
     pub(crate) fn convert_initializer(
         &mut self,
         value: ValueId,

@@ -188,6 +188,7 @@ const values = [
   for (const value of values) {
     const iAmThis = {
       fn(arg) {
+        // eslint-disable-next-line node-core/must-call-assert
         assert.strictEqual(this, iAmThis);
         return Promise.resolve(arg);
       },
@@ -200,6 +201,7 @@ const values = [
 
     const iAmThat = {
       async fn(arg) {
+        // eslint-disable-next-line node-core/must-call-assert
         assert.strictEqual(this, iAmThat);
         return arg;
       },
@@ -223,9 +225,9 @@ const values = [
       assert.strictEqual(Object.getPrototypeOf(err).name, 'Error');
       assert.strictEqual(stdout, '');
       const errLines = stderr.trim().split(/[\r\n]+/);
-      const errLine = errLines.find((l) => /^error/.exec(l));
-      assert.strictEqual(errLine, `error: ${fixture}`);
-      assert.strictEqual(errLines.length, 10);
+      const errLine = errLines.find((l) => /^Error/.exec(l));
+      assert.strictEqual(errLine, `Error: ${fixture}`);
+      assert.strictEqual(errLines.length, 7);
     })
   );
 }
@@ -276,7 +278,7 @@ const values = [
       code: 'ERR_INVALID_ARG_TYPE',
       name: 'TypeError',
       message: 'The last argument must be of type function.' +
-                common.invalidArgTypeHelper(value)
+               common.invalidArgTypeHelper(value)
     });
   });
 }
@@ -289,12 +291,11 @@ const values = [
 
   const cbPromiseFn = callbackify(promiseFn);
 
-  cbPromiseFn(null, (err) => {
-    assert.strictEqual(err.message, 'Promise was rejected with a falsy value');
+  cbPromiseFn(null, common.mustCall((err) => {
+    assert.strictEqual(err.message, 'Promise was rejected with falsy value');
     assert.strictEqual(err.code, 'ERR_FALSY_VALUE_REJECTION');
     assert.strictEqual(err.reason, null);
-    // skipped, bun doesn't hide callbackifyOnRejected from the stack trace
-    // const stack = err.stack.split(/[\r\n]+/);
-    // assert.match(stack[1], /at process\.processTicksAndRejections/);
-  });
+    const stack = err.stack.split(/[\r\n]+/);
+    assert.match(stack[1], /at process\.processTicksAndRejections/);
+  }));
 }

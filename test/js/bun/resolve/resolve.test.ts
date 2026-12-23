@@ -3269,6 +3269,44 @@ test("workers concurrently resolve the same files through a symlinked directory"
   expect(await bunRun(join(String(dir), "entry.cjs"))).toSpawn(String((symlinkCount * fileCount) / 2));
 });
 
+it.concurrent("a null byte in a path of package.json or tsconfig.json names nothing", async () => {
+  using dir = tempDir("resolve-null-byte", {
+    "package.json": JSON.stringify({ imports: { "#imports": "./a\0b/index.js" } }),
+    "tsconfig.json": JSON.stringify({ extends: "./base.json\0b", compilerOptions: { baseUrl: "." } }),
+    "base.json": JSON.stringify({ compilerOptions: { paths: { extends: ["./a/index.js"] } } }),
+    "paths/tsconfig.json": JSON.stringify({ compilerOptions: { paths: { paths: ["../a\0b"] } } }),
+    "paths/index.js": `module.exports = require.resolve("paths");`,
+    "a/index.js": "",
+    "node_modules/main/package.json": JSON.stringify({ main: "./a\0b" }),
+    "node_modules/main/a/index.js": "",
+    "node_modules/main/index.js": "",
+    "node_modules/esm/package.json": JSON.stringify({ module: "./a\0b/index.js" }),
+    "node_modules/esm/a/index.js": "",
+    "node_modules/exports/package.json": JSON.stringify({ exports: "./a\0b/index.js" }),
+    "node_modules/exports/a/index.js": "",
+    "index.js": `for (const name of ["main", "esm", "exports", "#imports", "extends", "./paths"]) {
+      try {
+        require(name);
+        console.log(require("node:path").relative(__dirname, require.resolve(name)).replaceAll("\\\\", "/"));
+      } catch (error) {
+        console.log(error.code);
+      }
+    }
+    Bun.build({ entrypoints: ["./a/index.js"], tsconfig: "./base.json\\0b", throw: false }).then(
+      ({ logs }) => console.log(logs[0].message.split('"')[0].trim()),
+    );`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "index.js"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout.trim().split("\n")).toEqual([
+    "node_modules/main/index.js",
+    ...Array(5).fill("MODULE_NOT_FOUND"),
+    "Cannot find tsconfig file",
+  ]);
+  expect(stderr).toBe("");
+  expect(exitCode).toBe(0);
+});
+
 test("workers import the files that each of them has just written to the same folder", async () => {
   // The listing of a small folder is read quickly, so the lookups of the workers overlap more often.
   const folderCount = isDebug || isASAN ? 2 : 20;
@@ -3434,6 +3472,14 @@ describe.concurrent("after a failed lookup", () => {
         `(Array.from({ length: ${isASAN || isDebug ? 20 : 200} }, () => find(() => resolve("a"))), resolve("a"))`,
       ],
       [
+        "a package.json that is cut off",
+        () => ({
+          "node_modules/dates/package.json": JSON.stringify(rows(i => [`${i}`, Array(8).fill({})])).slice(0, -1),
+        }),
+        "",
+        `require("dates")`,
+      ],
+      [
         "a large package.json",
         () => ({
           "node_modules/dates/package.json": JSON.stringify({
@@ -3471,10 +3517,18 @@ describe.concurrent("after a failed lookup", () => {
     // It was 14 MB or more in each case.
     const limit = isASAN || isDebug ? 5 : 4;
 
+    const codes: Record<string, string> = {
+      "a subpath import": "PACKAGE_IMPORT_NOT_DEFINED",
+      "a large package.json": "PACKAGE_PATH_NOT_EXPORTED",
+      // test/aot/runner-suites runs this compiled, and an executable does not report a malformed package.json.
+      "a package.json that is cut off": process.env.AOT_CHILDREN_STARTED
+        ? "MODULE_NOT_FOUND"
+        : "INVALID_PACKAGE_CONFIG",
+    };
     for (const [name, files, setup, lookup, runs = true] of cases) {
       test.skipIf(!runs)(name, async () => {
         const { growth, found } = await measure(files(), setup, lookup);
-        expect(found).toEqual(["MODULE_NOT_FOUND"]);
+        expect(found).toEqual([codes[name] ?? "MODULE_NOT_FOUND"]);
         expect(growth).toBeLessThan(limit);
       });
     }
@@ -3754,7 +3808,10 @@ describe.concurrent("after a failed lookup", () => {
               show(() => ${resolve});
               write("node_modules/it/new.js");
               show(() => ${resolve});`,
-            expected: [missing, missing, "node_modules/it/a.js"],
+            expected: [
+              ...Array(2).fill(resolve.startsWith("Bun.") ? missing : "PACKAGE_PATH_NOT_EXPORTED"),
+              "node_modules/it/a.js",
+            ],
           },
         ]),
       ),

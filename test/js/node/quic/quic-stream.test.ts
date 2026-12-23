@@ -1,7 +1,7 @@
 // `destroy()` after the app committed AND ended a response (which, under
 // `onwanttrailers`, records `trailers_pending` rather than `fin_pending`)
 // must deliver it with a FIN, never retract it with a RESET_STREAM.
-import { describe, expect, test } from "bun:test";
+import { describe, expect, onTestFinished, test } from "bun:test";
 import { bunEnv, bunExe, expectRssDeltaBelow, runCommandMaxRSS, tempDir, withoutAsanQuarantine } from "harness";
 import { createPrivateKey } from "node:crypto";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
@@ -10,7 +10,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { connect, listen, QuicEndpoint, type SessionOptions } from "node:quic";
 import { Worker } from "node:worker_threads";
-import { frames, tamperingRelay } from "./tampering-relay";
+import { encodeFrames, frames, padding, requestFields, tamperingRelay, type Frame } from "./tampering-relay";
 
 const keysDir = join(import.meta.dir, "..", "test", "fixtures", "keys");
 const key = createPrivateKey(readFileSync(join(keysDir, "agent1-key.pem")));
@@ -69,7 +69,7 @@ describe("QuicStream.destroy after the app ended the send side", () => {
     client.close();
     expect(readError).toBeUndefined();
     expect(chunks).toBeGreaterThan(0);
-    expect(await gotHeaders.promise).toBe("200");
+    expect(await gotHeaders.promise).toBe(200);
   });
 });
 
@@ -243,9 +243,9 @@ describe("HTTP/3 header encoding", () => {
     };
 
     expect({ under: await exchange(70_000), over: await exchange(application.maxHeaderLength) }).toEqual({
-      under: { request: "intact", status: "200", response: "intact" },
+      under: { request: "intact", status: 200, response: "intact" },
       // As in Node, the receiver drops the field that goes over the limit.
-      over: { request: undefined, status: "200", response: undefined },
+      over: { request: undefined, status: 200, response: undefined },
     });
     client.close();
   });
@@ -300,7 +300,7 @@ describe("HTTP/3 header encoding", () => {
         answered.resolve(received[":status"]);
       },
     });
-    expect(await answered.promise).toBe("200");
+    expect(await answered.promise).toBe(200);
     client.close();
   });
 });
@@ -340,8 +340,8 @@ describe("HTTP/3 header callbacks without onheaders", () => {
     },
   });
   const everyBlock = ["info", "headers", "trailers"];
-  const withTrailers = { onheaders: 0, trailers: TRAILERS, status: "200", published: everyBlock };
-  const withInfo = { onheaders: 0, info: "103", published: everyBlock };
+  const withTrailers = { onheaders: 0, trailers: TRAILERS, status: 200, published: everyBlock };
+  const withInfo = { onheaders: 0, info: 103, published: everyBlock };
   const rows: [name: string, register: Register, expected: Seen & { published: string[] }][] = [
     ["ontrailers as an option", seen => ({ options: { ontrailers: callbacks(seen).ontrailers } }), withTrailers],
     [
@@ -358,7 +358,7 @@ describe("HTTP/3 header callbacks without onheaders", () => {
     [
       "onheaders cleared, ontrailers and oninfo kept",
       seen => ({ options: callbacks(seen), afterCreate: stream => void (stream.onheaders = undefined) }),
-      { ...withTrailers, info: "103" },
+      { ...withTrailers, info: 103 },
     ],
     [
       "ontrailers and oninfo cleared",
@@ -593,7 +593,7 @@ describe("HTTP/3 header blocks that follow another header block", () => {
     expect({ sent, closed, status, requestTrailers: { ...requestTrailers } }).toEqual({
       sent: [true, true, false, false],
       closed: "without an error",
-      status: "200",
+      status: 200,
       requestTrailers: { "x-checksum": "abc123" },
     });
   });
@@ -774,7 +774,7 @@ describe("HTTP/3 header blocks with no field lines", () => {
       client.close();
     }
   }
-  const second = ['headers {":status":"204"}', "end "];
+  const second = ['headers {":status":204}', "end "];
 
   // sendHeaders({}) still writes the block.
   test("a received block is delivered as empty trailers", async () => {
@@ -782,7 +782,7 @@ describe("HTTP/3 header blocks with no field lines", () => {
       stream.sendHeaders({ ":status": "200" });
       stream.sendHeaders({}, { terminal: true });
     });
-    expect(result).toEqual({ first: ['headers {":status":"200"}', "trailers {}", "end "], second });
+    expect(result).toEqual({ first: ['headers {":status":200}', "trailers {}", "end "], second });
   });
 
   test("sendTrailers({}) only sends the FIN, and sendInformationalHeaders({}) sends nothing", async () => {
@@ -800,7 +800,7 @@ describe("HTTP/3 header blocks with no field lines", () => {
     );
     expect({ sent, ...result }).toEqual({
       sent: [true, true],
-      first: ['headers {":status":"200"}', "end hello"],
+      first: ['headers {":status":200}', "end hello"],
       second,
     });
   });
@@ -878,8 +878,8 @@ describe("received HTTP/3 fields with CR or LF", () => {
     expect(seen).toEqual({
       request: { ...request, "x-ok": "request" },
       requestTrailers: { "x-ok": "request trailers" },
-      info: { ":status": "103", "x-ok": "info" },
-      response: { ":status": "200", "x-ok": "response" },
+      info: { ":status": 103, "x-ok": "info" },
+      response: { ":status": 200, "x-ok": "response" },
       responseTrailers: {},
       body: "body",
     });
@@ -1490,7 +1490,7 @@ describe("stream flow control", () => {
       expect(rows).toEqual(windows.map((_, i) => (i >= first && i < first + 3 ? expectedIfTheyWaited : expected)));
       expect(first).toBeWithin(1, windows.length - 2);
     }
-    const whole = { bytes: bodySize, trailers: "abc123", again: "204" };
+    const whole = { bytes: bodySize, trailers: "abc123", again: 204 };
 
     test("are sent when the credit arrives", async () => {
       await expectEveryRow("finish", whole);
@@ -1501,7 +1501,7 @@ describe("stream flow control", () => {
     }, 30_000);
 
     test("make destroy() reset the stream", async () => {
-      await expectEveryRow("destroy", whole, { failed: "ERR_QUIC_STREAM_RESET", again: "204" });
+      await expectEveryRow("destroy", whole, { failed: "ERR_QUIC_STREAM_ABORTED", again: 204 });
     }, 30_000);
 
     // The request is still open, so only the server's close ends the connection before it idles out.
@@ -1719,7 +1719,158 @@ describe("a unidirectional stream the peer opened", () => {
   });
 });
 
+describe("a malformed HTTP/3 message", () => {
+  async function serve(options?: object) {
+    const body = Promise.withResolvers<string>();
+    const server = await listen(
+      (session: any) => {
+        session.closed.catch(() => {});
+        session.onstream = (stream: any) => {
+          stream.closed.catch(() => {});
+          Array.fromAsync<Uint8Array[]>(stream).then(
+            batches => body.resolve(Buffer.concat(batches.flat()).toString()),
+            error => body.resolve(error.code),
+          );
+        };
+      },
+      { sni: { "*": { keys: [key], certs: [cert] } }, ...options },
+    );
+    onTestFinished(() => void server.destroy());
+    return { server, body: body.promise };
+  }
+  const dial = async (port: number, options?: object) => {
+    const endpoint = new QuicEndpoint();
+    // It destroys its sessions too.
+    onTestFinished(() => void endpoint.destroy());
+    const client = await connect(`127.0.0.1:${port}`, {
+      endpoint,
+      verifyPeer: "manual",
+      ...options,
+    } as SessionOptions);
+    client.closed.catch(() => {});
+    await client.opened;
+    return client;
+  };
+
+  const request = requestFields;
+  const [method, scheme, path, authority] = request;
+  const status = [":status", "200"];
+  const reset = "ERR_QUIC_STREAM_RESET";
+  const aborted = "ERR_QUIC_TRANSPORT_ERROR";
+  const longPath = (length: number) => [":path", Buffer.alloc(length, "/a").toString()];
+  const longHost = ["host", Buffer.alloc(100, "a").toString()];
+  const smallLimit = { application: { maxHeaderLength: 100 } };
+  test.each([
+    ["nothing wrong", "abc", [[...request, ["te", "trailers"]], "data", [["x", "y"]]]],
+    ["a name that is no token, which is left out", "abc", [[...request, ["x y", "1"]], "data"]],
+    ["transfer-encoding", reset, [[...request, ["transfer-encoding", "chunked"]], "data"]],
+    ["connection", reset, [[...request, ["connection", "close"]], "data"]],
+    ["te: gzip", reset, [[...request, ["te", "gzip"]], "data"]],
+    ["a name in upper case", reset, [[...request, ["X", "1"]], "data"]],
+    ["two paths", reset, [[...request, [":path", "/other"]], "data"]],
+    ["a late pseudo-header", reset, [[method, scheme, path, ["x", "1"], authority], "data"]],
+    ["an unknown pseudo-header", reset, [[...request, [":x", "1"]], "data"]],
+    [":protocol that was not enabled", reset, [[[":method", "CONNECT"], [":protocol", "x"], scheme, path, authority]]],
+    ["a space in the method", reset, [[[":method", "GET / x"], scheme, path, authority]]],
+    ["a space in the path", reset, [[method, scheme, [":path", "/ HTTP/1.1"], authority]]],
+    ["a path without a slash", reset, [[method, scheme, [":path", "@evil/"], authority]]],
+    ["user information", reset, [[method, scheme, path, [":authority", "u@b"]]]],
+    ["a line feed in a value, which is left out", "abc", [[...request, ["x", "1\r\ny: 2"]], "data"]],
+    ["two lengths", reset, [[...request, ["content-length", "3"], ["content-length", "3"]], "data"]],
+    [
+      "another length in the trailers",
+      reset,
+      [[...request, ["content-length", "9"]], "data", [["content-length", "3"]]],
+    ],
+    ["a space before its length", aborted, [[...request, ["content-length", " 3"]], "data"]],
+    [
+      "a space before the length in the trailers",
+      aborted,
+      [[...request, ["content-length", "9"]], "data", [["content-length", " 3"]]],
+    ],
+    ["a second host in the trailers", reset, [[...request, ["host", "a"]], "data", [["host", "b"]]]],
+    ["more fields than maxHeaderPairs", "abc", [[...request, ...padding(130), ["x", "y"]], "data"]],
+    ["connection after maxHeaderPairs", reset, [[...request, ...padding(130), ["connection", "close"]], "data"]],
+    ["a second path after maxHeaderPairs", reset, [[...request, ...padding(130), path], "data"]],
+    ["a path that fits maxHeaderLength", "abc", [[method, scheme, authority, longPath(61)], "data"], smallLimit],
+    ["a path over maxHeaderLength", reset, [[method, scheme, authority, longPath(62)], "data"], smallLimit],
+    ["only a host over maxHeaderLength", reset, [[method, scheme, path, longHost], "data"], smallLimit],
+    ["an authority and a host over maxHeaderLength", "abc", [[...request, longHost], "data"], smallLimit],
+    ["two trailer sections", aborted, [request, "data", [["x", "y"]], [["x", "z"]]]],
+    ["no path", reset, [[method, scheme, authority]]],
+    ["a pseudo-header in the trailers", reset, [request, "data", [path]]],
+    ["data after the trailers", reset, [request, [["x", "y"]], "data"]],
+  ] as [string, string, Frame[], object?][])(
+    "a request with %s reads as %j",
+    async (_, expected, parts, options = {}) => {
+      const { server, body } = await serve(options);
+      using relay = await tamperingRelay(server.address!.port);
+      const client = await dial(relay.port, { keylog: true, onkeylog: relay.keylog });
+      relay.sendStream("server", 0, encodeFrames(parts));
+      expect(await body).toBe(expected);
+    },
+  );
+
+  test.each([
+    ["nothing wrong", "abc", [[status], "data"]],
+    ["no status", reset, [[["x", "1"]], "data"]],
+    ["a status that is no number", reset, [[[":status", "2x0"]], "data"]],
+    ["transfer-encoding", reset, [[status, ["transfer-encoding", "chunked"]], "data"]],
+    ["a pseudo-header of a request", reset, [[status, path], "data"]],
+    ["another length in the trailers", reset, [[status, ["content-length", "9"]], "data", [["content-length", "3"]]]],
+  ] as [string, string, Frame[]][])("a response with %s reads as %j", async (_, expected, parts) => {
+    const { server, body } = await serve();
+    using relay = await tamperingRelay(server.address!.port);
+    const client = await dial(relay.port, { keylog: true, onkeylog: relay.keylog });
+    const stream = await client.createBidirectionalStream({ headers: Object.fromEntries(request) });
+    stream.closed.catch(() => {});
+    await body;
+    relay.sendStream("client", 0, encodeFrames(parts));
+    const received = await Array.fromAsync<Uint8Array[]>(stream as any).then(
+      batches => Buffer.concat(batches.flat()).toString(),
+      error => error.code,
+    );
+    expect(received).toBe(expected);
+  });
+});
+
+test.each([
+  ["is cut", (list: string) => list.slice(0, 200)],
+  ["starts with a byte order mark", (list: string) => "\ufeff" + list],
+])("a crl whose second list %s is refused", async (_, damage) => {
+  const [first, second] = ["ca2-crl.pem", "ca2-crl-agent3.pem"].map(name => readFileSync(join(keysDir, name), "utf8"));
+  await using endpoint = new QuicEndpoint();
+  const options = { endpoint, alpn: "quic-test", crl: Buffer.from(first + damage(second)) } as SessionOptions;
+  await expect(connect("127.0.0.1:1", options)).rejects.toThrow("Invalid CRL");
+});
+
 describe("verifyClient", () => {
+  test("the handshake of a client without a certificate fails, so it gets no ticket", async () => {
+    const serverOpened = Promise.withResolvers<string>();
+    await using server = await listen(
+      (serverSession: any) => {
+        serverSession.onerror = () => {};
+        serverSession.closed.catch(() => {});
+        serverSession.opened.then(
+          () => serverOpened.resolve("opened"),
+          () => serverOpened.resolve("refused"),
+        );
+      },
+      { sni: { "*": { keys: [key], certs: [cert] } }, alpn: ["quic-test"], verifyClient: true },
+    );
+    let tickets = 0;
+    const client = await connect(server.address!, {
+      alpn: "quic-test",
+      servername: "localhost",
+      verifyPeer: "manual",
+      onsessionticket: () => void tickets++,
+      onerror() {},
+    } as SessionOptions);
+    client.opened.catch(() => {});
+    await client.closed.catch(() => {});
+    expect({ server: await serverOpened.promise, tickets }).toEqual({ server: "refused", tickets: 0 });
+  });
+
   test("a server requiring a client certificate never surfaces streams from a client that presented none", async () => {
     let announcedStreams = 0;
     const serverClosed = Promise.withResolvers<any>();
@@ -2016,7 +2167,7 @@ describe("a stream that's still open when its connection closes", () => {
 
     expect({ first: first.done, read: await read, streamClosed: await streamClosed }).toEqual({
       first: false,
-      read: "rejected ERR_QUIC_STREAM_RESET",
+      read: "rejected ERR_QUIC_STREAM_ABORTED",
       streamClosed: "rejected ERR_QUIC_APPLICATION_ERROR 2",
     });
   });
@@ -2258,7 +2409,7 @@ describe("a response after sendHeaders() returned false", () => {
         stream.sendHeaders({ ":status": "500" }, { terminal: true });
         return sent;
       }),
-    ).toEqual({ sent: false, status: "500", client: "closed", server: "closed" });
+    ).toEqual({ sent: false, status: 500, client: "closed", server: "closed" });
   });
 
   test("a body written before sendHeaders() follows the header block", async () => {
@@ -2269,7 +2420,7 @@ describe("a response after sendHeaders() returned false", () => {
         for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
         return stream.sendHeaders({ ":status": "200" });
       }),
-    ).toEqual({ sent: true, status: "200", client: "closed", server: "closed" });
+    ).toEqual({ sent: true, status: 200, client: "closed", server: "closed" });
   });
 });
 
@@ -2328,7 +2479,7 @@ test("a malformed request in the handshake's last flight closes only that connec
     onheaders: (headers: Record<string, any>) => answered.resolve(headers[":status"]),
   });
   stream.closed.catch(() => {});
-  expect(await answered.promise).toBe("200");
+  expect(await answered.promise).toBe(200);
   client.close();
   await Promise.all(sessions);
   expect(events).toEqual([["handshake", "h3", "localhost"], "stream", "error"]);
@@ -2647,7 +2798,7 @@ describe.concurrent("a queued body", () => {
     const client = await connect(server.address!, { alpn: "wrap-test", verifyPeer: "manual" } as SessionOptions);
     client.closed.catch(() => {});
     await client.opened;
-    const stream = await client.createBidirectionalStream({ highWaterMark: chunks[0].length });
+    const stream = await client.createBidirectionalStream({ budget: chunks[0].length });
     stream.closed.catch(() => {});
     stream.setBody(
       (async function* () {
@@ -3033,7 +3184,7 @@ describe("QuicStream.onstopsending", () => {
       expect(sameStream).toBe(true);
       expect(error).toMatchObject({ code: "ERR_QUIC_APPLICATION_ERROR", errorCode: 42n });
       // Node's writer fails with the same error.
-      expect(stream.writer.desiredSize).toBeNull();
+      expect(stream.writer.canWrite).toBeNull();
       await expect(stream.writer.write(Uint8Array.of(2))).rejects.toBe(error);
     } finally {
       client.close();
@@ -3045,9 +3196,9 @@ describe("QuicStream.onstopsending", () => {
     await using server = await listen(async serverSession => {
       serverSession.onstream = (stream: any) => {
         stream.closed.catch(() => {});
-        const before = stream.writer.desiredSize;
+        const before = stream.writer.canWrite;
         stream.onstopsending = (error: any) => {
-          stopped.resolve({ before, error, after: stream.writer.desiredSize });
+          stopped.resolve({ before, error, after: stream.writer.canWrite });
         };
       };
       await serverSession.closed.catch(() => {});
@@ -3061,7 +3212,7 @@ describe("QuicStream.onstopsending", () => {
       stream.stopSending(11n);
 
       const { before, error, after } = await stopped.promise;
-      expect(before).toBeGreaterThan(0);
+      expect(before).toBe(true);
       expect(error).toMatchObject({ code: "ERR_QUIC_APPLICATION_ERROR", errorCode: 11n });
       expect(after).toBeNull();
     } finally {

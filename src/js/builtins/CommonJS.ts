@@ -21,14 +21,24 @@ export function require(this: JSCommonJSModule, _id: string) {
 // Like Node, `this` is only used as the parent module and can be any value, even null.
 $overriddenName = "require";
 $visibility = "Private";
-export function overridableRequire(this: JSCommonJSModule, originalId: string, options?: { paths?: string[] }) {
+export function overridableRequire(
+  this: JSCommonJSModule,
+  originalId: string,
+  options?: { paths?: string[]; $filename?: string | null },
+) {
   // Set while the `module.require` tracing channel has subscribers. It calls this function again, with itself as the third argument.
   const trace = $requireMap.$traceRequire;
   if (trace !== undefined && $argument(2) !== trace) return trace(this, originalId, options);
 
+  // Set by mock.module() of node:test. The exports come in an array, as they may be undefined.
+  const mocked = $requireMap.$requireMock?.(originalId, this);
+  if (mocked !== undefined) return mocked[0];
+
   // `filename` can be a user getter, so read it once, before the module is added to the require map.
   const parentFilename = this?.filename;
   const id = $resolveSync(originalId, parentFilename, false, false, options ? options.paths : undefined, this, options);
+  // Module._load() asks for it.
+  if (options?.$filename === null) $putByIdDirectPrivate(options as { $filename: unknown }, "filename", id);
   // The global require cache, or the one of the Bun.ModuleGraph this module belongs to.
   const requireMap: RequireMap = this?.$requireMap || $requireMap;
   if (id.startsWith("node:")) {

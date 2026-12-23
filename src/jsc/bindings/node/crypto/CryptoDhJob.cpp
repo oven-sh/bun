@@ -16,6 +16,15 @@ void DhJobCtx::runTask(JSGlobalObject* globalObject)
     ncrypto::ClearErrorOnReturn clearErrorOnReturn;
 
     m_result = DHPointer::stateless(m_privateKey->asymmetricKey, m_publicKey->asymmetricKey);
+    if (!m_result)
+        m_opensslError = ERR_get_error();
+}
+
+JSValue DhJobCtx::createFailure(JSGlobalObject* globalObject, ThrowScope& scope) const
+{
+    if (m_opensslError)
+        return createCryptoError(globalObject, scope, m_opensslError, nullptr);
+    return createError(globalObject, ErrorCode::ERR_CRYPTO_OPERATION_FAILED, "Deriving bits failed"_s);
 }
 
 JSCallbackArgs DhJobCtx::runFromJS(JSGlobalObject* lexicalGlobalObject)
@@ -24,8 +33,7 @@ JSCallbackArgs DhJobCtx::runFromJS(JSGlobalObject* lexicalGlobalObject)
     ThrowScope scope = DECLARE_THROW_SCOPE(vm);
 
     if (!m_result) {
-        // Same message as the synchronous path so callers observe identical errors either way.
-        JSObject* err = createError(lexicalGlobalObject, ErrorCode::ERR_CRYPTO_OPERATION_FAILED, "diffieHellman operation failed"_s);
+        JSValue err = createFailure(lexicalGlobalObject, scope);
         RETURN_IF_EXCEPTION(scope, {});
         return { err };
     }
@@ -129,14 +137,16 @@ JSC_DEFINE_HOST_FUNCTION(jsDiffieHellman, (JSGlobalObject * lexicalGlobalObject,
     RETURN_IF_EXCEPTION(scope, {});
 
     if (!callbackValue.isUndefined()) {
-        NodeCryptoJob::schedule<DhJobCtx>(lexicalGlobalObject, callbackValue, WTF::move(*ctx));
+        NodeCryptoJob::schedule<DhJobCtx>(lexicalGlobalObject, AsyncHooksEvent::DeriveBitsRequest, callbackValue, WTF::move(*ctx));
         return JSValue::encode(jsUndefined());
     }
 
     ctx->runTask(lexicalGlobalObject);
 
     if (!ctx->m_result) {
-        return ERR::CRYPTO_OPERATION_FAILED(scope, lexicalGlobalObject, "diffieHellman operation failed"_s);
+        JSValue err = ctx->createFailure(lexicalGlobalObject, scope);
+        RETURN_IF_EXCEPTION(scope, {});
+        return throwVMError(lexicalGlobalObject, scope, err);
     }
 
     RELEASE_AND_RETURN(scope, JSValue::encode(WebCore::createBuffer(lexicalGlobalObject, ctx->m_result.span())));

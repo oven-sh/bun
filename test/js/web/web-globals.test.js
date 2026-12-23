@@ -315,14 +315,17 @@ test("MessageEvent", () => {
   expect(called).toBe(true);
 });
 
-test.each([Event, CustomEvent, ErrorEvent, CloseEvent, MessageEvent].map(C => [C.name, C]))(
-  "new %s() without a type throws ERR_MISSING_ARGS",
-  (_, C) => {
-    expect(() => new C()).toThrow(
-      expect.objectContaining({ name: "TypeError", code: "ERR_MISSING_ARGS", message: "Not enough arguments" }),
-    );
-  },
-);
+test.each([
+  ["Event", 'The "type" argument must be specified'],
+  ["CustomEvent", 'The "type" argument must be specified'],
+  ["ErrorEvent", "Not enough arguments"],
+  ["CloseEvent", "Not enough arguments"],
+  ["MessageEvent", "Not enough arguments"],
+])("new %s() without a type throws ERR_MISSING_ARGS", (name, message) => {
+  expect(() => new globalThis[name]()).toThrow(
+    expect.objectContaining({ name: "TypeError", code: "ERR_MISSING_ARGS", message }),
+  );
+});
 
 it("crypto.getRandomValues", () => {
   var foo = new Uint8Array(32);
@@ -441,6 +444,10 @@ it("URL.prototype.origin", () => {
   expect(hostname).toBe("html.spec.whatwg.org");
   expect(host).toBe("html.spec.whatwg.org");
   expect(origin).toBe("https://html.spec.whatwg.org");
+});
+
+test("navigator has neither language nor languages", () => {
+  expect([navigator.language, navigator.languages]).toEqual([undefined, undefined]);
 });
 
 test("navigator", () => {
@@ -846,12 +853,27 @@ test.concurrent("a handleEvent that is not callable is reported, not an error th
   expect(await proc.exited).toBe(0);
 });
 
-test.concurrent("a timeout of node:vm in the handler of what a listener throws ends the script", async () => {
+test.concurrent("a timeout of node:vm in the handler of what an observer throws ends the script", async () => {
   const result = await runWithVmTimeout(
     `process.on("uncaughtException", () => {
        console.log("handler");
        hang();
      });
+     const observer = new PerformanceObserver(() => {
+       throw new Error("thrown");
+     });
+     performance.mark("a");
+     withTimeout(() => {
+       observer.observe({ type: "mark", buffered: true });
+       console.log("after");
+     });`,
+  );
+  expect(result).toEqual({ stdout: "handler\nERR_SCRIPT_EXECUTION_TIMEOUT\n", exitCode: 0 });
+});
+
+test.concurrent("the handler of what a listener throws runs after the script that dispatched", async () => {
+  const result = await runWithVmTimeout(
+    `process.on("uncaughtException", () => console.log("handler"));
      const target = new EventTarget();
      target.addEventListener("a", () => {
        throw new Error("thrown");
@@ -859,7 +881,16 @@ test.concurrent("a timeout of node:vm in the handler of what a listener throws e
      withTimeout(() => {
        target.dispatchEvent(new Event("a"));
        console.log("after");
-     });`,
+     });
+     console.log("returned");`,
   );
-  expect(result).toEqual({ stdout: "handler\nERR_SCRIPT_EXECUTION_TIMEOUT\n", exitCode: 0 });
+  expect(result).toEqual({ stdout: "after\nreturned\nhandler\n", exitCode: 0 });
+});
+
+test("events.listenerCount() counts the listeners of the global object", () => {
+  const listener = () => {};
+  addEventListener("counted", listener);
+  const count = require("node:events").listenerCount(globalThis, "counted");
+  removeEventListener("counted", listener);
+  expect(count).toBe(1);
 });

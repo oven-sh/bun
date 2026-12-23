@@ -2,8 +2,10 @@
 
 use core::cell::Cell;
 
+use super::performance::Performance;
 use crate::bindgen::{JsHeap, JsLocal, JsPayload as _, JsStructure, JsWrapper, Result, to_js};
-use crate::generated_bindgen::event::{EventInit, EventName, js_Event as js};
+use crate::generated_bindgen::event::{EventInit, EventName, js_CustomEvent, js_Event as js};
+use crate::generated_bindgen::message_port::js_MessageEvent;
 use crate::{JSArray, JSAtomString, JSObject};
 
 bitflags::bitflags! {
@@ -18,6 +20,10 @@ bitflags::bitflags! {
         const IMMEDIATE_PROPAGATION_STOPPED = 1 << 6;
         const IN_PASSIVE_LISTENER = 1 << 7;
         const BEING_DISPATCHED = 1 << 8;
+        /// `emit()` of `NodeEventTarget` has made it of a value.
+        const EMITTED = 1 << 9;
+        /// That value is `undefined`, of which the constructor has made `null`.
+        const EMITTED_UNDEFINED = 1 << 10;
     }
 }
 
@@ -26,27 +32,31 @@ const AT_TARGET: u16 = 2;
 
 pub struct Event {
     flags: Cell<Flags>,
+    time_stamp: f64,
 }
 
 pub(crate) type EventType<'a> = JsLocal<'a, JSAtomString>;
 
 impl Event {
+    fn new(flags: Flags) -> Self {
+        Self {
+            flags: Cell::new(flags),
+            time_stamp: Performance::now(),
+        }
+    }
+
     /// For one that script creates.
     pub(super) fn untrusted(bubbles: bool, cancelable: bool, composed: bool) -> Self {
         let mut flags = Flags::empty();
         flags.set(Flags::BUBBLES, bubbles);
         flags.set(Flags::CANCELABLE, cancelable);
         flags.set(Flags::COMPOSED, composed);
-        Self {
-            flags: Cell::new(flags),
-        }
+        Self::new(flags)
     }
 
     /// For one that native code fires.
     pub(super) fn trusted() -> Self {
-        Self {
-            flags: Cell::new(Flags::TRUSTED),
-        }
+        Self::new(Flags::TRUSTED)
     }
 
     /// One that native code fires.
@@ -79,6 +89,10 @@ impl Event {
         js::current_target(this, heap).unwrap_or(JsLocal::NULL)
     }
 
+    pub(super) fn make_cancelable(&self) {
+        self.set(Flags::CANCELABLE, true);
+    }
+
     pub(super) fn is_being_dispatched(&self) -> bool {
         self.has(Flags::BEING_DISPATCHED)
     }
@@ -93,6 +107,28 @@ impl Event {
 
     pub(super) fn set_in_passive_listener(&self, value: bool) {
         self.set(Flags::IN_PASSIVE_LISTENER, value);
+    }
+
+    /// `None` once the dispatch is over.
+    pub(super) fn set_emitted(&self, value: Option<JsLocal<'_>>) {
+        self.set(Flags::EMITTED, value.is_some());
+        let is_undefined = value.is_some_and(JsLocal::is_undefined);
+        self.set(Flags::EMITTED_UNDEFINED, is_undefined);
+    }
+
+    /// What a listener gets that `on()` of `NodeEventTarget` has added.
+    pub(super) fn node_value<'a>(this: JsWrapper<'a, Self>, heap: &JsHeap<'a>) -> JsLocal<'a> {
+        let state = this.payload_guard();
+        let value = if state.has(Flags::EMITTED_UNDEFINED) {
+            Some(JsLocal::UNDEFINED)
+        } else if !state.has(Flags::TRUSTED | Flags::EMITTED) {
+            None
+        } else if let Some(message) = this.downcast() {
+            js_MessageEvent::data(message, heap)
+        } else {
+            (this.downcast()).and_then(|it| js_CustomEvent::detail(it, heap))
+        };
+        value.unwrap_or_else(|| this.as_value().as_value())
     }
 
     pub(super) fn begin_dispatch<'a>(
@@ -161,7 +197,7 @@ impl Event {
     }
 
     pub(crate) fn get_time_stamp(&self) -> f64 {
-        0.0
+        self.time_stamp
     }
 
     pub(crate) fn get_return_value(&self) -> bool {

@@ -22,15 +22,13 @@
 "use strict";
 
 const { isPromise, isRegExp } = require("node:util/types");
-const { innerOk } = require("internal/assert/utils");
+const { innerOk, innerFail } = require("internal/assert/utils");
 const { validateFunction, validateOneOf } = require("internal/validators");
 
 const ArrayPrototypeIndexOf = Array.prototype.indexOf;
 const ArrayPrototypeJoin = Array.prototype.join;
 const ArrayPrototypePush = Array.prototype.push;
 const ArrayPrototypeSlice = Array.prototype.slice;
-// node's kPartial comparison, fully native (NodeUtilTypesModule.cpp).
-const nodePartialDeepStrictEqual = $newCppFunction("NodeUtilTypesModule.cpp", "jsFunctionPartialDeepStrictEqual", 2);
 const NumberIsNaN = Number.isNaN;
 const ObjectAssign = Object.assign;
 const ObjectDefineProperty = Object.defineProperty;
@@ -47,11 +45,7 @@ type nodeAssert = typeof import("node:assert");
 
 const kOptions = Symbol("options");
 
-const { isDeepStrictEqual } = require("internal/util/comparisons");
-
-function isDeepEqual(a, b) {
-  return Bun.deepEquals(a, b, false);
-}
+const { isDeepEqual, isDeepStrictEqual, isPartialStrictEqual } = require("internal/util/comparisons");
 
 var _inspect: $BunModules["internal/util/inspect"]["inspect"] | undefined;
 function lazyInspect() {
@@ -67,8 +61,6 @@ function loadAssertionError() {
     AssertionError = require("internal/assert/assertion_error");
   }
 }
-
-let warned = false;
 
 // The assert module provides functions that throw
 // AssertionError's when particular conditions are not met. The
@@ -122,12 +114,12 @@ function Assert(options) {
 
 // Functions compiled as builtins have no automatic `.prototype`; assign one
 // explicitly (same pattern as EventEmitter in node/events.ts).
-type Assertion = (actual: unknown, expected: unknown, message?: string | Error) => void;
-type Matcher = (string: unknown, regexp: RegExp, message?: string | Error) => void;
+type Assertion = (actual: unknown, expected: unknown, ...message: unknown[]) => void;
+type Matcher = (string: unknown, regexp: RegExp, ...message: unknown[]) => void;
 
 interface AssertPrototype {
   fail: typeof fail;
-  ok(...args: [value?: unknown, message?: unknown]): void;
+  ok(...args: unknown[]): void;
   equal: Assertion;
   notEqual: Assertion;
   deepEqual: Assertion;
@@ -168,59 +160,17 @@ ObjectDefineProperty(Assert.prototype, "constructor", {
 // (this?.[kOptions]) so that methods destructured from an Assert instance
 // (losing their `this`) fall back to default behavior.
 
-function innerFail(obj) {
-  const objMessage = obj.message;
-  if (objMessage instanceof Error) throw objMessage;
+function fail(message?: string | Error): never {
+  if (Error.isError(message) || (message as unknown) instanceof Error) throw message;
 
+  const internalMessage = message === undefined;
   if (AssertionError === undefined) loadAssertionError();
-  throw new AssertionError!(obj);
-}
-
-function fail(message?: string | Error): never;
-/** @deprecated since v10.0.0 - use fail([message]) or other assert functions instead. */
-function fail(
-  actual: unknown,
-  expected: unknown,
-  message?: string | Error,
-  operator?: string,
-  // eslint-disable-next-line @typescript-eslint/ban-types
-  stackStartFn?: Function,
-): never;
-function fail(actual?: unknown, expected?: unknown, message?: unknown, operator?: string, stackStartFn?: Function) {
-  const argsLen = arguments.length;
-
-  let internalMessage = false;
-  if (actual == null && argsLen <= 1) {
-    internalMessage = true;
-    message = "Failed";
-  } else if (argsLen === 1) {
-    message = actual;
-    actual = undefined;
-  } else {
-    if (warned === false) {
-      warned = true;
-      process.emitWarning(
-        "assert.fail() with more than one argument is deprecated. " +
-          "Please use assert.strictEqual() instead or only pass a message.",
-        "DeprecationWarning",
-        "DEP0094",
-      );
-    }
-    if (argsLen === 2) operator = "!=";
-  }
-
-  if (message instanceof Error) throw message;
-
-  const errArgs = {
-    actual,
-    expected,
-    operator: operator === undefined ? "fail" : operator,
-    stackStartFn: stackStartFn || fail,
-    message,
+  const err = new AssertionError!({
+    operator: "fail",
+    stackStartFn: fail,
+    message: internalMessage ? "Failed" : message,
     diff: this?.[kOptions]?.diff,
-  };
-  if (AssertionError === undefined) loadAssertionError();
-  const err = new AssertionError!(errArgs);
+  });
   if (internalMessage) {
     err.generatedMessage = true;
   }
@@ -231,12 +181,19 @@ Assert.prototype.fail = fail;
 
 // The AssertionError is defined in internal/error.
 Object.defineProperty(assert, "AssertionError", {
+  __proto__: null,
   get() {
     loadAssertionError();
     return AssertionError;
   },
   set(value) {
-    Object.defineProperty(this, "AssertionError", { value, writable: true, enumerable: true, configurable: true });
+    Object.defineProperty(this, "AssertionError", {
+      __proto__: null,
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   },
   configurable: true,
   enumerable: true,
@@ -250,12 +207,12 @@ Object.defineProperty(assert, "AssertionError", {
  */
 
 function ok(value: unknown, message?: string | Error): asserts value;
-function ok(...args: [value?: unknown, message?: unknown]): void {
-  innerOk(ok, args.length, ...args);
+function ok(...args: unknown[]): void {
+  innerOk(ok, ...args);
 }
 
-Assert.prototype.ok = function ok(...args: [value?: unknown, message?: unknown]) {
-  innerOk(ok, args.length, ...args);
+Assert.prototype.ok = function ok(...args: unknown[]) {
+  innerOk(ok, ...args);
 };
 
 /**
@@ -266,7 +223,7 @@ Assert.prototype.ok = function ok(...args: [value?: unknown, message?: unknown])
  * @returns {void}
  */
 /* eslint-disable no-restricted-properties */
-Assert.prototype.equal = function equal(actual: unknown, expected: unknown, message?: string | Error) {
+Assert.prototype.equal = function equal(actual: unknown, expected: unknown, ...message: unknown[]) {
   if (arguments.length < 2) {
     throw $ERR_MISSING_ARGS("actual", "expected");
   }
@@ -291,7 +248,7 @@ Assert.prototype.equal = function equal(actual: unknown, expected: unknown, mess
  * @param {string | Error} [message]
  * @returns {void}
  */
-Assert.prototype.notEqual = function notEqual(actual, expected, message) {
+Assert.prototype.notEqual = function notEqual(actual, expected, ...message) {
   if (arguments.length < 2) {
     throw $ERR_MISSING_ARGS("actual", "expected");
   }
@@ -315,7 +272,7 @@ Assert.prototype.notEqual = function notEqual(actual, expected, message) {
  * @param {string | Error} [message]
  * @returns {void}
  */
-Assert.prototype.deepEqual = function deepEqual(actual, expected, message) {
+Assert.prototype.deepEqual = function deepEqual(actual, expected, ...message) {
   if (arguments.length < 2) {
     throw $ERR_MISSING_ARGS("actual", "expected");
   }
@@ -338,7 +295,7 @@ Assert.prototype.deepEqual = function deepEqual(actual, expected, message) {
  * @param {string | Error} [message]
  * @returns {void}
  */
-Assert.prototype.notDeepEqual = function notDeepEqual(actual, expected, message) {
+Assert.prototype.notDeepEqual = function notDeepEqual(actual, expected, ...message) {
   if (arguments.length < 2) {
     throw $ERR_MISSING_ARGS("actual", "expected");
   }
@@ -363,7 +320,7 @@ Assert.prototype.notDeepEqual = function notDeepEqual(actual, expected, message)
  * @param {string | Error} [message]
  * @returns {void}
  */
-Assert.prototype.deepStrictEqual = function deepStrictEqual(actual, expected, message) {
+Assert.prototype.deepStrictEqual = function deepStrictEqual(actual, expected, ...message) {
   if (arguments.length < 2) {
     throw $ERR_MISSING_ARGS("actual", "expected");
   }
@@ -388,7 +345,7 @@ Assert.prototype.deepStrictEqual = function deepStrictEqual(actual, expected, me
  * @returns {void}
  */
 Assert.prototype.notDeepStrictEqual = notDeepStrictEqual;
-function notDeepStrictEqual(actual, expected, message) {
+function notDeepStrictEqual(actual, expected, ...message) {
   if (arguments.length < 2) {
     throw $ERR_MISSING_ARGS("actual", "expected");
   }
@@ -411,7 +368,7 @@ function notDeepStrictEqual(actual, expected, message) {
  * @param {string | Error} [message]
  * @returns {void}
  */
-Assert.prototype.strictEqual = function strictEqual(actual, expected, message) {
+Assert.prototype.strictEqual = function strictEqual(actual, expected, ...message) {
   if (arguments.length < 2) {
     throw $ERR_MISSING_ARGS("actual", "expected");
   }
@@ -434,7 +391,7 @@ Assert.prototype.strictEqual = function strictEqual(actual, expected, message) {
  * @param {string | Error} [message]
  * @returns {void}
  */
-Assert.prototype.notStrictEqual = function notStrictEqual(actual, expected, message) {
+Assert.prototype.notStrictEqual = function notStrictEqual(actual, expected, ...message) {
   if (arguments.length < 2) {
     throw $ERR_MISSING_ARGS("actual", "expected");
   }
@@ -457,13 +414,13 @@ Assert.prototype.notStrictEqual = function notStrictEqual(actual, expected, mess
  * @param {string | Error} [message]
  * @returns {void}
  */
-Assert.prototype.partialDeepStrictEqual = function partialDeepStrictEqual(actual, expected, message) {
+Assert.prototype.partialDeepStrictEqual = function partialDeepStrictEqual(actual, expected, ...message) {
   // emitExperimentalWarning("assert.partialDeepStrictEqual");
   if (arguments.length < 2) {
     throw $ERR_MISSING_ARGS("actual", "expected");
   }
 
-  if (!nodePartialDeepStrictEqual(actual, expected)) {
+  if (!isPartialStrictEqual(actual, expected)) {
     innerFail({
       actual,
       expected,
@@ -516,7 +473,7 @@ function compareExceptionKey(actual, expected, key, message, keys, fn) {
     innerFail({
       actual,
       expected,
-      message,
+      message: [message],
       operator: fn.name,
       stackStartFn: fn,
     });
@@ -682,9 +639,6 @@ function expectsError(stackStartFn: Function, actual: unknown, error?: unknown, 
       if ((actual as { message?: unknown }).message === error) {
         throw $ERR_AMBIGUOUS_ARGUMENT("error/message", `The error message "${(actual as { message?: unknown }).message}" is identical to the message.`); // prettier-ignore
       }
-      if (Object.keys(error).length === 0) {
-        throw $ERR_INVALID_ARG_VALUE("error", error, "may not be an empty object");
-      }
     } else if (actual === error) {
       throw $ERR_AMBIGUOUS_ARGUMENT("error/message", `The error "${actual}" is identical to the message.`);
     }
@@ -705,7 +659,7 @@ function expectsError(stackStartFn: Function, actual: unknown, error?: unknown, 
       actual: undefined,
       expected: error,
       operator: stackStartFn.name,
-      message: `Missing expected ${fnType}${details}`,
+      message: [`Missing expected ${fnType}${details}`],
       stackStartFn,
     });
   }
@@ -748,7 +702,7 @@ function expectsNoError(stackStartFn, actual, error?, message?) {
       actual,
       expected: error,
       operator: stackStartFn.name,
-      message: `Got unwanted ${fnType}${details}\n` + `Actual message: "${actual?.message}"`,
+      message: [`Got unwanted ${fnType}${details}\nActual message: "${actual?.message}"`],
       stackStartFn,
     });
   }
@@ -796,7 +750,7 @@ const kQualifiedStackNames = {
   },
 };
 Assert.prototype.rejects = kQualifiedStackNames["assert.rejects"];
-Object.defineProperty(Assert.prototype.rejects, "name", { value: "rejects", configurable: true });
+Object.defineProperty(Assert.prototype.rejects, "name", { __proto__: null, value: "rejects", configurable: true });
 
 /**
  * Asserts that the function `fn` does not throw an error.
@@ -818,7 +772,11 @@ Assert.prototype.doesNotThrow = function doesNotThrow(
  * @returns {Promise<void>}
  */
 Assert.prototype.doesNotReject = kQualifiedStackNames["assert.doesNotReject"];
-Object.defineProperty(Assert.prototype.doesNotReject, "name", { value: "doesNotReject", configurable: true });
+Object.defineProperty(Assert.prototype.doesNotReject, "name", {
+  __proto__: null,
+  value: "doesNotReject",
+  configurable: true,
+});
 
 /**
  * Throws `value` if the value is not `null` or `undefined`.
@@ -892,31 +850,25 @@ function internalMatch(string, regexp, message, fn) {
   }
   const match = fn === Assert.prototype.match;
   if (typeof string !== "string" || (RegExpPrototypeExec.$call(regexp, string) !== null) !== match) {
-    if (message instanceof Error) {
-      throw message;
-    }
-
-    const generatedMessage = !message;
+    const generatedMessage = message.length === 0;
     const inspect = lazyInspect();
 
     // 'The input was expected to not match the regular expression ' +
-    message ||=
+    message[0] ||=
       typeof string !== "string"
         ? 'The "string" argument must be of type string. Received type ' + `${typeof string} (${inspect(string)})`
         : (match
             ? "The input did not match the regular expression "
             : "The input was expected to not match the regular expression ") +
           `${inspect(regexp)}. Input:\n\n${inspect(string)}\n`;
-    if (AssertionError === undefined) loadAssertionError();
-    const err = new AssertionError!({
+    innerFail({
       actual: string,
       expected: regexp,
       message,
       operator: fn.name,
       stackStartFn: fn,
+      generatedMessage,
     });
-    err.generatedMessage = generatedMessage;
-    throw err;
   }
 }
 
@@ -927,7 +879,7 @@ function internalMatch(string, regexp, message, fn) {
  * @param {string | Error} [message]
  * @returns {void}
  */
-Assert.prototype.match = function match(string, regexp, message) {
+Assert.prototype.match = function match(string, regexp, ...message) {
   internalMatch(string, regexp, message, match);
 };
 
@@ -938,34 +890,17 @@ Assert.prototype.match = function match(string, regexp, message) {
  * @param {string | Error} [message]
  * @returns {void}
  */
-Assert.prototype.doesNotMatch = function doesNotMatch(string, regexp, message) {
+Assert.prototype.doesNotMatch = function doesNotMatch(string, regexp, ...message) {
   internalMatch(string, regexp, message, doesNotMatch);
 };
-
-var CallTracker;
-Object.defineProperty(assert, "CallTracker", {
-  get() {
-    if (CallTracker === undefined) {
-      const { deprecate } = require("internal/util/deprecate");
-      CallTracker = deprecate(require("internal/assert/calltracker"), "assert.CallTracker is deprecated.", "DEP0173");
-    }
-    return CallTracker;
-  },
-  set(value) {
-    Object.defineProperty(this, "CallTracker", { value, writable: true, enumerable: true, configurable: true });
-  },
-  configurable: true,
-  enumerable: true,
-});
-// assert.CallTracker = CallTracker
 
 /**
  * Expose a strict only variant of assert.
  * @param {...any} args
  * @returns {void}
  */
-function strict(...args: [value?: unknown, message?: unknown]) {
-  innerOk(strict, args.length, ...args);
+function strict(...args: unknown[]) {
+  innerOk(strict, ...args);
 }
 
 for (const name of [
@@ -992,7 +927,7 @@ for (const name of [
 }
 
 for (const key of ObjectKeys(assert)) {
-  ObjectDefineProperty(strict, key, ObjectGetOwnPropertyDescriptor(assert, key)!);
+  ObjectDefineProperty(strict, key, { __proto__: null, ...ObjectGetOwnPropertyDescriptor(assert, key) });
 }
 // The loop above already copied every other member of `assert` onto `strict`.
 assert.strict = ObjectAssign(strict, {

@@ -1,5 +1,6 @@
 #include "ErrorCode.h"
 #include "root.h"
+#include "BunPermission.h"
 #include "Secrets.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/JSCJSValue.h>
@@ -354,6 +355,8 @@ JSC_DEFINE_HOST_FUNCTION(secretsGet, (JSGlobalObject * globalObject, CallFrame* 
     BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Secrets, secretsGet);
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
+    Bun::Permission::check(globalObject, Bun::Permission::Scope::FileSystem);
+    RETURN_IF_EXCEPTION(scope, {});
 
     if (callFrame->argumentCount() < 1) {
         Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "secrets.get requires an options object"_s);
@@ -375,6 +378,8 @@ JSC_DEFINE_HOST_FUNCTION(secretsSet, (JSGlobalObject * globalObject, CallFrame* 
     BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Secrets, secretsSet);
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
+    Bun::Permission::check(globalObject, Bun::Permission::Scope::FileSystem);
+    RETURN_IF_EXCEPTION(scope, {});
 
     auto options = SecretsJobOptions::fromJS(globalObject, ArgList(callFrame), SecretsJobOptions::SET);
     RETURN_IF_EXCEPTION(scope, {});
@@ -391,6 +396,8 @@ JSC_DEFINE_HOST_FUNCTION(secretsDelete, (JSGlobalObject * globalObject, CallFram
     BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Secrets, secretsDelete);
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
+    Bun::Permission::check(globalObject, Bun::Permission::Scope::FileSystem);
+    RETURN_IF_EXCEPTION(scope, {});
 
     if (callFrame->argumentCount() < 1) {
         Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "secrets.delete requires an options object"_s);

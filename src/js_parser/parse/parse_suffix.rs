@@ -5,6 +5,7 @@ use crate::lexer::T;
 use crate::p::P;
 use crate::parser::{DeferredErrors, TypeArgumentsIn};
 use crate::scan::scan_side_effects::SideEffects;
+use crate::ts_strip::EntryKind;
 use bun_ast::expr::EFlags;
 use bun_ast::op::Level;
 use bun_ast::{E, Expr, ExprData, OpCode, OptionalChain};
@@ -26,8 +27,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && !p.lexer.has_newline_before
             && (p.lexer.is_contextual_keyword(b"as") || p.lexer.is_contextual_keyword(b"satisfies"))
         {
+            let as_lo = p.lexer.start as u32;
             p.lexer.next()?;
+            let is_const_assertion = p.lexer.token == T::TConst;
             p.skip_type_script_type(Level::Lowest)?;
+            p.ts_strip_record_to_here(EntryKind::BlankAs { is_const_assertion }, as_lo);
+            if p.ts_strip_active() {
+                p.ts_strip_check_grouping(left);
+            }
             p.lexer.record_end_of_type();
 
             // These tokens are not allowed to follow a cast expression. This isn't
@@ -209,8 +216,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     return Err(crate::Error::SyntaxError);
                 }
 
+                let type_args_lo = p.lexer.start as u32;
                 let less_than = p.lexer.loc();
                 let _ = p.skip_type_script_type_arguments::<{ TypeArgumentsIn::Type }>()?;
+                p.ts_strip_blank_from(type_args_lo);
                 p.lexer.record_type_arguments(less_than);
                 if p.lexer.token != T::TOpenParen {
                     p.lexer.expected(T::TOpenParen)?;
@@ -437,6 +446,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if level.gte(Level::Conditional) {
             return Ok(Continuation::Done);
         }
+        let question_lo = p.lexer.start as u32;
         p.lexer.next()?;
 
         // Stop now if we're parsing one of these:
@@ -454,6 +464,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 return Err(crate::Error::SyntaxError);
             };
             errors.invalid_expr_after_question = Some(p.lexer.range());
+            p.ts_strip_blank_from(question_lo);
             return Ok(Continuation::Done);
         }
 
@@ -523,7 +534,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return Err(crate::Error::SyntaxError);
         }
 
-        p.lexer.next()?;
+        p.ts_strip_blank_token()?;
         *optional_chain = old_optional_chain;
 
         Ok(Continuation::Next)

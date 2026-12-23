@@ -1,5 +1,6 @@
 import type { Socket, TCPSocketListener } from "bun";
 import { connect, fileURLToPath, SocketHandler, spawn } from "bun";
+import { dlopen } from "bun:ffi";
 import {
   createSocketPair,
   putBoringSSLErrorForTesting,
@@ -502,6 +503,15 @@ describe.concurrent("socket", () => {
       "the exit of --print for an error",
       "-p",
       `setTimeout(() => setImmediate(() => { throw new Error("oops"); }), 10); new Promise(() => {})`,
+      1,
+    ],
+    [
+      "the exit for an await that an uncaughtException listener rejects",
+      "-e",
+      `await new Promise((_, reject) => {
+         process.once("uncaughtException", reject);
+         setTimeout(() => { throw new Error("oops"); }, 10);
+       });`,
       1,
     ],
     [
@@ -10063,3 +10073,35 @@ it.skipIf(!isWindows)("sockets work if only Winsock may open the socket driver",
   expect(stdout).toBe("true served served served received received\n");
   expect(exitCode).toBe(0);
 });
+
+it.skipIf(!isLinux)(
+  "setKeepAlive() takes milliseconds on a Bun socket and seconds on the handle of a net.Socket",
+  async () => {
+    using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+    const libc = dlopen(libcPathForDlopen(), {
+      getsockopt: { args: ["i32", "i32", "i32", "ptr", "ptr"], returns: "i32" },
+    });
+    const probes = (fd: number) =>
+      [/* TCP_KEEPIDLE */ 4, /* TCP_KEEPINTVL */ 5, /* TCP_KEEPCNT */ 6].map(name => {
+        const value = new Int32Array(1);
+        expect(libc.symbols.getsockopt(fd, /* IPPROTO_TCP */ 6, name, value, new Uint32Array([4]))).toBe(0);
+        return value[0];
+      });
+    const bunClient = await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } });
+    const nodeClient = net.connect(server.port, "127.0.0.1");
+    try {
+      await once(nodeClient, "connect");
+      const handle = (nodeClient as any)._handle;
+      bunClient.setKeepAlive(true, 7000);
+      expect(probes((bunClient as any).fd)).toEqual([7, 1, 10]);
+      nodeClient.setKeepAlive({ enable: true, initialDelay: 8000, interval: 3000, count: 4 } as any);
+      expect(probes(handle.fd)).toEqual([8, 3, 4]);
+      handle.setKeepAlive(true, 9);
+      expect(probes(handle.fd)).toEqual([9, 1, 10]);
+    } finally {
+      bunClient.terminate();
+      nodeClient.destroy();
+      libc.close();
+    }
+  },
+);

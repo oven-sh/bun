@@ -1,6 +1,9 @@
 // What the compiler reads in place of src/js/bun/ffi.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 86a6fe21060c1ef1770437dfaf872060318fff1e7d0486f8de4a913ffc9d2eae.
+// Written against that file with the SHA-256 98bf9708846f6b821914331e8e885e0176d55f1e2a7b9fb8c6299a8319470879.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
+if (!IS_COMPILED_AHEAD_OF_TIME && $bindgen("permission.bind.ts", "isEnabled")())
+  require("internal/process/permission").check("ffi");
+
 const FFIType = {
   "0": 0,
   "1": 1,

@@ -41,6 +41,7 @@ fn wrap_compilation(compilation: Compilation) -> interface::Compilation {
         program_files: compilation.started_workers.program_files,
         prefixed_forms: compilation.started_workers.prefixed_forms,
         names_added_to_builtins: compilation.names_added_to_builtins,
+        linked_module_features: compilation.linked_module_features,
         importers: (compilation.importers.into_iter())
             .map(|(file, importer)| (to_native(&file).to_vec(), to_native(&importer).to_vec()))
             .collect(),

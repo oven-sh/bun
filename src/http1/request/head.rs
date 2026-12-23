@@ -108,7 +108,13 @@ impl<'a> Request<'a> {
                 [_, _, ..] => return Err(RequestError::LfExpected.into()),
                 _ => return Err(Stop::Short),
             };
-            let value = strings::trim_right(value, BLANKS);
+            let value = match value {
+                // For llhttp, and so for a proxy that uses it, `chunked` before a tab is not `chunked`.
+                [.., b' ' | b'\t'] if eql_ignoring_case(name, b"transfer-encoding") => {
+                    strings::trim_right(value, b" ")
+                }
+                _ => strings::trim_right(value, BLANKS),
+            };
             fields.unfilled().append(&[Field { name, value }]);
             names.add(name);
         };

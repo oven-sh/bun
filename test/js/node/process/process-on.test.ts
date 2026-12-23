@@ -27,7 +27,7 @@ describe("process.on", () => {
       }`,
     });
     const result1 = Bun.spawnSync({
-      cmd: [bunExe(), "build", "--compile", path.join(dir, "./process-on-fixture.ts"), "--outfile=./out"],
+      cmd: [bunExe(), "build", "--compile", path.join(String(dir), "./process-on-fixture.ts"), "--outfile=./out"],
       env: bunEnv,
       cwd: dir,
       stdin: "inherit",
@@ -64,7 +64,7 @@ describe("process.on", () => {
 
     expect(
       Bun.spawnSync({
-        cmd: [bunExe(), "build", "--target=bun", path.join(dir, "entry.ts"), "--outfile=./out.ts"],
+        cmd: [bunExe(), "build", "--target=bun", path.join(String(dir), "entry.ts"), "--outfile=./out.ts"],
         env: bunEnv,
         cwd: dir,
         stdin: "inherit",
@@ -83,4 +83,22 @@ describe("process.on", () => {
     });
     expect(result2.exitCode).toBe(0);
   });
+});
+
+it.concurrent.each([
+  ["", "beforeExit 0\nexit 0\nlistener\n", 0],
+  ["process.exit(3);", "exit 3\nlistener\n", 3],
+  ["throw new Error('thrown');", "exit 1\nlistener\n", 1],
+])("a replaced process.emit sees the end of the process: %j", async (end, expected, expectedExitCode) => {
+  const script = `
+    process.on("exit", () => console.log("listener"));
+    const { emit } = process;
+    process.emit = function (event, code) {
+      if (/exit/i.test(event)) console.log(event, String(code));
+      return emit.apply(this, arguments);
+    };
+    ${end}`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "ignore" });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect({ stdout, exitCode }).toEqual({ stdout: expected, exitCode: expectedExitCode });
 });

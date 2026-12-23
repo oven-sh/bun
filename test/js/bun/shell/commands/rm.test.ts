@@ -6,11 +6,11 @@
  */
 import { $ } from "bun";
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows, libcPathForDlopen, tempDir } from "harness";
 import { existsSync, mkdirSync, readdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "path";
 import { TestRegistry } from "registry";
-import { createTestBuilder, sortedShellOutput } from "../util";
+import { createTestBuilder, findUnshare, sortedShellOutput } from "../util";
 const TestBuilder = createTestBuilder(import.meta.path);
 
 const fileExists = async (path: string): Promise<boolean> =>
@@ -25,7 +25,7 @@ beforeAll(() => {
 describe.concurrent("bunshell rm", () => {
   test("node_modules", async () => {
     using registry = new TestRegistry().start();
-    using dir = tempDir("rm-node_modules", {
+    using temp = tempDir("rm-node_modules", {
       "package.json": JSON.stringify({
         dependencies: {
           "@scoped/has-bin-entry": "1.0.0",
@@ -35,6 +35,7 @@ describe.concurrent("bunshell rm", () => {
         },
       }),
     });
+    const dir = String(temp);
     const env = { ...bunEnv, BUN_CONFIG_REGISTRY: registry.url, BUN_INSTALL_CACHE_DIR: path.join(dir, ".cache") };
     await $`${bunExe()} install --linker hoisted`.cwd(dir).env(env).quiet().throws(true);
     expect(existsSync(path.join(dir, "node_modules/one-range-dep/node_modules/no-deps/package.json"))).toBeTrue();
@@ -98,13 +99,13 @@ describe.concurrent("bunshell rm", () => {
 
     // test on a directory
     {
-      let subDir = path.join(tempdir, "folder", "sub");
+      let subDir = path.join(String(tempdir), "folder", "sub");
       mkdirSync(subDir, { recursive: true });
       let subFile = path.join(subDir, "file.txt");
       writeFileSync(subFile, "test");
-      const { stdout, exitCode } = await $`rm -rv ${path.join(tempdir, "folder")}`;
+      const { stdout, exitCode } = await $`rm -rv ${path.join(String(tempdir), "folder")}`;
       expect(sortedShellOutput(stdout.toString())).toEqual(
-        sortedShellOutput(`${subFile}\n${subDir}\n${path.join(tempdir, "folder")}\n`),
+        sortedShellOutput(`${subFile}\n${subDir}\n${path.join(String(tempdir), "folder")}\n`),
       );
       expect(exitCode).toBe(0);
 
@@ -277,9 +278,9 @@ test.skipIf(process.platform === "win32")(
         }
       }
       await using root = tempDir(`rm-swap-${iter}`, files);
-      const victimDir = path.join(root, "victim");
+      const victimDir = path.join(String(root), "victim");
       const victimFile = path.join(victimDir, "keep.txt");
-      const target = path.join(root, "target");
+      const target = path.join(String(root), "target");
 
       // Start the recursive delete on the worker pool, then immediately
       // replace each subdirectory with a symlink pointing at the victim
@@ -288,7 +289,7 @@ test.skipIf(process.platform === "win32")(
       for (let i = 0; i < ENTRIES; i++) {
         const entry = path.join(target, `d${i}`);
         try {
-          renameSync(entry, path.join(root, "stash", `d${i}`));
+          renameSync(entry, path.join(String(root), "stash", `d${i}`));
           symlinkSync(victimDir, entry);
         } catch {
           // The walker may have already deleted this entry; that's fine.
@@ -412,7 +413,9 @@ test.skipIf(process.platform === "win32")(
       import { $ } from "bun";
       const shellCwd = process.env.SHELL_CWD!;
       const { exitCode, stderr } = await $\`rm -rf .\`.cwd(shellCwd).quiet().nothrow();
-      console.log(JSON.stringify({ exitCode, stderr: stderr.toString() }));
+      const left = require("node:fs").readdirSync(shellCwd).sort();
+      await $\`rm -rf sub file.txt\`.cwd(shellCwd);
+      console.log(JSON.stringify({ exitCode, stderr: stderr.toString(), left }));
     `;
     await using proc = Bun.spawn({
       cmd: [bunExe(), "-e", fixture],
@@ -423,14 +426,13 @@ test.skipIf(process.platform === "win32")(
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     const result = JSON.parse(stdout.trim());
-    expect(result.exitCode).toBe(1);
-    expect(result.stderr).toMatch(/^rm: \.: /);
-    if (process.platform === "linux") {
-      // Only Linux permits unlinking "." out from under itself; macOS returns
-      // before iterating, so its children survive there.
-      expect(existsSync(path.join(base, "work", "file.txt"))).toBeFalse();
-      expect(existsSync(path.join(base, "work", "sub"))).toBeFalse();
-    }
+    expect(result).toEqual({
+      exitCode: 1,
+      stderr: 'rm: ".": "." and ".." may not be removed\n',
+      left: ["file.txt", "sub"],
+    });
+    expect(existsSync(path.join(base, "work", "file.txt"))).toBeFalse();
+    expect(existsSync(path.join(base, "work", "sub"))).toBeFalse();
     expect(existsSync(path.join(base, "work"))).toBeTrue();
     expect(existsSync(path.join(base, "keep.txt"))).toBeTrue();
     expect(exitCode).toBe(0);
@@ -513,6 +515,132 @@ test("an empty operand names nothing", async () => {
   expect(exitCode).toBe(0);
 });
 
+test.skipIf(isWindows)("removes an empty directory that can't be searched", async () => {
+  using dir = tempDir("rm-not-searchable", {});
+  mkdirSync(path.join(String(dir), "sub"), { mode: 0o444 });
+  const { stderr, exitCode } = await $`rm -r sub`.cwd(String(dir)).quiet();
+  expect({ left: readdirSync(String(dir)), stderr: stderr.toString(), exitCode }).toEqual({
+    left: [],
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+const unshare = findUnshare();
+test.skipIf(!unshare)("the root, and what is directly in it, is refused under any name", async () => {
+  const refused = ["bound", "bound/", "./bound//", "/w/bound", "bound/w/../../bound"];
+  refused.push("bound/usr", "root/usr", "root/usr/", "root/usr/bin/../../usr");
+  refused.push("root/top", "bound/top", "/w/root/top", "root/usr/../top");
+  using dir = tempDir("rm-root", {});
+  const script = `
+    const fs = require("node:fs"), { dirname } = require("node:path"), { execFileSync } = require("node:child_process");
+    const jail = ${JSON.stringify(String(dir))};
+    execFileSync("mount", ["-t", "tmpfs", "-o", "size=1m", "tmpfs", jail]);
+    fs.mkdirSync(jail + "/w/bound", { recursive: true });
+    execFileSync("mount", ["--bind", jail, jail + "/w/bound"]);
+    // From here on the root is the tmpfs, in which nothing else is mounted.
+    const libc = require("bun:ffi").dlopen(${JSON.stringify(isLinux && libcPathForDlopen())}, { chroot: { args: ["ptr"], returns: "int" } });
+    if (libc.symbols.chroot(Buffer.from(jail + "\\0")) !== 0) throw new Error("chroot() failed");
+    process.chdir("/");
+    if (fs.readdirSync("/").join() !== "w") throw new Error("the root is not the tmpfs");
+
+    const files = ["/top", "/usr/f", "/usr/bin/f", "/w/other/f"], results = {};
+    for (const operand of ${JSON.stringify([...refused, "root/", "root/usr/bin", "bound/usr/bin"])}) {
+      for (const file of files) fs.mkdirSync(dirname(file), { recursive: true }), fs.writeFileSync(file, "");
+      if (!fs.existsSync("/w/root")) fs.symlinkSync("/", "/w/root");
+      const others = operand === "root/" ? [] : ["other"];
+      const { stderr, exitCode } = await Bun.$\`rm -rf \${operand} \${others}\`.cwd("/w").nothrow().quiet();
+      results[operand] = { removed: files.filter(file => !fs.existsSync(file)), stderr: String(stderr), exitCode };
+    }
+    console.log(JSON.stringify(results));
+  `;
+  // LeakSanitizer needs /proc, which the jail does not have.
+  const env = { ...bunEnv, ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=0"].filter(Boolean).join(":") };
+  await using proc = Bun.spawn({ cmd: [...unshare!, bunExe(), "-e", script], env, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  const refusal = (operand: string) => ({
+    removed: ["/w/other/f"],
+    stderr: `rm: "${operand}": the root and what is directly in it may not be removed\n`,
+    exitCode: 1,
+  });
+  const deeper = { removed: ["/usr/bin/f", "/w/other/f"], stderr: "", exitCode: 0 };
+  expect(JSON.parse(stdout)).toEqual({
+    ...Object.fromEntries(refused.map(operand => [operand, refusal(operand)])),
+    "root/": { removed: [], stderr: "rm: root/: Not a directory\n", exitCode: 1 },
+    "root/usr/bin": deeper,
+    "bound/usr/bin": deeper,
+  });
+  expect(exitCode).toBe(0);
+});
+
+test.skipIf(!unshare)("removes a directory whose parent has left its bind mount", async () => {
+  using dir = tempDir("rm-left-mount", { src: { pkg: { dist: { "a.js": "", sub: { "b.js": "" } } } }, mnt: {} });
+  // From then on the stat of `dist/..` fails with ENOENT.
+  const script = `
+    const base = ${JSON.stringify(String(dir))};
+    require("node:child_process").execFileSync("mount", ["--bind", base + "/src", base + "/mnt"]);
+    await Bun.$\`mv \${base + "/src/pkg"} \${base + "/moved"} && rm -rf dist\`.cwd(base + "/mnt/pkg");
+  `;
+  const cmd = [...unshare!, bunExe(), "-e", script];
+  await using proc = Bun.spawn({ cmd, env: bunEnv, stdout: "ignore", stderr: "pipe" });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect({ left: readdirSync(path.join(String(dir), "moved")), stderr, exitCode }).toEqual({
+    left: [],
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test.skipIf(!unshare)("link/../in is refused if it is another mount of the directory in", async () => {
+  using dir = tempDir("rm-other-mount", {
+    work: { in: { f: "", volume: {} } },
+    target: { in: {}, inner: {} },
+    data: { precious: "" },
+  });
+  symlinkSync("../target/inner", path.join(String(dir), "work", "link"));
+  const script = `
+    const mount = (from, to) => require("node:child_process").execFileSync("mount", ["--bind", from, to]);
+    mount("work/in", "target/in");
+    mount("data", "work/in/volume");
+    process.exitCode = (await Bun.$\`rm -r \${process.cwd() + "/work/link/../in"}\`.nothrow()).exitCode;
+  `;
+  const cmd = [...unshare!, bunExe(), "-e", script];
+  await using proc = Bun.spawn({ cmd, cwd: String(dir), env: bunEnv, stdout: "ignore", stderr: "pipe" });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect({ left: readdirSync(path.join(String(dir), "data")), stderr, exitCode }).toEqual({
+    left: ["precious"],
+    stderr: `rm: "${dir}/work/link/../in": ".." after a symbolic link is not supported\n`,
+    exitCode: 1,
+  });
+});
+
+test.concurrent.skipIf(!unshare).each([
+  ["", []],
+  [", and no real path can be read", ["-t", "tmpfs", "tmpfs", "/proc"]],
+])("link/../in is refused if link/.. is another mount of the directory above in%s", async (_, hideProcMountArgs) => {
+  using dir = tempDir("rm-other-parent", { work: { in: { volume: {} }, sub: {} }, target: {}, data: { precious: "" } });
+  symlinkSync("../target/sub", path.join(String(dir), "work", "link"));
+  const script = `
+    const mount = (from, to) => require("node:child_process").execFileSync("mount", ["--bind", from, to]);
+    mount("work", "target");
+    mount("data", "work/in/volume");
+    const hideProcMountArgs = ${JSON.stringify(hideProcMountArgs)};
+    if (hideProcMountArgs.length) require("node:child_process").execFileSync("mount", hideProcMountArgs);
+    process.exitCode = (await Bun.$\`rm -r \${process.cwd() + "/work/link/../in"}\`.nothrow()).exitCode;
+  `;
+  // LeakSanitizer needs /proc.
+  const env = { ...bunEnv, ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=0"].filter(Boolean).join(":") };
+  const cmd = [...unshare!, bunExe(), "-e", script];
+  await using proc = Bun.spawn({ cmd, cwd: String(dir), env, stdout: "ignore", stderr: "pipe" });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect({ left: readdirSync(path.join(String(dir), "data")), stderr, exitCode }).toEqual({
+    left: ["precious"],
+    stderr: `rm: "${dir}/work/link/../in": ".." after a symbolic link is not supported\n`,
+    exitCode: 1,
+  });
+});
+
 test.concurrent.each(["-v", "-d", "-r"])("rm %s of an empty operand leaves an empty working directory", async flag => {
   using dir = tempDir("rm-empty-operand", { empty: {} });
   const { exitCode, stderr } = await $`rm ${flag} ${""}`.cwd(path.join(String(dir), "empty")).quiet();
@@ -528,6 +656,177 @@ test("removes a directory that is written with ./", async () => {
   expect(exitCode).toBe(0);
 });
 
+describe.concurrent("an operand that ends in . or ..", () => {
+  const files = {
+    "outer/beside.txt": "",
+    "outer/target/inner/t.txt": "",
+    "outer/work/a.txt": "",
+    "outer/work/sub/b.txt": "",
+    "outer/work/sub/deep/c.txt": "",
+  };
+
+  /** Runs in `outer/work`, so that `..` is still in the temporary directory. `<work>` is its absolute path. */
+  async function rm(args: string[], prepare?: (work: string) => void) {
+    using dir = tempDir("rm-dot-operand", files);
+    const work = path.join(String(dir), "outer", "work");
+    mkdirSync(path.join(work, "empty"));
+    prepare?.(work);
+    const list = () =>
+      readdirSync(String(dir), { recursive: true }).map(name => String(name).replaceAll(path.sep, "/"));
+    const before = list();
+    const { stdout, stderr, exitCode } = await $`rm ${args.map(arg => arg.replace("<work>", () => work))}`
+      .cwd(work)
+      .quiet();
+    const after = list();
+    return {
+      removed: before.filter(name => !after.includes(name)).sort(),
+      stdout: stdout.toString(),
+      stderr: stderr.toString().replaceAll(work, "<work>"),
+      exitCode,
+    };
+  }
+
+  const refusal = (operand: string) => `rm: "${operand}": "." and ".." may not be removed\n`;
+  const refused = (operand: string) => ({ removed: [], stdout: "", stderr: refusal(operand), exitCode: 1 });
+
+  const operands = [".", "..", "./", "..//", "sub/.", "sub/..", "sub/./", "sub/..//", "sub/deep/../..", "empty/."];
+  operands.push("<work>/.", "<work>/sub/../");
+  if (isWindows) operands.push(".\\", "..\\", "sub\\.", "sub\\..", "sub\\..\\/", "<work>\\sub\\..");
+
+  describe.each(["-r", "-Rf", "-rdv", "-d", "-df"])("%s", flags => {
+    test.each(operands)("refuses %s", async operand => {
+      expect(await rm([flags, operand])).toEqual(refused(operand));
+    });
+  });
+
+  test.each([".", "..", "empty/.", "empty/./", "empty/.."])("without -r or -d, %s fails too", async operand => {
+    expect(await rm(["-f", operand])).toEqual({
+      ...refused(operand),
+      stderr: expect.stringContaining(`rm: ${operand}: `),
+    });
+  });
+
+  test.skipIf(isWindows).each(["link/.", "link/./", "link/.."])("is refused behind a symlink: %s", async operand => {
+    const link = (work: string) => symlinkSync("../target/inner", path.join(work, "link"));
+    expect(await rm(["-r", operand], link)).toEqual(refused(operand));
+  });
+
+  test("the other operands are removed", async () => {
+    const { stderr, ...rest } = await rm(["-r", ".", "a.txt", "../target/..", "sub"]);
+    expect(stderr.split(/(?<=\n)/).sort()).toEqual([refusal("."), refusal("../target/..")].sort());
+    expect(rest).toEqual({
+      removed: ["a.txt", "sub", "sub/b.txt", "sub/deep", "sub/deep/c.txt"].map(name => "outer/work/" + name),
+      stdout: "",
+      exitCode: 1,
+    });
+  });
+
+  test.each(["missing/.", "missing/.."])("only -f passes over %s", async operand => {
+    expect(await rm(["-rf", operand])).toEqual({ removed: [], stdout: "", stderr: "", exitCode: 0 });
+    expect(await rm(["-r", operand])).toEqual({
+      ...refused(operand),
+      stderr: `rm: ${operand}: No such file or directory\n`,
+    });
+  });
+
+  // Without -r no directory can be removed, whatever the check decides.
+  test.skipIf(isWindows).each(["/.", "/..", "/./", "/../"])("%s is the root", async operand => {
+    expect(await rm(["-f", operand])).toEqual({
+      ...refused(operand),
+      stderr: `rm: "${operand}" may not be removed\n`,
+    });
+  });
+
+  test.each(isWindows ? ["..a", ".a"] : ["..a", ".a", "a.", "a..", "...", "a\\.", "a\\.."])(
+    "%s is an ordinary name",
+    async name => {
+      expect(await rm(["-r", name], work => mkdirSync(path.join(work, name)))).toEqual({
+        removed: ["outer/work/" + name],
+        stdout: "",
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
+
+  test("only the last component counts", async () => {
+    expect(await rm(["-r", "./sub/../sub/./deep"])).toEqual({
+      removed: ["outer/work/sub/deep", "outer/work/sub/deep/c.txt"],
+      stdout: "",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
+// Windows resolves `..` in the text of a path.
+describe.concurrent.skipIf(isWindows)("an operand with .. after a symlink", () => {
+  /** Runs in `work`, where `link` is `../target/inner` and `near` is `real`. Both have an `in`, and `only` is the target's. */
+  async function rm(flags: string, ...operands: string[]) {
+    const twin = { "f.txt": "", sub: { "g.txt": "" } };
+    using dir = tempDir("rm-link-dot-dot", {
+      outer: {
+        work: { in: twin, real: {}, "other.txt": "" },
+        target: { in: twin, only: twin, empty: {}, "file.txt": "", inner: { in: twin, deep: {} } },
+      },
+    });
+    const outer = path.join(String(dir), "outer");
+    const work = path.join(outer, "work");
+    symlinkSync("../target/inner", path.join(work, "link"));
+    symlinkSync("real", path.join(work, "near"));
+    symlinkSync("../target/only", path.join(work, "only"));
+    const list = () => [...new Bun.Glob("**").scanSync({ cwd: outer, onlyFiles: false })];
+    const before = list();
+    const args = operands.map(operand => operand.replace("<work>", () => work));
+    const { stderr, exitCode } = await $`rm ${flags} ${args}`.cwd(work).quiet();
+    const after = list();
+    return {
+      removed: before.filter(name => !after.includes(name)).sort(),
+      stderr: stderr.toString().replaceAll(work, "<work>"),
+      exitCode,
+    };
+  }
+  const tree = (root: string) => ["", "/f.txt", "/sub", "/sub/g.txt"].map(name => root + name);
+
+  describe.each(["-r", "-rf"])("%s", flags => {
+    test.each([
+      "link/../in",
+      "link/../in/sub",
+      "link/../inner",
+      "./link/.././in/",
+      "link/./../in",
+      "link//..//in",
+      "real/../link/../in",
+      "link/deep/../../in",
+      "link/../inner/../in",
+      "<work>/link/../in",
+    ])("refuses %s, which is another directory without the link", async operand => {
+      expect(await rm(flags, operand, "other.txt")).toEqual({
+        removed: ["work/other.txt"],
+        stderr: `rm: "${operand}": ".." after a symbolic link is not supported\n`,
+        exitCode: 1,
+      });
+    });
+  });
+
+  test.each([
+    ["real/../in", tree("work/in")],
+    ["<work>/real/../in", tree("work/in")],
+    ["../work/in", tree("work/in")],
+    ["near/../in", tree("work/in")],
+    ["link/deep/../in", tree("target/inner/in")],
+    ["link/../../target/in", tree("target/in")],
+    // As in a workspace, where the siblings in node_modules lead to siblings.
+    ["link/../only/sub", ["target/only/sub", "target/only/sub/g.txt"]],
+    ["<work>/link/../only/sub", ["target/only/sub", "target/only/sub/g.txt"]],
+    ["link/../empty", ["target/empty"]],
+    ["link/../file.txt", ["target/file.txt"]],
+    ["link/../missing", []],
+  ])("does not refuse %s", async (operand, removed) => {
+    expect(await rm("-rf", operand)).toEqual({ removed, stderr: "", exitCode: 0 });
+  });
+});
+
 test.skipIf(!isWindows)("-f forgives a name that ends in . or .. only if its parent is not there", async () => {
   using dir = tempDir("rm-dot", { "sub/b.txt": "" });
   const results: Record<string, [string, number]> = {};
@@ -536,10 +835,10 @@ test.skipIf(!isWindows)("-f forgives a name that ends in . or .. only if its par
     results[operand] = [stderr.toString(), exitCode];
   }
   expect(results).toEqual({
-    ".": ["rm: .: Invalid argument\n", 1],
-    "sub/.": ["rm: sub/.: Invalid argument\n", 1],
-    "sub/b.txt/.": ["rm: sub/b.txt/.: Invalid argument\n", 1],
-    "sub/b.txt/..": ["rm: sub/b.txt/..: Invalid argument\n", 1],
+    ".": ['rm: ".": "." and ".." may not be removed\n', 1],
+    "sub/.": ['rm: "sub/.": "." and ".." may not be removed\n', 1],
+    "sub/b.txt/.": ['rm: "sub/b.txt/.": "." and ".." may not be removed\n', 1],
+    "sub/b.txt/..": ['rm: "sub/b.txt/..": "." and ".." may not be removed\n', 1],
     "missing/.": ["", 0],
     "missing/..": ["", 0],
     "sub/missing/.": ["", 0],

@@ -188,6 +188,8 @@ fn to_uv_error(status: c_int) -> c_int {
         eai::BADHINTS => uv::UV_EAI_BADHINTS,
         eai::PROTOCOL => uv::UV_EAI_PROTOCOL,
         libc::EAI_SYSTEM if bun_sys::last_errno() != 0 => -bun_sys::last_errno(),
+        // With no cause in errno, Node reports ENOTFOUND.
+        libc::EAI_SYSTEM => uv::UV_EAI_NONAME,
         _ => uv::UV_EAI_FAIL,
     }
 }

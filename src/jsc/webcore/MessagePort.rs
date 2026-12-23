@@ -8,18 +8,19 @@ use bun_ptr::CellExt as _;
 use bun_removable_features::removable_body_behind_value;
 
 use super::active_object::{ActiveObject, OwnerContext};
-use super::envelope::{Envelope, Queue};
+use super::envelope::{Envelope, Queue, caught, message_error_for};
 use super::event::Event;
 use super::event_target::{Change, EventTarget, Overrides, Target};
 use super::global_scope::GlobalScope;
+use super::message_event::MessageEvent;
 use super::message_pipe::{Closed, End, TransferredPort};
-use super::structured_clone::{self, Failure, TransferList, each_in};
+use super::structured_clone::{self, Failure, TransferList, each_in, is_js_transferable, port_of};
 use super::transfer_list;
-use crate::bindgen::{IntoError as _, JsHeap, JsLocal, JsScope, JsWrapper, Result};
+use crate::bindgen::{Callable, IntoError as _, JsHeap, JsLocal, JsScope, JsWrapper, Result};
 use crate::event_loop::EventLoopKeepAlive;
 use crate::generated_bindgen::event::EventName;
-use crate::generated_bindgen::message_port::js_MessagePort as js;
-use crate::virtual_machine::VirtualMachine;
+use crate::generated_bindgen::message_port::{js_MessageEvent, js_MessagePort as js};
+use crate::virtual_machine::{AsyncHooksEvent, VirtualMachine};
 use crate::{
     JSArrayBuffer, JSGlobalObject, JSValue, JsRef, JsResult, MarkedList, Stopped, WeakDomContext,
 };
@@ -39,8 +40,12 @@ bitflags::bitflags! {
         const HAS_MESSAGE_LISTENER = 1 << 7;
         const HAS_CLOSE_LISTENER = 1 << 8;
         const UNREFED = 1 << 9;
+        /// As in Node, it counts as having one until `close` is fired.
+        const HAD_REF_WHEN_CLOSED = 1 << 10;
+        /// By `moveMessagePortToContext()`.
+        const IN_VM_CONTEXT = 1 << 11;
         /// Only of `parentPort`: the global scope has listeners of messages.
-        const GLOBAL_SCOPE_LISTENS = 1 << 10;
+        const GLOBAL_SCOPE_LISTENS = 1 << 12;
     }
 }
 
@@ -80,6 +85,7 @@ const MIN_MESSAGES_BEFORE_CLOSE: usize = 1000;
 static OVERRIDES: Overrides = Overrides {
     did_change_listeners: Some(did_change_listeners),
     dispatch: Some(dispatch_unless_detached),
+    has_bracketed_name: true,
     ..Overrides::NONE
 };
 
@@ -89,7 +95,12 @@ fn did_change_listeners<'a>(target: Target<'a>, heap: &JsHeap<'a>, change: Chang
     };
     let (port, target) = (object.payload_guard(), target.payload_guard());
     let has = |name| target.has_listeners(heap, name);
-    port.set(Flags::HAS_MESSAGE_LISTENER, has(EventName::Message));
+    let listens_for_messages = has(EventName::Message);
+    // As in Node, the first listener undoes `unref()`.
+    if listens_for_messages && !port.has(Flags::HAS_MESSAGE_LISTENER) && port.can_ref() {
+        port.set(Flags::UNREFED, false);
+    }
+    port.set(Flags::HAS_MESSAGE_LISTENER, listens_for_messages);
     port.set(Flags::HAS_CLOSE_LISTENER, has(EventName::Close));
     if let Change::Added(kind) = change
         && !port.has(Flags::DETACHED)
@@ -205,13 +216,19 @@ impl MessagePort {
         (self.keep_alive).set_active(is_wanted && !self.has(Flags::UNREFED));
     }
 
+    /// False if nothing would undo it. An end on another thread closes at any moment, and counts as closed from `close` on.
+    fn can_ref(&self) -> bool {
+        !self.has(Flags::DETACHED)
+            && !(self.has(Flags::CLOSE_EVENT_DISPATCHED) && self.end.is_other_closed_by_request())
+    }
+
     pub(crate) fn do_ref(&self) {
-        // Nothing would undo it.
-        if self.has(Flags::DETACHED) || self.end.is_other_closed_by_request() {
+        if !self.can_ref() {
             return;
         }
         self.set(Flags::UNREFED, false);
         self.kept_by_ref.set(self.this.upgrade());
+        self.end.watch_other(&self.this);
         self.update_keep_alive();
     }
 
@@ -223,6 +240,97 @@ impl MessagePort {
 
     pub(crate) fn has_ref(&self) -> bool {
         self.keep_alive.is_active()
+            || (self.has(Flags::HAD_REF_WHEN_CLOSED) && !self.has(Flags::CLOSE_EVENT_DISPATCHED))
+    }
+
+    // ── node:async_hooks ──
+
+    /// Empty if nothing ran.
+    #[inline]
+    pub(super) fn notify_async_hooks(
+        &self,
+        heap: &JsHeap<'_>,
+        event: AsyncHooksEvent,
+        value: JSValue,
+    ) -> JSValue {
+        if !VirtualMachine::get().emits_async_hooks_events.get() {
+            return JSValue::ZERO;
+        }
+        (self.context.realm(heap))
+            .map_or(JSValue::ZERO, |it| it.emit_async_hooks_event(event, value))
+    }
+
+    /// The ports of `event` become resources, and the listeners run in that of this port.
+    #[cold]
+    fn fire_in_async_resource<'a>(
+        &self,
+        this: Object<'a>,
+        cx: &mut JsScope<'a>,
+        event: JsWrapper<'a, Event>,
+    ) -> Completion {
+        let ports =
+            (event.downcast::<MessageEvent>()).and_then(|it| js_MessageEvent::ports(it, &cx.heap));
+        for index in 0..ports.map_or(0, |it| it.length()) {
+            let port = ports.map(|it| it.to_js().get_direct_index(cx.global(), index));
+            if let Some(Ok(port)) = port {
+                self.notify_async_hooks(&cx.heap, AsyncHooksEvent::MessagePortInit, port);
+            }
+        }
+        let id =
+            self.notify_async_hooks(&cx.heap, AsyncHooksEvent::MessagePortBefore, this.to_js());
+        cx.take_termination()?;
+        self.fire_message_event(this, cx, event)?;
+        if !id.is_empty() && id.is_number() {
+            self.notify_async_hooks(&cx.heap, AsyncHooksEvent::SignalAfter, id);
+        }
+        cx.take_termination()
+    }
+
+    // ── moveMessagePortToContext() ──
+
+    pub(super) fn move_to_vm_context<'a>(
+        this: Object<'a>,
+        heap: &JsHeap<'a>,
+        [wrap, emit]: [JsLocal<'a, Callable>; 2],
+    ) {
+        let port = this.payload_guard();
+        js::set_wrap(this, heap, wrap);
+        js::set_emit(this, heap, emit);
+        port.set(Flags::IN_VM_CONTEXT, true);
+        if !port.has(Flags::DETACHED) {
+            port.end.watch_other(&port.this);
+        }
+    }
+
+    /// `emit(this, didFail, data, ...ports)`
+    #[cold]
+    fn emit_in_vm_context<'a>(
+        &self,
+        this: Object<'a>,
+        cx: &mut JsScope<'a>,
+        envelope: Envelope,
+    ) -> Completion {
+        removable_body_behind_value!(MessageChannel, {
+            let (Some(wrap), Some(emit)) = (js::wrap(this, &cx.heap), js::emit(this, &cx.heap))
+            else {
+                return Ok(());
+            };
+            MarkedList::scope(|arguments| {
+                arguments.push(this.as_value().as_value());
+                arguments.push(JsLocal::boolean(false));
+                arguments.push(JsLocal::UNDEFINED);
+                match envelope.into_value_in_vm_context(cx, &self.context, wrap, arguments) {
+                    Ok(data) => arguments.set(2, data),
+                    Err(error) => {
+                        arguments.truncate(1);
+                        arguments.push(JsLocal::boolean(true));
+                        arguments.push(caught(cx, error)?);
+                    }
+                }
+                let arguments: Vec<_> = (0..).map_while(|index| arguments.get(index)).collect();
+                (emit.call_or_report(cx, JsLocal::UNDEFINED, &arguments)).map(drop)
+            })
+        })
     }
 
     // ── to receive ──
@@ -268,13 +376,57 @@ impl MessagePort {
 
     /// `receiveMessageOnPort()`
     pub(super) fn receive<'a>(
-        &self,
-        heap: &JsHeap<'a>,
-    ) -> Option<structured_clone::Result<JsLocal<'a>>> {
-        if self.has(Flags::DETACHED) || self.context.is_destroyed() {
+        this: Object<'a>,
+        cx: &mut JsScope<'a>,
+    ) -> Option<Result<'a, JsLocal<'a>>> {
+        let port = this.payload_guard();
+        if port.has(Flags::DETACHED) || port.context.is_destroyed() {
             return None;
         }
-        Some(self.take_message()?.into_value(heap, &self.context))
+        let (envelope, context) = (port.take_message()?, &port.context);
+        let wrap = (port.has(Flags::IN_VM_CONTEXT)).then(|| js::wrap(this, &cx.heap));
+        Some(match wrap.flatten() {
+            Some(wrap) => MarkedList::scope(|ports| {
+                envelope.into_value_in_vm_context(cx, context, wrap, ports)
+            }),
+            None => (envelope.into_value(cx, context)).map_err(|it| it.into_error(&cx.heap)),
+        })
+    }
+
+    #[inline]
+    fn deliver<'a>(
+        &self,
+        this: Object<'a>,
+        cx: &mut JsScope<'a>,
+        envelope: Envelope,
+    ) -> Completion {
+        if self.has(Flags::IN_VM_CONTEXT) {
+            return self.emit_in_vm_context(this, cx, envelope);
+        }
+        let event = match envelope.into_event(cx, &self.context) {
+            Ok(event) if VirtualMachine::get().emits_async_hooks_events.get() => {
+                return self.fire_in_async_resource(this, cx, event);
+            }
+            Ok(event) => event,
+            Err(failure) => message_error_for(cx, failure)?,
+        };
+        self.fire_message_event(this, cx, event)
+    }
+
+    fn fire_message_event<'a>(
+        &self,
+        this: Object<'a>,
+        cx: &mut JsScope<'a>,
+        event: JsWrapper<'a, Event>,
+    ) -> Completion {
+        let is_for_global_scope =
+            self.has(Flags::GLOBAL_SCOPE_LISTENS) && !self.has(Flags::HAS_MESSAGE_LISTENER);
+        let target = if is_for_global_scope {
+            GlobalScope::target(&cx.heap)
+        } else {
+            this.base()
+        };
+        EventTarget::fire(target, cx, event)
     }
 
     /// With the microtask checkpoint that follows.
@@ -285,18 +437,10 @@ impl MessagePort {
                 envelope.discard();
                 return Ok(());
             };
-            let event = envelope.into_event(cx, &self.context)?;
             let was_dispatching = self.has(Flags::DISPATCHING);
             self.set(Flags::DISPATCHING, true);
-            let is_for_global_scope =
-                self.has(Flags::GLOBAL_SCOPE_LISTENS) && !self.has(Flags::HAS_MESSAGE_LISTENER);
-            let target = if is_for_global_scope {
-                GlobalScope::target(&cx.heap)
-            } else {
-                object.base()
-            };
             let stores = js::async_context(object, &cx.heap);
-            let result = cx.with_async_context(stores, |cx| EventTarget::fire(target, cx, event));
+            let result = cx.with_async_context(stores, |cx| self.deliver(object, cx, envelope));
             self.set(Flags::DISPATCHING, was_dispatching);
             result?;
         }
@@ -358,15 +502,20 @@ impl MessagePort {
 
     // ── to send ──
 
-    fn check_transfer_list(&self, list: TransferList<'_, '_>) -> structured_clone::Result<()> {
+    fn check_transfer_list<'a>(
+        &self,
+        heap: &JsHeap<'a>,
+        list: TransferList<'_, 'a>,
+    ) -> structured_clone::Result<()> {
         for object in each_in(list) {
-            match object.as_wrapper::<MessagePortRef>() {
+            match port_of(heap, object) {
                 Some(port) if core::ptr::eq(Rc::as_ptr(&port.payload_guard().0), self) => {
                     return Err(Failure::PortIsSource);
                 }
                 Some(port) if port.payload_guard().is_gone() => return Err(Failure::PortIsGone),
                 Some(_) => {}
                 None if object.downcast::<JSArrayBuffer>().is_some() => {}
+                None if is_js_transferable(heap, object) => {}
                 None => return Err(Failure::InvalidTransferable),
             }
         }
@@ -385,7 +534,7 @@ impl MessagePort {
             MarkedList::scope(|list| {
                 transfer_list::read_for_port(cx, options, list)?;
                 let list = transfer_list::unless_empty(list);
-                let checked = self.check_transfer_list(list);
+                let checked = self.check_transfer_list(&cx.heap, list);
                 Result::Ok(checked.and_then(|()| Envelope::new(cx, message, list)))
             })?
         };
@@ -421,9 +570,11 @@ impl MessagePort {
             port.set(Flags::STARTED, false);
             EventTarget::remove_all_listeners(this.base(), heap);
             port.do_unref();
+            let transferred = port.end.detach(port.taken.take());
+            port.notify_async_hooks(heap, AsyncHooksEvent::MessagePortDestroy, this.to_js());
             port.context.leave();
             this.base().payload_guard().leave_context();
-            port.end.detach(port.taken.take())
+            transferred
         })
     }
 
@@ -459,6 +610,7 @@ impl MessagePort {
     }
 
     fn close_now(&self) {
+        let had_ref = self.has_ref();
         if !self.close_end() {
             return;
         }
@@ -467,6 +619,7 @@ impl MessagePort {
             self.remove_all_listeners(JsHeap::from_global(vm.global()));
             return self.keep_object_if_needed();
         }
+        self.set(Flags::HAD_REF_WHEN_CLOSED, had_ref);
         self.set(Flags::CLOSE_EVENT_QUEUED, true);
         self.keep_object_if_needed();
         let this = self.this.upgrade().expect("it is borrowed from a ref");
@@ -485,22 +638,28 @@ impl MessagePort {
         }
         let object = self.object(&cx.heap);
         self.set(Flags::CLOSE_EVENT_DISPATCHED, true);
-        match object {
-            Some(object)
-                if self.has(Flags::HAS_CLOSE_LISTENER) && self.context.is_realm_running() =>
-            {
-                let event = Event::create(&cx.heap, EventName::Close);
-                let stores = js::async_context(object, &cx.heap);
-                cx.with_async_context(stores, |cx| EventTarget::fire(object.base(), cx, event))
-            }
-            _ => Ok(()),
+        let Some(object) = object else {
+            return Ok(());
+        };
+        if self.has(Flags::HAS_CLOSE_LISTENER) && self.context.is_realm_running() {
+            let event = Event::create(&cx.heap, EventName::Close);
+            let stores = js::async_context(object, &cx.heap);
+            cx.with_async_context(stores, |cx| EventTarget::fire(object.base(), cx, event))?;
         }
+        self.notify_async_hooks(
+            &cx.heap,
+            AsyncHooksEvent::MessagePortDestroy,
+            object.to_js(),
+        );
+        cx.take_termination()
     }
 
     pub(super) fn other_closed(&self) -> Completion {
         let result = self.context.with_scope(|cx| {
-            let result =
-                (self.dispatch_what_has_arrived(cx)).and_then(|()| self.dispatch_close_event(cx));
+            let result = self.dispatch_what_has_arrived(cx).and_then(|()| {
+                self.do_unref();
+                self.dispatch_close_event(cx)
+            });
             self.do_unref();
             self.keep_object_if_needed();
             result
@@ -558,7 +717,6 @@ impl Drop for CloseEventTask {
 
 impl MessagePort {
     pub(crate) fn do_close(&self, cx: &mut JsScope<'_>) -> Completion {
-        self.do_unref();
         self.close(cx)
     }
 

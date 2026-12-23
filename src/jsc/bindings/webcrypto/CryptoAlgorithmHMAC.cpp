@@ -28,7 +28,6 @@
 
 #if ENABLE(WEB_CRYPTO)
 
-#include "CryptoAlgorithmHmacKeyParams.h"
 #include "CryptoKeyHMAC.h"
 #include <variant>
 #include <wtf/text/Base64.h>
@@ -41,11 +40,6 @@ static constexpr auto ALG224 = "HS224"_s;
 static constexpr auto ALG256 = "HS256"_s;
 static constexpr auto ALG384 = "HS384"_s;
 static constexpr auto ALG512 = "HS512"_s;
-}
-
-static inline bool usagesAreInvalidForCryptoAlgorithmHMAC(CryptoKeyUsageBitmap usages)
-{
-    return usages & (CryptoKeyUsageEncrypt | CryptoKeyUsageDecrypt | CryptoKeyUsageDeriveKey | CryptoKeyUsageDeriveBits | CryptoKeyUsageWrapKey | CryptoKeyUsageUnwrapKey | CryptoKeyUsageKemMask);
 }
 
 Ref<CryptoAlgorithm> CryptoAlgorithmHMAC::create()
@@ -76,17 +70,7 @@ void CryptoAlgorithmHMAC::verify(const CryptoAlgorithmParameters&, Ref<CryptoKey
 
 void CryptoAlgorithmHMAC::generateKey(const CryptoAlgorithmParameters& parameters, bool extractable, CryptoKeyUsageBitmap usages, KeyOrKeyPairCallback&& callback, ExceptionCallback&& exceptionCallback, ScriptExecutionContext&)
 {
-    const auto& hmacParameters = downcast<CryptoAlgorithmHmacKeyParams>(parameters);
-
-    if (usagesAreInvalidForCryptoAlgorithmHMAC(usages)) {
-        exceptionCallback(SyntaxError, "Unsupported key usage for an HMAC key"_s);
-        return;
-    }
-
-    if (hmacParameters.length && !hmacParameters.length.value()) {
-        exceptionCallback(OperationError, ""_s);
-        return;
-    }
+    const auto& hmacParameters = std::get<CryptoAlgorithmHmacKeyParams>(parameters.dictionary);
 
     auto result = CryptoKeyHMAC::generate(hmacParameters.length.value_or(0), hmacParameters.hashIdentifier, extractable, usages);
     if (!result) {
@@ -101,23 +85,7 @@ void CryptoAlgorithmHMAC::importKey(CryptoKeyFormat format, KeyData&& data, cons
 {
     using namespace CryptoAlgorithmHMACInternal;
 
-    const auto& hmacParameters = downcast<CryptoAlgorithmHmacKeyParams>(parameters);
-
-    if (usagesAreInvalidForCryptoAlgorithmHMAC(usages)) {
-        // Node's import-path wording drops the article.
-        exceptionCallback(SyntaxError, "Unsupported key usage for HMAC key"_s);
-        return;
-    }
-
-    // Node validates HmacImportParams.length in its WebIDL converter.
-    if (hmacParameters.length && !*hmacParameters.length) {
-        exceptionCallback(DataError, "HmacImportParams.length cannot be 0"_s);
-        return;
-    }
-    if (hmacParameters.length && *hmacParameters.length % 8) {
-        exceptionCallback(NotSupportedError, "Unsupported HmacImportParams.length"_s);
-        return;
-    }
+    const auto& hmacParameters = std::get<CryptoAlgorithmHmacKeyParams>(parameters.dictionary);
 
     RefPtr<CryptoKeyHMAC> result;
     switch (format) {
@@ -128,7 +96,7 @@ void CryptoAlgorithmHMAC::importKey(CryptoKeyFormat format, KeyData&& data, cons
             exceptionCallback(DataError, "Zero-length key is not supported"_s);
             return;
         }
-        if (hmacParameters.length && *hmacParameters.length != keyData.size() * 8) {
+        if (hmacParameters.length && (*hmacParameters.length + 7) / 8 != keyData.size()) {
             exceptionCallback(DataError, "Invalid key length"_s);
             return;
         }
@@ -136,9 +104,7 @@ void CryptoAlgorithmHMAC::importKey(CryptoKeyFormat format, KeyData&& data, cons
         break;
     }
     case CryptoKeyFormat::Jwk: {
-        // Only reached with a non-null alg (the import arm checks first);
-        // no JWK alg spelling exists for the SHA3 hashes, so they fall
-        // through to the mismatch default.
+        // No JWK alg exists for the SHA3 hashes.
         auto checkAlgCallback = [](CryptoAlgorithmIdentifier hash, const String& alg) -> bool {
             switch (hash) {
             case CryptoAlgorithmIdentifier::SHA_1:
@@ -152,41 +118,10 @@ void CryptoAlgorithmHMAC::importKey(CryptoKeyFormat format, KeyData&& data, cons
             case CryptoAlgorithmIdentifier::SHA_512:
                 return alg == ALG512;
             default:
-                return false;
+                return true;
             }
         };
         auto& jwk = std::get<JsonWebKey>(data);
-        if (jwk.kty.isNull()) {
-            exceptionCallback(DataError, "Invalid keyData"_s);
-            return;
-        }
-        if (jwk.kty != "oct"_s) {
-            exceptionCallback(DataError, "Invalid JWK \"kty\" Parameter"_s);
-            return;
-        }
-        if (jwk.k.isNull()) {
-            exceptionCallback(DataError, "Invalid keyData"_s);
-            return;
-        }
-        // Node validates use/key_ops/ext before alg and the decoded key
-        // (verified against v26.3.0: a bad "use" wins over a bad "alg",
-        // a bad key, or a length mismatch).
-        if (usages && !jwk.use.isNull() && jwk.use != "sig"_s) {
-            exceptionCallback(DataError, "Invalid JWK \"use\" Parameter"_s);
-            return;
-        }
-        if (jwk.hasDuplicateKeyOps) {
-            exceptionCallback(DataError, "Duplicate key operation"_s);
-            return;
-        }
-        if (jwk.key_ops && ((jwk.usages & usages) != usages)) {
-            exceptionCallback(DataError, "Key operations and usage mismatch"_s);
-            return;
-        }
-        if (jwk.ext && !jwk.ext.value() && extractable) {
-            exceptionCallback(DataError, "JWK \"ext\" Parameter and extractable mismatch"_s);
-            return;
-        }
         if (!jwk.alg.isNull() && !checkAlgCallback(hmacParameters.hashIdentifier, jwk.alg)) {
             exceptionCallback(DataError, "JWK \"alg\" does not match the requested algorithm"_s);
             return;
@@ -198,7 +133,7 @@ void CryptoAlgorithmHMAC::importKey(CryptoKeyFormat format, KeyData&& data, cons
             exceptionCallback(DataError, "Zero-length key is not supported"_s);
             return;
         }
-        if (hmacParameters.length && *hmacParameters.length != keyBytes->size() * 8) {
+        if (hmacParameters.length && (*hmacParameters.length + 7) / 8 != keyBytes->size()) {
             exceptionCallback(DataError, "Invalid key length"_s);
             return;
         }
@@ -228,9 +163,15 @@ void CryptoAlgorithmHMAC::exportKey(CryptoKeyFormat format, Ref<CryptoKey>&& key
     KeyData result;
     switch (format) {
     case CryptoKeyFormat::RawSecret:
-    case CryptoKeyFormat::Raw:
-        result = Vector<uint8_t>(hmacKey.key());
+    case CryptoKeyFormat::Raw: {
+        Vector<uint8_t> bytes;
+        if (!bytes.tryAppend(hmacKey.key().span())) {
+            exceptionCallback(OperationError, ""_s);
+            return;
+        }
+        result = WTF::move(bytes);
         break;
+    }
     case CryptoKeyFormat::Jwk: {
         JsonWebKey jwk = hmacKey.exportJwk();
         if (jwk.k.isNull()) {

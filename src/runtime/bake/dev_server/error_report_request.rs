@@ -89,6 +89,7 @@ impl ErrorReportRequest {
                 code_type: ZigStackFrameCode::NONE,
                 is_async: false,
                 remapped: false,
+                uses_own_source_map: false,
                 is_of_throw: false,
                 jsc_stack_frame_index: -1,
             });

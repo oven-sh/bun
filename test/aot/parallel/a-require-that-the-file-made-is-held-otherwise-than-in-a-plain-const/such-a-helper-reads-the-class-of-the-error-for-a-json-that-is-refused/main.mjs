@@ -4,7 +4,7 @@ function see(moduleUrl) {
   try {
     console.log("SAID", require("./blank.json"));
   } catch (error) {
-    console.log("SAID blank threw", error.name, "|", error.message);
+    console.log("SAID blank threw", error.name, "|", error.message.replace(/^.*[\\/]/, ""));
   }
   try {
     console.log("SAID", require("./broken.json"));

@@ -1,4 +1,4 @@
-// Ported from Node.js v26.3.0 lib/internal/readline/emitKeypressEvents.js for Bun's node:repl.
+// Ported from Node.js v26.12.1 lib/internal/readline/emitKeypressEvents.js for Bun's node:repl.
 // Attribution: derived from Node.js, MIT licensed (Node.js contributors).
 // prettier-ignore
 const primordials = require("internal/repl/node-primordials");
@@ -35,7 +35,7 @@ interface KeypressOptions {
   isCompletionEnabled?: boolean;
 }
 
-function emitKeypressEvents(stream: KeypressStream, iface: KeypressOptions = {}) {
+function emitKeypressEvents(stream: KeypressStream, iface: KeypressOptions = { __proto__: null } as any) {
   if (stream[KEYPRESS_DECODER]) return;
 
   stream[KEYPRESS_DECODER] = new StringDecoder("utf8");

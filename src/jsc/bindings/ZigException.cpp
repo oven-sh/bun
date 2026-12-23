@@ -33,6 +33,7 @@
 #include "JavaScriptCore/StackFrame.h"
 #include "JavaScriptCore/VM.h"
 #include "ZigGlobalObject.h"
+#include "DOMExceptionBinding.h"
 #include "helpers.h"
 #include "JavaScriptCore/JSObjectInlines.h"
 
@@ -43,6 +44,7 @@
 #include "wtf/text/StringToIntegerConversion.h"
 
 #include "ErrorStackFrame.h"
+#include "NodeCommandLine.h"
 #include "ErrorStackTrace.h"
 #include "ObjectBindings.h"
 
@@ -279,6 +281,8 @@ public:
 
     WTF::StringView stack;
     unsigned int offset = 0;
+    // As `node`, the frame of an anonymous function has no parentheses.
+    bool acceptsBareLocations = false;
 
     V8StackTraceIterator(WTF::StringView stack_)
         : stack(stack_)
@@ -344,7 +348,7 @@ public:
             }
 
             // The code of a module or a script has no name, and so no parentheses around its location.
-            if (!endsWithLineAndColumn(line)) {
+            if (!acceptsBareLocations && !endsWithLineAndColumn(line)) {
                 offset = stack.length();
                 return false;
             }
@@ -677,7 +681,7 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
         except.type = 8;
     }
     if (except.type == SYNTAX_ERROR_CODE) {
-        except.message = Bun::toStringRef(err->sanitizedMessageString(global));
+        except.message = Bun::toStringRef(Bun::sanitizedErrorMessage(global, err));
     } else {
         // This one intentionally calls getters.
         JSC::JSValue message = obj->getIfPropertyExists(global, vm.propertyNames->message);
@@ -691,7 +695,7 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
             if (!scope.clearExceptionExceptTermination()) [[unlikely]]
                 return;
         } else {
-            except.message = Bun::toStringRef(err->sanitizedMessageString(global));
+            except.message = Bun::toStringRef(Bun::sanitizedErrorMessage(global, err));
         }
     }
 
@@ -699,7 +703,7 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
         return;
     }
 
-    except.name = Bun::toStringRef(err->sanitizedNameString(global));
+    except.name = Bun::toStringRef(Bun::sanitizedErrorName(global, err));
     if (!scope.clearExceptionExceptTermination()) [[unlikely]] {
         return;
     }
@@ -783,6 +787,14 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
                 if (!stack.isEmpty()) {
 
                     V8StackTraceIterator iterator(stack);
+                    if (Bun__pretendsToBeNode) [[unlikely]] {
+                        String message = except.message.toWTFString();
+                        String header = message.isEmpty() ? except.name.toWTFString() : tryMakeString(": "_s, message);
+                        if (auto start = stack.find(header); start < stack.find('\n') && StringView(stack).substring(start + header.length()).startsWith("\n    at "_s)) {
+                            iterator.offset = start + header.length();
+                            iterator.acceptsBareLocations = true;
+                        }
+                    }
                     const uint8_t frame_count = except.stack.frames_cap;
 
                     except.stack.frames_len = 0;

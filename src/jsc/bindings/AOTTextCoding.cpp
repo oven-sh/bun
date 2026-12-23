@@ -2,6 +2,7 @@
 
 #if ENABLE(AOT)
 
+#include "BunString.h"
 #include "ConvertUTF8.h"
 #include "GeneratedTextDecoder.h"
 #include "GeneratedTextEncoder.h"
@@ -199,7 +200,7 @@ template<typename CharacterType>
 static JSC::JSString* tryCreateString(JSC::VM& vm, std::span<const CharacterType> characters)
 {
     std::span<CharacterType> copy;
-    RefPtr<StringImpl> impl = StringImpl::tryCreateUninitialized(characters.size(), copy);
+    RefPtr<StringImpl> impl = tryCreateUninitializedStringForBytes(characters.size(), copy);
     if (!impl) [[unlikely]]
         return nullptr;
     memcpy(copy.data(), characters.data(), characters.size_bytes());
@@ -225,7 +226,7 @@ template<typename CharacterType>
 static JSC::JSString* tryDecodeValidUTF8(JSC::VM& vm, std::span<const uint8_t> bytes)
 {
     std::span<CharacterType> characters;
-    RefPtr<StringImpl> impl = StringImpl::tryCreateUninitialized(simdutf::utf16_length_from_utf8(bytes), characters);
+    RefPtr<StringImpl> impl = tryCreateUninitializedStringForBytes(simdutf::utf16_length_from_utf8(bytes), characters);
     if (!impl || !convertUTF8Exactly(bytes, characters)) [[unlikely]]
         return nullptr;
     return JSC::jsString(vm, String(impl.releaseNonNull()));
@@ -253,7 +254,7 @@ static JSC::JSString* tryDecodeUTF8(JSC::VM& vm, std::span<const uint8_t> bytes,
         if (!WTF::charactersAreAllLatin1(decoded))
             return tryCreateString(vm, decoded);
         std::span<Latin1Character> narrow;
-        RefPtr<StringImpl> impl = StringImpl::tryCreateUninitialized(length, narrow);
+        RefPtr<StringImpl> impl = tryCreateUninitializedStringForBytes(length, narrow);
         if (!impl) [[unlikely]]
             return nullptr;
         StringImpl::copyCharacters(narrow, decoded);

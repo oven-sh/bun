@@ -128,3 +128,38 @@ test.concurrent("runs the next test after a retried test rejects with a value th
     exitCode: 1,
   });
 });
+
+test("a test or a hook that is a bound function fails when it throws", async () => {
+  using dir = tempDir("bound-callback", {
+    "bound.test.js": `
+      import { beforeEach, describe, test } from "bun:test";
+      function fail(message) {
+        throw new Error(message);
+      }
+      test("test", fail.bind(null, "in the test"));
+      describe("hook", () => {
+        beforeEach(fail.bind(null, "in the hook"));
+        test("body", () => console.log("body ran"));
+      });
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "bound.test.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({
+    stdout: stdout.split("\n").slice(1).join("\n"),
+    errors: stderr.match(/^error: .*$/gm),
+    summary: stderr.match(/^ *\d+ (?:pass|fail)$/gm)?.map(line => line.trim()),
+    exitCode,
+  }).toEqual({
+    stdout: "",
+    errors: ["error: in the test", "error: in the hook"],
+    summary: ["0 pass", "2 fail"],
+    exitCode: 1,
+  });
+});

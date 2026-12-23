@@ -2,6 +2,7 @@
 
 #include "root.h"
 #include "JSCallbackArgs.h"
+#include "NodeAsyncHooks.h"
 
 namespace Bun {
 
@@ -13,7 +14,7 @@ class NodeCryptoJob {
 public:
     // `Ctx` is plain data, which the synchronous form keeps on the stack.
     template<typename Ctx, typename... Args>
-    static void schedule(JSC::JSGlobalObject* globalObject, JSC::JSValue callback, Args&&... args)
+    static void schedule(JSC::JSGlobalObject* globalObject, AsyncHooksEvent request, JSC::JSValue callback, Args&&... args)
     {
         class Job final : public NodeCryptoJob {
         public:
@@ -28,7 +29,7 @@ public:
 
             Ctx m_ctx;
         };
-        schedule(globalObject, callback, makeUnique<Job>(std::forward<Args>(args)...));
+        schedule(globalObject, request, callback, makeUnique<Job>(std::forward<Args>(args)...));
     }
 
     virtual ~NodeCryptoJob() = default;
@@ -37,7 +38,7 @@ public:
 
 private:
     NodeCryptoJob() = default;
-    static void schedule(JSC::JSGlobalObject*, JSC::JSValue callback, std::unique_ptr<NodeCryptoJob>&&);
+    static void schedule(JSC::JSGlobalObject*, AsyncHooksEvent request, JSC::JSValue callback, std::unique_ptr<NodeCryptoJob>&&);
 };
 
 } // namespace Bun

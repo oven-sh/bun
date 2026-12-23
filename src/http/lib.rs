@@ -229,6 +229,8 @@ pub struct Flags {
     pub redirect_credentials: RedirectCredentialsPolicy,
     /// While all connections are taken, this request lets the ones without the flag go first.
     pub yields_to_other_requests: bool,
+    /// The connection fields that a proxy gets are those of Node.js's `fetch`.
+    pub uses_node_proxy_headers: bool,
 }
 
 impl Default for Flags {
@@ -238,6 +240,7 @@ impl Default for Flags {
             disable_keepalive: false,
             pool_bypass: PoolBypass::Off,
             disable_decompression: false,
+            uses_node_proxy_headers: false,
             unfinished_stream: UnfinishedStream::Reject,
             did_have_handshaking_error: false,
             reused_socket_verification: PeerVerification::None,
@@ -677,6 +680,16 @@ impl<'a> ProxySettings<'a> {
         Self::new(http, https, env.no_proxy_list())
     }
 
+    /// undici's `EnvHttpProxyAgent`, which falls back to the `http` proxy.
+    pub fn like_node(http_proxy: &[u8], https_proxy: &[u8], no_proxy: &[u8]) -> Option<Self> {
+        let https_proxy = if https_proxy.is_empty() {
+            http_proxy
+        } else {
+            https_proxy
+        };
+        Self::new(Some(http_proxy), Some(https_proxy), no_proxy)
+    }
+
     /// Build from an explicit `proxy` option. The same proxy is used for both
     /// schemes. `NO_PROXY` is consulted per hop unless `respect_no_proxy` is false.
     pub fn from_explicit(
@@ -691,6 +704,12 @@ impl<'a> ProxySettings<'a> {
         };
         Self::new(Some(proxy_href), Some(proxy_href), no_proxy)
     }
+}
+
+/// What the handshake with an `https:` proxy uses in place of the request's TLS options.
+pub struct ProxyTls {
+    pub props: Option<ssl_config::SharedPtr>,
+    pub reject_unauthorized: bool,
 }
 
 pub(crate) struct Proxy<'a> {
@@ -791,6 +810,7 @@ pub struct HTTPClient<'a> {
 
     pub(crate) state: InternalState<'a>,
     pub(crate) tls_props: Option<ssl_config::SharedPtr>,
+    pub(crate) proxy_tls: Option<ProxyTls>,
     /// The custom SSL context used for this request (None = default context).
     /// Set by HTTPThread.connect() when using custom TLS configs.
     pub(crate) custom_ssl_ctx: Option<RefPtr<HttpsContext>>,
@@ -1173,6 +1193,7 @@ fn write_proxy_connect(writer: &mut Vec<u8>, client: &HTTPClient) {
         port,
         client.proxy_authorization.as_deref(),
         client.proxy_headers.as_ref(),
+        client.flags.uses_node_proxy_headers,
     );
 }
 
@@ -1184,6 +1205,7 @@ pub fn write_connect_request(
     port: &[u8],
     proxy_authorization: Option<&[u8]>,
     proxy_headers: Option<&Headers>,
+    like_node: bool,
 ) {
     let user_provided = |name: &[u8]| proxy_headers.is_some_and(|hdrs| hdrs.get(name).is_some());
 
@@ -1202,7 +1224,11 @@ pub fn write_connect_request(
     }
 
     if !user_provided(b"proxy-connection") {
-        writer.extend_from_slice(b"Proxy-Connection: Keep-Alive\r\n");
+        writer.extend_from_slice(if like_node {
+            b"connection: close\r\nproxy-connection: keep-alive\r\n"
+        } else {
+            b"Proxy-Connection: Keep-Alive\r\n"
+        });
     }
 
     write_proxy_auth_and_headers(writer, proxy_authorization, proxy_headers);
@@ -1226,7 +1252,10 @@ fn write_proxy_request(writer: &mut Vec<u8>, request: &Request<'_>, client: &HTT
         writer.extend_from_slice(url.port);
     }
     writer.extend_from_slice(request.path);
-    writer.extend_from_slice(b" HTTP/1.1\r\nProxy-Connection: Keep-Alive\r\n");
+    writer.extend_from_slice(b" HTTP/1.1\r\n");
+    if !client.flags.uses_node_proxy_headers {
+        writer.extend_from_slice(b"Proxy-Connection: Keep-Alive\r\n");
+    }
 
     write_proxy_auth_and_headers(
         writer,
@@ -1571,11 +1600,26 @@ impl<'a> HTTPClient<'a> {
         }
     }
 
+    fn current_proxy_tls(&self) -> Option<&ProxyTls> {
+        self.http_proxy().and(self.proxy_tls.as_ref())
+    }
+
+    /// The TLS options of the outer socket.
+    pub(crate) fn socket_tls_props(&self) -> Option<&ssl_config::SharedPtr> {
+        (self.current_proxy_tls()).map_or(self.tls_props.as_ref(), |tls| tls.props.as_ref())
+    }
+
+    pub(crate) fn socket_rejects_unauthorized(&self) -> bool {
+        (self.current_proxy_tls()).map_or(self.flags.reject_unauthorized, |tls| {
+            tls.reject_unauthorized
+        })
+    }
+
     /// How this request authenticates the peer of its outer socket on a fresh
     /// handshake (an HTTPS proxy's own certificate always takes the native path).
     pub(crate) fn socket_verification(&self) -> PeerVerification {
         if self.http_proxy().is_some() {
-            if self.flags.reject_unauthorized {
+            if self.socket_rejects_unauthorized() {
                 PeerVerification::Native
             } else {
                 PeerVerification::None
@@ -1627,8 +1671,12 @@ impl<'a> HTTPClient<'a> {
         ssl: &mut boringssl::c::SSL,
         allow_proxy_url: bool,
     ) -> ControlFlow<NextStep> {
-        if self.wants_server_identity_check() {
-            let enforce = self.flags.reject_unauthorized;
+        let enforce = if allow_proxy_url {
+            self.socket_rejects_unauthorized()
+        } else {
+            self.flags.reject_unauthorized
+        };
+        if enforce || self.wants_server_identity_check() {
             if let Some(cert_chain) = boringssl::c::SSL_get_peer_cert_chain(ssl) {
                 if let Some(x509) = boringssl::c::sk_X509_value(cert_chain, 0) {
                     let hostname = get_tls_hostname(self, allow_proxy_url);
@@ -1783,7 +1831,7 @@ impl<'a> HTTPClient<'a> {
 
                 configure_http_client_with_alpn(ssl, host_z, self.alpn_offer());
 
-                if self.flags.reject_unauthorized {
+                if self.socket_rejects_unauthorized() {
                     socket.set_inline_reject();
                 }
 
@@ -1941,16 +1989,20 @@ impl<'a> HTTPClient<'a> {
         {
             return false;
         }
-        h3_alt_svc_enabled() && !self.flags.h3_alt_svc_failed
+        h3_alt_svc_enabled()
+            && !self.flags.h3_alt_svc_failed
+            && !self.has_tls_options_unsupported_by_h3()
     }
 
     /// QUIC only runs over TLS 1.3, where a `ciphers` list doesn't apply.
     fn has_tls_options_unsupported_by_h3(&self) -> bool {
-        self.tls_props.as_ref().is_some_and(|tls| {
-            let max = tls.get().ssl_max_version;
-            tls.get().ssl_ciphers.is_some()
-                || (max != 0 && max < i32::from(bun_boringssl_sys::TLS1_3_VERSION))
-        })
+        let tls = self.tls_props.as_ref().map(|tls| tls.get());
+        let max = match tls.map_or(0, |tls| tls.ssl_max_version) {
+            0 => i32::from(Global::Bun__Node__TLSMaxVersion.load(Ordering::Relaxed)),
+            max => max,
+        };
+        tls.is_some_and(|tls| tls.ssl_ciphers.is_some())
+            || (max != 0 && max < i32::from(bun_boringssl_sys::TLS1_3_VERSION))
     }
 
     pub(crate) fn first_call<const IS_SSL: bool>(

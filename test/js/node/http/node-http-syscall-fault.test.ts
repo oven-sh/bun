@@ -3,11 +3,57 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tls as certs, isWindows } from "harness";
 import { once } from "node:events";
 import http from "node:http";
+import https from "node:https";
 import net from "node:net";
+import tls from "node:tls";
 
 const skip = !fault.available() || isWindows;
 
 afterEach(() => fault.clear());
+
+// These faults are for the server's descriptor alone.
+describe.skipIf(skip)("no request is served while the kernel holds a short refusal back", () => {
+  const message = "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n";
+
+  async function visit(transport: "TCP" | tls.SecureVersion, turnAway: (socket: net.Socket) => unknown) {
+    let requests = 0;
+    await using server =
+      transport === "TCP"
+        ? http.createServer()
+        : https.createServer({ ...certs, requestCert: true, rejectUnauthorized: false });
+    server.on("request", (_req, res) => (requests++, res.end("secret")));
+    server.on(transport === "TCP" ? "connection" : "secureConnection", socket => {
+      fault.set({ syscall: "send", action: "short", bytes: 4, fd: socket._handle.fd, repeat: -1 });
+      turnAway(socket);
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const options = { port: (server.address() as net.AddressInfo).port, host: "127.0.0.1" };
+    const client =
+      transport === "TCP"
+        ? net.connect(options)
+        : tls.connect({ ...options, rejectUnauthorized: false, maxVersion: transport });
+    let received = "";
+    client.on("data", chunk => (received += chunk)).write("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    await new Promise(resolve => client.on("error", () => {}).once("close", resolve));
+    return { requests, received };
+  }
+
+  describe.each(["TCP", "TLSv1.2", "TLSv1.3"] as const)("%s", transport => {
+    test.each<[string, (socket: net.Socket) => unknown]>([
+      ["end(data)", socket => socket.end(message)],
+      ["end(data, destroy)", socket => socket.end(message, () => socket.destroy())],
+      ["write(data), destroySoon()", socket => (socket.write(message), socket.destroySoon())],
+    ])("%s", async (_way, turnAway) => {
+      expect(await visit(transport, turnAway)).toEqual({ requests: 0, received: message });
+    });
+  });
+
+  // The close waits for records that TLS has sealed.
+  test.each(["TLSv1.2", "TLSv1.3"] as const)("%s: write(data), destroy()", async transport => {
+    const result = await visit(transport, socket => (socket.write(message), socket.destroy()));
+    expect(result).toEqual({ requests: 0, received: message });
+  });
+});
 
 // In-process http tests share the process-wide fault table between client
 // and server, which makes errno injection ambiguous. Tests that need a
@@ -403,6 +449,47 @@ describe.skipIf(skip).each(["http", "https"])("%s: the end of the response is un
           client = require(isTls ? "node:tls" : "node:net").connect(to).on("data", chunk => (received += chunk));
           client.on("error", error => events.push(error.code));
           client.write(ahead + ${JSON.stringify(sameRead)});
+        });
+        process.on("exit", () => console.log(events.join(), received.split("\\r\\n\\r\\n")[1]));
+        `,
+      ],
+      env: { ...bunEnv, KEY: certs.key, CERT: certs.cert },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr }).toEqual({ stdout: "/ahead,finish,close whole\n", stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+});
+
+describe.skipIf(skip).each(["http", "https"])("%s: the end of the response is unsent", protocol => {
+  test.concurrent.each(["end", "destroySoon"])("at socket.%s(), ahead of another request", async method => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        /* js */ `
+        const { socketFaultInjection: fault } = require("bun:internal-for-testing");
+        const isTls = ${protocol === "https"};
+        const events = [];
+        let received = "";
+        const server = require("node:${protocol}").createServer(isTls ? { key: process.env.KEY, cert: process.env.CERT } : {});
+        server.on("request", (req, res) => {
+          events.push(req.url);
+          if (req.url === "/behind") return;
+          req.socket.on("close", () => (events.push("close"), server.close()));
+          res.on("finish", () => events.push("finish"));
+          fault.set({ syscall: "send", action: "zero", repeat: -1 });
+          res.end("whole");
+          req.socket.${method}();
+          setImmediate(fault.clear);
+        });
+        server.listen(0, "127.0.0.1", () => {
+          const to = { port: server.address().port, host: "127.0.0.1", rejectUnauthorized: false };
+          const client = require(isTls ? "node:tls" : "node:net").connect(to).on("data", chunk => (received += chunk));
+          client.on("error", error => events.push(error.code));
+          client.write(["/ahead", "/behind"].map(path => "GET " + path + " HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n").join(""));
         });
         process.on("exit", () => console.log(events.join(), received.split("\\r\\n\\r\\n")[1]));
         `,

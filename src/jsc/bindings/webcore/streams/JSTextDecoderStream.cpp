@@ -35,11 +35,11 @@ namespace WebCore {
 using namespace JSC;
 using namespace Bun::WebStreams;
 
-static JSC_DECLARE_CUSTOM_GETTER(jsTextDecoderStreamPrototypeGetter_encoding);
-static JSC_DECLARE_CUSTOM_GETTER(jsTextDecoderStreamPrototypeGetter_fatal);
-static JSC_DECLARE_CUSTOM_GETTER(jsTextDecoderStreamPrototypeGetter_ignoreBOM);
-static JSC_DECLARE_CUSTOM_GETTER(jsTextDecoderStreamPrototypeGetter_readable);
-static JSC_DECLARE_CUSTOM_GETTER(jsTextDecoderStreamPrototypeGetter_writable);
+static JSC_DECLARE_HOST_FUNCTION(jsTextDecoderStreamPrototypeGetter_encoding);
+static JSC_DECLARE_HOST_FUNCTION(jsTextDecoderStreamPrototypeGetter_fatal);
+static JSC_DECLARE_HOST_FUNCTION(jsTextDecoderStreamPrototypeGetter_ignoreBOM);
+static JSC_DECLARE_HOST_FUNCTION(jsTextDecoderStreamPrototypeGetter_readable);
+static JSC_DECLARE_HOST_FUNCTION(jsTextDecoderStreamPrototypeGetter_writable);
 static JSC_DECLARE_HOST_FUNCTION(jsTextDecoderStreamPrototype_inspectCustom);
 
 using JSTextDecoderStreamPrototype = JSDOMPrototype<JSTextDecoderStream>;
@@ -119,11 +119,11 @@ JSC_ANNOTATE_HOST_FUNCTION(JSTextDecoderStreamConstructorConstruct, JSTextDecode
 
 static const HashTableValue JSTextDecoderStreamPrototypeTableValues[] = {
     { "constructor"_s, static_cast<unsigned>(JSC::PropertyAttribute::DontEnum), NoIntrinsic, { HashTableValue::GetterSetterType, JSTextDecoderStreamPrototype::constructorGetter, 0 } },
-    { "encoding"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsTextDecoderStreamPrototypeGetter_encoding, 0 } },
-    { "fatal"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsTextDecoderStreamPrototypeGetter_fatal, 0 } },
-    { "ignoreBOM"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsTextDecoderStreamPrototypeGetter_ignoreBOM, 0 } },
-    { "readable"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsTextDecoderStreamPrototypeGetter_readable, 0 } },
-    { "writable"_s, static_cast<unsigned>(JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::CustomAccessor), NoIntrinsic, { HashTableValue::GetterSetterType, jsTextDecoderStreamPrototypeGetter_writable, 0 } },
+    { "encoding"_s, static_cast<unsigned>(JSC::PropertyAttribute::Accessor), NoIntrinsic, { HashTableValue::AccessorType, jsTextDecoderStreamPrototypeGetter_encoding, 0 } },
+    { "fatal"_s, static_cast<unsigned>(JSC::PropertyAttribute::Accessor), NoIntrinsic, { HashTableValue::AccessorType, jsTextDecoderStreamPrototypeGetter_fatal, 0 } },
+    { "ignoreBOM"_s, static_cast<unsigned>(JSC::PropertyAttribute::Accessor), NoIntrinsic, { HashTableValue::AccessorType, jsTextDecoderStreamPrototypeGetter_ignoreBOM, 0 } },
+    { "readable"_s, static_cast<unsigned>(JSC::PropertyAttribute::Accessor), NoIntrinsic, { HashTableValue::AccessorType, jsTextDecoderStreamPrototypeGetter_readable, 0 } },
+    { "writable"_s, static_cast<unsigned>(JSC::PropertyAttribute::Accessor), NoIntrinsic, { HashTableValue::AccessorType, jsTextDecoderStreamPrototypeGetter_writable, 0 } },
 };
 
 template<> const ClassInfo JSTextDecoderStreamPrototype::s_info = { "TextDecoderStream"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(JSTextDecoderStreamPrototype) };
@@ -134,8 +134,6 @@ JSC_DEFINE_HOST_FUNCTION(jsTextDecoderStreamPrototype_inspectCustom, (JSGlobalOb
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue thisValue = callFrame->thisValue();
     auto* thisObject = dynamicDowncast<JSTextDecoderStream>(thisValue);
-    // Node brand-checks here (lib/internal/webstreams/encoding.js) — unlike its other web
-    // streams classes, whose inspect methods just fault on a bad `this`.
     if (!thisObject) [[unlikely]]
         return Bun::ERR::INVALID_THIS(scope, lexicalGlobalObject, "TextDecoderStream"_s);
     JSObject* data = constructEmptyObject(lexicalGlobalObject);
@@ -198,53 +196,53 @@ GCClient::IsoSubspace* JSTextDecoderStream::subspaceForImpl(VM& vm)
 
 // Prototype accessors
 
-JSC_DEFINE_CUSTOM_GETTER(jsTextDecoderStreamPrototypeGetter_encoding, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName))
+JSC_DEFINE_HOST_FUNCTION(jsTextDecoderStreamPrototypeGetter_encoding, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    const auto* stream = dynamicDowncast<JSTextDecoderStream>(JSValue::decode(thisValue));
+    const auto* stream = dynamicDowncast<JSTextDecoderStream>(callFrame->thisValue());
     if (!stream) [[unlikely]]
-        return throwThisTypeError(*lexicalGlobalObject, scope, "TextDecoderStream"_s, "encoding"_s);
+        return Bun::ERR::PRIVATE_MEMBER_RECEIVER(scope, lexicalGlobalObject, "#handle"_s);
     RELEASE_AND_RETURN(scope, TextDecoder__encodingToJS(lexicalGlobalObject, stream->m_encoding));
 }
 
-JSC_DEFINE_CUSTOM_GETTER(jsTextDecoderStreamPrototypeGetter_fatal, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName))
+JSC_DEFINE_HOST_FUNCTION(jsTextDecoderStreamPrototypeGetter_fatal, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    const auto* stream = dynamicDowncast<JSTextDecoderStream>(JSValue::decode(thisValue));
+    const auto* stream = dynamicDowncast<JSTextDecoderStream>(callFrame->thisValue());
     if (!stream) [[unlikely]]
-        return throwThisTypeError(*lexicalGlobalObject, scope, "TextDecoderStream"_s, "fatal"_s);
+        return Bun::ERR::PRIVATE_MEMBER_RECEIVER(scope, lexicalGlobalObject, "#handle"_s);
     return JSValue::encode(jsBoolean(stream->m_fatal));
 }
 
-JSC_DEFINE_CUSTOM_GETTER(jsTextDecoderStreamPrototypeGetter_ignoreBOM, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName))
+JSC_DEFINE_HOST_FUNCTION(jsTextDecoderStreamPrototypeGetter_ignoreBOM, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    const auto* stream = dynamicDowncast<JSTextDecoderStream>(JSValue::decode(thisValue));
+    const auto* stream = dynamicDowncast<JSTextDecoderStream>(callFrame->thisValue());
     if (!stream) [[unlikely]]
-        return throwThisTypeError(*lexicalGlobalObject, scope, "TextDecoderStream"_s, "ignoreBOM"_s);
+        return Bun::ERR::PRIVATE_MEMBER_RECEIVER(scope, lexicalGlobalObject, "#handle"_s);
     return JSValue::encode(jsBoolean(stream->m_ignoreBOM));
 }
 
-JSC_DEFINE_CUSTOM_GETTER(jsTextDecoderStreamPrototypeGetter_readable, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName))
+JSC_DEFINE_HOST_FUNCTION(jsTextDecoderStreamPrototypeGetter_readable, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    const auto* stream = dynamicDowncast<JSTextDecoderStream>(JSValue::decode(thisValue));
+    const auto* stream = dynamicDowncast<JSTextDecoderStream>(callFrame->thisValue());
     if (!stream) [[unlikely]]
-        return Bun::ERR::INVALID_THIS(scope, lexicalGlobalObject, "TextDecoderStream"_s);
+        return Bun::ERR::PRIVATE_MEMBER_RECEIVER(scope, lexicalGlobalObject, "#transform"_s);
     return JSValue::encode(stream->m_readable.get());
 }
 
-JSC_DEFINE_CUSTOM_GETTER(jsTextDecoderStreamPrototypeGetter_writable, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName))
+JSC_DEFINE_HOST_FUNCTION(jsTextDecoderStreamPrototypeGetter_writable, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    const auto* stream = dynamicDowncast<JSTextDecoderStream>(JSValue::decode(thisValue));
+    const auto* stream = dynamicDowncast<JSTextDecoderStream>(callFrame->thisValue());
     if (!stream) [[unlikely]]
-        return Bun::ERR::INVALID_THIS(scope, lexicalGlobalObject, "TextDecoderStream"_s);
+        return Bun::ERR::PRIVATE_MEMBER_RECEIVER(scope, lexicalGlobalObject, "#transform"_s);
     return JSValue::encode(stream->m_writable.get());
 }
 

@@ -1,9 +1,9 @@
 // Which file a request for a module leads to, and when that runs. It is what Bun does, or else the build or the program says so.
 
 import { describe, expect, test } from "bun:test";
-import { Order } from "../src/modules/order";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { Order } from "../src/modules/order";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
 

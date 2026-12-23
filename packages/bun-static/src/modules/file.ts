@@ -27,8 +27,8 @@ import {
   respell,
   saysUseStrict,
   WITH,
-  type Undeclared,
   type Edit,
+  type Undeclared,
 } from "../sloppy";
 import { failOnMacro } from "../tools";
 import { withCountedMembers } from "./enums";

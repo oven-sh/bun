@@ -18,7 +18,7 @@ import {
   type Instance,
   type Step,
 } from "../infer";
-import { MIRRORED, mayEvaluate, evaluates } from "../library";
+import { evaluates, mayEvaluate, MIRRORED } from "../library";
 import { DENSE, hasDirective, implicitVar, type Code } from "../lower";
 import { children, HIDDEN, isFunction, PRIVATE, type Fn, type Node } from "../scope";
 import { isHidden, type Changes, type Key, type Snapshot } from "../snapshot";

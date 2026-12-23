@@ -9,12 +9,12 @@ import {
   contentsByAOT,
   contentsOf,
   hasUnknownName,
+  listModules,
   READS,
   revealComputed,
-  listModules,
-  type Listing,
   startsThread,
   type Contents,
+  type Listing,
 } from "./computed";
 import { MACROS } from "./home";
 import { bundlePages, pagesIn, type Pages } from "./html";
@@ -34,6 +34,7 @@ import {
 import { UNCOUNTED, withCountedMembers } from "./modules/enums";
 import {
   assignsFields,
+  DEFERS,
   define,
   IMPORTS_MACRO,
   isTarget,
@@ -43,9 +44,8 @@ import {
   MODE,
   NeedsBundler,
   SOURCE_PHASE,
-  DEFERS,
-  withMarkedPhase,
   transpile,
+  withMarkedPhase,
   withoutInjected,
   withoutWrapper,
   WRAPPED,

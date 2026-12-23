@@ -17,13 +17,13 @@ import { OpenLowering, usesTarget } from "../open/lower";
 import { positionOfAwait } from "../places";
 import { RUNTIME, SYSTEM_NATIVES } from "../runtime";
 import {
+  AHEAD,
   boundNames,
   contains,
   HIDDEN,
   isFunction,
   needsCell,
   says,
-  AHEAD,
   symbolOfMethod,
   syncedImport,
   type Fn,

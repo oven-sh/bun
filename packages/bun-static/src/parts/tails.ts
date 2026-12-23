@@ -2,8 +2,9 @@
 // and static_tier/tails.h takes over once that is deep. So a direct call that may close a ring of tail calls leaves it to them too.
 
 import { NO_TAIL_CALL } from "../frames";
+import type { Reg } from "../lower";
 import { ACTIONS, TAIL_CALL } from "../places";
-import type { Reg, RegInstr } from "../ssa";
+import type { RegInstr } from "../ssa";
 import type { Flow } from "./flow";
 
 export const isTailPlace = (place: number) => place % ACTIONS === TAIL_CALL;

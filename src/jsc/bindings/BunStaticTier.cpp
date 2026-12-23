@@ -530,6 +530,7 @@ extern "C" JSC::JSObject* Bun__StaticTier__takeExchange(JSC::JSGlobalObject* glo
 {
     if (!std::exchange(awaitsEngine, false))
         return nullptr;
+    Natives::Processes::keepEnvironment();
     if (program.has_system)
         Natives::Processes::afterEngineStarted();
     return OF_RUNTIME(new_binding)(globalObject);

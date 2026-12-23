@@ -134,8 +134,11 @@ void finish()
 
 static Value startupVariable(std::string name)
 {
-    const char* value = getenv(name.c_str());
-    return value ? Value(decode(value)) : Value();
+    for (char** it = startupEnvironment(); *it; it++) {
+        if (**it == name[0] && !strncmp(*it, name.data(), name.size()) && (*it)[name.size()] == '=')
+            return decode(*it + name.size() + 1);
+    }
+    return Value();
 }
 static List startupOptions()
 {
@@ -468,7 +471,7 @@ static std::vector<const char*> piecesOf(const std::string& text)
 static Value startChild(std::string path, std::string cwd, std::string arguments, bool inherits, std::string variables, Bytes stdio, bool detached, int64_t uid, int64_t gid, std::string cgroup)
 {
     auto argv = piecesOf(arguments), envp = piecesOf(variables);
-    for (char** it = environ; inherits && *it; it++) {
+    for (char** it = startupEnvironment(); inherits && *it; it++) {
         if (!std::string_view(*it).starts_with("NODE_CHANNEL_"))
             envp.push_back(*it);
     }

@@ -425,7 +425,10 @@ static f64 sys_zone_offset(f64 time) {
 }
 static i64 sys_argc(void) { return argumentCount; }
 static P sys_arg(i64 n) { return str_decode((u8*)arguments[n], strlen(arguments[n])); }
-static P sys_environment(i64 n) { return environ[n] ? str_decode((u8*)environ[n], strlen(environ[n])) : 0; }
+static P sys_environment(i64 n) {
+  char* entry = Natives::Processes::startupEnvironment()[n];
+  return entry ? str_decode((u8*)entry, strlen(entry)) : 0;
+}
 static void assume_unset(P name) {
   char* bytes = str_encode(name);
   if (getenv(bytes)) die(str_encode(str_add(str_ascii("this program was built for an environment without "), name)));

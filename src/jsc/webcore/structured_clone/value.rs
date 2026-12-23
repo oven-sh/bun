@@ -1,6 +1,5 @@
 use crate::bindgen::{DirectValue, JsHidden, JsLocal, JsWrapper, RegExpObject};
-use crate::crypto_key::{JSCryptoKey, JSKeyObject, JSX509Certificate};
-use crate::webcore::{DOMException, MessagePortRef};
+use crate::webcore::{CryptoKey, DOMException, MessagePortRef};
 use crate::{
     ErrorInstance, GetterSetter, JSArray, JSArrayBuffer, JSArrayBufferView, JSBigInt,
     JSCompiledObject, JSFinalObject, JSMap, JSObject, JSSet, JSString, JSType, JSWebAssemblyMemory,
@@ -81,12 +80,10 @@ pub(super) enum Class<'a> {
     Boxed(JsLocal<'a>),
     Error(JsLocal<'a, ErrorInstance>),
     Port(JsWrapper<'a, MessagePortRef>),
-    CryptoKey(JsLocal<'a, JSCryptoKey>),
+    CryptoKey(JsWrapper<'a, CryptoKey>),
     WasmModule(JsLocal<'a, JSWebAssemblyModule>),
     WasmMemory(JsLocal<'a, JSWebAssemblyMemory>),
     DomException(JsWrapper<'a, DOMException>),
-    Certificate(JsLocal<'a, JSX509Certificate>),
-    KeyObject(JsLocal<'a, JSKeyObject>),
 }
 
 impl<'a> Class<'a> {
@@ -105,9 +102,7 @@ impl<'a> Class<'a> {
         (boxed.filter(|it| !it.to_js().is_symbol()).map(Self::Boxed))
             .or_else(|| object.as_wrapper().map(Self::Port))
             .or_else(|| object.as_wrapper().map(Self::DomException))
-            .or_else(|| object.downcast().map(Self::CryptoKey))
-            .or_else(|| object.downcast().map(Self::KeyObject))
-            .or_else(|| object.downcast().map(Self::Certificate))
+            .or_else(|| object.as_wrapper().map(Self::CryptoKey))
             .or_else(|| object.downcast().map(Self::WasmModule))
             .or_else(|| object.downcast().map(Self::WasmMemory))
             .unwrap_or(Self::Other)

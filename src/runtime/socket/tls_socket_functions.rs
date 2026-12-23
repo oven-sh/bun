@@ -5,13 +5,14 @@ use bun_boringssl_sys as boringssl;
 use bun_core::{EncodedSlice, String as BunString, strings};
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
+use bun_jsc::x509_jsc;
 use bun_jsc::{
     self as jsc, EncodedSliceJsc as _, JSGlobalObject, JSValue, JsResult, StringJsc as _,
 };
 use bun_uws as uws;
 use bun_uws_sys::SniAnswer;
 
-use crate::api::bun_x509 as X509;
+use crate::node::crypto::x509_certificate::X509Certificate;
 
 // ──────────────────────────────────────────────────────────────────────────
 // Local BoringSSL FFI surface not yet in bun_boringssl_sys.
@@ -20,7 +21,7 @@ use crate::api::bun_x509 as X509;
 // ──────────────────────────────────────────────────────────────────────────
 #[allow(non_upper_case_globals)]
 pub(super) mod ffi {
-    use super::boringssl::{OwnedX509Store, SSL, SSL_CIPHER, SSL_CTX, SSL_SESSION, X509};
+    use super::boringssl::{OwnedX509Store, SSL, SSL_CIPHER, SSL_CTX, SSL_SESSION};
     use core::ffi::{c_char, c_int, c_void};
 
     pub(crate) use bun_uws_sys::ssl::*;
@@ -30,20 +31,18 @@ pub(super) mod ffi {
     pub(crate) use super::boringssl::TLS1_3_VERSION;
 
     // evp.h key types (NID values)
-    pub(crate) const EVP_PKEY_RSA: c_int = 6;
+    pub(crate) use super::boringssl::{EVP_PKEY_DSA, EVP_PKEY_EC, EVP_PKEY_RSA};
     pub(crate) const EVP_PKEY_RSA_PSS: c_int = 912;
-    pub(crate) const EVP_PKEY_DSA: c_int = 116;
-    pub(crate) const EVP_PKEY_EC: c_int = 408;
 
     // obj_mac.h
     pub(crate) const NID_ED25519: c_int = 949;
     pub(crate) const NID_ED448: c_int = 960;
+    pub(crate) use super::boringssl::{
+        NID_X9_62_prime256v1, NID_secp384r1, NID_secp521r1, OBJ_nid2sn,
+    };
     pub(crate) const NID_id_GostR3410_2001: c_int = 811;
     pub(crate) const NID_id_GostR3410_2012_256: c_int = 979;
     pub(crate) const NID_id_GostR3410_2012_512: c_int = 980;
-    pub(crate) const NID_X9_62_prime256v1: c_int = 415;
-    pub(crate) const NID_secp384r1: c_int = 715;
-    pub(crate) const NID_secp521r1: c_int = 716;
     pub(crate) const NID_X25519: c_int = 948;
     pub(crate) const NID_X25519MLKEM768: c_int = 965;
     pub(crate) const NID_ML_KEM_1024: c_int = 966;
@@ -126,8 +125,6 @@ pub(super) mod ffi {
         pub(crate) safe fn SSL_CIPHER_get_min_version(cipher: &SSL_CIPHER) -> u16;
         pub(crate) safe fn SSL_CIPHER_get_kx_nid(cipher: &SSL_CIPHER) -> c_int;
 
-        pub(crate) safe fn OBJ_nid2sn(nid: c_int) -> Option<bun_core::CStrRef<'static>>;
-
         /// Save/restore the per-loop BIO routing state around in-handshake JS
         /// callbacks (defined in usockets' openssl.cpp).
         safe fn us_internal_ssl_loop_state_slots() -> c_int;
@@ -141,8 +138,6 @@ pub(super) mod ffi {
         // The process-wide default root store.
         pub(crate) safe fn us_get_shared_default_ca_store() -> Option<OwnedX509Store>;
         pub(crate) safe fn us_ssl_ctx_has_user_ca(ctx: &SSL_CTX) -> c_int;
-        // Returns X509_V_OK (0) when `issuer` could have issued `subject`.
-        pub(crate) safe fn X509_check_issued(issuer: &X509, subject: &X509) -> c_int;
     }
 }
 use super::NewSocket;
@@ -216,7 +211,7 @@ impl Members<'_> {
             return Ok(JSValue::UNDEFINED);
         };
         match ssl.peer_certificate() {
-            Some(cert) => Ok(X509::to_js_object(cert, cx.global())),
+            Some(cert) => Ok(X509Certificate::create(&cx.heap, cert).to_js()),
             None => Ok(JSValue::UNDEFINED),
         }
     }
@@ -227,10 +222,9 @@ impl Members<'_> {
             return Ok(JSValue::UNDEFINED);
         };
         match ffi::us_ssl_get_certificate(ssl) {
-            Some(cert) => Ok(X509::to_js_object(
-                boringssl::OwnedX509::retain(cert),
-                cx.global(),
-            )),
+            Some(cert) => {
+                Ok(X509Certificate::create(&cx.heap, boringssl::OwnedX509::retain(cert)).to_js())
+            }
             None => Ok(JSValue::UNDEFINED),
         }
     }
@@ -297,11 +291,11 @@ impl Members<'_> {
 
         if abbreviated {
             if is_server_ssl && let Some(cert) = ssl.peer_certificate() {
-                return X509::to_js(&cert, global);
+                return x509_jsc::to_legacy_object(&cert, global);
             }
 
             return match ssl.peer_leaf_certificate() {
-                Some(cert) => X509::to_js(cert, global),
+                Some(cert) => x509_jsc::to_legacy_object(cert, global),
                 None => Ok(JSValue::UNDEFINED),
             };
         }
@@ -324,10 +318,10 @@ impl Members<'_> {
         // `issuerCertificate`, the way Node's getPeerCertificate(true) does.
         // SSL_get_peer_cert_chain includes the leaf on the client side but not on
         // the server side, where the peer certificate above is the leaf instead.
-        let first_obj = X509::to_js(first_cert, global)?;
+        let first_obj = x509_jsc::to_legacy_object(first_cert, global)?;
         // Link each certificate to its predecessor immediately so every object in
         // the chain is reachable from the stack-rooted `first_obj` before the next
-        // `X509::to_js` allocation can trigger a GC - a heap-backed Vec<JSValue>
+        // `x509_jsc::to_legacy_object` can trigger a GC - a heap-backed Vec<JSValue>
         // is not stack-scanned.
         let mut prev_obj: JSValue = first_obj;
         let mut last_sent = first_cert;
@@ -340,10 +334,10 @@ impl Members<'_> {
                 .collect();
             while let Some(i) = candidates
                 .iter()
-                .position(|candidate| ffi::X509_check_issued(candidate, last_sent) == 0)
+                .position(|candidate| last_sent.is_issued_by(candidate))
             {
                 let issuer = candidates.remove(i);
-                let obj = X509::to_js(issuer, global)?;
+                let obj = x509_jsc::to_legacy_object(issuer, global)?;
                 prev_obj.put(global, b"issuerCertificate", obj);
                 prev_obj = obj;
                 last_sent = issuer;
@@ -371,13 +365,13 @@ impl Members<'_> {
         // Cap the walk so a cyclic store cannot loop forever.
         for _ in 0..16 {
             let subject = last_found.as_deref().unwrap_or(last_sent);
-            if ffi::X509_check_issued(subject, subject) == 0 {
+            if subject.is_issued_by(subject) {
                 break;
             }
             let Some(issuer) = lookup.issuer_of(subject) else {
                 break;
             };
-            let obj = X509::to_js(&issuer, global)?;
+            let obj = x509_jsc::to_legacy_object(&issuer, global)?;
             prev_obj.put(global, b"issuerCertificate", obj);
             prev_obj = obj;
             last_found = Some(issuer);
@@ -385,7 +379,7 @@ impl Members<'_> {
 
         // A self-issued terminal certificate references itself, like Node.
         let last = last_found.as_deref().unwrap_or(last_sent);
-        if ffi::X509_check_issued(last, last) == 0 {
+        if last.is_issued_by(last) {
             prev_obj.put(global, b"issuerCertificate", prev_obj);
         }
         Ok(first_obj)
@@ -397,7 +391,7 @@ impl Members<'_> {
             return Ok(JSValue::UNDEFINED);
         };
         match ffi::us_ssl_get_certificate(ssl) {
-            Some(cert) => X509::to_js(cert, cx.global()),
+            Some(cert) => x509_jsc::to_legacy_object(cert, cx.global()),
             None => Ok(JSValue::UNDEFINED),
         }
     }

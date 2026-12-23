@@ -14,58 +14,26 @@ const {
   certExportChallenge,
   getCiphers,
   getCipherInfo,
-  Sign: _Sign,
   sign,
-  Verify: _Verify,
   verify,
-  Hmac: _Hmac,
-  Hash: _Hash,
-  ECDH,
-  DiffieHellman,
-  DiffieHellmanGroup,
   diffieHellman,
   checkPrime,
   checkPrimeSync,
   generatePrime,
   generatePrimeSync,
-  Cipher,
   hkdf,
   hkdfSync,
-
   publicEncrypt,
   publicDecrypt,
   privateEncrypt,
   privateDecrypt,
-
-  KeyObject,
-
   createSecretKey,
   createPublicKey,
   createPrivateKey,
-
   generateKey,
   generateKeySync,
   generateKeyPair,
   generateKeyPairSync,
-
-  X509Certificate,
-}: Record<string, any> & {
-  certVerifySpkac(spkac: BufferSource): boolean;
-  certExportPublicKey(spkac: BufferSource): Buffer | string;
-  certExportChallenge(spkac: BufferSource): Buffer | string;
-  Sign: new () => $Node.NativeSign;
-  Verify: new () => $Node.NativeVerify;
-  Hash: new (algorithm: string | $Node.NativeHash, options?: object) => $Node.NativeHash;
-  Hmac: new (algorithm: string, key: unknown, options?: object) => $Node.NativeHmac;
-  Cipher: new (isDecipher: boolean, cipher: string, key: unknown, iv: unknown, options?: object) => $Node.NativeCipher;
-  DiffieHellman: new (sizeOrKey: unknown, keyEncoding?: unknown, generator?: unknown, genEncoding?: unknown) => object;
-  ECDH: {
-    new (curve: string): object;
-    prototype: { setPublicKey(key: CryptoData, encoding?: string): void };
-  };
-} = $cpp("node_crypto_binding.cpp", "createNodeCryptoBinding");
-
-const {
   pbkdf2,
   pbkdf2Sync,
   randomInt,
@@ -83,6 +51,9 @@ const {
   argon2: _argon2,
   argon2Sync: _argon2Sync,
 }: Record<string, any> & {
+  certVerifySpkac(spkac: BufferSource): boolean | string;
+  certExportPublicKey(spkac: BufferSource): Buffer | string;
+  certExportChallenge(spkac: BufferSource): Buffer | string;
   argon2(
     message: BufferSource,
     nonce: BufferSource,
@@ -108,6 +79,17 @@ const {
   ): Buffer;
 } = $bindgen("node_crypto_binding.bind.ts", "crypto") as any;
 
+const NativeSign = $bindgen("node_crypto_binding.bind.ts", "Sign");
+const NativeVerify = $bindgen("node_crypto_binding.bind.ts", "Verify");
+const NativeHash = $bindgen("node_crypto_binding.bind.ts", "Hash");
+const NativeHmac = $bindgen("node_crypto_binding.bind.ts", "Hmac");
+const NativeCipher = $bindgen("node_crypto_binding.bind.ts", "Cipher");
+const DiffieHellman = $bindgen("node_crypto_binding.bind.ts", "DiffieHellman");
+const DiffieHellmanGroup = $bindgen("node_crypto_binding.bind.ts", "DiffieHellmanGroup");
+const ECDH = $bindgen("node_crypto_binding.bind.ts", "ECDH");
+const KeyObject = $bindgen("key_object.bind.ts", "KeyObject");
+const X509Certificate = $bindgen("x509_certificate.bind.ts", "X509Certificate");
+
 const normalizeEncoding: (encoding: string) => string | undefined = $bindgen(
   "node_util_binding.bind.ts",
   "normalizeEncoding",
@@ -125,10 +107,14 @@ const {
 const { deprecate, getDeprecationWarningEmitter } = require("internal/util/deprecate");
 
 const StringPrototypeToLowerCase = String.prototype.toLowerCase;
+const StringPrototypeValueOf = String.prototype.valueOf;
 
 const kHandle = Symbol("kHandle");
+const kFromStream = true;
+const kCipher = false;
+const kDecipher = true;
 
-type CryptoData = $Node.CryptoData;
+type CryptoData = string | $Node.AnyView;
 type DoneCallback = (error?: Error | null) => void;
 type Decoder = InstanceType<typeof StringDecoder>;
 type BufferSource = Buffer | ArrayBufferView | ArrayBufferLike;
@@ -136,29 +122,29 @@ type BufferSource = Buffer | ArrayBufferView | ArrayBufferLike;
 declare global {
   namespace $Node {
     interface Sign extends Writable {
-      [kHandle]: NativeSign;
+      [kHandle]: $Bindgen.Sign;
       update(data: CryptoData, encoding?: string): this;
       sign(options: unknown, encoding?: string): Buffer | string;
     }
     interface Verify extends Writable {
-      [kHandle]: NativeVerify;
+      [kHandle]: $Bindgen.Verify;
       update(data: CryptoData, encoding?: string): this;
       verify(options: unknown, signature: CryptoData, signatureEncoding?: string): boolean;
     }
     interface Hash extends Transform {
-      [kHandle]: NativeHash;
+      [kHandle]: $Bindgen.Hash;
       copy(options?: TransformOptions): Hash;
       update(data: CryptoData, encoding?: string): this;
       digest(outputEncoding?: string): Buffer | string;
     }
     interface Hmac extends Transform {
-      [kHandle]: NativeHmac;
+      [kHandle]: $Bindgen.Hmac;
       update(data: CryptoData, encoding?: string): this;
       digest(outputEncoding?: string): Buffer | string;
     }
     /** `Cipheriv` and `Decipheriv`. */
     interface Cipher extends Transform {
-      [kHandle]: NativeCipher;
+      [kHandle]: $Bindgen.Cipher;
       _decoder: Decoder | null;
       setAutoPadding(autoPadding?: boolean): this;
       getAuthTag(): Buffer;
@@ -194,7 +180,7 @@ Certificate.verifySpkac = verifySpkac;
 Certificate.exportPublicKey = exportPublicKey;
 Certificate.exportChallenge = exportChallenge;
 
-const { isAnyArrayBuffer, isArrayBufferView } = require("node:util/types");
+const { isAnyArrayBuffer, isArrayBufferView, isStringObject } = require("node:util/types");
 
 function getArrayBufferOrView(buffer: string | BufferSource, name: string, encoding?: string): BufferSource {
   if (isAnyArrayBuffer(buffer)) return buffer;
@@ -243,12 +229,26 @@ const maybeEmitDeprecationWarning = getDeprecationWarningEmitter(
   },
 );
 
+/** They are for cSHAKE, which BoringSSL lacks. */
+function validateDigestOptions(functionName?: string | BufferSource, customization?: string | BufferSource): void {
+  if (functionName !== undefined && typeof functionName !== "string") {
+    getArrayBufferOrView(functionName, "options.functionName");
+  }
+  if (customization !== undefined && typeof customization !== "string") {
+    getArrayBufferOrView(customization, "options.customization");
+  }
+}
+
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/crypto/hash.js#L323-L391
 crypto_exports.hash = function hash(algorithm, input, options) {
   validateString(algorithm, "algorithm");
-  // oneShotDigest() tells the objects that it takes from the others.
-  if (typeof input !== "string" && !$isObject(input)) {
-    throw $ERR_INVALID_ARG_TYPE("input", ["Buffer", "TypedArray", "DataView", "string"], input);
+  if (typeof input !== "string" && !$isTypedArrayView(input)) {
+    // oneShotDigest() tells the objects that it takes from the others.
+    if (!$isObject(input)) {
+      throw $ERR_INVALID_ARG_TYPE("input", ["Buffer", "TypedArray", "DataView", "string"], input);
+    }
+    // Not in Node: a String object.
+    if (isStringObject(input)) input = StringPrototypeValueOf.$call(input);
   }
   if (options === undefined) {
     maybeEmitDeprecationWarning(algorithm);
@@ -268,7 +268,9 @@ crypto_exports.hash = function hash(algorithm, input, options) {
     validateObject(options, "options");
     outputLength = options.outputLength;
     outputEncoding = options.outputEncoding;
-    hasDigestOptions = options.functionName !== undefined || options.customization !== undefined;
+    const { functionName, customization } = options;
+    validateDigestOptions(functionName, customization);
+    hasDigestOptions = functionName !== undefined || customization !== undefined;
   }
 
   outputEncoding ??= "hex";
@@ -317,9 +319,7 @@ function Sign(this: $Node.Sign, algorithm: string, options?: $Node.WritableOptio
     return new Sign(algorithm, options) as any;
   }
 
-  validateString(algorithm, "algorithm");
-  this[kHandle] = new _Sign();
-  this[kHandle].init(algorithm);
+  this[kHandle] = new NativeSign(algorithm);
 
   Writable.$apply(this, [options]);
 }
@@ -331,7 +331,7 @@ Object.assign(Sign.prototype, {
     callback();
   },
   update: function (this: $Node.Sign | $Node.Verify, data: CryptoData, encoding?: string) {
-    this[kHandle].update(undefined, data, encoding);
+    this[kHandle].update(data, encoding);
     return this;
   },
   sign: function (this: $Node.Sign, options: unknown, encoding?: string) {
@@ -353,9 +353,7 @@ function Verify(this: $Node.Verify, algorithm: string, options?: $Node.WritableO
     return new Verify(algorithm, options) as any;
   }
 
-  validateString(algorithm, "algorithm");
-  this[kHandle] = new _Verify();
-  this[kHandle].init(algorithm);
+  this[kHandle] = new NativeVerify(algorithm);
 
   Writable.$apply(this, [options]);
 }
@@ -379,20 +377,24 @@ function createVerify(algorithm: string, options?: $Node.WritableOptions): $Node
 
 crypto_exports.createVerify = createVerify;
 
-type HashOptions = $Node.TransformOptions & { outputLength?: number; functionName?: unknown; customization?: unknown };
+type HashOptions = $Node.TransformOptions & {
+  outputLength?: number;
+  functionName?: string | BufferSource;
+  customization?: string | BufferSource;
+};
 
-function Hash(this: $Node.Hash, algorithm: string | $Node.NativeHash, options?: HashOptions): void {
+function Hash(this: $Node.Hash, algorithm: string | $Bindgen.Hash, options?: HashOptions): void {
   if (!new.target) {
     return new Hash(algorithm, options) as any;
   }
 
-  const handle = new _Hash(algorithm, options);
-  this[kHandle] = handle;
+  this[kHandle] = new NativeHash(algorithm, options);
 
   if (typeof algorithm === "string") {
-    // They are for cSHAKE, which BoringSSL does not have.
-    if (options != null && (options.functionName !== undefined || options.customization !== undefined)) {
-      throw new Error("Digest method not supported");
+    if (options != null) {
+      const { functionName, customization } = options;
+      validateDigestOptions(functionName, customization);
+      if (functionName !== undefined || customization !== undefined) throw new Error("Digest method not supported");
     }
     if (typeof options !== "object" || options === null || options.outputLength === undefined) {
       maybeEmitDeprecationWarning(algorithm);
@@ -408,15 +410,16 @@ Object.assign(Hash.prototype, {
     return new Hash(this[kHandle], options);
   },
   _transform: function (this: $Node.Hash, chunk: CryptoData, encoding: string, callback: DoneCallback) {
-    this[kHandle].update(undefined, chunk, encoding, false);
+    if (!this[kHandle].update(chunk, encoding, kFromStream))
+      return callback($ERR_CRYPTO_HASH_UPDATE_FAILED("Hash update failed"));
     callback();
   },
   _flush: function (this: $Node.Hash, callback: DoneCallback) {
-    this.push(this[kHandle].digest(null, false));
+    this.push(this[kHandle].digest(undefined, kFromStream));
     callback();
   },
   update: function (this: $Node.Hash, data: CryptoData, encoding?: string) {
-    this[kHandle].update(undefined, data, encoding);
+    this[kHandle].update(data, encoding);
     return this;
   },
   digest: function (this: $Node.Hash, outputEncoding?: string) {
@@ -434,8 +437,7 @@ function Hmac(this: $Node.Hmac, hmac: string, key: unknown, options?: $Node.Tran
     return new Hmac(hmac, key, options) as any;
   }
 
-  const handle = new _Hmac(hmac, key, options);
-  this[kHandle] = handle;
+  this[kHandle] = new NativeHmac(hmac, key, options);
 
   LazyTransform.$apply(this, [options]);
 }
@@ -443,14 +445,15 @@ $toClass(Hmac, "Hmac", LazyTransform);
 
 Object.assign(Hmac.prototype, {
   update: function (this: $Node.Hmac, data: CryptoData, encoding?: string) {
-    this[kHandle].update(undefined, data, encoding);
+    this[kHandle].update(data, encoding);
     return this;
   },
   digest: function (this: $Node.Hmac, outputEncoding?: string) {
     return this[kHandle].digest(outputEncoding);
   },
   _transform: function (this: $Node.Hmac, chunk: CryptoData, encoding: string, callback: DoneCallback) {
-    this[kHandle].update(undefined, chunk, encoding, false);
+    if (!this[kHandle].update(chunk, encoding, kFromStream))
+      return callback($ERR_CRYPTO_HASH_UPDATE_FAILED("Hash update failed"));
     callback();
   },
   _flush: function (this: $Node.Hmac, callback: DoneCallback) {
@@ -644,18 +647,16 @@ crypto_exports.createECDH = function createECDH(curve: string) {
 };
 
 {
+  // https://github.com/nodejs/node/blob/4ff6e3fafbbba8684f61be8f51d4a9445f9d321b/lib/internal/crypto/cipher.js#L105-L119
   function getDecoder(decoder: Decoder | null, encoding: string) {
     const normalizedEncoding = normalizeEncoding(encoding);
     decoder ||= new StringDecoder(encoding);
-    if (decoder.encoding !== normalizedEncoding) {
+    const { encoding: currentEncoding } = decoder;
+    if (currentEncoding !== normalizedEncoding) {
       if (normalizedEncoding === undefined) {
         throw $ERR_UNKNOWN_ENCODING(encoding);
       }
-
-      // there's a test for this
-      // https://github.com/nodejs/node/blob/6b4255434226491449b7d925038008439e5586b2/lib/internal/crypto/cipher.js#L100
-      // https://github.com/nodejs/node/blob/6b4255434226491449b7d925038008439e5586b2/test/parallel/test-crypto-encoding-validation-error.js#L31
-      throw $ERR_INTERNAL_ASSERTION("Cannot change encoding");
+      throw $ERR_INVALID_ARG_VALUE("outputEncoding", encoding, `cannot be changed from '${currentEncoding}'`);
     }
     return decoder;
   }
@@ -671,7 +672,7 @@ crypto_exports.createECDH = function createECDH(curve: string) {
       return new Cipheriv(cipher, key, iv, options) as any;
     }
 
-    this[kHandle] = new Cipher(false, cipher, key, iv, options);
+    this[kHandle] = new NativeCipher(kCipher, cipher, key, iv, options);
     LazyTransform.$apply(this, [options]);
     this._decoder = null;
   }
@@ -694,7 +695,7 @@ crypto_exports.createECDH = function createECDH(curve: string) {
       return this;
     },
     _transform: function (this: $Node.Cipher, chunk: CryptoData, encoding: string, callback: DoneCallback) {
-      this.push(this[kHandle].update(chunk, encoding));
+      this.push(this[kHandle].update(chunk, encoding, kFromStream));
       callback();
     },
     _flush: function (this: $Node.Cipher, callback: DoneCallback) {
@@ -707,7 +708,7 @@ crypto_exports.createECDH = function createECDH(curve: string) {
       callback();
     },
     update: function (this: $Node.Cipher, data: CryptoData, inputEncoding?: string, outputEncoding?: string) {
-      const res = this[kHandle].update(data, inputEncoding);
+      const res = this[kHandle].update(data, inputEncoding) as Buffer;
 
       if (outputEncoding && outputEncoding !== "buffer") {
         this._decoder = getDecoder(this._decoder, outputEncoding);
@@ -717,7 +718,7 @@ crypto_exports.createECDH = function createECDH(curve: string) {
       return res;
     },
     final: function (this: $Node.Cipher, outputEncoding?: string) {
-      const res = this[kHandle].final();
+      const res = this[kHandle].final() as Buffer;
 
       if (outputEncoding && outputEncoding !== "buffer") {
         this._decoder = getDecoder(this._decoder, outputEncoding);
@@ -739,7 +740,7 @@ crypto_exports.createECDH = function createECDH(curve: string) {
       return new Decipheriv(cipher, key, iv, options) as any;
     }
 
-    this[kHandle] = new Cipher(true, cipher, key, iv, options);
+    this[kHandle] = new NativeCipher(kDecipher, cipher, key, iv, options);
     LazyTransform.$apply(this, [options]);
     this._decoder = null;
   }

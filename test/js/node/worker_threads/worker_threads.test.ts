@@ -2808,7 +2808,7 @@ describe("terminate with work in flight", () => {
     }
   });
 
-  test("a SubtleCrypto digest still on the work queue at terminate()", async () => {
+  test("a SubtleCrypto digest still on the thread pool at terminate()", async () => {
     for (let i = 0; i < 4; i++) {
       const w = new Worker(
         `const { parentPort } = require("worker_threads");

@@ -88,15 +88,8 @@ struct SequenceTraits<
         T&& element)
     {
         ASSERT(index == sequence.size());
-        bool appended;
-        if constexpr (std::is_same_v<std::decay_t<T>, JSC::JSValue>) {
-            // `JSValue` should not be stored on the heap.
-            appended = sequence.tryAppend(JSC::Strong { JSC::getVM(&lexicalGlobalObject), element });
-        } else {
-            appended = sequence.tryAppend(std::forward<T>(element));
-        }
         // reserveExact throws the same error when the Vector can't grow.
-        if (!appended) [[unlikely]] {
+        if (!sequence.tryAppend(std::forward<T>(element))) [[unlikely]] {
             auto& vm = JSC::getVM(&lexicalGlobalObject);
             auto scope = DECLARE_THROW_SCOPE(vm);
             throwTypeError(&lexicalGlobalObject, scope);
@@ -209,34 +202,6 @@ struct GenericSequenceConverter {
         }
         return WTF::move(result);
     }
-
-    static ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSObject* object, JSC::JSValue method)
-    {
-        return convert(lexicalGlobalObject, object, method, ReturnType());
-    }
-
-    static ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSObject* object, JSC::JSValue method, ReturnType&& result)
-    {
-        auto& vm = JSC::getVM(&lexicalGlobalObject);
-        auto scope = DECLARE_THROW_SCOPE(vm);
-
-        size_t index = 0;
-        forEachInIterable(lexicalGlobalObject, object, method, [&result, &index](JSC::VM& vm, JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue nextValue) {
-            auto scope = DECLARE_THROW_SCOPE(vm);
-
-            auto convertedValue = Converter<IDLType>::convert(lexicalGlobalObject, nextValue);
-            RETURN_IF_EXCEPTION(scope, );
-            Traits::append(lexicalGlobalObject, result, index++, WTF::move(convertedValue));
-            RETURN_IF_EXCEPTION(scope, );
-        });
-
-        RETURN_IF_EXCEPTION(scope, {});
-        // This could be the case if `VectorType` is `std::array`.
-        if (index != result.size()) {
-            throwTypeError(&lexicalGlobalObject, scope);
-        }
-        return WTF::move(result);
-    }
 };
 
 template<typename IDLType, typename VectorType = Vector<typename IDLType::SequenceStorageType>>
@@ -286,12 +251,6 @@ struct SequenceConverter {
             RETURN_IF_EXCEPTION(scope, {});
         }
         return result;
-    }
-
-    static ReturnType convertArray(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSArray* array)
-    {
-        auto ctx = Bun::DefaultConversionContext {};
-        return convertArray(lexicalGlobalObject, array, ctx);
     }
 
     template<typename ExceptionThrower = DefaultExceptionThrower>
@@ -369,19 +328,6 @@ struct SequenceConverter {
         return {};
     }
 
-    static ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue value, ASCIILiteral functionName = {}, ASCIILiteral argumentName = {})
-    {
-        auto& vm = JSC::getVM(&lexicalGlobalObject);
-        auto scope = DECLARE_THROW_SCOPE(vm);
-
-        if (auto* object = value.getObject()) {
-            auto ctx = Bun::DefaultConversionContext {};
-            RELEASE_AND_RETURN(scope, (convertObject(lexicalGlobalObject, object, ctx)));
-        }
-        throwSequenceTypeError(lexicalGlobalObject, scope, functionName, argumentName);
-        return {};
-    }
-
     template<typename ExceptionThrower = DefaultExceptionThrower>
         requires(!Bun::IDLConversionContext<std::decay_t<ExceptionThrower>>)
     static ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject,
@@ -410,21 +356,6 @@ struct SequenceConverter {
 
         RELEASE_AND_RETURN(scope, (convertArray(lexicalGlobalObject, array, std::forward<ExceptionThrower>(exceptionThrower))));
     }
-
-    static ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSObject* object, JSC::JSValue method)
-    {
-        if (Converter<IDLType>::conversionHasSideEffects)
-            return GenericConverter::convert(lexicalGlobalObject, object, method);
-
-        if (!JSC::isJSArray(object))
-            return GenericConverter::convert(lexicalGlobalObject, object, method);
-
-        JSC::JSArray* array = JSC::asArray(object);
-        if (!array->isIteratorProtocolFastAndNonObservable())
-            return GenericConverter::convert(lexicalGlobalObject, object, method);
-
-        return convertArray(lexicalGlobalObject, array);
-    }
 };
 
 }
@@ -441,45 +372,9 @@ struct Converter<IDLSequence<T, VectorType>> : DefaultConverter<IDLSequence<T, V
         return Detail::SequenceConverter<T, VectorType>::convert(lexicalGlobalObject, value, ctx);
     }
 
-    static ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue value, ASCIILiteral functionName = {}, ASCIILiteral argumentName = {})
-    {
-        return Detail::SequenceConverter<T, VectorType>::convert(lexicalGlobalObject, value, functionName, argumentName);
-    }
-
-    static ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSObject* object, JSC::JSValue method)
-    {
-        return Detail::SequenceConverter<T, VectorType>::convert(lexicalGlobalObject, object, method);
-    }
-
     template<typename ExceptionThrower> static ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue value, ExceptionThrower&& exceptionThrower, ASCIILiteral functionName = {}, ASCIILiteral argumentName = {})
     {
         return Detail::SequenceConverter<T, VectorType>::convert(lexicalGlobalObject, value, std::forward<ExceptionThrower>(exceptionThrower), functionName, argumentName);
-    }
-};
-
-template<typename T> struct JSConverter<IDLSequence<T>> {
-    static constexpr bool needsState = true;
-    static constexpr bool needsGlobalObject = true;
-
-    template<typename U, size_t inlineCapacity>
-    static JSC::JSValue convert(JSC::JSGlobalObject& lexicalGlobalObject, JSDOMGlobalObject& globalObject, const Vector<U, inlineCapacity>& vector)
-    {
-        auto& vm = JSC::getVM(&lexicalGlobalObject);
-        auto scope = DECLARE_THROW_SCOPE(vm);
-        JSC::MarkedArgumentBuffer list;
-        list.ensureCapacity(vector.size());
-        for (auto& element : vector) {
-            auto jsValue = toJS<T>(lexicalGlobalObject, globalObject, element);
-            RETURN_IF_EXCEPTION(scope, {});
-            list.append(jsValue);
-        }
-        if (list.hasOverflowed()) [[unlikely]] {
-            throwOutOfMemoryError(&lexicalGlobalObject, scope);
-            return {};
-        }
-        auto* array = JSC::constructArray(&globalObject, static_cast<JSC::ArrayAllocationProfile*>(nullptr), list);
-        RETURN_IF_EXCEPTION(scope, {});
-        RELEASE_AND_RETURN(scope, array);
     }
 };
 

@@ -14,8 +14,6 @@
 // macro(name, propertyName, literal): strings that are also JSC common identifiers (vm.propertyNames).
 #define BUN_COMMON_STRINGS_EACH_VM_PROPERTY_NAME(macro) \
     macro(fetchError, error, "error") \
-    macro(keyTypePrivate, privateKeyword, "private") \
-    macro(keyTypePublic, publicKeyword, "public") \
     macro(mockResultReturn, returnKeyword, "return") \
     macro(mockResultThrow, throwKeyword, "throw")
 
@@ -110,7 +108,6 @@
     macro(hex, "hex") \
     macro(ipv4Lower, "ipv4") \
     macro(ipv6Lower, "ipv6") \
-    macro(keyTypeSecret, "secret") \
     macro(latin1, "latin1") \
     macro(mockResultIncomplete, "incomplete") \
     macro(quicDatagramAbandoned, "abandoned") \
@@ -119,23 +116,6 @@
     macro(s3Error, "S3Error") \
     macro(mySQLError, "MySQLError") \
     macro(postgresError, "PostgresError") \
-    macro(jwkCrv, "crv") \
-    macro(jwkD, "d") \
-    macro(jwkDp, "dp") \
-    macro(jwkDq, "dq") \
-    macro(jwkE, "e") \
-    macro(jwkEc, "EC") \
-    macro(jwkK, "k") \
-    macro(jwkP, "p") \
-    macro(jwkQ, "q") \
-    macro(jwkQi, "qi") \
-    macro(jwkKty, "kty") \
-    macro(jwkN, "n") \
-    macro(jwkOct, "oct") \
-    macro(jwkOkp, "OKP") \
-    macro(jwkRsa, "RSA") \
-    macro(jwkX, "x") \
-    macro(jwkY, "y") \
     macro(ucs2, "ucs2") \
     macro(unknown, "unknown") \
     macro(utf16le, "utf16le") \

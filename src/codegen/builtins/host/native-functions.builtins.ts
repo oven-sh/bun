@@ -1,7 +1,7 @@
 // The native functions that Bun's own modules make with $newCppFunction, each from the code of the function.
 import * as b from "bun-builtins-table";
 import { framesOfModuleGraphsCell, linkAboveNativeEmitterCell, moduleGraphsCell } from "./native-cells.ts";
-import { answering, comparedDeeply, comparedDeeplyCalling, deepComparison } from "./native-code.ts";
+import { answering, comparedDeeply, deepComparison } from "./native-code.ts";
 
 const cpp = (file: string, symbol: string): b.BuiltinPath => `native:NewCppFunction:${file}:${symbol}`;
 
@@ -205,15 +205,11 @@ export default b.declarations(
       { actual: comparedDeeply, expected: comparedDeeply, skipsPrototypes: b.inspected },
     ),
   ),
-  // compareBranch(): of two KeyObjects, wherever it meets them, it calls `equals` of the one in `actual` with the one in `expected`.
   b.static(
     cpp("NodeUtilTypesModule.cpp", "jsFunctionPartialDeepStrictEqual"),
     deepComparison(
       { actual: b.any.optional, expected: b.any.optional },
-      {
-        actual: comparedDeeplyCalling("equals"),
-        expected: [...comparedDeeply, b.retained, b.reachableValuesStoredIn(b.nativeMemory)],
-      },
+      { actual: comparedDeeply, expected: comparedDeeply },
     ),
   ),
   // src/runtime/node/node_assert.rs, emit(): what printMyersDiff of node_assert_binding.bind.ts answers.

@@ -1,3 +1,4 @@
+import { estimateShallowMemoryUsageOf } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe } from "harness";
 
@@ -109,4 +110,10 @@ describe.concurrent("node:crypto external memory is reported to the GC", () => {
     const delta = await extraMemoryDelta(``, `crypto.createVerify("sha256")`, count);
     expect(delta).toBeGreaterThan(100 * count);
   });
+});
+
+test("a secret CryptoKey reports its bytes to the GC", async () => {
+  const bytes = new Uint8Array(1 << 16).fill(1);
+  const key = await crypto.subtle.importKey("raw-secret", bytes, "PBKDF2", false, ["deriveBits"]);
+  expect(estimateShallowMemoryUsageOf(key)).toBeGreaterThanOrEqual(bytes.length);
 });

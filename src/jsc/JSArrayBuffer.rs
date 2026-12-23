@@ -1,13 +1,13 @@
 use core::mem::MaybeUninit;
 
-use bun_core::RacyBytes;
 use bun_core::ffi::FfiSlice;
 use bun_core::strings::{self, CodeUnits, EncodeIntoResult};
 use bun_core::vec::{BorrowedBuf, BorrowedCursor};
+use bun_core::{AllocError, RacyBytes};
 
-use crate::array_buffer::Bun__allocUint8ArrayForCopy;
-use crate::bindgen::{BufferSource, Fresh, FreshIfFillable, JsHeap, JsLocal, JsScope, Maybe};
-use crate::{JSGlobalObject, JSStringView, JSType, JsResult};
+use crate::array_buffer::{Bun__allocUint8ArrayForCopy, JSC__ArrayBuffer__tryCreateUninitialized};
+use crate::bindgen::{self, BufferSource, Fresh, FreshIfFillable, JsHeap, JsLocal, JsScope, Maybe};
+use crate::{JSCArrayBuffer, JSGlobalObject, JSStringView, JSType, JsResult};
 
 bun_opaque::opaque_handle! {
     /// An `ArrayBuffer` or a `SharedArrayBuffer`.
@@ -129,6 +129,10 @@ unsafe extern "C" {
         capacity: usize,
     ) -> usize;
     fn JSC__BufferSource__contents(source: JsLocal<'_, BufferSource>, contents: &mut RacyBytes<'_>);
+    safe fn JSBuffer__createWithArrayBuffer<'a>(
+        heap: &JsHeap<'a>,
+        backing_store: &JSCArrayBuffer,
+    ) -> Maybe<'a, BufferSource>;
     fn JSC__JSArrayBufferView__bytes(view: View<'_>, length: &mut usize) -> *mut u8;
     fn JSC__JSArrayBuffer__adoptAsShared<'a>(
         default_realm: &JsHeap<'a>,
@@ -284,17 +288,64 @@ impl<'a> JsLocal<'a, FreshIfFillable<'_>> {
     }
 }
 
+/// The bytes of a buffer, which stay where they are while the heap is borrowed.
+pub struct BufferBytesGuard<'h, 'a> {
+    owner: JsLocal<'a, BufferSource>,
+    bytes: RacyBytes<'h>,
+}
+
+impl BufferBytesGuard<'_, '_> {
+    #[inline]
+    pub fn as_racy_bytes(&self) -> RacyBytes<'_> {
+        self.bytes
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: as in `with_bytes`.
+        unsafe { bun_core::ffi::slice(self.bytes.as_ptr(), self.bytes.len()) }
+    }
+}
+
+impl Drop for BufferBytesGuard<'_, '_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.owner.keep_alive();
+        core::hint::black_box(self.bytes);
+    }
+}
+
+impl<'a> JsLocal<'a> {
+    /// A `SharedArrayBuffer` too.
+    #[inline]
+    pub fn as_buffer_source(self) -> Option<JsLocal<'a, BufferSource>> {
+        (self.downcast::<JSArrayBufferView>().map(JsLocal::upcast))
+            .or_else(|| self.downcast::<JSArrayBuffer>().map(JsLocal::upcast))
+    }
+}
+
+impl JsLocal<'_, BufferSource> {
+    pub fn is_detached(self) -> bool {
+        match self.downcast::<JSArrayBufferView>() {
+            Some(view) => view.is_detached(),
+            None => (self.downcast::<JSArrayBuffer>()).is_some_and(|it| it.is_detached()),
+        }
+    }
+}
+
 /// For bytes that another thread can write meanwhile.
 impl<'a> JsLocal<'a, BufferSource> {
     #[inline]
-    pub fn with_racy_bytes<R>(self, _: &JsHeap<'a>, f: impl FnOnce(RacyBytes<'_>) -> R) -> R {
+    pub fn with_racy_bytes<R>(self, heap: &JsHeap<'a>, f: impl FnOnce(RacyBytes<'_>) -> R) -> R {
+        f(self.bytes_guard(heap).as_racy_bytes())
+    }
+
+    #[inline]
+    pub fn bytes_guard<'h>(self, _: &'h JsHeap<'a>) -> BufferBytesGuard<'h, 'a> {
         let mut bytes = RacyBytes::from(&[][..]);
-        // SAFETY: as in `with_bytes`. Another thread can only add to the memory.
+        // SAFETY: as in `with_bytes`, and the result holds `self`. Another thread can only add to the memory.
         unsafe { JSC__BufferSource__contents(self, &mut bytes) };
-        let result = f(bytes);
-        self.keep_alive();
-        core::hint::black_box(bytes);
-        result
+        BufferBytesGuard { owner: self, bytes }
     }
 
     /// As many as fit. Returns how many.
@@ -424,6 +475,52 @@ impl<'a> JsHeap<'a> {
         assert!(bytes.len() == length);
         array.keep_alive();
         Ok(array)
+    }
+
+    /// As [`create_non_moving_buffer`](Self::create_non_moving_buffer), of what `fill` writes. `None` if it returns `false`.
+    #[inline]
+    pub fn create_non_moving_buffer_with(
+        &self,
+        capacity: usize,
+        fill: impl FnOnce(BorrowedCursor<'_, u8>) -> bool,
+    ) -> bindgen::Result<'a, Option<JsLocal<'a, BufferSource>>> {
+        if capacity == 0 {
+            let fill_succeeded = fill(BorrowedBuf::from(&mut [0; 0][..]).unfilled());
+            return fill_succeeded.then(|| self.create_buffer(&[])).transpose();
+        }
+        let mut start = core::ptr::null_mut();
+        // SAFETY: it has `capacity` bytes, and JavaScript only gets it if all are written.
+        let (backing_store, bytes) = unsafe {
+            let backing_store = JSC__ArrayBuffer__tryCreateUninitialized(capacity, &mut start);
+            let backing_store = backing_store.ok_or(AllocError)?;
+            let bytes = bun_core::ffi::slice_mut(start.cast::<MaybeUninit<u8>>(), capacity);
+            (backing_store, bytes)
+        };
+        let mut bytes = BorrowedBuf::from(bytes);
+        let fill_succeeded = fill(bytes.unfilled());
+        let result = if fill_succeeded && bytes.len() == capacity {
+            // The cell comes last: the next call reuses what a collection frees here before the allocator purges it.
+            match self.empty_is_throw(|| JSBuffer__createWithArrayBuffer(self, &backing_store)) {
+                Ok(buffer) => return Ok(Some(buffer)),
+                Err(error) => Err(error.into()),
+            }
+        } else {
+            (fill_succeeded.then(|| self.create_non_moving_buffer(bytes.filled()))).transpose()
+        };
+        bun_core::secure_zero(bytes.filled_mut());
+        result
+    }
+
+    /// Unlike those of [`create_buffer`](Self::create_buffer), its bytes never move, so a later `fill(0)` reaches them.
+    pub fn create_non_moving_buffer(
+        &self,
+        bytes: &[u8],
+    ) -> bindgen::Result<'a, JsLocal<'a, BufferSource>> {
+        let buffer = self.create_non_moving_buffer_with(bytes.len(), |mut out| {
+            out.append(bytes);
+            true
+        });
+        Ok(buffer?.unwrap())
     }
 
     /// Without an `ArrayBuffer`. Aborts if `kind` is that of a `DataView`.

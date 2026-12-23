@@ -150,14 +150,6 @@ JSC::EncodedJSValue V::validateFunction(JSC::ThrowScope& scope, JSC::JSGlobalObj
     return JSValue::encode(jsUndefined());
 }
 
-JSC::EncodedJSValue V::validateBoolean(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject, JSValue value, ASCIILiteral name)
-{
-    if (!value.isBoolean()) {
-        return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, name, "boolean"_s, value);
-    }
-    return JSValue::encode(jsUndefined());
-}
-
 JSC::EncodedJSValue V::validateArray(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject, JSValue value, JSValue name, JSValue minLength)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -228,36 +220,6 @@ EncodedJSValue V::validateInt32(ThrowScope& scope, JSC::JSGlobalObject* globalOb
     return JSValue::encode(jsUndefined());
 }
 
-EncodedJSValue V::validateInt32(ThrowScope& scope, JSC::JSGlobalObject* globalObject, JSValue value, ASCIILiteral name, JSValue min, JSValue max, int32_t* out)
-{
-    if (value.isInt32() && min.isUndefined() && max.isUndefined()) {
-        if (out) {
-            *out = value.asInt32();
-        }
-        return JSValue::encode(jsUndefined());
-    }
-
-    if (!value.isNumber()) return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, name, "number"_s, value);
-
-    if (min.isUndefined()) min = jsNumber(std::numeric_limits<int32_t>().min());
-    if (max.isUndefined()) max = jsNumber(std::numeric_limits<int32_t>().max());
-
-    auto value_num = value.asNumber();
-    auto min_num = min.toNumber(globalObject);
-    RETURN_IF_EXCEPTION(scope, {});
-    auto max_num = max.toNumber(globalObject);
-    RETURN_IF_EXCEPTION(scope, {});
-
-    if (std::fmod(value_num, 1.0) != 0) return Bun::ERR::OUT_OF_RANGE(scope, globalObject, name, "an integer"_s, value);
-    if (value_num < min_num || value_num > max_num) return Bun::ERR::OUT_OF_RANGE(scope, globalObject, name, conjunctiveRange(min_num, max_num), value);
-
-    if (out) {
-        *out = static_cast<int32_t>(std::round(value_num));
-    }
-
-    return JSValue::encode(jsUndefined());
-}
-
 JSC::EncodedJSValue V::validateUint32(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject, JSValue value, JSValue name, JSValue positive, uint32_t* out)
 {
     if (!value.isNumber()) return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, name, "number"_s, value);
@@ -277,7 +239,7 @@ JSC::EncodedJSValue V::validateUint32(JSC::ThrowScope& scope, JSC::JSGlobalObjec
 
     return JSValue::encode(jsUndefined());
 }
-JSC::EncodedJSValue V::validateUint32(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject, JSValue value, ASCIILiteral name, JSValue positive, uint32_t* out)
+JSC::EncodedJSValue V::validateUint32(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject, JSValue value, ASCIILiteral name, JSValue positive)
 {
     if (!value.isNumber()) return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, name, "number"_s, value);
     if (positive.isUndefined()) positive = jsBoolean(false);
@@ -290,35 +252,12 @@ JSC::EncodedJSValue V::validateUint32(JSC::ThrowScope& scope, JSC::JSGlobalObjec
     auto max = std::numeric_limits<uint32_t>().max();
     if (value_num < min || value_num > max) return Bun::ERR::OUT_OF_RANGE(scope, globalObject, name, conjunctiveRange(min, max), value);
 
-    if (out) {
-        *out = static_cast<uint32_t>(std::round(value_num));
-    }
-
     return JSValue::encode(jsUndefined());
 }
 
 // Matches Node's validateBuffer, which throws ERR_INVALID_ARG_TYPE with the
 // "must be an instance of Buffer, TypedArray, or DataView" message:
 // https://github.com/nodejs/node/blob/843dc5f0d5ad/lib/internal/validators.js#L396
-
-JSC::EncodedJSValue V::validateOneOf(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject, ASCIILiteral name, JSValue value, std::span<const int32_t> oneOf, int32_t* out)
-{
-    // Node compares with ArrayPrototypeIncludes(), so a number matches by value whether
-    // the JSValue holds it as an int32 or as a double.
-    if (value.isNumber()) {
-        double value_num = value.asNumber();
-        for (int32_t oneOfNum : oneOf) {
-            if (value_num == static_cast<double>(oneOfNum)) {
-                if (out) {
-                    *out = oneOfNum;
-                }
-                return JSValue::encode(jsUndefined());
-            }
-        }
-    }
-
-    return Bun::ERR::INVALID_ARG_VALUE(scope, globalObject, name, "must be one of: "_s, value, oneOf);
-}
 
 // validateObject(value, name[, options]) where options is Node's bitmask:
 // kValidateObjectAllowNullable | kValidateObjectAllowArray | kValidateObjectAllowFunction.
@@ -345,25 +284,6 @@ extern "C" void Bun__validateArray(JSC::JSGlobalObject* globalObject, JSC::Encod
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
     V::validateArray(scope, defaultGlobalObject(globalObject), JSValue::decode(value), ASCIILiteral::fromLiteralUnsafe(name), jsNumber(0));
     scope.release();
-}
-
-extern "C" void Bun__validateObject(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value, const char* name)
-{
-    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
-    V::validateObject(scope, defaultGlobalObject(globalObject), JSValue::decode(value), ASCIILiteral::fromLiteralUnsafe(name));
-    scope.release();
-}
-
-extern "C" void Bun__throwInvalidArgType(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value, const char* name, const char* expected)
-{
-    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
-    Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, ASCIILiteral::fromLiteralUnsafe(name), ASCIILiteral::fromLiteralUnsafe(expected), JSValue::decode(value));
-}
-
-extern "C" void Bun__throwInvalidArgInstance(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value, const char* name, const char* expected)
-{
-    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
-    Bun::ERR::INVALID_ARG_INSTANCE(scope, globalObject, ASCIILiteral::fromLiteralUnsafe(name), ASCIILiteral::fromLiteralUnsafe(expected), JSValue::decode(value));
 }
 
 // Where code that `bun build --compile --aot` has compiled enters the validators. It passes the empty value for an argument that it leaves out.

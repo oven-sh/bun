@@ -173,6 +173,12 @@ describe.skipIf(isWindows || !compiler)("a native addon's allocations", () => {
       expect(JSON.parse(result.stdout.split("\n")[0])).toEqual({ interrupted: 0, kept: 0 });
     });
 
+    test.concurrent("deriving a key does not run the finalizer of an external string", async () => {
+      const result = await run("derive.js", [], { ...env, ADDON: addon });
+      expect(result).toEqual({ stdout: expect.any(String), stderr: "", exitCode: 0, signalCode: null });
+      expect(result.stdout.split("\n")[0]).toBe("0");
+    });
+
     test.concurrent.each([
       ...["clearMarks", "clearMeasures", "abort", "clone"],
       ...["headers", "searchParams", "formData", "cookieMap", "url", "urlAgain"],

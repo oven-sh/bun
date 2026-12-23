@@ -163,7 +163,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamBYOBRequestPrototypeFunction_respond, (
     if (!request) [[unlikely]]
         return Bun::ERR::INVALID_THIS(scope, lexicalGlobalObject, "ReadableStreamBYOBRequest"_s);
 
-    uint64_t bytesWritten = convertToIntegerEnforceRange<uint64_t>(*lexicalGlobalObject, callFrame->argument(0));
+    uint64_t bytesWritten = convertToUInt64EnforceRange(*lexicalGlobalObject, callFrame->argument(0));
     RETURN_IF_EXCEPTION(scope, {});
 
     if (!request->m_controller)

@@ -56,7 +56,7 @@ reentry-points = [
     "JSBundlerPlugin__match*", "JSBundlerPlugin__loadAndResolvePluginsForServe",
     "IPCParse", "IPCSerialize", "IPCRestoreAdvancedBuffers",
     "IPCTagAdvancedBuffers", "NodeHTTPServer__onRequest_*", "NodeHTTPServer__writeHead_*",
-    "NodeHTTPServer__renderHead", "Bun__NodeCryptoJob__runFromJS",
+    "NodeHTTPServer__renderHead",
     "Bun__SecretsJobOptions__runFromJS", "Bun__FakeTimers__createPerformance",
     "Bun__FakeTimers__loadNodeTimers", "Zig__GlobalObject__utilInspectFunction",
     "JSMock__jsModuleMock", "JSMock__releaseHeldImports", "JSMock__re*",
@@ -72,7 +72,7 @@ reentry-points = [
     # Runs queued work.
     "JSC__JSGlobalObject__drainMicrotasks", "JSC__VM__drainMicrotasks",
     "JSC__JSGlobalObject__handleRejectedPromises", "Bun__performTask",
-    "Bun__EventLoopTaskNoContext__performTask", "Bun__runDeferredWork", "Bun__ensureDebugger",
+    "Bun__runDeferredWork", "Bun__ensureDebugger",
     "Bun__startJSDebuggerThread",
     # Emits an event.
     "Bun__handleUncaughtException", "Bun__handleUnhandledRejection", "Bun__emitHandledPromiseEvent",
@@ -100,7 +100,7 @@ reentry-points = [
     "Bun__JSPropertyIterator__create", "Bun__JSPropertyIterator__getNameAndValue",
     "Bun__promises__isErrorLike", "Bun__applyStackTraceLimitOption",
     "Bun__SharedEnvStore__ensure", "Bun__ErrorCode__determineSpecificType",
-    "Bun__ErrorCode__inspectForErrorMessage", "Bun__throwInvalidArg*",
+    "Bun__ErrorCode__inspectFor*",
     "AsymmetricMatcherConstructorType__fromJS", "ExpectDeferred__setCauseIfNone",
     "JSSocketAddressDTO__assign", "ReadableStreamTag__tagged", "SnapshotFormat__forEachProperty",
     "SnapshotFormat__get*", "SnapshotFormat__has*", "SnapshotFormat__define",

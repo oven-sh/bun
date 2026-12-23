@@ -85,12 +85,12 @@ const ROWS: Row[] = [
   {
     name: "crypto.pbkdf2",
     worker: `require("node:crypto").pbkdf2("p", "s", 1000, 32, "sha256", () => {});`,
-    ticket: "PBKDF2.rs",
+    ticket: "crypto_job.rs",
   },
   {
     name: "crypto.scrypt",
     worker: `require("node:crypto").scrypt("p", "s", 32, () => {});`,
-    ticket: "node_crypto_binding.rs",
+    ticket: "crypto_job.rs",
   },
   {
     name: "crypto.randomFill",
@@ -100,23 +100,12 @@ const ROWS: Row[] = [
   {
     name: "crypto.generateKeyPair",
     worker: `require("node:crypto").generateKeyPair("ec", { namedCurve: "P-256" }, () => {});`,
-    ticket: "node_crypto_binding.rs",
+    ticket: "crypto_job.rs",
   },
   {
-    // WebCrypto's work queue: a C++ closure on the pool, carried (with a
-    // ticket) by ConcurrentCppTask; its *result* comes back by context id —
-    // WebCore's postTaskTo(), a weak post — and because the ticket kept the
-    // worker draining rather than closed, that post is delivered and its
-    // promise/callback refs are released on the worker's thread.
     name: "crypto.subtle.digest",
     worker: `crypto.subtle.digest("SHA-256", Buffer.alloc(65536));`,
-    // A context that is going takes no post. The pool thread is awake from digest() until the gate holds it.
-    untilPosted: isLinux
-      ? `const fs = require("node:fs");
-        const isAwake = id => { try { return !fs.readFileSync("/proc/self/task/" + id + "/stat", "utf8").includes(") S "); } catch {} };
-        while (fs.readdirSync("/proc/self/task").filter(isAwake).length > 1) Bun.sleepSync(1);`
-      : undefined,
-    weak: "CppTask",
+    ticket: "SubtleCrypto.rs",
   },
   {
     name: "Bun.password.hash",

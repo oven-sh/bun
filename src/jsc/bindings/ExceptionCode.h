@@ -69,13 +69,6 @@ enum ExceptionCode : uint8_t {
     // Non-standard error.
     StackOverflowError,
     OutOfMemoryError,
-
-    // Used to indicate to the bindings that a JS exception was thrown below and it should be propagated.
-    ExistingExceptionError,
-
-    // Node errors
-    InvalidThisError,
-    CryptoOperationFailedError,
 };
 
 } // namespace WebCore
@@ -120,10 +113,7 @@ template<> struct EnumTraits<WebCore::ExceptionCode> {
         WebCore::ExceptionCode::RangeError,
         WebCore::ExceptionCode::TypeError,
         WebCore::ExceptionCode::JSSyntaxError,
-        WebCore::ExceptionCode::StackOverflowError,
-        WebCore::ExceptionCode::ExistingExceptionError,
-        WebCore::ExceptionCode::InvalidThisError,
-        WebCore::ExceptionCode::CryptoOperationFailedError>;
+        WebCore::ExceptionCode::StackOverflowError>;
 };
 
 } // namespace WTF

@@ -134,7 +134,7 @@ impl EVP {
         self.algorithm
     }
 
-    pub(crate) fn init(algorithm: Algorithm, md: &'static boringssl::EVP_MD) -> EVP {
+    fn init(algorithm: Algorithm, md: &'static boringssl::EVP_MD) -> EVP {
         bun_boringssl::load();
 
         let mut ctx: boringssl::EVP_MD_CTX = bun_core::ffi::zeroed();

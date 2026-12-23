@@ -57,6 +57,7 @@ unsafe extern "C" {
         len: usize,
         utf8_buffer: *mut u8,
     ) -> SIMDUTFResult;
+    fn simdutf__to_well_formed_utf16le(input: *const u16, length: usize, output: *mut u16);
     pub(crate) fn simdutf__utf8_length_from_utf16le(input: *const u16, length: usize) -> usize;
     pub(crate) fn simdutf__utf8_length_from_utf16le_with_replacement(
         input: *const u16,
@@ -193,6 +194,21 @@ pub mod convert {
         use super::*;
         pub mod to {
             use super::*;
+
+            /// With U+FFFD for each unpaired surrogate.
+            pub fn well_formed_le(input: &[u16], mut output: BorrowedCursor<'_, u16>) {
+                assert!(input.len() <= output.capacity());
+                // SAFETY: simdutf writes a unit for each unit.
+                unsafe {
+                    simdutf__to_well_formed_utf16le(
+                        input.as_ptr(),
+                        input.len(),
+                        output.as_mut().as_mut_ptr().cast(),
+                    );
+                    output.advance(input.len());
+                }
+            }
+
             pub mod utf8 {
                 use super::*;
                 pub mod with_errors {
@@ -228,9 +244,10 @@ pub mod convert {
         pub mod to {
             use super::*;
 
+            #[inline]
             pub fn utf8(input: WithUtf8Len<'_, u8>, mut output: BorrowedCursor<'_, u8>) {
                 assert!(input.utf8_len <= output.capacity());
-                // SAFETY: simdutf writes `utf8_len` bytes and returns that count.
+                // SAFETY: simdutf writes at most `utf8_len` bytes, and returns how many.
                 unsafe {
                     let written = simdutf__convert_latin1_to_utf8(
                         input.slice.as_ptr(),

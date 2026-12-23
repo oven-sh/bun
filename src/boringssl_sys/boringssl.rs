@@ -1,10 +1,12 @@
-//! Hand-rolled BoringSSL FFI surface.
+//! Hand-rolled BoringSSL FFI surface: TLS, and the declarations that the other modules share.
 //!
 //! Ground truth: `vendor/boringssl/include/openssl/*.h`. This file exposes
 //! only the subset of symbols Bun's Rust crates actually consume — it is
 //! **not** a full bindgen dump. When the bindgen pipeline lands this module
 //! is replaced wholesale.
 
+use crate::asn1::V_ASN1_SEQUENCE;
+use crate::x509::GeneralName;
 use bun_core::CStrRef;
 use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
 use core::mem::MaybeUninit;
@@ -25,19 +27,12 @@ pub(crate) const NID_sha1: c_int = 64;
 pub(crate) const NID_subject_alt_name: c_int = 85;
 pub(crate) const NID_rsassaPss: c_int = 912;
 
-pub(crate) const V_ASN1_SEQUENCE: c_int = 16;
-
-pub(crate) const GEN_DNS: c_int = 2;
-pub(crate) const GEN_URI: c_int = 6;
-pub(crate) const GEN_IPADD: c_int = 7;
-
 // ═══════════════════════════════════════════════════════════════════════════
 // ASN.1 string types
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// `struct asn1_string_st` — backing store for every `ASN1_*STRING` typedef.
 #[repr(C)]
-#[derive(Copy, Clone)]
 pub struct asn1_string_st {
     pub(crate) length: c_int,
     pub r#type: c_int,
@@ -46,6 +41,7 @@ pub struct asn1_string_st {
 }
 
 pub(crate) type ASN1_STRING = asn1_string_st;
+pub(crate) type ASN1_INTEGER = asn1_string_st;
 pub type ASN1_OCTET_STRING = asn1_string_st;
 pub(crate) type ASN1_IA5STRING = asn1_string_st;
 
@@ -83,10 +79,6 @@ pub struct EVP_MD {
     _p: [usize; 0],
 }
 bun_opaque::opaque_handle! {
-    /// `struct evp_cipher_st` (`typedef ... EVP_CIPHER`).
-    pub struct EVP_CIPHER;
-    /// `struct evp_cipher_ctx_st` (`typedef ... EVP_CIPHER_CTX`).
-    pub struct EVP_CIPHER_CTX;
     /// `struct ssl_st` (`typedef ... SSL`). `&SSL` allows mutation, so getters that return a borrow take `&mut SSL`.
     pub struct SSL;
     /// `struct ssl_cipher_st` (`typedef ... SSL_CIPHER`).
@@ -233,7 +225,6 @@ pub union GENERAL_NAME_d {
 
 /// `struct GENERAL_NAME_st`.
 #[repr(C)]
-#[derive(Copy, Clone)]
 pub struct GENERAL_NAME {
     /// One of the `GEN_*` discriminants.
     pub(crate) name_type: c_int,
@@ -241,17 +232,18 @@ pub struct GENERAL_NAME {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// OPENSSL_STACK low-level ABI (used by `GeneralNames`)
+// OPENSSL_STACK low-level ABI
 // ═══════════════════════════════════════════════════════════════════════════
 
-type OPENSSL_sk_free_func = Option<unsafe extern "C" fn(*mut c_void)>;
-type OPENSSL_sk_call_free_func = Option<unsafe extern "C" fn(OPENSSL_sk_free_func, *mut c_void)>;
+pub(crate) type OPENSSL_sk_free_func = Option<unsafe extern "C" fn(*mut c_void)>;
+pub(crate) type OPENSSL_sk_call_free_func =
+    Option<unsafe extern "C" fn(OPENSSL_sk_free_func, *mut c_void)>;
 pub(crate) type OPENSSL_sk_cmp_func =
     Option<unsafe extern "C" fn(*const *const c_void, *const *const c_void) -> c_int>;
 
 /// `struct stack_st` / `OPENSSL_STACK`.
 #[repr(C)]
-struct OPENSSL_STACK {
+pub(crate) struct OPENSSL_STACK {
     pub num: usize,
     pub data: *mut *mut c_void,
     pub sorted: c_int,
@@ -333,9 +325,10 @@ impl OwnedX509 {
         Self(cert.into())
     }
 
-    pub fn from_der(der: &[u8]) -> Option<Self> {
-        let len = c_long::try_from(der.len()).expect("int cast");
-        // SAFETY: BoringSSL reads at most `len` bytes of `der`.
+    pub fn from_der<'a>(der: impl Into<bun_core::RacyBytes<'a>>) -> Option<Self> {
+        let der = der.into();
+        let len = c_long::try_from(der.len()).ok()?;
+        // SAFETY: BoringSSL reads at most `len` bytes of `der`, and parses a copy.
         unsafe { d2i_X509(core::ptr::null_mut(), &mut der.as_ptr(), len) }
     }
 }
@@ -396,28 +389,6 @@ impl Drop for OwnedCryptoBuffer {
     }
 }
 
-/// A `BIO` that reads from a slice.
-pub struct MemBio<'a>(core::ptr::NonNull<BIO>, core::marker::PhantomData<&'a [u8]>);
-
-impl<'a> MemBio<'a> {
-    pub fn new(data: &'a [u8]) -> Option<Self> {
-        // SAFETY: the `BIO` only reads `data`, which outlives it.
-        let bio = unsafe { BIO_new_mem_buf(data.as_ptr().cast(), data.len() as ossl_ssize_t) };
-        core::ptr::NonNull::new(bio).map(|bio| Self(bio, core::marker::PhantomData))
-    }
-
-    pub fn as_ptr(&self) -> *mut BIO {
-        self.0.as_ptr()
-    }
-}
-
-impl Drop for MemBio<'_> {
-    fn drop(&mut self) {
-        // SAFETY: we own the `BIO`, freed once.
-        unsafe { BIO_free(self.0.as_ptr()) };
-    }
-}
-
 /// Owns the `STACK_OF(GENERAL_NAME)` that `X509V3_EXT_d2i` returns for a
 /// subjectAltName extension. Frees every `GENERAL_NAME` and then the stack.
 pub struct GeneralNames(core::ptr::NonNull<struct_stack_st_GENERAL_NAME>);
@@ -431,72 +402,16 @@ impl GeneralNames {
         core::ptr::NonNull::new(raw.cast::<struct_stack_st_GENERAL_NAME>()).map(Self)
     }
 
-    pub(crate) fn len(&self) -> usize {
-        // SAFETY: we own a live stack; `sk_num` takes it as `const OPENSSL_STACK`.
-        unsafe { sk_num(self.0.as_ptr().cast::<OPENSSL_STACK>()) }
-    }
-
-    /// Borrows the `i`th entry; `None` past the end.
-    pub(crate) fn get(&self, i: usize) -> Option<&GENERAL_NAME> {
-        if i >= self.len() {
-            return None;
-        }
-        // SAFETY: `i` is in bounds and the stack outlives the borrow, which is
-        // tied to `&self`. BoringSSL owns the element until our `Drop`.
-        unsafe {
-            sk_value(self.0.as_ptr().cast::<OPENSSL_STACK>(), i)
-                .cast::<GENERAL_NAME>()
-                .as_ref()
-        }
-    }
-
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &GENERAL_NAME> {
-        (0..self.len()).filter_map(|i| self.get(i))
-    }
-}
-
-/// A DNS / IP / URI subjectAltName entry borrowed from a [`GeneralNames`]
-/// stack. IP entries are the raw 4- or 16-byte address octets.
-pub enum SubjectAltName<'a> {
-    Dns(&'a [u8]),
-    Ip(&'a [u8]),
-    Uri(&'a [u8]),
-}
-
-impl GeneralNames {
-    /// The stack's DNS / IP / URI entries; other name types are skipped.
-    pub fn subject_alt_names(&self) -> impl Iterator<Item = SubjectAltName<'_>> {
-        self.iter().filter_map(|name| {
-            // SAFETY: every `GeneralNames` comes from `from_raw`, whose
-            // contract requires a stack BoringSSL produced, so `name_type`
-            // selects the live union arm and the ASN1 string's `data` is
-            // readable for `length` bytes for the stack's lifetime.
-            unsafe {
-                let string: &asn1_string_st = match name.name_type {
-                    GEN_DNS => name.d.dNSName.as_ref()?,
-                    GEN_URI => name.d.uniformResourceIdentifier.as_ref()?,
-                    GEN_IPADD => name.d.ip.as_ref()?,
-                    _ => return None,
-                };
-                if string.data.is_null() {
-                    return None;
-                }
-                let bytes =
-                    core::slice::from_raw_parts(string.data, usize::try_from(string.length).ok()?);
-                Some(match name.name_type {
-                    GEN_DNS => SubjectAltName::Dns(bytes),
-                    GEN_IPADD => SubjectAltName::Ip(bytes),
-                    _ => SubjectAltName::Uri(bytes),
-                })
-            }
-        })
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = GeneralName<'_>> {
+        // SAFETY: that is the contract of `from_raw`, and the stack is freed with `self`.
+        unsafe { sk_iter(self.0.as_ptr().cast()) }.map(GENERAL_NAME::value)
     }
 }
 
 /// The certificate's subjectAltName extension.
 pub enum SanLookup {
     Absent,
-    /// Present but not decodable as subjectAltName.
+    /// Present, but not a list of one name or more.
     Invalid,
     Names(GeneralNames),
 }
@@ -519,8 +434,8 @@ impl X509 {
                 return SanLookup::Invalid;
             }
             match GeneralNames::from_raw(X509V3_EXT_d2i(ext)) {
-                Some(names) => SanLookup::Names(names),
-                None => SanLookup::Absent,
+                Some(names) if names.iter().len() != 0 => SanLookup::Names(names),
+                _ => SanLookup::Invalid,
             }
         }
     }
@@ -636,6 +551,13 @@ impl core::ops::Deref for OpensslBytes {
     }
 }
 
+impl core::ops::DerefMut for OpensslBytes {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as in `deref`, and nothing else has the pointer.
+        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
 impl Drop for OpensslBytes {
     fn drop(&mut self) {
         // SAFETY: `ptr` is from `OPENSSL_malloc`, freed once.
@@ -660,8 +582,7 @@ impl Iterator for CommonNames<'_> {
             return None;
         }
         // SAFETY: the subject and its entries are owned by the certificate
-        // borrowed for `'a`; every accessor is guarded against null returns
-        // and `ASN1_STRING_to_UTF8` allocates `len` bytes or leaves `out` null.
+        // borrowed for `'a`; every accessor is guarded against null returns.
         unsafe {
             loop {
                 let entry_idx = X509_NAME_get_index_by_NID(self.subject, NID_commonName, self.last);
@@ -677,9 +598,7 @@ impl Iterator for CommonNames<'_> {
                 if data.is_null() {
                     continue;
                 }
-                let mut out: *mut u8 = core::ptr::null_mut();
-                let len = ASN1_STRING_to_UTF8(&raw mut out, data);
-                if let Some(name) = OpensslBytes::from_raw(out, len as usize) {
+                if let Some(name) = (*data).to_utf8() {
                     return Some(name);
                 }
             }
@@ -766,11 +685,19 @@ unsafe extern "C" {
     /// `None` past the end.
     #[link_name = "OPENSSL_sk_value"]
     pub safe fn sk_X509_value(sk: &struct_stack_st_X509, i: usize) -> Option<&X509>;
-    fn sk_pop_free_ex(
+    pub(crate) fn sk_pop_free_ex(
         sk: *mut OPENSSL_STACK,
         call_free_func: OPENSSL_sk_call_free_func,
         free_func: OPENSSL_sk_free_func,
     );
+}
+
+/// SAFETY: `stack` owns its elements, which are `T`s, for `'a`. None is null, as in any stack that BoringSSL has parsed.
+pub(crate) unsafe fn sk_iter<'a, T: 'a>(
+    stack: *const OPENSSL_STACK,
+) -> impl ExactSizeIterator<Item = &'a T> {
+    // SAFETY: forwarded, and every index is in bounds.
+    (0..unsafe { sk_num(stack) }).map(move |index| unsafe { &*sk_value(stack, index).cast() })
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -782,11 +709,6 @@ unsafe extern "C" {
     // No-arg init calls — no preconditions, idempotent.
     pub safe fn CRYPTO_library_init();
     pub(crate) fn CRYPTO_memcmp(a: *const c_void, b: *const c_void, len: usize) -> c_int;
-    pub(crate) fn ERR_error_string_n(
-        packed_error: u32,
-        buf: *mut c_char,
-        len: usize,
-    ) -> *mut c_char;
     pub safe fn ERR_load_BIO_strings();
     pub safe fn OpenSSL_add_all_algorithms();
 
@@ -869,16 +791,16 @@ unsafe extern "C" {
 
     // ── X509 ─────────────────────────────────────────────────────────────
     fn d2i_X509(out: *mut *mut X509, inp: &mut *const u8, len: c_long) -> Option<OwnedX509>;
-    fn i2d_X509(x: *const X509, outp: *mut *mut u8) -> c_int;
+    pub(crate) fn i2d_X509(x: *const X509, outp: *mut *mut u8) -> c_int;
     safe fn X509_up_ref(x: &X509) -> c_int;
     fn X509_free(x509: *mut X509);
     fn X509_get_signature_nid(x509: *const X509) -> c_int;
-    fn X509_get0_signature(
+    pub(crate) fn X509_get0_signature(
         out_sig: *mut *const asn1_string_st,
         out_alg: *mut *const X509_ALGOR,
         x509: *const X509,
     );
-    fn X509_ALGOR_get0(
+    pub(crate) fn X509_ALGOR_get0(
         out_obj: *mut *const ASN1_OBJECT,
         out_param_type: *mut c_int,
         out_param_value: *mut *const c_void,
@@ -890,8 +812,8 @@ unsafe extern "C" {
         len: c_long,
     ) -> Option<OwnedRsaPssParams>;
     fn RSA_PSS_PARAMS_free(params: *mut RSA_PSS_PARAMS);
-    fn OBJ_obj2nid(obj: *const ASN1_OBJECT) -> c_int;
-    fn X509_digest(
+    pub(crate) fn OBJ_obj2nid(obj: *const ASN1_OBJECT) -> c_int;
+    pub(crate) fn X509_digest(
         x509: *const X509,
         md: *const EVP_MD,
         out: *mut u8,
@@ -955,9 +877,6 @@ pub const ssl_renegotiate_never: ssl_renegotiate_mode_t = 0;
 /// kept so callers can mirror the OpenSSL clear/set dance verbatim.
 pub const SSL_OP_LEGACY_SERVER_CONNECT: u32 = 0;
 
-/// `#define RSA_PKCS1_OAEP_PADDING 4` (`openssl/rsa.h`).
-pub const RSA_PKCS1_OAEP_PADDING: c_int = 4;
-
 // ═══════════════════════════════════════════════════════════════════════════
 // BIO
 // (`vendor/boringssl/include/openssl/bio.h`)
@@ -1003,7 +922,7 @@ pub(crate) type SSL_verify_cb = Option<extern "C" fn(c_int, &X509_STORE_CTX) -> 
 pub type pem_password_cb = unsafe extern "C" fn(*mut c_char, c_int, c_int, *mut c_void) -> c_int;
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Extern functions — SSL / BIO / ERR / HMAC / RSA / PBKDF2
+// Extern functions — SSL / BIO / ERR / HMAC / RSA
 // ═══════════════════════════════════════════════════════════════════════════
 
 unsafe extern "C" {
@@ -1117,8 +1036,6 @@ unsafe extern "C" {
 
     // ── BIO ──────────────────────────────────────────────────────────────
     pub safe fn BIO_new(method: &'static BIO_METHOD) -> Option<core::ptr::NonNull<BIO>>;
-    fn BIO_free(bio: *mut BIO) -> c_int;
-    fn BIO_new_mem_buf(buf: *const c_void, len: ossl_ssize_t) -> *mut BIO;
     pub safe fn BIO_get_new_index() -> c_int;
     pub fn BIO_meth_new(r#type: c_int, name: *const c_char) -> *mut BIO_METHOD;
     pub fn BIO_meth_set_write(
@@ -1152,8 +1069,6 @@ unsafe extern "C" {
     pub safe fn ERR_peek_last_error() -> u32;
     pub safe fn ERR_lib_error_string(packed_error: u32) -> CStrRef<'static>;
     pub safe fn ERR_func_error_string(packed_error: u32) -> CStrRef<'static>;
-    /// SAFETY: for `ERR_LIB_SYS` this is `strerror`'s string, so `'a` ends before the next `strerror`.
-    pub fn ERR_reason_error_string<'a>(packed_error: u32) -> CStrRef<'a>;
     pub safe fn ERR_load_ERR_strings();
     pub safe fn ERR_load_crypto_strings();
 
@@ -1172,66 +1087,6 @@ unsafe extern "C" {
     pub fn HMAC_Update(ctx: *mut HMAC_CTX, data: *const u8, data_len: usize) -> c_int;
     pub fn HMAC_Final(ctx: *mut HMAC_CTX, out: *mut u8, out_len: *mut c_uint) -> c_int;
     pub fn HMAC_size(ctx: *const HMAC_CTX) -> usize;
-
-    // ── scrypt ───────────────────────────────────────────────────────────
-    pub fn EVP_PBE_validate_scrypt_params(
-        password: *const u8,
-        password_len: usize,
-        salt: *const u8,
-        salt_len: usize,
-        N: u64,
-        r: u64,
-        p: u64,
-        max_mem: usize,
-        out_key: *mut u8,
-        key_len: usize,
-    ) -> c_int;
-    pub fn EVP_PBE_scrypt(
-        password: *const u8,
-        password_len: usize,
-        salt: *const u8,
-        salt_len: usize,
-        N: u64,
-        r: u64,
-        p: u64,
-        max_mem: usize,
-        out_key: *mut u8,
-        key_len: usize,
-    ) -> c_int;
-
-    // ── PBKDF2 ───────────────────────────────────────────────────────────
-    pub(crate) fn PKCS5_PBKDF2_HMAC(
-        password: *const u8,
-        password_len: usize,
-        salt: *const u8,
-        salt_len: usize,
-        iterations: c_uint,
-        digest: *const EVP_MD,
-        key_len: usize,
-        out_key: *mut u8,
-    ) -> c_int;
-
-    // ── AES ──────────────────────────────────────────────────────────────
-    pub(crate) safe fn EVP_aes_128_ecb() -> *const EVP_CIPHER;
-    pub(crate) safe fn EVP_aes_192_ecb() -> *const EVP_CIPHER;
-    pub(crate) safe fn EVP_aes_256_ecb() -> *const EVP_CIPHER;
-    pub(crate) safe fn EVP_CIPHER_CTX_new() -> *mut EVP_CIPHER_CTX;
-    pub(crate) fn EVP_CIPHER_CTX_free(ctx: *mut EVP_CIPHER_CTX);
-    pub(crate) fn EVP_EncryptInit_ex(
-        ctx: *mut EVP_CIPHER_CTX,
-        cipher: *const EVP_CIPHER,
-        engine: *mut ENGINE,
-        key: *const u8,
-        iv: *const u8,
-    ) -> c_int;
-    pub(crate) fn EVP_EncryptUpdate_ex(
-        ctx: *mut EVP_CIPHER_CTX,
-        out: *mut u8,
-        out_len: &mut usize,
-        max_out_len: usize,
-        input: *const u8,
-        input_len: usize,
-    ) -> c_int;
 
     // ── RSA / PEM ────────────────────────────────────────────────────────
     pub fn RSA_free(rsa: *mut RSA);

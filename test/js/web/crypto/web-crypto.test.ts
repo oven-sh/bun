@@ -1,12 +1,35 @@
 import { spawnSync } from "bun";
-import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe } from "harness";
-import { createCipheriv, createSecretKey, KeyObject, type webcrypto } from "node:crypto";
+import { describe, expect, it, jest } from "bun:test";
+import { bunEnv, bunExe, bunRun, expectRssDeltaBelow, isASAN, isDebug } from "harness";
+import {
+  createCipheriv,
+  createPublicKey,
+  createSecretKey,
+  generateKeyPairSync,
+  KeyObject,
+  type webcrypto,
+} from "node:crypto";
+import { join } from "node:path";
+import { inspect, types } from "node:util";
 
 type AlgorithmIdentifier = webcrypto.AlgorithmIdentifier;
 type HmacImportParams = webcrypto.HmacImportParams;
 type JsonWebKey = webcrypto.JsonWebKey;
 type KeyUsage = webcrypto.KeyUsage;
+
+// Untyped, to pass invalid arguments.
+const subtle: any = crypto.subtle;
+const filled = (length: number, value = 1) => new Uint8Array(length).fill(value);
+const gcm = { name: "AES-GCM", iv: filled(12) };
+const cipherUsages = ["encrypt", "decrypt", "wrapKey", "unwrapKey"];
+const importSecret = (name: string, usages: string[], length = 16) =>
+  subtle.importKey("raw-secret", filled(length), name, name !== "HKDF" && name !== "PBKDF2", usages);
+const rsaParams = (name: string) => ({
+  name,
+  hash: "SHA-256",
+  modulusLength: 1024,
+  publicExponent: new Uint8Array([1, 0, 1]),
+});
 
 // This is consistent with what Node.js does, probably for polyfills to continue to work.
 it("crypto.subtle setter should not throw", () => {
@@ -14,6 +37,10 @@ it("crypto.subtle setter should not throw", () => {
   // @ts-expect-error
   expect(() => (globalThis.crypto.subtle = 123)).not.toThrow();
   expect(globalThis.crypto.subtle).toBe(subtle);
+});
+
+it("Crypto.prototype has subtle before crypto is read", async () => {
+  expect(await bunRun(["-p", `Object.hasOwn(Crypto.prototype, "subtle")`])).toSpawn("true");
 });
 
 it("getRandomValues and randomUUID have the lengths of the IDL", () => {
@@ -119,7 +146,7 @@ describe("Web Crypto", () => {
   describe("unwrapKey JWK error handling", () => {
     // Setup: AES-GCM key that can encrypt arbitrary bytes and also unwrap keys.
     // We encrypt payloads that decrypt to invalid JWK data so the JWK parse path
-    // inside SubtleCrypto::unwrapKey fails.
+    // inside unwrapKey() fails.
     async function setup(payload: Uint8Array<ArrayBuffer>) {
       const keyData = new Uint8Array(32).fill(1);
       const iv = new Uint8Array(12).fill(2);
@@ -145,8 +172,7 @@ describe("Web Crypto", () => {
       expect(err.name).toBe("DataError");
     });
 
-    // With kty optional, a foreign object converts into an (empty-ish) JWK and
-    // rejects from the import algorithm itself.
+    // A JWK without kty is refused when it is parsed.
     it("rejects when wrapped bytes are valid JSON but not a valid JWK", async () => {
       const { key, iv, wrapped } = await setup(new TextEncoder().encode(JSON.stringify({ foo: "bar" })));
       const err = await crypto.subtle
@@ -159,12 +185,7 @@ describe("Web Crypto", () => {
       expect(err.name).toBe("DataError");
     });
 
-    // Previously this promise never settled: the error thrown during
-    // JsonWebKey dictionary conversion (here a key_ops that is not a sequence)
-    // escaped as an uncaught exception and the DeferredPromise was left in
-    // m_pendingPromises forever. kty is optional now, and a key_ops entry that
-    // is not known is skipped, so this is what still reaches the
-    // conversion-exception branch.
+    // A key_ops that is not a sequence fails the dictionary conversion.
     it("settles when JsonWebKey dictionary conversion itself throws", async () => {
       const { key, iv, wrapped } = await setup(new TextEncoder().encode(JSON.stringify({ key_ops: 5 })));
       const err = await crypto.subtle
@@ -173,16 +194,37 @@ describe("Web Crypto", () => {
           () => null,
           e => e,
         );
-      expect(err).toBeInstanceOf(TypeError);
-      expect(err.message).toBe("Value is not a sequence");
+      expect(err).toBeInstanceOf(DOMException);
+      expect({ name: err.name, message: err.message }).toEqual({
+        name: "DataError",
+        message: "Invalid wrapped JWK key",
+      });
+      expect(err.cause).toBeInstanceOf(TypeError);
+      expect({ code: err.cause.code, message: err.cause.message }).toEqual({
+        code: "ERR_INVALID_ARG_TYPE",
+        message: "key_ops cannot be converted to sequence.",
+      });
     });
 
-    it("does not leak DeferredPromise in m_pendingPromises on JWK parse errors", async () => {
-      // Each leaked entry in m_pendingPromises holds a Ref<DeferredPromise>. On
-      // the dictionary-conversion error path the promise was never rejected, so
-      // DeferredPromise never removed itself from JSDOMGlobalObject's
-      // guardedObjects set and the JSPromise stayed alive. Count live Promise
-      // cells in the JSC heap to detect the leak.
+    it.each([
+      ["{", "SyntaxError"],
+      ["", "SyntaxError"],
+      ["1", "TypeError"],
+      ['"text"', "TypeError"],
+      ["null", undefined],
+      ["[]", undefined],
+      ["{}", undefined],
+      ['{"kty":"oct","k":{}}', "TypeError"],
+      ['{"kty":"oct","k":"AAAAAAAAAAAAAAAAAAAAAA","oth":{}}', "TypeError"],
+      ['{"kty":"oct","k":"AAAAAAAAAAAAAAAAAAAAAA","kid":"\xff"}', "TypeError"],
+    ])("%j is not a wrapped JWK", async (text, cause) => {
+      const key = await importSecret("AES-GCM", cipherUsages);
+      const wrapped = await subtle.encrypt(gcm, key, Buffer.from(text, "latin1"));
+      const error = await subtle.unwrapKey("jwk", wrapped, key, gcm, "AES-GCM", true, ["encrypt"]).catch((e: any) => e);
+      expect([error.name, error.message, error.cause?.name]).toEqual(["DataError", "Invalid wrapped JWK key", cause]);
+    });
+
+    it("does not leak the promise on JWK parse errors", async () => {
       const fixture = /* js */ `
         const { heapStats } = require("bun:jsc");
         const keyData = new Uint8Array(32).fill(1);
@@ -190,9 +232,7 @@ describe("Web Crypto", () => {
         const key = await crypto.subtle.importKey("raw", keyData, { name: "AES-GCM" }, false, [
           "encrypt", "decrypt", "wrapKey", "unwrapKey",
         ]);
-        // A key_ops that is not a sequence throws during dictionary
-        // conversion, which is the leaky branch this fixture guards (a
-        // merely-unusable JWK now converts fine and rejects downstream).
+        // A key_ops that is not a sequence throws during dictionary conversion, which is the branch this fixture guards.
         const wrapped = await crypto.subtle.encrypt(
           { name: "AES-GCM", iv },
           key,
@@ -228,8 +268,7 @@ describe("Web Crypto", () => {
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       expect(stderr).toBe("");
       const { before, after, growth } = JSON.parse(stdout.trim());
-      // 2000 failing calls; previously each leaked ~3 Promise cells that were
-      // kept alive via guardedObjects, so growth was in the thousands.
+      // A leak keeps ~3 Promise cells for each of the 2000 failing calls.
       expect(growth).toBeLessThan(200);
       expect(exitCode).toBe(0);
       void before;
@@ -239,11 +278,9 @@ describe("Web Crypto", () => {
 });
 
 describe("oversized inputs", () => {
-  // Every SubtleCrypto entry point copies its BufferSource argument into a
-  // WTF::Vector<uint8_t>, whose capacity is capped below the maximum legal
-  // ArrayBuffer size. Inputs above the cap must reject the promise instead of
-  // aborting the process. Run in a subprocess so the ~2GiB allocation does not
-  // bloat the test runner; the buffer is never written so RSS stays small.
+  // An input of 2 GiB or more must reject the promise instead of aborting the process.
+  // Run in a subprocess so the ~2GiB allocation does not bloat the test runner;
+  // the buffer is never written so RSS stays small.
   it("rejects >2 GiB inputs instead of aborting", async () => {
     const script = `
       let big;
@@ -290,10 +327,15 @@ describe("oversized inputs", () => {
         "unwrapKey",
         crypto.subtle.unwrapKey("raw", big, aesKey, { name: "AES-GCM", iv }, { name: "AES-GCM" }, false, ["encrypt"]),
       );
+      // A ciphertext of the wrong length is an OperationError too. The message tells them apart.
+      const usages = ["decapsulateBits", "decapsulateKey"];
+      const { privateKey } = await crypto.subtle.generateKey("ML-KEM-768", false, usages);
+      for (const usage of usages) {
+        const error = await crypto.subtle[usage]("ML-KEM-768", privateKey, big, "HKDF", false, []).catch(e => e);
+        results[usage] = error.name + ": " + error.message;
+      }
 
-      // BufferSource members of the algorithm dictionaries are copied into
-      // Vectors by the parameter classes' lazy accessors, not by the entry
-      // points, so they need their own guard.
+      // Members of the algorithm dictionaries have the same cap.
       await record(
         "encrypt additionalData",
         crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: big }, aesKey, new Uint8Array(16)),
@@ -338,6 +380,8 @@ describe("oversized inputs", () => {
         "verify signature": "OperationError",
         "importKey": "OperationError",
         "unwrapKey": "OperationError",
+        "decapsulateBits": "OperationError: Input data is too large",
+        "decapsulateKey": "OperationError: Input data is too large",
         "encrypt additionalData": "OperationError",
         "encrypt iv": "OperationError",
         "deriveBits salt": "OperationError",
@@ -576,25 +620,23 @@ describe("Ed25519", () => {
 });
 
 describe("ChaCha20-Poly1305 and AKP review fixes", () => {
-  it("raw-public import of an RSA key reports Node's aliased-format message", async () => {
-    // Node aliases raw-public/raw-secret to raw for every algorithm (verified
-    // v26.3.0: HKDF accepts raw-public), so the rejection names "raw".
-    for (const name of ["RSA-OAEP", "RSA-PSS"]) {
-      const err = await crypto.subtle
-        .importKey("raw-public", new Uint8Array(32), { name, hash: "SHA-256" }, false, [])
-        .then(
-          () => null,
-          e => e,
-        );
-      expect(err).toBeInstanceOf(DOMException);
-      expect({ name: err.name, message: err.message }).toEqual({
-        name: "NotSupportedError",
-        message: `Unable to import ${name} using raw format`,
-      });
-    }
-    // The broad aliasing itself: HKDF accepts raw-public like node.
-    const k = await crypto.subtle.importKey("raw-public", new Uint8Array(32), "HKDF", false, ["deriveBits"]);
-    expect(k.type).toBe("secret");
+  it.each([
+    [{ name: "RSA-OAEP", hash: "SHA-256" }, []],
+    [{ name: "RSA-PSS", hash: "SHA-256" }, []],
+    [{ name: "HKDF" }, ["deriveBits"]],
+    [{ name: "PBKDF2" }, ["deriveBits"]],
+    [{ name: "AES-GCM" }, ["encrypt"]],
+    [{ name: "HMAC", hash: "SHA-256" }, ["sign"]],
+  ] as const)("importKey of %j has no raw-public format", async (algorithm, usages) => {
+    const err = await subtle.importKey("raw-public", new Uint8Array(32), algorithm, false, usages).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(DOMException);
+    expect({ name: err.name, message: err.message }).toEqual({
+      name: "NotSupportedError",
+      message: `Unable to import ${algorithm.name} using raw-public format`,
+    });
   });
 
   it("wrapKey rejects a non-extractable key before the format aliasing, like exportKey", async () => {
@@ -673,9 +715,8 @@ describe("ChaCha20-Poly1305 and AKP review fixes", () => {
     }
   });
 
-  it("buffer-format importKey never reads JWK members; jwk propagates getter errors", async () => {
-    // Node picks the keyData converter by format (verified on v26.3.0:
-    // 0 getter calls for raw, 1 for jwk with the original error surfaced).
+  // keyData is a (BufferSource or JsonWebKey), which is converted before the format is looked at.
+  it.each(["raw", "jwk"] as const)("importKey propagates the error of a JWK member's getter for %s", async format => {
     let getterCalls = 0;
     const evil = {
       get kty() {
@@ -683,20 +724,8 @@ describe("ChaCha20-Poly1305 and AKP review fixes", () => {
         throw new Error("getter boom");
       },
     };
-    let err: any;
-    try {
-      await crypto.subtle.importKey("raw", evil as any, "HKDF", false, ["deriveBits"]);
-    } catch (e) {
-      err = e;
-    }
-    expect({ code: err.code, getterCalls }).toEqual({ code: "ERR_INVALID_ARG_TYPE", getterCalls: 0 });
-    err = undefined;
-    try {
-      await crypto.subtle.importKey("jwk", evil as any, "HKDF", false, ["deriveBits"]);
-    } catch (e) {
-      err = e;
-    }
-    expect({ message: err.message, getterCalls }).toEqual({ message: "getter boom", getterCalls: 1 });
+    await expect(subtle.importKey(format, evil, "HKDF", false, ["deriveBits"])).rejects.toThrow("getter boom");
+    expect(getterCalls).toBe(1);
   });
 
   it("importKey with a plain object for a buffer format rejects with Node's ERR_INVALID_ARG_TYPE", async () => {
@@ -710,7 +739,7 @@ describe("ChaCha20-Poly1305 and AKP review fixes", () => {
       expect(err).toBeInstanceOf(TypeError);
       expect(err.code).toBe("ERR_INVALID_ARG_TYPE");
       expect(err.message).toBe(
-        "Failed to execute 'importKey' on 'SubtleCrypto': 2nd argument is not instance of ArrayBuffer, Buffer, TypedArray, or DataView.",
+        'The "keyData" argument must be an instance of BufferSource. Received [Object: null prototype]',
       );
     }
   });
@@ -748,6 +777,17 @@ describe("ChaCha20-Poly1305 and AKP review fixes", () => {
     expect(err).toBeInstanceOf(DOMException);
     expect(err.name).toBe("NotSupportedError");
     expect(err.message).toBe("Unrecognized algorithm name");
+  });
+
+  it("toCryptoKey() is on KeyObject.prototype and rejects a 17-byte AES key and an even RSA exponent", () => {
+    expect(Object.hasOwn(KeyObject.prototype, "toCryptoKey")).toBe(true);
+    expect(() => createSecretKey(filled(17)).toCryptoKey("AES-GCM", true, ["encrypt"])).toThrow(
+      expect.objectContaining({ name: "DataError", message: "Invalid key length" }),
+    );
+    const evenExponentKey = createPublicKey({ key: { kty: "RSA", n: filled(128).toBase64(), e: "Ag" }, format: "jwk" });
+    expect(() => evenExponentKey.toCryptoKey({ name: "RSA-PSS", hash: "SHA-256" }, true, ["verify"])).toThrow(
+      expect.objectContaining({ name: "DataError", message: "Invalid keyData" }),
+    );
   });
 
   it("structuredClone round-trips ChaCha20-Poly1305 keys", async () => {
@@ -871,6 +911,30 @@ describe("ChaCha20-Poly1305 and AKP review fixes", () => {
     expect(Object.keys(res)).toEqual(["ciphertext", "sharedKey"]);
   });
 
+  it.each([
+    [{ name: "X25519" }, []],
+    [{ name: "Ed25519" }, ["verify"]],
+    [{ name: "ECDH", namedCurve: "P-256" }, ["deriveBits"]],
+    [{ name: "RSA-PSS", hash: "SHA-256" }, ["sign"]],
+  ])("encapsulateKey and decapsulateKey refuse %j for the shared key", async (algorithm, usages) => {
+    const { publicKey, privateKey } = await subtle.generateKey("ML-KEM-768", false, [
+      "encapsulateKey",
+      "encapsulateBits",
+      "decapsulateKey",
+    ]);
+    const { ciphertext } = await subtle.encapsulateBits("ML-KEM-768", publicKey);
+    const notSupported = {
+      name: "NotSupportedError",
+      message: `Unable to import ${algorithm.name} using raw-secret format`,
+    };
+    await expect(subtle.encapsulateKey("ML-KEM-768", publicKey, algorithm, true, usages)).rejects.toMatchObject(
+      notSupported,
+    );
+    await expect(
+      subtle.decapsulateKey("ML-KEM-768", privateKey, ciphertext, algorithm, true, usages),
+    ).rejects.toMatchObject(notSupported);
+  });
+
   it("deriveKey can derive a ChaCha20-Poly1305 key", async () => {
     const base = await crypto.subtle.importKey("raw", new Uint8Array(32), "HKDF", false, ["deriveKey"]);
     const derived = await crypto.subtle.deriveKey(
@@ -927,9 +991,7 @@ describe("ChaCha20-Poly1305 and AKP review fixes", () => {
     expect(a).toEqual(b);
   });
 
-  // One case per branch of SubtleCrypto::getPublicKey: AKP (ML-DSA/ML-KEM),
-  // RSA, EC, and the Ed25519/X25519 owned-EVP_PKEY path. X25519 public keys
-  // carry no usages in Node v26.3.0, so its pubUsages is empty.
+  // One case per key family. X25519 public keys carry no usages in Node v26.3.0, so its pubUsages is empty.
   const getPublicKeyCases: [
     string,
     AlgorithmIdentifier | webcrypto.RsaHashedKeyGenParams | webcrypto.EcKeyGenParams,
@@ -960,7 +1022,7 @@ describe("ChaCha20-Poly1305 and AKP review fixes", () => {
 
   it("generateKey reports Node's unsupported-usage messages", async () => {
     await expect(crypto.subtle.generateKey({ name: "AES-CBC", length: 256 }, true, ["sign"])).rejects.toThrow(
-      "Unsupported key usage for an AES key",
+      "Unsupported key usage for AES-CBC key",
     );
     await expect(
       crypto.subtle.generateKey(
@@ -968,11 +1030,10 @@ describe("ChaCha20-Poly1305 and AKP review fixes", () => {
         true,
         ["sign"],
       ),
-    ).rejects.toThrow("Unsupported key usage for a RSA key");
+    ).rejects.toThrow("Unsupported key usage for RSA-OAEP key");
   });
 
-  // The KEM usage spellings must stay invalid for every RSA variant: these
-  // cases fail if CryptoKeyUsageKemMask is dropped from the RSA predicates.
+  // The KEM usage spellings must stay invalid for every RSA variant.
   const kemUsages = ["encapsulateKey", "encapsulateBits", "decapsulateKey", "decapsulateBits"] as const;
   it.each(["RSASSA-PKCS1-v1_5", "RSA-OAEP", "RSA-PSS"].flatMap(name => kemUsages.map(usage => [name, usage] as const)))(
     "generateKey rejects the KEM usage %s/%s for RSA keys",
@@ -983,7 +1044,7 @@ describe("ChaCha20-Poly1305 and AKP review fixes", () => {
           true,
           [usage as KeyUsage],
         ),
-      ).rejects.toThrow("Unsupported key usage for a RSA key");
+      ).rejects.toThrow(`Unsupported key usage for ${name} key`);
     },
   );
 
@@ -1365,6 +1426,19 @@ describe("empty usages on a private or secret key", () => {
     });
   });
 
+  it.each([[[]], [["verify"]]])("generateKey refuses the usages %j before it generates a key", async usages => {
+    // BoringSSL generates no key of more than 16384 bits, so the error shows whether it was asked.
+    const tooLong = { ...rsaParams("RSA-PSS"), modulusLength: 32768 };
+    await expect(subtle.generateKey(tooLong, true, usages)).rejects.toMatchObject({
+      name: "SyntaxError",
+      message: "Usages cannot be empty when creating a key.",
+    });
+    await expect(subtle.generateKey(tooLong, true, ["sign"])).rejects.toMatchObject({
+      name: "OperationError",
+      cause: { code: "ERR_OSSL_RSA_MODULUS_TOO_LARGE" },
+    });
+  });
+
   it("deriveKey and unwrapKey report the importKey message", async () => {
     const pb = await crypto.subtle.importKey("raw", new Uint8Array(16), "PBKDF2", false, ["deriveKey"]);
     const pbkdf2 = { name: "PBKDF2", salt: new Uint8Array(8), iterations: 1, hash: "SHA-256" };
@@ -1448,9 +1522,9 @@ it("RSA importKey with an unsupported usage names the algorithm", async () => {
     ),
     oaep: await rejection(crypto.subtle.importKey("spki", spki, { name: "RSA-OAEP", hash: "SHA-256" }, true, ["sign"])),
   }).toEqual({
-    pss: "SyntaxError: Unsupported key usage for an RSA-PSS key",
-    rsassa: "SyntaxError: Unsupported key usage for an RSASSA-PKCS1-v1_5 key",
-    oaep: "SyntaxError: Unsupported key usage for an RSA-OAEP key",
+    pss: "SyntaxError: Unsupported key usage for RSA-PSS key",
+    rsassa: "SyntaxError: Unsupported key usage for RSASSA-PKCS1-v1_5 key",
+    oaep: "SyntaxError: Unsupported key usage for RSA-OAEP key",
   });
 });
 
@@ -1654,11 +1728,11 @@ describe("exception scope discipline", () => {
         "wrapKey via encrypt = RESOLVED",
         "wrapKey bogus = REJECTED NotSupportedError: Unrecognized algorithm name",
         "wrapKey thrower = REJECTED Error: boom",
-        "wrapKey jwk with throwing Object.prototype.toJSON = REJECTED Error: poisoned toJSON",
+        "wrapKey jwk with throwing Object.prototype.toJSON = RESOLVED",
         "unwrapKey raw = RESOLVED",
         "unwrapKey jwk = RESOLVED",
         "unwrapKey via decrypt = RESOLVED",
-        "unwrapKey jwk not json = REJECTED DataError: WrappedKey cannot be converted to a JSON object",
+        "unwrapKey jwk not json = REJECTED DataError: Invalid wrapped JWK key",
         "unwrapKey bogus unwrap algorithm = REJECTED NotSupportedError: Unrecognized algorithm name",
         "unwrapKey bogus unwrapped type = REJECTED NotSupportedError: Unrecognized algorithm name",
       ],
@@ -1709,6 +1783,54 @@ describe("JWK import validation", () => {
     });
   });
 
+  describe.each([
+    ["the standard alphabet", (text: string) => Buffer.from(text, "base64url").toString("base64")],
+    ["a line break at the end", (text: string) => text + "\n"],
+    ["a space inside", (text: string) => text.slice(0, 2) + " " + text.slice(2)],
+  ])("a JWK with %s", (_, change) => {
+    it.each([
+      [{ name: "AES-GCM", length: 256 }, "encrypt"],
+      [{ name: "AES-KW", length: 256 }, "wrapKey"],
+      [{ name: "ChaCha20-Poly1305" }, "encrypt"],
+      [{ name: "HMAC", hash: "SHA-256" }, "sign"],
+      [rsaParams("RSA-PSS"), "sign"],
+      [{ name: "ECDSA", namedCurve: "P-256" }, "sign"],
+      [{ name: "ML-DSA-44" }, "sign"],
+      [{ name: "ML-KEM-768" }, "decapsulateBits"],
+    ])("is imported for %j", async (algorithm, usage) => {
+      const generated = await subtle.generateKey(algorithm, true, [usage]);
+      const jwk = await subtle.exportKey("jwk", generated.privateKey ?? generated);
+      // One random secret in four is spelled the same in both alphabets.
+      if (jwk.k) jwk.k = "-_" + jwk.k.slice(2);
+      const changed = { ...jwk };
+      for (const member of ["k", "n", "e", "d", "p", "q", "dp", "dq", "qi", "x", "y", "pub", "priv"])
+        if (member in jwk) changed[member] = change(jwk[member]);
+      expect(await subtle.exportKey("jwk", await subtle.importKey("jwk", changed, algorithm, true, [usage]))).toEqual(
+        jwk,
+      );
+    });
+  });
+
+  describe.each([
+    ["padding inside", (text: string) => text.slice(0, 8) + "=" + text.slice(8)],
+    ["a character of neither alphabet", (text: string) => text.slice(0, 8) + "!" + text.slice(8)],
+    ["a character above U+00FF", (text: string) => String.fromCharCode(0x100 + text.charCodeAt(0)) + text.slice(1)],
+    ["a lone last digit", (text: string) => text + "AAA".slice((text.length + 2) % 4)],
+  ])("a JWK member with %s", (_, change) => {
+    it.each([
+      [{ name: "AES-GCM", length: 192 }, "encrypt", "k"],
+      [{ name: "HMAC", hash: "SHA-256" }, "sign", "k"],
+      [rsaParams("RSA-PSS"), "verify", "n"],
+      [{ name: "ECDSA", namedCurve: "P-384" }, "verify", "x"],
+      [{ name: "ML-DSA-44" }, "verify", "pub"],
+    ])("is refused for %j", async (algorithm, usage, member) => {
+      const generated = await subtle.generateKey(algorithm, true, usage === "encrypt" ? [usage] : ["sign", "verify"]);
+      const jwk = await subtle.exportKey("jwk", generated.publicKey ?? generated);
+      jwk[member] = change(jwk[member]);
+      expect(await rejection(subtle.importKey("jwk", jwk, algorithm, true, [usage]))).toBe("DataError");
+    });
+  });
+
   it("RSA private keys need the n that is p times q, and no oth", async () => {
     const algorithm = {
       name: "RSASSA-PKCS1-v1_5",
@@ -1736,6 +1858,26 @@ describe("JWK import validation", () => {
       q: "DataError",
       oth: "DataError",
       publicOth: "DataError",
+    });
+  });
+
+  it.each([[[{}]], [[null]], [[{ d: "AQ", t: "AQ" }]]])(
+    "oth %j passes dictionary conversion and fails import with DataError",
+    async oth => {
+      const jwk = { kty: "RSA", n: "AQAB", e: "AQAB", oth };
+      await expect(subtle.importKey("jwk", jwk, rsaParams("RSA-PSS"), true, ["verify"])).rejects.toMatchObject({
+        name: "DataError",
+        message: "Invalid keyData",
+      });
+    },
+  );
+
+  it("a sparse oth is refused at its first hole", async () => {
+    await expect(
+      subtle.importKey("jwk", { oth: Array(2 ** 32 - 1) }, "AES-GCM", true, ["encrypt"]),
+    ).rejects.toMatchObject({
+      code: "ERR_INVALID_ARG_TYPE",
+      message: expect.stringContaining("oth in 2nd argument[0] cannot be converted to a dictionary"),
     });
   });
 
@@ -1895,6 +2037,27 @@ describe("key_ops of a JWK", () => {
     },
   );
 
+  it.each([[["encrypt", "future", "future"]], [["encrypt", "", ""]], [["encrypt", 1, "1"]]])(
+    "%j has a duplicate",
+    async key_ops => {
+      await expect(importKey(key_ops)).rejects.toMatchObject({ name: "DataError", message: "Duplicate key operation" });
+    },
+  );
+
+  it.each([
+    ["1000 entries apart", ["a", ...Array.from({ length: 1000 }, (_, i) => `op${i}`), "a"]],
+    // A short part of a string is copied into 8 bits.
+    [
+      "between a Latin-1 and a UTF-16 string",
+      ["\u00e9".padEnd(40, "a"), "other", "\u4f60\u00e9".padEnd(41, "a").slice(1)],
+    ],
+  ])("a duplicate is found %s", async (_, unknown) => {
+    await expect(importKey(["encrypt", ...unknown])).rejects.toMatchObject({
+      name: "DataError",
+      message: "Duplicate key operation",
+    });
+  });
+
   it.each(["encrypt", 5, null])("%j is a TypeError", async key_ops => {
     expect(importKey(key_ops)).rejects.toThrow(TypeError);
   });
@@ -1909,6 +2072,40 @@ describe("key_ops of a JWK", () => {
     const wrapped = await crypto.subtle.encrypt(algorithm, wrappingKey, text);
     const key = await crypto.subtle.unwrapKey("jwk", wrapped, wrappingKey, algorithm, "AES-GCM", true, ["encrypt"]);
     expect(key.usages).toEqual(["encrypt"]);
+  });
+
+  describe("the duplicate check on 1 MiB entries", () => {
+    const text = Buffer.alloc(1 << 20, "x").toString();
+
+    async function bestTime(create: () => string[], consume: (names: string[]) => unknown) {
+      let best = Infinity;
+      for (let i = 0; i < 3; i++) {
+        const names = create();
+        const start = performance.now();
+        await consume(names);
+        best = Math.min(best, performance.now() - start);
+      }
+      return best;
+    }
+
+    // These take about 10 times as long as short ones, and 3000 times if every entry is read.
+    it("does not re-read a repeated string", async () => {
+      const repeated = (prefix: string) => () => {
+        const pair = [prefix + "a", prefix + "b"];
+        return Array.from({ length: 16384 }, (_, i) => pair[i % 2]);
+      };
+      const expectDuplicate = (names: string[]) => expect(importKey(names)).rejects.toThrow("Duplicate key operation");
+      expect(await bestTime(repeated(text), expectDuplicate)).toBeLessThan(
+        200 * (await bestTime(repeated("x"), expectDuplicate)),
+      );
+    });
+
+    // Sorting them takes 30 times as long. A debug or sanitizer build takes 30 seconds for this test.
+    it.skipIf(isDebug || isASAN)("is within 4x of new Set() for distinct strings", async () => {
+      // 389 shares no factor with 1024, so each length comes once, out of order.
+      const distinct = () => ["encrypt", ...Array.from({ length: 1024 }, (_, i) => text.slice(1 + ((i * 389) % 1024)))];
+      expect(await bestTime(distinct, importKey)).toBeLessThan(4 * (await bestTime(distinct, names => new Set(names))));
+    });
   });
 });
 
@@ -1927,4 +2124,492 @@ it.each(["ECDSA", "ECDH"])("%s: a pkcs8 key that came with a compressed point le
   expect(exported.subarray(-65).toString("hex")).toBe(
     "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
   );
+});
+
+it("importKey ignores a byte after the DER of an RSA key", async () => {
+  const algorithm = { name: "RSA-PSS", hash: "SHA-256" };
+  const pair = generateKeyPairSync("rsa", { modulusLength: 1024 });
+  for (const [format, key, usage] of [
+    ["spki", pair.publicKey, "verify"],
+    ["pkcs8", pair.privateKey, "sign"],
+  ] as const) {
+    const der = key.export({ format: "der", type: format });
+    const withTrailingByte = Buffer.concat([der, Buffer.of(0)]);
+    const imported = await crypto.subtle.importKey(format, withTrailingByte, algorithm, true, [usage]);
+    expect(Buffer.from(await crypto.subtle.exportKey(format, imported))).toEqual(der);
+  }
+});
+
+it("importKey takes unused bits in an spki if they are zero", async () => {
+  // The last bit of this point is zero.
+  const spki = (unusedBits: string) =>
+    Buffer.from(
+      `3059301306072a8648ce3d020106082a8648ce3d0301070342${unusedBits}045ecbe4d1a6330a44c8f7ef951d4bf165e6c6b721efada985fb41661bc6e7fd6c8734640c4998ff7e374b06ce1a64a2ecd82ab036384fb83d9a79b127a27d5032`,
+      "hex",
+    );
+  const importSpki = (der: Buffer) => subtle.importKey("spki", der, { name: "ECDH", namedCurve: "P-256" }, true, []);
+  expect(Buffer.from(await crypto.subtle.exportKey("spki", await importSpki(spki("01"))))).toEqual(spki("00"));
+  await expect(importSpki(spki("02"))).rejects.toMatchObject({ name: "DataError" });
+});
+
+it("SubtleCrypto methods run no Object.prototype accessor for JWK members, `then` or `toJSON`", async () => {
+  const { stdout, stderr, exitCode } = await bunRun(join(import.meta.dir, "inherited-properties-fixture.ts"));
+  expect({ lines: stdout.split(/\r?\n/), stderr, exitCode }).toEqual({
+    lines: [
+      "control: toJSON kty then",
+      "digest, short:",
+      "digest, long:",
+      "encrypt:",
+      "decrypt:",
+      "sign:",
+      "verify:",
+      "generateKey, secret:",
+      "generateKey, pair:",
+      "importKey:",
+      "exportKey, raw:",
+      "exportKey, jwk:",
+      "exportKey, pkcs8:",
+      "deriveBits:",
+      "deriveKey:",
+      "wrapKey, AES-GCM:",
+      "wrapKey, AES-KW:",
+      "unwrapKey, raw:",
+      "unwrapKey, AES-GCM:",
+      "unwrapKey, AES-KW:",
+      "getPublicKey:",
+      "encapsulateBits:",
+      "encapsulateKey:",
+      "decapsulateBits:",
+      "decapsulateKey:",
+    ],
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+describe("the order in which arguments are read", () => {
+  const onNameRead = (algorithm: { name: string; [member: string]: unknown }, effect: () => void) => ({
+    ...algorithm,
+    get name() {
+      effect();
+      return algorithm.name;
+    },
+  });
+
+  describe.each([
+    ["changed", (buffer: Uint8Array) => buffer.fill(9)],
+    ["detached", (buffer: Uint8Array) => buffer.byteLength && (buffer.buffer as ArrayBuffer).transfer()],
+  ])("the buffers of an algorithm are copied before the next algorithm is read: %s", (_, mutate) => {
+    it.each([
+      ["HKDF", "salt"],
+      ["HKDF", "info"],
+      ["PBKDF2", "salt"],
+    ])("deriveKey, %s %s", async (name, member) => {
+      const makeAlgorithm = (): any => ({ name, hash: "SHA-256", salt: filled(8), info: filled(8), iterations: 1 });
+      const [algorithm, key] = [makeAlgorithm(), await importSecret(name, ["deriveKey", "deriveBits"])];
+      const derivedKeyType = onNameRead({ name: "AES-GCM", length: 128 }, () => mutate(algorithm[member]));
+      const derived = await subtle.deriveKey(algorithm, key, derivedKeyType, true, ["encrypt"]);
+      expect(new Uint8Array(await subtle.exportKey("raw", derived))).toEqual(
+        new Uint8Array(await subtle.deriveBits(makeAlgorithm(), key, 128)),
+      );
+    });
+
+    it.each([
+      ["AES-GCM", "iv", 12, 16],
+      ["AES-GCM", "additionalData", 12, 16],
+      ["AES-CBC", "iv", 16, 16],
+      ["AES-CTR", "counter", 16, 16],
+      ["ChaCha20-Poly1305", "iv", 12, 32],
+      ["ChaCha20-Poly1305", "additionalData", 12, 32],
+    ])("unwrapKey, %s %s", async (name, member, ivLength, keyLength) => {
+      const makeAlgorithm = (): any => ({
+        name,
+        iv: filled(ivLength),
+        counter: filled(16),
+        length: 32,
+        additionalData: filled(4),
+      });
+      const [algorithm, key] = [makeAlgorithm(), await importSecret(name, cipherUsages, keyLength)];
+      const wrapped = await subtle.encrypt(makeAlgorithm(), key, filled(16, 7));
+      const unwrappedKeyAlgorithm = onNameRead({ name: "AES-GCM" }, () => mutate(algorithm[member]));
+      const unwrapped = await subtle.unwrapKey("raw", wrapped, key, algorithm, unwrappedKeyAlgorithm, true, [
+        "encrypt",
+      ]);
+      expect(new Uint8Array(await subtle.exportKey("raw", unwrapped))).toEqual(filled(16, 7));
+    });
+  });
+
+  it("unwrapKey copies the wrapped key after it has read the algorithms", async () => {
+    const key = await importSecret("AES-GCM", cipherUsages);
+    const wrapped = new Uint8Array(await subtle.wrapKey("raw", key, key, gcm));
+    const filledLater = new Uint8Array(wrapped.length);
+    const unwrappedKeyAlgorithm = onNameRead({ name: "AES-GCM" }, () => filledLater.set(wrapped));
+    expect((await subtle.unwrapKey("raw", filledLater, key, gcm, unwrappedKeyAlgorithm, false, ["encrypt"])).type).toBe(
+      "secret",
+    );
+  });
+
+  it("unwrapKey decrypts before it looks at the format", async () => {
+    const key = await importSecret("AES-GCM", cipherUsages);
+    await expect(subtle.unwrapKey("raw-seed", filled(40), key, gcm, "Ed25519", false, ["sign"])).rejects.toMatchObject({
+      name: "OperationError",
+    });
+  });
+
+  it("wrapKey and unwrapKey retry normalization after any exception", async () => {
+    const key = await importSecret("AES-GCM", cipherUsages);
+    const throwingOnce = () => {
+      let reads = 0;
+      return onNameRead(gcm, () => {
+        if (reads++ === 0) throw new RangeError("first");
+      });
+    };
+    const wrapped = await subtle.wrapKey("raw", key, key, throwingOnce());
+    expect((await subtle.unwrapKey("raw", wrapped, key, throwingOnce(), "AES-GCM", true, ["encrypt"])).type).toBe(
+      "secret",
+    );
+  });
+
+  it("the name of an algorithm is read once", async () => {
+    let reads = 0;
+    const algorithm = onNameRead(gcm, () => reads++);
+    await subtle.encrypt(algorithm, await importSecret("AES-GCM", cipherUsages), filled(1));
+    expect(reads).toBe(1);
+  });
+});
+
+describe.each([
+  [
+    "key_ops",
+    (key_ops: unknown) => [{ key_ops }, ["encrypt"]],
+    (i: number) => (i ? `op${i}` : "encrypt"),
+    "key_ops in 2nd argument[1] is a Symbol and cannot be converted to a string.",
+  ],
+  [
+    "oth",
+    (oth: unknown) => [{ oth }, ["encrypt"]],
+    () => ({ d: "AQ", r: "AQ", t: "AQ" }),
+    "oth in 2nd argument[1] cannot be converted to a dictionary",
+  ],
+  [
+    "keyUsages",
+    (usages: unknown) => [{}, usages],
+    () => "encrypt",
+    "5th argument[1] is a Symbol and cannot be converted to a string.",
+  ],
+])("the sequence %s", (_, toJwkAndUsages, makeElement, conversionError) => {
+  const jwk = { kty: "oct", k: Buffer.alloc(16).toString("base64url") };
+  const elements70k = Array.from({ length: 70_000 }, (_, i) => makeElement(i));
+  const importKey = (sequence: unknown) => {
+    const [members, usages] = toJwkAndUsages(sequence);
+    return subtle.importKey("jwk", { ...jwk, ...members }, "AES-GCM", true, usages);
+  };
+
+  it("accepts 70,000 elements in importKey()", async () => {
+    expect((await importKey(elements70k)).usages).toEqual(["encrypt"]);
+    expect((await importKey(elements70k.values())).usages).toEqual(["encrypt"]);
+  });
+
+  it("accepts 70,000 elements in unwrapKey()", async () => {
+    const [members, usages] = toJwkAndUsages(elements70k);
+    const wrappingKey = await importSecret("AES-GCM", ["encrypt", "unwrapKey"]);
+    const wrapped = await subtle.encrypt(gcm, wrappingKey, Buffer.from(JSON.stringify({ ...jwk, ...members })));
+    const key = await subtle.unwrapKey("jwk", wrapped, wrappingKey, gcm, "AES-GCM", true, usages);
+    expect(key.usages).toEqual(["encrypt"]);
+  });
+
+  it("closes its iterator at an element that cannot be converted", async () => {
+    let read = 0;
+    const closed = jest.fn();
+    function* elements() {
+      try {
+        for (const value of [makeElement(0), Symbol(), makeElement(2)]) {
+          read++;
+          yield value;
+        }
+      } finally {
+        closed();
+      }
+    }
+    await expect(importKey(elements())).rejects.toMatchObject({
+      code: "ERR_INVALID_ARG_TYPE",
+      message: `Failed to execute 'importKey' on 'SubtleCrypto': ${conversionError}`,
+    });
+    expect(read).toBe(2);
+    expect(closed).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("SubtleCrypto errors", () => {
+  const decodeError = "error:06000066:public key routines:OPENSSL_internal:DECODE_ERROR";
+  it.each([
+    [
+      "decrypt",
+      async () => subtle.decrypt(gcm, await importSecret("AES-GCM", cipherUsages), filled(32)),
+      "OperationError",
+      "Cipher job failed",
+    ],
+    [
+      "unwrapKey",
+      async () =>
+        subtle.unwrapKey("raw", filled(24), await importSecret("AES-KW", ["unwrapKey"]), "AES-KW", "AES-GCM", true, [
+          "encrypt",
+        ]),
+      "OperationError",
+      "Cipher job failed",
+    ],
+    [
+      "deriveBits",
+      async () =>
+        subtle.deriveBits(
+          { name: "X25519", public: await subtle.importKey("raw", filled(32, 0), "X25519", true, []) },
+          (await subtle.generateKey("X25519", false, ["deriveBits"])).privateKey,
+          8,
+        ),
+      "OperationError",
+      "error:06000086:public key routines:OPENSSL_internal:INVALID_PEER_KEY",
+    ],
+    [
+      "importKey spki",
+      () => subtle.importKey("spki", filled(8), rsaParams("RSA-PSS"), true, ["verify"]),
+      "DataError",
+      decodeError,
+    ],
+    [
+      "importKey pkcs8",
+      () => subtle.importKey("pkcs8", filled(8), "Ed25519", true, ["sign"]),
+      "DataError",
+      decodeError,
+    ],
+    ["importKey raw", () => subtle.importKey("raw", filled(8), "X25519", true, []), "DataError", "Invalid key data"],
+  ])("a failed %s has a cause", async (_, call, name, message) => {
+    const error = await call().catch((e: any) => e);
+    expect(error.name).toBe(name);
+    expect(error.cause).toBeInstanceOf(Error);
+    expect(error.cause.message).toBe(message);
+    expect(Object.keys(error)).not.toContain("cause");
+  });
+
+  it.each([
+    ["pkcs8", "sign"],
+    ["spki", "verify"],
+  ])("a failed unwrapKey of %s has no cause", async (format, usage) => {
+    const key = await subtle.importKey("raw", filled(16), gcm, false, ["encrypt", "unwrapKey"]);
+    const wrapped = await subtle.encrypt(gcm, key, filled(8));
+    const error = await subtle.unwrapKey(format, wrapped, key, gcm, "Ed25519", true, [usage]).catch((e: any) => e);
+    expect([error.name, error.cause]).toEqual(["DataError", undefined]);
+  });
+
+  it.each([
+    ["ERR_MISSING_ARGS", "digest", []],
+    ["ERR_INVALID_ARG_TYPE", "digest", ["SHA-1", "text"]],
+    ["ERR_INVALID_ARG_VALUE", "generateKey", ["X25519", true, ["Sign"]]],
+    ["ERR_MISSING_OPTION", "generateKey", [{ name: "AES-GCM" }, true, ["encrypt"]]],
+    ["ERR_OUT_OF_RANGE", "generateKey", [{ name: "AES-GCM", length: -1 }, true, ["encrypt"]]],
+  ])("rejects with a plain TypeError whose only own enumerable property is code: %s", async (code, method, args) => {
+    const error = await subtle[method](...args).catch((e: any) => e);
+    expect(Object.getPrototypeOf(error)).toBe(TypeError.prototype);
+    expect({ ...error }).toEqual({ code });
+  });
+
+  const notABuffer = "2nd argument is not instance of ArrayBuffer, Buffer, TypedArray, or DataView.";
+  it.each([
+    ["digest", "no data", ["SHA-1"], "ERR_MISSING_ARGS", "2 arguments required, but only 1 present."],
+    ["digest", "a string", ["SHA-1", "text"], "ERR_INVALID_ARG_TYPE", notABuffer],
+    ["digest", "a SharedArrayBuffer", ["SHA-1", new SharedArrayBuffer(1)], "ERR_INVALID_ARG_TYPE", notABuffer],
+    [
+      "exportKey",
+      "an object that inherits from CryptoKey.prototype",
+      ["raw", Object.create(CryptoKey.prototype)],
+      "ERR_INVALID_ARG_TYPE",
+      "2nd argument is not of type CryptoKey.",
+    ],
+    [
+      "generateKey",
+      "a number for the usages",
+      ["X25519", true, 1],
+      "ERR_INVALID_ARG_TYPE",
+      "3rd argument cannot be converted to sequence.",
+    ],
+    [
+      "generateKey",
+      "an unknown usage",
+      ["X25519", true, ["Sign"]],
+      "ERR_INVALID_ARG_VALUE",
+      "3rd argument[0] 'Sign' is not a valid enum value of type KeyUsage.",
+    ],
+  ])("%s() with %s rejects with the code and message of Node", async (method, _, args, code, message) => {
+    await expect(subtle[method](...args)).rejects.toMatchObject({
+      name: "TypeError",
+      code,
+      message: `Failed to execute '${method}' on 'SubtleCrypto': ${message}`,
+    });
+  });
+
+  it.each([
+    ["PBKDF2", "spki", true, "sign", "PBKDF2 keys are not extractable"],
+    ["PBKDF2", "spki", false, "sign", "Unsupported key usage for a PBKDF2 key"],
+    ["HKDF", "jwk", true, "sign", "HKDF keys are not extractable"],
+    ["HKDF", "jwk", false, "sign", "Unsupported key usage for a HKDF key"],
+    ["AES-GCM", "raw-seed", true, "sign", "Unsupported key usage for AES-GCM key"],
+    ["ML-DSA-44", "jwk", true, "encrypt", "Unsupported key usage for ML-DSA-44 key"],
+    ["ML-KEM-768", "jwk", true, "encrypt", "Unsupported key usage for ML-KEM-768 key"],
+  ])(
+    "importKey() of %s validates %s data after extractable (%p) and usage (%s)",
+    async (algorithm, format, extractable, usage, message) => {
+      const data = format === "jwk" ? { kty: "oct", k: "AAAA" } : filled(16);
+      await expect(subtle.importKey(format, data, algorithm, extractable, [usage])).rejects.toMatchObject({
+        name: "SyntaxError",
+        message,
+      });
+    },
+  );
+
+  it("the message does not quote key data", async () => {
+    const text = "ThisCouldBeTheKey";
+    const key = await importSecret("AES-GCM", cipherUsages);
+    const wrapped = await subtle.encrypt(gcm, key, Buffer.from(text));
+    const errors = await Promise.all(
+      [
+        subtle.unwrapKey("jwk", wrapped, key, gcm, "AES-GCM", true, ["encrypt"]),
+        subtle.importKey("pkcs8", { __proto__: null, d: text }, "Ed25519", false, ["sign"]),
+        subtle.importKey("pkcs8", { constructor: 0, d: text }, "Ed25519", false, ["sign"]),
+        subtle.importKey("jwk", Object.setPrototypeOf(filled(16, 123), null), "AES-GCM", false, ["encrypt"]),
+      ].map(promise => promise.catch((error: Error) => error)),
+    );
+    expect(errors.map(error => error.cause?.message ?? error.message)).toEqual([
+      "Failed to parse JSON",
+      'The "keyData" argument must be an instance of BufferSource. Received [Object: null prototype]',
+      'The "keyData" argument must be an instance of BufferSource. Received [Object: null prototype]',
+      'The "keyData" argument must be an instance of JsonWebKey. Received an instance of Uint8Array',
+    ]);
+  });
+});
+
+describe("SubtleCrypto.supports()", () => {
+  it.each([
+    ["encrypt", "AES-CBC with an iv of 15 bytes", false, { name: "AES-CBC", iv: filled(15) }],
+    ["encrypt", "AES-CTR with a length of 0", false, { name: "AES-CTR", counter: filled(16), length: 0 }],
+    ["encrypt", "AES-GCM with a tag of 24 bits", false, { name: "AES-GCM", iv: filled(12), tagLength: 24 }],
+    ["generateKey", "AES-GCM of 25 bits", false, { name: "AES-GCM", length: 25 }],
+    ["generateKey", "HMAC of 25 bits", false, { name: "HMAC", hash: "SHA-256", length: 25 }],
+    ["generateKey", "ECDSA on P-999", false, { name: "ECDSA", namedCurve: "P-999" }],
+    ["generateKey", "RSA-PSS of 511 bits", false, { ...rsaParams("RSA-PSS"), modulusLength: 511 }],
+    ["generateKey", "RSA-PSS with the exponent 2", false, { ...rsaParams("RSA-PSS"), publicExponent: filled(1, 2) }],
+    ["sign", "ML-DSA-44 with a context of 256 bytes", false, { name: "ML-DSA-44", context: filled(256) }],
+    ["exportKey", "RSA-PSS", true, "RSA-PSS"],
+    ["getPublicKey", "ECDSA", true, "ECDSA"],
+  ])("%s for %s is %p", (operation, _, expected, algorithm) => {
+    expect((SubtleCrypto as any).supports(operation, algorithm)).toBe(expected);
+  });
+
+  it("deriveBits needs a public key of the same algorithm, and accepts a length of 0", async () => {
+    const { supports } = SubtleCrypto as any;
+    const ecdh = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+    expect({
+      public: supports("deriveBits", { name: "ECDH", public: ecdh.publicKey }, 256),
+      private: supports("deriveBits", { name: "ECDH", public: ecdh.privateKey }, 256),
+      other: supports("deriveBits", { name: "X25519", public: ecdh.publicKey }, 256),
+      empty: supports("deriveBits", { name: "HKDF", hash: "SHA-1", salt: filled(1), info: filled(1) }, 0),
+    }).toEqual({ public: true, private: false, other: false, empty: true });
+  });
+});
+
+describe("an RSA key whose modulus is zero", () => {
+  it("is an OperationError to encrypt, decrypt and sign", async () => {
+    const zero = "AAA";
+    const publicJwk = { kty: "RSA", n: zero, e: "AQAB" };
+    const privateJwk = { ...publicJwk, d: zero, p: zero, q: zero, dp: zero, dq: zero, qi: zero };
+    const importRsaJwk = (jwk: object, name: string, usage: string) =>
+      subtle.importKey("jwk", jwk, rsaParams(name), true, [usage]);
+    const outcomes = await Promise.allSettled([
+      subtle.encrypt("RSA-OAEP", await importRsaJwk(publicJwk, "RSA-OAEP", "encrypt"), filled(16)),
+      subtle.decrypt("RSA-OAEP", await importRsaJwk(privateJwk, "RSA-OAEP", "decrypt"), filled(16)),
+      subtle.sign({ name: "RSA-PSS", saltLength: 0 }, await importRsaJwk(privateJwk, "RSA-PSS", "sign"), filled(16)),
+      subtle.sign("RSASSA-PKCS1-v1_5", await importRsaJwk(privateJwk, "RSASSA-PKCS1-v1_5", "sign"), filled(16)),
+    ]);
+    expect(outcomes.map((outcome: any) => outcome.reason?.name)).toEqual(Array(4).fill("OperationError"));
+  });
+
+  it("is not exported", async () => {
+    const key = await subtle.importKey("jwk", { kty: "RSA", n: "AAA", e: "AQAB" }, rsaParams("RSA-PSS"), true, [
+      "verify",
+    ]);
+    for (const format of ["jwk", "spki"]) {
+      await expect(subtle.exportKey(format, key)).rejects.toMatchObject({ name: "OperationError" });
+    }
+    for (const format of ["raw-public", "raw-private", "raw-seed"]) {
+      await expect(subtle.exportKey(format, key)).rejects.toMatchObject({ name: "NotSupportedError" });
+    }
+  });
+});
+
+it("generateKey() does not generate an RSA key synchronously", async () => {
+  const [generated, resolved] = [jest.fn(), jest.fn()];
+  const pair = subtle.generateKey(rsaParams("RSA-PSS"), false, ["sign"]).finally(generated);
+  // Shows that these are enough microtasks for a promise that is settled.
+  Promise.resolve().finally(resolved);
+  for (let i = 0; i < 10; i++) await undefined;
+  expect(resolved).toHaveBeenCalledTimes(1);
+  expect(generated).not.toHaveBeenCalled();
+  await pair;
+});
+
+it("a key does not retain the capacity of its padded base64 input", async () => {
+  const script = `
+    const k = Buffer.alloc(4e6, "=").fill("A", 0, 22).toString(), retained = [];
+    async function run(count) {
+      for (let i = 0; i < count; i++) {
+        retained.push(await crypto.subtle.importKey("jwk", { kty: "oct", k }, "AES-GCM", false, ["encrypt"]));
+        retained.push(require("node:crypto").createSecretKey(k, "base64"));
+      }
+      Bun.gc(true);
+      return process.memoryUsage.rss();
+    }
+    const before = await run(2);
+    console.log(JSON.stringify({ deltaMiB: ((await run(20)) - before) / 2 ** 20 }));
+  `;
+  await expectRssDeltaBelow(["-e", script], { release: 40, debug: 60 });
+});
+
+describe("CryptoKey brand check", () => {
+  it.each(["type", "extractable", "algorithm", "usages"])("CryptoKey.prototype.%s checks its receiver", async name => {
+    const key = await importSecret("AES-GCM", ["encrypt"]);
+    const { get } = Object.getOwnPropertyDescriptor(CryptoKey.prototype, name)!;
+    const revoked = Proxy.revocable(key, {});
+    revoked.revoke();
+    for (const value of [
+      {},
+      1,
+      null,
+      undefined,
+      CryptoKey.prototype,
+      Object.create(key),
+      new Proxy(key, {}),
+      revoked.proxy,
+      filled(16),
+    ]) {
+      expect(() => get!.call(value)).toThrow(expect.objectContaining({ name: "TypeError", code: "ERR_INVALID_THIS" }));
+    }
+  });
+
+  it("Symbol.hasInstance cannot bypass it", async () => {
+    Object.defineProperty(CryptoKey, Symbol.hasInstance, { configurable: true, value: () => true });
+    try {
+      for (const value of [Object.create(CryptoKey.prototype), {}, filled(16)]) {
+        expect([value instanceof CryptoKey, types.isCryptoKey(value)]).toEqual([true, false]);
+        await expect(subtle.sign("HMAC", value, filled(1))).rejects.toMatchObject({ code: "ERR_INVALID_ARG_TYPE" });
+        await expect(subtle.exportKey("jwk", value)).rejects.toMatchObject({ code: "ERR_INVALID_ARG_TYPE" });
+      }
+    } finally {
+      delete (CryptoKey as any)[Symbol.hasInstance];
+    }
+  });
+
+  it("inspect.custom returns a receiver that is not a CryptoKey", async () => {
+    const key = await importSecret("AES-GCM", ["encrypt"]);
+    for (const value of [CryptoKey.prototype, Object.create(CryptoKey.prototype), Object.create(key)]) {
+      expect(value[inspect.custom](1, {})).toBe(value);
+    }
+  });
 });

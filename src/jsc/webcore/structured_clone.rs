@@ -8,15 +8,12 @@ use bun_core::RacyBytes;
 use bun_removable_features::{removable_body, removable_body_behind_value};
 
 use super::transfer_list;
-use crate::bindgen::{self, BufferSource, Error, IntoError, JsHeap, JsLocal, JsScope};
+use crate::bindgen::{self, Error, IntoError, JsHeap, JsLocal, JsScope};
 use crate::generated_bindgen::structured_clone::CloneContext as Context;
 use crate::js_array_buffer::SharedBytesAs;
 use crate::virtual_machine::VirtualMachine;
 use crate::webcore::MessagePortRef;
-use crate::{
-    DOMExceptionCode, JSArray, JSArrayBuffer, JSArrayBufferView, JSObject, JsError, MarkedList,
-    SerializeFor, Stopped,
-};
+use crate::{DOMExceptionCode, JSArray, JSObject, JsError, MarkedList, SerializeFor, Stopped};
 
 #[path = "structured_clone/copier.rs"]
 mod copier;
@@ -362,13 +359,10 @@ pub(crate) fn deserialize<'a>(
     heap: &JsHeap<'a>,
     bytes: JsLocal<'a>,
 ) -> bindgen::Result<'a, JsLocal<'a>> {
-    let buffer = (bytes.downcast::<JSArrayBuffer>()).map(|it| (it.upcast(), it.is_detached()));
-    let view =
-        || Some(bytes.downcast::<JSArrayBufferView>()?).map(|it| (it.upcast(), it.is_detached()));
-    let Some::<(JsLocal<'a, BufferSource>, _)>((source, is_detached)) = buffer.or_else(view) else {
+    let Some(source) = bytes.as_buffer_source() else {
         return Err(heap.type_error(format_args!("First argument must be an ArrayBuffer")));
     };
-    if is_detached {
+    if source.is_detached() {
         return Err(heap.type_error(format_args!("Cannot deserialize a detached ArrayBuffer")));
     }
     removable_body!(StructuredClone, Abort, {

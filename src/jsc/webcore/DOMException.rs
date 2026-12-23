@@ -167,3 +167,23 @@ impl<'a> JsHeap<'a> {
         Error::from_value(self.create_dom_exception(code, args))
     }
 }
+
+impl<'a> JsScope<'a> {
+    #[cold]
+    pub(crate) fn dom_exception_with_cause(
+        &mut self,
+        code: DOMExceptionCode,
+        args: Arguments<'_>,
+        cause: Error<'a>,
+    ) -> Error<'a> {
+        let cause = match cause.into_value(self) {
+            Ok(cause) => cause,
+            Err(termination) => return termination.into(),
+        };
+        let exception = self.heap.create_dom_exception(code, args);
+        if let Some(exception) = exception.downcast::<JSObject>() {
+            exception.define(&self.heap, BuiltinName::cause, cause, Enumerable::No);
+        }
+        Error::from_value(exception)
+    }
+}

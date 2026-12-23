@@ -69,7 +69,7 @@ pub trait OwnedTask: IntrusiveWorkTask + Send + 'static {
 ///
 /// ```ignore
 /// intrusive_work_task!(UninstallTask, task);
-/// intrusive_work_task!([Ctx] CryptoJob<Ctx>, task);
+/// intrusive_work_task!([W] PoolTask<W>, work_task);
 /// ```
 #[macro_export]
 macro_rules! intrusive_work_task {

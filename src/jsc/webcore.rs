@@ -19,6 +19,11 @@ pub use broadcast_channel::{BroadcastChannel, BroadcastChannelRef, BroadcastTask
 #[path = "webcore/CloseEvent.rs"]
 mod close_event;
 pub use close_event::CloseEvent;
+#[path = "webcore/CryptoKey.rs"]
+mod crypto_key;
+pub use crypto_key::CryptoKey;
+#[path = "webcore/crypto_webidl.rs"]
+mod crypto_webidl;
 #[path = "webcore/CustomEvent.rs"]
 mod custom_event;
 pub use custom_event::CustomEvent;
@@ -48,7 +53,7 @@ pub mod fetch_headers;
 pub use fetch_headers::{Headers, HeadersIterator};
 #[path = "webcore/GlobalScope.rs"]
 pub(crate) mod global_scope;
-pub use global_scope::{GlobalScope, SqlCallback};
+pub use global_scope::{CryptoDeprecation, GlobalScope, SqlCallback};
 #[path = "webcore/HTTPHeaderName.rs"]
 mod http_header_name;
 pub use http_header_name::HTTPHeaderName;
@@ -84,6 +89,9 @@ pub use performance_observer::{
 };
 #[path = "webcore/structured_clone.rs"]
 pub mod structured_clone;
+#[path = "webcore/SubtleCrypto.rs"]
+mod subtle_crypto;
+pub use subtle_crypto::SubtleCrypto;
 #[path = "webcore/transfer_list.rs"]
 mod transfer_list;
 #[path = "webcore/URLSearchParams.rs"]

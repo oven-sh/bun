@@ -246,6 +246,26 @@ test("ECDH.convertKey - throws on invalid input", () => {
   }).toThrow("Invalid ECDH format: invalid-format");
 });
 
+test.each([
+  [["compressed"], '[ "compressed" ]'],
+  [{}, "{}"],
+  [Symbol.iterator, "Symbol(Symbol.iterator)"],
+])("ECDH - generateKeys refuses the format %p", (format, inspected) => {
+  expect(() => (createECDH("prime256v1") as any).generateKeys(undefined, format)).toThrow(
+    expect.objectContaining({
+      name: "TypeError",
+      code: "ERR_CRYPTO_ECDH_INVALID_FORMAT",
+      message: `Invalid ECDH format: ${inspected}`,
+    }),
+  );
+});
+
+test.each(["getPublicKey", "getPrivateKey"] as const)("ECDH - %s throws without a key", method => {
+  expect(() => createECDH("prime256v1")[method]()).toThrow(
+    expect.objectContaining({ name: "Error", code: "ERR_CRYPTO_OPERATION_FAILED" }),
+  );
+});
+
 // Test that computeSecret reports an error instead of returning a buffer when the
 // instance has a public key but no private key (ECDH_compute_key fails in that case).
 test("ECDH - computeSecret throws when only a public key is set (no private key)", () => {

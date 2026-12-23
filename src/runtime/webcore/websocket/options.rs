@@ -1,7 +1,5 @@
 //! The second argument of `new WebSocket()`.
 
-use core::ffi::CStr;
-
 use bun_core::String as BunString;
 use bun_http::Headers;
 use bun_http::ssl_config::SSLConfig;
@@ -85,7 +83,7 @@ fn read_protocols<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> JsResult<Vec<
 fn read_tls<'a>(
     cx: &mut JsScope<'a>,
     tls: JsLocal<'a, JSObject>,
-    name_of_callback: &'static CStr,
+    name_of_callback: &'static str,
 ) -> JsResult<(TlsOptions, Option<JsLocal<'a, Callable>>)> {
     let rejects_unauthorized =
         (get(cx, tls, "rejectUnauthorized")?.map(JsLocal::to_js)).and_then(JSValue::get_boolean);
@@ -102,10 +100,9 @@ fn read_tls<'a>(
     let Some(callback) = get(cx, tls, "checkServerIdentity")? else {
         return Ok((options, None));
     };
-    match callback.as_callable() {
-        Some(callback) => Ok((options, Some(callback))),
-        None => Err(cx.throw_invalid_arg_type(name_of_callback, c"function", callback)),
-    }
+    let callback = cx.validate_function(callback, &name_of_callback);
+    let callback = callback.map_err(|error| error.into_js_error(cx.global()))?;
+    Ok((options, Some(callback)))
 }
 
 impl<'a> Options<'a> {
@@ -139,7 +136,7 @@ impl<'a> Options<'a> {
         }
         if let Some(tls) = get(cx, object, "tls")?.and_then(JsLocal::downcast) {
             (options.tls, options.check_server_identity) =
-                read_tls(cx, tls, c"tls.checkServerIdentity")?;
+                read_tls(cx, tls, "tls.checkServerIdentity")?;
         }
         // As in the `ws` package, `undefined` turns it off too.
         if (object.get_option(cx, "perMessageDeflate")?).is_some_and(|it| !it.to_boolean()) {
@@ -178,12 +175,13 @@ impl<'a> Options<'a> {
             }
             let tls = get(cx, object, "tls")?.unwrap_or(JsLocal::UNDEFINED);
             if let Some(tls) = tls.downcast() {
-                let (tls, callback) = read_tls(cx, tls, c"proxy.tls.checkServerIdentity")?;
+                let (tls, callback) = read_tls(cx, tls, "proxy.tls.checkServerIdentity")?;
                 (proxy.tls, self.proxy_check_server_identity) = (Some(tls), callback);
             } else if tls.to_js() == JSValue::TRUE {
                 proxy.tls = Some(TlsOptions::default());
             } else if tls.to_boolean() {
-                return Err(cx.throw_invalid_arg_type(c"proxy.tls", c"object", tls));
+                let error = cx.invalid_arg_type(&"proxy.tls", "of type object", tls);
+                return Err(error.into_js_error(cx.global()));
             }
         }
         self.proxy = (!proxy.url.is_empty()).then_some(proxy);

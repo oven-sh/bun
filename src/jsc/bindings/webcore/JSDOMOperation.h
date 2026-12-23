@@ -44,17 +44,14 @@ public:
             return castThisValue<JSClass>(lexicalGlobalObject, callFrame.thisValue());
     }
 
-    template<Operation operation, CastedThisErrorBehavior shouldThrow = CastedThisErrorBehavior::Throw>
+    template<Operation operation>
     static JSC::EncodedJSValue call(JSC::JSGlobalObject& lexicalGlobalObject, JSC::CallFrame& callFrame, ASCIILiteral operationName)
     {
         auto throwScope = DECLARE_THROW_SCOPE(JSC::getVM(&lexicalGlobalObject));
 
         auto* thisObject = cast(lexicalGlobalObject, callFrame);
-        if constexpr (shouldThrow != CastedThisErrorBehavior::Assert) {
-            if (!thisObject) [[unlikely]]
-                return throwThisTypeError(lexicalGlobalObject, throwScope, JSClass::info()->className, operationName);
-        } else
-            ASSERT(thisObject);
+        if (!thisObject) [[unlikely]]
+            return throwThisTypeError(lexicalGlobalObject, throwScope, JSClass::info()->className, operationName);
 
         ASSERT_GC_OBJECT_INHERITS(thisObject, JSClass::info());
 

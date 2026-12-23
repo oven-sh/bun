@@ -820,6 +820,19 @@ pub fn secure_zero(bytes: &mut [u8]) {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
+/// [`secure_zero`] for memory that can be uninitialized.
+#[inline]
+pub fn secure_zero_uninit<T>(buf: &mut [MaybeUninit<T>]) {
+    // An empty slice has a dangling pointer, which makes `memset` slow.
+    if buf.is_empty() {
+        return;
+    }
+    // SAFETY: any bytes make a `MaybeUninit`.
+    unsafe { buf.as_mut_ptr().write_bytes(0, buf.len()) };
+    core::hint::black_box(buf.as_mut_ptr());
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 /// Memory is typically not decommitted immediately when freed. Sensitive
 /// information kept in memory can be read until the OS decommits it or the
 /// allocator reuses it. Zero it before dropping.

@@ -444,6 +444,7 @@ impl<'a> ParseErrors<'a> {
 fn syntax_error(file: &File, first: Option<&Diagnostic>) -> Problem {
     let mut message = Vec::new();
     match first.and_then(|it| Some((it, bun_sema::messages::message(it.code)?.1))) {
+        Some((Diagnostic { oxc: Some(it), .. }, _)) => message = it.error.message(),
         Some((diagnostic, text)) => {
             bun_sema::messages::format(&mut message, text, &diagnostic.args)
         }

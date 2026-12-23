@@ -1617,6 +1617,13 @@ describe.concurrent("bun fmt", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  test("prints oxc's message for an error after a statement that oxc parses twice", async () => {
+    const files = { ".oxfmtrc.json": "{}", "a.ts": "await (x);\nclass any {}\n010;\nexport {};\n" };
+    const result = await format(files, ["a.ts"]);
+    expect(result.stderr).toStartWith(problem("a.ts", "Class name cannot be 'any'", [2, 7, "class any {}"]));
+    expect(result.exitCode).toBe(2);
+  });
+
   test("formats `<!--` and `-->` comments in a script", async () => {
     // This is oxfmt 0.72's output unless noted otherwise. Prettier 3.9.9 can't parse these files.
     const rows = [

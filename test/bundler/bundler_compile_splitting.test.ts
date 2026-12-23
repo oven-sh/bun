@@ -190,6 +190,36 @@ describe("bundler", () => {
       },
     });
 
+    itBundled("compile/splitting/LazyChunkAliasesWithBytecode", {
+      compile: true,
+      splitting: true,
+      bytecode: true,
+      format: "esm",
+      files: {
+        "/entry.js": /* js */ `
+          globalThis.star = await import("./star.js");
+          console.log(star.join("a", "b"));
+          await loadLazy();
+          await loadInner();
+        `,
+        "/star.js": /* js */ `
+          export * from "node:path/posix";
+          import { join } from "./join.js";
+          console.log(join.name);
+          globalThis.loadLazy = () => import("./lazy.js");
+        `,
+        "/lazy.js": /* js */ `
+          import { then } from "./then.js";
+          console.log(then.name);
+          globalThis.loadInner = () => import("./inner.js");
+        `,
+        "/inner.js": `import { join } from "./join.js"; import { then } from "./then.js"; console.log(join(), then());`,
+        "/join.js": `export function join() { return 1; }`,
+        "/then.js": `export function then() { return 2; }`,
+      },
+      run: { stdout: "join\na/b\nthen\n1 2" },
+    });
+
     // The embedded module graph is laid out in load order: the entry point's
     // static imports (dependencies first), then each dynamic import's closure,
     // breadth-first. Chunk index order would be entry, lazy1, lazy2, shared,

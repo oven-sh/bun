@@ -131,7 +131,7 @@ pub(crate) fn exports_of_bundle(
 
 /// Each `export * from "ext"` in the entry point and in what it re-exports. `with_kept`: also for those that
 /// are printed as they are written.
-fn external_export_stars<'c>(
+pub(crate) fn external_export_stars<'c>(
     c: &'c LinkerContext,
     entry_point: IndexInt,
     with_kept: bool,
@@ -1001,6 +1001,11 @@ pub(crate) fn generate_entry_point_tail_js(
                     let default_is_namespace =
                         LinkerContext::chunk_default_export_is_namespace(flags, ast.flags);
 
+                    // `pin_entry_chunk` ensures this. Otherwise the clause could have one name twice.
+                    debug_assert!(
+                        sorted_and_filtered_export_aliases.is_empty()
+                            || cross_chunk_exports.is_empty()
+                    );
                     if !sorted_and_filtered_export_aliases.is_empty()
                         || !cross_chunk_exports.is_empty()
                     {

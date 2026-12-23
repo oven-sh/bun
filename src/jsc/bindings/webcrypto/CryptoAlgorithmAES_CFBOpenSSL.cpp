@@ -71,7 +71,7 @@ static std::optional<Vector<uint8_t>> cfb8(const Vector<uint8_t>& key, const Vec
             shift = 0;
         }
     }
-    memset(encryptedBlock, 0, sizeof encryptedBlock);
+    secureZeroSpan(std::span { encryptedBlock });
 
     return output;
 }

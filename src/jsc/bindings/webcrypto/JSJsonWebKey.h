@@ -31,6 +31,9 @@ template<> JsonWebKey convertDictionary<JsonWebKey>(JSC::JSGlobalObject&, JSC::J
 
 JSC::JSObject* convertDictionaryToJS(JSC::JSGlobalObject&, JSDOMGlobalObject&, const JsonWebKey&);
 
+// For a key that was exported: it has only names and base64url, which need no escape. Null if it is too long.
+String convertDictionaryToJSON(const JsonWebKey&);
+
 } // namespace WebCore
 
 #endif // ENABLE(WEB_CRYPTO)

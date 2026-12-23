@@ -714,7 +714,7 @@ fn run(request: &mut Request, reply: &Reply) -> Maybe<()> {
         b"writeFile" => fs.write_file(&contents(path), SYNC)?,
         _ => return Err(sys::Error::from_code(E::ENOSYS, sys::Tag::open)),
     }
-    // As withTime in StaticFiles.cpp.
+    // As addTime in StaticFiles.cpp.
     if name == b"awaitPart" {
         reply.integer(status.as_ref().map_or(bun_jsc::INIT_TIMESTAMP, crate::webcore::blob::stat_to_js_mtime));
     }

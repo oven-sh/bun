@@ -316,28 +316,106 @@ describe("bundler", () => {
       stdout: `{}`,
     },
   });
-  for (const [name, entry, isValue] of [
-    ["Read", `import { nope } from "./foo"; console.log(nope)`, true],
-    ["Member", `import { nope } from "./foo"; export { nope }; nope.x()`, true],
-    ["Star", `import * as ns from "./foo"; console.log(ns.nope)`, true],
-    ["NamedStar", `import { ns } from "./star"; console.log(ns.nope)`, true],
-    ["Dynamic", `const { nope } = await import("./foo"); console.log(nope)`, true],
-    ["ReExport", `import { nope } from "./foo"; export { nope }; export { nope as too } from "./foo"`, false],
-    ["Metadata", `import { nope } from "./foo"; class A { @(() => {}) x: nope }`, false],
+  for (const bar of ["js", "ts"] as const) {
+    for (const [name, entry, isValue] of [
+      ["Read", `import { nope } from "./foo"; console.log(nope)`, true],
+      ["Member", `import { nope } from "./foo"; export { nope }; nope.x()`, true],
+      ["Star", `import * as ns from "./foo"; console.log(ns.nope)`, true],
+      ["NamedStar", `import { ns } from "./star"; console.log(ns.nope)`, true],
+      ["Dynamic", `const { nope } = await import("./foo"); console.log(nope)`, true],
+      ["ReExport", `import { nope } from "./foo"; export { nope }; export { nope as too } from "./foo"`, false],
+      ["ReExportTwice", `import { nope } from "./foo"; export { nope, nope as too }`, false],
+      ["Metadata", `import { nope } from "./foo"; class A { @(() => {}) x: nope }`, false],
+      ["MetadataReExport", `import { nope } from "./foo"; export { nope }; class A { @(() => {}) x: nope }`, false],
+      ["MetadataRead", `import { nope } from "./foo"; if (0) { class A { @(() => {}) x: nope } } nope.x()`, true],
+    ] as const) {
+      itBundled(`ts/ExportMissingES6${name}${bar === "ts" ? "FromTS" : ""}`, {
+        files: {
+          "/entry.ts": entry,
+          "/star.ts": `export * as ns from "./foo"`,
+          "/foo.ts": `export { nope } from "./bar"`,
+          [`/bar.${bar}`]: `export const yep = 123`,
+          "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
+        },
+        ...(isValue
+          ? { bundleErrors: { "/foo.ts": [`No matching export in "bar.${bar}" for import "nope"`] } }
+          : { run: true }),
+      });
+    }
+  }
+  // https://github.com/oven-sh/bun/issues/51663
+  for (const [name, files, errorFile] of [
+    ["Alias", { "/barrel.ts": `export { missing as value } from "./lib"` }, "/barrel.ts"],
+    [
+      "TwoBarrels",
+      { "/barrel.ts": `export { missing as value } from "./inner"`, "/inner.ts": `export { missing } from "./lib"` },
+      "/inner.ts",
+    ],
+    [
+      "BehindStar",
+      { "/barrel.ts": `export * from "./inner"`, "/inner.ts": `export { missing as value } from "./lib"` },
+      "/inner.ts",
+    ],
+    [
+      "ImportThenExport",
+      { "/barrel.ts": `import { missing } from "./lib"; export { missing as value }` },
+      "/barrel.ts",
+    ],
+    ["JSBarrel", { "/barrel.js": `export { missing as value } from "./lib"` }, "/barrel.js"],
+    [
+      "Declared",
+      { "/barrel.ts": `export { missing as value } from "./lib"`, "/lib.ts": `export declare const missing: number` },
+      "/barrel.ts",
+    ],
   ] as const) {
-    itBundled(`ts/ExportMissingES6${name}`, {
+    for (const entry of ["js", "ts"] as const) {
+      itBundled(`ts/ExportMissingFromTS${name}ReadIn${entry.toUpperCase()}`, {
+        files: {
+          [`/entry.${entry}`]: `import { value } from "./barrel"; console.log(value)`,
+          "/lib.ts": `export const other = 1`,
+          ...files,
+        },
+        bundleErrors: { [errorFile]: [`No matching export in "lib.ts" for import "missing"`] },
+      });
+    }
+  }
+  for (const [name, entry, stdout] of [
+    [
+      "Type",
+      `import { value } from "./barrel"; const it: value = { a: 1 }; console.log(JSON.stringify(it))`,
+      `{"a":1}`,
+    ],
+    ["Namespace", `import * as ns from "./barrel"; console.log(JSON.stringify(ns))`, `{"other":1}`],
+    ["ReExport", `export { value, other } from "./barrel"; console.log("ok")`, "ok"],
+    [
+      "ReExportTwice",
+      `import { value, other } from "./barrel"; export { value, value as too }; console.log(other)`,
+      "1",
+    ],
+    [
+      "MetadataReExport",
+      `import { value } from "./barrel"; export { value }; class A { @(() => {}) x?: value }; console.log(Reflect.getMetadata)`,
+      "undefined",
+    ],
+  ] as const) {
+    itBundled(`ts/ExportTypeFromTSUsedAs${name}`, {
       files: {
         "/entry.ts": entry,
-        "/star.ts": `export * as ns from "./foo"`,
-        "/foo.ts": `export { nope } from "./bar"`,
-        "/bar.js": `export const yep = 123`,
+        "/barrel.ts": `export { Missing as value, other } from "./lib"`,
+        "/lib.ts": `export interface Missing { a: number }; export const other = 1`,
         "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
       },
-      ...(isValue
-        ? { bundleErrors: { "/foo.ts": [`No matching export in "bar.js" for import "nope"`] } }
-        : { run: true }),
+      run: { stdout },
     });
   }
+  itBundled("ts/ExportTypeFromTSInJSBarrel", {
+    files: {
+      "/entry.js": `import { other } from "./barrel"; console.log(other)`,
+      "/barrel.js": `export { Missing, other } from "./lib"`,
+      "/lib.ts": `export interface Missing { a: number }; export const other = 1`,
+    },
+    run: { stdout: "1" },
+  });
   itBundled("ts/ImportMissingFile", {
     files: {
       "/entry.ts": /* ts */ `

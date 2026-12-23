@@ -3339,8 +3339,8 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         // Missing re-exports in TypeScript files are indistinguishable from types
         let loaders = self.bundle.graph.input_files.items_loader();
         if is_exported
-            && (loaders[other_id as usize].is_typescript()
-                || (loaders[id as usize].is_typescript() && self.is_matching_unread_import()))
+            && (loaders[other_id as usize].is_typescript() || loaders[id as usize].is_typescript())
+            && self.is_matching_unread_import()
         {
             return ImportTrackerIterator {
                 value: Default::default(),
@@ -3389,8 +3389,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                 .get(&start.import_ref)
             && let Some(symbol) = self.symbols.get_const(start.import_ref)
         {
-            // "export { name }" counts as a use
-            return symbol.use_count_estimate <= u32::from(import.is_exported)
+            return symbol.use_count_estimate <= u32::from(import.possible_type_use_count)
                 || symbol.import_item_status == ImportItemStatus::MaybeType;
         }
         false

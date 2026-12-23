@@ -174,6 +174,14 @@ pub struct StartsForParseOnly {
     pub(crate) class_elements: bun_collections::HashMap<i32, i32>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MetadataUseCount {
+    /// Out of the `ts_use_counts` of the symbol.
+    pub(crate) all: u32,
+    /// Out of its `use_count_estimate`, which leaves out dead code.
+    pub(crate) live: u32,
+}
+
 #[derive(Clone, Copy)]
 pub struct ReactRefreshImportClause<'a> {
     pub(crate) name: &'a [u8],
@@ -239,8 +247,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) outer_scopes: List<'a, &'a mut js_ast::Scope<'a>>,
     pub(crate) symbols: ListManaged<'a, js_ast::Symbol<'a>>,
     pub(crate) ts_use_counts: List<'a, u32>,
-    /// How many of the `ts_use_counts` of an import item come from `emitDecoratorMetadata`.
-    pub(crate) metadata_use_counts: HashMap<Ref, u32>,
+    /// The uses of an import item that come from `emitDecoratorMetadata`.
+    pub(crate) metadata_use_counts: HashMap<Ref, MetadataUseCount>,
     pub(crate) exports_ref: Ref,
     pub(crate) require_ref: Ref,
     /// `require_ref` is a `var require` that nothing gives another value, so its declaration is left out.
@@ -1076,6 +1084,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                         alias_is_star: false,
                         is_exported: false,
+                        possible_type_use_count: 0,
                     },
                 );
             }
@@ -2554,6 +2563,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                     alias_is_star: false,
                     is_exported: false,
+                    possible_type_use_count: 0,
                 },
             );
         }
@@ -2687,6 +2697,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                         alias_is_star: false,
                         is_exported: false,
+                        possible_type_use_count: 0,
                     },
                 );
             }
@@ -6867,8 +6878,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn note_metadata_use(&mut self, ref_: Ref) {
         // Other output imports by name: the namespace object of a barrel file takes quadratic time to make.
         if self.options.bundle && self.is_import_item.contains(ref_) {
-            let count = self.metadata_use_counts.get(&ref_).map_or(1, |it| it + 1);
-            self.metadata_use_counts.insert(ref_, count);
+            let count = self.metadata_use_counts.entry(ref_).or_default();
+            count.all += 1;
+            count.live += u32::from(!self.is_control_flow_dead);
         }
     }
 
@@ -7997,9 +8009,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         for item in clause.items.iter() {
                             if let Some(import) = self.named_imports.get_ptr_mut(&item.name.ref_) {
                                 import.is_exported = true;
+                                import.possible_type_use_count =
+                                    import.possible_type_use_count.saturating_add(1);
                             }
                         }
                     }
+                }
+            }
+            for (ref_, count) in &self.metadata_use_counts {
+                if let Some(import) = self.named_imports.get_ptr_mut(ref_) {
+                    let live = u16::try_from(count.live).unwrap_or(u16::MAX);
+                    import.possible_type_use_count =
+                        import.possible_type_use_count.saturating_add(live);
                 }
             }
         }

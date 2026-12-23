@@ -1220,7 +1220,13 @@ pub struct NamedImport {
     /// It's useful to flag exported imports because if they are in a TypeScript
     /// file, we can't tell if they are a type or a value.
     pub is_exported: bool,
+
+    /// How many of the symbol's `use_count_estimate` a type can satisfy: the items of
+    /// `export { name }` clauses, and what `emitDecoratorMetadata` reads behind `typeof`.
+    pub possible_type_use_count: u16,
 }
+
+const _: () = assert!(core::mem::size_of::<NamedImport>() == 56);
 
 #[derive(Copy, Clone)]
 pub struct NamedExport {

@@ -2754,6 +2754,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                                         local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                                         alias_is_star: false,
                                         is_exported: false,
+                                        possible_type_use_count: 0,
                                     },
                                 );
                             }

@@ -936,6 +936,12 @@ static B may_hand_over(u64 bytes) {
   if (now < next_handover) return false;
   return next_handover = std::max(next_handover, now - 100) + bytes / 40e3, true;
 }
+// Takes the start of a result, and how much of all of its source that has come from.
+static B text_is_much(P s, u64 done, u64 all) {
+  NO_ROOT u64 asked;
+  u64 bytes = std::min<u64>(LEN(s) * all / (done + 1), MAX_LENGTH) << IS_WIDE(s);
+  return std::exchange(asked, std::bit_floor(LEN(s))) != std::bit_floor(LEN(s)) && (bytes > 256 << 20 || is_much(bytes / 2));
+}
 // Gives up the pages of the stack as it copies them, so that the text is never in memory twice. Null if it is to be copied as usual.
 RARE P text_hand_over(u64 from, u64 to) {
   u64 size = (to - from) << text_wide;

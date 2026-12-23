@@ -845,6 +845,7 @@ By the same measure, other long texts are not there twice:
 
 - A result of native code gives up its pages while it is copied, and the engine reads a string of the program where it is.
 - Decoders read the engine's bytes in place.
+- The result of a replacement stays on the stack of `text.h`, which hands over its pages.
 - A text that grows gets room for all the memory that is left, which takes none until it is used.
 
 ### Many handles

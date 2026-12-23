@@ -926,6 +926,8 @@ function replacementFor(how, pattern, s, start, end) {
 /** More than this is added up, so that a long result is not in memory twice, and may be a rope. */
 const MOST_BUFFERED = 4096;
 const MOST_AT_ONCE = 512;
+/** But a sum is copied to be read. So from here on, all of a result that takes much of the memory is buffered, and handed over. */
+const LEAST_KEPT_WHOLE = 1 << 20;
 function withBuffered(out, begin, at, s, from, to, piece) {
   "use shared";
   return (
@@ -934,7 +936,7 @@ function withBuffered(out, begin, at, s, from, to, piece) {
 }
 function withLastMatch(out, begin, at, s, from, start, end, piece) {
   "use shared";
-  if (out || s.length - from + piece.length > MOST_AT_ONCE)
+  if (out || (s.length - from + piece.length > MOST_AT_ONCE && at - begin < LEAST_KEPT_WHOLE))
     return $c_str_splice(s, 0, end, withBuffered(out, begin, at, s, from, start, piece)) ?? throwTooLong();
   at = $c_text_replace($c_text_replace(at, s, from, start, piece), s, end, s.length, "");
   return $c_text_end(begin, at) ?? throwTooLong();
@@ -966,9 +968,14 @@ function replaceMatches(s, target, replacement, all) {
       if (found < 0) break;
       if (start >= 0) {
         if (begin < 0) begin = at = $c_text_begin();
-        if (at - begin > MOST_BUFFERED || start - from + piece.length > MOST_AT_ONCE) {
+        if (
+          (at - begin > MOST_BUFFERED || start - from + piece.length > MOST_AT_ONCE) &&
+          at - begin < LEAST_KEPT_WHOLE
+        ) {
           out = withBuffered(out, begin, at, s, from, start, piece);
           begin = at = $c_text_begin();
+          if (out.length >= LEAST_KEPT_WHOLE && $c_text_is_much(out, start, s.length))
+            ((at = $c_text_replace(at, s, 0, 0, out)), (out = ""));
         } else at = $c_text_replace(at, s, from, start, piece);
         from = end;
       }

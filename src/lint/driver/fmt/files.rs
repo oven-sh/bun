@@ -515,13 +515,12 @@ impl Ignored {
         };
         // Prettier doesn't read `info/exclude`. It's chained to `.gitignore`, the first of `default`, which Git checks
         // before it.
-        let cannot_read =
-            |file: &[u8], error| Error::CannotReadIgnoreFile(paths::relative(cwd, file), error);
+        let cannot_read = |file: &[u8], error: &bun_sys::Error| {
+            Error::CannotReadIgnoreFile(error.with_path(&paths::relative(cwd, file)))
+        };
         let mut excludes = match is_oxfmt || options.ignore_path.is_some() {
             true => None,
-            false => {
-                gitignore::excludes_above(cwd).map_err(|(file, error)| cannot_read(&file, error))?
-            }
+            false => gitignore::excludes_above(cwd).map_err(|it| cannot_read(&it.path, &it))?,
         };
         if follows_git {
             // `GitIgnores` reads both files. It skips a file it can't read, but that's an error here.
@@ -530,7 +529,7 @@ impl Ignored {
             if let Err(error) = fs::read(&file)
                 && error.get_errno() != bun_sys::E::ENOENT
             {
-                return Err(cannot_read(&file, error));
+                return Err(cannot_read(&file, &error));
             }
         }
         let mut files = Vec::new();
@@ -553,7 +552,7 @@ impl Ignored {
                 Err(error) if error.get_errno() == bun_sys::E::ENOENT => {
                     files.extend(excludes.map(Some))
                 }
-                Err(error) => return Err(cannot_read(&file, error)),
+                Err(error) => return Err(cannot_read(&file, &error)),
             }
         }
         let all = &options.ignore_pattern;

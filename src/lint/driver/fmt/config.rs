@@ -14,7 +14,7 @@ use super::{editorconfig, tailwind};
 use crate::configs::{VITE_CONFIG_NAMES, package_that_depends_on};
 use crate::gitignore::{self, Chain};
 use crate::paths::package_of;
-use crate::run::Environment;
+use crate::run::{Environment, Fatal};
 use crate::walk::AwaitTurn;
 use crate::{evaluate, fs, paths};
 use bun_ast::Expr;
@@ -1345,7 +1345,7 @@ impl<'c> Configs<'c> {
         }
         let read = || {
             (self.options.pipes.read(path))
-                .map_err(|error| Error::CannotReadConfig(path.to_vec(), error))
+                .map_err(|error| Fatal::CannotReadConfig(path.to_vec(), error))
         };
         let run = || {
             self.scripts_run.fetch_add(1, Ordering::Relaxed);

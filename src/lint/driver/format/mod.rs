@@ -53,17 +53,6 @@ pub(crate) enum Format {
 impl Format {
     pub(crate) const NAMES: &'static str = "stylish, pretty, json, json-with-metadata, unix, github, agent, checkstyle, junit, gitlab, sarif";
 
-    /// The error for the unknown format `name`.
-    pub(crate) fn unknown_format_error(name: &[u8]) -> Vec<u8> {
-        [
-            b"Unknown format \"",
-            name,
-            b"\"\n  Available formats: ",
-            Format::NAMES.as_bytes(),
-        ]
-        .concat()
-    }
-
     /// With [`Tool::Oxlint`], the names mean oxlint's formats.
     pub(crate) fn by_name(name: &[u8], tool: Tool) -> Option<Format> {
         Some(match name {

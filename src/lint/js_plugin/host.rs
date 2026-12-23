@@ -171,6 +171,7 @@ struct Refusal {
 }
 
 /// A rule that didn't run on some file because of what it read from the types.
+#[derive(PartialEq, Eq)]
 pub struct Refused {
     pub id: Box<[u8]>,
     /// What it read that isn't known, in all files. It's sorted.
@@ -178,6 +179,7 @@ pub struct Refused {
 }
 
 /// [`Host::refusals`]
+#[derive(PartialEq, Eq)]
 pub struct Refusals {
     /// Sorted by name.
     pub rules: Vec<Refused>,

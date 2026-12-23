@@ -5,7 +5,7 @@ use crate::format::summary::write_error;
 use crate::run::{Environment, Outcome};
 use crate::{fs, paths};
 use bun_core::strings::{self, BOM};
-use bun_lint::json::{Notation, with_parsed};
+use bun_lint::json::{Notation, SyntaxError, with_parsed};
 use std::borrow::Cow;
 
 /// The section one command adds.
@@ -34,8 +34,24 @@ pub(crate) const FORMAT: Section = Section {
     key_in_package: "prettier",
 };
 
-fn cannot(verb: &str, why: &[u8]) -> Vec<u8> {
-    [b"Cannot ", verb.as_bytes(), b" bunfig.toml: ", why].concat()
+enum InitError {
+    Read(bun_sys::Error),
+    Syntax(SyntaxError),
+    Write(fs::WriteError),
+}
+
+impl InitError {
+    fn message(&self) -> Vec<u8> {
+        let (verb, why): (&[u8], _) = match self {
+            InitError::Read(error) => (b"read", fs::describe(error)),
+            InitError::Syntax(error) => {
+                let location = format!("\n  at bunfig.toml:{}:{}", error.line, error.column);
+                (b"read", [error.message(), location.as_bytes()].concat())
+            }
+            InitError::Write(error) => (b"write", error.message()),
+        };
+        [b"Cannot ", verb, b" bunfig.toml: ", &why].concat()
+    }
 }
 
 impl Section {
@@ -50,7 +66,7 @@ impl Section {
         other: Option<&[u8]>,
         above: Option<&[u8]>,
         cwd: &[u8],
-    ) -> Result<Vec<u8>, Vec<u8>> {
+    ) -> Result<Vec<u8>, InitError> {
         if let Some(other) = other {
             let key = match paths::basename(other).starts_with(b"package.") {
                 true => format!("{} in ", self.key_in_package),
@@ -68,13 +84,12 @@ impl Section {
         let before = match fs::read(&path) {
             Ok(before) => before,
             Err(error) if error.get_errno() == bun_sys::E::ENOENT => {
-                fs::write_new(cwd, &path, &self.text(b"\n"))
-                    .map_err(|why| cannot("write", &why))?;
+                fs::write_new(cwd, &path, &self.text(b"\n")).map_err(InitError::Write)?;
                 return Ok(
                     format!("Created bunfig.toml with a [{}] section", self.name).into_bytes(),
                 );
             }
-            Err(error) => return Err(cannot("read", &fs::describe(&error))),
+            Err(error) => return Err(InitError::Read(error)),
         };
         let bom = BOM::detect(&before);
         let text = match bom {
@@ -82,10 +97,8 @@ impl Section {
             None => Cow::Borrowed(&before[..]),
         };
         let has_section = |file: &bun_ast::Expr| file.get(self.name.as_bytes()).is_some();
-        let has_section = with_parsed(Notation::Toml, &text, has_section).map_err(|error| {
-            let location = format!("\n  at bunfig.toml:{}:{}", error.line, error.column);
-            cannot("read", &[error.message(), location.as_bytes()].concat())
-        })?;
+        let has_section =
+            with_parsed(Notation::Toml, &text, has_section).map_err(InitError::Syntax)?;
         if has_section {
             return Ok(format!("bunfig.toml already has a [{}] section", self.name).into_bytes());
         }
@@ -110,7 +123,7 @@ impl Section {
             &path,
             &[before, added].concat(),
         )
-        .map_err(|why| cannot("write", &why))?;
+        .map_err(InitError::Write)?;
         Ok(format!("Added [{}] to bunfig.toml", self.name).into_bytes())
     }
 
@@ -127,7 +140,7 @@ impl Section {
         match self.try_add(other, above, &environment.cwd) {
             Ok(done) => out.stdout = [&done[..], b"\n"].concat(),
             Err(why) => {
-                write_error(&mut out.stderr, environment.stderr.colors, &why);
+                write_error(&mut out.stderr, environment.stderr.colors, &why.message());
                 out.exit_code = 2;
             }
         }

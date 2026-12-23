@@ -22,7 +22,8 @@ use crate::cli::{Options, Override, Wildcard, merge};
 use crate::embedded::Framework;
 use crate::eslintrc::ConfigFiles;
 use crate::gitignore::{self, Files, GitIgnores, IgnoreSyntax, Like};
-use crate::run::{Environment, Fatal};
+use crate::native::{NotLoaded, Problem};
+use crate::run::{Environment, Fatal, Unsupported};
 use crate::walk::AwaitTurn;
 use crate::{Linter, eslintrc, evaluate, fs, native, paths, rulesdir};
 use bun_core::strings;
@@ -32,12 +33,12 @@ use bun_lint::json::object;
 pub(crate) use bun_lint::language::ConfigFlavor as Flavor;
 use bun_lint::language::InferGlobals;
 use bun_lint::language::Tool;
-use bun_lint::linter::config::json_for_oxlint;
+use bun_lint::linter::config::{OxlintJsonError, json_for_oxlint};
 use bun_lint::linter::{
-    Config, FileConfig, LegacyFile, LegacyOptions, NamedPlugin, Registry, ResolvedConfig,
-    ShadowedBuiltinPlugin, canonical_oxlint_plugin, formatting_rules, is_oxlint_plugin,
-    oxlint_category_of_key, oxlint_filter_keys, oxlint_rule_key, oxlint_written_name,
-    parse_rule_id,
+    Config, ConfigError, FileConfig, LegacyFile, LegacyOptions, NamedPlugin, Registry,
+    ResolvedConfig, ShadowedBuiltinPlugin, canonical_oxlint_plugin, formatting_rules,
+    is_oxlint_plugin, oxlint_category_of_key, oxlint_filter_keys, oxlint_rule_key,
+    oxlint_written_name, parse_rule_id,
 };
 use bun_lint::options::Json;
 use bun_lint::paths::PathKind;
@@ -279,14 +280,6 @@ pub(crate) const VITE_CONFIG_NAMES: [&[u8]; 6] = [
     b"vite.config.cjs",
 ];
 
-/// The error for a [`VITE_CONFIG_NAMES`] file passed with `--config` that has no `lint` field. A file found by lookup
-/// is skipped instead.
-const HAS_NO_LINT_FIELD: &[u8] = b"Expected a `lint` field in the default export of ";
-
-fn has_no_lint_field(found: &Found) -> bool {
-    matches!(found, Err(Fatal(why)) if why.starts_with(HAS_NO_LINT_FIELD))
-}
-
 /// True if a run in `cwd` emulates oxlint, as far as can be told without reading a configuration: by `--flavor`, or
 /// else by which tool's file is nearest.
 pub(crate) fn emulates_oxlint(flavor: Option<Tool>, cwd: &[u8]) -> bool {
@@ -453,10 +446,7 @@ pub(crate) struct Loader<'l> {
     by_file: Guarded<FxHashMap<Vec<u8>, Arc<OnceLock<Found>>>>,
     /// Warnings for the user, in the order they came up.
     pub(crate) warnings: Guarded<Vec<Vec<u8>>>,
-    /// Things a configuration asks for that aren't supported, one line each: rules that don't exist here, files in a
-    /// language that isn't parsed here. Silently doing less than the tool being replaced and finding no problems is
-    /// worse than failing.
-    pub(crate) unsupported: Guarded<Vec<Vec<u8>>>,
+    pub(crate) unsupported: Guarded<Vec<Unsupported>>,
     /// Suggestions for the user, one line each. They aren't problems.
     pub(crate) advice: Guarded<Vec<Vec<u8>>>,
     eslint_files: ConfigFiles,
@@ -479,9 +469,9 @@ pub(crate) struct Loader<'l> {
     /// [`Loader::name`]
     named: Guarded<Vec<Vec<u8>>>,
     /// [`Loader::refused`]
-    refused: OnceLock<Vec<u8>>,
+    refused: OnceLock<Fatal>,
     /// [`Loader::mistake`]
-    mistake: OnceLock<Vec<u8>>,
+    mistake: OnceLock<native::Mistake>,
     /// The [built-in plugins](Loader::built_in_plugins) whose package is also installed, each with its `$jsPlugins`
     /// entry. The package provides the rules that aren't implemented here, and the ones that hand a file over to it.
     built_in_plugin_packages: Guarded<Vec<(Vec<u8>, Json)>>,
@@ -595,20 +585,60 @@ enum Shape {
     Legacy,
 }
 
+/// Why an oxlint config can't be used.
+#[derive(Clone)]
+pub(crate) enum OxlintConfigError {
+    Json(OxlintJsonError),
+    Invalid(ConfigError),
+    NotObject,
+    ExtendsNotArray,
+    /// Has the index in `extends`.
+    ExtendsNonObject(usize),
+    /// Has the option's name.
+    OptionInNestedConfig(Vec<u8>),
+}
+
+impl OxlintConfigError {
+    pub(crate) fn message(&self, path: &[u8]) -> Vec<u8> {
+        const NO_PATHS: &[u8] = b" (strings/paths are not supported).";
+        let parts: &[&[u8]] = match self {
+            OxlintConfigError::Json(error) => &[&error.message(path)],
+            OxlintConfigError::Invalid(error) => &[&error.message],
+            OxlintConfigError::NotObject => &[
+                b"Failed to parse oxlint config ",
+                path,
+                b".\nExpected a JSON object.",
+            ],
+            OxlintConfigError::ExtendsNotArray => {
+                &[b"`extends` must be an array of config objects", NO_PATHS]
+            }
+            OxlintConfigError::ExtendsNonObject(index) => &[
+                b"`extends[",
+                &index.to_string().into_bytes(),
+                b"]` must be a config object",
+                NO_PATHS,
+            ],
+            OxlintConfigError::OptionInNestedConfig(name) => &[
+                b"The `options.",
+                name,
+                b"` option is only supported in the root config.",
+            ],
+        };
+        parts.concat()
+    }
+}
+
 /// oxlint's `validateConfigExtends`: a config exported by a program can only extend objects it imported, not files.
-fn check_program_extends(config: &Json) -> Result<(), Vec<u8>> {
-    const NO_PATHS: &[u8] = b" (strings/paths are not supported).";
+fn check_program_extends(config: &Json) -> Result<(), OxlintConfigError> {
     let Some(extends) = config.get(b"extends") else {
         return Ok(());
     };
     let Some(items) = extends.as_array() else {
-        return Err([b"`extends` must be an array of config objects", NO_PATHS].concat());
+        return Err(OxlintConfigError::ExtendsNotArray);
     };
     for (index, item) in items.iter().enumerate() {
         if item.as_object().is_none() {
-            let index = index.to_string();
-            let must_be: &[u8] = b"]` must be a config object";
-            return Err([b"`extends[", index.as_bytes(), must_be, NO_PATHS].concat());
+            return Err(OxlintConfigError::ExtendsNonObject(index));
         }
         if bun_core::StackCheck::init().is_safe_to_recurse() {
             check_program_extends(item)?;
@@ -1007,11 +1037,10 @@ impl<'l> Loader<'l> {
     }
 
     /// Adds to [`Loader::unsupported`].
-    pub(crate) fn add_unsupported(&self, parts: &[&[u8]]) {
-        let line = parts.concat();
+    pub(crate) fn add_unsupported(&self, it: Unsupported) {
         let mut unsupported = self.unsupported.lock();
-        if !unsupported.contains(&line) {
-            unsupported.push(line);
+        if !unsupported.contains(&it) {
+            unsupported.push(it);
         }
     }
 
@@ -1298,7 +1327,7 @@ impl<'l> Loader<'l> {
         file_config: Json,
         source: FlatSource,
         named: Vec<NamedPlugin>,
-    ) -> Result<Config, Fatal> {
+    ) -> Result<Config, ConfigError> {
         let mut all = vec![file_config];
         // `built_in` has already added these.
         if source == FlatSource::Eslint {
@@ -1321,8 +1350,7 @@ impl<'l> Loader<'l> {
                 named,
             ),
             FlatSource::BuiltIn => Config::without_config_file(registry, base_path, &all, named),
-        }
-        .map_err(|error| Fatal(error.message))?;
+        }?;
         let installed = installed_version(base_path, b"eslint");
         if let Some((major @ ..10, _)) = installed.and_then(|it| minor_of(&it)) {
             config.follow_eslint(if major < 9 { 8 } else { 9 });
@@ -1488,17 +1516,7 @@ impl<'l> Loader<'l> {
             &mut load,
             &mut load_plugin,
         )
-        .map_err(|error| {
-            Fatal(
-                [
-                    b"Cannot use the configuration file ",
-                    path,
-                    b":\n",
-                    &error.message[..],
-                ]
-                .concat(),
-            )
-        })?;
+        .map_err(|it| Fatal::InvalidOxlintConfig(path.to_vec(), OxlintConfigError::Invalid(it)))?;
         self.advise_about_js_plugins(&config, &sources);
         config.infer_globals(self.infers_globals_besides());
         Ok(config)
@@ -1529,7 +1547,11 @@ impl<'l> Loader<'l> {
                 continue;
             }
             let mistake =
-                |message: Vec<u8>| native::Mistake::new(message, bunfig_entry.map(|it| it.at));
+                |problem: Problem| native::Mistake::new(problem, bunfig_entry.map(|it| it.at));
+            let not_loaded = |why: NotLoaded| {
+                let specifier = specifier.clone();
+                mistake(Problem::PluginNotLoaded { specifier, why })
+            };
             let is_built_in = |name: &[u8]| self.is_built_in(flavor, name);
             // `a/b/rule` would be the rule `b/rule` of `a`.
             let is_name = |name: &[u8]| {
@@ -1543,27 +1565,16 @@ impl<'l> Loader<'l> {
             let long = plugin_longhand(specifier).filter(|_| !is_path);
             let package = long.as_deref().unwrap_or(specifier);
             let built_in = |name: &[u8]| {
-                let why: &[u8] = match flavor {
-                    Flavor::BuiltIn => b"\" is built in\n  Its rules work without it, so remove it from plugins\n  To run the package as well, give it another name: { name = \"",
-                    Flavor::Oxlint if Plugin::spelled(name).all(|it| it.has_no_rules()) => b"\" needs another name\n  oxlint keeps that one for its own rules, which bun lint doesn't have: { name = \"",
-                    _ => b"\" needs another name\n  That one is a built-in plugin's: { name = \"",
-                };
-                let parts: [&[u8]; 7] = [
-                    b"The plugin \"",
-                    name,
-                    why,
-                    name,
-                    b"-js\", specifier = \"",
-                    package,
-                    b"\" }",
-                ];
-                mistake(parts.concat())
+                mistake(Problem::PluginNameIsBuiltIn {
+                    name: name.to_vec(),
+                    package: package.to_vec(),
+                    flavor,
+                })
             };
             let alias = bunfig_entry.and_then(|it| it.alias.as_deref());
             let short = plugin_shorthand(specifier);
             if specifier.is_empty() || short.is_empty() {
-                let message = b"A plugin needs a specifier\n  A path, or the name of a package";
-                return Err(mistake(message.to_vec()));
+                return Err(mistake(Problem::PluginWithoutSpecifier));
             }
             // A path in bunfig.toml is relative to that file.
             let bunfig_path = paths::resolve(self.cwd(), &self.options.bunfig);
@@ -1575,25 +1586,10 @@ impl<'l> Loader<'l> {
                 paths::ancestors(directory).any(|it| fs::is_file(&paths::join(it, &file)))
             };
             let lacks_entry_point = |package: &[u8]| {
-                let parts: [&[u8]; 5] = [
-                    b"Cannot load the plugin \"",
-                    specifier,
-                    b"\"\n  ",
-                    package,
-                    b" is installed, but its entry point cannot be found\n  Check \"main\" and \"exports\" in its package.json",
-                ];
-                mistake(parts.concat())
+                let package = package.to_vec();
+                not_loaded(NotLoaded::NoEntryPoint { package })
             };
-            let cannot_load = |why: PluginError| {
-                let why = match &why {
-                    PluginError::Thrown(why) | PluginError::NotFound(why) => {
-                        let why = why.strip_prefix(b"ResolveMessage: ").unwrap_or(why);
-                        why.strip_suffix(b" imported from .").unwrap_or(why)
-                    }
-                    why => &why.message(),
-                };
-                mistake([b"Cannot load the plugin \"", &specifier[..], b"\"\n  ", why].concat())
-            };
+            let cannot_load = |why| not_loaded(NotLoaded::Host(why));
             // Checked by name before anything is resolved, because `plugins = ["react"]` is how oxlint turns it on.
             if !is_path && is_built_in(alias.unwrap_or(&short)) {
                 let has_rules = Plugin::spelled(&short).any(|it| !it.has_no_rules());
@@ -1618,11 +1614,8 @@ impl<'l> Loader<'l> {
                             }
                             // The rule hands many files over to the package.
                             Err(PluginError::NotFound(_)) if short == b"prettier" => {
-                                let hint = b" is not installed\n  Without Prettier, turn on bun/format instead of prettier/prettier";
-                                let start = b"Cannot load the plugin \"";
-                                return Err(mistake(
-                                    [start, &specifier[..], b"\"\n  ", package, hint].concat(),
-                                ));
+                                let package = package.to_vec();
+                                return Err(not_loaded(NotLoaded::NoPrettierPlugin { package }));
                             }
                             Err(PluginError::NotFound(_)) => {}
                             Err(why) => return Err(cannot_load(why)),
@@ -1659,28 +1652,12 @@ impl<'l> Loader<'l> {
                             return Err(lacks_entry_point(long));
                         }
                         Err(PluginError::NotFound(_)) => {
-                            let parts: [&[u8]; 7] = [
-                                b"Cannot load the plugin \"",
-                                specifier,
-                                b"\"\n  Neither ",
-                                long,
-                                b" nor ",
-                                specifier,
-                                b" is installed",
-                            ];
-                            return Err(mistake(parts.concat()));
+                            let package = long.clone();
+                            return Err(not_loaded(NotLoaded::NeitherInstalled { package }));
                         }
                         Ok(other) if other.has_no_plugin_properties => {
-                            let parts: [&[u8]; 7] = [
-                                b"Cannot load the plugin \"",
-                                specifier,
-                                b"\"\n  ",
-                                long,
-                                b" is not installed, and the package ",
-                                specifier,
-                                b" is not an ESLint plugin",
-                            ];
-                            return Err(mistake(parts.concat()));
+                            let package = long.clone();
+                            return Err(not_loaded(NotLoaded::NotAPlugin { package }));
                         }
                         loaded => (loaded, &specifier[..]),
                     },
@@ -1695,14 +1672,8 @@ impl<'l> Loader<'l> {
             })?;
             let name = &plugin.name[..];
             if !is_name(name) {
-                let parts: [&[u8]; 5] = [
-                    b"\"",
-                    name,
-                    b"\" can't be the name of a plugin\n  Give it another: { name = \"..\", specifier = \"",
-                    specifier,
-                    b"\" }",
-                ];
-                return Err(mistake(parts.concat()));
+                let (name, specifier) = (name.to_vec(), specifier.clone());
+                return Err(mistake(Problem::InvalidPluginName { name, specifier }));
             }
             if is_built_in(name) {
                 return Err(built_in(name));
@@ -1719,16 +1690,8 @@ impl<'l> Loader<'l> {
                 // Listed twice, once by `--plugin`.
                 Some(other) if other.1 == location => {}
                 Some(_) => {
-                    let parts: [&[u8]; 7] = [
-                        b"Two plugins are called \"",
-                        &plugin.name,
-                        b"\"\n  Give this one another name: { name = \"",
-                        &plugin.name,
-                        b"-2\", specifier = \"",
-                        specifier,
-                        b"\" }",
-                    ];
-                    return Err(mistake(parts.concat()));
+                    let (name, specifier) = (name.to_vec(), specifier.clone());
+                    return Err(mistake(Problem::DuplicatePluginName { name, specifier }));
                 }
             }
         }
@@ -1791,12 +1754,11 @@ impl<'l> Loader<'l> {
         })
     }
 
-    /// Saves `mistake` in its printed form, with the bunfig.toml line it's about.
+    /// Saves `mistake` for [`Loader::mistake`].
     fn fatal(&self, mistake: native::Mistake) -> Fatal {
-        let colors = self.environment.stderr.colors;
-        let printed = mistake.print(self.cwd(), &self.options.bunfig, colors);
-        let _ = self.mistake.set(printed);
-        Fatal(mistake.message)
+        let fatal = Fatal::Mistake(mistake.problem.clone());
+        let _ = self.mistake.set(mistake);
+        fatal
     }
 
     fn built_in(&self) -> Found {
@@ -1877,28 +1839,17 @@ impl<'l> Loader<'l> {
             },
             |it| it.1,
         );
+        let cannot_use = |why| Fatal::InvalidOxlintConfig(path.to_vec(), why);
         let json = match syntax {
             Syntax::Program => {
                 let built_in = self.linter.registry().rules_that_replace_packages();
                 evaluate::evaluate_with(self.environment, evaluate::ESLINT, path, &built_in)?
             }
             Syntax::Json => {
-                let text = self.options.pipes.read(path).map_err(|error| {
-                    Fatal(
-                        [
-                            b"Cannot read the configuration file ",
-                            path,
-                            b": ",
-                            &fs::describe(&error),
-                        ]
-                        .concat(),
-                    )
-                })?;
+                let text = (self.options.pipes.read(path))
+                    .map_err(|error| Fatal::CannotReadConfig(path.to_vec(), error))?;
                 let for_oxlint = || {
-                    json_for_oxlint(&text).map_err(|why| {
-                        let why = why.message(path);
-                        Fatal([b"Cannot use the configuration file ", path, b":\n", &why].concat())
-                    })
+                    json_for_oxlint(&text).map_err(|why| cannot_use(OxlintConfigError::Json(why)))
                 };
                 let json = match known.map(|it| it.0) {
                     Some(Flavor::Oxlint) => bun_lint::json::parse(&for_oxlint()?),
@@ -1909,13 +1860,11 @@ impl<'l> Loader<'l> {
                         _ => bun_lint::json::parse(&for_oxlint()?),
                     },
                 };
-                json.ok_or_else(|| {
-                    Fatal([b"The configuration file ", path, b" is not valid JSON."].concat())
-                })?
+                json.ok_or_else(|| Fatal::ConfigIsNotJson(path.to_vec()))?
             }
         };
         if is_vite_plus && json == Json::Null {
-            return Err(Fatal([HAS_NO_LINT_FIELD, path].concat()));
+            return Err(Fatal::NoLintField(path.to_vec()));
         }
         // A file with any other name is classified by its content.
         let flavor = known.map_or(
@@ -1927,33 +1876,20 @@ impl<'l> Loader<'l> {
         );
         self.check_flags(flavor, Some(path))?;
         if flavor == Flavor::Oxlint {
-            let cannot_use = |why: &[u8]| {
-                Fatal([b"Cannot use the configuration file ", path, b":\n", why].concat())
-            };
             if syntax == Syntax::Program {
-                check_program_extends(&json).map_err(|why| cannot_use(&why))?;
+                check_program_extends(&json).map_err(cannot_use)?;
             } else if json.as_object().is_none() {
-                let why: [&[u8]; 3] = [
-                    b"Failed to parse oxlint config ",
-                    path,
-                    b".\nExpected a JSON object.",
-                ];
-                return Err(cannot_use(&why.concat()));
+                return Err(cannot_use(OxlintConfigError::NotObject));
             }
-            Config::check_shape_for_oxlint(&json).map_err(|error| cannot_use(&error.message))?;
+            Config::check_shape_for_oxlint(&json)
+                .map_err(|error| cannot_use(OxlintConfigError::Invalid(error)))?;
             let is_nested = self.options.config.is_none()
                 && (paths::dirname(path).strip_prefix(self.cwd()))
                     .is_some_and(|rest| rest.starts_with(b"/"));
             let options = json.get(b"options").and_then(Json::as_object);
             if let Some((name, _)) = options.and_then(|it| it.first()).filter(|_| is_nested) {
-                return Err(cannot_use(
-                    &[
-                        b"The `options.",
-                        &name[..],
-                        b"` option is only supported in the root config.",
-                    ]
-                    .concat(),
-                ));
+                let why = OxlintConfigError::OptionInNestedConfig(name.clone());
+                return Err(cannot_use(why));
             }
         }
         let named = match flavor {
@@ -1965,9 +1901,7 @@ impl<'l> Loader<'l> {
             Flavor::Eslint | Flavor::BuiltIn | Flavor::EslintRc => {
                 // ESLint throws.
                 if json == Json::Null {
-                    return Err(Fatal(
-                        [b"The configuration file ", path, b" exports nothing."].concat(),
-                    ));
+                    return Err(Fatal::ConfigExportsNothing(path.to_vec()));
                 }
                 let is_empty = match &json {
                     Json::Array(items) => items.is_empty(),
@@ -1991,7 +1925,7 @@ impl<'l> Loader<'l> {
                     FlatSource::Eslint,
                     named.clone(),
                 )
-                .map_err(|Fatal(why)| Fatal(self.prefix_with_source(Some(path), &why)))?
+                .map_err(|error| self.prefix_with_source(Some(path), error))?
             }
             Flavor::Oxlint => self.rc(path, json)?,
         };
@@ -2001,7 +1935,7 @@ impl<'l> Loader<'l> {
         for line in config.advice() {
             self.advise_if_true(line, paths::dirname(path));
         }
-        self.warn_about_unknown_rules(&config, &paths::relative(self.cwd(), path));
+        self.warn_about_unknown_rules(&config, Some(path));
         let option = |name: &[u8]| config.oxlintrc_option(name);
         let is_on = |name: &[u8]| option(name).and_then(Json::as_bool) == Some(true);
         let wants_types = match flavor {
@@ -2034,9 +1968,8 @@ impl<'l> Loader<'l> {
         }))
     }
 
-    /// Warns once per plugin, listing every rule of it that `config` sets and Bun doesn't have. `file` is the config
-    /// file.
-    fn warn_about_unknown_rules(&self, config: &Config, file: &[u8]) {
+    /// Warns once per plugin, listing every rule of it that `config` sets and Bun doesn't have.
+    fn warn_about_unknown_rules(&self, config: &Config, file: Option<&[u8]>) {
         let mut by_plugin: Vec<(&[u8], Vec<&[u8]>)> = Vec::new();
         for id in config.unknown_rules() {
             let (plugin, _) = bun_lint::linter::parse_rule_id(id);
@@ -2046,33 +1979,11 @@ impl<'l> Loader<'l> {
             }
         }
         for (plugin, rules) in by_plugin {
-            let count = format!("{}", rules.len()).into_bytes();
-            let (noun, is, it): (&[u8], &[u8], &[u8]) = match rules.len() {
-                1 => (b" rule in ", b" is", b"it"),
-                _ => (b" rules in ", b" are", b"them"),
-            };
-            let hint = match Plugin::from_oxlint_prefix(plugin).is_some_and(Plugin::has_no_rules) {
-                true => [
-                    b"\n  bun lint has no \"",
-                    plugin,
-                    b"\" rules. Turn ",
-                    it,
-                    b" off or remove ",
-                    it,
-                    b".",
-                ]
-                .concat(),
-                false => Vec::new(),
-            };
-            self.add_unsupported(&[
-                &count,
-                noun,
-                file,
-                is,
-                b" not supported: ",
-                &rules.join(&b", "[..]),
-                &hint,
-            ]);
+            self.add_unsupported(Unsupported::UnknownRules {
+                plugin: plugin.to_vec(),
+                rules: rules.into_iter().map(<[u8]>::to_vec).collect(),
+                file: file.map(<[u8]>::to_vec),
+            });
         }
     }
 
@@ -2218,35 +2129,26 @@ impl<'l> Loader<'l> {
     /// Rejects a flag of another tool that can't work with a `flavor` config. `file` is the config file, if there is
     /// one.
     fn check_flags(&self, flavor: Flavor, file: Option<&[u8]>) -> Result<(), Fatal> {
-        let Some((flag, tool_name)) = self.options.first_unsupported_flag(flavor) else {
+        let Some(flag) = self.options.first_unsupported_flag(flavor) else {
             return Ok(());
         };
-        let rejection = [
-            &flag[..],
-            b" is an ",
-            tool_name,
-            b" flag and has no effect here\n  ",
-            &self.describe(flavor, file),
-        ]
-        .concat();
-        Err(Fatal(self.refused.get_or_init(|| rejection).clone()))
+        let rejection = || Fatal::FlagOfOtherTool {
+            flag: flag.clone(),
+            flavor,
+            file: file.map(|it| paths::relative(self.cwd(), it)),
+        };
+        Err(self.refused.get_or_init(rejection).clone())
     }
 
     /// A sentence that says which config a run uses: "This run uses .oxlintrc.json, an oxlint config."
-    fn describe(&self, flavor: Flavor, file: Option<&[u8]>) -> Vec<u8> {
+    pub(crate) fn describe(flavor: Flavor, file: Option<&[u8]>) -> Vec<u8> {
         let tool: &[u8] = match flavor {
             Flavor::Oxlint => b"oxlint",
             Flavor::EslintRc => b"ESLint 8",
             Flavor::Eslint | Flavor::BuiltIn => b"ESLint",
         };
         let uses = match file {
-            Some(file) => [
-                &paths::relative(self.cwd(), file)[..],
-                b", an ",
-                tool,
-                b" config.",
-            ]
-            .concat(),
+            Some(file) => [file, b", an ", tool, b" config."].concat(),
             None if flavor == Flavor::BuiltIn => b"Bun's defaults.".to_vec(),
             None => [tool, b"'s defaults."].concat(),
         };
@@ -2263,19 +2165,17 @@ impl<'l> Loader<'l> {
         if cwd_config.flavor == Flavor::BuiltIn {
             return Ok(());
         }
-        let message = [
-            b"\"",
-            &wildcard.id[..],
-            b"\" only works with Bun's own lint config\n  ",
-            &self.describe(cwd_config.flavor, cwd_config.file.as_deref()),
-        ]
-        .concat();
-        Err(self.fatal(native::Mistake::new(message, wildcard.key_at)))
+        let problem = Problem::WildcardWithOtherConfig {
+            id: wildcard.id.clone(),
+            flavor: cwd_config.flavor,
+            file: (cwd_config.file.as_ref()).map(|it| paths::relative(self.cwd(), it)),
+        };
+        Err(self.fatal(native::Mistake::new(problem, wildcard.key_at)))
     }
 
-    /// Prefixes `why`, ESLint's message about an invalid config, with a line that says where the mistake is. That's
-    /// `file` (the config file), bunfig.toml or `--rule`.
-    pub(crate) fn prefix_with_source(&self, file: Option<&[u8]>, why: &[u8]) -> Vec<u8> {
+    /// Adds where the mistake is to `error`. That's `file` (the config file), bunfig.toml or `--rule`.
+    pub(crate) fn prefix_with_source(&self, file: Option<&[u8]>, error: ConfigError) -> Fatal {
+        let why = &error.message[..];
         // ESLint 9's wording first, then ESLint 8's.
         let is_about = |id: &[u8]| {
             let mentions = |before: &[u8]| strings::contains(why, &[before, id, b"\""].concat());
@@ -2290,22 +2190,21 @@ impl<'l> Loader<'l> {
                 self.options.bunfig.clone()
             }
             (None, _) if override_rules.any(|it| is_about(&it.0)) => self.options.bunfig.clone(),
-            (Some(_), _) => b"--rule".to_vec(),
+            (Some(_), _) => return Fatal::InvalidRuleFlag(error),
             (None, Some(file)) => paths::relative(self.cwd(), file),
-            (None, None) => return why.to_vec(),
+            (None, None) => return Fatal::InvalidConfig(error),
         };
-        [b"Invalid config in ", &source[..], b"\n", why].concat()
+        Fatal::InvalidConfigFile(source, error)
     }
 
-    /// The formatted error for an invalid rule setting in bunfig.toml or `--rule`. Only set when there's no config
-    /// file.
-    pub(crate) fn mistake(&self) -> Option<&[u8]> {
-        self.mistake.get().map(Vec::as_slice)
+    /// An invalid rule setting in bunfig.toml or `--rule`. Only set when there's no config file.
+    pub(crate) fn mistake(&self) -> Option<&native::Mistake> {
+        self.mistake.get()
     }
 
     /// The error [`Loader::check_flags`] failed with, if any. Neither tool has an exit code for it.
-    pub(crate) fn refused(&self) -> Option<&[u8]> {
-        self.refused.get().map(Vec::as_slice)
+    pub(crate) fn refused(&self) -> Option<&Fatal> {
+        self.refused.get()
     }
 
     /// [`Loader::check_flags`] for the file `name` in `directory`. It's one of [`Loader::names`] and would apply if the
@@ -2612,14 +2511,14 @@ impl<'l> Loader<'l> {
             &mut load,
             &mut load_plugin,
         )
-        .map_err(|error| Fatal(self.prefix_with_source(file.as_deref(), &error.message)))?;
+        .map_err(|error| self.prefix_with_source(file.as_deref(), error))?;
         for note in config.notes() {
             self.warn(&[note]);
         }
         for line in config.advice() {
             self.advise(line.clone());
         }
-        self.warn_about_unknown_rules(&config, b"your .eslintrc config");
+        self.warn_about_unknown_rules(&config, None);
         config.infer_globals(self.infers_globals_besides());
         Ok(Arc::new(Loaded {
             config,
@@ -2641,18 +2540,10 @@ impl<'l> Loader<'l> {
             && let Some(other) =
                 oxlint_names.find(|it| it.0 != name && fs::is_file(&paths::join(directory, it.0)))
         {
-            return Err(Fatal(
-                [
-                    b"Both '",
-                    name,
-                    b"' and '",
-                    other.0,
-                    b"' found in ",
-                    directory,
-                    b".\nDelete one of the configuration files.",
-                ]
-                .concat(),
-            ));
+            return Err(Fatal::TwoOxlintConfigs {
+                names: [name.to_vec(), other.0.to_vec()],
+                directory: directory.to_vec(),
+            });
         }
         self.load(&paths::join(directory, name), directory)
     }
@@ -2733,7 +2624,7 @@ impl<'l> Loader<'l> {
             let mut names = self.config_names_for(tool);
             let name = names.find(|name| fs::is_file(&paths::join(ancestor, name)));
             let loaded = name.map(|name| self.load_sole_config(ancestor, name));
-            if let Some(loaded) = loaded.filter(|it| !has_no_lint_field(it)) {
+            if let Some(loaded) = loaded.filter(|it| !matches!(it, Err(Fatal::NoLintField(_)))) {
                 found = Some(loaded);
                 break;
             }
@@ -2748,14 +2639,7 @@ impl<'l> Loader<'l> {
             uncached.truncate(count);
             let last = uncached.last().copied();
             found = Some(match self.eslint_files {
-                ConfigFiles::Flat => Err(Fatal(
-                    [
-                        b"ESLINT_USE_FLAT_CONFIG is true, but ",
-                        last.unwrap_or_default(),
-                        b" has an .eslintrc config and no eslint.config.js",
-                    ]
-                    .concat(),
-                )),
+                ConfigFiles::Flat => Err(Fatal::OnlyEslintrc(last.unwrap_or_default().to_vec())),
                 ConfigFiles::Eslintrc | ConfigFiles::Both => self.legacy(last),
             });
         }
@@ -2818,10 +2702,9 @@ impl<'l> Loader<'l> {
         let is_legacy = || matches!(inherited.flavor, Flavor::EslintRc | Flavor::BuiltIn);
         match picked {
             (Some(name), _) if !self.is_eslint_8_command_line() => {
-                let loaded = self.load_sole_config(directory, name);
-                match has_no_lint_field(&loaded) {
-                    true => Ok(Arc::clone(inherited)),
-                    false => loaded,
+                match self.load_sole_config(directory, name) {
+                    Err(Fatal::NoLintField(_)) => Ok(Arc::clone(inherited)),
+                    loaded => loaded,
                 }
             }
             (_, true)

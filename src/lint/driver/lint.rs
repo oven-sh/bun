@@ -495,9 +495,8 @@ impl Context<'_, '_> {
         let path = paths::from_native(&result.path);
         let text = match result.text.take() {
             Some(text) => text,
-            None => git::read(self.only, &path).map_err(|error| {
-                Fatal([b"Cannot read ", &path[..], b": ", &fs::describe(&error)].concat())
-            })?,
+            None => git::read(self.only, &path)
+                .map_err(|error| Fatal::CannotRead(path.clone(), error))?,
         };
         // Type errors don't come from a rule, so the second pass can't carry them over. No comment disables them either.
         let (type_errors, messages): (Vec<LintMessage>, Vec<LintMessage>) =
@@ -903,27 +902,15 @@ impl Context<'_, '_> {
                 if fs::kind(&target.path).is_none() {
                     return Ok(None);
                 }
-                let number = format!(" (os error {})", error.errno);
-                let printed = [error.msg().unwrap_or(b"unknown error"), number.as_bytes()].concat();
                 let display_path = paths::to_native(target.path.clone());
                 let belongs_to_file = target.loaded.flavor != Flavor::Oxlint;
                 return Ok(Some(FileResult::unopened(
                     display_path,
-                    &printed,
+                    &error,
                     belongs_to_file,
                 )));
             }
-            Err(error) => {
-                return Err(Fatal(
-                    [
-                        b"Cannot read ",
-                        &target.path[..],
-                        b": ",
-                        &fs::describe(&error),
-                    ]
-                    .concat(),
-                ));
-            }
+            Err(error) => return Err(Fatal::CannotRead(target.path.clone(), error)),
         };
         self.timing.add(&self.timing.read, started);
         let display_path = paths::to_native(target.path.clone());

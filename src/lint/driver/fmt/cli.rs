@@ -470,7 +470,7 @@ pub enum InvalidFlag {
 }
 
 impl InvalidFlag {
-    pub fn message(&self) -> Vec<u8> {
+    pub(crate) fn message(&self) -> Vec<u8> {
         let parts: &[&[u8]] = match self {
             InvalidFlag::Format(value) => &[b"--format takes json, not \"", value, b"\""],
             InvalidFlag::Flavor(value) => &[
@@ -500,7 +500,7 @@ impl InvalidFlag {
 
 impl From<InvalidFlag> for UsageError {
     fn from(error: InvalidFlag) -> UsageError {
-        UsageError(error.message())
+        UsageError::Fmt(error)
     }
 }
 
@@ -667,14 +667,14 @@ impl Options {
     }
 
     /// Reads any named pipes passed to `--config` and `--ignore-path`. See [`fs::NamedPipes::load`].
-    pub(crate) fn load_pipes(&mut self, cwd: &[u8]) -> Result<(), Error> {
+    pub(crate) fn load_pipes(&mut self, cwd: &[u8]) -> Result<(), fs::PipeError> {
         let mut named = Vec::new();
         if !self.config_is_from_bunfig {
             named.extend(self.config.clone());
         }
         let ignore_paths = self.ignore_path.iter().flatten();
         named.extend(ignore_paths.skip(self.bunfig_ignore_path_count).cloned());
-        self.pipes.load(cwd, &named).map_err(Error::Pipe)
+        self.pipes.load(cwd, &named)
     }
 
     /// The bunfig.toml in a parent of the working directory, if its `[fmt]` section was read.

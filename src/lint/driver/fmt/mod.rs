@@ -18,7 +18,7 @@ pub use bun_format::options::Flavor as FormatFlavor;
 pub(crate) use files::Exclusions;
 
 use crate::doctor::{Modules, watching};
-use crate::run::{Environment, Outcome, Pool};
+use crate::run::{Environment, Fatal, Outcome, Pool};
 use crate::{fs, git, paths};
 use bstr::BStr;
 use bun_collections::index_sort::sort_slice_by;
@@ -48,7 +48,7 @@ use bun_sema_parser::Summary;
 use bun_threading::Guarded;
 use cli::{LogLevel, Options};
 use config::{Configs, Conventions, Flavor, Frontend, May, Resolved};
-pub(crate) use config::{duplicated_mapping_key, js_yaml_message};
+pub(crate) use config::{RepeatedKey, duplicated_mapping_key, js_yaml_message};
 use error::Error;
 use files::{Expanded, Ignored, Kind, Language, Target, When};
 pub use for_rules::ForRules;
@@ -1504,7 +1504,7 @@ impl Run<'_> {
     fn format_stdin(mut self, configs: &Configs, ignored: &Ignored, name: &[u8]) -> Outcome {
         let text = match fs::read_stdin() {
             Ok(text) => text,
-            Err(error) => return self.fail(&Error::CannotReadStdin(error).message()),
+            Err(error) => return self.fail(&Fatal::CannotReadStdin(error).message()),
         };
         let path = paths::resolve(&self.environment.cwd, &paths::from_native(name));
         let is_read_only = self.options.check || self.options.list_different;
@@ -1597,7 +1597,7 @@ impl Run<'_> {
         }
         let text = match fs::read_stdin() {
             Ok(text) => text,
-            Err(error) => return self.fail(&Error::CannotReadStdin(error).message()),
+            Err(error) => return self.fail(&Fatal::CannotReadStdin(error).message()),
         };
         let is_read_only = self.options.check || self.options.list_different;
         let exits_zero_on_error = configs.flavor() == Flavor::Prettier && is_read_only;
@@ -2360,7 +2360,8 @@ impl Run<'_> {
         }
         if let Some(only) = &only {
             if !partly_staged.is_empty() {
-                self.error(&only.partly_staged_error(&mut partly_staged, "formatted"));
+                let error = only.partly_staged_error(&mut partly_staged, git::Rewrite::Format);
+                self.error(&error.message());
             }
             if let Err(error) = only.stage(&written_paths) {
                 self.error(&error.message());

@@ -7,7 +7,7 @@
 use super::error::{Error, Notice, Type};
 use super::files::Kind;
 use crate::evaluate::{TAILWIND, evaluate_input};
-use crate::run::Environment;
+use crate::run::{Environment, ScriptError};
 use crate::{fs, paths};
 use bun_core::printer::json_stringify_alloc;
 use bun_core::strings;
@@ -156,13 +156,9 @@ pub(crate) enum VersionMismatch {
 #[derive(Clone)]
 pub(crate) enum Failure {
     VersionMismatch(VersionMismatch),
-    /// From `evaluate_input`.
-    Script(Vec<u8>),
+    Script(ScriptError),
     PathIsNotUtf8(Vec<u8>),
-    Thrown {
-        path: Vec<u8>,
-        exception: Vec<u8>,
-    },
+    Thrown { path: Vec<u8>, exception: Vec<u8> },
 }
 
 impl Failure {
@@ -178,7 +174,7 @@ impl Failure {
             Failure::VersionMismatch(VersionMismatch::Stylesheet(root)) => {
                 mismatch(b"tailwindStylesheet is for Tailwind CSS 4", root)
             }
-            Failure::Script(why) => why.clone(),
+            Failure::Script(why) => why.message(),
             Failure::PathIsNotUtf8(path) => {
                 let why = b": cannot load Tailwind CSS from a path that is not UTF-8";
                 [&path[..], why].concat()

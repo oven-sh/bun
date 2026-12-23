@@ -2,7 +2,7 @@
 
 use super::config::{RepeatedKey, write_as_shown, yaml_message};
 use super::{prettier, tailwind};
-use crate::fs::describe;
+use crate::fs::{WriteError, describe};
 use crate::paths;
 use crate::run::Fatal;
 use bun_format::sort_imports::InvalidSettings;
@@ -22,10 +22,6 @@ pub(crate) enum Error {
         first: &'static [u8],
         second: &'static [u8],
     },
-    /// From `NamedPipes::load`.
-    Pipe(Vec<u8>),
-    CannotReadStdin(bun_sys::Error),
-    CannotReadConfig(Vec<u8>, bun_sys::Error),
     CannotLoadConfig(Vec<u8>, Unloadable),
     ConfigIsNotJson(Vec<u8>),
     ViteConfigWithoutFmt(Vec<u8>),
@@ -56,7 +52,7 @@ pub(crate) enum Error {
     TabWidthOutOfRange,
     SortImports(InvalidSettings),
     Tailwind(Vec<tailwind::Failure>),
-    CannotReadIgnoreFile(Vec<u8>, bun_sys::Error),
+    CannotReadIgnoreFile(bun_sys::Error),
     IgnoreFileNotFound(Vec<u8>),
     InvalidGlob(InvalidGlob),
     SymbolicLink(Vec<u8>),
@@ -66,8 +62,7 @@ pub(crate) enum Error {
     NoMatchingFiles(Vec<Vec<u8>>),
     NoTargetFile,
     CannotRead(Vec<u8>, bun_sys::Error),
-    /// With the error from `fs::write_atomically`.
-    CannotWrite(Vec<u8>, Vec<u8>),
+    CannotWrite(Vec<u8>, WriteError),
     NoParser(Vec<u8>),
     SvelteIsOff(Vec<u8>),
     Prettier(Vec<u8>, Unformatted),
@@ -129,13 +124,6 @@ impl Error {
                 first,
                 b"`",
             ],
-            Error::CannotReadStdin(error) => &[b"Cannot read standard input: ", &describe(error)],
-            Error::CannotReadConfig(path, error) => &[
-                b"Cannot read the configuration file ",
-                path,
-                b": ",
-                &describe(error),
-            ],
             Error::CannotLoadConfig(path, why) => &[
                 b"Cannot load the configuration file ",
                 path,
@@ -193,12 +181,11 @@ impl Error {
                 let lines: Vec<_> = failures.iter().map(tailwind::Failure::message).collect();
                 return lines.join(&b'\n');
             }
-            Error::CannotReadIgnoreFile(path, error) => {
-                &[b"Unable to read '", path, b"': ", &describe(error)]
+            Error::CannotReadIgnoreFile(error) => {
+                &[b"Unable to read '", &error.path, b"': ", &describe(error)]
             }
             Error::IgnoreFileNotFound(path) => &[path, b": File not found"],
             Error::InvalidGlob(error) => &[&error.message()],
-            Error::Pipe(error) => &[error],
             Error::SymbolicLink(path) => &[
                 b"Explicitly specified pattern \"",
                 path,
@@ -228,7 +215,9 @@ impl Error {
             Error::CannotRead(path, error) => {
                 &[b"Unable to read file \"", path, b"\":\n", &describe(error)]
             }
-            Error::CannotWrite(path, why) => &[b"Unable to write file \"", path, b"\":\n", why],
+            Error::CannotWrite(path, why) => {
+                &[b"Unable to write file \"", path, b"\":\n", &why.message()]
+            }
             Error::NoParser(path) => &[
                 b"No parser could be inferred for file \"",
                 &paths::to_native(path.clone()),

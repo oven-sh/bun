@@ -66,7 +66,10 @@ export function addSegments(fd: number, mark: number, starts: number[], alignmen
  * So that gets the address of a copy, in "size" bytes of data at the offset "room".
  */
 export function keepVersions(fd: number, room: number, size: number) {
-  const read = (from: number, count: number, bytes = Buffer.alloc(count)) => (readSync(fd, bytes, 0, count, from), bytes);
+  const read = (from: number, count: number, bytes = Buffer.alloc(count)) => (
+    readSync(fd, bytes, 0, count, from),
+    bytes
+  );
   const entries = entriesOf(read(0, RUNTIME.SEGMENT));
   const [loads, dynamic] = [entries.filter(e => typeOf(e) === LOAD), entries.find(e => typeOf(e) === DYNAMIC)];
   if (!dynamic) return;
@@ -81,7 +84,8 @@ export function keepVersions(fd: number, room: number, size: number) {
     // Each has 20 bytes, with the count of its names, the distance to them and that to the next one.
     let last = 0;
     while (last + 20 <= size && versions.readUInt32LE(last + 16)) last += versions.readUInt32LE(last + 16);
-    if (last + 20 > size || last + versions.readUInt32LE(last + 12) + 8 * versions.readUInt16LE(last + 6) > size) return;
+    if (last + 20 > size || last + versions.readUInt32LE(last + 12) + 8 * versions.readUInt16LE(last + 6) > size)
+      return;
     set(tags, at + 8, convert(room, OFFSET, ADDRESS));
     writeSync(fd, versions, 0, size, room);
     writeSync(fd, tags, 0, tags.length, get(dynamic, OFFSET));

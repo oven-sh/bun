@@ -109,7 +109,9 @@ describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a program that 
     });
     test("can use for anything what buffers have had", async () => {
       expect(await within(cwd, limit, 1024, "exhaust=2e6 fill=550")).toEqual(prints("RangeError", true));
-      expect(await within(cwd, limit, 1024, "exhaust=2e6 engine fill=300")).toEqual(prints("RangeError", "object", true));
+      expect(await within(cwd, limit, 1024, "exhaust=2e6 engine fill=300")).toEqual(
+        prints("RangeError", "object", true),
+      );
       expect(await within(cwd, limit, 1024, "exhaust=2e6 join=200")).toEqual(prints("RangeError", 200));
     });
     test("can catch a text beyond it", async () => {
@@ -130,7 +132,8 @@ describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a program that 
       expect(await within(cwd, limit, 1024, "push=680")).toEqual(prints(-1));
     });
     test.if(!flag.includes("parts"))("can catch a list beyond it", async () => {
-      for (const step of ["push=600", "store=600", "map=1"]) expect(await within(cwd, limit, 512, step)).toEqual(prints("RangeError"));
+      for (const step of ["push=600", "store=600", "map=1"])
+        expect(await within(cwd, limit, 512, step)).toEqual(prints("RangeError"));
     });
     test("sorts numbers in place", async () => {
       expect(await within(cwd, limit, 500, "sort=250")).toEqual(prints(-1));
@@ -157,7 +160,10 @@ test.skipIf(!hasTier || isASAN)("nothing is in the way of what grows on touch", 
   for (let n = 0; n < 200; n++) {
     const { stdout, exitCode } = await within(cwd, "-v", 512);
     const closed = stdout.split("\n").filter(line => line.includes(" ---p "));
-    expect([closed.filter(line => parseInt(line, 16) >= CARDS && parseInt(line, 16) < STATE), exitCode]).toEqual([[], 0]);
+    expect([closed.filter(line => parseInt(line, 16) >= CARDS && parseInt(line, 16) < STATE), exitCode]).toEqual([
+      [],
+      0,
+    ]);
   }
 });
 

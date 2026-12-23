@@ -3839,9 +3839,15 @@ impl<'p, 's> Checker<'p, 's> {
             && !self.is_private_within_ambient(file, func)
             && self.full_signature(file, func).is_none()
         {
+            // The message has the name as it's written, which can have an escape.
             let start = hir[this.pat].pos;
-            let args = [Arg::Bytes(b"this"), Arg::Type(TypeId::ANY)];
-            self.error_at((file, start, start + 4), 7006, &args);
+            let end = self.end_of_identifier_at(file, known::this, start);
+            let name = hir
+                .text
+                .get(start as usize..end as usize)
+                .unwrap_or(b"this");
+            let args = [Arg::Bytes(name), Arg::Type(TypeId::ANY)];
+            self.error_at((file, start, end), 7006, &args);
         }
         TypeId::ANY
     }

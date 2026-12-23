@@ -1081,7 +1081,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             return (self.flow_type_arguments(), None);
         }
         let less_than = self.pos();
-        self.next();
+        self.next_after_non_word();
         let base = self.s.ids.len();
         let error = self.type_argument_list(less_than);
         self.expect(T::GreaterThan);
@@ -1265,6 +1265,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                         let start = self.pos();
                         self.next();
                         return self.finish_type(TypeNodeKind::Error, start);
+                    }
+                    // To oxc a keyword with an escape is a name there, unless it's `this`.
+                    if self.lx.has_escape && self.token().is_keyword() && self.token() != T::This {
+                        self.lx.token = T::Identifier;
                     }
                 }
                 self.heritage_expression(is_checked)

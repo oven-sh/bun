@@ -480,6 +480,16 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }
     }
 
+    /// True if `error` is a parse error that can depend on how an `await` is read. An escape in a keyword doesn't,
+    /// unless the keyword is that `await`: as a name it has no error.
+    fn depends_on_reading_of_await(&self, error: &Diagnostic) -> bool {
+        let is_escaped_await = || {
+            let word = self.lx.src.get(error.start as usize..error.end as usize);
+            *bun_sema::check::spans::unescaped_identifier(word.unwrap_or_default()) == *b"await"
+        };
+        error.kind == DiagnosticKind::Parse && (error.code != 1260 || is_escaped_await())
+    }
+
     /// Call after `statement`, which starts at `before` and has an `await` that could be a name, in a file that could
     /// still be a script. oxc first parses such an `await` as a name and reports the errors of that parse. It only
     /// tries `await` as an operator once it's through the whole file.
@@ -487,7 +497,6 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(never)]
     fn first_reading_of_oxc(&mut self, before: &Checkpoint, statement: StmtId) -> Option<StmtId> {
         self.take_scanner_errors();
-        let is_parse_error = |it: &&Diagnostic| it.kind == DiagnosticKind::Parse;
         let diagnostics_before = before.file.diagnostics as usize;
         let new_diagnostics = self
             .f
@@ -499,7 +508,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let second: Vec<Diagnostic> = new_diagnostics.iter().filter(is_fatal).cloned().collect();
         let start = self.f.stmts.get(statement.idx())?.start;
         let is_import_meta = |it: &Expr| it.pos < start && matches!(it.kind, ExprKind::ImportMeta);
-        if !second.iter().any(|it| is_parse_error(&it))
+        if !second.iter().any(|it| self.depends_on_reading_of_await(it))
             || self.has_failed()
             || self.f.exprs.iter().any(is_import_meta)
         {
@@ -520,7 +529,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             .diagnostics
             .get(diagnostics_before..)
             .unwrap_or_default();
-        if !new_diagnostics.iter().any(|it| is_parse_error(&it)) {
+        if !new_diagnostics
+            .iter()
+            .any(|it| self.depends_on_reading_of_await(it))
+        {
             let end = self.prev_end();
             let mut found = Diagnostic::new(DiagnosticKind::OxcSecondReading, (start, end), 0, &[]);
             found.related = second;
@@ -542,16 +554,6 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     fn take_scanner_errors_slow(&mut self) {
         for error in self.lx.take_errors() {
             self.add_error(error);
-        }
-    }
-
-    /// The token is a word with an escape. It's used as a name, so drop the error it would get as a keyword.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn discard_escaped_keyword_error(&mut self) {
-        let at = self.lx.start;
-        if self.recovers() && !self.lx.discard_escaped_keyword_error() {
-            (self.f.diagnostics).retain(|it| it.code != 1260 || it.start != at);
         }
     }
 
@@ -1007,14 +1009,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         is_in_some
     }
 
-    /// `IsKeyword`
-    fn is_at_keyword(&self) -> bool {
-        self.token() > T::PrivateIdentifier
-    }
-
     /// `parsingContextErrors`
     fn parsing_context_error(&mut self, kind: ListKind) {
-        let word = self.lx.text();
         let code = match kind {
             // `import;`, which oxc parses as a declaration.
             ListKind::SourceElements | ListKind::BlockStatements
@@ -1037,7 +1033,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             ListKind::ClassMembers => 1068,
             ListKind::EnumMembers => 1132,
             ListKind::HeritageClauseElement => 1109,
-            ListKind::VariableDeclarations if self.is_at_keyword() => {
+            ListKind::VariableDeclarations if self.token().is_keyword() => {
                 // `TokenToString`
                 let word = self.lx.text_of(self.lx.atom).to_vec();
                 return self.error_at_token(1389, &[&word]);
@@ -1051,8 +1047,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             ListKind::ArgumentExpressions => 1135,
             ListKind::ObjectLiteralMembers => 1136,
             ListKind::ArrayLiteralMembers => 1137,
-            ListKind::Parameters if self.is_at_keyword() => {
-                return self.error_at_token(1390, &[word]);
+            ListKind::Parameters if self.token().is_keyword() => {
+                let word = self.lx.text_of(self.lx.atom).to_vec();
+                return self.error_at_token(1390, &[&word]);
             }
             ListKind::Parameters => 1138,
             ListKind::TypeParameters => 1139,

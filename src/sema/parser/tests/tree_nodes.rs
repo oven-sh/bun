@@ -215,6 +215,15 @@ const JSDOC_COMMENTS: &[&str] = &[
     r#"/** @param {import("a", { with: { x: 1 } })} a */ function f(a) {}"#,
     "/** @this {A} */ function f() {}",
     "/** @callback C @param {number} this */",
+    r"/** @template \u0074ype */ class A {}",
+    r"/** @extends {\u006beyof.B} */ class A extends B {}",
+    r"/** @type {number \u0069f} */ var a;",
+    r"/** @type {numbe\u0072} */ var a;",
+    r#"/** @import * as \u0069f from "./b" */"#,
+    r#"/** @import { x } \u0069f "./b" */"#,
+    r"/** @augments {B<\u0069f>} */ class A extends B {}",
+    r"/** @template \u006fut T */ function f() {}",
+    r"/** @type {[\u0069f: number]} */ var a;",
 ];
 
 const STRICT_MODE_VIOLATIONS: &[&str] = &[
@@ -238,6 +247,33 @@ const GRAMMAR_EARLY_ERRORS: &[(&str, u32)] = &[
     ("a?.b`t`;", 1358),
     ("new.x;", 17012),
     ("function f() { new.t\\u0061rget; }", 17012),
+];
+
+/// A text, and the starts of the keywords whose escape is an error in it.
+const ESCAPED_KEYWORDS: &[(&str, &[u32])] = &[
+    // A lookahead moves past the word and returns. Then the word is a name.
+    (r"\u0074ype = 1; var type: any;", &[]),
+    (r"let x: \u0061sserts;", &[]),
+    (r"let f: (\u0074his: number) => void;", &[]),
+    // The parser moves past the word, and returns unless the word is a modifier.
+    (r"({ \u0067et: 1 });", &[]),
+    (r"({ \u0067et a() { return 1 } });", &[3]),
+    (r"class C { \u0073tatic = 1; }", &[]),
+    (r"class C { \u0073tatic x = 1; }", &[10]),
+    // It tries a constraint, and returns to the word if a `?` follows the constraint.
+    (
+        r"type A<T> = T extends [infer U \u0065xtends string] ? 3 : 4;",
+        &[31],
+    ),
+    (
+        r"type A<T> = T extends (infer U \u0065xtends (string) ? 1 : 2) ? 3 : 4;",
+        &[31],
+    ),
+    // It parses the statement again for the `await`.
+    (
+        r"\u0076ar f = { \u0061wait }, g = \u0061wait; export {};",
+        &[0, 33],
+    ),
 ];
 
 fn parsed(path: &str, text: &str, test: impl for<'s> FnOnce(&Workspace<'s>, &File<'s>) + Send) {
@@ -904,6 +940,18 @@ fn html_like_comments() {
 }
 
 #[test]
+fn escaped_keyword_is_reported_once_where_the_parser_leaves_it() {
+    for &(text, starts) in ESCAPED_KEYWORDS {
+        with_workspace(|w| {
+            let hir = w.parse_for_check("a.ts", text.as_bytes());
+            let escaped_keywords = hir.diagnostics.iter().filter(|error| error.code == 1260);
+            let found: Vec<u32> = escaped_keywords.map(|error| error.start).collect();
+            assert_eq!(found, starts, "{text}: {:?}", hir.diagnostics);
+        });
+    }
+}
+
+#[test]
 fn jsdoc_adds_no_early_error() {
     for &text in JSDOC_COMMENTS {
         parsed("a.js", text, |_, hir| {
@@ -920,6 +968,9 @@ fn jsdoc_keeps_early_errors_of_code() {
         "/** @type {(x: number) => void} */ var a = new.x;",
         "/** @param {(x: number) => void} a */ function f(a) { new.x }",
         "/** @typedef {number} 1x */\nfunction f() { switch (a) { default: default: } }",
+        "/** @type {number} */ var a = 1\n\\u0076ar c;",
+        "/** @callback C */ var a = 1\n\\u0076ar c;",
+        "/** @type {numbe\\u0072} */ var a = new.x;",
     ];
     for text in documented_code {
         parsed("a.js", text, |_, hir| {

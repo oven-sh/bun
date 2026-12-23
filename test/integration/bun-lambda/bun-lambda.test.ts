@@ -132,3 +132,38 @@ test("lambda HTTP events cannot override the request authority", async () => {
   expect(v1Url.origin).toBe("https://api.example.com");
   expect(v1Url.pathname).toBe("//attacker.example/reset");
 });
+
+test.concurrent.each([
+  ["the handler", {}, "Bun.FileDoesNotExist"],
+  ["a file that the handler imports", { "handler.ts": `import "./missing";` }, "Bun.InitError"],
+])("reports that %s is missing", async (_, files, type) => {
+  using dir = tempDir("bun-lambda-init", {
+    "runtime.ts": await Bun.file(runtimePath).text(),
+    "node_modules/aws4fetch/index.js": aws4fetchStub,
+    ...files,
+  });
+  const types: (string | null)[] = [];
+  using server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      types.push(req.headers.get("Lambda-Runtime-Function-Error-Type"));
+      return new Response(null, { status: 202 });
+    },
+  });
+
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "runtime.ts"],
+    cwd: String(dir),
+    env: {
+      ...bunEnv,
+      AWS_LAMBDA_RUNTIME_API: `localhost:${server.port}`,
+      _HANDLER: "handler.fetch",
+      LAMBDA_TASK_ROOT: String(dir),
+    },
+    stdio: ["ignore", "ignore", "ignore"],
+  });
+
+  const exitCode = await proc.exited;
+  expect(types).toEqual([type]);
+  expect(exitCode).toBe(1);
+});

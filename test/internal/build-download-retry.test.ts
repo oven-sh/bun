@@ -27,6 +27,7 @@ import {
   downloadWithRetry,
   fetchPrebuilt,
   githubArchiveUrl,
+  HttpStatusError,
   pinnedSha256,
   prefetchPathForUrl,
   sha256OfTree,
@@ -138,15 +139,15 @@ test("429 is retried, and the retry line says what failed", async () => {
   expect(lines).toEqual([`retry 2/${downloadRetry.attempts} in 0ms (HTTP 429 Too Many Requests for ${server.url})`]);
 });
 
-test("404 is not retried and is thrown as-is (prefetch-deps.ts matches on the message)", async () => {
+test("404 is not retried and is thrown as-is", async () => {
   using dir = tempDir("build-download-retry", {});
   await using server = await fakeServer(["404 Not Found"]);
   const dest = join(String(dir), "dep.tar.gz");
 
   const { result: err, lines } = await withLogCaptured(() => rejection(downloadWithRetry(server.url, dest, noBackoff)));
 
-  expect(err).toBeInstanceOf(BuildError);
-  expect((err as BuildError).message).toBe(`HTTP 404 Not Found for ${server.url}`);
+  expect(err).toBeInstanceOf(HttpStatusError);
+  expect(err).toMatchObject({ status: 404, message: `HTTP 404 Not Found for ${server.url}` });
   expect(lines).toEqual([]);
   expect(server.requests).toBe(1);
   expect(existsSync(dest)).toBe(false);

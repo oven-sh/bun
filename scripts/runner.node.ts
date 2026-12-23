@@ -701,7 +701,7 @@ if (options["coredump-upload"]) {
     // change /foo/bar/%e-%p.core to /foo/bar
     coresDir = dirname(sysctl.stdout);
   } else {
-    throw new Error(`Failed to check core_pattern: ${sysctl.error}`);
+    throw new Error(`Failed to check core_pattern: ${describeFailure(sysctl.error)}`);
   }
 }
 
@@ -1047,17 +1047,10 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       stderr: chunk => void (said += chunk),
     });
     rmSync(folder, { recursive: true, force: true });
-    return {
-      said,
-      verdicts,
-      unfinished: [...started].filter(testPath => !verdicts.has(testPath)),
-      died:
-        exitCode !== 0 && exitCode !== 1
-          ? `${error ?? `exit code ${exitCode}`}${crashes ?? ""}`
-          : unexpectedLine !== undefined
-            ? `it printed a line that is no result: ${unexpectedLine}`
-            : undefined,
-    };
+    let died: Failure | undefined;
+    if (exitCode !== 0 && exitCode !== 1) died = { kind: "driver died", failure: error, crashes };
+    else if (unexpectedLine !== undefined) died = { kind: "driver printed", line: unexpectedLine };
+    return { said, verdicts, unfinished: [...started].filter(testPath => !verdicts.has(testPath)), died };
   };
 
   // Installs share a cache, so they run one at a time.
@@ -1290,7 +1283,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       // A job that is ended at its limit does not say which file hung, so each further try may take less of what is left.
       const isLastAttempt = attempt >= maxAttempts || Date.now() - startedAt > jobBudgetMs() / attempt;
       const color = isLastAttempt ? "red" : "yellow";
-      const label = `${getAnsi(color)}[${index}/${total}] ${title} - ${error}${getAnsi("reset")}`;
+      const label = `${getAnsi(color)}[${index}/${total}] ${title} - ${describeFailure(error)}${getAnsi("reset")}`;
       if (concurrent) {
         // Don't open a group mid-phase: it would re-anchor the log viewer's
         // folding for every concurrent title printed after it.
@@ -1399,7 +1392,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       napiPrebuild = null;
       startGroup(`napi prebuild: ${napiAddonDirs.length} addon(s), ${seconds.toFixed(1)}s`);
       process.stdout.write(output);
-      if (!ok) console.warn("napi prebuild failed; each do.test.ts builds its own addon:", error);
+      if (!ok) console.warn("napi prebuild failed; each do.test.ts builds its own addon:", describeFailure(error));
     }
   };
 
@@ -1666,14 +1659,14 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
           testPath: title,
           ok: false,
           status: "fail",
-          error: `${crashedWorker?.status ?? error} in the parallel batch`,
+          error: { kind: "batch", statusOfWorker: crashedWorker?.status, failure: error },
           tests: [],
           errors: [],
           stdout: crashes ?? "",
           stdoutPreview: crashes ?? "",
         };
         if (crashedFile) i++;
-        console.log(`${getAnsi("red")}${title} - ${failure.error}${getAnsi("reset")}`);
+        console.log(`${getAnsi("red")}${title} - ${describeFailure(failure.error)}${getAnsi("reset")}`);
         failedResults.push(failure);
         failedResultsTitles.push(title);
         if (isBuildkite) {
@@ -1754,6 +1747,22 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
             output.stderr.trimEnd(),
           ].filter(Boolean);
 
+    const failAotProgram = (testPath: string, error: Failure, outputs: (string | undefined)[] = []) => {
+      const title = join("test", testPath).replaceAll("\\", "/");
+      const stdout = [["bun", aotDriver, ...flagsOfAotDriver(execPath), title].join(" "), "", ...outputs].join("\n");
+      const failure: TestResult = {
+        testPath: title,
+        ok: false,
+        status: "fail",
+        error,
+        tests: [],
+        errors: [],
+        stdout,
+        stdoutPreview: stdout + "\n",
+      };
+      return runTest(title, async () => failure, false, 1);
+    };
+
     const reportAotProgram = (testPath: string, verdict: AotVerdict) => {
       const title = join("test", testPath).replaceAll("\\", "/");
       const result: TestResult = {
@@ -1778,34 +1787,17 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         okResults.push({ ...result, duration: verdict.compileMs + verdict.runMs + verdict.plainMs });
         return;
       }
-      const stdout = [
-        ["bun", aotDriver, ...flagsOfAotDriver(execPath), title].join(" "),
-        "",
+      return failAotProgram(testPath, { kind: "aot", stage: verdict.stage, message: verdict.message }, [
         ...describeAotOutput(`expected, from bun ${title}`, verdict.expected),
         ...describeAotOutput("actual, compiled ahead of time", verdict.actual),
         ...describeAotOutput("the build behind the same frames", verdict.buildAgain),
         ...describeAotOutput("expected, behind the same frames", verdict.expectedAgain),
         ...describeAotOutput("actual, behind the same frames", verdict.actualAgain),
-      ].join("\n");
-      const failure = {
-        ...result,
-        ok: false,
-        status: "fail",
-        error: `${verdict.stage}: ${verdict.message}`,
-        stdout,
-        stdoutPreview: stdout + "\n",
-      };
-      return runTest(title, async () => failure, false, 1);
+      ]);
     };
 
     const runAotPrograms = async (files: string[]) => {
       startGroup(`Running ${files.length} programs compiled ahead of time (${aotWidth}-wide)`);
-      const failsDriver = (file: string, message: string): AotVerdict => ({
-        file,
-        state: "fail",
-        stage: "driver",
-        message,
-      });
       for (let left = files; left.length;) {
         const { said, verdicts, unfinished, died } = await (earlyAotDriver ??
           runAotDriver(bunFor(execPath, "aot/"), left));
@@ -1814,17 +1806,15 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         for (const [testPath, verdict] of verdicts) await reportAotProgram(testPath, verdict);
         left = left.filter(testPath => !verdicts.has(testPath));
         if (died === undefined || unfinished.length === 0) {
-          const why = died ?? `${aotDriver} ended without a result for it`;
-          for (const testPath of left) await reportAotProgram(testPath, failsDriver(testPath, why));
+          for (const testPath of left) await failAotProgram(testPath, died ?? { kind: "driver ended" });
           return;
         }
         // The driver died with these in its hands. Alone, each shows whether it is the one.
         for (const testPath of unfinished) {
           const alone = await runAotDriver(bunFor(execPath, "aot/"), [testPath]);
-          await reportAotProgram(
-            testPath,
-            alone.verdicts.get(testPath) ?? failsDriver(testPath, alone.died ?? "no result"),
-          );
+          const verdict = alone.verdicts.get(testPath);
+          if (verdict) await reportAotProgram(testPath, verdict);
+          else await failAotProgram(testPath, alone.died ?? { kind: "driver ended alone" });
         }
         left = left.filter(testPath => !unfinished.includes(testPath));
       }
@@ -1909,7 +1899,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         timeout: 60_000,
       });
       if (!buildResult.ok) {
-        throw new Error(`Failed to build vendor: ${buildResult.error}`);
+        throw new Error(`Failed to build vendor: ${describeFailure(buildResult.error)}`);
       }
 
       for (const testPath of testPaths) {
@@ -2088,7 +2078,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         });
         const elapsed = Date.now() - before;
         if (!zipAndEncrypt.ok) {
-          throw new Error(zipAndEncrypt.error);
+          throw new Error(describeFailure(zipAndEncrypt.error));
         }
         console.log(`saved core dumps to ${outfileAbs} (${statSync(outfileAbs).size} bytes) in ${elapsed} ms`);
         await uploadArtifact(outfileAbs);
@@ -2130,7 +2120,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       testPath: r.testPath,
       ok: r.ok,
       status: r.status,
-      error: r.error,
+      error: describeFailure(r.error),
       exitCode: r.exitCode,
       signalCode: r.signalCode,
       duration: r.duration,
@@ -2165,9 +2155,76 @@ interface SpawnOptions {
   retries?: number;
 }
 
+type Failure =
+  | { kind: "timeout" | "stalled" | "spawn error" | "core dumped" | "crash reported" }
+  | { kind: "signal"; signal: NodeJS.Signals }
+  | { kind: "exit"; code: number | null; failing?: string | undefined; firstError?: string | undefined }
+  | { kind: "crash"; pid: number | undefined; message: string }
+  | { kind: "unchecked exception"; thrown: RegExpExecArray | null; unchecked: RegExpExecArray | null; count: number }
+  | { kind: "leak"; first?: { kind: string; bytes: string; objects: string; frame: string | undefined }; count: number }
+  | { kind: "batch"; statusOfWorker: string | undefined; failure: Failure | undefined }
+  | { kind: "aot"; stage: string; message: string }
+  | { kind: "driver died"; failure: Failure | undefined; crashes: string | undefined }
+  | { kind: "driver printed"; line: string }
+  | { kind: "driver ended" | "driver ended alone" };
+
+function describeFailure(failure: Failure | undefined): string | undefined {
+  const repoRel = (p: string | undefined) => p?.replace(/^(?:\.\.?[\\/])+/, "");
+  const more = (count: number) => (count > 1 ? ` +${count - 1} more` : "");
+  switch (failure?.kind) {
+    case "signal":
+      return failure.signal;
+    case "exit": {
+      const { code, failing, firstError } = failure;
+      const what = failing === undefined ? `code ${code}` : `${failing} failing`;
+      return firstError === undefined ? what : `${what}: ${firstError}`;
+    }
+    case "crash":
+      return `pid ${failure.pid} ${failure.message}`;
+    case "unchecked exception": {
+      // __FILE__ is relative to the cmake build dir (e.g. ../../src/...) — strip leading ../ for a repo-relative path.
+      const { thrown, unchecked } = failure;
+      let text = "unchecked exception";
+      if (unchecked) {
+        text += ` at ${unchecked[1]} @ ${repoRel(unchecked[2])}`;
+        if (thrown) text += ` (thrown from ${repoRel(thrown[2])})`;
+      } else if (thrown) {
+        text += ` thrown from ${thrown[1]} @ ${repoRel(thrown[2])}`;
+      }
+      return text + more(failure.count);
+    }
+    case "leak": {
+      if (!failure.first) return "leak" + more(failure.count);
+      const { kind, bytes, objects, frame } = failure.first;
+      let text = `${kind.toLowerCase()} leak of ${bytes}b${objects === "1" ? "" : ` in ${objects} objects`}`;
+      if (frame) {
+        // Neither group of the pattern is optional, and the fallback has both elements.
+        const [, symbol, loc] = /^(.*?)\s+(\S+:\d+)$/.exec(frame) ?? [null, frame, ""];
+        const file = repoRel(loc);
+        text += ` in ${symbol!.replace(/\(.*$/, "")}${file ? ` (${file})` : ""}`.slice(0, 160);
+      }
+      return text + more(failure.count);
+    }
+    case "batch":
+      return `${failure.statusOfWorker ?? describeFailure(failure.failure)} in the parallel batch`;
+    case "aot":
+      return `${failure.stage}: ${failure.message}`;
+    case "driver died":
+      return `driver: ${describeFailure(failure.failure)}${failure.crashes ?? ""}`;
+    case "driver printed":
+      return `driver: it printed a line that is no result: ${failure.line}`;
+    case "driver ended":
+      return `driver: ${aotDriver} ended without a result for it`;
+    case "driver ended alone":
+      return "driver: no result";
+    default:
+      return failure?.kind;
+  }
+}
+
 interface SpawnResult {
   ok: boolean;
-  error: string | undefined;
+  error: Failure | undefined;
   spawnError: NodeJS.ErrnoException | undefined;
   exitCode: number | null | undefined;
   signalCode: NodeJS.Signals | null | undefined;
@@ -2331,43 +2388,28 @@ async function spawnWithTimeout(options: SpawnOptions): Promise<SpawnResult> {
       });
     }
   }
-  let error: string | RegExpMatchArray | null | undefined = undefined;
+  let error: Failure | undefined;
+  let match: RegExpMatchArray | null;
   if (exitCode === 0) {
     // ...
   } else if (spawnError) {
-    const { stack, message } = spawnError;
-    if (/timed? ?out/.test(message)) {
-      error = "timeout";
-    } else {
-      error = "spawn error";
-      buffer = stack || message;
-    }
-  } else if ((error = buffer.match(/ERROR: Unchecked JS exception:/g))) {
+    error = { kind: "spawn error" };
+    buffer = spawnError.stack || spawnError.message;
+  } else if ((match = buffer.match(/ERROR: Unchecked JS exception:/g))) {
     // Format from JSC's VM::verifyExceptionCheckNeedIsSatisfied / ExceptionEventLocation::printInternal:
     //   "{functionName} @ {__FILE__}:{line}"
-    // __FILE__ is relative to the cmake build dir (e.g. ../../src/...) — strip leading ../ for a repo-relative path.
     // JSC crashes immediately after printing, so >1 block means multiple subprocesses crashed.
-    const count = error.length;
-    const repoRel = (p: string | undefined) => p?.replace(/^(?:\.\.?[\\/])+/, "");
     const thrown = /This scope can throw a JS exception: (\S+) @ (\S+)/.exec(buffer);
     const unchecked = /But the exception was unchecked as of this scope: (\S+) @ (\S+)/.exec(buffer);
-    error = "unchecked exception";
-    if (unchecked) {
-      error += ` at ${unchecked[1]} @ ${repoRel(unchecked[2])}`;
-      if (thrown) error += ` (thrown from ${repoRel(thrown[2])})`;
-    } else if (thrown) {
-      error += ` thrown from ${thrown[1]} @ ${repoRel(thrown[2])}`;
-    }
-    if (count > 1) error += ` +${count - 1} more`;
+    error = { kind: "unchecked exception", thrown, unchecked, count: match.length };
   } else if (/LeakSanitizer: detected memory leaks/.test(buffer)) {
-    error = "leak";
+    error = { kind: "leak", count: buffer.match(/(?:Direct|Indirect) leak of/g)?.length ?? 1 };
     const leak =
       /(Direct|Indirect) leak of (\d+) byte\(s\) in (\d+) object\(s\) allocated from:\s*\n((?:\s*#\d+[^\n]*\n)+)/.exec(
         buffer,
       );
     if (leak) {
       const [, kind, bytes, objects, stack] = leak;
-      error = `${kind!.toLowerCase()} leak of ${bytes}b${objects === "1" ? "" : ` in ${objects} objects`}`;
       const frames = stack!
         .split("\n")
         .map(line => /#\d+ 0x[0-9a-f]+ in ([^\n]+)/i.exec(line)?.[1]?.trim())
@@ -2380,45 +2422,31 @@ async function spawnWithTimeout(options: SpawnOptions): Promise<SpawnResult> {
         const loc = /(\S+):\d+$/.exec(f)?.[1];
         return !!loc && loc.replace(/^(?:\.\.?[\\/])+/, "").startsWith("src/");
       };
-      const where = frames.find(f => !isAlloc(f) && ownTree(f)) ?? frames.find(f => !isAlloc(f));
-      if (where) {
-        // Neither group of the pattern is optional, and the fallback has both elements.
-        const [, symbol, loc] = /^(.*?)\s+(\S+:\d+)$/.exec(where) ?? [null, where, ""];
-        const file = loc!.replace(/^(?:\.\.?[\\/])+/, "");
-        error += ` in ${symbol!.replace(/\(.*$/, "")}${file ? ` (${file})` : ""}`.slice(0, 160);
-      }
+      const frame = frames.find(f => !isAlloc(f) && ownTree(f)) ?? frames.find(f => !isAlloc(f));
+      error.first = { kind: kind!, bytes: bytes!, objects: objects!, frame };
     }
-    const leaks = buffer.match(/(?:Direct|Indirect) leak of/g)?.length ?? 1;
-    if (leaks > 1) error += ` +${leaks - 1} more`;
   } else if (
-    (error = /thread \d+ panic: (.*)(?:\r\n|\r|\n|\\n)/i.exec(buffer)) ||
-    (error = /panic\(.*\): (.*)(?:\r\n|\r|\n|\\n)/i.exec(buffer)) ||
-    (error = /(Segmentation fault) at address/i.exec(buffer)) ||
-    (error = /(Internal assertion failure)/i.exec(buffer)) ||
-    (error = /(Illegal instruction) at address/i.exec(buffer)) ||
-    (error = /panic: (.*) at address/i.exec(buffer)) ||
-    (error = /oh no: Bun has crashed/i.exec(buffer)) ||
-    (error = /(ERROR: AddressSanitizer)/.exec(buffer)) ||
-    (error = /(SIGABRT)/.exec(buffer))
+    (match = /thread \d+ panic: (.*)(?:\r\n|\r|\n|\\n)/i.exec(buffer)) ||
+    (match = /panic\(.*\): (.*)(?:\r\n|\r|\n|\\n)/i.exec(buffer)) ||
+    (match = /(Segmentation fault) at address/i.exec(buffer)) ||
+    (match = /(Internal assertion failure)/i.exec(buffer)) ||
+    (match = /(Illegal instruction) at address/i.exec(buffer)) ||
+    (match = /panic: (.*) at address/i.exec(buffer)) ||
+    (match = /oh no: Bun has crashed/i.exec(buffer)) ||
+    (match = /(ERROR: AddressSanitizer)/.exec(buffer)) ||
+    (match = /(SIGABRT)/.exec(buffer))
   ) {
-    const [, message] = error || [];
-    error = message ? message.split("\n")[0]!.toLowerCase() : "crash";
-    error = error.indexOf("\\n") !== -1 ? error.substring(0, error.indexOf("\\n")) : error;
-    error = `pid ${subprocess?.pid} ${error}`;
+    const message = match[1] ? match[1].split("\n")[0]!.toLowerCase().split("\\n")[0]! : "crash";
+    error = { kind: "crash", pid: subprocess?.pid, message };
   } else if (signalCode) {
     // The "exit" handler that set signalCode set the duration as well.
     if (signalCode === "SIGTERM" && duration! >= timeout) {
-      error = "timeout";
+      error = { kind: "timeout" };
     } else {
-      error = signalCode;
+      error = { kind: "signal", signal: signalCode };
     }
   } else if (exitCode === 1) {
-    const match = buffer.match(/\x1b\[31m\s(\d+) fail/);
-    if (match) {
-      error = `${match[1]} failing`;
-    } else {
-      error = "code 1";
-    }
+    error = { kind: "exit", code: 1, failing: buffer.match(/\x1b\[31m\s(\d+) fail/)?.[1] };
     const lines = stripAnsi(buffer).split(/\r?\n/);
     const failAt = lines.findIndex(line => /^\(fail\) /.test(line.trim()));
     if (failAt === -1) {
@@ -2428,7 +2456,7 @@ async function spawnWithTimeout(options: SpawnOptions): Promise<SpawnResult> {
       );
       if (at !== -1) {
         const message = lines[at - 1]!.trim();
-        error += `: ${message.length > 100 ? `${message.slice(0, 97)}…` : message}`;
+        error.firstError = message.length > 100 ? `${message.slice(0, 97)}…` : message;
       }
     } else {
       // failAt and every k below are indices of `lines`.
@@ -2444,15 +2472,15 @@ async function spawnWithTimeout(options: SpawnOptions): Promise<SpawnResult> {
         }
       }
       const first = reason ? `${name} — ${reason}` : name;
-      error += `: ${first.length > 100 ? `${first.slice(0, 97)}…` : first}`;
+      error.firstError = first.length > 100 ? `${first.slice(0, 97)}…` : first;
     }
   } else if (exitCode === undefined) {
-    error = "timeout";
+    error = { kind: "timeout" };
   } else {
-    error = `code ${exitCode}`;
+    error = { kind: "exit", code: exitCode };
   }
-  if (timedOut && (!error || error === signalCode || /^code \d+$/.test(error)))
-    error = idledOut ? "stalled" : "timeout";
+  const isBareExit = error?.kind === "exit" && error.failing === undefined && error.firstError === undefined;
+  if (timedOut && (!error || error.kind === "signal" || isBareExit)) error = { kind: idledOut ? "stalled" : "timeout" };
   return {
     ok: exitCode === 0 && !signalCode && !spawnError,
     error,
@@ -2638,7 +2666,7 @@ async function spawnBun(
       if (newCores.length > 0) {
         result.ok = false;
         result.hasCrashed = true;
-        if (!isAlwaysFailure(result.error)) result.error = "core dumped";
+        if (!isAlwaysFailure(result.error)) result.error = { kind: "core dumped" };
       }
 
       for (const coreName of newCores) {
@@ -2654,7 +2682,7 @@ async function spawnBun(
           },
         });
         if (!gdb.ok) {
-          crashes += `failed to get backtrace from GDB: ${gdb.error}\n`;
+          crashes += `failed to get backtrace from GDB: ${describeFailure(gdb.error)}\n`;
         } else {
           crashes += `======== Stack trace from GDB for ${coreName}: ========\n`;
           for (const line of out.split("\n")) {
@@ -2689,7 +2717,7 @@ async function spawnBun(
         if (traces.length > 0) {
           result.ok = false;
           result.hasCrashed = true;
-          if (!isAlwaysFailure(result.error)) result.error = "crash reported";
+          if (!isAlwaysFailure(result.error)) result.error = { kind: "crash reported" };
 
           crashes += `${traces.length} crashes reported during this test\n`;
           for (const t of traces) {
@@ -2724,7 +2752,7 @@ interface TestResult {
   testPath: string;
   ok: boolean;
   status: string;
-  error?: string | undefined;
+  error?: Failure | undefined;
   errors: TestError[];
   tests: TestEntry[];
   stdout: string;
@@ -3074,7 +3102,10 @@ async function installCiRemapServer(execPath: string): Promise<boolean> {
   const print = (chunk: string) => void (output += chunk);
   const { ok, error } = await spawnBunInstall(execPath, { cwd: ciRemapServerPath, stdout: print, stderr: print });
   startGroup(title, () => process.stdout.write(output));
-  if (!ok) console.warn(`ci-remap server not installed (${title}: ${error}), crash reports will not be remapped`);
+  if (!ok)
+    console.warn(
+      `ci-remap server not installed (${title}: ${describeFailure(error)}), crash reports will not be remapped`,
+    );
   return ok;
 }
 
@@ -3084,7 +3115,7 @@ async function installCiRemapServer(execPath: string): Promise<boolean> {
  */
 async function startCiRemapServer(execPath: string, installsEnded: Promise<void>): Promise<void> {
   const { promise: portPromise, resolve: portResolve } = Promise.withResolvers<{ port: number }>();
-  const { promise: errorPromise, resolve: errorResolve } = Promise.withResolvers<Error | string>();
+  const { promise: errorPromise, resolve: errorResolve } = Promise.withResolvers<Error | Failure>();
   let exiting = false;
 
   const server = spawn(execPath, ["run", "--silent", "ci-remap-server", execPath, cwd, String(getCommit())], {
@@ -3095,7 +3126,8 @@ async function startCiRemapServer(execPath: string, installsEnded: Promise<void>
   server.unref();
   server.on("error", errorResolve);
   server.on("exit", (code, signal) => {
-    if (!exiting && (code !== 0 || signal !== null)) errorResolve(signal ? signal : "code " + code);
+    if (!exiting && (code !== 0 || signal !== null))
+      errorResolve(signal ? { kind: "signal", signal } : { kind: "exit", code });
   });
   function onBeforeExit() {
     exiting = true;
@@ -3109,15 +3141,15 @@ async function startCiRemapServer(execPath: string, installsEnded: Promise<void>
     portResolve({ port: parseInt(line) });
   });
 
-  const result: unknown = await Promise.race([
+  const result = await Promise.race([
     portPromise,
-    errorPromise.catch((e: unknown) => e),
-    installsEnded.then(() => setTimeoutPromise(5000, "timeout", { ref: false })),
+    errorPromise,
+    installsEnded.then(() => setTimeoutPromise<Failure>(5000, { kind: "timeout" }, { ref: false })),
   ]);
-  if (typeof result !== "object" || result === null || !("port" in result) || typeof result.port != "number") {
+  if (!("port" in result)) {
     process.off("beforeExit", onBeforeExit);
     server.kill?.();
-    console.warn("ci-remap server did not start:", result);
+    console.warn("ci-remap server did not start:", "kind" in result ? describeFailure(result) : result);
   } else {
     console.log("crash reports parsed on port", result.port);
     remapPort = result.port;
@@ -3307,7 +3339,7 @@ async function getVendorTests(cwd: string): Promise<VendorTest[]> {
 
         await checkoutVendor({ repository, commit, vendorPath }, async (...args) => {
           const { ok, error } = await spawnWithTimeout({ command: "git", args, timeout: testTimeout, cwd });
-          if (!ok) throw new Error(`failed to git ${args.join(" ")} for vendor '${name}': ${error}`);
+          if (!ok) throw new Error(`failed to git ${args.join(" ")} for vendor '${name}': ${describeFailure(error)}`);
         });
 
         const packageJsonPath = join(vendorPath, "package.json");
@@ -3705,7 +3737,7 @@ async function getExecPathFromBuildkite(target: string, buildId?: string): Promi
       stdout: print(process.stdout),
       stderr: print(process.stderr),
     });
-    if (error === "timeout") {
+    if (error?.kind === "timeout") {
       throw new Error(
         `buildkite-agent artifact download timed out after 120s for step '${target}'. ` +
           `Refusing to continue with a partial download (would silently fall back to the wrong binary).`,
@@ -3870,7 +3902,7 @@ function formatTestToMarkdown(
 
   let markdown = "";
   for (const { testPath, ok, tests, error, stdoutPreview: stdout } of results) {
-    if (ok || error === "SIGTERM") {
+    if (ok || (error?.kind === "signal" && error.signal === "SIGTERM")) {
       continue;
     }
 
@@ -3900,7 +3932,7 @@ function formatTestToMarkdown(
       markdown += `<a><code>${testTitle}</code></a>`;
     }
     if (error) {
-      markdown += ` - ${error}`;
+      markdown += ` - ${describeFailure(error)}`;
     }
     if (platform) {
       markdown += ` on ${platform}`;
@@ -4012,8 +4044,25 @@ function getExitCode(outcome?: "pass" | "fail" | "cancel"): number {
 // A flaky segfault, sigtrap, or sigkill must never be ignored.
 // If it happens in CI, it will happen to our users.
 // Flaky AddressSanitizer errors cannot be ignored since they still represent real bugs.
-function isAlwaysFailure(error: string | undefined): boolean {
-  error = ((error || "") + "").toLowerCase().trim();
+function isAlwaysFailure(failure: Failure | undefined): boolean {
+  switch (failure?.kind) {
+    case "unchecked exception":
+    case "core dumped":
+    case "crash reported":
+      return true;
+    case "signal":
+      return failure.signal === "SIGTRAP" || failure.signal === "SIGABRT" || failure.signal === "SIGKILL";
+    case "crash":
+      return tellsOfCrash(failure.message);
+    case "exit":
+      return tellsOfCrash(failure.firstError ?? "");
+    default:
+      return false;
+  }
+}
+
+function tellsOfCrash(printed: string): boolean {
+  const error = printed.toLowerCase();
   return (
     error.includes("segmentation fault") ||
     error.includes("illegal instruction") ||
@@ -4144,7 +4193,7 @@ function generateJUnitReport(outfile: string, results: TestResult[]): void {
                   .join("\n");
             }
           } else {
-            errorContent = error || "Unknown error";
+            errorContent = describeFailure(error) || "Unknown error";
           }
 
           testCase.failure = {
@@ -4176,7 +4225,7 @@ function generateJUnitReport(outfile: string, results: TestResult[]): void {
         testCase.failure = {
           message: "Test failed",
           type: "AssertionError",
-          content: error || "Unknown error",
+          content: describeFailure(error) || "Unknown error",
         };
       }
 

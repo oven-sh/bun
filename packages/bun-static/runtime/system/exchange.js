@@ -263,7 +263,8 @@ class Trace {
   }
   abort = () => {
     const [exchange, { reason }] = [this.reference.deref(), this.signal];
-    exchange ? exchange.fail(reason, true) : this.outcomes.forEach(outcome => outcome?.settle(() => reason));
+    if (exchange) return exchange.fail(reason, true);
+    (this.outcomes.forEach(outcome => outcome?.settle(() => reason)), this.link.close());
   };
   close = () => {
     if (!this.outcomes.some(outcome => outcome?.isWatched)) this.signal?.removeEventListener("abort", this.abort);

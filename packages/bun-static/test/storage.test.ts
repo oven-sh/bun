@@ -165,6 +165,48 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     );
   });
 
+  test("a Bun.file shares what it has seen with its copies in the engine", async () => {
+    await expectOutput(
+      `import fs from "node:fs";
+      const exists = require("node:vm").runInThisContext(process.env.CODE);
+      fs.writeFileSync("file", "abc");
+      const [a, b] = [Bun.file("file"), Bun.file("file")];
+      const copy = new Blob([b]);
+      await exists(new Blob([a]));
+      fs.unlinkSync("file");
+      console.log(await a.exists(), a.size, await exists(copy));
+      fs.writeFileSync("file", "abc"), b.size, fs.unlinkSync("file");
+      console.log(await exists(copy));
+      const cloned = Bun.file("file");
+      fs.writeFileSync("file", "abc"), new Response(cloned.stream()).clone(), fs.unlinkSync("file");
+      console.log(cloned.size);`,
+      "true 3 false\ntrue\n3\n",
+      { CODE: "file => file.exists()" },
+    );
+  });
+
+  test("a Bun.file remembers the time of what it has read, and nothing else", async () => {
+    await expectOutput(
+      `import fs from "node:fs";
+      async function read() {
+        for (const size of [3, 3e6]) for (const target of [() => "file", () => fs.openSync("file")]) {
+          fs.writeFileSync("file", Buffer.alloc(size)), fs.utimesSync("file", 5, 5.25), fs.readFileSync("file");
+          const file = Bun.file(target());
+          await file.bytes();
+          fs.writeFileSync("file", "a");
+          console.log(file.lastModified, fs.writeFileSync("file", "ab") ?? file.size);
+        }
+        const file = Bun.file("file");
+        await file.text(), file.lastModified, fs.unlinkSync("file");
+        console.log(await file.exists());
+      }
+      await read();
+      using server = Bun.serve({ port: 0, fetch: async () => new Response(await read()) });
+      await fetch(server.url);`,
+      `${"5250 2\n".repeat(4)}false\n`.repeat(2),
+    );
+  });
+
   test("an empty slice crosses with its store", async () => {
     await expectOutput(`console.log((await new Bun.Archive(new Blob(["abc"]).slice(1, 1)).bytes()).length);`, "0\n");
   });

@@ -289,7 +289,7 @@ class Body {
   clone() {
     this.showFailure();
     const feed = this.#source?.feed;
-    if (this.kind === STREAM && !feed?.readsOnce?.() && !feed?.isOfDirectory?.()) this.lift();
+    if (this.kind === STREAM && feed?.readsRepeatably?.() !== false) this.lift();
     const kind = this.#kind;
     if (kind === NULL) return this;
     if (kind === USED) return new Body(EMPTY);

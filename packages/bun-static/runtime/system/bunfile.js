@@ -2,6 +2,7 @@
 // Spelled: \bBun\b|["']bun["']|openAsBlob
 
 const { OPERATIONS, binding, contentsOf, start, parsed, fileOf } = require("./files");
+const { readInEngine } = require("./interfaces");
 const { newType, typeOfScript, isString, Part } = require("./contents");
 const { UNKNOWN, blobOf, partOf, realBlobOf } = require("./blobs");
 const [CHUNK, WITHOUT_WAITING] = [2 ** 18, 0o4400];
@@ -18,18 +19,48 @@ function errorOfBlob([errno, fd, message, code, shown, syscall], path) {
   return Object.assign(new Error(message), ...facts, { errno });
 }
 
+/** As Bun__StaticWeb__seenOfFile. */
+const seenOfFile = (real, change, other) => $prelude.engine("seenOfFile", real, change, other).split(",").map(Number);
+const MEASURE = null;
+
 /** A file, and what has been seen of it. A Blob shares it with its slices and copies. */
 class Store {
-  /** The upper bits of the mode, once it has been measured. */
-  kind;
-  mode = 0;
+  #mode = 0;
+  #size = UNKNOWN;
+  #time = UNKNOWN;
   /** Bun then prints the size of a slice. */
   wasCloned = false;
-  size = UNKNOWN;
-  #time = UNKNOWN;
+  /** Once anything of it has crossed: a Blob of the engine, whose store takes the place of this one. */
+  real;
+  /** How many ranges, streams and reads have had it. */
+  users = 0;
   constructor(target) {
     this.target = target;
     this.isEmbedded = typeof target === "string" && target.startsWith("/$" + "bunfs/");
+  }
+  /** The upper bits of the mode, once it has been measured. */
+  get kind() {
+    const { mode } = this;
+    return mode ? mode >> 12 : undefined;
+  }
+  get mode() {
+    return this.real ? seenOfFile(this.real)[2] : this.#mode;
+  }
+  get size() {
+    return this.real ? seenOfFile(this.real)[3] : this.#size;
+  }
+  /** For apply_to_blob in static_tier.rs. */
+  amendments(isOfSlice) {
+    const modeOfClone = isOfSlice && this.wasCloned && this.status()?.reply[2];
+    return [this.real, this.#mode, this.#size, this.#time, modeOfClone];
+  }
+  /** The program has that Blob, and a write to it would give it another store. */
+  keepCopyOf(real) {
+    return ((this.real = $prelude.engine("copyOfBlob", $prelude.original("Blob"), real)), this);
+  }
+  /** The program gets "real". If only the Blob that crosses has this store, "follow" finds the engine's when it is needed. */
+  giveAway() {
+    this.users > 1 || standardStores.includes(this) ? this.keepCopyOf(this.real) : (this.real = undefined);
   }
   get path() {
     return typeof this.target === "string" ? this.target : undefined;
@@ -43,17 +74,22 @@ class Store {
     if (!reply.pop()) return { kind: reply[2] >> 12, size: +reply[7], reply };
   }
   measure() {
+    if (this.real) return void seenOfFile(this.real, MEASURE);
     const status = this.status();
     if (!status) return;
-    [this.kind, this.mode] = [status.kind, +status.reply[2]];
-    this.size = status.kind === REGULAR || status.size > 0 ? status.size : UNKNOWN;
+    this.#mode = +status.reply[2];
+    this.#size = status.kind === REGULAR || status.size > 0 ? status.size : UNKNOWN;
     const time = status.reply[12] * 1000 + Math.floor(status.reply[13] / 1e6);
     this.#time = time < 0 ? time + 2 ** 52 : time;
   }
+  noteTime(time) {
+    this.real ? seenOfFile(this.real, time) : (this.#time = time);
+  }
   forgetTime() {
-    this.#time = UNKNOWN;
+    this.noteTime(UNKNOWN);
   }
   get lastModified() {
+    if (this.real) return readInEngine("Blob", "lastModified", this.real);
     if (this.#time === UNKNOWN) this.measure();
     return this.#time;
   }
@@ -81,7 +117,7 @@ class Range {
   /** That size, if it is a slice that also has an end of its own. */
   askedSize = UNKNOWN;
   constructor(store) {
-    this.store = store;
+    ((this.store = store), store.users++);
   }
   copy() {
     return Object.assign(new Range(this.store), this);
@@ -117,11 +153,9 @@ class Range {
   }
   /** Takes what the engine's Blob has seen of the file. */
   follow(real, wasWritten) {
-    const [from, size, mode, sizeOfFile] = $prelude.engine("seenOfFile", real, wasWritten).split(",").map(Number);
+    const [from, size, , , hasSameStore] = seenOfFile(real, wasWritten, this.store.real);
     [this.from, this.size] = [from, size];
-    if (mode === this.store.mode && sizeOfFile === this.store.size) return;
-    const store = (this.store = new Store(this.store.target));
-    [store.kind, store.mode, store.size] = [mode ? mode >> 12 : undefined, mode, sizeOfFile];
+    if (!hasSameStore) this.store = new Store(this.store.target).keepCopyOf(real);
   }
   /** Undefined unless it is a regular file. */
   sizeOnDisk() {
@@ -168,14 +202,16 @@ class Range {
     // As part_of_pipe.
     [call.c, call.d] = [this.store.kind === REGULAR || this.isOwnSlice ? this.size : call.b, this.store.mode];
     if (isForText) call.other = "text";
+    const { store } = this;
+    store.users++;
     call.convert = reply => {
+      store.noteTime(reply.pop());
       if (typeof reply[0] === "number") throw errorOfBlob(reply);
       if (typeof reply[0] === "string") return reply[0];
       const bytes = contentsOf(reply);
       return bytes ? convert(bytes) : this.makeReal().bytes().then(convert);
     };
     const { promise, resolve, reject } = Promise.withResolvers();
-    this.store.forgetTime();
     start("readPart", call, resolve, error => {
       // Some file systems say this of a regular file, and Bun then tries again.
       if (error?.code === "EAGAIN" && typeof target === "string" && this.store.status()?.kind === REGULAR)
@@ -292,6 +328,7 @@ class FileFeed {
   #sizeOfPipe;
   constructor(range) {
     const { store, size, isSlice } = range;
+    store.users++;
     [this.#store, this.#from, this.#isSlice] = [store, isSlice ? range.from : 0, range.isOwnSlice];
     this.#sizeOfPipe = isSlice || store.kind === REGULAR ? size : UNKNOWN;
     this.#size = !isSlice && !size ? range.sizeOnDisk() || UNKNOWN : Math.min(this.#sizeOfPipe, range.askedSize);
@@ -307,8 +344,12 @@ class FileFeed {
   statusOfFile() {
     return this.#store.status();
   }
-  isOfDirectory() {
-    return (this.#store.kind ?? this.#store.status()?.kind) === DIRECTORY;
+  /** As store_reads_repeatably, for a clone. */
+  readsRepeatably() {
+    const store = this.#store;
+    if (typeof store.target === "number") return false;
+    if (store.kind === undefined) store.measure();
+    return (store.kind ?? REGULAR) === REGULAR;
   }
   readsOnce() {
     return typeof this.#store.target === "number" || this.#store.yieldsOnce();

@@ -68,21 +68,32 @@ function realBytesOf({ bytes, isAscii }) {
 }
 function amendedBlob(real, part) {
   const { range, mime } = part;
-  if (range?.isSlice && range.store.wasCloned && range.store.kind === undefined) range.store.measure();
   const extent = range
-    ? [range.from, range.size, range.isSlice, range.endsLikeStream, range.store.mode, range.store.size, range.askedSize]
+    ? [
+        range.from,
+        range.size,
+        range.isSlice,
+        range.endsLikeStream,
+        range.askedSize,
+        ...range.store.amendments(range.isSlice),
+      ]
     : [];
   return amended(real, mime.given, mime.given === mime.header, mime.isCustom, part.typeWasSet, part.facts, ...extent);
 }
 function realBlobOf(part) {
   const { range, name, lastModified } = part;
   const real = amendedBlob(range ? $inEngine("Bun.file")(range.store.target) : realBytesOf(part), part);
+  if (range) range.store.real ??= real;
   if (part.isFile) return constructInEngine(File, File, [[real], part.shownName ?? "", { lastModified }]);
   if (name !== undefined) real.name = name;
   return real;
 }
 function makeRealBlob() {
-  return withOwnProperties(realBlobOf(storedPartOf(this)), this);
+  const part = storedPartOf(this);
+  const isFirst = part.range && !part.range.store.real;
+  const real = realBlobOf(part);
+  if (isFirst) part.range.store.giveAway();
+  return withOwnProperties(real, this);
 }
 /** Once the engine has a Blob of a file, it alone remembers the size. */
 const realFileOf = (blob, { range }) => range && !range.store.isEmbedded && $prelude.crossed(blob);
@@ -162,10 +173,8 @@ class Blob {
     return partOf(this).read("json");
   }
   get lastModified() {
-    const { range, isFile, lastModified } = this.#part;
+    const { range, isFile, lastModified } = this.#part.range ? currentPartOf(this) : this.#part;
     if (!range || range.store.isEmbedded) return isFile ? lastModified : UNKNOWN;
-    // The engine may have written to it.
-    if ($prelude.crossed(this)) range.store.forgetTime();
     return range.store.lastModified;
   }
   get name() {

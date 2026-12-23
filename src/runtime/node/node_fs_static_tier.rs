@@ -540,9 +540,8 @@ fn copy_blob(
     }
 }
 
-fn is_pipe_or_device(path: &[u8]) -> bool {
-    sys::stat(&bun_paths::Path::from(path))
-        .is_ok_and(|it| !sys::S::ISREG(it.st_mode) && !sys::S::ISDIR(it.st_mode))
+fn is_pipe_or_device(status: &sys::Stat) -> bool {
+    !sys::S::ISREG(status.st_mode) && !sys::S::ISDIR(status.st_mode)
 }
 
 /// Replies with the bytes, or with the fields of the error. A negative limit is none.
@@ -636,6 +635,11 @@ fn run(request: &mut Request, reply: &Reply) -> Maybe<()> {
     let contents = |path| args::WriteFile {
         flag: flags, mode, file: file(path), flush: c != 0.0, data: StringOrBuffer::borrowed(other), dirfd: Fd::cwd(), signal: None,
     };
+    let status = match name {
+        b"awaitPart" if has_fd => sys::fstat(fd).ok(),
+        b"awaitPart" => sys::stat(&bun_paths::Path::from(path.slice())).ok(),
+        _ => None,
+    };
     match name {
         b"access" => _ = fs.access(&args::Access { path, mode: flags }, SYNC)?,
         b"appendFile" => fs.append_file(&args::AppendFile(contents(path)), SYNC)?,
@@ -673,7 +677,7 @@ fn run(request: &mut Request, reply: &Reply) -> Maybe<()> {
             read_file(fs, &args, false, reply)?;
         }
         b"awaitPart" if let Some(it) = Suspended::take() => read_rest(&file(path), *it, reply)?,
-        b"awaitPart" if (has_fd && !is_all_of_input(fd, request.numbers)) || (!has_fd && is_pipe_or_device(path.slice())) => read_blob(&file(path), request.numbers, reply)?,
+        b"awaitPart" if (has_fd && !is_all_of_input(fd, request.numbers)) || (!has_fd && status.as_ref().is_some_and(is_pipe_or_device)) => read_blob(&file(path), request.numbers, reply)?,
         b"readPart" if a > 0.0 && has_fd && let Some(size) = size_of_regular(sys::fstat(fd)) => read_slice(fd, size, a as u64, b, reply)?,
         // No file system can seek behind its largest file.
         b"readPart" | b"awaitPart" if a > i32::MAX.into() && !has_fd && let name = bun_paths::Path::from(path.slice())
@@ -709,6 +713,10 @@ fn run(request: &mut Request, reply: &Reply) -> Maybe<()> {
         b"writeBlob" => write_blob(&file(path), other, [a, b, c].map(|it| it != 0.0), reply)?,
         b"writeFile" => fs.write_file(&contents(path), SYNC)?,
         _ => return Err(sys::Error::from_code(E::ENOSYS, sys::Tag::open)),
+    }
+    // As withTime in StaticFiles.cpp.
+    if name == b"awaitPart" {
+        reply.integer(status.as_ref().map_or(bun_jsc::INIT_TIMESTAMP, crate::webcore::blob::stat_to_js_mtime));
     }
     Ok(())
 }

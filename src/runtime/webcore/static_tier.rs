@@ -339,27 +339,39 @@ extern "C" fn Bun__StaticWeb__amend(
     })
 }
 
-/// The offset and the size of a Blob of a file, and the mode and the size that its store has seen, with commas.
-/// The static tier is about to read the file, or has written to it.
+/// The offset and the size of a Blob of a file, the mode and the size that its store has seen, and whether `other` has that store, with commas.
+/// `change` is true after a write to the Blob, null to measure the file, or the time that a read has seen.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticWeb__seenOfFile(
     global: &JSGlobalObject,
     value: JSValue,
-    was_written: bool,
+    change: JSValue,
+    other: JSValue,
 ) -> JSValue {
     let Some(blob) = value.as_class_ref::<Blob>() else {
         return JSValue::UNDEFINED;
     };
-    if was_written {
+    if change == JSValue::TRUE {
         super::blob::forget_size_of_file(&blob);
     }
     let Some(Data::File(file)) = blob.store().map(|store| &store.data) else {
         return JSValue::UNDEFINED;
     };
-    file.set_last_modified(bun_jsc::INIT_TIMESTAMP);
+    if change.is_null() {
+        super::blob::resolve_file_stat(file);
+    } else if let Some(time) = change.get_number() {
+        file.set_last_modified(time as u64);
+    }
+    let is_same = other.as_class_ref::<Blob>().is_some_and(|other| {
+        matches!(other.store().map(|store| &store.data), Some(Data::File(it)) if core::ptr::eq(it, file))
+    });
     let mode = file.seekable().map_or(0, |_| file.mode());
     let (offset, size) = (blob.offset.get(), blob.size.get());
-    let text = format!("{offset},{size},{mode},{}", file.max_size());
+    let text = format!(
+        "{offset},{size},{mode},{},{}",
+        file.max_size(),
+        u8::from(is_same)
+    );
     bun_jsc::to_js_host_call(global, || {
         bun_string_jsc::create_utf8_for_js(global, text.as_bytes())
     })
@@ -436,16 +448,27 @@ impl Amendments<'_> {
         blob.content_type_was_set.set(self.flag(3)?);
         blob.body_facts.set(self.facts(4)?);
         let (offset, size, is_slice) = (self.number(5)?, self.number(6)?, self.flag(7)?);
-        let (ends_like_stream, mode, file_size) =
-            (self.flag(8)?, self.number(9)?, self.number(10)?);
+        let (ends_like_stream, asked_size, sharer) = (self.flag(8)?, self.number(9)?, self.at(10)?);
+        let (mode, file_size) = (self.number(11)?, self.number(12)?);
+        let (time, mode_of_clone) = (self.number(13)?, self.number(14)?);
+        let sharer = sharer.as_class_ref::<Blob>();
+        if let Some(sharer) = &sharer {
+            blob.store.set(sharer.store().cloned());
+        }
         if let Some(Data::File(file)) = blob.store().map(|store| &store.data) {
             blob.offset.set(offset);
             blob.size.set(size);
             blob.is_file_slice.set(is_slice);
             blob.ends_like_stream.set(ends_like_stream);
-            blob.asked_size.set(self.number(11)?);
-            if mode != 0 {
+            blob.asked_size.set(asked_size);
+            if sharer.is_none() && mode != 0 {
                 file.set_stat(mode as bun_sys::Mode, file_size);
+            }
+            if sharer.is_none() && time != bun_jsc::INIT_TIMESTAMP {
+                file.set_last_modified(time);
+            }
+            if mode_of_clone != 0 {
+                file.set_mode_seen_by_clone(mode_of_clone as bun_sys::Mode);
             }
         }
         Ok(())

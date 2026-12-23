@@ -67,7 +67,6 @@ Where the tiers meet:
 - Each tier has its own `process.argv`, and static code does not see what evaluated code stores in `process.env`. `Bun.serve` sends bytes above 512 MB in chunks.
 - In the engine, a built-in method such as `Map.prototype.get.call` refuses a static collection. C++ code that is given an array
   which the engine has kept may see the length that the engine last saw.
-- The `lastModified` of a `Bun.file` that has crossed may be that of the file now, where Bun remembers an earlier one.
 - In a closed program, a built-in object other than a function is another key of a `Map` once it has come back from the engine.
 - The build finds changes to built-ins in moved code by their spelling, and can miss one. Static code then does not see it.
 - The engine sees the fields of an `EventTarget` or an `Event` as they were when it first got it.

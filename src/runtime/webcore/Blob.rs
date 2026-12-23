@@ -4374,7 +4374,7 @@ pub(crate) unsafe extern "C" fn Blob__fromMmapWithType(
 }
 
 #[inline]
-fn stat_to_js_mtime(stat: &bun_sys::Stat) -> jsc::JSTimeType {
+pub(crate) fn stat_to_js_mtime(stat: &bun_sys::Stat) -> jsc::JSTimeType {
     let mtime = bun_sys::stat_mtime(stat);
     jsc::to_js_time(mtime.sec as isize, mtime.nsec as isize)
 }
@@ -4687,7 +4687,7 @@ fn update_file_stat(blob: &Blob) {
 }
 
 /// resolve file stat like size, last_modified
-fn resolve_file_stat(file: &store::File) {
+pub(crate) fn resolve_file_stat(file: &store::File) {
     // the file may not exist yet. That's okay.
     let Ok(stat) = stat_file(file) else { return };
     let max_size = if bun_sys::S::ISREG(stat.st_mode as _) || stat.st_size > 0 {

@@ -225,10 +225,7 @@ impl NotLoaded {
                 specifier,
                 b" is not an ESLint plugin",
             ],
-            NotLoaded::Host(why) => {
-                let why = why.strip_prefix(b"ResolveMessage: ").unwrap_or(why);
-                return why.strip_suffix(b" imported from .").unwrap_or(why).to_vec();
-            }
+            NotLoaded::Host(why) => &[why],
         };
         parts.concat()
     }

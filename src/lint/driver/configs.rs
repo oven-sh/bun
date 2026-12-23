@@ -1592,7 +1592,11 @@ impl<'l> Loader<'l> {
                 let package = package.to_vec();
                 not_loaded(NotLoaded::NoEntryPoint { package })
             };
-            let cannot_load = |why: Vec<u8>| not_loaded(NotLoaded::Host(why));
+            let cannot_load = |why: Vec<u8>| {
+                let why = why.strip_prefix(b"ResolveMessage: ").unwrap_or(&why);
+                let why = why.strip_suffix(b" imported from .").unwrap_or(why);
+                not_loaded(NotLoaded::Host(why.to_vec()))
+            };
             // Checked by name before anything is resolved, because `plugins = ["react"]` is how oxlint turns it on.
             if !is_path && is_built_in(alias.unwrap_or(&short)) {
                 let has_rules = Plugin::spelled(&short).any(|it| !it.has_no_rules());

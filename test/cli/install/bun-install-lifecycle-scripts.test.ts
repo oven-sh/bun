@@ -2950,16 +2950,17 @@ describe.concurrent.each(["hoisted", "isolated"] as const)(
     const scripted = (id: string) =>
       JSON.stringify({ name: "x", version: "1.0.0", scripts: { postinstall: `echo ${id} >> "$SCRIPT_RUNS"` } });
 
-    async function setup(trustedDependencies?: string[]) {
+    async function setup(
+      trustedDependencies?: string[],
+      overrides?: object,
+      dependencies: object = { host: "1.0.0", x: "file:x" },
+    ) {
       const ctx = await setupScriptPackages(linker, {
         host: { dependencies: { x: "file:x" }, files: { "x/package.json": scripted("inside") } },
       });
       ctx.env.SCRIPT_RUNS = join(ctx.packageDir, "runs.txt");
       await write(join(ctx.packageDir, "x", "package.json"), scripted("own"));
-      await writeFile(
-        ctx.packageJson,
-        JSON.stringify({ name: "foo", dependencies: { host: "1.0.0", x: "file:x" }, trustedDependencies }),
-      );
+      await writeFile(ctx.packageJson, JSON.stringify({ name: "foo", dependencies, trustedDependencies, overrides }));
       const runs = () =>
         existsSync(ctx.env.SCRIPT_RUNS) ? readFileSync(ctx.env.SCRIPT_RUNS, "utf8").split(/\s+/).filter(Boolean) : [];
       return Object.assign(ctx, { runs });
@@ -2984,6 +2985,58 @@ describe.concurrent.each(["hoisted", "isolated"] as const)(
       expect(out).toContain("1 script ran across 1 package");
       expect(ctx.runs()).toEqual(["own"]);
       expect(exitCode).toBe(0);
+    });
+
+    // A rule of the project for `host` puts the project's folder in its place. The hoisted linker installs a copy of
+    // that folder for `host`, next to the copy for the project.
+    const rule = { host: { x: "file:./x" } };
+    const copies = linker === "hoisted" ? 2 : 1;
+
+    test("is replaced by an override for the package: an install runs the scripts of the project's folder", async () => {
+      using ctx = await setup(["x"], rule);
+      const { err, exitCode } = await ctx.bun("install");
+      expect(err).not.toContain("error:");
+      expect(ctx.runs()).toEqual(Array(copies).fill("own"));
+      // Where `host` finds `x`.
+      const seenByHost =
+        linker === "hoisted"
+          ? ctx.installed("host", "node_modules", "x")
+          : join(realpathSync(ctx.installed("host")), "..", "x");
+      expect(await file(join(seenByHost, "package.json")).text()).toBe(scripted("own"));
+      expect(exitCode).toBe(0);
+    });
+
+    test("is replaced by an override for the package: bun pm untrusted lists the project's folder, and bun pm trust runs its scripts", async () => {
+      using ctx = await setup(undefined, rule);
+      expect((await ctx.bun("install")).exitCode).toBe(0);
+      const untrusted = await ctx.bun("pm", "untrusted");
+      expect(untrusted.out.split("[postinstall]").length - 1).toBe(copies);
+      expect(untrusted.exitCode).toBe(0);
+
+      const { out, err, exitCode } = await ctx.bun("pm", "trust", "x");
+      expect(err).not.toContain("error:");
+      expect(out).toContain(copies === 2 ? "2 scripts ran across 2 packages" : "1 script ran across 1 package");
+      expect(ctx.runs()).toEqual(Array(copies).fill("own"));
+      expect(exitCode).toBe(0);
+    });
+
+    // A name in `trustedDependencies` only counts for a folder that the project or a workspace depends on.
+    test("is replaced by an override for the package: the scripts stay blocked if only the override names the project's folder", async () => {
+      using ctx = await setup(["x"], rule, { host: "1.0.0" });
+      const install = await ctx.bun("install");
+      expect(install.err).not.toContain("error:");
+      expect(install.out).toContain("Blocked 1 postinstall");
+      expect(install.exitCode).toBe(0);
+
+      const untrusted = await ctx.bun("pm", "untrusted");
+      expect(untrusted.out.split("[postinstall]").length - 1).toBe(1);
+      expect(untrusted.out).toContain("cannot trust by name");
+      expect(untrusted.exitCode).toBe(0);
+
+      const trust = await ctx.bun("pm", "trust", "x");
+      expect(trust.err).toContain('"x" cannot trust by name');
+      expect(ctx.runs()).toEqual([]);
+      expect(trust.exitCode).toBe(1);
     });
   },
 );

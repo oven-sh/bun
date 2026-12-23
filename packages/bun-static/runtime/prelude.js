@@ -2816,6 +2816,54 @@ function callThen(promise, then, thenable) {
   if ($is(target, "host")) callForeignThen(promise, then, thenable, target);
   else execute(promise, (resolve, reject) => $call(then, thenable, resolve, reject));
 }
+const isPlainPromise = value => value instanceof Promise;
+/** The engine awaits a thenable without a promise in between, which saves a job if the thenable gives a promise. */
+function resolveAwaited(promise, value) {
+  let then;
+  try {
+    if ($is(value, "object")) then = value.then;
+  } catch (error) {
+    return rejectPromise(promise, error);
+  }
+  const method = then;
+  if (typeof method !== "function") fulfill(promise, value);
+  else if (value instanceof Promise && isPlainPromise(value, method)) $push(jobs, () => passWaiter(promise, value));
+  else
+    $push(
+      jobs,
+      inCurrentContext(() => callAwaitedThen(promise, method, value)),
+    );
+}
+function callAwaitedThen(promise, then, thenable) {
+  const target = engineLeads ? foreignTargetOf(then) : undefined;
+  if ($is(target, "host")) return callForeignThen(promise, then, thenable, target);
+  let done = false;
+  const reject = (0, reason => void (done || ((done = true), rejectPromise(promise, reason))));
+  try {
+    $call(
+      then,
+      thenable,
+      value => void (done || ((done = true), resolveAwaited(promise, __open ? ownPromise(value) : value))),
+      reject,
+    );
+  } catch (error) {
+    reject(error);
+  }
+}
+/** The only reaction of a promise comes right behind the job that settles it. */
+function passWaiter(promise, inner) {
+  const waiter = promise.$$first;
+  promise.$$first = undefined;
+  subscribe(inner, () => follow(promise, inner));
+  if (waiter !== undefined) subscribe(inner, waiter);
+}
+/** As `toPromise`, where the program does not get the result. */
+function toAwaited(value) {
+  if (value instanceof Promise) return value;
+  if ($is(value, "host")) return toPromise(value);
+  const promise = newPromise();
+  return (resolveAwaited(promise, value), promise);
+}
 function fulfill(promise, value) {
   $store(promise, "value", value);
   settle(promise, FULFILLED);
@@ -2867,7 +2915,7 @@ function afterFinally(promise, next, result) {
     then === Promise.prototype.then &&
     (!__open || $is(result, "host") || (isPromise(result) && result.constructor === Promise));
   const awaited = !isPlain ? newPromise() : __open && !$is(result, "host") ? result : toPromise(result);
-  if (!isPlain) callThen(awaited, then, result);
+  if (!isPlain) callAwaitedThen(awaited, then, result);
   subscribe(awaited, () =>
     awaited.$$state === REJECTED ? rejectPromise(next, rejectionOf(awaited)) : follow(next, promise),
   );
@@ -3057,7 +3105,7 @@ class AsyncGenerator {
     if (!this.$$requests.length) return;
     let given;
     try {
-      given = toPromise($at(this.$$requests, 0).value);
+      given = toAwaited($at(this.$$requests, 0).value);
     } catch (error) {
       return this.$$fail(error);
     }
@@ -3102,7 +3150,7 @@ function liftedStep(iterator, method, closes, ...sent) {
       throw error;
     };
     try {
-      return $call(Promise.prototype.then, toPromise(value), value => ({ value, done: !!done }), abandon);
+      return $call(Promise.prototype.then, toAwaited(value), value => ({ value, done: !!done }), abandon);
     } catch (error) {
       return abandon(error);
     }

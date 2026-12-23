@@ -260,17 +260,19 @@ HOST["Intl.Segmenter"] = function Segmenter(locales, options) {
     : ($runtimeOnly(), engine("construct", this.constructor, Segmenter, locales, options));
 };
 class Segments {
-  #items;
-  #more;
+  #input;
+  #known;
   constructor(input) {
-    const items = (this.#items = newSegments());
-    this.#more = fillGraphemes(items, input);
+    this.#input = input;
   }
   containing(at) {
-    return segmentAt(this.#items, this.#more, at);
+    const { items, more } = (this.#known ??= knownSegments(this.#input));
+    return segmentAt(items, more, at);
   }
   [Symbol.iterator]() {
-    return this.#more ? new SegmentSteps(this.#items, this.#more) : this.#items.values();
+    const items = newSegments();
+    const more = fillGraphemes(items, textOnly(this.#input));
+    return more ? new SegmentSteps(items, more) : items.values();
   }
 }
 delete Segments.prototype.constructor;

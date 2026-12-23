@@ -508,7 +508,13 @@ implement(Array, {
   },
   from(source, f, self) {
     checkFrom("Array", source, f);
-    if ((this && this !== Array) || !$isRegular(source)) return listFrom($any(this), $any(source), $any(f), $any(self));
+    // The function may part the length of `arguments` from its elements.
+    if (
+      (this && this !== Array) ||
+      !$isRegular(source) ||
+      (f !== undefined && $is(source, "list") && !$is(source, "array"))
+    )
+      return listFrom($any(this), $any(source), $any(f), $any(self));
     return arrayFrom(source, self === undefined ? f : withReceiver(f, self));
   },
 });

@@ -3,6 +3,7 @@
 import { isHeld, isHeldOperand, isHeldWhileWaiting, needsHolds, needsLaterRead } from "./addresses";
 import { isMostlyStatic } from "./library";
 import { placeAt, Placer, places, START } from "./places";
+import { seesCoercion } from "./receivers";
 import type { Fn, Node, PrivateName, Scope, Var } from "./scope";
 import {
   afterSuper,
@@ -98,11 +99,6 @@ export function isOnlyPeekedAt(node: Node, anywhere = false) {
 export const isVariadic = (fn: Fn) =>
   !!implicitVar(fn, "arguments")?.refs.length || fn.node.params?.at(-1)?.type === "RestElement";
 export const usesThis = (fn: Fn) => !!implicitVar(fn, "this")?.refs.length;
-/** A constructor that starts by asking whether it was called with `new` has no use for the global object. */
-function coercesThis(fn: Fn) {
-  const first = fn.isSloppy && fn.parent && !fn.prelude && implicitVar(fn, "this")?.refs[0]?.node.parent;
-  return !!first && !(first.operator === "instanceof" && first.right.v);
-}
 function isSloppyFunction({ v, isCallee }: Node, lowering: Lowering) {
   const node: Node = v?.kind === "self" ? v.fn.node : v && lowering.keepsFunction(v) && v.value;
   return isCallee || (!!node && node.fn.isSloppy && /^Function/.test(node.type) && !node.async && !node.generator);
@@ -171,7 +167,7 @@ const spreadsIntoCall = (n: Node) =>
 const nestingOfSpreads = (n: Node): number =>
   children(n).reduce((most, c) => Math.max(most, nestingOfSpreads(c)), 0) + +!!spreadsIntoCall(n);
 const unbornKey = (fn: Fn) => `${HIDDEN}unborn${fn.id}`;
-/** Whether this `this` is in a closure that a derived constructor calls before `super()` or may make without it. One that it passes on would pay for the check. */
+/** Whether this `this` is in a closure that a derived constructor calls or passes on before `super()`, or may make without it. */
 function mayPrecedeSuper(use: Node) {
   const fn: Fn | undefined = use.v?.fn;
   if (!fn?.classNode?.superClass || fn.prelude) return false;
@@ -183,7 +179,7 @@ function mayPrecedeSuper(use: Node) {
   if (!closure) return false;
   const ready = afterSuper(fn.node.body);
   const mentions: Node[] = closure.parent.id?.v?.refs.map((r: Var["refs"][0]) => r.node) ?? [closure];
-  return ready === undefined || mentions.some(n => n.parent.callee === n && n.start < ready);
+  return ready === undefined || mentions.some(n => n !== closure.parent.id && n.start < ready);
 }
 /** Whether the body of a loop runs at most once. */
 function leavesAtOnce(body: Node) {
@@ -333,7 +329,8 @@ export class Lowering {
             ]),
       );
     }
-    if (coercesThis(fn)) this.coerceThis(given);
+    if (fn.isSloppy && fn.parent && !fn.prelude && implicitVar(fn, "this")?.refs.some(r => seesCoercion(r.node, fn)))
+      this.coerceThis(given);
     if (fn.shared || needsHolds(fn, this.addressings))
       this.#holds = { slots: new Map(), staying: new Map(), carried: new Map(), onlyIfRead: [] };
     if (fn.self) this.initialize(fn.self, this.self);
@@ -1478,7 +1475,7 @@ export class Lowering {
         this.if(this.helper("goesOn", this.isJob), () => (this.emit("mov", [plain], null, result), this.jump(done))),
       ),
     );
-    const promise = this.helper("toPromise", value);
+    const promise = this.helper("toAwaited", value);
     whereAllowed(() => this.if(this.helper("goesOnWith", this.isJob, promise), () => this.jump(settled)));
     this.#ifAwaited(() => {
       this.#makePromise();
@@ -1719,7 +1716,7 @@ export class Lowering {
     return this.snapshot.realm?.__mentions?.entersContext;
   }
   protected stepInContext(isDirect: Reg, given: Reg) {
-    const promise = this.helper("toPromise", given);
+    const promise = this.helper("toAwaited", given);
     this.helper("subscribe", promise, this.frame);
     this.suspend();
     this.helper("adoptContext", isDirect, promise);

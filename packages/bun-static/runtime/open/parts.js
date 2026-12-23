@@ -376,7 +376,7 @@ class AsyncGenerator {
     if (!this.$$promise) return;
     let given;
     try {
-      given = toPromise(this.$$given);
+      given = toAwaited(this.$$given);
     } catch (error) {
       return this.$$fail(error);
     }
@@ -624,7 +624,7 @@ const HELPERS = [
   source => ($is(source, "array") && iteratesPlainly(source) ? source : take(source)),
   taker => taker.$$next(),
   (value, frame) => {
-    const promise = toPromise(value);
+    const promise = toAwaited(value);
     return (subscribe(promise, frame), promise);
   },
   settledValue,

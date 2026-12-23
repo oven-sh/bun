@@ -393,6 +393,25 @@ class SegmentSteps extends Steps {
   }
 }
 tagged(SegmentSteps, "Segment String Iterator");
+// The program may change what it gets. So each iterator has a list of its own, and `containing` gives copies from another.
+function knownSegments(input) {
+  const items = newSegments();
+  return { items, more: fillGraphemes(items, textOnly(input)) };
+}
+class Segments {
+  constructor(input) {
+    this.$$input = input;
+    this.$$known = undefined;
+  }
+  containing(at) {
+    const { items, more } = (this.$$known ??= knownSegments(this.$$input));
+    return segmentAt(items, more, at);
+  }
+  [Symbol.iterator]() {
+    const items = newSegments();
+    return new SegmentSteps(items, fillGraphemes(items, this.$$input));
+  }
+}
 const segmentsGraphemes = (locales, options) =>
   (locales === undefined || isAmerican(locales)) &&
   (options === undefined ||
@@ -403,12 +422,7 @@ HOST["Intl.Segmenter"] = function Segmenter(locales, options) {
 };
 HOST["Intl.Segmenter.prototype"] = {
   segment(given) {
-    const segments = ($runtimeOnly(), newSegments());
-    const more = fillGraphemes(segments, `${given}`);
-    return {
-      [Symbol.iterator]: () => new SegmentSteps(segments, more),
-      containing: at => segmentAt(segments, more, at),
-    };
+    return ($runtimeOnly(), new Segments(`${given}`));
   },
   resolvedOptions: () => $unsupported(OTHER_SEGMENTS),
 };

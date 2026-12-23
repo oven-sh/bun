@@ -12,6 +12,7 @@ Module open/webassembly.js wasm.js
 PATH open/parts.js spelled/resources.js
 Promise open/library.js prelude.js
 RuntimeError open/webassembly.js wasm.js
+Segments open/node.js text.js
 SetSteps open/iterators.js prelude.js
 TYPE_NAMES open/parts.js open/webassembly.js
 WeakMap library.js open/parts.js
@@ -113,6 +114,7 @@ isOnlySealed open/host.js open/parts.js
 isOrdinaryData open/objects.js process.js
 isPinned host.js open/host.js
 isPlainPattern open/patterns.js spelled/data.js
+isPlainPromise open/library.js prelude.js
 isPolluted files.js open/host.js
 isRealError host.js open/host.js
 isRegExp open/patterns.js regexp.js
@@ -253,6 +255,7 @@ takeMirrored open/host.js open/system.js
 tasks open/parts.js open/system.js
 textOf prelude.js spelled/blobs.js
 textOfAllFunctions open/host.js open/parts.js
+toAwaited open/library.js prelude.js
 toObject open/objects.js prelude.js
 toPromise open/library.js prelude.js
 tokenLimit open/system.js spelled/codecs.js

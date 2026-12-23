@@ -851,17 +851,17 @@ function lastMatch(pattern, s) {
   "use shared";
   // Many may be kept, and a closed program gives less room to a list that starts with an element.
   const match = __open ? addCaptures([], pattern, s, 0) : addCaptures(startMatch(pattern, s), pattern, s, 1);
-  match.index = $c_re_capture(0);
-  match.input = s;
-  match.groups = pattern.names && namedCaptures(pattern.names, s);
+  $define(match, "index", $c_re_capture(0));
+  $define(match, "input", s);
+  $define(match, "groups", pattern.names && namedCaptures(pattern.names, s));
   if (!__open) $c_reflect_trim(match);
   if (!__mentions.indices || !hasFlag(pattern, "d")) return match;
-  const indices = match.map((text, n) =>
-    text === undefined ? text : [$c_re_capture(2 * n), $c_re_capture(2 * n + 1)],
-  );
-  indices.groups = pattern.names && Object.create(null);
+  const indices = [];
+  for (let n = 0; n < match.length; n++)
+    $push(indices, $c_re_capture(2 * n + 1) < 0 ? undefined : [$c_re_capture(2 * n), $c_re_capture(2 * n + 1)]);
+  $define(indices, "groups", pattern.names && Object.create(null));
   if (pattern.names) forEachName(pattern.names, (name, n) => (indices.groups[name] ??= indices[n]));
-  match.indices = indices;
+  $define(match, "indices", indices);
   return match;
 }
 /** Where the next search starts. */

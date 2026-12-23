@@ -145,7 +145,7 @@ const resolveCall = (promise, value) => void resolvePromise(promise, value);
 const rejectCall = (promise, error) => void rejectPromise(promise, error);
 /** In parts, there are instructions for these two. */
 function resumeAfter(value, frame) {
-  const promise = toPromise(value);
+  const promise = toAwaited(value);
   subscribe(promise, frame);
   return promise;
 }

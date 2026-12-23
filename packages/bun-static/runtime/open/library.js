@@ -248,6 +248,21 @@ function toPromise(given) {
   const promise = newPromise();
   return (resolvePromise(promise, value), promise);
 }
+function toAwaited(given) {
+  const value = ownPromise(given);
+  if (isPromise(value) && value.constructor === Promise) return value;
+  const promise = newPromise();
+  return (resolveAwaitedOfAny(promise, value), promise);
+}
+function resolveAwaitedOfAny(promise, value) {
+  "use shared";
+  resolveAwaited(promise, value);
+}
+const isPlainPromise = (value, then) =>
+  then === Promise.prototype.then &&
+  isPromise(value) &&
+  $prototypeOf(value) === Promise.prototype &&
+  !$hasOwn(value, "constructor");
 function newPromise() {
   "use shared";
   return $c_dyn_like(Promise.prototype, NEW_PROMISE);
@@ -292,13 +307,7 @@ function resolvePromise(promise, given) {
   }
   const method = then;
   if (typeof method !== "function") fulfill(promise, value);
-  else if (
-    method === Promise.prototype.then &&
-    isPromise(value) &&
-    $prototypeOf(value) === Promise.prototype &&
-    !$hasOwn(value, "constructor")
-  )
-    $push(jobs, () => subscribe(value, () => follow(promise, value)));
+  else if (isPlainPromise(value, method)) $push(jobs, () => subscribe(value, () => follow(promise, value)));
   else
     $push(
       jobs,

@@ -508,11 +508,13 @@ class Segments {
       const middle = (low + high + 1) >> 1;
       list[middle].index > at ? (high = middle - 1) : (low = middle);
     }
-    return list[low];
+    return { ...list[low] };
   }
+  /** The program may change what it gets, so each iterator has a list of its own. */
   [Symbol.iterator]() {
-    const items = this.#cover(0);
-    return this.#end < this.#input.length ? $prelude.segmentSteps(items, () => this.#cover(this.#end)) : items.values();
+    const own = new Segments(this.#input, this.#isWords);
+    const items = own.#cover(0);
+    return own.#end < own.#input.length ? $prelude.segmentSteps(items, () => own.#cover(own.#end)) : items.values();
   }
 }
 delete Segments.prototype.constructor;

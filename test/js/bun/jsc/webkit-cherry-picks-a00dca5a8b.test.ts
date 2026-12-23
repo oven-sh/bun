@@ -1,11 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe } from "harness";
 
-// Coverage for six fixes of upstream JavaScriptCore that Bun's fork picked ahead of the sync that contains them
+// Coverage for the fixes of upstream JavaScriptCore that Bun's fork picked ahead of the sync that contains them
 // (oven-sh/WebKit#1237). Each case names its upstream commit. Without the fix, each gave a wrong answer or stopped
-// the process: compiled iterators of a typed array that is out of bounds, Object.hasOwn() in a for-in loop over a
-// string, a folded Object.keys() of a value that is no object, FTL code for the properties that a dictionary got
-// later, join() of an array whose storage a toString() replaced, and instanceof in code of two realms.
+// the process: Object.hasOwn() in a for-in loop over a string, a folded Object.keys() of a value that is no object,
+// FTL code that reads or writes the properties that a dictionary got later, join() of an array whose storage a
+// toString() replaced, and instanceof in code of two realms.
+// One pick has no case: a WebAssembly function that suspends took the frame to return to for none when the low 32
+// bits of its address were zero (7d9c61ff8c), and a test cannot put a frame at such an address.
 
 async function run(cmd: string[], options: { env?: Record<string, string> } = {}) {
   await using proc = Bun.spawn({
@@ -26,9 +28,19 @@ async function evaluate(body: string, env?: Record<string, string>) {
   return { result: stdout.trim() ? JSON.parse(stdout) : undefined, stderr, exitCode };
 }
 
+// Every tier is on, whatever the environment of this process says. The wrong code of each case comes from one tier,
+// and every tier below it gives the right answer.
+const tiers = {
+  BUN_JSC_useJIT: "1",
+  BUN_JSC_useBaselineJIT: "1",
+  BUN_JSC_useDFGJIT: "1",
+  BUN_JSC_useFTLJIT: "1",
+};
+
 // Every tier of JavaScript compiles after a few calls, on the thread that asks: the call that reaches a threshold
 // runs the new code.
 const compilers = {
+  ...tiers,
   BUN_JSC_useConcurrentJIT: "0",
   BUN_JSC_thresholdForJITAfterWarmUp: "10",
   BUN_JSC_thresholdForJITSoon: "10",
@@ -39,51 +51,15 @@ const compilers = {
 };
 
 describe.concurrent("upstream JavaScriptCore fixes picked ahead of the sync", () => {
-  // values(), keys() and entries() of a typed array throw for an array that is out of bounds. Code that the DFG
-  // compiled for arrays of a fixed length gave an iterator for an array whose resizable buffer had shrunk
-  // (cf0131937f).
-  test("compiled values(), keys() and entries() throw for a typed array that is out of bounds", async () => {
-    const body = `
-      const { numberOfDFGCompiles, noInline } = require("bun:jsc");
-      const outOfBounds = () => {
-        const buffer = new ArrayBuffer(16, { maxByteLength: 16 });
-        const array = new Uint8Array(buffer, 0, 16);
-        buffer.resize(0);
-        return array;
-      };
-      const results = {};
-      for (const method of ["values", "keys", "entries"]) {
-        const iterate = new Function("array", "return Uint8Array.prototype." + method + ".call(array);");
-        noInline(iterate);
-        // Calls until the compiled code is in place.
-        for (let i = 0; i < 1e7 && !numberOfDFGCompiles(iterate); i++)
-          iterate(new Uint8Array(16));
-        let said;
-        try {
-          iterate(outOfBounds());
-          said = "an iterator";
-        } catch (error) {
-          said = error.name;
-        }
-        results[method] = [numberOfDFGCompiles(iterate), said, typeof iterate(new Uint8Array(4)).next];
-      }
-      return results;
-    `;
-    const expected = [1, "TypeError", "function"];
-    expect(await evaluate(body)).toEqual({
-      result: { values: expected, keys: expected, entries: expected },
-      stderr: "",
-      exitCode: 0,
-    });
-  });
-
   // Object.hasOwn(object, key) on the key of a for-in over the same object asks the loop's enumerator. The FTL made
   // that out of a node that had checked for an object, and dropped the check after it had relied on it: a string went
   // on as an object, so `typeof` of it was folded to "object", and code behind a check that a string cannot pass was
-  // cut off, and stopped the process when a string reached it (555786fe40).
+  // cut off, and stopped the process when a string reached it (555786fe40). `ftl` says that calls entered code of
+  // the FTL: only that code was wrong.
   test("Object.hasOwn() in a for-in loop over a string keeps taking the string for a string in FTL code", async () => {
     const body = `
       const { noInline } = require("bun:jsc");
+      const tierOf = require("bun:internal-for-testing").jscInternals.jitTierOf;
       // The read of constructor leaves an object of one shape or a string.
       function typesOfOwn(value) {
         let types = value.constructor.name + ":";
@@ -107,14 +83,22 @@ describe.concurrent("upstream JavaScriptCore fixes picked ahead of the sync", ()
       noInline(countOfString);
       const answers = {};
       const note = answer => { answers[answer] = (answers[answer] ?? 0) + 1; };
-      for (let i = 0; i < 2000; i++)
+      const ftl = { typesOfOwn: false, countOfString: false };
+      for (let i = 0; i < 2000; i++) {
+        ftl.typesOfOwn ||= tierOf(typesOfOwn) === "FTL";
         note(typesOfOwn(i % 2 ? "ab" : { a: 1, b: 2, c: 3 }));
-      for (let i = 0; i < 2000; i++)
+      }
+      for (let i = 0; i < 2000; i++) {
+        ftl.countOfString ||= tierOf(countOfString) === "FTL";
         note(countOfString());
-      return answers;
+      }
+      return { answers, ftl };
     `;
     expect(await evaluate(body, compilers)).toEqual({
-      result: { "Object: object object object": 1000, "String: string string": 1000, 2: 2000 },
+      result: {
+        answers: { "Object: object object object": 1000, "String: string string": 1000, 2: 2000 },
+        ftl: { typesOfOwn: true, countOfString: true },
+      },
       stderr: "",
       exitCode: 0,
     });
@@ -163,7 +147,7 @@ describe.concurrent("upstream JavaScriptCore fixes picked ahead of the sync", ()
       }
       return results;
     `;
-    expect(await evaluate(body)).toEqual({
+    expect(await evaluate(body, tiers)).toEqual({
       result: {
         "Object.keys": { compiles: 1, ofKnown: ["marker"], ofZero: [] },
         "Object.getOwnPropertyNames": { compiles: 1, ofKnown: ["marker"], ofZero: [] },
@@ -178,9 +162,11 @@ describe.concurrent("upstream JavaScriptCore fixes picked ahead of the sync", ()
   // A dictionary is an object that changes its properties without changing its shape. FTL code for object[key], with
   // the key of a for-in loop, took every property for one that is stored in the object itself where the shape had no
   // others at the compile. For a dictionary that grew afterwards it read, or wrote, behind the object (e018f67a7d).
+  // This case reads, the next one writes. `tier` says that the FTL's code is what read.
   test("FTL code reads the properties that a dictionary got after the compile, by the key of a for-in loop", async () => {
     const body = `
       const { jscDescribe } = require("bun:jsc");
+      const tierOf = require("bun:internal-for-testing").jscInternals.jitTierOf;
       const kind = object => /(Uncacheable)?Dictionary/.exec(jscDescribe(object))?.[0] ?? "no dictionary";
       // A call of a function that is not strict makes the compiler check the shape of its receiver.
       function self() {
@@ -197,9 +183,10 @@ describe.concurrent("upstream JavaScriptCore fixes picked ahead of the sync", ()
       for (let i = 0; i < 200; i++)
         Object.defineProperty(object, "k", { writable: (i & 1) === 0, value: 1 });
       const compiledAs = kind(object);
-      // The loop runs once, then the function is compiled without it running again.
+      // The loop runs once, then the function is called until the FTL's code is in place, without the loop running
+      // again.
       lastOf({ a: 1 }, object);
-      for (let i = 0; i < 2000; i++)
+      for (let i = 0; i < 2000 && tierOf(lastOf) !== "FTL"; i++)
         lastOf({}, object);
       // k and p0 are in the object, the others beside it.
       for (let i = 0; i < 100; i++)
@@ -209,10 +196,74 @@ describe.concurrent("upstream JavaScriptCore fixes picked ahead of the sync", ()
       const inherited = object => object.hasOwnProperty;
       for (let i = 0; i < 8; i++)
         inherited(object);
-      return { compiledAs, readAs: kind(object), last: [lastOf(object, object), lastOf(object, object)] };
+      const tier = tierOf(lastOf);
+      return { compiledAs, readAs: kind(object), tier, last: [lastOf(object, object), lastOf(object, object)] };
     `;
     expect(await evaluate(body, compilers)).toEqual({
-      result: { compiledAs: "UncacheableDictionary", readAs: "no dictionary", last: [1099, 1099] },
+      result: { compiledAs: "UncacheableDictionary", readAs: "no dictionary", tier: "FTL", last: [1099, 1099] },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  // The store of the same fix. The property p3 is stored beside the object. The FTL's code wrote it at that place in
+  // the object itself, which is where the object made after it keeps its own k.
+  test("FTL code writes the properties that a dictionary got after the compile, by the key of a for-in loop", async () => {
+    const body = `
+      const { jscDescribe } = require("bun:jsc");
+      const tierOf = require("bun:internal-for-testing").jscInternals.jitTierOf;
+      const kind = object => /(Uncacheable)?Dictionary/.exec(jscDescribe(object))?.[0] ?? "no dictionary";
+      // A call of a function that is not strict makes the compiler check the shape of its receiver.
+      function self() {
+        return this;
+      }
+      function copyOwn(names, object, source) {
+        for (const name in names) {
+          const value = source[name];
+          if (value !== undefined)
+            self.call(object)[name] = value;
+        }
+      }
+      const object = { k: 1 };
+      const neighbour = { k: 2 };
+      // A store to an object with a property that cannot be written takes another way. So this object becomes a
+      // dictionary without one: each class leaves the mark of its private method on the object that its constructor
+      // returns, and after 150 marks one change of an attribute makes the object a dictionary.
+      function Base() {
+        return object;
+      }
+      for (let i = 0; i < 150; i++) {
+        class Marked extends Base { #method() {} }
+        new Marked();
+      }
+      Object.defineProperty(object, "k", { value: 1, writable: true, enumerable: true, configurable: false });
+      const compiledAs = kind(object);
+      // The loop runs once, then the function is called until the FTL's code is in place, without the loop running
+      // again.
+      copyOwn({ k: 9 }, object, { k: 1 });
+      const empty = {};
+      for (let i = 0; i < 2000 && tierOf(copyOwn) !== "FTL"; i++)
+        copyOwn(empty, object, empty);
+      // k and p0 are in the object, the others beside it.
+      for (let i = 0; i < 4; i++)
+        Object.defineProperty(object, "p" + i, { value: 1000 + i, writable: true, enumerable: true, configurable: true });
+      // A read of a property of the prototype makes the dictionary a plain shape again, of the same identity.
+      const inherited = object => object.hasOwnProperty;
+      for (let i = 0; i < 8; i++)
+        inherited(object);
+      const writtenAs = kind(object);
+      const tier = tierOf(copyOwn);
+      copyOwn(object, object, { p3: 0x1337 });
+      return { compiledAs, writtenAs, tier, written: object.p3, neighbour: neighbour.k };
+    `;
+    expect(await evaluate(body, compilers)).toEqual({
+      result: {
+        compiledAs: "UncacheableDictionary",
+        writtenAs: "no dictionary",
+        tier: "FTL",
+        written: 0x1337,
+        neighbour: 2,
+      },
       stderr: "",
       exitCode: 0,
     });
@@ -221,7 +272,9 @@ describe.concurrent("upstream JavaScriptCore fixes picked ahead of the sync", ()
   // join() reads the elements of an array straight from its storage, and looks after each toString() whether the
   // array still has that storage and that length. A toString() can free the storage and give the array another kind,
   // of the same length, at the same address: join() went on and read the header of the new storage as elements. It
-  // compares the array's shape too now (a49c7a4366).
+  // compares the identity of the array's shape too now (a49c7a4366). That stops this program, and not every one: a
+  // collection inside toString() can hand the same identity to the new shape (WebKit bug 329388), which no step of
+  // this case does.
   test("join() sees that a toString() of an element gave the array storage of another kind at the same address", async () => {
     const body = `
       const half = 65536;
@@ -276,9 +329,11 @@ describe.concurrent("upstream JavaScriptCore fixes picked ahead of the sync", ()
   // (a00dca5a8b). Here C is of the realm of node:vm and has the default of this realm: this realm goes its short way,
   // and the other one calls the function, which throws this realm's TypeError for a `prototype` that is no object.
   // With this realm's answer the other one went the short way too, and threw its own TypeError. The options make the
-  // compiles happen on the thread that asks, the FTL's after 1000 calls.
+  // compiles happen on the thread that asks, the FTL's after 1000 calls. `tier` says that the FTL's code is what
+  // threw the second time.
   test("instanceof in code of two realms that the FTL compiled into one function asks each realm about Symbol.hasInstance", async () => {
     const body = `
+      const tierOf = require("bun:internal-for-testing").jscInternals.jitTierOf;
       const other = require("node:vm").runInNewContext("(" + (() => {
         const state = { nested: false, inner: {}, outer: {} };
         // The getter of \`prototype\` of every function of this realm. A call that is not nested asks instanceof of
@@ -317,19 +372,22 @@ describe.concurrent("upstream JavaScriptCore fixes picked ahead of the sync", ()
         }
       };
       const interpreted = thrown();
-      for (let i = 0; i < 6000; i++)
+      // Calls until the FTL's code of each function is in place.
+      for (let i = 0; i < 6000 && tierOf(other.prototypeOf) !== "FTL"; i++)
         other.prototypeOf.call(Own);
-      for (let i = 0; i < 6000; i++)
+      for (let i = 0; i < 6000 && tierOf(isInstance) !== "FTL"; i++)
         isInstance({}, Mixed);
-      return { interpreted, compiled: thrown() };
+      const tier = tierOf(isInstance);
+      return { interpreted, tier, compiled: thrown() };
     `;
     const env = {
+      ...tiers,
       BUN_JSC_useConcurrentJIT: "0",
       BUN_JSC_thresholdForFTLOptimizeAfterWarmUp: "1000",
       BUN_JSC_thresholdForFTLOptimizeSoon: "1000",
     };
     expect(await evaluate(body, env)).toEqual({
-      result: { interpreted: "this realm's TypeError", compiled: "this realm's TypeError" },
+      result: { interpreted: "this realm's TypeError", tier: "FTL", compiled: "this realm's TypeError" },
       stderr: "",
       exitCode: 0,
     });

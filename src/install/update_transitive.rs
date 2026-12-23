@@ -17,7 +17,7 @@ use crate::npm::PackageManifest;
 use crate::package_manager::Options::LogLevel;
 use crate::package_manager_real::populate_manifest_cache::{self, Packages};
 use crate::package_manager_real::{
-    PackageUpdateInfo, WorkspacePackageJSONCache, enqueue_dependency_with_main,
+    ManifestFailure, PackageUpdateInfo, WorkspacePackageJSONCache, enqueue_dependency_with_main,
 };
 use crate::update_scope::UpdateScope;
 use crate::{
@@ -951,9 +951,8 @@ fn warn_unchecked(
         let mut used = DynamicBitSet::init_empty(msgs.len()).unwrap_or_oom();
         for (name, version) in unchecked {
             let id = crate::package_manager_task::Id::for_manifest(name);
-            let reason = manager.manifest_failures.get(&id).and_then(|failure| {
-                (msgs.iter().enumerate().skip(msgs_before))
-                    .find(|(_, msg)| msg.kind == bun_ast::Kind::Warn && failure.is_logged_as(msg))
+            let reason = msgs.iter().enumerate().skip(msgs_before).find(|(_, msg)| {
+                msg.kind == bun_ast::Kind::Warn && ManifestFailure::is_logged_as(id, msg)
             });
             if let Some((i, _)) = reason {
                 used.set(i);

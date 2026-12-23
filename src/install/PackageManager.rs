@@ -367,9 +367,10 @@ impl ManifestFailure {
         }
     }
 
-    /// Whether `msg` is the log's copy of the line that says how the request ended.
-    pub(crate) fn is_logged_as(&self, msg: &bun_ast::Msg) -> bool {
-        (self.msgs.last()).is_some_and(|last| last.data.text == msg.data.text)
+    /// Whether `msg` is the line that says how the request `id` ended.
+    pub(crate) fn is_logged_as(id: Task::Id, msg: &bun_ast::Msg) -> bool {
+        use bun_ast::{InstallIssue::ManifestFailure, Metadata::Install};
+        matches!(msg.metadata, Install(ManifestFailure { task_id }) if task_id == id.get())
     }
 }
 

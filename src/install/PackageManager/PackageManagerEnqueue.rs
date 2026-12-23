@@ -2518,7 +2518,7 @@ fn report_manifest_failure(
     let mut msgs: Vec<bun_ast::Msg> = failure.msgs.iter().map(bun_ast::Msg::clone).collect();
 
     if after != Report::Held {
-        if after != before && !(before == Report::Warned && this.raise_copies_to_errors(&msgs)) {
+        if after != before && !(before == Report::Warned && this.raise_copies_to_errors(task_id)) {
             this.log_copies(&msgs, kind);
         }
     } else if let Some(held) = &mut this.held_messages {
@@ -4488,16 +4488,16 @@ impl PackageManager {
         msgs
     }
 
-    /// Turns the copies of `msgs` that `log_copies` logged as warnings into errors, so that the
-    /// failure is printed once. Returns false if the log no longer has them.
+    /// Turns what `log_copies` logged as a warning for the request `id` into an error, so that the
+    /// failure is printed once. Returns false if the log no longer has it.
     #[cold]
-    fn raise_copies_to_errors(&mut self, msgs: &[bun_ast::Msg]) -> bool {
+    fn raise_copies_to_errors(&mut self, id: Task::Id) -> bool {
         let log = self.log;
         let mut raised = false;
         log.msgs.with_taken(|all| {
             for logged in all {
                 if logged.kind == bun_ast::Kind::Warn
-                    && msgs.iter().any(|msg| msg.data.text == logged.data.text)
+                    && package_manager_real::ManifestFailure::is_logged_as(id, logged)
                 {
                     logged.kind = bun_ast::Kind::Err;
                     log.warnings.update(|n| n - 1);

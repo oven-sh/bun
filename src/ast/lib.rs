@@ -1027,8 +1027,15 @@ pub enum Metadata {
         code: u32,
         kind: TypeScriptKind,
     },
+    Install(InstallIssue),
+}
+
+#[derive(Copy, Clone)]
+pub enum InstallIssue {
     /// In the package.json of a workspace.
     IgnoredPatchedDependencies,
+    /// How the request for a manifest ended.
+    ManifestFailure { task_id: u64 },
 }
 
 /// How TypeScript reports an error, which decides what suppresses it.

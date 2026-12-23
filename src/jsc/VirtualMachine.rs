@@ -3306,9 +3306,7 @@ pub fn process_fetch_log(
         match msg.metadata {
             bun_ast::Metadata::Build
             | bun_ast::Metadata::TypeScript { .. }
-            | bun_ast::Metadata::IgnoredPatchedDependencies => {
-                BuildMessage::create(global_this, msg)
-            }
+            | bun_ast::Metadata::Install(_) => BuildMessage::create(global_this, msg),
             bun_ast::Metadata::Resolve(_) => {
                 ResolveMessage::create(global_this, &msg, referrer_utf8.slice())
             }

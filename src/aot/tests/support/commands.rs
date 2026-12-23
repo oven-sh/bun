@@ -115,7 +115,7 @@ fn create_command_result(log: &Log, statistics: &Statistics) -> CommandResult {
         .map(|message| {
             let name = match message.metadata {
                 Metadata::TypeScript { code, .. } => DiagnosticName::FrontEnd(code),
-                Metadata::Build | Metadata::IgnoredPatchedDependencies => DiagnosticName::Build,
+                Metadata::Build | Metadata::Install(_) => DiagnosticName::Build,
                 Metadata::Resolve(_) => DiagnosticName::Resolve,
             };
             let text = String::from_utf8_lossy(&message.data.text).into_owned();

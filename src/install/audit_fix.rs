@@ -17,7 +17,7 @@ use crate::lockfile::package::PackageColumns as _;
 use crate::npm::{FindResult, PackageManifest};
 use crate::package_manager::Options::{Do, Enable, LogLevel};
 use crate::package_manager_real::populate_manifest_cache::{self, Packages};
-use crate::package_manager_real::{ManifestError, enqueue_dependency_with_main};
+use crate::package_manager_real::{ManifestError, ManifestFailure, enqueue_dependency_with_main};
 use crate::package_manager_task as Task;
 use crate::update_transitive::{pretty_update_row, row_glyphs};
 use crate::{
@@ -398,8 +398,10 @@ fn take_manifest_error(
     manager: &PackageManager,
     name: &[u8],
 ) -> Option<(ManifestError, bun_ast::Msg)> {
-    let failure = (manager.manifest_failures).get(&Task::Id::for_manifest(name))?;
-    (manager.log.msgs).with_taken(|msgs| msgs.retain(|msg| !failure.is_logged_as(msg)));
+    let id = Task::Id::for_manifest(name);
+    let failure = manager.manifest_failures.get(&id)?;
+    (manager.log.msgs)
+        .with_taken(|msgs| msgs.retain(|msg| !ManifestFailure::is_logged_as(id, msg)));
     failure.error.zip(failure.msgs.last().cloned())
 }
 

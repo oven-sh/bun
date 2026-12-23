@@ -1696,6 +1696,13 @@ fn leave_failure_to_dependencies(
     log_mark: usize,
     failure: ManifestFailure,
 ) -> crate::Result<bool> {
+    manager.log.msgs.with_taken(|all| {
+        if let Some(last) = all[log_mark..].last_mut() {
+            let task_id = task_id.get();
+            last.metadata =
+                bun_ast::Metadata::Install(bun_ast::InstallIssue::ManifestFailure { task_id });
+        }
+    });
     let Some(waiting) = manager.task_queue.get_mut(&task_id).map(core::mem::take) else {
         let reported = ManifestFailure {
             msgs: (manager.log.msgs).with_taken(|all| all[log_mark..].to_vec()),

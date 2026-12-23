@@ -38,7 +38,7 @@ fn kinds_and_texts(log: &Log) -> Vec<(Kind, String)> {
 fn code_of(message: &Msg) -> u32 {
     match message.metadata {
         Metadata::TypeScript { code, .. } => code,
-        Metadata::Build | Metadata::Resolve(_) | Metadata::IgnoredPatchedDependencies => 0,
+        Metadata::Build | Metadata::Resolve(_) | Metadata::Install(_) => 0,
     }
 }
 

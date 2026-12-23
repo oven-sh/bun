@@ -148,7 +148,7 @@ fn write_message(w: &mut Vec<u8>, msg: &Msg) {
     w.extend_from_slice(b"],\"on\":{\"resolve\":");
     let specifier: &[u8] = match &msg.metadata {
         Metadata::Resolve(resolve) => resolve.specifier.slice(&msg.data.text),
-        Metadata::Build | Metadata::TypeScript { .. } | Metadata::IgnoredPatchedDependencies => b"",
+        Metadata::Build | Metadata::TypeScript { .. } | Metadata::Install(_) => b"",
     };
     push_json_string(w, specifier);
     w.push_fmt(format_args!(",\"build\":{}}}}}", specifier.is_empty()));

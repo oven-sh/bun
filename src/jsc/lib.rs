@@ -1353,9 +1353,7 @@ fn msg_to_js(msg: &bun_ast::Msg, global: &JSGlobalObject) -> JSValue {
     match msg.metadata {
         bun_ast::Metadata::Build
         | bun_ast::Metadata::TypeScript { .. }
-        | bun_ast::Metadata::IgnoredPatchedDependencies => {
-            BuildMessage::create(global, msg.clone())
-        }
+        | bun_ast::Metadata::Install(_) => BuildMessage::create(global, msg.clone()),
         bun_ast::Metadata::Resolve(_) => ResolveMessage::create(global, msg, b""),
     }
 }

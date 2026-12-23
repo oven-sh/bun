@@ -754,7 +754,7 @@ function awaitsImmediate() {
 const mayFireTimeout = () => hasDueTimeout() && !(immediates.length && awaitsImmediate());
 function runTasks() {
   "use shared";
-  ((openTaskBegan = timerCount), beginTask());
+  ((hasPosted = false), (openTaskBegan = timerCount), beginTask());
   // As in Bun, a rejection counts as unhandled only after all that has finished with it, here or on a thread.
   for (let batches = 2; batches > 0 && tasks.length; batches--) {
     for (let n = tasks.length; n > 0 && !engineLeads; n -= 3) (runTask(), finishTurn());
@@ -865,7 +865,8 @@ let hasPutOffPoll = false;
  */
 function runTimers() {
   "use shared";
-  if (hasPosted && !engineLeads) ((hasPosted = false), runTasks());
+  const beginsWithTasks = hasPosted && !engineLeads;
+  if (beginsWithTasks) runTasks();
   if (engineLeads) return leaveRest(Rest.POLL);
   hasBegunImmediates = true;
   const hadImmediates = immediates.length > 0;
@@ -873,8 +874,9 @@ function runTimers() {
   if (hadImmediates) SYSTEM_HOOKS.takeInput?.();
   if (hasMail) SYSTEM_HOOKS.mail.endYield();
   // No other immediate may overtake the poll along with those of the tasks.
-  if (tasks.length && (immediates.length || hasPutOffPoll)) hasPosted = true;
-  const hadTasks = tasks.length > 0 && !immediates.length && !hasPutOffPoll && !engineLeads && !isEnding();
+  const pollsFirst = immediates.length > 0 || hasPutOffPoll || (beginsWithTasks && hadImmediates);
+  if (tasks.length && pollsFirst) hasPosted = true;
+  const hadTasks = tasks.length > 0 && !pollsFirst && !engineLeads && !isEnding();
   if (hadTasks) runTasks();
   if (hadTasks && (engineLeads || !isBusy())) SYSTEM_HOOKS.takeInput?.();
   if (engineLeads) return leaveRest(Rest.POLL);
@@ -918,7 +920,7 @@ function finishTimeouts() {
 }
 const finishLoopTurn = () => void (runTimers() && (rest(), finishTurn()));
 /** Otherwise each event gets a turn of its own, for the tasks that it leaves. */
-const needsWholeBatch = () => !engineLeads && (hasMail || rejections.length > 0 || !isBusy());
+const needsWholeBatch = () => !engineLeads && (hasMail || hasPosted || rejections.length > 0 || !isBusy());
 let holds = 0;
 let eventSources = 0;
 /** From the first "beforeExit" on, only what is referenced counts, and an uncaught exception ends the process at once. */
@@ -1000,7 +1002,9 @@ function drainJobs() {
 }
 /** Waking the engine is slow, so that serves all that one wait has found. */
 function pollForEngine() {
-  if ((hasPutOffPoll = !hasPutOffPoll && immediates.length > standIns && isWaitingTimer(immediateOfTasks))) return;
+  // In a chain of tasks, it would only come between the next one and its immediates.
+  hasPutOffPoll = !hasPutOffPoll && !tasks.length && immediates.length > standIns && isWaitingTimer(immediateOfTasks);
+  if (hasPutOffPoll) return;
   let hasEvent = false;
   runReporting(() => (hasEvent = !!SYSTEM_HOOKS.poll(0)));
   while (hasEvent && (finishEngineTurn(), finishEngineTask(), !tasks.length))

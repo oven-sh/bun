@@ -35,7 +35,7 @@ function exitAfterReport() {
 const cases = {
   "the report of a fetch that is aborted"() {
     const controller = new AbortController();
-    const server = createServer(socket => (socket.unref(), setTimeout(() => controller.abort(), 5))).unref();
+    const server = createServer(socket => (socket.unref(), setTimeout(() => controller.abort(), 30))).unref();
     server.listen(0, "127.0.0.1", () => void fetch(`http://127.0.0.1:${server.address().port}`, controller));
     (exitAfterReport(), sleep());
   },
@@ -51,6 +51,19 @@ const cases = {
       if (((inRow = 0), ++calls === 30)) (clearInterval(interval), log(most < 40));
     }, 1);
     repeat();
+  },
+  async "input beside tasks that each leave an immediate"() {
+    const server = createServer().listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const client = connect(server.address().port, "127.0.0.1").setNoDelay();
+    const [[socket]] = await Promise.all([once(server, "connection"), once(client, "connect")]);
+    let [rounds, reads] = [0, 0];
+    socket.on("data", () => reads++);
+    while (rounds++ < 200) {
+      await new Promise(resolve => stat(".", resolve));
+      (client.write("a"), setImmediate(spin));
+    }
+    (log(reads > 150), client.destroy(), socket.destroy(), server.close());
   },
   async "each finalizer is queued once"() {
     const registry = new FinalizationRegistry(() => {});

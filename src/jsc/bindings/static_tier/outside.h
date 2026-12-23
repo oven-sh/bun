@@ -138,6 +138,7 @@ struct Outside {
     u64 most = size > RUN / 16 ? size : RUN, start = zeroed && size > 32 << 20 ? 0 : dirty.take(size, most);
     if ((is_run_clean = !start)) {
       if (dirty.bytes > state.outside_bytes / 32 + (2 << 20)) purge();
+      if ((fresh_bytes += most) > FIRST_CHECK) check_memory(most);
       start = clean.take(size, most) ?: grow(size) ? clean.take(size, most) : 0;
     }
     return start && (run = { start, start + size }, true);

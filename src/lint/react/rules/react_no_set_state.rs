@@ -78,9 +78,12 @@ impl Rule for NoSetState {
         let mut lists: Vec<Vec<Span>> = Vec::new();
         while let Some(event) = queue.pop_until(At::END) {
             components.advance(event.at);
-            let component = components.get_parent_component(event.node).and_then(|it| components.get(it));
+            let component = components.get_parent_component_of_this(event.node).and_then(|it| components.get(it));
             let known = component.and_then(|id| set_state_usages.get(&id).copied());
-            let assigned_to = components.set(event.node);
+            let assigned_to = match component {
+                Some(_) => components.set(event.node),
+                None => components.set_of_this(event.node),
+            };
             if known.is_none() && assigned_to.is_none() {
                 continue;
             }

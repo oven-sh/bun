@@ -76,6 +76,25 @@ export function loadMarkdown() {
 }
 ```
 
+An `exports` or a `require` that the file declares isn't the one of CommonJS:
+
+{/* good */}
+```js
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+
+export const version = require("./package.json").version;
+
+export function names(exports) {
+  const found = [];
+  for (const name of exports.names) found.push(name);
+  return found;
+}
+```
+
+With an ESLint config file both are reported, as in `eslint-plugin-import`, which doesn't look for a declaration of `require` and only looks for `exports` in the innermost scope.
+
 ## Options
 
 | Option | Default | What it does |

@@ -52,3 +52,29 @@ class Welcome extends React.Component {
   }
 }
 ```
+
+A `function` or a method inside the component has a `this` of its own, which is whatever it's called on. That one isn't reported:
+
+{/* good */}
+```jsx
+function Chart(props) {
+  const options = {
+    label: function (value) {
+      return this.getLabelForValue(value);
+    },
+  };
+  return <Line data={props.data} options={options} />;
+}
+```
+
+An arrow function uses the `this` around it, so inside a component it's reported:
+
+{/* bad */}
+```jsx
+function Chart(props) {
+  const label = value => this.getLabelForValue(value);
+  return <Line data={props.data} options={{ label }} />;
+}
+```
+
+With an ESLint config file both are reported, as in `eslint-plugin-react`.

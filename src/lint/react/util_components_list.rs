@@ -447,18 +447,24 @@ impl<'a> ComponentList<'a> {
         ComponentList::get_in(&self.list, &self.by_id, node)
     }
 
-    /// `set(node, {})`. Returns the first of `node` and its ancestors that's currently a component,
-    /// which is where upstream assigns the properties. `None` if there's none, in which case
-    /// upstream drops them.
-    pub(crate) fn set(&mut self, node: Node<'a>) -> Option<ComponentId> {
+    /// The first of `node` and its ancestors that's currently a component.
+    #[inline]
+    pub(crate) fn enclosing(&mut self, node: Node<'a>) -> Option<ComponentId> {
         let (list, by_id) = (&self.list, &self.by_id);
-        let id = ComponentList::get_in(list, by_id, node).or_else(|| {
+        ComponentList::get_in(list, by_id, node).or_else(|| {
             self.max_queried_start = self.max_queried_start.max(At::span_and_depth(node).0.start);
             self.enclosing_cache
                 .find_with(normalize(node), estree_parent, |_, parent| {
                     ComponentList::get_in(list, by_id, parent)
                 })
-        })?;
+        })
+    }
+
+    /// `set(node, {})`. Returns the first of `node` and its ancestors that's currently a component,
+    /// which is where upstream assigns the properties. `None` if there's none, in which case
+    /// upstream drops them.
+    pub(crate) fn set(&mut self, node: Node<'a>) -> Option<ComponentId> {
+        let id = self.enclosing(node)?;
         self.component_mut(id)
             .used_prop_types
             .get_or_insert_default();

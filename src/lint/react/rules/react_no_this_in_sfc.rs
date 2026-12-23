@@ -1,6 +1,6 @@
 use bun_lint_oxlint::ast_util::{as_function, as_method_definition, as_property_definition, is_react_component_name};
 use crate::react::{AncestorWalk, get_parent_component as get_parent_class_component, is_jsx};
-use crate::util_components::Components;
+use crate::util_components::{Components, has_own_this};
 use crate::util_components_list::{At, Queue};
 use crate::util_jsx::Branches;
 use bun_lint::prelude::*;
@@ -23,7 +23,8 @@ pub struct State<'a> {
     parent_class_component: AncestorMemo<'a, Node<'a>>,
     components: Components<'a>,
     enclosing_function: AncestorMemo<'a, Func<'a>>,
-    /// Caches whether a function or one of its enclosing functions [`can_be_component`].
+    /// Caches whether a function or one of its enclosing functions [`can_be_component`]. Without a config, only the
+    /// enclosing functions that share its `this`.
     is_in_candidate: IdMap<Func<'a>, bool>,
     /// The `this.a` expressions inside a function that upstream may treat as a component.
     members: Queue<'a>,
@@ -95,6 +96,10 @@ impl Rule for NoThisInSfc {
             if can_be_component(func, &cx.state.components) {
                 break true;
             }
+            // Without a config, a function with a `this` of its own ends the search.
+            if cx.language().has_no_foreign_config() && has_own_this(func) {
+                break false;
+            }
             current = func.enclosing();
         };
         cx.state.is_in_candidate.extend(passed.into_iter().map(|it| (it, is_in_candidate)));
@@ -108,7 +113,7 @@ impl Rule for NoThisInSfc {
         while let Some(event) = cx.state.members.pop_until(At::END) {
             let components = &mut cx.state.components;
             components.advance(event.at);
-            let component = components.get_parent_stateless_component(event.node).and_then(|it| components.get(it));
+            let component = components.get_parent_stateless_component_of_this(event.node).and_then(|it| components.get(it));
             if component.is_some_and(|id| !is_in_property(components.component(id).node)) {
                 cx.report(event.node, NO_THIS_IN_SFC);
             }

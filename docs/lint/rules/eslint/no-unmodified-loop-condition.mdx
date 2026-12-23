@@ -100,6 +100,27 @@ while (!done) {
 }
 ```
 
+The name of a type in the condition isn't a variable:
+
+{/* good */}
+```ts
+interface Item {
+  value: string;
+}
+
+export function values(read: () => unknown) {
+  let item: Item | null;
+  const found: string[] = [];
+
+  while ((item = read() as Item | null)) {
+    found.push(item.value);
+  }
+  return found;
+}
+```
+
+With an ESLint config file, `Item` is reported, as in ESLint.
+
 ## Options
 
 | Option | Default | What it does |

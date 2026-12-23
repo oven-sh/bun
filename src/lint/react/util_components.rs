@@ -227,6 +227,100 @@ fn name_of_detected_component(node: Node<'_>) -> Option<Name<'_>> {
     }
 }
 
+/// `Children.map(children, callback, thisArg)`, `React.Children.forEach(..)`: true for the callee.
+fn is_children_method(callee: Expr<'_>) -> bool {
+    callee.object().is_some_and(|object| {
+        object.is_ident("Children")
+            || (!object.is_chain_root()
+                && ast_utils::is_member_access_of_any(object, &["Children"]))
+    }) && ast_utils::is_member_access_of_any(callee, &["map", "forEach"])
+}
+
+/// For the function `e` that is an argument of `call`: the argument that the call takes as the `this` of the function,
+/// if the call is one that says what the `this` is. That's an array method, `Array.from`, `Array.fromAsync`,
+/// `Reflect.apply` or `Children.map`. `None` for any other call, and `Some(None)` if the argument is left out.
+fn this_arg_of_callback<'a>(call: Call<'a>, e: Expr<'a>) -> Option<Option<Expr<'a>>> {
+    let (callee, args) = (call.callee(), call.args());
+    let (callback, this_arg) = if ast_utils::is_reflect_apply(callee) {
+        (0, 1)
+    } else if ast_utils::is_array_from_method(callee)
+        || ast_utils::is_array_from_async_method(callee)
+        || is_children_method(callee)
+    {
+        (1, 2)
+    } else if ast_utils::is_method_which_has_this_arg(callee) {
+        (0, 1)
+    } else {
+        return None;
+    };
+    (args.get(callback) == Some(e)).then(|| args.get(this_arg))
+}
+
+/// True if `func` is called with the `this` around it: `function () {}.bind(this)`, `.call(this)`, `.apply(this)`, or
+/// the `this` is the last argument of an array method, as in `items.map(function () {}, this)`.
+fn is_given_this_around(func: Func<'_>) -> bool {
+    let Node::Expr(e) = func.owner() else {
+        return false;
+    };
+    let Node::Expr(parent) = e.parent() else {
+        return false;
+    };
+    let is_this = |it: Option<Expr<'_>>| it.is_some_and(|it| it.tag() == ExprTag::This);
+    match parent.kind() {
+        ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } => {
+            obj == e
+                && ast_utils::is_member_access_of_any(parent, &["bind", "call", "apply"])
+                && matches!(
+                    parent.parent().as_expr().map(Expr::kind),
+                    Some(ExprKind::Call(call)) if call.callee() == parent && is_this(call.args().first())
+                )
+        }
+        ExprKind::Call(call) => this_arg_of_callback(call, e).is_some_and(is_this),
+        _ => false,
+    }
+}
+
+/// True if `func` is an argument of a call that can give it any `this`: `it("renders", function () {})`. A call that
+/// says what the `this` is, like `items.map(function () {})`, only counts if it gives the function an object.
+fn is_callback_with_a_this(func: Func<'_>) -> bool {
+    let Node::Expr(e) = func.owner() else {
+        return false;
+    };
+    match e.parent().as_expr().map(Expr::kind) {
+        Some(ExprKind::Call(call)) if call.callee() != e => match this_arg_of_callback(call, e) {
+            Some(this_arg) => this_arg.is_some_and(|it| !ast_utils::is_null_or_undefined(it)),
+            None => true,
+        },
+        Some(ExprKind::New(_)) => true,
+        _ => false,
+    }
+}
+
+/// True if `this` in `func` isn't the `this` of the code around it.
+pub(crate) fn has_own_this(func: Func<'_>) -> bool {
+    !func.is_arrow() && !is_given_this_around(func)
+}
+
+/// True if `this` in `scope` isn't the `this` of the scope around it: `scope` is a function with a `this` of its own, a
+/// class field's initializer or a static block.
+fn binds_this(scope: Scope<'_>) -> bool {
+    match scope.kind() {
+        ScopeKind::Function => matches!(scope.node(), Node::Func(func) if has_own_this(func)),
+        ScopeKind::ClassFieldInitializer | ScopeKind::ClassStaticBlock => true,
+        _ => false,
+    }
+}
+
+/// The function of a function component: the component itself, or what its `memo` or `forwardRef` call wraps. Of
+/// `memo(forwardRef(function () {}))` the inner call is a component too, and the closer one.
+fn function_of_component(component: Node<'_>) -> Option<Func<'_>> {
+    match component {
+        Node::Func(func) => Some(func),
+        Node::Expr(e) => e.as_call()?.args().first()?.as_fn(),
+        _ => None,
+    }
+}
+
 // ───────────────────────────── the engine ─────────────────────────────
 
 /// Cached results of `isReturningJSX`, `isReturningJSXOrNull` and `isReturningOnlyNull` for a
@@ -260,6 +354,8 @@ pub(crate) struct Components<'a> {
     walk: Walk,
     /// See [`Components::closest_candidate`].
     candidates: IdMap<Scope<'a>, Option<Scope<'a>>>,
+    /// The same for a climb that ends at the scope that binds `this`. Only a file without a config has one.
+    candidates_of_this: Option<Box<IdMap<Scope<'a>, Option<Scope<'a>>>>>,
     /// Cache of [`Components::get_pragma_component_wrapper`] for a function, where the result
     /// doesn't depend on how far the walk is. Many nodes inside a function wrapped in many calls
     /// look it up.
@@ -311,6 +407,7 @@ impl<'a> Components<'a> {
             stages: Vec::new(),
             walk: Walk::NotStarted,
             candidates: IdMap::new(),
+            candidates_of_this: None,
             wrappers: IdMap::new(),
             wrapped: IdMap::new(),
             may_have_explicit: OnceCell::new(),
@@ -548,6 +645,60 @@ impl<'a> Components<'a> {
         self.list.set(node)
     }
 
+    /// `set`, for a node that is about its `this` and that [`get_parent_component_of_this`] found no component for.
+    /// upstream assigns it to the closest component around it. Without an ESLint or oxlint config a function component
+    /// only gets it if the `this` is its own. A class or a `createReactClass` object gets it as upstream does.
+    ///
+    /// [`get_parent_component_of_this`]: Self::get_parent_component_of_this
+    pub(crate) fn set_of_this(&mut self, node: Node<'a>) -> Option<ComponentId> {
+        if self.file.language().has_no_foreign_config()
+            && let Some(id) = self.list.enclosing(node)
+            && let Some(function) = function_of_component(self.list.component(id).node)
+            && !self.has_this_of(node, function)
+        {
+            return None;
+        }
+        self.set(node)
+    }
+
+    /// True if the `this` at `node` is the one that the component with the function `component` has.
+    fn has_this_of(&mut self, node: Node<'a>, component: Func<'a>) -> bool {
+        for scope in node.scope().chain() {
+            if scope.kind() == ScopeKind::Function && scope.node() == Node::Func(component) {
+                return binds_this(scope) || self.is_this_of_component(scope.parent());
+            }
+            if binds_this(scope) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// For an arrow function inside `scope` that is a component: false if its `this` is an object that isn't a
+    /// component, which is the `this` of a method, a class field, a static block or a constructor. So is the `this`
+    /// of a callback, like the function of a Mocha test: what calls it decides. At the top of the file, in a function
+    /// that is only called, like `function withLabel(Wrapped) { return props => .. }`, and in the callback of an
+    /// array method without a `thisArg`, the `this` is `undefined`, as it is in a component.
+    fn is_this_of_component(&mut self, scope: Option<Scope<'a>>) -> bool {
+        let Some(binder) = scope.and_then(|it| it.chain().find(|it| binds_this(*it))) else {
+            return true;
+        };
+        let node = binder.node();
+        match node {
+            Node::Func(func) => {
+                self.is_passed_to_wrapper(node)
+                    || self.get_stateless_component(node).is_some()
+                    || (!is_callback_with_a_this(func)
+                        && ast_utils::is_default_this_binding_with(
+                            func,
+                            true,
+                            &mut ast_utils::ThisBindingMemo::default(),
+                        ))
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn list(&mut self) -> Vec<ComponentId> {
         self.list.list()
     }
@@ -682,12 +833,23 @@ impl<'a> Components<'a> {
         })
     }
 
-    pub(crate) fn get_parent_component(&mut self, node: Node<'a>) -> Option<Node<'a>> {
+    fn get_parent_class_component(&self, node: Node<'a>) -> Option<Node<'a>> {
         let pragmas = *self.pragmas();
         get_parent_es6_component(node, &pragmas)
             .map(Node::Class)
             .or_else(|| get_parent_es5_component(node, &pragmas).map(Node::Expr))
+    }
+
+    pub(crate) fn get_parent_component(&mut self, node: Node<'a>) -> Option<Node<'a>> {
+        self.get_parent_class_component(node)
             .or_else(|| self.get_parent_stateless_component(node))
+    }
+
+    /// `getParentComponent`, for a node that is about its `this`. See
+    /// [`get_parent_stateless_component_of_this`](Self::get_parent_stateless_component_of_this).
+    pub(crate) fn get_parent_component_of_this(&mut self, node: Node<'a>) -> Option<Node<'a>> {
+        self.get_parent_class_component(node)
+            .or_else(|| self.get_parent_stateless_component_of_this(node))
     }
 
     fn is_in_allowed_position_for_component(mut node: Node<'a>) -> bool {
@@ -855,15 +1017,20 @@ impl<'a> Components<'a> {
 
     /// The closest scope at or above `scope` whose function is a stateless component or is passed
     /// to a wrapper. It's cached, so many nodes under many nested functions climb each scope only
-    /// once.
-    fn closest_candidate(&mut self, scope: Scope<'a>) -> Option<Scope<'a>> {
+    /// once. With `OF_THIS`, the climb ends at the scope that binds `this`.
+    fn closest_candidate<const OF_THIS: bool>(&mut self, scope: Scope<'a>) -> Option<Scope<'a>> {
         let mut passed: SmallVec<[Scope<'a>; 8]> = SmallVec::new();
         let mut current = Some(scope);
         let found = loop {
             let Some(it) = current else {
                 break None;
             };
-            if let Some(&known) = self.candidates.get(it) {
+            let known = if OF_THIS {
+                self.candidates_of_this.as_deref()
+            } else {
+                Some(&self.candidates)
+            };
+            if let Some(&known) = known.and_then(|known| known.get(it)) {
                 break known;
             }
             passed.push(it);
@@ -871,23 +1038,57 @@ impl<'a> Components<'a> {
             if self.is_passed_to_wrapper(node) || self.get_stateless_component(node).is_some() {
                 break Some(it);
             }
+            if OF_THIS && binds_this(it) {
+                break None;
+            }
             current = it.parent();
         };
-        self.candidates
-            .extend(passed.into_iter().map(|it| (it, found)));
+        let known = if OF_THIS {
+            &mut **self.candidates_of_this.get_or_insert_default()
+        } else {
+            &mut self.candidates
+        };
+        known.extend(passed.into_iter().map(|it| (it, found)));
         found
     }
 
-    pub(crate) fn get_parent_stateless_component(&mut self, node: Node<'a>) -> Option<Node<'a>> {
+    fn parent_stateless_component<const OF_THIS: bool>(
+        &mut self,
+        node: Node<'a>,
+    ) -> Option<Node<'a>> {
         let mut scope = Some(node.scope());
-        while let Some(candidate) = scope.and_then(|it| self.closest_candidate(it)) {
+        while let Some(candidate) = scope.and_then(|it| self.closest_candidate::<OF_THIS>(it)) {
             let found = self.get_stateless_component(candidate.node());
             if found.is_some() {
-                return found;
+                let is_own = !OF_THIS
+                    || binds_this(candidate)
+                    || self.is_this_of_component(candidate.parent());
+                return found.filter(|_| is_own);
+            }
+            if OF_THIS && binds_this(candidate) {
+                return None;
             }
             scope = candidate.parent();
         }
         None
+    }
+
+    pub(crate) fn get_parent_stateless_component(&mut self, node: Node<'a>) -> Option<Node<'a>> {
+        self.parent_stateless_component::<false>(node)
+    }
+
+    /// `getParentStatelessComponent`, for a node that is about its `this`: `this.a`, `this.setState()`. Upstream climbs
+    /// every enclosing function, so it finds the component around a `function` or a method that has a `this` of its
+    /// own. Without an ESLint or oxlint config the climb ends at the scope that binds the `this`, and an arrow function
+    /// that is a component only counts if its `this` isn't the one of a method, a field or a constructor.
+    pub(crate) fn get_parent_stateless_component_of_this(
+        &mut self,
+        node: Node<'a>,
+    ) -> Option<Node<'a>> {
+        match self.file.language().has_no_foreign_config() {
+            true => self.parent_stateless_component::<true>(node),
+            false => self.parent_stateless_component::<false>(node),
+        }
     }
 
     /// `getRelatedComponent`, for a `MemberExpression`. Adds what it finds to the list.

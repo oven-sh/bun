@@ -834,6 +834,7 @@ function sortList(list, compare) {
   if (length < 2) return list;
   const from = [];
   const isSparse = $isSparse(list);
+  if (compare === undefined && !isSparse && length > HUGE / 8) needRoom(8 * length);
   if (!isSparse) $reserve(from, length);
   let absent = 0;
   let holes = 0;
@@ -869,9 +870,11 @@ function sortList(list, compare) {
   return list;
 }
 function orderOfTexts(list) {
+  if (list.length > HUGE / 8) needRoom(4 * list.length);
   const order = $typed("Int32Array", list.length);
   if ($holdsStrings(list)) return ($c_text_order(order, list), order);
   const texts = [];
+  if (list.length > HUGE / 8) needRoom(8 * list.length);
   $reserve(texts, list.length);
   for (let i = 0; i < list.length; i++) pushText(texts, `${$at(list, i)}`);
   if (texts.length > HUGE / 8) needRoomToGrow(32 * texts.length);

@@ -46,21 +46,23 @@ INLINE B on_heap(V v) { return v - HEAP < HEAP_END - HEAP && (check_alive(v), tr
   next_run(bin, 0);
 }
 // It saves these even if they are not in use. A small loop never overwrites them, so a stale address would be a root for as long as that runs.
-INLINE void clear_spare_registers(void) {
+INLINE void clear_spare_registers(B has_few_values) {
 #if defined(__aarch64__)
   asm volatile("mov x13, 0; mov x14, 0; mov x15, 0" : : : "x13", "x14", "x15");
+  if (has_few_values) asm volatile("mov x12, 0" : : : "x12");
 #else
   asm volatile("xor %%r10d, %%r10d" : : : "r10");
+  if (has_few_values) asm volatile("xor %%r8d, %%r8d; xor %%r9d, %%r9d" : : : "r8", "r9");
 #endif
 }
-INLINE P alloc_by_bin(u32 bin) {
+INLINE P alloc_by_bin(u32 bin, B has_few_values = false) {
   bin += BINS;
-  if (UNLIKELY(!has_cell(bin))) clear_spare_registers(), make_room(bin);
+  if (UNLIKELY(!has_cell(bin))) clear_spare_registers(has_few_values), make_room(bin);
   return take_from_run(bin);
 }
 INLINE P part_alloc(u64 size) {
   if (size > MAX_SMALL) die("unsupported: an object of more than 8 KB");
-  return alloc_by_bin(bin_of(size));
+  return alloc_by_bin(bin_of(size), __builtin_constant_p(size) && size <= 48);
 }
 static B has_finished;
 // Of the first zone of zones.h.

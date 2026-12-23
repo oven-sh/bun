@@ -133,6 +133,9 @@ pub(crate) struct Options {
     pub(crate) ignore_scripts: bool,
     /// In seconds, as typed. It's forwarded to `bun add` and is part of the cache directory's name.
     pub(crate) minimum_release_age: Option<&'static [u8]>,
+    /// `--minimum-release-age-excludes` in `BUN_OPTIONS`, which `bun add` reads too. It replaces
+    /// the lists of the bunfig.toml files, and is part of the cache directory's name.
+    pub(crate) minimum_release_age_excludes: Vec<&'static [u8]>,
     /// Forwarded to `bun add`, like `ca` and `cafile`. It's part of the cache directory's name.
     pub(crate) registry: Option<&'static [u8]>,
     pub(crate) ca: Vec<&'static [u8]>,
@@ -142,19 +145,39 @@ pub(crate) struct Options {
 impl Options {
     /// The value when `argv[*i]` is `<name>=<value>` or `<name>` followed by `<value>`. Exits when it has none.
     fn flag_value(argv: &[&'static ZStr], i: &mut usize, name: &str) -> Option<&'static [u8]> {
-        let value = match argv[*i].as_bytes().strip_prefix(name.as_bytes())? {
-            [] => {
-                *i += 1;
-                argv.get(*i).map_or(b"".as_slice(), |arg| arg.as_bytes())
-            }
-            [b'=', value @ ..] => value,
-            _ => return None,
-        };
+        let value = Self::flag_value_or_empty(argv, i, name)?;
         if value.is_empty() {
             Output::err_generic("{} requires a value", (name,));
             Global::exit(1);
         }
         Some(value)
+    }
+
+    fn flag_value_or_empty(
+        argv: &[&'static ZStr],
+        i: &mut usize,
+        name: &str,
+    ) -> Option<&'static [u8]> {
+        match argv[*i].as_bytes().strip_prefix(name.as_bytes())? {
+            [] => {
+                *i += 1;
+                Some(argv.get(*i).map_or(b"".as_slice(), |arg| arg.as_bytes()))
+            }
+            [b'=', value @ ..] => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Validates the whole value, like `bun add` does, because it becomes part of a directory name.
+    fn release_age(age: &'static [u8]) -> &'static [u8] {
+        if bun_core::fmt::parse_seconds(age).is_none() {
+            Output::err_generic(
+                "Expected --minimum-release-age to be a positive number: {}",
+                (BStr::new(age),),
+            );
+            Global::exit(1);
+        }
+        age
     }
 
     fn non_empty_package(package: &'static [u8]) -> &'static [u8] {
@@ -184,6 +207,25 @@ impl Options {
             .unwrap_or_default();
         let is_from_bun_options =
             |arg: &ZStr| bun_options.iter().any(|option| core::ptr::eq(*option, arg));
+        // The spawned `bun add` reads these two from `BUN_OPTIONS` itself, and `bun create` does
+        // not pass the arguments of `BUN_OPTIONS` on to here.
+        let mut option = 0;
+        while option < bun_options.len() {
+            let name = "--minimum-release-age";
+            if let Some(age) = Self::flag_value(bun_options, &mut option, name) {
+                opts.minimum_release_age = Some(Self::release_age(age));
+            } else if let Some(excludes) =
+                // `bun add` takes an empty value: it clears the lists.
+                Self::flag_value_or_empty(
+                    bun_options,
+                    &mut option,
+                    "--minimum-release-age-excludes",
+                )
+            {
+                opts.minimum_release_age_excludes.push(excludes);
+            }
+            option += 1;
+        }
 
         while i < argv.len() {
             let positional: &[u8] = argv[i].as_bytes();
@@ -244,16 +286,7 @@ impl Options {
                         Global::exit(1);
                     }
                 } else if let Some(age) = Self::flag_value(argv, &mut i, "--minimum-release-age") {
-                    // Validate the whole value, like `bun add` does, because it becomes part of a
-                    // directory name.
-                    if bun_core::fmt::parse_seconds(age).is_none() {
-                        Output::err_generic(
-                            "Expected --minimum-release-age to be a positive number: {}",
-                            (BStr::new(age),),
-                        );
-                        Global::exit(1);
-                    }
-                    opts.minimum_release_age = Some(age);
+                    opts.minimum_release_age = Some(Self::release_age(age));
                 } else if let Some(url) = Self::flag_value(argv, &mut i, "--registry")
                     // The names that npm and pnpm also have for it.
                     .or_else(|| Self::flag_value(argv, &mut i, "--reg"))
@@ -687,7 +720,7 @@ impl BunxCommand {
     }
 
     /// `.bunx-<uid>`, owned by this user with mode 0700, is the trust boundary. Nothing below it is
-    /// checked. `configured` is the result of `user_cache_directory`.
+    /// checked. `configured` is the cache directory of `bunx_config`.
     #[cfg(unix)]
     fn cache_dir(
         env: &mut bun_dotenv::Loader,
@@ -748,6 +781,27 @@ impl BunxCommand {
     ) -> Option<Vec<u8>> {
         let prefix = format!("\\bunx-{}-", bun_sys::windows::user_unique_id());
         Some([RealFS::platform_temp_dir(), prefix.as_bytes(), package_fmt].concat())
+    }
+
+    /// The flag splits its value at each comma and trims the parts. An entry that this would
+    /// change could exempt another package than it does for `bun add` in the project.
+    fn exit_if_not_forwardable(excludes: &[Box<[u8]>], project: &[u8]) {
+        for entry in excludes {
+            if entry.trim_ascii().len() != entry.len()
+                || strings::index_of_any(entry, b",\0").is_some()
+            {
+                Output::err_generic(
+                    "invalid minimumReleaseAgeExcludes entry {} in {}: expected one package, without \",\" or whitespace around it",
+                    (
+                        bun_core::fmt::EscapeControlChars(bun_core::fmt::quote(entry)),
+                        bun_core::fmt::quote(
+                            Path::from_parts(&[project, b"bunfig.toml"]).as_bytes(),
+                        ),
+                    ),
+                );
+                Global::exit(1);
+            }
+        }
     }
 
     fn prepend_to_path(env: &mut bun_dotenv::Loader, bunx_cache_dir: &[u8], path: &[u8]) {
@@ -981,6 +1035,11 @@ impl BunxCommand {
             package_fmt.extend_from_slice(b"+min-age=");
             package_fmt.extend_from_slice(age);
         }
+        if !opts.minimum_release_age_excludes.is_empty() {
+            let excludes = opts.minimum_release_age_excludes.join(b",".as_slice());
+            package_fmt
+                .extend_from_slice(format!("+min-age-excludes={:x}", hash(&excludes)).as_bytes());
+        }
         if let Some(registry) = opts.registry {
             package_fmt.extend_from_slice(format!("+registry={:x}", hash(registry)).as_bytes());
         }
@@ -1078,12 +1137,16 @@ impl BunxCommand {
 
         // 2. The project's installed copy of the package. It is skipped when the user typed a
         // version, a tag, or a URL, because that says where the package must come from.
+        let find_project = |dir: &'static [u8]| {
+            let (project, unreadable) = bun_install::package_manager_real::project_directory(dir);
+            (project.unwrap_or(dir), unreadable)
+        };
+        let mut project = None;
         if !is_versioned {
-            let project = bun_install::package_manager_real::project_directory(top_level_dir);
             let found = match Self::find_in_project(
                 this_transpiler,
                 top_level_dir,
-                project.unwrap_or(top_level_dir),
+                project.insert(find_project(top_level_dir)).0,
                 result_package_name,
                 initial_bin_name,
                 opts.binary_name.is_some(),
@@ -1129,12 +1192,51 @@ impl BunxCommand {
             }
         }
 
-        let configured_cache = if cfg!(unix) {
-            bun_install::package_manager_real::user_cache_directory(env_loader, top_level_dir)
-        } else {
-            None
-        };
-        let configured_cache: Option<&[u8]> = configured_cache.as_deref();
+        // The project's bunfig.toml gates the install by release age, as it does for `bun add` in
+        // the project. In `node_modules`, that is the project that installed the package: a
+        // lifecycle script, or the node-gyp of `bun install`.
+        let installing_dir = bun_install::package_manager_real::installing_directory(top_level_dir);
+        let (gating_project, unreadable) = project
+            .filter(|_| installing_dir.len() == without_trailing_sep(top_level_dir).len())
+            .unwrap_or_else(|| find_project(installing_dir));
+        if let Some(package_json) = unreadable {
+            Output::err_generic(
+                "cannot read or parse {}",
+                (bun_core::fmt::quote(&package_json),),
+            );
+            bun_core::note!(
+                "bunx reads minimumReleaseAge from the bunfig.toml of the project, and this file can be the project's"
+            );
+            Global::exit(1);
+        }
+        let config = bun_install::package_manager_real::bunx_config(
+            env_loader,
+            top_level_dir,
+            gating_project,
+        )
+        .unwrap_or_else(|bunfig| {
+            if bunfig.log.has_any() {
+                let _ = bunfig.log.print(Output::error_writer());
+                Output::print_error("\n");
+            }
+            Output::err_generic(
+                "failed to load bunfig {}",
+                (bun_core::fmt::quote(&bunfig.path),),
+            );
+            bun_core::note!("bunx reads minimumReleaseAge from this file");
+            Global::exit(1);
+        });
+        // A list in `BUN_OPTIONS` replaces the project's, as it does for `bun add`.
+        let project_excludes: &[Box<[u8]>] = (config.project.excludes.as_deref())
+            .filter(|_| opts.minimum_release_age_excludes.is_empty())
+            .unwrap_or_default();
+        // The spawned `bun add` reads the user's bunfig itself, and a flag overrides that file.
+        for (source, gate) in [("user", &config.user), ("project", &config.project)] {
+            if let Some(key) = gate.key() {
+                package_fmt.extend_from_slice(format!("+{source}-{key:x}").as_bytes());
+            }
+        }
+        let configured_cache: Option<&[u8]> = config.cache_directory.as_deref();
 
         // 3. The tree that an earlier `bunx` installed, if any. It goes stale after a day, so that
         // `bunx hello` picks up new versions of hello.
@@ -1275,16 +1377,36 @@ impl BunxCommand {
             resolved.copy_trailing_sep_from(path);
             resolved
         });
+        // Without an age, no entry exempts a package from anything.
+        if opts.minimum_release_age.is_some()
+            || config.user.age_ms.is_some()
+            || config.project.age_ms.is_some()
+        {
+            Self::exit_if_not_forwardable(project_excludes, gating_project);
+        }
+        // `bun add` multiplies the seconds again. A value that overflowed stays infinite there.
+        let project_age = (config.project.age_ms).map(|ms| {
+            (ms / bun_core::time::MS_PER_S as f64)
+                .min(f64::MAX)
+                .to_string()
+        });
+        let project_age = project_age.as_deref().map(str::as_bytes);
         let flags_with_value: Vec<Vec<u8>> = [
             (
                 b"--minimum-release-age=".as_slice(),
-                opts.minimum_release_age,
+                (opts.minimum_release_age).or(project_age),
             ),
             (b"--registry=", opts.registry),
             (b"--cafile=", cafile.as_deref().map(ZStr::as_bytes)),
         ]
         .into_iter()
         .chain(opts.ca.iter().map(|ca| (b"--ca=".as_slice(), Some(*ca))))
+        .chain(project_excludes.iter().map(|entry| {
+            (
+                b"--minimum-release-age-excludes=".as_slice(),
+                Some(&**entry),
+            )
+        }))
         .filter_map(|(name, value)| Some([name, value?].concat()))
         .collect();
         let mut args: Vec<&[u8]> = vec![

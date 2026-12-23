@@ -1770,19 +1770,122 @@ pub fn config_ignores_scripts(ctx: Command::Context, env: &dot_env::Loader, cwd:
     npmrc.ignore_scripts.unwrap_or(false)
 }
 
-/// Returns the cache directory set in the user's own `.bunfig.toml`, or else in their `.npmrc`.
-/// Those are the files that the `bun add` spawned by `bunx` reads. This is for `bunx`, which has no
-/// `PackageManager`.
-pub fn user_cache_directory(env: &dot_env::Loader, cwd: &[u8]) -> Option<Box<[u8]>> {
-    let bunfig = (bun_bunfig::arguments::load_user_install_section().ok())
-        .flatten()
-        .unwrap_or_default();
-    if bunfig.cache_directory.is_some() {
-        return bunfig.cache_directory;
+/// `minimumReleaseAge` and `minimumReleaseAgeExcludes`, as one bunfig.toml sets them.
+#[derive(Default)]
+pub struct ReleaseAgeGate {
+    pub age_ms: Option<f64>,
+    pub excludes: Option<Vec<Box<[u8]>>>,
+}
+
+impl ReleaseAgeGate {
+    /// Takes from `bunfig` what `bunx` applies of a bunfig.toml that the `bun add` it spawns does
+    /// not read. Every setting is named, so that a new one that decides which packages are
+    /// installed does not pass `bunx` by.
+    fn take_from(bunfig: &mut Api::BunInstall) -> Self {
+        let Api::BunInstall {
+            minimum_release_age_ms,
+            minimum_release_age_excludes,
+            // These also decide what is installed, or from where. `bunx` has flags for some.
+            default_registry: _,
+            scoped: _,
+            url_auth: _,
+            ca: _,
+            cafile: _,
+            security_scanner: _,
+            ignore_scripts: _,
+            offline: _,
+            // These are for the project's own lockfile, `node_modules`, cache and package.json.
+            lockfile_path: _,
+            save_lockfile_path: _,
+            cache_directory: _,
+            dry_run: _,
+            save_dev: _,
+            save_optional: _,
+            save_peer: _,
+            save_lockfile: _,
+            production: _,
+            save_yarn_lockfile: _,
+            disable_cache: _,
+            disable_manifest_cache: _,
+            global_dir: _,
+            global_bin_dir: _,
+            frozen_lockfile: _,
+            exact: _,
+            concurrent_scripts: _,
+            save_text_lockfile: _,
+            provenance: _,
+            link_workspace_packages: _,
+            node_linker: _,
+            global_store: _,
+            public_hoist_pattern: _,
+            hoist_pattern: _,
+            hoist: _,
+        } = bunfig;
+        Self {
+            age_ms: minimum_release_age_ms.take(),
+            excludes: minimum_release_age_excludes.take(),
+        }
     }
-    initialize_store();
-    let diagnostics = ini::NpmrcDiagnostics::Discard;
-    load_npmrc_files(&bunfig, env, cwd, &mut core::iter::empty(), diagnostics).cache_directory
+
+    /// A hash of the two settings for the name of a `bunx` tree. `None` if the file has neither.
+    pub fn key(&self) -> Option<u64> {
+        let mut settings: Vec<u8> = Vec::new();
+        let mut add = |name: &[u8], value: &[u8]| {
+            settings.extend_from_slice(b"b\0");
+            settings.extend_from_slice(name);
+            settings.push(0);
+            settings.extend_from_slice(value);
+            settings.push(0);
+        };
+        if let Some(age_ms) = self.age_ms {
+            add(b"minimumReleaseAge", &age_ms.to_bits().to_le_bytes());
+        }
+        for exclude in self.excludes.iter().flatten() {
+            add(b"minimumReleaseAgeExcludes", exclude);
+        }
+        (!settings.is_empty()).then(|| bun_wyhash::hash(&settings))
+    }
+}
+
+/// What `bunx`, which has no `PackageManager`, reads from config files.
+pub struct BunxConfig {
+    /// From the user's own `.bunfig.toml`, or else from their `.npmrc`: the files that the
+    /// `bun add` spawned by `bunx` reads.
+    pub cache_directory: Option<Box<[u8]>>,
+    pub user: ReleaseAgeGate,
+    /// From the bunfig.toml of the project. The spawned `bun add` does not read that file.
+    pub project: ReleaseAgeGate,
+}
+
+/// `project` is the directory whose bunfig.toml gates the install, as it does for `bun add` there.
+/// `env` is what the spawned `bun add` starts with: an `.env` file can set `XDG_CONFIG_HOME`.
+pub fn bunx_config(
+    env: &dot_env::Loader,
+    cwd: &[u8],
+    project: &[u8],
+) -> Result<BunxConfig, bun_bunfig::arguments::UnusableBunfig> {
+    let mut bunfig = bun_bunfig::arguments::load_user_install_section_of(
+        env.get(bun_core::env_var::XDG_CONFIG_HOME.key()),
+        env.get(bun_core::env_var::HOME.key()),
+    )?
+    .unwrap_or_default();
+    let user = ReleaseAgeGate::take_from(&mut bunfig);
+    let project = bun_bunfig::arguments::load_install_section(project)?
+        .map(|mut bunfig| ReleaseAgeGate::take_from(&mut bunfig))
+        .unwrap_or_default();
+    // On Windows the trees are not in the install cache.
+    let cache_directory = if bunfig.cache_directory.is_some() || cfg!(windows) {
+        bunfig.cache_directory.take()
+    } else {
+        initialize_store();
+        let diagnostics = ini::NpmrcDiagnostics::Discard;
+        load_npmrc_files(&bunfig, env, cwd, &mut core::iter::empty(), diagnostics).cache_directory
+    };
+    Ok(BunxConfig {
+        cache_directory,
+        user,
+        project,
+    })
 }
 
 /// The upward directory walk that [`init`] does: first to the nearest `package.json`, then on to
@@ -2099,15 +2202,27 @@ fn find_project<'a>(
     Some((above_dir, above_dir))
 }
 
-/// [`find_project`] for `bunx`, which has no `PackageManager`.
-pub fn project_directory(cwd: &[u8]) -> Option<&[u8]> {
+/// A directory inside `node_modules` belongs to the project that installed the package.
+pub fn installing_directory(dir: &[u8]) -> &[u8] {
+    without_trailing_sep(
+        match strings::index_of(dir, bun_paths::NODE_MODULES_NEEDLE) {
+            Some(separator) => &dir[..=separator],
+            None => dir,
+        },
+    )
+}
+
+/// [`find_project`] for `bunx`, which has no `PackageManager`. The second value is the path of a
+/// package.json that could be the project's but cannot be read or parsed.
+pub fn project_directory(cwd: &[u8]) -> (Option<&[u8]>, Option<Box<[u8]>>) {
     initialize_store();
-    find_project(
+    let mut unreadable = None;
+    let project = find_project(
         without_trailing_sep(cwd),
         &mut WorkspacePackageJSONCache::default(),
-        &mut None,
-    )
-    .map(|(project, _)| project)
+        &mut unreadable,
+    );
+    (project.map(|(project, _)| project), unreadable)
 }
 
 /// Returns `&'static mut PackageManager` — the process-singleton (held in
@@ -2600,12 +2715,7 @@ fn init_with_runtime_once(
         .read_directory(top_level_dir, 0, true)?
         .try_entries()?;
 
-    // A file inside `node_modules` belongs to the project that installed the package.
-    let importer_dir = match strings::index_of(importer_dir, bun_paths::NODE_MODULES_NEEDLE) {
-        Some(separator) => &importer_dir[..=separator],
-        None => importer_dir,
-    };
-    let importer_dir = without_trailing_sep(importer_dir);
+    let importer_dir = installing_directory(importer_dir);
     let mut workspace_package_json_cache = WorkspacePackageJSONCache::default();
     let mut unreadable = None;
     let project = find_project(
@@ -2652,7 +2762,7 @@ fn init_with_runtime_once(
                 None => *merged = Some(nearer),
             },
             Ok(None) => {}
-            Err(path) => unreadable = Some(path),
+            Err(unusable) => unreadable = Some(unusable.path),
         }
     }
     // This also finds a scanner in a folder between the two. `bun install` wouldn't read that file,

@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, createHmac } from "node:crypto";
 import fs from "node:fs";
 import { PassThrough } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 
 const many = (count, run) => Array.from({ length: count }, (_, i) => new Thread(run, i));
 const joinAll = threads => threads.map(thread => thread.join());
@@ -363,11 +364,13 @@ const cases = {
       const [blob, encoder, decoder] = [new Blob(["text"]), new TextEncoder(), new TextDecoder()];
       const hashes = () => [createHash("md5"), createHmac("md5", "key"), new Bun.CryptoHasher("md5")];
       const [running, keys, glob] = [hashes(), url.searchParams.keys(), new Bun.Glob("*")];
+      const base64 = new StringDecoder("base64");
       for (let round = 0; round < 10; round++) {
         meet();
         for (const list of [url.searchParams, headers, form]) list.append(`k${round}`, `${i}`);
         for (const hash of running) hash.update(`${round}`);
         assert.strictEqual(keys.next().value, `k${round}`);
+        assert.strictEqual(base64.write(Buffer.from("a")), round % 3 === 2 ? "YWFh" : "");
         assert.strictEqual(decoder.decode(encoder.encode(headers.get("k0"))), form.get("k0"));
         assert.ok(performance.now() >= start && blob.slice(1).size === 3 && glob.match("a"));
       }

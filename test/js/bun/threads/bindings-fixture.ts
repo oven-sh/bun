@@ -240,6 +240,17 @@ const cases: Record<string, () => unknown> = {
     });
   },
 
+  "a StringDecoder neither loses nor repeats a byte"() {
+    const [decoder, writes] = [new StringDecoder("base64"), STEPS * 50];
+    const texts = race(thread => {
+      const byte = Buffer.of(thread + 1);
+      return Array.from({ length: writes }, () => decoder.write(byte)).join("");
+    });
+    const counts: Record<number, number> = {};
+    for (const byte of Buffer.from(texts.join("") + decoder.end(), "base64")) counts[byte] = (counts[byte] ?? 0) + 1;
+    assert.deepEqual(counts, { 1: writes, 2: writes, 3: writes, 4: writes });
+  },
+
   "bytes that change while they are decoded"() {
     const bytes = Buffer.alloc(3000, "a");
     whileChanging(

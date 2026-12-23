@@ -1,6 +1,7 @@
 // Bun__deepEquals of src/jsc/bindings/bindings.cpp. An object that only the engine knows leaves the whole comparison to it.
 
-const { ACCESSOR, MAX_NESTING, NEEDS_ENGINE, UNLISTED, classNameOf, namedKeys, ownData } = require("./printedMembers");
+const { ACCESSOR, MAX_NESTING, NEEDS_ENGINE, UNLISTED } = require("./printedMembers");
+const { classNameOf, interfaceOf, namedKeys, ownData } = require("./printedMembers");
 
 const KINDS = new Set(["Object", "Array", "Error", "Map", "Set", "Date", "RegExp", "Wrapper", "Class", "Function"]);
 const ERRORS = [
@@ -30,6 +31,15 @@ function kindOf(o) {
 const areTextsOfTwoClasses = (a, b) =>
   [a, b].every(o => $prelude.kindToPrint(o) === "Wrapper" && isBoxedText(o)) &&
   classNameOf(a, "String") !== classNameOf(b, "String");
+const isNative = o => $prelude.kindToPrint(o) === "Native";
+const firstInterfaceOf = o => (isNative(o) ? interfaceOf($prelude.firstPrototype(o) ?? o) : undefined);
+/** The engine would take it for an ordinary object. */
+const hasLostInterface = o => isNative(o) && !!$prelude.firstPrototype(o) && !interfaceOf(o) && !!firstInterfaceOf(o);
+/** What Bun compares apart from the properties. */
+function stateOf(o, name) {
+  if (name !== "Headers") return $prelude.textOfURL(o);
+  return Array.from(($prelude.firstPrototype(o) ?? o).entries.call(o)).join("\n");
+}
 const hasAccessor = (o, keys) => keys.some(key => $prelude.flagsOf(o, key) & ACCESSOR);
 const listedAmong = (o, keys) => keys.filter(key => !($prelude.flagsOf(o, key) & UNLISTED));
 const ownKeys = o => $prelude.listedKeys(o);
@@ -84,10 +94,20 @@ class Comparison {
 
   /** This and the methods below return undefined to leave the pair to the engine. */
   objects(a, b) {
-    const [kind, other] = [kindOf(a), kindOf(b)];
+    let [kind, other] = [kindOf(a), kindOf(b)];
+    if ((!kind || !other) && (hasLostInterface(a) || hasLostInterface(b))) {
+      [kind, other] = [isNative(a) ? "Object" : kind, isNative(b) ? "Object" : other];
+      const name = firstInterfaceOf(a);
+      if (name !== firstInterfaceOf(b)) {
+        const nameOf = o => classNameOf(o, firstInterfaceOf(o) ?? "Object");
+        if (kind && other && this.isStrict && this.comparesNames)
+          return kind === other && nameOf(a) === nameOf(b) && this.properties(a, ownKeys(a), b, ownKeys(b));
+      } else if (stateOf(a, name) !== stateOf(b, name)) return false;
+      else if (!this.isOfNode) return this.properties(a, ownKeys(a), b, ownKeys(b));
+    }
     if (!kind || !other) return this.comparesNames && areTextsOfTwoClasses(a, b) ? false : undefined;
-    if (kind === "Function" || kind === "Class") return false;
-    if (kind !== other) return false;
+    const areFunctions = typeof a === "function" && typeof b === "function";
+    if (kind !== other && !areFunctions) return false;
     if (this.isOfNode) {
       const isOwn = $prelude.flagsOf(a, "constructor") >= 0;
       // It may be a getter, which the engine would call again.
@@ -97,6 +117,7 @@ class Comparison {
         return false;
       if (Object.prototype.toString.call(a) !== Object.prototype.toString.call(b)) return false;
     }
+    if (areFunctions) return false;
     if (kind === "Error") return this.errors(a, b);
     if (kind === "Wrapper" && !Object.is($prelude.primitiveIn(a), $prelude.primitiveIn(b))) return false;
     if (kind === "Object" || kind === "Wrapper") return this.records(a, b);

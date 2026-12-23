@@ -252,7 +252,8 @@ function isLiteral(x) {
     (x.$$time ?? x.$$pattern ?? x.$$error ?? x.$$primitive ?? x.$$handled ?? x.$$bytes ?? x.$$view) === undefined &&
     !isMap(x) &&
     !isSet(x) &&
-    !isWeakTable(x)
+    !isWeakTable(x) &&
+    !(__inParts && $hasOwn(x, "$$firstPrototype"))
   );
 }
 const isWeakTable = x =>

@@ -1704,6 +1704,12 @@ static V host_get_byte(P handle, Key key) {
   if (!o || !JSC::isTypedArrayType(o->type())) return HOLE;
   return key & 1 ? host_element(handle, n) : f64_V(uncheckedDowncast<JSC::JSArrayBufferView>(o)->length());
 }
+// A typed array whose length only changes when it is detached, or else null.
+INLINE JSC::JSArrayBufferView* plain_host_view(V handle) {
+  JSObject* o = BRIDGE.hosts[V_i64(SLOT((Body*)(handle + 4), 0))].get();
+  auto* view = o && JSC::isTypedArrayType(o->type()) ? uncheckedDowncast<JSC::JSArrayBufferView>(o) : nullptr;
+  return view && !view->isResizableOrGrowableShared() ? view : nullptr;
+}
 // Of a typed array of numbers, or else a hole.
 static V host_element(P handle, u64 n) {
   JSObject* o = BRIDGE.hosts[V_i64(SLOT(body_of(handle), 0))].get();

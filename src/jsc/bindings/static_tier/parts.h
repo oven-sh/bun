@@ -786,9 +786,15 @@ COUNTED(length, V v) {
   i64 count = has_tag(v, HOST_TAG, HOST_TAG) ? host_byte_count(id_of_handle(v)) : -1;
   return count > MAX_LENGTH ? f64_V(count) : get_named(v, REALM->length_key, 0);
 }
+INLINE JSC::JSArrayBufferView* plain_host_view(V handle);
+OUTLINE V length_in_host(V v) {
+  if (auto* view = plain_host_view(v)) return i64_V(view->lengthRaw());
+  TAIL counted<length_counted>(v);
+}
 static V part_length(V v) {
   if (is_tagged(v, ARRAY_TAG, BYTES_TAG) ? !(SHAPE((Body*)(v + 16))->flags & IRREGULAR) : is_text(v)) return f64_V(LEN(v));
   if (is_tagged(v, OBJECT_TAG, OBJECT_TAG) || is_tagged(v, FUNCTION_TAG, FUNCTION_TAG)) IF_REMEMBERED(v, parts.length_key, found) return found;
+  if (is_tagged(v, HOST_TAG, HOST_TAG)) TAIL length_in_host(v);
   TAIL counted<length_counted>(v);
 }
 static V part_noting_length(V v) {
@@ -869,6 +875,11 @@ OUTLINE V search_numbered(V v, V name, u64 index, V, V, V) {
   TAIL get_computed_rarely(v, name, 0, 0, 0, 0);
 }
 // A typed array may be the engine's because it is long.
+INLINE u8* host_byte_at(V v, V name) {
+  auto* view = plain_host_view(v);
+  u64 n = V_i64(name);
+  return LIKELY(view && view->type() == JSC::Uint8ArrayType && n < view->lengthRaw() && i64_V(n) == name) ? (u8*)view->vector() + n : nullptr;
+}
 OUTLINE V get_in_host(V v, V name, SPARE) {
   if (V found = i64_V(V_i64(name)) == name ? host_element(V_P(v), V_i64(name)) : HOLE; found != HOLE) return found;
   TAIL get_computed_rarely(v, name, 0, 0, 0, 0);
@@ -889,7 +900,6 @@ OUTLINE V get_numbered(V v, V name, SPARE) {
       if (P unit = is_rope(v) ? 0 : ready_unit(str_code(V_P(v), n))) return P_V(unit);
     }
   }
-  if (is_tagged(v, HOST_TAG, HOST_TAG)) TAIL get_in_host(v, name, 0, 0, 0, 0);
   TAIL get_computed_rarely(v, name, 0, 0, 0, 0);
 }
 // Of process.env.
@@ -916,6 +926,10 @@ static V part_get_computed(V v, V name, SPARE) {
   }
   if (u64 n = V_i64(name); is_tagged(v, ARRAY_TAG, ARRAY_TAG) && n < LEN(v) && i64_V(n) == name && ELEMENT(v, n) != HOLE) return ELEMENT(v, n);
   if (u64 n = V_i64(name); is_tagged(v, I8_TAG, BYTES_TAG) && n < LEN(v) && i64_V(n) == name) return typed_get(V_P(v), n);
+  if (is_tagged(v, HOST_TAG, HOST_TAG)) {
+    if (u8* byte = host_byte_at(v, name)) return i64_V(*byte);
+    TAIL get_in_host(v, name, 0, 0, 0, 0);
+  }
   TAIL get_numbered(v, name, 0, 0, 0, 0);
 }
 // It notes the usual tag of what is indexed in place of a position, or 0 for a name. The kind only says whether there has ever been no such element.
@@ -1042,8 +1056,9 @@ template<auto otherwise> OUTLINE V set_numbered(V v, V name, V value) {
   if (u64 n = V_i64(name); has_tag(v, OBJECT_TAG, OBJECT_TAG) && n < MAX_LENGTH && i64_V(n) == name && !dyn_state(v))
     if (i64 at = guess_index(shape_of(V_P(v)), n); at >= 0) return part_store(body_of(V_P(v))->slots + 8 * at, value);
   if (i64 n = V_i64(name); is_tagged(v, OBJECT_TAG, OBJECT_TAG) && i64_V(n) == name && fits_key(n)) TAIL set_by_integer<otherwise>(v, name, value);
-  if (is_tagged(v, HOST_TAG, HOST_TAG)) TAIL set_in_host<otherwise>(v, name, value);
-  TAIL counted<otherwise>(v, name, value);
+  if (!is_tagged(v, HOST_TAG, HOST_TAG)) TAIL counted<otherwise>(v, name, value);
+  if (u8* byte = i64_V(V_i64(value)) == value && fits_key(V_i64(value) >> 8) ? host_byte_at(v, name) : nullptr) return *byte = V_i64(value), 0;
+  TAIL set_in_host<otherwise>(v, name, value);
 }
 template<auto otherwise> static V set_element(V v, V name, V value) {
   if (u64 n = V_i64(name); LIKELY(is_tagged(v, ARRAY_TAG, BYTES_TAG) && i64_V(n) == name)) {

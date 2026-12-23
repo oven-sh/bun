@@ -1908,6 +1908,11 @@ function bridge(roots, units, open) {
           isTooLong(reason) ? refuseLength(follower) : request(Op.SETTLED, follower, false, withStack(reason)),
       ),
     offered: id => binding.offered(id),
+    nameOfViewWalker: (f, view) =>
+      isTypedArray(view) &&
+      "forEach some every find findIndex findLast findLastIndex reduce reduceRight"
+        .split(" ")
+        .find(name => f === Int8Array.prototype[name] && Function.prototype.toString.call(f).includes("[native code]")),
     iteratesElements: o => o[Symbol.iterator] === Uint8Array.prototype.values,
     iteratorOf: (o, method = o[Symbol.iterator]) =>
       (Array.isArray(o) ? method === Array.prototype.values : method === Uint8Array.prototype.values && isPlainView(o))

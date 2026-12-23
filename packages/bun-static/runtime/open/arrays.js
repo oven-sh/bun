@@ -537,6 +537,25 @@ const speciesOfView = view => binarySpecies(view, VIEWS[view.$$kindOfArray]);
 const viewOfSpecies = (view, length) => checkedView(new (speciesOfView(view))(length), length);
 const viewCallback = (f, name) =>
   typeof f === "function" ? f : throwTypeError(`TypedArray.prototype.${name} callback must be a function`);
+/** A view that is too long for parts is the engine's. An element of it costs far less than a call from there. */
+const isLongView = x =>
+  $is(x, "host") && !$c_host_view_size(idOf(x) | 0, 2) && $c_host_view_size(idOf(x) | 0, 0) < 0;
+function walkView(name, view, args) {
+  "use shared";
+  const [length, f, second] = [view.length >>> 0 || 2 ** 32, nth(args, 0), nth(args, 1)];
+  const step = name === "reduceRight" || name === "findLast" || name === "findLastIndex" ? -1 : 1;
+  if (name[0] === "f" && name !== "forEach")
+    return findInList(view, args, name, step, name === "findIndex" || name === "findLastIndex");
+  if (name[0] === "r") {
+    let [sum, hasSum] = [second, args.length > 1];
+    for (let i = step > 0 ? 0 : length - 1; i >= 0 && i < length; i += step, hasSum = true)
+      (stopIfLate(), (sum = hasSum ? f(sum, view[i], i, view) : view[i]));
+    return sum;
+  }
+  const last = name === "forEach" ? undefined : name === "some";
+  for (let i = 0; i < length; i++) if ((stopIfLate(), !!$call(f, second, view[i], i, view) === last)) return last;
+  return last === undefined ? last : !last;
+}
 const ANY_VIEW = {
   slice(x, args) {
     const view = attachedView(x);

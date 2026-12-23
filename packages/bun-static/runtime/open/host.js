@@ -46,6 +46,10 @@ function newHandle(id, isFunction) {
         const [kind, f] = [walkerOf(callee, this), given(0)];
         if (kind && $is(this, "host") && typeof f === "function" && !$is(f, "host"))
           return walkHost(kind, this, f, args.length > 1, given(1));
+        if (__inParts && typeof f === "function" && !$is(f, "host") && isLongView(this)) {
+          const name = engine("nameOfViewWalker", callee, this);
+          if (typeof name === "string") return walkView(name, $any(this), $any(args.length > 1 ? [f, given(1)] : [f]));
+        }
         return callInEngine(callee, this, args);
       }, 1);
   return ((handle.$$id = id), handle);

@@ -12,7 +12,7 @@
 //! 4. [`resolve`]: for the elements that apply to a file, what ESLint 8's `Linter` does with `env` and `parserOptions`.
 
 use super::error::ConfigError;
-use super::flat::{LoadLocatedPlugin, Reader};
+use super::flat::{LoadLocatedPlugin, Note, Reader};
 use super::ignore_lines::IgnoreLines;
 use super::merge::RuleSetting;
 use super::rc::strings_of;
@@ -1692,11 +1692,7 @@ impl<'c> Legacy<'_, '_, 'c> {
                 migrate_setting_to_v8(major, id, setting);
             }
         }
-        self.reader.note(&[
-            b"typescript-eslint ",
-            &version,
-            b" is installed. bun lint runs version 8 of its rules, with the default options of the installed version.",
-        ]);
+        self.reader.note(Note::OlderTypescriptEslint(version));
         Ok(())
     }
 

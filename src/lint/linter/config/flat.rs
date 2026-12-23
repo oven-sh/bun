@@ -27,15 +27,81 @@ pub type NamedPlugin = (Arc<js_plugin::Plugin>, Json);
 pub type LoadLocatedPlugin<'l> =
     dyn FnMut(&Json, &[u8]) -> Result<Arc<js_plugin::Plugin>, js_plugin::PluginError> + 'l;
 
+/// A part of the config that couldn't be applied.
+#[derive(PartialEq, Eq)]
+pub enum Note {
+    /// With the closest rule name, if any is close enough.
+    UnknownDisabledRule(Box<[u8]>, Option<Vec<u8>>),
+    JsPluginSkipped(Box<[u8]>),
+    MissingCategoryRules(Vec<Vec<u8>>),
+    OlderTypescriptEslint(Vec<u8>),
+}
+
+impl Note {
+    pub fn message(&self) -> Vec<u8> {
+        let parts: &[&[u8]] = match self {
+            Note::UnknownDisabledRule(id, close) => &[
+                b"Unknown rule \"",
+                id,
+                b"\" is turned off in the oxlint config\n  ",
+                &match close {
+                    Some(close) => [b"Did you mean \"", &close[..], b"\"?"].concat(),
+                    None => b"It has no effect. Fix the name or remove it.".to_vec(),
+                },
+            ],
+            Note::JsPluginSkipped(specifier) => &[
+                b"\"jsPlugins\" is not supported here, so the rules of \"",
+                specifier,
+                b"\" were skipped",
+            ],
+            Note::MissingCategoryRules(ids) => &[
+                &ids.len().to_string().into_bytes(),
+                match ids.len() {
+                    1 => b" rule enabled by \"categories\" is not supported yet and did not run: ",
+                    _ => b" rules enabled by \"categories\" are not supported yet and did not run: ",
+                },
+                &ids.join(&b", "[..]),
+            ],
+            Note::OlderTypescriptEslint(version) => &[
+                b"typescript-eslint ",
+                version,
+                b" is installed. bun lint runs version 8 of its rules, with the default options of the installed version.",
+            ],
+        };
+        parts.concat()
+    }
+}
+
+/// The built-in rules that replace `package` follow a later version than the installed one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OlderPlugin {
+    pub package: Box<[u8]>,
+    pub installed: Box<[u8]>,
+    pub ours: &'static str,
+}
+
+impl OlderPlugin {
+    pub fn message(&self) -> Vec<u8> {
+        [
+            &self.package[..],
+            b" ",
+            &self.installed,
+            b" is installed, but bun lint's built-in rules match ",
+            self.ours.as_bytes(),
+        ]
+        .concat()
+    }
+}
+
 /// State collected while the objects are read.
 pub(super) struct Reader<'r> {
     pub(super) registry: &'r Registry,
     pub(super) base_path: Vec<u8>,
     pub(super) flavor: ConfigFlavor,
     pub(super) objects: Vec<ConfigObject>,
-    pub(super) notes: Vec<Vec<u8>>,
+    pub(super) notes: Vec<Note>,
     /// [`Config::advice`]
-    pub(super) advice: Vec<Vec<u8>>,
+    pub(super) advice: Vec<OlderPlugin>,
     pub(super) unknown_rules: Vec<Box<[u8]>>,
     /// The loaded JavaScript plugins.
     pub(super) js_plugins: Vec<Arc<js_plugin::Plugin>>,
@@ -319,8 +385,7 @@ fn validate_object(entries: &[(Vec<u8>, Json)]) -> Option<ConfigError> {
 }
 
 impl Reader<'_> {
-    pub(super) fn note(&mut self, parts: &[&[u8]]) {
-        let note = parts.concat();
+    pub(super) fn note(&mut self, note: Note) {
         if !self.notes.contains(&note) {
             self.notes.push(note);
         }
@@ -329,19 +394,12 @@ impl Reader<'_> {
     /// Warns that an oxlint config turns off `id`, which isn't a rule. oxlint rejects such a config. Bun has the rules
     /// of one oxlint version, so a config for a later version can list a rule that Bun doesn't know.
     fn note_unknown_disabled_rule(&mut self, id: &[u8]) {
-        let hint = match self.registry.why_missing(id) {
+        let close = match self.registry.why_missing(id) {
             Missing::PluginHasNoRules(_) => return,
-            Missing::Unknown(Some(close)) => [b"Did you mean \"", &close[..], b"\"?"].concat(),
-            Missing::Unknown(None) | Missing::Formatting => {
-                b"It has no effect. Fix the name or remove it.".to_vec()
-            }
+            Missing::Unknown(close) => close,
+            Missing::Formatting => None,
         };
-        self.note(&[
-            b"Unknown rule \"",
-            id,
-            b"\" is turned off in the oxlint config\n  ",
-            &hint,
-        ]);
+        self.note(Note::UnknownDisabledRule(id.into(), close));
     }
 
     /// Adds advice if the built-in rules that replace the plugin registered as `prefix` follow a later version than the
@@ -358,16 +416,13 @@ impl Reader<'_> {
         if minor_of(installed).is_none_or(|it| Some(it) >= minor_of(ours.as_bytes())) {
             return;
         }
-        let line = [
-            package,
-            b" ",
-            installed,
-            b" is installed, but bun lint's built-in rules match ",
-            ours.as_bytes(),
-        ]
-        .concat();
-        if !self.advice.contains(&line) {
-            self.advice.push(line);
+        let older = OlderPlugin {
+            package: package.into(),
+            installed: installed.into(),
+            ours,
+        };
+        if !self.advice.contains(&older) {
+            self.advice.push(older);
         }
     }
 

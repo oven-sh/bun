@@ -32,7 +32,7 @@ use bun_lint::json::object;
 pub(crate) use bun_lint::language::ConfigFlavor as Flavor;
 use bun_lint::language::InferGlobals;
 use bun_lint::language::Tool;
-use bun_lint::linter::config::json_for_oxlint;
+use bun_lint::linter::config::{OlderPlugin, json_for_oxlint};
 use bun_lint::linter::{
     Config, ConfigError, FileConfig, LegacyFile, LegacyOptions, NamedPlugin, Registry,
     ResolvedConfig, ShadowedBuiltinPlugin, canonical_oxlint_plugin, formatting_rules,
@@ -877,29 +877,16 @@ impl<'l> Loader<'l> {
         }
     }
 
-    /// Adds a line of [`Config::advice`]. "<package> <version> is installed, but .. match <ours>" has the version from
-    /// the plugin's `meta.version`, which can be stale: eslint-plugin-react-hooks 7.1.1 says 7.0.0. The version in its
-    /// package.json is used instead.
-    fn advise_if_true(&self, line: &[u8], directory: &[u8]) {
-        let words: Vec<&[u8]> = strings::split(line, b" ").collect();
-        if let [package, claimed, .., b"match", ours] = words[..]
-            && let Some(installed) = installed_version(directory, package)
-            && installed != claimed
-        {
-            if minor_of(&installed) < minor_of(ours) {
-                self.advise(
-                    [
-                        package,
-                        b" ",
-                        &installed,
-                        &line[package.len() + 1 + claimed.len()..],
-                    ]
-                    .concat(),
-                );
-            }
-            return;
+    /// Adds an item of [`Config::advice`]. It has the version from the plugin's `meta.version`, which can be stale:
+    /// eslint-plugin-react-hooks 7.1.1 says 7.0.0. The version in its package.json is used instead.
+    fn advise_if_true(&self, claimed: &OlderPlugin, directory: &[u8]) {
+        let mut plugin = claimed.clone();
+        if let Some(installed) = installed_version(directory, &plugin.package) {
+            plugin.installed = installed.into();
         }
-        self.advise(line.to_vec());
+        if minor_of(&plugin.installed) < minor_of(plugin.ours.as_bytes()) {
+            self.advise(plugin.message());
+        }
     }
 
     /// Adds advice if the project's `typescript` is older than the version whose behavior the type checker follows. It
@@ -1996,10 +1983,10 @@ impl<'l> Loader<'l> {
             Flavor::Oxlint => self.rc(path, json)?,
         };
         for note in config.notes() {
-            self.warn(&[note]);
+            self.warn(&[&note.message()]);
         }
-        for line in config.advice() {
-            self.advise_if_true(line, paths::dirname(path));
+        for plugin in config.advice() {
+            self.advise_if_true(plugin, paths::dirname(path));
         }
         self.warn_about_unknown_rules(&config, &paths::relative(self.cwd(), path));
         let option = |name: &[u8]| config.oxlintrc_option(name);
@@ -2611,10 +2598,10 @@ impl<'l> Loader<'l> {
         )
         .map_err(|error| Fatal(self.prefix_with_source(file.as_deref(), &error)))?;
         for note in config.notes() {
-            self.warn(&[note]);
+            self.warn(&[&note.message()]);
         }
-        for line in config.advice() {
-            self.advise(line.clone());
+        for plugin in config.advice() {
+            self.advise(plugin.message());
         }
         self.warn_about_unknown_rules(&config, b"your .eslintrc config");
         config.infer_globals(self.infers_globals_besides());

@@ -9,7 +9,7 @@ import {
   zstdDecompressSync,
 } from "bun";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, isASAN, isLinux, libcPathForDlopen, rss, tls } from "harness";
+import { bunEnv, bunExe, expectRssDeltaBelow, isASAN, isLinux, libcPathForDlopen, tls } from "harness";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import http2 from "node:http2";
@@ -58,7 +58,7 @@ describe("Zstandard compression", async () => {
     expect(() => zstdDecompressSync(valid)).toThrow();
   });
 
-  it("does not leak on streaming decompression error (unknown content size + corrupt stream)", () => {
+  it("does not leak on streaming decompression error (unknown content size + corrupt stream)", async () => {
     // Zstd frame header with content size *unknown* so decompressAlloc takes the streaming path:
     //   28 B5 2F FD - magic
     //   00          - Frame_Header_Descriptor: FCS_flag=0, Single_Segment=0 → content size not present
@@ -70,45 +70,47 @@ describe("Zstandard compression", async () => {
     // Ensure this input actually hits the streaming error path (not InvalidZstdData / fast path).
     expect(() => zstdDecompressSync(bad)).toThrowError(/ZstdDecompressionError/);
 
-    expectStreamingDecompressionNotToLeak(() => {
-      try {
-        zstdDecompressSync(bad);
-      } catch {}
-    }, "failed");
+    await expectStreamingDecompressionNotToLeak(bad, "ZstdDecompressionError");
   }, 60_000);
 
-  it("does not leak on streaming decompression of an empty result (unknown content size)", () => {
+  it("does not leak on streaming decompression of an empty result (unknown content size)", async () => {
     // The streaming path reserves an output buffer before it knows the result is empty; the empty
     // Buffer handed to JS owns no memory, so that reservation has to be freed rather than leaked.
     const frame = emptyFrameWithWindowLog(10);
     expect(zstdDecompressSync(frame)).toHaveLength(0);
 
-    expectStreamingDecompressionNotToLeak(() => zstdDecompressSync(frame), "empty");
+    await expectStreamingDecompressionNotToLeak(frame, "length 0");
   }, 60_000);
 
-  function expectStreamingDecompressionNotToLeak(decompressOnce: () => void, what: string) {
-    const iterations = 10000;
-    function batch() {
-      for (let i = 0; i < iterations; i++) decompressOnce();
-      Bun.gc(true);
-      return rss();
-    }
+  function expectStreamingDecompressionNotToLeak(frame: Uint8Array, outcome: string) {
+    const script = `
+      const frame = new Uint8Array([${frame.join()}]);
+      function batch() {
+        for (let i = 0; i < 10000; i++) {
+          let outcome;
+          try {
+            outcome = "length " + Bun.zstdDecompressSync(frame).length;
+          } catch (error) {
+            outcome = error.message;
+          }
+          if (!outcome.includes(${JSON.stringify(outcome)})) throw new Error(outcome);
+        }
+        Bun.gc(true);
+        return process.memoryUsage.rss();
+      }
 
-    // Warm up until RSS stabilizes (allocator / ASAN's 256 MiB quarantine reach steady state).
-    // A leak of the ~4 KiB output buffer per call never converges: every batch adds 40+ MiB.
-    let prev = batch();
-    let growthMiB = Infinity;
-    for (let round = 0; round < 10; round++) {
-      const cur = batch();
-      growthMiB = (cur - prev) / 1024 / 1024;
-      prev = cur;
-      if (growthMiB < 10) break;
-    }
-
-    expect(
-      growthMiB,
-      `RSS grew by ${growthMiB.toFixed(1)} MiB over ${iterations} ${what} zstd decompressions after warmup`,
-    ).toBeLessThan(10);
+      // Warm up until RSS stabilizes.
+      // A leak of the ~4 KiB output buffer per call never converges: every batch adds 40+ MiB.
+      let prev = batch();
+      let deltaMiB = Infinity;
+      for (let round = 0; round < 10 && deltaMiB >= 10; round++) {
+        const cur = batch();
+        deltaMiB = (cur - prev) / 1024 / 1024;
+        prev = cur;
+      }
+      console.log(JSON.stringify({ deltaMiB }));
+    `;
+    return expectRssDeltaBelow(["-e", script], { release: 10, debug: 10 });
   }
 
   // Test with known zstd-compressed data

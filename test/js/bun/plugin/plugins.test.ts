@@ -4819,14 +4819,7 @@ it.concurrent("the path passed to onLoad is still valid after the module is free
   `;
   await using proc = Bun.spawn({
     cmd: [bunExe(), "-e", source],
-    env: {
-      ...bunEnv,
-      // With the system allocator, ASAN reports a read of the freed bytes.
-      ...(isWindows ? {} : { Malloc: "1" }),
-      // symbolize=0: symbolizing a failure report is slower than the test timeout.
-      // detect_leaks=0: Malloc=1 exposes JSC's never-freed startup allocations to LSAN.
-      ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "symbolize=0", "detect_leaks=0"].filter(Boolean).join(":"),
-    },
+    env: bunEnv,
     stdout: "pipe",
     stderr: "pipe",
   });

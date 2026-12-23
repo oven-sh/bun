@@ -2013,9 +2013,8 @@ it("ws methods are safe when an argument's Symbol.toPrimitive terminates the soc
 // To make the map entry the sole owner of the StringImpl (so fastRemove actually
 // frees it), we append() twice: the second append causes FetchHeaders to combine
 // the values with ", " via makeString(), producing a fresh StringImpl that no JS
-// string references. `Malloc=1` routes bmalloc through the system allocator so
-// ASAN-enabled builds detect the use-after-free; release builds fall through and
-// validate the header value round-trips correctly.
+// string references. ASAN-enabled builds detect the use-after-free; release builds
+// fall through and validate the header value round-trips correctly.
 it("server.upgrade() with Sec-WebSocket-Protocol in options.headers does not use-after-free the header value", async () => {
   const part = Buffer.alloc(128, "abcdefghijklmnopqrstuvwxyz0123456789").toString();
 
@@ -2055,15 +2054,7 @@ it("server.upgrade() with Sec-WebSocket-Protocol in options.headers does not use
         }));
       `,
     ],
-    env: {
-      ...bunEnv,
-      // Route bmalloc through the system heap so ASAN can observe the
-      // StringImpl allocation in sanitizer-enabled builds. On Windows
-      // bmalloc's SystemHeap is unimplemented and would RELEASE_BASSERT,
-      // so leave bmalloc in place there — Windows builds have no ASAN
-      // lane anyway.
-      ...(isWindows ? {} : { Malloc: "1" }),
-    },
+    env: bunEnv,
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -2121,12 +2112,7 @@ it("server.publish() keeps the topic alive while converting the message", async 
         server.stop(true);
       `,
     ],
-    env: {
-      ...bunEnv,
-      // Route bmalloc through the system heap so ASAN builds observe the freed
-      // StringImpl (see the Sec-WebSocket-Protocol test above).
-      ...(isWindows ? {} : { Malloc: "1" }),
-    },
+    env: bunEnv,
     stdout: "pipe",
     stderr: "pipe",
   });

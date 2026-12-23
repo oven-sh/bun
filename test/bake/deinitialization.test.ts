@@ -55,7 +55,6 @@ test("dev server is deinitialized before its arena when listen fails", async () 
 
 // Every dev server registers its server runtime under the key "bake://server-runtime.js",
 // so the source map table points to the most recently started server.
-// Malloc=1 makes JSC allocate with the system malloc so that ASAN can detect a use-after-free.
 test.skipIf(!isASAN)(
   "a stopped dev server unregisters its server runtime's source provider",
   async () => {
@@ -125,12 +124,7 @@ test.skipIf(!isASAN)(
     await using proc = Bun.spawn({
       cmd: [bunExe(), "fixture.ts"],
       cwd: String(dir),
-      env: {
-        ...bunEnv,
-        Malloc: "1",
-        // Malloc=1 exposes JSC's process-lifetime allocations to LSAN.
-        ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=0"].filter(Boolean).join(":"),
-      },
+      env: bunEnv,
       stdout: "pipe",
       stderr: "inherit",
     });

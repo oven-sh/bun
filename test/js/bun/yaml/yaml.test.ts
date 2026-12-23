@@ -5760,7 +5760,7 @@ test("parse rejects an input of 2**31 bytes or more instead of panicking", () =>
   );
 });
 
-// With Malloc=1 the builder's buffer comes from the system allocator, so ASAN's allocation cap makes it fail to grow.
+// ASAN's allocation cap makes the builder's buffer fail to grow.
 describe.concurrent.skipIf(!isASAN)("stringify throws when the string builder can't grow", () => {
   test.each([
     ["before a capacity reservation", `Bun.YAML.stringify([big, 1], null, 2)`],
@@ -5781,8 +5781,7 @@ describe.concurrent.skipIf(!isASAN)("stringify throws when the string builder ca
       ],
       env: {
         ...bunEnv,
-        Malloc: "1",
-        ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "allocator_may_return_null=1", "max_allocation_size_mb=4", "detect_leaks=0"]
+        ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "allocator_may_return_null=1", "max_allocation_size_mb=4"]
           .filter(Boolean)
           .join(":"),
       },

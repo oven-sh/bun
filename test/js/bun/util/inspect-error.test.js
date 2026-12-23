@@ -671,11 +671,11 @@ describe("an error with a circular reference to itself", () => {
   });
 });
 
-// `Malloc=1` lets ASAN catch a read past the end of the source.
+// ASAN catches a read past the end of the source.
 test.concurrent("prints the source preview for an error positioned at the end of the source text", async () => {
   await using proc = Bun.spawn({
     cmd: [bunExe(), "-e", `(0, eval)("xyz");`],
-    env: { ...bunEnv, NO_COLOR: "1", Malloc: "1" },
+    env: { ...bunEnv, NO_COLOR: "1" },
     stdout: "pipe",
     stderr: "pipe",
   });

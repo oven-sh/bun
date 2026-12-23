@@ -4,7 +4,6 @@ import {
   bunEnv,
   bunExe,
   bunRun,
-  isWindows,
   normalizeBunSnapshot,
   rejectUnauthorizedScope,
   tempDir,
@@ -2858,8 +2857,7 @@ describe.concurrent("HEAD requests #15355", () => {
     // makeString(), producing a fresh StringImpl owned solely by the map so the
     // remove actually frees it. The bodies are null so this stays on the
     // fastGet path: HEAD only reads the handler-supplied framing headers for a
-    // bodiless Response. `Malloc=1` routes bmalloc through the system
-    // allocator so ASAN-enabled builds observe the use-after-free; release
+    // bodiless Response. ASAN-enabled builds observe the use-after-free; release
     // builds fall through and validate the header values round-trip.
     test("transfer-encoding / content-length whose StringImpl is held only by the header map", async () => {
       await using proc = Bun.spawn({
@@ -2906,23 +2904,7 @@ describe.concurrent("HEAD requests #15355", () => {
             }));
           `,
         ],
-        env: {
-          ...bunEnv,
-          // Route bmalloc through the system heap so ASAN observes StringImpl
-          // allocations in sanitizer builds. On Windows bmalloc's SystemHeap is
-          // unimplemented and would RELEASE_BASSERT, so leave bmalloc in place
-          // there — Windows has no ASAN lane anyway.
-          ...(isWindows
-            ? {}
-            : {
-                Malloc: "1",
-                // symbolize=0 so a pre-fix ASAN abort exits promptly instead of
-                // spending seconds in llvm-symbolizer; detect_leaks=0 because
-                // routing WTF allocations through system malloc makes
-                // process-lifetime WebKit singletons visible to LSan at exit.
-                ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "symbolize=0", "detect_leaks=0"].filter(Boolean).join(":"),
-              }),
-        },
+        env: bunEnv,
         stdout: "pipe",
         stderr: "pipe",
       });

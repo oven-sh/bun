@@ -1,13 +1,12 @@
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isASAN, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, tempDir } from "harness";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { run as runCommand } from "./harness/run";
 import { test } from "./supported";
 
 // Under LeakSanitizer, and without a list of suppressions, the build ends without a leak record, and the executable ends with
-// none that `bun run` of the same program does not end with too. Each runs twice: as built, and with Malloc=1, which sends WTF's
-// allocations to the allocator that LeakSanitizer tracks.
+// none that `bun run` of the same program does not end with too.
 
 // A record is known by the names on its stack, and a symbolizer takes them from the debug information: inlined functions have no
 // other name. CI starts this file with a copy of Bun without it. For that copy the symbolizer reads the debug information of the
@@ -100,12 +99,10 @@ const expected: Record<string, string> = {
 
 const env = {
   ...bunEnv,
-  Malloc: undefined,
   BUN_DESTRUCT_VM_ON_EXIT: "1",
   ASAN_OPTIONS: "allow_user_segv_handler=1:detect_leaks=1:abort_on_error=0",
   LSAN_OPTIONS: "malloc_context_size=30",
 };
-const envWithSystemMalloc = { ...env, Malloc: "1", LSAN_OPTIONS: "malloc_context_size=30:use_unaligned=1" };
 
 /** Without the line that names the port of a default export that is served. */
 const getLines = (stdout: string) => stdout.replace(/^Started (development )?server: .*\n/gm, "");
@@ -162,30 +159,42 @@ test.skipIf(!isASAN).each(Object.keys(programs))(
     expect(buildErrors).not.toContain("LeakSanitizer");
     expect(buildExitCode).toBe(0);
 
-    const withSystemMalloc = await runCommand(
-      [bun, "build", "--compile", "--aot", ...Object.keys(programs[name]), "--outfile", executable + "-2"],
-      String(dir),
-      envWithSystemMalloc,
-    );
-    expect(withSystemMalloc.stderr).not.toContain("LeakSanitizer");
-    expect(withSystemMalloc.exitCode).toBe(0);
-
-    for (const runEnv of [env, envWithSystemMalloc]) {
-      const compiled = await runCommand([executable], String(dir), runEnv);
-      expect(getLines(compiled.stdout)).toBe(expected[name]);
-      const records = getLeakRecords(compiled.stderr);
-      if (records.size === 0) {
-        expect(compiled.exitCode).toBe(0);
-        continue;
-      }
-      const plain = await runCommand([bun, "run", "entry.ts"], String(dir), runEnv);
-      expect(getLines(plain.stdout)).toBe(expected[name]);
-      const plainRecords = getLeakRecords(plain.stderr);
-      expect(
-        [...records].filter(([allocatedBy]) => !plainRecords.has(allocatedBy)).map(([, record]) => record),
-      ).toEqual([]);
-      expect(compiled.exitCode).toBe(plain.exitCode);
+    const compiled = await runCommand([executable], String(dir), env);
+    expect(getLines(compiled.stdout)).toBe(expected[name]);
+    const records = getLeakRecords(compiled.stderr);
+    if (records.size === 0) {
+      expect(compiled.exitCode).toBe(0);
+      return;
     }
+    const plain = await runCommand([bun, "run", "entry.ts"], String(dir), env);
+    expect(getLines(plain.stdout)).toBe(expected[name]);
+    const plainRecords = getLeakRecords(plain.stderr);
+    expect([...records].filter(([allocatedBy]) => !plainRecords.has(allocatedBy)).map(([, record]) => record)).toEqual(
+      [],
+    );
+    expect(compiled.exitCode).toBe(plain.exitCode);
+  },
+  240_000,
+);
+
+test.skipIf(!isASAN || !isLinux)(
+  "what the cells of a VM that is not destroyed hold is no leak",
+  async () => {
+    using dir = tempDir("no-leak-records", {
+      "entry.js": `console.log((globalThis.kept = Array.from({ length: 50 }, (_, i) => ("text " + i).toUpperCase())).length);\n`,
+    });
+    const executable = join(String(dir), "program");
+    const build = await runCommand(
+      [bun, "build", "--compile", "--aot", "entry.js", "--outfile", executable],
+      String(dir),
+      env,
+    );
+    expect(build.exitCode).toBe(0);
+    expect(await runCommand([executable], String(dir), { ...env, BUN_DESTRUCT_VM_ON_EXIT: undefined })).toMatchObject({
+      stdout: "50\n",
+      stderr: "",
+      exitCode: 0,
+    });
   },
   240_000,
 );

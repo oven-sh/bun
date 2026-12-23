@@ -281,8 +281,6 @@ describe.skipIf(!canBuildNodeAddons()).todoIf(isBroken && isMusl)("node:v8", () 
         ],
         env: {
           ...bunEnv,
-          // Makes WTF allocate with the system malloc, which LeakSanitizer tracks.
-          Malloc: "1",
           BUN_DESTRUCT_VM_ON_EXIT: "1",
           ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=1"].filter(Boolean).join(":"),
           LSAN_OPTIONS: `print_suppressions=0:suppressions=${join(__dirname, "../leaksan.supp")}`,

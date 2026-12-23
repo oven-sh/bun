@@ -1654,9 +1654,9 @@ export const linkerFlags: Flag[] = [
     desc: "Export list + version script",
   },
   {
-    flag: c => `-Wl,--version-script=${libcFunctionsScriptPath(c)}`,
-    when: definesLibcFunctions,
-    desc: "Export the functions of libc that the executable defines, without a version",
+    flag: c => unversionedScriptPaths(c).map(path => `-Wl,--version-script=${path}`),
+    when: c => c.linux,
+    desc: "Exports without a version: the functions of libc that the executable defines, __asan_init",
   },
   // ─── FreeBSD ───
   {
@@ -1837,9 +1837,12 @@ export function definesLibcFunctions(cfg: Pick<Config, "linux" | "abi" | "asan">
   return cfg.linux && cfg.abi !== "android" && !cfg.asan;
 }
 
-/** A second, anonymous version script: the names in it are exported without a version. */
-export function libcFunctionsScriptPath(cfg: Pick<Config, "cwd">): string {
-  return join(cfg.cwd, "src", "libc-functions.lds");
+/** Further, anonymous version scripts: the names in them are exported without a version. */
+export function unversionedScriptPaths(cfg: Pick<Config, "cwd" | "linux" | "abi" | "asan">): string[] {
+  const paths: string[] = [];
+  if (definesLibcFunctions(cfg)) paths.push(join(cfg.cwd, "src", "libc-functions.lds"));
+  if (cfg.linux && cfg.asan) paths.push(join(cfg.cwd, "src", "linker-asan.lds"));
+  return paths;
 }
 
 /** pac-ret and BTI: in C, C++, Rust and WebKit, or in none. */
@@ -1853,7 +1856,7 @@ export function btiScriptPath(cfg: Pick<Config, "cwd">): string {
 
 /** The version scripts of an ELF link. */
 export function versionScriptPaths(cfg: Config): string[] {
-  return definesLibcFunctions(cfg) ? [versionScriptPath(cfg), libcFunctionsScriptPath(cfg)] : [versionScriptPath(cfg)];
+  return [versionScriptPath(cfg), ...unversionedScriptPaths(cfg)];
 }
 
 /** `<buildDir>/exports.list`: the version scripts' `global:` blocks as lld's export list; configure writes it (bun.ts). */

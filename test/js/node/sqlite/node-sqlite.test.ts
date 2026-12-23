@@ -1,6 +1,6 @@
 import { heapStats, jscDescribe } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isDebug, isLinux, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isDebug, isLinux, tempDir } from "harness";
 import { existsSync, readdirSync, readlinkSync, rmSync } from "node:fs";
 import { builtinModules, isBuiltin } from "node:module";
 import { totalmem } from "node:os";
@@ -35,16 +35,6 @@ const sqliteHasLoadExtension = (() => {
     return false;
   }
 })();
-
-// Malloc=1 puts every JSC allocation on the system heap, where ASAN sees a use-after-free (on Windows WebKit
-// traps at init with it). LSan would spend seconds walking that heap at exit.
-const systemMallocEnv: NodeJS.Dict<string> = isWindows
-  ? bunEnv
-  : {
-      ...bunEnv,
-      Malloc: "1",
-      ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "symbolize=0", "detect_leaks=0"].filter(Boolean).join(":"),
-    };
 
 // Descriptors this process holds on a database file or its sidecars.
 const openFds = (file: string) =>
@@ -962,7 +952,7 @@ describe("DatabaseSync.prototype.function()", () => {
           console.log(JSON.stringify({ rows: rows.length, calls: n, isOpen: db.isOpen }));
         `,
       ],
-      env: systemMallocEnv,
+      env: bunEnv,
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -993,7 +983,7 @@ describe("DatabaseSync.prototype.function()", () => {
           console.log(JSON.stringify({ isOpen: db.isOpen, err, haveStmt: !!stmt }));
         `,
         ],
-        env: systemMallocEnv,
+        env: bunEnv,
         stderr: "pipe",
       });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -1475,7 +1465,7 @@ describe.skipIf(!sqliteHasSession)("Session / changeset", () => {
             }
           `,
         ],
-        env: systemMallocEnv,
+        env: bunEnv,
         stderr: "pipe",
       });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -1526,7 +1516,7 @@ describe.skipIf(!sqliteHasSession)("Session / changeset", () => {
           }
         `,
       ],
-      env: systemMallocEnv,
+      env: bunEnv,
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);

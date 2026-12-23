@@ -1186,8 +1186,7 @@ test.todoIf(isDebug || isASAN)("SourceTextModule with several import declaration
 // memory. Keeping the caller's Buffer alive does not help: the dangling span is over bun's
 // copy of it.
 describe("a compile from cachedData keeps the payload alive", () => {
-  // Malloc=1 routes WTF's allocator through the system allocator so ASAN sees the freed
-  // payload. Without the fix the child aborts at the first case.
+  // Without the fix ASAN aborts the child at the first case.
   test.skipIf(!isASAN)("does not decode function bodies out of freed memory", async () => {
     const fixture = String.raw`
       const vm = require("node:vm");
@@ -1232,13 +1231,7 @@ describe("a compile from cachedData keeps the payload alive", () => {
 
     await using proc = Bun.spawn({
       cmd: [bunExe(), "-e", fixture],
-      env: {
-        ...bunEnv,
-        ...(isWindows ? {} : { Malloc: "1" }),
-        // symbolize=0: symbolizing a failure report outlasts the test timeout.
-        // detect_leaks=0: Malloc=1 exposes JSC's never-freed startup allocations to LSAN.
-        ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "symbolize=0", "detect_leaks=0"].filter(Boolean).join(":"),
-      },
+      env: bunEnv,
       stdout: "pipe",
       stderr: "pipe",
     });

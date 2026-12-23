@@ -681,15 +681,7 @@ describe("udpSocket()", () => {
         async () => {
           await using proc = Bun.spawn({
             cmd: [bunExe(), path.join(import.meta.dir, "sendMany-payload-uaf-fixture.ts"), mode],
-            env: {
-              ...bunEnv,
-              // Route bmalloc through the system heap so ASAN can observe the
-              // ArrayBuffer backing-store free in sanitizer-enabled builds. On
-              // Windows bmalloc's SystemHeap is unimplemented and would
-              // RELEASE_BASSERT, so leave bmalloc in place there — Windows has
-              // no ASAN lane anyway, and the fixture still checks correctness.
-              ...(isWindows ? {} : { Malloc: "1" }),
-            },
+            env: bunEnv,
             stdout: "pipe",
             stderr: "pipe",
           });

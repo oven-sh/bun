@@ -70,8 +70,8 @@ async function batch(iterations) {
   // Measure memory usage after the warmup
   const initial = usage();
   // Run batch 300 more times, each time creating 1,000 timers, waiting for them to finish, and
-  // clearing them.
-  for (let i = 0; i < 300; i++) {
+  // clearing them. Half as many under ASAN, where the full run takes almost a minute.
+  for (let i = 0; i < (isASAN ? 150 : 300); i++) {
     await batch(1_000);
   }
   // Measure memory usage again, to check that cleared timers and the objects allocated inside each
@@ -90,7 +90,7 @@ async function batch(iterations) {
       }
     }
 
-    if (delta > (isASAN ? 256 : 20)) {
+    if (delta > (isASAN ? 128 : 20)) {
       throw new Error("Memory leak detected");
     }
   }

@@ -120,9 +120,12 @@ globalThis[Symbol.for("bun:hmr")] = (modules: any, unchanged: any, id: string) =
 
 let isFirstRun = true;
 const handlers = {
-  [MessageId.version](view) {
+  [MessageId.version](view, socket: WebSocket) {
     if (td.decode(view.buffer.slice(1)) !== config.version) {
       console.error("Version mismatch, hard-reloading");
+      // Firefox closes the socket when the reload starts, and this page runs until the new one is there.
+      // A reconnect in that time gets a version frame and starts the reload again.
+      socket.onclose = null;
       fullReload();
       return;
     }
@@ -134,6 +137,7 @@ const handlers = {
       // but the issue lies in possibly outdated client files. For correctness,
       // all client files have to be HMR reloaded or proven unchanged.
       // Configuration changes are already handled by the `config.version` data.
+      socket.onclose = null;
       fullReload();
       return;
     }

@@ -4489,6 +4489,7 @@ describe("`bun audit fix`", () => {
       { name: "a-dep", from: "1.0.1", error: "404" },
       { name: "a-dep", from: "1.0.2", error: "404" },
     ]);
+    expect((await auditFix(dir, "--json", "--silent")).stdout).toBe(stdout);
     expect(exitCode).toBe(1);
   });
 

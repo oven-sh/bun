@@ -100,8 +100,8 @@ pub struct UnfixableFix {
 pub struct ManifestUnavailable {
     pub name: Box<[u8]>,
     pub from: Box<[u8]>,
-    /// With the line that was logged about it. `None` when unknown.
-    pub(crate) failure: Option<(ManifestError, bun_ast::Msg)>,
+    /// `None` when unknown. `--silent` logs no line about it.
+    pub(crate) failure: Option<(ManifestError, Option<bun_ast::Msg>)>,
 }
 
 pub struct UnmatchedAdvisory {
@@ -397,12 +397,12 @@ fn without_ansi(text: &[u8]) -> Vec<u8> {
 fn take_manifest_error(
     manager: &PackageManager,
     name: &[u8],
-) -> Option<(ManifestError, bun_ast::Msg)> {
+) -> Option<(ManifestError, Option<bun_ast::Msg>)> {
     let id = Task::Id::for_manifest(name);
     let failure = manager.manifest_failures.get(&id)?;
     (manager.log.msgs)
         .with_taken(|msgs| msgs.retain(|msg| !ManifestFailure::is_logged_as(id, msg)));
-    failure.error.zip(failure.msgs.last().cloned())
+    Some((failure.error?, failure.msgs.last().cloned()))
 }
 
 fn print_manifest_unavailable(manager: &PackageManager, items: &[ManifestUnavailable]) {
@@ -414,8 +414,8 @@ fn print_manifest_unavailable(manager: &PackageManager, items: &[ManifestUnavail
     Output::flush();
     for item in items {
         let detail = match &item.failure {
-            Some((_, msg)) => without_ansi(msg.data.text.trim_ascii()),
-            None => b"manifest not fetched".to_vec(),
+            Some((_, Some(msg))) => without_ansi(msg.data.text.trim_ascii()),
+            _ => b"manifest not fetched".to_vec(),
         };
         bun_core::warn!(
             "{}@{} was not checked for updates: {}",

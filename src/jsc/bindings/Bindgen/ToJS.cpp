@@ -6,6 +6,7 @@
 #include "ZigGlobalObject.h"
 #include "helpers.h"
 #include "streams/JSReadableStream.h"
+#include "streams/JSWritableStream.h"
 #include <JavaScriptCore/JSArray.h>
 #include <JavaScriptCore/JSArrayBuffer.h>
 #include <JavaScriptCore/JSCInlines.h>
@@ -213,6 +214,11 @@ extern "C" bool Bun__Bindgen__isBuffer(EncodedJSValue value)
 extern "C" bool Bun__Bindgen__isReadableStream(EncodedJSValue value)
 {
     return !!dynamicDowncast<WebCore::JSReadableStream>(JSValue::decode(value));
+}
+
+extern "C" bool Bun__Bindgen__isWritableStream(EncodedJSValue value)
+{
+    return !!dynamicDowncast<WebCore::JSWritableStream>(JSValue::decode(value));
 }
 
 }

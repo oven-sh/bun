@@ -5920,6 +5920,7 @@ describe.skipIf(isWindows)("a parser sees one version of a mapped file that chan
     ["Bun.markdown.ansi(input)", "x~y* z", "a*"],
     ["Bun.markdown.render(input)", "x~y* z", "a*"],
     ["Bun.markdown.react(input)", "x~y* z", "a*"],
+    ["Bun.markdown.tokens(input)", "x~y* z", "a*"],
     ["Bun.password.verifySync('x', input)", "$argon2id$~=19$m=8,t=1,p=1$aGFzaGhhc2ho$aGFzaGhhc2hoYXNoaGFzaA", "v\xa9"],
     ["[...require('node:zlib').ZipEntry.read(input)]", "~K\x05\x06".padEnd(22, "\0"), "Pa"],
   ])("%s", async (call, text, versions) => {

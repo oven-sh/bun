@@ -671,6 +671,10 @@ declare const either: Shape | Store;
         `services => { try { services.program.emit; } catch (error) { error.message = "a: " + error.message; throw error; } }`,
         "Program.emit",
       ],
+      [
+        "services => { try { services.program.emit; } catch (error) { throw new Error(error.message); } }",
+        "Program.emit",
+      ],
     ])(
       "a rule that reads anything else is skipped, and the error says what it read: %s",
       async (reads, named) => {

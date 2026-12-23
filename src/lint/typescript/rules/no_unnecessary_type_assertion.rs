@@ -9,7 +9,7 @@ use bun_lint::types::utils::{
     can_replace_assertion, get_constrained_type_at_location, get_constraint_of_type_parameter, get_contextual_type,
     get_declaration, is_nullable_type, is_type_flag_set,
 };
-use bun_lint::types::{IdSet, Signature, SyntaxKind, TsNode, Type, TypeFlags};
+use bun_lint::types::{IdSet, Signature, SignatureKind, SyntaxKind, TsNode, TsSymbol, Type, TypeFlags};
 use bun_lint::utils::ast_utils::{
     TokenOrText, UNARY_PRECEDENCE, can_tokens_be_adjacent, get_binary_operator_precedence, get_precedence,
     is_member_expression, is_start_of_expression_statement, needs_preceding_semicolon, semicolon_in_place_of_type,
@@ -224,25 +224,146 @@ fn is_type_unchanged<'a>(
         return false;
     }
     if cast.is_intersection() && !uncast.is_intersection() {
-        // `T & {}`, where `T` can't be `null` or `undefined`.
-        let cast_parts = cast.types();
-        return is_type_parameter(uncast)
-            && cast_parts.len() == 2
-            && cast_parts.contains(uncast)
-            && cast_parts
-                .iter()
-                .find(|part| *part != uncast)
-                .is_some_and(|other_part| is_empty_object_type(other_part) && !contains_type_variable(other_part))
-            && uncast.get_base_constraint_of_type().is_some_and(|constraint| match tool {
-                // The checker's `isNullableType` goes by type facts, so `any`, `unknown` and `void` aren't nullable.
-                Tool::Oxlint => !is_type_flag_set(constraint, TypeFlags::NULL | TypeFlags::UNDEFINED),
-                Tool::Eslint => !is_nullable_type(constraint),
-            });
+        return is_non_nullable_type_parameter_and_empty_object(uncast, cast, tool);
     }
     // The properties come last, because each one is looked up in every constituent of a union.
     have_same_type_arguments(uncast, cast)
         && are_mutually_assignable(uncast, cast)
         && has_same_properties(uncast, cast)
+        // tsgolint stops here. An overloaded function and one of its overloads are assignable to each other, but a call
+        // resolves against different signatures.
+        && (tool == Tool::Oxlint || has_same_signatures(uncast, cast, &mut Compared::starting_with(uncast, cast)))
+}
+
+/// `cast` is `T & {}` and `uncast` is that `T`, which can't be `null` or `undefined`.
+fn is_non_nullable_type_parameter_and_empty_object<'a>(uncast: Type<'a>, cast: Type<'a>, tool: Tool) -> bool {
+    let cast_parts = cast.types();
+    is_type_parameter(uncast)
+        && cast_parts.len() == 2
+        && cast_parts.contains(uncast)
+        && cast_parts
+            .iter()
+            .find(|part| *part != uncast)
+            .is_some_and(|other_part| is_empty_object_type(other_part) && !contains_type_variable(other_part))
+        && uncast.get_base_constraint_of_type().is_some_and(|constraint| match tool {
+            // The checker's `isNullableType` goes by type facts, so `any`, `unknown` and `void` aren't nullable.
+            Tool::Oxlint => !is_type_flag_set(constraint, TypeFlags::NULL | TypeFlags::UNDEFINED),
+            Tool::Eslint => !is_nullable_type(constraint),
+        })
+}
+
+/// How many signatures deep typescript-eslint compares the types of parameters and return types.
+const MAX_SIGNATURE_DEPTH: usize = 50;
+
+/// The pairs of types whose signatures [`has_same_signatures`] has compared or is comparing. One that comes up again
+/// counts as equivalent: a pair that differs ends the whole comparison. typescript-eslint only remembers the pairs
+/// around the current one, and compares a type that `n` nested function types mention twice each `2^n` times.
+struct Compared<'a> {
+    pairs: SmallVec<[(Type<'a>, Type<'a>); 8]>,
+    /// How many of the pairs are around the current one.
+    depth: usize,
+}
+
+impl<'a> Compared<'a> {
+    fn starting_with(uncast: Type<'a>, cast: Type<'a>) -> Self {
+        let mut pairs = SmallVec::new();
+        pairs.push((uncast, cast));
+        Compared { pairs, depth: 1 }
+    }
+}
+
+/// typescript-eslint 8.77's `hasSameSignatures`: the same call signatures and the same construct signatures, in the
+/// same order.
+fn has_same_signatures<'a>(uncast: Type<'a>, cast: Type<'a>, compared: &mut Compared<'a>) -> bool {
+    [SignatureKind::Call, SignatureKind::Construct].into_iter().all(|kind| {
+        let (uncast_signatures, cast_signatures) = (uncast.get_signatures(kind), cast.get_signatures(kind));
+        uncast_signatures.len() == cast_signatures.len()
+            && uncast_signatures.iter().zip(cast_signatures.iter()).all(|(uncast_signature, cast_signature)| {
+                is_signature_equivalent(uncast_signature, cast_signature, compared)
+            })
+    })
+}
+
+fn is_signature_equivalent<'a>(uncast: Signature<'a>, cast: Signature<'a>, compared: &mut Compared<'a>) -> bool {
+    // Comparing two generic signatures would take matching their type parameters, so they count as different.
+    if has_type_params(uncast) || has_type_params(cast) {
+        return false;
+    }
+    let (uncast_parameters, cast_parameters) = (uncast.parameters(), cast.parameters());
+    uncast_parameters.len() == cast_parameters.len()
+        && uncast_parameters.iter().zip(cast_parameters.iter()).all(|(uncast_parameter, cast_parameter)| {
+            has_same_optionality(uncast_parameter, cast_parameter)
+                && is_type_equivalent(uncast_parameter.get_type(), cast_parameter.get_type(), compared)
+        })
+        && is_type_equivalent(uncast.get_return_type(), cast.get_return_type(), compared)
+}
+
+/// typescript-eslint 8.77's `hasSameOptionality`
+fn has_same_optionality<'a>(uncast: TsSymbol<'a>, cast: TsSymbol<'a>) -> bool {
+    let is_optional = |declaration: TsNode| {
+        declaration.kind() == SyntaxKind::Parameter
+            && (declaration.has_question_token() || declaration.initializer().is_some())
+    };
+    match (uncast.value_declaration(), cast.value_declaration()) {
+        (Some(uncast), Some(cast)) => is_optional(uncast) == is_optional(cast),
+        _ => false,
+    }
+}
+
+/// typescript-eslint 8.77's `isTypeEquivalent`, for the types that a signature mentions.
+fn is_type_equivalent<'a>(uncast: Type<'a>, cast: Type<'a>, compared: &mut Compared<'a>) -> bool {
+    if compared.depth > MAX_SIGNATURE_DEPTH || !bun_core::StackCheck::init().is_safe_to_recurse() {
+        return false;
+    }
+    if uncast == cast || compared.pairs.contains(&(uncast, cast)) {
+        return true;
+    }
+    if is_type_flag_set(uncast, TypeFlags::UNDEFINED)
+        && is_type_flag_set(cast, TypeFlags::UNDEFINED)
+        && is_compiler_option_enabled(
+            uncast.file().type_checker().compiler_options(),
+            CompilerOption::ExactOptionalPropertyTypes,
+        )
+    {
+        return are_union_parts_equivalent_ignoring_undefined(uncast, cast);
+    }
+    if (is_type_flag_set(uncast, TypeFlags::NON_PRIMITIVE) && !is_type_flag_set(cast, TypeFlags::NON_PRIMITIVE))
+        || has_index_signature(uncast) != has_index_signature(cast)
+        || is_number_to_enum_assertion(uncast, cast)
+        || contains_any(uncast)
+        || contains_any(cast)
+        || (contains_type_variable(cast) && !contains_type_variable(uncast))
+    {
+        return false;
+    }
+    if cast.is_intersection() && !uncast.is_intersection() {
+        return is_non_nullable_type_parameter_and_empty_object(uncast, cast, Tool::Eslint);
+    }
+    // If `T` and `U` are functions, `T & U` and `U & T` pick different overloads.
+    if uncast.is_intersection()
+        && cast.is_intersection()
+        && (contains_type_variable(uncast) || contains_type_variable(cast))
+    {
+        return uncast.types().iter().eq(cast.types().iter());
+    }
+    if !have_same_type_arguments(uncast, cast) || !has_same_properties(uncast, cast) {
+        return false;
+    }
+    compared.pairs.push((uncast, cast));
+    compared.depth += 1;
+    let is_same = has_same_signatures(uncast, cast, compared);
+    compared.depth -= 1;
+    is_same && are_mutually_assignable(uncast, cast)
+}
+
+/// typescript-eslint 8.77's `isNumberToEnumAssertion`: `number` and a numeric enum are assignable to each other.
+fn is_number_to_enum_assertion<'a>(uncast: Type<'a>, cast: Type<'a>) -> bool {
+    let is_enum = |part: Type<'a>| is_type_flag_set(part, TypeFlags::ENUM_LIKE);
+    let has_enum = |ty: Type<'a>| union_constituents(ty).iter().any(is_enum);
+    let has_plain_number = |ty: Type<'a>| {
+        union_constituents(ty).iter().any(|part| is_type_flag_set(part, TypeFlags::NUMBER_LIKE) && !is_enum(part))
+    };
+    (has_enum(cast) && has_plain_number(uncast)) || (has_enum(uncast) && has_plain_number(cast))
 }
 
 fn is_type_literal(ty: Type) -> bool {

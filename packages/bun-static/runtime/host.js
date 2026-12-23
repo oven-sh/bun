@@ -429,8 +429,7 @@ function sweepTables() {
     const id = isYoung ? $at(youngIds, n) | 0 : n;
     const handle = $at(handles, id);
     if (handle === undefined) continue;
-    const isKept = isPinned(handle);
-    if ($c_host_release(id, +(!isKept && $c_has_one_owner($at(handles, id)))))
+    if ($c_host_release(id, +($c_has_one_owner(handle) && !isPinned(handle))))
       ($put(handles, id, undefined), handleCount--);
   }
   if (!isYoung) fullSweepAt = 2 * handleCount + leastSweep() + delay + (handles.length >> 3);

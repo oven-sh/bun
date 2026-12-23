@@ -14,17 +14,19 @@ mod upload;
 
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 use bun_sys::FdExt as _;
-use bun_uws_sys::Loop;
+use bun_uws_sys::{Loop, SocketKind};
 
 use calls::{Call, Lent};
 
 unsafe extern "C" {
     fn uws_exchange_loop(other: *const Loop) -> *const Loop;
+    fn uws_listen_socket_ask_filter(listener: *mut c_void);
     fn uws_loop_has_corked_socket(of: &Loop) -> bool;
     safe fn us_loop_next_tick_ns(of: &Loop) -> i64;
     safe fn Bun__StaticTier__lodge(own: &Loop, fd: i32) -> bool;
@@ -160,6 +162,37 @@ pub(crate) fn parse_date(text: &[u8]) -> f64 {
             Lent::utf8(text),
         ])
     })
+}
+
+static IS_HELD: AtomicBool = AtomicBool::new(true);
+
+pub(super) fn answer_is_held(is_held: bool) {
+    IS_HELD.store(is_held, Relaxed);
+}
+
+/// Whether a listening socket of the engine keeps its loop alive.
+///
+/// # Safety
+/// The socket is open and belongs to this thread. The kind is that of its clients, and the owner that of their group.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__StaticTier__isHeld(
+    listener: *mut c_void,
+    kind: SocketKind,
+    owner: *const c_void,
+) -> bool {
+    match kind {
+        SocketKind::BunListenerTcp | SocketKind::BunListenerTls => {
+            // SAFETY: such a group is a field of its owner.
+            let owner = unsafe { &*owner.cast::<crate::socket::Listener>() };
+            owner.poll_ref.is_active()
+        }
+        SocketKind::UwsHttp | SocketKind::UwsHttpTls => {
+            // SAFETY: it is one of uWebSockets, and its filter runs no JavaScript for this.
+            unsafe { uws_listen_socket_ask_filter(listener) };
+            IS_HELD.load(Relaxed)
+        }
+        _ => true,
+    }
 }
 
 /// None is for a handle that is gone. JavaScript gets NaN.

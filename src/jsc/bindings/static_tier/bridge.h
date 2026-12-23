@@ -930,6 +930,7 @@ BINDING(connect) {
   BRIDGE.hosts.grow(1), BRIDGE.members.grow(512);
   WTF::getTimeZoneOverride(BRIDGE.first_zone);
   Bun::resumeFirstFaultHandler();
+  Natives::Loop::followEngine();
   BRIDGE.limit = ARGUMENT((int)Part::Count).asNumber();
   BRIDGE.is_tracing = ARGUMENT((int)Part::Count + 1).isTrue();
   auto* structure = JSC::JSFinalObject::createStructure(vm, realm, PART(Traps), 4);
@@ -1343,6 +1344,7 @@ static B host_has_other_zone(void) {
   return WTF::getTimeZoneOverride(zone), zone != BRIDGE.first_zone;
 }
 static i64 host_microtasks(void) { return !is_connected() ? -1 : BRIDGE.realm->microtaskQueue().size(); }
+static B host_has_server(void) { return Natives::Loop::hasServer(); }
 static B host_is_serving(void) { return Natives::Loop::isServing(); }
 static B host_may_pause(void) { return Natives::Guest::isCalledByLoop && BRIDGE.depth == 1; }
 INLINE Bun::JSNextTickQueue* tick_queue(void) { return is_connected() ? uncheckedDowncast<Zig::GlobalObject>(BRIDGE.realm)->m_nextTickQueue.get() : nullptr; }

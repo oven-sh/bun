@@ -153,6 +153,7 @@ class Listener {
   #token;
   #contexts;
   #routes = [];
+  #fd = -1;
   #isHeld = false;
   /** Until its last connection has closed. */
   isOpen = false;
@@ -208,18 +209,19 @@ class Listener {
   /** Returns false if the engine has to say what is wrong. */
   listen() {
     const { unix, hostname, port, reusePort, ipv6Only } = this.place;
-    const errno = $sys.serverListen(this.id, unix, hostname, port, reusePort, ipv6Only);
-    if (errno < 0) throw listenError(errno, this.place);
-    if (errno !== 0) return false;
+    const fd = $sys.serverListen(this.id, unix, hostname, port, reusePort, ipv6Only);
+    if (fd < 0) throw listenError(fd, this.place);
+    if (!(fd >= 0)) return false;
     this.#register(true, this.#routes);
     this.firstPort = this.port ?? port;
     if (this.#contexts.length) contextsInUse.set(this, this.#contexts);
-    this.hold(true);
-    return (this.isListening = true);
+    [this.#fd, this.isListening] = [fd, true];
+    return (this.hold(true), true);
   }
   hold(wantsTo) {
     const isHeld = wantsTo && this.isOpen;
     if (isHeld !== this.#isHeld) $prelude.hold(isHeld ? 1 : -1);
+    if (this.isListening) $sys.noteListener(this.#fd, true, isHeld);
     this.#isHeld = isHeld;
   }
   get port() {
@@ -279,6 +281,7 @@ class Listener {
   stop(closesAll) {
     const closed = this.isOpen ? (this.#closed ??= Promise.withResolvers()).promise : Promise.resolve();
     if (this.isListening || (closesAll && !this.isTerminated && !this.#isClosing)) {
+      if (this.isListening) $sys.noteListener(this.#fd, false, false);
       [this.isListening, this.isTerminated] = [false, closesAll];
       contextsInUse.delete(this);
       if (closesAll) this.hold(false);

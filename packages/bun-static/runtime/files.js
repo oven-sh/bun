@@ -456,7 +456,7 @@ for (const [name, [takes, run]] of Object.entries(FILE_FUNCTIONS)) {
   HOST[`node:fs/promises.${name}`] = function call(path, ...rest) {
     "use list";
     if (($runtimeOnly(), engineLeads || !takes(path, ...rest) || (opens && mayBlock(path)))) {
-      if (__mixed && !__open && name === "readFile" && isOnDisk(path) && engineLeads && $c_host_is_serving())
+      if (__mixed && !__open && name === "readFile" && isOnDisk(path) && engineLeads && $c_host_has_server())
         if ((rest[0] == null || typeof rest[0] === "string" || $is(rest[0], "object")) && hasOnlyEncoding(rest[0]))
           return readForServer(call, textOnly(path), encodingIn(rest[0]));
       const promise = fallBack(call, undefined, path, ...rest);

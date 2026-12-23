@@ -55,6 +55,8 @@ const testOfCache = test.skipIf(
 const IN_TMPFS = `const inTmpfs = "/dev/shm/bun-static-" + process.pid + Math.random();
   fs.rmSync("file", { force: true }), fs.writeFileSync(inTmpfs, ""), fs.symlinkSync(inTmpfs, "file");
   process.on("exit", () => fs.unlinkSync(inTmpfs));`;
+/** After this, a server counts without a client. That of the engine only ages from the next turn. */
+const AGE = "await Bun.sleep(1), await Bun.sleep(1050);";
 const READS_ON_LOOP = `import fs from "node:fs";
   ${IN_TMPFS}
   const readByThisThread = () => parseInt(fs.readFileSync("/proc/thread-self/io", "utf8").slice("rchar:".length));
@@ -359,8 +361,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
         }[process.argv[2]];
         const seen = { before: await returnsToLoop() };
         const [first, second] = [await listen(), await listen()];
-        // Without a client, the others count after a second.
-        if (!["serve", "engine"].includes(process.argv[2])) await Bun.sleep(1050);
+        ${AGE}
         seen.withTwo = await usesLoop();
         first.stop(), first.stop();
         seen.withOne = await usesLoop();
@@ -377,7 +378,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     }
   });
 
-  testOfThreads("a new server counts from its first client, or after a second", async () => {
+  testOfThreads("a new server counts while a client waits, or after a second", async () => {
     using directory = tempDir("bun-static-storage", {
       "main.mjs": `${READS_ON_LOOP}
         import { once } from "node:events";
@@ -386,9 +387,13 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
         import net from "node:net";
         const usesLoop = () => readsOnLoop(() => readFile(inTmpfs));
         let count = 0;
+        function ofBun(unix) {
+          if (process.argv[2] === "listen") return Bun.listen({ unix, socket: { data() {} } });
+          return Bun.serve({ unix, fetch: () => new Response(), ...(process.argv[2] === "engine" && { http2: true }) });
+        }
         async function listen() {
           const [path, module] = ["socket" + count++, { net, http }[process.argv[2]]];
-          const server = module?.createServer().listen(path) ?? Bun.listen({ unix: path, socket: { data() {} } });
+          const server = module?.createServer().listen(path) ?? ofBun(path);
           if (module) await once(server, "listening");
           return { path, unref: () => server.unref(), stop: () => (module ? server.close() : server.stop()) };
         }
@@ -403,16 +408,11 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
         }
         const visit = ({ path }) => net.connect(path).on("error", () => {}).resume().end();
         const steps = {
-          async visited(server) {
-            await once(visit(server), "close");
-            // An accept alone counts for 100 ms.
-            await Bun.sleep(150);
-          },
           // The loop gets no turn to accept it.
           async queued(server) {
             visit(server);
             await new Promise(process.nextTick);
-            Bun.sleepSync(5);
+            Bun.sleepSync(50);
           },
           old: () => Bun.sleepSync(1050),
         };
@@ -420,22 +420,39 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
           const server = await listenOnLoop();
           await step(server);
           const [alone, other] = [await usesLoop(), await listen()];
-          console.log(name, alone, await usesLoop());
+          console.log(name, alone || (name === "old" && (await usesLoop())));
           other.stop(), server.unref();
         }`,
     });
     const output = `${directory}/main`;
     await build(`${output}.mjs`, output);
-    const stdout = "visited false false\nqueued false false\nold false false\n";
-    for (const kind of ["net", "http", "listen"]) {
+    for (const kind of ["net", "http", "listen", "serve", "engine"]) {
       const result = await run([output, kind], { BUN_STATIC_STATS: "requests" });
-      expect({ kind, ...result }).toMatchObject({ kind, stdout, stderr: "", exitCode: 0 });
+      expect({ kind, ...result }).toMatchObject({ kind, stdout: "queued false\nold false\n", exitCode: 0 });
+      expect([kind, result.stderr !== ""]).toEqual([kind, kind === "engine"]);
     }
   });
 
-  testOfThreads("after unref(), a server only counts while it has clients", async () => {
+  const AFTER_TRAFFIC = `
+    // A slow call also sends the next ones to threads, for up to five seconds.
+    async function returnsToLoop() {
+      for (const end = performance.now() + 20e3; performance.now() < end; ) if (await usesLoop()) return true;
+      return false;
+    }
+    // Traffic counts for 100 ms, which a slow machine may miss.
+    async function usesLoopAfter(send) {
+      for (;;) {
+        const start = performance.now();
+        await send(), await Bun.sleep(1);
+        if (!(await usesLoop())) return false;
+        if (performance.now() - start < 50) return true;
+      }
+    }`;
+
+  testOfThreads.each(["", "--sealed"])("after unref(), a server only counts just after traffic %s", async flag => {
     using directory = tempDir("bun-static-storage", {
       "main.mjs": `${READS_ON_LOOP}
+        ${AFTER_TRAFFIC}
         import { once } from "node:events";
         import { readFile } from "node:fs/promises";
         import http from "node:http";
@@ -443,65 +460,108 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
         import net from "node:net";
         import tls from "node:tls";
         const usesLoop = () => readsOnLoop(() => readFile(inTmpfs));
-        // A slow call also sends the next ones to threads, for up to five seconds.
-        async function returnsToLoop() {
-          for (const end = performance.now() + 15e3; performance.now() < end; ) if (await usesLoop()) return true;
-          return false;
-        }
         const [kind, hostname, keys] = [process.argv[2], "127.0.0.1", ${JSON.stringify(tls)}];
-        const mayStartEngine = at => at === process.argv[3] && new Function("/* bun:jsc */ return " + process.pid)();
-        const greet = socket => socket.on("error", () => {}).resume().write("a");
+        const serve = more => Bun.serve({
+          port: 0, hostname, idleTimeout: 0, ...more,
+          fetch: (request, server) => (server.upgrade(request) ? undefined : new Response()),
+          websocket: { message: peer => peer.send("a") },
+        });
+        const mayStartEngine = at => at === process.argv[3] && serve({ http2: true }).stop();
+        const echo = socket => socket.on("error", () => {}).pipe(socket);
+        const socket = { data: socket => socket.write("" + socket.fd) };
         async function ofNode(server) {
           await once(server.listen(0, hostname), "listening");
           return Object.assign(server, { port: server.address().port, stop: server.close });
         }
         const listen = {
-          listen: () => Bun.listen({ port: 0, hostname, socket: { data: socket => socket.write("" + socket.fd) } }),
-          net: () => ofNode(net.createServer(greet)),
-          tls: () => ofNode(tls.createServer(keys, greet)),
+          listen: () => Bun.listen({ port: 0, hostname, socket }),
+          net: () => ofNode(net.createServer(echo)),
+          tls: () => ofNode(tls.createServer(keys, echo)),
           http: () => ofNode(http.createServer({ keepAliveTimeout: 0 }, (_, response) => response.end())),
           http2: () => ofNode(http2.createServer()),
+          serve,
+          ws: serve,
+          "engine-serve": () => serve({ http2: true }),
+          "engine-ws": () => serve({ http2: true }),
+          "engine-serve-tls": () => serve({ http2: true, tls: keys }),
+          "engine-listen-tls": () => Bun.listen({ port: 0, hostname, socket, tls: keys }),
         }[kind];
         async function connect({ port }) {
-          const client = (kind === "tls" ? tls : net).connect({ port, host: hostname, ca: keys.cert });
-          if (kind !== "http2") client.write("GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n");
-          await once(client.on("error", () => {}), "data");
-          return client;
+          if (kind.endsWith("ws")) {
+            const client = new WebSocket("ws://" + hostname + ":" + port);
+            await once(client, "open");
+            return { send: () => (client.send("a"), once(client, "message")), end: () => client.close() };
+          }
+          const client = kind === "http2"
+            ? http2.connect("http://" + hostname + ":" + port)
+            : (kind.endsWith("tls") ? tls : net).connect({ port, host: hostname, ca: keys.cert });
+          await once(client.on("error", () => {}), "connect");
+          const ask = () => (client.write("GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n"), once(client, "data"));
+          return { send: kind === "http2" ? () => new Promise(done => client.ping(done)) : ask, end: () => client.destroy() };
+        }
+        function check(name, isRight) {
+          if (!isRight) console.log(name), process.exit();
         }
         mayStartEngine("first");
         const [server, other] = [await listen(), await listen()];
         mayStartEngine("listening");
         other.unref(), other.unref();
-        // Without a client, it counts after a second.
-        await Bun.sleep(1050);
-        const seen = { oneHeld: await usesLoop() };
+        ${AGE}
+        check("one is held", !(await usesLoop()));
         server.ref(), server.unref();
-        seen.idle = await returnsToLoop();
+        check("no client", await returnsToLoop());
         other.stop(), other.unref(), server.ref();
-        seen.heldAgain = await usesLoop();
-        const [first, second] = [await connect(server), await connect(server)];
+        check("held again", !(await usesLoop()));
+        const client = await connect(server);
         mayStartEngine("connected");
-        other.ref(), server.unref(), first.destroy();
-        // An accept alone counts for 100 ms.
-        await Bun.sleep(150);
-        seen.withClient = await usesLoop();
-        second.destroy();
-        seen.idleAgain = await returnsToLoop();
-        const last = await connect(server);
-        seen.withNext = await usesLoop();
-        server.stop();
-        console.log(JSON.stringify({ ...seen, stopped: await returnsToLoop() }));
-        last.destroy();`,
+        other.ref(), server.unref();
+        for (let n = 0; n < 2; n++) {
+          check("traffic", !(await usesLoopAfter(client.send)));
+          check("silent client", await returnsToLoop());
+        }
+        // Not even the first call pays for old traffic.
+        let isFree = false;
+        for (let n = 0; n < 100 && !isFree; n++) await client.send(), await Bun.sleep(200), (isFree = await usesLoop());
+        check("old traffic", isFree);
+        client.end();
+        check("client has left", await returnsToLoop());
+        server.ref(), server.stop();
+        check("stopped", await returnsToLoop());
+        console.log("done");`,
     });
     const output = `${directory}/main`;
-    await build(`${output}.mjs`, output);
-    const seen = { oneHeld: false, idle: true, heldAgain: false, withClient: false, idleAgain: true, withNext: false };
-    const stdout = JSON.stringify({ ...seen, stopped: true }) + "\n";
-    for (const kind of ["net", "tls", "http", "http2", "listen", "net first", "net listening", "net connected"]) {
-      const result = await run([output, ...kind.split(" ")], { BUN_STATIC_STATS: "requests" });
-      expect({ kind, ...result }).toMatchObject({ kind, stdout, exitCode: 0 });
-      expect([kind, result.stderr !== ""]).toEqual([kind, kind.includes(" ")]);
-    }
+    await build(`${output}.mjs`, output, ...(flag ? [flag] : []));
+    const own = ["net", "tls", "http", "http2", "listen", "serve", "ws"];
+    const beside = ["net", "serve"].flatMap(kind => ["first", "listening", "connected"].map(at => `${kind} ${at}`));
+    const kinds = [...own, ...beside, "engine-serve", "engine-ws", "engine-serve-tls", "engine-listen-tls"];
+    const results = kinds.map(async kind => {
+      const { stdout, stderr, exitCode } = await run([output, ...kind.split(" ")], { BUN_STATIC_STATS: "requests" });
+      return { kind, stdout, hasEngine: stderr !== "", exitCode };
+    });
+    expect(await Promise.all(results)).toEqual(
+      kinds.map(kind => ({ kind, stdout: "done\n", hasEngine: !own.includes(kind), exitCode: 0 })),
+    );
+  });
+
+  testOfThreads.each(["parts", "closed,parts"])("a server without %s only counts just after traffic", async without => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `${READS_ON_LOOP}
+        ${AFTER_TRAFFIC}
+        const usesLoop = () => readsOnLoop(() => Bun.file("file").text());
+        // The whole turn of a request counts.
+        const answer = async () => (Bun.sleepSync(150), new Response("" + (await usesLoop())));
+        const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: request => (request.url.endsWith("/read") ? answer() : new Response()) });
+        server.unref();
+        const get = async path => (await fetch("http://127.0.0.1:" + server.port + path)).text();
+        console.log(await usesLoop(), await get("/read"), await returnsToLoop());
+        console.log(await usesLoopAfter(() => get("/")), await returnsToLoop());
+        await Bun.file("missing").bytes().catch(error => console.log(error.code));`,
+    });
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    const built = await run([bunExe(), cli, `${output}.mjs`, "-o", output, "--without", without]);
+    expect((built.stdout + built.stderr).includes("some objects are dynamic")).toBe(without !== "parts");
+    const stdout = "true false true\nfalse true\nENOENT\n";
+    expect(await run([output])).toMatchObject({ stdout, stderr: "", exitCode: 0 });
   });
 
   testOfThreads.each(["parts", "closed,parts"])("a server without %s reads a Bun.file on a thread", async without => {
@@ -509,6 +569,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
       "main.mjs": `${READS_ON_LOOP}
         const read = () => Bun.file("file").text();
         const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+        ${AGE}
         console.log(await readsOnLoop(read), (await read()).length);
         await Bun.file("missing").bytes().catch(error => console.log(error.code));
         await server.stop();
@@ -526,6 +587,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
       using directory = tempDir("bun-static-storage", {
         "main.mjs": `import fs from "node:fs";
         const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+        ${AGE}
         const readByThisThread = () => parseInt(fs.readFileSync("/proc/thread-self/io", "utf8").slice("rchar:".length));
         const text = "aé".repeat(2 ** 16);
         async function place(path) {
@@ -572,6 +634,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
       `import fs from "node:fs";
       ${IN_TMPFS}
       using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+      ${AGE}
       fs.writeFileSync("file", Buffer.alloc(2 ** 19));
       let took = Infinity;
       for (let round = 0; round < 30 && took > 200; round++) {
@@ -588,9 +651,10 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
   );
 
   testOfMemory.each([
-    ["a server", 'Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() })', 3e5],
-    // It reads smaller ones on the loop.
+    ["a server", 'Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });' + AGE, 3e5],
+    // These read smaller ones on the loop.
     ["a new listener", 'Bun.listen({ port: 0, hostname: "127.0.0.1", socket: { data() {} } })', 3e6],
+    ["an idle server", 'Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() }).unref()', 3e6],
   ])("%s's heap gets one file at a time", async (_, server, size) => {
     using directory = tempDir("bun-static-storage", {
       "main.mjs": `import fs from "node:fs";
@@ -614,6 +678,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
       "main.mjs": `import fs from "node:fs";
         ${IN_TMPFS}
         const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+        ${AGE}
         function sum(text) {
           let hash = 0;
           for (let n = 0; n < text.length; n++) hash = (hash * 31 + text.charCodeAt(n)) | 0;
@@ -681,6 +746,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
         import fs from "node:fs";
         ${IN_TMPFS}
         using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+        ${AGE}
         fs.writeFileSync("file", Buffer.alloc(2 ** 19));
         let passed = 0;
         for (let round = 0; round < 30 && passed < 50; round++) {
@@ -711,6 +777,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
         ${IN_TMPFS}
         const peak = () => parseInt(fs.readFileSync("/proc/self/status", "utf8").split("VmHWM:")[1]) / 1024;
         const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+        ${AGE}
         fs.writeFileSync("file", "x".repeat(9e5));
         const before = peak();
         let total = 0;
@@ -746,6 +813,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     using directory = tempDir("bun-static-storage", {
       "main.mjs": `${READS_ON_LOOP}
         using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+        ${AGE}
         console.log(await readsOnLoop(() => Array.fromAsync(Bun.file("file").stream())));`,
     });
     const output = `${directory}/main`;

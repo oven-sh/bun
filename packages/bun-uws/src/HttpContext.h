@@ -136,6 +136,13 @@ public:
         return &fromSocket(s)->data;
     }
 
+    /* Calls the first filter with 0, which is no event of a connection. */
+    static void askFilter(us_socket_t *s) {
+        if (auto &filters = getSocketContextDataS(s)->filterHandlers; !filters.empty()) {
+            filters.front()(nullptr, 0);
+        }
+    }
+
 private:
     /* From accept until the TLS handshake has to be done. */
     static constexpr unsigned int HANDSHAKE_TIMEOUT_SECONDS = 10;

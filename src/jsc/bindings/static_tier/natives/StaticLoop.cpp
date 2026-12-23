@@ -35,6 +35,7 @@ extern "C" void mi_on_thread_idle_end() noexcept;
 extern "C" void Bun__StaticCodec__freeSpare();
 extern "C" bool Bun__StaticTier__hasSystem();
 extern "C" void Bun__StaticTier__holdLoop(bool);
+extern "C" bool Bun__StaticTier__isHeld(us_listen_socket_t*, uint8_t kind, void* owner);
 extern "C" void Bun__StaticTier__queueImmediates(bool endsTurn);
 extern "C" void Bun__StaticTier__runJobs();
 extern "C" void Bun__EventLoop__enter(Zig::GlobalObject*);
@@ -43,7 +44,6 @@ extern "C" bool Bun__hasJobsForCheckpoint(Zig::GlobalObject*);
 extern "C" bool Bun__isNextTickQueueNew();
 extern "C" void Bun__ageNextTickQueue();
 extern "C" us_loop_t* uws_get_loop();
-extern "C" us_loop_t* uws_exchange_loop(us_loop_t*);
 
 namespace Bun::StaticTier::Natives {
 
@@ -149,77 +149,115 @@ extern "C" void Bun__StaticTier__runLodger(us_loop_t* loop)
     }
 }
 
-// Those of acceptors.js.
-static int acceptors, heldAcceptors;
-// The held ones that do not count yet, since many a program soon calls unref() or close(). Any more count at once.
-static struct YoungAcceptors {
-    struct Entry {
-        int fd = 0;
-        MonotonicTime until;
-    };
-    std::array<Entry, 8> entries;
-    int count = 0;
-    MonotonicTime nextLook;
+// In milliseconds of the coarse clock. Many a program calls unref() or close() within the first.
+constexpr uint64_t youth = 1000, afterTraffic = 100;
 
-    void add(int fd)
-    {
-        if (std::cmp_less(count, entries.size()))
-            entries[count++] = { fd, MonotonicTime::now() + 1_s }, nextLook = {};
-    }
-    void removeIf(auto test) { count = std::remove_if(entries.begin(), entries.begin() + count, test) - entries.begin(); }
-    void remove(int fd)
-    {
-        removeIf([&](auto& entry) { return entry.fd == fd; });
-    }
-    // The loop accepts nobody during a burst of calls, so this also looks for a client that is waiting.
-    void update()
-    {
-        auto now = MonotonicTime::now();
-        if (now < nextLook)
-            return;
-        nextLook = now + 1_ms;
-        removeIf([&](auto& entry) {
-            pollfd queue { entry.fd, POLLIN, 0 };
-            return now >= entry.until || poll(&queue, 1, 0) > 0;
-        });
-    }
-} young;
-static void countAcceptors(int fd, int change, int changeOfHeld)
+// Those of acceptors.js and serve.js.
+struct Listener {
+    int fd;
+    bool isHeld;
+    uint64_t since;
+};
+static Vector<Listener, 4>* listeners;
+static void noteListener(int fd, bool isOpen, bool isHeld)
 {
-    acceptors += change, heldAcceptors += changeOfHeld;
-    change > 0 ? young.add(fd) : young.remove(fd);
+    if (!listeners)
+        listeners = new Vector<Listener, 4>;
+    if (size_t at = listeners->findIf([&](auto& known) { return known.fd == fd; }); at == notFound)
+        listeners->append({ fd, isHeld, us_internal_coarse_ms() });
+    else if (isOpen)
+        listeners->at(at).isHeld = isHeld;
+    else
+        listeners->removeAt(at);
 }
-// Their open connections. Network::accepted lacks those whose descriptor the program has seen.
-static BitVector* clients;
-static MonotonicTime lastAccept;
-void noteClient(int listener, int fd)
+static std::span<const Listener> ownListeners() { return listeners ? listeners->span() : std::span<const Listener>(); }
+
+// Whether a client has had an event since the last wait, and until when the earlier ones count.
+static bool turnHasTraffic;
+static uint64_t quietFrom;
+static void endTurn()
 {
-    young.remove(listener);
+    if (std::exchange(turnHasTraffic, false))
+        quietFrom = us_internal_coarse_ms() + afterTraffic;
+}
+// The open connections of acceptors.js. Network::accepted lacks those whose descriptor the program has seen.
+static BitVector* clients;
+void noteClient(int fd)
+{
     if (!clients)
         clients = new BitVector;
     clients->ensureSize(std::bit_ceil(fd + 1u)), clients->quickSet(fd);
-    lastAccept = MonotonicTime::now();
+    turnHasTraffic = true;
 }
-// A busy server whose connections are short often has none that is open.
-static bool hasClients() { return clients && (!clients->isEmpty() || MonotonicTime::now() - lastAccept < 100_ms); }
-// A loop has a group for each server and each kind of client.
+
+// The newest comes first. A loop has a group for each server and each kind of client.
+static bool someListener(us_loop_t* loop, auto test)
+{
+    for (auto* group = loop ? loop->data.head : nullptr; group; group = group->next) {
+        if (group->head_listen_sockets && test(*group->head_listen_sockets))
+            return true;
+    }
+    return false;
+}
 static bool listens(us_loop_t* loop)
 {
-    auto* group = loop ? loop->data.head : nullptr;
-    while (group && !group->head_listen_sockets)
-        group = group->next;
-    return group;
+    return someListener(loop, [](auto&) { return true; });
 }
+
+// The engine reports nothing, so that other programs do not pay for this.
+static us_loop_t* loopOfEngine;
+static void* pollOfGuest;
+// It starts as 0, and a listening socket never lingers.
+static size_t& sinceOf(us_listen_socket_t& listener) { return listener.s.lingered_bytes; }
+NEVER_INLINE static void lookAtEngine(us_loop_t* loop)
+{
+    static bool hasHadClient;
+    if (!listens(loop))
+        return void(hasHadClient = false);
+    someListener(loop, [](auto& listener) { return sinceOf(listener) || (sinceOf(listener) = us_internal_coarse_ms(), false); });
+    // The socket of an event may have been freed. So after the first client, outgoing ones count too.
+    for (int n = 0; n < loop->num_ready_polls && !turnHasTraffic; n++) {
+        void* poll = loop->ready_polls[n].data.ptr;
+        bool isFilePoll = loop->ready_polls[n].data.u64 >> 48;
+        if (!poll || isFilePoll || poll == pollOfGuest || poll == loop->data.wakeup_async)
+            continue;
+        auto hasClient = [&](auto& listener) { return poll == &listener || listener.accept_group->head_sockets; };
+        turnHasTraffic = hasHadClient = hasHadClient || loop->data.quic_head || someListener(loop, hasClient);
+    }
+}
+void followEngine()
+{
+    static void (*beginTick)(us_loop_t*);
+    if (!std::exchange(loopOfEngine, uws_get_loop()))
+        beginTick = std::exchange(loopOfEngine->data.pre_cb, [](us_loop_t* loop) { lookAtEngine(loop), endTurn(), beginTick(loop); });
+}
+
 bool isServing()
 {
     // Its primary may listen for it.
     static const bool isClusterWorker = getenv("NODE_UNIQUE_ID");
-    // "uws_get_loop" would make one.
-    auto* loopOfEngine = uws_exchange_loop(nullptr);
-    uws_exchange_loop(loopOfEngine);
-    if (young.count)
-        young.update();
-    return isClusterWorker || heldAcceptors > young.count || (acceptors && hasClients()) || listens(loopOfLodger) || listens(loopOfEngine);
+    if (isClusterWorker || (ownListeners().empty() && !listens(loopOfEngine)))
+        return isClusterWorker;
+    lookAtEngine(loopOfEngine);
+    uint64_t now = us_internal_coarse_ms();
+    if (turnHasTraffic || now < quietFrom)
+        return true;
+    // The loop accepts nobody during a burst of calls, so each tick of the clock has a look at the first queues.
+    static uint64_t lastLook;
+    int looks = std::exchange(lastLook, now) == now ? 0 : 8;
+    auto counts = [&](int fd, uint64_t since) {
+        pollfd queue { fd, POLLIN, 0 };
+        return now - since >= youth || (looks-- > 0 && (turnHasTraffic = poll(&queue, 1, 0) > 0));
+    };
+    return std::ranges::any_of(ownListeners(), [&](auto& own) { return own.isHeld && counts(own.fd, own.since); })
+        || someListener(loopOfEngine, [&](auto& listener) {
+               return Bun__StaticTier__isHeld(&listener, listener.accept_kind, listener.accept_group->ext) && counts(listener.s.p.state.fd, sinceOf(listener));
+           });
+}
+bool hasServer()
+{
+    return listens(loopOfLodger) || listens(loopOfEngine) || std::ranges::any_of(ownListeners(), &Listener::isHeld)
+        || isServing() || (!ownListeners().empty() && clients && !clients->isEmpty());
 }
 
 // In the data of a descriptor that does not block, and whose callback may find that it has no input after all.
@@ -267,14 +305,18 @@ static double nextEvent(int timeout, bool onlyOfBatch)
         if (now.events && poll(&now, 1, 0) == 1 && !(now.revents & ~now.events))
             return now.fd * 65536.0 + now.revents;
     }
+    if (onlyOfBatch)
+        return -1;
+    endTurn();
     // As in Bun, whatever mask the process has inherited.
     sigset_t noSignals {};
-    int count = onlyOfBatch ? 0 : epoll_pwait(poller(), batch.data(), batch.size(), roomIsDue && timeout ? trimRoom(timeout) : timeout, &noSignals);
+    int count = epoll_pwait(poller(), batch.data(), batch.size(), roomIsDue && timeout ? trimRoom(timeout) : timeout, &noSignals);
     if (count <= 0)
         return -1;
     hasHadEvents = true;
     unserved = std::span(batch).first(count), batchHasSent = false;
     eventsOfLodger = putLodgerFirst(unserved);
+    turnHasTraffic = eventsOfLodger || (clients && std::ranges::any_of(unserved, [](auto& event) { return clients->get(event.data.fd); }));
     unserved = unserved.subspan(std::max(eventsOfLodger, 1));
     if (eventsOfLodger)
         return lodger * 65536.0;
@@ -507,8 +549,7 @@ static Value startJob(Arguments job)
 {
     RELEASE_ASSERT(job.size() >= 2);
     std::list<Job> added;
-    // The files of a young server must not pile up either.
-    added.emplace_back(job.begin(), job.end()).isOfServer = heldAcceptors || isServing();
+    added.emplace_back(job.begin(), job.end()).isOfServer = hasServer();
     std::unique_lock locker(pool().lock);
     if (isComputation(job)) {
         if (pool().computations >= Bun__StaticTier__threadCount()) {
@@ -721,7 +762,7 @@ static bool postToEngine(int queue);
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
-        STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(countAcceptors), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
+        STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
         STATIC_NATIVE(postToEngine), STATIC_NATIVE(takeFile) };
     return natives;
 }
@@ -837,11 +878,18 @@ static long long beforeWait(long long limit)
     return limit < 0 ? own : std::min(own, limit);
 }
 
+static void onReadable()
+{
+    auto* loop = Loop::loopOfEngine;
+    Loop::pollOfGuest = loop->ready_polls[loop->current_ready_poll].data.ptr;
+    give(Turn::Events);
+}
+
 void join(JSC::JSGlobalObject* global, JSC::JSValue takeTurn, JSC::JSValue runTimer, bool polls)
 {
     JSC::gcProtect(takeTurn), JSC::gcProtect(runTimer);
     realm = defaultGlobalObject(global), callback = JSC::JSValue::encode(takeTurn), timerCallback = JSC::JSValue::encode(runTimer), isHere = true;
-    us_loop_set_guest(uws_get_loop(), [] { give(Turn::Events); }, beforeWait);
+    us_loop_set_guest(uws_get_loop(), onReadable, beforeWait);
     if (polls && !std::exchange(isWatched, true))
         RELEASE_ASSERT(!us_loop_watch_guest(Loop::poller()));
 }

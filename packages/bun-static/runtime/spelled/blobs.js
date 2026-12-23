@@ -76,10 +76,14 @@ const reader = (convert, convertText) =>
       const text = $c_native_take_text(0);
       return convertText && text ? convertText(text) : convert(takeBytesOfFile());
     };
-    if (isServing && !bytes && isPlainPath(file))
-      return readOnThread(promise, textOnly(file), convertText ? "text" : "buffer", take, inEngine);
-    if (typeof file === "string" && !bytes && (!isPlainPath(file) || $c_sys_status(-1, file, 1) !== ENOENT))
-      return inEngine();
+    if (
+      typeof file === "string" &&
+      !bytes &&
+      (isServing || !isPlainPath(file) || $c_sys_status(-1, file, 1) !== ENOENT)
+    )
+      return engineLeads && isPlainPath(file) && $c_host_has_server()
+        ? readOnThread(promise, textOnly(file), convertText ? "text" : "buffer", take, inEngine)
+        : inEngine();
     const finish = () => {
       if (file === 0 && (engineLeads || timeouts.length + immediates.length > 0)) return void inEngine();
       try {

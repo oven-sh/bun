@@ -204,10 +204,14 @@ std::span<uint8_t> roomForInput();
 
 namespace Loop {
 void start();
-// Whether this thread has a listening socket, its own or the engine's, or is a worker of node:cluster.
-// One of acceptors.js counts from its first client or after a second, and after unref() only while there are clients.
+// Whether clients would wait for a slow call. A listening socket, this thread's own or the engine's, counts for 100 ms after traffic.
+// Without unref(), it always does after its first second. So does a worker of node:cluster.
 bool isServing();
-void noteClient(int listener, int fd);
+// Whether the files that threads read could pile up. That includes a server that is new, or whose clients are silent.
+bool hasServer();
+void noteClient(int fd);
+// Before the engine's loop first runs.
+void followEngine();
 bool sendBehind(int fd, std::span<const uint8_t>);
 void awaitOutbox(int fd);
 // Since the runtime has last cleared it.

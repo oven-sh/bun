@@ -144,7 +144,7 @@ static int socketAccept(int listener)
         accepted = new BitVector, framed = new BitVector;
     accepted->ensureSize(std::bit_ceil(fd + 1u)), accepted->quickSet(fd);
     framed->ensureSize(accepted->size()), framed->quickClear(fd);
-    Loop::noteClient(listener, fd);
+    Loop::noteClient(fd);
     return fd;
 }
 static bool socketHasInput(int fd)

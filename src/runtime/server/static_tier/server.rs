@@ -151,13 +151,13 @@ pub(super) fn add_name(call: &mut Call<'_>) -> Outcome {
     DONE
 }
 
-/// Returns a positive number if the host name is no good, and otherwise 0 or a negative errno.
+/// Returns nothing if the host name is no good, and otherwise the descriptor or a negative errno.
 pub(super) fn listen(call: &mut Call<'_>) -> Outcome {
     let server = STATE.servers.named_by(call)?;
     let (path, host, port) = (call.utf8(), call.utf8(), call.number() as u16);
     let bare = ZBox::from_bytes(ip_address::strip_ipv6_brackets(&host));
     if !host.is_empty() && !bun_dns::is_valid_hostname(bare.as_bytes()) {
-        return Some(1.0);
+        return None;
     }
     let address = match path.is_empty() {
         true => Address::Tcp {
@@ -179,13 +179,14 @@ pub(super) fn listen(call: &mut Call<'_>) -> Outcome {
     // SAFETY: "stop" and "free" drop the listener before they close the app.
     match with_app!(server, |app| unsafe { app.listen(address, options) }) {
         Ok(listener) => {
+            let fd = listener.fd().native();
             server.listener.replace(Some(listener));
-            DONE
+            Some(fd.into())
         }
         Err(failure) if failure.dns_error == 0 && failure.error > 0 => {
             Some((-failure.error).into())
         }
-        Err(_) => Some(1.0),
+        Err(_) => None,
     }
 }
 

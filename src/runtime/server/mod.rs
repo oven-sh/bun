@@ -959,10 +959,12 @@ impl<const SSL: bool> NewServer<SSL> {
         });
     }
 
-    /// uWS filter. `+2`: accepted, before any TLS handshake. `-2`: closed, handed to another owner (a WebSocket, the socket of 'connect' / 'upgrade'), or only lingering. `-3`: a node:http connection becomes idle (it doesn't read and has nothing to send). `+3`: it has bytes to send or reads again. `-4`: it closes idle.
+    /// uWS filter. `+2`: accepted, before any TLS handshake. `-2`: closed, handed to another owner (a WebSocket, the socket of 'connect' / 'upgrade'), or only lingering. `-3`: a node:http connection becomes idle (it doesn't read and has nothing to send). `+3`: it has bytes to send or reads again. `-4`: it closes idle. `0`: a question of the static tier.
     fn on_connection_filter(&self, _socket: *mut uws_sys::us_socket_t, opened: i32) {
         let connections = &self.active_connection_count;
         match opened {
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            0 => return static_tier::answer_is_held(self.poll_ref.is_active()),
             2 => {
                 connections.set(connections.get().saturating_add(1));
                 return;

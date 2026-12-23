@@ -54,7 +54,7 @@ A trip to the engine costs 0.1 to 0.3 microseconds, so **a loop that makes one o
 - Timers, `process.nextTick`, BigInt, dates, `URL`, `Buffer`, the common decoders, the common formats of `Intl`, assertions that hold, `util.inspect`, `util.format`, `util.parseArgs`, hashes, random bytes, `EventEmitter`, `node:path`, the one-step functions of `node:zlib`, the common functions of `node:fs`, reading all of a `Bun.file` or `Bun.stdin`, `Bun.write`, and printing plain data.
 - Unless the program is closed: `node:stream`, `node:url`, `node:querystring`, `EventTarget`, `AbortController`, `structuredClone`, `util.promisify` and secret keys.
 
-Until the engine runs the event loop, the asynchronous ones of those **block**, and only answer later. After that most of them, the start of each timer, and printing objects go to the engine. Reading a small `Bun.file` only does while a server listens, and not if the kernel can give it without a wait.
+Until the engine runs the event loop, the asynchronous ones of those **block**, and only answer later. After that most of them, the start of each timer, and printing objects go to the engine. Reading a small `Bun.file` only does while a server listens (in its first second or after `unref()`, only just after traffic), and not if the kernel can give it without a wait.
 
 What `.json()`, `.bytes()`, `.arrayBuffer()`, `bun:sqlite` and Bun's parsers return arrives as static data. The chunks of the engine's streams do not, so each call of a method on one is a trip.
 A script that mostly uses file streams, `node:readline`, sockets or child processes is still inferred if it also seems to compute, or closed if it only uses them in a package or under a condition. It is then faster and smaller with `--without inference`, which gives it the system library.
@@ -149,7 +149,7 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
 - `require.cache` cannot be frozen or get a permanent property, and is another object than a `Module._cache` that is read by a computed name.
 - It uses the methods and iterators of arrays as the program has left them.
 - A printed error has no lines of source. A custom `inspect` runs twice if a later value of the same message takes the engine.
-- Most asynchronous calls on local files block, unless a server is listening. One of `node:net`, `node:http` or `Bun.listen` counts from its first client or after a second, and after `unref()` only while it has clients. `fetch` makes no progress while the program is busy. A thread sends the short requests of a program that keeps making many at once.
+- Most asynchronous calls on local files block, unless a server is listening. In its first second, and after `unref()`, a server only counts for 100 ms after traffic from a client. An open connection or a pending request is not enough. `fetch` makes no progress while the program is busy. A thread sends the short requests of a program that keeps making many at once.
 - With an `agent`, in a program that uses no module for TLS, `node-fetch` is the engine's, and its response is no instance of the imported `Response`.
 - A change to `http.STATUS_CODES` or to the prototype of `Request`, `Response`, `Headers` or `ReadableStream` does not reach the engine's servers. One to that of `IncomingMessage` does not reach a client.
 - `_http_common` is the engine's, so neither it nor a replaced `HTTPParser` has to do with the parsers of `node:http`. The `_handle` of a socket has only what Bun's modules use, and one of `Bun.connect` in its place fails with `EISCONN`.

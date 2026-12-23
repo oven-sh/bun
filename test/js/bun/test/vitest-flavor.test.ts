@@ -3965,6 +3965,54 @@ describe.concurrent("options", () => {
     });
   });
 
+  const onlyImports = `
+    import { it, describe } from "vitest";
+    import { test, describe as suite } from "bun:test";
+  `;
+
+  test("CI allows wrappers to read .only", async () => {
+    const { log, results, exitCode } = await runTests(
+      {
+        "a.test.js": `${onlyImports}
+          const methods = [it.only, describe.only, test.only, suite.only];
+          console.log(...methods.map(method => typeof method));
+          it("ordinary", () => {});
+        `,
+      },
+      [],
+      { CI: "true" },
+    );
+    expect({ log, results, exitCode }).toEqual({
+      log: ["function function function function"],
+      results: ["(pass) ordinary"],
+      exitCode: 0,
+    });
+  });
+
+  test.each(["it.only", "describe.only", "test.only", "suite.only", "it.only.each([1])"])(
+    "CI rejects a saved %s when called",
+    async method => {
+      const { log, errors, exitCode } = await runTests(
+        {
+          "a.test.js": `${onlyImports}
+            const focus = ${method};
+            console.log("saved");
+            focus("focused", () => {});
+          `,
+        },
+        [],
+        { CI: "true" },
+      );
+      expect({ log, errors, exitCode }).toEqual({
+        log: ["saved"],
+        errors: [
+          "error: .only is disabled in CI environments to prevent accidentally skipping tests. To override, set the environment variable CI=false.",
+        ],
+        exitCode: 1,
+      });
+    },
+  );
+
   test("{ only: true }", async () => {
     const files = {
       "a.test.js": `

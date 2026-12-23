@@ -125,7 +125,7 @@ bun cli.ts app.ts -o app --profile app.profile
 - The system library and `with` call a replaced iterator of arrays, and `with` a replaced `call`.
 - `delete globalThis.Map` has no effect. With `--without system`, the namespace of `path` lacks a key.
 - `instanceof` may use the own `prototype` of a bound function, and a spread misses a key that one of its getters makes enumerable.
-- With `--sealed`, a dead object in the frame of a running call keeps what it refers to. A tail call that passes such an object may use stack if the build has guessed its callee wrong.
+- With `--sealed`, a dead object in the frame of a running call keeps what it refers to.
 - The limits are 128 MB of data and 216 MB of machine code. A build that records has more code.
 
 With [the system library](DESIGN.md#the-system-library), files, child processes, signals, terminals, TCP, UDP, DNS, TLS, `node:http`, `node:http2`, `ws`, `fetch`, web streams, compression, `Bun.Image`, `Bun.Terminal`, the usual signatures and `AsyncLocalStorage` need no engine.
@@ -616,8 +616,6 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - **Large inputs of tiny pieces.** No single built-in that has been tried fills an empty heap with an input of up to 16 MB, counted after decompression. A longer one still may, which aborts, as when the results of `matchAll` are kept in another way (from 32 MB), such as by `toArray` or a function given to `Array.from`.
 - Some features are only compiled in if the source spells them, such as `RegExp.$1`. See `SPELLINGS` in `src/snapshot.ts`.
 - `JSON.parse` of a text that is nested a million deep, and a match of a pattern with more than 2,048 groups, throw a `RangeError`.
-- The segments of `Intl.Segmenter` are the same objects each time they are iterated, so a change to one stays.
-- With `--record`, tail calls may use stack, so about a million in a row throw a `RangeError`.
 - **Stack traces** have the original files, lines and names. Taking one apart keeps a program from being closed, and a closed one has no async frames. An error is printed without an excerpt of its source.
   Frames of some built-ins are missing, and the column may differ in a report, or for an implicit operation such as a conversion.
 - **The text of a function** is as the bundler prints it, with the original names of its variables.
@@ -642,7 +640,7 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
   Also as in AOT, but unlike in plain Bun, `[define]` does apply. **So a browser gets each value that a page's scripts name.**
 - A JSON file that is required by a relative path or from `__dirname` has the contents that it had during the build. A package that calls `require` under another name, as moment does for locales, only gets a file if the program's own code spells its name or that of its directory. In a package, `module.require` only works where it is spelled so, or in a helper that is called like `dynamicRequire(module, name)`.
 - An `arguments` object that is only indexed, spread, or passed to something named like `apply` or `slice.call` is an array. A method of the program's own by such a name can tell, and its changes to that list may be lost. A computed name finds no `callee` in it, and may find the methods of an array, though hardly in parts. In parts, a function that is called where it is written shares its variables between calls if it gets at its `callee` other than as `arguments.callee`. A function that replaces the iterator of arrays may still spread its own rest parameter by index.
-- Behind its end, `arguments` may miss an element of `Object.prototype`, or, unless the program is in parts, find one of `Array.prototype`. Outside of parts, so may a missing parameter of a function that has defaults and uses `arguments`. `Array.from`, and a loop that is not in parts, go by its elements even if they change its `length`.
+- Behind its end, `arguments` may miss an element of `Object.prototype`, or, unless the program is in parts, find one of `Array.prototype`. Outside of parts, so may a missing parameter of a function that has defaults and uses `arguments`.
   Unless the program is in parts, a recursion that adds an argument at each level may take 2 GB before it throws, or run out of memory if it goes through several functions.
 - `Array(-1).fill(f())` calls `f` before it throws.
 - Inside `with`, `void 0` finds a property named `undefined`. The `filter` of a typed array does not throw if its callback gives it the prototype of an array. A store to a long string's wrapper asks a proxy among its prototypes with `has`.
@@ -692,7 +690,7 @@ Known bugs:
 - In a closed program, `Error.call(this) || this` initializes `this` if the constructor seems to set a prototype, as transpiled subclasses of `Error` do. An accessor named `lastIndex` in a subclass of `RegExp` hides the pattern's own, and so does such a field in a closed program.
 - In a closed program, the methods of arrays may take what only may be a typed array for an array. `yield*` of a call that returns a finished generator gives its result again.
   Shortening a sealed array over holes throws, as does deleting or defining the `length` of a typed array. Shortening `arguments` drops its elements. `reverse` moves the holes of a sealed array. `from` of a typed array calls its function while it still iterates. Methods of an array that is billions long may throw, not throw, or try each position.
-- A built-in may see or miss what a conversion, getter, trap or comparator does to its subject meanwhile. Awaiting a thenable that gives a promise takes one job more than in Bun, as specified. An heir of a date, a buffer or a `DataView` may pass for one. `slice` of a typed array of BigInts may ignore its own `constructor`.
+- A built-in may see or miss what a conversion, getter, trap or comparator does to its subject meanwhile. An heir of a date, a buffer or a `DataView` may pass for one. `slice` of a typed array of BigInts may ignore its own `constructor`.
   `structuredClone` takes some built-ins with a plain prototype for plain objects. A pattern with such a prototype may seem to lack `lastIndex`, and an assignment may give it a second one. The system library sees built-ins that the program has replaced.
   [test/fuzzers/builtins/known.ts](test/fuzzers/builtins/known.ts) has the other corners in which built-ins differ.
 - `test/test262.ts` lists the tests that give a wrong answer.
@@ -708,7 +706,6 @@ Known bugs:
 - In `with`, a strict `eval` does not see the object, a sloppy one may miss an inherited `toString` or the like and runs a constant text as a block if a variable in it is named like a member, a method is read after its arguments, one named like `require_x` or `__name` is not called, and a store does not ask again whether the object has the name. A sloppy parameter stays tied to an element of `arguments` that is frozen, defined again or shifted away. The keys and the base of a class are as sloppy as the code around it.
 - A closed program ignores the deletion or definition of a run-time function's `name` or `length` under a computed key, and the deletion if it freezes the function later.
 - In a closed program, a symbol on the left of an operator throws before the right operand is converted, and a typed array loses the attributes of a property named `null`, `undefined`, `true` or `false`. `Array.prototype` is no array where it is mixed with other values. A spread copies a key that one of its getters has just hidden, `process.env` takes a symbol as a key, and a setter without a getter is printed as `[Getter/Setter]`.
-- In a closed program, a store goes to an inherited accessor or read-only property even if `defineProperty` has hidden that under a key that the build does not know. A callback that is passed on before `super()` can use `this` too early without an error.
 - An async function from the constructor `AsyncFunction` in a helper, or from `eval` under another name, does not stop the snapshot. If the top level calls one before anything needs run time and ignores the promise, what follows its first `await` is lost, and a rejection fails the build.
 - Adjacent top-level `const` declarations of a single file become one statement. If one needs run time, so do the others, which can make a program open.
 - Outside of parts, an array pattern that has passed the end of its source goes on if a function that a target's key calls lengthens that. In any program, if a pattern gives an element of its own source a getter, an elision may not call that and a rest may.

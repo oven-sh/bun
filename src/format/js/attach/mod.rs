@@ -16,9 +16,11 @@ mod surrounding_nodes;
 
 use super::ast_nodes::AstNodes;
 use super::comments::{Comment, CommentExt};
-use crate::options::Flavor;
-use bun_lint::ast::{Expr, File};
+use super::trivia::is_nestled_jsdoc_comment;
+use crate::options::{Flavor, Semicolons};
+use bun_lint::ast::{Expr, ExprKind, ExprTag, File};
 pub(crate) use debug::list;
+pub(crate) use surrounding_nodes::statement_after;
 use surrounding_nodes::{AttachContext, SurroundingNodes};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -134,6 +136,7 @@ pub(crate) struct Options {
     /// Prettier would parse this file with Babel instead of typescript-estree. Their trees differ in a few places.
     pub(crate) has_babel_tree: bool,
     pub(crate) experimental_ternaries: bool,
+    pub(crate) semicolons: Semicolons,
     pub(crate) flavor: Flavor,
 }
 
@@ -209,8 +212,9 @@ impl TextPositions {
         let (first, last) = self.with_same_following_node;
         if !(first <= id && id <= last) {
             let mut last = id;
-            while nodes[id].following_node.is_some()
-                && last + 1 < nodes.len()
+            while last + 1 < nodes.len()
+                && (nodes[id].following_node.is_some()
+                    || is_nestled_jsdoc_comment(comment(last), Some(comment(last + 1))))
                 && are_on_same_line(comment(last), comment(last + 1))
                 && nodes[last + 1].following_node == nodes[id].following_node
             {
@@ -246,9 +250,12 @@ fn attach_by_text_position<'a>(
 /// Prettier's `breakTies`. `ties` are consecutive comments between the same two nodes on one line. The ones at the end
 /// that are separated from the following node only by whitespace and `(` become its leading comments. The rest become
 /// trailing comments of the preceding node.
+///
+/// `type_cast` is a comment after them that counts as the start of the following node.
 fn break_ties<'a>(
     cx: &AttachContext<'a, '_>,
     ties: &mut Vec<usize>,
+    type_cast: Option<Comment<'a>>,
     nodes: &[SurroundingNodes<'a>],
     attachments: &mut [Attachment<'a>],
 ) {
@@ -260,7 +267,7 @@ fn break_ties<'a>(
     else {
         return ties.clear();
     };
-    let mut gap_end = cx.start_of(following_node);
+    let mut gap_end = type_cast.map_or_else(|| cx.start_of(following_node), |it| it.span().start);
     let mut first_leading = ties.len();
     while first_leading > 0 {
         let comment = cx.file.comment(ties[first_leading - 1] as u32).span();
@@ -308,6 +315,61 @@ fn trailing_ignore_comment_counts_for_oxfmt<'a>(
         && (between.iter()).all(|byte| matches!(byte, b' ' | b'\t' | b'=' | b':' | b',' | b';'))
 }
 
+/// For a line comment that trails `owner`, after one that trails `previous`. Prettier moves a comment out of the
+/// parentheses at the end of a statement, unless it's on its own line or trails the innermost operand. It prints
+/// `// 2 // 1` for `a = (b = c // 1⏎// 2⏎);`, and `// 1 // 2` for `a = (b = (c // 1⏎) // 2⏎);`.
+fn would_end_up_on_one_line<'a>(
+    cx: &AttachContext<'a, '_>,
+    context: &CommentContext<'a>,
+    previous: Owner<'a>,
+    owner: Owner<'a>,
+) -> bool {
+    match (previous, owner, context.nodes.preceding_node) {
+        (Owner::Node(AstNodes::ExpressionStatement(_)), ..) => {
+            cx.span_of(previous).contains(context.comment.span())
+        }
+        (
+            _,
+            Owner::Node(AstNodes::ExpressionStatement(_)),
+            Some(Owner::Node(AstNodes::AssignmentExpression(e))),
+        ) => matches!(
+            e.kind(),
+            // JSX has its comments in parentheses.
+            ExprKind::Assign { value, .. } if cx.owner_of_expr(value) == previous && value.tag() != ExprTag::Jsx
+        ),
+        _ => false,
+    }
+}
+
+/// `a ? /** @type {T} */ (b).c ?? d // prettier-ignore⏎: e`: the first comment leads `(b).c`, which isn't printed, and is
+/// before the text that's copied. Prettier throws.
+#[cold]
+fn keep_type_casts_out_of_ignored_nodes<'a>(
+    cx: &AttachContext<'a, '_>,
+    nodes: &[SurroundingNodes<'a>],
+    attachments: &mut [Attachment<'a>],
+) {
+    let key = |owner: Owner<'a>| (cx.span_of(owner).start, cx.span_of(owner).end);
+    let mut ignored: Vec<(u32, u32)> = (attachments.iter())
+        .filter(|it| it.ignore == IgnoreEffect::IgnoresOwner)
+        .map(|it| key(it.owner))
+        .collect();
+    crate::sort::sort(&mut ignored);
+    for (id, comment) in cx.file.comments_by_id().enumerate() {
+        if let Some(following_node @ Owner::Node(AstNodes::LogicalExpression(_))) =
+            nodes[id].following_node
+            && attachments[id].owner != following_node
+            && (cx.span_of(following_node)).contains(cx.span_of(attachments[id].owner))
+            && ignored.binary_search(&key(following_node)).is_ok()
+        {
+            // `write_suppressed_expression` prints what leads the parentheses.
+            attachments[id].owner = (cx
+                .cast_parens_at_start_of(following_node, comment.next_token_start()))
+            .unwrap_or(following_node);
+        }
+    }
+}
+
 /// `cast_parens`: see [`super::comments::cast_parens`].
 pub(crate) fn attach<'a>(
     file: &'a File<'a>,
@@ -323,6 +385,7 @@ pub(crate) fn attach<'a>(
     };
     let mut ties: Vec<usize> = Vec::new();
     let mut text_positions = TextPositions::NOTHING_CACHED;
+    let mut trailed_by_last_line_comment = None;
     for (id, comment) in file.comments_by_id().enumerate() {
         // The common case. See `AttachContext::list_elements_around`.
         if nodes[id].is_before_list_element
@@ -337,6 +400,16 @@ pub(crate) fn attach<'a>(
             };
             continue;
         }
+        // The two are one comment.
+        if let Some(previous) = id.checked_sub(1)
+            && is_nestled_jsdoc_comment(file.comment(previous as u32), Some(comment))
+        {
+            match ties.last() == Some(&previous) {
+                true => ties.push(id),
+                false => attached.attachments[id] = attached.attachments[previous],
+            }
+            continue;
+        }
         let context = CommentContext {
             comment,
             is_ignore_comment: comment.is_ignore_comment(options.flavor),
@@ -345,11 +418,21 @@ pub(crate) fn attach<'a>(
             is_last_comment: id + 1 == nodes.len(),
         };
         attached.has_ignore_comments |= context.is_ignore_comment;
+        // `const { a } /* comment */ : T = b`: the comment can trail `a`, in a pattern that doesn't contain it here.
+        if let Some(pattern @ Owner::Node(AstNodes::ObjectPattern(_) | AstNodes::ArrayPattern(_))) =
+            context.nodes.enclosing_node
+            && !cx.span_of(pattern).contains(comment.span())
+        {
+            let neighbors = [context.nodes.preceding_node, context.nodes.following_node];
+            let starts = neighbors.into_iter().flatten().map(|it| cx.start_of(it));
+            attached.relocated_owner_starts.extend(starts);
+        }
         let mut ignored_node = None;
-        // `handleClosureTypeCastComments` is the only rule that doesn't check the enclosing node.
+        // `handleClosureTypeCastComments` is the only rule that doesn't check the enclosing node. The `@type` can be in
+        // a comment that touches this one.
         let has_no_rule = context.nodes.is_before_list_element
-            && (context.text_position != TextPosition::EndOfLine
-                || !comment.looks_like_type_cast());
+            && !comment.looks_like_type_cast()
+            && !comment.is_indentable_block();
         let attachment = match has_no_rule {
             true => None,
             false => rules::handle_comment(&cx, &context, &mut ignored_node),
@@ -358,15 +441,36 @@ pub(crate) fn attach<'a>(
         attached.attachments[id].ignore =
             IgnoreEffect::of(ignored_node.is_some(), context.is_ignore_comment);
         attached.ignored_nodes.extend(ignored_node);
-        let Some(attachment) = attachment else {
+        let Some(mut attachment) = attachment else {
             let starts_new_run = (ties.last())
                 .is_some_and(|last| nodes[*last].following_node != nodes[id].following_node);
             if starts_new_run {
-                break_ties(&cx, &mut ties, &nodes, &mut attached.attachments);
+                break_ties(&cx, &mut ties, None, &nodes, &mut attached.attachments);
             }
             ties.push(id);
             continue;
         };
+        // `a = /*#__PURE__*/ /** @type {T} */ (b())`: Prettier prints `a /*#__PURE__*/ = ..`, where a bundler ignores it.
+        if let Some(&last) = ties.last()
+            && let Some(following_node) = nodes[id].following_node
+            && nodes[last].following_node == Some(following_node)
+            && (!nodes[id].is_before_list_element
+                || attached.attachments[last].ignore == IgnoreEffect::IgnoresOwner)
+            && cx.is_gap_after_comments(comment, cx.start_of(following_node))
+            && attachment.placement == Placement::Leading
+            && cx.is_type_cast(comment)
+        {
+            let attachments = &mut attached.attachments;
+            break_ties(&cx, &mut ties, Some(comment), &nodes, attachments);
+        }
+        if comment.is_line() && attachment.placement == Placement::Trailing {
+            if let Some(previous) = trailed_by_last_line_comment
+                && would_end_up_on_one_line(&cx, &context, previous, attachment.owner)
+            {
+                attachment.owner = previous;
+            }
+            trailed_by_last_line_comment = Some(attachment.owner);
+        }
         let SurroundingNodes {
             enclosing_node,
             preceding_node,
@@ -394,7 +498,7 @@ pub(crate) fn attach<'a>(
             ..attachment
         };
     }
-    break_ties(&cx, &mut ties, &nodes, &mut attached.attachments);
+    break_ties(&cx, &mut ties, None, &nodes, &mut attached.attachments);
     if options.flavor.is_oxfmt() && attached.has_ignore_comments {
         for (id, comment) in file.comments_by_id().enumerate() {
             let attachment = &mut attached.attachments[id];
@@ -410,6 +514,9 @@ pub(crate) fn attach<'a>(
                 attachment.ignore = IgnoreEffect::Unignored;
             }
         }
+    }
+    if attached.has_ignore_comments {
+        keep_type_casts_out_of_ignored_nodes(&cx, &nodes, &mut attached.attachments);
     }
     let ignored_starts = attached.ignored_nodes.iter().map(|node| cx.start_of(*node));
     attached.relocated_owner_starts.extend(ignored_starts);

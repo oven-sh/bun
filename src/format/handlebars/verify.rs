@@ -2,7 +2,8 @@
 //!
 //! Both are parsed, and each tree is serialized without the things the printer is free to change: how a text's words
 //! are spread over lines, quotes, how a number is written, `{{else}}{{#if a}}` versus `{{else if a}}`, everything but
-//! the letters of a style sheet, and the front matter. The two serializations must be equal.
+//! the letters of a style sheet, a script, and the front matter. The two serializations must be equal. The letters of
+//! the scripts are counted, as in HTML.
 //!
 //! With `sortTailwindcss`, the classes in a text or a string of a sorted attribute are serialized in a canonical order,
 //! each once. A class that touches what comes before or after the text has to stay in place, and so does the whitespace
@@ -23,6 +24,7 @@ pub(super) struct Writer<'a> {
     pub(super) out: Vec<u8>,
     /// Buffer for a run of adjacent texts, joined.
     pub(super) run: Vec<u8>,
+    pub(super) scripts: crate::html::verify::Reader,
     /// The number of enclosing elements in which all whitespace is significant.
     pub(super) pre_depth: usize,
     pub(super) tailwind: Option<&'a Tailwind>,
@@ -149,9 +151,9 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// With `is_in_style`, whitespace between a text and a non-text node is significant.
+    /// With `is_in_code`, whitespace between a text and a non-text node is significant.
     #[optimize(size)]
-    fn children(&mut self, nodes: &'a [NodeId], is_in_style: bool) {
+    fn children(&mut self, nodes: &'a [NodeId], is_in_code: bool) {
         if !self.stack.has_room() {
             return;
         }
@@ -173,11 +175,21 @@ impl<'a> Writer<'a> {
             if self.pre_depth > 0 {
                 self.field(b't', &run);
             } else {
-                if is_in_style && first > 0 && run.trim_ascii_start().len() < run.len() {
+                // If whitespace is ignored, a block gets lines of its own.
+                let counts = |at: Option<usize>| {
+                    let neighbor = at.and_then(|at| nodes.get(at)).filter(|_| is_in_code);
+                    neighbor.is_some_and(|it| {
+                        self.is_white_space_sensitive
+                            || !matches!(self.tree.kind(*it), Kind::BlockStatement { .. })
+                    })
+                };
+                let (before, after) = (counts(first.checked_sub(1)), counts(Some(index)));
+                let has_words = !run.trim_ascii().is_empty();
+                if before && (after || has_words) && run.trim_ascii_start().len() < run.len() {
                     self.out.push(b' ');
                 }
                 self.words(&run);
-                if is_in_style && index < nodes.len() && run.trim_ascii_end().len() < run.len() {
+                if after && has_words && run.trim_ascii_end().len() < run.len() {
                     self.out.push(b' ');
                 }
             }
@@ -231,18 +243,25 @@ impl<'a> Writer<'a> {
         self.out.push(b'>');
         let is = |name: &[u8]| tag.eq_ignore_ascii_case(name);
         let keeps_white_space = !self.is_white_space(children)
-            && (is(b"script") || is(b"textarea") || (is(b"pre") && self.is_white_space_sensitive));
+            && (is(b"textarea") || (is(b"pre") && self.is_white_space_sensitive));
+        let is_code = tag == b"style" || is(b"script");
         self.pre_depth += usize::from(keeps_white_space);
-        match (tag == b"style", children) {
-            // The style sheet may have been formatted.
-            (true, [only]) if matches!(self.tree.kind(*only), Kind::Text { .. }) => {
-                if let Kind::Text { chars } = self.tree.kind(*only) {
-                    let letters = self.text(chars).iter();
-                    let letters = letters.filter(|it| it.is_ascii_alphabetic() || !it.is_ascii());
-                    self.out.extend(letters.map(u8::to_ascii_lowercase));
-                }
+        let (tree, source) = (self.tree, self.source);
+        let texts = children.iter().map(|child| match tree.kind(*child) {
+            Kind::Text { chars } => Some(tree.text(source, chars)),
+            _ => None,
+        });
+        // The code may have been formatted. An escaped mustache starts another text.
+        match tag {
+            b"style" if texts.clone().all(|it| it.is_some()) => {
+                let letters = texts.flatten().flatten();
+                let letters = letters.filter(|it| it.is_ascii_alphabetic() || !it.is_ascii());
+                self.out.extend(letters.map(u8::to_ascii_lowercase));
             }
-            (is_style, _) => self.children(children, is_style),
+            b"script" if texts.clone().all(|it| it.is_some()) => {
+                texts.flatten().for_each(|it| self.scripts.count(it));
+            }
+            _ => self.children(children, is_code),
         }
         self.pre_depth -= usize::from(keeps_white_space);
         self.out.push(b'/');

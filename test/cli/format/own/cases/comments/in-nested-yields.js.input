@@ -1,0 +1,7 @@
+function* f() {
+  yield (yield (yield (
+    // comment
+    a
+  ).b).c).d;
+  yield (yield (yield (a /* comment */).b).c).d;
+}

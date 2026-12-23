@@ -1,6 +1,6 @@
 //! `.editorconfig`, parsed the way each of the two tools parses it. They differ.
 //!
-//! - Prettier 3.9: the package `editorconfig-without-wasm` 3.0.2, and Prettier's `editorConfigToPrettier`.
+//! - Prettier 3.10: the package `editorconfig-without-wasm` 0.2.1, and Prettier's `editorConfigToPrettier`.
 //! - oxfmt 0.72: the crate `editorconfig-parser` 0.0.4, and oxfmt's `apply_editorconfig`.
 //!
 //! Neither supports a comment after a section header or a value.

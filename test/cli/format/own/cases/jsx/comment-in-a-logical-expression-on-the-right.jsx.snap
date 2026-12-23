@@ -1,0 +1,69 @@
+------------------
+{ printWidth: 80 }
+------------------
+x =
+  a &&
+  (
+    // comment
+    <b />
+  ) &&
+  c;
+x =
+  a &&
+  (
+    // prettier-ignore
+    <b   />
+  ) &&
+  c;
+x =
+  a &&
+  (
+    <b /> // prettier-ignore
+  ) &&
+  c;
+x = a && (
+  <b   /> // prettier-ignore
+);
+x = (
+  <a>
+    {aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ||
+      bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ||
+      cccccccccccccccccccccccccccccccccccc /* comment */}
+  </a>
+);
+
+-------------------
+{ printWidth: 100 }
+-------------------
+x =
+  a &&
+  (
+    // comment
+    <b />
+  ) &&
+  c;
+x =
+  a &&
+  (
+    // prettier-ignore
+    <b   />
+  ) &&
+  c;
+x =
+  a &&
+  (
+    <b /> // prettier-ignore
+  ) &&
+  c;
+x = a && (
+  <b   /> // prettier-ignore
+);
+x = (
+  <a>
+    {aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ||
+      bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ||
+      cccccccccccccccccccccccccccccccccccc /* comment */}
+  </a>
+);
+
+===================== End =====================

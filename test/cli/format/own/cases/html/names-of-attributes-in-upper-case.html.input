@@ -1,0 +1,10 @@
+<html XMLNS><body BOTTOMMARGIN LEFTMARGIN RIGHTMARGIN TOPMARGIN>
+<span CLASS="one" HEADINGOFFSET HEADINGRESET OTHER></span>
+<my-element CLASS="one"></my-element>
+<audio LOADING></audio><video LOADING></video>
+<form REL></form><hr COLOR><isindex ACTION></isindex><pre WRAP></pre>
+<img CONTROLS ELEMENTTIMING>
+<iframe ALLOWUSERMEDIA></iframe><input ISMAP USEMAP>
+<template FOR SHADOWROOTSLOTASSIGNMENT></template>
+<table><colgroup BGCOLOR><col BGCOLOR></colgroup><thead BGCOLOR></thead><tbody BGCOLOR><tr BGCOLOR></tr></tbody><tfoot BGCOLOR></tfoot></table>
+</body></html>

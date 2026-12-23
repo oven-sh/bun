@@ -172,7 +172,12 @@ pub(crate) fn comment_start(input: &[u8]) -> Option<usize> {
         return None;
     }
     let mut outer_quote = None;
-    for (at, &byte) in input.iter().enumerate() {
+    let mut bytes = input.iter().enumerate();
+    while let Some((at, &byte)) = bytes.next() {
+        if byte == b'\\' {
+            bytes.next();
+            continue;
+        }
         if byte == b'/' && input.get(at + 1) == Some(&b'/') && outer_quote.is_none() {
             return Some(at);
         }
@@ -941,17 +946,9 @@ impl<'i> Parser<'i> {
                 Kind::TemplateEnd => break,
                 Kind::Operator if self.text_of(token) == b"${" => {
                     self.parse_pipe()?;
+                    self.expect_character(b'}')?;
                 }
-                // The end of an interpolation.
-                Kind::Character(b'}')
-                    if matches!(self.next().kind, Kind::TemplatePart | Kind::TemplateEnd)
-                        && self.next().start == token.end => {}
-                // Angular skips anything else.
-                _ => {
-                    for at in token.start..token.end {
-                        self.edit(at, Change::Put(b' '));
-                    }
-                }
+                _ => return Err(Failed),
             }
         }
         Ok(())

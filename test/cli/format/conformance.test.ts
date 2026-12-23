@@ -152,6 +152,8 @@ test.skipIf(!hasRunner).concurrent.each([
 });
 
 const knownDifferences = [
+  // The `<>` and `</>` of a fragment aren't nodes here. The fragment owns their comments.
+  "classes/jsx-as-the-super-class.tsx:109 Prettier: D JSXOpeningFragment 107, bun: D JSXFragment 107",
   // Prettier turns `a && (b && c)` into `(a && b) && c` before it attaches comments.
   "comments/before-the-parentheses-of-a-nested-chain.js:33 Prettier: T LogicalExpression 6, bun: T BinaryExpression 25",
   "comments/before-the-parentheses-of-a-nested-chain.js:50 Prettier: T BinaryExpression 42, bun: T LogicalExpression 25",
@@ -173,17 +175,32 @@ const knownDifferences = [
   "comments/between-two-non-null-marks.ts:51 Prettier: T TSNonNullExpression 48, bun: D TSNonNullExpression 48",
   "comments/between-two-non-null-marks.ts:71 Prettier: T TSNonNullExpression 68, bun: D TSNonNullExpression 68",
   "comments/between-two-non-null-marks.ts:109 Prettier: T TSNonNullExpression 98, bun: D TSNonNullExpression 98",
+  // Prettier turns `a && (b && c)` into `(a && b) && c` first.
+  "comments/in-the-parentheses-of-a-logical-expression.js:329 Prettier: T Identifier 327, bun: T LogicalExpression 322",
+  "comments/in-the-parentheses-of-a-logical-expression.js:361 Prettier: T Identifier 359, bun: T LogicalExpression 354",
+  "comments/in-the-parentheses-of-a-logical-expression.js:478 Prettier: T Identifier 476, bun: T LogicalExpression 469",
   // An `Identifier` includes its type annotation in ESTree.
   "ignore/comment-after-the-type-of-a-variable.ts:23 Prettier: T Identifier 4, bun: T BindingIdentifier 4",
   "ignore/comment-after-the-type-of-a-variable.ts:67 Prettier: T Identifier 54, bun: T BindingIdentifier 54",
   "ignore/comment-after-the-type-of-a-variable.ts:108 Prettier: T Identifier 98, bun: T BindingIdentifier 98",
   "ignore/comment-that-trails-on-its-own-line.ts:432 Prettier: T Identifier 418, bun: T BindingIdentifier 418",
-  // The `<>` and `</>` of a fragment aren't nodes here. The fragment owns their comments.
+  // As in `classes/jsx-as-the-super-class.tsx`.
   "ignore/ignore-comment-in-the-tag-of-a-fragment.jsx:12 Prettier: D JSXOpeningFragment 10, bun: D JSXFragment 10",
   "ignore/ignore-comment-in-the-tag-of-a-fragment.jsx:70 Prettier: D JSXClosingFragment 67, bun: D JSXFragment 58",
   "ignore/ignore-comment-in-the-tag-of-a-fragment.jsx:108 Prettier: D JSXOpeningFragment 106, bun: D JSXFragment 106",
+  // A pattern includes its type annotation too.
+  "ignore/pattern-with-its-type.ts:13 Prettier: D ObjectPattern 11, bun: D ObjectPattern 11",
+  "ignore/pattern-with-its-type.ts:55 Prettier: D ArrayPattern 53, bun: D ArrayPattern 53",
+  "ignore/pattern-with-its-type.ts:115 Prettier: D ObjectPattern 113, bun: D ObjectPattern 113",
+  "ignore/pattern-with-its-type.ts:166 Prettier: D ObjectPattern 164, bun: D ObjectPattern 164",
+  "ignore/pattern-with-its-type.ts:227 Prettier: L Identifier 249, bun: L BindingIdentifier 249",
+  // As in `comments/in-the-parentheses-of-a-logical-expression.js`.
+  "jsx/comment-in-a-logical-expression-on-the-right.jsx:111 Prettier: T LogicalExpression 98, bun: T JSXElement 105",
+  "jsx/comment-in-a-logical-expression-on-the-right.jsx:305 Prettier: T Identifier 268, bun: T LogicalExpression 228",
   // An attribute's `a:b` isn't a node here. A comment that trails it trails the `b`.
   "jsx/comments-next-to-the-colon-of-a-namespaced-name.jsx:249 Prettier: T JSXNamespacedName 245, bun: T Name 247",
+  // As in `ignore/pattern-with-its-type.ts`.
+  "patterns/comment-before-the-type-annotation.ts:230 Prettier: D ObjectPattern 228, bun: D ObjectPattern 228",
   // The `{ with: { .. } }` of an import type, its property and the `with` aren't nodes here. The module specifier and
   // the inner object own their comments.
   "types/comments-in-the-options-of-an-import-type.ts:63 Prettier: T ObjectExpression 21, bun: T ObjectExpression 29",
@@ -204,8 +221,15 @@ const knownDifferences = [
   // either.
   "types/prettier-ignore-in-an-import-type.ts:117 Prettier: L TSImportType 139, bun: L Name 146",
   "types/prettier-ignore-in-an-import-type.ts:174 Prettier: L ObjectExpression 196, bun: T Name 169",
-  "types/prettier-ignore-in-an-import-type.ts:249 Prettier: L Property 271, bun: T Name 242",
+  "types/prettier-ignore-in-an-import-type.ts:249 Prettier: L Property 271, bun: L ObjectExpression 277",
   "types/prettier-ignore-in-an-import-type.ts:469 Prettier: T Property 448, bun: T ObjectExpression 454",
   "types/prettier-ignore-in-an-import-type.ts:544 Prettier: T ObjectExpression 519, bun: T ObjectExpression 527",
   "types/prettier-ignore-in-an-import-type.ts:600 Prettier: T Identifier 595, bun: T Name 588",
+  "types/type-comment-that-ends-a-line-in-an-import-type.ts:29 Prettier: L Property 23, bun: T Name 16",
+  "types/type-comments-in-an-import-type.ts:29 Prettier: L ObjectExpression 46, bun: L ObjectExpression 54",
+  "types/type-comments-in-an-import-type.ts:92 Prettier: L Property 109, bun: L ObjectExpression 115",
+  "types/type-comments-in-an-import-type.ts:232 Prettier: T Property 215, bun: T ObjectExpression 221",
+  "types/type-comments-in-an-import-type.ts:321 Prettier: L ObjectExpression 346, bun: L ObjectExpression 354",
+  "types/type-comments-in-an-import-type.ts:338 Prettier: L ObjectExpression 346, bun: T Name 316",
+  "types/type-comments-in-an-import-type.ts:399 Prettier: L Property 407, bun: L ObjectExpression 413",
 ];

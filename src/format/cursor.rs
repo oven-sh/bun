@@ -13,8 +13,10 @@
 
 use crate::ir::element::{CursorMark, FormatElement};
 use crate::ir::formatter::Formatter;
+use crate::js::ast_nodes::{AsAstNodes, AstNodes, inner_of_stmt};
 use crate::js::comments::keeps_type_casts;
 use crate::js::print::binary_like_expression::should_flatten;
+use crate::js::print::program::ends_before_semicolon;
 use crate::js::utils::typescript::without_lone_operator;
 use crate::options::Flavor;
 use crate::prelude::{Format, if_group_breaks};
@@ -157,57 +159,19 @@ impl<'a> Walk<'a> {
         self.file.text()
     }
 
-    /// Prettier's `__contentEnd`: `end`, or, if a `;` comes right before `end`, the end of the code before that `;`.
-    fn content_end(&self, end: u32) -> u32 {
-        match end
-            .checked_sub(1)
-            .and_then(|at| self.text().get(at as usize))
-        {
-            Some(b';') => skip_trivia_back(self.text(), end - 1),
-            _ => end,
-        }
-    }
-
-    /// Prettier's `locEnd` for a statement or, with `is_export`, for the `export` around it.
-    fn statement_end(&self, mut statement: Stmt<'a>, is_export: bool) -> u32 {
-        if is_export {
-            return self.content_end(statement.span().end);
-        }
-        loop {
-            let span = statement.span();
-            statement = match statement.kind() {
-                StmtKind::If { yes, no, .. } => no.unwrap_or(yes),
-                StmtKind::For { body, .. }
-                | StmtKind::ForIn { body, .. }
-                | StmtKind::ForOf { body, .. }
-                | StmtKind::While { body, .. }
-                | StmtKind::With { body, .. }
-                | StmtKind::Labeled { body, .. } => body,
-                StmtKind::Expr(_)
-                | StmtKind::Import(_)
-                | StmtKind::ExportNamed(_)
-                | StmtKind::ExportStar { .. }
-                | StmtKind::ExportDefault(_)
-                | StmtKind::Return(_)
-                | StmtKind::Throw(_)
-                | StmtKind::DoWhile { .. }
-                | StmtKind::Break(_)
-                | StmtKind::Continue(_)
-                | StmtKind::Debugger => return self.content_end(span.end),
-                StmtKind::Var(declarations) => {
-                    return declarations.last().map_or(span.end, |last| last.span().end);
-                }
-                _ => return span.end,
-            };
+    /// Prettier's `locEnd` for a statement, the `export` around one, or a member.
+    fn loc_end(&self, node: AstNodes<'a>) -> u32 {
+        match ends_before_semicolon(node) {
+            true => self.file.without_semicolon(node.span()).end,
+            false => node.span().end,
         }
     }
 
     fn statement(&self, statement: Stmt<'a>) -> Item<'a> {
-        let is_export = statement.is_exported();
         Item {
             span: Span::new(
                 statement.span().start,
-                self.statement_end(statement, is_export),
+                self.loc_end(statement.as_ast_nodes()),
             ),
             kind: Kind::Stmt(statement),
         }
@@ -550,8 +514,9 @@ impl<'a> Walk<'a> {
     }
 
     fn member(&self, member: Member<'a>) -> Item<'a> {
+        let span = Span::new(member.span().start, self.loc_end(member.as_ast_nodes()));
         Item {
-            span: Self::with_decorators(member.span(), member.modifiers()),
+            span: Self::with_decorators(span, member.modifiers()),
             kind: Kind::Member(member),
         }
     }
@@ -1137,7 +1102,7 @@ impl<'a> Walk<'a> {
             Kind::Stmt(statement) if statement.is_exported() => {
                 let span = Span::new(
                     statement.span_without_export().start,
-                    self.statement_end(statement, false),
+                    self.loc_end(inner_of_stmt(statement)),
                 );
                 out.push(Item {
                     // A class's decorators can come before the `export`.
@@ -1346,7 +1311,7 @@ enum Location<'a> {
 fn locate_items<'a>(file: &'a File<'a>, offset: u32) -> Location<'a> {
     let walk = Walk {
         file,
-        ast: if file.prettier_parser().is_babel() {
+        ast: if file.prettier_parser().has_babel_tree() {
             Ast::Babel
         } else {
             Ast::Estree
@@ -1427,8 +1392,8 @@ pub(crate) struct CursorRegion {
 #[derive(Copy, Clone)]
 struct Extent {
     span: Span,
-    /// In Prettier most statements end before their `;`. Here the same statement can also be written with a span that
-    /// ends after it.
+    /// In Prettier most statements and class properties end before their `;`. Here the same node can also be written
+    /// with a span that ends after it.
     end_with_semicolon: u32,
 }
 
@@ -1470,6 +1435,7 @@ impl CursorRegion {
                 span,
                 end_with_semicolon: match kind {
                     Kind::Stmt(statement) | Kind::Declaration(statement) => statement.span().end,
+                    Kind::Member(member) => member.span().end,
                     _ => span.end,
                 },
             },

@@ -242,7 +242,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
             ..InHtml::default()
         };
         let program = |syntax: Syntax, printer: &mut Self| {
-            let flavor = printer.options.script_flavor;
+            let flavor = printer.options.format.html_flavor;
             printer
                 .out
                 .foreign(|f| js::write_program(f, code, syntax, source_type, in_html, flavor))
@@ -287,7 +287,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
             EmbeddedParser::Flow => program(Syntax::Flow, self),
             // oxfmt parses every script of a file with the same syntax.
             EmbeddedParser::Script(ScriptLanguage::TypeScript)
-                if self.options.script_flavor.is_oxfmt() =>
+                if self.options.format.html_flavor.is_oxfmt() =>
             {
                 match self.has_tsx_script() {
                     true => program(Syntax::Tsx, self),
@@ -629,20 +629,6 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
                 }
                 b"style" if is_plain => {
                     return self.print_attribute_with(attr, |printer| printer.print_style(value));
-                }
-                // In a Vue file oxfmt replaces the `babel` parser no matter what it's called for, so the handler is
-                // formatted like any script. Prettier, which can't see what's inside, hugs the result.
-                name if is_plain
-                    && data::is_event_attribute(name)
-                    && self.options.script_flavor.is_oxfmt() =>
-                {
-                    return self.print_attribute_with(attr, |printer| {
-                        printer.text_to_doc(
-                            value,
-                            EmbeddedParser::Script(ScriptLanguage::JavaScript),
-                            SourceType::Unknown,
-                        )
-                    });
                 }
                 name if is_plain && data::is_event_attribute(name) => {
                     let in_html = InHtml {

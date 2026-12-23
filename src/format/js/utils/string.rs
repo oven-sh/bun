@@ -352,11 +352,6 @@ impl std::ops::Deref for CleanedStringLiteralText<'_> {
 }
 
 impl<'a> CleanedStringLiteralText<'a> {
-    /// Its width in columns.
-    pub(crate) fn width(&self) -> usize {
-        crate::ir::width::string_width(&self.text) as usize
-    }
-
     pub(crate) fn into_text(self) -> Cow<'a, [u8]> {
         self.text
     }

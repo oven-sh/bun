@@ -108,6 +108,8 @@ impl<'o> Tags<'_, '_, 'o> {
             Kind::IeConditionalStartComment => b"]><!-->",
             Kind::Interpolation => b"}}",
             Kind::AngularIcuExpression => b"}",
+            // Prettier prints `>`.
+            Kind::AngularLetDeclaration => b"",
             Kind::Element
                 if node.has(Flags::IS_SELF_CLOSING) && !self.is_verbatim_void_without_slash(id) =>
             {
@@ -276,8 +278,8 @@ impl<'o> Tags<'_, '_, 'o> {
                 out.extend_from_slice(&rest[..rest.len().min(HTML5_DOCTYPE_START_MARKER.len())]);
             }
             Kind::AngularIcuExpression => out.push(b'{'),
-            // It has no `rawName`.
-            Kind::AngularLetDeclaration => out.extend_from_slice(b"<undefined"),
+            // Prettier prints `<undefined`.
+            Kind::AngularLetDeclaration => {}
             _ => {
                 if node.has(Flags::HAS_CONDITION) {
                     out.extend_from_slice(b"<!--[if ");

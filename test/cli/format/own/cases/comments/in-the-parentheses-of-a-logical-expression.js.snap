@@ -1,0 +1,57 @@
+------------------
+{ printWidth: 80 }
+------------------
+x =
+  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa &&
+  /* comment */
+  bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb &&
+  cccccccccccccccccccccccccccccccccccccccc;
+x =
+  /* comment */ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa &&
+  bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb &&
+  cccccccccccccccccccccccccccccccccccccccc;
+x =
+  a || b || c || d; // comment
+x =
+  a || b || c;
+  /* comment */
+x =
+  a ||
+  (b && c); // comment
+x =
+  a ||
+  /** @type {T} */ (
+    b || c // comment
+  );
+x =
+  a || b || c; // prettier-ignore
+
+-------------------
+{ printWidth: 100 }
+-------------------
+x =
+  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa &&
+  /* comment */
+  bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb &&
+  cccccccccccccccccccccccccccccccccccccccc;
+x =
+  /* comment */ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa &&
+  bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb &&
+  cccccccccccccccccccccccccccccccccccccccc;
+x =
+  a || b || c || d; // comment
+x =
+  a || b || c;
+  /* comment */
+x =
+  a ||
+  (b && c); // comment
+x =
+  a ||
+  /** @type {T} */ (
+    b || c // comment
+  );
+x =
+  a || b || c; // prettier-ignore
+
+===================== End =====================

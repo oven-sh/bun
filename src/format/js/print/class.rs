@@ -2,24 +2,27 @@ use super::decorators::FormatDecorators;
 use super::function::{FormatFunctionBody, write_parameters_and_return_type};
 use super::function_type::write_accessor_keyword;
 use super::parameters::FormatFormalParameters;
-use super::program::FormatStatements;
+use super::program::{FormatStatements, is_next_line_empty_after};
 use super::semicolon::OptionalSemicolon;
 use super::type_parameters::{FormatTSTypeParametersOptions, type_arguments, type_parameters};
+use crate::cursor::extend_node;
 use crate::js::attach::Marker;
 use crate::js::format::{
-    FormatTypeAnnotation, format_name, format_node, identifier,
-    ignored_node_terminator_follows_semi, name_without_comments,
+    FormatTypeAnnotation, format_name, format_node, identifier, name_without_comments,
 };
 use crate::js::parentheses::expression::needs_parentheses;
 use crate::js::utils::assignment_like::AssignmentLike;
 use crate::js::utils::format_node_without_trailing_comments::FormatNodeWithoutTrailingComments;
-use crate::js::utils::object::{format_computed_or_property_key, key_requires_quotes};
+use crate::js::utils::object::{
+    format_computed_or_property_key, key_loses_quotes, key_requires_quotes,
+};
 use crate::js::utils::statement_body::write_space_before_body;
 use crate::js::utils::string::{FormatLiteralStringToken, StringLiteralParentKind};
-use crate::js::utils::suppressed::FormatSuppressedNode;
 use crate::js::utils::typecast::{
-    comments_of_expression, has_comments_that_count, is_chain_expression_without_comments,
+    comments_of_expression, has_comments_that_count, is_cast_target,
+    is_chain_expression_without_comments,
 };
+use crate::js::utils::typescript::without_lone_operator;
 use crate::prelude::*;
 use crate::{format_args, write};
 
@@ -48,12 +51,14 @@ fn write_class_body<'a>(class: Class<'a>, f: &mut Formatter<'a>) {
 
     let members = format_with(|f| {
         let mut iter = class.members().iter().peekable();
-        let mut is_first = true;
+        let mut previous = None;
         while let Some(element) = iter.next() {
-            match is_first {
-                true => is_first = false,
-                false if has_empty_line_before(element, f) => write!(f, empty_line()),
-                false => write!(f, hard_line_break()),
+            match previous.replace(element) {
+                None => {}
+                Some(previous) if has_empty_line_between(previous, element, f) => {
+                    write!(f, empty_line())
+                }
+                Some(_) => write!(f, hard_line_break()),
             }
             let next_element = iter.peek().copied();
             write!(
@@ -72,8 +77,20 @@ fn write_class_body<'a>(class: Class<'a>, f: &mut Formatter<'a>) {
     }
 }
 
+/// `a = 1⏎⏎;[b] = 2`: Prettier looks for an empty line after a member. oxfmt looks for one before the next.
+fn empty_line_is_searched_before_member(f: &Formatter<'_>) -> bool {
+    f.options().flavor.is_oxfmt()
+}
+
 /// True if there's an empty line between `element` and the member before it.
-fn has_empty_line_before<'a>(element: Member<'a>, f: &Formatter<'a>) -> bool {
+fn has_empty_line_between<'a>(
+    previous: Member<'a>,
+    element: Member<'a>,
+    f: &Formatter<'a>,
+) -> bool {
+    if !empty_line_is_searched_before_member(f) {
+        return is_next_line_empty_after(previous, f);
+    }
     let span = element.span();
     // `a() {}⏎// comment⏎;⏎⏎b() {}`: the comment leads `b`, and the empty line is after the comment.
     let has_comments = !f.is_quiet() && f.comments().is_owner(Node::Member(element));
@@ -88,10 +105,7 @@ fn has_empty_line_before<'a>(element: Member<'a>, f: &Formatter<'a>) -> bool {
             comment.span().start as usize,
         );
     }
-    // `a = 1 ⏎ ⏎ ;[b] = 2`: the `;` ends the previous member, so this one follows it on the same line.
-    let follows_semicolon =
-        span.start != 0 && f.source_text().byte_at(span.start - 1) == Some(b';');
-    !follows_semicolon && f.lines_before(span) > 1
+    f.lines_before(span) > 1
 }
 
 /// A member of a class, an interface or a type literal.
@@ -102,7 +116,25 @@ pub(crate) fn write_member<'a>(member: Member<'a>, f: &mut Formatter<'a>) {
         AstNodes::AccessorProperty(_) => AssignmentLike::AccessorProperty(member).fmt(f),
         AstNodes::StaticBlock(_) => write_static_block(member, f),
         AstNodes::TSIndexSignature(_) => write_ts_index_signature(member, f),
+        AstNodes::TSPropertySignature(_) if signature_is_a_group(f) => {
+            let signature = format_with(|f| super::ts_types::write_ts_signature(member, f));
+            write!(f, group(&signature));
+        }
         _ => super::ts_types::write_ts_signature(member, f),
+    }
+}
+
+/// Prettier prints `[/* comment */⏎a]: B` on one line, and oxfmt keeps the line break. Only a comment has line breaks
+/// that are in no other group.
+pub(super) fn signature_is_a_group(f: &Formatter<'_>) -> bool {
+    !f.is_quiet() && !f.options().flavor.is_oxfmt()
+}
+
+/// `a: /* comment */⏎B`: see [`signature_is_a_group`]. For oxfmt the type is a group if a comment follows the `:`.
+pub(super) fn type_of_signature_is_a_group<'a>(ty: TypeNode<'a>, f: &Formatter<'a>) -> bool {
+    !f.is_quiet() && f.options().flavor.is_oxfmt() && {
+        let owned = (f.comments()).of_node(without_lone_operator(ty).as_ast_nodes());
+        (owned.leading.first()).is_some_and(|it| it.span().end <= ty.span().start)
     }
 }
 
@@ -238,35 +270,14 @@ fn write_constructor_keyword<'a>(keyword: Ident<'a>, f: &mut Formatter<'a>) {
     }
 }
 
-/// `static { ; }` is `static {}` for Prettier. oxfmt breaks the line between the braces.
-fn block_of_empty_statements_is_empty(f: &Formatter<'_>) -> bool {
-    !f.options().flavor.is_oxfmt()
-}
-
 /// `static { .. }`
 fn write_static_block<'a>(member: Member<'a>, f: &mut Formatter<'a>) {
     write!(f, ["static", space(), "{"]);
-    let is_empty = |body: &List<'a, Stmt<'a>>| match block_of_empty_statements_is_empty(f) {
-        true => body.iter().all(|it| it.tag() == StmtTag::Empty),
-        false => body.is_empty(),
-    };
     match member
         .func()
         .and_then(Func::body_statements)
-        .filter(|body| !is_empty(body))
+        .filter(|body| body.iter().any(|it| it.tag() != StmtTag::Empty))
     {
-        // `static {⏎;⏎// comment⏎}` is `static {⏎}⏎// comment` for oxfmt.
-        Some(body) if body.iter().all(|it| it.tag() == StmtTag::Empty) => {
-            let comments = f.comments().of_node(AstNodes::StaticBlock(member)).dangling;
-            return write!(
-                f,
-                [
-                    hard_line_break(),
-                    "}",
-                    FormatTrailingComments::Comments(comments)
-                ]
-            );
-        }
         Some(body) => write!(f, block_indent(&FormatStatements(body))),
         None => write!(
             f,
@@ -285,6 +296,7 @@ fn write_ts_index_signature<'a>(member: Member<'a>, f: &mut Formatter<'a>) {
         return;
     };
     let node = AstNodes::TSIndexSignature(member);
+    let group_start = signature_is_a_group(f).then(|| f.reserve_tag());
     for (flag, keyword) in [(Flags::STATIC, "static"), (Flags::READONLY, "readonly")] {
         if has_modifier(member, flag) {
             write!(f, [keyword, space()]);
@@ -304,16 +316,17 @@ fn write_ts_index_signature<'a>(member: Member<'a>, f: &mut Formatter<'a>) {
             );
     });
     let is_class = matches!(node.parent(), AstNodes::ClassBody(_));
-    write!(
-        f,
-        [
-            "[",
-            group(&soft_block_indent(&parameters)),
-            "]",
-            signature.return_type().map(FormatTypeAnnotation),
-            is_class.then_some(OptionalSemicolon)
-        ]
-    );
+    write!(f, ["[", group(&soft_block_indent(&parameters)), "]"]);
+    if let Some(ty) = signature.return_type() {
+        match type_of_signature_is_a_group(ty, f) {
+            true => write!(f, group(&FormatTypeAnnotation(ty))),
+            false => write!(f, FormatTypeAnnotation(ty)),
+        }
+    }
+    if let Some(start) = group_start {
+        f.group_from(start, false);
+    }
+    write!(f, is_class.then_some(OptionalSemicolon));
 }
 
 /// The `key: string` of an index signature.
@@ -346,9 +359,9 @@ impl<'a> Format<'a> for FormatIndexSignatureName<'a> {
     }
 }
 
-/// `a = class extends (⏎ b.C<D> ⏎) {}`. For Prettier the parentheses are around `b.C`, and `<D>` comes after them.
-fn super_class_type_arguments_are_in_parentheses(f: &Formatter<'_>) -> bool {
-    f.options().flavor.is_oxfmt()
+/// `a = class extends (⏎ b.C ⏎) {}`. For oxfmt it's a class like any other.
+fn super_class_can_break_in_parentheses<'a>(parent: AstNodes<'a>, f: &Formatter<'a>) -> bool {
+    matches!(parent, AstNodes::AssignmentExpression(_)) && !f.options().flavor.is_oxfmt()
 }
 
 /// The types after `implements`, or after the `extends` of an interface.
@@ -384,6 +397,7 @@ pub(crate) fn write_class<'a>(class: Class<'a>, f: &mut Formatter<'a>) {
         Node::Expr(e) if class.decorators().next().is_some() && needs_parentheses(e, f) => {
             match matches!(e.ast_parent(), AstNodes::ExportDefaultDeclaration(_))
                 && decorators_in_export_start_a_line(f)
+                && (f.comments().of_node(AstNodes::Class(class)).leading).is_empty()
             {
                 true => write!(
                     f,
@@ -399,8 +413,8 @@ pub(crate) fn write_class<'a>(class: Class<'a>, f: &mut Formatter<'a>) {
     }
 }
 
-/// Prettier's `printDecorators` starts with a line break in an `export`, even right after the line break that follows
-/// the parenthesis of `export default (@a class {})`.
+/// Prettier's `printDecorators` starts with a line break in an `export` if no comment leads the class, even right after
+/// the line break that follows the parenthesis of `export default (@a class {})`.
 fn decorators_in_export_start_a_line(f: &Formatter<'_>) -> bool {
     !f.options().flavor.is_oxfmt()
 }
@@ -435,8 +449,22 @@ impl<'a> Format<'a> for FormatClass<'a> {
         }
         write!(f, "class");
 
+        // See `handle_comment_before_extends_for_oxfmt`.
+        let comments_after_keyword = match f.is_quiet() {
+            true => CommentList::empty(),
+            false => dangling_comments_with_marker(node, Marker::Extends, f),
+        };
         // The trailing comments of the name and of the type parameters are indented.
         let head = format_with(|f| {
+            if !comments_after_keyword.is_empty() {
+                let (on_line_of_keyword, rest) = comments_after_keyword.split_at(
+                    (comments_after_keyword.iter())
+                        .take_while(|it| !it.has_newline_before())
+                        .count(),
+                );
+                write!(f, FormatTrailingComments::Comments(on_line_of_keyword));
+                write!(f, indent(&FormatTrailingComments::Comments(rest)));
+            }
             if let Some(id) = class.name() {
                 let comments = f.comments().of_name(id.span().start);
                 write!(
@@ -468,7 +496,7 @@ impl<'a> Format<'a> for FormatClass<'a> {
             }
         });
 
-        let group_mode = should_group(class, parent, f);
+        let group_mode = !comments_after_keyword.is_empty() || should_group(class, parent, f);
 
         let format_heritage_clauses = format_with(|f| {
             if let Some(extends) = super_class {
@@ -512,19 +540,16 @@ impl<'a> Format<'a> for FormatClass<'a> {
                         ]
                     );
                 } else {
-                    // `class // comment⏎implements A {}`: Prettier 3.9.9 prints `class implements // commentA {}`.
-                    let are_before_keyword = comments_are_before_implements(f)
-                        || comments.iter().any(|comment| comment.is_line());
-                    let format_inner = format_with(|f| match comments.last() {
-                        Some(last) if are_before_keyword => {
+                    let format_inner = format_with(|f| {
+                        // See `handle_comment_before_implements_for_oxfmt`.
+                        if let Some(last) = comments.last() {
                             write!(f, format_comments);
                             match last.is_line() || last.has_newline_after() {
                                 true => write!(f, hard_line_break()),
                                 false => write!(f, space()),
                             }
-                            write!(f, ["implements", space(), implements]);
                         }
-                        _ => write!(f, ["implements", space(), format_comments, implements]),
+                        write!(f, ["implements", space(), implements]);
                     });
                     match group_mode {
                         true => write!(f, [soft_line_break_or_space(), group(&format_inner)]),
@@ -576,19 +601,15 @@ impl<'a> Format<'a> for FormatSuperClass<'a> {
         // A JSX element writes its own comments, and so does the content of a `ChainExpression`.
         let comments = (!f.is_quiet()
             && super_class_comments_wrap_type_arguments(f)
-            && extends.tag() != ExprTag::Jsx
+            && (extends.tag() != ExprTag::Jsx
+                || is_cast_target(extends, f)
+                || f.comments().is_ignored(extends.as_ast_nodes()))
             && !is_chain_expression_without_comments(extends, f))
         .then(|| comments_of_expression(extends, f));
         let type_arguments = type_arguments(class.extends_args(), Node::Class(class));
-        let are_type_arguments_in_parentheses = super_class_type_arguments_are_in_parentheses(f);
-        let content = format_with(|f| {
-            match comments {
-                Some(_) => write!(f, FormatNodeWithoutTrailingComments(&extends)),
-                None => write!(f, extends),
-            }
-            if are_type_arguments_in_parentheses {
-                write!(f, type_arguments);
-            }
+        let content = format_with(|f| match comments {
+            Some(_) => write!(f, FormatNodeWithoutTrailingComments(&extends)),
+            None => write!(f, extends),
         });
 
         // They're written here, so `extends` doesn't write them again.
@@ -604,10 +625,7 @@ impl<'a> Format<'a> for FormatSuperClass<'a> {
             write!(f, FormatLeadingComments::Comments(leading_comments));
         }
         // Prettier's `printSuperClass`.
-        if matches!(
-            AstNodes::Class(class).parent(),
-            AstNodes::AssignmentExpression(_)
-        ) {
+        if super_class_can_break_in_parentheses(AstNodes::Class(class).parent(), f) {
             let content = content.memoized();
             write!(
                 f,
@@ -619,9 +637,7 @@ impl<'a> Format<'a> for FormatSuperClass<'a> {
         } else {
             content.fmt(f);
         }
-        if !are_type_arguments_in_parentheses {
-            write!(f, type_arguments);
-        }
+        write!(f, type_arguments);
         if let Some(comments) = comments {
             write!(f, FormatTrailingComments::Comments(comments.trailing));
         }
@@ -631,11 +647,6 @@ impl<'a> Format<'a> for FormatSuperClass<'a> {
 /// Prettier's `hasMultipleHeritage`.
 fn has_multiple_heritage(class: Class<'_>) -> bool {
     usize::from(class.extends().is_some()) + class.implements().len() > 1
-}
-
-/// `class /* comment */ implements A {}` is `class implements /* comment */ A {}` for Prettier.
-fn comments_are_before_implements(f: &Formatter<'_>) -> bool {
-    f.options().flavor.is_oxfmt()
 }
 
 /// `class A extends B⏎// comment⏎⏎implements C {}`: oxfmt keeps the empty line after the comment.
@@ -685,7 +696,7 @@ fn should_group<'a>(class: Class<'a>, parent: AstNodes<'a>, f: &Formatter<'a>) -
     };
     match (super_class, implements.first()) {
         (Some(super_class), _) => {
-            !matches!(parent, AstNodes::AssignmentExpression(_))
+            !super_class_can_break_in_parentheses(parent, f)
                 && class.extends_args().is_empty()
                 && is_member(super_class)
         }
@@ -704,7 +715,50 @@ struct FormatClassElementWithSemicolon<'a> {
     next_element: Option<Member<'a>>,
 }
 
-impl FormatClassElementWithSemicolon<'_> {
+/// True if a `;` is printed between the property `element` and `next`.
+pub(crate) fn has_semicolon_between<'a>(
+    element: Member<'a>,
+    next: Member<'a>,
+    semicolons: Semicolons,
+) -> bool {
+    let element = FormatClassElementWithSemicolon {
+        element,
+        next_element: Some(next),
+    };
+    semicolons.is_always() || element.needs_semicolon()
+}
+
+fn is_named(member: Member<'_>, names: &[&[u8]]) -> bool {
+    (member.key()).is_some_and(
+        |key| matches!(key.kind(), KeyKind::Ident(name) if names.contains(&name.bytes())),
+    )
+}
+
+impl<'a> FormatClassElementWithSemicolon<'a> {
+    /// Prettier prints `a = 1; "in"() {}` as `a = 1⏎in() {}`, and `a = 1⏎as`, which is a cast for flow-parser. To
+    /// `a⏎in() {}` it adds the `;` the next time.
+    fn next_name_continues_value(&self, f: &Formatter<'a>) -> bool {
+        let Some((next, key)) = self.next_element.and_then(|it| Some((it, it.key()?))) else {
+            return false;
+        };
+        if key.span(f.file()).start != next.span().start {
+            return false;
+        }
+        match key.kind() {
+            KeyKind::String(name) => {
+                matches!(name.bytes(), b"in" | b"instanceof")
+                    && key_loses_quotes(key, next.as_ast_nodes(), f)
+                    && !f.comments().is_ignored(next.as_ast_nodes())
+            }
+            _ => {
+                self.element.init().is_some()
+                    && f.file().is_flow()
+                    && !f.context().has_babel_tree()
+                    && is_named(next, &[b"as", b"satisfies"])
+            }
+        }
+    }
+
     /// Prettier's `shouldPrintSemicolonAfterClassProperty`: true if the property `element` still needs a `;` with
     /// `semi: false`.
     fn needs_semicolon(&self) -> bool {
@@ -712,39 +766,35 @@ impl FormatClassElementWithSemicolon<'_> {
         // `static;`, `get;`, `set;`
         if element.init().is_none()
             && element.ty().is_none()
-            && element.key().is_some_and(|key| {
-                matches!(key.kind(), KeyKind::Ident(name) if matches!(name.bytes(), b"static" | b"get" | b"set"))
-            })
+            && is_named(element, &[b"static", b"get", b"set"])
         {
             return true;
         }
         let Some(next) = self.next_element else {
             return false;
         };
-        if [
-            Flags::STATIC,
-            Flags::PUBLIC,
-            Flags::PROTECTED,
-            Flags::PRIVATE,
-            Flags::READONLY,
-        ]
-        .into_iter()
-        .any(|flag| has_modifier(next, flag))
-        {
+        let (mut starts, mut variance) = (
+            Flags::STATIC | Flags::PUBLIC | Flags::PROTECTED | Flags::PRIVATE,
+            Flags::IN | Flags::OUT,
+        );
+        match element.file().is_flow() {
+            true => variance |= Flags::READONLY,
+            false => starts |= Flags::READONLY,
+        }
+        let modifiers = (next.modifiers().iter()).fold(Flags::empty(), |all, it| all | it.flag());
+        if modifiers.intersects(starts) {
             return false;
         }
 
         // What follows would be parsed as the rest of this property: `in`, `[a]`, `*a() {}`.
         let is_computed = next.key().is_some_and(Key::is_computed);
-        if next.key().is_some_and(|key| {
-            matches!(key.kind(), KeyKind::Ident(name) if matches!(name.bytes(), b"in" | b"instanceof"))
-        }) {
+        if is_named(next, &[b"in", b"instanceof"]) {
             return true;
         }
-        // Flow's `+a`, `-a`
+        // Flow's `+a`, `-a`, `readonly a`
         if next.kind() == MemberKind::Property
-            && (has_modifier(next, Flags::IN) || has_modifier(next, Flags::OUT))
-            && !has_modifier(next, Flags::AMBIENT)
+            && modifiers.intersects(variance)
+            && !modifiers.contains(Flags::AMBIENT)
         {
             return true;
         }
@@ -761,49 +811,14 @@ impl FormatClassElementWithSemicolon<'_> {
     }
 }
 
-impl<'a> FormatClassElementWithSemicolon<'a> {
-    /// See [`ignored_node_terminator_follows_semi`].
-    fn write_ignored_without_terminator(&self, f: &mut Formatter<'a>) {
-        let span = self.element.span();
-        let has_terminator = match self.element.kind() {
-            MemberKind::Property | MemberKind::IndexSignature => true,
-            _ => self.element.func().is_some_and(|func| !func.has_body()),
-        };
-        let content = match has_terminator {
-            true => f.file().without_semicolon(span),
-            false => span,
-        };
-        let terminator = has_terminator
-            && match f.options().semicolons {
-                Semicolons::Always => true,
-                Semicolons::AsNeeded => {
-                    self.element.kind() == MemberKind::Property && self.needs_semicolon()
-                }
-            };
-        let node = self.element.as_ast_nodes();
-        write!(
-            f,
-            [
-                leading_comments(node),
-                FormatSuppressedNode(content),
-                terminator.then_some(";"),
-                trailing_comments(node)
-            ]
-        );
-    }
-}
-
 impl<'a> Format<'a> for FormatClassElementWithSemicolon<'a> {
     fn fmt(&self, f: &mut Formatter<'a>) {
         let node = self.element.as_ast_nodes();
-        let is_ignored = !f.is_quiet() && f.comments().is_ignored(node);
-        if is_ignored && ignored_node_terminator_follows_semi(f) {
-            return self.write_ignored_without_terminator(f);
-        }
         let needs_semi = self.element.kind() == MemberKind::Property
             && match f.options().semicolons {
-                Semicolons::Always => !is_ignored,
-                Semicolons::AsNeeded => self.needs_semicolon(),
+                // An ignored property is written with its `;`.
+                Semicolons::Always => f.is_quiet() || !f.comments().is_ignored(node),
+                Semicolons::AsNeeded => self.needs_semicolon() || self.next_name_continues_value(f),
             };
         let is_added_after_comments =
             f.options().semicolons.is_as_needed() && needed_semicolon_is_after_comments(f);
@@ -811,14 +826,9 @@ impl<'a> Format<'a> for FormatClassElementWithSemicolon<'a> {
             return write!(f, [self.element, needs_semi.then_some(";")]);
         }
         // The `;` is part of the member, so the comments that trail the member come after it.
-        write!(
-            f,
-            [
-                FormatNodeWithoutTrailingComments(&self.element),
-                ";",
-                trailing_comments(node)
-            ]
-        );
+        write!(f, [FormatNodeWithoutTrailingComments(&self.element), ";"]);
+        extend_node(self.element.span(), f);
+        write!(f, trailing_comments(node));
     }
 }
 

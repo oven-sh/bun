@@ -7,7 +7,7 @@ use crate::js::ast_nodes::inner_of_stmt;
 use crate::js::format::{FormatDeclaration, format_ignorable_name, format_node, write_declaration};
 use crate::js::utils::suppressed::FormatSuppressedNode;
 use crate::prelude::*;
-use crate::write;
+use crate::{format_args, write};
 
 /// `export // comment⏎@a class B {}`: Prettier prints the comment after `export `. oxfmt starts a new line after
 /// `export`, as it always does before decorators.
@@ -24,8 +24,7 @@ fn ignored_variable_declaration_is_copied_with_its_semicolon(f: &Formatter<'_>) 
 /// a body and a module without a body, so it's copied with them, regardless of the options.
 ///
 /// Both tools do that after `export`. When the whole statement is ignored, oxfmt prints the `;` according to the
-/// options. See
-/// [`ignored_node_terminator_follows_semi`](crate::js::format::ignored_node_terminator_follows_semi).
+/// options. See `ignored_node_terminator_follows_semi` in `format.rs`.
 fn is_ignored_with_its_semicolon<'a>(statement: Stmt<'a>, f: &Formatter<'a>) -> bool {
     let ends_with_its_semicolon = match statement.kind() {
         StmtKind::TypeAlias(_) | StmtKind::ImportEquals(_) => true,
@@ -116,28 +115,20 @@ pub(crate) fn write_exported_declaration<'a>(statement: Stmt<'a>, f: &mut Format
                 true => write!(f, [keyword, hard_line_break()]),
                 false => write!(f, keyword_and_space),
             }
-            // Prettier's `printDecorators` starts with a line break, even right after the one that ends a comment.
+            // Prettier's `printDecorators`
             let class_node = AstNodes::Class(class);
-            let follows_line_break = !f.is_quiet()
-                && !starts_a_line
-                && (f.comments().of_node(class_node).leading.last())
-                    .is_some_and(|last| last.is_line() || last.has_newline_after());
+            let follows_comment = !starts_a_line
+                && !f.is_quiet()
+                && !f.comments().of_node(class_node).leading.is_empty();
             format_node(class_node, f, |f| {
                 write!(
                     f,
-                    [
-                        follows_line_break.then_some(empty_line()),
-                        FormatDecorators::new(
-                            class.decorators(),
-                            match starts_a_line {
-                                true => class_node,
-                                false => node,
-                            }
-                        ),
-                        hard_line_break()
-                    ]
+                    group(&format_args!(
+                        (!follows_comment).then_some(hard_line_break()),
+                        FormatDecorators::new(class.decorators(), node),
+                        format_with(|f| write_declaration(statement, f))
+                    ))
                 );
-                write_declaration(statement, f);
             });
         }
     }

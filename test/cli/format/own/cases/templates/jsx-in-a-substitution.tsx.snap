@@ -45,7 +45,7 @@ switch (<a />) {
 }
 class B {
   #c;
-  d = <a />.#c;
+  d = (<a />).#c;
   static e = <a />;
   accessor f = <a />;
   [<a />] = 1;
@@ -119,7 +119,7 @@ switch (<a />) {
 }
 class B {
   #c;
-  d = <a />.#c;
+  d = (<a />).#c;
   static e = <a />;
   accessor f = <a />;
   [<a />] = 1;

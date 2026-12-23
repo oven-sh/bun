@@ -1,0 +1,6 @@
+class A {
+  a = 1;
+  async "in"() {}
+  b = 1;
+  get "instanceof"() {}
+}

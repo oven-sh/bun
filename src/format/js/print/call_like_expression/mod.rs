@@ -112,11 +112,7 @@ fn keeps_arguments_on_one_line<'a>(e: Expr<'a>, call: Call<'a>, f: &Formatter<'a
     is_template_on_its_own_line_only_argument(call.args(), f)
         || is_simple_module_import(call, f)
         || is_commonjs_or_amd_module_definition(e, call, f)
-        || (is_test_call_expression_in_flavor(e, f)
-            && !call
-                .args()
-                .iter()
-                .any(|argument| is_cast_target(argument, f)))
+        || is_test_call_expression_in_flavor(e, f)
 }
 
 pub(crate) fn write_new_expression<'a>(e: Expr<'a>, call: Call<'a>, f: &mut Formatter<'a>) {

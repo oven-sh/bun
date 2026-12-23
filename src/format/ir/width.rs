@@ -1,6 +1,9 @@
 //! Prettier's `getStringWidth`: a text's width in columns.
 
-use super::width_tables::{EMOJI, EMOJI_MODIFIER_BASE, NARROW_EMOJI, OXFMT_ZERO_WIDTH, WIDE};
+use super::width_tables::{
+    EMOJI, EMOJI_MODIFIER_BASE, NARROW_EMOJI, OXFMT_UNASSIGNED, OXFMT_ZERO_WIDTH, WIDE,
+    ZERO_WIDTH_MARK,
+};
 use crate::options::Flavor;
 use bun_core::lexer::is_in_ranges;
 
@@ -16,11 +19,17 @@ fn is_regional_indicator(c: u32) -> bool {
     (0x1F1E6..=0x1F1FF).contains(&c)
 }
 
+/// The `unicode-width` crate, which oxfmt measures with, is a version of Unicode behind.
+fn is_unassigned(c: u32, flavor: Flavor) -> bool {
+    flavor.is_oxfmt() && is_in_ranges(OXFMT_UNASSIGNED, c)
+}
+
 /// Returns how many characters at the start of `chars` form one emoji, as the `emoji-regex` package defines it. This
 /// accepts any sequence that's joined like an emoji, while the package only accepts the ones recommended for
 /// interchange.
-fn emoji_len(chars: &[u32]) -> usize {
+fn emoji_len(chars: &[u32], flavor: Flavor) -> usize {
     let at = |i: usize| chars.get(i).copied().unwrap_or(0);
+    let is_emoji = |c: u32| is_in_ranges(EMOJI, c) && !is_unassigned(c, flavor);
     let first = at(0);
     if matches!(first, 0x23 | 0x2A | 0x30..=0x39) {
         let mark = if at(1) == VARIATION_SELECTOR_16 { 2 } else { 1 };
@@ -33,7 +42,7 @@ fn emoji_len(chars: &[u32]) -> usize {
     if is_regional_indicator(first) {
         return if is_regional_indicator(at(1)) { 2 } else { 0 };
     }
-    if !is_in_ranges(EMOJI, first) {
+    if !is_emoji(first) {
         return 0;
     }
     let mut len = 0;
@@ -54,7 +63,7 @@ fn emoji_len(chars: &[u32]) -> usize {
                 len += 1;
             }
         }
-        if at(len) == ZERO_WIDTH_JOINER && is_in_ranges(EMOJI, at(len + 1)) {
+        if at(len) == ZERO_WIDTH_JOINER && is_emoji(at(len + 1)) {
             len += 1;
         } else {
             return len;
@@ -62,8 +71,8 @@ fn emoji_len(chars: &[u32]) -> usize {
     }
 }
 
-/// The `unicode-width` crate, which oxfmt measures with, counts every character up to U+00A0 in a text as one column.
-/// Prettier gives a control character zero width.
+/// The `unicode-width` crate counts every character up to U+00A0 in a text as one column. Prettier gives a control
+/// character zero width.
 fn control_character_has_width(flavor: Flavor) -> bool {
     flavor.is_oxfmt()
 }
@@ -150,7 +159,7 @@ fn width_of_characters(text: &[u8], flavor: Flavor) -> u32 {
                     c,
                     0x605 | 0x890..=0x891 | 0x8E2 | 0x200C..=0x200D | 0x2065..=0x2069
                 ));
-        let emoji_len = match emoji_len(&chars[i..]) {
+        let emoji_len = match emoji_len(&chars[i..], flavor) {
             // No emoji that `emoji-regex` knows starts with a skin tone, so the joiner after it counts as a column.
             2.. if is_skin_tone(c) && !flavor.is_oxfmt() => 1,
             len => len,
@@ -170,12 +179,14 @@ fn width_of_characters(text: &[u8], flavor: Flavor) -> u32 {
         i += 1;
         width += match c {
             0..=0x1F | 0x7F..=0x9F => u32::from(control_character_has_width(flavor)),
-            0x20..=0x7E => 1,
-            0x300..=0x36F | 0xFE00..=0xFE0F => 0,
+            // The most common scripts don't need a table.
+            0x20..=0x7E | 0xC0..=0x2FF | 0x370..=0x482 => 1,
+            0x4E00..=0x9FFF | 0xAC00..=0xD7A3 => 2,
+            _ if !flavor.is_oxfmt() && is_in_ranges(ZERO_WIDTH_MARK, c) => 0,
             _ if is_alef_of_ligature => 0,
             _ if flavor.is_oxfmt() && ends_ligature(&chars[..i - 1], c) => 0,
             _ if flavor.is_oxfmt() && is_in_ranges(OXFMT_ZERO_WIDTH, c) => 0,
-            _ if is_in_ranges(WIDE, c) => 2,
+            _ if is_in_ranges(WIDE, c) && !is_unassigned(c, flavor) => 2,
             _ => 1,
         };
     }

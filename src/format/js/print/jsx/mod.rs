@@ -51,26 +51,38 @@ fn write_jsx_identifier<'a>(span: Span, f: &mut Formatter<'a>) {
     write_name(name, f);
 }
 
+/// `</* comment */ a />` and `<// comment⏎a />` for oxfmt.
+fn comment_touches_bracket_of_opening_tag(f: &Formatter<'_>) -> bool {
+    f.options().flavor.is_oxfmt()
+}
+
+/// Prettier's `printJsxElementName`.
+struct FormatJsxElementName<'a>(Expr<'a>, JsxTag);
+
+impl<'a> Format<'a> for FormatJsxElementName<'a> {
+    fn fmt(&self, f: &mut Formatter<'a>) {
+        let (name, tag) = (FormatJsxName(self.0), self.1);
+        if f.is_quiet() || (tag == JsxTag::Opening && comment_touches_bracket_of_opening_tag(f)) {
+            return write!(f, name);
+        }
+        let leading_comments = f.comments().of_node(self.0.as_ast_nodes()).leading;
+        if leading_comments.iter().any(|comment| comment.is_line()) {
+            write!(
+                f,
+                [
+                    indent(&format_args!(hard_line_break(), name)),
+                    (tag == JsxTag::Closing).then_some(hard_line_break())
+                ]
+            );
+        } else {
+            write!(f, [(!leading_comments.is_empty()).then_some(space()), name]);
+        }
+    }
+}
+
 /// `</a>`. Prettier's `printJsxClosingElement`.
 fn write_jsx_closing_element<'a>(name: Expr<'a>, f: &mut Formatter<'a>) {
-    if f.is_quiet() {
-        return write!(f, ["</", FormatJsxName(name), ">"]);
-    }
-    let leading_comments = f.comments().of_node(name.as_ast_nodes()).leading;
-    let name = FormatJsxName(name);
-    write!(f, "</");
-    if leading_comments.iter().any(|comment| comment.is_line()) {
-        write!(
-            f,
-            [
-                indent(&format_args!(hard_line_break(), name)),
-                hard_line_break()
-            ]
-        );
-    } else {
-        write!(f, [(!leading_comments.is_empty()).then_some(space()), name]);
-    }
-    write!(f, ">");
+    write!(f, ["</", FormatJsxElementName(name, JsxTag::Closing), ">"]);
 }
 
 /// Prettier leaves `< /* prettier-ignore */ >` as is. oxfmt prints `</* prettier-ignore */>`.
@@ -79,10 +91,10 @@ fn ignore_comment_applies_to_fragment_tag(f: &Formatter<'_>) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FragmentTag {
-    /// `<>`
+enum JsxTag {
+    /// `<a>`, `<>`
     Opening,
-    /// `</>`
+    /// `</a>`, `</>`
     Closing,
 }
 
@@ -90,12 +102,12 @@ enum FragmentTag {
 fn write_jsx_fragment_tag<'a>(
     tag: Span,
     comments: CommentList<'a>,
-    tag_kind: FragmentTag,
+    tag_kind: JsxTag,
     f: &mut Formatter<'a>,
 ) {
     let open = match tag_kind {
-        FragmentTag::Closing => "</",
-        FragmentTag::Opening => "<",
+        JsxTag::Closing => "</",
+        JsxTag::Opening => "<",
     };
     if comments.is_empty() {
         return write!(f, [open, ">"]);
@@ -109,7 +121,7 @@ fn write_jsx_fragment_tag<'a>(
     let format_comments = format_with(|f| {
         if has_line_comment {
             write!(f, hard_line_break());
-        } else if tag_kind == FragmentTag::Closing {
+        } else if tag_kind == JsxTag::Closing {
             write!(f, space());
         }
         write!(

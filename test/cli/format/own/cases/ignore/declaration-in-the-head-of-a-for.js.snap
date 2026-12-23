@@ -1,0 +1,19 @@
+------------------
+{ printWidth: 80 }
+------------------
+for (/* prettier-ignore */ const  a of b) {
+}
+for (/* prettier-ignore */ const  a in b) {
+}
+for (/* prettier-ignore */ var i   =   1; ;) {}
+
+-------------------
+{ printWidth: 100 }
+-------------------
+for (/* prettier-ignore */ const  a of b) {
+}
+for (/* prettier-ignore */ const  a in b) {
+}
+for (/* prettier-ignore */ var i   =   1; ;) {}
+
+===================== End =====================

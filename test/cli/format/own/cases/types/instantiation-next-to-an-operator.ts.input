@@ -1,0 +1,20 @@
+x = (a<T>) + b;
+x = (a<T>) - b;
+x = (a<T>) < b;
+x = (a<T>) > b;
+x = (a<T>) >= b;
+x = (a<T>) >> b;
+x = (a<T>) >>> b;
+x = b + (a<T>);
+x = (<const>a<T>) * b;
+x = typeof (a<T> as any) + b;
+({} as any)<T>;
+class A { #a; b = #a in typeof c<T>; }
+x = (typeof a<T>) + b;
+x = (<U>a<T>) + b;
+x = (<const>a<T>) + b;
+x = typeof (/* comment */ a<T>) + b;
+x = (c * (a<T>)) >> b;
+x = c >> ((a<T>) * b);
+a?.(b<T>);
+x = c > ((a + b)<T>);

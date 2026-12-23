@@ -75,6 +75,27 @@ impl Emitter<'_, '_> {
         }
     }
 
+    /// The same for an object, a function or a class, with the kind of the parent.
+    fn what_starts_with(&self, id: Id) -> Option<(Id, K)> {
+        let (top, end) = self.left_edge_end(id);
+        let end = self.kind(end);
+        if self.flavor == Flavor::Prettier {
+            return (end != K::ExportDefault).then_some((top, end));
+        }
+        let mut current = id;
+        while current != top && matches!(end, K::ExprStmt | K::Arrow | K::ExportDefault) {
+            current = self.node(current).parent;
+            let node = self.node(current);
+            let is_flattened = self.is_binaryish(current)
+                && self.is_binaryish(node.parent)
+                && should_flatten(self.node(node.parent).op, node.op);
+            if !is_flattened && self.needs_parentheses(current) {
+                return None;
+            }
+        }
+        Some((top, end))
+    }
+
     fn needs_parentheses_in_position(&self, id: Id, node: &Node) -> bool {
         let parent = self.node(node.parent);
         let is_first = parent.a == id;
@@ -96,7 +117,12 @@ impl Emitter<'_, '_> {
                     return true;
                 }
             }
-            K::ExportDefault if self.should_wrap_function_for_export_default(id) => return true,
+            K::ExportDefault
+                if self.flavor == Flavor::Prettier
+                    && self.should_wrap_function_for_export_default(id) =>
+            {
+                return true;
+            }
             _ => {}
         }
         match node.kind {
@@ -111,25 +137,21 @@ impl Emitter<'_, '_> {
                 parent.kind == K::New && is_first && self.has_call_on_left_edge(id)
             }
             K::Object if node.has(flag::TARGET) => false,
-            K::Object => {
-                let (top, end) = self.left_edge_end(id);
-                match self.kind(end) {
-                    K::ExprStmt => true,
-                    K::Arrow => !matches!(self.kind(top), K::Assign | K::Seq),
-                    _ => false,
+            K::Object => match self.what_starts_with(id) {
+                Some((_, K::ExprStmt)) => true,
+                Some((top, K::Arrow)) => !matches!(self.kind(top), K::Assign | K::Seq),
+                _ => false,
+            },
+            K::Fn | K::Class => {
+                matches!(
+                    self.what_starts_with(id),
+                    Some((_, K::ExprStmt | K::ExportDefault))
+                ) || match (node.kind, self.flavor) {
+                    (K::Class, Flavor::Prettier) => is_first && parent.kind == K::New,
+                    _ => is_first && matches!(parent.kind, K::Tagged | K::Call | K::New),
                 }
             }
-            K::Fn | K::Class => {
-                self.kind(self.left_edge_end(id).1) == K::ExprStmt
-                    || match node.kind {
-                        K::Fn => is_first && matches!(parent.kind, K::Tagged | K::Call | K::New),
-                        _ => is_first && parent.kind == K::New,
-                    }
-            }
-            K::Num => match self.flavor {
-                Flavor::Oxfmt => parent.kind == K::Dot,
-                Flavor::Prettier => is_first && matches!(parent.kind, K::Dot | K::Index),
-            },
+            K::Num => is_first && matches!(parent.kind, K::Dot | K::Index),
             K::Unary | K::Update => match parent.kind {
                 K::Unary => match (node.kind, node.op) {
                     (K::Update, _) if !node.has(flag::PREFIX) => false,

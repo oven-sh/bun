@@ -106,7 +106,9 @@ impl Printer<'_, '_, '_, '_, '_> {
     }
 
     pub(crate) fn print_angular_let_declaration(&mut self, id: Id) {
-        let node = &self.tree[id];
+        let (tags, node) = (self.tags(), &self.tree[id]);
+        // Prettier loses what it borrows: `{{ a @let b = 1;`.
+        self.out.built_text(|out| tags.opening_tag_prefix(id, out));
         self.out.start_group();
         self.out.token("@let ");
         self.out.start_group();

@@ -25,6 +25,7 @@ use bun_core::env_var::feature_flag;
 use bun_core::strings;
 use bun_format::options::{Code, Goal, ParsePart, PartError, ProgramKind, ScriptLanguage, Then};
 use bun_format::pragma::BeforeParsing;
+use bun_format::range::ParseRange;
 use bun_format::settled::Verdict;
 use bun_format::syntax_error::SyntaxError;
 use bun_format::tailwind::Tailwind;
@@ -281,7 +282,9 @@ fn parser_of_script(path: &[u8], text: &[u8], options: &FormatOptions) -> Pretti
         _ => PrettierParser::Babel,
     });
     match parser {
-        PrettierParser::Babel if knows_flow && bun_lint::linter::is_flow_file(text, path) => {
+        PrettierParser::Babel | PrettierParser::BabelEstree
+            if knows_flow && bun_lint::linter::is_flow_file(text, path) =>
+        {
             PrettierParser::BabelFlow
         }
         parser => parser,
@@ -380,7 +383,7 @@ impl<'h> How<'h> {
                 ecmascript: options.dialect.ecmascript || is_javascript(self.path),
                 ..options.dialect
             },
-            PrettierParser::Babel => Dialect::babel(is_script),
+            PrettierParser::Babel | PrettierParser::BabelEstree => Dialect::babel(is_script),
             _ if parser_choice == ParserChoice::Inferred => Dialect::babel(is_script),
             PrettierParser::Meriyah => Dialect {
                 family: ParserFamily::Meriyah,
@@ -1003,8 +1006,12 @@ fn print<'a>(
         )));
     }
     let mut out = Vec::new();
-    let parse = |part: &[u8], then: &mut dyn for<'b> FnMut(&'b File<'b>)| {
-        with_file(how, part, |file, _, _| then(file))
+    let parse = |part: &[u8], range, then: &mut dyn for<'b> FnMut(&'b File<'b>)| {
+        let kind = match range {
+            ParseRange::LikeFile => how.kind,
+            ParseRange::WithTopLevelAwait => ProgramKind::Module,
+        };
+        with_file(&How { kind, ..*how }, part, |file, _, _| then(file))
     };
     let cursor = match bun_format::range::format_with_cursor(
         file,

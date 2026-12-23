@@ -4,6 +4,7 @@
 //! does.
 
 use super::ast::{self, Call, Head, Kind, NOTHING, Node, NodeId, Range, Tree};
+use super::embed::{self, Embedded, Scanner, Script, Value};
 use super::lexer::id_len;
 use super::tokenizer::is_void_tag;
 use crate::FormatOptions;
@@ -42,7 +43,8 @@ enum Parent {
     Template,
     Block,
     Element,
-    Style,
+    /// `isPlainTextStyleOrScriptElement`
+    PlainStyleOrScript,
 }
 
 /// The characters to escape when a text is printed.
@@ -369,38 +371,67 @@ impl<'a> Printer<'a> {
 
     // ───────────────────────────── elements ─────────────────────────────
 
-    /// `embed`: formats the style sheet of a `<style>` whose only child is a text.
-    fn embedded_style_sheet(
-        &self,
-        attributes: &[NodeId],
-        children: &[NodeId],
-    ) -> Option<Doc<'static>> {
-        let [child] = children else {
-            return None;
-        };
-        let Kind::Text { chars } = self.tree.kind(*child) else {
-            return None;
-        };
+    /// `getAttribute` and `getTextValue`
+    fn value_of(&self, attributes: &[NodeId], wanted: &[u8]) -> Value<'a> {
+        let value = attributes
+            .iter()
+            .find_map(|attribute| match self.tree.kind(*attribute) {
+                Kind::Attr { name, value } if self.text(name) == wanted => Some(value),
+                _ => None,
+            });
+        match value.map(|value| self.tree.kind(value)) {
+            None => Value::NoAttribute,
+            Some(Kind::Text { chars }) => Value::Text(self.text(chars)),
+            Some(_) => Value::Dynamic,
+        }
+    }
+
+    /// `embed`, for `code`, the text that is the only child of a `<style>` or a `<script>`.
+    fn embed(&self, tag: &[u8], attributes: &[NodeId], code: &[u8]) -> Option<Embedded> {
         if matches!(
             self.options.embedded_language_formatting,
             EmbeddedLanguageFormatting::Off
         ) {
             return None;
         }
-        let language = attributes
-            .iter()
-            .find_map(|attribute| match self.tree.kind(*attribute) {
-                Kind::Attr { name, value } if self.text(name) == b"lang" => Some(value),
-                _ => None,
-            });
-        if let Some(language) = language
-            && !matches!(self.tree.kind(language), Kind::Text { chars } if matches!(self.text(chars), b"" | b"css"))
-        {
+        let value_of = |name: &[u8]| self.value_of(attributes, name);
+        if tag == b"script" {
+            let source_type = embed::source_type_of_script(value_of(b"src"), value_of(b"type"))?;
+            let indent_level = self.out.indent_level() + 1;
+            return embed::print_script(code, source_type, indent_level, self.options)
+                .map(Embedded::Script);
+        }
+        if !matches!(value_of(b"lang"), Value::NoAttribute | Value::Text(b"css")) {
             return None;
         }
-        let document =
-            crate::css::document(self.text(chars), crate::css::Parser::Css, self.options).ok()?;
-        (!document.is_empty_text()).then_some(document)
+        let document = crate::css::document(code, crate::css::Parser::Css, self.options).ok()?;
+        (!document.is_empty_text()).then_some(Embedded::StyleSheet(document))
+    }
+
+    fn script(&mut self, script: &Script) {
+        if script.flat.is_some() {
+            self.out.start_if_break(0);
+        }
+        let mut lines = strings::split(&script.broken, b"\n").peekable();
+        while let Some(line) = lines.next() {
+            let in_text = line.strip_suffix(b"\r");
+            self.out.text(in_text.unwrap_or(line));
+            if in_text.is_some() {
+                self.out.line(Line::Literal);
+            } else if lines.peek().is_some() {
+                self.out.start_indent(IndentCommand::DedentToRoot);
+                self.out.line(Line::Hard);
+                self.out.end_indent();
+            }
+        }
+        match &script.flat {
+            None => self.out.break_parent(),
+            Some(flat) => {
+                self.out.otherwise();
+                self.out.text(&strings::crlf_as_lf(flat));
+                self.out.end_if_break();
+            }
+        }
     }
 
     fn element(&mut self, node: Node, follows_element: bool) {
@@ -451,40 +482,63 @@ impl<'a> Printer<'a> {
             return;
         }
 
-        // Prettier fills the text of `<script>` and `<textarea>` like any other text, which joins the lines.
-        let is_raw_text = match tag == b"style" {
-            true => self.has_significant_mustache_in_style(children),
-            false => {
-                (tag.eq_ignore_ascii_case(b"script") || tag.eq_ignore_ascii_case(b"textarea"))
-                    && !self.are_white_space(children)
-            }
+        // `isPlainTextStyleOrScriptElement`
+        let plain_text = match (tag, children) {
+            (b"style" | b"script", [only]) => match self.tree.kind(*only) {
+                Kind::Text { chars } => Some(self.text(chars)),
+                _ => None,
+            },
+            _ => None,
         };
-        let is_style = tag == b"style" && !is_raw_text;
+        let is_script = tag.eq_ignore_ascii_case(b"script");
+        let language = (is_script || tag == b"style").then(|| {
+            let value_of = |name: &[u8]| self.value_of(attributes, name);
+            embed::Language::of(is_script, value_of(b"type"), value_of(b"lang"))
+        });
+        // Prettier reads `lang="ts"` as JavaScript.
+        let embedded = plain_text
+            .filter(|_| !is_script || language == Some(embed::Language::JavaScript))
+            .and_then(|code| self.embed(tag, attributes, code));
+        let is_raw_text = match (language, plain_text) {
+            _ if self.are_white_space(children) => false,
+            // In a `<textarea>` it's text.
+            _ if is_script && self.pre_depth > 0 => true,
+            // `#!` only counts at the very start. Prettier moves it to the next line.
+            (_, Some([b'#', ..])) if is_script => true,
+            (_, Some(_)) if embedded.is_some() => false,
+            // Prettier indents all lines alike, also those in a string.
+            (Some(language), Some(code)) if is_script => language.is_changed_by_indenting(code),
+            (_, Some(code)) => strings::contains(code, b"\\\n"),
+            // Prettier fills the text like any other.
+            (Some(embed::Language::Other), None) => true,
+            (Some(language), None) => {
+                self.is_changed_by_filling(children, &mut Scanner::default(), language)
+            }
+            (None, None) => tag.eq_ignore_ascii_case(b"textarea"),
+        };
+        let is_plain_style_or_script = plain_text.is_some() && !is_raw_text;
         let keeps_white_space = is_raw_text || tag.eq_ignore_ascii_case(b"pre");
         let was_white_space_sensitive = self.is_white_space_sensitive;
         self.is_white_space_sensitive |= is_raw_text;
         self.pre_depth += usize::from(keeps_white_space);
         let is_empty = children.is_empty()
-            || ((!self.is_white_space_sensitive || is_style) && self.are_white_space(children));
+            || (is_script
+                && !is_raw_text
+                && plain_text.is_some_and(|it| strings::trim_js_whitespace(it).is_empty()))
+            || ((!self.is_white_space_sensitive || is_plain_style_or_script)
+                && self.are_white_space(children));
         if is_empty {
             // Nothing.
-        } else if is_style || !self.is_white_space_sensitive {
+        } else if !self.is_white_space_sensitive || is_plain_style_or_script {
             self.start_indent();
             self.out.line(Line::Soft);
-            match is_style
-                .then(|| self.embedded_style_sheet(attributes, children))
-                .flatten()
-            {
-                Some(style_sheet) => self.out.document(&style_sheet),
-                None => self.children(
-                    children,
-                    if is_style {
-                        Parent::Style
-                    } else {
-                        Parent::Element
-                    },
-                    None,
-                ),
+            match embedded {
+                Some(Embedded::StyleSheet(style_sheet)) => self.out.document(&style_sheet),
+                Some(Embedded::Script(script)) => self.script(&script),
+                None if is_plain_style_or_script => {
+                    self.children(children, Parent::PlainStyleOrScript, None)
+                }
+                None => self.children(children, Parent::Element, None),
             }
             self.out.end_indent();
             self.out.line(Line::Soft);
@@ -502,17 +556,48 @@ impl<'a> Printer<'a> {
         self.token(">");
     }
 
-    /// True if the `children` of a `<style>` have an escaped mustache, which Prettier prints without its backslash, or
-    /// whitespace next to a mustache, which Prettier drops.
-    fn has_significant_mustache_in_style(&self, children: &[NodeId]) -> bool {
-        children.iter().enumerate().any(|(index, child)| {
-            let Kind::Text { chars } = self.tree.kind(*child) else {
-                return false;
-            };
-            let chars = self.text(chars);
-            strings::contains(chars, b"{{")
-                || (index > 0 && chars.trim_ascii_start().len() < chars.len())
-                || (index + 1 < children.len() && chars.trim_ascii_end().len() < chars.len())
+    /// `Scanner::is_changed_by_filling`, for `nodes` in a `<script>` or a `<style>`.
+    fn is_changed_by_filling(
+        &mut self,
+        nodes: &[NodeId],
+        scanner: &mut Scanner,
+        language: embed::Language,
+    ) -> bool {
+        let is_sensitive = self.is_white_space_sensitive;
+        (0..nodes.len()).any(|index| {
+            let next = nodes.get(index + 1).map(|next| self.tree.kind(*next));
+            let is_blank_next = matches!(next, Some(Kind::Text { chars })
+                if self.text(chars).first().is_some_and(u8::is_ascii_whitespace));
+            match self.tree.kind(nodes[index]) {
+                Kind::Text { chars } => scanner.is_changed_by_filling(self.text(chars), language),
+                Kind::Mustache { .. } => {
+                    scanner.previous = b'a';
+                    false
+                }
+                // If white space is ignored, the blanks around it are dropped.
+                Kind::MustacheComment { .. } => {
+                    !is_sensitive && (scanner.previous.is_ascii_whitespace() || is_blank_next)
+                }
+                // A blank body is dropped. If white space is ignored, each tag gets a line.
+                Kind::BlockStatement {
+                    program, inverse, ..
+                } => {
+                    let (program, inverse) = (self.body_of(program).0, self.body_of(inverse).0);
+                    let before = *scanner;
+                    !self.stack.has_room()
+                        || (language == embed::Language::JavaScript
+                            && !program.is_empty()
+                            && self.are_white_space(program))
+                        || !(is_sensitive || scanner.takes_line_break(false))
+                        || [inverse, program].into_iter().any(|body| {
+                            *scanner = before;
+                            self.is_changed_by_filling(body, scanner, language)
+                                || !(is_sensitive
+                                    || scanner.takes_line_break(is_blank_next || next.is_none()))
+                        })
+                }
+                _ => true,
+            }
         })
     }
 
@@ -655,8 +740,8 @@ impl<'a> Printer<'a> {
     // ───────────────────────────── text ─────────────────────────────
 
     fn text_node(&mut self, chars: &[u8], siblings: &[NodeId], index: usize, parent: Parent) {
-        if parent == Parent::Style {
-            return self.text_in_style(chars);
+        if parent == Parent::PlainStyleOrScript {
+            return self.text_in_style_or_script(chars);
         }
         // Prettier only preserves text that's a direct child of a `<pre>`, and prints an escaped mustache without its
         // backslash.
@@ -760,8 +845,8 @@ impl<'a> Printer<'a> {
         self.hard_lines(trailing_line_breaks);
     }
 
-    /// Prints a text in `<style>` that isn't formatted as a style sheet.
-    fn text_in_style(&mut self, chars: &[u8]) {
+    /// Prints the code that `embed` doesn't format. Prettier prints an escaped mustache without its backslash.
+    fn text_in_style_or_script(&mut self, chars: &[u8]) {
         let text = &chars[chars.iter().take_while(|byte| **byte == b'\n').count()..];
         let text = text.trim_ascii_end();
         // `htmlWhitespace.dedentString(text)`
@@ -783,8 +868,7 @@ impl<'a> Printer<'a> {
             if index > 0 {
                 self.out.hard_line();
             }
-            self.out
-                .text(line.get(min_indentation..).unwrap_or_default());
+            self.escaped(line.get(min_indentation..).unwrap_or_default());
         }
     }
 

@@ -2,23 +2,26 @@
 { printWidth: 80 }
 ------------------
 const a = (
-  <// 1
-  div
+  <
+    // 1
+    div
   />
 );
 
-const b = </* 1 */ div></div>;
+const b = < /* 1 */ div></div>;
 
 const c = (
-  <// 1
-  A.B
+  <
+    // 1
+    A.B
     c="d"
   />
 );
 
 const d = (
-  <// 1
-  div
+  <
+    // 1
+    div
   >
     {e}
   </div>
@@ -33,23 +36,26 @@ const f = (
 { printWidth: 100 }
 -------------------
 const a = (
-  <// 1
-  div
+  <
+    // 1
+    div
   />
 );
 
-const b = </* 1 */ div></div>;
+const b = < /* 1 */ div></div>;
 
 const c = (
-  <// 1
-  A.B
+  <
+    // 1
+    A.B
     c="d"
   />
 );
 
 const d = (
-  <// 1
-  div
+  <
+    // 1
+    div
   >
     {e}
   </div>

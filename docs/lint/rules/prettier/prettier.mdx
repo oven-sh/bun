@@ -14,9 +14,9 @@ deprecated: false
 
 This rule compares each file with what Prettier prints and reports every place where they differ. Formatting problems then show up next to your lint problems, in the terminal and in the editor.
 
-It's the rule from `eslint-plugin-prettier`, for projects with an ESLint config that loads that package. Bun has it built in. It compares the file with the output of `bun fmt`, which matches Prettier 3.9, so it never starts Prettier.
+It's the rule from `eslint-plugin-prettier`, for projects with an ESLint config that loads that package. Bun has it built in. It compares the file with the output of `bun fmt`, which matches Prettier 3.10, so it never starts Prettier.
 
-If Bun can't guarantee the same output as your Prettier, the package's rule runs in JavaScript with your installed Prettier, and a note says why. That happens, for example, with a Prettier version other than 3.9 or a Prettier plugin that `bun fmt` doesn't have.
+If Bun can't guarantee the same output as your Prettier, the package's rule runs in JavaScript with your installed Prettier, and a note says why. That happens, for example, with a Prettier version other than 3.10 or a Prettier plugin that `bun fmt` doesn't have.
 
 `--fix` formats the file.
 
@@ -37,7 +37,7 @@ Off by default. To turn it on:
 
 Reported:
 
-{/* bad {"root": true, "packages": {"prettier": "3.9.9", "eslint-plugin-prettier": "5.5.6"}, "count": 1} */}
+{/* bad {"root": true, "packages": {"prettier": "3.10.3", "eslint-plugin-prettier": "5.5.6"}, "count": 1} */}
 ```js
 const user = {name:'Ada'}
 ```
@@ -50,7 +50,7 @@ Replace `name:'Ada'}` with `·name:·"Ada"·};`
 
 Not reported:
 
-{/* good {"root": true, "packages": {"prettier": "3.9.9", "eslint-plugin-prettier": "5.5.6"}} */}
+{/* good {"root": true, "packages": {"prettier": "3.10.3", "eslint-plugin-prettier": "5.5.6"}} */}
 ```js
 const user = { name: "Ada" };
 ```
@@ -62,7 +62,7 @@ To change the style, use a `.prettierrc` or an `.editorconfig`. Prettier and `bu
 { "singleQuote": true, "semi": false }
 ```
 
-{/* good {"root": true, "packages": {"prettier": "3.9.9", "eslint-plugin-prettier": "5.5.6"}} */}
+{/* good {"root": true, "packages": {"prettier": "3.10.3", "eslint-plugin-prettier": "5.5.6"}} */}
 ```js
 const user = { name: 'Ada' }
 ```
@@ -87,7 +87,7 @@ export default [
 ];
 ```
 
-{/* bad {"root": true, "packages": {"prettier": "3.9.9", "eslint-plugin-prettier": "5.5.6"}, "options": [{"singleQuote": true}]} */}
+{/* bad {"root": true, "packages": {"prettier": "3.10.3", "eslint-plugin-prettier": "5.5.6"}, "options": [{"singleQuote": true}]} */}
 ```js
 const user = { name: "Ada" };
 ```

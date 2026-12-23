@@ -22,6 +22,11 @@ pub(crate) struct Printer<'t, 'a> {
     pub(crate) flavor: Flavor,
     /// True if the document being printed is the last one.
     pub(crate) is_last_document: bool,
+    /// True once the block scalar at the end of the file has printed a line break after its last line.
+    pub(crate) last_block_printed_trailing_line: bool,
+    /// True if the last node printed is a block scalar with a `+`, which an empty line would become part of. Prettier
+    /// prints one all the same.
+    pub(crate) is_behind_kept_lines: bool,
     /// A comment that's printed after the `[` or `{` at the given position instead of after the key before it.
     pub(crate) comment_in_brackets: Option<(Id, u32)>,
     /// `printedEmptyLineCache`: for each offset, true if the line after a node that ends there was already checked.
@@ -189,12 +194,20 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         node
     }
 
+    fn ancestors(&self, node: &Node<'a>) -> impl Iterator<Item = &'t Node<'a>> {
+        std::iter::successors(self.parent(node), |it| self.parent(it))
+    }
+
+    fn keeps_empty_line_before(&self, start: u32) -> bool {
+        !self.is_behind_kept_lines && is_previous_line_empty(self.text, start as usize)
+    }
+
     fn start_align(&mut self, width: u32) {
         self.out
             .start_indent(IndentCommand::Align(Alignment::Spaces(width)));
     }
 
-    /// Makes `printNextEmptyLine` print nothing after `id`.
+    /// `markNextEmptyLinePrinted`
     fn suppress_next_empty_line(&mut self, id: Id) {
         let end = self.node(id).position.end.offset as usize;
         if let Some(it) = self.printed_empty_lines.get_mut(end) {
@@ -206,7 +219,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
     /// source has one before `next`.
     fn print_line_break_before(&mut self, next: u32) {
         self.out.hard_line();
-        if is_previous_line_empty(self.text, next as usize) {
+        if self.keeps_empty_line_before(next) {
             self.out.hard_line();
         }
     }
@@ -316,6 +329,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
     /// comment, a tag or an anchor.
     pub(crate) fn print(&mut self, id: Id, is_last_descendant: bool) {
         let node = self.node(id);
+        self.is_behind_kept_lines = false;
         if self.try_print_text(node) || !self.stack.has_room() {
             return;
         }
@@ -324,8 +338,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
             self.out.hard_line();
         }
         let mut properties = [node.tag, node.anchor];
-        if self.flavor == Flavor::Oxfmt
-            && let [Some(tag), Some(anchor)] = properties
+        if let [Some(tag), Some(anchor)] = properties
             && self.node(anchor).position.start.offset < self.node(tag).position.start.offset
         {
             properties.swap(0, 1);
@@ -422,15 +435,16 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         if should_print_end_comments(node) {
             let is_aligned = node.kind == Kind::SequenceItem;
             if is_aligned {
-                self.start_align(2);
+                // Prettier lines the comments up with the text of a block scalar, which makes them part of it.
+                let indent_of_text = (self.first_child(node))
+                    .filter(|it| matches!(it.kind, Kind::BlockLiteral | Kind::BlockFolded))
+                    .map(|it| it.indent.unwrap_or(self.tab_width));
+                self.start_align(indent_of_text.map_or(2, |it| it.saturating_sub(1).min(2)));
             }
             let tree = self.tree;
             for comment in tree.items(node.end_comments) {
                 self.out.hard_line();
-                if is_previous_line_empty(
-                    self.text,
-                    self.node(comment).position.start.offset as usize,
-                ) {
+                if self.keeps_empty_line_before(self.node(comment).position.start.offset) {
                     self.out.hard_line();
                 }
                 self.print(comment, false);
@@ -439,7 +453,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                 self.out.end_indent();
             }
         }
-        if has_next_empty_line {
+        if has_next_empty_line && !self.is_behind_kept_lines {
             self.out.line(Line::Soft);
         }
     }
@@ -450,18 +464,17 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
             Kind::Root => {
                 let last = self.last_descendant(node);
                 let source = self.source(last);
-                let should_print_hardline = !(matches!(last.kind, Kind::BlockLiteral | Kind::BlockFolded)
-                        && last.chomping == Chomping::Keep)
+                let last_block_uses_keep_chomping = matches!(last.kind, Kind::BlockLiteral | Kind::BlockFolded)
+                        && last.chomping == Chomping::Keep
                         // In oxfmt a file always ends with a line break, and here the scalar kept none.
-                        || (self.flavor == Flavor::Oxfmt
+                        && !(self.flavor == Flavor::Oxfmt
                             && strings::index_of_char_usize(source, b'\n').is_none_or(|newline| {
                                 source[newline + 1..].iter().all(|byte| *byte == b' ')
                             }));
-                let mut keeps_line_breaks = false;
                 for (index, child) in tree.items(node.children).enumerate() {
                     let document = self.node(child);
                     if index > 0 {
-                        match self.flavor == Flavor::Oxfmt && !keeps_line_breaks {
+                        match self.flavor == Flavor::Oxfmt {
                             true => self.print_line_break_before(self.start_of_document(document)),
                             false => self.out.hard_line(),
                         }
@@ -469,15 +482,14 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                     self.is_last_document = document.next.is_none();
                     // In oxfmt, the spacing between two documents doesn't depend on their content.
                     self.print(child, self.is_last_document || self.flavor == Flavor::Oxfmt);
-                    let last = self.last_descendant(document);
-                    keeps_line_breaks = matches!(last.kind, Kind::BlockLiteral | Kind::BlockFolded)
-                        && last.chomping == Chomping::Keep;
                     if self.should_print_document_end_marker(
                         document,
                         document.next.map(|next| self.node(next)),
                     ) {
-                        keeps_line_breaks = false;
-                        if should_print_hardline
+                        self.is_behind_kept_lines = false;
+                        // Prettier goes by the scalar alone, so it prints `# comment...` and `|+...`.
+                        if (!self.last_block_printed_trailing_line
+                            || self.ancestors(last).any(|it| !it.end_comments.is_empty()))
                             && !(self.flavor == Flavor::Oxfmt && self.is_empty(document))
                         {
                             self.out.hard_line();
@@ -489,7 +501,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                         }
                     }
                 }
-                if should_print_hardline {
+                if !last_block_uses_keep_chomping {
                     self.out.hard_line();
                 }
             }
@@ -548,42 +560,48 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                 self.print_comments(node.end_comments);
             }
             Kind::DocumentBody => {
-                self.print_children(node, is_last_descendant);
-                if let (Some(last_child), Some(first_comment)) =
-                    (node.children.last(), node.end_comments.first())
+                let last = self.last_descendant(node);
+                let is_block = matches!(last.kind, Kind::BlockFolded | Kind::BlockLiteral);
+                let keeps_line_breaks = is_block && last.chomping == Chomping::Keep;
+                let comments = (node.children.last())
+                    .zip(node.end_comments.first())
+                    .map(|(child, comment)| (child, self.node(comment).position.start.offset));
+                let should_preserve_empty_line = comments.is_some_and(|(last_child, start)| {
+                    !is_block
+                        && self.node(last_child).kind == Kind::Mapping
+                        && is_previous_line_empty(self.text, start as usize)
+                });
+                if let Some((last_child, _)) = comments
+                    && should_preserve_empty_line
                 {
-                    let last = self.last_descendant(node);
-                    let start = self.node(first_comment).position.start.offset as usize;
-                    let is_block = matches!(last.kind, Kind::BlockFolded | Kind::BlockLiteral);
+                    self.suppress_next_empty_line(last_child);
+                }
+                self.print_children(node, is_last_descendant);
+                if let Some((_, start)) = comments {
                     let hard_lines = if self.flavor == Flavor::Oxfmt
-                        && !has_newline_backwards(self.text, start)
+                        && !has_newline_backwards(self.text, start as usize)
                     {
                         // It stays on its line. A tag or anchor with nothing after it has already printed a space.
                         if !self.source(last).is_empty() {
                             self.out.token(" ");
                         }
                         0
-                    } else if self.flavor == Flavor::Oxfmt
-                        && !(is_block && last.chomping == Chomping::Keep)
-                    {
-                        1 + usize::from(is_previous_line_empty(self.text, start))
-                    } else if is_block {
-                        // A block scalar that keeps its line breaks already ends with one.
-                        if last.chomping == Chomping::Keep {
-                            0
-                        } else {
-                            2
-                        }
+                    } else if keeps_line_breaks && self.last_block_printed_trailing_line {
+                        // Prettier counts on that line break in every document, and prints `text# comment`.
+                        0
+                    } else if self.flavor == Flavor::Oxfmt || should_preserve_empty_line {
+                        1 + usize::from(self.keeps_empty_line_before(start))
                     } else {
-                        let keeps_empty_line = self.node(last_child).kind == Kind::Mapping
-                            && is_previous_line_empty(self.text, start);
-                        if keeps_empty_line { 2 } else { 1 }
+                        1 + usize::from(is_block && !keeps_line_breaks)
                     };
                     for _ in 0..hard_lines {
                         self.out.hard_line();
                     }
                 }
-                if self.flavor == Flavor::Oxfmt
+                // Prettier has no other line break before that `...` than the one for the empty line.
+                let is_before_marker = self.last_block_printed_trailing_line
+                    && self.parent(node).is_some_and(|it| it.document_end_marker);
+                if (self.flavor == Flavor::Oxfmt || is_before_marker)
                     && let Some(last) = node.end_comments.last()
                 {
                     self.suppress_next_empty_line(last);
@@ -895,15 +913,8 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                     .rev()
                     .skip(1)
                     .any(|word| strings::trim_js_whitespace_end(word).len() < word.len());
-                if !needs_merging && self.prose_wrap != ProseWrap::Never {
+                if words.is_empty() || (!needs_merging && self.prose_wrap != ProseWrap::Never) {
                     merged.push(Words::Slices(words));
-                    continue;
-                }
-                // In Prettier, the trailing empty lines of a scalar that keeps them are lines with one empty word at
-                // this point. So it doesn't recognize the last one as the line break that ends the scalar, and it
-                // prints one line too many.
-                if words.is_empty() && node.chomping == Chomping::Keep {
-                    merged.push(Words::None);
                     continue;
                 }
                 if self.prose_wrap == ProseWrap::Never {
@@ -937,18 +948,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
             }
             return lines;
         }
-        // Spaces past the indentation are part of the value. Prettier treats a line of only spaces as empty.
-        let has_no_text = |words: &Words<'a>| match words {
-            Words::None => true,
-            Words::One(word) => word.is_empty(),
-            Words::Slices(words) => words.iter().all(|word| word.is_empty()),
-            Words::Joined(text) => text.is_empty(),
-        };
-        let trailing_newline_count = lines
-            .iter()
-            .rev()
-            .take_while(|words| has_no_text(words))
-            .count();
+        let trailing_newline_count = lines.iter().rev().take_while(|it| it.is_empty()).count();
         let removed = match trailing_newline_count {
             0 => 0,
             // One stays as the next empty line.
@@ -982,6 +982,8 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
             Chomping::Strip => self.out.token("-"),
         }
         if let Some(comment) = node.indicator_comment {
+            // An empty line below it is part of the scalar. Prettier prints it twice.
+            self.suppress_next_empty_line(comment);
             // oxfmt doesn't count it when it checks whether the `|` fits after the key.
             if self.flavor == Flavor::Oxfmt {
                 self.out.start_line_suffix();
@@ -1009,6 +1011,12 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                 self.start_align(indent.saturating_sub(1));
             }
         }
+        let prints_trailing_line = node.chomping == Chomping::Keep
+            && is_last_descendant
+            && self.is_last_document
+            && self.key_depth == 0
+            // The comments at the end of an item start with a line break. Prettier prints both.
+            && !self.ancestors(node).any(should_print_end_comments);
         let out = &mut *self.out;
         let literal_line = |out: &mut Elements| {
             out.line(Line::Literal);
@@ -1019,8 +1027,8 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                 out.hard_line();
             }
             words.write_fill(out);
-            // Trailing spaces and tabs are part of the value. Prettier drops them from the last line, because the hard
-            // line after the scalar trims them (prettier#19764).
+            // Trailing spaces and tabs are part of the value. Prettier keeps them with a literal line, which is one too
+            // many before a comment at the end of the file, and drops them where it prints another line.
             if words.ends_with_space_or_tab() {
                 out.keep_trailing_whitespace();
             }
@@ -1033,21 +1041,19 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                         out.end_indent();
                     }
                 }
-            } else if node.chomping == Chomping::Keep
-                && is_last_descendant
-                && self.is_last_document
-                && self.key_depth == 0
-            {
+            } else if prints_trailing_line {
                 out.start_indent(IndentCommand::DedentToRoot);
                 match words.is_empty() {
                     true => out.hard_line(),
                     false => literal_line(out),
                 }
                 out.end_indent();
+                self.last_block_printed_trailing_line = true;
             }
         }
         out.end_indent();
         out.end_indent();
+        self.is_behind_kept_lines = node.chomping == Chomping::Keep;
     }
 
     /// `printFlowMapping` and `printFlowSequence`

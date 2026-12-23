@@ -1,4 +1,4 @@
-//! The oxfmt flavor's rules. Where oxfmt 0.72 prints a comment in a different place than Prettier 3.9.9, the comment
+//! The oxfmt flavor's rules. Where oxfmt prints a comment in a different place than Prettier 3.10, the comment
 //! gets a different owner. Each rule documents what oxfmt prints. Delete a rule once oxfmt catches up with Prettier.
 //!
 //! [`Rules::handle_comment_for_oxfmt`] runs before Prettier's rules. `handle_by_enclosing_node` calls the other rules
@@ -9,11 +9,11 @@ use crate::js::attach::surrounding_nodes::CommentsBetweenTokens;
 use crate::js::comments::Comment;
 use crate::js::fields::ExprFields;
 use crate::js::format::is_in_head_of_for;
+use crate::js::print::class::has_semicolon_between;
 use crate::js::utils::call_expression::comments_stay_after_callee_for_oxfmt;
 use crate::js::utils::conditional::is_jsx_conditional_chain;
-use crate::js::utils::expression::ExpressionLeftSide;
 use crate::js::utils::operators::BinOpExt;
-use bun_lint::ast::{BinOp, ExprTag, FnKind, assign_op_text};
+use bun_lint::ast::{ExprTag, FnKind, MemberKind, assign_op_text};
 
 /// One step of [`Rules::has_following_node`]. Returns `node`'s parent if whatever follows the parent also follows
 /// `node`, or else the answer.
@@ -131,6 +131,7 @@ impl<'a> Rules<'_, 'a, '_> {
             .or_else(|| self.handle_comment_in_array_pattern_of_holes_for_oxfmt(ignored_node))
             .or_else(|| self.handle_comment_before_body_for_oxfmt())
             .or_else(|| self.handle_comment_in_parentheses_of_super_class_for_oxfmt())
+            .or_else(|| self.handle_comment_before_extends_for_oxfmt())
             .or_else(|| self.handle_comment_before_implements_for_oxfmt())
             .or_else(|| self.handle_comment_after_empty_statement_for_oxfmt())
             .or_else(|| self.handle_statement_comments_for_oxfmt(node?))
@@ -138,6 +139,7 @@ impl<'a> Rules<'_, 'a, '_> {
                 self.handle_comment_around_assignment_operator_for_oxfmt(node?, ignored_node)
             })
             .or_else(|| self.handle_comment_after_alternate_for_oxfmt(ignored_node))
+            .or_else(|| self.handle_comment_before_semicolon_of_class_member_for_oxfmt())
             .or_else(|| self.handle_comment_in_dropped_parentheses_for_oxfmt())
             .or_else(|| self.handle_comment_before_type_annotation_of_variable_for_oxfmt())
             .or_else(|| self.handle_comment_before_semicolon_of_return_for_oxfmt())
@@ -148,7 +150,6 @@ impl<'a> Rules<'_, 'a, '_> {
             .or_else(|| self.handle_comment_before_type_annotation_in_index_signature_for_oxfmt())
             .or_else(|| self.handle_comment_after_last_parameter_for_oxfmt())
             .or_else(|| self.handle_comment_before_type_annotation_of_pattern_for_oxfmt())
-            .or_else(|| self.handle_comment_before_semicolon_of_class_member_for_oxfmt())
             .or_else(|| self.handle_comment_after_keyword_of_decorated_class_for_oxfmt())
             .or_else(|| self.handle_comment_after_modifier_for_oxfmt())
             .or_else(|| self.handle_comment_before_return_type_for_oxfmt())
@@ -160,6 +161,7 @@ impl<'a> Rules<'_, 'a, '_> {
             .or_else(|| self.handle_comment_before_type_parameters_of_type_alias_for_oxfmt())
             .or_else(|| self.handle_comment_after_bracket_of_mapped_type_for_oxfmt())
             .or_else(|| self.handle_comment_after_type_of_type_alias_for_oxfmt())
+            .or_else(|| self.handle_comment_at_end_of_logical_chain_for_oxfmt())
     }
 
     /// `const [ /* comment */ , ] = a;`. oxfmt prints `const [,] /* comment */ = a;`: a hole isn't a node, so nothing
@@ -258,6 +260,16 @@ impl<'a> Rules<'_, 'a, '_> {
         is_after_super_class.then(|| Attachment::leading(body))
     }
 
+    /// `class /* comment */ extends A {}` stays as it is. Prettier prints `class extends /* comment */ A {}`.
+    fn handle_comment_before_extends_for_oxfmt(&self) -> Option<Attachment<'a>> {
+        let class_node @ Owner::Node(N::Class(class)) = self.enclosing_node? else {
+            return None;
+        };
+        (self.context.comment.prev_token_end() == class.keyword_span().end
+            && self.following_node == Some(self.cx.owner_of_expr(class.extends()?)))
+        .then(|| Attachment::dangling_with_marker(class_node, Marker::Extends))
+    }
+
     /// oxfmt prints a comment on its own line after the super class before `implements`, with the empty line after it.
     /// For Prettier it trails `B`, with the empty line before it.
     ///
@@ -279,11 +291,46 @@ impl<'a> Rules<'_, 'a, '_> {
             self.context.comment.prev_token_end() == class.keyword_span().end;
         let is_before_implements = self.following_node == Some(first)
             && (is_after_class_keyword
-                || (self.context.text_position == OwnLine && class.extends().is_some()));
+                || (self.context.text_position == OwnLine
+                    && class.extends().is_some()
+                    && !self.is_directly_before(first)));
         is_before_implements.then(|| Attachment {
             ignore: IgnoreEffect::Unignored,
             ..Attachment::dangling_with_marker(Owner::Node(node), Marker::Implements)
         })
+    }
+
+    /// A comment after `implements`, or after the `extends` of an interface, that starts or ends its line. oxfmt moves
+    /// it before the keyword if the head has one type, and else before the first type if it's on the line of the `name`.
+    /// For Prettier it's attached by its position in the line.
+    ///
+    /// ```ts
+    /// class A
+    ///   // comment, from after `implements`
+    ///   implements B {}
+    /// class C
+    ///   implements
+    ///     // comment, from `class C implements // comment`
+    ///     D,
+    ///     E {}
+    /// ```
+    pub(super) fn handle_comment_after_heritage_keyword_for_oxfmt(
+        &self,
+        node: N<'a>,
+        name: Option<Owner<'a>>,
+        marker: Marker,
+    ) -> Option<Attachment<'a>> {
+        let has_one_type = match node {
+            N::Class(class) => class.extends().is_none() && class.implements().len() == 1,
+            N::TSInterfaceDeclaration(it) => it.as_interface()?.extends().len() == 1,
+            _ => false,
+        };
+        match (has_one_type, name) {
+            (true, Some(name)) => Some(Attachment::trailing(name)),
+            (true, None) => Some(Attachment::dangling_with_marker(Owner::Node(node), marker)),
+            (false, Some(_)) => self.following_node.map(Attachment::leading),
+            (false, None) => None,
+        }
     }
 
     /// Bundlers write a comment after an empty statement that starts its line. The empty statement isn't printed, so
@@ -353,7 +400,8 @@ impl<'a> Rules<'_, 'a, '_> {
     }
 
     /// oxfmt prints the `;` before the comment. A comment on its own line leads `b` then, as it does after any other
-    /// statement. For Prettier it trails the `1`.
+    /// statement. Only a block comment on the line of the `1` stays before the `;`, unless it's a `prettier-ignore`
+    /// comment that ends the line. For Prettier they all trail the `1`.
     ///
     /// ```ts
     /// type A = 1
@@ -365,13 +413,30 @@ impl<'a> Rules<'_, 'a, '_> {
         &self,
         statement: Stmt<'a>,
     ) -> Option<Attachment<'a>> {
-        if self.context.text_position != OwnLine || !self.is_before_semicolon_of(statement) {
+        if !self.is_before_semicolon_of(statement) {
             return None;
         }
-        let following_statement = statement_after(statement)?;
-        Some(Attachment::leading(
-            self.cx.owner_of_stmt(following_statement),
-        ))
+        if self.context.text_position == OwnLine
+            && let Some(following_statement) = statement_after(statement)
+        {
+            return Some(Attachment::leading(
+                self.cx.owner_of_stmt(following_statement),
+            ));
+        }
+        let follows_parameters =
+            matches!(statement.kind(), StmtKind::Fn(func) if func.return_type().is_none());
+        let ignores_statement =
+            self.context.is_ignore_comment && self.context.text_position == EndOfLine;
+        (follows_parameters || ignores_statement || self.is_or_follows_line_comment_behind_token())
+            .then(|| Attachment::trailing(self.cx.owner_of_stmt(statement)))
+    }
+
+    /// True for both comments in `a // 1⏎/* 2 */;`
+    fn is_or_follows_line_comment_behind_token(&self) -> bool {
+        let comment = self.context.comment;
+        let comments = self.cx.comments_between_same_tokens(comment);
+        (comments.first_that_ends_line_of_prev_token)
+            .is_some_and(|id| id <= comment.id() && self.cx.file.comment(id).is_line())
     }
 
     /// `export /* comment */ * as a from "b";` is `export * as /* comment */ a from "b";` for oxfmt. For Prettier, in
@@ -460,9 +525,10 @@ impl<'a> Rules<'_, 'a, '_> {
             return None;
         };
         let decorator = Owner::Node(N::Decorator(class.decorators().next()?));
-        // Also before the `default` of `export default @a class B {}`.
-        (self.context.comment.span().end <= self.cx.start_of(decorator))
-            .then(|| Attachment::leading(decorator))
+        // Also before the `default` of `export default @a class B {}`, but not of `export default (@a class B {})`.
+        (self.context.comment.span().end <= self.cx.start_of(decorator)
+            && matches!(class.owner(), Node::Stmt(_)))
+        .then(|| Attachment::leading(decorator))
     }
 
     /// A comment before `catch` or `finally`. Prettier moves it into the next block if it starts or ends its line.
@@ -556,7 +622,7 @@ impl<'a> Rules<'_, 'a, '_> {
     }
 
     /// A comment on its own line in the head of a `for (a of b)` or a `for (a in b)`. oxfmt moves it before the
-    /// statement if it is before `b`, and leaves it where it is before the `)`. For Prettier the first leads `b`, and
+    /// statement if it is before `b`, and leaves it where it is before the `)`. For Prettier the first trails `a`, and
     /// the second leads the body.
     ///
     /// ```js
@@ -715,24 +781,53 @@ impl<'a> Rules<'_, 'a, '_> {
         Some(Attachment::leading(function))
     }
 
-    /// `class A { b = 1 /* comment */⏎; }`. oxfmt prints `b = 1; /* comment */`: a comment before the `;` of a class
-    /// member trails the member. For Prettier it trails `1`. This doesn't apply in an index signature.
+    /// `class A { b(): C /* comment */⏎; }`. oxfmt prints `b(): C; /* comment */`: a comment before the `;` of a class
+    /// member trails the member. In an index signature only a line comment behind the type does. A comment on its own
+    /// line leads the next member, as after a property in Prettier, but only if the property is printed with a `;`.
     fn handle_comment_before_semicolon_of_class_member_for_oxfmt(&self) -> Option<Attachment<'a>> {
-        let member = self.enclosing_node.filter(|it| {
-            matches!(
-                it,
-                Owner::Node(
-                    N::PropertyDefinition(_) | N::AccessorProperty(_) | N::MethodDefinition(_)
-                )
-            )
-        })?;
-        let is_before_semicolon = self.next_token_starts_with(b';')
-            && self.context.comment.next_token_start() + 1 == self.cx.span_of(member).end;
-        is_before_semicolon.then(|| Attachment::trailing(member))
+        let owner = self.enclosing_node?;
+        let member = match owner {
+            Owner::Node(
+                N::PropertyDefinition(member)
+                | N::AccessorProperty(member)
+                | N::MethodDefinition(member),
+            ) => member,
+            Owner::Node(N::TSIndexSignature(member))
+                if self.is_or_follows_line_comment_behind_token() && !member.is_signature() =>
+            {
+                member
+            }
+            _ => return None,
+        };
+        let end = self.cx.span_of(owner).end;
+        if !self.next_token_starts_with(b';') || self.context.comment.next_token_start() + 1 != end
+        {
+            return None;
+        }
+        // The comment in `; // comment` trails the member, and has to stay behind this one.
+        let next_id = (self.cx.comments_between_same_tokens(self.context.comment)).end_id;
+        let is_last_trailing = next_id as usize >= self.cx.file.comment_count() || {
+            let next = self.cx.file.comment(next_id);
+            next.has_newline_before() || next.prev_token_end() != end
+        };
+        if self.context.text_position == OwnLine
+            && is_last_trailing
+            && let Node::Class(class) = member.parent()
+            && let Some(next) = class.members().after(member.span().start)
+            && match member.kind() {
+                MemberKind::Property => {
+                    has_semicolon_between(member, next, self.cx.options.semicolons)
+                }
+                kind => kind != MemberKind::IndexSignature,
+            }
+        {
+            return Some(Attachment::leading(Owner::Node(next.as_ast_nodes())));
+        }
+        Some(Attachment::trailing(owner))
     }
 
     /// `({ a } // comment⏎: B) => {}`. oxfmt prints `({⏎  a,⏎}: B) => {} // comment`: the pattern and its type
-    /// annotation are siblings. For Prettier the comment is inside the pattern and trails `a`.
+    /// annotation are siblings. For Prettier the comment leads the type annotation.
     fn handle_comment_before_type_annotation_of_pattern_for_oxfmt(&self) -> Option<Attachment<'a>> {
         let (
             pattern @ Owner::Node(
@@ -1197,32 +1292,20 @@ impl<'a> Rules<'_, 'a, '_> {
         Some(Attachment::trailing(Owner::Node(terminated_node)))
     }
 
-    /// For oxfmt a comment that looks like a type cast is never a trailing comment: `var a /** @type {T} */, b;` is
-    /// `var a, /** @type {T} */ b;`. For Prettier only one at the end of its line leads what follows it.
+    /// A comment that looks like a type cast leads what follows it: `var a /** @type {T} */, b;` is
+    /// `var a, /** @type {T} */ b;`. For Prettier that holds everywhere, for oxfmt not where it has dedicated code for
+    /// the comments between two nodes. See [`Self::has_ordinary_trailing_comments_for_oxfmt`].
     ///
-    /// This doesn't apply where oxfmt has dedicated code for the comments between two nodes. See
-    /// [`Self::has_ordinary_trailing_comments_for_oxfmt`].
-    ///
-    /// `a ? b : /** @type {T} */ (c).d ?? e` is `a ? b : (/** @type {T} */ (c).d ?? e)` for oxfmt: a type cast comment
-    /// stays directly before its parentheses. For Prettier it leads `(c).d ?? e`, so it's printed before the
-    /// parentheses added around that expression: `a ? b : /** @type {T} */ ((c).d ?? e)`
+    /// `a + /** @type {T} */ (b).c % d` is `a + (/** @type {T} */ (b).c % d)` for oxfmt: a type cast comment stays
+    /// directly before its parentheses. For Prettier it leads `(b).c % d`, so it's printed before the parentheses added
+    /// around that expression: `a + /** @type {T} */ ((b).c % d)`
     fn handle_closure_type_cast_comments_for_oxfmt(&self) -> Option<Attachment<'a>> {
         if !self.context.comment.looks_like_type_cast() {
             return None;
         }
         let following_node = self.following_node?;
         let open_paren = self.context.comment.next_token_start();
-        let cast_parentheses = match following_node {
-            Owner::Node(node) if self.cx.is_cast_paren(open_paren) => node.as_expression(),
-            _ => None,
-        }
-        .and_then(|e| {
-            ExpressionLeftSide::from(e)
-                .iter()
-                .map(|left_side| left_side.expr)
-                .find(|e| e.parens().any(|paren| paren.start == open_paren))
-        })
-        .map(|e| Owner::CastParens(e, open_paren));
+        let cast_parentheses = self.cx.cast_parens_at_start_of(following_node, open_paren);
         let is_specifier = |owner: Owner<'a>| {
             matches!(
                 owner,
@@ -1370,27 +1453,24 @@ impl<'a> Rules<'_, 'a, '_> {
             .then(|| self.following_node.map(Attachment::leading))?
     }
 
-    /// `((/* comment */ a), b);` is `/* comment */ (a, b);` for oxfmt: the comment leads the sequence, so it's printed
-    /// before the parentheses added around the sequence. For Prettier it leads `a`: `(/* comment */ a, b);`
-    ///
-    /// This doesn't apply after `return` and `throw`: `return ((/* comment */ a), b);` is
-    /// `return (/* comment */ a, b);`
-    ///
-    /// A `prettier-ignore` comment there ignores nothing.
+    /// Like Prettier's `handleSequenceExpressionLeadingComment`, but a `prettier-ignore` comment ignores nothing, and
+    /// `return ((/* comment */ a), b);` is `return (/* comment */ a, b);`, not `return /* comment */ (a, b);`
     pub(super) fn handle_sequence_expression_leading_comment_for_oxfmt(
         &self,
         sequence: N<'a>,
     ) -> Option<Attachment<'a>> {
-        (self.preceding_node.is_none()
-            && self.following_node.is_some()
-            && !matches!(
+        let stays_in_parentheses =
+            matches!(
                 sequence.parent(),
                 N::ReturnStatement(_) | N::ThrowStatement(_)
-            ))
-        .then(|| Attachment {
-            ignore: IgnoreEffect::Unignored,
-            ..Attachment::leading(Owner::Node(sequence))
-        })
+            ) && !(self.cx.comments_between_same_tokens(self.context.comment))
+                .has_line_break_in_or_after_one;
+        (self.handle_sequence_expression_leading_comment(sequence))
+            .filter(|_| !stays_in_parentheses)
+            .map(|attachment| Attachment {
+                ignore: IgnoreEffect::Unignored,
+                ..attachment
+            })
     }
 
     /// `if (a) return // comment⏎;`: the `;` ends both statements. For Prettier the comment trails the `if` statement.
@@ -1538,6 +1618,28 @@ impl<'a> Rules<'_, 'a, '_> {
         (has_same_operator(left, self.preceding_node)
             && has_same_operator(right, self.following_node))
         .then(|| Attachment::leading(Owner::Node(N::LogicalExpression(right))))
+    }
+
+    /// `a || (b || c // comment⏎)`: for oxfmt the comment trails the whole chain, so it doesn't break it.
+    fn handle_comment_at_end_of_logical_chain_for_oxfmt(&self) -> Option<Attachment<'a>> {
+        let Owner::Node(N::LogicalExpression(last)) = self.preceding_node? else {
+            return None;
+        };
+        let chain = (self.cx.whole_logical_chain).find(last, |chain| match chain.parent() {
+            Node::Expr(parent)
+                if parent.right() == Some(chain)
+                    && parent.binary_op() == chain.binary_op()
+                    && self.cx.owner_of_expr(chain) == Owner::Node(N::LogicalExpression(chain)) =>
+            {
+                Ok(parent)
+            }
+            _ => Err(Some(chain)),
+        })?;
+        let comment = self.context.comment;
+        (chain != last && (comment.is_line() || comment.has_newline_before())).then(|| Attachment {
+            ignore: IgnoreEffect::Unignored,
+            ..Attachment::trailing(Owner::Node(N::LogicalExpression(chain)))
+        })
     }
 
     /// `@a export // comment⏎class B {}` and `@a class // comment⏎B {}` stay as they are for oxfmt: the comment leads
@@ -1739,19 +1841,6 @@ impl<'a> Rules<'_, 'a, '_> {
             && self.preceding_node.is_some()
             && !self.cx.has_bracket_in(before_comment))
         .then(|| Attachment::dangling(Owner::Node(node)))
-    }
-
-    /// For oxfmt every comment between a tag and its template leads the template. For Prettier one that ends its line
-    /// trails the tag.
-    ///
-    /// ```js
-    /// a /* comment */
-    /// `b`;
-    /// ```
-    pub(super) fn handle_tagged_template_comments_for_oxfmt(&self) -> Option<Attachment<'a>> {
-        (self.following_node)
-            .filter(|it| matches!(it, Owner::Node(N::TemplateLiteral(_))))
-            .map(Attachment::leading)
     }
 
     /// For oxfmt a hole in an array is a node that prints no comments. A comment after a hole, or directly before its

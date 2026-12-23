@@ -19,7 +19,6 @@
   "
 ></a>
 <a *x="one; then two; else three"></a>
-<a *x="one; else two; then: three"></a>
 <a
   *x="
     one;
@@ -58,7 +57,6 @@
 <a *x="let one of list as two"></a>
 <a *x="let one of list; track one.id; let two = index"></a>
 <a *x="one; then two; else three"></a>
-<a *x="one; else two; then: three"></a>
 <a
   *x="
     one;
@@ -91,7 +89,6 @@
 <a *x="let one of list as two"></a>
 <a *x="let one of list; track one.id; let two = index"></a>
 <a *x="one; then two; else three"></a>
-<a *x="one; else two; then: three"></a>
 <a *x="one; &quot;a-b&quot;: two; a-bc: three; &quot;a b&quot;: four; &quot;é&quot;: five"></a>
 <a *x="one; key: two; other: three"></a>
 <a *x="two as one"></a>

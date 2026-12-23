@@ -16,9 +16,13 @@ pub(crate) fn write_array_expression<'a>(
         let group_id = f.group_id("array");
         let has_dangling_line_comment = !f.is_quiet()
             && (f.comments().of_node(node).dangling.iter()).any(|comment| comment.is_line());
+        let indent = match keeps_empty_lines_between_comments_after_hole(f) {
+            true => DanglingIndentMode::None,
+            false => DanglingIndentMode::Compact,
+        };
         let content = format_args!(
             ArrayElementList::new(elements, group_id),
-            dangling_comments(node)
+            FormatDanglingComments::Owner { node, indent }
         );
         write!(
             f,
@@ -28,6 +32,11 @@ pub(crate) fn write_array_expression<'a>(
         );
     }
     write!(f, "]");
+}
+
+/// `[, // 1⏎⏎// 2⏎]`: oxfmt drops the empty line.
+fn keeps_empty_lines_between_comments_after_hole(f: &Formatter<'_>) -> bool {
+    !f.options().flavor.is_oxfmt()
 }
 
 /// Prettier's `shouldBreak` for an array: there are at least two elements, all are arrays or all are objects, and each

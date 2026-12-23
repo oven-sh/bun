@@ -118,6 +118,8 @@ fn write_document(
         tab_width: (options.indent_width.value()).max(u32::from(options.flavor.is_oxfmt())),
         flavor: options.flavor,
         is_last_document: true,
+        last_block_printed_trailing_line: false,
+        is_behind_kept_lines: false,
         comment_in_brackets: None,
         printed_empty_lines: vec![false; text.len() + 1],
         last_group_id: 0,

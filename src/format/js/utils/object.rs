@@ -245,6 +245,12 @@ pub(crate) fn key_requires_quotes<'a>(
     requires_quotes(key, Some(parent), f)
 }
 
+/// True if the string `key`, which names `parent`, is printed without its quotes.
+pub(crate) fn key_loses_quotes<'a>(key: Key<'a>, parent: AstNodes<'a>, f: &Formatter<'a>) -> bool {
+    let source = f.source_text().text_for(&key.span(file_of(f)));
+    unquoted(source, Some(parent), f).is_some() && should_unquote_keys(parent, f)
+}
+
 /// [`key_requires_quotes`] without the checks that only apply to the names of some kinds of members.
 pub(crate) fn should_preserve_quote<'a>(key: Key<'a>, f: &Formatter<'a>) -> bool {
     requires_quotes(key, None, f)

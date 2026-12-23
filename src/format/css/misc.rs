@@ -76,7 +76,7 @@ pub(crate) fn print_css_number(raw: &[u8], out: &mut Vec<u8>) {
 }
 
 /// Matches `/(["'])(?:(?!\1)[^\\]|\\.)*\1/s` at the start of `text` and returns the match's length.
-fn string_len(text: &[u8]) -> Option<usize> {
+pub(crate) fn string_len(text: &[u8]) -> Option<usize> {
     let &quote = text.first().filter(|b| matches!(b, b'"' | b'\''))?;
     let mut at = 1;
     loop {
@@ -215,7 +215,12 @@ pub(crate) fn adjust_numbers(value: &[u8]) -> Cow<'_, [u8]> {
             &value[at..at + len],
             &value[at + len..at + len + unit_len(at + len)],
         );
-        if unit.is_empty() || unit.eq_ignore_ascii_case(b"n") || css_unit(unit).is_some() {
+        at += len + unit.len();
+        // Prettier prints `@{a}.5px` as `@{a}0.5px`, and `0.@{a}` as `0@{a}`.
+        let touches_interpolation = out.last() == Some(&b'}') || value[at..].starts_with(b"@{");
+        if !touches_interpolation
+            && (unit.is_empty() || unit.eq_ignore_ascii_case(b"n") || css_unit(unit).is_some())
+        {
             print_css_number(number, &mut out);
             match css_unit(unit) {
                 Some(unit) => out.extend_from_slice(unit),
@@ -225,7 +230,6 @@ pub(crate) fn adjust_numbers(value: &[u8]) -> Cow<'_, [u8]> {
             out.extend_from_slice(number);
             out.extend_from_slice(unit);
         }
-        at += len + unit.len();
     }
     Cow::Owned(out)
 }

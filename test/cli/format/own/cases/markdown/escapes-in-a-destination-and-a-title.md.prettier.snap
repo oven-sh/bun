@@ -1,0 +1,15 @@
+------------------
+{ printWidth: 80 }
+------------------
+[a](b\&foo;c "d\&foo;") [a](b<c>d\&amp;e) [a](b "c\"d'e(")
+
+[a](&;\&aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;&aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;)
+
+-------------------
+{ printWidth: 100 }
+-------------------
+[a](b\&foo;c "d\&foo;") [a](b<c>d\&amp;e) [a](b "c\"d'e(")
+
+[a](&;\&aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;&aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;)
+
+===================== End =====================

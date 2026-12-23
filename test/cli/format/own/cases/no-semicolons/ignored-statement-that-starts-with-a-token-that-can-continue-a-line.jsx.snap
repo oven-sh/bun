@@ -1,0 +1,77 @@
+-------------------------------
+{ printWidth: 80, semi: false }
+-------------------------------
+a
+// prettier-ignore
+;[b]  .c
+// prettier-ignore
+;(b)  .c
+// prettier-ignore
+;`b`  .c
+// prettier-ignore
+;+b  .c
+// prettier-ignore
+;-b  .c
+// prettier-ignore
+++  b
+// prettier-ignore
+--  b
+// prettier-ignore
+;/b/  .c
+// prettier-ignore
+;<b  />
+// prettier-ignore
+;b  =>  c
+// prettier-ignore
+;async  ()  =>  c
+// prettier-ignore
+!  b
+// prettier-ignore
+;/** @type {T} */ (b)  .c
+d
+// prettier-ignore
+;/** @type {T} */
+(b)  .c
+export { a }
+// prettier-ignore
+;(from)(b)
+
+--------------------------------
+{ printWidth: 100, semi: false }
+--------------------------------
+a
+// prettier-ignore
+;[b]  .c
+// prettier-ignore
+;(b)  .c
+// prettier-ignore
+;`b`  .c
+// prettier-ignore
+;+b  .c
+// prettier-ignore
+;-b  .c
+// prettier-ignore
+++  b
+// prettier-ignore
+--  b
+// prettier-ignore
+;/b/  .c
+// prettier-ignore
+;<b  />
+// prettier-ignore
+;b  =>  c
+// prettier-ignore
+;async  ()  =>  c
+// prettier-ignore
+!  b
+// prettier-ignore
+;/** @type {T} */ (b)  .c
+d
+// prettier-ignore
+;/** @type {T} */
+(b)  .c
+export { a }
+// prettier-ignore
+;(from)(b)
+
+===================== End =====================

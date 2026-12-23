@@ -40,6 +40,11 @@ enum BetweenLine {
     Hardline,
 }
 
+/// oxfmt 0.72 prints `a <b>{{ c }}</b⏎>.`
+fn breaks_end_tag_after_interpolation(options: &Options<'_>) -> bool {
+    options.format.html_flavor.is_oxfmt()
+}
+
 /// What a child that isn't text is followed by.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum After {
@@ -238,8 +243,13 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
                 self.out.text(node.span.of(self.options.original_text));
                 self.out.built_text(|out| tags.closing_tag_suffix(id, out));
             }
-            // It has been merged into a text.
-            Kind::Cdata => {}
+            Kind::Cdata => {
+                self.out.built_text(|out| tags.opening_tag_prefix(id, out));
+                self.out.token("<![CDATA[");
+                self.out.text(&node.value);
+                self.out.token("]]>");
+                self.out.built_text(|out| tags.closing_tag_suffix(id, out));
+            }
         }
     }
 
@@ -262,7 +272,14 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
             return match strings::last_index_of_char(&value[text_len..], b'\n') {
                 Some(at) => {
                     self.out.text(&value[..text_len + at]);
-                    self.out.hardline();
+                    // The softline after the interpolation already prints this line break.
+                    let next = self.tree.parent(id).and_then(|it| self.tree.next(it));
+                    match next
+                        .is_some_and(|it| tags.needs_to_borrow_prev_closing_tag_end_marker(it))
+                    {
+                        true => self.out.break_parent(),
+                        false => self.out.hardline(),
+                    }
                 }
                 None => self.out.text(value),
             };
@@ -293,8 +310,13 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
             self.out.start_item();
         }
         self.out.built_text(|out| tags.opening_tag_prefix(id, out));
+        let is_non_bindable = parent.has(Flags::HAS_OR_IS_IN_NG_NON_BINDABLE);
+        let mut previous = &b""[..];
         for (index, word) in html_split(value).enumerate() {
-            if index > 0 {
+            // Angular rejects `@default⏎never;`, which Prettier prints at the end of a line.
+            if is_non_bindable && previous.ends_with(b"@default") && word.starts_with(b"never") {
+                self.out.token(" ");
+            } else if index > 0 {
                 self.out.end_item();
                 self.out.start_item();
                 self.out.line();
@@ -302,6 +324,7 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
                 self.out.start_item();
             }
             self.out.text(word);
+            previous = word;
         }
         self.out.built_text(|out| tags.closing_tag_suffix(id, out));
         if is_fill {
@@ -377,12 +400,24 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
                 false => BetweenLine::Softline,
             };
         }
+        if prev_node.kind == Kind::Element
+            && prev_node.has(Flags::HAS_LEADING_SPACES)
+            && tree
+                .only_child(prev)
+                .is_some_and(|only| tree[only].kind == Kind::Interpolation)
+            && tags.needs_to_borrow_prev_closing_tag_end_marker(next)
+            && !breaks_end_tag_after_interpolation(options)
+        {
+            return BetweenLine::Nothing;
+        }
         if (tags.needs_to_borrow_next_opening_tag_start_marker(prev)
             && (tree.has_prettier_ignore(next)
                 || tree.has_children(next)
                 || next_node.has(Flags::IS_SELF_CLOSING)
                 || (next_node.kind == Kind::Element && next_node.has_attrs())))
-            || (prev_node.kind == Kind::Element
+            || ((prev_node.kind == Kind::Element
+                || (prev_node.kind == Kind::AngularLetDeclaration
+                    && next_node.kind != prev_node.kind))
                 && prev_node.has(Flags::IS_SELF_CLOSING)
                 && tags.needs_to_borrow_prev_closing_tag_end_marker(next))
         {
@@ -533,9 +568,6 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
         let (tags, tree, options) = (self.tags(), self.tree, self.options);
         let node = &tree[id];
         if node.has(Flags::PRESERVES_CONTENT) {
-            // The tags already include the markers they borrow. Prettier prints those markers again around them:
-            // `<b>a</b>><pre>` with strict whitespace sensitivity, and
-            // `<span>><!--[if a]><p>b<![endif]--></span</span>`.
             self.out.start_group();
             self.print_opening_tag(id);
             self.out.end_group();
@@ -786,11 +818,11 @@ impl<'t, 'a, 'o> Printer<'t, 'a, 'o, '_, '_> {
         let Some(value) = attr.value else {
             return;
         };
-        let value = unescape_quote_entities(value);
         self.out.token("=");
         if should_unquote_attribute_value(attr, self.options) {
-            return self.out.text_replacing(&value, b'\'', b"&apos;");
+            return self.out.text(value);
         }
+        let value = unescape_quote_entities(value);
         // `getPreferredQuote(value, '"')`
         match strings::count_char(&value, b'"') > strings::count_char(&value, b'\'') {
             true => {

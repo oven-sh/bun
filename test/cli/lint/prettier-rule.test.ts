@@ -24,7 +24,7 @@ const config = (blocks: unknown[] = []) => `export default [
   },
   ...${JSON.stringify(blocks)},
 ];`;
-const installed = (prettier = "3.9.9", plugin = "5.5.6") => ({
+const installed = (prettier = "3.10.3", plugin = "5.5.6") => ({
   "node_modules/prettier/package.json": JSON.stringify({ name: "prettier", version: prettier }),
   "node_modules/eslint-plugin-prettier/package.json": JSON.stringify({
     name: "eslint-plugin-prettier",
@@ -197,15 +197,15 @@ describe.concurrent("prettier/prettier", () => {
   test.each([
     [
       "a different minor version of prettier",
-      installed("3.3.3"),
+      installed("3.9.9"),
       {},
-      "the installed prettier is not version 3.9, which bun fmt matches",
+      "the installed prettier is not version 3.10, which bun fmt matches",
     ],
     [
       "a different major version of prettier",
       installed("2.8.8"),
       {},
-      "the installed prettier is not version 3.9, which bun fmt matches",
+      "the installed prettier is not version 3.10, which bun fmt matches",
     ],
     [
       "prettier isn't installed",
@@ -214,11 +214,11 @@ describe.concurrent("prettier/prettier", () => {
           installed()["node_modules/eslint-plugin-prettier/package.json"],
       },
       {},
-      "the installed prettier is not version 3.9, which bun fmt matches",
+      "the installed prettier is not version 3.10, which bun fmt matches",
     ],
     [
       "a different major version of the plugin",
-      installed("3.9.9", "4.2.1"),
+      installed("3.10.3", "4.2.1"),
       {},
       "the installed eslint-plugin-prettier is not version 5",
     ],
@@ -288,7 +288,7 @@ describe.concurrent("prettier/prettier", () => {
     const shared = "packages/config/node_modules";
     const files = {
       "a.js": "const a = {b:1}\n",
-      [`${shared}/prettier/package.json`]: JSON.stringify({ name: "prettier", version: "3.9.9" }),
+      [`${shared}/prettier/package.json`]: JSON.stringify({ name: "prettier", version: "3.10.3" }),
       [`${shared}/eslint-plugin-prettier/package.json`]: JSON.stringify({
         name: "eslint-plugin-prettier",
         version: "5.5.6",
@@ -307,7 +307,7 @@ describe.concurrent("prettier/prettier", () => {
   // A project that's halfway through migrating from one major version of the plugin to the next.
   test("with two plugins under the same name, each file uses the one its config block loads", async () => {
     const copy = (directory: string, version: string) => ({
-      [`${directory}/node_modules/prettier/package.json`]: JSON.stringify({ name: "prettier", version: "3.9.9" }),
+      [`${directory}/node_modules/prettier/package.json`]: JSON.stringify({ name: "prettier", version: "3.10.3" }),
       [`${directory}/node_modules/eslint-plugin-prettier/package.json`]: JSON.stringify({
         name: "eslint-plugin-prettier",
         version,

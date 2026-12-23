@@ -41,6 +41,8 @@ pub(crate) struct JsFormatContext<'a> {
     /// Caches the last member access nested in many member accesses, and whether it stays on its object's line. The
     /// enclosing member access has the same answer.
     pub(crate) long_member_chain: Cell<Option<(Expr<'a>, bool)>>,
+    /// For each `yield` that the argument of another one starts with: true if a comment down its left edge ends its line.
+    pub(crate) comments_in_nested_yields: RefCell<FxHashMap<Span, bool>>,
     /// Caches an offset and the start of its line.
     pub(crate) line_start: Cell<(u32, u32)>,
     /// True if the `a | b` being written is a Vue value and filter.
@@ -57,7 +59,7 @@ impl<'a> JsFormatContext<'a> {
     ) -> Self {
         Self {
             file: Some(file),
-            has_babel_tree: file.prettier_parser().is_babel(),
+            has_babel_tree: file.prettier_parser().has_babel_tree(),
             comments: Comments::new(Some(file), options.flavor, comments),
             ..Self::without_file(options, comments)
         }
@@ -85,6 +87,7 @@ impl<'a> JsFormatContext<'a> {
             comments_without_printer: Vec::new(),
             line_start: Cell::new((0, 0)),
             long_member_chain: Cell::new(None),
+            comments_in_nested_yields: RefCell::default(),
             is_vue_filter_sequence: Cell::new(false),
             parse_javascript: None,
         }

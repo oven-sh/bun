@@ -1,0 +1,43 @@
+------------------
+{ printWidth: 80 }
+------------------
+function f() {
+  return /* 1 */ (a, b);
+  return (
+    /* 1 */
+    a, b
+  );
+  return (
+    /* 1
+  2 */ a, b
+  );
+  throw (
+    // 1
+    a, b
+  );
+}
+x = () => ((/* prettier-ignore */ a  +  b), c);
+x = () => /* prettier-ignore */ (a  +  b, c);
+
+-------------------
+{ printWidth: 100 }
+-------------------
+function f() {
+  return /* 1 */ (a, b);
+  return (
+    /* 1 */
+    a, b
+  );
+  return (
+    /* 1
+  2 */ a, b
+  );
+  throw (
+    // 1
+    a, b
+  );
+}
+x = () => ((/* prettier-ignore */ a  +  b), c);
+x = () => /* prettier-ignore */ (a  +  b, c);
+
+===================== End =====================

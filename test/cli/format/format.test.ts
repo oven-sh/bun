@@ -726,7 +726,7 @@ describe.concurrent("bun fmt", () => {
       ["each.less", "each(@a, {\n", "Unclosed bracket", 1, 5],
       ["word.less", "a {\n  b c;\n}\n", "Expected a declaration or a rule", 2, 3],
       ["end.graphql", "query {\n  a\n", "Unexpected end of file", 3, 1],
-      ["name.graphql", "query {\n}\n", "Expected a name", 2, 1],
+      ["name.graphql", "type A {\n}\n", "Expected a name", 2, 1],
       ["value.graphql", "query { a(b: ) }\n", "Expected a value", 1, 14],
       ["string.graphql", 'query { a(b: "x) }\n', "Unclosed string", 1, 14],
       ["block-string.graphql", '"""\na\n', "Unclosed string", 1, 1],
@@ -940,18 +940,145 @@ describe.concurrent("bun fmt", () => {
       expect(checked.exitCode).toBe(0);
       expect((await format({ "a.js": right }, ["--no-semi", ...flags, "--check"])).exitCode).toBe(0);
     });
+
+    test("in a handler with statements, and not in a binding, which is one expression", async () => {
+      const ternary =
+        '(\n        cccccccc &&\n        dddddddd\n      ) ?\n        e\n      : f\n    "\n  />\n</template>\n';
+      const files = {
+        "binding.vue": `<template>\n  <a\n    :b="\n      ${ternary}`,
+        "handler.vue": `<template>\n  <a\n    @b="\n      c\n      ;${ternary}`,
+      };
+      const flags = ["--no-semi", "--experimental-ternaries", "--print-width=20"];
+      const result = await formatChecked(files, flags, { reads: Object.keys(files) });
+      expect(result).toMatchObject({ stderr: "", files, exitCode: 0 });
+    });
   });
 
-  test("in TypeScript, never ends a line with something that looks like type arguments", async () => {
-    // Prettier 3.9.9 prints `a <\n  b >\n  c;`, which parses as `a<b>; c;`.
-    const files = { "a.ts": "a < b > c;\n", "b.js": "a < b > c;\n" };
-    const flags = ["--print-width=5"];
-    const result = await format(files, flags, { reads: ["a.ts", "b.js"] });
-    expect(result.files).toEqual({ "a.ts": "a <\n  b > c;\n", "b.js": "a <\n  b >\n  c;\n" });
+  // Without the parentheses, TypeScript reads `a<b>; c;` and `a<b>(c ?? d)`.
+  test.each(["prettier", "oxfmt"])("`a < b` before `>` doesn't turn into type arguments: %s", async flavor => {
+    const files = { "a.ts": "a < b > c;\n", "b.js": "a < b > c;\n", "c.ts": "(a < b) > (c ?? d);\n" };
+    const reads = Object.keys(files);
+    const [wide, narrow] = await Promise.all([
+      formatChecked(files, [`--flavor=${flavor}`], { reads }),
+      formatChecked(files, [`--flavor=${flavor}`, "--print-width=5"], { reads }),
+    ]);
+    expect(wide.files).toEqual({ "a.ts": "(a < b) > c;\n", "b.js": "(a < b) > c;\n", "c.ts": files["c.ts"] });
+    expect(narrow.files).toEqual({
+      "a.ts": "(a <\n  b) >\n  c;\n",
+      "b.js": "(a <\n  b) >\n  c;\n",
+      "c.ts": "(a <\n  b) >\n  (c ??\n    d);\n",
+    });
+    expect([wide.exitCode, narrow.exitCode]).toEqual([0, 0]);
+  });
+
+  test.each(["prettier", "oxfmt"])(
+    "known issue: `a << b` before `>` loses its parentheses, like in Prettier 3.10.3 and oxfmt 0.81: %s",
+    async flavor => {
+      // TypeScript takes `<<` for the start of a generic function type among type arguments, and rejects the output.
+      const files = { "a.ts": "(a << 1) > (b | c);\n" };
+      const checked = await format(files, [`--flavor=${flavor}`, "--debug-check"]);
+      expect(checked.stderr).toBe(problem("a.ts", "Not formatted, because formatting would change what the code does"));
+      expect(checked.exitCode).toBe(2);
+      const result = await format(files, [`--flavor=${flavor}`], { reads: ["a.ts"] });
+      expect(result.files).toEqual({ "a.ts": "a << 1 > (b | c);\n" });
+      expect(result.exitCode).toBe(0);
+    },
+  );
+
+  // Each row is the extension, the input, `bun fmt`'s output if that's different, and what Prettier 3.10.3 or oxfmt 0.81
+  // prints, which is invalid code or another program.
+  test.each<[string, [string, string, string | null, string][]]>([
+    [
+      "prettier",
+      [
+        ["ts", "({})<T>;", null, "{}<T>;"],
+        ["ts", "(function () {})<T>;", null, "function () {}<T>;"],
+        ["ts", "(class {})<T>;", null, "class {}<T>;"],
+        ["ts", "(let)[a]<T>;", null, "let[a]<T>;"],
+        ["ts", "for ((let)[a]<T>; ;);", null, "for (let[a]<T>; ;);"],
+        ["ts", "for ((let)<T> in a);", null, "for (let<T> in a);"],
+        ["ts", "x = () => ({})<T>;", null, "x = () => {}<T>;"],
+        [
+          "ts",
+          "x = () =>\n  ({}<T>\n    ? // a\n      b\n    : c);",
+          null,
+          "x = () =>\n  {}<T>\n    ? // a\n      b\n    : c;",
+        ],
+        [
+          "ts",
+          "x = () => ((/* prettier-ignore */ {}.a)<T> // a\n  ? b : c);",
+          "x = () =>\n  (/* prettier-ignore */ {}.a<T> // a\n    ? b\n    : c);",
+          "x = () =>\n  /* prettier-ignore */ {}.a<T> // a\n    ? b\n    : c;",
+        ],
+        [
+          "ts",
+          "x = () =>\n  // prettier-ignore\n  ({}.a<T> ? b : c);",
+          null,
+          "x = () =>\n  // prettier-ignore\n  {}.a<T> ? b : c;",
+        ],
+        [
+          "ts",
+          "(/* prettier-ignore */ {}.a)<T>;",
+          "/* prettier-ignore */ ({}.a)<T>;",
+          "/* prettier-ignore */ {}.a<T>;",
+        ],
+        [
+          "ts",
+          "(/* prettier-ignore */ new A)<T>;",
+          "/* prettier-ignore */ (new A)<T>;",
+          "/* prettier-ignore */ new A<T>;",
+        ],
+        [
+          "js",
+          "(/* prettier-ignore */ new A)`b`;",
+          "/* prettier-ignore */ (new A)`b`;",
+          "/* prettier-ignore */ new A`b`;",
+        ],
+        ["ts", "x = a in (b<T>) < c;", null, "x = a in b<T> < c;"],
+        ["ts", "f(a < b, c > d<T>);", null, "f(a < b, c > (d<T>));"],
+        ["ts", "f(a < b, c > d<T> * e);", null, "f(a < b, c > (d<T>) * e);"],
+        ["ts", "f(a < b, c > d<T>?.());", null, "f(a < b, c > (d<T>)?.());"],
+        ["ts", "f(a < b < c, d >> e<T>);", null, "f(a < b < c, d >> (e<T>));"],
+        ["ts", "f(a < b < c < d, e >>> g<T>);", null, "f(a < b < c < d, e >>> (g<T>));"],
+        ["ts", "x = a << b<T>;", null, "x = a << (b<T>);"],
+        [
+          "js",
+          "export default (class {}) | a | b;",
+          "export default (class {} | a | b);",
+          "export default class {} | a | b;",
+        ],
+      ],
+    ],
+    [
+      "oxfmt",
+      [
+        [
+          "ts",
+          "(/* prettier-ignore */ {}.a)<T>;",
+          "/* prettier-ignore */ ({}.a)<T>;",
+          "/* prettier-ignore */ {}.a<T>;",
+        ],
+        ["ts", "f(a < b, c > d<T>?.());", null, "f(a < b, c > (d<T>)?.());"],
+        ["js", "export default (class {}) | a | b;", null, "export default class {} | a | b;"],
+        ["js", "for (using o\\u0066 of a);", "for (using o\\u{66} of a);", "for (using of of a);"],
+      ],
+    ],
+  ])("prints the parentheses and escapes that keep the program the same: %s", async (flavor, rows) => {
+    const names = rows.map(([extension], index) => `${index}.${extension}`);
+    const files = Object.fromEntries(rows.map(([, text], index) => [names[index], `${text}\n`]));
+    const printed = Object.fromEntries(rows.map(([, text, after], index) => [names[index], `${after ?? text}\n`]));
+    const result = await formatChecked(files, [`--flavor=${flavor}`], { reads: names });
+    expect(result).toMatchObject({ stderr: "", files: printed, exitCode: 0 });
+  });
+
+  test("an emoji that oxfmt doesn't know yet isn't joined to the one before it", async () => {
+    // Three columns each, so it's one column too wide.
+    const text = `"${"\u{1F469}\u200D\u{1F6D9}".repeat(5)}"`;
+    const result = await format({}, ["--flavor=oxfmt", "--print-width=23", "--stdin-filepath=a.js"], {
+      stdin: `f(${text}, 1);\n`,
+    });
+    expect(result.raw).toBe(`f(\n  ${text},\n  1,\n);\n`);
     expect(result.exitCode).toBe(0);
-    const checked = await format(files, [...flags, "--debug-check"]);
-    expect(checked.stderr).toBe("");
-    expect(checked.exitCode).toBe(0);
   });
 
   test("formats the syntax that's new in TypeScript 7.1", async () => {
@@ -983,7 +1110,7 @@ describe.concurrent("bun fmt", () => {
       ],
       [`declare module "a" // 1\n  with { type: "b" } {}`, `declare module "a" with { type: "b" } {} // 1`],
       [`declare module "a" with // 1\n  { type: "b" } {}`, `declare module "a" with { type: "b" } {} // 1`],
-      [`declare module "a" with { type: "b" } // 1\n  {}`, `declare module "a" with { type: "b" } {} // 1`],
+      [`declare module "a" with { type: "b" } // 1\n  {}`, `declare module "a" with { type: "b" } {\n  // 1\n}`],
       [`import   source   a   from   './a.wasm'`, `import source a from "./a.wasm";`],
       [
         `import source /* 1 */ a /* 2 */ from "a" with {type:'b'}`,
@@ -1083,26 +1210,68 @@ describe.concurrent("bun fmt", () => {
   // the input, `bun fmt`'s output and the other tool's output.
   describe.each([
     [
-      "Prettier 3.9.9 adds a `;` to a declaration in the head of a `for`",
+      "oxfmt 0.81 makes a block the body of the ignored module before it",
+      { ".oxfmtrc.json": `{ "semi": false }` },
+      [
+        [
+          "ts",
+          '// prettier-ignore\ndeclare  module "a";\n{\n}\n',
+          '// prettier-ignore\ndeclare  module "a";\n{\n}\n',
+          '// prettier-ignore\ndeclare  module "a"\n{\n}\n',
+        ],
+      ],
+    ],
+    [
+      "oxfmt 0.81 joins the line comments around the `;` of an ignored statement",
+      { ".oxfmtrc.json": "{}" },
+      [
+        [
+          "js",
+          "// prettier-ignore\na  ( ) // b\n; // c\n",
+          "// prettier-ignore\na  ( ); // b\n// c\n",
+          "// prettier-ignore\na  ( ); // b // c\n",
+        ],
+      ],
+    ],
+    [
+      "Prettier 3.10.3 throws for a type cast at the start of an ignored branch",
       {},
       [
         [
           "js",
-          "for (/* prettier-ignore */ const  a of b) {\n}\n",
-          "for (/* prettier-ignore */ const  a of b) {\n}\n",
-          "for (/* prettier-ignore */ const  a; of b) {\n}\n",
+          "a = b\n  ? c\n  : // prettier-ignore\n    /** @type {D} */ (e)  ?? f;\n",
+          "a = b\n  ? c\n  : // prettier-ignore\n    (/** @type {D} */ (e)  ?? f);\n",
+          'Comment "* @type {D}" was not printed.',
         ],
         [
           "js",
-          "for (/* prettier-ignore */ const  a in b) {\n}\n",
-          "for (/* prettier-ignore */ const  a in b) {\n}\n",
-          "for (/* prettier-ignore */ const  a; in b) {\n}\n",
+          "a = b /* c */ ? /** @type {D} */ (e).f  ?? g // prettier-ignore\n : h;\n",
+          "a = b /* c */\n  ? (/** @type {D} */ (e).f  ?? g) // prettier-ignore\n  : h;\n",
+          'Comment "* @type {D}" was not printed.',
         ],
         [
           "js",
-          "for (/* prettier-ignore */ var i   =   1; ; ) {\n}\n",
-          "for (/* prettier-ignore */ var i   =   1; ;) {}\n",
-          "for (/* prettier-ignore */ var i   =   1;; ;) {}\n",
+          "a = b ? /**\n * c\n *//**\n * @type {D}\n */ (e).f  ?? g // prettier-ignore\n : h;\n",
+          "a = b\n  ? (/**\n     * c\n     *//**\n     * @type {D}\n     */ (e).f  ?? g) // prettier-ignore\n  : h;\n",
+          'Comment "* * c *//** * @type {D}" was not printed.',
+        ],
+        [
+          "js",
+          "a = b ? /** @type {C} */ /* d */ e  ?? f // prettier-ignore\n : g;\n",
+          "a = b\n  ? /** @type {C} */ /* d */ (e  ?? f) // prettier-ignore\n  : g;\n",
+          'Comment "* @type {C}" was not printed.',
+        ],
+      ],
+    ],
+    [
+      "Prettier 3.10.3 writes the `,` of an ignored property of a record twice",
+      {},
+      [
+        [
+          "js.flow",
+          "record A {\n  // prettier-ignore\n  a  : B,\n  c: D,\n}\n",
+          "record A {\n  // prettier-ignore\n  a  : B,\n  c: D,\n}\n",
+          "record A {\n  // prettier-ignore\n  a  : B,,\n  c: D,\n}\n",
         ],
       ],
     ],
@@ -1148,27 +1317,15 @@ describe.concurrent("bun fmt", () => {
         ],
         [
           "ts",
-          "b + (/* prettier-ignore */ a<T>) + c;\n",
-          "b + /* prettier-ignore */ (a<T>) + c;\n",
-          "b + /* prettier-ignore */ a<T> + c;\n",
-        ],
-        [
-          "ts",
           "(/* prettier-ignore */ new A)!.b;\n",
           "/* prettier-ignore */ (new A)!.b;\n",
           "/* prettier-ignore */ new A!.b;\n",
         ],
         [
           "ts",
-          "(/* prettier-ignore */ a<T>)<U>;\n",
-          "/* prettier-ignore */ (a<T>)<U>;\n",
-          "/* prettier-ignore */ a<T><U>;\n",
-        ],
-        [
-          "ts",
-          "x = b = (/* prettier-ignore */ a<T>) > c;\n",
-          "x = b = /* prettier-ignore */ (a<T>) > c;\n",
-          "x = b = /* prettier-ignore */ a<T> > c;\n",
+          "(b  <C>) /* prettier-ignore */++;\n",
+          "(b  <C>) /* prettier-ignore */++;\n",
+          "b  <C> /* prettier-ignore */++;\n",
         ],
         [
           "js",
@@ -1181,12 +1338,6 @@ describe.concurrent("bun fmt", () => {
           "({}.a) // prettier-ignore\n  [0];\n",
           "({}.a) // prettier-ignore\n[0];\n",
           "{}.a // prettier-ignore\n[0];\n",
-        ],
-        [
-          "ts",
-          "x = (a  <T>) // prettier-ignore\n+ y;\n",
-          "x =\n  (a  <T>) + // prettier-ignore\n  y;\n",
-          "x =\n  a  <T> + // prettier-ignore\n  y;\n",
         ],
         [
           "js",
@@ -1330,14 +1481,172 @@ describe.concurrent("bun fmt", () => {
         [
           "ts",
           "x = class // c\nimplements A {};\n",
-          "x = class // c\nimplements A {};\n",
+          "x = class implements // c\nA {};\n",
           "x = class implements // cA {};\n",
         ],
         [
           "ts",
           "export default class\n// a\n// b\nimplements A {}\n",
-          "export default class // a\n// b\nimplements A {}\n",
+          "export default class implements // a\n// b\nA {}\n",
           "export default class implements // a\n// bA {}\n",
+        ],
+      ],
+    ],
+    [
+      "Prettier 3.10.3 writes a line comment into another one",
+      {},
+      [
+        ["js", "a = (b = c // 1\n// 2\n);\n", "a = b = c; // 1\n// 2\n", "a = b = c;\n// 2 // 1\n"],
+        ["js", "a = (b = (c // 1\n) // 2\n);\n", "a = b = c; // 1\n// 2\n", "a = b = c; // 1 // 2\n"],
+        [
+          "ts",
+          "type A = { a: | // 1\n// 2\nB };\n",
+          "type A = {\n  a: // 1\n  // 2\n  B;\n};\n",
+          "type A = {\n  a: // 2 // 1\n  B;\n};\n",
+        ],
+      ],
+    ],
+    [
+      "Prettier 3.10.3 moves a comment before a type comment away from what it's about",
+      {},
+      [
+        [
+          "js",
+          "a = /*#__PURE__*/ /** @type {T} */ (b());\n",
+          "a = /*#__PURE__*/ /** @type {T} */ (b());\n",
+          "a /*#__PURE__*/ = /** @type {T} */ (b());\n",
+        ],
+        [
+          "js",
+          "a = /* @__NO_SIDE_EFFECTS__ */ /** @type {T} */ (() => {});\n",
+          "a = /* @__NO_SIDE_EFFECTS__ */ /** @type {T} */ (() => {});\n",
+          "a /* @__NO_SIDE_EFFECTS__ */ = /** @type {T} */ (() => {});\n",
+        ],
+        [
+          "js",
+          "a = /* b */ /** @type {T} */ c;\n",
+          "a = /* b */ /** @type {T} */ c;\n",
+          "a /* b */ = /** @type {T} */ c;\n",
+        ],
+        [
+          "ts",
+          "a = b ? c : /* d */ /** @type {T} */ (e as F);\n",
+          "a = b ? c : /* d */ /** @type {T} */ (e as F);\n",
+          "a = b ? c /* d */ : /** @type {T} */ (e as F);\n",
+        ],
+        [
+          "js",
+          "x = a   +b && /* prettier-ignore */ /** @type {T} */ (c   +d);\n",
+          "x = a + b && /* prettier-ignore */ /** @type {T} */ (c   +d);\n",
+          "x = a   +b /* prettier-ignore */ && /** @type {T} */ (c + d);\n",
+        ],
+        [
+          "js",
+          "a\n;/* prettier-ignore */ /** @type {T} */ (b).c  ();\n",
+          "a;\n/* prettier-ignore */ /** @type {T} */ (b).c  ();\n",
+          "a; /* prettier-ignore */\n/** @type {T} */ (b).c();\n",
+        ],
+        [
+          "jsx",
+          "class C extends /* 1 */ /** @type {T} */ (<b />) {}\n",
+          "class C extends /* 1 */ /** @type {T} */ (<b />) {}\n",
+          "class C /* 1 */ extends /** @type {T} */ (<b />) {}\n",
+        ],
+      ],
+    ],
+    [
+      "Prettier 3.10.3 moves a type comment away from its place in a list, so that it's the type of something else",
+      {},
+      [
+        [
+          "js",
+          "function f(a /** @type {string} */, b /** @type {number} */) {}\n",
+          "function f(a /** @type {string} */, b /** @type {number} */) {}\n",
+          "function f(a, /** @type {string} */ b) /** @type {number} */ {}\n",
+        ],
+        [
+          "js",
+          "x = {\n  a /** @type {T} */,\n\n  b,\n};\n",
+          "x = {\n  a /** @type {T} */,\n\n  b,\n};\n",
+          "x = {\n  a,\n\n  /** @type {T} */ b,\n};\n",
+        ],
+        [
+          "js",
+          "var a /** @type {T} */ , b;\n(a /** @type {T} */ , b);\nx = [a /** @type {T} */ , b];\nx = { a: 1 /** @type {T} */ , b };\nf(a /** @type {T} */ , b);\n",
+          "var a /** @type {T} */, b;\n(a /** @type {T} */, b);\nx = [a /** @type {T} */, b];\nx = { a: 1 /** @type {T} */, b };\nf(a /** @type {T} */, b);\n",
+          "var a, /** @type {T} */ b;\n(a, /** @type {T} */ b);\nx = [a, /** @type {T} */ b];\nx = { a: 1, /** @type {T} */ b };\nf(a, /** @type {T} */ b);\n",
+        ],
+        [
+          "ts",
+          "enum A { a = 1 /** @type {T} */ , b }\n",
+          "enum A {\n  a = 1 /** @type {T} */,\n  b,\n}\n",
+          "enum A {\n  a = 1,\n  /** @type {T} */ b,\n}\n",
+        ],
+        [
+          "js",
+          'import { k /** @type {T} */, l } from "z";\nimport {\n  s,\n  /** @type {T} */\n} from "z";\n',
+          'import { k /** @type {T} */, l } from "z";\nimport {\n  s,\n  /** @type {T} */\n} from "z";\n',
+          'import { k, /** @type {T} */ l } from "z";\nimport { s } from /** @type {T} */\n"z";\n',
+        ],
+      ],
+    ],
+    [
+      "Prettier 3.10.3 moves a type comment behind a modifier, where a line break makes the modifier a name",
+      {},
+      [
+        [
+          "ts",
+          "class A {\n  constructor(@a\n/** @type {T} */\nprivate b) {}\n}\n",
+          "class A {\n  constructor(\n    @a\n    /** @type {T} */\n    private b,\n  ) {}\n}\n",
+          "class A {\n  constructor(\n    @a\n    private /** @type {T} */\n    b,\n  ) {}\n}\n",
+        ],
+        [
+          "ts",
+          "class A {\n  constructor(@a /**\n * @type {T}\n */ private b) {}\n}\n",
+          "class A {\n  constructor(\n    @a /**\n     * @type {T}\n     */\n    private b,\n  ) {}\n}\n",
+          "class A {\n  constructor(\n    @a\n    private /**\n     * @type {T}\n     */ b,\n  ) {}\n}\n",
+        ],
+        [
+          "js",
+          "class A {\n  @a\n/** @type {T} */\naccessor b;\n}\n",
+          "class A {\n  @a\n  /** @type {T} */\n  accessor b;\n}\n",
+          "class A {\n  @a\n  accessor /** @type {T} */\n  b;\n}\n",
+        ],
+        [
+          "ts",
+          "class A {\n  @a /** @type {T} */\n  readonly b = 1;\n  @a /** @type {T} */ readonly c = 1;\n}\n",
+          "class A {\n  @a /** @type {T} */ readonly b = 1;\n  @a /** @type {T} */ readonly c = 1;\n}\n",
+          "class A {\n  @a readonly /** @type {T} */ b = 1;\n  @a readonly /** @type {T} */ c = 1;\n}\n",
+        ],
+      ],
+    ],
+    [
+      "Prettier 3.10.3 moves a type comment behind a `.`, where TypeScript takes no line break before a name and a word",
+      {},
+      [
+        [
+          "ts",
+          "x = a\n/** @type {T} */\n.b as C;\n",
+          "x = /** @type {T} */\na.b as C;\n",
+          "x = a./** @type {T} */\nb as C;\n",
+        ],
+        [
+          "ts",
+          "x = (a.\n/** @type {T} */\nb) as C;\n",
+          "x = /** @type {T} */\na.b as C;\n",
+          "x = a./** @type {T} */\nb as C;\n",
+        ],
+        [
+          "ts",
+          "x = a /**\n * @type {T}\n */ .b as const;\n",
+          "x = a /**\n * @type {T}\n */.b as const;\n",
+          "x = a./**\n * @type {T}\n */ b as const;\n",
+        ],
+        [
+          "ts",
+          "type A = (B /**\n * @type {T}\n */ .C) extends D ? E : F;\n",
+          "type A = B /**\n * @type {T}\n */.C extends D\n  ? E\n  : F;\n",
+          "type A = B./**\n * @type {T}\n */ C extends D\n  ? E\n  : F;\n",
         ],
       ],
     ],
@@ -1349,6 +1658,36 @@ describe.concurrent("bun fmt", () => {
       expect(result.files).toEqual(Object.fromEntries(rows.map(([, , printed], index) => [names[index], printed])));
       expect(result.exitCode).toBe(0);
     });
+  });
+
+  // Not in `own/cases`, because `bun fmt` differs from Prettier on them.
+  test.each([
+    [
+      "js",
+      "var a /** @type {T} */ , b;\n(a /** @type {T} */ , b);\nx = [a /** @type {T} */ , b];\nx = { a: 1 /** @type {T} */ , b };\nf(a /** @type {T} */ , b);\n",
+      "var a, /** @type {T} */ b;\n(a, /** @type {T} */ b);\nx = [a, /** @type {T} */ b];\nx = { a: 1, /** @type {T} */ b };\nf(a, /** @type {T} */ b);\n",
+    ],
+    ["ts", "enum A { a = 1 /** @type {T} */ , b }\n", "enum A {\n  a = 1,\n  /** @type {T} */ b,\n}\n"],
+    [
+      "js",
+      'import { k /** @type {T} */, l } from "z";\nimport {\n  s,\n  /** @type {T} */\n} from "z";\n',
+      'import { k, /** @type {T} */ l } from "z";\nimport {\n  s,\n  /** @type {T} */\n} from "z";\n',
+    ],
+    [
+      "js",
+      "x = a   +b && /* prettier-ignore */ /** @type {T} */ (c   +d);\n",
+      "x = a + b && /* prettier-ignore */ /** @type {T} */ (c   +d);\n",
+    ],
+    [
+      "jsx",
+      "class C extends /* 1 */ /** @type {T} */ (<b />) {}\n",
+      "class C extends /* 1 */ /** @type {T} */ (<b />) {}\n",
+    ],
+  ])("type comments as oxfmt prints them %#", async (extension, text, printed) => {
+    const name = `a.${extension}`;
+    const result = await format({ ".oxfmtrc.json": "{}", [name]: text }, [], { reads: [name] });
+    expect(result.files).toEqual({ [name]: printed });
+    expect(result.exitCode).toBe(0);
   });
 
   // An object type that doesn't fit breaks, and one that's broken in the source stays broken. Prettier 3.9.9 and oxfmt
@@ -1680,7 +2019,7 @@ describe.concurrent("bun fmt", () => {
     expect(result.exitCode).toBe(0);
   });
 
-  // Prettier 3.9.9 drops the parentheses. The line break after the comment then ends the `yield`, so it yields nothing.
+  // Without them the line break after the comment ends the `yield`, so it yields nothing.
   test.each([
     ["a line comment", "yield (\n    // a\n    1\n  );"],
     ["a block comment on its own line", "yield (\n    /* a */\n    1\n  );"],
@@ -1694,18 +2033,21 @@ describe.concurrent("bun fmt", () => {
     expect(result).toMatchObject({ stderr: "", files: { "a.js": code }, exitCode: 0 });
   });
 
-  test("a comment after `yield` doesn't add parentheses where a line break is harmless", async () => {
-    const files = {
-      "same-line.js": "function* g() {\n  yield /* a */ 1;\n}\n",
-      "delegate.js": "function* g() {\n  yield* // a\n  h();\n}\n",
-      "two-statements.js": "function* g() {\n  yield; // a\n  1;\n}\n",
-      "member-chain.js": "function* a() {\n  yield task\n    // No extra parens\n    .run();\n}\n",
+  test("a comment after `yield` adds parentheses where it does after `return`", async () => {
+    const shapes: Record<string, [source: string, printed: string]> = {
+      "same-line.js": ["yield /* a */ 1;", "yield /* a */ 1;"],
+      "two-statements.js": ["yield; // a\n  1;", "yield; // a\n  1;"],
+      "delegate.js": ["yield* // a\n  h();", "yield* (\n    // a\n    h()\n  );"],
+      "member-chain.js": ["yield task\n    // a\n    .run();", "yield (\n    task\n      // a\n      .run()\n  );"],
     };
-    const result = await formatChecked(files, [], { reads: Object.keys(files) });
-    expect(result).toMatchObject({ stderr: "", files, exitCode: 0 });
+    const names = Object.keys(shapes);
+    const files = Object.fromEntries(names.map(name => [name, `function* g() {\n  ${shapes[name][0]}\n}\n`]));
+    const printed = Object.fromEntries(names.map(name => [name, `function* g() {\n  ${shapes[name][1]}\n}\n`]));
+    const result = await formatChecked(files, [], { reads: names });
+    expect(result).toMatchObject({ stderr: "", files: printed, exitCode: 0 });
   });
 
-  // Prettier 3.9.9 prints `yield // comment⏎(a as any).b;`, and so on, which yields nothing.
+  // `yield // comment⏎(a as any).b;` yields nothing.
   test("keeps `yield` and its value together when the leftmost operand follows a comment", async () => {
     // What follows `yield (⏎// comment⏎a as any⏎)`, and what's printed after the comment.
     const shapes = [
@@ -1730,8 +2072,8 @@ describe.concurrent("bun fmt", () => {
     expect(result).toMatchObject({ stderr: "", files: { "a.ts": printed.join("") }, exitCode: 0 });
   });
 
-  // Prettier 3.9.9 drops the parentheses around `a` and adds none. The line break in the comment then ends the `return` or
-  // the `yield`, and after `throw` it's a syntax error.
+  // Prettier 3.10.3 drops the parentheses around `a` and adds none. The line break in the comment then ends the `return`
+  // or the `yield`, and after `throw` it's a syntax error.
   describe.each(["return", "throw", "yield"])(
     "a comment that spans lines at the start of the value after `%s`",
     keyword => {
@@ -1835,8 +2177,7 @@ describe.concurrent("bun fmt", () => {
     expect(result).toMatchObject({ stderr: "", files: printed, exitCode: 0 });
   });
 
-  // Prettier 3.9.9 writes no `;` there, because `x` needs no parentheses. But the statement is copied with the ones it has, so
-  // `const a = b⏎(x).bar()` calls `b`.
+  // `x` needs no parentheses, but the statement is copied with the ones it has, and `const a = b⏎(x).bar()` calls `b`.
   test.each(["prettier", "oxfmt"])(
     "--no-semi guards an ignored statement that starts with a parenthesis it doesn't need: %s",
     async flavor => {
@@ -1868,7 +2209,7 @@ describe.concurrent("bun fmt", () => {
       "name.js": "const a = b\n// prettier-ignore\nx  .bar()\n",
       "array.js": "const a = b\n// prettier-ignore\n;[1,  2].forEach(f)\n",
       "needed.js": "const a = b\n// prettier-ignore\n;(x  || y).bar()\n",
-      "increment.js": "const a = b\n// prettier-ignore\n++x\n",
+      "increment.js": `const a = b\n// prettier-ignore\n${flavor === "oxfmt" ? "" : ";"}++x\n`,
       // A `;` here would become the whole body of the `if` or the loop.
       "if.js": "if (a)\n  // prettier-ignore\n  (x)  .bar()\nelse\n  // prettier-ignore\n  (y)  .bar()\n",
       "for.js": "for (;;)\n  // prettier-ignore\n  (x)  .bar()\n",
@@ -1886,14 +2227,59 @@ describe.concurrent("bun fmt", () => {
     expect(result).toMatchObject({ stderr: "", files, exitCode: 0 });
   });
 
+  describe("--no-semi keeps a `;` that the meaning depends on", () => {
+    // Each entry is the text, Bun's output and Prettier 3.10.3's output, which is another program or doesn't parse.
+    const both: Record<string, [before: string, after: string, byPrettier: string]> = {
+      "operator-without-quotes.js": [
+        'class A {\n  a = 1;\n  "in"() {}\n  b = 2;\n  "instanceof"() {}\n  c;\n  "in"() {}\n}\n',
+        "class A {\n  a = 1;\n  in() {}\n  b = 2;\n  instanceof() {}\n  c;\n  in() {}\n}\n",
+        "class A {\n  a = 1\n  in() {}\n  b = 2\n  instanceof() {}\n  c\n  in() {}\n}\n",
+      ],
+      "ignored-property.js": [
+        'class A {\n  // prettier-ignore\n  a  = 1;\n  "in"() {}\n  b = 2;\n  // prettier-ignore\n  "in"() {}\n}\n',
+        'class A {\n  // prettier-ignore\n  a  = 1;\n  in() {}\n  b = 2\n  // prettier-ignore\n  "in"() {}\n}\n',
+        'class A {\n  // prettier-ignore\n  a  = 1\n  in() {}\n  b = 2\n  // prettier-ignore\n  "in"() {}\n}\n',
+      ],
+      // Vue calls `a` if the handler is `a`, and only reads it if it's `a;`.
+      "ignored-handler.vue": [
+        '<template>\n  <a @click="/* prettier-ignore */ (a) ;" />\n</template>\n',
+        '<template>\n  <a @click="/* prettier-ignore */ (a);" />\n</template>\n',
+        '<template>\n  <a @click="/* prettier-ignore */ (a)" />\n</template>\n',
+      ],
+    };
+    const prettierOnly: typeof both = {
+      "cast.js.flow": [
+        "class A {\n  a = 1;\n  as;\n  b = 2;\n  satisfies;\n  c;\n  as;\n}\n",
+        "class A {\n  a = 1;\n  as\n  b = 2;\n  satisfies\n  c\n  as\n}\n",
+        "class A {\n  a = 1\n  as\n  b = 2\n  satisfies\n  c\n  as\n}\n",
+      ],
+    };
+
+    test.each([
+      ["prettier", { ...both, ...prettierOnly }],
+      ["oxfmt", both],
+    ])("%s", async (flavor, rows) => {
+      const column = (index: number) => Object.fromEntries(Object.entries(rows).map(([name, it]) => [name, it[index]]));
+      const result = await formatChecked(column(0), ["--no-semi", `--flavor=${flavor}`], { reads: Object.keys(rows) });
+      expect(result).toMatchObject({ stderr: "", files: column(1), exitCode: 0 });
+    });
+
+    test("and no other", async () => {
+      const files = {
+        "babel-flow.js": "// @flow\nclass A {\n  a = 1\n  as\n}\n",
+        "typescript.ts": "class A {\n  a = 1\n  as\n}\n",
+        "quotes.js": 'class A {\n  a = 1\n  "in"() {}\n}\n',
+      };
+      expect(await different(files, ["--no-semi", "--quote-props=preserve"], { env: formatsAll })).toEqual([]);
+    });
+  });
+
   describe("a Handlebars template whose meaning Prettier changes", () => {
-    // Each entry is the template, Bun's output and Prettier 3.9.9's output, which means something else or no longer
+    // Each entry is the template, Bun's output and Prettier 3.10.3's output, which means something else or no longer
     // parses. Where no other output is clearly right, the smallest part around the problem is left as written.
     const templates: Record<string, [before: string, after: string, byPrettier: string]> = {
       "doctype": ["<!DOCTYPE html>\n<p   ></p>\n", "<!DOCTYPE html>\n<p></p>", "<p></p>"],
-      "character-behind-less-than": ["a <3 b   ></b>\n", "a <3 b   ></b>\n", "a <b></b>"],
       "start-of-a-comment": ["<!---a--><p   ></p>\n", "<!---a--><p></p>", "<!-----><p></p>"],
-      "mustache-where-a-comment-starts": ["<!--{{a}}--><p   ></p>\n", "<!--{{a}}--><p></p>", "{{a}}<!----><p></p>"],
       "open-tag-at-the-end": ["<p   ></p><a", "<p   ></p><a", "<p></p>"],
       "escaped-mustache-in-a-comment": [
         "<!-- \\{{a}} --><p   ></p>\n",
@@ -1902,16 +2288,6 @@ describe.concurrent("bun fmt", () => {
       ],
       "escaped-mustache-in-a-name": ["<a   \\{{b}}></a>\n", "<a   \\{{b}}></a>", "<a {{b}}></a>"],
       "escaped-mustache-in-pre": ["<pre   >\\{{a}}</pre>\n", "<pre>\\{{a}}</pre>", "<pre>{{a}}</pre>"],
-      "escaped-mustache-in-style": [
-        '<style   >a{b:"\\{{c}}"}</style>\n',
-        '<style>a{b:"\\{{c}}"}</style>',
-        '<style>a{b:"{{c}}"}</style>',
-      ],
-      "white-space-next-to-a-mustache-in-style": [
-        "<style   >a{margin: 0 {{b}} 0}</style>\n",
-        "<style>a{margin: 0 {{b}} 0}</style>",
-        "<style>a{margin: 0{{b}}0}</style>",
-      ],
       "no-break-space-that-is-all-of-a-block": ["{{#a   }}\u00a0{{/a}}\n", "{{#a}}\u00a0{{/a}}", "{{#a}}{{/a}}"],
       "no-break-space-that-is-all-of-a-component": ["<A   >\u00a0</A>\n", "<A>\u00a0</A>", "<A />"],
       "no-break-space-in-a-class": ['<a   class="b\u00a0c"></a>\n', '<a class="b\u00a0c"></a>', '<a class="b c"></a>'],
@@ -1928,11 +2304,6 @@ describe.concurrent("bun fmt", () => {
       "backslash-before-a-comment": ["a\\\\{{!   b }}\n", "a\\\\{{!   b }}", "a\\{{!   b }}"],
       "backslash-before-the-end-of-a-block": ["{{#a   }}b\\\\{{/a}}\n", "{{#a}}b\\\\{{/a}}", "{{#a}}b\\{{/a}}"],
       "both-quotes-in-a-value": ["<a   b=c\"d'e></a>\n", '<a b="c&quot;d\'e"></a>', '<a b="c"d\'e"></a>'],
-      "lines-of-a-script": [
-        "<script   >\n  // a\n  b()\n</script>\n",
-        "<script>\n  // a\n  b()\n</script>",
-        "<script>\n  // a b()\n</script>",
-      ],
       "lines-of-a-textarea": [
         "<textarea   >\n  a\n    b\n</textarea>\n",
         "<textarea>\n  a\n    b\n</textarea>",
@@ -1949,7 +2320,6 @@ describe.concurrent("bun fmt", () => {
       "this-in-brackets": ["{{[this]   }}\n", "{{[this]}}", "{{this.this}}"],
       "empty-brackets": ["{{[].a   }}\n", "{{[].a}}", "{{a}}"],
       "arguments-of-a-literal": ['{{"a"   b}}\n', '{{"a"   b}}', '{{"a"}}'],
-      "hash-that-is-called": ["{{(a=b)   c}}\n", "{{(a=b)   c}}", "{{ c}}"],
       "raw-block": ["{{{{a}}}}   {{b}} {{{{/a}}}}\n", "{{{{a}}}}   {{b}} {{{{/a}}}}", "{{#a}} \\{{b}} {{/a}}"],
       "key-in-brackets": ["{{a   [b c]=d}}\n", "{{a [b c]=d}}", "{{a b c=d}}"],
       "literal-in-brackets": ["{{a   [true]}}\n", "{{a [true]}}", "{{a true}}"],
@@ -2012,19 +2382,162 @@ describe.concurrent("bun fmt", () => {
       "this-twice": ["{{this.this   }}\n", "{{this.this}}", "{{this}}"],
       "dots-before-a-name": ["{{a   ...b}}\n", "{{a ...b}}", "{{a b}}"],
       "slash-in-brackets": ["{{[a/b]   }}\n", "{{[a/b]}}", "{{a/b}}"],
-      "hash-that-is-called-in-parentheses": ["{{a   ((b=c) d)}}\n", "{{a   ((b=c) d)}}", "{{a ( d)}}"],
       "number-with-a-negative-exponent": ["{{a   0.0000001}}\n", "{{a 0.0000001}}", "{{a 1e-7}}"],
-      "mustache-where-a-comment-may-end": [
-        "<!-- a-{{b}} --><p   ></p>\n",
-        "<!-- a-{{b}} --><p></p>",
-        "{{b}}<!-- a- --><p></p>",
-      ],
       "blank-behind-less-than": ["< a>b</a><p   ></p>\n", "< a>b</a><p   ></p>\n", "<a>b</a><p></p>"],
+      "blank-in-an-end-tag": ["<a   >b</ a>\n", "<a   >b</ a>\n", "<a>b</a>"],
+      "mustache-behind-a-slash-in-a-value": [
+        "<a   href=/b/{{c}}/d>e</a><p   ></p>\n",
+        "<a   href=/b/{{c}}/d>e</a><p></p>",
+        '<a href="/b" {{c}} d>e</a><p></p>',
+      ],
+      "mustache-behind-a-slash-at-the-end-of-a-value": [
+        "<a   href=/b/{{c}}>d</a>\n",
+        "<a   href=/b/{{c}}>d</a>",
+        '<a href="/b" {{c}}>d</a>',
+      ],
+      "mustache-behind-a-slash-in-a-void-element": [
+        "<img   src=a/{{b}}.c>\n",
+        "<img   src=a/{{b}}.c>",
+        '<img src="a" {{b}} .c />',
+      ],
       "columns-behind-a-line-separator": [
         'a\n\u2028{{~! b ~}} <p {{c}} d="e" {{f}} g></p> <!-- {{h}} -->\n\u2029{{! prettier-ignore }} {{  i  }} {{!-- j --~}}\n{{k\n\u2028 l}} {{~! m }}\n',
         'a \u2028{{~! b ~}}\n<p {{c}} d="e" {{f}} g></p>\n<!-- {{h}} -->\n\u2029{{! prettier-ignore }}\n{{  i  }}\n{{! j ~}}\n{{k l}}\n{{~! m }}',
         'a \u2028{{! b }}\n<p {{c}} d="e" {{f}} g></p>\n<!--  {{h} -->\n\u2029\u2029{{! prettier-ignore }\n {{  i  }\n{{! j }}\n{{k l}}\n{{! m }}',
       ],
+    };
+    // Each entry is code that is left as written, and Prettier 3.10.3's output.
+    const code: Record<string, [text: string, byPrettier: string]> = {
+      "escaped-mustache-that-is-all-of-a-style": ["<style>\\{{a}}</style>", "<style>{{a}}</style>"],
+      "no-break-space-that-is-all-of-a-style": ["<style>\u00a0</style>", "<style></style>"],
+      "braces-that-formatting-a-script-brings-together": [
+        "<script>a = <b c={ {d: 1} } />;</script>",
+        "<script>a = <b c={{ d: 1 }} />;</script>",
+      ],
+      "hashbang": ["<script>#!a\nb\n</script>", "<script>\n  #!a\n  b;\n</script>"],
+      "template-over-two-lines": [
+        '<script type="application/javascript">\n// a/*.b\nc = `d\ne`;\n</script>',
+        '<script type="application/javascript">\n  // a/*.b\n  c = `d\n  e`;\n</script>',
+      ],
+      "string-over-two-lines-in-a-script": [
+        '<script type="application/javascript">\nb = "c\\\nd";\n</script>',
+        '<script type="application/javascript">\n  b = "c\\\n  d";\n</script>',
+      ],
+      "string-over-two-lines-in-a-style": [
+        '<style lang="">\na { b: "c\\\nd" }\n</style>',
+        '<style lang="">\n  a { b: "c\\\n  d" }\n</style>',
+      ],
+      "script-in-a-textarea": [
+        "<textarea><script>\na( );\n</script></textarea>",
+        "<textarea><script>a();</script></textarea>",
+      ],
+      "no-break-space-in-a-script-in-a-textarea": [
+        "<textarea><script>\u00a0</script></textarea>",
+        "<textarea><script></script></textarea>",
+      ],
+      "style-in-a-textarea": [
+        "<textarea><style>a   { b: {{c}} }</style></textarea>",
+        "<textarea><style>a { b: {{c}} }</style></textarea>",
+      ],
+      "typescript": ['<script lang="ts">a<B>(c)</script>', '<script lang="ts">(a < B) > c;</script>'],
+      "typescript-with-a-mustache": [
+        '<script lang="ts">\na = {{b}} as C;\n</script>',
+        '<script lang="ts">\n  a =\n  {{b}}\n  as C;\n</script>',
+      ],
+      "python": [
+        '<script type="text/python">\n  a = """\nb"""\n</script>',
+        '<script type="text/python">\n    a = """\n  b"""\n</script>',
+      ],
+      "long-line-of-python": [
+        `<script type="text/python">\n${"a".repeat(100)} = 1\n</script>`,
+        `<script type="text/python">\n  ${"a".repeat(100)} = 1\n</script>`,
+      ],
+      "python-with-a-mustache": [
+        '<script type="text/python">\na = {{b}}\n</script>',
+        '<script type="text/python">\n  a =\n  {{b}}\n</script>',
+      ],
+      "yaml-with-a-mustache": [
+        '<script type="text/yaml">\na:\n  b: {{c}}\n</script>',
+        '<script type="text/yaml">\n  a: b:\n  {{c}}\n</script>',
+      ],
+      "shader-with-a-mustache": [
+        '<script type="x-shader/x-fragment">\nprecision a b;\n#define C {{d}}\n</script>',
+        '<script type="x-shader/x-fragment">\n  precision a b; #define C\n  {{d}}\n</script>',
+      ],
+      "script-of-a-type-that-is-not-known-yet": [
+        '<script type="{{a}}">\nb\nc\n</script>',
+        '<script type="{{a}}">\n  b\n  c\n</script>',
+      ],
+      "blanks-in-single-quotes": [
+        "<style>a { /* b */ c: 'd   e' {{f}} }</style>",
+        "<style>a { /* b */ c: 'd e' {{f}} }</style>",
+      ],
+      "blanks-in-a-template": ["<script>a * `b   c`; {{d}}</script>", "<script>a * `b c`; {{d}}</script>"],
+      "blanks-in-a-template-in-a-template": [
+        "<script>a = `${`b   c`}`; {{d}}</script>",
+        "<script>a = `${`b c`}`; {{d}}</script>",
+      ],
+      "blanks-in-a-block-in-quotes": [
+        '<script>a = "{{#b}}c   d{{/b}}";</script>',
+        '<script>a = "{{#b}}c d{{/b}}";</script>',
+      ],
+      "blanks-behind-else-in-quotes": [
+        '<script>a = "{{#b}}c{{else}}d   e{{/b}}";</script>',
+        '<script>a = "{{#b}}c{{else}}d e{{/b}}";</script>',
+      ],
+      "blanks-in-a-regular-expression": ["<script>a = /b   c/; {{d}}</script>", "<script>a = /b c/; {{d}}</script>"],
+      "blanks-behind-an-escaped-blank": ["<style>.a\\   b { c: {{d}} }</style>", "<style>.a\\ b { c: {{d}} }</style>"],
+      "blanks-behind-an-escaped-digit": [
+        "<style>.\\31   a { b: {{c}} }</style>",
+        "<style>.\\31 a { b: {{c}} }</style>",
+      ],
+      "lines-of-a-script": ["<script>\n  // a;\n  b({{c}});\n</script>", "<script>\n  // a; b({{c}});\n</script>"],
+      "element-in-a-script-in-capitals": ["<SCRIPT><a>// b\n  c</a></SCRIPT>", "<SCRIPT><a>// b c</a></SCRIPT>"],
+      "statements-without-a-semicolon": [
+        "<script>\n  a = b\n  c = {{d}}\n</script>",
+        "<script>\n  a = b c =\n  {{d}}\n</script>",
+      ],
+      "statements-without-a-semicolon-behind-a-blank": [
+        "<script>\n  a = b \n  c = {{d}}\n</script>",
+        "<script>\n  a = b c =\n  {{d}}\n</script>",
+      ],
+      "line-break-in-a-comment-between-statements": [
+        "<script>\n  a /* b\n  */ c = {{d}};\n</script>",
+        "<script>\n  a /* b */ c =\n  {{d}};\n</script>",
+      ],
+      "line-break-that-is-all-of-a-block-in-a-script": [
+        "<script>a{{#b}}\n{{/b}}c;</script>",
+        "<script>a{{#b}}{{/b}}c;</script>",
+      ],
+      "comment-in-scss": [
+        '<style lang="scss">\n  // a\n  b { c: {{d}} }\n</style>',
+        '<style lang="scss">\n  // a b { c:\n  {{d}}\n  }\n</style>',
+      ],
+      "comment-in-less": [
+        '<style lang="less">\n  // a\n  b { c: {{d}} }\n</style>',
+        '<style lang="less">\n  // a b { c:\n  {{d}}\n  }\n</style>',
+      ],
+      "comment-in-a-style-of-another-type": [
+        '<style type="text/less">\n// a\n@b: {{c}};\n</style>',
+        '<style type="text/less">\n  // a @b:\n  {{c}};\n</style>',
+      ],
+      "comment-in-a-language-that-is-not-known-yet": [
+        '<style lang="{{a}}">\n  // b\n  c { d: e }{{f}}\n</style>',
+        '<style lang="{{a}}">\n  // b c { d: e }{{f}}\n</style>',
+      ],
+      "lines-of-sass": [
+        '<style lang="sass">\na\n  b: {{c}}\n</style>',
+        '<style lang="sass">\n  a b:\n  {{c}}\n</style>',
+      ],
+    };
+    for (const [name, [text, byPrettier]] of Object.entries(code)) templates[name] = [`${text}\n`, text, byPrettier];
+    // Prettier 3.10.3 refuses these.
+    const refused: Record<string, [before: string, after: string]> = {
+      "character-behind-less-than": ["a <3 b   ></b>\n", "a <3 b   ></b>\n"],
+      "less-than-in-a-text": ["<p   >1<2</p>\n", "<p   >1<2</p>\n"],
+      "mustache-in-cdata": ["<![CDATA[   {{a}} ]]>\n", "<![CDATA[   {{a}} ]]>\n"],
+      "hash-that-is-called": ["{{(a=b)   c}}\n", "{{(a=b)   c}}"],
+      "hash-that-is-called-in-parentheses": ["{{a   ((b=c) d)}}\n", "{{a   ((b=c) d)}}"],
     };
     // These look similar, but Handlebars reads Prettier's output the same way as the template.
     const harmless: Record<string, [before: string, after: string]> = {
@@ -2032,8 +2545,99 @@ describe.concurrent("bun fmt", () => {
       "block-parameter-in-brackets": ["{{#a   as |[b] c|}}{{/a}}\n", "{{#a as |[b] c|}}{{/a}}"],
       "backslash-at-the-end-of-a-string": ['{{a   "b\\"}}\n', '{{a "b\\"}}'],
       "line-separator-behind-a-line-break": ["a\n\u2028{{b   }}\n", "a \u2028{{b}}"],
+      "mustaches-at-the-ends-of-a-comment": [
+        "<!--{{a}}--><!---{{a}}--><!-- a-{{b}} --><!-- a--{{b}}> --><!--{{#a}}b{{/a}}--><!--{{! a }}--><p   ></p>\n",
+        "<!--{{a}}--><!---{{a}}--><!-- a-{{b}} --><!-- a--{{b}}> --><!--{{#a}}b{{/a}}--><!--{{! a }}--><p\n></p>",
+      ],
+      "escaped-mustache-in-style": ['<style   >a{b:"\\{{c}}"}</style>\n', '<style>a{b:"\\{{c}}"}</style>'],
+      "white-space-next-to-a-mustache-in-style": [
+        "<style   >a{margin: 0 {{b}} 0}</style>\n",
+        "<style>a{margin: 0 {{b}} 0}</style>",
+      ],
+      "script-that-calls-await": ["<script   >await (a)</script>\n", "<script>(await)(a);</script>"],
+      "script-of-an-empty-statement": ["<script   >;</script>\n", "<script>;</script>"],
+      "script-of-a-no-break-space": ["<script   >\u00a0</script>\n", "<script></script>"],
+      "module-with-a-source": [
+        '<script   src="a" type="module">b( c )</script>\n',
+        '<script src="a" type="module">b( c )</script>',
+      ],
+      "template-in-a-formatted-script": [
+        "<div><script   >a = `b  \n      c`</script></div>\n",
+        "<div><script>\n    a = `b  \n      c`;\n  </script></div>",
+      ],
+      "ignored-lines-in-a-formatted-script": [
+        "<div><script   >/* prettier-ignore */ a(\n      b);</script></div>\n",
+        "<div><script>/* prettier-ignore */ a(\n      b);</script></div>",
+      ],
+      "oxfmt-ignore-in-a-script": [
+        "<script   >\n// oxfmt-ignore\na( b );\n</script>\n",
+        "<script>\n  // oxfmt-ignore\n  a(b);\n</script>",
+      ],
+      "indented-script": [
+        "{{#a}}\n<p><script   >if (a) { b }</script></p>\n{{/a}}\n",
+        "{{#a}}\n  <p><script>\n      if (a) {\n        b;\n      }\n    </script></p>\n{{/a}}",
+      ],
+      "lines-of-javascript-that-is-not-formatted": [
+        '<script   type="application/javascript">\na( `b` );\nc;\n</script>\n',
+        '<script type="application/javascript">\n  a( `b` );\n  c;\n</script>',
+      ],
+      "lines-of-json": [
+        '<script   type="application/ld+json">\n{\n  "a": 1\n}\n</script>\n',
+        '<script type="application/ld+json">\n  {\n    "a": 1\n  }\n</script>',
+      ],
+      "lines-of-an-import-map": [
+        '<script   type="importmap">\n{\n}\n</script>\n<script type="text/JavaScript">\na;\nb;\n</script>\n',
+        '<script type="importmap">\n  {\n  }\n</script>\n<script type="text/JavaScript">\n  a;\n  b;\n</script>',
+      ],
+      "line-that-is-indented-already": ['<script   type="a">\n      b\n</script>\n', '<script type="a">b</script>'],
+      "blanks-that-are-all-of-a-script": ['<script   type="a">\n</script>\n', '<script type="a"></script>'],
+      "languages-that-ignore-blanks": [
+        '<script type="module">a   = "$" + {{b}};</script>\n<style type="text/css">a   { b: {{c}} }</style>\n<style lang="less">a   { b: {{c}} }</style>\n',
+        '<script type="module">a = "$" + {{b}};</script>\n<style type="text/css">a { b: {{c}} }</style>\n<style lang="less">a { b: {{c}} }</style>',
+      ],
+      "style-that-starts-with-an-id": ["<style   >#a{b:c}</style>\n", "<style>\n  #a {\n    b: c;\n  }\n</style>"],
+      "style-in-pre": [
+        "<pre><style   >a{b:c}</style></pre>\n",
+        "<pre><style>\n    a {\n      b: c;\n    }\n  </style></pre>",
+      ],
+      "backtick-in-a-style": [
+        '<style   lang="scss">\n// a ` <pre>\nb { c: d }\n</style>\n',
+        '<style lang="scss">\n  // a ` <pre>\n  b { c: d }\n</style>',
+      ],
+      "string-over-two-lines-in-a-formatted-style": [
+        '<style   >\na { b: "c\\\nd" }\n</style>\n',
+        '<style>\n  a {\n    b: "c\\\nd";\n  }\n</style>',
+      ],
+      "line-breaks-that-end-no-statement": [
+        "<script   >\na;\nb,\nc:\nd?\ne=\nf&\ng|\nh{\ni(\nj[\nk\n;l\n,m\n:n\n?o\n=p\n&q\n|r\n}s\n)t\n]u {{v}}\n</script>\n",
+        "<script>\n  a; b, c: d? e= f& g| h{ i( j[ k ;l ,m :n ?o =p &q |r }s )t ]u\n  {{v}}\n</script>",
+      ],
+      "quotes-that-both-branches-open": [
+        '<script   >a   = {{#b}}"c{{else}}"d{{/b}}";   e;</script>\n',
+        '<script>a = {{#b}}"c{{else}}"d{{/b}}"; e;</script>',
+      ],
+      "comments-and-blocks-in-a-script": [
+        "<script   >a   /* it's */ {{! b }} c{{#d}}{{/d}}e{{#f}}g{{/f}}h</script>\n",
+        "<script>a /* it's */ {{! b }} c{{#d}}{{/d}}e{{#f}}g{{/f}}h</script>",
+      ],
+      "comment-and-escapes-in-a-style": [
+        '<style   >.a\\:b   { /*/ c / it\'s\n */ d: "\\31" {{e}} }</style>\n',
+        '<style>.a\\:b { /*/ c / it\'s */ d: "\\31" {{e}} }</style>',
+      ],
+      "slashes-in-css": [
+        '<style   >a   { b: url(//{{c}}) }</style>\n<style lang="">a   { b: url(//{{c}}) }</style>\n<style lang="css">a   { b: url(//{{c}}) }</style>\n',
+        '<style>a { b: url(//{{c}}) }</style>\n<style lang="">a { b: url(//{{c}}) }</style>\n<style lang="css">a { b: url(//{{c}}) }</style>',
+      ],
+      "url-in-scss": [
+        '<style   lang="scss">a   { b: url(http://{{c}}) }</style>\n',
+        '<style lang="scss">a { b: url(http://{{c}}) }</style>',
+      ],
+      "keyword-in-a-style": [
+        "<style   >.page-break{{a}}   {} {{#b}} {{/b}}</style>\n",
+        "<style>.page-break{{a}} {} {{#b}}{{/b}}</style>",
+      ],
     };
-    const all = Object.entries({ ...templates, ...harmless });
+    const all = Object.entries({ ...templates, ...refused, ...harmless });
     const files = Object.fromEntries(all.map(([name, it]) => [`${name}.hbs`, it[0]]));
     const written = Object.fromEntries(all.map(([name, it]) => [`${name}.hbs`, it[1]]));
 
@@ -2074,6 +2678,96 @@ describe.concurrent("bun fmt", () => {
       expect(result.exitCode).toBe(0);
     });
 
+    // Each row is the template, Bun's output and Prettier 3.10.3's output if it's another.
+    test.each([
+      [
+        "--html-whitespace-sensitivity=ignore",
+        ["<script>a {{! b }}c;</script>\n", "<script>a {{! b }}c;</script>", "<script>a{{! b }}c;</script>"],
+        ["<script>a{{! b }} c;</script>\n", "<script>a{{! b }} c;</script>", "<script>a{{! b }}c;</script>"],
+        [
+          "<script>a{{#b}}c;{{/b}}</script>\n",
+          "<script>a{{#b}}c;{{/b}}</script>",
+          "<script>\n  a\n  {{#b}}\n    c;\n  {{/b}}\n</script>",
+        ],
+        [
+          "<script>a;{{#b}}c{{/b}}d;</script>\n",
+          "<script>a;{{#b}}c{{/b}}d;</script>",
+          "<script>\n  a;\n  {{#b}}\n    c\n  {{/b}}\n  d;\n</script>",
+        ],
+        [
+          '<script>a="b;{{#c}}d;{{/c}}";</script>\n',
+          '<script>a="b;{{#c}}d;{{/c}}";</script>',
+          '<script>\n  a="b;\n  {{#c}}\n    d;\n  {{/c}}\n  ";\n</script>',
+        ],
+        [
+          "<script>a;{{b}}{{#c}}d;{{/c}}</script>\n",
+          "<script>a;{{b}}{{#c}}d;{{/c}}</script>",
+          "<script>\n  a;{{b}}{{#c}}\n    d;\n  {{/c}}\n</script>",
+        ],
+        ["<script>a   {{b}}{{! c }}d;</script>\n", "<script>a {{b}}{{! c }}d;</script>", null],
+        [
+          "<style>{{#a}}b;{{/a}}c\t{{#a}}d {{/a}}e\n{{#a}}f}{{/a}}g\f{{#a}}h,{{/a}}i {{#a}}j;{{/a}}k{}{{#a}}l{{else}}m{{/a}} n;{{#a}}o{{else}}p{{/a}}</style>\n",
+          "<style>\n  {{#a}}\n    b;\n  {{/a}}\n  c\n  {{#a}}\n    d\n  {{/a}}\n  e\n  {{#a}}\n    f}\n  {{/a}}\n  g\n  {{#a}}\n    h,\n  {{/a}}\n  i\n  {{#a}}\n    j;\n  {{/a}}\n  k{}\n  {{#a}}\n    l\n  {{else}}\n    m\n  {{/a}}\n  n;\n  {{#a}}\n    o\n  {{else}}\n    p\n  {{/a}}\n</style>",
+          null,
+        ],
+        ["<p>a {{#b}}c{{/b}}d{{! e }} f</p>\n", "<p>\n  a\n  {{#b}}\n    c\n  {{/b}}\n  d{{! e }}f\n</p>", null],
+        ["<script>{{a}} </script>\n", "<script>{{a}}</script>", null],
+        ["<script> {{a}}</script>\n", "<script>{{a}}</script>", null],
+        ["<style   >\n\\{{a}}</style>\n", "<style>\\{{a}}</style>", null],
+        ["<script   >\n\\{{a}}</script>\n", "<script>\\{{a}}</script>", null],
+      ],
+      [
+        "--print-width=5",
+        [
+          "<script>return{{! a }} b;</script>\n",
+          "<script\n>return{{! a }} b;</script>",
+          "<script\n>return{{! a }}\n  b;</script>",
+        ],
+      ],
+      [
+        "--tab-width=20",
+        [
+          "<div><script>aaaaaaaaaa(bbbbbbbbb, ccccccccc, ddddddddd)</script></div>\n",
+          "<div><script>aaaaaaaaaa(bbbbbbbbb, ccccccccc, ddddddddd);</script></div>",
+          null,
+        ],
+      ],
+      [
+        "--end-of-line=crlf",
+        [
+          "<div><script>if (a) { b = `c\nd` }</script></div>\n",
+          "<div><script>\r\n    if (a) {\r\n      b = `c\r\nd`;\r\n    }\r\n  </script></div>",
+          null,
+        ],
+      ],
+    ] as const)("code with %s", async (flag, ...rows) => {
+      for (const [, after, byPrettier] of rows) expect(after).not.toBe(byPrettier);
+      const files = Object.fromEntries(rows.map(([before], index) => [`${index}.hbs`, before]));
+      const result = await formatChecked(files, [flag], { reads: Object.keys(files) });
+      expect(Object.values(result.files)).toEqual(rows.map(([, after]) => after));
+      expect(result.exitCode).toBe(0);
+    });
+
+    test("a script with a mustache isn't wrapped where a line break ends a statement", async () => {
+      // Prettier 3.10.3 prints `return⏎a;` and `a⏎++;`.
+      const words = "accessor async break continue return throw using yield".split(" ");
+      const codes = ["a ++", "a --", "aaa => b", ...words.map(word => `${word} a`)];
+      const files = Object.fromEntries(codes.map((code, index) => [`${index}.hbs`, `<script>${code}; {{c}}</script>`]));
+      const result = await formatChecked(files, ["--print-width=5"], { reads: Object.keys(files) });
+      expect(Object.values(result.files)).toEqual(codes.map(code => `<script\n>${code}; {{c}}</script>`));
+      expect(result.exitCode).toBe(0);
+    });
+
+    test("imports that a plugin merges in a script pass --debug-check", async () => {
+      const files = {
+        ".prettierrc": '{ "plugins": ["@ianvs/prettier-plugin-sort-imports"] }',
+        "a.hbs": '<script type="module">import { b } from "c"; import { a } from "c";</script>',
+      };
+      const result = await formatChecked(files, ["a.hbs"], { reads: ["a.hbs"] });
+      expect(result.files).toEqual({ "a.hbs": '<script type="module">import { a, b } from "c";</script>' });
+      expect(result.exitCode).toBe(0);
+    });
+
     test("keeps its meaning from stdin", async () => {
       const [before, after] = templates.doctype;
       const result = await format({}, ["--stdin-filepath", "a.hbs"], { stdin: before });
@@ -2083,16 +2777,18 @@ describe.concurrent("bun fmt", () => {
 
     test("keeps its meaning in a Markdown code block", async () => {
       const text = "#   a\n\n```hbs\n<!DOCTYPE html>\n<p   ></p>\n```\n\n```hbs\n<p   ></p>\n```\n";
-      const result = await format({ "a.md": text }, [], { reads: ["a.md"] });
+      const script = "- ```hbs\n  <p><script>a;b=`\n  c`</script></p>\n  ```\n";
+      const result = await format({ "a.md": text, "b.md": script }, [], { reads: ["a.md", "b.md"] });
       expect(result.files).toEqual({
         "a.md": "# a\n\n```hbs\n<!DOCTYPE html>\n<p></p>\n```\n\n```hbs\n<p></p>\n```\n",
+        "b.md": "- ```hbs\n  <p><script>\n      a;\n      b = `\n  c`;\n    </script></p>\n  ```\n",
       });
       expect(result.exitCode).toBe(0);
     });
   });
 
   describe("Markdown whose meaning Prettier changes", () => {
-    // Each row is the text, Bun's output and Prettier 3.9.9's output. Prettier gives two adjacent emphases the same
+    // Each row is the text, Bun's output and Prettier 3.10.3's output. Prettier gives two adjacent emphases the same
     // marker, which merges them into one or into none.
     test.each([
       ["x   *a*_b_\n", "x *a*_b_\n", "x _a__b_\n"],
@@ -2101,6 +2797,9 @@ describe.concurrent("bun fmt", () => {
       ["x   ***a******b***\n", "x ***a******b***\n", "x _**a**__**b**_\n"],
       ["-   *a*_b_*c*\n", "- *a*_b_*c*\n", "- _a__b__c_\n"],
       ["*b   **(a)**b c*\n", "*b **(a)**b c*\n", "*b **(a)*_b c_\n"],
+      ["*b _a_*b* c*\n", "_b _a_*b* c_\n", "_b *a**b* c_\n"],
+      // Prettier is right about this one.
+      ["**b __**a**__ c**\n", "**b ****a**** c**\n", null],
     ])("%j", async (before, after, byPrettier) => {
       expect(after).not.toBe(byPrettier);
       const result = await format({ "a.md": before, "b.md": after }, [], { reads: ["a.md", "b.md"] });
@@ -2108,50 +2807,41 @@ describe.concurrent("bun fmt", () => {
       expect(result.exitCode).toBe(0);
     });
 
-    // Known issue: for these Bun prints what Prettier 3.9.9 prints, and a CommonMark parser reads that output
-    // differently. All are emphasis nested three deep, or runs of `*` and `_` that are text inside an emphasis. Telling
-    // them apart from `*foo_bar*`, where `_foo_bar_` is correct, requires the delimiter run rules.
+    // Known issue: for these Bun prints what Prettier 3.10.3 prints, and a CommonMark parser reads that output
+    // differently. All are emphasis nested three deep, or runs of `*` and `_` that are text inside a word.
     test.each([
       ["**a****a**\n", "**a\\****a**\n"],
-      ["*b **a*b*** c*\n", "*b \\**a*b*** c*\n"],
-      ["*b _a_*b* c*\n", "*b *a**b* c*\n"],
-      ["*b _*a*_ c*\n", "*b _*a*\\_ c*\n"],
+      ["*b _*a*_ c*\n", "_b **a** c_\n"],
       ["*b *_a_* c*\n", "_b **a** c_\n"],
-      ["**b __**a**__ c**\n", "**b __**a**\\__ c**\n"],
-      ["**__a__****__a__**\n", "****a********a****\n"],
       ["*b a__b__c c*\n", "_b a__b_\\_c c_\n"],
-      ["*b __a__b c*\n", "_b \\__a_\\_b c_\n"],
-      ["**b __a__b c**\n", "**b \\__a_\\_b c**\n"],
-      ["*b _\u4e2d_a c*\n", "_b _\u4e2d_a c_\n"],
-      ["*b a_\u4e2d_ c*\n", "_b a_\u4e2d_ c_\n"],
     ])("known issue: %j", async (before, byPrettier) => {
       const result = await format({ "a.md": before }, [], { reads: ["a.md"] });
       expect(result.files).toEqual({ "a.md": byPrettier });
     });
 
     describe("a file that starts with a line of four dashes", () => {
-      // Front matter is fenced by exactly three dashes, plus signs or dots. Prettier 3.9.9 and oxfmt 0.72.0 treat the
+      // Front matter is fenced by exactly three dashes, plus signs or dots. Prettier 3.10.3 and oxfmt 0.81.0 treat the
       // first three characters of a longer line as the fence, and what's left of the closing line turns into a list
       // item or into text. Each row has the text, Bun's output as Markdown and as MDX, and Prettier's output as both.
       test.each([
         [
           "----\nNotice\n----\nbody\n",
-          "---\n\nNotice\n----\n\nbody\n",
-          "---\n\n## Notice\n\nbody\n",
+          "***\n\nNotice\n----\n\nbody\n",
+          "***\n\n## Notice\n\nbody\n",
           "----\nNotice\n---\n\n-\n\nbody\n",
           "----\nNotice\n---\n\n- body\n",
         ],
         [
           "-----\nNotice\n-----\nbody\n",
-          "---\n\nNotice\n-----\n\nbody\n",
-          "---\n\n## Notice\n\nbody\n",
+          "***\n\nNotice\n-----\n\nbody\n",
+          "***\n\n## Notice\n\nbody\n",
           "-----\nNotice\n---\n\n--\nbody\n",
           "-----\nNotice\n---\n\n--\nbody\n",
         ],
         [
           "---\ntitle: x\n----\nbody\n",
-          "---\n\ntitle: x\n----\n\nbody\n",
-          "---\n\n## title: x\n\nbody\n",
+          "***\n\ntitle: x\n----\n\nbody\n",
+          "***\n\n## title: x\n\nbody\n",
           "---\ntitle: x\n---\n\n-\n\nbody\n",
           "---\ntitle: x\n---\n\n- body\n",
         ],
@@ -2164,8 +2854,8 @@ describe.concurrent("bun fmt", () => {
         ],
         [
           "---\ntitle: x\n....\nbody\n",
-          "---\n\ntitle: x\n....\nbody\n",
-          "---\n\ntitle: x\n....\nbody\n",
+          "***\n\ntitle: x\n....\nbody\n",
+          "***\n\ntitle: x\n....\nbody\n",
           "---\ntitle: x\n...\n\n.\nbody\n",
           "---\ntitle: x\n...\n\n.\nbody\n",
         ],
@@ -2183,8 +2873,7 @@ describe.concurrent("bun fmt", () => {
         ]);
         expect(result.files).toEqual({ "a.md": markdown, "b.md": markdown, "a.mdx": mdx, "b.mdx": mdx });
         expect(result.exitCode).toBe(0);
-        // That flavor writes a rule at the start of a file as `***`.
-        expect(names.map(name => Bun.markdown.html(asOxfmt.files[name]!))).toEqual(names.map(() => html));
+        expect(asOxfmt.files).toEqual(result.files);
         expect(asOxfmt.exitCode).toBe(0);
       });
 
@@ -2293,7 +2982,6 @@ describe.concurrent("bun fmt", () => {
       });
 
       test("is longer than the fences that formatting the code puts in it", async () => {
-        // Prettier 3.9.9 counts the backticks in the code before it's formatted, and writes three.
         const after = "````md\n```txt\na\n```\n````\n";
         const files = { "a.md": "```md\n~~~txt\na\n~~~\n```\n", "b.md": after };
         const result = await format(files, [], { reads: Object.keys(files) });
@@ -2496,17 +3184,143 @@ describe.concurrent("bun fmt", () => {
       });
     });
 
-    describe("a star left over from a longer run", () => {
-      // Each row is the text, Bun's output and Prettier 3.9.9's output. The first and the last star are text, because a
-      // run of two and a run of one can't pair. With `_a_` in between, the first is a run of one, and they can.
+    describe("a line break next to Chinese or Japanese", () => {
+      // Prettier 3.10.3 keeps it whatever is around it, so a line can turn into a list, a heading, a table, a rule or a
+      // definition. Each row is `proseWrap`, the width, the language, the text, Bun's output and Prettier's output.
+      test.each([
+        ["preserve", 80, "md", "中\n    - | -\n", "中 - | -\n", "中\n- | -\n"],
+        ["preserve", 80, "md", "中\na\n中\n    - a\n", "中\na\n中 - a\n", "中\na\n中\n- a\n"],
+        ["never", 80, "md", "中\n    - a\n中\n中\n\n中\nb\n", "中 - a 中\n中\n\n中\nb\n", "中\n- a\n中\n中\n\n中\nb\n"],
+        ["never", 80, "md", "中\n    #\n===\n", "中 #\n===\n", "中\n#\n===\n"],
+        ["never", 80, "md", "_\n_\n_\n中\n", "_ _ _ 中\n", "_ _ _\n中\n"],
+        ["never", 80, "md", "[a]: <1\n2>\n中\n", "[a]: <1 2> 中\n", "[a]: <1 2>\n中\n"],
+        ["never", 80, "md", "a | b\nc 中\n-|-\n", "a | b c 中 -|-\n", "a | b c 中\n-|-\n"],
+        ["never", 80, "md", "中  \n    -\n「\n", "中  \n\\- 「\n", "中  \n-\n「\n"],
+        ["never", 80, "md", "中  \n    1.\n「\n    - a\n", "中  \n1\\. 「 - a\n", "中  \n1.\n「\n- a\n"],
+        ["never", 80, "md", "中  \na -\n中\n    - a\n", "中  \na - 中 - a\n", "中  \na -\n中\n- a\n"],
+        ["never", 80, "md", "*a*-\n中\n    - a\n", "_a_- 中 - a\n", "_a_-\n中\n- a\n"],
+        ["never", 80, "md", "[^a]: b 中\n    2. c\n", "[^a]: b 中 2. c\n", "[^a]: b 中\n2. c\n"],
+        ["never", 80, "md", "[^a]: b 中\n    <c>\n    中\n", "[^a]: b 中 <c> 中\n", "[^a]: b 中\n<c>\n中\n"],
+        ["never", 80, "md", "- [ ] 中\n      -:\n<b>\n", "- [ ] 中 -:\n<b>\n", "- [ ] 中\n    -:\n<b>\n"],
+        ["never", 80, "md", "中  \n    #\n。\n", "中  \n\\# 。\n", "中  \n#\n。\n"],
+        ["preserve", 80, "md", "__中\n*__\n", "__中 *__\n", "**中\n***\n"],
+        ["always", 80, "md", "*中\n__*\n", "*中 __*\n", "_中\n___\n"],
+        ["always", 8, "md", "中\n`aaaaaa`\n中\n    - b\n", "中\n`aaaaaa`\n中 - b\n", "中\n`aaaaaa`\n中\n- b\n"],
+        ["never", 80, "md", "- 中\n  2. a\n<b>\n", "- 中 2. a\n<b>\n", "- 中\n2. a\n<b>\n"],
+        ["never", 80, "mdx", "中  \n    <div\n「\n", "中  \n\\<div 「\n", "中  \n <div\n「\n"],
+        ["never", 80, "mdx", "a\n| b 中\n|-|-|-|\n", "a | b 中 |-|-|-|\n", "a | b 中\n|-|-|-|\n"],
+        ["never", 80, "mdx", "中\n中\n    |---|\n", "中\n中 |---|\n", "中\n中\n|---|\n"],
+        ["always", 80, "md", "中\n+\na\n", "中 + a\n", "中\n+ a\n"],
+        ["always", 6, "md", "aa | 中\n:-:\n", "aa\n| 中 :-:\n", "aa\n| 中\n:-:\n"],
+        ["always", 9, "md", "aaaa bbbb _ _ _\n中\n", "aaaa bbbb\n_ _ _ 中\n", "aaaa bbbb\n_ _ _\n中\n"],
+        ["always", 11, "md", "> aaaa bbbb =\n> 中\n", "> aaaa bbbb\n> = 中\n", "> aaaa bbbb\n> =\n> 中\n"],
+        // Prettier is right about these.
+        ["always", 11, "md", "aaaa bbbb =\n中\n", "aaaa bbbb =\n中\n", null],
+        ["always", 80, "md", "中\n--|--\n", "中\n--|--\n", null],
+        ["preserve", 80, "md", "中\n+\na\n", "中\n+\na\n", null],
+        ["never", 80, "md", "中\n2. a\n", "中\n2. a\n", null],
+        ["never", 80, "md", "中  \n+\n中\n", "中  \n+\n中\n", null],
+        ["never", 80, "md", "中\na\n===\n", "中\na\n===\n", null],
+        ["never", 80, "md", "- [ ] 中\n      - a\n", "- [ ] 中\n      - a\n", null],
+        ["never", 80, "md", "[^a]: b 中\n    c\n", "[^a]: b 中\nc\n", null],
+        ["never", 80, "md", "[^a]: 中\n    2. b\n\n    <div>\n", "[^a]:\n    中\n    2. b\n\n    <div>\n", null],
+        ["never", 80, "mdx", "中\n{{ a }}\n", "中\n{{ a }}\n", null],
+      ])("%s at %d columns in %s: %j", async (proseWrap, width, language, before, after, byPrettier) => {
+        expect(after).not.toBe(byPrettier);
+        expect(rendered(after)).toBe(rendered(before));
+        const files = { [`a.${language}`]: before, [`b.${language}`]: after };
+        const args = [`--prose-wrap=${proseWrap}`, `--print-width=${width}`];
+        const result = await format(files, args, { reads: Object.keys(files) });
+        expect(Object.values(result.files)).toEqual([after, after]);
+        expect(result.exitCode).toBe(0);
+      });
+
+      // Each row is the configuration, the file, the text and Bun's output.
+      test.each([
+        // Prettier puts the `=` on a line of its own, and prints `_ _ _⏎中`.
+        [
+          { ".prettierrc": '{ "proseWrap": "always", "printWidth": 12 }' },
+          "a.js",
+          "markdown`\n  aaaa bbbb =\n  中\n`;\nmarkdown`\n  _\n  _\n  _\n  中\n`;\nmarkdown`\n  a   b\n  中\n`;\n",
+          "markdown`\n  aaaa bbbb\n  = 中\n`;\nmarkdown`\n  _ _ _ 中\n`;\nmarkdown`\n  a b\n  中\n`;\n",
+        ],
+        // Prettier puts the Liquid tag on a line of its own, which makes it a block.
+        [
+          { ".prettierrc": '{ "proseWrap": "always", "printWidth": 10, "endOfLine": "cr" }' },
+          "a.md",
+          "中中 {% a %}\n中\n",
+          "中中\r{% a %} 中\r",
+        ],
+        // This is what oxfmt 0.81.0 prints.
+        [
+          { ".oxfmtrc.json": '{ "proseWrap": "always" }' },
+          "a.md",
+          "a  \n+\n「\n\n中  \n1.\n。\n",
+          "a  \n    + 「\n\n中  \n    1. 。\n",
+        ],
+      ])("with %j", async (config: Record<string, string>, name, before, after) => {
+        const result = await format({ ...config, [name]: before }, [name], { reads: [name] });
+        expect(result.files).toEqual({ [name]: after });
+        expect(result.exitCode).toBe(0);
+      });
+    });
+
+    test("a star that is left over in MDX is escaped, so the markers before it don't stay as written", async () => {
+      const result = await format({ "a.mdx": "**a* -**\n" }, [], { reads: ["a.mdx"] });
+      expect(result.files).toEqual({ "a.mdx": "_*a* -_\\*\n" });
+      expect(result.exitCode).toBe(0);
+    });
+
+    test("a line break in a URL stays a character reference", async () => {
+      // Prettier 3.10.3 and oxfmt 0.81.0 print the line break, which ends the link.
+      const result = await format({ "a.md": "[a](b&#10;c) ![d](e\\\\&#xD;f)\n\n[g]: h&#10;\n" }, [], {
+        reads: ["a.md"],
+      });
+      expect(result.files).toEqual({ "a.md": "[a](<b&#10;c>) ![d](<e\\\\&#13;f>)\n\n[g]: <h&#10;>\n" });
+      expect(result.exitCode).toBe(0);
+    });
+
+    test("known issue: a line break in a title ends the row of a table, but is written once", async () => {
+      const table = '| [a](b "c&#10;d") |\n| - |\n';
+      const [alone, inCode] = await Promise.all([
+        format({ "a.md": table }, ["--end-of-line=crlf"], { reads: ["a.md"] }),
+        format({ "a.md": "```md\n" + table + "```\n" }, [], { reads: ["a.md"] }),
+      ]);
+      expect(alone.files).toEqual({ "a.md": '| [a](b "c\r\nd") |\r\n| ----------- |\r\n' });
+      expect(inCode.files).toEqual({ "a.md": '```md\n| [a](b "c\nd") |\n| ----------- |\n```\n' });
+    });
+
+    describe("a `*` or `_` that is text, in or next to an emphasis", () => {
+      // Each row is the text, Bun's output and Prettier 3.10.3's output, in which it pairs up with a marker or joins one.
       test.each([
         ["**a*(*) x\n", "**a*(*) x\n", "_*a*(_) x\n"],
         ["**a*{{*: x\n", "**a*{{*: x\n", "_*a*{{_: x\n"],
         ["*a**(*) x\n", "*a**(*) x\n", "_a_*(*) x\n"],
+        ["**a*_a\n", "**a*_a\n", "*_a__a\n"],
+        ["a_*b**\n", "a_*b**\n", "a__b_*\n"],
+        ["x **~~b*_\n", "x **~~b*_\n", "x *_~~b__\n"],
+        ["a_*b*\n", "a_*b*\n", "a__b_\n"],
+        ["*a*_b\n", "*a*_b\n", "_a__b\n"],
+        ["_**a*b_\n", "_**a*b_\n", "_\\**a*b_\n"],
+        ["**a*_*\n", "**a*_*\n", "_*a*__\n"],
+        ["*__a*\n", "*__a*\n", "_\\__a_\n"],
+        ["*a*_b   *c*\n\n*d*\n", "*a*_b *c*\n\n_d_\n", "_a__b _c_\n\n_d_\n"],
+        ["#   *a*_b\n", "# *a*_b\n", "# _a__b\n"],
+        ["| *a*_b |\n| - |\n", "| *a*_b |\n| ----- |\n", "| _a__b |\n| ----- |\n"],
+        ["*a_*b**\n", "*a_*b**\n", "_a_*b*_\n"],
+        ["**a*_b*\n", "**a*_b*\n", "_*a*_b_\n"],
+        ["*b **a*b*** c*\n", "*b **a*b*** c*\n", "*b \\**a*b*** c*\n"],
+        ["**__a__****__a__**\n", "**__a__****__a__**\n", "****a********a****\n"],
+        ["*b __a__b c*\n", "*b __a__b c*\n", "_b \\__a_\\_b c_\n"],
+        ["**b __a__b c**\n", "**b __a__b c**\n", "**b \\__a_\\_b c**\n"],
+        ["*b _\u4e2d_a c*\n", "*b _\u4e2d_a c*\n", "_b _\u4e2d_a c_\n"],
+        ["*b a_\u4e2d_ c*\n", "*b a_\u4e2d_ c*\n", "_b a_\u4e2d_ c_\n"],
         // Nothing here for the star to pair with, and Prettier is right.
         ["**a* b\n", "*_a_ b\n", null],
         ["**a* b * c\n", "*_a_ b * c\n", null],
         ["****a*\n", "***_a_\n", null],
+        ["*_a*\n", "_\\_a_\n", null],
+        ["**a*_\n", "*_a__\n", null],
       ])("%j", async (before, after, byPrettier) => {
         expect(after).not.toBe(byPrettier);
         expect(rendered(after)).toBe(rendered(before));
@@ -2558,7 +3372,6 @@ describe.concurrent("bun fmt", () => {
   });
 
   test("--prose-wrap=never doesn't add a line break to a YAML folded scalar that keeps its line breaks", async () => {
-    // Prettier 3.9.9 prints `k: >+\n  a\n  \n  \n\nl: m\n`, which has one more.
     const result = await format({ "a.yaml": "k: >+\n  a\n\n\nl:   m\n" }, ["--prose-wrap=never"], {
       reads: ["a.yaml"],
     });
@@ -2844,7 +3657,7 @@ describe.concurrent("bun fmt", () => {
   });
 
   describe("YAML whose values Prettier changes", () => {
-    // Each row is the text, Bun's output and Prettier 3.9.9's output, which has a key with an extra line break, a
+    // Each row is the text, Bun's output and Prettier 3.10.3's output, which has a key with an extra line break, a
     // scalar that became a marker, a byte order mark that was the start of a key, or a key that can't be parsed.
     test.each([
       ["? |+\n  a\n\n:   m\n", "? |+\n  a\n\n: m\n", "? |+\n  a\n\n\n: m\n"],
@@ -2853,31 +3666,44 @@ describe.concurrent("bun fmt", () => {
       ["---   ... x\n", "--- ... x\n", "---\n... x\n"],
       ["? \ufeffa\n:   m\n", "? \ufeffa\n: m\n", "\ufeffa: m\n"],
       ["? {a\n  b: c}\n:   m\n", "? { ? a\n      b\n    : c }\n: m\n", "{ ? a\n      b\n    : c }: m\n"],
-      // Spaces and tabs at the end of a block scalar's last line are part of the string. Prettier drops them.
+      // Spaces and tabs at the end of a block scalar's last line are part of the string. Prettier drops them here.
+      ["?   |\n  a \n: m\nb: c\n", "? |\n  a \n: m\nb: c\n", "? |\n  a\n: m\nb: c\n"],
+      ["a:   |\n  x \n\n# c\n---\nb\n", "a: |\n  x \n\n\n# c\n---\nb\n", "a: |\n  x\n\n\n# c\n---\nb\n"],
+      // Here it adds a line, and takes the last line break of the file.
+      ["a:   |\n  x \n# c\n", "a: |\n  x \n\n# c\n", "a: |\n  x \n\n\n# c"],
+      ["a:\n  b:   |\n    c \n  # d\n", "a:\n  b: |\n    c \n  # d\n", "a:\n  b: |\n    c \n\n  # d"],
+      ["?   |\n  a \n: m\n", "? |\n  a \n: m\n", "? |\n  a \n\n: m\n"],
+      // It's right about these.
+      ["prompt:   |-\n  Question: {q}\n  Answer: \n", "prompt: |-\n  Question: {q}\n  Answer: \n", null],
+      ["text:   |\n  one\n  two  \nnext: 1\n", "text: |\n  one\n  two  \nnext: 1\n", null],
+      ["text:   >\n  one\n  two  \n", "text: >\n  one\n  two  \n", null],
+      ["text:   |\n  one\t\n", "text: |\n  one\t\n", null],
+      ["-   |\n  x \n- y\n", "- |\n  x \n- y\n", null],
+      ["a:   |+\n  x \nb: 1\n", "a: |+\n  x \nb: 1\n", null],
+      ["text:   |\r\n  one\r\n  two  \r\nnext: 1\r\n", "text: |\n  one\n  two  \nnext: 1\n", null],
+      ["a:   |\n  x\n      \n", "a: |\n  x\n      \n", null],
+      ["a:   |\n  x\n      \nb: 1\n", "a: |\n  x\n      \nb: 1\n", null],
+      ["--- >-\n ab\n \n  \n...\n", "---\n>-\n  ab\n\n   \n...\n", null],
+      ["a:   |+\n  x\nb: c\n\nd: e\n", "a: |+\n  x\nb: c\n\nd: e\n", null],
+      ["a:   b\n\n# c\n\n...\n", "a: b\n\n# c\n\n...\n", null],
+      // A `+` keeps the line breaks that are there, and no others.
+      ["a:\n  b:   |+\n    x\n\n  # c\n", "a:\n  b: |+\n    x\n\n  # c", "a:\n  b: |+\n    x\n\n\n\n  # c"],
       [
-        "prompt:   |-\n  Question: {q}\n  Answer: \n",
-        "prompt: |-\n  Question: {q}\n  Answer: \n",
-        "prompt: |-\n  Question: {q}\n  Answer:\n",
+        "a:\n  b:   |+\n    x\n\n  # c\nd: e\n",
+        "a:\n  b: |+\n    x\n\n  # c\nd: e\n",
+        "a:\n  b: |+\n    x\n\n\n  # c\nd: e\n",
       ],
-      [
-        "text:   |\n  one\n  two  \nnext: 1\n",
-        "text: |\n  one\n  two  \nnext: 1\n",
-        "text: |\n  one\n  two\nnext: 1\n",
-      ],
-      ["text:   >\n  one\n  two  \n", "text: >\n  one\n  two  \n", "text: >\n  one\n  two\n"],
-      ["text:   |\n  one\t\n", "text: |\n  one\t\n", "text: |\n  one\n"],
-      ["-   |\n  x \n- y\n", "- |\n  x \n- y\n", "- |\n  x\n- y\n"],
-      ["a:   |+\n  x \nb: 1\n", "a: |+\n  x \nb: 1\n", "a: |+\n  x\nb: 1\n"],
-      ["?   |\n  a \n: m\n", "? |\n  a \n: m\n", "? |\n  a\n: m\n"],
-      [
-        "text:   |\r\n  one\r\n  two  \r\nnext: 1\r\n",
-        "text: |\n  one\n  two  \nnext: 1\n",
-        "text: |\n  one\n  two\nnext: 1\n",
-      ],
-      // So is a last line that has nothing but spaces past the indentation.
-      ["a:   |\n  x\n      \n", "a: |\n  x\n      \n", "a: |\n  x\n"],
-      ["a:   |\n  x\n      \nb: 1\n", "a: |\n  x\n      \nb: 1\n", "a: |\n  x\n\nb: 1\n"],
-      ["--- >-\n ab\n \n  \n...\n", "---\n>-\n  ab\n\n   \n...\n", "---\n>-\n  ab\n...\n"],
+      ["?   |+\n  a\n\n# c\n", "? |+\n  a\n\n# c\n", "? |+\n  a\n\n\n\n# c\n"],
+      ["?   |+\n  a\n:\n\nb: c\n", "? |+\n  a\nb: c\n", "? |+\n  a\n\nb: c\n"],
+      // A comment has a line of its own.
+      ["a:   |+\n  x\n# c\n---\nb\n", "a: |+\n  x\n# c\n---\nb\n", "a: |+\n  x# c\n---\nb\n"],
+      ["a:   |+\n  x\n\n# c\n---\nb\n", "a: |+\n  x\n\n# c\n---\nb\n", "a: |+\n  x\n  # c\n---\nb\n"],
+      ["a:   |+\n# c\n", "a: |+\n# c", "a: |+# c"],
+      ["a:   |+\n  x\n# c\n...\n", "a: |+\n  x\n# c\n...", "a: |+\n  x\n# c..."],
+      ["a:   |\n  x \n# c\n...\n", "a: |\n  x \n\n# c\n...\n", "a: |\n  x \n\n\n# c...\n"],
+      // A comment adds nothing to the scalar.
+      ["a:   > # b\n\n  c\n", "a: > # b\n\n  c\n", "a: > # b\n\n\n  c\n"],
+      ["a:\n  -   |\n      b\n   # c\n", "a:\n  - |\n    b\n   # c\n", "a:\n  - |\n    b\n    # c\n"],
       // An indentation indicator counts from the key or the `-`. Prettier leaves the lines where they are when that moves.
       ["a:\n- |2\n    x\n  yz\n", "a:\n  - |2\n      x\n    yz\n", "a:\n  - |2\n    x\n   z\n"],
       ["a:\n- b: >1-\n    x\n   yz\n", "a:\n  - b: >1-\n      x\n     yz\n", "a:\n  - b: >1-\n    x\n   yz\n"],
@@ -2902,7 +3728,6 @@ describe.concurrent("bun fmt", () => {
     test.each(["always", "never"])(
       "--prose-wrap=%s keeps the spaces at the end of a folded scalar",
       async proseWrap => {
-        // Prettier 3.9.9 prints `text: >\n  one two\n`.
         const files = { "a.yaml": "text: >\n  one\n  two  \n" };
         const result = await format(files, [`--prose-wrap=${proseWrap}`], { reads: ["a.yaml"] });
         expect(result.files).toEqual({ "a.yaml": "text: >\n  one two  \n" });
@@ -2924,7 +3749,7 @@ describe.concurrent("bun fmt", () => {
       ["before another key", "next: 1\n"],
       ["at the end", ""],
     ])("embedded in another file, %s", (_, rest) => {
-      // Prettier 3.9.9 prints `  Answer:` in all of them.
+      // At the end, Prettier 3.10.3 prints `  Answer:` in front matter, and an empty line below it in a fence.
       const before = "prompt:   |-\n  Question: {q}\n  Answer: \n" + rest;
       const after = "prompt: |-\n  Question: {q}\n  Answer: \n" + rest;
       test.each([
@@ -3240,6 +4065,14 @@ describe.concurrent("bun fmt", () => {
       expect(result.files).toEqual({ "a.component.html": '<img src="a.png?v" ="1" />\n' });
       expect(result.exitCode).toBe(0);
     });
+
+    test("in LWC it keeps its entities", async () => {
+      const files = { "a.html": "<a   b={c&quot;d&apos;e}></a>\n" };
+      const flags = ["--parser=lwc", "--embedded-language-formatting=off", "a.html"];
+      const result = await formatChecked(files, flags, { reads: ["a.html"] });
+      expect(result.files).toEqual({ "a.html": "<a b={c&quot;d&apos;e}></a>\n" });
+      expect(result.exitCode).toBe(0);
+    });
   });
 
   describe("an SVG <text>", () => {
@@ -3515,28 +4348,22 @@ describe.concurrent("bun fmt", () => {
       expect(result.exitCode).toBe(0);
     });
 
-    // Each row is the flags, the text, Bun's output (`null` if unchanged) and Prettier 3.9.9's output. Prettier writes
+    // Each row is the flags, the text, and the output of both Bun and Prettier 3.10.3.
+    test.each([
+      [strict, "<b>a</b><pre><i>x</i></pre><b>c</b>\n", "<b>a</b><pre><i>x</i></pre\n><b>c</b>\n"],
+      [[], "<span><!--[if IE]><p>b<![endif]--></span>\n", "<span\n  ><!--[if IE]><p>b<![endif]--></span\n>\n"],
+      [[], "<i>a</i><!--[if IE]><p>b<![endif]--><i>c</i>\n", "<i>a</i\n><!--[if IE]><p>b<!\n[endif]--><i>c</i>\n"],
+    ])("borrows the end of a tag: %j %j", async (flags, before, after) => {
+      expect(await read(after)).toEqual(await read(before));
+      const result = await formatChecked({ "a.html": before, "b.html": after }, flags, { reads: ["a.html", "b.html"] });
+      expect(result.files).toEqual({ "a.html": after, "b.html": after });
+      expect(result.exitCode).toBe(0);
+    });
+
+    // Each row is the flags, the text, Bun's output (`null` if unchanged) and Prettier 3.10.3's output. Prettier writes
     // the end of a tag twice, which makes it text the second time, or takes `/>` from a tag that ends in `>`.
     test.each([
-      [
-        strict,
-        "<b>a</b><pre><i>x</i></pre><b>c</b>\n",
-        "<b>a</b><pre><i>x</i></pre\n><b>c</b>\n",
-        "<b>a</b>><pre><i>x</i></pre\n><b>c</b>\n",
-      ],
-      [strict, "<b>a</b><pre   ><i>x</i>\n", "<b>a</b><pre><i>x</i>\n", "<b>a</b>><pre>>\n"],
-      [
-        [],
-        "<span><!--[if IE]><p>b<![endif]--></span>\n",
-        "<span\n  ><!--[if IE]><p>b<![endif]--></span\n>\n",
-        "<span\n  >><!--[if IE]><p>b<![endif]--></span</span\n>\n",
-      ],
-      [
-        [],
-        "<i>a</i><!--[if IE]><p>b<![endif]--><i>c</i>\n",
-        "<i>a</i\n><!--[if IE]><p>b<!\n[endif]--><i>c</i>\n",
-        "<i>a</i\n>><!--[if IE]><p>b<!\n[endif]--><i>c</i>\n",
-      ],
+      [strict, "<b>a</b><pre   ><i>x</i>\n", "<b>a</b><pre><i>x</i>\n", "<b>a</b><pre>>\n"],
       [[], "<a><!-- prettier-ignore --><b   ></b></a>\n", null, "<a><!-- prettier-ignore --><b   ></b>></a>\n"],
       [
         [],
@@ -3606,6 +4433,33 @@ describe.concurrent("bun fmt", () => {
       expect(result.exitCode).toBe(0);
     });
 
+    test("a quote in a regular expression doesn't hide the end of an interpolation", async () => {
+      // Prettier 3.10.3 leaves all of it as it is.
+      const files = { "a.vue": inTemplate("<p>{{a.replace(/'/g,b)}} it's {{c+d}}</p>") };
+      const result = await formatChecked(files, [], { reads: ["a.vue"] });
+      expect(result.files).toEqual({ "a.vue": inTemplate("<p>{{ a.replace(/'/g, b) }} it's {{ c + d }}</p>") });
+      expect(result.exitCode).toBe(0);
+    });
+
+    // Each row is the flags, an Angular template that stays as it is, and Prettier 3.10.3's output.
+    test.each([
+      [["--html-whitespace-sensitivity=ignore"], "<p>a <![CDATA[b]]> c</p>", "<p>a<![CDATA[b]]>c</p>"],
+      [["--html-whitespace-sensitivity=ignore"], "{{ a }}<![CDATA[b]]>{{ c }}", "{{ a }}\n<![CDATA[b]]>\n{{ c }}"],
+      [[], "@let a = 1;{{ b }}@let c = 2;", "@let a = 1;>{{ b @let c = 2;"],
+      [[], "&#35;@let a = 1; b", "&#35;<undefined@let a = 1; b"],
+      [["--print-width=11"], "@let a =\n  1;b", "@let a = 1;\n>b"],
+      [
+        ["--flavor=oxfmt"],
+        "<svg>\n  <foreignObject>\n    <p>a<![CDATA[b]]></p>\n  </foreignObject>\n</svg>",
+        "<svg>\n  <foreignObject\n    ><p>a<![CDATA[b]]></p></foreignObject\n  >\n</svg>",
+      ],
+    ])("%j: %j stays as it is", async (flags, html, byPrettier) => {
+      expect(html).not.toBe(byPrettier);
+      const files = { "a.component.html": `${html}\n` };
+      const result = await formatChecked(files, flags, { reads: ["a.component.html"] });
+      expect(result).toMatchObject({ files, stderr: "", exitCode: 0 });
+    });
+
     test("keeps a comment at the end of v-for inside the quotes", async () => {
       // Prettier 3.9.9 prints `v-for="a in b" // c`, which it can't parse.
       const files = { "a.vue": inTemplate('<div   v-for="a in b // c">x</div>') };
@@ -3630,6 +4484,45 @@ describe.concurrent("bun fmt", () => {
       });
       expect(result.exitCode).toBe(0);
     });
+  });
+
+  // Each row is the text, Bun's output (`null` if unchanged) and Prettier 3.10.3's output.
+  test.each([
+    // The text of an element without an end tag.
+    [
+      "<ul ngNonBindable>@if (a) {<li>b}</ul>\n",
+      "<ul ngNonBindable>\n  @if (a) {\n  <li>b</li>\n  }\n</ul>\n",
+      "<ul ngNonBindable>\n  @if (a) {\n  <li>b</li>\n  b}\n</ul>\n",
+    ],
+    // Angular rejects a line break between the two words.
+    [
+      "<p ngNonBindable>aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa @switch (b) {@case (c) {d} @default never;}</p>\n",
+      "<p ngNonBindable>\n  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa @switch (b) {@case (c) {d}\n  @default never;}\n</p>\n",
+      "<p ngNonBindable>\n  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa @switch (b) {@case (c) {d} @default\n  never;}\n</p>\n",
+    ],
+    // These are plain attributes.
+    [
+      '<p ngNonBindable><a title="{{a+b}}" [c]="d+e" (f)="g( )" *h="i  ;j">k</a></p>\n',
+      null,
+      '<p ngNonBindable>\n  <a title="{{ a + b }}" [c]="d + e" (f)="g()" *h="i; j">k</a>\n</p>\n',
+    ],
+    // Without the colon the key is `else-f`.
+    ['<a *b="c; d: e; else: -f"></a>\n', null, '<a *b="c; d: e; else -f"></a>\n'],
+    ['<a *b="c; then: (-d)"></a>\n', '<a *b="c; then: -d"></a>\n', '<a *b="c; then -d"></a>\n'],
+    ['<a *b="let c; of: -d"></a>\n', '<a *b="let c of: -d"></a>\n', '<a *b="let c of -d"></a>\n'],
+    ['<a *b="c; else: -d.e().f().g({ h: 1 })"></a>\n', null, '<a *b="c; else -d.e().f().g({ h: 1 })"></a>\n'],
+    // A block has no such keys.
+    ["@for (a of b; track -$index) {\n  c\n}\n", null, '@for (a of b; "track-$index") {\n  c\n}\n'],
+    ["@for (a of -b + c; track a) {\n  d\n}\n", null, '@for (a; "of-b": +c; track a) {\n  d\n}\n'],
+  ])("keeps the meaning of an Angular template: %j", async (before, changed, byPrettier) => {
+    const after = changed ?? before;
+    expect(after).not.toBe(byPrettier);
+    for (const configuration of [{}, { ".oxfmtrc.json": '{ "printWidth": 80 }\n' }]) {
+      const files = { ...configuration, "a.component.html": before, "b.component.html": after };
+      const result = await formatChecked(files, [], { reads: ["a.component.html", "b.component.html"] });
+      expect(result.files).toEqual({ "a.component.html": after, "b.component.html": after });
+      expect(result.exitCode).toBe(0);
+    }
   });
 
   describe("a style sheet in which Prettier changes a letter", () => {
@@ -3893,15 +4786,11 @@ describe.concurrent("bun fmt", () => {
         expect(asOxfmt.exitCode).toBe(0);
       }
 
-      // Each row is the selector, Bun's output and Prettier 3.9.9's output. oxfmt 0.72.0 is right about all of them.
+      // Each row is the selector, Bun's output and Prettier 3.10.3's output. oxfmt 0.72.0 is right about all of them.
       test.each([
         // With a space after the sign it isn't a valid selector, and the browser drops the rule.
-        [":nth-child(+n+3)", ":nth-child(+n + 3)", ":nth-child(+ n + 3)"],
-        [":nth-child(+3)", ":nth-child(+3)", ":nth-child(+ 3)"],
-        ["li:nth-child(+2n+1)", "li:nth-child(+2n + 1)", "li:nth-child(+ 2n + 1)"],
-        [":nth-last-child(+n + 2)", ":nth-last-child(+n + 2)", ":nth-last-child(+ n + 2)"],
         [":nth-col(+2)", ":nth-col(+2)", ":nth-col(+ 2)"],
-        [":NTH-CHILD(+N+3 of .a)", ":nth-child(+N + 3 of .a)", ":nth-child(+ N + 3 of .a)"],
+        [":nth-child(+ n)", ":nth-child(+ n)", ":nth-child(+n)"],
         // The first space after `\31` ends the escape, so only the second one makes `.b` a descendant.
         [".\\31  .b", ".\\31  .b", ".\\31 .b"],
         ["#\\31  li", "#\\31  li", "#\\31 li"],
@@ -3916,7 +4805,11 @@ describe.concurrent("bun fmt", () => {
         ["[a=b\\ c]", '[a="b\\ c"]', '[a="b\\" c]'],
         ["[a=b\\ c i]", '[a="b\\ c" i]', '[a="b\\" c i]'],
         // Prettier is right about these.
-        [":nth-child(+ n)", ":nth-child(+ n)", null],
+        [":nth-child(+n+3)", ":nth-child(+n + 3)", null],
+        [":nth-child(+3)", ":nth-child(+3)", null],
+        ["li:nth-child(+2n+1)", "li:nth-child(+2n + 1)", null],
+        [":nth-last-child(+n + 2)", ":nth-last-child(+n + 2)", null],
+        [":NTH-CHILD(+N+3 of .a)", ":nth-child(+N + 3 of .a)", null],
         [":nth-child(-n+3)", ":nth-child(-n + 3)", null],
         [":nth-child(2n+1)", ":nth-child(2n + 1)", null],
         ["a:has(+b)", "a:has(+ b)", null],
@@ -4023,6 +4916,63 @@ describe.concurrent("bun fmt", () => {
         expect(result.files).toEqual({ "a.js": "x = styled.div`\n  width: 1.5px ${u};\n`;\n" });
         expect(result.exitCode).toBe(0);
       });
+    });
+
+    // Each row is the language, a statement that stays as it is, and Prettier 3.10.3's output.
+    test.each([
+      // What touches an interpolation makes one word with it.
+      ["less", "@namespace x@{a} url(b);", "@namespace x @{a} url(b);"],
+      ["less", "@supports (x-@{a}: b);", "@supports (x- @{a}: b);"],
+      ["less", "@supports (é@{a}: b);", "@supports (é @{a}: b);"],
+      ["less", "@supports (a: @b@{c});", "@supports (a: @b @{c});"],
+      ["less", "@supports (a: 1.0@{b});", "@supports (a: 1 @{b});"],
+      ["less", "@supports (a: @{b}.5px);", "@supports (a: @{b}0.5px);"],
+      ["less", "@a: b/@{c}/1.0/d:@{e},f;", "@a:\n  b/ @{c}/ 1 / d: @{e},\n  f;"],
+      ["less", "@a: : b;", "@a: b;"],
+      ["less", "@media (min-width: @{a}.5px);", "@media (min-width: @{a}0.5px);"],
+      ["less", "@media (min-width: 0.@{a}px);", "@media (min-width: 0@{a}px);"],
+      ["less", ".a-@{b}1PX {\n}", ".a-@{b}1px {\n}"],
+      ["scss", "$a: #{$b}.5px;", "$a: #{$b}0.5px;"],
+      // Less doesn't find a variable whose name ends with a space, and `not(` is a function.
+      ["less", "@supports @{a}(b: c);", "@supports @{a }(b: c);"],
+      ["less", "@supports @{not} (b: c);", "@supports @{not }(b: c);"],
+      ["scss", "@supports #{$not} (b: c);", "@supports #{$not }(b: c);"],
+      // The comma makes an empty fallback, or a list.
+      ["css", "a: var(--b, [c],);", "a: var(--b, [c]);"],
+      ["css", "a: var(--b, ,);", "a: var(--b, );"],
+      ["css", "a: var(--b, /* c */,);", "a: var(--b, /* c */);"],
+      ["css", "*a: var(--b,);", "*a: var(--b);"],
+      ["scss", "$a: ([b],);", "$a: ([b]);"],
+      ["scss", "$a: ([b, c],);", "$a: ([b, c]);"],
+      ["scss", "$a: (\n  // b\n  c: ($d * 2),\n);", "$a: (\n  // b\n  c: (\n    $d * 2,\n  ),\n);"],
+      ["scss", "$a: (\n  b: ([c, d]),\n);", "$a: (\n  b: (\n    [c,\n    d],\n  ),\n);"],
+      // Prettier is right about these.
+      ["less", "@supports (a: b @{c});", null],
+      ["less", "@supports (a= @{b});", null],
+      ["less", "@supports (a: @{b} 0.5px);", null],
+      ["less", "@a: b;\n// url(c", null],
+      ["less", "@a b {\n  // url(c\n}", null],
+      ["css", "a: var(--b /* c */,);", null],
+    ])("%s: %j stays as it is", async (language, text, byPrettier) => {
+      expect(text).not.toBe(byPrettier);
+      const files = { [`a.${language}`]: `  ${text}\n` };
+      const results = await Promise.all(
+        [[], ["--flavor=oxfmt"]].map(flags => formatChecked(files, flags, { reads: Object.keys(files) })),
+      );
+      const expected = { files: { [`a.${language}`]: `${text}\n` }, stderr: "", exitCode: 0 };
+      expect(results).toMatchObject([expected, expected]);
+    });
+
+    // Each row is the file, the flavor, the text and Bun's output, which a second run leaves alone.
+    test.each([
+      ["a.css", "prettier", "--a: b(\nc d(e)\n\n,f g\n);\n", "--a: b(c d(e),f g);\n"],
+      ["a.less", "prettier", "@a:b: c;\n", "@a: b: c;\n"],
+      ["a.less", "oxfmt", "@a: @", "@a: @;\n"],
+      ["a.scss", "oxfmt", "$a: b(\n$c: $d// e\n);\n", "$a: b(\n  $c: $d// e,\n);\n"],
+    ])("%s, %s: %j", async (name, flavor, before, after) => {
+      const files = { [name]: before, [`b/${name}`]: after };
+      const result = await formatChecked(files, [`--flavor=${flavor}`], { reads: Object.keys(files) });
+      expect(result).toMatchObject({ files: { [name]: after, [`b/${name}`]: after }, stderr: "", exitCode: 0 });
     });
 
     describe("a name that only looks like a property", () => {
@@ -4397,9 +5347,9 @@ describe.concurrent("bun fmt", () => {
   ])("--debug-check with %s", (_, config: Record<string, string>, prefix) => {
     const files = { "a.js": formatted, "b.js": ugly };
     const names = Object.keys(files);
-    // Without the parentheses, which neither Prettier nor Bun prints, it means the same but has a different tree.
+    // Without the parentheses, which neither Prettier nor oxfmt nor Bun prints, TypeScript reads `f(a<b, c>(d, e))`.
     // Prettier's check reports it too.
-    const lossy = "(a<b>)();\n";
+    const lossy = "f((a < b), c > (d, e));\n";
 
     test("lists every file that passes, formatted or not, and doesn't write", async () => {
       const result = await format({ ...config, ...files }, ["--debug-check", ...names], { reads: names });
@@ -8028,6 +8978,16 @@ try {
     expect(result.exitCode).toBe(0);
   });
 
+  test("nested `yield`s take linear time", async () => {
+    const times = (text: string, count: number) => Buffer.alloc(text.length * count, text).toString();
+    const depth = isDebug || isASAN ? 100 : 2_000;
+    const run = (statements: string) => format({ "a.js": `function* f() {\n${statements}}\n` }, ["--check"]);
+    const odd = await run(times(`${times("yield (", depth)}a /* b */${times(").c", depth)};\n`, 20));
+    const plain = await run(times("yield (a /* b */).c;\n", 20 * depth));
+    // 0.5 when all is well, 20 in a release build when each one looked for comments in all the others.
+    expect(slowdown(odd, plain)).toBeLessThan(5);
+  });
+
   test("a label is only a duplicate if the first one encloses the second in the same function", async () => {
     const fine = "a: {\n  b:;\n  b:;\n}\na: (function () {\n  a:;\n})();\n";
     const result = await format({ "fine.js": fine, "twice.js": "a: {\n  b: {\n    c:;\n    a:;\n  }\n}\n" }, [], {
@@ -8419,6 +9379,7 @@ try {
       ["html", "", "<!--[if IE]><p>a</p><![endif]-->", ""],
       ["html", "---\n", "a: b\n", "---\n<p></p>"],
       ["html", "<svg>", "<g/>", "</svg>"],
+      ["html", "<svg>", "<![CDATA[a]]>", "</svg>"],
       ["html", "", "é ", ""],
       ["html", "", "😀", ""],
       ["vue", "<template>", "<p>a</p>", "</template>"],
@@ -8452,6 +9413,11 @@ try {
       ["component.html", '<a b="', "{{a}}", '"></a>'],
       ["component.html", "", "{a, plural, =0 {b}}", ""],
       ["component.html", "{a, plural, ", "=0 {b} ", "}"],
+      ["component.html", "", "{{ '}}' }} ", ""],
+      ["component.html", "", "<p>{{ '}}' }}</p>", ""],
+      ["component.html", "<p ngNonBindable>", "@if (a) {b}", "</p>"],
+      ["component.html", "<p ngNonBindable>", "@let a = 1;", "</p>"],
+      ["component.html", "<p ngNonBindable>@if (a) {", "<b>c</b>", "}</p>"],
     ];
     const texts = shapes.map(([, before, unit, after]) => before + unit.repeat(count) + after);
     const ordinary =
@@ -8489,6 +9455,7 @@ try {
       ["js", "x = { a: ", "/* c */ ", "b };"],
       ["js", "x = a ? ", "/* c */ ", "b : c;"],
       ["js", "x = a.", "/* c */ ", "b;"],
+      ["js", "x = a ", "/**\n * @type {T}\n */ ", ".b " + "/* c */ ".repeat(count) + "+ c;"],
       ["js", "function f() ", "/* c */ ", "{}"],
       ["js", "if (a) ", "/* c */ ", "b;"],
       ["js", "if (a) {}\n", "// c\n", "else {}"],
@@ -8498,6 +9465,8 @@ try {
       ["ts", "let a: ", "/* c */ ", "B = c;"],
       ["ts", "let a ", "/* c */ ", ": B = c;"],
       ["ts", "class A {\n", "// c\n", "a = 1;\n}"],
+      ["ts", "class A {\na = 1\n", "// c\n", ";" + Buffer.alloc(count * 20, " ") + "b;\n}"],
+      ["ts", "x = ", "/* c */ /** @type {T} */ ", "(" + Buffer.alloc(count * 20, " ") + "a);"],
       ["jsx", "x = <a ", "/* c */ ", "b />;"],
       ["js", "x = `", "${/* c */ a}", "`;"],
       ["js", "x = `", "${a /* c */}", "`;"],
@@ -8553,6 +9522,13 @@ try {
       ["js", "a", "\n// c\n.b", ";"],
       ["js", "(", "/* c */ ", `a${".b".repeat(count)})();`],
       ["js", "(", "/* c */ ", `a${".b".repeat(count)}).c;`],
+      ["js", "a(b ", "/**\n * c\n */", "\n, c);"],
+      ["js", "import { a ", "/**\n * c\n */", '\n} from "a";'],
+      ["ts", "enum A\n", "// c\n", "{}"],
+      ["ts", "namespace A\n", "// c\n", `{${Buffer.alloc(count, ";")}}`],
+      ["js", "x = class ", "/* c */ ", "extends A {};"],
+      ["ts", `const [a${Buffer.alloc(count, ",")}]\n`, "// c\n", ": T = b;"],
+      ["ts", "class A {\nb(", "@a /* c */ { d }: T,\n", ") {}\n}"],
     ];
     const texts = shapes.map(([, before, unit, after]) => before + unit.repeat(count) + after);
     const ordinary =
@@ -8596,6 +9572,22 @@ try {
     expect(slowdown(odd, plain)).toBeLessThan(60);
   }, 120_000);
 
+  test.each<[string, (count: number) => string]>([
+    [
+      "comments before a key",
+      count => `$a: (${Buffer.alloc(5 * count, "/**/ ")}b: ${Buffer.alloc(6 * count, "(c d) ")});`,
+    ],
+    ["escaped quotes in a selector", count => `a/[b=\\"]${Buffer.alloc(6 * count, '\\" ')}{}`],
+  ])("%s take linear time", async (_, shape) => {
+    const text = shape(isDebug || isASAN ? 8_000 : 40_000);
+    const ordinary = ".button {\n  $size: 12px;\n  &:hover {\n    color: darken($color, 10%);\n  }\n}\n\n";
+    const run = (text: string) => format({ "a.scss": text }, ["--check"], { env: formatsAll });
+    const length = text.length - (text.length % ordinary.length);
+    const [odd, plain] = [await run(text), await run(Buffer.alloc(length, ordinary).toString())];
+    // 3.5 and 1.5 when all is well, 46 and 27 in quadratic time.
+    expect(slowdown(odd, plain)).toBeLessThan(12);
+  });
+
   // Inputs that some part of parsing or printing Markdown once rescanned for each repetition, or took a thousand times
   // too long for, and similar ones. Their CPU time is compared with that of the same number of bytes of prose, which
   // holds on a busy machine and in a debug build.
@@ -8619,6 +9611,7 @@ try {
         ..."# a\n,a\n=\n,---\n\n,```\na\n```\n\n,```js\na\n```\n\n,```\n,    a\n\n,$$\na\n$$\n\n".split(","),
         ...":::\n,:::a\n,:::a\nb\n:::\n\n,:-\n,a\n    - b\n,a\n    <!-- b -->\n,a\n    ```\n,a  \n    # b\n".split(","),
         ..."| a |\n| - |\n| b |\n\n,| - |\n,|\n,http://a.b ,www.a.b ,a@b.c ,a@,a  \n,a\\\n".split(","),
+        ..."中\n    - a\n,中\n    - a\n\n,*a*_b ,*a*_b\n\n".split(","),
         ..."中文 a\n,a,\ta\n,\n, , ,😀 ".split(","),
       ];
       const each = (line: (index: number) => string) =>
@@ -9832,6 +10825,8 @@ try {
       ["meriyah", "const a = {b:1,  c:'two'}\n", 'const a = { b: 1, c: "two" };\n'],
       ["typescript", "const a:number=1\n", "const a: number = 1;\n"],
       ["babel-ts", "const a:number=1\n", "const a: number = 1;\n"],
+      ["typescript", "a<T>?.()\n", "(a<T>)?.();\n"],
+      ["babel-ts", "(a<T>)?.()\n", "a<T>?.();\n"],
       ["css", "a{color:red}\n", "a {\n  color: red;\n}\n"],
       ["scss", "$a:1;a{b{color:$a}}\n", "$a: 1;\na {\n  b {\n    color: $a;\n  }\n}\n"],
       ["less", "@a:1;a{.b();color:@a}\n", "@a: 1;\na {\n  .b();\n  color: @a;\n}\n"],
@@ -10061,6 +11056,8 @@ try {
         "x();\ninterface A<T> {\n  // c1\n}\ny();\n",
         "20",
       ],
+      // Between a property and its `;`, which is printed with the property.
+      [["--cursor-offset", "18"], "class A {\n  a = 1 ;\n  b\n}\n", "class A {\n  a = 1;\n  b;\n}\n", "18"],
       [
         ["--range-start", "10", "--range-end", "20"],
         "a  =  1;\nb  =  2;\nc  =  3;\n",
@@ -10971,6 +11968,15 @@ describe.concurrent("line breaks, byte order marks and encodings", () => {
       expect((await onStdin(name, text, ["--range-end", "7"])).printed).toBe(text);
     });
 
+    // Prettier 3.10.3 takes the range to start at the field of an extension, and says that's a syntax error.
+    test.each(["type B", "extend type B"])("GraphQL up to the end of the file, from inside %j", async head => {
+      const text = `type A   { a: A }\n${head}   { b: B }\ntype C   { c: C }`;
+      const range = ["--range-start", String(text.indexOf("b:")), "--range-end", String(text.indexOf("c:"))];
+      expect((await onStdin("a.graphql", text, range)).printed).toBe(
+        `type A   { a: A }\n${head} {\n  b: B\n}\ntype C {\n  c: C\n}`,
+      );
+    });
+
     test("--insert-pragma inserts nothing if only part of a style sheet is formatted", async () => {
       const result = await onStdin("a.css", "a{b:c}\r\nd{e:f}\r\n", ["--range-end", "14", "--insert-pragma"]);
       expect(result.printed).toBe("a{b:c}\nd{e:f}\n");
@@ -11021,6 +12027,53 @@ describe.concurrent("line breaks, byte order marks and encodings", () => {
         });
       },
     );
+  });
+
+  // Each row is the file, its text with the range between `«` and `»`, the output, and Prettier 3.10.3's output if that's
+  // a different program.
+  test.each<[string, string, string, string?]>([
+    ["a.ts", "// a\n«b  ();\nc  ();»\n", "// a\nb();\nc();\n"],
+    ["a.ts", "namespace  a «{»\n  var  b;\n}\n", "namespace a {\n  var b;\n}\n"],
+    ["a.js.flow", "declare module  a «{»\n  declare var  b: c;\n}\n", "declare module  a {\n  declare var b: c;\n}\n"],
+    [
+      "a.js.flow",
+      "«declare var  a: b;\ndeclare export var  c»: d;\ndeclare var  e: f;\n",
+      "declare var a: b;\ndeclare export var c: d;\ndeclare var  e: f;\n",
+    ],
+    ["a.cjs", "async function a() { «b  (); }\n(await)  (c);»\n", "async function a() {\n  b();\n}\n(await)(c);\n"],
+    [
+      "a.cjs",
+      "async function a() {\n  «function b() { (await)  (c); }»\n}\n",
+      "async function a() {\n  function b() {\n    (await)(c);\n  }\n}\n",
+    ],
+    [
+      "a.cjs",
+      "async function a() {\n  «await  [b, c];»\n}\n",
+      "async function a() {\n  await [b, c];\n}\n",
+      "async function a() {\n  (await)[(b, c)];\n}\n",
+    ],
+    [
+      "a.cjs",
+      "async function a() {\n  «b  (); <!-- c\n  d  ();»\n}\n",
+      "async function a() {\n  b(); <!-- c\n  d();\n}\n",
+    ],
+    [
+      "a.js",
+      'function  a() «{\n  "use strict";\n}»\n',
+      'function a() {\n  "use strict";\n}\n',
+      'function  a() {\n  ("use strict");\n}\n',
+    ],
+    [
+      "a.js",
+      'for (var  a = function () «{\n  "use strict";\n}»; ; );\n',
+      'for (\n  var a = function () {\n    "use strict";\n  };\n  ;\n);\n',
+      'for (var  a = function () {\n  ("use strict");\n}; ; );\n',
+    ],
+  ])("what a range in %s covers: %j", async (name, marked, printed) => {
+    const range = [`--range-start=${marked.indexOf("«")}`, `--range-end=${marked.indexOf("»") - 1}`];
+    const result = await format({}, [...range, `--stdin-filepath=${name}`], { stdin: marked.replace(/[«»]/g, "") });
+    expect(result.raw).toBe(printed);
+    expect(result.exitCode).toBe(0);
   });
 
   test("--insert-pragma in a file whose first \\r isn't followed by \\n", async () => {

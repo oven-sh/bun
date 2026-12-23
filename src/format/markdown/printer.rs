@@ -2,17 +2,17 @@
 
 use super::Parser;
 use super::ast::{Align, Checkbox, Kind, NONE, Node, NodeId, ReferenceType, Str, Tree};
-use super::parse::{Syntax, leaves_paragraph};
+use super::parse::{Syntax, are_read_alike, is_more_than, leaves_paragraph};
 use super::preprocess::{
     self, Token, TokenKind, is_indented_code, is_punctuation, is_punctuation_unit,
     ordered_item_info,
 };
-use super::strings::character_reference;
+use super::strings::{character_reference, named_reference_len};
 use crate::css::doc::{
     self, Alignment, Doc, Line, align_with_spaces, docs, fill, group, hardline, indent,
 };
 use crate::front_matter::Language;
-use crate::options::ProseWrap;
+use crate::options::{Flavor, LineEnding, ProseWrap};
 use crate::range::Edge;
 use crate::stack::Stack;
 use crate::text::{first_char, last_char};
@@ -43,11 +43,23 @@ pub(crate) struct Printer<'a, 'e> {
     pub(crate) indentation: usize,
     /// The current node is in a reference whose label is its text, which has to stay unchanged.
     pub(crate) is_in_label: bool,
+    /// `Taken`: a line break between Chinese or Japanese and anything else is a space.
+    pub(crate) care_of_line_breaks: Care,
+    /// `Taken`: `*` and `_` are printed as they are written.
+    pub(crate) care_of_markers: Care,
     /// For oxfmt: `first_list_of_run`'s cache, indexed by list.
     pub(crate) first_of_run: Vec<NodeId>,
     pub(crate) stack: Stack,
     /// Why a table cell couldn't be printed.
     pub(crate) failure: Option<FormatError>,
+}
+
+/// See `Printer::print_text_block`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Care {
+    NotNeeded,
+    MayBeNeeded,
+    Taken,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -154,51 +166,40 @@ enum Destination {
     Inline,
 }
 
-/// oxfmt's `print_url`, which matches Prettier after 3.9: a backslash that would escape something is doubled, an `&`
-/// that would start a character reference is escaped, and between `<` and `>` those two characters are escaped.
-fn oxfmt_url(url: &[u8], destination: Destination) -> Vec<u8> {
-    let is_balanced = || {
-        let mut depth = 0i32;
-        for &byte in url {
-            match byte {
-                b'(' => depth += 1,
-                b')' => depth -= 1,
-                _ => {}
-            }
-            if !(0..=3).contains(&depth) {
-                return false;
-            }
+/// True if the parentheses in `url` are balanced and at most three levels deep.
+fn has_balanced_parentheses(url: &[u8]) -> bool {
+    let mut depth = 0i32;
+    for &byte in url {
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
         }
-        depth == 0
-    };
-    let needs_brackets = url
-        .iter()
-        .any(|byte| byte.is_ascii_control() || *byte == b' ')
-        || url.starts_with(b"<")
-        || match destination {
-            Destination::Inline => bun_core::strings::index_of_any(url, b"()").is_some(),
-            Destination::Definition => !is_balanced(),
-        };
-    let mut printed = Vec::with_capacity(url.len() + 2);
-    if needs_brackets {
-        printed.push(b'<');
-    }
-    for (index, &byte) in url.iter().enumerate() {
-        let is_escaped = match byte {
-            b'\\' => url.get(index + 1).is_none_or(u8::is_ascii_punctuation),
-            b'&' => character_reference(&url[index..], None).is_some(),
-            b'<' | b'>' => needs_brackets,
-            _ => false,
-        };
-        if is_escaped {
-            printed.push(b'\\');
+        if !(0..=3).contains(&depth) {
+            return false;
         }
-        printed.push(byte);
     }
-    if needs_brackets {
-        printed.push(b'>');
-    }
-    printed
+    depth == 0
+}
+
+/// `&foo;` in a URL or a title is `\&foo;` for Prettier. oxfmt only escapes what is a character reference.
+fn escapes_names_of_no_character(flavor: Flavor) -> bool {
+    !flavor.is_oxfmt()
+}
+
+/// Between Chinese or Japanese and anything else a line break is a space for oxfmt.
+fn ambiguity_takes_cj_on_both_sides(flavor: Flavor) -> bool {
+    flavor.is_oxfmt()
+}
+
+/// oxfmt prints `a␣␣↵+↵。` as `a␣␣↵␣␣␣␣+ 。`.
+fn indents_markup_behind_hard_break(flavor: Flavor) -> bool {
+    flavor.is_oxfmt()
+}
+
+/// Behind front matter `---` is a rule, and Prettier prints it so. oxfmt prints `***` there too.
+fn rule_behind_front_matter_has_asterisks(flavor: Flavor) -> bool {
+    flavor.is_oxfmt()
 }
 
 /// oxfmt's `has_line_ranges`: true if the text after a code block's language refers to lines by number: `{1,3-5}`.
@@ -346,7 +347,6 @@ impl<'a> FillParts<'a> {
 enum Whitespace {
     Text(&'static str),
     Line,
-    Softline,
     Hardline,
 }
 
@@ -547,12 +547,18 @@ impl<'a> Printer<'a, '_> {
         is_first_alternate ^ !index.is_multiple_of(2)
     }
 
-    /// True if there's a hard line break in `id`.
-    fn has_hard_break(&self, id: NodeId) -> bool {
+    /// True if there's a hard or an ambiguous line break in `id`.
+    fn keeps_line_break(&self, id: NodeId) -> bool {
         let mut next = self.node(id).map_or(NONE, |it| it.first_child);
         while let Some(node) = self.node(next) {
             if node.kind == Kind::Break {
                 return true;
+            }
+            if node.kind == Kind::Sentence && node.number != preprocess::PLAIN {
+                let tokens = self.tokens(node);
+                if (0..tokens.len()).any(|index| self.is_line_break_ambiguous(tokens, index)) {
+                    return true;
+                }
             }
             next = node.first_child;
             let mut at = node;
@@ -568,6 +574,23 @@ impl<'a> Printer<'a, '_> {
             }
         }
         false
+    }
+
+    /// Prettier's `shouldInlineFootnote`
+    fn is_inline_footnote(&self, node: &Node) -> bool {
+        let only_paragraph = self.node(node.first_child).filter(|child| {
+            node.kind == Kind::FootnoteDefinition
+                && child.kind == Kind::Paragraph
+                && node.first_child == node.last_child
+        });
+        only_paragraph.is_some_and(|paragraph| match self.options.prose_wrap {
+            ProseWrap::Never if self.options.flavor.is_oxfmt() => {
+                !self.keeps_line_break(node.first_child)
+            }
+            ProseWrap::Never => true,
+            ProseWrap::Preserve => self.start_line(paragraph) == self.end_line(paragraph),
+            ProseWrap::Always => false,
+        })
     }
 
     /// Prettier's `isLooseListItem`
@@ -659,9 +682,7 @@ impl<'a> Printer<'a, '_> {
             || (node.kind == Kind::List
                 && parent.kind == Kind::ListItem
                 && (matches!(previous.kind, Kind::Code | Kind::Paragraph)
-                    || (previous.kind == Kind::Html
-                        && previous.number == 0
-                        && self.options.flavor.is_oxfmt()))
+                    || (previous.kind == Kind::Html && self.parser == Parser::Markdown))
                 && self.end_line(previous) + 1 < self.start_line(node))
         {
             return true;
@@ -796,7 +817,66 @@ impl<'a> Printer<'a, '_> {
         if let Some(embedded) = self.print_embedded(id, node) {
             return embedded;
         }
-        self.print_mdast(id, node)
+        match node.kind {
+            Kind::Paragraph | Kind::Heading | Kind::TableCell => self.print_text_block(id, node),
+            _ => self.print_mdast(id, node),
+        }
+    }
+
+    /// Prints `node` like Prettier, and again with more care if that has changed what it means.
+    fn print_text_block(&mut self, id: NodeId, node: &'a Node) -> Doc<'a> {
+        let mut doc = self.print_mdast(id, node);
+        // Prettier turns `中↵␣␣␣␣- a` into a list, and `_↵_↵_↵中` into a rule if it joins lines.
+        if self.care_of_line_breaks == Care::MayBeNeeded && self.falls_apart(node, &doc) {
+            self.care_of_line_breaks = Care::Taken;
+            doc = self.print_mdast(id, node);
+        }
+        // Prettier prints `**a*_b` as `*_a__b`, which has no emphasis.
+        if self.care_of_markers == Care::MayBeNeeded {
+            self.care_of_markers = Care::Taken;
+            let as_written = self.print_mdast(id, node);
+            let [preferred, written] =
+                [&doc, &as_written].map(|doc| self.text_of(doc, u32::MAX as usize));
+            if !are_read_alike(&preferred, &written, self.syntax_of_two_lines()) {
+                doc = as_written;
+            }
+        }
+        (self.care_of_line_breaks, self.care_of_markers) = (Care::NotNeeded, Care::NotNeeded);
+        doc
+    }
+
+    fn text_of(&self, doc: &Doc<'a>, width: usize) -> Vec<u8> {
+        let (mut elements, mut text) = (doc::Elements::default(), Vec::new());
+        elements.document(doc);
+        let mut printer = doc::Printer::new(self.options, b"", &mut text);
+        printer.width = width;
+        (printer.new_line, printer.literal_new_line) = (LineEnding::Lf, LineEnding::Lf);
+        printer.print(&elements, 0, 0);
+        text
+    }
+
+    /// True if `doc` isn't parsed as one node like `node`.
+    fn falls_apart(&self, node: &Node, doc: &Doc<'a>) -> bool {
+        let lacks_indentation = (self.node(node.parent))
+            .is_some_and(|it| self.is_inline_footnote(it) || self.is_html_out_of_line(it));
+        let width = (self.options.line_width.value() as usize).saturating_sub(self.indentation);
+        // Since MDX 2 a table can interrupt a paragraph.
+        let (gfm, math) = (true, false);
+        let syntaxes = [self.syntax_of_two_lines(), Syntax::CommonMark { gfm, math }];
+        // The indentation of a template isn't known yet.
+        let widths = [Some(width), self.is_in_template.then_some(0)];
+        widths.into_iter().flatten().any(|width| {
+            let text = self.text_of(doc, width);
+            syntaxes.into_iter().any(|syntax| {
+                is_more_than(&[node.kind], &text, syntax)
+                    || (lacks_indentation
+                        && is_more_than(
+                            &[Kind::FootnoteDefinition, node.kind],
+                            &[b"[^a]: ", &text[..]].concat(),
+                            syntax,
+                        ))
+            })
+        })
     }
 
     /// Prettier's `printPrettierIgnored`
@@ -827,65 +907,6 @@ impl<'a> Printer<'a, '_> {
         })
     }
 
-    /// Prettier's `isInSentenceWithCJSpaces`
-    fn uses_cj_spaces(tokens: &[Token]) -> bool {
-        let (mut with_space, mut without) = (0, 0);
-        for (index, token) in tokens.iter().enumerate().skip(1) {
-            let Some(next) = tokens.get(index + 1) else {
-                break;
-            };
-            let is_between = matches!(
-                (tokens[index - 1].kind, next.kind),
-                (TokenKind::CjLetter, TokenKind::NonCjk) | (TokenKind::NonCjk, TokenKind::CjLetter)
-            );
-            match token.kind {
-                TokenKind::Space if is_between => with_space += 1,
-                TokenKind::NoSpace if is_between => without += 1,
-                _ => {}
-            }
-        }
-        with_space > without
-    }
-
-    /// Prettier's `lineBreakCanBeConvertedToSpace`
-    fn line_break_can_be_space(&self, tokens: &[Token], index: usize) -> bool {
-        let (Some(previous), Some(next)) = (
-            index.checked_sub(1).and_then(|it| tokens.get(it)),
-            tokens.get(index + 1),
-        ) else {
-            return true;
-        };
-        let is_non_cjk_or_korean =
-            |kind: TokenKind| matches!(kind, TokenKind::NonCjk | TokenKind::KLetter);
-        match (previous.kind, next.kind) {
-            (a, b) if is_non_cjk_or_korean(a) && is_non_cjk_or_korean(b) => return true,
-            (TokenKind::KLetter, TokenKind::CjLetter)
-            | (TokenKind::CjLetter, TokenKind::KLetter) => return true,
-            (TokenKind::CjkPunctuation, _)
-            | (_, TokenKind::CjkPunctuation)
-            | (TokenKind::CjLetter, TokenKind::CjLetter) => {
-                return false;
-            }
-            _ => {}
-        }
-        // Between Chinese or Japanese and something else.
-        if self
-            .str(next.value)
-            .first()
-            .is_some_and(u8::is_ascii_punctuation)
-            || self
-                .str(previous.value)
-                .last()
-                .is_some_and(u8::is_ascii_punctuation)
-        {
-            return true;
-        }
-        if previous.has_trailing_punctuation || next.has_leading_punctuation {
-            return false;
-        }
-        Self::uses_cj_spaces(tokens)
-    }
-
     /// Prettier's `isBreakable`, except for the part that doesn't depend on the whitespace.
     fn is_breakable(tokens: &[Token], index: usize) -> bool {
         let (Some(previous), Some(next)) = (
@@ -894,9 +915,6 @@ impl<'a> Printer<'a, '_> {
         ) else {
             return true;
         };
-        if tokens[index].kind == TokenKind::NoSpace {
-            return false;
-        }
         if matches!(
             (previous.kind, next.kind),
             (TokenKind::KLetter, TokenKind::CjLetter) | (TokenKind::CjLetter, TokenKind::KLetter)
@@ -906,33 +924,45 @@ impl<'a> Printer<'a, '_> {
         !previous.is_cj() && !next.is_cj()
     }
 
-    /// Prettier's `printWhitespace`. `can_break` means lines are wrapped and this isn't on a single line.
+    /// Prettier's `isLineBreakAmbiguous`: `tokens[index]` is a line break that some browsers drop and others turn into
+    /// a space.
+    fn is_line_break_ambiguous(&self, tokens: &[Token], index: usize) -> bool {
+        if !tokens
+            .get(index)
+            .is_some_and(|it| it.kind == TokenKind::Newline)
+        {
+            return false;
+        }
+        let previous = index.checked_sub(1).and_then(|it| tokens.get(it));
+        let next = tokens.get(index + 1);
+        let is_cj = |token: Option<&Token>| token.is_some_and(Token::is_cj);
+        if ambiguity_takes_cj_on_both_sides(self.options.flavor) {
+            return is_cj(previous) && is_cj(next);
+        }
+        (is_cj(previous) || is_cj(next))
+            && !matches!(
+                (previous.map(|it| it.kind), next.map(|it| it.kind)),
+                (Some(TokenKind::KLetter), Some(TokenKind::CjLetter))
+                    | (Some(TokenKind::CjLetter), Some(TokenKind::KLetter))
+            )
+    }
+
+    /// Prettier's `printWhitespace`, for whitespace that isn't an ambiguous line break. `can_break` means lines are
+    /// wrapped and this isn't on a single line.
     fn print_whitespace(
-        &self,
         tokens: &[Token],
         index: usize,
         prose_wrap: ProseWrap,
         is_link: bool,
         can_break: bool,
     ) -> Whitespace {
-        let kind = tokens[index].kind;
-        if prose_wrap == ProseWrap::Preserve && kind == TokenKind::Newline {
-            return Whitespace::Hardline;
-        }
-        let can_be_space = kind == TokenKind::Space
-            || (kind == TokenKind::Newline
-                && (is_link || self.line_break_can_be_space(tokens, index)));
-        let is_breakable = prose_wrap == ProseWrap::Always
-            && can_break
-            && match is_link {
-                true => kind != TokenKind::NoSpace,
-                false => Self::is_breakable(tokens, index),
-            };
-        match (is_breakable, can_be_space) {
-            (true, true) => Whitespace::Line,
-            (true, false) => Whitespace::Softline,
-            (false, true) => Whitespace::Text(" "),
-            (false, false) => Whitespace::Text(""),
+        let can_break = can_break && prose_wrap == ProseWrap::Always;
+        match tokens[index].kind {
+            TokenKind::NoSpace => Whitespace::Text(""),
+            TokenKind::Newline if prose_wrap == ProseWrap::Preserve => Whitespace::Hardline,
+            TokenKind::Newline if can_break => Whitespace::Line,
+            _ if can_break && (is_link || Self::is_breakable(tokens, index)) => Whitespace::Line,
+            _ => Whitespace::Text(" "),
         }
     }
 
@@ -952,7 +982,6 @@ impl<'a> Printer<'a, '_> {
         match *whitespace {
             Whitespace::Text(text) => parts.content(Doc::from(text)),
             Whitespace::Line => parts.separator(Doc::LINE),
-            Whitespace::Softline => parts.separator(Doc::SOFTLINE),
             Whitespace::Hardline => parts.hardline(),
         }
     }
@@ -1035,6 +1064,14 @@ impl<'a> Printer<'a, '_> {
         parts.finish()
     }
 
+    fn syntax_of_two_lines(&self) -> Syntax {
+        match (self.parser, self.options.flavor.is_oxfmt()) {
+            (Parser::Mdx, _) => Syntax::Mdx,
+            (Parser::Markdown, true) => Syntax::TwoLines,
+            (Parser::Markdown, false) => Syntax::MarkdownTwoLines,
+        }
+    }
+
     /// True if `tokens[index]`, or the HTML after `sentence` when `index` is past the end, would stop being part of the
     /// paragraph if wrapping put it at the start of a line. Prettier breaks the line there anyway. A `=` before a long
     /// URL then ends up alone on its line, which turns the lines above it into a heading. A fence turns everything
@@ -1052,11 +1089,7 @@ impl<'a> Printer<'a, '_> {
             [first @ (b'=' | b'-' | b'_' | b'*'), rest @ ..] => rest.iter().all(|it| it == first),
             _ => false,
         };
-        let syntax = match (self.parser, self.options.flavor.is_oxfmt()) {
-            (Parser::Mdx, _) => Syntax::Mdx,
-            (Parser::Markdown, true) => Syntax::TwoLines,
-            (Parser::Markdown, false) => Syntax::MarkdownTwoLines,
-        };
+        let syntax = self.syntax_of_two_lines();
         if !is_candidate || !leaves_paragraph(None, word, syntax) {
             return false;
         }
@@ -1093,34 +1126,75 @@ impl<'a> Printer<'a, '_> {
         let paragraph = self.find_ancestor(id, |it| it.kind == Kind::Paragraph);
         let item = paragraph.and_then(|it| self.node(self.node(it)?.parent));
         !self.options.flavor.is_oxfmt()
-            && item.is_some_and(|it| it.checkbox.is_some() && Some(it.first_child) == paragraph)
+            && item.is_some_and(|it| {
+                it.checkbox.is_some()
+                    && Some(it.first_child) == paragraph
+                    && !self.is_html_out_of_line(it)
+            })
+    }
+
+    /// True if a literal `*` or `_` in `sentence` touches an emphasis, or starts or ends a word in one.
+    fn has_marker_near_emphasis(&self, id: NodeId, sentence: &Node) -> bool {
+        let has_marker = |text: &[u8]| matches!(text, [b'*' | b'_', ..] | [.., b'*' | b'_']);
+        let is_emphasis = |it: &Node| matches!(it.kind, Kind::Emphasis | Kind::Strong);
+        let (siblings, tokens) = ([sentence.previous, sentence.next], self.tokens(sentence));
+        // In MDX they're always escaped.
+        self.parser == Parser::Markdown
+            && ((has_marker(self.source(sentence))
+                && (siblings.iter()).any(|it| self.node(*it).is_some_and(is_emphasis)))
+                || (!tokens.is_empty()
+                    && self.has_ancestor(id, is_emphasis)
+                    && tokens.iter().any(|it| has_marker(self.str(it.value)))))
     }
 
     /// Prettier's `printSentence`
     fn print_sentence(&mut self, id: NodeId, node: &Node) -> Doc<'a> {
+        if self.care_of_markers == Care::NotNeeded && self.has_marker_near_emphasis(id, node) {
+            self.care_of_markers = Care::MayBeNeeded;
+        }
         if node.number == preprocess::PLAIN {
             return self.print_plain_sentence(node);
         }
         let tokens = self.tokens(node);
         let can_break = self.options.prose_wrap == ProseWrap::Always && !self.is_on_single_line(id);
-        let emphasis =
-            self.find_ancestor(id, |it| matches!(it.kind, Kind::Emphasis | Kind::Strong));
-        let is_newline =
-            |token: Option<&Token>| token.is_some_and(|it| it.kind == TokenKind::Newline);
+        let emphasis = self
+            .find_ancestor(id, |it| matches!(it.kind, Kind::Emphasis | Kind::Strong))
+            .filter(|_| self.care_of_markers != Care::Taken);
+        let takes_care = self.care_of_line_breaks == Care::Taken;
         let mut parts = FillParts::new(self.options.prose_wrap);
         for (index, token) in tokens.iter().enumerate() {
             if token.is_word() {
-                parts.content(self.print_word(node, tokens, index, emphasis));
+                let mut word = self.print_word(node, tokens, index, emphasis);
+                if takes_care
+                    && index == 0
+                    && self.kind(node.previous) == Some(Kind::Break)
+                    && let Doc::Text(text) = &mut word
+                    && (Self::may_start_block(text) || text.starts_with(b"<"))
+                {
+                    let digits = text.iter().take_while(|it| it.is_ascii_digit()).count();
+                    match indents_markup_behind_hard_break(self.options.flavor) {
+                        true => parts.content(spaces(4)),
+                        false => text.to_mut().insert(digits, b'\\'),
+                    }
+                }
+                parts.content(word);
                 continue;
             }
-            let next = tokens.get(index + 1);
-            let after_next = tokens.get(index + 2);
-            let is_next_fake_setext_line = token.kind == TokenKind::Newline
-                && next.is_some_and(|it| self.str(it.value) == b"-")
-                && (after_next.is_none() || is_newline(after_next));
-            let joins = (next.is_some_and(|it| Self::may_start_block(self.str(it.value)))
-                && !after_next.is_some_and(|it| it.kind == TokenKind::NoSpace)
-                && !(self.options.prose_wrap == ProseWrap::Preserve && is_next_fake_setext_line))
+            let prevents_break = self.should_prevent_break(tokens, index);
+            let is_cj = |at: usize| tokens.get(at).is_some_and(Token::is_cj);
+            let is_in_doubt = token.kind == TokenKind::Newline
+                && is_cj(index.wrapping_sub(1)) != is_cj(index + 1)
+                && (prevents_break || self.options.prose_wrap == ProseWrap::Always);
+            if is_in_doubt && !takes_care && !self.can_start_lines_with_markup(id) {
+                self.care_of_line_breaks = Care::MayBeNeeded;
+            }
+            let is_space = is_in_doubt && takes_care;
+            if !is_space && self.is_line_break_ambiguous(tokens, index) {
+                parts.hardline();
+                continue;
+            }
+            let joins = prevents_break
+                || (is_space && !Self::is_breakable(tokens, index))
                 || (can_break
                     && !self.can_start_lines_with_markup(id)
                     && self.must_not_start_line(node, tokens, index + 1));
@@ -1131,10 +1205,26 @@ impl<'a> Printer<'a, '_> {
             };
             Self::add_whitespace(
                 &mut parts,
-                &self.print_whitespace(tokens, index, prose_wrap, false, can_break),
+                &Self::print_whitespace(tokens, index, prose_wrap, false, can_break),
             );
         }
         parts.finish()
+    }
+
+    /// Prettier's `shouldPreventBreak`
+    fn should_prevent_break(&self, tokens: &[Token], index: usize) -> bool {
+        let after_next = tokens.get(index + 2).map(|it| it.kind);
+        let Some(next) = tokens.get(index + 1).map(|it| self.str(it.value)) else {
+            return self.options.prose_wrap == ProseWrap::Never;
+        };
+        let is_next_fake_setext_line = tokens[index].kind == TokenKind::Newline
+            && next == b"-"
+            && matches!(after_next, None | Some(TokenKind::Newline));
+        match self.options.prose_wrap {
+            ProseWrap::Never => true,
+            ProseWrap::Preserve if is_next_fake_setext_line => false,
+            _ => Self::may_start_block(next) && after_next != Some(TokenKind::NoSpace),
+        }
     }
 
     /// Prettier's `printWord`. `emphasis` is the emphasis or strong emphasis that contains it.
@@ -1304,7 +1394,7 @@ impl<'a> Printer<'a, '_> {
                 true => parts.content(Doc::from(self.str(token.value))),
                 false => Self::add_whitespace(
                     &mut parts,
-                    &self.print_whitespace(
+                    &Self::print_whitespace(
                         &tokens,
                         index,
                         self.options.prose_wrap,
@@ -1357,30 +1447,55 @@ impl<'a> Printer<'a, '_> {
 
     // ───────────────────────────── strings ─────────────────────────────
 
-    /// Prettier's `printUrl`.
+    /// Prettier's `characterReferenceRegex`, at the start of `text`.
+    fn starts_with_character_reference(&self, text: &[u8]) -> bool {
+        character_reference(text, None).is_some()
+            || (escapes_names_of_no_character(self.options.flavor)
+                && named_reference_len(text).is_some())
+    }
+
+    /// Prettier's `printUrl`
     fn print_url(&self, url: &'a [u8], destination: Destination) -> Doc<'a> {
         if url.is_empty() && self.parser == Parser::Markdown {
             return Doc::from("<>");
         }
-        if self.options.flavor.is_oxfmt() {
-            return Doc::from(oxfmt_url(url, destination));
-        }
-        let is_dangerous = bun_core::strings::contains_char(url, b' ')
-            || (destination == Destination::Inline && bun_core::strings::contains_char(url, b')'));
-        if !is_dangerous {
+        let needs_brackets = url
+            .iter()
+            .any(|byte| byte.is_ascii_control() || *byte == b' ')
+            || url.starts_with(b"<")
+            || match destination {
+                Destination::Inline => bun_core::strings::index_of_any(url, b"()").is_some(),
+                Destination::Definition => !has_balanced_parentheses(url),
+            };
+        if !needs_brackets && bun_core::strings::index_of_any(url, b"\\&").is_none() {
             return Doc::from(url);
         }
-        let mut encoded = Vec::with_capacity(url.len() + 2);
-        encoded.push(b'<');
-        for &byte in url {
+        let mut printed = Vec::with_capacity(url.len() + 2);
+        if needs_brackets {
+            printed.push(b'<');
+        }
+        for (index, &byte) in url.iter().enumerate() {
+            let is_escaped = match byte {
+                b'\\' => (url.get(index + 1))
+                    .is_none_or(|it| it.is_ascii_punctuation() || matches!(it, b'\n' | b'\r')),
+                b'&' => self.starts_with_character_reference(&url[index..]),
+                b'<' | b'>' => needs_brackets,
+                _ => false,
+            };
+            if is_escaped {
+                printed.push(b'\\');
+            }
+            // Prettier prints the line break itself, which ends the link.
             match byte {
-                b'<' => encoded.extend_from_slice(b"%3C"),
-                b'>' => encoded.extend_from_slice(b"%3E"),
-                _ => encoded.push(byte),
+                b'\n' => printed.extend_from_slice(b"&#10;"),
+                b'\r' => printed.extend_from_slice(b"&#13;"),
+                _ => printed.push(byte),
             }
         }
-        encoded.push(b'>');
-        Doc::from(encoded)
+        if needs_brackets {
+            printed.push(b'>');
+        }
+        Doc::from(printed)
     }
 
     /// Prettier's `printTitle`
@@ -1409,69 +1524,42 @@ impl<'a> Printer<'a, '_> {
         if has_space {
             printed.push(b' ');
         }
-        if self.options.flavor.is_oxfmt() {
-            let is_in_parentheses = has(b'"') && has(b'\'') && !has(b'(') && !has(b')');
-            let (preferred, alternate) = match self.options.quote_style.is_double() {
-                true => (b'"', b'\''),
-                false => (b'\'', b'"'),
-            };
-            let count = |quote: u8| bun_core::strings::count_char(title, quote);
-            let (open, close) = match count(preferred) > count(alternate) {
-                _ if is_in_parentheses => (b'(', b')'),
-                true => (alternate, alternate),
-                false => (preferred, preferred),
-            };
-            printed.push(open);
-            for (index, &byte) in title.iter().enumerate() {
-                let is_escaped = match byte {
-                    b'\\' => true,
-                    b'&' => character_reference(&title[index..], None).is_some(),
-                    _ => byte == open && !is_in_parentheses,
-                };
-                if is_escaped {
-                    printed.push(b'\\');
-                }
-                printed.push(byte);
-            }
-            printed.push(close);
-            // In a definition a title's lines are printed as is.
-            if !has_space || !has(b'\n') {
-                return Doc::from(printed);
-            }
-            let mut lines = Vec::new();
-            for (index, line) in bun_core::strings::split(&printed, b"\n").enumerate() {
-                if index > 0 {
-                    lines.push(verbatim_line());
-                }
-                lines.push(Doc::from(line.to_vec()));
-            }
-            return Doc::Array(lines);
-        }
-        if has(b'"') && has(b'\'') && !has(b')') {
-            printed.push(b'(');
-            printed.extend_from_slice(title);
-            printed.push(b')');
-            return Doc::from(printed);
-        }
+        let is_in_parentheses = has(b'"') && has(b'\'') && !has(b'(') && !has(b')');
         let (preferred, alternate) = match self.options.quote_style.is_double() {
             true => (b'"', b'\''),
             false => (b'\'', b'"'),
         };
         let count = |quote: u8| bun_core::strings::count_char(title, quote);
-        let quote = if count(preferred) > count(alternate) {
-            alternate
-        } else {
-            preferred
+        let (open, close) = match count(preferred) > count(alternate) {
+            _ if is_in_parentheses => (b'(', b')'),
+            true => (alternate, alternate),
+            false => (preferred, preferred),
         };
-        printed.push(quote);
-        for &byte in title {
-            if byte == b'\\' || byte == quote {
+        printed.push(open);
+        for (index, &byte) in title.iter().enumerate() {
+            let is_escaped = match byte {
+                b'\\' => true,
+                b'&' => self.starts_with_character_reference(&title[index..]),
+                _ => byte == open,
+            };
+            if is_escaped {
                 printed.push(b'\\');
             }
             printed.push(byte);
         }
-        printed.push(quote);
-        Doc::from(printed)
+        printed.push(close);
+        // oxfmt indents the lines of a title, except in a definition.
+        if !self.options.flavor.is_oxfmt() || !has_space || !has(b'\n') {
+            return Doc::from(printed);
+        }
+        let mut lines = Vec::new();
+        for (index, line) in bun_core::strings::split(&printed, b"\n").enumerate() {
+            if index > 0 {
+                lines.push(verbatim_line());
+            }
+            lines.push(Doc::from(line.to_vec()));
+        }
+        Doc::Array(lines)
     }
 
     /// Prettier's `printLinkReference`: `[label]`
@@ -1545,6 +1633,9 @@ impl<'a> Printer<'a, '_> {
     /// end of one that does. Prettier gives both the same marker: `*a*_b_` becomes `_a__b_`, which is one emphasis, and
     /// `**a**__b__` becomes `**a****b**`.
     fn keeps_marker(&self, mut node: &'a Node) -> bool {
+        if self.care_of_markers == Care::Taken {
+            return true;
+        }
         loop {
             let is_same_kind =
                 |id: NodeId| self.node(id).is_some_and(|other| other.kind == node.kind);
@@ -1768,13 +1859,13 @@ impl<'a> Printer<'a, '_> {
             Kind::ThematicBreak => {
                 let uses_asterisks = match self.find_ancestor(id, |it| it.kind == Kind::List) {
                     Some(list) => !self.uses_alternate_marker(list),
-                    // oxfmt: at the start of a document `---` would start front matter.
+                    // At the start of a document `---` would start front matter.
                     None => {
-                        self.options.flavor.is_oxfmt()
-                            && self.kind(node.parent) == Some(Kind::Root)
-                            && self
-                                .kind(node.previous)
-                                .is_none_or(|it| it == Kind::FrontMatter)
+                        self.kind(node.parent) == Some(Kind::Root)
+                            && self.kind(node.previous).is_none_or(|it| {
+                                it == Kind::FrontMatter
+                                    && rule_behind_front_matter_has_asterisks(self.options.flavor)
+                            })
                     }
                 };
                 Doc::from(if uses_asterisks { "***" } else { "---" })
@@ -1864,21 +1955,7 @@ impl<'a> Printer<'a, '_> {
                 Doc::Array(parts)
             }
             Kind::FootnoteDefinition => {
-                let only_paragraph = self.node(node.first_child).filter(|child| {
-                    child.kind == Kind::Paragraph && node.first_child == node.last_child
-                });
-                let is_inline =
-                    only_paragraph.is_some_and(|paragraph| match self.options.prose_wrap {
-                        ProseWrap::Never if self.options.flavor.is_oxfmt() => {
-                            !self.has_hard_break(node.first_child)
-                        }
-                        ProseWrap::Never => true,
-                        ProseWrap::Preserve => {
-                            self.start_line(paragraph) == self.end_line(paragraph)
-                        }
-                        ProseWrap::Always => false,
-                    });
-                let children = match is_inline {
+                let children = match self.is_inline_footnote(node) {
                     true => self.print_children(id),
                     false => {
                         let first = node.first_child;
@@ -2104,8 +2181,7 @@ impl<'a> Printer<'a, '_> {
         }
         let width = (self.options.line_width.value() as usize).saturating_sub(self.indentation);
         let code = self.str(node.value);
-        let is_oxfmt = self.options.flavor.is_oxfmt();
-        if is_oxfmt {
+        if self.options.flavor.is_oxfmt() {
             // Formatting would move the lines that the numbers refer to.
             if has_line_ranges(self.str(node.third)) {
                 return None;
@@ -2131,12 +2207,7 @@ impl<'a> Printer<'a, '_> {
         })?;
         let formatted = super::front_matter::trim_end_to_last_line(&formatted);
         let end = line_break_after(formatted);
-        // Prettier only measures the original code. Embedded Markdown that had `~~~` fences has backtick fences now.
-        let unit = self.fence_unit(node);
-        let run = match is_oxfmt {
-            true => max_continuous_count(formatted, unit),
-            false => max_continuous_count(formatted, unit).max(max_continuous_count(code, unit)),
-        };
+        let run = max_continuous_count(formatted, self.fence_unit(node));
         let is_verbatim = self.indentation == 0
             && !self.is_in_template
             && !self.options.is_in_markdown
@@ -2319,17 +2390,8 @@ impl<'a> Printer<'a, '_> {
             }
 
             let node = printer.node(item)?;
-            let (first, second) = (
-                printer.node(node.first_child),
-                printer.node(node.last_child),
-            );
-            let is_html_out_of_line = !printer.options.flavor.is_oxfmt()
-                && matches!((first, second), (Some(first), Some(second))
-                if first.next == node.last_child
-                    && second.kind == Kind::Html
-                    && printer.column(first.start) != printer.column(second.start));
             let len = prefix.len();
-            if is_html_out_of_line {
+            if printer.is_html_out_of_line(node) {
                 return Some(docs![prefix, printer.print_list_item(item, node, len)]);
             }
             let contents =
@@ -2337,6 +2399,17 @@ impl<'a> Printer<'a, '_> {
             let contents = printer.content_of_container(contents);
             Some(docs![prefix, align_with_spaces(len as u32, contents)])
         })
+    }
+
+    /// True if Prettier doesn't indent the lines of `item`.
+    fn is_html_out_of_line(&self, item: &Node) -> bool {
+        let (first, second) = (self.node(item.first_child), self.node(item.last_child));
+        !self.options.flavor.is_oxfmt()
+            && item.kind == Kind::ListItem
+            && matches!((first, second), (Some(first), Some(second))
+            if first.next == item.last_child
+                && second.kind == Kind::Html
+                && self.column(first.start) != self.column(second.start))
     }
 
     /// oxfmt: see `verbatim_line`.
@@ -2395,12 +2468,18 @@ impl<'a> Printer<'a, '_> {
         let align_of = |column: usize| aligns.get(column).copied().unwrap_or(Align::None);
         let mut widths: Vec<usize> = Vec::new();
         let mut rows: Vec<Vec<(Vec<u8>, usize)>> = Vec::new();
+        // A line break in a cell's text is converted when the table is printed.
+        let cell_options = FormatOptions {
+            line_ending: LineEnding::Lf,
+            is_in_markdown: false,
+            ..self.options.clone()
+        };
         for row in self.tree.children(id) {
             let mut cells = Vec::new();
             for (column, cell) in self.tree.children(row).enumerate() {
                 let mut text = Vec::new();
                 let doc = self.print(cell);
-                if let Err(failure) = doc::print(doc, self.options, b"\n", &mut text) {
+                if let Err(failure) = doc::print(doc, &cell_options, b"", &mut text) {
                     self.failure = Some(failure);
                 }
                 let width = crate::ir::width::string_width_as(&text, self.options.flavor) as usize;

@@ -1,37 +1,33 @@
 ------------------
 { printWidth: 80 }
 ------------------
-x = class extends (
-  a
+x = class
+  extends a
     // prettier-ignore
-    .b
-) {};
+    .b {};
 
 class A
   extends c
   // prettier-ignore
   ?.[d] {}
 
-y = class extends (
-  a.b // prettier-ignore
-) {};
+y = class
+  extends a.b {}; // prettier-ignore
 
 -------------------
 { printWidth: 100 }
 -------------------
-x = class extends (
-  a
+x = class
+  extends a
     // prettier-ignore
-    .b
-) {};
+    .b {};
 
 class A
   extends c
   // prettier-ignore
   ?.[d] {}
 
-y = class extends (
-  a.b // prettier-ignore
-) {};
+y = class
+  extends a.b {}; // prettier-ignore
 
 ===================== End =====================

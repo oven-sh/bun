@@ -6,7 +6,7 @@ use crate::js::comments::OwnedComments;
 use crate::js::format::{identifier, name_without_comments};
 use crate::js::parentheses::expression::expression_needs_parentheses;
 use crate::js::trivia::comments_stay_between_head_and_body;
-use crate::js::utils::expression::{ExpressionLeftSide, LeftSideKind};
+use crate::js::utils::expression::{left_edge, naked_left_side};
 use crate::js::utils::format_node_without_trailing_comments::FormatNodeWithoutTrailingComments;
 use crate::js::utils::statement_body::{
     FormatStatementBody, TrailingComments, write_comments_before_keyword,
@@ -15,6 +15,7 @@ use crate::js::utils::statement_body::{
 use crate::js::utils::typecast::{comments_of_expression, has_comments, is_cast_target};
 use crate::prelude::*;
 use crate::{format_args, write};
+use bun_core::strings::contains_char;
 
 /// `;`, which is only printed where a statement is required: Prettier's `isMeaningfulEmptyStatement`.
 #[inline(never)]
@@ -52,11 +53,7 @@ fn can_follow_a_statement(statement: Stmt<'_>) -> bool {
 /// Without semicolons, true if a `(` printed before `e`, which [`expression_statement_needs_semicolon`] doesn't know
 /// about, needs a `;` before it because `e` starts a statement. Prettier doesn't print one.
 pub(crate) fn parenthesis_before_needs_semicolon<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
-    let in_html = f.options().in_html;
-    if !f.options().semicolons.is_as_needed()
-        || in_html.place == HtmlPlace::EventHandler
-        || in_html.root == HtmlRoot::VueEventBinding
-    {
+    if !f.options().semicolons.is_as_needed() {
         return false;
     }
     let mut top = e;
@@ -64,14 +61,10 @@ pub(crate) fn parenthesis_before_needs_semicolon<'a>(e: Expr<'a>, f: &Formatter<
         match top.parent() {
             // The outer conditional prints its own `(` before this one.
             Node::Expr(parent) if matches!(parent.kind(), ExprKind::Cond { .. }) => return false,
-            Node::Expr(parent)
-                if (ExpressionLeftSide::from(parent).left()).is_some_and(|it| it.expr == top) =>
-            {
-                top = parent;
-            }
+            Node::Expr(parent) if naked_left_side(parent) == Some(top) => top = parent,
             Node::Stmt(statement) => {
-                return matches!(statement.kind(), StmtKind::Expr(it) if it == top)
-                    && can_follow_a_statement(statement)
+                return matches!(top.ast_parent(), AstNodes::ExpressionStatement(_))
+                    && is_eligible_for_leading_semicolon(statement, top, f)
                     && !expression_statement_needs_semicolon(statement, top, f);
             }
             _ => return false,
@@ -96,8 +89,7 @@ pub(crate) fn expression_statement_needs_semicolon<'a>(
         _ => {}
     }
 
-    ExpressionLeftSide::from(expression).iter().any(|current| {
-        let e = current.expr;
+    left_edge(expression).any(|e| {
         // `/** @type {T} */ (a).b` keeps its parentheses.
         if f.comments().has_type_cast_comments()
             && e.is_parenthesized()
@@ -105,15 +97,6 @@ pub(crate) fn expression_statement_needs_semicolon<'a>(
                 .any(|parentheses| f.comments().is_cast_parenthesis(parentheses.start))
         {
             return true;
-        }
-        if current.kind == LeftSideKind::AssignmentTarget {
-            return matches!(
-                e.kind(),
-                ExprKind::Array(_)
-                    | ExprKind::As { .. }
-                    | ExprKind::AsConst(_)
-                    | ExprKind::Satisfies { .. }
-            );
         }
         expression_needs_parentheses(e, f)
             || match e.kind() {
@@ -129,25 +112,57 @@ pub(crate) fn expression_statement_needs_semicolon<'a>(
     })
 }
 
-/// Like [`expression_statement_needs_semicolon`], for a statement that is copied verbatim from the source starting at
-/// `start`. The copied text can start with a parenthesis that the printer would have dropped. Prettier's output for
-/// `a = b⏎// prettier-ignore⏎(c).d()` calls `b`.
+/// Prettier's `isEligibleForLeadingSemicolon`, without semicolons.
+fn is_eligible_for_leading_semicolon<'a>(
+    statement: Stmt<'a>,
+    expression: Expr<'a>,
+    f: &Formatter<'a>,
+) -> bool {
+    can_follow_a_statement(statement)
+        && !is_single_jsx_statement_in_markdown(statement, expression, f)
+        && end_of_expression_statement(statement, expression, f) == StatementEnd::Usual
+}
+
+const ASI_HAZARD_START_CHARACTERS: &[u8] = b"[(`+-/<:";
+
+/// oxfmt guards an ignored statement as if it were formatted, so it prints `;a => b` and `++a`. Prettier prints `a => b`
+/// and `;++a`.
+fn ignored_statement_is_guarded_as_if_formatted(f: &Formatter<'_>) -> bool {
+    f.options().flavor.is_oxfmt()
+}
+
+/// Prettier's `shouldIgnoredExpressionStatementPrintLeadingSemicolon`, without semicolons. The copied text can start
+/// with a parenthesis that the printer would have dropped, so its first character decides.
 pub(crate) fn ignored_statement_needs_semicolon<'a>(
     statement: Stmt<'a>,
-    start: u32,
     f: &Formatter<'a>,
 ) -> bool {
     let StmtKind::Expr(expression) = statement.kind() else {
         return false;
     };
-    expression_statement_needs_semicolon(statement, expression, f)
-        || (f.source_text().byte_at(start) == Some(b'(') && can_follow_a_statement(statement))
+    let first = f.source_text().byte_at(statement.span().start);
+    let is_hazard = match ignored_statement_is_guarded_as_if_formatted(f) {
+        true => {
+            first == Some(b'(') || expression_statement_needs_semicolon(statement, expression, f)
+        }
+        false => first.is_some_and(|it| contains_char(ASI_HAZARD_START_CHARACTERS, it)),
+    };
+    is_hazard && is_eligible_for_leading_semicolon(statement, expression, f)
 }
 
-/// True if the last comment before the token at `position` looks like a type cast, with or without a `(` after it.
-pub(crate) fn follows_type_cast_comment(position: u32, f: &Formatter<'_>) -> bool {
-    (f.comments().comments_directly_before(position).last())
-        .is_some_and(|comment| comment.looks_like_type_cast())
+/// Vue's `@click="a;"` only reads `a`. Without semicolons Prettier drops the `;` if it's ignored, and Vue calls `a`.
+pub(crate) fn ignored_statement_keeps_semicolon<'a>(
+    statement: Stmt<'a>,
+    f: &Formatter<'a>,
+) -> bool {
+    matches!(statement.kind(), StmtKind::Expr(e)
+        if end_of_expression_statement(statement, e, f) == StatementEnd::Semicolon)
+}
+
+/// True if the last leading comment of `statement` looks like a type cast, with or without a `(` after it.
+pub(crate) fn follows_type_cast_comment<'a>(statement: Stmt<'a>, f: &Formatter<'a>) -> bool {
+    let leading = f.comments().of_node(statement.as_ast_nodes()).leading;
+    (leading.last()).is_some_and(|comment| comment.looks_like_type_cast())
 }
 
 /// Prettier's `isSingleJsxExpressionStatementInMarkdown`: a Markdown code block that contains only JSX.
@@ -219,7 +234,7 @@ pub(crate) fn write_expression_statement<'a>(
     if f.options().semicolons.is_as_needed()
         && end == StatementEnd::Usual
         && expression_statement_needs_semicolon(statement, expression, f)
-        && !follows_type_cast_comment(statement.span().start, f)
+        && !follows_type_cast_comment(statement, f)
     {
         write!(f, ";");
     }
@@ -290,18 +305,10 @@ fn is_negated_logical_expression(test: Expr<'_>) -> bool {
     matches!(argument.kind(), ExprKind::Binary { op, .. } if op.is_logical())
 }
 
-/// Prettier 3.9 prints `if (!(` on one line. oxfmt follows 3.8, which breaks after `if (`.
-fn hugs_negated_condition(f: &Formatter<'_>) -> bool {
-    !f.options().flavor.is_oxfmt()
-}
-
 /// Prettier's `shouldInlineCondition`: a negated logical expression starts right after the statement's `(`, so its
 /// operands are indented the same as without the `!`.
 fn should_inline_condition<'a>(test: Expr<'a>, f: &Formatter<'a>) -> bool {
-    is_negated_logical_expression(test)
-        && hugs_negated_condition(f)
-        && !has_comments(test, f)
-        && !is_cast_target(test, f)
+    is_negated_logical_expression(test) && !has_comments(test, f) && !is_cast_target(test, f)
 }
 
 /// Prettier's `printIfOrWhileConditionOrWithStatementObject`: the content of the parentheses of an `if`, `while`, `do`
@@ -562,6 +569,14 @@ fn boundary_before_parenthesis(f: &Formatter<'_>) -> Option<LineSuffixBoundary> 
     (!f.is_quiet() && comments_stay_between_head_and_body(f)).then_some(line_suffix_boundary())
 }
 
+/// `for (a // comment⏎  of b);`. The space is text, so it's also printed at the start of a line.
+fn write_space_before_keyword(f: &mut Formatter<'_>) {
+    match f.is_quiet() || comments_stay_between_head_and_body(f) {
+        true => write!(f, space()),
+        false => write!(f, [align(1, &line_suffix_boundary()), " "]),
+    }
+}
+
 #[inline(never)]
 pub(crate) fn write_for_in_statement<'a>(
     _statement: Stmt<'a>,
@@ -577,7 +592,7 @@ pub(crate) fn write_for_in_statement<'a>(
             space(),
             "(",
             FormatForHead(left),
-            space(),
+            format_with(write_space_before_keyword),
             "in",
             space(),
             right,
@@ -605,7 +620,7 @@ pub(crate) fn write_for_of_statement<'a>(
             space(),
             "(",
             FormatForHead(left),
-            space(),
+            format_with(write_space_before_keyword),
             "of",
             space(),
             right,

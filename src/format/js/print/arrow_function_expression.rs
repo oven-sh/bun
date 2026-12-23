@@ -4,14 +4,12 @@ use super::parameters::{FormatFormalParameters, has_only_simple_parameters};
 use super::type_parameters::type_parameters;
 use crate::js::attach::Marker;
 use crate::js::format::{ExprOptions, FormatTypeAnnotation, write_expression};
+use crate::js::parentheses::expression::needs_parentheses;
 use crate::js::trivia::comments_stay_between_head_and_body;
 use crate::js::utils::assignment_like::AssignmentLikeLayout;
-use crate::js::utils::expression::ExpressionLeftSide;
+use crate::js::utils::expression::left_edge;
 use crate::js::utils::suppressed::FormatSuppressedNode;
-use crate::js::utils::typecast::{
-    cast_parentheses, has_leading_own_line_comment, is_cast_target,
-    is_cast_target_that_hides_its_kind,
-};
+use crate::js::utils::typecast::{has_leading_own_line_comment, is_cast_target};
 use crate::prelude::*;
 use crate::{format_args, write};
 use smallvec::SmallVec;
@@ -68,11 +66,11 @@ fn is_sequence(e: Expr<'_>) -> bool {
     )
 }
 
-/// Returns the arrow function that's the body of `arrow`. For Prettier, one inside type cast parentheses is a
+/// Returns the arrow function that's the body of `arrow`. One inside type cast parentheses is a
 /// `ParenthesizedExpression` instead: `() => /** @type {T} */ ((a) => a)`
 fn next_in_chain<'a>(arrow: Func<'a>, f: &Formatter<'a>) -> Option<Func<'a>> {
     get_expression(arrow)
-        .filter(|body| !is_cast_target_that_hides_its_kind(*body, f))
+        .filter(|body| !is_cast_target(*body, f))
         .and_then(|body| body.arrow_function())
 }
 
@@ -159,7 +157,7 @@ fn write_arrow<'a>(
     let has_own_line_comment = has_own_line_comment && !is_block_after_comments;
     // In that case the body is a `ParenthesizedExpression` for Prettier, no matter what's inside.
     let is_body_type_cast = get_expression(tail).is_some_and(|body| is_cast_target(body, f));
-    let add_parens_if_not_break = !is_body_type_cast && should_add_parens_if_not_break(tail);
+    let add_parens_if_not_break = !is_body_type_cast && should_add_parens_if_not_break(tail, f);
     let is_body_on_same_line = (!has_own_line_comment
         && !is_body_type_cast
         && (get_expression(tail)
@@ -448,15 +446,20 @@ fn is_multiline_and_starts_on_same_line(expression: Expr<'_>, source_text: Sourc
 
 /// Prettier's `shouldAddParensIfNotBreak`: `a => (b ? c : d)`, so it isn't mistaken for `a <= b ? c : d`. This doesn't
 /// apply if the condition starts with something that gets parentheses anyway.
-fn should_add_parens_if_not_break(arrow: Func<'_>) -> bool {
-    let Some(expression) = get_expression(arrow) else {
+fn should_add_parens_if_not_break<'a>(arrow: Func<'a>, f: &Formatter<'a>) -> bool {
+    let Some(expression) = get_expression(arrow).filter(|it| it.tag() == ExprTag::Cond) else {
         return false;
     };
-    matches!(expression.kind(), ExprKind::Cond { .. })
-        && !matches!(
-            ExpressionLeftSide::leftmost(expression).kind(),
-            ExprKind::Object(_)
-        )
+    left_edge(expression).last().is_none_or(|first| {
+        first.tag() != ExprTag::Object
+            || first.is_assignment_target()
+            || !(any_object_at_start_replaces_parentheses(f) || needs_parentheses(first, f))
+    })
+}
+
+/// `() => /** @type {T} */ ({}) ? a : b` for oxfmt, `() => (/** @type {T} */ ({}) ? a : b)` for Prettier.
+fn any_object_at_start_replaces_parentheses(f: &Formatter<'_>) -> bool {
+    f.options().flavor.is_oxfmt()
 }
 
 /// Writes `content`, which prints `comments`. A call argument can be formatted twice, but a comment can only be printed
@@ -513,13 +516,6 @@ fn write_leading_comments_of_arrow<'a>(
     if f.is_quiet() {
         return;
     }
-    // `() => /** @type {A} */ (/** @type {B} */ ((a) => a))` is `() => /** @type {A} */ /** @type {B} */ (a) => a` for
-    // oxfmt, which drops type cast parentheses here.
-    for parenthesis in cast_parentheses_of_arrow(arrow, f) {
-        let comments = f.comments().of_cast_parens(parenthesis.start).leading;
-        let content = FormatLeadingComments::Comments(comments);
-        write_comments_once(comments, content, cache_mode, f);
-    }
     let comments = f.comments().of_node(arrow.as_ast_nodes()).leading;
     let content = FormatLeadingComments::Comments(comments);
     write_comments_once(comments, content, cache_mode, f);
@@ -537,19 +533,6 @@ fn write_trailing_comments_of_arrow<'a>(
     let comments = f.comments().of_node(arrow.as_ast_nodes()).trailing;
     let content = FormatTrailingComments::Comments(comments);
     write_comments_once(comments, content, cache_mode, f);
-    for parenthesis in cast_parentheses_of_arrow(arrow, f).iter().rev() {
-        let comments = f.comments().of_cast_parens(parenthesis.start).trailing;
-        let content = FormatTrailingComments::Comments(comments);
-        write_comments_once(comments, content, cache_mode, f);
-    }
-}
-
-/// Returns the type cast parentheses around `arrow`, from the outside in.
-fn cast_parentheses_of_arrow<'a>(arrow: Func<'a>, f: &Formatter<'a>) -> SmallVec<[Span; 2]> {
-    match arrow.owner().as_expr() {
-        Some(e) if is_cast_target(e, f) => cast_parentheses(e, f),
-        _ => SmallVec::new(),
-    }
 }
 
 /// Writes the trailing comments of the arrow functions in the chain that starts with `head`, from the innermost to the
@@ -650,13 +633,26 @@ impl<'a> Format<'a> for FormatSignature<'a> {
         if f.is_quiet() {
             return;
         }
-        // `(a) /* comment */ => b`. Prettier breaks the line between two such comments, which is a syntax error before
-        // `=>`.
+        // `(a) /* comment */ => b`
         let comments =
             dangling_comments_with_marker(arrow.as_ast_nodes(), Marker::CommentBeforeArrow, f);
-        let content = FormatTrailingComments::Comments(comments);
+        let content = format_with(|f| {
+            let mut previous_end = None;
+            for comment in comments {
+                f.comments_mut().mark_printed(comment);
+                let touches_previous = previous_end.replace(comment.span().end)
+                    == Some(comment.span().start)
+                    && touching_comments_before_arrow_stay_together(f);
+                write!(f, [maybe_space(!touches_previous), comment]);
+            }
+        });
         write_comments_once(comments, content, cache_mode, f);
     }
+}
+
+/// `(a) /* 1 *//* 2 */ => b`: oxfmt puts a space between the comments.
+fn touching_comments_before_arrow_stay_together(f: &Formatter<'_>) -> bool {
+    !f.options().flavor.is_oxfmt()
 }
 
 /// `a((b) => // comment⏎{ c; })` is `a((b) => // comment⏎{⏎  c;⏎});` for oxfmt. Anywhere else, as in
@@ -749,7 +745,12 @@ fn write_expression_body<'a>(
     // The comments go outside the parentheses.
     let owned = f.comments().of_node(body.as_ast_nodes());
     let content = format_with(|f| {
-        write!(f, [FormatLeadingComments::Comments(owned.leading), "("]);
+        // `((/* prettier-ignore */ a), b)`: the comment is copied with the sequence that it leads.
+        let count = (owned.leading.iter())
+            .take_while(|it| !owned.is_ignored || it.span().end <= body.span().start)
+            .count();
+        let leading = owned.leading.slice(0, count);
+        write!(f, [FormatLeadingComments::Comments(leading), "("]);
         match owned.is_ignored {
             true => write!(f, FormatSuppressedNode(body.span())),
             false => write_expression(body, ExprOptions::None, f),

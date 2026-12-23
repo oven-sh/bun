@@ -13,10 +13,14 @@
 //! Most nodes have no comment anywhere near them. While [`Formatter::is_quiet`] is true, only steps 4 to 6 run.
 
 use super::ast_nodes::{AsAstNodes, AstNodes, ChainElement, inner_of_stmt};
+use super::attach::statement_after;
 use super::comments::OwnedComments;
 use super::parentheses;
 use super::print;
-use super::print::program::ends_before_semicolon;
+use super::print::program::{
+    ends_before_semicolon, last_nested_statement,
+    semicolon_goes_before_ignored_statement_cast_comment,
+};
 use super::utils::suppressed::FormatSuppressedNode;
 use super::utils::typecast::write_type_casts;
 use crate::prelude::*;
@@ -76,44 +80,6 @@ impl<'a> Formatter<'a> {
     #[inline]
     pub(crate) fn track_cursor(&mut self, span: Span, write: impl FnOnce(&mut Formatter<'a>)) {
         crate::cursor::with_node_marks(span, self, write);
-    }
-}
-
-/// Returns the span from Prettier's `locStart` to its `locEnd`. It includes the decorators before an `export` and
-/// excludes the `;` of a JavaScript statement.
-fn span_for_comments<'a>(node: AstNodes<'a>, f: &Formatter<'a>) -> Span {
-    let span = node.span_with_decorators();
-    match node {
-        AstNodes::ExpressionStatement(_)
-        | AstNodes::Directive(_)
-        | AstNodes::ImportDeclaration(_)
-        | AstNodes::ExportDefaultDeclaration(_)
-        | AstNodes::ExportNamedDeclaration(_)
-        | AstNodes::ExportAllDeclaration(_)
-        | AstNodes::ReturnStatement(_)
-        | AstNodes::ThrowStatement(_)
-        | AstNodes::DoWhileStatement(_)
-        | AstNodes::BreakStatement(_)
-        | AstNodes::ContinueStatement(_)
-        | AstNodes::DebuggerStatement(_)
-        | AstNodes::VariableDeclaration(_)
-        | AstNodes::PropertyDefinition(_)
-        | AstNodes::AccessorProperty(_)
-        | AstNodes::MethodDefinition(_) => f.file().without_semicolon(span),
-        // These end where their last body ends. If that body is an empty statement, its `;` is the statement itself and
-        // stays in the span.
-        AstNodes::IfStatement(statement)
-        | AstNodes::ForStatement(statement)
-        | AstNodes::ForInStatement(statement)
-        | AstNodes::ForOfStatement(statement)
-        | AstNodes::WhileStatement(statement)
-        | AstNodes::WithStatement(statement)
-        | AstNodes::LabeledStatement(statement)
-            if ends_before_semicolon(statement) =>
-        {
-            f.file().without_semicolon(span)
-        }
-        _ => span,
     }
 }
 
@@ -270,29 +236,104 @@ pub(crate) fn write_ignored_node<'a>(node: AstNodes<'a>, f: &mut Formatter<'a>) 
     if let Some(expr) = node.as_expression() {
         return write_suppressed_expression(expr, false, f);
     }
-    let statement = match (node, node.raw()) {
-        (
-            AstNodes::CatchClause(_)
-            | AstNodes::TSInterfaceBody(_)
-            | AstNodes::TSEnumBody(_)
-            | AstNodes::TSModuleBlock(_),
-            _,
-        ) => None,
-        (_, Node::Stmt(statement)) => Some(statement),
-        (AstNodes::Function(func), _) => func.owner().as_stmt(),
-        (AstNodes::Class(class), _) => class.owner().as_stmt(),
-        _ => None,
-    };
-    if let Some(statement) = statement {
-        return write_ignored_statement(statement, span_for_comments(node, f), f);
-    }
     match (node, node.raw()) {
         (AstNodes::TSTypeAnnotation(_), _) => {}
         (_, Node::Type(ty)) => return write_suppressed_type(ty, f),
         _ => {}
     }
-    let span = node.span();
-    f.track_cursor(span, |f| FormatSuppressedNode(span).fmt(f));
+    let has_terminator = ends_before_semicolon(node)
+        || (ignored_node_terminator_follows_semi(f) && ends_with_typescript_terminator(node));
+    let span = match has_terminator {
+        true => f.file().without_semicolon(node.span_with_decorators()),
+        false => node.span_with_decorators(),
+    };
+    let (before, after) = match (f.options().semicolons, node.raw()) {
+        // `shouldIgnoredNodePrintSemicolon`
+        (Semicolons::Always, Node::Stmt(statement)) if is_in_head_of_for(statement) => {
+            (false, false)
+        }
+        (Semicolons::Always, _) => (false, has_terminator),
+        (Semicolons::AsNeeded, Node::Stmt(statement)) => (
+            print::statements::ignored_statement_needs_semicolon(statement, f)
+                && !(semicolon_goes_before_ignored_statement_cast_comment(f)
+                    && print::statements::follows_type_cast_comment(statement, f)),
+            print::statements::ignored_statement_keeps_semicolon(statement, f),
+        ),
+        (Semicolons::AsNeeded, _) => (false, false),
+    };
+    f.track_cursor(span, |f| {
+        write!(f, [before.then_some(";"), FormatSuppressedNode(span)]);
+        if after && ignored_node_terminator_follows_semi(f) {
+            let (comments, _) = f.comments().of_node(node).trailing.split_at_end_of_line();
+            if comments.iter().all(|it| it.prev_token_end() == span.end) {
+                let count = comments.iter().take_while(|it| it.is_block()).count();
+                FormatTrailingComments::Comments(comments.slice(0, count)).fmt(f);
+            }
+        }
+        write!(f, after.then_some(";"));
+    });
+}
+
+/// In Prettier the type annotation `ty` is part of a name or pattern, so it's copied along with an ignored one. Returns
+/// what writes the two and their comments.
+pub(crate) fn ignored_pattern_with_type<'a>(
+    pattern: Pat<'a>,
+    ty: Option<TypeNode<'a>>,
+    f: &Formatter<'a>,
+) -> Option<impl Format<'a> + use<'a>> {
+    let node = pattern.as_ast_nodes();
+    let ty = ty.filter(|_| !f.is_quiet() && f.comments().is_ignored(node))?;
+    if ignored_parameter_ends_before_its_type(f)
+        && !matches!(node.parent(), AstNodes::VariableDeclarator(_))
+    {
+        return None;
+    }
+    let span = Span::new(node.span().start, ty.annotation_span().end);
+    Some(format_with(move |f| {
+        let owned = f.comments().of_node(node);
+        format_ignored_node(node, &owned, false, f, |_, f| {
+            f.track_cursor(span, |f| FormatSuppressedNode(span).fmt(f))
+        });
+    }))
+}
+
+/// oxfmt prints `function a({ b  } // prettier-ignore⏎ : C) {}` as `function a({ b  }: C) {} // prettier-ignore`.
+fn ignored_parameter_ends_before_its_type(f: &Formatter<'_>) -> bool {
+    f.options().flavor.is_oxfmt()
+}
+
+/// For oxfmt a `prettier-ignore` comment never covers the `;` at the end of a statement or class member. It's printed
+/// or omitted as if there were no such comment, behind a block comment that ends the line: `a /* comment */;`. Prettier
+/// copies what has no `__contentEnd` with its `;`: a type alias, a function or a method without a body, an index
+/// signature.
+///
+/// The exception is a declaration that's ignored after its `export`, which oxfmt copies along with its `;`. See
+/// `is_ignored_with_its_semicolon` in `print/export_declarations.rs`.
+fn ignored_node_terminator_follows_semi(f: &Formatter<'_>) -> bool {
+    f.options().flavor.is_oxfmt()
+}
+
+/// True if `node` ends with a declaration that has a `;` when semicolons are enabled, and that Prettier copies with it.
+/// See [`ignored_node_terminator_follows_semi`].
+fn ends_with_typescript_terminator(node: AstNodes<'_>) -> bool {
+    match (node, node.raw()) {
+        (AstNodes::Function(func), _) => !func.has_body(),
+        (AstNodes::MethodDefinition(member), _) => member.func().is_some_and(|it| !it.has_body()),
+        (AstNodes::TSIndexSignature(member), _) => !member.is_signature(),
+        (_, Node::Stmt(statement)) => match last_nested_statement(statement).kind() {
+            StmtKind::TypeAlias(_)
+            | StmtKind::ImportEquals(_)
+            | StmtKind::ExportAssign(_)
+            | StmtKind::ExportAsNamespace(_) => true,
+            // oxfmt drops the `;` of `declare module "a";⏎{}` too, which makes the block its body.
+            StmtKind::Module(module) => {
+                !module.innermost().has_body()
+                    && statement_after(statement).is_none_or(|it| it.tag() != StmtTag::Block)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 // ───────────────────────────── names ─────────────────────────────
@@ -501,6 +542,8 @@ fn write_suppressed_expression<'a>(
         matches!(expr.kind(), ExprKind::Class(class) if class.decorators().next().is_some());
     f.track_cursor(span, |f| {
         write!(f, needs_parentheses.then_some("("));
+        // `// prettier-ignore⏎/** @type {T} */ (a) ?? b`: the second comment can lead the `(a)`. Prettier throws then.
+        FormatLeadingComments::Comments(f.comments().of_cast_parens(span.start).leading).fmt(f);
         match is_decorated_class {
             true => write!(f, soft_block_indent(&FormatSuppressedNode(span))),
             false => write!(f, FormatSuppressedNode(span)),
@@ -871,115 +914,6 @@ pub(crate) fn is_in_head_of_for(statement: Stmt<'_>) -> bool {
         StmtKind::For { body, .. } | StmtKind::ForIn { body, .. } | StmtKind::ForOf { body, .. }
             if statement.span().end <= body.span().start
     ))
-}
-
-/// Prettier's `printIgnored` for a statement. `span` is the statement's span without its `;`, which is printed
-/// according to the options.
-fn write_ignored_statement<'a>(statement: Stmt<'a>, span: Span, f: &mut Formatter<'a>) {
-    if ignored_node_terminator_follows_semi(f) {
-        return write_ignored_statement_without_terminator(statement, span, f);
-    }
-    let has_semicolon = match statement.kind() {
-        // `export var a` is an `ExportNamedDeclaration`.
-        StmtKind::Var(_)
-            if statement.is_exported() && span.start < statement.span_without_export().start =>
-        {
-            span.end < statement.span().end
-        }
-        // Prettier adds one in the head of a `for` too: `for (/* prettier-ignore */ const a; of b)`.
-        StmtKind::Var(_) if is_in_head_of_for(statement) => false,
-        StmtKind::Break(_) | StmtKind::Continue(_) | StmtKind::Debugger | StmtKind::Var(_) => true,
-        _ => span.end < statement.span().end,
-    };
-    if f.options().semicolons.is_always() {
-        return f.track_cursor(span, |f| {
-            write!(
-                f,
-                [FormatSuppressedNode(span), has_semicolon.then_some(";")]
-            )
-        });
-    }
-    let needs_leading_semicolon =
-        print::statements::ignored_statement_needs_semicolon(statement, span.start, f);
-    f.track_cursor(span, |f| {
-        write!(
-            f,
-            [
-                needs_leading_semicolon.then_some(";"),
-                FormatSuppressedNode(span)
-            ]
-        )
-    });
-}
-
-/// For oxfmt the `;` at the end of a statement or class member isn't covered by a `prettier-ignore` comment. It's
-/// printed or omitted as for any other statement. Prettier only adds one to a statement that has one, and copies
-/// members, type aliases and functions without a body verbatim.
-///
-/// The exception is a declaration that's ignored after its `export`, which oxfmt copies along with its `;`. See
-/// `is_ignored_with_its_semicolon` in `print/export_declarations.rs`.
-pub(crate) fn ignored_node_terminator_follows_semi(f: &Formatter<'_>) -> bool {
-    f.options().flavor.is_oxfmt()
-}
-
-/// See [`ignored_node_terminator_follows_semi`]. `span` is the same as for [`write_ignored_statement`].
-fn write_ignored_statement_without_terminator<'a>(
-    statement: Stmt<'a>,
-    span: Span,
-    f: &mut Formatter<'a>,
-) {
-    let content = match ends_with_terminator(statement) {
-        true => f
-            .file()
-            .without_semicolon(Span::new(span.start, statement.span().end)),
-        false => span,
-    };
-    if f.options().semicolons.is_always() {
-        let terminator = ends_with_terminator(statement).then_some(";");
-        return f.track_cursor(content, |f| {
-            write!(f, [FormatSuppressedNode(content), terminator])
-        });
-    }
-    // If a type cast comment comes first, the `;` was already printed before it: see
-    // `semicolon_goes_before_ignored_statement_cast_comment`.
-    let needs_leading_semicolon =
-        print::statements::ignored_statement_needs_semicolon(statement, content.start, f)
-            && !print::statements::follows_type_cast_comment(content.start, f);
-    f.track_cursor(content, |f| {
-        write!(
-            f,
-            [
-                needs_leading_semicolon.then_some(";"),
-                FormatSuppressedNode(content)
-            ]
-        )
-    });
-}
-
-/// True if `statement` ends with a `;` when semicolons are enabled.
-fn ends_with_terminator(statement: Stmt<'_>) -> bool {
-    // The `;` after the declaration in the head of a loop is a separator.
-    if is_in_head_of_for(statement) {
-        return false;
-    }
-    let mut last = statement;
-    loop {
-        last = match last.kind() {
-            StmtKind::If { yes, no, .. } => no.unwrap_or(yes),
-            StmtKind::For { body, .. }
-            | StmtKind::ForIn { body, .. }
-            | StmtKind::ForOf { body, .. }
-            | StmtKind::While { body, .. }
-            | StmtKind::With { body, .. }
-            | StmtKind::Labeled { body, .. } => body,
-            StmtKind::TypeAlias(_)
-            | StmtKind::ImportEquals(_)
-            | StmtKind::ExportAssign(_)
-            | StmtKind::ExportAsNamespace(_) => return true,
-            StmtKind::Fn(func) => return !func.has_body(),
-            _ => return ends_before_semicolon(last),
-        };
-    }
 }
 
 /// `ExportNamedDeclaration.declaration`, `ExportDefaultDeclaration.declaration`: the statement

@@ -1,0 +1,31 @@
+------------------
+{ printWidth: 80 }
+------------------
+function* f() {
+  yield (
+    (yield (
+      (yield (
+        // comment
+        a.b
+      )).c
+    )).d
+  );
+  yield (yield (yield a /* comment */.b).c).d;
+}
+
+-------------------
+{ printWidth: 100 }
+-------------------
+function* f() {
+  yield (
+    (yield (
+      (yield (
+        // comment
+        a.b
+      )).c
+    )).d
+  );
+  yield (yield (yield a /* comment */.b).c).d;
+}
+
+===================== End =====================

@@ -1,12 +1,12 @@
 use super::child_list::{FormatChildrenResult, format_children};
 use super::opening_element::FormatOpeningElement;
-use super::{FormatJsxChild, FragmentTag, write_jsx_closing_element, write_jsx_fragment_tag};
+use super::{FormatJsxChild, JsxTag, write_jsx_closing_element, write_jsx_fragment_tag};
 use crate::js::attach::Marker;
 use crate::js::format::format_node;
 use crate::js::parentheses::expression::needs_parentheses;
 use crate::js::print::class::dangling_comments_with_marker;
 use crate::js::print::flow::is_match_expression_case;
-use crate::js::utils::jsx::WrapState;
+use crate::js::utils::jsx::{WrapState, is_meaningful_jsx_text};
 use crate::js::utils::suppressed::FormatSuppressedNode;
 use crate::prelude::*;
 use crate::{best_fitting, format_args, write};
@@ -79,7 +79,7 @@ impl<'a> AnyJsxTagWithChildren<'a> {
         match self.jsx.is_fragment() {
             true => {
                 let comments = self.comments_in_fragment_tag(Marker::None, f);
-                write_jsx_fragment_tag(self.jsx.opening_span(), comments, FragmentTag::Opening, f);
+                write_jsx_fragment_tag(self.jsx.opening_span(), comments, JsxTag::Opening, f);
             }
             false => FormatOpeningElement {
                 expr: self.expr,
@@ -94,7 +94,7 @@ impl<'a> AnyJsxTagWithChildren<'a> {
             (Some(name), _) => write_jsx_closing_element(name, f),
             (None, Some(tag)) if self.jsx.is_fragment() => {
                 let comments = self.comments_in_fragment_tag(Marker::ClosingFragment, f);
-                write_jsx_fragment_tag(tag, comments, FragmentTag::Closing, f);
+                write_jsx_fragment_tag(tag, comments, JsxTag::Closing, f);
             }
             _ => {}
         }
@@ -104,7 +104,11 @@ impl<'a> AnyJsxTagWithChildren<'a> {
         let mut children = self.jsx.children_with_whitespace();
         match (children.next(), children.next()) {
             (None, _) if !self.jsx.is_fragment() => ElementLayout::NoChildren,
-            (Some(JsxChild::Whitespace(_)), None) if !self.jsx.is_fragment() => {
+            // To the parser a no-break space is whitespace.
+            (Some(JsxChild::Whitespace(span)), None)
+                if !self.jsx.is_fragment()
+                    && !is_meaningful_jsx_text(self.expr.file().slice(span)) =>
+            {
                 ElementLayout::NoChildren
             }
             (Some(JsxChild::Expr(child)), None)

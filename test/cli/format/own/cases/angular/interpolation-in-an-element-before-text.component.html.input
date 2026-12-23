@@ -1,0 +1,3 @@
+<p>one two <b>{{ three.four.five }}</b><i>six seven</i></p>
+<p>one two <b>{{ three(four.five, six.seven, eight) }}</b>.</p>
+one <!--[if IE]>{{two}}<![endif]-->three

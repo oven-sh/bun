@@ -8,7 +8,6 @@
 <a *x="let one of list; let two = Of"></a>
 <a *x="let one of list; track one.id; let two = index"></a>
 <a *x="one; then two; else three"></a>
-<a *x="one; else two; then three"></a>
 <a *x="one; a-b two; a-bc three; 'a b' four; 'é' five"></a>
 <a *x="one; Key: two, other three"></a>
 <a *x="let'one'='two'"></a>

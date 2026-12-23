@@ -4,6 +4,8 @@
 `<input>.prettier.snap` is what Prettier prints for it, in the same form. One file after the other, compressed with zstd: see `../bundle.ts`. `sync.ts` writes it, and `version.json` says from which commit of oxc and with
 which Prettier. oxc is under the MIT license: `LICENSE`.
 
+That commit is oxfmt 0.72. Where `bun fmt` prints what 0.81 prints, the snapshot has 0.81's output.
+
 `jsdoc/fixtures` is `crates/oxc_formatter/tests/jsdoc/fixtures`: pairs of an input and an output, which `sync.ts` writes in the form of the others.
 
 `edge-cases` is `apps/oxfmt/conformance/fixtures/edge-cases`, one language in another: inputs only, so only Prettier judges them.

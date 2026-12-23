@@ -1084,7 +1084,8 @@ impl Parser<'_> {
                 let count = i - run_start;
                 let mut flanking = self.flanking(content, run_start, i, is_label);
                 if compat::marker_next_to_marker_flanks(&self.flags) {
-                    let is_marker = |at: Option<&u8>| matches!(at, Some(b'*' | b'_' | b'~'));
+                    let markers = self.flags.attention_markers;
+                    let is_marker = |at: Option<&u8>| at.is_some_and(|it| markers.contains(it));
                     flanking.left |= is_marker(content.get(i));
                     flanking.right |= run_start > 0 && is_marker(content.get(run_start - 1));
                 }

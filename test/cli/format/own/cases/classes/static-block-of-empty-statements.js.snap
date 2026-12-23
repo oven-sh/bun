@@ -2,13 +2,12 @@
 { printWidth: 80 }
 ------------------
 class A {
-  static {
-  }
+  static {}
 }
 class B {
   static {
+    // comment
   }
-  // comment
 }
 class C {
   static {}
@@ -18,13 +17,12 @@ class C {
 { printWidth: 100 }
 -------------------
 class A {
-  static {
-  }
+  static {}
 }
 class B {
   static {
+    // comment
   }
-  // comment
 }
 class C {
   static {}

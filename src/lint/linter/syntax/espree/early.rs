@@ -126,7 +126,7 @@ impl<'a> Checks<'a, '_> {
         if self.file.language().parser_choice == ParserChoice::Inferred {
             return;
         }
-        if !self.is_for(PrettierParser::Babel) && !self.is_for(PrettierParser::BabelFlow) {
+        if !self.file.prettier_parser().is_babel() || self.is_for(PrettierParser::BabelTs) {
             self.import_assertions();
             self.expressions_of_decorators();
         }

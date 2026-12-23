@@ -84,6 +84,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         modifiers: Span<ModifierId>,
     ) -> StmtId {
         let id = StmtId(self.f.stmts.len() as u32);
+        if !modifiers.is_empty() {
+            self.f.modifiers_of_stmts.push((id, modifiers));
+        }
         self.finish_statement(id, &kind, start.pos, self.prev_end());
         self.f.stmts.push(Stmt {
             kind,
@@ -93,9 +96,6 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 end: self.prev_end(),
             },
         });
-        if !modifiers.is_empty() {
-            self.f.modifiers_of_stmts.push((id, modifiers));
-        }
         id
     }
 

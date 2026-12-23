@@ -1,0 +1,13 @@
+class A implements // 1
+B {}
+class C implements
+// 1
+B {}
+interface J extends // 1
+B {}
+interface L<T> extends
+// 1
+B {}
+x = class implements
+// 1
+B {};

@@ -1,0 +1,2 @@
+<div ngNonBindable>{one, plural, =0 {<div>@let two = three+four;</div>}}</div>
+<div ngNonBindable>{one, plural, =0 {<div>{{two+three}}</div>}}</div>

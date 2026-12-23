@@ -20,12 +20,12 @@ pub(crate) fn complete_tag_ends_lazy_paragraph(flags: &Flags) -> bool {
 }
 
 /// Whether `*` and `_` can open or close emphasis depends on what is next to
-/// them. To micromark, a run with another marker (`*`, `_`, `~`) behind it is
-/// left-flanking, one with another marker before it right-flanking, whatever is
-/// on the other side.
+/// them. To micromark, a run with one of `Options::attention_markers` behind it
+/// is left-flanking, one with it before it right-flanking, whatever is on the
+/// other side.
 ///
 /// ```markdown
-/// *https://www.example.com:80/*a**_
+/// a*~~b~~*c
 /// ```
 pub(crate) fn marker_next_to_marker_flanks(flags: &Flags) -> bool {
     flags.micromark

@@ -664,6 +664,8 @@ fn with_document<R>(
         parser: mode.parser,
         indentation: 0,
         is_in_label: false,
+        care_of_line_breaks: printer::Care::NotNeeded,
+        care_of_markers: printer::Care::NotNeeded,
         first_of_run: Vec::new(),
         stack: Stack::for_tree(),
         failure: None,

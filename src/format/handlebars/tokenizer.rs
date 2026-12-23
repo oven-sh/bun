@@ -1094,6 +1094,12 @@ impl Builder<'_> {
         match self.state {
             State::TagOpen | State::TagName => return Err(self.error(Message::MisplacedMustache)),
             State::BeforeAttributeName => self.add_element_modifier(mustache)?,
+            // The slash is dropped: Prettier prints `<a href=/b/{{c}}>` as `<a href="/b" {{c}}>`.
+            State::SelfClosingStartTag => {
+                self.add_element_modifier(mustache)?;
+                self.tag.is_verbatim = true;
+                self.state = State::BeforeAttributeName;
+            }
             State::AttributeName | State::AfterAttributeName => {
                 self.begin_attribute_value(false);
                 self.finish_attribute_value()?;
@@ -1114,20 +1120,28 @@ impl Builder<'_> {
             | State::AttributeValueUnquoted => {
                 self.append_dynamic_attribute_value_part(mustache);
             }
-            // At the start or the end of a comment, `@glimmer/syntax` would move the mustache before the comment.
-            State::CommentStart
-            | State::CommentStartDash
-            | State::CommentEndDash
-            | State::CommentEnd => {
-                self.is_comment_verbatim = true;
-                self.state = State::Comment;
-            }
             _ => {
                 self.tree.has_lost_text |= !matches!(self.state, State::BeforeData | State::Data);
                 self.children.push(mustache);
             }
         }
         Ok(())
+    }
+
+    /// `appendToHtmlComment`: in an HTML comment, mustaches are text. Returns false outside of one.
+    fn append_to_html_comment(&mut self, start: usize, end: usize) -> bool {
+        let dashes = match self.state {
+            State::Comment | State::CommentStart => 0,
+            State::CommentStartDash | State::CommentEndDash => 1,
+            State::CommentEnd => 2,
+            _ => return false,
+        };
+        for dash in self.dashes.into_iter().take(dashes) {
+            self.append_to_comment(dash, dash + 1);
+        }
+        self.append_to_comment(start, end);
+        self.state = State::Comment;
+        true
     }
 
     fn statement(&mut self, index: usize, statement: Statement) -> Result<(), Error> {
@@ -1138,9 +1152,7 @@ impl Builder<'_> {
         if let StatementKind::Unsupported = statement.kind {
             return Err(self.error_at(Message::UnsupportedMustache, statement.start as usize));
         }
-        // In an HTML comment, mustaches are text.
-        if self.state == State::Comment {
-            self.append_to_comment(start, end);
+        if self.append_to_html_comment(start, end) {
             return Ok(());
         }
         match statement.kind {

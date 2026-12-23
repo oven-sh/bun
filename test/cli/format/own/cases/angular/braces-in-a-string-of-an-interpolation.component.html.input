@@ -1,0 +1,5 @@
+<p>{{'}}'+one}} two {{three+four}}</p>
+<p>{{}} {{'}}'+one}}</p>
+<pre>
+{{'}}'+one}}</pre>
+<span><div>one</div> {{}}</span>

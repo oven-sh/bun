@@ -1,2 +1,2 @@
 [bun_runtime]
-"stringly_error:src/runtime/cli/compile_command.rs" = 1
+"stringly_error:src/runtime/cli/compile_command.rs" = 2

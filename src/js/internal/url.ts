@@ -17,17 +17,17 @@ interface HttpOptions {
 }
 
 function urlToHttpOptions(url: URL) {
+  const { hostname, pathname, search } = url;
   const options: HttpOptions = {
     __proto__: null,
     // Own properties only: the members of a URL are accessors of its prototype.
     ...(url as object),
     protocol: url.protocol,
-    hostname:
-      typeof url.hostname === "string" && url.hostname.startsWith("[") ? url.hostname.slice(1, -1) : url.hostname,
+    hostname: typeof hostname === "string" && hostname.startsWith("[") ? hostname.slice(1, -1) : hostname,
     hash: url.hash,
-    search: url.search,
-    pathname: url.pathname,
-    path: `${url.pathname || ""}${url.search || ""}`,
+    search,
+    pathname,
+    path: `${pathname || ""}${search || ""}`,
     href: url.href,
   };
   const port = url.port;

@@ -83,6 +83,51 @@ it("urlToHttpOptions returns a null-prototype object", () => {
   });
 });
 
+it("urlToHttpOptions reads hostname, pathname and search once", () => {
+  const reads: Record<string, number> = {};
+  const count = (name: string, value: string) => ((reads[name] = (reads[name] ?? 0) + 1), value);
+  class Counted {
+    get protocol() {
+      return count("protocol", "http:");
+    }
+    get hostname() {
+      return count("hostname", "foo.bar.com");
+    }
+    get pathname() {
+      return count("pathname", "/aaa");
+    }
+    get search() {
+      return count("search", "?l=24");
+    }
+    get hash() {
+      return count("hash", "");
+    }
+    get href() {
+      return count("href", "http://foo.bar.com/aaa?l=24");
+    }
+    get port() {
+      return count("port", "");
+    }
+    get username() {
+      return count("username", "");
+    }
+    get password() {
+      return count("password", "");
+    }
+  }
+  const options = urlToHttpOptions(new Counted() as unknown as URL);
+  expect<object>({ ...options }).toEqual({
+    protocol: "http:",
+    hostname: "foo.bar.com",
+    hash: "",
+    search: "?l=24",
+    pathname: "/aaa",
+    path: "/aaa?l=24",
+    href: "http://foo.bar.com/aaa?l=24",
+  });
+  expect(reads).toMatchObject({ hostname: 1, pathname: 1, search: 1 });
+});
+
 it("URL constructor throws ERR_MISSING_ARGS", () => {
   var err;
   try {

@@ -773,9 +773,10 @@ export class PartEmitter {
     const { op } = b.instrs.at(-1)!;
     return op === "throw" || op === "unreachable";
   }
+  /** Returns false for an inlined block to which nothing leads so far. */
   #emitBlock(b: Block) {
     const { call, labels } = this.#body;
-    if (call && !labels.has(b.scan?.blocks[0] ?? b)) return;
+    if (call && !labels.has(b.scan?.blocks[0] ?? b)) return false;
     const [scan, first] = [b.scan, this.lines.length];
     const isVersioned =
       !!scan &&
@@ -783,12 +784,13 @@ export class PartEmitter {
       !this.around.without.includes("loops") &&
       this.#gradeOf(scan.blocks[0]) >= GRADE.hot &&
       !this.#roundsOf(scan.blocks[0]);
-    if (!isVersioned && call && !labels.has(b)) return;
+    if (!isVersioned && call && !labels.has(b)) return false;
     if (!isVersioned || scan.blocks[0].isRemoved) this.#emitInstructions(b, this.#heat(b));
     else if (b === scan.blocks[0]) this.#emitScan(scan);
     if (this.#usesIn(b)?.dense.has(b)) this.#hints.dense.push([first, this.lines.length]);
     if (!this.#body.call && (this.#count >= WARM || b.isTight || (this.around.isHot && this.#gradeOf(b) >= GRADE.hot)))
       this.#warmLines += (this.lines.length - first) * (this.#heat(b) ? 4 : 1);
+    return true;
   }
   /** Once for counters that start as integers, and once as any other loop. */
   #emitScan({ blocks, counters, types }: Scan) {
@@ -3810,9 +3812,14 @@ export class PartEmitter {
     this.#planAppends();
     this.#planScalars(blocks);
     this.#line(`Jump ${this.#label(entry)}`);
-    for (const b of blocks) {
-      this.#emitBlock(b);
-      body.fixed ??= new Map([...body.values].filter(([r]) => !b.handler && flow.sets[r] === 1));
+    // A generator enters its loops in the middle, so the only way to a block may come from a later one.
+    for (let [left, before] = [blocks, Infinity]; left.length < before;) {
+      before = left.length;
+      left = left.filter(b => {
+        const isEmitted = this.#emitBlock(b);
+        body.fixed ??= new Map([...body.values].filter(([r]) => !b.handler && flow.sets[r] === 1));
+        return !isEmitted;
+      });
     }
     this.#endStorage();
     [this.#body, this.#block, this.#instr, this.#isHot, this.#outerFrames, this.#builtinFrame] = saved;

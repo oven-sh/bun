@@ -15,6 +15,7 @@ const BUILDS: [name: string, flags: string[], profiles?: boolean][] = [
   ["recursion.js", []],
   ["recursion.js", ["--without", "closed"]],
   ["long-loop.js", PARTS],
+  ["late-handler.js", PARTS],
   ["modules/main.js", [...PARTS, "--without", "linker"]],
   ["modules/main.js", ["--sealed", "--without", "linker"]],
 ];

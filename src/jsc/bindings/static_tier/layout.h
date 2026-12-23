@@ -366,7 +366,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(str_graphemes, writes) X(str_grapheme_start, writes) X(sys_zone_name, writes) X(url_parse, writes) X(url_part, writes) \
   X(typed_sort, writes) X(typed_find, reads) X(typed_convert, writes) X(typed_reverse, writes) X(text_order, writes) X(number_order, writes) X(str_of_units, writes) X(dyn_view_like, writes) \
   X(dyn_copy_numbers, writes) X(dyn_append, writes) X(dyn_reverse, writes) X(dyn_fill, writes) X(dyn_move, writes) X(dyn_find, reads) \
-  X(host_take_text, writes) X(symbol_new, writes) X(symbol_at, reads) X(dead_code, exits) X(out_of_bounds, exits) X(sys_exit, exits) X(sys_trap, exits) X(sys_broken, exits)
+  X(host_take_text, writes) X(symbol_new, writes) X(symbol_at, reads) X(symbol_behind, writes) X(dead_code, exits) X(out_of_bounds, exits) X(sys_exit, exits) X(sys_trap, exits) X(sys_broken, exits)
 
 // See "memos" in dynamic.h.
 constexpr u32 MEMOS = 16384, READS_MASK = 16 * 4095, STORES_MASK = 16 * 2047;

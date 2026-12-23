@@ -165,6 +165,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   symbol_new: native("ps", T.NEVER),
   symbol_hide: native("p", T.NEVER),
   symbol_at: native("pi", T.make(T.NULLISH)),
+  symbol_behind: native("pi", T.make(T.NULLISH)),
   str_join: native("ps", OPTIONAL_STRING),
   array_find: native("pp", T.int(-1, T.MAX_LENGTH)),
   bytes_text: native("tiii", STRING),

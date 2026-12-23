@@ -95,6 +95,12 @@ static P symbol_new(P example, P description) {
   }
   return UNLIKELY(STRESSING || lacks_symbols()) ? search_and_take_symbol(example, false) : take_symbol(example);
 }
+// The new one at that distance, or undefined if that is not in use.
+static P symbol_behind(P example, i64 distance) {
+  u64 offset = example + distance - NEW_SYMBOLS;
+  P symbol = NEW_SYMBOLS + offset;
+  return offset < symbol_bytes && !(offset % 16) && HEADER(symbol) == HEADER(example) && (UNTYPED(u32, symbol + 4) || UNTYPED(u64, symbol + 8)) ? symbol : 0;
+}
 // The symbols are the first objects of the image. Undefined behind the last one.
 static P symbol_at(P example, u64 n) {
   P o = R_P(((R*)R_P(program.objects))[n]);

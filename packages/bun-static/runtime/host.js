@@ -154,8 +154,27 @@ function symbolFor(key, description) {
   if (!registry.size)
     for (let n = 0, s; (s = $c_symbol_at(Symbol.iterator, n)) !== undefined; n++)
       if (s?.$$key) registry.set(s.$$key, s);
-  if (!registry.has(key)) registry.set(key, newSymbol(description, key));
-  return registry.get(key) ?? Symbol.iterator;
+  if (!registry.has(key) && registry.size < 4096) registry.set(key, newSymbol(description, key));
+  return registry.get(key) ?? passingSymbol(key, description);
+}
+/** The rest of the registry has the distances of its symbols from Symbol.iterator, which do not keep them. */
+const passingSymbols = new Map();
+let pruneSymbolsAt = 4096;
+function symbolIfKept(key, distance) {
+  const symbol = $c_symbol_behind(Symbol.iterator, distance | 0);
+  return symbol?.$$key === key ? symbol : undefined;
+}
+function passingSymbol(key, description) {
+  "use shared";
+  "use rare";
+  const known = symbolIfKept(key, passingSymbols.get(key) ?? 0);
+  if (known) return known;
+  if (passingSymbols.size >= pruneSymbolsAt) {
+    passingSymbols.forEach((distance, other) => void (symbolIfKept(other, distance) || passingSymbols.delete(other)));
+    pruneSymbolsAt = passingSymbols.size + (passingSymbols.size >> 2) + 4096;
+  }
+  const symbol = newSymbol(description, key);
+  return (passingSymbols.set(key, ($c_address_of(symbol) - $c_address_of(Symbol.iterator)) | 0), symbol);
 }
 const registeredSymbol = name => symbolFor(`@${name}`, name);
 __native(Symbol, function (description) {

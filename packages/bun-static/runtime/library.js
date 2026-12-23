@@ -772,7 +772,7 @@ implement(String.prototype, {
   normalize(given = "NFC") {
     const [s, form] = [textOf(this), `${given}`];
     const n = form === "NFC" ? 0 : form === "NFD" ? 1 : form === "NFKC" ? 2 : form === "NFKD" ? 3 : -1;
-    const out = n < 0 ? undefined : !$c_str_is_wide(s) && utf8Of(s).length === s.length ? s : $c_str_normalize(s, n);
+    const out = n < 0 ? undefined : !$c_str_is_wide(s) && $c_str_utf8_size(s) === s.length ? s : $c_str_normalize(s, n);
     if (out === "" && s !== "") throwTooLong();
     return out ?? ask("this method of a primitive", s, "normalize", form);
   },
@@ -888,10 +888,12 @@ function bufferSourceOf(o) {
 }
 function bufferOfText(text, encoding) {
   "use inline";
+  if (__inParts && text.length > MAX_BYTES / 3 && isTooLongToEncode(text, encoding))
+    return hostOnly(forward(Buffer.from, Buffer, text, encoding));
   if (text.length > HUGE && (typeof encoding !== "string" || isUTF8(encoding)))
     return encodedInto($typed("Buffer", roomForUTF8(text)), text);
   const binary = toBinary(text, typeof encoding === "string" ? textOnly(encoding) : "utf8");
-  if (binary.length > HUGE) needRoomForBytes(binary.length);
+  if (binary.length > HUGE) needBuffer(binary.length);
   return filledWith($typed("Buffer", binary.length), binary);
 }
 function bufferOfItems(items, length) {

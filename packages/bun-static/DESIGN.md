@@ -321,6 +321,7 @@ A stored reference is 32 bits, and the image needs no relocation (`static_tier/l
 | `0x55800000`  | Allocator state, and the table of runtime functions                 |
 | `0x59800000`  | The program's stack, 64 MB. Objects on it need 32-bit addresses too |
 | `0x5d800000`  | The heap, 2.5 GB. About 400 MB under AddressSanitizer               |
+| `0xfe000000`  | [Shared shapes](#long-strings), 32 MB                               |
 | `0x100000000` | The upper heap, up to 20 GB. It is not reserved                     |
 
 The executable and its embedded files have to end below these. They are reserved before any initializer runs, since the heap of libc may start among them.
@@ -835,6 +836,16 @@ The mover compresses old strings of 768 bytes to 2 MB (`cold.h`, `--without comp
 
 With `--without cold`, only a rest compresses, and every read expands.
 
+### Long strings
+
+A string has up to 2^31 - 1 characters. Its length is where an object has its shape, and many tests of a shape do not look at the tag.
+
+- **Shared shapes are above all lengths,** at `SHAPES`. Those of the image and of a prebuilt heap are mapped there.
+- **Unique shapes are cells,** so a length can equal one. `note_length` runs before any string or view that long exists. It clears the caches, and from then on they refuse what such a one could spell (`may_be_spelled`). Only caches compare with unique shapes.
+- **Closed and open programs stop 2^16 earlier** (`tooLong` in `snapshot.ts`). Half of that lets a short addition go without a check, and the other half keeps a position plus a small constant in 32 bits. A program that mentions `MAX_STRING_LENGTH` has the exact limit.
+- **A sum that grows very long stays in pieces** (`grows_in_pieces`), since doubling a buffer would take three times its size.
+- **An array still ends at 2^29 elements.** What makes one in a single step throws (`needList`).
+
 ### Bytes outside
 
 A typed array has a pointer of 64 bits where a list has its data and its capacity, so its bytes may be anywhere (`outside.h`).
@@ -843,7 +854,7 @@ A typed array has a pointer of 64 bits where a list has its data and its capacit
 - **A keeper stands for each block.** It is a cell of 16 bytes that never moves. The owner of the bytes marks it, and so does any word of 64 bits among the roots that points into the block. So ages, cards and tours need nothing new. The keepers are swept before the pages.
 - **Blocks are paced as large cells are.** They count for what is live and for rests (`pages_in_use`), but not for the room in the heap.
 - **Free blocks are joined,** and the smallest hole that fits is taken. Short blocks are cut from a run of up to 1 MB. Dirty holes go back to the system when there are too many, when they have long been of no use, and in a rest.
-- **Lengths.** An `ArrayBuffer` ends at 4 GB, and a view at 2^29 elements. A closed or open program that mentions narrow views may have those up to 4 GB. Such a length may equal a shape. So no site is filled for a layout that a long view spells (`note_long_view`), and a guess of the shape alone also tests the tag. Parts have neither, so there a longer view is the engine's, over the same bytes.
+- **Lengths.** An `ArrayBuffer` ends at 4 GB, and a view at 2^29 elements. A closed or open program that mentions narrow views may have those up to 4 GB. Such a length may equal a shape. So no site is filled for a layout that a long view spells (`note_long_view`), and a guess of the shape alone also tests the tag. In parts they end at 2 GB, [below the shapes](#long-strings), and a longer view is the engine's, over the same bytes.
 
 ### A full heap
 

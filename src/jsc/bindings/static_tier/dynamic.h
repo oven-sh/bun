@@ -46,12 +46,10 @@ typedef struct Property { Key key; u32 flags; } Property;
 // If it `ascends`, it is unique, and its keys are integers in ascending order.
 static_assert(1 << 30 <= HEAP);
 typedef struct Shape { u32 flags, count, capacity : 29, has_heap_keys : 1, ascends : 1, has_plain_names : 1; R properties, index, parent; u32 uses; u8 expected : 7, has_plain_tag : 1, credit; u16 declared; u32 name; } Shape;
-// The size of a permanent cell that is full of them.
-constexpr u64 SHAPE_BLOCK = 2048;
 enum { OF_LITERAL = 1, FIRST_STRUCT };
 // Whether all that follows an index among the keys is greater indices.
 enum { ASCENDING = 1, NOT_ASCENDING };
-// Behind the header, or behind the four words of an array. No length is as large as an address, so a cache can test any reference. But see "note_long_view".
+// Behind the header, or behind the four words of an array. Hardly any length is as large as a shape, so a cache can test any reference. But see "may_be_length" and "note_long_view".
 // `room` is capacity << 1, plus 1 if the slots are an allocation. A new function has no room, and the slots of its FunctionKind.
 typedef struct Body { R shape, proto; Slots slots; u32 room; } Body;
 // What the functions of parts have in common with many others.
@@ -343,7 +341,19 @@ INLINE void remember_for_good(Access access, const Body* b, Key key, u32 where, 
   Memo* m = first_memo(access, LAYOUT(b), key);
   make_way(m), set_answer(m, Memo { b->shape, b->proto, key.word + UNUSUAL * is_unusual, where });
 }
+// The length of a long view and the low half of its pointer may spell a layout. No site answers for such a one, so code need not test the tag.
+// This filter goes by the sum of the two, which is the same for all that is left of a buffer.
+constexpr u32 SPELLED_LAYOUTS = 65521;
+NO_ROOT std::bitset<SPELLED_LAYOUTS>* spelled_layouts;
+INLINE auto is_spelled_layout(u32 shape, u32 proto) { return (*spelled_layouts)[(shape + proto) % SPELLED_LAYOUTS]; }
+// A unique shape is below SHAPES, so a long string or view may have its word for a length. No cache takes such a one once that can happen.
+INLINE B may_be_length(R shape) { return UNLIKELY(shape.word < reached_length); }
+// Most caches compare the prototype too. The data of a rope is null, and that of another string can only look like a cell of the upper heap.
+INLINE B may_be_spelled(const Body* b) {
+  return may_be_length(b->shape) && (!b->proto || b->proto.word & 2 || (spelled_layouts && is_spelled_layout(b->shape.word, b->proto.word)));
+}
 static void remember(Access access, const Body* b, Key key, u32 where, B is_unusual) {
+  if (may_be_spelled(b)) return;
   B depends = SHAPE(b)->flags & UNIQUE || (where >= IMAGE && !(access == STORES && is_unusual));
   if (UNLIKELY(depends && !free_dependent && dependent_count + 1 == std::size(dependents))) forget_everything();
   Memo* m = first_memo(access, LAYOUT(b), key);
@@ -357,20 +367,17 @@ static void remember(Access access, const Body* b, Key key, u32 where, B is_unus
 INLINE Answer store_answer(const Memo* m) {
   return { m->shape, m->proto, is_own(m) ? 0 : m->where, is_own(m) ? m->where : 8 * ((Shape*)R_P(address_for(m->where)))->count - 8, m->key & ~UNUSUAL };
 }
-// The length of a long view and the low half of its pointer may spell a layout. No site answers for such a one, so code need not test the tag.
-// This filter goes by the sum of the two, which is the same for all that is left of a buffer.
-constexpr u32 SPELLED_LAYOUTS = 65521;
-NO_ROOT std::bitset<SPELLED_LAYOUTS>* spelled_layouts;
-INLINE auto is_spelled_layout(u32 shape, u32 proto) { return (*spelled_layouts)[(shape + proto) % SPELLED_LAYOUTS]; }
 RARE void note_long_view(u32 length, P bytes) {
   if (!program.realm) return;
   spelled_layouts = spelled_layouts ?: new std::bitset<SPELLED_LAYOUTS>;
   auto is_known = is_spelled_layout(length, (u32)(u64)bytes);
+  // Parts search the memos without a look at the tag. Their views are shorter than SHAPES.
+  if (HAS_PARTS && (reach_length(i64_min(length, MAX_BYTES)), !is_known)) forget_everything();
   for (u32 n = 0; !is_known && n < BUCKETS; n++) if (buckets[n].sites) clear_bucket(n);
   is_known = true;
 }
 OUTLINE void refill_site(Site* site, const Memo* m) {
-  if (UNLIKELY(spelled_layouts) && is_spelled_layout(m->shape.word, m->proto.word)) return;
+  if (UNLIKELY(spelled_layouts) && !HAS_PARTS && is_spelled_layout(m->shape.word, m->proto.word)) return;
   set_answer(&site->answer, m >= memos + MEMOS ? store_answer(m) : Answer { m->shape, m->proto, -is_own(m), m->where, m->key & ~UNUSUAL });
   if (UNLIKELY(!site->next)) site->next = std::exchange(BUCKET(site->answer.key).sites, P_R((P)site)) ?: 1;
 }
@@ -475,6 +482,7 @@ static Shape* settle_shape(Shape);
 static void changes_above_struct(Body*, Key);
 // A mask, then a hash table of the places where generated code expects shapes. An empty one has claims in place of properties.
 static const u32* shape_places;
+static u32 new_shape_bytes;
 static Shape* place_for(Shape* s) {
   // Most shapes have none. A Bloom filter in front of the mask is small enough to stay in the cache.
   u32 word = shape_places ? *(shape_places - 1 - (s->name & *shape_places >> 4)) : 0;
@@ -482,11 +490,12 @@ static Shape* place_for(Shape* s) {
   for (u32 at = s->name; Shape* place = may_have ? (Shape*)R_P(shape_places[1 + (at & *shape_places)]) : 0; at++) {
     if (place->name == s->name && place->parent == NO_SHAPE && lives_up_to(s, place->properties)) return place;
   }
-  // Neighbors do not collide in a column.
-  static Shape *next, *end;
-  // A tour reads all words of a card, so what an earlier cell has left there would stay alive.
-  if (next >= end) next = (Shape*)memset(alloc(SHAPE_BLOCK), 0, SHAPE_BLOCK), end = next + SHAPE_BLOCK / sizeof(Shape), make_permanent((P)next);
-  return std::exchange(next, (Shape*)((P)next + ((u64)next < UPPER ? sizeof(Shape) : 64)));
+  // Neighbors do not collide in a column. The collector does not look at them, since all that they lead to is permanent.
+  u64 at = end_of_mapped_shapes() + std::exchange(new_shape_bytes, new_shape_bytes + sizeof(Shape)), end = at + sizeof(Shape);
+  if (end > LOWER_END) die("out of memory: too many shapes");
+  if (UNLIKELY(end + SEGMENT > state.shapes_end) && !provide_shapes(end)) die("out of memory");
+  if (int error = errno; UNLIKELY(end % HUGE_PAGE <= sizeof(Shape)) && madvise((P)(end & -HUGE_PAGE), LOWER_END - (end & -HUGE_PAGE), MADV_NOHUGEPAGE)) errno = error;
+  return (Shape*)at;
 }
 static u32 shapes_made;
 // A write to a shape of the image or of the build costs a page. Such a one keeps no successor, until it has been asked for many.
@@ -1477,7 +1486,7 @@ static V dyn_internal_at(V v, Site* site) {
 OUTLINE V dyn_get_for(V v, V name, V receiver) {
   Key key = to_key(name);
   if (UNLIKELY(!key)) return 0;
-  if (is_string(v) && key_index(key) < LEN(V_P(v))) return P_V(str_slice(V_P(v), key >> 1, (key >> 1) + 1));
+  if (u64 n; is_string(v) && (n = typed_index(V_P(v), key)) < LEN(V_P(v))) return P_V(str_slice(V_P(v), n, n + 1));
   if (key == REALM->length_key && (is_string(v) || (has_tag(v, ARRAY_TAG, BYTES_TAG) && v == receiver && !(dyn_state(v) & IRREGULAR)))) return f64_V(LEN(V_P(v)));
   return is_atom(key) ? get_key(start_of(v), key, receiver, 0) : get_slowly(start_of(v), key, receiver);
 }

@@ -91,11 +91,11 @@ import { ACTIONS, NEW, placeAt, places, TAIL_CALL } from "./places";
 import { created, flagsOf, isVisible, measuredOperands, written, type Plan, type Rep } from "./plan";
 import {
   byteAt,
+  bytesOf,
   CHARACTER_SIZE,
   characterAt,
   charactersOf,
   convert,
-  bytesOf,
   DATA,
   EXTRA,
   hashOfBits,
@@ -907,7 +907,7 @@ export class Emitter {
         unlikely(
           ge(
             lengths.reduce((a, b) => add(a, b), int(0)),
-            T.MAX_LENGTH,
+            this.plan.inference.snapshot.tooLong,
           ),
         ),
       ),
@@ -1599,8 +1599,7 @@ export class Emitter {
         return this.#ifIntegers(a, a, this.made(this.double(a), "f64"), x => this.made(x, "i64"));
       case "position": {
         if (a.rep === "i64" && a.type.lo >= i.type.lo && a.type.hi <= i.type.hi) return this.result(a);
-        const { maxBytes } = plan.inference.snapshot;
-        const fits = (x: Node) => likely(below(add(x, maxBytes), 2 * maxBytes));
+        const fits = (x: Node) => likely(below(add(x, T.MAX_LENGTH), 2 ** 31 - 1));
         return this.made(
           once(this.#truncated(a), x => choose(fits(x), x, native("num_clamp", this.double(a)))),
           "i64",
@@ -2601,6 +2600,8 @@ export class Emitter {
         .values()
         .some(c => c.attributed || plan.layout(c).table || plan.slots(c).some(s => plan.isTraced(s.type))),
       max_bytes: plan.inference.snapshot.maxBytes,
+      max_position: plan.inference.snapshot.maxPosition,
+      too_long: plan.inference.snapshot.tooLong,
       has_ropes: +!plan.options.without.includes("ropes"),
       descriptions: image.array(descriptions),
       ...image.finish(),

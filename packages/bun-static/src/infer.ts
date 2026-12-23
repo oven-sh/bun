@@ -18,7 +18,7 @@ import {
   WALKERS,
   type Code,
 } from "./lower";
-import { COUNT_BYTES, NATIVES } from "./natives";
+import { COUNT_BYTES, countsCharacters, NATIVES } from "./natives";
 import { ACTIONS, places, TAIL_CALL } from "./places";
 import { RUNTIME } from "./runtime";
 import { contains, HIDDEN, isFunction, prefixOfName, type Fn, type Node, type Var } from "./scope";
@@ -440,6 +440,7 @@ export class Inference {
 
   constructor(public snapshot: Snapshot) {
     T.forgetClasses();
+    T.limitTexts(snapshot.maxText);
     // How far an earlier attempt got must not show in the image.
     [this.thrown.id, this.#definesAccessors.id, nextSlot] = [0, 1, 2];
     this.#environment = snapshot.prelude("ENVIRONMENT");
@@ -1258,7 +1259,9 @@ export class Inference {
               ? T.int(0, 2 ** 32 - 1)
               : c?.kind === "typed"
                 ? T.int(0, this.maxLength(c))
-                : T.LENGTH;
+                : type.bits & T.STRING
+                  ? T.int(0, Math.min(this.snapshot.maxText, T.INT32.hi))
+                  : T.LENGTH;
       else if (arm.how === "computed" || arm.how === "absent") t = this.#computedValue(i, arm, keys);
       else if (arm.how === "element") {
         const slot = key === undefined ? undefined : c?.tuple?.[key as any];
@@ -1362,11 +1365,11 @@ export class Inference {
       !isCounter(args[0]);
     const isOfViews = t.hi < 2 ** 34 - 2 ** 20 && (t.hi + 2 ** 12) % T.MAX_BYTES < 2 ** 13;
     const isReduced = isScaled || x === "&" || (x !== ">>" && !isOfViews && (t.hi + 2 ** 16) % T.MAX_LENGTH > 2 ** 17);
+    const isOfText = x !== "&" && T.seemsPosition(t.hi, T.MAX_TEXT);
     const isLikely =
       t.bits & (T.DOUBLE | T.STR) ||
-      (t.hi >= 2 ** 31 - 1 && !isOfViews) ||
-      (t.hi > 2 ** 16 && isReduced) ||
-      (t.lo < 0 && mayBeFar(t));
+      (!isOfText &&
+        ((t.hi >= 2 ** 31 - 1 && !isOfViews) || (t.hi > 2 ** 16 && isReduced) || (t.lo < 0 && mayBeFar(t))));
     const isAsked = this.snapshot.signatures.sparse || hasDirective(this.current.fn, "use sparse");
     if (!(isAsked ? mayPassDense(t) : isLikely && !isCounter(position))) return;
     this.#learn(c, "strays", true);
@@ -2192,11 +2195,11 @@ export class Inference {
       case "tonumber":
         return T.toNumber(a);
       case "position": {
-        const { maxBytes } = this.snapshot;
-        const limit = (n: number) => Math.max(-maxBytes, Math.min(n, maxBytes));
+        const { maxPosition } = this.snapshot;
+        const limit = (n: number) => Math.max(-maxPosition, Math.min(n, maxPosition));
         const integers = a.bits & T.INT ? T.int(limit(a.lo), limit(a.hi)) : NEVER;
         return a.bits & T.DOUBLE
-          ? T.int(-maxBytes, maxBytes)
+          ? T.int(-maxPosition, maxPosition)
           : a.bits & ~T.INT
             ? join(integers, T.primitive(0))
             : integers;
@@ -2266,6 +2269,8 @@ export class Inference {
       case "hash":
         return T.int(0, 2 ** 29 - 1);
       case "native":
+        if (countsCharacters(i.x))
+          return T.int(NATIVES[i.x].result.lo, Math.min(NATIVES[i.x].result.hi, this.snapshot.maxText));
         if (COUNT_BYTES.has(i.x)) return T.int(NATIVES[i.x].result.lo, this.snapshot.maxBytes);
         return i.x.startsWith("symbol_") ? join(instanceOf(a.cls[0]), NATIVES[i.x].result) : NATIVES[i.x].result;
       case "prototypeOf":

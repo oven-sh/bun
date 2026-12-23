@@ -120,8 +120,12 @@ class Exchange {
     if (this.ownsBytes && outcome !== NEEDS_UNSENT) $sys.freeBytes(this.unsent);
     if (outcome === GOES_ON) this.unsent = undefined;
     else if (outcome !== NEEDS_UNSENT) this.onEnd();
-    // Slow clients must not fill the heap.
-    else if ($sys.processFact(HEAP_SIZE) > 2 ** 30) this.advance($sys.exchangeKeep, [this.id, this.unsent]);
+    // Slow clients must not fill the heap. Very many bytes are outside of it.
+    else if (
+      !(typeof this.unsent === "object" && this.unsent.length > 2 ** 29) &&
+      $sys.processFact(HEAP_SIZE) > 2 ** 30
+    )
+      this.advance($sys.exchangeKeep, [this.id, this.unsent]);
   }
   onEnd() {
     if (this.isOver) return;

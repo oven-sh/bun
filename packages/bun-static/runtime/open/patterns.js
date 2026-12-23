@@ -86,7 +86,7 @@ function speciesOfClass(constructor, otherwise) {
 function stepByProtocol(steps) {
   "use shared";
   "use rare";
-  if (steps.$$from === UNBOUNDED) return false;
+  if (steps.$$from === BEHIND_ALL_MATCHES) return false;
   if (!steps.$$matcher) {
     steps.$$flags = steps.$$searched.flags;
     (steps.$$matcher = $any(regExpLiteral(steps.$$searched))).lastIndex = steps.$$from;
@@ -94,7 +94,7 @@ function stepByProtocol(steps) {
   const [s, flags] = [textOnly(steps.$$subject), textOnly(steps.$$flags)];
   const result = executePattern(steps.$$matcher, s);
   if (result && flags.includes("g")) stepOverEmpty(steps.$$matcher, result, s, flags);
-  else steps.$$from = UNBOUNDED;
+  else steps.$$from = BEHIND_ALL_MATCHES;
   return !!(steps.$$result = result);
 }
 const stepsByProtocol = steps => followsProtocol() && (patternsChanged || !!steps.$$matcher);

@@ -8,10 +8,9 @@ __native(markCopied, o => ((o.$$isCopied = true), o));
 const stateOf = decoder => ($runtimeOnly(), decoder.$$decoding ?? badReceiver());
 /** Holds back a character that is cut off. `isStrict` leaves out one that cannot turn out valid. */
 function decodeChunk(state, chunk, isLast, isStrict) {
-  if (MAX_BYTES > 2 ** 29 && chunk.length >= 2 ** 29) refuseLargeFile();
   const { held } = state;
   if (isLast) state.held = "";
-  if (held && chunk.length > HUGE) needRoomForBytes(held.length + chunk.length);
+  if (held && chunk.length > HUGE) needBuffer(held.length + chunk.length);
   const bytes = held ? filledWith($typed("Buffer", held.length + chunk.length), held) : chunk;
   if (held) $c_bytes_move(bytes, held.length, chunk, 0, chunk.length);
   let at = bytes.length - 1;
@@ -34,7 +33,7 @@ function decodeGroups(state, chunk, isLast) {
   "use rare";
   const [held, encoding] = [textOnly(state.held), textOnly(state.encoding)];
   if (isLast) state.held = "";
-  if (held && chunk.length > HUGE) needRoomForBytes(held.length + chunk.length);
+  if (held && chunk.length > HUGE) needBuffer(held.length + chunk.length);
   const bytes = held ? filledWith($typed("Buffer", held.length + chunk.length), held) : chunk;
   if (held) $c_bytes_move(bytes, held.length, chunk, 0, chunk.length);
   let end = isLast ? bytes.length : bytes.length - (bytes.length % (encoding === "utf16le" ? 2 : 3));
@@ -47,7 +46,6 @@ const withEnd = (text, end) => (text.length > HUGE && end ? [text, end].join("")
 const WINDOWS_1252 = "€\x81‚ƒ„…†‡ˆ‰Š‹Œ\x8dŽ\x8f\x90‘’“”•–—˜™š›œ\x9džŸ";
 function fromWindows1252(bytes) {
   "use rare";
-  if (MAX_BYTES > 2 ** 29 && bytes.length >= 2 ** 29) refuseLargeFile();
   let [out, from] = ["", 0];
   const text = latin1Of(bytes);
   for (let at = 0; at < text.length; at++)
@@ -283,9 +281,9 @@ function addGraphemes(segments, input, from, count) {
       : "";
   const length = (ends || input).length;
   $reserve(segments, segments.length + length);
-  for (let index = from & 536870911, n = 0; n < length; n++) {
+  for (let index = from & 0x7fffffff, n = 0; n < length; n++) {
     if (ends && !$c_str_code(ends, n)) continue;
-    const end = (from + n + 1) & 536870911;
+    const end = (from + n + 1) & 0x7fffffff;
     const segment = end === index + 1 ? $c_str_unit($c_str_code(input, index)) : $c_str_slice(input, index, end);
     ($push(segments, { segment, index, input }), (index = end));
   }
@@ -402,7 +400,9 @@ implement(String.prototype, {
   },
   toWellFormed() {
     const s = textOf(this);
-    return isWellFormed(s) ? s : fromUTF8(bytesOf(s), 2 ** 29);
+    if (isWellFormed(s)) return s;
+    if (s.length > HUGE && !$c_str_fits(s.length, 1)) throwTooLong();
+    return $c_str_well_formed(s);
   },
 });
 __native(escape, given => {

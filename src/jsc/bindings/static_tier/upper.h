@@ -38,19 +38,21 @@ static B may_map_heap_to(u64 end) {
   void* room = mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   return room != MAP_FAILED && !munmap(room, size);
 }
-// So no cell lies on both sides of 4 GB, nor where small negative numbers point. The empty entries of caches are among those.
-static void block_last_lower_pages(void) {
+// The shapes lie between the two heaps. To the collector they are a cell without references that never dies.
+// It reaches 4 GB, so no other lies on both sides of that, nor where small negative numbers point. The empty entries of caches are among those.
+static void enclose_shapes(void) {
   if (UPPER_END <= UPPER) return;
   page_top = UPPER / PAGE, state.used_pages += page_top - LOWER_PAGES;
   for (u64 n = LOWER_PAGES; n < page_top; n++) page_state[n] = USED, state.pages[n] = Page { .head = LOWER_PAGES };
   Page& head = state.pages[LOWER_PAGES];
   head.count = page_top - LOWER_PAGES, head.used = FOREVER, head.has_only_numbers = head.is_bytes = true;
 }
+INLINE u64 end_of_mapping(void) { return upper_size ? heap_end() : LOWER_END; }
 // As below, a little more is readable than is used.
 static B map_heap_to(u64 end) {
-  if ((lean.is_on && !upper_size && !map_pages(FIRST_PAGE, LOWER_PAGES)) || !may_map_heap_to(end)) return false;
-  P from = R_P(heap_end() + (lean.is_on ? SEGMENT : MAX_SYSTEM_PAGE));
-  u64 size = end - heap_end();
+  if ((lean.is_on && !upper_size && !(map_pages(FIRST_PAGE, LOWER_PAGES) && provide_shapes(LOWER_END))) || !may_map_heap_to(end)) return false;
+  P from = R_P(end_of_mapping() + (lean.is_on ? SEGMENT : MAX_SYSTEM_PAGE));
+  u64 size = end - end_of_mapping();
   P room = (P)mmap(from, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (room == MAP_FAILED) return false;
   if (room != from || !extend_marks(end) || (!upper_size && !Patcher().run())) return munmap(room, size), false;
@@ -58,8 +60,8 @@ static B map_heap_to(u64 end) {
   if (getpagesize() > 16 << 10) madvise(room, size, MADV_NOHUGEPAGE);
   else if (HAS_PARTS) madvise(room, size, MADV_HUGEPAGE);
   if (Marker none {}; is_touring) end_tour(none);
-  if (!upper_size) clear_columns(), block_last_lower_pages();
-  return state.upper_size = upper_size = end - UPPER, true;
+  if (!std::exchange(upper_size, state.upper_size = end - UPPER)) enclose_shapes();
+  return true;
 }
 static B extend_heap_to(u64 least) {
   constexpr u64 step = 64 << 20;
@@ -72,7 +74,10 @@ static B extend_heap_to(u64 least) {
   return true;
 }
 // Returns whether so many bytes fit behind all that is in use. It does not collect.
-RARE B extend_heap(u64 bytes) { return !is_collecting && bytes < UPPER_END && extend_heap_to(std::max(page_top * PAGE, UPPER) + 2 * PAGE + bytes); }
+RARE B extend_heap(u64 bytes) {
+  u64 end = (page_top + 2) * PAGE + bytes;
+  return !is_collecting && bytes < UPPER_END && extend_heap_to(upper_size || end <= HEAP_END ? end : std::max(end, UPPER + 2 * PAGE + bytes));
+}
 // The same question, but it does not start an upper heap.
 RARE B could_extend_heap(u64 bytes) {
   if (upper_size || was_heap_refused || !may_extend_heap()) return extend_heap(bytes);

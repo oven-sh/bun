@@ -60,7 +60,7 @@ static Rope cold_rope(P s, P room, u64 size, auto make) {
   u64 cell = 16 + size, first = cell <= 1536 ? size : (cell > PAGE ? cell & -PAGE : std::bit_floor(cell)) - 16;
   if (first <= ((Parcel*)room)->starts[0]) first = size;
   R left = P_R(make(room, first)), right = first < size ? (UNTYPED(u32, room + first - 4) = Parcel::MARK, P_R(make(room + first - 4, size - first + 4))) : 0;
-  return Rope { { { STRING_TAG }, LEN(s), 0, EXTRA(s) | VIEW }, left, right, is_whole_piece(s) ? size_of_piece(s) : 0, 0, COMPRESSED };
+  return Rope { { { STRING_TAG }, LEN(s), 0, EXTRA(s) | VIEW }, left, right, size_to_keep(s), 0, COMPRESSED };
 }
 
 // Of unpacking so many characters, roughly in nanoseconds.

@@ -31,14 +31,13 @@ struct Request {
     double numbers[4];
     int fd;
 };
-// The static heap has no longer sequence, so nothing stands in its place.
+// The static heap has no longer view, so nothing stands in its place.
 constexpr size_t maxLength = 1 << 29;
 struct Reply {
     List* list;
     void (*addNumber)(List*, double) = [](List* to, double x) { to->emplace_back(x); };
     void (*addText)(List*, const BunString&) = [](List* to, const BunString& given) {
-        String text = given.toWTFString();
-        to->push_back(text.length() < maxLength ? Value(std::move(text)) : Value());
+        to->push_back(Value(given.toWTFString()));
     };
     void (*addBytes)(List*, const uint8_t*, size_t) = [](List* to, const uint8_t* bytes, size_t count) {
         to->push_back(count < maxLength ? Value(Buffer(std::span(bytes, count))) : Value());

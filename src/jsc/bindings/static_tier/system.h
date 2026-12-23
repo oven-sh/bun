@@ -66,7 +66,7 @@ static i64 sys_open_cached(P name) {
   return Natives::Files::openCached(Path(name), size);
 }
 static B sys_read_cached(i64 fd, P bytes) { return Natives::Files::readCached(fd, { (u8*)BYTES_OF(bytes), LEN(bytes) }); }
-INLINE B is_read_at_once(u64 size) { return size >= 16 && size < MAX_LENGTH && !cannot_get_pages_for(4 * size); }
+INLINE B is_read_at_once(u64 size) { return size >= 16 && size < TOO_LONG && (size < MAX_LENGTH ? !cannot_get_pages_for(4 * size) : has_room(4 * size)); }
 // Of a file in UTF-8, or null. ASCII is read into the string itself. Other bytes are freed once they are decoded, if they are many.
 static P sys_file_text(i64 fd, u64 size) {
   if (!is_read_at_once(size)) return 0;
@@ -200,6 +200,7 @@ static P str_normalize(P s, u64 form) {
   u16 others = !IS_WIDE(s);
   for (u16 c : std::span((u16*)CHARS(s), IS_WIDE(s) * LEN(s))) others |= (c >= 0xa0) & ((u16)(c - 0x2012) > 4) & ((u16)(c - 0x2018) > 11) & ((u16)(c - 0x2500) >= 0x300);
   if (!others) return s;
+  if (LEN(s) > MAX_LENGTH) return 0;
   UErrorCode error = U_ZERO_ERROR;
   auto* normalizer = std::array { unorm2_getNFCInstance, unorm2_getNFDInstance, unorm2_getNFKCInstance, unorm2_getNFKDInstance }[form & 3](&error);
   // A long result is measured, and then written in its place.
@@ -272,6 +273,7 @@ static i64 str_collate(P a, P b, u64 options) {
   if (char16_t both[128 + 8]; LEN(a) + LEN(b) <= 128) return copy_wide(copy_wide((P)both, a), b), ucol_strcoll(collator, both + same, LEN(a) - same, both + LEN(a) + same, LEN(b) - same);
   if (is_narrow && simdutf::validate_ascii(DATA(a), LEN(a)) && simdutf::validate_ascii(DATA(b), LEN(b)))
     return ucol_strcollUTF8(collator, DATA(a), LEN(a), DATA(b), LEN(b), &error);
+  if (std::max(LEN(a), LEN(b)) > MAX_LENGTH) return 2;
   return ucol_strcoll(collator, view_of(a).upconvertedCharacters(), LEN(a), view_of(b).upconvertedCharacters(), LEN(b));
 }
 static UBreakIterator* graphemes_in(P wide, u64 from) {

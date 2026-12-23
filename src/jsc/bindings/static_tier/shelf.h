@@ -97,7 +97,7 @@ RARE void evict_strings(void) {
     if (!copy) die("out of memory");
     Sequence piece { {}, LEN(s), P_R(shelf.items[n].characters), IS_WIDE(s) };
     shelf.items[n].characters = (P)memcpy(copy, DATA(&piece), bytes_of_text(s));
-    ROPE(s)->left = P_R(EMPTY), ROPE(s)->split = is_whole_piece((P)&piece) ? size_of_piece((P)&piece) : 0;
+    ROPE(s)->left = P_R(EMPTY), ROPE(s)->split = size_to_keep((P)&piece);
     if (cell_of(n + 1) == cell) continue;
     shelf.evicted += size_of_cell(cell), shelf.has_been_full = true, until_collection = i64_min(until_collection, -1);
     if (INSPECTS(THE_REST)) Fast::inspect_eviction(R_P(cell));

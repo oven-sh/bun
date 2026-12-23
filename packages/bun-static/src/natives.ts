@@ -8,6 +8,9 @@ const STRING = T.make(T.STR);
 const OPTIONAL_STRING = T.make(T.STR | T.UNDEF);
 const VOID = T.make(T.UNDEF);
 const POSITION = T.int(-1, T.MAX_LENGTH);
+const [IN_TEXT, CHARACTERS] = [T.int(-1, 2 ** 31 - 1), T.int(0, 2 ** 31)];
+/** Whether the result is at most the "maxText" of the program. */
+export const countsCharacters = (name: string) => [IN_TEXT, CHARACTERS].includes(NATIVES[name].result);
 
 /** What generated code checks that an operand is, unless its type says so. */
 export const OPERAND_KINDS: Record<string, string> = { s: "string", t: "%typed" };
@@ -18,7 +21,7 @@ const LIBM =
 
 /** Their results go up to the size of the program's largest buffer. */
 export const COUNT_BYTES = new Set(
-  "num_clamp bytes_move bytes_find bytes_encode typed_find array_find_integer host_view_size".split(" "),
+  "bytes_write bytes_move bytes_find bytes_encode typed_find array_find_integer host_view_size".split(" "),
 );
 
 export const NATIVES: Record<string, { params: string; result: T.Type }> = {
@@ -28,7 +31,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   num_fround: native("d", DOUBLE),
   num_imul: native("ii", T.INT32),
   num_clz: native("i", T.int(0, 32)),
-  num_clamp: native("d", T.int(-T.MAX_LENGTH, T.MAX_LENGTH)),
+  num_clamp: native("d", T.int(-T.MAX_BYTES, T.MAX_BYTES)),
   str_secret_hash: native("s", T.int(0, 2 ** 29 - 1)),
   num_secret_hash: native("d", T.int(0, 2 ** 29 - 1)),
   relink_chains: native("tti", VOID),
@@ -72,7 +75,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   str_of_units: native("t", STRING),
   typed_repeat: native("tiii", VOID),
   str_repeat: native("si", STRING),
-  str_find_last: native("ssi", POSITION),
+  str_find_last: native("ssi", IN_TEXT),
   str_digits: native("si", T.int(-1, T.SAFE)),
   str_is_wide: native("s", T.make(T.BOOL)),
   num_precision: native("di", STRING),
@@ -81,7 +84,8 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   str_unescape_uri: native("si", OPTIONAL_STRING),
   str_map_case: native("st", OPTIONAL_STRING),
   str_is_well_formed: native("s", T.make(T.BOOL)),
-  str_utf8_size: native("s", T.LENGTH),
+  str_well_formed: native("s", STRING),
+  str_utf8_size: native("s", T.int(0, 3 * 2 ** 31)),
   str_utf8_into: native("st", VOID),
   text_is_much: native("sii", T.make(T.BOOL)),
   str_is_plain: native("s", T.make(T.BOOL)),
@@ -93,23 +97,23 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   path_tidied: native("si", OPTIONAL_STRING),
   path_between: native("ss", OPTIONAL_STRING),
   str_piece: native("ssi", STRING),
-  str_count: native("ss", T.LENGTH),
+  str_count: native("ss", CHARACTERS),
   str_split: native("pss", T.int(0, T.MAX_LENGTH + 1)),
   str_slice: native("sii", STRING),
   str_offset: native("s", T.INT32),
   str_excerpt: native("sii", STRING),
   key_slice: native("sii", STRING),
-  str_find: native("ssi", POSITION),
+  str_find: native("ssi", IN_TEXT),
   str_matches: native("ssi", T.make(T.BOOL)),
   str_case: native("si", T.make(T.STR | T.UNDEF)),
   str_float: native("s", DOUBLE),
-  text_quote: native("is", T.LENGTH),
+  text_quote: native("is", CHARACTERS),
   array_expect: native("i", VOID),
   address_of: native("p", T.int(0, BOX - 1)),
-  text_begin: native("", T.LENGTH),
+  text_begin: native("", CHARACTERS),
   text_reset: native("i", VOID),
-  text_add: native("is", T.LENGTH),
-  text_replace: native("isiis", T.LENGTH),
+  text_add: native("is", CHARACTERS),
+  text_replace: native("isiis", CHARACTERS),
   str_splice: native("siis", OPTIONAL_STRING),
   str_add_up: native("ssss", OPTIONAL_STRING),
   re_expand: native("ssi", OPTIONAL_STRING),
@@ -120,13 +124,13 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   json_leaf: native("s", T.make(T.STR | T.DOUBLE | T.BOOL | T.NULLISH)),
   json_key: native("s", OPTIONAL_STRING),
   json_take: native("si", T.make(T.BOOL)),
-  text_number: native("id", T.LENGTH),
-  text_unit: native("ii", T.LENGTH),
-  text_key: native("iiss", T.LENGTH),
+  text_number: native("id", CHARACTERS),
+  text_unit: native("ii", CHARACTERS),
+  text_key: native("iiss", CHARACTERS),
   word_error: native("ssii", STRING),
   quoted_text: native("", STRING),
   re_is_valid: native("ss", T.make(T.BOOL)),
-  re_search: native("psii", POSITION),
+  re_search: native("psii", IN_TEXT),
   re_adopt: native("p", VOID),
   array_append: native("ppii", T.make(T.BOOL)),
   array_find_integer: native("pi", T.int(-2, T.MAX_LENGTH)),
@@ -137,7 +141,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   wasm_leave_source: native("i", VOID),
   wasm_new_type: native("s", T.LENGTH),
   wasm_signature: native("i", OPTIONAL_STRING),
-  re_capture: native("i", POSITION),
+  re_capture: native("i", IN_TEXT),
   re_set: native("ii", VOID),
   host_number: native("d", VOID),
   host_text: native("s", VOID),
@@ -250,7 +254,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   str_normalize: native("si", OPTIONAL_STRING),
   str_collate: native("ssi", T.int(-1, 2)),
   str_graphemes: native("sii", OPTIONAL_STRING),
-  str_grapheme_start: native("si", POSITION),
+  str_grapheme_start: native("si", IN_TEXT),
   sys_has_usual_locale: native("", T.make(T.BOOL)),
   sys_zone_name: native("d", OPTIONAL_STRING),
   sys_zone_offset_anywhen: native("di", DOUBLE),

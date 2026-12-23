@@ -65,6 +65,7 @@ public:
   enum { RUNNING, BEFORE, AFTER } phase = RUNNING;
   P holder = 0;
   static B is_in_image(u64 p) { return p - IMAGE < program.data_size + symbol_bytes; }
+  static B is_among_shapes(u64 p) { return p >= SHAPES && p < end_of_mapped_shapes() + new_shape_bytes; }
   static B is_in_pages(u64 p) { return p - HEAP < page_top * PAGE - HEAP && page_state[p / PAGE] == USED; }
   void describe(int fd, const char* role, u32 p) {
     if (!p) return;
@@ -74,7 +75,7 @@ public:
     for (u32 at = 0; at < 40 && (p < HEAP || at < size_of_cell(cell)); at += 4) dprintf(fd, " %x", UNTYPED(u32, R_P(cell) + at));
     auto print = [&](u32 s) { if (is_in_image(s) && TAG(R_P(s)) == STRING_TAG && !IS_WIDE(R_P(s))) dprintf(fd, " %.*s", std::min(+LEN(R_P(s)), 30u), DATA(R_P(s))); };
     if (P o = R_P(cell); program.realm && has_bit(used, cell) && (p < HEAP || has_objects(*PAGE_OF(p))) && is_object(cell))
-      if (Shape* s = shape_of(o); (is_in_image((u64)s) || is_in_pages((u64)s)) && (is_in_image(s->properties) || is_in_pages(s->properties)))
+      if (Shape* s = shape_of(o); (is_in_image((u64)s) || is_in_pages((u64)s) || is_among_shapes((u64)s)) && (is_in_image(s->properties) || is_in_pages(s->properties)))
         for (Property property : std::span(PROPERTIES(s), std::min(s->count, 6u))) print(property.key);
     dprintf(fd, "\n");
   }
@@ -353,7 +354,7 @@ public:
   }
   // A list of bodies stands in for the barrier.
   B shape(Body* b) {
-    if (!storage((P)&b->shape, sizeof(Shape), sizeof(Shape), false)) return false;
+    if (!is_among_shapes(b->shape) && !storage((P)&b->shape, sizeof(Shape), sizeof(Shape), false)) return false;
     Shape* s = SHAPE(b);
     need(may_have_shape(b, s) || has_bit(gone, P_R(holder)), "an object does not fit its struct");
     // Of garbage, the marker only reads the count.
@@ -441,7 +442,7 @@ public:
     auto check = [&](u64 p, const char* what) { need(p < first_own() || p >> 32 || cell_with(p), what, p); };
     for (Access access : { READS, STORES })
       for (Memo& memo : std::span(memos + access * MEMOS, program.realm ? memo_masks[access] / 16 + 1 : 0))
-        if (work++; memo.shape) check(memo.proto, "a memo has a free prototype"), check(memo.shape, "a memo has a free shape");
+        if (work++; memo.shape) check(memo.proto, "a memo has a free prototype"), check(is_among_shapes(memo.shape) ? R(0) : memo.shape, "a memo has a free shape");
     for (auto recent : std::span(recent_texts, has_recent_texts * std::size(recent_texts))) check(recent.string, "a recent text is free");
     for (u32 s : small_integers) check(s, "the text of an integer is free");
     for (Mold mold : molds) for (u32 p : { mold.target, mold.root, mold.proto }) check(p, "a mold has a free cell");

@@ -225,6 +225,9 @@ function unsupportedFunction(what) {
 }
 /** Of a view. `$position` goes as far. */
 const MAX_BYTES = __maxBytes;
+/** For a string. It may be 2 ** 31. */
+const TOO_LONG = __tooLong;
+const BEHIND_ALL_MATCHES = __maxText;
 /** Of an ArrayBuffer. */
 const MAX_BUFFER = 2 ** 32 - 1;
 /** The ids of timers, and of what the engine is sent, start over behind this. */
@@ -233,7 +236,7 @@ const indexOf = x => $position(+x);
 const farPosition = n => (n < 0 ? 0 - ($min(-n, 4294967295) >>> 0) : $min(n, 4294967295) >>> 0);
 function relative(x, length, fallback) {
   if (x === undefined) return fallback;
-  const n = length > MAX_BYTES ? farPosition(+x) : indexOf(x);
+  const n = length > __maxPosition ? farPosition(+x) : indexOf(x);
   return n < 0 ? $max(length + n, 0) : $min(n, length);
 }
 
@@ -308,7 +311,7 @@ const HUGE = 2 ** 20;
 function needRoom(bytes) {
   "use shared";
   "use rare";
-  if (!$c_has_room(bytes >>> 0)) throwTooLong();
+  if (!$c_has_room(bytes < 2 ** 32 ? bytes >>> 0 : 256 * ($min(bytes / 256 + 1, 2 ** 31) >>> 0))) throwTooLong();
 }
 /** For those of a typed array, which need not be in the heap. */
 function needRoomForBytes(bytes) {
@@ -317,7 +320,15 @@ function needRoomForBytes(bytes) {
   if (!$c_has_room_for_bytes(bytes >>> 0)) throwTooLong();
   if (__inParts && bytes > MAX_BYTES) hasHugeBytes = true;
 }
+/** For one view of them. */
+function needBuffer(size) {
+  "use shared";
+  "use rare";
+  size > MAX_BYTES ? throwTooLong() : needRoomForBytes(size);
+}
 let hasHugeBytes = false;
+/** For what makes an array in one step. Where nothing could catch the error, the runtime ends the program. */
+const needList = length => void (__catches && length > 2 ** 29 && throwTooLong());
 /** For what gathers pieces for as long as its input likes. No piece is large enough to ask for room itself. */
 const isHeapNearlyFull = () => $c_is_nearly_full();
 /** The same for a list of such pieces, which may need so many bytes next. */
@@ -340,7 +351,7 @@ const needRoomToRead = s => void (s.length > HUGE && !$c_str_can_be_flat(s) && t
 function repeatFar(s, length) {
   "use shared";
   "use rare";
-  if (length >= 2 ** 29 || !$c_str_fits(length | 0, +$c_str_is_wide(s))) throwTooLong();
+  if (length >= TOO_LONG || !$c_str_fits(length | 0, +$c_str_is_wide(s))) throwTooLong();
   return $c_str_repeat(s, length | 0);
 }
 function padFar(s, length, filler, atEnd) {
@@ -658,13 +669,16 @@ const isDynamicArray = list => __open && $isDynamic(list) && $is(list, "array");
 /** Whether the runtime can copy from the one to the other, which is new or regular. */
 const areDynamic = (out, list) => isDynamicArray(out) && $isDynamic(list);
 function append(out, source) {
+  if (typeof source === "string") needList(out.length + source.length);
   if ($isSparse(source)) SPARSE.limit(source);
-  if ($is(source, "indexed") && !$isSparse(out)) $reserve(out, out.length + source.length);
+  if ($is(source, "indexed") && !$isSparse(out))
+    (needList(out.length + source.length), $reserve(out, out.length + source.length));
   if (!__open && $is(source, "array") && source.length > 8 && $c_array_append(out, source, 0, source.length))
     return out;
   for (const item of source) {
     // A match takes far more than its text.
     if (!__open && !$is(source, "host") && source instanceof MatchSteps) needRoomForNext(out.length);
+    if (!$is(source, "indexed") && typeof source !== "string" && !$isSparse(out)) needList(out.length + 1);
     $push(out, item);
   }
   return out;
@@ -1051,7 +1065,7 @@ function flattenInto(out, list, depth) {
   for (let i = 0; i < list.length; i++) {
     if (!$present(list, i)) continue;
     const item = spreadable($at(list, i), depth > 0);
-    depth > 0 && $is(item, "array") ? flattenInto(out, item, depth - 1) : $push(out, item);
+    depth > 0 && $is(item, "array") ? flattenInto(out, item, depth - 1) : (needList(out.length + 1), $push(out, item));
   }
   return out;
 }
@@ -1059,6 +1073,12 @@ function concatItem(out, item) {
   "use sparse";
   if (__mentions.spreadable && $is(item, "object") && item[Symbol.isConcatSpreadable] !== undefined)
     $unsupported("Symbol.isConcatSpreadable");
+  addListOrItem(out, item);
+}
+function addListOrItem(out, item) {
+  "use sparse";
+  "use inline";
+  if (__inParts && $is(item, "array") && !$isSparse(item) && !$isSparse(out)) needList(out.length + item.length);
   $is(item, "array") ? copyRange(out, item, 0, item.length) : $push(out, item);
 }
 const spreadsByIndex = () => true;
@@ -1085,6 +1105,7 @@ function arrayFrom(source, f) {
   const method = kindOfHost(source) === HostKind.LIST ? Array.prototype.values : source[Symbol.iterator];
   if (method != null && typeof method !== "function") throwTypeError(`Array${NOT_A_METHOD}`);
   if (method != null) {
+    if ($is(source, "typed") || typeof source === "string") needList(source.length);
     if ($isSparse(source) && SPARSE.length(source) > 2 ** 28) SPARSE.items(out, source, f);
     else if ($is(source, "indexed") || $is(source, "host"))
       for (const item of source) $push(out, f === undefined ? item : f(item, out.length));
@@ -2328,7 +2349,7 @@ function trimmed(s, start, end) {
 function padding(s, length, filler) {
   const count = indexOf(length) - s.length;
   const unit = filler === undefined || count <= 0 ? " " : `${filler}`;
-  if (count + s.length >= 2 ** 29 && unit) throw new RangeError("Out of memory");
+  if (count + s.length >= TOO_LONG && unit) throw new RangeError("Out of memory");
   if (__inParts && count > HUGE && unit) return repeatFar(unit, count);
   return count > 0 ? $c_str_repeat(unit, count) : "";
 }
@@ -2551,7 +2572,7 @@ function writeJSON(at, x, gap, indent, depth, replacer, names, ancestor) {
   if (typeof x !== "object" || x === null) return $c_text_add(at, x === true ? "true" : x === false ? "false" : "null");
   if (rawTextOf(x)) return $c_text_add(at, rawTextOf(x));
   if (x === ancestor) throwTypeError("JSON.stringify cannot serialize cyclic structures.");
-  if (depth >= 40000 || at >= 2 ** 29) throw newStackOverflow(depth < 40000);
+  if (depth >= 40000 || at >= TOO_LONG) throw newStackOverflow(depth < 40000);
   // A cycle soon leads back to the one at the last depth that is a power of two.
   if (!(depth & (depth - 1))) ancestor = x;
   const inner = gap && indent + gap;
@@ -2651,6 +2672,7 @@ function readMembers(text, depth) {
     if (!$c_json_take(text, 93))
       do {
         if ($c_re_capture(0) > nextLookInJSON) needRoomForJSON(16 * list.length);
+        needList(list.length + 1);
         $push(list, readJSON(text, depth + 1));
       } while (lastOfJSON() === 44);
     return lastOfJSON() === 93 ? ($c_json_take(text, 0), list) : refuseJSON(text);

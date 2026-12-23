@@ -111,14 +111,15 @@ static B provide_up_to(u64& end, u64 wanted) {
   return wanted <= end || (provide(end, wanted - end) && (end = wanted));
 }
 
+INLINE u64 first_room_for_shapes(const Program& header) { return ((u64)header.shapes_size + header.built_shapes_size + 2 * SEGMENT - 1) & -SEGMENT; }
 static B reserve_addresses(void) {
-  constexpr u64 size = HEAP_END + MAX_SYSTEM_PAGE - LARGE_TABLES;
+  constexpr u64 size = LOWER_END + MAX_SYSTEM_PAGE - LARGE_TABLES;
   return lean.is_reserved = lean.is_reserved || map_at(LARGE_TABLES, size, PROT_NONE);
 }
 RARE void become_lean(void) {
   lean.is_on = true;
   u64 page = getpagesize(), stopper = std::max<u64>((syscall(SYS_brk, 0) + page - 1) & -page, LARGE_TABLES);
-  if (stopper < HEAP_END && map_at(stopper, page, PROT_NONE)) lean.stopper = stopper;
+  if (stopper < LOWER_END && map_at(stopper, page, PROT_NONE)) lean.stopper = stopper;
 #ifdef M_ARENA_MAX
   // Or glibc reserves 64 MB for each thread.
   if (limit_on(RLIMIT_AS) < 32 * GB) mallopt(M_ARENA_MAX, 1);

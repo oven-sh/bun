@@ -95,6 +95,7 @@ static void plan_reads(void) {
   u64 kept = (u64)notes + program.notes_size;
   advise_pages(IMAGE, IMAGE + program.data_size, MADV_RANDOM);
   advise_pages(HEAP, HEAP + program.heap_size, MADV_RANDOM);
+  advise_pages(SHAPES, end_of_mapped_shapes(), MADV_RANDOM), read_soon(SHAPES, end_of_mapped_shapes());
   advise_pages((u64)notes, kept + program.prebuilt_size, MADV_RANDOM);
   struct Read { u32 from, to; enum { SOON, AT_ONCE, BY_PAGE } how; };
   u64 code = CODE;
@@ -104,7 +105,7 @@ static void plan_reads(void) {
     else if (auto [first, end] = read_at_once(read->from, read->to); first < end) map_sparsely(std::exchange(code, end), first, SEGMENT / 2);
   map_sparsely(code, CODE + program.code_size, SEGMENT / 2);
   map_sparsely(IMAGE, IMAGE + program.data_size);
-  map_sparsely(HEAP, HEAP + program.heap_size);
+  map_sparsely(HEAP, HEAP + program.heap_size), map_sparsely(SHAPES, end_of_mapped_shapes());
   map_sparsely((u64)notes, kept + program.prebuilt_size);
   read_soon(kept, kept + program.prebuilt_size);
 }
@@ -162,6 +163,6 @@ static void map_all_sparsely(void) {
   plan_segments(false);
   map_sparsely(IMAGE, IMAGE + program.data_size);
   map_sparsely(CODE, CODE + program.code_size);
-  map_sparsely(HEAP, HEAP + program.heap_size);
+  map_sparsely(HEAP, HEAP + program.heap_size), map_sparsely(SHAPES, end_of_mapped_shapes());
   map_sparsely((u64)notes, (u64)notes + program.notes_size + program.prebuilt_size);
 }

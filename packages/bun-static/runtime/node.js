@@ -75,18 +75,24 @@ function toBinarySlowly(text, encoding) {
   const code = encodingOf(encoding);
   if (code < 0) return ask("encoding text", text, encoding, "latin1");
   if (code < 5) return code === 0 ? utf8Of(text) : code === 2 ? utf16Of(text) : text;
-  if (text.length > HUGE) needRoom(2 * text.length);
+  if (text.length > HUGE) (needRoom(text.length), needBuffer(text.length));
   const bytes = $typed("Buffer", text.length);
   return $c_bytes_text(bytes, 0, $c_bytes_encode(bytes, 0, bytes.length, text, code), 0);
 }
 function fromBinarySlowly(binary, encoding) {
   "use shared";
   "use rare";
-  if (binary.length > HUGE) needRoomForBytes(binary.length);
+  if (binary.length > HUGE) needBuffer(binary.length);
   const [code, bytes] = [encodingOf(encoding), filledWith($typed("Buffer", binary.length), binary)];
   if (code < 0) return ask("encoding text", binary, "latin1", encoding);
   for (let i = 0; code === 4 && i < bytes.length; i++) bytes[i] &= 127;
   return textOfBytes(bytes, 0, bytes.length, code === 4 ? "latin1" : textOnly($c_str_case(encoding, 0)));
+}
+function isTooLongToEncode(text, encoding) {
+  "use shared";
+  "use rare";
+  const code = encodingOf(encoding);
+  return (code < 1 ? $c_str_utf8_size(text) : code === 2 ? 2 * text.length : text.length) > MAX_BYTES;
 }
 function toBinary(text, encoding) {
   if (isUTF8(encoding) || encoding === "UTF-8") return utf8Of(text);
@@ -101,12 +107,6 @@ function toBinary(text, encoding) {
   return binary ?? toBinarySlowly(text, encoding);
 }
 function textOfBytes(bytes, from, to, encoding) {
-  if (
-    MAX_BYTES > 2 ** 29 &&
-    ($min(to, bytes.length) - from) * (encoding === "hex" ? 6 : encoding[1] === "a" && encoding[0] === "b" ? 4 : 3) >=
-      3 * 2 ** 29
-  )
-    refuseLargeFile();
   if (to - from > HUGE) needRoomToDecode(bytes, from, to, encoding);
   if (isUTF8(encoding) || encoding === "UTF-8") return $c_bytes_text(bytes, from, to, 1);
   if (isUTF16(encoding)) return $c_bytes_utf16(bytes, from, to);
@@ -115,7 +115,7 @@ function textOfBytes(bytes, from, to, encoding) {
   if (encoding === "base64url") return $c_bytes_digits(bytes, from, to, BASE64_URL, 0);
   const binary = $c_bytes_text(bytes, from, to, 0);
   if (!binary && bytes.length && encodingOf(encoding) < 0) ask("encoding text", " ", "latin1", encoding);
-  return isLatin1(encoding) || (encoding === "ascii" && utf8Of(binary).length === binary.length)
+  return isLatin1(encoding) || (encoding === "ascii" && $c_str_utf8_size(binary) === binary.length)
     ? binary
     : fromBinarySlowly(binary, textOnly(encoding));
 }
@@ -140,7 +140,7 @@ function roomForUTF8(text) {
   "use shared";
   "use rare";
   const size = $c_str_utf8_size(text);
-  return (size < 2 ** 29 ? needRoomForBytes(size) : throwTooLong(), size);
+  return (needBuffer(size), size);
 }
 const encodedInto = (bytes, text) => ($c_str_utf8_into(text, bytes), bytes);
 /** Of a string or a view, to be read. */
@@ -149,7 +149,7 @@ function bytesOf(data, encoding) {
     if (data.length > HUGE && isUTF8(textOnly(encoding) || "utf8"))
       return encodedInto($typed("Buffer", roomForUTF8(data)), data);
     const binary = toBinary(data, textOnly(encoding) || "utf8");
-    if (binary.length > HUGE) needRoomForBytes(binary.length);
+    if (binary.length > HUGE) needBuffer(binary.length);
     return filledWith($typed("Buffer", binary.length), binary);
   }
   const view = localBytes(__open ? storageOf(data) : data, true);
@@ -207,9 +207,10 @@ Object.assign(HOST.Buffer, {
     "use method";
     if (typeof x === "string") {
       const code = encodingOf(encoding);
-      if (code < 1 && x.length < 2 ** 27) return $c_str_utf8_size(x);
-      if (code < 5) return code < 1 ? utf8Of(x).length : x.length << +(code === 2);
-      return code === 7 ? x.length >> 1 : ((x.length - x.endsWith("=") - x.endsWith("==")) * 3) >>> 2;
+      if (code < 5) return code < 1 ? $c_str_utf8_size(x) : code === 2 ? 2 * x.length : x.length;
+      if (code === 7) return x.length >> 1;
+      const digits = x.length - x.endsWith("=") - x.endsWith("==");
+      return (digits - ((digits + 3) >>> 2)) | 0;
     }
     if (x instanceof ArrayBuffer && x.$$bytes) return x.$$bytes.length;
     return $is(x, "typed") ? x.byteLength : numberOnly(onBytes(byteLength, Buffer, x));

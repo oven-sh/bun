@@ -71,9 +71,7 @@ function leavesBytes() {
 function refuseLargeFile() {
   "use shared";
   "use rare";
-  throw new RangeError(
-    "Out of memory: text ends at 512 MB, and a file or a pipe at 2 GB unless the build is --without closed",
-  );
+  throw new RangeError("Out of memory: a file or a pipe ends at 4 GB unless the build is --without closed");
 }
 const sizeOfFile = fd => ($c_sys_status(fd, "", 1) ? 0 : $c_sys_status_field(SIZE_FIELD));
 /** Of a file that was just opened. */
@@ -81,7 +79,7 @@ function readText(fd) {
   "use shared";
   const size = sizeOfFile(fd);
   // The files of the kernel claim to have a page at most, and some of them change by being read.
-  const text = size > 2 ** 16 && size < 2 ** 29 ? $c_sys_file_text(fd, size | 0) : undefined;
+  const text = size > 2 ** 16 && size < TOO_LONG ? $c_sys_file_text(fd, size | 0) : undefined;
   if (text !== undefined) return text;
   const bytes = readAll(fd, size) ?? refuseLargeFile();
   return textOfBytes(bytes, 0, bytes.length, "utf8");

@@ -188,14 +188,14 @@ withTier("all of the stack and the heap can be read", async () => {
       const [from, to] = line.split("-").map(x => parseInt(x, 16));
       if (from <= end && end < to && line.split(" ")[1][0] === "r") end = to;
     }
-    console.log(Math.min(end, ${RUNTIME.HEAP_END}));`;
+    console.log(Math.min(end, ${RUNTIME.LOWER_END}));`;
   using directory = scratch();
   const [source, exe] = ["main.mjs", "exe"].map(directory.file);
   await Bun.write(source, text);
   expect(await run([process.execPath, join(import.meta.dir, "../cli.ts"), source, "-o", exe])).toMatchObject({
     code: 0,
   });
-  expect(await run([exe])).toEqual({ out: RUNTIME.HEAP_END + "\n", errors: "", code: 0 });
+  expect(await run([exe])).toEqual({ out: RUNTIME.LOWER_END + "\n", errors: "", code: 0 });
 });
 
 withTier("a limit that is only compared may be absent", async () => {

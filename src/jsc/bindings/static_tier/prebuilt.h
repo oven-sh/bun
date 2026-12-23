@@ -890,8 +890,9 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
   end_of_common_cells = zones && zones->are_planned() ? std::min(zones->end_of_first(), HEAP + heap_size) : HEAP + heap_size;
   allocate_from(page_top = first_own_page = (page_top * PAGE + HUGE_PAGE - 1) / HUGE_PAGE * HUGE_PAGE / PAGE);
   is_prebuilding = false, pure_natives = nullptr;
-  write_stretch((P)IMAGE, program.data_size);
+  memcpy((P)IMAGE + program.shapes, (P)SHAPES, program.shapes_size), write_stretch((P)IMAGE, program.data_size);
   write_stretch((P)HEAP, (heap_size + SEGMENT - 1) & -SEGMENT);
+  write_stretch((P)end_of_mapped_shapes(), (std::exchange(new_shape_bytes, 0) + MAX_SYSTEM_PAGE) & -MAX_SYSTEM_PAGE);
   write_stretch(NEW_SYMBOLS, symbol_bytes);
   write_changes(words((P)WIDE_UNITS, (P)CODE), WTF::Vector<u64>((CODE - WIDE_UNITS) / 8, [](size_t) { return 0; }));
   for (u32 n = 0; n < std::size(areas); n++) write_changes(areas[n], before[n]);

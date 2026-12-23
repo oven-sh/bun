@@ -172,7 +172,7 @@ OUTLINE V are_equal(V a, V b) {
 OUTLINE V sum_of(V a, V b, B grows) {
   if (is_string(a) && !V_is_ref(b)) b = P_V(to_string(b));
   else if (is_string(b) && !V_is_ref(a)) a = P_V(to_string(a));
-  if (!is_string(a) || !is_string(b) || LEN(a) + LEN(b) >= MAX_LENGTH) return ask(OPERATOR, i64_V(OpAdd), a, b);
+  if (!is_string(a) || !is_string(b) || LEN(a) + LEN(b) >= TOO_LONG) return ask(OPERATOR, i64_V(OpAdd), a, b);
   return P_V(grows ? str_append(V_P(a), V_P(b)) : str_add(V_P(a), V_P(b)));
 }
 template<typename... Values> OUTLINE V enter_with(V f, V self, Values... values) {

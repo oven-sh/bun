@@ -92,7 +92,7 @@ KEPT_VARIABLES
 
 // Values whose type is not known at compile time
 
-INLINE i64 num_clamp(f64 x) { return fabs(x) < MAX_BYTES ? (i64)x : x > 0 ? MAX_BYTES : x < 0 ? -MAX_BYTES : 0; }
+INLINE i64 num_clamp(f64 x) { return fabs(x) < MAX_POSITION ? (i64)x : x > 0 ? MAX_POSITION : x < 0 ? -MAX_POSITION : 0; }
 INLINE B f64_truthy(f64 x) { return x < 0 || x > 0; }
 OUTLINE f64 other_to_number(V v) {
   if (v < 16) return special_numbers[v];
@@ -305,19 +305,19 @@ static P str_utf8(P s) {
 }
 // Whether the result of "str_utf8" can be made.
 static B str_utf8_fits(P s) {
-  if (LEN(s) < MAX_LENGTH / 3 && !lacks_pages_for(2 * PAGE + 6ul * LEN(s))) return true;
+  if (LEN(s) < TOO_LONG / 3 && !lacks_pages_for(2 * PAGE + 6ul * LEN(s))) return true;
   if (stays_rope(s)) return str_fits(size_of_rope(s), 0);
   if (!IS_WIDE(s) && is_ascii(DATA(s), LEN(s))) return true;
   u64 size = IS_WIDE(s) ? simdutf::utf8_length_from_utf16_with_replacement((char16_t*)DATA(s), LEN(s)).count : simdutf::utf8_length_from_latin1(DATA(s), LEN(s));
   // The others go through "str_encode".
-  return IS_WIDE(s) && str_is_well_formed(s) ? str_fits(size, 0) : size < MAX_LENGTH && has_room(2 * PAGE + 3ul * LEN(s) + size);
+  return IS_WIDE(s) && str_is_well_formed(s) ? str_fits(size, 0) : size < TOO_LONG && has_room(2 * PAGE + 3ul * LEN(s) + size);
 }
 // The same for the text of some bytes. The encoding is a BufferEncodingType.
 static B bytes_text_fits(P bytes, u64 from, u64 to, i64 encoding) {
   to = std::min<u64>(to, LEN(bytes)), from = std::min(from, to);
   u64 count = to - from;
   if (encoding) return str_fits(encoding == 7 ? 2 * count : encoding > 4 ? (count + 2) / 3 * 4 : count >> (encoding == 2), encoding == 2);
-  if (count < MAX_LENGTH && !lacks_pages_for(16 + 2 * count)) return true;
+  if (count < TOO_LONG && !lacks_pages_for(16 + 2 * count)) return true;
   P start = BYTES_OF(bytes) + from;
   if (!simdutf::validate_utf8(start, count)) return str_fits(count, WIDE);
   u8 highest = 0;

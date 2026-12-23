@@ -450,7 +450,7 @@ ONLY_COUNTED(abandon, V steps, V error, V done) {
   return *throwing ? 0 : throw_counted(error);
 }
 OUTLINE B append_characters(V list, V s) {
-  return texts_iterate_plainly() && add_characters(list, s, true);
+  return LEN(list) + LEN(s) <= MAX_LENGTH && texts_iterate_plainly() && add_characters(list, s, true);
 }
 // A match takes far more than its text.
 INLINE B lacks_room_for_match(V list, V steps) { return (LEN(list) % 4096 == 0 || LEN(list) == EXTRA(list) >> 2) && has_shape(steps, shapes.matches) && !has_room_for_piece(list); }
@@ -463,9 +463,10 @@ COUNTED(append, V list, V source) {
   if (has_shape(steps, shapes.cursor)) return drain_cursor(list, steps), list;
   if (SHORT_TAG(steps) != ARRAY_TAG) {
     for (V value; (value = next_counted(steps, 0)) != HOLE && !*throwing; part_push(list, value))
-      if (UNLIKELY(LEN(list) >> 16) && lacks_room_for_match(list, steps)) return too_long();
+      if (UNLIKELY(LEN(list) >> 16) && (LEN(list) == MAX_LENGTH || lacks_room_for_match(list, steps))) return too_long();
     return list;
   }
+  if (UNLIKELY(LEN(list) + LEN(source) > MAX_LENGTH)) return too_long();
   array_reserve(V_P(list), LEN(list) + LEN(source), 8);
   for (u32 n = 0, at = LEN(list), count = LEN(source); n < count; n++) UNTYPED(V, DATA(list) + 8ul * (at + n)) = element_or_undefined(source, n);
   return note_stores(DATA(list) + 8ul * LEN(list), 8ul * LEN(source)), LEN(list) += LEN(source), list;

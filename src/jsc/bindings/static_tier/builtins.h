@@ -33,7 +33,7 @@ INLINE B is_usual(V v) {
 INLINE B has_usual_protocol(V v) { return LIKELY(is_plain_list(v)) || (is_regular(v) && ((Body*)(v + 16))->proto == REALM->array); }
 INLINE B is_changeable(V v) { return is_tagged(v, ARRAY_TAG, ARRAY_TAG) && !list_flags(V_P(v)); }
 // Whether a shortcut may make so many elements, and a copy of them. Otherwise the prelude asks for room.
-INLINE B plainly_fits(u64 count) { return LIKELY(count <= 1 << 17) || (page_top + 4) * PAGE + 16 * count < heap_end(); }
+INLINE B plainly_fits(u64 count) { return LIKELY(count <= 1 << 17) || (count <= MAX_LENGTH && (page_top + 4) * PAGE + 16 * count < heap_end()); }
 INLINE B can_call(V f) { return is_callable(f) && !is_stack_low(); }
 // In place of a count that is already in the state.
 constexpr u32 AS_ANNOUNCED = ~0u;
@@ -1153,7 +1153,7 @@ SHORTCUT(starts_with) { NEED_TEXTS; return boolean(str_matches(V_P(self), V_P(a)
 SHORTCUT(ends_with) { NEED_TEXTS; return boolean(str_matches(V_P(self), V_P(a), clamped(b, LEN(self), LEN(self)) - LEN(a))); }
 SHORTCUT(last_index_of) {
   NEED(is_text(self) && is_text(a) && LEN(a) && (!b || V_f64(b) >= 0));
-  return i64_V(str_find_last(V_P(self), V_P(a), b ? num_clamp(V_f64(b)) : MAX_LENGTH));
+  return i64_V(str_find_last(V_P(self), V_P(a), b ? num_clamp(V_f64(b)) : LEN(self)));
 }
 MAKER(slice) { NEED(is_text(self) && is_position(a) && is_position(b)); return slice_of<home>(self, relative(a, LEN(self), 0), relative(b, LEN(self), LEN(self))); }
 MAKER(substring) {
@@ -1257,8 +1257,8 @@ SHORTCUT(normalize) {
   return self;
 }
 // Whether its pieces might not fit. With "is_tight", the list of them is 0 if they do not.
-INLINE B is_tight_split(V s) { return UNLIKELY(LEN(s) > 1 << 20) && (lacks_pages_for(64ul * LEN(s)) || STRESSING); }
-RARE B has_room_for_piece(V list) { return LEN(list) < 1 << 16 || (!is_nearly_full() && (LEN(list) < EXTRA(list) >> 2 || has_room(16ul * LEN(list)))); }
+INLINE B is_tight_split(V s) { return UNLIKELY(LEN(s) > 1 << 20) && (LEN(s) >= MAX_LENGTH / 4 || lacks_pages_for(64ul * LEN(s)) || STRESSING); }
+RARE B has_room_for_piece(V list) { return LEN(list) < 1 << 16 || (LEN(list) < MAX_LENGTH && !is_nearly_full() && (LEN(list) < EXTRA(list) >> 2 || has_room(16ul * LEN(list)))); }
 template<B is_tight> INLINE V with_piece(V list, V piece) {
   if (is_tight && UNLIKELY(!(u16)LEN(list) || LEN(list) == EXTRA(list) >> 2) && !has_room_for_piece(list)) return 0;
   return part_push(list, piece), list;
@@ -1299,7 +1299,7 @@ template<Home home, Home inner, B is_tight> INLINE V pieces_by_text(V self, V a,
   V out = new_list<home>(home == IN_HEAP ? 6 : OWNED_ROOM);
   if (LEN(a) == 1 && !b && !IS_WIDE(a)) return IS_WIDE(self) ? split_at_unit<inner, true, is_tight>(out, self, a) : split_at_unit<inner, false, is_tight>(out, self, a);
   i64 from = 0;
-  for (i64 to = 0, limit = b ? (u32)to_int32(V_f64(b)) : MAX_LENGTH; to >= 0 && LEN(out) < limit; from = to + LEN(a)) {
+  for (i64 to = 0, limit = b ? (u32)to_int32(V_f64(b)) : UINT32_MAX; to >= 0 && LEN(out) < limit; from = to + LEN(a)) {
     to = str_find_any(V_P(self), V_P(a), from);
     ADD_PIECE(slice_of<inner>(self, from, to < 0 ? LEN(self) : to));
   }
@@ -1325,6 +1325,7 @@ static i64 size_in_utf8(V s, V encoding) {
 SHORTCUT(byte_length) { i64 size = size_in_utf8(a, b); NEED(size >= 0); return i64_V(size); }
 static V buffer_with(P data, u64 size) {
   P bytes = part_alloc(32);
+  if (UNLIKELY(size >= IMAGE)) note_long_view(size, data);
   *(Typed*)bytes = Typed { { BUFFER_TAG | OWNS_BYTES }, size, data };
   return set_body(bytes + 16, REALM->empty_shape, parts.buffer_prototype, 0, 0), P_V(bytes);
 }
@@ -1346,7 +1347,7 @@ SHORTCUT(buffer_from) {
   if (is_text(a) && IS_WIDE(a) && !is_rope(a) && LEN(a) >= 128 << 10 && LEN(a) < MAX_LENGTH / 2 && (!b || b == parts.utf8_text))
     if (V bytes = encode_hopefully(V_P(a))) return bytes;
   i64 size = size_in_utf8(a, b);
-  NEED(size > 0 && size < MAX_LENGTH);
+  NEED(size > 0 && size < MAX_BYTES);
   if (!has_room_for_bytes(size)) TAIL counted<too_long<V, V, V, V, V, V>>(0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
   P data = try_outside(size, false) ?: alloc_packed_text(size, false);
   if (is_rope(a)) encode_rope(data, size, V_P(a));
@@ -1467,7 +1468,7 @@ INLINE B search_on(V re, V s, i64 from) { return re_has_match(re, s, from, 0) &&
 INLINE B advance(V re, V s, u32 flags) {
   B moves = flags & (IS_GLOBAL | IS_STICKY);
   i64 from = moves ? V_i64(FIELD(re, LAST_INDEX)) : 0;
-  if (UNLIKELY((u64)from > MAX_LENGTH)) from = clamped(FIELD(re, LAST_INDEX), MAX_LENGTH, 0);
+  if (UNLIKELY((u64)from > MAX_LENGTH)) from = clamped(FIELD(re, LAST_INDEX), MAX_TEXT, 0);
   if (UNLIKELY(flags & IS_UNICODE && from && is_pair(V_P(s), from - 1))) from--;
   B found = search(re, s, from, flags);
   if (moves) FIELD(re, LAST_INDEX) = f64_V(found ? state.re_registers[1] : 0);
@@ -1504,7 +1505,7 @@ MAKER(exec) {
   if (UNLIKELY(flags & HAS_NAMES)) TAIL execute_named(f, self, a, b, c, d);
   return execute<home, inner>(self, a, flags);
 }
-INLINE i64 behind_match(void) { return i64_max(state.re_registers[1], state.re_registers[0] + 1); }
+INLINE i64 behind_match(void) { return i64_max(state.re_registers[1], state.re_registers[0] + 1l); }
 template<Home home, Home inner, B is_tight> INLINE V pieces_by_pattern(V self, V a) {
   V out = new_list<home>(home == IN_HEAP ? 6 : OWNED_ROOM);
   if (!LEN(self) && search(a, self, 0, 0)) return out;
@@ -1537,7 +1538,7 @@ OUTLINE V all_matches(V re, V s) {
   return out;
 }
 MAKER(match) {
-  NEED(is_text(self));
+  NEED(is_text(self) && LEN(self) < MAX_LENGTH);
   if (UNLIKELY(is_text(a))) TAIL with_kept_pattern<make_match<home, inner>>(f, self, a, b, c, d);
   NEED_PATTERN(a, flags & IS_GLOBAL ? IS_STICKY : HAS_INDICES);
   NEED(look(a, parts.match_symbol) == parts.regexp_match && look(a, parts.exec_key) == parts.regexp_exec);

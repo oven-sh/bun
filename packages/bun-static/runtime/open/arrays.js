@@ -55,6 +55,7 @@ function spreadInto(out, source) {
     source[Symbol.iterator] === Array.prototype.values
   )
     throw new RangeError("Out of memory");
+  if ($is(source, "indexed")) needList(out.length + source.length);
   if ($is(source, "indexed") && areDynamic(out, source) && $isUntouched(source) && source.length)
     return ($c_dyn_append(out, source, 0, source.length, 0), out);
   const numbers = $is(source, "host") && numbersInView(source);
@@ -68,6 +69,7 @@ function spreadInto(out, source) {
       $hasOwn(source, "$$searched")
     )
       needRoomForNext(out.length);
+    if (!$is(source, "indexed")) needList(out.length + 1);
     $push(out, item);
   }
   return out;
@@ -247,7 +249,7 @@ function joinList(o, length, separator, locale) {
   "use shared";
   const between = separator === undefined ? "," : `${separator}`;
   if (isJoining($c_address_of(o))) return "";
-  if ((length - 1) * between.length >= 2 ** 29) throw new RangeError("Out of memory");
+  if ((length - 1) * between.length >= TOO_LONG) throw new RangeError("Out of memory");
   let [text, last] = ["", 0];
   // A getter may come back here too.
   $push(joining, $c_address_of(o));
@@ -459,7 +461,7 @@ implement(Array.prototype, {
     for (const item of items) isPlain &&= isPlainItem(item);
     if (!isPlain) return ANY_LIST.concat($any(this), $any(items));
     const out = copyRange([], this, 0, this.length);
-    for (const item of items) $is(item, "array") ? copyRange(out, item, 0, item.length) : $push(out, item);
+    for (const item of items) addListOrItem(out, item);
     return out;
   },
   toString() {

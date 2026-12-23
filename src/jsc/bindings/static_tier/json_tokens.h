@@ -141,7 +141,7 @@ INLINE B takes_narrow(u64 at, u64 more) { return LIKELY(!text_wide && at + more 
 OUTLINE i64 text_number_any(u64 at, f64 value) {
   WTF::NumberToStringBuffer buffer;
   auto digits = isfinite(value) ? WTF::numberToStringAndSize(value, buffer) : std::span("null", 4);
-  if (is_beyond_text(at + digits.size())) return MAX_LENGTH;
+  if (is_beyond_text(at + digits.size())) return TOO_LONG;
   text_reserve(at, digits.size(), false);
   text_wide ? (void)std::ranges::copy(digits, (u16*)text + at) : copy_bytes(text + at, digits.data(), digits.size());
   return text_top = at + digits.size();

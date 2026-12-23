@@ -656,6 +656,9 @@ struct Message {
   static JSC::JSString* string(P s) {
     if ((u64)s < HEAP) return constant(s).string.get();
     if (CHARS(s); LEN(s) < 1024) return JSC::jsString(BRIDGE.realm->vm(), text_of(s));
+    // The engine has the last few lengths only as ropes.
+    if (std::span units((const char16_t*)DATA(s), LEN(s)); IS_WIDE(s) && !StringImpl::isValidLength<char16_t>(units.size()))
+      return JSC::jsString(BRIDGE.realm, String(units.first(1024)), String(units.subspan(1024)));
     auto& all = BRIDGE.long_strings;
     auto* found = std::ranges::find_if(all, [&](auto& entry) { return entry.string == s; });
     if (found == std::end(all)) {
@@ -902,8 +905,7 @@ static void prepare_object(JSObject* o) {
   if (has_mark && has_mark.isFalse() && as_compiled(o)) unmarked_for(form_of_host(o)) = form_of_host(o);
 }
 RARE u64 room_for_long(JSValue x, u64 length) {
-  // The engine's strings may be four times as long.
-  if (length >= MAX_LENGTH) return UPPER_END;
+  if (length >= TOO_LONG) return UPPER_END;
   if (x.isSymbol()) return 0;
   auto* text = JSC::asString(x)->tryGetValueImpl();
   return text && original_of_long(text) ? 0 : (with_fence(16 + (length << !JSC::asString(x)->is8Bit())) + PAGE - 1) & -PAGE;

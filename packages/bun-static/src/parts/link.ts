@@ -116,8 +116,6 @@ type Gathered = {
 export class Linker {
   descriptions = new Map<number, Linked>();
   prelude!: Stages["data"];
-  /** The last run of columns. Each begins with the one before it and its own end. */
-  #columns = 0;
   #parts: (CompiledPart & { numbers: Int32Array; assembled?: Promise<Assembled> })[] = [];
   /** Each link has a number, a name, the first group that needs it, and an address. */
   #numbers = new Map<string, number>();
@@ -562,10 +560,8 @@ export class Linker {
       K: () => {
         const stride = this.#savesPages && sizeOfColumns >= ROOMY_COLUMNS ? COLUMN_STRIDE : 4 * COLUMN_STRIDE;
         sizeOfColumns += 4 * stride;
-        if (image.reserve(0) !== endOfColumns) this.#columns = image.array([this.#columns, 0]);
         image.array(Array(image.reserve(0) === endOfColumns ? stride : RUNTIME.COLUMN).fill(-1));
-        image.words(this.#columns + 4, (endOfColumns = image.reserve(0)));
-        return endOfColumns - 4 * RUNTIME.COLUMN;
+        return (endOfColumns = image.reserve(0)) - 4 * RUNTIME.COLUMN;
       },
       ...rosterPlacers(image, link => place(this.#numbers.get(link)!)),
       g: () => variable(0),
@@ -750,7 +746,6 @@ export class Linker {
         compresses: +!this.front.options.without?.includes("compression"),
         compresses_at_work: +!this.front.options.without?.includes("cold"),
         ...HEAP_FIELDS,
-        columns: this.#columns,
         finds_dangling: +FINDS_DANGLING,
         trims: +!this.front.options.without?.includes("trimming"),
         tours: +!!this.front.options.withTours,

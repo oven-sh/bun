@@ -6,7 +6,8 @@ import { RUNTIME } from "./runtime";
 import { NeedsRunTime, type Key } from "./snapshot";
 import { BOX } from "./words";
 
-const { IMAGE, SEGMENT } = RUNTIME;
+const { IMAGE, SEGMENT, SHAPES, MAX_IMAGE_SHAPES, MAX_SYSTEM_PAGE } = RUNTIME;
+const WORDS_OF_SHAPE = 9;
 const IMAGE_LIMIT = RUNTIME.WIDE_UNITS - IMAGE;
 const IMMORTAL = 0x80000000;
 /** In hoisting.ts, one test of an address is good for loads at offsets up to this. */
@@ -52,6 +53,7 @@ export class Address {
 export interface SavedImage {
   bytes: Uint8Array;
   kinds: Uint8Array;
+  sharedShapes: Uint32Array;
   strings: Map<string, number>;
   objects: Image["objects"];
 }
@@ -65,6 +67,9 @@ export class Image {
   /** Two bits for each word. */
   #kinds = new Uint8Array(IMAGE_LIMIT / 16);
   #size = 0;
+  /** They end the data, but are mapped at SHAPES. */
+  #shapes = new Uint32Array(MAX_IMAGE_SHAPES / 4);
+  #shapeWords = 0;
   #addresses = new Map<unknown, number>();
   #pending: unknown[] = [];
   #last: [at: number, value: string][] = [];
@@ -84,6 +89,7 @@ export class Image {
     if ("bytes" in from) {
       this.#buffer.set(from.bytes, this.reserve(from.bytes.length) - IMAGE);
       this.#kinds.set(from.kinds);
+      this.addShape(from.sharedShapes);
       [this.#addresses, this.objects] = [from.strings, from.objects];
     } else {
       const { snapshot } = (this.plan = from).inference;
@@ -99,6 +105,7 @@ export class Image {
     return {
       bytes: this.slice(IMAGE),
       kinds: this.kinds(this.#size),
+      sharedShapes: this.#shapes.slice(0, this.#shapeWords),
       strings: new Map(this.#addresses.entries().filter(([value]) => typeof value === "string") as Iterable<any>),
       objects: this.objects.map(([{ kind }, at]) => [{ kind }, at]),
     };
@@ -117,6 +124,23 @@ export class Image {
     if (this.#size > IMAGE_LIMIT - 2 * SEGMENT) throw new NeedsRunTime("this much data");
     this.#endsWithObject = false;
     return IMAGE + at;
+  }
+  addShape(words: ArrayLike<number>): number {
+    const at = this.#shapeWords;
+    if ((this.#shapeWords += words.length) > this.#shapes.length) throw new NeedsRunTime("this much data");
+    return (this.#shapes.set(words, at), SHAPES + 4 * at);
+  }
+  /** The words of the shared shape that has this address in it. */
+  shapeAt(address: number) {
+    const at = WORDS_OF_SHAPE * Math.floor((address - SHAPES) / 4 / WORDS_OF_SHAPE);
+    return this.#shapes.subarray(at, at + WORDS_OF_SHAPE);
+  }
+  #placeShapes(): Record<string, number> {
+    // The linker goes on with the image of the prelude.
+    if (!this.#shapeWords || this.plan?.inference.snapshot.parts) return {};
+    this.reserve(-this.#size & (MAX_SYSTEM_PAGE - 1));
+    const at = this.numbers(this.#shapes.subarray(0, this.#shapeWords));
+    return { shapes: at - IMAGE, shapes_size: (4 * this.#shapeWords + MAX_SYSTEM_PAGE - 1) & -MAX_SYSTEM_PAGE };
   }
   /** Reserves what mortal.h may clear once no word in use points into it. */
   protected piece(bytes: number, kind = STORAGE): number {
@@ -398,6 +422,7 @@ export class Image {
     const pieces = this.array([...this.#pieces].flat());
     this.#isFinished = true;
     return {
+      ...this.#placeShapes(),
       data: new Uint8Array(this.#view.buffer, 0, this.mappedEnd - IMAGE),
       atoms,
       atom_mask,

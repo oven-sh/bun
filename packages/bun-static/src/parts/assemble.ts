@@ -1,9 +1,9 @@
 // Text to machine code that is not yet linked, and the notes by which it is unwound.
 
 import { HOME } from "../home";
-import { isSite } from "../words";
 import { bytesOf, NO_WORDS, packLive, readUnlinked, zigzag } from "../stale";
 import { CHECKERS } from "../tools";
+import { isSite } from "../words";
 import { BUILT, SELDOM, UNUSED } from "./groups";
 import { WEIGHT_IF_USED, type Lead, type Leads } from "./leads";
 import { MACHINE, split } from "./split";
@@ -120,11 +120,14 @@ function noteOf(name: string, { spans, calls }: Procedure, saves: Uint32Array, f
 /** How a line spells the address of a link, with room for that. */
 export const spellingOf = (link: number) => (spellings[link] ??= `@${`${link}`.padStart(9, "0")}`);
 const spellings: string[] = [];
+/** One that may be a shape has a sign, so that the optimizer does not take it for an address of the image. */
+export const spellingFor = (link: number, name: string) =>
+  "Sko".includes(name[0]) ? `@+${spellingOf(link).slice(2)}` : spellingOf(link);
 export function withAddresses(out: Buffer, addresses: Int32Array) {
   for (let at = 0; (at = out.indexOf(64, at)) >= 0;) {
     let link = 0;
-    for (let n = 1; n < 10; n++) link = 10 * link + out[at + n] - 48;
-    for (let n = 9, rest = addresses[link]; n >= 0; n--, rest = (rest / 10) | 0) out[at + n] = 48 + (rest % 10);
+    for (let n = 2; n < 10; n++) link = 10 * link + out[at + n] - 48;
+    for (let n = 9, rest = addresses[link] >>> 0; n >= 0; n--, rest = (rest / 10) | 0) out[at + n] = 48 + (rest % 10);
   }
   return out;
 }

@@ -28,6 +28,7 @@ import {
   assemble,
   countLeads,
   packFrames,
+  spellingFor,
   spellingOf,
   translate,
   withAddresses,
@@ -483,7 +484,8 @@ function emit(key: number, order: string, isDraft: boolean) {
   const needed = new Map<number, number>();
   function need(name: string, group: number) {
     const n = known.getOrInsert(name, known.size);
-    if (n === spellings.length) (spellings.push(spellingOf(n)), result.links.push(name), result.groups.push(UNUSED));
+    if (n === spellings.length)
+      (spellings.push(spellingFor(n, name)), result.links.push(name), result.groups.push(UNUSED));
     if (group < result.groups[n]) result.groups[n] = group;
     return n;
   }

@@ -75,7 +75,7 @@ OUTLINE void enroll(V v, Roster* roster) {
   R& entry = roster->entry_for(v);
   Shape* s = SHAPE((Body*)(v + 4));
   if (entry == NO_ENTRY) entry = REFUSED_ENTRY;
-  if (!is_packed(V_P(v)) && (roster->function ? inherits_member(s, roster, entry) : has_own_keys(s, roster, entry))) entry = P_R((P)s);
+  if (!is_packed(V_P(v)) && !may_be_length(P_R((P)s)) && (roster->function ? inherits_member(s, roster, entry) : has_own_keys(s, roster, entry))) entry = P_R((P)s);
 }
 
 // Generated code has missed.

@@ -267,7 +267,8 @@ public:
     if (!is_new) return v;
     char* copy = (char*)arena.take(text.size());
     v->text = {copy, std::ranges::copy(text, copy).out};
-    if (text.starts_with('@')) return v->min = links.min, v->max = links.max, v;
+    // With a sign, it may be a shape.
+    if (text.starts_with('@')) return v->min = links.min, v->max = text[1] == '+' ? UINT32_MAX : links.max, v;
     bool is_negative = text.starts_with('-');
     auto [end, error] = std::from_chars(text.data() + is_negative, text.data() + text.size(), v->bits);
     if (error != std::errc() || end != text.data() + text.size()) return v;

@@ -108,7 +108,8 @@ uint64_t quickHash(uint32_t kind, const Argument& input, uint64_t seed)
     Vector<char, 512> encoded;
     std::string repaired;
     if (!text.is8Bit() || !text.containsOnlyASCII()) {
-        encoded.grow(3ul * text.length());
+        if (!encoded.tryGrow(3ul * text.length()))
+            return Bun__StaticTier__hash(kind, unitsOf(input.utf8()), seed);
         char* out = encoded.mutableSpan().data();
         size_t length = text.is8Bit() ? simdutf::convert_latin1_to_utf8(static_cast<const char*>(units.data), units.length, out) : simdutf::convert_utf16_to_utf8(text.span16().data(), units.length, out);
         units = length ? Units { out, length } : unitsOf(repaired = input.utf8());

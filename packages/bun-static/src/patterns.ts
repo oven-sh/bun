@@ -554,7 +554,7 @@ export class Patterns {
     // If a pattern fails whose first choice is a repetition, it does from wherever it gets into that repetition again.
     const [lead, leadOffset] = program.firstChoice();
     const skipsLead =
-      !program.refersBack && (code[lead] === RUN ? code[lead + 3] >= 2 ** 29 : program.repeatsSet(lead));
+      !program.refersBack && (code[lead] === RUN ? code[lead + 3] === 2 ** 29 : program.repeatsSet(lead));
     const start = program.next(positions[0], true);
     const isAnchored = start && !start.ends && !start.ranges.length;
     const spend = (cost: Operand) => [set(budget, sub(budget, cost)), when(unlikely(lt(budget, 0)), goto("limit"))];
@@ -651,8 +651,8 @@ export class Patterns {
             most > FEW_ROUNDS &&
             (isAnchored ? goesBack() : pc !== lead || !skipsLead) &&
             (looks.length > 0 || !program.cannotFail(pc + x));
-          const isCheap = most < 2 ** 29 || (isChunked(runOf(ranges)) && (!retries || leapsBack));
-          const isKept = mayRescan && most >= 2 ** 29 && kept.size < MAX_KEPT && program.failsForGood(pc);
+          const isCheap = most !== 2 ** 29 || (isChunked(runOf(ranges)) && (!retries || leapsBack));
+          const isKept = mayRescan && most === 2 ** 29 && kept.size < MAX_KEPT && program.failsForGood(pc);
           if (isKept) kept.set(pc, looks.at(-1)?.pc);
           return [
             isKept &&
@@ -673,7 +673,7 @@ export class Patterns {
             set(lowest, add(at, least)),
             most === 1
               ? when(comes({ ranges, ends: false }), advance)
-              : skip(ranges, true, most >= 2 ** 29 ? length : min(length, add(at, most)), most >= 2 ** 29),
+              : skip(ranges, true, most === 2 ** 29 ? length : min(length, add(at, most)), most === 2 ** 29),
             pc === lead && set(tried, at),
             least > 0 && expect(ge(at, lowest)),
             mayRescan &&

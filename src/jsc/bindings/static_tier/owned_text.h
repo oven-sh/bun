@@ -46,12 +46,12 @@ OUTLINE V owned_concat(u64 count, P* pieces, u64 length, u32 wide) {
 }
 static V part_owned_concat(V count, V texts) {
   u64 length = narrow_length(count, (P*)texts);
-  if (UNLIKELY(length % ANY_WIDE >= MAX_LENGTH)) TAIL counted<too_long<V, V>>(0ul, 0ul);
+  if (UNLIKELY(length % ANY_WIDE >= TOO_LONG)) TAIL counted<too_long<V, V>>(0ul, 0ul);
   return owned_concat(count, (P*)texts, length % ANY_WIDE, length / ANY_WIDE);
 }
 template<typename... Values> static V owned_concat_of(Values... values) {
-  u64 length = (LEN(values) + ...);
-  if (UNLIKELY(length >= MAX_LENGTH)) TAIL counted<too_long<Values...>>(values...);
+  u64 length = ((u64)LEN(values) + ...);
+  if (UNLIKELY(length >= TOO_LONG)) TAIL counted<too_long<Values...>>(values...);
   P texts[] = { V_P(values)... };
   return owned_concat(sizeof...(values), texts, length, (IS_WIDE(values) | ...));
 }
@@ -59,14 +59,14 @@ constexpr auto part_owned_concat2 = owned_concat_of<V, V>;
 constexpr auto part_owned_concat3 = owned_concat_of<V, V, V>;
 constexpr auto part_owned_concat4 = owned_concat_of<V, V, V, V>;
 static V part_owned_add(V a, V b) {
-  if (!is_text(a) || !is_text(b) || !LEN(a) || !LEN(b) || LEN(a) + LEN(b) >= MAX_LENGTH) TAIL part_add(a, b);
+  if (!is_text(a) || !is_text(b) || !LEN(a) || !LEN(b) || LEN(a) + LEN(b) >= TOO_LONG) TAIL part_add(a, b);
   if (UNLIKELY(IS_WIDE(a) | IS_WIDE(b)) || !fits_text(LEN(a) + LEN(b))) [[clang::noinline]] TAIL part_owned_concat2(a, b);
   P out = take_text(LEN(a) + LEN(b), 0);
   return copy_chunks(out + 16, DATA(a), LEN(a)), copy_chunks(out + 16 + LEN(a), DATA(b), LEN(b)), P_V(out);
 }
 
 // A row of additions. A concatenation copies all but its longest operand, so long texts are added one by one after all, which may share them.
-INLINE B is_long_sum(u64 length, u32 wide) { return UNLIKELY(length << wide > MAX_COPIED) && length < MAX_LENGTH; }
+INLINE B is_long_sum(u64 length, u32 wide) { return UNLIKELY(length << wide > MAX_COPIED) && length < TOO_LONG; }
 template<auto add> OUTLINE V sum_in_steps(V count, V texts) {
   V *operands = (V*)texts, sum = *operands;
   u64 length = 0, longest = 0;
@@ -114,7 +114,7 @@ static V part_extend_text(V a, V b, V own);
 OUTLINE V extend_by_number(V a, V b, V own) { TAIL part_extend_text(a, numeral(b), own); }
 OUTLINE V extend_rarely(V a, V b, V own) {
   if (is_text(a) && V_is_number(b)) TAIL extend_by_number(a, b, own);
-  if (UNLIKELY(!is_text(a) || !is_text(b) || LEN(a) + LEN(b) >= MAX_LENGTH)) TAIL counted<extend_other_counted>(a, b, own);
+  if (UNLIKELY(!is_text(a) || !is_text(b) || LEN(a) + LEN(b) >= TOO_LONG)) TAIL counted<extend_other_counted>(a, b, own);
   u64 left = LEN(a);
   if (!left || !LEN(b)) return P_V(unowned(V_P(left ? a : b)));
   if (a == UNTYPED(V, own) && LEN(b) <= MAX_COPIED && a != b && grows_own_wide(V_P(a), LEN(b))) return copy_wide(DATA(a) + 2 * left, V_P(b)), a;

@@ -26,7 +26,7 @@ function plainMessage(items) {
     const item = items[i];
     printer.add(i ? " " : "", 0);
     // Bun counts the bytes of what might be a format.
-    if (typeof item === "string" && i < items.length - 1) printer.add(item, utf8Of(item).length);
+    if (typeof item === "string" && i < items.length - 1) printer.add(item, $c_str_utf8_size(item));
     else if (!printer.value(item)) return;
   }
   return printer.text;

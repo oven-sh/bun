@@ -375,12 +375,12 @@ bun bench/run.ts --variants signed --runs 1 lodash yaml graphql js-yaml
 
 ### 2. Aborts and wrong results
 
-`test/known-failures.txt`, and Limits in the README. The aborts that ordinary programs are most likely to meet are a full heap and, outside parts, a string of 2^29 characters.
+`test/known-failures.txt`, and Limits in the README. The aborts that ordinary programs are most likely to meet are a full heap and an array of 2^29 elements.
 
 Open findings of `test/harden` and the reviews beside it, which the README describes:
 
 - **A full heap where Bun goes on:** more objects or short strings than it holds, more long text than that within one job, and reading every version of a growing string. Outside parts, there is no relief for long strings, kept sums or a huge `length`.
-- **Very slow:** the cliffs under [Fences](#fences), and a loop over a buffer above 512 MB in parts (10 to 20 ns for each access).
+- **Very slow:** the cliffs under [Fences](#fences), and a loop over a buffer above 2 GB in parts (10 to 20 ns for each access).
 - **Wrong:** a prebuilt value after a store that the build does not find, some CommonJS files that run again, a `WeakRef` to a captured variable's value, a changed segment, an asynchronous generator with another prototype, and the order of the first `nextTick`.
 
 In the checks, `types.ts` reports the string that doubles in some runs. `drops.ts` may refuse a sound variant under chaos.

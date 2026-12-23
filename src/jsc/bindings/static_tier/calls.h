@@ -130,7 +130,7 @@ static V value_of(const Natives::Value& value) {
 INLINE V value_or_number(const Natives::Value& value) { return std::holds_alternative<double>(value.held) ? f64_V(purify(*std::get_if<double>(&value.held))) : value_of(value); }
 INLINE V take_value(Natives::Value& value) { return std::holds_alternative<String>(value.held) ? P_V(take_text(*std::get_if<String>(&value.held))) : value_or_number(value); }
 static B exceeds_lengths(const Natives::Value& value) {
-  if (auto* x = std::get_if<String>(&value.held)) return x->length() >= MAX_LENGTH;
+  if (auto* x = std::get_if<String>(&value.held)) return x->length() >= TOO_LONG;
   if (auto x = value.bytes()) return x->size() > MAX_BYTES;
   auto* items = std::get_if<Natives::List>(&value.held);
   return items && std::ranges::any_of(*items, exceeds_lengths);
@@ -149,7 +149,7 @@ static V part_quick_hash(V kind, V input, V seed, V is_short) {
 // Roughly what "value_of" takes. A small cell is rounded up.
 static u64 room_for(const Natives::Value& value) {
   auto cell = [](u64 size) { return 32 + size + std::min(size, PAGE); };
-  if (auto* x = std::get_if<String>(&value.held)) return x->length() < MAX_LENGTH ? cell(x->sizeInBytes()) : UPPER_END;
+  if (auto* x = std::get_if<String>(&value.held)) return x->length() < TOO_LONG ? cell(x->sizeInBytes()) : UPPER_END;
   if (auto x = value.bytes()) return cell(goes_outside(x->size()) && makes_room_outside(x->size()) ? 0 : x->size());
   auto* items = std::get_if<Natives::List>(&value.held);
   u64 size = items ? cell(8 * items->size()) : 0;

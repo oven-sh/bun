@@ -332,7 +332,6 @@ static UNSANITIZED void list_stale_words(Marker& m, const u64* left_bits) {
       // The engine has flags in the top bytes of its pointers.
       if (!is_stale(word) || word == except || (at % 8 && !(u16)word) || is_foreign(from, at, size)) continue;
       // The name of a shape is a hash.
-      if (!strcmp(where, "permanent") && size == SHAPE_BLOCK && at % sizeof(Shape) == offsetof(Shape, name)) continue;
       u64 place = kind ? at : (u64)from + at;
       if (auto was = (*is_listed)[mix(kind << 40 | place << 8 | *where) % (1 << 20)]; !was) was = true, fprintf(file, "%s %lu %#lx = %#x\n", where, kind, place, word);
     }

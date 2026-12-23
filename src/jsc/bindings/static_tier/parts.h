@@ -456,7 +456,7 @@ static V part_module_wrapper(V f) { TAIL part_module(V_i64(CAPTURE(f, 0))); }
 
 // Properties. Code that is not hot has no sites, only keys.
 
-// A symbol or a BigInt is taken for an array, for which no memo or site is found.
+// A symbol, a BigInt or a very long string or view is taken for an object, for which no memo or site is found.
 INLINE Body* quick_body(V v) { return check_alive(v), (Body*)(LEN(v) >= IMAGE ? v + 4 : SHORT_TAG(v) == STRING_TAG ? parts.string_prototype + 4 : SHORT_TAG(v) <= BYTES_TAG ? v + 16 : v); }
 // Or a hole. A private name that is missing is never remembered.
 INLINE V remembered(V v, Key key) { return LIKELY(V_is_ref(v)) ? recall(is_packed(V_P(v)) ? body_of(V_P(v)) : quick_body(v), key) : HOLE; }
@@ -571,16 +571,10 @@ static V part_get_absent(V v, V key, V shape, V, V, V) {
 // A column has the positions of one key in many shapes. The low bits of a shape's address say which entry,
 // and that is the address xor the position, or for ABSENT xor COLUMN_ABSENT. Generated code has missed.
 INLINE i32& entry_for(V v, V column) { return ((i32*)column)[LEN(v) / 4 % COLUMN]; }
-// A column ignores the lowest two bits of a shape's word, so it could take a shape of the upper heap for one of the lower.
-static void clear_columns(void) {
-  for (u32* run = (u32*)R_P(program.columns); run; run = (u32*)R_P(*run))
-    for (u32& entry : std::span(run + 2, (u32*)R_P(run[1]))) if (entry >= HEAP && entry < -2u) entry = -2;
-}
 INLINE B wants_entry(V v, V column) { return is_tagged(v, OBJECT_TAG, HOST_FUNCTION_TAG) && (entry_for(v, column) == -1 || !(++site_misses % 16)); }
 template<auto then> OUTLINE V fill_column(V v, V key, V column, V, V, V) {
   i32& entry = entry_for(v, column);
   i64 n = plain_position(SHAPE((Body*)(v + 4)), key, false);
-  if (UNLIKELY(upper_size) && LEN(v) >= HEAP) n = COLUMN_ABSENT;
   // Either way, it is no longer empty.
   entry = n == ABSENT ? LEN(v) ^ COLUMN_ABSENT : (u64)n < COLUMN_ABSENT ? LEN(v) ^ n : entry == -1 ? -2 : entry;
   if (Body* b = (Body*)(v + 4); then == part_get && !is_packed(V_P(v))) {
@@ -911,6 +905,9 @@ OUTLINE V get_numbered(V v, V name, SPARE) {
       if (P unit = is_rope(v) ? 0 : ready_unit(str_code(V_P(v), n))) return P_V(unit);
     }
   }
+  // An index of a long string may be no integer key.
+  if (u64 n = V_i64(name); is_text(v) && n < LEN(v) && i64_V(n) == name && !is_rope(v))
+    if (P unit = ready_unit(str_code(V_P(v), n))) return P_V(unit);
   TAIL get_computed_rarely(v, name, 0, 0, 0, 0);
 }
 // Of process.env.
@@ -1224,7 +1221,7 @@ COUNTED(instanceof, V v, V f) {
 INLINE V has_above(V v, V wanted) {
   if (!is_tagged(v, OBJECT_TAG, BYTES_TAG)) return false;
   // The next prototype of an ordinary object need not wait for its header.
-  while (LIKELY(LEN(v) >= IMAGE && !is_bodiless(V_P(v)) && ((Body*)(v + 4))->proto)) {
+  while (LIKELY((LIKELY(LEN(v) >= SHAPES) || (LEN(v) >= IMAGE && !is_typed(V_P(v)))) && !is_bodiless(V_P(v)) && ((Body*)(v + 4))->proto)) {
     if ((v = ((Body*)(v + 4))->proto) == wanted) return true;
     if (v == object_prototype) return false;
   }
@@ -1543,7 +1540,7 @@ template<u32 op> INLINE V on_numbers(f64 x, f64 y) {
 OUTLINE V time_or_same(V v);
 template<u32 op> INLINE V operate_counted(V a, V b) {
   constexpr B compares = op >= LT && op <= GE;
-  if (op == ADD && is_text(a) && is_text(b)) return LEN(a) + LEN(b) >= MAX_LENGTH ? too_long() : P_V(str_add(V_P(a), V_P(b)));
+  if (op == ADD && is_text(a) && is_text(b)) return LEN(a) + LEN(b) >= TOO_LONG ? too_long() : P_V(str_add(V_P(a), V_P(b)));
   if (!is_simple(a) || !is_simple(b)) {
     if (compares || op == SUB || op == DIV || op == TO_NUMBER)
       if (V x = time_or_same(a), y = V_is_number(x) ? time_or_same(b) : 0; V_is_number(y)) return on_numbers<op>(V_f64(x), V_f64(y));
@@ -1553,7 +1550,7 @@ template<u32 op> INLINE V operate_counted(V a, V b) {
   if (compares && is_text(a) && is_text(b)) return on_numbers<op>(str_compare(V_P(a), V_P(b)), 0);
   if (op != ADD || !(is_text(a) || is_text(b))) return on_numbers<op>(to_number(a), to_number(b));
   P x = to_string(a), y = to_string(b);
-  return LEN(x) + LEN(y) >= MAX_LENGTH ? too_long() : P_V(str_add(x, y));
+  return LEN(x) + LEN(y) >= TOO_LONG ? too_long() : P_V(str_add(x, y));
 }
 OUTLINE V add_any_texts(V a, V b) {
   P sum = str_add(V_P(a), V_P(b));
@@ -1612,7 +1609,7 @@ template<u32 op> static V operate(V a, V b) {
   if (op >= INCREMENT) b = i64_V(op == NEGATE || op == INVERT ? -1 : 1);
   if (LIKELY(V_is_number(a) && V_is_number(b))) return on_numbers<op>(V_f64(a), V_f64(b));
   if (op >= LT && op <= GE && (a ? !b && V_is_number(a) : V_is_number(b))) return false;
-  if (op == ADD && is_text(a) && is_text(b) && LEN(a) + LEN(b) < MAX_LENGTH) {
+  if (op == ADD && is_text(a) && is_text(b) && LEN(a) + LEN(b) < TOO_LONG) {
     if (!LEN(a) || !LEN(b)) return P_V(unowned(V_P(LEN(a) ? a : b)));
     if (V sum = short_sum(LEN(a) + LEN(b), a, b); LIKELY(sum)) return sum;
     TAIL add_texts(a, b);
@@ -1640,18 +1637,18 @@ INLINE B is_whole_sum(P s, u64 length) { return UNLIKELY(LEN(s) == length) && !(
 OUTLINE V concat_measured(V count, V texts, u64 length) { return P_V(concat_quickly(count, (P*)texts, length)); }
 static V part_concat(V count, V texts) {
   u64 length = narrow_length(count, (P*)texts);
-  if (UNLIKELY(length % ANY_WIDE >= MAX_LENGTH)) TAIL counted<too_long<V, V>>(0ul, 0ul);
+  if (UNLIKELY(length % ANY_WIDE >= TOO_LONG)) TAIL counted<too_long<V, V>>(0ul, 0ul);
   P first = *std::find_if((P*)texts, (P*)texts + count - 1, [](P s) { return LEN(s); });
   return P_V(is_whole_sum(first, length % ANY_WIDE) ? first : concat_quickly(count, (P*)texts, length));
 }
 template<typename... Values> OUTLINE V concat_slowly(Values... values) {
-  u64 length = (LEN(values) + ...);
-  if (UNLIKELY(length >= MAX_LENGTH)) TAIL counted<too_long<Values...>>(values...);
+  u64 length = ((u64)LEN(values) + ...);
+  if (UNLIKELY(length >= TOO_LONG)) TAIL counted<too_long<Values...>>(values...);
   P texts[] = { V_P(values)... };
   return concat_measured(sizeof...(values), (V)texts, length | (IS_WIDE(values) | ...) * ANY_WIDE);
 }
 template<typename... Values> static V concat_of(Values... values) {
-  u64 length = (LEN(values) + ...);
+  u64 length = ((u64)LEN(values) + ...);
   if (V whole; (is_whole_sum(V_P(whole = values), length) || ...)) return whole;
   if (V sum = short_sum(length, values...); LIKELY(sum)) return sum;
   TAIL concat_slowly(values...);

@@ -37,6 +37,7 @@ import { mayName, renamedFor } from "./open/eval";
 import { stackMender, UNWRITTEN, type Origins } from "./origins";
 import { mentions, parse, statementsOf } from "./parse";
 import { inputsOf, isModuleLevel, postpone, resultsOf } from "./postpone";
+import { RUNTIME } from "./runtime";
 import {
   functions as allFunctions,
   awaits,
@@ -60,7 +61,7 @@ import {
 import { EARLY_CLOCK, namesForEngine, rulesOf, Signatures } from "./signatures";
 import { ProgramText } from "./text";
 import { clock, ToolFailure } from "./tools";
-import { forgetClasses, MAX_BYTES, MAX_LENGTH } from "./types";
+import { forgetClasses, MAX_BYTES, MAX_LENGTH, MAX_TEXT } from "./types";
 import { EmbeddedModules } from "./wasm";
 import { runsWebAssembly } from "./webassembly/find";
 import { conform, finerNodes, refusals } from "./wording";
@@ -69,8 +70,9 @@ const MAKES_BYTES = /\b(Buffer|DataView|(Int|Uint)(8|8Clamped|16)Array)\b/;
 /** These take the bytes of any view. */
 const passesBytes = (source: string) =>
   /(32|64)Array\b/.test(source) && /\b(crypto|zlib|fs|TextDecoder)\b/.test(source);
+/** Also on the way to a text, or from one. */
 const READS_BYTES =
-  /\b(readFile(Sync)?\d*\((?![^\n;()]*(\([^\n()]*\))?[^\n;()]*"utf-?8")|readSync|createReadStream)|\.(bytes|arrayBuffer)\(\)|\bprocess\.stdin\b/;
+  /\b(readFile|readSync|createReadStream|TextEncoder|btoa|createH(ash|mac)|crypto|zlib|Bun\.write)|\.(bytes|arrayBuffer|text|json)\(\)|\bprocess\.stdin\b/;
 
 /** A direct `eval` in the scope where a function was created. */
 export type Env = (code: string, value?: unknown) => any;
@@ -683,10 +685,28 @@ export class Snapshot {
   mixed = false;
   sharesHashes = false;
   leavesBytes = false;
+  #maxText?: number;
+  /**
+   * Every string is shorter. The engine has 2 ** 31, but where types are inferred, a little less keeps the neighbors of a
+   * position in 32 bits and tells them from other integers. That will not do for a program that asks for the limit.
+   */
+  get maxText() {
+    return (this.#maxText ??=
+      this.parts || /MAX_STRING_LENGTH|kStringMaxLength/.test(this.source) ? 2 ** 31 : MAX_TEXT);
+  }
+  /** What throws. Short additions cannot, and may go on from here. Only with the sanitizer are the shapes lower than that. */
+  get tooLong() {
+    const most = Math.min(this.maxText, RUNTIME.SHAPES);
+    return most < 2 ** 31 ? most - 2 ** 15 : most;
+  }
+  get maxPosition() {
+    return Math.max(this.maxText, this.maxBytes);
+  }
   #maxBytes?: number;
   get maxBytes() {
-    return (this.#maxBytes ??=
-      !this.parts && (MAKES_BYTES.test(this.source) || passesBytes(this.source) || READS_BYTES.test(this.source))
+    return (this.#maxBytes ??= this.parts
+      ? Math.min(MAX_TEXT, this.tooLong)
+      : MAKES_BYTES.test(this.source) || passesBytes(this.source) || READS_BYTES.test(this.source)
         ? MAX_BYTES
         : MAX_LENGTH);
   }
@@ -1347,6 +1367,10 @@ export class Snapshot {
       __leavesBytes: this.leavesBytes,
       __inParts: !!this.parts,
       __maxBytes: this.maxBytes,
+      __maxPosition: this.maxPosition,
+      __catches: !!this.parts || /\b(try|catch|then|async|Promise|uncaughtException|serve)\b/.test(this.source),
+      __maxText: this.maxText,
+      __tooLong: this.tooLong,
       __maxId: 2 ** +(process.env.BUN_STATIC_ID_BITS ?? 31) - 1,
       __readsBytes: !this.parts && READS_BYTES.test(this.source),
       __mentions: (this.#mentions ??=

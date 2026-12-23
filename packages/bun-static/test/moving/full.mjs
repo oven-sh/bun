@@ -206,19 +206,23 @@ const cases = {
   },
   "results that are too long"() {
     let text = "a".repeat(MB + zero);
-    for (let n = 0; n < 8; n++) text += text;
-    const bytes = Buffer.alloc(420 * MB);
+    for (let n = 0; n < 10; n++) text += text;
     refuses(
       () => `${text}-${text}`,
       () => `${text}-${text}`.indexOf("b"),
       () => `${text}1${text}2${text}3${text}4${text}5${text}6${text}7${text}8${text}9${text}`,
       () => text + text.slice(0, -2) + (12345 + zero),
-      () => Array(600).fill("a").join("b".repeat(MB)),
+      () => Array(2400).fill("a").join("b".repeat(MB)),
+    );
+  },
+  "encodings that are too long"() {
+    const bytes = Buffer.alloc(1600 * MB);
+    refuses(
       () => bytes.toString("hex"),
       () => bytes.toString("base64"),
       () => bytes.toBase64(),
       () => new StringDecoder("hex").write(bytes),
-      () => Bun.escapeHTML('"'.repeat(90 * MB)),
+      () => Bun.escapeHTML('"'.repeat(360 * MB)),
     );
   },
   "results without room"() {
@@ -430,7 +434,7 @@ const cases = {
   },
   "stores to a buffer of the engine"() {
     const values = [0, -0, 1.5, 2.5, -1, 255.5, 70000, 2 ** 31, -(2 ** 40) - 3, 1e300, NaN, "7", true];
-    const huge = new Uint8Array(600 * MB);
+    const huge = new Uint8Array(2100 * MB);
     for (const View of [
       Int8Array,
       Uint8Array,

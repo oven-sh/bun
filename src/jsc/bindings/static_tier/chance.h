@@ -29,6 +29,7 @@ static void choose_layout(void) {
     errno = error;
   }
   state.stack_top = HEAP, state.heap_end = HEAP_END, state.desk = &state.fixed_desk;
+  state.shapes_end = lean.is_on ? SHAPES + first_room_for_shapes(program) : LOWER_END + SEGMENT;
   if (!dice[0] || program.prebuilt == PREBUILDS) return lean.is_on ? map_first_of_heap() : (void)0;
   u64 page = getpagesize();
   state.outside_dice = dice[5];

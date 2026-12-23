@@ -426,6 +426,11 @@ RARE B makes_room(u64 bytes) {
 }
 // For what can throw instead of ending the program. It may collect. If a small cell does not fit, neither would the error.
 INLINE B has_room(u64 bytes) { return LIKELY(bytes < 1 << 20) || !may_be_unmapped(page_top * PAGE + bytes + ROOM_FOR_ERROR) || makes_room(bytes); }
+RARE B makes_room_beside_heap(u64 bytes);
+RARE B provide_shapes(u64 end) {
+  SetForScope keeps(errno, +errno);
+  return provide_up_to(state.shapes_end, end + SEGMENT) || (makes_room_beside_heap(end + 2 * SEGMENT - state.shapes_end), provide_up_to(state.shapes_end, end + SEGMENT));
+}
 RARE B exceeds_limit(u64 elements) { return last_heap_end() < HEAP_END && !has_room(8 * elements); }
 // Under a limit: how much of the "wanted" spare room a new cell of so many bytes can have. It does not collect.
 RARE u64 affordable_room(u64 bytes, u64 wanted) {
@@ -674,6 +679,10 @@ INLINE void shift_data(auto a, i64 bytes) { point_data(a, ((Sequence*)a)->data()
 INLINE void set_data(P a, P data) { point_data(a, data), note_store(a + 8); }
 #define MAX_LENGTH (1 << 29)
 static_assert(MAX_LENGTH < IMAGE);
+// These three are as in snapshot.ts. In 32 bits, the sum of the lengths of two strings fits, and so do the bytes of one, but nothing more.
+#define TOO_LONG ((i64)program.too_long)
+#define MAX_TEXT i64_min(TOO_LONG + (1 << 15), 1l << 31)
+#define MAX_POSITION ((i64)program.max_position)
 // Of a view. The same, or as in types.ts.
 #define MAX_BYTES ((i64)program.max_bytes)
 // No cache ever sees the bytes of an ArrayBuffer, so their length may be an address.

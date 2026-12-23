@@ -398,6 +398,9 @@ class Track {
     const aside: Line[] = [];
     const add = (...line: Line) => (aside.push(line), line);
     let elsewhere = isWithin(RUNTIME.IMAGE, constant(this.imageEnd - RUNTIME.IMAGE - REACH - 8), add);
+    const shapesEnd = add("Load", kind, add("Const", "i", RUNTIME["&state.shapes_end"]), 0, 0);
+    const shapesSize = add("Sub", shapesEnd, constant(RUNTIME.SHAPES + REACH + 8));
+    elsewhere = add("BitOr", elsewhere, isWithin(RUNTIME.SHAPES, shapesSize, add));
     if (kind === "i") {
       const size = add("Load", "i", add("Const", "i", RUNTIME["&state.upper_size"]), 0, 0);
       const isUpper = add("Below", add("Sub", whole, add("Const", "i", 2 ** 32 - REACH - 8 - start)), size);

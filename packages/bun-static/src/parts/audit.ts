@@ -726,7 +726,7 @@ class Audit extends Terms {
         return `line ${n}, "${text}", has no proof of ${lack}\n${this.lines
           .map((line, k) => `${k}: ${line}`)
           .slice(Math.max(0, n - 120), n)
-          .map(line => line.replace(/@\d+/, at => this.spell(at).slice(0, 24)))
+          .map(line => line.replace(/@\+?\d+/, at => this.spell(at).slice(0, 24)))
           .map(line => line.replace(/(?<=Invoke . )\d+/, id => STUBS[+id] ?? id))
           .join("\n")}`;
     }

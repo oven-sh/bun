@@ -255,7 +255,7 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
   }
   ALWAYS_INLINE B may_go_on() { return !is_tight || LIKELY(at <= next_look) || finds_room(0); }
   ALWAYS_INLINE B fits(u64 bytes) { return !is_tight || LIKELY(bytes <= STRETCH) || finds_room(bytes); }
-  ALWAYS_INLINE B push(V list, V v) { return (!is_tight || LIKELY(LEN(list) < EXTRA(list) >> 2) || fits(16ul * LEN(list))) && part_push(list, v) != HOLE; }
+  ALWAYS_INLINE B push(V list, V v) { return (!is_tight || LIKELY(LEN(list) < EXTRA(list) >> 2) || (is_refused |= LEN(list) == MAX_LENGTH, fits(16ul * LEN(list)))) && part_push(list, v) != HOLE; }
   ALWAYS_INLINE P characters() { return is_utf8 ? BYTES_OF(source) : DATA(source); }
   ALWAYS_INLINE B goes_on_with(P key) { return is_utf8 ? !IS_WIDE(key) && same_bytes(characters() + at, DATA(key), LEN(key)) : str_matches(V_P(source), key, at); }
   i32 unit() { return at < LEN(source) ? ((Unit*)characters())[at] : -1; }

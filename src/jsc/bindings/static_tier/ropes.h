@@ -70,7 +70,7 @@ struct Spine {
 static u64 repeated_length(P s, Growth sum) {
   u64 behind = LEN(sum.buffer) - sum.offset - sum.middle, same = std::min(sum.after, behind);
   // As many as the rope has could be the room that an append has claimed for it, with nothing in it yet.
-  if (!(EXTRA(sum.buffer) & BUFFER) || IS_WIDE(sum.buffer) != sum.wide || !same || behind >= LEN(s)) return 0;
+  if (!(EXTRA(sum.buffer) & BUFFER) || IS_WIDE(sum.buffer) != sum.wide || !same || same >= MAX_LENGTH || behind >= LEN(s)) return 0;
   WTF::Vector<char> rest(same << sum.wide);
   copy_range(rest.mutableSpan().data(), sum.wide, s, sum.before + sum.middle, same);
   return memcmp(rest.span().data(), DATA(sum.main) + (sum.middle << sum.wide), rest.size()) ? 0 : same;
@@ -149,7 +149,7 @@ OUTLINE B has_many_copies(P s, u64 length) {
   u32 key = P_V(s) * 0x9e3779b97f4a7c15 >> 32, whole = LEN(EXTRA(s) & VIEW ? R_P(OWNER(s)) : s);
   auto& entry = recent_operands[key % std::size(recent_operands)];
   if (entry.key != key) entry = { key, 0 };
-  if (entry.copied <= std::max(whole, std::min(8 * LEN(s), 1u << 26))) return entry.copied += LEN(s), false;
+  if (entry.copied <= std::max(whole, 8 * std::min<u32>(LEN(s), 1 << 23))) return entry.copied += LEN(s), false;
   return copying_credit < 0 ? (long_sums.taken -= length - sizeof(Rope), true) : (copying_credit -= length, false);
 }
 INLINE B may_share_operands(void) { return marked_bytes > 128 << 20 || (marked_bytes > 16 << 20 && has_little_memory) || (STRESSING && stress.seed > 1); }
@@ -191,12 +191,20 @@ static B is_ripe(P rope) {
   ROPE(rope)->kind += ROPE(rope)->kind < 2;
   return is_sum(earlier) && ((random = random * 6364136223846793005 + 1442695040888963407) >> 32) * LEN(rope) >> 32 < (ROPE(earlier)->kind < 2 ? 1024 : 128);
 }
+// Whether a sum is a rope although its operand keeps growing. To move to a larger buffer takes twice the memory, which there may not be.
+RARE B has_long_pieces(P s, u64 length) {
+  if (length << IS_WIDE(s) < std::min<u64>(MAX_LENGTH, WTF::ramSize() / 16)) return false;
+  Spine earlier { s };
+  for (u32 n = 0; n < 4 && is_sum(earlier.piece); n++) earlier.descend();
+  return length - earlier.length >= (is_sum(s) ? 5 : 1) * (length < MAX_LENGTH ? 4 : 1) * sizeof(Rope);
+}
+INLINE B grows_in_pieces(P s, u64 length) { return UNLIKELY(length > 4 * HUGE_TEXT) && has_long_pieces(s, length); }
 INLINE P start_of_flat(P s, u64 length) { return str_view(EXTRA(s) & VIEW ? R_P(OWNER(s)) : s, DATA(s), length); }
 OUTLINE P concat(u64 count, P* parts);
 OUTLINE P rope_of(u64 count, P* parts, u64 longest) {
   auto piece_of = [](u64 count, P* parts) { return as_piece(count > 1 ? concat(count, parts) : *parts); };
   auto join = [](P left, P right) {
-    if (LEN(left) + LEN(right) >= MAX_LENGTH) die("out of memory: string too long");
+    note_length(LEN(left) + LEN(right));
     P s = new_cell(sizeof(Rope), true);
     return *ROPE(s) = Rope { { { STRING_TAG }, LEN(left) + LEN(right), 0, IS_WIDE(left) | IS_WIDE(right) | VIEW }, P_R(left), P_R(right), LEN(left), 0, 0 }, s;
   };

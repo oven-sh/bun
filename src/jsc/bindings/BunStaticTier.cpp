@@ -68,6 +68,7 @@
 #include <unicode/ucol.h>
 #include <unicode/unorm2.h>
 #include <wtf/FastFloat.h>
+#include <wtf/RAMSize.h>
 #include <wtf/SIMDUTF.h>
 #include <wtf/Scope.h>
 #include <wtf/StackPointer.h>
@@ -356,6 +357,7 @@ RARE const char* explainRefusal(int error)
 RARE bool provideLeanly(const Program& header)
 {
     return provide(IMAGE, header.data_size, PROT_NONE) && provide(CODE, header.code_size, PROT_NONE) && provide(HEAP, header.heap_size, PROT_NONE)
+        && provide(SHAPES, first_room_for_shapes(header))
         && provide_on_touch(STACK_BOTTOM, HEAP - STACK_BOTTOM, STACK_SLIDE) && provide_on_touch(CARDS, roundUpToMultipleOf(SEGMENT, STATE + sizeof(State) - CARDS), 0);
 }
 static bool provideAddresses(const Program& header)
@@ -369,7 +371,7 @@ static bool provideAddresses(const Program& header)
         // Some systems make huge pages unasked, and little of the tables and the stack is ever touched.
         madvise((P)LARGE_TABLES, HEAP - LARGE_TABLES, MADV_NOHUGEPAGE);
         // Without /proc, this is the first sign of a limit on commits.
-        if (!provide(STACK_BOTTOM, HEAP_END + MAX_SYSTEM_PAGE - STACK_BOTTOM)) {
+        if (!provide(STACK_BOTTOM, LOWER_END + MAX_SYSTEM_PAGE - STACK_BOTTOM)) {
             if (!mayBeLean)
                 return false;
             munmap((P)LARGE_TABLES, std::exchange(lean.bytes, 0)), become_lean();
@@ -382,7 +384,8 @@ static bool provideAddresses(const Program& header)
 static bool isHeaderOfImage(const Program& header, i64 size)
 {
     return header.interface == INTERFACE && header.data_size <= WIDE_UNITS - IMAGE && header.code_size <= CARDS - CODE && header.heap_size <= HEAP_END - HEAP
-        && size > 0 && header.heap_offset + header.heap_size <= size && SEGMENT + header.data_size + header.code_size + header.notes_size + header.prebuilt_size <= size;
+        && (u64)header.shapes + header.shapes_size <= header.data_size && (u64)header.shapes_size + header.built_shapes_size <= LOWER_END - SHAPES
+        && size > 0 && header.heap_offset + header.heap_size + header.built_shapes_size <= size && SEGMENT + header.data_size + header.code_size + header.notes_size + header.prebuilt_size <= size;
 }
 
 // The image as the system has loaded it with the executable. It is for when the file cannot be read, since not every sandbox can move a mapping.
@@ -408,7 +411,11 @@ RARE bool moveLoadedImage(Program& header)
     };
     if (header.notes_size)
         notes = (u8*)&loaded[SEGMENT + header.data_size + header.code_size];
-    return provideAddresses(header) && move(SEGMENT, header.data_size, IMAGE, true) && move(SEGMENT + header.data_size, header.code_size, CODE, false) && move(header.heap_offset, header.heap_size, HEAP, true);
+    if (!provideAddresses(header))
+        return false;
+    memcpy((P)SHAPES, loaded.data() + SEGMENT + header.shapes, header.shapes_size);
+    memcpy((P)SHAPES + header.shapes_size, loaded.data() + header.heap_offset + header.heap_size, header.built_shapes_size);
+    return move(SEGMENT, header.data_size, IMAGE, true) && move(SEGMENT + header.data_size, header.code_size, CODE, false) && move(header.heap_offset, header.heap_size, HEAP, true);
 }
 
 // Returns why it cannot be mapped, or null.
@@ -428,6 +435,8 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
         && mmap((P)IMAGE, header.data_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + SEGMENT) != MAP_FAILED
         && mmap((P)CODE, header.code_size, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, offset + SEGMENT + header.data_size) != MAP_FAILED
         && (!header.notes_size || (notes = (u8*)map_askew(fd, offset + SEGMENT + header.data_size + header.code_size, header.notes_size + header.prebuilt_size)) != MAP_FAILED)
+        && (!header.shapes_size || mmap((P)SHAPES, header.shapes_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + SEGMENT + header.shapes) != MAP_FAILED)
+        && (!header.built_shapes_size || mmap((P)SHAPES + header.shapes_size, header.built_shapes_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + header.heap_offset + header.heap_size) != MAP_FAILED)
         && (!header.heap_size || mmap((P)HEAP, header.heap_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, offset + header.heap_offset) != MAP_FAILED);
     // Otherwise another path may lead to the file.
     if (!isValid && !loaded.empty() && canMoveMappings())

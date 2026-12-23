@@ -33,7 +33,6 @@
 extern "C" bool mi_on_thread_idle_start() noexcept;
 extern "C" void mi_on_thread_idle_end() noexcept;
 extern "C" void Bun__StaticCodec__freeSpare();
-extern "C" bool Bun__StaticTier__hasSystem();
 extern "C" void Bun__StaticTier__holdLoop(bool);
 extern "C" bool Bun__StaticTier__isHeld(us_listen_socket_t*, uint8_t kind, void* owner);
 extern "C" void Bun__StaticTier__queueImmediates(bool endsTurn);

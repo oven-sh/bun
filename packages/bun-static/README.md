@@ -179,7 +179,7 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
 - A getter among the arguments of `crypto.subtle` or `node:crypto` may run twice. An error of `crypto.subtle` has an empty stack, and a `Bun.CryptoHasher` prints with `[Getter]` in place of its values.
 - If the engine has got a `Headers` before its `Request` or `Response`, evaluated code finds another object in `headers`, which shares its entries.
 - A `MessagePort` has the methods of Node.js, such as `on`, even before `node:worker_threads` is loaded. One with a listener keeps the process alive even if nothing refers to the other port. A `BroadcastChannel` is only collected once it is closed.
-- There are no trace events and no domains for sockets. A `PerformanceObserver` of their entries starts the engine. A socket or a server cannot be sent to a child. The test runner's fake timers reach `setTimeout` and `setInterval`, but no clock.
+- There are no domains for sockets. A trace lacks their events and those of files, the console and threads, as the build warns. A `PerformanceObserver` of their entries starts the engine. A socket or a server cannot be sent to a child. The test runner's fake timers reach `setTimeout` and `setInterval`, but no clock.
 - In a stack trace, the library's functions may have other names than Bun's native ones.
 - Code that the engine evaluates has its own `https.globalAgent`, and its `tls.setDefaultCACertificates` does not reach static code.
 - The signals of `AbortSignal.any` that share a source may be told in another order once the engine has some of them.

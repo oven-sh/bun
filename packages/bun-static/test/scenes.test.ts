@@ -14,7 +14,8 @@ const sourceOf = (name: string) => join(import.meta.dir, "scenes", name);
 async function compare(name: string, flags: string[], calls: unknown[][]) {
   using directory = tempDir("bun-static-scenes", {});
   const [cli, output] = [join(import.meta.dir, "../cli.ts"), join(`${directory}`, "main")];
-  expect(await run([bunExe(), cli, sourceOf(name), "-o", output, "--check", ...flags])).toMatchObject({ exitCode: 0 });
+  const build = await run([bunExe(), cli, sourceOf(name), "-o", output, "--check", ...flags]);
+  expect(build).toMatchObject({ exitCode: 0 });
   // An entry that waits for another file runs in a task, unlike that of an executable.
   const bundle = `${output}.mjs`;
   await run([bunExe(), "build", sourceOf(name), "--target=bun", "--outfile", bundle]);
@@ -25,6 +26,7 @@ async function compare(name: string, flags: string[], calls: unknown[][]) {
     if (lines.length && !exitCode) successes++;
   }
   expect(successes).toBeGreaterThan(0);
+  return build.stderr;
 }
 const product = (...lists: unknown[][]) =>
   lists.reduce<unknown[][]>((all, list) => all.flatMap(args => list.map(item => [...args, item])), [[]]);
@@ -59,7 +61,9 @@ describe.concurrent.skipIf(!hasTier)("as in Bun", () => {
     compare("listeners.mjs", flags, product(["target", "port", "channel"], ["", "outside", "inside", "calls"])),
   );
 
-  test("timers that are traced", () => compare("traced.mjs", PARTS, [[], ["first"]]));
+  test("timers that are traced", async () => {
+    expect(await compare("traced.mjs", PARTS, [[], ["first"]])).toContain("warning: a trace lacks the events of files");
+  });
 
   test("single cases", async () => {
     const { lines: names } = await run([bunExe(), sourceOf("cases.mjs")]);

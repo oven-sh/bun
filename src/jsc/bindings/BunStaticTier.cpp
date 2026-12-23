@@ -496,11 +496,6 @@ extern "C" bool Bun__StaticTier__isRunning()
     return arguments;
 }
 
-extern "C" bool Bun__StaticTier__hasSystem()
-{
-    return arguments && program.has_system;
-}
-
 extern "C" bool Bun__StaticTier__hasFrames()
 {
     return likenessOf;

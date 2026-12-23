@@ -35,7 +35,7 @@ use crate::package_manager_real::{
     get_temporary_directory, is_folder_in_cache, run_tasks,
 };
 use crate::package_manager_task as Task;
-use crate::package_manifest_map::Freshness;
+use crate::package_manifest_map::{Freshness, PackageManifestMap};
 use crate::patch_install::{Callback as PatchTaskCallback, EnqueueAfterState};
 use crate::resolution::{
     Kind as ResolutionKind, NpmVersionInfo as ResolutionNpmValue, Tag as ResolutionTag,
@@ -169,6 +169,8 @@ pub fn enqueue_dependency_list(
     this: &mut PackageManager,
     dependencies_list: Lockfile::DependencySlice,
 ) {
+    read_manifests_ahead(this, &[dependencies_list]);
+
     // Step 1. Go through main dependencies
     let end = dependencies_list.off.saturating_add(dependencies_list.len);
 
@@ -199,6 +201,10 @@ pub(crate) fn advance(this: &mut PackageManager) {
 
     loop {
         while let Some(head) = this.lockfile.scratch.dependency_list_queue.head() {
+            if !head.from_command {
+                let unread = this.lockfile.scratch.dependency_list_queue.take_unread();
+                read_manifests_ahead(this, &unread);
+            }
             for id in head.rows.ids() {
                 let dependency = queued_row(this, id, head).clone();
                 let resolution = this.lockfile.buffers.resolutions[id].get();
@@ -236,6 +242,40 @@ pub(crate) fn advance(this: &mut PackageManager) {
             request_ahead(this);
             return;
         }
+    }
+}
+
+/// Reads the cached manifests that these dependencies are likely to ask for at their turn.
+fn read_manifests_ahead(this: &mut PackageManager, lists: &[Lockfile::DependencySlice]) {
+    let rows: usize = lists.iter().map(|list| list.len as usize).sum();
+    if rows < PackageManifestMap::FILES_PER_THREAD {
+        return;
+    }
+    let idle_threads = PackageManifestMap::idle_threads();
+    if idle_threads == 0 {
+        return;
+    }
+    let buffers = &this.lockfile.buffers;
+    let names: Vec<_> = (lists.iter())
+        .flat_map(|list| list.ids())
+        .filter(|&id| buffers.resolutions[id].is_none())
+        .map(|id| &buffers.dependencies[id])
+        .filter(|row| !row.behavior.is_peer() && !has_linkable_workspace(this, row.name_hash))
+        .filter_map(|row| match &row.version.value {
+            dependency::Value::Npm(npm) => Some(npm.name.slice(&buffers.string_bytes)),
+            dependency::Value::DistTag(tag) => Some(tag.name.slice(&buffers.string_bytes)),
+            _ => None,
+        })
+        .map(|name| {
+            let registry = this.options.scope_for_package_name(name);
+            let name_hash = Semver::string::Builder::string_hash(name);
+            (name_hash, registry.manifest_cache_key())
+        })
+        .collect();
+    if names.len() >= PackageManifestMap::FILES_PER_THREAD
+        && let Some(cache_directory) = this.manifest_disk_cache_ctx().cache_directory
+    {
+        (this.manifests).read_ahead(cache_directory, names, idle_threads);
     }
 }
 

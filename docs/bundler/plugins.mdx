@@ -280,23 +280,23 @@ This plugin transforms all imports of the form `import env from "env"` into a Ja
 
 #### .defer()
 
-One of the arguments passed to the `onLoad` callback is a `defer` function. It returns a Promise that resolves once Bun has loaded all other modules. Await it when a module's contents depend on other modules.
+In `Bun.build`, the `onLoad` callback receives a `defer` function. It returns a Promise that resolves once Bun has loaded all other modules. Await it when a module's contents depend on other modules.
 
 <Accordion title="Example: tracking and reporting unused exports">
 
 ```ts title="index.ts" icon="/icons/typescript.svg"
-import { plugin } from "bun";
+import type { BunPlugin } from "bun";
 
-plugin({
+const trackImports: BunPlugin = {
   name: "track imports",
   setup(build) {
-    const transpiler = new Bun.Transpiler();
+    const transpiler = new Bun.Transpiler({ loader: "ts" });
 
     let trackedImports: Record<string, number> = {};
 
     // Each module that goes through this onLoad callback
     // will record its imports in `trackedImports`
-    build.onLoad({ filter: /\.ts/ }, async ({ path }) => {
+    build.onLoad({ filter: /\.ts$/ }, async ({ path }) => {
       const contents = await Bun.file(path).arrayBuffer();
 
       const imports = transpiler.scanImports(contents);
@@ -308,7 +308,7 @@ plugin({
       return undefined;
     });
 
-    build.onLoad({ filter: /stats\.json/ }, async ({ defer }) => {
+    build.onLoad({ filter: /[\\/]stats\.json$/ }, async ({ defer }) => {
       // Wait for all files to be loaded, ensuring
       // that every file goes through the above `onLoad()` function
       // and their imports tracked
@@ -316,11 +316,17 @@ plugin({
 
       // Emit JSON containing the stats of each import
       return {
-        contents: `export default ${JSON.stringify(trackedImports)}`,
+        contents: JSON.stringify(trackedImports),
         loader: "json",
       };
     });
   },
+};
+
+await Bun.build({
+  entrypoints: ["./app.ts"],
+  outdir: "./dist",
+  plugins: [trackImports],
 });
 ```
 

@@ -840,7 +840,9 @@ struct Helper {
     static void* run(void* given)
     {
         auto& self = *static_cast<Helper*>(given);
-        for (self.thread = syscall(SYS_gettid), Files::sharesCore = true;; self.work()) {
+        pid_t id = syscall(SYS_gettid);
+        // It is only moved after its first job, since the thread that the allocator starts then would stay on that core.
+        for (Files::sharesCore = true;; self.work(), self.thread = id) {
             while (self.state == Idle) {
                 if (waitWhile(self.state, Idle, 200_ms))
                     continue;

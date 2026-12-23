@@ -3,9 +3,7 @@ use super::visit_define::copy_parts;
 use crate::p::P;
 use crate::parser::options::JSX::{MemberList, Pragma, Runtime};
 use crate::parser::{JSXImport, UsedAs, prefill};
-use bun_alloc::AstAlloc;
 use bun_ast::{E, Expr, ExprData as Data, ExprNodeList, G, Loc, LocRef, flags, symbol};
-use bun_collections::VecExt;
 
 fn is_key(property: &G::Property) -> bool {
     matches!(property.key, Some(Expr { data: Data::EString(name), .. }) if name.eql_comptime(b"key"))
@@ -78,7 +76,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             self.record_usage(ref_);
             let value = core::mem::replace(tag, Expr::init_identifier(ref_, loc));
             self.keep_as_jsx_tag(*tag);
-            *e = Expr::assign(*tag, value).join_with_comma(*e);
+            *e = Expr::assign(self.arena, *tag, value).join_with_comma(self.arena, *e);
         }
     }
 
@@ -190,7 +188,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 .iter()
                 .any(|property| property.kind == G::PropertyKind::Spread)
         {
-            properties = bun_ast::simplify::mangle_object_spread(&properties);
+            properties = bun_ast::simplify::mangle_object_spread(self.arena, &properties);
         }
         self.new_expr(
             E::Object {
@@ -208,13 +206,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         tag: Expr,
         element: &mut E::JSXElement,
     ) -> ExprNodeList {
-        let mut args = ExprNodeList::init_capacity(2 + element.children.len());
-        args.push(tag);
-        args.push(match element.properties.is_empty() {
-            true => self.new_expr(E::Null {}, loc),
-            false => self.jsx_props(loc, AstAlloc::take(&mut element.properties)),
-        });
-        args.extend_from_slice(&element.children);
+        let mut args = ExprNodeList::with_capacity_in(2 + element.children.len(), self.arena);
+        args.push(self.arena, tag);
+        args.push(
+            self.arena,
+            match element.properties.is_empty() {
+                true => self.new_expr(E::Null {}, loc),
+                false => self.jsx_props(loc, core::mem::take(&mut element.properties)),
+            },
+        );
+        args.extend_from_slice(self.arena, &element.children);
         args
     }
 
@@ -226,7 +227,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         element: &mut E::JSXElement,
         is_static_children: bool,
     ) -> ExprNodeList {
-        let mut properties = AstAlloc::take(&mut element.properties);
+        let mut properties = core::mem::take(&mut element.properties);
         let mut key = None;
         properties.retain(|property| {
             let is_key = is_key(property);
@@ -242,16 +243,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         });
         if let Some(object) = objects.last() {
             let has_children = !element.children.is_empty();
-            properties =
-                G::PropertyList::init_capacity(object.properties.len() + usize::from(has_children));
-            properties.extend_from_slice(&object.properties);
+            let capacity = object.properties.len() + usize::from(has_children);
+            properties = G::PropertyList::with_capacity_in(capacity, self.arena);
+            properties.extend_from_slice(self.arena, &object.properties);
         }
 
         let children = match is_static_children {
             true => Some(self.new_expr(
                 E::Array {
                     is_single_line: element.children.len() < 2,
-                    items: AstAlloc::take(&mut element.children),
+                    items: core::mem::take(&mut element.children),
                     ..Default::default()
                 },
                 element.close_tag_loc,
@@ -259,16 +260,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             false => element.children.first().copied(),
         };
         if children.is_some() {
-            properties.push(G::Property {
-                key: Some(self.new_expr(prefill::string::CHILDREN, loc)),
-                value: children,
-                ..Default::default()
-            });
+            properties.push(
+                self.arena,
+                G::Property {
+                    key: Some(self.new_expr(prefill::string::CHILDREN, loc)),
+                    value: children,
+                    ..Default::default()
+                },
+            );
         }
         let props = self.jsx_props(loc, properties);
 
         if !self.options.jsx.development {
-            return AstAlloc::vec_from_iter([tag, props].into_iter().chain(key));
+            return ExprNodeList::from_iter_in([tag, props].into_iter().chain(key), self.arena);
         }
 
         let undefined = self.new_expr(E::Undefined {}, loc);
@@ -284,6 +288,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             false => self.new_expr(E::This {}, loc),
         };
         let key = key.unwrap_or(undefined);
-        AstAlloc::vec_from_iter([tag, props, key, is_static_children, undefined, this])
+        ExprNodeList::from_slice_in(
+            &[tag, props, key, is_static_children, undefined, this],
+            self.arena,
+        )
     }
 }

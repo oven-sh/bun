@@ -124,7 +124,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // Merge adjacent expression statements
                     if let Some(mut prev) = self.last_expr_stmt(&result) {
                         prev.does_not_affect_tree_shaking &= s.does_not_affect_tree_shaking;
-                        prev.value = prev.value.join_with_comma(s.value);
+                        prev.value = prev.value.join_with_comma(self.arena, s.value);
                         continue;
                     }
 
@@ -164,7 +164,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // A chain adds a level for each of its operands
                             let is_chain = operands_of(s.test, OpCode::BinLogicalOr).is_some();
                             merged_tests = if is_chain { 0 } else { merged_tests + 1 };
-                            s.test = join_with_or(prev.test, s.test);
+                            s.test = join_with_or(self.arena, prev.test, s.test);
                             result.pop();
                         } else {
                             merged_tests = 0;
@@ -189,7 +189,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             let body = with_else.as_deref().unwrap_or(rest.as_slice());
                             let body = self.merge_adjacent_stmts(body, kind, nesting + 1);
                             let body_loc = body.first().map_or(s.yes.loc, |first| first.loc);
-                            let test = SideEffects::simplify_boolean(self, s.test.not());
+                            let test = SideEffects::simplify_boolean(self, s.test.not(self.arena));
                             let yes =
                                 self.stmts_to_single_stmt(body_loc, body.into_bump_slice_mut());
                             self.mangle_if(&mut result, stmt.loc, test, yes, None);
@@ -330,7 +330,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let Some(prev) = self.last_expr_stmt(result) else {
             return false;
         };
-        *into = prev.value.join_with_comma(*into);
+        *into = prev.value.join_with_comma(self.arena, *into);
         result.pop();
         true
     }
@@ -559,9 +559,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             (StmtData::SExpr(yes), ..) if is_nested_too_deep(yes.value) => None,
             (_, Some(StmtData::SExpr(no)), _) if is_nested_too_deep(no.value) => None,
             // "if (!a) b();" => "a || b();"
-            (StmtData::SExpr(yes), None, Some(a)) => Some(join_with_or(a, yes.value)),
+            (StmtData::SExpr(yes), None, Some(a)) => Some(join_with_or(self.arena, a, yes.value)),
             // "if (a) b();" => "a && b();"
-            (StmtData::SExpr(yes), None, None) => Some(join_with_and(test, yes.value)),
+            (StmtData::SExpr(yes), None, None) => Some(join_with_and(self.arena, test, yes.value)),
             // "if (a) b(); else c();" => "a ? b() : c();"
             (StmtData::SExpr(yes), Some(StmtData::SExpr(no)), _) => {
                 Some(mangle_if_expr(self, loc, test, yes.value, no.value))
@@ -572,11 +572,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             (StmtData::SEmpty(_), None, _) => Some(test),
             // "if (!a) {} else b();" => "a && b();"
             (StmtData::SEmpty(_), Some(StmtData::SExpr(no)), Some(a)) => {
-                Some(join_with_and(a, no.value))
+                Some(join_with_and(self.arena, a, no.value))
             }
             // "if (a) {} else b();" => "a || b();"
             (StmtData::SEmpty(_), Some(StmtData::SExpr(no)), None) => {
-                Some(join_with_or(test, no.value))
+                Some(join_with_or(self.arena, test, no.value))
             }
             _ => None,
         };
@@ -590,13 +590,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             (_, Some(no), _) if is_if_nested_too_deep(no) || is_jump_value_too_deep(no) => {}
             // "if (a) {} else throw b;" => "if (!a) throw b;"
             (StmtData::SEmpty(_), Some(other), _) => {
-                (test, yes, no) = (negated.unwrap_or_else(|| test.not()), other, None)
+                (test, yes, no) = (negated.unwrap_or_else(|| test.not(self.arena)), other, None)
             }
             // "if (!a) return b; else return c;" => "if (a) return c; else return b;"
             (_, Some(other), Some(a)) => (test, yes, no) = (a, other, Some(yes)),
             // "if (a) if (b) return c;" => "if (a && b) return c;"
             (StmtData::SIf(inner), None, _) if inner.no.is_none() && !is_long_chain(inner.test) => {
-                (test, yes) = (join_with_and(test, inner.test), inner.yes)
+                (test, yes) = (join_with_and(self.arena, test, inner.test), inner.yes)
             }
             _ => {}
         }
@@ -633,7 +633,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let (test, first) = if is_break(branch.yes) {
             // "for (; a;) if (x) break; else y();" => "for (; a && !x;) y();"
             (
-                operand_of(branch.test, OpCode::UnNot).unwrap_or_else(|| branch.test.not()),
+                operand_of(branch.test, OpCode::UnNot)
+                    .unwrap_or_else(|| branch.test.not(self.arena)),
                 branch.no,
             )
         } else if branch.no.is_some_and(is_break) {
@@ -643,7 +644,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return;
         };
 
-        s.test = Some(s.test.map_or(test, |outer| join_with_and(outer, test)));
+        s.test = Some(
+            s.test
+                .map_or(test, |outer| join_with_and(self.arena, outer, test)),
+        );
         let stmts =
             bun_alloc::vec_from_iter_in(first.into_iter().chain(rest.iter().copied()), self.arena);
         s.body = self.stmts_to_single_stmt(body.loc, stmts.into_bump_slice_mut());
@@ -836,7 +840,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         };
         let test = match self.case_matches(s.test, yes) {
             Some(value) => Expr::init(E::Boolean { value }, s.test.loc),
-            None => binary(OpCode::BinStrictEq, s.test, value),
+            None => binary(self.arena, OpCode::BinStrictEq, s.test, value),
         };
         self.mangle_if(stmts, loc, test, yes_body, no_body);
         true

@@ -1,8 +1,10 @@
 //! Core AST node payload types and arena-slice helpers.
 
+use core::mem::MaybeUninit;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
+use bun_alloc::AstArena;
 use bun_collections::{ArrayHashMap, AutoContext, MultiArrayList, StringHashMap};
 use bun_core::Output;
 
@@ -12,10 +14,10 @@ use crate::{Binding, E, Expr, Index, Ref, Stmt, symbol};
 pub use crate::flags as Flags;
 
 // ───────────────────────────────────────────────────────────────────────────
-// StoreRef — arena-owned pointer into a node Store / bump arena.
+// StoreRef — arena-owned pointer into a bump arena.
 //
 // Thin `NonNull<T>` newtype — `Copy`, `Deref`/`DerefMut`. The pointee lives
-// until the owning Store/arena is `reset()`; callers must not hold a `StoreRef`
+// until the owning arena is reset or dropped; callers must not hold a `StoreRef`
 // across that boundary.
 //
 // `packed(4)` lowers the alignment to 4 without changing the single-scalar
@@ -35,7 +37,7 @@ const _: () = assert!(core::mem::size_of::<Option<StoreRef<u8>>>() == 8);
 // SAFETY: `StoreRef` is a thin pointer into a single-threaded bump arena.
 // We assert Send/Sync so payload types embedding `Option<StoreRef<T>>`
 // (e.g. `E::EString::next`) can sit in `static` tables. Callers are
-// responsible for not actually sharing a Store across threads.
+// responsible for not actually sharing an arena across threads.
 //
 // Bounded on `T` so `StoreRef` cannot launder a `!Send`/`!Sync` payload (e.g.
 // `StoreRef<Cell<_>>`) past auto-trait inference: `Deref` yields `&T` (needs
@@ -65,6 +67,10 @@ impl<T> StoreRef<T> {
         StoreRef(NonNull::from(r))
     }
     #[inline]
+    pub fn new_in(value: T, bump: &AstArena) -> Self {
+        Self::from_bump(bump.alloc_node(value))
+    }
+    #[inline]
     pub const fn as_ptr(self) -> *mut T {
         self.0.as_ptr()
     }
@@ -91,7 +97,7 @@ impl<T> Deref for StoreRef<T> {
     type Target = T;
     #[inline]
     fn deref(&self) -> &T {
-        // SAFETY: StoreRef invariant — points into a live Store/arena block.
+        // SAFETY: StoreRef invariant — points into a live arena block.
         unsafe { &*self.as_ptr() }
     }
 }
@@ -140,7 +146,7 @@ const fn empty_arena_str() -> ArenaStr {
 // ─── StoreStr — arena-owned string slice (StoreRef's [u8] sibling) ──────────
 //
 // AST string fields (`E::Dot.name`, `E::String.data`, …) borrow from the parse
-// arena and are bulk-freed at `Store::reset()`. `StoreStr` mirrors
+// arena and are bulk-freed with it. `StoreStr` mirrors
 // `StoreRef<T>` (raw `NonNull<T>`) and `StmtNodeList` (`StoreSlice<Stmt>`): a
 // thin lifetime-erased pointer with safe construction and `Deref<Target=[u8]>`
 // under the same callers-must-not-outlive-the-arena contract that `StoreRef`
@@ -162,7 +168,7 @@ const _: () = assert!(core::mem::align_of::<StoreStr>() == 4);
 
 // SAFETY: same rationale as `StoreRef` — points into a single-threaded bump
 // arena. Asserted Send/Sync so payload types can sit in
-// `static` Prefill tables; callers must not actually share a Store across
+// `static` Prefill tables; callers must not actually share an arena across
 // threads (unchanged contract).
 unsafe impl Send for StoreStr {}
 // SAFETY: see the `Send` impl above — `StoreStr` is a raw `(ptr, len)` into a
@@ -335,7 +341,7 @@ impl<T> Clone for StoreSlice<T> {
 
 // SAFETY: same rationale as `StoreStr` — points into a single-threaded bump
 // arena. Asserted Send/Sync so payload types can sit in `static` Prefill
-// tables; callers must not actually share a Store across threads. Bounded on
+// tables; callers must not actually share an arena across threads. Bounded on
 // `T: Send` so the impl can't smuggle a non-`Send` payload across a thread
 // boundary through the safe `slice()`/`Deref` accessors.
 unsafe impl<T: Send> Send for StoreSlice<T> {}
@@ -469,6 +475,196 @@ impl<T: core::fmt::Debug> core::fmt::Debug for StoreSlice<T> {
     }
 }
 
+/// A [`StoreSlice`] that can grow. It frees nothing: an outgrown buffer stays in the arena it was allocated in.
+pub struct AstArenaVec<T> {
+    items: StoreSlice<T>,
+    capacity: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<AstArenaVec<u8>>() == 16);
+
+impl<T> AstArenaVec<T> {
+    pub const fn new() -> Self {
+        AstArenaVec {
+            items: StoreSlice::EMPTY,
+            capacity: 0,
+        }
+    }
+
+    #[inline]
+    pub fn slice(&self) -> &[T] {
+        self.items.slice()
+    }
+
+    #[inline]
+    pub fn slice_mut(&mut self) -> &mut [T] {
+        self.items.slice_mut()
+    }
+
+    #[inline]
+    pub fn len_u32(&self) -> u32 {
+        self.items.len
+    }
+
+    #[inline]
+    pub fn truncate(&mut self, len: usize) {
+        self.items.len = len.min(self.len()) as u32;
+    }
+
+    fn spare_capacity_mut(&mut self) -> &mut [MaybeUninit<T>] {
+        let StoreSlice { ptr, len } = self.items;
+        let spare = (self.capacity - len) as usize;
+        // SAFETY: `ptr` is the start of a buffer for `capacity` elements, and `len <= capacity`.
+        unsafe { core::slice::from_raw_parts_mut(ptr.add(len as usize).cast().as_ptr(), spare) }
+    }
+}
+
+impl<T: Copy> AstArenaVec<T> {
+    #[inline]
+    pub fn with_capacity_in(capacity: usize, bump: &AstArena) -> Self {
+        if capacity > u32::MAX as usize {
+            bun_alloc::out_of_memory();
+        }
+        let ptr = NonNull::from_mut(bump.alloc_list_buffer::<T>(capacity)).cast();
+        AstArenaVec {
+            items: StoreSlice { ptr, len: 0 },
+            capacity: capacity as u32,
+        }
+    }
+
+    #[inline]
+    pub fn from_slice_in(items: &[T], bump: &AstArena) -> Self {
+        let mut list = Self::with_capacity_in(items.len(), bump);
+        list.spare_capacity_mut().write_copy_of_slice(items);
+        list.items.len = list.capacity;
+        list
+    }
+
+    pub fn from_iter_in(items: impl IntoIterator<Item = T>, bump: &AstArena) -> Self {
+        let items = items.into_iter();
+        let mut list = Self::with_capacity_in(items.size_hint().0, bump);
+        list.extend(bump, items);
+        list
+    }
+
+    #[inline]
+    pub fn push(&mut self, bump: &AstArena, item: T) {
+        match self.spare_capacity_mut().first_mut() {
+            Some(slot) => slot.write(item),
+            None => self.grow(bump, 1)[0].write(item),
+        };
+        self.items.len += 1;
+    }
+
+    pub fn reserve(&mut self, bump: &AstArena, additional: usize) {
+        if additional > self.spare_capacity_mut().len() {
+            self.grow(bump, additional);
+        }
+    }
+
+    pub fn extend_from_slice(&mut self, bump: &AstArena, items: &[T]) {
+        self.reserve(bump, items.len());
+        self.spare_capacity_mut()[..items.len()].write_copy_of_slice(items);
+        self.items.len += items.len() as u32;
+    }
+
+    pub(crate) fn extend(&mut self, bump: &AstArena, items: impl IntoIterator<Item = T>) {
+        let items = items.into_iter();
+        self.reserve(bump, items.size_hint().0);
+        for item in items {
+            self.push(bump, item);
+        }
+    }
+
+    pub(crate) fn try_deep_clone_with<E>(
+        &self,
+        bump: &AstArena,
+        mut clone_one: impl FnMut(&T) -> Result<T, E>,
+    ) -> Result<Self, E> {
+        let mut list = Self::from_slice_in(self, bump);
+        for item in list.iter_mut() {
+            *item = clone_one(item)?;
+        }
+        Ok(list)
+    }
+
+    pub fn remove(&mut self, index: usize) -> T {
+        let item = self[index];
+        self.copy_within(index + 1.., index);
+        self.items.len -= 1;
+        item
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        let mut len = 0;
+        for i in 0..self.len() {
+            let item = self[i];
+            if keep(&item) {
+                self[len] = item;
+                len += 1;
+            }
+        }
+        self.truncate(len);
+    }
+
+    /// Returns the spare capacity.
+    #[cold]
+    fn grow(&mut self, bump: &AstArena, additional: usize) -> &mut [MaybeUninit<T>] {
+        let required = self.len().saturating_add(additional);
+        let capacity = required.max(self.capacity as usize * 2).max(4);
+        // SAFETY: `self.capacity <= capacity`. Unless it is 0, `ptr` starts a buffer from `with_capacity_in`.
+        let ptr =
+            unsafe { bump.try_grow_in_place(self.items.ptr, self.capacity as usize, capacity) };
+        if let (Some(ptr), Ok(capacity)) = (ptr, u32::try_from(capacity)) {
+            self.items.ptr = ptr;
+            self.capacity = capacity;
+            return self.spare_capacity_mut();
+        }
+        let items = core::mem::replace(self, Self::with_capacity_in(capacity, bump)).items;
+        self.spare_capacity_mut()[..items.len()].write_copy_of_slice(&items);
+        self.items.len = items.len;
+        self.spare_capacity_mut()
+    }
+}
+
+impl<T> Default for AstArenaVec<T> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> Deref for AstArenaVec<T> {
+    type Target = [T];
+    #[inline]
+    fn deref(&self) -> &[T] {
+        self.slice()
+    }
+}
+
+impl<T> DerefMut for AstArenaVec<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.slice_mut()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a AstArenaVec<T> {
+    type Item = &'a T;
+    type IntoIter = core::slice::Iter<'a, T>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<T> From<AstArenaVec<T>> for StoreSlice<T> {
+    #[inline]
+    fn from(list: AstArenaVec<T>) -> Self {
+        list.items
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// This is the index to the automatically-generated part containing code that
@@ -507,7 +703,7 @@ pub const NAMESPACE_EXPORT_PART_INDEX: u32 = 0;
 // But we must have pointers somewhere in here because can't have types that contain themselves
 
 /// Slice that stores capacity and length in the same space as a regular slice.
-pub type ExprNodeList = Vec<Expr, bun_alloc::AstAlloc>;
+pub type ExprNodeList = AstArenaVec<Expr>;
 
 // Arena-owned `[Stmt]` view — see `StoreSlice<T>` doc above.
 // A `PhantomData<&'arena ()>` can be added to `StoreSlice` later as a
@@ -1172,7 +1368,7 @@ impl Default for StmtOrExpr {
 }
 
 impl StmtOrExpr {
-    pub fn to_expr(self) -> Expr {
+    pub fn to_expr(self, bump: &AstArena) -> Expr {
         match self {
             StmtOrExpr::Expr(expr) => expr,
             StmtOrExpr::Stmt(stmt) => match stmt.data {
@@ -1180,11 +1376,11 @@ impl StmtOrExpr {
                     // The StoreRef arena slot is never individually dropped, so
                     // `take` (replace with Default) is safe here.
                     let func = core::mem::take(&mut s.func);
-                    Expr::init(E::Function { func }, stmt.loc)
+                    Expr::allocate(bump, E::Function { func }, stmt.loc)
                 }
                 crate::stmt::Data::SClass(mut s) => {
                     let class = core::mem::take(&mut s.class);
-                    Expr::init::<E::Class>(class, stmt.loc)
+                    Expr::allocate::<E::Class>(bump, class, stmt.loc)
                 }
                 other => Output::panic(format_args!(
                     "Unexpected statement type in default export: .{}",
@@ -1288,3 +1484,204 @@ pub mod math {
 // ─── from bun_bundler::v2::MangledProps ─────────────────────────────────────
 // LIFETIMES.tsv: value slices point into the parser arena → `StoreStr`
 // (arena-owned, no `'bump` cascade).
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bun_alloc::{Arena, BumpAlloc};
+    use std::alloc::Global;
+
+    #[test]
+    fn bump_blocks_are_aligned_and_disjoint_across_chunks() {
+        let bump = BumpAlloc::new_in(Global);
+        let blocks: Vec<_> = (0..300u64)
+            .map(|i| {
+                let bytes = bump.bump_alloc_uninit_slice(i as usize % 13);
+                let bytes = bytes.write_copy_of_slice(&[i as u8; 13][..bytes.len()]);
+                (bytes, bump.bump_alloc([i; 9]))
+            })
+            .collect();
+        for (i, (bytes, words)) in blocks.into_iter().enumerate() {
+            assert!(bytes.iter().all(|&byte| byte == i as u8));
+            assert_eq!(*words, [i as u64; 9]);
+            assert!(words.as_ptr().is_aligned());
+        }
+    }
+
+    #[test]
+    fn bump_keeps_filling_its_chunk_after_a_long_block() {
+        let bump = BumpAlloc::new_in(Global);
+        let before = bump.bump_alloc(1u64);
+        let long = bump.bump_alloc_uninit_slice::<u8>(40_000);
+        long.last_mut().unwrap().write(2);
+        let after = bump.bump_alloc(3u64);
+        assert_eq!((*before, *after), (1, 3));
+        if !cfg!(bun_asan) {
+            assert_eq!(core::ptr::from_ref(before).wrapping_add(1), after);
+        }
+    }
+
+    #[test]
+    fn bump_gives_a_long_block_its_own_chunk_even_if_it_fits() {
+        let bump = BumpAlloc::new_in(Global);
+        bump.bump_alloc_uninit_slice::<u8>(40_000);
+        let before = bump.bump_alloc(1u64);
+        bump.bump_alloc_uninit_slice::<u8>(20_000);
+        let after = bump.bump_alloc(2u64);
+        if !cfg!(bun_asan) {
+            assert_eq!(core::ptr::from_ref(before).wrapping_add(1), after);
+        }
+    }
+
+    #[test]
+    fn bump_allocates_after_zero_sized_blocks_and_reservations_of_any_size() {
+        for size in [0, 1, 8, 100, 20_000, usize::MAX] {
+            let bump = BumpAlloc::new_in(Global);
+            assert!(bump.bump_alloc_uninit_slice::<u64>(0).is_empty());
+            bump.bump_alloc(());
+            bump.reserve_first_chunk(size);
+            let first = bump.bump_alloc([1u64; 20]);
+            bump.reserve_first_chunk(size);
+            let second = bump.bump_alloc([2u64; 20]);
+            assert_eq!((first[19], second[0]), (1, 2));
+        }
+    }
+
+    #[test]
+    fn bump_fills_its_buffer_before_a_chunk() {
+        let backing_arena = Arena::new();
+        let mut buffer = MaybeUninit::<[u64; 512]>::uninit();
+        let range = core::slice::from_ref(&buffer).as_ptr_range();
+        let bump = AstArena::with_buffer_in(&mut buffer, &backing_arena);
+        bump.reserve_for_source(1000);
+        let words: Vec<_> = (0..520u64).map(|i| bump.alloc_node(i)).collect();
+        for (i, word) in words.into_iter().enumerate() {
+            assert_eq!(*word, i as u64);
+            let is_in_buffer = range.contains(&core::ptr::from_ref(word).cast());
+            assert_eq!(is_in_buffer, i < 512 && !cfg!(bun_asan));
+        }
+    }
+
+    #[test]
+    fn ast_arena_lists_share_node_chunks_of_up_to_16_kib() {
+        for source_len in [0, 1 << 20] {
+            let backing_arena = Arena::new();
+            let bump = &AstArena::new_in(&backing_arena);
+            bump.reserve_for_source(source_len);
+            let (mut nodes, mut lists) = (Vec::new(), Vec::new());
+            for i in 0..300u64 {
+                nodes.push(StoreRef::new_in([i; 8], bump));
+                lists.push(AstArenaVec::from_slice_in(&[i; 8], bump));
+            }
+            assert!(nodes.iter().map(|node| node[7]).eq(0..300));
+            assert!(lists.iter().map(|list| list[7]).eq(0..300));
+            if !cfg!(bun_asan) {
+                assert_eq!(nodes[100].as_ptr().wrapping_add(2), nodes[101].as_ptr());
+                assert_eq!(nodes[298].as_ptr().wrapping_add(1), nodes[299].as_ptr());
+            }
+        }
+    }
+
+    #[test]
+    fn dropping_an_ast_arena_keeps_what_was_allocated_directly_in_its_backing_arena() {
+        let backing_arena = Arena::new();
+        let bump = AstArena::new_in(&backing_arena);
+        let text = StoreStr::new(bump.alloc_slice_copy(b"text"));
+        assert_eq!(*StoreRef::new_in(1u8, &bump), 1);
+        drop(bump);
+        assert_eq!(*StoreRef::new_in(2u8, backing_arena.alloc_ast_arena()), 2);
+        assert_eq!(text.slice(), b"text");
+    }
+
+    #[test]
+    fn ast_arena_vec_grows_in_the_arena_it_is_given() {
+        let (first, second) = (Arena::new(), Arena::new());
+        let mut list = AstArenaVec::from_slice_in(&[0u32, 1, 2], first.alloc_ast_arena());
+        let old_items = StoreSlice::new(list.slice());
+        let bump = second.alloc_ast_arena();
+        list.push(bump, 3);
+        assert_eq!(old_items.slice(), [0, 1, 2]);
+        drop(first);
+        list.extend_from_slice(bump, &[4, 5, 6, 7, 8, 9, 10]);
+        list.extend(bump, (11..100).filter(|_| true));
+        list.reserve(bump, 1000);
+        let buffer = list.as_ptr();
+        list.extend(bump, 100..1100);
+        assert_eq!(buffer, list.as_ptr());
+        assert!(list.iter().copied().eq(0..1100));
+        assert_eq!(list.len_u32(), 1100);
+    }
+
+    #[test]
+    fn last_ast_arena_vec_of_a_large_tree_grows_in_place() {
+        let backing_arena = Arena::new();
+        for bump in &[
+            AstArena::new_in(&backing_arena),
+            AstArena::new_prefaulting_in(&backing_arena),
+        ] {
+            bump.alloc_node([0u8; 20_000]);
+            bump.alloc_list_buffer::<u8>(40_000);
+            let mut first = AstArenaVec::from_slice_in(&[0u32, 1, 2], bump);
+            let mut last = AstArenaVec::from_slice_in(&[0u32, 1, 2], bump);
+            let buffers = (first.as_ptr(), last.as_ptr());
+            last.reserve(bump, 4);
+            last.extend(bump, (3..100).filter(|_| true));
+            first.push(bump, 3);
+            assert!(first.iter().copied().eq(0..4) && last.iter().copied().eq(0..100));
+            assert_ne!(first.as_ptr(), buffers.0);
+            assert_eq!(last.as_ptr() == buffers.1, !cfg!(bun_asan));
+            let buffer = first.as_ptr();
+            first.reserve(bump, 5000);
+            assert_ne!(first.as_ptr(), buffer);
+        }
+    }
+
+    #[test]
+    fn last_ast_arena_vec_grows_in_place_up_to_the_end_of_its_chunk() {
+        // The first chunk holds 30 words.
+        for (len, fits) in [(30, true), (31, false)] {
+            let backing_arena = Arena::new();
+            let bump = &AstArena::new_in(&backing_arena);
+            bump.alloc_node([0u8; 20_000]);
+            let mut list = AstArenaVec::from_slice_in(&[0u64, 1, 2, 3], bump);
+            let buffer = list.as_ptr();
+            list.extend(bump, 4..len);
+            assert!(list.iter().copied().eq(0..len));
+            assert_eq!(list.as_ptr() == buffer, fits && !cfg!(bun_asan));
+        }
+    }
+
+    #[test]
+    fn long_ast_arena_vec_keeps_its_items_as_it_grows() {
+        let backing_arena = Arena::new();
+        let bump = AstArena::new_in(&backing_arena);
+        let mut list = AstArenaVec::new();
+        for i in 0..40u64 {
+            list.push(&bump, [i; 256]);
+            assert_eq!(*StoreRef::new_in(i, &bump), i);
+        }
+        assert!(list.iter().map(|item| item[255]).eq(0..40));
+    }
+
+    #[test]
+    fn ast_arena_vec_keeps_the_order_of_its_items_through_remove_retain_and_truncate() {
+        let backing_arena = Arena::new();
+        let bump = &AstArena::new_in(&backing_arena);
+        let mut list = AstArenaVec::from_iter_in((0u8..20).filter(|n| n % 2 == 0), bump);
+        assert_eq!(list.remove(0), 0);
+        assert_eq!(list.remove(8), 18);
+        list.retain(|n| n % 4 == 0);
+        assert_eq!(list.slice(), [4, 8, 12, 16]);
+        list.truncate(9);
+        list.truncate(3);
+        list[0] = 5;
+        assert_eq!(list.slice(), [5, 8, 12]);
+        let clone = list.try_deep_clone_with(bump, |n| Ok::<_, ()>(n + 1));
+        assert_eq!(StoreSlice::from(clone.unwrap()).slice(), [6, 9, 13]);
+        assert!(list.try_deep_clone_with(bump, |_| Err(())).is_err());
+        list.truncate(0);
+        assert!(list.is_empty() && AstArenaVec::<u8>::new().is_empty());
+        list.push(bump, 1);
+        assert_eq!(list.slice(), [1]);
+    }
+}

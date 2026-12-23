@@ -200,12 +200,10 @@ pub trait Host: Sync {
     /// that's `Value` with a name repeated at the end. If it's `Null`, the field is repeated with a
     /// `null` after its other value. If it's a `map[string]string` that's neither `Valid` nor an
     /// object, the field is repeated last with its `Value`.
-    /// Whatever the parser leaves in `arena`, which belongs to the calling thread, is garbage.
-    fn parse_package_json(&self, arena: &crate::session::Arena, text: &[u8]) -> Option<Json>;
+    fn parse_package_json(&self, text: &[u8]) -> Option<Json>;
     /// `json.Unmarshal` into an `any`. Returns `None` unless `text` is a valid JSON object or array. If an object repeats
-    /// a name, the last value counts. Whatever the parser allocates in `arena`, which belongs to the calling thread, is
-    /// garbage.
-    fn parse_json(&self, _arena: &crate::session::Arena, _text: &[u8]) -> Option<Json> {
+    /// a name, the last value counts.
+    fn parse_json(&self, _text: &[u8]) -> Option<Json> {
         None
     }
     /// `--runExternalCode`: the processes of the content mappers. `None`: no program may run one, whatever its
@@ -3238,8 +3236,7 @@ impl<'h> Resolver<'h> {
         // `getPackageJsonInfo`: a file that can't be read or parsed is a package without fields.
         let package = self.is_file(&path).then(|| {
             let text = self.read_manifest_text(&path);
-            let json =
-                text.and_then(|text| (self.host).parse_package_json(self.session.arena(), &text));
+            let json = text.and_then(|text| (self.host).parse_package_json(&text));
             let json = json.unwrap_or(Json::Null);
             let stored_field = |name: &[u8]| Some(self.keep(json.get(name)?.as_str()?));
             Package {

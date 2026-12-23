@@ -110,14 +110,14 @@ fn is_javascript_module(path: &[u8]) -> bool {
         return false;
     }
     let source = bun_ast::Source::init_path_string(path, &contents[..]);
-    let arena = bun_alloc::Arena::new();
-    let mut store = bun_ast::ASTMemoryAllocator::borrowing(&arena);
-    let _scope = store.enter();
+    let backing_arena = bun_alloc::Arena::new();
+    let arena = &bun_alloc::AstArena::new_in(&backing_arena);
+    let _scope = bun_ast::ScopedAstAlloc::with_spill(arena);
     let (log, define) = (bun_ast::Log::init(), bun_js_parser::Define::default());
     let mut options = bun_js_parser::ParserOptions::init(Default::default(), Loader::Js);
     options.bundle = true;
     options.features.no_macros = true;
-    let parser = bun_js_parser::Parser::init(options, &log, &source, &define, &arena);
+    let parser = bun_js_parser::Parser::init(options, &log, &source, &define, arena);
     let Ok(Ok(bun_js_parser::Result::Ast(ast))) = parser.map(|it| it.parse()) else {
         return false;
     };

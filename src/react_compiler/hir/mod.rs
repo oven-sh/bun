@@ -61,7 +61,7 @@ pub use reactive::*;
 // Arena-backed Vec for HIR data
 // =============================================================================
 
-/// `Vec` whose backing buffer lives in the parser's thread-local AST arena
+/// `Vec` whose backing buffer lives in the parser's thread-local AST heap
 /// (see [`bun_alloc::AstAlloc`]). Same layout as `Vec<T>` (the allocator is a
 /// ZST), so HIR types are unchanged in size. The arena is installed for the
 /// duration of `js_parser`'s visit pass — the hook point that calls into this
@@ -1123,9 +1123,8 @@ impl IdentifierName {
         buf[0] = b'#';
         buf[1] = kind;
         buf[2..2 + digits.len()].copy_from_slice(digits);
-        IdentifierName::Promoted(StoreStr::new(bun_ast::data_store_dupe_str(
-            &buf[..2 + digits.len()],
-        )))
+        let name = AstAlloc::vec_from_slice(&buf[..2 + digits.len()]);
+        IdentifierName::Promoted(StoreStr::new(name.leak()))
     }
 }
 
@@ -1486,10 +1485,9 @@ impl NonLocalBinding {
 // =============================================================================
 
 /// The recursive `Box<Type>` fields here intentionally use the global
-/// allocator, NOT the AST arena: `Type` values are constructed and held by the
+/// allocator, NOT the AST heap: `Type` values are constructed and held by the
 /// process-lifetime [`ShapeRegistry`](crate::hir::object_shape::ShapeRegistry),
-/// which outlives the per-file AST arena, so an arena-backed box would dangle
-/// after `Store::reset()`. The leak hazard described on [`HirVec`] does not
+/// which outlives the AST heap, so an arena-backed box would dangle. The leak hazard of [`HirVec`] does not
 /// apply because `Type` is stored in `Drop`-running containers (registry
 /// `HashMap`s, the unifier's substitution map) rather than bulk-freed arena
 /// slabs.

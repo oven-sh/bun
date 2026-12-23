@@ -1,12 +1,13 @@
 //! Turns the text of `--define`, `--drop` and `--env` into the parser's table.
 
-use bun_alloc::Arena;
+use bun_alloc::{Arena, AstArena};
 use bun_ast::{E, ExprData, Log, StoreRef};
 use bun_js_parser::defines::parse_non_json_define_expr;
 pub use bun_js_parser::defines::{Define, DefineData, DefineExpr, DefineFlags};
 pub(crate) use bun_js_parser::defines::{Parts, are_parts_equal, parse_global_name};
 use bun_options_types::compile_target::CompileTarget;
 use bun_parsers::json_parser;
+use core::mem::ManuallyDrop;
 
 pub(crate) const NODE_ENV: &[&[u8]] = &[b"process", b"env", b"NODE_ENV"];
 
@@ -86,9 +87,13 @@ fn clear_locs(expr: &mut bun_ast::Expr) {
     }
 }
 
-/// Text that is neither JavaScript nor JSON is a string. The nodes live in `bump`.
-pub fn parse_define_expr(text: &[u8], log: &Log, bump: &Arena) -> crate::Result<DefineData> {
-    // What Bun defines by itself on every start does not need the JSON parser or its AST stores
+/// Text that is neither JavaScript nor JSON is a string. The nodes live in `backing_arena`.
+pub fn parse_define_expr(
+    text: &[u8],
+    log: &Log,
+    backing_arena: &Arena,
+) -> crate::Result<DefineData> {
+    // What Bun defines by itself on every start does not need the JSON parser
     static DEVELOPMENT: E::EString = E::EString::from_static(b"development");
     static PRODUCTION: E::EString = E::EString::from_static(b"production");
     static TEST: E::EString = E::EString::from_static(b"test");
@@ -100,24 +105,22 @@ pub fn parse_define_expr(text: &[u8], log: &Log, bump: &Arena) -> crate::Result<
         _ => {}
     }
 
-    if let Some(expr) = parse_non_json_define_expr(text, bump) {
+    if let Some(expr) = parse_non_json_define_expr(text, backing_arena) {
         return Ok(DefineData::init(expr));
     }
 
-    bun_ast::Expr::data_store_create();
-    bun_ast::Stmt::data_store_create();
     let source = bun_ast::Source {
-        contents: std::borrow::Cow::Borrowed(bump.alloc_slice_copy(text)),
+        contents: std::borrow::Cow::Borrowed(backing_arena.alloc_slice_copy(text)),
         path: bun_paths::fs::Path::init_with_namespace(b"defines.json", b"internal"),
         ..Default::default()
     };
-    let expr = json_parser::parse_env_json(&source, log, bump)?;
-    // The next parse on this thread resets the store
-    let mut expr = json_parser::clone_out_of_store(&expr, &source, log, bump)?;
+    // Not dropped, so that its chunks stay in `backing_arena`.
+    let bump = ManuallyDrop::new(AstArena::new_in(backing_arena));
+    let mut expr = json_parser::parse_env_json(&source, log, &bump)?;
+    if expr.data.tag().is_primitive_literal() {
+        return Ok(DefineData::init_constant(expr.data));
+    }
+    json_parser::check_nesting_depth(&expr, &source, log)?;
     clear_locs(&mut expr);
-
-    Ok(match expr.data.tag().is_primitive_literal() {
-        true => DefineData::init_constant(expr.data),
-        false => DefineData::init(DefineExpr::Injected(expr.data)),
-    })
+    Ok(DefineData::init(DefineExpr::Injected(expr.data)))
 }

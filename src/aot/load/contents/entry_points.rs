@@ -17,7 +17,6 @@ use bun_sema::resolve::{
     CaseSensitivity, CodeHost, CodeOptions, Host, ancestors, inside, is_declaration_file_name,
     join_unrooted, may_load_computed, normalize_slashes, parent_directory, to_path,
 };
-use bun_sema::session::Session;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_sema_driver::host::{from_argument, from_native, to_native};
 use bun_sema_driver::{FileFinder, FileFinderTables, resolve_names_known_in_part};
@@ -572,9 +571,8 @@ impl Mention {
 }
 
 fn list_published_files(host: &LoadHost<'_>, package: &[u8]) -> FxHashSet<Vec<u8>> {
-    let session = Session::new();
     let text = host.read(&inside(package, b"package.json"));
-    let manifest = text.and_then(|it| host.parse_runtime_package_json(session.arena(), &it));
+    let manifest = text.and_then(|it| host.parse_runtime_package_json(&it));
     let fields = manifest
         .as_ref()
         .and_then(Json::as_object)

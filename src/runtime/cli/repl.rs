@@ -1969,7 +1969,8 @@ impl<'a> Repl<'a> {
         };
 
         // Create arena for parsing
-        let arena = bun_alloc::Arena::new();
+        let backing_arena = bun_alloc::Arena::new();
+        let arena = &bun_alloc::AstArena::new_in(&backing_arena);
 
         // SAFETY: JS thread; no other borrow is live, and parsing and printing run no script on it.
         let transpiler = unsafe { vm.transpiler.get_mut() };
@@ -2000,7 +2001,7 @@ impl<'a> Repl<'a> {
         let source = bun_ast::Source::init_path_string(b"[repl]", processed_code);
 
         // Parse with REPL transforms
-        let parser = match bun_js_parser::Parser::init(opts, &log, &source, define, &arena) {
+        let parser = match bun_js_parser::Parser::init(opts, &log, &source, define, arena) {
             Ok(p) => p,
             Err(_) => return None,
         };
@@ -2025,7 +2026,6 @@ impl<'a> Repl<'a> {
         // Create symbol map from ast.symbols
         // Note: `Map::init_with_one_list` takes ownership of `ast.symbols`
         // — see Symbol.rs note on the dangling-slice hazard.
-        let arena = *ast.symbols.allocator();
         let symbols_map = bun_ast::symbol::Map::init_with_one_list(
             core::mem::replace(&mut ast.symbols, bun_alloc::ArenaVec::new_in(arena))
                 .into_iter()

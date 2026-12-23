@@ -261,8 +261,8 @@ impl Host for IncrementalHost<'_> {
             -> hir::File<'s>;
         fn parse_head<'s>(arena: &'s Arena, path: &[u8], text: &[u8], atoms: &Interner<'s>, options: ParseOptions)
             -> Option<hir::File<'s>>;
-        fn parse_package_json(arena: &Arena, text: &[u8]) -> Option<Json>;
-        fn parse_json(arena: &Arena, text: &[u8]) -> Option<Json>;
+        fn parse_package_json(text: &[u8]) -> Option<Json>;
+        fn parse_json(text: &[u8]) -> Option<Json>;
         fn parallel(count: usize, work: &(dyn Fn(usize) + Sync));
         fn parallel_while(count: usize, work: &(dyn Fn(usize) + Sync), meanwhile: &mut dyn FnMut());
         fn run_regions_inline(work: &mut dyn FnMut());

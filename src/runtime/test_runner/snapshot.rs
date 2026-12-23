@@ -431,7 +431,8 @@ impl Snapshots {
             js_parser::ParserOptions::init(vm.transpiler.get().options.jsx.clone(), bun_ast::Loader::Js);
         opts.features.no_macros = true;
         // Thread a per-call arena — js_parser is bump-allocated.
-        let arena = bun_alloc::Arena::new();
+        let backing_arena = bun_alloc::Arena::new();
+        let arena = &bun_alloc::AstArena::new_in(&backing_arena);
         let temp_log = bun_ast::Log::init();
 
         let source = bun_ast::Source::init_path_string(snapshot_file_path, self.file_buf.as_slice());
@@ -441,7 +442,7 @@ impl Snapshots {
             &temp_log,
             &source,
             &vm.transpiler.get().options.define,
-            &arena,
+            arena,
         )?;
 
         let parse_result = parser.parse()?;
@@ -486,8 +487,8 @@ impl Snapshots {
                                             if let bun_ast::ExprData::EString(value_string) =
                                                 &mut right.data
                                             {
-                                                let key = index.slice(&arena);
-                                                let value = value_string.slice(&arena);
+                                                let key = index.slice(arena);
+                                                let value = value_string.slice(arena);
                                                 self.values.insert(
                                                     key,
                                                     Entry { value: Box::<[u8]>::from(value), checked: false, stays: false },
@@ -711,10 +712,11 @@ impl Snapshots {
         let vm = VirtualMachine::get();
 
         // The arena is reset() inside the loop, bulk-freeing per-iteration scratch.
-        let mut arena = bun_alloc::Arena::new();
+        let mut backing_arena = bun_alloc::Arena::new();
 
         for InlineSnapshotsOfFile { path: test_file_path, snapshots: ils_info } in self.inline_snapshots_to_write.values_mut() {
-            arena.reset();
+            backing_arena.reset();
+            let bump = &bun_alloc::AstArena::new_in(&backing_arena);
 
             let log = ReportedLog { log: bun_ast::Log::init(), success: &success };
 
@@ -828,7 +830,7 @@ impl Snapshots {
                     }
                     next_start += fn_name.len();
 
-                    let mut lexer = js_lexer::Lexer::init_without_reading(&log, &source, &arena);
+                    let mut lexer = js_lexer::Lexer::init_without_reading(&log, &source, &backing_arena);
                     if next_start > 0 {
                         // equivalent to lexer.consumeRemainderBytes(next_start)
                         lexer.current += next_start - (lexer.current - lexer.end);
@@ -841,7 +843,7 @@ impl Snapshots {
                         bun_ast::Loader::Js,
                     );
                     let mut parser = js_parser::TSXParser::init(
-                        &arena,
+                        bump,
                         &source,
                         &vm.transpiler.get().options.define,
                         lexer,

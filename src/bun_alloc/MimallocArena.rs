@@ -471,7 +471,7 @@ impl MimallocArena {
 
     /// `Drop` and `reset()` destroy it.
     #[inline]
-    pub fn heap_ptr(&self) -> &'static mimalloc::Heap {
+    pub(crate) fn heap_ptr(&self) -> &'static mimalloc::Heap {
         self.heap
     }
 
@@ -509,8 +509,7 @@ impl MimallocArena {
 
     /// Retains the warm heap while its in-use footprint is `<= limit`, and
     /// only then falls back to a full [`Self::reset`] (`mi_heap_destroy` +
-    /// `mi_heap_new`). Returns `true` when the heap was retained, `false` when
-    /// it was recycled.
+    /// `mi_heap_new`).
     ///
     /// **Why this isn't a no-op-or-full-reset.** The ideal behavior would be
     /// "free every block but keep the warm pages (up to `limit`)" — but
@@ -539,9 +538,9 @@ impl MimallocArena {
     /// `Vec<T, &MimallocArena>` users — the bundler, renamer, installer), the
     /// heap footprint is already near zero at this point, so the limit is never
     /// hit and the heap is retained for free. The one caller where the limit
-    /// *does* fire is the transpiler's per-module AST arena (`jsc_hooks`): it
+    /// *does* fire is the transpiler's per-module AST heap (`jsc_hooks`): it
     /// also backs `AstAlloc`, whose `deallocate` is a deliberate no-op (the AST
-    /// graph is abandoned, not freed), so that heap's footprint only ever
+    /// lists are abandoned, not freed), so their footprint in that heap only ever
     /// grows. `mi_heap_collect(force=true)` cannot reclaim it — it returns only
     /// *empty* pages, and the dead AST blocks pin every page. The only bulk
     /// reclaim is `mi_heap_destroy` (the `reset()` path). So for that caller the
@@ -549,7 +548,7 @@ impl MimallocArena {
     /// `mi_heap_destroy`" knob; raising it trades steady-state RSS for fewer
     /// destroys per transpile batch.
     #[inline]
-    pub fn reset_retain_with_limit(&mut self, limit: usize) -> bool {
+    pub fn reset_retain_with_limit(&mut self, limit: usize) {
         // `borrowing_default()` arenas (`!owns`) wrap `mi_heap_main()`, whose
         // footprint is the whole process — they always fall through to
         // `reset()`, which debug-asserts `owns` (recycling the main heap is a
@@ -564,10 +563,9 @@ impl MimallocArena {
             #[cfg(debug_assertions)]
             self.owning_thread
                 .store(debug_thread_stamp(), Ordering::Relaxed);
-            return true;
+            return;
         }
         self.reset();
-        false
     }
 
     /// `bumpalo::Bump::allocated_bytes` parity — total bytes currently in use

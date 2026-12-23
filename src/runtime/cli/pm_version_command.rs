@@ -213,7 +213,8 @@ impl PmVersionCommand {
             package_json_path.as_bytes(),
             &*package_json_contents,
         );
-        let json_bump = Arena::new();
+        let backing_arena = Arena::new();
+        let json_bump = &bun_alloc::AstArena::new_in(&backing_arena);
         let json_result = match JSON::parse_package_json_utf8_with_opts(
             JSON::JSONOptions {
                 json_warn_duplicate_keys: false,
@@ -222,7 +223,7 @@ impl PmVersionCommand {
             },
             &package_json_source,
             ctx.log,
-            &json_bump,
+            json_bump,
         ) {
             Ok(r) => r,
             Err(err) => {
@@ -248,8 +249,7 @@ impl PmVersionCommand {
 
         let mut run_script = |name: &[u8]| -> Result<(), crate::Error> {
             let script = scripts_obj.and_then(|scripts| scripts.get(name));
-            let Some(script_command) = script.and_then(|script| script.as_string(&json_bump))
-            else {
+            let Some(script_command) = script.and_then(|script| script.as_string(json_bump)) else {
                 return Ok(());
             };
             RunCommand::run_lifecycle_script_foreground(
@@ -292,9 +292,7 @@ impl PmVersionCommand {
         }
 
         // `npm version` sets these variables for `preversion`, `version`, and `postversion`.
-        let name = json
-            .get(b"name")
-            .and_then(|name| name.as_string(&json_bump));
+        let name = json.get(b"name").and_then(|name| name.as_string(json_bump));
         let variables: [(&[u8], Option<&[u8]>); 6] = [
             (b"npm_command", Some(b"version".as_slice())),
             (b"npm_package_json", Some(package_json_path.as_bytes())),
@@ -314,7 +312,7 @@ impl PmVersionCommand {
 
         run_script(b"preversion")?;
 
-        root_object.put_string(&json_bump, b"version", &new_version_str);
+        root_object.put_string(json_bump, b"version", &new_version_str);
 
         let mut buffer_writer = JSPrinter::BufferWriter::init();
         buffer_writer.append_newline = package_json_contents.ends_with(b"\n");
@@ -405,8 +403,9 @@ impl PmVersionCommand {
             package_json_path.as_bytes(),
             &*package_json_contents,
         );
-        let json_bump = Arena::new();
-        let json = JSON::parse_package_json_utf8(&package_json_source, ctx.log, &json_bump).ok()?;
+        let backing_arena = Arena::new();
+        let json_bump = &bun_alloc::AstArena::new_in(&backing_arena);
+        let json = JSON::parse_package_json_utf8(&package_json_source, ctx.log, json_bump).ok()?;
 
         match json.get(b"version")?.data {
             ExprData::EString(s) => Some(s.data.to_vec()),

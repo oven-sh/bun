@@ -117,13 +117,11 @@ fn maybe_loop() {
         .into_iter()
         .find(|(name, _)| name == fx)
         .expect("fixture");
-    bun_ast::initialize_store();
     let mut bump = Bump::new();
     let start = std::time::Instant::now();
     for _ in 0..n {
         match imp {
             "bun_compact" | "bun_tree" => {
-                let _store_scope = js_ast::StoreResetGuard::new();
                 let mut log = js_ast::Log::init();
                 bump.reset();
                 let source = js_ast::Source::init_path_string("fixture.xml", &contents[..]);
@@ -161,7 +159,6 @@ fn maybe_loop() {
 
 fn bench_xml(c: &mut Criterion) {
     maybe_loop();
-    bun_ast::initialize_store();
     let mut group = c.benchmark_group("xml_parse");
     group.sample_size(20);
     for (name, contents) in fixtures() {
@@ -171,7 +168,6 @@ fn bench_xml(c: &mut Criterion) {
             group.bench_function(BenchmarkId::new(id, &name), |b| {
                 let mut bump = Bump::new();
                 b.iter(|| {
-                    let _store_scope = js_ast::StoreResetGuard::new();
                     let mut log = js_ast::Log::init();
                     bump.reset();
                     let source = js_ast::Source::init_path_string("fixture.xml", &contents[..]);

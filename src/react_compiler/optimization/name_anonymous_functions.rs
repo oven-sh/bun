@@ -80,7 +80,7 @@ pub(crate) fn name_anonymous_functions(func: &mut HirFunction, env: &mut Environ
         .map(|(fid, name)| {
             (
                 *fid,
-                StoreStr::new(bun_ast::data_store_dupe_str(name.as_bytes())),
+                StoreStr::new(AstAlloc::vec_from_slice(name.as_bytes()).leak()),
             )
         })
         .collect();

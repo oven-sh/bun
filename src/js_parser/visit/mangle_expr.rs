@@ -15,8 +15,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         SideEffects::to_null_or_undefined(self, &target.data).filter(|known| known.value)?;
         let undefined = Expr::init(E::Undefined {}, target.loc);
         Some(
-            SideEffects::simplify_unused_expr(self, target)
-                .map_or(undefined, |effects| effects.join_with_comma(undefined)),
+            SideEffects::simplify_unused_expr(self, target).map_or(undefined, |effects| {
+                effects.join_with_comma(self.arena, undefined)
+            }),
         )
     }
 
@@ -24,7 +25,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn mangle_call(&mut self, loc: Loc, call: &mut E::Call) -> Option<Expr> {
         // "eval(...[a])" is an indirect eval in V8
         if call.kind != E::CallKind::DirectEval
-            && let Some(args) = inline_spreads_in_arguments(&call.args)
+            && let Some(args) = inline_spreads_in_arguments(self.arena, &call.args)
         {
             call.args = args;
         }
@@ -59,8 +60,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     fn fold_method_call(&self, loc: Loc, target: Expr, name: &[u8], args: &[Expr]) -> Option<Expr> {
-        let ascii =
-            |text: &[u8]| Expr::init(E::String::init(self.arena.alloc_slice_copy(text)), loc);
+        let ascii = |text: &[u8]| {
+            Expr::allocate(
+                self.arena,
+                E::String::init(self.arena.alloc_slice_copy(text)),
+                loc,
+            )
+        };
         let int_arg_or = |default: i32| match args {
             [] => Some(default),
             [arg] => as_int32(arg.unwrap_inlined().data.e_number()?.value()),
@@ -87,7 +93,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 Some(if codes.iter().all(|&code| code < 0x80) {
                     ascii(&codes.iter().map(|&code| code as u8).collect::<Vec<u8>>())
                 } else {
-                    Expr::init(
+                    Expr::allocate(
+                        self.arena,
                         E::String::init_utf16(self.arena.alloc_slice_copy(&codes)),
                         loc,
                     )
@@ -238,7 +245,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             self.mangle_property_key(property, &[b"__proto__"]);
         }
         if inlines_spreads {
-            object.properties = mangle_object_spread(&object.properties);
+            object.properties = mangle_object_spread(self.arena, &object.properties);
         }
     }
 

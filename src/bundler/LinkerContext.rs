@@ -3,7 +3,7 @@ use bun_sort::SortByNumber;
 use core::sync::atomic::Ordering;
 
 use crate::Error as BunError;
-use bun_alloc::{AllocError, Arena as Bump};
+use bun_alloc::{AllocError, Arena, AstArena};
 use bun_ast::{Data, Loc, Log, Range, Source};
 use bun_collections::{ArrayHashMap, AutoBitSet, HashMap, MultiArrayList, VecExt, index_sort};
 use bun_core::{self as bun, FeatureFlags};
@@ -326,7 +326,7 @@ use crate::bundled_ast::Flags as AstFlags;
 type DeclaredSymbolList = bun_ast::DeclaredSymbolList;
 
 impl<'l, 'a> LinkerContext<'l, 'a> {
-    pub(crate) fn arena(&self) -> &'a Bump {
+    pub(crate) fn arena(&self) -> &'a Arena {
         self.graph.arena()
     }
 
@@ -1703,7 +1703,7 @@ impl<'a> LinkerContext<'_, 'a> {
         loc: Loc,
         namespace_ref: Ref,
         import_record_index: u32,
-        alloc: &Bump,
+        arena: &AstArena,
         ast: &JSAst<'_>,
     ) -> bool {
         let record = &ast.import_records[import_record_index as usize];
@@ -1721,11 +1721,12 @@ impl<'a> LinkerContext<'_, 'a> {
             // Otherwise, replace this statement with a call to "require()"
             stmts
                 .inside_wrapper_prefix
-                .append_non_dependency(Stmt::alloc(
+                .append_non_dependency(Stmt::allocate(
+                    arena,
                     S::Local {
                         decls: G::DeclList::from_slice(&[G::Decl {
                             binding: Binding::alloc(
-                                alloc,
+                                arena,
                                 bun_ast::b::Identifier {
                                     r#ref: namespace_ref,
                                 },
@@ -1765,11 +1766,12 @@ impl<'a> LinkerContext<'_, 'a> {
                 // Replace the statement with a call to "require()" since the other module is CJS-wrapped
                 stmts
                     .inside_wrapper_prefix
-                    .append_non_dependency(Stmt::alloc(
+                    .append_non_dependency(Stmt::allocate(
+                        arena,
                         S::Local {
                             decls: G::DeclList::from_slice(&[G::Decl {
                                 binding: Binding::alloc(
-                                    alloc,
+                                    arena,
                                     bun_ast::b::Identifier {
                                         r#ref: namespace_ref,
                                     },
@@ -1807,7 +1809,8 @@ impl<'a> LinkerContext<'_, 'a> {
                 }
 
                 // Replace the statement with a call to "init()"
-                let init_call = Expr::init(
+                let init_call = Expr::allocate(
+                    arena,
                     E::Call {
                         target: Expr::init_identifier(wrapper_ref, loc),
                         ..Default::default()
@@ -1816,13 +1819,15 @@ impl<'a> LinkerContext<'_, 'a> {
                 );
 
                 if other_flags.is_async_or_has_async_dependency {
-                    stmts
-                        .inside_wrapper_prefix
-                        .append_async_dependency(init_call, self.promise_all_runtime_ref);
+                    stmts.inside_wrapper_prefix.append_async_dependency(
+                        arena,
+                        init_call,
+                        self.promise_all_runtime_ref,
+                    );
                 } else {
                     stmts
                         .inside_wrapper_prefix
-                        .append_sync_dependency(init_call);
+                        .append_sync_dependency(arena, init_call);
                 }
             }
         }
@@ -1859,7 +1864,7 @@ impl<'a> LinkerContext<'_, 'a> {
     pub(crate) fn print_code_for_file_in_chunk_js(
         &self,
         r: renamer::Renamer,
-        alloc: &Bump,
+        arena: &AstArena,
         writer: &mut js_printer::BufferWriter,
         out_stmts: &mut [Stmt],
         ast: &JSAst<'_>,
@@ -1996,7 +2001,7 @@ impl<'a> LinkerContext<'_, 'a> {
             self.options.source_maps != SourceMapOption::None && !source_index.is_runtime();
         let result = js_printer::print_with_writer(
             &mut printer,
-            alloc,
+            arena,
             ast.target,
             &printer_ast,
             source,
@@ -4643,10 +4648,12 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     #[inline]
     pub(crate) fn generate_code_for_lazy_export(
         &mut self,
+        arena: &AstArena,
         log: &Log,
         source_index: crate::IndexInt,
     ) -> Result<(), AllocError> {
         crate::linker_context::generate_code_for_lazy_export::generate_code_for_lazy_export(
+            arena,
             self,
             log,
             source_index,
@@ -4886,10 +4893,11 @@ impl InsideWrapperPrefix {
         }
     }
 
-    fn append_sync_dependency(&mut self, call_expr: Expr) {
+    fn append_sync_dependency(&mut self, arena: &AstArena, call_expr: Expr) {
         self.stmts.insert(
             self.sync_dependencies_end,
-            Stmt::alloc(
+            Stmt::allocate(
+                arena,
                 S::SExpr {
                     value: call_expr,
                     ..Default::default()
@@ -4905,6 +4913,7 @@ impl InsideWrapperPrefix {
     /// `starts_beside`: the dependency waits for this module. Behind an `await`, they would wait for each other.
     pub(crate) fn append_dependency_in_order(
         &mut self,
+        arena: &AstArena,
         call_expr: Expr,
         is_async: bool,
         starts_beside: impl FnOnce() -> bool,
@@ -4913,18 +4922,19 @@ impl InsideWrapperPrefix {
         let dependencies = self.sync_dependencies_end + usize::from(self.has_async_dependency);
         if self.stmts.len() == dependencies || is_async && starts_beside() {
             return if is_async || self.has_async_dependency {
-                self.append_to_awaited(call_expr, is_async, promise_all_ref)
+                self.append_to_awaited(arena, call_expr, is_async, promise_all_ref)
             } else {
-                self.append_sync_dependency(call_expr)
+                self.append_sync_dependency(arena, call_expr)
             };
         }
         let loc = call_expr.loc;
         let value = if is_async {
-            Expr::init(E::Await { value: call_expr }, loc)
+            Expr::allocate(arena, E::Await { value: call_expr }, loc)
         } else {
             call_expr
         };
-        self.append_non_dependency(Stmt::alloc(
+        self.append_non_dependency(Stmt::allocate(
+            arena,
             S::SExpr {
                 value,
                 ..Default::default()
@@ -4940,18 +4950,25 @@ impl InsideWrapperPrefix {
         call.expect("infallible: variant checked").target
     }
 
-    fn append_async_dependency(&mut self, call_expr: Expr, promise_all_ref: Ref) {
-        self.append_to_awaited(call_expr, true, promise_all_ref)
+    fn append_async_dependency(&mut self, arena: &AstArena, call_expr: Expr, promise_all_ref: Ref) {
+        self.append_to_awaited(arena, call_expr, true, promise_all_ref)
     }
 
-    fn append_to_awaited(&mut self, mut call_expr: Expr, is_async: bool, promise_all_ref: Ref) {
+    fn append_to_awaited(
+        &mut self,
+        arena: &AstArena,
+        mut call_expr: Expr,
+        is_async: bool,
+        promise_all_ref: Ref,
+    ) {
         if !self.has_async_dependency {
             self.has_async_dependency = true;
             self.stmts.insert(
                 self.sync_dependencies_end,
-                Stmt::alloc(
+                Stmt::allocate(
+                    arena,
                     S::SExpr {
-                        value: Expr::init(E::Await { value: call_expr }, Loc::EMPTY),
+                        value: Expr::allocate(arena, E::Await { value: call_expr }, Loc::EMPTY),
                         ..Default::default()
                     },
                     Loc::EMPTY,
@@ -4986,12 +5003,12 @@ impl InsideWrapperPrefix {
             .eql(promise_all_ref)
         {
             // `await __promiseAll` already in place, append to the array argument
-            let array = call.args.mut_(0).data.e_array_mut();
+            let array = call.args[0].data.e_array_mut();
             let items = &mut array.expect("infallible: variant checked").items;
             if !is_async || items.last().is_some_and(|it| it.data.e_call().is_none()) {
                 call_expr = Self::called_by_promise_all(call_expr);
             }
-            items.push(call_expr);
+            items.push(arena, call_expr);
         } else {
             // convert single `await init_` to `await __promiseAll([init_1(), init_2()])`
             if !is_async {
@@ -5006,19 +5023,18 @@ impl InsideWrapperPrefix {
                 Loc::EMPTY,
             );
 
-            let mut items = bun_ast::ExprNodeList::init_capacity(2);
-            items.append_slice_assume_capacity(&[first_dep_call_expr, call_expr]);
+            let items =
+                bun_ast::ExprNodeList::from_slice_in(&[first_dep_call_expr, call_expr], arena);
 
-            let mut args = bun_ast::ExprNodeList::init_capacity(1);
-            args.append_assume_capacity(Expr::init(
-                E::Array {
-                    items,
-                    ..Default::default()
-                },
-                Loc::EMPTY,
-            ));
+            let array = E::Array {
+                items,
+                ..Default::default()
+            };
+            let array = Expr::allocate(arena, array, Loc::EMPTY);
+            let args = bun_ast::ExprNodeList::from_slice_in(&[array], arena);
 
-            let promise_all_call = Expr::init(
+            let promise_all_call = Expr::allocate(
+                arena,
                 E::Call {
                     target: promise_all,
                     args,
@@ -5028,9 +5044,11 @@ impl InsideWrapperPrefix {
             );
 
             // replace the `await init_` expr with `await __promiseAll`
-            self.stmts[self.sync_dependencies_end] = Stmt::alloc(
+            self.stmts[self.sync_dependencies_end] = Stmt::allocate(
+                arena,
                 S::SExpr {
-                    value: Expr::init(
+                    value: Expr::allocate(
+                        arena,
                         E::Await {
                             value: promise_all_call,
                         },

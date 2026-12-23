@@ -513,7 +513,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.lexer.expect(T::TCloseParen)?;
             if !opts.is_typescript_declare {
                 p.has_typescript_commonjs_syntax = true;
-                let args = ExprNodeList::init_one(path);
+                let args = ExprNodeList::from_slice_in(&[path], p.arena);
                 let close_paren_loc = p.lexer.loc();
                 value = p.new_expr(
                     E::Call {

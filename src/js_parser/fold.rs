@@ -65,9 +65,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let binding =
                 Binding::to_expr(&decl.binding, p.arena, p, Self::wrap_identifier_hoisting);
             if let Some(decl_value) = decl.value {
-                value = Expr::join_with_comma(value, Expr::assign(binding, decl_value));
+                value = value.join_with_comma(p.arena, Expr::assign(p.arena, binding, decl_value));
             } else if mode == RelocateVarsMode::ForInOrForOf {
-                value = Expr::join_with_comma(value, binding);
+                value = value.join_with_comma(p.arena, binding);
             }
         }
 
@@ -236,14 +236,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let p = self;
         let name_static = E::Str::new(name);
 
+        let arena = p.arena;
         let property_of_empty_object = || {
             let dot = E::Dot {
-                target: Expr::init(E::Object::default(), target.loc),
+                target: Expr::allocate(arena, E::Object::default(), target.loc),
                 name: name_static,
                 name_loc,
                 ..Default::default()
             };
-            Expr::init(dot, loc)
+            Expr::allocate(arena, dot, loc)
         };
 
         let can_track_dynamic_import_member = !used_as.is_assigned_or_deleted();
@@ -817,7 +818,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     loc,
                                 }
                             } else {
-                                Expr::init(E::Object::default(), loc)
+                                Expr::allocate(p.arena, E::Object::default(), loc)
                             });
                         }
                         if name == b"accept" {
@@ -846,7 +847,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         );
                         if in_lookup_table {
                             if enabled {
-                                return Some(Expr::init(
+                                return Some(Expr::allocate(
+                                    p.arena,
                                     E::Dot {
                                         target: Expr::init_identifier(p.hmr_api_ref, target.loc),
                                         name: name_static,

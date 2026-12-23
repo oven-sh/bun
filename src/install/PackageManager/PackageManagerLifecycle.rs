@@ -14,7 +14,6 @@ use bun_sys as Syscall;
 
 use crate::bun_fs::FileSystem;
 use crate::bun_json;
-use crate::initialize_store;
 
 use super::directories;
 use crate::lifecycle_script_runner::{
@@ -440,8 +439,6 @@ fn put_npm_package_env(script_env: &mut bun_dotenv::Map, package_dir: &[u8], pac
     let json_src =
         bun_ast::Source::init_path_string(package_json_path.as_bytes(), json_buf.as_slice());
     let log = bun_ast::Log::init();
-
-    initialize_store();
 
     let Ok(parsed) = bun_json::ParsedJson::parse_package_json(&json_src, &log) else {
         return;

@@ -13,7 +13,7 @@ use super::lower_expression;
 
 #[inline]
 pub(super) fn arena_str(bytes: &[u8]) -> StoreStr {
-    StoreStr::new(ast::data_store_dupe_str(bytes))
+    StoreStr::new(AstAlloc::vec_from_slice(bytes).leak())
 }
 
 pub(super) fn estring_to_store_str(s: &E::EString) -> StoreStr {

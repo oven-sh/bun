@@ -8,10 +8,9 @@ use core::mem::offset_of;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::Error as AnyError;
-use bun_alloc::Arena as Bump; // bumpalo::Bump re-export
+use bun_alloc::{Arena, AstArena};
 use bun_ast::ImportRecord;
 use bun_ast::{Loc, Location, Log, Msg, Source};
-use bun_collections::VecExt;
 use bun_core::strings;
 use bun_core::{self, FeatureFlags, declare_scope, scoped_log};
 use bun_event_loop::AnyTaskWithExtraContext::AnyTaskWithExtraContext;
@@ -43,7 +42,7 @@ use bun_resolver::fs::PathResolverExt as _;
 
 declare_scope!(ParseTask, hidden);
 
-// the per-file parse arena is held as `bump: &'static Bump` (the
+// the per-file parse arena is held as `bump: &'static AstArena` (the
 // worker arena is pinned for the entire bundle pass — see `Worker::arena`),
 // so `bump.alloc_*` / `ArenaString::into_bump_str` already yield `&'static`
 // borrows directly. No erasure helper is needed; `StoreStr::new` covers the
@@ -652,12 +651,12 @@ pub mod parse_worker {
         log: &Log,
         define: &'static js_parser::Define,
         opts: ParserOptions<'static, '_>,
-        bump: &'static Bump,
+        bump: &'static AstArena<'static>,
         source: &'static Source<'static>,
         stylesheet: &mut Option<Box<bun_css::BundlerStyleSheet<'static>>>,
     ) -> core::result::Result<JSAst<'static>, AnyError> {
         *stylesheet = Some(Box::new(bun_css::BundlerStyleSheet::empty()));
-        let root = Expr::init(E::Object::default(), Loc { start: 0 });
+        let root = Expr::allocate(bump, E::Object::default(), Loc { start: 0 });
         Ok(JSAst::init(
             js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
                 .ok_or(AnyError::ParserError)?,
@@ -668,10 +667,10 @@ pub mod parse_worker {
         log: &Log,
         define: &'static js_parser::Define,
         opts: ParserOptions<'static, '_>,
-        bump: &'static Bump,
+        bump: &'static AstArena<'static>,
         source: &'static Source<'static>,
     ) -> core::result::Result<JSAst<'static>, AnyError> {
-        let root = Expr::init(RootType::default(), Loc::EMPTY);
+        let root = Expr::allocate(bump, RootType::default(), Loc::EMPTY);
         Ok(JSAst::init(
             js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
                 .ok_or(AnyError::ParserError)?,
@@ -689,7 +688,7 @@ pub mod parse_worker {
 
     /// Returns the unique key the printer replaces with the asset's final path.
     fn register_embedded_asset<'b>(
-        bump: &'b Bump,
+        bump: &'b Arena,
         source: &Source,
         unique_key_prefix: u64,
         unique_key_for_additional_file: &mut FileLoaderHash,
@@ -716,21 +715,23 @@ pub mod parse_worker {
 
     /// `require("<unique key>")`. Unlike `import.meta.require`, the call target
     /// prints per output format, so `--bytecode` (CommonJS) can compile it.
-    fn require_embedded_asset(unique_key: &[u8]) -> Expr {
-        let import_path = Expr::init(
+    fn require_embedded_asset(bump: &AstArena, unique_key: &[u8]) -> Expr {
+        let import_path = Expr::allocate(
+            bump,
             E::String {
                 data: unique_key.into(),
                 ..Default::default()
             },
             Loc { start: 0 },
         );
-        Expr::init(
+        Expr::allocate(
+            bump,
             E::Call {
                 target: Expr {
                     data: ast::ExprData::ERequireCallTarget,
                     loc: Loc { start: 0 },
                 },
-                args: bun_ast::ExprNodeList::from_arena_slice(&[import_path]),
+                args: bun_ast::ExprNodeList::from_slice_in(&[import_path], bump),
                 ..Default::default()
             },
             Loc { start: 0 },
@@ -748,7 +749,7 @@ pub mod parse_worker {
 
     fn css_symbols_to_parser_symbols<'a>(
         src: &[bun_ast::Symbol<'a>],
-        bump: &'a Bump,
+        bump: &'a Arena,
     ) -> bun_ast::symbol::List<'a> {
         use bun_ast::symbol::{Kind as PKind, Symbol as PSym};
         let mut out = bun_ast::symbol::List::with_capacity_in(src.len(), bump);
@@ -790,7 +791,7 @@ pub mod parse_worker {
         log: &Log,
         define: &'static js_parser::Define,
         opts: ParserOptions<'static, '_>,
-        bump: &'static Bump,
+        bump: &'static AstArena<'static>,
         host: &mut ParserHost<'_, 'static>,
         source: &'static Source<'static>,
         loader: Loader,
@@ -837,9 +838,8 @@ pub mod parse_worker {
                 } else {
                     bun_resolver::tsconfig_json::JsonMode::Json
                 };
-                let root: Expr = (host.resolver.caches.json)
-                    .parse_json(log, source, mode)
-                    .unwrap_or_else(|| Expr::init(E::Object::default(), Loc::EMPTY));
+                let root: Expr = bun_resolver::tsconfig_json::parse_json(log, source, mode, bump)
+                    .unwrap_or_else(|| Expr::allocate(bump, E::Object::default(), Loc::EMPTY));
                 return Ok(JSAst::init(
                     js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
                         .ok_or(AnyError::ParserError)?,
@@ -929,14 +929,18 @@ pub mod parse_worker {
                 // module becomes `export default require("<bunfs path>")`.
                 // Browser chunks cannot reach the embedded graph.
                 let root = if topts.compile_mode.is_executable() && topts.target.is_bun() {
-                    require_embedded_asset(register_embedded_asset(
+                    require_embedded_asset(
                         bump,
-                        source,
-                        unique_key_prefix,
-                        unique_key_for_additional_file,
-                    ))
+                        register_embedded_asset(
+                            bump,
+                            source,
+                            unique_key_prefix,
+                            unique_key_for_additional_file,
+                        ),
+                    )
                 } else {
-                    Expr::init(
+                    Expr::allocate(
+                        bump,
                         E::String {
                             data: source.contents().into(),
                             ..Default::default()
@@ -970,7 +974,8 @@ pub mod parse_worker {
                     }
                 };
                 let html: &[u8] = bump.alloc_slice_copy(&html);
-                let root = Expr::init(
+                let root = Expr::allocate(
+                    bump,
                     E::String {
                         data: html.into(),
                         ..Default::default()
@@ -1017,7 +1022,8 @@ pub mod parse_worker {
                 //
                 // import.meta.require(unique_key).db
                 //
-                let import_path = Expr::init(
+                let import_path = Expr::allocate(
+                    bump,
                     E::String {
                         data: path_to_use.into(),
                         ..Default::default()
@@ -1026,7 +1032,8 @@ pub mod parse_worker {
                 );
 
                 let import_meta = Expr::init(E::ImportMeta {}, Loc { start: 0 });
-                let require_property = Expr::init(
+                let require_property = Expr::allocate(
+                    bump,
                     E::Dot {
                         target: import_meta,
                         name_loc: Loc::EMPTY,
@@ -1036,14 +1043,16 @@ pub mod parse_worker {
                     Loc { start: 0 },
                 );
                 let object_property = G::Property {
-                    key: Some(Expr::init(
+                    key: Some(Expr::allocate(
+                        bump,
                         E::String {
                             data: b"type".into(),
                             ..Default::default()
                         },
                         Loc { start: 0 },
                     )),
-                    value: Some(Expr::init(
+                    value: Some(Expr::allocate(
+                        bump,
                         E::String {
                             data: b"sqlite".into(),
                             ..Default::default()
@@ -1052,24 +1061,27 @@ pub mod parse_worker {
                     )),
                     ..Default::default()
                 };
-                let object = Expr::init(
+                let object = Expr::allocate(
+                    bump,
                     E::Object {
-                        properties: G::PropertyList::init_one(object_property),
+                        properties: G::PropertyList::from_slice_in(&[object_property], bump),
                         is_single_line: true,
                         ..Default::default()
                     },
                     Loc { start: 0 },
                 );
-                let require_call = Expr::init(
+                let require_call = Expr::allocate(
+                    bump,
                     E::Call {
                         target: require_property,
-                        args: bun_ast::ExprNodeList::from_arena_slice(&[import_path, object]),
+                        args: bun_ast::ExprNodeList::from_slice_in(&[import_path, object], bump),
                         ..Default::default()
                     },
                     Loc { start: 0 },
                 );
 
-                let root = Expr::init(
+                let root = Expr::allocate(
+                    bump,
                     E::Dot {
                         target: require_call,
                         name_loc: Loc::EMPTY,
@@ -1100,12 +1112,15 @@ pub mod parse_worker {
                 //
                 // require(unique_key)
                 //
-                let root = require_embedded_asset(register_embedded_asset(
+                let root = require_embedded_asset(
                     bump,
-                    source,
-                    unique_key_prefix,
-                    unique_key_for_additional_file,
-                ));
+                    register_embedded_asset(
+                        bump,
+                        source,
+                        unique_key_prefix,
+                        unique_key_for_additional_file,
+                    ),
+                );
                 return Ok(JSAst::init(
                     js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
                         .ok_or(AnyError::ParserError)?,
@@ -1238,7 +1253,7 @@ pub mod parse_worker {
                 temp_log.append_to(log);
                 // The dev server's module format has no stubs.
                 let mut ast = if topts.output_format == options::Format::InternalBakeDev {
-                    let root = Expr::init(E::Object::default(), Loc { start: 0 });
+                    let root = Expr::allocate(bump, E::Object::default(), Loc { start: 0 });
                     let lazy = js_parser::new_lazy_export_ast_impl(
                         bump, define, opts, log, root, source, b"", symbols,
                     );
@@ -1314,7 +1329,8 @@ pub mod parse_worker {
                     _ => b"",
                 };
                 let url: &[u8] = bump.alloc_slice_copy(&[unique_key, suffix].concat());
-                let root = Expr::init(
+                let root = Expr::allocate(
+                    bump,
                     E::String {
                         data: url.into(),
                         ..Default::default()
@@ -1348,7 +1364,7 @@ pub mod parse_worker {
     fn get_code_for_parse_task_without_plugins<'bump>(
         task: &mut ParseTask<'static>,
         log: &Log,
-        bump: &'bump Bump,
+        bump: &'bump Arena,
         file_path: &mut Fs::Path,
         loader: Loader,
     ) -> core::result::Result<CacheEntry<'bump>, AnyError> {
@@ -1469,7 +1485,7 @@ pub mod parse_worker {
     pub(crate) fn get_code_for_parse_task<'bump>(
         task: &mut ParseTask<'static>,
         log: &Log,
-        bump: &'bump Bump,
+        bump: &'bump Arena,
         file_path: &mut Fs::Path,
         loader: &mut Loader,
         from_plugin: &mut bool,
@@ -1522,7 +1538,7 @@ pub mod parse_worker {
     pub struct OnBeforeParsePlugin<'a, 'b: 'a, 'bump> {
         task: &'a mut ParseTask<'static>,
         log: &'a Log,
-        bump: &'bump Bump,
+        bump: &'bump Arena,
         file_path: &'a mut Fs::Path<'b>,
         loader: &'a mut Loader,
         deferred_error: Option<AnyError>,
@@ -2007,18 +2023,14 @@ pub mod parse_worker {
             .unwrap_or(Loader::File);
 
         let mut contents_came_from_plugin: bool = false;
-        let result = get_code_for_parse_task(
+        get_code_for_parse_task(
             task,
             log,
             bump,
             &mut file_path,
             &mut loader,
             &mut contents_came_from_plugin,
-        );
-        if result.is_err() {
-            transpiler.reset_store();
-        }
-        result
+        )
     }
 
     // ───────────────────────────────────────────────────────────────────────────
@@ -2030,7 +2042,7 @@ pub mod parse_worker {
         this: &mut crate::Worker,
         step: &mut Step,
         log: &mut Log,
-        bump: &'static Bump,
+        bump: &'static AstArena<'static>,
         contents: &'static [u8],
         import_meta_glob: js_parser::ImportMetaGlobMode<'_>,
     ) -> core::result::Result<Success<'static>, AnyError> {
@@ -2366,13 +2378,7 @@ pub mod parse_worker {
             } else {
                 get_empty_ast::<E::Object>(log, define, opts, bump, source)
             };
-        let mut ast = match ast_result {
-            Ok(a) => a,
-            Err(e) => {
-                transpiler.reset_store();
-                return Err(e);
-            }
-        };
+        let mut ast = ast_result?;
 
         ast.target = target;
         ast.module_type = task.module_type;

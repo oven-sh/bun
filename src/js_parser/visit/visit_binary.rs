@@ -1,5 +1,4 @@
 #![warn(unused_must_use)]
-use bun_collections::VecExt;
 
 use crate::p::P;
 use crate::parser::UsedAs;
@@ -96,7 +95,7 @@ fn data_eql<'a, const STRICT: bool, const TYPESCRIPT: bool>(
 pub struct BinaryExpressionVisitor {
     /// Arena handle to the in-place `E::Binary` node.
     /// `StoreRef` is the safe arena back-reference: `Copy` + `Deref`/`DerefMut`
-    /// encapsulate the AST-store invariant, so call sites need no raw-pointer
+    /// encapsulate the arena invariant, so call sites need no raw-pointer
     /// round-trip to forge an `'arena` borrow.
     pub(crate) e: StoreRef<E::Binary>,
     pub(crate) loc: bun_ast::Loc,
@@ -417,7 +416,7 @@ impl BinaryExpressionVisitor {
             data: ExprData::EBinary(e_handle),
         };
         if p.should_mangle() {
-            return js_ast::simplify::mangle_binary_expr(expr, e_);
+            return js_ast::simplify::mangle_binary_expr(p.arena, expr, e_);
         }
         expr
     }

@@ -1,7 +1,7 @@
 //! JSON / JSONC parser: a SIMD structural indexer ([`crate::json_index`]) plus a
 //! recursive-descent stage 2 ([`crate::json_stage2`]) over the resulting index.
 
-use bun_alloc::Arena as Bump;
+use bun_alloc::{Arena, AstArena};
 use bun_ast::G;
 
 use bun_ast as js_ast;
@@ -64,8 +64,21 @@ pub const PACKAGE_JSON_OPTS: JSONOptions = JSONOptions {
 };
 
 #[inline]
-fn empty_object_expr() -> Expr {
-    Expr::init(E::Object::default(), bun_ast::Loc { start: 0 })
+fn empty_object_expr(bump: &AstArena) -> Expr {
+    Expr::allocate(bump, E::Object::default(), bun_ast::Loc { start: 0 })
+}
+
+fn alloc_empty_object_expr(tape: &mut E::JsonTape) -> Expr {
+    let mut tape = tape.root_ptr();
+    // SAFETY: the tape's own pointer; the caller keeps the tape alive.
+    let object = unsafe {
+        let object = E::ObjectJSON::new(tape, 0, 0, true, bun_ast::Loc::EMPTY);
+        tape.as_mut().alloc_node(object)
+    };
+    Expr {
+        data: js_ast::ExprData::EObjectJSON(object),
+        loc: bun_ast::Loc { start: 0 },
+    }
 }
 
 /// A parsed immutable-AST JSON document: the root expression plus the [`E::JsonTape`] it borrows.
@@ -307,7 +320,7 @@ pub fn guess_indentation(s: &[u8]) -> Indentation {
 pub fn parse_utf8(
     source: &bun_ast::Source,
     log: &bun_ast::Log,
-    bump: &Bump,
+    bump: &AstArena,
 ) -> crate::Result<Expr> {
     parse_utf8_impl::<false>(source, log, bump)
 }
@@ -316,10 +329,10 @@ pub fn parse_utf8(
 pub fn parse_utf8_impl<const CHECK_LEN: bool>(
     source: &bun_ast::Source,
     log: &bun_ast::Log,
-    bump: &Bump,
+    bump: &AstArena,
 ) -> crate::Result<Expr> {
     if source.contents.is_empty() {
-        return Ok(empty_object_expr());
+        return Ok(empty_object_expr(bump));
     }
     Ok(parse_classic(source, log, bump, JSON_OPTS, CHECK_LEN)?.root)
 }
@@ -327,7 +340,7 @@ pub fn parse_utf8_impl<const CHECK_LEN: bool>(
 fn parse_classic(
     source: &bun_ast::Source,
     log: &bun_ast::Log,
-    bump: &Bump,
+    bump: &AstArena,
     opts: JSONOptions,
     check_len: bool,
 ) -> crate::Result<ParseOutput<'static>> {
@@ -354,14 +367,16 @@ fn parse_classic(
     Ok(out)
 }
 
-/// For a tree that outlives the next reset of the thread-local `Store`.
-pub fn clone_out_of_store(
+/// Rejects a tree that is too deep for `Expr::deep_clone`, which takes more stack for each level than printing.
+pub fn check_nesting_depth(
     root: &Expr,
     source: &bun_ast::Source,
     log: &bun_ast::Log,
-    bump: &Bump,
-) -> crate::Result<Expr> {
-    root.deep_clone(bump).map_err(|err| {
+) -> crate::Result<()> {
+    let backing_arena = Arena::borrowing_default();
+    let bump = AstArena::new_in(&backing_arena);
+    let clone = root.deep_clone(&bump, bun_core::StackCheck::init());
+    clone.map(drop).map_err(|err| {
         if let bun_ast::Error::Alloc(err) = err {
             return err.into();
         }
@@ -418,7 +433,7 @@ impl ParsedJson {
 pub fn parse_json_into_arena(
     source: &bun_ast::Source,
     log: &bun_ast::Log,
-    arena: &Bump,
+    arena: &Arena,
 ) -> crate::Result<Expr> {
     parse_to_rows_in(source, log, JSON_OPTS, arena)
 }
@@ -427,7 +442,7 @@ pub fn parse_json_into_arena(
 pub fn parse_jsonc_into_arena(
     source: &bun_ast::Source,
     log: &bun_ast::Log,
-    arena: &Bump,
+    arena: &Arena,
 ) -> crate::Result<Expr> {
     parse_to_rows_in(source, log, TSCONFIG_OPTS, arena)
 }
@@ -440,14 +455,8 @@ fn parse_to_rows(
 ) -> crate::Result<ParsedJson> {
     if source.contents.is_empty() {
         let mut tape = Box::new(E::JsonTape::empty());
-        let root = Expr::init(
-            // SAFETY: the tape's own pointer; `ParsedJson` keeps it alive, and
-            // an empty span never dereferences it anyway.
-            unsafe { E::ObjectJSON::new(tape.root_ptr(), 0, 0, true, bun_ast::Loc::EMPTY) },
-            bun_ast::Loc { start: 0 },
-        );
         return Ok(ParsedJson {
-            root,
+            root: alloc_empty_object_expr(&mut tape),
             tape: Some(tape),
         });
     }
@@ -462,17 +471,12 @@ fn parse_to_rows_in(
     source: &bun_ast::Source,
     log: &bun_ast::Log,
     opts: JSONOptions,
-    arena: &Bump,
+    arena: &Arena,
 ) -> crate::Result<Expr> {
     let tape_alloc = E::TapeAlloc::Arena(arena);
     if source.contents.is_empty() {
         let tape = arena.alloc(E::JsonTape::empty_in(tape_alloc));
-        return Ok(Expr::init(
-            // SAFETY: the arena-allocated tape's own pointer; it lives until the
-            // arena resets, and an empty span never dereferences it anyway.
-            unsafe { E::ObjectJSON::new(tape.root_ptr(), 0, 0, true, bun_ast::Loc::EMPTY) },
-            bun_ast::Loc { start: 0 },
-        ));
+        return Ok(alloc_empty_object_expr(tape));
     }
     Ok(parse_impl_in(source, log, opts, false, tape_alloc)?.root)
 }
@@ -481,10 +485,10 @@ fn parse_to_rows_in(
 pub fn parse_package_json_utf8(
     source: &bun_ast::Source,
     log: &bun_ast::Log,
-    bump: &Bump,
+    bump: &AstArena,
 ) -> crate::Result<Expr> {
     if source.contents.is_empty() {
-        return Ok(empty_object_expr());
+        return Ok(empty_object_expr(bump));
     }
     Ok(parse_classic(source, log, bump, PACKAGE_JSON_OPTS, false)?.root)
 }
@@ -512,11 +516,11 @@ pub fn parse_package_json_utf8_with_opts(
     opts: JSONOptions,
     source: &bun_ast::Source,
     log: &bun_ast::Log,
-    bump: &Bump,
+    bump: &AstArena,
 ) -> crate::Result<JsonResult> {
     if source.contents.is_empty() {
         return Ok(JsonResult {
-            root: empty_object_expr(),
+            root: empty_object_expr(bump),
             ..Default::default()
         });
     }
@@ -528,9 +532,9 @@ pub fn parse_package_json_utf8_with_opts(
 }
 
 /// The strings of the result are in `bump`: `json` belongs to an object that the next macro can free.
-pub fn parse_for_macro(json: &[u8], log: &bun_ast::Log, bump: &Bump) -> crate::Result<Expr> {
+pub fn parse_for_macro(json: &[u8], log: &bun_ast::Log, bump: &AstArena) -> crate::Result<Expr> {
     if json.is_empty() {
-        return Ok(empty_object_expr());
+        return Ok(empty_object_expr(bump));
     }
     let source = bun_ast::Source::init_path_string(b"fetch.json", bump.alloc_slice_copy(json));
     Ok(parse_classic(&source, log, bump, MACRO_JSON_OPTS, false)?.root)
@@ -541,10 +545,10 @@ pub fn parse_for_macro(json: &[u8], log: &bun_ast::Log, bump: &Bump) -> crate::R
 pub fn parse_ts_config(
     source: &bun_ast::Source,
     log: &bun_ast::Log,
-    bump: &Bump,
+    bump: &AstArena,
 ) -> crate::Result<Expr> {
     if source.contents.is_empty() {
-        return Ok(empty_object_expr());
+        return Ok(empty_object_expr(bump));
     }
     Ok(parse_classic(source, log, bump, TSCONFIG_OPTS, false)?.root)
 }
@@ -553,11 +557,11 @@ pub fn parse_ts_config(
 pub fn parse_env_json(
     source: &bun_ast::Source,
     log: &bun_ast::Log,
-    bump: &Bump,
+    bump: &AstArena,
 ) -> crate::Result<Expr> {
     let contents: &[u8] = &source.contents;
     let [first, rest @ ..] = contents else {
-        return Ok(empty_object_expr());
+        return Ok(empty_object_expr(bump));
     };
 
     if let [b'\\', quote @ (b'"' | b'\''), ..] = *contents {
@@ -636,10 +640,11 @@ fn leads_a_number(contents: &[u8]) -> bool {
 fn parse_auto_quoted_string(
     source: &bun_ast::Source,
     log: &bun_ast::Log,
-    bump: &Bump,
+    bump: &AstArena,
 ) -> crate::Result<Expr> {
     let contents: &[u8] = &source.contents;
     let loc = bun_ast::Loc { start: 0 };
+    bump.reserve_first_chunk(size_of::<E::String>());
 
     let mut needs_decode = false;
     let mut i = 0;
@@ -940,7 +945,7 @@ pub fn materialize(
     root: &Expr,
     source: &bun_ast::Source,
     log: &bun_ast::Log,
-    bump: &Bump,
+    bump: &AstArena,
 ) -> crate::Result<Expr> {
     materialize_impl(root, source, bump, false).inspect_err(|_| {
         log.add_error_fmt_opts(
@@ -957,9 +962,21 @@ pub fn materialize(
 fn materialize_impl(
     root: &Expr,
     source: &bun_ast::Source,
-    bump: &Bump,
+    bump: &AstArena,
     was_originally_macro: bool,
 ) -> crate::Result<Expr> {
+    let (properties, items) = match &root.data {
+        js_ast::ExprData::EObjectJSON(object) => object.tape().property_and_item_counts(),
+        js_ast::ExprData::EArrayJSON(array) => array.tape().property_and_item_counts(),
+        _ if root.is_string() => (0, 0),
+        _ => return Ok(*root),
+    };
+    const MAX_MATERIALIZED_NODE_SIZE: usize = size_of::<E::String>();
+    bump.reserve_first_chunk(
+        properties * (size_of::<G::Property>() + 2 * MAX_MATERIALIZED_NODE_SIZE)
+            + items * (size_of::<Expr>() + MAX_MATERIALIZED_NODE_SIZE)
+            + MAX_MATERIALIZED_NODE_SIZE,
+    );
     let m = Materializer {
         contents: &source.contents,
         bump,
@@ -976,7 +993,7 @@ fn materialize_impl(
 
 struct Materializer<'a> {
     contents: &'a [u8],
-    bump: &'a Bump,
+    bump: &'a AstArena<'a>,
     was_originally_macro: bool,
     stack_check: bun_core::StackCheck,
     overflowed: core::cell::Cell<bool>,
@@ -985,11 +1002,22 @@ struct Materializer<'a> {
 impl Materializer<'_> {
     fn expr(&self, e: &Expr, loc: bun_ast::Loc) -> Expr {
         match &e.data {
-            js_ast::expr::Data::EObjectJSON(o) => Expr::init(self.object(o.get()), loc),
-            js_ast::expr::Data::EArrayJSON(a) => Expr::init(self.array(a.get(), loc), loc),
-            js_ast::expr::Data::EString(s) => {
-                Expr::init(E::EString::init(self.rehome(s.get().data).slice()), loc)
+            js_ast::expr::Data::EObjectJSON(o) => {
+                Expr::allocate(self.bump, self.object(o.get()), loc)
             }
+            js_ast::expr::Data::EArrayJSON(a) => {
+                Expr::allocate(self.bump, self.array(a.get(), loc), loc)
+            }
+            js_ast::expr::Data::EString(s) => Expr::allocate(
+                self.bump,
+                E::EString::init(self.rehome(s.get().data).slice()),
+                loc,
+            ),
+            js_ast::expr::Data::EStringJSON(s) => Expr::allocate(
+                self.bump,
+                E::EString::init(self.rehome(s.data()).slice()),
+                loc,
+            ),
             _ => Expr { data: e.data, loc },
         }
     }
@@ -1000,11 +1028,11 @@ impl Materializer<'_> {
             return E::Object::default();
         }
         let rows = o.properties();
-        let mut properties: G::PropertyList =
-            Vec::with_capacity_in(rows.len(), bun_alloc::AstAlloc);
+        let mut properties = G::PropertyList::with_capacity_in(rows.len(), self.bump);
         let value_locs = o.value_locs();
         for (i, row) in rows.iter().enumerate() {
-            let key = Expr::init(
+            let key = Expr::allocate(
+                self.bump,
                 E::String {
                     data: self.rehome(row.key),
                     ..Default::default()
@@ -1015,14 +1043,17 @@ impl Materializer<'_> {
                 Some(locs) => locs[i],
                 None => property_value_loc_or_key(self.contents, row.key_loc),
             };
-            properties.push(G::Property {
-                flags: E::own_key_property_flags(&key),
-                key: Some(key),
-                value: Some(self.json_value(&row.value, value_loc)),
-                kind: G::PropertyKind::Normal,
-                initializer: None,
-                ..Default::default()
-            });
+            properties.push(
+                self.bump,
+                G::Property {
+                    flags: E::own_key_property_flags(&key),
+                    key: Some(key),
+                    value: Some(self.json_value(&row.value, value_loc)),
+                    kind: G::PropertyKind::Normal,
+                    initializer: None,
+                    ..Default::default()
+                },
+            );
         }
         E::Object {
             properties,
@@ -1039,8 +1070,7 @@ impl Materializer<'_> {
             return E::Array::default();
         }
         let rows = a.items();
-        let mut items: js_ast::ExprNodeList =
-            Vec::with_capacity_in(rows.len(), bun_alloc::AstAlloc);
+        let mut items = js_ast::ExprNodeList::with_capacity_in(rows.len(), self.bump);
         let item_locs = a.item_locs();
         let mut cursor = match item_locs {
             Some(_) => None,
@@ -1053,7 +1083,7 @@ impl Materializer<'_> {
                 Some(locs) => locs[i],
                 None => cursor.map_or(loc, bun_ast::usize2loc),
             };
-            items.push(self.json_value(item, item_loc));
+            items.push(self.bump, self.json_value(item, item_loc));
             if item_locs.is_none() {
                 cursor = cursor.and_then(|p| array_next_item(self.contents, p));
             }
@@ -1069,10 +1099,14 @@ impl Materializer<'_> {
 
     fn json_value(&self, value: &E::JsonValue, loc: bun_ast::Loc) -> Expr {
         match value {
-            E::JsonValue::Object(o) => Expr::init(self.object(o.get()), loc),
-            E::JsonValue::Array(a) => Expr::init(self.array(a.get(), loc), loc),
-            E::JsonValue::String(s) => Expr::init(E::EString::init(self.rehome(*s).slice()), loc),
-            _ => Expr::from_json_value(value, loc),
+            E::JsonValue::Object(o) => Expr::allocate(self.bump, self.object(o.get()), loc),
+            E::JsonValue::Array(a) => Expr::allocate(self.bump, self.array(a.get(), loc), loc),
+            E::JsonValue::String(s) => {
+                Expr::allocate(self.bump, E::EString::init(self.rehome(*s).slice()), loc)
+            }
+            E::JsonValue::Null => Expr::init(E::Null, loc),
+            E::JsonValue::Boolean(value) => Expr::init(E::Boolean { value: *value }, loc),
+            E::JsonValue::Number(number) => Expr::init(*number, loc),
         }
     }
 
@@ -1096,23 +1130,21 @@ mod tests {
         errors: usize,
         warnings: usize,
         first_msg: String,
-        _bump: Box<Bump>,
+        _backing_arena: Box<Arena>,
         _tape: Option<Box<E::JsonTape<'static>>>,
-        _scope: js_ast::StoreResetGuard,
     }
 
     fn run(contents: &[u8], which: Which) -> Parsed {
-        bun_ast::initialize_store_or_reset();
-        let scope = js_ast::StoreResetGuard::new();
         let mut log = bun_ast::Log::init();
-        let bump = Box::new(Bump::new());
+        let backing_arena = Box::new(Arena::new());
+        let bump = backing_arena.alloc_ast_arena();
         let source = bun_ast::Source::init_path_string("fixture.json", contents);
         let mut tape = None;
         let r = match which {
-            Which::Utf8 => parse_utf8(&source, &mut log, &bump),
-            Which::TsConfig => parse_ts_config(&source, &mut log, &bump),
-            Which::Env => parse_env_json(&source, &mut log, &bump),
-            Which::PackageJson => parse_package_json_utf8(&source, &mut log, &bump),
+            Which::Utf8 => parse_utf8(&source, &mut log, bump),
+            Which::TsConfig => parse_ts_config(&source, &mut log, bump),
+            Which::Env => parse_env_json(&source, &mut log, bump),
+            Which::PackageJson => parse_package_json_utf8(&source, &mut log, bump),
             Which::Jsonc => ParsedJson::parse_jsonc(&source, &mut log).map(|p| {
                 tape = p.tape;
                 p.root
@@ -1139,9 +1171,8 @@ mod tests {
             errors: log.errors.get() as usize,
             warnings: log.warnings.get() as usize,
             first_msg,
-            _bump: bump,
+            _backing_arena: backing_arena,
             _tape: tape,
-            _scope: scope,
         }
     }
 
@@ -1602,7 +1633,6 @@ mod tests {
 
     #[test]
     fn duplicate_key_warnings_skipped_under_node_modules() {
-        bun_ast::initialize_store_or_reset();
         let doc = br#"{"a":1,"b":2,"a":3}"#;
         let sep = std::path::MAIN_SEPARATOR;
         for (path, warnings) in [
@@ -1612,7 +1642,6 @@ mod tests {
             ),
             (format!("{sep}app{sep}package.json"), 1),
         ] {
-            let _scope = js_ast::StoreResetGuard::new();
             let mut log = bun_ast::Log::init();
             let source = bun_ast::Source::init_path_string(path.as_str(), &doc[..]);
             let parsed = ParsedJson::parse_package_json(&source, &mut log).unwrap();
@@ -1783,10 +1812,10 @@ mod tests {
             let materialized = {
                 let p = run(doc.as_bytes(), immutable_which);
                 let source = bun_ast::Source::init_path_string("fixture.json", doc.as_bytes());
-                let bump = Bump::new();
+                let backing_arena = Arena::new();
+                let bump = backing_arena.alloc_ast_arena();
                 let mut mlog = bun_ast::Log::init();
-                let root =
-                    materialize(p.root.as_ref().unwrap(), &source, &mut mlog, &bump).unwrap();
+                let root = materialize(p.root.as_ref().unwrap(), &source, &mut mlog, bump).unwrap();
                 (root.loc, canon_full(&root))
             };
             assert_eq!(full, materialized, "materialized tree differs for {doc:?}");
@@ -1865,7 +1894,7 @@ mod tests {
             "empty_arr": []
         }"#;
 
-        fn describe(e: &Expr, bump: &Bump, out: &mut std::string::String) {
+        fn describe(e: &Expr, bump: &Arena, out: &mut std::string::String) {
             match &e.data {
                 Data::ENull(_) => out.push_str("null"),
                 Data::EBoolean(b) => out.push_str(if b.value { "true" } else { "false" }),
@@ -1890,7 +1919,7 @@ mod tests {
         fn probe(doc: &[u8], which: Which) -> std::string::String {
             use std::fmt::Write;
             let p = run(doc, which);
-            let bump: &Bump = &p._bump;
+            let bump: &Arena = &p._backing_arena;
             let root = p.root.unwrap();
             let mut out = std::string::String::new();
 
@@ -2227,8 +2256,6 @@ mod tests {
 
     #[test]
     fn package_json_version_checker() {
-        bun_ast::initialize_store_or_reset();
-        let _scope = js_ast::StoreResetGuard::new();
         let mut log = bun_ast::Log::init();
         let source = bun_ast::Source::init_path_string(
             "package.json",

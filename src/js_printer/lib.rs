@@ -1819,7 +1819,7 @@ pub(crate) mod __gated_printer {
 
         /// Arena for transient allocations during printing (rope flattening,
         /// UTF-16→UTF-8 transcoding).
-        pub(crate) bump: &'a bun_alloc::Arena,
+        pub(crate) bump: &'a bun_alloc::AstArena<'a>,
     }
 
     /// The handling of binary expressions is convoluted because we're using
@@ -2447,7 +2447,8 @@ pub(crate) mod __gated_printer {
                             temp_bindings.reserve(2);
                             temp_bindings.push(B::Property {
                                 flags: Default::default(),
-                                key: Expr::init(
+                                key: Expr::allocate(
+                                    self.bump,
                                     E::String::init(&target_e_dot.name),
                                     target_e_dot.name_loc,
                                 ),
@@ -2456,7 +2457,8 @@ pub(crate) mod __gated_printer {
                             });
                             temp_bindings.push(B::Property {
                                 flags: Default::default(),
-                                key: Expr::init(
+                                key: Expr::allocate(
+                                    self.bump,
                                     E::String::init(&second_e_dot.name),
                                     second_e_dot.name_loc,
                                 ),
@@ -2490,7 +2492,11 @@ pub(crate) mod __gated_printer {
 
                                 temp_bindings.push(B::Property {
                                     flags: Default::default(),
-                                    key: Expr::init(E::String::init(&e_dot.name), e_dot.name_loc),
+                                    key: Expr::allocate(
+                                        self.bump,
+                                        E::String::init(&e_dot.name),
+                                        e_dot.name_loc,
+                                    ),
                                     value: decl.binding,
                                     default_value: None,
                                 });
@@ -4616,6 +4622,10 @@ pub(crate) mod __gated_printer {
                         self.print(b")");
                     }
                 }
+                ExprData::EStringJSON(e) => {
+                    self.add_source_mapping(expr.loc);
+                    self.print_json_value(&E::JsonValue::String(e.data()));
+                }
                 ExprData::EArrayJSON(e) => {
                     self.add_source_mapping(expr.loc);
                     self.print_array_json(e.get());
@@ -5009,7 +5019,8 @@ pub(crate) mod __gated_printer {
                 for (i, _part) in e.parts().iter().enumerate() {
                     let mut part = part_clone(_part);
                     let inlined_value: Option<Expr> = match &part.value.data {
-                        ExprData::ENameOfSymbol(e2) => Some(Expr::init(
+                        ExprData::ENameOfSymbol(e2) => Some(Expr::allocate(
+                            self.bump,
                             E::String::init(self.mangled_prop_name(e2.ref_)),
                             part.value.loc,
                         )),
@@ -5057,7 +5068,7 @@ pub(crate) mod __gated_printer {
                             // below — assigned to the thread-local `e`,
                             // never written back into the shared AST node
                             // (see the comment at the top of this function).
-                            // Field values are arena/store-backed in both
+                            // Field values are arena-backed in both
                             // fold paths (the bail-out path aliases the
                             // stack `copy`, but its `parts`/`head` payloads
                             // are bump-allocated above), so copying the
@@ -7488,7 +7499,7 @@ pub(crate) mod __gated_printer {
 
         pub(crate) fn init(
             writer: W,
-            bump: &'a bun_alloc::Arena,
+            bump: &'a bun_alloc::AstArena<'a>,
             import_records: &'a [ImportRecord<'a>],
             opts: Options<'a>,
             renamer: rename::Renamer<'a>,
@@ -8207,7 +8218,7 @@ pub(crate) fn get_source_map_builder<'a>(
 
 pub fn print_ast<'a>(
     writer: &mut BufferPrinter,
-    bump: &'a bun_alloc::Arena,
+    bump: &'a bun_alloc::AstArena<'a>,
     tree: &'a Ast,
     mut symbols: js_ast::symbol::Map,
     source: &'a bun_ast::Source<'a>,
@@ -8437,7 +8448,8 @@ pub fn print_json<W: WriterTrait>(
     let writer = _writer;
     // The printer only needs default-empty `import_records` and `symbols` for
     // the no-op renamer; construct them directly without an `Ast`.
-    let bump = bun_alloc::Arena::new();
+    let backing_arena = bun_alloc::Arena::new();
+    let bump = &bun_alloc::AstArena::new_in(&backing_arena);
     let symbols = js_ast::symbol::Map::init_list(vec![Vec::new()]);
 
     let full_opts = Options {
@@ -8448,7 +8460,7 @@ pub fn print_json<W: WriterTrait>(
     };
     let mut printer = Printer::init(
         writer,
-        &bump,
+        bump,
         &[], // ast.import_records.slice()
         full_opts,
         rename::Renamer::no_op(&symbols, source),
@@ -8476,7 +8488,7 @@ pub struct BundledAstView<'a> {
 
 /// Without a source map.
 pub fn print<'a>(
-    bump: &'a bun_alloc::Arena,
+    bump: &'a bun_alloc::AstArena<'a>,
     target: bun_ast::Target,
     ast: &BundledAstView,
     source: &'a bun_ast::Source<'a>,
@@ -8508,7 +8520,7 @@ pub fn print<'a>(
 
 pub fn print_with_writer<'a, W: WriterTrait>(
     mut writer: W,
-    bump: &'a bun_alloc::Arena,
+    bump: &'a bun_alloc::AstArena<'a>,
     target: bun_ast::Target,
     ast: &BundledAstView,
     source: &'a bun_ast::Source<'a>,

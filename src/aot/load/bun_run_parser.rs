@@ -1,4 +1,4 @@
-use bun_ast::{ASTMemoryAllocator, Loader, Log, Range, Source};
+use bun_ast::{Loader, Log, Range, ScopedAstAlloc, Source};
 use bun_core::strings::without_utf8_bom;
 use bun_js_parser::{Define, Parser};
 use bun_sema::hir::Comment;
@@ -19,15 +19,15 @@ fn parse_with<R>(
     define: &Define,
     read: impl FnOnce(Parser<'_, '_>) -> Result<R, bun_js_parser::Error>,
 ) -> Option<R> {
-    let arena = Arena::new();
-    let mut store = ASTMemoryAllocator::borrowing(&arena);
-    let _scope = store.enter();
+    let backing_arena = Arena::new();
+    let arena = backing_arena.alloc_ast_arena();
+    let _scope = ScopedAstAlloc::with_spill(arena);
     let source = Source::init_path_string(path, text);
     let mut options = create_parser_options(loader, settings);
     options.features.commonjs_at_runtime = true;
     options.features.lower_using = false;
     let log = Log::init();
-    let parsed = Parser::init(options, &log, &source, define, &arena).and_then(read);
+    let parsed = Parser::init(options, &log, &source, define, arena).and_then(read);
     parsed.ok().filter(|_| !log.has_errors())
 }
 

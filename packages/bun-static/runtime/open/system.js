@@ -195,7 +195,7 @@ function fallBackToInterface(made, F, target) {
 }
 const isBeingMade = o => making > 0 && $hasOwn(o, "$$interface");
 function changeMirrored(o, key, d) {
-  if ($hasOwn(o, "$$beforeChange")) return (o.$$beforeChange(key, d), true);
+  if ($hasOwn(o, "$$ownProperties") && $hasOwn(o, "$$twinIn")) return (o.$$ownProperties.follow(key, d), true);
   if ($hasOwn(o, "$$interface")) {
     tellEngine("change", SYSTEM.original(o.$$interface).prototype, key, d && fromDescriptor(d), undefined, true);
     return true;
@@ -1086,13 +1086,13 @@ const SYSTEM = {
   mostListBytes: () => mostListBytes(),
   engineHas: o => $is(o, "host") || (exposesObjects && exposedIds.has(o)),
   mirrorInterface: (prototype, name) => mirrorInterface(prototype, name),
-  /** For an object that has crossed. The function runs before each further time. */
-  whenSent: (o, f) => void (o.$$whenSent = f),
+  /** For an object that has crossed. See OwnProperties in interfaces.js. */
+  shareProperties: (o, properties) => void (o.$$ownProperties = properties),
   pollStream: real => $c_host_poll_stream(real.$$id | 0),
   engineRunsScripts: () => $c_host_runs_code(),
-  /** For such an object and the engine's. One function runs before static code changes a property, the other after a script has. */
-  watchProperties(o, real, beforeChange, afterScript) {
-    [o.$$twinIn, o.$$beforeChange, o.$$afterScript] = ["", beforeChange, afterScript];
+  /** For such an object and the engine's. */
+  watchProperties(o, real) {
+    o.$$twinIn = "";
     ($c_dyn_watch(objectOnly(o)), engine("watchReal", real));
   },
   bufferOfBytes: x => ($is(x, "typed") && x.$$size === 1 ? bufferOf(x) : undefined),

@@ -87,18 +87,20 @@ function inspectsAs(C, dataOf, whenTooDeep) {
   hide(C.prototype, key, Object.defineProperty(methods[key], "name", { value: "anonymous" }));
 }
 const hasInstance = Function.prototype[Symbol.hasInstance];
+const [NO_GETTERS, NO_KEYS] = [{ __proto__: null }, []];
 /** What is added to an object, or to a subclass, stays there. The engine's object gets accessors, since a value may lead back to it. */
 class OwnProperties {
   /** Of those accessors, by key. */
-  #getters = { __proto__: null };
+  #getters = NO_GETTERS;
   /** Those of the object when it last crossed, until both objects are watched. */
-  #keys = [];
-  constructor(real, o) {
-    [this.real, this.o] = [real, o];
+  #keys = NO_KEYS;
+  constructor(real, o, prepare) {
+    [this.real, this.o, this.prepare] = [real, o, prepare];
     for (const key of keysOfSubclasses(o)) if (key !== "constructor") this.#show(key, false);
   }
   #show(key, enumerable) {
     const { real, o } = this;
+    if (this.#getters === NO_GETTERS) this.#getters = { __proto__: null };
     // They must not lead a context of node:vm to the main realm.
     const get = (this.#getters[key] = Object.setPrototypeOf(() => o[key], null));
     const set = Object.setPrototypeOf(x => void Reflect.set(o, key, x), null);
@@ -117,20 +119,21 @@ class OwnProperties {
     // Unlike native code, a script may keep the object and add to it.
     if (!$prelude.engineRunsScripts()) return;
     this.#keys = undefined;
-    $prelude.watchProperties(
-      o,
-      real,
-      (key, d) => this.#follow(key, d),
-      () => this.#adopt(),
-    );
+    $prelude.watchProperties(o, real);
   }
-  #follow(key, d) {
+  /** Before the object crosses again. */
+  whenSent() {
+    (this.update(), this.prepare?.());
+  }
+  /** Before static code changes a property. */
+  follow(key, d) {
     if (!d) return this.#forget(key);
     const wasEnumerable = Object.getOwnPropertyDescriptor(this.o, key)?.enumerable;
     const enumerable = Object.hasOwn(d, "enumerable") ? d.enumerable : !!wasEnumerable;
     if (enumerable !== wasEnumerable) this.#show(key, enumerable);
   }
-  #adopt() {
+  /** After a script has. */
+  adopt() {
     const { real, o } = this;
     for (const key of Reflect.ownKeys(this.#getters)) if (!Object.hasOwn(real, key)) Reflect.deleteProperty(o, key);
     for (const key of Reflect.ownKeys(real)) {
@@ -143,8 +146,8 @@ class OwnProperties {
 }
 /** The function runs before the object crosses again. */
 function withOwnProperties(real, o, prepare) {
-  const properties = new OwnProperties(real, o);
-  return (properties.update(), $prelude.whenSent(o, () => (properties.update(), prepare?.())), real);
+  const properties = new OwnProperties(real, o, prepare);
+  return (properties.update(), $prelude.shareProperties(o, properties), real);
 }
 function keysOfSubclasses(o) {
   const keys = [];

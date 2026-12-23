@@ -1065,7 +1065,7 @@ INLINE V sink_of_step(V offer) {
 SHORTCUT(async_next) {
   V offer = std::exchange(state.waiter, 0);
   // That of a stream has a property of its own. The room on the stack is that of "$needStack" in the prelude.
-  NEED(is_async_generator(self) && FIELD(self, ASYNC_PHASE) < f64_V(IS_BUSY) && is_callable(FIELD(self, ASYNC_FRAME)) && !is_stack_low(SEGMENT));
+  NEED(is_async_generator(self) && FIELD(self, ASYNC_PHASE) < f64_V(IS_BUSY) && is_callable(FIELD(self, ASYNC_FRAME)) && !is_stack_low(LIBRARY_STACK + SEGMENT));
   V promise = sink_of_step(offer);
   auto* fields = &FIELD(self, 0);
   fields[ASYNC_PROMISE] = promise, fields[ASYNC_MODE] = f64_V(BY_NEXT), fields[ASYNC_PHASE] = f64_V(IS_BUSY);

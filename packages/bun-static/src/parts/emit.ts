@@ -410,10 +410,10 @@ const ONLY_READS = new Set(["truthy", "kind", "typeof"]);
 const stubsLike = (pattern: RegExp) => new Set([...STUBS].flatMap(([name, { id }]) => (pattern.test(name) ? id : [])));
 /** They check the stack before they run code of the program. */
 const CHECKING_STUBS = stubsLike(
-  /^((call|invoke|invoke_unlisted)\d|overflow|check_stack|walk_item|(all_)?(owned_)?sealed_(?!.*(sort|replace|each|reduce|computed)).*)$/i,
+  /^((call|invoke|invoke_unlisted)\d|overflow|check_(own_)?stack|walk_item|(all_)?(owned_)?sealed_(?!.*(sort|replace|each|reduce|computed)).*)$/i,
 );
 /** Only these also stop it for node:vm, or run none. */
-const STOPPING_STUBS = stubsLike(/^(overflow|check_stack|walk_item)$/);
+const STOPPING_STUBS = stubsLike(/^(overflow|check_(own_)?stack|walk_item)$/);
 const GETTING_STUBS = stubsLike(/^get_accessor/);
 /** Their fast paths check nothing but what the profile has recorded. */
 const CHECKS_AS_SEEN = new Set("br not is binary lt le gt ge next runtime tostring tonumber get set".split(" "));
@@ -561,7 +561,7 @@ export class PartEmitter {
         (this.around.stops && flow.lowering.fn.name === "next"))
     )
       this.#runsSeldom && !this.#hasHot && !around.outlastsLimits
-        ? this.#stub("check_stack")
+        ? this.#checkStack()
         : this.#refuse(this.#isStackLow(), "overflow");
     const check = this.lines.indexOf("Frame");
     this.#entries = this.#count;
@@ -1381,14 +1381,17 @@ export class PartEmitter {
   #below(line: Line, n: number) {
     return this.#op("Below", line, this.#int(n));
   }
+  #checkStack() {
+    return this.#stub(this.flow.lowering.part.isSystem ? "check_stack" : "check_own_stack");
+  }
   #isStackLow() {
+    const room = this.flow.lowering.part.isSystem ? 0 : RUNTIME.LIBRARY_STACK;
     // x64.ts shortens the check at the entry, which it has to tell from the others.
     const frame = this.#nextBlock === 1 ? this.#line("Frame") : this.#op("Add", this.#line("Frame"), this.#int(8));
+    if (!this.around.stops) return this.#op("Below", frame, this.#int(RUNTIME.STACK_BOTTOM + (8 << 20) + room));
     // With a heap of its own, no earlier load stands for this one.
-    const limit = this.around.stops
-      ? this.#line(`Load i ${this.#state("stack_limit")} 0 ${this.lines.length}`)
-      : this.#int(RUNTIME.STACK_BOTTOM + (8 << 20));
-    return this.#op("Below", frame, limit);
+    const limit = this.#line(`Load i ${this.#state("stack_limit")} 0 ${this.lines.length}`);
+    return this.#op("Below", room ? this.#op("Add", frame, this.#int(-room)) : frame, limit);
   }
   #refuse(condition: Line, name: string, ...args: Operand[]) {
     const [failure, next] = [this.#nextBlock++, this.#nextBlock++];
@@ -1411,9 +1414,7 @@ export class PartEmitter {
     this.#census?.calls(id);
     if (throws && this.#checksStack && !this.#mayRecurse && this.#mayCloseCycle(id)) {
       const isRare = this.#rarely || 16 * this.#count < this.#entries;
-      isRare && !this.around.outlastsLimits && this.#rareChecks++ < 12
-        ? this.#stub("check_stack")
-        : (this.#mayRecurse = true);
+      isRare && !this.around.outlastsLimits && this.#rareChecks++ < 12 ? this.#checkStack() : (this.#mayRecurse = true);
     }
     const handler = throws && this.#handler;
     const next = handler ? this.#nextBlock++ : 0;
@@ -4248,7 +4249,7 @@ export class PartEmitter {
       (this.#body.generators ??= new Map()).set(start.dst, generator);
       this.#inlined += this.#costOf(flow)!.size;
       // The solver may have counted on the check of the generator.
-      if (!this.#checksStack && makesCalls(flow.blocks) && !flow.proofs?.of.cannotRecurse) this.#stub("check_stack");
+      if (!this.#checksStack && makesCalls(flow.blocks) && !flow.proofs?.of.cannotRecurse) this.#checkStack();
       return this.#call(i);
     };
   }

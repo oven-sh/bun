@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { cpSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "./with-compiler";
 
@@ -156,5 +156,111 @@ export function area(shape: Shape): Sizes.Size {
       stdout: "8 1.2.3\n",
       exitCode: 0,
     });
+  });
+});
+
+// What `bun build --library` says of a package's .aot.ts file, and what `bun check --aot --all` says of it in a program that
+// installs the package. That check says nothing of a package whose `lib` is not the program's, so a package that states one
+// is compared with a program that states the same.
+describe.concurrent("the build of a package and a program that installs it judge the .aot.ts file alike", () => {
+  const readUser = `export const user: { id: number } = await new Response('{ "id": 1 }').json();\n`;
+  // What `bun init` writes, without the types that it installs.
+  const ofBunInit = {
+    lib: ["ESNext"],
+    target: "ESNext",
+    module: "Preserve",
+    moduleDetection: "force",
+    moduleResolution: "bundler",
+    strict: true,
+    skipLibCheck: true,
+  };
+  // A folder without a tsconfig.json, and one after `bun init`.
+  const withoutLib = { app: undefined, configured: ofBunInit };
+  const withDom = { configured: { ...ofBunInit, lib: ["ESNext", "DOM"] } };
+  type Row = {
+    types: string[];
+    lib?: string[];
+    source: string;
+    verdict: "kept" | `TS${number}`;
+    apps: Record<string, object | undefined>;
+  };
+
+  test.each<[string, Row]>([
+    [
+      "a timer of Node.js",
+      {
+        types: ["node"],
+        source: `const timer = setTimeout(() => {}, 1000);\ntimer.unref();\nexport const started: boolean = true;\n`,
+        verdict: "kept",
+        apps: withoutLib,
+      },
+    ],
+    [
+      "a timer that is a number, as in the DOM",
+      {
+        types: [],
+        source: `export const id: number = setTimeout(() => {}, 1000);\n`,
+        verdict: "TS2322",
+        apps: withoutLib,
+      },
+    ],
+    ["what the DOM types as any, without a lib", { types: [], source: readUser, verdict: "TS2322", apps: withoutLib }],
+    [
+      "what the DOM types as any, under a lib with the DOM",
+      { types: [], lib: ["esnext", "dom"], source: readUser, verdict: "kept", apps: withDom },
+    ],
+  ])("%s", async (_, { types, lib, source, verdict, apps }) => {
+    const program = `import * as judged from "judged";\nconsole.log(judged);\n`;
+    using dir = tempDir("aot-library-typed-file-alike", {
+      "library/tsconfig.json": JSON.stringify({
+        compilerOptions: { strict: true, module: "esnext", moduleResolution: "bundler", target: "esnext", types, lib },
+      }),
+      "library/package.json": JSON.stringify({ name: "judged", version: "1.0.0" }),
+      "library/node_modules/@types/node/package.json": JSON.stringify({ name: "@types/node", version: "1.0.0" }),
+      "library/node_modules/@types/node/index.d.ts": `declare namespace NodeJS {
+  interface Timeout {
+    unref(): this;
+  }
+}
+declare function setTimeout(callback: () => void, delay?: number): NodeJS.Timeout;
+`,
+      "library/src/index.ts": source,
+      ...Object.fromEntries(Object.keys(apps).map(app => [`${app}/app.ts`, program])),
+      ...Object.fromEntries(
+        Object.entries(apps)
+          .filter(([, compilerOptions]) => compilerOptions !== undefined)
+          .map(([app, compilerOptions]) => [`${app}/tsconfig.json`, JSON.stringify({ compilerOptions })]),
+      ),
+    });
+    const root = String(dir);
+    const dist = join(root, "library/dist");
+    const built = await spawned([bunExe(), "build", "--library", "src/index.ts"], join(root, "library"), env);
+    const leftOut = /: they have type errors.*?: (TS\d+): /.exec(built.stderr);
+    expect({
+      verdict: leftOut?.[1] ?? built.stderr,
+      written: existsSync(join(dist, "index.aot.ts")),
+      exitCode: built.exitCode,
+    }).toEqual({ verdict: verdict === "kept" ? "" : verdict, written: verdict === "kept", exitCode: 0 });
+    if (verdict !== "kept") {
+      // The file that the build leaves out, as it writes one of a module that imports nothing.
+      const manifest = JSON.parse(readFileSync(join(dist, "package.json"), "utf8"));
+      manifest.exports["."] = { aot: "./index.aot.ts", ...manifest.exports["."] };
+      manifest.compilerOptions = { strict: true, lib };
+      writeFileSync(join(dist, "package.json"), JSON.stringify(manifest));
+      writeFileSync(join(dist, "index.aot.ts"), source);
+    }
+    for (const app of Object.keys(apps)) {
+      cpSync(dist, join(root, app, "node_modules/judged"), { recursive: true });
+      const check = async () => {
+        const checked = await spawned([bunExe(), "check", "--aot", "--all", "./app.ts"], join(root, app), env);
+        const reported = /\bindex\.aot\.ts\(\d+,\d+\): error (TS\d+)/.exec(checked.stdout);
+        return { app, verdict: reported?.[1] ?? "kept", exitCode: checked.exitCode };
+      };
+      expect(await check()).toEqual({ app, verdict, exitCode: verdict === "kept" ? 0 : 1 });
+      if (verdict !== "kept") continue;
+      // The check has read the file: it reports an error that is added to it.
+      appendFileSync(join(root, app, "node_modules/judged/index.aot.ts"), `const added: string = 1;\n`);
+      expect(await check()).toEqual({ app, verdict: "TS2322", exitCode: 1 });
+    }
   });
 });

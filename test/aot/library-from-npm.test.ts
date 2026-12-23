@@ -1044,7 +1044,7 @@ console.log(
       {
         ...libraryOf(
           "stamps",
-          `type Stamp = typeof globalThis extends { Bun: infer B } ? number : string;
+          `type Stamp = typeof globalThis extends { Deno: infer D } ? number : string;
 export interface Row {
   stamp: Stamp;
   id: number;
@@ -1061,7 +1061,7 @@ export function show(row: Row): string {
           {},
           `import { row, show, type Row } from "stamps";
 declare global {
-  var Bun: object;
+  var Deno: object;
 }
 const mine: Row = { stamp: 7 as any, id: 1 };
 const rows: Row[] = [row(2), mine];

@@ -104,7 +104,7 @@ bun build --library
 
 To keep your own `package.json`, run [`bun build --dts`](/bundler#dts) and add the `"aot"` condition yourself. Put it first, because the first condition that matches wins.
 
-The build of a program doesn't report type errors in your package, so run `bun check` before you publish, and try the package in an app. There, `bun check --aot --all ./main.ts` lists them too.
+The build of a program doesn't report type errors in your package, so run `bun check` before you publish, and try the package in an app. There, `bun check --aot --all ./main.ts` lists them too. `bun build --library` type checks `index.aot.ts` as such an app does, [with Bun's types](/bundler#dts), and leaves out the file if it finds an error.
 
 ```bash terminal icon="terminal"
 cd dist && bun pm pack            # greeter-1.0.0.tgz

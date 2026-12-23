@@ -1,9 +1,10 @@
 import { describe, expect } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
-import { canTrim } from "../bundler/compile-trim-features";
+import { canTrim, model } from "../bundler/compile-trim-features";
 import { built, spawned, unsupported, withoutDebugInformation } from "./harness/commands";
 import { test } from "./harness/default-timeout";
+import { readRemovedFeatures } from "./trimmed-against-whole/removed-features";
 
 type Completeness = "Complete" | "Incomplete";
 
@@ -142,6 +143,32 @@ function programOf(runsUnseenCode: string | undefined) {
       },
       600_000,
     );
+    // The .aot.ts file is type checked with the types of Bun that the executable carries: nothing here keeps the compiler.
+    test("Bun.build with dts: a timer of Node.js is in the .aot.ts file", async () => {
+      using dir = tempDir("bundler", {
+        "program.mjs": `${prelude}const result = await Bun.build({ entrypoints: [directory + "timer.ts"], tsconfig: directory + "tsconfig.json", target: "node", dts: true });\nprintResult(result);\nconsole.log(result.logs.map(log => log.level + ": " + log.message).join("\\n"));\n`,
+        "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, types: ["node"] } }),
+        "node_modules/@types/node/package.json": JSON.stringify({ name: "@types/node", version: "1.0.0" }),
+        "node_modules/@types/node/index.d.ts": `declare namespace NodeJS {\n  interface Timeout {\n    unref(): this;\n  }\n}\ndeclare function setTimeout(callback: () => void, delay?: number): NodeJS.Timeout;\n`,
+        "timer.ts": `export function startTimer() {\n  const timer = setTimeout(() => {}, 1000);\n  timer.unref();\n}\n`,
+      });
+      const folder = String(dir);
+      built(await trimmedIn(folder));
+      const removed = readRemovedFeatures(join(folder, isWindows ? "trimmed.exe" : "trimmed")) ?? [];
+      const has = (name: string) => !removed.includes(model.features.find(feature => feature.name === name)!.index);
+      const ran = await spawned([join(folder, "trimmed")], folder, env);
+      expect({
+        typeChecker: has("Check"),
+        compiler: has("AotCompiler"),
+        stdout: ran.stdout,
+        exitCode: ran.exitCode,
+      }).toEqual({
+        typeChecker: true,
+        compiler: false,
+        stdout: "true entry-point ts,declaration ts,aot-source ts\n\n",
+        exitCode: 0,
+      });
+    }, 600_000);
     for (const runsUnseenCode of ["Bun.build", undefined]) {
       const { names, source, printed } = programOf(runsUnseenCode);
       test(

@@ -4719,6 +4719,29 @@ exports.format = async (text, options) => {
       timeout,
     );
 
+    // Only a run that goes by Prettier's conventions has the exit code of its `listDifferent`.
+    test.each<[Record<string, string>, string[]]>([
+      [{}, ["--check", "--stdin-filepath", "c.astro"]],
+      [{}, ["--list-different", "--stdin-filepath", "c.astro"]],
+      [{}, ["--check", "--parser", "astro"]],
+      [{ ".oxfmtrc.json": "{}" }, ["--check", "--parser", "astro"]],
+    ])(
+      "--plugin without a Prettier config, and the piped code doesn't parse: %j %j",
+      async (configuration, flags) => {
+        const project = { ...packages, ...configuration };
+        const result = await format(project, ["--plugin", "prettier-plugin-astro", ...flags], {
+          stdin: "<p>broken</p>\n",
+        });
+        expect(result.raw).toBe("");
+        expect(result.stderr.split("\n")).toEqual([
+          "warn: --plugin has no effect because bun fmt does not load Prettier plugins",
+          "error: Unexpected token (1:2)",
+        ]);
+        expect(result.exitCode).toBe(2);
+      },
+      timeout,
+    );
+
     test(
       "--parser with a parser that none of the plugins has",
       async () => {
@@ -7662,23 +7685,35 @@ try {
     expect(result.exitCode).toBe(exitCode);
   });
 
-  // These are the exit codes of Prettier 3.9.9, whose `listDifferent` doesn't set the exit code, and of oxfmt 0.72.0.
+  // Prettier 3.9.9's `listDifferent` doesn't set the exit code, so a run that goes by Prettier's conventions exits with
+  // 0. A run with no config exits with 2, like the same text in a file. The last row is oxfmt 0.72.0's exit code.
   test.each<[Record<string, string>, string[], number]>([
     [{}, [], 2],
     [{}, ["--write"], 2],
-    [{}, ["--check"], 0],
-    [{}, ["--list-different"], 0],
-    [{}, ["--check", "--write"], 0],
-    [{}, ["-l", "--write"], 0],
+    [{}, ["--check"], 2],
+    [{}, ["--list-different"], 2],
+    [{}, ["--check", "--write"], 2],
+    [{}, ["-l", "--write"], 2],
+    [{ ".prettierrc": "{}" }, ["--check", "--no-config"], 2],
+    [{ "sub/.prettierrc": "{}" }, ["--check"], 2],
     [{ ".prettierrc": "{}" }, ["--check"], 0],
+    [{ ".prettierrc": "{}" }, ["--list-different"], 0],
+    [{}, ["--check", "--flavor=prettier"], 0],
     [{ ".oxfmtrc.json": "{}" }, [], 2],
   ])("stdin that doesn't parse: %j %j", async (configuration, flags, exitCode) => {
-    const result = await format(configuration, [...flags, "--stdin-filepath", "a.ts"], { stdin: "let a: = 1;\n" });
+    const name = "sub/.prettierrc" in configuration ? "sub/a.ts" : "a.ts";
+    const result = await format(configuration, [...flags, "--stdin-filepath", name], { stdin: "let a: = 1;\n" });
     expect(result.raw).toBe("");
     // Each tool's own parser message.
     const why = ".oxfmtrc.json" in configuration ? "Unexpected token" : "Type expected.";
-    expect(result.stderr).toBe(problem("a.ts", why, [1, 8, "let a: = 1;"]));
+    expect(result.stderr).toBe(problem(name, why, [1, 8, "let a: = 1;"]));
     expect(result.exitCode).toBe(exitCode);
+  });
+
+  test("stdin that doesn't parse, with --check --log-level silent: the exit code is the only sign", async () => {
+    const flags = ["--check", "--log-level", "silent", "--stdin-filepath", "a.ts"];
+    const result = await format({}, flags, { stdin: "let a: = 1;\n" });
+    expect(result).toMatchObject({ raw: "", stderr: "", exitCode: 2 });
   });
 
   test.each<[string, string, string, number, number]>([
@@ -7693,7 +7728,7 @@ try {
     const result = await format({}, ["--check", "--stdin-filepath", name], { stdin });
     expect(result.raw).toBe("");
     expect(result.stderr).toBe(problem(name, message, [line, column, stdin.split("\n")[line - 1]]));
-    expect(result.exitCode).toBe(0);
+    expect(result.exitCode).toBe(2);
   });
 
   test.each(["--check", "--list-different"])("a file that doesn't parse, with %s", async flag => {
@@ -9488,7 +9523,10 @@ try {
       [prettier, ["--check"], 0],
       [prettier, ["--list-different"], 0],
       [{}, [], 2],
+      [{}, ["--check"], 2],
+      [{}, ["--list-different"], 2],
       [{ ".oxfmtrc.json": "{}" }, [], 2],
+      [{ ".oxfmtrc.json": "{}" }, ["--check"], 2],
     ])("a syntax error: %j %j", async (config, flags, exitCode) => {
       const result = await format(config, ["--parser", "typescript", ...flags], { stdin: "let a: = 1;\n" });
       const why = ".oxfmtrc.json" in config ? "Unexpected token" : "Type expected.";
@@ -9504,6 +9542,7 @@ try {
       [prettier, ["--ignore-unknown"], 1],
       [{}, [], 2],
       [{}, ["--check"], 2],
+      [{ ".oxfmtrc.json": "{}" }, ["--check"], 1],
     ])("an unknown parser: %j %j", async (config, flags, exitCode) => {
       const result = await format({ ...files, ...config }, ["--parser", "nonsense", ...flags], { stdin: js, reads });
       expect(result).toMatchObject({

@@ -52,16 +52,14 @@ BunBuiltinNames::BunBuiltinNames(JSC::VM& vm)
         m_privateNames[i] = JSC::Identifier::fromUid(*builtinPrivateNames[i]);
     }
 
-    // The private names are the same symbols in every VM, so the VMs look them up in one set. The first VM fills it, and
-    // nothing writes it afterwards.
+    // The private names are the same symbols in every VM, so the VMs look them up in one set. The engine fills it with
+    // its own tables, at the first lookup of a name by its text: a start that looks none up adds none.
     static LazyNeverDestroyed<JSC::BuiltinNames::PrivateNameSet> privateNameSet;
     static std::once_flag onceFlag;
-    std::call_once(onceFlag, [&] {
+    std::call_once(onceFlag, [] {
         privateNameSet.construct();
-        privateNameSet->reserveInitialCapacity(count);
-        auto& jscBuiltinNames = JSC::BuiltinNames::singleton();
-        for (size_t i = 0; i < count; ++i)
-            jscBuiltinNames.appendExternalName(privateNameSet.get(), m_publicNames[i], m_privateNames[i]);
+        privateNameSet->reserveInitialCapacity(2 * count);
+        JSC::BuiltinNames::singleton().registerExternalNames(privateNameSet.get(), builtinPrivateNames);
     });
     vm.setExternalPrivateNameSet(privateNameSet.get());
 }

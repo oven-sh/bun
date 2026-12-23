@@ -633,6 +633,7 @@ class Exchange {
   /** Until the reader has caught up. The upload goes on meanwhile, since the program may finish that first. */
   pause() {
     const { link } = this;
+    if (link.dozer) this.wake();
     ((this.isPaused = true), link.socket.pause(), link.allow(0));
     if (!this.upload) (this.letGo(), link.socket.hold(false));
   }
@@ -655,7 +656,9 @@ class Exchange {
   /** Whether nothing waits for the body. */
   get isNeglected() {
     const { source } = this;
-    if (!source || !this.isSent || source.ending.isWatched) return false;
+    // Only the connection may have the code that waits to write more of a stream.
+    const canEnd = this.isSent || (this.isPaused && !this.streams);
+    if (!source || !canEnd || source.ending.isWatched) return false;
     return !source.lock || (!source.lock.requests.length && !source.lock.closed.isWatched);
   }
   /** Lets go until more arrives, or something waits for that. */
@@ -663,7 +666,7 @@ class Exchange {
     const { link, source } = this;
     if (!this.isNeglected) return;
     (this.letGo(true), (link.dozer = this.trace.reference));
-    if (!source.lock) link.socket.hold(false);
+    if (!source.lock && !this.upload) link.socket.hold(false);
   }
   wake() {
     const { link } = this;
@@ -881,7 +884,6 @@ class Exchange {
   decode(bytes) {
     return (this.decoder ??= new (require("./compression").Decompressor)(this.coding)).push(bytes, MAX_CHUNK);
   }
-  /** Decodes the first piece of a whole body that has had no reader. Returns whether that is all, which is then in "unread". */
   decodeFirstPiece() {
     const bytes = joinOwned(this.unread.splice(0));
     this.unreadSize = 0;
@@ -893,6 +895,7 @@ class Exchange {
       this.fail(this.decodingError());
     }
   }
+  /** Decodes the first piece of a whole body that has had no reader. Returns whether that is all, which is then in "unread". */
   decodeAhead() {
     if (this.decoder || this.isCutShort) return false;
     this.decodeFirstPiece();
@@ -907,6 +910,7 @@ class Exchange {
   /** Gives a waiting reader all that has arrived. */
   deliver(isAsked) {
     const { source, link } = this;
+    if (link?.dozer) this.wake();
     // For one job, the signal can still fail the next read.
     const endsLater = isAsked && this.unreadSize > 0 && this.plan.signal;
     if (this.stage === DONE && source.accepts() && this.plan.signal?.aborted) return this.abort();

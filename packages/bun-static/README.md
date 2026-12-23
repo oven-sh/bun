@@ -76,7 +76,6 @@ Where the tiers meet:
 - The engine's reactions to a pending static promise run together, in the place of one that was added when it first got the promise. In a closed program, `Promise.resolve` wraps a promise of the engine, and the text of a refusal does not name a function or the class of an object.
 - A host API has the keys that it has in `bun run` once everything is loaded, in another order. Without the system library, `import * as` gives the module itself.
 - A stack trace may lack the engine's frames between static ones.
-- In a closed program, a cycle through both heaps is never freed. Neither, in any, is a static key of a `WeakMap` that moved code makes.
 
 ## Programs in parts
 
@@ -622,8 +621,8 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - **Differs silently:** the order of the keys of a built-in, patched iteration
   protocols that the source does not spell, `return()` through a `yield*` whose source yields again, and other corners. `test/corpus.ts` lists the programs that differ.
 - Unless the program is closed, an access of a property may keep a prototype that it has met, with all that this leads to. That matters for data that is inherited from, as by `Object.create(config)`.
-- A weak collection keeps a key that is a symbol. Unless the program is in parts, one that has never had more than eight entries keeps them.
-- **Unless the program is in parts, some objects that the build has made are never freed**, nor is what they lead to: those that are constants in the code, captured by a closure of the build, or weak keys, and at times those that an array of the build has had. In a program that spells `WeakRef` or `FinalizationRegistry`, or has an addon or `bun:ffi`, none is freed. A linked queue that starts with such a node grows without bound, unless it clears the link of a node that it removes.
+- A weak collection keeps a key that is a symbol which the engine has seen. Unless the program is in parts, one that has never had more than eight entries keeps them.
+- **Unless the program is in parts, some objects that the build has made are never freed**, nor is what they lead to: those that are constants in the code, captured by a closure of the build, or weak keys, and at times those that an array of the build has had. In a program that spells `WeakRef` or `FinalizationRegistry`, or has an addon or `bun:ffi`, one is only freed if a long chain starts at it. A linked queue that starts with such a node grows without bound, unless it clears the link of a node that it removes.
 - A function that can reach `ptr` of `bun:ffi` keeps its variables longer than other functions do, at most until it returns, so their memory is freed later.
 - A variable that is not read again only keeps its buffer where the build finds the way from its function to `ptr` or to a native function ([held variables](DESIGN.md#held-variables)). It does not follow computed names or tables of functions. A buffer that nothing holds is reused sooner than in Bun, and `transfer` gives a buffer that `ptr` has seen a new address.
 - A dead symbol keeps its description until its place is used again. Millions with computed descriptions take hundreds of MB.

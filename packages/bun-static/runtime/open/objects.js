@@ -643,10 +643,15 @@ function defineProperty(o, name, d) {
   if (key !== "lastIndex" && $c_dyn_define_plainly(o, key, d, DESCRIPTOR_FIELDS)) return o;
   return (orThrow(defineOwn(o, key, toDescriptor(d))), o);
 }
+/** For a descriptor of the runtime's, which is to inherit nothing. One without a prototype takes longer to apply. */
+function ownFields(d) {
+  const above = Object.prototype;
+  return "get" in above || "set" in above || "value" in above || "writable" in above ? { __proto__: null, ...d } : d;
+}
 function defineByOwnFields(o, key, d) {
   "use shared";
   if (key === "lastIndex" || !$c_dyn_define_plainly(o, key, d, DESCRIPTOR_FIELDS))
-    defineProperty(o, key, { __proto__: null, ...d });
+    orThrow(defineOwn(o, key, toDescriptor(ownFields(d))));
 }
 function defineProperties(o, descriptors) {
   "use shared";

@@ -10,6 +10,9 @@ static Vector unused_symbols;
 // Those that have found no room there. They are cells that are never freed and never move.
 NO_ROOT Vector far_symbols;
 INLINE P numbered_symbol(u64 n) { return NEW_SYMBOLS + 16 * n; }
+// A bit for each number, up to that of the last far one.
+NO_ROOT Vector far_bits;
+INLINE B is_far_symbol(u64 n) { return n / 32 < far_bits.length && far_bits.items[n / 32] >> n % 32 & 1; }
 // A shared shape keeps its keys for good, and a program that makes very many symbols mostly adds each to a few objects.
 // So those behind "lasting_bytes" are refused one a few times, which is counted for each. If that was wrong, the limit doubles.
 static u64 lasting_bytes = SEGMENT;
@@ -67,7 +70,10 @@ static void add_far_symbols(P example, u32 count) {
   while (count--) {
     P symbol = (P)memset(new_cell(16, true), 0, 16);
     HEADER(symbol) = HEADER(example);
-    for (Vector* list : { &far_symbols, &unused_symbols }) vector_push(list, (symbol - NEW_SYMBOLS) / 16);
+    u64 n = (symbol - NEW_SYMBOLS) / 16;
+    for (Vector* list : { &far_symbols, &unused_symbols }) vector_push(list, n);
+    while (far_bits.length <= n / 32) vector_push(&far_bits, 0);
+    far_bits.items[n / 32] |= 1u << n % 32;
   }
 }
 RARE void add_symbols(P example) {
@@ -113,9 +119,9 @@ static P symbol_new(P example, P description) {
 }
 // The new one at that distance, or undefined if that is not in use.
 static P symbol_behind(P example, i64 distance) {
-  u64 offset = example + distance - NEW_SYMBOLS;
+  u32 offset = example + distance - NEW_SYMBOLS;
   P symbol = NEW_SYMBOLS + offset;
-  return offset < symbol_bytes && !(offset % 16) && HEADER(symbol) == HEADER(example) && (UNTYPED(u32, symbol + 4) || UNTYPED(u64, symbol + 8)) ? symbol : 0;
+  return (offset < symbol_bytes || is_far_symbol(offset / 16)) && !(offset % 16) && HEADER(symbol) == HEADER(example) && (UNTYPED(u32, symbol + 4) || UNTYPED(u64, symbol + 8)) ? symbol : 0;
 }
 // The symbols are the first objects of the image. Undefined behind the last one.
 static P symbol_at(P example, u64 n) {

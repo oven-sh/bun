@@ -20,3 +20,5 @@ console.log(
   Symbol.keyFor(keys.at(-1)),
   JSON.stringify(owners.at(-1)),
 );
+const registered = Array.from({ length: 1e4 }, (_, n) => Symbol.for("k" + n));
+console.log(registered.every((symbol, n) => symbol === Symbol.for("k" + n)));

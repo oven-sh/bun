@@ -1840,3 +1840,75 @@ devTest(
     },
   },
 );
+
+// The link error leaves the body of the route, which is not an error of the route's own code.
+for (const [how, load] of [
+  ["await import()", `const { text } = await import("../part");`],
+  ["require()", `const { text } = require("../part");`],
+] as const) {
+  devTest(`server: a route that loads a module with ${how} loads again when a save adds the export that was missing`, {
+    framework: minimalFramework,
+    files: {
+      "lib.ts": `export const a = "a";`,
+      "part.ts": `
+        import { a, b } from "./lib";
+        export const text = () => a + b;
+      `,
+      "routes/index.ts": `
+        ${load}
+        export default () => new Response(text());
+      `,
+      "routes/uses.ts": `
+        import { a } from "../lib";
+        export default () => new Response("uses " + a);
+      `,
+    },
+    async test(dev) {
+      // The server applies an update of a file when a route with it has loaded.
+      await dev.fetch("/uses").equals("uses a");
+      expect((await dev.fetch("/")).status).toBe(500);
+      await dev.write("lib.ts", `export const a = "a"; export const b = "b";`);
+      await dev.fetch("/").equals("ab");
+    },
+  });
+}
+
+devTest("server: a module in a top-level await does not complete with its old code after a save that does not link", {
+  framework: minimalFramework,
+  files: {
+    "lib.ts": `export const a = "a";`,
+    "slow.ts": `
+      import { a } from "./lib";
+      if (globalThis.block) {
+        console.log("slow waits");
+        await new Promise(resolve => (globalThis.release = resolve));
+      }
+      export const text = () => "one " + a;
+    `,
+    "routes/index.ts": `
+      import { text } from "../slow";
+      export default () => new Response(text());
+    `,
+    "routes/block.ts": `
+      export default () => ((globalThis.block = true), new Response("blocks"));
+    `,
+    "routes/release.ts": `
+      export default () => (globalThis.release?.(), new Response("released"));
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("one a");
+    await dev.fetch("/release").equals("released");
+    await dev.fetch("/block").equals("blocks");
+    // The update runs `slow.ts`, and its body waits.
+    await dev.patch("slow.ts", { find: `"one "`, replace: `"two "` });
+    await dev.output.waitForLine(/slow waits/);
+    await dev.write("slow.ts", `import { a, b } from "./lib"; export const text = () => "three " + a + b;`);
+    await dev.output.waitForLine(/No matching export in "lib\.ts" for import "b" \(imported by "slow\.ts"\)/);
+    await dev.fetch("/release").equals("released");
+    // Not the text of the code that waited.
+    expect((await dev.fetch("/")).status).toBe(500);
+    await dev.write("lib.ts", `export const a = "a"; export const b = "b";`);
+    await dev.fetch("/").equals("three ab");
+  },
+});

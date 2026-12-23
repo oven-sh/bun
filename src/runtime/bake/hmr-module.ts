@@ -968,8 +968,13 @@ function evaluate(mod: HMRModule, unloaded: UnloadedESM, deps: HMRModule[]): HMR
     if (promise) {
       // A module that imports this one while it waits in a top-level await is not in a cycle with it: it reads `null`, as before.
       if (mod.exports === namespace) mod.exports = null;
+      // A load that started later can stop before it instantiates the module: an import of the new code does not
+      // link, or threw. Then `mod.namespace` is still of this evaluation, and its code is not what the bundle has.
+      const { generation } = mod;
+      const superseded = () => (mod.state === State.Stale ? loadModuleAsync(mod.id, false, null) : replacement(mod));
       return promise.then(
         () => {
+          if (mod.generation !== generation) return superseded();
           // An entry of `unlinkedInAwait` is of the evaluation that `mod.namespace` is of.
           const unlinked = hasUnlinkedInAwait && mod.namespace === namespace ? unlinkedInAwait.get(mod) : undefined;
           if (!unlinked) return finishEvaluation(mod, namespace, shouldPatchImporters);
@@ -987,6 +992,7 @@ function evaluate(mod: HMRModule, unloaded: UnloadedESM, deps: HMRModule[]): HMR
           return disposing ? disposing.then(next) : next();
         },
         e => {
+          if (mod.generation !== generation) return superseded();
           if (mod.namespace !== namespace) return replacement(mod);
           if (hasUnlinkedInAwait) unlinkedInAwait.delete(mod);
           return failEvaluation(mod, namespace, e);
@@ -1020,11 +1026,17 @@ function replacement(mod: HMRModule): HMRModule | Promise<HMRModule> {
   return mod.loading ?? mod;
 }
 
-/** The load function or the body threw. The next load throws the same error. */
+/** The load function or the body threw. The next load throws the same error, unless it is a link error. */
 function failEvaluation(mod: HMRModule, namespace: any, e: unknown): never {
   if (mod.namespace === namespace) {
-    mod.state = State.Error;
-    mod.failure = e;
+    // The body got the link error of a module from `import()` or `require()`. It is not an error of this module:
+    // as after `abandon`, the next load runs it again, and that module links then or throws again.
+    if (typeof e === "object" && e !== null && linkErrors.has(e)) {
+      mod.state = State.Stale;
+    } else {
+      mod.state = State.Error;
+      mod.failure = e;
+    }
     mod.execute = mod.bound = null;
     // Importers read the namespace of the evaluation before this one, if there is one.
     if (mod.exports === namespace) {

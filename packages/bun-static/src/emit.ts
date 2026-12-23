@@ -2555,7 +2555,7 @@ export class Emitter {
     ]);
     define("uncaught", [], [store(this.throwing, NO), withReserve(report), native("sys_exit", 1)]);
     for (const { at } of stored)
-      if (seedOfInspector() && /^[Niu]\d+$/.test(at.rep))
+      if (seedOfInspector() && /^(N|[Niu]\d+)$/.test(at.rep))
         image.hideFromInspector(Number(at.base.x), plan.sizeOf(at.rep));
       else image.holds(Number(at.base.x), at.rep);
     const [main] = this.#invoke(roots.main, []);

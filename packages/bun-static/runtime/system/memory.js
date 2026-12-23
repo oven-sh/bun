@@ -14,7 +14,7 @@ function atomically(name, list, at, x = 0, y) {
   if (name === "notify") return 0;
   if (name === "wait" && Number.isFinite(y) && isSharedArrayBuffer(list.buffer)) {
     if (old !== (x | 0)) return "not-equal";
-    for (let end = performance.now() + y, left = y; left > 0; left = end - performance.now()) $prelude.sleep(left);
+    for (let end = performance.now() + y, left = y; left > 0; left = end - performance.now()) $prelude.sleep($prelude.hooks.requests?.sendDuring(left) ?? left);
     return "timed-out";
   }
   if (!Object.hasOwn(CHANGES, name)) return;

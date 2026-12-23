@@ -158,7 +158,9 @@ class Link {
   constructor(key, options) {
     [this.key, this.isUnix] = [key, !!options.path];
     const pass = name => value =>
-      this.user
+      isBlocked && (name === "close" || (name === "data" && this.user.stage !== TUNNEL))
+      ? $prelude.soon(pass(name), value)
+      : this.user
         ? ($prelude.noteTask(), this.user.hear(name, value))
         : this.missed
           ? (this.missed.push([name, value]), this.dozer?.deref()?.wake())
@@ -274,6 +276,49 @@ class Trace {
 const links = new Set();
 // The collection may find that nothing wants a body which is still coming.
 $prelude.hooks.loosen = () => links.forEach(link => link.user?.doze());
+
+// Bun's thread sends requests while the program waits for a child or sleeps. Here such a call has to do that, and a response waits in the kernel.
+
+/** No code of the program may run. */
+let isBlocked = false;
+const [MIN_LAG, MAX_LAG, MAX_PAUSE] = [10, 1000, 100];
+/** Returns the longest time for which one of them could have gone on, and how long the next call can wait. */
+function advanceLinks() {
+  const context = $sys.context();
+  let [lag, pause] = [0, Infinity];
+  if (isBlocked) return [lag, pause];
+  try {
+    isBlocked = true;
+    links.forEach(link => {
+      if (!link.user?.canSendAlone) return;
+      const time = $prelude.clock(1) - link.socket.since;
+      const hasAdvanced = link.socket.advance(link.user.stage === TUNNEL);
+      if (hasAdvanced) [lag, pause] = [Math.max(lag, time), 0];
+      else if (hasAdvanced === false) pause = Math.min(pause, Math.ceil(time / 16), MAX_PAUSE);
+    });
+  } finally {
+    ((isBlocked = false), $sys.setContext(context));
+  }
+  return [lag, pause];
+}
+/** Sleeps for as much of that time as there is something to send. Returns the rest. */
+function sendDuring(time) {
+  const end = $prelude.clock(1) + time;
+  for (let pause; time > 0 && (pause = advanceLinks()[1]) < Infinity; time = end - $prelude.clock(1))
+    if (pause) $sys.sleepFor(Math.min(pause, time));
+  return Math.max(time, 0);
+}
+$prelude.hooks.requests = {
+  advance: () => advanceLinks()[1],
+  sendDuring,
+  /** Before an exit, for those that would have left while the program computed. */
+  catchUp() {
+    let isLate = false;
+    links.forEach(({ socket }) => (isLate ||= !socket.isOpen && $prelude.clock(1) > socket.since + MIN_LAG));
+    if (isLate) sendDuring(Math.min(advanceLinks()[0], MAX_LAG));
+  },
+};
+
 const SWEEP_TIME = 5000;
 let sweeper;
 /** A busy program may never get to such a collection by itself. The longer a body stays unread, the rarer these are. */
@@ -356,6 +401,7 @@ class Exchange {
   isCutShort;
   hasBody;
   hasTurn;
+  hasOwnCheck;
   proxy;
   proxyLines;
   abort = () => this.fail(this.plan.signal.reason, true);
@@ -435,7 +481,7 @@ class Exchange {
     try {
       if (this.stage !== DONE) this[event](value);
     } catch (error) {
-      this.fail(error, event === "data" && this.coding);
+      isBlocked ? (this.link?.socket.close(), $prelude.soon(() => this.fail(error))) : this.fail(error, event === "data" && this.coding);
     }
   }
   error(code, message = MESSAGES[code] && `${code}: ${MESSAGES[code]}`, facts, Class = TypeError) {
@@ -448,6 +494,10 @@ class Exchange {
 
   // Sending
 
+  /** Whether there is more to send, and that needs no code of the program. */
+  get canSendAlone() {
+    return !this.isSent && !this.streams && !this.source && !this.hasOwnCheck;
+  }
   turn() {
     if (waiting >= MAX_WAITING) return queued.push(this);
     (waiting++, (this.hasTurn = true));
@@ -465,6 +515,7 @@ class Exchange {
     const hasSecurePeer = proxy ? proxy.protocol === "https:" : isSecure;
     const tls = isSecure || hasSecurePeer ? this.plan.tls() : null;
     if (tls === undefined) throw this.error("FailedToOpenSocket");
+    this.hasOwnCheck = !!tls?.checkServerIdentity;
     this.proxyLines = proxy
       ? missingLines(proxies.fields, { "Proxy-Authorization": credentialsOf(proxy) }) + linesOf(proxies.fields)
       : "";
@@ -525,6 +576,7 @@ class Exchange {
     );
     [this.isSent, this.hasBody] = [false, !!load || content?.length > 0];
     const isLarge = !!content && content.length >= 16384;
+    if (isLarge || load) link.socket.since = $prelude.clock(1);
     const last = !content?.length
       ? head
       : isLarge

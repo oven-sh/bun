@@ -204,7 +204,7 @@ let [isExiting, isHandling, isExitCalled, hasDrained] = [false, false, false, fa
 function emitExit(code) {
   if (isExiting) return;
   isExiting = true;
-  (emit("exit", code), hooks.uncork?.());
+  (emit("exit", code), hooks.uncork?.(), hooks.requests?.catchUp());
 }
 function reallyExit(given) {
   const code = Number.isInteger(given) ? given & 255 : 0;
@@ -214,7 +214,7 @@ let hasOutlasted = false;
 function exit(code) {
   hooks.uncork?.();
   if (hasOutlasted) process.exitCode ??= 1;
-  if ($prelude.engineLeads() && !isExiting) return $leaveToEngine("process.exit", code);
+  if ($prelude.engineLeads() && !isExiting) return (hooks.requests?.catchUp(), $leaveToEngine("process.exit", code));
   if (code != null) process.exitCode = Number.isSafeInteger(code) ? code & 255 : code;
   isExitCalled = !isExiting && !hasDrained;
   emitExit(process.exitCode ?? 0);

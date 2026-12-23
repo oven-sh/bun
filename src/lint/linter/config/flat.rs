@@ -12,7 +12,7 @@ use crate::linter::resolved::{find_formatting_rule, find_js_rule, needs_resolver
 use crate::linter::write_json;
 use crate::options::Json;
 use crate::paths::{self, package_of};
-use crate::rule::{Frameworks, Kind, Plugin, minor_of};
+use crate::rule::{Frameworks, Kind, Plugin, Replacement, minor_of};
 use crate::runner::RuleEntry;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -58,7 +58,7 @@ pub(super) struct Reader<'r> {
     pub(super) js_locations: Vec<(Box<[u8]>, Json)>,
     /// How many of the objects are ESLint's own.
     pub(super) defaults: usize,
-    /// The names of the config's plugins that aren't [built in](is_built_in).
+    /// The names of the config's plugins that aren't [built in](replacement).
     pub(super) foreign_prefixes: Vec<Box<[u8]>>,
     /// How many leading entries of `js_plugins` and of `js_locations` are [`NamedPlugin`]s.
     pub(super) named: usize,
@@ -66,29 +66,56 @@ pub(super) struct Reader<'r> {
     pub(super) has_unknown_resolver: bool,
     /// The names of the plugins with an enabled rule that's built in and can hand a file back to the package.
     pub(super) plugins_handing_back: Vec<Box<[u8]>>,
+    /// [`Config::other_package`]
+    pub(super) other_packages: Vec<OtherPackage>,
 }
 
-/// True if the plugin that a config registers as `prefix` is the one Bun implements, which requires its usual name.
+/// A plugin of another package that a config registers under a built-in plugin's usual prefix. Its own rules run.
+pub struct OtherPackage {
+    /// The plugin's index in `js_locations`.
+    pub(super) location: u32,
+    /// `<package>@<version>`, or only the package: what the plugin says it is.
+    name: Option<Box<[u8]>>,
+    /// The built-in plugin whose prefix it has.
+    pub instead_of: Plugin,
+}
+
+impl OtherPackage {
+    /// The package that the plugin says it is, and its version. `None` if it doesn't say: then the module that exports
+    /// it isn't in the usual package.
+    pub fn name(&self) -> Option<(&[u8], Option<&[u8]>)> {
+        self.name.as_deref().map(split_version)
+    }
+}
+
+/// Whether the plugin that a config registers as `prefix` is the one Bun implements, which requires its usual name.
 /// `name` is the plugin's own name with its version, if it has one. Under another name, like `ts` or `node` in
 /// `@antfu/eslint-config`, or if a different plugin uses the name, like `import-x` as `import` there, it runs as plain
 /// JavaScript. That way its rules keep the names the config gives them, in reports and in comments. The same happens if
 /// the built-in rules [don't replace it](Registry::replaces_plugin) and `can_be_loaded`, i.e. the config tells where
 /// the plugin's own rules are.
-fn is_built_in(
+fn replacement(
     registry: &Registry,
     prefix: &[u8],
     name: Option<&[u8]>,
     can_be_loaded: bool,
-) -> bool {
-    let package = name.map(
-        |name| match bun_core::strings::last_index_of_char(name, b'@') {
-            Some(at) if at > 0 => &name[..at],
-            _ => name,
-        },
-    );
+) -> Replacement {
     // ESLint keeps its own rules in a plugin named `@`.
-    let answers = registry.replaces_plugin(prefix) || !can_be_loaded;
-    prefix == b"@" || answers && Plugin::replaces_package(prefix, package)
+    if prefix == b"@" {
+        return Replacement::BuiltIn;
+    }
+    if !registry.replaces_plugin(prefix) && can_be_loaded {
+        return Replacement::NotBuiltIn;
+    }
+    Plugin::replaces_package(prefix, name.map(|it| split_version(it).0))
+}
+
+/// `<package>@<version>`, a plugin's own name, as its two parts.
+pub(super) fn split_version(name: &[u8]) -> (&[u8], Option<&[u8]>) {
+    match bun_core::strings::last_index_of_char(name, b'@') {
+        Some(at) if at > 0 => (&name[..at], Some(&name[at + 1..])),
+        _ => (name, None),
+    }
 }
 
 /// A plugin's name: the name it declares, with its version, or else the package that exports it, if it was found in a
@@ -101,7 +128,7 @@ fn plugin_display_name<'j>(name: &'j Json, located: Option<&'j Json>) -> Option<
     own.or_else(|| module().map(package_of))
 }
 
-/// Adds the names of the plugins in `json` that aren't [built in](is_built_in). `json` is a config file's export or
+/// Adds the names of the plugins in `json` that aren't [built in](replacement). `json` is a config file's export or
 /// part of it. An object can configure rules of a plugin that a later object registers.
 fn add_foreign_prefixes(registry: &Registry, json: &Json, into: &mut Vec<Box<[u8]>>) {
     if !bun_core::StackCheck::init().is_safe_to_recurse() {
@@ -117,12 +144,9 @@ fn add_foreign_prefixes(registry: &Registry, json: &Json, into: &mut Vec<Box<[u8
     let located = json.get(b"$jsPlugins");
     for (prefix, name) in plugins.unwrap_or_default() {
         let located = located.and_then(|it| it.get(prefix));
-        if !is_built_in(
-            registry,
-            prefix,
-            plugin_display_name(name, located).as_deref(),
-            located.is_some(),
-        ) && !into.iter().any(|it| **it == prefix[..])
+        let name = plugin_display_name(name, located);
+        if replacement(registry, prefix, name.as_deref(), located.is_some()) != Replacement::BuiltIn
+            && !into.iter().any(|it| **it == prefix[..])
         {
             into.push(prefix[..].into());
         }
@@ -364,11 +388,9 @@ impl Reader<'_> {
     /// Adds advice if the built-in rules that replace the plugin registered as `prefix` follow a later version than the
     /// installed one. `name` is the plugin's own name: `<package>@<version>`.
     pub(super) fn advise_about_version(&mut self, prefix: &[u8], name: &[u8]) {
-        let Some(at) = bun_core::strings::last_index_of_char(name, b'@').filter(|at| *at > 0)
-        else {
+        let (package, Some(installed)) = split_version(name) else {
             return;
         };
-        let (package, installed) = (&name[..at], &name[at + 1..]);
         let Some(ours) = Plugin::from_prefix(prefix).and_then(Plugin::follows) else {
             return;
         };
@@ -655,6 +677,8 @@ impl Reader<'_> {
             object.error = Some([&config_name(json)[..], &message].concat());
             return Ok(object);
         }
+        let others = json.get(b"$otherPlugins");
+        let mut other_packages = Vec::new();
         for (prefix, name) in json
             .get(b"plugins")
             .and_then(Json::as_object)
@@ -663,19 +687,22 @@ impl Reader<'_> {
             let located = json.get(b"$jsPlugins").and_then(|it| it.get(prefix));
             let can_be_loaded =
                 located.is_some() || self.js_locations.iter().any(|it| *it.0 == prefix[..]);
-            match is_built_in(
-                self.registry,
-                prefix,
-                plugin_display_name(name, located).as_deref(),
-                can_be_loaded,
-            ) {
-                true => {
+            let own_name = plugin_display_name(name, located);
+            match replacement(self.registry, prefix, own_name.as_deref(), can_be_loaded) {
+                Replacement::BuiltIn => {
                     object.plugins.push(prefix[..].into());
                     if let Some(name) = name.as_str() {
                         self.advise_about_version(prefix, name);
                     }
                 }
-                false => object.foreign_plugins.push(prefix[..].into()),
+                Replacement::OtherPackage(instead_of) => {
+                    object.foreign_plugins.push(prefix[..].into());
+                    // One without rules isn't loaded.
+                    if others.is_none_or(|it| it.get(prefix).is_none()) {
+                        other_packages.push((&prefix[..], located, name.as_str(), instead_of));
+                    }
+                }
+                Replacement::NotBuiltIn => object.foreign_plugins.push(prefix[..].into()),
             }
             if prefix != b"@" {
                 object.printed_plugins.push(match name.as_str() {
@@ -685,7 +712,7 @@ impl Reader<'_> {
             }
         }
         let modules_of = |prefix: &[u8]| json.get(b"$pluginModules")?.get(prefix);
-        let others = json.get(b"$otherPlugins").and_then(Json::as_object);
+        let others = others.and_then(Json::as_object);
         for (prefix, location) in others.unwrap_or_default() {
             self.reject_duplicate_plugin(prefix, location, modules_of(prefix))?;
         }
@@ -706,6 +733,22 @@ impl Reader<'_> {
             if known.is_none() {
                 self.js_locations
                     .push((prefix[..].into(), location.clone()));
+            }
+        }
+        // The plugins of an `.eslintrc` file have no `$jsPlugins`: `js_locations` has them already.
+        for (prefix, located, name, instead_of) in other_packages {
+            let twin = located.and_then(|it| it.get(b"twin"));
+            let is_same_plugin =
+                |it: &(Box<[u8]>, Json)| *it.0 == *prefix && it.1.get(b"twin") == twin;
+            let Some(location) = self.js_locations.iter().position(is_same_plugin) else {
+                continue;
+            };
+            if !(self.other_packages.iter()).any(|it| it.location == location as u32) {
+                self.other_packages.push(OtherPackage {
+                    location: location as u32,
+                    name: name.map(Box::from),
+                    instead_of,
+                });
             }
         }
         if let Some(rules) = json.get(b"rules") {
@@ -960,6 +1003,7 @@ impl Config {
             named: 0,
             has_unknown_resolver: has_unknown_resolver(json),
             plugins_handing_back: Vec::new(),
+            other_packages: Vec::new(),
         };
         reader.add_named(named);
         add_foreign_prefixes(registry, json, &mut reader.foreign_prefixes);
@@ -1120,6 +1164,7 @@ impl Reader<'_> {
             js_plugin_location_indices: self.js_plugin_location_indices,
             has_twins: (self.js_locations.iter()).any(|it| it.1.get(b"twin").is_some()),
             js_locations: self.js_locations,
+            other_packages: self.other_packages,
             cache: Default::default(),
         }
     }

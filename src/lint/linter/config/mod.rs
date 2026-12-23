@@ -85,7 +85,7 @@ use bun_glob::Candidate;
 use bun_sort::SortByNumber;
 use cache::Cache;
 pub use eslintrc::{Eslint8, LegacyFailure, LegacyFile, LegacyKind, LegacyOptions, LoadLegacy};
-pub use flat::{ConfigError, LoadLocatedPlugin, NamedPlugin};
+pub use flat::{ConfigError, LoadLocatedPlugin, NamedPlugin, OtherPackage};
 use ignore_lines::IgnoreLines;
 use merge::RuleSetting;
 pub(crate) use merge::Written;
@@ -716,6 +716,8 @@ pub struct Config {
     js_plugin_location_indices: Vec<u32>,
     /// `$jsPlugins`: each prefix with its plugin's location.
     js_locations: Vec<(Box<[u8]>, Json)>,
+    /// [`Config::other_package`]
+    other_packages: Vec<OtherPackage>,
     /// Objects for different files register different plugins under the same name.
     has_twins: bool,
     heads: Heads,
@@ -1080,6 +1082,16 @@ impl Config {
         }
         found.retain(|it| it.built_in > 0);
         found
+    }
+
+    /// Tells if a flat config registers `plugin`, which has an enabled rule, under a built-in plugin's usual prefix
+    /// although it's another package.
+    pub fn other_package(&self, plugin: &Arc<js_plugin::Plugin>) -> Option<&OtherPackage> {
+        let mut plugins = self.js_plugins.iter();
+        let at = plugins.position(|it| Arc::ptr_eq(it, plugin))?;
+        let location = *self.js_plugin_location_indices.get(at)?;
+        let mut others = self.other_packages.iter();
+        others.find(|it| it.location == location)
     }
 
     /// The rules that are configured as something other than `"off"` and that Bun doesn't have. They're skipped.

@@ -3017,7 +3017,7 @@ fn for_each_property(
     })
 }
 
-fn has_index(global: &JSGlobalObject, value: JSValue, index: u32) -> JsResult<bool> {
+pub(crate) fn has_index(global: &JSGlobalObject, value: JSValue, index: u32) -> JsResult<bool> {
     unsafe extern "C" {
         safe fn SnapshotFormat__hasIndex(global: &JSGlobalObject, value: JSValue, index: u32) -> bool;
     }

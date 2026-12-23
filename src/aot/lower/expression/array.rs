@@ -97,6 +97,24 @@ pub(super) fn lower_array_literal(
     lowering.lower_elements(contents, &[], &elements, hir[literal].pos)
 }
 
+pub(super) fn lower_decimal_literal(
+    lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
+    literal: ExprId,
+    text: Atom,
+    is_negative: bool,
+) -> ValueId {
+    let text = match is_negative {
+        true => {
+            let signed = [b"-", lowering.file.queries.atom_bytes(text)].concat();
+            lowering.file.intern_bytes(&signed)
+        }
+        false => lowering.file.intern_atom(text),
+    };
+    let text = lowering.builder.string(text);
+    lowering.set_position(lowering.file.hir[literal].pos);
+    lowering.emit_builtin_call(BuiltinId::LinkTimeConstantDecimalLiteral, &[text])
+}
+
 pub(super) fn lower_regexp_literal(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     literal: ExprId,

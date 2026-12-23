@@ -46,7 +46,7 @@ pub(super) fn can_have_equal_tokens<'a>(a: Expr<'a>, b: Expr<'a>) -> bool {
             || a.member_name().map(Ident::name) != b.member_name().map(Ident::name)
             || a.binary_op() != b.binary_op()
             || a.unary_op() != b.unary_op()
-            || a.tag() == ExprTag::Regex && a.text() != b.text()
+            || matches!(a.tag(), ExprTag::Regex | ExprTag::Decimal) && a.text() != b.text()
         {
             return false;
         }
@@ -101,6 +101,9 @@ fn hash(e: Expr<'_>) -> u64 {
     while let Some(e) = pending.pop() {
         (e.tag() as u8, e.binary_op().map(|it| it as u8), e.as_number().map(f64::to_bits)).hash(&mut hasher);
         (e.as_ident(), e.as_string(), e.member_name().map(Ident::name)).hash(&mut hasher);
+        if e.tag() == ExprTag::Decimal {
+            e.text().hash(&mut hasher);
+        }
         if is_commutative {
             break;
         }

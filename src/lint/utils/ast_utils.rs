@@ -684,8 +684,19 @@ pub fn is_literal(e: Expr<'_>) -> bool {
             | ExprTag::Number
             | ExprTag::String
             | ExprTag::BigInt
+            | ExprTag::Decimal
             | ExprTag::Regex
     )
+}
+
+/// `1.5m`, behind any number of `-`.
+pub fn is_decimal_literal(mut e: Expr<'_>) -> bool {
+    while e.unary_op() == Some(UnOp::Minus)
+        && let Some(operand) = e.operand()
+    {
+        e = operand.skip_type_wrappers();
+    }
+    e.tag() == ExprTag::Decimal
 }
 
 /// `node.type === "MemberExpression"`: an `ExprKind::Dot` or an `ExprKind::Index`, but not the `a.b` in `<a.b />`,
@@ -1004,7 +1015,8 @@ pub fn equal_literal_value<'a>(left: Expr<'a>, right: Expr<'a>) -> bool {
         (ExprKind::BigInt(_), ExprKind::BigInt(_)) => {
             get_bigint_text(left) == get_bigint_text(right)
         }
-        (ExprKind::String(l), ExprKind::String(r)) => l == r,
+        (ExprKind::String(l), ExprKind::String(r))
+        | (ExprKind::Decimal(l), ExprKind::Decimal(r)) => l == r,
         (ExprKind::Number(l), ExprKind::Number(r)) => l == r,
         (ExprKind::True, ExprKind::True)
         | (ExprKind::False, ExprKind::False)
@@ -1065,7 +1077,7 @@ pub fn is_same_reference<'a>(a: Expr<'a>, b: Expr<'a>, disable_static_computed_k
 pub fn get_boolean_value(e: Expr<'_>) -> Option<bool> {
     Some(match e.kind() {
         ExprKind::Null | ExprKind::False => false,
-        ExprKind::True | ExprKind::Regex(_) => true,
+        ExprKind::True | ExprKind::Regex(_) | ExprKind::Decimal(_) => true,
         ExprKind::String(value) => !value.bytes().is_empty(),
         ExprKind::Number(value) => value != 0.0 && !value.is_nan(),
         ExprKind::BigInt(_) => {

@@ -1,7 +1,7 @@
 use bun_lint::prelude::*;
 use bun_lint::utils::ast_utils::{
-    Constants, is_constant, is_constant_in, is_ecmascript_global, is_global_reference, is_literal,
-    is_reference_to_global_variable,
+    Constants, is_constant, is_constant_in, is_decimal_literal, is_ecmascript_global, is_global_reference,
+    is_literal, is_reference_to_global_variable,
 };
 use bun_lint::utils::eslint_utils::get_static_value;
 use smallvec::SmallVec;
@@ -226,7 +226,6 @@ fn is_always_new(e: Expr<'_>) -> bool {
             | ExprTag::Dot
             | ExprTag::Index
             | ExprTag::Call
-            | ExprTag::Unary
             | ExprTag::String
             | ExprTag::Number
             | ExprTag::Null
@@ -241,6 +240,7 @@ fn is_always_new(e: Expr<'_>) -> bool {
     while let Some(e) = open.pop() {
         match e.kind() {
             ExprKind::Object(_) | ExprKind::Array(_) | ExprKind::Fn(_) | ExprKind::Class(_) | ExprKind::Regex(_) => {}
+            _ if is_decimal_literal(e) => {}
             // A constructor that isn't built in could return a sentinel object.
             ExprKind::New(call) => {
                 let callee = call.callee();
@@ -394,7 +394,7 @@ fn may_be_always_new(e: Expr<'_>) -> bool {
             | ExprTag::Null
             | ExprTag::True
             | ExprTag::False
-    )
+    ) || is_decimal_literal(e)
 }
 
 /// Same for [`is_static_literal`].

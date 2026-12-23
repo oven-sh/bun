@@ -13,6 +13,7 @@ mod state;
 use crate::{Diagnostic, Report, Request, global, host, sort_and_deduplicate_with};
 use affected::{Need, affected_files, needs};
 use ahead::declarations_to_infer;
+use bun_core::decimal_options::DecimalOptions;
 use bun_core::strings::contains_char;
 use bun_paths::Path;
 use bun_sema::check::Encounter;
@@ -213,6 +214,7 @@ pub(crate) fn check(context: &Context<'_>, project: Project) -> Report {
                 request.threads,
                 host.case_sensitivity() == CaseSensitivity::Sensitive,
             ),
+            DecimalOptions::of_process().has_literals(),
             (
                 options.is_build,
                 options.is_only_checked,

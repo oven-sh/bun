@@ -5861,6 +5861,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             | js_ast::ExprData::EBigInt(_)
             | js_ast::ExprData::EString(_)
             | js_ast::ExprData::ERegExp(_)
+            | js_ast::ExprData::EDecimal(_)
             | js_ast::ExprData::EFunction(_)
             | js_ast::ExprData::EArrow(_)
             | js_ast::ExprData::EImportMeta(_) => return true,
@@ -6019,7 +6020,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 js_ast::op::Code::UnNeg => {
-                    return matches!(ex.value.data, js_ast::ExprData::EBigInt(_));
+                    return matches!(ex.value.data, js_ast::ExprData::EBigInt(_))
+                        || (ex.flags).contains(E::UnaryFlags::IS_SIGN_OF_DECIMAL_LITERAL);
                 }
 
                 // The "typeof" operator doesn't do any type conversions so it can be removed

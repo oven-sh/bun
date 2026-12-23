@@ -19,6 +19,16 @@ const either = (d: Difference, line: RegExp) => line.test(d.ours) || line.test(d
 export const KNOWN: Known[] = [
   ends(
     "bodies",
+    "whether Bun decodes UTF-16 in a clone depends on what else has its bytes",
+    d => /^(text|json) /.test(d.theirs) && /ÿþ.*^>clone/ms.test(d.before),
+  ),
+  ends(
+    "bodies",
+    "as in the standard, a slice with a part of the mark of UTF-8 has a bad character",
+    d => /^(text|json) /.test(d.theirs) && /(\ufeff|ï»¿).*^>(text|json).*^>slice/ms.test(d.before),
+  ),
+  ends(
+    "bodies",
     "a long body comes in one chunk",
     d => d.ours === 'drain [[],Buffer""]' && /…\d{5}.*^>reader/ms.test(d.before),
   ),

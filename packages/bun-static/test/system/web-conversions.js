@@ -42,3 +42,17 @@ log(attempt(() => new Response(Bun.file("/").stream()).clone()));
 
 TextDecoder.prototype.decode = () => "replaced";
 log(await Array.fromAsync(new Blob(["a"]).stream().pipeThrough(new TextDecoderStream())));
+
+// A WebSocket normalizes the values of its headers again, and fetch does not.
+{
+  const heads = [];
+  const data = (socket, bytes) => (heads.push(/x-a:.*/.exec(bytes)?.[0]), socket.end());
+  using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data } });
+  const [url, headers] = [`http://127.0.0.1:${server.port}`, new Headers({ "x-a": "1" })];
+  headers.append("x-a", "");
+  for (const options of [{ headers }, { proxy: { url, headers } }]) {
+    await new Promise(resolve => (new WebSocket(url, options).onclose = resolve));
+    await fetch(url, options).catch(() => {});
+  }
+  log(heads);
+}

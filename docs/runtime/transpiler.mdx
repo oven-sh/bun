@@ -198,6 +198,9 @@ interface TranspilerOptions {
   // Specify a tsconfig.json file as stringified JSON or an object
   // Use this to set a custom JSX factory, fragment, or import source
   // For example, if you want to use Preact instead of React. Or if you want to use Emotion.
+  // With "rewriteRelativeImportExtensions": true, .transform() and .transformSync() print a
+  // relative import of a .ts or .tsx file as .js. .scan() and .scanImports() report it as written.
+  // replMode and deadCodeElimination: false keep every import as written.
   tsconfig?: string | TSConfig,
 
   // Replace imports with macros

@@ -196,6 +196,7 @@ pub struct TSConfigJSON {
     pub experimental_decorators: Option<bool>,
     /// `None` = unset (keeps native [[Define]] class-field semantics).
     pub use_define_for_class_fields: Option<bool>,
+    pub rewrite_relative_import_extensions: Option<bool>,
     pub(crate) has_compiler_options: bool,
 }
 
@@ -220,6 +221,7 @@ impl Default for TSConfigJSON {
             emit_decorator_metadata: None,
             experimental_decorators: None,
             use_define_for_class_fields: None,
+            rewrite_relative_import_extensions: None,
             has_compiler_options: false,
         }
     }
@@ -240,6 +242,7 @@ impl PartialEq for TSConfigJSON {
             emit_decorator_metadata,
             experimental_decorators,
             use_define_for_class_fields,
+            rewrite_relative_import_extensions,
             has_compiler_options,
         } = self;
         *abs_path == other.abs_path
@@ -255,6 +258,7 @@ impl PartialEq for TSConfigJSON {
             && *emit_decorator_metadata == other.emit_decorator_metadata
             && *experimental_decorators == other.experimental_decorators
             && *use_define_for_class_fields == other.use_define_for_class_fields
+            && *rewrite_relative_import_extensions == other.rewrite_relative_import_extensions
             && *has_compiler_options == other.has_compiler_options
     }
 }
@@ -370,6 +374,7 @@ impl TSConfigJSON {
             emit_decorator_metadata: Some(self.emit_decorator_metadata == Some(true)),
             experimental_decorators: self.experimental_decorators,
             use_define_for_class_fields: self.use_define_for_class_fields,
+            rewrite_relative_import_extensions: self.rewrite_relative_import_extensions,
         }
     }
 
@@ -547,6 +552,7 @@ impl TSConfigJSON {
             let mut emit_decorator_metadata_v: Option<&bun_ast::E::JsonValue> = None;
             let mut experimental_decorators_v: Option<&bun_ast::E::JsonValue> = None;
             let mut use_define_for_class_fields_v: Option<&bun_ast::E::JsonValue> = None;
+            let mut rewrite_relative_import_extensions_v: Option<&bun_ast::E::JsonValue> = None;
             let mut jsx_factory_v: Option<(&bun_ast::E::JsonValue, bun_ast::Loc)> = None;
             let mut jsx_fragment_factory_v: Option<(&bun_ast::E::JsonValue, bun_ast::Loc)> = None;
             let mut jsx_v: Option<&bun_ast::E::JsonValue> = None;
@@ -569,6 +575,11 @@ impl TSConfigJSON {
                         }
                         b"useDefineForClassFields" if use_define_for_class_fields_v.is_none() => {
                             use_define_for_class_fields_v = Some(value)
+                        }
+                        b"rewriteRelativeImportExtensions"
+                            if rewrite_relative_import_extensions_v.is_none() =>
+                        {
+                            rewrite_relative_import_extensions_v = Some(value)
                         }
                         b"jsxFactory" if jsx_factory_v.is_none() => {
                             jsx_factory_v = Some((value, loc))
@@ -614,6 +625,12 @@ impl TSConfigJSON {
             // Parse "useDefineForClassFields"
             if let Some(&bun_ast::E::JsonValue::Boolean(val)) = use_define_for_class_fields_v {
                 result.use_define_for_class_fields = Some(val);
+            }
+
+            // Parse "rewriteRelativeImportExtensions"
+            if let Some(&bun_ast::E::JsonValue::Boolean(val)) = rewrite_relative_import_extensions_v
+            {
+                result.rewrite_relative_import_extensions = Some(val);
             }
 
             // Parse "jsxFactory"
@@ -965,7 +982,7 @@ mod tests {
 
     #[test]
     fn each_field_tells_two_configs_apart() {
-        let changes: [fn(&mut TSConfigJSON); 13] = [
+        let changes: [fn(&mut TSConfigJSON); 14] = [
             |it| it.abs_path = Box::from(*b"a"),
             |it| it.base_url = Box::from(*b"a"),
             |it| it.base_url_for_paths = Box::from(*b"a"),
@@ -978,6 +995,7 @@ mod tests {
             |it| it.emit_decorator_metadata = Some(true),
             |it| it.experimental_decorators = Some(true),
             |it| it.use_define_for_class_fields = Some(true),
+            |it| it.rewrite_relative_import_extensions = Some(true),
             |it| it.has_compiler_options = true,
         ];
         for change in changes {

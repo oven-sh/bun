@@ -1544,6 +1544,183 @@ describe.concurrent("--no-bundle with --outdir", () => {
   });
 });
 
+// https://github.com/oven-sh/bun/issues/51165
+describe.concurrent("--no-bundle with rewriteRelativeImportExtensions in tsconfig.json", () => {
+  const tsconfig = (compilerOptions: object, rest: object = {}) => JSON.stringify({ compilerOptions, ...rest });
+  const on = tsconfig({ rewriteRelativeImportExtensions: true });
+  const off = tsconfig({ rewriteRelativeImportExtensions: false });
+
+  async function run(cwd: string, ...args: string[]) {
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...args], env: bunEnv, cwd, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    return stdout;
+  }
+
+  test("rewrites a relative .ts or .tsx specifier of import, export from and import()", async () => {
+    const source = `
+      import a from "./a.ts";
+      import * as b from "../b.tsx";
+      import "./c.ts";
+      export * from "./d.ts";
+      export * as e from "./e.d/e.ts";
+      export { f } from "./f.test.tsx";
+      export const g = import("./g.ts");
+      export const h = import(\`./h.ts\`);
+      import i from "./i.d.ts";
+      import j from "./j.d.css.ts";
+      import k from "./k.mts";
+      import l from "./l.cts";
+      import m from "./m.ts?raw";
+      import n from "./n.js";
+      import o from "o/o.ts";
+      import p from "/p.ts";
+      export const q = require("./q.ts");
+      export const r = import(name + ".ts");
+      import s = require("./s.ts");
+      export import t = require("./t.ts");
+      export const u = import("./u.ts", { with: f() });
+      console.log(a, b, i, j, k, l, m, n, o, p, s);
+    `;
+    using dir = tempDir("no-bundle-rewrite-forms", { "tsconfig.json": on, "src/index.ts": source });
+    const stdout = await run(String(dir), "build", "--no-bundle", "--target=bun", "src/index.ts");
+    expect(stdout.match(/"[^"]+"/g)).toEqual(
+      ["./a.js", "../b.js", "./c.js", "./d.js", "./e.d/e.js", "./f.test.js", "./g.js", "./h.js"]
+        .concat(["./i.d.ts", "./j.d.css.ts", "./k.mts", "./l.cts", "./m.ts?raw", "./n.js", "o/o.ts", "/p.ts"])
+        .concat(["./q.ts", ".ts", "./s.ts", "./t.ts", "./u.ts"])
+        .map(specifier => JSON.stringify(specifier)),
+    );
+  });
+
+  test("the output imports what was built beside it", async () => {
+    using dir = tempDir("no-bundle-rewrite-runs", {
+      "tsconfig.json": on,
+      "src/a.ts": `export const x: number = 1;`,
+      "src/index.ts": `export * from "./a.ts";`,
+      "src/nested/main.tsx": `import { x } from "../index.ts"; console.log(x);`,
+    });
+    const files = ["src/index.ts", "src/a.ts", "src/nested/main.tsx"];
+    await run(String(dir), "build", "--no-bundle", "--outdir=dist", "--root=src", "--target=node", ...files);
+    expect(fs.readFileSync(join(String(dir), "dist/index.js"), "utf8")).toBe(`export * from "./a.js";\n`);
+    expect(await run(String(dir), "dist/nested/main.js")).toBe("1\n");
+    // The file that is run or bundled is the one the specifier names.
+    expect(await run(String(dir), "src/nested/main.tsx")).toBe("1\n");
+    await run(String(dir), "build", "--outfile=bundle.js", "src/nested/main.tsx");
+    expect(await run(String(dir), "bundle.js")).toBe("1\n");
+  });
+
+  const inherits = { extends: "./base.json" };
+  test.each([
+    ["is true", { "tsconfig.json": on }, [], "./b.js"],
+    ["is false", { "tsconfig.json": off }, [], "./b.ts"],
+    ["is not a boolean", { "tsconfig.json": tsconfig({ rewriteRelativeImportExtensions: "true" }) }, [], "./b.ts"],
+    ["is left out", { "tsconfig.json": tsconfig({}) }, [], "./b.ts"],
+    ["is inherited", { "tsconfig.json": tsconfig({}, inherits), "base.json": on }, [], "./b.js"],
+    [
+      "is false over true",
+      { "tsconfig.json": JSON.stringify({ ...JSON.parse(off), ...inherits }), "base.json": on },
+      [],
+      "./b.ts",
+    ],
+    [
+      "is in --tsconfig-override",
+      { "tsconfig.json": off, "other.json": on },
+      ["--tsconfig-override=other.json"],
+      "./b.js",
+    ],
+    ["is in jsconfig.json", { "jsconfig.json": on }, [], "./b.js"],
+  ])("applies when it %s", async (_, configs, flags, specifier) => {
+    using dir = tempDir("no-bundle-rewrite-option", { ...configs, "a.ts": `export * from "./b.ts";` });
+    const stdout = await run(String(dir), "build", "--no-bundle", ...flags, "a.ts");
+    expect(stdout).toBe(`export * from "${specifier}";\n`);
+  });
+
+  test("the JavaScript and the declarations of --dts name the same file", async () => {
+    using dir = tempDir("no-bundle-rewrite-dts", {
+      "tsconfig.json": tsconfig({
+        allowImportingTsExtensions: true,
+        declaration: true,
+        module: "NodeNext",
+        rewriteRelativeImportExtensions: true,
+        target: "ES2022",
+      }),
+      "src/a.ts": `export const x = 1;\n`,
+      "src/index.ts": `export * from "./a.ts";\n`,
+    });
+    const args = "src/index.ts src/a.ts --no-bundle --dts --outdir dist --root src --target=node";
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", ...args.split(" ")],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    const output = (file: string) => fs.readFileSync(join(String(dir), "dist", file), "utf8");
+    expect({ js: output("index.js"), dts: output("index.d.ts"), stderr: stderr.replace(/^warn: .*\n/gm, "") }).toEqual({
+      js: `export * from "./a.js";\n`,
+      dts: `export * from "./a.js";\n`,
+      stderr: "",
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  // The decorators of a linked source folder can be those of the project that links to it. Nothing else is.
+  test.each([
+    [
+      "the option of the link, with no tsconfig.json of its own",
+      undefined,
+      { rewriteRelativeImportExtensions: true },
+      "./b.js",
+      false,
+    ],
+    [
+      "its own option, not that of the link",
+      {},
+      { rewriteRelativeImportExtensions: true, experimentalDecorators: true },
+      "./b.ts",
+      true,
+    ],
+    [
+      "its own option with the decorators of the link",
+      { rewriteRelativeImportExtensions: true },
+      { experimentalDecorators: true },
+      "./b.js",
+      true,
+    ],
+  ])("a file behind a symlink has %s", async (_, own, ofLink, specifier, legacyDecorators) => {
+    using dir = tempDir("no-bundle-rewrite-symlink", {
+      ...(own && { "lib/tsconfig.json": tsconfig(own) }),
+      "app/tsconfig.json": tsconfig(ofLink),
+      "lib/src/a.ts": `export * from "./b.ts"; const d = (...a) => {}; export class M { @d save() {} }`,
+    });
+    fs.symlinkSync(join(String(dir), "lib/src"), join(String(dir), "app/link"), "junction");
+    const stdout = await run(String(dir), "build", "--no-bundle", "app/link/a.ts");
+    expect([stdout.split("\n")[0], stdout.includes("__legacyDecorateClassTS")]).toEqual([
+      `export * from "${specifier}";`,
+      legacyDecorators,
+    ]);
+  });
+
+  test("a bundle keeps an external import as written", async () => {
+    using dir = tempDir("no-bundle-rewrite-bundle", { "tsconfig.json": on, "a.ts": `export * from "./b.ts";` });
+    const stdout = await run(String(dir), "build", "--external=./b.ts", "a.ts");
+    expect(stdout).toContain(`export * from "./b.ts";`);
+  });
+
+  test("each file has the option of its own tsconfig.json", async () => {
+    using dir = tempDir("no-bundle-rewrite-each", {
+      "on/tsconfig.json": on,
+      "on/a.ts": `export * from "./b.ts";`,
+      "off/tsconfig.json": off,
+      "off/a.ts": `export * from "./b.ts";`,
+    });
+    await run(String(dir), "build", "--no-bundle", "--outdir=out", "on/a.ts", "off/a.ts");
+    const output = (file: string) => fs.readFileSync(join(String(dir), "out", file), "utf8");
+    expect([output("on/a.js"), output("off/a.js")]).toEqual([`export * from "./b.js";\n`, `export * from "./b.ts";\n`]);
+  });
+});
+
 test.concurrent("bun build names every input that maps to a shared output path", async () => {
   using dir = tempDir("bundle-outdir-collision", {
     "a.ts": `export const a = 1;\n`,

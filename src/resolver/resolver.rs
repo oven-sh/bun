@@ -1914,14 +1914,15 @@ impl<'a> Resolver<'a> {
                     && let Some(of_link) = self.enclosing_tsconfig_json(found_in)
                     && of_link.experimental_decorators == Some(true)
                 {
-                    let mut settings = of_link.settings();
+                    let of_link = of_link.settings();
+                    let settings = &mut result.ts_config;
+                    settings.experimental_decorators = of_link.experimental_decorators;
                     settings.emit_decorator_metadata = tsconfig
                         .emit_decorator_metadata
-                        .or(settings.emit_decorator_metadata);
+                        .or(of_link.emit_decorator_metadata);
                     settings.use_define_for_class_fields = tsconfig
                         .use_define_for_class_fields
-                        .or(settings.use_define_for_class_fields);
-                    result.ts_config = settings;
+                        .or(of_link.use_define_for_class_fields);
                 }
             }
         }
@@ -5791,6 +5792,9 @@ impl<'a> Resolver<'a> {
                 }
                 if let Some(v) = parent_config.use_define_for_class_fields {
                     mc.use_define_for_class_fields = Some(v);
+                }
+                if let Some(v) = parent_config.rewrite_relative_import_extensions {
+                    mc.rewrite_relative_import_extensions = Some(v);
                 }
                 if !parent_config.base_url.is_empty() {
                     mc.base_url = core::mem::take(&mut parent_config.base_url);

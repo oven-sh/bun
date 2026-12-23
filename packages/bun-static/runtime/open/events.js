@@ -91,19 +91,22 @@ function moveListeners(target, real, usual, count = 0) {
   [target.$$listeners, target.$$hasMovedHandlers] = [[], !!usual];
   for (const entry of entries)
     if (!entry.follows) ((entry.id = count++), moveHandler(target, entry) || moveEntry(target, entry));
-    else if (!followInEngine(target, entry.callback)) target.$$listeners.push(entry);
+    else if (!addAbortAlgorithm(target, entry.callback)) target.$$listeners.push(entry);
 }
 function moveEntry(target, entry) {
   const { type, callback, capture, once, passive, resists, signal } = entry;
   const options = { capture, once, passive, signal: undefined, $kResistStopPropagation: resists };
   // Otherwise it is about to remove the listener.
-  if (signal && !(isStaticSignal(signal) ? signal.$$aborted : inEngine("get", AbortSignal.prototype, "aborted", signal)))
+  if (
+    signal &&
+    !(isStaticSignal(signal) ? signal.$$aborted : inEngine("get", AbortSignal.prototype, "aborted", signal))
+  )
     (signal.$$onAbort.delete(entry), listenersChanged(signal), (options.signal = realOf(signal)));
   forward(EventTarget.prototype.addEventListener, target.$$real, type, callback, options);
 }
 const moveHandler = (target, entry) => false;
-const followInEngine = (signal, f) => false;
-const unfollowInEngine = (signal, f) => false;
+const addAbortAlgorithm = (signal, f) => false;
+const removeAbortAlgorithm = (signal, f) => false;
 function makeRealTarget() {
   moveListeners(this, engine("new", EventTarget));
 }
@@ -145,7 +148,8 @@ function listenersFor(listeners, type, captures) {
   let found;
   for (let n = 0; n < listeners.length; n++) {
     const entry = listeners[n];
-    if (entry.capture === captures && entry.type === type && !entry.follows) found ? $push(found, entry) : (found = [entry]);
+    if (entry.capture === captures && entry.type === type && !entry.follows)
+      found ? $push(found, entry) : (found = [entry]);
   }
   return found;
 }
@@ -226,7 +230,7 @@ provideClass(
         !$is(callback, "object") ||
         !(signal === undefined || isStaticSignal(signal))
       ) {
-        if (options?.$kFollows && followInEngine(this, callback)) return;
+        if (options?.$kFollows && addAbortAlgorithm(this, callback)) return;
         if (arguments.length < 2) return forward(EventTarget.prototype.addEventListener, this);
         return $unsupported("these arguments");
       }
@@ -252,7 +256,7 @@ provideClass(
       if (entry) removeEntry(this, entry);
       else if (arguments.length < 2) return forward(EventTarget.prototype.removeEventListener, this);
       else if (!isStaticTarget(this) || typeof type !== "string" || !(callback == null || $is(callback, "object")))
-        return unfollowInEngine(this, callback) ? undefined : $unsupported("these arguments");
+        return removeAbortAlgorithm(this, callback) ? undefined : $unsupported("these arguments");
     },
     dispatchEvent(event) {
       if (isStaticTarget(this) && stateOfEvent(event)?.currentTarget === null) {

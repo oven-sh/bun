@@ -417,11 +417,7 @@ function awaitEngine() {
   "use shared";
   for (;;) {
     beforeSwitch();
-    $c_host_switch(
-      jobs.length - announcedJobs,
-      ticks.length - announcedTicks,
-      +(rejections.length > 0),
-    );
+    $c_host_switch(jobs.length - announcedJobs, ticks.length - announcedTicks, +(rejections.length > 0));
     announcedJobs = jobs.length;
     announcedTicks = ticks.length;
     const request = takeInteger();

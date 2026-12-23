@@ -2329,7 +2329,11 @@ impl JSValue {
         host_fn::from_js_host_call(global, || Bun__StaticTier__likenessOf(global, self))
     }
     /// For an object of the static tier that is being cloned: a function that gives its members, or `undefined` if its likeness will do.
-    pub(crate) fn static_tier_reader(self, global: &JSGlobalObject, epoch: u32) -> JsResult<JSValue> {
+    pub(crate) fn static_tier_reader(
+        self,
+        global: &JSGlobalObject,
+        epoch: u32,
+    ) -> JsResult<JSValue> {
         unsafe extern "C" {
             safe fn Bun__StaticTier__readerOf(wrapper: JSValue, epoch: u32) -> JSValue;
         }

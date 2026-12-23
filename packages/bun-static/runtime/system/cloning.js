@@ -16,8 +16,7 @@ const read = (C, key, o) => Reflect.get(C.prototype, key, o);
 /** What node:worker_threads has marked. */
 let uncloneable;
 $provide("node:worker_threads.markAsUncloneable", function markAsUncloneable(x) {
-  if ($isObject(x) && !types.isAnyArrayBuffer(x) && !ArrayBuffer.isView(x))
-    (uncloneable ??= new WeakSet()).add(x);
+  if ($isObject(x) && !types.isAnyArrayBuffer(x) && !ArrayBuffer.isView(x)) (uncloneable ??= new WeakSet()).add(x);
   $inEngine("node:worker_threads.markAsUncloneable")(x);
 });
 

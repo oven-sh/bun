@@ -1678,7 +1678,13 @@ function bridge(roots, units, open) {
     }
     /** As "enterWith" would make it from the other one. */
     function frameFor(context, other, masked) {
-      const frame = { __proto__: null, storage: STORAGE, value: context, prev: other, masked: masked && Array.from(masked) };
+      const frame = {
+        __proto__: null,
+        storage: STORAGE,
+        value: context,
+        prev: other,
+        masked: masked && Array.from(masked),
+      };
       for (let last = frame, own; (own = ownFrameIn(last.prev)); last.prev = own.prev)
         for (; last.prev !== own; last = last.prev) last.prev = { __proto__: null, ...last.prev };
       return frame;

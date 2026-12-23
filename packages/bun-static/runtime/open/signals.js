@@ -86,14 +86,14 @@ function announceAbort(signal, some) {
 /** Dispatches a new event as a trusted one. */
 const fireEvent = (target, event, some) => void ((event.$$event.isTrusted = true), dispatch(target, event, some));
 /** Returns false if that is no signal, or an aborted one. */
-function followInEngine(signal, f) {
+function addAbortAlgorithm(signal, f) {
   "use shared";
   if (signal.$$algorithms?.has(f)) return true;
   const id = engine("addAbortAlgorithm", signal.$$real ?? signal, f);
   if (id) (signal.$$algorithms ??= $any(new Map())).set(f, id);
   return !!id;
 }
-function unfollowInEngine(signal, f) {
+function removeAbortAlgorithm(signal, f) {
   "use shared";
   const id = $is(signal, "object") && $hasOwn(signal, "$$algorithms") && signal.$$algorithms.get(f);
   if (id) (signal.$$algorithms.delete(f), engine("removeAbortAlgorithm", signal.$$real ?? signal, id));
@@ -128,7 +128,8 @@ function controllerInEngine(signal) {
   if (signal.$$isSource || signal.$$onAbort?.size)
     engine("addAbortAlgorithm", real, reason => noteAbortOfEngine(signal, reason));
   // A dependent has its turn behind the listeners of its source. This one stands for all that are static.
-  if (signal.$$isSource) engine("addAbortAlgorithm", forward(AbortSignal.any, AbortSignal, [real]), finishAbortOfEngine);
+  if (signal.$$isSource)
+    engine("addAbortAlgorithm", forward(AbortSignal.any, AbortSignal, [real]), finishAbortOfEngine);
   return (moveListeners(signal, real, AbortSignal.prototype), controller);
 }
 /** Those whose listeners the engine is calling. */

@@ -440,7 +440,10 @@ struct Frame {
 enum Members {
     Elements(Range<u32>),
     DenseElements(Range<u32>),
-    Entries { end_tag: u8, holds_value: bool },
+    Entries {
+        end_tag: u8,
+        holds_value: bool,
+    },
     Properties(Properties),
     /// Of an object of the static tier, whose reader is the last that is `held`.
     Read(Section),

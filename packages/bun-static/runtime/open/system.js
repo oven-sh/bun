@@ -582,7 +582,8 @@ function callTimer(timer) {
     if (timer.$$due !== due) return;
   }
   if (!timer.$$callback) return timer.$$cancel();
-  if (!timerHas(timer, TimerIs.CLEARED)) runReporting(() => void ($c_dyn_enter(timer.$$timerContext), $call(timer.$$callback, timer)));
+  if (!timerHas(timer, TimerIs.CLEARED))
+    runReporting(() => void ($c_dyn_enter(timer.$$timerContext), $call(timer.$$callback, timer)));
 }
 function newTimer(run, delay, repeats) {
   "use shared";
@@ -604,7 +605,7 @@ const startInOwnContext = timer => void timer.$$start();
 /** A WeakSet for each run of numbers. One for each timer would take more memory than the collector frees. */
 const idleTimers = new Map();
 const NUMBERS_IN_RUN = 64;
-let idleLimit = 16;
+let idleRunLimit = 16;
 const firstOfWeakSet = set => onTable(TABLE_FIRST, WEAK_SET_TABLE, set);
 const addToWeakSet = (set, x) => void onTable(TABLE_PUT, WEAK_SET_TABLE, set, x);
 function keepIdleTimer(timer) {
@@ -612,9 +613,9 @@ function keepIdleTimer(timer) {
   const run = Math.floor(timer.$$number / NUMBERS_IN_RUN);
   if (!idleTimers.has(run)) idleTimers.set(run, new WeakSet());
   addToWeakSet(idleTimers.get(run), timer);
-  if (idleTimers.size < idleLimit) return;
+  if (idleTimers.size < idleRunLimit) return;
   idleTimers.forEach((set, run) => firstOfWeakSet(set) || idleTimers.delete(run));
-  idleLimit = 2 * idleTimers.size + 16;
+  idleRunLimit = 2 * idleTimers.size + 16;
 }
 function idleTimer(number) {
   "use shared";

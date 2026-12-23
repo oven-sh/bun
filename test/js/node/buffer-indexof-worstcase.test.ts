@@ -254,6 +254,7 @@ describe.each([
   ["no byte of the needle", "."],
   ["its first and last byte", '"....."..'],
   ["near misses", '"usXge"' + Buffer.alloc(700, ".") + '"uXage"'],
+  ["dense near misses", '"uXage"' + Buffer.alloc(30, ".")],
 ])("Buffer#indexOf / lastIndexOf in a long haystack with %s", (_, filler) => {
   const needle = Buffer.from('"usage"');
 

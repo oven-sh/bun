@@ -1574,6 +1574,13 @@ static HWY_INLINE size_t MemMemSkip(D d, const Char* starts, size_t count, const
     return skipped;
 }
 
+// How many starts to search block by block after a skip. Among dense near misses, skips cost more than they save.
+static HWY_INLINE size_t MemMemNextRun(size_t run, size_t skipped, size_t group)
+{
+    constexpr size_t kMinGroupsWorthSkipping = 2, kMaxGroupsPerRun = 64;
+    return skipped >= kMinGroupsWorthSkipping * group ? group : std::min(2 * run, kMaxGroupsPerRun * group);
+}
+
 // Requires end (= number of candidate starts) >= Lanes(d): the last block
 // overlaps the one before it (already-tested lanes masked off) instead of
 // leaving a scalar tail. Every lane's start < end, so both anchor loads are
@@ -1586,24 +1593,45 @@ static HWY_INLINE size_t MemMemSearchVec(D d, const Char* haystack, size_t end,
     const size_t N = hn::Lanes(d);
     const auto va = hn::Set(d, needle[anchor_a]);
     const auto vb = hn::Set(d, needle[anchor_b]);
+    [[maybe_unused]] const size_t group = kMemMemBlocksPerGroup * N;
     if constexpr (kForward) {
         size_t i = 0;
-        while (i + N <= end) {
+        if constexpr (kSkips) {
+            for (size_t run = group; end - i > run;) {
+                for (const size_t stop = i + run; i < stop; i += N) {
+                    size_t r = MemMemBlockForward(d, haystack, i, 0, needle, needle_len, anchor_a, anchor_b, va, vb, budget, resume);
+                    if (r != kNotFound) return r;
+                }
+                const size_t skipped = MemMemSkip<true>(d, haystack + i, end - i, needle, anchor_a, anchor_b);
+                i += skipped;
+                run = MemMemNextRun(run, skipped, group);
+            }
+        }
+        for (; i + N <= end; i += N) {
             size_t r = MemMemBlockForward(d, haystack, i, 0, needle, needle_len, anchor_a, anchor_b, va, vb, budget, resume);
             if (r != kNotFound) return r;
-            i += N;
-            if (kSkips && i % (kMemMemBlocksPerGroup * N) == 0) i += MemMemSkip<true>(d, haystack + i, end - i, needle, anchor_a, anchor_b);
         }
         if (i < end) {
             return MemMemBlockForward(d, haystack, end - N, i - (end - N), needle, needle_len, anchor_a, anchor_b, va, vb, budget, resume);
         }
     } else {
         size_t i = end;
+        if constexpr (kSkips) {
+            for (size_t run = group; i > run;) {
+                for (const size_t stop = i - run; i > stop;) {
+                    i -= N;
+                    size_t r = MemMemBlockReverse(d, haystack, i, N, needle, needle_len, anchor_a, anchor_b, va, vb, budget, resume);
+                    if (r != kNotFound) return r;
+                }
+                const size_t skipped = MemMemSkip<false>(d, haystack, i, needle, anchor_b, anchor_a);
+                i -= skipped;
+                run = MemMemNextRun(run, skipped, group);
+            }
+        }
         while (i >= N) {
             i -= N;
             size_t r = MemMemBlockReverse(d, haystack, i, N, needle, needle_len, anchor_a, anchor_b, va, vb, budget, resume);
             if (r != kNotFound) return r;
-            if (kSkips && (end - i) % (kMemMemBlocksPerGroup * N) == 0) i -= MemMemSkip<false>(d, haystack, i, needle, anchor_b, anchor_a);
         }
         if (i > 0) {
             return MemMemBlockReverse(d, haystack, 0, i, needle, needle_len, anchor_a, anchor_b, va, vb, budget, resume);

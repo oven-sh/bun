@@ -43,7 +43,7 @@ impl BundleV2<'_> {
             false => resolve_dir,
         };
         let resolve_dir = bun_paths::Path::resolve(&[top_level_dir, resolve_dir]);
-        let mut resolve = |path: &[u8]| {
+        let resolve = |resolver: &mut Resolver, path: &[u8]| {
             let bust_count = Resolver::dir_cache_bust_count();
             let mut result = resolver.resolve_with_framework(&resolve_dir, path, kind);
             // As in `resolve_import_records`: the file can be newer than the cached listing of its directory.
@@ -59,17 +59,18 @@ impl BundleV2<'_> {
         };
         if kind == ImportKind::EntryPointBuild
             && bun_resolver::is_package_path(specifier)
-            && let Some(file) = resolve(&[b"./", specifier].concat())
+            && let Some(file) = resolve(&mut resolver, &[b"./", specifier].concat())
         {
             return Some(file);
         }
-        resolve(specifier).or_else(|| {
+        resolve(&mut resolver, specifier).or_else(|| {
             let of_url = split_file_url(specifier);
             let (path, suffix) = match &of_url {
                 Some((path, query)) => (&path[..], *query),
                 None => split_suffix(specifier)?,
             };
-            let mut answer = resolve(path).filter(|answer| *answer.namespace == *b"file")?;
+            let mut answer = resolve(&mut resolver.for_derived_specifier(), path)
+                .filter(|answer| *answer.namespace == *b"file")?;
             answer.suffix = suffix.into();
             let path = bun_paths::fs::Path::init(&answer.path);
             can_ignore_suffix(&transpiler.options, &path, suffix).then_some(answer)

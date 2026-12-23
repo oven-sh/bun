@@ -3880,3 +3880,25 @@ describe.concurrent("after a failed lookup", () => {
     });
   });
 });
+
+// In `bun build` a path in `external` also names an import by its text. A top-level `external` in bunfig.toml reaches
+// `bun run` too, which loads what it resolves.
+test.concurrent("a path `external` in bunfig.toml does not name a runtime import by its text", async () => {
+  using dir = tempDir("bunfig-external-path-runtime", {
+    "bunfig.toml": `external = ["./lib.js", "./typed"]`,
+    "src/entry.cjs": `console.log(require("./lib.js"), require("./typed").default, Bun.resolveSync("./lib.js", __dirname) === require.resolve("./lib.js"));`,
+    "src/lib.js": `module.exports = "src/lib.js";`,
+    "src/typed.ts": `export default "src/typed.ts";`,
+    "lib.js": `module.exports = "lib.js";`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "src/entry.cjs"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr }).toEqual({ stdout: "src/lib.js src/typed.ts true\n", stderr: "" });
+  expect(exitCode).toBe(0);
+});

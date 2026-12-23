@@ -18,7 +18,7 @@ for (const make of makers) {
 }
 const codecs = [
   [promisify(zlib.gzip), zlib.gunzipSync],
-  [input => zlib.createGzip().end(input).toArray().then(Buffer.concat), zlib.gunzipSync],
+  [async input => zlib.createGzip().end(input).toArray().then(Buffer.concat), zlib.gunzipSync],
   [Bun.zstdCompress, zlib.zstdDecompressSync],
 ];
 const resizable = () => Buffer.from(new ArrayBuffer(64, { maxByteLength: 128 }));

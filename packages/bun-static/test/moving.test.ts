@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { basename, join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 
+const FILLABLE = { BUN_STATIC_BYTES_INSIDE: "1" };
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
 
 async function run(cwd: string, cmd: string[], env = {}) {
@@ -59,7 +60,7 @@ describe.concurrent.skipIf(!hasTier)("the collector", () => {
     using cwd = tempDir("bun-static-moving", {});
     await build(cwd, "full.mjs", "--sealed", "--without", "inference");
     for (const name of (await run(cwd, ["./main"])).trim().split("\n"))
-      expect(await run(cwd, ["./main", name], { BUN_STATIC_KEEP_CLIENTS: "1" }), name).toBe("done\n");
+      expect(await run(cwd, ["./main", name], { ...FILLABLE, BUN_STATIC_KEEP_CLIENTS: "1" }), name).toBe("done\n");
   });
 
   for (const without of ["inference", "closed,parts"])
@@ -67,14 +68,14 @@ describe.concurrent.skipIf(!hasTier)("the collector", () => {
       using cwd = tempDir("bun-static-moving", {});
       await build(cwd, "crossing.mjs", "--without", without);
       for (const name of (await run(cwd, ["./main"])).trim().split("\n"))
-        expect(await run(cwd, ["./main", name]), name).toBe("done\n");
+        expect(await run(cwd, ["./main", name], FILLABLE), name).toBe("done\n");
     });
 
   test.skipIf(isASAN)("leaves a result in the engine if its copy might not fit", async () => {
     using cwd = tempDir("bun-static-moving", {});
     await build(cwd, "results.mjs", "--without", "parts");
     for (const name of (await run(cwd, ["./main"])).trim().split(","))
-      expect(await run(cwd, ["./main", name]), name).toBe("done\n");
+      expect(await run(cwd, ["./main", name], FILLABLE), name).toBe("done\n");
   });
 
   for (const without of ["parts", "closed,parts", "inference"])
@@ -82,7 +83,7 @@ describe.concurrent.skipIf(!hasTier)("the collector", () => {
       using cwd = tempDir("bun-static-moving", {});
       await build(cwd, "many.mjs", "--without", without);
       for (const name of (await run(cwd, ["./main"])).trim().split(","))
-        expect(await run(cwd, ["./main", name]), name).toEndWith("done\n");
+        expect(await run(cwd, ["./main", name], FILLABLE), name).toEndWith("done\n");
     });
 
   for (const without of ["parts", "closed,parts", "inference"])

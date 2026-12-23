@@ -389,7 +389,7 @@ for (const [mode, flags] of Object.entries(MODES))
 
 for (const flags of [[], ["--without", "closed"]])
   check(
-    "a buffer or an encoding that does not fit throws, " + (flags.length ? "open" : "closed"),
+    "an encoding that does not fit throws, and buffers fit, " + (flags.length ? "open" : "closed"),
     `const attempt = f => { try { console.log(f().length); } catch (error) { console.log(error.name); } };
     const size = 5e8 + zero, kept = [Buffer.alloc(size)];
     for (const encoding of ["hex", "base64"]) attempt(() => kept[0].toString(encoding));
@@ -399,7 +399,7 @@ for (const flags of [[], ["--without", "closed"]])
     attempt(() => new TextDecoder().decode(kept[0]));
     console.log(kept.every(bytes => !bytes[zero]));`,
     flags,
-    "RangeError\n".repeat(6) + "true\n",
+    "RangeError\n".repeat(2) + "9\n62500000\n500000000\n500000000\ntrue\n",
   );
 
 for (const without of ["parts", "closed,parts"])

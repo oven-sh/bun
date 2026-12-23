@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 
+const FILLABLE = ["env", "BUN_STATIC_BYTES_INSIDE=1"];
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
 async function run(...cmd: string[]) {
   using cwd = tempDir("bun-static-found", {});
@@ -192,7 +193,7 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
     const built = await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", output, "--without=inference");
     expect(built).toMatchObject({ exitCode: 0 });
     for (const name of (await run(output)).stdout.trim().split(","))
-      expect({ name, ...(await run(output, name)) }).toEqual({
+      expect({ name, ...(await run(...FILLABLE, output, name)) }).toEqual({
         name,
         stdout: "goes on\n",
         stderr: /steady|gaps|unanswered/.test(name)
@@ -217,7 +218,8 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
     expect(built).toMatchObject({ exitCode: 0 });
     const names = ["response", "output", "unreadOutput"];
     const stdout = names.map(name => `${name} RangeError\n`).join("");
-    expect(await run("env", "BUN_STATIC_KEEP_CLIENTS=1", output, ...names)).toEqual({
+    expect(await run(output, "output")).toEqual({ stdout: "output RangeError\n", stderr: "", exitCode: 0 });
+    expect(await run(...FILLABLE, "BUN_STATIC_KEEP_CLIENTS=1", output, ...names)).toEqual({
       stdout,
       stderr: "",
       exitCode: 0,

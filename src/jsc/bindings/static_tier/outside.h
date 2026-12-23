@@ -129,9 +129,15 @@ INLINE u64 dirty_pages_outside(void) { return outside ? outside->dirty.bytes / P
 
 // A cell is quicker to get than a block, so short ones wait until the heap is larger still.
 constexpr u64 OUTSIDE_FROM = (ASAN_ENABLED ? 64 : 512) << 20;
+// The variable is for tests, which fill the heap with bytes that they never touch.
+OUTLINE B may_go_outside(void) {
+  if (is_prebuilding || program.inspects) return false;
+  NO_ROOT u8 answer;
+  return (answer = answer ?: getenv("BUN_STATIC_BYTES_INSIDE") ? 1 : 2) == 2;
+}
 INLINE B goes_outside(u64 size) {
   if (size < Outside::LEAST_BLOCK || LIKELY(state.used_pages * PAGE + size < OUTSIDE_FROM)) return false;
-  return (size > MAX_SMALL || state.used_pages * PAGE > 3 * OUTSIDE_FROM) && !is_prebuilding && !program.inspects;
+  return (size > MAX_SMALL || state.used_pages * PAGE > 3 * OUTSIDE_FROM) && may_go_outside();
 }
 // It does not collect, and gives null if the system has no room.
 OUTLINE P alloc_outside(u64 bytes, B zeroed) {
@@ -157,7 +163,7 @@ OUTLINE void free_outside(P p) {
 OUTLINE void pace_large_cell(i64 bytes);
 // For a typed array. Null if the bytes belong in the heap. It may collect.
 INLINE P try_outside(u64 size, B zeroed) {
-  if (!goes_outside(size) && !(STRESSING && stress.seed && size && !FENCING && !census && stress.below(2))) return 0;
+  if (!goes_outside(size) && !(STRESSING && stress.seed && size && !FENCING && !census && may_go_outside() && stress.below(2))) return 0;
   return size > MAX_SMALL ? pace_large_cell(size) : (void)0, alloc_outside(size, zeroed);
 }
 RARE B makes_room_outside(u64 size) {

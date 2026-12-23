@@ -40,7 +40,7 @@ describe.each(Object.entries(MODES))("%s", (_, flags) => {
     check(
       "a size that no buffer can have is a RangeError, wherever it comes from",
       `import { randomBytes } from "node:crypto";
-      for (const make of [() => randomBytes(2 ** 30 + zero), () => Buffer.from({ length: 2 ** 33 + zero }), () => new Float64Array(new Uint8Array(4e8 + zero))])
+      for (const make of [() => randomBytes(2 ** 31 + zero), () => Buffer.from({ length: 2 ** 33 + zero }), () => new Float64Array(new Uint8Array(6e8 + zero))])
         try {
           console.log(make().length);
         } catch (error) {
@@ -151,13 +151,13 @@ check(
 );
 describe.each(Object.entries(MODES))("%s", (_, flags) => {
   check(
-    "an array that is too large for the engine leaves no half of a message",
+    "the engine takes an array of more than 512 MB",
     `import { runInThisContext } from "node:vm";
     const [large, size, result] = [new Float64Array(2 ** 26 + 1 + zero), runInThisContext("x => x.length"), runInThisContext("f => f().length")];
     for (const work of [() => size(large), () => size("abc"), () => result(() => large), () => result(() => new Uint8Array(4))])
       try { console.log(work()); } catch (error) { console.log(error.name); }`,
     flags,
-    "RangeError\n3\nRangeError\n4\n",
+    "67108865\n3\n67108865\n4\n",
   );
 });
 

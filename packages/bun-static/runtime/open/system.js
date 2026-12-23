@@ -373,7 +373,7 @@ function beginSetup() {
 }
 /** Above 0 while the library makes its own objects. Bun makes those natively, where a descriptor inherits nothing. */
 let making = 0;
-const fieldsOfDescriptor = d => (making && (hasAddedNames || isPolluted()) ? { __proto__: null, ...d } : d);
+const fieldsOfDescriptor = d => (making && mayInheritOptions() ? { __proto__: null, ...d } : d);
 function giveLead() {
   "use rare";
   const context = $c_dyn_context();
@@ -1319,7 +1319,8 @@ const SYSTEM = {
   withoutPart: (href, part) => $c_url_part(textOnly(href), numberOnly(part) | 0, 1, ""),
   isPolluted: () => isPolluted(),
   /** This also counts what is not enumerable. */
-  mayInheritOptions: () => hasAddedNames || isPolluted(),
+  mayInheritOptions: () => mayInheritOptions(),
+  isAddition: (o, key) => isAddition(o, key),
   /** It may only have answered questions. */
   engineHasStarted: () => $c_host_microtasks() >= 0,
   /** Gives a member of the engine's version of a built-in this value, if the engine ever starts. */

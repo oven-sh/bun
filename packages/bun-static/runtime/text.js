@@ -119,8 +119,8 @@ provideClass(
       // It cannot be asked for while the decoder is being sent.
       encoding: other ? textOnly(other.encoding) : encoding,
       hasBegun: false,
-      fatal: !!options?.fatal,
-      ignoreBOM: !!options?.ignoreBOM,
+      fatal: !!options?.fatal && !(__open && isAddition(options, "fatal")),
+      ignoreBOM: !!options?.ignoreBOM && !(__open && isAddition(options, "ignoreBOM")),
       other,
     });
   },
@@ -137,7 +137,7 @@ provideClass(
     decode: function decode(given, options) {
       if ($is(this, "host") || stateOf(this).other)
         return textOnly(forward(decode, this.$$decoding?.other ?? this, given, options));
-      const [state, isLast] = [stateOf(this), !options?.stream];
+      const [state, isLast] = [stateOf(this), !options?.stream || (__open && isAddition(options, "stream"))];
       const isLent = $is(given, "host") && isWorthLending(given) && $c_host_view_size(idOf(given) | 0, 0) < 2 ** 29;
       const input = isLent ? undefined : localBytes(given, true);
       if (input !== undefined && !$is(input, "object")) refuse("decoder", "decode", input);

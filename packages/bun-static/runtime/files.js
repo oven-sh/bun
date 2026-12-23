@@ -19,8 +19,11 @@ const FILE_KINDS = {
 
 /** Whether something has been assigned to Object.prototype. Bun's native code takes no options from there. */
 const isPolluted = () => false;
+const mayInheritOptions = () => false;
+/** Whether an object only has that key from there. */
+const isAddition = (o, key) => false;
 const FILE_OPTIONS = "encoding flag mode signal flush bigint throwIfNoEntry withFileTypes recursive force".split(" ");
-const inheritsOptions = () => isPolluted() && FILE_OPTIONS.some(key => key in Object.prototype);
+const inheritsOptions = () => mayInheritOptions() && FILE_OPTIONS.some(key => key in Object.prototype);
 /** Only the engine has the files of the executable, and only it tells inherited options from given ones. */
 const isOnDisk = path =>
   typeof path === "string" &&

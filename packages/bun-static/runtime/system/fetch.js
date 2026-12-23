@@ -128,12 +128,12 @@ class Call {
   constructor(input, init) {
     const { stateOfRequest, pristineState } = require("./bodies");
     const isRequest = stateOfRequest(input);
-    if ($isObject(init)) this.#init = init;
+    if ($isObject(init)) this.#init = $optionsIn(init);
     if (isRequest) this.request = pristineState(input);
     let text = this.request ? this.request.url : isRequest ? undefined : `${input}`;
     this.url = text && parseURL(text);
     if (!this.url && !this.request && $isObject(input) && !(input instanceof String)) {
-      const { url } = (this.#input = input);
+      const { url } = (this.#input = $optionsIn(input));
       this.url = url !== undefined && parseURL((text = `${url}`));
     }
     if (!this.url) throw invalidURL(text === "" ? "fetch() URL must not be a blank string." : "fetch() URL is invalid");

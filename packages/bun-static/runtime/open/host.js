@@ -653,11 +653,22 @@ const isOnlySealed = o => false;
 const textOfAllFunctions = () => "";
 /** Whether Object.prototype has ever had more than its usual names. */
 let hasAddedNames = false;
+/** Symbols count too. */
+let hasAddedKeys = false;
+const mayInheritOptions = () => hasAddedNames || isPolluted();
+const isAddition = (o, key) => hasAddedNames && isOfObjectPrototype(o, key);
+function isOfObjectPrototype(o, key) {
+  "use rare";
+  if (!(key in Object.prototype)) return false;
+  while (o && !Object.hasOwn(o, key)) o = Object.getPrototypeOf(o);
+  return o === Object.prototype;
+}
 function changeBuiltin(o, key, d, old) {
   "use shared";
   if (isBeingMade(o)) return;
   $c_dyn_changes_builtin();
-  if (o === Object.prototype && d && typeof key === "string" && $c_dyn_flags(o, key) < 0) hasAddedNames = true;
+  if (o === Object.prototype && d && $c_dyn_flags(o, key) < 0)
+    ((hasAddedKeys = true), (hasAddedNames ||= typeof key === "string"));
   if (isSealedHolder(o)) refuseIfSealed(o, key, d);
   if (isOnlySealed(o) || changeMirrored(o, key, d)) return;
   const standIn = !isBuiltin(o) && TWIN_STAND_INS[textOnly(o.$$twinAt)];

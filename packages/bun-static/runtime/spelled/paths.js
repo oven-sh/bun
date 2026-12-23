@@ -5,6 +5,8 @@ provide("node:path", {
   toNamespacedPath: path => path,
   format: function format(parts) {
     if (typeof parts !== "object" || !parts || $is(parts, "array")) return textOnly(onBytes(format, undefined, parts));
+    if (__open && mayInheritOptions() && ["root", "dir", "base", "name", "ext"].some(key => isAddition(parts, key)))
+      return textOnly(onBytes(format, undefined, parts));
     const { root = "", dir = "", base = "", name = "", ext = "" } = parts;
     if (![root, dir, base, name, ext].every(x => typeof x === "string"))
       return textOnly(onBytes(format, undefined, parts));

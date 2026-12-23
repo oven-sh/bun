@@ -332,7 +332,7 @@ static void far_set(P a, TableRef* ref, u32* far, u64 rep, u64 index, V value) {
   if (!*far && !is_far_index(index, LEN(a))) return far_pad(a, rep, index + 1), far_store(a, rep, index, value);
   stray_set(ref, f64_V(index), value);
   if (index < UINT32_MAX) *far = i64_max(*far, index + 1);
-  if (!is_far(*far, LEN(a), TABLE(ref)->length)) far_gather(a, ref, far, rep);
+  if (!stays_far(*far, LEN(a), TABLE(ref)->length)) far_gather(a, ref, far, rep);
 }
 static void far_resize(P a, TableRef* ref, u32* far, u64, u64 length) {
   WTF::Vector<Key> removed;
@@ -340,7 +340,7 @@ static void far_resize(P a, TableRef* ref, u32* far, u64, u64 length) {
     u64 index = e->key & 1 ? (i32)e->key >> 1 : name_index(e->key);
     if (index >= length && index < 0xffffffff) removed.append(e->key);
   }
-  *far = (*far ? length > MIN_FAR + 1 && length > LEN(a) : is_far_length(length, LEN(a))) ? length : 0;
+  *far = (*far ? length > MIN_FAR + 1 && length > LEN(a) : is_far_length(a, length)) ? length : 0;
   for (Key key : removed) table_delete(ref, key);
 }
 

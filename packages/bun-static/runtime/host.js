@@ -186,7 +186,7 @@ function sender(objects, ids, writes) {
     else if (o instanceof Promise) sendCopy("promise");
     else if (o.$$isCopied) o.$$send();
     else if ($is(o, "closure")) sendCopy("closure", o.$$boundTarget?.$$boundName ?? o.$$name, o.$$length);
-    else if ($is(o, "array")) ($c_host_text("array"), $c_host_number(o.length));
+    else if ($is(o, "array")) ($c_host_text("array"), $c_host_number(SPARSE.length(o)));
     else $c_host_text(typeof o === "function" ? "function" : isRealError(o) ? "error" : "object");
   }
   return x => {

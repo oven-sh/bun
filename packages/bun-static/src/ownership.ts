@@ -267,6 +267,7 @@ export class Ownership {
     if (
       this.plan.recursions.has(i) ||
       measuredOperands(i).length ||
+      this.plan.inference.mayGather(i) ||
       written(i).some(
         ([c]) =>
           c.attributed || (c.dynamic && c.kind === "array") || (c.kind === "typed" && i.op !== "set" && i.op !== "put"),

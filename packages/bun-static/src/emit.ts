@@ -997,9 +997,9 @@ export class Emitter {
     const dense = this.made(lengthOf(array.code), "i64");
     if (!c?.sparse || hasDirective(this.instance.fn, "use dense")) return dense;
     const far = load(this.#farLength(array, c));
-    return this.plan.inference.seesSparse(this.instr)
-      ? when(likely(eq(far, 0)), dense, this.made(far, "i64"))
-      : [when(unlikely(ne(far, 0)), this.#onFar("gather", array, c)), dense];
+    if (this.plan.inference.seesSparse(this.instr)) return when(likely(eq(far, 0)), dense, this.made(far, "i64"));
+    const refuse = when(ne(load(this.#farLength(array, c)), 0), this.#throw(call("too_long", [])));
+    return [when(unlikely(ne(far, 0)), [this.#onFar("gather", array, c), refuse]), dense];
   }
   #onFar(action: string, array: Value, c: Class, ...rest: Node[]) {
     const rep = ["R", "N32", "N", "V"].indexOf(this.plan.elementRep(c));
@@ -1784,7 +1784,7 @@ export class Emitter {
             if (!cls.sparse) return [index(c), resize, this.giveUp(c)];
             return [
               index(c),
-              when(unlikely(or(gt(INDEX, RUNTIME.MAX_PADDED), isSparse())), this.#onFar("resize", o, cls, INDEX)),
+              when(unlikely(or(gt(INDEX, RUNTIME.FREELY_PADDED), isSparse())), this.#onFar("resize", o, cls, INDEX)),
               when(not(isSparse()), resize),
               this.giveUp(c),
             ];

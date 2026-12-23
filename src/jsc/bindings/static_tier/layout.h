@@ -56,7 +56,7 @@ constexpr u64 STACK_GUARD = 8 << 20, MAX_SMALL = 8192, MAX_TABULATED = 1024, FIR
 constexpr u64 ALL_BINS = 3 * BINS;
 constexpr u64 MAX_ARGUMENTS = 1 << 20;
 // No index up to the first, and no length up to the second, makes an array sparse.
-constexpr u64 MIN_FAR = 1 << 10, MAX_PADDED = 1 << 27;
+constexpr u64 MIN_FAR = 1 << 10, FREELY_PADDED = 1 << 17, MAX_PADDED = 1 << 27;
 // An array that loses so many elements to a new length may give up its room.
 constexpr u64 MIN_TRIMMED = 64;
 // The size of a jump to the runtime, and the numbers of reads, of runs and of hashes that a profile can tell apart.
@@ -346,7 +346,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(bytes_move_within, writes) X(wasm_fill, writes) X(dyn_instance, writes) X(dyn_set_at, writes) X(dyn_offer, writes) X(dyn_drop_unheld, writes) X(dyn_used_pages, reads) X(dyn_buffer_pages, reads) X(dyn_private_fields, writes) X(dyn_offer_at, writes) X(dyn_define_at, writes) X(dyn_set, writes) X(dyn_delete, writes) \
   X(dyn_member, writes) X(dyn_spread, writes) X(dyn_assign, writes) X(dyn_entries, writes) X(dyn_define_plainly, writes) X(dyn_operate, writes) X(dyn_add, writes) X(dyn_is_constructor, reads) X(dyn_state, reads) \
   X(dyn_inherits_keys, reads) X(dyn_inherits, reads) X(dyn_same_text, reads) X(dyn_compare_data, writes) X(dyn_detach, writes) X(dyn_transfer, writes) X(dyn_view_epoch, reads) \
-  X(far_gather, writes) X(dyn_length, writes) X(dyn_skip_holes, writes) \
+  X(array_expect, writes) X(far_gather, writes) X(dyn_length, writes) X(dyn_skip_holes, writes) \
   X(dyn_get, writes) X(dyn_note_accessor, writes) X(dyn_index_slot, writes) X(dyn_define_all, writes) X(dyn_has_at, writes) X(dyn_internal_at, writes) \
   X(host_end_message, writes) X(host_number, writes) X(host_text, writes) X(host_bytes, writes) X(host_switch, writes) X(host_take_number, writes) \
   X(dyn_hold_owned, writes) X(host_collected, writes) X(host_tidy, writes) X(host_release, writes) X(host_microtasks, writes) X(host_may_pause, writes) X(host_has_ticks, writes) X(host_runs_ticks, writes) X(host_context, writes) X(host_masks, writes) X(host_enter, writes) \
@@ -376,7 +376,7 @@ constexpr u32 MEMOS = 16384, READS_MASK = 16 * 4095, STORES_MASK = 16 * 2047;
   X(sizeof(Page)) X(&state.functions) X(&state.stack_top) X(&state.free) X(&state.runs) X(&state.allocated) X(WIDE_UNITS) X(&state.used_pages) X(&state.arena.next) \
   X(&state.arena.end) X(&state.re_stack) X(&state.re_stack.capacity) X(&state.re_registers) \
   X(STRUCT_SHIFT) X(MAX_DECLARED) X(IS_BODILESS) X(SHAPE_BITS) X(HIDES_THIS) X(INHERITS_ROOM) \
-  X(MIN_FAR) X(MAX_PADDED) X(MIN_TRIMMED) X(MAX_ARGUMENTS) X(OWNED_ROOM) X(&state.region) X(&state.is_overdue) X(CARD) X(CARDS)  X(&state.list_flags) X(&state.data_view_shape) X(&state.site_misses) X(&state.memos) X(MEMOS) X(READS_MASK) X(STORES_MASK) X(&state.stack_limit) X(&state.waiter) X(&state.plain_layout) X(&state.is_in_message) X(&state.table_hints) X(&state.pages) X(&state.call) X(&state.arguments) X(VENEER) X(BLANK) X(ABSENT) X(COLUMN) X(COLUMN_ABSENT) X(CLAIMS_WRITES) X(CLAIMS_INSIDE) X(CLAIMS_METHOD) X(CLAIMS_GETTER) X(CLAIMS_NOTHING_ABOVE) X(CLAIMS_ABOVE) X(CLAIMS_ORIGIN) X(CLAIMS_ANSWER) X(FACT_ROWS) X(MARKS)
+  X(MIN_FAR) X(FREELY_PADDED) X(MIN_TRIMMED) X(MAX_ARGUMENTS) X(OWNED_ROOM) X(&state.region) X(&state.is_overdue) X(CARD) X(CARDS)  X(&state.list_flags) X(&state.data_view_shape) X(&state.site_misses) X(&state.memos) X(MEMOS) X(READS_MASK) X(STORES_MASK) X(&state.stack_limit) X(&state.waiter) X(&state.plain_layout) X(&state.is_in_message) X(&state.table_hints) X(&state.pages) X(&state.call) X(&state.arguments) X(VENEER) X(BLANK) X(ABSENT) X(COLUMN) X(COLUMN_ABSENT) X(CLAIMS_WRITES) X(CLAIMS_INSIDE) X(CLAIMS_METHOD) X(CLAIMS_GETTER) X(CLAIMS_NOTHING_ABOVE) X(CLAIMS_ABOVE) X(CLAIMS_ORIGIN) X(CLAIMS_ANSWER) X(FACT_ROWS) X(MARKS)
 
 // As "prebuilt". See prebuilt.h.
 enum { PREBUILDS = 1, RESTORES, VERIFIES };

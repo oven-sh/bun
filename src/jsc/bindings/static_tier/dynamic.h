@@ -908,7 +908,7 @@ static void gather_elements(P a) {
   Body* b = body_of(a);
   Shape* s = SHAPE(b);
   u64 length = dyn_length(a);
-  if (is_far(length, LEN(a), s->count)) return;
+  if (stays_far(length, LEN(a), s->count)) return;
   resize(a, length);
   for (u32 n = 0; n < s->count; n++)
     if (Property p = PROPERTIES(s)[n]; p.key == REALM->far_key) remove_property(b, n);
@@ -932,7 +932,7 @@ static void set_length(P a, u64 length) {
     each_lost([&](u32 n, u64) { remove_property(b, n); });
   }
   auto would_fill_heap = [&] { return UNLIKELY(length > 1 << 17) && HAS_PARTS && length > EXTRA(a) >> 2 && is_far(length, LEN(a), 0) && !has_room(8 * length); };
-  if (LIKELY(!is_sparse(a) && !is_far_length(length, LEN(a)) && !would_fill_heap())) return resize(a, length);
+  if (LIKELY(!is_sparse(a) && !is_far_length(a, length) && !would_fill_heap())) return resize(a, length);
   spill(a);
   FAR_LENGTH(a) = f64_V(length);
   gather_elements(a);

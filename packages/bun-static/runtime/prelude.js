@@ -1057,6 +1057,7 @@ __native(Array, function (...items) {
   const length = items[0];
   if (items.length !== 1 || typeof length !== "number") return items;
   const out = [];
+  if (length > 2 ** 17) $c_array_expect(length >>> 0);
   out.length = arrayLength(length);
   return out;
 });

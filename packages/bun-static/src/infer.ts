@@ -1302,12 +1302,27 @@ export class Inference {
   seesSparse({ instance: { fn } }: Instr) {
     return !fn.prelude || hasDirective(fn, "use inherited") || hasDirective(fn, "use sparse");
   }
+  /** Whether it may make an array dense, which throws if that is too long. */
+  mayGather(i: Instr) {
+    return (
+      i.op !== "set" &&
+      i.arms.some(arm => arm.how === "length" && arm.type.cls[0]?.sparse) &&
+      !this.seesSparse(i) &&
+      !hasDirective(i.instance.fn, "use dense")
+    );
+  }
   /** For a store under this key, or of this length. */
   #makeSparse(c: Class, position: Instr) {
     const t = position.type;
     // Most other ranges come from the length of another array.
-    const { x } = base(position);
-    const isReduced = x === "&" || (x !== ">>" && (t.hi + 2 ** 16) % T.MAX_LENGTH > 2 ** 17);
+    const { x, args } = base(position);
+    // A number from outside, divided by so little that the holes would take gigabytes.
+    const isScaled =
+      (x === ">>" || x === ">>>") &&
+      t.hi >= 2 ** 26 &&
+      (args[0].type.bits & (T.DOUBLE | T.STR) || args[0].type.hi === 2 ** 32 - 1) &&
+      !isCounter(args[0]);
+    const isReduced = isScaled || x === "&" || (x !== ">>" && (t.hi + 2 ** 16) % T.MAX_LENGTH > 2 ** 17);
     const isLikely =
       t.bits & (T.DOUBLE | T.STR) || t.hi >= 2 ** 31 - 1 || (t.hi > 2 ** 16 && isReduced) || (t.lo < 0 && mayBeFar(t));
     const isAsked = this.snapshot.signatures.sparse || hasDirective(this.current.fn, "use sparse");

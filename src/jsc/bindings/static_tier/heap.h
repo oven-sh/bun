@@ -608,7 +608,25 @@ INLINE B is_far_index(u64 index, u64 dense) {
   if (index > dense + MIN_FAR && index <= 1 << 17) skipped_elements += index - dense;
   return is_far(index + 1, dense, 0);
 }
-INLINE B is_far_length(u64 length, u64 dense) { return length > MAX_PADDED && is_far(length, dense, 0); }
+// That of the latest long `Array(n)`.
+NO_ROOT u64 expected_length;
+// The latest lengths that have left an array sparse although there would have been room.
+NO_ROOT u32 postponed_lengths[16], postponements;
+constexpr u64 HOLES_PER_ELEMENT = 512;
+static void array_expect(u64 length) { expected_length = length; }
+// A length that is far beyond the elements is often only meant as a limit.
+RARE B is_far_long_length(P a, u64 length) {
+  if (length > MAX_PADDED) return is_far(length, LEN(a), 0);
+  if ((length == std::exchange(expected_length, 0) && state.used_pages * PAGE + 8 * length < 2ul << 30) || length <= HOLES_PER_ELEMENT * LEN(a) || length <= EXTRA(a) >> 2) return false;
+  if (length <= MAX_PADDED / 4 && state.used_pages * PAGE < 512 << 20) return false;
+  return postponed_lengths[postponements++ % std::size(postponed_lengths)] = length, true;
+}
+// As is_far, for one that is sparse. A length that was meant as room shows by being used.
+static B stays_far(u64 length, u64 dense, u64 count) {
+  if (!is_far(length, dense, count)) return false;
+  return !postponements || length > HOLES_PER_ELEMENT * (dense + count) || !std::ranges::count(postponed_lengths, length) || lacks_pages_for(9 * length);
+}
+INLINE B is_far_length(P a, u64 length) { return UNLIKELY(length > FREELY_PADDED) && is_far_long_length(a, length); }
 
 [[noreturn]] RARE void out_of_bounds(void) { die("unsupported: an array shrank while a built-in was walking it"); }
 INLINE void array_free(P a) {

@@ -96,6 +96,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   str_case: native("si", T.make(T.STR | T.UNDEF)),
   str_float: native("s", DOUBLE),
   text_quote: native("is", T.LENGTH),
+  array_expect: native("i", VOID),
   address_of: native("p", T.int(0, 2 ** 32 - 1)),
   text_begin: native("", T.LENGTH),
   text_reset: native("i", VOID),

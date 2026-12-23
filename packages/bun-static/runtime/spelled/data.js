@@ -4,6 +4,7 @@
 const Kind = { OTHER: 0, RECORD: 1, LIST: 2, MAP: 3, SET: 4, DATE: 5, PATTERN: 6, BYTES: 7 };
 /** It runs none of the program's code. */
 function kindOf(x) {
+  "use sparse";
   "use shared";
   if (typeof x !== "object" || !x || $is(x, "host") || $is(x, "shared") || !isOrdinaryData(x)) return Kind.OTHER;
   const proto = $prototypeOf(x);

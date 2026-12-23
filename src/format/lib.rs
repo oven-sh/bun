@@ -43,7 +43,7 @@ pub mod flow {
 
 /// Import sorting.
 pub mod sort_imports {
-    pub use crate::js::sort_imports::{Settings, SortImports, sorted_text};
+    pub use crate::js::sort_imports::{InvalidSettings, Settings, SortImports, sorted_text};
 }
 
 /// Recognizes files that are already formatted.

@@ -30,18 +30,21 @@ pub struct Scratch {
 }
 
 /// The content of a `<script>` or `<style>` that couldn't be parsed and was left unformatted.
-#[derive(Debug, Clone)]
 pub struct Unformatted {
-    /// The error message.
-    pub message: Vec<u8>,
+    pub reason: Reason,
     /// Byte offset in the component, not counting a byte order mark.
     pub at: u32,
 }
 
+pub enum Reason {
+    Syntax(Message),
+    Script(bun_lint::linter::Rejection),
+}
+
 impl Scratch {
     /// The parts of the most recently formatted component that were left unformatted, in source order.
-    pub fn unformatted(&self) -> &[Unformatted] {
-        &self.unformatted
+    pub fn unformatted(&mut self) -> impl Iterator<Item = Unformatted> {
+        self.unformatted.drain(..)
     }
 }
 
@@ -201,9 +204,9 @@ pub fn format(
     let mut offsets = BeforeNormalizing::new(without_bom);
     scratch
         .unformatted
-        .extend(unformatted.into_iter().map(|(message, at)| {
+        .extend(unformatted.into_iter().map(|(reason, at)| {
             let at = offsets.original_offset_of(before + at);
-            Unformatted { message, at }
+            Unformatted { reason, at }
         }));
     if original.starts_with(crate::text::BOM) {
         out.extend_from_slice(crate::text::BOM);

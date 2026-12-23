@@ -256,7 +256,6 @@ pub(crate) enum Fatal {
         file: Option<Vec<u8>>,
     },
     Mistake(native::Problem),
-    Fmt(Vec<u8>),
 }
 
 impl From<ConfigError> for Fatal {
@@ -379,7 +378,7 @@ impl Fatal {
                 .concat();
             }
             Fatal::Mistake(problem) => &[&problem.message()],
-            Fatal::EslintrcThrows(message) | Fatal::Fmt(message) => &[message],
+            Fatal::EslintrcThrows(message) => &[message],
         };
         parts.concat()
     }

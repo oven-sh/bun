@@ -1,6 +1,7 @@
 //! Finds and reads ESLint 8's configuration files: `.eslintrc.*`, `eslintConfig` in a `package.json`, `.eslintignore`.
 //! It's `CascadingConfigArrayFactory` and `loadConfigFile` from `@eslint/eslintrc`.
 
+use crate::fmt::{RepeatedKey, js_yaml_message};
 use crate::run::{Environment, Fatal};
 use crate::{evaluate, fs, paths};
 use bun_core::strings;
@@ -48,7 +49,7 @@ pub(crate) enum Unreadable {
     NotLoaded,
     InvalidJson,
     InvalidYaml(json::ParseError),
-    DuplicatedKey(Vec<u8>),
+    DuplicatedKey(RepeatedKey),
     /// `loadPackageJSONConfigFile` throws for a `package.json` that has no `eslintConfig`.
     LacksField,
 }
@@ -59,8 +60,8 @@ impl Unreadable {
             Unreadable::Sys(error) => &fs::describe(error),
             Unreadable::NotLoaded => NOT_LOADED,
             Unreadable::InvalidJson => b"Invalid JSON.",
-            Unreadable::InvalidYaml(error) => error.message(),
-            Unreadable::DuplicatedKey(why) => why,
+            Unreadable::InvalidYaml(error) => &error.message(),
+            Unreadable::DuplicatedKey(key) => &js_yaml_message(key),
             Unreadable::LacksField => b"package.json file doesn't have 'eslintConfig' field.",
         };
         let text = [b"Cannot read config file: ", path, b"\nError: ", why].concat();

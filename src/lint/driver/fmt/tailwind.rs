@@ -4,9 +4,10 @@
 //! class list it finds. A file with a class that isn't known yet is set aside. Once every file has been visited, one
 //! script answers for all the unknown classes, and the files that were set aside are formatted again.
 
+use super::error::{Error, Notice, Type};
 use super::files::Kind;
 use crate::evaluate::{TAILWIND, evaluate_input};
-use crate::run::Environment;
+use crate::run::{Environment, ScriptError};
 use crate::{fs, paths};
 use bun_core::printer::json_stringify_alloc;
 use bun_core::strings;
@@ -141,7 +142,47 @@ struct Known {
     /// The package that's missing for files with the option on. If there are several, the first in sort order.
     not_installed: Option<Vec<u8>>,
     /// Why the Tailwind for files with classes can't be asked. If there are several reasons, the first in sort order.
-    version_mismatch: Option<Vec<u8>>,
+    version_mismatch: Option<VersionMismatch>,
+}
+
+/// An option that is for another version than the one in this directory.
+#[derive(Clone, PartialEq, PartialOrd)]
+pub(crate) enum VersionMismatch {
+    Config(Vec<u8>),
+    Stylesheet(Vec<u8>),
+}
+
+/// Why a Tailwind can't be asked.
+#[derive(Clone)]
+pub(crate) enum Failure {
+    VersionMismatch(VersionMismatch),
+    Script(ScriptError),
+    PathIsNotUtf8(Vec<u8>),
+    Thrown { path: Vec<u8>, exception: Vec<u8> },
+}
+
+impl Failure {
+    pub(crate) fn message(&self) -> Vec<u8> {
+        let mismatch = |option: &[u8], root: &[u8]| {
+            let end = b"\n  Run bun add -d prettier-plugin-tailwindcss, which brings its own";
+            [option, b", and another version is in ", root, end].concat()
+        };
+        let why = match self {
+            Failure::VersionMismatch(VersionMismatch::Config(root)) => {
+                mismatch(b"tailwindConfig is for Tailwind CSS 3", root)
+            }
+            Failure::VersionMismatch(VersionMismatch::Stylesheet(root)) => {
+                mismatch(b"tailwindStylesheet is for Tailwind CSS 4", root)
+            }
+            Failure::Script(why) => why.message(),
+            Failure::PathIsNotUtf8(path) => {
+                let why = b": cannot load Tailwind CSS from a path that is not UTF-8";
+                [&path[..], why].concat()
+            }
+            Failure::Thrown { path, exception } => [&path[..], b": ", exception].concat(),
+        };
+        [b"sortTailwindcss: ", &why[..]].concat()
+    }
 }
 
 /// Everything a run has learned about class order.
@@ -153,8 +194,7 @@ pub(crate) struct Classes {
 /// A view of [`Classes`] for the files in one directory.
 struct GroupOrders {
     classes: Arc<Classes>,
-    /// `Err` holds the reason it can't be asked.
-    which: Result<TailwindId, Vec<u8>>,
+    which: Result<TailwindId, VersionMismatch>,
 }
 
 impl std::fmt::Debug for GroupOrders {
@@ -205,7 +245,7 @@ impl Orders for GroupOrders {
 impl Known {
     /// Stores the script's answers, which are in the same order as `asked`. Returns the error for each Tailwind that
     /// failed to load and still has unknown classes.
-    fn store_answers(&mut self, asked: Vec<TailwindId>, answer: &Json) -> Vec<Vec<u8>> {
+    fn store_answers(&mut self, asked: Vec<TailwindId>, answer: &Json) -> Vec<Failure> {
         let mut failures = Vec::new();
         let answers = (answer.get(b"groups").and_then(Json::as_array)).unwrap_or_default();
         for (which, answer) in asked.into_iter().zip(answers) {
@@ -213,12 +253,12 @@ impl Known {
                 // Drop the group, so it isn't asked again unless another file needs it.
                 let group = self.groups.remove(&which);
                 if group.is_some_and(|it| !it.missing.is_empty()) {
-                    let error: &[u8] = match which.is_utf8() {
-                        true => error,
-                        false => b"cannot load Tailwind CSS from a path that is not UTF-8",
-                    };
-                    let loaded = which.config.or(which.stylesheet).unwrap_or(which.root);
-                    failures.push([&loaded[..], b": ", error].concat());
+                    let (is_utf8, exception) = (which.is_utf8(), error.to_vec());
+                    let path = which.config.or(which.stylesheet).unwrap_or(which.root);
+                    failures.push(match is_utf8 {
+                        true => Failure::Thrown { path, exception },
+                        false => Failure::PathIsNotUtf8(path),
+                    });
                 }
                 continue;
             }
@@ -236,7 +276,9 @@ impl Known {
             }
         }
         // Sorted, so the output doesn't depend on the order of the answers.
-        bun_collections::index_sort::sort_slice(&mut failures[..]);
+        bun_collections::index_sort::sort_slice_by(&mut failures[..], |a, b| {
+            a.message().cmp(&b.message())
+        });
         failures
     }
 }
@@ -310,31 +352,31 @@ const PLUGIN_OPTIONS: [(&[u8], &[u8]); 8] = [
 ];
 
 /// Converts the Prettier config option `name`, set to the JSON `value`, to a `sortTailwindcss` entry. `None` if it
-/// isn't one of the plugin's options. `Err` is Prettier's message for a value of the wrong type.
-pub(crate) fn plugin_option(name: &[u8], value: &[u8]) -> Option<Result<(Vec<u8>, Json), Vec<u8>>> {
+/// isn't one of the plugin's options.
+pub(crate) fn plugin_option(name: &[u8], value: &[u8]) -> Option<Result<(Vec<u8>, Json), Error>> {
     let at = PLUGIN_OPTIONS.iter().position(|it| it.0 == name)?;
     let value = bun_lint::json::parse(value)?;
     let is_string = |it: &Json| matches!(it, Json::String(_));
-    let (is_right, expected): (bool, &[u8]) = match at {
-        0..4 => (is_string(&value), b"a string"),
+    let (is_right, expected) = match at {
+        0..4 => (is_string(&value), Type::String),
         4..6 => (
             value.as_array().is_some_and(|it| it.iter().all(is_string)),
-            b"an array of a string",
+            Type::Strings,
         ),
-        _ => (matches!(value, Json::Bool(_)), b"true or false"),
+        _ => (matches!(value, Json::Bool(_)), Type::Boolean),
     };
     if is_right {
         return Some(Ok((PLUGIN_OPTIONS[at].1.to_vec(), value)));
     }
-    let mut message = [b"Invalid ", name, b" value. Expected ", expected].concat();
-    message.extend_from_slice(b", but received ");
-    super::config::write_as_shown(&mut message, &value);
-    message.push(b'.');
-    Some(Err(message))
+    Some(Err(Error::WrongType {
+        name: PLUGIN_OPTIONS[at].0,
+        expected,
+        received: value,
+    }))
 }
 
 /// Returns the plugin's warning about its options, given as `sortTailwindcss` `entries`.
-pub(crate) fn plugin_warning(entries: &[(Vec<u8>, Json)]) -> Option<Vec<u8>> {
+pub(crate) fn plugin_warning(entries: &[(Vec<u8>, Json)]) -> Option<Notice> {
     let get = |key: &[u8]| {
         let path = entries.iter().find(|it| it.0 == key)?.1.as_str()?;
         (!path.is_empty()).then_some(path)
@@ -342,14 +384,13 @@ pub(crate) fn plugin_warning(entries: &[(Vec<u8>, Json)]) -> Option<Vec<u8>> {
     let is_sheet = |path: &&[u8]| path.ends_with(b".css");
     let old: &[u8] = match (get(b"stylesheet"), get(b"entryPoint"), get(b"config")) {
         (Some(_), _, Some(config)) | (_, Some(_), Some(config)) if !is_sheet(&config) => {
-            return Some(b"You have specified a Tailwind CSS stylesheet and a Tailwind CSS config at the same time. Use stylesheetPath unless you are using v3. Preferring the stylesheet.".to_vec());
+            return Some(Notice::TailwindStylesheetAndConfig);
         }
         (None, Some(_), _) => b"tailwindEntryPoint",
         (None, None, Some(config)) if is_sheet(&config) => b"tailwindConfig",
         _ => return None,
     };
-    let start = b"Deprecated: Use the `tailwindStylesheet` option for v4 projects instead of `";
-    Some([&start[..], old, b"`."].concat())
+    Some(Notice::DeprecatedTailwindOption(old))
 }
 
 /// Resolves `sortTailwindcss` for a file in `directory`. `value` is the option as JSON, and it isn't `false`. `None` if
@@ -400,13 +441,11 @@ pub(crate) fn for_file(
     let follows_plugin = matches!(set_by, SetBy::Plugin(_));
     // The plugin bundles versions 3 and 4, for projects without the package and for options meant for the other
     // version.
-    let version_mismatch: Option<&[u8]> = match found.as_ref().map(|it| &it.version) {
+    let version_mismatch: Option<fn(_) -> _> = match found.as_ref().map(|it| &it.version) {
         Some(Major::V4) if config.is_some() && stylesheet.is_none() => {
-            Some(b"tailwindConfig is for Tailwind CSS 3")
+            Some(VersionMismatch::Config)
         }
-        Some(Major::V3 { .. }) if stylesheet.is_some() => {
-            Some(b"tailwindStylesheet is for Tailwind CSS 4")
-        }
+        Some(Major::V3 { .. }) if stylesheet.is_some() => Some(VersionMismatch::Stylesheet),
         _ => None,
     };
     let bundled = match follows_plugin && (found.is_none() || version_mismatch.is_some()) {
@@ -415,13 +454,7 @@ pub(crate) fn for_file(
     };
     let is_bundled = bundled.is_some();
     let which = match (bundled.or(found), version_mismatch) {
-        (Some(found), Some(option)) if follows_plugin && !is_bundled => Err([
-            option,
-            b", and another version is in ",
-            &found.root,
-            b"\n  Run bun add -d prettier-plugin-tailwindcss, which brings its own",
-        ]
-        .concat()),
+        (Some(found), Some(mismatch)) if follows_plugin && !is_bundled => Err(mismatch(found.root)),
         (Some(found), _) => Ok(TailwindId {
             root: found.root,
             config: config.or_else(|| match found.version {
@@ -479,14 +512,13 @@ impl Classes {
         Some([start, in_some_directories, b" (", package, why, there, b")"].concat())
     }
 
-    /// Asks Tailwind about the unknown classes. `Err` is the message to print when Tailwind can't be asked for some
-    /// files. The answers for the other files are still stored.
-    pub(crate) fn ask(&self, environment: &Environment) -> Result<(), Vec<u8>> {
-        let fail = |why: &[u8]| [b"sortTailwindcss: ", why].concat();
+    /// Asks Tailwind about the unknown classes. If that fails for some files, the answers for the other files are still
+    /// stored.
+    pub(crate) fn ask(&self, environment: &Environment) -> Result<(), Error> {
         let mut known = self.known.lock();
-        let version_mismatch = known.version_mismatch.as_deref().map(fail);
+        let version_mismatch = (known.version_mismatch.clone()).map(Failure::VersionMismatch);
         if !known.groups.values().any(|it| !it.missing.is_empty()) {
-            return version_mismatch.map_or(Ok(()), Err);
+            return version_mismatch.map_or(Ok(()), |it| Err(Error::Tailwind(vec![it])));
         }
         // Ranks are relative to all the classes in one request, so the known classes are sent again. Sorted, so the
         // request is the same on every machine.
@@ -511,18 +543,13 @@ impl Classes {
             &Json::Object(vec![(b"groups".to_vec(), Json::Array(groups.collect()))]),
         );
         let answer = evaluate_input(environment, TAILWIND, &environment.cwd, &text)
-            .map_err(|why| fail(&why.message()))?;
-        let failures: Vec<Vec<u8>> = (version_mismatch.into_iter())
-            .chain(
-                known
-                    .store_answers(asked, &answer)
-                    .iter()
-                    .map(|it| fail(it)),
-            )
+            .map_err(|why| Error::Tailwind(vec![Failure::Script(why)]))?;
+        let failures: Vec<Failure> = (version_mismatch.into_iter())
+            .chain(known.store_answers(asked, &answer))
             .collect();
         match failures.is_empty() {
             true => Ok(()),
-            false => Err(failures.join(&b"\n"[..])),
+            false => Err(Error::Tailwind(failures)),
         }
     }
 }

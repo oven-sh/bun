@@ -16,6 +16,7 @@ use bun_ast::expr::{Data, Tag};
 use bun_ast::{Expr, Loc};
 use bun_clap::Values;
 use bun_core::strings;
+use bun_format::sort_imports::InvalidSettings;
 use bun_lint::context::Severity;
 use bun_lint::language::Tool;
 use bun_lint::linter::config::{InvalidGlob, glob_error};
@@ -73,7 +74,7 @@ enum Reason {
     PluginWithoutSpecifier,
     FractionalMaxWarnings,
     TooDeep,
-    SortImports(Vec<u8>),
+    SortImports(InvalidSettings),
     Glob(InvalidGlob),
 }
 
@@ -146,7 +147,7 @@ impl Reason {
             }
             Reason::FractionalMaxWarnings => b"maxWarnings must be a whole number".to_vec(),
             Reason::TooDeep => b"this value is nested too deeply".to_vec(),
-            Reason::SortImports(message) => message.clone(),
+            Reason::SortImports(error) => error.message(),
             Reason::Glob(error) => error.message(),
         }
     }

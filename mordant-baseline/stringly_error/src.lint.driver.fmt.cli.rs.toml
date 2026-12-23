@@ -1,2 +1,0 @@
-[bun_lint_driver]
-"stringly_error:src/lint/driver/fmt/cli.rs" = 1

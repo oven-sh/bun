@@ -31,6 +31,7 @@ pub(crate) mod verify;
 mod vue;
 pub(crate) mod writer;
 
+pub use error::OwnedSyntaxError;
 pub use js::is_probably_jsx;
 
 use crate::cursor::Region;
@@ -275,9 +276,9 @@ fn with_sorted_scripts(text: &[u8], how: &SortImports, parse: js::Parse<'_>) -> 
     })
 }
 
-/// Returns why `text` can't be parsed: Prettier's message and the error's byte offset in `text`, not counting a byte
-/// order mark. Returns `None` if it parses.
-pub fn syntax_error(text: &[u8], parser: Parser) -> Option<(Vec<u8>, u32)> {
+/// Returns why `text` can't be parsed: the error and its byte offset in `text`, not counting a byte order mark.
+/// Returns `None` if it parses.
+pub fn syntax_error(text: &[u8], parser: Parser) -> Option<(OwnedSyntaxError, u32)> {
     let original = text.strip_prefix(BOM).unwrap_or(text);
     let text = bun_core::strings::crlf_as_lf(original);
     let (content, front_matter_len) = without_front_matter(&text);
@@ -297,7 +298,7 @@ pub fn syntax_error(text: &[u8], parser: Parser) -> Option<(Vec<u8>, u32)> {
         };
         left -= 1;
     }
-    Some((error.message(), at as u32))
+    Some((error.into_owned(), at as u32))
 }
 
 /// True if `text`, where every line break is `\n`, has no syntax error.

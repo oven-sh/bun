@@ -4,8 +4,9 @@
 use super::Finished;
 use super::cli::Options;
 use super::config::{Configs, Conventions, Scope, oxc_glob, prettier_glob};
+use super::error::Error;
 use crate::gitignore::{self, Chain, GitIgnores, IgnoreSyntax, Like};
-use crate::run::{Fatal, Pool};
+use crate::run::Pool;
 use crate::walk::{AwaitTurn, Worker, walk_and_work};
 use crate::{fs, paths};
 use bun_collections::index_sort;
@@ -66,8 +67,8 @@ impl Meanwhile<'_> {
 /// The expansion of the arguments, in the order Prettier processes them.
 pub(crate) enum Expanded {
     File(Target),
-    /// An error message for the user. The exit code is 2.
-    Error(Vec<u8>),
+    /// The exit code is 2.
+    Error(Error),
 }
 
 /// How well a file's language is supported, judging by its name.
@@ -492,7 +493,7 @@ impl Ignored {
         options: &Options,
         cwd: &[u8],
         conventions: Conventions,
-    ) -> Result<Ignored, Fatal> {
+    ) -> Result<Ignored, Error> {
         let mut directories: Vec<&[u8]> = vec![b".git", b".sl", b".svn", b".hg", b".jj"];
         if !options.with_node_modules {
             directories.push(b"node_modules");
@@ -515,13 +516,11 @@ impl Ignored {
         // Prettier doesn't read `info/exclude`. It's chained to `.gitignore`, the first of `default`, which Git checks
         // before it.
         let cannot_read = |file: &[u8], error: &bun_sys::Error| {
-            let file = paths::relative(cwd, file);
-            Fatal::Fmt([b"Unable to read '", &file[..], b"': ", &fs::describe(error)].concat())
+            Error::CannotReadIgnoreFile(error.with_path(&paths::relative(cwd, file)))
         };
         let mut excludes = match is_oxfmt || options.ignore_path.is_some() {
             true => None,
-            false => gitignore::excludes_above(cwd)
-                .map_err(|(file, error)| cannot_read(&file, &error))?,
+            false => gitignore::excludes_above(cwd).map_err(|it| cannot_read(&it.path, &it))?,
         };
         if follows_git {
             // `GitIgnores` reads both files. It skips a file it can't read, but that's an error here.
@@ -537,7 +536,7 @@ impl Ignored {
         for file in options.ignore_path.as_deref().unwrap_or(default) {
             let file = paths::resolve(cwd, &paths::from_native(file));
             if is_oxfmt && options.ignore_path.is_some() && !fs::is_file(&file) {
-                return Err(Fatal::Fmt([&file[..], b": File not found"].concat()));
+                return Err(Error::IgnoreFileNotFound(file));
             }
             let excludes = excludes.take();
             match options.pipes.read(&file) {
@@ -664,7 +663,7 @@ fn search(
     // Git's ignore files that apply in `base`, or `None` if they aren't read.
     git: Option<GitIgnores>,
     (ignores_unknown, meanwhile): (bool, Option<&Meanwhile<'_>>),
-) -> Result<Vec<Target>, Fatal> {
+) -> Result<Vec<Target>, Error> {
     let mut found = Guarded::new(Vec::new());
     let reads_gitignore = git.is_some();
     let git = git.unwrap_or_default();
@@ -776,7 +775,7 @@ fn search(
         if !files.is_empty() {
             found.lock().append(&mut files);
         }
-        Ok((directories, now))
+        Ok::<_, Error>((directories, now))
     };
     let mut left = walk_and_work(pool, first, &visit, &start_worker)?;
     left.append(found.get_mut());
@@ -816,7 +815,7 @@ pub(crate) fn expand(
     patterns: &[Vec<u8>],
     error_on_unmatched_pattern: bool,
     meanwhile: Option<&Meanwhile<'_>>,
-) -> Result<Vec<Expanded>, Fatal> {
+) -> Result<Vec<Expanded>, Error> {
     let cwd = ignored.cwd.clone();
     let mut expanded = Vec::new();
     // Each entry keeps the argument as written, which is how Prettier echoes it.
@@ -830,14 +829,7 @@ pub(crate) fn expand(
         match fs::lstat(&path) {
             Some((fs::LinkKind::Link, ..)) => {
                 if error_on_unmatched_pattern {
-                    expanded.push(Expanded::Error(
-                        [
-                            b"Explicitly specified pattern \"",
-                            &raw_argument[..],
-                            b"\" is a symbolic link.",
-                        ]
-                        .concat(),
-                    ));
+                    expanded.push(Expanded::Error(Error::SymbolicLink(raw_argument.clone())));
                 }
             }
             Some((fs::LinkKind::File, size, linked)) => {
@@ -862,7 +854,7 @@ pub(crate) fn expand(
     for (entry, input, raw_argument) in entries {
         // The prefix of the paths that `fast-glob` returns, which they're sorted by.
         let mut pattern_base: (Vec<u8>, Vec<u8>) = (Vec::new(), cwd.clone());
-        let (mut found, empty_message): (Vec<Target>, &[u8]) = match entry {
+        let (mut found, if_empty): (Vec<Target>, fn(_) -> _) = match entry {
             Entry::File(path, size, linked) => {
                 // An ignored file's configuration isn't even read.
                 if ignored.ignores_file(&path, &None) {
@@ -882,10 +874,7 @@ pub(crate) fn expand(
                         hash_of_text: None,
                     }],
                 };
-                (
-                    found,
-                    b"Explicitly specified file was ignored due to negative glob patterns",
-                )
+                (found, Error::NegatedFile)
             }
             Entry::Directory(path) => {
                 // Prettier finds the files and then skips each one, so this isn't an error.
@@ -898,7 +887,7 @@ pub(crate) fn expand(
                 let how = (true, meanwhile);
                 let found = search(configs, pool, ignored, &path, all, all, any, git, how)?;
                 pattern_base = (paths::relative(&cwd, &path), path);
-                (found, b"No supported files were found in the directory")
+                (found, Error::EmptyDirectory)
             }
             Entry::Pattern => {
                 // `fast-glob`'s `removeLeadingDotSegment`
@@ -942,7 +931,7 @@ pub(crate) fn expand(
                     )?,
                     _ => Vec::new(),
                 };
-                (found, b"No files matching the pattern were found")
+                (found, Error::UnmatchedPattern)
             }
         };
         let skipped_a_match = ignored.skipped_a_match.swap(false, Ordering::Relaxed);
@@ -951,9 +940,7 @@ pub(crate) fn expand(
             if skipped_a_match {
                 is_anything_ignored = true;
             } else if error_on_unmatched_pattern {
-                expanded.push(Expanded::Error(
-                    [empty_message, b": \"", raw_argument, b"\"."].concat(),
-                ));
+                expanded.push(Expanded::Error(if_empty(raw_argument.to_vec())));
             }
             continue;
         }
@@ -977,10 +964,7 @@ pub(crate) fn expand(
         && error_on_unmatched_pattern
         && !Meanwhile::has_found_files(meanwhile)
     {
-        let patterns = patterns.join(&b' ');
-        expanded.push(Expanded::Error(
-            [b"No matching files. Patterns: ", &patterns[..]].concat(),
-        ));
+        expanded.push(Expanded::Error(Error::NoMatchingFiles(patterns.to_vec())));
     }
     Ok(expanded)
 }
@@ -993,7 +977,7 @@ pub(crate) fn expand_as_oxfmt(
     patterns: &[Vec<u8>],
     error_on_unmatched_pattern: bool,
     meanwhile: Option<&Meanwhile<'_>>,
-) -> Result<Vec<Expanded>, Fatal> {
+) -> Result<Vec<Expanded>, Error> {
     let cwd = ignored.cwd.clone();
     let (mut targets, mut globs, mut excluded) = (Vec::new(), Vec::new(), Vec::new());
     for pattern in patterns {
@@ -1013,7 +997,7 @@ pub(crate) fn expand_as_oxfmt(
         // Something that exists isn't a pattern, whatever it looks like.
         match strings::index_of_any(normalized, b"*?[{").is_some() && !bun_sys::exists(&path) {
             true => match glob_error(normalized) {
-                Some(pattern_error) => return Err(Fatal::Fmt(pattern_error.message())),
+                Some(pattern_error) => return Err(Error::InvalidGlob(pattern_error)),
                 None => globs.push(oxc_glob(normalized)),
             },
             false => targets.push(path),
@@ -1096,8 +1080,7 @@ pub(crate) fn expand_as_oxfmt(
     pool.sort_by_path(&mut found, |it| &it.path);
     found.dedup_by(|a, b| a.path == b.path);
     if found.is_empty() && error_on_unmatched_pattern && !Meanwhile::has_found_files(meanwhile) {
-        let error = b"Expected at least one target file. All matched files may have been excluded by ignore rules.";
-        return Ok(vec![Expanded::Error(error.to_vec())]);
+        return Ok(vec![Expanded::Error(Error::NoTargetFile)]);
     }
     Ok(found.into_iter().map(Expanded::File).collect())
 }

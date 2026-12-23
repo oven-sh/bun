@@ -1,5 +1,6 @@
 //! Formats the code embedded in a component. This is the plugin's `embed.ts`, from `textToDoc` on.
 
+use super::Reason;
 use super::doc::{self, Brace, Code, Js, JsKind, JsPlace, Parser};
 use super::print::preformatted_body;
 use crate::html::js::{self, Hug, Parse, Piece, SourceType, Syntax};
@@ -30,9 +31,9 @@ pub(crate) struct CodeSettings<'o> {
     pub(crate) stack: &'o Stack,
     /// Parses a program.
     pub(crate) parse: Parse<'o>,
-    /// Code that was left unformatted because it doesn't parse. Each entry is the error message and its offset in the
+    /// Code that was left unformatted because it doesn't parse. Each entry is the reason and its offset in the
     /// component.
-    pub(crate) unformatted: &'o RefCell<Vec<(Vec<u8>, u32)>>,
+    pub(crate) unformatted: &'o RefCell<Vec<(Reason, u32)>>,
 }
 
 /// True if `e`'s printed form starts with something that Svelte reads differently right after `brace`:
@@ -419,21 +420,20 @@ fn write_printed_text(
     Ok(true)
 }
 
-/// Returns the error message and offset for `content`, a `<script>` body that can't be formatted.
+/// Returns the reason and offset for `content`, a `<script>` body that can't be formatted.
 #[cold]
-fn error_in_script(content: &[u8], parse: Parse<'_>) -> (Vec<u8>, u32) {
+fn error_in_script(content: &[u8], parse: Parse<'_>) -> (Reason, u32) {
     let mut error = None;
     parse.module(b"dummy.ts", content, &mut |file| {
         error = prettier_rejection(file, TypesInJavaScript::Rejected);
     });
-    error.map_or_else(
-        || message_and_offset(SyntaxError(Message::CannotBeFormatted, 0)),
-        |it| (it.message, it.at),
-    )
+    let at = error.as_ref().map_or(0, |it| it.at);
+    let reason = error.map_or(Reason::Syntax(Message::CannotBeFormatted), Reason::Script);
+    (reason, at)
 }
 
-fn message_and_offset(SyntaxError(message, at): SyntaxError) -> (Vec<u8>, u32) {
-    (message.text().as_bytes().to_vec(), at)
+fn reason_and_offset(SyntaxError(message, at): SyntaxError) -> (Reason, u32) {
+    (Reason::Syntax(message), at)
 }
 
 /// `formatBodyContent`
@@ -464,7 +464,7 @@ fn write_body(
         write_printed_text(out, settings.options, |options, printed| {
             crate::css::format(content, parser, options, &mut Default::default(), printed)
         })
-        .map_err(message_and_offset)
+        .map_err(reason_and_offset)
     };
     let written = match parser {
         Parser::TypeScript => program(Syntax::TypeScript, out),
@@ -473,7 +473,7 @@ fn write_body(
             let parser = crate::json::Parser::Json;
             crate::json::format(content, parser, options, &mut Default::default(), printed)
         })
-        .map_err(message_and_offset),
+        .map_err(reason_and_offset),
         Parser::Css => style_sheet(crate::css::Parser::Css, out),
         Parser::Scss => style_sheet(crate::css::Parser::Scss, out),
         Parser::Less => style_sheet(crate::css::Parser::Less, out),
@@ -484,12 +484,9 @@ fn write_body(
     out.hardline();
     // The plugin writes the error to stderr and keeps the tag's content as is, except for the line breaks at both
     // ends.
-    let is_written = written == Ok(true);
-    if let Err((message, at)) = written {
-        settings
-            .unformatted
-            .borrow_mut()
-            .push((message, start + at));
+    let is_written = matches!(written, Ok(true));
+    if let Err((reason, at)) = written {
+        settings.unformatted.borrow_mut().push((reason, start + at));
     }
     if !out.end_attempt(attempt, is_written) {
         let mut write = doc::Write {

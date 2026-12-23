@@ -46,9 +46,18 @@ pub(crate) struct SyntaxError<'a> {
     /// The namespace of `name`, if that's an element's name.
     pub(crate) prefix: &'a [u8],
     /// The name quoted in the message. For a character, it's the text starting at that character.
+    #[cfg_attr(mordant, allow(stringly_error))] // `else if` is the name of a block.
     pub(crate) name: &'a [u8],
     /// `_isInExpansionForm()`, when it was thrown by the lexer.
     pub(crate) is_in_expansion_form: bool,
+}
+
+/// A [`SyntaxError`] that outlives the text.
+pub struct OwnedSyntaxError {
+    kind: ErrorKind,
+    #[cfg_attr(mordant, allow(stringly_error))] // `else if` is the name of a block.
+    name: Vec<u8>,
+    is_in_expansion_form: bool,
 }
 
 impl<'a> SyntaxError<'a> {
@@ -62,13 +71,26 @@ impl<'a> SyntaxError<'a> {
         }
     }
 
+    pub(crate) fn into_owned(self) -> OwnedSyntaxError {
+        OwnedSyntaxError {
+            kind: self.kind,
+            name: match (self.kind, self.prefix) {
+                (ErrorKind::UnexpectedCharacter, _) => {
+                    self.name[..bun_core::lexer::char_and_size(self.name, 0).1].to_vec()
+                }
+                (_, b"") => self.name.to_vec(),
+                (_, prefix) => [&b":"[..], prefix, b":", self.name].concat(),
+            },
+            is_in_expansion_form: self.is_in_expansion_form,
+        }
+    }
+}
+
+impl OwnedSyntaxError {
     /// `error.msg`
-    pub(crate) fn message(&self) -> Vec<u8> {
+    pub fn message(&self) -> Vec<u8> {
         use ErrorKind::*;
-        let name = match self.prefix {
-            b"" => self.name.to_vec(),
-            prefix => [&b":"[..], prefix, b":", self.name].concat(),
-        };
+        let name = &self.name;
         let (before, after): (&str, &str) = match self.kind {
             UnexpectedCharacter => ("Unexpected character \"", "\""),
             UnknownEntity => (
@@ -129,10 +151,6 @@ impl<'a> SyntaxError<'a> {
         };
         let name: &[u8] = match (self.kind, &name[..]) {
             (UnexpectedCharacter, [] | [0, ..]) => b"EOF",
-            (UnexpectedCharacter, text) => {
-                let len = bun_core::lexer::char_and_size(text, 0).1;
-                text.get(..len).unwrap_or(text)
-            }
             (IcuWithoutClosingBrace | IcuWithoutOpeningBrace | Other, _) => b"",
             (_, name) => name,
         };

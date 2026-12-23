@@ -187,14 +187,14 @@ fn exclude_file_above(directory: &[u8]) -> Option<(&[u8], Vec<u8>)> {
 
 /// Returns the `info/exclude` of the repository that contains `directory`, parsed like Prettier would. `Err` if the
 /// file exists but can't be read.
-pub(crate) fn excludes_above(directory: &[u8]) -> Result<Chain, (Vec<u8>, bun_sys::Error)> {
+pub(crate) fn excludes_above(directory: &[u8]) -> bun_sys::Result<Chain> {
     let Some((root, file)) = exclude_file_above(directory) else {
         return Ok(None);
     };
     match fs::read(&file) {
         Ok(text) => Ok(with_excludes(None, root, &text, IgnoreSyntax::Prettier)),
         Err(error) if error.get_errno() == bun_sys::E::ENOENT => Ok(None),
-        Err(error) => Err((file, error)),
+        Err(error) => Err(error.with_path(&file)),
     }
 }
 

@@ -84,25 +84,28 @@ impl Rejection {
 }
 
 macro_rules! messages {
-    ($($name:ident = $text:literal,)*) => {
-        /// An error message.
+    (#[$doc:meta] enum $enum:ident; $($name:ident = $text:literal,)*) => {
+        #[$doc]
         #[repr(u8)]
         #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-        pub enum Message {
+        pub enum $enum {
             $($name,)*
         }
 
-        impl Message {
+        impl $enum {
             pub fn text(self) -> &'static str {
                 match self {
-                    $(Message::$name => $text,)*
+                    $($enum::$name => $text,)*
                 }
             }
         }
     };
 }
+pub(crate) use messages;
 
 messages! {
+    /// An error message.
+    enum Message;
     UnexpectedEnd = "Unexpected end of file",
     NestedTooDeeply = "This file is nested too deeply",
     TooLarge = "The file is too large",

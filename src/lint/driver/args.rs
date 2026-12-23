@@ -1,6 +1,7 @@
 //! Parses a command line the way optionator, ESLint's option parser, does. The flags are a
 //! `bun_clap` table, which also prints the help.
 
+use crate::fmt::cli::InvalidFlag;
 use crate::format::Format;
 use crate::paths;
 use bun_clap as clap;
@@ -109,7 +110,7 @@ pub enum UsageError {
     EmptyExtension(usize),
     TsconfigMissing(Vec<u8>),
     UnsupportedFlag(&'static [u8]),
-    Fmt(Vec<u8>),
+    Fmt(InvalidFlag),
 }
 
 impl UsageError {
@@ -256,14 +257,10 @@ impl UsageError {
                 b"\" does not exist, Please provide a valid tsconfig file.",
             ],
             UsageError::UnsupportedFlag(flag) => &[b"bun lint does not support --", flag],
-            UsageError::Fmt(message) => &[message],
+            UsageError::Fmt(error) => &[&error.message()],
         };
         parts.concat()
     }
-}
-
-pub(crate) fn error<T>(parts: &[&[u8]]) -> Result<T, UsageError> {
-    Err(UsageError::Fmt(parts.concat()))
 }
 
 /// One parsed command-line argument.

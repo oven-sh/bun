@@ -355,7 +355,7 @@ class SecureChannel {
     if (!this.hasReadGoodbye && !this.hasFailed) $sys.tlsFeed(this.id, input);
     if (input && has(this.owner, "onRecords")) this.owner.onRecords(input.length);
     // A stream below may answer inside a write, and that must not overtake what has been read.
-    if (!this.hasBegun || this.feeds++) return;
+    if (!this.hasBegun || this.isClosed || this.feeds++) return;
     try {
       this.isInEvent = !!isEvent;
       do ((this.feeds = 1), this.#read());

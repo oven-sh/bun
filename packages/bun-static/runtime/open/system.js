@@ -16,6 +16,7 @@
  * - tick(f, args) comes before a tick is queued.
  * - takeInput() comes after immediates and after tasks, where Bun polls even if nothing keeps it alive.
  * - mail has the queues of mail.js.
+ * - requests lets a call that blocks send those of fetch. See exchange.js.
  * - handOver() and shareChannels() come when the engine takes the lead.
  */
 const SYSTEM_HOOKS = Object.create(null);

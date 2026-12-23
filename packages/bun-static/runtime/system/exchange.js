@@ -158,11 +158,13 @@ class Link {
   constructor(key, options) {
     [this.key, this.isUnix] = [key, !!options.path];
     const pass = name => value =>
-      this.user
-        ? ($prelude.noteTask(), this.user.hear(name, value))
-        : this.missed
-          ? (this.missed.push([name, value]), this.dozer?.deref()?.wake())
-          : (name === "data" && isLastChunk(value, 0)) || this.close();
+      isBlocked && (name === "close" || (name === "data" && this.user?.stage !== TUNNEL))
+        ? $prelude.soon(pass(name), value)
+        : this.user
+          ? ($prelude.noteTask(), this.user.hear(name, value))
+          : this.missed
+            ? (this.missed.push([name, value]), this.dozer?.deref()?.wake())
+            : (name === "data" && isLastChunk(value, 0)) || this.close();
     this.socket = connect(options, {
       open: pass("open"),
       data: pass("data"),
@@ -274,6 +276,50 @@ class Trace {
 const links = new Set();
 // The collection may find that nothing wants a body which is still coming.
 $prelude.hooks.loosen = () => links.forEach(link => link.user?.doze());
+
+// Bun's thread sends requests while the program waits for a child or sleeps. Here such a call has to do that, and a response waits in the kernel.
+
+/** No code of the program may run. */
+let isBlocked = false;
+const [MIN_LAG, MAX_LAG, MAX_PAUSE] = [10, 1000, 100];
+/** Returns the longest time for which one of them could have gone on, and how long the next call can wait. */
+function advanceLinks() {
+  const context = $sys.context();
+  let [lag, pause] = [0, Infinity];
+  if (isBlocked) return [lag, pause];
+  try {
+    isBlocked = true;
+    links.forEach(link => {
+      if (!link.user?.canSendAlone) return;
+      const time = $prelude.clock(1) - link.socket.since;
+      const hasAdvanced = link.socket.advance(link.user.stage === TUNNEL);
+      if (hasAdvanced === undefined) return;
+      if (hasAdvanced || link.user.upload?.sendFile()) [lag, pause] = [Math.max(lag, time), 0];
+      else pause = Math.min(pause, Math.ceil(time / 16), MAX_PAUSE);
+    });
+  } finally {
+    ((isBlocked = false), $sys.setContext(context));
+  }
+  return [lag, pause];
+}
+/** Sleeps for as much of that time as there is something to send. Returns the rest. */
+function sendDuring(time) {
+  const end = $prelude.clock(1) + time;
+  for (let pause; time > 0 && (pause = advanceLinks()[1]) < Infinity; time = end - $prelude.clock(1))
+    if (pause) $sys.sleepFor(Math.min(pause, time));
+  return Math.max(time, 0);
+}
+$prelude.hooks.requests = {
+  advance: () => advanceLinks()[1],
+  sendDuring,
+  /** Before an exit, for those that would have left while the program computed. */
+  catchUp() {
+    let isLate = false;
+    links.forEach(({ socket }) => (isLate ||= !socket.isOpen && $prelude.clock(1) > socket.since + MIN_LAG));
+    if (isLate) sendDuring(Math.min(advanceLinks()[0], MAX_LAG));
+  },
+};
+
 const SWEEP_TIME = 5000;
 let sweeper;
 /** A busy program may never get to such a collection by itself. The longer a body stays unread, the rarer these are. */
@@ -357,6 +403,8 @@ class Exchange {
   isCutShort;
   hasBody;
   hasTurn;
+  /** Whether the handshake calls a function of the program. */
+  callsCheck;
   proxy;
   proxyLines;
   abort = () => this.fail(this.plan.signal.reason, true);
@@ -436,8 +484,13 @@ class Exchange {
     try {
       if (this.stage !== DONE) this[event](value);
     } catch (error) {
-      this.fail(error, event === "data" && this.coding);
+      this.failInTurn(error, event === "data" && this.coding);
     }
+  }
+  failInTurn(error, isUrgent) {
+    if (!isBlocked) return this.fail(error, isUrgent);
+    this.link?.socket.close();
+    $prelude.soon(() => this.stage === DONE || this.fail(error));
   }
   error(code, message = MESSAGES[code] && `${code}: ${MESSAGES[code]}`, facts, Class = TypeError) {
     const { origin, href } = (!this.source && this.firstURL) || this.plan.url;
@@ -449,6 +502,10 @@ class Exchange {
 
   // Sending
 
+  /** Whether there is more to send, and that needs no code of the program. */
+  get canSendAlone() {
+    return !this.isSent && !this.streams && !this.source && !this.callsCheck;
+  }
   turn() {
     if (waiting >= MAX_WAITING) return queued.push(this);
     (waiting++, (this.hasTurn = true));
@@ -466,6 +523,7 @@ class Exchange {
     const hasSecurePeer = proxy ? proxy.protocol === "https:" : isSecure;
     const tls = isSecure || hasSecurePeer ? this.plan.tls() : null;
     if (tls === undefined) throw this.error("FailedToOpenSocket");
+    this.callsCheck = !!tls?.checkServerIdentity;
     this.proxyLines = proxy
       ? missingLines(proxies.fields, { "Proxy-Authorization": credentialsOf(proxy) }) + linesOf(proxies.fields)
       : "";
@@ -526,6 +584,7 @@ class Exchange {
     );
     [this.isSent, this.hasBody] = [false, !!load || content?.length > 0];
     const isLarge = !!content && content.length >= 16384;
+    if (isLarge || load) link.socket.since = $prelude.clock(1);
     const last = !content?.length
       ? head
       : isLarge
@@ -543,7 +602,7 @@ class Exchange {
       if (hasRoom) this.drain();
       if (this.link && this.isPaused) this.pause();
     };
-    (this.upload = load.sinkTo(link.socket, end, error => this.fail(error))).begin();
+    (this.upload = load.sinkTo(link.socket, end, error => this.failInTurn(error))).begin(isBlocked);
   }
   drain() {
     this.watchTime();
@@ -575,6 +634,7 @@ class Exchange {
   /** Until the reader has caught up. The upload goes on meanwhile, since the program may finish that first. */
   pause() {
     const { link } = this;
+    if (link.dozer) this.wake();
     ((this.isPaused = true), link.socket.pause(), link.allow(0));
     if (!this.upload) (this.letGo(), link.socket.hold(false));
   }
@@ -597,7 +657,9 @@ class Exchange {
   /** Whether nothing waits for the body. */
   get isNeglected() {
     const { source } = this;
-    if (!source || !this.isSent || source.ending.isWatched) return false;
+    // Only the connection may have the code that waits to write more of a stream.
+    const canEnd = this.isSent || (this.isPaused && !this.streams);
+    if (!source || !canEnd || source.ending.isWatched) return false;
     return !source.lock || (!source.lock.requests.length && !source.lock.closed.isWatched);
   }
   /** Lets go until more arrives, or something waits for that. */
@@ -605,7 +667,7 @@ class Exchange {
     const { link, source } = this;
     if (!this.isNeglected) return;
     (this.letGo(true), (link.dozer = this.trace.reference));
-    if (!source.lock) link.socket.hold(false);
+    if (!source.lock && !this.upload) link.socket.hold(false);
   }
   wake() {
     const { link } = this;
@@ -727,7 +789,7 @@ class Exchange {
         status,
         statusText,
         fields,
-        hasBody ? Body.ofSource(this.source) : NO_BODY,
+        hasBody ? Body.ofDownload(this.source) : NO_BODY,
         plan.url.href,
         !!this.firstURL,
       ),
@@ -823,7 +885,6 @@ class Exchange {
   decode(bytes) {
     return (this.decoder ??= new (require("./compression").Decompressor)(this.coding)).push(bytes, MAX_CHUNK);
   }
-  /** Decodes the first piece of a whole body that has had no reader. Returns whether that is all, which is then in "unread". */
   decodeFirstPiece() {
     const bytes = joinOwned(this.unread.splice(0));
     this.unreadSize = 0;
@@ -835,6 +896,7 @@ class Exchange {
       this.fail(this.decodingError());
     }
   }
+  /** Decodes the first piece of a whole body that has had no reader. Returns whether that is all, which is then in "unread". */
   decodeAhead() {
     if (this.decoder || this.isCutShort) return false;
     this.decodeFirstPiece();
@@ -870,6 +932,7 @@ class Exchange {
   /** Gives a waiting reader all that has arrived. */
   deliver(isAsked) {
     const { source, link } = this;
+    if (link?.dozer) this.wake();
     // For one job, the signal can still fail the next read.
     const endsLater = isAsked && this.unreadSize > 0 && this.plan.signal;
     if (this.stage === DONE && source.accepts() && this.plan.signal?.aborted) return this.abort();

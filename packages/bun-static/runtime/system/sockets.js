@@ -9,12 +9,16 @@
 // Verified connections with the same context and "sessionKey" resume each other's sessions, as in session_cache.rs.
 
 const { has, Channel, SecureChannel, codedError } = require("./channels");
-const { inThread } = require("./loop");
+const { READABLE, WRITABLE, inThread, peekAtLatestJob } = require("./loop");
 
-const [AI_ADDRCONFIG, EAI_AGAIN] = [32, -3];
+const [AI_ADDRCONFIG, EAI_AGAIN, EPIPE, ECONNRESET, POLLRDHUP] = [32, -3, -32, -104, 0x2000];
+/** Any server waits so long for a request. */
+const PATIENCE = 500;
 const [NAME_LIFETIME, MAX_NAMES, ATTEMPT_DELAY] = [30e3, 256, 250];
 const contextFor = options => require("./contexts").contextFor(options);
 const failure = (errno, syscall) => require("./errors").systemError(errno, syscall);
+const lookupError = (host, errno) =>
+  Object.assign(codedError(errno === EAI_AGAIN ? "EAI_AGAIN" : "ENOTFOUND", `cannot resolve ${host}`), { errno });
 const MAX_SESSIONS = 32;
 const addressIn = name => $sys.addressBytes(name.replace(/(?<=:.*)%[\da-z.:-]+$/i, ""));
 function withoutBrackets(host) {
@@ -23,17 +27,18 @@ function withoutBrackets(host) {
 }
 
 const names = new Map();
-/** Calls back with a list of addresses that alternates between the families, or an error of getaddrinfo. */
+/** Calls back with a list of addresses that alternates between the families, or an error of getaddrinfo. That may be at any time. */
 function lookUp(host, callback) {
-  if ($sys.addressBytes(host)) return $prelude.soon(callback, [host]);
-  if (/(^|\.)localhost\.?$/i.test(host)) return $prelude.soon(callback, ["::1", "127.0.0.1"]);
+  if ($sys.addressBytes(host)) return callback([host]);
+  if (/(^|\.)localhost\.?$/i.test(host)) return callback(["::1", "127.0.0.1"]);
   const known = names.get(host);
   if (known?.waiting) return void known.waiting.push(callback);
-  if (known?.until > performance.now()) return $prelude.soon(callback, known.found);
+  if (known?.until > performance.now()) return callback(known.found);
   const entry = { waiting: [callback], until: 0, found: undefined };
   if (names.size >= MAX_NAMES) names.clear();
   names.set(host, entry);
   function finish(found) {
+    if (!entry.waiting) return;
     if (typeof found !== "number") {
       const [same, others] = [true, false].map(x =>
         found.filter(a => (a.includes(":") === found[0].includes(":")) === x),
@@ -41,13 +46,14 @@ function lookUp(host, callback) {
       entry.found = found = [...new Set([...same.flatMap((a, n) => [a, others[n] ?? a]), ...others])];
       entry.until = performance.now() + NAME_LIFETIME;
     }
-    for (const f of entry.waiting) $prelude.soon(f, found);
+    for (const f of entry.waiting) f(found);
     entry.waiting = undefined;
   }
   // The flag hides a name of the loopback on a machine that has no other address of that family.
   const again = found =>
     typeof found !== "number" || found === EAI_AGAIN ? finish(found) : inThread(finish, $sys.lookUpHost, host, 0, 0);
   inThread(again, $sys.lookUpHost, host, 0, AI_ADDRCONFIG);
+  peekAtLatestJob(found => typeof found === "number" || finish(found));
 }
 
 function inOrder(addresses) {
@@ -73,31 +79,62 @@ class Connection {
   #sessions;
   /** One that has come before the server is verified. */
   #earlySession;
+  /** When it last got any further. */
+  since = $prelude.clock(1);
+  /** Tries the next address, which a task or the timer would also do. */
+  #next;
+  /** Starts again. That is only done once, and before "open". */
+  #redial;
   constructor({ host = "localhost", port, path, tls, sendsProbes = true, sessionKey }, handlers) {
     [this.#sendsProbes, this.#sessionKey] = [sendsProbes, sessionKey];
     this.handlers = handlers;
     this.host = withoutBrackets(host);
-    const start = found =>
-      typeof found !== "number"
-        ? this.#attempt(inOrder(found), path === undefined ? +port : -1, tls)
-        : this.onFailure(
-            Object.assign(codedError(found === EAI_AGAIN ? "EAI_AGAIN" : "ENOTFOUND", `cannot resolve ${host}`), {
-              errno: found,
-            }),
-          );
-    path === undefined ? lookUp(this.host, start) : $prelude.soon(start, [path]);
+    const take = found => {
+      if (typeof found === "number") return $prelude.soon(() => this.onFailure(lookupError(host, found)));
+      const dial = () => this.#attempt(inOrder(found), path === undefined ? +port : -1, tls);
+      this.#next = this.#redial = dial;
+      $prelude.soon(() => this.#stage === "lookup" && dial());
+    };
+    path === undefined ? lookUp(this.host, take) : take([path]);
+  }
+  get isOpen() {
+    return this.#stage === "transfer";
+  }
+  /** Does what the event loop would, but only reads if it has to. Returns whether it has done anything, or undefined if it is closed. */
+  advance(reads) {
+    if (this.#isClosed) return;
+    if (this.#stage === "lookup" && !this.#next) $prelude.hooks.takeJobs();
+    const isDue = !this.#attempts.size || $prelude.clock(1) > this.since + ATTEMPT_DELAY;
+    for (let channel of this.channel ? [this.channel] : this.#attempts) {
+      while (channel.below) channel = channel.below;
+      const output = channel.isConnecting || channel.unsent ? WRITABLE : 0;
+      const events = $sys.socketEvents(channel.fd, output | (reads || this.#stage === "tls" ? READABLE : 0));
+      if (events) return (channel.watch.callback(events), true);
+    }
+    return isDue && !!this.#next && (this.#next(), true);
+  }
+  /** The program may have been busy for so long that the server has given up. Returns whether it has started again. */
+  #redialIfLate(channel) {
+    const [redial, { since }] = [this.#redial, this];
+    this.since = $prelude.clock(1);
+    if (!redial || this.since < since + PATIENCE) return false;
+    if (channel.fd >= 0 && !$sys.socketEvents(channel.fd, POLLRDHUP)) return false;
+    this.channel = this.#redial = undefined;
+    return (channel.close(), this.#giveUp(), redial(), true);
   }
   #attempt(addresses, port, tls) {
     if (this.#isClosed) return;
-    this.#stage = "connect";
+    [this.#stage, this.since, this.#next] = ["connect", $prelude.clock(1)];
     clearTimeout(this.#timer);
     const next = () => this.#attempt(addresses, port, tls);
     const onClose = errno => {
       this.#attempts.delete(channel);
+      if ((errno === ECONNRESET || errno === EPIPE) && this.#redialIfLate(channel)) return;
       if (addresses.length) next();
       else if (!this.#attempts.size) (names.delete(this.host), this.onFailure(failure(errno, "connect")));
     };
     const onOpen = () => {
+      if (this.#redialIfLate(channel)) return;
       (this.#attempts.delete(channel), this.#giveUp());
       (this.channel = channel).owner = this;
       this.fd = fd;
@@ -110,13 +147,13 @@ class Connection {
     const channel = fd >= 0 && new Channel(fd, { onOpen, onClose }, true);
     if (!channel) return onClose(fd);
     (this.#attempts.add(channel), channel.hold(this.#isHeld));
-    if (addresses.length) this.#timer = setTimeout(next, ATTEMPT_DELAY).unref();
+    if (addresses.length) this.#timer = setTimeout((this.#next = next), ATTEMPT_DELAY).unref();
   }
   #giveUp() {
     clearTimeout(this.#timer);
     for (const channel of this.#attempts) channel.close();
     this.#attempts.clear();
-    this.#timer = undefined;
+    this.#timer = this.#next = undefined;
   }
   /** Behind a proxy, "servername" has to name the server. It may be an address. */
   startTLS(given, mayResume = false) {
@@ -152,6 +189,9 @@ class Connection {
     return Object.assign(codedError("ERR_TLS_CERT_ALTNAME_INVALID", "checkServerIdentity has refused"), { cause });
   }
 
+  onRecords() {
+    if (this.#stage === "tls") this.#redialIfLate(this.channel);
+  }
   onHandshake(isComplete, error) {
     if (error?.code === "UNSPECIFIED") error.code = $sys.tlsAsk(this.channel.id, "refusal");
     const refusal = isComplete ? this.#tls.rejectUnauthorized !== false && (error ?? this.#refusal()) : error;
@@ -168,7 +208,7 @@ class Connection {
     sessions.forEach((_, oldest) => sessions.size > MAX_SESSIONS && sessions.delete(oldest));
   }
   onOpen() {
-    this.#stage = "transfer";
+    [this.#stage, this.#redial] = ["transfer"];
     this.handlers.open();
   }
   onData(bytes) {

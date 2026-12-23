@@ -10,7 +10,7 @@ use super::tokenizer::is_void_tag;
 use crate::FormatOptions;
 use crate::css::doc::{self, Doc, Elements, IndentCommand, Line};
 use crate::front_matter::Language;
-use crate::options::{EmbeddedLanguageFormatting, QuoteStyle};
+use crate::options::{EmbeddedLanguageFormatting, JavaScriptParser, QuoteStyle};
 use crate::stack::Stack;
 use crate::text;
 use bun_core::strings;
@@ -63,6 +63,7 @@ pub(crate) struct Printer<'a> {
     pub(crate) source: &'a [u8],
     pub(crate) front_matter: &'a [u8],
     pub(crate) options: &'a FormatOptions,
+    pub(crate) parse_javascript: Option<JavaScriptParser<'a>>,
     /// `options.htmlWhitespaceSensitivity !== "ignore"`
     pub(crate) is_white_space_sensitive: bool,
     pub(crate) out: &'a mut Elements,
@@ -398,8 +399,8 @@ impl<'a> Printer<'a> {
         if tag == b"script" {
             let source_type = embed::source_type_of_script(value_of(b"src"), value_of(b"type"))?;
             let indent_level = self.out.indent_level() + 1;
-            return embed::print_script(code, source_type, indent_level, self.options)
-                .map(Embedded::Script);
+            let how = (self.options, self.parse_javascript);
+            return embed::print_script(code, source_type, indent_level, how).map(Embedded::Script);
         }
         if !matches!(value_of(b"lang"), Value::NoAttribute | Value::Text(b"css")) {
             return None;

@@ -848,8 +848,17 @@ fn format(
             return finish(done, out, "Svelte");
         }
         Some(Kind::Handlebars) => {
-            let done =
-                bun_format::handlebars::format(text, options, &mut scratch.handlebars, &mut out);
+            let plain = Resolved::default();
+            let parse = |code: Code<'_>, then: Then<'_>| {
+                parse_code(code, &plain, (atoms, memory), then);
+            };
+            let done = bun_format::handlebars::format(
+                text,
+                options,
+                Some(&parse),
+                &mut scratch.handlebars,
+                &mut out,
+            );
             if verifies && done.is_ok() && out != text {
                 match bun_format::handlebars::has_same_meaning(text, &out, options) {
                     Ok(true) => {}

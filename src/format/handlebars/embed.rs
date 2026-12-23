@@ -5,7 +5,7 @@ use crate::html::js::{SourceType, Syntax, write_program};
 use crate::ir::element::{FormatElement, LineMode, Tag};
 use crate::ir::run;
 use crate::js::context::JsFormatContext;
-use crate::options::{Flavor, HtmlRoot, InHtml, LineEnding, LineWidth};
+use crate::options::{Flavor, HtmlRoot, InHtml, JavaScriptParser, LineEnding, LineWidth};
 use crate::{FormatOptions, html};
 use bun_core::strings;
 
@@ -47,7 +47,7 @@ pub(super) fn print_script(
     code: &[u8],
     source_type: SourceType,
     indent_level: usize,
-    options: &FormatOptions,
+    (options, parse_javascript): (&FormatOptions, Option<JavaScriptParser<'_>>),
 ) -> Option<Script> {
     let mut options = FormatOptions {
         line_ending: LineEnding::Lf,
@@ -58,7 +58,9 @@ pub(super) fn print_script(
         root: HtmlRoot::Program,
         ..InHtml::default()
     };
-    let context = JsFormatContext::without_file(options.clone(), &crate::js::comments::NO_COMMENTS);
+    let mut context =
+        JsFormatContext::without_file(options.clone(), &crate::js::comments::NO_COMMENTS);
+    context.parse_javascript = parse_javascript;
     let mut scratch = run::Scratch::default();
     let mut will_break = false;
     let root = run::write_with(context, code, &mut scratch, |f| {

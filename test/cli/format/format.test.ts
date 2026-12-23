@@ -2768,6 +2768,15 @@ describe.concurrent("bun fmt", () => {
       expect(result.exitCode).toBe(0);
     });
 
+    test.each(["{}", '{ "plugins": ["@ianvs/prettier-plugin-sort-imports"] }'])(
+      "--debug-check counts the letters of a script with %s",
+      async config => {
+        const files = { ".prettierrc": config, "a.hbs": '<script>a = <a b="&apos;" />;</script>' };
+        const result = await format(files, ["--debug-check", "a.hbs"]);
+        expect(result.stderr).toBe(problem("a.hbs", "Not formatted, because formatting would change its meaning"));
+      },
+    );
+
     test("keeps its meaning from stdin", async () => {
       const [before, after] = templates.doctype;
       const result = await format({}, ["--stdin-filepath", "a.hbs"], { stdin: before });
@@ -12076,6 +12085,13 @@ describe.concurrent("line breaks, byte order marks and encodings", () => {
     const result = await format({}, [...range, `--stdin-filepath=${name}`], { stdin: marked.replace(/[«»]/g, "") });
     expect(result.raw).toBe(printed);
     expect(result.exitCode).toBe(0);
+  });
+
+  // Prettier prints `(await)[(b, c)];`.
+  test("a range that is neither a module nor a script by itself is refused", async () => {
+    const stdin = "async function a() {\n  await  [b, c];\n  <!-- d\n  e;\n}\n";
+    const result = await format({}, ["--range-start=23", "--range-end=50", "--stdin-filepath=a.cjs"], { stdin });
+    expect(result).toMatchObject({ raw: "", exitCode: 2 });
   });
 
   test("--insert-pragma in a file whose first \\r isn't followed by \\n", async () => {

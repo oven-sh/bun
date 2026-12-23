@@ -21,7 +21,7 @@ mod tokenizer;
 mod verify;
 
 use crate::css::doc::{self, Elements};
-use crate::options::HtmlWhitespaceSensitivity;
+use crate::options::{HtmlWhitespaceSensitivity, JavaScriptParser};
 use crate::range::{Offsets, normalized_len};
 use crate::stack::Stack;
 use crate::syntax_error::{Message, Rejected, Rejection};
@@ -134,24 +134,36 @@ pub fn has_same_meaning(
             stack: Stack::new(),
         };
         writer.template(template);
-        // Two imports can be merged, and a duplicate class is removed.
-        let keeps_letters = options.sort_imports.is_none() && options.tailwind.is_none();
-        let scripts = keeps_letters.then(|| writer.scripts.finish());
+        let scripts = Some(writer.scripts.finish());
         Some((writer.out, scripts, writer.stack.ran_out()))
     });
-    let [Some(before), Some(after)] = serialized else {
+    let [Some(old), Some(new)] = serialized else {
         return Ok(false);
     };
-    if before.2 || after.2 {
+    if old.2 || new.2 {
         return Err(FormatError::NestedTooDeeply);
     }
-    Ok(before == after)
+    if old == new || old.0 != new.0 || options.sort_imports.is_none() && options.tailwind.is_none()
+    {
+        return Ok(old == new);
+    }
+    // Two imports can be merged, and a duplicate class is removed. So compare the scripts without those options.
+    let plain = FormatOptions {
+        sort_imports: None,
+        tailwind: None,
+        ..options.clone()
+    };
+    let mut formatted = Vec::new();
+    format(before, &plain, None, &mut scratch, &mut formatted)?;
+    has_same_meaning(before, &formatted, &plain)
 }
 
-/// Appends the formatted `text` to `out`: Prettier's `formatWithCursor`, without the cursor.
+/// Appends the formatted `text` to `out`: Prettier's `formatWithCursor`, without the cursor. `parse_javascript`
+/// replaces `options.parse_javascript`.
 pub fn format(
     text: &[u8],
     options: &FormatOptions,
+    parse_javascript: Option<JavaScriptParser<'_>>,
     scratch: &mut Scratch,
     out: &mut Vec<u8>,
 ) -> Result<(), FormatError> {
@@ -204,6 +216,7 @@ pub fn format(
         source: &content,
         front_matter: &text[..front_matter_end],
         options,
+        parse_javascript,
         is_white_space_sensitive: !matches!(
             options.html_whitespace_sensitivity,
             HtmlWhitespaceSensitivity::Ignore

@@ -14,9 +14,16 @@ use crate::js::print::program::ends_before_semicolon;
 use crate::options::{LineEnding, MdxBlock};
 use crate::text::BOM;
 use crate::{FormatError, FormatOptions, Scratch};
-use bun_lint::ast::{File, FnBody, FnKind, Node, Stmt, StmtKind};
+use bun_lint::ast::{ExprTag, File, FnBody, FnKind, Node, Stmt, StmtKind};
 use bun_lint::span::Span;
 use smallvec::SmallVec;
+
+fn awaits_at_top_level_of<'a>(range: Span, file: &'a File<'a>) -> bool {
+    (file.exprs_of_kind(ExprTag::Await))
+        .filter(|it| range.contains(it.span()))
+        .filter_map(|it| Node::Expr(it).enclosing_function())
+        .any(|it| !range.contains(it.span()))
+}
 
 /// How to parse the text of a range.
 #[derive(Copy, Clone)]
@@ -95,21 +102,22 @@ pub fn format_with_cursor<'a>(
             ..options.clone()
         };
         let mut result = Err(FormatError::SyntaxError);
-        // What has top-level `await` has no `<!--` comments.
         for how in [how, ParseRange::LikeFile] {
-            if result == Err(FormatError::SyntaxError) {
-                parse(slice, how, &mut |slice_file| {
-                    result = format_with(
-                        slice_file,
-                        &slice_options,
-                        scratch,
-                        &mut formatted,
-                        alignment > 0,
-                        |file, f| {
-                            write_aligned(file, alignment, f);
-                        },
-                    );
-                });
+            parse(slice, how, &mut |slice_file| {
+                result = format_with(
+                    slice_file,
+                    &slice_options,
+                    scratch,
+                    &mut formatted,
+                    alignment > 0,
+                    |file, f| {
+                        write_aligned(file, alignment, f);
+                    },
+                );
+            });
+            // A script has `<!--` comments, but it takes `await` for a name.
+            if result != Err(FormatError::SyntaxError) || awaits_at_top_level_of(range, file) {
+                break;
             }
         }
         cursor_in_formatted = result?.and_then(|cursor| offset_of_utf16_index(&formatted, cursor));

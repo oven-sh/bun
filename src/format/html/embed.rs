@@ -317,7 +317,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
             }
             EmbeddedParser::Handlebars => {
                 self.write_printed_text(self.printed_text(|options, out| {
-                    crate::handlebars::format(code, options, &mut Default::default(), out)
+                    crate::handlebars::format(code, options, None, &mut Default::default(), out)
                 }))
             }
             EmbeddedParser::Markdown(markdown::Parser::Mdx) | EmbeddedParser::Svelte => false,

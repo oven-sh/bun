@@ -915,47 +915,6 @@ fn write_n_bytes(to: &mut dyn fmt::Write, b: u8, n: usize) -> fmt::Result {
 }
 
 // ───────────────────────────────────────────────────────────────────────────
-// BabyString
-// ───────────────────────────────────────────────────────────────────────────
-
-#[repr(transparent)]
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct BabyString(u32);
-
-impl BabyString {
-    #[inline]
-    pub const fn new(offset: u16, len: u16) -> Self {
-        // LSB-first packing: offset = low 16 bits, len = high 16.
-        BabyString((offset as u32) | ((len as u32) << 16))
-    }
-
-    #[inline]
-    pub(crate) const fn offset(self) -> u16 {
-        self.0 as u16
-    }
-
-    #[inline]
-    pub const fn len(self) -> u16 {
-        (self.0 >> 16) as u16
-    }
-
-    /// Locates `substring` inside `container` (the string later passed to
-    /// [`BabyString::slice`]) and records its offset and length.
-    pub fn r#in(container: &[u8], substring: &[u8]) -> BabyString {
-        // Not found for `import ""`, or for a non-UTF-8 specifier that was formatted lossily.
-        let Some(off) = bun_core::strings::index_of(container, substring) else {
-            return BabyString::new(0, 0);
-        };
-        BabyString::new(off as u16, substring.len() as u16) // @truncate
-    }
-
-    pub fn slice<'a>(self, container: &'a [u8]) -> &'a [u8] {
-        let off = self.offset() as usize;
-        &container[off..off + self.len() as usize]
-    }
-}
-
-// ───────────────────────────────────────────────────────────────────────────
 // Msg
 // ───────────────────────────────────────────────────────────────────────────
 
@@ -1018,7 +977,7 @@ impl Msg {
     }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 pub enum Metadata {
     Build,
     Resolve(MetadataResolve),
@@ -1040,9 +999,9 @@ pub enum TypeScriptKind {
     Checker,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 pub struct MetadataResolve {
-    pub specifier: BabyString,
+    pub specifier: Box<[u8]>,
     pub import_kind: ImportKind,
     pub err: crate::Error,
 }
@@ -1531,10 +1490,6 @@ impl Log {
         notes: Box<[Data]>,
     ) {
         let text = alloc_print(args);
-        // TODO: fix this. this is stupid, the specifier should be returned by
-        // `alloc_print`. `fmt::Arguments` is opaque, so callers must pass
-        // `specifier_arg` explicitly.
-        let specifier = BabyString::r#in(&text, specifier_arg);
         self.errors.update(|n| n + 1);
 
         let data = self.tracked_range_data(source, r, text);
@@ -1543,7 +1498,7 @@ impl Log {
             kind: Kind::Err,
             data,
             metadata: Metadata::Resolve(MetadataResolve {
-                specifier,
+                specifier: specifier_arg.into(),
                 import_kind,
                 err,
             }),

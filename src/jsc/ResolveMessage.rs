@@ -56,7 +56,7 @@ impl ResolveMessage {
         match &self.msg.metadata {
             bun_ast::Metadata::Resolve(resolve) => {
                 let code: &'static [u8] = 'brk: {
-                    let specifier = resolve.specifier.slice(&self.msg.data.text);
+                    let specifier = &resolve.specifier;
 
                     break 'brk match resolve.import_kind {
                         // Match Node.js error codes. CommonJS is historic
@@ -263,7 +263,7 @@ impl ResolveMessage {
         let text = Self::fmt(specifier, referrer, err, import_kind);
         bun_ast::Msg {
             metadata: bun_ast::Metadata::Resolve(bun_ast::MetadataResolve {
-                specifier: bun_ast::BabyString::r#in(&text, specifier),
+                specifier: specifier.into(),
                 import_kind,
                 err: match err {
                     // `require.resolve('node:missing')` is a plain MODULE_NOT_FOUND in
@@ -304,9 +304,8 @@ impl ResolveMessage {
         if resolve.err != bun_ast::Error::ImportNotFound {
             return None;
         }
-        let specifier = resolve.specifier.slice(&self.msg.data.text);
         let referrer = Some(&*self.referrer).filter(|r| !r.is_empty() && *r != b"bun:main");
-        Some((resolve.import_kind, specifier, referrer))
+        Some((resolve.import_kind, &resolve.specifier, referrer))
     }
 
     /// Node's message for a module-not-found error, or `None` when the
@@ -375,7 +374,7 @@ impl ResolveMessage {
 
     pub fn get_specifier(&self) -> &[u8] {
         match &self.msg.metadata {
-            bun_ast::Metadata::Resolve(resolve) => resolve.specifier.slice(&self.msg.data.text),
+            bun_ast::Metadata::Resolve(resolve) => &resolve.specifier,
             // Unreachable in practice (ResolveMessage is only constructed for
             // `.resolve` metadata).
             _ => b"",

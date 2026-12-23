@@ -430,7 +430,7 @@ mod tests {
     use super::*;
     use bun_aot::ir::generated::UserDiagnosticKind;
     use bun_aot::statistics::Stage;
-    use bun_ast::{BabyString, Data, ImportKind, MetadataResolve, Msg, TypeScriptKind};
+    use bun_ast::{Data, ImportKind, MetadataResolve, Msg, TypeScriptKind};
     use std::borrow::Cow;
 
     fn create_failed_build(is_internal_error: bool) -> BuildFailed {
@@ -509,7 +509,7 @@ mod tests {
             kind: TypeScriptKind::Checker,
         };
         let resolve_error = Metadata::Resolve(MetadataResolve {
-            specifier: BabyString::new(0, 0),
+            specifier: Box::default(),
             import_kind: ImportKind::Stmt,
             err: bun_ast::Error::ModuleNotFound,
         });

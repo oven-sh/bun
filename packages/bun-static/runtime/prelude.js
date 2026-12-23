@@ -2833,7 +2833,8 @@ function resolveAwaited(promise, value, enter) {
   }
   const method = then;
   if (typeof method !== "function") fulfill(promise, value);
-  else if (value instanceof Promise && isPlainPromise(value, method)) $push(jobs, () => passWaiter(promise, value));
+  else if (value instanceof Promise && isPlainPromise(value, method) && (!__open || value.constructor === Promise))
+    $push(jobs, () => passWaiter(promise, value));
   else {
     const first = __open ? (enter ?? inCurrentContext(enterNothing)) : undefined;
     $push(jobs, () => (__open && first !== enterNothing && first(), callAwaitedThen(promise, method, value, first)));

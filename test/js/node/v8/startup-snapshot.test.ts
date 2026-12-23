@@ -363,6 +363,21 @@ describe.each([undefined, "node"])("startup snapshot (argv0: %p)", argv0 => {
       1,
     ],
     [
+      "keeps three bytes of a surrogate pair in a StringDecoder",
+      `const decoder = new (require("string_decoder").StringDecoder)("utf16le");
+      decoder.write(Buffer.from([0x3d, 0xd8]));
+      decoder.write(Buffer.from([0x4d]));`,
+      `return escape(decoder.write(Buffer.from([0xdc])))`,
+      "%uD83D%uDC4D",
+    ],
+    [
+      "keeps three bytes of a UTF-8 character in a StringDecoder",
+      `const decoder = new (require("string_decoder").StringDecoder)("utf8");
+      decoder.write(Buffer.from([0xf0, 0x9f, 0x91]));`,
+      `return escape(decoder.write(Buffer.from([0x8d])))`,
+      "%uD83D%uDC4D",
+    ],
+    [
       "keeps an event and not its target",
       `let kept;
       (() => {

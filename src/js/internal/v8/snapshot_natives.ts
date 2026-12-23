@@ -248,7 +248,9 @@ export default {
     },
     StringDecoder(encoding, ...pending) {
       const decoder = new (require("node:string_decoder").StringDecoder)(encoding);
-      decoder.write(new Uint8Array(pending));
+      // One write of three UTF-16 bytes would give up the lead surrogate.
+      decoder.write(new Uint8Array(pending.length > 2 ? [pending[0], pending[1]] : pending));
+      if (pending.length > 2) decoder.write(new Uint8Array([pending[2]]));
       return decoder;
     },
     Timeout(id, isDestroyed, isCleared, delay, repeats, hasRef) {

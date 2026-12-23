@@ -16,7 +16,8 @@ async function bun(cwd: string | { cwd: string; BUN_OPTIONS: string }, ...args: 
   return { stdout, stderr, exitCode };
 }
 
-const ofBuild = "--aot, --aot-allow-code-from-disk, --aot-harden, --aot-huge-heap, --aot-order, --aot-record-order";
+const ofBuild =
+  "--aot, --aot-allow-code-from-disk, --aot-allow-executable-memory, --aot-harden, --aot-huge-heap, --aot-order, --aot-record-order";
 const ofRun = "--aot, --aot-allow-code-from-disk";
 const withoutCommand = ofRun + ", --aot-program-file";
 
@@ -63,6 +64,14 @@ describe.concurrent("an unknown flag that starts with --aot is an error", () => 
       ofBuild,
     ],
     [["run", "--aot", "--aot-erase-types", "app.ts"], "--aot-erase-types", "bun build", ofRun],
+    [["run", "--aot", "--aot-allow-executable-memory", "app.ts"], "--aot-allow-executable-memory", "bun build", ofRun],
+    [
+      ["test", "--aot", "--aot-allow-executable-memory", "app.test.ts"],
+      "--aot-allow-executable-memory",
+      "bun build",
+      ofRun,
+    ],
+    [["--aot-allow-executable-memory", "app.ts"], "--aot-allow-executable-memory", "bun build", withoutCommand],
   ])("bun %j", async (args, written, meant, all) => {
     using dir = tempDir("aot-unknown-flag", files);
     const { stdout, stderr, exitCode } = await bun(String(dir), ...args);
@@ -137,7 +146,7 @@ describe.concurrent("an unknown flag that starts with --aot is an error", () => 
 `,
     });
     expect((await bun(String(dir), "build.ts")).stdout).toBe(
-      `compile.${key} is not a valid option.${meant ? ` Did you mean compile.${meant}?` : ""} Options that start with "aot": aot, aotAllowCodeFromDisk, aotHarden, aotOrder, aotRecordOrder\n`,
+      `compile.${key} is not a valid option.${meant ? ` Did you mean compile.${meant}?` : ""} Options that start with "aot": aot, aotAllowCodeFromDisk, aotAllowExecutableMemory, aotHarden, aotOrder, aotRecordOrder\n`,
     );
   });
 

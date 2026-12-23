@@ -1390,6 +1390,7 @@ interface CompileBuildOptions {
   runtime?: boolean; // With aot: include the Bun runtime. false writes a file for bun --aot-program-file (default: true)
   obfuscate?: boolean; // With aot: strip function names and source locations, and write them to <outfile>.map (default: false)
   aotAllowCodeFromDisk?: boolean; // With aot: let import(), require() and new Worker() load code from disk (default: false)
+  aotAllowExecutableMemory?: boolean; // With aot: on Linux, let a native library generate machine code (default: false)
   inspector?: boolean; // With aot: let a debugger attach to the executable (default: false)
   aotHarden?: string | string[]; // With aot: add run-time checks, "proof-checks" and "bounds-checks" (default: none)
   aotOrder?: string | string[]; // With aot: order file(s) to lay the executable out by, most important first

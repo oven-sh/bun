@@ -102,6 +102,8 @@ const rejected: [string[], string][] = [
   [["compile", "--no-aot", "--no-compile-function-source"], "--no-compile-function-source requires --aot"],
   [["build", "--compile", "--no-compile-runtime"], "--no-compile-runtime requires --aot"],
   [["compile", "--no-aot", "--explain=guards"], "--explain requires --aot"],
+  [["build", "--compile", "--aot-allow-executable-memory"], "--aot-allow-executable-memory requires --aot"],
+  [["compile", "--no-aot", "--aot-allow-executable-memory"], "--aot-allow-executable-memory requires --aot"],
   [["compile", "--no-aot", "--no-compile-runtime"], "--no-compile-runtime requires --aot"],
   [["compile", "--no-compile-runtime", "--trim"], needsRuntime("--trim")],
   [["compile", "--no-compile-runtime", "--trim-locales=en"], needsRuntime("--trim-locales")],
@@ -117,7 +119,7 @@ const rejected: [string[], string][] = [
   ],
   [
     ["compile", "--aot-type-errors=warn"],
-    "unknown flag --aot-type-errors. The --aot flags for this command are --aot, --aot-allow-code-from-disk, --aot-harden, --aot-huge-heap, --aot-order, --aot-record-order",
+    "unknown flag --aot-type-errors. The --aot flags for this command are --aot, --aot-allow-code-from-disk, --aot-allow-executable-memory, --aot-harden, --aot-huge-heap, --aot-order, --aot-record-order",
   ],
   [["compile", "--explain=nonsense"], invalidExplain("nonsense")],
   [["compile", "--explain=json", "--explain=allocation"], invalidExplain("allocation")],
@@ -132,6 +134,7 @@ const publicFlags: Record<string, string[]> = {
   build: [
     "--aot",
     "--aot-allow-code-from-disk",
+    "--aot-allow-executable-memory",
     "--aot-harden",
     "--aot-huge-heap",
     "--aot-order",
@@ -142,6 +145,7 @@ const publicFlags: Record<string, string[]> = {
     "--aot",
     "--no-aot",
     "--aot-allow-code-from-disk",
+    "--aot-allow-executable-memory",
     "--aot-harden",
     "--aot-huge-heap",
     "--aot-order",

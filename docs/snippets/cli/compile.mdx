@@ -65,6 +65,11 @@ The entry point is a file, or the name of a command-line tool of an installed pa
   from disk at runtime. Makes it larger and slower
 </ParamField>
 
+<ParamField path="--aot-allow-executable-memory" type="boolean">
+  On Linux, don't deny the executable writable and executable memory when it starts, so a native library loaded with{" "}
+  <code>bun:ffi</code> or as an addon can generate machine code
+</ParamField>
+
 <ParamField path="--aot-order" type="string">
   Lay out the executable by a profile that <code>--aot-record-order</code> recorded, so it starts faster from a cold
   disk. Takes a list of files, most important first

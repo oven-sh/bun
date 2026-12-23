@@ -3,6 +3,7 @@ import { expect } from "bun:test";
 import { bunEnv, bunExe, isLinux, libcPathForDlopen, tempDir } from "harness";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
+import { isHardened } from "./hardened";
 import { built, spawned } from "./harness/commands";
 import { describe, test } from "./supported";
 
@@ -21,6 +22,7 @@ libc.symbols.execv(path, list);
 throw new Error("execv failed");
 `;
 
+// "> 0n" and not "!== -1n": memory-deny-write-execute.test.ts says why.
 const state = `import { cc, dlopen, FFIType } from "bun:ffi";
 const libc = dlopen(${libc}, {
   ${prctl},
@@ -28,7 +30,7 @@ const libc = dlopen(${libc}, {
 });
 const getMDWE = 66, read = 1, write = 2, execute = 4, isPrivate = 2, isAnonymous = 0x20;
 const bits = libc.symbols.prctl(getMDWE, 0, 0, 0, 0);
-const isGranted = libc.symbols.mmap(null, 4096, read | write | execute, isPrivate | isAnonymous, -1, 0) !== -1n;
+const isGranted = libc.symbols.mmap(null, 4096, read | write | execute, isPrivate | isAnonymous, -1, 0) > 0n;
 let compiler: unknown;
 try {
   compiler = cc({ source: process.argv[2], symbols: { twice: { args: ["int"], returns: "int" } } }).symbols.twice(21);
@@ -90,11 +92,11 @@ const tsconfigWithTypesOfBun = JSON.stringify({
   compilerOptions: { strict: true, typeRoots: [join(import.meta.dir, "..", "..", "packages")], types: ["bun-types"] },
 });
 
-async function build(directory: string, name: string) {
+async function build(directory: string, name: string, ...flags: string[]) {
   const executable = join(directory, name);
   built(
     await spawned(
-      [bunExe(), "build", "--compile", "--aot", join(directory, name + ".ts"), "--outfile", executable],
+      [bunExe(), "build", "--compile", "--aot", ...flags, join(directory, name + ".ts"), "--outfile", executable],
       directory,
       bunEnv,
     ),
@@ -124,6 +126,22 @@ describe.skipIf(!!obstacle)("an executable that is started with memory-deny-writ
       restricted,
     );
   }, 120_000);
+
+  // A hardened build refuses the flag: a-hardened-build-runs-no-compiled-code-out-of-another-file.test.ts holds that.
+  test.skipIf(isHardened)(
+    "keeps it where the executable was built with --aot-allow-executable-memory",
+    async () => {
+      using dir = tempDir("aot-mdwe-inherited", {
+        "launcher.ts": launcher,
+        "state.ts": state,
+        "twice.c": "int twice(int x) { return 2 * x; }\n",
+      });
+      const directory = String(dir);
+      const executable = await build(directory, "state", "--aot-allow-executable-memory");
+      expect(await inherited([executable, join(directory, "twice.c")], directory)).toEqual(restricted);
+    },
+    120_000,
+  );
 
   test("hands it on to an executable that it starts", async () => {
     using dir = tempDir("aot-mdwe-inherited", {

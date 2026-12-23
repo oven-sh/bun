@@ -136,6 +136,8 @@ enum End {
 #[derive(Copy, Clone)]
 enum Expect {
     Reply(Reply),
+    /// As [`Expect::Reply`], for a command that [`command::is_answered_alone`].
+    Alone(Reply),
     /// Confirms the database to come back to.
     Database(u32),
     Multi,
@@ -146,7 +148,7 @@ enum Expect {
 impl Expect {
     fn reply(self) -> Reply {
         match self {
-            Expect::Reply(reply) | Expect::Exec(reply) => reply,
+            Expect::Reply(reply) | Expect::Alone(reply) | Expect::Exec(reply) => reply,
             Expect::Database(_) | Expect::Multi => Reply::Value,
         }
     }
@@ -237,6 +239,12 @@ enum Mode {
 struct Queued<P> {
     bytes: Box<[u8]>,
     request: InFlight<P>,
+}
+
+impl<P> Queued<P> {
+    fn is_answered_alone(&self) -> bool {
+        matches!(self.request, InFlight::Plain(Expect::Alone(_), _))
+    }
 }
 
 const _: () = assert!(size_of::<Queued<usize>>() == 4 * size_of::<usize>());
@@ -749,6 +757,7 @@ impl<P> Client<P> {
             (None, []) if is(b"MULTI") => Expect::Multi,
             (None, []) if is(b"RESET") => Expect::Database(self.config.database),
             (None, [database]) if is(b"SELECT") => Expect::select(database.as_ref(), reply),
+            (None, _) if command::is_answered_alone(name, args) => Expect::Alone(reply),
             (None, _) => Expect::Reply(reply),
         };
         self.enqueue(name, args, InFlight::Plain(expect, promise))
@@ -814,7 +823,14 @@ impl<P> Client<P> {
     /// Whether [`Self::batch`] is due.
     #[must_use]
     pub fn batch_is_due(&self) -> bool {
-        self.output.is_empty() && self.is_connected() && !self.queue.is_empty()
+        self.output.is_empty()
+            && self.is_connected()
+            && (self.queue.front()).is_some_and(|it| self.may_write(it))
+    }
+
+    /// A command that is answered alone waits until no reply is owed. What is behind it may share its write.
+    fn may_write(&self, queued: &Queued<P>) -> bool {
+        !queued.is_answered_alone() || self.nothing_is_in_flight()
     }
 
     fn nothing_is_in_flight(&self) -> bool {
@@ -825,14 +841,16 @@ impl<P> Client<P> {
         matches!(self.state, Restoring(..))
     }
 
-    /// Moves the queue to [`Self::output`] as one write.
+    /// Moves what may share a write to [`Self::output`].
     pub fn batch(&mut self) {
         if !self.is_connected() {
             return;
         }
         let len = self.queue.iter().map(|it| it.bytes.len()).sum();
         self.output.byte_list.reserve(len);
-        for Queued { bytes, request } in self.queue.drain(..) {
+        while self.queue.front().is_some_and(|it| self.may_write(it))
+            && let Some(Queued { bytes, request }) = self.queue.pop_front()
+        {
             self.output.byte_list.extend_from_slice(&bytes);
             self.in_flight.push_back(request);
         }
@@ -1139,7 +1157,7 @@ impl<P> Client<P> {
                 (RESPValue::SimpleString(text), Expect::Database(it)) if **text == *b"OK" => {
                     last = last.or(Some(it));
                 }
-                (_, Expect::Reply(own)) if own.keeps_bytes() => *reply = own,
+                (_, Expect::Reply(own) | Expect::Alone(own)) if own.keeps_bytes() => *reply = own,
                 _ => {}
             }
         }

@@ -1195,7 +1195,6 @@ mod pipeline {
     #[test]
     fn no_name_waits_for_the_replies_ahead_of_it() {
         let names = [
-            "AUTH",
             "EXEC",
             "INFO",
             "QUIT",
@@ -1222,6 +1221,41 @@ mod pipeline {
                 }
                 it.checkpoint();
                 assert_eq!(it.take(), [format!("write PING {name} PING")]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_that_is_answered_alone_waits_until_no_reply_is_owed() {
+        let alone = ["AUTH u p", "HELLO 3 AUTH u p", "SCRIPT DEBUG YES"];
+        for enable_auto_pipelining in [true, false] {
+            for command in alone {
+                for command in [command.to_string(), command.to_ascii_lowercase()] {
+                    let mut it = Driver::connected(Config {
+                        enable_auto_pipelining,
+                        ..Config::default()
+                    });
+                    for command in ["GET a", &command, "GET b", &command, "GET c"] {
+                        it.send(command);
+                    }
+                    it.checkpoint();
+                    it.read("+1\r\n");
+                    it.read("+2\r\n+3\r\n");
+                    it.read("+4\r\n+5\r\n");
+                    assert_eq!(
+                        it.take(),
+                        [
+                            "write GET a",
+                            "resolve #1 1",
+                            &format!("write {command} GET b"),
+                            "resolve #2 2",
+                            "resolve #3 3",
+                            &format!("write {command} GET c"),
+                            "resolve #4 4",
+                            "resolve #5 5",
+                        ]
+                    );
+                }
             }
         }
     }
@@ -2228,6 +2262,25 @@ mod subscriptions {
                 "a subscribe is sent during it",
                 &[Redial, Subscribe("c"), A, B, Ack("subscribe", "c", 3)],
                 &[CONNECTED, WRITE, "write SUBSCRIBE c", "subscribed #2"],
+            ),
+            (
+                "a command that is answered alone waits for it",
+                &[
+                    Redial,
+                    Send("AUTH u p"),
+                    Send("PING"),
+                    A,
+                    B,
+                    Read("+OK"),
+                    PONG,
+                ],
+                &[
+                    CONNECTED,
+                    WRITE,
+                    "write AUTH u p PING",
+                    "resolve #2 OK",
+                    "resolve #3 PONG",
+                ],
             ),
             (
                 "a transaction is sent during it",

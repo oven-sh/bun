@@ -100,6 +100,19 @@ bun_core::comptime_string_map! {
     };
 }
 
+/// Whether the server answers the command by what it still owes the connection: with a reply pending, Redis from 7.2
+/// and Valkey before 8.1.3 send no reply to a failed AUTH, alone or in HELLO (redis/redis#15640), and both refuse
+/// SCRIPT DEBUG.
+pub(crate) fn is_answered_alone<A: AsRef<[u8]>>(name: &[u8], args: &[A]) -> bool {
+    let is = |word: &[u8], other: &[u8]| word.eq_ignore_ascii_case(other);
+    match name.len() {
+        4 => is(name, b"AUTH"),
+        5 => is(name, b"HELLO") && args.iter().any(|arg| is(arg.as_ref(), b"AUTH")),
+        6 => is(name, b"SCRIPT") && args.first().is_some_and(|arg| is(arg.as_ref(), b"DEBUG")),
+        _ => false,
+    }
+}
+
 /// Appends the command as a RESP array, growing `out` at most once.
 pub(crate) fn encode<A: AsRef<[u8]>>(name: &[u8], args: &[A], out: &mut Vec<u8>) {
     let bulk_lens: usize = args.iter().map(|arg| bulk_len(arg.as_ref())).sum();

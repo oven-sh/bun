@@ -179,16 +179,18 @@ describe.skipIf(!isASAN)("VM teardown with commands owed to a RedisClient leaks 
     timeout,
   );
 
-  // Without auto-pipelining, the first INCR is in flight and the others wait
-  // in the queue for its reply. The first in-flight rejection failing then
-  // leaves the whole queue behind.
+  // AUTH is not written while a reply is owed, so it waits in the offline queue
+  // while the INCRs are in flight, and the INCRs sent after it queue up behind
+  // it. The first in-flight rejection failing then leaves the whole queue behind.
   test.concurrent(
-    "worker.terminate(): commands queued behind one in flight",
+    "worker.terminate(): commands queued behind a command that waits for replies",
     () =>
       terminateWorker(
-        { autoReconnect: false, enableAutoPipelining: false },
+        { autoReconnect: false },
         `client.connect().then(() => {
-          for (let i = 0; i < 8; i++) client.incr("k").catch(() => {});
+          for (let i = 0; i < 4; i++) client.incr("k").catch(() => {});
+          client.send("AUTH", ["user", "password"]).catch(() => {});
+          for (let i = 0; i < 4; i++) client.incr("k").catch(() => {});
         });`,
       ),
     timeout,

@@ -142,7 +142,7 @@ error: 3 files were not formatted because the Prettier config uses plugins that 
   Use --allow-unsupported to format them without the plugins.
 ```
 
-Prettier doesn't have `sortImports`, `sortTailwindcss`, `sortPackageJson`, `jsdoc`, `svelte`, or `insertFinalNewline = false`. Where one of them takes effect, Bun leaves a plugin's block as written, and skips the files that need any other plugin.
+Prettier doesn't have `sortImports`, `sortTailwindcss`, `sortPackageJson`, `jsdoc`, `svelte`, or `insertFinalNewline = false`. If you use one of them, Bun leaves a plugin's block as written, and skips the files that need any other plugin.
 
 ---
 

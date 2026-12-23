@@ -2255,6 +2255,9 @@ impl Run<'_> {
                 // Prettier looks for the parser even without a text, so images aren't read.
                 match bridge.format(Some(&target.path), (configs, &target.scope), b"") {
                     Err(Unformatted::NoParser) => sorted.lock().1[index] = without_parser(target),
+                    Err(why @ Unformatted::Invalid(_)) => {
+                        sorted.lock().1[index] = Some(Done::NotByPrettier(why));
+                    }
                     _ => sorted.lock().0.push((index, target)),
                 }
             });

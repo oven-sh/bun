@@ -23,6 +23,7 @@ import {
   DirectoryTree,
   isLinux,
   isMusl,
+  isRoot,
   isWindows,
   normalizeBunSnapshot,
   pathWithGit,
@@ -1369,14 +1370,21 @@ describe.concurrent("a step that fails leaves node_modules as it was", () => {
     expect(await commitWithPath(String(fakeGit))).toContain(`error: failed to create the diff: ${message}`);
   });
 
-  describe.skipIf(isWindows || process.getuid?.() === 0)("bun patch --commit when a folder can't be opened", () => {
+  describe.skipIf(isWindows || isRoot)("bun patch --commit when a folder can't be opened", () => {
     const folder = "node_modules/bundled-transitive";
 
-    /** Runs `script` after the nested packages were moved out of the folder, and before git reads it. */
+    /** `script` runs in front of git, when the nested packages are out of the folder. */
     async function commitWithScript(dir: string, env: Env, script: string) {
-      using bin = tempDir("bun-patch-fake-git", { "git": `#!/bin/sh\n${script}\nexec '${Bun.which("git")}' "$@"\n` });
-      chmodSync(join(String(bin), "git"), 0o755);
-      return await runBun(dir, withPath(env, `${bin}:${PATH}`), "patch", "--commit", folder);
+      try {
+        using bin = tempDir("bun-patch-fake-git", { "git": `#!/bin/sh\n${script}\nexec '${Bun.which("git")}' "$@"\n` });
+        chmodSync(join(String(bin), "git"), 0o755);
+        return await runBun(dir, withPath(env, `${bin}:${PATH}`), "patch", "--commit", folder);
+      } finally {
+        for (const name of readdirSync(join(dir, "node_modules"))) {
+          const nested = join(dir, "node_modules", name, "node_modules");
+          if (existsSync(nested)) chmodSync(nested, 0o755);
+        }
+      }
     }
 
     test("the node_modules of the package", async () => {
@@ -1388,8 +1396,6 @@ describe.concurrent("a step that fails leaves node_modules as it was", () => {
       // Only git can read it, and would put the nested package in the patch.
       chmodSync(join(dir, folder, "node_modules"), 0);
       const { stderr, exitCode } = await commitWithScript(dir, env, `chmod 755 ${folder}/node_modules`);
-      chmodSync(join(dir, folder, "node_modules"), 0o755);
-
       expect(stderr).toContain(`EACCES: Permission denied: failed to prepare ${join(dir, folder)} for the diff`);
       expect({ tree: tree(join(dir, "node_modules")), patches: existsSync(join(dir, "patches")) }).toEqual({
         tree: before,
@@ -1398,17 +1404,31 @@ describe.concurrent("a step that fails leaves node_modules as it was", () => {
       expect(exitCode).toBe(1);
     });
 
-    test("the folder that holds the nested packages during the diff", async () => {
+    test.each([
+      ["succeeds", "", 0],
+      ["fails", "exit 128", 1],
+    ])("the folder that the nested packages were moved to, and git %s", async (_name, git, expectedExitCode) => {
       await using project = await installedProject(bundledAndNested);
       const { dir, env } = project;
       await bunOk(dir, env, "patch", "bundled-transitive");
+      await Bun.write(join(dir, folder, "index.js"), patched);
+      await bunOk(dir, env, "patch", "--commit", folder);
+      await bunOk(dir, env, "patch", "bundled-transitive");
+      await Bun.write(join(dir, folder, "index.js"), "// second edit\n");
 
-      const { stderr } = await commitWithScript(dir, env, "chmod 0 node_modules/.bun-tmp-*/node_modules");
-      const [aside] = readdirSync(join(dir, "node_modules")).filter(name => name.startsWith(".bun-tmp-"));
-      chmodSync(join(dir, "node_modules", aside, "node_modules"), 0o755);
+      const { stderr, exitCode } = await commitWithScript(
+        dir,
+        env,
+        `chmod 0 node_modules/.bun-tmp-*/node_modules\n${git}`,
+      );
+      expect(stderr).toMatch(/failed to move .*\.bun-tmp-\w+ back into package folder: EACCES/);
+      expect(exitCode).toBe(expectedExitCode);
 
-      expect(stderr).toContain(`${aside} back into package folder: EACCES`);
-      expect(await installedVersion(dir, "node_modules", aside, "node_modules", "one-dep")).toBe("1.0.0");
+      await bunOk(dir, env, "install");
+      expect({
+        index: await Bun.file(join(dir, folder, "index.js")).text(),
+        nested: await installedVersion(dir, folder, "node_modules", "one-dep"),
+      }).toEqual({ index: "// second edit\n", nested: "1.0.0" });
     });
   });
 });

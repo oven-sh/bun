@@ -791,14 +791,6 @@ const ITERATE: sys::OpenDirOptions = sys::OpenDirOptions {
     no_follow: false,
 };
 
-fn open_dir_if_exists(parent: &Dir, path: &[u8]) -> sys::Result<Option<Dir>> {
-    match parent.open_dir(path, ITERATE) {
-        Ok(dir) => Ok(Some(dir)),
-        Err(e) if matches!(e.get_errno(), sys::E::ENOENT | sys::E::ENOTDIR) => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
 /// `git diff --no-index` doesn't accept a pathspec, so everything in the folder that isn't part of
 /// the package is moved next to it until this is dropped.
 struct HiddenFromDiff {
@@ -833,12 +825,20 @@ impl HiddenFromDiff {
             }
         }
 
-        let Some(nested) = open_dir_if_exists(&self.folder, b"node_modules")? else {
-            return Ok(());
+        let nested = match self.folder.open_dir(b"node_modules", ITERATE) {
+            Ok(dir) => dir,
+            Err(e) if matches!(e.get_errno(), sys::E::ENOENT | sys::E::ENOTDIR) => return Ok(()),
+            Err(e) => return Err(e),
         };
         // The bundled dependencies, which are part of the package.
-        let bundled =
-            open_dir_if_exists(&Dir::cwd(), &Path::join(&[cache_entry, b"node_modules"]))?;
+        let bundled = match Dir::cwd().open_dir(
+            &Path::join(&[cache_entry, b"node_modules"]),
+            Default::default(),
+        ) {
+            Ok(dir) => Some(dir),
+            Err(e) if e.get_errno() == sys::E::ENOENT => None,
+            Err(e) => return Err(e),
+        };
         let stash = self
             .stash
             .make_open_path(b"node_modules", Default::default())?;
@@ -846,13 +846,22 @@ impl HiddenFromDiff {
     }
 
     fn restore(&self) -> sys::Result<()> {
-        if let Some(stash) = open_dir_if_exists(&self.stash, b"node_modules")? {
-            let nested = self
-                .folder
-                .make_open_path(b"node_modules", Default::default())?;
-            move_entries_absent_from(&stash, Some(&nested), &nested, true)?;
-        }
-        move_entries_absent_from(&self.stash, Some(&self.folder), &self.folder, false)
+        let nested = self.restore_nested();
+        // Even if that failed: an install replaces a folder that has no tag, and the edits in it.
+        let tags = move_entries_absent_from(&self.stash, Some(&self.folder), &self.folder, false);
+        nested.and(tags)
+    }
+
+    fn restore_nested(&self) -> sys::Result<()> {
+        let stash = match self.stash.open_dir(b"node_modules", ITERATE) {
+            Ok(dir) => dir,
+            Err(e) if e.get_errno() == sys::E::ENOENT => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let nested = self
+            .folder
+            .make_open_path(b"node_modules", Default::default())?;
+        move_entries_absent_from(&stash, Some(&nested), &nested, true)
     }
 }
 
@@ -1525,8 +1534,10 @@ fn copy_cache_entry(
 
 /// The cache entry does not have the packages that the hoisted linker nested under the old folder.
 fn keep_nested_packages(old: &[u8], folder: &[u8]) -> sys::Result<()> {
-    let Some(from) = open_dir_if_exists(&Dir::cwd(), &Path::join(&[old, b"node_modules"]))? else {
-        return Ok(());
+    let from = match Dir::cwd().open_dir(&Path::join(&[old, b"node_modules"]), ITERATE) {
+        Ok(dir) => dir,
+        Err(e) if e.get_errno() == sys::E::ENOENT => return Ok(()),
+        Err(e) => return Err(e),
     };
     let to = Fd::cwd().make_open_path(&Path::join(&[folder, b"node_modules"]))?;
     move_entries_absent_from(&from, Some(&to), &to, true)

@@ -970,6 +970,7 @@ extern "C" void bun_initialize_process()
 #endif
 
 #if OS(DARWIN)
+    // Global::exit calls Bun__onExit itself. This is for ASAN builds, and for native code that calls exit().
     // atexit() on macOS dladdr()s the handler, a linear walk of this executable's
     // symbol table (~0.5ms with symbols). __cxa_atexit lands on the same LIFO
     // list without the lookup, as the compiler does for static destructors.

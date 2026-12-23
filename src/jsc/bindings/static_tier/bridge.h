@@ -6,7 +6,7 @@
 using JSC::JSObject, JSC::JSValue;
 
 // As in protocol.js.
-enum class Tag { Undefined, Null, False, True, Number, String, BigInt, Symbol, Host, HostFunction, Static, Shared, HostLarge, SomeObject, Builtin, End, Record = 40, List };
+enum class Tag { Undefined, Null, False, True, Number, String, BigInt, Symbol, Host, HostFunction, Static, Shared, HostLarge, SomeObject, Builtin, End, Record = 40, List, Bytes };
 enum { RETURN_OP, THROW_OP, CALL_OP = 8, NEW_OP, INSPECT_OP = 20, TICK_OP = 31, SETTLED_OP = 33 };
 enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 // The operations and the kinds of object that are handled here. engine.js has the others.
@@ -719,6 +719,13 @@ struct Message {
     if (tag == Tag::Record || tag == Tag::List) return at--, literal();
     auto* realm = BRIDGE.realm;
     auto scope = DECLARE_THROW_SCOPE(realm->vm());
+    if (tag == Tag::Bytes) {
+      auto* structure = number() ? defaultGlobalObject(realm)->JSBufferSubclassStructure() : realm->typedArrayStructure(JSC::TypeUint8, false);
+      P bytes = pointer();
+      auto* view = JSC::JSUint8Array::createUninitialized(realm, structure, LEN(bytes));
+      RETURN_IF_EXCEPTION(scope, {});
+      return std::copy_n((u8*)BYTES_OF(bytes), LEN(bytes), view->typedVector()), view;
+    }
     if (tag == Tag::BigInt) RELEASE_AND_RETURN(scope, call_part(PART(BigInt), { string() }));
     if (tag == Tag::SomeObject) {
       f64 kind = number();

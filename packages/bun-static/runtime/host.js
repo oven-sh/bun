@@ -374,6 +374,18 @@ function stepInStream(next, source) {
   });
   return (engine("advance", follower, hostOnly(next), hostOnly(source)), promise);
 }
+/** See "#callWithChunk" in lower.ts. */
+const takesCopy = (f, self, bytes, isNew) =>
+  $is(f, "host") && $is(self, "host") && isNew && $is(bytes, "typed") && bytes.length <= 1000 && !bytes.$$buffer;
+function callWithCopy(f, self, bytes, isBuffer) {
+  "use reserve";
+  "use shared";
+  if (!$is(f, "host") || !$is(self, "host") || !$is(bytes, "typed")) return;
+  ($c_host_text("call"), $c_host_number(Tag.HOST), $c_host_number(idOf(f)));
+  ($c_host_number(Tag.HOST), $c_host_number(idOf(self)));
+  ($c_host_number(Tag.BYTES), $c_host_number(+isBuffer), $c_host_bytes(bytes));
+  return awaitEngine();
+}
 /** For "for await". */
 function stepsOfStream(iterator) {
   "use shared";

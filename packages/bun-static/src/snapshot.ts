@@ -220,6 +220,7 @@ const SPELLINGS = {
     // Without looking ahead, this would take quadratic time on a long line of arrays.
     (text.has(".argv;") && text.has(/^(?=.*\.argv;).*\[\w*, \w+\b.*\] = \w+\.argv;/m)),
   gifts: takesGifts,
+  makesStreams: /\bnew (Readable|Transform)Stream\(/,
   forms: (text: ProgramText) => takesGifts(text) && text.has(/\b[fF]ormData\b/),
   readers: /\.getReader\(/,
   writesInEngine: (text: ProgramText) => !text.hasSystem && text.has(/\b(YAML|TOML|JSON5)\d*\.stringify\b/),

@@ -2089,6 +2089,9 @@ export class Lowering {
         () => this.helper("stepInStream", method, object),
         ordinary,
       );
+    if (this.#makers.has(n)) this.#makers.set(n, method);
+    if (mentions?.makesStreams && (name === "enqueue" || name === "write") && single(n.arguments))
+      return this.#callWithChunk(method, object, first) ?? ordinary();
     const forwarded = name === "apply" && rest.length === 1 && this.lists.get(rest[0].v);
     if (name === "apply" && !forwarded && this.#appliesToHolder(n)) {
       const args = this.args(n.arguments);
@@ -2114,6 +2117,25 @@ export class Lowering {
           ? this.call(object, given.regs[0], { regs: given.regs.slice(1), spread: false }, true)
           : this.call(object, this.expr(first), forwarded ? { regs: forwarded, spread: false } : this.args(rest), true),
       given ? () => this.callMethod(name, method, object, given) : ordinary,
+    );
+  }
+  /** What the calls that make chunks have called. */
+  #makers = new Map<Node, Reg | undefined>();
+  /** Nothing else has the bytes that a built-in has just made. So the engine can have a copy, which takes far less than to share a few. */
+  #callWithChunk(method: Reg, object: Reg, chunk: Node) {
+    const { TextEncoder, Buffer, Uint8Array } = this.snapshot.realm;
+    const name = chunk.type === "NewExpression" ? chunk.callee.name : chunk.callee?.property?.name;
+    const holder = name === "encode" ? TextEncoder?.prototype : name === "from" ? Buffer : { Uint8Array };
+    const builtin = holder && Object.getOwnPropertyDescriptor(holder, name)?.value;
+    if (typeof builtin !== "function" || !this.snapshot.closure(builtin)?.fn.prelude) return;
+    this.#makers.set(chunk, undefined);
+    const [args, maker] = [this.args([chunk]), this.#makers.get(chunk)];
+    const ordinary = () => this.call(method, object, args);
+    if (maker === undefined) return ordinary();
+    return this.if(
+      this.helper("takesCopy", method, object, args.regs[0], this.emit("seq", [maker, this.const(builtin)])),
+      () => this.helper("callWithCopy", method, object, args.regs[0], this.const(name === "from")),
+      ordinary,
     );
   }
   /** The prelude's own tables may be dynamic. A method that the program has replaced must neither see nor answer for them. */
@@ -2414,6 +2436,7 @@ export class Lowering {
         return this.callExpression(n);
       case "NewExpression": {
         const callee = this.expr(n.callee);
+        if (this.#makers.has(n)) this.#makers.set(n, callee);
         const { regs, spread } = this.args(n.arguments);
         this.emit("callable", [callee]);
         return this.emit("new", [callee, this.const(undefined), ...regs], { spread });

@@ -26,6 +26,7 @@ const Tag = {
   /** A new object or array, and how many of the values behind it are for it. See `literalSender`. */
   RECORD: 40,
   LIST: 41,
+  BYTES: 42,
 };
 const Gift = {
   LIST: 0,

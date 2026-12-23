@@ -1162,6 +1162,50 @@ pub fn is_same_svelte_for_tests(before: &[u8], after: &[u8]) -> bool {
     bun_format::svelte::has_same_content(before, after, &options, None)
 }
 
+/// Runs the `--debug-check` comparison on the JavaScript or TypeScript `before` and its formatted text `after`. `path`
+/// says which of the two it is. True if both are the same program. Lets tests feed the check bad output, which the
+/// formatter itself never produces.
+pub fn is_same_program_for_tests(path: &[u8], before: &[u8], after: &[u8]) -> bool {
+    let (resolved, names) = (Resolved::default(), Session::new());
+    let atoms = Interner::new_in(&names);
+    let how = How {
+        path,
+        kind: ProgramKind::Module,
+        is_flow: false,
+        resolved: &resolved,
+        verifies: true,
+        atoms: &atoms,
+        memory: &names,
+    };
+    let mut scratch = bun_format::verify::Scratch::default();
+    with_file(&how, before, |file, program, _| {
+        let Some(program) = program else {
+            return false;
+        };
+        with_tree(&how, after, |tree, atoms, _| {
+            let (has_errors, tree) = match &tree {
+                Summary::InPlace(hir) => (
+                    hir.has_errors || hir.has_parse_diagnostics,
+                    Program::new(&**hir, after, atoms),
+                ),
+                Summary::InArena(hir) => (
+                    hir.has_errors || hir.has_parse_diagnostics,
+                    Program::new(&**hir, after, atoms),
+                ),
+            };
+            !has_errors
+                && bun_format::verify::compare(
+                    file,
+                    program,
+                    &tree,
+                    &resolved.options,
+                    &mut scratch,
+                )
+                .is_ok()
+        })
+    })
+}
+
 /// The error message for the file at `path`, whose language is unknown.
 fn has_no_parser(configs: &Configs, path: Vec<u8>) -> Vec<u8> {
     let is_off = configs.requests_svelte_parser() && configs.turns_svelte_off_for(&path);

@@ -388,6 +388,10 @@ pub(crate) enum Tag {
     /// Alternating items and separators, each a [`Tag::StartEntry`] .. [`Tag::EndEntry`]. Each line gets as many as
     /// fit.
     StartFill,
+    /// The same, for a fill that text follows on the line of its last item. Prettier measures each item of a fill by
+    /// itself, which is all there is on the line if a line break follows the fill. Here the last item is measured with
+    /// what follows the fill, up to the next line break, like a group.
+    StartFillBeforeText,
     EndFill,
     StartEntry,
     EndEntry,
@@ -411,6 +415,7 @@ impl Tag {
                 | Tag::StartConditionalContent(_)
                 | Tag::StartIndentIfGroupBreaks(_)
                 | Tag::StartFill
+                | Tag::StartFillBeforeText
                 | Tag::StartEntry
                 | Tag::StartLineSuffix
                 | Tag::StartLabelled(_)

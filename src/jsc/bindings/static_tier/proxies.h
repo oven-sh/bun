@@ -157,6 +157,6 @@ SHORTCUT(reflect_construct) {
   NEED(LEN(b) <= MAX_REFLECTED);
   for (u32 n = 0; n < LEN(b); n++) NEED(ELEMENT(b, n) != HOLE);
   // See `afterConstruction`.
-  NEED(target == a || is_tagged(look(target, REALM->prototype_key), OBJECT_TAG, OBJECT_TAG));
+  NEED(target == a || fits(mold_of(target), target) || is_tagged(look(target, REALM->prototype_key), OBJECT_TAG, OBJECT_TAG));
   TAIL within_frame<CONSTRUCT_FRAME, construct_reflected>(f, self, a, b, target, d);
 }

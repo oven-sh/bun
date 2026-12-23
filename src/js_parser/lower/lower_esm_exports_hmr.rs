@@ -391,9 +391,14 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             // optimization (when the first export-from statement's exports
             // were all deferred). Since we are merging new items into it,
             // clear is_unused so the import is actually emitted.
-            p.import_records.items_mut()[stmt.import_record_index as usize]
-                .flags
-                .remove(import_record::Flags::IS_UNUSED);
+            let records = p.import_records.items_mut();
+            let bare = import_record::Flags::WAS_ORIGINALLY_BARE_IMPORT;
+            let is_bare = records[import_record_index as usize].flags.contains(bare);
+            let flags = &mut records[stmt.import_record_index as usize].flags;
+            flags.remove(import_record::Flags::IS_UNUSED);
+            if !is_bare {
+                flags.remove(bare);
+            }
 
             let items_len = items.len();
             if items_len > 0 {

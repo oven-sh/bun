@@ -14,6 +14,36 @@ use crate::{Index, IndexInt, LinkerContext};
 
 type SymbolList<'a> = bun_ast::symbol::List<'a>;
 
+pub(crate) struct LinkedStyleSheets<'a, 'bump> {
+    all_import_records: &'a [bun_ast::import_record::List<'a>],
+    all_css_asts: &'a CssAsts<'bump>,
+    all_sources: &'a [Source<'a>],
+}
+
+impl<'a, 'bump> LinkedStyleSheets<'a, 'bump> {
+    pub(crate) fn of(c: &'a LinkerContext<'_, 'bump>) -> Self {
+        Self {
+            all_import_records: c.graph.ast.items_import_records(),
+            all_css_asts: &c.parse_graph().css_asts,
+            all_sources: c.parse_graph().input_files.items_source(),
+        }
+    }
+}
+
+impl<'bump> ComposesGraph<'bump> for LinkedStyleSheets<'_, 'bump> {
+    fn stylesheet(&self, idx: IndexInt) -> Option<&BundlerStyleSheet<'bump>> {
+        self.all_css_asts[idx as usize].as_deref()
+    }
+
+    fn source(&self, idx: IndexInt) -> &Source<'_> {
+        &self.all_sources[idx as usize]
+    }
+
+    fn import_record(&self, idx: IndexInt, import_record_idx: u32) -> &ImportRecord<'_> {
+        &self.all_import_records[idx as usize][import_record_idx as usize]
+    }
+}
+
 pub(crate) fn generate_code_for_lazy_export(
     this: &mut LinkerContext,
     log: &bun_ast::Log,
@@ -70,31 +100,7 @@ pub(crate) fn generate_code_for_lazy_export(
 
         let symbols: &SymbolList<'_> = &this.graph.ast.items_symbols()[css_source_index as usize];
 
-        struct Graph<'a, 'bump> {
-            all_import_records: &'a [bun_ast::import_record::List<'a>],
-            all_css_asts: &'a CssAsts<'bump>,
-            all_sources: &'a [Source<'a>],
-        }
-
-        impl<'bump> ComposesGraph<'bump> for Graph<'_, 'bump> {
-            fn stylesheet(&self, idx: IndexInt) -> Option<&BundlerStyleSheet<'bump>> {
-                self.all_css_asts[idx as usize].as_deref()
-            }
-
-            fn source(&self, idx: IndexInt) -> &Source<'_> {
-                &self.all_sources[idx as usize]
-            }
-
-            fn import_record(&self, idx: IndexInt, import_record_idx: u32) -> &ImportRecord<'_> {
-                &self.all_import_records[idx as usize][import_record_idx as usize]
-            }
-        }
-
-        let graph = Graph {
-            all_import_records: this.graph.ast.items_import_records(),
-            all_css_asts,
-            all_sources,
-        };
+        let graph = LinkedStyleSheets::of(this);
         let mut visitor = ComposesVisitor::new(&graph);
         let arena = this.arena();
 

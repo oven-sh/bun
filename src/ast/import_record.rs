@@ -32,6 +32,15 @@ pub struct ImportRecord<'a> {
     pub flags: Flags,
 }
 
+impl ImportRecord<'_> {
+    /// Dev server: the page links the styles, and the importer has no use for the exports.
+    pub fn only_links_stylesheet(&self) -> bool {
+        self.flags
+            .contains(Flags::IMPORTS_STYLESHEET | Flags::WAS_ORIGINALLY_BARE_IMPORT)
+            && !self.flags.contains(Flags::IS_HOT_ACCEPTED)
+    }
+}
+
 /// The numbers are `JSC::ModulePhase`.
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default, strum::FromRepr)]
@@ -174,8 +183,8 @@ bitflags::bitflags! {
         /// the call returns that export and not the namespace.
         const RETURNS_MODULE_EXPORTS = 1 << 22;
 
-        /// Dev server: a stylesheet failed, and `path` got its path in place of the specifier.
-        const HAS_PATH_OF_FAILED_STYLESHEET = 1 << 23;
+        /// Dev server: the file is a stylesheet. If it is cached or failed, there is no `source_index` to tell.
+        const IMPORTS_STYLESHEET = 1 << 23;
 
         /// A page's `<link as="worker">`. If the file is bundled in a function, the page doesn't call it.
         const IS_PRELOADED_WORKER = 1 << 24;

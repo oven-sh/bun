@@ -106,6 +106,11 @@ const headObserver = new MutationObserver(list => {
   }
 });
 
+/** `link.sheet` is null until then. */
+function onLinkLoad(this: HTMLLinkElement) {
+  if (this.sheet && cssStore.get(registeredLinkTags.get(this)!)?.sheet) this.sheet.disabled = true;
+}
+
 function maybeAddCssLink(link: HTMLLinkElement) {
   const pathname = new URL(link.href).pathname;
   if (pathname.startsWith("/_bun/asset/")) {
@@ -123,6 +128,7 @@ function maybeAddCssLink(link: HTMLLinkElement) {
         if (linkSheet) linkSheet.disabled = true;
       }
       existing.link = link;
+      existing.active = true;
     } else {
       cssStore.set(id, {
         sheet: null,
@@ -131,6 +137,7 @@ function maybeAddCssLink(link: HTMLLinkElement) {
       });
     }
     registeredLinkTags.set(link, id);
+    link.addEventListener("load", onLinkLoad);
   }
 }
 
@@ -152,7 +159,7 @@ export function editCssArray(array: string[]) {
     if (existing) {
       activateCss(existing);
     } else {
-      // This will be populated shortly by a call to `editCssContent`
+      // This will be populated shortly by `editCssContent` or `fetchMissingCss`
       cssStore.set(css, {
         sheet: null,
         link: null,
@@ -168,6 +175,19 @@ export function editCssArray(array: string[]) {
   }
 }
 
+/** An update only has the stylesheets that were bundled again, and a page can start to import another one. */
+export function fetchMissingCss() {
+  for (const [id, entry] of cssStore) {
+    if (!entry.active || entry.sheet || entry.link) continue;
+    fetch(`/_bun/asset/${id}.css`)
+      .then(response => (response.ok ? response.text() : Promise.reject()))
+      .then(
+        content => entry.sheet || editCssContent(id, content),
+        () => {}, // The update that fixes the stylesheet has its content.
+      );
+  }
+}
+
 export function editCssContent(id: string, newContent: string) {
   let entry = cssStore.get(id);
   if (!entry) return;
@@ -175,6 +195,7 @@ export function editCssContent(id: string, newContent: string) {
   if (!entry.sheet) {
     sheet = entry.sheet = new CSSStyleSheet();
     sheet.replace(newContent);
+    sheet.disabled = !entry.active;
     document.adoptedStyleSheets.push(sheet);
 
     // Disable the link tag if it exists

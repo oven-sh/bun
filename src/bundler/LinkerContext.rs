@@ -2020,6 +2020,7 @@ impl<'a> LinkerContext<'_, 'a> {
         let all_css_asts = &self.parse_graph().css_asts;
         let all_symbols: &[bun_ast::symbol::List<'a>] = self.graph.ast.items_symbols();
         let all_sources: &[Source] = self.parse_graph().input_files.items_source();
+        let all_targets = self.graph.ast.items_target();
 
         // Collect all local css names
         let mut local_css_names: HashMap<Ref, ()> = HashMap::new();
@@ -2052,14 +2053,15 @@ impl<'a> LinkerContext<'_, 'a> {
                             continue;
                         }
 
-                        let source = &all_sources[r#ref.source_index() as usize];
+                        // What the server renders has to match what the browser has.
+                        let path = crate::bundle_v2::pretty_path_without_ssr_prefix(
+                            &all_sources[r#ref.source_index() as usize].path,
+                            all_targets[r#ref.source_index() as usize],
+                        );
 
                         let original_name = symbol.original_name;
-                        let final_generated_name = crate::bun_css::css_modules::scoped_name(
-                            &scratch,
-                            source.path.pretty,
-                            original_name,
-                        );
+                        let final_generated_name =
+                            crate::bun_css::css_modules::scoped_name(&scratch, path, original_name);
                         // The map owns its boxed values (freed with `mangled_props`).
                         self.mangled_props.put(r#ref, final_generated_name);
                     }

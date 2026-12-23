@@ -2,6 +2,7 @@
 
 use super::incremental_graph::ServerGraph;
 use super::*;
+use bun_bundler::bun_fs::PathResolverExt as _;
 
 pub(crate) struct HotUpdateContext<'a> {
     /// bundle_v2.Graph.input_files.items(.source)
@@ -21,6 +22,8 @@ pub(crate) struct HotUpdateContext<'a> {
     pub server_seen_bit_set: DynamicBitSet,
     /// Client files that this bundle put into the hot update. Covers the files that existed before it.
     pub client_files_updated: DynamicBitSet,
+    /// The css roots that have new exports or a new importer.
+    pub css_modules_to_send: ArrayHashMap<incremental_graph::ClientFileIndex, ()>,
     pub gts: &'a mut GraphTraceState,
 }
 
@@ -68,6 +71,11 @@ impl<'a> HotUpdateContext<'a> {
         };
 
         &mut self.resolved_index_cache[start..][..len][i.get() as usize]
+    }
+
+    pub(crate) fn module_id_without_ssr_prefix(&self, i: bun_ast::Index) -> &'a [u8] {
+        let i = i.get() as usize;
+        bundler::bundle_v2::pretty_path_without_ssr_prefix(&self.sources[i].path, self.targets[i])
     }
 }
 
@@ -283,8 +291,11 @@ pub(super) fn finalize_bundle(
         resolved_index_cache: &mut resolved_index_cache,
         server_seen_bit_set: DynamicBitSet::default(), // assigned below
         client_files_updated: DynamicBitSet::init_empty(dev.graphs.client.bundled_files.len())?,
+        css_modules_to_send: ArrayHashMap::default(),
         gts: &mut gts_storage,
     };
+
+    dev.graphs.incremental_result.had_adjusted_edges = false;
 
     let quoted_source_contents = result.linker_graph.files.items_quoted_source_contents();
     // Pass 1, update the graph's nodes, resolving every bundler source
@@ -376,16 +387,21 @@ pub(super) fn finalize_bundle(
         }
     }
 
-    for chunk_index in 1..=n_css {
+    let mut css_failures = result.css_failures;
+    // If a chunk failed, the page keeps its last good stylesheet.
+    let mut printed_css_ids: Vec<u64> = Vec::with_capacity(n_css);
+    for (chunk_index, exports) in (1..).zip(&result.css_exports) {
         let (chunk, output) = (&chunks[chunk_index], &mut outputs[chunk_index]);
         debug_assert!(matches!(chunk.content, bundler::chunk::Content::Css(_)));
 
         let index = bun_ast::Index::init(chunk.entry_point.source_index());
 
+        let entry_source = &ctx.sources[index.get() as usize];
+        let key = entry_source.path.key_for_incremental_graph();
+
         // Report a chunk that failed to print as its entry point's failure. The next
         // good build's `receive_client_chunk` clears it.
-        let entry_source = &ctx.sources[index.get() as usize];
-        let log = Log::init();
+        let log = (css_failures.fetch_swap_remove(&index)).map_or_else(Log::init, |(_, log)| log);
         for compile_result in output.compile_results {
             let (err, err_source_index) = match compile_result {
                 bundler::CompileResult::Css {
@@ -407,15 +423,14 @@ pub(super) fn finalize_bundle(
             );
         }
         if log.has_errors() {
-            let entry_key = entry_source.path.key_for_incremental_graph();
             dev.graphs.insert_failure::<{ Side::Client }>(
-                incremental_graph::InsertFailureKey::AbsPath(entry_key, bake::Graph::Client),
+                incremental_graph::InsertFailureKey::AbsPath(key, bake::Graph::Client),
                 &log,
             );
             let file_index = dev
                 .graphs
                 .client
-                .get_file_index(entry_key)
+                .get_file_index(key)
                 .expect("insert_failure registered the entry");
             // Pass 2 needs the index to diff the `@import` edges. Editing an imported
             // file follows those edges to rebundle this chunk.
@@ -423,7 +438,8 @@ pub(super) fn finalize_bundle(
                 CachedFileIndex::from(Some(file_index));
             dev.graphs
                 .client
-                .restore_failed_css_root(file_index, hash(entry_key));
+                .restore_failed_css_root(file_index, hash(key));
+            dev.graphs.incremental_result.had_adjusted_edges = true;
             output.intermediate_output = Default::default();
             continue;
         }
@@ -443,9 +459,6 @@ pub(super) fn finalize_bundle(
         output.intermediate_output = Default::default();
 
         // Create an entry for this file.
-        let key = ctx.sources[index.get() as usize]
-            .path
-            .key_for_incremental_graph();
         // TODO: use a hash mix with the first half being a path hash and the second half content hash
         let h = hash(key);
         // Track css files that look like tailwind files.
@@ -470,10 +483,30 @@ pub(super) fn finalize_bundle(
             }
         }
 
+        let mut module = Vec::new();
+        let module_id = ctx.module_id_without_ssr_prefix(index);
+        incremental_graph::write_css_module(&mut module, module_id, exports)?;
         dev.receive_client_chunk(
             &mut ctx,
             index,
-            incremental_graph::ReceiveChunkContent::Css(h),
+            incremental_graph::ReceiveChunkContent::Css {
+                asset_id: h,
+                module: incremental_graph::CssModule {
+                    code: module.into_boxed_slice(),
+                    is_partial: exports.is_partial,
+                },
+            },
+        );
+        printed_css_ids.push(h);
+    }
+    // The rest are only imported by other stylesheets. `receive_css_child` clears their failures.
+    for (index, log) in css_failures.iter() {
+        let key = ctx.sources[index.get() as usize]
+            .path
+            .key_for_incremental_graph();
+        dev.graphs.insert_failure::<{ Side::Client }>(
+            incremental_graph::InsertFailureKey::AbsPath(key, bake::Graph::Client),
+            log,
         );
     }
 
@@ -549,13 +582,25 @@ pub(super) fn finalize_bundle(
 
     // If imported on server, there needs to be a server-side file entry
     // so that edges can be attached, also to a chunk that failed to print.
-    for (chunk, metadata) in css_chunks.iter().zip(result.css_file_list.values()) {
+    let mut css_modules_for_server = Vec::new();
+    for ((chunk, metadata), exports) in (css_chunks.iter())
+        .zip(result.css_file_list.values())
+        .zip(&result.css_exports)
+    {
         let index = bun_ast::Index::init(chunk.entry_point.source_index());
         let key = input_file_sources[index.get() as usize]
             .path
             .key_for_incremental_graph();
-        if metadata.imported_on_server || dev.graphs.recovered_on_server(&ctx, index, key) {
-            dev.graphs.insert_css_file_on_server(&mut ctx, index, key);
+        // An edit only rebuilds the client's copy, unless the server's failed and has a rebuild of its own.
+        if metadata.imported_on_server
+            || (dev.graphs.server.bundled_files.get(key))
+                .is_some_and(|file| file.kind == FileKind::Css && !file.failed())
+        {
+            dev.graphs.receive_css_file_on_server(&mut ctx, index);
+            let client_file = dev.graphs.client.bundled_files.get(key);
+            if !client_file.is_some_and(incremental_graph::File::failed) {
+                css_modules_for_server.push((index, exports));
+            }
         }
     }
 
@@ -567,8 +612,6 @@ pub(super) fn finalize_bundle(
         0
     })?;
     ctx.server_seen_bit_set = DynamicBitSet::init_empty(dev.graphs.server.bundled_files.len())?;
-
-    dev.graphs.incremental_result.had_adjusted_edges = false;
 
     dev.report_html_routes_without_html();
 
@@ -623,6 +666,19 @@ pub(super) fn finalize_bundle(
             entry_index,
         )?;
     }
+    for (index, exports) in css_modules_for_server {
+        let path = &input_file_sources[index.get() as usize].path;
+        let path_loader = path.loader(&dev.server_transpiler.options.loaders);
+        dev.graphs.add_css_module_to_server_chunk(
+            &mut ctx,
+            index,
+            path_loader.unwrap_or(Loader::File),
+            dev.ssr_transpiler.is_some(),
+            exports,
+        )?;
+    }
+    dev.graphs.add_css_modules_to_client_chunk(&ctx);
+    dev.graphs.release_unused_stylesheets();
 
     dev.offer_unchanged_files();
 
@@ -922,35 +978,19 @@ pub(super) fn finalize_bundle(
     }
     w_int!(i32, -1);
 
-    // If a chunk failed to print, the page keeps its last good stylesheet.
-    let printed_css_chunks = css_chunks.iter().zip(&outputs[1..]).filter(|(_, output)| {
-        !output.compile_results.iter().any(|compile_result| {
-            matches!(
-                compile_result,
-                bundler::CompileResult::Css { result: Err(_), .. }
-            )
-        })
-    });
-    let printed_css_count = printed_css_chunks.clone().count();
     if will_hear_hot_update {
-        if dev.graphs.client.current_chunk_len > 0 || printed_css_count > 0 {
+        if dev.graphs.client.current_chunk_len > 0 || !printed_css_ids.is_empty() {
             // Send CSS mutations
             dev.graphs.assets.reindex_if_needed();
-            w_int!(u32, u32::try_from(printed_css_count).expect("int cast"));
-            use bun_bundler::Graph::InputFileColumns as _;
-            let sources = bv2.graph.input_files.items_source();
-            for (chunk, _) in printed_css_chunks {
-                let key = sources[chunk.entry_point.source_index() as usize]
-                    .path
-                    .key_for_incremental_graph();
-                let content_hash = hash(key);
+            // A failed import can be found after the chunk was printed.
+            printed_css_ids.retain(|&id| dev.graphs.assets.get(id).is_some());
+            w_int!(u32, u32::try_from(printed_css_ids.len()).expect("int cast"));
+            for content_hash in printed_css_ids {
                 let mut hex = [0u8; 16];
                 let n = bun_core::fmt::bytes_to_hex_lower(&content_hash.to_ne_bytes(), &mut hex);
                 w_all!(&hex[..n]);
-                let css_data: &[u8] = match dev.graphs.assets.get(content_hash) {
-                    Some(route) => &route.blob.internal_blob().bytes,
-                    None => b"",
-                };
+                let route = dev.graphs.assets.get(content_hash).unwrap();
+                let css_data: &[u8] = &route.blob.internal_blob().bytes;
                 w_int!(u32, u32::try_from(css_data.len()).expect("int cast"));
                 w_all!(css_data);
             }

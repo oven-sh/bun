@@ -64,15 +64,9 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
     let mut import_indices: HashMap<bun_ast::Ref, Option<u32>> = HashMap::default();
     let mut namespace_stmt: Option<Stmt> = None;
 
-    let input_files = &c.parse_graph().input_files;
-    let loaders = input_files.items_loader();
-    let sources = input_files.items_source();
+    let sources = c.parse_graph().input_files.items_source();
     for record in ast.import_records.as_mut_slice() {
         if record.path.is_disabled {
-            continue;
-        }
-        if record.source_index.is_valid() && loaders[record.source_index.get() as usize].is_css() {
-            record.path.is_disabled = true;
             continue;
         }
         // Make sure the printer gets the resolved path
@@ -88,7 +82,7 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
                 let record = &mut ast.import_records[st.import_record_index as usize];
                 // The HMR runtime throws for a module that has no source.
                 let is_source = record.phase == ImportPhase::Source;
-                if record.path.is_disabled && !is_source {
+                if (record.path.is_disabled && !is_source) || record.only_links_stylesheet() {
                     continue;
                 }
 

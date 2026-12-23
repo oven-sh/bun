@@ -285,7 +285,7 @@ static JSValue constructVersions(VM& vm, JSObject* processObject)
 {
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     auto* globalObject = processObject->globalObject();
-    JSC::JSObject* object = JSC::constructEmptyObject(globalObject, globalObject->objectPrototype(), 24);
+    JSC::JSObject* object = JSC::constructEmptyObject(globalObject, globalObject->objectPrototype(), 27);
     RETURN_IF_EXCEPTION(scope, {});
 
     object->putDirect(vm, JSC::Identifier::fromString(vm, "node"_s), JSC::jsOwnedString(vm, makeAtomString(ASCIILiteral::fromLiteralUnsafe(REPORTED_NODEJS_VERSION))), 0);
@@ -295,7 +295,7 @@ static JSValue constructVersions(VM& vm, JSObject* processObject)
         const char* name;
         const char* version;
     };
-    // Use CMake-generated versions
+    // A BUN_VERSION_* constant is from bun_dependency_versions.h, which scripts/build/depVersionsHeader.ts writes.
     static constexpr VersionEntry versions[] = {
         { "boringssl", BUN_VERSION_BORINGSSL },
         // https://github.com/oven-sh/bun/issues/7921
@@ -319,7 +319,19 @@ static JSValue constructVersions(VM& vm, JSObject* processObject)
         { "zstd", "1.5.7" },
         { "v8", REPORTED_NODEJS_V8_VERSION },
         { "uv", reportedLibuvVersion },
+        { "highway", BUN_VERSION_HIGHWAY },
+        { "lsqpack", BUN_VERSION_LSQPACK },
+        { "lsquic", BUN_VERSION_LSQUIC },
+        { "rust_argon2", BUN_VERSION_RUST_ARGON2 },
     };
+    static constexpr auto hasRow = [](std::string_view version) {
+        for (auto& entry : versions)
+            if (entry.version == version) return true;
+        return false;
+    };
+#define ASSERT_HAS_ROW(constant) static_assert(hasRow(constant), #constant " has no row in versions[]");
+    BUN_FOR_EACH_VERSION_CONSTANT(ASSERT_HAS_ROW)
+#undef ASSERT_HAS_ROW
     auto putVersion = [&](const char* name, String&& version) {
         object->putDirect(vm, JSC::Identifier::fromString(vm, ASCIILiteral::fromLiteralUnsafe(name)), JSC::jsOwnedString(vm, version), 0);
     };

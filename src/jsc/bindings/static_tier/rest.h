@@ -83,6 +83,7 @@ static f64 until_rest(f64 now) {
 KEPT_VARIABLES
 // The milliseconds until the loop should ask again, or 0 if it is time for a collection and sys_rest.
 static f64 sys_until_rest(f64 now) {
+  review_reads_if_due();
   f64 delay = until_rest(now);
   if (LIKELY(!refilled_pages)) return delay;
   // These do not wait for a rest.

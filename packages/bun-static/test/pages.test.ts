@@ -1,6 +1,7 @@
 import { dlopen } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
-import { closeSync, readFileSync } from "node:fs";
+import { closeSync, readFileSync, statfsSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 import { BUILT, groupsOf, Sets, UNUSED } from "../src/parts/groups";
@@ -60,6 +61,39 @@ test.skipIf(!hasTier)("matchers are in the order of their patterns", async () =>
   const codes = ["/(a|bc)+d", "/(a|bc)+(d|ef)+g", "/a+"].map(name => compilePattern(name).code!);
   expect(lowerMatchers(codes, false, [], true, false).chosen).toEqual([0, 1, 2]);
 });
+
+const isOnDisk = statfsSync(tmpdir()).type !== 0x01021994;
+test.if(hasTier && !isASAN && isOnDisk && !!Bun.which("cc"))(
+  "pages that keep being evicted are left to the kernel",
+  async () => {
+    using cwd = tempDir("bun-static-pages", {
+      "main.mjs": `
+      import { readFileSync } from "node:fs";
+      const isByPage = () => /^VmFlags:.* wr .* rr /m.test(readFileSync("/proc/self/smaps", "latin1"));
+      const end = Date.now() + 1000 * process.argv[2];
+      console.log(isByPage());
+      while (isByPage() && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 20));
+      console.log(isByPage());`,
+      "evict.c": `
+      #include <pthread.h>
+      #include <sys/mman.h>
+      #include <unistd.h>
+      static void* evict(void* _) { for (;;) usleep(100000), madvise(0, 1 << 28, MADV_PAGEOUT); }
+      __attribute__((constructor)) static void start(void) { pthread_t t; pthread_create(&t, 0, evict, 0); }`,
+    });
+    const command = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--sealed"];
+    for (const step of [
+      [...command, "--record", "profile"],
+      ["./main", "0"],
+      [...command, "--profile", "profile"],
+      ["cc", "-shared", "-fPIC", "-pthread", "evict.c", "-o", "evict.so"],
+      ["dd", "of=main", "oflag=nocache", "conv=notrunc,fdatasync", "count=0"],
+    ])
+      expect(await run(cwd, ...step)).toMatchObject({ exitCode: 0 });
+    expect(await run(cwd, "./main", "1.5")).toMatchObject({ stdout: "true\ntrue\n" });
+    expect(await run(cwd, "env", "LD_PRELOAD=./evict.so", "./main", "20")).toMatchObject({ stdout: "true\nfalse\n" });
+  },
+);
 
 describe.concurrent.skipIf(!hasTier || isASAN)("the pages that a run needs", () => {
   test("lack what only the build runs", async () => {

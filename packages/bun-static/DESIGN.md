@@ -663,6 +663,7 @@ Only the prelude goes through inference. Unless the program is sealed, its own o
   The lowest bit of a counter marks such a run. The codes and tables of matchers are in the order of their use, and many columns overlap.
   Patterns share their long classes, and the strings that no run has looked up have a table of their own behind a Bloom filter.
   What many runs need is read from the disk ahead, the code into huge pages, and other data only page by page (`pages.h`), so it does not take the page cache either.
+  The kernel evicts such pages however hot they are, so a process that loses them twice in a minute leaves its reads to the kernel from then on.
   A run from the disk cuts its other code into mappings of 32 KB, past which the kernel does not read. In the rarer zones, the kinds of data that one function needs are mixed.
   If the file is cached in large folios, the mappings are cut so that none fits in one. That changes what is counted, not what is used, and so does `--map-by-page`.
   A _rehearsal_ (`rehearse.ts`) watches the page tables of the finished executable, and lists what its starts touch, in order: at a terminal, elsewhere, and for the engine. A thread (`ahead.h`) reads that if the file is not cached, maps it, and only then does the above. It then stays 512 KB ahead of the heap, for up to 300 ms.

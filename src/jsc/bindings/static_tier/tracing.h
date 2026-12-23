@@ -1344,6 +1344,7 @@ OUTLINE void mark_and_sweep(u32 reason) {
   else if (is_purge_due()) purge();
   if (outside) outside->purge_surplus();
   if (UNLIKELY(lean.is_on)) vacate_surplus();
+  review_reads_if_due();
 }
 // Takes the bytes that were in use before the collection.
 RARE void stay_below_ceiling(i64 before) {

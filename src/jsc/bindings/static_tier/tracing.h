@@ -57,12 +57,35 @@ RARE void collect_before_last_page(void) {
 }
 // Since "needed_mark_stack" has counted.
 NO_ROOT u64 new_cells;
+// A number that lasts and looks like an address would keep the cell that gets it, and of a linked queue all that follows. See "shun_pages".
+LARGE_TABLE(u8, shunned_pages, PAGE_LIMIT / 8);
+static u64 shunned_count;
+// On each side of a multiple of 2 GB. Limits, headers and pairs of small integers point there.
+constexpr u64 ROUND_PAGES = 2;
+// The low half of a double is a multiple of this, if that is an integer of up to 26 bits or a round one.
+constexpr u64 ROUND_HALF = 1 << 27;
+INLINE B is_shunned(u64 n) {
+  // Other words in front of a small integer: a key of the image, and the high half of a double from 1 to 2 ** 32.
+  if (u32 low = u32(n * PAGE); UNLIKELY(n > LOWER_PAGES) && (low - IMAGE < program.data_size || low - 0x3ff00000 < 32 << 20)) return true;
+  return n * PAGE % ROUND_HALF == 0 || (n + ROUND_PAGES) * PAGE % (1ul << 31) < 2 * ROUND_PAGES * PAGE || (shunned_count && shunned_pages[n / 8] >> n % 8 & 1);
+}
+// Each becomes a large cell without references, which is garbage from the start.
+RARE P skip_shunned_pages(P start) {
+  // These are after wrong guesses.
+  if (STRESSING || program.inspects || FINDS_DANGLING || is_prebuilding) return start;
+  for (; is_shunned(P_R(start) / PAGE) && !lacks_pages_for(PAGE); start = take_pages(PAGE, false))
+    PAGE_OF(start)->is_bytes = PAGE_OF(start)->has_only_numbers = true, until_collection += PAGE;
+  return start;
+}
 static Page* new_page(u32 bin) {
   u32 size = cell_size(bin);
   if (UNLIKELY(page_top * PAGE + (1 << 20) > heap_end()) && is_short_of(1 << 20) && !program.lower_room) collect_before_last_page();
   P start = take_pages(PAGE, false);
+  if (UNLIKELY(is_shunned(P_R(start) / PAGE))) start = skip_shunned_pages(start);
   new_cells += PAGE / size;
   if (UNLIKELY(P_R(start) >= UPPER)) size = roundUpToMultipleOf(bin - BINS < BINS ? 16 : 32, size);
+  // Nothing else writes the padding, and guesses read it.
+  if (UNLIKELY(size != cell_size(bin)) && !CHECKING) memset(start, 0, PAGE);
   return &(*PAGE_OF(start) = Page { .bin = bin, .size = size, .carved = PAGE / size * size });
 }
 // Out of 256: how far a program in parts collects more often for a smaller heap. See "choose_thrift".
@@ -246,6 +269,29 @@ OUTLINE void clear_sparingly(u64* from, u64* to) {
 }
 template<typename T> using List = WTF::Vector<T, 0, WTF::CrashOnOverflow, 64, Scratch>;
 INLINE B is_indexed(P p) { return is_dynamic(p) ? TAG(p) >= ARRAY_TAG : TAG(p) < program.tags && OUTLINE_OF(p).element_size; }
+// Any word in front of a small integer reads as an address of the upper heap, and any integer near a million as the data of an array there.
+INLINE P object_around(Address p) { return page_state[p / PAGE] == USED && has_objects(*PAGE_OF(p)) ? R_P(start_of_cell(p)) : 0; }
+INLINE B may_have_data(P p) { return is_indexed(p) || is_typed(p); }
+// Of one that no cell starts at. If it is not aligned itself, it is a field of an object, which only points at elements or at a record.
+OUTLINE B may_be_whole(P at, Address p) {
+  P o = object_around(p);
+  return !o || (u64)at % 8 == 0 || UNTYPED(u64, at) != p || may_have_data(o) || may_have_data(at - 8 * ((u64)at - IMAGE >= 8));
+}
+OUTLINE B may_be_data(P at, Address p) {
+  if (P o = object_around(p)) return R_P(p) != o && (may_have_data(o) || may_have_data(at - 8));
+  // A piece of text in a frame or a variable has no tag.
+  return (u64)at - HEAP >= UPPER_END - HEAP || TAG(at - 8) - 1 < std::max(program.tags, 255u);
+}
+// For a search among words of unknown kinds: the addresses of the upper heap that this one may stand for, or be half of.
+INLINE void each_upper_reading(P at, auto visit, u64 size = upper_size) {
+  auto is_upper = [=](u64 address) { return address - UPPER < size; };
+  u32 word = UNTYPED(u32, at);
+  // That of a record without a header passes for a number.
+  if (u64 whole = UNTYPED(u64, at) & ~(1ul << ADDRESS_BITS); is_upper(whole) && (whole % 16 == 0 || may_be_whole(at, whole))) visit(whole);
+  if (word & 2 && is_upper(upper_address(word))) visit(upper_address(word));
+  if (is_upper(upper_data(0, word)) && (u64)at - IMAGE >= 8)
+    if (Address data = upper_data(UNTYPED(u32, at - 8), word); may_be_data(at, data)) visit(data);
+}
 static B has_only_numbers(P p) { return is_indexed(p) && (is_dynamic(p) ? TAG(p) >= I8_TAG : !OUTLINE_OF(p).element_steps); }
 template<B may_be_upper = true> INLINE V follow(P p, Outline::Step step) {
   return may_be_upper && step.shift ? +UNTYPED(R, p + step.offset) : UNTYPED(V, p + step.offset) << step.shift >> step.shift;
@@ -746,11 +792,11 @@ struct Marker {
     if (LIKELY(word - cell < MAX_SYSTEM_PAGE) || size_of_cell(cell) < 8 * HUGE_TEXT || PAGE_OF(word)->starts_view) return false;
     return UNTYPED(u64, at) != word && has_no_references(*PAGE_OF(cell));
   }
-  // An owned array that "shift" has emptied may point at the end of its storage.
+  // An owned array that "shift" has emptied may point at the end of its storage. The high half of an address may look like its flags.
   template<typename Visit> void each_pointee(P from, P to, Visit visit) {
     each_word(from, to, [&](Address word, P at) {
       if (Address cell = cell_at(word); cell && !is_stray(cell, word, at)) visit(cell);
-      if (Address cell = UNLIKELY(UNTYPED(u32, at + 4) == (OWNS_DATA | SHIFTED)) ? cell_at(word - 1) : 0) visit(cell);
+      if (Address cell = UNLIKELY(UNTYPED(u32, at + 4) == (OWNS_DATA | SHIFTED)) && UNTYPED(u64, at) != word ? cell_at(word - 1) : 0) visit(cell);
     });
   }
   // A stale word may point at any cell, and "provoke" has wiped the true ones.
@@ -955,7 +1001,7 @@ static void mark_prebuild(Marker& m) {
   for (Address o : b.seen.keys()) m.mark(o);
 }
 // Any of the KEPT_VARIABLES is a root, but for a few large ones, and times, hashes and foreign addresses that last. Half of one may hit a cell.
-static void mark_variables(Marker& m) {
+static void each_stretch_of_roots(Marker& m, void visit(Marker&, P from, P to)) {
   auto span_of = [](auto& variable) { return std::pair((P)&variable, (P)(&variable + 1)); };
   static std::pair<P, P> skipped[] = { span_of(zone_offsets), span_of(small_integers), span_of(partial), span_of(memos), span_of(buckets), span_of(json_steps), span_of(json_leaps), span_of(json_leap_numbers),
     span_of(latest_match.registers), span_of(recent_frames), span_of(recent_handlers), span_of(copy_plans), span_of(structs), span_of(structs_by_name), span_of(molds),
@@ -967,8 +1013,11 @@ static void mark_variables(Marker& m) {
     span_of(structs_without_setters), span_of(index_positions),
     span_of(started), span_of(rested_at), span_of(rest_cost), span_of(typed_at), { KEPT(stop, bss), nullptr } };
   if (static B is_sorted; !std::exchange(is_sorted, true)) std::ranges::sort(skipped);
-  for (P at = KEPT(start, bss); auto [from, to] : skipped) if (at && from >= at) m.guess_all((P)((u64)std::exchange(at, to) & -4), from);
-  m.guess_all(KEPT(start, data), KEPT(stop, data));
+  for (P at = KEPT(start, bss); auto [from, to] : skipped) if (at && from >= at) visit(m, (P)((u64)std::exchange(at, to) & -4), from);
+  visit(m, KEPT(start, data), KEPT(stop, data));
+}
+static void mark_variables(Marker& m) {
+  each_stretch_of_roots(m, [](Marker& m, P from, P to) { m.guess_all(from, to); });
   if (!HAS_PARTS) return;
   // Not the name, which is a hash.
   for (Struct& s : std::span(structs, struct_count)) for (Address word : { s.root, s.proto, s.constructor, s.fields, s.filled }) m.guess(word);
@@ -1015,6 +1064,25 @@ static void mark_roots(Marker& m, P frame) {
   if (prebuild && !has_finished) mark_prebuild(m);
   // In a young collection of a check, this would hide a missing barrier.
   if (!HAS_PARTS && !m.is_young() && m.is_thorough() && !(m.reason & FOR_OWNERS)) mark_fixed_objects(m);
+}
+// Each time that a large heap has grown, it looks for the roots that point where no small cells are yet, and keeps those away from there.
+static u64 pages_at_shunning;
+INLINE B is_shunning_due(void) { return state.used_pages > pages_at_shunning / 4 * 5 + ((16 << 20) + 8ul * program.data_size) / PAGE; }
+RARE void shun_pages(Marker& m, P frame) {
+  auto search = [](Marker&, P at, P end) {
+    auto shun = [&](Address p) {
+      u64 n = p / PAGE;
+      if (n < FIRST_PAGE || n >= std::min(page_top + 4 * state.used_pages, PAGE_LIMIT) || (page_state[n] == USED && state.pages[n].size)) return;
+      // Only the stack may point into the middle of a cell.
+      if (!is_framed((V)at) && (p % (p < UPPER ? 4 : 16) || is_number(at))) return;
+      if (!is_shunned(n) && shunned_count < state.used_pages / 256) shunned_pages[n / 8] |= 1 << n % 8, shunned_count++;
+    };
+    for (; at < end; at += 4) shun(UNTYPED(u32, at)), each_upper_reading(at, shun, std::max(UPPER_END, UPPER) - UPPER);
+  };
+  pages_at_shunning = state.used_pages;
+  // The outer frames are those that last.
+  search(m, std::max(frame, first_frame - PAGE), first_frame), each_stretch_of_roots(m, search);
+  for (u64 at = IMAGE; at < IMAGE + program.data_size; at += CARD) if (card_ages[at / PAGE] && was_written(at)) search(m, R_P(at), R_P(at + CARD));
 }
 
 // Collections
@@ -1289,6 +1357,7 @@ OUTLINE void mark_and_sweep(u32 reason) {
   if (program.realm && !(reason & (COMPLETELY | FOR_OWNERS)) && !is_prebuilding && !has_finished && !doubts && (!debt || reason & TIGHTLY || STRESSING || program.inspects)) m.idle_limit = ALL_IDLE;
 
   hide_weak_lists(m), mark_roots(m, (P)__builtin_frame_address(0));
+  if (UNLIKELY(is_shunning_due()) && !(reason & MOVING) && !has_finished) shun_pages(m, (P)__builtin_frame_address(0));
   for (u32 n = 0; n <= !!(reason & COMPLETELY); n++) for (u64 k = old.permanent; k < permanent_cells[n].length; k++) m.set(permanent_cells[n].items[k]);
   for (u64 k = old.symbols; k < far_symbols.length; k++) if (m.mark(P_V(numbered_symbol(far_symbols.items[k]))); k % 512 == 0) m.drain();
   m.finish(), settle_weakly(m), show_weak_lists(m), m.settle_shapes_of_owned();
@@ -1386,7 +1455,7 @@ OUTLINE void collect_between_jobs(u32 reason) {
   if (!reason && !is_provoked && !is_move_overdue && !is_shelving_due && (young_bulk >= bulk_budget() || until_collection >= allowance / 2)) return;
   if (!is_between_jobs()) return reason ? collect(reason & ~TIGHTLY) : (void)0;
   // The heap cannot be extended during a move. Young cells may move too, and each bin may need a page.
-  u64 most_moved = marked_inside() + std::clamp<i64>(allowance - until_collection, 0, state.used_pages * PAGE) + ALL_BINS * PAGE;
+  u64 most_moved = marked_inside() + std::clamp<i64>(allowance - until_collection, 0, state.used_pages * PAGE) + (ALL_BINS + 2 * ROUND_PAGES + HEAP_END / ROUND_HALF + shunned_count) * PAGE;
   B can_move = program.moves && !upper_size && !is_prebuilding && !doubts && !census && !lacks_room_beside_heap(state.used_pages * PAGE / 2), may_move = can_move && !lacks_pages_for(most_moved);
   B shelves = (std::exchange(is_shelving_due, false) || (is_provoked && shelf.text && stress.seed % 2 && stress.below(2))) && can_move && has_shelf();
   is_move_overdue |= may_move && !is_launching && MonotonicTime::now() > move_paid_at && !are_ages_forgotten && is_compression_due();

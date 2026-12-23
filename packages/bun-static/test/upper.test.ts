@@ -114,6 +114,18 @@ describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
     600_000,
   );
 
+  test.skipIf(totalmem() < 30 * 2 ** 30)(
+    "does not keep what has left a linked queue",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {});
+      await build(cwd, sourceOf("linked"), "inference");
+      expect(await run(cwd, ["./main", "8e7", "0"])).toBe("true true");
+      // Here, the high half of an address is 3.
+      expect(await run(cwd, ["./main", "0", "11000"])).toBe("true true");
+    },
+    600_000,
+  );
+
   test.skipIf(!Bun.which("cc"))(
     "where memory may not become executable",
     async () => {

@@ -344,7 +344,7 @@ A register, a `P` and a `V` always have the address. Only words of 32 bits in me
 - **Generated code** has one operation for each access (`src/words.ts`), so the optimizer treats it like any load. `lowering.h` makes it a site. With a back end that has none, it gets a test instead.
 - **The runtime** has sites on x64, in inline assembly. For a word that may be in a register, that is an instruction that does nothing. On ARM64 and in a position-independent build, it tests a bit.
 - **No code is ever writable.** A copy of its pages is patched, made executable and moved over them with `mremap`. Where `mprotect` may not do that, the copy is a `memfd`. If neither is allowed, the step is refused.
-- **Conservative scans** try each reading of a word (`each_upper_reading`).
+- **Conservative scans** try each reading of a word (`each_upper_reading`). Many ordinary numbers have one, so small cells keep away from the pages that those point at (`is_shunned`), below 4 GB too.
 - **From the first step on,** cells do not move, and there are no tours and no new shelving. So garbage alone does not start it (`plan_room`).
 - **A step that the system refuses,** as under `ulimit -v`, makes it [a full heap](#a-full-heap).
 

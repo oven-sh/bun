@@ -2,11 +2,9 @@
 // A heap that outgrows the addresses below 4 GB goes on above them. See "The upper heap" in DESIGN.md.
 // Nothing is reserved for that. It is mapped in steps, and a heap that the system refuses one is full like any other.
 
-PROCESS_VARIABLES
 static B was_heap_refused;
 // The tables of the collector are for the addresses below this.
 static u64 end_of_marks;
-KEPT_VARIABLES
 INLINE B may_extend_heap(void) { return UPPER_END > UPPER && last_heap_end() == HEAP_END && !has_finished && !census && !zones && !program.finds_dangling && may_go_outside(); }
 INLINE u64 last_page_limit(void) { return may_extend_heap() && !was_heap_refused ? PAGE_LIMIT : page_limit(); }
 

@@ -95,12 +95,3 @@ struct Slots {
 constexpr u32 DATA_IN_HEADER = ((1 << DATA_BITS) - 1) << STRUCT_SHIFT;
 static_assert(UPPER_END >> DATA_BITS < LEAST_DATA && STRUCT_SHIFT + DATA_BITS == 31);
 INLINE Address upper_data(u32 header, u32 word) { return (u64)word << DATA_BITS | (header & DATA_IN_HEADER) >> STRUCT_SHIFT; }
-
-// For a search among words of unknown kinds: the addresses of the upper heap that this one may stand for, or be half of.
-INLINE void each_upper_reading(P at, auto visit) {
-  u32 word = UNTYPED(u32, at);
-  // That of a record without a header passes for a number.
-  if (u64 whole = UNTYPED(u64, at) & ~(1ul << ADDRESS_BITS); is_upper(whole)) visit(whole);
-  if (word & 2 && is_upper(upper_address(word))) visit(upper_address(word));
-  if (is_upper(upper_data(0, word)) && (u64)at - IMAGE >= 8) visit(upper_data(UNTYPED(u32, at - 8), word));
-}

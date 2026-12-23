@@ -141,6 +141,12 @@ RARE void close_gap(void) {
   if (int error = errno; HAS_PARTS && madvise(PAGE_START(first_own_page), state.gap, MADV_HUGEPAGE)) errno = error;
 }
 
+// See dormant.h. The first is 0 until a page may sleep.
+enum Sleep : u8 { AWAKE, DROWSY, DORMANT };
+NO_ROOT Sleep* page_sleep;
+NO_ROOT u64 sleeping_pages;
+INLINE B is_asleep(u64 address) { return UNLIKELY(sleeping_pages) && page_sleep[address / PAGE]; }
+RARE void doze(void), wake_all_pages(void), wake_freed_pages(u64 from, u64 to), print_dormancy(void);
 // See stress.h.
 static void close_pages(u64, u64), provoke(void);
 // See census.h.
@@ -265,7 +271,7 @@ static f64 thread_time(void) {
   return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time), time.tv_sec * 1e3 + time.tv_nsec / 1e6;
 }
 static B fills_huge_page(u64 first) {
-  for (u64 n = first, absent = 0; n < first + PER_HUGE_PAGE; n++) if ((absent += page_state[n] == CLEAN || blank_pages[n]) > PER_HUGE_PAGE / 32) return false;
+  for (u64 n = first, absent = 0; n < first + PER_HUGE_PAGE; n++) if ((absent += page_state[n] == CLEAN || blank_pages[n]) > PER_HUGE_PAGE / 32 || is_asleep(n * PAGE)) return false;
   return true;
 }
 // After a collection, the lowest that fill a huge page become one, also if a purge has split it. That takes a millisecond, which a short run
@@ -367,7 +373,7 @@ INLINE B is_short_of(u64 bytes) { return (std::max(first_own_page, FIRST_PAGE) +
 constexpr u64 ROOM_FOR_ERROR = 256 << 10;
 RARE B makes_room(u64 bytes) {
   auto fits = [&] { return !lacks_pages_for(is_short_of(bytes + ROOM_FOR_ERROR) ? bytes + ROOM_FOR_ERROR : bytes); };
-  return fits() || (collect(AMID_OBJECT | FULLY), fits()) || (would_eviction_help(bytes) && (evict_strings(), fits()));
+  return fits() || (wake_all_pages(), collect(AMID_OBJECT | FULLY), fits()) || (would_eviction_help(bytes) && (evict_strings(), fits()));
 }
 // For what can throw instead of ending the program. It may collect. If a small cell does not fit, neither would the error.
 INLINE B has_room(u64 bytes) { return LIKELY(bytes < 1 << 20) || page_top * PAGE + bytes + ROOM_FOR_ERROR < HEAP_END - PAGE || makes_room(bytes); }
@@ -416,6 +422,7 @@ OUTLINE P alloc_pages(u64 bytes, B zeroed) {
 }
 OUTLINE void free_pages(u64 start, u64 count) {
   state.used_pages -= count;
+  if (UNLIKELY(sleeping_pages)) wake_freed_pages(start, start + count);
   if (start < first_own_page) return (void)memset(page_state + start, CLEAN, count);
   advise_size(start * PAGE, count * PAGE, MADV_NOHUGEPAGE);
   if (STRESSING) return close_pages(start, count);

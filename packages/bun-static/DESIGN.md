@@ -771,7 +771,16 @@ A program that reads keys from a terminal has somebody waiting for it, and is th
 
 With `--check`, nearly all that can move does so between any two jobs, and the old cell is overwritten.
 
-Not built: compressing the pages of objects at rest. Reading one again would need a handler for `SIGSEGV`.
+### Dormant pages
+
+Most of the heap of a waiting program is not read again for a long time, and compresses to a fifth or a quarter. So with `--with dormancy`, a rest ends by making its pages _drowsy_ (`dormant.h`): they are `PROT_NONE`, but keep their memory. Those that nothing has touched a second later are compressed one by one, in slices of a millisecond between events, and are then _dormant_. An access to either kind is a `SIGSEGV` whose handler wakes the page, in about 20 µs. Generated code and the rest of the runtime have no check for any of this. It is not the default, since it buys memory with time: about 3.5 ms for each megabyte that falls asleep, and 2.3 ms for each that wakes.
+
+- **The system and other threads cannot take that fault.** So a page stays awake if its bytes can be reached without a look at the page: those of a typed array, of the owner of a slice, of a text that a job has, and of any text that is too long to be copied for a call.
+- **A full collection leaves dormant pages alone.** Their cells keep their marks, and what they hold is in the bitmap `held`, which counts as roots. Compressing a page fills that from all words that look like addresses, so it knows nothing of layouts.
+- **So garbage can linger,** at its compressed size. All pages wake for an exact collection once time has paid for that, after about 6 s for each megabyte. They also do if `held` alone keeps more than half of what they save, if the heap is half full, and for a collection that the program asks for. A complete collection waits until then.
+- **Waking has a budget,** as rests do: 1% of the work and 0.1% of the time. A program that reads all of its heap every few seconds mostly stays awake.
+
+Nothing sleeps in a heap of less than 1 MB, once the engine has started, with tours, or where the system's pages are larger than the heap's. At most 128 MB sleep, which bounds both the number of mappings and the longest pause. Stress puts pages to sleep between any two jobs. `BUN_STATIC_STATS=dormancy` counts the pages. In a debugger, pass `SIGSEGV` on to the program.
 
 ### Tours
 
@@ -1280,7 +1289,7 @@ loads and stores (`src/parts/audit.ts`) and one for its owners (`drops.ts`), and
 13. **An instruction that may reach a hook, an accessor or an entry is marked `"runs"`.** It ends every loan that a store could end, and may throw.
 14. **A cache keeps its prototype alive, and a watched shape is not reused** until every cache has been cleared.
 15. **No JavaScript of the engine runs while a message to the program is being written**, and nothing allocates in its heap on the program's stack.
-16. **Everything from `STACK_BOTTOM` to `HEAP_END` can be read.** Hoisted loads rest on it. A page there may be read-only or given back with `madvise`, but never unmapped or `PROT_NONE`, so there are no unreadable guard pages.
+16. **Everything from `STACK_BOTTOM` to `HEAP_END` can be read.** Hoisted loads rest on it. A page there may be read-only or given back with `madvise`, but never unmapped, and only `PROT_NONE` if a read wakes it (see "Dormant pages"). So there are no unreadable guard pages.
 
 ## 12. Decisions, and what was rejected
 

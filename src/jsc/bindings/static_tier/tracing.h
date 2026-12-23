@@ -72,6 +72,7 @@ INLINE void count_holes(void) {
   if (filled_holes > 0 && until_collection > 0 && !grace) until_collection -= i64_min(std::exchange(filled_holes, 0) * thrift / 256, until_collection);
 }
 static Page* next_page(u32 bin) {
+  while (is_asleep((u64)partial[bin] * PAGE)) partial[bin] = state.pages[partial[bin]].next;
   Page* page = &state.pages[partial[bin]];
   if (partial[bin]) partial[bin] = page->next, filled_holes += HAS_PARTS ? page->carved - page->used * page->size : 0;
   else count_holes(), until_collection += !HAS_PARTS * PAGE, page = new_page(bin);
@@ -267,6 +268,12 @@ INLINE B is_number(P at) {
 // See tour.h.
 INLINE B ends_slice(Marker&), admit_to_slice(Marker&, R);
 INLINE void read_frame_in_slice(Marker&, P);
+// See dormant.h.
+OUTLINE void clear_awake_marks(void), mark_for_sleepers(Marker&);
+RARE void verify_with_sleepers(Marker&), provoke_sleep(void);
+RARE B prepare_sleepers(u32 reason), do_sleepers_hold_much(void);
+// All that it holds is then taken care of. A large cell sleeps page by page.
+INLINE B is_cell_asleep(R cell) { return is_asleep(cell) && PAGE_OF(cell)->size; }
 // See mortal.h.
 OUTLINE void clear_dead_pieces(void);
 static B was_full, has_cleared_pieces;
@@ -407,7 +414,7 @@ struct Marker {
     else end = append_inside(edges, end);
     if (STRESSING) {
       for (R p : std::span(edges, end))
-        STRESSING && p >= first_own() && (cell_at(p) != p || !HEADER(R_P(p))) ? report_misuse("a live object holds a free one", R_P(p), stress.holder) : mark_loosely(p);
+        STRESSING && p >= first_own() && (cell_at(p) != p || (!is_asleep(p) && !HEADER(R_P(p)))) ? report_misuse("a live object holds a free one", R_P(p), stress.holder) : mark_loosely(p);
       return edges;
     }
     if (LIKELY(!(reason & FOR_OWNERS))) HAS_PARTS ? mark_edges<16>(end) : mark_edges<8>(end);
@@ -461,12 +468,19 @@ struct Marker {
     }
     return known == NO_REFERENCES;
   }
+  // They take up less than a page.
+  static Values awake_part(Values v) {
+    i32 first = std::min<i32>(v.count, (PAGE - v.at % PAGE) / 8);
+    if (first < v.count && is_asleep(v.at + 8 * first)) v.count = first;
+    return is_asleep(v.at) ? Values { v.at + 8 * first, v.count - first } : v;
+  }
   // A piece at a time, or one array would fill the stack. Many have only numbers.
   template<B moves> [[gnu::noinline]] void add_long_lists(void) {
     R* out = edges;
     for (u32 low = this->low, size = this->size; long_lists.size() && out < edges + MAX_EDGES;) {
       Values v = long_lists.takeLast();
       if (v.count > 256) long_lists.append({ v.at + 8 * 256, std::exchange(v.count, 256) - 256 });
+      if (UNLIKELY(sleeping_pages) && !(v = awake_part(v)).count) continue;
       if (lacks_references(v.at) && lacks_references(v.at + 8 * v.count - 8)) continue;
       P next = R_P(long_lists.size() ? long_lists[long_lists.size() - 1 - (v.count < 256 && long_lists.size() > 1)].at : v.at);
       for (work += 2 * v.count; v.count > 16; v.at += 128, v.count -= 16, next += 128) {
@@ -562,6 +576,7 @@ struct Marker {
           else if (keeps_data(p) && is_inside(P_R(DATA(p)))) set_loosely(start_of_cell(P_R(DATA(p))));
         } else if (tag == CELL_TAG) add_all(p + 8, LEN(p));
       }
+      if (UNLIKELY(sleeping_pages)) end_of_later = std::remove_if(later, end_of_later, [](Later item) { return is_cell_asleep(item.at); });
       for (Later *at = later, *end = std::exchange(end_of_later, later); at < end; at++) {
         if (at + 6 < end) __builtin_prefetch(R_P(at[6].at) + 8 * UNTYPED(u32, R_P(at[6].count)));
         add_all(R_P(at->at), UNTYPED(u32, R_P(at->count)));
@@ -604,6 +619,9 @@ struct Marker {
     for (; to - from > (i64)PAGE; from += PAGE) guess_all(from, from + PAGE), drain();
     guess_all(from, to);
   }
+  void guess_awake(P cell, P end) {
+    for (P at = cell; at < end; at += PAGE) if (!is_asleep((u64)at)) guess_all(at, std::min(at + PAGE, end)), drain();
+  }
   R guess_storage(P a) {
     R cell = is_indexed(a) && (EXTRA(a) & OWNS_DATA || keeps_data(a)) ? cell_at(P_R(DATA(a)) - !!(EXTRA(a) & SHIFTED)) : 0;
     return cell && !has_objects(*PAGE_OF(cell)) ? cell : 0;
@@ -617,7 +635,7 @@ struct Marker {
         R cell = unowned[n];
         u64 known = unowned.size();
         if (work += 64 * HAS_PARTS; n >= AHEAD) __builtin_prefetch(R_P(unowned[n - AHEAD]));
-        if (P p = R_P(cell), end = p + size_of_cell(cell); is_dead(cell)) set(cell), guess_and_drain(p, end);
+        if (P p = R_P(cell), end = p + size_of_cell(cell); is_dead(cell)) set(cell), UNLIKELY(sleeping_pages) ? guess_awake(p, end) : guess_and_drain(p, end);
         // A view that a stale word has marked may be alive all the same, and is not looked at again.
         if (!HAS_PARTS && depth + 1 >= MAX_UNOWNED_DEPTH && PAGE_OF(cell)->size != VIEW_SIZE) unowned.shrink(known);
       }
@@ -809,6 +827,7 @@ struct Marker {
   // The other positions stay with their bodies.
   void settle_shapes(Vector& bodies, u64 kept, std::initializer_list<u64*> positions = {}) {
     for (R at : std::span(bodies.items + kept, bodies.length - kept)) {
+      if (is_asleep(at)) { bodies.items[kept++] = at; continue; }
       Shape* s = SHAPE((Body*)R_P(at));
       if (!is_inside(at) || !is_dead(start_of_cell(at))) bodies.items[kept++] = at, keep_shape(s);
       else for (destroy_shape(s), note_lost_shape(at); u64* position : positions) *position -= kept < *position;
@@ -816,7 +835,9 @@ struct Marker {
     bodies.length = kept, drain();
   }
   void keep_shape(Shape* s) {
+    if (is_asleep((u64)s)) return;
     set(P_R((P)s)), set(s->properties), set(s->index), work += 32 + 4 * s->count;
+    if (is_cell_asleep(s->properties)) return;
     for (auto [key, flags] : std::span(PROPERTIES(s), s->count)) if (!(key & 1)) mark(key);
   }
   // A root has pointed at those that are in use.
@@ -971,6 +992,7 @@ INLINE Usage age_survivors(u64 n, u32 reason) {
   }
   return state.pages[n].has_young = cells.young, cells;
 }
+OUTLINE Usage sweep_with_sleepers(Marker&);
 static Usage sweep_pages(Marker& m) {
   Usage usage {};
   allocate_from(first_own() / PAGE), young_bulk = marked_bulk = 0;
@@ -993,7 +1015,7 @@ static Usage sweep_pages(Marker& m) {
     }
     u32 swept = std::exchange(SWEPT(page), 0);
     if (swept || page.has_young || !m.is_young()) {
-      if (has_finished || STRESSING) each_cell(n, [&](P p, B is_live) { if (!is_live) memset(p, has_finished ? 0 : 0xdb, page.size), HEADER(p) = 0; });
+      if (has_finished || (STRESSING && !is_asleep(n * PAGE))) each_cell(n, [&](P p, B is_live) { if (!is_live) memset(p, has_finished ? 0 : 0xdb, page.size), HEADER(p) = 0; });
       Usage cells = HAS_PARTS ? age_survivors(n, m.reason) : Usage { count_bits(live_bits, n) };
       for (u64 at = n * WORDS_OF_PAGE; !HAS_PARTS && swept && !m.is_young() && at < (n + 1) * WORDS_OF_PAGE; at++) cells.newcomers += std::popcount(live_bits[at] & ~older_bits[at]);
       page.used = cells.live, usage.newcomers += cells.newcomers * page.size, usage.young += cells.young * page.size;
@@ -1047,7 +1069,8 @@ OUTLINE void mark_and_sweep(u32 reason) {
   B is_due = (HAS_PARTS ? old_bytes() + is_growing * (allowance - until_collection) > full_at : is_full_due(reason)) || (STRESSING && stress.seed && !stress.below(8));
   is_due |= trimmed_bytes > (4 << 20) + 2 * full_work;
   if ((reason & FOR_OWNERS && settling_work <= 0) || (is_due && !(program.tours && leaves_to_tour(reason)))) reason |= FULLY;
-  if (reason & FULLY && !(reason & TOURED) && program.heap_size && (marked_bytes > complete_at || (STRESSING && stress.seed && !stress.below(4)))) reason |= COMPLETELY;
+  B has_sleepers = UNLIKELY(sleeping_pages) && reason & FULLY && prepare_sleepers(reason);
+  if (reason & FULLY && !(reason & TOURED) && !has_sleepers && program.heap_size && (marked_bytes > complete_at || (STRESSING && stress.seed && !stress.below(4)))) reason |= COMPLETELY;
   if (!(reason & FULLY) && HAS_PARTS && (STRESSING && stress.seed ? stress.below(4) : !trust)) reason |= AGAIN;
   if (reason & (FULLY | AGAIN) && HAS_PARTS && !is_prebuilding && !has_finished && (STRESSING && stress.seed ? stress.below(2) : rest_of_epoch && !trust)) reason |= AMID_EPOCH;
   u32 low = reason & COMPLETELY ? HEAP : first_own();
@@ -1062,7 +1085,8 @@ OUTLINE void mark_and_sweep(u32 reason) {
   auto clear = [&](u64* bits) { m.cleared(bits); };
   is_collecting = true, collections++, end_runs();
   std::ranges::fill(dropped_boxes, 0), empty_region();
-  if (!m.is_young()) HAS_PARTS ? (void)0 : std::swap(live_bits, older_bits), clear(live_bits);
+  if (has_sleepers) clear_awake_marks();
+  else if (!m.is_young()) HAS_PARTS ? (void)0 : std::swap(live_bits, older_bits), clear(live_bits);
   else if (HAS_PARTS) review_survivors(reason & AGAIN);
   if (is_touring) m.is_young() ? copy_cards() : end_tour(m);
   Counts old = !m.is_young() ? Counts {} : reason & AGAIN ? twice : once;
@@ -1074,7 +1098,8 @@ OUTLINE void mark_and_sweep(u32 reason) {
 
   hide_weak_lists(m), mark_roots(m, (P)__builtin_frame_address(0));
   for (u32 n = 0; n <= !!(reason & COMPLETELY); n++) for (u64 k = old.permanent; k < permanent_cells[n].length; k++) m.set(permanent_cells[n].items[k]);
-  m.finish(), settle_weakly(m), show_weak_lists(m), m.settle_shapes_of_owned();
+  if (m.finish(); has_sleepers) mark_for_sleepers(m);
+  settle_weakly(m), show_weak_lists(m), m.settle_shapes_of_owned();
   if (reason & COMPLETELY) m.settle_shapes(unique_bodies[1], 0);
   m.settle_shapes(unique_bodies[0], old.bodies, { &once.bodies, &twice.bodies });
   if (!(reason & AMID_EPOCH)) twice = std::exchange(once, { unique_bodies[0].length, permanent_cells[0].length });
@@ -1101,7 +1126,7 @@ OUTLINE void mark_and_sweep(u32 reason) {
   i64 windows = HAS_WASM ? review_wasm(m) : 0;
   if (reason & MOVING) Mover(m).run();
   if (HAS_WASM) follow_wasm_tables();
-  if (STRESSING) verify_marks(m);
+  if (STRESSING) sleeping_pages ? verify_with_sleepers(m) : verify_marks(m);
   if (reason & SHELVING) reason &= ~MOVING;
   m.reason = reason;
 
@@ -1111,7 +1136,7 @@ OUTLINE void mark_and_sweep(u32 reason) {
   else for (R frame : frames) note_store(R_P(frame));
   if (HAS_PARTS && !m.is_young()) bytes_to_wipe = 4 * m.work, m.work += 128 * state.used_pages;
   u64 used_before = state.used_pages;
-  Usage usage = sweep_pages(m);
+  Usage usage = UNLIKELY(page_sleep) ? sweep_with_sleepers(m) : sweep_pages(m);
   usage.used -= windows, usage.live -= windows;
   if (is_touring) prune_tour();
   if (!m.is_young()) tour_delay -= !!tour_delay;
@@ -1137,6 +1162,7 @@ OUTLINE void collect(u32 reason) {
   INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason);
   if (program.piece_count && !has_finished) clear_dead_pieces();
   if (UNLIKELY(remains.length)) leave_remains(), scrub_stack();
+  if (UNLIKELY(page_sleep) && do_sleepers_hold_much()) collect(reason | FULLY);
   if (state.used_pages > (4 << 20) / PAGE || STRESSING) wipe_ended_frames(), scrub_stack();
   if (reason & ON_REQUEST && is_connected()) careful_switches = 64;
   errno = error;
@@ -1166,6 +1192,7 @@ OUTLINE void collect_between_jobs(u32 reason) {
   // It will take this program a while to grow back.
   if (trims && has_leisure && dirty_pages > allowance / PAGE) purge(dirty_pages - allowance / PAGE);
   if (STRESSING) std::swap(stress.credit, stress.moving_credit);
+  if (is_provoked && !(reason & TIGHTLY)) provoke_sleep();
 }
 static void settle_all(void) { collect(FULLY | FOR_OWNERS | ON_REQUEST); }
 static void collect_for_bulk(i64 bytes) {

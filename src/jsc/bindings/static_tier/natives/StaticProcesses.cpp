@@ -313,7 +313,7 @@ static int sendSignal(int pid, int number)
     }
     if (number && (!pid || pid == getpid() || pid == -getpgrp())) {
         if (CrashHandler__isCrashSignal(number) && !isNoted(number))
-            signal(number, SIG_DFL);
+            number == SIGSEGV ? Bun::setSignalHandler(number, SIG_DFL) : signal(number, SIG_DFL);
         Bun__willSendSignalToSelf(number);
     }
     return kill(pid, number) ? errno : 0;

@@ -141,7 +141,7 @@ struct Quota {
   u64 wanted;
   B allows(u64 more, u64 most) {
     if ((wanted += more) > most / 8 && used + more > most)
-      if (wanted = 0, collect(AMID_OBJECT); used + more > most / 2) collect(AMID_OBJECT | FULLY);
+      if (wanted = 0, collect(AMID_OBJECT); used + more > most / 2) wake_all_pages(), collect(AMID_OBJECT | FULLY);
     return used + more <= most;
   }
 };
@@ -189,7 +189,7 @@ INLINE i64 joint_weight(void) { return world->full_pace.lasting + world->left_we
 // Before something new is made.
 static void collect_if_heavy(void) {
   if (world->pace.is_due(world->weight)) collect(AMID_OBJECT);
-  if (world->full_pace.is_due(world->pace.lasting)) collect(AMID_OBJECT | FULLY);
+  if (world->full_pace.is_due(world->pace.lasting)) wake_all_pages(), collect(AMID_OBJECT | FULLY);
 }
 
 // The ways into the code and out of it
@@ -267,6 +267,7 @@ enum Outcome : i32 { HAS_RETURNED = -1, HAS_THROWN = -2 };
 [[noreturn]] INLINE void leave(i32 outcome) { leave_code(world->call->frame, outcome); }
 
 static bool handle_fault(void*& address, void* context) {
+  if (wake_at_fault(address, context)) return true;
   auto& saved = ((ucontext_t*)context)->uc_mcontext;
 #if CPU(X86_64)
   auto &pc = saved.gregs[REG_RIP], &base = saved.gregs[REG_R14], &frame = saved.gregs[REG_RDI], &outcome = saved.gregs[REG_RSI];

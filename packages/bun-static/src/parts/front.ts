@@ -50,6 +50,8 @@ export interface PartOptions {
   withRecords?: boolean;
   /** Shorter pauses of the collector, for some memory and time. See static_tier/tour.h. */
   withTours?: boolean;
+  /** Less memory while the program waits, for some time. See static_tier/dormant.h. */
+  withDormancy?: boolean;
   /** See static_tier/pages.h. */
   mapByPage?: boolean;
   /** The text of the signatures. */

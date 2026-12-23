@@ -497,13 +497,9 @@ impl CatalogMap {
 
 #[derive(thiserror::Error, Debug, strum::IntoStaticStr)]
 pub enum FromPnpmLockfileError {
-    #[error("OutOfMemory")]
-    OutOfMemory,
     #[error("InvalidPnpmLockfile")]
     InvalidPnpmLockfile,
 }
-
-bun_core::oom_from_alloc!(FromPnpmLockfileError);
 
 fn put_entries_from_pnpm_lockfile(
     catalog_map: &mut Map,

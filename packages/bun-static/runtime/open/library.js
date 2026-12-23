@@ -177,8 +177,20 @@ const optionsIfSeen = options =>
   isAsForDecoding(Uint8Array.prototype, "setFromHex")
     ? undefined
     : options;
-const isOnThread = buffer => changingJobs > 0;
-const staysAttached = buffer => false;
+/** By buffer: how many calls are writing it to a file. */
+const writersOfBuffers = new Map();
+function keepAttached(bytes, receive) {
+  if (!$is(bytes, "typed")) return receive;
+  const buffer = bufferOf(bytes);
+  const count = change => {
+    const writers = (writersOfBuffers.get(buffer) ?? 0) + change;
+    writers ? writersOfBuffers.set(buffer, writers) : writersOfBuffers.delete(buffer);
+    if (engineLeads && exposedIds.has(buffer)) engine("pin", buffer, writers > 0);
+  };
+  return (count(1), length => void (soon(() => count(-1)), receive(length)));
+}
+const isOnThread = buffer => writersOfBuffers.size > 0 && writersOfBuffers.has(buffer);
+const staysAttached = buffer => isOnThread(buffer);
 const BYTES_OF_DETACHED = new Bytes(0);
 /** After this, a detached buffer's memory only stays for as long as one of its views does, or the engine uses it. */
 const dropBytes = buffer => void (buffer.$$bytes = BYTES_OF_DETACHED);

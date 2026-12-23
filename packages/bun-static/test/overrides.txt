@@ -137,6 +137,7 @@ isStillOwn open/objects.js prelude.js
 iterate open/library.js prelude.js
 iterates open/utilities.js spelled/types.js
 joinGraph open/events.js open/system.js
+keepAttached files.js open/library.js
 keepIdleTimer loop.js open/system.js
 keepImport open/host.js open/parts.js
 keepMatch open/parts.js regexp.js

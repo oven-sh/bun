@@ -1,7 +1,7 @@
 // Reads stdin, a pipe, a terminal, a socket or a device for a stream, as FileReader.rs and PosixBufferedReader in PipeReader.rs.
 // When Bun reads, and when it waits, decides which input a program gets, which is left for others, and when the process ends.
 
-const { Watch, READABLE, FAILED, HUNG_UP, lateRound } = require("./loop");
+const { Watch, READABLE, FAILED, HUNG_UP, polling } = require("./loop");
 const { TERMINAL, guardOf } = require("./pipes");
 const { joinOwned } = require("./interfaces");
 const { Deferred } = require("./readable");
@@ -61,6 +61,8 @@ class FileReader {
   #isPaused = false;
   /** Bun asks for one event at a time. The watch stays on meanwhile, which saves calls of the kernel. */
   #isArmed = false;
+  /** The count of polls at that time. */
+  #armedAt = 0;
   #lateRound = 0;
   #isHeld = true;
   /** The release of a lock has let go of the process, and not process.stdin. */
@@ -210,7 +212,7 @@ class FileReader {
     if (this.#isPaused || this.#type === FILE) return;
     const errno = this.#watch.want(READABLE);
     if (errno) return this.#fail(errno, "epoll_ctl");
-    this.#isArmed = true;
+    [this.#isArmed, this.#armedAt] = [true, polling.count];
     if (!this.#isRival && this.#feed.target === 0) ((this.#isRival = true), rivals.push(this));
     $prelude.awaitNextPoll();
   }
@@ -302,8 +304,10 @@ class FileReader {
   }
   #onEvent(events) {
     // Input that has missed the poll of this turn is for the next. The program may pause before that.
-    const round = lateRound();
-    if (round && (this.#lateRound ||= round) === round) return $prelude.awaitNextPoll();
+    // A read that has been waiting all along gets it at once, unless an immediate is next.
+    const { round, count, hasImmediates } = polling;
+    const isOverdue = this.#armedAt !== count && this.#isHeld && this.#isAsked() && !hasImmediates;
+    if (round && !isOverdue && (this.#lateRound ||= round) === round) return $prelude.awaitNextPoll();
     [this.#isArmed, this.#lateRound] = [false, 0];
     if (this.#isTerminal) $prelude.hurry();
     this.#readChunks(events, true);

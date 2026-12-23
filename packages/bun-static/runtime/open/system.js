@@ -16,6 +16,7 @@
  * - deferred() comes once a turn that has called askForDeferred() has no jobs left, as Bun's deferred tasks do.
  * - loading(name) comes before the program gets a module.
  * - tick(f, args) comes before a tick is queued.
+ * - beforePoll() tells that the immediates have run early, so that the next batch counts as the poll of a turn.
  * - takeSignals() makes tasks of those that have come, which Bun runs before it polls again. It returns whether any has.
  * - mail has the queues of mail.js.
  * - handOver(), shareChannels() and numberListeners() come when the engine takes the lead.
@@ -769,7 +770,7 @@ function finishEvent() {
   if (!hasKeys || engineLeads) return;
   // They do wait for whatever comes first in Bun.
   if (hasMail || rejections.length || (timeouts.length && $at(timeouts, 0).$$due <= $c_sys_clock(1))) return;
-  ((hasKeys = false), runImmediates());
+  ((hasKeys = false), runImmediates(), SYSTEM_HOOKS.beforePoll?.());
 }
 let pollRound = 0;
 /** Returns what the hook does. */

@@ -7,6 +7,7 @@ import {
   bunExe,
   bunRun,
   isASAN,
+  isLinux,
   isMacOS,
   isWindows,
   normalizeBunSnapshot,
@@ -554,13 +555,22 @@ it("reload() works after a failed require() in the directory", async () => {
   expect(await bunRun(`${dir}/main.cjs`)).toSpawn("/,/a/b\n/,/a/b");
 });
 
-it("reload() reads each folder once", () => {
-  using dir = tempDir("fsr-reload-once", { "index.tsx": "", "a/package.json": "{}", "a/b/package.json": "{}" });
+// `heapStats()` does not count what ASAN allocates, and only Linux reports how many bytes a process has read.
+it.skipIf(isASAN && !isLinux)("reload() reads each folder once", () => {
+  const packageJson = "{}" + Buffer.alloc(1024 * 1024, " ").toString();
+  using dir = tempDir("fsr-reload-once", {
+    "index.tsx": "",
+    "a/package.json": packageJson,
+    "a/b/package.json": packageJson,
+  });
   const router = new FileSystemRouter({ dir: String(dir), style: "nextjs" });
-  // A folder that is read again takes a heap to parse its package.json in.
-  const before = heapStats().mimalloc.heaps.total;
+  // A folder that is read again takes one huge block to read its package.json into.
+  const packageJsonReads = isASAN
+    ? () => Number(fs.readFileSync("/proc/self/io", "utf8").match(/rchar: (\d+)/)![1]) / packageJson.length
+    : () => heapStats().mimalloc.malloc_huge_count;
+  const before = packageJsonReads();
   for (let i = 0; i < 50; i++) router.reload();
-  expect(Math.round((heapStats().mimalloc.heaps.total - before) / 50)).toBe(2);
+  expect(Math.round((packageJsonReads() - before) / 50)).toBe(2);
 });
 
 const notFound = expect.objectContaining({ code: "ERR_MODULE_NOT_FOUND" });

@@ -44,6 +44,39 @@ const group = describe.concurrent.skipIf(!hasTier);
 
 group("calls", () => {
   agrees(
+    "tail calls of unknown callees with nested arguments",
+    [SEALED],
+    esm(`${LATE}
+    const N = late(3e6);
+    const o = { step(n, list, box) { return n ? o.step.call(null, n - 1, [list[0] + 1], box) : list[0] + box.n; } };
+    function first(n, a) { const local = { n }; return n ? second(n - 1, { local }, () => local.n) : a; }
+    function second(n, a, f) { return table[late(0)](n, a.local.n + f()); }
+    const table = [first, second];
+    console.log(o.step(N, [0], { n: 1 }), first(N, 0));`),
+  );
+  const many = Array.from({ length: 40 }, (_, n) => "a" + n);
+  agrees(
+    "tail calls with many arguments",
+    [SEALED],
+    esm(`${LATE}
+    function ping(n, ${many}) { return n ? pong(n - 1, ${many.slice(1)}, [n]) : a0; }
+    function pong(n, ${many}) { return ping(n, ${many}); }
+    console.log(ping(late(1e6)));`),
+  );
+  agrees(
+    "a transfer through bind or apply",
+    [OPEN, PARTS],
+    esm(`${LATE}
+    import { Worker } from "node:worker_threads";
+    const worker = new Worker("require('node:worker_threads').parentPort.on('message', () => {})", { eval: true });
+    for (const post of [worker.postMessage.bind(worker), (...args) => worker.postMessage.apply(worker, args)]) {
+      const buffer = new ArrayBuffer(5);
+      post({ buffer }, [buffer]);
+      console.log(buffer.byteLength);
+    }
+    worker.terminate();`),
+  );
+  agrees(
     "deep tail calls",
     [SEALED, [...SEALED, "--check"], [...SEALED, "--with", "records"]],
     esm(`${LATE}
@@ -131,6 +164,37 @@ group("calls", () => {
 
 group("scopes", () => {
   agrees(
+    "eval in the head of a switch",
+    [USUAL],
+    cjs(`${LATE}
+    (function () {
+      switch (eval(late("var a = 2; 1"))) { case 1: let a = 3; console.log(a++, a); }
+      console.log(eval(late("a")));
+    })();`),
+  );
+  agrees(
+    "eval declares the name of a parameter",
+    [USUAL],
+    cjs(`${LATE}
+    (function (a = 1, f = () => a) { eval(late("var a = 5")); console.log(a++, a, f()); })();
+    (function (a, b = 1) { var a; eval(late("var a")); console.log(a); })(3);`),
+  );
+  agrees(
+    "eval in an arrow without braces",
+    [USUAL],
+    cjs(`${LATE}
+    var a = 1;
+    const f = text => (eval(text), a);
+    console.log(f(late("var a = 2")), a);`),
+  );
+  agrees(
+    "the column of a missing variable in text",
+    [PARTS],
+    esm(`${LATE}
+    for (const text of ["return 1 + missing.x", "missing(1)", "early; let early", "'use strict'; missing = 1"])
+      try { Function(late(text))(); } catch (error) { console.log(error.message, error.line, error.column); }`),
+  );
+  agrees(
     "the last of two functions",
     [USUAL, PARTS],
     esm(`${LATE}
@@ -180,6 +244,56 @@ group("scopes", () => {
 });
 
 group("built-ins", () => {
+  agrees(
+    "delete of an optional chain",
+    [USUAL, PARTS],
+    cjs(`${LATE}
+    const frozen = Object.freeze({ a: 1 });
+    console.log(delete "b"?.length, delete frozen?.a, delete late(undefined)?.a, delete { a: 1 }?.a);`),
+  );
+  agrees(
+    "Error.call(this) || this",
+    [USUAL],
+    cjs(`
+    function Kept(text) { var self = Error.call(this, text) || this; Object.setPrototypeOf(self, Kept.prototype); return self; }
+    function Lost(text) { return Error.call(this, text) || this; }
+    Kept.prototype = Object.create(Error.prototype);
+    Lost.prototype = Object.create(Error.prototype);
+    ${LATE}
+    for (const error of [new Kept("a"), new Lost("b")]) console.log(error instanceof Kept, error instanceof Lost, error.message);`),
+  );
+  agrees(
+    "an inherited stack",
+    [USUAL, PARTS],
+    esm(`class Custom extends Error { get stack() { return "inherited"; } } ${LATE}
+    console.log(new Custom("m").stack === "inherited");`),
+  );
+  agrees(
+    "a deleted stack",
+    [OPEN, PARTS],
+    esm(`${LATE}
+    const error = new Error("m");
+    delete error.stack;
+    console.log("stack" in error, "stack" in Error.prototype, "stack" in new Error("m"));`),
+  );
+  agrees(
+    "additions by a script or by a function of text",
+    [USUAL, PARTS],
+    cjs(`${LATE}
+    const vm = require("node:vm");
+    new vm.Script(late("Array.prototype.la") + "st = function () { return this[this.length - 1]; }").runInThisContext();
+    vm.compileFunction(late("Math.tw") + "ice = x => 2 * x")();
+    console.log([1, 2].last(), Math.twice(2));`),
+  );
+  agrees(
+    "a definition under an unknown key hides a setter",
+    [USUAL],
+    esm(`class A { set x(value) { console.log("setter"); } } ${LATE}
+    const a = new A();
+    Object.defineProperty(a, late("x"), { value: 1, writable: true });
+    a.x = 2;
+    console.log(a.x);`),
+  );
   for (const evaluate of ["eval", "(0, eval)", `require("vm").runInThisContext`])
     agrees(`additions by ${evaluate}`, [USUAL, PARTS], {
       "main.cjs": `${evaluate}(require("fs").readFileSync("more.txt", "utf8"));
@@ -242,13 +356,13 @@ group("built-ins", () => {
     [USUAL],
     esm(`function F() {} ${LATE} const key = late("prototype"); F[key] = { a: 1 }; console.log(new F().a);`),
   );
-  test("such a key that the source does not spell", async () => {
-    const { actual } = await outcomes(
-      esm(`function F() {} ${LATE} const key = late("proto") + "type"; F[key] = { a: 1 }; console.log(new F().a);`),
-      USUAL,
-    );
-    expect(actual).toMatchObject({ stderr: expect.stringContaining("TypeError"), exitCode: 1 });
-  });
+  agrees(
+    "such a key that the source does not spell",
+    [USUAL],
+    esm(`function F() {} ${LATE}
+    F[late("proto") + "type"] = { a: 1 };
+    console.log(new F().a);`),
+  );
   agrees(
     "the own names of an error",
     [USUAL],
@@ -259,22 +373,60 @@ group("built-ins", () => {
       esm(`import { heapStats } from "bun:jsc"; ${LATE}
       const all = Array.from({ length: 1e6 }, (_, n) => ({ n }));
       Bun.gc(true);
-      console.log(heapStats().heapSize > 8e6, all.at(late(-1)));`),
+      console.log(heapStats().heapSize > 8e6, heapStats().objectCount > 0, all.at(late(-1)));`),
       USUAL,
     );
     expect(build.stderr).toContain("leave out the objects");
     expect(actual).toEqual(expected);
   });
-  test("import defer", async () => {
+  test("no warning for what a package could do", async () => {
     const { build } = await outcomes(
-      { "main.mjs": `import defer * as a from "./a.mjs"; console.log(a.x);`, "a.mjs": "export const x = 1;" },
+      {
+        "main.mjs": `import { dump } from "dep"; ${LATE} if (late(false)) dump();`,
+        "node_modules/dep/index.js": `exports.dump = () => require("node:v8").writeHeapSnapshot();`,
+      },
       USUAL,
     );
-    expect(build.stderr).toContain("import defer runs");
+    expect(build.stderr).not.toContain("leave out the objects");
   });
 });
 
 group("declarations that the build evaluates", () => {
+  agrees(
+    "what a module of a cycle imports later",
+    [PREBUILT],
+    lazy({
+      "a.mjs": `import "./b.mjs"; import { list } from "./c.mjs"; export function get() { return list; } console.log(get());`,
+      "b.mjs": `import { get } from "./a.mjs"; console.log(get());`,
+      "c.mjs": `export var list = [1].map(x => x);`,
+    }),
+  );
+  const names = Array.from({ length: 600 }, (_, n) => "v" + n);
+  const largeCycle = lazy({
+    "a.mjs": `import "./b.mjs"; ${names.map(name => `export var ${name} = [1, 2].length;`).join("")} console.log(${names.join("+")});`,
+    "b.mjs": `import { v0 } from "./a.mjs"; console.log(v0);`,
+  });
+  agrees("a large cycle", [[...PREBUILT, "--with", "caution"]], largeCycle);
+  test("a large cycle is reported", async () => {
+    expect((await outcomes(largeCycle, PREBUILT)).build.stderr).toContain("--with caution");
+  });
+  agrees(
+    "a callback and a polyfill in a large program",
+    [PREBUILT],
+    lazy({
+      "start.mjs": `import("./load.mjs").then(({ load }) => (load(), import("./a.mjs")));
+    globalThis.text = "${Buffer.alloc(2 ** 21, "word ")}";`,
+      "a.mjs": `import { store } from "./store.mjs";
+    export const color = store.settings().get("color");
+    export const copy = structuredClone(1);
+    console.log(color, copy);`,
+      "load.mjs": `import { store } from "./store.mjs";
+    (function (root) { root.structuredClone = () => "replaced"; })(globalThis);
+    export const load = () => store.update(map => map.set("color", process.argv.length));`,
+      "store.mjs": `class Store { #map = new Map(); update(f) { f(this.#map); } settings() { return this.#map; } }
+    export const store = new Store();`,
+    }),
+  );
   agrees(
     "a var that is read early",
     [PREBUILT],

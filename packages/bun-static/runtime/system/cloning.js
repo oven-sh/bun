@@ -142,20 +142,22 @@ class Copier {
   }
   #object(x) {
     if (uncloneable?.has(x) || $prelude.partsOfProxy(x)) throw refusal();
-    if ($prelude.isNative(x) && !(this.calls && isContainerOfEngine(x))) return this.#keep(x, this.#native(x));
-    if ($prelude.isHostRecord(x)) return this.#properties(x, this.#keep(x, {}));
+    if ($prelude.isNative(x)) {
+      if (!this.calls || !isContainerOfEngine(x)) return this.#keep(x, this.#native(x));
+      if ($prelude.isHostRecord(x)) return this.#properties(x, this.#keep(x, {}));
+    }
     if (Array.isArray(x)) return this.#array(x, this.#keep(x, Array(x.length)));
-    if (types.isMap(x)) {
+    const isBare = $prelude.isBare(x);
+    if (!isBare && types.isMap(x)) {
       const copy = this.#keep(x, new Map());
       Map.prototype.forEach.call(x, (value, key) => copy.set(this.copy(key), this.copy(value)));
       return this.#properties(x, copy);
     }
-    if (types.isSet(x)) {
+    if (!isBare && types.isSet(x)) {
       const copy = this.#keep(x, new Set());
       Set.prototype.forEach.call(x, value => copy.add(this.copy(value)));
       return this.#properties(x, copy);
     }
-    const isBare = $prelude.isBare(x);
     const leaf = !isBare && this.#leaf(x);
     if (leaf) return this.#keep(x, leaf);
     const looksOrdinary = !(Symbol.toStringTag in x) && Object.prototype.toString.call(x) === "[object Object]";

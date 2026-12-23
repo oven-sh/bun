@@ -148,12 +148,19 @@ function listenersFor(listeners, type, captures) {
   let found;
   for (let n = 0; n < listeners.length; n++) {
     const entry = listeners[n];
-    if (entry.capture === captures && entry.type === type && !entry.follows)
+    if (entry.capture === captures && entry.type === type && entry.follows === undefined)
       found ? $push(found, entry) : (found = [entry]);
   }
   return found;
 }
 const waitsForScript = (target, state, entry) => false;
+/** A copy that shares nothing with the list, which would otherwise become dynamic. */
+function entriesBehind(found, entry) {
+  "use rare";
+  const rest = $any([]);
+  for (let n = found.length - 1; found[n] !== entry; n--) $push(listOnly(rest), found[n]);
+  return rest;
+}
 /** The engine goes on with these listeners, and then with the phases that have not begun. */
 function dispatchInEngine(event, entries, capturing, bubbling) {
   "use shared";
@@ -174,7 +181,7 @@ function dispatch(target, event, some) {
   // Only the global target has one. A listener cannot get it as its receiver.
   const face = target.$$face;
   state.target = state.currentTarget = face ?? target;
-  if (target.$$real) {
+  if (engineLeads && target.$$real) {
     const phases = some ? Phase.UNDER_WAY : Phase.TO_COME;
     return dispatchInEngine(event, some ?? [], phases, phases);
   }
@@ -202,12 +209,10 @@ function dispatch(target, event, some) {
         reportFromListener(error);
       }
       state.isPassive = false;
-      if ((face ? engineLeads : target.$$real) && !(__mentions.vm && $c_host_is_stopping())) {
-        const rest = found.slice(found.indexOf(entry) + 1);
+      if (engineLeads && (face || target.$$real) && !(__mentions.vm && $c_host_is_stopping()))
         return phase
-          ? dispatchInEngine(event, rest, Phase.OVER, Phase.UNDER_WAY)
-          : dispatchInEngine(event, rest, Phase.UNDER_WAY, Phase.TO_COME);
-      }
+          ? dispatchInEngine(event, entriesBehind(found, entry), Phase.OVER, Phase.UNDER_WAY)
+          : dispatchInEngine(event, entriesBehind(found, entry), Phase.UNDER_WAY, Phase.TO_COME);
     }
   }
   state.currentTarget = null;
@@ -293,7 +298,7 @@ function realEvent(event, C, members, prototype) {
   return real;
 }
 function isTrusted() {
-  return !!(this.$$real ?? this.$$event)?.isTrusted;
+  return !!(this.$$real ? this.$$real.isTrusted : this.$$event?.isTrusted);
 }
 function startEvent(event, type, options, detail) {
   "use shared";

@@ -27,7 +27,18 @@ const Tag = {
   RECORD: 40,
   LIST: 41,
 };
-const Gift = { LIST: 0, RECORD: 1, FULFILLED: 2, PROMISE: 3, BUFFER: 4, BYTES: 5, ARRAY_BUFFER: 6 };
+const Gift = {
+  LIST: 0,
+  RECORD: 1,
+  FULFILLED: 2,
+  PROMISE: 3,
+  BUFFER: 4,
+  BYTES: 5,
+  ARRAY_BUFFER: 6,
+  MORE: 7,
+  DEEP: 8,
+  STARTED: 9,
+};
 /** What the engine says to the static program. */
 const Op = {
   RETURN: 0,

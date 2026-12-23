@@ -1138,6 +1138,7 @@ function bridge(roots, units, open) {
     __givers.includes(f) && f === Bun.YAML.parse && !isTree(result) ? result : binding.give(result);
   if (__givers)
     for (const C of [Response, Request, Blob, ReadableStream]) addGivers(C.prototype, "json", "bytes", "arrayBuffer");
+  if (__givers) addGivers(new FormData().keys(), "next");
   /** A copy of their first argument does as well. See static_tier/messages.h. */
   const portMethods = open?.postsMessages ? MessagePort.prototype : undefined;
   const postToPort = portMethods?.postMessage;

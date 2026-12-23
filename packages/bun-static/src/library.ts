@@ -109,7 +109,7 @@ export const postsMessages = (text: ProgramText) =>
 /** See static_tier/gifts.h. */
 export const takesGifts = (text: ProgramText) =>
   text.has(/"bun:sqlite"|\bcreate(C|Dec)ipheriv\b|\bexec(File)?Sync\b/) ||
-  (text.has(/\.(json|bytes|arrayBuffer)\(\)/) &&
+  (text.has(/\.(json|bytes|arrayBuffer|formData)\(\)/) &&
     text.has(/\b(fetch\(|new (Response|Request|Blob)\b|Bun\.s(erve|pawn|3))/)) ||
   giversOfBun(text).length > 0;
 

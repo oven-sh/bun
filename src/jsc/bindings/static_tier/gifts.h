@@ -3,71 +3,126 @@
 // So does what there may be no room for now, since a read of a handle can collect or throw.
 
 // As in protocol.js.
-enum class Gift { List, Record, Fulfilled, Promise, Buffer, Bytes, ArrayBuffer };
-constexpr u64 GIFT_TAG = 31, MAX_GIFT_DEPTH = 16, MAX_GIFT_BYTES = 64 << 20, MAX_GIFT_ITEMS = 4 << 20;
-// A list or a record that has been started goes on past MAX_GIFT_ITEMS. Each of these is at most three items, and a vector holds 2 GB and grows by half.
-constexpr u64 MAX_GIFT_MEMBERS = (1280 << 20) / sizeof(Bridge::Item) / 3;
+enum class Gift { List, Record, Fulfilled, Promise, Buffer, Bytes, ArrayBuffer, More, Deep, Started };
+constexpr u64 GIFT_TAG = 31, MAX_GIFT_BYTES = 64 << 20;
+// The program reads so many items at a time, and so many levels by recursion.
+constexpr u64 GIFT_PORTION = 1 << 16, GIFT_LEVELS = 16;
+// Behind that many items, objects stay in the engine if the program's heap is larger than this.
+constexpr u64 USUAL_GIFT_ITEMS = 4 << 20, MAX_HEAP_FOR_GIFTS = 1 << 30;
 
 // Generous, in bytes of the program's heap. That of an object is without its members, and also does for a handle.
 INLINE u64 room_for_text(u64 length, B is_narrow) { return length >= MAX_LENGTH ? HEAP_END : 48 + (length << !is_narrow) + length / 2; }
 INLINE u64 room_for_member(JSValue x) { return !x.isCell() ? 16 : x.isString() ? room_for_text(JSC::asString(x)->length(), JSC::asString(x)->is8Bit()) : 160; }
 // What all parts of a gift need together.
 struct GiftBudget {
-  u64 members = 0, bytes = 0, granted = 1 << 19;
+  u64 bytes = 0, granted = 1 << 19;
   B was_refused = false;
   NEVER_INLINE B ask(u64 total) {
     total += total / 8;
     was_refused = was_refused || total >= HEAP_END || !has_room(total) || (total > 2 << 20 && !has_memory_for(2 * total));
     return !was_refused && (granted = total);
   }
-  ALWAYS_INLINE B take(u64 count, u64 room) {
-    if (UNLIKELY(members + count > MAX_GIFT_MEMBERS) || (UNLIKELY(bytes + room > granted) && !ask(bytes + room))) return false;
-    return members += count, bytes += room, true;
+  ALWAYS_INLINE B take(u64 room) { return (LIKELY(bytes + room <= granted) || ask(bytes + room)) && (bytes += room, true); }
+};
+// A gift is the end of its message.
+struct GiftWriter {
+  struct Holder { JSObject* list; u32 length, left; };
+  // Without a key, it has an index. The root keeps all of these alive.
+  struct Member { StringImpl* key; JSValue value; u32 index; };
+  JSValue root;
+  GiftBudget budget {};
+  u64 sent = 0;
+  WTF::Vector<Holder, 16> holders {};
+  // What is left of the records among the holders, backwards.
+  WTF::Vector<Member, 32> members {};
+
+  static void start(Gift kind) { put(GIFT_TAG), put(kind); }
+  B start_holder(Gift kind, JSObject* list, u32 count) {
+    if (UNLIKELY(holders.size() >= GIFT_LEVELS)) start(holders.size() == GIFT_LEVELS ? Gift::Deep : Gift::Started), put(kind), put(0);
+    else start(kind);
+    return put(count), holders.append(Holder { list, count, count }), true;
+  }
+  B add_member(StringImpl* key, JSValue x, u32 index, u64& room) {
+    return x && !(key && key->isSymbol()) && (room += 48 + room_for_text(key ? key->length() : 100, false) + room_for_member(x), members.tryAppend(Member { key, x, index }));
+  }
+  NEVER_INLINE B add_members_slowly(JSObject* o, u64& room) {
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(o->vm());
+    JSC::PropertyNameArrayBuilder names(o->vm(), JSC::PropertyNameMode::StringsAndSymbols, JSC::PrivateSymbolMode::Exclude);
+    if (!scope.exception()) o->methodTable()->getOwnPropertyNames(o, BRIDGE.realm, names, JSC::DontEnumPropertiesMode::Include);
+    B is_plain = !scope.exception() && std::ranges::all_of(names, [&](auto& name) {
+      JSC::PropertySlot slot(o, JSC::PropertySlot::InternalMethodType::GetOwnProperty);
+      B has_it = o->methodTable()->getOwnPropertySlot(o, BRIDGE.realm, name, slot);
+      auto index = JSC::parseIndex(name);
+      return !scope.exception() && has_it && slot.isValue() && !slot.attributes() && add_member(index ? nullptr : name.impl(), slot.getValue(BRIDGE.realm, name), index.value_or(0), room);
+    });
+    return scope.clearExceptionExceptTermination(), is_plain;
+  }
+  B add_members(JSObject* o, u64& room) {
+    B is_plain = true;
+    if (JSC::hasIndexedProperties(o->indexingType())) return add_members_slowly(o, room);
+    if (auto* compiled = as_compiled(o)) {
+      auto add_field = [&](UniquedStringImpl& key, JSValue x) -> bool { return is_plain = add_member(&key, x, 0, room); };
+      return !compiled->hasFlagsInOrderWord() && compiled->forEachFieldAsProperty(add_field, JSC::AOT::Object::SymbolKeys::Include) ? is_plain : add_members_slowly(o, room);
+    }
+    o->structure()->forEachProperty(o->vm(), [&](auto& entry) { return is_plain = !entry.attributes() && add_member(entry.key(), o->getDirect(entry.offset()), 0, room); });
+    return is_plain;
+  }
+  B start_record(JSObject* o) {
+    if ((o->type() != JSC::FinalObjectType && !as_compiled(o)) || o->getPrototypeDirect() != BRIDGE.realm->objectPrototype()) return false;
+    u64 first = members.size(), room = 0;
+    if (!add_members(o, room) || !budget.take(room)) return members.shrink(first), false;
+    return std::reverse(members.begin() + first, members.end()), start_holder(Gift::Record, nullptr, members.size() - first);
+  }
+  B start_list(JSObject* o) {
+    if (!JSC::isJSArray(o) || !BRIDGE.realm->isOriginalArrayStructure(o->structure())) return false;
+    u64 count = uncheckedDowncast<JSC::JSArray>(o)->length(), room = 0;
+    for (u32 n = count; n--; room += room_for_member(o->getIndexQuickly(n))) if (!o->canGetIndexQuickly(n)) return false;
+    return budget.take(room) && start_holder(Gift::List, o, count);
+  }
+  void add(JSValue x) {
+    JSObject* o = x.getObject();
+    if (!o || UNLIKELY(sent > USUAL_GIFT_ITEMS && state.used_pages * PAGE > MAX_HEAP_FOR_GIFTS) || static_id(o).isNumber()) return put_value(x);
+    if (start_record(o) || start_list(o)) return;
+    if (x == root && o->structure() == BRIDGE.realm->promiseStructure()) {
+      auto* promise = uncheckedDowncast<JSC::JSPromise>(o);
+      promise->status() == JSC::JSPromise::Status::Fulfilled && budget.take(room_for_member(promise->result())) ? (start(Gift::Fulfilled), add(promise->result())) : (start(Gift::Promise), put_value(x));
+    } else if (auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(o); (o->type() == JSC::Uint8ArrayType || (buffer && !buffer->isShared())) && bytes_behind(o) <= MAX_GIFT_BYTES && budget.take(bytes_behind(o) * 3 / 2)) {
+      start(buffer ? Gift::ArrayBuffer : o->getPrototypeDirect() == BRIDGE.realm->typedArrayPrototype(JSC::TypeUint8) ? Gift::Bytes : Gift::Buffer);
+      put(bytes_behind(o));
+      // The engine does not run until the program has read the portion.
+      BRIDGE.incoming.append(Bridge::Item { (f64)bytes_behind(o), (P)(buffer ? buffer->impl()->data() : uncheckedDowncast<JSC::JSArrayBufferView>(o)->vector()) });
+    } else put_value(x);
+  }
+  // Returns the value that the next portion starts with, if there is one.
+  JSValue add_portion(JSValue x) {
+    do {
+      add(x);
+      while (holders.size() && !holders.last().left) holders.removeLast();
+      if (holders.isEmpty()) return JSC::ensureStillAliveHere(root), JSValue();
+      Holder& holder = holders.last();
+      if (u32 n = holder.length - holder.left--; holder.list) x = holder.list->getIndexQuickly(n);
+      else {
+        Member member = members.takeLast();
+        put_text(member.key ? String(member.key) : String::number(member.index)), x = member.value;
+      }
+    } while (BRIDGE.incoming.size() < (STRESSING ? 64 : GIFT_PORTION));
+    return sent += BRIDGE.incoming.size(), start(Gift::More), x;
   }
 };
-static B is_plain_record(JSObject* o, GiftBudget& budget) {
-  auto* structure = o->structure();
-  B is_plain = o->type() == JSC::FinalObjectType && o->getPrototypeDirect() == BRIDGE.realm->objectPrototype() && structure->canPerformFastPropertyEnumeration();
-  u64 count = 0, room = 0;
-  if (is_plain) structure->forEachProperty(BRIDGE.realm->vm(), [&](auto& entry) {
-    JSValue x = entry.attributes() || entry.key()->isSymbol() ? JSValue() : o->getDirect(entry.offset());
-    return is_plain = x && (count++, room += 48 + room_for_text(entry.key()->length(), false) + room_for_member(x), true);
-  });
-  return is_plain && budget.take(count, room);
-}
-static B is_plain_list(JSObject* o, GiftBudget& budget) {
-  if (!JSC::isJSArray(o) || !BRIDGE.realm->isOriginalArrayStructure(o->structure())) return false;
-  u64 count = uncheckedDowncast<JSC::JSArray>(o)->length(), room = 0;
-  for (u32 n = count; n--; room += room_for_member(o->getIndexQuickly(n))) if (!o->canGetIndexQuickly(n)) return false;
-  return budget.take(count, room);
-}
-static void put_gift(JSValue x, u64 depth, GiftBudget& budget) {
-  JSObject* o = x.getObject();
-  if (!o || depth++ > MAX_GIFT_DEPTH || BRIDGE.incoming.size() > MAX_GIFT_ITEMS || static_id(o).isNumber()) return put_value(x);
-  auto start = [](Gift kind) { put(GIFT_TAG), put(kind); };
-  if (is_plain_record(o, budget)) {
-    WTF::Vector<std::pair<StringImpl*, JSC::PropertyOffset>, 16> members;
-    o->structure()->forEachProperty(BRIDGE.realm->vm(), [&](auto& entry) { return members.append({ entry.key(), entry.offset() }), true; });
-    start(Gift::Record), put(members.size());
-    for (auto [key, offset] : members) put_text(key), put_gift(o->getDirect(offset), depth, budget);
-  } else if (is_plain_list(o, budget)) {
-    u32 length = uncheckedDowncast<JSC::JSArray>(o)->length();
-    start(Gift::List), put(length);
-    for (u32 n = 0; n < length; n++) put_gift(o->getIndexQuickly(n), depth, budget);
-  } else if (depth == 1 && o->structure() == BRIDGE.realm->promiseStructure()) {
-    auto* promise = uncheckedDowncast<JSC::JSPromise>(o);
-    promise->status() == JSC::JSPromise::Status::Fulfilled && budget.take(1, room_for_member(promise->result())) ? (start(Gift::Fulfilled), put_gift(promise->result(), depth, budget)) : (start(Gift::Promise), put_value(x));
-  } else if (auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(o); (o->type() == JSC::Uint8ArrayType || (buffer && !buffer->isShared())) && bytes_behind(o) <= MAX_GIFT_BYTES && budget.take(1, bytes_behind(o) * 3 / 2)) {
-    start(buffer ? Gift::ArrayBuffer : o->getPrototypeDirect() == BRIDGE.realm->typedArrayPrototype(JSC::TypeUint8) ? Gift::Bytes : Gift::Buffer);
-    put(bytes_behind(o));
-    // The engine does not run until the program has read the message.
-    BRIDGE.incoming.append(Bridge::Item { (f64)bytes_behind(o), (P)(buffer ? buffer->impl()->data() : uncheckedDowncast<JSC::JSArrayBufferView>(o)->vector()) });
-  } else put_value(x);
-  JSC::ensureStillAliveHere(x);
+static struct RestOfGift { GiftWriter writer; JSValue next; }* rest_of_gift;
+static void drop_rest_of_gift(void) {
+  if (rest_of_gift) JSC::gcUnprotect(rest_of_gift->writer.root), delete std::exchange(rest_of_gift, nullptr);
 }
 static void put_gift(JSValue x) {
-  GiftBudget budget;
-  put_gift(x, 0, budget);
+  GiftWriter writer { x };
+  if (JSValue next = writer.add_portion(x)) drop_rest_of_gift(), JSC::gcProtect(x), rest_of_gift = new RestOfGift { WTF::move(writer), next };
+}
+static void host_take_more(void) {
+  switchStack(&programStack, engineStack, [] {
+    start_message();
+    if (!(rest_of_gift->next = rest_of_gift->writer.add_portion(rest_of_gift->next))) drop_rest_of_gift();
+    return programStack;
+  });
 }
 static void host_take_bytes(P to) {
   auto [size, from] = take_item();

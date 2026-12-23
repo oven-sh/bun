@@ -266,12 +266,27 @@ function receiveGift(kind) {
   "use reserve";
   "use shared";
   "use rare";
-  "use expected lengths";
   if (kind === Gift.FULFILLED || kind === Gift.PROMISE) {
     const promise = newPromise();
     kind === Gift.PROMISE ? followInEngine(promise, hostOnly(receive()), x => x, true) : fulfill(promise, receive());
     return promise;
   }
+  if (kind === Gift.MORE) return ($c_host_take_more(), receive());
+  if (kind >= Gift.DEEP) {
+    const holder = receiveHolder(takeInteger());
+    ($push(giftHolders, holder), $push(missingMembers, takeInteger()));
+    return (kind === Gift.DEEP && receiveDeepMembers(), holder);
+  }
+  if (kind <= Gift.RECORD) return receiveHolder(kind);
+  const count = takeInteger() & 0x1fffffff;
+  const bytes = kind === Gift.BUFFER ? $typed("Buffer", count) : $typed("Uint8Array", count);
+  return ($c_host_take_bytes(bytes), kind === Gift.ARRAY_BUFFER ? bufferOf(bytes) : bytes);
+}
+function receiveHolder(kind) {
+  "use reserve";
+  "use shared";
+  "use rare";
+  "use expected lengths";
   let count = takeInteger() & 0x1fffffff;
   if (kind === Gift.LIST) {
     $c_expect_length(count);
@@ -279,14 +294,25 @@ function receiveGift(kind) {
     for ($reserve(list, count); count > 0; count--) $push(list, receive());
     return list;
   }
-  if (kind === Gift.RECORD) {
-    const record = {};
-    for (; count > 0; count--) $define(record, $c_host_take_text(), receive());
-    if ($is(record, "plain")) $c_reflect_trim(record);
-    return record;
+  const record = {};
+  for (; count > 0; count--) $define(record, $c_host_take_text(), receive());
+  if ($is(record, "plain")) $c_reflect_trim(record);
+  return record;
+}
+/** Deep in a gift, a list or a record comes empty, and its members follow. */
+const [giftHolders, missingMembers] = [[], []];
+function receiveDeepMembers() {
+  "use reserve";
+  "use shared";
+  "use rare";
+  while (giftHolders.length) {
+    const holder = $pop(giftHolders);
+    const count = $pop(missingMembers) | 0;
+    if (count > 1) ($push(giftHolders, holder), $push(missingMembers, count - 1));
+    if (!count || !holder) continue;
+    if ($is(holder, "array")) $push(holder, receive());
+    else $define(holder, $c_host_take_text(), receive());
   }
-  const bytes = kind === Gift.BUFFER ? $typed("Buffer", count) : $typed("Uint8Array", count);
-  return ($c_host_take_bytes(bytes), kind === Gift.ARRAY_BUFFER ? bufferOf(bytes) : bytes);
 }
 /** Settles a static promise with one of the engine. That holds the follower, which has nothing for it to see. */
 function followInEngine(promise, handle, narrow, isGift) {

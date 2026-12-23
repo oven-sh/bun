@@ -186,6 +186,14 @@ export const findEmbeddedFile = b.fn({
 /** `fs.createReadStream` / `fs.createWriteStream`'s `windowsHandle`. Windows only. */
 export const windowsHandleToFd = b.fn({ args: { handle: b.any }, returns: b.i32, capability: "js", throws: true });
 
+/** For `node:wasi`. `offset` holds the bits of an `i64`. */
+export const lseek = b.fn({
+  args: { fd: b.i32.validateInteger(0, 2147483647), offset: b.u64.allowBigInt, whence: b.i32 },
+  returns: b.u64.asBigInt,
+  capability: "js",
+  throws: true,
+});
+
 export const RmOptions = b.dictionary({
   retryDelay: b.u32,
   maxRetries: b.u32,

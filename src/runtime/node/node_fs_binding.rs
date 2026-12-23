@@ -531,6 +531,20 @@ pub(crate) fn windows_handle_to_fd(cx: &mut JsScope<'_>, handle: JsLocal<'_>) ->
     }
 }
 
+pub(crate) fn lseek(cx: &mut JsScope<'_>, fd: i32, offset: u64, whence: i32) -> JsResult<u64> {
+    let fd = bun_sys::Fd::from_crt(fd);
+    move_waiting_descriptors();
+    let seek = || bun_sys::lseek(fd, offset.cast_signed(), whence);
+    #[cfg(not(windows))]
+    let result = bun_standalone_graph::read_descriptor(fd, seek);
+    #[cfg(windows)]
+    let result = seek();
+    let global = cx.global();
+    result
+        .map(i64::cast_unsigned)
+        .map_err(|err| global.throw_value(err.to_js(global)))
+}
+
 /// Test-only (`bun:internal-for-testing`): run a flags value through the same
 /// parser `fs.open` uses and return the numeric O_* mask, so node's
 /// `internal/fs/utils` `stringToFlags` tests can assert the production mapping.

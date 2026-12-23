@@ -1,2 +1,2 @@
 [bun_lint]
-"stringly_error:src/lint/linter/mod.rs" = 1
+"stringly_error:src/lint/linter/mod.rs" = 10

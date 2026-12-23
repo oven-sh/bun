@@ -400,7 +400,7 @@ Functions use the C calling convention. They call the C++ runtime through a tabl
   Only [code in parts](#large-programs) has unwind tables.
 - **The message of an error** is put together when it is thrown (`static_tier/wording.h`). Code only has its form, and the source that it quotes is found by return address (`src/wording.ts`).
   The build asks the real built-in how it refuses a receiver.
-- **Stack overflow** is checked at one call on each cycle of the call graph.
+- **Stack overflow** is checked at one call on each cycle of the call graph. In parts, the program's own checks fail 1 MB before those of the system library (`LIBRARY_STACK`), so that a call of that from a full stack is not left half done.
 - **A tail call** is an ordinary one until 8 MB of stack are in use. From then on, one on a ring of tail calls returns to a loop that makes it (`src/tails.ts`). In parts, the runtime's functions for calls enter that loop from the check of the stack that they make anyway, and find tail calls in the table of frames (`src/parts/tails.ts`). Only a direct call that may close a ring has a test of its own. A sealed program has no such loop.
 - **Integers that could not be proven** are guessed in loops (`src/integers.ts`). The function is emitted twice, and a failed guess jumps to the same point of the general copy. An element that an innermost loop computes with is guessed to exist. Operands of arithmetic that may be anything, such as dynamic values or parts of JSON, are guessed in the same way to be numbers.
 - **What does not change in an innermost loop is hoisted** in closed and open programs (`src/hoisting.ts`, `--without hoisting`). The usual paths are copied into a _track_, and a _ramp_ in front of it computes what is the same in each round, tests included. A rare path or a failed test leads to the original loop.
@@ -1137,6 +1137,7 @@ A profile also orders what AOT compiles: the half of the bridge, built-in module
 
 A message is a flat list of numbers and strings, followed by a switch of stacks. Each side serves requests while it waits for its reply, so calls nest in both directions.
 `static_tier/bridge.h` converts the values, keeps the tables, and does reads, stores and calls itself. `runtime/engine.js` has the other requests. An element, a data property that was read before, and the value of a fulfilled promise need no request (`services.h`).
+A job settles the engine's copy of a pending promise, and the reactions of that copy then move to the front of the engine's queue (`overtake`), so that they come in that job's turn.
 Neither do `readUInt32LE`, `getUint32` and their kin. On an array of more than eight elements, static code runs `map`, `forEach` and six others itself (`walkHost`), and a stack trace lacks their frame.
 
 | Value                                                    | Crosses as                                                                                                     |

@@ -807,7 +807,6 @@ const enterFrame = frame => $c_host_enter(frame ? frame.$$id | 0 : 0);
 /** The engine notes its own context when it rejects its copy. */
 function inRejectionContext(promise, tell) {
   const context = takeRejectionContext(promise);
-  if (!context) return tell();
   const outer = frameOfEngine();
   try {
     (enterFrame(context), tell());

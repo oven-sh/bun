@@ -1564,9 +1564,12 @@ function bridge(roots, units, open) {
       (Array.isArray(o) ? method === Array.prototype.values : method === Uint8Array.prototype.values && isPlainView(o))
         ? o
         : method,
-    settle(deferred, handled, fulfilled, value) {
+    /** A job that calls this stands for the reactions, so they take its place in the queue. */
+    settle(deferred, handled, fulfilled, value, isJob) {
+      const others = binding.microtasks();
       if (handled && !fulfilled) OPERATIONS.handle(deferred.promise);
       fulfilled ? binding.fulfill(deferred.promise, value) : deferred.reject(value);
+      if (isJob) binding.overtake(others);
     },
     run(unit, id, callee, self, ...args) {
       let f = instances.get(id);

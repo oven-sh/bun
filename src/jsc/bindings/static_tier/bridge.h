@@ -1210,6 +1210,16 @@ BINDING(askPlugins) {
   BunString asked = Bun::toString(name), importer = Bun::toString(from);
   RELEASE_AND_RETURN(scope, JSValue::decode(Bun__StaticTier__askPlugins(realm, &asked, &importer, kind)));
 }
+BINDING(microtasks) { return JSC::jsNumber(realm->microtaskQueue().size()); }
+// Moves the microtasks that follow the first so many to the front. The queue has no method for that.
+BINDING(overtake) {
+  using Tasks = Deque<JSC::QueuedTask>;
+  auto& queue = realm->microtaskQueue();
+  auto& tasks = *(Tasks*)((P)&queue + queue.offsetOfStart() - Tasks::offsetOfStart());
+  for (size_t n = ARGUMENT(0).asNumber(); n < tasks.size(); n++) tasks.prepend(tasks.takeLast());
+  // A collection in progress would skip the first ones.
+  return queue.beginMarking(), JSC::jsUndefined();
+}
 // Resolving would look for `then` once more.
 BINDING(fulfill) { return downcast<JSC::JSPromise>(ARGUMENT(0))->fulfill(realm->vm(), ARGUMENT(1)), JSC::jsUndefined(); }
 // Likewise, `then` would read the promise's `constructor`.
@@ -1269,7 +1279,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   JSObject* binding = JSC::constructEmptyObject(realm);
 #define X(name) binding->putDirect(vm, JSC::Identifier::fromString(vm, #name ""_s), JSC::JSFunction::create(vm, realm, 0, #name ""_s, bound<Binding::name>, JSC::ImplementationVisibility::Private));
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
-  X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorTied)
+  X(turns) X(finishJobs) X(isIdle) X(microtasks) X(overtake) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorTied)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(offered)
   X(originOf) X(callThen) X(blankBeside)
 #undef X

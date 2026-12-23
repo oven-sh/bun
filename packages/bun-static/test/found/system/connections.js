@@ -6,6 +6,8 @@ import https from "node:https";
 import net from "node:net";
 import { Duplex, PassThrough, Readable } from "node:stream";
 import tls from "node:tls";
+import { runInThisContext } from "node:vm";
+import Client from "ws";
 import constrained from "../../system/peers/constrained.json";
 import { key, leaf, middle } from "../../system/peers/network.json";
 import { renegotiating } from "../../system/peers/renegotiating.js";
@@ -37,6 +39,72 @@ function record(socket, ...names) {
 }
 
 const CASES = {
+  limitOfParsers() {
+    http.setMaxIdleHTTPParsers(7);
+    log(runInThisContext("process.getBuiltinModule('_http_common').parsers.max"));
+  },
+  pausedClientOfWs: () => CASES.pausedWebSocket(Client),
+  async pausedWebSocket(Class = WebSocket) {
+    if (isChild()) {
+      const client = new Class(process.env.URL);
+      client.onopen = () => (client.pause(), client.send("a"), setTimeout(() => client.resume(), 20).unref());
+      return (client.onmessage = ({ data }) => (log(data), client.close()));
+    }
+    const websocket = { message: (socket, text) => socket.send(text) };
+    using server = Bun.serve({ hostname: host, port: 0, fetch: request => void server.upgrade(request), websocket });
+    const env = { ...process.env, URL: server.url };
+    log(await once(spawn(...again(process.argv[2]), { stdio: "inherit", env }), "exit"));
+  },
+  async resetAfterEndOfBunSocket() {
+    const server = net.createServer({ allowHalfOpen: true }, async socket => {
+      await once(socket.on("error", nothing).resume(), "end");
+      socket.write(Buffer.alloc(5e7));
+      for (let i = 0; i < 2000; i++) await turn();
+      socket.resetAndDestroy();
+      setTimeout(log, 3000, "the reset has not been noticed").unref();
+    });
+    const socket = { open: socket => void socket.end(Buffer.alloc(2e7)), data() {}, close: () => log("closed") };
+    await Bun.connect({ hostname: host, port: await listen(server), allowHalfOpen: true, socket });
+  },
+  async throwingListeners() {
+    const port = await listen(tls.createServer(identity, socket => socket.on("error", nothing).write("a")));
+    for (const name of ["keylog", "session"]) {
+      const client = tls.connect({ ...lax, port }).once(name, () => {
+        throw Object.assign(new Error(), { code: name });
+      });
+      log(await record(client, "error"));
+    }
+  },
+  changedListeners() {
+    const socket = new net.Socket();
+    const add = () => socket._events.a.length < 9 && socket._events.a.push(add);
+    socket.on("a", add).on("a", add).emit("a");
+    log(socket.listenerCount("a"));
+    try {
+      log(Object.assign(socket, { _events: null }).emit("a"));
+    } catch ({ name }) {
+      log(name);
+    }
+  },
+  async transferWhileWaiting() {
+    const [responses, buffers] = [[], []];
+    const server = http.createServer((_, response) => {
+      const bytes = new Uint8Array(4096).fill(97 + responses.length);
+      response.write(bytes);
+      if (responses.push(response) > 5) (buffers.push(bytes.buffer), bytes.buffer.transfer(), log(bytes.length));
+      if (responses.length === 8) for (const one of responses) one.end();
+    });
+    const request = last => `GET / HTTP/1.1\r\nHost: a\r\n${last}\r\n`;
+    const client = net.connect(await listen(server), host);
+    client.write(request("").repeat(7) + request("Connection: close\r\n"));
+    log(
+      (await client.toArray())
+        .join("")
+        .match(/([a-h])\1{9,}/g)
+        ?.map(run => run[0] + run.length),
+    );
+    log(buffers.map(buffer => [buffer.transfer().byteLength, buffer.detached]));
+  },
   async renegotiation() {
     const answer = async peer => (await peer.renegotiate(), peer.write("done"));
     const port = await listen(

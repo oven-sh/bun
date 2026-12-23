@@ -160,28 +160,45 @@ fn read_install_section(config_path: &ZStr) -> Result<Option<Box<api::BunInstall
     Bunfig::parse_install_section(&source).map_err(|_| path.into())
 }
 
-pub fn load_config_path(
-    cmd: CommandTag,
-    auto_loaded: bool,
-    config_path: &ZStr,
-    ctx: Context<'_>,
-) -> Result<(), crate::Error> {
-    load_config_path_for_tool(cmd, auto_loaded, config_path, ctx, None)
-}
-
+/// A file that does not parse ends the process.
 fn load_config_path_for_tool(
     cmd: CommandTag,
     auto_loaded: bool,
     config_path: &ZStr,
     ctx: Context<'_>,
     tool: Option<&mut ToolReader<'_>>,
-) -> Result<(), crate::Error> {
+) {
     let file = if auto_loaded {
         ConfigFile::Project
     } else {
         ConfigFile::Named
     };
-    load_bunfig(cmd, file, config_path, ctx, tool, Counts::Everything)
+    if let Err(err) = load_bunfig(cmd, file, config_path, ctx, tool, Counts::Everything) {
+        report_bunfig_load_failure_of(cmd, ctx.log, err, config_path);
+    }
+}
+
+/// A file that was opened by a relative name is reported by its absolute path, like the others.
+#[cold]
+fn report_bunfig_load_failure_of(
+    cmd: CommandTag,
+    log: &bun_ast::Log,
+    err: crate::Error,
+    opened: &ZStr,
+) -> ! {
+    let mut cwd = bun_paths::path_buffer_pool::get();
+    if !bun_paths::is_absolute(opened.as_bytes())
+        && let Ok(len) = bun_sys::getcwd(&mut *cwd)
+    {
+        let absolute = Path::resolve(&[&cwd[..len], opened.as_bytes()]);
+        log.msgs.with_taken(|msgs| {
+            let locations = msgs.iter_mut().filter_map(|it| it.data.location.as_mut());
+            for location in locations.filter(|it| *it.file == *opened.as_bytes()) {
+                location.file = absolute.as_bytes().into();
+            }
+        });
+    }
+    report_bunfig_load_failure(cmd, log, err)
 }
 
 #[cold]
@@ -303,9 +320,7 @@ pub fn load_config_for_tool(
     if !auto_loaded {
         ctx.test_options.config_file = Some(config_path.as_bytes().into());
     }
-    if let Err(err) = load_config_path_for_tool(cmd, auto_loaded, &config_path, ctx, tool) {
-        report_bunfig_load_failure(cmd, ctx.log, err);
-    }
+    load_config_path_for_tool(cmd, auto_loaded, &config_path, ctx, tool);
 }
 
 /// Whether `bun lint` or `bun fmt` goes on to the bunfig.toml of the directory above.
@@ -382,4 +397,13 @@ pub fn load_config_with_cmd_args(
     ctx: Context<'_>,
 ) {
     load_config(cmd, args.option(b"--config"), ctx)
+}
+
+/// `bun run`, `bun repl`, the `node` shim and compiled executables load `./bunfig.toml` here.
+#[inline]
+pub fn load_cwd_config_or_exit(ctx: Context<'_>) {
+    if !ctx.debug.loaded_bunfig {
+        let path = bun_core::zstr!("bunfig.toml");
+        load_config_path_for_tool(CommandTag::RunCommand, true, path, ctx, None);
+    }
 }

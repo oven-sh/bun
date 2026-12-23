@@ -16,7 +16,7 @@ use super::merge::RuleSetting;
 use super::{Config, ConfigObject, GlobalIgnores, Pattern, oxlint_options, presets, shape};
 use crate::context::Severity;
 use crate::fix::SuggestionKind;
-use crate::js_plugin;
+use crate::js_plugin::{self, PluginError};
 use crate::language::ConfigFlavor;
 use crate::linter::registry::{
     Registry, canonical_oxlint_plugin, is_oxlint_rule_key, oxlint_rule_key, oxlint_written_name,
@@ -280,7 +280,7 @@ fn is_in_oxlint(plugin: &[u8], name: &[u8], key: &[u8]) -> bool {
 /// Loads a JavaScript plugin: [`Host::load`](crate::js_plugin::Host::load). It gets the directory of the file that
 /// lists the plugin, the specifier, and the name that the file gives the plugin, if any.
 pub type LoadPlugin<'l> =
-    dyn FnMut(&[u8], &[u8], Option<&[u8]>) -> Result<Arc<js_plugin::Plugin>, Vec<u8>> + 'l;
+    dyn FnMut(&[u8], &[u8], Option<&[u8]>) -> Result<Arc<js_plugin::Plugin>, PluginError> + 'l;
 
 struct Rc<'r, 'l> {
     reader: Reader<'r>,
@@ -641,6 +641,7 @@ impl Rc<'_, '_> {
             };
             let alias = plugin.get(b"name").and_then(Json::as_str);
             let loaded = load(directory, specifier, alias).map_err(|why| {
+                let why = why.message();
                 ConfigError::new(&[b"Failed to load JS plugin: ", specifier, b"\n  ", &why])
             })?;
             let name = &loaded.name[..];

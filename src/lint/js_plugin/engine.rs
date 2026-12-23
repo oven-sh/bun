@@ -1,5 +1,6 @@
 //! The realms that run the JavaScript.
 
+use super::PluginError;
 use super::wire::{ask, call, result};
 use bun_threading::Guarded;
 
@@ -11,7 +12,12 @@ pub type Serve<'s> = dyn FnMut(u32, &[u8], &mut Vec<u8>) + 's;
 pub trait Vm {
     /// Calls the program with a message: its kind (one of [`wire::call`](super::wire::call)) and its content. Returns
     /// the program's result, or what it resolves to if it's a promise. After an `Err` the realm can't be used anymore.
-    fn call(&mut self, kind: u32, content: &[u8], serve: &mut Serve) -> Result<Vec<u8>, Vec<u8>>;
+    fn call(
+        &mut self,
+        kind: u32,
+        content: &[u8],
+        serve: &mut Serve,
+    ) -> Result<Vec<u8>, PluginError>;
 }
 
 /// If the message is about linting a file, the part of it that says with which rules.
@@ -87,7 +93,11 @@ pub trait Engine: Sync {
     /// Calls `then` on the calling thread with a realm that nothing else uses in the meantime. `then` can request a
     /// realm itself without blocking. `size` is the size of the file the realm is for, or 0 if it isn't for a file.
     /// `Err` means there's no realm and `then` wasn't called.
-    fn with_vm_here(&self, size: usize, then: &mut dyn FnMut(&mut dyn Vm)) -> Result<(), Vec<u8>>;
+    fn with_vm_here(
+        &self,
+        size: usize,
+        then: &mut dyn FnMut(&mut dyn Vm),
+    ) -> Result<(), PluginError>;
 
     /// Like [`Engine::with_vm_here`], but on whichever thread has a realm. The calling thread waits if that's a
     /// different thread.
@@ -95,12 +105,12 @@ pub trait Engine: Sync {
         &self,
         size: usize,
         then: &mut (dyn FnMut(&mut dyn Vm) + Send),
-    ) -> Result<(), Vec<u8>>;
+    ) -> Result<(), PluginError>;
 
     /// Makes every thread with a realm process `work` until nothing is left, starting as many such threads as the files
     /// justify. Calls `meanwhile` on the calling thread and returns when both are done. `Err` means no such thread
     /// could be started, so only `meanwhile` ran.
-    fn work_off(&self, work: &dyn Work, meanwhile: &mut dyn FnMut()) -> Result<(), Vec<u8>>;
+    fn work_off(&self, work: &dyn Work, meanwhile: &mut dyn FnMut()) -> Result<(), PluginError>;
 
     /// How many realms there's memory for, whatever they load.
     fn realms_that_fit(&self) -> usize;

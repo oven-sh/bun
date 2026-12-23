@@ -66,6 +66,23 @@ describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
     600_000,
   );
 
+  test.skipIf(totalmem() < 15 * 2 ** 30)(
+    "has an object with 130 million properties",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {
+        "main.js": `
+          const o = {};
+          for (let n = 0; n < +process.argv[2]; n++) o[n] = n;
+          o.total = 0;
+          for (let n = 0; n < 1000; n++) o.total += o[n];
+          console.log(o.total);`,
+      });
+      await build(cwd, "main.js", "inference");
+      expect(await run(cwd, ["./main", "13e7"])).toBe("499500");
+    },
+    600_000,
+  );
+
   test.skipIf(!Bun.which("cc"))(
     "where memory may not become executable",
     async () => {

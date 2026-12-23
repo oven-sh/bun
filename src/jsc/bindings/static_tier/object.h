@@ -171,11 +171,12 @@ INLINE B same_key(Key a, Key b) {
 }
 INLINE u32 index_mask(Table* t) { return ~0u >> (__builtin_clz(t->capacity) - 1); }
 // The index has offsets.
-INLINE Entry* entry_at(Table* t, u32 offset) { return (Entry*)((P)t + offset); }
+// The offset counts words, since a table may have over 4 GB.
+INLINE Entry* entry_at(Table* t, u32 offset) { return (Entry*)((u32*)t + offset); }
 static void index_insert(Table* t, Entry* e) {
   Probe at { (u32*)R_P(t->index), index_mask(t), entry_hash(e->key) };
   while (*at && (!at.is_far() || entry_at(t, *at)->key)) at.next_for(e->key);
-  *at = (P)e - (P)t;
+  *at = ((P)e - (P)t) >> 2;
 }
 OUTLINE void index_table(Table* t) {
   u64 bytes = 4 * (index_mask(t) + 1ul);
@@ -302,6 +303,7 @@ INLINE void table_dealloc(Table* t) {
 OUTLINE Table* table_grow(Table* t) {
   u64 capacity = 2;
   EACH_ENTRY(e, t) capacity += 2 + (t->length < 16);
+  if (capacity >= 2 * MAX_LENGTH) die("out of memory: too many properties");
   // Just above a power of two, its index would be twice as large.
   Table* grown = table_alloc(capacity >> 24 ? std::bit_floor(capacity + capacity / 4) - 1 : capacity, t->seen);
   EACH_ENTRY(e, t) grown->entries[grown->length++] = *e;

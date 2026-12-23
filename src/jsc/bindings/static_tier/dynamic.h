@@ -45,7 +45,7 @@ typedef struct Property { Key key; u32 flags; } Property;
 // A unique shape keeps two answers once they are known: that all of its properties are listed names without attributes, and that it is of no error, date, pattern or wrapper.
 // If it `ascends`, it is unique, and its keys are integers in ascending order.
 static_assert(1 << 30 <= HEAP);
-typedef struct Shape { u32 flags, count, capacity : 27, has_heap_keys : 1, ascends : 1, has_plain_names : 1; R properties, index, parent; u32 uses; u8 expected : 7, has_plain_tag : 1, credit; u16 declared; u32 name; } Shape;
+typedef struct Shape { u32 flags, count, capacity : 29, has_heap_keys : 1, ascends : 1, has_plain_names : 1; R properties, index, parent; u32 uses; u8 expected : 7, has_plain_tag : 1, credit; u16 declared; u32 name; } Shape;
 // The size of a permanent cell that is full of them.
 constexpr u64 SHAPE_BLOCK = 2048;
 enum { OF_LITERAL = 1, FIRST_STRUCT };
@@ -672,7 +672,7 @@ INLINE void own_slots(Body* b) {
 }
 // Also squeezes out deleted properties.
 // With what a copy adds, it fits in the capacity of a shape.
-constexpr u32 MAX_PROPERTIES = 120 << 20;
+constexpr u32 MAX_PROPERTIES = 480 << 20;
 OUTLINE void grow_properties(Body* b) {
   Shape* s = SHAPE(b);
   u32 live = 0;
@@ -1376,6 +1376,8 @@ INLINE B goes_without_memo(Access access, Shape* s, Key key) {
 static B is_cacheable(P o, Key key) {
   Shape* s = shape_of(o);
   if (!is_atom(key) || (s->flags & UNIQUE && !(s->flags & WATCHED) && ++s->uses < uses_until_watched(s))) return false;
+  // See "is_own".
+  if (UNLIKELY(s->count >= IMAGE / 8)) return false;
   limit_retired_shapes();
   if (s->flags & UNIQUE) s->flags |= WATCHED;
   return true;

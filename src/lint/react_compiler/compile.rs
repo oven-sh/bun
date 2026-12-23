@@ -1,10 +1,9 @@
 //! Runs one function through the compiler.
 
 use crate::convert::{ConvertError, Converted, JsxKind, Recorded, Root, WrappedDefault, convert};
-use crate::finding::{Detail, Finding, FindingKind, Suggestion};
+use crate::finding::{Description, Detail, Finding, FindingKind, Message, Reason, Suggestion};
 use crate::host::LintHost;
 use bun_ast::ASTMemoryAllocator;
-use bun_core::strings;
 use bun_lint::ast::{BinOp, File, Func};
 use bun_lint::span::Span;
 use bun_react_compiler::diagnostics::{
@@ -137,25 +136,20 @@ impl<'a> Compiler<'a> {
                 ref tag_spans,
             } => duplicate_fbt_tags(tag, name, tag_spans),
             Recorded::ImplicitArguments(span) => implicit_arguments(span),
-            Recorded::DynamicImport(span) => todo(
-                "(BuildHIR::lowerExpression) Handle Import expressions".to_owned(),
-                span,
-            ),
+            Recorded::DynamicImport(span) => todo(Reason::DynamicImport, span),
             Recorded::DefaultIsJsx { span, jsx_kind } => {
                 let kind = match jsx_kind {
                     JsxKind::Fragment => "JSXFragment",
                     JsxKind::Element => "JSXElement",
                 };
-                todo(
-                    format!("{CANNOT_BE_REORDERED}{kind}` cannot be safely reordered"),
-                    span,
-                )
+                let kind = kind.to_owned();
+                todo(Reason::CannotBeReordered { kind }, span)
             }
         });
         // The JSX is a call in the converted tree, and this is the lowering's diagnostic for that call. `recorded`
         // already has the right one.
         let is_already_recorded = |it: &Finding| {
-            it.reason.starts_with(CANNOT_BE_REORDERED)
+            matches!(it.reason, Reason::CannotBeReordered { .. })
                 && converted.recorded.iter().any(|recorded| {
                     matches!(recorded, Recorded::DefaultIsJsx { span, .. }
                         if matches!(it.details.first(), Some(Detail::Error { span: Some(at), .. }) if at == span))
@@ -184,14 +178,11 @@ impl<'a> Compiler<'a> {
 fn implicit_arguments(span: Span) -> Finding {
     Finding {
         category: ErrorCategory::UnsupportedSyntax,
-        reason: "Implicit 'arguments' is not supported".to_owned(),
-        description: Some(
-            "React Compiler does not support compiling functions that reference the implicit arguments object"
-                .to_owned(),
-        ),
+        reason: Reason::ImplicitArguments,
+        description: Some(Description::ImplicitArguments),
         details: vec![Detail::Error {
             span: Some(span),
-            message: Some("Implicit 'arguments' is not supported".to_owned()),
+            message: Some(Message::ImplicitArguments),
         }],
         suggestions: Vec::new(),
         kind: FindingKind::Diagnostic,
@@ -199,37 +190,32 @@ fn implicit_arguments(span: Span) -> Finding {
     }
 }
 
-const CANNOT_BE_REORDERED: &str = "(BuildHIR::node.lowerReorderableExpression) Expression type `";
-
 /// `a || b` is a `BinaryExpression` in Bun's tree, so that's what the lowering calls it. ESTree has a
 /// `LogicalExpression`.
 fn with_estree_kind<'a>(file: &'a File<'a>, mut finding: Finding) -> Finding {
-    if let Some(rest) = finding.reason.strip_prefix(CANNOT_BE_REORDERED)
-        && let Some(rest) = rest.strip_prefix("BinaryExpression")
+    if let Reason::CannotBeReordered { kind } = &mut finding.reason
         && let Some(Detail::Error { span: Some(at), .. }) = finding.details.first()
         && crate::oxlint::find(file, *at, |node| node.as_expr()?.binary_op())
             .is_some_and(|op| matches!(op, BinOp::And | BinOp::Or | BinOp::Nullish))
     {
-        finding.reason = format!("{CANNOT_BE_REORDERED}LogicalExpression{rest}");
+        "LogicalExpression".clone_into(kind);
     }
     finding
 }
 
 fn with_wrapper_span(wrapped: &[WrappedDefault], mut finding: Finding) -> Finding {
-    if let Some(rest) = finding.reason.strip_prefix(CANNOT_BE_REORDERED)
-        && let Some(tick) = strings::index_of_char_usize(rest.as_bytes(), b'`')
-        && let Some(rest) = rest.get(tick + 1..)
+    if let Reason::CannotBeReordered { kind } = &mut finding.reason
         && let Some(Detail::Error { span: Some(at), .. }) = finding.details.first_mut()
         && let Some(it) = wrapped.iter().find(|it| it.inner == *at)
     {
-        finding.reason = format!("{CANNOT_BE_REORDERED}{}`{rest}", it.kind);
+        it.kind.clone_into(kind);
         *at = it.whole;
     }
     finding
 }
 
 /// A `CompilerError.throwTodo()` or similar from upstream's lowering.
-fn todo(reason: String, span: Span) -> Finding {
+fn todo(reason: Reason, span: Span) -> Finding {
     Finding {
         category: ErrorCategory::Todo,
         reason,
@@ -247,14 +233,18 @@ fn todo(reason: String, span: Span) -> Finding {
 fn duplicate_fbt_tags(tag: &str, name: &str, tag_spans: &[Span]) -> Finding {
     let detail = |&span: &Span| Detail::Error {
         span: Some(span),
-        message: Some(format!("Multiple `<{tag}:{name}>` tags found")),
+        message: Some(Message::DuplicateFbtTag {
+            tag: tag.to_owned(),
+            name: name.to_owned(),
+        }),
     };
     Finding {
         category: ErrorCategory::Todo,
-        reason: "Support duplicate fbt tags".to_owned(),
-        description: Some(format!(
-            "Support `<{tag}>` tags with multiple `<{tag}:{name}>` values"
-        )),
+        reason: Reason::DuplicateFbtTags,
+        description: Some(Description::DuplicateFbtTags {
+            tag: tag.to_owned(),
+            name: name.to_owned(),
+        }),
         details: tag_spans.iter().map(detail).collect(),
         suggestions: Vec::new(),
         kind: FindingKind::Diagnostic,
@@ -267,8 +257,8 @@ fn too_deep() -> Finding {
     // It has no span, so it's reported at the start of the function.
     Finding {
         category: ErrorCategory::Todo,
-        reason: "Support functions of this size".to_owned(),
-        description: Some("The function body is nested too deeply".to_owned()),
+        reason: Reason::TooDeep,
+        description: Some(Description::TooDeep),
         details: Vec::new(),
         suggestions: Vec::new(),
         kind: FindingKind::ErrorDetail,
@@ -296,17 +286,15 @@ fn suggestions(converted: &Converted, all: Option<Vec<CompilerSuggestion>>) -> V
 }
 
 /// The description, with `Date.now` changed back to `Date` where the source has `new Date()`.
-fn description_of(converted: &Converted, it: &CompilerDiagnostic) -> Option<String> {
-    let description = it.description.as_deref()?;
+fn description_of(converted: &Converted, it: &CompilerDiagnostic) -> Option<Description> {
+    let mut description = Description::from(it.description.clone()?);
     let primary_span = span_of(converted, it.primary_location().copied());
-    match description.strip_prefix("`Date.now`") {
-        Some(rest)
-            if primary_span.is_some_and(|it| converted.clock_reads.binary_search(&it).is_ok()) =>
-        {
-            Some(format!("`Date`{rest}"))
-        }
-        _ => Some(description.to_owned()),
+    if let Description::ImpureFunction { name } = &mut description
+        && primary_span.is_some_and(|it| converted.clock_reads.binary_search(&it).is_ok())
+    {
+        "Date".clone_into(name);
     }
+    Some(description)
 }
 
 fn findings(converted: &Converted<'_>, error: CompilerError) -> impl Iterator<Item = Finding> {
@@ -314,14 +302,16 @@ fn findings(converted: &Converted<'_>, error: CompilerError) -> impl Iterator<It
         CompilerErrorOrDiagnostic::Diagnostic(it) => Finding {
             category: it.category,
             description: description_of(converted, &it),
-            reason: it.reason,
+            reason: it.reason.into(),
             details: (it.details.into_iter())
                 .map(|detail| match detail {
                     CompilerDiagnosticDetail::Error { loc, message, .. } => Detail::Error {
                         span: span_of(converted, loc),
-                        message,
+                        message: message.map(Message::from),
                     },
-                    CompilerDiagnosticDetail::Hint { message } => Detail::Hint { message },
+                    CompilerDiagnosticDetail::Hint { message } => Detail::Hint {
+                        message: message.into(),
+                    },
                 })
                 .collect(),
             suggestions: suggestions(converted, it.suggestions),
@@ -330,8 +320,8 @@ fn findings(converted: &Converted<'_>, error: CompilerError) -> impl Iterator<It
         },
         CompilerErrorOrDiagnostic::ErrorDetail(it) => Finding {
             category: it.category,
-            reason: it.reason,
-            description: it.description,
+            reason: it.reason.into(),
+            description: it.description.map(Description::from),
             details: vec![Detail::Error {
                 span: span_of(converted, it.loc),
                 message: None,

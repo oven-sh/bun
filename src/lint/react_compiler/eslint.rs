@@ -11,7 +11,7 @@
 //! The compiler bundled with the plugin is written in TypeScript and is older than the one here. Where only the wording
 //! or the order of a list differs, [`render`] produces the plugin's version.
 
-use crate::finding::{Detail, Finding, FindingKind, Suggestion};
+use crate::finding::{Detail, Finding, FindingKind, Message, Reason, Suggestion};
 use crate::oxlint::{enclosing_property, find};
 use bun_core::strings;
 use bun_lint::ast::{BinOp, File};
@@ -48,8 +48,7 @@ pub(crate) fn render<'a>(file: &'a File<'a>, finding: &Finding) -> Option<Report
     // The plugin doesn't say where a function accesses a ref.
     let is_plugin_detail = |it: &&Detail| {
         !matches!(it, Detail::Error { message: Some(detail_message), .. }
-            if finding.category == ErrorCategory::Refs
-                && matches!(&**detail_message, "The ref is accessed here" | "The ref is updated here"))
+            if matches!(detail_message, Message::RefAccessedHere | Message::RefUpdatedHere))
     };
     let details = finding.details.iter().filter(is_plugin_detail);
     let details = details.filter(|it| has_list || inferred_dependencies(it).is_none());
@@ -73,7 +72,7 @@ pub(crate) fn render<'a>(file: &'a File<'a>, finding: &Finding) -> Option<Report
     };
     let at = plugin_span(file, finding, *at);
     let reason = plugin_reason(file, finding, at);
-    let is_error_detail = is_error_detail(finding, reason);
+    let is_error_detail = is_error_detail(finding);
     if is_error_detail {
         details = details.get(first..=first)?.to_vec();
     }
@@ -84,7 +83,7 @@ pub(crate) fn render<'a>(file: &'a File<'a>, finding: &Finding) -> Option<Report
     message.extend_from_slice(reason.as_bytes());
     if let Some(description) = &finding.description {
         message.extend_from_slice(b"\n\n");
-        message.extend_from_slice(description.as_bytes());
+        message.extend_from_slice(description.to_string().as_bytes());
         message.push(b'.');
     }
     for detail in details {
@@ -97,7 +96,7 @@ pub(crate) fn render<'a>(file: &'a File<'a>, finding: &Finding) -> Option<Report
                         write_dependencies(&mut message, list);
                         message.push(b'`');
                     }
-                    None => message.extend_from_slice(hint.as_bytes()),
+                    None => message.extend_from_slice(hint.to_string().as_bytes()),
                 }
                 continue;
             }
@@ -105,13 +104,13 @@ pub(crate) fn render<'a>(file: &'a File<'a>, finding: &Finding) -> Option<Report
             Detail::Error {
                 span: Some(span),
                 message: label,
-            } => (plugin_span(file, finding, *span), label.as_deref()),
+            } => (plugin_span(file, finding, *span), label),
         };
         // `CompilerError.invariant()` repeats the reason if there's no other message.
         let label = match label {
-            _ if is_error_detail => reason,
-            None if finding.category == ErrorCategory::Invariant => reason,
-            label => label.unwrap_or_default(),
+            _ if is_error_detail => reason.clone(),
+            None if finding.category == ErrorCategory::Invariant => reason.clone(),
+            label => label.as_ref().map(Message::to_string).unwrap_or_default(),
         };
         let (start, end) = (file.position(span.start), file.position(span.end));
         message.extend_from_slice(b"\n\n");
@@ -131,13 +130,7 @@ pub(crate) fn render<'a>(file: &'a File<'a>, finding: &Finding) -> Option<Report
         .filter(|it| has_list || !matches!(it.kind, CompilerSuggestionKind::UpdateDependencies(_)))
         .map(suggested);
     let mut suggestions: Vec<Suggested> = suggestions.collect();
-    if finding.category == ErrorCategory::Syntax
-        && suggestions.is_empty()
-        && matches!(
-            reason,
-            "Only object properties can be deleted" | "Throw expressions are not supported"
-        )
-    {
+    if suggestions.is_empty() && finding.reason == Reason::DeleteOfNonProperty {
         suggestions.push(Suggested {
             description: b"Remove this line".to_vec(),
             range: at,
@@ -169,60 +162,41 @@ fn suggested(suggestion: &Suggestion) -> Suggested {
 
 /// For a computed key in a pattern, the plugin's compiler points at the whole property.
 fn plugin_span<'a>(file: &'a File<'a>, finding: &Finding, at: Span) -> Span {
-    let is_computed_key = finding.category == ErrorCategory::Todo
-        && finding.reason
-            == "(BuildHIR::lowerAssignment) Handle computed properties in ObjectPattern";
-    match is_computed_key {
-        true => enclosing_property(file, at).unwrap_or(at),
-        false => at,
+    match finding.reason {
+        Reason::ComputedKeyInPattern => enclosing_property(file, at).unwrap_or(at),
+        _ => at,
     }
 }
 
-fn plugin_reason<'a, 'f>(file: &'a File<'a>, finding: &'f Finding, at: Span) -> &'f str {
-    match (finding.category, finding.reason.as_str()) {
-        (
-            ErrorCategory::Todo,
-            reason @ "Logical assignment operators (||=, &&=, ??=) are not yet supported",
-        ) => match find(file, at, |node| node.as_expr()?.assign_op()?) {
+fn plugin_reason<'a>(file: &'a File<'a>, finding: &Finding, at: Span) -> String {
+    match finding.reason {
+        Reason::LogicalAssignment => match find(file, at, |node| node.as_expr()?.assign_op()?) {
             Some(BinOp::Or) => {
-                "(BuildHIR::lowerExpression) Handle ||= operators in AssignmentExpression"
+                "(BuildHIR::lowerExpression) Handle ||= operators in AssignmentExpression".into()
             }
             Some(BinOp::And) => {
-                "(BuildHIR::lowerExpression) Handle &&= operators in AssignmentExpression"
+                "(BuildHIR::lowerExpression) Handle &&= operators in AssignmentExpression".into()
             }
             Some(BinOp::Nullish) => {
-                "(BuildHIR::lowerExpression) Handle ??= operators in AssignmentExpression"
+                "(BuildHIR::lowerExpression) Handle ??= operators in AssignmentExpression".into()
             }
-            _ => reason,
+            _ => finding.reason.to_string(),
         },
-        (
-            ErrorCategory::Todo,
-            "UpdateExpression where argument is a global is not yet supported",
-        ) => "(BuildHIR::lowerExpression) Support UpdateExpression where argument is a global",
-        (_, reason) => reason,
+        Reason::UpdateOfGlobal => Reason::UpdateOfOuterVariable.to_string(),
+        _ => finding.reason.to_string(),
     }
 }
 
 /// True if the plugin's compiler makes this a `CompilerErrorDetail` rather than a `CompilerDiagnostic`. That has one
 /// location, where the reason is repeated, and its message ends with an empty line. Here, anything thrown is a
 /// diagnostic, whatever it is in the plugin's compiler.
-fn is_error_detail(finding: &Finding, reason: &str) -> bool {
+fn is_error_detail(finding: &Finding) -> bool {
     match finding.category {
-        ErrorCategory::Invariant => matches!(
-            reason,
-            "(BuildHIR::lowerAssignment) Could not find binding for declaration."
-                | "(BuildHIR::lowerExpression) Found an invalid UpdateExpression without a previously reported error"
-                | "Unexpected compiled functions when module scope opt-out is present"
+        ErrorCategory::Invariant => finding.reason == Reason::NoBindingForDeclaration,
+        ErrorCategory::Todo => !matches!(
+            finding.reason,
+            Reason::DuplicateFbtTags | Reason::DestructuredContextVariable
         ),
-        ErrorCategory::Todo => {
-            !matches!(
-                reason,
-                "Support duplicate fbt tags"
-                    | "Support destructuring of context variables"
-                    | "ValidateContextVariableLValues: unhandled instruction variant"
-            ) && !reason.starts_with("Important source location ")
-                && !(reason.starts_with("Handle ") && reason.ends_with(" parameters"))
-        }
         ErrorCategory::Gating => true,
         _ => finding.kind == FindingKind::ErrorDetail,
     }
@@ -234,24 +208,23 @@ const INFERRED_DEPENDENCIES: &str = "Inferred dependencies: `";
 
 /// The `[a, b.c]` in the hint that lists the inferred dependencies.
 fn inferred_dependencies(detail: &Detail) -> Option<&str> {
-    let Detail::Hint { message } = detail else {
-        return None;
-    };
-    message
-        .strip_prefix(INFERRED_DEPENDENCIES)?
-        .strip_suffix('`')
+    match detail {
+        Detail::Hint {
+            message: Message::InferredDependencies { list },
+        } => Some(list),
+        _ => None,
+    }
 }
 
 fn missing_dependency(detail: &Detail) -> Option<&[u8]> {
     let Detail::Error {
-        message: Some(message),
+        message: Some(Message::MissingDependency { name, .. }),
         ..
     } = detail
     else {
         return None;
     };
-    let rest = message.strip_prefix("Missing dependency `")?.as_bytes();
-    rest.get(..strings::index_of_char_usize(rest, b'`')?)
+    Some(name.as_bytes())
 }
 
 /// The variable and properties of `a.b?.c`, each with a flag for whether it follows a `?.`.

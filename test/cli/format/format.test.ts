@@ -8799,6 +8799,17 @@ const b = (x: mixed): implies x is { a: () => void } => true;
     },
   );
 
+  // Prettier prints `(await)(a)();` for the first, which a module can't have.
+  test.each([
+    ["a.js", "await (a)();\n", "", 2],
+    ["a.js", "await (a)();\nvar await;\n", "(await)(a)();\nvar await;\n", 0],
+    ["a.mjs", "await (a)();\n", "await a();\n", 0],
+    ["a.cjs", "await (a)();\n", "(await)(a)();\n", 0],
+  ])("`parser: flow` doesn't take a top-level `await` for a name: %s %j", async (name, stdin, raw, exitCode) => {
+    const result = await format({}, ["--parser", "flow", `--stdin-filepath=${name}`], { stdin });
+    expect(result).toMatchObject({ raw, exitCode });
+  });
+
   test("the language of a code block or a script decides on its parser", async () => {
     const fenced = (blocks: string[][], at: 1 | 2) =>
       blocks.map(it => `\`\`\`${it[0]}\n${it[at]}\n\`\`\`\n`).join("\n");
@@ -12082,8 +12093,13 @@ describe.concurrent("line breaks, byte order marks and encodings", () => {
     ],
     [
       "a.cjs",
-      "async function a() {\n  «b  (); <!-- c\n  d  ();»\n}\n",
+      "async function a() {\n  «b  () <!-- c\n  d  ();»\n}\n",
       "async function a() {\n  b(); <!-- c\n  d();\n}\n",
+    ],
+    [
+      "a.cjs",
+      "async function a() {\n  «for await (b of  c);»\n}\n",
+      "async function a() {\n  for await (b of c);\n}\n",
     ],
     [
       "a.js",
@@ -12106,8 +12122,8 @@ describe.concurrent("line breaks, byte order marks and encodings", () => {
 
   // Prettier prints `(await)[(b, c)];`.
   test("a range that is neither a module nor a script by itself is refused", async () => {
-    const stdin = "async function a() {\n  await  [b, c];\n  <!-- d\n  e;\n}\n";
-    const result = await format({}, ["--range-start=23", "--range-end=50", "--stdin-filepath=a.cjs"], { stdin });
+    const stdin = "async function a() {\n  await  [b, c]\n  <!-- d\n  e;\n}\n";
+    const result = await format({}, ["--range-start=23", "--range-end=49", "--stdin-filepath=a.cjs"], { stdin });
     expect(result).toMatchObject({ raw: "", exitCode: 2 });
   });
 

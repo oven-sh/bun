@@ -130,7 +130,6 @@ FAIL snapshot [babel] js/discard-binding/using.js
 FAIL snapshot [babel] js/do-expression/async-do-expression.js
 FAIL snapshot [babel] js/do-expression/call-arguments.js
 FAIL snapshot [babel] js/do-expression/do-expression.js
-FAIL must reject [flow] js/explicit-resource-management/for-await-using-of-comments.js
 FAIL must reject [flow] js/explicit-resource-management/for-using-of-escaped-of-binding.js
 FAIL must reject [flow] js/explicit-resource-management/invalid-duplicate-using-bindings.js
 FAIL must reject [flow] js/explicit-resource-management/invalid-script-top-level-using-binding.js
@@ -140,13 +139,11 @@ FAIL must reject [flow] js/explicit-resource-management/valid-await-using-bindin
 FAIL must reject [flow] js/explicit-resource-management/valid-await-using-binding-non-bmp.js
 FAIL must reject [flow] js/explicit-resource-management/valid-await-using-binding-using.js
 FAIL must reject [flow] js/explicit-resource-management/valid-await-using-comments.js
-FAIL must reject [flow] js/explicit-resource-management/valid-for-await-using-binding-escaped-of-of.js
 FAIL must reject [flow] js/explicit-resource-management/valid-for-using-binding-escaped-of-of.js
 FAIL must reject [flow] js/explicit-resource-management/valid-for-using-binding-of-of.js
 FAIL must reject [flow] js/explicit-resource-management/valid-for-using-declaration.js
 FAIL snapshot [babel] js/explicit-resource-management/valid-module-block-top-level-await-using-binding.js
 FAIL snapshot [babel] js/explicit-resource-management/valid-module-block-top-level-using-binding.js
-FAIL must reject [flow] js/explicit-resource-management/valid-using-as-identifier-for-await-of.js
 FAIL must reject [flow] js/explicit-resource-management/valid-using-binding-basic.js
 FAIL must reject [flow] js/explicit-resource-management/valid-using-binding-escaped.js
 FAIL must reject [flow] js/explicit-resource-management/valid-using-binding-non-bmp.js
@@ -283,7 +280,7 @@ flow: snapshot 1530/1573, must reject 40/53, same output, other parser 45/45, se
 graphql: snapshot 116/118, must reject 2/2, second format 117/117, end of line (CRLF) 118/118, end of line (CR) 118/118, BOM 118/118, inferred parser 75/75
 handlebars: snapshot 120/122, inline output 12/12, must reject 33/33, second format 122/122, end of line (CRLF) 120/120, end of line (CR) 120/120, BOM 122/122, inferred parser 104/104
 html: snapshot 260/263, inline output 18/18, must reject 8/8, same output, other parser 4/4, second format 254/254, end of line (CRLF) 259/259, end of line (CR) 259/259, BOM 263/263, inferred parser 244/244
-js: snapshot 1407/1545, inline output 239/239, custom 5/5, must reject 2738/2777, same output, other parser 14115/14382, second format 1306/1443, second format (unstable) 4/4, end of line (CRLF) 1403/1541, end of line (CR) 1403/1541, BOM 1403/1541, inferred parser 1274/1412
+js: snapshot 1407/1545, inline output 239/239, custom 5/5, must reject 2741/2777, same output, other parser 14115/14382, second format 1306/1443, second format (unstable) 4/4, end of line (CRLF) 1403/1541, end of line (CR) 1403/1541, BOM 1403/1541, inferred parser 1274/1412
 json: snapshot 741/741, inline output 44/44, must reject 191/191, second format 722/722, end of line (CRLF) 741/741, end of line (CR) 741/741, BOM 737/737, inferred parser 79/79
 jsx: snapshot 119/120, inline output 156/156, must reject 129/135, same output, other parser 1293/1295, second format 112/113, second format (unstable) 1/1, end of line (CRLF) 119/120, end of line (CR) 119/120, BOM 119/120, inferred parser 115/116
 less: snapshot 240/242, must reject 4/4, second format 242/242, end of line (CRLF) 240/240, end of line (CR) 240/240, BOM 242/242, inferred parser 242/242
@@ -299,7 +296,7 @@ yaml: snapshot 1627/1627, inline output 35/35, must reject 3/3, second format 16
 snapshot: 9285/9494 (97.80%)
 inline output: 1136/1136 (100.00%)
 custom: 5/5 (100.00%)
-must reject: 4709/4777 (98.58%)
+must reject: 4712/4777 (98.64%)
 same output, other parser: 18166/18438 (98.52%)
 second format: 9138/9314 (98.11%)
 second format (unstable): 13/13 (100.00%)
@@ -307,7 +304,7 @@ end of line (CRLF): 9231/9402 (98.18%)
 end of line (CR): 9231/9402 (98.18%)
 BOM: 9299/9470 (98.19%)
 inferred parser: 5836/5988 (97.46%)
-all checks: 70213/71451 (98.27%)
+all checks: 70216/71451 (98.27%)
 not run: 1: `__js_expression`, a parser for Prettier's own use or from a plugin
 not run: 1: `__ts_expression`, a parser for Prettier's own use or from a plugin
 not run: 1: `__vue_event_binding`, a parser for Prettier's own use or from a plugin

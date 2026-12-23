@@ -4,7 +4,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use bun_ast::{Data, ImportKind, Kind, Location, Log, Msg};
+use bun_ast::{Data, ImportKind, Kind, Loader, Location, Log, Msg};
 use bun_bundler::bundle_v2::BundleV2;
 use bun_bundler::bundle_v2::api::JSBundler::{Load, Plugin, Resolve, With};
 use bun_jsc::bindgen::{JsLocal, JsScope};
@@ -163,6 +163,16 @@ pub(crate) fn is_redundant_type(plugin: JsLocal<'_>, id: u64, value: &[u8]) -> b
         Request::Load(load) => load.is_redundant_type(value),
     })
     .unwrap_or_default()
+}
+
+/// The `type` that tells the module from the other modules of its path.
+pub(crate) fn module_type(plugin: JsLocal<'_>, id: u64) -> Vec<u8> {
+    with_request(plugin, id, |request| match request {
+        Request::Resolve(_) => "",
+        Request::Load(load) => load.key_loader.map_or("", Loader::type_attribute),
+    })
+    .unwrap_or_default()
+    .into()
 }
 
 pub(crate) fn note_attributes_are_read(plugin: JsLocal<'_>, id: u64) {

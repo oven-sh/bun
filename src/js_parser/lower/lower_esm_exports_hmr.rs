@@ -371,10 +371,14 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         default_name: Option<js_ast::LocRef>,
         loc: bun_ast::Loc,
     ) -> DeduplicatedImportResult {
-        let path_text = p.import_records.items()[import_record_index as usize]
-            .path
-            .text;
-        let gop = self.imports_seen.get_or_put(path_text);
+        let record = &p.import_records.items()[import_record_index as usize];
+        let gop = match record.loader {
+            None => self.imports_seen.get_or_put(record.path.text),
+            // Another `type` can make it another module.
+            Some(loader) => {
+                (self.imports_seen).get_or_put(&[record.path.text, &[0, loader as u8]].concat())
+            }
+        };
         if gop.found_existing {
             let stmt_index = gop.value_ptr.stmt_index;
             // Disable this one since an older record is getting used.  It isn't

@@ -19,6 +19,22 @@ impl Graphs {
 }
 
 impl DevServer {
+    pub(super) fn trace_route_bundle_imports(
+        &mut self,
+        index: usize,
+        gts: &mut GraphTraceState,
+        goal: TraceImportGoal,
+    ) {
+        match &self.route_bundles[index].data {
+            route_bundle::Data::Framework(fw) => {
+                self.trace_all_route_imports(fw.route_index, gts, goal)
+            }
+            route_bundle::Data::Html(html) => {
+                self.graphs.trace_imports(html.bundled_file, gts, goal)
+            }
+        }
+    }
+
     /// For a framework route. An HTML route is traced from its `bundled_file` in the client graph.
     pub(super) fn trace_all_route_imports(
         &mut self,
@@ -33,7 +49,10 @@ impl DevServer {
         self.graphs.trace_imports(
             from_opaque_file_id::<{ bake::Side::Server }>(router_type.server_file),
             gts,
-            TraceImportGoal::FindCss,
+            match goal {
+                TraceImportGoal::FindClientModules => TraceImportGoal::FindCss,
+                TraceImportGoal::FindCss | TraceImportGoal::FindErrors => goal,
+            },
         );
         if let Some(id) = router_type.client_file {
             self.graphs

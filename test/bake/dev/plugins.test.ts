@@ -1,5 +1,6 @@
 // Plugin tests concern plugins in development mode.
 import { expect } from "bun:test";
+import fs from "node:fs";
 import { Dev, devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
 
 // Note: more in depth testing of plugins is done in test/bundler/bundler_plugin.test.ts
@@ -439,6 +440,637 @@ devTest("resolve() notices an entry that changes under the same name", {
   },
   async test(dev) {
     await dev.fetch("/").equals([false, true, false, true]);
+  },
+});
+for (const [name, answer] of [
+  ["isn't asked", "/^$/ }, () => {}"],
+  ["declines", "/file[.]txt$/ }, () => {}"],
+  ["names the file", "/file[.]txt$/ }, args => ({ path: resolve(args.resolveDir ?? '', args.path) })"],
+]) {
+  devTest(`onLoad gets the attributes of each module of a file that changed (onResolve ${name})`, {
+    framework: minimalFramework,
+    pluginFile: `
+      import { resolve } from 'node:path';
+      export default [
+        {
+          name: 'a',
+          setup(build) {
+            build.onResolve({ filter: ${answer});
+            build.onLoad({ filter: /file[.]txt$/ }, async args => {
+              const text = await Bun.file(args.path).text();
+              return { contents: [text, args.with.type, args.with.flavor].join(), loader: 'text' };
+            });
+          },
+        }
+      ];
+    `,
+    files: {
+      "file.txt": `one`,
+      "routes/index.ts": `
+        import plain from '../file.txt' with { flavor: 'mint' };
+        import typed from '../file.txt' with { type: 'json', flavor: 'lime' };
+        export default () => Response.json([plain, typed]);
+      `,
+    },
+    async test(dev) {
+      await dev.fetch("/").equals(["one,,mint", "one,json,lime"]);
+      await dev.write("file.txt", "two");
+      await dev.fetch("/").equals(["two,,mint", "two,json,lime"]);
+    },
+  });
+}
+devTest("a stylesheet with a type in a namespace is bundled again with its @import", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      export default {
+        name: "virtual",
+        setup(build) {
+          build.onResolve({ filter: /^virtual:/ }, args => ({ path: args.path.slice(8), namespace: "virtual" }));
+          build.onLoad({ filter: /^style$/, namespace: "virtual" }, () => ({
+            contents: "@import " + JSON.stringify(import.meta.dir + "/child.css") + ";",
+            loader: "css",
+          }));
+        },
+      };
+    `,
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `import "virtual:style" with { type: "css" };`,
+    "child.css": `.a { color: red; }`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.style(".a").color.expect.toBe("red");
+    await dev.write("child.css", `.a { color: green; }`);
+    await c.style(".a").color.expect.toBe("green");
+  },
+});
+devTest("a page links a data file that onLoad makes a script", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      export default {
+        name: "script",
+        setup: build => build.onLoad({ filter: /[.]json$/ }, () => ({ contents: "console.log('ran')", loader: "js" })),
+      };
+    `,
+    "index.html": `<!DOCTYPE html><head><link rel="manifest" href="./manifest.json"></head>`,
+    "manifest.json": `{}`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("ran");
+    await c.expectReload(() => dev.writeNoChanges("index.html"));
+    await c.expectMessage("ran");
+  },
+});
+devTest("a page links a data file that onLoad gives its own loader", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      export default {
+        name: "data",
+        setup: build => build.onLoad({ filter: /[.]json$/ }, () => ({ contents: "{}", loader: "json" })),
+      };
+    `,
+    "index.html": `<!DOCTYPE html><head><link rel="manifest" href="./manifest.json"></head>`,
+    "manifest.json": `{}`,
+  },
+  async test(dev) {
+    expect(await dev.fetch("/").text()).toInclude(`<link rel="manifest" href="manifest.json">`);
+  },
+});
+{
+  const typed = `"./a.sfc" with { type: "text" }`;
+  const accept = `import.meta.hot.accept();`;
+  const plugin = `{
+    name: "a",
+    setup(build) {
+      build.onLoad({ filter: /a[.]sfc$/ }, async args => {
+        const contents = await Bun.file(args.path).text();
+        return args.with.type === "json" ? { contents: JSON.stringify(contents), loader: "json" } : { contents, loader: "js" };
+      });
+    },
+  }`;
+  const page = {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `export default ${plugin};`,
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+  };
+  for (const [name, files, saved = "a.sfc", savedBefore] of [
+    ["the boundary imports both", { "index.ts": `import "./a.sfc"; import n from ${typed}; console.log(n);` }],
+    [
+      "two boundaries import each other",
+      {
+        "index.ts": `import n from "./mid"; import "./a.sfc"; console.log(n);`,
+        "mid.ts": `import "./index"; import n from ${typed}; export default +n; ${accept}`,
+      },
+    ],
+    ...[undefined, "typed.ts"].map(savedBefore => [
+      `a boundary depends on the one that ran before it (${savedBefore ?? "nothing"} is saved first)`,
+      {
+        "index.ts": `import "./first"; import "./second";`,
+        "first.ts": `import n from "./typed"; globalThis.n = n; ${accept}`,
+        "second.ts": `import "./plain"; console.log(globalThis.n); ${accept}`,
+        "typed.ts": `export { default } from ${typed};`,
+        "plain.ts": `export { default } from "./a.sfc";`,
+      },
+      "a.sfc",
+      savedBefore,
+    ]),
+    [
+      "a third one is data",
+      {
+        "index.ts": `import n from "./mid"; import ${typed}; console.log(n);`,
+        "mid.ts": `import n from "./a.sfc"; import "./a.sfc" with { type: "json" }; export default +n;`,
+      },
+    ],
+    [
+      "they are the boundaries of another file",
+      {
+        "index.ts": `import ${typed}; import "./dep"; import n from "./a.sfc"; console.log(n);`,
+        "a.sfc": `import n from "./dep"; export default +n; ${accept}`,
+        "dep.ts": `export default 1;`,
+      },
+      "dep.ts",
+    ],
+    [
+      "they are boundaries below another one",
+      {
+        "index.ts": `import "./a.sfc"; import ${typed}; import n from "./mid"; import "./far"; console.log(n);`,
+        "a.sfc": `import "./dep"; ${accept}`,
+        "mid.ts": `import n from "./plain"; export default +n; ${accept}`,
+        "plain.ts": `export { default } from "./dep";`,
+        "far.ts": `import "./farther";`,
+        "farther.ts": `import "./dep";`,
+        "dep.ts": `export default 1;`,
+      },
+      "dep.ts",
+    ],
+    [
+      "a boundary accepts one by name",
+      {
+        "index.ts": `
+          import "./a.sfc";
+          import n from "./mid";
+          import "./typed";
+          console.log(n);
+          import.meta.hot.accept("./a.sfc", () => {});
+        `,
+        "mid.ts": `import n from ${typed}; export default +n; ${accept}`,
+        "typed.ts": `import ${typed};`,
+      },
+    ],
+    [
+      "a boundary is above another one",
+      {
+        "index.ts": `import "./first"; import n from "./mid"; import "./far"; console.log(n);`,
+        "first.ts": `import "./a.sfc"; ${accept}`,
+        "mid.ts": `import n from "./typed"; export default +n; ${accept}`,
+        "typed.ts": `export { default } from ${typed};`,
+        "far.ts": `import "./plain";`,
+        "plain.ts": `import "./a.sfc";`,
+      },
+    ],
+  ] as [string, Record<string, string>, string?, string?][]) {
+    devTest(`onLoad makes code of two modules of a file, and ${name}`, {
+      files: { ...page, "a.sfc": `export default 1;`, ...files, "index.ts": files["index.ts"] + accept },
+      async test(dev) {
+        await using c = await dev.client("/");
+        await c.expectMessage(1);
+        if (savedBefore) await dev.writeNoChanges(savedBefore);
+        await dev.write(saved, `export default 2;`);
+        await c.expectMessage(2);
+      },
+    });
+  }
+  devTest("onLoad makes code of two modules of a file, and they come with data that they import", {
+    files: {
+      ...page,
+      "index.ts": `import "./a.sfc"; import "./late";`,
+      "late.ts": accept,
+      "a.sfc": `import n from "./copy"; import "./dep.json"; console.log(n); ${accept}`,
+      "copy.ts": `import n from "./dep.json"; export default +n;`,
+      "dep.json": `1`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage(1);
+      await dev.write("late.ts", `import ${typed}; ${accept}`);
+      await c.expectMessage(1);
+      await dev.write("dep.json", `2`);
+      await c.expectMessage(2, 2);
+    },
+  });
+  devTest("onLoad makes code of two modules of a file, and a boundary that accepts the file doesn't run again", {
+    files: {
+      ...page,
+      "index.ts": `
+        import "./a.sfc";
+        import "./plain";
+        import "./typed";
+        console.log("index");
+        import.meta.hot.accept("./a.sfc", () => {});
+        ${accept}
+      `,
+      "plain.ts": `import "./a.sfc";`,
+      "typed.ts": `import n from ${typed}; console.log(n); ${accept}`,
+      "a.sfc": `export default 1;`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage(1, "index");
+      await dev.write("a.sfc", `export default 2;`);
+      await dev.write("a.sfc", `export default 3;`);
+      await c.expectMessage(2, 3);
+    },
+  });
+  devTest("onLoad makes code of two modules of a file, and their boundaries are disposed in the order that they run", {
+    files: {
+      ...page,
+      "index.ts": `import "./first"; import "./second";`,
+      "first.ts": `import ${typed}; import.meta.hot.dispose(() => console.log("first")); ${accept}`,
+      "second.ts": `import "./a.sfc"; import.meta.hot.dispose(() => console.log("second")); ${accept}`,
+      "a.sfc": `export default 1;`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await dev.write("a.sfc", `export default 2;`);
+      await c.expectMessage("first", "second");
+    },
+  });
+  devTest("server: a load that failed doesn't decide the order of the importers of a file", {
+    framework: minimalFramework,
+    pluginFile: `export default [${plugin}];`,
+    files: {
+      "routes/index.ts": `export { default } from "../page";`,
+      "page.ts": `import "./broken"; import "./a.sfc"; export default () => {};`,
+      "broken.ts": `import "./page"; throw new Error("broken");`,
+      "plain.ts": `export { default } from "./a.sfc";`,
+      "mid.ts": `import n from ${typed}; export default n + ""; ${accept}`,
+      "a.sfc": `export default 1;`,
+    },
+    async test(dev) {
+      expect((await dev.fetch("/")).status).toBe(500);
+      await dev.write(
+        "page.ts",
+        `import "./plain"; import n from "./mid"; const copy = n; export default () => new Response(copy); ${accept}`,
+      );
+      await dev.fetch("/").equals("1");
+      await dev.write("a.sfc", `export default 2;`);
+      await dev.fetch("/").equals("2");
+    },
+  });
+}
+devTest("a boundary that accepts a module with a type runs again for the module that it imports", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      export default {
+        name: "a",
+        setup(build) {
+          build.onLoad({ filter: /a[.]sfc$/ }, async args => ({
+            contents: args.with.type ? 'export { default } from "./a.sfc"' : await Bun.file(args.path).text(),
+            loader: "js",
+          }));
+        },
+      };
+    `,
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import n from "./a.sfc" with { type: "text" };
+      console.log(n);
+      import.meta.hot.accept("./a.sfc", () => {});
+      import.meta.hot.accept();
+    `,
+    "a.sfc": `export default 1;`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(1);
+    await dev.write("a.sfc", `export default 2;`);
+    await c.expectMessage(2);
+  },
+});
+devTest("server: a module that imports the data of its own file doesn't move its importers ahead", {
+  framework: minimalFramework,
+  pluginFile: `
+    export default [
+      {
+        name: "a",
+        setup(build) {
+          build.onLoad({ filter: /a[.]json$/ }, args => {
+            if (args.with.type) return { contents: 'import "./a.json"', loader: "js" };
+          });
+        },
+      },
+    ];
+  `,
+  files: {
+    "routes/index.ts": `export { default } from "../page";`,
+    "page.ts": `
+      import n from "./mid";
+      import "./a.json" with { type: "text" };
+      const copy = n;
+      export default () => new Response(copy);
+      import.meta.hot.accept();
+    `,
+    "mid.ts": `import n from "./plain"; export default n + ""; import.meta.hot.accept();`,
+    "plain.ts": `export { default } from "./a.json";`,
+    "a.json": `1`,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("1");
+    await dev.write("a.json", `2`);
+    await dev.fetch("/").equals("2");
+  },
+});
+devTest("onLoad gets the pluginData of each module of a file that changed", {
+  framework: minimalFramework,
+  pluginFile: `
+    const path = require("node:path").join(import.meta.dir, "a.json");
+    export default [
+      {
+        name: "a",
+        setup(build) {
+          build.onResolve({ filter: /^alias$/ }, args => ({ path, pluginData: args.with.type ?? "plain" }));
+          build.onLoad({ filter: /a[.]json$/ }, async args => ({
+            contents: args.pluginData + " " + (await Bun.file(path).text()),
+            loader: "text",
+          }));
+        },
+      },
+    ];
+  `,
+  files: {
+    "routes/index.ts": `
+      import plain from "alias";
+      import typed from "alias" with { type: "text" };
+      export default () => Response.json([plain, typed]);
+    `,
+    "a.json": `1`,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals(["plain 1", "text 1"]);
+    await dev.write("a.json", `2`);
+    await dev.fetch("/").equals(["plain 2", "text 2"]);
+  },
+});
+devTest("onResolve gets the pluginData of the module of a file that has the import", {
+  framework: minimalFramework,
+  pluginFile: `
+    const { promise, resolve } = Promise.withResolvers();
+    let loads = 0;
+    export default [
+      {
+        name: "data",
+        setup(build) {
+          build.onLoad({ filter: /a[.]txt$/ }, async args => {
+            const pluginData = args.with.type ?? "plain";
+            if (++loads === 2) resolve();
+            await promise;
+            return { contents: "export { default } from 'who:" + pluginData + "'", loader: "js", pluginData };
+          });
+          build.onResolve({ filter: /^who:/ }, args => ({ path: args.path + "=" + args.pluginData, namespace: "who" }));
+          build.onLoad({ filter: /./, namespace: "who" }, args => ({ contents: args.path, loader: "text" }));
+        },
+      },
+    ];
+  `,
+  files: {
+    "routes/index.ts": `
+      import plain from "../a.txt";
+      import typed from "../a.txt" with { type: "js" };
+      export default () => Response.json([plain, typed]);
+    `,
+    "a.txt": ``,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals(["who:plain=plain", "who:js=js"]);
+  },
+});
+for (const [name, loader, broken] of [
+  ["syntax error", "js", `(`],
+  ["failed import", "js", `import "./missing";`],
+  ["import that onResolve refuses", "js", `import "refused";`],
+  ["stylesheet that imports a script", "css", `@import "virtual:script";`],
+]) {
+  devTest(`the error of a module in a namespace lasts until it is fixed (${name})`, {
+    files: {
+      "bunfig.toml": `
+        [serve.static]
+        plugins = ["./plugin.ts"]
+      `,
+      "plugin.ts": `
+        export default {
+          name: "virtual",
+          setup(build) {
+            build.onResolve({ filter: /^refused$/ }, () => { throw "refused" });
+            build.onResolve({ filter: /^virtual:/ }, args => ({ path: args.path.slice(8), namespace: "virtual" }));
+            build.onLoad({ filter: /^script$/, namespace: "virtual" }, () => ({ contents: "", loader: "js" }));
+            build.onLoad({ filter: /^mod$/, namespace: "virtual" }, async () => ({
+              contents: await Bun.file(import.meta.dir + "/contents").text(),
+              loader: "${loader}",
+            }));
+          },
+        };
+      `,
+      "a.html": emptyHtmlFile({ scripts: ["a.ts"] }),
+      "a.ts": `import "virtual:mod";`,
+      "b.html": emptyHtmlFile({}),
+      "contents": broken,
+    },
+    async test(dev) {
+      await using _c = await dev.client("/b");
+      for (let i = 0; i < 2; i++) expect((await dev.fetch("/a")).status).toBe(500);
+      fs.writeFileSync(dev.join("contents"), "");
+      await dev.writeNoChanges("a.ts", { errors: [] });
+      expect((await dev.fetch("/a")).status).toBe(200);
+    },
+  });
+}
+devTest("a module in a namespace is bundled again once the file that it imports is created", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      export default {
+        name: "tpl",
+        setup(build) {
+          build.onResolve({ filter: /[.]tpl$/ }, () => ({ path: import.meta.dir + "/a.tpl", namespace: "tpl" }));
+          build.onLoad({ filter: /./, namespace: "tpl" }, () => ({
+            contents: "import './missing';",
+            loader: "js",
+            resolveDir: import.meta.dir,
+          }));
+        },
+      };
+    `,
+    "a.html": emptyHtmlFile({ scripts: ["a.ts"] }),
+    "a.ts": `import "./a.tpl";`,
+    "a.tpl": ``,
+    "b.html": emptyHtmlFile({}),
+  },
+  async test(dev) {
+    await using _c = await dev.client("/b");
+    expect((await dev.fetch("/a")).status).toBe(500);
+    await dev.write("missing.ts", ``, { errors: [] });
+  },
+});
+for (const [graph, route] of [
+  ["server", `import "../a.tpl";`],
+  ["ssr", `import "../a.tpl" with { bunBakeGraph: "ssr" };`],
+]) {
+  devTest(`${graph}: a module in a namespace is bundled again once the file that it imports is created`, {
+    framework: {
+      fileSystemRouterTypes: [{ ...minimalFramework.fileSystemRouterTypes![0], clientEntryPoint: "./client.ts" }],
+      serverComponents: { ...minimalFramework.serverComponents!, separateSSRGraph: true },
+    },
+    pluginFile: `
+      export default [
+        {
+          name: "tpl",
+          setup(build) {
+            build.onResolve({ filter: /[.]tpl$/ }, () => ({ path: import.meta.dir + "/a.tpl", namespace: "tpl" }));
+            build.onLoad({ filter: /./, namespace: "tpl" }, () => ({
+              contents: "import './missing';",
+              loader: "js",
+              resolveDir: import.meta.dir,
+            }));
+          },
+        },
+      ];
+    `,
+    files: {
+      "routes/index.ts": route,
+      "routes/other.ts": `
+        export default (req, meta) =>
+          new Response(\`<!DOCTYPE html><script type="module" src="\${meta.modules[0]}"></script>\`, {
+            headers: { "Content-Type": "text/html" },
+          });
+      `,
+      "client.ts": ``,
+      "a.tpl": ``,
+    },
+    async test(dev) {
+      await using _c = await dev.client("/other");
+      expect((await dev.fetch("/")).status).toBe(500);
+      await dev.write("missing.ts", ``, { errors: [] });
+    },
+  });
+}
+for (const optional of [`try { require("./missing"); } catch {}`, `import("missing").catch(() => {});`]) {
+  devTest(`a module in a namespace isn't sent again for an import that it handles (${optional})`, {
+    files: {
+      "bunfig.toml": `
+        [serve.static]
+        plugins = ["./plugin.ts"]
+      `,
+      "plugin.ts": `
+        export default {
+          name: "optional",
+          setup(build) {
+            build.onResolve({ filter: /^virtual:/ }, args => ({ path: args.path, namespace: "virtual" }));
+            build.onLoad({ filter: /./, namespace: "virtual" }, () => ({
+              contents: ${JSON.stringify(optional + " export {};")},
+              loader: "js",
+              resolveDir: import.meta.dir,
+            }));
+          },
+        };
+      `,
+      "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+      "index.ts": `import "virtual:mod"; import "./a";`,
+      "a.ts": `import "virtual:mod"; console.log(1); import.meta.hot.accept();`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/");
+      await c.expectMessage(1);
+      await dev.patch("a.ts", { find: "1", replace: "2" });
+      await c.expectMessage(2);
+    },
+  });
+}
+devTest("a page drops a stylesheet that onLoad turns into a script", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      let loads = 0;
+      export default {
+        name: "style",
+        setup(build) {
+          build.onResolve({ filter: /^virtual:/ }, args => ({ path: args.path, namespace: "virtual" }));
+          build.onLoad({ filter: /./, namespace: "virtual" }, () =>
+            loads++ ? { contents: "export {};", loader: "js" } : { contents: ".a { color: red; }", loader: "css" },
+          );
+        },
+      };
+    `,
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `import "virtual:style"; import.meta.hot.accept();`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.style(".a").color.expect.toBe("red");
+    await dev.writeNoChanges("index.ts");
+    await c.style(".a").notFound();
+  },
+});
+devTest("a page keeps its styles when onResolve refuses an @import", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      export default { name: "a", setup: build => build.onResolve({ filter: /^refused$/ }, () => { throw "refused" }) };
+    `,
+    "index.html": emptyHtmlFile({ styles: ["a.css"] }),
+    "a.css": `.a { color: red; }`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await dev.write("a.css", `@import "refused";`, { errors: null });
+    await c.style(".a").color.expect.toBe("red");
+  },
+});
+devTest("the overlay closes once an error without a line is fixed", {
+  files: {
+    "bunfig.toml": `
+      [serve.static]
+      plugins = ["./plugin.ts"]
+    `,
+    "plugin.ts": `
+      export default { name: "refuse", setup: build => build.onResolve({ filter: /^refused$/ }, () => { throw "refused" }) };
+    `,
+    "index.html": emptyHtmlFile({ styles: ["style.css"] }),
+    "style.css": `.a { color: red; }`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await dev.write("style.css", `@import "refused";`, { errors: ["style.css: error: refused"] });
+    await dev.write("style.css", `.a { color: green; }`);
+    expect(await c.js`document.querySelector("bun-hmr").style.display`).toBe("none");
   },
 });
 devTest("onResolve that declines an html page's script keeps the page loading", {
@@ -934,10 +1566,9 @@ devTest("virtual json module shared by two importers is not re-sent when one imp
     await c.expectMessage("foo 1 shared", "index shared");
     await dev.patch("foo.ts", { find: "foo 1", replace: "foo 2" });
     await c.expectMessage("foo 2 shared", "accept foo.ts");
-    // A JSON module prints as `"key"(hmr) {`, not as `"key": [`.
     const chunk = await c.getMostRecentHmrChunk();
     expect(chunk).toContain('"foo.ts": [');
-    expect(chunk).not.toMatch(/"virtual:__foo__"\(hmr/);
+    expect(chunk).not.toContain('"virtual:__foo__": Object.assign(');
   },
 });
 devTest("disk module matched by an onResolve filter that returns nothing is not re-sent when one importer changes", {
@@ -1022,7 +1653,7 @@ for (const [kind, packageFiles] of [
       expect(await c.js<string>`read()`).toBe("a1 copies=1 runs=1");
       await dev.patch("a.ts", { find: "a1", replace: "a2" });
       const chunk = await c.getMostRecentHmrChunk();
-      expect([...chunk.matchAll(/^  ("(?:[^"\\]|\\.)*")(?:: \[|\()/gm)].map(m => JSON.parse(m[1]))).toEqual(["a.ts"]);
+      expect([...chunk.matchAll(/^  ("(?:[^"\\]|\\.)*")[:(]/gm)].map(m => JSON.parse(m[1]))).toEqual(["a.ts"]);
       expect(await c.js<string>`read()`).toBe("a2 copies=1 runs=1");
     },
   });
@@ -1463,7 +2094,7 @@ devTest("virtual module with imports, nested names and TypeScript syntax stays o
     );
     const expectOnly = async (file: string) => {
       const chunk = await c.getMostRecentHmrChunk();
-      expect([...chunk.matchAll(/^  ("(?:[^"\\]|\\.)*")(?:: \[|\()/gm)].map(m => JSON.parse(m[1]))).toEqual([file]);
+      expect([...chunk.matchAll(/^  ("(?:[^"\\]|\\.)*")[:(]/gm)].map(m => JSON.parse(m[1]))).toEqual([file]);
     };
     // Each save bundles the two virtual modules again with another set of modules.
     await dev.patch("foo.ts", { find: "foo 1", replace: "foo 2" });
@@ -1516,7 +2147,7 @@ devTest("virtual module whose source changes only in whitespace is still sent", 
 });
 
 const hmrChunkKeys = (chunk: string) =>
-  [...chunk.matchAll(/^  ("(?:[^"\\]|\\.)*")(?:: \[|\()/gm)].map(m => JSON.parse(m[1]) as string);
+  [...chunk.matchAll(/^  ("(?:[^"\\]|\\.)*")[:(]/gm)].map(m => JSON.parse(m[1]) as string);
 
 // The chunks of a bundle arrive importer first. An unchanged barrel arrives
 // before the changed module it re-exports, and still goes into the update,

@@ -29,6 +29,7 @@ import { type SourceMapURL, derefMapping } from "#stack-trace";
 
 /** List of loaded modules. Every `Id` gets one HMRModule, mutated across updates. */
 const registry = new Map<Id, HMRModule>();
+let importCount = 0;
 const registrySourceMapIds = new Map<string, SourceMapURL>();
 /** Server */
 export const serverManifest = {};
@@ -189,8 +190,10 @@ export class HMRModule {
   selfAccept: HotAcceptFunction | null = null;
   /** When calling `import.meta.hot.accept` on another module */
   depAccepts: Record<Id, HotAccept> | null = null;
-  /** All modules that have imported this module */
-  importers = new Set<HMRModule>();
+  /** All modules that have imported this module. The numbers give the order across the modules of a file. */
+  importers = new Map<HMRModule, number>();
+  /** `with { type }` makes more than one module of a file. */
+  file: Id;
   /** import.meta.hot.data rewrites to this */
   data: any = {};
 
@@ -198,6 +201,11 @@ export class HMRModule {
     this.id = id;
     this.esm = !isCommonJS;
     this.cjs = isCommonJS ? createCJSModule(this) : null;
+    this.file = withoutType(id);
+  }
+
+  addImporter(importer: HMRModule) {
+    if (!this.importers.has(importer)) this.importers.set(importer, importCount++);
   }
 
   // Module Ids are pre-resolved by the bundler
@@ -252,7 +260,7 @@ export class HMRModule {
 
   get importMeta() {
     const importMeta = {
-      url: `${location.origin}/${this.id}`,
+      url: `${location.origin}/${fileOf(this.id)}`,
       main: false,
       require: this.require.bind(this),
       // transpiler rewrites `import.meta.hot.*` to access `HMRModule.*`
@@ -374,7 +382,7 @@ HMRModule.prototype.indirectHot = new Proxy({}, {
 
 function createCJSModule(mod: HMRModule): CJSModule {
   return {
-    id: mod.id,
+    id: fileOf(mod.id),
     exports: {},
     require: mod.require.bind(mod),
   };
@@ -392,7 +400,7 @@ function prepareModule(mod: HMRModule | undefined, id: Id, isCommonJS: boolean, 
     epoch++;
   }
   if (importer) {
-    mod.importers.add(importer);
+    mod.addImporter(importer);
   }
   return mod;
 }
@@ -408,7 +416,7 @@ function assertUnloadedESM(unloaded: UnloadedESM) {
 /** The loader found a module that loads or loaded. A `Pending` one is on the stack of this load: an import cycle. */
 function reuse(mod: HMRModule, importer: HMRModule | null) {
   if (importer) {
-    mod.importers.add(importer);
+    mod.addImporter(importer);
   }
   if (mod.state === State.Pending && mod.execute === null && mod.esm) link(mod);
   return mod;
@@ -662,7 +670,7 @@ function link(root: HMRModule) {
       } else if (dep.state === State.Stale) {
         dep = prepareModule(dep, id, typeof unloadedDep === "function", mod);
       } else {
-        dep.importers.add(mod);
+        dep.addImporter(mod);
       }
       imports.push(dep);
       if (
@@ -713,11 +721,12 @@ function linkedValue(dep: HMRModule, views: Map<HMRModule, any>) {
 /** Binds a CommonJS module that completed to the importers that `link` instantiated before that. */
 function bindLinkedImporters(mod: HMRModule) {
   const exports = peekEsmExports(mod);
-  for (const importer of mod.importers) {
+  for (const importer of mod.importers.keys()) {
     const { bound, updateImport } = importer;
     if (bound === null || !updateImport) continue;
-    const index = (importer.imports as HMRModule[]).indexOf(mod);
-    if (index !== -1) updateImport[index]((bound[index] = exports));
+    (importer.imports as HMRModule[]).forEach((imported, index) => {
+      if (imported === mod) updateImport[index]((bound[index] = exports));
+    });
   }
 }
 
@@ -933,7 +942,7 @@ function updateStarImporters(mod: HMRModule) {
 }
 
 function findStarImporters(mod: HMRModule, found?: Set<HMRModule>) {
-  for (const importer of mod.importers) {
+  for (const importer of mod.importers.keys()) {
     if (!importer.esm || (importer.state !== State.Loaded && importer.state !== State.Evaluating)) continue;
     if (importer.instantiated?.[ESMProps.stars].includes(mod.id)) (found ??= new Set()).add(importer);
   }
@@ -990,6 +999,10 @@ function getEsmExports(m: HMRModule) {
 /** Does not fix the names of a CommonJS module: until its first importer runs, other modules can add to them. */
 function peekEsmExports(m: HMRModule) {
   return m.esm ? m.exports : (m.exports ?? toESM(m));
+}
+
+function isData({ id }: HMRModule) {
+  return "isData" in unloadedModuleRegistry[id];
 }
 
 /** What the module of a WebAssembly file has. On the server it has one of the last two. */
@@ -1116,7 +1129,7 @@ type HMREvent =
 
 interface HotUpdate {
   toReload: Set<HMRModule>;
-  toAccept: { cb: HotAccept; key: Id }[];
+  toAccept: { cb: HotAccept; key: Id; named: Id }[];
   toDispose: Set<HMRModule>;
   /** Updated modules with a path to a root that nothing on it accepts. */
   failures: Set<Id> | null;
@@ -1127,6 +1140,63 @@ function acceptedIdOf(id: Id): Id {
   return id.startsWith(sourceIdPrefix) ? id.slice(sourceIdPrefix.length) : id;
 }
 
+function withoutType(id: Id): Id {
+  return id.replace(/ with \{ type: '[\w-]+' \}$/, "");
+}
+
+function fileOf(id: Id): Id {
+  return withoutType(acceptedIdOf(id));
+}
+
+/** The key in `depAccepts` that accepts `mod`. It names `mod`, or another module of its file. */
+function findDepAccept(importer: HMRModule, mod: HMRModule): Id | undefined {
+  const { depAccepts } = importer;
+  if (!depAccepts) return;
+  const id = acceptedIdOf(mod.id);
+  if (depAccepts[id]) return id;
+  // The update reaches `importer` through the binding of an import statement.
+  if (importer.imports?.includes(mod)) return Object.keys(depAccepts).find(named => fileOf(named) === fileOf(id));
+}
+
+/** The callback is for the module without a type, or else the one that it names. A stylesheet has no module. */
+function isForCallback(importer: HMRModule, named: Id, key: Id, toAccept: HotUpdate["toAccept"]) {
+  const file = fileOf(key);
+  const plain = registry.get(file);
+  if (plain && findDepAccept(importer, plain) === named) return acceptedIdOf(key) === file;
+  if (unloadedModuleRegistry[named]) return acceptedIdOf(key) === named;
+  return !toAccept.some(it => it.named === named && it.cb === importer.depAccepts![named]);
+}
+
+/** The order in which the search for boundaries gets to `reached` if the code of each file is one module. */
+function inOrderOfFiles(updated: HMRModule[], reached: HMRModule[]) {
+  const codeByFile = new Map<Id, Set<HMRModule>>();
+  for (const it of reached) if (it.file !== it.id) codeByFile.set(it.file, new Set());
+  for (const it of reached) if (codeByFile.has(it.file) && !isData(it)) codeByFile.get(it.file)!.add(it);
+  if ([...codeByFile.values()].every(it => it.size < 2)) return reached;
+
+  function importersOf(mod: HMRModule) {
+    const code = codeByFile.get(mod.file);
+    if (!code?.has(mod)) return mod.selfAccept ? [] : mod.importers.keys();
+    return [...code]
+      .filter(mod => !mod.selfAccept)
+      .flatMap(mod => [...mod.importers].filter(([it]) => !updated.includes(mod) || !findDepAccept(it, mod)))
+      .sort((a, b) => a[1] - b[1])
+      .map(([it]) => it);
+  }
+
+  const toOrder = new Set(reached);
+  const order = new Set(updated);
+  for (const mod of order) {
+    for (const it of importersOf(mod)) {
+      if (!toOrder.has(it)) continue;
+      order.add(it);
+      codeByFile.get(it.file)?.forEach(other => order.add(other));
+    }
+  }
+  // The import that accepts one module can be the way up from another one.
+  return [...order, ...reached];
+}
+
 /** Also moves the source map of each updated module to `sourceMapId`, and lets modules that have `data` accept. */
 function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: SourceMapURL | undefined): HotUpdate {
   const toReload = new Set<HMRModule>();
@@ -1134,8 +1204,8 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
   let failures: Set<Id> | null = null;
   const toDispose = new Set<HMRModule>();
 
-  // Discover all HMR boundaries
-  outer: for (const key of Object.keys(modules)) {
+  /** Returns the module of `key` if it has to run again. */
+  function search(key: Id, reached: HMRModule[]) {
     // Unref old source maps, and track new ones
     if (side === "client" && !key.startsWith(sourceIdPrefix)) {
       DEBUG.ASSERT(sourceMapId);
@@ -1145,11 +1215,11 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
     }
 
     const existing = registry.get(key);
-    if (!existing) continue;
+    if (!existing) return;
     if (linkOnly.has(existing)) {
       // It did not run. The loader instantiates the new code when it gets there.
       if (existing.execute !== null) unlink(existing);
-      continue;
+      return;
     }
 
     toReload.add(existing);
@@ -1161,45 +1231,65 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
     while (true) {
       const mod = queue.shift();
       if (!mod) break;
+      reached.push(mod);
 
-      // Stop propagation if the module is self-accepting
-      let hadSelfAccept = true;
-      if (mod.selfAccept) {
-        toReload.add(mod);
-        visited.add(mod);
-        hadSelfAccept = false;
-        if (mod.onDispose) {
-          toDispose.add(mod);
-        }
-      }
       // Modules that mutate data are implied to handle updates via reusing their `data` property
-      else if (Object.keys(mod.data).length > 0) {
-        mod.selfAccept ??= implicitAcceptFunction;
-        toReload.add(mod);
-        visited.add(mod);
-        hadSelfAccept = false;
-        if (mod.onDispose) {
-          toDispose.add(mod);
-        }
-      }
+      if (!mod.selfAccept && Object.keys(mod.data ?? {}).length > 0) mod.selfAccept = implicitAcceptFunction;
 
       // All importers will be visited
-      if (hadSelfAccept && mod.importers.size === 0) {
+      if (!mod.selfAccept && mod.importers.size === 0) {
         failures ??= new Set();
         failures.add(key);
-        continue outer;
+        break;
       }
 
-      for (const importer of mod.importers) {
-        const cb = importer.depAccepts?.[acceptedIdOf(key)];
-        if (cb) {
-          toAccept.push({ cb, key });
-        } else if (hadSelfAccept) {
+      for (const importer of mod.importers.keys()) {
+        const named = findDepAccept(importer, existing);
+        if (named) {
+          if (isForCallback(importer, named, key, toAccept)) {
+            toAccept.push({ cb: importer.depAccepts![named], key, named });
+          }
+        } else if (!mod.selfAccept) {
           if (visited.has(importer)) continue;
           visited.add(importer);
           queue.push(importer);
         }
       }
+    }
+    return existing;
+  }
+
+  const updatedData = Object.keys(modules)
+    .flatMap(key => registry.get(key) ?? [])
+    .filter(isData);
+  const filesWithData = new Set<unknown>(updatedData.map(it => it.file));
+
+  // Data stays behind the importers that come with it.
+  const groups = new Map<Id | HMRModule | undefined, Id[]>();
+  for (const key of Object.keys(modules)) {
+    const mod = registry.get(key);
+    const group = mod && !isData(mod) ? mod.file : mod;
+    const keys = groups.get(group) ?? [];
+    keys.push(key);
+    // The newest importer is first, so a file goes to its last module, but not behind the importers of its own data.
+    if (!filesWithData.has(group)) groups.delete(group);
+    groups.set(group, keys);
+  }
+
+  for (const keys of groups.values()) {
+    const reached: HMRModule[] = [];
+    const updated = keys.flatMap(key => search(key, reached) ?? []);
+
+    // The importers of another module of the file go ahead of the boundaries, as they do for a file without code.
+    for (const data of updated.every(isData) ? [] : updatedData) {
+      if (data.file !== fileOf(keys[0])) continue;
+      for (const it of data.importers.keys()) if (it.id in modules && !linkOnly.has(it)) toReload.add(it);
+    }
+
+    for (const mod of inOrderOfFiles(updated, reached)) {
+      if (!mod.selfAccept) continue;
+      toReload.add(mod);
+      if (mod.onDispose) toDispose.add(mod);
     }
   }
 
@@ -1210,17 +1300,17 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
 function pathToRoot(module: HMRModule): Id[] {
   const visited = new Set([module]);
   const path = [module];
-  const toVisit = [module.importers.values()];
+  const toVisit = [module.importers.keys()];
   while (path.length > 0) {
     if (path[path.length - 1].importers.size === 0) return path.map(mod => mod.id);
     const { done, value: importer } = toVisit[toVisit.length - 1].next();
     if (done) {
       path.pop();
       toVisit.pop();
-    } else if (!visited.has(importer) && !importer.selfAccept && !importer.depAccepts?.[acceptedIdOf(module.id)]) {
+    } else if (!visited.has(importer) && !importer.selfAccept && !findDepAccept(importer, module)) {
       visited.add(importer);
       path.push(importer);
-      toVisit.push(importer.importers.values());
+      toVisit.push(importer.importers.keys());
     }
   }
   return [module.id];
@@ -1291,7 +1381,8 @@ function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
   for (const mod of toReload) {
     if (mod.id.startsWith(sourceIdPrefix)) mod.state = State.Stale;
   }
-  for (const mod of toReload) {
+  // Or before a file that is not code. It imports nothing, so it can go ahead of any module.
+  for (const mod of [...toReload].sort((a, b) => +isData(b) - +isData(a))) {
     mod.state = State.Stale;
     // `link` instantiated it from the code that this update replaces.
     if (mod.execute !== null) unlink(mod);
@@ -1308,6 +1399,7 @@ function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
       continue;
     }
     if (modOrPromise === mod) {
+      if (isData(mod)) patchImporters(mod);
       if (selfAccept) {
         selfAccept(getEsmExports(mod));
       }
@@ -1363,9 +1455,9 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
   }
 
   // Call all accept callbacks
-  for (const { cb: cbEntry, key } of toAccept) {
+  for (const { cb: cbEntry, key, named } of toAccept) {
     const { cb: cbFn, modules, single } = cbEntry;
-    cbFn(single ? getEsmExports(registry.get(key)!) : createAcceptArray(modules, key));
+    cbFn(single ? getEsmExports(registry.get(key)!) : createAcceptArray(modules, key, named));
   }
 
   if (refreshRuntime) {
@@ -1378,23 +1470,25 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
 function patchImporters(mod: HMRModule) {
   const { importers } = mod;
   const exports = getEsmExports(mod);
-  for (const importer of importers) {
+  for (const importer of importers.keys()) {
     if (!importer.esm || !importer.updateImport) continue;
-    const index = importer.imports!.indexOf(mod);
-    if (index === -1) continue; // require or dynamic import
     const { bound } = importer;
-    if (bound !== null) {
-      if (bound[index] === exports) continue;
-      bound[index] = exports;
-    }
-    importer.updateImport![index](exports);
+    // Not listed for a require or a dynamic import. Listed once for each way that the importer spells it.
+    importer.imports!.forEach((imported, index) => {
+      if (imported !== mod) return;
+      if (bound !== null) {
+        if (bound[index] === exports) return;
+        bound[index] = exports;
+      }
+      importer.updateImport![index](exports);
+    });
   }
 }
 
-function createAcceptArray(modules: string[], key: Id) {
+function createAcceptArray(modules: string[], key: Id, named: Id) {
   const arr = new Array(modules.length);
   arr.fill(undefined);
-  const i = modules.indexOf(acceptedIdOf(key));
+  const i = modules.indexOf(named);
   DEBUG.ASSERT(i !== -1);
   arr[i] = getEsmExports(registry.get(key)!);
   return arr;

@@ -302,6 +302,14 @@ impl Loader {
         attribute.filter(|_| self != Loader::Copy).unwrap_or(self)
     }
 
+    /// What follows it in a pretty path tells the modules of a file apart.
+    pub const TYPE_IN_PRETTY_PATH: &[u8] = b" with { type: '";
+
+    pub fn pretty_path_without_type(pretty: &[u8]) -> &[u8] {
+        let end = bun_core::strings::last_index_of(pretty, Self::TYPE_IN_PRETTY_PATH);
+        &pretty[..end.unwrap_or(pretty.len())]
+    }
+
     /// The `type` import attribute that makes Bun's module loader use this loader.
     pub fn type_attribute(self) -> &'static str {
         match self {

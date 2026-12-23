@@ -112,7 +112,7 @@ impl BundleV2<'_> {
     ) -> Option<DevServerWasmFile> {
         let files = &self.graph.input_files;
         let source = &files.items_source()[file];
-        // A file that changed is loaded again without the `type` that it was imported with.
+        // `import.source()` also takes the URL that `with { type: "file" }` gives.
         let has_wasm_bytes =
             files.items_loader()[file] == Loader::File && source.contents.starts_with(b"\0asm");
         if !self.is_wasm_file(file) && !has_wasm_bytes {
@@ -326,6 +326,7 @@ impl BundleV2<'_> {
         self.enqueue_parse_task2(
             &mut source,
             Loader::Js,
+            None,
             target,
             ModuleType::Esm,
             Default::default(),

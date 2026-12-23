@@ -3691,6 +3691,76 @@ test("pipeTo from a stream that errors natively includes async stack frames", as
   expect(caught.stack).toContain("at async level1");
 });
 
+// The frames of the awaiting functions are for an error that has no stack of its own. These errors have one, and
+// none of them has a frame list with a frame of the program.
+describe("a read that rejects with an error of the program leaves the stack of the error as it is", () => {
+  async function rejectionOfARead(reason) {
+    let controller;
+    const stream = new ReadableStream({
+      start(c) {
+        controller = c;
+      },
+    });
+    async function level1() {
+      await stream.getReader().read();
+    }
+    const pending = level1().then(
+      () => new Error("the read did not reject"),
+      error => error,
+    );
+    controller.error(reason);
+    return await pending;
+  }
+
+  test("a SyntaxError keeps the place that the parser gave it", async () => {
+    // Only the engine's parser reads the groups of a regular expression. It makes the error when the module is
+    // linked, with no function on the stack.
+    const reason =
+      await import("data:text/javascript,export const one = 1;%0Aexport const expression = /(?<a>x)(?<a>y)/;").catch(
+        error => error,
+      );
+    expect(reason).toBeInstanceOf(SyntaxError);
+    const caught = await rejectionOfARead(reason);
+
+    expect(caught).toBe(reason);
+    expect(caught.line).toBe(2);
+    expect(String(caught.stack)).not.toContain("at async");
+  });
+
+  test("an error that is not extensible gains no property", async () => {
+    const limit = Error.stackTraceLimit;
+    Error.stackTraceLimit = 0;
+    const reason = Object.freeze(new Error("made by the program"));
+    Error.stackTraceLimit = limit;
+    const caught = await rejectionOfARead(reason);
+
+    expect(caught).toBe(reason);
+    expect({ frozen: Object.isFrozen(caught), own: Object.getOwnPropertyNames(caught) }).toEqual({
+      frozen: true,
+      own: ["message"],
+    });
+  });
+
+  test("an error keeps the frames that a collection turned into text", async () => {
+    // The function that the frames name is dead at the collection.
+    const reason = new Function(
+      "return (function madeByADeadFunction() { return new Error('made by the program'); })()",
+    )();
+    Bun.gc(true);
+    const caught = await rejectionOfARead(reason);
+
+    expect(caught).toBe(reason);
+    // Text has no call sites: a list of frames would go through Error.prepareStackTrace.
+    const previous = Error.prepareStackTrace;
+    Error.prepareStackTrace = () => "made from call sites";
+    try {
+      expect(caught.stack).toMatch(/^Error: made by the program\n {4}at madeByADeadFunction \(/);
+    } finally {
+      Error.prepareStackTrace = previous;
+    }
+  });
+});
+
 // https://github.com/oven-sh/bun/issues/6860
 describe("Bun.readableStreamTo* on an already used stream", () => {
   const consumers = [

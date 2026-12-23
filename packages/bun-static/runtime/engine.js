@@ -1228,6 +1228,44 @@ function bridge(roots, units, open) {
           ? request(Op.LEND, globalThis, name)
           : assignedNames.size < 4096 && assignedNames.add(name);
   }
+  let unseen;
+  function warnOfUnseen(what) {
+    if ((unseen ??= new Set()).size < unseen.add(what).size)
+      getBuiltinModule("fs").writeSync(2, `warn: statically compiled code does not see ${what}\n`);
+  }
+  const EXTENDED =
+    /\b(Array|String|Number|Boolean|Object|Function|Date|RegExp|Map|Set|Promise|Math|JSON|Symbol)(?:(\.prototype)(?!\.\w+\.)|(?=\.\w+\s*[|?]*=[^=]|\s*,\s*["'{]))/g;
+  /** Static code has its own built-ins, which get what the text adds to those that it names. */
+  function sharingAdditions(text, run) {
+    if (typeof text !== "string") return run();
+    const before = new Map();
+    for (let found; (found = EXTENDED.exec(text));) {
+      const o = found[2] ? globalThis[found[1]]?.prototype : globalThis[found[1]];
+      if (Object(o) === o && !isStatic(o) && !before.has(o))
+        before.set(o, [found[0], Object.getOwnPropertyDescriptors(o)]);
+    }
+    try {
+      return run();
+    } finally {
+      for (const [o, [name, members]] of before)
+        for (const key of Reflect.ownKeys(o)) {
+          const [now, old] = [Reflect.getOwnPropertyDescriptor(o, key), Object.hasOwn(members, key) && members[key]];
+          if ((old && Object.is(old.value, now.value) && old.get === now.get) || isStatic(now.value ?? now.get))
+            continue;
+          try {
+            // A replacement would call the engine's original, which does not take static objects.
+            const isOriginal = old && !addedByText?.has(old.value ?? old.get);
+            if (!isOriginal && request(Op.DEFINE, o, key, ...Object.entries(now).flat())) {
+              if (typeof (now.value ?? now.get) === "function")
+                (addedByText ??= new WeakSet()).add(now.value ?? now.get);
+              continue;
+            }
+          } catch {}
+          warnOfUnseen(`what code from a string has done to ${name}.${String(key)}`);
+        }
+    }
+  }
+  let addedByText;
   /** Functions that hold an argument weakly. Its static object then keeps its wrapper, in a cycle that `relieve` can free. */
   const WEAK_USERS = new Map();
   const addWeakUser = (f, position = 0) => (WEAK_USERS.set(f, position), SPECIAL.add(f));
@@ -1266,7 +1304,7 @@ function bridge(roots, units, open) {
   const withBodies = (F, args) => (F === Response ? args.map(asBody) : F === Request ? args.map(withBody) : args);
   function call(f, self, ...args) {
     f = adapted.get(f) ?? f;
-    if (EVALUATORS.has(f)) lendGlobals(...args);
+    if (EVALUATORS.has(f)) return (lendGlobals(...args), sharingAdditions(args[0], () => Reflect.apply(f, self, args)));
     if (WEAK_USERS.has(f)) anchor(args[WEAK_USERS.get(f)]);
     if (f === markAsUncloneable && Object(args[0]) === args[0]) {
       uncloneables.add(args[0]);
@@ -2092,13 +2130,13 @@ function bridge(roots, units, open) {
       evaluate(scope, self, code, isSloppy, declares, outer, lexical) {
         lendGlobals(code);
         if (declares && typeof code === "string" && /\bvar\b|\bfunction[\s*/]+[^\s*(]/.test(code))
-          return evaluateDeclaring(scope, self, code, outer, lexical);
+          return sharingAdditions(code, () => evaluateDeclaring(scope, self, code, outer, lexical));
         evaluate ??= [
           `with (__scope) return function () { "use strict"; return eval(__code); }.apply(__self, __scope.arguments);`,
           `with (__scope) return eval(__code);`,
         ].map(body => new Function("__scope", "__self", "__code", body));
         if (isSloppy && typeof code === "string") keepVariables(scope, code);
-        return evaluate[+isSloppy].call(self, scope, self, code);
+        return sharingAdditions(code, () => evaluate[+isSloppy].call(self, scope, self, code));
       },
     });
   }
@@ -2145,6 +2183,7 @@ function bridge(roots, units, open) {
   /** By the variables of the blocks around the call, whose names no `var` can have. */
   let declarers;
   let lastCode, lastNames;
+  const STARTS_STRICT = /^(\s|\/\/.*\n|\/\*([^*]|\*(?!\/))*\*\/)*["']use strict["']/;
   /** What the text declares is a variable of one of those functions, and goes to the object above the scope. */
   function evaluateDeclaring(scope, self, code, outer, lexical) {
     if (code !== lastCode) ((lastNames = declarationsIn(code)), (lastCode = code));
@@ -2170,6 +2209,16 @@ function bridge(roots, units, open) {
         set: value => (passOn(name), (scope[name] = value)),
       });
     }
+    const declared = Object.getPrototypeOf(scope);
+    function share(name, accessor) {
+      Object.defineProperty(declared, name, accessor);
+      if (name in globalThis) declared.__hides = true;
+      if ((name in globalThis || !nested) && declared.__fixed.includes(`,${name},`))
+        warnOfUnseen(`the variable ${name} that eval has declared`);
+    }
+    // The text may call the functions around it, which use these.
+    const nested = code.includes("use strict") && STARTS_STRICT.test(code) ? "" : declared.__nested;
+    const early = [...names.keys()].filter(name => nested.includes(`,${name},`));
     const taken = [];
     for (const [name, isFunction] of names)
       if (around.includes(`,${name},`)) name in scope && taken.push(name);
@@ -2181,9 +2230,14 @@ function bridge(roots, units, open) {
         Object.getPrototypeOf(scope).__hides = delete scope[name];
         if (names.get(name) && name in scope) passOnAtUse(name);
       }
+      for (const name of early) {
+        const accessor = !(name in scope) && accessors.getOrInsertComputed(name, accessorOf);
+        if (accessor) (share(name, accessor), shared.push(name), Object.defineProperty(front, name, accessor));
+      }
       keepVariables(scope, code);
     }
-    if (!taken.length) begin();
+    const shared = [];
+    if (!taken.length && early.every(name => name in scope)) begin();
     else ((front.__keep = begin), (front.__code = "var __keep = __keep();" + code.replace(/^(#!|[ \t]*-->)/, "//")));
     const run = (declarers ??= new Map()).getOrInsertComputed(lexical, () => {
       const block = `${lexical && `let ${lexical};`} with (__scope) with (__self) return eval(__code);`;
@@ -2195,9 +2249,10 @@ function bridge(roots, units, open) {
       // Only these change the variables while it runs.
       if (accessors.size && /\b(eval|delete)\b/.test(code)) accessors.clear();
       for (const [name, isFunction] of names) {
+        if (shared.includes(name)) continue;
         const isNew = !known.includes(name) && !(name in scope);
         const accessor = (isNew || isFunction) && accessors.getOrInsertComputed(name, accessorOf);
-        if (accessor) isNew ? Object.defineProperty(Object.getPrototypeOf(scope), name, accessor) : passOn(name);
+        if (accessor) isNew ? share(name, accessor) : passOn(name);
       }
     }
   }

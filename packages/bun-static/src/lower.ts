@@ -2082,6 +2082,13 @@ export class Lowering {
     const method = this.optional(n, this.get(object, this.key(callee)));
     const [first, ...rest] = n.arguments;
     const ordinary = () => this.callMethod(name, method, object, this.args(n.arguments));
+    const mentions = !this.fn.prelude && !this.snapshot.parts && realm.__mentions;
+    if (mentions?.readers && name === "read" && !first && n.parent?.type === "AwaitExpression")
+      return this.if(
+        this.helper("isStepOfStream", method, object),
+        () => this.helper("stepInStream", method, object),
+        ordinary,
+      );
     const forwarded = name === "apply" && rest.length === 1 && this.lists.get(rest[0].v);
     if (name === "apply" && !forwarded && this.#appliesToHolder(n)) {
       const args = this.args(n.arguments);

@@ -89,6 +89,7 @@ const END_OF_STEPS = Symbol();
 class HostSteps extends ProtocolSteps {
   $$step() {
     const [source, next] = [this.$$hostList ?? this.$$iterator, this.$$next];
+    if (isStepOfForm(next) && $is(source, "host")) return stepInForm(this, source);
     if (!this.$$hostList || typeof next !== "number")
       return (this.$$last = engine("step", source, next, END_OF_STEPS)) !== END_OF_STEPS;
     this.$$next = next < source.length ? next + 1 : Infinity;

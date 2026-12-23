@@ -10,10 +10,10 @@ enum class Tag { Undefined, Null, False, True, Number, String, BigInt, Symbol, H
 enum { RETURN_OP, THROW_OP, CALL_OP = 8, NEW_OP, INSPECT_OP = 20, TICK_OP = 31, SETTLED_OP = 33 };
 enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 // The operations and the kinds of object that are handled here. engine.js has the others.
-enum class Word { Return, Throw, Inherit, List, Get, Set, Call, UsualObject, Object, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
-static constexpr ASCIILiteral WORDS[] = { "return"_s, "throw"_s, "inherit"_s, "list"_s, "get"_s, "set"_s, "call"_s, "usual object"_s, "object"_s, "error"_s, "usual array"_s, "array"_s, "function"_s, "method"_s, "shared"_s, "buffer"_s, "view"_s, "promise"_s, "proxy"_s };
+enum class Word { Return, Throw, Inherit, List, Get, Set, Call, Watch, Advance, UsualObject, Object, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
+static constexpr ASCIILiteral WORDS[] = { "return"_s, "throw"_s, "inherit"_s, "list"_s, "get"_s, "set"_s, "call"_s, "watch"_s, "advance"_s, "usual object"_s, "object"_s, "error"_s, "usual array"_s, "array"_s, "function"_s, "method"_s, "shared"_s, "buffer"_s, "view"_s, "promise"_s, "proxy"_s };
 // The arguments of `connect`.
-enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Relieve, Likeness, Reader, Option, IsOrdinary, Reclaim, GiveBack, Update, ExpectRealms, Identify, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, Serializers, Replacements, Adopt, NativeHooks, Count };
+enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Relieve, Likeness, Reader, Option, IsOrdinary, Reclaim, GiveBack, Update, ExpectRealms, Identify, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, Serializers, Replacements, Adopt, NativeHooks, Refuse, Reject, Count };
 // What a wrapper is taken to keep alive.
 constexpr u64 WRAPPER_BYTES = 1024;
 // In case it is far more, the engine also collects when the static heap has doubled and grown by this.
@@ -146,6 +146,9 @@ struct Bridge {
   u64 wanted_room { 0 };
   // See `guarded_reaction`.
   JSC::NativeExecutable* reactor { nullptr };
+  // See stepping.h.
+  JSObject *watchers[3] {}, *step_in_form { nullptr };
+  u64 form_entries { 0 }, most_form_entries { 0 };
   u64 round { 1 }, depth { 0 }, weight { 0 }, limit { 0 }, page_limit { next_page_limit() };
   Lock lock;
   // The strings and buffers whose bytes the engine uses.
@@ -1017,6 +1020,7 @@ OUTLINE JSValue guarded_reaction(JSValue receiver, JSValue on_value, JSValue on_
   auto* guard = JSC::JSFunctionWithFields::create(vm, BRIDGE.realm, BRIDGE.reactor);
   return guard->setField(vm, REACTION, on_value), guard->setField(vm, FALLBACK, on_error), guard;
 }
+static JSValue watch_promise(JSValue promise, JSValue follower, B is_gift), advance_stream(JSValue follower, JSValue next, JSValue source);
 static JSValue perform(Word word, B is_question) {
   P last = BRIDGE.outgoing.last().pointer;
   auto* realm = BRIDGE.realm;
@@ -1037,6 +1041,8 @@ static JSValue perform(Word word, B is_question) {
     return word == Word::Get ? get_member(o, key, values.at(2).isString() && (u64)last < HEAP ? P_R(last) : 0) : (JSValue(o).putInline(realm, key, values.at(3), slot), JSC::jsUndefined());
   }
   scope.release();
+  if (o && word == Word::Watch) return watch_promise(o, values.at(2), values.at(3).isTrue());
+  if (o && word == Word::Advance) return advance_stream(o, values.at(2), values.at(3));
   // It may be too long for the arguments of a call.
   if (JSC::ArgList items; word == Word::List) return JSC::ArgList(values).getSlice(1, items), JSC::constructArray(realm, (JSC::ArrayAllocationProfile*)nullptr, items);
   // It is the callee, the receiver of `call` or `apply`, or the first argument of Reflect.apply.
@@ -1389,6 +1395,12 @@ BINDING(give) {
   if (ARGUMENT(0).isObject()) JSC::gcProtect(BRIDGE.gift = JSC::asObject(ARGUMENT(0)));
   return ARGUMENT(0);
 }
+BINDING(watch) { return watch_promise(ARGUMENT(0), ARGUMENT(1), ARGUMENT(2).isTrue()); }
+BINDING(advance) { return advance_stream(ARGUMENT(0), ARGUMENT(1), ARGUMENT(2)); }
+// Takes the "next" of a form's iterators, and how many entries may cross as copies.
+BINDING(expectForms) { return JSC::gcProtect(BRIDGE.step_in_form = JSC::asObject(ARGUMENT(0))), BRIDGE.most_form_entries = ARGUMENT(1).asNumber(), JSC::jsUndefined(); }
+// Takes whether the form has ended.
+BINDING(copiesEntry) { return JSC::jsBoolean((BRIDGE.form_entries = ARGUMENT(0).isTrue() ? 0 : BRIDGE.form_entries + 1) <= BRIDGE.most_form_entries); }
 BINDING(idOf) { return ARGUMENT(0).isObject() ? static_id(JSC::asObject(ARGUMENT(0))) : JSC::jsUndefined(); }
 BINDING(handlerOf) { return (ARGUMENT(0).isObject() ? handler_of(JSC::asObject(ARGUMENT(0))) : nullptr) ?: JSC::jsUndefined(); }
 BINDING(newWrapper) { return new_wrapper(JSC::asObject(ARGUMENT(0)), ARGUMENT(1).asNumber()); }
@@ -1640,7 +1652,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(turns) X(finishJobs) X(isInTurn) X(isIdle) X(microtasks) X(overtake) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(watchReal) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorWrapper) X(anchorTied)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
   X(observe) X(watchObject) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
-  X(claimInput) X(lendInput) X(handleOfStream) X(continueStream)
+  X(claimInput) X(lendInput) X(handleOfStream) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry)
   X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(removeAbortAlgorithm) X(addTask)
   X(collectJointly) X(keepWrappers) X(markingWork) X(survivingSize) X(allowScripts) X(addedKeys)
 #undef X

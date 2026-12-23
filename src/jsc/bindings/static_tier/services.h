@@ -124,6 +124,7 @@ static B host_read_member(u64 id, P key) {
   if (i64 n = short_index(key); n >= 0) return host_read_element(id, n);
   if (!o || (u64)key >= HEAP) return false;
   if (JSC::isJSArray(o) && view_of(key) == "length"_s) return put_quietly(JSC::jsNumber(uncheckedDowncast<JSC::JSArray>(o)->length()));
+  if (o->structure() == BRIDGE.realm->typedArrayStructureConcurrently(JSC::TypeUint8, false) && view_of(key) == "byteLength"_s) return put_quietly(JSC::jsNumber(uncheckedDowncast<JSC::JSUint8Array>(o)->length()));
   return put_quietly(known_member(o, member_for(o, P_R(key)), key));
 }
 // The id of an inherited function that has one already, or 0. For a closed program.
@@ -295,5 +296,6 @@ static f64 host_atomically(u64 id, u64 at, u64 operation, f64 x, f64 y) {
 }
 
 #include "gifts.h"
+#include "stepping.h"
 #include "messages.h"
 #include "peeking.h"

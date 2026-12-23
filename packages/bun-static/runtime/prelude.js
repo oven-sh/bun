@@ -593,6 +593,7 @@ function iterate(source, refusal) {
     return new HostSteps(source);
   const method = source[Symbol.iterator];
   const iterator = typeof method === "function" ? $call(method, source) : throwNotIterable(source, refusal);
+  if (__mentions.forms && $is(iterator, "host")) return stepsOfHost(iterator);
   return iterator instanceof Steps ? iterator : new ProtocolSteps(iteratorResult(iterator));
 }
 const stepsFrom = iterator => (iterator instanceof Steps ? iterator : new ProtocolSteps(iteratorResult(iterator)));
@@ -3189,7 +3190,10 @@ const closeIfPossible = iterator => iterator.return?.();
 const newAsyncGenerator = () => new AsyncGenerator();
 function iterateAsync(source) {
   const method = source[Symbol.asyncIterator];
-  if (method != null) return iteratorResult($call(method, source));
+  if (method != null) {
+    const iterator = iteratorResult($call(method, source));
+    return $is(iterator, "host") ? stepsOfStream(iterator) : iterator;
+  }
   const other = source[Symbol.iterator];
   if (typeof other !== "function") throwTypeError("iterable should have an iterator symbol");
   const iterator = iteratorResult($call(other, source));

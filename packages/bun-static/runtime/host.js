@@ -361,6 +361,52 @@ function followInEngine(promise, handle, narrow, isGift) {
   const follower = sendFollower(handle, settled, isGift);
   return promise;
 }
+const isStepOfStream = (next, source) =>
+  $is(next, "host") && $is(source, "host") && $c_host_is_stream_step(idOf(next) | 0, idOf(source) | 0);
+/** For a call that is only awaited. Neither its promise nor its result gets a handle. See static_tier/stepping.h. */
+function stepInStream(next, source) {
+  "use shared";
+  const promise = newPromise();
+  const follower = newFollower((outcome, x) => {
+    retireFollower(follower);
+    if (!outcome) return settleNow(promise, false, x);
+    ($store(promise, "value", outcome === true ? x : { value: x, done: false }), settleNow(promise, true));
+  });
+  return (engine("advance", follower, hostOnly(next), hostOnly(source)), promise);
+}
+/** For "for await". */
+function stepsOfStream(iterator) {
+  "use shared";
+  "use rare";
+  const next = iterator.next;
+  if (!isStepOfStream(next, iterator)) return iterator;
+  return { next: () => stepInStream(hostOnly(next), iterator), return: x => iterator.return(x) };
+}
+/** As in static_tier/stepping.h. */
+const Stepped = { NOT: 0, ITEM: 1, RESULT: 2, ERROR: 3 };
+const isStepOfForm = next => __mentions.forms && $is(next, "host") && $c_host_is_form_step(idOf(next) | 0);
+/** Leaves the item itself in "$$last". */
+function stepInForm(steps, iterator) {
+  "use shared";
+  const outcome = $c_host_step_in_form(idOf(iterator) | 0);
+  const found = outcome === Stepped.NOT ? engine("call", hostOnly(steps.$$next), iterator) : takeRead();
+  if (outcome === Stepped.ERROR) throw found;
+  if (outcome === Stepped.ITEM) return ((steps.$$last = found), true);
+  return !found.done && ((steps.$$last = found.value), true);
+}
+class FormSteps extends ProtocolSteps {
+  $$step() {
+    return stepInForm(this, hostOnly(this.$$iterator));
+  }
+  $$current() {
+    return this.$$last;
+  }
+}
+function stepsOfHost(iterator) {
+  "use shared";
+  const next = iterator.next;
+  return isStepOfForm(next) ? new FormSteps(iterator, next) : new ProtocolSteps(iterator, next);
+}
 /** They may still have their wrappers. */
 const spareFollowers = [];
 function retireFollower(follower) {
@@ -368,11 +414,15 @@ function retireFollower(follower) {
   follower.$$onSettled = undefined;
   if (spareFollowers.length < 64) $push(spareFollowers, follower);
 }
-function sendFollower(handle, settled, isGift) {
+function newFollower(settled) {
   "use shared";
   const follower = spareFollowers.length ? $pop(spareFollowers) : $create(null);
+  return ((follower.$$onSettled = settled), follower);
+}
+function sendFollower(handle, settled, isGift) {
+  "use shared";
   // It stays until the engine has collected its wrapper, and the value may be large.
-  follower.$$onSettled = (isFulfilled, value) => ((follower.$$onSettled = undefined), settled(isFulfilled, value));
+  const follower = newFollower((isFulfilled, x) => ((follower.$$onSettled = undefined), settled(isFulfilled, x)));
   return (engine("watch", handle, follower, isGift), follower);
 }
 /** Where a function of the engine leads, past bound functions and the proxies of other realms. */
@@ -899,7 +949,7 @@ function serveObject(request, o, values) {
     case Op.NEW:
       return $is(object, "constructor") ? new object(...tail(values, 1)) : throwNoConstructor();
     case Op.SETTLED:
-      return void object.$$onSettled?.(!!name, value);
+      return void object.$$onSettled?.(name === 1 ? 1 : !!name, value);
     case Op.SOURCE:
       return typeof object === "function" ? object.$$source : badReceiver();
     case Op.JSON:

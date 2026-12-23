@@ -57,7 +57,7 @@ function newHandle(id, isFunction) {
 const idOf = handle => handle.$$id;
 const builtinAt = position => BUILTINS[position];
 /** A handle that has the private fields of its object, or what waits for that, has to live as long as that does. */
-const isPinned = handle => !!(handle.$$isPinned || handle.$$followers?.length);
+const isPinned = handle => !!(handle.$$isPinned || handle.$$waiter || handle.$$followers?.length);
 function preparePrivate(o, isPresent, isBrand) {
   if ($is(o, "host")) o.$$isPinned = true;
   if (isPresent)
@@ -74,7 +74,30 @@ function followerOf(handle) {
   const follower = newPromise();
   if ($c_host_read_result(handle.$$id | 0)) return (fulfill(follower, takeRead()), follower);
   $push(listOnly((handle.$$followers ??= $any([]))), follower);
-  return (engine("watch", handle), follower);
+  return (giveContext(), $c_host_watch(handle.$$id | 0) || engine("watch", handle), follower);
+}
+function stepInStream(next, source) {
+  "use shared";
+  if (!$is(source, "host") || source.$$waiter) return $call(next, source);
+  const promise = (source.$$waiter = newPromise());
+  try {
+    return (advanceInEngine(hostOnly(next), source), promise);
+  } catch (error) {
+    throw ((source.$$waiter = undefined), error);
+  }
+}
+function advanceInEngine(next, source) {
+  "use reserve";
+  const [method, id] = [next.$$id, source.$$id];
+  (giveContext(), $c_host_text("advance"), $c_host_number(Tag.HOST), $c_host_number(id));
+  ($c_host_number(Tag.HOST), $c_host_number(method), $c_host_number(Tag.HOST), $c_host_number(id));
+  awaitEngine();
+}
+function settleFollower(handle, outcome, value) {
+  const waiter = handle.$$waiter;
+  if (!waiter) return settleNow($shift(listOnly(handle.$$followers)), !!outcome, value);
+  handle.$$waiter = undefined;
+  settleNow(waiter, !!outcome, outcome === 1 ? { value, done: false } : value);
 }
 /** For `mirror` in engine.js. */
 function traceTables() {
@@ -452,7 +475,7 @@ function serveObject(request, o, values) {
       return construct(o, argumentsAmong(values), name);
     case Op.SETTLED:
       if (!$is(o, "host")) return void o.$$onSettled?.(!!name, value);
-      return settleNow($shift(listOnly(o.$$followers)), !!name, value);
+      return settleFollower(o, name, value);
     case Op.RENEW:
       return renewIfUnchanged(o, name, values);
     case Op.ANCHOR:

@@ -45,6 +45,7 @@
 #include <JavaScriptCore/JSWebAssemblyInstance.h>
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include <JavaScriptCore/IntlObjectInlines.h>
+#include <JavaScriptCore/IteratorOperations.h>
 #include <JavaScriptCore/JSGlobalObjectInlines.h>
 #include <JavaScriptCore/MicrotaskQueueInlines.h>
 #include <JavaScriptCore/NumberPrototype.h>

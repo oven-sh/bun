@@ -737,6 +737,8 @@ function bridge(roots, units, open) {
   };
   const isTooLong = x => typeof x === "string" && x.length >= 2 ** 19 && binding.isTooLong(x);
   const refuseLength = follower => request(Op.SETTLED, follower, false, new RangeError("Out of memory"));
+  const rejectFollower = (reason, follower) =>
+    isTooLong(reason) ? refuseLength(follower) : request(Op.SETTLED, follower, false, withStack(reason));
   const unsubscribed = [];
   function follow() {
     for (let deferred; (deferred = unsubscribed.shift());) {
@@ -1468,9 +1470,9 @@ function bridge(roots, units, open) {
       : binding.give(result);
   if (__givers)
     for (const C of [Response, Request, Blob, ReadableStream]) addGivers(C.prototype, "json", "bytes", "arrayBuffer");
-  /** Since the last end of a form. A copy takes more of the program's heap than a handle. */
-  let formEntries = 0;
-  const copiesEntry = step => (formEntries = step.done ? 0 : formEntries + 1) <= (open ? 2 ** 24 : 2 ** 23);
+  // A copy takes more of the program's heap than a handle.
+  if (stepInForm) binding.expectForms(stepInForm, open ? 2 ** 24 : 2 ** 23);
+  const copiesEntry = step => binding.copiesEntry(step.done);
   /** A copy of their first argument does as well. See static_tier/messages.h. */
   const portMethods = open?.postsMessages ? MessagePort.prototype : undefined;
   const postToPort = portMethods?.postMessage;
@@ -2046,15 +2048,8 @@ function bridge(roots, units, open) {
     detach: buffer => (isDetached(buffer) || transfer.call(buffer, 0), isDetached(buffer)),
     wasmMemory: address => binding.wasmMemory(address),
     enterWith: (storage, store) => storage.enterWith(store),
-    watch: (promise, follower = promise, isGift) =>
-      void promise.then(
-        value =>
-          isTooLong(value)
-            ? refuseLength(follower)
-            : request(Op.SETTLED, follower, true, isGift ? binding.give(value) : value),
-        reason =>
-          isTooLong(reason) ? refuseLength(follower) : request(Op.SETTLED, follower, false, withStack(reason)),
-      ),
+    watch: binding.watch,
+    advance: binding.advance,
     offered: id => binding.offered(id),
     nameOfViewWalker: (f, view) =>
       isTypedArray(view) &&
@@ -2755,7 +2750,7 @@ function bridge(roots, units, open) {
   // prettier-ignore
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow, pace,
     likenessOf, readerOf, optionOf, isOrdinary, reclaim, giveBack, handBack, expectRealms, identify, traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
-    SERIALIZERS, replacements, adopt, nativeHooks, open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
+    SERIALIZERS, replacements, adopt, nativeHooks, refuseLength, rejectFollower, open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
   if (open) binding.watchSources(copyIds, originals, times, decorations);
   if (open) binding.observe(observer);
   if (open && units.length) binding.expectCode(false);

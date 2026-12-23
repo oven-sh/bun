@@ -440,7 +440,7 @@ pub(crate) struct Loader<'l> {
     /// Loads JavaScript plugins.
     js_plugins: &'l Host<'l>,
     /// The configuration for the files in each directory.
-    by_directory: Guarded<FxHashMap<Vec<u8>, Found>>,
+    by_directory: Guarded<FxHashMap<Vec<u8>, Result<Arc<Loaded>, Box<Fatal>>>>,
     /// Keyed by the config file's path, which is empty for no file. Each file is read once, by the first thread that
     /// needs it.
     by_file: Guarded<FxHashMap<Vec<u8>, Arc<OnceLock<Found>>>>,
@@ -2611,7 +2611,7 @@ impl<'l> Loader<'l> {
         let reads_legacy = tool != Some(Flavor::Oxlint);
         for ancestor in paths::ancestors(directory) {
             if let Some(known) = self.by_directory.lock().get(ancestor) {
-                found = Some(known.clone());
+                found = Some(known.clone().map_err(|it| *it));
                 break;
             }
             uncached.push(ancestor);
@@ -2640,7 +2640,7 @@ impl<'l> Loader<'l> {
         let found = found.unwrap_or_else(|| self.load(b"", self.cwd()));
         let mut by_directory = self.by_directory.lock();
         for directory in uncached {
-            by_directory.insert(directory.to_vec(), found.clone());
+            by_directory.insert(directory.to_vec(), found.clone().map_err(Box::new));
         }
         found
     }

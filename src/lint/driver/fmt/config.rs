@@ -1116,7 +1116,7 @@ enum Lookup {
 pub(crate) struct Configs<'c> {
     options: Cow<'c, Options>,
     environment: &'c Environment<'c>,
-    by_directory: Guarded<FxHashMap<Vec<u8>, Found>>,
+    by_directory: Guarded<FxHashMap<Vec<u8>, Result<Arc<Scope>, Box<Fatal>>>>,
     /// `[[fmt.overrides]]`. Globs are relative to `bunfig_base_directory`.
     overrides: Vec<Override>,
     /// [`Options::bunfig_base_directory`]
@@ -1732,7 +1732,7 @@ impl<'c> Configs<'c> {
         for ancestor in paths::ancestors(directory) {
             match self.by_directory.lock().get(ancestor) {
                 Some(known) => {
-                    above = Some(known.clone());
+                    above = Some(known.clone().map_err(|it| *it));
                     break;
                 }
                 None => missing.push(ancestor),
@@ -1754,7 +1754,7 @@ impl<'c> Configs<'c> {
             };
             self.by_directory
                 .lock()
-                .insert(directory.to_vec(), found.clone());
+                .insert(directory.to_vec(), found.clone().map_err(Box::new));
             above = Some(found);
         }
         above.unwrap_or_else(|| Err(Fatal::Fmt(b"The path of a directory is empty.".to_vec())))
@@ -1774,7 +1774,7 @@ impl<'c> Configs<'c> {
         let found = self.scope(directory, entries, Some(above), await_turn);
         self.by_directory
             .lock()
-            .insert(directory.to_vec(), found.clone());
+            .insert(directory.to_vec(), found.clone().map_err(Box::new));
         found
     }
 

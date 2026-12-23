@@ -28,6 +28,8 @@ static int64_t crowd;
 static struct {
     int fd;
     MonotonicTime since, heardAt;
+    // What it has sent without an answer.
+    uint64_t bytes;
 } leader;
 static bool hasRefused, hasAdmitted;
 // Each event earns 1 KB, and each new high of this process's memory is paid for. While some is left, clients are not what fills it.
@@ -62,12 +64,17 @@ NEVER_INLINE static bool isExempt(int fd, bool isListener)
     auto now = MonotonicTime::now();
     if (now > narrowUntil)
         return narrowUntil = {}, true;
-    // If a request of that size fits for each of them, they need not take turns.
-    if (value < 32 << 10 || std::cmp_less(Network::unansweredBytes(fd, value), threshold / 8 / crowd))
+    if (value < 32 << 10)
         return true;
-    if (fd != leader.fd && (now > leader.heardAt + 2_ms || now > leader.since + 100_ms))
-        leader = { fd, now, now };
-    return fd == leader.fd && (leader.heardAt = now, true);
+    // If a request of that size fits for each of them, they need not take turns.
+    uint64_t bytes = Network::unansweredBytes(fd, value);
+    if (std::cmp_less(bytes, threshold / 8 / crowd))
+        return true;
+    // The one that has got furthest is likely to end first, unless it is a stream. It may only have been slow for a moment.
+    bool isAhead = bytes > leader.bytes && std::cmp_less(bytes, tightest().reserve);
+    if (fd != leader.fd && (isAhead || now > leader.heardAt + 2_ms || now > leader.since + 100_ms))
+        leader = { fd, now, now, bytes };
+    return fd == leader.fd && (leader.heardAt = now, leader.bytes = bytes, true);
 }
 NEVER_INLINE static void noteRefusal(int fd, bool isListener)
 {
@@ -136,9 +143,11 @@ NEVER_INLINE static void reviewPause()
             threshold = level.left < veryLast ? 0 : std::min(lower, veryLast);
         }
     }
-    // Garbage alone is no reason to take turns.
+    // Garbage alone is no reason to take turns, but only to go on with that for large uploads.
+    if (!isNew || (narrowUntil && leader.bytes > 1 << 20))
+        narrowUntil = now + 1_s, leader.since = leader.heardAt = now;
     if (!isNew) {
-        narrowUntil = now + 1_s, leader.since = leader.heardAt = now, crowd = std::max<int64_t>(lastPause.clients + lastPause.callers, 1);
+        crowd = std::max<int64_t>(lastPause.clients + lastPause.callers, 1);
         int64_t least = std::min(2 * lastResort(level) + (crowd << 20), std::max<int64_t>(level.reserve / 4, 64 << 20));
         ceiling = std::max({ before / 4 * 3, 2 * (before - lastPause.deepest), least }), ceilingEnds = us_internal_coarse_ms() + 60000;
     }

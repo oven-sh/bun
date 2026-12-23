@@ -115,6 +115,17 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
         expect(new Set(await times(150, () => server.ask("/upload", body)))).toEqual(new Set(["6000000"]));
         expect(await server.finish(300)).toBe("");
       }, 60_000);
+      test("returns to the upload that has got furthest if its client stalls", async () => {
+        using server = await start(kind, 300);
+        using _stalls = setInterval(() => Bun.sleepSync(20), 1);
+        const body = Buffer.alloc(8e6);
+        async function upload() {
+          const socket = await server.begin("/upload", body);
+          return socket.destroyed ? "reset" : (socket.write("."), String(await once(socket, "data")));
+        }
+        for (const answer of await times(100, upload)) expect(answer).toEndWith("8000001");
+        expect(await server.finish(300)).toBe("");
+      }, 60_000);
       test("resets clients if nothing else helps", async () => {
         using server = await start(kind, 400);
         const body = Buffer.alloc(12e6);

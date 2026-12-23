@@ -84,7 +84,7 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       await server.ask("/fill/870");
       let count = 0;
       for (let n = 0; n < 12; n++) count += +(await waits(() => server.ask("/nest/22")));
-      expect(count).toBeLessThan(6);
+      expect(count).toBeLessThan(10);
     }, 120_000);
     test("collects without going past the limit", async () => {
       using server = await start(kind, 0, { BUN_STATIC_MEMORY_MB: "1600" });

@@ -17,6 +17,8 @@ const BUILDS: [name: string, flags: string[], profiles?: boolean][] = [
   ["long-loop.js", PARTS],
   ["late-handler.js", PARTS],
   ["big-views.js", PARTS],
+  ["compared-methods.js", PARTS],
+  ["compared-methods.js", ["--without", "parts"]],
   ["modules/main.js", [...PARTS, "--without", "linker"]],
   ["modules/main.js", ["--sealed", "--without", "linker"]],
 ];

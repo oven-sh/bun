@@ -1,5 +1,6 @@
 // What the prelude would ask of the engine comes here first. Undefined lets the request go on.
 
+const { hasOwnProperty, toString, valueOf } = Object.prototype;
 const isCount = x => typeof x === "number" && x >>> 0 === x;
 const isOwnBuffer = x => !$prelude.isHost(x) && x instanceof Uint8Array && ArrayBuffer.isView(x);
 /** It may be the original of a static one, which only the engine can tell. */
@@ -123,7 +124,7 @@ const READS_ONLY =
 /** Elements that were defined one by one are out of line. If they cannot change, a copy is as good. The result is in a list. */
 function onFrozenArray(f, self, ...args) {
   const match = f === Array.prototype[f.name] && READS_ONLY.exec(f.name);
-  if (!match || $prelude.isHost(self) || $prelude.partsOfProxy(self) || !Object.isFrozen(self)) return;
+  if (!match || $prelude.partsOfProxy(self) || !Object.isFrozen(self)) return;
   if (Object.getPrototypeOf(self) !== Array.prototype || Reflect.ownKeys(self).length !== self.length + 1) return;
   const [copy, [callback]] = [[], args];
   for (let n = 0; n < self.length; n++)
@@ -238,7 +239,9 @@ function refuse(error) {
 module.exports = {
   call(operands) {
     const [f, self, a, b, c, d] = $prelude.elementsOf(operands);
-    const onCopy = Array.isArray(self) && onFrozenArray(...operands);
+    const isOnHandle = $prelude.isHost(self);
+    if (isOnHandle && (f === hasOwnProperty || f === toString || f === valueOf)) return operands;
+    const onCopy = !isOnHandle && Array.isArray(self) && onFrozenArray(...operands);
     if (onCopy) return onCopy[0];
     if (f === structuredClone)
       return ((operands.length > 2 && require("./cloning").cloneWithOptions(a, b, operands.length > 3)) || [

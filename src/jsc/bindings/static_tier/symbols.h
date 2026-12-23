@@ -64,7 +64,10 @@ RARE B note_used_symbols(SymbolSet& is_used, P frame, B (*is_searched)(Address),
       if (Page& page = state.pages[n]; page_state[n] == USED && is_searched && page.size) {
         if (skip(PAGE_START(n), PAGE_START(n + 1)) == PAGE_START(n + 1)) continue;
         for (P cell = PAGE_START(n); cell < PAGE_START(n) + page.carved; cell += page.size) if (is_searched(P_R(cell))) scan(cell, cell + page.size);
-      } else if (page_state[n] == USED && of_text == (has_much_text && TAG(PAGE_START(state.pages[n].size ? n : state.pages[n].head)) == STRING_TAG)) scan(PAGE_START(n), PAGE_START(n + 1));
+      } else if (page_state[n] == USED && of_text == (has_much_text && TAG(PAGE_START(state.pages[n].size ? n : state.pages[n].head)) == STRING_TAG)) {
+        // A V may lie across two pages of a cell.
+        scan(PAGE_START(n), PAGE_START(n + 1) + 4 * (has_upper && !page.size && n + 1 < page.head + state.pages[page.head].count));
+      }
   };
   if (scan_heap(false); has_much_text) {
     // Without the pages that start with a string, it may already be clear that there is little to free. The next search can then wait.

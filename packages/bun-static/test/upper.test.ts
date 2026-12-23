@@ -284,6 +284,24 @@ describe.skipIf(!hasTier || isASAN)("the upper heap", () => {
     600_000,
   );
 
+  test.concurrent(
+    "keeps a symbol whose address lies across two pages",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {
+        "main.js": `
+          const table = {}, count = 20000 * process.argv.length;
+          for (let n = 0; n < count; n++) table[n * 3] = Symbol("s" + n);
+          let last, wrong = 0;
+          for (let n = 0; n < 3e6; n++) last = Symbol("other");
+          for (let n = 0; n < count; n++) if (table[n * 3].description !== "s" + n) wrong++;
+          console.log(wrong, last.description);`,
+      });
+      await build(cwd, "main.js", "parts", { BUN_STATIC_UPPER_HEAP: "always", BUN_STATIC_ACT_LARGE: "1" });
+      expect(await run(cwd, ["./main"])).toBe("0 other");
+    },
+    600_000,
+  );
+
   test.concurrent.each(MODES)(
     "may begin at any point, without %s",
     async without => {

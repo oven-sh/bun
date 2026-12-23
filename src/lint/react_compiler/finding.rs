@@ -66,7 +66,7 @@ fn fill_ins<'t>(template: &str, text: &'t str) -> Option<[&'t str; 3]> {
 }
 
 /// The compiler has only text for a failure. `from` tells which one it is, and `Display` gives the same text back.
-/// `own` has what this crate says itself.
+/// `own` has what this crate says itself. A variant's fields are in the order of the holes.
 ///
 /// test/internal/source-lints/react-compiler-texts.test.ts looks for each literal in the compiler, so a text that the
 /// compiler puts together is split where it does that.
@@ -83,6 +83,7 @@ macro_rules! texts {
             $($known $({ $($hole: String),+ })?,)*
             $($own $({ $($field: String),+ })?,)*
             /// Anything else that the compiler says.
+            #[cfg_attr(mordant, allow(stringly_error))] // It's only printed.
             Upstream(String),
         }
 

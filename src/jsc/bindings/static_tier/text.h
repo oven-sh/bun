@@ -1327,7 +1327,7 @@ static i64 match_point(const i32* run, P s, i64 at) {
   if (is_pair(s, at)) c = (c - 0xd7c0) << 10 | (str_code(s, ++at) & 1023);
   return in_set(run, c) ? at + 1 : -1;
 }
-RARE B is_newer_letter(u32 c) { return c == 0xa7dd || c == 0xa7e2 || c - 0xab6c < 2 || c - 0x1df40 < 64; }
+RARE B is_newer_letter(u32 c) { return c == 0xa7dd || c == 0xa7e2 || c - 0xab6c < 2 || c - 0x1df00 < 256; }
 // Of two cases of a letter that ICU knows. Patterns go by the tables of Yarr, which are from Unicode 17.
 INLINE B is_newer_pair(u32 a, u32 b) { return UNLIKELY((a | b) & 0x8000) && is_newer_letter(std::max(a, b)); }
 // The low bit of `group` ignores case.

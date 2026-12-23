@@ -919,6 +919,7 @@ async function link(
   const { origins, names } = await linkModules({
     entry,
     script: options.script,
+    runsDisk: !!options.allowCodeFromDisk,
     readsDisk: !!options.allowCodeFromDisk || !!options.otherEntries?.length,
     reveal: (path, text) => revealer.reveal(path, text, !path.includes("/node_modules/")),
     async embed(path) {

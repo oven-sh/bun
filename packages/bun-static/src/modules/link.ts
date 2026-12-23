@@ -125,6 +125,7 @@ function featuresOf(graph: Graph) {
     LOOKS_AT_REQUIRE: handsOn && graph.spells(/\b(cache|extensions|main|paths)\b/),
     REFLECTS: graph.spells(REFLECTS) && own.some(file => REFLECTS.test(file.text) && passesNamespace(file)),
     READS_DISK: graph.host.readsDisk || graph.hasPlugins,
+    RUNS_DISK: graph.host.runsDisk,
     PLUGINS: graph.hasPlugins,
     DEFERS: graph.files.some(
       file => file.requests.some(r => r.isDeferred) || file.computedImports.some(n => file.defers(n)),

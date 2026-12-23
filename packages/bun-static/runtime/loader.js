@@ -948,15 +948,19 @@ var __hooksOfEngine = new Map();
 var __modulesOfEngine = new WeakSet();
 /** The engine loads the files of the disk, so its rules say which of them a hook gets, and its cache has them all. */
 function __shareHooks() {
-  for (const [extension, hook] of Object.entries(__Module._extensions)) {
-    if (hook === __usualHooks.get(extension) || __hooksOfEngine.has(extension)) continue;
-    const hooks = __module("module")._extensions;
-    __hooksOfEngine.set(extension, hooks[extension]);
-    hooks[extension] = (module, path) => {
-      __modulesOfEngine.add(module);
-      (__Module._extensions[extension] ?? __usualHooks.get(".js"))(module, path);
-    };
-  }
+  for (const [extension, hook] of Object.entries(__Module._extensions))
+    if (hook !== __usualHooks.get(extension)) __shareHook(extension);
+  // With one of the usual hooks replaced, the engine asks for those of all extensions.
+  if (RUNS_DISK && __hooksOfEngine.size) __shareHook(".cts");
+}
+function __shareHook(extension) {
+  if (__hooksOfEngine.has(extension)) return;
+  const hooks = __module("module")._extensions;
+  __hooksOfEngine.set(extension, hooks[extension]);
+  hooks[extension] = (module, path) => {
+    __modulesOfEngine.add(module);
+    (__Module._extensions[extension] ?? __usualHooks.get(".js"))(module, path);
+  };
 }
 function __installHooks(keys) {
   const real = () => __module("module");

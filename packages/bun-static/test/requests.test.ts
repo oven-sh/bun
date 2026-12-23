@@ -290,6 +290,7 @@ test.concurrent.skipIf(!hasTier)("the program's hooks get the files of the disk"
       require("./own.js");
       const usual = require.extensions[".js"];
       require.extensions[".conf"] = (module, path) => void (module.exports = require("fs").readFileSync(path, "utf8"));
+      console.log(attempt(() => require(hidden(process.cwd() + "/disk/a.conf"))));
       require.extensions[".js"] = (module, path) => {
         const compile = module._compile;
         module._compile = (text, name) => compile.call(module, text.replace("41", "42"), name);

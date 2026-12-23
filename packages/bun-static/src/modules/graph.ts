@@ -27,6 +27,8 @@ export interface Host {
   /** What `Bun.main` is at run time. */
   script: string;
   readsDisk: boolean;
+  /** `--allow-code-from-disk` */
+  runsDisk: boolean;
   /** Edits the paths of workers and data, and what a package computes. */
   reveal(path: string, text: string): string;
   /** Embeds a file, and gives its path at run time. */

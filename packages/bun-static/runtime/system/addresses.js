@@ -82,6 +82,7 @@ class BlockList {
     for (const { name, args } of this.#rules) real[name](...args);
     // The engine's modules have to call the method of an heir, or one that the program stores later.
     return Object.defineProperty(real, "check", {
+      __proto__: null,
       value: (...args) => this.check(...args),
       writable: true,
       configurable: true,

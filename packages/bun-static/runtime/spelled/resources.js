@@ -16,8 +16,8 @@ function bind(f, self) {
     return resource.runInAsyncScope(f, self === undefined ? this : self, ...args);
   };
   return Object.defineProperties(bound, {
-    length: { value: f.length },
-    name: { value: self === undefined ? "bound" : "bound runInAsyncScope" },
+    length: { __proto__: null, value: f.length },
+    name: { __proto__: null, value: self === undefined ? "bound" : "bound runInAsyncScope" },
   });
 }
 if (__open) {

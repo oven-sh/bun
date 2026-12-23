@@ -169,6 +169,7 @@ $provide("node:os.cpus", () => {
         require("./processors").readProcessors() ??
         $prelude.parseJSON($prelude.stringify($leaveToEngine("node:os.cpus"))))[n];
     const member = key => ({
+      __proto__: null,
       get: () => toJSON()[key],
       set: x => void (toJSON()[key] = x),
       enumerable: true,

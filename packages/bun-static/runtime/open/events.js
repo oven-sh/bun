@@ -74,7 +74,7 @@ function adoptReal(real, o, usual) {
   linkReal(o, real);
   const prototype = $prototypeOf(o);
   if (!isBuiltin(prototype) && prototype !== usual) Object.setPrototypeOf(real, prototype);
-  for (const key of ownKeys(o)) Reflect.defineProperty(real, key, describe(o, key));
+  for (const key of ownKeys(o)) Reflect.defineProperty(real, key, { __proto__: null, ...describe(o, key) });
   return real;
 }
 const isStaticTarget = o => $is(o, "object") && $hasOwn(o, "$$listeners") && !o.$$real;

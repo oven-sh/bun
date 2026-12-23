@@ -157,10 +157,10 @@ const dateOf = time => (time === undefined ? time : new Date(time));
 /** Makes a state a view of a Cookie of the engine. */
 function follow(state, real) {
   for (const key of ["name", "value", ...ATTRIBUTES])
-    Object.defineProperty(state, key, { get: () => real[key], set: x => (real[key] = x) });
+    Object.defineProperty(state, key, { __proto__: null, get: () => real[key], set: x => (real[key] = x) });
   return Object.defineProperties(state, {
-    expires: { get: () => real.expires?.getTime(), set: time => (real.expires = dateOf(time)) },
-    serialize: { value: () => real.serialize() },
+    expires: { __proto__: null, get: () => real.expires?.getTime(), set: time => (real.expires = dateOf(time)) },
+    serialize: { __proto__: null, value: () => real.serialize() },
   });
 }
 function makeRealCookie() {

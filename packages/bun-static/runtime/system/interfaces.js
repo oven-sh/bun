@@ -92,12 +92,19 @@ const hasInstance = Function.prototype[Symbol.hasInstance];
 function withOwnProperties(real, o) {
   for (const key of Reflect.ownKeys(o)) {
     const { enumerable } = Object.getOwnPropertyDescriptor(o, key);
-    Reflect.defineProperty(real, key, { get: () => o[key], set: x => (o[key] = x), enumerable, configurable: true });
+    Reflect.defineProperty(real, key, {
+      __proto__: null,
+      get: () => o[key],
+      set: x => (o[key] = x),
+      enumerable,
+      configurable: true,
+    });
   }
   return real;
 }
 const tag = (o, value) => Object.defineProperty(o, Symbol.toStringTag, { value, configurable: true });
-const hide = (o, key, value) => Object.defineProperty(o, key, { value, writable: true, configurable: true });
+const hide = (o, key, value) =>
+  Object.defineProperty(o, key, { __proto__: null, value, writable: true, configurable: true });
 
 const prototypes = { __proto__: null };
 function codedError(C, code, message) {

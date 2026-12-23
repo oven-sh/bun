@@ -141,7 +141,7 @@ class FormData {
       return [name, all.length > 1 ? all : all[0]];
     };
     const out = Object.fromEntries(Array.from(positionsIn(list), valueOf));
-    return Object.defineProperty(out, Symbol.toStringTag, { value: "FormData", configurable: true });
+    return Object.defineProperty(out, Symbol.toStringTag, { __proto__: null, value: "FormData", configurable: true });
   }
   get length() {
     return this.#list.length / 2;

@@ -120,7 +120,7 @@ function nativeClass(C, isOurs, holder, areMethodsEnumerable) {
   const readInEngine = (key, o) => $prelude.engine("reflect", "get", holder(), key, o);
   for (const key of Object.getOwnPropertyNames(prototype)) {
     if (key === "constructor") continue;
-    const { value, get } = Object.getOwnPropertyDescriptor(prototype, key);
+    const { value, get } = { __proto__: null, ...Object.getOwnPropertyDescriptor(prototype, key) };
     const { [key]: member } = {
       [key](...args) {
         const result = isOurs(this) ? (get ?? value).apply(this, args) : undefined;

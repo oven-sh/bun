@@ -273,7 +273,7 @@ function send(args, session) {
   return (session ? $prelude.engine("get", session, "fetch") : $prelude.original("fetch"))(...args);
 }
 const fetcher = (name, session) =>
-  Object.defineProperty({ [name]: (...args) => send(args, session) }[name], "length", { value: 1 });
+  Object.defineProperty({ [name]: (...args) => send(args, session) }[name], "length", { __proto__: null, value: 1 });
 const fetch = fetcher("fetch");
 const { preconnect } = {
   preconnect(given) {

@@ -280,7 +280,7 @@ hooks.rejected = (reason, promise) => {
 const unlisted = (o, key, value) =>
   value === undefined
     ? o
-    : Object.defineProperty(o, key, { value, writable: true, configurable: true, enumerable: false });
+    : Object.defineProperty(o, key, { __proto__: null, value, writable: true, configurable: true, enumerable: false });
 $provide("process.emitWarning", function emitWarning(warning, ...rest) {
   let [type = "Warning", code] = rest;
   let detail;

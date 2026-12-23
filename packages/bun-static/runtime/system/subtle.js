@@ -46,7 +46,7 @@ const MESSAGES = {
 /** Unlike one that a program makes, it has a stack. That is empty if it comes from a thread. */
 function fail(message, name) {
   const error = new DOMException(message, name);
-  throw Object.defineProperty(error, "stack", { value: "", writable: true, configurable: true });
+  throw Object.defineProperty(error, "stack", { __proto__: null, value: "", writable: true, configurable: true });
 }
 /** Throws a result of StaticWebCrypto.cpp that is a failure. */
 function checked(result) {

@@ -691,7 +691,7 @@ Known bugs:
 - In a closed program, the methods of arrays may take what only may be a typed array for an array. `yield*` of a finished generator gives its result again.
   Shortening a sealed array over holes throws, as does deleting or defining the `length` of a typed array. Shortening `arguments` drops its elements. `reverse` moves the holes of a sealed array. `from` of a typed array calls its function while it still iterates. Methods of an array that is billions long may throw, not throw, or try each position.
 - A built-in may see or miss what a conversion, getter, trap or comparator does to its subject meanwhile. Awaiting a thenable that gives a promise takes one job more than in Bun. An heir of a date, a buffer or a `DataView` may pass for one. `slice` of a typed array of BigInts may ignore its own `constructor`.
-  `structuredClone` may run a getter twice, and takes a built-in with a plain prototype for a plain object. A pattern with such a prototype may seem to lack `lastIndex`, and an assignment may give it a second one. The system library sees built-ins that the program has replaced. `__defineGetter__` sees the fields of a descriptor in `Object.prototype`.
+  `structuredClone` may run a getter twice, and takes a built-in with a plain prototype for a plain object. A pattern with such a prototype may seem to lack `lastIndex`, and an assignment may give it a second one. The system library sees built-ins that the program has replaced.
   [test/fuzzers/builtins/known.ts](test/fuzzers/builtins/known.ts) has the other corners in which built-ins differ.
 - `test/test262.ts` lists the tests that give a wrong answer.
 - A closed program ignores a store to a constructor's `prototype` under a key in a variable that the build does not know.

@@ -139,8 +139,8 @@ function onFrozenArray(f, self, ...args) {
 function construct(C, a, b, c) {
   if (C === SuppressedError)
     return Object.defineProperties(Object.setPrototypeOf(new Error(c), C.prototype), {
-      error: { value: a, writable: true, configurable: true },
-      suppressed: { value: b, writable: true, configurable: true },
+      error: { __proto__: null, value: a, writable: true, configurable: true },
+      suppressed: { __proto__: null, value: b, writable: true, configurable: true },
     });
   if (C === TextDecoder) return $optional("./decoders")?.newDecoder(a, b);
   if (C === Intl.Segmenter) return require("./intl").newSegmenter(a, b);

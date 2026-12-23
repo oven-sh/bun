@@ -37,6 +37,12 @@ for (const flags of ["--without parts --check", "--without inference"])
     async () => void (await agrees(pathOf("descriptors.js"), flags.split(" "))),
     600_000,
   );
+for (const flags of ["--without parts", "--without inference"])
+  test.concurrent.skipIf(!hasTier)(
+    `the library ignores those fields with ${flags}`,
+    async () => void (await agrees(pathOf("library-descriptors.js"), flags.split(" "))),
+    600_000,
+  );
 test.concurrent.skipIf(!hasTier)(
   "what was right as a closed program stays closed",
   async () => {

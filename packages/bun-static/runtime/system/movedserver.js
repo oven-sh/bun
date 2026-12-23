@@ -22,7 +22,7 @@ function publishToBoth(listener, socket) {
       const size = Reflect.apply(method, this, arguments);
       return (topic && require("./peers").publish(listener, topic, [message, compresses === true])) || size;
     }
-    Object.defineProperty(socket, name, { value, writable: true, configurable: true });
+    Object.defineProperty(socket, name, { __proto__: null, value, writable: true, configurable: true });
   }
 }
 function convertedWebSocket(listener, given) {

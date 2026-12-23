@@ -230,10 +230,10 @@ settings (`inspect`), a global that the program assigns by name (`Date.now = f`)
 It does not see other changes, such as one to a prototype, nor an asynchronous context.
 
 Code that reads a variable before its declaration may see its value already, which breaks the rule as well. So may code that, around a cycle, reads one
-before the first statement of its module, if the cycles have more than 512 variables. A later assignment is not seen early otherwise, so `let log; start(); log = new Logger()` is fine.
+before the first statement of its module, if the program is above 1 MB and its cycles have more than 512 variables. A later assignment is not seen early otherwise, so `let log; start(); log = new Logger()` is fine.
 
-The build guards against callbacks and cycles for as long as that adds little to the start. Beyond that it warns, and `--keep` lists the places in `risks.txt`.
-`--with caution` guards against all that it finds.
+The build guards against callbacks and cycles, in a program above 1 MB for as long as that adds little to the start. Beyond that it warns, and `--keep` lists the places in `risks.txt`.
+`--with caution` guards against all that it finds, and `--without caution` drops the warning.
 
 A few differences give no error in any build:
 

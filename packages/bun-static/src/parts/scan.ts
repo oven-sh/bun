@@ -65,7 +65,7 @@ export const HELPERS: [RegExp, RegExp][] = [
 const [ESM, COMMON_JS, EXPORT] = HELPERS.keys();
 const TOP_LEVEL_AWAIT = ["beginTopLevel", "endTopLevel", "rejectModule", "runParts"];
 /** The values of the prelude that it may find a use of, besides BigInts. */
-export const FOUND_VALUES = [...TOP_LEVEL_AWAIT, "ownStack", "importMeta", "__evalIn"];
+export const FOUND_VALUES = [...TOP_LEVEL_AWAIT, "ownStack", "hasRealStack", "importMeta", "__evalIn"];
 /** As bundle.ts writes one. */
 const IMPORT = /^(?:\(m=>\(\{\.\.\.m,default:m\}\)\)\()?__module\("([^"]+)"\)\)?(?:\.([\w$]+))?$/;
 
@@ -203,6 +203,9 @@ export function scan(source: string, from: number, to: number, impostors: string
         if (n.argument.bigint) values.add(`${-n.argument.value}n`);
         if (n.operator === "delete" && (n.argument.expression ?? n.argument).property?.name === "stack")
           values.add("ownStack");
+        break;
+      case "BinaryExpression":
+        if (n.operator === "in" && n.left.value === "stack") values.add("hasRealStack");
         break;
       case "ThisExpression":
         return void (usesThis = true);

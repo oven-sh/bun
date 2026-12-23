@@ -882,10 +882,10 @@ export class Emitter {
       const [isTooLong, refuse] = [gt(count, RUNTIME.MAX_ARGUMENTS), this.#throw(call("stack_overflow", []))];
       // Other callers stay small enough to be inlined, unless a recursion may go on until one of them throws.
       this.#probesDepth ??=
-        this.plan.inference.snapshot.text.own.has("instanceof RangeError") &&
         this.plan.recursions
           .values()
-          .some(({ instance }) => !instance.fn.prelude && instance.blocks.some(b => b.handler));
+          .some(({ instance }) => !instance.fn.prelude && instance.blocks.some(b => b.handler)) &&
+        this.plan.inference.snapshot.text.own.has("instanceof RangeError");
       if (!i.dynamic && !this.plan.recursions.has(i) && !this.#probesDepth) return when(unlikely(isTooLong), refuse);
       // As in lacks_room_for, with both sides times 128.
       const used = sub(load(state("stack_top")), slot("top", 4));

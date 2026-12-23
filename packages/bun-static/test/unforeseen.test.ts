@@ -402,9 +402,10 @@ group("declarations that the build evaluates", () => {
     }),
   );
   const names = Array.from({ length: 600 }, (_, n) => "v" + n);
+  const padding = `globalThis.text = "${Buffer.alloc(2 ** 21, "word ")}";`;
   const largeCycle = lazy({
     "a.mjs": `import "./b.mjs"; ${names.map(name => `export var ${name} = [1, 2].length;`).join("")} console.log(${names.join("+")});`,
-    "b.mjs": `import { v0 } from "./a.mjs"; console.log(v0);`,
+    "b.mjs": `import { v0 } from "./a.mjs"; console.log(v0); ${padding}`,
   });
   agrees("a large cycle", [[...PREBUILT, "--with", "caution"]], largeCycle);
   test("a large cycle is reported", async () => {
@@ -415,7 +416,7 @@ group("declarations that the build evaluates", () => {
     [PREBUILT],
     lazy({
       "start.mjs": `import("./load.mjs").then(({ load }) => (load(), import("./a.mjs")));
-    globalThis.text = "${Buffer.alloc(2 ** 21, "word ")}";`,
+    ${padding}`,
       "a.mjs": `import { store } from "./store.mjs";
     export const color = store.settings().get("color");
     export const copy = structuredClone(1);

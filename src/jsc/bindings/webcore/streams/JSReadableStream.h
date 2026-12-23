@@ -70,6 +70,8 @@ public:
     bool m_nativeTextMode : 1 { false };
     // Bun: a body that comes from the static tier, or a clone of one.
     bool m_isStaticBody : 1 { false };
+    // Bun: a file stream that the static tier shares or has passed on. Its source is told of locks and waiting reads.
+    bool m_isStaticInput : 1 { false };
     // Rust's `BodyFacts` for the bytes of a Request or Response body. tee() copies them to both branches.
     uint8_t m_bodyFacts { 0 };
 

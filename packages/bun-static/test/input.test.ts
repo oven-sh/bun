@@ -138,6 +138,19 @@ describe.skipIf(!hasTier)("stdin", () => {
         /^(true\n|false\n)?\w+ "line 1\\n"\n(end\n|other \n){2}$/,
       );
   });
+  test.concurrent("the process waits for the read of a later reader in the engine", async () => {
+    for (const kind of STREAMS)
+      for (const steps of [
+        "lock release",
+        "lock cross release",
+        "cross lock release",
+        "lock release lock cross release",
+      ])
+        await expectOutput(kind, `${steps} engineRead feedLater`, /engineRead "line 1\\n"\n$/);
+  });
+  test.concurrent("the process does not wait for a later lock in the engine, nor after unref()", () =>
+    compare(STREAMS, "lock release engineLock", "lock release unref engineRead", "lock release engineRead unref"),
+  );
   test.concurrent("reading ahead takes nothing from another stream", async () => {
     for (const readers of ["ref other", "other ref"])
       await expectOutput("pipe", `${readers} wait feed wait end`, /^Uint8Array "line 1\\n"\nother \n$/);

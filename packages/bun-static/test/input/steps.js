@@ -113,6 +113,7 @@ const steps = {
   task: () => Bun.file("/").stat(),
   readSync: () => log(readSync(0, Buffer.alloc(100))),
   engine: () => inEngine(""),
+  engineLock: () => inEngine("Bun.stdin.stream().getReader()"),
   cross: () => inEngine("log(Bun.stdin.stream().locked)"),
   engineListen: () => inEngine("process.stdin.on('data', chunk => log('there', shown(chunk)))"),
   same() {

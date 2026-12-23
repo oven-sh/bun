@@ -44,30 +44,46 @@ pub type SslCtx = bun_boringssl_sys::SSL_CTX;
 /// first member is `int error` and the layout is identical.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub struct us_bun_verify_error_t<'a> {
+pub struct us_bun_verify_error_t {
     pub error_no: core::ffi::c_int,
-    pub code: Option<bun_core::CStrRef<'static>>,
-    /// An `EPROTO` reason is a stack buffer of the reporter.
-    pub reason: Option<bun_core::CStrRef<'a>>,
+    /// BoringSSL's packed code for a `PROTOCOL_ERROR`.
+    pub ssl_error: u32,
 }
-impl<'a> us_bun_verify_error_t<'a> {
+impl us_bun_verify_error_t {
     /// `X509_V_ERR_HOSTNAME_MISMATCH`, from the in-handshake server identity check (`ERR_TLS_CERT_ALTNAME_INVALID`).
     pub const HOSTNAME_MISMATCH: core::ffi::c_int = 62;
     /// `error` of openssl.cpp's `us_ssl_peer_disconnected_error`. Not an X509 code.
     pub const PEER_DISCONNECTED: core::ffi::c_int = -46;
+    /// `error` of openssl.cpp's `us_ssl_protocol_error`. Not an X509 code.
+    pub const PROTOCOL_ERROR: core::ffi::c_int = -71;
 
-    /// `code` as a byte slice (no NUL), or `b""` if `None`. Convenience for the
-    /// dominant `BunString::clone_utf8(..)` / `EncodedSlice::utf8(..)` shape.
-    #[inline]
-    pub fn code_bytes(&self) -> &'static [u8] {
-        self.code.map_or(b"", |code| code.to_cstr().to_bytes())
+    /// `error.code`, or `b""` if there is no error.
+    pub fn code_bytes(self) -> &'static [u8] {
+        match self.error_no {
+            0 => b"",
+            Self::HOSTNAME_MISMATCH => b"ERR_TLS_CERT_ALTNAME_INVALID",
+            Self::PEER_DISCONNECTED => b"ECONNRESET",
+            Self::PROTOCOL_ERROR => b"EPROTO",
+            x509 => ssl::us_X509_error_code(x509.into()).to_cstr().to_bytes(),
+        }
     }
+}
 
-    /// `reason` as a byte slice (no NUL), or `b""` if `None`.
-    #[inline]
-    pub fn reason_bytes(&self) -> &'a [u8] {
-        self.reason
-            .map_or(b"", |reason| reason.to_cstr().to_bytes())
+impl core::fmt::Display for us_bun_verify_error_t {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut buf = [0u8; 256];
+        let text: &[u8] = match self.error_no {
+            0 => b"",
+            Self::HOSTNAME_MISMATCH => b"Hostname/IP does not match certificate's altnames",
+            Self::PEER_DISCONNECTED => {
+                b"Client network socket disconnected before secure TLS connection was established"
+            }
+            Self::PROTOCOL_ERROR => bun_boringssl_sys::error_string(self.ssl_error, &mut buf),
+            x509 => bun_boringssl_sys::X509_verify_cert_error_string(x509.into())
+                .to_cstr()
+                .to_bytes(),
+        };
+        bstr::BStr::new(text).fmt(f)
     }
 }
 
@@ -116,7 +132,8 @@ pub use bun_core::Timespec;
 pub mod ssl {
     use super::{SslCtx, us_bun_verify_error_t};
     use bun_boringssl_sys::{OwnedSsl, OwnedSslCtx, SSL, SSL_SESSION, X509};
-    use core::ffi::{c_char, c_int, c_uint, c_void};
+    use core::ffi::{c_int, c_long, c_uint, c_void};
+    use core::num::NonZeroU32;
     unsafe extern "C" {
         /// `SSL_new` and the setup of a client or a server. Never null.
         pub safe fn us_ssl_new(ctx: &SslCtx, is_client: c_int) -> OwnedSsl;
@@ -138,15 +155,12 @@ pub mod ssl {
         /// 1 when the verify step of this handshake asked the owner for the server's name.
         pub safe fn us_ssl_identity_checked(ssl: &SSL) -> c_int;
         /// The X509 verdict on the peer's chain, as it stands now.
-        pub safe fn us_ssl_socket_verify_error_from_ssl(
-            ssl: &SSL,
-        ) -> us_bun_verify_error_t<'static>;
-        pub safe fn us_ssl_protocol_error(
-            reason: bun_core::CStrRef<'_>,
-        ) -> us_bun_verify_error_t<'_>;
-        pub safe fn us_ssl_peer_disconnected_error() -> us_bun_verify_error_t<'static>;
-        /// Formats why the last `SSL_*` call failed into `reason[..length]`, NUL-terminated. 0 when nothing is queued.
-        pub fn us_ssl_take_error_reason(reason: *mut c_char, length: usize) -> c_int;
+        pub safe fn us_ssl_socket_verify_error_from_ssl(ssl: &SSL) -> us_bun_verify_error_t;
+        pub(super) safe fn us_X509_error_code(err: c_long) -> bun_core::CStrRef<'static>;
+        pub safe fn us_ssl_protocol_error(ssl_error: NonZeroU32) -> us_bun_verify_error_t;
+        pub safe fn us_ssl_peer_disconnected_error() -> us_bun_verify_error_t;
+        /// Why the `SSL_*` call that just returned failed. Clears the thread's queue.
+        pub safe fn us_ssl_take_error() -> Option<NonZeroU32>;
         /// Answers `SSL_ERROR_WANT_RENEGOTIATE` within the context's budget. 0 if refused.
         pub safe fn us_ssl_renegotiate(ssl: &SSL) -> c_int;
         /// The `TLSSocket` that BoringSSL's callbacks on `ssl` report to. It must be taken back, with null, before it dies.

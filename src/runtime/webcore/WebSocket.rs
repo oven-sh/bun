@@ -341,7 +341,7 @@ impl WebSocket {
         };
         match client {
             Ok(client) => drop(self.connection.replace(Connection::Upgrading(client))),
-            Err(code) => self.queue(Step::ConnectFailed(code)),
+            Err(failure) => self.queue(Step::ConnectFailed(failure)),
         }
     }
 
@@ -495,7 +495,7 @@ impl WebSocket {
                 if let Connection::Upgrading(client) = self.connection.take() {
                     client.cancel();
                 }
-                let failure = Failure::cancellation();
+                let failure = Failure::Reason(client::ErrorCode::ClosedWhileConnecting);
                 self.finish(0, 1006, BunString::EMPTY, false, Some(failure));
             }
             State::Open | State::Closing => {

@@ -1,9 +1,11 @@
 use core::ffi::c_int;
 use core::fmt;
 
-use bun_core::String;
+use bun_core::{EncodedSlice, String};
 
-use crate::{JSGlobalObject, JSPromise, JSValue};
+use crate::bindgen::{JsHeap, JsLocal};
+use crate::js_object::Enumerable;
+use crate::{BuiltinName, EncodedSliceJsc as _, JSGlobalObject, JSObject, JSPromise, JSValue};
 
 #[repr(C)]
 #[derive(Clone)]
@@ -142,26 +144,62 @@ impl SystemError {
 }
 
 /// `uws.us_bun_verify_error_t.toJS` — wrap a uSockets handshake-verify error
-/// (`{code,reason}` C strings) as a JS `SystemError`.
+/// as a JS `SystemError`.
 ///
 /// LAYERING: lives here (not `bun_runtime::socket::uws_jsc`) so both
 /// `bun_runtime` and `bun_sql_jsc` import the single canonical body — both
 /// crates already depend on `bun_jsc` + `bun_uws`, and the body touches
 /// nothing higher-tier.
-pub fn verify_error_to_js(
-    err: &bun_uws::us_bun_verify_error_t,
-    global: &JSGlobalObject,
-) -> JSValue {
-    let code: &[u8] = err.code_bytes();
-    let reason: &[u8] = err.reason_bytes();
-
+pub fn verify_error_to_js(err: bun_uws::us_bun_verify_error_t, global: &JSGlobalObject) -> JSValue {
     let fallback = SystemError {
-        code: String::clone_utf8(code),
-        message: String::clone_utf8(reason),
+        code: String::clone_utf8(err.code_bytes()),
+        message: String::create_format(format_args!("{err}")),
         ..Default::default()
     };
 
-    fallback.to_error_instance(global)
+    let error = fallback.to_error_instance(global);
+    if err.error_no == bun_uws::us_bun_verify_error_t::PROTOCOL_ERROR {
+        let heap = JsHeap::from_global(global);
+        let detail = JsLocal::new(heap, ssl_error_detail(err.ssl_error, global));
+        if let Some(error) = JsLocal::new(heap, error).downcast::<JSObject>() {
+            error.define(heap, BuiltinName::detail, detail, Enumerable::No);
+        }
+    }
+    error
+}
+
+/// The fields of `ERR_error_string_n`, for `tlsHandshakeError` (internal/tls.ts).
+fn ssl_error_detail(packed: u32, global: &JSGlobalObject) -> JSValue {
+    use bun_boringssl::c;
+    const ERR_LIB_SYS: u32 = 2;
+    let number = packed & 0xfff;
+    let has_name = match packed >> 24 {
+        ERR_LIB_SYS => number < 127,
+        _ => c::ERR_reason_symbol_name(packed).is_some(),
+    };
+    let unnamed = format!("reason({number})");
+    let reason = match has_name {
+        // SAFETY: nothing below calls `strerror`.
+        true => unsafe { c::ERR_reason_error_string(packed) }
+            .to_cstr()
+            .to_bytes(),
+        false => unnamed.as_bytes(),
+    };
+    let detail = JSValue::create_empty_object(global, 3);
+    for (key, text) in [
+        (
+            &b"library"[..],
+            c::ERR_lib_error_string(packed).to_cstr().to_bytes(),
+        ),
+        (
+            b"function",
+            c::ERR_func_error_string(packed).to_cstr().to_bytes(),
+        ),
+        (b"reason", reason),
+    ] {
+        detail.put(global, key, EncodedSlice::utf8(text).to_js(global));
+    }
+    detail
 }
 
 impl fmt::Display for SystemError {

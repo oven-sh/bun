@@ -869,7 +869,7 @@ unsafe impl<const SSL: bool> uws::SocketOwner<SSL> for JSMySQLConnection {
             || (ssl_error.error_no != 0 && self.verifies_certificate())
             || !self.native_identity_hostname().is_none_or(name_matches)
         {
-            let v = crate::jsc::verify_error_to_js(&ssl_error, &self.global_object);
+            let v = crate::jsc::verify_error_to_js(ssl_error, &self.global_object);
             return self.fail_with_js_value(v);
         }
         if let Some(callback) = self.check_server_identity_callback() {

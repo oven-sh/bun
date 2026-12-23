@@ -313,6 +313,16 @@ impl Sha256 {
 
 pub mod c {
     use super::*;
+
+    #[repr(C)]
+    pub enum us_pkcs12_error_t {
+        none = 0,
+        parse,
+        mac,
+        no_key,
+        no_cert,
+    }
+
     unsafe extern "C" {
         pub(crate) safe fn us_ssl_ctx_from_options(
             options: BunSocketContextOptions,
@@ -330,8 +340,7 @@ pub mod c {
             content: *const core::ffi::c_char,
         ) -> core::ffi::c_int;
         /// Parses a PKCS#12 blob into malloc'd PEM key/cert/ca strings (the
-        /// caller frees them with libc free); returns 0 with a static
-        /// `err_reason` tag on failure.
+        /// caller frees them with libc free).
         pub fn us_ssl_parse_pkcs12(
             data: *const core::ffi::c_char,
             len: usize,
@@ -342,7 +351,6 @@ pub mod c {
             out_cert_len: *mut usize,
             out_ca: *mut *mut core::ffi::c_char,
             out_ca_len: *mut usize,
-            err_reason: &mut Option<CStrRef<'static>>,
-        ) -> core::ffi::c_int;
+        ) -> us_pkcs12_error_t;
     }
 }

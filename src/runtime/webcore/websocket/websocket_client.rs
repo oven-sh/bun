@@ -30,6 +30,7 @@ use bun_websocket::frame::{
 
 use super::deflate::{self as websocket_deflate, WebSocketDeflate};
 use super::diagnostics::Direction;
+use super::events::Failure;
 use super::proxy_tunnel::WebSocketProxyTunnel;
 use super::tls::TlsHandshake;
 use super::{Owner, WebSocket, events};
@@ -154,8 +155,7 @@ enum Outcome {
     /// Closed by the peer, the close timeout or `terminate()`.
     Closed,
     /// We failed the connection (RFC 6455 §7.1.7) and won't wait for the peer.
-    /// The string is appended to the error message.
-    Failed(ErrorCode, BunString),
+    Failed(Failure),
 }
 
 #[derive(bun_ptr::RefCounted)]
@@ -315,9 +315,7 @@ impl<const SSL: bool> Client<SSL> {
             ws.stream_destroy();
         }
         match outcome {
-            Outcome::Failed(code, detail) => {
-                ws.did_fail(code, buffered_amount, BunString::EMPTY, detail);
-            }
+            Outcome::Failed(failure) => ws.did_fail(failure, buffered_amount),
             Outcome::Closed => {
                 let was_clean = received.is_some() && self.sent_fin.get();
                 let (code, reason) = received.unwrap_or((1006, BunString::EMPTY));
@@ -333,26 +331,27 @@ impl<const SSL: bool> Client<SSL> {
     }
 
     fn fail(&self, code: ErrorCode) {
-        self.fail_with_detail(code, BunString::EMPTY);
+        self.fail_with(Failure::Reason(code));
     }
 
     /// Fail the connection (RFC 6455 §7.1.7): send a best-effort Close frame with the reason and
     /// don't wait for a reply. In `ws_mode`, emit `error` now and `close` once the connection
     /// actually closes, same as after a normal closing handshake.
-    fn fail_with_detail(&self, code: ErrorCode, detail: BunString) {
+    fn fail_with(&self, failure: Failure) {
         let Some(ws) = self.owner.get() else {
             return;
         };
+        let code = failure.reason();
         log!("fail ({})", <&'static str>::from(code));
-        let Some(close_code) = code.info().close_code else {
-            return self.finish(Outcome::Failed(code, detail));
+        let Some(close_code) = code.close_code() else {
+            return self.finish(Outcome::Failed(failure));
         };
         self.send_close(&close_code.to_be_bytes());
         if !self.options.ws_mode {
-            return self.finish(Outcome::Failed(code, detail));
+            return self.finish(Outcome::Failed(failure));
         }
         self.stop_reading();
-        ws.did_error(code, detail);
+        ws.did_error(&failure);
         self.send_fin_if_done();
     }
 
@@ -372,7 +371,7 @@ impl<const SSL: bool> Client<SSL> {
             return;
         };
         if success == 0 {
-            self.report_tls_error(&ssl_error);
+            self.report_tls_error(ssl_error);
         }
         if !ws.accepts_tls_peer(
             TlsHandshake::Renegotiation,
@@ -403,9 +402,9 @@ impl<const SSL: bool> Client<SSL> {
     }
 
     /// A read failed in the TLS session with the target or with the proxy.
-    pub(crate) fn report_tls_error(&self, ssl_error: &us_bun_verify_error_t) {
+    pub(crate) fn report_tls_error(&self, ssl_error: us_bun_verify_error_t) {
         if let Some(ws) = self.owner.get() {
-            ws.did_fail_tls(ssl_error.reason_bytes());
+            ws.did_fail_tls(ssl_error);
         }
     }
 
@@ -711,7 +710,7 @@ impl<const SSL: bool> Client<SSL> {
 
     /// `value` is the invalid opcode, length or status code. It's appended to the error message.
     fn recv_failed_with_value(&self, code: ErrorCode, value: usize) -> Step {
-        self.fail_with_detail(code, BunString::create_format(format_args!("{value}")));
+        self.fail_with(Failure::Value(code, value));
         Step::Terminated
     }
 
@@ -1675,6 +1674,7 @@ impl<const SSL: bool> Drop for Client<SSL> {
 #[strum(serialize_all = "snake_case")]
 pub(crate) enum ErrorCode {
     Cancel,
+    ClosedWhileConnecting,
     InvalidResponse,
     Expected101StatusCode,
     MissingUpgradeHeader,
@@ -1713,23 +1713,32 @@ pub(crate) enum ErrorCode {
     UnsupportedPayloadLength,
 }
 
-pub(crate) struct ErrorInfo {
-    /// Appended to "WebSocket connection to '<url>' failed: " to make `error.message`.
-    pub message: &'static str,
-    /// Default `error.code`. Empty means none.
-    pub code: &'static str,
-    /// Close code to send to the peer when this error fails an open connection.
-    /// `None` means drop the connection without a Close frame.
-    pub close_code: Option<u16>,
+/// Appended to "WebSocket connection to '<url>' failed: " to make `error.message`.
+impl core::fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.info().0)
+    }
 }
 
 impl ErrorCode {
+    /// Default `error.code`. Empty means none.
+    pub(super) const fn code(self) -> &'static str {
+        self.info().1
+    }
+
+    /// Close code to send to the peer when this error fails an open connection.
+    /// `None` means drop the connection without a Close frame.
+    const fn close_code(self) -> Option<u16> {
+        self.info().2
+    }
+
     /// Every `code` with a `close_code` needs an entry in `receiverErrors` (src/js/thirdparty/ws.ts),
     /// which replaces the error with npm ws's.
     #[rustfmt::skip]
-    pub(crate) const fn info(self) -> ErrorInfo {
-        let (message, code, close_code) = match self {
+    const fn info(self) -> (&'static str, &'static str, Option<u16>) {
+        match self {
             Self::Cancel                        => ("Connection cancelled",                         "",                                       None),
+            Self::ClosedWhileConnecting         => ("WebSocket is closed before the connection is established", "",                           None),
             Self::InvalidResponse               => ("Invalid response",                             "HPE_INVALID_CONSTANT",                   None),
             Self::Expected101StatusCode         => ("Expected 101 status code",                     "",                                       None),
             Self::MissingUpgradeHeader          => ("Missing upgrade header",                       "",                                       None),
@@ -1765,8 +1774,7 @@ impl ErrorCode {
             Self::ResponseHeadersTooLarge       => ("Response headers too large",                   "",                                       None),
             Self::ExpectedMask                  => ("Protocol error - expected mask from client",   "WS_ERR_EXPECTED_MASK",                   Some(1002)),
             Self::UnsupportedPayloadLength      => ("Payload length over 2^53 - 1",                 "WS_ERR_UNSUPPORTED_DATA_PAYLOAD_LENGTH", Some(1009)),
-        };
-        ErrorInfo { message, code, close_code }
+        }
     }
 }
 

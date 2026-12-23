@@ -502,11 +502,16 @@ function nodeClientTlsToNative(options) {
 
 /**
  * Build the Error for a handshake that failed before completing. A fatal SSL
- * protocol error (wrong version number, bad record, ...) carries the OpenSSL
- * error string in `verifyError.reason`; everything else is the peer
+ * protocol error (wrong version number, bad record, ...) carries the parts of
+ * the OpenSSL error in `verifyError.$detail`; everything else is the peer
  * disconnecting mid-handshake, which Node reports as ECONNRESET.
  */
-function tlsHandshakeError(verifyError: { code?: string; reason?: string; message?: string } | null | undefined) {
+function tlsHandshakeError(
+  verifyError:
+    | { code?: string; reason?: string; message?: string; $detail?: Record<"library" | "function" | "reason", string> }
+    | null
+    | undefined,
+) {
   const verifyErrorCode = verifyError ? verifyError.code : undefined;
   if (verifyErrorCode && verifyErrorCode !== "ECONNRESET") {
     const reason = verifyError!.reason || verifyError!.message || "TLS handshake failed";
@@ -516,14 +521,14 @@ function tlsHandshakeError(verifyError: { code?: string; reason?: string; messag
       function?: string;
       reason?: string;
     };
-    // "error:0a00042e:SSL routines:OPENSSL_internal:TLSV1_ALERT_PROTOCOL_VERSION". ERR_SSL_<REASON> whatever the library:
+    // ERR_SSL_<REASON> whatever the library:
     // https://github.com/nodejs/node/blob/v26.3.0/src/crypto/crypto_tls.cc#L876-L891
-    const match = /^error:[0-9a-f]+:([^:]*):([^:]*):(.+)$/.exec(reason);
-    if (match) {
-      err.library = match[1];
-      err.function = match[2];
-      err.reason = match[3];
-      err.code = `ERR_SSL_${match[3]}`;
+    const detail = verifyError!.$detail;
+    if (detail) {
+      err.library = detail.library;
+      err.function = detail.function;
+      err.reason = detail.reason;
+      err.code = `ERR_SSL_${detail.reason}`;
     } else {
       err.code = verifyErrorCode;
     }

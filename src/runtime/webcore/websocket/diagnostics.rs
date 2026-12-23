@@ -2,17 +2,18 @@
 
 use core::net::SocketAddr;
 
-use bun_core::String as BunString;
 use bun_http::Headers;
 use bun_http_types::ETag::Header;
 use bun_http1::Response;
 use bun_jsc::bindgen::{Callable, JsHeap, JsLocal, JsScope, Result};
+use bun_jsc::system_error::verify_error_to_js;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{DOMExceptionCode, JSArray, JSObject, JSString, JSValue, JsResult, WeakDomContext};
 use bun_url::whatwg::URL;
-use bun_uws::SocketTCP;
+use bun_uws::{SocketTCP, us_bun_verify_error_t};
 use bun_websocket::frame::Opcode;
 
+use super::client::ErrorCode;
 use super::events::{Completion, Failure, Step, allocated, create_fields};
 use super::request::{Request, isomorphic_encode};
 use super::{Connection, Flags, Object, WebSocket, js, with_client};
@@ -49,12 +50,13 @@ pub(super) enum Direction {
     Write,
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum SocketFailure {
     Io {
         close_code: i32,
         direction: Direction,
     },
-    Tls(BunString),
+    Tls(us_bun_verify_error_t),
 }
 
 fn step<'a>(event: RequestEvent) -> JsLocal<'a> {
@@ -290,14 +292,15 @@ impl WebSocket {
         let Some(tracer) = self.take_tracer(this, &cx.heap) else {
             return Ok(());
         };
-        let error = match failure.is_cancellation {
+        let is_cancellation = failure.reason() == ErrorCode::ClosedWhileConnecting;
+        let error = match is_cancellation {
             true => cx.heap.create_dom_exception(
                 DOMExceptionCode::AbortError,
                 format_args!("The operation was aborted."),
             ),
             false => error,
         };
-        let is_cancellation = JsLocal::boolean(failure.is_cancellation);
+        let is_cancellation = JsLocal::boolean(is_cancellation);
         let arguments = [step(RequestEvent::Error), error, is_cancellation];
         self.publish(this, cx, tracer, &arguments)
     }
@@ -394,10 +397,9 @@ impl WebSocket {
     }
 
     /// It runs no script.
-    pub(super) fn did_fail_tls(&self, reason: &[u8]) {
+    pub(super) fn did_fail_tls(&self, error: us_bun_verify_error_t) {
         if self.hook().is_some() {
-            let failure = SocketFailure::Tls(BunString::clone_utf8(reason));
-            self.queue(Step::PublishSocketFailure(failure));
+            self.queue(Step::PublishSocketFailure(SocketFailure::Tls(error)));
         }
     }
 
@@ -429,13 +431,11 @@ impl WebSocket {
                 ];
                 self.publish(this, cx, hook, &arguments)
             }
-            SocketFailure::Tls(reason) => {
-                let reason = cx.heap.create_string(reason);
-                let Some(reason) = allocated(cx, reason)? else {
-                    return Ok(());
-                };
+            SocketFailure::Tls(error) => {
+                let error = verify_error_to_js(error, cx.global());
+                let error = JsLocal::new(&cx.heap, error);
                 let event = JsLocal::int32(SocketEvent::TlsError as i32);
-                self.publish(this, cx, hook, &[event, socket, reason.as_value()])
+                self.publish(this, cx, hook, &[event, socket, error])
             }
         }
     }

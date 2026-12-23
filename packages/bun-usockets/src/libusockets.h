@@ -276,9 +276,10 @@ void *us_udp_socket_user(struct us_udp_socket_t *s);
  * ────────────────────────────────────────────────────────────────────────── */
 
 struct us_bun_verify_error_t {
+    /* 0, an X509_V_ERR_* code, or that of us_ssl_protocol_error or us_ssl_peer_disconnected_error. */
     int error;
-    const char* code;
-    const char* reason;
+    /* BoringSSL's packed code for a protocol error. */
+    uint32_t ssl_error;
 };
 
 /* Immutable callback table. ~20 instances total (one per kind), all static
@@ -421,11 +422,19 @@ void us_listen_socket_add_server_name(struct us_listen_socket_t *ls,
  * connections keep the previous context alive through their own SSL refs. */
 void us_listen_socket_set_default_ssl_ctx(struct us_listen_socket_t *ls,
     struct ssl_ctx_st *ctx) __attribute__((nonnull(1, 2)));
+enum us_pkcs12_error_t {
+    US_PKCS12_ERROR_NONE = 0,
+    US_PKCS12_ERROR_PARSE,
+    /* A bad passphrase, or corrupt data. */
+    US_PKCS12_ERROR_MAC,
+    US_PKCS12_ERROR_NO_KEY,
+    US_PKCS12_ERROR_NO_CERT,
+};
 /* Parses a PKCS#12 blob into malloc'd PEM key/cert/ca strings (caller frees,
- * whatever the result); returns 0 with a static *err_reason tag on failure. */
-int us_ssl_parse_pkcs12(const char *data, size_t len, const char *pass,
+ * whatever the result). */
+enum us_pkcs12_error_t us_ssl_parse_pkcs12(const char *data, size_t len, const char *pass,
     char **out_key, size_t *out_key_len, char **out_cert, size_t *out_cert_len,
-    char **out_ca, size_t *out_ca_len, const char **err_reason);
+    char **out_ca, size_t *out_ca_len);
 /* Resume a handshake suspended by an async SNICallback (the dynamic resolver
  * set abort_handshake = 2). `ctx` may be NULL (use the default context); the
  * call consumes the reference. `error` != 0 aborts the handshake. Safe to call
@@ -494,6 +503,7 @@ unsigned char us_connecting_socket_kind(struct us_connecting_socket_t *c) nonnul
 
 /* The X509 verdict on the peer's chain, as it stands now. */
 struct us_bun_verify_error_t us_ssl_socket_verify_error_from_ssl(struct ssl_st *ssl);
+const char *us_X509_error_code(long err);
 
 /* ── SSL_CTX construction ─────────────────────────────────────────────────
  * The expensive bit (cert/key/CA parse, cipher list, DH params) is decoupled
@@ -578,12 +588,12 @@ int us_ssl_ctx_add_ca_cert(struct ssl_ctx_st *ctx, const char *content);
 struct ssl_st *us_ssl_new(struct ssl_ctx_st *ctx, int is_client);
 /* Answers SSL_ERROR_WANT_RENEGOTIATE within the context's budget. 0 if refused: whoever drives `ssl` then fails the session. */
 int us_ssl_renegotiate(struct ssl_st *ssl);
-struct us_bun_verify_error_t us_ssl_protocol_error(const char *reason);
+struct us_bun_verify_error_t us_ssl_protocol_error(uint32_t ssl_error);
 struct us_bun_verify_error_t us_ssl_peer_disconnected_error(void);
 /* 1 when the verify step of this handshake asked the owner for the server's name. */
 int us_ssl_identity_checked(struct ssl_st *ssl);
-/* Why the SSL_* call that just returned failed, NUL-terminated. Clears the thread's queue. 0 when nothing is queued. */
-int us_ssl_take_error_reason(char *reason, size_t length);
+/* Why the SSL_* call that just returned failed. Clears the thread's queue. 0 when nothing is queued. */
+uint32_t us_ssl_take_error(void);
 /* The Bun.connect / Bun.listen socket that `ssl` belongs to: it gets the 'session' and 'keylog' events. NULL takes it back. */
 void us_ssl_set_bun_socket(struct ssl_st *ssl, void *bun_socket);
 void *us_ssl_bun_socket(const struct ssl_st *ssl);

@@ -36,6 +36,7 @@ use bun_http1::{ChunkedDecoder, HeadOptions, Response, ResponseParser};
 use bun_io::KeepAlive;
 use bun_jsc::VirtualMachineRef;
 use bun_ptr::{JsCell, OptionCellExt as _, RefCount, RefPtr};
+use bun_sys::SystemErrno;
 
 use super::proxy_tunnel::IntoUpgradeClientRef;
 use bun_uws::{
@@ -45,7 +46,7 @@ use bun_websocket::handshake::{compute_accept_value, parse_window_bits};
 
 use super::client::{Client, ErrorCode};
 use super::deflate as WebSocketDeflate;
-use super::events::HandshakeVerdict;
+use super::events::{Failure, HandshakeVerdict};
 use super::proxy::WebSocketProxy;
 use super::proxy_tunnel::WebSocketProxyTunnel;
 use super::request::Request;
@@ -216,12 +217,11 @@ where
     Self: IntoUpgradeClientRef,
     Client<SSL>: super::IntoConnection,
 {
-    /// The error is the errno name for `error.code`, if known.
     pub(super) fn connect(
         websocket: &WebSocket,
         context: bun_jsc::ContextId,
         request: Request,
-    ) -> Result<RefPtr<Self>, BunString> {
+    ) -> Result<RefPtr<Self>, Failure> {
         let vm = VirtualMachineRef::get();
 
         let server_name_of = |config: Option<&SSLConfig>| -> Option<Box<[u8]>> {
@@ -325,7 +325,7 @@ where
                 // connection succeed against a host the user didn't
                 // trust. The caller emits an `error` event.
                 log!("createSSLContext failed for WebSocket: {:?}", err);
-                return Err(BunString::EMPTY);
+                return Err(Failure::Reason(ErrorCode::FailedToConnect));
             }
         }
         let ssl_ctx = SSL.then(|| {
@@ -364,7 +364,7 @@ where
         };
         group
             .connect(ssl_ctx.as_deref(), target, 0, this.clone())
-            .map_err(|_| last_connect_error_code())?;
+            .map_err(|_| last_connect_failure())?;
         bun_analytics::features::web_socket.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 
         if SSL {
@@ -435,12 +435,11 @@ where
         self.tcp.get().close(uws::CloseCode::Normal);
     }
 
-    /// `system_code` becomes `error.code`; `detail` is appended to `error.message`.
-    fn fail(&self, code: ErrorCode, system_code: BunString, detail: BunString) {
-        log!("onFail: {}", <&'static str>::from(code));
+    fn fail(&self, failure: Failure) {
+        log!("onFail: {}", <&'static str>::from(failure.reason()));
         bun_jsc::mark_binding!();
         let tcp = self.tcp.get();
-        self.report_failure(code, system_code, detail);
+        self.report_failure(failure);
 
         // A failed upgrade (bad status line, mismatched subprotocol, invalid
         // headers, ...) is an application-level rejection of a healthy TCP
@@ -452,15 +451,15 @@ where
 
     /// Notifies the owner at most once. If we're reading a non-upgrade response's body, that response was
     /// already reported as the outcome, so this only ends the body instead of reporting a failure.
-    fn report_failure(&self, code: ErrorCode, system_code: BunString, detail: BunString) {
+    fn report_failure(&self, failure: Failure) {
         if let Some(ws) = self.owner.take() {
             match self.response_body.take() {
                 Some(body) => ws.did_end_response_body(
                     // Our own timeout always aborts, since the peer never ended the body.
-                    code == ErrorCode::Timeout || !body.is_complete(),
-                    !system_code.is_empty(),
+                    failure.reason() == ErrorCode::Timeout || !body.is_complete(),
+                    failure.system_code().is_some(),
                 ),
-                None => ws.did_fail(code, 0, system_code, detail),
+                None => ws.did_fail(failure, 0),
             }
         }
     }
@@ -474,35 +473,21 @@ where
         self.clear_data();
         // Values above the `CloseCode` range are the errno of a failed read. A FIN goes through
         // `handle_end` instead.
-        let (system_code, detail) = match socket_errno_name(code).filter(|_| code > 2) {
-            Some(name) => (
-                BunString::static_(name),
-                BunString::create_format(format_args!("read {name}")),
-            ),
-            None => (BunString::EMPTY, BunString::EMPTY),
-        };
-        self.report_failure(ErrorCode::Ended, system_code, detail);
+        let errno = uws::SocketGroup::errno(code).filter(|_| code > 2);
+        self.report_failure(errno.map_or(Failure::Reason(ErrorCode::Ended), Failure::Read));
     }
 
     /// See `fail`.
     pub(crate) fn terminate(&self, code: ErrorCode) {
-        self.fail(code, BunString::EMPTY, BunString::EMPTY);
+        self.fail(Failure::Reason(code));
     }
 
     /// `completed`: the TLS handshake succeeded but `accepts_tls_peer` rejected the peer.
-    pub(crate) fn fail_tls(&self, ssl_error: uws::us_bun_verify_error_t, completed: bool) {
-        let (code, reason) = if completed && ssl_error.error_no == 0 {
-            (
-                BunString::static_("ERR_TLS_CERT_ALTNAME_INVALID"),
-                BunString::static_("Hostname/IP does not match certificate's altnames"),
-            )
-        } else {
-            (
-                BunString::clone_utf8(ssl_error.code_bytes()),
-                BunString::clone_utf8(ssl_error.reason_bytes()),
-            )
-        };
-        self.fail(ErrorCode::TlsHandshakeFailed, code, reason);
+    pub(crate) fn fail_tls(&self, mut ssl_error: uws::us_bun_verify_error_t, completed: bool) {
+        if completed && ssl_error.error_no == 0 {
+            ssl_error.error_no = uws::us_bun_verify_error_t::HOSTNAME_MISMATCH;
+        }
+        self.fail(Failure::Tls(ssl_error));
     }
 
     pub(crate) fn handle_handshake(
@@ -548,7 +533,7 @@ where
             }
         } else {
             if let Some(ws) = self.tunneled_websocket() {
-                ws.report_tls_error(&ssl_error);
+                ws.report_tls_error(ssl_error);
             }
             // if we are here is because server rejected us, and the error_no is the cause of this
             // if we set reject_unauthorized == false this means the server requires custom CA aka NODE_EXTRA_CA_CERTS
@@ -760,8 +745,8 @@ where
             };
             deflate
         } else if !is_101 {
-            let status = BunString::create_format(format_args!("{}", response.status_code));
-            return self.fail(ErrorCode::Expected101StatusCode, BunString::EMPTY, status);
+            let status = response.status_code as usize;
+            return self.fail(Failure::Value(ErrorCode::Expected101StatusCode, status));
         } else {
             match self.validate_upgrade(response) {
                 Ok(deflate) => deflate,
@@ -824,18 +809,10 @@ where
         remain_buf: &[u8],
     ) {
         if !bun_http::is_successful_connect_status(response.status_code) {
-            let code = if response.status_code == 407 {
-                ErrorCode::ProxyAuthenticationRequired
-            } else {
-                ErrorCode::ProxyConnectFailed
-            };
-            let mut status_line = response.status_code.to_string().into_bytes();
-            if !response.status_text().is_empty() {
-                status_line.push(b' ');
-                status_line.extend_from_slice(response.status_text());
-            }
-            let detail = BunString::clone_latin1(&status_line);
-            return self.fail(code, BunString::EMPTY, detail);
+            return self.fail(Failure::ProxyRefused {
+                status: response.status_code,
+                status_text: BunString::clone_latin1(response.status_text()),
+            });
         }
 
         // Proxy tunnel established
@@ -1259,16 +1236,11 @@ where
     }
 
     pub(crate) fn handle_connect_error(self: RefPtr<Self>, socket: Socket<SSL>, errno: c_int) {
-        let code: &'static str = if socket.dns_error() != 0 {
-            "ENOTFOUND"
+        self.fail(if socket.dns_error() != 0 {
+            Failure::Lookup
         } else {
-            socket_errno_name(errno).unwrap_or("ECONNREFUSED")
-        };
-        self.fail(
-            ErrorCode::FailedToConnect,
-            BunString::static_(code),
-            BunString::EMPTY,
-        );
+            Failure::Connect(uws::SocketGroup::errno(errno).unwrap_or(SystemErrno::ECONNREFUSED))
+        });
     }
 }
 
@@ -1310,16 +1282,13 @@ impl<const SSL: bool> Drop for HTTPClient<SSL> {
     }
 }
 
-fn socket_errno_name(errno: c_int) -> Option<&'static str> {
-    uws::SocketGroup::errno(errno).map(Into::into)
-}
-
-/// Errno name after `socket(2)` / `connect(2)` failed synchronously. Winsock doesn't set `errno`.
-fn last_connect_error_code() -> BunString {
+/// After `socket(2)` / `connect(2)` failed synchronously. Winsock doesn't set `errno`.
+fn last_connect_failure() -> Failure {
+    let unknown = Failure::Reason(ErrorCode::FailedToConnect);
     if cfg!(windows) {
-        return BunString::EMPTY;
+        return unknown;
     }
-    socket_errno_name(bun_core::ffi::errno()).map_or(BunString::EMPTY, BunString::static_)
+    uws::SocketGroup::errno(bun_core::ffi::errno()).map_or(unknown, Failure::Connect)
 }
 
 fn write_header_line(buf: &mut Vec<u8>, name: &[u8], value: &[u8]) {

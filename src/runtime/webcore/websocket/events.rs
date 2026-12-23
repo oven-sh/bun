@@ -12,6 +12,8 @@ use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::webcore::{CloseEvent, ErrorEvent, Event, EventName, EventTarget, MessageEvent};
 use bun_jsc::{BuiltinName, JSArray, JSGlobalObject, JSObject, JsResult, Stopped, StringJsc as _};
 use bun_ptr::RefPtr;
+use bun_sys::SystemErrno;
+use bun_uws::us_bun_verify_error_t;
 use bun_websocket::deflate::Params;
 use bun_websocket::frame::Opcode;
 
@@ -37,41 +39,58 @@ pub(super) enum HandshakeVerdict {
     NotAccepted,
 }
 
-pub(super) struct Failure {
-    text: &'static str,
-    /// `error.code`
-    code: BunString,
-    detail: BunString,
-    pub is_cancellation: bool,
+pub(super) enum Failure {
+    Reason(ErrorCode),
+    /// With the invalid opcode, length or status code.
+    Value(ErrorCode, usize),
+    ProxyRefused {
+        status: u32,
+        status_text: BunString,
+    },
+    Lookup,
+    Connect(SystemErrno),
+    Read(SystemErrno),
+    Tls(us_bun_verify_error_t),
 }
 
 impl Failure {
-    pub(super) fn cancellation() -> Self {
-        Self {
-            is_cancellation: true,
-            ..Self::new("WebSocket is closed before the connection is established")
+    pub(super) fn reason(&self) -> ErrorCode {
+        match *self {
+            Self::Reason(reason) | Self::Value(reason, _) => reason,
+            Self::ProxyRefused { status: 407, .. } => ErrorCode::ProxyAuthenticationRequired,
+            Self::ProxyRefused { .. } => ErrorCode::ProxyConnectFailed,
+            Self::Lookup | Self::Connect(_) => ErrorCode::FailedToConnect,
+            Self::Read(_) => ErrorCode::Ended,
+            Self::Tls(_) => ErrorCode::TlsHandshakeFailed,
         }
     }
 
-    fn new(text: &'static str) -> Self {
-        Self {
-            text,
-            code: BunString::EMPTY,
-            detail: BunString::EMPTY,
-            is_cancellation: false,
+    /// It wins over the code of the reason.
+    pub(super) fn system_code(&self) -> Option<&'static [u8]> {
+        match *self {
+            Self::Lookup => Some(b"ENOTFOUND"),
+            Self::Connect(errno) | Self::Read(errno) => Some(<&str>::from(errno).as_bytes()),
+            Self::Tls(error) if error.error_no != 0 => Some(error.code_bytes()),
+            _ => None,
         }
     }
 
-    fn of(reason: ErrorCode, system_code: BunString, detail: BunString) -> Self {
-        let info = reason.info();
-        Self {
-            text: info.message,
-            code: match system_code.is_empty() {
-                true => BunString::static_(info.code),
-                false => system_code,
-            },
-            detail,
-            is_cancellation: false,
+    /// Appended to `error.message`.
+    fn detail(&self) -> BunString {
+        match self {
+            Self::Reason(_) | Self::Lookup | Self::Connect(_) => BunString::EMPTY,
+            Self::Value(_, value) => BunString::create_format(format_args!("{value}")),
+            Self::ProxyRefused {
+                status,
+                status_text,
+            } => {
+                let space = if status_text.is_empty() { "" } else { " " };
+                BunString::create_format(format_args!("{status}{space}{status_text}"))
+            }
+            Self::Read(errno) => {
+                BunString::create_format(format_args!("read {}", <&str>::from(errno)))
+            }
+            Self::Tls(error) => BunString::create_format(format_args!("{error}")),
         }
     }
 }
@@ -84,8 +103,7 @@ pub(super) struct Ending {
 }
 
 pub(super) enum Step {
-    /// With `error.code`.
-    ConnectFailed(BunString),
+    ConnectFailed(Failure),
     /// What came with the 101 waits while the socket is paused, and the rest of a chunk while script is being terminated.
     DeliverInitialData,
     /// For a listener that is added right after.
@@ -125,11 +143,7 @@ impl WebSocketTask {
     pub(crate) fn run(self, global: &JSGlobalObject) -> JsResult<()> {
         let socket = &*self.socket.0;
         match self.step {
-            Step::ConnectFailed(code) => {
-                let failure = Failure {
-                    code,
-                    ..Failure::new(ErrorCode::FailedToConnect.info().message)
-                };
+            Step::ConnectFailed(failure) => {
                 socket.finish(0, 1006, BunString::EMPTY, false, Some(failure));
             }
             Step::DeliverInitialData => {
@@ -352,7 +366,8 @@ impl WebSocket {
         self.tell(|cx, this| {
             let buffer = cx.heap.create_buffer(bytes);
             let Some(buffer) = allocated(cx, buffer)?.map(JsLocal::as_value) else {
-                return self.report_failure(this, cx, &Failure::new("Failed to allocate memory"));
+                let failure = Failure::Reason(ErrorCode::FailedToAllocateMemory);
+                return self.report_failure(this, cx, &failure);
             };
             match is_binary.map(JsLocal::boolean) {
                 Some(is_binary) => self.call_handler(this, cx, handler, &[buffer, is_binary])?,
@@ -393,7 +408,7 @@ impl WebSocket {
         let scope = VirtualMachine::get().enter_event_loop_scope();
         self.set_extensions(deflate);
         let Some(client) = client else {
-            return self.did_fail(ErrorCode::Ended, 0, BunString::EMPTY, BunString::EMPTY);
+            return self.did_fail(Failure::Reason(ErrorCode::Ended), 0);
         };
         self.connection.replace(client.clone().into_connection());
         self.did_open();
@@ -629,28 +644,20 @@ impl WebSocket {
         self.finish(unsent, code, reason, was_clean, None);
     }
 
-    /// The connection is closed already. `system_code` wins over the code of `reason`.
-    pub(super) fn did_fail(
-        &self,
-        reason: ErrorCode,
-        unsent: usize,
-        system_code: BunString,
-        detail: BunString,
-    ) {
+    /// The connection is closed already.
+    pub(super) fn did_fail(&self, failure: Failure, unsent: usize) {
         let _scope = VirtualMachine::get().enter_event_loop_scope();
-        let failure = Failure::of(reason, system_code, detail);
         self.finish(unsent, 1006, BunString::EMPTY, false, Some(failure));
     }
 
     /// For the `ws` module. [`did_close`](Self::did_close) follows.
-    pub(super) fn did_error(&self, reason: ErrorCode, detail: BunString) {
+    pub(super) fn did_error(&self, failure: &Failure) {
         let _scope = VirtualMachine::get().enter_event_loop_scope();
         if self.state.get() == State::Closed {
             return;
         }
         self.state.set(State::Closing);
-        let failure = Failure::of(reason, BunString::EMPTY, detail);
-        self.tell(|cx, this| self.report_failure(this, cx, &failure));
+        self.tell(|cx, this| self.report_failure(this, cx, failure));
     }
 
     pub(super) fn finish(
@@ -723,21 +730,21 @@ impl WebSocket {
         cx: &mut JsScope<'a>,
         failure: &Failure,
     ) -> Completion {
+        let (reason, detail) = (failure.reason(), failure.detail());
         let message = BunString::create_format(format_args!(
             "WebSocket connection to '{}' failed: {}{}{}",
             Shortened(&self.url_without_credentials),
-            failure.text,
-            if failure.detail.is_empty() { "" } else { ": " },
-            failure.detail,
+            reason,
+            if detail.is_empty() { "" } else { ": " },
+            detail,
         ));
+        let code = failure.system_code();
+        let code = BunString::static_(code.unwrap_or_else(|| reason.code().as_bytes()));
         let error = message.to_error_instance(cx.global());
         let error = JsLocal::new(&cx.heap, error);
-        for (key, value) in [
-            (BuiltinName::code, &failure.code),
-            (BuiltinName::detail, &failure.detail),
-        ] {
+        for (key, value) in [(BuiltinName::code, code), (BuiltinName::detail, detail)] {
             if !value.is_empty() {
-                let value = cx.heap.create_string(value.clone());
+                let value = cx.heap.create_string(value);
                 if let Some((error, value)) =
                     error.downcast::<JSObject>().zip(allocated(cx, value)?)
                 {
@@ -748,7 +755,12 @@ impl WebSocket {
         if self.is_ws_mode() {
             // `NO_PROXY` can overrule the option, so script cannot tell.
             let is_proxied = matches!(self.route, Route::ProxyPlain | Route::ProxyTls);
-            let arguments = [error, JsLocal::boolean(is_proxied)];
+            let is_read = matches!(failure, Failure::Read(_));
+            let arguments = [
+                error,
+                JsLocal::boolean(is_proxied),
+                JsLocal::boolean(is_read),
+            ];
             return (self.call_handler(this, cx, Handler::Error, &arguments)).map(drop);
         }
         self.publish_request_error(this, cx, failure, error)?;

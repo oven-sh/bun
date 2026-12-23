@@ -505,7 +505,7 @@ function publishWebSocketEvent(event: WebSocketEvent, websocket: WebSocket, a: a
       break;
     case WebSocketEvent.TLSError:
       if (onSocketError.hasSubscribers) {
-        const error = require("internal/tls").tlsHandshakeError({ code: "EPROTO", reason: a });
+        const error = require("internal/tls").tlsHandshakeError(ObjectAssign(a, { code: "EPROTO" }));
         // BoringSSL's name for a close_notify during a renegotiation.
         if (error.code !== "ERR_SSL_SSL_HANDSHAKE_FAILURE") onSocketError.publish(error);
       }

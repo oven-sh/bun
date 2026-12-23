@@ -9330,6 +9330,7 @@ try {
       ["babel", "const a = {b:1,  c:'two'}\n", 'const a = { b: 1, c: "two" };\n'],
       ["babel", "a = <div  a='1'>x</div>\n", 'a = <div a="1">x</div>;\n'],
       ["babel", "// @flow\ntype A = {|a:1|}\n", "// @flow\ntype A = {| a: 1 |};\n"],
+      ["babel", `export {a as "default'", b as "default'"}\n`, `export { a as "default'", b as "default'" };\n`],
       ["babel-flow", "type A = {|a:1|}\n", "type A = {| a: 1 |};\n"],
       ["flow", "type A = {|a:1|}\n", "type A = {| a: 1 |};\n"],
       ["acorn", "const a = {b:1,  c:'two'}\n", 'const a = { b: 1, c: "two" };\n'],

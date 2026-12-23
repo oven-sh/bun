@@ -32,6 +32,9 @@ impl<'a> PacketReader<'a> {
         self.wrapped.peek()
     }
 
+    // `always`: LLVM inlines nothing that has a cost into a call site it counts as cold, and it
+    // counts the fixed-width arms of `decode_binary_value` as cold.
+    #[inline(always)]
     pub fn read(self, count: usize) -> Result<&'a [u8], AnyMySQLError> {
         self.wrapped.read(count)
     }
@@ -73,7 +76,22 @@ impl<'a> PacketReader<'a> {
         Ok(((u as i32) << 8) >> 8)
     }
 
-    pub fn encode_len_string(self) -> Result<&'a [u8], AnyMySQLError> {
+    /// A row's `string<lenenc>` value, or `None` for NULL. In a text row NULL is the byte 0xfb
+    /// in the place of the length. It is never a length: 251 is `fc fb 00`. A binary row marks
+    /// NULL in its bitmap, but StarRocks also sends that byte as the value, with the bit clear
+    /// (BITMAP and HLL values), and mysql2 reads it as NULL.
+    #[inline]
+    pub fn row_value(self) -> Result<Option<&'a [u8]>, AnyMySQLError> {
+        let offset = self.wrapped.offset.get();
+        if self.wrapped.buffer.get(offset) == Some(&0xfb) {
+            self.wrapped.offset.set(offset + 1);
+            return Ok(None);
+        }
+        self.encode_len_string().map(Some)
+    }
+
+    /// A `string<lenenc>` outside a row. A row value goes through [`Self::row_value`].
+    pub(crate) fn encode_len_string(self) -> Result<&'a [u8], AnyMySQLError> {
         if let Some(result) = decode_length_int(self.peek()) {
             self.skip(result.bytes_read);
             return self.read(usize::lossless_from(result.value));

@@ -44,7 +44,7 @@ pub mod mysql {
         #[path = "CommandType.rs"]
         pub(crate) mod command_type;
         #[path = "EncodeInt.rs"]
-        pub mod encode_int;
+        pub(crate) mod encode_int;
         #[path = "PacketHeader.rs"]
         pub(crate) mod packet_header;
         #[path = "PacketType.rs"]

@@ -1,11 +1,10 @@
 use crate::jsc::JSGlobalObject;
 use crate::mysql::my_sql_value::DateTime;
-use bun_core::{LosslessFrom, parse_int};
+use bun_core::parse_int;
 
 use bun_sql::mysql::protocol::ColumnDefinition41;
 use bun_sql::mysql::protocol::any_mysql_error::AnyMySQLError;
 use bun_sql::mysql::protocol::column_definition41::ColumnFlags;
-use bun_sql::mysql::protocol::encode_int::decode_length_int;
 use bun_sql::mysql::protocol::packet_reader::PacketReader;
 
 use crate::shared::sql_data_cell::SQLDataCell;
@@ -148,20 +147,15 @@ impl<'a> Row<'a> {
         let mut cells = Vec::with_capacity(self.columns.len());
 
         for (index, column) in self.columns.iter().enumerate() {
-            let Some(result) = decode_length_int(reader.peek()) else {
-                return Err(AnyMySQLError::InvalidResultRow);
-            };
-            // The NULL marker is the byte 0xfb alone: a length of 251 is `0xfc 0xfb 0x00`.
-            let mut value = if result.bytes_read == 1 && result.value == 0xfb {
-                reader.skip(result.bytes_read);
-                // this dont matter if is raw because we will sent as null too like in postgres
-                SQLDataCell::null()
-            } else if self.raw {
-                SQLDataCell::raw(reader.encode_len_string()?)
-            } else {
-                reader.skip(result.bytes_read);
-                let string_data = reader.read(usize::lossless_from(result.value))?;
-                self.parse_value(column, string_data)
+            let field = reader.row_value().map_err(|err| match err {
+                AnyMySQLError::InvalidEncodedLength => AnyMySQLError::InvalidResultRow,
+                err => err,
+            })?;
+            let mut value = match field {
+                // NULL is null in raw mode too, as in postgres.
+                None => SQLDataCell::null(),
+                Some(bytes) if self.raw => SQLDataCell::raw(bytes),
+                Some(bytes) => self.parse_value(column, bytes),
             };
             value.set_column(
                 u32::try_from(index).expect("int cast"),

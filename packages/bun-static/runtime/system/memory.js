@@ -28,10 +28,12 @@ function atomically(name, list, at, x = 0, y) {
 /** Converts a relative position. */
 const twice = x => (x === undefined ? x : 2 * Math.trunc(x));
 const toBigInt = x => BigInt.asIntN(64, x);
+const TYPED = Object.getPrototypeOf(Int8Array.prototype);
 const METHODS = {
   __proto__: null,
   fill(given, from, to) {
     const words = $prelude.wordsOf(this);
+    if (!words) return TYPED.fill.call(this, given, from, to);
     if (given === 0n) return (words.fill(0, twice(from), twice(to)), this);
     const [value, part] = [toBigInt(given), words.subarray(twice(from), twice(to))];
     store(part, 0, value);
@@ -39,14 +41,20 @@ const METHODS = {
     return this;
   },
   copyWithin(at, from, to) {
-    return ($prelude.wordsOf(this).copyWithin(twice(at), twice(from), twice(to)), this);
+    const words = $prelude.wordsOf(this);
+    if (!words) return TYPED.copyWithin.call(this, at, from, to);
+    return (words.copyWithin(twice(at), twice(from), twice(to)), this);
   },
   subarray(from, to) {
-    return viewOf(this.constructor, $prelude.wordsOf(this).subarray(twice(from), twice(to)));
+    const words = $prelude.wordsOf(this);
+    if (!words) return TYPED.subarray.call(this, from, to);
+    const [C, part] = [this.constructor, words.subarray(twice(from), twice(to))];
+    if (C === BigInt64Array || C === BigUint64Array) return viewOf(C, part);
+    return new (C?.[Symbol.species] ?? classOf(this))(part.buffer, part.byteOffset, part.length / 2);
   },
   set(source, at) {
-    const words = $prelude.wordsOf(source);
-    words ? $prelude.wordsOf(this).set(words, twice(at)) : twinOf(this).set(source, at);
+    const [own, words] = [$prelude.wordsOf(this), $prelude.wordsOf(source)];
+    own && words ? own.set(words, twice(at)) : TYPED.set.call(this, source, at);
   },
 };
 /** An element is read and written in one piece, since another thread may share it. */
@@ -59,34 +67,64 @@ function store(words, at, value) {
   [PAIR[0], PAIR[1]] = [Number(value & 0xffffffffn), Number(value >> 32n)];
   if (at === (at | 0)) $prelude.copyPair(words, at, PAIR, 0);
 }
-const twinOf = view => $prelude.engine("new", view.constructor, view.buffer, view.byteOffset, view.length);
-const indexIn = key => (typeof key === "string" && `${+key}` === key ? +key : undefined);
+const classOf = view => (view[Symbol.toStringTag] === "BigInt64Array" ? BigInt64Array : BigUint64Array);
+const indexIn = key =>
+  typeof key !== "string" ? undefined : `${+key}` === key ? +key : key === "-0" ? NaN : undefined;
 class Handler {
   constructor(C, words) {
     this.C = C;
     this.words = words;
+    /** Whether it has got a property or another prototype. */
+    this.isChanged = false;
+  }
+  isOverridden(target, key) {
+    if (key === Symbol.toStringTag || indexIn(key) !== undefined) return false;
+    for (let o = target; o !== this.C.prototype; o = Object.getPrototypeOf(o))
+      if (!o || Object.hasOwn(o, key)) return true;
+    return false;
   }
   get(target, key, view) {
-    if (key in METHODS) return METHODS[key];
+    if (this.isChanged && this.isOverridden(target, key)) return Reflect.get(target, key, view);
+    const method = METHODS[key];
+    if (method) return method;
     const { words, C } = this;
     if (key === "constructor") return C;
     if (key === "length") return words.length / 2;
     if (key === "buffer" || key === "byteLength" || key === "byteOffset") return words[key];
     if (key === Symbol.toStringTag) return C.name;
     const at = indexIn(key);
-    if (at !== undefined && !this.has(target, key)) return;
-    if (at !== undefined) return load(words, at, C === BigInt64Array);
-    if (!Object.hasOwn(Object.getPrototypeOf(C.prototype), key)) return target[key];
-    return (...args) => $prelude.engine("call", target[key], view, ...args);
+    if (at === undefined) return Reflect.get(target, key, view);
+    if (this.hasElement(at)) return load(words, at, C === BigInt64Array);
   }
-  set(target, key, value) {
+  set(target, key, value, view) {
     const at = indexIn(key);
-    if (at === undefined) return Reflect.set(target, key, value);
+    if (at === undefined) return Reflect.set(target, key, value, view);
+    if ($prelude.wordsOf(view) !== this.words) return !this.hasElement(at) || Reflect.set({}, key, value, view);
     return (store(this.words, at, toBigInt(value)), true);
+  }
+  hasElement(at) {
+    return Number.isInteger(at) && at >= 0 && 2 * at < this.words.length;
   }
   has(target, key) {
     const at = indexIn(key);
-    return at === undefined ? key in target : Number.isInteger(at) && at >= 0 && 2 * at < this.words.length;
+    return at === undefined ? key in target : this.hasElement(at);
+  }
+  defineProperty(target, key, d) {
+    const at = indexIn(key);
+    if (at === undefined) return ((this.isChanged = true), Reflect.defineProperty(target, key, d));
+    if (!this.hasElement(at) || "get" in d || "set" in d || [d.configurable, d.enumerable, d.writable].includes(false))
+      return false;
+    return ("value" in d && store(this.words, at, toBigInt(d.value)), true);
+  }
+  deleteProperty(target, key) {
+    return !this.hasElement(indexIn(key)) && Reflect.deleteProperty(target, key);
+  }
+  setPrototypeOf(target, prototype) {
+    return ((this.isChanged = true), Reflect.setPrototypeOf(target, prototype));
+  }
+  /** See "mayHaveMore" of open/proxies.js. */
+  preventExtensions(target) {
+    return ($prelude.setWords(target, this.words), Reflect.preventExtensions(target));
   }
   ownKeys(target) {
     return [...Array.from({ length: this.words.length / 2 }, (_, n) => `${n}`), ...Reflect.ownKeys(target)];
@@ -98,7 +136,8 @@ class Handler {
   }
 }
 function crossing() {
-  return twinOf(this);
+  const words = $prelude.wordsOf(this);
+  return $prelude.engine("new", classOf(this), words.buffer, words.byteOffset, words.length / 2);
 }
 function viewOf(C, words) {
   const view = new Proxy(Object.create(C.prototype), new Handler(C, words));

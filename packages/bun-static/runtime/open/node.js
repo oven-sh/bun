@@ -224,7 +224,9 @@ HOST["node:util.isDeepStrictEqual"] = function isDeepStrictEqual(a, b, options) 
 HOST["node:util.types"].isProxy = function test(x) {
   return (
     $runtimeOnly(),
-    $is(x, "host") ? !!forward(test, undefined, x) : isProxy(x) && x !== environment && !$hasOwn(x, "$$primitive")
+    $is(x, "host")
+      ? !!forward(test, undefined, x)
+      : isProxy(x) && x !== environment && !$hasOwn(x, "$$primitive") && !isBigView(x)
   );
 };
 function hasOnlyElements(x) {

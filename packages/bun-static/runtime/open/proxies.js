@@ -9,6 +9,8 @@ function bindingDescriptor(target, key, isForValue) {
     : flags & PERMANENT || $state(target) & CLOSED;
   if (flags < 0 ? hasLastIndex(target, key) : binds && !isRemote(target)) return describe(target, key);
 }
+/** The target of a view of BigInts does not have the elements. */
+const mayHaveMore = target => isExtensible(target) || (isBigView(target) && !isProxy(target));
 /** Whether a property that is `own` could be defined as `d`. */
 function isCompatible(d, own, mayGrow) {
   if (!own || own.configurable) return !!own || mayGrow;
@@ -29,7 +31,7 @@ function checkedDescriptor(target, key, result) {
       throwTypeError("When 'getOwnPropertyDescriptor' returns undefined, the 'target' of a Proxy should be extensible");
     return;
   }
-  const [mayGrow, d] = [isExtensible(target), completed(toDescriptor(result))];
+  const [mayGrow, d] = [mayHaveMore(target), completed(toDescriptor(result))];
   if (!isCompatible(d, own, mayGrow))
     throwTypeError("Result from 'getOwnPropertyDescriptor' fails the IsCompatiblePropertyDescriptor test");
   if (!d.configurable && (!own || own.configurable))
@@ -44,7 +46,7 @@ function checkedDescriptor(target, key, result) {
 }
 function brokenDefinition(target, key, d) {
   "use shared";
-  const [own, mayGrow] = [describe(target, key), isExtensible(target)];
+  const [own, mayGrow] = [describe(target, key), mayHaveMore(target)];
   const undefinedThere = "even though getOwnPropertyDescriptor of the Proxy's target returned undefined";
   if (!own && !mayGrow) return `returned true ${undefinedThere} and the target is non-extensible`;
   if (!own) return d.configurable === false ? `returned true for a non-configurable field ${undefinedThere}` : "";
@@ -86,7 +88,7 @@ function checkedKeys(target, result) {
       throwTypeError("Proxy handler's 'ownKeys' trap result must not contain any duplicate names");
   }
   if (isRemote(target)) return keys;
-  const [mayGrow, permanent, others] = [isExtensible(target), [], []];
+  const [mayGrow, permanent, others] = [mayHaveMore(target), [], []];
   for (const key of listOnly(ownKeys(target)))
     $push(bindingDescriptor(target, key, false)?.configurable === false ? permanent : others, key);
   for (const list of mayGrow ? [permanent] : [permanent, others])

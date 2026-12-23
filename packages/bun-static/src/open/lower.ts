@@ -232,7 +232,7 @@ export class OpenLowering extends Lowering {
         otherwise,
       );
     }
-    super.checkReceiver(expected, otherwise);
+    super.checkReceiver(expected, () => (this.#forwardIfBigView(expected), otherwise()));
     if (
       expected === "%typed" &&
       this.#detaches &&
@@ -240,6 +240,16 @@ export class OpenLowering extends Lowering {
       !/^(set|subarray|sort|toSorted)$/.test(this.fn.name)
     )
       this.if(this.denseLength(this.receiver), undefined, () => void this.helper("checkAttached", this.receiver));
+  }
+  /** A view of BigInts that the system library has made is a proxy, which the engine has a real view for. */
+  #forwardIfBigView(expected: string) {
+    const { given, receiver } = this;
+    if (expected !== "%typed" || !this.snapshot.parts || !given) return;
+    this.if(this.helper("isBigView", this.emit("any", [receiver])), () =>
+      this.end("ret", [
+        this.helperWith("engine", [this.const("call"), this.const(this.code.root.native), receiver], given),
+      ]),
+    );
   }
   get #detaches(): boolean {
     return this.snapshot.realm.__mentions.transfer;
@@ -256,6 +266,7 @@ export class OpenLowering extends Lowering {
         this.if(this.is(spread ? this.get(regs[0], this.const(n)) : regs[n], "%object"), () => this.jump(other));
     this.branch(this.emit("isRegular", [this.receiver], found.needs), fits, other);
     this.block = other;
+    this.#forwardIfBigView(found.kind);
     const operands = [this.receiver, spread ? regs[0] : this.emit("array", regs)].map(r => this.emit("any", [r]));
     this.end("ret", [this.emit("call", [this.const(found.steps), this.const(undefined), ...operands], {})]);
     this.block = fits;

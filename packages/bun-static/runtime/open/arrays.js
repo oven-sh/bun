@@ -527,6 +527,7 @@ const checkAttached = view =>
 const NO_VIEW = "Receiver should be a typed array view";
 const NO_VIEW_AT_ALL = `${NO_VIEW} but was not an object`;
 const viewOnly = x => ($is(x, "typed") ? x : throwTypeError($is(x, "object") ? NO_VIEW : NO_VIEW_AT_ALL));
+const isBigView = x => __inParts && $is(x, "object") && $hasOwn(x, "$$words");
 const attachedView = x => (checkAttached(viewOnly(x)), viewOnly(x));
 const copyOfView = view => new VIEWS[view.$$kindOfArray](view);
 function binarySpecies(o, otherwise) {

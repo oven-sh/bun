@@ -275,12 +275,18 @@ fn parser_of_script(path: &[u8], text: &[u8], options: &FormatOptions) -> Pretti
     // oxfmt doesn't parse Flow.
     let knows_flow = !options.flavor.is_oxfmt();
     let named = (options.parser.as_deref()).and_then(PrettierParser::from_name);
-    let parser = named.unwrap_or_else(|| match ScriptKind::from_file_name(path) {
-        Some(ScriptKind::Ts | ScriptKind::Tsx) => PrettierParser::TypeScript,
-        _ if knows_flow && ends_in(path, b".js.flow") => PrettierParser::Flow,
-        _ => PrettierParser::Babel,
+    let is_typescript_file = matches!(
+        ScriptKind::from_file_name(path),
+        Some(ScriptKind::Ts | ScriptKind::Tsx)
+    );
+    let parser = named.unwrap_or_else(|| match is_typescript_file {
+        true => PrettierParser::TypeScript,
+        false if knows_flow && ends_in(path, b".js.flow") => PrettierParser::Flow,
+        false => PrettierParser::Babel,
     });
     match parser {
+        // Prettier takes its `f<T>(a)` for comparisons, or prints commas that only Flow allows.
+        _ if is_typescript_file && !parser.is_typescript() => PrettierParser::BabelTs,
         PrettierParser::Babel if knows_flow && bun_lint::linter::is_flow_file(text, path) => {
             PrettierParser::BabelFlow
         }

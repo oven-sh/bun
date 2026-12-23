@@ -101,10 +101,15 @@ impl<'a> Case<'a> {
 
     /// `None` if `bun fmt` doesn't have one of them.
     fn options(&self, parser: &[u8]) -> Option<FormatOptions> {
+        let mut filepath = self.filepath.to_vec();
+        // `bun fmt` would read it as TypeScript, and the check is there for Flow's parser.
+        if parser == b"flow" && (filepath.ends_with(b"ts") || filepath.ends_with(b".tsx")) {
+            filepath.extend_from_slice(b".js.flow");
+        }
         // `bun fmt` doesn't format HTML in templates and code blocks by default yet, but these tests expect it.
         let mut options = FormatOptions {
             embedded_html: true,
-            filepath: Some(self.filepath.into()),
+            filepath: Some(filepath.into()),
             parser: (!parser.is_empty()).then(|| parser.into()),
             ..FormatOptions::default()
         };

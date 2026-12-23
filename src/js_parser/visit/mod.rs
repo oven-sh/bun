@@ -19,6 +19,7 @@ use crate::parser::{
     PrependTempRefsOpts, Ref, RelocateVarsMode, StmtsKind, StrictModeFeature, StringVoidMap,
     UsedAs, VisitArgsOpts, VisitDeclOpts, is_eval_or_arguments,
 };
+use crate::react_compiler_host::CandidateParent;
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_ast as js_ast;
 use bun_ast::G::{Decl, PropertyKind};
@@ -29,6 +30,7 @@ use bun_ast::scope::{Kind as ScopeKind, Member as ScopeMember};
 use bun_ast::symbol::Kind as SymbolKind;
 use bun_ast::{B, Binding, BindingNodeIndex, E, Expr, ExprData, G, S, Stmt, StmtData};
 use bun_collections::VecExt;
+use bun_sort::SortByNumber;
 // `parser::SideEffects` is a stub enum without the assoc fns; the real
 // `should_keep_stmt_in_dead_control_flow` lives on `ast::side_effects::SideEffects`.
 use crate::scan::scan_side_effects::SideEffects;
@@ -227,8 +229,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
 
-        if let HookCalls::Seen(hook) = &self.react_refresh.hook_calls {
-            self.handle_react_refresh_post_visit_function_body(&mut stmts, hook.signature_cb);
+        if let HookCalls::Seen(hook) = &mut self.react_refresh.hook_calls {
+            hook.signed_declarator = rc_candidate.signed_declarator();
+            let signature_cb = hook.signature_cb;
+            self.handle_react_refresh_post_visit_function_body(&mut stmts, signature_cb);
         }
 
         if self
@@ -352,10 +356,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let can_replace_exports =
             IS_POSSIBLY_DECL_TO_REMOVE && self.enclosing_namespace_arg_ref.is_none();
         let mut j: usize = 0;
+        // See `is_bound_again`. Made for the first declarator that asks.
+        let mut last_bound: Option<Vec<(u32, u32)>> = None;
         // Iterate by index so kept entries can be written back through `decls[j]`
         // while scanning ahead.
         'outer: for i in 0..decls.len() {
-            let decl = &mut decls[i];
+            let (decl, later) = decls[i..].split_first_mut().expect("infallible: i < len");
 
             self.visit_binding(decl.binding, None);
 
@@ -379,10 +385,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
 
-                if self.options.features.react_fast_refresh {
-                    self.react_refresh.last_hook_seen = None;
-                }
-
                 debug_assert!(
                     !self.scan_only,
                     "only_scan_imports_and_do_not_visit must not run this."
@@ -394,7 +396,27 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && let Some(in_hoc) = self.react_compiler_candidate_expr(&val)
                 {
                     self.react_compiler_candidate_name = Some(id.r#ref);
-                    self.react_compiler_in_react_hoc = in_hoc;
+                    if in_hoc {
+                        self.react_compiler_candidate_parent = CandidateParent::ReactHoc;
+                    }
+                }
+                if self.options.features.react_fast_refresh {
+                    self.react_refresh.last_hook_seen = None;
+                    // Only where `s_local` puts the statement, or the assignments of a relocated `var`, in `stmts`, and
+                    // where the binding still holds the function after the statement.
+                    if let BData::BIdentifier(id) = decl.binding.data
+                        && matches!(val.data, ExprData::EArrow(_) | ExprData::EFunction(_))
+                        && replacement.is_none()
+                        && !kind.is_using()
+                        && !(is_export && self.enclosing_namespace_arg_ref.is_some())
+                        && !(self.leaves_out_var_require && self.is_var_require(id.r#ref))
+                        && !(kind == LocalKind::KVar
+                            && !later.is_empty()
+                            && self.is_bound_again(id.r#ref, i, later, &mut last_bound))
+                    {
+                        self.react_compiler_candidate_name = Some(id.r#ref);
+                        self.react_compiler_candidate_parent = CandidateParent::SignedDeclarator;
+                    }
                 }
                 // If "let a = Number(macro())" were folded, `visit_decl` would take "a" for a constant.
                 let restructure = self.options.features.minify_restructure;
@@ -419,7 +441,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 (self.is_control_flow_dead, self.is_in_dead_clause) = was_dead;
                 self.options.features.minify_restructure = restructure;
                 self.react_compiler_candidate_name = None;
-                self.react_compiler_in_react_hoc = false;
+                self.react_compiler_candidate_parent = CandidateParent::Other;
                 if let BData::BIdentifier(_) = decl.binding.data {
                     self.keep_unnamed(written, &mut val);
                 }
@@ -668,6 +690,37 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         j
+    }
+
+    /// `var a = 1, a = 2`: whether a declarator after the one at `index`, which binds `binding`, gives it a value again.
+    /// Each declaration of a `var` has a symbol of its own, linked to the one that stands for all of them.
+    ///
+    /// `last_bound` has, for each name that the declarators of `later` give a value, the index of the last one that
+    /// does. `later` is those after `index`, and one walk of them answers for the rest of the statement.
+    fn is_bound_again(
+        &self,
+        binding: Ref,
+        index: usize,
+        later: &[G::Decl],
+        last_bound: &mut Option<Vec<(u32, u32)>>,
+    ) -> bool {
+        let name_of = |r: Ref| js_ast::symbol::follow_symbols(&self.symbols, r).inner_index();
+        let last_bound = last_bound.get_or_insert_with(|| {
+            let mut bound = Vec::new();
+            for (offset, decl) in later.iter().enumerate() {
+                if decl.value.is_some() {
+                    decl.binding.for_each_identifier(|name| {
+                        bound.push((name_of(name.ref_), (index + 1 + offset) as u32))
+                    });
+                }
+            }
+            bound.sort_by_number(|&(name, at)| (name, core::cmp::Reverse(at)));
+            bound.dedup_by_key(|&mut (name, _)| name);
+            bound
+        });
+        last_bound
+            .binary_search_by_key(&name_of(binding), |&(name, _)| name)
+            .is_ok_and(|found| last_bound[found].1 as usize > index)
     }
 
     /// The result of a macro is inlined for a "let" too. An assignment that comes later is an error.

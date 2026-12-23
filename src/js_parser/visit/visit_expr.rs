@@ -15,6 +15,7 @@ use crate::parser::{
     ReactRefresh, Ref, StrictModeFeature, Substituted, ThenCatchChain, TransposeState, UsedAs,
     VisitArgsOpts, prefill,
 };
+use crate::react_compiler_host::CandidateParent;
 use crate::scan::scan_side_effects::SideEffects;
 use bun_alloc::ArenaVecExt as _;
 use bun_ast as js_ast;
@@ -1840,7 +1841,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             };
             // Upstream only checks a function's immediate parent call, so the `fn` in `memo(forwardRef(fn))` counts too.
             if p.react_compiler.is_some() && p.react_compiler_candidate_expr(&expr) == Some(true) {
-                p.react_compiler_in_react_hoc = true;
+                p.react_compiler_candidate_parent = CandidateParent::ReactHoc;
             }
             let was_in_macro_args = p.is_in_macro_args;
             p.is_in_macro_args |= is_macro_ref;
@@ -1848,7 +1849,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 p.visit_expr_as(arg, arg_used_as);
                 arg_used_as = UsedAs::Value;
                 p.react_compiler_candidate_name = None;
-                p.react_compiler_in_react_hoc = false;
+                p.react_compiler_candidate_parent = CandidateParent::Other;
             }
 
             // Restore saved state.
@@ -2327,7 +2328,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.fn_or_arrow_data_visit = old_fn_or_arrow_data;
         p.while_loading.functions_around -= entered;
 
-        if let HookCalls::Seen(hook) = p.react_refresh.replace_hook_calls(prev_hook_calls)
+        if let HookCalls::Seen(mut hook) = p.react_refresh.replace_hook_calls(prev_hook_calls)
             && let Some(mut nearest_stmt_list) = p.nearest_stmt_list.take()
         {
             nearest_stmt_list.push(p.get_react_refresh_hook_signal_decl(hook.signature_cb));
@@ -2336,7 +2337,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.handle_react_refresh_post_visit_function_body(&mut stmts_list, hook.signature_cb);
             e_.body.stmts = bun_ast::StoreSlice::new_mut(stmts_list.into_bump_slice_mut());
 
-            *e = p.get_react_refresh_hook_signal_init(&hook, expr);
+            hook.signed_declarator = rc_candidate.signed_declarator();
+            p.sign_react_refresh_function(&hook, e);
             return;
         }
 
@@ -2399,7 +2401,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         {
             nearest_stmt_list.push(p.get_react_refresh_hook_signal_decl(hook.signature_cb));
             p.nearest_stmt_list = Some(nearest_stmt_list);
-            *e = p.get_react_refresh_hook_signal_init(&hook, expr);
+            p.sign_react_refresh_function(&hook, e);
         }
     }
     #[inline(never)] // PERF(port:frame): see e_jsx_element.

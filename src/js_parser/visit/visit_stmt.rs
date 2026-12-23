@@ -939,21 +939,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
 
-        if p.options.features.react_fast_refresh {
+        // An export that is taken out leaves no function to sign. `s_local` registers what replaces it.
+        if p.options.features.react_fast_refresh && !mark_as_dead {
             if let HookCalls::Seen(hook) = hook_calls {
-                let signature_cb = hook.signature_cb;
-                stmts.push(p.get_react_refresh_hook_signal_decl(signature_cb));
-                let init = p.get_react_refresh_hook_signal_init(
-                    &hook,
-                    Expr::init_identifier(name_ref, bun_ast::Loc::EMPTY),
-                );
-                stmts.push(p.s(
-                    S::SExpr {
-                        value: init,
-                        ..Default::default()
-                    },
-                    bun_ast::Loc::EMPTY,
-                ));
+                stmts.push(p.get_react_refresh_hook_signal_decl(hook.signature_cb));
+                stmts.push(p.react_refresh_signature_stmt(&hook, name_ref));
             }
 
             if p.is_in_module_scope() {
@@ -1189,6 +1179,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if relocated.ok {
                 if let Some(new_stmt) = relocated.stmt {
                     stmts.push(new_stmt);
+                    if p.options.features.react_fast_refresh {
+                        p.append_react_refresh_signatures(stmts, data.decls.slice());
+                    }
                 }
 
                 return;
@@ -1208,26 +1201,29 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         stmts.push(*stmt);
 
-        if p.options.features.react_fast_refresh && p.is_in_module_scope() {
-            for decl in data.decls.slice() {
-                'try_register: {
-                    let Some(val) = decl.value else {
-                        break 'try_register;
-                    };
-                    if !p.makes_react_component(val) {
-                        break 'try_register;
+        if p.options.features.react_fast_refresh {
+            p.append_react_refresh_signatures(stmts, data.decls.slice());
+            if p.is_in_module_scope() {
+                for decl in data.decls.slice() {
+                    'try_register: {
+                        let Some(val) = decl.value else {
+                            break 'try_register;
+                        };
+                        if !p.makes_react_component(val) {
+                            break 'try_register;
+                        }
+                        let id = match decl.binding.data {
+                            js_ast::binding::Data::BIdentifier(b) => b.r#ref,
+                            _ => break 'try_register,
+                        };
+                        let original_name = p.symbols[id.inner_index() as usize].original_name;
+                        p.handle_react_refresh_register(
+                            stmts,
+                            original_name,
+                            id,
+                            ReactRefreshExportKind::Named,
+                        );
                     }
-                    let id = match decl.binding.data {
-                        js_ast::binding::Data::BIdentifier(b) => b.r#ref,
-                        _ => break 'try_register,
-                    };
-                    let original_name = p.symbols[id.inner_index() as usize].original_name;
-                    p.handle_react_refresh_register(
-                        stmts,
-                        original_name,
-                        id,
-                        ReactRefreshExportKind::Named,
-                    );
                 }
             }
         }

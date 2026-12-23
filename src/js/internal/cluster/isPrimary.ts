@@ -1,14 +1,23 @@
 // tiny module to shortcut getting access to this boolean without loading the entire node:cluster module
 let child: $BunModules["internal/cluster/child"] | undefined;
+// `process` keeps the messages and the disconnect request of the primary for the entry point of a worker that start-up set up.
+let keepsChannelEventsForEntryPoint = false;
 
-function loadChild(): $BunModules["internal/cluster/child"] {
-  if (child !== undefined) return child;
+/** `aheadOfProgram`: the call of start-up, before the preloads and the entry point. */
+function loadChild(aheadOfProgram?: boolean): $BunModules["internal/cluster/child"] {
   if (CAN_BE_CLUSTER_WORKER) {
-    child = require("internal/cluster/child");
-    if (Bun.isMainThread && process.argv[1] && process.env.NODE_UNIQUE_ID) {
-      child._setupWorker();
-      // Make sure it's not accidentally inherited by child processes.
-      delete process.env.NODE_UNIQUE_ID;
+    if (child === undefined) {
+      child = require("internal/cluster/child");
+      if (Bun.isMainThread && process.argv[1] && process.env.NODE_UNIQUE_ID) {
+        child._setupWorker();
+        // Make sure it's not accidentally inherited by child processes.
+        delete process.env.NODE_UNIQUE_ID;
+        keepsChannelEventsForEntryPoint = aheadOfProgram === true;
+      }
+    } else if (keepsChannelEventsForEntryPoint) {
+      // A preload that asks can wait for what is kept, through `cluster.worker` or a server that closes on the request.
+      keepsChannelEventsForEntryPoint = false;
+      ($bindgen("node_cluster_binding.bind.ts", "releaseChannelEvents") as () => void)();
     }
     return child;
   }

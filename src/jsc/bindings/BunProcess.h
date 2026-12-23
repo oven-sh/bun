@@ -76,7 +76,7 @@ class Process : public WebCore::JSEventEmitter {
     // By number. The async context that a signal's first listener was added in, if any signal has one.
     static constexpr size_t signalCount = 65;
     std::unique_ptr<std::array<WriteBarrier<Unknown>, signalCount>> m_asyncContextsOfSignals;
-    // Pairs: a message, and the descriptor that came with it or undefined.
+    // Pairs: a message, and the descriptor that came with it or undefined. Null is with a request of the primary of a cluster.
     WTF::Deque<HeldChannelValue> m_heldChannelMessages;
     bool m_holdsChannelEvents = false;
     bool m_heldDisconnect = false;
@@ -129,7 +129,10 @@ public:
 
     // Opens the IPC channel ahead of the program, unless a preload did. What arrives waits for the first listener (node:cluster's Worker adds one for 'message'), as if that had opened it.
     void openChannelOfClusterWorker(Zig::GlobalObject*);
+    // A worker that was set up ahead of the program has its listeners already. What arrives waits for the entry point or for a listener of the program.
+    void holdChannelEvents() { m_holdsChannelEvents = true; }
     bool holdMessage(JSValue message, JSValue fd);
+    bool holdRequestOfPrimary(JSValue message);
     bool holdDisconnect() { return m_heldDisconnect = m_holdsChannelEvents; }
     void releaseChannelEvents();
 

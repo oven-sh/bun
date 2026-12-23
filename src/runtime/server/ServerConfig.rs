@@ -710,7 +710,8 @@ impl ServerConfig {
 
             // If this is a node:cluster child, let's default to SO_REUSEPORT.
             // That way you don't have to remember to set reusePort: true in Bun.serve() when using node:cluster.
-            reuse_port: env.get(b"NODE_UNIQUE_ID").is_some(),
+            reuse_port: env.get(b"NODE_UNIQUE_ID").is_some()
+                || bun_jsc::virtual_machine::is_set_up_cluster_worker(),
             ..ServerConfig::default()
         };
         let mut hostname: Option<ZBox> = None;

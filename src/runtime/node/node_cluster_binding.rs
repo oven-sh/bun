@@ -21,6 +21,11 @@ pub(crate) use crate::ipc::InternalMsgHolder;
 
 bun_output::declare_scope!(IPC, visible);
 
+unsafe extern "C" {
+    /// Whether `process` kept the message for a program that has not run yet.
+    safe fn Process__holdRequestOfPrimary(global: &JSGlobalObject, message: JSValue) -> bool;
+}
+
 // ArrayHashMap::new() is not const, so the global is lazily seeded on first
 // access via `with_child_singleton()`.
 // One for each JS thread: a `Strong` belongs to the VM that made it.
@@ -65,16 +70,26 @@ pub(crate) fn handle_internal_message_child(
 ) -> JsResult<()> {
     bun_output::scoped_log!(IPC, "handleInternalMessageChild");
 
-    // A worker that hasn't loaded node:cluster has no server to close first. If it loads later, it finds the message.
-    if !is_child_listening()
-        && message.is_object()
-        && let Some(act) = message.get(global, "act")?
-        && act.is_string()
-        && act.to_bun_string(global)?.eq_ascii(b"disconnect")
-    {
-        crate::hw_exports::close_child_ipc(global);
+    if !is_child_listening() {
+        // A worker that hasn't loaded node:cluster has no server to close first. If it loads later, it finds the message.
+        if message.is_object()
+            && let Some(act) = message.get(global, "act")?
+            && act.is_string()
+            && act.to_bun_string(global)?.eq_ascii(b"disconnect")
+        {
+            crate::hw_exports::close_child_ipc(global);
+        }
+    } else if Process__holdRequestOfPrimary(global, message) {
+        return Ok(());
     }
+    deliver_internal_message_child(global, message, handle)
+}
 
+pub(crate) fn deliver_internal_message_child(
+    global: &JSGlobalObject,
+    message: JSValue,
+    handle: JSValue,
+) -> JsResult<()> {
     let listener = with_child_singleton(|it| it.cb.get().zip(it.worker.get()));
     let Some((cb, worker)) = listener else {
         // Queued messages drop their handle; the cluster listener is
@@ -315,6 +330,10 @@ pub(crate) fn channel_ignore_one_disconnect_event_listener() {
     let vm = VirtualMachine::get();
     vm.channel_ref_should_ignore_one_disconnect_event_listener
         .set(true);
+}
+
+pub(crate) fn release_channel_events() {
+    VirtualMachine::get().release_cluster_worker();
 }
 
 // HOST_EXPORT(Bun__shouldIgnoreOneDisconnectEventListener, c)

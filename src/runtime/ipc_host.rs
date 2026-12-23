@@ -487,6 +487,13 @@ pub(crate) fn ensure_process_ipc_initialized(global: &JSGlobalObject) {
 pub(crate) fn deliver_held_ipc_message(global: &JSGlobalObject, message: JSValue, fd: JSValue) {
     crate::dispatch::fold(if fd.is_undefined() {
         IPCInstance::handle_ipc_message(&DecodedIPCMessage::Data(message), fd)
+    } else if fd.is_null() {
+        let _entered = global.bun_vm().enter_event_loop_scope();
+        crate::node::node_cluster_binding::deliver_internal_message_child(
+            global,
+            message,
+            JSValue::NULL,
+        )
     } else {
         IPC::deliver_held_handle(global, message, fd)
     });

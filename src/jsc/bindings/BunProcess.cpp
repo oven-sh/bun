@@ -1695,10 +1695,12 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
             }
             auto totalListenerCount = messageListenerCount + disconnectListenerCount;
             if (isAdded) {
-                if (Bun__GlobalObject__hasIPC(global)
-                    && totalListenerCount == 1) {
-                    JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__ensureProcessIPCInitialized>(global);
-                    Bun__refChannelUnlessOverridden(global);
+                if (Bun__GlobalObject__hasIPC(global)) {
+                    if (totalListenerCount == 1) {
+                        JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__ensureProcessIPCInitialized>(global);
+                        Bun__refChannelUnlessOverridden(global);
+                    }
+                    // Past the first listener only a worker that was set up ahead of the program still holds something.
                     global->processObject()->releaseChannelEvents();
                 }
             } else {
@@ -6191,7 +6193,8 @@ extern "C" void Process__emitMessageEvent(Zig::GlobalObject* global, EncodedJSVa
 extern "C" void Process__emitDisconnectEvent(Zig::GlobalObject* global)
 {
     auto* process = global->processObject();
-    if (process->holdDisconnect())
+    // The set-up of a worker listens for it, to exit a worker that lost its primary.
+    if (!Bun__shouldIgnoreOneDisconnectEventListener(global) && process->holdDisconnect())
         return;
     auto& vm = JSC::getVM(global);
     auto ident = Identifier::fromString(vm, "disconnect"_s);
@@ -6226,6 +6229,31 @@ bool Process::holdMessage(JSValue message, JSValue fd)
 extern "C" bool Process__holdMessage(Zig::GlobalObject* global, EncodedJSValue message, EncodedJSValue fd)
 {
     return global->processObject()->holdMessage(JSValue::decode(message), JSValue::decode(fd));
+}
+
+bool Process::holdRequestOfPrimary(JSValue message)
+{
+    if (!m_holdsChannelEvents) [[likely]]
+        return false;
+    // The one message of a primary that answers nothing the worker asked. It closes the channel, so it waits behind the messages that the program has not had yet.
+    auto* object = message.getObject();
+    JSValue act = object ? object->getDirect(vm(), Identifier::fromString(vm(), "act"_s)) : JSValue();
+    if (!act || !act.isString() || !WTF::equal(JSC::asString(act)->tryGetValue()->impl(), "disconnect"_s))
+        return false;
+    Locker locker { cellLock() };
+    m_heldChannelMessages.append({ WriteBarrier<Unknown>(vm(), this, message) });
+    m_heldChannelMessages.append({ WriteBarrier<Unknown>(vm(), this, jsNull()) });
+    return true;
+}
+
+extern "C" bool Process__holdRequestOfPrimary(Zig::GlobalObject* global, EncodedJSValue message)
+{
+    return global->processObject()->holdRequestOfPrimary(JSValue::decode(message));
+}
+
+extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__Process__releaseChannelEvents(Zig::GlobalObject* global)
+{
+    global->processObject()->releaseChannelEvents();
 }
 
 // One event a task, so that ticks and microtasks run between them as they do between the messages of a read.

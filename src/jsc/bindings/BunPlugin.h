@@ -92,6 +92,8 @@ public:
         }
 
         std::unique_ptr<VirtualModuleMap> virtualModules;
+        // The build.module() functions whose names are mocked. removeModuleMock() puts them back.
+        VirtualModuleMap mockedVirtualModules = {};
         bool mustDoExpensiveRelativeLookup = false;
         // Set right before requestImportModule(), to tell moduleLoaderResolve() it's a script's import(), which can't use NUL-prefixed keys.
         bool isResolvingImportCall = false;
@@ -260,6 +262,7 @@ public:
         bool hasVirtualModules() const { return virtualModules != nullptr; }
 
         void addModuleMock(JSC::VM& vm, const String& path, JSC::JSObject* mock);
+        void removeModuleMock(const String& path);
 
         std::optional<String> resolveVirtualModule(const String& path, const String& from);
 
@@ -269,6 +272,7 @@ public:
             ++timesCleared;
             requiredModules.clear();
             virtualModules = nullptr;
+            mockedVirtualModules.clear();
             mustDoExpensiveRelativeLookup = false;
             displacedPreloadModuleMocks.clear();
             runningModuleMocks.clear();

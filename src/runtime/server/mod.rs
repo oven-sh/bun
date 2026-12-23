@@ -2000,6 +2000,8 @@ impl<const SSL: bool> NewServer<SSL> {
                     Address::Unix(unix.as_zstr().as_bytes())
                 }
             };
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            let addr = static_tier::lent_socket(addr).unwrap_or(addr);
             (addr, cfg.http1 || cfg.http2, cfg.get_usockets_options())
         };
         let listen = || {

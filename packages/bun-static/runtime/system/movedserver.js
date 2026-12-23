@@ -46,8 +46,13 @@ function optionsForEngine(listener, given) {
     websocket: convertedWebSocket(listener, options.websocket),
   };
 }
-const refuse = () => new Response(null, { status: 503 });
+/** Makes the client ask again on a new connection. The address is relative, since a proxy may have changed the rest. */
+function reconnect({ url }) {
+  const location = "./" + url.slice(url.split("?", 1)[0].lastIndexOf("/") + 1);
+  return new Response(null, { status: 307, headers: { location, connection: "close" } });
+}
 /** For requests that had begun to arrive at the static server. The contents of the other routes are the engine's. */
-const onlyHandlers = routes => convertedRoutes(routes, route => (typeof route === "object" && route ? refuse : route));
+const onlyHandlers = routes =>
+  convertedRoutes(routes, route => (typeof route === "object" && route ? reconnect : route));
 
-module.exports = { optionsForEngine, onlyHandlers, refuse };
+module.exports = { optionsForEngine, onlyHandlers, reconnect };

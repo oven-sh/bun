@@ -255,15 +255,22 @@ class Listener {
     withTrialServer(options, trial => trial.reload(given));
     if (!this.isListening) return;
     const [{ port }, isHeld] = [this, this.#isHeld];
-    this.stop(false);
     const converted = require("./movedserver").optionsForEngine(this, options);
-    this.real = $inEngine("Bun.serve")({ __proto__: converted, ...this.place, port });
+    let real;
+    try {
+      $sys.serverLend(this.id, true);
+      real = $inEngine("Bun.serve")({ __proto__: converted, ...this.place, port });
+    } finally {
+      $sys.serverLend(this.id, false);
+    }
+    this.stop(false, "");
+    this.real = real;
     if (!isHeld) this.real.unref();
     this.#reloadInEngine(given);
   }
   /** The connections that are still here get the new handlers too. */
   #reloadInEngine(given) {
-    const { optionsForEngine, onlyHandlers, refuse } = require("./movedserver");
+    const { optionsForEngine, onlyHandlers, reconnect } = require("./movedserver");
     const converted = optionsForEngine(this, given);
     this.real.reload(converted);
     const { error, webSocket, websocket } = $optionsIn(given);
@@ -273,12 +280,12 @@ class Listener {
     if (!this.isOpen) return;
     const { fetch, routes = converted.static } = converted;
     const read = routes => readOptions({ __proto__: null, fetch, routes }, this);
-    this.configure(read(onlyHandlers(routes)) ?? read({ "/*": refuse }));
+    this.configure(read(onlyHandlers(routes)) ?? read({ "/*": reconnect }));
   }
   closeIdle() {
     return this.#isClosing ? 0 : call($sys.serverCloseIdle, [this.id]);
   }
-  stop(closesAll) {
+  stop(closesAll, fileToRemove = this.place.unix) {
     const closed = this.isOpen ? (this.#closed ??= Promise.withResolvers()).promise : Promise.resolve();
     if (this.isListening || (closesAll && !this.isTerminated && !this.#isClosing)) {
       if (this.isListening) $sys.noteListener(this.#fd, false, false);
@@ -287,7 +294,7 @@ class Listener {
       if (closesAll) this.hold(false);
       this.#isClosing = true;
       try {
-        call($sys.serverStop, [this.id, closesAll, this.place.unix]);
+        call($sys.serverStop, [this.id, closesAll, fileToRemove]);
       } finally {
         this.#isClosing = false;
       }

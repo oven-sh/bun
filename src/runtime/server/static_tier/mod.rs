@@ -23,6 +23,7 @@ use bun_sys::FdExt as _;
 use bun_uws_sys::{Loop, SocketKind};
 
 use calls::{Call, Lent};
+pub(super) use server::lent_socket;
 
 unsafe extern "C" {
     fn uws_exchange_loop(other: *const Loop) -> *const Loop;
@@ -91,6 +92,8 @@ struct State {
     servers: Table<server::Server>,
     /// Those that do not listen any more, until their last connection has closed.
     stopping: RefCell<Vec<Rc<server::Server>>>,
+    /// See "lend". It has a port unless it is a Unix socket.
+    lent_socket: Cell<Option<(bun_sys::Fd, Option<u16>)>>,
     exchanges: Table<exchange::Exchange>,
     /// None is empty. A complete one outlasts its exchange.
     uploads: Table<upload::Upload>,
@@ -109,6 +112,7 @@ static STATE: State = State {
     ids: Cell::new(0),
     servers: Table::new(),
     stopping: RefCell::new(Vec::new()),
+    lent_socket: Cell::new(None),
     exchanges: Table::new(),
     uploads: Table::new(),
     peers: Table::new(),
@@ -338,6 +342,7 @@ natives! {
     "serverAddName" => server::add_name,
     "serverListen" => server::listen,
     "serverAddress" => server::address,
+    "serverLend" => server::lend,
     "serverStop" => server::stop,
     "serverCloseIdle" => server::close_idle,
     "serverPendingRequests" => server::pending_requests,

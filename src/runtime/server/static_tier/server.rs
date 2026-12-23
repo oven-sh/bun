@@ -44,9 +44,11 @@ pub(super) struct Server {
     listener: RefCell<Option<OwnedListenSocket>>,
     app: AnyApp,
     /// The app points to these.
-    routes: Cell<Vec<Route>>,
+    routes: RefCell<Vec<Route>>,
     /// They replace the others all at once.
     next_routes: RefCell<Vec<Route>>,
+    /// Those of earlier routes that were still being sent.
+    retired: RefCell<Vec<RefPtr<StaticRoute>>>,
     behavior: Cell<WebSocketBehavior>,
     pub(super) warns_of_timeout: bool,
     /// Those of HTTP and those of WebSockets.
@@ -86,15 +88,33 @@ enum Content {
     Directory(RefPtr<DirectoryRoute>),
 }
 
+/// A response has a reference to one of these for as long as it is being sent.
+fn bytes_of(routes: &[Route]) -> impl Iterator<Item = &RefPtr<StaticRoute>> {
+    routes.iter().filter_map(|route| match &route.target {
+        Target::Content(Content::Bytes(bytes), _) => Some(bytes),
+        _ => None,
+    })
+}
+
 impl Server {
     pub(super) fn web_sockets(&self) -> &WebSockets {
         with_app!(self, |app| app.web_sockets())
     }
 
+    fn retire(&self, routes: Vec<Route>) {
+        let mut retired = self.retired.borrow_mut();
+        retired.extend(bytes_of(&routes).cloned());
+        drop(routes);
+        retired.retain(|it| it.extra_refs() > 0);
+    }
+
     fn count_connection(&self, _: *mut bun_uws_sys::us_socket_t, change: i32) {
         match change {
             2 => self.connections.update(|count| count + 1),
-            -2 => self.connections.update(|count| count.saturating_sub(1)),
+            -2 => {
+                self.connections.update(|count| count.saturating_sub(1));
+                self.retire(Vec::new());
+            }
             _ => {}
         }
     }
@@ -117,12 +137,13 @@ pub(super) fn create(call: &mut Call<'_>) -> Outcome {
         id: Id::next(),
         listener: RefCell::default(),
         app,
-        routes: Cell::default(),
+        routes: RefCell::default(),
         next_routes: RefCell::default(),
         behavior: Cell::default(),
         warns_of_timeout: call.flag(),
         connections: Cell::new(0),
         exchanges: Cell::new(0),
+        retired: RefCell::default(),
         usual_host: RefCell::default(),
     });
     with_app!(server, |app| {
@@ -214,6 +235,30 @@ pub(super) fn address(call: &mut Call<'_>) -> Outcome {
     DONE
 }
 
+/// Offers the listening socket to a server that the engine is about to start, or ends the offer.
+pub(super) fn lend(call: &mut Call<'_>) -> Outcome {
+    let server = STATE.servers.named_by(call)?;
+    let listener = server.listener.borrow();
+    let listener = listener.as_ref().filter(|_| call.flag());
+    let socket = listener.map(|it| (it.fd(), it.get_local_port()));
+    STATE.lent_socket.set(socket);
+    DONE
+}
+
+/// The socket that is offered for this address, if any. To bind it again would lose the clients that wait.
+pub(in crate::server) fn lent_socket(address: Address<'_>) -> Option<Address<'_>> {
+    let (fd, lent_port) = STATE.lent_socket.get()?;
+    let port = match address {
+        Address::Tcp { port, .. } => Some(port),
+        Address::Unix(_) => None,
+        Address::Fd(_) => return None,
+    };
+    if port != lent_port {
+        return None;
+    }
+    Some(Address::Fd(bun_sys::dup_at_least(fd, 3).ok()?.native()))
+}
+
 pub(super) fn stop(call: &mut Call<'_>) -> Outcome {
     let server = STATE.servers.named_by(call)?;
     let (closes_all, path) = (call.flag(), call.utf8());
@@ -252,7 +297,13 @@ pub(super) fn close_idle(call: &mut Call<'_>) -> Outcome {
 }
 
 pub(super) fn pending_requests(call: &mut Call<'_>) -> Outcome {
-    Some(STATE.servers.named_by(call)?.exchanges.get() as f64)
+    let server = STATE.servers.named_by(call)?;
+    let (routes, retired) = (server.routes.borrow(), server.retired.borrow());
+    let of_routes: usize = bytes_of(&routes)
+        .chain(retired.iter())
+        .map(|it| it.extra_refs())
+        .sum();
+    Some((server.exchanges.get() + of_routes) as f64)
 }
 
 pub(super) fn free(call: &mut Call<'_>) -> Outcome {
@@ -400,7 +451,7 @@ pub(super) fn use_routes(call: &mut Call<'_>) -> Outcome {
     if call.flag() {
         // SAFETY: the server keeps the routes, whose buffer does not move, until the next call has cleared them.
         with_app!(server, |app| unsafe { register(app, &routes) });
-        server.routes.set(routes);
+        server.retire(server.routes.replace(routes));
     }
     DONE
 }

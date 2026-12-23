@@ -214,7 +214,7 @@ class Exchange {
     const outer = $sys.context();
     let result;
     try {
-      $sys.setContext(onError.context ?? outer);
+      $sys.setContext(onError.context);
       result = Reflect.apply(onError.callback, server, [error]);
     } catch (second) {
       return this.#giveUp(second, 500);

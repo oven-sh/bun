@@ -144,7 +144,7 @@ if (process.env.ENGINE_AT) {
     routes: { "__proto__": { "/b": answer("inherited") }, "/a": answer("new a"), "/c": new Response("c") },
   });
   for (const client of clients.splice(0, 3)) show(brief(await finish(client)));
-  show(/^HTTP.1.1 503|\nc$/.test(await finish(clients.pop())));
+  show(/^HTTP.1.1 307[^]*location: \.\/c\r|\nc$/i.test(await finish(clients.pop())));
   server.reload({ fetch: answer("newer") });
   for (const client of clients) show(brief(await finish(client)));
 }

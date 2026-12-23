@@ -821,6 +821,129 @@ describe("lex shell", () => {
     expect(JSON.parse(lex({ raw: [source] }))).toEqual(expected);
   });
 
+  describe("braced parameter", () => {
+    const echo = [{ Text: "echo" }, { Delimit: {} }];
+    const lexed = (source: string) => JSON.parse(lex({ raw: [source] }));
+
+    // `${NAME}` gives the token of `$NAME`, and `${0}`..`${9}` the token of `$0`..`$9`.
+    test.each([
+      ["a word of its own", "echo ${FOO}", [{ Var: "FOO" }, { Eof: {} }]],
+      ["a name with a digit and an underscore", "echo ${_FOO_1}", [{ Var: "_FOO_1" }, { Eof: {} }]],
+      [
+        "in a word",
+        "echo a${FOO}b c",
+        [{ Text: "a" }, { Var: "FOO" }, { Text: "b" }, { Delimit: {} }, { Text: "c" }, { Delimit: {} }, { Eof: {} }],
+      ],
+      [
+        "before a name character",
+        "echo ${FOO}BAR_1",
+        [{ Var: "FOO" }, { Text: "BAR_1" }, { Delimit: {} }, { Eof: {} }],
+      ],
+      ["two in a row", "echo ${FOO}${BAR}$BAZ", [{ Var: "FOO" }, { Var: "BAR" }, { Var: "BAZ" }, { Eof: {} }]],
+      [
+        "in double quotes",
+        'echo "a ${FOO} b"',
+        [{ DoubleQuotedText: "a " }, { Var: "FOO" }, { DoubleQuotedText: " b" }, { Eof: {} }],
+      ],
+      ["${0}..${9}", "echo ${1}x ${0}", [{ VarArgv: 1 }, { Text: "x" }, { Delimit: {} }, { VarArgv: 0 }, { Eof: {} }]],
+      [
+        "before a brace expansion",
+        "echo ${FOO}{a,b}",
+        [
+          { Var: "FOO" },
+          { BraceBegin: {} },
+          { Text: "a" },
+          { Comma: {} },
+          { Text: "b" },
+          { BraceEnd: {} },
+          { Eof: {} },
+        ],
+      ],
+      ["before a glob", "echo ${FOO}*", [{ Var: "FOO" }, { Asterisk: {} }, { Eof: {} }]],
+      [
+        "in a command substitution",
+        "echo $(echo ${FOO})",
+        [{ CmdSubstBegin: {} }, ...echo, { Var: "FOO" }, { Delimit: {} }, { CmdSubstEnd: {} }, { Eof: {} }],
+      ],
+      [
+        "in a non-ASCII script",
+        "echo héllo${FOO}ñ",
+        [{ Text: "héllo" }, { Var: "FOO" }, { Text: "ñ" }, { Delimit: {} }, { Eof: {} }],
+      ],
+    ])("${NAME} %s", (_name, source, expected) => {
+      expect(lexed(source)).toEqual([...echo, ...expected]);
+    });
+
+    // A `$` that is quoted or escaped is text, so the braces after it are not the braces of a variable.
+    test.each([
+      ["single quotes", "echo '${FOO}'", [{ SingleQuotedText: "${FOO}" }, { Eof: {} }]],
+      [
+        "an escaped `$`",
+        "echo \\${FOO}",
+        [{ Text: "$" }, { BraceBegin: {} }, { Text: "FOO" }, { BraceEnd: {} }, { Eof: {} }],
+      ],
+      ["an escaped `$` in double quotes", 'echo "\\${FOO}"', [{ DoubleQuotedText: "${FOO}" }, { Eof: {} }]],
+      ["an escaped `{`", "echo $\\{FOO}", [{ Text: "$" }, { Text: "{FOO" }, { BraceEnd: {} }, { Eof: {} }]],
+    ])("no variable: %s", (_name, source, expected) => {
+      expect(lexed(source)).toEqual([...echo, ...expected]);
+    });
+
+    // `eat_braced_param` reads only `{NAME}` and `{0}`..`{9}`. It reads nothing of any other body, so the `$` is
+    // text and the arms that lexed the rest before still lex it. These rows say what this lexer change leaves
+    // alone. They do not say what Bun Shell is to do with these forms.
+    const unread = (...body: object[]) => [{ Text: "$" }, { BraceBegin: {} }, ...body];
+    test.each([
+      ["an empty body", "echo ${}", [...unread(), { BraceEnd: {} }, { Eof: {} }]],
+      ["two digits", "echo ${10}", [...unread({ Text: "10" }), { BraceEnd: {} }, { Eof: {} }]],
+      ["a digit and then a letter", "echo ${1a}", [...unread({ Text: "1a" }), { BraceEnd: {} }, { Eof: {} }]],
+      ["an operator after the name", "echo ${FOO:-x}", [...unread({ Text: "FOO:-x" }), { BraceEnd: {} }, { Eof: {} }]],
+      ["a `#` before the name", "echo ${#FOO}", [...unread({ Text: "#FOO" }), { BraceEnd: {} }, { Eof: {} }]],
+      [
+        "a space before the name",
+        "echo ${ FOO}",
+        [...unread({ Delimit: {} }, { Text: "FOO" }), { BraceEnd: {} }, { Eof: {} }],
+      ],
+      ["a name that is not ASCII", "echo ${É}", [...unread({ Text: "É" }), { BraceEnd: {} }, { Eof: {} }]],
+      ["no `}` before the end of the script", "echo ${FOO", [...unread({ Text: "FOO" }), { Delimit: {} }, { Eof: {} }]],
+      ["an escaped `}`", "echo ${FOO\\}", [...unread({ Text: "FOO}" }), { Delimit: {} }, { Eof: {} }]],
+      [
+        "an operator after the name, in double quotes",
+        'echo "${FOO:-x}"',
+        [{ DoubleQuotedText: "$" }, { DoubleQuotedText: "{FOO:-x}" }, { Eof: {} }],
+      ],
+    ])("not read: %s", (_name, source, expected) => {
+      expect(lexed(source)).toEqual([...echo, ...expected]);
+    });
+
+    // An interpolated value is data. It cannot name the variable of a `${` that the script text opens: the `$`
+    // stays text, and the value is a `Text` of its own after the text of the script.
+    test.each([
+      ["a name after ${", () => lex`echo ${{ raw: "${" }}${"FOO"}}`, [{ Text: "FOO" }]],
+      ["the rest of a name", () => lex`echo ${{ raw: "${FO" }}${"O"}}`, [{ Text: "FO" }, { Text: "O" }]],
+      [
+        "the rest of a name, from a file path",
+        () => lex`echo ${{ raw: "${FO" }}${Bun.file("O")}}`,
+        [{ Text: "FO" }, { Text: "O" }],
+      ],
+    ])("an interpolated value is not %s", (_name, tokens, body) => {
+      expect(JSON.parse(tokens())).toEqual([...echo, ...unread(...body), { BraceEnd: {} }, { Eof: {} }]);
+    });
+    test("an interpolated value after a closed ${NAME} is still plain text", () => {
+      expect(JSON.parse(lex`echo ${{ raw: "${FOO}" }}${"bar"} {a${"b"},c}`)).toEqual([
+        ...echo,
+        { Var: "FOO" },
+        { Text: "bar" },
+        { Delimit: {} },
+        { BraceBegin: {} },
+        { Text: "ab" },
+        { Comma: {} },
+        { Text: "c" },
+        { BraceEnd: {} },
+        { Eof: {} },
+      ]);
+    });
+  });
+
   describe("errors", async () => {
     // This is disallowed because the js object references get turned into special vars: $__bun_0, $__bun_1, etc.
     // this will break things inside of a quote.

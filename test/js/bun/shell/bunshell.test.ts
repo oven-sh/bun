@@ -1561,6 +1561,80 @@ booga"
     });
   });
 
+  describe("braced parameter expansion", () => {
+    // Runs `script` as shell source, so that `${...}` in it is not a JavaScript interpolation.
+    const run = async (script: string, env: Record<string, string> = {}, cwd?: string) => {
+      let shell = $`${{ raw: script }}`
+        .env({ ...bunEnv, ...env })
+        .quiet()
+        .nothrow();
+      if (cwd) shell = shell.cwd(cwd);
+      const { stdout, stderr, exitCode } = await shell;
+      return { stdout: stdout.toString(), stderr: stderr.toString(), exitCode };
+    };
+    const prints = (stdout: string) => ({ stdout, stderr: "", exitCode: 0 });
+    const env = { FOO: "given", EMPTY: "" };
+
+    test.each([
+      ["a word of its own", "echo ${FOO}", "given\n"],
+      ["in double quotes", 'echo "${FOO}" "a ${FOO} b"', "given a given b\n"],
+      ["before and after text", "echo a${FOO}b ${FOO}bar ${FOO}_1", "agivenb givenbar given_1\n"],
+      ["next to $NAME", "echo ${FOO}$FOO${FOO}", "givengivengiven\n"],
+      ["an unset or empty variable in a word", "echo a${NOPE}b${EMPTY}c", "abc\n"],
+      ["after an assignment", "FOO=1; echo ${FOO}", "1\n"],
+      ["in an assignment value", "X=${FOO}x; export Y=${FOO}y; echo $X $Y", "givenx giveny\n"],
+      ["as the command name", "CMD=echo; ${CMD} hi", "hi\n"],
+      ["in a conditional expression", "[[ ${FOO} == given ]] && echo yes", "yes\n"],
+      ["before a brace expansion", "echo ${FOO}{a,b}", "givena givenb\n"],
+      ["in a command substitution", "echo $(echo ${FOO}) `echo ${FOO}`", "given given\n"],
+      ["in a subshell", "(echo ${FOO})", "given\n"],
+    ])("${NAME} %s", async (_name, script, stdout) => {
+      expect(await run(script, env)).toEqual(prints(stdout));
+    });
+
+    test("${NAME} before a glob and as a redirect target", async () => {
+      using dir = tempDir("shell-braced-param", { "given.txt": "", "given.md": "" });
+      const script = "echo ${FOO}.*; echo hi > ${OUT}; cat ${OUT}";
+      const { stdout, ...rest } = await run(script, { ...env, OUT: "out.txt" }, String(dir));
+      expect({ stdout: stdout.trim().split(/\s/).sort(), ...rest }).toEqual({
+        stdout: ["given.md", "given.txt", "hi"],
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test("${NAME} gives the arguments that $NAME gives", async () => {
+      const argv = `${$.escape(BUN)} -e 'console.log(JSON.stringify(process.argv.slice(1)))'`;
+      const braced = await run(`${argv} \${SPACED} "\${SPACED}" \${NOPE} a\${NOPE} end`, { SPACED: "a b" });
+      const bare = await run(`${argv} $SPACED "$SPACED" $NOPE a$NOPE end`, { SPACED: "a b" });
+      expect(braced).toEqual(prints(JSON.stringify(["a b", "a b", "a", "end"]) + "\n"));
+      expect(braced).toEqual(bare);
+    });
+
+    // sh gives one empty argument for a quoted variable that is unset. Bun Shell gives none for `"$NAME"`, and so
+    // none for `"${NAME}"`.
+    test.todo('"${NAME}" of an unset variable is one empty argument', async () => {
+      const argv = `${$.escape(BUN)} -e 'console.log(JSON.stringify(process.argv.slice(1)))'`;
+      expect(await run(`${argv} "\${NOPE}" end`)).toEqual(prints(JSON.stringify(["", "end"]) + "\n"));
+    });
+
+    test.each([
+      ["single quotes", "echo '${FOO}'", "${FOO}\n"],
+      ["an escaped `$`", 'echo \\${FOO} "\\${FOO}"', "${FOO} ${FOO}\n"],
+    ])("no variable: %s", async (_name, script, stdout) => {
+      expect(await run(script, env)).toEqual(prints(stdout));
+    });
+
+    test("an interpolated value is data", async () => {
+      const shell = (tag: ReturnType<typeof $>) => tag.env({ ...bunEnv, ...env }).text();
+      expect(await shell($`echo ${"${FOO}"} "${"${FOO}"}"`)).toBe("${FOO} ${FOO}\n");
+      // It cannot name the variable of a `${` that the script text opens.
+      expect(await shell($`echo ${{ raw: "${" }}${"FOO"}}`)).toBe("${FOO}\n");
+      expect(await shell($`echo ${{ raw: "${FO" }}${"O"}}`)).toBe("${FOO}\n");
+      expect(await shell($`echo ${{ raw: "${FO" }}${Bun.file("O")}}`)).toBe("${FOO}\n");
+    });
+  });
+
   describe("cd & pwd", () => {
     test("cd", async () => {
       const { stdout } = await $`cd ${temp_dir} && ls`;

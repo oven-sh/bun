@@ -582,13 +582,18 @@ impl<'a> ShellSrcBuilder<'a> {
         true
     }
 
+    /// Whether `outbuf` ends in an open `$NAME` or `${NAME`. Text appended as is would become part of the name.
     fn outbuf_ends_with_var_ref(&self) -> bool {
         match self
             .outbuf
             .iter()
             .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
         {
-            Some(i) => self.outbuf[i] == b'$',
+            Some(i) => match self.outbuf[i] {
+                b'$' => true,
+                b'{' => i > 0 && self.outbuf[i - 1] == b'$',
+                _ => false,
+            },
             None => false,
         }
     }

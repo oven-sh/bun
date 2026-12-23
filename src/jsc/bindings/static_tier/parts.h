@@ -205,7 +205,7 @@ static u64 find_handler(u64* registers, u64 pc) {
   return pc;
 }
 // Takes the function above. It is only jumped to, so the registers and the return address are those of the frame that has thrown.
-[[gnu::naked, gnu::noinline]] static V unwind(V) {
+NAKED V unwind(V) {
 #if CPU(X86_64)
   asm("mov %rdi, %rax; mov (%rsp), %rsi; lea 8(%rsp), %rcx; sub $136, %rsp; mov %rbx, 24(%rsp); mov %rcx, 32(%rsp); mov %rbp, 40(%rsp);"
       "mov %r12, 96(%rsp); mov %r13, 104(%rsp); mov %r14, 112(%rsp); mov %r15, 120(%rsp); mov %rbp, 128(%rsp); lea 128(%rsp), %rbp; mov %rsp, %rdi; call *%rax; mov %rax, %rcx;"

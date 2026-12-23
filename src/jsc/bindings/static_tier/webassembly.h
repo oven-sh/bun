@@ -219,7 +219,7 @@ static_assert((int)JSC::CallFrameSlot::codeBlock == 2 && (int)JSC::CallFrameSlot
 enum Outcome : i32 { HAS_RETURNED = -1, HAS_THROWN = -2 };
 
 // The results replace the arguments. A tail call may have moved the stack pointer, and them with it.
-[[gnu::naked, gnu::noinline]] static Outcome run_code(u64* words, u64 on_stack, const Row* row, void** frame) {
+NAKED Outcome run_code(u64* words, u64 on_stack, const Row* row, void** frame) {
 #if CPU(X86_64)
   ASSEMBLY("push %%rbp; mov %%rsp, %%rbp; push %%rbx; push %%r12; push %%r13; push %%r14; push %%r15; push %%rdi; push %%rsi; push %%rsi; mov %%rbp, (%%rcx);"
     "test %%rsi, %%rsi; jz 2f; 1: push 120(%%rdi, %%rsi, 8); dec %%rsi; jnz 1b;"
@@ -237,7 +237,7 @@ enum Outcome : i32 { HAS_RETURNED = -1, HAS_THROWN = -2 };
 #endif
 }
 // Returns from the function above.
-[[noreturn, gnu::naked, gnu::noinline]] static void leave_code(void* frame, i32 outcome) {
+[[noreturn]] NAKED void leave_code(void* frame, i32 outcome) {
 #if CPU(X86_64)
   ASSEMBLY("mov %%rdi, %%rbp; mov %%esi, %%eax;" LEAVE_FRAME);
 #else
@@ -245,7 +245,7 @@ enum Outcome : i32 { HAS_RETURNED = -1, HAS_THROWN = -2 };
 #endif
 }
 // The code of each function of JavaScript. It finds "call_import" in a member of the instance that the code does not use.
-[[gnu::naked, gnu::noinline]] static void imported_code(void) {
+NAKED void imported_code(void) {
 #if CPU(X86_64)
   asm("push %%rbp; mov %%rsp, %%rbp; sub $128, %%rsp; mov %%rsp, %%rax;" EACH_WORD(STORE_WORD)
     "mov %%rbx, %%rdi; mov 24(%%rbp), %%rsi; mov %%rsp, %%rdx; lea 48(%%rbp), %%rcx; call *%c0(%%rbx); mov %%rsp, %%rax;" EACH_WORD(LOAD_WORD) "leave; ret"
@@ -256,7 +256,7 @@ enum Outcome : i32 { HAS_RETURNED = -1, HAS_THROWN = -2 };
     : : "i"(JSInstance::offsetOfModuleRecord()));
 }
 // As wasm_restore_frame_return. A tail call into another instance returns here.
-[[gnu::naked, gnu::noinline]] static void restore_frame(void) {
+NAKED void restore_frame(void) {
 #if CPU(X86_64)
   ASSEMBLY("mov 16(%%rbp), %%rbx;" LOAD_MEMORY "mov 8(%%rbp), %%r10; mov (%%rbp), %%rbp; jmp *%%r10");
 #else

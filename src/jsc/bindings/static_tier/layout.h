@@ -23,6 +23,8 @@ typedef u64 V;
 
 #define INLINE static inline __attribute__((always_inline))
 #define OUTLINE static __attribute__((noinline))
+// The sanitizer would add a report of the missing "return", whose argument may be loaded in front of the assembly.
+#define NAKED static __attribute__((naked, noinline, no_sanitize("return")))
 #define PURE static __attribute__((pure))
 #define RARE static __attribute__((noinline, cold))
 #define LIKELY(x) __builtin_expect(!!(x), 1)

@@ -286,7 +286,7 @@ template<auto target> static NEVER_INLINE decltype(target) addressInRuntime()
     decltype(target) volatile address = target;
     return address;
 }
-#define RUNTIME_ENTRIES(X) X(start) X(new_binding) X(expect_realms) X(anchor_wrapper) X(lasting_wasm_buffer) X(with_static_frames) X(handler_of) X(has_likeness) X(peek_member)
+#define RUNTIME_ENTRIES(X) X(start) X(new_binding) X(expect_realms) X(anchor_wrapper) X(lasting_wasm_buffer) X(with_static_frames) X(handler_of) X(native_hooks) X(has_likeness) X(peek_member)
 static constexpr struct CheckedEntries {
 #define X(name) decltype(&Checked::name) name = Checked::name;
     RUNTIME_ENTRIES(X)
@@ -482,6 +482,12 @@ extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue encoded)
 extern "C" JSC::EncodedJSValue Bun__StaticTier__lastingWasmBuffer(JSC::ArrayBuffer* buffer)
 {
     return JSC::JSValue::encode(likenessOf ? OF_RUNTIME(lasting_wasm_buffer)(buffer) : JSC::JSValue());
+}
+
+// "nativeHooks" of engine.js, if the program of this thread has a static tier.
+extern "C" JSC::EncodedJSValue Bun__StaticTier__hooks()
+{
+    return likenessOf ? JSC::JSValue::encode(OF_RUNTIME(native_hooks)()) : 0;
 }
 
 extern "C" bool Bun__StaticTier__isRunning()
@@ -725,6 +731,7 @@ extern "C" bool Bun__StaticTier__hasLikeness(JSC::EncodedJSValue) { return false
 extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue) { return false; }
 extern "C" void Bun__StaticTier__expectRealms(bool) {}
 extern "C" void Bun__StaticTier__noteSource() {}
+extern "C" JSC::EncodedJSValue Bun__StaticTier__hooks() { return 0; }
 extern "C" JSC::EncodedJSValue Bun__StaticTier__peek(JSC::JSObject*, JSC::EncodedJSValue) { return 0; }
 extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue) {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__lastingWasmBuffer(JSC::ArrayBuffer*) { return {}; }

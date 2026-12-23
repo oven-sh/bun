@@ -502,6 +502,8 @@ unsafe extern "C" {
     safe fn Process__dispatchOnExit(global: &JSGlobalObject, code: u8);
     safe fn Bun__closeAllSQLiteDatabasesForTermination(global: &JSGlobalObject);
     safe fn Bun__closeAllNodeSqliteDatabasesForTermination(global: &JSGlobalObject);
+    safe fn Bun__hasSQLiteTransaction(global: &JSGlobalObject) -> bool;
+    safe fn Bun__StaticTier__hooks() -> JSValue;
     safe fn Bun__WebView__closeAllForTermination();
     safe fn Zig__GlobalObject__prepareForDestruction(global: &JSGlobalObject);
     safe fn Zig__GlobalObject__forbidExecution(global: &JSGlobalObject);
@@ -2081,6 +2083,35 @@ impl VirtualMachine {
         }
         VM.set(None);
         exit_code
+    }
+
+    /// One of `nativeHooks` in the `engine.js` of the static tier, if this thread has that.
+    pub fn static_tier_hook(&self, name: &str) -> JsResult<Option<JSValue>> {
+        let hooks = Bun__StaticTier__hooks();
+        if hooks.is_empty() {
+            return Ok(None);
+        }
+        hooks.get(self.global(), name)
+    }
+
+    /// Lets the static tier drop what it no longer uses, before the timer of the collector collects.
+    pub(crate) fn tick_static_tier(&self) {
+        let Ok(Some(tick)) = self.static_tier_hook("tick") else {
+            return;
+        };
+        let has_lock = bun_removable_features::call_removable!(
+            Sqlite,
+            ReturnDefault,
+            Bun__hasSQLiteTransaction,
+            self.global()
+        );
+        self.event_loop().run_callback(
+            crate::ContextId::NONE,
+            tick,
+            self.global(),
+            JSValue::UNDEFINED,
+            &[JSValue::js_boolean(has_lock)],
+        );
     }
 
     /// Checkpoint + close the sqlite connections *this* VM opened, while it is

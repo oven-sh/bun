@@ -745,6 +745,18 @@ extern "C" NEVER_INLINE void Bun__closeAllNodeSqliteDatabasesForTermination(JSC:
     }
 }
 
+#if !LAZY_LOAD_SQLITE
+extern "C" bool Bun__hasNodeSqliteTransaction(JSC::VM* vm)
+{
+    WTF::Locker locker { openDatabasesLock };
+    for (auto& entry : openDatabases()) {
+        if (entry.value.vm == vm && entry.key->connection() && sqlite3_txn_state(entry.key->connection(), nullptr) != SQLITE_TXN_NONE)
+            return true;
+    }
+    return false;
+}
+#endif
+
 // The databases script of a Bun.ModuleGraph opened, when that graph is disposed.
 extern "C" void Bun__closeNodeSqliteDatabasesOfGraphContext(WebCore::ScriptExecutionContextIdentifier graphContext)
 {

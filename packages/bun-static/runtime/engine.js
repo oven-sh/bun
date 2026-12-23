@@ -576,6 +576,23 @@ function bridge(roots, units, open) {
     const next = weight() + EARLY_ALLOWANCE / 4;
     return mayBeEarly && next < reliefLimit ? next : reliefLimit;
   }
+  let eachTick;
+  /** For how many ticks in a row a database of the engine has had a lock, and after how many to collect fully. */
+  let [lockedTicks, lockedLimit] = [0, 2];
+  /** Bun's native code calls these. */
+  const nativeHooks = {
+    __proto__: null,
+    /** Before the timer of the collector collects. A dropped statement or connection keeps its lock until its handle has gone too. */
+    tick(hasLock) {
+      eachTick?.();
+      if (!hasLock) return void ((lockedTicks = 0), (lockedLimit = 2));
+      beforeCollection();
+      request(Op.SWEEP);
+      if (++lockedTicks < lockedLimit || nanoseconds() < paidAt) return;
+      lockedLimit = lockedTicks + (lockedTicks < 64 ? lockedTicks : 64);
+      (collectBoth(true), collect(true));
+    },
+  };
   const isTooLong = x => typeof x === "string" && x.length >= 2 ** 19 && binding.isTooLong(x);
   const refuseLength = follower => request(Op.SETTLED, follower, false, new RangeError("Out of memory"));
   const unsubscribed = [];
@@ -1976,7 +1993,7 @@ function bridge(roots, units, open) {
   // prettier-ignore
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow, pace,
     likenessOf, optionOf, isOrdinary, reclaim, giveBack, update, expectRealms, identify, traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
-    SERIALIZERS, open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
+    SERIALIZERS, nativeHooks, open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
   if (open) binding.watchSources(copyIds, originals, times, decorations);
   if (open && units.length) binding.expectCode(false);
   const isWaiting = binding.run();

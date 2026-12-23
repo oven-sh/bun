@@ -1,0 +1,13 @@
+---------------------------------------
+{ printWidth: 80, proseWrap: "always" }
+---------------------------------------
+aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaaaaaa [a](b "c
+d") eeeeeee
+
+----------------------------------------
+{ printWidth: 100, proseWrap: "always" }
+----------------------------------------
+aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaaaaaa [a](b "c
+d") eeeeeee
+
+===================== End =====================

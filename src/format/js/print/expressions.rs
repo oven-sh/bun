@@ -5,11 +5,9 @@ use super::class::format_grouped_parameters_with_return_type_for_method;
 use super::function::FormatFunctionBody;
 use super::object_like::ObjectLike;
 use super::object_pattern_like::ObjectPatternLike;
-use super::return_or_throw_statement::{
-    has_argument_leading_comments, has_comment_right_after_keyword,
-};
+use super::return_or_throw_statement::FormatAdjacentArgument;
 use crate::js::format::{FormatExpr, format_name, format_node};
-use crate::js::parentheses::expression::left_edge_end;
+use crate::js::parentheses::expression::{broken_conditional_needs_parentheses, left_edge_end};
 use crate::js::utils::array::write_array_node;
 use crate::js::utils::assignment_like::AssignmentLike;
 use crate::js::utils::conditional::ConditionalLike;
@@ -241,7 +239,10 @@ pub(crate) fn write_assignment_expression<'a>(e: Expr<'a>, f: &mut Formatter<'a>
 
 /// `a ? b : c`
 pub(crate) fn write_conditional_expression<'a>(e: Expr<'a>, f: &mut Formatter<'a>) {
+    let needs_parentheses = broken_conditional_needs_parentheses(e, f);
+    write!(f, needs_parentheses.then_some(if_group_breaks(&"(")));
     ConditionalLike::ConditionalExpression(e).fmt(f);
+    write!(f, needs_parentheses.then_some(if_group_breaks(&")")));
 }
 
 /// `[a, b] = c`
@@ -308,7 +309,7 @@ pub(crate) fn write_await_expression<'a>(e: Expr<'a>, argument: Expr<'a>, f: &mu
 
     // `await (await a).b`: the parentheses break together with the group that contains the outer `await`.
     let indented = soft_block_indent(&format_inner);
-    match left_edge_end(e, AstNodes::AwaitExpression(e)).1 {
+    match left_edge_end(e, AstNodes::AwaitExpression(e), f).1 {
         AstNodes::AwaitExpression(_) => write!(f, indented),
         _ => write!(f, group(&indented)),
     }
@@ -322,38 +323,9 @@ pub(crate) fn write_yield_expression<'a>(
     f: &mut Formatter<'a>,
 ) {
     write!(f, ["yield", delegate.then_some("*")]);
-    let Some(argument) = argument else {
-        return;
-    };
-    write!(f, space());
-    // A line break after `yield` ends the expression, so without the parentheses `yield ( // a\n b )` would yield
-    // nothing. Prettier drops them. A line break after `yield*` is fine.
-    if !f.is_quiet()
-        && !matches!(argument.kind(), ExprKind::Jsx(_))
-        && match yield_prints_argument_like_return(f) {
-            true => has_argument_leading_comments(argument, f),
-            false => !delegate && has_comment_right_after_keyword(argument, f),
-        }
-    {
-        return write!(f, ["(", block_indent(&argument), ")"]);
+    if let Some(argument) = argument {
+        write!(f, [space(), FormatAdjacentArgument(argument)]);
     }
-    let is_binaryish = matches!(argument.kind(), ExprKind::Binary { op, .. } if op != BinOp::Comma);
-    match is_binaryish && yield_prints_argument_like_return(f) {
-        true => write!(
-            f,
-            group(&format_args!(
-                if_group_breaks(&"("),
-                soft_block_indent(&argument),
-                if_group_breaks(&")")
-            ))
-        ),
-        false => write!(f, argument),
-    }
-}
-
-/// oxfmt, like Prettier 3.8, prints the argument of `yield` like the argument of `return`.
-fn yield_prints_argument_like_return(f: &Formatter<'_>) -> bool {
-    f.options().flavor.is_oxfmt()
 }
 
 /// `<T>a`

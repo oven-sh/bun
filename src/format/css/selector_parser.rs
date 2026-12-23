@@ -1,6 +1,6 @@
 //! `postcss-selector-parser` 2.2.3 (`dist/tokenize.js`, `dist/parser.js`) and Prettier's `parse/parse-selector.js`.
 
-use super::misc::{ends_with_hex_escape, ends_with_unescaped_backslash};
+use super::misc::{ends_with_hex_escape, ends_with_unescaped_backslash, string_len};
 use crate::stack::Stack;
 use crate::text::{self, ByteSet};
 
@@ -602,31 +602,30 @@ impl<'t> Parser<'t> {
     }
 }
 
-/// `/\/[/*]/.test(selector.replaceAll(/"[^"]+"|'[^']+'/g, ""))`
+/// `/\/[/*]/.test(removeQuotedStrings(selector))`
 fn has_comment(selector: &[u8]) -> bool {
     if !bun_core::strings::contains_char(selector, b'/') {
         return false;
     }
-    let mut at = 0;
+    let (mut at, mut is_after_slash) = (0, false);
+    // Behind a quote that isn't closed, all of its kind are escaped and aren't closed either.
+    let mut unclosed = [0; 2];
     while let Some(&byte) = selector.get(at) {
-        match byte {
-            b'"' | b'\'' => match bun_core::strings::index_of_char_pos(selector, byte, at + 1) {
-                // The regular expression needs at least one character between the quotes.
-                Some(close) if close > at + 1 => {
-                    // Removing the string puts the text before and after it side by side.
-                    if at > 0
-                        && selector[at - 1] == b'/'
-                        && matches!(selector.get(close + 1), Some(b'/' | b'*'))
-                    {
-                        return true;
-                    }
-                    at = close + 1;
-                }
-                _ => at += 1,
-            },
-            b'/' if matches!(selector.get(at + 1), Some(b'/' | b'*')) => return true,
-            _ => at += 1,
+        if !unclosed.contains(&byte)
+            && let Some(len) = string_len(&selector[at..])
+        {
+            // Removing the string puts the text before and after it side by side.
+            at += len;
+            continue;
         }
+        match byte {
+            b'/' | b'*' if is_after_slash => return true,
+            b'"' => unclosed[0] = byte,
+            b'\'' => unclosed[1] = byte,
+            _ => {}
+        }
+        is_after_slash = byte == b'/';
+        at += 1;
     }
     false
 }

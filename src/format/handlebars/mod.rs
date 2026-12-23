@@ -6,12 +6,13 @@
 //! ```
 //!
 //! Prettier prints what the parsers give it, and they drop and change things: there's no `<!DOCTYPE html>` in the tree,
-//! and `{{this/a}}` becomes `{{a}}`. Its printer changes more, for example by joining the lines of a `<script>`. Here
+//! and `{{this/a}}` becomes `{{a}}`. Its printer changes more, for example by joining the lines of a `<textarea>`. Here
 //! the output always means the same as the template. Where Prettier's output does too, this matches it. Where it
 //! doesn't, this prints what Prettier should have printed, or the source text of the smallest node around the problem
 //! (`ast::Node::is_as_written`).
 
 mod ast;
+mod embed;
 mod lexer;
 mod parser;
 mod printer;
@@ -20,7 +21,7 @@ mod tokenizer;
 mod verify;
 
 use crate::css::doc::{self, Elements};
-use crate::options::HtmlWhitespaceSensitivity;
+use crate::options::{HtmlWhitespaceSensitivity, JavaScriptParser};
 use crate::range::{Offsets, normalized_len};
 use crate::stack::Stack;
 use crate::syntax_error::{Message, Rejected, Rejection};
@@ -115,7 +116,7 @@ pub fn has_same_meaning(
         )
         .ok()?;
         if scratch.tree.has_lost_text {
-            return Some((content.into_owned(), false));
+            return Some((content.into_owned(), None, false));
         }
         let mut writer = verify::Writer {
             tree: &scratch.tree,
@@ -126,27 +127,43 @@ pub fn has_same_meaning(
             ),
             out: Vec::new(),
             run: Vec::new(),
+            scripts: Default::default(),
             pre_depth: 0,
             tailwind: options.tailwind.as_deref(),
             touches: None,
             stack: Stack::new(),
         };
         writer.template(template);
-        Some((writer.out, writer.stack.ran_out()))
+        let scripts = Some(writer.scripts.finish());
+        Some((writer.out, scripts, writer.stack.ran_out()))
     });
-    let [Some(before), Some(after)] = serialized else {
+    let [Some(old), Some(new)] = serialized else {
         return Ok(false);
     };
-    if before.1 || after.1 {
+    if old.2 || new.2 {
         return Err(FormatError::NestedTooDeeply);
     }
-    Ok(before.0 == after.0)
+    if old == new || old.0 != new.0 || options.sort_imports.is_none() && options.tailwind.is_none()
+    {
+        return Ok(old == new);
+    }
+    // Two imports can be merged, and a duplicate class is removed. So compare the scripts without those options.
+    let plain = FormatOptions {
+        sort_imports: None,
+        tailwind: None,
+        ..options.clone()
+    };
+    let mut formatted = Vec::new();
+    format(before, &plain, None, &mut scratch, &mut formatted)?;
+    has_same_meaning(before, &formatted, &plain)
 }
 
-/// Appends the formatted `text` to `out`: Prettier's `formatWithCursor`, without the cursor.
+/// Appends the formatted `text` to `out`: Prettier's `formatWithCursor`, without the cursor. `parse_javascript`
+/// replaces `options.parse_javascript`.
 pub fn format(
     text: &[u8],
     options: &FormatOptions,
+    parse_javascript: Option<JavaScriptParser<'_>>,
     scratch: &mut Scratch,
     out: &mut Vec<u8>,
 ) -> Result<(), FormatError> {
@@ -199,6 +216,7 @@ pub fn format(
         source: &content,
         front_matter: &text[..front_matter_end],
         options,
+        parse_javascript,
         is_white_space_sensitive: !matches!(
             options.html_whitespace_sensitivity,
             HtmlWhitespaceSensitivity::Ignore

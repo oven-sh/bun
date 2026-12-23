@@ -1,0 +1,3 @@
+<pre i18n="one   two">three</pre>
+<textarea i18n="one
+    two">three</textarea>

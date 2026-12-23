@@ -89,7 +89,7 @@ pub(crate) fn is_unknown_namespace(node: &Node<'_>) -> bool {
 /// `isTextLikeNode`
 #[inline]
 pub(crate) fn is_text_like(node: &Node<'_>) -> bool {
-    matches!(node.kind, Kind::Text | Kind::Comment)
+    matches!(node.kind, Kind::Text | Kind::Comment | Kind::Cdata)
 }
 
 /// `isPreLikeNode` and `isIndentationSensitiveNode`
@@ -297,7 +297,9 @@ impl<'a> Tree<'a> {
         if matches!(node.kind, Kind::FrontMatter | Kind::AngularControlFlowBlock) {
             return false;
         }
-        if is_text_or_interpolation(node) && neighbor.is_some_and(is_text_or_interpolation) {
+        // Prettier leaves out CDATA, so it joins and splits words where it's told to ignore whitespace.
+        let is_text = |it: &Node<'_>| is_text_or_interpolation(it) || it.kind == Kind::Cdata;
+        if is_text(node) && neighbor.is_some_and(is_text) {
             return true;
         }
         let Some(parent_id) = self.parent(id) else {
@@ -480,7 +482,9 @@ impl<'a> Tree<'a> {
             return Display::from_name(value);
         }
         let is_svg = node.kind == Kind::Element && node.namespace == b"svg";
-        if is_svg && !is_in_svg_foreign_object {
+        let is_block_in_oxfmt =
+            options.format.html_flavor.is_oxfmt() && &node.name[..] == b"foreignObject";
+        if is_svg && (!is_in_svg_foreign_object || is_block_in_oxfmt) {
             return if &node.name[..] == b"svg" {
                 Display::InlineBlock
             } else {

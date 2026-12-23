@@ -38,27 +38,8 @@ fn write_part_of_interface_head<'a>(
     part: &impl Format<'a>,
     f: &mut Formatter<'a>,
 ) {
-    let trailing_comments = FormatTrailingComments::Comments(owned.trailing);
     write!(f, [FormatLeadingComments::Comments(owned.leading), part]);
-    match only_comments_at_end_or_start_of_line_are_indented(f)
-        && !(owned.trailing.iter())
-            .any(|comment| comment.has_newline_before() || comment.has_newline_after())
-    {
-        true => write!(f, trailing_comments),
-        false => write!(f, indent(&trailing_comments)),
-    }
-}
-
-/// ```ts
-/// interface A /**        interface A /**
-///  * comment                * comment
-///  */                       */
-///   extends B {}           extends B {}
-/// ```
-///
-/// oxfmt is on the left, Prettier on the right.
-fn only_comments_at_end_or_start_of_line_are_indented(f: &Formatter<'_>) -> bool {
-    f.options().flavor.is_oxfmt()
+    write!(f, indent(&FormatTrailingComments::Comments(owned.trailing)));
 }
 
 /// ```ts
@@ -364,7 +345,7 @@ fn type_alias_layout<'a>(
     f: &Formatter<'a>,
 ) -> AssignmentLikeLayout {
     let is_generic = |ty: TypeNode<'a>| match ty.kind() {
-        TypeKind::Fn(func) => func.kind() == FnKind::FunctionType && !func.type_params().is_empty(),
+        TypeKind::Fn(func) => !func.type_params().is_empty(),
         TypeKind::Ref { args, .. } => !args.is_empty(),
         _ => false,
     };
@@ -409,7 +390,7 @@ fn type_alias_layout<'a>(
     {
         return AssignmentLikeLayout::BreakLeftHandSide;
     }
-    // The union decides where it breaks, even if it has nowhere to break.
+    // The union decides where it breaks.
     if union_breaks_one_per_line(f) && union_prints_itself(ty, f) {
         return AssignmentLikeLayout::NeverBreakAfterOperator;
     }

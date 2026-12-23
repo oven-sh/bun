@@ -4,17 +4,17 @@
 function a() /* prettier-ignore */ { b( ) }
 function c() {
   // prettier-ignore
-  d( )
+  d( );
 }
 const e = function () {
   // prettier-ignore
-  f( )
+  f( );
 };
 class A {
   g() /* prettier-ignore */ { h( ) }
   i() {
     // prettier-ignore
-    j( )
+    j( );
   }
   k(): void /* prettier-ignore */ { l( ) }
 }
@@ -22,7 +22,7 @@ const m = {
   n() /* prettier-ignore */ { o( ) },
   p() {
     // prettier-ignore
-    q( )
+    q( );
   },
 };
 
@@ -32,17 +32,17 @@ const m = {
 function a() /* prettier-ignore */ { b( ) }
 function c() {
   // prettier-ignore
-  d( )
+  d( );
 }
 const e = function () {
   // prettier-ignore
-  f( )
+  f( );
 };
 class A {
   g() /* prettier-ignore */ { h( ) }
   i() {
     // prettier-ignore
-    j( )
+    j( );
   }
   k(): void /* prettier-ignore */ { l( ) }
 }
@@ -50,7 +50,7 @@ const m = {
   n() /* prettier-ignore */ { o( ) },
   p() {
     // prettier-ignore
-    q( )
+    q( );
   },
 };
 

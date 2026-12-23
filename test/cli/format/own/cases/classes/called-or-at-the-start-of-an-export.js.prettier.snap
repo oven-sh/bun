@@ -1,0 +1,15 @@
+------------------
+{ printWidth: 80 }
+------------------
+a = class {}();
+b = class {}`c`;
+export default (class {}.d);
+
+-------------------
+{ printWidth: 100 }
+-------------------
+a = class {}();
+b = class {}`c`;
+export default (class {}.d);
+
+===================== End =====================

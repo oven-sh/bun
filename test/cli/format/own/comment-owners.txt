@@ -1,3 +1,11 @@
+arrows/comments-before-the-arrow.js
+4 11 D ArrowFunctionExpression 0 23 commentBeforeArrow
+11 18 D ArrowFunctionExpression 0 23 commentBeforeArrow
+29 36 D ArrowFunctionExpression 25 49 commentBeforeArrow
+37 44 D ArrowFunctionExpression 25 49 commentBeforeArrow
+54 61 D ArrowFunctionExpression 51 66 commentBeforeArrow
+69 76 D ArrowFunctionExpression 68 90 -
+78 85 D ArrowFunctionExpression 68 90 commentBeforeArrow
 arrows/comments-before-the-block-of-a-grouped-argument.js
 12 16 L ExpressionStatement 19 20 -
 38 42 L BlockStatement 43 49 -
@@ -14,14 +22,20 @@ arrows/comments-before-the-parenthesis-that-ends-the-body.js
 194 198 T LogicalExpression 183 191 -
 228 232 T LogicalExpression 217 225 -
 258 265 T BinaryExpression 252 257 -
+arrows/conditional-that-starts-with-an-instantiation.ts
+39 52 L ConditionalExpression 54 67 -
 arrows/sequence-behind-comments.js
 18 28 L SequenceExpression 34 41 -
 71 81 L SequenceExpression 87 94 -
 124 142 L SequenceExpression 146 149 -
-166 173 L Identifier 174 175 -
+166 173 L SequenceExpression 165 179 -
 198 205 L SequenceExpression 207 211 -
-216 223 L Identifier 224 225 -
-244 251 L Identifier 252 253 -
+216 223 L SequenceExpression 215 229 -
+244 251 L SequenceExpression 243 257 -
+calls/comments-at-the-start-of-a-chain.ts
+5 12 T ThisExpression 0 4 -
+31 38 T Identifier 29 30 -
+63 70 T CallExpression 57 62 -
 calls/embedded-template-after-a-long-left-side.js
 72 85 L TemplateLiteral 86 119 -
 casts/after-something-that-is-not-formatted.js
@@ -52,6 +66,22 @@ casts/as-an-argument.js
 141 157 L ParenthesizedExpression 158 190 -
 201 217 L ParenthesizedExpression 218 234 -
 350 383 L MemberExpression 384 433 -
+casts/at-the-end-of-an-assignment-chain.js
+4 20 L ParenthesizedExpression 21 42 -
+33 40 T Identifier 31 32 -
+44 60 L ExpressionStatement 61 82 -
+73 80 T Identifier 71 72 -
+casts/at-the-start-of-a-statement.js
+0 16 L ExpressionStatement 17 25 -
+27 43 L ExpressionStatement 44 64 -
+76 92 L MemberExpression 93 101 -
+114 130 L ConditionalExpression 131 143 -
+161 177 L MemberExpression 178 192 -
+casts/before-a-nullish-operand-of-a-conditional.js
+8 24 L MemberExpression 25 30 -
+53 69 L LogicalExpression 70 80 -
+87 103 L LogicalExpression 104 114 -
+125 141 L ParenthesizedExpression 142 153 -
 casts/binary-expression-in-a-cast-that-breaks.js
 19 44 L ParenthesizedExpression 45 129 -
 157 208 L ParenthesizedExpression 213 298 -
@@ -73,6 +103,11 @@ casts/block-comment-in-the-parentheses-of-a-cast-that-is-assigned.js
 432 446 L Identifier 449 452 -
 467 489 L ParenthesizedExpression 490 510 -
 491 505 L Identifier 506 509 -
+casts/comment-before-a-logical-expression-on-the-right.jsx
+7 23 L JSXElement 28 141 -
+160 181 L ArrayExpression 184 189 -
+220 241 L LogicalExpression 243 257 -
+265 286 L LogicalExpression 287 301 -
 casts/comment-before-the-parameters-of-an-arrow-function-in-parentheses.js
 2 18 L ArrowFunctionExpression 19 27 -
 38 45 L ArrowFunctionExpression 63 71 -
@@ -91,6 +126,11 @@ casts/in-a-chain-of-operators.js
 108 124 L LogicalExpression 125 138 -
 149 165 L ParenthesizedExpression 166 174 -
 194 210 L ParenthesizedExpression 211 321 -
+casts/in-the-head-of-a-for.js
+5 21 L ParenthesizedExpression 22 33 -
+25 32 T Identifier 23 24 -
+45 61 L ParenthesizedExpression 62 71 -
+65 69 T Identifier 63 64 -
 casts/member-of-a-cast-in-a-cast.js
 62 102 L ParenthesizedExpression 103 206 -
 111 140 L MemberExpression 141 200 -
@@ -125,6 +165,22 @@ casts/right-side-of-for-of.js
 134 158 L ParenthesizedExpression 159 236 -
 271 291 L ParenthesizedExpression 292 328 -
 296 317 L ParenthesizedExpression 318 326 -
+casts/sequence-after-a-unary-operator.js
+6 22 L ParenthesizedExpression 23 126 -
+casts/type-comment-before-a-dot.ts
+6 22 L Identifier 24 25 -
+43 59 L Identifier 61 62 -
+95 115 L TSTypeReference 116 117 -
+casts/type-comment-in-the-middle-of-a-line.js
+8 24 L Identifier 26 27 -
+37 53 L Identifier 56 57 -
+66 82 L BlockStatement 83 91 -
+casts/type-comment-on-its-own-line.js
+6 22 L Identifier 25 26 -
+40 56 L CatchClause 57 65 -
+80 96 L BlockStatement 97 99 -
+casts/type-comment-that-touches-another.js
+5 37 L ParenthesizedExpression 38 41 -
 casts/type-comment-without-parentheses-in-typescript.tsx
 39 65 L TSNonNullExpression 66 109 -
 127 153 L CallExpression 155 202 -
@@ -133,47 +189,91 @@ casts/type-comment-without-parentheses.js
 39 65 L CallExpression 66 109 -
 127 153 L ParenthesizedExpression 154 203 -
 221 247 L CallExpression 248 296 -
+classes/comment-after-the-keyword-of-the-only-heritage-clause.ts
+19 23 T Identifier 6 7 -
+48 52 L TSClassImplements 53 54 -
+78 82 T Identifier 68 69 -
+111 115 L TSInterfaceHeritage 116 117 -
+142 146 L TSClassImplements 147 148 -
 classes/comment-before-a-stray-semicolon.js
 21 31 L ClassMethod 39 45 -
 49 59 L ClassMethod 66 72 -
 75 88 L ClassMethod 95 101 -
 classes/comment-before-implements-in-a-class-without-a-name.ts
-10 20 D ClassExpression 4 39 implements
-52 62 D ClassExpression 46 81 implements
+10 20 L TSClassImplements 32 33 -
+52 62 L TSClassImplements 74 75 -
 94 107 L TSClassImplements 119 120 -
 136 149 L TSClassImplements 161 162 -
-181 194 D ClassExpression 175 213 implements
-226 238 D ClassExpression 220 270 implements
-239 251 D ClassExpression 220 270 implements
-294 304 D ClassDeclaration 288 323 implements
+181 194 L TSClassImplements 206 207 -
+226 238 L TSClassImplements 263 264 -
+239 251 L TSClassImplements 263 264 -
+294 304 L TSClassImplements 316 317 -
 classes/comment-before-the-semicolon-of-a-private-property.js
-22 35 T ClassProperty 12 36 -
-50 63 T NumericLiteral 48 49 -
-81 88 T NumericLiteral 79 80 -
-95 102 T PrivateName 92 94 -
-115 122 T MemberExpression 111 114 -
-133 137 T NumericLiteral 131 132 -
-151 158 T ClassPrivateProperty 144 150 -
+22 35 T PropertyDefinition 12 21 -
+50 63 T PropertyDefinition 39 49 -
+81 88 T PropertyDefinition 67 80 -
+95 102 T PropertyDefinition 92 94 -
+115 122 T PropertyDefinition 106 114 -
+133 137 T PropertyDefinition 126 132 -
+151 158 T PropertyDefinition 144 150 -
 169 176 T NumericLiteral 167 168 -
 classes/comment-before-the-semicolon-of-a-private-property.ts
-22 35 T PropertyDefinition 12 36 -
-50 63 T PropertyDefinition 39 64 -
-81 88 T PropertyDefinition 67 89 -
-95 102 T PropertyDefinition 92 103 -
-115 122 T PropertyDefinition 106 123 -
-133 137 T Literal 131 132 -
+22 35 T PropertyDefinition 12 21 -
+50 63 T PropertyDefinition 39 49 -
+81 88 T PropertyDefinition 67 80 -
+95 102 T PropertyDefinition 92 94 -
+115 122 T PropertyDefinition 106 114 -
+133 137 T PropertyDefinition 126 132 -
 151 158 T PropertyDefinition 144 150 -
-169 176 T PropertyDefinition 161 178 -
+169 176 T PropertyDefinition 161 177 -
+classes/comment-before-the-semicolon-of-a-property.js
+20 27 L PropertyDefinition 29 30 -
+33 37 L PropertyDefinition 45 50 -
+51 55 T PropertyDefinition 45 50 -
+60 64 T PropertyDefinition 45 50 -
+78 85 T AccessorProperty 67 77 -
+94 98 T PropertyDefinition 90 91 -
 classes/comment-between-a-decorator-and-export-default-class.ts
 3 16 T Decorator 0 2 -
+classes/comment-between-class-and-extends.ts
+10 17 L Identifier 26 27 -
+42 46 L Identifier 55 56 -
+84 88 L Identifier 97 98 -
+113 125 L Identifier 134 135 -
+163 181 L MemberExpression 190 197 -
+220 227 L Identifier 228 229 -
+244 251 L ClassBody 252 254 -
 classes/comment-in-the-parentheses-of-the-super-class.ts
 22 29 T SequenceExpression 17 21 -
 56 60 D ClassBody 63 65 -
 88 100 T SequenceExpression 83 87 -
 130 142 T TSAsExpression 123 129 -
+classes/comment-on-its-own-line-before-the-semicolon.ts
+20 38 L PropertyDefinition 42 50 -
+61 74 L PropertyDefinition 76 84 -
+96 114 T TSTypeAnnotation 90 93 -
+145 163 T TSTypeAnnotation 139 142 -
+184 194 L PropertyDefinition 212 217 -
+199 209 T PropertyDefinition 176 181 -
+220 238 L PropertyDefinition 242 248 -
+classes/comments-after-extends-and-implements.ts
+19 23 T Identifier 6 7 -
+61 65 L TSClassImplements 66 67 -
+100 104 T Identifier 87 88 -
+105 109 L TSClassImplements 110 111 -
+134 138 T Identifier 132 133 -
+189 193 D ClassDeclaration 157 198 implements
+219 223 T Identifier 209 210 -
 classes/empty-line-after-a-comment-before-implements.ts
 19 23 T Identifier 16 17 -
-74 78 T Identifier 60 61 -
+74 78 L TSClassImplements 80 81 -
+classes/jsx-as-the-super-class.jsx
+16 32 L ParenthesizedExpression 33 40 -
+41 48 L ClassBody 49 51 -
+classes/jsx-as-the-super-class.tsx
+17 38 L JSXElement 39 46 -
+74 81 D JSXEmptyExpression 74 81 -
+109 116 D JSXOpeningFragment 107 118 -
 classes/static-block-of-empty-statements.js
 64 74 D StaticBlock 45 84 -
 comments/after-a-line-comment-before-the-semicolon-of-throw.js
@@ -195,6 +295,8 @@ comments/after-the-keyword-of-a-function-without-a-name.ts
 49 53 L BlockStatement 57 59 -
 74 81 L BlockStatement 90 92 -
 82 86 L BlockStatement 90 92 -
+comments/after-the-last-parameter-of-a-private-method.js
+27 31 L BlockStatement 36 38 -
 comments/after-the-parentheses-of-the-left-side-of-an-assignment.ts
 9 13 T TSAsExpression 1 7 -
 14 18 L Identifier 21 22 -
@@ -214,6 +316,10 @@ comments/after-this-in-the-parameters.ts
 77 81 L TSTypeAnnotation 82 85 -
 106 113 L TSTypeAnnotation 114 119 -
 140 144 L TSTypeAnnotation 145 150 -
+comments/after-yield.ts
+30 34 L AssignmentExpression 39 44 -
+60 71 L Identifier 72 73 -
+93 106 L MemberExpression 87 110 -
 comments/around-a-label.js
 2 9 T Identifier 0 1 -
 31 38 L Identifier 39 40 -
@@ -268,6 +374,13 @@ comments/at-the-end-of-the-line-in-a-link-of-a-chain.js
 151 155 T CallExpression 143 149 -
 179 186 T CallExpression 170 176 -
 210 214 L OptionalMemberExpression 200 217 -
+comments/at-the-start-of-a-sequence.js
+26 33 L SequenceExpression 25 39 -
+53 60 L SequenceExpression 52 68 -
+82 93 L SequenceExpression 81 99 -
+112 116 L SequenceExpression 111 124 -
+141 162 L SequenceExpression 140 174 -
+187 208 L SequenceExpression 210 220 -
 comments/before-a-binary-operator-after-another-statement.js
 7 14 L ExpressionStatement 15 30 -
 17 24 T Identifier 15 16 -
@@ -291,6 +404,9 @@ comments/before-a-member-at-the-start-of-what-a-chain-starts-with.ts
 comments/before-a-private-name-in-a-chain.js
 36 40 L PrivateName 48 50 -
 84 91 L MemberExpression 92 96 -
+comments/before-an-optional-chain-at-the-start-of-a-sequence.ts
+1 8 L MemberExpression 9 13 -
+20 27 L SequenceExpression 19 35 -
 comments/before-and-behind-the-parenthesis-of-a-call-in-a-chain.js
 6 13 T NumericLiteral 4 5 -
 15 22 T CallExpression 0 14 -
@@ -401,6 +517,15 @@ comments/between-two-non-null-marks.ts
 51 58 T TSNonNullExpression 48 50 -
 71 78 T TSNonNullExpression 68 70 -
 109 130 T TSNonNullExpression 98 108 -
+comments/block-comment-after-a-line-comment-before-a-semicolon.ts
+29 33 T TSTypeAnnotation 23 26 -
+36 43 T TSTypeAnnotation 23 26 -
+67 71 T TSTypeAnnotation 63 66 -
+74 81 T TSTypeAnnotation 63 66 -
+113 120 T ExportNamedDeclaration 85 112 -
+145 152 T Identifier 142 143 -
+182 186 T TSTypeAnnotation 175 181 -
+187 194 T TSTypeAnnotation 175 181 -
 comments/block-comment-before-an-object-type.ts
 41 79 L TSTypeLiteral 80 107 -
 128 145 L TSTypeLiteral 146 154 -
@@ -413,8 +538,8 @@ comments/block-comment-behind-the-semicolon-of-a-member.ts
 134 142 L TSPropertySignature 143 153 -
 166 174 T TSPropertySignature 156 165 -
 201 209 T TSPropertySignature 190 200 -
-249 257 T PropertyDefinition 238 248 -
-267 275 T PropertyDefinition 260 266 -
+249 257 T PropertyDefinition 238 247 -
+267 275 T PropertyDefinition 260 265 -
 289 297 T MethodDefinition 278 288 -
 comments/block-comment-on-its-own-line-between-numbers.js
 18 30 L NumericLiteral 33 34 -
@@ -566,6 +691,9 @@ comments/empty-line-behind-the-brace-of-an-import-or-export.ts
 202 209 L ExportSpecifier 210 211 -
 218 222 T ExportSpecifier 215 216 -
 225 229 T ExportSpecifier 215 216 -
+comments/empty-line-between-comments-after-a-hole.js
+7 11 D ArrayExpression 4 19 -
+13 17 D ArrayExpression 4 19 -
 comments/empty-lines-before-the-block-comments-of-a-file-without-statements.js
 3 10 L Program 0 19 -
 11 18 D Program 0 19 -
@@ -608,6 +736,9 @@ comments/in-import-attributes-without-attributes.js
 181 191 T StringLiteral 156 159 -
 214 224 T StringLiteral 210 213 -
 232 242 T StringLiteral 210 213 -
+comments/in-nested-yields.js
+44 54 L MemberExpression 38 66 -
+99 112 T Identifier 97 98 -
 comments/in-the-empty-parentheses-of-a-call-that-something-follows.ts
 26 33 D NewExpression 10 34 -
 69 76 D NewExpression 53 77 -
@@ -617,6 +748,10 @@ comments/in-the-empty-parentheses-of-a-call-that-something-follows.ts
 175 182 D NewExpression 169 183 -
 196 203 D CallExpression 191 204 -
 219 226 D CallExpression 214 227 -
+comments/in-the-middle-of-a-sequence.js
+6 13 T Identifier 4 5 -
+25 29 T Identifier 23 24 -
+42 46 L Identifier 50 51 -
 comments/in-the-parentheses-around-a-link-of-a-chain.js
 1 14 L Identifier 15 16 -
 35 48 L MemberExpression 49 52 -
@@ -635,6 +770,15 @@ comments/in-the-parentheses-around-a-link-of-a-chain.js
 380 387 L MemberExpression 388 391 -
 408 415 L MemberExpression 416 419 -
 438 445 L MemberExpression 446 449 -
+comments/in-the-parentheses-of-a-logical-expression.js
+50 63 T Identifier 4 44 -
+159 172 L LogicalExpression 175 259 -
+329 339 T Identifier 327 328 -
+361 374 T Identifier 359 360 -
+395 405 T LogicalExpression 388 394 -
+418 434 L ParenthesizedExpression 435 455 -
+443 453 T LogicalExpression 436 442 -
+478 496 T Identifier 476 477 -
 comments/in-the-parentheses-of-an-expression-in-a-template.js
 9 19 L Identifier 20 21 -
 33 43 T Identifier 31 32 -
@@ -654,6 +798,13 @@ comments/in-two-parentheses-of-the-value-of-a-property.ts
 18 25 L ObjectExpression 26 28 -
 43 50 L Identifier 52 53 -
 65 72 T Identifier 63 64 -
+comments/jsdoc-comments-that-touch.js
+4 28 T Identifier 2 3 -
+36 60 T Identifier 34 35 -
+71 95 T Identifier 69 70 -
+108 132 L Identifier 133 134 -
+142 166 L Identifier 167 168 -
+182 206 T ImportSpecifier 180 181 -
 comments/line-comment-after-an-empty-statement.js
 5 13 T ExpressionStatement 0 3 -
 15 24 T ExpressionStatement 0 3 -
@@ -680,6 +831,9 @@ comments/line-comment-behind-the-parenthesis-of-parameters.ts
 344 348 L Identifier 351 364 -
 417 449 T TSTypeParameterDeclaration 392 415 -
 476 480 L Identifier 483 493 -
+comments/line-comments-after-jsx-at-the-end-of-an-assignment-chain.jsx
+16 20 T JSXElement 10 15 -
+23 27 T ExpressionStatement 0 29 -
 comments/next-to-the-holes-of-an-array.js
 10 14 L Identifier 26 27 -
 19 23 L Identifier 26 27 -
@@ -737,7 +891,7 @@ comments/on-its-own-line-in-a-pattern-with-a-default.js
 101 105 L AssignmentPattern 95 109 -
 140 147 L AssignmentPattern 134 151 -
 177 193 L Identifier 219 220 -
-196 218 L AssignmentPattern 173 220 -
+196 218 L Identifier 219 220 -
 243 247 L AssignmentPattern 239 253 -
 comments/on-the-line-of-a-statement-and-on-the-next-before-its-semicolon.ts
 4 14 T ExpressionStatement 0 3 -
@@ -896,61 +1050,53 @@ comments/prettier-ignore-in-the-parentheses-of-a-type-cast.js
 86 107 T ObjectExpression 77 85 -
 112 128 L ExpressionStatement 129 172 -
 146 167 T FunctionExpression 130 145 -
-189 210 L ParenthesizedExpression 228 236 -
-211 227 L ParenthesizedExpression 228 236 -
 comments/prettier-ignore-on-its-own-line-before-a-link-of-a-chain.js
 25 43 L MemberExpression 11 50 -
 95 113 L MemberExpression 71 120 -
 148 154 T BinaryExpression 137 146 -
 comments/that-looks-like-a-type-cast-after-a-node.js
-6 22 T VariableDeclarator 4 5 -
-31 47 T Identifier 29 30 -
-56 72 T Identifier 54 55 -
-86 102 T LogicalExpression 79 85 -
-113 129 T Identifier 111 112 -
-139 155 T MemberExpression 134 138 -
-168 184 T Identifier 166 167 -
-202 218 T ObjectProperty 197 201 -
-234 250 T Identifier 232 233 -
-262 278 T Identifier 260 261 -
-297 313 T Identifier 295 296 -
-322 338 T Identifier 320 321 -
-356 372 T Identifier 354 355 -
-399 415 T Identifier 397 398 -
-425 441 T Identifier 423 424 -
-465 481 T VariableDeclaration 457 464 -
-509 525 T NumericLiteral 507 508 -
-537 553 T ExpressionStatement 535 536 -
-572 588 T Identifier 570 571 -
-596 612 T ImportSpecifier 570 593 -
-626 642 T Identifier 624 625 -
-656 672 T Identifier 654 655 -
-684 700 T Identifier 682 683 -
-705 721 T Identifier 703 704 -
-736 752 T Identifier 734 735 -
-765 781 D ArrowFunctionExpression 761 786 commentBeforeArrow
+2 18 L Identifier 21 22 -
+32 48 L Identifier 54 55 -
+59 75 L Identifier 77 78 -
+85 101 L NumericLiteral 103 104 -
+115 131 L Identifier 134 135 -
+151 167 L NumericLiteral 170 171 -
+176 192 L BlockStatement 197 199 -
+210 226 L Identifier 235 236 -
+253 269 L NumericLiteral 272 273 -
+279 295 L Identifier 298 299 -
+319 335 L Identifier 339 340 -
+363 379 L ExpressionStatement 382 383 -
+391 407 L ExpressionStatement 410 411 -
+426 442 L Identifier 446 447 -
+450 466 L StringLiteral 472 475 -
+480 496 L NumericLiteral 499 500 -
+510 526 L NumericLiteral 529 530 -
+538 554 L Identifier 557 558 -
+559 575 L Identifier 578 579 -
+590 606 L EmptyStatement 609 610 -
+619 635 L Identifier 639 640 -
 comments/that-looks-like-a-type-cast-after-a-type.ts
-11 27 T Identifier 9 10 -
-32 48 T TSEnumMember 9 31 -
-64 80 T Identifier 62 63 -
-91 107 T TSTypeReference 89 90 -
-130 146 T Identifier 128 129 -
-154 170 T Identifier 152 153 -
-189 205 T TSTypeReference 187 188 -
-222 238 T TSTypeReference 220 221 -
-260 276 T Identifier 258 259 -
-282 298 T TSTypeReference 280 281 -
-318 334 T TSTypeReference 316 317 -
-368 384 T TSTypeReference 366 367 -
-406 422 T Identifier 404 405 -
-436 452 T Identifier 434 435 -
-466 482 T TSTypeReference 464 465 -
-495 511 T Identifier 493 494 -
-528 544 T TSTypeReference 526 527 -
-571 587 T TSTypeReference 569 570 -
-592 608 T TSTypeReference 590 591 -
-620 636 T Identifier 618 619 -
-651 667 T Identifier 649 650 -
+11 27 L Literal 30 31 -
+46 62 L TSTypeReference 71 72 -
+73 89 L TSTypeReference 92 93 -
+112 128 L TSTypeReference 131 132 -
+136 152 L TSTypeReference 156 157 -
+171 187 L TSTypeReference 190 191 -
+204 220 L TSLiteralType 222 225 -
+242 258 L TSTypeReference 262 263 -
+264 280 L TSTypeReference 284 285 -
+300 316 L TSTypeReference 325 326 -
+350 366 L TSTypeReference 371 372 -
+388 404 L TSInterfaceHeritage 413 414 -
+418 434 L Identifier 436 437 -
+448 464 L Identifier 466 467 -
+477 493 L TSTypeReference 496 497 -
+510 526 L TSTypeReference 529 530 -
+553 569 L TSTypeReference 572 573 -
+574 590 L TSTypeReference 593 594 -
+602 618 L TSTypeReference 622 623 -
+633 649 L TSClassImplements 661 662 -
 comments/two-in-member-accesses-and-calls.js
 2 6 L MemberExpression 0 9 -
 10 14 L MemberExpression 0 17 -
@@ -1012,6 +1158,8 @@ decorators/comment-after-a-modifier.ts
 110 117 T Decorator 100 102 -
 156 163 T Decorator 145 147 -
 196 203 T Decorator 184 186 -
+decorators/comment-before-an-exported-class-in-parentheses.js
+15 22 L ClassExpression 24 35 -
 decorators/comment-of-several-lines-after-the-last-one.ts
 18 34 L Identifier 35 36 -
 49 65 T Decorator 46 48 -
@@ -1019,6 +1167,27 @@ decorators/comment-with-the-start-of-a-comment-in-it.ts
 1 9 L Identifier 9 10 -
 24 32 L Identifier 32 33 -
 42 50 L Identifier 50 51 -
+decorators/comments-in-a-class-expression.js
+7 14 T Decorator 4 6 -
+32 39 T Decorator 29 31 -
+59 63 T Decorator 56 58 -
+89 96 L Identifier 97 98 -
+116 120 T Decorator 107 109 -
+140 144 T Decorator 131 133 -
+166 182 L Identifier 189 190 -
+202 218 L Identifier 233 234 -
+decorators/comments-in-a-class-expression.ts
+7 23 L TSTypeParameterDeclaration 29 32 -
+44 60 L TSClassImplements 78 79 -
+91 95 T Decorator 88 90 -
+decorators/comments-next-to-a-pattern.ts
+17 24 T Decorator 14 16 -
+45 49 T Decorator 42 44 -
+74 78 L Identifier 82 83 -
+101 108 T Decorator 96 98 -
+124 128 T Decorator 119 121 -
+144 160 L AssignmentPattern 164 169 -
+182 198 L RestElement 200 204 -
 decorators/ignore-comment-before-the-default-of-an-exported-class.js
 7 25 L ClassDeclaration 51 64 -
 34 50 L ClassDeclaration 51 64 -
@@ -1026,6 +1195,12 @@ decorators/ignored-export.ts
 0 18 L ExportNamedDeclaration 19 58 -
 60 78 L ExportDefaultDeclaration 79 128 -
 137 155 L Property 158 169 -
+decorators/line-break-after-a-comment-in-a-parameter.ts
+23 30 L TSTypeAnnotation 33 36 -
+56 63 L TSTypeAnnotation 66 69 -
+86 93 L TSTypeReference 96 97 -
+119 126 L TSTypeAnnotation 127 130 -
+246 253 L TSTypeAnnotation 254 257 -
 experimental-ternaries/ignored-conditional-expression-after-an-operator.js
 5 26 L ConditionalExpression 27 36 -
 67 88 L ConditionalExpression 89 169 -
@@ -1108,6 +1283,21 @@ ignore/before-the-type-parameters-of-a-method.ts
 14 35 L FunctionExpression 36 55 -
 62 80 L FunctionExpression 83 102 -
 121 142 L FunctionExpression 143 162 -
+ignore/block-comment-before-the-semicolon.ts
+29 50 T ExportNamedDeclaration 0 28 -
+82 103 T ExportNamedDeclaration 53 81 -
+127 140 T ExportNamedDeclaration 105 126 -
+189 210 T ExportNamedDeclaration 168 188 -
+233 254 T Literal 229 232 -
+277 295 T Literal 273 276 -
+305 318 T ExpressionStatement 298 304 -
+319 337 T ExpressionStatement 298 304 -
+338 356 L ExpressionStatement 357 363 -
+364 377 T ExpressionStatement 357 363 -
+380 390 T ExpressionStatement 357 363 -
+391 409 L ExpressionStatement 410 416 -
+417 430 T ExpressionStatement 410 416 -
+440 461 T ExpressionStatement 432 438 -
 ignore/comment-after-the-type-of-a-variable.ts
 6 13 L TSTypeAnnotation 14 22 -
 23 41 T Identifier 4 22 -
@@ -1120,6 +1310,10 @@ ignore/comment-before-a-semicolon-on-the-next-line.js
 ignore/comment-before-a-semicolon-on-the-next-line.ts
 13 31 T TSLiteralType 11 12 -
 56 74 T VariableDeclaration 34 55 -
+ignore/comment-behind-copied-text-that-has-a-line-comment.ts
+0 18 L TSTypeAliasDeclaration 19 37 -
+31 35 T TSTypeReference 29 30 -
+38 42 T TSTypeAliasDeclaration 19 37 -
 ignore/comment-inside-a-specifier.js
 11 29 L ExportSpecifier 9 36 -
 54 72 L ImportSpecifier 49 74 -
@@ -1133,9 +1327,28 @@ ignore/comment-that-trails-on-its-own-line.ts
 258 276 T TSPropertySignature 248 257 -
 291 309 T TSPropertySignature 279 288 -
 335 353 T ObjectExpression 324 334 -
-380 398 T PropertyDefinition 369 379 -
+380 398 T PropertyDefinition 369 378 -
 432 450 T Identifier 418 429 -
 479 497 T ExpressionStatement 465 477 -
+ignore/declaration-in-the-head-of-a-for.js
+5 26 L VariableDeclaration 27 35 -
+51 72 L VariableDeclaration 73 81 -
+97 118 L VariableDeclaration 119 132 -
+ignore/declarations-that-end-with-a-semicolon.ts
+0 18 L ExportNamedDeclaration 19 47 -
+48 66 L ExportNamedDeclaration 67 93 -
+94 112 L TSExportAssignment 113 127 -
+128 146 L TSNamespaceExportDeclaration 147 171 -
+172 190 L ExportNamedDeclaration 191 211 -
+214 232 L TSImportEqualsDeclaration 233 248 -
+249 267 L TSTypeAliasDeclaration 268 281 -
+282 300 L TSDeclareFunction 301 322 -
+330 351 L TSDeclareFunction 352 373 -
+386 404 L MethodDefinition 407 420 -
+423 441 L TSIndexSignature 444 462 -
+465 483 L MethodDefinition 486 497 -
+500 518 L TSIndexSignature 521 537 -
+556 574 L TSIndexSignature 577 595 -
 ignore/embedded-template-that-is-the-only-argument.js
 5 23 L TaggedTemplateExpression 26 51 -
 61 65 L TaggedTemplateExpression 68 93 -
@@ -1149,6 +1362,8 @@ ignore/exported-declaration-with-its-semicolon.ts
 201 222 L TSTypeAliasDeclaration 223 234 -
 242 263 L VariableDeclaration 264 276 -
 284 305 L TSDeclareFunction 306 334 -
+ignore/function-at-the-start-of-an-export.js
+31 52 T MemberExpression 16 30 -
 ignore/ignore-comment-before-an-expression-in-jsx.tsx
 25 46 D JSXEmptyExpression 25 46 -
 114 135 D JSXEmptyExpression 114 135 -
@@ -1173,6 +1388,13 @@ ignore/ignore-comment-in-the-tag-of-a-fragment.jsx
 12 33 D JSXOpeningFragment 10 35 -
 70 91 D JSXClosingFragment 67 93 -
 108 126 D JSXOpeningFragment 106 128 -
+ignore/instantiation-before-an-operator.ts
+5 26 L TSInstantiationExpression 27 31 -
+39 60 L TSInstantiationExpression 61 65 -
+80 101 L TSInstantiationExpression 102 106 -
+126 144 T TSInstantiationExpression 118 124 -
+155 176 L NewExpression 177 182 -
+196 217 L NewExpression 218 223 -
 ignore/instantiation-or-new-in-parentheses.ts
 2 23 L TSInstantiationExpression 24 28 -
 35 56 L NewExpression 58 63 -
@@ -1195,6 +1417,15 @@ ignore/key-that-is-a-string.js
 61 82 L StringLiteral 83 86 -
 107 128 L StringLiteral 129 134 -
 147 168 L StringLiteral 169 172 -
+ignore/line-comment-before-the-semicolon.ts
+12 30 T TSTypeReference 10 11 -
+52 70 T ExportNamedDeclaration 33 51 -
+101 119 T TSTypeAnnotation 94 100 -
+150 163 T TSTypeAnnotation 143 149 -
+182 195 T VariableDeclaration 165 181 -
+226 244 T TSTypeAnnotation 222 225 -
+268 281 T TSTypeAnnotation 264 267 -
+318 336 T TSTypeAnnotation 314 317 -
 ignore/namespace-export.js
 7 28 L ExportNamespaceSpecifier 29 38 -
 ignore/namespace-import-and-require.ts
@@ -1224,9 +1455,17 @@ ignore/operand-that-needs-parentheses.ts
 ignore/parentheses-that-are-not-needed.js
 4 25 L CallExpression 27 41 -
 57 78 L ArrayExpression 80 90 -
-97 118 L MemberExpression 119 123 -
-131 152 L BinaryExpression 153 162 -
-175 196 L BinaryExpression 197 206 -
+97 118 L SequenceExpression 96 127 -
+131 152 L SequenceExpression 130 166 -
+175 196 L SequenceExpression 174 210 -
+ignore/pattern-with-its-type.ts
+13 31 D ObjectPattern 11 37 -
+55 73 D ArrayPattern 53 83 -
+115 133 D ObjectPattern 113 141 -
+166 184 D ObjectPattern 164 192 -
+227 248 L Identifier 249 254 -
+279 297 L TSTypeAnnotation 299 302 -
+313 334 L VariableDeclarator 335 348 -
 ignore/semicolon-behind-the-comment.js
 10 28 T ExpressionStatement 0 9 -
 50 71 T ExpressionStatement 40 49 -
@@ -1256,17 +1495,15 @@ ignore/type-that-needs-parentheses.ts
 74 95 L TSConstructorType 96 108 -
 imports/comment-like-a-type-cast-after-the-last-specifier.js
 19 35 L StringLiteral 44 47 -
-63 79 T ImportSpecifier 61 62 -
-107 123 T ImportSpecifier 104 105 -
+63 79 L StringLiteral 87 90 -
+107 123 L StringLiteral 131 134 -
 148 164 L ImportSpecifier 165 166 -
-190 206 T ImportSpecifier 188 189 -
-237 253 T ExportSpecifier 234 235 -
-281 297 T ExportSpecifier 278 279 -
-313 320 T ImportSpecifier 310 311 -
-345 349 T ImportSpecifier 342 343 -
-378 394 T ImportSpecifier 373 374 -
-422 438 T ImportSpecifier 419 420 -
-463 479 T ImportSpecifier 460 461 -
+194 210 L StringLiteral 218 221 -
+238 254 T ExportSpecifier 235 236 -
+270 277 T ImportSpecifier 267 268 -
+302 306 T ImportSpecifier 299 300 -
+334 350 L StringLiteral 358 361 -
+375 391 L StringLiteral 399 402 -
 imports/comment-next-to-a-name-that-is-a-keyword.ts
 14 27 T Identifier 9 13 -
 63 76 L Identifier 77 79 -
@@ -1310,6 +1547,16 @@ jsx/comment-before-the-name-in-a-tag.jsx
 71 75 L JSXMemberExpression 76 79 -
 103 107 L JSXIdentifier 108 111 -
 139 143 T JSXIdentifier 135 138 -
+jsx/comment-before-the-name-of-an-opening-tag.jsx
+5 12 L JSXIdentifier 13 14 -
+24 28 L JSXIdentifier 29 30 -
+40 44 L JSXIdentifier 45 46 -
+jsx/comment-in-a-logical-expression-on-the-right.jsx
+14 24 L JSXElement 27 32 -
+56 74 L JSXElement 77 84 -
+111 129 T LogicalExpression 98 110 -
+157 175 T JSXElement 149 156 -
+305 318 T Identifier 268 304 -
 jsx/comment-in-empty-arguments-in-jsx.tsx
 22 29 D NewExpression 16 30 -
 59 66 D NewExpression 53 67 -
@@ -1340,15 +1587,21 @@ jsx/comments-next-to-the-colon-of-a-namespaced-name.jsx
 237 244 L JSXAttribute 245 261 -
 249 256 T JSXNamespacedName 245 248 -
 no-semicolons/comment-before-the-semicolon-of-a-class-property.js
-19 32 T ClassProperty 12 47 -
-33 43 T Identifier 12 18 -
-74 87 T ClassProperty 67 89 -
-115 128 T ClassProperty 109 130 -
-140 153 T ClassProperty 138 155 -
+19 32 T PropertyDefinition 12 18 -
+33 43 T PropertyDefinition 12 18 -
+74 87 T PropertyDefinition 67 73 -
+115 128 T PropertyDefinition 109 114 -
+140 153 T PropertyDefinition 138 139 -
 no-semicolons/comment-before-the-semicolon-of-the-statement-before.js
 33 43 L ExpressionStatement 45 68 -
 75 85 L ExpressionStatement 87 94 -
 100 110 L ExpressionStatement 113 120 -
+no-semicolons/comment-on-its-own-line-before-the-semicolon-of-a-member.ts
+20 38 L PropertyDefinition 42 50 -
+61 74 L PropertyDefinition 76 84 -
+96 114 T TSTypeAnnotation 90 93 -
+145 163 T TSTypeAnnotation 139 142 -
+184 202 L PropertyDefinition 206 212 -
 no-semicolons/comment-that-looks-like-a-type-cast.js
 3 19 L ExpressionStatement 20 35 -
 37 44 L ExpressionStatement 62 69 -
@@ -1364,6 +1617,24 @@ no-semicolons/ignored-exported-declaration-with-its-semicolon.ts
 201 222 L TSTypeAliasDeclaration 223 234 -
 242 263 L VariableDeclaration 264 276 -
 284 305 L TSDeclareFunction 306 334 -
+no-semicolons/ignored-statement-that-starts-with-a-token-that-can-continue-a-line.jsx
+3 21 L ExpressionStatement 22 29 -
+31 49 L ExpressionStatement 50 57 -
+59 77 L ExpressionStatement 78 85 -
+87 105 L ExpressionStatement 106 112 -
+114 132 L ExpressionStatement 133 139 -
+141 159 L ExpressionStatement 160 165 -
+167 185 L ExpressionStatement 186 191 -
+193 211 L ExpressionStatement 212 219 -
+221 239 L ExpressionStatement 240 246 -
+248 266 L ExpressionStatement 267 275 -
+277 295 L ExpressionStatement 296 312 -
+314 332 L ExpressionStatement 333 337 -
+339 357 L ExpressionStatement 375 382 -
+358 374 L ExpressionStatement 375 382 -
+386 404 L ExpressionStatement 423 430 -
+405 421 L ExpressionStatement 423 430 -
+445 463 L ExpressionStatement 465 474 -
 objects/computed-key-that-is-short.js
 11 54 T NumericLiteral 9 10 -
 474 481 L NumericLiteral 482 483 -
@@ -1379,6 +1650,21 @@ objects/number-in-quotes-in-a-file-with-the-flow-pragma.js
 operator-at-the-start/comment-before-the-operator.js
 19 23 L CallExpression 26 71 -
 77 81 L Identifier 84 88 -
+patterns/comment-before-the-type-annotation.ts
+12 19 L TSTypeAnnotation 20 23 -
+39 46 T Property 37 38 -
+67 71 L TSTypeAnnotation 72 75 -
+90 94 T Identifier 88 89 -
+119 126 L TSTypeAnnotation 127 130 -
+149 156 L TSTypeAnnotation 157 160 -
+179 186 L TSTypeAnnotation 187 190 -
+205 212 L TSTypeAnnotation 213 216 -
+230 234 D ObjectPattern 228 239 -
+260 264 T Property 258 259 -
+292 296 T ArrayPattern 288 291 -
+322 326 T Identifier 320 321 -
+353 360 T Property 349 350 -
+387 391 L TSTypeAnnotation 392 395 -
 patterns/comment-between-the-holes-of-an-array-pattern.js
 8 15 D ArrayPattern 6 19 -
 35 42 D ArrayPattern 31 44 -
@@ -1391,14 +1677,14 @@ patterns/comment-between-the-holes-of-an-array-pattern.js
 196 203 D ArrayPattern 194 207 -
 223 239 D ArrayPattern 221 243 -
 statements/comment-in-the-parentheses-of-the-left-side-of-a-for.ts
-10 20 L Identifier 26 27 -
-38 51 L Identifier 57 58 -
-76 86 L Identifier 92 93 -
+10 20 T Identifier 6 9 -
+38 51 T Identifier 36 37 -
+76 86 T TSAsExpression 69 75 -
 106 116 L EmptyStatement 121 122 -
-133 146 L Identifier 152 153 -
+133 146 T Identifier 129 132 -
 154 172 T Identifier 152 153 -
 statements/comment-on-its-own-line-in-the-head-of-a-for-of.js
-13 23 L Identifier 27 28 -
+13 23 T VariableDeclaration 5 12 -
 49 59 L Identifier 60 61 -
 84 94 L ExpressionStatement 97 98 -
 118 131 L BlockStatement 134 136 -
@@ -1408,6 +1694,26 @@ statements/comments-after-a-semicolon-in-the-head-of-a-for.js
 84 97 T BinaryExpression 77 82 -
 98 108 T BinaryExpression 77 82 -
 123 133 T Identifier 120 121 -
+statements/comments-around-in-and-of.js
+7 11 T Identifier 5 6 -
+29 33 T Identifier 27 28 -
+54 58 L OptionalMemberExpression 59 63 -
+75 82 T Identifier 72 73 -
+87 94 L Identifier 95 96 -
+108 115 T Identifier 106 107 -
+statements/comments-around-in-and-of.ts
+7 14 T Identifier 5 6 -
+18 25 L MemberExpression 26 30 -
+40 44 T Identifier 38 39 -
+62 66 L MemberExpression 70 74 -
+87 91 L MemberExpression 92 96 -
+109 113 L Identifier 114 115 -
+statements/comments-in-the-pattern-of-a-catch.ts
+22 26 L TSTypeReference 27 28 -
+54 58 L TSTypeAnnotation 59 62 -
+86 90 D ObjectPattern 82 92 -
+114 121 D ObjectPattern 112 123 -
+148 152 L TSTypeReference 153 154 -
 statements/empty-line-after-the-last-directive-of-a-function.js
 98 102 T Directive 81 93 -
 138 142 T Directive 122 134 -
@@ -1422,6 +1728,8 @@ statements/file-with-a-directive-and-comments-without-empty-lines.js
 statements/file-with-a-directive-and-comments.js
 15 22 T Directive 0 12 -
 24 28 T Directive 0 12 -
+statements/logical-expression-in-parentheses-on-the-right.js
+572 582 L ArrayExpression 585 588 -
 types/comment-after-the-bracket-of-a-mapped-type-without-a-type.ts
 20 27 T TSTypeReference 17 18 -
 51 55 T TSTypeReference 48 49 -
@@ -1430,6 +1738,13 @@ types/comment-after-the-name-of-an-interface-with-type-parameters.ts
 12 16 T Identifier 10 11 -
 75 82 T Identifier 73 74 -
 83 87 T Identifier 73 74 -
+types/comment-before-the-body-of-an-enum-or-a-namespace.ts
+7 11 L TSEnumMember 14 15 -
+25 29 D TSEnumBody 30 32 -
+47 51 L VariableDeclaration 54 65 -
+80 87 D TSModuleBlock 88 93 -
+109 113 D TSModuleBlock 114 116 -
+132 139 L TSModuleBlock 140 142 -
 types/comment-before-the-parenthesis-of-a-signature.ts
 16 23 L TSTypeAnnotation 31 38 -
 60 67 L TSTypeAnnotation 71 78 -
@@ -1444,6 +1759,10 @@ types/comment-between-object-types-of-an-intersection.ts
 65 82 L TSTypeLiteral 85 100 -
 122 129 L TSTypeLiteral 130 138 -
 165 169 L TSPropertySignature 172 177 -
+types/comment-in-a-predicate.ts
+20 36 L TSTypeAnnotation 37 38 -
+59 75 L TSTypeAnnotation 79 80 -
+106 113 L TSTypeReference 114 115 -
 types/comment-in-the-brackets-of-an-array-type.ts
 12 19 T TSTypeReference 9 10 -
 39 46 T TSTypeReference 36 37 -
@@ -1486,6 +1805,19 @@ types/comment-that-touches-the-bracket-of-a-mapped-type.ts
 44 51 D TSMappedType 42 65 -
 78 82 L Identifier 83 84 -
 108 115 D TSMappedType 106 137 -
+types/comments-after-a-leading-operator.ts
+11 15 T Identifier 4 5 -
+30 34 L TSTypeReference 35 36 -
+59 66 T Identifier 42 43 -
+78 82 L TSTypeReference 83 84 -
+109 116 L TSTypeReference 119 120 -
+129 133 T Identifier 124 125 -
+148 152 T Identifier 142 143 -
+169 173 T Literal 161 164 -
+204 211 L TSTypeReference 217 218 -
+212 216 T TSTypeReference 198 199 -
+250 254 T TSTypeReference 244 245 -
+284 291 L TSTypeReference 292 293 -
 types/comments-around-the-type-parameters-of-a-type-alias.ts
 7 14 L TSTypeParameterDeclaration 20 23 -
 15 19 T Identifier 5 6 -
@@ -1547,11 +1879,29 @@ types/comments-in-the-parentheses-of-a-union.ts
 369 376 L TSTypeReference 377 378 -
 398 405 L TSUnionType 411 416 -
 406 410 L TSUnionType 411 416 -
+types/empty-lines-between-comments-before-the-bracket-of-a-mapped-type.ts
+11 18 D TSMappedType 9 41 -
+20 27 D TSMappedType 9 41 -
+56 60 D TSMappedType 52 84 -
+64 68 D TSMappedType 52 84 -
+97 104 D TSMappedType 95 136 -
+106 113 D TSMappedType 95 136 -
+115 122 D TSMappedType 95 136 -
+types/instantiation-next-to-an-operator.ts
+317 330 L TSInstantiationExpression 331 335 -
+types/line-break-after-a-comment-in-a-signature.ts
+17 24 L Identifier 27 28 -
+39 46 L TSTypeReference 49 50 -
+67 74 L TSTypeReference 77 78 -
+86 93 L TSTypeReference 96 97 -
+104 111 T Identifier 102 103 -
+142 149 L TSTypeReference 150 151 -
+180 187 L TSTypeReference 190 191 -
 types/line-comment-after-the-comma-of-an-import-type.ts
 21 25 T Literal 16 19 -
 93 97 L ObjectExpression 101 142 -
 types/line-comment-behind-in-before-a-union.ts
-24 28 T Identifier 19 20 -
+24 28 L TSUnionType 35 179 -
 210 214 T Identifier 205 206 -
 types/prettier-ignore-after-the-minus-of-a-number.ts
 15 36 L Literal 37 38 -
@@ -1573,6 +1923,19 @@ types/prettier-ignore-in-an-import-type.ts
 666 687 T Literal 662 665 -
 types/type-assertion-next-to-an-operator.ts
 48 55 L BinaryExpression 56 69 -
+types/type-comment-that-ends-a-line-in-an-import-type.ts
+29 36 L Property 23 64 -
+37 53 L ObjectExpression 54 64 -
+types/type-comments-in-an-import-type.ts
+21 28 T Literal 16 19 -
+29 45 L ObjectExpression 46 66 -
+92 108 L Property 109 125 -
+158 174 L ObjectExpression 177 187 -
+232 248 T Property 215 231 -
+286 293 D ObjectExpression 284 295 -
+321 337 L ObjectExpression 346 366 -
+338 345 L ObjectExpression 346 366 -
+399 406 L Property 407 423 -
 types/type-with-only-a-comment-beside-a-pattern-that-breaks.ts
 23 27 T Property 21 22 -
 35 42 D TSTypeLiteral 31 44 -
@@ -1583,3 +1946,5 @@ types/type-with-only-a-comment-beside-a-pattern-that-breaks.ts
 273 280 D TSTypeLiteral 269 282 -
 310 314 T Property 308 309 -
 357 364 D TSTypeLiteral 353 366 -
+types/union-in-a-conditional-type-at-the-start-of-a-line.ts
+509 519 T TSTypeReference 499 500 -

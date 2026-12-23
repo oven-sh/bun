@@ -1130,7 +1130,7 @@
     "output": "const a = cn?.(\"flex p-4\"),\n  b = cn.x?.y(\"p-4 flex\"),\n  c = cn(\"flex p-4\")?.z(\"p-4 flex\"),\n  d = x?.[cn(\"flex p-4\")];\nconst e = cn(\n  `flex p-4 ${\"m-2 flex\"} m-1 p-1`,\n  `${\" m-2 flex \"}`,\n  ` ${\"m-2 flex\"} `,\n  `a ${\"m-2 flex\"} b`,\n  `a${\" m-2 flex\"} b`,\n);\nconst f = (\n  <a\n    className={\"flex p-4 \" + x + \" m-2 flex\" + (y ? \" m-1 p-1\" : \"\")}\n    ui=\"flex p-4\"\n    a:class=\"p-4 flex\"\n    class={cn(z(\" p-4 flex \"))}\n  />\n);\nconst g = cn`flex p-4 ${a} m-2`,\n  h = \"a \" + cn`flex p-4` + \" b\",\n  i = cn.a.b`flex p-4`,\n  j = x.cn`p-4 flex`;\nconst k = cn(\n  function () {\n    \"p-4 flex\";\n    return <b title=\"flex p-4\">p-4 flex</b>;\n  },\n  { \"flex p-4\": 1, [`flex p-4`]: 2, [\"flex p-4\"]: 3 },\n  ...[\"flex p-4\"],\n);\nconst l = new cn(\"p-4 flex\"),\n  m = cn(),\n  o = cn(/p-4 flex/, \"'flex' p-4\", \"p-4\\tflex\", \"p-4\\ flex\");\n"
   },
   {
-    "name": "bindings, handlers and a style sheet in Vue",
+    "name": "bindings and handlers in Vue",
     "filename": "a.vue",
     "options": {
       "sortTailwindcss": {
@@ -1138,8 +1138,20 @@
         "attributes": ["ui", ":extra", "[other]"]
       }
     },
-    "input": "<script setup lang=\"ts\">\nconst a = cn(`a${b ? \" p-4 flex\" : \"\"}`, x(\" p-4 flex \"));\n</script>\n<template>\n  <a #x=\"{ a = cn('p-4 flex') }\" v-for=\"(a = cn('p-4 flex')) in cn('p-4 flex')\" :ui=\"cn('p-4 flex')\" :extra=\"'p-4 flex'\" @click=\"cn('p-4 flex')\" :class=\"[`p-4 flex ${x ? 'm-2 flex' : ''} p-1 m-1`, a + ' p-4 flex ']\" onclick=\"cn('p-4 flex')\">{{ cn(\"p-4 flex\") }}</a>\n</template>\n<style>\n@plugin 'a';\n.a { @apply p-4 flex !important; }\n</style>\n",
-    "output": "<script setup lang=\"ts\">\nconst a = cn(`a${b ? \" flex p-4\" : \"\"}`, x(\" p-4 flex \"));\n</script>\n<template>\n  <a\n    #x=\"{ a = cn('p-4 flex') }\"\n    v-for=\"a = cn('p-4 flex') in cn('p-4 flex')\"\n    :ui=\"cn('flex p-4')\"\n    :extra=\"'flex p-4'\"\n    @click=\"cn('p-4 flex')\"\n    :class=\"[`flex p-4 ${x ? 'm-2 flex' : ''} m-1 p-1`, a + ' flex p-4']\"\n    onclick=\"cn(&quot;flex p-4&quot;);\"\n    >{{ cn(\"p-4 flex\") }}</a\n  >\n</template>\n<style>\n@plugin \"a\";\n.a {\n  @apply flex p-4 !important;\n}\n</style>\n"
+    "input": "<script setup lang=\"ts\">\nconst a = cn(`a${b ? \" p-4 flex\" : \"\"}`, x(\" p-4 flex \"));\n</script>\n<template>\n  <a #x=\"{ a = cn('p-4 flex') }\" v-for=\"(a = cn('p-4 flex')) in cn('p-4 flex')\" :ui=\"cn('p-4 flex')\" :extra=\"'p-4 flex'\" @click=\"cn('p-4 flex')\" :class=\"[`p-4 flex ${x ? 'm-2 flex' : ''} p-1 m-1`, a + ' p-4 flex ']\">{{ cn(\"p-4 flex\") }}</a>\n</template>\n",
+    "output": "<script setup lang=\"ts\">\nconst a = cn(`a${b ? \" flex p-4\" : \"\"}`, x(\" p-4 flex \"));\n</script>\n<template>\n  <a\n    #x=\"{ a = cn('p-4 flex') }\"\n    v-for=\"a = cn('p-4 flex') in cn('p-4 flex')\"\n    :ui=\"cn('flex p-4')\"\n    :extra=\"'flex p-4'\"\n    @click=\"cn('p-4 flex')\"\n    :class=\"[`flex p-4 ${x ? 'm-2 flex' : ''} m-1 p-1`, a + ' flex p-4']\"\n    >{{ cn(\"p-4 flex\") }}</a\n  >\n</template>\n"
+  },
+  {
+    "name": "a native handler and a style sheet in Vue",
+    "filename": "a.vue",
+    "options": {
+      "sortTailwindcss": {
+        "functions": ["cn"],
+        "attributes": ["ui", ":extra", "[other]"]
+      }
+    },
+    "input": "<template><a onclick=\"cn('p-4 flex')\"></a></template>\n<style>\n@plugin 'a';\n.a { @apply p-4 flex !important; }\n</style>\n",
+    "output": "<template><a onclick=\"cn('flex p-4')\"></a></template>\n<style>\n@plugin 'a';\n.a {\n  @apply flex p-4 !important;\n}\n</style>\n"
   },
   {
     "name": "@apply, @config, @source and @plugin",

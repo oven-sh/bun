@@ -11,18 +11,18 @@
 use super::TextPosition::{EndOfLine, OwnLine, Remaining};
 use super::flow::{self, FunctionType};
 use super::surrounding_nodes::{
-    AttachContext, SurroundingNodes, function_of, has_parameters, union_members,
+    AttachContext, SurroundingNodes, function_of, has_parameters, statement_after, union_members,
 };
 use super::{Attachment, CommentContext, IgnoreEffect, Marker, Owner};
 use crate::js::ast_nodes::{AsAstNodes, AstNodes as N, ExpressionStatement};
 use crate::js::comments::CommentExt;
+use crate::js::print::flow::is_unknown_members_mark;
 use crate::js::print::flow::{
-    as_declared_predicate, is_declared_class, is_flow_declare_export, is_flow_opaque_type,
-    is_flow_record,
+    as_declared_predicate, is_declared_class, is_flow_opaque_type, is_flow_record,
 };
 use bun_lint::ast::{
-    Case, Expr, ExprKind, Flags, FnBody, Func, List, Member, Node, Param, PatKind, PropKind, Stmt,
-    StmtKind, StmtTag, TypeKind, TypeNode,
+    BinOp, Case, Expr, ExprKind, Flags, FnBody, Func, List, Member, Node, Param, PatKind, PropKind,
+    Stmt, StmtKind, StmtTag, TypeKind, TypeNode,
 };
 use bun_lint::span::Span;
 
@@ -91,25 +91,6 @@ fn member_access_or_is_name(e: Expr<'_>) -> Result<Expr<'_>, bool> {
     }
 }
 
-/// Returns the statement after `statement` in its program, block or namespace, skipping empty statements.
-fn statement_after(statement: Stmt<'_>) -> Option<Stmt<'_>> {
-    let statements = match statement.parent() {
-        Node::File(file) => file.body(),
-        Node::Func(func) => func.body_statements()?,
-        Node::Stmt(parent) => match parent.kind() {
-            StmtKind::Block(statements) => statements,
-            StmtKind::Module(module) => module.innermost().body(),
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let mut next = statements.after(statement.span().start)?;
-    while next.tag() == StmtTag::Empty {
-        next = statements.after(next.span().start)?;
-    }
-    Some(next)
-}
-
 /// True for a function parameter other than `this`.
 fn is_parameter(owner: Owner<'_>) -> bool {
     matches!(
@@ -145,6 +126,11 @@ impl<'a> Rules<'_, 'a, '_> {
         let owner = self.cx.file.without_semicolon(self.cx.span_of(owner));
         let between = owner.between(self.context.comment.span());
         !self.cx.source.has_newline_in_range(between)
+    }
+
+    fn has_newline_after(&self) -> bool {
+        (self.cx.nestled_comments(self.context.comment).last())
+            .is_some_and(|it| it.has_newline_after())
     }
 
     fn is_single_line_block_comment(&self) -> bool {
@@ -264,7 +250,7 @@ impl<'a> Rules<'_, 'a, '_> {
 
     // ───────────────────────────── blocks ─────────────────────────────
 
-    /// Returns the first statement of a block, or the first member of a class or interface body. Skips empty
+    /// Returns the first statement of a block, or the first member of a class, interface or enum body. Skips empty
     /// statements, and directives for Babel, which doesn't keep them in `body`.
     fn first_child_of_block(&self, block: Owner<'a>) -> Option<Owner<'a>> {
         let first_statement = |statements: List<'a, Stmt<'a>>| {
@@ -280,24 +266,40 @@ impl<'a> Rules<'_, 'a, '_> {
         match block {
             Owner::Node(N::BlockStatement(statement)) => first_statement(statement.as_block()?),
             Owner::Node(N::FunctionBody(func)) => first_statement(func.body_statements()?),
+            Owner::Node(N::TSModuleBlock(statement)) => {
+                first_statement(statement.as_module()?.innermost().body())
+            }
             Owner::Node(N::ClassBody(class)) => first_member(class.members()),
             Owner::Node(N::TSInterfaceBody(statement)) => {
                 first_member(statement.as_interface()?.members())
             }
+            Owner::Node(N::TSEnumBody(statement)) => match statement.kind() {
+                StmtKind::Enum(declaration) => (declaration.members().first())
+                    .filter(|first| !is_unknown_members_mark(*first))
+                    .map(|first| Owner::Node(N::TSEnumMember(first))),
+                _ => None,
+            },
             _ => None,
         }
     }
 
-    fn add_block_statement_first_comment(&self, block: Owner<'a>) -> Attachment<'a> {
-        match self.first_child_of_block(block) {
+    fn add_block_first_comment(&self, block: Owner<'a>) -> Attachment<'a> {
+        if let Some((last_block, attachment)) = self.cx.last_start_of_block.get()
+            && last_block == block
+        {
+            return attachment;
+        }
+        let attachment = match self.first_child_of_block(block) {
             Some(first) => Attachment::leading(first),
             None => Attachment::dangling(block),
-        }
+        };
+        self.cx.last_start_of_block.set(Some((block, attachment)));
+        attachment
     }
 
-    fn add_block_or_not_comment(&self, owner: Owner<'a>) -> Attachment<'a> {
+    fn add_comment_to_possible_block_statement(&self, owner: Owner<'a>) -> Attachment<'a> {
         match is_block(owner) {
-            true => self.add_block_statement_first_comment(owner),
+            true => self.add_block_first_comment(owner),
             false => Attachment::leading(owner),
         }
     }
@@ -305,7 +307,6 @@ impl<'a> Rules<'_, 'a, '_> {
     // ───────────────────────────── handlers ─────────────────────────────
 
     fn handle_comment(&self, ignored_node: &mut Option<Owner<'a>>) -> Option<Attachment<'a>> {
-        let comment = self.context.comment;
         // `handleOnlyComments`: a file with nothing but comments.
         if self.cx.file.body().is_empty() {
             let program = self.cx.program();
@@ -318,10 +319,7 @@ impl<'a> Rules<'_, 'a, '_> {
             Some(Owner::Node(node)) => Some(node),
             _ => None,
         };
-        if let Some(attachment) = node
-            .and_then(|node| self.handle_comment_in_empty_parens(node))
-            .or_else(|| node.and_then(|node| self.handle_comment_before_semicolon_of_export(node)))
-        {
+        if let Some(attachment) = node.and_then(|node| self.handle_comment_in_empty_parens(node)) {
             return Some(attachment);
         }
         if let Some(attachment) = self.handle_comment_between_non_null_marks(ignored_node) {
@@ -332,16 +330,49 @@ impl<'a> Rules<'_, 'a, '_> {
         {
             return Some(attachment);
         }
-        // `handleClosureTypeCastComments`, which is only in Prettier's list for comments at the end of a line.
-        if comment.looks_like_type_cast()
-            && self.context.text_position == EndOfLine
-            && let Some(following_node) = self.following_node
-        {
-            return Some(Attachment::leading(following_node));
-        }
-        self.handle_comments_in_destructuring_pattern()
+        node.and_then(|node| self.handle_comment_in_options_of_import_type(node))
+            .or_else(|| self.handle_closure_type_cast_comments())
             .or_else(|| node.and_then(|node| self.handle_by_enclosing_node(node, ignored_node)))
             .or_else(|| self.handle_union_type_leading_comments(ignored_node))
+    }
+
+    /// `a ? b : /** @type {T} */ (c).d ?? e`: the `??` gets parentheses, and the comment has to be inside them.
+    ///
+    /// Prettier moves every such comment over the tokens before the following node. Out of a list that gives the type to
+    /// something else: `function a(b /** @type {T} */, c) {}`. With a line break, which it can get after a decorator,
+    /// it's a syntax error after a `.` or a modifier.
+    fn handle_closure_type_cast_comments(&self) -> Option<Attachment<'a>> {
+        let following_node = self.following_node?;
+        if !self.cx.is_type_cast(self.context.comment) {
+            return None;
+        }
+        let is_oxfmt = self.cx.options.flavor.is_oxfmt();
+        let ends_parameters = self.next_token_starts_with(b')')
+            && matches!(self.enclosing_node, Some(Owner::Node(node)) if function_of(node).is_some());
+        let can_move = self.context.text_position == Remaining
+            && self.is_single_line_block_comment()
+            && !self.next_token_starts_with(b',')
+            && !ends_parameters
+            && !matches!(
+                (self.enclosing_node, self.preceding_node),
+                (Some(Owner::Node(node)), Some(Owner::Node(N::Decorator(_)))) if self.is_property_like(node)
+            );
+        let can_stay = self.is_directly_before(following_node) && !self.prev_token_ends_with(b'.');
+        if self.context.text_position != EndOfLine && (is_oxfmt || !(can_move || can_stay)) {
+            return None;
+        }
+        if !is_oxfmt
+            && let Some(Owner::Node(N::ConditionalExpression(_))) = self.enclosing_node
+            && let Owner::Node(N::LogicalExpression(e)) = following_node
+            && let ExprKind::Binary {
+                op: BinOp::Nullish,
+                left,
+                ..
+            } = e.kind()
+        {
+            return Some(Attachment::leading(self.cx.owner_of_expr(left)));
+        }
+        Some(Attachment::leading(following_node))
     }
 
     /// True if `e` is the `a.b`, or the `a.b` in the `a.b.c`, of `typeof a.b.c` or `<a.b.c />`.
@@ -375,39 +406,6 @@ impl<'a> Rules<'_, 'a, '_> {
         self.following_node.is_none()
             && self.next_token_starts_with(b';')
             && self.context.comment.next_token_start() + 1 == statement.span().end
-    }
-
-    /// `export type A = B /* comment */;`. Prettier's `locEnd` of an `export` is the end of its content, so the comment
-    /// comes after the `export` and not inside the declaration. It's between the `export` and the next statement.
-    fn handle_comment_before_semicolon_of_export(&self, node: N<'a>) -> Option<Attachment<'a>> {
-        let statement = match node {
-            // Flow's `declare export default A /* comment */;` is a type alias in the tree. The comment trails the `A`.
-            N::TSTypeAliasDeclaration(statement) if statement.is_default_export() => return None,
-            N::TSTypeAliasDeclaration(statement)
-            | N::TSImportEqualsDeclaration(statement)
-            | N::TSModuleDeclaration(statement) => statement,
-            N::TSInterfaceDeclaration(statement) if is_flow_opaque_type(statement) => statement,
-            N::Function(func) => func.owner().as_stmt()?,
-            _ => return None,
-        };
-        // Flow's `declare export function a(): B /* comment */;` is a `DeclareExportDeclaration`, which ends after its
-        // `;`.
-        if !statement.is_exported()
-            || is_flow_declare_export(statement)
-            || !self.is_before_semicolon_of(statement)
-        {
-            return None;
-        }
-        let following_statement = match self.context.text_position {
-            OwnLine => statement_after(statement),
-            _ => None,
-        };
-        Some(match following_statement {
-            Some(following_statement) => {
-                Attachment::leading(self.cx.owner_of_stmt(following_statement))
-            }
-            None => Attachment::trailing(self.cx.owner_of_stmt(statement)),
-        })
     }
 
     /// `f(/* comment */)` and `function f(/* comment */) {}`
@@ -545,6 +543,14 @@ impl<'a> Rules<'_, 'a, '_> {
             N::Class(_) | N::TSInterfaceDeclaration(_) if text_position != Remaining => {
                 self.handle_class_comments(node, ignored_node)
             }
+            // The start of `handleClassComments`.
+            N::TSModuleDeclaration(_) | N::TSGlobalDeclaration(_) | N::TSEnumDeclaration(_)
+                if text_position != Remaining =>
+            {
+                (self.following_node)
+                    .filter(|it| matches!(it, Owner::Node(N::TSModuleBlock(_) | N::TSEnumBody(_))))
+                    .map(|body| self.add_block_first_comment(body))
+            }
 
             N::Function(_)
             | N::ArrowFunctionExpression(_)
@@ -601,7 +607,8 @@ impl<'a> Rules<'_, 'a, '_> {
                         Owner::Node(N::ImportSpecifier(_) | N::ExportSpecifier(_))
                     )
                 })?;
-                (self.context.comment.has_newline_after()).then(|| Attachment::trailing(specifier))
+                self.has_newline_after()
+                    .then(|| Attachment::trailing(specifier))
             }
 
             // Flow's `DeclareTypeAlias` isn't in Prettier's list.
@@ -630,8 +637,11 @@ impl<'a> Rules<'_, 'a, '_> {
             N::CallExpression(e) | N::NewExpression(e) if text_position == EndOfLine => {
                 self.handle_call_expression_comments(e)
             }
-            N::TaggedTemplateExpression(_) if self.cx.options.flavor.is_oxfmt() => {
-                self.handle_tagged_template_comments_for_oxfmt()
+            // For oxfmt also the comment in `` (a /* comment */)`b` ``.
+            N::TaggedTemplateExpression(_)
+                if text_position == EndOfLine || self.cx.options.flavor.is_oxfmt() =>
+            {
+                self.handle_tagged_template_expression_comments()
             }
             N::ArrayExpression(e) if self.cx.options.flavor.is_oxfmt() => {
                 self.handle_array_hole_comments_for_oxfmt(e)
@@ -651,6 +661,18 @@ impl<'a> Rules<'_, 'a, '_> {
             }
             N::SequenceExpression(_) if self.cx.options.flavor.is_oxfmt() => {
                 self.handle_sequence_expression_leading_comment_for_oxfmt(node)
+            }
+            // A `ChainExpression` can't have comments, so what follows the comment isn't the first expression itself.
+            N::SequenceExpression(_)
+                if !self.cx.is_babel()
+                    && matches!(self.following_node, Some(Owner::Node(it))
+                        if it.as_expression().is_some_and(Expr::is_chain_root)) =>
+            {
+                None
+            }
+            N::SequenceExpression(_) => self.handle_sequence_expression_leading_comment(node),
+            N::ObjectPattern(_) | N::ArrayPattern(_) if text_position != Remaining => {
+                self.handle_comments_in_destructuring_pattern(node)
             }
             N::LogicalExpression(e) | N::BinaryExpression(e)
                 if text_position == EndOfLine && self.cx.options.flavor.is_oxfmt() =>
@@ -683,10 +705,18 @@ impl<'a> Rules<'_, 'a, '_> {
             N::TSArrayType(_) if text_position == EndOfLine && self.following_node.is_none() => {
                 self.handle_last_union_element_in_expression()
             }
-            // Flow's `ObjectTypeMappedTypeProperty` has no rule.
-            N::TSMappedType(_) if self.cx.file.is_flow() => None,
-            N::TSMappedType(ty) => self.handle_mapped_type_comments(ty, ignored_node),
-            N::TSPropertySignature(_) => self.handle_property_signature_comments(),
+            // Flow's `ObjectTypeMappedTypeProperty` and `ObjectTypeIndexer`
+            N::TSMappedType(_) | N::TSIndexSignature(_) if self.cx.file.is_flow() => {
+                self.handle_property_signature_comments(node)
+            }
+            // For oxfmt the comment in `{ [K in A]: /* comment */⏎B }` trails `A`.
+            N::TSMappedType(ty) if self.cx.options.flavor.is_oxfmt() => {
+                self.handle_mapped_type_comments(ty, ignored_node)
+            }
+            N::TSMappedType(ty) => self
+                .handle_mapped_type_comments(ty, ignored_node)
+                .or_else(|| self.handle_property_signature_comments(node)),
+            N::TSPropertySignature(_) => self.handle_property_signature_comments(node),
             // `- /* prettier-ignore */ 1`. The `1` is a node in ESTree, and the comment ignores only that.
             N::TSLiteralType(_) => Some(Attachment {
                 ignore: IgnoreEffect::Unignored,
@@ -698,9 +728,6 @@ impl<'a> Rules<'_, 'a, '_> {
                     ignore: IgnoreEffect::Unignored,
                     ..Attachment::dangling(enclosing_node)
                 })
-            }
-            N::TSImportType(ty) | N::TSTypeQuery(ty) => {
-                self.handle_comment_after_attributes_of_import_type(ty)
             }
             _ => None,
         }
@@ -781,8 +808,22 @@ impl<'a> Rules<'_, 'a, '_> {
         (following_node == self.cx.owner_of_stmt(body)).then(|| Attachment::leading(following_node))
     }
 
-    /// `for (;;) /* comment */ a;`
+    /// `for (a /* comment */ of /* comment */ b);`, `for (;;) /* comment */ a;`
     fn handle_for_x_statement_comments(&self, statement: Stmt<'a>) -> Option<Attachment<'a>> {
+        if let StmtKind::ForIn { left, expr, .. } | StmtKind::ForOf { left, expr, .. } =
+            statement.kind()
+            && !self.cx.options.flavor.is_oxfmt()
+            // With typescript-estree `right` can be a `ChainExpression`, which is never the following node.
+            && (self.cx.is_babel() || !expr.is_chain_root())
+            && let (Some(preceding_node), right) = (self.preceding_node, self.cx.owner_of_expr(expr))
+            && self.following_node == Some(right)
+        {
+            let is_after_keyword = self.context.comment.prev_token_end() > left.span().end;
+            return Some(match is_after_keyword {
+                true => Attachment::leading(right),
+                false => Attachment::trailing(preceding_node),
+            });
+        }
         let (StmtKind::For { body, .. }
         | StmtKind::ForIn { body, .. }
         | StmtKind::ForOf { body, .. }) = statement.kind()
@@ -817,7 +858,7 @@ impl<'a> Rules<'_, 'a, '_> {
         }
         Some(
             match is_block(following_node) && self.context.comment.is_line() {
-                true => self.add_block_statement_first_comment(following_node),
+                true => self.add_block_first_comment(following_node),
                 false => Attachment::dangling(Owner::Node(N::SwitchCase(case))),
             },
         )
@@ -829,14 +870,14 @@ impl<'a> Rules<'_, 'a, '_> {
             return Some(Attachment::trailing(preceding_node));
         }
         match following_node {
-            _ if is_block(following_node) => {
-                Some(self.add_block_statement_first_comment(following_node))
-            }
+            _ if is_block(following_node) => Some(self.add_block_first_comment(following_node)),
             Owner::Node(N::CatchClause(statement)) => match statement.kind() {
                 StmtKind::Try {
                     handler: Some(handler),
                     ..
-                } => Some(self.add_block_or_not_comment(self.cx.owner_of_stmt(handler))),
+                } => Some(
+                    self.add_comment_to_possible_block_statement(self.cx.owner_of_stmt(handler)),
+                ),
                 _ => None,
             },
             _ => None,
@@ -908,6 +949,9 @@ impl<'a> Rules<'_, 'a, '_> {
             }
             _ => return None,
         };
+        if self.following_node == Some(body) && !self.cx.options.flavor.is_oxfmt() {
+            return Some(self.add_block_first_comment(body));
+        }
         if let Some(last) = last_decorator
             && !matches!(self.following_node, Some(Owner::Node(N::Decorator(_))))
         {
@@ -919,9 +963,6 @@ impl<'a> Rules<'_, 'a, '_> {
             }
         }
         if self.following_node == Some(body) {
-            if !self.cx.options.flavor.is_oxfmt() {
-                return Some(self.add_block_statement_first_comment(body));
-            }
             // `class A extends (B // comment⏎) {}`: see `handle_comment_before_body_for_oxfmt`. A `prettier-ignore`
             // comment there ignores `B`.
             if self.context.is_ignore_comment && self.preceding_node == super_class {
@@ -937,11 +978,16 @@ impl<'a> Rules<'_, 'a, '_> {
         }
         let (_, marker) = (clauses.into_iter())
             .find(|(first_of_clause, _)| *first_of_clause == Some(following_node))?;
-        // `class // comment⏎implements A {}` has nothing before the comment.
-        match name.or_else(|| self.preceding_node.filter(|it| Some(*it) == super_class)) {
-            Some(preceding_node) => Some(Attachment::trailing(preceding_node)),
-            None => Some(Attachment::dangling_with_marker(Owner::Node(node), marker)),
+        let is_after_keyword = self.is_directly_before(following_node);
+        if is_after_keyword && self.cx.options.flavor.is_oxfmt() {
+            return self.handle_comment_after_heritage_keyword_for_oxfmt(node, name, marker);
         }
+        let preceding_node = self.preceding_node?;
+        if name.is_none() && Some(preceding_node) != super_class {
+            return Some(Attachment::dangling_with_marker(Owner::Node(node), marker));
+        }
+        let is_directly_before_keyword = !is_after_keyword && !self.next_token_starts_with(b')');
+        is_directly_before_keyword.then(|| Attachment::trailing(preceding_node))
     }
 
     /// Flow: `| a⏎// comment⏎| b` in a pattern of a `match`.
@@ -1086,7 +1132,7 @@ impl<'a> Rules<'_, 'a, '_> {
         let goes_into_body = !self.context.comment.is_block()
             && self.is_function_like(node)
             && self.is_directly_before(body);
-        goes_into_body.then(|| self.add_block_statement_first_comment(body))
+        goes_into_body.then(|| self.add_block_first_comment(body))
     }
 
     fn handle_method_name_comments(&self, node: N<'a>) -> Option<Attachment<'a>> {
@@ -1178,7 +1224,7 @@ impl<'a> Rules<'_, 'a, '_> {
             .following_node
             .filter(|_| self.preceding_node.is_some())?;
         (self.context.comment.span().start >= func.arrow_span()?.end)
-            .then(|| self.add_block_or_not_comment(following_node))
+            .then(|| self.add_comment_to_possible_block_statement(following_node))
     }
 
     /// `f( // comment` with the first argument on the next line.
@@ -1279,6 +1325,13 @@ impl<'a> Rules<'_, 'a, '_> {
         }
     }
 
+    /// `` a // comment⏎`b` ``
+    fn handle_tagged_template_expression_comments(&self) -> Option<Attachment<'a>> {
+        (self.following_node)
+            .filter(|it| matches!(it, Owner::Node(N::TemplateLiteral(_))))
+            .map(Attachment::leading)
+    }
+
     /// `type A = /* comment */ B`, `type A = (/* comment */ B)`. Prettier looks for the first `=` after the name, so
     /// the `=` of a default counts: `type A<T = B> /* comment */ = C`.
     fn is_after_operator_of_type_alias(&self, node: N<'a>) -> bool {
@@ -1297,6 +1350,38 @@ impl<'a> Rules<'_, 'a, '_> {
         self.context.comment.prev_token_end() > left_side_end
     }
 
+    /// Returns the statement `a = b = () => e;`.
+    fn get_enclosing_assignment_chain_expression_statement(
+        &self,
+        e: Expr<'a>,
+    ) -> Option<Owner<'a>> {
+        (self.cx.statement_of_assignment_chain).find(e, |child| {
+            let owner = self.cx.owner_of_expr(child);
+            if matches!(owner, Owner::CastParens(..)) {
+                return Err(None);
+            }
+            match child.parent() {
+                Node::Expr(parent) if matches!(parent.kind(), ExprKind::Assign { value, .. } if value == child) => {
+                    Ok(parent)
+                }
+                Node::Func(func) if func.is_arrow() && self.body_of_arrow(func) == owner => {
+                    func.owner().as_expr().ok_or(None)
+                }
+                // An expression in HTML has no statement around it.
+                Node::Stmt(statement) => Err(Some(self.cx.owner_of_stmt(statement)).filter(|it| {
+                    matches!(*it, Owner::Node(node @ N::ExpressionStatement(_)) if node == child.ast_parent())
+                })),
+                _ => Err(None),
+            }
+        })
+    }
+
+    /// `((/* comment */ a), b)`
+    fn handle_sequence_expression_leading_comment(&self, node: N<'a>) -> Option<Attachment<'a>> {
+        (self.preceding_node.is_none() && self.following_node.is_some())
+            .then(|| Attachment::leading(Owner::Node(node)))
+    }
+
     /// `a = (b /* comment */);`
     fn handle_parenthesized_expression_trailing_comment(
         &self,
@@ -1311,6 +1396,17 @@ impl<'a> Rules<'_, 'a, '_> {
         }
         let is_right = self.right_of_assignment(node) == Some(preceding_node);
         let is_body = matches!(node, N::ArrowFunctionExpression(func) if self.body_of_arrow(func) == preceding_node);
+        // `a = (b = c /* comment */);`, `a = () => (() => b /* comment */);`: the parentheses aren't printed.
+        if match preceding_node {
+            Owner::Node(N::AssignmentExpression(_)) => is_right,
+            Owner::Node(N::ArrowFunctionExpression(_)) => is_body,
+            _ => false,
+        } && !self.cx.options.flavor.is_oxfmt()
+            && let Some(statement) = (node.as_expression())
+                .and_then(|e| self.get_enclosing_assignment_chain_expression_statement(e))
+        {
+            return Some(Attachment::trailing(statement));
+        }
         let is_whole_right_side = is_right
             || is_body
             || match node {
@@ -1345,13 +1441,22 @@ impl<'a> Rules<'_, 'a, '_> {
             .map(Attachment::trailing)
     }
 
-    /// `import("a", { with: { b: "c" } /* comment */ }).D`. In ESTree the comment is in the outer object, which isn't a
-    /// node here, so `D` doesn't follow it.
-    fn handle_comment_after_attributes_of_import_type(
-        &self,
-        ty: TypeNode<'a>,
-    ) -> Option<Attachment<'a>> {
+    /// `import("a", { /* 1 */ with: { b: "c" } /* 2 */ }).D`. In ESTree the comments are in the outer object, which
+    /// isn't a node here, so `"a"` doesn't precede 1 and `D` doesn't follow 2.
+    fn handle_comment_in_options_of_import_type(&self, node: N<'a>) -> Option<Attachment<'a>> {
+        let (N::TSImportType(ty) | N::TSTypeQuery(ty)) = node else {
+            return None;
+        };
         let attributes = self.cx.owner_of_expr(ty.import_attributes()?.object());
+        // For oxfmt also the first comment in `"a", /* comment */ /** @type {T} */ { .. }`.
+        let is_on_line_of_options = self.cx.options.flavor.is_oxfmt()
+            && self.context.text_position == Remaining
+            && self.prev_token_ends_with(b',');
+        if self.following_node == Some(attributes)
+            && (self.prev_token_ends_with(b'{') || is_on_line_of_options)
+        {
+            return Some(Attachment::leading(attributes));
+        }
         let is_in_outer_object =
             self.next_token_starts_with(b'}') || self.next_token_starts_with(b',');
         (self.preceding_node == Some(attributes) && is_in_outer_object)
@@ -1389,52 +1494,58 @@ impl<'a> Rules<'_, 'a, '_> {
             .then(|| Attachment::dangling(enclosing_node))
     }
 
-    /// `{ a: // comment ⏎ | B | C }` in a type.
-    fn handle_property_signature_comments(&self) -> Option<Attachment<'a>> {
-        let following_node = self.following_node.filter(|it| {
-            matches!(
-                it,
+    /// `{ a: // comment ⏎ | B | C }` and `{ a: /* comment */ B }` in a type.
+    fn handle_property_signature_comments(&self, node: N<'a>) -> Option<Attachment<'a>> {
+        let (following_node, text_position) = (self.following_node?, self.context.text_position);
+        if text_position == OwnLine {
+            return None;
+        }
+        if text_position == EndOfLine
+            && matches!(
+                following_node,
                 Owner::Node(N::TSUnionType(_) | N::TSIntersectionType(_))
             )
-        })?;
-        (self.context.text_position == EndOfLine).then(|| Attachment::leading(following_node))
+        {
+            return Some(Attachment::leading(following_node));
+        }
+        let value = match node {
+            N::TSPropertySignature(member) => member.ty(),
+            N::TSIndexSignature(member) => member.func()?.return_type(),
+            N::TSMappedType(ty) => match ty.kind() {
+                TypeKind::Mapped(mapped) => mapped.ty(),
+                _ => None,
+            },
+            _ => None,
+        }?;
+        // Between the `:` and the type there can be `(`, `|` and `&`.
+        let is_after_colon = following_node == self.cx.owner_of_type(value)
+            && (b":(|&".iter()).any(|&token| self.prev_token_ends_with(token));
+        // `a: // 1⏎// 2⏎B`: Prettier has 1 trail `a`, and prints `a: // 2 // 1`.
+        let comment = self.context.comment;
+        let is_before_line_comment = matches!(node, N::TSPropertySignature(_))
+            && !self.context.is_last_comment
+            && Some(self.cx.file.comment(comment.id() + 1))
+                .is_some_and(|it| it.is_line() && it.prev_token_end() == comment.prev_token_end());
+        match is_after_colon && (comment.is_block() || is_before_line_comment) {
+            true => self.add_leading_comment_to_possible_union_type(following_node),
+            false => None,
+        }
     }
 
-    /// `const { a } // comment⏎: T = b`. In ESTree the type annotation is a child of the pattern, so the pattern is the
-    /// enclosing node, and the preceding node is its last property or element. The type annotation of `...[a]: T` is a
-    /// child of the `RestElement`.
-    fn handle_comments_in_destructuring_pattern(&self) -> Option<Attachment<'a>> {
-        let (
-            Owner::Node(N::ObjectPattern(pattern) | N::ArrayPattern(pattern)),
-            Owner::Node(N::TSTypeAnnotation(_)),
-        ) = (self.preceding_node?, self.following_node?)
-        else {
-            return None;
+    /// `const { a // comment⏎}: T = b`, `const { a } // comment⏎: T = b`
+    fn handle_comments_in_destructuring_pattern(&self, node: N<'a>) -> Option<Attachment<'a>> {
+        let type_annotation =
+            (self.following_node).filter(|it| matches!(it, Owner::Node(N::TSTypeAnnotation(_))))?;
+        let closing_bracket = match node {
+            N::ObjectPattern(_) => b'}',
+            _ => b']',
         };
-        if self.context.text_position == Remaining
-            || matches!(pattern.parent(), Node::Param(param) if param.is_rest())
-        {
-            return None;
+        if !self.next_token_starts_with(closing_bracket) {
+            return Some(Attachment::leading(type_annotation));
         }
-        // The rule is for a `TSTypeAnnotation`. Flow has a `TypeAnnotation`, so a comment on its own line leads it.
-        if self.cx.file.is_flow() && self.context.text_position == OwnLine {
-            return self.following_node.map(Attachment::leading);
-        }
-        let last_child = match pattern.kind() {
-            PatKind::Object(properties) => properties.last().map(N::BindingProperty),
-            PatKind::Array(elements) => {
-                let last = elements.iter().rev().find(|it| it.pat().is_some());
-                last.and_then(|element| match (element.default(), element.is_rest()) {
-                    (Some(_), _) => Some(N::AssignmentPattern(Node::PatElem(element))),
-                    (None, true) => Some(N::BindingRestElement(Node::PatElem(element))),
-                    (None, false) => element.pat().map(|it| it.as_ast_nodes()),
-                })
-            }
-            _ => None,
-        };
-        Some(match last_child {
-            Some(last_child) => Attachment::trailing(Owner::Node(last_child)),
-            None => Attachment::dangling(self.preceding_node?),
+        Some(match self.preceding_node {
+            Some(preceding_node) => Attachment::trailing(preceding_node),
+            None => Attachment::dangling(Owner::Node(node)),
         })
     }
 

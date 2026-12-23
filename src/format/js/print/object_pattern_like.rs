@@ -1,4 +1,5 @@
 use super::parameters::should_hug_function_parameters;
+use super::try_statement::type_breaks_pattern_of_catch;
 use crate::prelude::*;
 use crate::write;
 
@@ -39,11 +40,12 @@ impl<'a> ObjectPatternLike<'a> {
         }
     }
 
-    fn is_inline(&self) -> bool {
+    fn is_inline(&self, f: &Formatter<'a>) -> bool {
         let parent = self.parent();
         matches!(self, Self::ObjectPattern(..))
             && match parent {
                 AstNodes::FormalParameter(_) => true,
+                AstNodes::CatchParameter(_) => type_breaks_pattern_of_catch(f),
                 AstNodes::AssignmentPattern(_) => {
                     matches!(parent.parent(), AstNodes::FormalParameter(_))
                 }
@@ -109,7 +111,7 @@ impl<'a> ObjectPatternLike<'a> {
                 true => ObjectPatternLayout::Inline,
                 false => ObjectPatternLayout::Group { expand: true },
             }
-        } else if self.is_inline() || self.is_in_assignment_like() {
+        } else if self.is_inline(f) || self.is_in_assignment_like() {
             ObjectPatternLayout::Inline
         } else {
             ObjectPatternLayout::Group { expand: false }

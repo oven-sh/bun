@@ -1375,9 +1375,7 @@ pub(crate) fn type_arguments_of<'a>(
     }
 }
 
-pub(crate) fn type_parameters_of<'a>(
-    owner: Node<'a>,
-) -> Option<bun_lint::ast::List<'a, TypeParam<'a>>> {
+fn type_parameters_of<'a>(owner: Node<'a>) -> Option<bun_lint::ast::List<'a, TypeParam<'a>>> {
     match owner {
         Node::Func(func) => Some(func.type_params()),
         Node::Class(class) => Some(class.type_params()),

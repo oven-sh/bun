@@ -25,12 +25,13 @@ use bun_core::env_var::feature_flag;
 use bun_core::strings;
 use bun_format::options::{Code, Goal, ParsePart, PartError, ProgramKind, ScriptLanguage, Then};
 use bun_format::pragma::BeforeParsing;
+use bun_format::range::ParseRange;
 use bun_format::settled::Verdict;
-use bun_format::syntax_error::SyntaxError;
+use bun_format::syntax_error::{Message, SyntaxError};
 use bun_format::tailwind::Tailwind;
 use bun_format::verify::Program;
 use bun_format::{FormatError, FormatOptions, Scratch};
-use bun_lint::ast::File;
+use bun_lint::ast::{ExprTag, File, Node, Stmt, StmtKind, StmtTag};
 use bun_lint::js_plugin::{HEAVY, Unformatted};
 use bun_lint::json::{Notation, parse_as};
 use bun_lint::language::{LanguageOptions, Parser, ParserChoice, PrettierParser};
@@ -287,7 +288,9 @@ fn parser_of_script(path: &[u8], text: &[u8], options: &FormatOptions) -> Pretti
     match parser {
         // Prettier takes its `f<T>(a)` for comparisons, or prints commas that only Flow allows.
         _ if is_typescript_file && !parser.is_typescript() => PrettierParser::BabelTs,
-        PrettierParser::Babel if knows_flow && bun_lint::linter::is_flow_file(text, path) => {
+        PrettierParser::Babel | PrettierParser::BabelEstree
+            if knows_flow && bun_lint::linter::is_flow_file(text, path) =>
+        {
             PrettierParser::BabelFlow
         }
         parser => parser,
@@ -331,6 +334,18 @@ fn grammars(parser: PrettierParser, path: &[u8], text: &[u8]) -> &'static [Gramm
         (_, None) if is_probably_jsx() => &[Tsx, Ts, Declaration],
         (_, None) => &[Ts, Tsx, Declaration],
     }
+}
+
+/// `flow-parser` takes this `await` for a name. Where a name fits, Prettier turns `await (a);` into `(await)(a);`.
+fn top_level_await_for_flow<'a>(file: &'a File<'a>) -> Option<SyntaxError> {
+    if file.has_parse_errors() || file.language().parser_choice != ParserChoice::Named {
+        return None;
+    }
+    let is_for_await = |it: &Stmt| matches!(it.kind(), StmtKind::ForOf { is_await: true, .. });
+    let loops = file.stmts_of_kind(StmtTag::ForOf).filter(is_for_await);
+    let mut all = (file.exprs_of_kind(ExprTag::Await).map(Node::Expr)).chain(loops.map(Node::Stmt));
+    let found = all.find(|it| it.enclosing_function().is_none())?;
+    Some(SyntaxError(Message::TopLevelAwait, found.span().start))
 }
 
 /// How a file is parsed and formatted.
@@ -385,7 +400,7 @@ impl<'h> How<'h> {
                 ecmascript: options.dialect.ecmascript || is_javascript(self.path),
                 ..options.dialect
             },
-            PrettierParser::Babel => Dialect::babel(is_script),
+            PrettierParser::Babel | PrettierParser::BabelEstree => Dialect::babel(is_script),
             _ if parser_choice == ParserChoice::Inferred => Dialect::babel(is_script),
             PrettierParser::Meriyah => Dialect {
                 family: ParserFamily::Meriyah,
@@ -851,8 +866,17 @@ fn format(
             return finish(done, out, "Svelte");
         }
         Some(Kind::Handlebars) => {
-            let done =
-                bun_format::handlebars::format(text, options, &mut scratch.handlebars, &mut out);
+            let plain = Resolved::default();
+            let parse = |code: Code<'_>, then: Then<'_>| {
+                parse_code(code, &plain, (atoms, memory), then);
+            };
+            let done = bun_format::handlebars::format(
+                text,
+                options,
+                Some(&parse),
+                &mut scratch.handlebars,
+                &mut out,
+            );
             if verifies && done.is_ok() && out != text {
                 match bun_format::handlebars::has_same_meaning(text, &out, options) {
                     Ok(true) => {}
@@ -929,6 +953,13 @@ fn format(
         }
         false => text,
     };
+    if parser == PrettierParser::Flow
+        && !ends_in(name, b".mjs")
+        && strings::contains(&text, b"await")
+        && let Some(error) = with_file(&first, &text, |file, _, _| top_level_await_for_flow(file))
+    {
+        return Err(Failure::Syntax(syntax_error_at(&text, error)));
+    }
     if !parser.is_flow()
         && !resolved.frontend.omits_final_newline()
         && !scratch.ignores_settled
@@ -1008,8 +1039,12 @@ fn print<'a>(
         )));
     }
     let mut out = Vec::new();
-    let parse = |part: &[u8], then: &mut dyn for<'b> FnMut(&'b File<'b>)| {
-        with_file(how, part, |file, _, _| then(file))
+    let parse = |part: &[u8], range, then: &mut dyn for<'b> FnMut(&'b File<'b>)| {
+        let kind = match range {
+            ParseRange::LikeFile => how.kind,
+            ParseRange::WithTopLevelAwait => ProgramKind::Module,
+        };
+        with_file(&How { kind, ..*how }, part, |file, _, _| then(file))
     };
     let cursor = match bun_format::range::format_with_cursor(
         file,

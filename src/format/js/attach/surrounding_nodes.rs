@@ -4,19 +4,23 @@
 //! or are part of one, such as `FunctionBody`, `TSTypeAnnotation` and `Decorator`. To find them, start at the recorded
 //! preceding or following node and walk up through `AstNodes::parent()` until the parent contains the comment.
 
-use super::{Options, Owner, flow};
+use super::{Attachment, Options, Owner, flow};
 use crate::js::ast_nodes::{
     AsAstNodes, AstNodes as N, ChainElement, ExpressionStatement, inner_of_stmt, is_inner_comma,
     node_as_ast_nodes,
 };
+use crate::js::comments::CommentExt;
 use crate::js::format::is_in_head_of_for;
 use crate::js::print::expressions::start_of_meta_property_name;
 use crate::js::print::flow::{is_flow_opaque_type, is_interface_type};
+use crate::js::print::program::ends_before_semicolon;
 use crate::js::source_text::SourceText;
+use crate::js::trivia::is_nestled_jsdoc_comment;
+use crate::js::utils::expression::left_edge;
 use bun_lint::ast::comments::{self, NodeOrName};
 use bun_lint::ast::{
-    Expr, ExprKind, File, FnBody, FnKind, Func, List, Node, Param, Pat, Stmt, StmtKind, StmtTag,
-    TypeKind, TypeNode,
+    Expr, ExprKind, File, FnBody, FnKind, Func, KeyKind, List, Node, Param, Pat, PatKind, Stmt,
+    StmtKind, StmtTag, TypeKind, TypeNode,
 };
 use bun_lint::span::{Span, Spanned};
 use std::cell::Cell;
@@ -40,29 +44,33 @@ pub(super) struct AttachContext<'a, 'c> {
     cast_parens: &'c [u32],
     /// The last two results of [`AttachContext::comments_between_same_tokens`].
     last_comments_between_tokens: Cell<[CommentsBetweenTokens; 2]>,
+    /// The last body whose span was asked for. Its `{` is found by skipping the comments before it.
+    last_span_of_body: Cell<Option<(N<'a>, Span)>>,
     /// The last result of [`AttachContext::has_bracket_in`].
     last_search_for_bracket: Cell<(Span, bool)>,
+    /// The last result of [`AttachContext::is_gap_after_comments`].
+    last_gap_after_comments: Cell<(Span, bool)>,
     /// Caches an expression and the start of the chain of member accesses and calls that ends with it. All comments
     /// between two tokens look up the same expression.
     pub(super) last_start_of_chain: Cell<Option<(Expr<'a>, Owner<'a>)>>,
-    pub(super) is_name_of_type_query_or_jsx_element: AnswerForAncestors,
-    pub(super) is_link_of_member_chain: AnswerForAncestors,
-    pub(super) has_following_node: AnswerForAncestors,
+    /// The same for a block and where a comment that is moved into it goes. It can start with many empty statements.
+    pub(super) last_start_of_block: Cell<Option<(Owner<'a>, Attachment<'a>)>>,
+    pub(super) is_name_of_type_query_or_jsx_element: AnswerForAncestors<bool>,
+    pub(super) is_link_of_member_chain: AnswerForAncestors<bool>,
+    pub(super) has_following_node: AnswerForAncestors<bool>,
+    pub(super) statement_of_assignment_chain: AnswerForAncestors<Option<Owner<'a>>>,
+    pub(super) whole_logical_chain: AnswerForAncestors<Option<Expr<'a>>>,
 }
 
 /// Caches the last answer to a question about a node, where the answer is the same for its parent, its grandparent, and
 /// so on up to the node that decides it. `a()()()..` can be thousands of nested calls with a comment in each, so the
 /// walk up happens once for all of them instead of once for each.
 #[derive(Default)]
-pub(super) struct AnswerForAncestors(Cell<Option<(Span, Span, bool)>>);
+pub(super) struct AnswerForAncestors<A: Copy>(Cell<Option<(Span, Span, A)>>);
 
-impl AnswerForAncestors {
+impl<A: Copy> AnswerForAncestors<A> {
     /// `step` returns the node's parent if it has the same answer, or else the answer.
-    pub(super) fn find<T: Spanned + Copy>(
-        &self,
-        start: T,
-        step: impl Fn(T) -> Result<T, bool>,
-    ) -> bool {
+    pub(super) fn find<T: Spanned + Copy>(&self, start: T, step: impl Fn(T) -> Result<T, A>) -> A {
         let mut node = start;
         let (last, answer) = loop {
             // A node that contains `first` and is inside `last` is on the cached path between them.
@@ -91,6 +99,8 @@ pub(super) struct CommentsBetweenTokens {
     pub(super) end_id: u32,
     /// One of them has a line break before it.
     pub(super) has_line_break_before_one: bool,
+    /// One of them has a line break in it or after it.
+    pub(super) has_line_break_in_or_after_one: bool,
     /// The first and the last comment that have no line break before them.
     pub(super) first_without_line_break_before: Option<u32>,
     pub(super) last_without_line_break_before: Option<u32>,
@@ -141,6 +151,25 @@ fn method_of(func: Func<'_>) -> Option<Node<'_>> {
         },
         _ => None,
     }
+}
+
+/// Returns the statement after `statement` in its program, block or namespace, skipping empty statements.
+pub(crate) fn statement_after(statement: Stmt<'_>) -> Option<Stmt<'_>> {
+    let statements = match statement.parent() {
+        Node::File(file) => file.body(),
+        Node::Func(func) => func.body_statements()?,
+        Node::Stmt(parent) => match parent.kind() {
+            StmtKind::Block(statements) => statements,
+            StmtKind::Module(module) => module.innermost().body(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut next = statements.after(statement.span().start)?;
+    while next.tag() == StmtTag::Empty {
+        next = statements.after(next.span().start)?;
+    }
+    Some(next)
 }
 
 fn is_object_of_with<'a>(statement: Stmt<'a>, e: Expr<'a>) -> bool {
@@ -236,6 +265,46 @@ fn recorded_nodes_without_import_attribute_braces<'a>(
     (enclosing_node, preceding_node, following_node)
 }
 
+/// `a as | /* comment */ B`, `{ a: | /* comment */ B }`: Prettier removes a union with one member, so the comment is
+/// between `a` and `B`.
+fn without_lone_operator<'a>(
+    enclosing_node: &mut Option<Node<'a>>,
+    preceding_node: &mut Option<NodeOrName<'a>>,
+) {
+    let (Some(mut node @ Node::Type(_)), None) = (*enclosing_node, *preceding_node) else {
+        return;
+    };
+    let mut union = None;
+    while let Node::Type(ty) = node
+        && union_members(ty).is_some_and(|types| types.len() == 1)
+    {
+        (node, union) = (ty.parent(), Some(ty));
+    }
+    *preceding_node = match node {
+        Node::Expr(e) => match e.kind() {
+            ExprKind::As { expr, .. } | ExprKind::Satisfies { expr, .. } => {
+                (!e.is_angle_bracket_assertion()).then_some(NodeOrName::Node(Node::Expr(expr)))
+            }
+            _ => None,
+        },
+        Node::Member(member) => member.key().map(|key| match key.kind() {
+            KeyKind::Computed(e) => NodeOrName::Node(Node::Expr(e)),
+            _ => NodeOrName::Name(key.inner_span(member.file()).start),
+        }),
+        Node::Type(ty) => match ty.kind() {
+            TypeKind::Mapped(mapped) if union.is_some() && union == mapped.ty() => {
+                (mapped.name_type().or_else(|| mapped.param().constraint()))
+                    .map(|it| NodeOrName::Node(Node::Type(it)))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    if preceding_node.is_some() {
+        *enclosing_node = Some(node);
+    }
+}
+
 /// `import { type /* comment */ a } from "b"`: the parser treats `type` or `as` as a name until it sees what follows,
 /// so it may have recorded a keyword. This replaces it with the name before or after the comment.
 fn without_keywords_of_specifier<'a>(
@@ -283,7 +352,7 @@ fn import_type_of_attributes(node: N<'_>) -> Option<N<'_>> {
     let N::ObjectExpression(attributes) = node else {
         return None;
     };
-    match attributes.as_object()?.first()?.parent() {
+    match attributes.owner_of_import_attributes()? {
         Node::Type(import_type) => Some(import_type.as_ast_nodes()),
         _ => None,
     }
@@ -356,9 +425,7 @@ fn account_for_type_annotation_of_identifier(nodes: &mut SurroundingNodes<'_>) {
         && !matches!(name.parent(), Node::Param(param) if param.is_rest())
     {
         nodes.enclosing_node = Some(identifier);
-        nodes.preceding_node = decorated_identifier(name)
-            .and_then(|param| param.modifiers().iter().rev().find_map(|it| it.decorator()))
-            .map(|decorator| Owner::Node(N::Decorator(decorator)));
+        nodes.preceding_node = last_decorator_of_identifier(name);
     }
     // `let a: T /* comment */ = b`: the preceding node is `a: T`.
     if let (
@@ -370,8 +437,68 @@ fn account_for_type_annotation_of_identifier(nodes: &mut SurroundingNodes<'_>) {
     }
 }
 
-/// Returns `name`'s parameter if ESTree represents the whole parameter as one `Identifier`, which then holds the
-/// decorators: `(@a b: T) => {}`.
+/// The same for `(@a /* comment */ { b } /* comment */ : T) => {}`: the decorators are the first children of the pattern
+/// and the type annotation is the last.
+fn account_for_decorators_and_type_annotation_of_pattern(nodes: &mut SurroundingNodes<'_>) {
+    let pattern = match (nodes.preceding_node, nodes.following_node) {
+        (
+            Some(Owner::Node(N::Decorator(_))),
+            Some(Owner::Node(N::ObjectPattern(pattern) | N::ArrayPattern(pattern))),
+        ) if decorated_identifier(pattern).is_some() => {
+            nodes.enclosing_node = nodes.following_node;
+            nodes.following_node = child_of_pattern(pattern, Side::Following);
+            pattern
+        }
+        (
+            Some(Owner::Node(N::ObjectPattern(pattern) | N::ArrayPattern(pattern))),
+            Some(Owner::Node(N::TSTypeAnnotation(_))),
+        ) if !matches!(pattern.parent(), Node::Param(param) if param.is_rest()) => {
+            nodes.enclosing_node = nodes.preceding_node;
+            nodes.preceding_node = child_of_pattern(pattern, Side::Preceding);
+            pattern
+        }
+        _ => match nodes.enclosing_node {
+            Some(Owner::Node(N::ObjectPattern(pattern) | N::ArrayPattern(pattern))) => pattern,
+            _ => return,
+        },
+    };
+    if nodes.preceding_node.is_none() {
+        nodes.preceding_node = last_decorator_of_identifier(pattern);
+    }
+    if nodes.following_node.is_none() {
+        let ty = match pattern.parent() {
+            Node::Param(param) if !param.is_rest() => param.ty(),
+            Node::VarDecl(declarator) => declarator.ty(),
+            _ => None,
+        };
+        nodes.following_node = ty.map(|ty| Owner::Node(N::TSTypeAnnotation(ty)));
+    }
+}
+
+/// Returns the property or element of `pattern` that's closest to a comment outside of the brackets.
+fn child_of_pattern(pattern: Pat<'_>, side: Side) -> Option<Owner<'_>> {
+    let node = match (pattern.kind(), side) {
+        (PatKind::Object(properties), Side::Following) => N::BindingProperty(properties.first()?),
+        (PatKind::Object(properties), Side::Preceding) => N::BindingProperty(properties.last()?),
+        (PatKind::Array(elements), _) => {
+            let mut elements = elements.iter().filter(|it| it.pat().is_some());
+            let element = match side {
+                Side::Following => elements.next(),
+                Side::Preceding => elements.next_back(),
+            }?;
+            match (element.default(), element.is_rest()) {
+                (Some(_), _) => N::AssignmentPattern(Node::PatElem(element)),
+                (None, true) => N::BindingRestElement(Node::PatElem(element)),
+                (None, false) => element.pat()?.as_ast_nodes(),
+            }
+        }
+        _ => return None,
+    };
+    Some(Owner::Node(node))
+}
+
+/// Returns `name`'s parameter if ESTree represents the whole parameter as one `Identifier` or pattern, which then holds
+/// the decorators: `(@a b: T) => {}`.
 fn decorated_identifier(name: Pat<'_>) -> Option<Param<'_>> {
     match name.parent() {
         Node::Param(param)
@@ -381,6 +508,13 @@ fn decorated_identifier(name: Pat<'_>) -> Option<Param<'_>> {
         }
         _ => None,
     }
+}
+
+/// See [`decorated_identifier`].
+fn last_decorator_of_identifier(name: Pat<'_>) -> Option<Owner<'_>> {
+    let modifiers = decorated_identifier(name)?.modifiers();
+    let decorator = modifiers.iter().rev().find_map(|it| it.decorator())?;
+    Some(Owner::Node(N::Decorator(decorator)))
 }
 
 /// `(@a /* comment */ b: T) => {}`: the children of the `Identifier` are the decorators and the type annotation. The
@@ -421,10 +555,15 @@ impl<'a, 'c> AttachContext<'a, 'c> {
             cast_parens,
             last_comments_between_tokens: Cell::default(),
             last_search_for_bracket: Cell::default(),
+            last_gap_after_comments: Cell::default(),
+            last_span_of_body: Cell::default(),
             last_start_of_chain: Cell::default(),
+            last_start_of_block: Cell::default(),
             is_name_of_type_query_or_jsx_element: AnswerForAncestors::default(),
             is_link_of_member_chain: AnswerForAncestors::default(),
             has_following_node: AnswerForAncestors::default(),
+            statement_of_assignment_chain: AnswerForAncestors::default(),
+            whole_logical_chain: AnswerForAncestors::default(),
         }
     }
 
@@ -447,8 +586,35 @@ impl<'a, 'c> AttachContext<'a, 'c> {
         Owner::Node(node_as_ast_nodes(Node::File(self.file)))
     }
 
+    /// `comment` and the ones that touch it: `/** .. *//** .. */` is one comment.
+    pub(super) fn nestled_comments(
+        &self,
+        comment: comments::Comment<'a>,
+    ) -> impl Iterator<Item = comments::Comment<'a>> {
+        let file = self.file;
+        std::iter::successors(Some(comment), move |&it| {
+            (it.id() + 1 < file.comment_count() as u32)
+                .then(|| file.comment(it.id() + 1))
+                .filter(|&next| is_nestled_jsdoc_comment(it, Some(next)))
+        })
+    }
+
+    pub(super) fn is_type_cast(&self, comment: comments::Comment<'a>) -> bool {
+        (self.nestled_comments(comment)).any(|it| it.looks_like_type_cast())
+    }
+
     pub(super) fn is_cast_paren(&self, open: u32) -> bool {
         self.cast_parens.binary_search(&open).is_ok()
+    }
+
+    /// `(a)` in `(a).b ?? c`, if those are type cast parentheses that open at `open`.
+    pub(super) fn cast_parens_at_start_of(&self, owner: Owner<'a>, open: u32) -> Option<Owner<'a>> {
+        match owner {
+            Owner::Node(node) if self.is_cast_paren(open) => node.as_expression(),
+            _ => None,
+        }
+        .and_then(|e| left_edge(e).find(|e| e.parens().any(|paren| paren.start == open)))
+        .map(|e| Owner::CastParens(e, open))
     }
 
     /// Returns the owner for the expression `e`. If `e` is wrapped in type cast parentheses, that's the outermost pair.
@@ -561,7 +727,7 @@ impl<'a, 'c> AttachContext<'a, 'c> {
             }
         };
         while !self.can_attach_comment(node) {
-            node = node.parent();
+            node = type_annotation_of_predicate(node).unwrap_or_else(|| node.parent());
         }
         Some(Owner::Node(body_of_whole_namespace(node)))
     }
@@ -585,6 +751,18 @@ impl<'a, 'c> AttachContext<'a, 'c> {
             Owner::Node(N::TSFunctionType(ty)) if self.file.is_flow() => {
                 let span = ty.span();
                 return Span::new(flow::start_of_hook_type(ty).unwrap_or(span.start), span.end);
+            }
+            Owner::Node(
+                body @ (N::ClassBody(_)
+                | N::TSInterfaceBody(_)
+                | N::TSEnumBody(_)
+                | N::TSModuleBlock(_)),
+            ) => {
+                let (_, span) = (self.last_span_of_body.get())
+                    .filter(|(last, _)| *last == body)
+                    .unwrap_or_else(|| (body, body.span()));
+                self.last_span_of_body.set(Some((body, span)));
+                return span;
             }
             Owner::Node(node) => node,
         };
@@ -700,6 +878,7 @@ impl<'a, 'c> AttachContext<'a, 'c> {
         };
         for id in all.ids() {
             let it = self.file.comment(id);
+            all.has_line_break_in_or_after_one |= it.has_newline_after() || it.is_multiline_block();
             match it.has_newline_before() {
                 true => all.has_line_break_before_one = true,
                 false => {
@@ -795,8 +974,11 @@ impl<'a, 'c> AttachContext<'a, 'c> {
             return nodes;
         }
         let comment = parsed_comment.span();
-        let (enclosing_node, mut preceding_node, mut following_node) =
+        let (mut enclosing_node, mut preceding_node, mut following_node) =
             recorded_nodes_without_import_attribute_braces(parsed_comment);
+        if !self.options.flavor.is_oxfmt() {
+            without_lone_operator(&mut enclosing_node, &mut preceding_node);
+        }
         without_keywords_of_specifier(
             enclosing_node,
             &mut preceding_node,
@@ -899,11 +1081,17 @@ impl<'a, 'c> AttachContext<'a, 'c> {
         account_for_exported_declaration_without_children(&mut nodes, comment);
         self.account_for_expression_statement_in_head_of_for(&mut nodes, enclosing_node);
         self.account_for_object_method_of_babel(&mut nodes, comment);
+        if !self.options.flavor.is_oxfmt() {
+            self.account_for_decorators_of_class_expression(&mut nodes, comment);
+        }
+        self.account_for_flat_sequence_expression(&mut nodes, enclosing_node);
         self.account_for_empty_body(&mut nodes, comment);
         self.account_for_rebalanced_logical_expression(&mut nodes);
         if !self.options.flavor.is_oxfmt() {
             account_for_type_annotation_of_identifier(&mut nodes);
+            account_for_decorators_and_type_annotation_of_pattern(&mut nodes);
             account_for_decorators_of_identifier(&mut nodes);
+            self.account_for_semicolon_after_content(&mut nodes, parsed_comment);
         }
         account_for_names_of_meta_property(&mut nodes);
         account_for_this_of_predicate(&mut nodes, comment);
@@ -930,6 +1118,7 @@ impl<'a, 'c> AttachContext<'a, 'c> {
             return;
         };
         if nodes.following_node.is_some()
+            || matches!(nodes.enclosing_node, Some(Owner::CastParens(..)))
             || statement.tag() != StmtTag::Expr
             || !is_in_head_of_for(statement)
         {
@@ -950,6 +1139,41 @@ impl<'a, 'c> AttachContext<'a, 'c> {
             }),
             _ => None,
         };
+    }
+
+    /// `class A { b = 1 /* comment */; c }`, `export type A = B /* comment */; c`. Prettier's `locEnd` of a property and
+    /// of an `export` is before the `;`, so the comment is between that node and the next one.
+    fn account_for_semicolon_after_content(
+        &self,
+        nodes: &mut SurroundingNodes<'a>,
+        comment: comments::Comment<'a>,
+    ) {
+        let Some(Owner::Node(enclosing_node)) = nodes.enclosing_node else {
+            return;
+        };
+        if !self.next_token_starts_with(comment, b';')
+            || comment.next_token_start() + 1 != enclosing_node.span().end
+        {
+            return;
+        }
+        let node = match enclosing_node.parent() {
+            export @ (N::ExportNamedDeclaration(_) | N::ExportDefaultDeclaration(_)) => export,
+            _ => enclosing_node,
+        };
+        if !ends_before_semicolon(node) {
+            return;
+        }
+        let parent = node.parent();
+        nodes.following_node = match (parent, node.raw()) {
+            (N::ClassBody(class), _) => (class.members().after(node.span().start))
+                .map(|member| Owner::Node(member.as_ast_nodes())),
+            (_, Node::Stmt(statement)) => {
+                statement_after(statement).map(|it| self.owner_of_stmt(it))
+            }
+            _ => None,
+        };
+        nodes.enclosing_node = Some(Owner::Node(parent));
+        nodes.preceding_node = Some(Owner::Node(node));
     }
 
     /// The children of Babel's `ObjectMethod` are the key, the parameters and the body. Here the parameters and the
@@ -975,17 +1199,59 @@ impl<'a, 'c> AttachContext<'a, 'c> {
         }
     }
 
-    /// Prettier turns `a && (b && c)` into `(a && b) && c` before it attaches comments. So for the comment in
-    /// `a && ((/* comment */ b && c) && d)`, which is at the start of `(b && c) && d`, the preceding node is `a`.
-    fn account_for_rebalanced_logical_expression(&self, nodes: &mut SurroundingNodes<'a>) {
-        let (Some(Owner::Node(N::LogicalExpression(e))), None, false) = (
-            nodes.enclosing_node,
-            nodes.preceding_node,
-            self.options.flavor.is_oxfmt(),
-        ) else {
+    /// `@a /* comment */ class /* comment */ B {}`: for the parser the expression starts at `class`, so what it recorded
+    /// is only on the comment's side of the keyword.
+    fn account_for_decorators_of_class_expression(
+        &self,
+        nodes: &mut SurroundingNodes<'a>,
+        comment: Span,
+    ) {
+        let Some(Owner::Node(N::Class(class))) = nodes.enclosing_node else {
             return;
         };
-        if let Node::Expr(parent) = e.parent()
+        if nodes.preceding_node.is_none() {
+            let last = class.modifiers().iter().rev().find_map(|it| it.decorator());
+            nodes.preceding_node = (last.map(|it| Owner::Node(N::Decorator(it))))
+                .filter(|it| self.span_of(*it).end <= comment.start);
+        } else if nodes.following_node.is_none() && comment.end <= class.keyword_span().start {
+            let type_parameters = N::TSTypeParameterDeclaration(Node::Class(class));
+            nodes.following_node = (class.name().map(|it| Owner::Name(it.span().start)))
+                .or_else(|| {
+                    (!class.type_params().is_empty()).then_some(Owner::Node(type_parameters))
+                })
+                .or_else(|| class.extends().map(|it| self.owner_of_expr(it)))
+                .or_else(|| Some(Owner::Node(class.implements().first()?.as_ast_nodes())));
+        }
+    }
+
+    /// `a, (b /* comment */), c`: the parser recorded nothing after the comment in `a, (b)`.
+    fn account_for_flat_sequence_expression(
+        &self,
+        nodes: &mut SurroundingNodes<'a>,
+        recorded_enclosing_node: Option<Node<'a>>,
+    ) {
+        if let (Some(Owner::Node(N::SequenceExpression(_))), None, Some(Node::Expr(e))) = (
+            nodes.enclosing_node,
+            nodes.following_node,
+            recorded_enclosing_node,
+        ) && is_inner_comma(e)
+            && let Node::Expr(parent) = e.parent()
+            && let ExprKind::Binary { right, .. } = parent.kind()
+        {
+            nodes.following_node = Some(self.owner_of_expr(right));
+        }
+    }
+
+    /// Prettier turns `a && (b && c)` into `(a && b) && c` before it attaches comments. So the comment in
+    /// `a && ((/* comment */ b && c) && d)`, which is at the start of `(b && c) && d`, is between `a` and `b`.
+    fn account_for_rebalanced_logical_expression(&self, nodes: &mut SurroundingNodes<'a>) {
+        let (Some(Owner::Node(N::LogicalExpression(e))), false) =
+            (nodes.enclosing_node, self.options.flavor.is_oxfmt())
+        else {
+            return;
+        };
+        if nodes.preceding_node.is_none()
+            && let Node::Expr(parent) = e.parent()
             && let ExprKind::Binary { op, left, right } = parent.kind()
             && right == e
             && e.binary_op() == Some(op)
@@ -993,6 +1259,13 @@ impl<'a, 'c> AttachContext<'a, 'c> {
         {
             nodes.enclosing_node = Some(Owner::Node(N::LogicalExpression(parent)));
             nodes.preceding_node = Some(self.owner_of_expr(left));
+        }
+        while nodes.preceding_node.is_some()
+            && let Some(Owner::Node(N::LogicalExpression(next))) = nodes.following_node
+            && let ExprKind::Binary { op, left, .. } = next.kind()
+            && e.binary_op() == Some(op)
+        {
+            nodes.following_node = Some(self.owner_of_expr(left));
         }
     }
 
@@ -1107,5 +1380,14 @@ impl<'a, 'c> AttachContext<'a, 'c> {
         (self.source).all_bytes(Span::new(from, to), |b| {
             b == b'(' || b.is_ascii_whitespace()
         })
+    }
+
+    /// The same from the token after `comment`. All comments before that token ask this.
+    pub(super) fn is_gap_after_comments(&self, comment: comments::Comment<'a>, to: u32) -> bool {
+        let gap = Span::new(comment.next_token_start(), to);
+        if self.last_gap_after_comments.get().0 != gap {
+            (self.last_gap_after_comments).set((gap, self.is_gap(gap.start, to)));
+        }
+        self.last_gap_after_comments.get().1
     }
 }

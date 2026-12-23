@@ -1,0 +1,1 @@
+<template><a :b="/* prettier-ignore */ (a  * b) + c" /></template>

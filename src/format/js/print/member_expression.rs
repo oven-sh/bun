@@ -75,9 +75,9 @@ pub(crate) fn comments_in_member_access_stay(f: &Formatter<'_>) -> bool {
 }
 
 /// See [`comments_in_member_access_stay`]. Returns the comments on `member`'s property if one of them ends its line.
-/// They're printed before the `.`. Skips `a.#b`, which oxfmt never breaks.
+/// They're printed before the `.`.
 fn comments_on_lines_before_property<'a>(member: Expr<'a>, f: &Formatter<'a>) -> CommentList<'a> {
-    if f.is_quiet() || !comments_in_member_access_stay(f) || member.is_private_member() {
+    if f.is_quiet() || !comments_in_member_access_stay(f) {
         return CommentList::empty();
     }
     (member.member_name_start())
@@ -161,11 +161,6 @@ fn should_inline<'a>(
     object_start: usize,
     f: &Formatter<'a>,
 ) -> bool {
-    let is_private = e.is_private_member();
-    if is_private && never_breaks_before_private_name(f) {
-        return true;
-    }
-
     // Fast path: the rest boils down to this check unless the member accesses and `!`s around `e` are inside one of a
     // few node kinds.
     let is_wrapper =
@@ -177,8 +172,12 @@ fn should_inline<'a>(
     }
     // In that case Prettier sees `e` inside a type cast's parentheses.
     let is_in_member = is_member_or_wrapper(outer) && !is_cast_target_that_hides_its_kind(e, f);
-    if !is_in_member && !is_private && object.tag() == ExprTag::Ident && !is_cast_target(object, f)
-    {
+    let is_one_word = match object.tag() {
+        ExprTag::Ident if !e.is_private_member() => true,
+        ExprTag::Ident | ExprTag::This | ExprTag::Super => every_name_stays_after_a_word(f),
+        _ => false,
+    };
+    if is_one_word && !is_in_member && !is_cast_target(object, f) {
         return true;
     }
     let mut steps = 0;
@@ -329,8 +328,8 @@ fn looks_through_chain_expression(f: &Formatter<'_>) -> bool {
     f.options().flavor.is_oxfmt()
 }
 
-/// oxfmt never lets `a.#b` break. Prettier treats it like any other member expression.
-fn never_breaks_before_private_name(f: &Formatter<'_>) -> bool {
+/// oxfmt keeps `a.#b`, `this.b` and `super.b` on one line wherever it keeps `a.b` on one line. Prettier can break them.
+fn every_name_stays_after_a_word(f: &Formatter<'_>) -> bool {
     f.options().flavor.is_oxfmt()
 }
 

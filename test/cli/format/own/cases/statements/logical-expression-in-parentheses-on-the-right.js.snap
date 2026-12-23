@@ -1,0 +1,47 @@
+------------------
+{ printWidth: 80 }
+------------------
+x =
+  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa &&
+  bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb && [ccccccccccccccccccccccc];
+x =
+  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa &&
+  [bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb] && [ccccccccccccccccccccccc];
+x =
+  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa &&
+  [bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb] && [ccccccccccccccccccccccc] && [
+    ddddddddddddd,
+  ];
+x =
+  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa &&
+  [bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb] &&
+  ccccccccccccccccccccccc && [ddddddddddddd];
+x =
+  a &&
+  // comment
+  [b] &&
+  c;
+
+-------------------
+{ printWidth: 100 }
+-------------------
+x =
+  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa &&
+  bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb && [ccccccccccccccccccccccc];
+x =
+  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa &&
+  [bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb] && [ccccccccccccccccccccccc];
+x =
+  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa &&
+  [bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb] && [ccccccccccccccccccccccc] && [ddddddddddddd];
+x =
+  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa &&
+  [bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb] &&
+  ccccccccccccccccccccccc && [ddddddddddddd];
+x =
+  a &&
+  // comment
+  [b] &&
+  c;
+
+===================== End =====================

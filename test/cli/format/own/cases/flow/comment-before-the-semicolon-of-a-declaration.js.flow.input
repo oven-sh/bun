@@ -1,0 +1,9 @@
+declare var a: B /* a */;
+declare var c: D
+// b
+;
+declare export { e } from "f" /* c */;
+declare export * from "g" /* d */;
+declare var h: I
+
+;[j];

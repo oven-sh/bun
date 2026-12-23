@@ -1,9 +1,9 @@
 ------------------
 { printWidth: 80 }
 ------------------
-4["x"];
+(4)["x"];
 (4).x;
-4["x"];
+(4)["x"];
 for (var a = 1 in b);
 for (var a = 1 in b);
 for (var a = c in b);
@@ -22,9 +22,9 @@ for (var a = -c in b);
 -------------------
 { printWidth: 100 }
 -------------------
-4["x"];
+(4)["x"];
 (4).x;
-4["x"];
+(4)["x"];
 for (var a = 1 in b);
 for (var a = 1 in b);
 for (var a = c in b);

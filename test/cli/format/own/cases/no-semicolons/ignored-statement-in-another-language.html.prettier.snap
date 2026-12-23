@@ -1,0 +1,23 @@
+-------------------------------
+{ printWidth: 80, semi: false }
+-------------------------------
+<a onclick="/* prettier-ignore */ (a)  .b()"></a>
+<a
+  onclick="
+    /* prettier-ignore */ ;(a)  .b()
+    c()
+  "
+></a>
+
+--------------------------------
+{ printWidth: 100, semi: false }
+--------------------------------
+<a onclick="/* prettier-ignore */ (a)  .b()"></a>
+<a
+  onclick="
+    /* prettier-ignore */ ;(a)  .b()
+    c()
+  "
+></a>
+
+===================== End =====================

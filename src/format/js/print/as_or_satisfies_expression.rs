@@ -2,6 +2,7 @@
 
 use crate::js::utils::format_node_without_trailing_comments::FormatNodeWithoutTrailingComments;
 use crate::js::utils::typecast::comments_of_expression;
+use crate::js::utils::typescript::{has_leading_own_line_comment, without_lone_operator};
 use crate::prelude::*;
 use crate::{format_args, write};
 
@@ -145,6 +146,14 @@ pub(crate) fn write_as_or_satisfies_expression<'a>(e: Expr<'a>, f: &mut Formatte
             return write_with_comments_in_place(e, expression, operation, type_annotation, f);
         }
         write!(f, [expression, space(), operation]);
+        // A union indents itself.
+        if !f.is_quiet()
+            && let Some(ty) = type_annotation.map(without_lone_operator)
+            && ty.tag() != TypeTag::Union
+            && has_leading_own_line_comment(ty.as_ast_nodes(), f)
+        {
+            return write!(f, indent(&format_args!(hard_line_break(), ty)));
+        }
         // Prettier's space is text, so it's still printed before a line comment that trails the expression when the
         // type starts on the next line: `a as  // comment`.
         match !f.is_quiet() && ends_with_line_comment(expression, f) {

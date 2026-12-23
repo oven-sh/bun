@@ -4,7 +4,7 @@ sidebarTitle: Migrate from oxfmt
 mode: center
 ---
 
-`bun fmt` reads your `.oxfmtrc.json` and prints what oxfmt 0.72 prints. In most projects you only change the command.
+`bun fmt` reads your `.oxfmtrc.json` and prints what oxfmt 0.81 prints. In most projects you only change the command.
 
 Start with `--doctor`. It shows what Bun will do with your config, and it doesn't format or write anything.
 
@@ -55,7 +55,7 @@ All matched files use the correct format.
 Finished in 4ms on 3 files using 64 threads.
 ```
 
-If you're on a version of oxfmt before 0.72, a few files change once, like when you upgrade oxfmt.
+If you're on a version of oxfmt before 0.81, a few files change once, like when you upgrade oxfmt.
 
 ---
 
@@ -100,9 +100,9 @@ Keep `oxfmt` if your editor's oxc extension uses it. `bun fmt` has no language s
 
 ## Differences from oxfmt
 
-If `bun fmt` and oxfmt 0.72 print different code, that's a bug. [Open an issue](https://github.com/oven-sh/bun/issues). These differences are intentional:
+If `bun fmt` and oxfmt 0.81 print different code, that's a bug. [Open an issue](https://github.com/oven-sh/bun/issues). These differences are intentional:
 
-- **The output is oxfmt 0.72's**, whatever version you had installed.
+- **The output is oxfmt 0.81's**, whatever version you had installed. TOML, Angular templates, and the tags in HTML and Vue files still follow 0.72.
 - **No `--lsp` or `--migrate`.**
 - **Errors and warnings are worded differently.**
 - **`sortTailwindcss` uses your project's `tailwindcss`.** If it isn't installed, Bun leaves the classes as they are. oxfmt sorts them with a Tailwind CSS of its own.

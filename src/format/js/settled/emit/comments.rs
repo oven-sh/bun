@@ -255,7 +255,10 @@ impl<'t> Emitter<'_, 't> {
                 if !comment.is_first_on_line {
                     return self.give_up();
                 }
-                self.hard_line();
+                match crate::text::is_previous_line_empty(self.src, comment.start as usize) {
+                    true => self.line_of(LineMode::Empty),
+                    false => self.hard_line(),
+                }
             }
             self.comment(comment);
         }

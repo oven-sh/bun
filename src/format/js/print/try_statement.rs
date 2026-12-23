@@ -1,9 +1,9 @@
-use crate::js::format::{FormatTypeAnnotation, format_node};
+use crate::js::format::{FormatTypeAnnotation, format_node, ignored_pattern_with_type};
 use crate::js::trivia::comments_stay_between_head_and_body;
 use crate::js::utils::format_node_without_trailing_comments::FormatNodeWithoutTrailingComments;
 use crate::js::utils::statement_body::{write_comments_before_keyword, write_space_before_body};
 use crate::prelude::*;
-use crate::write;
+use crate::{format_args, write};
 
 /// Prints `part`, which is followed by `catch` or `finally`, and the space before that keyword.
 ///
@@ -107,11 +107,18 @@ fn write_catch_clause<'a>(param: Option<VarDecl<'a>>, body: Stmt<'a>, f: &mut Fo
     if let Some(param) = param {
         let node = AstNodes::CatchParameter(param);
         let parameter = format_with(|f| {
+            let content = format_args!(param.pat(), param.ty().map(FormatTypeAnnotation));
             format_node(node, f, |f| {
-                write!(f, [param.pat(), param.ty().map(FormatTypeAnnotation)]);
+                if let Some(ignored) = ignored_pattern_with_type(param.pat(), param.ty(), f) {
+                    return write!(f, ignored);
+                }
+                match param.pat().tag() == PatTag::Object && type_breaks_pattern_of_catch(f) {
+                    true => write!(f, group(&content)),
+                    false => write!(f, content),
+                }
             });
         });
-        match !f.is_quiet() && has_comment_with_line_break(node, f) {
+        match !f.is_quiet() && has_comment_with_line_break(param, f) {
             true => write!(f, [space(), "(", soft_block_indent(&parameter), ")"]),
             false => write!(f, [space(), "(", parameter, ")"]),
         }
@@ -120,11 +127,23 @@ fn write_catch_clause<'a>(param: Option<VarDecl<'a>>, body: Stmt<'a>, f: &mut Fo
     write!(f, body);
 }
 
-/// True if a comment on the catch parameter `node` is a line comment or has a line break between it and the parameter.
-fn has_comment_with_line_break<'a>(node: AstNodes<'a>, f: &Formatter<'a>) -> bool {
-    let owned = f.comments().of_node(node);
+/// `catch ({ a }: // comment⏎T) {}`: for Prettier the type annotation is in the pattern's group.
+pub(super) fn type_breaks_pattern_of_catch(f: &Formatter<'_>) -> bool {
+    !f.options().flavor.is_oxfmt()
+}
+
+/// `catch ({⏎// comment⏎}) {}`: Prettier puts the pattern on its own lines.
+fn comment_in_pattern_breaks_catch(f: &Formatter<'_>) -> bool {
+    !f.options().flavor.is_oxfmt()
+}
+
+/// True if a comment on the catch parameter is a line comment or has a line break between it and the parameter.
+fn has_comment_with_line_break<'a>(param: VarDecl<'a>, f: &Formatter<'a>) -> bool {
+    let owned = f.comments().of_node(AstNodes::CatchParameter(param));
     let mut leading = owned.leading.iter();
     let mut trailing = owned.trailing.iter();
+    let mut dangling = (f.comments().of_node(param.pat().as_ast_nodes()).dangling).iter();
     leading.any(|comment| comment.is_line() || comment.has_newline_after())
         || trailing.any(|comment| comment.is_line() || comment.has_newline_before())
+        || (dangling.any(|comment| comment.is_line()) && comment_in_pattern_breaks_catch(f))
 }

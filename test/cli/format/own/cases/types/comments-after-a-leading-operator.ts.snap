@@ -1,0 +1,65 @@
+------------------
+{ printWidth: 80 }
+------------------
+x = a as // 1
+B;
+x = a as // 1
+B;
+x = a satisfies /* 1 */ B;
+x = <
+  // 1
+  B
+>a;
+interface A {
+  a: /* 1 */
+  B;
+  b: // 1
+  B;
+  [c]: // 1
+  B;
+  ["d"]: // 1
+  B;
+}
+type C = {
+  [K in D]: /* 1 */ // 2
+  E;
+};
+type F = {
+  [K in D as G]: // 1
+  E;
+};
+type H = { [K in D as /* 1 */ G]: E };
+
+-------------------
+{ printWidth: 100 }
+-------------------
+x = a as // 1
+B;
+x = a as // 1
+B;
+x = a satisfies /* 1 */ B;
+x = <
+  // 1
+  B
+>a;
+interface A {
+  a: /* 1 */
+  B;
+  b: // 1
+  B;
+  [c]: // 1
+  B;
+  ["d"]: // 1
+  B;
+}
+type C = {
+  [K in D]: /* 1 */ // 2
+  E;
+};
+type F = {
+  [K in D as G]: // 1
+  E;
+};
+type H = { [K in D as /* 1 */ G]: E };
+
+===================== End =====================

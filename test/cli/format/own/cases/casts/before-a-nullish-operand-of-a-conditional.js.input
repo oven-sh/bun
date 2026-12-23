@@ -1,0 +1,4 @@
+x = a ? /** @type {T} */ (b).c ?? d : e;
+x = a ? b : /** @type {T} */ (c).d || e;
+x = [/** @type {T} */ (c).d ?? e];
+x = a ? /** @type {T} */ (b ? c : d) : e;

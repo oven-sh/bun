@@ -392,7 +392,8 @@ fn format_embedded(
             crate::graphql::format(code, &options, &mut Default::default(), &mut out).is_ok()
         }
         EmbeddedParser::Handlebars => {
-            crate::handlebars::format(code, &options, &mut Default::default(), &mut out).is_ok()
+            crate::handlebars::format(code, &options, None, &mut Default::default(), &mut out)
+                .is_ok()
         }
         EmbeddedParser::Yaml => {
             crate::yaml::format(code, &options, &mut Default::default(), &mut out).is_ok()
@@ -664,6 +665,8 @@ fn with_document<R>(
         parser: mode.parser,
         indentation: 0,
         is_in_label: false,
+        care_of_line_breaks: printer::Care::NotNeeded,
+        care_of_markers: printer::Care::NotNeeded,
         first_of_run: Vec::new(),
         stack: Stack::for_tree(),
         failure: None,

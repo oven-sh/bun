@@ -1,0 +1,23 @@
+------------------
+{ printWidth: 80 }
+------------------
+type A = import("a" /* 1 */, /** @type {T} */ { with: { b: "c" } });
+type B = import("a", { /** @type {T} */ with: { b: "c" } });
+type C = import("a", { with: /** @type {T} */ { b: "c" } });
+type F = import("a", { with: { b: "c" } /** @type {T} */ }).D;
+type G = import("a", { with: {/* 1 */} });
+type I = import("a", /** @type {T} */ /* 1 */ { with: { b: "c" } });
+type J = typeof import("a", { /* 1 */ with: { b: "c" } });
+
+-------------------
+{ printWidth: 100 }
+-------------------
+type A = import("a" /* 1 */, /** @type {T} */ { with: { b: "c" } });
+type B = import("a", { /** @type {T} */ with: { b: "c" } });
+type C = import("a", { with: /** @type {T} */ { b: "c" } });
+type F = import("a", { with: { b: "c" } /** @type {T} */ }).D;
+type G = import("a", { with: {/* 1 */} });
+type I = import("a", /** @type {T} */ /* 1 */ { with: { b: "c" } });
+type J = typeof import("a", { /* 1 */ with: { b: "c" } });
+
+===================== End =====================

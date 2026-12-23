@@ -1,7 +1,7 @@
 //! Calls that are printed in a special way because of their callee: `it("..", () => {})`.
 
 use super::format_node_without_trailing_comments::FormatNodeWithoutTrailingComments;
-use super::typecast::comments_of_expression;
+use super::typecast::{comments_of_expression, has_comments_that_count};
 use crate::prelude::*;
 use crate::write;
 
@@ -117,23 +117,16 @@ pub(crate) fn write_comments_after_callee<'a>(comments: CommentList<'a>, f: &mut
 ///   names, the first argument is a string or a template, the second is a function with at most one parameter, and the
 ///   third, if any, is a number.
 /// - `beforeEach(inject(() => {}))`
-pub(crate) fn is_test_call_expression(e: Expr<'_>) -> bool {
-    is_test_call(e, contains_a_test_pattern)
-}
-
-/// The same, with the callees that the flavor recognizes.
 pub(crate) fn is_test_call_expression_in_flavor<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
     match recognizes_vitest_and_deno_test_callees(f) {
         true => {
-            is_test_call(e, contains_oxfmt_test_pattern) && !has_comments_around_arguments(e, f)
+            is_test_call(e, contains_oxfmt_test_pattern, f) && !has_comments_around_arguments(e, f)
         }
-        false => is_test_call_expression(e),
+        false => is_test_call(e, contains_a_test_pattern, f),
     }
 }
 
-/// True if there's a comment before, between or after the arguments of the call `e`. Prettier still prints a test
-/// call's arguments on one line, and the comments come out in a different order. oxfmt then treats it like any other
-/// call.
+/// True if there's a comment before, between or after the arguments of the call `e`, whichever node owns it.
 fn has_comments_around_arguments<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
     let Some(call) = e.as_call_like() else {
         return false;
@@ -190,7 +183,7 @@ fn contains_oxfmt_test_pattern(e: Expr<'_>) -> bool {
         )
 }
 
-fn is_test_call(e: Expr<'_>, is_test_callee: fn(Expr<'_>) -> bool) -> bool {
+fn is_test_call<'a>(e: Expr<'a>, is_test_callee: fn(Expr<'_>) -> bool, f: &Formatter<'a>) -> bool {
     let Some(call) = e
         .as_call_like()
         .filter(|call| e.tag() == ExprTag::Call && !call.is_optional())
@@ -201,37 +194,35 @@ fn is_test_call(e: Expr<'_>, is_test_callee: fn(Expr<'_>) -> bool) -> bool {
     let arguments = call.args();
     let mut args = arguments.iter();
 
-    match (args.next(), args.next(), args.next()) {
+    let is_test_call = match (args.next(), args.next(), args.next()) {
         (Some(argument), None, None) => {
             if is_angular_test_wrapper(e)
                 // A wrapper that contains only another wrapper doesn't count, because its argument isn't a function.
                 && matches!(e.as_chain_element().parent(), AstNodes::CallExpression(parent)
                     if !(is_angular_test_wrapper(parent) && parent.as_call_like().is_some_and(|it| it.args().len() == 1))
-                        && is_test_call(parent, is_test_callee))
+                        && is_test_call(parent, is_test_callee, f))
             {
-                return argument.as_fn().is_some();
+                argument.as_fn().is_some()
+            } else {
+                is_unit_test_set_up_callee(callee) && is_angular_test_wrapper_expression(argument)
             }
-            is_unit_test_set_up_callee(callee) && is_angular_test_wrapper_expression(argument)
         }
         (Some(first), Some(second), third)
             if arguments.len() <= 3
                 && matches!(first.tag(), ExprTag::String | ExprTag::Template)
                 && is_test_callee(callee) =>
         {
-            if !third.is_none_or(|third| third.tag() == ExprTag::Number) {
-                return false;
-            }
-            if is_angular_test_wrapper_expression(second) {
-                return true;
-            }
-            let Some(function) = second.as_fn() else {
-                return false;
-            };
-            let has_block_body = matches!(function.body(), FnBody::Block(_));
-            arguments.len() == 2 || (function.params_with_this().count() <= 1 && has_block_body)
+            third.is_none_or(|third| third.tag() == ExprTag::Number)
+                && (is_angular_test_wrapper_expression(second)
+                    || second.as_fn().is_some_and(|function| {
+                        arguments.len() == 2
+                            || (function.params_with_this().count() <= 1
+                                && matches!(function.body(), FnBody::Block(_)))
+                    }))
         }
         _ => false,
-    }
+    };
+    is_test_call && !arguments.iter().any(|it| has_comments_that_count(it, f))
 }
 
 fn is_angular_test_wrapper_expression(e: Expr<'_>) -> bool {

@@ -1,4 +1,3 @@
-<a [x]="one < two > (three)"></a>
 <a [x]="call(one < two, three > (four))"></a>
 <a [x]="--one"></a>
 <a [x]="one--two"></a>
@@ -27,7 +26,6 @@ two}`"></a>
 <a [x]="one?.two`text`.three()"></a>
 <a [x]="(one?.two`text`()).three"></a>
 <a *x="one//two/"></a>
-<a [x]="`${one two}`"></a>
 <a [x]="call(one < two,
 
 three)"></a>

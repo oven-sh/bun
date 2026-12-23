@@ -1,0 +1,59 @@
+------------------
+{ printWidth: 80 }
+------------------
+@if (
+  $aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa == bbbbbbbbbbbbbbbbbbbbbbb and
+    $c and
+    $d and
+    $e and
+    $ffffffffffffffffffffffffffffffffffffffffffffffffff == g
+) {
+}
+@if $aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ==
+  bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+{
+}
+@if (
+  $aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa and
+    $bbbbbbbbbbbbb == cccccccccccccccccccccccccccccccccc
+) {
+}
+@if $aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa and
+  $b and
+  $c and
+  $d and
+  $e and
+  $ffffffffffffffffffffffffffffffffffffffffffffff
+{
+}
+
+-------------------
+{ printWidth: 100 }
+-------------------
+@if (
+  $aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa == bbbbbbbbbbbbbbbbbbbbbbb and
+    $c and
+    $d and
+    $e and
+    $ffffffffffffffffffffffffffffffffffffffffffffffffff == g
+) {
+}
+@if $aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ==
+  bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+{
+}
+@if (
+  $aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa and
+    $bbbbbbbbbbbbb == cccccccccccccccccccccccccccccccccc
+) {
+}
+@if $aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa and
+  $b and
+  $c and
+  $d and
+  $e and
+  $ffffffffffffffffffffffffffffffffffffffffffffff
+{
+}
+
+===================== End =====================

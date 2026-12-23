@@ -1,0 +1,29 @@
+------------------
+{ printWidth: 80 }
+------------------
+class A // 1
+  implements B {}
+class C implements // 1
+B {}
+interface J // 1
+  extends B {}
+interface L<T> extends // 1
+B {}
+x = class implements // 1
+B {};
+
+-------------------
+{ printWidth: 100 }
+-------------------
+class A // 1
+  implements B {}
+class C implements // 1
+B {}
+interface J // 1
+  extends B {}
+interface L<T> extends // 1
+B {}
+x = class implements // 1
+B {};
+
+===================== End =====================

@@ -1,0 +1,3 @@
+a = (class {})();
+b = (class {})`c`;
+export default (class {}).d;

@@ -6,33 +6,25 @@
     :a="b ? c : d ? e : f"
     style="
       font-family:
-        system-ui,
-        -apple-system,
-        &quot;Segoe UI&quot;,
-        sans-serif;
+        system-ui, -apple-system,
+        &quot;Segoe UI&quot;, sans-serif;
     "
   >
-    அனிமேசன், நகைச்சுவை படங்கள் மற்றும்
-    செய்திகளை அனிமேசன், நகைச்சுவை
-    படங்கள்
+    one
   </p>
 </template>
 <style>
 a {
   font-family:
-    system-ui,
-    -apple-system,
-    "Segoe UI",
-    sans-serif;
+    system-ui, -apple-system,
+    "Segoe UI", sans-serif;
 }
 </style>
 <style lang="scss">
 a {
   font-family:
-    system-ui,
-    -apple-system,
-    "Segoe UI",
-    sans-serif;
+    system-ui, -apple-system,
+    "Segoe UI", sans-serif;
 }
 </style>
 <script>
@@ -56,32 +48,20 @@ f(
   <p
     :a="b ? c : d ? e : f"
     style="
-      font-family:
-        system-ui,
-        -apple-system,
-        &quot;Segoe UI&quot;,
-        sans-serif;
+      font-family: system-ui, -apple-system, &quot;Segoe UI&quot;, sans-serif;
     "
   >
-    அனிமேசன், நகைச்சுவை படங்கள் மற்றும் செய்திகளை அனிமேசன், நகைச்சுவை படங்கள்
+    one
   </p>
 </template>
 <style>
 a {
-  font-family:
-    system-ui,
-    -apple-system,
-    "Segoe UI",
-    sans-serif;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 </style>
 <style lang="scss">
 a {
-  font-family:
-    system-ui,
-    -apple-system,
-    "Segoe UI",
-    sans-serif;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 </style>
 <script>
@@ -104,33 +84,19 @@ f(
 <template>
   <p
     :a="b ? c : d ? e : f"
-    style="
-      font-family:
-        system-ui,
-        -apple-system,
-        &quot;Segoe UI&quot;,
-        sans-serif;
-    "
+    style="font-family: system-ui, -apple-system, &quot;Segoe UI&quot;, sans-serif"
   >
-    அனிமேசன், நகைச்சுவை படங்கள் மற்றும் செய்திகளை அனிமேசன், நகைச்சுவை படங்கள்
+    one
   </p>
 </template>
 <style>
 a {
-  font-family:
-    system-ui,
-    -apple-system,
-    "Segoe UI",
-    sans-serif;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 </style>
 <style lang="scss">
 a {
-  font-family:
-    system-ui,
-    -apple-system,
-    "Segoe UI",
-    sans-serif;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 </style>
 <script>

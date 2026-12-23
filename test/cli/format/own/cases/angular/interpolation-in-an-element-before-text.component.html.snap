@@ -1,0 +1,49 @@
+------------------
+{ printWidth: 40 }
+------------------
+<p>
+  one two <b>{{ three.four.five }}</b
+  ><i>six seven</i>
+</p>
+<p>
+  one two
+  <b>{{
+    three(four.five, six.seven, eight)
+  }}</b
+  >.
+</p>
+one
+<!--[if IE]>{{two}}<!
+[endif]-->three
+
+------------------
+{ printWidth: 80 }
+------------------
+<p>
+  one two <b>{{ three.four.five }}</b
+  ><i>six seven</i>
+</p>
+<p>
+  one two <b>{{ three(four.five, six.seven, eight) }}</b
+  >.
+</p>
+one
+<!--[if IE]>{{two}}<!
+[endif]-->three
+
+-------------------
+{ printWidth: 100 }
+-------------------
+<p>
+  one two <b>{{ three.four.five }}</b
+  ><i>six seven</i>
+</p>
+<p>
+  one two <b>{{ three(four.five, six.seven, eight) }}</b
+  >.
+</p>
+one
+<!--[if IE]>{{two}}<!
+[endif]-->three
+
+===================== End =====================

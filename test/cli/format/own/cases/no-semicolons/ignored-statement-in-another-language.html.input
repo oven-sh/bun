@@ -1,0 +1,2 @@
+<a onclick="/* prettier-ignore */ (a)  .b();"></a>
+<a onclick="/* prettier-ignore */ (a)  .b(); c();"></a>

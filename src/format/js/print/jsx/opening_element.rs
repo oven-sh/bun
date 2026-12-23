@@ -1,4 +1,4 @@
-use super::FormatJsxName;
+use super::{FormatJsxElementName, JsxTag};
 use crate::js::print::type_parameters::type_arguments;
 use crate::js::utils::tailwindcss::loses_line_breaks;
 use crate::prelude::*;
@@ -26,8 +26,9 @@ fn has_line_break<'a>(string: Expr<'a>, f: &Formatter<'a>) -> bool {
 }
 
 /// ```jsx
-/// <// comment       <// comment
-/// a                 a />
+/// <                 <// comment
+///   // comment      a />
+///   a
 /// />
 /// ```
 ///
@@ -99,7 +100,7 @@ impl<'a> Format<'a> for FormatOpeningElement<'a> {
 
         let format_open = format_args!(
             "<",
-            jsx.tag().map(FormatJsxName),
+            (jsx.tag()).map(|name| FormatJsxElementName(name, JsxTag::Opening)),
             type_arguments(jsx.type_args(), Node::Expr(e))
         );
         let format_close = format_args!(is_self_closing.then_some("/"), ">");

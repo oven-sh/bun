@@ -1,0 +1,3 @@
+for (const o\u0066 of a);
+for (await using o\u0066 of a);
+for (using o\u0066: T = a; ; );

@@ -282,7 +282,8 @@ impl<'a> FormatConditionalLike<'a> {
             })
         };
         // `a ? (b ? c : d) : e`
-        let is_nested_consequent = consequent.is_conditional();
+        let is_nested_consequent = consequent.is_conditional()
+            && !matches!(consequent, Operand::Expr(e) if is_cast_target_that_hides_its_kind(e, f));
         write!(
             f,
             [

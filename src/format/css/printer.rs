@@ -8,7 +8,7 @@ use super::misc::{
     last_line_has_inline_comment, maybe_to_lower_case, print_css_number, print_string, print_unit,
     quote_attribute_value, to_lower_case,
 };
-use super::parse::{Context, CssNode, Params, Parsed, Value};
+use super::parse::{Context, CssNode, Params, Parsed, Value, Variable};
 use super::postcss::{Kind, Node, NodeId, Tree};
 use super::selector_parser::{Namespace, SelectorId, SelectorKind, Selectors};
 use super::sink::Sink;
@@ -79,8 +79,10 @@ impl<'s, 'a> Statement<'s, 'a> {
     /// way. So its tokens are printed unchanged, spaces aren't added where there were none, and lines don't break after
     /// a comma that touches the next token. Prettier and oxfmt format it like any other value: `#FFF` becomes `#fff`,
     /// `.50` becomes `0.5`, `'a'` becomes `"a"`, `1,000` becomes `1, 000`, and in Prettier `16:9` becomes `16: 9`.
-    pub(crate) fn is_custom_property(&self) -> bool {
-        self.node().kind == Kind::Decl && self.node().prop.starts_with(b"--")
+    /// Less reads a variable with an interpolation as text too. Prettier prints `a/@{b}.png` as `a/ @{b}.png`.
+    pub(crate) fn is_read_as_text(&self) -> bool {
+        (self.node().kind == Kind::Decl && self.node().prop.starts_with(b"--"))
+            || self.node().variable == Some(Variable::Interpolated)
     }
 
     fn is_in_keyframes(&self) -> bool {
@@ -327,8 +329,30 @@ fn with_spaces_around_operators(value: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(result)
 }
 
+#[derive(Clone, Copy)]
+enum Bang {
+    Important { has_space_before: bool },
+    Default,
+    Global,
+}
+
+impl Bang {
+    fn word(self) -> &'static str {
+        match self {
+            Bang::Important { .. } => "important",
+            Bang::Default => "default",
+            Bang::Global => "global",
+        }
+    }
+}
+
 /// `text.replace(/\s*!\s*important/i, " !important")`, and the same for other words.
-fn normalize_bang(text: &[u8], word: &[u8], allows_space: bool) -> Vec<u8> {
+fn normalize_bang(text: &[u8], kind: Bang) -> Vec<u8> {
+    let word = kind.word().as_bytes();
+    let (allows_space, has_space_before) = match kind {
+        Bang::Important { has_space_before } => (true, has_space_before),
+        Bang::Default | Bang::Global => (false, true),
+    };
     let mut from = 0;
     while let Some(bang) = bun_core::strings::index_of_char_pos(text, b'!', from) {
         let after = &text[bang + 1..];
@@ -339,7 +363,7 @@ fn normalize_bang(text: &[u8], word: &[u8], allows_space: bool) -> Vec<u8> {
         };
         if after.len() >= word.len() && after[..word.len()].eq_ignore_ascii_case(word) {
             let mut out = bun_core::strings::trim_js_whitespace_end(&text[..bang]).to_vec();
-            out.extend_from_slice(b" !");
+            out.extend_from_slice(if has_space_before { b" !" } else { b"!" });
             out.extend_from_slice(word);
             out.extend_from_slice(&after[word.len()..]);
             return out;
@@ -347,6 +371,11 @@ fn normalize_bang(text: &[u8], word: &[u8], allows_space: bool) -> Vec<u8> {
         from = bang + 1;
     }
     text.to_vec()
+}
+
+/// `isValueAllSpace`
+fn is_value_all_space(node: &CssNode<'_>) -> bool {
+    matches!(&node.value, Value::Text(value) if value.iter().all(|&b| b == b' '))
 }
 
 /// The line break after the `{` and before the `}` of a block.
@@ -448,7 +477,7 @@ impl<'a> Printer<'a, '_> {
             self.trailing_comma,
             self.flavor == Flavor::Oxfmt,
             statement.inside_icss_rule(),
-            parent.kind == Kind::AtRule && parent.variable,
+            parent.kind == Kind::AtRule && parent.variable.is_some(),
             statement
                 .css_ancestor(Kind::Rule)
                 .is_some_and(|rule| rule.is_scss_nested_property),
@@ -886,8 +915,6 @@ impl<'a> Printer<'a, '_> {
         let node = statement.node();
         let trimmed_between = bun_core::strings::trim_js_whitespace(&node.between);
         let is_colon = trimmed_between == b":";
-        let is_value_all_space =
-            matches!(&node.value, Value::Text(value) if value.iter().all(|&b| b == b' '));
 
         if node
             .before
@@ -904,7 +931,7 @@ impl<'a> Printer<'a, '_> {
         }
         let is_in_less_variable = statement
             .parent()
-            .is_some_and(|parent| parent.kind == Kind::AtRule && parent.variable);
+            .is_some_and(|parent| parent.kind == Kind::AtRule && parent.variable.is_some());
         // Tailwind `@plugin` options are JavaScript object keys, and the names in `@font-feature-values` blocks are
         // chosen by the author. Both are case-sensitive. Prettier prints `className` as `classname`.
         let is_author_defined_name = statement.inside_at_rule(&[
@@ -932,7 +959,7 @@ impl<'a> Printer<'a, '_> {
                 is_at_word_placeholder(statement.values, group)
                     || statement.values.groups(group).first().is_some_and(|&first| is_at_word_placeholder(statement.values, first))
             }));
-        if !(node.extend || is_value_all_space || is_placeholder_right_after_colon) {
+        if !(node.extend || is_value_all_space(node) || is_placeholder_right_after_colon) {
             self.sink.token(" ");
         }
         if let Some(selector) = node
@@ -974,31 +1001,41 @@ impl<'a> Printer<'a, '_> {
         is_on_its_own_line
     }
 
+    /// oxfmt only prints `:!important` for a custom property, and `--@{a}` isn't one to it.
+    fn has_space_before_important(&self, node: &CssNode<'a>) -> bool {
+        !is_value_all_space(node)
+            || (self.flavor == Flavor::Oxfmt
+                && matches!(&node.value, Value::Text(value) if value.is_empty())
+                && (!node.prop.starts_with(b"--")
+                    || bun_core::strings::contains(&node.prop, b"@{")))
+    }
+
     /// Prints everything after the value, through the `{` if there's a block.
     fn print_rest_of_declaration(&mut self, scope: &Scope<'_, 'a>, raw: &Node) {
         let node = scope.node;
         // `!default /* comment */ ;`: oxfmt trims the whitespace before the `;`. Prettier prints the text from
         // `postcss` as is.
         let flavor = self.flavor;
-        let mut bang =
-            |raw: Option<&[u8]>, is_set: bool, word: &'static str, allows_space: bool| match raw {
-                Some(raw) => self.sink.text(&normalize_bang(
-                    match flavor {
-                        Flavor::Oxfmt => bun_core::strings::trim_js_whitespace_end(raw),
-                        Flavor::Prettier => raw,
-                    },
-                    word.as_bytes(),
-                    allows_space,
-                )),
-                None if is_set => {
-                    self.sink.token(" !");
-                    self.sink.token(word);
-                }
-                None => {}
-            };
-        bang(node.raw_important, node.important, "important", true);
-        bang(node.raw_scss_default, node.scss_default, "default", false);
-        bang(node.raw_scss_global, node.scss_global, "global", false);
+        let important = Bang::Important {
+            has_space_before: self.has_space_before_important(node),
+        };
+        let mut print = |raw: Option<&[u8]>, is_set: bool, bang: Bang| match raw {
+            Some(raw) => self.sink.text(&normalize_bang(
+                match flavor {
+                    Flavor::Oxfmt => bun_core::strings::trim_js_whitespace_end(raw),
+                    Flavor::Prettier => raw,
+                },
+                bang,
+            )),
+            None if is_set => {
+                self.sink.token(" !");
+                self.sink.token(bang.word());
+            }
+            None => {}
+        };
+        print(node.raw_important, node.important, important);
+        print(node.raw_scss_default, node.scss_default, Bang::Default);
+        print(node.raw_scss_global, node.scss_global, Bang::Global);
         match node.has_block {
             true => self.sink.token(" {"),
             // `isTemplatePropNode`
@@ -1043,7 +1080,7 @@ impl<'a> Printer<'a, '_> {
             printer.print_at_rule_up_to_block(statement)
         });
         self.print_block(scope, raw, BlockLine::Soft, parsed);
-        if self.syntax() == Syntax::Less && scope.node.variable {
+        if self.syntax() == Syntax::Less && scope.node.variable.is_some() {
             let semicolon = self.semicolon_of_at_rule(scope);
             self.sink.token(semicolon);
         }
@@ -1087,7 +1124,7 @@ impl<'a> Printer<'a, '_> {
                 }
                 return self.sink.token(semicolon);
             }
-            if node.variable {
+            if node.variable.is_some() {
                 let between = bun_core::strings::trim_js_whitespace(&node.between);
                 self.sink.token("@");
                 self.sink.text(node.name);
@@ -1543,8 +1580,8 @@ impl<'a> Printer<'a, '_> {
                         self.sink.line();
                     }
                     self.sink.text(value);
-                    // `:nth-child(+n+3)` and the keyframe selector `+50%`. Prettier prints a space after the sign,
-                    // which makes them invalid.
+                    // A space after the sign is invalid. Prettier prints one in `:nth-col(+2)` and in the keyframe
+                    // selector `+50%`, and drops the one in `:nth-child(+ n)`, which brings a dropped rule to life.
                     let is_sign = is_first
                         && value == b"+"
                         && (selectors.text((node.value.1, node.value.1 + 1)).first())
@@ -1737,7 +1774,7 @@ impl<'a> Printer<'a, '_> {
                 self.print_child_value(statement, id, node.group);
             }
             ValueKind::Number => {
-                let source_text = match statement.is_custom_property() {
+                let source_text = match statement.is_read_as_text() {
                     true => (ValueRef { values, id }).number_source_text(),
                     false => None,
                 };
@@ -1764,7 +1801,7 @@ impl<'a> Printer<'a, '_> {
                     .iter()
                     .any(|it| value.eq_ignore_ascii_case(it.as_bytes()));
                 match (node.hash == HashPrefix::Color || is_wide_keyword)
-                    && !statement.is_custom_property()
+                    && !statement.is_read_as_text()
                 {
                     true => self.sink.text(&to_lower_case(value)),
                     false => self.sink.text(value),
@@ -1776,7 +1813,7 @@ impl<'a> Printer<'a, '_> {
                     .is_some_and(|it| it.ends_with(b"\\"));
                 self.sink.start_group(false);
                 self.sink.token(":");
-                let is_verbatim = statement.is_custom_property()
+                let is_verbatim = statement.is_read_as_text()
                     && (ValueRef { values, id }).whitespace_after() == 0;
                 if !(is_escaped || is_verbatim || self.inside_value_function(values, b"url")) {
                     self.sink.line();
@@ -1794,7 +1831,7 @@ impl<'a> Printer<'a, '_> {
             {
                 self.sink.text(values.raw_string(id));
             }
-            ValueKind::String if statement.is_custom_property() => {
+            ValueKind::String if statement.is_read_as_text() => {
                 self.sink.text(values.raw_string(id));
             }
             ValueKind::String => {

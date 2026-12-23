@@ -1,5 +1,6 @@
 //! The types that take only a few lines each, and the members of interfaces and type literals.
 
+use super::class::type_of_signature_is_a_group;
 use super::function_type::{
     write_ts_call_signature_declaration, write_ts_construct_signature_declaration,
     write_ts_method_signature,
@@ -412,7 +413,10 @@ pub(crate) fn write_ts_signature<'a>(member: Member<'a>, f: &mut Formatter<'a>) 
                 let comments_after_colon = f.comments().of_node(node).dangling;
                 write!(f, FormatLeadingComments::Comments(comments_after_colon));
             }
-            write!(f, ty);
+            match type_of_signature_is_a_group(ty, f) {
+                true => write!(f, group(&ty)),
+                false => write!(f, ty),
+            }
         }
     }
 }
@@ -526,11 +530,11 @@ struct ImportTypeComments<'a> {
     leading_import: CommentList<'a>,
     leading_source: CommentList<'a>,
     trailing_source: CommentList<'a>,
-    /// Before the `{` of `{ with: { .. } }`: first the comments the module specifier owns, then the ones the inner
-    /// object owns.
+    /// Before the `{` of `{ with: { .. } }`: first the comments the inner object owns, then the ones the module
+    /// specifier owns.
     leading_options: [CommentList<'a>; 2],
-    /// Before `with`: first the comments the module specifier owns, then the ones the inner object owns.
-    leading_property: [CommentList<'a>; 2],
+    /// Before `with`.
+    leading_property: CommentList<'a>,
     /// `with // comment ⏎: { .. }`. Prettier's `handlePropertyComments` makes it lead the property.
     at_end_of_line_before_colon: CommentList<'a>,
     /// `with: // comment ⏎ { .. }`. Same as above.
@@ -588,28 +592,45 @@ impl<'a> ImportTypeComments<'a> {
             attribute_comments.leading,
             attribute_comments.trailing,
         );
-        // `"a" /* 1 */, // 2 ⏎ { .. }`: before the `,`, or after it up to the end of its line.
+        // `"a" /* 1 */, // 2 ⏎ { .. }`: before the `,`, or after it up to the end of its line or a type cast comment.
         let before_comma = take_up_to(&mut after_source, outer.start.saturating_sub(1));
         let (on_line_of_comma, after_comma) =
             take_up_to(&mut after_source, outer.start).split_at_end_of_line();
+        let before_options = take_up_to(&mut before_attributes, outer.start);
+        let end_of_type_casts = before_options.last().map_or(0, |last| last.span().end);
+        let (before_type_cast, after_comma) = after_comma.split_at(
+            (after_comma.iter())
+                .take_while(|comment| comment.span().end < end_of_type_casts)
+                .count(),
+        );
         let (keyword, attributes) = (options.keyword_span().start, options.braces_span().start);
-        let leading_options = [after_comma, take_up_to(&mut before_attributes, outer.start)];
-        let leading_property = [
-            take_up_to(&mut after_source, keyword),
-            take_up_to(&mut before_attributes, keyword),
-        ];
-        let (at_end_of_line_before_colon, trailing_keyword) =
+        let leading_property = take_up_to(&mut before_attributes, keyword);
+        let after_keyword = after_source;
+        let (at_end_of_line_before_colon, before_colon) =
             take_up_to(&mut after_source, attributes.saturating_sub(1)).split_at_end_of_line();
+        // `with: /* comment */ /** @type {T} */ { .. }`: the first comment trails `with`.
+        let ends_line_of_colon = |comment: Comment<'a>| {
+            comment.next_token_start() == attributes && comment.has_newline_after()
+        };
+        let before_type_cast_of_attributes =
+            match (after_source.iter().chain(before_attributes)).any(ends_line_of_colon) {
+                true => CommentList::empty(),
+                false => std::mem::take(&mut after_source),
+            };
+        let (_, trailing_keyword) = after_keyword.split_at(at_end_of_line_before_colon.len());
         ImportTypeComments {
             leading_import,
             leading_source,
-            trailing_source: (source_comments.trailing)
-                .slice(0, before_comma.len() + on_line_of_comma.len()),
-            leading_options,
+            trailing_source: (source_comments.trailing).slice(
+                0,
+                before_comma.len() + on_line_of_comma.len() + before_type_cast.len(),
+            ),
+            leading_options: [before_options, after_comma],
             leading_property,
             at_end_of_line_before_colon,
             at_end_of_line_after_colon: after_source,
-            trailing_keyword,
+            trailing_keyword: trailing_keyword
+                .slice(0, before_colon.len() + before_type_cast_of_attributes.len()),
             leading_attributes: before_attributes,
             trailing_property: take_up_to(&mut after_attributes, outer.end.saturating_sub(1)),
             trailing_options: after_attributes,
@@ -822,10 +843,11 @@ fn write_import_type_options<'a>(
         );
     });
     let format_property = format_with(|f| {
-        for comments in comments.leading_property {
-            write!(f, FormatLeadingComments::Comments(comments));
-        }
-        if has_ignore_comment(&comments.leading_property, comments.trailing_property, f) {
+        write!(
+            f,
+            FormatLeadingComments::Comments(comments.leading_property)
+        );
+        if has_ignore_comment(&[comments.leading_property], comments.trailing_property, f) {
             return write!(
                 f,
                 [

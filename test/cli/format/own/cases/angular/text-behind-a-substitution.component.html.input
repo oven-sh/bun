@@ -1,0 +1,2 @@
+<a [x]="`${one two}`"></a>
+<a [x]="`${one+two}${three}`"></a>

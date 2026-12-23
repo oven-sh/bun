@@ -128,6 +128,16 @@ fn split_leading_whitespace(text: &[u8]) -> (&[u8], &[u8]) {
     text.split_at(text.iter().take_while(|b| is_jsx_whitespace(**b)).count())
 }
 
+/// True if `text` ends with whitespace that has no line break in it.
+fn ends_with_space(text: &[u8]) -> bool {
+    let len = text
+        .iter()
+        .rev()
+        .take_while(|b| is_jsx_whitespace(**b))
+        .count();
+    len > 0 && !has_line_break(text.split_at(text.len() - len).1)
+}
+
 fn split_first_word(text: &[u8]) -> (&[u8], &[u8]) {
     text.split_at(text.iter().take_while(|b| !is_jsx_whitespace(**b)).count())
 }
@@ -230,7 +240,7 @@ impl<'a, N: ChildNode> Children<'a, N> {
                     ),
                 true => self.push_separator_with_whitespace(
                     split_first_word(rest).0,
-                    is_before_self_closing_element,
+                    is_before_self_closing_element && !ends_with_space(rest),
                 ),
                 false => self.push_line(Separator::JsxWhitespace),
             }

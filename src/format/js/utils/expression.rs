@@ -2,106 +2,60 @@
 
 use crate::prelude::*;
 
-/// What ESTree calls the node.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LeftSideKind {
-    Expression,
-    /// It is, or is on the left edge of, the target of an assignment or `++`.
-    AssignmentTarget,
+/// Prettier's `hasNakedLeftSide`.
+pub(crate) fn has_naked_left_side(e: Expr<'_>) -> bool {
+    match e.kind() {
+        ExprKind::Assign { .. }
+        | ExprKind::Binary { .. }
+        | ExprKind::Cond { .. }
+        | ExprKind::Call(_)
+        | ExprKind::Dot { .. }
+        | ExprKind::Index { .. }
+        | ExprKind::TaggedTemplate(_)
+        | ExprKind::NonNull(_)
+        | ExprKind::Satisfies { .. }
+        | ExprKind::Instantiation { .. } => true,
+        ExprKind::As { .. } | ExprKind::AsConst(_) => !e.is_angle_bracket_assertion(),
+        ExprKind::Unary { op, .. } => matches!(op, UnOp::PostInc | UnOp::PostDec),
+        _ => false,
+    }
+}
+
+/// Prettier's `getLeftSide`. It takes the first of a few properties that the node has, so it also descends into the
+/// operand of `!a`, `await a` and `<T>a`, the callee of `new A()` and the first `${}` of a template.
+pub(crate) fn left_side(e: Expr<'_>) -> Option<Expr<'_>> {
+    match e.kind() {
+        ExprKind::Binary {
+            op: BinOp::Comma, ..
+        } => e.sequence().first().copied(),
+        ExprKind::Template(template) => template.exprs().first(),
+        ExprKind::Binary { left, .. } => Some(left),
+        ExprKind::Assign { target, .. } => Some(target),
+        ExprKind::Cond { test, .. } => Some(test),
+        ExprKind::Call(call) | ExprKind::New(call) | ExprKind::TaggedTemplate(call) => {
+            Some(call.callee())
+        }
+        ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } => Some(obj),
+        ExprKind::Unary { operand, .. } | ExprKind::Await(operand) | ExprKind::Spread(operand) => {
+            Some(operand)
+        }
+        ExprKind::Yield { value, .. } => value,
+        ExprKind::NonNull(expr)
+        | ExprKind::As { expr, .. }
+        | ExprKind::AsConst(expr)
+        | ExprKind::Satisfies { expr, .. }
+        | ExprKind::Instantiation { expr, .. } => Some(expr),
+        _ => None,
+    }
 }
 
 /// The expression that `e` starts with, if any: the `a` in `a.b`, `a()`, `a + b`, `a = b`, `a ? b : c`, `a, b`, `a as
-/// T`, `a!`, `a++`, `` a`b` ``. Prettier's `hasNakedLeftSide` and `getLeftSide`.
-///
-/// In ESTree the left side of an assignment and the operand of `++` aren't expressions. Check
-/// [`ExpressionLeftSide::kind`] to tell them apart.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ExpressionLeftSide<'a> {
-    pub(crate) expr: Expr<'a>,
-    pub(crate) kind: LeftSideKind,
+/// T`, `a!`, `a<T>`, `a++`, `` a`b` ``.
+pub(crate) fn naked_left_side(e: Expr<'_>) -> Option<Expr<'_>> {
+    left_side(e).filter(|_| has_naked_left_side(e))
 }
 
-impl<'a> From<Expr<'a>> for ExpressionLeftSide<'a> {
-    fn from(expr: Expr<'a>) -> Self {
-        ExpressionLeftSide {
-            expr,
-            kind: LeftSideKind::Expression,
-        }
-    }
-}
-
-impl<'a> ExpressionLeftSide<'a> {
-    /// The last expression down `expression`'s left edge that ESTree calls an `Expression`.
-    pub(crate) fn leftmost(expression: Expr<'a>) -> Expr<'a> {
-        ExpressionLeftSide::from(expression)
-            .iter_expression()
-            .last()
-            .unwrap_or(expression)
-    }
-
-    pub(crate) fn left(self) -> Option<Self> {
-        let expression = |expr| {
-            Some(ExpressionLeftSide {
-                expr,
-                kind: LeftSideKind::Expression,
-            })
-        };
-        let target = |expr| {
-            Some(ExpressionLeftSide {
-                expr,
-                kind: LeftSideKind::AssignmentTarget,
-            })
-        };
-        if self.kind == LeftSideKind::AssignmentTarget {
-            return match self.expr.kind() {
-                ExprKind::As { expr, .. }
-                | ExprKind::AsConst(expr)
-                | ExprKind::Satisfies { expr, .. }
-                | ExprKind::NonNull(expr) => expression(expr),
-                ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } => expression(obj),
-                _ => None,
-            };
-        }
-        match self.expr.kind() {
-            ExprKind::Binary {
-                op: BinOp::Comma, ..
-            } => self.expr.sequence().first().copied().and_then(expression),
-            ExprKind::Binary {
-                op: BinOp::In,
-                left,
-                ..
-            } if matches!(left.kind(), ExprKind::PrivateIdentifier(_)) => None,
-            ExprKind::Binary { left, .. } => expression(left),
-            ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } => expression(obj),
-            ExprKind::TaggedTemplate(call) | ExprKind::Call(call) => expression(call.callee()),
-            ExprKind::Cond { test, .. } => expression(test),
-            ExprKind::As { .. } | ExprKind::AsConst(_)
-                if self.expr.is_angle_bracket_assertion() =>
-            {
-                None
-            }
-            ExprKind::As { expr, .. }
-            | ExprKind::AsConst(expr)
-            | ExprKind::Satisfies { expr, .. }
-            | ExprKind::NonNull(expr) => expression(expr),
-            ExprKind::Assign { target: left, .. } => target(left),
-            ExprKind::Unary {
-                op: UnOp::PostInc | UnOp::PostDec,
-                operand,
-            } => target(operand),
-            _ => None,
-        }
-    }
-
-    /// Itself, then what it starts with, and so on.
-    pub(crate) fn iter(self) -> impl Iterator<Item = ExpressionLeftSide<'a>> {
-        std::iter::successors(Some(self), |it| it.left())
-    }
-
-    /// The same without the assignment targets.
-    pub(crate) fn iter_expression(self) -> impl Iterator<Item = Expr<'a>> {
-        self.iter()
-            .filter(|it| it.kind == LeftSideKind::Expression)
-            .map(|it| it.expr)
-    }
+/// `e`, then what it starts with, and so on.
+pub(crate) fn left_edge(e: Expr<'_>) -> impl Iterator<Item = Expr<'_>> {
+    std::iter::successors(Some(e), |&it| naked_left_side(it))
 }

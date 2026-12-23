@@ -7,22 +7,41 @@
 use crate::cursor::format_with;
 use crate::ir::element::{Align, FormatElement, Tag};
 use crate::ir::prelude::{Format, Formatter, hard_line_break};
-use crate::js::ast_nodes::{
-    AstNodes, ExpressionStatement, Program, node_as_ast_nodes, type_parameters_of,
-};
+use crate::js::ast_nodes::{AstNodes, ExpressionStatement, Program, node_as_ast_nodes};
+use crate::js::format::is_in_head_of_for;
+use crate::js::print::flow::is_content_of_declare_export;
 use crate::js::print::program::ends_before_semicolon;
 use crate::options::{LineEnding, MdxBlock};
 use crate::text::BOM;
 use crate::{FormatError, FormatOptions, Scratch};
-use bun_lint::ast::{File, FnBody, FnKind, Node, Stmt, StmtKind};
+use bun_lint::ast::{ExprTag, File, FnBody, FnKind, Node, Stmt, StmtKind};
 use bun_lint::span::Span;
 use smallvec::SmallVec;
+
+fn awaits_at_top_level_of<'a>(range: Span, file: &'a File<'a>) -> bool {
+    (file.exprs_of_kind(ExprTag::Await))
+        .filter(|it| range.contains(it.span()))
+        .filter_map(|it| Node::Expr(it).enclosing_function())
+        .any(|it| !range.contains(it.span()))
+}
+
+fn has_html_comment<'a>(range: Span, file: &'a File<'a>) -> bool {
+    (file.comments_by_id()).any(|it| range.contains(it.span()) && !it.text().starts_with(b"/"))
+}
+
+/// How to parse the text of a range.
+#[derive(Copy, Clone)]
+pub enum ParseRange {
+    LikeFile,
+    /// For a part of an async function. Prettier turns its `await [a, b];` into `await[(a, b)];` in a CommonJS file.
+    WithTopLevelAwait,
+}
 
 /// Appends `file`'s text to `out`, with the part selected by `options.range_start` and
 /// `options.range_end` formatted. If neither is set, the whole file is formatted.
 ///
-/// `parse` is called at most once, with a slice of the text. It must parse the slice the way `file`
-/// was parsed, as a file with the same name, and pass the result to its second argument.
+/// `parse` is called with a slice of the text. It must parse the slice the way `file`
+/// was parsed, as a file with the same name, and pass the result to its last argument.
 ///
 /// Returns the new position, within the appended text, of the cursor at `options.cursor_offset` in
 /// `file`'s text. It's in UTF-16 code units like the option. Returns `None` if there's no cursor.
@@ -31,7 +50,7 @@ pub fn format_with_cursor<'a>(
     options: &FormatOptions,
     scratch: &mut Scratch,
     out: &mut Vec<u8>,
-    parse: impl FnOnce(&[u8], &mut dyn for<'b> FnMut(&'b File<'b>)),
+    parse: impl Fn(&[u8], ParseRange, &mut dyn for<'b> FnMut(&'b File<'b>)),
 ) -> Result<Option<u32>, FormatError> {
     let text = file.text();
     let is_import_or_export = |statement: Stmt<'a>| {
@@ -87,18 +106,29 @@ pub fn format_with_cursor<'a>(
             ..options.clone()
         };
         let mut result = Err(FormatError::SyntaxError);
-        parse(slice, &mut |slice_file| {
-            result = format_with(
-                slice_file,
-                &slice_options,
-                scratch,
-                &mut formatted,
-                alignment > 0,
-                |file, f| {
-                    write_aligned(file, alignment, f);
-                },
-            );
-        });
+        // A script takes `await` for a name, and a module takes `<!--` for operators.
+        let keeps_meaning = |how: &ParseRange| match how {
+            ParseRange::LikeFile => !awaits_at_top_level_of(range, file),
+            ParseRange::WithTopLevelAwait => !has_html_comment(range, file),
+        };
+        let both = [ParseRange::LikeFile, ParseRange::WithTopLevelAwait];
+        for how in both.into_iter().filter(keeps_meaning) {
+            parse(slice, how, &mut |slice_file| {
+                result = format_with(
+                    slice_file,
+                    &slice_options,
+                    scratch,
+                    &mut formatted,
+                    alignment > 0,
+                    |file, f| {
+                        write_aligned(file, alignment, f);
+                    },
+                );
+            });
+            if result != Err(FormatError::SyntaxError) {
+                break;
+            }
+        }
         cursor_in_formatted = result?.and_then(|cursor| offset_of_utf16_index(&formatted, cursor));
         formatted.truncate(bun_core::strings::trim_js_whitespace_end(&formatted).len());
     }
@@ -288,44 +318,24 @@ fn full_span(node: AstNodes<'_>) -> Span {
 
 /// Prettier's `locEnd`, where a statement ends before its `;`.
 fn loc_end<'a>(node: AstNodes<'a>) -> u32 {
-    use AstNodes as N;
     let span = node.span();
-    let ends_before_semicolon = match node {
-        N::ExportNamedDeclaration(_)
-        | N::ExportDefaultDeclaration(_)
-        | N::ExportAllDeclaration(_) => true,
-        N::ExpressionStatement(ExpressionStatement::Stmt(statement))
-        | N::Directive(statement)
-        | N::ImportDeclaration(statement)
-        | N::ReturnStatement(statement)
-        | N::ThrowStatement(statement)
-        | N::DoWhileStatement(statement)
-        | N::BreakStatement(statement)
-        | N::ContinueStatement(statement)
-        | N::DebuggerStatement(statement)
-        | N::VariableDeclaration(statement)
-        | N::IfStatement(statement)
-        | N::ForStatement(statement)
-        | N::ForInStatement(statement)
-        | N::ForOfStatement(statement)
-        | N::WhileStatement(statement)
-        | N::WithStatement(statement)
-        | N::LabeledStatement(statement) => ends_before_semicolon(statement),
-        _ => false,
-    };
-    match ends_before_semicolon {
+    match ends_before_semicolon(node) {
         true => node.raw().file().without_semicolon(span).end,
         false => span.end,
     }
 }
 
-/// Prettier's `isJsSourceElement`. True if the node's ESTree type is `Directive` or
-/// `TSExportAssignment`, starts with `TSDeclare`, or ends with `Statement` or `Declaration`.
+/// The part of Prettier's `isJsSourceElement` that looks at the parent, which it's only given for
+/// the start of the range.
+fn is_part_of_parent(node: AstNodes<'_>) -> bool {
+    matches!(node, AstNodes::VariableDeclaration(statement) if is_in_head_of_for(statement))
+        || is_content_of_declare_export(node)
+}
+
+/// The rest of it. True if the node's ESTree type is `Directive` or `TSExportAssignment`, starts
+/// with `TSDeclare`, or ends with `Statement` or `Declaration`.
 fn is_source_element(node: AstNodes<'_>) -> bool {
     use AstNodes as N;
-    if crate::js::print::flow::is_not_js_source_element(node) {
-        return false;
-    }
     match node {
         N::Directive(_)
         | N::BlockStatement(_)
@@ -360,8 +370,9 @@ fn is_source_element(node: AstNodes<'_>) -> bool {
         | N::TSNamespaceExportDeclaration(_)
         | N::TSCallSignatureDeclaration(_)
         | N::TSConstructSignatureDeclaration(_)
-        | N::TSTypeParameterDeclaration(_)
         | N::ExpressionStatement(ExpressionStatement::Stmt(_)) => true,
+        // A `BlockStatement` in Flow.
+        N::TSModuleBlock(statement) => statement.file().is_flow(),
         N::Function(func) => matches!(func.owner(), Node::Stmt(_)),
         N::Class(class) => matches!(class.owner(), Node::Stmt(_)),
         // A function body's `BlockStatement`.
@@ -432,15 +443,16 @@ fn find_node_at_offset<'a>(file: &'a File<'a>, offset: u32, edge: Edge) -> Optio
         Node::Stmt(statement) => exported_declaration(statement),
         _ => None,
     };
-    let type_parameters = type_parameters_of(innermost)
-        .filter(|list| !list.is_empty())
-        .map(|_| AstNodes::TSTypeParameterDeclaration(innermost));
-    let path = type_parameters
-        .into_iter()
+    let module_block = (innermost.as_stmt())
+        .filter(|statement| matches!(statement.kind(), StmtKind::Module(_)))
+        .map(AstNodes::TSModuleBlock);
+    let path = (module_block.into_iter())
         .chain(inner)
         .chain(node_as_ast_nodes(innermost).ancestors());
     let mut path = path.filter(|&node| is_in_estree(node) && edge.is_in(offset, full_span(node)));
-    let first = path.find(|&node| is_source_element(node))?;
+    let first = path.find(|&node| {
+        is_source_element(node) && !(edge == Edge::Start && is_part_of_parent(node))
+    })?;
     Some(std::iter::once(first).chain(path).collect())
 }
 
@@ -458,11 +470,6 @@ fn find_sibling_ancestors<'a>(
     }
     // Prettier's `dropRootParents` only drops the file if other ancestors remain.
     let root = [file];
-    let start_ancestors = if start_ancestors.is_empty() {
-        &root[..]
-    } else {
-        start_ancestors
-    };
     let end_ancestors = if end_ancestors.is_empty() {
         &root[..]
     } else {
@@ -479,7 +486,9 @@ fn find_sibling_ancestors<'a>(
     }
     let end = loc_end(end_node);
     for &ancestor in start_ancestors.iter().take_while(|&&it| loc_end(it) <= end) {
-        start_node = ancestor;
+        if is_source_element(ancestor) {
+            start_node = ancestor;
+        }
         if start_node == end_node {
             break;
         }
@@ -505,7 +514,18 @@ fn calculate_range<'a>(file: &'a File<'a>, mut start: u32, mut end: u32) -> Opti
         false => find_node_at_offset(file, end, Edge::End)?,
     };
     let root = AstNodes::Program(Program(file));
-    let (start_node, end_node) = find_sibling_ancestors(root, &start_path, &end_path)?;
+    let (mut start_node, end_node) = find_sibling_ancestors(root, &start_path, &end_path)?;
+    // By itself a function body is a block: Prettier turns its `"use strict";` into `("use strict");`.
+    if let AstNodes::FunctionBody(func) = start_node
+        && let Some(first) = func.body_statements().and_then(|body| body.first())
+        && first.directive().is_some()
+    {
+        start_node = *start_path.iter().find(|&&node| {
+            loc_start(node) < loc_start(start_node)
+                && is_source_element(node)
+                && !is_part_of_parent(node)
+        })?;
+    }
     Some(Span::new(
         loc_start(start_node).min(loc_start(end_node)),
         start_node.span().end.max(end_node.span().end),

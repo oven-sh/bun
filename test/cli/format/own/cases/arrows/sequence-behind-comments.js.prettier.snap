@@ -14,10 +14,10 @@ func(
 const a = () => () =>
   // prettier-ignore
   (a,b);
-ret = () => (/* c */ a, b);
+ret = () => /* c */ (a, b);
 const d = () => /* e */ (a, b);
-(/* c */ a, b);
-const v = (/* c */ a, b);
+/* c */ (a, b);
+const v = /* c */ (a, b);
 
 -------------------
 { printWidth: 100 }
@@ -35,9 +35,9 @@ func(
 const a = () => () =>
   // prettier-ignore
   (a,b);
-ret = () => (/* c */ a, b);
+ret = () => /* c */ (a, b);
 const d = () => /* e */ (a, b);
-(/* c */ a, b);
-const v = (/* c */ a, b);
+/* c */ (a, b);
+const v = /* c */ (a, b);
 
 ===================== End =====================

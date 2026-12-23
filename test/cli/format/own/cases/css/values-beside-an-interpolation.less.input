@@ -1,0 +1,4 @@
+@supports (a: @{b} .5px) and (c: 1.0 @{d}) and (e: f@g) and (h: 1.0@i) and (j=@{k}) {
+}
+@supports (a: b@ c) and (d: e@f{g}) and (h: i"{") {
+}

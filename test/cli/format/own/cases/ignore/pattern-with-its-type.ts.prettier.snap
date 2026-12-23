@@ -1,0 +1,47 @@
+------------------
+{ printWidth: 80 }
+------------------
+function a({ // prettier-ignore
+} : A) {}
+function b([ // prettier-ignore
+] : ( B ) = c) {}
+declare function d({ // prettier-ignore
+} ? : D): void;
+try {
+} catch (
+  { // prettier-ignore
+} : any
+) {}
+class E {
+  constructor(private /* prettier-ignore */ f : F) {}
+}
+function g({
+  h,
+} // prettier-ignore
+: G) {}
+const /* prettier-ignore */ i : ( I ) = j;
+
+-------------------
+{ printWidth: 100 }
+-------------------
+function a({ // prettier-ignore
+} : A) {}
+function b([ // prettier-ignore
+] : ( B ) = c) {}
+declare function d({ // prettier-ignore
+} ? : D): void;
+try {
+} catch (
+  { // prettier-ignore
+} : any
+) {}
+class E {
+  constructor(private /* prettier-ignore */ f : F) {}
+}
+function g({
+  h,
+} // prettier-ignore
+: G) {}
+const /* prettier-ignore */ i : ( I ) = j;
+
+===================== End =====================

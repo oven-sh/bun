@@ -37,8 +37,9 @@ pub(crate) fn format_with_marks<'a>(
 ) -> Result<[Option<u32>; 2], FormatError> {
     if options.debug_comments == DebugComments::Owners {
         let attach_options = crate::js::attach::Options {
-            has_babel_tree: file.prettier_parser().is_babel(),
+            has_babel_tree: file.prettier_parser().has_babel_tree(),
             experimental_ternaries: options.experimental_ternaries,
+            semicolons: options.semicolons,
             flavor: options.flavor,
         };
         let cast_parens = comments::cast_parens(file, options.flavor);

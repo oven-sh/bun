@@ -525,7 +525,7 @@ impl<'t> Emitter<'_, 't> {
             id = self.node(id).a;
         }
         let len = |text: &[u8]| match self.flavor {
-            Flavor::Oxfmt => text.len(),
+            Flavor::Oxfmt => crate::ir::width::string_width_as(text, self.flavor) as usize,
             Flavor::Prettier => strings::wtf8_len_utf16(text) as usize,
         };
         let (node, text) = (self.node(id), self.text_of(id));
@@ -534,9 +534,6 @@ impl<'t> Emitter<'_, 't> {
             K::Regex => {
                 let end = strings::last_index_of_char(text, b'/').unwrap_or(0);
                 len(text.get(1..end).unwrap_or_default()) <= threshold
-            }
-            K::Str if self.flavor == Flavor::Oxfmt => {
-                crate::ir::width::string_width(text) as usize <= threshold
             }
             K::Str => len(text) <= threshold,
             K::Template => {

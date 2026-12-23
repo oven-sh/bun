@@ -1,7 +1,11 @@
 //! The file, its `#!` line, directives, and lists of statements.
 
+use super::flow::{has_flow_declare_keyword, is_flow_opaque_type, is_flow_record};
 use super::semicolon::OptionalSemicolon;
-use super::statements::{expression_statement_needs_semicolon, follows_type_cast_comment};
+use super::statements::{
+    expression_statement_needs_semicolon, follows_type_cast_comment,
+    ignored_statement_needs_semicolon,
+};
 use crate::ir::element::TextWidth;
 use crate::js::ast_nodes::node_as_ast_nodes;
 use crate::js::sort_imports::ImportRun;
@@ -74,9 +78,19 @@ pub(crate) fn is_next_line_empty(source: SourceText<'_>, position: u32) -> bool 
     crate::text::is_next_line_empty(source.as_bytes(), position as usize)
 }
 
-/// True if Prettier's `locEnd` of `statement` is before its final `;`.
-pub(crate) fn ends_before_semicolon(statement: Stmt<'_>) -> bool {
-    let mut statement = statement;
+/// Prettier's `isDeclarationEndingWithBlock`
+fn is_declaration_ending_with_block(statement: Stmt<'_>) -> bool {
+    match statement.kind() {
+        StmtKind::Class(class) => !is_flow_record(class),
+        StmtKind::Fn(func) => func.has_body(),
+        StmtKind::Interface(_) => !is_flow_opaque_type(statement),
+        StmtKind::Enum(_) | StmtKind::Module(_) => true,
+        _ => false,
+    }
+}
+
+/// The statement that `statement` ends with: the `b;` of `if (a) b;`.
+pub(crate) fn last_nested_statement(mut statement: Stmt<'_>) -> Stmt<'_> {
     loop {
         statement = match statement.kind() {
             StmtKind::If { yes, no, .. } => no.unwrap_or(yes),
@@ -86,26 +100,52 @@ pub(crate) fn ends_before_semicolon(statement: Stmt<'_>) -> bool {
             | StmtKind::While { body, .. }
             | StmtKind::With { body, .. }
             | StmtKind::Labeled { body, .. } => body,
-            StmtKind::Expr(_)
-            | StmtKind::Import(_)
-            | StmtKind::ExportNamed(_)
-            | StmtKind::ExportStar { .. }
-            | StmtKind::ExportDefault(_)
-            | StmtKind::Return(_)
-            | StmtKind::Throw(_)
-            | StmtKind::DoWhile { .. }
-            | StmtKind::Break(_)
-            | StmtKind::Continue(_)
-            | StmtKind::Debugger
-            | StmtKind::Var(_) => return true,
-            _ => return false,
+            _ => return statement,
         };
     }
 }
 
-/// True if there's an empty line after `statement`.
-fn is_next_line_empty_after<'a>(statement: Stmt<'a>, f: &Formatter<'a>) -> bool {
-    let (source, span) = (f.source_text(), statement.span());
+/// True if Prettier's `locEnd` of `node` is before the `;` that ends it, or would end it. These are the nodes of
+/// `shouldPrintSemicolon` in `should-ignored-node-print-semicolon.js`.
+pub(crate) fn ends_before_semicolon(node: AstNodes<'_>) -> bool {
+    let statement = match (node, node.raw()) {
+        (AstNodes::PropertyDefinition(member) | AstNodes::AccessorProperty(member), _) => {
+            return !matches!(member.parent(), Node::Class(class) if is_flow_record(class));
+        }
+        (
+            AstNodes::ExportNamedDeclaration(statement)
+            | AstNodes::ExportDefaultDeclaration(statement),
+            _,
+        ) => {
+            // In Flow these are a `DeclareExportDeclaration` and an `ImportEqualsDeclaration`.
+            let is_other_node = has_flow_declare_keyword(statement)
+                || (matches!(statement.tag(), StmtTag::Fn | StmtTag::ImportEquals)
+                    && statement.file().is_flow());
+            return !is_other_node && !is_declaration_ending_with_block(statement);
+        }
+        (_, Node::Stmt(statement)) => last_nested_statement(statement),
+        _ => return false,
+    };
+    match statement.tag() {
+        StmtTag::Expr
+        | StmtTag::Import
+        | StmtTag::Return
+        | StmtTag::Throw
+        | StmtTag::DoWhile
+        | StmtTag::Break
+        | StmtTag::Continue
+        | StmtTag::Debugger => true,
+        StmtTag::ExportStar | StmtTag::Var => !has_flow_declare_keyword(statement),
+        _ => false,
+    }
+}
+
+/// True if there's an empty line after `node`, which is a statement or a class member.
+pub(crate) fn is_next_line_empty_after<'a>(
+    node: impl AsAstNodes<'a> + Spanned,
+    f: &Formatter<'a>,
+) -> bool {
+    let (source, span) = (f.source_text(), node.span());
     if is_next_line_empty(source, span.end) {
         return true;
     }
@@ -113,9 +153,7 @@ fn is_next_line_empty_after<'a>(statement: Stmt<'a>, f: &Formatter<'a>) -> bool 
     matches!(
         source.text_for(&span),
         [.., b'\n' | b'\r' | b' ' | b'\t' | b'/' | 0xA8 | 0xA9, b';']
-    ) && (ends_before_semicolon(statement)
-        // An `ExportNamedDeclaration` around a declaration.
-        || statement.is_exported()
+    ) && (ends_before_semicolon(node.as_ast_nodes())
         || empty_line_before_semicolon_is_after_any_statement(f))
         && is_next_line_empty(source, f.file().without_semicolon(span).end)
 }
@@ -223,10 +261,14 @@ fn write_semicolon_before_type_cast_comment_of<'a>(statement: Stmt<'a>, f: &mut 
     };
     let node = statement.as_ast_nodes();
     if let Some((_, rest)) = f.comments().of_node(node).leading.split_last()
-        && follows_type_cast_comment(statement.span().start, f)
-        && (!f.comments().is_ignored(node)
-            || semicolon_goes_before_ignored_statement_cast_comment(f))
-        && expression_statement_needs_semicolon(statement, expression, f)
+        && follows_type_cast_comment(statement, f)
+        && match f.comments().is_ignored(node) {
+            true => {
+                semicolon_goes_before_ignored_statement_cast_comment(f)
+                    && ignored_statement_needs_semicolon(statement, f)
+            }
+            false => expression_statement_needs_semicolon(statement, expression, f),
+        }
     {
         write!(f, [FormatLeadingComments::Comments(rest), ";"]);
     }

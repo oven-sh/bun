@@ -1,5 +1,5 @@
 //! Facts about HTML elements: `ml_parser/html_tags.ts` in `angular-html-parser`, and the tables that Prettier takes
-//! from `html-ua-styles`, `@prettier/html-tags`, `html-element-attributes` and `@prettier/html-event-attributes`.
+//! from `html-ua-styles`, `@prettier/html-tags`, `@prettier/html-attributes` and `@prettier/html-event-attributes`.
 
 use super::lexer::ContentType;
 
@@ -343,11 +343,11 @@ pub(crate) fn is_event_attribute(name: &[u8]) -> bool {
 
 /// True if `element` is a known element that has an attribute named `attribute`.
 pub(crate) fn is_attribute_of_element(element: &[u8], attribute: &[u8]) -> bool {
-    attributes_of_element(element).is_some_and(|attributes| {
-        attributes.binary_search(&attribute).is_ok()
-            || attributes_of_element(b"*")
-                .is_some_and(|attributes| attributes.binary_search(&attribute).is_ok())
-    })
+    is_html_tag(element)
+        && (GLOBAL_ATTRIBUTES.binary_search(&attribute).is_ok()
+            || element_attributes(element)
+                .binary_search(&attribute)
+                .is_ok())
 }
 
 /// `CSS_DISPLAY_TAGS`, sorted by key.
@@ -701,42 +701,46 @@ const HTML_EVENT_ATTRIBUTES: [&[u8]; 90] = [
     b"onwheel",
 ];
 
-/// `html-element-attributes`: the sorted attributes of the element `name`. `*` has the attributes of all elements.
-fn attributes_of_element(name: &[u8]) -> Option<&'static [&'static [u8]]> {
-    Some(match name {
-        b"*" => &[
-            b"accesskey",
-            b"autocapitalize",
-            b"autocorrect",
-            b"autofocus",
-            b"class",
-            b"contenteditable",
-            b"dir",
-            b"draggable",
-            b"enterkeyhint",
-            b"exportparts",
-            b"hidden",
-            b"id",
-            b"inert",
-            b"inputmode",
-            b"is",
-            b"itemid",
-            b"itemprop",
-            b"itemref",
-            b"itemscope",
-            b"itemtype",
-            b"lang",
-            b"nonce",
-            b"part",
-            b"popover",
-            b"slot",
-            b"spellcheck",
-            b"style",
-            b"tabindex",
-            b"title",
-            b"translate",
-            b"writingsuggestions",
-        ],
+/// `globalAttributes` in `@prettier/html-attributes`, sorted.
+const GLOBAL_ATTRIBUTES: [&[u8]; 33] = [
+    b"accesskey",
+    b"autocapitalize",
+    b"autocorrect",
+    b"autofocus",
+    b"class",
+    b"contenteditable",
+    b"dir",
+    b"draggable",
+    b"enterkeyhint",
+    b"exportparts",
+    b"headingoffset",
+    b"headingreset",
+    b"hidden",
+    b"id",
+    b"inert",
+    b"inputmode",
+    b"is",
+    b"itemid",
+    b"itemprop",
+    b"itemref",
+    b"itemscope",
+    b"itemtype",
+    b"lang",
+    b"nonce",
+    b"part",
+    b"popover",
+    b"slot",
+    b"spellcheck",
+    b"style",
+    b"tabindex",
+    b"title",
+    b"translate",
+    b"writingsuggestions",
+];
+
+/// `elementAttributes[name]` in `@prettier/html-attributes`, sorted.
+fn element_attributes(name: &[u8]) -> &'static [&'static [u8]] {
+    match name {
         b"a" => &[
             b"charset",
             b"coords",
@@ -783,6 +787,7 @@ fn attributes_of_element(name: &[u8]) -> Option<&'static [&'static [u8]]> {
             b"autoplay",
             b"controls",
             b"crossorigin",
+            b"loading",
             b"loop",
             b"muted",
             b"preload",
@@ -795,8 +800,12 @@ fn attributes_of_element(name: &[u8]) -> Option<&'static [&'static [u8]]> {
             b"alink",
             b"background",
             b"bgcolor",
+            b"bottommargin",
+            b"leftmargin",
             b"link",
+            b"rightmargin",
             b"text",
+            b"topmargin",
             b"vlink",
         ],
         b"br" => &[b"clear"],
@@ -820,7 +829,9 @@ fn attributes_of_element(name: &[u8]) -> Option<&'static [&'static [u8]]> {
         b"caption" | b"div" | b"h1" | b"h2" | b"h3" | b"h4" | b"h5" | b"h6" | b"legend" | b"p" => {
             &[b"align"]
         }
-        b"col" | b"colgroup" => &[b"align", b"char", b"charoff", b"span", b"valign", b"width"],
+        b"col" | b"colgroup" => &[
+            b"align", b"bgcolor", b"char", b"charoff", b"span", b"valign", b"width",
+        ],
         b"data" => &[b"value"],
         b"del" | b"ins" => &[b"cite", b"datetime"],
         b"details" => &[b"name", b"open"],
@@ -837,6 +848,7 @@ fn attributes_of_element(name: &[u8]) -> Option<&'static [&'static [u8]]> {
             b"method",
             b"name",
             b"novalidate",
+            b"rel",
             b"target",
         ],
         b"frame" => &[
@@ -851,14 +863,13 @@ fn attributes_of_element(name: &[u8]) -> Option<&'static [&'static [u8]]> {
         ],
         b"frameset" => &[b"cols", b"rows"],
         b"head" => &[b"profile"],
-        b"hr" => &[b"align", b"noshade", b"size", b"width"],
-        b"html" => &[b"manifest", b"version"],
+        b"hr" => &[b"align", b"color", b"noshade", b"size", b"width"],
+        b"html" => &[b"manifest", b"version", b"xmlns"],
         b"iframe" => &[
             b"align",
             b"allow",
             b"allowfullscreen",
             b"allowpaymentrequest",
-            b"allowusermedia",
             b"frameborder",
             b"height",
             b"loading",
@@ -877,8 +888,10 @@ fn attributes_of_element(name: &[u8]) -> Option<&'static [&'static [u8]]> {
             b"align",
             b"alt",
             b"border",
+            b"controls",
             b"crossorigin",
             b"decoding",
+            b"elementtiming",
             b"fetchpriority",
             b"height",
             b"hspace",
@@ -911,7 +924,6 @@ fn attributes_of_element(name: &[u8]) -> Option<&'static [&'static [u8]]> {
             b"formnovalidate",
             b"formtarget",
             b"height",
-            b"ismap",
             b"list",
             b"max",
             b"maxlength",
@@ -929,11 +941,10 @@ fn attributes_of_element(name: &[u8]) -> Option<&'static [&'static [u8]]> {
             b"src",
             b"step",
             b"type",
-            b"usemap",
             b"value",
             b"width",
         ],
-        b"isindex" => &[b"prompt"],
+        b"isindex" => &[b"action", b"prompt"],
         b"label" => &[b"for", b"form"],
         b"li" => &[b"type", b"value"],
         b"link" => &[
@@ -992,7 +1003,7 @@ fn attributes_of_element(name: &[u8]) -> Option<&'static [&'static [u8]]> {
         b"option" => &[b"disabled", b"label", b"selected", b"value"],
         b"output" => &[b"for", b"form", b"name"],
         b"param" => &[b"name", b"type", b"value", b"valuetype"],
-        b"pre" => &[b"width"],
+        b"pre" => &[b"width", b"wrap"],
         b"progress" => &[b"max", b"value"],
         b"script" => &[
             b"async",
@@ -1032,17 +1043,21 @@ fn attributes_of_element(name: &[u8]) -> Option<&'static [&'static [u8]]> {
             b"summary",
             b"width",
         ],
-        b"tbody" | b"tfoot" | b"thead" => &[b"align", b"char", b"charoff", b"valign"],
+        b"tbody" | b"tfoot" | b"thead" | b"tr" => {
+            &[b"align", b"bgcolor", b"char", b"charoff", b"valign"]
+        }
         b"td" | b"th" => &[
             b"abbr", b"align", b"axis", b"bgcolor", b"char", b"charoff", b"colspan", b"headers",
             b"height", b"nowrap", b"rowspan", b"scope", b"valign", b"width",
         ],
         b"template" => &[
+            b"for",
             b"shadowrootclonable",
             b"shadowrootcustomelementregistry",
             b"shadowrootdelegatesfocus",
             b"shadowrootmode",
             b"shadowrootserializable",
+            b"shadowrootslotassignment",
         ],
         b"textarea" => &[
             b"autocomplete",
@@ -1060,7 +1075,6 @@ fn attributes_of_element(name: &[u8]) -> Option<&'static [&'static [u8]]> {
             b"wrap",
         ],
         b"time" => &[b"datetime"],
-        b"tr" => &[b"align", b"bgcolor", b"char", b"charoff", b"valign"],
         b"track" => &[b"default", b"kind", b"label", b"src", b"srclang"],
         b"ul" => &[b"compact", b"type"],
         b"video" => &[
@@ -1068,6 +1082,7 @@ fn attributes_of_element(name: &[u8]) -> Option<&'static [&'static [u8]]> {
             b"controls",
             b"crossorigin",
             b"height",
+            b"loading",
             b"loop",
             b"muted",
             b"playsinline",
@@ -1076,6 +1091,6 @@ fn attributes_of_element(name: &[u8]) -> Option<&'static [&'static [u8]]> {
             b"src",
             b"width",
         ],
-        _ => return None,
-    })
+        _ => &[],
+    }
 }

@@ -736,6 +736,17 @@ impl Elements {
         self.end(Element::End);
     }
 
+    /// How many `start_indent`s haven't ended.
+    pub(crate) fn indent_level(&self) -> usize {
+        let is_indent = |start: &&u32| {
+            matches!(
+                self.list.get(**start as usize),
+                Some(Element::StartIndent(_))
+            )
+        };
+        self.open.iter().filter(is_indent).count()
+    }
+
     pub(crate) fn start_fill(&mut self) {
         self.start(Element::StartFill);
     }
@@ -1159,7 +1170,7 @@ pub(crate) struct Printer<'o> {
     pub(crate) width: usize,
     indent_style: IndentStyle,
     tab_width: usize,
-    new_line: LineEnding,
+    pub(crate) new_line: LineEnding,
     /// Printed for a line break inside a text and for a literal line. See `FormatOptions::is_in_markdown`.
     pub(crate) literal_new_line: LineEnding,
     pub(crate) out: &'o mut Vec<u8>,

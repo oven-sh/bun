@@ -7,7 +7,7 @@ use crate::js::utils::typecast::{
 };
 use crate::prelude::*;
 use crate::{format_args, write};
-use smallvec::SmallVec;
+use smallvec::{SmallVec, smallvec};
 
 /// ESTree's `BinaryExpression` or `LogicalExpression`. Not `a, b`.
 #[derive(Debug, Clone, Copy)]
@@ -72,16 +72,51 @@ impl<'a> BinaryLikeExpression<'a> {
         }
     }
 
-    /// Prettier's `shouldInlineLogicalExpression`: `a && { b }`, `a || [b]`, `a && <b />`.
-    pub(crate) fn should_inline_logical_expression(&self, f: &Formatter<'a>) -> bool {
-        if !self.is_logical() {
-            return false;
-        }
+    /// The right side in the tree that decides what's inlined: the `c` of `a && (b && c)`.
+    fn last_operand(&self, f: &Formatter<'a>) -> Expr<'a> {
         let mut last = *self;
-        while let Some(right) = last.right_with_same_operator(f) {
+        while let Some(right) = last.right_with_same_operator(f)
+            && !parentheses_on_the_right_prevent_inlining(f)
+        {
             last = right;
         }
-        is_inlined_operand(last.right) && !is_cast_target_that_hides_its_kind(last.right, f)
+        last.right
+    }
+
+    /// What's printed after the operator: the `b` of `a && ((b && c) && d)`.
+    fn next_operand(&self, f: &Formatter<'a>) -> Expr<'a> {
+        let Some(mut first) = self.right_with_same_operator(f) else {
+            return self.right;
+        };
+        while let Some(left) = first.can_flatten(f) {
+            first = left;
+        }
+        first.left
+    }
+
+    /// True if what follows the operator stays on its line.
+    fn is_next_operand_inlined(&self, f: &Formatter<'a>) -> bool {
+        let next = self.next_operand(f);
+        (next == self.right || !parentheses_on_the_right_prevent_inlining(f))
+            && is_inlined_operand(next, f)
+    }
+
+    /// Prettier's `shouldInlineLogicalExpression`: `a && { b }`, `a || [b]`, `a && <b />`.
+    pub(crate) fn should_inline_logical_expression(&self, f: &Formatter<'a>) -> bool {
+        self.is_logical() && is_inlined_operand(self.last_operand(f), f)
+    }
+
+    /// Prettier's `isInlineLogicalExpression`: every operand of the chain but the first stays on its operator's line.
+    fn is_inline_logical_expression(&self, f: &Formatter<'a>) -> bool {
+        let mut links: SmallVec<[Self; 4]> = smallvec![*self];
+        while let Some(link) = links.pop() {
+            if !link.is_next_operand_inlined(f) {
+                return false;
+            }
+            links.extend(link.can_flatten(f));
+            links.extend(link.right_with_same_operator(f));
+        }
+        true
     }
 
     /// True if `parent` already indents it.
@@ -97,6 +132,7 @@ impl<'a> BinaryLikeExpression<'a> {
             },
             AstNodes::ReturnStatement(_)
             | AstNodes::ThrowStatement(_)
+            | AstNodes::YieldExpression(_)
             | AstNodes::ForStatement(_)
             | AstNodes::TemplateLiteral(_)
             | AstNodes::UnaryExpression(_) => true,
@@ -170,6 +206,11 @@ fn cast_parentheses_are_a_node(f: &Formatter<'_>) -> bool {
     !f.options().flavor.is_oxfmt()
 }
 
+/// `(⏎a +⏎b⏎)[c]` for oxfmt, `(a +⏎b)[c]` for Prettier.
+fn breaks_inside_parentheses_before_brackets(f: &Formatter<'_>) -> bool {
+    f.options().flavor.is_oxfmt()
+}
+
 impl<'a> BinaryLikeExpression<'a> {
     fn write(&self, f: &mut Formatter<'a>) {
         let parent = self.parent();
@@ -188,6 +229,9 @@ impl<'a> BinaryLikeExpression<'a> {
         // Positions where it gets parentheses: `(a + b)()`, `!(a + b)`, `(a + b).c`.
         let is_inside_parenthesis = match parent {
             AstNodes::StaticMemberExpression(_) | AstNodes::PrivateFieldExpression(_) => true,
+            AstNodes::ComputedMemberExpression(member) => {
+                breaks_inside_parentheses_before_brackets(f) && member.object() == Some(self.expr)
+            }
             // A unary expression prints the parentheses itself and indents an argument with comments.
             AstNodes::UnaryExpression(_) => !has_comments(self.expr, f),
             _ => parent.is_call_like_callee(self.expr),
@@ -216,11 +260,11 @@ impl<'a> BinaryLikeExpression<'a> {
         let should_indent_if_inlines =
             !is_in_type_cast && should_indent_if_parent_inlines(parent, f);
         let parts = split_into_left_and_right_sides(*self, ChainPosition::default(), f);
-        let flattened = parts.len() > 2 || self.right_with_same_operator(f).is_some();
 
-        if (inline_logical_expression && !flattened)
-            || (!inline_logical_expression && should_indent_if_inlines)
-        {
+        if match inline_logical_expression {
+            true => self.is_inline_logical_expression(f),
+            false => should_indent_if_inlines,
+        } {
             return write!(
                 f,
                 group(&format_with(|f| {
@@ -327,10 +371,6 @@ fn format_flattened_logical_expression<'a>(
     position: ChainPosition,
     f: &mut Formatter<'a>,
 ) {
-    // `a && ((b && ((c && ..) && d)) && e)`: this bypasses `Expr`'s `Format` impl, which does the stack check.
-    if !f.context_mut().has_stack_left() {
-        return;
-    }
     let parts = split_into_left_and_right_sides(binary, position, f);
     f.join().entries(parts.iter());
 }
@@ -350,6 +390,11 @@ fn write_leading_comments_of_nested<'a>(
         write!(f, leading_comments(left.expr.as_ast_nodes()));
         current = left;
     }
+}
+
+/// `(/* comment */⏎a + b) + c`: for oxfmt the line only breaks after the comment if `a` doesn't fit behind it.
+fn comments_of_nested_lead_first_operand(f: &Formatter<'_>) -> bool {
+    f.options().flavor.is_oxfmt()
 }
 
 /// Prettier's `hasComment(node.left, CommentCheckFlags.Trailing | CommentCheckFlags.Line)`.
@@ -374,10 +419,19 @@ impl<'a> Format<'a> for BinaryLeftOrRightSide<'a> {
                 chain,
                 is_chain_nested,
             } => {
-                if !f.is_quiet() {
-                    write_leading_comments_of_nested(chain, is_chain_nested, f);
+                let comments = format_with(|f| {
+                    if !f.is_quiet() {
+                        write_leading_comments_of_nested(chain, is_chain_nested, f);
+                    }
+                });
+                // In the rebalanced tree it's a right side.
+                if is_chain_nested {
+                    return write!(f, [comments, parent.left]);
                 }
-                return write!(f, group(&parent.left));
+                return match comments_of_nested_lead_first_operand(f) {
+                    true => write!(f, group(&format_args!(comments, parent.left))),
+                    false => write!(f, [comments, group(&parent.left)]),
+                };
             }
             Self::Right {
                 parent,
@@ -393,27 +447,21 @@ impl<'a> Format<'a> for BinaryLeftOrRightSide<'a> {
 
         // `a && (b && c)` is written like `a && b && c`, in one group. Prettier rebalances the
         // tree for that after parsing.
-        while let Some(operator) = logical_operator
-            && let Some(right_logical) = binary_like_expression.right_with_same_operator(f)
-        {
+        while let Some(right_logical) = binary_like_expression.right_with_same_operator(f) {
             if operands != Operands::Last {
-                let right = right_logical.left;
-                write_operator(operator, right_logical.expr, is_inlined_operand(right), f);
-                // In the rebalanced tree they lead `b`.
-                if !f.is_quiet() {
-                    write!(f, leading_comments(right_logical.expr.as_ast_nodes()));
-                }
-                match BinaryLikeExpression::new(right_logical.left)
-                    .filter(|left| left.operator == operator && !is_cast_target(left.expr, f))
-                {
-                    Some(left_logical_child) => {
-                        let position = ChainPosition {
-                            inside_condition: inside_parenthesis,
-                            is_nested: true,
-                        };
-                        format_flattened_logical_expression(left_logical_child, position, f);
+                let position = ChainPosition {
+                    inside_condition: inside_parenthesis,
+                    is_nested: true,
+                };
+                // The last part is written below, or in the next round.
+                let parts = split_into_left_and_right_sides(right_logical, position, f);
+                if let [next, between @ .., _] = &parts[..] {
+                    write_operator_and_operand(binary_like_expression, next, f);
+                    // `a && ((b && ((c && ..) && d)) && e)`: this bypasses `Expr`'s `Format` impl, which does the stack
+                    // check.
+                    if f.context_mut().has_stack_left() {
+                        f.join().entries(between.iter());
                     }
-                    None => right_logical.left.fmt(f),
                 }
             }
             binary_like_expression = right_logical;
@@ -428,13 +476,7 @@ impl<'a> Format<'a> for BinaryLeftOrRightSide<'a> {
             if is_angular_pipe(binary_like_expression.operator, f) {
                 return write_name_and_arguments_of_angular_pipe(right, f);
             }
-            let is_inlined = binary_like_expression.should_inline_logical_expression(f)
-                || would_end_type_arguments(binary_like_expression, f);
-            write_operator(binary_like_expression.operator, right, is_inlined, f);
-            match is_inlined && operand_has_leading_own_line_comment(right, f) {
-                true => write!(f, soft_line_indent_or_space(&right)),
-                false => write!(f, right),
-            }
+            write_operator_and_operand(binary_like_expression, &right, f);
             // `a && (b && c /* comment */)`: in the rebalanced tree the comment trails `c`.
             let mut in_parentheses = binary_like_expression.expr;
             while !f.is_quiet() && in_parentheses != outermost.expr {
@@ -493,9 +535,14 @@ fn is_before_vue_filter(operator: BinOp, f: &Formatter<'_>) -> bool {
     operator == BinOp::BitOr && f.context().is_vue_filter_sequence.get()
 }
 
-/// Prettier rebalances the trees from its JavaScript parsers, but not the tree from its Angular parser.
+/// oxfmt doesn't rebalance the tree of an Angular expression.
 fn skips_logical_rebalancing(f: &Formatter<'_>) -> bool {
-    f.options().in_html.root.is_angular()
+    f.options().in_html.root.is_angular() && f.options().html_flavor.is_oxfmt()
+}
+
+/// `a && ([b] && [c])`: oxfmt drops the parentheses too, but sees a logical expression after the first `&&`.
+fn parentheses_on_the_right_prevent_inlining(f: &Formatter<'_>) -> bool {
+    f.options().flavor.is_oxfmt()
 }
 
 /// True if an expression with `operator` is Prettier's `NGPipeExpression`. Angular has no bitwise operators:
@@ -541,16 +588,6 @@ fn write_name_and_arguments_of_angular_pipe<'a>(right: Expr<'a>, f: &mut Formatt
     write!(f, group(&indent(&arguments)));
 }
 
-/// To TypeScript, `a < b >` at the end of a line is `a` with a type argument, and the next line another statement.
-/// Prettier breaks the line there.
-fn would_end_type_arguments<'a>(binary: BinaryLikeExpression<'a>, f: &Formatter<'a>) -> bool {
-    binary.operator == BinOp::Gt
-        && binary.left.binary_op() == Some(BinOp::Lt)
-        && !f.file().is_javascript()
-        && !f.file().is_flow()
-        && f.options().experimental_operator_position.is_end()
-}
-
 /// Returns the leading comments of the operand that `right` starts with. `right` is what follows `operator` in the
 /// tree.
 ///
@@ -579,22 +616,46 @@ fn leading_comments_of_operand<'a>(
 }
 
 /// Prettier's `hasLeadingOwnLineComment(options.originalText, rightNodeToCheckComments)`.
-fn operand_has_leading_own_line_comment<'a>(right: Expr<'a>, f: &Formatter<'a>) -> bool {
+fn operand_has_leading_own_line_comment<'a>(
+    binary: BinaryLikeExpression<'a>,
+    f: &Formatter<'a>,
+) -> bool {
     if f.is_quiet() {
         return false;
     }
-    if right.tag() == ExprTag::Jsx {
-        return has_leading_own_line_comment(right, f);
+    let mut comments = leading_comments_of_operand(binary.operator, binary.right, f);
+    let next = binary.next_operand(f);
+    // An element wraps its own comments in parentheses. In the rebalanced tree what trails `b` trails `a && b`.
+    if next.tag() == ExprTag::Jsx
+        && let Some(own) = comments.pop()
+        && (next == binary.right || !own.is_empty())
+        && has_leading_own_line_comment(next, f)
+    {
+        return true;
     }
-    (comments_of_expression(right, f).leading.iter()).any(|comment| comment.has_newline_after())
+    (comments.into_iter().flatten()).any(|comment| comment.has_newline_after())
 }
 
-/// Writes `operator` and the whitespace and comments around it. `right` is what follows it in the tree. `is_inlined`
-/// means the operand after it stays on the operator's line.
-fn write_operator<'a>(operator: BinOp, right: Expr<'a>, is_inlined: bool, f: &mut Formatter<'a>) {
-    if is_inlined {
-        return write!(f, [operator_after_space(operator), space()]);
+/// `operand` writes the [`BinaryLikeExpression::next_operand`].
+fn write_operator_and_operand<'a>(
+    binary: BinaryLikeExpression<'a>,
+    operand: &impl Format<'a>,
+    f: &mut Formatter<'a>,
+) {
+    if !(binary.is_logical() && binary.is_next_operand_inlined(f)) {
+        write_operator(binary, f);
+        return write!(f, operand);
     }
+    write!(f, [operator_after_space(binary.operator), space()]);
+    match operand_has_leading_own_line_comment(binary, f) {
+        true => write!(f, soft_line_indent_or_space(operand)),
+        false => write!(f, operand),
+    }
+}
+
+/// Writes the operator and the whitespace and comments around it.
+fn write_operator<'a>(binary: BinaryLikeExpression<'a>, f: &mut Formatter<'a>) {
+    let (operator, right) = (binary.operator, binary.right);
     let is_operator_at_end = f.options().experimental_operator_position.is_end();
     let is_before_vue_filter = is_before_vue_filter(operator, f);
     // At the end of the line, the operator is written the same with and without comments.
@@ -603,7 +664,7 @@ fn write_operator<'a>(operator: BinOp, right: Expr<'a>, is_inlined: bool, f: &mu
         false => leading_comments_of_operand(operator, right, f),
     };
     let has_leading_own_line_comment = match right.tag() == ExprTag::Jsx {
-        true => operand_has_leading_own_line_comment(right, f),
+        true => operand_has_leading_own_line_comment(binary, f),
         false => {
             (leading_comments.iter().copied().flatten()).any(|comment| comment.has_newline_after())
         }
@@ -673,8 +734,8 @@ fn operator_after_space(operator: BinOp) -> &'static str {
 }
 
 /// True if `right`, the right side of a logical expression, stays on the operator's line.
-fn is_inlined_operand(right: Expr<'_>) -> bool {
-    match right.tag() {
+fn is_inlined_operand<'a>(right: Expr<'a>, f: &Formatter<'a>) -> bool {
+    let is_inlined = match right.tag() {
         ExprTag::Object | ExprTag::Array => match right.kind() {
             ExprKind::Object(props) => !props.is_empty(),
             ExprKind::Array(elements) => !elements.is_empty(),
@@ -682,7 +743,8 @@ fn is_inlined_operand(right: Expr<'_>) -> bool {
         },
         ExprTag::Jsx => true,
         _ => false,
-    }
+    };
+    is_inlined && !is_cast_target_that_hides_its_kind(right, f)
 }
 
 /// True if `e` is printed as a single text on one line.
@@ -699,22 +761,12 @@ fn prints_as_single_text(e: Expr<'_>) -> bool {
 }
 
 impl<'a> BinaryLeftOrRightSide<'a> {
-    /// Returns the operand that's written last.
-    fn last_operand(&self, f: &Formatter<'a>) -> Expr<'a> {
-        match *self {
-            BinaryLeftOrRightSide::Left { parent, .. } => parent.left,
-            BinaryLeftOrRightSide::Right { parent, .. } => {
-                let mut last = parent;
-                while let Some(right) = last.right_with_same_operator(f) {
-                    last = right;
-                }
-                last.right
-            }
-        }
-    }
-
     fn is_jsx(&self, f: &Formatter<'a>) -> bool {
-        matches!(self.last_operand(f).kind(), ExprKind::Jsx(_))
+        let last = match *self {
+            BinaryLeftOrRightSide::Left { parent, .. } => parent.left,
+            BinaryLeftOrRightSide::Right { parent, .. } => parent.last_operand(f),
+        };
+        last.tag() == ExprTag::Jsx
     }
 
     fn with_operands(&self, operands: Operands) -> Option<Self> {
@@ -828,6 +880,7 @@ pub(crate) fn should_flatten(parent_operator: BinOp, operator: BinOp) -> bool {
                 && !operator.is_remainder()
                 && parent_operator == operator
         }
-        _ => true,
+        // `(a < b) > c`
+        _ => !(parent_operator == BinOp::Gt && operator == BinOp::Lt),
     }
 }

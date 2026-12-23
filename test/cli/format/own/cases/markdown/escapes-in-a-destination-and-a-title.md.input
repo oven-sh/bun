@@ -1,0 +1,3 @@
+[a](b\&foo;c "d\&foo;") [a](b<c>d&amp;amp;e) [a](b "c\"d'e(")
+
+[a](&;&aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;&aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;)

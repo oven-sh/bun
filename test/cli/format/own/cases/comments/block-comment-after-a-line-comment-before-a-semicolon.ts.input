@@ -1,0 +1,15 @@
+class A {
+  [b: string]: C
+  // 1
+  /* 2 */;
+  d;
+  [e: string]: C // 1
+  /* 2 */;
+}
+export declare function e() /* 1 */
+;
+declare function f(g) /* 1 */
+;
+declare function h(): void
+// 1
+/* 2 */;

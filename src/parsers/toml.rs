@@ -410,14 +410,8 @@ impl TOML {
         Err(tokenizer.scanner.error)
     }
 
-    pub fn parse<'a>(
-        source: &'a Source<'a>,
-        log: &Log,
-        bump: &'a Bump,
-        redact_logs: bool,
-    ) -> crate::Result<Expr> {
-        source.check_parseable_len(log, "TOML document")?;
-        let mut parser = Parser {
+    fn parser<'a>(source: &'a Source<'a>, bump: &'a Bump, redact_logs: bool) -> Parser<'a> {
+        Parser {
             scanner: Scanner {
                 src: source.contents.as_ref(),
                 pos: 0,
@@ -431,7 +425,29 @@ impl TOML {
             meta: HashMap::default(),
             key_index: HashMap::default(),
             block: 0,
-        };
+        }
+    }
+
+    /// `Err`: what is wrong, and at which byte.
+    pub fn parse_without_log<'a>(
+        source: &'a Source<'a>,
+        bump: &'a Bump,
+    ) -> Result<Expr, (SyntaxError, usize)> {
+        if source.contents.len() > Source::MAX_PARSEABLE_LEN {
+            return Err((SyntaxError::TooLarge, 0));
+        }
+        let mut parser = Self::parser(source, bump, false);
+        parser.parse_root().map_err(|_| parser.scanner.error)
+    }
+
+    pub fn parse<'a>(
+        source: &'a Source<'a>,
+        log: &Log,
+        bump: &'a Bump,
+        redact_logs: bool,
+    ) -> crate::Result<Expr> {
+        source.check_parseable_len(log, "TOML document")?;
+        let mut parser = Self::parser(source, bump, redact_logs);
         match parser.parse_root() {
             Ok(root) => Ok(root),
             Err(PErr::Syntax) => {

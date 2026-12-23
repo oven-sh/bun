@@ -6,11 +6,11 @@ use crate::options::Json;
 use crate::utils::text::{number_to_string, string_from_code_points};
 use bun_ast::E::JsonValue;
 use bun_ast::expr::Data;
-use bun_ast::{ASTMemoryAllocator, Expr, Log, Source};
+use bun_ast::{ASTMemoryAllocator, Expr, Location, Log, Range, Source, usize2loc};
 use bun_core::strings;
 use bun_parsers::json::ParsedJson;
-use bun_parsers::json5::JSON5Parser;
-use bun_parsers::toml::TOML;
+use bun_parsers::json5::{self, JSON5Parser};
+use bun_parsers::toml::{self, TOML};
 use bun_parsers::yaml::{CyclicAliases, YAML};
 use std::borrow::Cow;
 
@@ -199,33 +199,45 @@ pub fn parse_as(notation: Notation, text: &[u8]) -> Result<Json, ParseError> {
         .ok_or(ParseError::TooDeep)
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Debug)]
 pub enum ParseError {
     Syntax(SyntaxError),
     TooDeep,
 }
 
 impl ParseError {
-    pub fn message(&self) -> &[u8] {
+    pub fn message(&self) -> Vec<u8> {
         match self {
             ParseError::Syntax(error) => error.message(),
-            ParseError::TooDeep => b"This file is nested too deeply",
+            ParseError::TooDeep => b"This file is nested too deeply".to_vec(),
         }
     }
 }
 
 /// A syntax error and its position. Lines and columns start at 1.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Debug)]
 pub struct SyntaxError {
-    /// The first entry in the parser's log.
-    logged: Option<Box<[u8]>>,
+    reason: Reason,
     pub line: i32,
     pub column: i32,
 }
 
+#[derive(Clone, Debug)]
+enum Reason {
+    Json5(json5::Error),
+    Toml(toml::SyntaxError),
+    /// The first entry in the parser's log.
+    Yaml(Option<Box<[u8]>>),
+}
+
 impl SyntaxError {
-    pub fn message(&self) -> &[u8] {
-        self.logged.as_deref().unwrap_or(b"Syntax error")
+    pub fn message(&self) -> Vec<u8> {
+        let text = match &self.reason {
+            Reason::Json5(error) => error.describe().map(|it| it.1),
+            Reason::Toml(error) => return error.to_string().into_bytes(),
+            Reason::Yaml(logged) => logged.as_deref(),
+        };
+        text.unwrap_or(b"Syntax error").to_vec()
     }
 }
 
@@ -241,21 +253,32 @@ pub fn with_parsed<T>(
     let _scope = allocator.enter();
     let text = bun_core::strings::without_utf8_bom(text);
     let source = Source::init_path_string(b"".as_slice(), text);
-    let mut log = Log::init();
+    let fail = |reason, at| {
+        let loc = usize2loc(at);
+        let location = Location::init_or_null(Some(&source), Range { loc, len: 0 });
+        let (line, column) = location.map_or((1, 1), |it| (it.line, it.column));
+        SyntaxError {
+            reason,
+            line,
+            column,
+        }
+    };
     let root = match notation {
-        Notation::Json5 => JSON5Parser::parse(&source, &log, &arena).ok(),
-        Notation::Toml => TOML::parse(&source, &log, &arena, false).ok(),
-        Notation::Yaml => YAML::parse(&source, &log, &arena, CyclicAliases::Reject).ok(),
-    };
-    let Some(root) = root else {
-        let first = log.msgs.get_mut().first().map(|it| &it.data);
-        let error_location = first.and_then(|it| it.location.as_ref());
-        return Err(SyntaxError {
-            logged: first.map(|it| it.text[..].into()),
-            line: error_location.map_or(1, |it| it.line),
-            column: error_location.map_or(1, |it| it.column),
-        });
-    };
+        Notation::Json5 => JSON5Parser::parse_without_log(&source, &arena)
+            .map_err(|it| fail(Reason::Json5(it), it.describe().map_or(0, |it| it.0))),
+        Notation::Toml => {
+            TOML::parse_without_log(&source, &arena).map_err(|(it, at)| fail(Reason::Toml(it), at))
+        }
+        Notation::Yaml => {
+            let mut log = Log::init();
+            YAML::parse(&source, &log, &arena, CyclicAliases::Reject).map_err(|_| {
+                let first = log.msgs.get_mut().first().map(|it| &it.data);
+                let location = first.and_then(|it| it.location.as_ref());
+                let logged = first.map(|it| it.text[..].into());
+                fail(Reason::Yaml(logged), location.map_or(0, |it| it.offset))
+            })
+        }
+    }?;
     Ok(read(&root))
 }
 

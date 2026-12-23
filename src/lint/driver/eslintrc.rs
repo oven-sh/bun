@@ -60,7 +60,7 @@ impl Unreadable {
             Unreadable::Sys(error) => &fs::describe(error),
             Unreadable::NotLoaded => NOT_LOADED,
             Unreadable::InvalidJson => b"Invalid JSON.",
-            Unreadable::InvalidYaml(error) => error.message(),
+            Unreadable::InvalidYaml(error) => &error.message(),
             Unreadable::DuplicatedKey(key) => &js_yaml_message(key),
             Unreadable::LacksField => b"package.json file doesn't have 'eslintConfig' field.",
         };

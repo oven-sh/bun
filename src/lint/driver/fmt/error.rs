@@ -237,7 +237,7 @@ impl Error {
 impl Unloadable {
     fn message(&self, path: &[u8]) -> Vec<u8> {
         match self {
-            Unloadable::Syntax(why) => why.message().to_vec(),
+            Unloadable::Syntax(why) => why.message(),
             Unloadable::RepeatedKey(key) => yaml_message(key),
             Unloadable::NotAnObject(json) => {
                 let kind: &[u8] = match json {

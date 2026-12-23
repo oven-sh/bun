@@ -49,6 +49,16 @@ const CASES = {
     for (let n = 0; n < 200 * rounds; n++)
       note(/([ab]*)a([ab]{15})c/.exec(some(60, () => pick("ab")).join("") + pick("cd")));
   },
+  // Backtracking is slow at the lines, but only looks at the end of the file.
+  mixed(rounds) {
+    const pattern = /(\w{1,8})(\w{0,8})(\w{0,8})\.(png|jpe?g)$/;
+    const lines = some(100, () => some(8, () => word()).join("/") + pick([".png", ".gif"]));
+    const file = (lines.join(" ") + " ").repeat(4 * rounds) + "a.jpg";
+    for (let n = -rounds; n < rounds; n++) {
+      for (const line of lines) note(pattern.test(line));
+      if (n >= 0) note(pattern.exec(file));
+    }
+  },
   // A search forgets where such a match has started.
   long(rounds) {
     for (let n = 0; n < 10 * rounds; n++) {

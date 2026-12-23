@@ -328,7 +328,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(str_map_case, writes) X(str_is_well_formed, writes) X(str_utf8_size, writes) X(str_is_plain, writes) X(str_unescape_uri, writes) X(path_tidied, writes) X(path_between, writes) X(symbol_hide, writes) \
   X(str_append, writes) X(str_extend, writes) X(str_extend_all, writes) X(str_rehash, writes) X(str_case, writes) X(str_integer, writes) X(str_float, writes) \
   X(num_fixed, writes) X(num_exponential, writes) X(text_begin, writes) X(text_reset, writes) X(text_copy, writes) X(text_end, writes) \
-  X(text_quote, writes) X(vector_grow, writes) X(match_again, writes) X(re_search, writes) X(re_require, writes) X(re_hand_over, writes) X(array_pad, writes) X(other_to_number, writes) X(to_string, writes) \
+  X(text_quote, writes) X(vector_grow, writes) X(match_again, writes) X(re_search, writes) X(re_interpret, writes) X(re_require, writes) X(re_hand_over, writes) X(array_pad, writes) X(other_to_number, writes) X(to_string, writes) \
   X(add_slow, writes) X(loose_equals, writes) X(hash_value, writes) X(str_secret_hash, writes) X(key_slice, writes) X(name_index, writes) X(table_get_slow, writes) \
   X(table_put, writes) X(table_delete, writes) X(reflect_get, writes) X(reflect_get_at, writes) X(reflect_has_at, writes) X(reflect_set_at, writes) \
   X(reflect_has, writes) X(reflect_set, writes) X(reflect_delete, writes) X(reflect_copy, writes) X(reflect_keys, writes) \

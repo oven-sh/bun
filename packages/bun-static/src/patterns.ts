@@ -154,7 +154,7 @@ const WORD = [48, 57, 65, 90, 95, 95, 97, 122];
 const SHORT_RUN = 6;
 /** A loop of alternatives is often left after a few rounds, which take less time than a call. */
 const FEW_ROUNDS = 16;
-/** Before Yarr takes over, a search may go 2^8 rounds for each character, each instruction and 512 more. As `re_search`. */
+/** Before Yarr takes over, a search may go 2^8 rounds for each character, each instruction and 512 more. As `re_interpret`. */
 const [BUDGET_SHIFT, BUDGET_BASE] = [8, 512];
 /** Yarr is asked what a match needs much earlier in a long text: after 2^4 rounds for each character, and half of the rest. */
 const EARLY_SHIFT = 4;

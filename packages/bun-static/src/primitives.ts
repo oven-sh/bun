@@ -478,8 +478,16 @@ export const IN_LINE: Record<string, (...args: Node[]) => Node> = {
         const text = place("i64", RUNTIME.GATES, 1 << RUNTIME.GATE_BITS, "gates");
         return once(add(low(load(gate)), 1), count =>
           choose(
-            likely(and(ne(entry, 0), ne(count, RUNTIME.DETOUR))),
-            seq(plainStore(gate, count), plainStore(text, s), node("CCall", "i", [entry, s, ...rest], "writes")),
+            likely(ne(count, RUNTIME.DETOUR)),
+            seq(
+              plainStore(gate, count),
+              plainStore(text, s),
+              choose(
+                ne(entry, 0),
+                node("CCall", "i", [entry, s, ...rest], "writes"),
+                native("re_interpret", code, s, ...rest),
+              ),
+            ),
             native("re_search", code, s, ...rest),
           ),
         );

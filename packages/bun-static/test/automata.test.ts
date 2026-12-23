@@ -13,11 +13,11 @@ const MODES = {
 };
 const TIMEOUT = 600_000;
 
-/** Passes on a function that compares a run with Bun's, and returns how many automata and clues it has made. */
+/** Passes on a function that compares a run with Bun's, and returns its statistics. */
 async function withProgram(
   name: string,
   flags: string[],
-  use: (compare: (...args: string[]) => Promise<{ automata: number; clues: number }>) => Promise<void>,
+  use: (compare: (...args: string[]) => Promise<Record<string, number>>) => Promise<void>,
 ) {
   using directory = scratch();
   const [source, exe] = [join(import.meta.dir, "automata", name), directory.file("exe")];
@@ -30,8 +30,9 @@ async function withProgram(
     ]);
     expect(expected).toMatchObject({ errors: "", code: 0 });
     expect(actual).toMatchObject({ out: expected.out, code: 0 });
-    const [, automata = 0, clues = 0] = /^automata: (\d+)\nclues: (\d+)$/m.exec(actual.errors) ?? [];
-    return { automata: +automata, clues: +clues };
+    const [, automata = 0, clues = 0, shortened = 0] =
+      /^automata: (\d+)\nclues: (\d+)\nshortened: (\d+)$/m.exec(actual.errors) ?? [];
+    return { automata: +automata, clues: +clues, shortened: +shortened };
   });
 }
 
@@ -54,6 +55,9 @@ describe.skipIf(!hasTier).concurrent.each(Object.entries(MODES))("%s", (_, flags
         const rounds = check.length ? "4" : "150";
         expect((await compare("ambiguous", rounds)).automata).toBeGreaterThan(0);
         expect((await compare("rules", rounds)).clues).toBeGreaterThan(0);
+        // The automaton leaves the file to backtracking. With --check, there are no races.
+        const { shortened } = await compare("mixed", rounds);
+        if (!check.length) expect(shortened).toBeGreaterThan(0);
         for (const name of ["passing", "crowded", "states", "long"]) await compare(name, rounds);
       }),
     TIMEOUT,
@@ -64,7 +68,8 @@ test.skipIf(!hasTier).concurrent.each(["automata", "inference,automata"])(
   "--without %s",
   names =>
     withProgram("busy.js", ["--without", names], async compare => {
-      for (const name of ["ambiguous", "rules"]) expect(await compare(name, "50")).toEqual({ automata: 0, clues: 0 });
+      for (const name of ["ambiguous", "rules"])
+        expect(await compare(name, "50")).toEqual({ automata: 0, clues: 0, shortened: 0 });
     }),
   TIMEOUT,
 );

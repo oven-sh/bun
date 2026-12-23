@@ -51,13 +51,15 @@ static struct {
   // The aid that has noted the text, and the searches that this has spared.
   u32 noter, spared;
   // For BUN_STATIC_STATS.
-  u32 automata_made, clues_found;
+  u32 automata_made, clues_found, shortened;
+  u32 chance;
 } racing;
+INLINE u64 chance_below(u64 end) { return (racing.chance += 0x9e3779b9) * end >> 32; }
 INLINE u64 gate_of(R pattern) { return pattern * GATE_FACTOR >> (32 - GATE_BITS); }
 INLINE B takes_detour(P code, P s) { return UNLIKELY(++pattern_gates->counts[gate_of(P_R(code))] == DETOUR) || STRESSING || (pattern_gates->text = s, false); }
 // In nanoseconds: the least that a search takes with an automaton and with clues, what each has to be worth, and what it takes to get to them.
 constexpr i64 LEAST_SEARCH = 32, LEAST_TEST = 8, COST_OF_AUTOMATON = 200000, COST_OF_CLUES = 16000, COST_OF_DETOUR = 5;
-constexpr u32 FIRST_RACES = 32, ROUND_OF_RACES = 16, SEARCHES_PER_SAMPLE = 64, MAX_PAUSE = 6;
+constexpr u32 FIRST_RACES = 32, ROUND_OF_RACES = 16, SEARCHES_PER_SAMPLE = 64, MAX_PAUSE = 6, CHARACTERS_PER_ROUND = 256 << 10;
 
 // Tells a pattern from the others that have had its address. Instructions have it in place of the bound of their first set, which is 1 until they are watched.
 INLINE u32 serial_of(P code) {
@@ -123,7 +125,7 @@ RARE u32 add_aid(P code, i64 credit) {
 }
 static void report_pattern_aids(void) {
   if (const char* wanted = racing.aid_count ? getenv(names.statistics) : nullptr; wanted && !strcmp(wanted, "patterns"))
-    fprintf(stderr, "automata: %u\nclues: %u\n", racing.automata_made, racing.clues_found);
+    fprintf(stderr, "automata: %u\nclues: %u\nshortened: %u\n", racing.automata_made, racing.clues_found, racing.shortened);
 }
 
 // All of these take the address of the pattern's matcher, or 0 if it may have none.
@@ -151,6 +153,8 @@ RARE i64 re_confirm(P code, P s, i64 from, i64 sticky, u32 matcher, i64 other) {
   if (differs && (at >= 0 || time < 1000000)) die("a search differs from backtracking");
   return at;
 }
+// In characters. Races that take long are seldom.
+INLINE i64 pause_of_races(Automaton& a) { return 16 * a.plain_time + 64 * a.far_time; }
 OUTLINE i64 re_race(P code, P s, i64 from, i64 sticky, u32 matcher, PatternAid& aid) {
   Automaton& a = *at_address<Automaton>(aid.automaton);
   // The later ones come in rounds, which begin by getting the backtracking into the caches again.
@@ -169,11 +173,27 @@ OUTLINE i64 re_race(P code, P s, i64 from, i64 sticky, u32 matcher, PatternAid& 
   // Long searches tell sooner.
   if (is_trial && a.races >= 6 && a.own_time > COST_OF_AUTOMATON / 8) a.races = FIRST_RACES;
   if (a.races % (is_trial ? FIRST_RACES : ROUND_OF_RACES) && a.own_time < a.plain_time + COST_OF_AUTOMATON) return at;
-  a.until_race = (256 << 10) + 16 * a.plain_time;
+  a.until_race = CHARACTERS_PER_ROUND / 2 + chance_below(CHARACTERS_PER_ROUND) + pause_of_races(a), a.far_time = 0;
   // At first it has to win clearly, and to make up for the detour.
   if (a.own_time + (is_trial ? a.own_time / 4 + 16 * COST_OF_DETOUR : 0) <= a.plain_time) return at;
   watch_of(aid.pattern, aid.serial).automaton.losses++;
   return aid.clues.count ? drop_automaton(aid) : drop_aid(aid), at;
+}
+// A few long searches may take most of the time, and the rounds would hardly ever meet them. So the search that has made a round due runs a race of its own,
+// if it has read far. That picks them by their length, and one stands for all since the last round. Once those lose, the automaton keeps to the short ones.
+OUTLINE i64 re_race_far(P code, P s, i64 from, i64 sticky, u32 matcher, Automaton& a, i64 characters) {
+  i64 at;
+  auto time_automaton = [&] { return time_of_search([&] { at = re_by_automaton(code, s, from, sticky, matcher, a); }); };
+  auto time_plain = [&] { return time_of_search([&] { at = re_backtrack(code, s, from, sticky, matcher); }); };
+  i64 plain = time_plain(), own = time_automaton();
+  // Cold caches or an interruption would count many times over.
+  if (own > plain && characters < CHARACTERS_PER_ROUND) own = i64_min(own, time_automaton());
+  if (plain < COST_OF_AUTOMATON) plain = i64_min(plain, time_plain());
+  a.far_time = plain + own;
+  f64 count = i64_max((CHARACTERS_PER_ROUND + pause_of_races(a)) / characters, 1), most = 8 * COST_OF_AUTOMATON;
+  a.far_gain = std::clamp(a.far_gain + count * (plain - own), -most, most);
+  if (a.far_gain == -most) a.reach = a.SHORT_REACH, a.far_time = 0, racing.shortened++;
+  return at;
 }
 // A guess.
 static B seems_anchored(P code) {
@@ -215,15 +235,17 @@ OUTLINE i64 re_without_clues(P code, P s, i64 from, i64 sticky, u32 matcher, Pat
   // Even if the serials have come around, each register of a match is filled in.
   if (aid && aid->automaton && LIKELY(at_address<Automaton>(aid->automaton)->groups == UNTYPED(u32, DATA(code)))) {
     Automaton& a = *at_address<Automaton>(aid->automaton);
+    if (STRESSING) a.reach = chance_below(5) ? a.FULL_REACH : mix(racing.chance) % 40;
     if (STRESSING) return a.credit += 1000, re_confirm(code, s, from, sticky, matcher, re_by_automaton(code, s, from, sticky, matcher, a));
     // It may spend a quarter of what backtracking would.
     a.credit += a.plain_time / 64;
-    return UNLIKELY((a.until_race -= 16) < 0) ? re_race(code, s, from, sticky, matcher, *aid) : re_by_automaton(code, s, from, sticky, matcher, a);
+    if (UNLIKELY((a.until_race -= 16) < 0)) return re_race(code, s, from, sticky, matcher, *aid);
+    i64 before = a.until_race, at = re_by_automaton(code, s, from, sticky, matcher, a), characters = before - a.until_race;
+    return UNLIKELY(a.until_race < 0) && characters > a.SHORT_REACH && a.reach == a.FULL_REACH ? re_race_far(code, s, from, sticky, matcher, a, characters) : at;
   }
   // A gate only counts to 256, and not at all while it stays open. A fixed step might always pick the same of several rules.
-  static u32 chance;
   u32 gate = gate_of(P_R(code)), counted = pattern_gates->first_aids[gate] ? 1 : 256;
-  B is_sampled = STRESSING || u64(chance += 0x9e3779b9) * SEARCHES_PER_SAMPLE << pattern_gates->pauses[gate] >> 32 < counted;
+  B is_sampled = STRESSING || chance_below(SEARCHES_PER_SAMPLE << pattern_gates->pauses[gate]) < counted;
   return is_sampled ? re_sample(code, s, from, sticky, matcher, is_same_text) : re_backtrack(code, s, from, sticky, matcher);
 }
 // The text has been noted.

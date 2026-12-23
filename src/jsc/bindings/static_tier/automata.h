@@ -47,6 +47,9 @@ struct Automaton {
   B is_unicode, is_anchored;
   // It goes down by the characters that are read.
   i64 until_race;
+  // A search that has read so many is left to backtracking.
+  i64 reach;
+  static constexpr i64 SHORT_REACH = 256, FULL_REACH = 1l << 40;
   // The first states of a search and of a sticky one, by the letter in front.
   Address starts[2];
   // The sieve is used while this is positive. It goes by how far that gets.
@@ -67,6 +70,8 @@ struct Automaton {
   u64 size;
   // In nanoseconds: what it may still spend on new moves, and what a search has lately taken with it and without it.
   i64 credit, own_time, plain_time;
+  // What it has lately saved in the searches beyond SHORT_REACH, and what the race of one has taken since the last round.
+  i64 far_gain, far_time;
 
   // Memory is charged as time.
   static constexpr i64 COST_OF_BYTE = 8, COST_OF_MOVE = 100, COST_OF_STEP = 3;
@@ -98,7 +103,7 @@ struct Automaton {
     a->cuts = (u32*)std::ranges::transform(g.sets, g.sets + g.set_count, a->sets, &PatternGraph::Set::letters).out;
     std::copy_n(g.letters + 256, cut_count, a->wide_letters = (u8*)std::copy_n(g.cuts + 256, cut_count, a->cuts)), std::copy_n(g.letters, 256, a->letters);
     for (u32 letter = 0; letter < g.letter_count; letter++) a->contexts[letter] = g.context_of(letter);
-    a->is_anchored = !g.fill_sieve(a->sieve), a->luck = FIRST_LUCK;
+    a->is_anchored = !g.fill_sieve(a->sieve), a->luck = FIRST_LUCK, a->reach = FULL_REACH;
     return a;
   }
   static constexpr i32 FIRST_LUCK = 48, MAX_LUCK = 256, BAD_LUCK = -512, WORTHWHILE_LEAP = 5;
@@ -320,9 +325,10 @@ INLINE i64 undecided_from(i64 at) { return -2 - at; }
 template<typename Unit> class AutomatonSearch {
   Automaton& a;
   const Unit* units;
-  i64 length;
+  // The second is where its reach ends.
+  i64 length, limit;
   // The characters that lookarounds may still read. Backtracking has better ways to deal with those that go far each time.
-  i64 patience = 4096 + 8 * length;
+  i64 patience = i64_min(4096 + 8 * length, a.reach);
 
   B splits_pair(i64 at) { return sizeof(Unit) == 2 && a.is_unicode && at > 0 && at < length && U16_IS_TRAIL(units[at]) && U16_IS_LEAD(units[at - 1]); }
   // Moves over a character, or beyond the edge.
@@ -340,15 +346,14 @@ template<typename Unit> class AutomatonSearch {
   ALWAYS_INLINE Address look(PatternStep& step, i64 at) {
     B is_backward = step.is_backward;
     Address now = a.start(step.starts, step.other, a.IN_LOOK | is_backward * a.BACKWARD, peek(at, !is_backward));
-    i64 begin = at;
-    while (now > TableMove::MATCHES) {
+    i64 left = patience;
+    for (; now > TableMove::MATCHES && left; left--) {
       i64 here = at;
       u32 letter = read(at, is_backward);
       Address next = a.moves_of(now)[letter].next;
       now = LIKELY(next > TableMove::ASKS) ? next : decide(now, letter, here).next;
     }
-    i64 cost = std::abs(at - begin);
-    return a.until_race -= cost, (patience -= cost) < 0 ? +TableMove::GIVES_UP : now;
+    return a.until_race -= patience - left, patience = left, now > TableMove::MATCHES ? +TableMove::GIVES_UP : now;
   }
   // For a move that is unknown or asks.
   [[gnu::noinline]] TableMove decide(Address now, u32 letter, i64 at) {
@@ -366,14 +371,14 @@ template<typename Unit> class AutomatonSearch {
     }
   }
 
-  // The first position at which the sieve lets a match start, or the end.
+  // The first position at which the sieve lets a match start, or the end, or the limit.
   ALWAYS_INLINE i64 sift(i64 at) {
     auto chunk_at = [&](i64 n) __attribute__((always_inline)) -> Chunk {
       if (sizeof(Unit) == 1 || LIKELY(at + SIEVE_LENGTH + 8 <= length)) return saturated(units + i64_min(n, length));
       Chunk halves[] = { CHUNK(units + i64_min(n, length)), CHUNK(units + i64_min(n + 8, length)) };
       return saturated((const Unit*)halves);
     };
-    i64 last = i64_max(at, length - a.sieve.tail);
+    i64 last = i64_max(at, i64_min(length - a.sieve.tail, limit));
 #pragma nounroll
     for (; at < last; at += 16) {
       Chunk bits = ~Chunk {};
@@ -390,7 +395,7 @@ template<typename Unit> class AutomatonSearch {
   [[gnu::noinline]] i64 skip(Address now, Address origins, i64 at) {
     Address known = at_address<Unique>(now)->loop;
     SelfLoop* loop = known ? at_address<SelfLoop>(known) : a.learn_loop(now, origins);
-    return !loop || loop->origins != origins ? at : (sizeof(Unit) == 1 ? re_skip : re_skip_wide)((P)loop->members, (P)units, at, length);
+    return !loop || loop->origins != origins || at >= limit ? at : (sizeof(Unit) == 1 ? re_skip : re_skip_wide)((P)loop->members, (P)units, at, i64_min(length, limit));
   }
 
   // A move whose origins matter.
@@ -441,13 +446,13 @@ public:
     auto note = [&] __attribute__((always_inline)) {
       trace -= origins == repeated, *trace = { origins, at }, trace += origins > TableMove::IDLE, repeated = origins | origins << 63;
     };
-    a.until_race += from;
+    a.until_race += from, limit = from + a.reach;
     if (sifts_at && at >= a.sieve.head) {
     idle:
       i64 before = std::exchange(at, sift(at));
       if (a.note_leap(at - before); a.luck < 0) sifts_at = 0;
       if (at == length && !(a.steps[a.SEARCH].first & 1 << EDGE)) return a.until_race -= at, -1;
-      trace = traces, from = at;
+      if (trace = traces, from = at; UNLIKELY(at >= limit)) return a.until_race -= at, undecided_from(from);
     }
     if (UNLIKELY(!(now = a.start(a.starts[sticky], sticky ? a.ATTEMPT : a.SEARCH, 0, peek(at, true))))) return a.until_race -= at, undecided_from(from);
     for (;;) {
@@ -480,6 +485,7 @@ public:
         if (now == TableMove::GIVES_UP) return a.until_race -= at, undecided_from(from);
         if (note(), at = behind; now <= TableMove::MATCHES) break;
       }
+      if (UNLIKELY(at >= limit)) return a.until_race -= at, undecided_from(from);
       if (i64 most = STRESSING ? 8 : MAX_TRACES; UNLIKELY(trace >= traces + most)) {
         // The first way is the oldest.
         from = a.words_of(now)[a.FIRST_WAY] == a.SEARCH ? at : i64_max(from, retrace(traces, trace, [](auto...) {}));

@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { compare, counts, type Mode } from "./batch";
 import { fuzzCaches } from "./caches";
 import { fuzzDeclarations } from "./declarations";
+import { jumping } from "./flows";
 import { guessing } from "./guesses";
 import { aliasing, arithmetic, computing } from "./numbers";
 import { nesting } from "./places";
@@ -49,6 +50,8 @@ const MODES: Mode[] = [
   { flags: [], from: "hunches" },
   { flags: ["--sealed"], profile: "fresh", from: "aliases" },
   { flags: [], from: "aliases" },
+  { flags: [], from: "flows", cases: 200 },
+  { flags: ["--sealed", "--check"], profile: "fresh", from: "flows", cases: 200 },
 ];
 const flagsFor = (seed: number, ...all: string[]) => all[seed % all.length].split(" ").filter(Boolean);
 const OTHERS: Record<string, (seed: number) => Promise<{ seed: number | string; text: string }[]>> = {
@@ -100,6 +103,7 @@ async function fuzz(seed: number) {
       aliases: aliasing,
       places: nesting,
       guesses: guessing,
+      flows: jumping,
       programs: generate,
     })[mode.from ?? "programs"](seed * 1000 + n, mode),
   );

@@ -207,7 +207,7 @@ class Printer {
     if (x instanceof Date)
       return (
         $prototypeOf(x) === Date.prototype &&
-        (syncCopy(x, false), x.$$time >= 0) &&
+        (syncDate(x, false), x.$$time >= 0) &&
         !ownKeys(x).length &&
         this.date(+x.$$time)
       );

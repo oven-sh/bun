@@ -120,7 +120,7 @@ function sendObject(o) {
   else if ($hasOwn(o, "$$bytes")) sendBuffer(o, id);
   else if ($hasOwn(o, "$$pattern")) sendPattern(o.$$pattern, o.$$lastIndex);
   else if ($hasOwn(o, "$$primitive")) ($c_host_text("primitive"), send(o.$$primitive), $c_host_number(Tag.END));
-  else if ($hasOwn(o, "$$time")) sendCopy("date", o.$$time);
+  else if ($hasOwn(o, "$$time")) (__mentions.vm && shareDate(o), sendCopy("date", o.$$time));
   else if ($hasOwn(o, "$$isCopied") && o.$$send) o.$$send();
   else if ($hasOwn(o, "$$handled")) sendCopy("promise");
   else $c_host_text(isRealError(o) ? "error" : "object");
@@ -257,27 +257,43 @@ function tellPrototype(o, proto, isCopied, crosses) {
   if ($hasOwn(o, "$$real") && o.$$real && !leadsToBuiltin(proto)) engine("reparented", o.$$real, proto);
   return isCopied && !!engine("reparented", crosses ? o : exposedIds.get(o), proto);
 }
-let isSyncing = false;
-/** The copy that was compared last, and when. */
-let [syncedId, syncedTurn] = [0, 0];
-/** A copy follows its object when it is sent, and the object follows the copy when that request ends. */
-function syncWithScripts(o, hasChanged) {
+function shareDate(date) {
+  "use reserve";
+  if ($c_host_has_realms()) sharesDates = date.$$isShared = true;
+}
+function syncTime(date, hasChanged) {
   "use shared";
-  if (isSyncing || !$is(o, "object") || !$c_host_shares_copies()) return;
+  const id = exposedIds.get(date);
+  if (id !== undefined) date.$$time = $c_host_sync_time(id | 0, numberOnly(date.$$time), +hasChanged);
+}
+let isSyncing = false;
+/** For a URL or a query. Its copy follows when it is sent, and it follows the copy when that request ends. */
+function syncText(o, hasChanged) {
+  "use shared";
+  const turn = $c_host_free_turn();
+  if (isSyncing || !turn || (!hasChanged && turn === o.$$syncedIn)) return;
   const other = o.$$wholeURL ?? o.$$query;
-  const [id, otherId] = [(exposedIds.get(o) ?? 0) | 0, other ? (exposedIds.get(other) ?? 0) | 0 : 0];
-  if (!id && !otherId) return;
-  const turn = $c_host_copy_turn(id || otherId);
-  if (!hasChanged && (turn < 0 || (turn === syncedTurn && (id || otherId) === syncedId))) return;
+  const [first, second] = [exposedIds.has(o) && o, !!other && exposedIds.has(other) && other];
+  if (!first && !second) return void (o.$$syncedIn = 0);
   try {
     isSyncing = true;
-    engine("touch", id && o, otherId && other);
+    engine("touch", first, second);
     // One may have changed the other.
-    if (id && otherId) engine("touch", o, other);
+    if (first && second) engine("touch", o, other);
   } finally {
     isSyncing = false;
   }
-  [syncedId, syncedTurn] = [id || otherId, $c_host_copy_turn(id || otherId)];
+  o.$$syncedIn &&= $c_host_free_turn() || -1;
+}
+/** Each step of a long query would take as long as all of it. */
+function shareText(o, text) {
+  "use reserve";
+  "use shared";
+  if (!$c_host_has_realms()) return;
+  const other = o.$$wholeURL ?? o.$$query;
+  [sharesURLs, o.$$syncedIn] = [true, text.length < 2048 ? -1 : 0];
+  if (other) other.$$syncedIn = o.$$syncedIn;
+  if (o.$$query) o.$$query.$$wholeURL = o;
 }
 function renewIfUnchanged(o, kind, values) {
   "use shared";

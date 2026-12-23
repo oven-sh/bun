@@ -32,9 +32,20 @@ function validURL(text, base) {
   if (base !== undefined) error.base = base;
   throw error;
 }
+/** As `sharesDates`. "$$syncedIn" is the turn in which one last agreed with its copy, or -1. */
+let sharesURLs = false;
+function syncURL(o, hasChanged) {
+  "use inline";
+  if (__open && __mentions.vm && sharesURLs && (o.$$syncedIn || o.$$query?.$$syncedIn)) syncText(o, hasChanged);
+}
+function sendAsText(o, kind, text) {
+  "use reserve";
+  if (__open && __mentions.vm) shareText(o, text);
+  sendCopy(kind, text);
+}
 function hrefOf(url) {
   "use shared";
-  syncCopy(url, false);
+  syncURL(url, false);
   const [href, query] = [url.$$href ?? badReceiver(), url.$$query];
   if (!query?.$$isChanged) return href;
   query.$$isChanged = false;
@@ -43,7 +54,7 @@ function hrefOf(url) {
 function changeURL(url, href) {
   if (url.$$query) replaceQuery(url.$$query, $c_url_part(href, SEARCH, 0, ""));
   url.$$href = href;
-  syncCopy(url, true);
+  syncURL(url, true);
 }
 provideClass(
   "URL",
@@ -62,7 +73,7 @@ provideClass(
     },
     set href(text) {
       const href = validURL(wellFormed(text));
-      (syncCopy(this, false), changeURL(this, href));
+      (syncURL(this, false), changeURL(this, href));
     },
     get origin() {
       return $c_url_part(hrefOf(this), SEARCH + 1, 0, "");
@@ -86,7 +97,8 @@ URL_PARTS.forEach((name, part) =>
 addMembers("URL.prototype", {
   get searchParams() {
     const query = (this.$$query ??= new URLSearchParams($c_url_part(hrefOf(this), SEARCH, 0, "")));
-    if (__open && __mentions.vm) query.$$wholeURL = this;
+    if (__open && __mentions.vm && sharesURLs && this.$$syncedIn)
+      ((query.$$wholeURL = this), (query.$$syncedIn ||= -1));
     return query;
   },
   toJSON() {
@@ -98,7 +110,7 @@ addMembers("URL.prototype", {
 });
 addUnlisted("URL.prototype", "$$send", function () {
   "use reserve";
-  if (__open) return $hasOwn(this, "$$href") ? sendCopy("url", hrefOf(this)) : $c_host_text("object");
+  if (__open) return $hasOwn(this, "$$href") ? sendAsText(this, "url", hrefOf(this)) : $c_host_text("object");
   ($c_host_text("url"), sendPrimitive(hrefOf(this)));
   // node:http takes its options from these. The engine reads a value when it needs it.
   const values = [];
@@ -247,7 +259,7 @@ function replaceQuery(query, text) {
 }
 function textOfQuery(query) {
   "use shared";
-  syncCopy(query, false);
+  syncURL(query, false);
   let out = "";
   for (let i = 0, pairs = pairsOf(query); i < pairs.length; i += 2)
     out += `${out && "&"}${encodeForm($at(pairs, i))}=${encodeForm($at(pairs, i + 1))}`;
@@ -350,7 +362,7 @@ provideClass(
       return textOfQuery(this);
     },
     get size() {
-      return (syncCopy(this, false), pairsOf(this).length >> 1);
+      return (syncURL(this, false), pairsOf(this).length >> 1);
     },
   },
 );
@@ -364,8 +376,8 @@ for (const [name, { value: run }] of Object.entries(
       if ($is(this, "host")) return forward(method, this, ...args);
       if (!(this instanceof URLSearchParams)) return refuse("query prototype", name);
       if (args.length < length) return refuse("query", name, ...args);
-      const result = (syncCopy(this, false), $call(run, this, ...args));
-      if (changes) syncCopy(this, true);
+      const result = (syncURL(this, false), $call(run, this, ...args));
+      if (changes) syncURL(this, true);
       return result;
     },
   };
@@ -374,5 +386,5 @@ for (const [name, { value: run }] of Object.entries(
 addUnlisted("URLSearchParams.prototype", Symbol.iterator, HOST["URLSearchParams.prototype"].entries);
 addUnlisted("URLSearchParams.prototype", "$$send", function () {
   "use reserve";
-  __open && !$hasOwn(this, "$$pairs") ? $c_host_text("object") : sendCopy("query", textOfQuery(this));
+  __open && !$hasOwn(this, "$$pairs") ? $c_host_text("object") : sendAsText(this, "query", textOfQuery(this));
 });

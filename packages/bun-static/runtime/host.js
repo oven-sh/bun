@@ -1266,7 +1266,7 @@ function Date(...args) {
   const x = !args.length
     ? now()
     : !$is(first, "host") && first instanceof Date && args.length === 1
-      ? (syncCopy(first, false), first.$$time)
+      ? (syncDate(first, false), first.$$time)
       : toPrimitive(first, $is(first, "host") || args.length > 1 ? "number" : "default");
   this.$$time =
     args.length > 1
@@ -1275,15 +1275,17 @@ function Date(...args) {
         ? parseDate(x)
         : clipTime(+x);
 }
-/** A script of node:vm may keep the copy of a date, a URL or a query. So this comes before each look at one, and after each change. */
-function syncCopy(o, hasChanged) {
+/** Whether any date has "$$isShared", since a script of node:vm may keep its copy. */
+let sharesDates = false;
+/** Comes before each look at one, and after each change. */
+function syncDate(o, hasChanged) {
   "use inline";
-  if (__open && __mentions.vm && exposesObjects) syncWithScripts(o, hasChanged);
+  if (__open && __mentions.vm && sharesDates && o?.$$isShared) syncTime(o, hasChanged);
 }
-const timeOf = date => (syncCopy(date, false), date?.$$time ?? throwTypeError("Type error"));
+const timeOf = date => (syncDate(date, false), date?.$$time ?? throwTypeError("Type error"));
 function changeTime(date, time) {
   "use inline";
-  return ((date.$$time = time), syncCopy(date, true), time);
+  return ((date.$$time = time), syncDate(date, true), time);
 }
 function dateAsJSON(o) {
   "use visible";

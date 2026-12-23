@@ -15,7 +15,7 @@ function kindOf(x) {
     return isBytes(x) && (proto === Buffer.prototype || proto === Uint8Array.prototype) ? Kind.BYTES : Kind.OTHER;
   if (isMap(x)) return proto === Map.prototype ? Kind.MAP : Kind.OTHER;
   if (isSet(x)) return proto === Set.prototype ? Kind.SET : Kind.OTHER;
-  if ($hasOwn(x, "$$time")) return proto === Date.prototype ? (syncCopy(x, false), Kind.DATE) : Kind.OTHER;
+  if ($hasOwn(x, "$$time")) return proto === Date.prototype ? (syncDate(x, false), Kind.DATE) : Kind.OTHER;
   if ($hasOwn(x, "$$pattern")) return proto === RegExp.prototype ? Kind.PATTERN : Kind.OTHER;
   const hasSlots =
     $hasOwn(x, "$$error") ||
@@ -200,7 +200,7 @@ class Inspector {
     if (!kind || this.hasGivenUp || above.length > 60 || above.includes(given)) return this.giveUp();
     const [x, names] = [staticOnly(given), namesIn(given)];
     if (kind !== Kind.RECORD && names.length) return this.giveUp();
-    if (x instanceof Date) return (syncCopy(x, false), textOfDate(+x.$$time, x.$$time === x.$$time));
+    if (x instanceof Date) return (syncDate(x, false), textOfDate(+x.$$time, x.$$time === x.$$time));
     if (x instanceof RegExp) return `${x}`;
     if ($is(x, "typed")) return x instanceof Buffer ? this.bytes(x) : this.giveUp();
     const size = $is(x, "array") ? x.length : x instanceof Map || x instanceof Set ? x.size : names.length;

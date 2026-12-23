@@ -6,12 +6,22 @@ enum DateField { DATE_YEAR, DATE_MONTH, DATE_DAY, DATE_HOURS, DATE_MINUTES, DATE
 
 // A local time is a little beyond its universal time, so this stops short of the ends.
 INLINE B is_usual_time(f64 time) { return fabs(time) < 8.6e15; }
-// See `syncCopy` in host.js.
-OUTLINE __attribute__((preserve_most)) B is_exposed(V v) { return !BRIDGE.exposed_ids || dyn_table(TABLE_GET, 0, BRIDGE.exposed_ids, v, 0); }
-INLINE B may_have_copy(V v) { return UNLIKELY(shares_dates) && is_exposed(v); }
+// As `syncTime` of open/host.js. Only the engine changes a copy, and only a collection puts another date in the place of one.
+OUTLINE __attribute__((preserve_most)) void sync_date(V v, B has_changed) {
+  NO_ROOT u64 latest, synced_at;
+  if (u64 now = BRIDGE.turns + collections; (std::exchange(latest, ~v) ^ ~v) | (std::exchange(synced_at, now) ^ now) | has_changed)
+    if (V id = dyn_table(TABLE_GET, 0, BRIDGE.exposed_ids, v, 0)) set_field(v, 0, f64_V(host_sync_time(V_i64(id), V_f64(FIELD(v, 0)), has_changed)));
+}
+// One that a script may have a copy of has another shape.
+INLINE B is_current_date(V v) {
+  return LIKELY(has_shape(v, shapes.date)) || (begins_like(v, shapes.date) && (!shares_dates || (BRIDGE.exposed_ids && (sync_date(v, false), true))));
+}
 // NaN for anything but a date.
-INLINE f64 time_of(V v) { return begins_like(v, shapes.date) && !may_have_copy(v) ? V_f64(FIELD(v, 0)) : NAN; }
-INLINE V set_time(V date, f64 time) { return set_field(date, 0, f64_V(time)), f64_V(time); }
+INLINE f64 time_of(V v) { return is_current_date(v) ? V_f64(FIELD(v, 0)) : NAN; }
+INLINE V set_time(V date, f64 time) {
+  if (set_field(date, 0, f64_V(time)); UNLIKELY(shares_dates) && !has_shape(date, shapes.date)) sync_date(date, true);
+  return f64_V(time);
+}
 
 // Local time
 
@@ -85,7 +95,7 @@ OUTLINE V note_date_fields(DateField wanted) {
   return latest_date.time = latest_date.read_once, i64_V(latest_date.fields[wanted]);
 }
 template<DateField field> OUTLINE V get_first_field(SIX) {
-  NEED(begins_like(self, shapes.date));
+  NEED(is_current_date(self));
   V time = FIELD(self, 0);
   if (time == latest_date.read_once && is_in_first_zone()) return time == latest_date.time ? i64_V(latest_date.fields[field]) : note_date_fields(field);
   f64 shown = shown_time<true>(self);

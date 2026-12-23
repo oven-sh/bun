@@ -55,7 +55,7 @@ struct Bridge {
   WTF::Vector<i32> loans;
   // The keys of those that jobs have got in this pause. See "keptByJobs" in engine.js.
   WTF::HashSet<u64> kept_by_jobs;
-  B runs_code { false }, shares_copies { false }, keeps_wrappers { false };
+  B runs_code { false }, keeps_wrappers { false };
   // Whether native code may know where the bytes of a view are.
   B has_addresses { false };
   // See watch_real. A change fires the set of all, and that of the object's group of ids.
@@ -764,7 +764,7 @@ struct Message {
       RETURN_IF_EXCEPTION(scope, {});
       if (!(o = copy.getObject())) return copy;
       BRIDGE.has_promises |= word == Word::Promise;
-      if (UNLIKELY(BRIDGE.has_realms) && word == Word::Other) BRIDGE.shares_copies = true, shares_dates |= o->type() == JSC::JSDateType;
+      if (UNLIKELY(BRIDGE.has_realms) && word == Word::Other) shares_dates |= o->type() == JSC::JSDateType;
     } else if (!o) {
       JSValue target = word <= Word::Error ? JSC::constructEmptyObject(realm) : word <= Word::Array ? JSC::constructEmptyArray(realm, nullptr) : call_part(PART(Target), { JSC::jsBoolean(word == Word::Function) });
       RETURN_IF_EXCEPTION(scope, {});
@@ -1767,13 +1767,21 @@ static B begin_setup(void) {
 static void end_setup(void) {
   if (!is_prebuilding && !--setups && defers_termination) BRIDGE.realm->vm().traps().undoDeferTermination(JSC::VMTraps::DeferAction::DeferForAWhile);
 }
-// These two are for `syncWithScripts` in open/host.js. No request can start within a message.
-static B host_shares_copies(void) { return is_connected() && BRIDGE.shares_copies && !state.is_in_message && BRIDGE.outgoing.size() == BRIDGE.start && !host_is_stopping(); }
-// Negative for a date whose copy has not changed.
-static i64 host_copy_turn(u64 id) {
+static B host_has_realms(void) { return BRIDGE.has_realms; }
+// 0 if no request can start, as within a message.
+static i64 host_free_turn(void) { return state.is_in_message || BRIDGE.outgoing.size() != BRIDGE.start || host_is_stopping() ? 0 : (BRIDGE.turns & INT32_MAX >> 1) + 1; }
+// Takes the time of an exposed date. Returns the one that it and its copy have from now on. Nothing is allocated, since the entry is there.
+static f64 host_sync_time(u64 id, f64 time, B has_changed) {
   auto found = BRIDGE.wrappers.find(table_key(id));
   JSObject* o = found == BRIDGE.wrappers.end() ? nullptr : found->value.object.get();
-  return o && o->type() == JSC::JSDateType && !may_be_ahead(o) ? -1 : BRIDGE.turns & INT32_MAX;
+  if (!o || o->type() != JSC::JSDateType) return time;
+  auto* copy = uncheckedDowncast<JSC::DateInstance>(o);
+  if (!has_changed && copy->internalNumber() == time) return time;
+  auto* times = uncheckedDowncast<JSC::JSWeakMap>(PART(Times));
+  JSValue sent = times->get(o);
+  if (!sent.isNumber()) return time;
+  if (!has_changed && (time == sent.asNumber() || (time != time && std::isnan(sent.asNumber())))) time = copy->internalNumber();
+  return copy->setInternalNumber(purifyNaN(time)), times->set(BRIDGE.realm->vm(), o, JSC::jsNumber(purifyNaN(time))), purify(time);
 }
 // For each turn of a built-in's loop that may never end. The system library has to go on after a timeout, so this lets very many pass.
 static B host_stops_loop(void) { return UNLIKELY(is_stopping()) && !setups && !state.is_in_message && (++BRIDGE.late_turns % 100000 == 0 || (BRIDGE.late_turns % 16 == 0 && is_overdue())); }

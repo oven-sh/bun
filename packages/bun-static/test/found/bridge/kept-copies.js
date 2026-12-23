@@ -6,6 +6,12 @@ const context = vm.createContext({});
 /** Runs code with an "x" that only crosses once. */
 const keep = vm.runInContext("x => (code, f) => eval(code)", context);
 
+const readBefore = new Date(process.argv.length * 1e9);
+console.log(readBefore.getFullYear(), readBefore.getMonth());
+const withReadBefore = keep(readBefore);
+withReadBefore("void x.setFullYear(2001, 6)");
+console.log(readBefore.getFullYear(), readBefore.getMonth());
+
 const date = new Date(0),
   withDate = keep(date);
 for (const read of [
@@ -64,6 +70,9 @@ const alone = new URLSearchParams(),
   withAlone = keep(alone);
 for (let n = 0; n < 3; n++) (alone.append("?ours", n), withAlone("x.append('theirs', x.size)"));
 console.log(alone.toString());
+// Each step must not take as long as the whole query.
+for (let n = 0; n < 200_000; n++) alone.append("n", n);
+console.log(keep(alone)("x.size"));
 
 const pattern = /a/g;
 console.log(keep(pattern)("x.exec('bba'), f(x)", p => p.lastIndex));

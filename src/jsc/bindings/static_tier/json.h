@@ -113,7 +113,7 @@ struct JSONWriter {
     return (P)memcpy(at, words[v & 3], 8) + 4 + (v == 2);
   }
   // Of an object with "toJSON".
-  [[gnu::noinline]] P date(P at, V v) { return begins_like(v, shapes.date) && !may_have_copy(v) && has_plain_json(v) ? string(at, date_text(time_of(v))) : 0; }
+  [[gnu::noinline]] P date(P at, V v) { return begins_like(v, shapes.date) && has_plain_json(v) ? string(at, date_text(time_of(v))) : 0; }
   // A cycle soon leads back to the ancestor, which is the one at the last depth that is a power of two.
   P members(P at, V v, u32 depth, V ancestor) {
     B is_array = is_regular(v);

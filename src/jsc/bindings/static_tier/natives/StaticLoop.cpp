@@ -35,6 +35,7 @@
 
 extern "C" bool mi_on_thread_idle_start() noexcept;
 extern "C" void mi_on_thread_idle_end() noexcept;
+extern "C" void Bun__atexit(void (*)(void));
 extern "C" void Bun__StaticCodec__freeSpare();
 extern "C" void Bun__StaticTier__holdLoop(bool);
 extern "C" bool Bun__StaticTier__isHeld(us_listen_socket_t*, uint8_t kind, void* owner);
@@ -914,6 +915,21 @@ struct Helper {
     }
 };
 
+// An exit takes less time than it does to start a thread. So it gives recent changes a moment, or they would be lost or left half done.
+static std::atomic<MonotonicTime> lastChange;
+static void finishChanges()
+{
+    auto end = lastChange.load() + 100_ms;
+    auto isDone = [] {
+        // After a crash, this thread may have a lock itself.
+        std::unique_lock locker(pool().lock, std::defer_lock), inner(pool().pace.inbox.lock, std::defer_lock);
+        auto hasChange = [](auto& jobs) { return std::ranges::any_of(jobs, &Job::isChange); };
+        return locker.try_lock() && inner.try_lock() && !hasChange(pool().running) && !hasChange(pool().waiting) && !hasChange(pool().pace.inbox.jobs);
+    };
+    while (MonotonicTime::now() < end && !isDone())
+        usleep(100);
+}
+
 // The last job that the loop has not waited for, until it takes the result. The calls that overlap with it are faster side by side.
 static const Job* lastUnawaited;
 static void dropFirst(std::list<Job>& taken)
@@ -964,6 +980,8 @@ static Value awaitOrAdd(std::list<Job> added, int place)
         if (isMade && !job->suspended)
             return std::exchange(helper->result, {});
     }
+    if (job->isChange && !lastChange.exchange(now))
+        Bun__atexit(beforeExit = finishChanges);
     lastUnawaited = job, overlapsUntil = now + 10 * patience;
     if (added.empty())
         return {};

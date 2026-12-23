@@ -238,6 +238,8 @@ bool isServing();
 bool hasServer();
 // How many calls on files are on their way, outside servers.
 inline unsigned pacedJobs;
+// At an exit without the engine.
+inline void (*beforeExit)();
 void noteClient(int fd);
 // Before the engine's loop first runs.
 void followEngine();

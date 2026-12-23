@@ -524,6 +524,7 @@ static void verify_exit(void);
   if (FINDS_DANGLING) search_dangling();
   if (getenv(names.statistics)) fprintf(stderr, "collections: %lu\n", collections);
   if (const char* wanted = finished_tours ? getenv(names.statistics) : nullptr; wanted && !strcmp(wanted, "tours")) fprintf(stderr, "tours: %lu\n", finished_tours);
+  if (Natives::Loop::beforeExit) Natives::Loop::beforeExit();
   if (program.has_system) Natives::Processes::finish();
   verify_exit();
   _exit(code);

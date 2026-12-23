@@ -3162,10 +3162,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// preserve the declaration and whether the signature has literal types.
     pub(super) fn declared_sig(&mut self, sig: SigId) -> SigId {
         let mut sig = self.types().sig_origin(sig);
-        for _ in 0..64 {
-            let SigData::DefaultConstruct { base: Some(of), .. } = *self.types().sig(sig) else {
-                break;
-            };
+        while let SigData::DefaultConstruct { base: Some(of), .. } = *self.types().sig(sig) {
             cold_path();
             sig = self.types().sig_origin(of);
         }

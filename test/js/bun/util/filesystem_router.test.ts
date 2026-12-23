@@ -555,8 +555,9 @@ it("reload() works after a failed require() in the directory", async () => {
   expect(await bunRun(`${dir}/main.cjs`)).toSpawn("/,/a/b\n/,/a/b");
 });
 
-// `heapStats()` does not count what ASAN allocates, and only Linux reports how many bytes a process has read.
+// `heapStats()` does not count what ASAN allocates, and only Linux has `/proc/self/io`.
 it.skipIf(isASAN && !isLinux)("reload() reads each folder once", () => {
+  // Over 512 KiB, so that each read adds one to `malloc_huge_count`.
   const packageJson = "{}" + Buffer.alloc(1024 * 1024, " ").toString();
   using dir = tempDir("fsr-reload-once", {
     "index.tsx": "",
@@ -564,7 +565,6 @@ it.skipIf(isASAN && !isLinux)("reload() reads each folder once", () => {
     "a/b/package.json": packageJson,
   });
   const router = new FileSystemRouter({ dir: String(dir), style: "nextjs" });
-  // A folder that is read again takes one huge block to read its package.json into.
   const packageJsonReads = isASAN
     ? () => Number(fs.readFileSync("/proc/self/io", "utf8").match(/rchar: (\d+)/)![1]) / packageJson.length
     : () => heapStats().mimalloc.malloc_huge_count;

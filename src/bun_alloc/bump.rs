@@ -90,15 +90,16 @@ impl<A: Allocator> BumpAlloc<A> {
     fn alloc_bytes(&self, size: usize) -> *mut u8 {
         let size = size.next_multiple_of(ALIGN);
         let start = self.cursor.get();
-        if size > self.max_block_size_at(start) {
+        if !self.fits_in_shared_chunk(start, size) {
             return self.alloc_bytes_slow(size);
         }
         self.cursor.set(start.wrapping_add(size));
         start
     }
 
-    fn max_block_size_at(&self, start: *mut u8) -> usize {
-        (self.end.get().addr() - start.addr()).min(MAX_BLOCK_SIZE_IN_SHARED_CHUNK)
+    fn fits_in_shared_chunk(&self, start: *mut u8, size: usize) -> bool {
+        // The sum cannot wrap: `size` is capped, and no x64 or arm64 user address is within the cap of `usize::MAX`.
+        size <= MAX_BLOCK_SIZE_IN_SHARED_CHUNK && start.wrapping_add(size) <= self.end.get()
     }
 
     #[cold]
@@ -127,7 +128,7 @@ impl<A: Allocator> BumpAlloc<A> {
     ) -> Option<*mut u8> {
         let start = (self.cursor.get()).wrapping_sub(old_size.next_multiple_of(ALIGN));
         let new_size = new_size.next_multiple_of(ALIGN);
-        if start != block || new_size > self.max_block_size_at(start) {
+        if start != block || !self.fits_in_shared_chunk(start, new_size) {
             return None;
         }
         self.cursor.set(start.wrapping_add(new_size));

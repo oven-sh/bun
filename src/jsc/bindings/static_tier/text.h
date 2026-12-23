@@ -1327,6 +1327,9 @@ static i64 match_point(const i32* run, P s, i64 at) {
   if (is_pair(s, at)) c = (c - 0xd7c0) << 10 | (str_code(s, ++at) & 1023);
   return in_set(run, c) ? at + 1 : -1;
 }
+RARE B is_newer_letter(u32 c) { return c == 0xa7dd || c == 0xa7e2 || c - 0xab6c < 2 || c - 0x1df40 < 64; }
+// Of two cases of a letter that ICU knows. Patterns go by the tables of Yarr, which are from Unicode 17.
+INLINE B is_newer_pair(u32 a, u32 b) { return UNLIKELY((a | b) & 0x8000) && is_newer_letter(std::max(a, b)); }
 // The low bit of `group` ignores case.
 // In the operand of a BACKREF, for the flags "i" and "u" together.
 constexpr u32 FOLDS_POINTS = 2 * RE_REGISTERS;
@@ -1337,7 +1340,7 @@ static i64 match_folded(P s, i64 at, const i32* range) {
   };
   for (i64 n = range[0]; n >= 0 && n < range[1];) {
     if (at >= LEN(s)) return -1;
-    if (u32 a = next(at), b = next(n); a != b && u_foldCase(a, U_FOLD_CASE_DEFAULT) != u_foldCase(b, U_FOLD_CASE_DEFAULT)) return -1;
+    if (u32 a = next(at), b = next(n); a != b && (u_foldCase(a, U_FOLD_CASE_DEFAULT) != u_foldCase(b, U_FOLD_CASE_DEFAULT) || is_newer_pair(a, b))) return -1;
   }
   return at;
 }
@@ -1349,7 +1352,7 @@ static i64 match_again(P s, i64 at, u32 group) {
     u32 a = str_code(s, at), b = str_code(s, n);
     if (a == b) continue;
     // The capital of a letter with a subscript iota is two letters.
-    if (group & 1 && a > 127 && b > 127 && u_toupper(a) == u_toupper(b) && (a < 0x1f80 || u_charType(u_toupper(a)) != U_TITLECASE_LETTER)) continue;
+    if (group & 1 && a > 127 && b > 127 && u_toupper(a) == u_toupper(b) && !is_newer_pair(a, b) && (a < 0x1f80 || u_charType(u_toupper(a)) != U_TITLECASE_LETTER)) continue;
     if (!(group & 1) || (a ^ b) != 32 || (a | 32) - 'a' >= 26) return -1;
   }
   return at;

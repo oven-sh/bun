@@ -1564,7 +1564,9 @@ const tableMethods = {
     const table = buckets === before ? old : new Int32Array(3 * buckets + (old.length & 1));
     const serials = size < keys.length ? new Float64Array(size) : this.$$serials;
     if (buckets === before) for (let i = 0; i < buckets; i++) table[i] = 0;
-    for (let i = 0, to = 0; i < keys.length; i++) {
+    const onlyGrows = before > 0 && size === keys.length;
+    if (onlyGrows) $c_relink_chains(table, old, size);
+    for (let i = 0, to = 0; !onlyGrows && i < keys.length; i++) {
       const hash = before ? $at(old, before + 2 * i) : hashOf($at(keys, i));
       if (hash < 0) continue;
       link(table, buckets, to, hash);

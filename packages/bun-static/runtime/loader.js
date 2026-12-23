@@ -816,7 +816,7 @@ function __loadName(name, parent, options) {
   if (HOOKS && (name === "module" || name === "node:module")) return __Module;
   if (CACHE && name[0] !== "." && __strangers.has(name)) return __strangers.get(name).exports;
   if (__isMissing(name, from)) throw __notFound(name, from, false);
-  if (HOOKS && name[0] === "/" && !__usualHooks.includes(__hookFor(name))) return __loadByHook(name, parent);
+  if (HOOKS && name[0] === "/") __shareHooks();
   const mayBeThere = name[0] !== "/" && (READS_DISK || name[0] === "." || name.endsWith(".json"));
   const other = mayBeThere && __elsewhere.has(from) && __requireAt(from);
   const exports = other ? other(name, options) : options ? __require(name, options) : __require(name);
@@ -848,6 +848,7 @@ function __resolveName(name, from, options) {
   const path = !paths && __resolved.get(name[0] === "." ? __pathOf(name, from) : name);
   if (path) return path;
   if (__isMissing(name, from) && !paths?.some(__isOnDisk)) throw __notFound(name, from, false);
+  if (HOOKS) __shareHooks();
   if (__elsewhere.has(from)) return __requireAt(from).resolve(name, options);
   return __require.resolve(name, options);
 }
@@ -935,23 +936,27 @@ var __cache = () =>
 
 // A program that hooks the loader gets this one for node:module.
 
-var __usualHooks = [];
-var __hookFor = path => __Module._extensions[path.slice(path.lastIndexOf("."))] ?? __Module._extensions[".js"];
 function __loadByExtension(module) {
+  const { filename } = module;
+  const load = __Module._extensions[filename.slice(filename.lastIndexOf("."))] ?? __Module._extensions[".js"];
   module.loaded = false;
-  __hookFor(module.filename)(module, module.filename);
+  load(module, filename);
 }
-/** A file of the disk. */
-function __loadByHook(path, parent) {
-  const module = new __Module(path, parent);
-  __strangers.set(path, module);
-  try {
-    __loadByExtension(module);
-  } catch (error) {
-    __strangers.delete(path);
-    throw error;
+/** By extension: the hooks that the program starts with, and those of the engine that have made way for the program's. */
+var __usualHooks = new Map();
+var __hooksOfEngine = new Map();
+var __modulesOfEngine = new WeakSet();
+/** The engine loads the files of the disk, so its rules say which of them a hook gets, and its cache has them all. */
+function __shareHooks() {
+  for (const [extension, hook] of Object.entries(__Module._extensions)) {
+    if (hook === __usualHooks.get(extension) || __hooksOfEngine.has(extension)) continue;
+    const hooks = __module("module")._extensions;
+    __hooksOfEngine.set(extension, hooks[extension]);
+    hooks[extension] = (module, path) => {
+      __modulesOfEngine.add(module);
+      (__Module._extensions[extension] ?? __usualHooks.get(".js"))(module, path);
+    };
   }
-  return (__adopt(parent, module), module.exports);
 }
 function __installHooks(keys) {
   const real = () => __module("module");
@@ -967,6 +972,8 @@ function __installHooks(keys) {
   const started = new WeakSet();
   let hasWarned = false;
   const loaderFor = extension => (module, filename) => {
+    const load = other => (__hooksOfEngine.get(extension) ?? real()._extensions[extension])(other, filename);
+    if (__modulesOfEngine.has(module)) return load(module);
     const cell = __cells[__names.get(filename)];
     module.loaded = true;
     const wantsSource = Object.hasOwn(module, "_compile") && extension !== ".json" && extension !== ".node";
@@ -977,7 +984,7 @@ function __installHooks(keys) {
       inEngine(module, other => {
         if (wantsSource)
           other._compile = (text, path) => void (module._compile(text, path), (other.exports = module.exports));
-        real()._extensions[extension](other, filename);
+        load(other);
       });
   };
   function inEngine(module, load) {
@@ -990,8 +997,8 @@ function __installHooks(keys) {
   define("Module", __Module);
   define("createRequire", __createLoader);
   define("_cache", __cache());
-  define("_extensions", Object.fromEntries(extensions.map(extension => [extension, loaderFor(extension)])));
-  __usualHooks.push(...Object.values(__Module._extensions));
+  for (const extension of extensions) __usualHooks.set(extension, loaderFor(extension));
+  define("_extensions", Object.fromEntries(__usualHooks));
   define("_resolveFilename", (name, parent, isMain, options) =>
     real().isBuiltin(name) ? name : __resolveName(name, parent?.filename ?? __modules[0].path, options),
   );

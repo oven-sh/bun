@@ -5472,11 +5472,12 @@ extern "C" void Bun__GlobalObject__clearExceptionsForExit(Zig::GlobalObject* glo
         scope.clearException();
 }
 
-static void destroyVM(JSC::VM& vm)
+static void destroyVM(JSC::VM& vm, bool collectBeforeDestruction)
 {
     auto identifier = vm.identifier();
     Bun::leaveCellCage();
-    vm.heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
+    if (collectBeforeDestruction)
+        vm.heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
     // Every JSLockHolder still on the native stack (process.exit() from inside a JS callback,
     // the worker thread's manual API lock) holds a RefPtr<VM> that will never destruct because
     // this path does not return through them; release on their behalf so ~VM — and with it
@@ -5572,7 +5573,7 @@ extern "C" void Zig__GlobalObject__destructOnExit(Zig::GlobalObject* globalObjec
     gcUnprotect(globalObject);
     globalObject = nullptr;
 
-    destroyVM(vm);
+    destroyVM(vm, true);
     runLoop->threadWillExit();
     // `context` is released here, after ~VM, instead of from inside a GC destructor.
     BUN_END_REMOVABLE_ENTRY_POINT
@@ -5597,7 +5598,7 @@ extern "C" void WebWorker__teardownJSCVM(Zig::GlobalObject* globalObject)
     gcUnprotect(globalObject);
     globalObject = nullptr;
 
-    destroyVM(vm);
+    destroyVM(vm, false);
 }
 
 #include "ZigGlobalObject.lut.h"

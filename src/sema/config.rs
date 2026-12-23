@@ -49,6 +49,7 @@ pub struct ConfigError {
     /// Its span, if it has one: file, start, end.
     pub at: Option<(Vec<u8>, u32, u32)>,
     /// The message chain below it: indentation level, code, message arguments.
+    #[cfg_attr(mordant, allow(stringly_error))] // Fills the blanks of TypeScript's messages.
     pub chain: Vec<(u32, u32, Vec<Vec<u8>>)>,
     pub kind: ConfigErrorKind,
     /// `RelatedInformation`: span, code and message arguments. It's in the same file as `at`, or in the project's

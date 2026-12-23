@@ -1,4 +1,4 @@
-use super::{Int32Flow, Int32FlowValue};
+use super::{Int32Flow, Int32FlowSubject, Int32FlowValue};
 use crate::engine::UserDiagnosticRecord;
 use crate::ir::generated::{Int32ProofFailure, UserDiagnosticKind};
 
@@ -100,9 +100,29 @@ fn is_untyped(failure: Int32ProofFailure) -> bool {
     )
 }
 
+fn write_subject(subject: &Int32FlowSubject) -> Vec<u8> {
+    let quoted = |before: &[u8], name: &[u8]| [before, b"'", name, b"'"].concat();
+    let (mut text, owner) = match subject {
+        Int32FlowSubject::Named(name) => return quoted(b"", name),
+        Int32FlowSubject::Property { name, owner } => (quoted(b"Property ", name), owner),
+        Int32FlowSubject::Parameter { name, function } => (quoted(b"Parameter ", name), function),
+        Int32FlowSubject::ParameterWithoutName { index, function } => match index {
+            Some(index) => (format!("Parameter {}", index + 1).into_bytes(), function),
+            None => (b"Parameter".to_vec(), function),
+        },
+        Int32FlowSubject::Result { function } => (b"The return value".to_vec(), function),
+        Int32FlowSubject::Assertion => return b"This expression".to_vec(),
+        Int32FlowSubject::Value => return b"The value".to_vec(),
+    };
+    if let Some(owner) = owner {
+        text.extend(quoted(b" of ", owner));
+    }
+    text
+}
+
 fn write_message(record: &UserDiagnosticRecord, flow: &Int32Flow) -> Vec<u8> {
     let failure = failure_of(record);
-    let mut message = flow.subject.clone();
+    let mut message = write_subject(&flow.subject);
     message.extend_from_slice(b" is declared 'int32', but ");
     match &flow.value {
         Int32FlowValue::Expression { text, .. } if is_constant(record, failure) => {
@@ -220,7 +240,7 @@ mod tests {
         Int32Flow {
             file: FileId(0),
             position: 4,
-            subject: b"'kept'".to_vec(),
+            subject: Int32FlowSubject::Named(b"kept".to_vec()),
             value,
         }
     }

@@ -138,7 +138,7 @@ fn write_slow_code_in_packages(input: &ReportInput<'_>, has_colors: bool, out: &
 }
 
 struct TrimCause {
-    sentence: &'static str,
+    cause: UnseenCodeCause,
     places: Vec<SourcePosition>,
     is_about_build: bool,
 }
@@ -153,12 +153,15 @@ fn collect_trim_causes(input: &ReportInput<'_>) -> Vec<TrimCause> {
     let mut positions = Positions::new(input, PathStyle::Posix);
     let mut causes: Vec<TrimCause> = Vec::new();
     for unseen in &input.used_features.causes {
-        let sentence = unseen_code_sentence(unseen.cause);
-        let index = match causes.iter().position(|cause| cause.sentence == sentence) {
+        let cause = match unseen.cause {
+            UnseenCodeCause::LoadsCodeByName => UnseenCodeCause::LoadsModuleByName,
+            cause => cause,
+        };
+        let index = match causes.iter().position(|listed| listed.cause == cause) {
             Some(index) => index,
             None => {
                 causes.push(TrimCause {
-                    sentence,
+                    cause,
                     places: Vec::new(),
                     is_about_build: matches!(
                         unseen.cause,
@@ -205,7 +208,7 @@ fn write_trim_causes(input: &ReportInput<'_>, has_colors: bool, out: &mut Vec<u8
     }
     let mut lines = vec![b"kept APIs your code doesn't call:".to_vec()];
     for cause in &causes {
-        lines.push(cause.sentence.as_bytes().to_vec());
+        lines.push(unseen_code_sentence(cause.cause).as_bytes().to_vec());
         for place in cause.places.iter().take(MAX_LISTED_PLACES) {
             let mut line = b"  ".to_vec();
             write_shown_position(&mut line, Some(place));

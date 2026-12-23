@@ -97,10 +97,32 @@ pub(crate) enum Int32FlowValue {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Int32FlowSubject {
+    Named(Vec<u8>),
+    Property {
+        name: Vec<u8>,
+        owner: Option<Vec<u8>>,
+    },
+    Parameter {
+        name: Vec<u8>,
+        function: Option<Vec<u8>>,
+    },
+    ParameterWithoutName {
+        index: Option<usize>,
+        function: Option<Vec<u8>>,
+    },
+    Result {
+        function: Option<Vec<u8>>,
+    },
+    Assertion,
+    Value,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct Int32Flow {
     pub file: FileId,
     pub position: u32,
-    pub subject: Vec<u8>,
+    pub subject: Int32FlowSubject,
     pub value: Int32FlowValue,
 }
 
@@ -326,13 +348,15 @@ pub(crate) fn new_driver_diagnostic(
 struct Entry {
     key: (bool, Vec<u8>, i64, i64, u32, Vec<u8>),
     message: Msg,
+    /// The specifier that a TS2307 is about.
+    module_not_found: Option<Box<[u8]>>,
 }
 
 pub(crate) struct Diagnostics {
     entries: Vec<Entry>,
     internal_errors: Vec<InternalError>,
     error_count: u32,
-    missing_at_load: FxHashSet<(Vec<u8>, Vec<u8>)>,
+    missing_at_load: FxHashSet<(Vec<u8>, Box<[u8]>)>,
     int32_flows: FxHashMap<(Vec<u8>, u32), Int32Flow>,
     ignore_comments: Vec<IgnoreComment>,
     withheld: Vec<Entry>,

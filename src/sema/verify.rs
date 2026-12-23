@@ -195,6 +195,7 @@ pub struct Problem {
     pub args: Vec<Vec<u8>>,
     /// `AddMessageChain`: the chained messages below it, each as indentation level, code and message
     /// arguments.
+    #[cfg_attr(mordant, allow(stringly_error))] // Fills the blanks of TypeScript's messages.
     pub chain: Vec<(u32, u32, Vec<Vec<u8>>)>,
     pub at: ConfigLocation,
     /// `RelatedInformation`: the file, which can be `IN_CONFIGURATION`, the span, and the code of a

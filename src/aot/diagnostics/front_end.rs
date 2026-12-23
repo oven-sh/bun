@@ -108,6 +108,12 @@ impl Diagnostics {
                 log_message(&diagnostic).expect("the driver drops suggestions and messages");
             message.kind = kind;
             self.add_message(diagnostic.code, message);
+            if let (2307, [specifier]) = (diagnostic.code, &diagnostic.args[..])
+                && diagnostic.message_chain.is_empty()
+                && let Some(added) = self.entries.last_mut()
+            {
+                added.module_not_found = Some(specifier.clone());
+            }
         }
     }
 
@@ -215,14 +221,11 @@ impl Diagnostics {
             let code = diagnostic.code;
             self.add_with_locator(Some(&mut locator), diagnostic);
             if let ModuleFailureKind::UnresolvedAtLoad { specifier, .. } = failure.kind
-                && let Some((_, template)) = messages::message(2307)
                 && let Some(added) = self.entries.last()
                 && added.key.4 == code.number()
             {
-                let mut text = b"TS2307: ".to_vec();
-                messages::format(&mut text, template, &[atoms.bytes(specifier)]);
                 let file = added.key.1.clone();
-                self.missing_at_load.insert((file, text));
+                (self.missing_at_load).insert((file, atoms.bytes(specifier).into()));
             }
         }
     }

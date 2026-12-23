@@ -236,6 +236,7 @@ pub(crate) struct BundlerServices {
     file_finders: Guarded<Vec<FileFinder>>,
     refused_names: Guarded<Vec<RefusedName>>,
     /// `CompiledProgram::refused_data`
+    #[cfg_attr(mordant, allow(stringly_error))] // Bytes of the executable.
     refused_data: Guarded<Vec<u8>>,
     files_for_file_system: Guarded<FilesForFileSystem>,
     /// What `--asset` names, by absolute paths.

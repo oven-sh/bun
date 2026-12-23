@@ -743,6 +743,7 @@ pub enum RequestError {
     /// The mapper answered with an error.
     Remote {
         code: i32,
+        #[cfg_attr(mordant, allow(stringly_error))] // What the mapper said.
         text: Vec<u8>,
     },
 }

@@ -145,6 +145,7 @@ pub struct CompiledProgramInput<'a> {
     /// `CompiledProgram::assets_named_at_root`. Empty where there are none.
     pub assets_named_at_root: &'a [u8],
     /// `CompiledProgram::refused_data`. Empty where no parser refused a file.
+    #[cfg_attr(mordant, allow(stringly_error))] // Bytes of the executable.
     pub refused_data: &'a [u8],
     /// `CompiledProgram::loaders_given_to_build`. Empty where the build was given none.
     pub loaders_given_to_build: &'a [u8],

@@ -33,6 +33,7 @@ impl Entry {
         Entry {
             key: (is_closing_note, file, line, column, code, text),
             message,
+            module_not_found: None,
         }
     }
 }
@@ -172,10 +173,9 @@ impl Diagnostics {
     fn drop_second_error_of_import(&mut self) {
         let missing = std::mem::take(&mut self.missing_at_load);
         self.entries.retain(|entry| {
-            let (_, file, _, _, code, text) = &entry.key;
-            *code != 2307
-                || entry.message.kind != Kind::Warn
-                || !missing.contains(&(file.clone(), text.clone()))
+            let module = entry.module_not_found.clone();
+            entry.message.kind != Kind::Warn
+                || !module.is_some_and(|it| missing.contains(&(entry.key.1.clone(), it)))
         });
     }
 

@@ -120,14 +120,27 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       expect(await server.finish(200)).toBe("");
     }, 60_000);
     if (!isInParts) return;
+    test("light clients are not reset for a cache that grows", async () => {
+      using server = await start("serve", 200);
+      await server.ask("/fill/178");
+      await times(8, async () => {
+        for (let n = 0; n < 7500; n++) await server.ask("/creep", "x");
+      });
+      expect(await server.finish(240)).toBe("");
+    }, 120_000);
+    test("pieces also waste little in half of the heap", async () => {
+      const [isIntact, peak] = (await run(["./holding", "8200-9000", "14"], within(1750))).split(" ");
+      expect([isIntact, +peak <= 1750]).toEqual(["true", true]);
+    }, 120_000);
     test("the parts of a cookie are not listed", async () => {
       await build("cookies");
       expect(await run(["./cookies", "2e7"])).toBe("/x 2 true\n");
     }, 300_000);
     test("uploads that end together are not there twice", async () => {
       using server = await start("serve");
-      const body = Buffer.alloc(4e6);
-      const sockets = await times(75, () => server.begin("/keep/75", body));
+      const body = Buffer.alloc(7.5e6);
+      const sockets = await times(40, () => server.begin("/keep/40", body));
+      for (let n = 0; n < 1000 && +(await server.ask("/peak")) < 286; n++);
       await Promise.all(sockets.map(socket => (socket.write("."), once(socket, "data"))));
       expect(await server.finish(390)).toBe("");
     }, 60_000);

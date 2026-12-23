@@ -13,6 +13,7 @@ async function answer(path, read) {
   const [, name, value] = path.split("/");
   if (name === "peak") return peak();
   if (name === "upload") return await read();
+  if (name === "creep") return (++arrivals % 2500 || kept.push(megabytes(1)), "ok");
   if (name === "meet") return (await meet(+value), "ok");
   if (name === "fill") {
     while (peak() < +value) kept.push(megabytes(1));

@@ -17,6 +17,14 @@ static struct {
     MonotonicTime since, heardAt;
 } leader;
 static bool hasRefused, hasAdmitted;
+// Each event earns 1 KB, and each new low of the memory is paid for. While some is left, clients are not what fills it.
+static int64_t credit, lowest;
+static void charge(Memory::Level level)
+{
+    int64_t most = level.reserve / 4;
+    credit = std::clamp<int64_t>(credit - std::max<int64_t>(lowest - level.left, 0), -(128 << 10), most);
+    lowest = std::clamp(lowest, level.left - most, level.left);
+}
 
 // Of the memory or of the heap, whichever has less left.
 static Memory::Level tightest()
@@ -53,13 +61,14 @@ static bool admits(int fd, bool isListener)
         if (Memory::isStale())
             Memory::runtime->check();
         auto level = tightest();
+        charge(level);
         threshold = std::min(level.reserve, std::max(threshold, level.left > 2 * lastResort(level) ? level.left / 2 : 0));
         if (threshold && level.left < threshold) [[unlikely]]
             pausedAt = MonotonicTime::now(), reliefIsDue = {};
         else if (!narrowUntil) [[likely]]
-            return true;
+            return credit += 1024, true;
     }
-    return isExempt(fd, isListener) ? hasAdmitted = true : !(hasRefused = true);
+    return isExempt(fd, isListener) ? (credit += 1024 * !pausedAt, hasAdmitted = true) : !(hasRefused = true);
 }
 
 NEVER_INLINE static void reviewPause()
@@ -72,12 +81,13 @@ NEVER_INLINE static void reviewPause()
     auto now = MonotonicTime::now();
     auto level = tightest();
     if (int64_t lower = level.left / 4 * 3; lower < std::min(threshold, level.reserve)) {
-        if (isNew || now < pausedAt + patience)
+        bool areLight = (charge(level), credit > 0);
+        if (!areLight && (isNew || now < pausedAt + patience))
             return void(reliefIsDue = std::min(now + std::max(2 * (now - start), 10_ms), pausedAt + patience));
         threshold = lower;
-        if (level.left < lastResort(level)) {
+        if (level.left < lastResort(level) / (areLight ? 4 : 1)) {
             // Far beyond the limit, that is evidently none.
-            if (level.isFatal && level.left > -level.reserve && Network::resetSomeClients())
+            if (!areLight && level.isFatal && level.left > -level.reserve && Network::resetSomeClients())
                 return threshold = lastResort(level), pausedAt = now, void(reliefIsDue = now + 10_ms);
             threshold = 0;
         }

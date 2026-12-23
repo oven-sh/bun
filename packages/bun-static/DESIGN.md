@@ -820,14 +820,14 @@ The limit is that of the tightest control group, or else the machine's memory (`
 - **It frees what it can** (`pressure.h`): first free pages, then the garbage of both heaps. That is repeated whenever half of the rest is used, so data that is alive costs a few collections. Garbage among live cells gives no pages back, so later collections come before its holes are used up (`ceiling_bytes`).
 - **It avoids second copies.** A large array gives up its old pages as it moves, and a large result of the engine stays a handle.
 - **Clients wait** (`natives/StaticAdmission.h`), also when the heap is nearly full. Both event loops pass over the events that would accept a TCP client or read from a client. Writes, timers, closes and the program's own connections go on, since they free memory. For a second afterwards, only one client at a time may send much, so that uploads end.
-- **No pause lasts.** What the program holds may only be freed by further input. So after 400 ms it gets another quarter of what is left.
+- **No pause lasts.** What the program holds may only be freed by further input. So after 400 ms it gets another quarter of what is left. If less than 1 KB has stayed for each event, as with a cache that grows slowly, clients neither wait nor are reset.
 - **In the last 64th,** at most 32 MB, a pause that has not helped resets the eighth of the clients that have sent most or have most output waiting. That needs a limit at which the process would be killed, and a process that uses most of it.
 
 Parsed data and short slices are made for speed at first. While a heap of more than 48 MB (8 MB with little memory) keeps an eighth of what is made, short strings are shared, and parsed records and lists get no spare room (`is_frugal`).
 
 ### Spans
 
-A cell of 4.1 KB takes a page of 8 KB, and one of 8.1 KB takes two. Once such cells have more than 8 MB and an eighth of the heap, new strings and bytes of 2 to 32 KB lie across runs of 9 to 15 pages, where they waste at most a ninth (`spans.h`). They have no references and never move. A string there cannot be shelved, so long ones get their own pages again once a third of the heap is used.
+A cell of 4.1 KB takes a page of 8 KB, and one of 8.1 KB takes two. Once such cells have more than 8 MB and an eighth of the heap, new strings and bytes of 2 to 32 KB lie across runs of 9 to 15 pages, where they waste at most a ninth (`spans.h`). They have no references and never move. A string there cannot be shelved, so long ones get their own pages again once a third of the heap is used, unless the memory will run out first.
 
 ### Turns
 

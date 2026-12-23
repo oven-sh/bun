@@ -20,6 +20,9 @@
  *           console.log("nasm\n",f([...j.bcm.nasm,...j.crypto.nasm]))'
  */
 
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { assert } from "../error.ts";
 import { quote } from "../shell.ts";
 import type { Dependency, DirectBuild } from "../source.ts";
 import { LIBC_ALLOCATION_SYMBOLS, depSourceDir } from "../source.ts";
@@ -46,6 +49,15 @@ export const boringssl: Dependency = {
   ],
 
   build: cfg => {
+    if (cfg.prebuiltBoringSSL) {
+      const { libPrefix, libSuffix } = cfg;
+      const root = depSourceDir(cfg, "boringssl");
+      const libs = ["ssl", "decrepit", "crypto"].map(name => join(root, "lib", `${libPrefix}${name}${libSuffix}`));
+      for (const path of [join(root, "include", "openssl", "ssl.h"), ...libs]) {
+        assert(existsSync(path), `boringssl:prebuilt: missing ${path}`);
+      }
+      return { kind: "direct", sources: [], libs, ...(!cfg.asan && { forbidUndefined: LIBC_ALLOCATION_SYMBOLS }) };
+    }
     // win-x64 uses NASM-syntax .asm; everything else (including win-aarch64)
     // uses gas .S that clang assembles.
     const asm = cfg.windows && cfg.x64 ? NASM : ASM;

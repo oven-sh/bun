@@ -290,7 +290,7 @@ export interface DirectBuild {
   /** Libraries that join bun's link beside the objects: a step's outputs, or files outside the graph. Absolute. */
   libs?: string[];
   /**
-   * Fail the build if any object of this dep still has an undefined
+   * Fail the build if any object or `libs` archive of this dep still has an undefined
    * reference to one of these symbols (llvm-nm over the objects, once they
    * exist). Names are matched with and without the Mach-O leading
    * underscore. The use so far: deps whose allocations bun routes to
@@ -1069,7 +1069,7 @@ function emitDirect(
   const checks =
     spec.forbidUndefined === undefined
       ? []
-      : emitForbidUndefined(n, cfg, name, spec.forbidUndefined, objects, buildDir);
+      : emitForbidUndefined(n, cfg, name, spec.forbidUndefined, [...objects, ...(spec.libs ?? [])], buildDir);
 
   // ─── Generators ───
   const steps = spec.steps ?? [];

@@ -286,6 +286,7 @@ export interface Config {
 
   // ─── Dependency modes ───
   webkit: WebKitMode;
+  prebuiltBoringSSL: boolean;
   /**
    * Deps built from a local checkout instead of the pinned tarball, keyed by
    * dep name → absolute source dir. Set via `--local-deps=name=path[,...]`;
@@ -1200,6 +1201,13 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   const vendorDir = resolve(cwd, "vendor");
 
   const localDeps = parseLocalDeps(partial.localDeps, cwd);
+  const prebuiltBoringSSL = localDeps["boringssl:prebuilt"];
+  if (prebuiltBoringSSL !== undefined) {
+    assert(!hardened && !hardenedMalloc, "boringssl:prebuilt cannot verify hardened or hardenedMalloc builds");
+    assert(localDeps.boringssl === undefined, "boringssl:prebuilt conflicts with boringssl");
+    localDeps.boringssl = prebuiltBoringSSL;
+    delete localDeps["boringssl:prebuilt"];
+  }
   const webkit = partial.webkit ?? (localDeps.WebKit !== undefined ? "local" : "prebuilt");
   if (webkit === "local") {
     localDeps.WebKit ??= expandLocalPath(process.env.BUN_WEBKIT_PATH || resolve(vendorDir, "WebKit"), cwd);
@@ -1560,6 +1568,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     ci,
     buildkite,
     webkit,
+    prebuiltBoringSSL: prebuiltBoringSSL !== undefined,
     localDeps,
     packageManager,
     cwd,
@@ -1944,7 +1953,10 @@ export function formatConfig(cfg: Config, exe: string): string {
   if (!cfg.canary) features.push("canary:off");
   // Non-default modes — show so you notice when a build is unusual.
   if (cfg.webkit !== "prebuilt") features.push(`webkit:${cfg.webkit}`);
-  for (const name of Object.keys(cfg.localDeps)) if (name !== "WebKit") features.push(`local:${name}`);
+  for (const name of Object.keys(cfg.localDeps)) {
+    if (name === "WebKit") continue;
+    features.push(`local:${name}${name === "boringssl" && cfg.prebuiltBoringSSL ? ":prebuilt" : ""}`);
+  }
   if (cfg.packageManager !== "bun") features.push(`package-manager:${cfg.packageManager}`);
   // Version pin overrides — show an identifying value so you catch "forgot
   // to revert my WebKit test branch" before the build goes weird. Strip the

@@ -119,7 +119,7 @@ describe.concurrent("bun lint --doctor", () => {
 You can remove: eslint, eslint-plugin-never-imported
 Still needed:   eslint-plugin-first, eslint-plugin-second (their rules run in JavaScript)
                 eslint-plugin-react-hooks (eslint.config.js loads it)
-Not checked:    other tools' configs, CI files, Git hooks
+Not checked:    imports in your code, other tools' configs, CI files, Git hooks
 `);
       expect(isUntouched).toBe(true);
       expect(exitCode).toBe(0);
@@ -153,7 +153,7 @@ Not checked:    other tools' configs, CI files, Git hooks
             { name: "eslint-plugin-react-hooks", reason: "config", by: "eslint.config.js" },
             { name: "eslint-plugin-second", reason: "rules", by: null },
           ],
-          not_checked: ["other tools' configs", "CI files", "Git hooks"],
+          not_checked: ["imports in your code", "other tools' configs", "CI files", "Git hooks"],
         },
         notes: [],
       });
@@ -223,7 +223,7 @@ Not checked:    other tools' configs, CI files, Git hooks
 
 You can remove: oxlint, oxlint-tsgolint
 Still needed:   eslint-plugin-first (its rules run in JavaScript)
-Not checked:    other tools' configs, CI files, Git hooks
+Not checked:    imports in your code, other tools' configs, CI files, Git hooks
 `);
       expect(isUntouched).toBe(true);
       expect(exitCode).toBe(0);
@@ -425,7 +425,7 @@ eslint.config.js is ignored because the project also has an oxlint config. Use -
     expect(JSON.parse(stdout).packages).toEqual({
       removable: names.toSorted(),
       needed: [],
-      not_checked: ["other tools' configs", "CI files", "Git hooks"],
+      not_checked: ["imports in your code", "other tools' configs", "CI files", "Git hooks"],
     });
     expect(exitCode).toBe(0);
   });
@@ -467,7 +467,7 @@ Still needed:   @scope/eslint-config-cli (lint-staged runs it)
                 eslint-config-of-the-plugin (eslint-plugin-of-vite needs it)
                 eslint-plugin-of-vite (vite-plugin-eslint needs it)
                 oxlint (the "lint:ox" script runs it)
-Not checked:    other tools' configs, CI files, Git hooks
+Not checked:    imports in your code, other tools' configs, CI files, Git hooks
 `);
     expect(JSON.parse(json.stdout).packages).toEqual({
       removable: ["eslint-plugin-free"],
@@ -478,7 +478,7 @@ Not checked:    other tools' configs, CI files, Git hooks
         { name: "eslint-plugin-of-vite", reason: "dependent", by: "vite-plugin-eslint" },
         { name: "oxlint", reason: "script", by: "lint:ox" },
       ],
-      not_checked: ["other tools' configs", "CI files", "Git hooks"],
+      not_checked: ["imports in your code", "other tools' configs", "CI files", "Git hooks"],
     });
     expect(text.exitCode).toBe(0);
   });
@@ -508,7 +508,7 @@ Not checked:    other tools' configs, CI files, Git hooks
     expect(stdout).toEndWith(`
 You can remove: oxlint, oxlint-tsgolint
 Still needed:   shared-config (oxlint.config.mts loads it)
-Not checked:    other tools' configs, CI files, Git hooks
+Not checked:    imports in your code, other tools' configs, CI files, Git hooks
 `);
     expect(exitCode).toBe(0);
   });
@@ -557,7 +557,7 @@ You can remove: eslint-plugin-only-in-meta, eslint-plugin-optional, eslint-plugi
 Still needed:   eslint-plugin-dependency-too, eslint-plugin-not-optional (shared-config needs them)
                 eslint-plugin-loaded (eslint.config.js loads it)
                 eslint-plugin-required-by-another (other-config needs it)
-Not checked:    other tools' configs, CI files, Git hooks
+Not checked:    imports in your code, other tools' configs, CI files, Git hooks
 `);
     expect(exitCode).toBe(0);
   });

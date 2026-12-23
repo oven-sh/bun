@@ -732,9 +732,9 @@ fn format(
         Some(Kind::Toml) => {
             let done = bun_format::toml::format(text, options, &mut out);
             if done == Err(FormatError::SyntaxError)
-                && let Some((error, offset)) = bun_format::toml::syntax_error(text)
+                && let Some((message, offset)) = bun_format::toml::syntax_error(text)
             {
-                let error = Problem::at(text, error.to_string().as_bytes(), offset);
+                let error = Problem::at(text, &message, offset);
                 return Err(match options.flavor.is_oxfmt() {
                     true => Failure::Unread(error),
                     false => Failure::Syntax(error),

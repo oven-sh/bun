@@ -23,7 +23,6 @@
 //! - strings are UTF-8; non-ASCII content is re-encoded to UTF-16 EStrings
 //!   so both the JS conversion and the printer paths agree
 
-use bstr::BStr;
 use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVec;
 use bun_alloc::ArenaVecExt as _;
@@ -31,7 +30,6 @@ use bun_ast::expr::Store;
 use bun_ast::{self, E, Expr, ExprData, Loc, Log, Source, StoreRef};
 use bun_collections::HashMap;
 use bun_core::{self, StackCheck};
-use core::fmt;
 
 /// Tracks how a table or array came to exist, which decides whether later
 /// syntax may extend it. See "Table" and "Array of Tables" in the spec.
@@ -62,7 +60,7 @@ struct Meta {
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum PErr {
-    /// See `Scanner::error`.
+    /// Already logged.
     Syntax,
     Oom,
     StackOverflow,
@@ -75,192 +73,6 @@ impl From<bun_alloc::AllocError> for PErr {
 }
 
 type PResult<T> = Result<T, PErr>;
-
-#[derive(Debug, thiserror::Error)]
-pub enum SyntaxError {
-    #[error("Syntax error")]
-    Other,
-    #[error("TOML document is too large to parse (2 GiB maximum)")]
-    TooLarge,
-    #[error("Bare carriage return is not allowed; use \\r\\n or \\n")]
-    BareCr,
-    #[error("Expected a newline or end of file after a table header")]
-    AfterHeader,
-    #[error("Expected a newline or end of file after a key/value pair")]
-    AfterKeyval,
-    #[error("Strings must be quoted")]
-    Unquoted,
-    #[error("Strings must be quoted: \"{}\"", BStr::new(.0))]
-    UnquotedWord(Box<[u8]>),
-    #[error("Underscores in numbers must be surrounded by digits")]
-    Underscore,
-    #[error("A hex escape must be followed by exactly {0} hex digits")]
-    ShortHexEscape(usize),
-    #[error("A Unicode escape must be followed by exactly {0} hex digits")]
-    ShortUnicodeEscape(usize),
-    #[error("Invalid UTF-8 byte sequence")]
-    InvalidUtf8,
-    #[error("Missing value after '='; values must be on the same line")]
-    ValueOnNextLine,
-    #[error("Missing value after '='")]
-    MissingValue,
-    #[error("Invalid date: expected a 4-digit year")]
-    YearDigits,
-    #[error("Invalid date: expected '-' after the year")]
-    DashAfterYear,
-    #[error("Invalid date: expected a 2-digit month")]
-    MonthDigits,
-    #[error("Invalid date: expected '-' after the month")]
-    DashAfterMonth,
-    #[error("Invalid date: expected a 2-digit day")]
-    DayDigits,
-    #[error("Invalid date: month must be between 01 and 12")]
-    MonthRange,
-    #[error("Invalid date: day is out of range for the month")]
-    DayRange,
-    #[error("Invalid date-time offset: expected 2-digit hours")]
-    OffsetHourDigits,
-    #[error("Invalid date-time offset: expected ':' between hours and minutes")]
-    OffsetColon,
-    #[error("Invalid date-time offset: expected 2-digit minutes")]
-    OffsetMinuteDigits,
-    #[error("Invalid date-time offset: hours must be between 00 and 23")]
-    OffsetHourRange,
-    #[error("Invalid date-time offset: minutes must be between 00 and 59")]
-    OffsetMinuteRange,
-    #[error("Invalid time: expected 2-digit hours")]
-    HourDigits,
-    #[error("Invalid time: expected ':' after hours")]
-    ColonAfterHours,
-    #[error("Invalid time: expected 2-digit minutes")]
-    MinuteDigits,
-    #[error("Invalid time: hours must be between 00 and 23")]
-    HourRange,
-    #[error("Invalid time: minutes must be between 00 and 59")]
-    MinuteRange,
-    #[error("Invalid time: expected 2-digit seconds")]
-    SecondDigits,
-    #[error("Invalid time: seconds must be between 00 and 60")]
-    SecondRange,
-    #[error("Invalid time: expected at least one digit of fractional seconds")]
-    FractionDigits,
-    #[error("A sign is not allowed on hexadecimal, octal, or binary integers")]
-    SignedRadix,
-    #[error("Leading zeros are not allowed in numbers")]
-    LeadingZeros,
-    #[error("A decimal point must be followed by at least one digit")]
-    EmptyFraction,
-    #[error("An exponent must contain at least one digit")]
-    EmptyExponent,
-    #[error("Invalid number")]
-    InvalidNumber,
-    #[error("Integer is outside the 64-bit signed range")]
-    IntegerOverflow,
-    #[error(
-        "Integer cannot be losslessly represented as a JavaScript number; it must be within +/-(2^53 - 1)"
-    )]
-    UnsafeInteger,
-    #[error("Expected at least one digit after the radix prefix")]
-    EmptyRadix,
-    #[error("Too many quotes at the end of a multi-line string")]
-    TooManyQuotes,
-    #[error("Unterminated string")]
-    UnterminatedString,
-    #[error("Unterminated string; newlines must be escaped in basic strings")]
-    NewlineInBasicString,
-    #[error("Unterminated string; literal strings cannot contain newlines")]
-    NewlineInLiteralString,
-    #[error("Unterminated escape sequence")]
-    UnterminatedEscape,
-    #[error("Escaped code point must be a Unicode scalar value")]
-    InvalidCodePoint,
-    #[error("Unterminated inline table; expected '}}'")]
-    UnterminatedInlineTable,
-    #[error("Unterminated array; expected ']'")]
-    UnterminatedArray,
-    #[error("Expected a newline but found {0}")]
-    ExpectedNewline(Found),
-    #[error("Expected a key but found {0}")]
-    ExpectedKey(Found),
-    #[error("Expected '=' after a key but found {0}")]
-    ExpectedEquals(Found),
-    #[error("Expected ']]' to close an array-of-tables header but found {0}")]
-    UnclosedArrayHeader(Found),
-    #[error("Expected ']' to close a table header but found {0}")]
-    UnclosedTableHeader(Found),
-    #[error("Expected ',' or '}}' in an inline table but found {0}")]
-    ExpectedInlineComma(Found),
-    #[error("Expected ',' or ']' in an array but found {0}")]
-    ExpectedArrayComma(Found),
-    #[error("Expected a value but found {0}")]
-    ExpectedValue(Found),
-    #[error("Expected a number but found {0}")]
-    ExpectedNumber(Found),
-    #[error("Invalid digit in number: {0}")]
-    InvalidDigit(Found),
-    #[error("Unexpected character after a value: {0}")]
-    AfterValue(Found),
-    #[error("Invalid escape sequence: {0}")]
-    InvalidEscape(Found),
-    #[error("Control character is not allowed in a comment: {0}")]
-    ControlInComment(Found),
-    #[error("Control character must be escaped in a string: {0}")]
-    ControlInBasicString(Found),
-    #[error("Control character is not allowed in a literal string: {0}")]
-    ControlInLiteralString(Found),
-    #[error("Cannot redefine table{0} as an array of tables")]
-    TableAsArray(Key),
-    #[error("Cannot redefine inline table{0}")]
-    RedefinedInlineTable(Key),
-    #[error("Cannot redefine table{0}")]
-    RedefinedTable(Key),
-    #[error("Cannot extend inline table{0}")]
-    ExtendedInlineTable(Key),
-    #[error("Cannot extend array{0}")]
-    ExtendedArray(Key),
-    #[error("Cannot redefine array of tables{0} as a table")]
-    ArrayAsTable(Key),
-    #[error("Cannot redefine key{0} as an array of tables")]
-    KeyAsArray(Key),
-    #[error("Cannot redefine key{0} as a table")]
-    KeyAsTable(Key),
-    #[error("Cannot redefine key{0}")]
-    RedefinedKey(Key),
-    #[error("Cannot extend table{0} with a dotted key")]
-    ExtendedTable(Key),
-}
-
-/// What is at the position of the error.
-#[derive(Debug)]
-pub enum Found {
-    Eof,
-    Redacted,
-    Byte(u8),
-}
-
-impl fmt::Display for Found {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Found::Eof => f.write_str("end of file"),
-            Found::Redacted => f.write_str("(redacted)"),
-            Found::Byte(c) if c.is_ascii_graphic() => write!(f, "'{}'", c as char),
-            Found::Byte(c) => write!(f, "(0x{c:02X})"),
-        }
-    }
-}
-
-/// `None` when redacting.
-#[derive(Debug)]
-pub struct Key(Option<Box<[u8]>>);
-
-impl fmt::Display for Key {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.0 {
-            Some(key) => write!(f, " '{}'", BStr::new(key)),
-            None => Ok(()),
-        }
-    }
-}
 
 /// A decoded key segment: the key text (borrowed from the source or built in
 /// the bump arena when escapes were involved) plus its source position.
@@ -388,26 +200,33 @@ impl TOML {
     /// The tokens of `text` in its order, for who wants a document as it is written. The syntax is
     /// what [`TOML::parse`] takes. What tables and keys mean is not looked at (a key can be there
     /// twice), and an integer can have any size. `Err`: what is wrong with the syntax, and at which byte.
-    pub fn tokens(text: &[u8]) -> Result<Vec<Token>, (SyntaxError, usize)> {
-        if text.len() > Source::MAX_PARSEABLE_LEN {
-            return Err((SyntaxError::TooLarge, 0));
-        }
+    pub fn tokens(text: &[u8]) -> Result<Vec<Token>, (Vec<u8>, usize)> {
+        let source = Source::init_path_string(b"".as_slice(), text);
+        let mut log = Log::init();
         let bump = Bump::new();
+        let is_short_enough = source.check_parseable_len(&log, "TOML document").is_ok();
         let mut tokenizer = Tokenizer {
             scanner: Scanner {
                 src: text,
                 pos: 0,
                 bump: &bump,
-                error: (SyntaxError::Other, 0),
+                source: &source,
+                log: &mut log,
                 redact: false,
                 keeps_text: true,
             },
             tokens: Vec::new(),
         };
-        if tokenizer.document().is_ok() {
+        if is_short_enough && tokenizer.document().is_ok() {
             return Ok(tokenizer.tokens);
         }
-        Err(tokenizer.scanner.error)
+        Err(match log.msgs.get_mut().first() {
+            Some(first) => (
+                first.data.text.to_vec(),
+                first.data.location.as_ref().map_or(0, |it| it.offset),
+            ),
+            None => (b"Syntax error".to_vec(), 0),
+        })
     }
 
     pub fn parse<'a>(
@@ -422,7 +241,8 @@ impl TOML {
                 src: source.contents.as_ref(),
                 pos: 0,
                 bump,
-                error: (SyntaxError::Other, 0),
+                source,
+                log,
                 redact: redact_logs,
                 keeps_text: false,
             },
@@ -434,19 +254,7 @@ impl TOML {
         };
         match parser.parse_root() {
             Ok(root) => Ok(root),
-            Err(PErr::Syntax) => {
-                let (error, pos) = parser.scanner.error;
-                log.add_error_fmt_opts(
-                    format_args!("{error}"),
-                    bun_ast::AddErrorOptions {
-                        source: Some(source),
-                        loc: loc_of(pos),
-                        len: 0,
-                        redact_sensitive_information: redact_logs,
-                    },
-                );
-                Err(crate::Error::SyntaxError)
-            }
+            Err(PErr::Syntax) => Err(crate::Error::SyntaxError),
             Err(PErr::Oom) => Err(crate::Error::Alloc(bun_alloc::AllocError)),
             Err(PErr::StackOverflow) => Err(crate::Error::StackOverflow),
         }
@@ -454,6 +262,9 @@ impl TOML {
 }
 
 const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
+
+const BARE_CR: &[u8] = b"Bare carriage return is not allowed; use \\r\\n or \\n";
+const UNDERSCORE_IN_NUMBER: &[u8] = b"Underscores in numbers must be surrounded by digits";
 
 /// TOML says excess fractional-second precision "should be truncated, not
 /// rounded"; Temporal rejects more than its 9 digits, so drop the rest here.
@@ -492,36 +303,64 @@ fn loc_of(pos: usize) -> Loc {
 /// Owns the byte cursor. The only component that reads source bytes; every
 /// public method scans one token (or one fixed construct) for one grammar
 /// position and skips exactly the leading trivia that position allows.
-struct Scanner<'a> {
+struct Scanner<'a, 'log> {
     src: &'a [u8],
     pos: usize,
     bump: &'a Bump,
-    /// For `PErr::Syntax`, with the byte it is at.
-    error: (SyntaxError, usize),
+    source: &'a Source<'a>,
+    log: &'log Log,
     redact: bool,
     /// The caller goes by the text of a number, so its value need not fit anything.
     keeps_text: bool,
 }
 
-impl<'a> Scanner<'a> {
+impl<'a, 'log> Scanner<'a, 'log> {
     // ── error helpers ──────────────────────────────────────────────────────
 
-    fn err(&mut self, pos: usize, error: SyntaxError) -> PErr {
-        self.error = (error, pos);
+    fn err(&mut self, pos: usize, msg: &'static [u8]) -> PErr {
+        self.err_fmt(pos, format_args!("{}", bstr::BStr::new(msg)))
+    }
+
+    fn err_fmt(&mut self, pos: usize, args: core::fmt::Arguments<'_>) -> PErr {
+        self.log.add_error_fmt_opts(
+            args,
+            bun_ast::AddErrorOptions {
+                source: Some(self.source),
+                loc: loc_of(pos),
+                len: 0,
+                redact_sensitive_information: self.redact,
+            },
+        );
         PErr::Syntax
     }
 
-    fn err_keyed(&mut self, pos: usize, error: fn(Key) -> SyntaxError, key: &[u8]) -> PErr {
-        self.err(pos, error(Key((!self.redact).then(|| key.into()))))
+    /// `{before} '{key}'{after}`; the key text is omitted when redacting.
+    fn err_keyed(
+        &mut self,
+        pos: usize,
+        before: &'static str,
+        key: &[u8],
+        after: &'static str,
+    ) -> PErr {
+        if self.redact {
+            self.err_fmt(pos, format_args!("{}{}", before, after))
+        } else {
+            self.err_fmt(
+                pos,
+                format_args!("{} '{}'{}", before, bstr::BStr::new(key), after),
+            )
+        }
     }
 
-    fn err_char(&mut self, pos: usize, error: fn(Found) -> SyntaxError) -> PErr {
-        let found = match self.src.get(pos) {
-            None => Found::Eof,
-            Some(_) if self.redact => Found::Redacted,
-            Some(&c) => Found::Byte(c),
-        };
-        self.err(pos, error(found))
+    fn err_char(&mut self, pos: usize, what: &'static str) -> PErr {
+        match self.src.get(pos).copied() {
+            None => self.err_fmt(pos, format_args!("{} end of file", what)),
+            Some(_) if self.redact => self.err_fmt(pos, format_args!("{} (redacted)", what)),
+            Some(c) if c.is_ascii_graphic() => {
+                self.err_fmt(pos, format_args!("{} '{}'", what, c as char))
+            }
+            Some(c) => self.err_fmt(pos, format_args!("{} (0x{:02X})", what, c)),
+        }
     }
 
     /// A bare word in value position is almost always an unquoted string,
@@ -532,9 +371,15 @@ impl<'a> Scanner<'a> {
             end += 1;
         }
         if self.redact || end == pos {
-            return self.err(pos, SyntaxError::Unquoted);
+            return self.err(pos, b"Strings must be quoted");
         }
-        self.err(pos, SyntaxError::UnquotedWord(self.src[pos..end].into()))
+        self.err_fmt(
+            pos,
+            format_args!(
+                "Strings must be quoted: \"{}\"",
+                bstr::BStr::new(&self.src[pos..end])
+            ),
+        )
     }
 
     // ── byte cursor ────────────────────────────────────────────────────────
@@ -577,10 +422,10 @@ impl<'a> Scanner<'a> {
                     self.pos += 2;
                     Ok(())
                 } else {
-                    Err(self.err(self.pos, SyntaxError::BareCr))
+                    Err(self.err(self.pos, BARE_CR))
                 }
             }
-            _ => Err(self.err_char(self.pos, SyntaxError::ExpectedNewline)),
+            _ => Err(self.err_char(self.pos, "Expected a newline but found")),
         }
     }
 
@@ -597,11 +442,13 @@ impl<'a> Scanner<'a> {
                     if self.peek_at(self.pos + 1) == b'\n' {
                         return Ok(());
                     }
-                    return Err(self.err(self.pos, SyntaxError::BareCr));
+                    return Err(self.err(self.pos, BARE_CR));
                 }
                 b'\t' => self.pos += 1,
                 c if c < 0x20 || c == 0x7F => {
-                    return Err(self.err_char(self.pos, SyntaxError::ControlInComment));
+                    return Err(
+                        self.err_char(self.pos, "Control character is not allowed in a comment:")
+                    );
                 }
                 _ => self.pos += 1,
             }
@@ -628,7 +475,7 @@ impl<'a> Scanner<'a> {
         // A TOML document must be valid UTF-8 as a whole.
         let validation = bun_simdutf_sys::simdutf::validate::with_errors::utf8(self.src);
         if !validation.is_successful() {
-            return Err(self.err(validation.count, SyntaxError::InvalidUtf8));
+            return Err(self.err(validation.count, b"Invalid UTF-8 byte sequence"));
         }
         // Skip a leading byte-order mark.
         if self.src.starts_with(b"\xEF\xBB\xBF") {
@@ -684,7 +531,7 @@ impl<'a> Scanner<'a> {
                     pos,
                 })
             }
-            _ => Err(self.err_char(pos, SyntaxError::ExpectedKey)),
+            _ => Err(self.err_char(pos, "Expected a key but found")),
         }
     }
 
@@ -707,7 +554,7 @@ impl<'a> Scanner<'a> {
                 self.pos += 1;
                 Ok(KeyvalSep::Equals)
             }
-            _ => Err(self.err_char(self.pos, SyntaxError::ExpectedEquals)),
+            _ => Err(self.err_char(self.pos, "Expected '=' after a key but found")),
         }
     }
 
@@ -724,17 +571,23 @@ impl<'a> Scanner<'a> {
                 self.pos += 1;
                 if header == HeaderKind::ArrayOfTables {
                     if self.peek() != b']' {
-                        return Err(self.err_char(self.pos, SyntaxError::UnclosedArrayHeader));
+                        return Err(self.err_char(
+                            self.pos,
+                            "Expected ']]' to close an array-of-tables header but found",
+                        ));
                     }
                     self.pos += 1;
                 }
                 Ok(HeaderSep::Close)
             }
             _ => Err(match header {
-                HeaderKind::ArrayOfTables => {
-                    self.err_char(self.pos, SyntaxError::UnclosedArrayHeader)
+                HeaderKind::ArrayOfTables => self.err_char(
+                    self.pos,
+                    "Expected ']]' to close an array-of-tables header but found",
+                ),
+                HeaderKind::Table => {
+                    self.err_char(self.pos, "Expected ']' to close a table header but found")
                 }
-                HeaderKind::Table => self.err_char(self.pos, SyntaxError::UnclosedTableHeader),
             }),
         }
     }
@@ -759,10 +612,13 @@ impl<'a> Scanner<'a> {
         self.skip_ws();
         match self.peek() {
             b'\n' | b'\r' => {
-                return Err(self.err(self.pos, SyntaxError::ValueOnNextLine));
+                return Err(self.err(
+                    self.pos,
+                    b"Missing value after '='; values must be on the same line",
+                ));
             }
             0 if self.at_eof() => {
-                return Err(self.err(self.pos, SyntaxError::MissingValue));
+                return Err(self.err(self.pos, b"Missing value after '='"));
             }
             _ => {}
         }
@@ -784,7 +640,7 @@ impl<'a> Scanner<'a> {
     }
 
     /// After a list element: `ws-comment-newline` then `,` or the closer.
-    fn scan_list_sep(&mut self, close: u8, what: fn(Found) -> SyntaxError) -> PResult<ListSep> {
+    fn scan_list_sep(&mut self, close: u8, what: &'static str) -> PResult<ListSep> {
         self.skip_ws_comment_newline()?;
         let c = self.peek();
         if c == b',' {
@@ -800,7 +656,7 @@ impl<'a> Scanner<'a> {
 
     /// After an expression: optional whitespace, optional comment, then a
     /// newline or EOF.
-    fn scan_line_end(&mut self, otherwise: SyntaxError) -> PResult<()> {
+    fn scan_line_end(&mut self, after: &'static [u8]) -> PResult<()> {
         self.skip_ws();
         if self.peek() == b'#' {
             self.skip_comment()?;
@@ -810,7 +666,13 @@ impl<'a> Scanner<'a> {
         }
         match self.peek() {
             b'\n' | b'\r' => self.expect_newline(),
-            _ => Err(self.err(self.pos, otherwise)),
+            _ => Err(self.err_fmt(
+                self.pos,
+                format_args!(
+                    "Expected a newline or end of file after {}",
+                    bstr::BStr::new(after)
+                ),
+            )),
         }
     }
 
@@ -855,7 +717,7 @@ impl<'a> Scanner<'a> {
             }
             b'i' | b'n' | b'+' | b'-' | b'0'..=b'9' => self.scan_number_or_datetime()?,
             c if c.is_ascii_alphabetic() => return Err(self.err_unquoted_string(pos)),
-            _ => return Err(self.err_char(pos, SyntaxError::ExpectedValue)),
+            _ => return Err(self.err_char(pos, "Expected a value but found")),
         };
         Ok(ValueToken { pos, data })
     }
@@ -908,7 +770,7 @@ impl<'a> Scanner<'a> {
     }
 
     /// Exactly `n` ASCII digits starting at `pos`; returns their value.
-    fn read_digits(&mut self, n: usize, what: SyntaxError) -> PResult<u32> {
+    fn read_digits(&mut self, n: usize, what: &'static [u8]) -> PResult<u32> {
         let mut value: u32 = 0;
         for _ in 0..n {
             let c = self.peek();
@@ -926,21 +788,21 @@ impl<'a> Scanner<'a> {
     fn scan_datetime_from_date(&mut self) -> PResult<(&'a [u8], E::TomlDateTimeKind)> {
         let start = self.pos;
 
-        let year = self.read_digits(4, SyntaxError::YearDigits)?;
+        let year = self.read_digits(4, b"Invalid date: expected a 4-digit year")?;
         if self.peek() != b'-' {
-            return Err(self.err(self.pos, SyntaxError::DashAfterYear));
+            return Err(self.err(self.pos, b"Invalid date: expected '-' after the year"));
         }
         self.pos += 1;
-        let month = self.read_digits(2, SyntaxError::MonthDigits)?;
+        let month = self.read_digits(2, b"Invalid date: expected a 2-digit month")?;
         if self.peek() != b'-' {
-            return Err(self.err(self.pos, SyntaxError::DashAfterMonth));
+            return Err(self.err(self.pos, b"Invalid date: expected '-' after the month"));
         }
         self.pos += 1;
         let day_pos = self.pos;
-        let day = self.read_digits(2, SyntaxError::DayDigits)?;
+        let day = self.read_digits(2, b"Invalid date: expected a 2-digit day")?;
 
         if month < 1 || month > 12 {
-            return Err(self.err(start, SyntaxError::MonthRange));
+            return Err(self.err(start, b"Invalid date: month must be between 01 and 12"));
         }
         let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
         let max_day: u32 = match month {
@@ -955,7 +817,7 @@ impl<'a> Scanner<'a> {
             }
         };
         if day < 1 || day > max_day {
-            return Err(self.err(day_pos, SyntaxError::DayRange));
+            return Err(self.err(day_pos, b"Invalid date: day is out of range for the month"));
         }
 
         // Optional time part: 'T'/'t', or a space when a time clearly follows.
@@ -987,17 +849,28 @@ impl<'a> Scanner<'a> {
             }
             b'+' | b'-' => {
                 self.pos += 1;
-                let hour = self.read_digits(2, SyntaxError::OffsetHourDigits)?;
+                let hour =
+                    self.read_digits(2, b"Invalid date-time offset: expected 2-digit hours")?;
                 if self.peek() != b':' {
-                    return Err(self.err(self.pos, SyntaxError::OffsetColon));
+                    return Err(self.err(
+                        self.pos,
+                        b"Invalid date-time offset: expected ':' between hours and minutes",
+                    ));
                 }
                 self.pos += 1;
-                let minute = self.read_digits(2, SyntaxError::OffsetMinuteDigits)?;
+                let minute =
+                    self.read_digits(2, b"Invalid date-time offset: expected 2-digit minutes")?;
                 if hour > 23 {
-                    return Err(self.err(start, SyntaxError::OffsetHourRange));
+                    return Err(self.err(
+                        start,
+                        b"Invalid date-time offset: hours must be between 00 and 23",
+                    ));
                 }
                 if minute > 59 {
-                    return Err(self.err(start, SyntaxError::OffsetMinuteRange));
+                    return Err(self.err(
+                        start,
+                        b"Invalid date-time offset: minutes must be between 00 and 59",
+                    ));
                 }
                 true
             }
@@ -1015,31 +888,34 @@ impl<'a> Scanner<'a> {
     /// `HH:MM[:SS[.frac]]` — seconds are optional in TOML 1.1.
     fn scan_time_digits(&mut self) -> PResult<()> {
         let start = self.pos;
-        let hour = self.read_digits(2, SyntaxError::HourDigits)?;
+        let hour = self.read_digits(2, b"Invalid time: expected 2-digit hours")?;
         if self.peek() != b':' {
-            return Err(self.err(self.pos, SyntaxError::ColonAfterHours));
+            return Err(self.err(self.pos, b"Invalid time: expected ':' after hours"));
         }
         self.pos += 1;
-        let minute = self.read_digits(2, SyntaxError::MinuteDigits)?;
+        let minute = self.read_digits(2, b"Invalid time: expected 2-digit minutes")?;
         if hour > 23 {
-            return Err(self.err(start, SyntaxError::HourRange));
+            return Err(self.err(start, b"Invalid time: hours must be between 00 and 23"));
         }
         if minute > 59 {
-            return Err(self.err(start, SyntaxError::MinuteRange));
+            return Err(self.err(start, b"Invalid time: minutes must be between 00 and 59"));
         }
         // Seconds are optional in TOML 1.1.
         if self.peek() == b':' {
             self.pos += 1;
             let sec_pos = self.pos;
-            let second = self.read_digits(2, SyntaxError::SecondDigits)?;
+            let second = self.read_digits(2, b"Invalid time: expected 2-digit seconds")?;
             // 60 covers leap seconds, per RFC 3339.
             if second > 60 {
-                return Err(self.err(sec_pos, SyntaxError::SecondRange));
+                return Err(self.err(sec_pos, b"Invalid time: seconds must be between 00 and 60"));
             }
             if self.peek() == b'.' {
                 self.pos += 1;
                 if !self.peek().is_ascii_digit() {
-                    return Err(self.err(self.pos, SyntaxError::FractionDigits));
+                    return Err(self.err(
+                        self.pos,
+                        b"Invalid time: expected at least one digit of fractional seconds",
+                    ));
                 }
                 while self.peek().is_ascii_digit() {
                     self.pos += 1;
@@ -1054,7 +930,7 @@ impl<'a> Scanner<'a> {
         if !is_digit(self.peek_at(self.pos.wrapping_sub(1)))
             || !is_digit(self.peek_at(self.pos + 1))
         {
-            return Err(self.err(self.pos, SyntaxError::Underscore));
+            return Err(self.err(self.pos, UNDERSCORE_IN_NUMBER));
         }
         self.pos += 1;
         Ok(())
@@ -1113,7 +989,10 @@ impl<'a> Scanner<'a> {
         // Radix-prefixed integers (unsigned only).
         if self.peek() == b'0' && matches!(self.peek_at(self.pos + 1), b'x' | b'o' | b'b') {
             if negative || self.src[start] == b'+' {
-                return Err(self.err(start, SyntaxError::SignedRadix));
+                return Err(self.err(
+                    start,
+                    b"A sign is not allowed on hexadecimal, octal, or binary integers",
+                ));
             }
             return self.scan_radix_integer();
         }
@@ -1124,7 +1003,7 @@ impl<'a> Scanner<'a> {
             if start == self.pos && self.peek().is_ascii_alphabetic() {
                 return Err(self.err_unquoted_string(start));
             }
-            return Err(self.err_char(self.pos, SyntaxError::ExpectedNumber));
+            return Err(self.err_char(self.pos, "Expected a number but found"));
         }
 
         // Integer part, accumulated as an unsigned magnitude so i64::MIN
@@ -1155,7 +1034,7 @@ impl<'a> Scanner<'a> {
             }
         }
         if digits > 1 && self.src[int_start] == b'0' {
-            return Err(self.err(int_start, SyntaxError::LeadingZeros));
+            return Err(self.err(int_start, b"Leading zeros are not allowed in numbers"));
         }
 
         let mut is_float = false;
@@ -1165,7 +1044,10 @@ impl<'a> Scanner<'a> {
             is_float = true;
             self.pos += 1;
             if !self.peek().is_ascii_digit() {
-                return Err(self.err(self.pos, SyntaxError::EmptyFraction));
+                return Err(self.err(
+                    self.pos,
+                    b"A decimal point must be followed by at least one digit",
+                ));
             }
             self.scan_decimal_digits()?;
         }
@@ -1178,7 +1060,7 @@ impl<'a> Scanner<'a> {
                 self.pos += 1;
             }
             if !self.peek().is_ascii_digit() {
-                return Err(self.err(self.pos, SyntaxError::EmptyExponent));
+                return Err(self.err(self.pos, b"An exponent must contain at least one digit"));
             }
             self.scan_decimal_digits()?;
         }
@@ -1202,7 +1084,7 @@ impl<'a> Scanner<'a> {
             };
             let value = match value {
                 Ok(v) => v,
-                Err(_) => return Err(self.err(start, SyntaxError::InvalidNumber)),
+                Err(_) => return Err(self.err(start, b"Invalid number")),
             };
             return Ok(ValueData::Number(value));
         }
@@ -1216,10 +1098,13 @@ impl<'a> Scanner<'a> {
             return Ok(ValueData::Number(0.0));
         }
         if int_overflow || magnitude > signed_limit {
-            return Err(self.err(start, SyntaxError::IntegerOverflow));
+            return Err(self.err(start, b"Integer is outside the 64-bit signed range"));
         }
         if magnitude > MAX_SAFE_INTEGER as u64 {
-            return Err(self.err(start, SyntaxError::UnsafeInteger));
+            return Err(self.err(
+                start,
+                b"Integer cannot be losslessly represented as a JavaScript number; it must be within +/-(2^53 - 1)",
+            ));
         }
         // magnitude <= 2^53 - 1, so the casts are exact.
         let signed = if negative {
@@ -1248,7 +1133,10 @@ impl<'a> Scanner<'a> {
         let is_digit = |c: u8| digit_value(c).is_some();
 
         if !is_digit(self.peek()) {
-            return Err(self.err(self.pos, SyntaxError::EmptyRadix));
+            return Err(self.err(
+                self.pos,
+                b"Expected at least one digit after the radix prefix",
+            ));
         }
 
         let mut value: u64 = 0;
@@ -1267,7 +1155,7 @@ impl<'a> Scanner<'a> {
             } else if c == b'_' {
                 self.check_underscore(is_digit)?;
             } else if c.is_ascii_alphanumeric() {
-                return Err(self.err_char(self.pos, SyntaxError::InvalidDigit));
+                return Err(self.err_char(self.pos, "Invalid digit in number:"));
             } else {
                 break;
             }
@@ -1279,10 +1167,13 @@ impl<'a> Scanner<'a> {
             return Ok(ValueData::Number(0.0));
         }
         if overflow || value > i64::MAX as u64 {
-            return Err(self.err(start, SyntaxError::IntegerOverflow));
+            return Err(self.err(start, b"Integer is outside the 64-bit signed range"));
         }
         if value as i64 > MAX_SAFE_INTEGER {
-            return Err(self.err(start, SyntaxError::UnsafeInteger));
+            return Err(self.err(
+                start,
+                b"Integer cannot be losslessly represented as a JavaScript number; it must be within +/-(2^53 - 1)",
+            ));
         }
         Ok(ValueData::Number(value as f64))
     }
@@ -1293,7 +1184,7 @@ impl<'a> Scanner<'a> {
         match self.peek() {
             0 if self.at_eof() => Ok(()),
             b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}' | b'#' => Ok(()),
-            _ => Err(self.err_char(self.pos, SyntaxError::AfterValue)),
+            _ => Err(self.err_char(self.pos, "Unexpected character after a value:")),
         }
     }
 
@@ -1308,7 +1199,10 @@ impl<'a> Scanner<'a> {
             run += 1;
         }
         if run > 5 {
-            return Err(self.err(self.pos, SyntaxError::TooManyQuotes));
+            return Err(self.err(
+                self.pos,
+                b"Too many quotes at the end of a multi-line string",
+            ));
         }
         Ok(run)
     }
@@ -1350,7 +1244,7 @@ impl<'a> Scanner<'a> {
         let mut is_ascii = true;
         loop {
             if self.at_eof() {
-                return Err(self.err(open_pos, SyntaxError::UnterminatedString));
+                return Err(self.err(open_pos, b"Unterminated string"));
             }
             let c = self.peek();
             match c {
@@ -1415,7 +1309,10 @@ impl<'a> Scanner<'a> {
                 }
                 b'\n' => {
                     if !multiline {
-                        return Err(self.err(open_pos, SyntaxError::NewlineInBasicString));
+                        return Err(self.err(
+                            open_pos,
+                            b"Unterminated string; newlines must be escaped in basic strings",
+                        ));
                     }
                     if let Some(b) = &mut buf {
                         b.push(b'\n');
@@ -1424,12 +1321,15 @@ impl<'a> Scanner<'a> {
                 }
                 b'\r' => {
                     if self.peek_at(self.pos + 1) != b'\n' {
-                        return Err(self.err(self.pos, SyntaxError::BareCr));
+                        return Err(self.err(self.pos, BARE_CR));
                     }
                     if !multiline {
                         // A CRLF in a single-line string is the same mistake
                         // as a bare LF, so it gets the same diagnostic.
-                        return Err(self.err(open_pos, SyntaxError::NewlineInBasicString));
+                        return Err(self.err(
+                            open_pos,
+                            b"Unterminated string; newlines must be escaped in basic strings",
+                        ));
                     }
                     // CRLF normalizes to LF in multi-line strings.
                     Self::materialize(self.bump, self.src, start, self.pos, &mut buf).push(b'\n');
@@ -1442,7 +1342,9 @@ impl<'a> Scanner<'a> {
                     self.pos += 1;
                 }
                 c if c < 0x20 || c == 0x7F => {
-                    return Err(self.err_char(self.pos, SyntaxError::ControlInBasicString));
+                    return Err(
+                        self.err_char(self.pos, "Control character must be escaped in a string:")
+                    );
                 }
                 c => {
                     if c >= 0x80 {
@@ -1474,23 +1376,23 @@ impl<'a> Scanner<'a> {
             // TOML 1.1
             b'e' => buf.push(0x1B),
             b'x' => {
-                let cp = self.read_hex_codepoint(SyntaxError::ShortHexEscape, 2, escape_pos)?;
+                let cp = self.read_hex_codepoint("hex escape", 2, escape_pos)?;
                 self.append_scalar(buf, cp, escape_pos, is_ascii)?;
             }
             b'u' => {
-                let cp = self.read_hex_codepoint(SyntaxError::ShortUnicodeEscape, 4, escape_pos)?;
+                let cp = self.read_hex_codepoint("Unicode escape", 4, escape_pos)?;
                 self.append_scalar(buf, cp, escape_pos, is_ascii)?;
             }
             b'U' => {
-                let cp = self.read_hex_codepoint(SyntaxError::ShortUnicodeEscape, 8, escape_pos)?;
+                let cp = self.read_hex_codepoint("Unicode escape", 8, escape_pos)?;
                 self.append_scalar(buf, cp, escape_pos, is_ascii)?;
             }
             0 if self.at_eof() => {
-                return Err(self.err(escape_pos, SyntaxError::UnterminatedEscape));
+                return Err(self.err(escape_pos, b"Unterminated escape sequence"));
             }
             _ => {
                 self.pos -= 1;
-                return Err(self.err_char(self.pos, SyntaxError::InvalidEscape));
+                return Err(self.err_char(self.pos, "Invalid escape sequence:"));
             }
         }
         Ok(())
@@ -1498,14 +1400,20 @@ impl<'a> Scanner<'a> {
 
     fn read_hex_codepoint(
         &mut self,
-        too_short: fn(usize) -> SyntaxError,
+        what: &'static str,
         digits: usize,
         escape_pos: usize,
     ) -> PResult<u32> {
         let mut value: u32 = 0;
         for _ in 0..digits {
             let Some(d) = bun_core::fmt::hex_digit_value_u32(u32::from(self.peek())) else {
-                return Err(self.err(escape_pos, too_short(digits)));
+                return Err(self.err_fmt(
+                    escape_pos,
+                    format_args!(
+                        "A {} must be followed by exactly {} hex digits",
+                        what, digits
+                    ),
+                ));
             };
             value = value * 16 + u32::from(d);
             self.pos += 1;
@@ -1521,7 +1429,10 @@ impl<'a> Scanner<'a> {
         is_ascii: &mut bool,
     ) -> PResult<()> {
         let Some(ch) = char::from_u32(cp) else {
-            return Err(self.err(escape_pos, SyntaxError::InvalidCodePoint));
+            return Err(self.err(
+                escape_pos,
+                b"Escaped code point must be a Unicode scalar value",
+            ));
         };
         if cp >= 0x80 {
             *is_ascii = false;
@@ -1553,7 +1464,7 @@ impl<'a> Scanner<'a> {
         let mut is_ascii = true;
         loop {
             if self.at_eof() {
-                return Err(self.err(open_pos, SyntaxError::UnterminatedString));
+                return Err(self.err(open_pos, b"Unterminated string"));
             }
             let c = self.peek();
             match c {
@@ -1589,7 +1500,10 @@ impl<'a> Scanner<'a> {
                 }
                 b'\n' => {
                     if !multiline {
-                        return Err(self.err(open_pos, SyntaxError::NewlineInLiteralString));
+                        return Err(self.err(
+                            open_pos,
+                            b"Unterminated string; literal strings cannot contain newlines",
+                        ));
                     }
                     if let Some(b) = &mut buf {
                         b.push(b'\n');
@@ -1598,12 +1512,15 @@ impl<'a> Scanner<'a> {
                 }
                 b'\r' => {
                     if self.peek_at(self.pos + 1) != b'\n' {
-                        return Err(self.err(self.pos, SyntaxError::BareCr));
+                        return Err(self.err(self.pos, BARE_CR));
                     }
                     if !multiline {
                         // A CRLF in a single-line string is the same mistake
                         // as a bare LF, so it gets the same diagnostic.
-                        return Err(self.err(open_pos, SyntaxError::NewlineInLiteralString));
+                        return Err(self.err(
+                            open_pos,
+                            b"Unterminated string; literal strings cannot contain newlines",
+                        ));
                     }
                     // CRLF normalizes to LF: switch to a copy if borrowing.
                     Self::materialize(self.bump, self.src, start, self.pos, &mut buf).push(b'\n');
@@ -1616,7 +1533,10 @@ impl<'a> Scanner<'a> {
                     self.pos += 1;
                 }
                 c if c < 0x20 || c == 0x7F => {
-                    return Err(self.err_char(self.pos, SyntaxError::ControlInLiteralString));
+                    return Err(self.err_char(
+                        self.pos,
+                        "Control character is not allowed in a literal string:",
+                    ));
                 }
                 c => {
                     if c >= 0x80 {
@@ -1636,12 +1556,12 @@ impl<'a> Scanner<'a> {
 
 /// Consumes tokens from the scanner and lists their ranges: [`TOML::tokens`]. The grammar is that
 /// of [`Parser`]. There is no recursion.
-struct Tokenizer<'a> {
-    scanner: Scanner<'a>,
+struct Tokenizer<'a, 'log> {
+    scanner: Scanner<'a, 'log>,
     tokens: Vec<Token>,
 }
 
-impl<'a> Tokenizer<'a> {
+impl<'a> Tokenizer<'a, '_> {
     /// A token from `start` to the cursor.
     fn push(&mut self, kind: TokenKind, start: usize) {
         self.tokens.push(Token {
@@ -1678,11 +1598,11 @@ impl<'a> Tokenizer<'a> {
                         }
                     }
                     self.push_last(close, 1 + usize::from(header == HeaderKind::ArrayOfTables));
-                    self.scanner.scan_line_end(SyntaxError::AfterHeader)?;
+                    self.scanner.scan_line_end(b"a table header")?;
                 }
                 LineStart::Key(first) => {
                     self.keyval(first)?;
-                    self.scanner.scan_line_end(SyntaxError::AfterKeyval)?;
+                    self.scanner.scan_line_end(b"a key/value pair")?;
                 }
             }
         }
@@ -1726,10 +1646,10 @@ impl<'a> Tokenizer<'a> {
                     let is_inline = close == TokenKind::InlineClose;
                     if is_after_value {
                         let separator = if is_inline {
-                            let what = SyntaxError::ExpectedInlineComma;
+                            let what = "Expected ',' or '}' in an inline table but found";
                             self.scanner.scan_list_sep(b'}', what)?
                         } else {
-                            let what = SyntaxError::ExpectedArrayComma;
+                            let what = "Expected ',' or ']' in an array but found";
                             self.scanner.scan_list_sep(b']', what)?
                         };
                         match separator {
@@ -1747,7 +1667,7 @@ impl<'a> Tokenizer<'a> {
                             InlineKey::Eof { pos } => {
                                 return Err(self
                                     .scanner
-                                    .err(pos, SyntaxError::UnterminatedInlineTable));
+                                    .err(pos, b"Unterminated inline table; expected '}'"));
                             }
                             InlineKey::Key(first) => {
                                 key = first;
@@ -1758,7 +1678,9 @@ impl<'a> Tokenizer<'a> {
                         match self.scanner.scan_array_item()? {
                             ArrayItem::Close => {}
                             ArrayItem::Eof { pos } => {
-                                return Err(self.scanner.err(pos, SyntaxError::UnterminatedArray));
+                                return Err(self
+                                    .scanner
+                                    .err(pos, b"Unterminated array; expected ']'"));
                             }
                             ArrayItem::Value(item) => {
                                 value = item;
@@ -1780,8 +1702,8 @@ const MAX_SCANNED_KEYS: usize = 64;
 
 /// Consumes tokens from the scanner and builds the `Expr` tree. Has no
 /// access to source bytes; every decision is made on a typed token.
-struct Parser<'a> {
-    scanner: Scanner<'a>,
+struct Parser<'a, 'log> {
+    scanner: Scanner<'a, 'log>,
     bump: &'a Bump,
     stack_check: StackCheck,
     /// Keyed by `E::Object::as_ptr()` / `E::Array::as_ptr()` addresses.
@@ -1792,7 +1714,7 @@ struct Parser<'a> {
     block: u32,
 }
 
-impl<'a> Parser<'a> {
+impl<'a, 'log> Parser<'a, 'log> {
     /// Every table/array reachable during parsing was created by this parser
     /// and registered in `meta` at construction.
     fn meta_of(&self, ptr: usize) -> Meta {
@@ -1819,11 +1741,11 @@ impl<'a> Parser<'a> {
                 LineStart::Eof => return Ok(root),
                 LineStart::TableOpen { header, pos } => {
                     current = self.parse_table_header(root_ptr, header, pos)?;
-                    self.scanner.scan_line_end(SyntaxError::AfterHeader)?;
+                    self.scanner.scan_line_end(b"a table header")?;
                 }
                 LineStart::Key(first) => {
                     self.parse_keyval(current, first)?;
-                    self.scanner.scan_line_end(SyntaxError::AfterKeyval)?;
+                    self.scanner.scan_line_end(b"a key/value pair")?;
                 }
             }
         }
@@ -1885,8 +1807,9 @@ impl<'a> Parser<'a> {
                             if header == HeaderKind::ArrayOfTables {
                                 return Err(self.scanner.err_keyed(
                                     header_pos,
-                                    SyntaxError::TableAsArray,
+                                    "Cannot redefine table",
                                     seg.text,
+                                    " as an array of tables",
                                 ));
                             }
                             match meta.kind {
@@ -1903,15 +1826,17 @@ impl<'a> Parser<'a> {
                                 Kind::Inline => {
                                     return Err(self.scanner.err_keyed(
                                         header_pos,
-                                        SyntaxError::RedefinedInlineTable,
+                                        "Cannot redefine inline table",
                                         seg.text,
+                                        "",
                                     ));
                                 }
                                 _ => {
                                     return Err(self.scanner.err_keyed(
                                         header_pos,
-                                        SyntaxError::RedefinedTable,
+                                        "Cannot redefine table",
                                         seg.text,
+                                        "",
                                     ));
                                 }
                             }
@@ -1919,8 +1844,9 @@ impl<'a> Parser<'a> {
                             if meta.kind == Kind::Inline {
                                 return Err(self.scanner.err_keyed(
                                     header_pos,
-                                    SyntaxError::ExtendedInlineTable,
+                                    "Cannot extend inline table",
                                     seg.text,
+                                    "",
                                 ));
                             }
                             cur = obj;
@@ -1930,16 +1856,18 @@ impl<'a> Parser<'a> {
                         if meta.kind != Kind::AotArray {
                             return Err(self.scanner.err_keyed(
                                 header_pos,
-                                SyntaxError::ExtendedArray,
+                                "Cannot extend array",
                                 seg.text,
+                                "",
                             ));
                         }
                         if last {
                             if header == HeaderKind::Table {
                                 return Err(self.scanner.err_keyed(
                                     header_pos,
-                                    SyntaxError::ArrayAsTable,
+                                    "Cannot redefine array of tables",
                                     seg.text,
+                                    " as a table",
                                 ));
                             }
                             cur = self.append_aot_elem(arr, seg.pos);
@@ -1952,12 +1880,13 @@ impl<'a> Parser<'a> {
                     } else {
                         return Err(self.scanner.err_keyed(
                             header_pos,
-                            if last && header == HeaderKind::ArrayOfTables {
-                                SyntaxError::KeyAsArray
-                            } else {
-                                SyntaxError::KeyAsTable
-                            },
+                            "Cannot redefine key",
                             seg.text,
+                            if last && header == HeaderKind::ArrayOfTables {
+                                " as an array of tables"
+                            } else {
+                                " as a table"
+                            },
                         ));
                     }
                 }
@@ -2002,8 +1931,9 @@ impl<'a> Parser<'a> {
                     let Some(obj) = found.data.e_object() else {
                         return Err(self.scanner.err_keyed(
                             seg.pos,
-                            SyntaxError::RedefinedKey,
+                            "Cannot redefine key",
                             seg.text,
+                            "",
                         ));
                     };
                     let meta = self.meta_of(obj.as_ptr() as usize);
@@ -2011,8 +1941,9 @@ impl<'a> Parser<'a> {
                     if !extendable {
                         return Err(self.scanner.err_keyed(
                             seg.pos,
-                            SyntaxError::ExtendedTable,
+                            "Cannot extend table",
                             seg.text,
+                            " with a dotted key",
                         ));
                     }
                     cur = obj;
@@ -2059,7 +1990,7 @@ impl<'a> Parser<'a> {
             match self.scanner.scan_array_item()? {
                 ArrayItem::Close => return Ok(array),
                 ArrayItem::Eof { pos } => {
-                    return Err(self.scanner.err(pos, SyntaxError::UnterminatedArray));
+                    return Err(self.scanner.err(pos, b"Unterminated array; expected ']'"));
                 }
                 ArrayItem::Value(token) => {
                     let value = self.parse_value(token)?;
@@ -2068,7 +1999,7 @@ impl<'a> Parser<'a> {
             }
             match self
                 .scanner
-                .scan_list_sep(b']', SyntaxError::ExpectedArrayComma)?
+                .scan_list_sep(b']', "Expected ',' or ']' in an array but found")?
             {
                 ListSep::Comma => {}
                 ListSep::Close => return Ok(array),
@@ -2089,7 +2020,9 @@ impl<'a> Parser<'a> {
             match self.scanner.scan_inline_key()? {
                 InlineKey::Close => break,
                 InlineKey::Eof { pos } => {
-                    return Err(self.scanner.err(pos, SyntaxError::UnterminatedInlineTable));
+                    return Err(self
+                        .scanner
+                        .err(pos, b"Unterminated inline table; expected '}'"));
                 }
                 InlineKey::Key(first) => {
                     self.parse_keyval(ptr, first)?;
@@ -2097,7 +2030,7 @@ impl<'a> Parser<'a> {
             }
             match self
                 .scanner
-                .scan_list_sep(b'}', SyntaxError::ExpectedInlineComma)?
+                .scan_list_sep(b'}', "Expected ',' or '}' in an inline table but found")?
             {
                 ListSep::Comma => {
                     // A trailing comma before '}' is allowed; a second comma
@@ -2172,7 +2105,7 @@ impl<'a> Parser<'a> {
         if self.find_key(obj, seg.text).is_some() {
             return Err(self
                 .scanner
-                .err_keyed(seg.pos, SyntaxError::RedefinedKey, seg.text));
+                .err_keyed(seg.pos, "Cannot redefine key", seg.text, ""));
         }
         let key_loc = loc_of(seg.pos);
         let key_expr = if seg.text.is_ascii() {

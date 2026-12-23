@@ -43,6 +43,8 @@ aot: trim: removed bun:sqlite and node:sqlite (sqlite): unused
 
 The whole report is longer. Read the `blocked by` lines first, then the `kept` lines.
 
+Some features depend on an argument. Brotli depends on the format of a `CompressionStream` or `DecompressionStream`, and S3 on the scheme of a `fetch()` URL. `--trim` removes such a feature only where the call itself has a constant argument, as in `new DecompressionStream("gzip")`. A format that arrives through a function parameter keeps Brotli.
+
 ## What blocks `--trim`
 
 A `blocked by` line means that your program or a dependency can run code that the compiler can't see, so `--trim` keeps more.

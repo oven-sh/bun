@@ -1,0 +1,4 @@
+{
+  "features": ["BrotliEncoder", "BrotliDecoder", "ZstdCompressor"],
+  "keptToday": ["BrotliEncoder", "BrotliDecoder", "ZstdCompressor"]
+}

@@ -14,6 +14,12 @@ const ofClassesThatNobodyMakes = [
   "Bun.udpSocket and node:dgram (udp)",
   "node:http2 (http2)",
   "node:quic (http3)",
+  // The codec of such a stream hangs on the format that the constructor is handed. The prototype object keeps none, and nor does a constructor that nothing comes to.
+  "CompressionStream and DecompressionStream",
+  "CompressionStream",
+  "DecompressionStream",
+  "Brotli compression (brotli)",
+  "zstd compression",
 ];
 const ofChildren = "Bun.spawn and Bun.spawnSync (spawn)";
 

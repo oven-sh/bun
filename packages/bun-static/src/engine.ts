@@ -817,14 +817,21 @@ export function engineProgram(snapshot: Snapshot, names: Set<string>, builtins: 
   const required = [...new Set(words)].filter(isProvided);
   // The system library may leave it to the engine.
   if (snapshot.parts?.hasSystem && program.has(/\("(node:)?ws"\)/)) required.unshift("ws");
-  const givers = !snapshot.realm.__mentions.gifts ? undefined : snapshot.parts?.hasSystem ? [] : giversOfBun(program);
+  const givers = !snapshot.realm.__mentions.gifts
+    ? undefined
+    : snapshot.parts?.hasSystem
+      ? []
+      : [...giversOfBun(program)];
+  if (program.has(/\b[Ff]ormData\b/)) givers?.push("FormData");
+  // Those of TOML and JSON5 keep no wrappers, so a copy would take more memory.
+  const readers = program.has(/\bBun\.YAML\.stringify\b/) ? ["Bun.YAML.stringify"] : [];
   const open = snapshot.open ? openSource(snapshot, builtins) : undefined;
   // The system library has streams of its own, but for those of a worker.
   const getsStreams =
     !snapshot.parts?.hasSystem || (program.has("worker_threads") && program.has(/\bstd(out|err): ?(true|!0)/));
   const usesOperators = !getsStreams || !mayUseOperators(program) ? 0 : mayOperateOnPipes(program) ? 2 : 1;
   const roots = [...names];
-  return JSON.stringify({ roots, required, hasPlugins, usesOperators, units, givers, open } satisfies Bridge);
+  return JSON.stringify({ roots, required, hasPlugins, usesOperators, units, givers, readers, open } satisfies Bridge);
 }
 
 /** An index of an array may come as text, from a match for one. The name of a method is mostly spelled. */

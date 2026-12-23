@@ -409,7 +409,7 @@ function serveObject(request, o, values) {
     case Op.FRAMES:
       return lacksStack(o) ? framesOf(o, 0) : "";
     case Op.COPY:
-      return copyExposed(o);
+      return copyExposed(o, numberOnly(name));
     case Op.KIND:
       return kindOf(o);
     case Op.CONTENTS:

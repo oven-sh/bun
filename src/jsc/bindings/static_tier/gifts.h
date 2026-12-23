@@ -38,13 +38,13 @@ struct GiftWriter {
   // What is left of the records among the holders, backwards.
   WTF::Vector<Member, 32> members {};
 
-  static void start(Gift kind) { put(GIFT_TAG), put(kind); }
-  B start_holder(Gift kind, JSObject* list, u32 count) {
+  ALWAYS_INLINE static void start(Gift kind) { put(GIFT_TAG), put(kind); }
+  ALWAYS_INLINE B start_holder(Gift kind, JSObject* list, u32 count) {
     if (UNLIKELY(holders.size() >= GIFT_LEVELS)) start(holders.size() == GIFT_LEVELS ? Gift::Deep : Gift::Started), put(kind), put(0);
     else start(kind);
     return put(count), holders.append(Holder { list, count, count }), true;
   }
-  B add_member(StringImpl* key, JSValue x, u32 index, u64& room) {
+  ALWAYS_INLINE B add_member(StringImpl* key, JSValue x, u32 index, u64& room) {
     return x && !(key && key->isSymbol()) && (room += 48 + room_for_text(key ? key->length() : 100, false) + room_for_member(x), members.tryAppend(Member { key, x, index }));
   }
   NEVER_INLINE B add_members_slowly(JSObject* o, u64& room) {
@@ -59,7 +59,7 @@ struct GiftWriter {
     });
     return scope.clearExceptionExceptTermination(), is_plain;
   }
-  B add_members(JSObject* o, u64& room) {
+  ALWAYS_INLINE B add_members(JSObject* o, u64& room) {
     B is_plain = true;
     if (JSC::hasIndexedProperties(o->indexingType())) return add_members_slowly(o, room);
     if (auto* compiled = as_compiled(o)) {
@@ -69,22 +69,22 @@ struct GiftWriter {
     o->structure()->forEachProperty(o->vm(), [&](auto& entry) { return is_plain = !entry.attributes() && add_member(entry.key(), o->getDirect(entry.offset()), 0, room); });
     return is_plain;
   }
-  B start_record(JSObject* o) {
+  ALWAYS_INLINE B start_record(JSObject* o) {
     if ((o->type() != JSC::FinalObjectType && !as_compiled(o)) || o->getPrototypeDirect() != BRIDGE.realm->objectPrototype()) return false;
     u64 first = members.size(), room = 0;
     if (!add_members(o, room) || !budget.take(room)) return members.shrink(first), false;
     return std::reverse(members.begin() + first, members.end()), start_holder(Gift::Record, nullptr, members.size() - first);
   }
-  B start_list(JSObject* o) {
+  ALWAYS_INLINE B start_list(JSObject* o) {
     if (!JSC::isJSArray(o) || !BRIDGE.realm->isOriginalArrayStructure(o->structure())) return false;
     u64 count = uncheckedDowncast<JSC::JSArray>(o)->length(), room = 0;
     for (u32 n = count; n--; room += room_for_member(o->getIndexQuickly(n))) if (!o->canGetIndexQuickly(n)) return false;
     return budget.take(room) && start_holder(Gift::List, o, count);
   }
-  B is_enough(void) const { return may_come_back ? sent > USUAL_GIFT_ITEMS / 3 || holders.size() >= GIFT_LEVELS : sent > USUAL_GIFT_ITEMS && state.used_pages * PAGE > MAX_HEAP_FOR_GIFTS; }
+  ALWAYS_INLINE B is_enough(void) const { return may_come_back ? sent > USUAL_GIFT_ITEMS / 3 || holders.size() >= GIFT_LEVELS : sent > USUAL_GIFT_ITEMS && state.used_pages * PAGE > MAX_HEAP_FOR_GIFTS; }
   void add(JSValue x) {
     JSObject* o = x.getObject();
-    if (!o || UNLIKELY(is_enough()) || static_id(o).isNumber()) return put_value(x);
+    if (!o || UNLIKELY(sent && is_enough()) || static_id(o).isNumber()) return put_value(x);
     if (start_record(o) || start_list(o)) return;
     if (x == root && o->structure() == BRIDGE.realm->promiseStructure()) {
       auto* promise = uncheckedDowncast<JSC::JSPromise>(o);
@@ -99,7 +99,7 @@ struct GiftWriter {
   // Returns the value that the next portion starts with, if there is one.
   JSValue add_portion(JSValue x) {
     do {
-      add(x);
+      x.isObject() ? add(x) : put_value(x);
       while (holders.size() && !holders.last().left) holders.removeLast();
       if (holders.isEmpty()) return JSC::ensureStillAliveHere(root), JSValue();
       Holder& holder = holders.last();

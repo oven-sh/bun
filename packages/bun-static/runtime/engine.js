@@ -226,6 +226,7 @@ function bridge(roots, units, open) {
     if (open && /^(node:)?worker_threads$/.test(name))
       for (const f of [module.markAsUntransferable, (markAsUncloneable ??= module.markAsUncloneable)]) addWeakUser(f);
     if (open && /^(node:)?util$/.test(name)) addWeakUser(module.aborted, 1);
+    if (/^(node:)?(util|v8)$/.test(name)) findReaders(name.replace("node:", ""), module);
     if (/^(node:)?assert(\/|$)/.test(name)) addInspector(module.partialDeepStrictEqual);
     if (open && /^(node:)?http2$/.test(name)) acceptSecureSockets(getBuiltinModule("tls").TLSSocket);
     // Their streams get the operators from node:stream, which the program's import of that has not loaded here.
@@ -922,7 +923,26 @@ function bridge(roots, units, open) {
   }
   const taken = [];
   /** A copy of a plain object or array, and its prototype. */
-  const copyAtOnce = o => (typeof o === "object" && request(Op.COPY, o) ? taken.pop() : undefined);
+  const copyAtOnce = (o, how = Copy.SHALLOW) =>
+    typeof o === "object" && (lastCopy = request(Op.COPY, o, how)) ? taken.pop() : undefined;
+  let lastCopy;
+  /** For a function that only reads it, and shows it to no code. A wrapper for each object in it would take far longer. */
+  function dataOf(o, how) {
+    if (!isWrapper(o) || hasRealms) return o;
+    if (binding.turns() !== lastTurn) epoch++;
+    const whole = copyAtOnce(o, how);
+    // The printer is about to ask for the members.
+    const data = !whole ? collectionOfData(o) : lastCopy === how ? whole[0] : void renewed(o, whole);
+    return ((lastTurn = binding.turns()), data || o);
+  }
+  function collectionOfData(o) {
+    const kind = typeof o === "object" && (handlerOf(o).shell?.kind ?? request(Op.KIND, o));
+    const C = kind === "Map" ? Map : kind === "Set" && Set;
+    if (!C || Reflect.getPrototypeOf(o) !== C.prototype || Reflect.ownKeys(o).length) return;
+    const list = request(Op.CONTENTS, o);
+    const items = list && copyAtOnce(list, Copy.TREE)?.[0];
+    return items && new C(items);
+  }
   const [copyIds, originals, functionMakers] = [new WeakMap(), new WeakMap(), new Map()];
   const standFor = (o, copy) => (copyIds.set(copy, idOf(o)), originals.set(copy, o), copy);
   const ownValue = (o, key) => Reflect.getOwnPropertyDescriptor(o, key)?.value;
@@ -1006,14 +1026,14 @@ function bridge(roots, units, open) {
     return error;
   }
   let [epoch, lastTurn] = [0, 0];
-  function renewed(o) {
+  function renewed(o, whole) {
     const handler = handlerOf(o);
     if (!handler) return o;
     let { shell } = handler;
     if (isCutOff(o) && !shell?.isBare)
       shell = handler.shell = { copy: standFor(o, blankFunction(o, 0, true)), kind: 0, isBare: true };
     if (shell?.epoch === epoch) return shell.copy;
-    const whole = copyAtOnce(o);
+    whole ??= copyAtOnce(o);
     const source = whole ? whole[0] : o;
     if (!shell && whole && !Object.hasOwn(source, "constructor"))
       shell = handler.shell = { copy: standFor(o, source), kind: Array.isArray(source) ? "Array" : "Object" };
@@ -1068,7 +1088,7 @@ function bridge(roots, units, open) {
   const PLAIN_KINDS = new Map([Object, Array].map(C => [C.prototype, C.name]));
   const util = () => require("node:util");
   const INSPECTORS = new WeakSet();
-  const tableOf = Bun.inspect.table;
+  const [tableOf, printTable] = [Bun.inspect.table, console.table];
   /** These only look at the class of an object. */
   const TESTS = new Set([Object.prototype.toString, ...Object.values(types)]);
   /** These may be told to move a buffer. */
@@ -1097,6 +1117,29 @@ function bridge(roots, units, open) {
   }
   const addInspector = f => typeof f === "function" && (INSPECTORS.add(f), SPECIAL.add(f));
   [console.table, tableOf, Bun.deepMatch, ...TESTS, ...MOVERS].forEach(addInspector);
+  /** For these, a copy of plain data does as well. Each has a function that returns the arguments to use. */
+  const READERS = new Map();
+  const addReader = (f, prepare) => typeof f === "function" && !isProxy(f) && (READERS.set(f, prepare), SPECIAL.add(f));
+  const allPrinted = args =>
+    args.length > 1 && args.some(x => typeof x === "string" && x.includes("%"))
+      ? args
+      : args.map(x => dataOf(x, Copy.PRINTED));
+  const withData = (args, how) => (args.length && (args[0] = dataOf(args[0], how)), args);
+  const firstAsTree = args => (args[1] == null && !markAsUncloneable ? withData(args, Copy.TREE) : args);
+  for (const key of ["log", "info", "debug", "warn", "error"]) addReader(console[key], allPrinted);
+  for (const f of __readers) addReader(f, firstAsTree);
+  addReader(Bun.inspect, args => withData(args, Copy.PRINTED));
+  /** Each is searched once, before the program can have changed it. */
+  const modulesWithReaders = new Set(["util", "v8"]);
+  function findReaders(name, module) {
+    if (!modulesWithReaders.delete(name)) return;
+    if (name === "v8") return void addReader(module.serialize, firstAsTree);
+    const { inspect, format } = module;
+    const abridges = options =>
+      inspect.defaultOptions?.maxArrayLength === 100 && !(Object(options) === options && "maxArrayLength" in options);
+    addReader(inspect, args => (abridges(args[1]) ? withData(args, Copy.PRINTED) : args));
+    addReader(format, args => (abridges() ? allPrinted(args) : args));
+  }
   /** Nothing else has the results of these. See static_tier/gifts.h. */
   const GIVERS = new Set();
   function addGivers(o, ...keys) {
@@ -1126,7 +1169,8 @@ function bridge(roots, units, open) {
     if (typeof Bun.gc === "function") SPECIAL.add((finisher = Bun.gc));
     sample.close();
   }
-  if (__givers) addGivers(__givers, ...__givers.keys());
+  let stepInForm;
+  for (const f of __givers || []) addGivers([f?.name === "FormData" ? (stepInForm = new f().keys().next) : f], 0);
   /** An alias of YAML is the same object again. */
   function isTree(root) {
     const seen = new Set([root]);
@@ -1144,8 +1188,6 @@ function bridge(roots, units, open) {
       : binding.give(result);
   if (__givers)
     for (const C of [Response, Request, Blob, ReadableStream]) addGivers(C.prototype, "json", "bytes", "arrayBuffer");
-  const stepInForm = __givers && new FormData().keys().next;
-  if (__givers) addGivers({ stepInForm }, "stepInForm");
   /** Since the last end of a form. A copy takes more of the program's heap than a handle. */
   let formEntries = 0;
   /** A copy of their first argument does as well. See static_tier/messages.h. */
@@ -1232,6 +1274,7 @@ function bridge(roots, units, open) {
     }
     if (DESERIALIZERS.has(f)) return binding.noteDeserialized(Reflect.apply(f, self, args), args[0]);
     if (f === fetch) args = args.map(withBody);
+    if (READERS.has(f)) args = READERS.get(f)(args);
     if (f === jsonResponse && typeof args[0] === "object" && isWrapper(args[0])) return respondWithJSON(...args);
     if (self === performance && f === performance.now) return request(Op.NOW);
     if (f === Object.freeze && isWrapper(args[0])) return (request(Op.FREEZE, args[0], 6), args[0]);
@@ -1243,6 +1286,11 @@ function bridge(roots, units, open) {
   function callWithCopies(f, self, ...args) {
     f = adapted.get(f) ?? f;
     if (TESTS.has(f)) return f.call(likenessOf(self), isWrapper(args[0]) ? shellOf(args[0]).copy : args[0]);
+    if (READERS.has(f)) return Reflect.apply(f, self, READERS.get(f)(args));
+    if (f === tableOf || f === printTable) {
+      const rows = args[0];
+      if (firstAsTree(args)[0] !== rows) return Reflect.apply(f, self, args);
+    }
     // The copy of an iterator would be empty.
     if (f === tableOf && !(args[0] instanceof Map)) return Reflect.apply(f, self, args);
     if (!MOVERS.has(f)) return Reflect.apply(f, self, INSPECTORS.has(f) ? unwrapped(args) : args);

@@ -546,7 +546,10 @@ struct Message {
       if ((Tag)BRIDGE.outgoing[at].number != Tag::Record && (Tag)BRIDGE.outgoing[at].number != Tag::List) return value();
       JSObject* o = (Tag)number() == Tag::List ? (JSObject*)JSC::constructEmptyArray(realm, nullptr) : JSC::constructEmptyObject(realm);
       if (!o || (made.append(o), made.hasOverflowed())) die("out of memory");
-      return sizes.append(number()), o;
+      // See PRINTED_ELEMENTS.
+      f64 size = number();
+      if (size < 0) uncheckedDowncast<JSC::JSArray>(o)->setLength(realm, -size), size = 102;
+      return sizes.append(size), o;
     };
     next();
     RETURN_IF_EXCEPTION(scope, {});

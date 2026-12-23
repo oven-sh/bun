@@ -39,6 +39,8 @@ const Gift = {
   DEEP: 8,
   STARTED: 9,
 };
+/** What Op.COPY is to send: the members, all that a printer looks at, or all of data that has no object twice. It answers with what it has sent. */
+const Copy = { SHALLOW: 1, PRINTED: 2, TREE: 3 };
 /** What the engine says to the static program. */
 const Op = {
   RETURN: 0,

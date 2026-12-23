@@ -19,7 +19,7 @@ use bun_lint::language::Parser;
 use bun_lint::languages::{Dialect, LineBreaks, Parsed};
 use bun_lint::linter::{
     Again, Ending, LintMessage, LintOptions, LintResult, LintStatus, ResolvedConfig, RuleId,
-    Suggestion, apply_fixes, is_parse_error, is_redeclaration, may_be_misread, redeclarations,
+    Suggestion, apply_fixes, is_parse_error, may_be_misread, redeclarations,
 };
 use bun_lint::rule::{Kind, Plugin};
 use bun_lint_graph::Graph;
@@ -344,7 +344,7 @@ impl Context<'_, '_> {
         result: &mut LintResult,
         is_fixed: bool,
     ) {
-        // oxlint only runs one fix pass, and it does write `const a = 1; const a = 2;` for two `var`s.
+        // oxlint only runs one fix pass, and [`Self::verify_text_by`] checks what it wrote.
         let is_compared = self.fixes() && !file.language().is_oxlint();
         if !is_compared || result.messages.iter().any(|it| it.is_fatal) {
             return;
@@ -378,8 +378,22 @@ impl Context<'_, '_> {
         self.verify_as(&path, text, &linted.config, &how).messages
     }
 
-    /// True if `text` parses as the file at `path`.
-    pub(crate) fn parses(&self, path: &[u8], text: &[u8], config: &ResolvedConfig) -> bool {
+    /// True if fixes of the file at `path`, which had the text `before`, wrote a syntax error. The file can have errors before
+    /// the fixes, since each script of a component is parsed by itself.
+    pub(crate) fn is_broken_by_fixes(
+        &self,
+        path: &[u8],
+        before: &[u8],
+        after: &[u8],
+        config: &ResolvedConfig,
+    ) -> bool {
+        match self.count_parse_errors(path, after, config) {
+            0 => false,
+            errors => errors > self.count_parse_errors(path, before, config),
+        }
+    }
+
+    fn count_parse_errors(&self, path: &[u8], text: &[u8], config: &ResolvedConfig) -> usize {
         let how = How {
             rules: Which::None,
             ..How::default()
@@ -390,10 +404,11 @@ impl Context<'_, '_> {
             }
             None => self.verify_as(path, text, config, &how),
         };
-        // oxc's parser accepts a name that's declared twice, and oxlint writes `const a = 1; const a = 2;` for two
-        // `var`s.
-        let is_rejected = |it: &LintMessage| is_parse_error(it) && !is_redeclaration(it);
-        !result.messages.iter().any(is_rejected)
+        result
+            .messages
+            .iter()
+            .filter(|it| is_parse_error(it))
+            .count()
     }
 
     /// Records that the fixes of `rules` would have left the file at `path` with a syntax error.
@@ -789,7 +804,9 @@ impl Context<'_, '_> {
                 let mut messages = std::mem::take(&mut result.messages);
                 order_fixes_as_oxlint(&mut messages);
                 let fixed = apply_fixes(&text, messages, &|message| self.should_fix(message));
-                if fixed.is_fixed && !self.parses(path_to_verify, &fixed.output, config) {
+                if fixed.is_fixed
+                    && self.is_broken_by_fixes(path_to_verify, &text, &fixed.output, config)
+                {
                     self.note_broken_fixes(path_to_verify, fixed.applied);
                     return self.result(path, verify(&text, false), text, was_fixed, config);
                 }

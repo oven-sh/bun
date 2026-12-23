@@ -49,7 +49,7 @@ pub use config::{
 };
 pub use fixer::{
     Ending, FixReport, Fixed, MAX_AUTOFIX_PASSES, apply_fixes, breaks_syntax, is_parse_error,
-    is_redeclaration, verify_and_fix,
+    verify_and_fix,
 };
 pub use globals::{CommentGlobal, GlobalVariable};
 pub use json_v8::parse as json_parse;

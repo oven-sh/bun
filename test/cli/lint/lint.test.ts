@@ -6625,9 +6625,12 @@ maybe(() => { return f; });
             Object.fromEntries(
               some.map(({ it, directory }) => [
                 `${directory}/${it.file}`,
-                flags === "fix"
-                  ? withoutHeldBack(it, whatOxlintFixes[directory as keyof typeof whatOxlintFixes][flags])
-                  : whatOxlintFixes[directory as keyof typeof whatOxlintFixes][flags],
+                // oxlint declares the name twice with `const`, which is a syntax error.
+                it.text === "var a = 1; var a = 2;\n"
+                  ? it.text
+                  : flags === "fix"
+                    ? withoutHeldBack(it, whatOxlintFixes[directory as keyof typeof whatOxlintFixes][flags])
+                    : whatOxlintFixes[directory as keyof typeof whatOxlintFixes][flags],
               ]),
             ),
           );
@@ -6794,14 +6797,13 @@ maybe(() => { return f; });
               rules: { "no-var": "error", "no-debugger": "error", "typescript/await-thenable": "error" },
             }),
             "tsconfig.json": tsconfig,
-            // Both `var`s become `const`, so the written text declares `a` twice, which isn't reported.
-            "a.ts": "var a = 1; debugger;\nvar a = 2;\nexport async function f() {\n  await a;\n}\n",
+            "a.ts": "var a = 1; debugger;\nvar b = 2;\nexport async function f() {\n  await a;\n}\n",
           },
           ["--fix", "--type-aware", "-f", "json"],
           { reads: ["a.ts"] },
         );
         expect(files).toEqual({
-          "a.ts": "const a = 1; debugger;\nconst a = 2;\nexport async function f() {\n  await a;\n}\n",
+          "a.ts": "const a = 1; debugger;\nconst b = 2;\nexport async function f() {\n  await a;\n}\n",
         });
         const reports = JSON.parse(raw).diagnostics.map(
           (it: any) => `${it.filename}:${it.labels[0].span.line}:${it.labels[0].span.column} ${it.code}`,
@@ -8348,7 +8350,8 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
     });
 
     // This also matches oxlint 1.87.0. oxlint treats a parameter and a `var` with the same name as one variable, and
-    // the function body as the scope of the declaration. In the last three rows it writes code that doesn't parse.
+    // the function body as the scope of the declaration. In the last three rows it writes code that doesn't parse, so
+    // bun lint leaves those.
     test("no-var with an .oxlintrc.json: doesn't fix a `var` that a parameter's default value refers to", async () => {
       const rows: [code: string, written: string | null][] = [
         ["function f(a = 1, g = () => a) { var a; return [a, g()]; }", null],
@@ -8368,9 +8371,9 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
           "function f(a = 1, g = () => a) { function h() { var a; return a; } return [h, g]; }",
           "function f(a = 1, g = () => a) { function h() { let a; return a; } return [h, g]; }",
         ],
-        ["function f(a) { var a; return a; }", "function f(a) { let a; return a; }"],
-        ["function f(a = 1) { var a; return a; }", "function f(a = 1) { let a; return a; }"],
-        ["function f(a) { var a = 1; return a; }", "function f(a) { const a = 1; return a; }"],
+        ["function f(a) { var a; return a; }", null],
+        ["function f(a = 1) { var a; return a; }", null],
+        ["function f(a) { var a = 1; return a; }", null],
       ];
       const names = rows.map((_, at) => `r${at}.cjs`);
       const files = {

@@ -3368,3 +3368,87 @@ describe.concurrent("--fix preserves behavior and comments", () => {
     expect(all.texts["coerce.ts"]).toBe(files["coerce.ts"].replace("`${label}`", "label"));
   });
 });
+
+// oxlint 1.87 rewrites every `var` here with --fix.
+describe.concurrent("no-var with an .oxlintrc.json", () => {
+  const config = { ".oxlintrc.json": `{ "categories": { "correctness": "off" }, "rules": { "no-var": "error" } }` };
+  /** Code that --fix doesn't change, and what --fix-dangerously makes of it. */
+  const kept: Record<string, [string, string?]> = {
+    // Declared twice. --fix-dangerously doesn't write code that doesn't parse either.
+    "parameter.js": ["export function orOne(a) {\n  var a = a || 1;\n  return a;\n}\n"],
+    "twice.js": ["var a = 1;\nvar a = 2;\nexport { a };\n"],
+    "catch.js": [
+      "try {\n  f();\n} catch (e) {\n  var e = 2;\n  console.log(e);\n}\nfor (var i of []) f(() => i);\n",
+      "try {\n  f();\n} catch (e) {\n  var e = 2;\n  console.log(e);\n}\nfor (let i of []) f(() => i);\n",
+    ],
+    // The template can't see a `let` in a block.
+    "block.astro": [
+      "---\nif (f()) {\n  var a = 1;\n}\n---\n<p>{a}</p>\n",
+      "---\nif (f()) {\n  const a = 1;\n}\n---\n<p>{a}</p>\n",
+    ],
+    "block.vue": [
+      "<script setup>\nif (f()) {\n  var a = 1;\n}\n</script>\n\n<template>{{ a }}</template>\n",
+      "<script setup>\nif (f()) {\n  const a = 1;\n}\n</script>\n\n<template>{{ a }}</template>\n",
+    ],
+    "closure-in-loop.js": [
+      "export const fns = [];\nfor (var i = 0; i < 2; i++) fns.push(() => i);\n",
+      "export const fns = [];\nfor (let i = 0; i < 2; i++) fns.push(() => i);\n",
+    ],
+    "value-of-last-round.js": [
+      "for (const a of [1, 2]) {\n  var b;\n  console.log(b);\n  b = a;\n}\n",
+      "for (const a of [1, 2]) {\n  let b;\n  console.log(b);\n  b = a;\n}\n",
+    ],
+    "read-before.js": [
+      "console.log(a);\nvar a = 1;\nexport { a };\n",
+      "console.log(a);\nconst a = 1;\nexport { a };\n",
+    ],
+    "own-value.js": ["var a = a || {};\nexport { a };\n", "const a = a || {};\nexport { a };\n"],
+    "hoisted-function.js": [
+      "start();\nvar count = 0;\nfunction start() {\n  console.log(count);\n}\n",
+      "start();\nconst count = 0;\nfunction start() {\n  console.log(count);\n}\n",
+    ],
+    "rest-element.js": [
+      "export function f(list) {\n  var [...rest] = list;\n  rest = rest.length;\n  return rest;\n}\n",
+      "export function f(list) {\n  const [...rest] = list;\n  rest = rest.length;\n  return rest;\n}\n",
+    ],
+  };
+  /** Code before and after --fix. */
+  const fixed: Record<string, [string, string]> = {
+    "fixed.js": [
+      "var a = 1;\nvar b = 2;\nb++;\nfor (var i = 0; i < 2; i++) console.log(i);\nfor (var c of [a]) {\n  var d = c;\n  console.log(d);\n}\nexport { a, b };\n",
+      "const a = 1;\nlet b = 2;\nb++;\nfor (let i = 0; i < 2; i++) console.log(i);\nfor (let c of [a]) {\n  const d = c;\n  console.log(d);\n}\nexport { a, b };\n",
+    ],
+    "rest-element-in-let.js": [
+      "export function f(list) {\n  var [...rest] = list, other;\n  rest = other;\n  return rest;\n}\n",
+      "export function f(list) {\n  let [...rest] = list, other;\n  rest = other;\n  return rest;\n}\n",
+    ],
+    // The other script has an error before the fix.
+    "broken-script.vue": [
+      "<script>\nlet = = 1;\n</script>\n<script setup>\nvar a = 1;\n</script>\n",
+      "<script>\nlet = = 1;\n</script>\n<script setup>\nlet a = 1;\n</script>\n",
+    ],
+    // An Astro template can't assign.
+    "template.astro": ["---\nvar a = 1;\n---\n<p>{a}</p>\n", "---\nconst a = 1;\n---\n<p>{a}</p>\n"],
+    // The template can assign to a top-level variable. oxlint writes `const`.
+    "template.vue": [
+      '<script setup>\nvar count = 0;\nfunction f() {\n  var a = 1;\n  return a;\n}\n</script>\n\n<template>\n  <button @click="count++">{{ count }}{{ f() }}</button>\n</template>\n',
+      '<script setup>\nlet count = 0;\nfunction f() {\n  const a = 1;\n  return a;\n}\n</script>\n\n<template>\n  <button @click="count++">{{ count }}{{ f() }}</button>\n</template>\n',
+    ],
+    "template.svelte": [
+      "<script>\n  var count = 0;\n</script>\n\n<button on:click={() => count++}>{count}</button>\n",
+      "<script>\n  let count = 0;\n</script>\n\n<button on:click={() => count++}>{count}</button>\n",
+    ],
+  };
+  const pick = (cases: Record<string, (string | undefined)[]>, index: 0 | 1) =>
+    Object.fromEntries(Object.entries(cases).map(([name, it]) => [name, it[index] ?? it[0]!]));
+  const before = { ...config, ...pick(kept, 0), ...pick(fixed, 0) };
+
+  test.each([
+    ["--fix", pick(kept, 0)],
+    ["--fix-dangerously", pick(kept, 1)],
+  ])("%s", async (flag, after) => {
+    const { texts, stderr } = await lint(before, [flag]);
+    expect(texts).toEqual({ ...config, ...after, ...pick(fixed, 1) });
+    expect(stderr).not.toContain("syntax error");
+  });
+});

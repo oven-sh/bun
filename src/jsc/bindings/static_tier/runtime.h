@@ -129,6 +129,7 @@ INLINE i64 hash_value(V v) {
 #include "parts.h"
 #include "owned.h"
 #include "frames.h"
+#include "replaced.h"
 #include "bridge.h"
 #include "bigint.h"
 static B sys_is_terminal(u64 fd);

@@ -374,6 +374,8 @@ function bridge(roots, units, open) {
   }
   /** What jobs have got in this pause, by id. A call of theirs ends the loan, but they may change it after that. Only the first ones are held. */
   const keptByJobs = new Map();
+  /** The indices that static code has in its Array.prototype. */
+  const inheritedElements = new Set();
   let keptLimit = 1024;
   /** Leaves them to the next `reclaim`, and forgets the copies that have gone. */
   function findLateChanges() {
@@ -715,7 +717,7 @@ function bridge(roots, units, open) {
       if (key === "stack" && Error.isError(this.proxy)) return true;
       if (this.flags(key) >= 0) return true;
       const prototype = this.parent();
-      return prototype !== null && key in prototype;
+      return prototype !== null && (key in prototype || (prototype === Array.prototype && inheritedElements.has(key)));
     }
     get(target, key, receiver) {
       if (this.isImplicit(key)) return target[key];
@@ -1799,6 +1801,7 @@ function bridge(roots, units, open) {
         if ((o === process || o === processPrototype) && key in processPrototype)
           firstValues.getOrInsert(process, new Map()).getOrInsertComputed(key, () => process[key]);
         const isOriginal = () => (key in o && !additions.get(o)?.has(key)) || keyOf(key) !== key;
+        if (o === Array.prototype && keyOf(key) !== key) inheritedElements[given ? "add" : "delete"](key);
         if (o === Object.prototype || kept.has(o === globalThis ? (old ?? 0) : isOriginal() && o)) return;
         if (!isOriginal()) additions.getOrInsert(o, new Set()).add(key);
         else if (!SETTINGS.get(o)?.includes(key)) nameAll();

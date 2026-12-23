@@ -141,6 +141,7 @@ export interface Description {
   direction?: number;
   /** See `structOf`. */
   struct: number;
+  readsOriginals?: boolean;
   from: number;
   to: number;
   length: number;
@@ -296,6 +297,7 @@ function describe(flow: Flow) {
     variant: +!!async + 2 * +!!generator,
     blocks: flow.blocks.length,
     owner: ownerOf(fn),
+    readsOriginals: flow.lowering.readsOriginals || undefined,
     group: profile?.groupOf(idOf(fn)) ?? UNUSED,
     turn: profile?.turnOf(idOf(fn)) ?? 0,
     named: profile?.namedGroupOf(idOf(fn)) ?? UNUSED,

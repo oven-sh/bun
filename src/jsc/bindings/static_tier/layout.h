@@ -289,6 +289,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(new_stage, "pnewStage") X(advance_stage, "padvanceStage") X(read_stage, "preadStage") \
   X(code_key, "scode") X(lifted_keys, "k$$lifted $$next") X(lifted_prototype, "pLiftedSteps.prototype") X(lifted_next, "pLiftedSteps#next") X(unwrapper, "qunwrapper 5 0") \
   X(generator_return, "pGenerator#return") X(async_function_prototype, "pFUNCTION_PROTOTYPES[1]") X(async_generator_prototype, "pAsyncGenerator.prototype") \
+  X(generator_function_prototype, "pFUNCTION_PROTOTYPES[2]") X(async_generator_function_prototype, "pFUNCTION_PROTOTYPES[3]") \
   /* In the order of their tags. */ \
   X(i8_prototype, "pInt8Array.prototype") X(bytes_prototype, "pUint8Array.prototype") X(clamped_prototype, "pUint8ClampedArray.prototype") \
   X(i16_prototype, "pInt16Array.prototype") X(u16_prototype, "pUint16Array.prototype") X(i32_prototype, "pInt32Array.prototype") \
@@ -359,7 +360,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(host_read_element, writes) X(host_read_member, writes) X(host_write_element, writes) X(host_lacks_global, writes) X(host_move_word, writes) \
   X(host_length, writes) X(host_method, writes) X(host_walker, writes) X(host_is_walkable, writes) X(host_access, writes) X(host_access_as, writes) \
   X(dyn_plan_copy, writes) X(dyn_offer_plan, writes) X(dyn_show_tables, writes) X(host_serializes, writes) X(host_is_leaf, writes) \
-  X(dyn_note_instance_test, writes) X(dyn_note_absent_global, writes) X(dyn_forget_absent_globals, writes) X(dyn_copy_pattern, writes) X(typed_atomically, writes) X(host_atomically, writes) \
+  X(dyn_note_instance_test, writes) X(dyn_note_replaced, writes) X(dyn_is_for_library, writes) X(dyn_note_absent_global, writes) X(dyn_forget_absent_globals, writes) X(dyn_copy_pattern, writes) X(typed_atomically, writes) X(host_atomically, writes) \
   X(host_kind, writes) X(host_origin, writes) X(native_call_on, writes) X(host_byte_count, writes) X(host_take_bytes, writes) X(host_read_result, writes) X(sys_write_bytes, writes) X(sys_write_text, writes) \
   X(str_graphemes, writes) X(str_grapheme_start, writes) X(sys_zone_name, writes) X(url_parse, writes) X(url_part, writes) \
   X(typed_sort, writes) X(typed_find, reads) X(typed_convert, writes) X(typed_reverse, writes) X(text_order, writes) X(number_order, writes) X(str_of_units, writes) X(dyn_view_like, writes) \

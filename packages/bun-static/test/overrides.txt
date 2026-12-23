@@ -84,6 +84,7 @@ hasNewArrivals host.js open/signals.js
 hasOtherZone host.js open/utilities.js
 hasOwn library.js open/objects.js
 hasOwnExit host.js open/host.js
+hasReplacedMembers open/replaced.js prelude.js
 hasStep collections.js open/parts.js
 hasTag open/utilities.js spelled/types.js
 hasWaiters open/library.js open/parts.js
@@ -100,6 +101,7 @@ inspectedEvent node.js open/requests.js
 instanceOf host.js open/objects.js
 isAboutKey host.js open/host.js
 isArray host.js open/library.js
+isBareNamespace open/node.js open/utilities.js
 isDescriptor files.js open/webassembly.js
 isInput spelled/crypto.js spelled/keys.js
 isKeptArguments open/library.js open/parts.js
@@ -107,6 +109,7 @@ isOnThread open/library.js open/system.js
 isOnlySealed open/host.js open/parts.js
 isOrdinaryData open/objects.js process.js
 isPinned host.js open/host.js
+isPlainForLibrary open/iterators.js open/replaced.js
 isPlainPattern open/patterns.js spelled/data.js
 isPolluted files.js open/host.js
 isRealError host.js open/host.js
@@ -122,6 +125,7 @@ iterate open/library.js prelude.js
 iterates open/utilities.js spelled/types.js
 keepImport open/host.js open/parts.js
 keepMatch open/parts.js regexp.js
+keepOriginal open/host.js open/replaced.js
 keepRejectionContext open/host.js open/parts.js
 keepRequests open/generators.js open/parts.js
 keepsImmediates loop.js open/system.js
@@ -145,6 +149,7 @@ loadArrivals host.js open/signals.js
 local open/library.js prelude.js
 makeSlot open/node.js text.js
 mappedSteps collections.js open/parts.js
+memberForCaller open/replaced.js prelude.js
 memberForEngine open/host.js open/system.js
 monitorError node.js open/events.js
 namesInText evaluator/entry.js open/host.js
@@ -166,6 +171,7 @@ noteRejection open/parts.js prelude.js
 noteSpecies open/parts.js open/patterns.js
 noteTables open/host.js open/parts.js
 onlyWrapped host.js open/host.js
+originalToCopy open/objects.js open/replaced.js
 otherDecoder open/signals.js text.js
 ourVersionOf host.js open/signals.js
 ownKeys library.js open/objects.js

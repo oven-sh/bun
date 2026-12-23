@@ -1635,9 +1635,12 @@ __native(Set, function (items) {
   initializeTable.call(this);
   if (items != null && !copiesTable(this, items, Set)) addItems(this, items, "Set");
 });
+/** See open/replaced.js. */
+const hasReplacedMembers = false;
+const memberForCaller = (o, key) => {};
 function addEntries(map, entries, name) {
   "use visible";
-  const { set } = map;
+  const set = __inParts && hasReplacedMembers ? memberForCaller(map, "set") : map.set;
   if (typeof set !== "function") throwTypeError(`'set' property of a ${name} should be callable.`);
   for (const entry of entries)
     $is(entry, "object")
@@ -1665,7 +1668,7 @@ function copiesTable(to, from, C) {
 }
 function addItems(set, items, name) {
   "use visible";
-  const { add } = set;
+  const add = __inParts && hasReplacedMembers ? memberForCaller(set, "add") : set.add;
   if (typeof add !== "function") throwTypeError(`'add' property of a ${name} should be callable.`);
   for (const item of items) $call(add, set, item);
 }

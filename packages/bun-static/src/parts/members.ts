@@ -32,3 +32,5 @@ export function noteMembers(members: Members, { blocks, constants }: Flow) {
         x.keys.forEach((key: unknown, n: number) => addMember(members, key, 0, given(args[n + +(op === "fields")])));
     }
 }
+/** By the last name in the expression. */
+export const mayBeBuiltin = (name = "") => /^([A-Z][a-z]|URL|prototype$)/.test(name);

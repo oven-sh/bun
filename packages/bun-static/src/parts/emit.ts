@@ -73,7 +73,7 @@ import { flagsOf, IS_ASYNC, IS_GENERATOR, IS_ROOT } from "./ir";
 import type { Scan } from "./loops";
 import { CAPTURES, HOLE, idOf, Link } from "./lower";
 import { clamped, formulaNamed, formulaOf, power, remainder } from "./math";
-import { SEVERAL, type Member } from "./members";
+import { mayBeBuiltin, SEVERAL, type Member } from "./members";
 import { casesFrom, INDEX, nameOfArray, numbersOf, SHORT, testsArrays, type Numbers, type Views } from "./numbers";
 import {
   ANY_NUMBER,
@@ -2119,7 +2119,19 @@ export class PartEmitter {
     const id = facts?.shape
       ? `${facts.shape}:${facts.callee ?? 0}`
       : `${this.flow.code.id}.${(facts && receiverOf(this.#instr)) ?? (this.#instr as IrInstr).index}`;
-    return this.#address(`c${isOfAccessor ? 1 : this.#instr.op === "set" ? 2 : 0}${id} ${key}`);
+    return this.#address(`c${isOfAccessor ? 1 : this.#instr.op === "set" ? 2 : 0}${this.#reader}${id} ${key}`);
+  }
+  /** The library shares no site and no cell with the program. See static_tier/replaced.h. */
+  get #reader() {
+    return +this.flow.lowering.readsOriginals;
+  }
+  /** Whether the library may be reading an own member of a built-in, which it must not take from its place. */
+  #mayWantOriginal({ node }: RegInstr) {
+    const { lowering } = this.flow;
+    return lowering.readsOriginals && (lowering.runsOnce(lowering.fn) || mayBeBuiltin(node?.object?.name));
+  }
+  #builtinCell(path: string[]) {
+    return this.#address(`B${this.#reader}${JSON.stringify(path)}`);
   }
   #hasWord(base: Line, offset: number, address: Line) {
     return this.#op("Equal", this.#load(base, offset, "w", LAYOUTS), this.#op("Trunc", address));
@@ -2415,9 +2427,7 @@ export class PartEmitter {
     const [holder, next] = [this.#holder, this.#block.instrs[position + 1]];
     if (holder) {
       const path = ["globalThis", holder.key, nameIn(key)!];
-      const [first, second] = [2, 3].map(
-        n => (this.#link(linkOf(path[n - 1])), this.#address(`B${JSON.stringify(path.slice(0, n))}`)),
-      );
+      const [first, second] = [2, 3].map(n => (this.#link(linkOf(path[n - 1])), this.#builtinCell(path.slice(0, n))));
       const found = this.#loadFixed(second, 0, "i");
       const slowly = () => {
         this.#instr = holder.read;
@@ -2441,7 +2451,7 @@ export class PartEmitter {
   }
   #getBuiltin(o: Line, path: string[], check?: (need: (condition: Line) => void) => void) {
     this.#link(linkOf(path.at(-1)!));
-    const cell = this.#address(`B${JSON.stringify(path)}`);
+    const cell = this.#builtinCell(path);
     const quickly = (need: (condition: Line) => void) => {
       const found = (check?.(need), this.#loadFixed(cell, 0, "i"));
       return (need(this.#not(this.#is(found, 4))), found);
@@ -3072,11 +3082,12 @@ export class PartEmitter {
     }
     const found = isNamed && facts?.whereabouts && this.#getByLayout(object, index, facts);
     if (found) return found;
+    const position = this.#mayWantOriginal(i) ? undefined : facts?.position;
     const slowly = () =>
       key === "length"
         ? this.#stub("length", o)
-        : facts?.position !== undefined
-          ? this.#stub("get_field", o, index, this.#int(facts.position))
+        : position !== undefined
+          ? this.#stub("get_field", o, index, this.#int(position))
           : this.#stub("get", o, index);
     if (!this.#isHot && !(facts && this.#isWarm)) return slowly();
     const receiver = this.#body.call ? this.#body.call.operands[1].line : this.#parameters[1];
@@ -3132,7 +3143,6 @@ export class PartEmitter {
       return this.#either("i", ofList, ofString, false);
     }
     const varies = !!facts && this.#varies(facts);
-    const position = facts?.position;
     // Objects of many shapes often have a key in the same place.
     const byPosition = (need: (condition: Line) => void) => {
       this.#needReference(object, need, [TAG.object, TAG.object]);
@@ -3281,7 +3291,7 @@ export class PartEmitter {
    */
   #callWalk(name: string, self: Value, args: Value[]): Line {
     this.#link(linkOf(name));
-    const cell = this.#address(`B${JSON.stringify(["Array.prototype", name])}`);
+    const cell = this.#builtinCell(["Array.prototype", name]);
     const builtin = this.#address(`pArray.prototype.${name}`);
     const [f, ...initial] = args;
     const shortly = () => {
@@ -4774,12 +4784,7 @@ export class PartEmitter {
           PLAIN_CLASS.test(b.constant?.name ?? "")
         )
           return this.#made(
-            this.#test(
-              "instanceof_builtin",
-              a,
-              b,
-              this.#address("B" + JSON.stringify([b.constant.name.slice(1), "prototype"])),
-            ),
+            this.#test("instanceof_builtin", a, b, this.#builtinCell([b.constant.name.slice(1), "prototype"])),
             "B",
           );
       case "test":

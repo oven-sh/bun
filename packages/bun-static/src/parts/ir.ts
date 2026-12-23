@@ -18,7 +18,8 @@ export const [
   RUNS_ONCE,
   IS_ROOT,
   IS_PACKED,
-] = Array.from({ length: 10 }, (_, n) => 1 << n);
+  READS_ORIGINALS,
+] = Array.from({ length: 11 }, (_, n) => 1 << n);
 /** How the "x" of an instruction is stored. */
 const [SPECIAL, INTEGER, NUMBER, TEXT, LINK, FUNCTION, KEYS, CALL] = Array(8).keys();
 const SPECIALS: unknown[] = [undefined, null, false, true, HOLE];
@@ -111,6 +112,7 @@ export function encode(flows: Iterable<Flow>, heatOf: (flow: Flow) => ArrayLike<
       lowering.runsOnce(fn),
       !parent || node.module,
       lowering.struct,
+      lowering.readsOriginals,
     ];
     put(
       idOf(fn),

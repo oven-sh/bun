@@ -15,7 +15,7 @@ export const patches: Area["patches"] = {
     [/^module\.exports\.(?!getStdioWriteStream|getStdinStream|createOnWarning)[^]*?^\}\n/gm, ""],
     ["Bun.stdin.stream()", `require("./stdio").input()`],
     [/^ *const onConsoleError[^]*?\n    \}\n/m, ""],
-    [/\$bindgen\("node_path.bind.ts", "basenamePosix"\)/, `require("node:path").basename`],
+    [/\$bindgen\("node_path.bind.ts", "basenamePosix"\)/, "$$prelude.basename"],
   ],
   "internal/fs/streams": [
     ["Bun.file(fd).writer()", `require("./sinks").sinkOf(fd)`],

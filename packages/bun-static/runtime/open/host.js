@@ -607,6 +607,7 @@ function amendsSetting(key, value) {
 const changedEarly = (...change) => changes.push(change);
 const hasOwnExit = () => changes.some(change => change[1] === process && change[2] === "reallyExit");
 const keepImport = (o, key) => {};
+const keepOriginal = (o, key, d) => {};
 /** Whether compiled code takes that member of a built-in for a constant. */
 const isLocked = (o, key) => $is(o, "object") && isBuiltin(o) && textOnly(o.$$folded).includes(`\n${String(key)}\n`);
 /** Those above the stand-ins for the engine's kinds of streams. */
@@ -633,6 +634,7 @@ function changeBuiltin(o, key, d, old) {
   refuseIfSealed(o, key, d);
   if (o.$$path === '["globalThis"]' && typeof key === "string" && noteGlobal(o, key, d)) return;
   keepImport(o, key);
+  keepOriginal(o, key, d);
   noteChange(o, key);
   tellEngine("change", o, key, d && fromDescriptor(d), old);
 }

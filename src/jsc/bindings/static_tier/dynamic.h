@@ -274,10 +274,10 @@ INLINE void limit_retired_shapes(void) {
   if (UNLIKELY(retired_shapes.length > 4096)) forget_everything();
 }
 // A member of a built-in, or a hole. "holder" is the cell of that built-in. A change to any built-in empties them all.
-typedef struct BuiltinCell { u32 value[2]; R holder; Key key; R next; u32 is_of_library; } BuiltinCell;
+typedef struct BuiltinCell { u32 value[2]; R holder; Key key; R next; u32 reader; } BuiltinCell;
 static R builtin_cells, environment_handler;
 // See replaced.h. The original is the member of that name of another object.
-struct Replaced { P holder, original; B is_of_protocol, is_unseen_by_builtins; };
+struct Replaced { P holder, original; u32 use; };
 static R replaced_members;
 static Replaced find_replaced(P start, Key);
 static V get_replaced(P start, Key, V receiver, Site*);

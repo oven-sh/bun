@@ -147,7 +147,7 @@ These still start the engine: evaluated text that is invalid, is very large, loo
 ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the rarer invalid arguments. The library differs from Bun in these ways:
 
 - `require.cache` cannot be frozen or get a permanent property, and is another object than a `Module._cache` that is read by a computed name.
-- Bun's modules that are written in JavaScript do not call a replaced method of a built-in class, where some would in Bun. An API of the engine, such as `URLPattern`, does not see what the program adds to `Object.prototype`.
+- Bun's modules that are written in JavaScript do not see a replaced global other than `Date`, nor a replaced method that has a private name in Bun, such as `call`, `Object.keys` or `Map.prototype.get`, where some would in Bun. An API of the engine, such as `URLPattern`, does not see what the program adds to `Object.prototype`.
 - A printed error has no lines of source. A custom `inspect` runs twice if a later value of the same message takes the engine.
 - Most asynchronous calls on local files block, unless a server is listening. In its first second, and after `unref()`, a server only counts for 100 ms after traffic from a client. An open connection or a pending request is not enough. `fetch` makes no progress while the program is busy. A thread sends the short requests of a program that keeps making many at once.
 - With an `agent`, in a program that uses no module for TLS, `node-fetch` is the engine's, and its response is no instance of the imported `Response`.
@@ -659,7 +659,7 @@ In a program that is open or in parts:
 - `AsyncLocalStorage.prototype.run` calls `enterWith`, and `disable` also reaches a continuation from before a nested `run`. As in Node.js, a listener of `unhandledRejection` also sees the store where `then`, `finally`, `Promise.all` or its like has only passed a rejection on.
 - A dropped statement or connection of SQLite keeps its lock for longer the larger the heap is. Once the engine has started, that may last until the program has something to do.
 - The default locale does not follow a `setlocale` in native code. As in AOT, `cc` of `bun:ffi` throws `ERR_FFI_CC_DISABLED`.
-- `Bun.deepEquals` ignores the class of a boxed primitive, and takes an object such as a `URL` that was given a plain prototype for a plain object.
+- `Bun.deepEquals` ignores the class of a boxed primitive.
 - **With `node:vm`,** a timeout stops the program's code, but not a single long call of a built-in, nor always built-ins that only call each other. Setting one throws a `TypeError` unless the program names the module or calls its `runInNewContext` or `runInThisContext`. An open program also has to spell `timeout`. Without those spellings, `breakOnSigint` only stops the engine's code. With `--allow-code-from-disk`, so does a timeout, which then does not throw. To a script's built-ins, a static `Map`, `Set` or iterator is a proxy. A promise takes more jobs to cross. The guard of contexts adds about 30% to a script's first reads of an instance, and 70% to an accessor of an object without a prototype.
   After a timeout inside a listener, the others are not called, as in Node. So what waits for that abort goes on waiting.
   A string above the limit throws as it crosses. A script's `instanceof` throws for a static bound function. If `new.target` has no `prototype`, an instance may not get the one that it gets in Bun.

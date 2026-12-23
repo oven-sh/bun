@@ -403,8 +403,7 @@ const LISTS = ["conjunction", "disjunction", "unit"];
 $provideLazily("Intl.ListFormat", () =>
   intlClass("ListFormat", (locales, given) => stateFor(locales, given, { style: WIDTHS, type: LISTS }), {
     format({ locale, options }, given = []) {
-      const items = [];
-      for (const item of given) if (items.push(item) && typeof item !== "string") break;
+      const items = $itemsForCaller(given, item => typeof item !== "string");
       if (items.some(item => typeof item !== "string" || item.includes("\0")))
         return new ($inEngine("Intl.ListFormat"))(locale, options).format(items);
       return $sys.icuFormatList(locale, LISTS.indexOf(options.type ?? LISTS[0]), widthOf(options), items.join("\0"));

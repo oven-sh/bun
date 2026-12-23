@@ -18,7 +18,8 @@ export const [
   RUNS_ONCE,
   IS_ROOT,
   IS_PACKED,
-  READS_ORIGINALS,
+  /** The lower of two bits. */
+  READER,
 ] = Array.from({ length: 11 }, (_, n) => 1 << n);
 /** How the "x" of an instruction is stored. */
 const [SPECIAL, INTEGER, NUMBER, TEXT, LINK, FUNCTION, KEYS, CALL] = Array(8).keys();
@@ -112,7 +113,8 @@ export function encode(flows: Iterable<Flow>, heatOf: (flow: Flow) => ArrayLike<
       lowering.runsOnce(fn),
       !parent || node.module,
       lowering.struct,
-      lowering.readsOriginals,
+      lowering.reader & 1,
+      lowering.reader & 2,
     ];
     put(
       idOf(fn),

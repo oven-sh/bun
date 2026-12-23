@@ -475,6 +475,8 @@ function __tooEarly(name) {
 /** In the place of an import that is assigned. */
 var __readOnly = Object.freeze({ value: undefined });
 var __isObject = value => (typeof value === "object" && value !== null) || typeof value === "function";
+/** A function with such a name sees what the program has put in the place of a built-in. */
+var __memberForCaller = (o, key) => o[key];
 /** What an import finds in the exports of a CommonJS file. */
 function __exportsOf(exports, heedsMark) {
   const found = Object.create(null);
@@ -488,7 +490,7 @@ function __exportsOf(exports, heedsMark) {
     if (!member || key === (isMarked ? "__esModule" : "default")) continue;
     if (!isPlain && (key === "constructor" || (!member.enumerable && (isMarked || member.get)))) continue;
     try {
-      found[key] = exports[key];
+      found[key] = __memberForCaller(exports, key);
     } catch {
       found[key] = undefined;
     }

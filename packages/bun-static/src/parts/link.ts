@@ -1016,17 +1016,17 @@ export class Linker {
       const [{ pieces, frames }, known] = [assembled[partOf[n]], functions[partOf[n]]];
       // The last addresses with a tail call, and with another frame that is left out. What remains of both is no tail call.
       let [tail, cut] = [0, 0];
-      const { readsOriginals } = described[n];
-      let innermost = readsOriginals;
-      traces.addReader(RUNTIME.CODE + starts[n], readsOriginals);
+      const { reader } = described[n];
+      let innermost = reader;
+      traces.addReader(RUNTIME.CODE + starts[n], reader);
       for (let frame = pieces[rows[n] + FRAMES], end = pieces[rows[n] + COLUMNS + FRAMES]; frame < end; frame += 3) {
         const [address, number] = [RUNTIME.CODE + starts[n] + frames[frame], frames[frame + 1]];
         const f = number >= FIRST_FUNCTION ? known[number - FIRST_FUNCTION] : undefined;
         // The program's code may be inlined in the library's, or the reverse.
-        if (f) innermost = f.readsOriginals;
-        if (innermost !== readsOriginals && (frame + 3 === end || frames[frame + 3] !== frames[frame])) {
+        if (f) innermost = f.reader;
+        if (innermost !== reader && (frame + 3 === end || frames[frame + 3] !== frames[frame])) {
           traces.addReader(address - 1, innermost);
-          traces.addReader(address, (innermost = readsOriginals));
+          traces.addReader(address, (innermost = reader));
         }
         const owner = f?.owner;
         const isAdded = owner

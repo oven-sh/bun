@@ -32,6 +32,7 @@ import {
   type Scope,
   type Var,
 } from "../scope";
+import { OWN_BODY, SYSTEM_BODY } from "../system";
 import type { Snapshot } from "../snapshot";
 import { reversePostorder, type RegBlock, type RegInstr } from "../ssa";
 import { mayBeDeclared, type Struct } from "./annotations";
@@ -182,10 +183,20 @@ export interface Part {
 /** Each operand takes room in the frame until the last one is there. */
 const MAX_JOINED_SUMS = 11;
 
-function isOfLoader(n: Node, outline: SharedOutline) {
-  while (n.parent?.parent) n = n.parent;
-  const name = (n.id ?? n.declarations?.[0].id)?.name;
-  return !!name?.startsWith("__") && loaderDeclarations().has(name) && outline.variables.has("__addModule");
+const [OF_PROGRAM, FOR_NATIVE, OF_BUNS_MODULES] = [0, 1, 2];
+/** It decides whether a read finds the original of a built-in that the program has replaced. See static_tier/replaced.h. */
+function readerOf(fn: Fn, { isSystem, outline }: Part) {
+  let top = fn.node;
+  while (top.parent?.parent) top = top.parent;
+  const name: string = (top.id ?? top.declarations?.[0].id)?.name ?? "";
+  if (name.endsWith("ForCaller")) return OF_PROGRAM;
+  if (!isSystem) {
+    const isOfLoader = name.startsWith("__") && loaderDeclarations().has(name) && outline.variables.has("__addModule");
+    return isOfLoader ? FOR_NATIVE : OF_PROGRAM;
+  }
+  if (!name.startsWith(SYSTEM_BODY) || name.startsWith(OWN_BODY) || name === SYSTEM_BODY + "support") return FOR_NATIVE;
+  // A module loads later than in Bun, so what it keeps then has to be the original.
+  return fn.node === top || name.endsWith("primordials") ? FOR_NATIVE : OF_BUNS_MODULES;
 }
 
 export class PartLowering extends OpenLowering {
@@ -200,8 +211,8 @@ export class PartLowering extends OpenLowering {
   modestClosures = new Set<Reg>();
   /** As in "a && b", whose result is only "a" if that is no object. */
   falsyMoves?: Set<RegInstr> = undefined;
-  /** Whether it goes on with the original of a built-in that the program replaces. See static_tier/replaced.h. */
-  readsOriginals: boolean;
+  /** See `readerOf`. */
+  reader: number;
 
   constructor(
     public part: Part,
@@ -209,7 +220,7 @@ export class PartLowering extends OpenLowering {
   ) {
     super(part.snapshot, { fn, root: {} as any, allocates: !!fn.classNode }, 0);
     part.captures.set(fn, (this.captured = this.captures(fn)));
-    this.readsOriginals = part.isSystem || isOfLoader(fn.node, part.outline);
+    this.reader = readerOf(fn, part);
   }
   /** With the fields of flow.ts, so that all have one shape. */
   override newBlock() {

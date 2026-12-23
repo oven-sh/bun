@@ -6,7 +6,7 @@ import { places } from "../places";
 import { isFunction, type Node } from "../scope";
 import { quotedNode, quoteOf } from "../wording";
 import { Flow, type Block } from "./flow";
-import { functionOf, IS_CLASS, IS_SLOPPY, IS_SYSTEM, READS_ORIGINALS, RUNS_ONCE } from "./ir";
+import { functionOf, IS_CLASS, IS_SLOPPY, IS_SYSTEM, READER, RUNS_ONCE } from "./ir";
 import { calleeOf, idOf, Link } from "./lower";
 import { addMember, mayBeBuiltin, noteMembers, type Member, type Members } from "./members";
 import { nameOfArray } from "./numbers";
@@ -120,7 +120,7 @@ export function newShelf(hasMembers = false) {
         const callee = node?.callee;
         const isElement = (node?.left ?? node?.argument ?? node)?.computed;
         const holder = (callee ?? node)?.object;
-        const isBuiltin = lowering.readsOriginals && mayBeBuiltin((holder?.property ?? holder)?.name);
+        const isBuiltin = lowering.reader > 0 && mayBeBuiltin((holder?.property ?? holder)?.name);
         const object = (counts || isBuiltin || /^(Math|Number)$/.test(callee?.object?.name)) && holder;
         words[at++] = (text(node?.type) << 8) | (callee?.name ? 128 : 0) | quote[2];
         words[at++] = node?.start ?? 0;
@@ -298,7 +298,7 @@ export function flowOf(id: number, sealed: boolean): Flow {
   const lowering = {
     fn,
     part: { sealed, isSystem: !!(flags & IS_SYSTEM) },
-    readsOriginals: !!(flags & READS_ORIGINALS),
+    reader: (flags / READER) & 3,
     runsOnce: flags & RUNS_ONCE ? always : never,
     modestClosures: new Set(modest),
     nextReg: registers,

@@ -2584,6 +2584,21 @@ impl AnyServer {
         any_server_dispatch!(self, |s| s.on_request::<false>(req.into(), resp, None))
     }
 
+    /// See [`NewServer::on_route_error`].
+    #[cold]
+    pub(crate) fn on_route_error(
+        &self,
+        req: uws::AnyRequest,
+        resp: uws::AnyResponse,
+        err: &bun_sys::Error,
+    ) {
+        use uws::AnyResponse::{H2, H3, SSL, TCP};
+        any_server_dispatch!(self, |s| match resp {
+            SSL(_) | TCP(_) => s.on_route_error::<false>(req, resp, err),
+            H2(_) | H3(_) => s.on_route_error::<true>(req, resp, err),
+        })
+    }
+
     fn on_request_complete(&self) {
         any_server_dispatch!(self, |s| s.on_request_complete())
     }

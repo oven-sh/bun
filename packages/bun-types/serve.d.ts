@@ -726,7 +726,8 @@ declare module "bun" {
      * requests. A request that resolves to a directory without a trailing
      * `/` is redirected (`301`) to the trailing-slash URL; with the trailing
      * slash, `index.html` from that directory is served. Missing files
-     * return `404`.
+     * return `404`. A system error such as `EMFILE` or `EIO` while opening
+     * the file goes to the `error` callback.
      *
      * @example
      * ```ts

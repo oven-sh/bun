@@ -1,6 +1,6 @@
 import type { Subprocess } from "bun";
 import { spawn } from "bun";
-import { afterEach, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir, tmpdirSync } from "harness";
 import {
   copyFileSync,
@@ -14,7 +14,9 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { constants } from "node:os";
 import { basename, join } from "node:path";
+import { unsupported as aotIsUnsupported } from "../../aot/harness/compiler";
 
 let watchee: Subprocess;
 
@@ -196,7 +198,7 @@ for (;;) spawnThreadsForTesting(1000, fd, 2);
   30000,
 );
 
-// The two tests below build an LD_PRELOAD shim around the libc calls that Watcher::init() and
+// The tests below build an LD_PRELOAD shim around the libc calls that Watcher::init() and
 // start() make on Linux. NO_CORE_C disables core files, which CI's runner would flag as a crash.
 const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
 const NO_CORE_C = /* c */ `
@@ -301,6 +303,143 @@ int inotify_init1(int flags) {
     stderr: "error: Failed to enable File Watcher: EMFILE\n",
     exitCode: 1,
     signalCode: null,
+  });
+});
+
+const devServer = `
+  import html from "./index.html";
+  await (await fetch(Bun.serve({ port: 0, development: true, routes: { "/": html } }).url)).text();
+  console.log("Listening");
+`;
+const indexHtml = `<!DOCTYPE html><script type="module" src="./main.js"></script>`;
+
+/** stdout and stderr in one stream, as on a terminal. */
+function spawnWithOneOutput(cwd: string, args: readonly string[], env: typeof bunEnv) {
+  const cmd = ["/bin/sh", "-c", `exec "$@" 2>&1`, "sh", bunExe(), ...args];
+  return spawn({ cmd, cwd, env, stdin: "ignore", stdout: "pipe", stderr: "ignore", killSignal: "SIGKILL" });
+}
+
+describe.skipIf(!isLinux || !cc).concurrent("when inotify_add_watch fails", () => {
+  const env = { ...bunEnv };
+  let shimDir: ReturnType<typeof tempDir>;
+  afterAll(() => shimDir[Symbol.dispose]());
+  beforeAll(async () => {
+    shimDir = tempDir("watch-add-fail-shim", {
+      "shim.c": /* c */ `
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+int inotify_add_watch(int fd, const char *path, uint32_t mask) {
+  const char *name = strstr(path, "/errno-");
+  if (!name) return syscall(SYS_inotify_add_watch, fd, path, mask);
+  errno = atoi(name + strlen("/errno-"));
+  return -1;
+}
+`,
+    });
+    env.LD_PRELOAD = [await compileShim(String(shimDir)), bunEnv.LD_PRELOAD].filter(Boolean).join(":");
+  });
+  const { EACCES, EMFILE, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR } = constants.errno;
+
+  it.each([
+    [["--watch", "main.js"], "first"],
+    [["--hot", "main.js"], "first"],
+    [["test", "--watch", "./main.js"], "first"],
+    [["build", "--watch", "--outdir=out", "main.js"], "Bundled"],
+    [["server.js"], "Listening"],
+  ])("%j warns once for each cause", async (args, done) => {
+    const imports = [ENOSPC, EACCES, EMFILE, ENOENT, ENOTDIR, ENAMETOOLONG].flatMap(errno => [
+      `errno-${errno}-a.js`,
+      `errno-${errno}-b.js`,
+    ]);
+    using dir = tempDir("watch-add-fail", {
+      ...Object.fromEntries(imports.map(name => [name, "globalThis.loaded = true;"])),
+      "main.js": imports.map(name => `import "./${name}";`).join("") + `console.log("first");`,
+      "server.js": devServer,
+      "index.html": indexHtml,
+    });
+    await using proc = spawnWithOneOutput(String(dir), args, env);
+    const { waitFor, output } = stdoutWaiter(proc);
+    await waitFor(done);
+
+    const lines = output().split("\n");
+    expect(lines.filter(line => /^(warn|note):/.test(line)).sort()).toEqual([
+      "note: Raise fs.inotify.max_user_watches with sysctl, then restart",
+      "note: Raise the limit on open files with ulimit -n, then restart",
+      expect.stringMatching(/^warn: Failed to watch ".*\/errno-13-[ab]\.js": EACCES: Permission denied \(watch\(\)\)$/),
+      expect.stringMatching(/^warn: Failed to watch ".*\/errno-24-[ab]\.js": EMFILE: /),
+      expect.stringMatching(
+        /^warn: Failed to watch ".*\/errno-28-[ab]\.js": ENOSPC: System limit for number of file watchers reached$/,
+      ),
+    ]);
+  });
+
+  it("warns about a directory that an import was looked for in", async () => {
+    using dir = tempDir("watch-add-fail-dir", {
+      [`errno-${ENOSPC}/other.js`]: "",
+      "main.js": `try { require("./errno-${ENOSPC}/missing"); } catch { console.log("first"); }`,
+    });
+    await using proc = spawnWithOneOutput(String(dir), ["--watch", "main.js"], env);
+    const { waitFor, output } = stdoutWaiter(proc);
+    await waitFor("first");
+
+    expect(output()).toMatch(/^warn: Failed to watch ".*\/errno-28\/?": ENOSPC: .*\nnote: .*\nfirst/m);
+  });
+
+  it.each([
+    [["server.js"], ["Listening", "Reloaded in", "[x2]", "[x3]"]],
+    [
+      ["--hot", "main.js"],
+      ["run0", "run1", "run2", "run3"],
+    ],
+    [
+      ["--watch", "main.js"],
+      ["run0", "run1", "run2", "run3"],
+    ],
+  ])("%j leaves the warning on the terminal", async (args, runs) => {
+    const source = (run: number) =>
+      `${run < 2 ? "" : `import "./errno-${ENOSPC}.js";`} console.log("run${run}"); setInterval(() => {}, 1e6);`;
+    using dir = tempDir("watch-add-fail-clear", {
+      [`errno-${ENOSPC}.js`]: "",
+      "main.js": source(0),
+      "server.js": devServer,
+      "index.html": indexHtml,
+    });
+    await using proc = spawnWithOneOutput(String(dir), args, { ...env, FORCE_COLOR: "1", NO_COLOR: undefined });
+    const { waitFor, output } = stdoutWaiter(proc);
+    for (const [run, done] of runs.entries()) {
+      if (run > 0) save(join(String(dir), "main.js"), source(run));
+      await waitFor(done);
+    }
+
+    expect(output()).toContain("\x1b[2J");
+    expect(output().split("\x1b[2J").at(-1)).toContain("Failed to watch");
+  });
+
+  it.skipIf(aotIsUnsupported)("--watch --aot starts the program if its log is in the project", async () => {
+    using dir = tempDir("watch-add-fail-aot", {
+      [`errno-${ENOSPC}.js`]: "",
+      "main.js": `import "./errno-${ENOSPC}.js"; console.log("first");`,
+    });
+    const log = Bun.file(join(String(dir), "log"));
+    const cmd = [bunExe(), "--watch", "--aot", "main.js"];
+    await using proc = spawn({ cmd, cwd: String(dir), env, stdout: "pipe", stderr: log, killSignal: "SIGKILL" });
+    await stdoutWaiter(proc).waitFor("first");
+
+    expect((await log.text()).match(/Failed to watch/g)).toHaveLength(1);
+  });
+
+  it.skipIf(aotIsUnsupported)("--watch --aot warns while it waits for an error to be fixed", async () => {
+    using dir = tempDir("watch-add-fail-aot-error", { [`errno-${ENOSPC}.ts`]: `const a: string = 1;` });
+    await using proc = spawnWithOneOutput(String(dir), ["--watch", "--aot", `errno-${ENOSPC}.ts`], env);
+    const { waitFor, output } = stdoutWaiter(proc);
+    await waitFor("note: Raise");
+
+    expect(output()).toMatch(/TS2322[^]*Failed to watch/);
   });
 });
 

@@ -8,7 +8,7 @@ use bun_http_types::ETag::StringPointer;
 use bun_io::FileType;
 use bun_ptr::RefPtr;
 use bun_resolver::fs::StatHash;
-use bun_sys::{self, Fd};
+use bun_sys::{self, E, File};
 use bun_uws::{AnyRequest, AnyResponse, StoredResponse};
 
 use crate::server::file_response_stream::{
@@ -83,6 +83,14 @@ pub(crate) fn write_alt_svc(server: Option<AnyServer>, resp: AnyResponse) {
     {
         resp.write_header(b"alt-svc", alt_svc);
     }
+}
+
+/// A closed list: clients choose the names in a directory route, and Windows has an open set of codes for them.
+pub(crate) fn is_system_failure(err: &bun_sys::Error) -> bool {
+    matches!(
+        err.get_errno(),
+        E::EMFILE | E::ENFILE | E::ENOMEM | E::EIO | E::ESTALE | E::ETIMEDOUT | E::ENOTCONN
+    )
 }
 
 /// What `FileRoute::serve` left for `on()` to do with the open fd.
@@ -226,6 +234,7 @@ impl FileRoute {
     pub(crate) fn on(self: RefPtr<Self>, req: AnyRequest, resp: AnyResponse, method: Method) {
         debug_assert!(self.server.get().is_some());
         let route = PendingRequest::new(self);
+        let server = route.server.get().unwrap();
         let store = route.blob.store().unwrap().clone();
         let Some(path) = store.get_path() else {
             req.set_yield(true);
@@ -234,20 +243,27 @@ impl FileRoute {
 
         let open_flags = bun_sys::O::RDONLY | bun_sys::O::CLOEXEC | bun_sys::O::NONBLOCK;
 
-        let fd_result = bun_sys::open(&bun_paths::Path::from(path), open_flags, 0);
+        let opened = File::open(&bun_paths::Path::from(path), open_flags, 0)
+            .and_then(|file| Ok((file.stat()?, StreamFd::from(file))));
 
-        let Ok(fd) = fd_result else {
-            req.set_yield(true);
-            return;
+        let (stat, fd) = match opened {
+            Ok(opened) => opened,
+            Err(err) if is_system_failure(&err) => {
+                drop(route);
+                server.on_route_error(req, resp, &err.with_path(path));
+                return;
+            }
+            Err(_) => {
+                req.set_yield(true);
+                return;
+            }
         };
-        let fd = StreamFd::from(bun_sys::File::from_fd(fd));
 
-        let (file_type, offset, length) = match route.serve(fd.get(), path, &req, resp, method) {
+        let (file_type, offset, length) = match route.serve(&stat, path, &req, resp, method) {
             Serve::Done => return,
             Serve::File { offset, length } => (FileType::File, offset, Some(length)),
             Serve::UntilEof(file_type) => (file_type, 0, None),
         };
-        let server = route.server.get().unwrap();
         FileResponseStream::start(FileResponseStreamOptions {
             fd,
             // SAFETY: `resp` is open, as this route runs no script. The stream is responsible for ending it.
@@ -262,19 +278,13 @@ impl FileRoute {
 
     fn serve(
         &self,
-        fd: Fd,
+        stat: &bun_sys::Stat,
         path: &[u8],
         req: &AnyRequest,
         resp: AnyResponse,
         method: Method,
     ) -> Serve {
         let (can_serve_file, offset, size, file_type) = 'brk: {
-            let stat = match bun_sys::fstat(fd) {
-                Ok(s) => s,
-                // file_type is never read because can_serve_file == false
-                Err(_) => break 'brk (false, 0, 0, FileType::File),
-            };
-
             let stat_size = u64::try_from(stat.st_size).unwrap_or(0);
             let (offset, size) = crate::webcore::blob::part_of_file(&self.blob);
             let offset: u64 = offset.min(stat_size);
@@ -288,7 +298,7 @@ impl FileRoute {
             // `Cell::take` → mutate → `set`: single-threaded event loop, no
             // re-entry reads `stat_hash` between take/set.
             let mut sh = self.stat_hash.take();
-            sh.hash(&stat, path);
+            sh.hash(stat, path);
             self.stat_hash.set(sh);
 
             if bun_sys::S::ISFIFO(mode) || bun_sys::S::ISCHR(mode) {

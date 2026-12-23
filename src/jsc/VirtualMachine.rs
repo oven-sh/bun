@@ -4166,7 +4166,7 @@ impl VirtualMachine {
         let should_clear_terminal = !self
             .env_loader()
             .has_set_no_clear_terminal_on_reload(!bun_core::Output::enable_ansi_colors_stdout());
-        if should_clear_terminal {
+        if should_clear_terminal && !bun_watcher::has_warned() {
             bun_core::Output::flush();
             let _unbuffered = bun_core::Output::disable_buffering_scope();
             bun_core::Output::reset_terminal_all();

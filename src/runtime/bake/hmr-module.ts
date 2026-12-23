@@ -23,13 +23,9 @@ import {
   __runInitializers,
   __using,
 } from "../../runtime.bun";
-// This import is different based on client vs server side.
-// On the server, remapping is done automatically.
-import { type SourceMapURL, derefMapping } from "#stack-trace";
 
 /** List of loaded modules. Every `Id` gets one HMRModule, mutated across updates. */
 const registry = new Map<Id, HMRModule>();
-const registrySourceMapIds = new Map<string, SourceMapURL>();
 /** Server */
 export const serverManifest = {};
 /** Server */
@@ -1127,8 +1123,8 @@ function acceptedIdOf(id: Id): Id {
   return id.startsWith(sourceIdPrefix) ? id.slice(sourceIdPrefix.length) : id;
 }
 
-/** Also moves the source map of each updated module to `sourceMapId`, and lets modules that have `data` accept. */
-function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: SourceMapURL | undefined): HotUpdate {
+/** Also lets modules that have `data` accept. */
+function findBoundaries(modules: Record<Id, UnloadedModule>): HotUpdate {
   const toReload = new Set<HMRModule>();
   const toAccept: HotUpdate["toAccept"] = [];
   let failures: Set<Id> | null = null;
@@ -1136,14 +1132,6 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
 
   // Discover all HMR boundaries
   outer: for (const key of Object.keys(modules)) {
-    // Unref old source maps, and track new ones
-    if (side === "client" && !key.startsWith(sourceIdPrefix)) {
-      DEBUG.ASSERT(sourceMapId);
-      const existingSourceMapId = registrySourceMapIds.get(key);
-      if (existingSourceMapId) derefMapping(existingSourceMapId);
-      registrySourceMapIds.set(key, sourceMapId);
-    }
-
     const existing = registry.get(key);
     if (!existing) continue;
     if (linkOnly.has(existing)) {
@@ -1327,7 +1315,7 @@ function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
 }
 
 /** Called when modules are replaced. */
-export async function replaceModules(modules: Record<Id, UnloadedModule>, sourceMapId?: SourceMapURL) {
+export async function replaceModules(modules: Record<Id, UnloadedModule>) {
   Object.assign(unloadedModuleRegistry, modules);
 
   compileModuleSources(modules);
@@ -1336,7 +1324,7 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
 
   emitEvent("bun:beforeUpdate", null);
 
-  const { toReload, toAccept, toDispose, failures } = findBoundaries(modules, sourceMapId);
+  const { toReload, toAccept, toDispose, failures } = findBoundaries(modules);
 
   // If roots were hit, print a nice message before reloading.
   if (failures) reportFailures(failures);

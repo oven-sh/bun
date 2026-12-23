@@ -4,7 +4,7 @@ use bun_core::{Output, feature_flags};
 use bun_uws::AnyWebSocket;
 use bun_uws_sys::router::{Router, Routes as _};
 use bun_uws_sys::web_socket::{Event, UserData};
-use bun_uws_sys::{Opcode, SendStatus};
+use bun_uws_sys::{Opcode, SendStatus, WebSocketBehavior};
 
 use crate::timer::EventLoopTimerState;
 
@@ -19,6 +19,9 @@ pub(crate) use super::HmrSocket;
 use super::*;
 
 struct InvalidMessage;
+
+/// Room for the bundle of a large route. Each page that has stopped reading can hold this much memory.
+const MAX_UNREAD_BYTES: u32 = 64 * 1024 * 1024;
 
 impl HmrSocket {
     fn new(dev: *mut DevServer) -> Box<HmrSocket> {
@@ -334,7 +337,13 @@ impl DevServer {
     pub(super) fn set_hmr_route<const SSL: bool>(&mut self, router: Router<'_, uws::NewApp<SSL>>) {
         let path = const_format::concatcp!(INTERNAL_PREFIX, "/hmr").as_bytes();
         let dev = std::ptr::from_mut::<Self>(self);
-        let router = router.for_web_sockets::<HmrSocket>(Default::default(), dev.cast());
+        let behavior = WebSocketBehavior {
+            max_backpressure: MAX_UNREAD_BYTES,
+            // A page that missed a message is out of date, and it reloads when it connects again.
+            close_on_backpressure_limit: true,
+            ..Default::default()
+        };
+        let router = router.for_web_sockets::<HmrSocket>(behavior, dev.cast());
         let get = Some(Method::GET);
         router.route_raw(get, path, dev, |this, req, (res, upgrade_ctx)| {
             // SAFETY: `this` is the live DevServer registered for the upgrade callback.

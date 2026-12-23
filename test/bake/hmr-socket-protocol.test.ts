@@ -21,7 +21,7 @@
 //     `assert!(self.root == v)`, or a different timer dropped on a canary build.
 import type { Subprocess } from "bun";
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isDebug, tempDir } from "harness";
+import { bunEnv, bunExe, isDebug, isWindows, tempDir } from "harness";
 
 const indexHtml = /* html */ `<!DOCTYPE html>
 <html><head><meta charset="utf-8"></head>
@@ -458,6 +458,75 @@ test.concurrent("a subscribe frame that drops a topic stops delivery of that top
     { topics: "hr", ids: ["r", "u"] },
   ]);
 });
+
+/** Publishes one update of each size to a socket that does not read, then lets it read. */
+async function framesAfterPause(mebibytes: number[]) {
+  const pages = mebibytes.map((_, i) => `page${i}`);
+  const files: Record<string, string> = {
+    "index.html": indexHtml,
+    "entry.ts": `console.log("entry");`,
+    "server.ts": /* ts */ `
+      const routes = { "/": (await import("./index.html")).default };
+      for (const page of ${JSON.stringify(pages)}) routes["/" + page] = (await import("./" + page + "/index.html")).default;
+      const server = Bun.serve({ port: 0, development: { hmr: true, console: false }, routes });
+      console.log("PORT=" + server.port);
+    `,
+  };
+  for (const [i, page] of pages.entries()) {
+    files[`${page}/index.html`] = indexHtml;
+    // Each use of the member is replaced with its value.
+    files[`${page}/entry.ts`] =
+      `const enum E { MiB = "${Buffer.alloc(mebibytes[i] && 1024 * 1024, "x")}" }\n` +
+      `console.log(${Array(mebibytes[i]).fill("E.MiB")});`;
+  }
+  using dir = tempDir("hmr-socket-paused", files);
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "server.ts"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const port = await watchDevServer(proc).port;
+
+  let next = Promise.withResolvers<string>();
+  using hmr = await connectHmr(
+    port,
+    id => {
+      // The reply follows all that the server still has for this socket. Only a change of route gets one.
+      if (id === "u") hmr.ws.send("n/page0");
+      if (id === "n") next.resolve("open");
+    },
+    () => next.resolve("closed"),
+  );
+  hmr.ws.send("sh");
+  hmr.ws.send("n/");
+  await next.promise;
+  next = Promise.withResolvers();
+
+  hmr.ws.pause();
+  // The response comes after the update of its bundle was published.
+  for (const page of pages) await (await fetch(`http://127.0.0.1:${port}/${page}`)).text();
+  hmr.ws.resume();
+  return {
+    socket: await next.promise,
+    frames: hmr.received.join(""),
+    server: (await fetch(`http://127.0.0.1:${port}/`)).status,
+  };
+}
+
+test.concurrent("a page that reads slowly gets every update", async () => {
+  // The first one is more than the buffers of both sockets hold.
+  expect(await framesAfterPause([16, 2, 0])).toEqual({ socket: "open", frames: "Vnuuun", server: 200 });
+});
+
+// Winsock takes a send() of any size into its own buffer.
+test.concurrent.skipIf(isWindows)(
+  "a page that is more than 64 MiB behind is disconnected, so that it reloads",
+  async () => {
+    expect(await framesAfterPause([45, 45, 0])).toEqual({ socket: "closed", frames: "Vn", server: 200 });
+  },
+);
 
 // Only canary and debug builds have the memory visualizer topic.
 test.concurrent.skipIf(!isDebug && !Bun.version_with_sha.includes("-canary"))(

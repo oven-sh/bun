@@ -194,6 +194,7 @@ Bun.serve({
 
 - **Filesystem reads** on each request - checks file existence and reads content
 - **Built-in 404 handling** - Returns `404 Not Found` if file doesn't exist or becomes inaccessible
+- **System errors** - An error such as `EMFILE` or `EIO` while opening the file goes to the [`error` callback](/runtime/http/error-handling#error-callback). Without one, Bun logs it and returns `500`
 - **Last-Modified support** - Uses file modification time for `If-Modified-Since` headers
 - **If-Modified-Since** - Returns `304 Not Modified` when file hasn't changed since client's cached version
 - **Range request support** - Automatically handles partial content requests with `Content-Range` headers
@@ -239,6 +240,7 @@ Directory routes share the response path with file routes:
 - **Range requests** are supported with `Accept-Ranges: bytes` and `Content-Range`. `If-Range` is honored with the `Last-Modified` date. The `ETag` is weak, so it never matches `If-Range`, and the response is the full file.
 - A request that resolves to a directory without a trailing `/` receives a `301` redirect to the trailing-slash URL. With the trailing slash, Bun serves `index.html` from that directory.
 - Missing files return `404`.
+- A system error such as `EMFILE` or `EIO` while opening the file goes to the `error` callback. Without one, Bun logs it and returns `500`.
 
 Pass `statCache: false` to disable the per-path `Last-Modified` cache (saves roughly 20 KB per route).
 

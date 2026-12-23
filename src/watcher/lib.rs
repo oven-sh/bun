@@ -33,7 +33,6 @@ pub use error::{Error, Result};
 
 pub use WatchItemKind as Kind;
 pub use watcher_impl::{
-    Event, Evictions, HashType, Op, OwnedWatcher, REQUIRES_FILE_DESCRIPTORS, WATCH_OPEN_FLAGS,
-    WATCHES_BY_PATH, WatchEvent, WatchItemColumns, WatchItemIndex, WatchItemKind, WatchList,
-    Watcher, WatcherContext,
+    Event, Evictions, HashType, Op, OwnedWatcher, WATCHES_BY_PATH, WatchEvent, WatchItemColumns,
+    WatchItemIndex, WatchItemKind, WatchList, Watcher, WatcherContext, has_warned,
 };

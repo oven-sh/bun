@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bun_collections::{BoundedArray, MultiArrayList};
 use bun_core::{feature_flags, output as Output, strings, zstr};
 use bun_errno::SystemErrno;
-use bun_sys::{self as sys, CloseOnDrop, File};
+use bun_sys::{self as sys, CloseOnDrop, E, File};
 use bun_threading::Guarded;
 
 use crate::watcher_trace as WatcherTrace;
@@ -31,11 +31,6 @@ bun_core::define_scoped_log!(log, watcher, visible);
 
 pub const MAX_COUNT: usize = 128;
 
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
-pub const REQUIRES_FILE_DESCRIPTORS: bool = true;
-#[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
-pub const REQUIRES_FILE_DESCRIPTORS: bool = false;
-
 /// True if events match watch items by path, so an item keeps working after its file is deleted
 /// and recreated.
 pub const WATCHES_BY_PATH: bool = cfg!(windows);
@@ -45,9 +40,9 @@ pub const WATCHES_BY_PATH: bool = cfg!(windows);
 /// equivalent, so the watch fd is a plain O_RDONLY. `O_CLOEXEC` keeps the fd
 /// out of the image that `--watch` and `--hot` `execve` into on reload.
 #[cfg(target_os = "macos")]
-pub const WATCH_OPEN_FLAGS: i32 = libc::O_EVTONLY | bun_sys::O::CLOEXEC;
-#[cfg(not(target_os = "macos"))]
-pub const WATCH_OPEN_FLAGS: i32 = bun_sys::O::RDONLY | bun_sys::O::CLOEXEC;
+const WATCH_OPEN_FLAGS: i32 = libc::O_EVTONLY | bun_sys::O::CLOEXEC;
+#[cfg(target_os = "freebsd")]
+const WATCH_OPEN_FLAGS: i32 = bun_sys::O::RDONLY | bun_sys::O::CLOEXEC;
 
 pub type Event = WatchEvent;
 pub type WatchList = MultiArrayList<WatchItem>;
@@ -472,6 +467,7 @@ impl Watcher {
 
     pub fn add_directory(&self, file_path: &[u8], hash: HashType) -> sys::Result<WatchItemIndex> {
         self.add_directory_with(file_path, copy_path, hash)
+            .inspect_err(warn_once)
     }
 
     fn add_directory_with<'a>(
@@ -488,6 +484,7 @@ impl Watcher {
             .ensure_unused_capacity(1)
             .unwrap_or_else(|_| bun_core::out_of_memory());
         self.append_directory_assume_capacity(watchlist, file_path, to_static, hash)
+            .map_err(|err| err.with_path(file_path))
     }
 
     /// Lazily watch a file by path (slow path).
@@ -502,27 +499,33 @@ impl Watcher {
     /// - true if the file is successfully added to the watchlist or already watched
     /// - false if the file cannot be opened or added to the watchlist
     pub fn add_file_by_path_slow(&self, file_path: &[u8]) -> bool {
+        self.add_file_by_path_silently(file_path)
+            .inspect_err(warn_once)
+            .is_ok()
+    }
+
+    /// [`Self::add_file_by_path_slow`] without the warning.
+    pub fn add_file_by_path_silently(&self, file_path: &[u8]) -> sys::Result<()> {
         if file_path.is_empty() {
-            return false;
+            return Err(sys::Error::from_code(E::ENOENT, sys::Tag::watch));
         }
         let hash = Self::get_hash(file_path);
 
         if index_of(&self.state.lock().watchlist, hash).is_some() {
-            return true;
+            return Ok(());
         }
 
         // Only open fd if we might need it
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-        let file = {
-            match File::open(&bun_paths::Path::from(file_path), WATCH_OPEN_FLAGS, 0) {
-                Ok(opened) => Some(opened),
-                Err(_) => return false,
-            }
-        };
+        let file = Some(File::open(
+            &bun_paths::Path::from(file_path),
+            WATCH_OPEN_FLAGS,
+            0,
+        )?);
         #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
         let file = None;
 
-        self.add_file(file, file_path, hash).is_ok()
+        self.add_file_with(file, file_path, copy_path, hash)
     }
 
     /// Closes `file` unless the watchlist keeps it.
@@ -533,6 +536,7 @@ impl Watcher {
         hash: HashType,
     ) -> sys::Result<()> {
         self.add_file_with(file, file_path, copy_path, hash)
+            .inspect_err(warn_once)
     }
 
     /// [`Self::add_file`] without the copy of the path.
@@ -543,6 +547,7 @@ impl Watcher {
         hash: HashType,
     ) -> sys::Result<()> {
         self.add_file_with(file, file_path, Cow::Borrowed, hash)
+            .inspect_err(warn_once)
     }
 
     fn add_file_with<'a>(
@@ -588,7 +593,8 @@ impl Watcher {
             && strings::contains(file_path, self.top_level_dir())
         {
             let hash = Self::get_hash(file_path);
-            let _ = self.add_directory_with(file_path, Cow::Borrowed, hash);
+            let _ =
+                (self.add_directory_with(file_path, Cow::Borrowed, hash)).inspect_err(warn_once);
         }
     }
 }
@@ -615,6 +621,38 @@ fn watch_loop(this: &Watcher, thread: &mut WatcherThread) -> sys::Result<()> {
         platform::watch_loop_cycle(this, thread)?;
     }
     Ok(())
+}
+
+static WARNED: Guarded<Vec<E>> = Guarded::new(Vec::new());
+
+/// The warning comes only once, so it has to stay on the terminal.
+pub fn has_warned() -> bool {
+    !WARNED.lock().is_empty()
+}
+
+#[cold]
+fn warn_once(err: &sys::Error) {
+    let errno = err.get_errno();
+    let mut warned = WARNED.lock();
+    // Callers also name virtual modules, and files that they only look for.
+    if matches!(errno, E::ENOENT | E::ENOTDIR | E::ENAMETOOLONG) || warned.contains(&errno) {
+        return;
+    }
+    warned.push(errno);
+    let path = bun_core::fmt::quote(&err.path);
+    if errno == E::ENOSPC {
+        bun_core::warn!(
+            "Failed to watch {}: ENOSPC: System limit for number of file watchers reached",
+            path
+        );
+        bun_core::note!("Raise <cyan>fs.inotify.max_user_watches<r> with sysctl, then restart");
+    } else {
+        bun_core::warn!("Failed to watch {}: {}", path, err.without_path());
+    }
+    if errno == E::EMFILE {
+        bun_core::note!("Raise the limit on open files with <cyan>ulimit -n<r>, then restart");
+    }
+    Output::flush();
 }
 
 fn index_of(watchlist: &WatchList, hash: HashType) -> Option<usize> {

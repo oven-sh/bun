@@ -181,6 +181,8 @@ function createWindow(windowUrl) {
     constructor() {}
     remove() {}
   }
+  let currentScript = null;
+  Object.defineProperty(window.document, "currentScript", { get: () => currentScript });
   window.document.createElement = function (tagName) {
     if (tagName === "script") {
       return new ScriptTag();
@@ -204,7 +206,12 @@ function createWindow(windowUrl) {
         blob.arrayBuffer().then(buffer => {
           if (window !== owningWindow) return;
           const code = new TextDecoder().decode(buffer);
-          (0, owningWindow.eval)(code);
+          currentScript = element;
+          try {
+            (0, owningWindow.eval)(code);
+          } finally {
+            currentScript = null;
+          }
         });
         return;
       }

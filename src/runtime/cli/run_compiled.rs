@@ -506,7 +506,8 @@ impl WatchedFiles {
 
     fn add(&self, path: &[u8]) {
         let path = bun_paths::Path::resolve(&[&self.working_directory, path]);
-        let _ = self.watcher.add_file_by_path_slow(&path);
+        // The second process warns. Here a write to a log in a watched directory starts all over.
+        let _ = self.watcher.add_file_by_path_silently(&path);
         self.paths.lock().push(path.to_vec());
     }
 }
@@ -524,10 +525,14 @@ fn decide_whether_to_clear_terminal() {
 }
 
 fn exit_or_wait_for_change(watched: Option<&'static WatchedFiles>) -> ! {
-    if watched.is_none() {
+    let Some(watched) = watched else {
         Global::exit(1)
-    }
+    };
     decide_whether_to_clear_terminal();
+    // There is no second process to warn.
+    for path in watched.paths.lock().iter() {
+        let _ = watched.watcher.add_file_by_path_slow(path);
+    }
     Output::flush();
     loop {
         std::thread::park();

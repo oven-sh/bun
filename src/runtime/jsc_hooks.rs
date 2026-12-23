@@ -2794,18 +2794,7 @@ fn auto_watch_file(jsc_vm: &VirtualMachine, path_text: &[u8]) {
     {
         return;
     }
-    // kqueue watchers need a file descriptor to receive event notifications on it; inotify/win32 watch by path.
-    let file = if bun_watcher::REQUIRES_FILE_DESCRIPTORS {
-        let path = bun_paths::Path::from(path_text);
-        match bun_sys::File::open(&path, bun_watcher::WATCH_OPEN_FLAGS, 0) {
-            Ok(file) => Some(file),
-            Err(_) => return,
-        }
-    } else {
-        None
-    };
-    let hash = bun_watcher::Watcher::get_hash(path_text);
-    let _ = watcher.add_file(file, path_text, hash);
+    let _ = watcher.add_file_by_path_slow(path_text);
 }
 
 struct CssModuleHost<'a>(&'a VirtualMachine);

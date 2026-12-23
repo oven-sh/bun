@@ -98,7 +98,7 @@ let epoch = 0;
 /** The CommonJS modules that did not complete when `link` bound the imports of a module to them. */
 const unboundCommonJS = new Set<HMRModule>();
 /**
- * CommonJS modules that `invalidateAbove` marked. The next run gets a new `module.exports`: code like
+ * CommonJS modules that a hot update marked to run again. The next run gets a new `module.exports`: code like
  * `Object.defineProperty(exports, ...)` throws for an object that an earlier run filled. The dispose callbacks and
  * the modules that still load read the object of the earlier run until then.
  */
@@ -533,11 +533,7 @@ export function loadModuleSync(id: Id, isUserDynamic: boolean, importer: HMRModu
     // CommonJS
     mod = prepareModule(mod, id, true, importer);
     try {
-      const cjs = mod.cjs;
-      if (rerunCommonJS.size > 0 && rerunCommonJS.delete(mod)) {
-        cjs.exports = {};
-        mod.exports = null; // the ES view of the earlier object
-      }
+      const cjs = startCommonJS(mod);
       loadOrEsmModule(mod, cjs, cjs.exports);
     } catch (e) {
       mod.state = State.Stale;
@@ -602,11 +598,7 @@ export function loadModuleAsync<IsUserDynamic extends boolean>(
     // CommonJS
     mod = prepareModule(mod, id, true, importer);
     try {
-      const cjs = mod.cjs;
-      if (rerunCommonJS.size > 0 && rerunCommonJS.delete(mod)) {
-        cjs.exports = {};
-        mod.exports = null; // the ES view of the earlier object
-      }
+      const cjs = startCommonJS(mod);
       loadOrEsmModule(mod, cjs, cjs.exports);
     } catch (e) {
       mod.state = State.Stale;
@@ -669,6 +661,16 @@ export function loadModuleAsync<IsUserDynamic extends boolean>(
     if (result !== mod) mod.loading = result as Promise<HMRModule>;
     return result;
   }
+}
+
+/** The `module` object for the run of a CommonJS module that starts now. */
+function startCommonJS(mod: HMRModule): CJSModule {
+  const { cjs } = mod;
+  if (rerunCommonJS.size > 0 && rerunCommonJS.delete(mod)) {
+    cjs.exports = {};
+    mod.exports = null; // the ES view of the earlier object
+  }
+  return cjs;
 }
 
 function finishCommonJS(mod: HMRModule) {
@@ -1471,17 +1473,7 @@ function findLinkChanges(modules: Record<Id, UnloadedModule>): LinkChanges | und
   let changed = false;
   for (const id in modules) {
     const mod = registry.get(id);
-    // In the browser the update runs it, or loads the page again if nothing accepts it, unless `findBoundaries`
-    // leaves it out.
-    if (
-      mod &&
-      mod.state === State.Stale &&
-      mod.importers.size > 0 &&
-      (side === "server" || linkOnly.has(mod)) &&
-      findLinkError(id)
-    ) {
-      (resaved ??= []).push(mod);
-    }
+    if (mod && mod.state === State.Stale && mod.importers.size > 0 && findLinkError(id)) (resaved ??= []).push(mod);
     const before: UnloadedModule | undefined = unloadedModuleRegistry[id];
     const after = modules[id];
     const wasEsm = Array.isArray(before);
@@ -1514,48 +1506,45 @@ function findLinkChanges(modules: Record<Id, UnloadedModule>): LinkChanges | und
 
 /**
  * A hot update only binds the importers of a module that it does not run to the new exports, and runs only the
- * modules that accept it. Returns the modules for which the update changes whether they link: an importer that ran
- * and names an export that is gone, an importer that did not load for a name that the source has now, and a module
- * of the update that did not link. The modules above them have the earlier result.
+ * modules that accept it. Returns the modules that have the result of an earlier load and that the update does not
+ * run, where the update changes whether a module below them links.
  */
-function findRelinkedModules({ sources, unlinked, resaved }: LinkChanges): HMRModule[] {
-  const relinked: HMRModule[] = resaved ?? [];
+function findOutdatedModules({ sources, unlinked, resaved }: LinkChanges, reloads: Set<HMRModule>): HMRModule[] {
+  const outdated: HMRModule[] = [];
   if (sources) {
+    // An importer that ran and names an export that is gone. A module above it that the update runs does not load.
+    const broken: HMRModule[] = [];
     for (const source of sources) {
       for (const importer of source.importers) {
         const { state } = importer;
-        if ((state === State.Loaded || state === State.Evaluating) && findLinkError(importer.id)) {
-          relinked.push(importer);
-        }
+        if ((state === State.Loaded || state === State.Evaluating) && findLinkError(importer.id)) broken.push(importer);
       }
     }
+    findRanAbove(broken, reloads, false, outdated);
   }
+  // A module that did not load for a name that its import has now, or that the update gives other code.
+  const repaired: HMRModule[] = resaved ?? [];
   for (let i = 0; i < unlinked.length; i += 2) {
-    if (!findLinkError(unlinked[i].id, unlinked[i + 1].id)) relinked.push(unlinked[i]);
+    if (!findLinkError(unlinked[i].id, unlinked[i + 1].id)) repaired.push(unlinked[i]);
   }
-  return relinked;
+  findRanAbove(repaired, reloads, true, outdated);
+  return outdated;
 }
 
 /**
- * Server: only a request loads a module again. The next one runs the modules of `from` that ran, and the ones above
- * them. `toDispose` gets the ones that have dispose callbacks. `importers` also has the modules that imported a
- * module once, so this can run more than is needed.
+ * Adds to `found` the modules of `from` and above that ran or have an error, without the ones that the update runs.
+ * `stopsAtAccepting`: a module that the update runs and that ran before accepts the update for the modules above
+ * it. `importers` also has the modules that imported a module once, so this can find more than is needed.
  */
-function invalidateAbove(from: HMRModule[], toDispose: Set<HMRModule>, reloads: Set<HMRModule>) {
+function findRanAbove(from: HMRModule[], reloads: Set<HMRModule>, stopsAtAccepting: boolean, found: HMRModule[]) {
   const above = new Set(from);
-  let origins = above.size;
   for (const it of above) {
-    const isOrigin = origins-- > 0;
+    const { state } = it;
     if (reloads.has(it)) {
-      // The update runs it. One above `from` that ran before accepts the update for the modules above it.
-      if (!isOrigin && it.state !== State.Stale && it.state !== State.Error) continue;
-    } else if (it.state === State.Loaded || it.state === State.Error) {
+      if (stopsAtAccepting && state !== State.Stale && state !== State.Error) continue;
+    } else if (state === State.Loaded || state === State.Error) {
       // A module in `State.Error` can have the error of an `import()` or a `require()` of a module below it.
-      it.state = State.Stale;
-      // As for a module that `reloadModules` runs again.
-      it.selfAccept = it.depAccepts = null;
-      if (!it.esm) rerunCommonJS.add(it);
-      if (it.onDispose) toDispose.add(it);
+      found.push(it);
     }
     for (const importer of it.importers) above.add(importer);
   }
@@ -1576,12 +1565,19 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
   const { toReload, toDispose, failures } = boundaries;
   let { toAccept } = boundaries;
 
-  const relinked = linkChanges ? findRelinkedModules(linkChanges) : undefined;
-  if (relinked && relinked.length > 0) {
+  const outdated = linkChanges ? findOutdatedModules(linkChanges, toReload) : undefined;
+  if (outdated && outdated.length > 0) {
     // This reports no error. The next load of the module does, if a page or route still imports it.
     if (side === "client") return fullReload();
-    invalidateAbove(relinked, toDispose, toReload);
-    // Not the callbacks of a run that `invalidateAbove` disposed of.
+    // Only a request loads a module of the server again. The next one runs these.
+    for (const mod of outdated) {
+      mod.state = State.Stale;
+      // As for a module that `reloadModules` runs again.
+      mod.selfAccept = mod.depAccepts = null;
+      if (!mod.esm) rerunCommonJS.add(mod);
+      if (mod.onDispose) toDispose.add(mod);
+    }
+    // Not the callbacks of a run that this disposes of.
     toAccept = toAccept.filter(({ cb, key, importer }) => importer.depAccepts?.[acceptedIdOf(key)] === cb);
   }
 

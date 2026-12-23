@@ -1712,31 +1712,44 @@ devTest("server: a route runs again when one save adds the export and changes a 
 
 // The update runs `pool.ts`, which accepts it, and `pool.ts` does not load. The route has the exports of the run
 // that the update disposed of.
-devTest("server: a route above a module that accepts an update and then does not link fails to load", {
-  framework: minimalFramework,
-  files: {
-    "lib.ts": `export const a = "a"; export const b = "b";`,
-    "pool.ts": `
-      import { a, b } from "./lib";
-      let open = true;
-      export const query = () => (open ? "open " : "closed ") + a + b;
-      import.meta.hot.accept();
-      import.meta.hot.dispose(() => { open = false; });
-    `,
-    "routes/index.ts": `
-      import { query } from "../pool";
-      export default () => new Response(query());
-    `,
-  },
-  async test(dev) {
-    await dev.fetch("/").equals("open ab");
-    await dev.write("lib.ts", `export const a = "a";`);
-    await dev.output.waitForLine(/No matching export in "lib\.ts" for import "b" \(imported by "pool\.ts"\)/);
-    expect((await dev.fetch("/")).status).toBe(500);
-    await dev.write("lib.ts", `export const a = "A"; export const b = "B";`);
-    await dev.fetch("/").equals("open AB");
-  },
-});
+for (const [where, importer, poolImports] of [
+  ["itself does not link", "pool.ts", `import { a, b } from "./lib"; const text = () => a + b;`],
+  ["is above a module that does not link", "part.ts", `import { text } from "./part";`],
+] as const) {
+  devTest(`server: a route above a module that accepts an update and then ${where} fails to load`, {
+    framework: minimalFramework,
+    files: {
+      "lib.ts": `export const a = "a"; export const b = "b";`,
+      "part.ts": `
+        import { a, b } from "./lib";
+        export const text = () => a + b;
+      `,
+      "pool.ts": `
+        ${poolImports}
+        let open = true;
+        export const query = () => (open ? "open " : "closed ") + text();
+        import.meta.hot.accept();
+        import.meta.hot.dispose(() => { open = false; });
+      `,
+      "routes/index.ts": `
+        import { query } from "../pool";
+        export default () => new Response(query());
+      `,
+    },
+    async test(dev) {
+      await dev.fetch("/").equals("open ab");
+      await dev.write("lib.ts", `export const a = "a";`);
+      await dev.output.waitForLine(
+        new RegExp(
+          `No matching export in "lib\\.ts" for import "b" \\(imported by "${importer.replace(".", "\\.")}"\\)`,
+        ),
+      );
+      expect((await dev.fetch("/")).status).toBe(500);
+      await dev.write("lib.ts", `export const a = "A"; export const b = "B";`);
+      await dev.fetch("/").equals("open AB");
+    },
+  });
+}
 
 // `view.ts` loads while `store.cjs` runs again, and reads `store.cjs` through an ES view of `module.exports`.
 devTest("server: a module in a cycle with a CommonJS module that runs again for a request reads the new exports", {
@@ -1796,6 +1809,38 @@ devTest("a save of a module that did not link is accepted by a module that caugh
     await c.expectMessage(`caught No matching export in "lib.js" for import "b" (imported by "part.js")`);
     // The client fails the test for a page reload.
     await dev.write("part.js", `import { a } from "./lib.js"; export const text = a;`);
+    await c.expectMessage("loaded Apple");
+  },
+});
+
+// `app.js` accepts the update, but `mid.js` has the error of its own `import()` and the update does not run it.
+devTest("a save of a module that did not link loads the page again if a module between has the error", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["app.js"] }),
+    "lib.js": `export const a = "Apple";`,
+    "part.js": `
+      import { a, b } from "./lib.js";
+      export const text = a + b;
+    `,
+    "mid.js": `
+      const { text } = await import("./part.js");
+      export { text };
+    `,
+    "app.js": `
+      import.meta.hot.accept();
+      try {
+        console.log("loaded " + (await import("./mid.js")).text);
+      } catch (error) {
+        console.log("caught " + error.message);
+      }
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(`caught No matching export in "lib.js" for import "b" (imported by "part.js")`);
+    await c.expectReload(async () => {
+      await dev.write("part.js", `import { a } from "./lib.js"; export const text = a;`);
+    });
     await c.expectMessage("loaded Apple");
   },
 });

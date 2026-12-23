@@ -85,6 +85,8 @@ export interface CompileOptions extends PartOptions {
   outfile: string;
   /** Workers and addons. As with `bun compile`, a worker is embedded under its path from `root`, and an addon under its name. */
   otherEntries?: string[];
+  /** Workers run static code, each in a process of its own. */
+  withWorkers?: boolean;
   /** By default, the directory that all entries have in common. */
   root?: string;
   assetNaming?: string;
@@ -375,7 +377,9 @@ export async function compileProgram(entry: string, signatures: string, options:
   let reason = "it was asked for";
   const [made, script] = [{}, EMBEDDED + options.script];
   const movesCode = namesForEngine(signatures).length > 0;
-  const wantsParts = options.record || options.profile || options.sealed || options.without?.includes("inference");
+  const { record, profile, sealed, withWorkers } = options;
+  const wantsParts = record || profile || sealed || withWorkers || options.without?.includes("inference");
+  if (withWorkers && refusesSystem(options)) throw new Error("--with workers needs the system library");
   if (wantsParts && (options.strict || movesCode))
     throw new Error("a build in parts can be neither strict nor have aot rules");
   const wantsClosed = options.strict || signatures || options.without?.includes("parts") || refusesSystem(options);
@@ -405,7 +409,8 @@ export async function compileProgram(entry: string, signatures: string, options:
     }
   options.beforeOpening?.(reason);
   await releaseAttempts();
-  const bundle = await flatten(entry, true, { ...options, script }, made);
+  const workerEntries = withWorkers ? embeddedEntries(entry, options) : undefined;
+  const bundle = await flatten(entry, true, { ...options, script, workerEntries }, made);
   options.origins = bundle.origins;
   if (options.noFunctionSource) hidePaths(bundle, entry, script);
   // A function that a rule moves to the engine is better off with the engine's modules.
@@ -535,7 +540,14 @@ function findInFile(fd: number, text: string) {
   }
 }
 /** Appends the image to an executable of this Bun, and fills in `embedded` of BunStaticTier.cpp. What it returns does the rest of that. */
-function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions: boolean, mapsByPage = false) {
+function embed(
+  file: string,
+  image: ImageBytes,
+  hasPayload: boolean,
+  hasOptions: boolean,
+  mapsByPage = false,
+  hasWorkers = false,
+) {
   chmodSync(file, 0o777 & ~process.umask());
   const name = "bun static tier image:\0\0";
   const fd = openSync(file, "r");
@@ -544,7 +556,7 @@ function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions:
     readSync(fd, bytes, 0, count, from),
     bytes
   );
-  const [elf, fields] = [read(0, 64), read(at + name.length, 40)];
+  const [elf, fields] = [read(0, 64), read(at + name.length, 48)];
   const headers = read(elf.readUInt32LE(32), 56 * elf.readUInt16LE(56));
   closeSync(fd);
   if (at < 0) throw new Error("the executable has no static tier");
@@ -562,16 +574,18 @@ function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions:
   fields.writeBigUInt64LE(BigInt(size + padding.length));
   fields[8] = +hasPayload;
   fields[16] = fieldOf(image, "has_system") + +hasOptions;
-  function write(plansReads: number) {
+  function write(plansReads: number, startsZygote: boolean) {
     const fd = openSync(file, "r+");
     fields[24] = plansReads;
-    writeSync(fd, fields.fill(0, 32), 0, fields.length, at + name.length);
+    fields.fill(0, 32)[40] = +startsZygote;
+    writeSync(fd, fields, 0, fields.length, at + name.length);
     closeSync(fd);
   }
   // Planned reads take hundreds of mappings, and the evaluation of declarations would copy those for each of its processes.
-  write(0);
+  write(0, false);
   for (const bytes of [padding, ...image]) appendFileSync(file, bytes);
-  return fieldOf(image, "reads") ? () => write(1 + +mapsByPage) : undefined;
+  const plansReads = fieldOf(image, "reads") ? 1 + +mapsByPage : 0;
+  return plansReads || hasWorkers ? () => write(plansReads, hasWorkers) : undefined;
 }
 
 /** Runs `bun compile` for an executable that is going to have an image. */
@@ -909,7 +923,7 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
       writeFileSync(file, Buffer.concat(result.image), { mode: 0o777 });
     } else {
       const hasPayload = !!result.engine || (await copyRuntime(file, given.check));
-      finish = embed(file, result.image, hasPayload, execArgv.length > 0, given.mapByPage);
+      finish = embed(file, result.image, hasPayload, execArgv.length > 0, given.mapByPage, result.hasStaticWorkers);
     }
     if ("toPrebuild" in result && result.toPrebuild) {
       progress("wrote the executable");

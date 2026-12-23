@@ -2,6 +2,7 @@
 #pragma once
 
 #include "root.h"
+#include "StaticThreads.h"
 
 #if OS(LINUX) && defined(__GLIBC__) && !defined(BUN_HARDENED) && __has_include(<JavaScriptCore/AOTStaticCode.h>)
 #define HAS_STATIC_TIER 1
@@ -176,7 +177,7 @@ template<typename T> struct Handles {
 using Offer = Function<JSC::JSValue(JSC::JSGlobalObject*)>;
 inline uint64_t offer(Offer&& make) { return Handles<Offer>::add(std::make_unique<Offer>(WTF::move(make))); }
 
-#define STATIC_NATIVE_AREAS(X) X(Loop) X(Files) X(Compression) X(Processes) X(Network) X(Utilities) X(Services) X(Servers) X(Web) X(Console) X(Modules) X(Intl) X(Databases) X(Crypto) X(KeyObjects) X(WebCrypto)
+#define STATIC_NATIVE_AREAS(X) X(Loop) X(Files) X(Compression) X(Processes) X(Network) X(Utilities) X(Services) X(Servers) X(Web) X(Console) X(Modules) X(Intl) X(Databases) X(Crypto) X(KeyObjects) X(WebCrypto) X(Threads)
 #define X(area)                    \
     namespace area {               \
     std::span<const Native> all(); \
@@ -220,6 +221,8 @@ inline bool hasHadEvents;
 void eachTextOfJobs(const std::function<void(const void*)>&);
 // Also if there are more jobs than those bytes are worth searching.
 bool someJobMayHave(Bytes);
+// Before a worker ends. Bun's threads would outlive it, and finish what they are writing.
+void awaitFileJobs();
 }
 namespace Network {
 // Whether the program has had a client.
@@ -271,9 +274,32 @@ void afterEngineStarted();
 extern "C" const char* Bun__StaticTier__workingDirectory();
 // The same, except that the first read after a change asks the system.
 const char* directoryForProgram();
+// From now on another thread may change it.
+void shareDirectory();
 void finish();
 inline void (*closeDatabases)();
 size_t heapSize();
+}
+namespace Threads {
+// Of the arena, and of a page of the heap.
+constexpr size_t unitSize = 32 << 10;
+// This returns once in the main thread, and once in each worker.
+void startZygote();
+void start(std::span<uint8_t> codeOfImage);
+void finish();
+void beforeDying(const char* message);
+pid_t parentOfProgram();
+void awaitSignalOfProgram(int number);
+void addUsageOfOthers(double& user, double& system);
+size_t memoryOfOthers();
+// For parcels.h. The first gives null if there is no room.
+uint8_t* newDraft(size_t size, size_t attachmentCount);
+Bytes openedMessage();
+// Those bytes are gone when this changes.
+inline uint64_t closedMessages;
+void finishReading();
+Bytes sharedBlock(uint32_t handle);
+void closeSharedBlock(uint32_t handle);
 }
 
 constexpr unsigned maxArguments = 16;

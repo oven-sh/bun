@@ -908,3 +908,10 @@ function __installHooks(keys) {
     },
   });
 }
+
+/** Returns a promise if it awaits. */
+function __runAsWorker(n) {
+  __finishLoad(__startLoad(n, false));
+  __evaluate(n, []);
+  if (AWAITS && __modules[__modules[n].root].order) return __completion(n);
+}

@@ -98,7 +98,7 @@ provideClass(
 );
 /** A worker could change shared bytes between two looks at them. */
 function unshared(bytes) {
-  if (!(__open && engineLeads && isSharedBuffer(bytes.$$buffer))) return bytes;
+  if (!(__open && (engineLeads || __inParts) && isSharedBuffer(bytes.$$buffer))) return bytes;
   if (bytes.length > HUGE) needRoom(bytes.length);
   const copy = $typed("Buffer", bytes.length);
   return ($c_bytes_move(copy, 0, bytes, 0, bytes.length), copy);

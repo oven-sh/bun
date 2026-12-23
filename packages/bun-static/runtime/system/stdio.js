@@ -52,7 +52,10 @@ function input() {
   };
 }
 
+const shared = (name, stream) => ($prelude.shareWithEngine(process, name, stream), stream);
+
 function standardStream(name, fd) {
+  if ($ofWorker?.stream) return ($prelude.noteStream(), shared(name, $ofWorker.stream(fd)));
   const { getStdinStream, getStdioWriteStream } = require("builtins/ProcessObjectInternals");
   const [kind, context] = [Math.max($sys.streamKind(fd), FILE), $sys.context()];
   let stream;
@@ -69,7 +72,7 @@ function standardStream(name, fd) {
   } finally {
     $sys.setContext(context);
   }
-  return ($prelude.shareWithEngine(process, name, stream), stream);
+  return shared(name, stream);
 }
 $provideLazily("process.stdin", () => standardStream("stdin", 0));
 $provideLazily("process.stdout", () => standardStream("stdout", 1));

@@ -12,8 +12,12 @@ export const data = {
 
 export const patches: Area["patches"] = {
   "builtins/ProcessObjectInternals": [
-    [/^module\.exports\.(?!getStdioWriteStream|getStdinStream|createOnWarning)[^]*?^\}\n/gm, ""],
+    [
+      /^module\.exports\.(?!getStdioWriteStream|getNodeWorkerStdioStream|getStdinStream|createOnWarning)[^]*?^\}\n/gm,
+      "",
+    ],
     ["Bun.stdin.stream()", `require("./stdio").input()`],
+    [`require("internal/worker/stdio")`, `$$optional("internal/worker/stdio")`],
     [/^ *const onConsoleError[^]*?\n    \}\n/m, ""],
     [/\$bindgen\("node_path.bind.ts", "basenamePosix"\)/, `require("node:path").basename`],
   ],

@@ -32,6 +32,8 @@ export interface SystemLibrary {
   modules: string[];
   /** The globals and the members of other built-ins that it replaces, as "Bun.spawn" or "node:os.devNull". */
   members: string[];
+  /** Those that only a program with static workers has. */
+  forThreads: string[];
   /** What stack traces call its modules. */
   files: [lastLine: number, name: string, isOwn?: boolean][];
   /** Where each of its parts starts, and then the program. A file is one part, and has the same position in every program. */
@@ -88,7 +90,7 @@ function fileOf(id: string) {
 }
 /** Turns the dialect of src/js into that of runtime/system. */
 function fromBun(id: string, patches: Patch[]) {
-  const original = readFileSync(fileOf(id), "utf8")
+  const original = readFileSync(fileOf(withoutVariant(id)), "utf8")
     .replace(/^export default /m, "module.exports = ")
     .replace(/^export ((?:async )?function\*? (\w+))/gm, "module.exports.$2 = $2;\n$1");
   let code = transpiler.transformSync(original);
@@ -164,6 +166,12 @@ interface Catalog {
   /** By the argument of "$optional", or by a module, the code that gets it. */
   requires: Pick<Map<string, string>, "get">;
 }
+/** A file can be compiled twice, with different patches. */
+const withoutVariant = (id: string) => id.replace(/#.*/, "");
+/** See runtime/system/threads.js. */
+const FOR_THREADS = "threads:";
+const replacedForThreads = ({ providers }: Catalog) =>
+  [...providers.keys()].flatMap(key => (key.startsWith(FOR_THREADS) ? key.slice(FOR_THREADS.length) : []));
 const suffix = (id: string) => id.replace(/\W/g, c => (c === "/" ? "__" : "_"));
 const loaderOf = (id: string) => `${SYSTEM_PREFIX}load_${suffix(id)}()`;
 /** One wide character would double the size of the program's text. */
@@ -285,7 +293,7 @@ function fixedCatalog(shares?: boolean): FixedCatalog {
   const top = withCalls(catalog.top);
   const files = new Map(Array.from(filesFor(catalog), ([id, file]) => [id, withCalls(file)]));
   const [varying, positions] = [[...numbers.keys()], new Map<string, number>()];
-  const keys = catalog.allModules.length + catalog.allMembers.length;
+  const keys = catalog.allModules.length + catalog.allMembers.length + replacedForThreads(catalog).length;
   let [end, endOfOwnFiles] = [top.code.length + ROOM_OF_VARYING * varying.length + ROOM_OF_KEY * keys, 0];
   for (const [id, { code }] of files) {
     if (!endOfOwnFiles && !id.startsWith("./")) end = (endOfOwnFiles = end) + END_OF_OWN_FILES.length;
@@ -333,7 +341,9 @@ export function systemLibrary(text?: string, options?: LibraryOptions): SystemLi
   const [{ providers, allModules, allMembers, requires, top }, needed] = [catalog, filesFor(catalog, program)];
   const isIncluded = (key: string) =>
     needed.has(providers.get(key) ?? key) && !(key === "node:cluster.worker" && program?.has(TESTS_FOR_WORKER));
-  const [modules, members] = [allModules.filter(isIncluded), allMembers.filter(isIncluded)];
+  const replaced = program && needed.has("./threads") ? replacedForThreads(catalog) : [];
+  const isKept = (key: string) => isIncluded(key) && !replaced.includes(key.includes(":") ? key.split(".")[0] : key);
+  const [modules, members] = [allModules.filter(isKept), allMembers.filter(isKept)];
   function optional(id: string) {
     if (isIncluded(withPrefix(id))) return `(${requires.get(id)})`;
     if (!program) throw new Error(`a file asks for ${id}, which the library never has`);
@@ -347,6 +357,10 @@ export function systemLibrary(text?: string, options?: LibraryOptions): SystemLi
       key => `case "${key}": return ${SYSTEM_PREFIX}descriptorOf("${key}", ${loaderOf(providers.get(key)!)});`,
     ),
   ];
+  for (const key of replaced) {
+    (key.includes(":") ? modules : members).push(key);
+    cases.push(`case "${key}": return ${SYSTEM_PREFIX}descriptorOf("${FOR_THREADS + key}", ${loaderOf("./threads")});`);
+  }
   const functions = catalog.varying.map(
     (code, n) => `function ${SYSTEM_PREFIX}varying${n}() { return ${withOptions(code)};`,
   );
@@ -361,6 +375,7 @@ export function systemLibrary(text?: string, options?: LibraryOptions): SystemLi
     source: "",
     modules,
     members,
+    forThreads: replacedForThreads(catalog).filter(key => !key.includes(":") && !allMembers.includes(key)),
     files: [[0, "internal:system"]],
     starts: [],
     gaps: [],
@@ -389,7 +404,7 @@ export function systemLibrary(text?: string, options?: LibraryOptions): SystemLi
     if (id === firstOther) (skipTo(catalog.endOfOwnFiles), add(END_OF_OWN_FILES, true));
     const name = id.includes(":") ? id : id.replace(/^\.\/|^(?=support)/, "internal/system/").replace("/", ":");
     skipTo(catalog.positions.get(id)!);
-    library.files.push([library.files.at(-1)![0], name, catalog.own.has(id)]);
+    library.files.push([library.files.at(-1)![0], withoutVariant(name), catalog.own.has(id)]);
     add(textOfFile(id, code), true);
   }
   // A part starts with a declaration.

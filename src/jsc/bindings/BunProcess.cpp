@@ -2,6 +2,7 @@
 #include "napi.h"
 
 #include "BunProcess.h"
+#include "static_tier/natives/StaticThreads.h"
 #include "GeneratedGlobalScope.h"
 #include "BunCompiledModules.h"
 #include "BunSignalActions.h"
@@ -2206,7 +2207,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionExecve, __attribute__((
     // (and likely be torn down by the main thread's process.exit) is a race we
     // don't need, and a worker call shouldn't consume the process-wide
     // once_flag anyway.
-    if (!Bun__isMainThreadVM()) {
+    if (!Bun__isMainThreadVM() || StaticTier::Natives::Threads::pidOfProgram) {
         scope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_WORKER_UNSUPPORTED_OPERATION, "Calling process.execve is not supported in workers"_s));
         return {};
     }
@@ -2426,6 +2427,8 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionExecve, __attribute__((
     sigemptyset(&emptyMask);
     pthread_sigmask(SIG_SETMASK, &emptyMask, &previousMask);
 
+    if (auto end = StaticTier::Natives::Threads::endZygoteAndWorkers; end && !access(execPathUtf8.legacyCStringPointer(), X_OK))
+        end();
     ::execve(execPathUtf8.legacyCStringPointer(), argv.begin(), envp.begin());
     savedErrno = errno;
 
@@ -4290,6 +4293,8 @@ extern "C" int32_t Bun__Process__getParentId();
 
 static JSValue constructPid(VM& vm, JSObject* processObject)
 {
+    if (int pid = StaticTier::Natives::Threads::pidOfProgram)
+        return jsNumber(pid);
     return jsNumber(getpid());
 }
 
@@ -4298,6 +4303,8 @@ JSC_DEFINE_CUSTOM_GETTER(processPpid, (JSC::JSGlobalObject * globalObject, JSC::
     // Always call the syscall so the value reflects reparenting
     // (e.g. after the original parent dies and the child is
     // reparented to init). Matches Node.js behavior.
+    if (auto find = StaticTier::Natives::Threads::findParentOfProgram)
+        return JSValue::encode(jsNumber(find()));
     return JSValue::encode(jsNumber(getppid()));
 }
 
@@ -4533,6 +4540,9 @@ template<typename Function>
 static ALWAYS_INLINE int callWithoutThreadSuspension(Function&& function)
 {
 #if OS(LINUX)
+    // Static workers would keep their privileges.
+    if (StaticTier::Natives::Threads::hasZygote)
+        return errno = ENOTSUP, -1;
     WTF::ThreadSuspendLocker suspendLocker;
 #endif
     return function();

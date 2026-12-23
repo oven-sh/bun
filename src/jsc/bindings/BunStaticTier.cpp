@@ -242,6 +242,7 @@ template struct CounterOfAssertNoGC<&JSC::AssertNoGC::s_scopeReentryCount>;
 [[noreturn]] RARE void die(const char* message)
 {
     Natives::Processes::finish();
+    Natives::Threads::beforeDying(message);
     fprintf(stderr, "fatal: %s\n", message);
 #if ASAN_ENABLED
     if (STRESSING)
@@ -394,7 +395,7 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
     if (isBeforeMain)
         expectCrashes();
     if (header.has_system)
-        Natives::Processes::start();
+        Natives::Processes::start(), Natives::Threads::start({ (u8*)CODE, header.code_size });
 #if ASSERT_ENABLED
     // The assertions of WTF ask for the thread, which can only be set up on its own stack.
     Thread::currentSingleton();
@@ -592,8 +593,8 @@ static void assemble(bool links)
 // The build finds this in the executable by its name and fills it in.
 [[gnu::used]] static volatile struct {
     char name[24];
-    u64 offset, hasPayload, hasSystem, plansReads, rehearsal;
-} embedded = { "bun static tier image:", 0, 0, 0, 0, 0 };
+    u64 offset, hasPayload, hasSystem, plansReads, rehearsal, hasWorkers;
+} embedded = { "bun static tier image:", 0, 0, 0, 0, 0, 0 };
 
 // A program with runtime/system uses threads, signals and the terminal, so it waits until Bun has set up the process and parsed its options.
 extern "C" bool Bun__StaticTier__isEmbedded(bool isProcessReady)
@@ -670,6 +671,11 @@ extern "C" void Bun__StaticTier__runEmbedded(int argc, char** argv, bool isEntry
 // Setting up the allocator touches a megabyte, and most programs never use it. `main` knows what the two variables mean.
 extern "C" void Bun__StaticTier__runBeforeInitializers(int argc, char** argv)
 {
+    if (embedded.hasWorkers && hasOwnImage() && !getenv(names.beBun))
+        Natives::Threads::startZygote();
+    // The main thread has read all that.
+    if (Natives::Threads::pidOfProgram)
+        return;
     if (embedded.plansReads)
         plan_reads_of_bun(names.self, embedded.offset, embedded.plansReads == 2 || embedded.rehearsal % 2, !!embedded.rehearsal);
     if (embedded.rehearsal)

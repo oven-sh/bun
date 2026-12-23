@@ -301,6 +301,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   SEALED_METHODS(SEALED_METHOD, X) WALKS(SEALED_WALK, X) \
   PART_FUNCTIONS(PART_FUNCTION, X) SHORTCUTS(PART_FUNCTION, X) X(dyn_table, writes) X(dyn_trace, writes) X(dyn_matched, writes) X(dyn_latest_match, writes) X(dyn_sets_zone, writes) X(dyn_names_zone, writes) X(dyn_number_form, writes) X(dyn_number_in_form, writes) X(dyn_disabled_storage, writes) \
   X(dyn_context, writes) X(dyn_enter, writes) X(dyn_pass_context, writes) X(dyn_run_jobs, writes) X(dyn_stage, writes) X(dyn_advance_stage, writes) X(dyn_pull, writes) X(dyn_stop_jobs, writes) X(dyn_distrust_species, writes) X(dyn_plain_copy, writes) X(dyn_clone_members, writes) X(dyn_promise_for, writes) X(forget_everything, writes) \
+  X(parcel_write, writes) X(parcel_read, writes) X(parcel_open_window, writes) X(parcel_view_window, writes) \
   X(sys_start_wasm, writes) X(wasm_is_engine_due, writes) X(wasm_new_memory, writes) X(wasm_pages, writes) X(wasm_grow_memory, writes) X(wasm_init_memory, writes) X(wasm_open_window, writes) X(wasm_leave_window, writes) X(wasm_show_memory, writes) \
   X(wasm_new_table, writes) X(wasm_grow_table, writes) X(wasm_element, writes) X(wasm_function_index, writes) X(wasm_set_element, writes) X(wasm_share_table, writes) X(wasm_next_change, writes) X(wasm_new_global, writes) \
   X(wasm_global, writes) X(wasm_set_global, writes) X(wasm_share_global, writes) X(wasm_new_instance, writes) X(wasm_link, writes) X(wasm_copy_global, writes) X(wasm_link_function, writes) \

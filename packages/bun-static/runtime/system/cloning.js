@@ -15,11 +15,15 @@ const read = (C, key, o) => Reflect.get(C.prototype, key, o);
 
 /** What node:worker_threads has marked. */
 let uncloneable;
-$provide("node:worker_threads.markAsUncloneable", function markAsUncloneable(x) {
+function markAsUncloneable(x) {
   if ($isObject(x) && !Array.isArray(x) && !types.isAnyArrayBuffer(x) && !ArrayBuffer.isView(x))
     (uncloneable ??= new WeakSet()).add(x);
   $inEngine("node:worker_threads.markAsUncloneable")(x);
-});
+}
+
+$provide("node:worker_threads.markAsUncloneable", markAsUncloneable);
+
+const hasMarks = () => !!uncloneable;
 
 function copyOfError(error) {
   const name = `${error.name}`;
@@ -117,7 +121,8 @@ class Copier {
   }
   #object(x) {
     if (uncloneable?.has(x) || $prelude.partsOfProxy(x)) throw refusal();
-    if ($prelude.isNative(x)) return this.#keep(x, this.#native(x));
+    const special = this.special(x) ?? ($prelude.isNative(x) && this.#native(x));
+    if (special) return this.#keep(x, special);
     if (Array.isArray(x)) return this.#array(x, this.#keep(x, Array(x.length)));
     const prototype = Object.getPrototypeOf(x);
     if (types.isMap(x)) {
@@ -133,9 +138,20 @@ class Copier {
     const isOrdinary = !(Symbol.toStringTag in x) && Object.prototype.toString.call(x) === "[object Object]";
     const leaf = isOrdinary && prototype === Object.prototype && !ArrayBuffer.isView(x) ? undefined : this.#leaf(x);
     if (leaf) return this.#keep(x, leaf);
-    if (!isOrdinary || types.isProxy(x))
-      throw isOpaque(x) || isOfNativeClass(x) || require("./interfaces").isOfInterface(x) ? refusal() : UNKNOWN;
-    return this.#properties(x, this.#keep(x, {}));
+    if (isOrdinary && !types.isProxy(x)) return this.copyProperties(x, {});
+    if (isOpaque(x) || isOfNativeClass(x) || require("./interfaces").isOfInterface(x)) throw refusal();
+    return this.#keep(x, this.unknown(x));
+  }
+
+  /** parcels.js overrides these two. */
+  special(x) {}
+
+  unknown(x) {
+    throw UNKNOWN;
+  }
+
+  copyProperties(x, copy) {
+    return this.#properties(x, this.#keep(x, copy));
   }
   #array(x, copy) {
     // Otherwise it has nothing but plain elements, and no hole.
@@ -230,4 +246,5 @@ function cloneWithOptions(x, options, hasOptions) {
   if (list && list.every(types.isArrayBuffer)) return (!list.length && plainClone(x)) || clone(x, list);
 }
 
-module.exports = { clone, plainClone, cloneWithOptions, transferList, refusal };
+// prettier-ignore
+module.exports = { clone, plainClone, cloneWithOptions, transferList, refusal, Copier, ERRORS, VIEWS, define, read, primitiveIn, markAsUncloneable, hasMarks };

@@ -77,7 +77,8 @@ function adoptReal(real, o, usual) {
   for (const key of ownKeys(o)) Reflect.defineProperty(real, key, describe(o, key));
   return real;
 }
-const isStaticTarget = o => $is(o, "object") && $hasOwn(o, "$$listeners") && !o.$$real;
+const hasMoved = o => !!o.$$real && !(__inParts && o.$$keepsListeners);
+const isStaticTarget = o => $is(o, "object") && $hasOwn(o, "$$listeners") && !hasMoved(o);
 function moveListeners(target, real, usual) {
   adoptReal(real, target, usual);
   if (target.$$listenerLimit !== undefined)
@@ -116,7 +117,7 @@ function removeEntry(target, entry) {
   else if (target.$$listeners.includes(entry)) target.$$listeners.splice(target.$$listeners.indexOf(entry), 1);
   (listenersChanged(target), listenersChanged(entry.signal));
   target.$$onRemoval?.(entry);
-  if (target.$$real)
+  if (hasMoved(target))
     forward(EventTarget.prototype.removeEventListener, target, entry.type, entry.callback, entry.capture);
 }
 function callHandler(listener, event) {
@@ -163,7 +164,7 @@ function dispatch(target, event) {
       }
     }
   }
-  if (!(target.$$isDispatching = wasDispatching) && target.$$real) target.$$listeners = [];
+  if (!(target.$$isDispatching = wasDispatching) && hasMoved(target)) target.$$listeners = [];
   state.currentTarget = null;
   state.cancelBubble = state.isStopped = state.isPassive = false;
   return !state.defaultPrevented;

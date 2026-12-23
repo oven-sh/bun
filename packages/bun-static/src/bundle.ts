@@ -49,6 +49,7 @@ import { reach, resolveName } from "./modules/graph";
 import { linkModules } from "./modules/link";
 import { declaresReserved, showsLoader } from "./modules/signs";
 import { subpathsOf } from "./modules/subpaths";
+import { MAY_START_ITSELF, NEEDS_THREADS } from "./modules/workers";
 import { lastUpTo, Origins, OwnOrigins, shownPath } from "./origins";
 import { mentions, statementsOf } from "./parse";
 import { boundNames, children, useNames, type Node } from "./scope";
@@ -73,6 +74,8 @@ export interface Bundle {
   source: string;
   /** The entry points of worker threads. */
   workers: string[];
+  /** Whether the image has them too. */
+  hasStaticWorkers?: boolean;
   /** Those of pages are only for a browser. */
   assets: (Blob & { path: string; isOfPage?: boolean })[];
   /** Files that the program reads, and whether it needs more than their names. */
@@ -856,6 +859,8 @@ export interface FlattenOptions {
   assetNaming?: string;
   allowCodeFromDisk?: boolean;
   otherEntries?: string[];
+  /** With static workers: the paths of the other entries, by their names in the executable. */
+  workerEntries?: Map<string, string>;
   assets?: string[];
   without?: string[];
   /** The real paths of the files that the build is going to replace. */
@@ -870,6 +875,7 @@ async function link(
   options: FlattenOptions,
   lessons: Lessons,
   { source = "", metafile }: Partial<Bundle>,
+  hasWorkers = false,
 ) {
   const [revealer, assets] = [new Revealer(entry, lessons), [...(lessons.pages?.files ?? [])]];
   const bundled: Contents = metafile ? contentsOf(metafile) : new Map();
@@ -896,6 +902,15 @@ async function link(
       });
       return (assets.push(outputs[1]), join(EMBEDDED, outputs[1].path));
     },
+    workers: hasWorkers ? () => [...lessons.entries, ...revealer.workers] : undefined,
+    namesOfWorker: path =>
+      [
+        ...revealer.workers.flatMap((other, n) => (other === path ? workerName(n) : [])),
+        ...options.workerEntries!.keys().filter(name => options.workerEntries!.get(name) === path),
+        ...[relative("", path), relative(dirname(entry), path)]
+          .filter(name => !name.startsWith("../"))
+          .map(name => name.replace(/\.\w+$/, ".js")),
+      ].map(name => EMBEDDED + name),
     manifests,
     async contents() {
       const contents = lessons.contents ?? (await contentsByAOT(lessons.entries)) ?? bundled;
@@ -931,6 +946,7 @@ async function link(
   return withLinks({
     source: origins.text,
     workers: revealer.workers,
+    hasStaticWorkers: hasWorkers,
     data: revealer.data,
     listed: [...revealer.listed],
     addons: lessons.addons,
@@ -968,10 +984,15 @@ async function combine(entry: string, options: FlattenOptions) {
   const bundling = bundle(entry, options.assetNaming, lessons);
   const made = await bundling.catch(error => void failOnMacro([error]));
   refuseToReplace(Object.keys(made?.metafile?.inputs ?? {}), options);
+  const hasWorkers =
+    !!options.workerEntries &&
+    !NEEDS_THREADS.test(made?.source ?? "") &&
+    (!made || made.workers.length > 0 || lessons.entries.length > 1 || MAY_START_ITSELF.test(made.source));
   async function choose(made?: Bundle) {
-    if (!without.includes("linker") && (!made || without.includes("bundler") || showsLoader(made, lessons)))
+    const wantsLinker = !made || hasWorkers || without.includes("bundler");
+    if (!without.includes("linker") && (wantsLinker || showsLoader(made, lessons)))
       try {
-        return await link(entry, options, lessons, made ?? {});
+        return await link(entry, options, lessons, made ?? {}, hasWorkers);
       } catch (error) {
         if (!(error instanceof NeedsBundler)) throw error;
       }

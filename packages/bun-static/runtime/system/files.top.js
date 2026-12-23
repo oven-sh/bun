@@ -15,7 +15,7 @@ function $readableBytes(x) {
 /** The same for one that reads them twice. Those that another thread could change meanwhile are copied too. */
 function $steadyBytes(x) {
   const bytes = $readableBytes(x);
-  const isShared = bytes && $prelude.engineLeads() && require("node:util/types").isSharedArrayBuffer(bytes.buffer);
+  const isShared = bytes && $mayShare() && require("node:util/types").isSharedArrayBuffer(bytes.buffer);
   return isShared ? new Uint8Array(bytes) : bytes;
 }
 /** A Uint8Array of the engine's, if it is a view or a buffer that is too large for that. */

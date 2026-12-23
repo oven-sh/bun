@@ -824,7 +824,7 @@ function drainJobs() {
     ((hasBeenIdle = true), runReporting(() => SYSTEM_HOOKS.drained?.()), finishTurn(false, true));
   } while (isBusy() && !engineLeads);
   if (!engineLeads && topLevels > 0 && !endAsFailed)
-    (SYSTEM_HOOKS.uncork?.(), reportUnsettled(!!SYSTEM_HOOKS.isQuiet?.()));
+    (SYSTEM_HOOKS.uncork?.(), reportUnsettled(isWorker || !!SYSTEM_HOOKS.isQuiet?.()));
   if (!engineLeads) runReporting(() => (endAsFailed ?? SYSTEM_HOOKS.finish)?.());
   if (engineLeads) leaveToEngine();
   if (exitCode !== undefined) $c_sys_exit(exitCode | 0);
@@ -1065,6 +1065,18 @@ const SYSTEM = {
   hurry: () => $c_sys_hurry(1),
   setLater: (module, key, value) => tellEngine("setMember", module, key, value),
   exit: code => $c_sys_exit(numberOnly(code) | 0),
+  beginWorker: () => void (isWorker = hasBeenIdle = true),
+  awaitsAtTopLevel: () => topLevels > 0,
+  /** In place of the rest of the top level, so it does not return. The function may give a promise. */
+  runInstead(f) {
+    topLevels = 0;
+    runReporting(() => {
+      const promise = f();
+      if (promise)
+        (beginTopLevel(), promise.then(endTopLevel, error => (endTopLevel(), report(error, "unhandledRejection"))));
+    });
+    (drainJobs(), $c_sys_exit(0));
+  },
   /** Milliseconds by the wall (0) or by the clock of the timers (1), whatever the program has replaced. */
   clock: kind => $c_sys_clock(numberOnly(kind) | 0),
   /** As in Bun's own modules, these are never fake. */

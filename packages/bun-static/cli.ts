@@ -7,7 +7,7 @@ import { ownFile, TARGET } from "./src/home";
 import { clock, OUT_OF_TIME } from "./src/tools";
 
 const USAGE = `usage: bun cli.ts <entry> -o <outfile> [--strict] [--image] [--explain] [--check] [--no-collector] [--allow-traps]
-  [<worker or addon>...] [--root <directory>] [--asset-naming <pattern>] [--allow-code-from-disk] [--exec-argv=<option>]... [--no-function-source] [--sealed [--verify-prebuilt] [--with records]] [--with tours]
+  [<worker or addon>...] [--root <directory>] [--asset-naming <pattern>] [--allow-code-from-disk] [--exec-argv=<option>]... [--no-function-source] [--sealed [--verify-prebuilt] [--with records]] [--with tours,workers]
   [--signatures <file>] [--assume-env] [--without values,stack,borrow,drops,turns,regions,integers,hoisting,chains,versions,hunches,loops,walks,patterns,closed,layouts,structs,snapshot,caution,inference,parts,solver,annotations,decoys,rare,ownership,proofs,trust,scalars,records,embedding,packing,recursion,leanings,order,modules,system,wasm,idioms,delays,settling,appends,ropes,moving,compression,cold,trimming,bundler,paths,steps,futures,pieces,wss,sharing,linker,overlap,removal,pages,leads,heat,predictions,training,precompiled,bootstrap]
   [--record <profile>] [--profile <profile> [--save-profile <file>]] [--map-by-page] [--observe <file>] [--no-bundle] [--keep <directory>] [--asset <path>]...
    or: bun cli.ts --rehearse <executable> -- <command that starts it>`;
@@ -73,7 +73,7 @@ if (values.rehearse && positionals.length) {
 if (
   !positionals.length ||
   !values.outfile ||
-  extras.some(name => name !== "tours" && (name !== "records" || !values.sealed)) ||
+  extras.some(name => name !== "tours" && name !== "workers" && (name !== "records" || !values.sealed)) ||
   without.some(
     name =>
       !/^(values|stack|borrow|drops|turns|regions|integers|hoisting|chains|versions|hunches|loops|walks|patterns|closed|layouts|structs|snapshot|caution|inference|parts|solver|annotations|decoys|rare|ownership|proofs|trust|scalars|records|embedding|packing|recursion|leanings|order|modules|system|wasm|idioms|delays|settling|appends|ropes|moving|compression|cold|trimming|bundler|paths|steps|futures|pieces|wss|sharing|linker|overlap|removal|pages|leads|heat|predictions|training|precompiled|bootstrap)$/.test(
@@ -108,6 +108,7 @@ try {
     sealed: values.sealed,
     withRecords: extras.includes("records"),
     withTours: extras.includes("tours"),
+    withWorkers: extras.includes("workers"),
     verify: values["verify-prebuilt"],
     noFunctionSource: values["no-function-source"],
     execArgv: values["exec-argv"],
@@ -129,7 +130,8 @@ try {
   if (clock.hasRunOut) console.log(`a top-level statement ${OUT_OF_TIME}`);
   for (const { name, reason } of emitter?.plan.inference.snapshot.units.values() ?? [])
     console.log(`${name} runs in AOT: ${reason}`);
-  for (const path of result.workers) console.log(`the worker ${path} runs in AOT`);
+  for (const path of result.workers)
+    console.log(`the worker ${path} ${result.hasStaticWorkers ? "is static" : "runs in AOT"}`);
   for (const path of result.forked) console.log(`the forked module ${path} runs in AOT`);
   for (const [name, value] of Object.entries(process.env))
     if (value && /^BUN_STATIC_(PLANT_|LIES$)/.test(name))

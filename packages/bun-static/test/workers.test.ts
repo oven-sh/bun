@@ -1,0 +1,91 @@
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+
+const spawn = (cmd: string[], variables = {}) =>
+  Bun.spawn({ cmd: isASAN ? ["setarch", "-R", ...cmd] : cmd, stderr: "pipe", env: { ...bunEnv, ...variables } });
+
+async function run(cmd: string[], variables = {}) {
+  await using proc = spawn(cmd, variables);
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ cmd, stderr, exitCode }).toMatchObject({ exitCode: 0 });
+  return { stdout, stderr };
+}
+
+async function build(name: string, directory: string, ...flags: string[]) {
+  const [source, output] = [join(import.meta.dir, "static-workers", name), join(directory, "main")];
+  const cli = join(import.meta.dir, "../cli.ts");
+  expect((await run([bunExe(), cli, source, "-o", output, "--with=workers", ...flags])).stdout).toContain("is static");
+  return [source, output];
+}
+
+/** "values" has a BigInt64Array that only the engine makes. */
+const needsEngine = (name: string) => /^(engine|values)/.test(name);
+
+async function compareAll(source: string, output: string, variables = {}) {
+  for (const name of (await run([bunExe(), source])).stdout.trim().split(" ")) {
+    const expected = await run([bunExe(), source, name]);
+    expect({ name, ...(await run([output, name], variables)) }).toEqual({ name, ...expected });
+  }
+}
+
+const childrenOf = (pid: number | string) =>
+  readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").match(/\d+/g) ?? [];
+
+describe.concurrent.skipIf(!hasTier)("static workers", () => {
+  test.each(["--check", "--sealed"])("do what Bun's do, without the engine (%s)", async flag => {
+    using directory = tempDir("bun-static-workers", {});
+    const [source, output] = await build("main.mjs", String(directory), flag);
+    await compareAll(source, output);
+    for (const name of (await run([output])).stdout.trim().split(" ")) {
+      const { stderr } = await run([output, name], { BUN_STATIC_STATS: "1" });
+      expect([name, stderr.includes("starting the engine")]).toEqual([name, needsEngine(name)]);
+    }
+    await compareAll(source, output, { BUN_STATIC_STRESS: "500" });
+  });
+
+  test("add to a profile", async () => {
+    using directory = tempDir("bun-static-workers", {});
+    const profile = join(String(directory), "profile");
+    await compareAll(...((await build("main.mjs", String(directory), "--record", profile)) as [string, string]));
+    await compareAll(...((await build("main.mjs", String(directory), "--profile", profile)) as [string, string]));
+  });
+
+  test("leave it to the engine where there can be none", async () => {
+    using directory = tempDir("bun-static-workers", {});
+    const [source, output] = await build("main.mjs", String(directory));
+    for (const name of ["endings", "stops", "facts", "shared", "synchronous", "nested", "stdio", "broadcast"])
+      expect(await run([output, name], { BUN_STATIC_WORKERS: "engine" })).toEqual(await run([bunExe(), source, name]));
+  });
+
+  test("may start at the entry", async () => {
+    using directory = tempDir("bun-static-workers", {});
+    const [source, output] = await build("itself.mjs", String(directory), "--verify-prebuilt", "--sealed");
+    const { stdout, stderr } = await run([output], { BUN_STATIC_STATS: "1" });
+    expect(stdout).toBe((await run([bunExe(), source])).stdout);
+    expect(stderr).not.toContain("starting the engine");
+  });
+
+  test("live and die with the program", async () => {
+    using directory = tempDir("bun-static-workers", {});
+    const [, output] = await build("main.mjs", String(directory));
+    for (const victim of ["main", "zygote", "worker"] as const) {
+      await using proc = spawn([output, "lasting"]);
+      await proc.stdout.getReader().read();
+      const [zygote] = childrenOf(proc.pid);
+      const workers = childrenOf(zygote!);
+      expect(workers).toHaveLength(5);
+      process.kill(+{ main: proc.pid, zygote, worker: workers[1] }[victim]!, "SIGKILL");
+      // It ends when none of them has it open.
+      expect(await proc.stderr.text()).toBe("");
+      expect((await proc.exited, proc.signalCode)).toBe("SIGKILL");
+    }
+    await using killed = spawn([output, "killed"]);
+    expect([await killed.stdout.text(), (await killed.exited, killed.signalCode)]).toEqual(["", "SIGTERM"]);
+    expect(await run([output, "races"])).toEqual({ stdout: "done\n", stderr: "" });
+    expect((await run([output, "user", "setuid"])).stdout).toMatch(/ENOTSUP|EOPNOTSUPP/);
+  });
+});

@@ -44,12 +44,26 @@ function $provided(key) {
   return $descriptorOf(key).value;
 }
 var $firstEnv;
+/** Whether it may have static workers. One of those has what inWorker.js puts into the second. */
+var $hasThreads;
+var $ofWorker;
+
+/** Whether another thread may have its shared buffers. */
+function $mayShare() {
+  return $hasThreads || $prelude.engineLeads();
+}
+
+/** The linker calls this. */
+function $runWorker(table, evaluate) {
+  $optional("./threads").runWorker(table, evaluate);
+}
 $prelude.hooks.fallbacks = $loadFallbacks;
 $prelude.hooks.supply = $supplierOf;
 function $start() {
   $startProcess();
   $firstEnv = process.env;
   $optional("./external");
+  $optional("./threads")?.start();
   if ($hasEngineOptions()) $startWithEngine();
   if ($sys.startupVariable("NODE_UNIQUE_ID") !== undefined) $optional("./clustered");
 }

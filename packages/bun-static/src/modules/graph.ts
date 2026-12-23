@@ -40,6 +40,10 @@ export interface Host {
   resolved(path: string, name: string, isRequired: boolean): string | undefined;
   /** Whether the bundler had no need of the file, or of that declaration in it. */
   isDropped(path: string, name?: string): boolean;
+  /** The scripts of static workers. To read one may reveal more. */
+  workers?(): string[];
+  /** What `new Worker` may call one, besides its path. */
+  namesOfWorker?(path: string): string[];
 }
 
 /** The engine asks these for what the build has not found. */
@@ -94,6 +98,8 @@ export class Graph {
   #depthOfRequire = 0;
   #hasUnknownName = false;
   entry!: File;
+  /** With any static worker, the entry is among them. */
+  workers: File[] = [];
   undeclared: Undeclared = new Map();
   /** The requests that computed names may make. */
   guesses = new Map<File, Request[]>();
@@ -170,6 +176,11 @@ export class Graph {
   async read() {
     this.entry = await this.#read(this.host.entry, "", "js");
     if (this.entry.isBroken) throw new NeedsBundler();
+    for (let path; (path = this.host.workers?.().find(path => !this.workers.some(file => file.path === path)));) {
+      const file = path === this.host.entry ? this.entry : await this.#read(path, "", "js");
+      if (inOrder([file]).some(other => other.isBroken)) throw new NeedsBundler();
+      this.workers.push(file);
+    }
   }
   /** What AOT has found for `require.resolve`. */
   resolved: { from: File; name: string; path: string }[] = [];
@@ -326,11 +337,19 @@ export class Graph {
     return twins;
   }
 
+  /** What may run in a thread that does not start at the entry. */
+  #ofWorkers() {
+    const scripts = this.workers.filter(file => file !== this.entry);
+    const found = reach(scripts, file => this.targetsOf(file, "statement", "require", "import"));
+    const computes = (file: File) => file.isOwn && file.origins && (file.computedImports.length || file.loaders.length);
+    return found.values().some(computes) ? new Set(this.files) : found;
+  }
+
   /** The ES modules that always run in the same order at the start. Their statements can be the program's own. */
   findFlat(twins: Map<File, File>) {
     const { entry, files } = this;
     const order = inOrder([entry]).filter(file => file.format === "esm");
-    const required = withDependencies(files.flatMap(file => this.targetsOf(file, "require")));
+    const required = withDependencies(files.flatMap(file => this.targetsOf(file, "require"))).union(this.#ofWorkers());
     const imported = withDependencies(files.flatMap(file => this.targetsOf(file, "import")));
     // A module that waits holds up only those that import it, and not around a cycle.
     const awaitedBy = (file: File) => file.dependencies.filter(other => order.indexOf(other) < order.indexOf(file));

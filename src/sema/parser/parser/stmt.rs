@@ -189,7 +189,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                     if token.is_reserved_word()
                         && p.newline_before()
                         && p.options.attach_comments
-                        && p.options.dialect.family != ParserFamily::Estree =>
+                        && !matches!(
+                            p.options.dialect.family,
+                            ParserFamily::Estree | ParserFamily::FlowParser(_)
+                        ) =>
                 {
                     false
                 }
@@ -215,6 +218,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 return self.expression_or_labeled_statement();
             }
         }
+        if self.token() == T::Abstract && self.is_flow_parser() {
+            return self.expression_or_labeled_statement();
+        }
         let statement = self.statement();
         if self.reads_jsdoc() {
             self.statement_jsdoc(statement);
@@ -239,6 +245,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     /// `nextTokenIsBindingIdentifierOrStartOfDestructuringOnSameLine`
     fn next_is_binding_on_same_line(&mut self, disallow_of: bool) -> bool {
+        // `flow-parser` has no `using`.
+        if self.has_gaps_of_flow_parser() {
+            return false;
+        }
         self.next();
         if disallow_of && self.token() == T::Of {
             return matches!(self.peek(), T::Equals | T::Semicolon | T::Colon);
@@ -342,9 +352,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 | T::Readonly => {
                     let previous = self.token();
                     self.next();
-                    // "ASI takes effect for this modifier."
+                    // "ASI takes effect for this modifier." `flow-parser` has `abstract⏎class`.
                     if self.newline_before() {
-                        return false;
+                        return (previous, self.token()) == (T::Abstract, T::Class)
+                            && self.is_flow_parser();
                     }
                     if previous == T::Declare && self.token() == T::Type {
                         // "If we see 'declare type', then commit to parsing a type alias."
@@ -359,9 +370,18 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                         return false;
                     }
                     // `declare module.exports: T`
-                    if previous == T::Declare && self.token() == T::Module && self.is_flow() {
-                        return true;
+                    if previous == T::Declare
+                        && matches!(self.token(), T::Module | T::Global)
+                        && self.is_flow()
+                    {
+                        return self.token() == T::Module || self.peek() == T::OpenBrace;
                     }
+                }
+                T::Global if self.is_flow() => {
+                    self.next();
+                    return self.token() == T::OpenBrace
+                        && self.has_context(ctx::AMBIENT)
+                        && !self.newline_before();
                 }
                 T::Global => {
                     // `bun run` reads a `global` that begins a statement of code that runs as a name, and the next line as a statement of its own.
@@ -452,7 +472,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             }),
             T::Async => self.look_ahead(|p| {
                 p.next();
-                p.token() == T::Function && !p.newline_before()
+                !p.newline_before()
+                    && (p.token() == T::Function || p.is_flow() && p.flow_is_at_declaration_word())
             }),
             T::Enum => self.is_flow(),
             _ => self.is_flow() && self.flow_is_at_declaration_word(),
@@ -460,7 +481,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     }
 
     /// `nextTokenCanFollowModifier`. Leaves the parser positioned after the modifier.
-    fn next_can_follow_modifier(&mut self) -> bool {
+    pub(super) fn next_can_follow_modifier(&mut self) -> bool {
         match self.token() {
             // "'const' is only a modifier if followed by 'enum'."
             T::Const => {
@@ -538,6 +559,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 // oxc treats it like any other modifier.
                 self.next();
                 !self.newline_before() && self.can_follow_modifier()
+            } else if token == T::Abstract && of == Declaration && self.is_flow_parser() {
+                self.next();
+                self.token() == T::Class
             } else {
                 self.next_can_follow_modifier()
             };
@@ -560,7 +584,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     }
 
     /// `tryParseDecorator`: pushes the decorator on `s.modifiers`.
-    fn decorator(&mut self) {
+    pub(super) fn decorator(&mut self) {
         // The expression can be a class with decorators.
         if self.is_too_deep() {
             return;
@@ -713,7 +737,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             T::Module if self.is_flow() && self.peek() == T::Dot => {
                 self.flow_declare_module_exports(start, base)
             }
-            T::Global if self.is_ecmascript => {
+            T::Global if self.is_ecmascript && !self.is_flow() => {
                 self.fail();
                 StmtId::NONE
             }
@@ -1060,6 +1084,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                     && (kind == VarKind::Const || !self.f.pats.get(pat.idx()).is_some_and(is_name))
                 {
                     self.f.rare_syntax |= rare::ODD_DECLARATION;
+                    if self.has_gaps_of_flow_parser() {
+                        self.fail();
+                    }
                 }
                 if self.reports_like_oxc()
                     && !flags.contains(Flags::AMBIENT)
@@ -1089,6 +1116,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 && self.reports_like_oxc()
             {
                 oxc::variable(&mut self.f, self.lx.src, &declaration);
+            }
+            if self.is_flow() {
+                self.flow_check_definite_assignment(flags, ty, init);
             }
             self.s.var_decls.push(declaration);
             if !self.eat(T::Comma)
@@ -1499,6 +1529,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(always)]
     fn body_of_loop(&mut self) -> StmtId {
         let saved = self.enter_context(ctx::IN_LOOP, 0);
+        if self.token() == T::Function && self.has_gaps_of_flow_parser() {
+            self.fail();
+        }
         let body = self.embedded_statement();
         self.context = saved;
         body
@@ -1546,6 +1579,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.next();
         let is_await = self.token() == T::Await;
         if is_await {
+            if self.has_gaps_of_flow_parser() && !self.has_context(ctx::AWAIT) {
+                self.fail();
+            }
             self.f.rare_syntax |= rare::FOR_AWAIT;
             let before = (self.has_top_level_await, self.has_plain_top_level_await);
             self.note_await();
@@ -1590,6 +1626,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             && list.iter().any(|it| it.init.is_some() || it.ty.is_some())
         {
             self.f.rare_syntax |= rare::ODD_LOOP_HEAD;
+            if self.has_gaps_of_flow_parser() && list.iter().any(|it| it.init.is_some()) {
+                self.fail();
+            }
         }
         if starts_with_async
             && !is_await

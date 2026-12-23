@@ -1,6 +1,7 @@
 use super::decorators::FormatDecorators;
+use super::flow::is_declared_class;
 use super::function::{FormatFunctionBody, write_parameters_and_return_type};
-use super::function_type::write_accessor_keyword;
+use super::function_type::{write_accessor_keyword, write_ts_call_signature_declaration};
 use super::parameters::FormatFormalParameters;
 use super::program::{FormatStatements, is_next_line_empty_after};
 use super::semicolon::OptionalSemicolon;
@@ -138,9 +139,10 @@ pub(super) fn type_of_signature_is_a_group<'a>(ty: TypeNode<'a>, f: &Formatter<'
     }
 }
 
-/// True if the last modifier printed before `member`'s name must be on the same line as the name. With a line break
-/// after it, it would be parsed as a member name. A line break is fine after `static`, `get`, `set` and `*`.
-fn last_modifier_must_stay_on_name_line(member: Member<'_>) -> bool {
+/// True if the last that's printed of `modifier_flags`, which are modifiers of `member`, must be on the same line as what
+/// follows. With a line break after it, it would be parsed as a member name. A line break is fine after `static`, `get`,
+/// `set` and `*`.
+fn last_modifier_must_stay_on_name_line(member: Member<'_>, modifier_flags: Flags) -> bool {
     let function = member.func();
     if matches!(member.kind(), MemberKind::Getter | MemberKind::Setter)
         || function.is_some_and(Func::is_generator)
@@ -150,8 +152,6 @@ fn last_modifier_must_stay_on_name_line(member: Member<'_>) -> bool {
     if function.is_some_and(Func::is_async) {
         return true;
     }
-    let modifier_flags =
-        (member.modifiers().iter()).fold(Flags::empty(), |all, it| all | it.flag());
     // Checked from the last modifier printed to the first. `IN` and `OUT` are Flow's `+` and `-`.
     if modifier_flags.intersects(Flags::IN | Flags::OUT) {
         return false;
@@ -174,14 +174,34 @@ pub(crate) fn write_comments_between_modifiers<'a>(member: Member<'a>, f: &mut F
     if f.is_quiet() {
         return;
     }
-    let Some(key) = member.key().filter(|key| !key.is_computed()) else {
-        return;
-    };
-    let comments = f.comments().of_name(key.inner_span(f.file()).start).leading;
-    if (comments.iter()).any(|comment| comment.has_newline_after() || comment.is_multiline_block())
-        && last_modifier_must_stay_on_name_line(member)
+    let mut flags: Flags = member.modifiers().iter().map(Modifier::flag).collect();
+    let is_flow = f.file().is_flow();
+    // In an abstract class `flow-parser` takes a line break after the others too, but not before `+` or `-`.
+    if is_flow
+        && !f.context().has_babel_tree()
+        && matches!(member.parent(), Node::Class(it) if it.flags().contains(Flags::ABSTRACT))
+        && (member.modifiers().last()).is_some_and(|it| it.token_span().len() > 1)
     {
-        write!(f, FormatLeadingComments::Comments(comments));
+        flags &= Flags::ACCESSOR;
+    }
+    // Flow's `Variance` is a node, which is printed last.
+    let variance = (member.modifiers().iter())
+        .filter(|it| is_flow && it.is_flow_variance())
+        .map(|it| {
+            (
+                it.token_span(),
+                flags - (Flags::IN | Flags::OUT | Flags::READONLY),
+            )
+        });
+    let key = (member.key().filter(|key| !key.is_computed()))
+        .map(|key| (key.inner_span(f.file()), flags));
+    for (span, flags_before) in variance.chain(key) {
+        let comments = f.comments().of_name(span.start).leading;
+        if (comments.iter()).any(|it| it.has_newline_after() || it.is_multiline_block())
+            && last_modifier_must_stay_on_name_line(member, flags_before)
+        {
+            write!(f, FormatLeadingComments::Comments(comments));
+        }
     }
 }
 
@@ -230,6 +250,12 @@ fn write_method_definition<'a>(member: Member<'a>, f: &mut Formatter<'a>) {
     if !f.is_quiet() && f.comments().is_ignored(function) {
         return format_node(function, f, |_| {});
     }
+    // The value of Flow's `AbstractMethodDefinition` is a function type.
+    if !value.has_body() && f.file().is_flow() {
+        write_ts_call_signature_declaration(value, f);
+        super::flow::write_comments_after_signature(value, f);
+        return write!(f, OptionalSemicolon);
+    }
     format_grouped_parameters_with_return_type_for_method(value, f);
 
     if value.has_body() {
@@ -239,7 +265,7 @@ fn write_method_definition<'a>(member: Member<'a>, f: &mut Formatter<'a>) {
 }
 
 fn constructor_keeps_override(f: &Formatter<'_>) -> bool {
-    f.options().flavor.is_oxfmt()
+    f.options().flavor.is_oxfmt() || f.file().is_flow()
 }
 
 /// `constructor`, which can be written as a string, and is quoted like any other name.
@@ -290,7 +316,9 @@ fn write_static_block<'a>(member: Member<'a>, f: &mut Formatter<'a>) {
 /// `[key: string]: T`
 fn write_ts_index_signature<'a>(member: Member<'a>, f: &mut Formatter<'a>) {
     if f.file().is_flow() {
-        return super::flow::write_object_type_member(member, f);
+        super::flow::write_object_type_member(member, f);
+        let is_class = matches!(member.parent(), Node::Class(class) if !is_declared_class(class));
+        return write!(f, is_class.then_some(OptionalSemicolon));
     }
     let Some(signature) = member.func() else {
         return;
@@ -759,6 +787,15 @@ impl<'a> FormatClassElementWithSemicolon<'a> {
         }
     }
 
+    /// Prettier prints Flow's `declare; a` as `declare⏎a`.
+    fn name_would_modify_next(&self, f: &Formatter<'a>) -> bool {
+        self.next_element.is_some()
+            && self.element.init().is_none()
+            && self.element.ty().is_none()
+            && f.file().is_flow()
+            && super::flow::is_named_like_modifier(self.element, f)
+    }
+
     /// Prettier's `shouldPrintSemicolonAfterClassProperty`: true if the property `element` still needs a `;` with
     /// `semi: false`.
     fn needs_semicolon(&self) -> bool {
@@ -773,14 +810,12 @@ impl<'a> FormatClassElementWithSemicolon<'a> {
         let Some(next) = self.next_element else {
             return false;
         };
-        let (mut starts, mut variance) = (
-            Flags::STATIC | Flags::PUBLIC | Flags::PROTECTED | Flags::PRIVATE,
-            Flags::IN | Flags::OUT,
-        );
-        match element.file().is_flow() {
-            true => variance |= Flags::READONLY,
-            false => starts |= Flags::READONLY,
-        }
+        let starts = match element.file().is_flow() {
+            true => Flags::STATIC,
+            false => {
+                Flags::STATIC | Flags::PUBLIC | Flags::PROTECTED | Flags::PRIVATE | Flags::READONLY
+            }
+        };
         let modifiers = (next.modifiers().iter()).fold(Flags::empty(), |all, it| all | it.flag());
         if modifiers.intersects(starts) {
             return false;
@@ -793,7 +828,7 @@ impl<'a> FormatClassElementWithSemicolon<'a> {
         }
         // Flow's `+a`, `-a`, `readonly a`
         if next.kind() == MemberKind::Property
-            && modifiers.intersects(variance)
+            && next.modifiers().iter().any(Modifier::is_flow_variance)
             && !modifiers.contains(Flags::AMBIENT)
         {
             return true;
@@ -818,7 +853,11 @@ impl<'a> Format<'a> for FormatClassElementWithSemicolon<'a> {
             && match f.options().semicolons {
                 // An ignored property is written with its `;`.
                 Semicolons::Always => f.is_quiet() || !f.comments().is_ignored(node),
-                Semicolons::AsNeeded => self.needs_semicolon() || self.next_name_continues_value(f),
+                Semicolons::AsNeeded => {
+                    self.needs_semicolon()
+                        || self.next_name_continues_value(f)
+                        || self.name_would_modify_next(f)
+                }
             };
         let is_added_after_comments =
             f.options().semicolons.is_as_needed() && needed_semicolon_is_after_comments(f);

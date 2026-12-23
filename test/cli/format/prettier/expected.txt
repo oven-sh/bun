@@ -1,67 +1,7 @@
 FAIL snapshot [css] css/font/font.css
 FAIL snapshot [css] css/postcss-8-improment/test.css
-FAIL must reject [flow] flow/_errors_/number.js
-FAIL must reject [flow] flow/_errors_/ambient/ambient.js
-FAIL must reject [flow] flow/_errors_/ambient/ambient.unknown
-FAIL must reject [flow] flow/_errors_/definite-assignment/snippet: #0
-FAIL must reject [flow] flow/_errors_/definite-assignment/snippet: #1
-FAIL must reject [flow] flow/_errors_/definite-assignment/snippet: #2
-FAIL must reject [flow] flow/_errors_/definite-assignment/snippet: #3
-FAIL must reject [flow] flow/_errors_/definite-assignment/snippet: #4
-FAIL must reject [flow] flow/_errors_/definite-assignment/snippet: #5
-FAIL must reject [flow] flow/_errors_/definite-assignment/snippet: #6
-FAIL must reject [flow] flow/_errors_/definite-assignment/snippet: #7
-FAIL must reject [flow] flow/_errors_/definite-assignment/snippet: #8
-FAIL snapshot [flow] flow/abstract-class/abstract-class.js
-FAIL snapshot [flow] flow/abstract-class/abstract-class.js - {"semi":false}
-FAIL snapshot [flow] flow/abstract-class/no-semicolon.js
-FAIL snapshot [flow] flow/abstract-class/no-semicolon.js - {"semi":false}
-FAIL snapshot [flow] flow/await/await-keywords.js
-FAIL snapshot [flow] flow/comments/object_type_indexer.js
-FAIL snapshot [flow] flow/component/comments-before-body.js
-FAIL second format [flow] flow/component/comments-before-body.js
-FAIL snapshot [flow] flow/constructor-types/constructor-types.js - {"arrowParens":"avoid"}
-FAIL snapshot [flow] flow/constructor-types/constructor-types.js - {"printWidth":50}
-FAIL snapshot [flow] flow/declare-class/constructor.js.flow
-FAIL snapshot [flow] flow/declare-class/initializer.js.flow
-FAIL snapshot [flow] flow/declare-class/extends-call/comments.js.flow - {"printWidth":50}
-FAIL snapshot [flow] flow/declare-class/extends-call/extends.js.flow - {"printWidth":50}
-FAIL snapshot [flow] flow/declare-class/private-fields/private.js.flow
-FAIL snapshot [flow] flow/declare-class/private-fields/private.js.flow - {"semi":false}
-FAIL snapshot [flow] flow/declare-function/anonymous-default-export/anonymous.js.flow
-FAIL snapshot [flow] flow/declare-function/anonymous-default-export/comments.js.flow
-FAIL snapshot [flow] flow/declare-function/anonymous-default-export/function-return.js.flow
-FAIL snapshot [flow] flow/declare-function/anonymous-default-export/generic-function-return.js.flow
-FAIL snapshot [flow] flow/declare-function/anonymous-default-export/generic.js.flow
-FAIL snapshot [flow] flow/declare-global/declare-global.js
 FAIL snapshot [babel-flow] flow/filtered-namespaces/filtered-namespaces-flow-declare-export.js
-FAIL snapshot [flow] flow/hook/comments-before-body.js
-FAIL second format [flow] flow/hook/comments-before-body.js
-FAIL snapshot [flow] flow/hook/declare-hook.js
-FAIL second format [flow] flow/hook/declare-hook.js
-FAIL snapshot [flow] flow/hook/hook-type-annotation.js
-FAIL second format [flow] flow/hook/hook-type-annotation.js
-FAIL snapshot [flow] flow/import-require/export-function.js.flow - {"printWidth":50}
-FAIL snapshot [flow] flow/import-require/import-require.js - {"printWidth":50}
-FAIL second format [flow] flow/import-require/import-require.js - {"printWidth":50}
-FAIL snapshot [flow] flow/import-type/import-type.js - {"printWidth":50}
-FAIL snapshot [flow] flow/in-out-variance/invariant.js
-FAIL snapshot [flow] flow/mapped-types/comments.js
-FAIL snapshot [flow] flow/mapped-types/modifiers-and-key-remapping.js
-FAIL snapshot [flow] flow/optional-indexer/optional.js.flow
-FAIL snapshot [flow] flow/quote-props/new-method.js.flow - {"quoteProps":"consistent","singleQuote":true}
-FAIL snapshot [flow] flow/quote-props/new-method.js.flow - {"quoteProps":"consistent"}
-FAIL snapshot [flow] flow/records/comments.js
-FAIL second format [flow] flow/records/comments.js
-FAIL snapshot [flow] flow/template-literal-types/template-literal-types.js
-FAIL snapshot [flow] flow/template-literal-types/template-literal-types.js - {"arrowParens":"avoid"}
 FAIL must reject [flow] flow/ternary/arrows.js
-FAIL snapshot [flow] flow/tuples/unnamed-optional/comments.js - {"printWidth":50}
-FAIL snapshot [flow] flow/tuples/unnamed-optional/optional.js - {"printWidth":50}
-FAIL snapshot [flow] flow/type-declarations/declare_namespace_new.js
-FAIL snapshot [flow] flow/type-declarations/declare_namespace_new.js - {"semi":false}
-FAIL snapshot [flow] flow/type-parameters/flow-only/comments.js
-FAIL snapshot [flow] flow/unique-symbol/unique-symbol.js
 FAIL snapshot [graphql] graphql/string/description.graphql
 FAIL snapshot [graphql] graphql/string/string.graphql
 FAIL snapshot [glimmer] handlebars/front-matter/toml/toml.hbs (without its plugins)
@@ -69,11 +9,6 @@ FAIL snapshot [glimmer] handlebars/front-matter/toml/toml2.hbs (without its plug
 FAIL snapshot [html] html/tags/tags2.html
 FAIL snapshot [html] html/tags/tags2.html - {"printWidth":"Infinity"}
 FAIL snapshot [html] html/tags/tags2.html - {"printWidth":1}
-FAIL must reject [flow] js/_errors_/for-in-invalid-initializer/snippet: #0
-FAIL must reject [flow] js/_errors_/for-in-invalid-initializer/snippet: #1
-FAIL must reject [flow] js/_errors_/reserved-word/snippet: #0
-FAIL must reject [flow] js/_errors_/reserved-word/snippet: #1
-FAIL must reject [flow] js/_errors_/variable-declarator/const-without-initializer.js
 FAIL snapshot [babel] js/arrow-function/arrows-bind/arrows-bind.js
 FAIL snapshot [babel] js/babel-plugins/async-do-expressions.js
 FAIL snapshot [babel] js/babel-plugins/deferred-reexports.js
@@ -99,14 +34,6 @@ FAIL snapshot [babel] js/bind-expression/short_name_method.js
 FAIL snapshot [babel] js/bind-expression/unary.js
 FAIL snapshot [babel] js/bind-expression/no-semi/no-semi.js
 FAIL snapshot [babel] js/bind-expression/no-semi/no-semi.js - {"semi":false}
-FAIL must reject [flow] js/comments/html-like/comment.js
-FAIL must reject [flow] js/comments/html-like/html-like-comments.js
-FAIL must reject [flow] js/commonjs/snippet: new-target.cjs
-FAIL must reject [flow] js/commonjs/snippet: new-target.mjs
-FAIL must reject [flow] js/commonjs/snippet: new-target.unknown
-FAIL must reject [flow] js/commonjs/snippet: using.cjs
-FAIL must reject [flow] js/commonjs/snippet: using.mjs
-FAIL must reject [flow] js/commonjs/snippet: using.unknown
 FAIL snapshot [babel] js/deferred-reexports/comment-before-braces.js
 FAIL snapshot [babel] js/deferred-reexports/default-from-export-default-from.js
 FAIL snapshot [babel] js/deferred-reexports/export-defer.js
@@ -130,34 +57,12 @@ FAIL snapshot [babel] js/discard-binding/using.js
 FAIL snapshot [babel] js/do-expression/async-do-expression.js
 FAIL snapshot [babel] js/do-expression/call-arguments.js
 FAIL snapshot [babel] js/do-expression/do-expression.js
-FAIL must reject [flow] js/explicit-resource-management/for-await-using-of-comments.js
-FAIL must reject [flow] js/explicit-resource-management/for-using-of-escaped-of-binding.js
-FAIL must reject [flow] js/explicit-resource-management/invalid-duplicate-using-bindings.js
-FAIL must reject [flow] js/explicit-resource-management/invalid-script-top-level-using-binding.js
-FAIL must reject [flow] js/explicit-resource-management/using-declarations.js
-FAIL must reject [flow] js/explicit-resource-management/valid-await-using-binding-basic.js
-FAIL must reject [flow] js/explicit-resource-management/valid-await-using-binding-escaped.js
-FAIL must reject [flow] js/explicit-resource-management/valid-await-using-binding-non-bmp.js
-FAIL must reject [flow] js/explicit-resource-management/valid-await-using-binding-using.js
-FAIL must reject [flow] js/explicit-resource-management/valid-await-using-comments.js
-FAIL must reject [flow] js/explicit-resource-management/valid-for-await-using-binding-escaped-of-of.js
-FAIL must reject [flow] js/explicit-resource-management/valid-for-using-binding-escaped-of-of.js
-FAIL must reject [flow] js/explicit-resource-management/valid-for-using-binding-of-of.js
-FAIL must reject [flow] js/explicit-resource-management/valid-for-using-declaration.js
 FAIL snapshot [babel] js/explicit-resource-management/valid-module-block-top-level-await-using-binding.js
 FAIL snapshot [babel] js/explicit-resource-management/valid-module-block-top-level-using-binding.js
-FAIL must reject [flow] js/explicit-resource-management/valid-using-as-identifier-for-await-of.js
-FAIL must reject [flow] js/explicit-resource-management/valid-using-binding-basic.js
-FAIL must reject [flow] js/explicit-resource-management/valid-using-binding-escaped.js
-FAIL must reject [flow] js/explicit-resource-management/valid-using-binding-non-bmp.js
-FAIL must reject [flow] js/explicit-resource-management/valid-using-binding-using.js
 FAIL snapshot [babel] js/export-default/escaped/export-1.js
 FAIL snapshot [babel] js/export-default/escaped/export-2.js
 FAIL snapshot [babel] js/export-default/escaped/export-3.js
-FAIL same output, other parser [flow] js/export-default/escaped/import.js
 FAIL snapshot [babel] js/export-default/export-default-from/export.js
-FAIL must reject [flow] js/export-star/export-star-as-string.js
-FAIL must reject [flow] js/export-star/export-star-as-string2.js
 FAIL snapshot [babel] js/filtered-namespaces/dangling-comments.js
 FAIL snapshot [babel] js/filtered-namespaces/namespace-export-filter.js
 FAIL snapshot [babel] js/filtered-namespaces/namespace-import-filter.js
@@ -186,8 +91,6 @@ FAIL snapshot [babel] js/filtered-namespaces/quote/quote.js - {"singleQuote":fal
 FAIL snapshot [babel] js/filtered-namespaces/quote/quote.js - {"singleQuote":true}
 FAIL snapshot [babel] js/filtered-namespaces/trailing-comma/comma.js - {"trailingComma":"all"}
 FAIL snapshot [babel] js/filtered-namespaces/trailing-comma/comma.js - {"trailingComma":"none"}
-FAIL must reject [flow] js/for-statement/for-in-with-initializer.js
-FAIL must reject [flow] js/for-statement/parentheses.js
 FAIL snapshot [babel] js/function-sent/function-sent.js
 FAIL snapshot [babel] js/import-sync/comments.js
 FAIL snapshot [babel] js/import-sync/import-sync.js
@@ -197,8 +100,6 @@ FAIL snapshot [babel] js/module-block/comments.js
 FAIL snapshot [babel] js/module-block/module-blocks.js
 FAIL snapshot [babel] js/module-block/range.js
 FAIL snapshot [babel] js/module-block/quote-props/worker.js
-FAIL must reject [flow] js/new-target/outside-functions.js
-FAIL must reject [flow] js/new-target/range.js
 FAIL snapshot [babel] js/objects/expression.js
 FAIL snapshot [babel] js/parentheses/do-expression.js
 FAIL snapshot [babel] js/partial-application/test.js
@@ -209,7 +110,6 @@ FAIL snapshot [babel] js/pipeline-operator/minimal-pipeline-operator.js
 FAIL snapshot [babel] js/pipeline-operator/comments-pipeline-own-line/pipeline-own-line.js
 FAIL snapshot [babel] js/prettier-ignore/no-semi/asi-bind-expression.js
 FAIL snapshot [babel] js/prettier-ignore/no-semi/asi-bind-expression.js - {"semi":false}
-FAIL must reject [flow] js/sloppy-mode/function-declaration-in-while.js
 FAIL snapshot [babel] js/structs/comments/dangling.js
 FAIL snapshot [babel] js/structs/comments/head.js
 FAIL snapshot [babel] js/structs/comments/super-class.js
@@ -247,29 +147,17 @@ FAIL snapshot [babel] js/structs/parse/with-comments.js
 FAIL snapshot [babel] js/throw-expression/throw-expression.js
 FAIL snapshot [babel] js/v8-intrinsic/avoid-conflicts-to-pipeline.js
 FAIL snapshot [babel] js/v8-intrinsic/intrinsic-call.js
-FAIL must reject [flow] jsx/binary-expressions/relational-operators.js
 FAIL snapshot [babel] jsx/do-expression/do-expression.js
-FAIL must reject [flow] jsx/jsx-test-suite/snippet: 0006-e58e.jsx
-FAIL must reject [flow] jsx/jsx-test-suite/snippet: 0012-912c.jsx
-FAIL must reject [flow] jsx/jsx-test-suite/snippet: 0019-c21b.jsx
-FAIL must reject [flow] jsx/jsx-test-suite/snippet: 0020-2386.jsx
-FAIL must reject [flow] jsx/jsx-test-suite/snippet: 0023-f709.jsx
 FAIL snapshot [less] less/less-test-suite/snippet: tests-unit/javascript/javascript.less
 FAIL snapshot [less] less/postcss-8-improment/test.less
 FAIL snapshot [markdown] markdown/commonmark-test-suite/snippet: example-112.md (Indented code blocks) - {"proseWrap":"always"}
 FAIL snapshot [markdown] markdown/commonmark-test-suite/snippet: example-118.md (Indented code blocks) - {"proseWrap":"always"}
 FAIL snapshot [markdown] markdown/commonmark-test-suite/snippet: example-129.md (Fenced code blocks) - {"proseWrap":"always"}
-FAIL must reject [flow] misc/filename-matters/flow-ambient/snippet: const-without-initializer.unknown
-FAIL must reject [flow] misc/filename-matters/flow-ambient/snippet: definite-assignment.js.flow
-FAIL must reject [flow] misc/filename-matters/flow-ambient/snippet: definite-assignment.unset-filepath
 FAIL snapshot [markdown] misc/front-matter/with-plugins/snippet: #0 (without its plugins)
 FAIL snapshot [markdown] misc/front-matter/with-plugins/snippet: #1 (without its plugins)
 FAIL snapshot [markdown] misc/plugins/embed-async-printer/with-aync-printer-code-block.md (without its plugins)
 FAIL snapshot [scss] scss/variables/postcss-8-improment.scss
-FAIL same output, other parser [flow] typescript/declare/declare-module-empty/empty.ts
 FAIL snapshot [babel-ts] typescript/filtered-namespaces/filtered-namespaces.ts
-FAIL same output, other parser [flow] typescript/intersection/consistent-with-flow/intersection-parens.ts
-FAIL same output, other parser [flow] typescript/type-parameters-arguments/consistent/template-literal-types.ts
 FAIL snapshot [vue] vue/with-plugins/custom-block-lang.vue (without its plugins)
 FAIL snapshot [vue] vue/with-plugins/inline.vue (without its plugins)
 FAIL snapshot [vue] vue/with-plugins/script-lang.vue (without its plugins)
@@ -279,35 +167,35 @@ FAIL snapshot [vue] vue/with-plugins/whitspace.vue (without its plugins)
 FAIL snapshot [vue] vue/with-plugins/with-src.vue (without its plugins)
 angular: snapshot 129/129, must reject 1/1, second format 129/129, end of line (CRLF) 129/129, end of line (CR) 129/129, BOM 129/129, inferred parser 36/36
 css: snapshot 163/165, must reject 2/2, same output, other parser 20/20, second format 163/163, end of line (CRLF) 165/165, end of line (CR) 165/165, BOM 164/164, inferred parser 165/165
-flow: snapshot 1530/1573, must reject 40/53, same output, other parser 45/45, second format 1525/1561, second format (unstable) 1/1, end of line (CRLF) 1536/1566, end of line (CR) 1536/1566, BOM 1543/1573, inferred parser 9/22
+flow: snapshot 1572/1573, must reject 52/53, same output, other parser 45/45, second format 1560/1561, second format (unstable) 1/1, end of line (CRLF) 1565/1566, end of line (CR) 1565/1566, BOM 1572/1573, inferred parser 22/22
 graphql: snapshot 116/118, must reject 2/2, second format 117/117, end of line (CRLF) 118/118, end of line (CR) 118/118, BOM 118/118, inferred parser 75/75
 handlebars: snapshot 120/122, inline output 12/12, must reject 33/33, second format 122/122, end of line (CRLF) 120/120, end of line (CR) 120/120, BOM 122/122, inferred parser 104/104
 html: snapshot 260/263, inline output 18/18, must reject 8/8, same output, other parser 4/4, second format 254/254, end of line (CRLF) 259/259, end of line (CR) 259/259, BOM 263/263, inferred parser 244/244
-js: snapshot 1407/1545, inline output 239/239, custom 5/5, must reject 2738/2777, same output, other parser 14115/14382, second format 1306/1443, second format (unstable) 4/4, end of line (CRLF) 1403/1541, end of line (CR) 1403/1541, BOM 1403/1541, inferred parser 1274/1412
+js: snapshot 1407/1545, inline output 239/239, custom 5/5, must reject 2777/2777, same output, other parser 14116/14382, second format 1306/1443, second format (unstable) 4/4, end of line (CRLF) 1403/1541, end of line (CR) 1403/1541, BOM 1403/1541, inferred parser 1274/1412
 json: snapshot 741/741, inline output 44/44, must reject 191/191, second format 722/722, end of line (CRLF) 741/741, end of line (CR) 741/741, BOM 737/737, inferred parser 79/79
-jsx: snapshot 119/120, inline output 156/156, must reject 129/135, same output, other parser 1293/1295, second format 112/113, second format (unstable) 1/1, end of line (CRLF) 119/120, end of line (CR) 119/120, BOM 119/120, inferred parser 115/116
+jsx: snapshot 119/120, inline output 156/156, must reject 135/135, same output, other parser 1293/1295, second format 112/113, second format (unstable) 1/1, end of line (CRLF) 119/120, end of line (CR) 119/120, BOM 119/120, inferred parser 115/116
 less: snapshot 240/242, must reject 4/4, second format 242/242, end of line (CRLF) 240/240, end of line (CR) 240/240, BOM 242/242, inferred parser 242/242
 lwc: snapshot 5/5, second format 5/5, end of line (CRLF) 5/5, end of line (CR) 5/5, BOM 5/5
 markdown: snapshot 1488/1491, inline output 15/15, same output, other parser 6/6, second format 1490/1490, end of line (CRLF) 1491/1491, end of line (CR) 1491/1491, BOM 1491/1491, inferred parser 1190/1190
 mdx: snapshot 24/24, second format 24/24, end of line (CRLF) 24/24, end of line (CR) 24/24, BOM 24/24, inferred parser 23/23
-misc: snapshot 179/183, inline output 616/616, must reject 27/37, same output, other parser 269/269, second format 180/181, end of line (CRLF) 117/118, end of line (CR) 117/118, BOM 181/182, inferred parser 122/122
+misc: snapshot 179/183, inline output 616/616, must reject 30/37, same output, other parser 269/269, second format 180/181, end of line (CRLF) 117/118, end of line (CR) 117/118, BOM 181/182, inferred parser 122/122
 mjml: snapshot 9/9, must reject 2/2, second format 9/9, end of line (CRLF) 9/9, end of line (CR) 9/9, BOM 9/9, inferred parser 9/9
 scss: snapshot 142/143, must reject 1/1, second format 143/143, end of line (CRLF) 143/143, end of line (CR) 143/143, BOM 143/143, inferred parser 143/143
-typescript: snapshot 795/796, must reject 1525/1525, same output, other parser 2414/2417, second format 771/772, second format (unstable) 7/7, end of line (CRLF) 794/795, end of line (CR) 794/795, BOM 782/783, inferred parser 781/781
+typescript: snapshot 795/796, must reject 1525/1525, same output, other parser 2417/2417, second format 771/772, second format (unstable) 7/7, end of line (CRLF) 794/795, end of line (CR) 794/795, BOM 782/783, inferred parser 781/781
 vue: snapshot 191/198, inline output 1/1, must reject 3/3, second format 197/197, end of line (CRLF) 198/198, end of line (CR) 198/198, BOM 198/198, inferred parser 181/181
 yaml: snapshot 1627/1627, inline output 35/35, must reject 3/3, second format 1627/1627, end of line (CRLF) 1620/1620, end of line (CR) 1620/1620, BOM 1626/1626, inferred parser 1044/1044
-snapshot: 9285/9494 (97.80%)
+snapshot: 9327/9494 (98.24%)
 inline output: 1136/1136 (100.00%)
 custom: 5/5 (100.00%)
-must reject: 4709/4777 (98.58%)
-same output, other parser: 18166/18438 (98.52%)
-second format: 9138/9314 (98.11%)
+must reject: 4769/4777 (99.83%)
+same output, other parser: 18170/18438 (98.55%)
+second format: 9173/9314 (98.49%)
 second format (unstable): 13/13 (100.00%)
-end of line (CRLF): 9231/9402 (98.18%)
-end of line (CR): 9231/9402 (98.18%)
-BOM: 9299/9470 (98.19%)
-inferred parser: 5836/5988 (97.46%)
-all checks: 70213/71451 (98.27%)
+end of line (CRLF): 9260/9402 (98.49%)
+end of line (CR): 9260/9402 (98.49%)
+BOM: 9328/9470 (98.50%)
+inferred parser: 5849/5988 (97.68%)
+all checks: 70441/71451 (98.59%)
 not run: 1: `__js_expression`, a parser for Prettier's own use or from a plugin
 not run: 1: `__ts_expression`, a parser for Prettier's own use or from a plugin
 not run: 1: `__vue_event_binding`, a parser for Prettier's own use or from a plugin

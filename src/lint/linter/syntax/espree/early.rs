@@ -623,11 +623,13 @@ impl<'a> Checks<'a, '_> {
     }
 
     /// Babel's `isValidLVal` looks through `a!`, and through `a as T` unless it has no parentheses before a `=`.
+    /// flow-parser only looks through `a!`.
     fn without_types(&self, mut target: Expr<'a>) -> Expr<'a> {
-        while self.is_for(PrettierParser::BabelTs)
+        let is_babel_ts = self.is_for(PrettierParser::BabelTs);
+        while (is_babel_ts || self.file.is_flow())
             && match target.tag() {
                 ExprTag::NonNull => true,
-                ExprTag::As | ExprTag::AsConst | ExprTag::Satisfies => {
+                ExprTag::As | ExprTag::AsConst | ExprTag::Satisfies if is_babel_ts => {
                     target.is_parenthesized()
                         || !matches!(target.parent(), Node::Expr(it) if it.tag() == ExprTag::Assign)
                 }
@@ -2130,6 +2132,10 @@ impl<'a> Checks<'a, '_> {
         let is_oxc = self.is_oxc();
         let is_ambient = |flags: Flags| is_oxc && flags.contains(Flags::AMBIENT);
         for class in file.classes() {
+            // Flow's `declare class` has the members of an object type.
+            if file.is_flow() && class.flags().contains(Flags::AMBIENT) {
+                continue;
+            }
             let is_class_declared = is_ambient(class.flags());
             let mut has_constructor = false;
             let mut constructors = 0;

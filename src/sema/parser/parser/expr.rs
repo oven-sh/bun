@@ -6,6 +6,7 @@ use crate::Rejection;
 use crate::token::T;
 use bun_sema::atom::{Atom, known};
 use bun_sema::hir::*;
+use bun_sema::resolve::{FlowGaps, ParserFamily};
 
 /// `shouldConsumeBinaryOperator`: true if `operator` binds before an operator of `current_precedence`. At equal
 /// precedence only `**` does, which is right associative.
@@ -948,6 +949,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                     (last_precedence, last_unary) = (new_precedence, None);
                 }
                 _ => {
+                    if token == T::LessThan && self.has_gaps_of_flow_parser() {
+                        self.flow_reject_adjacent_jsx_element(left);
+                    }
                     self.next();
                     let right = self.binary_expression(new_precedence);
                     let kind = ExprKind::Binary {
@@ -2287,6 +2291,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             T::NoSubstitutionTemplate | T::TemplateHead => self.template_expression(),
             T::Class => self.class_expression(),
             T::At => self.decorated_expression(),
+            T::Abstract if self.is_flow() && self.flow_is_at_abstract_class_expression() => {
+                self.decorated_expression()
+            }
             T::Slash | T::SlashEquals => {
                 self.lx.rescan_slash();
                 let kind = self.regex_kind();
@@ -2652,6 +2659,15 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `parseNewExpressionOrNewDotTarget`, after the dot of the `new.` at `start`.
     #[inline(never)]
     fn new_target(&mut self, start: u32) -> ExprId {
+        if GENERAL
+            && self.has_context(ctx::OUTSIDE_BODIES)
+            && matches!(
+                self.lx.family,
+                ParserFamily::FlowParser(FlowGaps::Rejected | FlowGaps::OnlyNewTargetIsRejected)
+            )
+        {
+            self.fail();
+        }
         // `checkGrammarMetaProperty`
         if self.lx.text() != b"target" {
             let at = (self.lx.start, self.lx.end);
@@ -2875,7 +2891,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if token.is_modifier() || token == T::At {
             flags = self.modifiers(ModifiersOf::Declaration);
             let is_decorator = |it: &Modifier| matches!(it.kind, ModifierKind::Decorator(_));
-            if self.s.modifiers[first_modifier..].iter().any(is_decorator) {
+            if self.s.modifiers[first_modifier..].iter().any(is_decorator)
+                || self.is_flow() && flags.contains(Flags::ABSTRACT)
+            {
                 self.reject(Rejection::Reported);
             }
         }

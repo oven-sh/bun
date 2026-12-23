@@ -1,6 +1,7 @@
 //! Decides which expressions need parentheses in their position. Prettier's `needsParentheses`.
 
 use crate::js::ast_nodes::ExpressionStatement;
+use crate::js::attach::statement_after;
 use crate::js::print::binary_like_expression::{is_angular_pipe, should_flatten};
 use crate::js::print::return_or_throw_statement::has_argument_leading_comments;
 use crate::js::utils::expression::left_edge;
@@ -383,10 +384,12 @@ fn needs_parentheses_in_position<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
         // So it doesn't become a directive.
         ExprKind::String(_) => {
             matches!(parent, N::ExpressionStatement(ExpressionStatement::Stmt(_)))
-                && matches!(
-                    parent.parent(),
-                    N::Program(_) | N::FunctionBody(_) | N::BlockStatement(_)
-                )
+                && match parent.parent() {
+                    N::Program(_) | N::FunctionBody(_) | N::BlockStatement(_) => true,
+                    // A `BlockStatement` in Flow.
+                    N::TSModuleBlock(statement) => statement.file().is_flow(),
+                    _ => false,
+                }
         }
         ExprKind::Unary { op, .. } => match parent {
             N::UnaryExpression(parent) => {
@@ -757,6 +760,7 @@ fn is_name_that_may_need_parentheses(name: &[u8]) -> bool {
     matches!(
         name,
         b"async"
+            | b"abstract"
             | b"let"
             | b"await"
             | b"interface"
@@ -767,6 +771,27 @@ fn is_name_that_may_need_parentheses(name: &[u8]) -> bool {
             | b"hook"
             | b"type"
     )
+}
+
+/// `a = abstract; class B {}`. Without the `;`, `flow-parser` reads an abstract class.
+fn is_last_before_class<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
+    let mut end = e.outer_span().end;
+    for node in Node::Expr(e).ancestors() {
+        if e.file().without_semicolon(node.span()).end != end {
+            return false;
+        }
+        match node {
+            Node::Type(_) => return false,
+            Node::Expr(it) if it.tag() == ExprTag::New || needs_parentheses(it, f) => return false,
+            Node::Expr(it) => end = it.outer_span().end,
+            Node::Stmt(it) if matches!(it.parent(), Node::Case(_)) => return true,
+            Node::Stmt(it) if let Some(next) = statement_after(it) => {
+                return next.tag() == StmtTag::Class && next.modifiers().is_empty();
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Prettier's `shouldAddParenthesesToIdentifier`.
@@ -786,6 +811,12 @@ fn identifier_needs_parentheses<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
             .is_some_and(|it| matches!(it.kind(), StmtKind::Expr(it) if it == left))
     };
     let parent = e.ast_parent();
+    if name == b"abstract" {
+        return f.file().is_flow()
+            && !f.context().has_babel_tree()
+            && f.options().semicolons.is_as_needed()
+            && is_last_before_class(e, f);
+    }
     if name == b"async" {
         // `for ((async) of []);`
         return matches!(parent, N::ForOfStatement(statement) if !statement.is_for_await() && is_left_of(statement, e));

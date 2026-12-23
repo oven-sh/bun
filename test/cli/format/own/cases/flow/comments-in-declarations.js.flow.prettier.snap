@@ -21,7 +21,7 @@ declare function d4/* 1 */ <T> /* 2 */(): void;
 
 declare export function d5<T> /* 1 */(): void;
 
-declare function e(): /* 1 */ void;
+declare function e(/* 1 */): void;
 
 declare function f(): // 1
 void;
@@ -70,9 +70,11 @@ component R(
   a: B, // 1
 ) renders C {}
 
-hook useB() {} // 1
+hook useB() {
+  // 1
+}
 
-type S<T /* 1 */ : U> = V;
+type S<T: /* 1 */ U> = V;
 
 type W<+ /* 1 */T> = V;
 
@@ -125,7 +127,7 @@ declare function d4/* 1 */ <T> /* 2 */(): void;
 
 declare export function d5<T> /* 1 */(): void;
 
-declare function e(): /* 1 */ void;
+declare function e(/* 1 */): void;
 
 declare function f(): // 1
 void;
@@ -174,9 +176,11 @@ component R(
   a: B, // 1
 ) renders C {}
 
-hook useB() {} // 1
+hook useB() {
+  // 1
+}
 
-type S<T /* 1 */ : U> = V;
+type S<T: /* 1 */ U> = V;
 
 type W<+ /* 1 */T> = V;
 

@@ -1,0 +1,18 @@
+import a = require('b');
+import type c = d.e;
+export import f = g.default;
+export as namespace h;
+export = i;
+declare global { var a: T; function f(): void; }
+declare namespace A { const b: T; namespace C {} global {} ("a"); }
+declare module "a" { export = function f(): T; }
+declare module "b" { export = function* g(): T {} }
+declare namespace D {}
+const enum F { A }
+declare const enum G { 'a' = 1, "b-c" }
+a!.b![c]!();
+a! = b;
+[a!] = b;
+let j!: T;
+declare global
+{}

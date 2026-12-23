@@ -20,6 +20,7 @@ use crate::js::format::{
 use crate::js::utils::assignment_like::AssignmentLikeLayout;
 use crate::js::utils::object::{FormatKey, key_requires_quotes};
 use crate::js::utils::statement_body::write_space_before_body;
+use crate::js::utils::string::{FormatLiteralStringToken, StringLiteralParentKind};
 use crate::js::utils::typescript::{should_hug_type, without_lone_operator};
 use crate::prelude::*;
 use crate::{format_args, write};
@@ -443,11 +444,13 @@ fn write_ts_enum_body<'a>(body: AstNodes<'a>, declaration: Enum<'a>, f: &mut For
     } else {
         let is_consistent = f.options().quote_properties.is_consistent();
         if is_consistent {
-            let quote_needed = members.iter().any(|member| {
-                member
-                    .key()
-                    .is_some_and(|key| key_requires_quotes(key, AstNodes::TSEnumMember(member), f))
-            });
+            // The name of a member of a Flow enum isn't a key.
+            let quote_needed = !f.file().is_flow()
+                && members.iter().any(|member| {
+                    (member.key()).is_some_and(|key| {
+                        key_requires_quotes(key, AstNodes::TSEnumMember(member), f)
+                    })
+                });
             f.context_mut().push_quote_needed(quote_needed);
         }
         write!(
@@ -488,7 +491,13 @@ pub(crate) fn write_ts_enum_member<'a>(member: EnumMember<'a>, f: &mut Formatter
     if super::flow::is_unknown_members_mark(member) {
         return write!(f, "...");
     }
-    if let Some(key) = member.key() {
+    if let Some(key) = member.key()
+        && matches!(key.kind(), KeyKind::String(_))
+        && f.file().is_flow()
+    {
+        let span = key.span(f.file());
+        write!(f, FormatStringLiteral { span });
+    } else if let Some(key) = member.key() {
         // `["a"]` prints as `"a"`. Only a template keeps its brackets.
         let is_computed = key.is_computed()
             && f.source_text()
@@ -513,7 +522,6 @@ pub(crate) fn write_ts_module_declaration<'a>(
     f: &mut Formatter<'a>,
 ) {
     let innermost = module.innermost();
-    let body_span = innermost.body_span();
     write!(f, is_declared(statement).then_some("declare "));
 
     match module.name() {
@@ -542,21 +550,14 @@ pub(crate) fn write_ts_module_declaration<'a>(
         write!(f, [space(), "with", space(), attributes]);
     }
 
-    let Some(span) = body_span else {
+    if !innermost.has_body() {
         return write!(f, OptionalSemicolon);
-    };
+    }
     let body = AstNodes::TSModuleBlock(statement);
     write_space_before_body(body, f);
     format_node(body, f, |f| {
         write!(f, "{");
         match is_empty_block(innermost.body()) {
-            // Prettier's `printBlock` doesn't know Flow's `declare namespace`.
-            true if f.file().is_flow()
-                && !module.uses_module_keyword()
-                && !f.comments().has_comment_in_span(span) =>
-            {
-                write!(f, hard_line_break());
-            }
             true => write!(f, dangling_comments(body).with_block_indent()),
             false => write!(f, block_indent(&FormatStatements(innermost.body()))),
         }
@@ -594,6 +595,12 @@ pub(crate) fn write_ts_import_equals_declaration<'a>(
         statement.module_specifier_span(),
     ) {
         (ImportEqualsTarget::Entity(name), ..) => write!(f, entity_name(name)),
+        // Flow's `ExternalModuleReference` has the range of the string, and takes its comments.
+        (_, _, Some(span)) if f.file().is_flow() => format_name(span, f, |f| {
+            let string = f.source_text().text_for(&span);
+            let string = FormatLiteralStringToken::new(string, StringLiteralParentKind::Expression);
+            write!(f, ["require(", string, ")"]);
+        }),
         (ImportEqualsTarget::Require(_), Some(require_span), Some(span)) => {
             format_ignorable_name(require_span, f, |f| {
                 let expression = FormatStringLiteral { span };
@@ -621,7 +628,10 @@ pub(crate) fn write_ts_import_equals_declaration<'a>(
 /// `export = a`
 #[inline(never)]
 pub(crate) fn write_ts_export_assignment<'a>(expression: Expr<'a>, f: &mut Formatter<'a>) {
-    write!(f, ["export = ", expression, OptionalSemicolon]);
+    // Flow's `export = function a(): B;` is a `DeclareFunction`, which has its own.
+    let has_semicolon = matches!(expression.kind(), ExprKind::Fn(func) if !func.has_body());
+    let semicolon = (!has_semicolon).then_some(OptionalSemicolon);
+    write!(f, ["export = ", expression, semicolon]);
 }
 
 /// `export as namespace a`

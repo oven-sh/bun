@@ -6,12 +6,13 @@ use crate::js::ast_nodes::{AsAstNodes, AstNodes as N};
 use crate::js::print::flow::{
     FunctionKeyword, as_declared_predicate, as_match_expression, head_of_match_statement,
     is_braces_of_match, is_directly_in_function_type, is_function_type_param, is_inexact_mark,
-    is_match_expression_case, is_unknown_members_mark, is_variance, keyword_of_function_type,
+    is_match_expression_case, is_unknown_members_mark, keyword_of_declaration,
+    keyword_of_function_type,
 };
 use bun_lint::ast::comments::NodeOrName;
 use bun_lint::ast::{
-    BinOp, EnumMember, Expr, ExprKind, Func, Handle, List, Node, Param, Pat, StmtKind, TypeKind,
-    TypeNode,
+    BinOp, EnumMember, Expr, ExprKind, Flags, FnKind, Func, Handle, List, Node, Param, Pat,
+    StmtKind, TypeKind, TypeNode,
 };
 
 fn second_to_last<'a, T: Handle<'a>>(list: List<'a, T>) -> Option<T> {
@@ -147,21 +148,6 @@ pub(super) fn is_part_of_match(node: N<'_>) -> bool {
     }
 }
 
-/// `hook useA() {}` or `component A() {}`.
-pub(super) fn is_hook_or_component_declaration(func: Func<'_>) -> bool {
-    func.has_body() && keyword_of_declaration(func).is_some()
-}
-
-/// The keyword that `func`'s declaration starts with.
-fn keyword_of_declaration(func: Func<'_>) -> Option<FunctionKeyword> {
-    let Node::Stmt(statement) = func.owner() else {
-        return None;
-    };
-    (statement.modifiers().iter())
-        .map(|modifier| statement.file().slice(modifier.token_span()))
-        .find_map(FunctionKeyword::of)
-}
-
 /// Returns the argument and the first case of a match expression or statement.
 pub(super) fn argument_and_first_case_of_match(node: N<'_>) -> Option<(Expr<'_>, Option<N<'_>>)> {
     let (head, first_case) = match node {
@@ -187,7 +173,8 @@ pub(super) fn argument_and_first_case_of_match(node: N<'_>) -> Option<(Expr<'_>,
 /// The Flow node that holds the parameters and return type of something that isn't a function.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(super) enum FunctionType {
-    /// A function type, a method or a call property of an object type, the signature of `declare function`.
+    /// A function type, a method or a call property of an object type, the signature of `declare function` or of an
+    /// abstract method. A `ConstructorTypeAnnotation` has the same rules.
     FunctionTypeAnnotation,
     /// `hook (a: A) => B`, the signature of `declare hook`.
     HookTypeAnnotation,
@@ -199,22 +186,28 @@ pub(super) enum FunctionType {
 pub(super) fn function_type(func: Func<'_>) -> Option<FunctionType> {
     let keyword = match func.owner() {
         Node::Type(ty) => keyword_of_function_type(ty, func),
-        Node::Member(member)
-            if matches!(
-                member.as_ast_nodes(),
-                N::TSMethodSignature(_) | N::TSCallSignatureDeclaration(_)
-            ) =>
-        {
-            None
-        }
-        Node::Stmt(_) if !func.has_body() => keyword_of_declaration(func),
-        _ => return None,
+        _ if func.has_body() || func.kind() == FnKind::IndexSignature => return None,
+        _ => keyword_of_declaration(func),
     };
     Some(match keyword {
         Some(FunctionKeyword::Hook) => FunctionType::HookTypeAnnotation,
         Some(FunctionKeyword::Component) => FunctionType::ComponentTypeAnnotation,
         None => FunctionType::FunctionTypeAnnotation,
     })
+}
+
+/// `function f(): A;` without `declare`, `abstract m(): A;`. `flow-parser` ends their `FunctionTypeAnnotation` before
+/// the return type.
+pub(super) fn is_implicitly_declared(func: Func<'_>) -> bool {
+    function_type(func) == Some(FunctionType::FunctionTypeAnnotation)
+        && match func.owner() {
+            // The `declare` of `declare export` has no flag.
+            Node::Stmt(statement) => {
+                !(statement.modifiers().iter()).any(|it| Flags::AMBIENT.contains(it.flag()))
+            }
+            Node::Member(member) => matches!(member.as_ast_nodes(), N::MethodDefinition(_)),
+            owner => matches!(owner, Node::Expr(_)),
+        }
 }
 
 /// Returns where Prettier's `HookTypeAnnotation` starts, which is after the `hook` keyword.
@@ -240,6 +233,8 @@ pub(super) fn is_not_prettier_node(node: N<'_>) -> bool {
         N::CallExpression(e) => is_head_of_match(e),
         N::ObjectExpression(e) => is_braces_of_match(e),
         N::LogicalExpression(e) => as_pattern_with_guard(e).is_some(),
+        // A `ParameterProperty` holds its name, type and value.
+        N::AssignmentPattern(Node::Param(_)) => true,
         N::BinaryExpression(e) => last_of_inner_or_pattern(e).is_some(),
         N::TSTypeAnnotation(ty) => {
             is_directly_in_function_type(ty)
@@ -270,8 +265,8 @@ fn is_this(param: Param<'_>) -> bool {
 
 /// Returns the parent of the type `node` in the cases where `AstNodes::parent` would return the TypeScript tree's
 /// parent:
-/// - The `: T` around it, where Flow has a `TypeAnnotation` and TypeScript has no `TSTypeAnnotation`: the bound of a
-///   type parameter, `(e: T)` and `declare module.exports: T`.
+/// - The `: T` around it, where Flow has a `TypeAnnotation` and TypeScript has no `TSTypeAnnotation`: `(e: T)` and
+///   `declare module.exports: T`.
 /// - The class, for a type after `mixins`.
 /// - The return type, for the `T` of `: T %checks(e)`.
 pub(super) fn parent_of_type(node: N<'_>) -> Option<N<'_>> {
@@ -282,9 +277,6 @@ pub(super) fn parent_of_type(node: N<'_>) -> Option<N<'_>> {
         return None;
     }
     let has_type_annotation = match ty.parent() {
-        Node::TypeParam(param) => {
-            param.constraint() == Some(ty) && param.flow_token_after_name() == b":"
-        }
         Node::Expr(e) => e.is_flow_type_cast(),
         Node::Stmt(statement) => matches!(statement.kind(), StmtKind::TypeAlias(alias)
             if alias.name().name().is("module.exports")),
@@ -391,36 +383,23 @@ fn is_name_of_type_parameter(enclosing_node: Option<Node<'_>>, start: u32) -> bo
 
 /// Returns a node of Flow's tree that ends before `offset` in `enclosing_node` and that the parser doesn't record:
 /// - `component A(a /* comment */ as b) {}`: the `a`.
-/// - `{ + /* comment */ a: A }`, `<+ /* comment */ T>`: the `Variance`.
-/// - `<const /* comment */ T>`: the `const`.
+/// - `<+T /* comment */: A>`: the `Variance`, which the parser passes over for the name.
+/// - `<const /* comment */ T>`: the `const`. Prettier throws, because it has no node in there.
 pub(super) fn unrecorded_preceding_node(
     enclosing_node: Option<Node<'_>>,
     offset: u32,
 ) -> Option<NodeOrName<'_>> {
-    let modifiers = match enclosing_node? {
-        Node::Param(param) => {
-            let outer_name = param.flow_outer_name()?;
-            return (outer_name.end <= offset).then_some(NodeOrName::Name(outer_name.start));
-        }
-        Node::Member(member) => member.modifiers(),
-        // `<const /* comment */ T>`: Prettier can't parse this. The name `T` isn't a node in Flow's tree, so the
-        // modifier is the only thing the comment can attach to.
+    let span = match enclosing_node? {
+        Node::Param(param) => param.flow_outer_name()?,
         Node::TypeParam(param) => {
-            let modifier = (param.modifiers().iter())
-                .map(|it| it.token_span())
-                .filter(|it| it.end <= offset)
-                .last()?;
-            return Some(NodeOrName::Name(modifier.start));
+            let has_types = param.constraint().is_some() || param.default().is_some();
+            (param.modifiers().last())
+                .filter(|it| it.is_flow_variance() || !has_types)?
+                .token_span()
         }
-        // `+[K in T]: V` is a member whose type is a mapped type with the same span.
-        Node::Type(ty) => match (ty.kind(), ty.parent()) {
-            (TypeKind::Mapped(_), Node::Member(member)) => member.modifiers(),
-            _ => return None,
-        },
         _ => return None,
     };
-    let variance = modifiers.iter().find(|it| is_variance(*it))?.token_span();
-    (variance.end <= offset).then_some(NodeOrName::Name(variance.start))
+    (span.end <= offset).then_some(NodeOrName::Name(span.start))
 }
 
 /// Returns what Prettier's tree has in place of `node`, which the parser recorded as the node after a comment in
@@ -430,7 +409,13 @@ pub(super) fn following_node<'a>(
     enclosing_node: Option<Node<'a>>,
 ) -> Option<NodeOrName<'a>> {
     let node = match node {
-        NodeOrName::Name(start) if is_name_of_type_parameter(enclosing_node, start) => return None,
+        NodeOrName::Name(start) if is_name_of_type_parameter(enclosing_node, start) => {
+            let Some(Node::TypeParam(param)) = enclosing_node else {
+                return None;
+            };
+            let next = param.constraint().or_else(|| param.default())?;
+            return Some(NodeOrName::Node(Node::Type(next)));
+        }
         // `infer /* comment */ A`
         NodeOrName::Name(start)
             if let Some(Node::Type(ty)) = enclosing_node

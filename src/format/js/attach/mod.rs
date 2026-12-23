@@ -44,6 +44,8 @@ pub(crate) enum Marker {
     Extends,
     /// Before the `mixins` keyword of Flow's `declare class`.
     Mixins,
+    /// After the signature of a Flow function without a body. For Prettier the comment trails a node that ends there.
+    AfterSignature,
     /// In the `</>` of a fragment, which is a node for Prettier. A comment in the `<>` has no marker.
     ClosingFragment,
     /// The comment is inside an ignored node, so it's copied along with the node's source text. Prettier doesn't attach

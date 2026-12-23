@@ -19,7 +19,7 @@ use bun_sema::hir::{
     Comment, CommentDirective, CommentDirectiveKind, CommentForm, Diagnostic, DiagnosticKind,
     IGNORE_COMMENT_MARKER, NodeOrName,
 };
-use bun_sema::resolve::ParserFamily;
+use bun_sema::resolve::{FlowGaps, ParserFamily};
 
 mod runtime_text;
 
@@ -99,6 +99,8 @@ pub(crate) struct Lexer<'a> {
     pub(crate) decodes_ill_formed_text: bool,
     /// `Dialect::family`
     pub(crate) family: ParserFamily,
+    /// `Dialect::flow`
+    pub(crate) is_flow: bool,
     /// `Options::compiles`
     pub(crate) records_literals: bool,
     /// Records `<!--` positions in `html_opens`. The caller may reparse a text that has one as a script.
@@ -310,6 +312,7 @@ impl<'a> Lexer<'a> {
             is_script: false,
             decodes_ill_formed_text: false,
             family: ParserFamily::Tsc,
+            is_flow: false,
             records_literals: false,
             records_html_opens: false,
             html_opens: HtmlOpens::default(),
@@ -1218,7 +1221,7 @@ impl<'a> Lexer<'a> {
                 self.report(1260, (start, pos), &[]);
                 return self.set(kind, start, pos);
             }
-            if matches!(kind, T::Await | T::Yield | T::Async) {
+            if matches!(kind, T::Await | T::Yield) || kind == T::Async && !self.is_flow {
                 return self.reject(Rejection::EscapedKeyword);
             }
             // It's an error wherever it's parsed as the keyword. TypeScript parses a contextual keyword as the keyword
@@ -2039,6 +2042,11 @@ impl<'a> Lexer<'a> {
                 } else if src.get(end) == Some(&b'_') {
                     return None;
                 }
+            } else if self.family == ParserFamily::FlowParser(FlowGaps::Rejected)
+                && self.is_at_start_of_name(end)
+            {
+                // `flow-parser` has no `09e1`.
+                return None;
             }
             if let Some(b'e' | b'E') = src.get(end) {
                 end += 1;

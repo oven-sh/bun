@@ -1,0 +1,71 @@
+----------------------------------
+{ parser: "flow", printWidth: 80 }
+----------------------------------
+"use strict";
+type B = keyof T;
+type C = renders T;
+type D = (a: T) => asserts a;
+type;
+F = 1;
+if (a) component;
+b();
+if (a) declare;
+class B {}
+x = a ? (b): c => d : e;
+x = a ? b : (component) => c;
+x = a<`b`>(c);
+x = a<T>`b`;
+f(a < component, b > c);
+f<component(...A), ?component(a: T), hook () => void, renders* A>(a);
+import async from "async";
+import type package from "a";
+import typeof { private } from "a";
+export * as public from "a";
+type package = T;
+<package.a />;
+@abstract
+class H {
+  static async constructor() {}
+}
+export default async component G() {}
+label: {
+  for (;;) continue label;
+}
+x = [09.1e1, 09.0e1];
+
+-----------------------------------
+{ parser: "flow", printWidth: 100 }
+-----------------------------------
+"use strict";
+type B = keyof T;
+type C = renders T;
+type D = (a: T) => asserts a;
+type;
+F = 1;
+if (a) component;
+b();
+if (a) declare;
+class B {}
+x = a ? (b): c => d : e;
+x = a ? b : (component) => c;
+x = a<`b`>(c);
+x = a<T>`b`;
+f(a < component, b > c);
+f<component(...A), ?component(a: T), hook () => void, renders* A>(a);
+import async from "async";
+import type package from "a";
+import typeof { private } from "a";
+export * as public from "a";
+type package = T;
+<package.a />;
+@abstract
+class H {
+  static async constructor() {}
+}
+export default async component G() {}
+label: {
+  for (;;) continue label;
+}
+x = [09.1e1, 09.0e1];
+
+===================== End =====================

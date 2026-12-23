@@ -1,0 +1,39 @@
+-------------------------------
+{ printWidth: 80, semi: false }
+-------------------------------
+class A {
+  a;
+  readonly b: T
+  c;
+  writeonly d: T
+  e
+  declare readonly f: T
+  g;
+  private [h]: T
+  i
+  static [j]: T
+  static declare
+  k
+}
+export = function f(): T
+
+--------------------------------
+{ printWidth: 100, semi: false }
+--------------------------------
+class A {
+  a;
+  readonly b: T
+  c;
+  writeonly d: T
+  e
+  declare readonly f: T
+  g;
+  private [h]: T
+  i
+  static [j]: T
+  static declare
+  k
+}
+export = function f(): T
+
+===================== End =====================

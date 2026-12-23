@@ -658,10 +658,12 @@ pub enum JsDocComments {
 pub enum ParserFamily {
     #[default]
     Tsc,
-    /// ESLint's parsers and `flow-parser`.
+    /// ESLint's parsers.
     Estree,
     /// The same with `import source`.
     Meriyah,
+    /// Like `Estree`, with [`Dialect::flow`].
+    FlowParser(FlowGaps),
     /// Accepts what only Babel accepts, with the plugins that Prettier enables.
     Babel,
     /// Accepts what oxc accepts and ESLint's parsers don't:
@@ -690,7 +692,7 @@ pub struct Dialect {
     /// Otherwise a file is one unless it has module syntax, whatever its extension.
     pub script: bool,
     /// JavaScript can have Flow's types and declarations, parsed the way `flow-parser` does.
-    pub flow: bool,
+    pub flow: Option<FlowFile>,
     /// Nothing outside the file says whether it's a module or a script, so its syntax decides. It's read as a module. If that
     /// fails or the text has a `<!--`, and the file has no `import`, `export` or `import.meta`, it's read again as a script,
     /// where `await` is a name and `<!--` starts a comment. Not with `script` or for oxc.
@@ -721,7 +723,7 @@ impl Dialect {
             family: ParserFamily::Estree,
             ecmascript: false,
             script,
-            flow: false,
+            flow: None,
             module_or_script: false,
         }
     }
@@ -745,18 +747,43 @@ impl Dialect {
     /// Prettier's `babel-flow`.
     pub const fn flow(script: bool) -> Dialect {
         Dialect {
-            flow: true,
+            flow: Some(FlowFile::Code),
             ..Dialect::babel(script)
         }
     }
 
-    /// Prettier's `flow`: `flow-parser` itself.
-    pub const fn flow_parser(script: bool) -> Dialect {
+    /// Prettier's `flow`: `flow-parser` itself, which goes by the file's name. `path` is empty if it has none. A script
+    /// can have `import` and `export` too.
+    pub fn flow_parser(path: &[u8], gaps: FlowGaps) -> Dialect {
+        let file = match path.is_empty() || path.ends_with(b".flow") {
+            true => FlowFile::Declarations,
+            false => FlowFile::Code,
+        };
         Dialect {
-            family: ParserFamily::Estree,
-            ..Dialect::flow(script)
+            family: ParserFamily::FlowParser(gaps),
+            flow: Some(file),
+            ..Dialect::espree(!path.ends_with(b".mjs"))
         }
     }
+}
+
+/// What happens to the JavaScript that `flow-parser` lacks, like `using` and `export { a as "b" }`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FlowGaps {
+    Rejected,
+    /// For a range of a file, which is out of its context. Prettier's tests expect this one error.
+    OnlyNewTargetIsRejected,
+    /// `<!--` doesn't start a comment.
+    AcceptedAsInModule,
+    AcceptedAsInScript,
+}
+
+/// What `flow-parser` takes a file for.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FlowFile {
+    Code,
+    /// `.js.flow`: the whole file is an ambient context.
+    Declarations,
 }
 
 /// `resolveImportsAndModuleAugmentations`: true if a file with this name imports the JSX runtime, which is

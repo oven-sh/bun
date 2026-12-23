@@ -1,6 +1,6 @@
 //! Property and member names. Prettier's `print/key.js`.
 
-use super::number::format_trimmed_number;
+use super::number::format_number;
 use super::string::{
     FormatLiteralStringToken, StringLiteralParentKind, is_canonical_simple_number,
     is_name_without_quotes, is_simple_number,
@@ -160,6 +160,14 @@ fn printed_key<'a>(
         return with_normalized_newlines(Cow::Owned([&b"`"[..], &sorted, b"`"].concat()));
     }
     match key.kind() {
+        // Prettier's `isFlowMethodSignatureWithNewKey`
+        KeyKind::Ident(name)
+            if f.file().is_flow()
+                && name.is("new")
+                && matches!(parent, AstNodes::TSMethodSignature(it) if it.kind() == MemberKind::Method) =>
+        {
+            Cow::Borrowed(source)
+        }
         KeyKind::Ident(name) if should_quote_keys(parent, f) => quoted(name.bytes(), f),
         KeyKind::Ident(_) | KeyKind::Private(_) | KeyKind::Computed(_) => Cow::Borrowed(source),
         KeyKind::String(_) => match unquoted(source, Some(parent), f) {
@@ -176,9 +184,9 @@ fn printed_key<'a>(
                 false => Cow::Borrowed(source),
             }
         }
-        KeyKind::ComputedNumber(_) => format_trimmed_number(source),
+        KeyKind::ComputedNumber(_) => format_number(source, f),
         KeyKind::Number(name) => {
-            let printed = format_trimmed_number(source);
+            let printed = format_number(source, f);
             // Prettier's `isKeySafeToQuote`: not in TypeScript, where it changes the type, and only if the number is
             // written the same way it converts to a string.
             let is_safe_to_quote =

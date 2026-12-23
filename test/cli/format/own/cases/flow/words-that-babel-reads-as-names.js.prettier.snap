@@ -1,0 +1,65 @@
+------------------
+{ printWidth: 80 }
+------------------
+// @flow
+a;
+as;
+T;
+component;
+A();
+x = a ? b : (c) => d;
+x = a ? b : readonly ? (c) => d : e;
+f(a < `b`, c > d);
+f(a < new b(), c > d);
+f(a < import("b"), c > d);
+f(a < readonly(b), c > d);
+function f(): readonly {}
+type G = [readonly[], unique, abstract];
+class I {
+  public;
+  a: T;
+  readonly;
+  b: T;
+  writeonly;
+  static {}
+  static async constructor() {}
+}
+abstract;
+class J {}
+@abstract
+class K {}
+import async from "async";
+
+-------------------
+{ printWidth: 100 }
+-------------------
+// @flow
+a;
+as;
+T;
+component;
+A();
+x = a ? b : (c) => d;
+x = a ? b : readonly ? (c) => d : e;
+f(a < `b`, c > d);
+f(a < new b(), c > d);
+f(a < import("b"), c > d);
+f(a < readonly(b), c > d);
+function f(): readonly {}
+type G = [readonly[], unique, abstract];
+class I {
+  public;
+  a: T;
+  readonly;
+  b: T;
+  writeonly;
+  static {}
+  static async constructor() {}
+}
+abstract;
+class J {}
+@abstract
+class K {}
+import async from "async";
+
+===================== End =====================

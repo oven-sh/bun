@@ -216,6 +216,7 @@ class Link {
   }
   close(resets) {
     (this.#leave(), clearTimeout(this.#timer), links.delete(this), this.socket.close(resets));
+    if (!links.size) sweeper = clearTimeout(sweeper);
   }
 }
 const closerOf = link => () => link.close();

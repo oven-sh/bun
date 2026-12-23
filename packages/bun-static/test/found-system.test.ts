@@ -73,6 +73,17 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
     expect(await printed(text, ["--without", "inference"])).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
   });
 
+  test("an await that never ends does not wait for a cancelled download", async () => {
+    const text = `const pull = controller => controller.enqueue(new Uint8Array(1e5));
+      const server = Bun.serve({ port: 0, fetch: () => new Response(new ReadableStream({ pull })) });
+      const reader = (await fetch(server.url)).body.getReader();
+      (await reader.read(), await reader.cancel(), await server.stop(true));
+      const start = performance.now();
+      process.on("exit", () => console.log(performance.now() - start < 3000));
+      await new Promise(() => {});`;
+    expect(await printed(text, ["--without", "inference"])).toMatchObject({ stdout: "true\n", exitCode: 13 });
+  });
+
   test("the statistics of another cache do not start the engine", async () => {
     const text = `const cache = { getCacheStats: () => 1 };
       using server = Bun.serve({ port: 0, fetch: () => Response.json(cache.getCacheStats()) });

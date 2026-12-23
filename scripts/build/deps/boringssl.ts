@@ -50,8 +50,8 @@ export const boringssl: Dependency = {
 
   build: cfg => {
     if (cfg.boringsslRoot) {
-      const root = cfg.boringsslRoot;
-      const libs = ["ssl", "decrepit", "crypto"].map(name => join(root, "lib", `lib${name}.a`));
+      const { boringsslRoot: root, libPrefix, libSuffix } = cfg;
+      const libs = ["ssl", "decrepit", "crypto"].map(name => join(root, "lib", `${libPrefix}${name}${libSuffix}`));
       for (const path of [join(root, "include", "openssl", "ssl.h"), ...libs]) {
         assert(existsSync(path), `--boringssl-root: missing ${path}`);
       }

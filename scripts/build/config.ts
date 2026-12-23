@@ -1204,7 +1204,6 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   const localDeps = parseLocalDeps(partial.localDeps, cwd);
   const boringsslRoot = partial.boringsslRoot === undefined ? undefined : expandLocalPath(partial.boringsslRoot, cwd);
   if (boringsslRoot !== undefined) {
-    assert(linux && x64 && abi === "gnu", "--boringssl-root requires Linux x64 glibc");
     assert(!hardenedMalloc, "--boringssl-root cannot verify hardenedMalloc hooks");
     assert(localDeps.boringssl === undefined, "--boringssl-root conflicts with --local-deps=boringssl");
     localDeps.boringssl = boringsslRoot; // Share the include path with every consumer, including lsquic.

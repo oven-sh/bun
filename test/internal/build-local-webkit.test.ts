@@ -86,37 +86,45 @@ const linux = (partial: PartialConfig): Config =>
   );
 
 describe("external BoringSSL", () => {
-  test("links the supplied archives and uses the same headers for QUIC", () => {
-    using dir = tempDir("boringssl-root", {
-      "include/openssl/ssl.h": "",
-      "lib/libssl.a": "",
-      "lib/libcrypto.a": "",
-      "lib/libdecrepit.a": "",
-    });
-    const root = String(dir);
-    const cfg = linux({ boringsslRoot: root });
-    expect(cfg.localDeps.boringssl).toBe(root);
-    const n = new Graph({ buildDir: cfg.buildDir });
-    registerAllRules(n, cfg);
-    const result = resolveDep(n, cfg, boringssl, new Map())!;
-    expect(n.files.get(generateDepVersionsHeader(n, cfg))).toContain('BUN_VERSION_BORINGSSL = "external"');
-    expect(cargoBuildInvocation(cfg).rustflags).toContain("--cfg=bun_external_boringssl");
-    expect(result.objects).toEqual([]);
-    expect(result.libs).toEqual(["ssl", "decrepit", "crypto"].map(name => join(root, "lib", `lib${name}.a`)));
-    expect(result.includes).toEqual([join(root, "include")]);
-    const quic = lsquic.build(cfg);
-    if (quic.kind !== "direct") throw new Error(quic.kind);
-    expect(quic.includes).toContain(join(root, "include"));
-    const bundled = linux({});
-    expect(boringssl.source(bundled).kind).toBe("github-archive");
-    expect(bundled.localDeps.boringssl).toBeUndefined();
-    expect(cargoBuildInvocation(bundled).rustflags).not.toContain("--cfg=bun_external_boringssl");
-  });
+  test.each(["linux", "darwin", "freebsd", "windows"] as const)(
+    "links prebuilt BoringSSL for %s, including QUIC",
+    os => {
+      const libs =
+        os === "windows" ? ["ssl.lib", "decrepit.lib", "crypto.lib"] : ["libssl.a", "libdecrepit.a", "libcrypto.a"];
+      using dir = tempDir("boringssl root", {
+        "include/openssl/ssl.h": "",
+        ...Object.fromEntries(libs.map(name => [`lib/${name}`, ""])),
+      });
+      const root = String(dir);
+      const target: PartialConfig = {
+        os,
+        arch: os === "darwin" ? "aarch64" : "x64",
+        winsysroot: "/fake/vs",
+        freebsdSysroot: "/fake/freebsd",
+      };
+      const cfg = linux({ ...target, boringsslRoot: root });
+      expect(cfg.localDeps.boringssl).toBe(root);
+      const n = new Graph({ buildDir: cfg.buildDir });
+      registerAllRules(n, cfg);
+      const result = resolveDep(n, cfg, boringssl, new Map())!;
+      expect(n.files.get(generateDepVersionsHeader(n, cfg))).toContain('BUN_VERSION_BORINGSSL = "external"');
+      expect(cargoBuildInvocation(cfg).rustflags).toContain("--cfg=bun_external_boringssl");
+      expect(result.objects).toEqual([]);
+      expect(result.libs).toEqual(libs.map(name => join(root, "lib", name)));
+      expect(result.includes).toEqual([join(root, "include")]);
+      const quic = lsquic.build(cfg);
+      if (quic.kind !== "direct") throw new Error(quic.kind);
+      expect(quic.includes?.map(path => resolve(path))).toContain(join(root, "include"));
+      const bundled = linux(target);
+      expect(boringssl.source(bundled).kind).toBe("github-archive");
+      expect(bundled.localDeps.boringssl).toBeUndefined();
+      expect(cargoBuildInvocation(bundled).rustflags).not.toContain("--cfg=bun_external_boringssl");
+    },
+  );
 
-  test("rejects unsupported targets and competing sources", () => {
+  test("rejects hardenedMalloc and competing sources", () => {
     const boringsslRoot = "/fake/external";
     expect(() => linux({ boringsslRoot, hardenedMalloc: true })).toThrow("hardenedMalloc");
-    expect(() => linux({ boringsslRoot, arch: "arm64" })).toThrow("Linux x64 glibc");
     expect(() => linux({ boringsslRoot, localDeps: "boringssl=/other" })).toThrow("conflicts");
   });
 

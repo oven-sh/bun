@@ -743,6 +743,7 @@ function filled(count, value) {
   for (let i = 0; i < length; i++) $push(out, value);
   return out;
 }
+const unclamped = (given, index) => (typeof given === "number" ? Math.trunc(given) || 0 : index);
 /** For an array with a fixed layout that has elements in its side table. As in the engine, most of these try each position. */
 const SPARSE = {
   length(list) {
@@ -767,6 +768,23 @@ const SPARSE = {
     "use rare";
     for (let i = 0, n = (out.length = list.length); i < n; i++)
       if ($present(list, i)) out[i] = $call(f, self, $at(list, i), i, list);
+    return out;
+  },
+  spliced(out, list, start, count, items) {
+    "use sparse";
+    "use rare";
+    const { length } = list;
+    const from = start < 0 ? Math.max(length + start, 0) : Math.min(start, length);
+    const end = Math.min(from + Math.max(count, 0), length);
+    if (from + length - end > 2 ** 27) throwTooLong();
+    for (let i = 0; i < from; i++) $push(out, list[i]);
+    for (let i = 0; i < items.length; i++) $push(out, $at(items, i));
+    for (let i = end; i < length; i++) $push(out, list[i >>> 0]);
+  },
+  toBytes(out, list) {
+    "use sparse";
+    "use rare";
+    for (let i = 0; i < out.length; i++) if ($present(list, i)) out[i] = +$at(list, i);
     return out;
   },
   /** For one that is too long for `out`, unless `f` throws or shortens it. */
@@ -1413,11 +1431,21 @@ implement(Array.prototype, {
   },
   toSpliced(start, count, ...items) {
     const [first, wanted] = [indexOf(start), indexOf(count)];
-    if ($isSparse(this)) SPARSE.limit(this);
+    const out = [];
+    if ($isSparse(this))
+      return (
+        SPARSE.spliced(
+          out,
+          this,
+          unclamped(start, first),
+          arguments.length === 1 ? Infinity : unclamped(count, wanted),
+          items,
+        ),
+        out
+      );
     const { length } = this;
     const from = relative(first, length, 0);
     const end = arguments.length === 1 ? length : $min(from + $max(wanted, 0), length);
-    const out = [];
     $reserve(out, from + items.length + $max(length - end, 0));
     appendItems(out, this, 0, from);
     for (let i = 0; i < items.length; i++) $push(out, $at(items, i));

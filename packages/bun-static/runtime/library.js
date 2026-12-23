@@ -965,6 +965,7 @@ const HOST = {
       if (typeof source === "string") return bufferOfText(source, rest[0]);
       if (!$is(source, "object")) return refuse("Buffer", "from", source);
       const items = !$is(source, "indexed") && source.type === "Buffer" ? source.data : source;
+      if ($isSparse(items)) return SPARSE.toBytes(Buffer.alloc(SPARSE.length(items)), items);
       let length;
       if ($is(items, "array")) length = __open ? lengthOfList(items) : items.length;
       else if (items === source && typeof source !== "function") length = items.length;

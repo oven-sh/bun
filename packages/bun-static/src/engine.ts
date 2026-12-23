@@ -631,6 +631,7 @@ export function caveats({ open, text, isSigned, forEngine }: Snapshot): string[]
       "a worker whose file the build cannot name is not in the executable",
     text.own.has(/\bdelete _*require\.cache\[(?!key\], __strangers)/) &&
       "deleting from require.cache does not make a compiled module run again",
+    text.has(/\bcreateTracing\d*\(/) && "a trace lacks the events of files, sockets, the console and threads",
     isSigned && !forEngine.length && IGNORED_RULES,
   ].filter(text => typeof text === "string");
 }

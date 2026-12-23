@@ -33,11 +33,11 @@
 extern "C" bool mi_on_thread_idle_start() noexcept;
 extern "C" void mi_on_thread_idle_end() noexcept;
 extern "C" void Bun__StaticCodec__freeSpare();
-extern "C" bool Bun__StaticTier__hasSystem();
 extern "C" void Bun__StaticTier__holdLoop(bool);
 extern "C" bool Bun__StaticTier__isHeld(us_listen_socket_t*, uint8_t kind, void* owner);
 extern "C" void Bun__StaticTier__queueImmediates(bool endsTurn);
 extern "C" void Bun__StaticTier__runJobs();
+extern "C" void Bun__StaticTier__noteEnding(bool hasFailed, bool hasPrintedError, bool hasDrained, bool isCommonJS);
 extern "C" void Bun__EventLoop__enter(Zig::GlobalObject*);
 extern "C" void Bun__EventLoop__exit(Zig::GlobalObject*);
 extern "C" bool Bun__hasJobsForCheckpoint(Zig::GlobalObject*);
@@ -777,6 +777,8 @@ enum class Turn {
     Immediates,
     MoreImmediates,
     Mail = 8,
+    RejectionsOfTasks,
+    Rejections,
 };
 // Added to one of those.
 constexpr int IsIdle = 4;
@@ -799,7 +801,7 @@ void finishJobs()
     Bun__isNextTickQueueNew() ? Bun__ageNextTickQueue() : realm->vm().drainMicrotasks();
 }
 
-bool isCalledByLoop;
+bool isCalledByLoop, isInTurn;
 static unsigned pauses;
 static bool resumesLater;
 
@@ -837,6 +839,7 @@ static void runTurn(JSC::EncodedJSValue f, JSC::EncodedJSValue a, JSC::EncodedJS
 {
     // A job may run the loop, and a turn in there must not resume the one around it.
     SetForScope scope(pauses, 0u);
+    SetForScope turn(isInTurn, true);
     JSC::JSValue context = realm->m_asyncContextData->getInternalField(0);
     Bun__EventLoop__enter(realm);
     call(f, a, b);
@@ -846,8 +849,93 @@ static void runTurn(JSC::EncodedJSValue f, JSC::EncodedJSValue a, JSC::EncodedJS
 
 static void give(Turn turn, double detail = 0) { runTurn(callback, encode(static_cast<int>(turn) + (isIdle() ? IsIdle : 0)), encode(detail)); }
 
+// The program does at once much that Bun does on another thread. The tasks with those results wait for the next immediates.
+static thread_local unsigned newTasks;
+// Since the last poll.
+static thread_local bool hasRunTasks;
+static JSC::EncodedJSValue taskCallback;
+
+static void addTasks(unsigned count)
+{
+    if (!std::exchange(newTasks, newTasks + count))
+        Bun__StaticTier__holdLoop(true);
+}
+static void runTask(WebCore::ScriptExecutionContext&)
+{
+    hasRunTasks = true;
+    Bun__EventLoop__runCallback2(realm, taskCallback, JSC::encodedJSUndefined(), encode(0), encode(0));
+}
+static void postTasks()
+{
+    for (; newTasks; newTasks--)
+        realm->scriptExecutionContext()->postTask(runTask);
+    Bun__StaticTier__holdLoop(false);
+}
+void addTask(JSC::JSGlobalObject* global, JSC::JSValue f, bool isDue)
+{
+    if (!std::exchange(taskCallback, JSC::JSValue::encode(f)))
+        JSC::gcProtect(f), realm = defaultGlobalObject(global);
+    addTasks(1);
+    if (isDue)
+        postTasks();
+}
+extern "C" bool Bun__StaticTier__hasNewTasks() { return newTasks; }
+// Returns whether they may come before the poll.
+extern "C" bool Bun__StaticTier__postTasks()
+{
+    postTasks();
+    return !hasRunTasks && !realm->hasRejectedPromisesToReport();
+}
+extern "C" void Bun__StaticTier__afterPoll()
+{
+    hasRunTasks = false;
+    if (newTasks) [[unlikely]]
+        postTasks();
+}
+// As awaitsReport in runtime/open/system.js. A task gives the loop another turn.
+extern "C" void Bun__StaticTier__awaitReport(Zig::GlobalObject* global)
+{
+    if (global->hasRejectedPromisesToReport())
+        global->scriptExecutionContext()->postTask([](WebCore::ScriptExecutionContext&) {});
+}
+
+// The others have to wait for the tasks behind this one.
+static void reportRejectionsOfTasks(WebCore::ScriptExecutionContext&)
+{
+    size_t others = realm->holdRejectedPromises();
+    give(Turn::RejectionsOfTasks);
+    realm->handleRejectedPromises();
+    realm->releaseRejectedPromises(others);
+}
+// Those of the listeners of "unhandledRejection" do not wait for any job.
+extern "C" void Bun__StaticTier__takeRejections(Zig::GlobalObject* global)
+{
+    if (!isHere || global != realm || global->vm().hasTerminationRequest())
+        return;
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(global->vm());
+    JSC::JSValue f = JSC::JSValue::decode(callback);
+    JSC::MarkedArgumentBuffer args;
+    args.append(JSC::jsNumber(static_cast<int>(Turn::Rejections)));
+    args.append(JSC::jsNumber(0));
+    JSC::call(global, f, JSC::getCallData(f), JSC::jsUndefined(), args);
+    // If the stack is full, they wait for the next checkpoint.
+    (void)scope.tryClearException();
+}
+RestOfTurn restOfTurn;
+static NEVER_INLINE void takeRareNews(unsigned news)
+{
+    Bun__StaticTier__noteEnding(news & HasFailed, news & HasPrintedError, news & HasDrained, news & IsCommonJS);
+    if (news & HasRejectionsOfTasks)
+        realm->scriptExecutionContext()->postTask(reportRejectionsOfTasks);
+    // The rest of the batch must not be empty.
+    if (news & IsAmongTasks)
+        realm->scriptExecutionContext()->postTask([](WebCore::ScriptExecutionContext&) {});
+}
+
 void wakeAt(double due, unsigned news)
 {
+    if (news >= HasFailed) [[unlikely]]
+        takeRareNews(news);
     firstDue = due, hasSources = news & ExpectsEvents, hasDueImmediates = news & HasDueImmediates, hasAskedToCollect = news & HasAskedToCollect;
     if (news & IsAmongJobs)
         isAmongJobs = true;
@@ -916,17 +1004,19 @@ extern "C" bool Bun__StaticTier__watches(int fd)
 }
 // If the program does get to run, it names the next one.
 extern "C" void Bun__StaticTier__fireTimeouts(uint64_t spare) { firstDue = INFINITY, give(Turn::Timeouts, spare / 1e6); }
-// The entry is evaluated in a microtask, and goes on with the turn in which the program has started the engine.
-extern "C" void Bun__StaticTier__runEntry(Zig::GlobalObject* global)
+// The entry is evaluated in a microtask, and goes on with the turn in which the program has started the engine. Returns what is left of that.
+extern "C" RestOfTurn Bun__StaticTier__runEntry(Zig::GlobalObject* global)
 {
-    if (!Bun__StaticTier__hasSystem() || !isMainThread() || isHere)
-        return;
+    if (isHere || restOfTurn.steps)
+        return {};
+    SetForScope turn(isInTurn, true);
     Bun__EventLoop__enter(global);
     isCalledByLoop = true;
     Bun__StaticTier__runJobs();
     isCalledByLoop = false;
     finishTurn(JSC::jsUndefined());
     Bun__EventLoop__exit(global);
+    return restOfTurn;
 }
 // Returns whether the function is that of the timers that the program has given to the engine, and has been called.
 extern "C" bool Bun__StaticTier__runTimer(JSC::EncodedJSValue f, JSC::EncodedJSValue id, JSC::EncodedJSValue repeats)
@@ -934,10 +1024,10 @@ extern "C" bool Bun__StaticTier__runTimer(JSC::EncodedJSValue f, JSC::EncodedJSV
     return isHere && f == timerCallback && !realm->vm().entryScope && (runTurn(f, id, repeats), true);
 }
 // Returns whether there are more.
-extern "C" bool Bun__StaticTier__runImmediates(bool isFirst, bool isAlive)
+extern "C" bool Bun__StaticTier__runImmediates(bool isFirst, bool isAlive, bool hasUncaughtError)
 {
     hasDueImmediates = false;
-    give(isFirst ? Turn::Immediates : Turn::MoreImmediates, isAlive);
+    give(isFirst ? Turn::Immediates : Turn::MoreImmediates, hasUncaughtError ? -1 : isAlive);
     return hasDueImmediates;
 }
 

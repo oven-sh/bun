@@ -304,13 +304,20 @@ const [{ get: MAP_GET, set: MAP_SET, forEach: MAP_WALK }, { forEach: SET_WALK }]
   FIRST_METHODS.Set,
 ];
 const hasSlotsOfBuiltin = x =>
-  $hasOwn(x, "$$keys") ||
-  $hasOwn(x, "$$values") ||
-  $hasOwn(x, "$$error") ||
-  $hasOwn(x, "$$pattern") ||
-  $hasOwn(x, "$$bytes") ||
-  $hasOwn(x, "$$primitive") ||
-  $hasOwn(x, "$$time");
+  $c_dyn_has_slots(objectOnly(x)) &&
+  ($hasOwn(x, "$$keys") ||
+    $hasOwn(x, "$$values") ||
+    $hasOwn(x, "$$error") ||
+    $hasOwn(x, "$$pattern") ||
+    $hasOwn(x, "$$bytes") ||
+    $hasOwn(x, "$$view") ||
+    $hasOwn(x, "$$primitive") ||
+    $hasOwn(x, "$$time") ||
+    $hasOwn(x, "$$handled") ||
+    $hasOwn(x, "$$step") ||
+    $hasOwn(x, "$$isCopied") ||
+    $hasOwn(x, "$$timerState") ||
+    kindOf(x) !== "Object");
 /** Undefined unless it is an array or a literal that the runtime can copy. */
 const clonePlainly = (x, copies, depth) => {};
 /** The objects that the latest clone has met. */
@@ -338,7 +345,7 @@ function cloneOf(x, copies, depth) {
     (base === Map.prototype || base === Set.prototype) &&
     $prototypeOf(x) === base &&
     (isMap(x) || isSet(x)) &&
-    $c_dyn_first_key(x) === undefined;
+    $c_dyn_is_bare(x);
   const isRecord =
     $is(x, "array") || (!$is(x, "indexed") && (!base || base === Object.prototype) && !hasSlotsOfBuiltin(x));
   if (!isCollection && !isRecord && !$hasOwn(x, "$$time")) return cloneLeaf(x, copies);

@@ -7,6 +7,7 @@ function $isCString(x) {
 }
 function $startProcess() {
   $prelude.hooks.uncaught = (...args) => require("./process").uncaught(...args);
+  $prelude.hooks.rejected = (...args) => require("./process").rejected(...args);
   $prelude.hooks.isQuiet = () => $sys.startupOptions().includes("--no-warnings");
   if ($sys.startupVariable("NODE_CHANNEL_FD") !== undefined) require("./process").openChannel();
 }

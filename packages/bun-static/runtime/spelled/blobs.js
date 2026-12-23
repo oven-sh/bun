@@ -85,7 +85,8 @@ const reader = (convert, convertText) =>
         ? readOnThread(promise, textOnly(file), convertText ? "text" : "buffer", take, inEngine)
         : inEngine();
     const finish = () => {
-      if (file === 0 && (engineLeads || timeouts.length + immediates.length > 0)) return void inEngine();
+      if (file === 0 && (engineLeads || timeouts.length + immediates.length + waitingTasks.length > 0))
+        return void inEngine();
       try {
         fulfill(
           promise,
@@ -96,7 +97,7 @@ const reader = (convert, convertText) =>
         rejectPromise(promise, error);
       }
     };
-    return (newTimer(finish, -1, false), promise);
+    return (soon(finish), promise);
   };
 const textOf = bytes =>
   textOnly(

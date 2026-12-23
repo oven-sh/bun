@@ -299,12 +299,30 @@ enum News : unsigned {
     IsDraining = 128,
     // The program has returned in the middle of its turn, and goes on when the engine has run the ticks and the jobs.
     Pauses = 256,
+    // These four are the arguments of Bun__StaticTier__noteEnding.
+    HasFailed = 512,
+    HasPrintedError = 1024,
+    HasDrained = 2048,
+    IsCommonJS = 4096,
+    // The program needs a turn to report them in.
+    HasRejectionsOfTasks = 8192,
+    // The program has started the engine in a batch of tasks.
+    IsAmongTasks = 16384,
 };
+// StaticTurn in src/jsc/event_loop.rs.
+extern struct RestOfTurn {
+    uint8_t steps, refills;
+    uint32_t immediates;
+} restOfTurn;
+// Whether the engine runs a turn of the program, or the jobs behind one.
+extern bool isInTurn;
 // Whether the outermost request comes straight from the engine's loop. Only that one may pause.
 extern bool isCalledByLoop;
 // Whether the engine runs the ticks and the jobs of such a pause.
 bool isPaused();
 void wakeAt(double due, unsigned news);
+// For a program without the system library. The function runs its first task. "isDue" is for all so far.
+void addTask(JSC::JSGlobalObject*, JSC::JSValue runTask, bool isDue);
 void finishJobs();
 // The program runs ticks, or jobs that have followed one.
 bool isDraining();

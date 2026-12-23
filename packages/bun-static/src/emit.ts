@@ -2519,6 +2519,8 @@ export class Emitter {
     define("run", [], [
       [...snapshot.unset].map(name => native("assume_unset", image.address(name))),
       main,
+      // The frames of the loop last, and may have slots that nothing writes.
+      native("scrub_stack"),
       this.#invoke(roots.drainJobs, [])[0],
     ]);
     procedures.push(...this.#loops.values());

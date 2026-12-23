@@ -21,9 +21,9 @@ for (const [name, [takes, run]] of Object.entries(FILE_FUNCTIONS)) {
       return void fallBack(call, undefined, path, ...rest);
     try {
       const result = run(path, first, second);
-      newTimer(() => void (result === null ? callback(null) : callback(null, result)), -1, false);
+      soon(() => void (result === null ? callback(null) : callback(null, result)));
     } catch (error) {
-      newTimer(() => void callback(error), -1, false);
+      soon(() => void callback(error));
     }
   });
 }

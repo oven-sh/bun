@@ -309,7 +309,7 @@ class Handle {
         (connection.finalizeOrphans(this.callBack), connection.closeIfDrained());
       } catch (error) {
         // It has nothing to do with this call.
-        $prelude.reportAndGoOn(error);
+        $prelude.report(error);
       }
     return connection;
   }
@@ -351,7 +351,7 @@ class Handle {
       hook?.call(database, database, ...valuesOf(CURRENT_CALL, this.hasExactRowids ? WITH_BIGINTS : 0));
     } catch (error) {
       // SQLite goes on with the statement.
-      $prelude.reportAndGoOn(error);
+      $prelude.report(error);
     }
   }
 }

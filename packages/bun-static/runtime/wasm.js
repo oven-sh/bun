@@ -107,7 +107,7 @@ class Instance {
 }
 for (const C of [Memory, Global, Module, Instance])
   Object.defineProperty(C.prototype, Symbol.toStringTag, { value: `WebAssembly.${C.name}`, configurable: true });
-const inLaterTurn = make => new Promise(resolve => void setImmediate(resolve)).then(make);
+const inLaterTurn = make => afterTask().then(make);
 function compile(bytes, ...rest) {
   if (positionOf(bytes) < 0) return forward(compile, undefined, bytes, ...rest);
   const module = new Module(bytes);

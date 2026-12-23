@@ -55,9 +55,4 @@ $provide("node:events.getEventListeners", function getEventListeners(emitter, ty
   return $prelude.listenersOf(emitter, type) ?? $prelude.original("node:events.getEventListeners")(emitter, type);
 });
 
-module.exports = {
-  DOMException,
-  cloneOfException,
-  thrownException,
-  timers: { setTimeout, setInterval, setImmediate, clearTimeout, clearInterval, clearImmediate },
-};
+module.exports = { DOMException, cloneOfException, thrownException };

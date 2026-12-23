@@ -73,7 +73,7 @@ addMembers("process", {
   exit(code) {
     if (($runtimeOnly(), engineLeads || hasOwnExit())) forward(process.exit, process, code);
     else if (__mixed && code != null && !Number.isInteger(code)) ask("this exit code", code);
-    if (!__open || !engineLeads) $c_sys_exit((code ?? exitCode) | 0);
+    if (!__open || !engineLeads) $c_sys_exit((code ?? exitCode ?? +hasFailed) | 0);
   },
   getBuiltinModule: function getBuiltinModule(name) {
     return (
@@ -104,8 +104,8 @@ HOST.Bun = {
   },
   nanoseconds,
   sleep: function sleep(delay) {
-    return delay >= 1 && delay < 2 ** 31 && typeof delay === "number"
-      ? later(Math.ceil(delay))
+    return typeof delay === "number" && delay >= (__inParts ? 0 : 1) && delay < 2 ** 31
+      ? later(delay | 0)
       : fallBack(sleep, undefined, delay);
   },
 };

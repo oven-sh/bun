@@ -353,7 +353,7 @@ class Exchange {
     } catch (error) {
       return void this.fail(error);
     }
-    signal?.addEventListener("abort", this.abort, { $kResistStopPropagation: true });
+    signal?.addEventListener("abort", this.abort, { $kFollows: true });
     const compresses = compression.encoding && this.content?.length && !fields.has("content-encoding");
     const staysText =
       compresses && isZlib(compression.encoding) && compression.level && this.content.length > MAX_INLINE_COMPRESSION;
@@ -553,7 +553,7 @@ class Exchange {
     if (needsTrace && !this.trace) {
       const { signal, abort, outcomes } = (this.trace = new Trace(this));
       signal?.removeEventListener("abort", this.abort);
-      signal?.addEventListener("abort", (this.abort = abort), { $kResistStopPropagation: true });
+      signal?.addEventListener("abort", (this.abort = abort), { $kFollows: true });
       source.onLock = () => ((outcomes[1] = source.lock.closed), link.dozer && this.link && this.wake());
     }
     [link.user, link.missed, this.token] = [undefined, [], $prelude.whenUnused(this.trace?.close ?? closerOf(link))];

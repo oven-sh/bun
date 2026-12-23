@@ -13,11 +13,13 @@ const seen = new Set();
 /** What has been registered. Nothing tells when a target goes, so they are looked at whenever their number has doubled. */
 const entries = new Set();
 let [limit, isScheduled] = [16, false];
+/** True only once. */
+const hasGone = entry => !!entry.cell && !targetIn(entry.cell) && ((entry.cell = undefined), true);
 function tidy() {
   (seen.clear(), (isScheduled = false));
   if (entries.size < limit) return;
   let gone = 0;
-  for (const entry of entries) if (!targetIn(entry.cell)) (gone++, $prelude.soon(finalize, entry));
+  for (const entry of entries) if (hasGone(entry)) (gone++, $prelude.soon(finalize, entry));
   // The collector took their entries for live, and would let twice as many pile up each time.
   if (gone > 10000) $prelude.soon($prelude.collect);
   limit = 2 * entries.size + 16;
@@ -40,7 +42,7 @@ function keep(target) {
 }
 /** For a program that neither rests nor registers more. A timer would keep a top level waiting. */
 let nextLook = 0;
-const { eachTurn } = $prelude.hooks;
+const { eachTurn, afterDemandedCollection } = $prelude.hooks;
 $prelude.hooks.eachTurn = now => {
   eachTurn?.(now);
   if (now < nextLook) return;
@@ -48,8 +50,9 @@ $prelude.hooks.eachTurn = now => {
   nextLook = now + 1000 + entries.size / 20;
 };
 function look() {
-  for (const entry of entries) if (!targetIn(entry.cell)) (limit++, $prelude.soon(finalize, entry));
+  for (const entry of entries) if (hasGone(entry)) (limit++, $prelude.post(finalize, entry));
 }
+$prelude.hooks.afterDemandedCollection = () => (afterDemandedCollection?.(), look());
 $prelude.hooks.beforeCollection = () => (seen.clear(), (limit = 0), $prelude.soon(tidy));
 
 class WeakRef {

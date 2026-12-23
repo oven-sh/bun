@@ -36,7 +36,7 @@ class Handle {
     // The next step need not copy them again.
     if (this.buffer === input) this.buffer = bytes;
     const result = codecs.step(this.#token.id, flush, bytes, ...rest);
-    setImmediate(() => this.#record(result) && this.#callback());
+    codecs.soon(() => void (this.#record(result) && this.#callback()));
   }
   writeAllSync(input, most) {
     const output = codecs.whole(this.#token.id, input, most);

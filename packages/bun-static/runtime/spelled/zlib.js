@@ -44,7 +44,7 @@ function converted(mode, data, options = {}) {
     HOST[`node:zlib.${name}`] = takesCallback(function convert(data, ...rest) {
       const [options, callback] = typeof rest[0] === "function" ? [undefined, rest[0]] : rest;
       const output = ($runtimeOnly(), typeof callback === "function" && !engineLeads && converted(mode, data, options));
-      output ? newTimer(() => void callback(null, output), -1, false) : fallBack(convert, undefined, data, ...rest);
+      output ? soon(() => void callback(null, output)) : fallBack(convert, undefined, data, ...rest);
     });
   });
 HOST["node:zlib.crc32"] = function crc32(data, start = 0) {

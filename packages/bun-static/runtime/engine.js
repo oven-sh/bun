@@ -1006,6 +1006,113 @@ function bridge(roots, units, open) {
     const copy = renewed(o && o === environment ? currentVariables() : o);
     return ((lastTurn = binding.turns()), copy);
   }
+  /** How many getters the readers below have run. */
+  let getterCalls = 0;
+  /**
+   * For Bun's serializer, which has just asked for the likeness: a function that returns the next keys and values, if to clone one may run code.
+   * That may change the rest. The count, which the function takes too, grows whenever the serializer may have run any.
+   * Null for an error, if to clone it runs none.
+   */
+  function readerOf(o, count) {
+    const shell = handlerOf(o)?.shell;
+    if (shell?.kind === "Error") return isInertError(shell.copy) ? null : undefined;
+    if (!shell || !(shell.kind === "Object" || shell.kind === "Array" || (open && isCollection(shell)))) return;
+    if (shell.searchedIn !== shell.epoch) [shell.searchedIn, shell.isFlat] = [shell.epoch, isFlat(shell)];
+    if (shell.isFlat) return;
+    const members = membersToClone(o, shell, () => count + getterCalls);
+    return latest => ((count = latest), members.next().value);
+  }
+  const isInertError = error =>
+    ["name", "message", "stack"].every(key => {
+      let d;
+      for (let o = error; o && !d; o = Reflect.getPrototypeOf(o))
+        if (isProxy(o)) return false;
+        else d = Reflect.getOwnPropertyDescriptor(o, key);
+      return !d || (!d.get && Object(d.value) !== d.value);
+    });
+  const isCollection = ({ kind }) => kind === "Map" || kind === "Set";
+  function isFlat({ copy, kind, isWhole }) {
+    const isLeaf = x => typeof x !== "object" || !x;
+    if (isWhole && kind === "Array") return [].every.call(copy, isLeaf);
+    // Nothing of an object is read after its last member.
+    if (isWhole) return Object.values(copy).every((x, n, all) => n === all.length - 1 || isLeaf(x));
+    let areLeaves = true;
+    const look = (value, key) => (areLeaves &&= isLeaf(key) && isLeaf(value));
+    if (isCollection({ kind })) (kind === "Map" ? Map : Set).prototype.forEach.call(copy, look);
+    return areLeaves && Object.values(Object.getOwnPropertyDescriptors(copy)).every(d => !d.get && isLeaf(d.value));
+  }
+  /** The serializer writes an element from here on by its name. */
+  const FIRST_NAMED_INDEX = 2 ** 32 - 3;
+  /** The key of an element is a number, and the parts of an entry have none. Only the last value of a run is an object. */
+  function* membersToClone(o, { copy, kind, isWhole }, version) {
+    let run = [];
+    /** Returns whether the run is over. */
+    const add = (key, value) => run.push(key, value) >= 512 || typeof value === "object" || typeof value === "function";
+    const take = (full = run) => ((run = []), full);
+    const read = d => (d.get ? (getterCalls++, Reflect.apply(d.get, o, [])) : d.value);
+    let [source, seenIn, reads] = [copy, version(), 0];
+    /** After code has run, the object itself is asked, until a new copy of so many members pays. */
+    function update(count) {
+      if (seenIn !== version()) [source, isWhole, seenIn, reads] = [o, false, version(), 0];
+      const whole = source === o && reads++ === count >>> 5 && copyAtOnce(o);
+      if (whole) [source, isWhole] = [whole[0], true];
+    }
+    if (kind === "Map" || kind === "Set") {
+      const [C, method] = kind === "Map" ? [Map, "entries"] : [Set, "values"];
+      // It has to be in its place before any code runs.
+      const cursor = request(Op.METHOD, o, method);
+      for (let items = C.prototype[method].call(copy), behind = 0, step; !(step = items.next()).done;) {
+        const item = step.value;
+        behind++;
+        for (const part of C === Map ? [item[0], item[1]] : [item]) {
+          if (!add(undefined, part)) continue;
+          if (behind && items !== cursor) (request(Op.SKIP, cursor, 0, behind), (behind = 0));
+          yield take();
+        }
+        if (seenIn !== version()) items = cursor;
+      }
+    } else if (kind === "Array") {
+      const { length } = copy;
+      for (let n = 0, indices = [], at = 0, listedIn; n < length; n++) {
+        if ((update(length), isWhole)) {
+          if (n >= source.length) break;
+          if (add(n, source[n])) yield take();
+          continue;
+        }
+        const d = Reflect.getOwnPropertyDescriptor(source, n);
+        if (d) {
+          if (d.get && run.length) yield take();
+          if (add(n < FIRST_NAMED_INDEX ? n : `${n}`, read(d))) yield take();
+          continue;
+        }
+        if (listedIn !== seenIn) {
+          // To list the elements is in vain if code runs soon.
+          const end = Math.min(n + 32 * indices.length, length);
+          if (open && ((n = request(Op.SKIP, o, n, end)) < end || n === length)) {
+            n--;
+            continue;
+          }
+          [indices, at, listedIn] = [Object.getOwnPropertyNames(source), 0, seenIn];
+          indices.length = indices.indexOf("length");
+        }
+        while (at < indices.length && indices[at] < n) at++;
+        n = (at < indices.length ? indices[at] : length) - 1;
+      }
+    }
+    ((reads = 0), update(0));
+    const keys = isWhole && kind === "Array" ? [] : Object.keys(source);
+    for (const key of keys) {
+      if (kind === "Array" && `${key >>> 0}` === key && key !== "4294967295") continue;
+      if ((update(keys.length), isWhole)) {
+        if (Object.hasOwn(source, key) && add(key, source[key])) yield take();
+        continue;
+      }
+      const d = Reflect.getOwnPropertyDescriptor(source, key);
+      if (d?.get && run.length) yield take();
+      if (d && add(key, read(d))) yield take();
+    }
+    if (run.length) return run;
+  }
   /** For Bun's native code, which tells a missing option from an undefined one, and takes none from Object.prototype. */
   function optionOf(o, key, receiver) {
     const found = open ? request(Op.LOOKUP, o, key, receiver) : INHERITED;
@@ -1335,10 +1442,11 @@ function bridge(roots, units, open) {
     same: (id, path) => hostAt(id) === builtin(path),
   };
   /** Those that run the static ones with the same ids. */
-  const timers = new Map();
+  const [timers, rejections] = [new Map(), new Map()];
   let timerLimit = 64;
   const { setTimeout, setInterval, setImmediate } = globalThis;
   const runTimer = (id, repeats) => (repeats || timers.delete(id), request(Op.TIMER, id));
+  const runTask = () => request(Op.TIMER, 0);
   const isPlainView = o =>
     (o.constructor === Uint8Array || o.constructor === Buffer) && ArrayBuffer.isView(o) && o.length > 64;
   /** An error of Bun's asynchronous calls gets its stack from the functions that await it, and these are static. */
@@ -1457,9 +1565,12 @@ function bridge(roots, units, open) {
       // The writes of one turn have one error, and the engine may make the next.
       stream.once(require("node:events").errorMonitor, () => clearImmediate(report));
     },
+    addTask: isDue => binding.addTask(runTask, isDue),
     startTimer(id, delay, repeats, isHeld) {
       const timer =
         delay < 0 ? setImmediate(runTimer, id) : (repeats ? setInterval : setTimeout)(runTimer, delay, id, repeats);
+      // It is due already.
+      if (delay === 0) timer._idleStart--;
       timers.set(id, isHeld ? timer : timer.unref());
       if (timers.size < timerLimit) return;
       // The engine's code may have cleared some.
@@ -1480,8 +1591,14 @@ function bridge(roots, units, open) {
       if (hides) delete process.noDeprecation;
       return ((process.emitWarning = emitWarning), isFirst);
     },
-    fakeTimer: name =>
-      !isWrapper(globalThis.setTimeout) && globalThis.setTimeout.clock ? globalThis[name] : undefined,
+    adoptEvent: binding.adoptEvent,
+    finishDispatch: binding.finishDispatch,
+    addAbortAlgorithm: binding.addAbortAlgorithm,
+    removeAbortAlgorithm: binding.removeAbortAlgorithm,
+    fakeTimer(name, mayBeTraced) {
+      const start = globalThis.setTimeout;
+      if (!isWrapper(start) && (start.clock || (mayBeTraced && start !== setTimeout))) return globalThis[name];
+    },
     changeTimer: (id, method) => void timers.get(id)?.[method](),
     stopTimer: id => void (timers.get(id)?.[Symbol.dispose](), timers.delete(id)),
     /** Whether it is referenced, unless the engine's code has cleared it. */
@@ -1528,17 +1645,16 @@ function bridge(roots, units, open) {
       const stack = Error.isError(error) && (ownValue(error, "stack") ?? "");
       if (typeof stack === "string" && !stack.includes("\n")) withFrames(error, frames);
     },
-    reject: reason => void Promise.reject(reason),
-    handle: promise => void (isPromise(promise) && binding.handle(promise, () => {})),
+    reject: (reason, number) => void rejections.set(number, Promise.reject(reason)),
+    handle(x) {
+      const promise = rejections.get(x) ?? x;
+      if (isPromise(promise)) (rejections.delete(x), binding.handle(promise, () => {}));
+    },
     originOf: binding.originOf,
     callThen: binding.callThen,
     /** A plain promise for one of another realm or class. */
     plainPromise: x =>
       isPromise(x) ? new Promise((...both) => Reflect.apply(Promise.prototype.then, x, both)) : undefined,
-    raise: error =>
-      queueMicrotask(() => {
-        throw error;
-      }),
     keys: Object.keys,
     enumerate(o) {
       const keys = [];
@@ -1613,9 +1729,17 @@ function bridge(roots, units, open) {
       while (frame && frame.storage !== STORAGE) frame = frame.prev;
       return frame;
     }
+    /** The copies of static lists of disabled storages. Neither ever changes. */
+    const masks = new WeakMap();
     /** As "enterWith" would make it from the other one. */
-    function frameFor(context, other) {
-      const frame = { __proto__: null, storage: STORAGE, value: context, prev: other, masked: other?.masked };
+    function frameFor(context, other, masked) {
+      const frame = {
+        __proto__: null,
+        storage: STORAGE,
+        value: context,
+        prev: other,
+        masked: masked && masks.getOrInsertComputed(masked, list => Array.from(list)),
+      };
       for (let last = frame, own; (own = ownFrameIn(last.prev)); last.prev = own.prev)
         for (; last.prev !== own; last = last.prev) last.prev = { __proto__: null, ...last.prev };
       return frame;
@@ -1704,8 +1828,6 @@ function bridge(roots, units, open) {
           runTimer,
           polls,
         ),
-      /** It is replaced if the entry waits for this. */
-      endTopLevel() {},
       /** Unlike that of bun:jsc, this runs the ticks first. */
       finishTurn(isAmongJobs) {
         if (isAmongJobs) binding.finishJobs();
@@ -1718,7 +1840,8 @@ function bridge(roots, units, open) {
       isInGraph: () => !!Bun.ModuleGraph.current,
       trackContexts: binding.trackContexts,
       /** Makes each "run" in progress look at the frames again, as any "disable" does. */
-      countMask() {
+      countMask(frame, masked) {
+        if (frame) masks.set(masked, (frame.masked = [...(frame.masked ?? []), masked[masked.length - 1]]));
         const storage = new (getBuiltinModule("async_hooks").AsyncLocalStorage)();
         storage.constructor.snapshot()(() => (storage.enterWith(), storage.disable()));
       },
@@ -1958,7 +2081,7 @@ function bridge(roots, units, open) {
   const runJob = () => void (earlyJobs = earlyJobs ? earlyJobs - 1 : request(Op.JOB) + earlyJobs);
   const runTick = () => void (request(Op.TICK, binding.isLastTick()) && binding.finishJobs());
   let checksRejections = false;
-  const reportRejections = () => ((checksRejections = false), request(Op.REJECTIONS));
+  const reportRejections = () => ((checksRejections = false), request(Op.REJECTIONS, binding.isInTurn()));
   function owe(jobs, ticks, hasRejections) {
     while (jobs--) enqueue(runJob);
     while (ticks--) (nextTick(runTick), hasTicked && binding.markTick());
@@ -1973,10 +2096,15 @@ function bridge(roots, units, open) {
   if (!isTracing) [traps.apply, traps.applySlowly] = [binding.apply, traps.apply];
   // prettier-ignore
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow, pace,
-    likenessOf, optionOf, isOrdinary, reclaim, giveBack, update, expectRealms, identify, traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
+    likenessOf, readerOf, optionOf, isOrdinary, reclaim, giveBack, update, expectRealms, identify, traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
     SERIALIZERS, open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
   if (open) binding.watchSources(copyIds, originals, times, decorations);
   if (open && units.length) binding.expectCode(false);
+  /** What the entry awaits. */
+  let topLevel;
+  OPERATIONS.endTopLevel = () => topLevel?.resolve();
+  OPERATIONS.failTopLevel = error => (topLevel ??= Promise.withResolvers()).reject(error);
   const isWaiting = binding.run();
-  if (isWaiting) return new Promise(resolve => (OPERATIONS.endTopLevel = resolve));
+  if (isWaiting) topLevel ??= Promise.withResolvers();
+  return topLevel?.promise;
 }

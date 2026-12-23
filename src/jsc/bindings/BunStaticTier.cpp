@@ -13,6 +13,7 @@
 #include "ErrorCode.h"
 #include "ErrorStackTrace.h"
 #include "GeneratedDOMURL.h"
+#include "GeneratedEventTarget.h"
 #include "JS2Native.h"
 #include "JSNextTickQueue.h"
 #include "NodeAsyncHooks.h"
@@ -187,6 +188,7 @@ extern "C" void openDevNullIfStdioIsClosed(int fd);
 static thread_local bool awaitsEngine;
 // Only the thread that has the bridge has this.
 static thread_local JSC::JSValue (*likenessOf)(JSC::JSObject*);
+static thread_local JSC::JSValue (*readerOf)(JSC::JSObject*, uint32_t);
 static JSC::JSValue (*optionOf)(JSC::JSObject*, JSC::JSValue, JSC::JSValue);
 static bool (*isOrdinary)(JSC::JSObject*);
 // Only an open program has this.
@@ -451,6 +453,11 @@ extern "C" JSC::JSObject* Bun__StaticTier__takeExchange(JSC::JSGlobalObject* glo
     return OF_RUNTIME(new_binding)(globalObject);
 }
 
+extern "C" JSC::EncodedJSValue Bun__StaticTier__readerOf(JSC::EncodedJSValue wrapper, uint32_t epoch)
+{
+    return JSC::JSValue::encode(readerOf(JSC::asObject(JSC::JSValue::decode(wrapper)), epoch));
+}
+
 extern "C" JSC::EncodedJSValue Bun__StaticTier__likenessOf(JSC::JSGlobalObject*, JSC::EncodedJSValue value)
 {
     return likenessOf ? JSC::JSValue::encode(likenessOf(JSC::asObject(JSC::JSValue::decode(value)))) : value;
@@ -487,11 +494,6 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__lastingWasmBuffer(JSC::ArrayBuff
 extern "C" bool Bun__StaticTier__isRunning()
 {
     return arguments;
-}
-
-extern "C" bool Bun__StaticTier__hasSystem()
-{
-    return arguments && program.has_system;
 }
 
 extern "C" bool Bun__StaticTier__hasFrames()
@@ -721,6 +723,7 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__likenessOf(JSC::JSGlobalObject*,
 extern "C" JSC::EncodedJSValue Bun__StaticTier__optionOf(JSC::JSObject*, JSC::EncodedJSValue, JSC::EncodedJSValue) { return {}; }
 extern "C" JSC::EncodedJSValue Bun__StaticTier__ownOrPrototype(JSC::JSGlobalObject*, JSC::JSObject*, const JSC::PropertyName&) { return 0; }
 extern "C" bool Bun__StaticTier__isOrdinary(JSC::JSObject*) { return true; }
+extern "C" JSC::EncodedJSValue Bun__StaticTier__readerOf(JSC::EncodedJSValue, uint32_t) { return JSC::encodedJSUndefined(); }
 extern "C" bool Bun__StaticTier__hasLikeness(JSC::EncodedJSValue) { return false; }
 extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue) { return false; }
 extern "C" void Bun__StaticTier__expectRealms(bool) {}
@@ -734,9 +737,14 @@ extern "C" bool Bun__StaticTier__hasWorkLeft() { return false; }
 extern "C" bool Bun__StaticTier__hasPoll() { return false; }
 extern "C" bool Bun__StaticTier__watches(int) { return false; }
 extern "C" void Bun__StaticTier__fireTimeouts(uint64_t) {}
-extern "C" void Bun__StaticTier__runEntry(JSC::JSGlobalObject*) {}
+extern "C" bool Bun__StaticTier__hasNewTasks() { return false; }
+extern "C" bool Bun__StaticTier__postTasks() { return false; }
+extern "C" void Bun__StaticTier__afterPoll() {}
+extern "C" void Bun__StaticTier__awaitReport(JSC::JSGlobalObject*) {}
+extern "C" void Bun__StaticTier__takeRejections(JSC::JSGlobalObject*) {}
+extern "C" uint64_t Bun__StaticTier__runEntry(JSC::JSGlobalObject*) { return 0; }
 extern "C" bool Bun__StaticTier__runTimer(JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::EncodedJSValue) { return false; }
-extern "C" bool Bun__StaticTier__runImmediates(bool, bool) { return false; }
+extern "C" bool Bun__StaticTier__runImmediates(bool, bool, bool) { return false; }
 extern "C" bool Bun__StaticTier__isRunning() { return false; }
 extern "C" bool Bun__StaticTier__hasFrames() { return false; }
 extern "C" void Bun__StaticTier__addFrames(JSC::JSObject*, WTF::String*, unsigned) {}

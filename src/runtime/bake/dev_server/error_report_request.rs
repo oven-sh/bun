@@ -73,14 +73,10 @@ impl ErrorReportRequest {
             frames.push(ZigStackFrame {
                 function_name: StringOrView::from_bytes(function_name),
                 source_url: StringOrView::from_bytes(file_name),
-                position: if line > 0 {
+                position: if let Some(line) = Ordinal::try_from_one_based(line) {
                     ZigStackFramePosition {
-                        line: Ordinal::from_one_based(line),
-                        column: if column < 1 {
-                            Ordinal::INVALID
-                        } else {
-                            Ordinal::from_one_based(column)
-                        },
+                        line,
+                        column: Ordinal::try_from_one_based(column).unwrap_or(Ordinal::INVALID),
                         line_start_byte: 0,
                     }
                 } else {
@@ -93,6 +89,7 @@ impl ErrorReportRequest {
                 code_type: ZigStackFrameCode::NONE,
                 is_async: false,
                 remapped: false,
+                is_of_throw: false,
                 jsc_stack_frame_index: -1,
             });
         }
@@ -108,7 +105,7 @@ impl ErrorReportRequest {
         // HMR chunks use this too, but currently do not host their JS code.
         let mut parsed_source_maps: ArrayHashMap<SourceMapKey, Option<GetResult<'_>>> =
             ArrayHashMap::new();
-        bun_core::handle_oom(parsed_source_maps.ensure_total_capacity(4));
+        parsed_source_maps.ensure_total_capacity(4);
         // Note: `defer for (parsed_source_maps.values()) |*v| v.deinit()` deleted —
         // `GetResult` drops its owned `mappings` automatically.
 
@@ -127,24 +124,18 @@ impl ErrorReportRequest {
             };
 
             // Get and cache the parsed source map
-            let gop = bun_core::handle_oom(parsed_source_maps.get_or_put(id));
-            if !gop.found_existing {
-                match dev.source_maps.get_parsed_source_map(id) {
-                    None => {
-                        bun_core::debug_warn!(
-                            "Failed to find mapping for {}, {}",
-                            bstr::BStr::new(source_url),
-                            id.get()
-                        );
-                        *gop.value_ptr = None;
-                        continue;
-                    }
-                    Some(psm) => {
-                        *gop.value_ptr = Some(psm);
-                    }
+            let parsed = parsed_source_maps.entry(id).or_insert_with(|| {
+                let parsed = dev.source_maps.get_parsed_source_map(id);
+                if parsed.is_none() {
+                    bun_core::debug_warn!(
+                        "Failed to find mapping for {}, {}",
+                        bstr::BStr::new(source_url),
+                        id.get()
+                    );
                 }
-            }
-            let Some(result) = &*gop.value_ptr else {
+                parsed
+            });
+            let Some(result) = &*parsed else {
                 continue;
             };
 
@@ -162,8 +153,9 @@ impl ErrorReportRequest {
             // So we can know if the frame is inside the HMR runtime if
             // `frame.position.line < generated_mappings[1].lines`.
             let generated_mappings = result.mappings.generated();
-            if generated_mappings.len() <= 1
-                || frame.position.line.zero_based() < generated_mappings[1].lines.zero_based()
+            if generated_mappings
+                .get(1)
+                .is_none_or(|second| frame.position.line.zero_based() < second.lines.zero_based())
             {
                 frame.source_url = BunString::static_(RUNTIME_NAME).into(); // matches value in source map
                 frame.position = ZigStackFramePosition::INVALID;
@@ -298,15 +290,13 @@ impl ErrorReportRequest {
         if let Some(mut lines) = runtime_lines {
             // trim empty lines
             let mut adjusted_lines: &mut [&[u8]] = &mut lines;
-            while !adjusted_lines.is_empty() && adjusted_lines[0].is_empty() {
-                adjusted_lines = &mut adjusted_lines[1..];
+            while let [[], rest @ ..] = adjusted_lines {
+                adjusted_lines = rest;
                 region_of_interest_line = region_of_interest_line.saturating_sub(1);
                 first_line_of_interest += 1;
             }
-            while !adjusted_lines.is_empty() && adjusted_lines[adjusted_lines.len() - 1].is_empty()
-            {
-                let new_len = adjusted_lines.len() - 1;
-                adjusted_lines = &mut adjusted_lines[..new_len];
+            while let [rest @ .., []] = adjusted_lines {
+                adjusted_lines = rest;
             }
 
             out.push(adjusted_lines.len() as u8);
@@ -351,10 +341,7 @@ fn parse_id(source_url: &[u8], browser_url: &[u8]) -> Option<source_map_store::K
         return None;
     }
     const MIN_LEN: usize = b"00000000FFFFFFFF.js".len();
-    if after_prefix.len() < MIN_LEN {
-        return None;
-    }
-    let hex = &after_prefix[after_prefix.len() - MIN_LEN..][..core::mem::size_of::<u64>() * 2];
+    let hex = &after_prefix.last_chunk::<MIN_LEN>()?[..core::mem::size_of::<u64>() * 2];
     Some(source_map_store::Key::init(parse_hex_to_u64(hex)?))
 }
 

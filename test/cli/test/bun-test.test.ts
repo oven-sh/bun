@@ -2359,6 +2359,39 @@ describe.concurrent("test file discovery (scanner)", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.each([
+    { cwd: ".", args: ["./a", "."], ran: ["a", "b", "deep", "root"] },
+    { cwd: ".", args: ["./", "./a"], ran: ["a", "b", "deep", "root"] },
+    { cwd: "a", args: ["../b", "./"], ran: ["a", "b", "deep"] },
+    { cwd: "a", args: ["../"], ran: ["a", "b", "deep", "root"] },
+    { cwd: "a", args: ["--isolate", "./a.test.ts", "../"], ran: ["a", "b", "deep", "root"] },
+    { cwd: "a", args: ["--isolate", "../", "./a.test.ts"], ran: ["a", "b", "deep", "root"] },
+    { cwd: "a/deep", args: ["../../"], ran: ["a", "b", "deep", "root"] },
+    { cwd: "b", args: [], ran: ["a", "b", "deep", "root"] },
+  ])("runs each test once when the scan reaches the working directory: %j", async ({ cwd, args, ran }) => {
+    const file = (name: string) => `import { test } from "bun:test"; test("t", () => console.log("RAN ${name}"));`;
+    using dir = tempDir("scanner-cwd", {
+      "root.test.ts": file("root"),
+      "a/a.test.ts": file("a"),
+      "a/deep/deep.test.ts": file("deep"),
+      "b/b.test.ts": file("b"),
+      "b/bunfig.toml": `[test]\nroot = ".."\n`,
+    });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", ...args],
+      env: bunEnv,
+      cwd: join(String(dir), cwd),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    expect(Array.from(stdout.matchAll(/RAN (\w+)/g), match => match[1]).sort()).toEqual([...ran]);
+    expect(stderr).toContain(`across ${ran.length} files`);
+    expect(exitCode).toBe(0);
+  });
+
   test("scanning a relative subdirectory only runs tests under it", async () => {
     using dir = tempDir("scanner-subdir", {
       "root_only.test.ts": `import { test } from "bun:test"; test("root", () => { console.log("RAN root"); });`,
@@ -3146,7 +3179,7 @@ describe.concurrent("a test file that can never finish loading", () => {
     });
   });
 
-  test("a test environment that never finishes closing", async () => {
+  test("a test environment that never finishes aborting is closed", async () => {
     const { errors, counts, exitCode } = await runFiles(
       {
         "a.test.ts": passes,
@@ -3164,14 +3197,9 @@ describe.concurrent("a test file that can never finish loading", () => {
       "--isolate",
     );
     expect({ errors, counts, exitCode }).toEqual({
-      errors: [
-        "error: The test environment never finished closing",
-        nothingLeft,
-        "error: The test environment never finished closing",
-        nothingLeft,
-      ],
+      errors: [],
       counts: [" 2 pass", " 0 fail"],
-      exitCode: 1,
+      exitCode: 0,
     });
   });
 

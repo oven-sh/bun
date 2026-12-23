@@ -155,7 +155,7 @@ pub(crate) mod BunInfo {
 
     /// `_transpiler` is an unused witness; expressions allocate from the
     /// global expr `Store` used by `Expr::init`.
-    pub(crate) fn generate<B>(_transpiler: B) -> Result<Expr, crate::Error> {
+    pub(crate) fn generate<B>(_transpiler: B) -> Expr {
         let info = BunInfo {
             bun_version: Global::package_json_version.as_bytes(),
             platform: generate_platform::for_os(),
@@ -183,14 +183,14 @@ pub(crate) mod BunInfo {
             prop(b"bun_version", str_expr(info.bun_version)),
             prop(b"platform", platform_expr),
         ]);
-        Ok(Expr::init(
+        Expr::init(
             E::Object {
                 properties: root_props,
                 is_single_line: false,
                 ..E::Object::default()
             },
             Loc::EMPTY,
-        ))
+        )
     }
 }
 
@@ -712,11 +712,11 @@ impl ServePlugins {
         let loaded = self.loaded.get_or_init(|| plugin).as_non_null();
 
         for route in html_bundle_routes {
-            bun_core::handle_oom(html_bundle::Route::on_plugins_resolved(route, Some(loaded)));
+            html_bundle::Route::on_plugins_resolved(route, Some(loaded));
         }
         if let Some(server) = dev_server {
             if let Some(dev) = server.dev_server_mut() {
-                bun_core::handle_oom(dev.on_plugins_resolved(loaded));
+                dev.on_plugins_resolved(loaded);
             }
         }
     }
@@ -737,11 +737,11 @@ impl ServePlugins {
         drop(promise); // Drop on JscStrong releases the slot.
 
         for route in html_bundle_routes {
-            bun_core::handle_oom(route.on_plugins_rejected());
+            route.on_plugins_rejected();
         }
         if let Some(server) = dev_server {
             if let Some(dev) = server.dev_server_mut() {
-                bun_core::handle_oom(dev.on_plugins_rejected());
+                dev.on_plugins_rejected();
             }
         }
 
@@ -848,7 +848,7 @@ impl UpgradeOptions {
     }
 }
 
-/// Set once the development-mode idle timeout warning was printed, by any server of the process.
+/// Set once the idle timeout warning was printed, by any server of the process.
 static IDLE_TIMEOUT_WARNED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
@@ -1334,9 +1334,7 @@ impl<const SSL: bool> NewServer<SSL> {
             let base_ref = upgrader.resp.detach();
 
             // Snapshot the lazy url before detaching (mirrors to_async_without_abort_handler).
-            if request.ensure_url().is_err() {
-                request.url.set(BunString::EMPTY);
-            }
+            request.ensure_url();
 
             request.request_context.set(AnyRequestContext::NULL);
             upgrader.request_weakref.set(request::WeakRef::EMPTY);
@@ -1398,8 +1396,27 @@ impl<const SSL: bool> NewServer<SSL> {
     ) -> JsResult<()> {
         httplog!("onReload");
 
+        if new_config.development != self.config.get().development {
+            bun_core::warn!(
+                "A running server keeps its `development` option. Restart it to change that."
+            );
+        }
+
         // Runs before any route is swapped, so a failure leaves the server as it was.
         self.init_dev_server_for_reload(new_config, global)?;
+
+        if let Some(hosts) = new_config.allowed_hosts.take()
+            && self.config.get().allowed_hosts.as_ref() != Some(&hosts)
+        {
+            self.config
+                .with_mut(|config| config.allowed_hosts = Some(hosts));
+            // The `Host` of a socket is only checked when it connects.
+            self.dev_server.with_mut(|dev_server| {
+                if let Some(dev_server) = dev_server {
+                    dev_server.close_hmr_sockets();
+                }
+            });
+        }
 
         self.clear_routes();
 
@@ -1574,9 +1591,9 @@ impl<const SSL: bool> NewServer<SSL> {
             options.to_js(),
             server_config::FromJSOptions {
                 allow_bake_config: false,
-                may_start_development_server: false,
                 previous_fetch: !self.config.get().on_request.is_empty_or_undefined_or_null(),
                 previous_routes: !self.user_routes.get().is_empty(),
+                previous_development: Some(self.config.get().development),
             },
         )?;
 
@@ -1970,10 +1987,13 @@ impl<const SSL: bool> NewServer<SSL> {
         bun_removable_features::removable_definition!(BunInfo, Self::on_bun_info_request);
         jsc::mark_binding!();
         if !self.config.get().address.is_unix()
-            && (!bake::is_allowed_host_header(req, Some(&self.config.get().address))
-                || !resp
-                    .get_remote_socket_info()
-                    .is_some_and(|address| address.is_loopback()))
+            && (!bake::is_allowed_host_header(
+                req,
+                Some(self.config.get()),
+                &server_config::AllowedHosts::BuiltIn,
+            ) || !resp
+                .get_remote_socket_info()
+                .is_some_and(|address| address.is_loopback()))
         {
             req.set_yield(true);
             return;
@@ -1986,7 +2006,7 @@ impl<const SSL: bool> NewServer<SSL> {
         let transpiler = VirtualMachine::VirtualMachine::get().transpiler.get();
         let _ = bun_js_printer::print_json(
             &mut writer,
-            BunInfo::generate(transpiler).expect("unreachable"),
+            BunInfo::generate(transpiler),
             &source,
             bun_js_printer::PrintJsonOptions {
                 mangled_props: None,
@@ -2089,10 +2109,9 @@ impl<const SSL: bool> NewServer<SSL> {
     }
 
     fn should_warn_about_idle_timeout(&self) -> bool {
-        self.development.is_development()
-            && !self.config.get().has_idle_timeout
+        !self.config.get().has_idle_timeout
             && !IDLE_TIMEOUT_WARNED.load(core::sync::atomic::Ordering::Relaxed)
-            && !self.vm().transpiler.get().options.cli_args().silent
+            && !self.vm().transpiler.cli_args().silent
     }
 
     /// Makes the `RequestContext` and the `Request` of a request that JavaScript answers. `None`: it was answered here.
@@ -2158,11 +2177,10 @@ impl<const SSL: bool> NewServer<SSL> {
             .deprecated_report_extra_memory(core::mem::size_of::<ServerRequestContext<SSL, MUX>>());
 
         let global = self.global_this();
-        let is_transfer_encoding = request_body_length.is_some() && req.has_transfer_encoding();
         // HTTP/2 and HTTP/3 frame the body by END_STREAM or QUIC FIN, not Content-Length.
         let has_body = request_body_length.is_some_and(|len| {
             len > 0
-                || is_transfer_encoding
+                || req.has_transfer_encoding()
                 || (MUX && req.content_length().is_none() && !resp.request_body_ended())
         });
         let body_hive = crate::webcore::body::hive_alloc(if has_body {
@@ -2200,7 +2218,6 @@ impl<const SSL: bool> NewServer<SSL> {
 
         if let Some(req_len) = request_body_length {
             ctx.request_body_content_len.set(req_len);
-            ctx.flags.set_is_transfer_encoding(is_transfer_encoding);
             if has_body {
                 ctx.flags.set_is_waiting_for_request_body(true);
                 // uSockets does not buffer, so the handler is registered before JavaScript runs.
@@ -2226,13 +2243,15 @@ impl<const SSL: bool> NewServer<SSL> {
             httplog!("{} - {}", BStr::new(req.method()), BStr::new(req.url()));
         }
 
-        let Some(dev_server) = self.dev_server.get().as_deref().filter(|dev_server| {
+        let Some(dev_server) = self.dev_server.get().as_deref().filter(|_| {
             // The loopback source-IP check below is not enough on its own: a
             // DNS-rebound origin connects from 127.0.0.1 but presents the
-            // attacker's hostname in `Host`. Apply the same Host allowlist as
-            // the `/_bun/*` routes before disclosing the project root path.
-            bake::is_allowed_dev_host(dev_server, req)
-                && (resp.get_remote_socket_info()).is_some_and(|address| address.is_loopback())
+            // attacker's hostname in `Host`.
+            bake::is_allowed_host_header(
+                req,
+                Some(self.config.get()),
+                &server_config::AllowedHosts::BuiltIn,
+            ) && (resp.get_remote_socket_info()).is_some_and(|address| address.is_loopback())
         }) else {
             req.set_yield(true);
             return;

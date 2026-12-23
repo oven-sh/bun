@@ -88,6 +88,7 @@ pub mod script_execution_status;
 pub mod sizes;
 #[path = "SourceProvider.rs"]
 pub mod source_provider;
+mod unsettled_top_level_await;
 #[path = "WebAssembly.rs"]
 pub mod web_assembly;
 #[path = "WTF.rs"]
@@ -702,7 +703,7 @@ pub use script_execution_context::{
     AbortCause, AbortHandle, AbortHandleOf, AbortHandleOwner, ContextId, ScriptExecutionContext,
     ScriptTimer, StopReason,
 };
-pub use webcore::{AbortReason, AbortSignal, AbortSignalRef, PendingAbortSignal};
+pub use webcore::{AbortSignal, AbortSignalRef, PendingAbortSignal};
 
 // `VM` / `JSGlobalObject` — opaque FFI handles to C++-owned objects. Defined
 // once in their dedicated port files (`VM.rs` / `JSGlobalObject.rs`) and
@@ -915,6 +916,8 @@ pub enum BuiltinName {
     fdIsWriteOnly,
     /// Private name (`$detail` in builtins); user code cannot set it.
     detail,
+    /// Private name (`$decode` in builtins); user code cannot set it.
+    decode,
 }
 
 #[allow(non_upper_case_globals)]
@@ -1199,6 +1202,8 @@ pub use self::saved_source_map as SavedSourceMap;
 // ──────────────────────────────────────────────────────────────────────────
 #[path = "VirtualMachine.rs"]
 pub mod virtual_machine;
+
+pub mod lazy_transpiler;
 #[path = "VmHandle.rs"]
 pub mod vm_handle;
 pub use self::virtual_machine as VirtualMachine;
@@ -1214,6 +1219,8 @@ pub type ErrorableString = Errorable<bun_core::String>;
 
 #[path = "hot_reloader.rs"]
 pub mod hot_reloader;
+
+mod import_order;
 
 #[path = "RuntimeTranspilerCache.rs"]
 pub mod runtime_transpiler_cache;
@@ -1342,7 +1349,7 @@ pub trait LogJsc {
 }
 /// Wrap a single `Msg` in
 /// either a `BuildMessage` or `ResolveMessage` JS cell, dispatching on metadata.
-fn msg_to_js(msg: &bun_ast::Msg, global: &JSGlobalObject) -> JsResult<JSValue> {
+fn msg_to_js(msg: &bun_ast::Msg, global: &JSGlobalObject) -> JSValue {
     match msg.metadata {
         bun_ast::Metadata::Build | bun_ast::Metadata::TypeScript { .. } => {
             BuildMessage::create(global, msg.clone())
@@ -1359,7 +1366,7 @@ impl LogJsc for bun_ast::Log {
         // Cap at 256 — the consumer's stack buffer holds at most 256 JSValues.
         self.msgs.with_taken(|msgs| match msgs.len().min(256) {
             0 => Ok(JSValue::UNDEFINED),
-            1 => msg_to_js(&msgs[0], global),
+            1 => Ok(msg_to_js(&msgs[0], global)),
             count => {
                 // On-stack array: conservative GC stack scan keeps these
                 // JSValues alive until `create_aggregate_error` stores them;
@@ -1367,7 +1374,7 @@ impl LogJsc for bun_ast::Log {
                 // a later `msg_to_js` could sweep the earlier wrappers.
                 let mut errors_stack: [JSValue; 256] = [JSValue::default(); 256];
                 for (i, msg) in msgs[0..count].iter().enumerate() {
-                    errors_stack[i] = msg_to_js(msg, global)?;
+                    errors_stack[i] = msg_to_js(msg, global);
                 }
                 global.create_aggregate_error(&errors_stack[..count], message)
             }
@@ -1375,7 +1382,7 @@ impl LogJsc for bun_ast::Log {
     }
     fn to_js_array(&self, global: &JSGlobalObject) -> JsResult<JSValue> {
         self.msgs.with_taken(|msgs| {
-            JSValue::create_array_from_iter(global, msgs.iter(), |msg| msg_to_js(msg, global))
+            JSValue::create_array_from_iter(global, msgs.iter(), |msg| Ok(msg_to_js(msg, global)))
         })
     }
     fn to_js_aggregate_error(

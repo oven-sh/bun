@@ -15,6 +15,28 @@ pub(super) fn counts_references(path: &str) -> bool {
 
 const MAX_DEPTH: u8 = 24;
 
+/// A trait with which `std` implements another one.
+#[derive(Clone, Copy, PartialEq)]
+enum Base {
+    From,
+    TryFrom,
+    Iterator,
+    Display,
+    Clone,
+}
+
+impl Base {
+    fn path(self) -> &'static str {
+        match self {
+            Base::From => "core::convert::From",
+            Base::TryFrom => "core::convert::TryFrom",
+            Base::Iterator => "core::iter::traits::iterator::Iterator",
+            Base::Display => "core::fmt::Display",
+            Base::Clone => "core::clone::Clone",
+        }
+    }
+}
+
 /// Whether a type of `std` only borrows what it names.
 pub(super) fn borrows(path: &str) -> bool {
     let (owner, name) = path.rsplit_once("::").unwrap_or_default();
@@ -338,27 +360,24 @@ impl<'a> Builder<'a> {
         };
         let swapped = || args.iter().rev().copied().collect::<Vec<Arg>>();
         let blanket = match path {
-            "core::convert::Into" => Some(("core::convert::From", swapped())),
-            "core::convert::TryInto" => Some(("core::convert::TryFrom", swapped())),
-            "core::ops::try_trait::FromResidual" => Some((
-                "core::convert::From",
-                args.iter().filter_map(error).collect(),
-            )),
-            "core::iter::traits::collect::IntoIterator" => {
-                Some(("core::iter::traits::iterator::Iterator", args.to_vec()))
+            "core::convert::Into" => Some((Base::From, swapped())),
+            "core::convert::TryInto" => Some((Base::TryFrom, swapped())),
+            "core::ops::try_trait::FromResidual" => {
+                Some((Base::From, args.iter().filter_map(error).collect()))
             }
-            "alloc::string::ToString" => Some(("core::fmt::Display", args.to_vec())),
-            "core::convert::TryFrom" => Some(("core::convert::From", args.to_vec())),
+            "core::iter::traits::collect::IntoIterator" => Some((Base::Iterator, args.to_vec())),
+            "alloc::string::ToString" => Some((Base::Display, args.to_vec())),
+            "core::convert::TryFrom" => Some((Base::From, args.to_vec())),
             "alloc::borrow::ToOwned"
             | "core::clone::CloneToUninit"
             | "alloc::slice::Concat"
-            | "alloc::slice::Join" => Some(("core::clone::Clone", args[..1].to_vec())),
+            | "alloc::slice::Join" => Some((Base::Clone, args[..1].to_vec())),
             _ => None,
         };
-        if let Some((of_trait, args)) = blanket {
-            match world.find(of_trait).first() {
+        if let Some((base, args)) = blanket {
+            match world.find(base.path()).first() {
                 Some(&of_trait) => self.oblige(at, of_trait, &args, cell, depth + 1),
-                None if of_trait.ends_with("::From") => self.convert(at, &args, depth),
+                None if base == Base::From => self.convert(at, &args, depth),
                 None => {}
             }
             return;

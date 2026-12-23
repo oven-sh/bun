@@ -1,3 +1,5 @@
+use bun_collections::string_hash_map::EntryRef;
+
 use super::entity as entity_mod;
 use super::types::{OFF, TextType};
 
@@ -429,6 +431,23 @@ pub fn decode_entity_to_utf8<'a>(entity_text: &[u8], out: &'a mut [u8; 8]) -> Op
     None
 }
 
+/// Slice the language token out of a fenced-code info string.
+#[inline]
+pub fn extract_language(src_text: &[u8], info_beg: u32) -> &[u8] {
+    let mut lang_end: u32 = info_beg;
+    while (lang_end as usize) < src_text.len() {
+        let c = src_text[lang_end as usize];
+        if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
+            break;
+        }
+        lang_end += 1;
+    }
+    if lang_end > info_beg {
+        return &src_text[info_beg as usize..lang_end as usize];
+    }
+    b""
+}
+
 /// Generate a GitHub-compatible slug from text content.
 /// Modifies text_buf in-place. Uses slug_counts for -N deduplication.
 pub(crate) fn generate_slug<'a>(
@@ -465,19 +484,18 @@ pub(crate) fn generate_slug<'a>(
         out_len -= 1;
     }
 
-    // Deduplicate via slug_counts. `StringHashMap::get_or_put` probes
-    // once (the map owns its keys, value starts at 0 on miss).
-    let Ok(gop) = slug_counts.get_or_put(&text_buf[..out_len]) else {
-        return &text_buf[..out_len];
+    // Deduplicate via slug_counts.
+    let seen = match slug_counts.entry_ref(&text_buf[..out_len]) {
+        EntryRef::Occupied(seen) => seen,
+        EntryRef::Vacant(first) => {
+            first.insert(0);
+            return &text_buf[..out_len];
+        }
     };
-    if !gop.found_existing {
-        // First occurrence — value initialised to 0 by `get_or_put`.
-        return &text_buf[..out_len];
-    }
 
     // Already seen — append -N suffix
-    let count = *gop.value_ptr + 1;
-    *gop.value_ptr = count;
+    let count = *seen + 1;
+    *seen = count;
     text_buf.truncate(out_len);
     text_buf.push(b'-');
 

@@ -22,7 +22,6 @@
 // THE SOFTWARE.
 
 use crate::matcher::{Dots, Shape};
-use bun_alloc::AllocError;
 use bun_collections::AutoBitSet;
 use bun_core::Error;
 use bun_core::UnwrapOrOom as _;
@@ -242,6 +241,15 @@ pub struct Options {
     pub only_files: bool,
 }
 
+/// What `**` does at a link to a directory, with `follow_symlinks`.
+#[derive(Clone, Copy)]
+pub enum Globstar {
+    FollowsSymlinks,
+    /// As in esbuild: linked packages have exponentially many paths. Unlike there, any other
+    /// component still follows a link, since it can only match one.
+    StopsAtSymlinks,
+}
+
 pub struct GlobWalker<A: Accessor, const SENTINEL: bool> {
     // PERF: per-walk allocations (paths, workbuf, matchedPaths) use the
     // global allocator; an arena could bulk-free them — profile if hot.
@@ -261,6 +269,7 @@ pub struct GlobWalker<A: Accessor, const SENTINEL: bool> {
 
     pub(crate) cwd: Box<[u8]>,
     pub(crate) follow_symlinks: bool,
+    pub globstar: Globstar,
     /// Without `follow_symlinks`: a link that a component other than `**` matches is followed, not only one that is named.
     follow_matched_symlinks: bool,
     pub(crate) error_on_broken_symlinks: bool,
@@ -546,7 +555,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                 if matches {
                     if let Some(path) = self
                         .walker
-                        .prepare_matched_path(pathz.as_bytes(), dir_path.as_bytes())?
+                        .prepare_matched_path(pathz.as_bytes(), dir_path.as_bytes())
                     {
                         self.iter_state = IterState::Matched(path);
                     } else {
@@ -723,7 +732,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                         {
                                             match self.walker.prepare_matched_path_symlink(
                                                 symlink_full_path_z.as_bytes(),
-                                            )? {
+                                            ) {
                                                 Some(p) => return Ok(Ok(Some(p))),
                                                 None => continue 'outer,
                                             }
@@ -738,7 +747,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                 if self.walker.eval_file(&active, entry_name) {
                                     match self.walker.prepare_matched_path_symlink(
                                         symlink_full_path_z.as_bytes(),
-                                    )? {
+                                    ) {
                                         Some(p) => return Ok(Ok(Some(p))),
                                         None => continue,
                                     }
@@ -746,6 +755,14 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                 continue;
                             };
 
+                            let active = match self.walker.globstar {
+                                Globstar::StopsAtSymlinks
+                                    if self.walker.is_symlink(symlink_full_path_z) =>
+                                {
+                                    self.walker.after_globstars(&active)
+                                }
+                                Globstar::StopsAtSymlinks | Globstar::FollowsSymlinks => active,
+                            };
                             let DirMatch { child, add_dir } =
                                 self.walker.eval_dir(&active, entry_name);
                             let mut followed_link: Option<FollowedLink> = None;
@@ -791,7 +808,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                             if add_dir && !self.walker.only_files {
                                 match self
                                     .walker
-                                    .prepare_matched_path_symlink(symlink_full_path_z.as_bytes())?
+                                    .prepare_matched_path_symlink(symlink_full_path_z.as_bytes())
                                 {
                                     Some(p) => return Ok(Ok(Some(p))),
                                     None => continue,
@@ -828,7 +845,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                     match entry.kind {
                         AccessorEntryKind::File => {
                             if self.walker.eval_file(&active, entry_name) {
-                                match self.walker.prepare_matched_path(entry_name, dir_path())? {
+                                match self.walker.prepare_matched_path(entry_name, dir_path()) {
                                     Some(prepared) => return Ok(Ok(Some(prepared))),
                                     None => continue,
                                 }
@@ -857,7 +874,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                 }
                             }
                             if add_dir && !self.walker.only_files {
-                                match self.walker.prepare_matched_path(entry_name, dir_path())? {
+                                match self.walker.prepare_matched_path(entry_name, dir_path()) {
                                     Some(prepared_path) => {
                                         return Ok(Ok(Some(prepared_path)));
                                     }
@@ -886,7 +903,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                     dir_path(),
                                     entry_name,
                                     follow_active,
-                                )?;
+                                );
                                 continue;
                             }
 
@@ -895,7 +912,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                             }
 
                             if self.walker.eval_file(&active, entry_name) {
-                                match self.walker.prepare_matched_path(entry_name, dir_path())? {
+                                match self.walker.prepare_matched_path(entry_name, dir_path()) {
                                     Some(prepared_path) => {
                                         return Ok(Ok(Some(prepared_path)));
                                     }
@@ -922,7 +939,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                     if self.walker.eval_file(&active, entry_name) {
                                         match self
                                             .walker
-                                            .prepare_matched_path(entry_name, dir_path())?
+                                            .prepare_matched_path(entry_name, dir_path())
                                         {
                                             Some(prepared) => {
                                                 return Ok(Ok(Some(prepared)));
@@ -951,7 +968,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                     if add_dir && !self.walker.only_files {
                                         match self
                                             .walker
-                                            .prepare_matched_path(entry_name, dir_path())?
+                                            .prepare_matched_path(entry_name, dir_path())
                                         {
                                             Some(prepared_path) => {
                                                 return Ok(Ok(Some(prepared_path)));
@@ -975,12 +992,12 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                             dir_path(),
                                             entry_name,
                                             follow_active,
-                                        )?;
+                                        );
                                     } else if !self.walker.only_files {
                                         if self.walker.eval_file(&active, entry_name) {
                                             match self
                                                 .walker
-                                                .prepare_matched_path(entry_name, dir_path())?
+                                                .prepare_matched_path(entry_name, dir_path())
                                             {
                                                 Some(prepared_path) => {
                                                     return Ok(Ok(Some(prepared_path)));
@@ -1173,7 +1190,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         pattern: &[u8],
         options: Options,
         ignore_filter_fn: Option<IgnoreFilterFn>,
-    ) -> Result<Maybe<Self>, Error> {
+    ) -> Self {
         // `bun_paths::fs::FileSystem` (singleton holds only the cwd string; the
         // DirEntry cache stays in `bun_resolver`).
         Self::init_with_cwd(
@@ -1212,7 +1229,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         cwd: &[u8],
         options: Options,
         ignore_filter_fn: Option<IgnoreFilterFn>,
-    ) -> Result<Maybe<Self>, Error> {
+    ) -> Self {
         log!("initWithCwd(cwd={})", bstr::BStr::new(cwd));
         let mut this = Self {
             cwd: Box::from(cwd),
@@ -1228,6 +1245,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             component_shapes: Vec::new(),
             matched_paths: MatchedMap::default(),
             workbuf: Vec::new(),
+            globstar: Globstar::FollowsSymlinks,
             follow_matched_symlinks: false,
             followed_links: Vec::new(),
             is_ignored: ignore_filter_fn.unwrap_or(dummy_filter_false),
@@ -1239,7 +1257,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             &this.pattern,
             &mut this.end_byte_of_basename_excluding_special_syntax,
             &mut this.basename_excluding_special_syntax_component_idx,
-        )?;
+        );
         for (index, component) in this.pattern_components.iter_mut().enumerate() {
             component.index = index as u32;
             this.component_shapes
@@ -1252,7 +1270,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             this.debug_pattern_components();
         }
 
-        Ok(Ok(this))
+        this
     }
 
     pub fn walk(&mut self) -> Result<Maybe<()>, Error> {
@@ -1510,9 +1528,13 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             {
                 child.set(self.normalize_idx(idx + bump));
                 // At `**/X` boundaries, keep the outer `**` alive unless
-                // idx+2 is itself `**` (whose recursion already covers it)
+                // idx+2 is itself `**` (whose recursion already covers it, if it follows a link named X)
                 // or the entry is hidden (a `**` must not traverse dotdirs).
-                if bump == 2 && !hidden && comps[idx + 2].syntax_hint != SyntaxHint::Double {
+                if bump == 2
+                    && !hidden
+                    && (comps[idx + 2].syntax_hint != SyntaxHint::Double
+                        || matches!(self.globstar, Globstar::StopsAtSymlinks))
+                {
                     child.set(idx);
                 }
             }
@@ -1574,6 +1596,27 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         subset
     }
 
+    /// Windows lists every reparse point as a link, a OneDrive folder too, and `A::lstatat` follows links there.
+    fn is_symlink(&self, path: &[u8]) -> bool {
+        Syscall::lstat(&Path::resolve(&[&self.cwd, path]))
+            .is_ok_and(|it| S::ISLNK(it.st_mode as u32))
+    }
+
+    /// `active` when each `**` in it matches nothing more.
+    fn after_globstars(&self, active: &ComponentSet) -> ComponentSet {
+        let comps = &self.pattern_components;
+        let mut rest = self.make_set();
+        let mut it = active.iterator::<true, true>();
+        while let Some(idx) = it.next() {
+            if let Some(next) =
+                (idx..comps.len()).find(|&i| comps[i].syntax_hint != SyntaxHint::Double)
+            {
+                rest.set(next);
+            }
+        }
+        rest
+    }
+
     /// As npm's workspaces: `packages/*` has a member that is a link, `packages/**` does not go through one.
     pub fn follow_matched_symlinks(&mut self) {
         self.follow_matched_symlinks = true;
@@ -1589,46 +1632,37 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         idx
     }
 
-    fn prepare_matched_path_symlink(
-        &mut self,
-        symlink_full_path: &[u8],
-    ) -> Result<Option<MatchedPath>, AllocError> {
+    fn prepare_matched_path_symlink(&mut self, symlink_full_path: &[u8]) -> Option<MatchedPath> {
         // PERF: two lookups here (contains_key + insert); profile if hot.
         if self.matched_paths.contains_key(symlink_full_path) {
             log!(
                 "(dupe) prepared match: {}",
                 bstr::BStr::new(symlink_full_path)
             );
-            return Ok(None);
+            return None;
         }
         if !SENTINEL {
             let slice: Box<[u8]> = Box::from(symlink_full_path);
             self.matched_paths.insert(&slice, ());
-            return Ok(Some(slice));
+            return Some(slice);
         }
         let slicez = dupe_z(symlink_full_path);
         self.matched_paths.insert(&slicez, ());
-        Ok(Some(slicez))
+        Some(slicez)
     }
 
-    fn prepare_matched_path(
-        &mut self,
-        entry_name: &[u8],
-        dir_name: &[u8],
-    ) -> Result<Option<MatchedPath>, AllocError> {
+    fn prepare_matched_path(&mut self, entry_name: &[u8], dir_name: &[u8]) -> Option<MatchedPath> {
         let name_matched_path = self.join(dir_name, entry_name);
-        // PERF: two lookups here (contains_key + insert); profile if hot.
-        if self.matched_paths.contains_key(&name_matched_path) {
+        if self.matched_paths.insert(&name_matched_path, ()).is_some() {
             log!(
                 "(dupe) prepared match: {}",
                 bstr::BStr::new(&name_matched_path)
             );
-            return Ok(None);
+            return None;
         }
-        self.matched_paths.insert(&name_matched_path, ());
         // if SENTINEL { return name[0..name.len()-1 :0]; }
         log!("prepared match: {}", bstr::BStr::new(&name_matched_path));
-        Ok(Some(name_matched_path))
+        Some(name_matched_path)
     }
 
     #[inline]
@@ -1645,12 +1679,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         dupe_matched::<SENTINEL>(&path)
     }
 
-    fn push_symlink_work_item(
-        &mut self,
-        dir_path: &[u8],
-        entry_name: &[u8],
-        active: ComponentSet,
-    ) -> Result<(), AllocError> {
+    fn push_symlink_work_item(&mut self, dir_path: &[u8], entry_name: &[u8], active: ComponentSet) {
         let subdir_entry_name = self.join(dir_path, entry_name);
         let joined = work_item_logical_path(&subdir_entry_name);
         let entry_start: u32 =
@@ -1663,7 +1692,6 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             ),
             None,
         );
-        Ok(())
     }
 
     /// Single push site: snapshots the followed-link ancestor chain (and the
@@ -1836,7 +1864,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         pattern: &[u8],
         end_byte_of_basename_excluding_special_syntax: &mut u32,
         basename_excluding_special_syntax_component_idx: &mut usize,
-    ) -> Result<(), AllocError> {
+    ) {
         let mut start_byte: u32 = 0;
         let pattern_len: u32 = u32::try_from(pattern.len()).expect("int cast");
 
@@ -1889,8 +1917,6 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             *basename_excluding_special_syntax_component_idx = pattern_components.len();
             *end_byte_of_basename_excluding_special_syntax = (i + width).min(pattern_len);
         }
-
-        Ok(())
     }
 }
 
@@ -1940,8 +1966,8 @@ fn dupe_matched<const SENTINEL: bool>(s: &[u8]) -> Box<[u8]> {
 /// `SENTINEL`), suitable for `e.with_path` and other `[]const u8` consumers.
 #[inline]
 fn matched_as_slice<const SENTINEL: bool>(p: &[u8]) -> &[u8] {
-    if SENTINEL && !p.is_empty() {
-        &p[..p.len() - 1]
+    if SENTINEL && let [rest @ .., _] = p {
+        rest
     } else {
         p
     }

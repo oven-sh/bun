@@ -21,6 +21,9 @@ pub struct ZigStackFrame<'a> {
 
     pub remapped: bool,
 
+    /// A frame of the stack that the error was thrown with, below those of the stack that it was made with.
+    pub is_of_throw: bool,
+
     /// -1 means not set.
     pub jsc_stack_frame_index: i32,
 }
@@ -31,6 +34,50 @@ impl ZigStackFrame<'_> {
         url.starts_with_ascii(b"bun:")
             || url.starts_with_ascii(b"node:")
             || url.starts_with_ascii(b"internal:")
+    }
+
+    /// Whether the frame can have lines of the program's source, to print above the name of an error.
+    pub(crate) fn has_source(&self) -> bool {
+        let url = &self.source_url;
+        !(self.is_in_builtin_module()
+            || url.is_empty()
+            || url.eq_ascii(b"native")
+            || url.eq_ascii(b"unknown")
+            || url.eq_ascii(b"[unknown]")
+            || url.starts_with_ascii(b"[source:"))
+    }
+
+    /// Whether the stack that an error was `made` with shows where it was `thrown`: the code of `node:assert` left its own
+    /// frames out of that stack, or a function further up caught the error and threw it again. A function is known by its name
+    /// here, so one without a name may be another one.
+    pub(crate) fn lists_throw(made: &[Self], thrown: &[Self]) -> bool {
+        let is_same_place = |a: &Self, b: &Self| {
+            a.source_url.eql(&b.source_url)
+                && a.position.line == b.position.line
+                && a.position.column == b.position.column
+        };
+        let is_same_function = |a: &Self, b: &Self| {
+            !a.function_name.is_empty()
+                && a.function_name.eql(&b.function_name)
+                && a.source_url.eql(&b.source_url)
+        };
+        let are_same_places = |made: &[&Self], thrown: &[&Self]| {
+            (made.iter().zip(thrown)).all(|(a, b)| is_same_place(a, b))
+        };
+        let made: Vec<&Self> = made.iter().filter(|it| it.has_source()).collect();
+        let thrown: Vec<&Self> = thrown.iter().filter(|it| it.has_source()).collect();
+        let Some((top_of_thrown, callers)) = thrown.split_first() else {
+            return false;
+        };
+        let leaves_top_out = !made.is_empty()
+            && (made.len()..=thrown.len())
+                .any(|length| are_same_places(&made, &thrown[thrown.len() - length..]));
+        let is_thrown_again = (0..made.len()).any(|i| {
+            made.len() - i == thrown.len()
+                && is_same_function(made[i], top_of_thrown)
+                && are_same_places(&made[i + 1..], callers)
+        });
+        leaves_top_out || is_thrown_again
     }
 
     pub(crate) fn snapshot(&self, root_path: &[u8]) -> exception_list::StackFrame {
@@ -59,6 +106,7 @@ impl ZigStackFrame<'_> {
         position: ZigStackFramePosition::INVALID,
         is_async: false,
         remapped: false,
+        is_of_throw: false,
         jsc_stack_frame_index: -1,
     };
 
@@ -131,11 +179,10 @@ impl<'a> fmt::Display for SourceURLFormatter<'a> {
         if self.remapped
             && self.enable_color
             && self.root_path.len() > bun_paths::root(self.root_path).len()
-            && source_slice.starts_with(self.root_path)
+            && let Some(below_root) = source_slice.strip_prefix(self.root_path)
         {
             let root_path = bun_paths::without_trailing_sep(self.root_path);
-            let relative_path =
-                bun_paths::without_leading_sep(&source_slice[self.root_path.len()..]);
+            let relative_path = bun_paths::without_leading_sep(below_root);
             f.write_str(Output::pretty_fmt!("<d>", true))?;
             write!(f, "{}", BStr::new(root_path))?;
             f.write_str(bun_paths::SEP_STR)?;

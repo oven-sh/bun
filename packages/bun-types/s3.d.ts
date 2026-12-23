@@ -196,6 +196,7 @@ declare module "bun" {
     /**
      * The S3-compatible service endpoint URL.
      * Defaults to `S3_ENDPOINT` or `AWS_ENDPOINT` environment variables.
+     * An endpoint without a host, such as `http://` or `file://localhost`, throws `ERR_INVALID_ARG_TYPE`.
      *
      * @example
      * ```ts
@@ -619,7 +620,7 @@ declare module "bun" {
      * ```
      */
     readonly readable: ReadableStream<Uint8Array<ArrayBuffer>>;
-    stream(): ReadableStream<Uint8Array<ArrayBuffer>>;
+    stream(chunkSize?: number): ReadableStream<Uint8Array<ArrayBuffer>>;
 
     /**
      * The name or path of the file in the bucket.

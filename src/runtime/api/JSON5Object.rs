@@ -1,8 +1,7 @@
 use bun_collections::HashMap;
 use bun_core::StackCheck;
 use bun_core::String as BunString;
-use bun_js_parser::lexer;
-use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope};
+use bun_jsc::bindgen::{JsBytes, JsHeap, JsLocal, JsScope};
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsError, JsResult, wtf};
 use bun_parsers::json5;
 
@@ -37,11 +36,12 @@ pub(crate) fn stringify<'a>(
     stringifier.builder.to_string(global)
 }
 
-pub(crate) fn parse(heap: &JsHeap<'_>, input: &[u8]) -> JsResult<JSValue> {
+pub(crate) fn parse<'a>(heap: &JsHeap<'a>, input: JsBytes<'a>) -> JsResult<JSValue> {
     // SAFETY: parsing runs no JavaScript. Nor does making the result: its keys are primitives, and its properties are
     // defined and not set. What throws returns without reading `input` again.
     let global = unsafe { heap.global() };
-    super::with_text_format_source(global, input, b"input.json5", |bump, log, source| {
+    let input = super::text_format_bytes(global, heap, input)?;
+    super::with_text_format_source(global, &input, b"input.json5", |bump, log, source| {
         let root =
             match json5::JSON5Parser::parse(source, log, bump) {
                 Ok(r) => r,
@@ -94,7 +94,8 @@ impl From<JsError> for StringifyError {
 
 type StringifyResult<T> = Result<T, StringifyError>;
 
-enum Space {
+/// `JSON.stringify`'s `space`.
+pub(super) enum Space {
     Minified,
     Number(u32),
     /// +1 WTF ref owned for the lifetime of the `Stringifier`.
@@ -102,7 +103,8 @@ enum Space {
 }
 
 impl Space {
-    fn init(global: &JSGlobalObject, space_value: JSValue) -> JsResult<Space> {
+    #[inline(always)]
+    pub(super) fn init(global: &JSGlobalObject, space_value: JSValue) -> JsResult<Space> {
         let space = space_value.unwrap_boxed_primitive(global)?;
         if let Some(num_f) = space.get_number() {
             // Clamp on the float to match the spec's min(10, ToIntegerOrInfinity(space)).
@@ -183,16 +185,7 @@ impl Stringifier {
         }
 
         // Object or array — check for circular references.
-        // The call site is wired for fallible
-        // allocation (Err → OutOfMemory), but `zig_hash_map`'s grow path currently
-        // allocates infallibly and aborts on OOM, so the Err arm only becomes live
-        // once the collections-side grow is made fallible.
-        let was_present = self
-            .visiting
-            .get_or_put(unwrapped)
-            .map_err(|_| StringifyError::Js(JsError::OutOfMemory))?
-            .found_existing;
-        if was_present {
+        if self.visiting.insert(unwrapped, ()).is_some() {
             return Err(global
                 .throw(format_args!("Converting circular structure to JSON5"))
                 .into());
@@ -328,11 +321,11 @@ impl Stringifier {
             if name.length() == 0 {
                 break 'is_identifier false;
             }
-            if !lexer::is_identifier_start(i32::from(name.char_at(0))) {
+            if !json5::identifier::is_identifier_start(u32::from(name.char_at(0))) {
                 break 'is_identifier false;
             }
             for i in 1..name.length() {
-                if !lexer::is_identifier_continue(i32::from(name.char_at(i))) {
+                if !json5::identifier::is_identifier_part(u32::from(name.char_at(i))) {
                     break 'is_identifier false;
                 }
             }

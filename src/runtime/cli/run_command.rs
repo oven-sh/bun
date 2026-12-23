@@ -33,8 +33,6 @@ use crate::cli::shell_completions::ShellCompletions;
 
 bun_core::declare_scope!(RUN_LOG, visible);
 
-use bun_core::UnwrapOrOom;
-
 // Passthrough-arg shell escaping. The escape tables + helpers are the lower-tier
 // `bun_shell_parser` crate's canonical copy — import them so future fixes to
 // the shell escaper cannot silently diverge.
@@ -202,12 +200,8 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
     // → bun_runtime cycle. This is a thin re-export for `bun run` /
     // filter_run / multi_run callers.
     #[inline]
-    pub(crate) fn replace_package_manager_run(
-        copy_script: &mut Vec<u8>,
-        script: &[u8],
-    ) -> crate::Result<()> {
+    pub(crate) fn replace_package_manager_run(copy_script: &mut Vec<u8>, script: &[u8]) {
         bun_install::lifecycle_script_runner::replace_package_manager_run(copy_script, script)
-            .map_err(Into::into)
     }
 
     /// Spawns the script body via the bun-shell or system shell and exits on
@@ -255,7 +249,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             cwd,
             ctx.debug.run_in_bun,
         )?;
-        env.map.put(b"PATH", &path)?;
+        env.map.put(b"PATH", &path);
         let use_system_shell = ctx.debug.use_system_shell;
         let result = Self::run_package_script_foreground_with_shell_path(
             ctx,
@@ -268,7 +262,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             use_system_shell,
             Some(original_path.as_slice()),
         );
-        env.map.put(b"PATH", &original_path)?;
+        env.map.put(b"PATH", &original_path);
         result
     }
 
@@ -288,12 +282,8 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         let shell_search_path = shell_path.unwrap_or_else(|| env.get(b"PATH").unwrap_or(b""));
         let shell_bin =
             Self::find_shell(shell_search_path, cwd).ok_or(crate::Error::MissingShell)?;
-        env.map
-            .put(b"npm_lifecycle_event", name)
-            .expect("unreachable");
-        env.map
-            .put(b"npm_lifecycle_script", original_script)
-            .expect("unreachable");
+        env.map.put(b"npm_lifecycle_event", name);
+        env.map.put(b"npm_lifecycle_script", original_script);
         crate::cli::script_or_command::note_package_script(env, name, cwd);
 
         let mut copy_script_capacity: usize = original_script.len();
@@ -305,7 +295,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         // We're going to do this slowly.
         // Find exact matches of yarn, pnpm, npm
 
-        Self::replace_package_manager_run(&mut copy_script, original_script)?;
+        Self::replace_package_manager_run(&mut copy_script, original_script);
 
         for part in passthrough {
             copy_script.push(b' ');
@@ -321,7 +311,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                 Global::exit(1);
             }
             if needs_escape_utf8_ascii_latin1(part) {
-                escape_8bit::<true, false>(part, &mut copy_script).unwrap_or_oom();
+                escape_8bit::<true, false>(part, &mut copy_script);
                 continue;
             }
             copy_script.extend_from_slice(part);
@@ -396,10 +386,10 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         #[cfg(not(windows))]
         if ipc_fd.is_some() {
             if let Some(fd_s) = bun_core::env_var::NODE_CHANNEL_FD.get() {
-                env.map.put(b"NODE_CHANNEL_FD", fd_s)?;
+                env.map.put(b"NODE_CHANNEL_FD", fd_s);
             }
             if let Some(mode) = bun_core::env_var::NODE_CHANNEL_SERIALIZATION_MODE.get() {
-                env.map.put(b"NODE_CHANNEL_SERIALIZATION_MODE", mode)?;
+                env.map.put(b"NODE_CHANNEL_SERIALIZATION_MODE", mode);
             }
         }
 
@@ -645,7 +635,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             // does NOT straddle `run_env_loader` below (which itself derives
             // `env_mut()`, popping any outstanding `&mut Loader` tag).
             let env_loader = this_transpiler.env_mut();
-            env_loader.load_process()?;
+            env_loader.load_process();
 
             if let Some(node_env) = env_loader.get(b"NODE_ENV") {
                 if node_env == b"production" {
@@ -667,8 +657,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         // This and `npm_package_*` describe this run, over whatever an outer `bun run` exported.
         env_loader
             .map
-            .put(b"npm_config_local_prefix", top_level_dir)
-            .expect("unreachable");
+            .put(b"npm_config_local_prefix", top_level_dir);
 
         bun_install::RunCommand::seed_script_env(env_loader);
 
@@ -676,24 +665,21 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             if !package_json.name.is_empty() {
                 env_loader
                     .map
-                    .put(NpmArgs::PACKAGE_NAME, &package_json.name)
-                    .expect("unreachable");
+                    .put(NpmArgs::PACKAGE_NAME, &package_json.name);
             }
 
             env_loader
                 .map
-                .put(b"npm_package_json", package_json.source.path.text)
-                .expect("unreachable");
+                .put(b"npm_package_json", package_json.source.path.text);
 
             if !package_json.version.is_empty() {
                 env_loader
                     .map
-                    .put(NpmArgs::PACKAGE_VERSION, &package_json.version)
-                    .expect("unreachable");
+                    .put(NpmArgs::PACKAGE_VERSION, &package_json.version);
             }
 
             if let Some(config) = package_json.config.as_deref() {
-                env_loader.map.ensure_unused_capacity(config.count())?;
+                env_loader.map.ensure_unused_capacity(config.count());
                 for (k, v) in config.keys().iter().zip(config.values().iter()) {
                     let key = strings::concat(&[b"npm_package_config_", &k[..]]);
                     env_loader.map.put_assume_capacity(&key, *v);
@@ -747,7 +733,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         use bun_bundler::options::loaders_from_transform_options;
         let by_name = || {
             let loaders = ctx.args.loaders.as_ref();
-            let loaders = loaders_from_transform_options(loaders, bun_ast::Target::Bun).ok()?;
+            let loaders = loaders_from_transform_options(loaders, bun_ast::Target::Bun);
             crate::jsc_hooks::loader_for_path(&bun_resolver::fs::Path::init(path), &loaders)
         };
         let is_in_memory = !ctx.runtime_options.eval.script.is_empty();
@@ -758,49 +744,62 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
 
     /// Shared ctx→transpiler/resolver option projection used by [`boot`] and
     /// [`boot_standalone`].
-    fn wire_transpiler_from_ctx(b: &mut Transpiler<'_>, ctx: &mut ContextData) {
+    fn transpiler_configuration(ctx: &mut ContextData) -> impl FnOnce(&mut Transpiler<'_>) + use<> {
         use bun_options_types::context::MacroOptions;
         use bun_options_types::offline_mode::OfflineMode;
+        use bun_resolver::package_json::MacroImportReplacementMap;
 
-        b.resolver.install = ctx.install.take();
-        b.resolver.opts.global_cache = ctx.debug.global_cache;
+        let install = ctx.install.take();
+        let global_cache = ctx.debug.global_cache;
         let offline = ctx
             .debug
             .offline_mode_setting
             .unwrap_or(OfflineMode::Online);
-        b.resolver.opts.install_preference = offline;
-        b.options.global_cache = ctx.debug.global_cache;
-        b.options.install_preference = offline;
-        b.resolver.env_loader = ::core::ptr::NonNull::new(b.env);
-        if ctx.runtime_options.eval.reads_configuration {
-            b.resolver.opts.packages_require_like_node();
+        let reads_configuration = ctx.runtime_options.eval.reads_configuration;
+        let minify_identifiers = ctx.bundler_options.minify_identifiers;
+        let minify_whitespace = ctx.bundler_options.minify_whitespace;
+        let ignore_dce_annotations = ctx.bundler_options.ignore_dce_annotations;
+        let no_macros = matches!(ctx.debug.macros, MacroOptions::Disable);
+        // `ContextData::MacroMap` and
+        // `BundleOptions::macro_remap` are both
+        // `ArrayHashMap<Box<[u8]>, ArrayHashMap<Box<[u8]>, Box<[u8]>>>`
+        // but with different hasher contexts (`Auto` vs
+        // `BoxedSliceContext`), so re-seat by iterating instead of move.
+        // Cold path (only hit when bunfig declares `[macros]`).
+        let mut macro_remap: Vec<(Box<[u8]>, MacroImportReplacementMap)> = Vec::new();
+        if let MacroOptions::Map(macros) = &ctx.debug.macros {
+            for (k, v) in macros.iter() {
+                let mut inner = MacroImportReplacementMap::default();
+                for (ik, iv) in v.iter() {
+                    inner.put(ik, iv.clone());
+                }
+                macro_remap.push((k.clone(), inner));
+            }
         }
 
-        b.options.minify_identifiers = ctx.bundler_options.minify_identifiers;
-        b.options.minify_whitespace = ctx.bundler_options.minify_whitespace;
-        b.options.ignore_dce_annotations = ctx.bundler_options.ignore_dce_annotations;
-        // resolver's forward-decl `BundleOptions` does not project
-        // `minify_*` (resolver never reads them).
-
-        match &mut ctx.debug.macros {
-            MacroOptions::Disable => b.options.no_macros = true,
-            MacroOptions::Map(macros) => {
-                // `ContextData::MacroMap` and
-                // `BundleOptions::macro_remap` are both
-                // `ArrayHashMap<Box<[u8]>, ArrayHashMap<Box<[u8]>, Box<[u8]>>>`
-                // but with different hasher contexts (`Auto` vs
-                // `BoxedSliceContext`), so re-seat by iterating instead of move.
-                // Cold path (only hit when bunfig declares `[macros]`).
-                for (k, v) in macros.iter() {
-                    let mut inner =
-                        bun_resolver::package_json::MacroImportReplacementMap::default();
-                    for (ik, iv) in v.iter() {
-                        inner.put(ik, iv.clone()).unwrap_or_oom();
-                    }
-                    b.options.macro_remap.put(k, inner).unwrap_or_oom();
-                }
+        move |b: &mut Transpiler<'_>| {
+            b.resolver.install = install;
+            b.resolver.opts.global_cache = global_cache;
+            b.resolver.opts.install_preference = offline;
+            b.options.global_cache = global_cache;
+            b.options.install_preference = offline;
+            b.resolver.env_loader = ::core::ptr::NonNull::new(b.env);
+            if reads_configuration {
+                b.resolver.opts.packages_require_like_node();
             }
-            MacroOptions::Unspecified => {}
+
+            b.options.minify_identifiers = minify_identifiers;
+            b.options.minify_whitespace = minify_whitespace;
+            b.options.ignore_dce_annotations = ignore_dce_annotations;
+            // resolver's forward-decl `BundleOptions` does not project
+            // `minify_*` (resolver never reads them).
+
+            if no_macros {
+                b.options.no_macros = true;
+            }
+            for (k, inner) in macro_remap {
+                b.options.macro_remap.put(&k, inner);
+            }
         }
     }
 
@@ -949,7 +948,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             };
             let mut entry_points = vec![path];
             entry_points.extend(ctx.preloads.iter().cloned());
-            crate::cli::run_compiled::start(ctx, entry_points, 0);
+            crate::cli::run_compiled::start(ctx, entry_points, 0, &Default::default());
         }
         crate::cli::run_compiled::read_no_environment_file_again(ctx);
 
@@ -1054,7 +1053,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
 
         // ctx → transpiler/resolver option mapping.
         let defines_ok = vm.transpiler.with_mut(|b| {
-            Self::wire_transpiler_from_ctx(b, ctx);
+            Self::transpiler_configuration(ctx)(b);
             b.options.env.behavior = api::DotEnvBehavior::LoadAllWithoutInlining;
             b.configure_defines().is_ok()
         });
@@ -1187,16 +1186,16 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         let entry: &'static [u8] = Box::leak(entry_path);
         vm.set_main(Some(entry));
 
-        let defines_ok = vm.transpiler.with_mut(|b| {
-            Self::wire_transpiler_from_ctx(b, ctx);
-
-            // `serve_plugins` / `bunfig_path` (standalone-only).
-            b.options.serve_plugins = ctx.args.serve_plugins.take().map(Vec::into_boxed_slice);
-            b.options.bunfig_path = ::core::mem::take(&mut ctx.args.bunfig_path);
-
+        let configure_from_ctx = Self::transpiler_configuration(ctx);
+        // `serve_plugins` / `bunfig_path` (standalone-only).
+        let serve_plugins = ctx.args.serve_plugins.take().map(Vec::into_boxed_slice);
+        let bunfig_path = ::core::mem::take(&mut ctx.args.bunfig_path);
+        let skips_env_files = graph.flags.contains(GraphFlags::DISABLE_DEFAULT_ENV_FILES);
+        let defines_ok = (vm.transpiler).configure_with_defines(skips_env_files, move |b| {
+            configure_from_ctx(b);
+            b.options.serve_plugins = serve_plugins;
+            b.options.bunfig_path = bunfig_path;
             bun_standalone_graph::StandaloneModuleGraph::apply_standalone_runtime_flags(b, graph);
-
-            b.configure_defines().is_ok()
         });
         if !defines_ok {
             crate::run_main::fail_with_build_error(vm);
@@ -1309,6 +1308,8 @@ impl Run<'_> {
             .on_unhandled_rejection_exception_list
             .get()
             .map(|p| unsafe { &mut *p.as_ptr() });
+        // `process.exit()` can come before the run ends by itself.
+        this.exit_handler.exit_code.set(1);
         this.run_error_handler(value, list);
         ANY_UNHANDLED.store(true, Ordering::Relaxed);
     }
@@ -1478,17 +1479,7 @@ impl Run<'_> {
             None => {}
             Some(Ok(promise)) => {
                 if promise.status() == PromiseStatus::Rejected {
-                    let result = promise.result(vm.jsc_vm());
-                    // A CJS entry runs synchronously in Node, so its top-level
-                    // throw is an uncaughtException; only an ESM entry
-                    // rejection reports origin "unhandledRejection".
-                    let origin = if vm.entry_point_is_commonjs() {
-                        ErrorOrigin::UncaughtException
-                    } else {
-                        ErrorOrigin::UnhandledRejection
-                    };
-                    let handled = vm.uncaught_exception(global, result, origin);
-                    promise.set_handled();
+                    let handled = report_rejected_entry_point(vm, global, promise);
                     vm.pending_internal_promise_reported_at
                         .set(vm.hot_reload_counter.get());
 
@@ -1559,44 +1550,17 @@ impl Run<'_> {
                 vm.auto_tick_active();
             }
 
-            if ctx.runtime_options.eval.eval_and_print {
-                let to_print: JSValue = 'brk: {
-                    let result = vm
-                        .entry_point_result
-                        .value
-                        .get()
-                        .unwrap_or(JSValue::UNDEFINED);
-                    if let Some(promise) = result.as_any_promise() {
-                        match promise.status() {
-                            PromiseStatus::Pending => {
-                                result.then2(
-                                    global,
-                                    JSValue::UNDEFINED,
-                                    crate::generated_bindgen::hw_exports::Bun__onResolveEntryPointResult,
-                                    crate::generated_bindgen::hw_exports::Bun__onRejectEntryPointResult,
-                                );
-                                vm.tick();
-                                vm.auto_tick_active();
-                                while vm.is_event_loop_alive() {
-                                    vm.tick();
-                                    vm.auto_tick_active();
-                                }
-                                break 'brk result;
-                            }
-                            _ => break 'brk promise.result(vm.jsc_vm()),
-                        }
-                    }
-                    result
-                };
-                bun_jsc::ConsoleObject::message_with_type_and_level(
-                    bun_jsc::ConsoleObject::MessageType::Log,
-                    bun_jsc::ConsoleObject::MessageLevel::Log,
-                    global,
-                    &[to_print],
-                );
+            let prints = ctx.runtime_options.eval.eval_and_print;
+            let entry_is_pending = (vm.pending_internal_promise())
+                .is_some_and(|it| it.status() == PromiseStatus::Pending);
+            if entry_is_pending {
+                unsettled_entry_point(vm, global, prints);
+            } else {
+                if prints {
+                    print_entry_point_result(vm, global);
+                }
+                vm.on_before_exit();
             }
-
-            vm.on_before_exit();
         }
 
         if !vm.log.msgs.is_empty() {
@@ -1611,10 +1575,17 @@ impl Run<'_> {
         if vm.unhandled_error_counter.get() > 0 {
             vm.exit_handler.requested.set(true);
         }
+        let had_unhandled = ANY_UNHANDLED.load(Ordering::Relaxed);
+        if had_unhandled {
+            vm.exit_handler.exit_code.set(1);
+        }
         vm.on_exit();
 
         if ANY_UNHANDLED.load(Ordering::Relaxed) {
-            print_unhandled_version_note(vm);
+            if !had_unhandled {
+                vm.exit_handler.exit_code.set(1);
+            }
+            print_unhandled_version_note();
         }
 
         // These create undefined references to externally-defined C symbols
@@ -1630,6 +1601,113 @@ impl Run<'_> {
             crate::napi::fix_dead_code_elimination
         );
         vm.global_exit();
+    }
+}
+
+/// Returns whether a listener handled the error.
+#[cold]
+fn report_rejected_entry_point(
+    vm: &VirtualMachine,
+    global: &JSGlobalObject,
+    promise: &bun_jsc::JSInternalPromise,
+) -> bool {
+    let result = promise.result(vm.jsc_vm());
+    // A CJS entry runs synchronously in Node, so its top-level
+    // throw is an uncaughtException; only an ESM entry
+    // rejection reports origin "unhandledRejection".
+    let origin = if vm.entry_point_is_commonjs() {
+        ErrorOrigin::UncaughtException
+    } else {
+        ErrorOrigin::UnhandledRejection
+    };
+    let handled = vm.uncaught_exception(global, result, origin);
+    promise.set_handled();
+    handled
+}
+
+/// `--print`
+fn print_entry_point_result(vm: &VirtualMachine, global: &JSGlobalObject) {
+    let to_print: JSValue = 'brk: {
+        let result = vm
+            .entry_point_result
+            .value
+            .get()
+            .unwrap_or(JSValue::UNDEFINED);
+        if let Some(promise) = result.as_any_promise() {
+            match promise.status() {
+                PromiseStatus::Pending => {
+                    result.then2(
+                        global,
+                        JSValue::UNDEFINED,
+                        crate::generated_bindgen::hw_exports::Bun__onResolveEntryPointResult,
+                        crate::generated_bindgen::hw_exports::Bun__onRejectEntryPointResult,
+                    );
+                    vm.tick();
+                    // Don't block: after an unhandled error the loop can still have active handles.
+                    vm.event_loop().wakeup();
+                    vm.auto_tick_active();
+                    while vm.is_event_loop_alive() {
+                        vm.tick();
+                        vm.auto_tick_active();
+                    }
+                    break 'brk result;
+                }
+                _ => break 'brk promise.result(vm.jsc_vm()),
+            }
+        }
+        result
+    };
+    bun_jsc::ConsoleObject::message_with_type_and_level(
+        bun_jsc::ConsoleObject::MessageType::Log,
+        bun_jsc::ConsoleObject::MessageLevel::Log,
+        global,
+        &[to_print],
+    );
+}
+
+/// `on_before_exit` for an entry point that only a 'beforeExit' listener can still settle.
+#[cold]
+#[inline(never)]
+#[cfg_attr(
+    any(target_os = "linux", target_os = "android"),
+    unsafe(link_section = ".text.unlikely.unsettled_entry_point")
+)]
+fn unsettled_entry_point(vm: &VirtualMachine, global: &JSGlobalObject, prints: bool) {
+    let Some(promise) = vm.pending_internal_promise() else {
+        return;
+    };
+    // A rejection of the last turn still has to reach its listeners, and they can settle the entry point or start work.
+    let has_jobs = || bun_jsc::cpp::Bun__hasJobsForCheckpoint(global);
+    // The rejection tracker doesn't cover this promise.
+    let mut is_reported = false;
+    let mut report_rejection = || {
+        if !is_reported && promise.status() == PromiseStatus::Rejected {
+            is_reported = true;
+            if !report_rejected_entry_point(vm, global, promise) {
+                exit_with_unhandled_note(vm);
+            }
+            vm.tick();
+        }
+    };
+    // As in Node, 'beforeExit' comes again only behind work of the loop.
+    let mut loop_was_alive = true;
+    while loop_was_alive && vm.emit_before_exit() {
+        report_rejection();
+        loop_was_alive = vm.is_event_loop_alive();
+        while vm.is_event_loop_alive() || has_jobs() {
+            vm.tick();
+            report_rejection();
+            if vm.is_event_loop_alive() {
+                vm.event_loop().auto_tick();
+                report_rejection();
+                loop_was_alive = true;
+            }
+        }
+    }
+    match promise.status() {
+        PromiseStatus::Pending => vm.report_unsettled_entry_point(),
+        PromiseStatus::Fulfilled if prints => print_entry_point_result(vm, global),
+        PromiseStatus::Fulfilled | PromiseStatus::Rejected => {}
     }
 }
 
@@ -1661,8 +1739,7 @@ fn exit_with_unhandled_note(vm: &VirtualMachine) -> ! {
     vm.exit_handler.requested.set(true);
     vm.on_exit();
     if ANY_UNHANDLED.load(Ordering::Relaxed) {
-        bun_sourcemap::SavedSourceMap::MissingSourceMapNoteInfo::print();
-        pretty_errorln!("<r>\n<d>{}<r>", Global::unhandled_error_bun_version_string,);
+        print_unhandled_version_note();
     }
     vm.global_exit();
 }
@@ -1689,15 +1766,14 @@ fn entry_point_load_failed(vm: &VirtualMachine, err: &crate::Error) -> ! {
 }
 
 /// Cold tail of `Run::start` when `ANY_UNHANDLED` tripped on an otherwise-clean
-/// exit: bump the exit code and print the sourcemap note + version string.
+/// exit: print the sourcemap note + version string.
 #[cold]
 #[inline(never)]
 #[cfg_attr(
     any(target_os = "linux", target_os = "android"),
     unsafe(link_section = ".text.unlikely.print_unhandled_version_note")
 )]
-fn print_unhandled_version_note(vm: &VirtualMachine) {
-    vm.exit_handler.exit_code.set(1);
+fn print_unhandled_version_note() {
     bun_sourcemap::SavedSourceMap::MissingSourceMapNoteInfo::print();
     pretty_errorln!("<r>\n<d>{}<r>", Global::unhandled_error_bun_version_string,);
 }
@@ -1762,7 +1838,7 @@ impl RunCommand {
         {
             let shim_dir = bun_install::RunCommand::windows_node_shim_dir()
                 .ok_or(crate::Error::FailedToGetTempPath)?;
-            let mut node = Path::from(&shim_dir);
+            let mut node = Path::from(shim_dir);
             node.push(b"node.exe");
             let stored: &'static [u8] = cli_arena().alloc_slice_copy(node.as_bytes_with_nul());
             Ok(ZStr::from_slice_with_nul(stored))
@@ -1815,11 +1891,7 @@ impl RunCommand {
             cwd,
             force_using_bun,
         )?;
-        this_transpiler
-            .env_mut()
-            .map
-            .put(b"PATH", &new_path)
-            .unwrap_or_oom();
+        this_transpiler.env_mut().map.put(b"PATH", &new_path);
         Ok(())
     }
 
@@ -1845,21 +1917,13 @@ impl RunCommand {
             op.clone_from(&path);
         }
 
-        let bun_node_exe = Self::bun_node_file_utf8()?;
-        let bun_node_dir_win =
-            bun_paths::dirname(bun_node_exe.as_bytes()).ok_or(crate::Error::FailedToGetTempPath)?;
-        let found_node = env_loader
-            .load_node_js_config(
-                bun_paths::fs::FileSystem::instance(),
-                if force_using_bun {
-                    bun_node_exe.as_bytes()
-                } else {
-                    b""
-                },
-            )
-            .unwrap_or(false);
-
-        let mut needs_to_force_bun = force_using_bun || !found_node;
+        let fs = bun_paths::fs::FileSystem::instance();
+        let found_node = !force_using_bun && env_loader.load_node_js_config(fs, b"");
+        // Windows is asked about several folders for this one.
+        let bun_node_exe = match found_node {
+            true => None,
+            false => Some(Self::bun_node_file_utf8()?.as_bytes()),
+        };
         let mut optional_bun_self_path: &[u8] = b"";
 
         let mut new_path_len: usize = path.len() + 2;
@@ -1872,13 +1936,13 @@ impl RunCommand {
             new_path_len += dir.len() + b"/node_modules/.bin:".len();
         }
 
-        if needs_to_force_bun {
-            new_path_len += bun_node_dir_win.len() + 1;
+        if let Some(bun_node_exe) = bun_node_exe {
+            new_path_len += bun_node_exe.len() + 1;
         }
 
         let mut new_path: Vec<u8> = Vec::with_capacity(new_path_len);
 
-        if needs_to_force_bun {
+        if let Some(bun_node_exe) = bun_node_exe {
             match Self::create_fake_temporary_node_executable(
                 &mut new_path,
                 &mut optional_bun_self_path,
@@ -1891,25 +1955,14 @@ impl RunCommand {
                 ),
             }
 
-            if !force_using_bun {
-                let env_mut = &mut *env_loader;
-                env_mut
-                    .map
-                    .put(b"NODE", bun_node_exe.as_bytes())
-                    .unwrap_or_oom();
-                env_mut
-                    .map
-                    .put(b"npm_node_execpath", bun_node_exe.as_bytes())
-                    .unwrap_or_oom();
-                env_mut
-                    .map
-                    .put(b"npm_execpath", optional_bun_self_path)
-                    .unwrap_or_oom();
+            if force_using_bun {
+                let _ = env_loader.load_node_js_config(fs, bun_node_exe);
+            } else {
+                env_loader.map.put(b"NODE", bun_node_exe);
+                env_loader.map.put(b"npm_node_execpath", bun_node_exe);
+                env_loader.map.put(b"npm_execpath", optional_bun_self_path);
             }
-
-            needs_to_force_bun = false;
         }
-        let _ = needs_to_force_bun;
 
         {
             if !package_json_dir.is_empty() {
@@ -2301,10 +2354,7 @@ impl RunCommand {
             force_using_bun,
         )?;
         let env_loader: &mut DotEnv::Loader = this_transpiler.env_mut();
-        env_loader
-            .map
-            .put(b"npm_command", b"run-script")
-            .expect("unreachable");
+        env_loader.map.put(b"npm_command", b"run-script");
 
         let root_dir = root_dir_info;
 
@@ -2322,7 +2372,7 @@ impl RunCommand {
 
         // ── stdin (`bun run -`) ─────────────────────────────────────────────
         if matches!(target_name, [b'-']) {
-            return Self::exec_stdin(ctx);
+            return Ok(Self::exec_stdin(ctx));
         }
 
         // ── package.json script lookup ──────────────────────────────────────
@@ -2339,10 +2389,7 @@ impl RunCommand {
                             long_running: false,
                             ..Default::default()
                         });
-                        env_loader
-                            .map
-                            .put(b"npm_lifecycle_event", target_name)
-                            .expect("unreachable");
+                        env_loader.map.put(b"npm_lifecycle_event", target_name);
 
                         // allocate enough to hold "post${scriptname}"
                         // byte 0 is a placeholder so the "pre" slice
@@ -2771,7 +2818,8 @@ impl RunCommand {
 
     /// `bun run -` — read script from stdin into `ctx.runtime_options.eval`
     /// and boot the VM with the synthetic `[stdin]` path.
-    fn exec_stdin(ctx: &mut ContextData) -> crate::Result<bool> {
+    #[must_use]
+    fn exec_stdin(ctx: &mut ContextData) -> bool {
         bun_core::scoped_log!(RUN_LOG, "Executing from stdin");
 
         // read from stdin
@@ -2784,7 +2832,7 @@ impl RunCommand {
             .read_to_end_into(&mut list)
             .is_err()
         {
-            return Ok(false);
+            return false;
         }
         ctx.runtime_options.eval.script = list.leak();
 
@@ -2803,7 +2851,7 @@ impl RunCommand {
         if let Err(err) = Self::boot(ctx, synthetic_entry_point(b"[stdin]"), None) {
             Self::boot_failed_exit(ctx, b"-", &err);
         }
-        Ok(true)
+        true
     }
 
     /// `bun --interactive` — boots the embedded `eval/node-repl.ts` script,
@@ -3000,10 +3048,7 @@ impl RunCommand {
             if !u.starts_with(b"http://") && !u.starts_with(b"https://") {
                 continue;
             }
-            let Ok(gop) = seen.get_or_put(u) else {
-                continue;
-            };
-            if gop.found_existing {
+            if seen.fetch_put(u, ()).is_some() {
                 continue;
             }
             if remote_urls.try_reserve(1).is_err() {
@@ -3168,7 +3213,7 @@ impl RunCommand {
             Ok(Some(r)) => r,
         };
 
-        let _ = Output::writer().write_all(&rendered);
+        Output::writer().write_all(&rendered);
         Output::flush();
         // Temp files prefetchRemoteImages() wrote are deliberately NOT
         // unlinked here. Output.flush() only guarantees the APC bytes
@@ -3187,7 +3232,7 @@ impl RunCommand {
         ctx: &mut ContextData,
         default_completions: Option<&'static [&'static [u8]]>,
         reject_list: &[&[u8]],
-    ) -> crate::Result<ShellCompletions> {
+    ) -> ShellCompletions {
         let mut shell_out = ShellCompletions::default();
         if FILTER != Filter::ScriptExclude {
             if let Some(defaults) = default_completions {
@@ -3198,7 +3243,7 @@ impl RunCommand {
         let args = ctx.args.clone();
 
         let Ok(mut this_transpiler) = Transpiler::init(cli_arena(), ctx.log, args, None) else {
-            return Ok(shell_out);
+            return shell_out;
         };
         this_transpiler.options.env.behavior = api::DotEnvBehavior::LoadAll;
         this_transpiler.options.env.prefix = Box::default();
@@ -3219,11 +3264,11 @@ impl RunCommand {
         else {
             this_transpiler.resolver.care_about_bin_folder = false;
             this_transpiler.resolver.care_about_scripts = false;
-            return Ok(shell_out);
+            return shell_out;
         };
 
         {
-            this_transpiler.env_mut().load_process()?;
+            this_transpiler.env_mut().load_process();
 
             if let Some(node_env) = this_transpiler.env().get(b"NODE_ENV") {
                 if node_env == b"production" {
@@ -3243,9 +3288,9 @@ impl RunCommand {
 
         if FILTER != Filter::ScriptExclude {
             if let Some(defaults) = default_completions {
-                results.ensure_unused_capacity(defaults.len())?;
+                results.ensure_unused_capacity(defaults.len());
                 for item in defaults {
-                    let _ = results.get_or_put(Box::from(*item));
+                    results.insert(Box::from(*item), ());
                 }
             }
         }
@@ -3275,7 +3320,7 @@ impl RunCommand {
                                 else {
                                     continue;
                                 };
-                                let _ = results.get_or_put(Box::from(appended))?;
+                                results.insert(Box::from(appended), ());
                             }
                         }
                     }
@@ -3311,7 +3356,7 @@ impl RunCommand {
                             else {
                                 continue;
                             };
-                            let _ = results.get_or_put(Box::from(appended))?;
+                            results.insert(Box::from(appended), ());
                         }
                     }
                 }
@@ -3326,7 +3371,7 @@ impl RunCommand {
         {
             if let Some(package_json) = root_dir_info.enclosing_package_json {
                 if let Some(scripts) = package_json.scripts.as_deref() {
-                    results.ensure_unused_capacity(scripts.count())?;
+                    results.ensure_unused_capacity(scripts.count());
                     if FILTER == Filter::ScriptAndDescriptions {
                         descriptions.reserve(scripts.count());
                     }
@@ -3363,10 +3408,9 @@ impl RunCommand {
                             }
                         }
 
-                        // Capacity reserved by `ensure_unused_capacity`
-                        // above; `assume_capacity` skips the grow check and
-                        // avoids a redundant alloc when the key is a duplicate.
-                        let entry_item = results.get_or_put_assume_capacity(Box::from(key));
+                        let entry_item = results.entry(Box::from(key));
+                        let index = entry_item.index();
+                        entry_item.insert(());
 
                         if FILTER == Filter::ScriptAndDescriptions && max_description_len > 0 {
                             let mut description: &[u8] = command;
@@ -3422,7 +3466,7 @@ impl RunCommand {
                                 }
                             }
 
-                            descriptions.insert(entry_item.index, description);
+                            descriptions.insert(index, description);
                         }
                     }
                 }
@@ -3444,7 +3488,7 @@ impl RunCommand {
         shell_out.descriptions =
             std::borrow::Cow::Borrowed(cli_arena().alloc_slice_copy(&descriptions));
 
-        Ok(shell_out)
+        shell_out
     }
 }
 

@@ -181,12 +181,12 @@ impl<'a> ProcessHandle<'a> {
             // Copy to owned — `original_path` borrows env.map which is
             // mutated by put() below.
             let original_path: Box<[u8]> = env.map.get(b"PATH").unwrap_or(b"").into();
-            let _ = env.map.put(b"PATH", &handle.output.config.PATH);
+            env.map.put(b"PATH", &handle.output.config.PATH);
             // Restores PATH unconditionally at block exit (success OR error).
             // Keep the guard armed for the whole block so `?` early-returns also
             // restore.
             let mut env = scopeguard::guard(env, |env| {
-                let _ = env.map.put(b"PATH", &original_path);
+                env.map.put(b"PATH", &original_path);
             });
             let envp = crate::cli::script_or_command::with_package_script(
                 &mut env,
@@ -457,8 +457,8 @@ impl<'a> State<'a> {
                 elided_count: 0,
             };
         }
-        if data[data.len() - 1] == b'\n' {
-            data = &data[0..data.len() - 1];
+        if let [rest @ .., b'\n'] = data {
+            data = rest;
         }
         let Some(max_lines_val) = max_lines else {
             return ElideResult {
@@ -760,8 +760,8 @@ pub(crate) fn run_scripts_with_filter(
     // Never returns normally; Result<Infallible, _> keeps `?` support.
     // Own the slice — `ctx` is reborrowed `&mut` for
     // `configure_env_for_run` below while `script_name` is still live.
-    let script_name_owned: Box<[u8]> = if ctx.positionals.len() > 1 {
-        ctx.positionals[1].clone()
+    let script_name_owned: Box<[u8]> = if let Some(second) = ctx.positionals.get(1) {
+        second.clone()
     } else if let Some(first) = ctx.positionals.first() {
         first.clone()
     } else {
@@ -830,13 +830,13 @@ pub(crate) fn run_scripts_with_filter(
             // we leak this
             let mut copy_script: Vec<u8> = Vec::with_capacity(copy_script_capacity);
 
-            RunCommand::replace_package_manager_run(&mut copy_script, original_content)?;
+            RunCommand::replace_package_manager_run(&mut copy_script, original_content);
             let len_command_only = copy_script.len();
 
             for part in &ctx.passthrough {
                 copy_script.push(b' ');
                 if crate::shell::needs_escape_utf8_ascii_latin1(part) {
-                    crate::shell::escape_8bit::<true, false>(part, &mut copy_script)?;
+                    crate::shell::escape_8bit::<true, false>(part, &mut copy_script);
                 } else {
                     copy_script.extend_from_slice(part);
                 }
@@ -955,7 +955,7 @@ pub(crate) fn run_scripts_with_filter(
         env: this_transpiler.env,
     };
     for (i, script) in scripts.iter().enumerate() {
-        map.get_or_put(&script.package_name)?.value_ptr.push(i);
+        map.entry_ref(&script.package_name).or_default().push(i);
     }
     // compute dependencies (TODO: maybe we should do this only in a workspace?)
     for (i, script) in scripts.iter().enumerate() {

@@ -7,6 +7,7 @@ use bun_core::{Global, Output, ZBox, ZStr, fmt as bun_fmt, strings};
 use bun_sys::{self as sys, Dir, E, Fd, File, O, walker_skippable};
 use bun_wyhash::Wyhash;
 
+use crate::PackageID;
 use crate::PackageManager;
 use crate::bun_fs::FileSystem;
 use crate::dependency;
@@ -211,7 +212,7 @@ fn lockfile_entries(pm: &mut PackageManager) -> Vec<LockfileEntry> {
     // A bundled dependency ships inside its parent's entry and doesn't have its own.
     let anywhere = reachable::Options {
         bundled: false,
-        ..reachable::Options::all(0)
+        ..reachable::Options::all(PackageID::ROOT)
     };
     let here = reachable::Options {
         platform: Some((pm.options.cpu, pm.options.os, pm.options.libc)),
@@ -223,7 +224,7 @@ fn lockfile_entries(pm: &mut PackageManager) -> Vec<LockfileEntry> {
 
     let mut entries: Vec<LockfileEntry> = Vec::new();
     let mut path_buf = bun_paths::path_buffer_pool::get();
-    for i in 0..pm.lockfile.packages.len() {
+    for i in pm.lockfile.packages.items_resolution().ids() {
         let resolution = pm.lockfile.packages.items_resolution()[i];
         if !wanted.is_set(i)
             || !matches!(
@@ -417,7 +418,7 @@ fn pack_entry(
     w.hasher = Wyhash::init(0);
     w.hasher.update(name.as_bytes());
 
-    let mut walker = bun_core::handle_oom(walker_skippable::walk(dir.fd(), &[], &[]));
+    let mut walker = walker_skippable::walk(dir.fd(), &[], &[]);
     walker.resolve_unknown_entry_types = true;
     #[cfg(unix)]
     let mut target_buf = bun_paths::path_buffer_pool::get();
@@ -744,7 +745,9 @@ fn unpack_package(
     }
 
     #[cfg(unix)]
-    if bun_archive::create_deferred_symlinks(dir.fd(), &links, false) as usize != links.len() {
+    if bun_archive::create_deferred_symlinks(dir.fd(), &links, &mut |_, _| {})? as usize
+        != links.len()
+    {
         return Err(r.refuse("symlink collides with another entry", name.as_bytes()));
     }
     // Windows requires the directory to be closed before it's renamed.

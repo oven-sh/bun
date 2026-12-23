@@ -476,19 +476,16 @@ describe.todoIf(isBroken && isIntelMacOS)(
 });
 
 it("should display a welcome message when the response value type is incorrect", async () => {
-  await runTest(
-    {
-      // @ts-ignore
-      fetch(req) {
-        return Symbol("invalid response type");
-      },
+  using server = Bun.serve({
+    port: 0,
+    development: true,
+    // @ts-ignore
+    fetch(req) {
+      return Symbol("invalid response type");
     },
-    async server => {
-      const response = await fetch(server.url.origin);
-      const text = await response.text();
-      expect(text).toContain("Welcome to Bun!");
-    },
-  );
+  });
+  const response = await fetch(server.url.origin);
+  expect(await response.text()).toContain("Welcome to Bun!");
 });
 
 // The async handler path already reported non-Response returns to stderr; the
@@ -2997,10 +2994,30 @@ describe("should support Content-Range with Bun.file()", () => {
     });
   }
 
+  // A negative index of slice() counts from the end: https://w3c.github.io/FileAPI/#slice-blob
+  const rangesFromEnd = [
+    [-(full.byteLength / 2) | 0, Infinity], // Was empty up to Bun 1.5.
+    [-10, -5],
+    [-1, full.byteLength],
+    [-full.byteLength - 5, 20],
+  ];
+
+  for (const [start, end] of rangesFromEnd) {
+    it(`range from the end: ${start} - ${end}`, async () => {
+      await getServer(async server => {
+        const response = await fetch(`${server.url.origin}/?start=${start}&end=${end}`);
+        const expected = full.slice(start, end);
+        const first = Math.max(full.byteLength + start, 0);
+        expect(new Uint8Array(await response.arrayBuffer())).toEqual(expected);
+        expect(response.status).toBe(206);
+        expect(response.headers.get("Content-Range")).toBe(`bytes ${first}-${first + expected.byteLength - 1}/*`);
+      });
+    });
+  }
+
   const badRanges = [
     [10, NaN],
     [10, -Infinity],
-    [-(full.byteLength / 2) | 0, Infinity],
     [-(full.byteLength / 2) | 0, -Infinity],
     [full.byteLength + 100, full.byteLength],
     [full.byteLength + 100, full.byteLength + 100],
@@ -4427,6 +4444,64 @@ describe("idle timeout with a forced sweep", () => {
       },
     );
 
+    it.skipIf(!isLinux || isMusl)("gives up on the oldest clients that upload once no idle one is left", async () => {
+      const long = 1024 * 1024;
+      const script = `
+        const tls = ${JSON.stringify(secure ? tls : undefined)};
+        function fetch(request) {
+          const body = request.url.endsWith("/long") ? Buffer.alloc(${long}) : "bye";
+          return new Response(body, { headers: { Connection: "close" } });
+        }
+        console.log(Bun.serve({ port: 0, hostname: "127.0.0.1", tls, fetch }).port);`;
+      await using proc = Bun.spawn({
+        cmd: ["/bin/sh", "-c", `ulimit -n 64 && exec "$@"`, "sh", bunExe(), "-e", script],
+        env: bunEnv,
+        stderr: "inherit",
+      });
+      const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
+      const clients: net.Socket[] = [];
+      const write = (client: net.Socket, data: string | Buffer) => new Promise(resolve => client.write(data, resolve));
+      async function uploadBehindResponse() {
+        const client = halfOpenClient(port, secure).setNoDelay(true);
+        clients.push(client);
+        let reply = "";
+        client.on("data", data => (reply += data));
+        client.write("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n");
+        await once(client, "end");
+        expect(reply).toEndWith("bye");
+        await write(client, Buffer.alloc(4096));
+        return client;
+      }
+      try {
+        const readsLate = halfOpenClient(port, secure).setNoDelay(true).pause();
+        clients.push(readsLate);
+        await once(readsLate, secure ? "secureConnect" : "connect");
+        setSocketOptions(readsLate, 2 /* SO_RCVBUF */, 64 * 1024);
+        await write(readsLate, "GET /long HTTP/1.1\r\nHost: x\r\n\r\n");
+        const oldest = await uploadBehindResponse();
+        // More than there are descriptors for.
+        while (clients.length < 64) await uploadBehindResponse();
+        // It came with the oldest, so the timeout of a closing connection would end both at once.
+        const younger = clients[36];
+        while (!oldest.destroyed) {
+          // A server that has closed resets the connection for this byte.
+          await write(oldest, "x");
+          await uploadBehindResponse();
+        }
+        // Behind the end a client hears of a reset only from the write after the one that brought it.
+        for (let i = 0; i < 2; i++) {
+          await write(younger, "x");
+          await uploadBehindResponse();
+        }
+        expect(younger.destroyed).toBe(false);
+        let received = 0;
+        for await (const chunk of readsLate) received += chunk.length;
+        expect(received).toBeGreaterThan(long);
+      } finally {
+        for (const client of clients) client.destroy();
+      }
+    });
+
     const last = (framing = "") => `POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n${framing}\r\n`;
     const twoBytes = last("Content-Length: 2\r\n");
     describe.each(["right away", "later"])("that is sent %s", when => {
@@ -4538,15 +4613,21 @@ describe("idle timeout with a forced sweep", () => {
       expect(batches.most).toBeLessThanOrEqual(32 + 16);
     });
 
-    it("is not held to the smallest batch", async () => {
-      // The clients fill the queue meanwhile.
-      using batches = serveClosing(() => void (batches.most === 1 && Bun.sleepSync(20)));
-      // A process that loses the CPU in the middle of a batch gets the smallest one.
-      for (let attempt = 0; attempt < 20 && batches.most <= 32; attempt++) {
-        batches.most = 0;
+    it("is not cut short by a slow handler", async () => {
+      let served = 0;
+      let firstBatch = 0;
+      using batches = serveClosing(() => {
+        if (++served > 1) return;
+        setImmediate(() => (firstBatch = served));
+        // Long enough to use up a 50 ms limit on the batch, if there were one.
+        Bun.sleepSync(60);
+      });
+      // The clients fill the queue during the slow handler, unless they lose the CPU.
+      for (let attempt = 0; attempt < 20 && firstBatch <= 32; attempt++) {
+        served = 0;
         expect(await bunRun(["-e", requests(batches.port, 100, 1)])).toSpawn("");
       }
-      expect(batches.most).toBeGreaterThan(32);
+      expect(firstBatch).toBeGreaterThan(32);
     });
   });
 
@@ -5607,8 +5688,6 @@ describe.concurrent("request body backpressure", () => {
   });
 
   it("resumes a paused request body when the handler calls Bun.write(file, req)", async () => {
-    // Bun.write on a Locked body installs on_receive_value without creating a
-    // ByteStream; the pre-stream pause must release via on_start_buffering.
     const TOTAL = 32 * 1024 * 1024;
     const gate = Promise.withResolvers<void>();
     const serverDone = Promise.withResolvers<number>();

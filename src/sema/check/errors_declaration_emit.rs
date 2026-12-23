@@ -44,7 +44,7 @@ mod publish;
 
 use commonjs::{can_transform_cjs_require_to_import, is_cjs_require_importable_binding};
 
-pub use publish::{DeclaredImport, ExportKind, Linkage, NamedGlobal};
+pub use publish::{DeclaredImport, ExportKind, Linkage, NamedGlobal, Untyped, names_declared_by};
 
 /// `endOfChain` of `getSymbolChain`
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -1064,17 +1064,27 @@ impl<'p, 's> Checker<'p, 's> {
         at: Enclosing,
         fake_locals: Vec<(Atom, SymFlags, Option<Sym>)>,
     ) -> (bool, Vec<Sym>) {
-        // A nested query has its own locals.
-        let outer = std::mem::replace(&mut self.emit_resolver_links.fake_locals, fake_locals);
-        let mut chain =
-            self.symbol_chain_ex(symbol, at, meaning, yield_module_symbol, EndOfChain::Yes);
-        self.emit_resolver_links.fake_locals = outer;
+        let mut chain = self.with_fake_locals(fake_locals, |c| {
+            c.symbol_chain_ex(symbol, at, meaning, yield_module_symbol, EndOfChain::Yes)
+        });
         let starts_with_global_this =
             chain.len() > 1 && chain[0] == self.files().global_this_symbol;
         if starts_with_global_this {
             chain.remove(0);
         }
         (starts_with_global_this, chain)
+    }
+
+    pub(super) fn with_fake_locals<T>(
+        &mut self,
+        fake_locals: Vec<(Atom, SymFlags, Option<Sym>)>,
+        query: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        // A nested query has its own locals.
+        let outer = std::mem::replace(&mut self.emit_resolver_links.fake_locals, fake_locals);
+        let result = query(self);
+        self.emit_resolver_links.fake_locals = outer;
+        result
     }
 
     /// `IsTypeSymbolAccessible`
@@ -1968,7 +1978,12 @@ impl<'p, 's> Checker<'p, 's> {
         {
             candidates.push(vec![symbol]);
         }
+        // "A qualified type name can only reference exports with identifier names; values can use element access"
+        let needs_identifier = ignores_qualification && !meaning.flags().contains(SymFlags::VALUE);
         for alias in self.aliases_to_try(table, at, ignores_qualification) {
+            if needs_identifier && !self.is_identifier_export_name(self.name_of(alias)) {
+                continue;
+            }
             // While a message is printed, `resolveAlias` reports the errors of an alias that isn't checked.
             if self.serialization_level != 0 {
                 self.note_alias_looked_up(alias);
@@ -2245,6 +2260,12 @@ impl<'p, 's> Checker<'p, 's> {
         false
     }
 
+    /// `isIdentifierExportName`: true if `name` can follow the dot of `import("a").b`. That of `export { x as "a b" }`
+    /// can't.
+    fn is_identifier_export_name(&self, name: Atom) -> bool {
+        crate::verify::is_identifier_text(self.atoms().bytes(name))
+    }
+
     /// `getAliasForSymbolInContainer`
     fn alias_for_symbol_in_container(&mut self, container: Sym, symbol: Sym) -> Option<Sym> {
         if Some(container) == self.parent_of_symbol(symbol) {
@@ -2260,14 +2281,15 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let name = self.name_of(symbol);
         if let Some(quick) = self.export_of_symbol(container, name)
+            && self.is_identifier_export_name(name)
             && self.is_same_reference(quick, symbol)
         {
             return Some(quick);
         }
         let exports = self.exports_of_symbol(container);
         let mut same = Vec::new();
-        for &(_, exported) in exports.iter() {
-            if self.is_same_reference(exported, symbol) {
+        for &(name, exported) in exports.iter() {
+            if self.is_identifier_export_name(name) && self.is_same_reference(exported, symbol) {
                 same.push(exported);
             }
         }
@@ -2378,13 +2400,6 @@ impl<'p, 's> Checker<'p, 's> {
         modules
     }
 
-    /// True if `exporting_modules` resolves the exports of `file`.
-    pub(super) fn is_searched_for_exports(&self, file: FileId) -> bool {
-        let module = self.files().module(file);
-        // A leaf file doesn't export aliases. The task that checks it frees its HIR (`Files::free_tree`).
-        !module.is_leaf() && module.facts.has_module_syntax
-    }
-
     /// `buildExternalModuleContainerIndex`, on the first call for the program.
     ///
     /// Resolving an export can close a cycle, and what the index says of that export depends on where the cycle was
@@ -2454,7 +2469,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     fn add_exports_of_module(&mut self, index: &mut ExportingModules, file: FileId, position: u32) {
-        if self.was_discarded() || !self.is_searched_for_exports(file) {
+        if self.was_discarded() || !self.files().module(file).is_searched_for_exports() {
             return;
         }
         #[cfg(any(test, feature = "test_support"))]
@@ -2464,8 +2479,13 @@ impl<'p, 's> Checker<'p, 's> {
         let module = files.file_symbol(file);
         let equals = files.export(module, known::export_equals);
         let exports = self.exports_of_symbol(module);
-        for exported in equals.into_iter().chain(exports.iter().map(|it| it.1)) {
-            if let AliasTarget::Symbol(target) = self.merged_resolved_symbol(exported) {
+        let named = exports
+            .iter()
+            .map(|&(name, exported)| (Some(name), exported));
+        for (name, exported) in equals.map(|it| (None, it)).into_iter().chain(named) {
+            if name.is_none_or(|name| self.is_identifier_export_name(name))
+                && let AliasTarget::Symbol(target) = self.merged_resolved_symbol(exported)
+            {
                 let positions = index.by_target.entry(target).or_default();
                 if positions.last() != Some(&position) {
                     positions.push(position);
@@ -3089,9 +3109,8 @@ impl<'p> SymbolTracker<'p> for SymbolTrackerImpl {
 
     /// `ReportTruncationError`, which isn't deferred.
     fn report_truncation_error(&mut self, c: &mut Checker<'p, '_>) {
-        if self.error_location().is_some() {
-            let location =
-                c.get_error_range_for_node(self.current_source_file, self.error_location());
+        if let Some(node) = self.error_location().some() {
+            let location = c.get_error_range_for_node(self.current_source_file, node);
             self.add_diagnostic(location, 7056, Vec::new());
         }
     }

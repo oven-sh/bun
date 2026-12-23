@@ -280,6 +280,8 @@ fn put_inline<A, S: Put>(_: A, sink: &mut S, id: u32) { let id = id + const { si
 fn put_width<S: Put>(sink: &mut S, id: u32) { let id = id + width(sink); puts!(sink, id); }
 fn put_swap<S: Put>(sink: &mut S, other: &mut S, id: u32) { puts!(sink, id); std::mem::swap(sink, other); }
 
+fn put_less<T: PartialOrd>(a: &T, b: &T, id: u32, sink: &mut u32) { puts!(if a < b { &mut *sink } else { return } as &mut dyn Put, id); }
+
 // Flagged: its callee does nothing else either.
 fn put_flush<S: Put>(sink: &mut S, id: u32) { puts!(sink, id); flush(sink); }
 
@@ -291,6 +293,7 @@ macro_rules! put_all {
         put_inline(1, &mut $it, 1);
         put_width(&mut $it, 1);
         put_swap(&mut $it, &mut $it, 1);
+        put_less(&$it, &$it, 1, &mut 0);
         put_flush(&mut $it, 1);
     )*};
 }

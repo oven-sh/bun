@@ -39,18 +39,21 @@ pub(crate) fn parse<'a>(
         );
     };
 
+    // SAFETY: parsing runs no JavaScript. Nor does making the result: its keys are primitives, and its properties are
+    // defined and not set. What throws returns without reading `input` again.
+    let global = unsafe { cx.heap.global() };
+
     // Bytes (TypedArray, ArrayBuffer, DataView, Blob) go through BOM /
     // UTF-16 / declared-encoding detection. A string is already-decoded text
     // whose encoding declaration must not be acted upon: a Latin-1 string is
     // parsed byte-per-character as is, a UTF-16 one by its code units.
     let text;
-    let mut copy = Vec::new();
+    let stable;
     let mut utf16 = None;
     let (bytes, encoding): (&[u8], _) = match input {
         StringOrJsBytes::Bytes(bytes) => {
-            // The parser reads a byte more than once, and the result's strings are made from the input.
-            let bytes = bytes.get_or_copy_if_shared(&cx.heap, &mut copy)?;
-            (bytes, xml::InputEncoding::Bytes)
+            stable = super::text_format_bytes(global, &cx.heap, bytes)?;
+            (&stable, xml::InputEncoding::Bytes)
         }
         StringOrJsBytes::String(string) => {
             text = string;
@@ -63,9 +66,6 @@ pub(crate) fn parse<'a>(
             }
         }
     };
-    // SAFETY: parsing runs no JavaScript. Nor does making the result: its keys are primitives, and its properties are
-    // defined and not set. What throws returns without reading `input` again.
-    let global = unsafe { cx.heap.global() };
 
     super::with_text_format_source(global, bytes, b"input.xml", |arena, log, source| {
         bun_core::analytics::Features::xml_parse_inc();
@@ -79,8 +79,7 @@ pub(crate) fn parse<'a>(
         if matches!(result, Err(bun_parsers::Error::NeedsWiderEncoding)) {
             // A character reference the Latin-1 result cannot hold: once
             // more, over the same text as UTF-8.
-            utf8 = strings::allocate_latin1_into_utf8(&source.contents)
-                .map_err(|_| JsError::OutOfMemory)?;
+            utf8 = strings::allocate_latin1_into_utf8(&source.contents);
             utf8_source = bun_ast::Source::init_path_string(b"input.xml", &utf8[..]);
             *log = bun_ast::Log::init();
             let options = xml::Options {
@@ -280,12 +279,7 @@ fn skipped(value: JSValue) -> bool {
 
 impl Stringifier {
     fn mark_visiting(&mut self, global: &JSGlobalObject, value: JSValue) -> StringifyResult<()> {
-        let was_present = self
-            .visiting
-            .get_or_put(value)
-            .map_err(|_| StringifyError::Js(JsError::OutOfMemory))?
-            .found_existing;
-        if was_present {
+        if self.visiting.insert(value, ()).is_some() {
             return Err(global
                 .throw(format_args!("Converting circular structure to XML"))
                 .into());

@@ -7,6 +7,9 @@ use crate::check::services::SignatureKind;
 use bun_sort::{SharedSort, SortByNumber};
 use smallvec::SmallVec;
 
+/// See `Checker::end_height`. Nearly every evaluation nests fewer instantiations.
+const LEAST_HEIGHT_ALWAYS_SHARED: u32 = 16;
+
 /// A set of function types with their mappers, at one bit each. The functions are numbered in the order in which they're
 /// added, so the methods of one type share a few words.
 #[derive(Default)]
@@ -108,7 +111,9 @@ impl crate::util::Windowed for AliasInstantiationKey {
 pub(super) struct Recent {
     /// The two key numbers, the result and a tag. Initially empty, then a power-of-two number of
     /// entries.
-    slots: Vec<[u32; 4]>,
+    slots: Box<[[u32; 4]]>,
+    /// `mark_of` the key in each slot. Most lookups miss, and these stay in the processor's cache when `slots` doesn't.
+    marks: Box<[u8]>,
     /// A hash shifted right by this amount is a slot index.
     shift: u32,
     /// Number of entries inserted since the table last grew.
@@ -125,8 +130,25 @@ impl Recent {
     }
 
     #[inline]
+    fn mark_of(a: u32, b: u32) -> u8 {
+        (a ^ b) as u8
+    }
+
+    /// Returns `slot`, unless its mark says that it has another key.
+    #[inline]
+    fn slot_with_mark(&self, a: u32, b: u32) -> Option<usize> {
+        let slot = self.slot(a, b);
+        // A miss is followed by a `put`.
+        std::hint::prefetch_read(
+            self.slots.as_ptr().wrapping_add(slot),
+            std::hint::Locality::L1,
+        );
+        (*self.marks.get(slot)? == Self::mark_of(a, b)).then_some(slot)
+    }
+
+    #[inline]
     pub(super) fn get(&self, a: u32, b: u32) -> Option<u32> {
-        match self.slots.get(self.slot(a, b)) {
+        match self.slots.get(self.slot_with_mark(a, b)?) {
             Some(&[x, y, answer, _]) if x == a && y == b => Some(answer),
             _ => None,
         }
@@ -135,7 +157,7 @@ impl Recent {
     /// Returns the result, and the tag for the caller to read and replace.
     #[inline]
     fn get_tagged(&mut self, a: u32, b: u32) -> Option<(u32, &mut u32)> {
-        let slot = self.slot(a, b);
+        let slot = self.slot_with_mark(a, b)?;
         match self.slots.get_mut(slot) {
             Some([x, y, answer, tag]) if *x == a && *y == b => Some((*answer, tag)),
             _ => None,
@@ -155,19 +177,22 @@ impl Recent {
         self.added += 1;
         let slot = self.slot(a, b);
         self.slots[slot] = [a, b, answer, tag];
+        self.marks[slot] = Self::mark_of(a, b);
     }
 
     /// Most files need few slots, and the few that need many dominate the time.
     #[cold]
     fn grow(&mut self) {
         let len = (self.slots.len() * 4).max(64);
-        let old = std::mem::replace(&mut self.slots, vec![[0; 4]; len]);
+        let old = std::mem::replace(&mut self.slots, vec![[0; 4]; len].into());
+        self.marks = vec![0; len].into();
         self.shift = 64 - len.trailing_zeros();
         self.added = 0;
         for entry @ [a, b, ..] in old {
             if (a, b) != (0, 0) {
                 let slot = self.slot(a, b);
                 self.slots[slot] = entry;
+                self.marks[slot] = Self::mark_of(a, b);
             }
         }
     }
@@ -185,6 +210,8 @@ pub(super) struct ActiveMappers {
     mappers: Vec<MapperId>,
     activations: Vec<Activation>,
     pushed: u32,
+    /// How often `find` has found one.
+    pub(super) hits: std::cell::Cell<u64>,
     recent_mapped: Recent,
 }
 
@@ -246,7 +273,13 @@ impl ActiveMappers {
     /// `findActiveMapper`
     #[inline]
     fn find(&self, mapper: MapperId) -> Option<usize> {
-        self.mappers.iter().rposition(|&m| m == mapper)
+        let at = self.mappers.iter().rposition(|&m| m == mapper)?;
+        self.hits.set(self.hits.get() + 1);
+        Some(at)
+    }
+
+    pub(super) fn all(&self) -> &[MapperId] {
+        &self.mappers
     }
 
     /// 0 if there is none.
@@ -682,7 +715,7 @@ impl<'p, 's> Checker<'p, 's> {
             pairs[at].1 = new;
         }
         let mapped = match changed {
-            true => types.mapper_of(pairs),
+            true => types.mapper_of_or(pairs, second),
             false => first,
         };
         if instantiated.is_none() {
@@ -797,6 +830,26 @@ impl<'p, 's> Checker<'p, 's> {
             *entry = ty;
         }
         self.instantiation_depth += 1;
+    }
+
+    /// Call before the evaluation of a conditional type or a mapped property. Pass the result to `end_height`.
+    #[inline]
+    pub(super) fn begin_height(&mut self) -> u32 {
+        std::mem::replace(&mut self.deepest_instantiation, self.instantiation_depth)
+    }
+
+    /// Call before the query with `key` is left. An entry about a visited file stays in the task unless it's held back,
+    /// and a later file may need a deep one to stay below the depth limit.
+    #[inline]
+    pub(super) fn end_height(&mut self, key: &impl crate::types::Follow, outer: u32) {
+        let height = (self.deepest_instantiation).saturating_sub(self.instantiation_depth);
+        self.deepest_instantiation = self.deepest_instantiation.max(outer);
+        if height >= LEAST_HEIGHT_ALWAYS_SHARED {
+            cold_path();
+            if key.is_of_visited_file(&self.task.own) && !key.is_bound(&self.task.own) {
+                self.task.hold_back();
+            }
+        }
     }
 
     /// Runs `worker` inside `instantiateTypeWithAlias`'s bookkeeping for `ty`. `worker` instantiates with
@@ -1375,7 +1428,9 @@ impl<'p, 's> Checker<'p, 's> {
             // tsgo has resolved this symbol's type, so neither limit applies.
             let count = std::mem::take(&mut self.instantiation_count);
             let depth = std::mem::take(&mut self.instantiation_depth);
+            let outermost = self.instantiation_stack[0];
             let ty = self.instantiate_and_cache_after_recent_miss(declared, mapper);
+            self.instantiation_stack[0] = outermost;
             (self.instantiation_count, self.instantiation_depth) = (count, depth);
             return ty;
         }
@@ -1664,7 +1719,7 @@ impl<'p, 's> Checker<'p, 's> {
                 // like any other, at any depth, so the next caller doesn't reach the limit and 2589
                 // is reported once. `type A = [F<X>]; type B = F<X>;` meet at the object type in
                 // `F`, not at `F<X>`, whose key has the alias `B`. The entry is valid until the end
-                // of the file, because no activation has the serial number 0.
+                // of the task, because no activation has the serial number 0.
                 let has_instantiations = self.instantiation_depth == 0
                     || matches!(self.data(ty), TypeData::Anon { .. } | TypeData::Cond { .. })
                     || self.types().deferred(ty).is_some();
@@ -1997,10 +2052,14 @@ impl<'p, 's> Checker<'p, 's> {
                 new.is_object_rest_type = shape.is_object_rest_type();
                 new.mapper = new_mapper;
                 let stored = self.end_scope_by_counters(scope);
+                let is_unchanged =
+                    *new.call == *shape.call() && *new.construct == *shape.construct();
+                if self.signature_with_inferred_type_params(shape).is_some() {
+                    let created = (!is_unchanged).then_some(ty);
+                    new.instantiation_target = shape.instantiation_target().or(created);
+                }
                 if let Some(arguments) = shape.single_signature_arguments() {
                     // `new` has no arguments, so it never equals `shape`.
-                    let is_unchanged =
-                        *new.call == *shape.call() && *new.construct == *shape.construct();
                     let instantiated = if is_unchanged { ty } else { self.synth(new) };
                     return self.single_signature_instantiation(
                         ty,
@@ -2238,12 +2297,17 @@ impl<'p, 's> Checker<'p, 's> {
         let TypeData::Fns { mapper: outer, .. } = self.data(returned) else {
             return created;
         };
-        let arguments: Vec<TypeId> = (self.mapping_in_declaration_order(*outer).iter())
+        let mut arguments: Vec<TypeId> = (self.mapping_in_declaration_order(*outer).iter())
             .filter(|pair| !self.is_distributed_pair(**pair))
             .map(|&(param, _)| self.types().map(inferred, param).unwrap_or(param))
             .collect();
         if arguments.is_empty() || !self.has_type_variables(created) {
             return created;
+        }
+        // tsgo leaves these out, so every instantiation has the constraints of the first. Here timing would decide which
+        // that is.
+        for &param in self.sig_type_params(sig).iter() {
+            arguments.extend(self.unmapped_outer_type_params(param));
         }
         let flags = vec![ElemFlags::REQUIRED; arguments.len()];
         let arguments = self.tuple(&arguments, &flags, false);
@@ -2251,6 +2315,35 @@ impl<'p, 's> Checker<'p, 's> {
             single_signature_arguments: Some(arguments),
             ..shape.to_shape(self.arena)
         })
+    }
+
+    /// The signature of a `single_signature_type`, or of an instantiation of one.
+    fn signature_with_inferred_type_params(&self, shape: &StoredShape) -> Option<SigId> {
+        let ((&[sig], []) | ([], &[sig])) = (shape.call(), shape.construct()) else {
+            return None;
+        };
+        let is_generic_clone = matches!(self.types().sig(sig),
+            SigData::Synth(it) if it.of.len() == 1 && !it.type_params.is_empty());
+        (is_generic_clone && shape.mapper == MapperId::IDENTITY).then_some(sig)
+    }
+
+    /// The declaration of `t.symbol`, if `data` is a function type or a `single_signature_type` that has
+    /// `ObjectFlagsInstantiated`.
+    pub(super) fn declaration_of_instantiated_function(
+        &self,
+        data: &TypeData,
+    ) -> Option<(FileId, FnId)> {
+        match data {
+            TypeData::Fns { decls, mapper } if self.is_instantiating(*mapper) => {
+                decls.first().copied()
+            }
+            TypeData::Synth(shape) if shape.instantiation_target().is_some() => {
+                let sig = self.signature_with_inferred_type_params(shape)?;
+                let (file, func, _) = self.sig_decl(self.types().sig_origin(sig))?;
+                Some((file, func))
+            }
+            _ => None,
+        }
     }
 
     /// `getObjectTypeInstantiation` of a type with `single_signature_arguments`.
@@ -2325,6 +2418,11 @@ impl<'p, 's> Checker<'p, 's> {
                 composite,
                 ..
             }) => {
+                // The signature that `getSignatureInstantiation` cloned to give it the `inferredTypeParameters`.
+                let original = match of[..] {
+                    [it] if self.sig_type_params(it).is_empty() => Some(it),
+                    _ => None,
+                };
                 // `instantiateSignatureEx`: the type parameters that have no type arguments yet are
                 // cloned where their outer mapping changes, and everything in the signature refers
                 // to the clones.
@@ -2335,11 +2433,19 @@ impl<'p, 's> Checker<'p, 's> {
                         continue;
                     }
                     let mut new = param;
-                    if let TypeData::TypeParam(file, tp, outer_mapper) = *self.data(param)
-                        && outer_mapper != MapperId::IDENTITY
-                    {
-                        let outer_mapper = self.map_mapper(outer_mapper, mapper);
-                        new = self.cloned_type_param(file, tp, outer_mapper);
+                    if let TypeData::TypeParam(file, tp, mut outer_mapper) = *self.data(param) {
+                        if original.is_some()
+                            && let outer = self.unmapped_outer_type_params(param)
+                            && !outer.is_empty()
+                        {
+                            let mut pairs = self.types().mapping(outer_mapper).to_vec();
+                            pairs.extend(outer.into_iter().map(|it| (it, it)));
+                            outer_mapper = self.types().mapper(pairs);
+                        }
+                        let mapped = self.map_mapper(outer_mapper, mapper);
+                        if mapped != outer_mapper {
+                            new = self.cloned_type_param(file, tp, mapped);
+                        }
                     }
                     if new != param {
                         fresh.push((param, new));
@@ -2353,9 +2459,21 @@ impl<'p, 's> Checker<'p, 's> {
                     self.compose(fresh, mapper)
                 };
                 let arena = self.arena;
-                let params = params.iter().map(|p| SigParam {
-                    ty: self.instantiate(p.ty, mapper),
-                    ..*p
+                // `cloneSignature` shares the parameter symbols, for which `instantiateSymbol` goes back to the declared
+                // type and combines the mappers. In two steps, `P & X` would lose the alias of an intersection `P`.
+                let original = original.map(|it| (it, self.instantiate_sig(it, mapper)));
+                let params = params.iter().enumerate().map(|(i, p)| match original {
+                    Some((original, instantiated))
+                        if self.could_contain_type_variables(p.ty)
+                            && self.sig_params(original).get(i) == Some(p)
+                            && let Some(&param) = self.sig_params(instantiated).get(i) =>
+                    {
+                        param
+                    }
+                    _ => SigParam {
+                        ty: self.instantiate(p.ty, mapper),
+                        ..*p
+                    },
                 });
                 let params = ArenaBox::from_iter_in(params, arena);
                 // `getReturnTypeOfSignature`, `case sig.target != nil`
@@ -2364,11 +2482,22 @@ impl<'p, 's> Checker<'p, 's> {
                     type_params: remaining.into(),
                     params,
                     ret: self.instantiate(ret, mapper),
-                    this: this.map(|t| self.instantiate(t, mapper)),
-                    of: ArenaBox::from_iter_in(
-                        of.iter().map(|&part| self.instantiate_sig(part, mapper)),
-                        arena,
-                    ),
+                    this: this.and_then(|this| match original {
+                        Some((original, instantiated))
+                            if self.could_contain_type_variables(this)
+                                && self.sig_this_type(original) == Some(this) =>
+                        {
+                            self.sig_this_type(instantiated)
+                        }
+                        _ => Some(self.instantiate(this, mapper)),
+                    }),
+                    of: match original {
+                        Some((_, instantiated)) => self.list(&[instantiated]),
+                        None => ArenaBox::from_iter_in(
+                            of.iter().map(|&part| self.instantiate_sig(part, mapper)),
+                            arena,
+                        ),
+                    },
                     composite: *composite,
                 }))
             }
@@ -2527,7 +2656,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
             }
-            return self.types().mapper_of(&pairs);
+            return self.types().mapper_of_or(&pairs, second);
         }
         let outer = pairs.len();
         let mut outer_mapper = None;

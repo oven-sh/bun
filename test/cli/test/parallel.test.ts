@@ -456,20 +456,20 @@ test.skipIf(isWindows)(
 );
 
 // Windows delivers no signals: a native fault that bypasses Bun's crash
-// handler (__fastfail — UCRT abort(), Rust aborts in addons, /GS checks)
-// terminates the worker with the raw NTSTATUS as its exit code. The
+// handler (__fastfail — Rust aborts, /GS checks) terminates the worker with
+// the raw NTSTATUS as its exit code, and so does abort(), reported or not. The
 // coordinator must recognize that as a crash and abort the run like the
 // fatal-signal path above, not narrow 0xC0000409 to "exit code 9" and carry
 // on as if the test had called process.exit(9).
-test.skipIf(!isWindows)(
-  "--parallel: a worker dying with a fatal NTSTATUS prints the crash banner and aborts",
-  async () => {
+test.skipIf(!isWindows).each(["fastfail", "abort"])(
+  "--parallel: a worker dying with a fatal NTSTATUS prints the crash banner and aborts (%s)",
+  async approach => {
     using dir = tempDir("parallel-ntstatus", {
       // Hangs forever so its worker is still mid-file when the sibling
       // crashes: the abort must terminate it (TerminateProcess) rather than
       // wait for it, or the run would stall past the banner.
       "a-hang.test.js": `import {test} from "bun:test"; test("hang", async () => { await new Promise(() => {}); }, 999999);`,
-      "b-fastfail.test.js": `import {test} from "bun:test"; import { crash_handler } from "bun:internal-for-testing"; test("fastfail", () => { crash_handler.fastfail(); });`,
+      "b-crash.test.js": `import {test} from "bun:test"; import { crash_handler } from "bun:internal-for-testing"; test("crash", () => { crash_handler.${approach}(); });`,
     });
     await using proc = Bun.spawn({
       cmd: [bunExe(), "test", "--parallel=2"],
@@ -1926,17 +1926,20 @@ test("--parallel: SIGTERM on coordinator kills workers and their grandchildren",
   expect(outstanding).toEqual([]);
 }, 15000);
 
+const noGC = { BUN_GC_TIMER_DISABLE: "1", BUN_JSC_useGC: "0" };
 test.skipIf(isWindows).each([
-  ["SIGTERM", 143],
-  ["SIGINT", 130],
-] as const)("--parallel: %s on the coordinator exits with %d", async (signal, code) => {
+  ["SIGTERM", 143, "", 2, {}],
+  ["SIGINT", 130, "", 2, {}],
+  ["SIGINT", 130, " when no GC timer wakes it", 2, noGC],
+  ["SIGINT", 130, " while it waits to scale up", 1, noGC],
+] as const)("--parallel: %s on the coordinator exits with %d%s", async (signal, code, _, workers, env) => {
   const fixture = `
     import { test } from "bun:test";
     import { appendFileSync } from "fs";
     test("slow", async () => {
       appendFileSync(process.env.PIDS, "started\\n");
       await Bun.sleep(60000);
-    });
+    }, 60000);
   `;
   using dir = tempDir("parallel-signal-code", {
     "a.test.ts": fixture,
@@ -1945,8 +1948,8 @@ test.skipIf(isWindows).each([
   const pids = String(dir) + "/pids.txt";
 
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "test", "--parallel=2", "--parallel-delay=0"],
-    env: { ...bunEnv, PIDS: pids },
+    cmd: [bunExe(), "test", "--parallel=2", `--parallel-delay=${workers === 2 ? 0 : 1_000_000}`],
+    env: { ...bunEnv, PIDS: pids, ...env },
     cwd: String(dir),
     stdout: "ignore",
     stderr: "pipe",
@@ -1956,7 +1959,7 @@ test.skipIf(isWindows).each([
     const text = await Bun.file(pids)
       .text()
       .catch(() => "");
-    if ([...text.matchAll(/^started$/gm)].length >= 2) break;
+    if ([...text.matchAll(/^started$/gm)].length >= workers) break;
     await Bun.sleep(25);
   }
 

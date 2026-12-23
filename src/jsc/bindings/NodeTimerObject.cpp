@@ -78,6 +78,9 @@ static bool call(JSGlobalObject* globalObject, JSValue timerObject, JSValue call
 
     if (asyncContextData) {
         asyncContextData->putInternalField(vm, 0, restoreAsyncContext);
+    } else if (hadException) {
+        // The next immediate is called with no microtask checkpoint in between.
+        defaultGlobalObject(globalObject)->dropAsyncContextAtEventLoop();
     }
 
     return hadException;

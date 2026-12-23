@@ -2,7 +2,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use std::collections::VecDeque;
 
 use bun_ast::Log;
-use bun_collections::{ArrayHashMap, DynamicBitSet, StringHashMap};
+use bun_collections::{ArrayHashMap, IdSet, IdVec, StringHashMap};
 use bun_core::fmt::EscapeControlChars;
 use bun_core::fmt::PushFmt as _;
 use bun_core::{Environment, Global, Output};
@@ -40,13 +40,11 @@ use crate::prune::LinkedNodeModules;
 use crate::resolution::{self, Kind as ResolutionKind};
 use crate::{
     self as install, DependencyID, Lockfile, PackageID, PackageManager, Resolution,
-    TaskCallbackContext, TruncatedPackageNameHash, bin, invalid_dependency_id,
+    TaskCallbackContext, TruncatedPackageNameHash, bin,
 };
 
 /// The enum lives at module level in `crate::resolution`.
 type ResolutionTag = resolution::Tag;
-
-type Bitset = DynamicBitSet;
 
 // ── Store id aliases ───────────────────────────────────────────────────────
 type StoreEntryId = store::entry::Id;
@@ -56,7 +54,7 @@ pub struct Installer<'a> {
     pub lockfile: *mut Lockfile,
 
     pub(crate) summary: InstallSummary,
-    pub(crate) installed: Bitset,
+    pub(crate) installed: IdSet<PackageID>,
     pub(crate) is_new_bun_modules: bool,
     /// Set when the project's root `node_modules` is a symlink.
     pub(crate) linked: Option<LinkedNodeModules>,
@@ -86,9 +84,8 @@ pub struct Installer<'a> {
     /// An entry is built in `<cache>/links/<storepath>-<hash>.tmp-<this>/`, renamed when complete.
     pub(crate) global_store_tmp_suffix: u64,
 
-    /// Main-thread only: `waiters_head[dep]` starts the intrusive list of blocked entries waiting on `dep`, linked through `next_waiter`.
-    pub(crate) waiters_head: Box<[StoreEntryId]>,
-    pub(crate) next_waiter: Box<[StoreEntryId]>,
+    /// Main-thread only.
+    pub(crate) waiters: IdVec<StoreEntryId, Waiters>,
 
     /// Main-thread only: see `release_members`.
     pub(crate) held_members: Option<Vec<StoreEntryId>>,
@@ -98,6 +95,15 @@ pub struct Installer<'a> {
 
     /// Main-thread only: entries that returned `Result::RunScripts`, in that order.
     pub(crate) pending_lifecycle_scripts: VecDeque<StoreEntryId>,
+}
+
+/// The intrusive lists of blocked entries. An entry is on at most one.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Waiters {
+    /// The first entry that waits for this one.
+    first: store::entry::OptionalId,
+    /// The next entry that waits for what this one waits for.
+    next: store::entry::OptionalId,
 }
 
 /// A task on the pool reads `self` and the store through `Task::installer`.
@@ -127,25 +133,24 @@ impl<'a> Installer<'a> {
     }
 
     fn resolution(&self, entry_id: StoreEntryId) -> &'a Resolution {
-        &self.lockfile().packages.items_resolution()[self.store.ids(entry_id).pkg_id as usize]
+        &self.lockfile().packages.items_resolution()[self.store.pkg_id(entry_id)]
     }
 
     fn pkg_name(&self, entry_id: StoreEntryId) -> &'a [u8] {
-        let pkg_id = self.store.ids(entry_id).pkg_id;
+        let pkg_id = self.store.pkg_id(entry_id);
         self.lockfile()
-            .str(&self.lockfile().packages.items_name()[pkg_id as usize])
+            .str(&self.lockfile().packages.items_name()[pkg_id])
     }
 
     /// Only called on the main thread while the entry's task isn't running, so relaxed ordering is
     /// enough.
     pub(crate) fn set_step(&self, entry_id: StoreEntryId, step: Step) {
-        self.store.entries.items_step()[entry_id.get() as usize]
-            .store(step as u32, Ordering::Relaxed);
+        self.store.entries.items_step()[entry_id].store(step as u32, Ordering::Relaxed);
     }
 
     /// Called from main thread
     pub(crate) fn start_task(&mut self, entry_id: StoreEntryId) {
-        let task = &mut self.tasks[entry_id.get() as usize];
+        let task = &mut self.tasks[entry_id.index()];
         debug_assert!(matches!(
             task.result,
             // first time starting the task
@@ -166,7 +171,7 @@ impl<'a> Installer<'a> {
     /// Called from main thread, for an existing project-local store entry.
     pub(crate) fn start_relink_task(&mut self, entry_id: StoreEntryId) {
         let newly_trusted = self.is_newly_trusted(entry_id);
-        let task = &mut self.tasks[entry_id.get() as usize];
+        let task = &mut self.tasks[entry_id.index()];
         task.relink = Relink::Pending;
         task.newly_trusted = newly_trusted;
         self.set_step(entry_id, Step::SymlinkDependencies);
@@ -184,7 +189,7 @@ impl<'a> Installer<'a> {
             return;
         }
         if linked {
-            self.tasks[entry_id.get() as usize].relink = Relink::Unchanged;
+            self.tasks[entry_id.index()].relink = Relink::Unchanged;
         }
         self.set_step(entry_id, Step::RunPreinstall);
         self.start_task(entry_id);
@@ -195,9 +200,9 @@ impl<'a> Installer<'a> {
             return false;
         };
         let entry_dependencies = self.store.entries.items_dependencies();
-        let dependents = &self.store.entries.items_parents()[entry_id.get() as usize];
+        let dependents = &self.store.entries.items_parents()[entry_id];
         dependents.iter().any(|&dependent| {
-            (entry_dependencies[dependent.get() as usize].slice().iter())
+            (entry_dependencies[dependent].slice().iter())
                 .filter(|dep| dep.entry_id == entry_id)
                 .any(|dep| {
                     self.abs_dependency_link_path(dependent, dep.dep_id)
@@ -210,7 +215,7 @@ impl<'a> Installer<'a> {
     /// Returns true if an earlier install blocked the entry's scripts and the package may be
     /// trusted now. `Step::RunPreinstall` checks the trust and runs them.
     fn is_newly_trusted(&self, entry_id: StoreEntryId) -> bool {
-        let store::Ids { dep_id, pkg_id } = self.store.ids(entry_id);
+        let pkg_id = self.store.pkg_id(entry_id);
         if self
             .trusted_dependencies_from_update_requests
             .contains(&pkg_id)
@@ -219,18 +224,18 @@ impl<'a> Installer<'a> {
         }
 
         let added = &self.manager().summary.added_trusted_dependencies;
-        if added.count() == 0 || dep_id == invalid_dependency_id {
+        if added.count() == 0 {
             return false;
         }
+        let Some(dep_id) = self.store.dep_id(entry_id) else {
+            return false;
+        };
         let lockfile = self.lockfile();
-        let dep = &lockfile.buffers.dependencies[dep_id as usize];
+        let dep = &lockfile.buffers.dependencies[dep_id];
         let pkgs = &lockfile.packages;
-        let (name, name_hash) = pkgs.items_resolution()[pkg_id as usize].trusted_name(
+        let (name, name_hash) = pkgs.items_resolution()[pkg_id].trusted_name(
             (dep.name, dep.name_hash),
-            (
-                pkgs.items_name()[pkg_id as usize],
-                pkgs.items_name_hash()[pkg_id as usize],
-            ),
+            (pkgs.items_name()[pkg_id], pkgs.items_name_hash()[pkg_id]),
         );
         added
             .get(&(name_hash as TruncatedPackageNameHash))
@@ -250,7 +255,7 @@ impl<'a> Installer<'a> {
                 continue;
             };
 
-            let pkg_id = self.store.ids(entry_id).pkg_id;
+            let pkg_id = self.store.pkg_id(entry_id);
             if data.integrity.tag.is_supported() {
                 self.record_extracted_integrity(pkg_id, &data.integrity);
             }
@@ -269,7 +274,7 @@ impl<'a> Installer<'a> {
     /// to name a tarball's cache entry.
     fn record_extracted_integrity(&mut self, pkg_id: PackageID, integrity: &install::Integrity) {
         let pkgs = &self.lockfile().packages;
-        assert!((pkg_id as usize) < pkgs.len());
+        assert!(pkg_id.index() < pkgs.len());
         // SAFETY: in bounds; raw column pointer, so no `&mut Lockfile` is formed. Only this
         // package's tasks read its `integrity` and none has started; other tasks' `&[Meta]`
         // borrows never touch these bytes.
@@ -277,7 +282,7 @@ impl<'a> Installer<'a> {
             core::ptr::addr_of_mut!(
                 (*pkgs
                     .items_raw::<"meta", package::Meta>()
-                    .add(pkg_id as usize))
+                    .add(pkg_id.index()))
                 .integrity
             )
         };
@@ -346,13 +351,15 @@ impl<'a> Installer<'a> {
 
     /// Main thread. Reported by whoever saw the download fail, or by `report_offline_misses`.
     pub(crate) fn on_download_not_queued(&mut self, entry_id: StoreEntryId) {
-        let store::Ids { dep_id, pkg_id } = self.store.ids(entry_id);
+        let pkg_id = self.store.pkg_id(entry_id);
         let offline = self.manager().options.offline
             == crate::package_manager_real::options::OfflineMode::Offline;
         if offline {
             self.summary.offline_misses.push(pkg_id);
         }
-        if !self.manager().is_package_required(dep_id, pkg_id) {
+        if let Some(dep_id) = self.store.dep_id(entry_id)
+            && !self.manager().is_package_required(dep_id, pkg_id)
+        {
             self.leave_out_entry(entry_id);
             return;
         }
@@ -377,7 +384,7 @@ impl<'a> Installer<'a> {
         };
         let mut patch_task = install::PatchTask::new_apply_patch_hash(
             self.manager_mut(),
-            self.store.ids(entry_id).pkg_id,
+            self.store.pkg_id(entry_id),
             patch.contents_hash,
             patch.name_and_version_hash,
         );
@@ -391,7 +398,7 @@ impl<'a> Installer<'a> {
                 return Ok(());
             }
         }
-        bun_core::handle_oom(patch_task.apply());
+        patch_task.apply();
 
         if let crate::patch_install::Callback::Apply(apply) = &mut patch_task.callback {
             if apply.logger.has_errors() {
@@ -566,10 +573,10 @@ impl<'a> Installer<'a> {
             let entry_id = task.entry_id;
             if task.scripts.is_some()
                 && self.is_member(entry_id)
-                && pkg_bins[store.ids(entry_id).pkg_id as usize].tag != bin::Tag::None
+                && pkg_bins[store.pkg_id(entry_id)].tag != bin::Tag::None
                 && !self.left_out_entries.contains(&entry_id)
             {
-                members.push(store.ids(entry_id).pkg_id);
+                members.push(store.pkg_id(entry_id));
             }
         }
         if members.is_empty() {
@@ -578,11 +585,11 @@ impl<'a> Installer<'a> {
 
         // Compare by package, because a `workspace:` dependency on a workspace can have its own
         // entry.
-        let dependents: Vec<StoreEntryId> = (store.entries.items_dependencies().iter().enumerate())
+        let dependents: Vec<StoreEntryId> = (store.entries.items_dependencies().iter_enumerated())
             .filter(|(_, deps)| {
-                (deps.slice().iter()).any(|dep| members.contains(&store.ids(dep.entry_id).pkg_id))
+                (deps.slice().iter()).any(|dep| store.pkg_id(dep.entry_id).is_in(&members))
             })
-            .map(|(index, _)| StoreEntryId::from(index as u32))
+            .map(|(entry_id, _)| entry_id)
             .collect();
         for dependent in dependents {
             // It depends on a workspace, so its `Which::Staging` is where it is.
@@ -596,9 +603,7 @@ impl<'a> Installer<'a> {
 
     /// Main thread only.
     fn push_waiter(&mut self, dep: StoreEntryId, waiter: StoreEntryId) {
-        let head = &mut self.waiters_head[dep.get() as usize];
-        self.next_waiter[waiter.get() as usize] = *head;
-        *head = waiter;
+        self.waiters[waiter].next = core::mem::replace(&mut self.waiters[dep].first, waiter.into());
     }
 
     /// Returns the first unfinished non-cyclic dependency; runs on main and task threads, so `parent_dedupe` must not be shared.
@@ -611,10 +616,9 @@ impl<'a> Installer<'a> {
         let entry_deps = entries.items_dependencies();
         let entry_steps = entries.items_step();
 
-        let deps = &entry_deps[entry_id.get() as usize];
+        let deps = &entry_deps[entry_id];
         for dep in deps.slice() {
-            if entry_steps[dep.entry_id.get() as usize].load(Ordering::Acquire) != Step::Done as u32
-            {
+            if entry_steps[dep.entry_id].load(Ordering::Acquire) != Step::Done as u32 {
                 // See `release_members`.
                 if self.is_member(dep.entry_id) && !self.is_member(entry_id) {
                     continue;
@@ -639,42 +643,40 @@ impl<'a> Installer<'a> {
             manager.progress.complete_one(NodeId::Install);
         }
 
-        let store::Ids { dep_id, pkg_id } = self.store.ids(entry_id);
         let dependencies = self.lockfile().buffers.dependencies.as_slice();
-        let relink = self.tasks[entry_id.get() as usize].relink;
+        let relink = self.tasks[entry_id.index()].relink;
 
-        let state = if matches!(relink, Relink::Unchanged | Relink::ChangedOptional)
-            || dep_id == invalid_dependency_id
-            || dependencies[dep_id as usize].behavior.is_workspace()
-            || self.is_member(entry_id)
-        {
-            CompleteState::Skipped
-        } else {
-            state
-        };
-        match state {
-            CompleteState::Success => {}
-            CompleteState::Skipped => {
+        let counted = (self.store.dep_id(entry_id))
+            .map(|dep_id| &dependencies[dep_id])
+            .filter(|dep| {
+                !matches!(relink, Relink::Unchanged | Relink::ChangedOptional)
+                    && !dep.behavior.is_workspace()
+                    && !self.is_member(entry_id)
+            });
+        let dep = match (counted, state) {
+            (Some(dep), CompleteState::Success) => dep,
+            (None, _) | (Some(_), CompleteState::Skipped) => {
                 self.summary.skipped += 1;
                 return;
             }
-            CompleteState::Fail => {
+            (Some(_), CompleteState::Fail) => {
                 self.summary.fail += 1;
                 return;
             }
-        }
+        };
 
-        let is_duplicate = self.installed.is_set(pkg_id as usize);
+        let pkg_id = self.store.pkg_id(entry_id);
+        let is_duplicate = self.installed.is_set(pkg_id);
         self.summary.success += (!is_duplicate) as u32;
-        self.installed.set(pkg_id as usize);
+        self.installed.set(pkg_id);
 
         // Count once per package, like `success`. A package has one store entry per set of peers.
-        let blocked_scripts = self.tasks[entry_id.get() as usize].blocked_scripts;
+        let blocked_scripts = self.tasks[entry_id.index()].blocked_scripts;
         if blocked_scripts > 0 && !is_duplicate {
             *self
                 .summary
                 .packages_with_blocked_scripts
-                .entry(dependencies[dep_id as usize].name_hash as TruncatedPackageNameHash)
+                .entry(dep.name_hash as TruncatedPackageNameHash)
                 .or_default() += usize::from(blocked_scripts);
         }
     }
@@ -684,8 +686,7 @@ impl<'a> Installer<'a> {
         // Delete it first, so that the dependents that resume don't link its binaries.
         let deleted = self.delete_store_copy(entry_id);
         self.left_out_entries.push(entry_id);
-        self.store.entries.items_step()[entry_id.get() as usize]
-            .store(Step::Done as u32, Ordering::Release);
+        self.store.entries.items_step()[entry_id].store(Step::Done as u32, Ordering::Release);
         self.on_task_complete(entry_id, CompleteState::Skipped);
         deleted
     }
@@ -719,7 +720,7 @@ impl<'a> Installer<'a> {
             return;
         };
         if occupant(&path) == Occupant::Real
-            && let Ok(patch_info) = self.package_patch_info(self.store.ids(entry_id).pkg_id)
+            && let Ok(patch_info) = self.package_patch_info(self.store.pkg_id(entry_id))
         {
             let mut hash_buf = install::BuntagHashBuf::default();
             let tag = self.resolution(entry_id).tag;
@@ -766,8 +767,7 @@ impl<'a> Installer<'a> {
         // A task that still runs would put its entry in place after this has looked at it.
         self.tasks_in_flight.wait();
         let store = self.store;
-        for (index, step) in store.entries.items_step().iter().enumerate() {
-            let entry_id = StoreEntryId::from(index as u32);
+        for (entry_id, step) in store.entries.items_step().iter_enumerated() {
             // Every unfinished trusted entry is discarded, because it is not known yet whether it
             // has scripts: a bun.lock written by an older Bun does not record that.
             if entry_id == failed
@@ -787,16 +787,15 @@ impl<'a> Installer<'a> {
     /// Returns true if the scripts of a dependency's entry may run. Called on the main thread and
     /// on task threads.
     fn is_trusted(&self, entry_id: StoreEntryId) -> bool {
-        let store::Ids { dep_id, pkg_id } = self.store.ids(entry_id);
-        if dep_id == invalid_dependency_id {
+        let Some(dep_id) = self.store.dep_id(entry_id) else {
             return false;
-        }
+        };
         let lockfile = self.lockfile();
         self.trusted_dependencies_from_update_requests
-            .contains(&pkg_id)
+            .contains(&self.store.pkg_id(entry_id))
             || lockfile.has_trusted_dependency(
                 &self.manager().options,
-                lockfile.str(&lockfile.buffers.dependencies[dep_id as usize].name),
+                lockfile.str(&lockfile.buffers.dependencies[dep_id].name),
                 self.pkg_name(entry_id),
                 self.resolution(entry_id),
             )
@@ -811,24 +810,20 @@ impl<'a> Installer<'a> {
         let string_buf = lockfile.buffers.string_bytes.as_slice();
         let pkg_names = lockfile.packages.items_name();
         let pkg_resolutions = lockfile.packages.items_resolution();
-        let entries = &self.store.entries;
 
         let mut names: Vec<Box<[u8]>> = Vec::new();
-        for (task, node_id) in self.tasks.iter().zip(entries.items_node_id()) {
-            let pkg_id = self.store.nodes.items_pkg_id()[node_id.get() as usize];
-            if task.scripts.is_none()
-                || !self
-                    .trusted_dependencies_from_update_requests
-                    .contains(&pkg_id)
+        for task in &self.tasks {
+            let pkg_id = self.store.pkg_id(task.entry_id);
+            if task.scripts.is_some()
+                && (self.trusted_dependencies_from_update_requests).contains(&pkg_id)
+                && let Some(dep_id) = self.store.dep_id(task.entry_id)
             {
-                continue;
+                let name = pkg_resolutions[pkg_id].trusted_name(
+                    lockfile.buffers.dependencies[dep_id].name,
+                    pkg_names[pkg_id],
+                );
+                names.push(Box::from(name.slice(string_buf)));
             }
-            let dep_id = self.store.nodes.items_dep_id()[node_id.get() as usize];
-            let name = pkg_resolutions[pkg_id as usize].trusted_name(
-                lockfile.buffers.dependencies[dep_id as usize].name,
-                pkg_names[pkg_id as usize],
-            );
-            names.push(Box::from(name.slice(string_buf)));
         }
         if names.is_empty() {
             return;
@@ -854,28 +849,16 @@ impl<'a> Installer<'a> {
     pub(crate) fn resume_unblocked_tasks(&mut self, completed: StoreEntryId) {
         let entry_steps = self.store.entries.items_step();
         if Environment::CI_ASSERT {
-            assert!(
-                entry_steps[completed.get() as usize].load(Ordering::Relaxed) == Step::Done as u32
-            );
+            assert!(entry_steps[completed].load(Ordering::Relaxed) == Step::Done as u32);
         }
 
         let mut parent_dedupe: ArrayHashMap<StoreEntryId, ()> = ArrayHashMap::default();
 
-        let mut waiter = core::mem::replace(
-            &mut self.waiters_head[completed.get() as usize],
-            StoreEntryId::INVALID,
-        );
-        while waiter != StoreEntryId::INVALID {
-            let entry_id = waiter;
-            waiter = core::mem::replace(
-                &mut self.next_waiter[entry_id.get() as usize],
-                StoreEntryId::INVALID,
-            );
+        let mut waiter = core::mem::take(&mut self.waiters[completed].first);
+        while let Some(entry_id) = waiter.get() {
+            waiter = core::mem::take(&mut self.waiters[entry_id].next);
             if Environment::CI_ASSERT {
-                assert!(
-                    entry_steps[entry_id.get() as usize].load(Ordering::Relaxed)
-                        == Step::Blocked as u32
-                );
+                assert!(entry_steps[entry_id].load(Ordering::Relaxed) == Step::Blocked as u32);
             }
 
             if let Some(blocked_on) = self.is_task_blocked(entry_id, &mut parent_dedupe) {
@@ -930,9 +913,7 @@ pub struct Task {
     pub(crate) entry_id: StoreEntryId,
     /// BACKREF: `Installer` owns `tasks[]` and outlives every `Task`. Stored as
     /// `BackRef` so worker-thread read sites use safe `Deref`/`get()` instead of
-    /// per-site raw-pointer derefs. Constructed with a `NonNull::dangling()`
-    /// placeholder (never dereferenced) and patched to the real address before
-    /// any `start_task` call — see `isolated_install.rs`.
+    /// per-site raw-pointer derefs.
     pub(crate) installer: bun_ptr::BackRef<Installer<'static>>,
 
     pub(crate) task: thread_pool::CountedTask,
@@ -1074,8 +1055,7 @@ impl Task {
         // This also avoids leaking the erased `'static` from
         // `*mut Installer<'static>` into a whole-struct borrow.
         let store: &Store = unsafe { *core::ptr::addr_of!((*self.installer.as_const_ptr()).store) };
-        store.entries.items_step()[self.entry_id.get() as usize]
-            .store(next_step as u32, Ordering::Release);
+        store.entries.items_step()[self.entry_id].store(next_step as u32, Ordering::Release);
 
         next_step
     }
@@ -1086,11 +1066,11 @@ impl Task {
         let installer_ptr = self.installer;
         let installer = installer_ptr.get();
         let entry_id = self.entry_id;
-        let pkg_id = installer.store.ids(entry_id).pkg_id;
+        let pkg_id = installer.store.pkg_id(entry_id);
         let pkg_res = installer.resolution(entry_id);
         let pkgs = &installer.lockfile().packages;
         let entries = &installer.store.entries;
-        let entry_step = &entries.items_step()[entry_id.get() as usize];
+        let entry_step = &entries.items_step()[entry_id];
 
         let mut step = Step::from_u32(entry_step.load(Ordering::Acquire));
         // There was no directory of the entry before `Step::LinkPackage`.
@@ -1140,7 +1120,7 @@ impl Task {
 
                     // The main thread holds back a workspace that may have scripts. See
                     // `release_members`.
-                    let scripts = &pkgs.items_scripts()[pkg_id as usize];
+                    let scripts = &pkgs.items_scripts()[pkg_id];
                     let is_held = pkg_res.tag == ResolutionTag::Workspace
                         && installer.manager().options.do_.contains(Do::RUN_SCRIPTS)
                         && (scripts.has_any() || !scripts.filled);
@@ -1176,7 +1156,7 @@ impl Task {
 
                 Step::Binaries => {
                     // A tarball without a package name has no folder and no bin.
-                    if pkgs.items_bin()[pkg_id as usize].tag != bin::Tag::None
+                    if pkgs.items_bin()[pkg_id].tag != bin::Tag::None
                         && let Some(own_name) = installer
                             .entry_store_node_modules_package_name(entry_id)
                             .filter(|name| !name.is_empty())
@@ -1227,16 +1207,16 @@ impl Task {
     /// Task thread: `Step::RunPreinstall`. True: the entry has a preinstall script to run now.
     fn prepare_scripts(&mut self, installer: &Installer<'_>) -> TaskResult<bool> {
         let (manager, lockfile) = (installer.manager(), installer.lockfile());
-        let store::Ids { dep_id, pkg_id } = installer.store.ids(self.entry_id);
-        let pkg_res = installer.resolution(self.entry_id);
-        if dep_id == invalid_dependency_id {
+        let Some(dep_id) = installer.store.dep_id(self.entry_id) else {
             return Ok(false);
-        }
+        };
+        let pkg_id = installer.store.pkg_id(self.entry_id);
+        let pkg_res = installer.resolution(self.entry_id);
 
         let pkgs = &lockfile.packages;
         let pkg_metas = pkgs.items_meta();
-        let mut pkg_scripts: package::scripts::Scripts = pkgs.items_scripts()[pkg_id as usize];
-        let dep_name = lockfile.str(&lockfile.buffers.dependencies[dep_id as usize].name);
+        let mut pkg_scripts: package::scripts::Scripts = pkgs.items_scripts()[pkg_id];
+        let dep_name = lockfile.str(&lockfile.buffers.dependencies[dep_id].name);
         let is_trusted = installer.is_trusted(self.entry_id);
 
         if pkg_res.tag != ResolutionTag::Workspace && !is_trusted {
@@ -1260,15 +1240,14 @@ impl Task {
                 .postinstall_optimizer
                 .should_ignore_lifecycle_scripts(
                     &postinstall_optimizer::PkgInfo {
-                        name_hash: pkgs.items_name_hash()[pkg_id as usize],
+                        name_hash: pkgs.items_name_hash()[pkg_id],
                         version: match pkg_res.kind() {
                             ResolutionKind::Npm(npm) => Some(npm.version),
                             _ => None,
                         },
                         version_buf: lockfile.buffers.string_bytes.as_slice(),
                     },
-                    pkgs.items_resolutions()[pkg_id as usize]
-                        .get(lockfile.buffers.resolutions.as_slice()),
+                    pkgs.items_resolutions()[pkg_id].get(lockfile.buffers.resolutions.as_slice()),
                     pkg_metas,
                     manager.options.cpu,
                     manager.options.os,
@@ -1302,13 +1281,16 @@ impl Task {
         which: Which,
     ) -> u8 {
         let (manager, lockfile) = (installer.manager(), installer.lockfile());
-        let store::Ids { dep_id, pkg_id } = installer.store.ids(entry_id);
+        let pkg_id = installer.store.pkg_id(entry_id);
         let pkgs = &lockfile.packages;
-        if !pkgs.items_meta()[pkg_id as usize].has_install_script() {
+        if !pkgs.items_meta()[pkg_id].has_install_script() {
             return 0;
         }
-        let mut pkg_scripts: package::scripts::Scripts = pkgs.items_scripts()[pkg_id as usize];
-        let dep_name = lockfile.str(&lockfile.buffers.dependencies[dep_id as usize].name);
+        let Some(dep_id) = installer.store.dep_id(entry_id) else {
+            return 0;
+        };
+        let mut pkg_scripts: package::scripts::Scripts = pkgs.items_scripts()[pkg_id];
+        let dep_name = lockfile.str(&lockfile.buffers.dependencies[dep_id].name);
         let pkg_res = installer.resolution(entry_id);
 
         let log = Log::init();
@@ -1359,7 +1341,7 @@ impl Task {
         // Many `Task`s on the thread pool share one `Installer`, so never form `&mut Installer`.
         let installer_ptr = this.installer;
         let installer = installer_ptr.get();
-        let entry_step = &installer.store.entries.items_step()[this.entry_id.get() as usize];
+        let entry_step = &installer.store.entries.items_step()[this.entry_id];
 
         let result = this.run();
         if Environment::CI_ASSERT {
@@ -1428,9 +1410,9 @@ impl<'a> Installer<'a> {
 
         let string_buf = lockfile.buffers.string_bytes.as_slice();
         let pkgs = &lockfile.packages;
-        let pkg_name = pkgs.items_name()[pkg_id as usize].slice(string_buf);
-        let pkg_name_hash = pkgs.items_name_hash()[pkg_id as usize];
-        let pkg_res = &pkgs.items_resolution()[pkg_id as usize];
+        let pkg_name = pkgs.items_name()[pkg_id].slice(string_buf);
+        let pkg_name_hash = pkgs.items_name_hash()[pkg_id];
+        let pkg_res = &pkgs.items_resolution()[pkg_id];
 
         let mut version_buf: Vec<u8> = Vec::new();
 
@@ -1506,11 +1488,11 @@ impl<'a> Installer<'a> {
                 directories::cached_github_folder_name(manager, buf, github, patch_hash)
             }
             ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
-                let pkg_id = self.store.ids(entry_id).pkg_id;
+                let pkg_id = self.store.pkg_id(entry_id);
                 directories::cached_tarball_folder_name(
                     manager,
                     buf,
-                    &self.lockfile().packages.items_meta()[pkg_id as usize].integrity,
+                    &self.lockfile().packages.items_meta()[pkg_id].integrity,
                     pkg_res,
                     patch_hash,
                 )
@@ -1544,8 +1526,7 @@ impl<'a> Installer<'a> {
             let src = long_os_path(&abs_path);
             let dest = OSPath::from(&copy);
 
-            let mut hardlinker =
-                bun_core::handle_oom(Hardlinker::init(folder_dir.fd(), src, dest, skip_dirnames));
+            let mut hardlinker = Hardlinker::init(folder_dir.fd(), src, dest, skip_dirnames);
             match hardlinker.link() {
                 Ok(()) => true,
                 Err(err) if needs_copy(&err) => false,
@@ -1566,12 +1547,12 @@ impl<'a> Installer<'a> {
             #[cfg(not(windows))]
             sys::set_file_offset(folder_dir.fd(), 0)?;
 
-            let mut file_copier = bun_core::handle_oom(FileCopier::init(
+            let mut file_copier = FileCopier::init(
                 folder_dir.fd(),
                 long_os_path(&abs_path),
                 OSPath::from(&copy),
                 skip_dirnames,
-            ));
+            );
             if let Err(err) = file_copier.copy() {
                 print_link_error(
                     "copy package",
@@ -1583,7 +1564,7 @@ impl<'a> Installer<'a> {
             }
         }
 
-        let pkg_id = self.store.ids(entry_id).pkg_id;
+        let pkg_id = self.store.pkg_id(entry_id);
         if self.lockfile().is_trusted_folder_package(pkg_id)
             && let Ok(dest) = sys::Dir::open(&copy)
         {
@@ -1601,7 +1582,7 @@ impl<'a> Installer<'a> {
 
     /// Task thread. True: the entry had no directory before.
     fn link_cached_package(&self, entry_id: StoreEntryId) -> TaskResult<bool> {
-        let patch_info = self.package_patch_info(self.store.ids(entry_id).pkg_id)?;
+        let patch_info = self.package_patch_info(self.store.pkg_id(entry_id))?;
         let subpath = {
             let mut buf = paths::path_buffer_pool::get();
             let name = self.cached_folder_name(&mut buf, entry_id, patch_info.contents_hash());
@@ -1720,12 +1701,12 @@ impl<'a> Installer<'a> {
                             }
                         };
 
-                        let mut hardlinker = bun_core::handle_oom(Hardlinker::init(
+                        let mut hardlinker = Hardlinker::init(
                             dir.fd(),
                             long_os_path(&Path::join(&[cache_dir_path, &subpath])),
                             dest_subpath,
                             &[],
-                        ));
+                        );
                         let Err(err) = hardlinker.link() else {
                             break 'backend Ok(());
                         };
@@ -1755,12 +1736,12 @@ impl<'a> Installer<'a> {
                             })
                             .map_err(TaskError::LinkPackage)?;
 
-                        let mut file_copier = bun_core::handle_oom(FileCopier::init(
+                        let mut file_copier = FileCopier::init(
                             dir.fd(),
                             OSPath::from_parts(&[cache_dir_path, &subpath]),
                             dest_subpath,
                             &[],
-                        ));
+                        );
                         let Err(err) = file_copier.copy() else {
                             break 'backend Ok(());
                         };
@@ -1805,15 +1786,16 @@ impl<'a> Installer<'a> {
     /// `build_store` assigns each name to one entry, so only one thread writes each link.
     fn hidden_hoist_names(&self, entry_id: StoreEntryId) -> impl Iterator<Item = &'a [u8]> {
         let (store, lockfile) = (self.store, self.lockfile());
-        (store.entries.items_hoisted()[entry_id.get() as usize])
-            .then(|| store.ids(entry_id).dep_id)
+        (store.entries.items_hoisted()[entry_id])
+            .then(|| store.dep_id(entry_id))
+            .flatten()
             .into_iter()
             .chain(
                 (store.hidden_hoist_keys.iter())
                     .filter(move |key| key.entry_id == entry_id)
                     .map(|key| key.dep_id),
             )
-            .map(move |dep_id| lockfile.str(&lockfile.buffers.dependencies[dep_id as usize].name))
+            .map(move |dep_id| lockfile.str(&lockfile.buffers.dependencies[dep_id].name))
     }
 
     pub(crate) fn link_to_hidden_node_modules(&self, entry_id: StoreEntryId) {
@@ -1837,8 +1819,8 @@ impl<'a> Installer<'a> {
         name: &[u8],
         strategy: symlinker::Strategy,
     ) -> sys::Result<bool> {
-        let pkg_id = store.ids(entry_id).pkg_id;
-        let pkg_name = lockfile.str(&lockfile.packages.items_name()[pkg_id as usize]);
+        let pkg_id = store.pkg_id(entry_id);
+        let pkg_name = lockfile.str(&lockfile.packages.items_name()[pkg_id]);
         let pkg_name = bstr::BStr::new(pkg_name);
         let store_path = store::entry::fmt_store_path(entry_id, store, lockfile);
 
@@ -1884,7 +1866,7 @@ impl<'a> Installer<'a> {
         }
         let pkgs = &lockfile.packages;
         let pkg_info = postinstall_optimizer::PkgInfo {
-            name_hash: pkgs.items_name_hash()[pkg_id as usize],
+            name_hash: pkgs.items_name_hash()[pkg_id],
             ..postinstall_optimizer::PkgInfo::default()
         };
         let Some(PostinstallOptimizer::NativeBinlink) =
@@ -1893,16 +1875,15 @@ impl<'a> Installer<'a> {
             return None;
         };
         let replacement_pkg_id = PostinstallOptimizer::get_native_binlink_replacement_package_id(
-            pkgs.items_resolutions()[pkg_id as usize].get(lockfile.buffers.resolutions.as_slice()),
+            pkgs.items_resolutions()[pkg_id].get(lockfile.buffers.resolutions.as_slice()),
             pkgs.items_meta(),
             manager.options.cpu,
             manager.options.os,
             manager.options.libc,
         )?;
         let node_pkg_ids = self.store.nodes.items_pkg_id();
-        let new_entry_id = (self.store.entries.items_node_id().iter())
-            .position(|node_id| node_pkg_ids[node_id.get() as usize] == replacement_pkg_id)?;
-        Some(StoreEntryId::from(new_entry_id as u32))
+        (self.store.entries.items_node_id())
+            .find_id(|&node_id| node_pkg_ids[node_id] == replacement_pkg_id)
     }
 
     /// Which dependency links of the entry were written: `Unchanged`, `ChangedOptional`, `Changed`.
@@ -1942,8 +1923,8 @@ impl<'a> Installer<'a> {
         let dependencies = lockfile.buffers.dependencies.as_slice();
         let pkg_resolutions = lockfile.packages.items_resolution();
 
-        let pkg_id = self.store.ids(entry_id).pkg_id;
-        let pkg_res = &pkg_resolutions[pkg_id as usize];
+        let pkg_id = self.store.pkg_id(entry_id);
+        let pkg_res = &pkg_resolutions[pkg_id];
         let entry_node_modules_name = self.entry_store_node_modules_package_name(entry_id);
         let uses_global_store = self.entry_uses_global_store(entry_id);
 
@@ -2021,8 +2002,8 @@ impl<'a> Installer<'a> {
         };
 
         let mut changed = Relink::Unchanged;
-        for dep in self.store.entries.items_dependencies()[entry_id.get() as usize].slice() {
-            let dep_name = dependencies[dep.dep_id as usize].name.slice(string_buf);
+        for dep in self.store.entries.items_dependencies()[entry_id].slice() {
+            let dep_name = dependencies[dep.dep_id].name.slice(string_buf);
 
             dest.truncate(base_len);
             append_dependency_link_name(&mut dest, dep_name, entry_node_modules_name);
@@ -2033,8 +2014,8 @@ impl<'a> Installer<'a> {
                 real_len = base_len;
             }
 
-            let dep_pkg_id = self.store.ids(dep.entry_id).pkg_id;
-            let dep_res = &pkg_resolutions[dep_pkg_id as usize];
+            let dep_pkg_id = self.store.pkg_id(dep.entry_id);
+            let dep_res = &pkg_resolutions[dep_pkg_id];
             let folder_inside_this_package = match dep_res.kind() {
                 ResolutionKind::Folder(folder)
                     if super::folder_is_inside_package(lockfile, pkg_id, dep_pkg_id) =>
@@ -2043,8 +2024,7 @@ impl<'a> Installer<'a> {
                 }
                 _ => None,
             };
-            let dep_is_nested_folder =
-                self.store.entries.items_nested_folder()[dep.entry_id.get() as usize];
+            let dep_is_nested_folder = self.store.entries.items_nested_folder()[dep.entry_id];
             // `build_store` only binds a nested folder to the packages containing it.
             debug_assert!(folder_inside_this_package.is_some() || !dep_is_nested_folder);
 
@@ -2075,7 +2055,7 @@ impl<'a> Installer<'a> {
                     .unwrap_or(b"");
             }
             if written {
-                let behavior = dependencies[dep.dep_id as usize].behavior;
+                let behavior = dependencies[dep.dep_id].behavior;
                 if !(behavior.is_optional() || behavior.is_optional_peer()) {
                     changed = Relink::Changed;
                 } else if changed == Relink::Unchanged {
@@ -2118,9 +2098,7 @@ impl<'a> Installer<'a> {
         }
 
         // Not `parents`: public hoisting adds root dependencies without recording a parent.
-        for (entry_index, entry_deps) in self.store.entries.items_dependencies().iter().enumerate()
-        {
-            let entry_id = StoreEntryId::from(entry_index as u32);
+        for (entry_id, entry_deps) in self.store.entries.items_dependencies().iter_enumerated() {
             for dep in entry_deps.slice() {
                 // Other projects share a dependent in the global store.
                 if !self.left_out_entries.contains(&dep.entry_id)
@@ -2178,7 +2156,7 @@ impl<'a> Installer<'a> {
             ResolutionTag::Root | ResolutionTag::Workspace
         );
         let parent_dependencies = if is_importer {
-            pkgs.items_dependencies()[store.ids(parent_entry_id).pkg_id as usize]
+            pkgs.items_dependencies()[store.pkg_id(parent_entry_id)]
         } else {
             Default::default()
         };
@@ -2190,14 +2168,14 @@ impl<'a> Installer<'a> {
             })
         };
 
-        let mut deps_with_bins: Vec<_> = entry_deps[parent_entry_id.get() as usize]
+        let mut deps_with_bins: Vec<_> = entry_deps[parent_entry_id]
             .slice()
             .iter()
-            .filter(|dep| pkg_bins[store.ids(dep.entry_id).pkg_id as usize].tag != bin::Tag::None)
+            .filter(|dep| pkg_bins[store.pkg_id(dep.entry_id)].tag != bin::Tag::None)
             .collect();
         bun_collections::index_sort::sort_slice_by(&mut deps_with_bins, |a, b| {
             let [a, b] = [a, b].map(|dep| {
-                let dependency = &dependencies[dep.dep_id as usize];
+                let dependency = &dependencies[dep.dep_id];
                 bin_real::LinkOrder::new(
                     is_direct(dependency.name_hash),
                     self.resolution(dep.entry_id).tag,
@@ -2215,15 +2193,15 @@ impl<'a> Installer<'a> {
         }
 
         for dep in deps_with_bins {
-            let pkg_id = store.ids(dep.entry_id).pkg_id;
+            let pkg_id = store.pkg_id(dep.entry_id);
             let global = parent_entry_id == StoreEntryId::ROOT && self.manager().options.global;
             // A relink task: the package was installed before this run.
-            let installed = self.tasks[dep.entry_id.get() as usize].relink == Relink::Off;
+            let installed = self.tasks[dep.entry_id.index()].relink == Relink::Off;
             if global && !self.manager().links_bins_globally(pkg_id, installed) {
                 continue;
             }
 
-            let alias = dependencies[dep.dep_id as usize].name.slice(string_buf);
+            let alias = dependencies[dep.dep_id].name.slice(string_buf);
             if let Err(err) = self.link_bins(&mut links, pkg_id, alias, global) {
                 failed.push((dep.entry_id, err));
             }
@@ -2286,7 +2264,7 @@ impl<'a> Installer<'a> {
             None => (None, package_name),
         };
         let mut bin_linker = bin_real::Linker {
-            bin: lockfile.packages.items_bin()[pkg_id as usize],
+            bin: lockfile.packages.items_bin()[pkg_id],
             global_bin_path: self.manager().options.bin_path,
             package_name,
             target_package_name,
@@ -2333,7 +2311,7 @@ impl<'a> Installer<'a> {
         if self.global_store_path.is_none() {
             return false;
         }
-        self.store.entries.items_entry_hash()[entry_id.get() as usize] != 0
+        self.store.entries.items_entry_hash()[entry_id] != 0
     }
 
     /// Absolute path to the global virtual-store directory for `entry_id`:
@@ -2619,7 +2597,7 @@ impl<'a> Installer<'a> {
             self.append_store_node_modules_path(path, entry_id);
             append_dependency_link_name(
                 path,
-                lockfile.str(&lockfile.buffers.dependencies[dep_id as usize].name),
+                lockfile.str(&lockfile.buffers.dependencies[dep_id].name),
                 self.entry_store_node_modules_package_name(entry_id),
             );
         })

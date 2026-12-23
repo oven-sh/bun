@@ -637,8 +637,8 @@ thread.
 **A shared buffer** is borrowed like any other, as JSC's own `toBase64` and `indexOf` read one, and
 another thread that writes it during the call changes what the body reads. `shared: "copied"` is
 for a body that reads a byte again and counts on what it was, such as a parser that scans ahead
-and comes back. JSC's `sort` copies for the same reason. With `string: "asIs"` the body calls
-`JsBytes::get_or_copy_if_shared` instead.
+and comes back. JSC's `sort` copies for the same reason. A buffer that is not shared can change too,
+if it is a mapped file or a read is filling it. `JsBytes::get_or_copy_if_buffer` copies every buffer.
 
 The kind of the value is checked, and a string converted, in the order of the arguments. The
 bytes of a buffer are read, copied or pinned after every argument is converted. It is not a
@@ -755,7 +755,7 @@ is collected, make the class [`refCounted`](#refcounted).
 | `memoryCost`     | [`fn memory_cost(&self) -> usize`](#memory), for a heap snapshot                                                               |
 | `estimatedSize`  | [`fn estimated_size(&self) -> usize`](#memory), for the GC                                                                     |
 | `construct`      | `new Name(..)`. Without it JavaScript cannot make one; Rust can, with `payload.into_js(heap)`.                                 |
-| `call`           | `Name(..)` without `new`, which otherwise throws. It is `fn call(..)`, with no receiver.                                       |
+| `call`           | `Name(..)` without `new`, which otherwise throws. It is `fn call(..)`, and gets `this` only with `invalidThis: "accept"`.      |
 | `callInstance`   | `instance(..)`. It is `fn call_instance(&self, ..)`, and `typeof instance` is `"function"`.                                    |
 | `internalFields` | JS values the object holds                                                                                                     |
 | `proto`          | properties of the prototype                                                                                                    |

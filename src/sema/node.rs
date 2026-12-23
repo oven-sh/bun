@@ -299,6 +299,11 @@ impl Node {
     pub fn is_some(self) -> bool {
         self.0 != u32::MAX
     }
+    /// `None` for `NONE`.
+    #[inline]
+    pub fn some(self) -> Option<Node> {
+        self.is_some().then_some(self)
+    }
     /// Returns the HIR node that this is, or is a part of.
     #[inline]
     pub fn row(self) -> Node {
@@ -3618,6 +3623,34 @@ impl File<'_> {
             }
             in_binding_initializer |= kind == Kind::BindingElement && is_initializer();
             node = parent;
+        }
+    }
+
+    /// Whether `node` is part of the parameters of an arrow function, and not of the body of a function in them.
+    pub fn is_in_parameters_of_arrow_function(&self, node: Node) -> bool {
+        let (mut below, mut above) = (node, self.parent(node));
+        loop {
+            let kind = self.kind(above);
+            match kind {
+                Kind::SourceFile | Kind::Unknown => return false,
+                Kind::ArrowFunction => return self.kind(below) == Kind::Parameter,
+                _ if kind.is_function_like() && self.kind(below) == Kind::Block => return false,
+                _ => (below, above) = (above, self.parent(above)),
+            }
+        }
+    }
+
+    /// Whether `node` is part of a parameter's decorator, and not of the body of a function in it.
+    pub fn is_in_decorator_of_parameter(&self, node: Node) -> bool {
+        let (mut below, mut above) = (node, self.parent(node));
+        loop {
+            let kind = self.kind(above);
+            match (kind, self.kind(below)) {
+                (Kind::SourceFile | Kind::Unknown, _) => return false,
+                (Kind::Parameter, Kind::Decorator) => return true,
+                (_, Kind::Block) if kind.is_function_like() => return false,
+                _ => (below, above) = (above, self.parent(above)),
+            }
         }
     }
 

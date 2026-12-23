@@ -100,11 +100,10 @@ pub(crate) use dispatch_encoding;
 
 // HOST_EXPORT(Bun__encoding__writeLatin1, c)
 pub(crate) fn write_latin1(input: &[u8], to: &mut [u8], encoding: u8) -> usize {
-    let r = dispatch_encoding!(encoding_from_u8(encoding), {
+    dispatch_encoding!(encoding_from_u8(encoding), {
         Encoding::Ucs2 => write_u8::<{ enc::UTF16LE }, false>(input, to),
         Encoding::Buffer => unreachable!(),
-    }, |E| write_u8::<E, false>(input, to));
-    r.unwrap_or(0)
+    }, |E| write_u8::<E, false>(input, to))
 }
 
 /// # Safety
@@ -119,12 +118,12 @@ unsafe extern "C" fn Bun__encoding__writeUTF16(
     to_len: usize,
     encoding: u8,
 ) -> usize {
-    let r = dispatch_encoding!(encoding_from_u8(encoding), {
+    dispatch_encoding!(encoding_from_u8(encoding), {
         Encoding::Ucs2 | Encoding::Utf16le => {
             let written = (len * 2).min(to_len) & !1;
             // SAFETY: forwarded from this fn's contract; `copy` allows the ranges to overlap.
             unsafe { core::ptr::copy(input.cast::<u8>(), to, written) };
-            Ok(written)
+            written
         },
         Encoding::Buffer => unreachable!(),
     }, |E| {
@@ -133,8 +132,7 @@ unsafe extern "C" fn Bun__encoding__writeUTF16(
             (bun_core::ffi::slice(input, len), bun_core::ffi::slice_mut(to, to_len))
         };
         write_u16::<E, false>(input, to)
-    });
-    r.unwrap_or(0)
+    })
 }
 
 // HOST_EXPORT(TextEncoder__encodeInto16, c)
@@ -238,11 +236,11 @@ pub(crate) fn bytes_to_js(input: &[u8], global_object: &JSGlobalObject, encoding
 pub(crate) fn to_string(
     input: &[u8],
     global_object: &JSGlobalObject,
-    encoding: impl Into<Encoding>,
+    encoding: Encoding,
 ) -> JsResult<JSValue> {
     // treat buffer as utf8 — callers are expected to check that before
     // constructing `Buffer` objects
-    dispatch_encoding!(encoding.into(), {
+    dispatch_encoding!(encoding, {
         Encoding::Buffer => to_string_comptime::<{ enc::UTF8 }>(input, global_object),
     }, |E| to_string_comptime::<E>(input, global_object))
 }
@@ -330,8 +328,8 @@ fn to_string_comptime<const ENCODING: u8>(
     to_bun_string_comptime::<ENCODING>(input).into_js(global)
 }
 
-pub(crate) fn to_bun_string(input: &[u8], encoding: impl Into<Encoding>) -> BunString {
-    dispatch_encoding!(encoding.into(), |E| to_bun_string_comptime::<E>(input))
+pub(crate) fn to_bun_string(input: &[u8], encoding: Encoding) -> BunString {
+    dispatch_encoding!(encoding, |E| to_bun_string_comptime::<E>(input))
 }
 
 fn to_bun_string_comptime<const ENCODING: u8>(input: &[u8]) -> BunString {
@@ -450,9 +448,9 @@ fn encode_base64_to_bun_string(input: &[u8], alphabet: Alphabet) -> BunString {
 pub(crate) fn write_u8<const ENCODING: u8, const ALLOW_PARTIAL_WRITE: bool>(
     input: &[u8],
     to: &mut [u8],
-) -> Result<usize, crate::Error> {
+) -> usize {
     if input.is_empty() || to.is_empty() {
-        return Ok(0);
+        return 0;
     }
 
     // TODO: increase temporary buffer size for larger amounts of data
@@ -462,7 +460,7 @@ pub(crate) fn write_u8<const ENCODING: u8, const ALLOW_PARTIAL_WRITE: bool>(
             let written = input.len().min(to.len());
             to[..written].copy_from_slice(&input[..written]);
 
-            Ok(written)
+            written
         }
         Encoding::Ascii => {
             let written = input.len().min(to.len());
@@ -476,7 +474,7 @@ pub(crate) fn write_u8<const ENCODING: u8, const ALLOW_PARTIAL_WRITE: bool>(
                 strings::copy_latin1_into_ascii(to, remain);
             }
 
-            Ok(written)
+            written
         }
         Encoding::Utf8 => {
             let r = strings::copy_latin1_into_utf8(to, input);
@@ -489,7 +487,7 @@ pub(crate) fn write_u8<const ENCODING: u8, const ALLOW_PARTIAL_WRITE: bool>(
                 to[written] = 0xC0 | (input[r.read] >> 6);
                 written += 1;
             }
-            Ok(written)
+            written
         }
         // encode latin1 into UTF16
         Encoding::Ucs2 | Encoding::Utf16le => {
@@ -516,10 +514,10 @@ pub(crate) fn write_u8<const ENCODING: u8, const ALLOW_PARTIAL_WRITE: bool>(
                 to[written] = buf[written / 2];
                 written += 1;
             }
-            Ok(written)
+            written
         }
 
-        Encoding::Hex => Ok(strings::decode_hex_to_bytes_truncate(to, input)),
+        Encoding::Hex => strings::decode_hex_to_bytes_truncate(to, input),
 
         Encoding::Base64 | Encoding::Base64url => {
             let alphabet = if matches!(encoding_from_u8(ENCODING), Encoding::Base64url) {
@@ -527,7 +525,7 @@ pub(crate) fn write_u8<const ENCODING: u8, const ALLOW_PARTIAL_WRITE: bool>(
             } else {
                 Alphabet::Standard
             };
-            Ok(bun_base64::decode_lenient(to, input, alphabet))
+            bun_base64::decode_lenient(to, input, alphabet)
         }
     }
 }
@@ -554,19 +552,19 @@ fn byte_length_u8<const ENCODING: u8>(input: &[u8]) -> usize {
 pub(crate) fn write_u16<const ENCODING: u8, const ALLOW_PARTIAL_WRITE: bool>(
     input: &[u16],
     to: &mut [u8],
-) -> Result<usize, crate::Error> {
+) -> usize {
     if input.is_empty() || to.is_empty() {
-        return Ok(0);
+        return 0;
     }
 
     match encoding_from_u8(ENCODING) {
         Encoding::Utf8 => {
-            Ok(strings::copy_utf16_into_utf8_impl::<ALLOW_PARTIAL_WRITE>(to, input).written)
+            strings::copy_utf16_into_utf8_impl::<ALLOW_PARTIAL_WRITE>(to, input).written
         }
         Encoding::Latin1 | Encoding::Ascii | Encoding::Buffer => {
             let out = input.len().min(to.len());
             strings::copy_u16_into_u8(to, &input[..out]);
-            Ok(out)
+            out
         }
         // string is already encoded, just need to copy the data
         Encoding::Ucs2 | Encoding::Utf16le => {
@@ -576,10 +574,10 @@ pub(crate) fn write_u16<const ENCODING: u8, const ALLOW_PARTIAL_WRITE: bool>(
                 written &= !1;
             }
             to[..written].copy_from_slice(&input[..written]);
-            Ok(written)
+            written
         }
 
-        Encoding::Hex => Ok(strings::decode_hex_to_bytes_truncate(to, input)),
+        Encoding::Hex => strings::decode_hex_to_bytes_truncate(to, input),
 
         Encoding::Base64 | Encoding::Base64url => {
             // Match Node.js: two-byte strings are decoded from the low byte of
@@ -601,7 +599,7 @@ fn construct_from_u8<const ENCODING: u8>(input: &[u8]) -> Vec<u8> {
         Encoding::Buffer | Encoding::Latin1 | Encoding::Ascii => input.to_vec(),
         Encoding::Utf8 => {
             // need to encode
-            strings::allocate_latin1_into_utf8(input).unwrap_or_default()
+            strings::allocate_latin1_into_utf8(input)
         }
         // encode latin1 into UTF16
         // return as bytes
@@ -626,21 +624,13 @@ fn construct_from_u8<const ENCODING: u8>(input: &[u8]) -> Vec<u8> {
                 Alphabet::Standard
             };
             let outlen = bun_base64::decode_lenient_len(slice.len());
-            // Decode into uninitialized spare capacity: the decoder only ever
-            // writes to the destination, and only the `wrote` bytes it
-            // initialized are committed below. This buffer becomes the
-            // Buffer's storage, so a zero-fill would be pure overhead for
-            // large inputs.
-            let mut to: Vec<u8> = Vec::new();
-            // SAFETY: the returned spare bytes are write-only until committed.
-            let dest = unsafe { bun_core::vec::reserve_spare_bytes(&mut to, outlen) };
-            let wrote = bun_base64::decode_lenient(&mut dest[..outlen], slice, alphabet);
-            if wrote == 0 {
+            let mut to: Vec<u8> = Vec::with_capacity(outlen);
+            bun_core::vec::append_with(&mut to, outlen, |spare| {
+                bun_base64::decode_lenient_buf(spare, slice, alphabet)
+            });
+            if to.is_empty() {
                 return Vec::new();
             }
-            // SAFETY: the decoder initialized the first `wrote` bytes
-            // (`wrote <= outlen <= capacity`).
-            unsafe { bun_core::vec::commit_spare(&mut to, wrote) };
             to
         }
     }
@@ -690,15 +680,13 @@ fn construct_from_hex<Char: strings::HexChar>(input: &[Char]) -> Vec<u8> {
         return Vec::new();
     }
 
-    let mut to: Vec<u8> = Vec::new();
-    // SAFETY: the returned spare bytes are write-only until committed.
-    let dest = unsafe { bun_core::vec::reserve_spare_bytes(&mut to, outlen) };
-    let wrote = strings::decode_hex_to_bytes_truncate(&mut dest[..outlen], input);
-    if wrote == 0 {
+    let mut to: Vec<u8> = Vec::with_capacity(outlen);
+    bun_core::vec::append_with(&mut to, outlen, |spare| {
+        strings::decode_hex_to_bytes_truncate_buf(spare, input)
+    });
+    if to.is_empty() {
         return Vec::new();
     }
-    // SAFETY: the decoder initialized the first `wrote` bytes (`wrote <= outlen <= capacity`).
-    unsafe { bun_core::vec::commit_spare(&mut to, wrote) };
     to
 }
 

@@ -840,9 +840,9 @@ impl<'p> Checker<'p, '_> {
             PropSource::Intersected(_, parts)
             | PropSource::Copy(_, parts, _)
             | PropSource::ReverseMapped(_, parts)
-                if !parts.is_empty() =>
+                if let Some(first) = parts.first() =>
             {
-                return self.order_of_property(&parts[0]);
+                return self.order_of_property(first);
             }
             PropSource::Mapped(..) => {
                 return match prop.declared_by_modifiers_property().first() {
@@ -1014,8 +1014,11 @@ impl<'p> Checker<'p, '_> {
         let mut subject = self.member_container_of_type(containing);
         if !is_private && !self.is_boolean(containing) && !is_enum && self.is_union(containing) {
             for &subtype in self.parts(containing) {
-                let apparent = self.apparent_type(subtype);
-                if self.type_of_property(apparent, name).is_none() {
+                if self.get_property_of_type(subtype, name).is_none()
+                    && (self.members_for_index_infos(subtype))
+                        .and_then(|members| self.applicable_index_info_for_name(&members, name))
+                        .is_none()
+                {
                     let args = [Arg::Bytes(&missing), Arg::Type(subtype)];
                     chain = Some(self.new_diagnostic_chain(None, at, 2339, &args));
                     subject = self.member_container_of_type(subtype);

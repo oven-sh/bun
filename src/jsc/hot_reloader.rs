@@ -68,7 +68,7 @@ struct ChangedPaths {
 impl ChangedPaths {
     fn record(&mut self, path: &[u8]) {
         if self.trigger_file.is_some() && !path.is_empty() {
-            bun_core::handle_oom(self.paths.insert(path));
+            self.paths.insert(path);
         }
     }
 
@@ -301,7 +301,7 @@ impl HotReloader {
                 .env()
                 .has_set_no_clear_terminal_on_reload(!Output::enable_ansi_colors_stdout()),
             #[cfg(not(windows))]
-            loaders: bun_core::handle_oom(transpiler.options.loaders.clone()),
+            loaders: transpiler.options.loaders.clone(),
             verbose: false,
             main: MainFile::default(),
             #[cfg(not(windows))]
@@ -338,7 +338,7 @@ impl HotReloader {
 
     #[cfg(not(windows))]
     fn put_tombstone(&mut self, key: &[u8], value: BackRef<Fs::EntriesOption>) {
-        self.tombstones.put(key, value).expect("unreachable");
+        self.tombstones.put(key, value);
     }
 
     #[cfg(not(windows))]
@@ -518,8 +518,6 @@ impl bun_watcher::WatcherContext for HotReloader {
                             }
                         }
 
-                        let _ = Resolver::bust_dir_cache_in(rfs, file_path);
-
                         // The watched entrypoint has a per-file inotify watch on its inode.
                         // An atomic rename (`rename(tmp, entrypoint)`) or a rm+recreate over
                         // the entrypoint replaces that inode, so the kernel drops the
@@ -597,7 +595,7 @@ impl bun_watcher::WatcherContext for HotReloader {
                                                     core::sync::atomic::Ordering::Release,
                                                 );
                                             }
-                                            path_string = ent.abs_path();
+                                            path_string = ent.last_abs_path();
                                             file_hash = Watcher::get_hash(path_string.as_bytes());
                                             for (entry_id, hash) in hashes.iter().enumerate() {
                                                 if *hash == file_hash {
@@ -653,6 +651,9 @@ impl bun_watcher::WatcherContext for HotReloader {
                                 }
                             }
                         }
+
+                        // Last: the next listing takes the place of the one that has the deleted names.
+                        let _ = Resolver::bust_dir_cache_in(rfs, file_path);
 
                         if self.verbose {
                             Self::debug(format_args!(

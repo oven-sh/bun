@@ -5,7 +5,7 @@ use bun_alloc::Arena;
 use bun_ast::{E, Expr, ExprData, Loc, Log};
 use bun_bundler::options::{OutputFile, OutputKind};
 use bun_core::strings::index_of_any;
-use bun_core::{Global, Output, UnwrapOrOom};
+use bun_core::{Global, Output};
 use bun_options_types::Format;
 use bun_options_types::context::ContextData;
 use bun_paths::{from_portable, to_portable, to_portable_in_place};
@@ -15,6 +15,7 @@ use bun_sema::resolve::AOT_CONDITION;
 use bun_sema::util::SharedSort;
 use bun_sema_driver::host::{ENDS_OF_MAIN, subpath_named_after};
 use bun_sema_driver::typed_files::typed_path_beside;
+use bun_sort::SortByNumber;
 
 use super::declarations::declaration_path_beside;
 use super::{LibraryError, Project, URL_SYNTAX, absolute_path};
@@ -157,7 +158,10 @@ fn find_exported_files(root_directory: &[u8], output_files: &[OutputFile]) -> Ve
     let entry_points = output_files.iter().filter(|file| {
         file.output_kind == OutputKind::EntryPoint && file.loader.is_javascript_like()
     });
-    let mut exported: Vec<ExportedFile> = entry_points
+    // The first of two files with one name gets it, but the linker lists bundle nine before bundle two.
+    let mut entry_points: Vec<&OutputFile> = entry_points.collect();
+    entry_points.sort_by_number(|file| file.entry_point_index);
+    let mut exported: Vec<ExportedFile> = (entry_points.into_iter())
         .map(|file| {
             let javascript = posix_dest_path(file);
             ExportedFile {
@@ -206,13 +210,13 @@ impl JsonBuilder<'_> {
 
     fn array(self, items: &mut dyn Iterator<Item = Expr>) -> Expr {
         let mut array = E::Array::default();
-        items.for_each(|it| array.push(self.arena, it).unwrap_or_oom());
+        items.for_each(|it| array.push(self.arena, it));
         Expr::init(array, Loc::EMPTY)
     }
 
     fn put(self, object: &mut E::Object, key: &[u8], value: Expr) {
         let key = self.arena.alloc_slice_copy(key);
-        object.put(self.arena, key, value).unwrap_or_oom();
+        object.put(self.arena, key, value);
     }
 
     fn copy_fields(self, from: Option<&Expr>, fields: &[&[u8]], to: &mut E::Object) {

@@ -2,10 +2,10 @@
 
 use core::cmp::Ordering;
 use core::fmt;
+use std::borrow::Cow;
 
 use bun_alloc::Arena as Bump;
 
-use bun_alloc::AllocError;
 use bun_collections::{VecExt, index_sort};
 use bun_core::strings;
 
@@ -62,9 +62,8 @@ impl Default for Array {
 impl Array {
     /// `Vec::append` uses the global arena; `_bump` is kept
     /// for call-site shape parity and the eventual bump-arena Vec.
-    pub fn push(&mut self, _bump: &Bump, item: Expr) -> Result<(), AllocError> {
+    pub fn push(&mut self, _bump: &Bump, item: Expr) {
         VecExt::append(&mut self.items, item);
-        Ok(())
     }
 
     #[inline]
@@ -74,47 +73,6 @@ impl Array {
 }
 
 impl Array {
-    pub fn inline_spread_of_array_literals(
-        &mut self,
-        _bump: &Bump,
-        estimated_count: usize,
-    ) -> Result<ExprNodeList, AllocError> {
-        // This over-allocates a little but it's fine
-        // `Expr.data` is an enum (validity invariant), so an
-        // expand-to-capacity + index-walk pattern would form `&mut [Expr]`
-        // over invalid bit patterns. Push into reserved capacity instead —
-        // same allocation profile (one upfront `with_capacity`), no uninit.
-        let mut out: ExprNodeList =
-            ExprNodeList::init_capacity(estimated_count + self.items.len_u32() as usize);
-        // Reshaped for borrowck — iterate items via index so the &mut
-        // borrow of `out` does not overlap a shared borrow of `self`.
-        let items_len = self.items.len_u32() as usize;
-        for idx in 0..items_len {
-            let item = self.items.slice()[idx];
-            match &item.data {
-                crate::expr::Data::ESpread(val) => {
-                    if let crate::expr::Data::EArray(inner) = &val.value.data {
-                        for inner_item in inner.items.slice() {
-                            if matches!(inner_item.data, crate::expr::Data::EMissing(_)) {
-                                out.push(Expr::init(Undefined {}, inner_item.loc));
-                            } else {
-                                out.push(*inner_item);
-                            }
-                        }
-                        // skip empty arrays
-                        // don't include the inlined spread.
-                        continue;
-                    }
-                    // non-arrays are kept in
-                }
-                _ => {}
-            }
-
-            out.push(item);
-        }
-        Ok(out)
-    }
-
     // `toJS` lives in the `js_parser_jsc` crate's extension trait.
 
     /// Assumes each item in the array is a string
@@ -171,6 +129,10 @@ bitflags::bitflags! {
         ///   "var a = Object.freeze({b: 1}); delete (true ? a['b'] : a['b'])"
         /// ```
         const WAS_ORIGINALLY_DELETE_OF_IDENTIFIER_OR_PROPERTY_ACCESS = 1 << 1;
+
+        /// The `typeof X` that decorator metadata has in front of `X.name`. It is not a use of the
+        /// import `X`, which is not in the bundle if the linker binds `X.name` to an export.
+        const GUARDS_IMPORT_PROPERTY_USE = 1 << 2;
     }
 }
 
@@ -255,6 +217,8 @@ pub enum Special {
     /// Prints the resolved specifier string for an import record
     /// (an `ImportRecord` index).
     ResolvedSpecifierString(u32),
+    /// An assignment target whose reads are replaced by the result of a macro. Printing it is an error.
+    InlinedMacroResult,
 }
 
 pub struct Call {
@@ -277,6 +241,14 @@ pub struct Call {
 
     /// Used when printing to generate the source prop on the fly
     pub was_jsx_element: bool,
+}
+impl Call {
+    pub fn single_non_spread_arg(&self) -> Option<Expr> {
+        match *self.args {
+            [arg] if !matches!(arg.data, crate::ExprData::ESpread(_)) => Some(arg),
+            _ => None,
+        }
+    }
 }
 impl Default for Call {
     fn default() -> Self {
@@ -312,6 +284,12 @@ impl CallKind {
         } else {
             Self::Plain
         }
+    }
+
+    /// "(0, a.b)()" after the comma is folded away
+    #[inline]
+    pub fn drops_this_of(self, callee: &ExprNodeIndex) -> bool {
+        self == Self::Plain && callee.has_value_for_this_in_call()
     }
 }
 
@@ -377,8 +355,7 @@ pub struct Arrow {
     pub has_rest_arg: bool,
     /// Use shorthand if true and "Body" is a single return statement
     pub prefer_expr: bool,
-    /// See `flags::Function::HasReactHooksSuppression`.
-    pub has_react_hooks_suppression: bool,
+    pub flags: crate::flags::ArrowSet,
 }
 // The fourth bool fits in existing trailing padding.
 const _: () = assert!(core::mem::size_of::<Arrow>() == 32);
@@ -392,7 +369,7 @@ impl Arrow {
         is_async: false,
         has_rest_arg: false,
         prefer_expr: false,
-        has_react_hooks_suppression: false,
+        flags: crate::flags::ArrowSet::empty(),
     };
 }
 impl Default for Arrow {
@@ -406,7 +383,7 @@ impl Default for Arrow {
             is_async: false,
             has_rest_arg: false,
             prefer_expr: false,
-            has_react_hooks_suppression: false,
+            flags: crate::flags::ArrowSet::empty(),
         }
     }
 }
@@ -425,11 +402,7 @@ pub struct Function {
 /// `Identifier { ref_, ..Default::default() }` sites stay untouched; flag
 /// access goes through the accessor methods below.
 ///
-/// **Hazard:** assigning a fresh `Ref` to `ref_` *clears the flags*. This is
-/// fine for `visit_expr`'s `e_identifier` (sets `ref_` first then re-derives
-/// the flags), but any `id.ref_ = new_ref` site that expects the
-/// flags to survive must instead write
-/// `id.ref_ = new_ref.with_user_bits_from(id.ref_)` — see `handle_identifier`.
+/// **Hazard:** assigning a fresh `Ref` to `ref_` *clears the flags*.
 #[derive(Clone, Copy)]
 pub struct Identifier {
     pub ref_: Ref,
@@ -453,10 +426,6 @@ impl Identifier {
     pub const fn must_keep_due_to_with_stmt(self) -> bool {
         self.ref_.user_bit(0)
     }
-    #[inline]
-    pub fn set_must_keep_due_to_with_stmt(&mut self, v: bool) {
-        self.ref_.set_user_bit(0, v);
-    }
 
     /// If true, this identifier is known to not have a side effect (i.e. to not
     /// throw an exception) when referenced. If false, this identifier may or may
@@ -477,10 +446,6 @@ impl Identifier {
     #[inline]
     pub const fn call_can_be_unwrapped_if_unused(self) -> bool {
         self.ref_.user_bit(2)
-    }
-    #[inline]
-    pub fn set_call_can_be_unwrapped_if_unused(&mut self, v: bool) {
-        self.ref_.set_user_bit(2, v);
     }
 
     // Builder-style setters for the handful of sites that set flags up front.
@@ -523,8 +488,6 @@ impl Identifier {
 /// "{x}" shorthand syntax wasn't aware that the "x" in this case is actually
 /// "{x: importedNamespace.x}". This separate type forces code to opt-in to
 /// doing this instead of opt-out.
-/// 8-byte import-identifier payload — `was_originally_identifier` rides in
-/// `Ref` user bit 0 (see `Identifier` doc for the packing rationale).
 #[derive(Clone, Copy)]
 pub struct ImportIdentifier {
     pub ref_: Ref,
@@ -536,24 +499,22 @@ impl Default for ImportIdentifier {
     }
 }
 impl ImportIdentifier {
+    /// Written as `ns["name"]`.
     #[inline]
-    pub const fn new(ref_: Ref, was_originally_identifier: bool) -> Self {
-        // Strip any incoming user bits (the caller may pass an
-        // `E::Identifier.ref_` carrying its own flags in bits 1/2) before
-        // applying ours, so foreign flags can't leak into this node.
-        Self {
-            ref_: ref_
-                .without_user_bits()
-                .with_user_bit(0, was_originally_identifier),
-        }
+    pub const fn prefer_quoted_key(self) -> bool {
+        self.ref_.user_bit(0)
+    }
+    #[inline]
+    pub fn set_prefer_quoted_key(&mut self, v: bool) {
+        self.ref_.set_user_bit(0, v);
     }
 
-    /// If true, this was originally an identifier expression such as "foo". If
-    /// false, this could potentially have been a member access expression such
-    /// as "ns.foo" off of an imported namespace object.
     #[inline]
-    pub const fn was_originally_identifier(self) -> bool {
-        self.ref_.user_bit(0)
+    pub const fn new(ref_: Ref) -> Self {
+        // The caller may pass an `E::Identifier.ref_`, which carries flags in its user bits.
+        Self {
+            ref_: ref_.without_user_bits(),
+        }
     }
 }
 
@@ -653,9 +614,6 @@ pub struct JSXElement {
     /// JSX element children `<div>{this_is_a_child_element}</div>`
     pub children: ExprNodeList,
 
-    /// needed to make sure parse and visit happen in the same order
-    pub key_prop_index: i32,
-
     pub flags: crate::flags::JSXElementBitset,
 
     pub close_tag_loc: crate::Loc,
@@ -666,37 +624,16 @@ impl Default for JSXElement {
             tag: None,
             properties: bun_alloc::AstAlloc::vec(),
             children: bun_alloc::AstAlloc::vec(),
-            key_prop_index: -1,
             flags: crate::flags::JSXElementBitset::default(),
             close_tag_loc: crate::Loc::EMPTY,
         }
     }
 }
 
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum JSXSpecialProp {
-    /// old react transform used this as a prop
-    UnderscoreSelf,
-    UnderscoreSource,
-    Key,
-    Ref,
-    Any,
-}
-bun_core::comptime_string_map! {
-    static JSX_SPECIAL_PROP_MAP: JSXSpecialProp = {
-        b"key" => JSXSpecialProp::Key,
-        b"ref" => JSXSpecialProp::Ref,
-        b"__self" => JSXSpecialProp::UnderscoreSelf,
-        b"__source" => JSXSpecialProp::UnderscoreSource,
-    };
-}
-
-impl JSXSpecialProp {
-    #[inline]
-    pub fn from_bytes(s: &[u8]) -> Option<Self> {
-        JSX_SPECIAL_PROP_MAP.get(s).copied()
-    }
+/// Preserved JSX text, or the value of an attribute with its quotes, as it is written.
+#[derive(Clone, Copy)]
+pub struct JSXText {
+    pub raw: Str,
 }
 
 /// `packed(4)` lowers the alignment to 4 so `expr::Data` (and therefore `Expr`)
@@ -804,36 +741,8 @@ impl Number {
         }
     }
 
-    #[inline]
-    pub fn to_usize(self) -> usize {
-        self.to::<usize>()
-    }
-
-    pub(crate) fn to<T: NumberCast>(self) -> T {
-        let clamped = self.value().trunc().max(0.0).min(T::MAX_AS_F64);
-        T::from_f64(clamped)
-    }
-
     // `toJS` alias deleted — lives in `js_parser_jsc` extension trait.
 }
-
-/// Helper trait for `Number::to<T>()`.
-pub trait NumberCast: Copy {
-    const MAX_AS_F64: f64;
-    fn from_f64(v: f64) -> Self;
-}
-macro_rules! impl_number_cast {
-    ($($t:ty),*) => {$(
-        impl NumberCast for $t {
-            const MAX_AS_F64: f64 = {
-                let max = <$t>::MAX as f64;
-                if max > f64::MAX { f64::MAX } else { max }
-            };
-            #[inline] fn from_f64(v: f64) -> Self { v as $t }
-        }
-    )*};
-}
-impl_number_cast!(usize);
 
 pub struct BigInt {
     // Arena-owned slice (`StoreStr`: lifetime-erased arena ownership, bulk-freed
@@ -1094,16 +1003,14 @@ impl<'a> JsonTape<'a> {
     /// [`alloc_str`](Self::alloc_str) of the concatenation `a ++ b`.
     pub fn alloc_str_join(&mut self, a: &[u8], b: &[u8]) -> Str {
         let len = a.len() + b.len();
-        let fits = self
-            .str_chunks
-            .last()
-            .is_some_and(|c| c.capacity() - c.len() >= len);
-        if !fits {
-            let cap = len.max(Self::STR_CHUNK);
-            let chunk = Vec::with_capacity_in(cap, self.alloc());
-            self.str_chunks.push(chunk);
-        }
-        let chunk = self.str_chunks.last_mut().expect("chunk pushed above");
+        let chunk = match self.str_chunks.last_mut() {
+            Some(c) if c.capacity() - c.len() >= len => c,
+            _ => {
+                let cap = len.max(Self::STR_CHUNK);
+                let chunk = Vec::with_capacity_in(cap, self.alloc());
+                self.str_chunks.push_mut(chunk)
+            }
+        };
         let start = chunk.len();
         if len <= 32 {
             chunk.extend(a.iter().chain(b));
@@ -1396,7 +1303,7 @@ impl Object {
         false
     }
 
-    pub fn put(&mut self, bump: &Bump, key: &[u8], expr: Expr) -> Result<(), AllocError> {
+    pub fn put(&mut self, bump: &Bump, key: &[u8], expr: Expr) {
         if let Some(q) = self.as_property(key) {
             self.properties.slice_mut()[q.i as usize].value = Some(expr);
         } else {
@@ -1411,10 +1318,9 @@ impl Object {
                 },
             );
         }
-        Ok(())
     }
 
-    pub fn put_string(&mut self, bump: &Bump, key: &[u8], value: &[u8]) -> Result<(), AllocError> {
+    pub fn put_string(&mut self, bump: &Bump, key: &[u8], value: &[u8]) {
         self.put(
             bump,
             key,
@@ -1610,6 +1516,7 @@ pub struct EString {
 /// What [`EString::data`] holds.
 #[derive(Clone, Copy)]
 pub enum StringContent {
+    /// Any bytes, as in a path. JavaScript sees [`EString::code_units`], which are the bytes only in ASCII.
     Utf8,
     Utf16,
     /// Set only by the TOML parser on a date/time literal (`data` is its
@@ -1759,14 +1666,13 @@ impl EString {
         }
     }
     /// Ensure `data` is UTF-8 (transcode from UTF-16 rope if needed).
-    pub fn to_utf8(&mut self, bump: &Bump) -> Result<(), AllocError> {
+    pub fn to_utf8(&mut self, bump: &Bump) {
         if !self.is_utf16() {
-            return Ok(());
+            return;
         }
         let v = strings::to_utf8_alloc(self.slice16());
         self.data = Str::new(bump.alloc_slice_copy(&v));
         self.content = StringContent::Utf8;
-        Ok(())
     }
 }
 
@@ -1796,7 +1702,7 @@ impl EString {
     /// Resolves the rope into the bump arena, then transcodes if UTF-16.
     pub fn slice<'b>(&mut self, bump: &'b Bump) -> &'b [u8] {
         self.resolve_rope_if_needed(bump);
-        self.string(bump).expect("OOM")
+        self.string(bump)
     }
 
     pub fn eql_bytes(&self, other: &[u8]) -> bool {
@@ -1841,6 +1747,7 @@ impl EString {
             return;
         }
         self.data = Str::new(self.flatten_rope(bump));
+        self.rope_len = self.data.len() as u32;
         self.next = None;
     }
 
@@ -1850,8 +1757,7 @@ impl EString {
             return Flattened::Borrowed(self);
         }
         let mut copy = self.shallow_clone();
-        copy.data = Str::new(self.flatten_rope(bump));
-        copy.next = None;
+        copy.resolve_rope_if_needed(bump);
         Flattened::Owned(copy)
     }
 
@@ -1861,31 +1767,61 @@ impl EString {
         bytes.extend_from_slice(&self.data);
         let mut str_ = self.next;
         while let Some(part) = str_ {
+            // The rest of a character, or of a surrogate pair, can meet the start of one
+            if let [0x80..=0xBF, ..] | [0xED, 0xB0..=0xBF, ..] = *part.get().data {
+                return bump.alloc_slice_copy(&self.wtf8());
+            }
             bytes.extend_from_slice(&part.get().data);
             str_ = part.get().next;
         }
         bytes.into_bump_slice()
     }
 
-    /// Return UTF-8 bytes, transcoding if UTF-16.
-    /// The transcode allocates via the global arena then copies into `bump`.
-    pub fn string<'b>(&self, bump: &'b Bump) -> Result<&'b [u8], AllocError> {
-        if self.is_utf8() {
-            // `self.data` is arena-owned with the same lifetime as `bump`;
-            // StoreStr re-borrows under that contract.
-            Ok(self.data.slice())
-        } else {
-            let v = strings::to_utf8_alloc(self.slice16());
-            Ok(bump.alloc_slice_copy(&v))
+    fn rope_parts(&self) -> impl Iterator<Item = &[u8]> {
+        debug_assert!(self.is_utf8());
+        core::iter::successors(Some(self), |part| part.next.as_deref()).map(EString::slice8)
+    }
+
+    /// The value in JavaScript, which is what the printer writes.
+    pub fn code_units(&self) -> Cow<'_, [u16]> {
+        if self.is_utf16() {
+            return Cow::Borrowed(self.slice16());
+        }
+        (self.rope_parts())
+            .flat_map(strings::wtf8_decoded_units)
+            .collect()
+    }
+
+    /// [`Self::code_units`] in the one encoding that has the same bytes for the same value.
+    pub fn wtf8(&self) -> Cow<'_, [u8]> {
+        if self.is_utf16() || !self.rope_parts().all(strings::is_valid_utf8) {
+            return Cow::Owned(strings::wtf16_to_wtf8(&self.code_units()));
+        }
+        match self.next {
+            None => Cow::Borrowed(self.slice8()),
+            Some(_) => self.rope_parts().flatten().copied().collect(),
         }
     }
 
-    pub(crate) fn string_cloned<'b>(&self, bump: &'b Bump) -> Result<&'b [u8], AllocError> {
+    /// Return UTF-8 bytes, transcoding if UTF-16.
+    /// The transcode allocates via the global arena then copies into `bump`.
+    pub fn string<'b>(&self, bump: &'b Bump) -> &'b [u8] {
         if self.is_utf8() {
-            Ok(bump.alloc_slice_copy(&self.data))
+            // `self.data` is arena-owned with the same lifetime as `bump`;
+            // StoreStr re-borrows under that contract.
+            self.data.slice()
         } else {
             let v = strings::to_utf8_alloc(self.slice16());
-            Ok(bump.alloc_slice_copy(&v))
+            bump.alloc_slice_copy(&v)
+        }
+    }
+
+    pub(crate) fn string_cloned<'b>(&self, bump: &'b Bump) -> &'b [u8] {
+        if self.is_utf8() {
+            bump.alloc_slice_copy(&self.data)
+        } else {
+            let v = strings::to_utf8_alloc(self.slice16());
+            bump.alloc_slice_copy(&v)
         }
     }
 
@@ -1917,38 +1853,49 @@ impl EString {
     pub fn order(&self, other: &EString) -> Ordering {
         debug_assert!(self.is_utf8() == other.is_utf8());
         if self.is_utf8() {
-            strings::order(&self.data, &other.data)
+            strings::order_utf16(&self.data, &other.data)
         } else {
             strings::order_t(self.slice16(), other.slice16())
         }
     }
 
-    pub fn javascript_length(&self) -> Option<u32> {
-        if self.rope_len > 0 {
-            // We only support ascii ropes for now
-            return Some(self.rope_len);
+    pub fn javascript_length(&self) -> u32 {
+        if self.is_utf16() {
+            return self.slice16().len() as u32;
         }
-        if self.is_utf8() {
-            if !strings::is_all_ascii(&self.data) {
-                return None;
-            }
-            return Some(self.data.len() as u32);
-        }
-        Some(self.slice16().len() as u32)
+        let length = |part| match strings::is_all_ascii(part) {
+            true => part.len(),
+            false => strings::wtf8_decoded_units(part).count(),
+        };
+        self.rope_parts().map(length).sum::<usize>() as u32
     }
 
-    // `eql`, split by operand type.
+    /// Of a rope, only the first part is read.
+    pub fn code_unit_at(&self, index: usize) -> Option<u16> {
+        if self.is_utf16() {
+            return self.slice16().get(index).copied();
+        }
+        let start = self.data.get(..=index)?;
+        if strings::is_all_ascii(start) {
+            return Some(start[index].into());
+        }
+        strings::wtf8_decoded_units(&self.data).nth(index)
+    }
+
+    /// `===` of two strings that are not ropes.
     pub fn eql_string(&self, other: &EString) -> bool {
-        if self.is_utf8() {
-            if other.is_utf8() {
-                strings::eql_long(&self.data, &other.data)
-            } else {
-                strings::utf16_eql_string(other.slice16(), &self.data)
+        match (self.is_utf8(), other.is_utf8()) {
+            (true, true) => {
+                self.data == other.data
+                    || (!strings::is_all_ascii(&self.data)
+                        && !strings::is_all_ascii(&other.data)
+                        && self.order(other).is_eq())
             }
-        } else if other.is_utf8() {
-            strings::utf16_eql_string(self.slice16(), &other.data)
-        } else {
-            self.slice16() == other.slice16()
+            (true, false) => {
+                strings::wtf8_decoded_units(&self.data).eq(other.slice16().iter().copied())
+            }
+            (false, true) => other.eql_string(self),
+            (false, false) => self.slice16() == other.slice16(),
         }
     }
 
@@ -2054,6 +2001,8 @@ pub struct TemplatePart {
 pub struct TemplateTag {
     pub expr: ExprNodeIndex,
     pub kind: CallKind,
+    /// Like `Call::can_be_unwrapped_if_unused`, though no comment can say so in the output.
+    pub can_be_unwrapped_if_unused: bool,
 }
 
 impl TemplateTag {
@@ -2062,6 +2011,7 @@ impl TemplateTag {
         Self {
             kind: CallKind::of(&expr),
             expr,
+            can_be_unwrapped_if_unused: false,
         }
     }
 }
@@ -2359,49 +2309,19 @@ pub struct Import {
     /// linker can tree-shake unused exports of the importee. `Ref::NONE` when
     /// not bundling or the specifier is non-constant.
     pub namespace_ref: Ref,
-    // TODO:
-    // Comments inside "import()" expressions have special meaning for Webpack.
-    // Preserving comments inside these expressions makes it possible to use
-    // esbuild as a TypeScript-to-JavaScript frontend for Webpack to improve
-    // performance. We intentionally do not interpret these comments in esbuild
-    // because esbuild is not Webpack. But we do preserve them since doing so is
-    // harmless, easy to maintain, and useful to people. See the Webpack docs for
-    // more info: https://webpack.js.org/api/module-methods/#magic-comments.
-    // leading_interior_comments: []G.Comment = &([_]G.Comment{}),
 }
 impl Import {
-    pub fn is_import_record_null(&self) -> bool {
-        self.import_record_index == u32::MAX
+    /// The `import_record_index` of a call that has no record to keep its phase on.
+    pub const fn no_record(phase: crate::ImportPhase) -> u32 {
+        u32::MAX - phase as u32
     }
 
-    pub fn import_record_loader(&self) -> Option<crate::Loader> {
-        let crate::ExprData::EObject(obj) = &self.options.data else {
-            return None;
-        };
-        let with = Object::get(obj, b"with").or_else(|| Object::get(obj, b"assert"))?;
-        let crate::ExprData::EObject(with_obj) = &with.data else {
-            return None;
-        };
-        let str_ = Object::get(with_obj, b"type")?.data.as_e_string()?;
+    pub fn phase_without_record(&self) -> Option<crate::ImportPhase> {
+        crate::ImportPhase::from_repr(u8::try_from(u32::MAX - self.import_record_index).ok()?)
+    }
 
-        if !str_.is_utf16() {
-            if let Some(loader) = crate::Loader::from_string(&str_.data) {
-                if loader == crate::Loader::Sqlite {
-                    let Some(embed) = Object::get(with_obj, b"embed") else {
-                        return Some(loader);
-                    };
-                    let Some(embed_str) = embed.data.as_e_string() else {
-                        return Some(loader);
-                    };
-                    if embed_str.eql_comptime(b"true") {
-                        return Some(crate::Loader::SqliteEmbedded);
-                    }
-                }
-                return Some(loader);
-            }
-        }
-
-        None
+    pub fn is_import_record_null(&self) -> bool {
+        self.phase_without_record().is_some()
     }
 }
 

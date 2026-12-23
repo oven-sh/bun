@@ -389,6 +389,7 @@ fn try_load<R>(
         fold: &fold,
         atoms,
         libs: Libs::Directory(&code.working_directory),
+        run: None,
         project_origin: match roots {
             Roots::Written(_) => FileOrigin::NoFile,
             Roots::Runtime(_) => FileOrigin::Runtime,
@@ -433,6 +434,11 @@ fn fold_options<'s>(
     }
 }
 
+fn check_alone(host: &dyn Host, project: config::Project, request: &Request) -> Report {
+    let (report, started) = (Report::default(), Instant::now());
+    check_project(host, project, request, report, started, None)
+}
+
 fn check_request() -> Request<'static> {
     Request {
         cwd: PROJECT,
@@ -463,7 +469,7 @@ fn run_bun_check(disk: &host::Disk, project: config::Project, loaded: &(dyn Fn(&
         loaded: Some(loaded),
         ..check_request()
     };
-    check_project(disk, project, &request, Report::default(), Instant::now());
+    check_alone(disk, project, &request);
 }
 
 fn read_from_bun_check<T: Send + Sync>(
@@ -493,9 +499,37 @@ pub(super) fn walks_of_bun_check(files: &[(&str, &str)]) -> (u64, Vec<u32>) {
         after_file: Some(&after_file),
         ..check_request()
     };
-    let report = check_project(&disk, project, &request, Report::default(), Instant::now());
+    let report = check_alone(&disk, project, &request);
     let codes = report.diagnostics.iter().map(|it| it.code).collect();
     (walks.into_inner(), codes)
+}
+
+/// The files that `Request::after_file` is called for, each with whether that was on a thread of the pool.
+pub(super) fn visits_of_bun_check(
+    files: &[(&str, &str)],
+    visits_unchecked_files: bool,
+) -> Vec<(Vec<u8>, bool)> {
+    let disk = project_disk(files, 1);
+    let config_path = inside(PROJECT, b"tsconfig.json");
+    let project = config::load_for_build(&disk, &Session::new(), &config_path);
+    let project = project.expect("tsconfig.json cannot be read");
+    let visits = Guarded::new(Vec::new());
+    let after_file = |checker: &mut Checker<'_, '_>, file: FileId| {
+        let path = checker.file_path(file).to_vec();
+        visits.lock().push((path, crate::is_pool_thread()));
+    };
+    let request = Request {
+        plan_options: PlanOptions {
+            visits_unchecked_files,
+            ..PlanOptions::default()
+        },
+        after_file: Some(&after_file),
+        ..check_request()
+    };
+    check_alone(&disk, project, &request);
+    let mut visits = std::mem::take(&mut *visits.lock());
+    visits.sort();
+    visits
 }
 
 /// How many files `bun check` of the project checks again if its threads take them in the order that `Request::order`
@@ -514,7 +548,7 @@ pub(super) fn rechecks_of_bun_check(
         order,
         ..check_request()
     };
-    let report = check_project(&disk, project, &request, Report::default(), Instant::now());
+    let report = check_alone(&disk, project, &request);
     let texts = report.diagnostics.iter();
     let texts = texts.map(|it| String::from_utf8_lossy(&it.text).into_owned());
     (report.tasks_run - report.files_checked, texts.collect())

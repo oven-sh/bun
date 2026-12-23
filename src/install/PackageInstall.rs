@@ -1,7 +1,7 @@
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
-use bun_collections::{ArrayHashMap, DynamicBitSet};
+use bun_collections::{ArrayHashMap, IdSet};
 use bun_core::fmt::PushFmt as _;
 use bun_core::strings;
 use bun_core::{MutableString, ZStr};
@@ -66,7 +66,7 @@ pub struct Summary {
     pub(crate) fail: u32,
     pub(crate) success: u32,
     pub(crate) skipped: u32,
-    pub(crate) successfully_installed: Option<DynamicBitSet>,
+    pub(crate) successfully_installed: Option<IdSet<PackageID>>,
 
     /// Package name hash -> number of scripts skipped.
     /// Multiple versions of the same package might add to the count, and each version
@@ -77,7 +77,7 @@ pub struct Summary {
     pub(crate) old_modules: Option<crate::prune::OldModules>,
 
     /// Set by the hoisted linker only. A copy of `tree::Builder::places`.
-    pub(crate) places: Vec<(u64, PackageID)>,
+    pub(crate) places: Vec<(u64, crate::OptionalPackageID)>,
 
     pub(crate) offline_misses: OfflineMisses,
 }
@@ -857,11 +857,11 @@ pub(crate) struct LinkJob {
     /// A package that is nested in two places has its dependencies, with the same ids, in two trees.
     pub(crate) tree_id: crate::lockfile::tree::Id,
     pub(crate) dependency_id: DependencyID,
+    pub(crate) package_id: PackageID,
     /// The `node_modules` to install into. The creator of the batch keeps it open.
     pub(crate) tree_dir: Fd,
     #[cfg(windows)]
     pub(crate) tree_path: Box<[u8]>,
-    pub(crate) cache: &'static crate::package_manager::directories::CacheDirectory,
     pub(crate) cache_dir_subpath: bun_core::ZBox,
     pub(crate) destination_dir_subpath: bun_core::ZBox,
     /// See `PackageInstaller::copy_trees`.
@@ -878,6 +878,7 @@ pub(crate) struct LinkJob {
 /// exists at any of them.
 pub(crate) struct LinkBatch {
     pub(crate) jobs: Vec<LinkJob>,
+    pub(crate) cache: &'static crate::package_manager::directories::CacheDirectory,
     pub(crate) staging: Staging,
     pub(crate) next: AtomicUsize,
     /// The number of threads that are still running. The last one to finish wakes the main thread.
@@ -900,8 +901,8 @@ impl LinkBatch {
             move_aside(tree_dir, &job.destination_dir_subpath, job.random)
         };
         let result = PackageFiles {
-            cache_dir: job.cache.handle.fd(),
-            cache_dir_path: &job.cache.path,
+            cache_dir: self.cache.handle.fd(),
+            cache_dir_path: &self.cache.path,
             cache_dir_subpath: &job.cache_dir_subpath,
             #[cfg(windows)]
             destination_dir_path: &job.tree_path,
@@ -1240,14 +1241,8 @@ impl PackageFiles<'_> {
             Ok(d) => d,
             Err(err) => return Ok(InstallResult::fail(err, Step::OpeningCacheDir)),
         };
-        let mut walker_ = match walker_skippable::walk_owned(
-            cached_package_dir,
-            &[] as &[&OSPathSlice],
-            skip_dirs,
-        ) {
-            Ok(w) => w,
-            Err(err) => return Ok(InstallResult::fail(err.into(), Step::OpeningCacheDir)),
-        };
+        let mut walker_ =
+            walker_skippable::walk_owned(cached_package_dir, &[] as &[&OSPathSlice], skip_dirs);
         walker_.resolve_unknown_entry_types = true;
 
         fn copy(destination_dir_: &Dir, walker: &mut Walker) -> crate::Result<()> {
@@ -1388,11 +1383,8 @@ impl PackageFiles<'_> {
             Err(err) => return Err(Failure::boxed(err, Step::OpeningCacheDir)),
         };
 
-        let mut walker = bun_core::handle_oom(walker_skippable::walk_owned(
-            cached_package_dir,
-            &[] as &[&OSPathSlice],
-            skip_dirs,
-        ));
+        let mut walker =
+            walker_skippable::walk_owned(cached_package_dir, &[] as &[&OSPathSlice], skip_dirs);
         walker.resolve_unknown_entry_types = true;
 
         #[cfg(not(windows))]
@@ -1625,14 +1617,15 @@ impl PackageFiles<'_> {
         }
     }
 
+    #[must_use]
     fn install_with_symlink(
         &mut self,
         dest_dir: &Dir,
         skip_dirs: &[&OSPathSlice],
-    ) -> crate::Result<InstallResult> {
+    ) -> InstallResult {
         let mut state = match self.init_install_dir(dest_dir, Method::Symlink, skip_dirs) {
             Ok(state) => state,
-            Err(failure) => return Ok(InstallResult::Failure(failure)),
+            Err(failure) => return InstallResult::Failure(failure),
         };
 
         #[cfg(not(windows))]
@@ -1682,10 +1675,10 @@ impl PackageFiles<'_> {
         #[cfg(not(windows))]
         let result = copy(&state.subdir, &mut state.walker, &mut self.source_path());
 
-        Ok(match result {
+        match result {
             Ok(()) => InstallResult::Success,
             Err(err) => InstallResult::fail(err, Step::CopyingFiles),
-        })
+        }
     }
 }
 
@@ -2135,7 +2128,7 @@ impl PackageFiles<'_> {
             #[cfg(not(target_os = "macos"))]
             Method::Clonefile | Method::ClonefileEachDir => Ok(InstallResult::Success),
             Method::Hardlink => self.install_with_hardlink(destination_dir, skip_dirs),
-            Method::Symlink => self.install_with_symlink(destination_dir, skip_dirs),
+            Method::Symlink => Ok(self.install_with_symlink(destination_dir, skip_dirs)),
             // TODO: linux io_uring
             Method::Copyfile => Ok(self.install_with_copyfile(destination_dir, skip_dirs)),
         };

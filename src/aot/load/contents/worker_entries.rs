@@ -7,11 +7,13 @@ use bun_ast::Loader;
 use bun_core::fmt::hex_byte_lower;
 use bun_core::strings;
 use bun_sema::atom::{Atom, known};
-use bun_sema::bind::{Binding, BindingInitializer, CommonJsVariable, Decl, Parent, SymbolId};
+use bun_sema::bind::{
+    Binding, BindingInitializer, CommonJsVariable, Decl, Parent, SymbolId, is_condition_or_unused,
+};
 use bun_sema::fold::{Constant, FoldedValue, ends_in_name_with_extension};
 use bun_sema::hir::{
-    BinOp, CallId, ClassId, ExportSpecId, ExprId, ExprKind, File, MemberKey, NodeData, PatId,
-    PatKind, PropKey, PropKind, StmtId, StmtKind, UnOp,
+    BinOp, CallId, ClassId, ExportSpecId, ExprId, ExprKind, MemberKey, NodeData, PatId, PatKind,
+    PropKey, PropKind, StmtKind, UnOp,
 };
 use bun_sema::import_sites::{
     ENCODERS, Encoder, ImportSiteKind, ImportSpecifier, ResolvedForm, find_heritage_constructed,
@@ -41,6 +43,7 @@ use crate::options::PathOptions;
 pub(crate) enum WorkerNameForm {
     AsWritten,
     FromOwnFolder,
+    WithoutExtension,
     OwnFile,
     Resolved(ResolvedForm),
     EmbeddedFile(u32),
@@ -50,6 +53,7 @@ pub(crate) enum WorkerNameForm {
 enum NameWrittenElsewhere {
     AsWritten(Atom),
     FromOwnFolder(Atom),
+    WithoutExtension(Atom),
     Resolved(Atom, ResolvedForm),
     OwnFile,
 }
@@ -159,17 +163,6 @@ fn may_load(resolution: SiteResolution<'_>, module: RuntimeModule) -> bool {
     }
 }
 
-fn is_condition_or_unused(hir: &File<'_>, node: ExprId, statement: StmtId) -> bool {
-    match hir[statement].kind {
-        StmtKind::Expr(_) => true,
-        StmtKind::If { test, .. }
-        | StmtKind::While { test, .. }
-        | StmtKind::DoWhile { test, .. } => node == test,
-        StmtKind::For { test, update, .. } => node == test || node == update,
-        _ => false,
-    }
-}
-
 fn loads_runtime_module(resolution: SiteResolution<'_>) -> bool {
     match resolution {
         SiteResolution::Constant(CodeResolution::File(file)) => file.host_module.is_some(),
@@ -239,6 +232,13 @@ fn is_plain_relative_path(text: &[u8]) -> bool {
         && strings::index_of_any(text, b"%?#\\").is_none()
         && !text.iter().any(u8::is_ascii_control)
         && !begins_with_scheme(text)
+}
+
+fn may_be_path_without_extension(text: &[u8]) -> bool {
+    strings::contains_char(text, b'/')
+        && !text.ends_with(b"/")
+        && !text.iter().any(u8::is_ascii_whitespace)
+        && is_plain_relative_path(text)
 }
 
 pub(super) fn is_url_with_code(text: &[u8]) -> bool {
@@ -439,6 +439,10 @@ impl ContentsScan<'_, '_> {
                 ImportSpecifier::Constant(name),
                 WorkerNameForm::FromOwnFolder,
             ),
+            NameWrittenElsewhere::WithoutExtension(name) => (
+                ImportSpecifier::Constant(name),
+                WorkerNameForm::WithoutExtension,
+            ),
             NameWrittenElsewhere::Resolved(name, form) => (
                 ImportSpecifier::Constant(name),
                 WorkerNameForm::Resolved(form),
@@ -492,14 +496,25 @@ impl ContentsScan<'_, '_> {
     pub(super) fn look_at_relative_path(&mut self, expression: ExprId, text: Atom) {
         let request = self.request;
         let bytes = request.atoms.bytes(text);
-        if is_relative_path(bytes)
+        let written = match is_relative_path(bytes) && ends_in_name_with_extension(bytes) {
+            true => Some(NameWrittenElsewhere::AsWritten(text)),
+            false => may_be_path_without_extension(bytes)
+                .then_some(NameWrittenElsewhere::WithoutExtension(text)),
+        };
+        if let Some(written) = written
             && !is_module_of_plugin(request.path)
-            && ends_in_name_with_extension(bytes)
             && is_made_of_texts(request, expression)
             && !is_part_of_longer_text(request, expression)
         {
-            let name = NameWrittenElsewhere::AsWritten(text);
-            self.add_name_written_elsewhere(expression, expression, name);
+            self.add_name_written_elsewhere(expression, expression, written);
+        }
+    }
+
+    pub(super) fn look_at_folder_of_template(&mut self, begins_with: Atom) {
+        let text = self.request.atoms.bytes(begins_with);
+        let folders = &mut self.found.folders_of_templates;
+        if is_relative_path(text) && text.ends_with(b"/") && !folders.contains(&begins_with) {
+            folders.push(begins_with);
         }
     }
 

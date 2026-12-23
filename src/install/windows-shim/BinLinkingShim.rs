@@ -266,22 +266,18 @@ mod host {
         pub(crate) fn parse(
             contents_maybe_overflow: &'a [u8],
             bin_path: &[u16],
-        ) -> Result<Option<Shebang<'a>>, bun_core::Error> {
+        ) -> Option<Shebang<'a>> {
             let contents = &contents_maybe_overflow[0..contents_maybe_overflow
                 .len()
                 .min(Self::MAX_SHEBANG_INPUT_LENGTH)];
 
-            if contents.len() < 3 {
-                return Ok(Self::parse_from_bin_path(bin_path));
-            }
-
-            if contents[0] != b'#' || contents[1] != b'!' {
-                return Ok(Self::parse_from_bin_path(bin_path));
+            if !matches!(contents, [b'#', b'!', _, ..]) {
+                return Self::parse_from_bin_path(bin_path);
             }
 
             let line: &[u8] = 'line: {
                 let Some(mut line_i) = strings::index_of_char_usize(contents, b'\n') else {
-                    return Ok(Self::parse_from_bin_path(bin_path));
+                    return Self::parse_from_bin_path(bin_path);
                 };
                 debug_assert!(line_i >= 1);
                 if contents[line_i - 1] == b'\r' {
@@ -303,7 +299,7 @@ mod host {
             }
             let first = &line[first_start..idx];
             if first.is_empty() {
-                return Ok(Self::parse_from_bin_path(bin_path));
+                return Self::parse_from_bin_path(bin_path);
             }
 
             if eql_comptime(first, b"/usr/bin/env") || eql_comptime(first, b"/bin/env") {
@@ -326,14 +322,14 @@ mod host {
                 }
                 let program = &line[prog_start..idx];
                 if program.is_empty() {
-                    return Ok(Self::parse_from_bin_path(bin_path));
+                    return Self::parse_from_bin_path(bin_path);
                 }
                 let is_node_or_bun =
                     eql_comptime(program, b"bun") || eql_comptime(program, b"node");
-                return Ok(Some(Shebang::init(rest, is_node_or_bun)));
+                return Some(Shebang::init(rest, is_node_or_bun));
             }
 
-            Ok(Some(Shebang::init(line, false)))
+            Some(Shebang::init(line, false))
         }
 
         pub(crate) fn encoded_length(&self) -> usize {

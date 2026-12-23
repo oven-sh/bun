@@ -438,6 +438,7 @@ impl<'a> Printer<'a, '_> {
         if matches!(parent.value, Value::Rule(_)) || !self.context.is_original_text {
             return None;
         }
+        let new_line = self.sink.literal_new_line()?;
         let (selectors, values) = Default::default();
         let statement = Statement::new(scope, &selectors, &values);
         let flags = [
@@ -458,7 +459,7 @@ impl<'a> Printer<'a, '_> {
             .fold(0, |flags, &flag| flags << 1 | u32::from(flag));
         Some(
             self.memo
-                .context(flags, statement.at_rule.map_or(b"", |it| it.name)),
+                .context(flags, new_line, statement.at_rule.map_or(b"", |it| it.name)),
         )
     }
 
@@ -1169,6 +1170,13 @@ impl<'a> Printer<'a, '_> {
         if let Some(selector) = node.selector {
             self.sink.start_indent();
             self.sink.token(" ");
+            // Prettier prints `@custom-selector :--a :is(b));` without the `:--a`.
+            if let Some(name) = &node.custom_selector
+                && statement.selectors.node(selector).kind == SelectorKind::Unknown
+            {
+                self.sink.text(name);
+                self.sink.token(" ");
+            }
             self.print_selector(statement, selector, None, None);
             self.sink.end_indent();
         }

@@ -17,9 +17,9 @@ pub(crate) fn get_public_path_with_asset_prefix(
     use bun_paths::Path;
 
     let relative;
-    let is_below_dir = strings::has_prefix(to, dir);
-    let relative_path: &[u8] = if is_below_dir {
-        bun_paths::without_trailing_sep(&to[dir.len()..])
+    let below_dir = to.strip_prefix(dir).filter(|_| !dir.is_empty());
+    let relative_path: &[u8] = if let Some(below_dir) = below_dir {
+        bun_paths::without_trailing_sep(below_dir)
     } else {
         relative = Path::relative(dir, to).into_portable();
         &relative
@@ -28,7 +28,7 @@ pub(crate) fn get_public_path_with_asset_prefix(
         out.extend_from_slice(strings::trim_left(relative_path, b"/"));
         return;
     }
-    let is_on_another_volume = !is_below_dir && bun_paths::is_absolute(relative_path);
+    let is_on_another_volume = below_dir.is_none() && bun_paths::is_absolute(relative_path);
     if is_on_another_volume
         || strings::has_prefix(relative_path, b"..")
         || strings::has_prefix(relative_path, b"./")
@@ -185,7 +185,7 @@ pub(crate) fn shell_escape<'a>(
     }
 
     let mut outbuf: Vec<u8> = Vec::new();
-    if !bun_shell_parser::escape_bun_str::<true>(input, &mut outbuf)? {
+    if !bun_shell_parser::escape_bun_str::<true>(input, &mut outbuf) {
         return Err(heap.error(format_args!(
             "String has invalid utf-16: {}",
             bstr::BStr::new(input.byte_slice()),
@@ -633,7 +633,7 @@ pub(crate) fn open_in_editor<'a>(
 
     EDITOR_CONTEXT.with(|cell| {
         let edit = &mut *cell.borrow_mut();
-        let env = vm.transpiler.get().env_mut();
+        let env = vm.env_loader();
         let mut editor_choice: Option<Editor> = None;
 
         if let Some(name) = editor_name {
@@ -912,6 +912,31 @@ pub(crate) fn bun_resolve_sync_with_paths(
         return JSValue::ZERO;
     };
 
+    if bun_removable_features::is_removed(bun_removable_features::Feature::FileResolution) {
+        let removed = bun_removable_features::Feature::FileResolution;
+        let _ = crate::removed_feature::throw_for_removed_feature(global, removed);
+        return JSValue::ZERO;
+    }
+    bun_removable_features::call_removable!(
+        FileResolution,
+        Abort,
+        resolve_with_paths,
+        global,
+        &specifier_str,
+        &source_str,
+        paths,
+        ResolveMode::from_ffi_bools(is_esm, is_user_require_resolve).loading_nothing_if_esm(),
+    )
+}
+
+#[inline(never)]
+fn resolve_with_paths(
+    global: &JSGlobalObject,
+    specifier: &BunString,
+    source: &BunString,
+    paths: &[BunString],
+    mode: ResolveMode,
+) -> JSValue {
     let transpiler = &global.bun_vm().transpiler;
     debug_assert!(transpiler.get().resolver.custom_dir_paths.is_none());
     // SAFETY: `paths` borrows C++-owned BunStrings valid for the duration of
@@ -923,13 +948,7 @@ pub(crate) fn bun_resolve_sync_with_paths(
     }
 
     jsc::to_js_host_call(global, || {
-        do_resolve_with_args::<true>(
-            global,
-            &specifier_str,
-            &source_str,
-            ResolveMode::from_ffi_bools(is_esm, is_user_require_resolve).loading_nothing_if_esm(),
-        )?
-        .into_js(global)
+        do_resolve_with_args::<true>(global, specifier, source, mode)?.into_js(global)
     })
 }
 
@@ -982,9 +1001,9 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
         options.to_js(),
         crate::server::server_config::FromJSOptions {
             allow_bake_config: bun_core::FeatureFlags::bake(),
-            may_start_development_server: true,
             previous_fetch: false,
             previous_routes: false,
+            previous_development: None,
         },
     )?;
 
@@ -1285,10 +1304,8 @@ fn create_s3_default_client(global_this: &JSGlobalObject) -> JsResult<JSValue> {
     // NOTE (layering): `bun_dotenv::Loader::get_s3_credentials` returns the
     // T2 POD mirror; lift it into the refcounted `bun_s3_signing::S3Credentials`
     // here at the high-tier call site (dotenv ≤T2 may not name s3_signing T5).
-    // SAFETY: `transpiler.env` is the VM's dotenv loader, which outlives the call.
-    let env_creds = crate::webcore::fetch::s3_credentials_from_env(unsafe {
-        (*vm.transpiler.get().env).get_s3_credentials()
-    });
+    let env_creds =
+        crate::webcore::fetch::s3_credentials_from_env(vm.env_loader().get_s3_credentials());
     let aws_options = match crate::webcore::s3::credentials_jsc::get_credentials_with_options(
         &env_creds,
         Default::default(),
@@ -1344,12 +1361,14 @@ fn get_valkey_default_client(global_this: &JSGlobalObject, _: &JSObject) -> JSVa
     crate::valkey_jsc::js_valkey::js::to_js(valkey, global_this)
 }
 
-fn get_is_standalone_executable(global_this: &JSGlobalObject, _: &JSObject) -> JSValue {
+pub(crate) fn is_standalone_executable(global: &JSGlobalObject) -> bool {
     // `bun run --aot` and `bun test --aot` hold a compiled program and are no executable that was shipped.
-    JSValue::js_boolean(
-        global_this.bun_vm().standalone_module_graph.is_some()
-            && !crate::cli::run_compiled::runs_compiled_code(),
-    )
+    global.bun_vm().standalone_module_graph.is_some()
+        && !crate::cli::run_compiled::runs_compiled_code()
+}
+
+fn get_is_standalone_executable(global_this: &JSGlobalObject, _: &JSObject) -> JSValue {
+    JSValue::js_boolean(is_standalone_executable(global_this))
 }
 
 fn get_embedded_files(global_this: &JSGlobalObject, _: &JSObject) -> JsResult<JSValue> {
@@ -1470,7 +1489,8 @@ pub(crate) mod environment_variables {
         // bytes stay alive; if not, they're freed now.
         *slot.ptr = None;
 
-        let env_map = &mut vm.transpiler.get().env_mut().map;
+        // SAFETY: until this returns, nothing reaches the loader but through `env_map`.
+        let env_map = unsafe { &mut vm.transpiler.env_mut().map };
 
         // `delete process.env.X`
         if value.tag() == bun_core::Tag::Dead {
@@ -1483,7 +1503,7 @@ pub(crate) mod environment_variables {
             // process.env.X reads back as "" (Node.js semantics) instead
             // of undefined. isNoProxy treats empty strings the same as
             // absent — no bypass.
-            bun_core::handle_oom(env_map.put(slot.key, b""));
+            env_map.put(slot.key, b"");
             return;
         }
 
@@ -1494,7 +1514,7 @@ pub(crate) mod environment_variables {
         // NOTE: `Map::put` boxes its own copy — the Arc wrapper now
         // only backs `proxy_env_storage` for worker `cloneFrom`; ordering is
         // kept for spec parity.
-        bun_core::handle_oom(env_map.put(slot.key, &stored.bytes));
+        env_map.put(slot.key, &stored.bytes);
     }
 
     fn get_env_value<'a>(

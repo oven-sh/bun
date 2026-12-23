@@ -60,6 +60,8 @@ pub(crate) struct State {
     pub(super) attached: Vec<u32>,
     /// The type of a `@type` tag, keyed by the property's index in `Stacks::props`.
     pub(super) property_types: Vec<(u32, TypeNodeId)>,
+    /// The specifiers of the import types in the comments that were read, whether or not their tags are reparsed.
+    import_types: Vec<SpecifierUse>,
     /// The functions that have a `FullSignature`.
     pub(super) full_signatures: bun_sema::util::FxHashSet<u32>,
     /// The functions whose `@param` tags were compared with their parameters.
@@ -89,6 +91,7 @@ pub(crate) struct Lens {
     reparsed: u32,
     attached: u32,
     property_types: u32,
+    import_types: u32,
     full_signatures: u32,
     documented_functions: u32,
     hosts: u32,
@@ -108,6 +111,7 @@ impl Lens {
             reparsed: state.reparsed.len() as u32,
             attached: state.attached.len() as u32,
             property_types: state.property_types.len() as u32,
+            import_types: state.import_types.len() as u32,
             full_signatures: state.full_signatures.len() as u32,
             documented_functions: state.documented_functions.len() as u32,
             hosts: file.jsdoc_hosts.len() as u32,
@@ -128,6 +132,7 @@ impl Lens {
         state.reparsed.truncate(lens.reparsed as usize);
         state.attached.truncate(lens.attached as usize);
         state.property_types.truncate(lens.property_types as usize);
+        state.import_types.truncate(lens.import_types as usize);
         // Anything inserted since the checkpoint is a function that was added since then.
         if state.full_signatures.len() > lens.full_signatures as usize {
             state.full_signatures.retain(|&func| func < fns);
@@ -190,11 +195,26 @@ fn finish_jsdoc_lists(file: &mut FileBuilder, src: &[u8], comments: &[Comment]) 
     }
 }
 
+/// `ForEachDynamicImportOrRequireCall` finds an import type in its comment, so it doesn't matter if the tag has an effect.
+fn add_ignored_import_types(file: &mut FileBuilder, import_types: &[SpecifierUse]) {
+    if import_types.is_empty() {
+        return;
+    }
+    let mut listed: bun_sema::util::FxHashSet<u32> =
+        file.specifier_uses.iter().map(|it| it.pos).collect();
+    for &it in import_types.iter().filter(|it| listed.insert(it.pos)) {
+        let kind = SpecifierKind::IgnoredImportType;
+        file.specifier_uses.push(SpecifierUse { kind, ..it });
+    }
+}
+
 /// The state `parseJSDocComment` saves.
 struct Outer<'a> {
     mark: Mark,
     src: &'a [u8],
     comments: Vec<Comment>,
+    literals: Vec<(u32, u32)>,
+    records_literals: bool,
     comment_directives: usize,
     ignore_comments: usize,
     context: u32,
@@ -203,6 +223,7 @@ struct Outer<'a> {
     last_nullable_type: (TypeNodeId, u32),
     parameter_question_pos: u32,
     has_top_level_await: bool,
+    names_await_at_top_level: bool,
     dialect: CodeDialect,
     /// `saveDiagnosticsLength`
     diagnostics: usize,
@@ -210,7 +231,7 @@ struct Outer<'a> {
     stray_decorators: (usize, usize),
 }
 
-/// A parse that only keeps its parse errors.
+/// A parse that only keeps its parse errors and the specifiers of its import types.
 struct FirstParse {
     checkpoint: Checkpoint,
     diagnostics: usize,
@@ -456,6 +477,11 @@ impl<const GENERAL: bool> Syntax for Parser<'_, GENERAL> {
         self.lx.errors.clear();
         self.f.diagnostics.truncate(mark);
     }
+
+    fn drop_tag(&mut self, tag: &syntax::Tag<'_>) {
+        let is_in_tag = |it: &mut SpecifierUse| (tag.pos..tag.end).contains(&it.pos);
+        while self.jsdoc.import_types.pop_if(is_in_tag).is_some() {}
+    }
 }
 
 impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
@@ -549,7 +575,13 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         let mut reported = self.f.diagnostics.split_off(from);
         // `checkTypeReferenceNode`: `A.<T>` is `A<T>` in a JSDoc comment.
         reported.retain(|it| it.kind == DiagnosticKind::Parse && it.code != 8020);
+        let uses = self.f.specifier_uses.iter().copied();
+        let import_types: SmallVec<[SpecifierUse; 4]> = uses
+            .skip(first.checkpoint.file.specifier_uses as usize)
+            .filter(|it| it.kind == SpecifierKind::ImportType)
+            .collect();
         self.rollback(&first.checkpoint);
+        self.jsdoc.import_types.extend(import_types);
         self.f.diagnostics.append(&mut reported);
         // `rollback` moved the lexer, so put the token back at the end of the text.
         if let Some(why) = self.lx.rejection {
@@ -799,6 +831,8 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             // `Lexer::reset` drops the comments after a mark, which would drop real comments for a mark taken inside
             // this one.
             comments: std::mem::take(&mut self.lx.comments),
+            literals: std::mem::take(&mut self.lx.literals),
+            records_literals: std::mem::replace(&mut self.lx.records_literals, false),
             comment_directives: self.lx.comment_directives.len(),
             ignore_comments: self.lx.ignore_comments.len(),
             context: self.context,
@@ -807,6 +841,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             last_nullable_type: self.last_nullable_type,
             parameter_question_pos: self.parameter_question_pos,
             has_top_level_await: self.has_top_level_await,
+            names_await_at_top_level: self.names_await_at_top_level,
             dialect: self.enter_typescript_dialect(),
             diagnostics: self.f.diagnostics.len(),
             stray_decorators: (self.s.stray_decorators.len(), self.f.stray_decorators.len()),
@@ -832,6 +867,8 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         self.lx.set_src(outer.src);
         self.lx.reset(outer.mark);
         self.lx.comments = outer.comments;
+        self.lx.literals = outer.literals;
+        self.lx.records_literals = outer.records_literals;
         self.lx
             .comment_directives
             .truncate(outer.comment_directives);
@@ -843,6 +880,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         self.last_nullable_type = outer.last_nullable_type;
         self.parameter_question_pos = outer.parameter_question_pos;
         self.has_top_level_await = outer.has_top_level_await;
+        self.names_await_at_top_level = outer.names_await_at_top_level;
         // `/** @type {{ [function (@d this) {}]: 1 }} */`: the decorator of a `this` parameter becomes a statement in
         // front of the one that is being parsed. A mistake in a comment of a JavaScript file stops nothing, so that
         // statement would run.
@@ -1076,7 +1114,10 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     #[inline(never)]
     pub(crate) fn end_of_file_jsdoc(&mut self, reparsed: usize) {
         let (token, full_start) = (self.f.source_len, self.full_start());
+        let import_types = self.jsdoc.import_types.len();
         self.with_jsdoc(token, full_start, false, &mut Host::Other);
+        // `GetNodeAtPosition` doesn't descend into a token, so it only finds what's reparsed.
+        self.jsdoc.import_types.truncate(import_types);
         self.list_reparsed(reparsed);
     }
 
@@ -1346,6 +1387,9 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         if self.f.is_js() {
             self.f.jsdoc_asterisks = std::mem::take(&mut self.lx.jsdoc_asterisks);
             finish_jsdoc_lists(&mut self.f, self.lx.src, &self.lx.comments);
+            if !self.lx.compiles() {
+                add_ignored_import_types(&mut self.f, &self.jsdoc.import_types);
+            }
         }
     }
 }

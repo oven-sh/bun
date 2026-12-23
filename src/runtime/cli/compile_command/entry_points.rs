@@ -2,8 +2,10 @@ use crate::cli::script_or_command::{
     LAUNCHER_SUFFIXES, RUNNABLE_EXTENSIONS, is_runnable_file, nearest_package_json,
     read_package_json,
 };
+use bun_core::ZBox;
 use bun_paths::{Path, from_portable};
 use bun_sort::SharedSort;
+use bun_standalone_graph::program_file::is_program_file;
 use bun_sys::converted_spelling;
 
 const INDEX_FILES: [&[u8]; 4] = [b"index.ts", b"index.tsx", b"index.mts", b"index.js"];
@@ -169,14 +171,15 @@ pub(super) fn find_named_entry_point(
         return Ok(NamedEntryPoint::AsWritten);
     }
     // An earlier `bun compile serve` wrote `./serve`. It is not source, and hides no other file.
-    let is_executable = is_native_executable(&join(working_directory, written));
-    if !is_executable && find_file(working_directory, written).is_some() {
+    let path = join(working_directory, written);
+    let is_output = is_native_executable(&path) || is_program_file(&ZBox::from_bytes(&path));
+    if !is_output && find_file(working_directory, written).is_some() {
         return Ok(NamedEntryPoint::AsWritten);
     }
     if let Some(path) = find_source_file(working_directory, written) {
         return Ok(NamedEntryPoint::SourceFile(path));
     }
-    if !is_executable && is_runnable_file(written, working_directory) {
+    if !is_output && is_runnable_file(written, working_directory) {
         return Ok(NamedEntryPoint::AsWritten);
     }
     let executable_name = strip_scope(written);
@@ -240,36 +243,15 @@ pub(super) fn find_package_name(path: &[u8]) -> Option<Vec<u8>> {
 fn is_native_executable(path: &[u8]) -> bool {
     use bun_exe_format::image::ExecutableFormat;
     let mut magic = [0u8; ExecutableFormat::MAGIC_SIZE];
-    ExecutableFormat::from_magic(read_start(path, &mut magic)).is_some()
-}
-
-/// The first bytes of the file, at most as many as `buffer` holds. Nothing if it can't be read.
-fn read_start<'a>(path: &[u8], buffer: &'a mut [u8]) -> &'a [u8] {
-    // Without `O_NONBLOCK`, opening a named pipe waits for a writer.
-    let flags = bun_sys::O::RDONLY | bun_sys::O::NONBLOCK;
-    let length = bun_sys::File::openat(bun_core::Fd::cwd(), path, flags, 0)
-        .and_then(|file| file.read_all(buffer))
-        .unwrap_or(0);
-    &buffer[..length]
+    bun_sys::File::read_start(bun_core::Fd::cwd(), path, &mut magic)
+        .is_ok_and(|start| ExecutableFormat::from_magic(start).is_some())
 }
 
 /// A command-line tool such as `node_modules/rollup/dist/bin/rollup` has no file extension.
 pub(super) fn is_script_without_extension(working_directory: &[u8], written: &[u8]) -> bool {
     let path = join(working_directory, written);
-    bun_paths::extension(&path).is_empty() && (has_script_shebang(&path) || is_named_by_bin(&path))
-}
-
-/// `#!/usr/bin/env node`, `#!/usr/local/bin/bun run`
-fn has_script_shebang(path: &[u8]) -> bool {
-    let mut buffer = [0u8; 256];
-    let start = bun_core::strings::without_utf8_bom(read_start(path, &mut buffer));
-    let Some(start) = start.strip_prefix(b"#!") else {
-        return false;
-    };
-    let line_length = bun_core::strings::index_of_char_usize(start, b'\n').unwrap_or(start.len());
-    start[..line_length]
-        .split(u8::is_ascii_whitespace)
-        .any(|word| matches!(bun_paths::basename(word), b"node" | b"nodejs" | b"bun"))
+    bun_paths::extension(&path).is_empty()
+        && (bun_bundler::loader_from_hashbang(&path).is_some() || is_named_by_bin(&path))
 }
 
 fn is_named_by_bin(path: &[u8]) -> bool {

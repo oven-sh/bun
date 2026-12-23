@@ -1107,9 +1107,47 @@ pub(super) enum YieldModuleSymbol {
 /// The node that `createAccessFromSymbolChain` creates, as printed.
 struct Access {
     text: Vec<u8>,
-    /// For an `IndexedAccessTypeNode`: where in `text` the `ObjectType` of
-    /// `getTopmostIndexedAccessType(node)` ends, and where that node ends. `None` for an entity name.
-    topmost_indexed_access: Option<(usize, usize)>,
+    /// For an `IndexedAccessTypeNode`: the `ObjectType` that `text` starts with. `None` for an entity name.
+    object_type: Option<LeftmostObjectType>,
+}
+
+/// The `A.B` of `A.B["c"]["d"]`, or the `(typeof A.B)` of `(typeof A.B)["c"]["d"]`.
+struct LeftmostObjectType {
+    /// `A.B`
+    name: Vec<u8>,
+    /// `Value` if it has the `typeof`.
+    meaning: SymbolMeaning,
+    /// Its length in `Access::text`.
+    len: usize,
+}
+
+impl Access {
+    /// Appends `[index_type]`. An entity name is taken for a value.
+    fn index_value(self, index_type: &[u8]) -> Access {
+        self.index(SymbolMeaning::Value, b"", index_type)
+    }
+
+    /// Appends `[index_type]`. An entity name first becomes the object type that has `meaning`.
+    fn index(self, meaning: SymbolMeaning, type_arguments: &[u8], index_type: &[u8]) -> Access {
+        if self.object_type.is_some() {
+            return Access {
+                text: cat!(self.text, b"[", index_type, b"]"),
+                ..self
+            };
+        }
+        let object_type = match meaning {
+            SymbolMeaning::Value => cat!(b"(typeof ", self.text, b")"),
+            SymbolMeaning::Type => cat!(self.text, type_arguments),
+        };
+        Access {
+            text: cat!(object_type, b"[", index_type, b"]"),
+            object_type: Some(LeftmostObjectType {
+                name: self.text,
+                meaning,
+                len: object_type.len(),
+            }),
+        }
+    }
 }
 
 /// A parameter symbol of a signature.
@@ -2596,6 +2634,13 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         {
             return found;
         }
+        let locals = self.fake_locals();
+        self.c
+            .lookup_symbol_chain_at(symbol, meaning, yield_module_symbol, at, locals)
+    }
+
+    /// The locals of the synthetic blocks that `enterNewScope` has created.
+    fn fake_locals(&self) -> Vec<(Atom, SymFlags, Option<Sym>)> {
         let mut locals: Vec<(Atom, SymFlags, Option<Sym>)> = Vec::new();
         // The type parameters' block is nested in the parameters' block. In each, a later entry shadows an earlier one.
         for (name, parameter) in self.fake_scope_type_parameters.iter().rev() {
@@ -2621,8 +2666,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 locals.push((name, SymFlags::FUNCTION_SCOPED_VARIABLE, parameter.symbol()));
             }
         }
-        self.c
-            .lookup_symbol_chain_at(symbol, meaning, yield_module_symbol, at, locals)
+        locals
     }
 
     fn is_name_of_fake_local(&self, symbol: Sym) -> bool {
@@ -2803,9 +2847,12 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             let rewritten = self.rewrite_content_mapped_module_specifier(&specifier);
             let specifier = rewritten.unwrap_or(specifier);
             self.approximate_length += specifier.len() + 10;
-            let query: &[u8] = match mask {
-                SymbolMeaning::Value => b"typeof ",
-                SymbolMeaning::Type => b"",
+            let object_type = non_root_parts
+                .as_ref()
+                .and_then(|it| it.object_type.as_ref());
+            let query: &[u8] = match (mask, object_type.map(|it| it.meaning)) {
+                (SymbolMeaning::Value, _) | (_, Some(SymbolMeaning::Value)) => b"typeof ",
+                (SymbolMeaning::Type, _) => b"",
             };
             let specifier = self.string_literal(&specifier, b'"');
             let import = cat!(query, b"import(", specifier, attributes, b")");
@@ -2813,23 +2860,20 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 None => Node::simple(cat!(import, type_arguments)),
                 Some(Access {
                     text: qualifier,
-                    topmost_indexed_access: None,
+                    object_type: None,
                 }) => Node::simple(cat!(import, b".", qualifier, type_arguments)),
                 Some(Access {
                     text,
-                    topmost_indexed_access: Some((object_type_end, end)),
-                }) => {
-                    let (qualifier, index) = text[..end].split_at(object_type_end);
-                    Node::new(
-                        cat!(import, b".", qualifier, type_arguments, index),
-                        TypePrecedence::Postfix,
-                    )
-                }
+                    object_type: Some(LeftmostObjectType { name, len, .. }),
+                }) => Node::new(
+                    cat!(import, b".", name, type_arguments, text[len..]),
+                    TypePrecedence::Postfix,
+                ),
             };
         }
         let entity_name = self.create_access_from_symbol_chain(chain, last, 0);
         // "Indexed accesses can never be `typeof`"
-        if entity_name.topmost_indexed_access.is_some() {
+        if entity_name.object_type.is_some() {
             return Node::new(entity_name.text, TypePrecedence::Postfix);
         }
         if mask == SymbolMeaning::Value {
@@ -2893,6 +2937,14 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         {
             return self.text_of_symbol_table_key(own, symbol);
         }
+        // The exports of a class include its late-bound static members.
+        if own == known::computed
+            && let Some(&(file, Decl::Member(m))) = self.c.files().decls_of(symbol).first()
+            && self.c.hir(file)[m].flags.contains(Flags::STATIC)
+            && let Some(name) = self.string_name_of_symbol(symbol)
+        {
+            return name;
+        }
         let exports = self.c.exports_of_symbol(parent);
         let mut results = Vec::new();
         for &(name, exported) in exports.iter() {
@@ -2906,16 +2958,32 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         })
     }
 
+    /// `symbol.Name`, which is the late-bound name if it's computed. `None` for an anonymous symbol, and for a member
+    /// whose key is a symbol: that name ends with an id that only typescript-go has.
+    fn string_name_of_symbol(&mut self, symbol: Sym) -> Option<Vec<u8>> {
+        let mut name = self.c.files().symbol(symbol).name;
+        if name == known::computed {
+            let (file, key) = self.key_of_first_declaration(symbol)?;
+            name = self.c.declared_member_name(file, key)?;
+        }
+        (name.is_some() && !self.c.atoms().is_symbol_name(name))
+            .then(|| self.text_of_symbol_table_key(name, symbol))
+    }
+
+    fn key_of_first_declaration(&self, symbol: Sym) -> Option<(FileId, PropKey)> {
+        let &(file, first) = self.c.files().decls_of(symbol).first()?;
+        let hir = self.c.hir(file);
+        match first {
+            Decl::Member(m) => Some((file, hir[m].key)),
+            Decl::Property(p) => Some((file, hir[p].key)),
+            _ => None,
+        }
+    }
+
     /// Returns `k` if the name in the first declaration of `symbol` is `[k]`.
     fn computed_entity_name(&self, symbol: Sym) -> Option<Vec<u8>> {
-        let declarations = self.c.files().decls_of(symbol);
-        let &(file, first) = declarations.first()?;
+        let (file, key) = self.key_of_first_declaration(symbol)?;
         let hir = self.c.hir(file);
-        let key = match first {
-            Decl::Member(m) => hir[m].key,
-            Decl::Property(p) => hir[p].key,
-            _ => return None,
-        };
         match key {
             PropKey::Computed(e) if !is_parenthesized(hir, e) => match hir[e].kind {
                 ExprKind::Ident(name) => Some(self.text(name)),
@@ -2948,20 +3016,16 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             }
             Some(parent) => self.name_among_exports(parent, symbol),
         };
-        if symbol_name.is_empty() {
+        let has_export_name = !symbol_name.is_empty();
+        if !has_export_name {
             if index > 0
                 && let Some(expression) = self.computed_entity_name(symbol)
             {
                 let lhs = self.create_access_from_symbol_chain(chain, index - 1, stopper);
-                if lhs.topmost_indexed_access.is_some() {
+                if lhs.object_type.is_some() {
                     return lhs;
                 }
-                let object_type = cat!(b"(typeof ", lhs.text, b")");
-                let text = cat!(object_type, b"[typeof ", expression, b"]");
-                return Access {
-                    topmost_indexed_access: Some((object_type.len(), text.len())),
-                    text,
-                };
+                return lhs.index_value(&cat!(b"typeof ", expression));
             }
             symbol_name = self.name_of_symbol_as_written(symbol, false);
         }
@@ -2973,20 +3037,20 @@ impl<'p, 's> Printer<'_, 'p, 's> {
             && self.c.is_same_reference(member, symbol)
         {
             let lhs = self.create_access_from_symbol_chain(chain, index - 1, stopper);
-            let index_type = cat!(b"[", self.string_literal(&symbol_name, b'"'), b"]");
-            let object_type = match lhs.topmost_indexed_access {
-                Some(_) => lhs.text,
-                None => cat!(lhs.text, type_parameter_nodes),
-            };
-            let text = cat!(object_type, index_type);
-            return Access {
-                topmost_indexed_access: (lhs.topmost_indexed_access)
-                    .or(Some((object_type.len(), text.len()))),
-                text,
-            };
+            let index_type = self.string_literal(&symbol_name, b'"');
+            return lhs.index(SymbolMeaning::Type, &type_parameter_nodes, &index_type);
         }
         if index > stopper {
             let lhs = self.create_access_from_symbol_chain(chain, index - 1, stopper);
+            let own = match has_export_name {
+                true => None,
+                false => self.string_name_of_symbol(symbol),
+            };
+            let export_name = own.as_ref().unwrap_or(&symbol_name);
+            // "Type names can't reference exports with string literal names, so these chains reach a value"
+            if lhs.object_type.is_some() || !is_identifier_text(export_name) {
+                return lhs.index_value(&self.string_literal(export_name, b'"'));
+            }
             return Access {
                 text: cat!(lhs.text, b".", symbol_name),
                 ..lhs
@@ -2994,7 +3058,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         }
         Access {
             text: symbol_name,
-            topmost_indexed_access: None,
+            object_type: None,
         }
     }
 
@@ -3420,7 +3484,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         for (i, node) in nodes.into_iter().enumerate() {
             let flag = flags.get(i).copied().unwrap_or(ElemFlags::REQUIRED);
             // `NewNamedTupleMember`
-            if flag.label().is_some() {
+            if let Some(label) = flag.label().some() {
                 let dots: &[u8] = if flag.intersects(ElemFlags::REST | ElemFlags::VARIADIC) {
                     b"..."
                 } else {
@@ -3436,7 +3500,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 } else {
                     node.text
                 };
-                parts.push(cat!(dots, self.text(flag.label()), question, b": ", ty));
+                parts.push(cat!(dots, self.text(label), question, b": ", ty));
                 continue;
             }
             parts.push(if flag.contains(ElemFlags::REST) {
@@ -5792,7 +5856,13 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 let inner = *inner;
                 return self.signature_parameters(inner);
             }
-            SigData::Synth(SynthSig { params, .. }) => {
+            SigData::Synth(SynthSig { params, of, .. }) => {
+                // `cloneSignature` shares the parameter symbols.
+                if let [original] = of[..]
+                    && self.c.sig_params(original)[..] == params[..]
+                {
+                    return self.signature_parameters(original);
+                }
                 let mut list = Vec::with_capacity(params.len());
                 for (i, parameter) in params.iter().enumerate() {
                     let name = if parameter.name.is_some() {
@@ -5871,8 +5941,8 @@ impl<'p, 's> Printer<'_, 'p, 's> {
 
     /// `getTupleElementLabel` for element `index` of the tuple type of the rest parameter `rest`.
     fn tuple_element_label(&self, rest: &Parameter, index: usize, flags: ElemFlags) -> Vec<u8> {
-        if flags.label().is_some() {
-            return self.text(flags.label());
+        if let Some(label) = flags.label().some() {
+            return self.text(label);
         }
         let Some((file, parameter)) = rest.declaration else {
             return cat!(rest.name, b"_", itoa(&mut ItoaBuf::new(), index));

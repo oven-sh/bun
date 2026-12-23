@@ -288,7 +288,7 @@ impl DevServer {
         let mut gts = graphs.init_graph_trace_state(0)?;
         // Run tracing
         graphs.client.reset();
-        graphs.trace_imports(html.bundled_file, &mut gts, TraceImportGoal::FindCss)?;
+        graphs.trace_imports(html.bundled_file, &mut gts, TraceImportGoal::FindCss);
 
         let css_ids: &[u64] = &graphs.client.current_css_files;
 
@@ -508,12 +508,12 @@ impl DevServer {
                 route_index,
                 &mut gts,
                 TraceImportGoal::FindClientModules,
-            )?,
+            ),
             route_bundle::TraceRoot::Html(bundled_file) => this.graphs.trace_imports(
                 bundled_file,
                 &mut gts,
                 TraceImportGoal::FindClientModules,
-            )?,
+            ),
         }
 
         let mut react_fast_refresh_id: &[u8] = b"";
@@ -522,17 +522,12 @@ impl DevServer {
                 let Some(rfr_index) = this.graphs.client.get_file_index(&rfr.import_source) else {
                     break 'brk;
                 };
-                if !this
-                    .graphs
-                    .client
-                    .stale_files
-                    .is_set(rfr_index.get() as usize)
-                {
+                if !this.graphs.client.get_file_by_index(rfr_index).is_stale() {
                     this.graphs.trace_imports(
                         rfr_index,
                         &mut gts,
                         TraceImportGoal::FindClientModules,
-                    )?;
+                    );
                     react_fast_refresh_id = &rfr.import_source;
                 }
             }
@@ -559,14 +554,11 @@ impl DevServer {
 
         // Insert the source map
         map_log!("inc {:x}, 1 for generateClientBundle", script_id.get());
-        match this.source_maps.put_or_increment_ref_count(script_id, 1)? {
+        match this.source_maps.put_or_increment_ref_count(script_id, 1) {
             source_map_store::PutOrIncrementRefCount::Uninitialized(entry) => {
                 gts.clear_and_free();
                 // allocates internally with the global allocator in the port.
-                if let Err(err) = this.graphs.client.take_source_map(entry) {
-                    this.source_maps.unref(script_id);
-                    return Err(err);
-                }
+                this.graphs.client.take_source_map(entry);
             }
             source_map_store::PutOrIncrementRefCount::Shared(_) => {}
         }
@@ -603,7 +595,7 @@ impl DevServer {
 
         // Run tracing
         self.graphs.client.reset();
-        self.trace_all_route_imports(route_index, &mut gts, TraceImportGoal::FindCss)?;
+        self.trace_all_route_imports(route_index, &mut gts, TraceImportGoal::FindCss);
 
         let names: &[u64] = &self.graphs.client.current_css_files;
         let global = self.vm().global();

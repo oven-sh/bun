@@ -329,6 +329,7 @@ impl FS_INFORMATION_CLASS {
     pub const FileFsVolumeInformation: Self = Self(1);
     pub const FileFsSizeInformation: Self = Self(3);
     pub const FileFsDeviceInformation: Self = Self(4);
+    pub const FileFsAttributeInformation: Self = Self(5);
 }
 
 /// `FILE_STANDARD_INFORMATION` (`wdm.h`).
@@ -457,6 +458,19 @@ pub struct FILE_FS_VOLUME_INFORMATION {
     pub VolumeLabel: [WCHAR; 1],
 }
 
+/// `FILE_FS_ATTRIBUTE_INFORMATION` (`ntifs.h`). `FileSystemName` is variable-length, like `VolumeLabel` above. Here it has room
+/// for the names of NTFS and ReFS.
+#[repr(C)]
+pub struct FILE_FS_ATTRIBUTE_INFORMATION {
+    pub FileSystemAttributes: ULONG,
+    pub MaximumComponentNameLength: i32,
+    pub FileSystemNameLength: ULONG,
+    pub FileSystemName: [WCHAR; 4],
+}
+
+/// In `FILE_FS_DEVICE_INFORMATION::Characteristics` (`wdm.h`).
+pub const FILE_REMOTE_DEVICE: ULONG = 0x10;
+
 // Layout asserts against the C headers (checked via clang on Windows). Gated on
 // `windows` because this crate is also compiled on LP64 targets where
 // `c_ulong` is 64-bit, which perturbs these offsets.
@@ -474,6 +488,7 @@ const _: () = {
     assert!(core::mem::size_of::<FILE_FS_SIZE_INFORMATION>() == 24);
     assert!(core::mem::size_of::<FILE_FS_DEVICE_INFORMATION>() == 8);
     assert!(core::mem::size_of::<FILE_FS_VOLUME_INFORMATION>() == 24);
+    assert!(core::mem::size_of::<FILE_FS_ATTRIBUTE_INFORMATION>() == 20);
     assert!(core::mem::offset_of!(FILE_FS_VOLUME_INFORMATION, VolumeSerialNumber) == 8);
 };
 
@@ -741,6 +756,11 @@ pub mod ntdll {
             ShareAccess: ULONG,
             OpenOptions: ULONG,
         ) -> NTSTATUS;
+        pub fn NtOpenEvent(
+            EventHandle: *mut HANDLE,
+            DesiredAccess: ACCESS_MASK,
+            ObjectAttributes: *const OBJECT_ATTRIBUTES,
+        ) -> NTSTATUS;
         pub fn NtCreateNamedPipeFile(
             FileHandle: *mut HANDLE,
             DesiredAccess: ACCESS_MASK,
@@ -891,6 +911,7 @@ pub mod kernel32 {
         pub Type: u32,
     }
     pub const MEM_COMMIT: u32 = 0x1000;
+    pub const MEM_RESERVE: u32 = 0x2000;
 
     pub const PAGE_NOACCESS: u32 = 0x01;
     pub const PAGE_READONLY: u32 = 0x02;
@@ -911,6 +932,23 @@ pub mod kernel32 {
         pub safe fn GetLastError() -> DWORD;
         /// No preconditions; writes the thread-local Win32 error slot.
         pub safe fn SetLastError(dwErrCode: DWORD);
+        pub fn VirtualAlloc(
+            lpAddress: LPVOID,
+            dwSize: usize,
+            flAllocationType: DWORD,
+            flProtect: DWORD,
+        ) -> LPVOID;
+        pub fn VirtualProtect(
+            lpAddress: LPVOID,
+            dwSize: usize,
+            flNewProtect: DWORD,
+            lpflOldProtect: &mut DWORD,
+        ) -> BOOL;
+        pub fn RtlAddFunctionTable(
+            FunctionTable: *mut RUNTIME_FUNCTION,
+            EntryCount: DWORD,
+            BaseAddress: u64,
+        ) -> BOOLEAN;
         pub fn VirtualQuery(
             lpAddress: LPCVOID,
             lpBuffer: *mut MEMORY_BASIC_INFORMATION,
@@ -1058,6 +1096,7 @@ impl NTSTATUS {
     pub const ACCESS_DENIED: NTSTATUS = NTSTATUS(0xC000_0022);
     pub const INVALID_HANDLE: NTSTATUS = NTSTATUS(0xC000_0008);
     pub const INVALID_PARAMETER: NTSTATUS = NTSTATUS(0xC000_000D);
+    pub const OBJECT_TYPE_MISMATCH: NTSTATUS = NTSTATUS(0xC000_0024);
     pub const OBJECT_NAME_COLLISION: NTSTATUS = NTSTATUS(0xC000_0035);
     pub const FILE_IS_A_DIRECTORY: NTSTATUS = NTSTATUS(0xC000_00BA);
     pub const OBJECT_PATH_NOT_FOUND: NTSTATUS = NTSTATUS(0xC000_003A);

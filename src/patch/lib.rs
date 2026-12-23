@@ -1301,12 +1301,9 @@ fn parse_diff_line_paths(line: &[u8]) -> Option<(&[u8], &[u8])> {
     // const match = line.match(/^diff --git a\/(.*?) b\/(.*?)\s*$/)
 
     const PREFIX: &[u8] = b"diff --git a/";
-    if !line.starts_with(PREFIX) {
-        return None;
-    }
     // diff --git a/banana.ts b/banana.ts
     //              ^
-    let rest = strings::trim_right(&line[PREFIX.len()..], WHITESPACE);
+    let rest = strings::trim_right(line.strip_prefix(PREFIX)?, WHITESPACE);
     if rest.is_empty() {
         return None;
     }
@@ -1407,7 +1404,7 @@ pub fn diff_post_process(
     result: &mut bun_spawn::sync::Result,
     old_folder: &[u8],
     new_folder: &[u8],
-) -> crate::Result<core::result::Result<Vec<u8>, Vec<u8>>> {
+) -> core::result::Result<Vec<u8>, Vec<u8>> {
     let mut stdout = mem::take(&mut result.stdout);
     let mut stderr = mem::take(&mut result.stderr);
 
@@ -1421,12 +1418,12 @@ pub fn diff_post_process(
         if stderr.is_empty() {
             stderr = format!("git exited with {}", result.status).into_bytes();
         }
-        return Ok(Err(stderr));
+        return Err(stderr);
     }
 
     bun_core::scoped_log!(Patch, "Before postprocess: {}\n", bstr::BStr::new(&stdout));
-    git_diff_postprocess(&mut stdout, old_folder, new_folder)?;
-    Ok(Ok(stdout))
+    git_diff_postprocess(&mut stdout, old_folder, new_folder);
+    Ok(stdout)
 }
 
 pub fn git_diff_preprocess_paths(old_folder: &[u8], new_folder: &[u8]) -> [Vec<u8>; 2] {
@@ -1447,7 +1444,7 @@ pub fn git_diff_internal(
         .ok_or(crate::Error::Sys(bun_errno::SystemErrno::ENOENT))?;
 
     let mut result = spawn_git_diff(old_folder, new_folder, ZStr::EMPTY, &git)??;
-    diff_post_process(&mut result, old_folder, new_folder)
+    Ok(diff_post_process(&mut result, old_folder, new_folder))
 }
 
 /// Now we need to do the equivalent of these regex subtitutions.
@@ -1475,11 +1472,7 @@ pub fn git_diff_internal(
 ///   .replace(new RegExp(`(a|b)${escapeStringRegexp(`/${removeTrailingAndLeadingSlash(bFolder)}/`)}`, "g"), "$1/")
 ///   .replace(new RegExp(escapeStringRegexp(`${aFolder}/`), "g"), "")
 ///   .replace(new RegExp(escapeStringRegexp(`${bFolder}/`), "g"), "");
-fn git_diff_postprocess(
-    stdout: &mut Vec<u8>,
-    old_folder: &[u8],
-    new_folder: &[u8],
-) -> crate::Result<()> {
+fn git_diff_postprocess(stdout: &mut Vec<u8>, old_folder: &[u8], new_folder: &[u8]) {
     // An installed package contains no symlinks, so a symlink that exists only in the cache's copy
     // is not something the user deleted. Leave it out of the patch.
     while let Some(mode) = strings::index_of(&stdout[..], b"\ndeleted file mode 120000\n") {
@@ -1587,8 +1580,6 @@ fn git_diff_postprocess(
         }
         cursor = next_cursor;
     }
-
-    Ok(())
 }
 
 /// We need to remove occurrences of "a/" and "b/" and "$old_folder/" and
@@ -1617,7 +1608,7 @@ fn git_diff_postprocess(
 /// ```
 fn should_skip_line(line: &[u8]) -> bool {
     line.is_empty()
-        || (matches!(line[0], b' ' | b'-' | b'+')
+        || (matches!(line, [b' ' | b'-' | b'+', ..])
             // line like: "--- a/numbers.txt" or "+++ b/numbers.txt" we should not skip
-            && !(line.len() >= 4 && (&line[0..4] == b"--- " || &line[0..4] == b"+++ ")))
+            && !(line.starts_with(b"--- ") || line.starts_with(b"+++ ")))
 }
